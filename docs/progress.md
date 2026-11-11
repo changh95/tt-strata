@@ -1,0 +1,53 @@
+# Progress log (append-only)
+
+Add a dated entry for every step that matters, with evidence paths. Never edit an old entry; add a correction entry.
+
+## 2026-11-10: read-only recon, owner answers, docs and hooks
+- Five read-only recon passes (Strata server/protocol; fnx source; sjettTT and the 8x package; Qwen model card and
+  safetensors headers; tt-metal/kmd/Galaxy docs) are consolidated in `docs/recon/2026-11-10.md`. The raw clones lived in
+  a session scratchpad and are not kept; every claim there carries its source revision.
+- **No `/dev/tenstorrent/*` node was opened and no tool was run against a chip.** Host reads were sysfs and `/proc` only
+  (the kmd attributes below are answered by the driver, which may read device telemetry; they were read for tray 2 only): PCI vendor/device ids and symlinks for
+  all 32 devices (cached attributes), then link width/speed and the kmd attributes `tt_card_type`, `tt_fw_bundle_ver`,
+  `tt_m3app_fw_ver`, `tt_aiclk`, `tt_axiclk` for the eight tray-2 devices only. `tt-smi` was not run: version 4.1.2
+  enumerates through UMD (`tt_smi/tt_smi.py:853-854`) and would open every chip, including the other trays that other
+  agents use. Results are in `PINS.md` and `CLAUDE.md`.
+- Owner answers: another Claude agent develops on the other trays (so tray 2 is ours alone and the other trays are
+  hands-off); touching anything is fine if it affects no other process; the host state is ours to check; work happens in a
+  Strata fork and the README's hardware list should be able to include Tenstorrent; no GPU server exists and only values
+  measured with Strata should be used (read as: Strata's own benchmark protocol and result format; ADR-003, phases M5).
+- Working tree: clone of the fork `changh95/Strata` at `dbb2d168`, `upstream` remote added. Nothing committed or pushed.
+- Written: `CLAUDE.md`, `PINS.md`, `docs/phases.md`, `docs/adr/*`, `.claude/settings.json` and hooks, `tt/pytest.ini`,
+  `tt/tests/` (95 device-free tests, all pass). Evidence: `tt/tests/test_claude_hooks.py`.
+- Waiting for the owner's approval before M0.
+
+## 2026-11-10 (later): owner answers, round 2; IOMMU check; one correction
+- Owner: the push policy is accepted (private `tt-strata` on request and at milestone ends; the public fork only when told);
+  the hook additions in ADR-012 are accepted; the other agents will not use tray 2; "check the IOMMU" (below, read-only).
+- **Correction to the entry above:** "only values measured with Strata" does not mean our own `strata bench run` format.
+  The owner means speed is compared with the values Strata publishes. The README lists only DeepSeek V4.1-Flash speeds
+  (`README.md:75-83`). The Qwen3.8-Flash-Next values are in `docs/DETAILS.md:43-73` ("Speed (measured)": prompt and output
+  tokens/s at 1K, 4K, 32K, 64K, 128K, 262K for Q2_0, IQ2_XS, IQ3_XXS, IQ3_S and Coder; RTX 5070 12 GB on PCIe 5.0 x16,
+  Ryzen 5 7600, 64 GB DDR5, engine 0.1.26, greedy, 256 generated tokens, MTP `--spec 4 --spec-min-p 0.5`; raw data and method
+  in `bench/results/2026-09-29-speed-0126/`). ADR-003, `docs/phases.md` (M0 item 10, M5) and `CLAUDE.md` now say this.
+  Still to confirm with the owner: that `docs/DETAILS.md`, not the README, is the baseline table.
+- IOMMU check (read-only; no device opened): AMD EPYC 9354P, AMD-Vi, boot log "Default domain type: Passthrough (set via
+  kernel command line)". The tray-2 chips are in single-device IOMMU groups 101-108, each `type=identity`
+  (`/sys/kernel/iommu_groups/{101..108}/type`). tt-kmd 2.10.0 (`/usr/src/tenstorrent-2.10.0/memory.c:576-580, 636-642`) rejects
+  `PIN_PAGES_READ_ONLY` with `-EOPNOTSUPP` on an identity domain, so ADR-006 Plan B (read-only pin) fails as configured;
+  Plan A (plain `PIN_PAGES`) needs no host change. The 58-bit DMA cap is built in (`blackhole.c:814`, `enumerate.c:338-339`).
+  Static result: M0 confirms it with one small probe through `tt/tools/chip`. No host change was made.
+- Updated: `CLAUDE.md`, `PINS.md`, `docs/phases.md`, ADR-003, ADR-006, ADR-011, ADR-012, `docs/adr/README.md`,
+  `docs/recon/2026-11-10.md`.
+
+## 2026-11-11: model scope and weight source (owner chose option C)
+- The owner widened the scope: Qwen3.8-Flash-Next first, DeepSeek V4.1-Flash-1017 later, and "the models Strata uses" as the basis. Two
+  read-only recon passes (Strata's Qwen packs and tooling; DeepSeek V4.1-Flash-1017) are in `docs/recon/2026-11-11-models.md`.
+- Findings that shaped the decision: no Strata pack is BF16 (ISTA packs are GSQ-RCO post-training quantization, others are fine-tunes or
+  retrains); Strata's yardstick is Unsloth Q8_0; Strata has no CPU-only engine; the checkpoint shards are identical at three revisions;
+  the packs hold the n-gram table as 28.8 GB IQ4_NL; a 2-bit pack held as bfp4_b is about twice as large and may add error.
+- Decision (ADR-013): staged. M1 from the original BF16 with Ref A; M1.5 from the ISTA pack (Q2_0 first, IQ3_S second) with Ref A' (the
+  dequantized pack on the CPU); the pack becomes the default only after its gates pass; DeepSeek gets its own plan after Qwen M5, with design
+  constraints only until then. ADR-003 item 3 is superseded.
+- Updated: `CLAUDE.md`, `PINS.md`, `docs/phases.md` (M0 items 11-12, new M1.5, R11, R12, Phase 2), ADR-003, ADR-007, `docs/adr/README.md`;
+  new ADR-013. Open for M0: the pack download (about 66 GB for Q2_0) needs the owner's OK.

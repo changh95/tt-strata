@@ -1,0 +1,120 @@
+# Phases
+
+Status 2026-11-11: docs and hooks written; model scope and weight source decided (ADR-013, option C); next is M0 plan mode. Where the owner did not answer a
+question, the default stated in the matching ADR applies; ADRs marked *Proposed* are not yet confirmed.
+Every milestone starts in plan mode: restate the acceptance criteria and the files below, then wait for approval.
+
+## Standing risks (read before every plan)
+- **R1 Host stack older than the docs' tested set.** tt-kmd 2.10.0, FW 19.13.1.0, tt-smi 4.1.2 vs KMD 2.11.0, FW 19.17.1,
+  tt-smi 6.8.0. We never flash or update. M0 must show that the pinned tt-metal runs on this stack (sjettTT's proof host
+  ran FW >= 19.4.1.0 with KMD 2.6.0-rc1, so it is plausible, not proven).
+- **R2 `iommu=pt` (verified read-only).** The tray-2 chips sit in single-device IOMMU groups 101-108, all `type=identity`
+  (default domain: Passthrough). tt-kmd 2.10.0 returns `-EOPNOTSUPP` for `PIN_PAGES_READ_ONLY` on an identity domain
+  (`memory.c:576-580`, `636-642`), so the read-only pin fails on every tray-2 chip as the host is configured. This comes
+  from sysfs and the installed source; M0 confirms it with one small probe through `tt/tools/chip`. Plain `PIN_PAGES`
+  (flags 0) has no such condition: Plan A is fnx-style `PIN_PAGES` on anonymous memory (ADR-006). A translating domain
+  would need a host change (boot parameter and reboot, or the kernel's per-group type switch, which needs the device
+  unbound from its driver): owner only, not done.
+- **R3 Large pins can hang Blackhole.** tt-metal#56613: a pinned write of >= 768 MiB from file-backed `mmap` hangs (KMD
+  2.9.0 report). A hang can take tray 2 down. Test pin sizes in steps, on the x8 chip first, only with the owner's OK.
+- **R4 Shared machine.** Other agents use the other trays, the same host CPUs and the same kernel driver.
+  `/dev/tenstorrent/*` is world-writable. Never touch or kill their processes.
+- **R5 UMD enumeration.** UMD briefly opens every chip's `/dev` node (reads BDF and attributes; no reset, no power vote),
+  also outside `TT_VISIBLE_DEVICES`. The owner accepts this if no other process is affected. The M0 isolation test
+  records exactly which nodes are opened (strace).
+- **R6 No GPU.** Expert quantization starts with RTN bfp4_b; GPTQ only through a CPU port if RTN misses the gate (ADR-003).
+- **R7 Protocol drift.** fnx speaks engine 0.1.40.4; upstream is 0.1.59.
+- **R8 CPU.** 64 logical CPUs are shared. Pin per instance, stagger starts; tt-metal builds are limited to 16 threads.
+- **R9 Ref A cost.** A float32 CPU forward of a 360 GB BF16 checkpoint, streamed per layer, is slow. Run it when workers
+  are idle and cache everything it produces. Ref A' (the same for a dequantized pack, ADR-013) costs the same again.
+- **R10 Upstream demo is 4-chip only.** It is a 1x4 line with TP4/EP4 and TP is hard-coded in many modules; single-chip,
+  2-chip and 8-chip need real work. A mesh of 2 chips cannot hold 69.4 GB of experts, so 2 chips are tiered only.
+- **R11 Pack -> device format.** Strata's packs are about 2-3 bits per weight; bfp4_b is 4.5 bits, so single-chip tiered mode reads about
+  twice the bytes per token that Strata's own numbers read. Converting a 2-bit grid into bfp4_b (16 values share one exponent, 3 mantissa
+  bits) can add error on top of the pack's own: up to about 14% on the +-d levels of Q2_0, by estimate, not measured. M0 measures it
+  offline on the CPU before M1.5 fixes a format per tensor class.
+- **R12 DeepSeek later.** V4.1-Flash-1017 is 763B parameters with Engram, DSpark and mHC, and tt-metal has only V4 prefill code. It gets
+  its own plan after Qwen M5 (ADR-013); until then only the design constraints in ADR-013 apply.
+
+## M0 Discovery (no engine changes)
+Acceptance:
+1. `tt/config/chips.yaml`: tray-2 allowlist by BDF (not integers), link widths, Ethernet topology (which chips are
+   linked, which sub-meshes work), core grids, the x8 chip.
+2. `tt/tools/chip` with device-free tests: flock lease per chip or connected group, `TT_VISIBLE_DEVICES` from BDFs,
+   `TT_CHIP_LEASE_ID`, CPU pinning, timeout, one line per run in `tt/bench/runs.jsonl`; refuses anything outside the
+   allowlist; a 4-chip lease and single-chip leases can run at the same time.
+3. Isolation smoke test: each chip, then a group, then all 8 at once. Evidence (strace of every open/ioctl on
+   `/dev/tenstorrent/*`) that nothing outside the lease is accessed except the documented UMD enumeration open (R5).
+4. Host checks: kmd params, IOMMU mode, RLIMIT_MEMLOCK, THP and hugepages (read-only part done, see `PINS.md`); a pin test
+   only with the owner's OK (R3).
+5. Exact memory budget from the safetensors headers, as a script in `tt/tools/` (numbers in `docs/recon/2026-11-10.md`).
+6. fnx located: **done** (`LottoLottoLotto/Strata`, branch `tt-p150`).
+7. `docs/tt/protocol.md` from the pinned `serve/server.py`, with file:line for every line type.
+8. Host-read microbenchmark with our own kernel on the x8 chip (`0000:46:00.0`) and one x1 chip; compare with the
+   reported 6.2-6.5 GB/s (x8) and 1.46 GB/s (x1) from tt-metal#64622.
+9. Pin tt-metal (ADR-001, ADR-005): build from source in a directory outside the repo with at most 16 threads, run the demo's
+   device-free tests, and list which of sjettTT's tt-metal patches are already upstream. Decide Python vs C++ for the
+   engine process.
+10. Baseline method: read how `bench/results/2026-09-29-speed-0126` was produced (prompts from `...-0122`, greedy, 256
+    generated tokens, MTP `--spec 4 --spec-min-p 0.5`, one code-agent prompt per length) so that our M5 table uses the same
+    workload as the values in `docs/DETAILS.md` "Speed (measured)".
+11. Offline pack check (CPU only, no device; needs the owner's OK for the ~66 GB download of the ISTA Q2_0 pack): read the GGUF header into
+    `docs/tt/weights.md` (tensor names, types per layer, mapping to the HF names); build the host dequantizer from Strata's ggml code
+    (`ggml-quants.c`, `metal/src/ref_quant.cpp`) and check it on a few tensors; measure the requantization error pack -> bfp4_b and
+    bfp8_b per tensor class and per layer (R11). IQ3_S (+54.8 GB) only after the first result.
+12. Reference plan: size Ref A and Ref A' (R9): which layers and tokens, what is cached (top-k logits, routing traces), how many hours.
+Files: `tt/config/`, `tt/tools/`, `tt/tests/`, `docs/tt/`, `PINS.md`, `docs/progress.md`.
+
+## M1 First working engine
+Route (default, ADR-001/010): 4 chips of tray 2 on a connected 1x4 line, all experts resident, from the upstream
+tt-metal demo; context <= 32K; speculative decoding off.
+Acceptance:
+1. Strata's unmodified server -> our engine process (`exe` in a run-config) -> correct tokens on tray 2.
+2. Engine speaks the pinned protocol (INFO, READY, GEN, PP, T, DONE, ERR, STOP, QUIT, RESUME).
+3. Startup greedy replay of a record made with Ref A at the pinned checkpoint; every start must match (96/96).
+4. Short-context gates (`CLAUDE.md`).
+5. README hardware table gets a Tenstorrent Blackhole row, marked *experimental*, with a setup guide `docs/TT_BLACKHOLE.md`.
+   Nothing is claimed beyond what the gates show.
+Files: `tt/engine/`, `tt/serve/`, `tt/quant/`, `tt/ref/`, `tt/tests/`, `README.md` (one row), `docs/TT_BLACKHOLE.md`.
+
+## M1.5 Pack weights (ADR-013)
+Same engine and protocol; only the weight source changes.
+Acceptance:
+1. Converter: ISTA GSQ-RCO GGUF (Q2_0 first) -> host dequantization (Strata's ggml code) -> device formats. The MTP head comes from the
+   original BF16; the n-gram table is read from the pack's 28.8 GB IQ4_NL `per_layer_token_embd` and dequantized per gathered row on the host.
+2. Ref A': float32 forward of the dequantized pack on the CPU; top-k logits and routing traces cached.
+3. Gates (`CLAUDE.md`) pass against Ref A'. Informational: the pack's distance to Ref A (original) and to Unsloth Q8_0 (Strata's yardstick).
+4. The pack becomes the default weights only after the gates pass; the original-checkpoint path stays as the debug path.
+5. IQ3_S as the quality sibling once Q2_0 works.
+Files: `tt/quant/` (GGUF reader, dequant bridge, device packers), `tt/ref/`, `tt/tests/`, `docs/tt/weights.md`.
+
+## M2 Both modes from the same engine
+- Single-chip tiered: hot experts resident in device DRAM, cold experts read from pinned host memory by the MoE kernels,
+  placement from routing traces (ADR-004). Representative speed only on the x8 chip; x1 chips are correct but slow.
+- Multi-chip: 4 and 8 chips all-resident (TP/EP, measure replicated vs tensor-parallel dense layers); 2 chips use the tiered path.
+- Gates per mode against Ref A, not against each other bit for bit.
+Files: `tt/engine/`, `tt/tools/sim/`, `tt/tests/`.
+
+## M3 Long context to 262,144
+bfp8 KV (the demo is bf16 only), indexer + top-512 selection beyond 2,048 tokens, large-chunk prefill, prefix reuse and
+SAVE/RESTORE (ADR-009), long-context gates. Single-chip residency shrinks as KV grows (about 24 GB at 32K down to about
+20.5 GB at 256K with bfp8 KV).
+
+## M4 Decode speed
+Drafter and depth (ADR-008), per-op fixed cost (whole step under trace, fusions, indexed MoE), host bytes in single-chip
+mode, LM head precision, QSA kernels. Every idea: predict -> measure -> keep or drop, logged in `docs/progress.md`.
+
+## M5 Hand-off for the owner's P150 desktop
+Install and run steps for one P150; a bench script whose final table has the layout of `docs/DETAILS.md` "Speed (measured)"
+(prompt and output tokens/s at 1K, 4K, 32K, 64K, 128K, 262K; same prompts and method as speed-0126; speculative decoding on
+and off), printed next to the published Strata values with the hardware and weight precision of both sides (the published
+rows are an RTX 5070 12 GB on PCIe 5.0 x16 with 2-3-bit packs; ours is the pack tier named in the row, held as bfp4_b on the device), plus the per-token time split (and
+`strata bench run` output if the engine passes it, `docs/BENCHMARK_PROTOCOL.md`); an x16 prediction from `tt/tools/sim`
+calibrated on the x8 and x1 measurements. Numbers are measured here; anything else is labelled as a prediction.
+
+## Phase 2: DeepSeek V4.1-Flash-1017 (after Qwen M5)
+Own plan, written after Qwen M5 and approved first (ADR-013). Facts: `docs/recon/2026-11-11-models.md`. 763B parameters, 40 layers, 384 routed
+experts (top-6) + 1 shared, attention with 1 KV head of dim 512 plus a sliding window and top-512 compressed sparse attention, mHC, Engram
+(110.6 GB, host gather), DSpark drafter. Tray 2 (255 GiB) holds the Coder pack in bfp4_b (about 151 GiB); the full model needs a host tier.
+tt-metal has V4 prefill code only (no V4.1, Engram or DSpark). The Strata protocol differs for this engine (ds4). Until this phase starts,
+the only obligations are the design constraints in ADR-013.

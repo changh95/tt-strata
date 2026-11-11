@@ -1,0 +1,34 @@
+# PINS
+
+Every external thing the engine depends on, with the exact revision. **Seen** = looked at read-only. **Pinned** =
+decided (ADR-005). Change a pin only with an entry in `docs/progress.md`.
+
+## Source pins
+| What | Revision | Status | Notes |
+| --- | --- | --- | --- |
+| Strata (fork base) | `Niko1221/Strata` main `dbb2d168cffa8cf793d9325358809d5263c7c6b0` (2026-11-10, v0.2.13, engine 0.1.59) | Pinned (ADR-011) | the fork `changh95/Strata` was identical at clone time; do not track upstream main, move the pin on purpose |
+| tt-metal | main `0de8c7f3` (2026-11-08) seen; the `qwen38_flash_next` demo exists from `v0.82.0-rc1` (added by `a39c0224bb`, fixed by `aef1ff923e`) | **TBD in M0** | absent from `v0.81.1`, so the ttnn 0.81.1 wheel has no demo; build from source |
+| tt-umd | `519b8eb` (0.9.17) seen in the docs recon | Seen | tt-smi on this host bundles `tt_umd 0.9.3` |
+| fnx | `LottoLottoLotto/Strata` branch `tt-p150` `b6326de8803f8e9c276f13dbeb88f0901f88634f` (2026-10-25) | Reference only | engine 0.1.40.4; 4,821 commits behind upstream; hard-codes `/dev/tenstorrent/0` |
+| sjettTT | `sjettTT/tt-qwen-3.8-flash-next` main `79472f411fa74a26817cb7c22e9f8c782a6a4e1a`; base tt-metal `28238f903b3c35d2f6c91c99d3d249b3db843076` | Reference only | not a GitHub fork; 71 files changed outside the model dir |
+| 8x P150 package | HF `changh95/qwen3.8-flash-next-p150x8` `6cd45f84d0d0e276375635f6a0f499edcceae16d` (built from fork commit `b8733f1f34fd1272610bbd55f6c750ec9bae7f38`, not on GitHub) | Reference only | weights `Qwen/Qwen3.8-Flash-Next@f5d08274bafd` |
+| Checkpoint | HF `Qwen/Qwen3.8-Flash-Next` `812d96e10a0dd82b69d749e68693698cf6c36daa` (2026-11-07) | Pinned for M1 | all 131 shards are identical at `f5d08274`, `de4b8e4d` and `812d96e1` (LFS oids compared) |
+| Qwen pack (M1.5) | `ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF` @ `ed59f92` (Strata's pin, `setup.py:97-105`); Q2_0 first, IQ3_S second | Proposed (ADR-013) | shard 1: 37.6 GB (Q2_0), 54.8 GB (IQ3_S); shard 2 (n-gram, IQ4_NL) 28.8 GB, shared by all tiers |
+| Strata's quality yardstick | `unsloth/Qwen3.8-Flash-Next-GGUF` @ `38bb39ee` (Q8_0) | Reference only | republished as Dynamic v3.1 on 2026-11-04 |
+| DeepSeek (later) | original `deepseek-ai/DeepSeek-V4.1-Flash-1017` @ `08c8657f` (Strata pins `1bae0e10`); packs `ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-GGUF` @ `cb02422c`, Coder `...-Coder-GGUF` @ `0b1d5da5` | Later phase (ADR-013) | 510 GB original (dense FP8, experts MXFP4); packs 72-155 GB |
+| Reference model code (Ref A) | `transformers >= 5.16.0`, `modeling_qwen4_exp.py` | Proposed | config.json says 5.8.0.dev0, which is misleading; MTP is in SGLang only |
+| Galaxy guide | Galaxy Blackhole Server User Guide v1.8 (2026-08-11) | Seen | its software versions look copied from the Wormhole guide: do not trust them |
+
+## Host stack (this Galaxy; read-only check 2026-11-10)
+| What | Value | Where read |
+| --- | --- | --- |
+| tt-kmd | 2.10.0 (`tenstorrent-dkms 2.10.0`); module params `dma_address_bits=0`, `max_devices=32`, `auto_reset_timeout=10`, `reset_limit=10`, `power_policy=Y` | `/sys/module/tenstorrent/`, `dpkg -l` |
+| Firmware bundle | 19.13.1.0 on all 8 tray-2 chips (`tt_m3app_fw_ver` reads 0.0.0.0) | `/sys/class/tenstorrent/tenstorrent!{8..15}/tt_fw_bundle_ver` |
+| tt-smi | 4.1.2 (`tt_umd 0.9.3`, `pyluwen 0.8.5`), tt-tools 1.4.1; not run so far | `/opt/tenstorrent/tt-tools/tt-smi/.venv` |
+| Kernel / boot | Linux 6.8.0-107-generic, `iommu=pt`, 111 IOMMU groups | `/proc/cmdline` |
+| IOMMU | AMD EPYC 9354P, AMD-Vi, default domain Passthrough; tray-2 chips are in single-device groups 101-108, `type=identity` | `/sys/kernel/iommu_groups/{101..108}/type`, boot log |
+| Host | 64 logical CPUs, 566 GiB RAM, `ulimit -l` 74,202,936 KiB, THP `madvise`, `HugePages_Total` 0 | `/proc`, `/sys` |
+| Card type | `galaxy-blackhole`, aiclk 800, axiclk 960 | sysfs, tray 2 only |
+| Docs' tested set | `tt-sw-manifest v7.0.0` (2026-11-06): KMD 2.11.0, FW 19.17.1, tt-smi 6.8.0, tt-flash 4.2.0, tt-metal v0.81.1 | docs recon |
+
+The host is older than the docs' tested set (risk R1 in `docs/phases.md`). We never flash or update it.

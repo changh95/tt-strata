@@ -1,0 +1,20 @@
+# Architecture decision records
+
+One file per decision. **Status** is *Accepted* (the owner decided or the brief fixed it), *Proposed* (our default; the
+owner has not answered yet) or *Superseded by ADR-nnn*. Change a decision by adding a new ADR, not by rewriting an old one.
+
+| ADR | Decision | Status |
+| --- | --- | --- |
+| [001](ADR-001-base-code.md) | Base code: upstream tt-metal demo for multi-chip, fnx kernels as design reference for single-chip | Proposed |
+| [002](ADR-002-protocol.md) | Protocol derived from the pinned `serve/server.py`, with citations | Accepted |
+| [003](ADR-003-expert-weights.md) | Expert weights: RTN bfp4_b first, GPTQ only via a CPU port | Accepted (no GPU); item 3 superseded by 013 |
+| [004](ADR-004-placement-plans.md) | Single-chip placement from routing traces, scored offline | Accepted |
+| [005](ADR-005-pins.md) | Pins in `PINS.md` | Accepted |
+| [006](ADR-006-host-tier.md) | Host tier: fnx-style pin of anonymous memory first; read-only mmap pin blocked by `iommu=pt` | Proposed |
+| [007](ADR-007-kv-and-tables.md) | KV in bfp8_b; embedding and n-gram tables on the host | Proposed |
+| [008](ADR-008-drafter.md) | Exactly one drafter per run; off in M1 | Proposed |
+| [009](ADR-009-residency-and-prefix-reuse.md) | Single-chip residency shrinks as KV grows; prefix reuse is mandatory | Accepted |
+| [010](ADR-010-execution-modes.md) | Execution modes: 1-chip tiered, 4-chip and 8-chip all-resident; 2 chips tiered | Proposed |
+| [011](ADR-011-fork-workflow.md) | Work in a Strata fork; additions live under `tt/`; nothing pushed without asking | Accepted |
+| [012](ADR-012-device-isolation.md) | Tray 2 only, BDF allowlist, lease launcher, hooks | Accepted |
+| [013](ADR-013-model-scope-and-weights.md) | Model scope and weight source: Qwen first, DeepSeek later; original BF16 first, then Strata's packs | Accepted |
