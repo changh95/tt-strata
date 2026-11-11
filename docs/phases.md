@@ -1,6 +1,6 @@
 # Phases
 
-Status 2026-11-11: M0 in progress. Done: Stages A, B and C (tt-metal built and tested; chips probed read-only, topology known, isolation shown). Open: Stage D (pin ladder, needs the owner's OK for sizes), Stage E (pack downloaded: verification pending), storage (R13). Where the owner did not answer a
+Status 2026-11-11: M0 in progress. Done: Stages A, B and C (tt-metal built and tested; chips probed read-only, topology known, isolation shown). Stage E done (pack verified, requantization measured). Stage D1 done (pin limits measured on the x8 chip: `docs/tt/host-pin.md`). Open: Stage D2 (host-read bandwidth through 2 MiB chunk pins; the x1 chip part waits until the owner confirms that the other tray owners are told, R15), storage (R13). Where the owner did not answer a
 question, the default stated in the matching ADR applies; ADRs marked *Proposed* are not yet confirmed.
 Every milestone starts in plan mode: restate the acceptance criteria and the files below, then wait for approval.
 
@@ -16,7 +16,7 @@ Every milestone starts in plan mode: restate the acceptance criteria and the fil
   would need a host change (boot parameter and reboot, or the kernel's per-group type switch, which needs the device
   unbound from its driver): owner only, not done.
 - **R3 Large pins can hang Blackhole.** tt-metal#56613: a pinned write of >= 768 MiB from file-backed `mmap` hangs (KMD
-  2.9.0 report). A hang can take tray 2 down. Test pin sizes in steps, on the x8 chip first, only with the owner's OK.
+  2.9.0 report). A hang can take tray 2 down. Test pin sizes in steps, on the x8 chip first, only with the owner's OK. **Measured 2026-11-11 (`docs/tt/host-pin.md`):** on this host a plain pin of ordinary memory is limited to one physically contiguous piece, 2 MiB on THP; 4 MiB failed with `-EINVAL`, so the ladder stopped there and 64 MiB to 1 GiB were not tried.
 - **R4 Shared machine.** Other agents use the other trays, the same host CPUs and the same kernel driver.
   `/dev/tenstorrent/*` is world-writable. Never touch or kill their processes.
 - **R5 UMD enumeration.** UMD briefly opens every chip's `/dev` node (reads BDF and attributes; no reset, no power vote),
@@ -62,7 +62,7 @@ Acceptance:
 3. Isolation smoke test: each chip, then a group, then all 8 at once. Evidence (strace of every open/ioctl on
    `/dev/tenstorrent/*`) that nothing outside the lease is accessed except the documented UMD enumeration open (R5).
 4. Host checks: kmd params, IOMMU mode, RLIMIT_MEMLOCK, THP and hugepages (read-only part done, see `PINS.md`); a pin test
-   only with the owner's OK (R3).
+   only with the owner's OK (R3). **Done 2026-11-11** (`docs/tt/host-pin.md`): the read-only pin gives `-EOPNOTSUPP`; a plain pin works up to one physically contiguous piece (2 MiB).
 5. Exact memory budget from the safetensors headers, as a script in `tt/tools/` (numbers in `docs/recon/2026-11-10.md`).
 6. fnx located: **done** (`LottoLottoLotto/Strata`, branch `tt-p150`).
 7. `docs/tt/protocol.md` from the pinned `serve/server.py`, with file:line for every line type.

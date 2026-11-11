@@ -1,0 +1,2 @@
+{"step":"open","node":"/dev/tenstorrent/13"}
+{"step":"plain_4k_pages","mib":4,"flags":0,"errno":22,"error":"Invalid argument","phys":"0x0","pin_ms":1.074,"thp_mib":0.0,"region_mib":4}

@@ -127,3 +127,12 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
 - `docs/tt/weights.md` (pack structure and name map), `docs/tt/requant-error.md` (measured on the CPU, no chip): the Q2_0 experts cost 7.5% relative weight error in bfp4_b (11.3% for a Gaussian, nothing zeroed) and 0.5% in bfp8_b; the dense
   tensors (Q3_K..Q6_K, IQ4_XS) lose 4-23% of their weights to zero in bfp4_b and need bfp8_b (0.7-0.9%). R11 is answered for the weights; the effect on the logits is the M1.5 gate.
 - Device-free evidence: `docs/tt/evidence/{pack-dequant-check,requant-error-q2_0}.json`; log of the measurement in `strata-data/logs/`; run recorded in `tt/bench/runs.jsonl` (mode `none`).
+
+## 2026-11-11: M0 Stage D1 done (what a host pin can be)
+- Raw KMD probe `tt/bench/pin_probe.c` on the x8 chip `0000:46:00.0` through `tt/tools/chip run --x8` under strace (no UMD, no tt-metal, no firmware or Ethernet contact; verdict of all four runs: node 13 only, no violation). Results in `docs/tt/host-pin.md`,
+  evidence `docs/tt/evidence/stage-d1-*.jsonl`: `PIN_PAGES_READ_ONLY` gives `-EOPNOTSUPP` (M0 item 4 done); a plain pin of 4 KiB pages gives `-EINVAL`; one THP (2 MiB) pins in 0.036 ms; **4 MiB of THP gives `-EINVAL`**; 32 separate 2 MiB pins over 64 MiB all work and
+  their physical addresses are unrelated (longest contiguous run 2 MiB). The ladder stopped at 4 MiB by design, so 64 MiB, 256 MiB and 1 GiB were not tried.
+- Cause, from the installed tt-kmd source (read before the run): on an identity IOMMU domain the driver accepts a pin only if the pages are physically contiguous (`memory.c:739-742`). This corrects ADR-006, which said a plain pin has no condition (amended).
+  Consequence: the host tier is a pool of 2 MiB pins plus a chunk table, unless the owner switches the chips to translated domains (not decided; options in `docs/tt/host-pin.md`).
+- Read from the tt-metal/UMD source, not yet run: UMD treats an identity domain as "IOMMU disabled" (`pci_device.cpp:103-109`), so `GetMemoryPinningParameters` returns zeros (`pinned_memory.cpp:457-459`); D2 shows what the pinned-memory API really does.
+- Next: D2, the host-read bandwidth through 2 MiB chunk pins with a Tensix NOC-read kernel on the x8 chip; the x1 part waits for the owner's confirmation that the other tray owners are told (R15).

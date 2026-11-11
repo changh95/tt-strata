@@ -1,6 +1,6 @@
 # ADR-006: Host tier (pinned host memory read by device kernels)
 
-Status: Proposed (Plan A needs no host change; Plan B would need an IOMMU change by the owner)
+Status: Proposed. Plan A (a pool of separate 2 MiB pins) needs no host change; Plan B would need an IOMMU change by the owner. Stage D1 measured the pin limits: `docs/tt/host-pin.md`.
 
 ## Context
 The brief's plan: expert pool files mmapped read-only and pinned with `TENSTORRENT_PIN_PAGES_READ_ONLY`
@@ -12,8 +12,9 @@ Facts found:
   `type=identity` (boot log: "Default domain type: Passthrough (set via kernel command line)", AMD-Vi). The installed
   tt-kmd 2.10.0 source returns `-EOPNOTSUPP` for `PIN_PAGES_READ_ONLY` when the device's domain is identity
   (`/usr/src/tenstorrent-2.10.0/memory.c:576-580` and `636-642`; the flag is documented at `ioctl.h:172`). So the
-  read-only pin fails today. Not yet functionally tested: M0 does one small probe through `tt/tools/chip`. Plain
-  `PIN_PAGES` (flags 0) has no IOMMU condition (`memory.c:636-642`). A translating domain needs a host change (boot
+  read-only pin fails today. Confirmed by the M0 probe on the x8 chip: `-EOPNOTSUPP` (`docs/tt/host-pin.md`). Plain
+  `PIN_PAGES` (flags 0) has no IOMMU condition, **but on an identity domain it needs physically contiguous pages** (`memory.c:739-742`;
+  measured on the x8 chip: 2 MiB ok, 4 MiB `-EINVAL`, longest contiguous run 2 MiB over 64 MiB of THP). An earlier version of this ADR said plain pins have no condition: that was wrong. A translating domain needs a host change (boot
   parameter and reboot, or the kernel's per-group type switch, which needs the device unbound from its driver): owner
   only, and not done.
 - The Blackhole 58-bit DMA cap is built into the installed tt-kmd 2.10.0 (`blackhole.c:814`, `enumerate.c:338-339`);
@@ -29,11 +30,11 @@ Facts found:
   2 MiB pages: 0. fnx's hugetlb tiers are therefore not available here: the pool can only be THP (`madvise`) or 4 KiB pages with a per-page bus-address table.
 
 ## Decision (default until the owner decides)
-- Plan A: fnx-style `PIN_PAGES` (flags 0) on **anonymous** memory (THP via `madvise`), pinned in steps, pool filled from
+- Plan A: fnx-style `PIN_PAGES` (flags 0) on **anonymous** memory (THP via `madvise`), pinned as **separate 2 MiB pins** (a pin must be physically contiguous on an identity domain, so one THP each) with a chunk table of bus addresses that the kernels read, pool filled from
   the pool files with `read()`; **no file-backed mmap pin** (R3). Each instance has its own pool copy (<= ~45 GB each;
   RAM is 566 GiB). The device path comes from the lease, never `/dev/tenstorrent/0`.
 - Plan B (only if the owner changes the IOMMU mode): read-only pin of mmapped files, one shared page-cache copy.
-- M0 measures host-read bandwidth with our own kernel on the x8 chip and one x1 chip before any design relies on it.
+- M0 measures host-read bandwidth with our own kernel on the x8 chip and one x1 chip before any design relies on it (Stage D1, the pin limits, is done: `docs/tt/host-pin.md`; D2, the bandwidth through 2 MiB chunks, is next).
 
 ## Consequences
 The "one page-cache copy shared by all instances" saving is lost under Plan A. The host-side n-gram table (102.4 GB) is
