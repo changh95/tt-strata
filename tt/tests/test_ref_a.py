@@ -1,0 +1,148 @@
+"""Ref A (tt/ref/ref_a.py, ref_oracle.py): item loading and the patch list need no torch; the head and the patched import need torch (run them with the
+demo's interpreter through `tt/tools/chip run --none`; under .venv-tt they skip)."""
+import importlib.util
+import json
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tt" / "ref"))
+import ref_a as A  # noqa: E402
+import ref_oracle as O  # noqa: E402
+import strata_tsv  # noqa: E402
+
+CHECKOUT = O.DEFAULT_ROOT / "models" / "demos" / "blackhole" / "qwen38_flash_next"
+needs_torch = pytest.mark.skipif(importlib.util.find_spec("torch") is None,
+                                 reason="torch is not installed in this interpreter (run with the demo's python through chip run --none)")
+
+
+# ----------------------------------------------------------------------------------------------- items
+def test_quality_set_of_strata_loads():
+    items = A.load_items(str(ROOT / "data" / "quant_quality" / "v1" / "set.ids.json"))
+    assert [i.name for i in items] == ["code", "docs", "english", "multilingual", "agent"]
+    assert all(len(i.ids) == 1000 for i in items)
+
+
+def test_jsonl_forms_limit_and_max_tokens(tmp_path):
+    p = tmp_path / "c.jsonl"
+    p.write_text("\n".join([json.dumps({"item_id": "a", "token_ids": [1, 2, 3, 4]}), json.dumps({"name": "b", "ids": [5, 6, 7]}), ""]))
+    items = A.load_items(str(p))
+    assert [(i.name, i.ids) for i in items] == [("a", [1, 2, 3, 4]), ("b", [5, 6, 7])]
+    cut = A.load_items(str(p), limit=1, max_tokens=2)
+    assert [(i.name, i.ids) for i in cut] == [("a", [1, 2])]
+
+
+@pytest.mark.parametrize("rows, why", [
+    ([{"name": "a", "ids": [1]}], "fewer than 2"),
+    ([{"name": "a", "ids": [1, 2]}, {"name": "a", "ids": [3, 4]}], "unique"),
+    ([{"name": "a"}], "neither"),
+])
+def test_bad_items_are_refused(tmp_path, rows, why):
+    p = tmp_path / "x.jsonl"
+    p.write_text("\n".join(json.dumps(r) for r in rows))
+    with pytest.raises(ValueError, match=why):
+        A.load_items(str(p))
+
+
+def test_digest_depends_on_names_and_ids():
+    a = [A.Item("x", [1, 2, 3])]
+    assert A.items_digest(a) == A.items_digest([A.Item("x", [1, 2, 3])])
+    assert A.items_digest(a) != A.items_digest([A.Item("x", [1, 2, 4])]) != A.items_digest([A.Item("y", [1, 2, 3])])
+
+
+def test_the_demos_own_corpus_loads_as_items():
+    p = CHECKOUT / "tools" / "reference" / "corpus-q38-ref-v1.jsonl"
+    if not p.exists():
+        pytest.skip("the pinned checkout is not on this machine")
+    items = A.load_items(str(p))
+    assert len(items) == 36 and "acceptance-json" in [i.name for i in items]
+
+
+# ----------------------------------------------------------------------------------------------- the patch list
+@pytest.mark.skipif(not CHECKOUT.exists(), reason="the pinned tt-metal checkout is not on this machine")
+def test_every_patch_applies_exactly_once_to_the_pinned_sources():
+    assert O.check_patches() == []
+
+
+def test_a_patch_that_does_not_match_is_reported(tmp_path, monkeypatch):
+    monkeypatch.setattr(O, "PATCHES", [("tt.model", "this text is not in the file", "x")])
+    d = tmp_path / "models/demos/blackhole/qwen38_flash_next/tt"
+    d.mkdir(parents=True)
+    (d / "model.py").write_text("x = 1\n")
+    problems = O.check_patches(tmp_path)
+    assert len(problems) == 1 and "found 0 times" in problems[0]
+
+
+def test_every_patch_only_turns_a_bf16_guard_into_an_fp32_guard():
+    for mod, old, new in O.PATCHES:
+        assert "torch.bfloat16" in old and "torch.float32" in new and "torch.bfloat16" not in new, (mod, old)
+
+
+# ----------------------------------------------------------------------------------------------- torch
+@needs_torch
+def test_topk_rows_equals_a_naive_full_softmax():
+    import torch
+    g = torch.Generator().manual_seed(0)
+    h = torch.randn(70, 16, generator=g)
+    w = torch.randn(500, 16, generator=g)
+    targets = torch.randint(0, 500, (70,), generator=g)
+    top_ids, top_lp, tgt, end = A.topk_rows(h, w, targets, im_end=7, k=64, chunk=32)       # 70 rows: chunks of 32, 32, 6
+    lp = torch.log_softmax(h @ w.T, dim=-1)
+    v, i = torch.topk(lp, 64, dim=-1)
+    assert torch.equal(top_ids, i) and torch.allclose(top_lp, v, atol=1e-5)
+    assert torch.allclose(tgt, lp.gather(1, targets.view(-1, 1)).squeeze(1), atol=1e-5)
+    assert torch.allclose(end, lp[:, 7], atol=1e-5)
+    assert (top_lp[:, :-1] >= top_lp[:, 1:]).all()                                      # most likely first
+
+
+@needs_torch
+def test_rows_feed_the_tsv_writer_and_quant_quality(tmp_path):
+    import torch
+    sys.path.insert(0, str(ROOT / "tools"))
+    qq = pytest.importorskip("quant_quality")
+    g = torch.Generator().manual_seed(1)
+    h, w = torch.randn(9, 8, generator=g), torch.randn(300, 8, generator=g)
+    tgt = torch.randint(0, 300, (9,), generator=g)
+    t = A.topk_rows(h, w, tgt, im_end=5)
+    path = str(tmp_path / "r.tsv")
+    strata_tsv.write(path, [("s", list(A.rows_of(0, tgt.tolist(), *t)))])
+    run = qq.read_run(path)
+    res = qq.compare(run, run)["all"]
+    assert res["positions"] == 9 and res["top1"] == 1.0 and res["kl"] == pytest.approx(0.0, abs=1e-9)
+
+
+@needs_torch
+def test_causal_mask_hides_the_future():
+    import torch
+    m = A.causal_mask(4)
+    assert m.shape == (1, 1, 4, 4) and m.dtype == torch.float32
+    assert (m[0, 0] == 0).tolist() == [[True, False, False, False], [True, True, False, False], [True, True, True, False], [True, True, True, True]]
+
+
+@needs_torch
+@pytest.mark.skipif(not CHECKOUT.exists(), reason="the pinned tt-metal checkout is not on this machine")
+def test_patched_import_takes_fp32_rope_and_refuses_bf16_without_importing_ttnn():
+    code = textwrap.dedent(f"""
+        import sys, types, importlib
+        sys.path.insert(0, {str(ROOT / 'tt' / 'ref')!r})
+        import ref_oracle, torch
+        ref_oracle.install()
+        model = importlib.import_module(ref_oracle.PKG + ".tt.model")
+        cfg = types.SimpleNamespace(max_position_embeddings=64, qsa_rope_dim=8, rope_theta=1e7)
+        cos, sin = model.text_rope(cfg, batch=1, length=5, dtype=torch.float32)
+        assert cos.dtype == torch.float32 and cos.shape == (1, 5, 8)
+        try:
+            model.text_rope(cfg, batch=1, length=5, dtype=torch.bfloat16)
+        except ValueError as e:
+            assert "FP32" in str(e)
+        else:
+            raise SystemExit("bf16 RoPE was accepted")
+        assert "ttnn" not in sys.modules
+        print("ok")
+    """)
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "TT_VISIBLE_DEVICES": "", "PYTHONPATH": str(O.DEFAULT_ROOT)})
+    assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr[-800:]
