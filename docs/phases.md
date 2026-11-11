@@ -1,6 +1,6 @@
 # Phases
 
-Status 2026-11-11: M0 in progress. Done: Stages A, B and C (tt-metal built and tested; chips probed read-only, topology known, isolation shown). Stage E done (pack verified, requantization measured). Stage D1 done (pin limits measured on the x8 chip: `docs/tt/host-pin.md`). Stage D2 done (x8 chip: 28.4 GB/s host read, `docs/tt/host-read.md`; the x1 bandwidth was dropped by the owner). All twelve M0 items have their evidence; open: storage (R13) and the M0 closeout. Where the owner did not answer a
+Status 2026-11-11: M0 closed (local tag `m0`, pushed to the private tt-strata); M1 plan approved, Stage A under way. M0 record: done: Stages A, B and C (tt-metal built and tested; chips probed read-only, topology known, isolation shown). Stage E done (pack verified, requantization measured). Stage D1 done (pin limits measured on the x8 chip: `docs/tt/host-pin.md`). Stage D2 done (x8 chip: 28.4 GB/s host read, `docs/tt/host-read.md`; the x1 bandwidth was dropped by the owner). All twelve M0 items have their evidence; open: storage (R13) and the M0 closeout. Where the owner did not answer a
 question, the default stated in the matching ADR applies; ADRs marked *Proposed* are not yet confirmed.
 Every milestone starts in plan mode: restate the acceptance criteria and the files below, then wait for approval.
 
@@ -42,7 +42,7 @@ Every milestone starts in plan mode: restate the acceptance criteria and the fil
   Q2_0). Four 7 TB NVMe drives and one 894 GB NVMe are present but unmounted; their content is unknown and they were not touched. The
   owner decides (`docs/tt/reference-plan.md`). It blocks M1's weight cache and Ref A, not Stages A, C or E. Update 2026-11-11: `lsblk -f` shows
   `ceph_bluestore` on all five unmounted drives, so they belong to someone's Ceph storage and are not available; `/` is the only usable filesystem. The demo
-  alone needs about 452 GB (checkpoint 360 + BF4 expert cache 69 + other caches 23) and the pack 66 GB more: short by about 130-195 GB.
+  alone needs about 452 GB (checkpoint 360 + BF4 expert cache 69 + other caches 23) and the pack 66 GB more: short by about 130-195 GB. Update 2026-11-11 (M1): after the owner-approved deletions free space is 525 GB, enough for the demo's steady state (about 452-460 GB) with about 65 GB of margin; the pack (62 GB) is on disk too. Check `df` before each large step.
 - **R14 The demo's launcher can reach another tray.** `tools/run_qwen38_chat_server.sh` with the `p150-line` profile and no `--devices` exports `0,1,2,3` = the first four
   chips in BDF order (tray 1), and `--devices` assumes node number = index (`docs/tt/tt-metal-pin.md`). We never run the launcher: `qwen38_chat_server.py` starts through `tt/tools/chip`
   with a custom hardware-profile table holding BDF tokens. The demo also pins HF revision `f5d08274bafd` (it refuses `main`'s tokenizer files), and `--prepare-only` (BF4 cache build) opens the
