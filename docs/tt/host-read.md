@@ -41,5 +41,5 @@ Evidence: `docs/tt/evidence/stage-d2*.jsonl`; strace logs in `/home/ttuser/exper
 
 ## Limits
 One x8 chip, one host load at that moment (other agents share the CPUs and memory); one sample per point; page and batch swept only partly (page 16 KiB fully, 4 KiB and 1 KiB with batch 8); cores 1-16 in row order starting at `(0, 0)`; one kernel (`RISCV_0`) per core, nothing else running on the chip;
-the x1 chip is not measured (it waits for the owner's word on notifying the other tray owners: `docs/tt/ethernet-r15.md`); a pool of at most 256 MiB (the runtime-argument limit of 341 words allows 128 chunks per kernel; a larger pool needs the table in L1 or DRAM);
+the x1 chip is not measured and will not be (owner's decision 2026-11-11: users run x16 or x8; x1 chips are for build and hang checks only); a pool of at most 256 MiB (the runtime-argument limit of 341 words allows 128 chunks per kernel; a larger pool needs the table in L1 or DRAM);
 the P150 desktop (Gen5 x16) is not measured and may be higher.

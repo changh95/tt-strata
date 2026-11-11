@@ -1,6 +1,6 @@
 # Phases
 
-Status 2026-11-11: M0 in progress. Done: Stages A, B and C (tt-metal built and tested; chips probed read-only, topology known, isolation shown). Stage E done (pack verified, requantization measured). Stage D1 done (pin limits measured on the x8 chip: `docs/tt/host-pin.md`). Stage D2 done for the x8 chip (28.4 GB/s host read, `docs/tt/host-read.md`). Open: Stage D2 on one x1 chip (waits until the owner confirms that the other tray owners are told, R15), storage (R13). Where the owner did not answer a
+Status 2026-11-11: M0 in progress. Done: Stages A, B and C (tt-metal built and tested; chips probed read-only, topology known, isolation shown). Stage E done (pack verified, requantization measured). Stage D1 done (pin limits measured on the x8 chip: `docs/tt/host-pin.md`). Stage D2 done (x8 chip: 28.4 GB/s host read, `docs/tt/host-read.md`; the x1 bandwidth was dropped by the owner). All twelve M0 items have their evidence; open: storage (R13) and the M0 closeout. Where the owner did not answer a
 question, the default stated in the matching ADR applies; ADRs marked *Proposed* are not yet confirmed.
 Every milestone starts in plan mode: restate the acceptance criteria and the files below, then wait for approval.
 
@@ -67,7 +67,7 @@ Acceptance:
 6. fnx located: **done** (`LottoLottoLotto/Strata`, branch `tt-p150`).
 7. `docs/tt/protocol.md` from the pinned `serve/server.py`, with file:line for every line type.
 8. Host-read microbenchmark with our own kernel on the x8 chip (`0000:46:00.0`) and one x1 chip; compare with the
-   reported 6.2-6.5 GB/s (x8) and 1.46 GB/s (x1) from tt-metal#64622. **x8 part done 2026-11-11** (`docs/tt/host-read.md`): 28.4 GB/s on the x8 chip (Gen5 x8) through 2 MiB chunk pins, all samples verified; the x1 chip waits for the owner to confirm that the other tray owners are told (R15).
+   reported 6.2-6.5 GB/s (x8) and 1.46 GB/s (x1) from tt-metal#64622. **x8 part done 2026-11-11** (`docs/tt/host-read.md`): 28.4 GB/s on the x8 chip (Gen5 x8) through 2 MiB chunk pins, all samples verified; **the x1 bandwidth is dropped (owner, 2026-11-11): users run x16 or x8, so x1 chips serve only build and hang checks; opening one still needs the owner's word that the other tray owners are told (R15).**
 9. Pin tt-metal (ADR-001, ADR-005): build from source in a directory outside the repo with at most 16 threads, run the demo's
    device-free tests, and list which of sjettTT's tt-metal patches are already upstream. Decide Python vs C++ for the
    engine process.

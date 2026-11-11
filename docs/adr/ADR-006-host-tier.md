@@ -34,7 +34,7 @@ Facts found:
   the pool files with `read()`; **no file-backed mmap pin** (R3). Each instance has its own pool copy (<= ~45 GB each;
   RAM is 566 GiB). The device path comes from the lease, never `/dev/tenstorrent/0`.
 - Plan B (only if the owner changes the IOMMU mode): read-only pin of mmapped files, one shared page-cache copy.
-- M0 measures host-read bandwidth with our own kernel on the x8 chip and one x1 chip before any design relies on it (Stage D1, the pin limits, is done: `docs/tt/host-pin.md`. Stage D2, x8 chip: **28.4 GB/s** through 2 MiB chunk pins with at least 2 cores and 16 KiB reads (4 cores at 4 KiB; 12.9 GB/s at 1 KiB), `docs/tt/host-read.md`; the x1 chip is not measured yet).
+- M0 measures host-read bandwidth with our own kernel on the x8 chip before any design relies on it (Stage D1, the pin limits, is done: `docs/tt/host-pin.md`. Stage D2, x8 chip: **28.4 GB/s** through 2 MiB chunk pins with at least 2 cores and 16 KiB reads (4 cores at 4 KiB; 12.9 GB/s at 1 KiB), `docs/tt/host-read.md`; the x1 chip is not measured and will not be: the owner dropped the x1 bandwidth on 2026-11-11, because users run x16 or x8; x1 chips are for build and hang checks only).
 
 ## Consequences
 The "one page-cache copy shared by all instances" saving is lost under Plan A. The host-side n-gram table (102.4 GB) is

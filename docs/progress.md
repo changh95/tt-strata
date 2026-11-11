@@ -144,3 +144,8 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
   All 43 correctness checks (first and last 1 KiB of every chunk) matched. Arithmetic, not decode: reading all 10 experts of 48 layers (1.327 GB per token) from the host at this rate takes 46.7 ms, so about 21 tokens/s at most on the x8 chip without an on-chip expert cache.
 - tt-metal facts seen by running: `GetMemoryPinningParameters` = `{0, 0, false, false}` and `IOMMU: disabled` (identity domain), yet 2 MiB `PinnedMemory::Create(map_to_noc=true)` works and the kernel reads the right bytes.
 - The x1 part of Stage D2 is not done: opening a chip with outward links resets and reloads its Ethernet cores (R15). It waits for the owner's word that the other tray owners are told. The notice text is in `docs/tt/notice-tray-owners.md`.
+
+## 2026-11-11: owner decision, no x1 bandwidth measurement
+- The owner dropped the x1 part of M0 item 8: most users run x16 or x8, so x1 chips are used only for build and hang checks, not for performance numbers. The x1 reference value (1.46 GB/s, tt-metal#64622) stays a reference only; nothing of ours is measured on x1.
+- Opening any chip with outward links (an x1 functional check, or a multi-chip line) still waits for the owner's confirmation that the other tray owners are told (R15, draft in `docs/tt/notice-tray-owners.md`).
+- With this, every M0 acceptance item has its evidence (items 1-12 in `docs/phases.md`); the M0 closeout (tag `m0`) and the M1 plan are next, and the M1 plan is shown to the owner before any M1 work.
