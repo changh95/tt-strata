@@ -35,6 +35,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--cache-root", help="the demo's cache root (BF4 expert cache, component caches, JIT cache)")
     d.add_argument("--allocated-context", type=int, default=32768, help="tokens of KV the chain allocates (usable: this minus 64)")
     d.add_argument("--mesh-descriptor", default=str(HERE.parent / "serve" / "line-1x4-2links.textproto"))
+    d.add_argument("--score", help="instead of serving: teacher-force the items of this file (quality set or JSONL, see tt/ref/ref_a.py) and write the quality TSV")
+    d.add_argument("--score-out", help="TSV path for --score (Ref A's format: tools/quant_quality.py compare reads it)")
+    d.add_argument("--score-max-tokens", type=int, help="cut every item to this many tokens")
+    d.add_argument("--score-limit", type=int, help="score only the first N items")
     f = p.add_argument_group("fake backend (tests)")
     f.add_argument("--fake-token-ms", type=float, default=0.0)
     f.add_argument("--fake-prefill-ms", type=float, default=0.0, help="ms per prompt token")
@@ -78,6 +82,42 @@ def relaunch_under_lease(ns: argparse.Namespace, argv: list[str]) -> int:
         return 2
 
 
+def demo_environment(ns: argparse.Namespace) -> None:
+    """The demo's environment for this process (what its launcher script exports), without overriding what the run-config already set. Before the device library is imported."""
+    sys.path.insert(0, str(HERE.parent / "serve"))
+    import demo_env
+    cache_root = Path(ns.cache_root or demo_env.DATA / "tt-cache")
+    run_dir = cache_root / "runs" / f"engine-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
+    for k, v in demo_env.env(cache_root, run_dir).items():
+        if k != "PYTHONPATH":
+            os.environ.setdefault(k, v)
+    for d in (run_dir / "tmp", run_dir / "metal-logs", cache_root / "jit-cache"):
+        d.mkdir(parents=True, exist_ok=True)
+    os.environ["TT_MESH_GRAPH_DESC_PATH"] = ns.mesh_descriptor
+
+
+def run_score(ns: argparse.Namespace, backend, log) -> int:
+    if ns.backend != "demo":
+        print("strata-tt-engine: --score needs the demo backend (a session that can teacher-force)", file=sys.stderr)
+        return 2
+    if not ns.score_out:
+        print("strata-tt-engine: --score needs --score-out", file=sys.stderr)
+        return 2
+    sys.path.insert(0, str(HERE.parent / "ref"))
+    import ref_a
+    import engine_score
+    import strata_tsv
+    items = ref_a.load_items(ns.score, ns.score_limit, ns.score_max_tokens)
+    backend.start(log)
+    try:
+        segments = engine_score.score_items(backend.session, items, log)
+    finally:
+        backend.close()
+    counts = strata_tsv.write(ns.score_out, segments)
+    log(f"wrote {ns.score_out}: {counts}")
+    return 0
+
+
 def run_serve(ns: argparse.Namespace) -> int:
     import engine_protocol as protocol
     out = protocol.claim_stdout()                             # before anything that may print
@@ -86,7 +126,20 @@ def run_serve(ns: argparse.Namespace) -> int:
     def log(msg: str) -> None:
         print(f"[tt-engine {time.monotonic() - t0:8.1f}s] {msg}", file=sys.stderr, flush=True)
 
+    if ns.backend == "demo":
+        demo_environment(ns)
     backend = make_backend(ns)
+    if ns.score:
+        rc = 1
+        try:
+            rc = run_score(ns, backend, log)
+        finally:
+            try:
+                import chiplib
+                chiplib.record_end(rc)
+            except Exception:                                 # noqa: BLE001
+                pass
+        return rc
     eng = protocol.Engine(backend, sys.stdin, protocol.LineWriter(out), log)
     rc = 1
     try:

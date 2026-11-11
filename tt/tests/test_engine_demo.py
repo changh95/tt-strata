@@ -1,0 +1,306 @@
+"""The `demo` backend (tt/engine/engine_demo.py) with an injected runtime and a fake session: everything except the device recipe, device-free.
+
+The device recipe (`DeviceRuntime.open`) is written from the demo's code and runs for the first time in stage D/E; these tests pin down the contract around it:
+sampling mapping, the stop token, finish reasons, RESUME, progress hook wiring, error classes and the cleanup flag.
+"""
+import io
+import os
+import threading
+import time
+from dataclasses import dataclass
+from types import SimpleNamespace
+
+import pytest
+
+import engine_demo as D
+import engine_protocol as P
+from engine_backend import GenRequest, Sampling
+
+
+@dataclass
+class FakeParams:
+    temperature: float
+    top_p: float
+    top_k: int
+    presence_penalty: float
+    seed: int
+    min_p: float
+    frequency_penalty: float
+    repetition_penalty: float
+
+
+@dataclass
+class FakeRequest:
+    parameters: FakeParams
+
+
+class FakeSession:
+    context_limit = 100
+    poisoned = False
+
+    def __init__(self, script=(), finish="length", fail=None):
+        self.committed, self.progress, self.calls = [], None, []
+        self.script, self.finish, self.fail = list(script), finish, fail
+
+    def reusable_prefix(self, ids):
+        c = self.committed
+        return (len(c), "extends") if c and list(ids[: len(c)]) == c else (0, "reset")
+
+    def complete(self, ids, max_tokens, *, stop_ids, on_token, should_stop, sampling, speculative):
+        self.calls.append(dict(ids=list(ids), max_tokens=max_tokens, stop_ids=stop_ids, sampling=sampling, speculative=speculative))
+        if self.fail:
+            raise self.fail
+        reused = self.reusable_prefix(ids)[0]
+        total = len(ids) - 1
+        if self.progress and total:
+            for done in range(min(32, total), total + 1, 32):
+                self.progress(reused + done if reused + done <= total else total, total)
+            self.progress(total, total)
+        out = []
+        for t in self.script:
+            if should_stop():
+                self.committed = list(ids) + out
+                return SimpleNamespace(token_ids=out, finish_reason=should_stop(), prefix_reused=reused)
+            if self.finish == "stop" and t == self.script[-1]:
+                out.append(t)                                        # the stop token is returned but on_token is not called for it
+                break
+            on_token(t)
+            out.append(t)
+        self.committed = list(ids) + out
+        return SimpleNamespace(token_ids=out, finish_reason=self.finish, prefix_reused=reused)
+
+
+class FakeRuntime:
+    def __init__(self, session, replay=None, info=None):
+        self.session, self.closed = session, None
+        self._replay = {"gate_pass": True, "prompts": [{"divergence_index": None}], "summary": "ok"} if replay is None else replay
+        self._info = info or {"line": "tray2-test"}
+
+    def sampling_modules(self):
+        return SimpleNamespace(Parameters=FakeParams, Request=FakeRequest, MAX_SEED=(1 << 63) - 1)
+
+    def open(self, log):
+        def close(uncertain):
+            self.closed = uncertain
+        return D._Opened(self.session, close, self._info, self._replay)
+
+
+def backend(session, **kw):
+    rt = FakeRuntime(session, **kw)
+    b = D.DemoBackend(SimpleNamespace(allocated_context=32768), runtime=rt)
+    return b, rt
+
+
+class Hk:
+    def __init__(self, stop_after=None):
+        self.tokens, self.progress, self.polls, self.stop_after = [], [], 0, stop_after
+
+    def on_progress(self, done, total):
+        self.progress.append((done, total))
+
+    def on_token(self, t):
+        self.tokens.append(t)
+
+    def should_stop(self):
+        self.polls += 1
+        return "cancel" if self.stop_after is not None and len(self.tokens) >= self.stop_after else None
+
+
+def req(ids=(1, 2, 3), max_new=4, sampling=None):
+    return GenRequest(max_new=max_new, ids=list(ids), sampling=sampling, keys={})
+
+
+def test_start_takes_the_context_from_the_session_and_reports_the_replay():
+    b, rt = backend(FakeSession())
+    info = b.start(lambda m: None)
+    assert b.context == 100 and info["backend"] == "demo" and info["ctx"] == 100 and info["line"] == "tray2-test" and info["mesh"] == "1x4"
+    b.close()
+    assert rt.closed is False
+
+
+def test_a_failed_startup_replay_stops_the_engine():
+    b, _ = backend(FakeSession(), replay={"gate_pass": False, "prompts": [], "summary": "json diverged at 40"})
+    with pytest.raises(D.DemoStartupError, match="json diverged at 40"):
+        b.start(lambda m: None)
+
+
+def test_greedy_request_passes_the_demos_defaults_and_streams_tokens():
+    s = FakeSession(script=[11, 12, 13])
+    b, _ = backend(s)
+    b.start(lambda m: None)
+    h = Hk()
+    r = b.generate(req(max_new=3), h)
+    assert h.tokens == [11, 12, 13] and r.finish == "length" and r.stop_token is None
+    c = s.calls[0]
+    assert c["sampling"] is None and c["speculative"] is False and c["stop_ids"] == (248046, 248044) and c["max_tokens"] == 3
+
+
+def test_the_stop_token_comes_back_as_stop_token_not_through_on_token():
+    s = FakeSession(script=[11, 12, 248046], finish="stop")
+    b, _ = backend(s)
+    b.start(lambda m: None)
+    h = Hk()
+    r = b.generate(req(max_new=10), h)
+    assert h.tokens == [11, 12] and r.finish == "stop" and r.stop_token == 248046
+
+
+def test_should_stop_ends_the_request_as_cancel():
+    s = FakeSession(script=[1, 2, 3, 4, 5, 6])
+    b, _ = backend(s)
+    b.start(lambda m: None)
+    h = Hk(stop_after=2)
+    r = b.generate(req(max_new=6), h)
+    assert r.finish == "cancel" and h.tokens == [1, 2]
+
+
+def test_plan_is_the_sessions_reusable_prefix_and_reuse_is_reported():
+    s = FakeSession(script=[5, 6])
+    b, _ = backend(s)
+    b.start(lambda m: None)
+    b.generate(req(ids=(1, 2, 3), max_new=2), Hk())
+    assert b.plan([1, 2, 3, 5, 6, 9]) == 5 and b.plan([7, 7]) == 0
+    r = b.generate(req(ids=(1, 2, 3, 5, 6, 9), max_new=2), Hk())
+    assert r.reused == 5
+
+
+def test_progress_callback_is_set_for_the_request_and_cleared_after():
+    s = FakeSession(script=[1])
+    b, _ = backend(s)
+    b.start(lambda m: None)
+    h = Hk()
+    b.generate(req(ids=list(range(1, 90)), max_new=1), h)
+    assert h.progress and h.progress[-1] == (88, 88) and all(d <= t for d, t in h.progress)
+    assert s.progress is None
+
+
+def test_sampling_is_mapped_field_by_field_and_a_missing_seed_is_filled():
+    s = FakeSession(script=[1])
+    b, _ = backend(s)
+    b.start(lambda m: None)
+    b.generate(req(sampling=Sampling(temperature=0.7, top_p=0.8, min_p=0.05, top_k=20, penalty_repeat=1.1, penalty_freq=0.2, penalty_present=1.5, seed=9)), Hk())
+    p = s.calls[0]["sampling"].parameters
+    assert (p.temperature, p.top_p, p.top_k, p.presence_penalty, p.seed, p.min_p, p.frequency_penalty, p.repetition_penalty) == (0.7, 0.8, 20, 1.5, 9, 0.05, 0.2, 1.1)
+    b.generate(req(sampling=Sampling(temperature=1.0)), Hk())
+    seed = s.calls[1]["sampling"].parameters.seed
+    b.generate(req(sampling=Sampling(temperature=1.0)), Hk())
+    assert 0 <= seed < 1 << 63 and seed != s.calls[2]["sampling"].parameters.seed
+
+
+def test_max_new_zero_is_an_invalid_request():
+    b, _ = backend(FakeSession())
+    b.start(lambda m: None)
+    with pytest.raises(ValueError, match="at least 1"):
+        b.generate(req(max_new=0), Hk())
+
+
+def test_a_request_error_is_a_value_error_and_does_not_taint_the_device():
+    b, rt = backend(FakeSession(fail=ValueError("context_length_exceeded")))
+    b.start(lambda m: None)
+    with pytest.raises(ValueError):
+        b.generate(req(), Hk())
+    b.close()
+    assert rt.closed is False
+
+
+def test_a_device_failure_taints_the_cleanup():
+    s = FakeSession(fail=RuntimeError("device timeout"))
+    s.poisoned = True
+    b, rt = backend(s)
+    b.start(lambda m: None)
+    with pytest.raises(RuntimeError):
+        b.generate(req(), Hk())
+    b.close()
+    assert rt.closed is True                                         # the demo's cleanup skips chain.close and the program-cache clear when uncertain
+
+
+def test_an_error_finish_reason_is_fatal():
+    s = FakeSession(script=[300000], finish="error")
+    b, rt = backend(s)
+    b.start(lambda m: None)
+    with pytest.raises(RuntimeError, match="outside the tokenizer"):
+        b.generate(req(), Hk())
+    b.close()
+    assert rt.closed is True
+
+
+# ----------------------------------------------------------------------------------------------- with the protocol layer
+class Harness:
+    """The protocol Engine in a thread on pipes, with the demo backend and a fake session."""
+
+    def __init__(self, backend):
+        r, w = os.pipe()
+        self.stdin_w = os.fdopen(w, "w", buffering=1)
+        self.out = io.StringIO()
+        self.engine = P.Engine(backend, os.fdopen(r, "r"), P.LineWriter(self.out), lambda m: None)
+        self.rc = None
+        self.thread = threading.Thread(target=lambda: setattr(self, "rc", self.engine.serve()), daemon=True)
+        self.thread.start()
+
+    def lines(self):
+        return self.out.getvalue().splitlines()
+
+    def wait_for(self, prefix, timeout=10):
+        t = time.monotonic() + timeout
+        while time.monotonic() < t:
+            if any(l.startswith(prefix) for l in self.lines()):
+                return
+            time.sleep(0.01)
+        raise AssertionError(f"no {prefix!r} in {self.lines()}")
+
+    def finish(self):
+        self.stdin_w.write("STOP\nQUIT\n")
+        self.stdin_w.flush()
+        self.thread.join(10)
+        return self.rc
+
+
+def test_the_protocol_layer_and_the_demo_backend_agree_on_stop_token_resume_and_done():
+    s = FakeSession(script=[40, 41, 248046], finish="stop")
+    b, rt = backend(s)
+    h = Harness(b)
+    h.wait_for("READY")
+    assert h.lines()[-1] == "READY 100 stop"
+    h.stdin_w.write("GEN 10 1,2,3\n")
+    h.wait_for("DONE")
+    lines = h.lines()
+    assert [l for l in lines if l.startswith("T ")] == ["T 40", "T 41", "T 248046"]
+    done = [l for l in lines if l.startswith("DONE")][0].split()
+    assert done[1] == "3" and done[2] == "3" and done[5] == "stop" and len(done) == 9
+    assert h.finish() == 0 and rt.closed is False
+
+
+def test_a_fatal_session_error_ends_with_err_fatal_exit_3_and_an_uncertain_close():
+    s = FakeSession(fail=RuntimeError("fabric timeout"))
+    s.poisoned = True
+    b, rt = backend(s)
+    h = Harness(b)
+    h.wait_for("READY")
+    h.stdin_w.write("GEN 4 1,2,3\n")
+    h.wait_for("ERR fatal GPU error")
+    h.thread.join(10)
+    assert h.rc == 3 and rt.closed is True
+
+
+# ----------------------------------------------------------------------------------------------- the session subclass
+def test_engine_session_reports_progress_with_the_alignment_steps_and_polls_every_chunk():
+    seen = {}
+
+    class Base:
+        def __init__(self):
+            self.committed = [0] * 5
+
+        def _prefill_chunked(self, token_ids, following_token, should_stop, vision=None, *, between_chunks=None, event_rows=None):
+            seen["event_rows"] = event_rows
+            between_chunks(128, 256)
+            return "result"
+
+    sess_mod = SimpleNamespace(Qwen38ChatSession=Base)
+    driver = SimpleNamespace(alignment_steps=lambda start, count: 27 if start == 5 else 0)
+    cls = D._engine_session_class(sess_mod, driver)
+    s = cls()
+    calls = []
+    s.progress = lambda done, total: calls.append((done, total))
+    assert s._prefill_chunked(list(range(300)), 7, lambda: None) == "result"
+    assert calls == [(27 + 128, 300)] and seen["event_rows"] == 32                    # the demo's default is every 4 chunks; we ask for every chunk
+    s.progress = None
+    s._prefill_chunked(list(range(300)), 7, lambda: None)                              # no callback set: nothing raised
