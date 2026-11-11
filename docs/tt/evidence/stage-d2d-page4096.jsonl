@@ -1,0 +1,35 @@
+2026-11-11 04:58:46.828 | info     |          Device | Opening user mode device driver (tt_cluster.cpp:252)
+2026-11-11 04:58:46.828 | info     |             UMD | Cluster constructor started. (cluster.cpp:434)
+2026-11-11 04:58:46.842 | info     |             UMD | Creating TopologyDiscovery for architecture: blackhole (topology_discovery.cpp:137)
+2026-11-11 04:58:46.842 | info     |             UMD | Starting topology discovery. (topology_discovery.cpp:156)
+2026-11-11 04:58:46.862 | info     |             UMD | Established firmware bundle version: 19.13.1 (topology_discovery.cpp:700)
+2026-11-11 04:58:46.862 | info     |             UMD | Completed topology discovery. (topology_discovery.cpp:161)
+2026-11-11 04:58:46.876 | warning  |             UMD | Board 0x47331831011 has 1 chips, but expected 32 chips for board type ubb_blackhole. (cluster_descriptor.cpp:1299)
+2026-11-11 04:58:47.637 | info     |             UMD | Opening local chip ids/PCIe ids: {0}/[13] and remote chip ids {} (cluster.cpp:174)
+2026-11-11 04:58:47.638 | info     |             UMD | IOMMU: disabled (cluster.cpp:148)
+2026-11-11 04:58:47.638 | info     |             UMD | KMD version: 2.10.0 (cluster.cpp:151)
+2026-11-11 04:58:47.638 | info     |             UMD | Cluster constructor completed. (cluster.cpp:893)
+2026-11-11 04:58:47.639 | info     |             UMD | Starting devices in cluster (cluster.cpp:1482)
+2026-11-11 04:58:47.671 | info     |             UMD | Starting devices in cluster completed. (cluster.cpp:1491)
+2026-11-11 04:58:48.592 | info     |     Distributed | Using auto discovery to generate mesh graph. (metal_env.cpp:571)
+2026-11-11 04:58:48.592 | info     |     Distributed | Constructing control plane using auto-discovery (no mesh graph descriptor). (metal_env.cpp:624)
+2026-11-11 04:58:48.593 | warning  |          Fabric | No Physical Grouping Descriptor file found; mapping without a PGD. Searched:
+  - ./tests/tt_metal/tt_fabric/physical_groupings/wh_bh_rev_c_galaxy_physical_grouping_descriptor.textproto
+  - ./tests/tt_metal/tt_fabric/physical_groupings/default_physical_grouping_descriptor.textproto
+TT_CLUSTER_NAME not set
+ (physical_grouping_descriptor_core.cpp:905)
+{"step":"params","device_id":0,"max_pins":0,"max_total_pin_size":0,"can_map_to_noc":false,"supports_read_only":false}
+{"step":"pin","chunk":0,"noc_addr":"0x65a3000000","pcie_xy_enc":"0x613"}
+{"step":"pin","chunk":1,"noc_addr":"0x776dc00000","pcie_xy_enc":"0x613"}
+{"step":"pin","chunk":2,"noc_addr":"0x7f58a00000","pcie_xy_enc":"0x613"}
+{"step":"pinned","chunks":128,"pool_mib":256,"pin_total_ms":7.07}
+{"step":"verify","samples_ok":true,"launch_overhead_ms":0.990}
+{"step":"bw","cores":1,"page":4096,"batch":8,"chunks":128,"pool_mib":256,"iters":16,"bytes":4294967296,"seconds":0.2570,"gb_per_s":16.778,"evict":true,"samples_ok":true}
+{"step":"bw","cores":4,"page":4096,"batch":8,"chunks":128,"pool_mib":256,"iters":4,"bytes":4294967296,"seconds":0.1516,"gb_per_s":28.526,"evict":true,"samples_ok":true}
+2026-11-11 04:58:51.023 | info     |    BuildKernels | JIT cache stats: 6/8 hits (75.0%) [6 cached, 7 build-once dedup, 0 merged artifacts, 0 merged genfiles] (build_cache_telemetry.cpp:362)
+2026-11-11 04:58:51.023 | info     |    BuildKernels | JIT telemetry: 39 registered TelemetryTokens (build_cache_telemetry.cpp:510)
+2026-11-11 04:58:51.041 | info     |          Device | Closing user mode device drivers (tt_cluster.cpp:605)
+2026-11-11 04:58:51.041 | info     |             UMD | Closing devices in cluster (cluster.cpp:1496)
+2026-11-11 04:58:51.072 | info     |             UMD | Closing devices in cluster completed. (cluster.cpp:1506)
+2026-11-11 04:58:51.072 | info     |             UMD | Cluster destructor started. (cluster.cpp:1227)
+2026-11-11 04:58:51.072 | info     |             UMD | Cluster destructor completed. (cluster.cpp:1240)
