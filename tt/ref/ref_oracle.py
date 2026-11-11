@@ -120,6 +120,37 @@ def to_fp32(t):
     return t.to(__import__("torch").float32) if t.is_floating_point() else t
 
 
+def bf4_expert_rounding():
+    """A `prepare_layer(index, layer)` hook for `ref_a.run`: the routed experts of the layer are rounded to the BF4 values the device holds ("Ref B4").
+
+    Same emulation as the demo's `bf4` oracle column (`tools/qwen38_reference_corpus.bfp4_round`: blocks of 16 output rows share the largest exponent, 3 mantissa bits,
+    round to nearest even); the rounding is applied the first time a token needs an expert, and only the rounded copy is kept. The shared expert, the dense weights, the
+    router and the activations stay float32, so the difference to Ref A is the routed-expert rounding alone: a lower bound of the device's error, not the device's error."""
+    import importlib
+    mods: dict = {}
+
+    def prepare(layer_index: int, layer) -> None:
+        if not mods:                                                                   # imported on first use: after `load` installed the patched sources
+            mods["corpus"] = importlib.import_module(f"{PKG}.tools.qwen38_reference_corpus")
+            mods["moe"] = importlib.import_module(f"{PKG}.tt.moe")
+        corpus, moe = mods["corpus"], mods["moe"]
+        weights = layer.mlp.weights
+        original, rounded = weights.expert, {}
+
+        def expert(expert_index: int):
+            got = rounded.get(expert_index)
+            if got is None:
+                exact = original(expert_index)
+                got = moe.Qwen38ExpertWeights(corpus.bfp4_round(exact.gate_up).float(), corpus.bfp4_round(exact.down).float(), exact.intermediate_size)
+                rounded[expert_index] = got
+                weights._expert_cache.pop(expert_index, None)
+            return got
+
+        weights.expert = expert
+
+    return prepare
+
+
 def load(checkpoint_dir: str, root: Path = DEFAULT_ROOT):
     """Return `(oracle, modules)`: a Qwen38TextModelOracle whose checkpoint reads return float32, and the demo modules it came from."""
     problems = check_patches(root)

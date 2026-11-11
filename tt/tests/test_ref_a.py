@@ -236,3 +236,38 @@ def test_fp32_cast_leaves_integer_tensors_exact_so_the_ple_hash_constants_surviv
     assert not torch.equal(big.to(torch.float32).long(), big)                    # what the wrapper used to do
     b = torch.tensor([1.5, -2.25], dtype=torch.bfloat16)
     assert O.to_fp32(b).dtype == torch.float32 and O.to_fp32(b).tolist() == [1.5, -2.25]
+
+
+@needs_torch
+def test_bf4_hook_rounds_each_routed_expert_once_to_the_demos_bf4_grid_and_keeps_only_the_copy():
+    """Run with the demo's interpreter: the hook imports the demo's `bfp4_round`. The layer is a stub with the `mlp.weights.expert` / `_expert_cache` surface."""
+    import torch
+    from types import SimpleNamespace
+    O.install()
+    prepare = O.bf4_expert_rounding()
+    g = torch.Generator().manual_seed(5)
+    calls = []
+
+    class Weights:
+        def __init__(self):
+            self._expert_cache = {3: "stale"}
+
+        def expert(self, i):
+            calls.append(i)
+            import importlib
+            moe = importlib.import_module(f"{O.PKG}.tt.moe")
+            return moe.Qwen38ExpertWeights(torch.randn(32, 16, generator=g), torch.randn(16, 16, generator=g), 16)
+
+    w = Weights()
+    prepare(0, SimpleNamespace(mlp=SimpleNamespace(weights=w)))
+    a = w.expert(3)
+    assert w.expert(3) is a and calls == [3] and 3 not in w._expert_cache           # computed once, cached, the unrounded copy dropped
+    assert a.gate_up.dtype == torch.float32 and a.gate_up.shape == (32, 16) and a.intermediate_size == 16
+    # BF4 grid (demo's `bfp4_round`): 16 consecutive output rows of one input column share an exponent; each value is q * 2**(floor(log2(block peak)) - 2), q in 0..7, signed
+    for t_ in (a.gate_up, a.down):
+        blocks = t_.reshape(-1, 16, t_.shape[1])
+        peak = blocks.abs().amax(dim=1, keepdim=True)
+        step = torch.exp2(torch.floor(torch.log2(peak.clamp(min=1e-30))) - 2)
+        ratio = blocks.abs() / step
+        assert torch.allclose(ratio, ratio.round()) and ratio.max() <= 7
+    assert not torch.equal(a.gate_up, torch.zeros_like(a.gate_up))

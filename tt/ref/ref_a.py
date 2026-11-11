@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ref A: a float32 forward of the original Qwen3.8-Flash-Next checkpoint on the host CPU, teacher-forced, streamed layer by layer (ADR-013).
 
-    python tt/ref/ref_a.py --checkpoint DIR --items ITEMS --out ref-a.tsv --work WORKDIR [--routing ref-a.routing.pt] [--limit N] [--max-tokens M]
+    python tt/ref/ref_a.py --checkpoint DIR --items ITEMS --out ref-a.tsv --work WORKDIR [--routing ref-a.routing.pt] [--limit N] [--max-tokens M] [--experts bf16|bf4]
 
 ITEMS is the quality set of Strata (`data/quant_quality/v1/set.ids.json`: segments with `ids`), a JSONL file with `item_id`/`token_ids` (the demo's
 Q38-REF-v1 corpus) or a JSONL file with `name`/`ids`. Every item is one token sequence; position q is scored on the token at q + 1.
@@ -118,7 +118,7 @@ class StopRun(Exception):
 
 
 def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out: str | None = None, save_every: int = 4,
-        root: Path | None = None, log=lambda m: print(m, file=sys.stderr, flush=True), after_layer=None) -> dict:
+        root: Path | None = None, log=lambda m: print(m, file=sys.stderr, flush=True), after_layer=None, prepare_layer=None, experts: str = "bf16") -> dict:
     import torch
     import ref_oracle
     t_start = time.monotonic()
@@ -127,7 +127,7 @@ def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out
     torch.set_num_threads(len(os.sched_getaffinity(0)))
     layers = cfg.num_hidden_layers
     ids = [torch.tensor([i.ids], dtype=torch.long) for i in items]
-    key = items_digest(items)
+    key = items_digest(items) + ("" if experts == "bf16" else f"+{experts}")                  # a state of another expert format is not resumed
     Path(work).mkdir(parents=True, exist_ok=True)
     state_path = Path(work) / "state.pt"
     hs, routing, first = None, None, 0
@@ -145,6 +145,8 @@ def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out
         for i in range(first, layers):
             t0 = time.monotonic()
             layer = oracle.layer(i)
+            if prepare_layer is not None:
+                prepare_layer(i, layer)
             for k in range(len(items)):
                 h, state, aux = layer.forward(hs[k], input_ids=ids[k], position_embeddings=ropes[k], attention_mask=masks[k], state=None)
                 hs[k] = h
@@ -174,7 +176,8 @@ def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out
     state_path.unlink(missing_ok=True)
     meta = {"tool": "tt/ref/ref_a.py", "checkpoint": str(Path(checkpoint).resolve()), "items_sha256": key, "positions": counts,
             "torch": torch.__version__, "threads": torch.get_num_threads(), "wall_s": round(time.monotonic() - t_start, 1),
-            "patches_sha256": hashlib.sha256(json.dumps(ref_oracle.PATCHES).encode()).hexdigest(), "dtype": "float32"}
+            "patches_sha256": hashlib.sha256(json.dumps(ref_oracle.PATCHES).encode()).hexdigest(), "dtype": "float32",
+            "routed_experts": "bf16 weights in float32 math" if experts == "bf16" else "BF4-rounded (demo bfp4_round), float32 math (Ref B4)"}
     Path(out_tsv + ".meta.json").write_text(json.dumps(meta, indent=1))
     return meta
 
@@ -189,6 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int)
     p.add_argument("--max-tokens", type=int)
     p.add_argument("--save-every", type=int, default=4)
+    p.add_argument("--experts", choices=("bf16", "bf4"), default="bf16", help="bf4: Ref B4, the routed experts rounded to the device's BF4 values (a CPU estimate of the quantization error)")
     p.add_argument("--dry-run", action="store_true", help="load and list the items, check the patches, run nothing")
     ns = p.parse_args(argv)
     items = load_items(ns.items, ns.limit, ns.max_tokens)
@@ -198,7 +202,11 @@ def main(argv: list[str] | None = None) -> int:
         problems = ref_oracle.check_patches()
         print("patches:", "ok" if not problems else problems, file=sys.stderr)
         return 1 if problems else 0
-    meta = run(ns.checkpoint, items, ns.out, ns.work, ns.routing, ns.save_every)
+    prepare = None
+    if ns.experts == "bf4":
+        import ref_oracle
+        prepare = ref_oracle.bf4_expert_rounding()
+    meta = run(ns.checkpoint, items, ns.out, ns.work, ns.routing, ns.save_every, prepare_layer=prepare, experts=ns.experts)
     print(json.dumps(meta, indent=1))
     return 0
 
