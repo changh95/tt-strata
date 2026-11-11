@@ -28,8 +28,10 @@ with the owner's OK. The leased chips' lock files are inherited by the child, so
 
 ## Zero-chip mode
 `tt/tools/chip run --none` runs a command in the same namespace with an empty `/dev/tenstorrent`, no lease and no `TT_CHIP_LEASE_ID` (so `@pytest.mark.device` tests keep skipping). It is for
-device-free tests of code that imports ttnn: with `TT_VISIBLE_DEVICES=` empty UMD still opens the nodes it finds briefly to read their BDF, so only an empty directory guarantees that
-nothing is touched. It is the way the tt-metal demo's no-device tests run.
+device-free tests of code that imports ttnn. **Correction (2026-11-11, from the pinned UMD source and a strace):** with `TT_VISIBLE_DEVICES` empty the pinned UMD already returns an empty device list before it touches any
+node (`pci_device.cpp:253-266`); the probe in this mode shows no access to `/dev/tenstorrent` or `/sys`. The empty directory is the second layer: it also covers code that lists `/dev/tenstorrent` itself (the demo's launcher
+does) or ignores the variable. The "opens every node" behaviour (R5) belongs to a non-empty list: `get_bdf_to_device_id_map()` opens each node it finds to read its BDF (`pci_device.cpp:1232-1244`, `read_device_info` at :183).
+That is what the namespace removes for leased runs. The tt-metal demo's no-device tests run this way.
 
 ## What it does not do
 - It does not hide `/sys` (PCI attributes and `/sys/class/tenstorrent/*` stay readable), does not stop a process that does not go through the launcher, and

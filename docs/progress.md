@@ -89,3 +89,13 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
 - Decision: Python on ttnn for the engine process (`docs/tt/tt-metal-pin.md`). 169 device-free tests in this repo pass.
 - M0 status: items 5-7, 9, 10, 12 done; items 1 and 3 (topology, isolation test) need Stage B, 4 and 8 need Stage D, 11 needs Stage E; storage (R13) is open.
 - Waiting for the owner: which caches to delete (the list of 2026-11-11), Stage E (66 GB download), then Stage B and D.
+
+## 2026-11-11: Stage B prepared; correction about the empty `TT_VISIBLE_DEVICES`
+- **Correction:** the commit message of `9bc57523` and the first text of ADR-014's zero-chip section said that UMD opens nodes even with an empty `TT_VISIBLE_DEVICES`. Wrong: the pinned UMD returns an empty list before touching any node
+  (`pci_device.cpp:253-266`), and a strace of the probe with zero chips shows no `/dev/tenstorrent` or `/sys` access. UMD opens every node it finds only for a non-empty list (`get_bdf_to_device_id_map`, :1232-1244). ADR-014 is corrected;
+  the empty directory of `--none` remains a second layer. The commit message stays as it is (unpushed history is not rewritten); this entry is the record.
+- Pinned UMD Python bindings (0.9.16, built from the submodule `5da9fe5a`) installed in `/home/ttuser/experiments/strata-deps/venv-umd`, apart from the tt-metal venv (which carries a PyPI `tt_umd` 0.9.12, not the pinned one).
+- New device-free tools with tests (180 pass): `tt/tools/probe_topology.py`, `tt/tools/topology.py`, `tt/tools/strace_devices.py`. Dry run of the probe with zero chips under strace: empty result, no TT path touched.
+- Source reading that shapes Stage B: the ttnn init path (`MetalContext` -> `Cluster`) starts the device and asserts RISC reset, so it is not "read-only"; the probe uses UMD's topology discovery instead, which on Blackhole only reads
+  (retrain is a no-op, no remote devices, no writes). Details and the procedure: `docs/tt/stage-b-plan.md`.
+- Waiting for the owner's OK for Stage B (that plan), Stage E, the storage question and the list of caches to delete.
