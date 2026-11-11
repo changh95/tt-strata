@@ -8,6 +8,8 @@ only the leased nodes into a private user+mount namespace (the other nodes do no
     chip plan --chips 0000:46:00.0 -- python3 probe.py          (validates and prints the plan, touches nothing)
     chip run  --x8 --timeout 300 -- python3 probe.py
     chip run  --none -- python3 -m pytest tests/      (no chip at all: an empty /dev/tenstorrent inside)
+    chip exec --chips A,B,C,D -- python3 engine.py     (lease, pin, sandbox, then REPLACE this process: no fork, no timeout; for a process
+                                                        that another program starts and stops, such as the Strata engine, ADR-015)
 """
 from __future__ import annotations
 
@@ -411,6 +413,75 @@ def run(plan: dict, cfg_dir=None, note: str = "") -> int:
     return rc if rc is not None else 1
 
 
+def exec_run(plan: dict, cfg_dir=None, note: str = "") -> int:
+    """Lease, pin to the CPU pool, write a start line, then replace THIS process by the (sandboxed) command.
+
+    There is no fork, no timeout and no waiting launcher: the command keeps our pid, so a program that starts it and later
+    signals that pid (the Strata server's lifeline signals only the pid it spawned) reaches the real process. The lock fds are
+    inheritable and stay open in the command, so the lease ends when the command ends, even on SIGKILL. The end line of
+    runs.jsonl is written by the command itself through `record_end` (it finds the lease in the environment).
+    Returns only when something failed before the exec; the exit code is then 3 (sandbox) or 127 (command not found).
+    """
+    host, _ = load_config(cfg_dir)
+    lease_id = uuid.uuid4().hex[:12]
+    started = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+    meta = {"lease_id": lease_id, "pid": os.getpid(), "started": started, "cmd": " ".join(plan["command"])[:200]}
+    held_chips = acquire(plan["bdfs"], Path(plan["lock_dir"]), meta)
+    try:
+        cores, held_cpu = allocate_cores(plan["cores"], host, Path(plan["lock_dir"]), meta)
+    except ChipError:
+        held_chips.release()
+        raise
+    cpus = cpu_list(host, cores)
+    env = build_env(os.environ, plan["bdfs"], lease_id)
+    env["TT_CHIP_RUNS_JSONL"] = plan["runs_jsonl"]
+    env["TT_CHIP_T0"] = repr(time.time())
+    record = {
+        "chip_tool_version": VERSION, "event": "start", "exec": True, "ts_start": started, "lease_id": lease_id,
+        "bdfs": plan["bdfs"], "mode": plan["mode"], "cmd": plan["command"], "cwd": os.getcwd(), "git_sha": _git_sha(),
+        "cpus": cpus, "pid": os.getpid(), "sandbox": plan["sandbox"], "note": note,
+    }
+    append_run(Path(plan["runs_jsonl"]), record)
+    rc = 3
+    try:
+        os.sched_setaffinity(0, cpus)
+        os.environ.clear()
+        os.environ.update(env)
+        if plan["sandbox"]:
+            sandbox_exec(plan["dev_dir"], plan["nodes"], list(plan["command"]))
+        print("chip: warning: running WITHOUT the namespace sandbox", file=sys.stderr)
+        os.execvp(plan["command"][0], list(plan["command"]))
+    except FileNotFoundError as e:
+        print(f"chip: command not found: {e}", file=sys.stderr)
+        rc = 127
+    except OSError as e:
+        print(f"chip: sandbox failed, nothing was started: {e}", file=sys.stderr)
+    # only reached when the exec did not happen
+    append_run(Path(plan["runs_jsonl"]), {"chip_tool_version": VERSION, "event": "end", "exec": True, "lease_id": lease_id,
+                                          "rc": rc, "wall_s": 0.0, "note": "exec failed before the command started"})
+    held_cpu.release()
+    held_chips.release()
+    return rc
+
+
+def record_end(rc: int | None = None, extra: dict | None = None) -> bool:
+    """Called by a command that was started with `chip exec`, once, at its end: writes the end line of its run.
+
+    Finds the lease through the environment (TT_CHIP_LEASE_ID, TT_CHIP_RUNS_JSONL, TT_CHIP_T0). Returns False when the
+    process was not started by `chip exec` (nothing is written)."""
+    path, lease, t0 = os.environ.get("TT_CHIP_RUNS_JSONL"), os.environ.get("TT_CHIP_LEASE_ID"), os.environ.get("TT_CHIP_T0")
+    if not (path and t0):
+        return False
+    try:
+        wall = round(time.time() - float(t0), 3)
+    except ValueError:
+        return False
+    rec = {"chip_tool_version": VERSION, "event": "end", "exec": True, "lease_id": lease, "rc": rc, "wall_s": wall}
+    rec.update(extra or {})
+    append_run(Path(path), rec)
+    return True
+
+
 def list_chips(cfg_dir=None) -> str:
     host, chips_cfg = load_config(cfg_dir)
     lock_dir = _path(host.get("lock_dir", "/var/tmp/tt-strata/locks"))
@@ -442,7 +513,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = p.add_subparsers(dest="sub", required=True)
     sub.add_parser("list", help="show the allowlisted chips and who holds them")
     for name, helptext in (("plan", "validate and print the plan; lease nothing, start nothing"),
-                           ("run", "lease, sandbox, pin, time out, log; then run the command after --")):
+                           ("run", "lease, sandbox, pin, time out, log; then run the command after --"),
+                           ("exec", "lease, sandbox, pin, log a start line; then REPLACE this process by the command (no fork, no timeout)")):
         sp = sub.add_parser(name, help=helptext)
         sp.add_argument("--chips", action="append", help="comma-separated full PCI addresses (0000:46:00.0)")
         sp.add_argument("--dev", action="append", type=int, help="/dev/tenstorrent/N of an allowlisted chip (8..15)")
@@ -450,7 +522,8 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--all", action="store_true", dest="all_chips", help="all eight chips of tray 2")
         sp.add_argument("--none", action="store_true", help="no chip: /dev/tenstorrent is empty inside (device-free tests that import ttnn)")
         sp.add_argument("--cores", type=int, help="physical cores from the CPU pool (default: host.yaml)")
-        sp.add_argument("--timeout", type=int, help="seconds before the process group is killed (default: host.yaml)")
+        if name != "exec":
+            sp.add_argument("--timeout", type=int, help="seconds before the process group is killed (default: host.yaml)")
         sp.add_argument("--no-sandbox", action="store_true", help="skip the namespace sandbox (needs the owner's OK)")
         sp.add_argument("--assume-connected", action="store_true", help="multi-chip lease before the topology is known")
         sp.add_argument("--note", default="", help="free text stored in runs.jsonl")
@@ -460,11 +533,13 @@ def main(argv: list[str] | None = None) -> int:
             print(list_chips(ns.config_dir))
             return 0
         plan = make_plan(cmd, chips=ns.chips, devs=ns.dev, x8=ns.x8, all_chips=ns.all_chips, none=ns.none, cores=ns.cores,
-                         timeout=ns.timeout, sandbox=not ns.no_sandbox, assume_connected=ns.assume_connected,
-                         cfg_dir=ns.config_dir)
+                         timeout=getattr(ns, "timeout", None), sandbox=not ns.no_sandbox,
+                         assume_connected=ns.assume_connected, cfg_dir=ns.config_dir)
         if ns.sub == "plan":
             print(json.dumps(plan, indent=2))
             return 0
+        if ns.sub == "exec":
+            return exec_run(plan, ns.config_dir, ns.note)
         return run(plan, ns.config_dir, ns.note)
     except ChipError as e:
         print(f"chip: {e}", file=sys.stderr)
