@@ -23,7 +23,7 @@ Status: Accepted (the owner chose option C on 2026-11-11)
    - The pack becomes the default only after its gates pass. The original-checkpoint path stays as the debug path.
    - MTP head: from the original BF16 (Strata re-quantizes it to Q2_0 for every pack; we keep our own device format). N-gram table:
      from the pack's 28.8 GB IQ4_NL `per_layer_token_embd` shard, dequantized per gathered row on the host.
-2. **Measure before committing a format.** M0 measures the pack -> bfp4_b / bfp8_b requantization error offline on the CPU. If bfp4_b alone
+2. **Measure before committing a format.** M0 measured the pack -> bfp4_b / bfp8_b requantization error offline on the CPU (experts in bfp4_b 7.5%; the dense tensors need bfp8_b: `docs/tt/requant-error.md`). Rule kept: if bfp4_b alone
    uses up the KL budget for a tensor class, that class uses bfp8_b, or we try another tier.
 3. **Speed rows (M5)** name the pack tier and the device weight format, next to Strata's published rows.
 4. **DeepSeek V4.1-Flash-1017** gets its own plan after Qwen M5 and is approved first. Until then only these constraints apply:

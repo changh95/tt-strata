@@ -111,3 +111,19 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
 - New in the repo: `chips.yaml` topology fields, `tt/tools/{probe_topology.py,topology.py,strace_devices.py,stage_b_run.sh,stage_b_concurrency.sh,fetch_pack.sh}`, `docs/tt/evidence/`; 185 device-free tests.
 - Stage E: the first download attempt failed with HTTP 404 (the files live under `Q2_0/` in the repo); the script is fixed and the download is running/verified (see the next entry).
 - New risk R15 (shared ethernet links with other trays). Still open: Stage D (pin ladder), the 360 GB checkpoint for M1 (disk: 464 GB free vs about 452 GB needed plus the 66 GB pack), R13.
+
+## 2026-11-11: R15 answered by source reading; Stage E tools
+- R15 (`docs/tt/ethernet-r15.md`, agent research over the pinned checkout): the default tt-metal open of a Blackhole chip writes to and resets/reloads the active ethernet cores of that chip, including those facing other trays
+  (no link retrain found in source); the 1x4 fabric init also writes routing tables to all of them; teardown repeats the return-to-base and reset. UMD's own comment says those cores should be left alone, tt-metal does not honour it
+  (`control_plane.cpp:3112-3121`). The x8 chip `0000:46` has no outward link; the least exposed 4-chip lines have 8. No rtoption avoids it; `TT_METAL_DISABLE_MULTI_AERISC=1` reduces the hand-off; the real fix is a source patch.
+  Effect on the owner's Stage D approval: the x8 part is not affected; the x1 part (a chip with outward links) waits for the owner's decision.
+- Pack Q2_0 downloaded and verified (sizes and SHA-256 equal Strata's pins), then deleted `qwen3-32b/models/Qwen3-32B` (approved; 65 GB): free space 463 GB.
+- Stage E tools, all device-free with tests (221 pass): `gguf_header.py` (headers; layout checks of both shards pass; `docs/tt/weights.md`), `dequant.py` (Strata's own ggml dequantizers built from `ggml-quants.c`; Q2_0 equals a numpy formula, nine other
+  types equal the independent `gguf-py`; on 12 real pack tensors they match it with max difference 0.0), `bfp.py` (bfp4_b/bfp8_b round trip, **bit-exact with tt-metal's C++ row packer**, scalar, AVX2 and AVX-512), `requant_error.py`.
+- Found on the way: `ttnn.from_torch` needs a cluster even for host-side packing ("No chips detected" with an empty `/dev/tenstorrent`), so the block-float encoder was reproduced from `bfp_simd.hpp` instead; and the GGUF layout check cannot see an error
+  smaller than the alignment padding of one small tensor (documented, tested).
+
+## 2026-11-11: M0 item 11 done (offline pack check)
+- `docs/tt/weights.md` (pack structure and name map), `docs/tt/requant-error.md` (measured on the CPU, no chip): the Q2_0 experts cost 7.5% relative weight error in bfp4_b (11.3% for a Gaussian, nothing zeroed) and 0.5% in bfp8_b; the dense
+  tensors (Q3_K..Q6_K, IQ4_XS) lose 4-23% of their weights to zero in bfp4_b and need bfp8_b (0.7-0.9%). R11 is answered for the weights; the effect on the logits is the M1.5 gate.
+- Device-free evidence: `docs/tt/evidence/{pack-dequant-check,requant-error-q2_0}.json`; log of the measurement in `strata-data/logs/`; run recorded in `tt/bench/runs.jsonl` (mode `none`).

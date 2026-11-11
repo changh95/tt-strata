@@ -33,7 +33,9 @@ Every milestone starts in plan mode: restate the acceptance criteria and the fil
 - **R11 Pack -> device format.** Strata's packs are about 2-3 bits per weight; bfp4_b is 4.5 bits, so single-chip tiered mode reads about
   twice the bytes per token that Strata's own numbers read. Converting a 2-bit grid into bfp4_b (16 values share one exponent, 3 mantissa
   bits) can add error on top of the pack's own: up to about 14% on the +-d levels of Q2_0, by estimate, not measured. M0 measures it
-  offline on the CPU before M1.5 fixes a format per tensor class.
+  offline on the CPU before M1.5 fixes a format per tensor class. **Measured 2026-11-11 (`docs/tt/requant-error.md`):** routed experts (Q2_0) in bfp4_b: 7.5% mean relative weight error (max 8.4%),
+  below the 11.3% of a continuous Gaussian, nothing flushed to zero; dense tensors in bfp4_b: 10-14% with 4-23% of the weights flushed to zero, so they stay in bfp8_b (0.7-0.9%); experts in bfp8_b: 0.5%. The effect on the
+  logits is the M1.5 gate against Ref A'.
 - **R12 DeepSeek later.** V4.1-Flash-1017 is 763B parameters with Engram, DSpark and mHC, and tt-metal has only V4 prefill code. It gets
   its own plan after Qwen M5 (ADR-013); until then only the design constraints in ADR-013 apply.
 - **R13 Storage.** `/` has 323 GB free; the original checkpoint is 360 GB, plus about 69 GB of converted experts and the pack (66 GB for
@@ -46,7 +48,9 @@ Every milestone starts in plan mode: restate the acceptance criteria and the fil
   with a custom hardware-profile table holding BDF tokens. The demo also pins HF revision `f5d08274bafd` (it refuses `main`'s tokenizer files), and `--prepare-only` (BF4 cache build) opens the
   mesh, so that step is a device run on four chips.
 - **R15 Shared ethernet links.** Stage B found 24 ethernet links from tray 2 to chips outside it (`tt/config/chips.yaml`, `outside_links`; the x8 chip has none). M1's mesh open configures the ethernet cores of our
-  chips (`FABRIC_1D`), and other agents' fabric jobs may route over the same cross-tray links. Not yet known whether our init disturbs them. Answer it (source reading, then the owner and the other agents) before the first ttnn mesh open.
+  chips (`FABRIC_1D`), and other agents' fabric jobs may route over the same cross-tray links. Answered by source reading (`docs/tt/ethernet-r15.md`): the default open of a chip resets and reloads the active ETH cores of that chip, the
+  outward-facing ones included, and the 1x4 fabric init writes routing tables to all of them; no source shows a link retrain, and no configuration avoids it (only a patch would). **The x8 chip `0000:46` has no outward link**,
+  so opening it alone is not affected; a 4-chip line has at least 8 outward links (row-b: 10). The owner decides how to proceed for multi-chip (coordination, the least-exposed line, a patch, or only the x8 chip).
 
 ## M0 Discovery (no engine changes)
 Acceptance:
