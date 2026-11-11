@@ -8,7 +8,7 @@ Line (first choice): `tray2-41-45-46-47` = `0000:41:00.0,0000:45:00.0,0000:46:00
 Command pattern (the lease, `TT_VISIBLE_DEVICES`, CPU pinning and the sandbox come from `chip`; `demo_env.py` prints the rest):
 
     cd /home/ttuser/experiments/strata-data/run-cwd
-    CMD=$(python3 /home/ttuser/experiments/strata/tt/serve/demo_env.py --line tray2-41-45-46-47 --mode MODE [--stage-limit N] --mkdirs)
+    CMD=$(python3 /home/ttuser/experiments/strata/tt/serve/demo_env.py --line tray2-41-45-46-47 --mode MODE [--stage-limit N] [--quant-store STORE] --mkdirs)
     /home/ttuser/experiments/strata/tt/tools/chip run --chips 0000:41:00.0,0000:45:00.0,0000:46:00.0,0000:47:00.0 --cores 8 --timeout SECONDS --note "..." -- bash -c "$CMD"
 
 ## Steps
@@ -20,8 +20,8 @@ Command pattern (the lease, `TT_VISIBLE_DEVICES`, CPU pinning and the sandbox co
 | D2 | open and close a 1x4 mesh with our descriptor and profile, nothing else (first tt-metal open of a chip with outward links) | yes | the mesh opens, `physical_route` accepts the line, close is clean | a fabric or descriptor error (note which: `count`, STRICT, route), a hang |
 | D3 | the demo's single-op tests: `QWEN38_FUSED_DEVICE_TEST=1 pytest .../tests/test_gr_device.py` then `test_router_tail_device`, `test_gdn_rows_device`, `test_gdn_step_device`, `test_qsa_block_device`, `test_gdn_public_device`, `test_sampling_tails_device` | yes | all pass (PCC floors in `tests/pcc_thresholds.json`) | a failure: firmware/KMD (R1) is the first suspect, then our descriptor |
 | D4 | one layer against the torch oracle: `test_gdn_tp` (layers 0, 46), `test_qsa_tp`, `test_layer_tp` (layers 0, 3); `test_moe_tp` only after the BF4 cache of its layers exists | yes | PCC above the floors | below a floor |
-| D5 | BF4 cache build, layer by layer: `--mode prepare --stage-limit 1`, then 2, 4, 8, ... (each run hashes the layers already built; the cache key binds to the line, so the line is final before this step) | yes | `caches/bf4-experts/<key>/layer-NN` appear; 1.4156 GB per layer (69.4 GB for 49 layers on an 8-bank ring, 76.5 GB on 7 banks) | `df` below 60 GB free, a hash error, a hang |
-| D6 | the demo's acceptance run without MTP: `--mode acceptance` (`--acceptance --require-json-96 --acceptance-only`) | yes | the `json` record matches 96/96; the other records are reported | below 96/96 |
+| D5 | BF4 cache build, layer by layer: `--mode prepare --quant-store STORE --stage-limit 1`, then 2, 4, 8, ... (each run hashes the layers already built; the cache key binds to the line, so the line is final before this step). `STORE` is the quantized expert store of ADR-016 (`strata-data/quant/<id>`, all 48 layers finished, `LayerStore.verify()` clean): the demo's server then runs through `engine_quant_server` and the cache goes to `caches/bf4-experts-<id>`. Without `--quant-store` the checkpoint's own weights are packed (plain rounding, which misses the quality gate: docs/tt/gates.md G4) | yes | `caches/bf4-experts/<key>/layer-NN` appear; 1.4156 GB per layer (69.4 GB for 49 layers on an 8-bank ring, 76.5 GB on 7 banks) | `df` below 60 GB free, a hash error, a hang |
+| D6 | the demo's acceptance run without MTP: `--mode acceptance --quant-store STORE` (`--acceptance --require-json-96 --acceptance-only`). The records are CPU greedy streams of the unquantized model: a quantized model can differ from them at near-ties, so the gate for it is the `json` record's 96/96 as the demo defines it plus the quality gates (G6); a miss is reported with its first divergence and compared with Ref B4/B4g's own agreement on the same record before it is called a failure | yes | the `json` record matches 96/96; the other records are reported | below 96/96 |
 
 README says the validated command uses `--mtp 4`; we start without MTP (M1) and add it only if the acceptance run needs it.
 
