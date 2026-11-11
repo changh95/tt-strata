@@ -38,7 +38,13 @@ Every milestone starts in plan mode: restate the acceptance criteria and the fil
   its own plan after Qwen M5 (ADR-013); until then only the design constraints in ADR-013 apply.
 - **R13 Storage.** `/` has 323 GB free; the original checkpoint is 360 GB, plus about 69 GB of converted experts and the pack (66 GB for
   Q2_0). Four 7 TB NVMe drives and one 894 GB NVMe are present but unmounted; their content is unknown and they were not touched. The
-  owner decides (`docs/tt/reference-plan.md`). It blocks M1's weight cache and Ref A, not Stages A, C or E.
+  owner decides (`docs/tt/reference-plan.md`). It blocks M1's weight cache and Ref A, not Stages A, C or E. Update 2026-11-11: `lsblk -f` shows
+  `ceph_bluestore` on all five unmounted drives, so they belong to someone's Ceph storage and are not available; `/` is the only usable filesystem. The demo
+  alone needs about 452 GB (checkpoint 360 + BF4 expert cache 69 + other caches 23) and the pack 66 GB more: short by about 130-195 GB.
+- **R14 The demo's launcher can reach another tray.** `tools/run_qwen38_chat_server.sh` with the `p150-line` profile and no `--devices` exports `0,1,2,3` = the first four
+  chips in BDF order (tray 1), and `--devices` assumes node number = index (`docs/tt/tt-metal-pin.md`). We never run the launcher: `qwen38_chat_server.py` starts through `tt/tools/chip`
+  with a custom hardware-profile table holding BDF tokens. The demo also pins HF revision `f5d08274bafd` (it refuses `main`'s tokenizer files), and `--prepare-only` (BF4 cache build) opens the
+  mesh, so that step is a device run on four chips.
 
 ## M0 Discovery (no engine changes)
 Acceptance:

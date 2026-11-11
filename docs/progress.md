@@ -69,3 +69,14 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
 - ADR-014 written. Still open in Stage A: `docs/tt/protocol.md` (drafted by a read-only agent, citations to be spot-checked).
 - Evidence: `git log` (commits e05be6f1, 3b8efcf0), `.venv-tt/bin/python -m pytest ... tt` (167 passed).
 - Waiting for the owner: Stage B (first device contact), Stage D (pin ladder), Stage E (66 GB download), the storage question.
+
+## 2026-11-11: M0 Stage C research and `docs/tt/protocol.md`
+- `docs/tt/protocol.md` (M0 item 7): drafted by a read-only agent from the clone; 52 key citations checked by script (51 literal hits, the 52nd explained). Facts that shape the engine: the server starts only the `exe` (no interpreter, no
+  wrapper); READY without `stop` means the server never stops a request; a DONE with fewer than 6 numeric fields wedges the request up to 300 s; the stall watchdog kills an engine that is silent and idle for ~90 s, so print `PP` every
+  30 s; `end_leftover_engines` probably does not match a shebang script. ADR-002 updated.
+- `docs/tt/tt-metal-pin.md` (M0 item 9, research only; nothing built): pin `v0.83.0-dev20261107` (`0652853d`). The demo needs none of sjettTT's patches. FW 19.13.1.0 and KMD 2.10.0 pass every version gate found (UMD minimum bundle 18.5);
+  the ETH FW inside bundle 19.13.1 is unverified. The demo pins HF revision `f5d08274bafd` and refuses `main`'s tokenizer files; its launcher can select the first four chips in BDF order (tray 1), so it is never run (R14); BF4 cache
+  generation opens the mesh (a device run).
+- Host reads: all five unmounted NVMe drives are `ceph_bluestore` (not available; R13 updated); 1 GiB hugepages: 32, all in use, 2 MiB: 0 (ADR-006 updated).
+- Updated: `PINS.md` (tt-metal and checkpoint rows), `docs/phases.md` (R13, R14), ADR-001, ADR-006, `docs/tt/reference-plan.md`.
+- Next: clone the pinned tag into `/home/ttuser/experiments/strata-deps/tt-metal` and build (8 cores plus siblings, 16 jobs, `nice`).

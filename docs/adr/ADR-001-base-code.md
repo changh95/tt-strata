@@ -15,8 +15,8 @@ Three code bases run this model on Blackhole (read-only look, `docs/recon/2026-1
 None has single-chip tiering for all 512 experts, bfp8 KV or GPTQ.
 
 ## Decision
-- **M1 (multi-chip):** start from the upstream tt-metal demo at a commit pinned in M0. First list which of sjettTT's
-  tt-metal patches are already upstream.
+- **M1 (multi-chip):** start from the upstream tt-metal demo at tag `v0.83.0-dev20261107` (`docs/tt/tt-metal-pin.md`). Checked in M0: the demo needs none of sjettTT's
+  tt-metal patches (what is still missing upstream is for M2/M4, not M1).
 - **M2 (single-chip tiered):** build a new MoE path that reads cold experts from pinned host memory. Use fnx
   (`tt/fnx/tt/kernels/hostmem/`, `kernels/moe_device/`, `quant/alloc.py`, `quant/store.py`) as the design reference. Copy
   only with attribution (MIT) and only after every device path comes from the lease.

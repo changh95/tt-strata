@@ -25,6 +25,8 @@ Facts found:
 - On Blackhole the kernel reads the IOVA directly with no iATU (`pinned_memory.cpp:149-152`); 16 iATU regions x 1 TiB, so a
   45 GB pool is not limited by windows.
 - Reported device pull bandwidth (tt-metal#64622): x8 chip 6.2-6.5 GB/s, x1 chip 1.46 GB/s (theory 31.5 / 3.9 GB/s).
+- **Hugepages (read from sysfs, 2026-11-11):** 1 GiB pages: 32 in total, all in use (the 32 files `/dev/hugepages-1G/device_N_tenstorrent`, one per chip: UMD's system memory);
+  2 MiB pages: 0. fnx's hugetlb tiers are therefore not available here: the pool can only be THP (`madvise`) or 4 KiB pages with a per-page bus-address table.
 
 ## Decision (default until the owner decides)
 - Plan A: fnx-style `PIN_PAGES` (flags 0) on **anonymous** memory (THP via `madvise`), pinned in steps, pool filled from

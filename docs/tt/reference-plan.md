@@ -38,7 +38,6 @@ Run only when the workers are idle (R9), pinned inside the CPU pool; everything 
 ## Blocking finding: storage
 `/` has 323 GB free. The original checkpoint alone is 360 GB (359 GB without the vision tower). Adding the converted caches (about 69 GB of bfp4_b
 experts plus dense weights) and the pack (66 GB for Q2_0, +55 GB for IQ3_S) needs about 550-600 GB. Four 7 TB NVMe drives and one 894 GB NVMe are
-present but unmounted; nothing was touched, because their content is unknown. Options for the owner: (1) prepare and mount one of them for
-`strata-data` (or tell me it is empty and may be formatted: that needs sudo and is destructive, so I will not do it unasked); (2) accept layer-streamed
+present but unmounted: `lsblk -f` shows `ceph_bluestore` on all five, so they belong to someone's Ceph storage and are not available. Nothing was touched. Options for the owner: (1) free or add space on `/` (a new disk, or removing data that is not ours to remove: the owner's call); (2) accept layer-streamed
 passes straight from Hugging Face (360 GB per pass over the network, no local copy, no repeat runs, no M1 weight cache); (3) skip the original BF16
 and go straight to the pack (66 GB fits), giving up the M1 original-weights path of ADR-013. Until this is settled, only the pack download of Stage E fits.

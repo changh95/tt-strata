@@ -27,6 +27,8 @@ cuda/hip/metal/sycl for DFlash2.
 
 ## Consequences
 - The server stays unmodified (ADR-011).
-- The engine must be the `exe` process itself (`exec`, no idle wrapper). Each concurrent instance needs its own `exe` path
-  (a symlink per instance) or `STRATA_KEEP_LEFTOVERS=1`, otherwise one instance's startup can kill another's orphan.
+- The engine must be the `exe` process itself (`exec`, no idle wrapper); the full protocol is in `docs/tt/protocol.md`. Per-instance `exe` paths
+  (a symlink per instance) are the safe default, or `STRATA_KEEP_LEFTOVERS=1`: `end_leftover_engines` ends orphans of the same `exe` that run
+  `--serve`. For a shebang script `p.exe()` is the interpreter, so that rule probably does not match (inferred; `protocol.md` section 1).
+- Print `PP` at least every 30 s during long device steps: the server's stall watchdog can kill an engine that is silent and idle for about 90 s.
 - `drafting` is set explicitly in the run-config (ADR-008).
