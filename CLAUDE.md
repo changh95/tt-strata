@@ -49,6 +49,7 @@ The /dev numbers of trays 3 and 4 do not follow BDF order, so always use BDFs, n
 - Every device command goes through `tt/tools/chip`: flock lease of a chip or a connected group -> `TT_VISIBLE_DEVICES`
   set (BDF list) before the process starts -> CPU pinning -> timeout -> one line in `tt/bench/runs.jsonl`.
   `tt/tools/chip` does not exist until M0. Until then run NO device command (reading sysfs is fine).
+- Device-free tests of code that imports ttnn (the tt-metal demo's no-device tests) run as `tt/tools/chip run --none -- ...`: an empty `/dev/tenstorrent`, nothing can be opened (ADR-014).
 - Never set `TT_VISIBLE_DEVICES` by hand. Never run device tests outside `tt/tools/chip`. Device tests carry
   `@pytest.mark.device` and skip unless `TT_CHIP_LEASE_ID` is set by `tt/tools/chip`.
 - Never run: `tt-flash`; `tt-smi -r/--reset`; `tt-smi -glx_reset*`; `ipmitool raw 0x30 0x8b` or any ipmitool power

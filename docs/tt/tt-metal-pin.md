@@ -57,6 +57,15 @@ GDN nanobind and op CMake (5): 3 largely, 2 partial; `core.py` `load_tensor` on 
 - **Hugepages:** 32 x 1 GiB pages exist and all are in use (`device_N_tenstorrent` files); memlock about 70 GiB; `iommu=pt`. No sudo is needed for the build.
 - The project hook blocks `python -c` code that imports ttnn outside `tt/tools/chip`; running the device-free test files is not blocked.
 
-## Re-check in the checkout (first step after the clone)
+## Re-checked in the checkout (2026-11-11, after the clone): all of the following hold
+The tag resolves to `0652853dd15c81c4f2f334618ca0bc612b82e9ac`; the UMD submodule is `5da9fe5a5f5652a204ce1c54672d6c15beb92a5c`; `sfpi-version` is 7.95.0; the Blackhole firmware minimum is 18.5.0 with 19.14 latest tested
+(`firmware_utils.cpp`), and the capability thresholds are bundle 19.12.0.0 (DRAM cores), ETH FW 1.7.0 (multi erisc) and 1.8.0 (PTP trace) (`firmware_capability.cpp`); the demo pins revision
+`f5d08274bafd880402bd16f5e3e6c514136ec06c` (`checkpoint.py:24-30`) and its tokenizer artifacts (`chat.py:35-40`); `TP_SIZE = 4`, mesh `(1, 4)` (`ttnn/contracts.py:22-23`); the session requires `(4, 4, 4)` devices
+(`qwen38_chat_session.py:1759-1762`); the server compares `TT_VISIBLE_DEVICES` with the profile (`qwen38_chat_server.py:2336-2341`); `--prepare-only` at `:2544`; the BF4 cache identity hashes
+`host_tensor_factory.cpp` (`bf4.py:109-111`); `QWEN38_HARDWARE_PROFILE_TABLE` is defined at `hardware_profiles.py:23` and read at `:170`; torch 2.11.0 at `tt_metal/python_env/requirements-dev.txt:112`; Transformers 5.16.1
+at `README.md:23`; the clang-20 toolchain at `build_metal.sh:99`; the JIT prefers `runtime/sfpi` over `/opt/tenstorrent/sfpi` (`tt_metal/jit_build/build.cpp:276`). Path corrections: `checkpoint.py` and `chat.py` sit at the demo root.
+**Not re-checked:** the patch inventory table, the ETH FW version inside bundle 19.13.1, build time and disk use.
+
+Originally listed for re-check:
 Tag `v0.83.0-dev20261107` resolves to `0652853d`; the demo tree and its three commits; UMD submodule `5da9fe5a`; `sfpi-version` 7.95.0; `firmware_utils.cpp:37-48`, `topology_discovery.cpp:701-722`, `firmware_capability.cpp:27,47,62`;
 `checkpoint.py:24-30`, `qwen38_chat_server.py:2336-2341, 2544`, `qwen38_chat_session.py:1759-1768`, `hardware_profiles.py:170`, `run_qwen38_chat_server.sh:62,134,169-178`; `bf4.py:109-111`; `build_metal.sh:99`.

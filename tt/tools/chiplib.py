@@ -7,6 +7,7 @@ only the leased nodes into a private user+mount namespace (the other nodes do no
     chip list
     chip plan --chips 0000:46:00.0 -- python3 probe.py          (validates and prints the plan, touches nothing)
     chip run  --x8 --timeout 300 -- python3 probe.py
+    chip run  --none -- python3 -m pytest tests/      (no chip at all: an empty /dev/tenstorrent inside)
 """
 from __future__ import annotations
 
@@ -215,8 +216,12 @@ def allocate_cores(n: int, host, lock_dir: Path, meta: dict) -> tuple[list[int],
 def build_env(base: dict, bdfs: list[str], lease_id: str) -> dict:
     env = dict(base)
     env["TT_VISIBLE_DEVICES"] = ",".join(bdfs)       # full BDFs: tokens match by substring, so never short forms
-    env["TT_CHIP_LEASE_ID"] = lease_id               # device tests run only when this is set (tt/tests/conftest.py)
-    env["TT_CHIP_BDFS"] = ",".join(bdfs)
+    if bdfs:
+        env["TT_CHIP_LEASE_ID"] = lease_id           # device tests run only when this is set (tt/tests/conftest.py)
+        env["TT_CHIP_BDFS"] = ",".join(bdfs)
+    else:                                            # --none: no chip, so no lease id: device tests keep skipping
+        env.pop("TT_CHIP_LEASE_ID", None)
+        env.pop("TT_CHIP_BDFS", None)
     return env
 
 
@@ -298,13 +303,20 @@ def _sandbox_main(args: list[str]) -> int:
 
 
 # ------------------------------------------------------------------------------------------------ plan and run
-def make_plan(argv, *, chips=None, devs=None, x8=False, all_chips=False, cores=None, timeout=None, sandbox=True,
-              assume_connected=False, cfg_dir=None) -> dict:
+def make_plan(argv, *, chips=None, devs=None, x8=False, all_chips=False, none=False, cores=None, timeout=None,
+              sandbox=True, assume_connected=False, cfg_dir=None) -> dict:
     host, chips_cfg = load_config(cfg_dir)
     if not argv:
         raise ChipError("no command given (put it after --)")
-    bdfs = resolve_chips(chips_cfg, chips, devs, x8, all_chips)
-    check_connected(bdfs, chips_cfg, assume_connected)
+    if none:
+        if chips or devs or x8 or all_chips:
+            raise ChipError("--none cannot be combined with a chip selection")
+        if not sandbox:
+            raise ChipError("--none needs the sandbox: the empty /dev/tenstorrent is what keeps the command off every chip")
+        bdfs = []
+    else:
+        bdfs = resolve_chips(chips_cfg, chips, devs, x8, all_chips)
+        check_connected(bdfs, chips_cfg, assume_connected)
     why = guard_reason(argv)
     if why:
         raise ChipError(f"refused by the command guard: {why}")
@@ -315,7 +327,7 @@ def make_plan(argv, *, chips=None, devs=None, x8=False, all_chips=False, cores=N
         raise ChipError(f"--timeout must be between 1 and {host.get('max_timeout_s', 86400)} seconds")
     return {
         "bdfs": bdfs,
-        "mode": "single" if len(bdfs) == 1 else ("all" if len(bdfs) == len(table) else "group"),
+        "mode": "none" if not bdfs else ("single" if len(bdfs) == 1 else ("all" if len(bdfs) == len(table) else "group")),
         "nodes": [str(table[b]["dev"]) for b in bdfs],
         "dev_dir": host.get("dev_dir", "/dev/tenstorrent"),
         "lock_dir": str(_path(host.get("lock_dir", "/var/tmp/tt-strata/locks"))),
@@ -436,6 +448,7 @@ def main(argv: list[str] | None = None) -> int:
         sp.add_argument("--dev", action="append", type=int, help="/dev/tenstorrent/N of an allowlisted chip (8..15)")
         sp.add_argument("--x8", action="store_true", help="the tray's x8 chip")
         sp.add_argument("--all", action="store_true", dest="all_chips", help="all eight chips of tray 2")
+        sp.add_argument("--none", action="store_true", help="no chip: /dev/tenstorrent is empty inside (device-free tests that import ttnn)")
         sp.add_argument("--cores", type=int, help="physical cores from the CPU pool (default: host.yaml)")
         sp.add_argument("--timeout", type=int, help="seconds before the process group is killed (default: host.yaml)")
         sp.add_argument("--no-sandbox", action="store_true", help="skip the namespace sandbox (needs the owner's OK)")
@@ -446,7 +459,7 @@ def main(argv: list[str] | None = None) -> int:
         if ns.sub == "list":
             print(list_chips(ns.config_dir))
             return 0
-        plan = make_plan(cmd, chips=ns.chips, devs=ns.dev, x8=ns.x8, all_chips=ns.all_chips, cores=ns.cores,
+        plan = make_plan(cmd, chips=ns.chips, devs=ns.dev, x8=ns.x8, all_chips=ns.all_chips, none=ns.none, cores=ns.cores,
                          timeout=ns.timeout, sandbox=not ns.no_sandbox, assume_connected=ns.assume_connected,
                          cfg_dir=ns.config_dir)
         if ns.sub == "plan":

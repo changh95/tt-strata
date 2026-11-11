@@ -163,6 +163,16 @@ def test_cli_refuses_other_trays_and_integers(cfg):
         assert p.returncode == 2, (args, p.stdout, p.stderr)
 
 
+def test_none_mode_plans_zero_chips_and_refuses_a_selection(cfg):
+    p = chip(cfg, "plan", "--none", "--", "true")
+    assert p.returncode == 0, p.stderr
+    plan = json.loads(p.stdout)
+    assert plan["bdfs"] == [] and plan["nodes"] == [] and plan["mode"] == "none" and plan["sandbox"]
+    for extra in (["--x8"], ["--all"], ["--dev", "13"], ["--chips", "0000:46:00.0"], ["--no-sandbox"]):
+        q = chip(cfg, "plan", "--none", *extra, "--", "true")
+        assert q.returncode == 2, (extra, q.stderr)
+
+
 def test_list_shows_eight_free_chips(cfg):
     p = chip(cfg, "list")
     assert p.returncode == 0
@@ -191,6 +201,20 @@ def test_sandbox_shows_only_the_leased_nodes_pins_cpus_and_sets_env(cfg, tmp_pat
     assert out["tvd"] == "0000:46:00.0" and out["lease"]
     assert out["aff"] == [16, 17, 48, 49]
     assert sorted(os.listdir(dev)) == [str(n) for n in sorted(range(8, 16), key=str)]   # outside: unchanged
+
+
+def test_none_mode_runs_with_an_empty_dev_dir_and_no_lease_id(cfg, tmp_path):
+    code = ("import json,os,sys;d=sys.argv[1];print(json.dumps({'nodes':sorted(os.listdir(d)),"
+            "'tvd':os.environ.get('TT_VISIBLE_DEVICES','<unset>'),'lease':os.environ.get('TT_CHIP_LEASE_ID','<unset>'),"
+            "'bdfs':os.environ.get('TT_CHIP_BDFS','<unset>')}))")
+    p = chip(cfg, "run", "--none", "--cores", "1", "--", "python3", "-c", code, str(tmp_path / "dev"))
+    _userns_or_skip(p)
+    assert p.returncode == 0, p.stderr
+    out = json.loads(p.stdout.strip().splitlines()[-1])
+    assert out == {"nodes": [], "tvd": "", "lease": "<unset>", "bdfs": "<unset>"}
+    rec = runs(cfg)[-1]
+    assert rec["mode"] == "none" and rec["bdfs"] == [] and rec["rc"] == 0
+    assert sorted(os.listdir(tmp_path / "dev")) == [str(n) for n in sorted(range(8, 16), key=str)]   # outside: unchanged
 
 
 def test_sandbox_group_lease_shows_exactly_the_group(cfg, tmp_path):

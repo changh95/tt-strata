@@ -26,6 +26,11 @@ with the owner's OK. The leased chips' lock files are inherited by the child, so
 - Bind-mounted character devices work inside (`/dev/zero` reads zeros, `/dev/null` accepts writes), so the tmpfs' `nodev` does not block them.
 - The directory outside the namespace is unchanged afterwards. `tt/tests/test_chip_lib.py` covers it.
 
+## Zero-chip mode
+`tt/tools/chip run --none` runs a command in the same namespace with an empty `/dev/tenstorrent`, no lease and no `TT_CHIP_LEASE_ID` (so `@pytest.mark.device` tests keep skipping). It is for
+device-free tests of code that imports ttnn: with `TT_VISIBLE_DEVICES=` empty UMD still opens the nodes it finds briefly to read their BDF, so only an empty directory guarantees that
+nothing is touched. It is the way the tt-metal demo's no-device tests run.
+
 ## What it does not do
 - It does not hide `/sys` (PCI attributes and `/sys/class/tenstorrent/*` stay readable), does not stop a process that does not go through the launcher, and
   does not restrict what a leased chip's own firmware does. The hooks and the lease cover the rest (ADR-012).
