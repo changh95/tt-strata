@@ -38,3 +38,9 @@ groups:        # connected groups usable as meshes. The tray is a 2x4 grid: row-
   tray2: ["0000:41:00.0", "0000:42:00.0", "0000:43:00.0", "0000:44:00.0", "0000:45:00.0", "0000:46:00.0", "0000:47:00.0", "0000:48:00.0"]
   row-a: ["0000:41:00.0", "0000:42:00.0", "0000:43:00.0", "0000:44:00.0"]     # a 1x4 line
   row-b: ["0000:45:00.0", "0000:46:00.0", "0000:47:00.0", "0000:48:00.0"]     # a 1x4 line that holds the x8 chip (0000:46:00.0)
+  # The 4-chip lines with the fewest links to other trays (8; row-b has 10, row-a 14). Each is an induced path: no link between two of its chips
+  # except between neighbours, which the demo's line check needs (a square such as 41-42-46-45 is a ring). tt/engine/engine_profiles.py enumerates them.
+  line-41-45-46-47: ["0000:41:00.0", "0000:45:00.0", "0000:46:00.0", "0000:47:00.0"]    # first choice for M1 (docs/progress.md, M1 plan)
+  line-41-42-46-47: ["0000:41:00.0", "0000:42:00.0", "0000:46:00.0", "0000:47:00.0"]
+  line-43-42-46-45: ["0000:43:00.0", "0000:42:00.0", "0000:46:00.0", "0000:45:00.0"]
+  line-43-47-46-45: ["0000:43:00.0", "0000:47:00.0", "0000:46:00.0", "0000:45:00.0"]
