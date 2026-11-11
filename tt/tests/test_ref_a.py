@@ -149,10 +149,12 @@ def test_patched_import_takes_fp32_rope_and_refuses_bf16_without_importing_ttnn(
 
 
 # ----------------------------------------------------------------------------------------------- check_ref_a.py (record check, torch-free part)
-def _acceptance(tmp_path, monkeypatch, prompt=(5, 6, 7), gen=tuple(range(100, 197))):
+def _acceptance(tmp_path, monkeypatch, prompt=(5, 6, 7), gen=tuple(range(100, 197)), extra=()):
+    """The demo's file format: one row per record, `prompt` names the record, `mode` is "greedy" in every row (checked on the real file)."""
     import check_ref_a as C
     p = tmp_path / "greedy.jsonl"
-    p.write_text(json.dumps({"mode": "json", "prompt_token_ids": list(prompt), "generated_token_ids": list(gen), "stop_reason": "max_continuation"}) + "\n")
+    rows = [{"prompt": "json", "mode": "greedy", "prompt_token_ids": list(prompt), "generated_token_ids": list(gen), "stop_reason": "max_continuation"}, *extra]
+    p.write_text("".join(json.dumps(r) + "\n" for r in rows))
     monkeypatch.setattr(C, "ACCEPTANCE", p)
     return C
 
@@ -183,7 +185,28 @@ def test_record_agreement_counts_top1_hits_over_the_96_greedy_positions(tmp_path
     _tsv_for_record(t, ids, 3, wrong_at={10, 50})
     assert C.main(["record-agree", "--tsv", str(t), "--record", "json"]) == 0              # 94/96 >= the default 90
     assert "94/96" in capsys.readouterr().out
-    assert C.main(["record-agree", "--tsv", str(t), "--record", "json", "--min-agree", "95"]) == 1
+    assert C.main(["record-agree", "--tsv", str(t), "--record", "json", "--min-frac", "0.99"]) == 1
+
+
+def test_all_records_and_a_short_eos_record_are_handled_and_unknown_names_refused(tmp_path, monkeypatch, capsys):
+    short = {"prompt": "sky", "mode": "greedy", "prompt_token_ids": [9, 8], "generated_token_ids": [50, 51, 52, 53], "stop_reason": "eos"}
+    C = _acceptance(tmp_path, monkeypatch, extra=[short])
+    out = tmp_path / "items.jsonl"
+    assert C.main(["record-items", "--record", "all", "--out", str(out)]) == 0
+    rows = [json.loads(l) for l in out.read_text().splitlines()]
+    assert [r["name"] for r in rows] == ["acceptance-json", "acceptance-sky"] and rows[1]["ids"] == [9, 8, 50, 51, 52, 53] and rows[1]["prompt_tokens"] == 2
+    segs = []
+    for r in rows:
+        ids, n = r["ids"], r["prompt_tokens"]
+        trows = [strata_tsv.Row(q, ids[q + 1], -0.1, [(ids[q + 1], -0.1)] + [(1000 + k, -5.0 - k) for k in range(strata_tsv.TOPK - 1)], -9.0) for q in range(len(ids) - 1)]
+        segs.append((r["name"], trows))
+    t = tmp_path / "r.tsv"
+    strata_tsv.write(str(t), segs)
+    assert C.main(["record-agree", "--tsv", str(t), "--record", "all"]) == 0
+    out_text = capsys.readouterr().out
+    assert "json: Ref A top-1 equals the record's greedy token at 96/96" in out_text and "sky: Ref A top-1 equals the record's greedy token at 4/4" in out_text
+    with pytest.raises(SystemExit, match="no acceptance record named"):
+        C.main(["record-items", "--record", "nope", "--out", str(out)])
 
 
 def test_record_agreement_refuses_a_tsv_of_another_text(tmp_path, monkeypatch):
@@ -202,3 +225,14 @@ def test_pearson_of_identical_and_scaled_and_noisy_tensors():
     x = torch.randn(1000, generator=g)
     assert C.pearson(x, x) == pytest.approx(1.0, abs=1e-9) and C.pearson(x, 3 * x + 1) == pytest.approx(1.0, abs=1e-9)
     assert 0.9 < C.pearson(x, x + 0.3 * torch.randn(1000, generator=g)) < 0.99
+
+
+@needs_torch
+def test_fp32_cast_leaves_integer_tensors_exact_so_the_ple_hash_constants_survive():
+    """Found on the real checkpoint: `layer_multipliers` is int64 and the demo compares it exactly; a float32 round trip broke the check."""
+    import torch
+    big = torch.tensor([(1 << 40) + 12345, (1 << 25) + 1, 7], dtype=torch.int64)
+    assert torch.equal(O.to_fp32(big), big) and O.to_fp32(big).dtype == torch.int64
+    assert not torch.equal(big.to(torch.float32).long(), big)                    # what the wrapper used to do
+    b = torch.tensor([1.5, -2.25], dtype=torch.bfloat16)
+    assert O.to_fp32(b).dtype == torch.float32 and O.to_fp32(b).tolist() == [1.5, -2.25]

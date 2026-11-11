@@ -114,6 +114,12 @@ def install(root: Path = DEFAULT_ROOT) -> None:
     sys.meta_path.insert(0, _Finder(_by_module()))
 
 
+def to_fp32(t):
+    """Floating-point tensors (the BF16 weights) become float32; integer tensors stay as they are: the PLE hash multipliers, vocabulary sizes and offsets
+    are int64 constants above 2**24, and the demo compares them exactly with its own hash algorithm (a float32 round trip changes them)."""
+    return t.to(__import__("torch").float32) if t.is_floating_point() else t
+
+
 def load(checkpoint_dir: str, root: Path = DEFAULT_ROOT):
     """Return `(oracle, modules)`: a Qwen38TextModelOracle whose checkpoint reads return float32, and the demo modules it came from."""
     problems = check_patches(root)
@@ -129,7 +135,7 @@ def load(checkpoint_dir: str, root: Path = DEFAULT_ROOT):
         original = getattr(ck.Qwen38Checkpoint, name)
 
         def wrapped(self, *a, _orig=original, **k):
-            return _orig(self, *a, **k).to(torch.float32)
+            return to_fp32(_orig(self, *a, **k))
 
         setattr(ck.Qwen38Checkpoint, name, wrapped)
     checkpoint = ck.Qwen38Checkpoint(checkpoint_dir)

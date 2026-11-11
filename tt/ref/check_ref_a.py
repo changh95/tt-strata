@@ -3,8 +3,9 @@
 
     layers MODE --checkpoint DIR --items FILE --item NAME --tokens T --layers K --out X.pt     MODE: bf16 | stock32 | driver32
     compare A.pt B.pt [--min-pcc P]            per-layer Pearson correlation and relative error of the hidden states of two runs
-    record-items --record MODE --out items.jsonl   the demo's CPU greedy record as a Ref A item (prompt + the 96 compared tokens)
-    record-agree --tsv ref-a.tsv --record MODE     how often Ref A's top-1 equals the record's greedy token, position by position
+    record-items --record NAMES --out items.jsonl   the demo's CPU greedy records as Ref A items (prompt + the compared tokens, at most 96)
+    record-agree --tsv ref-a.tsv --record NAMES     how often Ref A's top-1 equals the record's greedy token, position by position
+NAMES is `all` or a comma list of the records' `prompt` field (chat, code, document, fact, json, list, math, multilingual, prose, refactor, sky, story, summary); `json` is the demo's gate.
 
 `bf16` runs the demo's oracle exactly as shipped (BF16 activations); `stock32` runs the same code through ref_oracle's FP32 patches with the oracle's own forward loop;
 `driver32` runs Ref A's own layer-major driver (ref_a.run). Expectations: stock32 == driver32 up to float noise (same math, other loop), and BF16 against FP32 close (the
@@ -27,12 +28,24 @@ class _Enough(Exception):
     pass
 
 
-def load_record(mode: str) -> dict:
-    for line in ACCEPTANCE.read_text().splitlines():
-        r = json.loads(line)
-        if r.get("mode") == mode:
-            return r
-    raise SystemExit(f"no acceptance record with mode {mode!r}")
+COMPARED = 96                                                                   # the demo's ACCEPTANCE_CONTINUATION; a record that ends on EOS has fewer
+
+
+def load_records(names: str) -> list[dict]:
+    """The demo's acceptance records (`prompt` names the record; every row has `mode` "greedy"), in file order, filtered by NAMES."""
+    rows = [json.loads(line) for line in ACCEPTANCE.read_text().splitlines() if line.strip()]
+    if names == "all":
+        return rows
+    wanted = [n.strip() for n in names.split(",") if n.strip()]
+    have = {r["prompt"] for r in rows}
+    missing = [n for n in wanted if n not in have]
+    if missing:
+        raise SystemExit(f"no acceptance record named {missing} (have {sorted(have)})")
+    return [r for r in rows if r["prompt"] in wanted]
+
+
+def compared_tokens(r: dict) -> list[int]:
+    return [int(t) for t in r["generated_token_ids"][:COMPARED]]
 
 
 def cmd_layers(ns) -> int:
@@ -104,34 +117,41 @@ def cmd_compare(ns) -> int:
 
 
 def cmd_record_items(ns) -> int:
-    r = load_record(ns.record)
-    ids = list(r["prompt_token_ids"]) + list(r["generated_token_ids"][:96])
-    Path(ns.out).write_text(json.dumps({"name": f"acceptance-{ns.record}", "ids": ids, "prompt_tokens": len(r["prompt_token_ids"])}) + "\n")
-    print(f"{ns.out}: {len(r['prompt_token_ids'])} prompt + 96 greedy tokens")
+    rows = load_records(ns.record)
+    with Path(ns.out).open("w") as f:
+        for r in rows:
+            gen = compared_tokens(r)
+            f.write(json.dumps({"name": f"acceptance-{r['prompt']}", "ids": [int(t) for t in r["prompt_token_ids"]] + gen, "prompt_tokens": len(r["prompt_token_ids"])}) + "\n")
+            print(f"{r['prompt']}: {len(r['prompt_token_ids'])} prompt + {len(gen)} greedy tokens")
     return 0
 
 
 def cmd_record_agree(ns) -> int:
-    r = load_record(ns.record)
-    n_prompt = len(r["prompt_token_ids"])
-    expected = list(r["generated_token_ids"][:96])
-    segs = json.loads(Path(ns.tsv + ".seg.json").read_text())["segments"]
-    seg = next(s for s in segs if s["name"] == f"acceptance-{ns.record}")
-    rows = Path(ns.tsv).read_text().splitlines()[seg["first_line"]:seg["end_line"]]
-    agree, first_miss, details = 0, None, []
-    for k, tok in enumerate(expected):
-        f = rows[n_prompt - 1 + k].split("\t")
-        argmax, target = int(f[3]), int(f[1])
-        assert target == tok, f"row {n_prompt - 1 + k}: the TSV target {target} is not the record's token {tok}"
-        if argmax == tok:
-            agree += 1
-        else:
-            first_miss = k if first_miss is None else first_miss
-            details.append((k, tok, argmax, float(f[2]), float(f[4])))
-    print(f"Ref A top-1 equals the record's greedy token at {agree}/96 positions; first miss: {first_miss}")
-    for k, tok, am, lp_t, lp_a in details[:10]:
-        print(f"  token {k}: record {tok} (logp {lp_t:.3f}) vs Ref A {am} (logp {lp_a:.3f}), gap {lp_a - lp_t:.3f}")
-    return 0 if agree >= ns.min_agree else 1
+    segs = {s["name"]: s for s in json.loads(Path(ns.tsv + ".seg.json").read_text())["segments"]}
+    lines = Path(ns.tsv).read_text().splitlines()
+    ok = True
+    for r in load_records(ns.record):
+        name, n_prompt, expected = f"acceptance-{r['prompt']}", len(r["prompt_token_ids"]), compared_tokens(r)
+        if name not in segs:
+            raise SystemExit(f"{ns.tsv} has no segment {name} (score the items of `record-items` first)")
+        seg = segs[name]
+        rows = lines[seg["first_line"]:seg["end_line"]]
+        agree, first_miss, details = 0, None, []
+        for k, tok in enumerate(expected):
+            f = rows[n_prompt - 1 + k].split("\t")
+            argmax, target = int(f[3]), int(f[1])
+            assert target == tok, f"{name} row {n_prompt - 1 + k}: the TSV target {target} is not the record's token {tok}"
+            if argmax == tok:
+                agree += 1
+            else:
+                first_miss = k if first_miss is None else first_miss
+                details.append((k, tok, argmax, float(f[2]), float(f[4])))
+        passed = agree >= ns.min_frac * len(expected)
+        ok &= passed
+        print(f"{r['prompt']}: Ref A top-1 equals the record's greedy token at {agree}/{len(expected)} positions; first miss: {first_miss}{'' if passed else '  <-- below the floor'}")
+        for k, tok, am, lp_t, lp_a in details[:ns.show]:
+            print(f"    token {k}: record {tok} (logp {lp_t:.3f}) vs Ref A {am} (logp {lp_a:.3f}), gap {lp_a - lp_t:.3f}")
+    return 0 if ok else 1
 
 
 def main(argv=None) -> int:
@@ -155,7 +175,8 @@ def main(argv=None) -> int:
     s = sub.add_parser("record-agree")
     s.add_argument("--tsv", required=True)
     s.add_argument("--record", required=True)
-    s.add_argument("--min-agree", type=int, default=90)
+    s.add_argument("--min-frac", type=float, default=0.94, help="the share of positions that must agree, per record (the 90 of 96 default)")
+    s.add_argument("--show", type=int, default=5, help="misses to print per record")
     ns = p.parse_args(argv)
     return {"layers": cmd_layers, "compare": cmd_compare, "record-items": cmd_record_items, "record-agree": cmd_record_agree}[ns.cmd](ns)
 
