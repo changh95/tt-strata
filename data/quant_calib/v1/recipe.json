@@ -1,0 +1,545 @@
+{
+ "version": 1,
+ "seed": 20261111,
+ "seg_tokens": 2048,
+ "ngram": 32,
+ "plan": {
+  "prose": 6,
+  "docs": 8,
+  "code": 8,
+  "multilingual": 6
+ },
+ "segments": 34,
+ "tokens": 60975,
+ "dropped_for_overlap": {
+  "prose": 0,
+  "docs": 0,
+  "code": 0,
+  "multilingual": 0,
+  "chat": 0
+ },
+ "sources": [
+  {
+   "category": "prose",
+   "source": "demo corpus long-moby-dick-32704, book-*",
+   "sha256": "1cc657e5bc4a70b4d593f83f8ddcc6b0465013da4316cf95f2fb723d41adb5cf"
+  },
+  {
+   "category": "docs",
+   "source": "docs/BATCHING.md",
+   "sha256": "e1dec7fd6ae3a4c4ff05bdec4a2f3bb1bab9cef4a768f0365363605e011987cf",
+   "tokens": 19790
+  },
+  {
+   "category": "docs",
+   "source": "docs/CAPABILITIES.md",
+   "sha256": "a612114df00e16b163e35a79aceaa58b0899e781f99b3c045f55a67896b61d05",
+   "tokens": 1839
+  },
+  {
+   "category": "docs",
+   "source": "docs/CLOSING.md",
+   "sha256": "2e0ae22d0420eed9c8f5243380e360f7b05c65e2080bf862bc5a68d56d0dfdee",
+   "tokens": 1709
+  },
+  {
+   "category": "docs",
+   "source": "docs/COMMUNITY_BENCHMARKS.md",
+   "sha256": "91232819721b0e094a8a48aeba6f57b7628629f40c6d4f866281b7ed67411f9d",
+   "tokens": 6701
+  },
+  {
+   "category": "docs",
+   "source": "docs/DEEPSEEK41.md",
+   "sha256": "6b50d4f8ba02a4e322d3c85f714ea2b29155b8a3957047f1e6a173aa7afa4bec",
+   "tokens": 8240
+  },
+  {
+   "category": "docs",
+   "source": "docs/DEEPSEEK_MAC.md",
+   "sha256": "c1198644beb9291931b6ec9861eb23bbdd77bf44e4ec5922de5513e90d0c0edc",
+   "tokens": 2083
+  },
+  {
+   "category": "docs",
+   "source": "docs/DEVELOPER_INTEGRATION_HANDOFF.md",
+   "sha256": "76412e619c1242da84490ceb51d8e55ff129a8b964a7c15898d47b001ff768fc",
+   "tokens": 10759
+  },
+  {
+   "category": "docs",
+   "source": "docs/EXCHANGE_ROTATION.md",
+   "sha256": "89a366602975bdaba4c9bf492f6dca9f911c8b1ec39f6cd253b3bc3bf78a8578",
+   "tokens": 3081
+  },
+  {
+   "category": "docs",
+   "source": "docs/HOW_IT_WORKS.md",
+   "sha256": "e8475372d246a850269172a3a5cbf0a5496fd0b3a4536d525e5e71ca6c3a634b",
+   "tokens": 1515
+  },
+  {
+   "category": "docs",
+   "source": "docs/INTEL.md",
+   "sha256": "8b01694c914be1b208a6171611e4ead0b1ac59ef008709ae40767bd5b6fe1b58",
+   "tokens": 13945
+  },
+  {
+   "category": "docs",
+   "source": "docs/INTEL_ARC.md",
+   "sha256": "361941234f1580b3b894e578cad43c9cf6496e1cc63c4db803a0acee0c7ba45d",
+   "tokens": 5075
+  },
+  {
+   "category": "docs",
+   "source": "docs/KV_PREFETCH.md",
+   "sha256": "d92f2d4a8d2378ccd5b0f72e1e1e5483cf09cbfae89b2ae093999b36143eb2df",
+   "tokens": 821
+  },
+  {
+   "category": "docs",
+   "source": "docs/LLAMA_SWAP.md",
+   "sha256": "b31820e399f783cee1ec6a2af8fa3eea7d117e12ecd8a4c39ff363c6f27e35e7",
+   "tokens": 1064
+  },
+  {
+   "category": "docs",
+   "source": "docs/LOGIT_BIAS.md",
+   "sha256": "1630c5a1fa810de048d9d1e8ca4799dbb4d55c33696710bf05f2cce3c96ea406",
+   "tokens": 904
+  },
+  {
+   "category": "docs",
+   "source": "docs/MAC.md",
+   "sha256": "61a4ccb20d51c9e868c18aca2f38b88efdc25ec5cb0376562865f968c8fb755b",
+   "tokens": 8222
+  },
+  {
+   "category": "docs",
+   "source": "docs/MCP_IMAGES.md",
+   "sha256": "2472d3606e7fb027104f29bcb9661a5f60aff3ef0bed13aad0412ed8d9955812",
+   "tokens": 659
+  },
+  {
+   "category": "docs",
+   "source": "docs/MEDIA_KIT.md",
+   "sha256": "1ec69e36cb5f0558f68dde7a6ac396bd107a42377a6979daf64a6328e63847c2",
+   "tokens": 1535
+  },
+  {
+   "category": "docs",
+   "source": "docs/MMVQ_IL_TABLE.md",
+   "sha256": "981646e411e0f14751e4fe1d550377970aafc372184d23e7a37b24c6536b37c5",
+   "tokens": 1838
+  },
+  {
+   "category": "docs",
+   "source": "docs/MULTI_GPU.md",
+   "sha256": "26a6c41e2d5e300a202effa12da4e894bc4181237265537f216090ed713097dd",
+   "tokens": 8260
+  },
+  {
+   "category": "docs",
+   "source": "docs/OLDER_GPUS.md",
+   "sha256": "54ee4078701b4cf94d781a14ed8d54e8de224ec160df5a2412b2a8035e8b9541",
+   "tokens": 10764
+  },
+  {
+   "category": "docs",
+   "source": "docs/ORCA.md",
+   "sha256": "41f436d00cd5124fde83d2caaa884db065b3ff0d9617984f741f9f8f282567fd",
+   "tokens": 1546
+  },
+  {
+   "category": "docs",
+   "source": "docs/ORCA_Q4_K_S.md",
+   "sha256": "fd1159e0fa7475fb8ef8bccb7e643af5b4c0900c4019d2d9d92ede55d5ee3e0f",
+   "tokens": 1212
+  },
+  {
+   "category": "docs",
+   "source": "docs/PREFILL_HEAD_ALIAS.md",
+   "sha256": "1149b08647c39a13c1661ac085ba424ef84d9876c47a63f0cda2ad3cd267ba69",
+   "tokens": 3790
+  },
+  {
+   "category": "docs",
+   "source": "docs/QSAROWS.md",
+   "sha256": "2a246759e78e2c41d6e6aacdc0197416371ff2880f4c8d0fdcf966196a27a8f1",
+   "tokens": 1476
+  },
+  {
+   "category": "docs",
+   "source": "docs/QUANTS.md",
+   "sha256": "20dc0152c47b43ec5462ecd5847cb84e726b5f9a83052a42d5b053f51aecf3c1",
+   "tokens": 5521
+  },
+  {
+   "category": "docs",
+   "source": "docs/SAFETY.md",
+   "sha256": "ac7836911fb169455d2c14d0204850389d77b30ce6f9befb4b47b74ce021de4f",
+   "tokens": 4610
+  },
+  {
+   "category": "docs",
+   "source": "docs/SECOND_GPU.md",
+   "sha256": "fd3ef48e540e7e1f85eb34b5fa2cb0e19d74326de3f452745bdd30528aad3531",
+   "tokens": 2498
+  },
+  {
+   "category": "docs",
+   "source": "docs/SETTINGS.md",
+   "sha256": "490c04d71f44b09bdf7e176615970dd29fba20e0acc7433c163e762bbe41d4c7",
+   "tokens": 12325
+  },
+  {
+   "category": "docs",
+   "source": "docs/SPLIT_ENGINE.md",
+   "sha256": "98cda7e35877cfdbc7ad6dcba3b888a815f236f6de80b7c4af90de7f2f45b068",
+   "tokens": 2906
+  },
+  {
+   "category": "docs",
+   "source": "docs/SPLIT_SERVE.md",
+   "sha256": "72e0016c9b3ac106d4a84ffbce00a2b7c4c7f16f58074dfa801f30acc44d326a",
+   "tokens": 4431
+  },
+  {
+   "category": "docs",
+   "source": "docs/STRIX_HALO.md",
+   "sha256": "019924c5bc0bf78239b2bebd99cbe3916cac4ce88026cf72d737695e4f4dc54b",
+   "tokens": 8975
+  },
+  {
+   "category": "docs",
+   "source": "docs/TERMINAL_QUALIFICATION.md",
+   "sha256": "e2ba724765a880ba3a36fe820dc4a8d834cfed8888f597ded5a8e281725b6bdb",
+   "tokens": 6159
+  },
+  {
+   "category": "docs",
+   "source": "docs/TERMINAL_TELEMETRY_FIELDS.md",
+   "sha256": "5bd8bc4e4eeacb60696d43da747b8496d1caf32819a50150f2b4cee157a94ace",
+   "tokens": 3366
+  },
+  {
+   "category": "docs",
+   "source": "docs/TROUBLESHOOTING.md",
+   "sha256": "c65b8f62920a9058e33d39ea5c285b1954a2367051446e1ed338ed4ff692f5f3",
+   "tokens": 8159
+  },
+  {
+   "category": "docs",
+   "source": "docs/UNSLOTH_Q6.md",
+   "sha256": "219c95dac8adde9367c2d5bdc24281446792e5f038a96f80ba1141a6046e2c69",
+   "tokens": 3057
+  },
+  {
+   "category": "docs",
+   "source": "docs/phases.md",
+   "sha256": "baf63195887934105bab9d530a47a7ce05c907d7decbd349cee822b9ddc8f1fd",
+   "tokens": 4709
+  },
+  {
+   "category": "docs",
+   "source": "docs/release-notes-0.2.1.md",
+   "sha256": "76fbb467d827f623c2bd4763baa2586e02a32baa9399ceec3af51deffb795a4c",
+   "tokens": 7335
+  },
+  {
+   "category": "docs",
+   "source": "docs/release-notes-0.2.3.1.md",
+   "sha256": "ad99ba3e4cb1fe32fc43643d8e4490e8870a8ff34dd1f10386f632df5a109735",
+   "tokens": 528
+  },
+  {
+   "category": "docs",
+   "source": "docs/release-notes-0.2.4.1.md",
+   "sha256": "891e7092fa89e04164acb08254d1d2fb1b34d80ad06ec08e9fd95e4bb1a29d4c",
+   "tokens": 576
+  },
+  {
+   "category": "docs",
+   "source": "docs/release-notes-0.2.4.2.md",
+   "sha256": "57c3cbf80f8cf7d4ed65e5c0bb3db2907a9d7186e51e973fa3781a1f3f39b9bd",
+   "tokens": 1357
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/app/Sidebar.tsx",
+   "sha256": "9a9d2f8ffcecdb1904779821ab69e85fc915049d6d8dab758fa0ad4ad4c89745",
+   "tokens": 5568
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/components/ArtifactCard.tsx",
+   "sha256": "c3fe2b3b7ddfed62db58b54578904835d0aee9abf64b535210f57cd752f93f8c",
+   "tokens": 1044
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/components/ChatMedia.tsx",
+   "sha256": "c4857a85ebae4abea2593fe96ba66da248eee1901d8ae4cc650105713dfb432b",
+   "tokens": 546
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/components/ElectricityPrice.tsx",
+   "sha256": "ef646baf946cfa495e1554be6bf1d1190fc11f67f6dfbe9072f72b15341bf359",
+   "tokens": 520
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/components/EngineUpdateDialog.tsx",
+   "sha256": "b332a8a16017512523f6b488e7c48de637b6240ea5c3ab7b4057420a0074c9df",
+   "tokens": 2036
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/components/NativeMcpEditor.tsx",
+   "sha256": "eb937c3c8444c3f5f746c4522ec94751e11d65973a3763489454710b5660a83f",
+   "tokens": 1402
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/components/OnboardingArt.tsx",
+   "sha256": "53427cf24ea5d4f5548ac8ccba441d61fe826d234204078b2508e17082d86132",
+   "tokens": 3048
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/components/RunExpertEditor.tsx",
+   "sha256": "2bba835168fec2757fd3088f21eb1daff914b983e42fd916b47bb25f4321e791",
+   "tokens": 1910
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/components/RunPreview.tsx",
+   "sha256": "026b1e55904e4b4b01cf2c1e195f3aa5848651beb3722fc7b8749c86a9d9557b",
+   "tokens": 1812
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/components/VersionPicker.tsx",
+   "sha256": "eb08187ac9457e23246c8e024dda3c33892c45b12c32d8376ec6855117e485ab",
+   "tokens": 2211
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/lib/answer-text.ts",
+   "sha256": "2f4a55696e63a8e0f65a3ff2b54de8de013c21ae8832bc1084b39f01d84a355a",
+   "tokens": 537
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/lib/catalog-fr.ts",
+   "sha256": "a03e0b85a24c66e2622ea46fb785eef91729079ca8ec465e4b8f868ebe0e6715",
+   "tokens": 265
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/lib/code-language.ts",
+   "sha256": "bf3969f7edf96e891f4af77baa6426bbc2e7f58850cec6eb6f40af3defa42a1a",
+   "tokens": 290
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/lib/follow-scroll.ts",
+   "sha256": "cb4c02aba9abe88dd586cc509bc609853efb828d3f602b4890a11b07cbd06daf",
+   "tokens": 527
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/lib/money.ts",
+   "sha256": "d8e7ebf56a93d931dc8d2dab63da3a053880c56bf10744ab552ba6cd4c783a98",
+   "tokens": 400
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/lib/time-skip-activity.ts",
+   "sha256": "66f3d8ecf50e375b75ff0722038b311a27ce5047e1014fec44d96bd2d465353e",
+   "tokens": 420
+  },
+  {
+   "category": "code",
+   "source": "apps/host/src/lib/time-skip.ts",
+   "sha256": "ae39f8d933f4d59e9fcbcb3a38dc4009221ecc553c55039957d6b9e7a220abf7",
+   "tokens": 5300
+  },
+  {
+   "category": "code",
+   "source": "serve/test_anthropic_base_url.py",
+   "sha256": "5fbf8efdac47d18627044119c9404fb89422eff2e8f6b7f4334c6b6da4c58718",
+   "tokens": 1176
+  },
+  {
+   "category": "code",
+   "source": "serve/test_draft_layer.py",
+   "sha256": "2a901ca79ce38defb41600d9427f2bed00d9dd56d04c7a9b196eab72b1aedb6e",
+   "tokens": 633
+  },
+  {
+   "category": "code",
+   "source": "serve/test_engine_arch_note.py",
+   "sha256": "3b9ec89ca931f2c6ced0aa69ae05134cf3d67ee800e4e91a24e5aed3e4fd066a",
+   "tokens": 485
+  },
+  {
+   "category": "code",
+   "source": "serve/test_parser_call_scan.py",
+   "sha256": "1941df659f18e7923414373c84477fd0bae8f8e9751a6b4b8627255b5e3dc6e9",
+   "tokens": 703
+  },
+  {
+   "category": "code",
+   "source": "serve/test_parser_hold.py",
+   "sha256": "d50e799c0bbf003318b51938f09e0b40fb11b8d572a7377ddd4617b9ddf9d7cf",
+   "tokens": 634
+  },
+  {
+   "category": "code",
+   "source": "serve/test_tool_name_mcp_member.py",
+   "sha256": "37de8b69235b58b4687a489ceb36c870e7471dbd5d28dcab832ea24ef791cafa",
+   "tokens": 956
+  },
+  {
+   "category": "code",
+   "source": "src/core/dflash2_q4_parity.cpp",
+   "sha256": "4c597669dfebb77cf0ade79d3db6a9526669ad93d6b1edc3a600870b934c4d2c",
+   "tokens": 2993
+  },
+  {
+   "category": "code",
+   "source": "src/core/nv_defaults.cpp",
+   "sha256": "0efbc4e196292e17191804398cde3dc2ac7233960a389b1be169b230cc0f42e4",
+   "tokens": 3117
+  },
+  {
+   "category": "code",
+   "source": "src/core/overlap_main.cpp",
+   "sha256": "d48e5d20cf224301da6ff05cfc67fedf6fe40b8c6b17a39e8a191192f03e03c4",
+   "tokens": 2629
+  },
+  {
+   "category": "code",
+   "source": "src/core/pin_budget_test.cpp",
+   "sha256": "13cf69f45add6ee53770f2bc5724bd8ef3cd9d587167f2c7c2cc015e4c8c957c",
+   "tokens": 1063
+  },
+  {
+   "category": "code",
+   "source": "src/kernels/cpu/iq512_gather_parity.cpp",
+   "sha256": "79d5d7578d62f8bd861cd0e7eaaf8e12c670a9131b9e421298e5d199f0832687",
+   "tokens": 1434
+  },
+  {
+   "category": "code",
+   "source": "src/kernels/cpu/kq_cpu_bench.cpp",
+   "sha256": "75d5a5faba6c9abb991f325d56890bffed6de2ed7a4c9109068e84f295d1f786",
+   "tokens": 3902
+  },
+  {
+   "category": "code",
+   "source": "src/kernels/cpu/pool_stress.cpp",
+   "sha256": "21fdb493bc6aab804583c38a3f8befba418becb67243452d61a6fa3b8a32d88b",
+   "tokens": 1320
+  },
+  {
+   "category": "code",
+   "source": "src/kernels/cpu/q2_avx1.cpp",
+   "sha256": "055a281bcb67dfd14a380cef8c05dd96a23795ed8f468f3e36543cc4a1d9566a",
+   "tokens": 6281
+  },
+  {
+   "category": "code",
+   "source": "src/kernels/iq_nibble_parity.cpp",
+   "sha256": "cf947c488206ddbc9f806ac0d6f6bacd292637d3ea45fde8a45319f525bc3775",
+   "tokens": 16028
+  },
+  {
+   "category": "code",
+   "source": "src/kernels/kv_hybrid_parity.cpp",
+   "sha256": "6e98638db6005416817e309c809338d020e12457f3dff21f0953f6b964786a0a",
+   "tokens": 7186
+  },
+  {
+   "category": "code",
+   "source": "src/kernels/kv_steps_parity.cpp",
+   "sha256": "726597d93f053470f6d72340b70a52c802f109e74eb4e3393b69fe5bcb19ab2a",
+   "tokens": 2704
+  },
+  {
+   "category": "code",
+   "source": "src/kernels/native_dense_parity.cpp",
+   "sha256": "17178ac6e4f6534d8a595ce620fc167cba1d8b3b1d84f3ccb903736f67d7b29f",
+   "tokens": 3469
+  },
+  {
+   "category": "code",
+   "source": "src/kernels/native_expert_parity.cpp",
+   "sha256": "826c983d06723f341dffbf9a34ca6fc2198244b8743309c2d2b8bb68360f59fd",
+   "tokens": 20599
+  },
+  {
+   "category": "code",
+   "source": "src/kernels/native_grouped_parity.cpp",
+   "sha256": "635d95e97b0a50a5e1ea3f3d1d0ab68bb4d96fa1145bb96fd979e658d18df53e",
+   "tokens": 7049
+  },
+  {
+   "category": "code",
+   "source": "src/kernels/verify_batch_parity.cpp",
+   "sha256": "c75ff016724d463073171b53e99a7b2f181cee314882404e8b70cb8b716c04cc",
+   "tokens": 2465
+  },
+  {
+   "category": "code",
+   "source": "src/plan/plan_main.cpp",
+   "sha256": "8687284d95632f2908af9b9ff6680448d3e48726cecfa17211339cde36ce094a",
+   "tokens": 956
+  },
+  {
+   "category": "code",
+   "source": "src/split/src/session.cpp",
+   "sha256": "0340978568ffc7ebf29fba656d588f2859540291b32b2b7794aca4eb4a576b87",
+   "tokens": 8789
+  },
+  {
+   "category": "multilingual",
+   "source": "README.es.md",
+   "sha256": "d9c2f00d49633cdbd315b147969ff7afe5b52e2acd5d463305303ae28357d412",
+   "tokens": 3587
+  },
+  {
+   "category": "multilingual",
+   "source": "README.fr.md",
+   "sha256": "2b9519645e19547b2c6e6da2a999efd49a9b81b5fb1c0bff5d42eb5594d4f3ae",
+   "tokens": 3590
+  },
+  {
+   "category": "multilingual",
+   "source": "README.ja.md",
+   "sha256": "235608674597abb8d7441f5425be8f3bfa6bb98fe39f787800d853b1b6b8bf43",
+   "tokens": 3625
+  },
+  {
+   "category": "multilingual",
+   "source": "README.pl.md",
+   "sha256": "326439bb266fd2f5255a73d7bed3c66519143ceed60b4138a148dfa571d3f981",
+   "tokens": 3847
+  },
+  {
+   "category": "multilingual",
+   "source": "README.pt-BR.md",
+   "sha256": "56f3052b0d75e0b54d3c08444d33261ddf3192b82b63675bcb205fd7468e6e28",
+   "tokens": 3601
+  },
+  {
+   "category": "multilingual",
+   "source": "README.zh-CN.md",
+   "sha256": "e4b97b3e5e9cc7f8a1414b97b0c96087ef649791a505d1e1e46b385feb62930b",
+   "tokens": 3440
+  }
+ ],
+ "sha256": "071b0d29fbb5a6d6cd515f866d70a2e4b53c88e941a36040c477fba42351ad7d"
+}
