@@ -70,7 +70,21 @@ def test_build_table_uses_the_profile_class_and_adds_row_b():
 
     table = P.build_table(Fake, max_outward=8)
     assert sorted(table) == ["tray2-41-42-46-47", "tray2-41-45-46-47", "tray2-43-42-46-45", "tray2-43-47-46-45", "tray2-45-46-47-48"]
-    assert P.HARDWARE_PROFILES == {}                            # outside the demo's process the real table is empty (no ttnn)
+
+
+def test_the_real_table_is_built_on_first_access_so_importing_the_module_never_imports_ttnn():
+    """Found by the device-recipe review: demo_env imports this module before the TT_METAL_* variables are set, and the table's import of the demo's profile class pulls in ttnn, which reads them once."""
+    import importlib.util
+    import subprocess
+    code = ("import sys; sys.path.insert(0, %r); import engine_profiles as P; "
+            "assert 'HARDWARE_PROFILES' not in vars(P) and 'ttnn' not in sys.modules, 'imported eagerly'; "
+            "t = P.HARDWARE_PROFILES; assert 'HARDWARE_PROFILES' in vars(P) and P.HARDWARE_PROFILES is t; print(len(t))") % str(ROOT / "tt" / "engine")
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stderr[-600:]
+    n = int(r.stdout.strip().splitlines()[-1])
+    assert (n > 0) == (importlib.util.find_spec("ttnn") is not None)         # outside the demo's interpreter the real table is empty; inside it has the five lines
+    with pytest.raises(AttributeError):
+        P.no_such_name
 
 
 def test_the_descriptor_is_a_1x4_line_with_two_links_per_pair():

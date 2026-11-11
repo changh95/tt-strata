@@ -71,10 +71,11 @@ class FakeSession:
 
 
 class FakeRuntime:
-    def __init__(self, session, replay=None, info=None):
+    def __init__(self, session, replay=None, info=None, errors=()):
         self.session, self.closed = session, None
         self._replay = {"gate_pass": True, "prompts": [{"divergence_index": None}], "summary": "ok"} if replay is None else replay
         self._info = info or {"line": "tray2-test"}
+        self._errors = list(errors)
 
     def sampling_modules(self):
         return SimpleNamespace(Parameters=FakeParams, Request=FakeRequest, MAX_SEED=(1 << 63) - 1)
@@ -82,12 +83,14 @@ class FakeRuntime:
     def open(self, log):
         def close(uncertain):
             self.closed = uncertain
+            return list(self._errors)                                # the cleanup errors, as DeviceRuntime._close returns them
         return D._Opened(self.session, close, self._info, self._replay)
 
 
-def backend(session, **kw):
+def backend(session, replay_gate=None, **kw):
     rt = FakeRuntime(session, **kw)
-    b = D.DemoBackend(SimpleNamespace(allocated_context=32768), runtime=rt)
+    ns = SimpleNamespace(allocated_context=32768, **({} if replay_gate is None else {"replay_gate": replay_gate}))
+    b = D.DemoBackend(ns, runtime=rt)
     return b, rt
 
 
@@ -122,6 +125,35 @@ def test_a_failed_startup_replay_stops_the_engine():
     b, _ = backend(FakeSession(), replay={"gate_pass": False, "prompts": [], "summary": "json diverged at 40"})
     with pytest.raises(D.DemoStartupError, match="json diverged at 40"):
         b.start(lambda m: None)
+
+
+def test_replay_gate_report_logs_the_miss_and_serves_anyway_for_diagnosis():
+    failed = {"gate_pass": False, "prompts": [], "summary": "json diverged at 40"}
+    b, _ = backend(FakeSession(), replay_gate="report", replay=failed)
+    logs = []
+    info = b.start(logs.append)
+    assert info["backend"] == "demo" and any("did NOT match" in m and "json diverged at 40" in m for m in logs)
+    b, _ = backend(FakeSession(), replay_gate="require", replay=failed)
+    with pytest.raises(D.DemoStartupError):
+        b.start(lambda m: None)
+
+
+def test_close_hands_the_cleanup_errors_to_the_caller_and_a_clean_close_returns_none_of_them():
+    b, rt = backend(FakeSession(), errors=["close_mesh_device: RuntimeError: timeout"])
+    b.start(lambda m: None)
+    assert b.close() == ["close_mesh_device: RuntimeError: timeout"] and rt.closed is False
+    assert b.close() == []                                                         # a second close is a no-op
+    b, _ = backend(FakeSession())
+    b.start(lambda m: None)
+    assert b.close() == []
+
+
+def test_cleanup_errors_end_the_protocol_layer_with_exit_1():
+    s = FakeSession(script=[1])
+    b, rt = backend(s, errors=["fabric disable: RuntimeError: x"])
+    h = Harness(b)
+    h.wait_for("READY")
+    assert h.finish() == 1 and rt.closed is False
 
 
 def test_greedy_request_passes_the_demos_defaults_and_streams_tokens():

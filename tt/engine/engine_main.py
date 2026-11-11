@@ -34,6 +34,8 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--checkpoint", help="directory of the 131 shards at the demo's pinned revision")
     d.add_argument("--cache-root", help="the demo's cache root (BF4 expert cache, component caches, JIT cache)")
     d.add_argument("--quant-store", help="the quantized routed-expert store (ADR-016, tt/quant/): the experts come from it and the BF4 cache root is bf4-experts-<its directory name>")
+    d.add_argument("--replay-gate", choices=("require", "report"), default="require",
+                   help="require: the start-up replay (the demo's greedy records) must reproduce the json record 96/96 or the engine does not start; report: log the result and serve anyway (diagnosis)")
     d.add_argument("--allocated-context", type=int, default=32768, help="tokens of KV the chain allocates (usable: this minus 64)")
     d.add_argument("--mesh-descriptor", default=str(HERE.parent / "serve" / "line-1x4-2links.textproto"))
     d.add_argument("--score", help="instead of serving: teacher-force the items of this file (quality set or JSONL, see tt/ref/ref_a.py) and write the quality TSV")
@@ -50,6 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--fake-noise", action="store_true")
     f.add_argument("--fake-start-s", type=float, default=0.0)
     f.add_argument("--fake-eos-id", type=int, default=248046)
+    f.add_argument("--fake-close-error", help="close() reports this error (the engine must then exit non-zero)")
     f.add_argument("--fake-ascii", action="store_true", help="tokens are letters a-z (byte ids), for tests with a byte tokenizer")
     return p
 
@@ -62,7 +65,7 @@ def make_backend(ns: argparse.Namespace):
             kw["context"] = ns.context
         return FakeBackend(token_ms=ns.fake_token_ms, prefill_ms_per_token=ns.fake_prefill_ms, eos_after=ns.fake_eos_after,
                            fail_at=ns.fake_fail_at, hang_after_chunks=ns.fake_hang_after_chunks, hang_s=ns.fake_hang_s,
-                           noise=ns.fake_noise, start_s=ns.fake_start_s, eos=ns.fake_eos_id, ascii_tokens=ns.fake_ascii, **kw)
+                           noise=ns.fake_noise, start_s=ns.fake_start_s, eos=ns.fake_eos_id, ascii_tokens=ns.fake_ascii, close_error=ns.fake_close_error, **kw)
     from engine_demo import DemoBackend                     # imports ttnn: only inside a leased process
     return DemoBackend(ns)
 
@@ -85,15 +88,19 @@ def relaunch_under_lease(ns: argparse.Namespace, argv: list[str]) -> int:
 
 def demo_environment(ns: argparse.Namespace) -> None:
     """The demo's environment for this process (what its launcher script exports), without overriding what the run-config already set. Before the device library is imported."""
+    if "ttnn" in sys.modules:
+        raise SystemExit("strata-tt-engine: ttnn was imported before the demo environment was set (it reads TT_METAL_* once, at import): refusing to continue")
     sys.path.insert(0, str(HERE.parent / "serve"))
     import demo_env
     cache_root = Path(ns.cache_root or demo_env.DATA / "tt-cache")
+    ns.cache_root = str(cache_root)                           # the device runtime reads the same value
     run_dir = cache_root / "runs" / f"engine-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
     for k, v in demo_env.env(cache_root, run_dir).items():
         if k != "PYTHONPATH":
             os.environ.setdefault(k, v)
     for d in (run_dir / "tmp", run_dir / "metal-logs", cache_root / "jit-cache"):
         d.mkdir(parents=True, exist_ok=True)
+    os.environ["STRATA_ENGINE_RUN_DIR"] = str(run_dir)        # TMPDIR and the runtime's evidence files live in one directory
     os.environ["TT_MESH_GRAPH_DESC_PATH"] = ns.mesh_descriptor
 
 
@@ -158,6 +165,11 @@ def entry(argv: list[str]) -> int:
     ns, _unknown = build_parser().parse_known_args(argv)
     if _unknown:
         print(f"strata-tt-engine: ignoring unknown arguments {_unknown}", file=sys.stderr)
+    if ns.backend == "demo":
+        missing = [flag for flag, value in (("--hardware-profile", ns.hardware_profile), ("--checkpoint", ns.checkpoint)) if not value]
+        if missing:
+            print(f"strata-tt-engine: the demo backend needs {' and '.join(missing)}", file=sys.stderr)
+            return 2
     needs_lease = ns.lease_chips is not None or ns.backend == "demo"
     if needs_lease and not os.environ.get("TT_CHIP_LEASE_ID"):
         inner = [a for a in argv]

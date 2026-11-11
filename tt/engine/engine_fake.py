@@ -20,8 +20,9 @@ class FakeBackend:
     def __init__(self, context: int = 32704, vocab: int = 248320, eos: int = 248046, token_ms: float = 0.0,
                  prefill_ms_per_token: float = 0.0, eos_after: int | None = None, fail_at: int | None = None,
                  hang_after_chunks: int | None = None, hang_s: float = 0.0, noise: bool = False, start_s: float = 0.0,
-                 ascii_tokens: bool = False):
+                 ascii_tokens: bool = False, close_error: str | None = None):
         self.context, self.vocab, self.eos = context, vocab, eos
+        self.close_error = close_error
         self.token_ms, self.prefill_ms = token_ms, prefill_ms_per_token
         self.eos_after, self.fail_at = eos_after, fail_at
         self.hang_after_chunks, self.hang_s = hang_after_chunks, hang_s
@@ -79,6 +80,7 @@ class FakeBackend:
         self.committed = history
         return GenResult("length", reused=reused)
 
-    def close(self) -> None:
+    def close(self) -> list[str] | None:
         self.closed = True
         print("fake backend closed", file=sys.stderr)
+        return [self.close_error] if self.close_error else None

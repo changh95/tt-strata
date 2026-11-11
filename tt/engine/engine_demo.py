@@ -64,7 +64,9 @@ class DemoBackend:
         self.context = int(self.session.context_limit)
         replay = self._opened.replay
         if replay is not None and not replay["gate_pass"]:
-            raise DemoStartupError(f"the startup replay did not match 96/96: {replay.get('summary')}")
+            if getattr(self.ns, "replay_gate", "require") == "require":
+                raise DemoStartupError(f"the startup replay did not match 96/96: {replay.get('summary')}")
+            log(f"startup replay did NOT match 96/96 ({replay.get('summary')}): serving anyway, --replay-gate report")
         info = {"backend": "demo", "ctx": self.context, "mesh": "1x4", "startup_s": f"{time.monotonic() - t0:.0f}"}
         info.update(self._opened.info)
         return info
@@ -97,10 +99,13 @@ class DemoBackend:
             raise RuntimeError(f"the model produced token id {c.token_ids[-1] if c.token_ids else '?'}, outside the tokenizer")
         return GenResult("cancel", reused=reused)            # should_stop answered "cancel" or "quit"
 
-    def close(self) -> None:
+    def close(self) -> list[str]:
+        """Closes the mesh; returns the cleanup errors (the protocol layer turns them into a non-zero exit: a mesh that did not close cleanly is an incident)."""
+        errors: list[str] = []
         if self._opened is not None:
-            self._opened.close(uncertain=self._unclean or bool(getattr(self.session, "poisoned", False)))
+            errors = list(self._opened.close(uncertain=self._unclean or bool(getattr(self.session, "poisoned", False))) or [])
             self._opened = None
+        return errors
 
 
 class _Opened:
@@ -130,6 +135,8 @@ class DeviceRuntime:
             raise DemoStartupError(f"the demo refuses these variables: {bad}")
         if not os.environ.get("TT_CHIP_LEASE_ID"):
             raise DemoStartupError("not running under `chip exec`: refusing to open chips without a lease")
+        if "ttnn" in sys.modules:
+            raise DemoStartupError("ttnn was imported before the environment was set: it reads TT_METAL_* once, at import, so the operation timeout and the cache paths would be ignored")
 
     def open(self, log: Callable[[str], None]) -> _Opened:
         ns = self.ns
@@ -150,7 +157,7 @@ class DeviceRuntime:
         args = SimpleNamespace(checkpoint=Path(ns.checkpoint), component_cache_root=cache_root / "caches" / label / "components",
                                routed_bf4_scratch_root=bf4_root(cache_root, getattr(ns, "quant_store", None)), model_io_cache_root=cache_root / "caches" / label / "model-io",
                                allocated_context=ns.allocated_context)
-        run_dir = cache_root / "runs" / f"engine-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
+        run_dir = Path(os.environ.get("STRATA_ENGINE_RUN_DIR") or cache_root / "runs" / f"engine-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}")
         (run_dir / "tmp").mkdir(parents=True, exist_ok=True)
         phase_log = run_dir / "phase-markers.jsonl"
         marker = lambda phase: ev.append_marker(phase_log, phase)                    # noqa: E731
@@ -166,7 +173,7 @@ class DeviceRuntime:
         template = chat.Qwen38OfficialChatTemplate(prepared.checkpoint.root)
         records = server_mod.slab_records_admitted(server_mod.load_acceptance_records(TT_METAL / "models/demos/blackhole/qwen38_flash_next/tools/acceptance/greedy-prompts.jsonl"), slab_rows=None)
 
-        mesh = chain = None
+        mesh = chain = session = None
         fabric_enabled = False
         try:
             mesh, _topology = sess_mod.open_partition_b_mesh(marker, hp, command_queues=1)
@@ -174,16 +181,25 @@ class DeviceRuntime:
             chain = sess_mod.construct_chain(prepared, mesh, marker=marker, chunked_prefill=True, sampling=True, bf4_stage_limit=None, long_chunks=True,
                                              slab_rows=None, mtp=None, mtp_gdn_anchor="off", device_sampler=True, mtp_sampled=False,
                                              mtp_device_accept=False, mtp_ple_early=False, warm_hook=None)
+            if chain.allocated_context != ns.allocated_context:
+                raise DemoStartupError(f"the chain allocated {chain.allocated_context} tokens of context, {ns.allocated_context} were requested")
             session = _engine_session_class(sess_mod, m("tools.qwen38_prefill_driver"))(chain, template, prefill_mode="chunked")
+            if session.prefill_mode != "chunked":
+                raise DemoStartupError(f"the session's prefill mode is {session.prefill_mode}, not chunked (no chunk trace: no PP lines, slow prefill)")
+            if session.sampling is None or getattr(session.sampling, "sampler", None) is None:
+                raise DemoStartupError("the session has no device sampler: sampled requests would fail")
+            if session.mtp is not None:
+                raise DemoStartupError("the session has an MTP drafter: M1 runs without speculative decoding")
             replay = server_mod.replay_acceptance(session, records, require_gate=False)
             log(f"startup replay: gate_pass={replay['gate_pass']} prompts={len(replay['prompts'])}")
             session.reset()
         except BaseException:
-            self._close(ttnn, mesh, chain, fabric_enabled, uncertain=True, log=log)
+            # the demo's error path (qwen38_chat_server.py:2910-2950): the release work is skipped only when the session is poisoned
+            self._close(ttnn, mesh, chain, fabric_enabled, uncertain=bool(getattr(session, "poisoned", False)), log=log)
             raise
 
-        def close(uncertain: bool) -> None:
-            self._close(ttnn, mesh, chain, fabric_enabled, uncertain=uncertain, log=log)
+        def close(uncertain: bool) -> list[str]:
+            return self._close(ttnn, mesh, chain, fabric_enabled, uncertain=uncertain, log=log)
 
         summary = f"{sum(1 for p in replay['prompts'] if p.get('divergence_index') is None)}/{len(replay['prompts'])} records identical"
         replay = dict(replay, summary=summary)
@@ -204,13 +220,16 @@ class DeviceRuntime:
             attempt("chain.close", chain.close)
         if mesh is not None:
             if not uncertain:
-                attempt("synchronize", lambda: ttnn.synchronize_device(mesh))
-                attempt("clear program cache", mesh.disable_and_clear_program_cache)
+                def release():                                                        # one step in the demo: a failed synchronize is not followed by a cache clear on a wedged device
+                    ttnn.synchronize_device(mesh)
+                    mesh.disable_and_clear_program_cache()
+                attempt("synchronize and clear program cache", release)
             attempt("close_mesh_device", lambda: ttnn.close_mesh_device(mesh))
         if fabric_enabled:
             attempt("fabric disable", lambda: ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED))
         for e in errors:
             log(f"cleanup error: {e}")
+        return errors
 
 
 def _engine_session_class(sess_mod, driver_mod):

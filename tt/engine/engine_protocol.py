@@ -153,7 +153,7 @@ class Inbox:
 
     def __init__(self, log: Callable[[str], None]):
         self.q: queue.Queue = queue.Queue()
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()                            # the signal handler takes it on the main thread, which may already hold it inside should_stop
         self.gens_read = 0
         self.stop_upto = 0
         self.quit = False
@@ -326,16 +326,28 @@ class Engine:
     # ---- the whole life of the engine
     def serve(self) -> int:
         threading.Thread(target=self.inbox.pump, args=(self.stdin,), name="stdin", daemon=True).start()
-        try:
-            signal.signal(signal.SIGTERM, lambda *_: self.inbox.request_quit())
-            signal.signal(signal.SIGINT, lambda *_: self.inbox.request_quit())
-        except ValueError:
-            pass                                                  # not the main thread (tests)
+        def on_signal(*_):
+            self.inbox.request_quit()
+
+        def during_start(*_):                                     # like the demo: end the start-up now so its cleanup runs (the quit flag alone is read only after start returns, minutes later)
+            raise _Interrupted()
+
+        def set_handlers(handler) -> None:
+            try:
+                signal.signal(signal.SIGTERM, handler)
+                signal.signal(signal.SIGINT, handler)
+            except ValueError:
+                pass                                              # not the main thread (tests)
+
         rc = 0
         started = False
         try:
             self.writer.send(f"INFO engine={ENGINE_VERSION}")
-            info = self.backend.start(self.log)
+            set_handlers(during_start)
+            try:
+                info = self.backend.start(self.log)
+            finally:
+                set_handlers(on_signal)
             started = True
             if info:
                 self.writer.send("INFO " + " ".join(f"{k}={str(v).replace(' ', '_')}" for k, v in info.items()))
@@ -357,6 +369,9 @@ class Engine:
                     break
         except _Fatal:
             rc = 3
+        except _Interrupted:                                      # SIGTERM or SIGINT during start-up: the backend has cleaned up, the server asked us to go
+            self.log("stopped during start-up")
+            rc = 0
         except BrokenPipeError:
             rc = 0                                                # the server is gone
         except BaseException:                                     # noqa: BLE001 - startup failure: the log tail goes to the server
@@ -366,11 +381,19 @@ class Engine:
             self._closing.set()
             if started or rc == 1:
                 try:
-                    self.backend.close()
+                    errors = self.backend.close()
+                    if errors:                                    # the device did not close cleanly: an incident, not a clean exit
+                        self.log("cleanup errors: " + "; ".join(str(e) for e in errors))
+                        rc = rc or 1
                 except BaseException:                             # noqa: BLE001
                     traceback.print_exc(file=sys.stderr)
+                    rc = rc or 1
         return rc
 
 
 class _Fatal(Exception):
     pass
+
+
+class _Interrupted(BaseException):
+    """Raised by the signal handler while `backend.start` runs. A BaseException, so that no `except Exception` inside a backend swallows it."""

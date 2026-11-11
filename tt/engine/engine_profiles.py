@@ -110,4 +110,11 @@ def _load():
     return build_table(ResidentHardwareProfile, max_outward=outward_links(candidate_lines()[0]))      # the fewest-link lines, plus row-b
 
 
-HARDWARE_PROFILES = _load()
+def __getattr__(name):
+    """PEP 562: `HARDWARE_PROFILES` is built on first access. The demo reads it after our environment is set; importing this module (demo_env does, to print command lines) must not import ttnn,
+    which reads the TT_METAL_* variables once, at its import (found in the device-recipe review, 2026-11-11)."""
+    if name == "HARDWARE_PROFILES":
+        value = _load()
+        globals()["HARDWARE_PROFILES"] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

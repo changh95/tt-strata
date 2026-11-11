@@ -359,7 +359,62 @@ def test_the_exe_leases_chips_through_chip_exec_and_logs_start_and_end(cfg):  # 
     assert rec[1]["rc"] == 0 and rec[1]["lease_id"] == rec[0]["lease_id"]
 
 
+DEMO_ARGS = ["--hardware-profile", "tray2-41-45-46-47", "--checkpoint", "/nonexistent"]
+
+
 def test_the_demo_backend_refuses_to_start_without_a_lease():
-    r = subprocess.run([str(ENGINE), "--serve", "--backend", "demo"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    r = subprocess.run([str(ENGINE), "--serve", "--backend", "demo", *DEMO_ARGS], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
     assert r.returncode == 2 and "--lease-chips" in r.stderr
     assert "READY" not in r.stdout
+
+
+def test_the_demo_backend_needs_a_profile_and_a_checkpoint_before_anything_else():
+    r = subprocess.run([str(ENGINE), "--serve", "--backend", "demo"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert r.returncode == 2 and "--hardware-profile and --checkpoint" in r.stderr and "READY" not in r.stdout          # not a late TypeError inside the device runtime
+    r = subprocess.run([str(ENGINE), "--serve", "--backend", "demo", "--hardware-profile", "x"], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert r.returncode == 2 and "--checkpoint" in r.stderr and "--hardware-profile and" not in r.stderr
+
+
+# ----------------------------------------------------------------------------------------------- found by the device-recipe review (2026-11-11)
+def test_sigterm_during_startup_ends_it_at_once_instead_of_after_start_returns():
+    e = os.environ | {"TT_ENGINE_HEARTBEAT_S": "0.3"}
+    p = subprocess.Popen([str(ENGINE), "--serve", "--backend", "fake", "--fake-start-s", "30"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=e)
+    try:
+        assert p.stdout.readline().startswith("INFO engine=")                         # start-up has begun
+        time.sleep(0.3)
+        t0 = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=10) == 0
+        assert time.monotonic() - t0 < 5, "the engine waited for start() to return"
+        err = p.stderr.read()
+        assert "stopped during start-up" in err and "READY" not in p.stdout.read()
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_a_backend_that_reports_cleanup_errors_makes_the_engine_exit_non_zero(engines):
+    e = engines("--fake-close-error", "close_mesh_device: RuntimeError: timeout")
+    e.gen("GEN 2 1,2,3")
+    assert e.stop_engine() == 1
+    assert "cleanup errors: close_mesh_device: RuntimeError: timeout" in e.stderr()
+
+
+def test_a_clean_close_keeps_exit_zero(engines):
+    e = engines()
+    assert e.stop_engine() == 0
+
+
+def test_the_signal_handler_cannot_deadlock_on_the_inbox_lock():
+    import engine_protocol as P
+    inbox = P.Inbox(lambda m: None)
+    done = threading.Event()
+
+    def run():
+        with inbox._lock:                                                          # as if SIGTERM arrived on the main thread inside should_stop
+            inbox.request_quit()
+        done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    assert done.wait(3) and inbox.quit

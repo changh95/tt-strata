@@ -62,5 +62,5 @@ class Backend(Protocol):
         prompt, and poll hooks.should_stop. A ValueError means "this request is invalid" (the engine stays usable); any other
         exception means the device state is unknown and the engine exits (the server restarts it)."""
 
-    def close(self) -> None:
-        """Free the device. Called once, on QUIT, EOF, SIGTERM and after a fatal error (best effort)."""
+    def close(self) -> list[str] | None:
+        """Free the device. Called once, on QUIT, EOF, SIGTERM and after a fatal error (best effort). Returns the errors met on the way (empty or None: clean); the engine then exits non-zero."""

@@ -35,6 +35,17 @@ one `T` per token including the stop token; one 9-token `DONE`; one `ERR` instea
 - `top_k` above 32 is clamped to 32 (the demo's device sampler limit); `penalty_last_n` has no counterpart in the demo's sampler and is ignored; a request without `seed` gets a random one.
 - MTP and any drafting (M4); the server must not be given `vision`, `parallel` or a drafter.
 
+## Device recipe review (2026-11-11, read-only, before any chip was opened)
+`DeviceRuntime.open` and `_close` were compared line by line with the demo's `main()` (a read-only agent; the first point was re-checked by hand). Fixed, with tests:
+1. **`import ttnn` came before the environment was set.** `demo_env` imported `engine_profiles`, whose table pulled in the demo's profile class (`import ttnn`) at import time; ttnn and Metal read `TT_METAL_*` (operation timeout, cache paths, trace tracking) once, at import, so the hang guard would have been ignored. `HARDWARE_PROFILES` is now built on first access (PEP 562), `demo_environment` and `DeviceRuntime._check_env` refuse to continue when ttnn is already imported.
+2. **Error path:** a failed start-up now releases the chain and the program cache unless the session is poisoned (the demo's rule); before, it always skipped the release work. Synchronize and the cache clear are one step, as in the demo.
+3. **SIGTERM/SIGINT during start-up** raise at once (the demo does the same), so the open's cleanup runs; before, the quit flag was read only after `start()` returned, minutes later.
+4. The inbox lock is re-entrant: a signal handler that took it while the main thread held it inside `should_stop` could have hung the engine.
+5. **Cleanup errors are no longer silent:** `close()` returns them and the engine exits 1 (`cleanup errors: ...` on stderr), so `chip` records an unclean end.
+6. **Post-build checks of the demo** are in: chain context equals the requested one, `prefill_mode == "chunked"` (otherwise no PP lines and a slow prefill), a device sampler exists, no MTP drafter.
+7. Smaller: `--hardware-profile` and `--checkpoint` are required up front; `--cache-root` defaults the same way in the environment and in the runtime; one run directory for TMPDIR and the evidence files; `--replay-gate report` serves after a missed start-up replay (diagnosis), `require` (default) refuses to start.
+Left as it is on purpose: the demo's vision warm hook is not run (`warm_hook=None`: no vision tower, so more free DRAM than the demo's own headroom numbers assume). `TT_METAL_OPERATION_TIMEOUT_SECONDS=600` is ours, not the demo's.
+
 ## Unverified until stage D/E
-The demo's session recipe (`DeviceRuntime.open`) and its cleanup order; that the demo accepts our profile and the 2-link descriptor; the startup replay time and whether the demo's acceptance records pass without MTP; STOP latency during a long prefill (the override polls every chunk, 32 rows after alignment);
+The demo's session recipe (`DeviceRuntime.open`) and its cleanup order (reviewed against the demo's code, never run); that the demo accepts our profile and the 2-link descriptor; the startup replay time and whether the demo's acceptance records pass without MTP; STOP latency during a long prefill (the override polls every chunk, 32 rows after alignment);
 what a clean close leaves on the Ethernet cores; the BF4 build time.
