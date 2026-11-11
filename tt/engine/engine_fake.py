@@ -19,12 +19,13 @@ CHUNK = 128
 class FakeBackend:
     def __init__(self, context: int = 32704, vocab: int = 248320, eos: int = 248046, token_ms: float = 0.0,
                  prefill_ms_per_token: float = 0.0, eos_after: int | None = None, fail_at: int | None = None,
-                 hang_after_chunks: int | None = None, hang_s: float = 0.0, noise: bool = False, start_s: float = 0.0):
+                 hang_after_chunks: int | None = None, hang_s: float = 0.0, noise: bool = False, start_s: float = 0.0,
+                 ascii_tokens: bool = False):
         self.context, self.vocab, self.eos = context, vocab, eos
         self.token_ms, self.prefill_ms = token_ms, prefill_ms_per_token
         self.eos_after, self.fail_at = eos_after, fail_at
         self.hang_after_chunks, self.hang_s = hang_after_chunks, hang_s
-        self.noise, self.start_s = noise, start_s
+        self.noise, self.start_s, self.ascii = noise, start_s, ascii_tokens
         self.committed: list[int] = []
         self.closed = False
 
@@ -40,7 +41,8 @@ class FakeBackend:
         return len(c) if c and ids[: len(c)] == c else 0
 
     def _next(self, history: list[int]) -> int:
-        return 1000 + ((len(history) * 2654435761 + history[-1] * 40503) % 100003) % 5000
+        h = (len(history) * 2654435761 + history[-1] * 40503) % 100003
+        return 97 + h % 26 if self.ascii else 1000 + h % 5000        # ascii: one byte id per letter, so a byte tokenizer can print it
 
     def generate(self, req: GenRequest, hooks: Hooks) -> GenResult:
         if self.noise:

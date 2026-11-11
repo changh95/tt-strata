@@ -38,6 +38,8 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--fake-hang-s", type=float, default=0.0)
     f.add_argument("--fake-noise", action="store_true")
     f.add_argument("--fake-start-s", type=float, default=0.0)
+    f.add_argument("--fake-eos-id", type=int, default=248046)
+    f.add_argument("--fake-ascii", action="store_true", help="tokens are letters a-z (byte ids), for tests with a byte tokenizer")
     return p
 
 
@@ -49,7 +51,7 @@ def make_backend(ns: argparse.Namespace):
             kw["context"] = ns.context
         return FakeBackend(token_ms=ns.fake_token_ms, prefill_ms_per_token=ns.fake_prefill_ms, eos_after=ns.fake_eos_after,
                            fail_at=ns.fake_fail_at, hang_after_chunks=ns.fake_hang_after_chunks, hang_s=ns.fake_hang_s,
-                           noise=ns.fake_noise, start_s=ns.fake_start_s, **kw)
+                           noise=ns.fake_noise, start_s=ns.fake_start_s, eos=ns.fake_eos_id, ascii_tokens=ns.fake_ascii, **kw)
     from engine_demo import DemoBackend                     # imports ttnn: only inside a leased process
     return DemoBackend(ns)
 
