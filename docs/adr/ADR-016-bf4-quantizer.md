@@ -1,6 +1,7 @@
 # ADR-016: Routed experts get a calibrated quantizer on the device's BF4 grid (GPTQ CPU port); the cache is keyed by the quantizer
 
-Status: Accepted 2026-11-11 as the escalation ADR-003 item 2 already decided ("if RTN misses the quality gate, add GPTQ through a CPU port"). The gate is not changed. If the quantizer below does not reach it, the next steps need the owner (see Consequences).
+Status: **Shelved 2026-11-11.** The owner clarified the goal: the Strata engine runs on Blackhole; improving the model's quality is not part of it. The design below is kept (code in `tt/quant/`, tested, not on the M1 path); nothing here is built or run any further.
+Originally accepted the same day as the escalation ADR-003 item 2 had decided ("if RTN misses the quality gate, add GPTQ through a CPU port"). The M1 device path packs the checkpoint's own weights with the demo's plain rounding (no `--quant-store`).
 
 ## Context
 - **Plain rounding misses the gate.** Ref B4 (float32 model, routed experts of all 48 layers rounded with the demo's `bfp4_round`) against Ref A on `data/quant_quality/v1`: top-1 **90.31%**, mean KL **0.0923** (gate: 92% and 0.06); `docs` 84.9% / 0.122 and `agent` 87.1% / 0.213 are the worst segments (`docs/tt/gates.md`, 2026-11-11). This is a lower bound for the device.

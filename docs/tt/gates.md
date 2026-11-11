@@ -3,6 +3,11 @@
 Written 2026-11-11 (M1 stage C). The thresholds come from CLAUDE.md "Gates"; this page says how each one is measured and keeps the numbers measured so far.
 A line is only marked **done** when the number is in `docs/progress.md` with an evidence path. Nothing on a device has run yet (stage D waits for the owner's R15 word).
 
+## Scope note (2026-11-11)
+The goal is Strata's engine running on Blackhole, not better model quality. So: G0-G3 (the reference is trustworthy) are done and stay as they are. **G4 and G6 are numbers we report, not targets we optimize**: Ref B4 (the demo's plain rounding of the original weights) measured top-1 90.31% / KL 0.0923 against Ref A, which is below the initial 92% / 0.06;
+Strata's own recommended 3-bit pack scores 87.9% / 0.142 against Q8_0 by Strata's own tool (`docs/MAC.md:184`), so the initial bar is stricter than what Strata ships. The thresholds stay as written until the owner changes them by ADR. What decides whether the engine is correct is G5 and G8-G9 (the device reproduces the CPU reference of the same weights, repeats are bit-identical, the server path works).
+The quantizer work of ADR-016 (GPTQ on the BF4 grid) is shelved; its pilot numbers are in `docs/progress.md`.
+
 ## References
 | Name | What it is | Files (outside the repo: `strata-data/ref/`) |
 | --- | --- | --- |

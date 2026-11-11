@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Ref A as a generator: greedy decoding of the float32 oracle on the host CPU, for the answers of gate G7 (docs/tt/gates.md; GSM8K-50 `Ref A` accuracy).
 
-    python tt/ref/ref_a_generate.py --checkpoint DIR --items ITEMS.jsonl --out answers.jsonl [--max-new 512] [--limit N] [--rss-limit-gib 200]
+    python tt/ref/ref_a_generate.py --checkpoint DIR --items ITEMS.jsonl --out answers.jsonl [--max-new 512] [--limit N] [--rss-limit-gib 200] [--experts store:DIR]
 
 ITEMS rows have `name` and `ids` (the prompt as token ids; `tt/ref/gsm8k.py build` writes them). One row per item goes to OUT as soon as it is done (`name`, `token_ids`, `finish`,
 `prompt_tokens`, `seconds`), so an interrupted run resumes: items already in OUT are skipped. Batch 1, one item after the other, the state carried by the oracle (`forward(ids, state=...)`).
 Same model code and patches as Ref A (`ref_oracle.load`); the stop tokens are the demo's (`<|im_end|>` 248046 and `<|endoftext|>` 248044) and are part of `token_ids`, like the demo's session returns them.
 All 48 layers stay loaded between steps (float32 dense weights); the routed experts a token needs are converted when first used, and the cache of them is dropped when the process passes
-`--rss-limit-gib` (the demo's corpus tool does the same). Run it through `tt/tools/chip run --none --cores N` when the host workers are idle.
+`--rss-limit-gib` (the demo's corpus tool does the same). With `--experts store:DIR` the routed experts come from the quantized store of ADR-016 (strict: all 48 layers must be in it): the
+generator of the quantizer's replay record and of its GSM8K answers (`Ref B4g`). Run it through `tt/tools/chip run --none --cores N` when the host workers are idle.
 """
 from __future__ import annotations
 
@@ -52,10 +53,14 @@ def rss_gib() -> float:
         return 0.0
 
 
-def run(checkpoint: str, items, out_path: str, max_new: int, rss_limit_gib: float, log=lambda m: print(m, file=sys.stderr, flush=True)) -> int:
+def run(checkpoint: str, items, out_path: str, max_new: int, rss_limit_gib: float, log=lambda m: print(m, file=sys.stderr, flush=True), store_dir: str | None = None) -> int:
     import torch
     import ref_oracle
-    oracle, _ = ref_oracle.load(checkpoint)
+    oracle, mods = ref_oracle.load(checkpoint)
+    if store_dir is not None:
+        sys.path.insert(0, str(HERE.parent / "quant"))
+        import bf4_store
+        bf4_store.install(mods["checkpoint"].Qwen38Checkpoint, store_dir, torch.float32, strict=True)
     torch.set_num_threads(len(os.sched_getaffinity(0)))
     path = Path(out_path)
     skip = done_names(path)
@@ -92,10 +97,14 @@ def main(argv=None) -> int:
     p.add_argument("--max-new", type=int, default=512)
     p.add_argument("--limit", type=int)
     p.add_argument("--rss-limit-gib", type=float, default=200.0)
+    p.add_argument("--experts", default="bf16", help="bf16 (the checkpoint's experts) | store:DIR (the quantized store of ADR-016)")
     ns = p.parse_args(argv)
+    if ns.experts != "bf16" and not ns.experts.startswith("store:"):
+        p.error(f"--experts: bf16 or store:DIR, got {ns.experts!r}")
+    store_dir = ns.experts[len("store:"):] if ns.experts.startswith("store:") else None
     items = ref_a.load_items(ns.items, ns.limit)
     print(f"{len(items)} items, max {ns.max_new} new tokens each", file=sys.stderr)
-    run(ns.checkpoint, items, ns.out, ns.max_new, ns.rss_limit_gib)
+    run(ns.checkpoint, items, ns.out, ns.max_new, ns.rss_limit_gib, store_dir=store_dir)
     return 0
 
 

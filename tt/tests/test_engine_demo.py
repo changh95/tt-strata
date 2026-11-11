@@ -304,3 +304,19 @@ def test_engine_session_reports_progress_with_the_alignment_steps_and_polls_ever
     assert calls == [(27 + 128, 300)] and seen["event_rows"] == 32                    # the demo's default is every 4 chunks; we ask for every chunk
     s.progress = None
     s._prefill_chunked(list(range(300)), 7, lambda: None)                              # no callback set: nothing raised
+
+
+def test_bf4_cache_root_is_per_quantizer_id_and_the_demo_env_and_the_engine_agree(tmp_path):
+    from pathlib import Path
+    assert D.bf4_root(Path("/cr"), None) == Path("/cr/caches/bf4-experts") and D.bf4_root(Path("/cr"), "") == Path("/cr/caches/bf4-experts")
+    assert D.bf4_root(Path("/cr"), "/q/gptq-bf4-v1-071b0d29") == Path("/cr/caches/bf4-experts-gptq-bf4-v1-071b0d29")
+    import sys
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "serve"))
+    import demo_env
+    assert demo_env.bf4_root is D.bf4_root                                                 # one definition
+
+
+def test_engine_main_has_the_quant_store_option():
+    import engine_main as M
+    ns = M.build_parser().parse_args(["--serve", "--backend", "fake", "--quant-store", "/q/x"])
+    assert ns.quant_store == "/q/x" and M.build_parser().parse_args(["--serve", "--backend", "fake"]).quant_store is None

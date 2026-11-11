@@ -33,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--hardware-profile", help="a line profile of tt/engine/engine_profiles.py, e.g. tray2-41-45-46-47")
     d.add_argument("--checkpoint", help="directory of the 131 shards at the demo's pinned revision")
     d.add_argument("--cache-root", help="the demo's cache root (BF4 expert cache, component caches, JIT cache)")
+    d.add_argument("--quant-store", help="the quantized routed-expert store (ADR-016, tt/quant/): the experts come from it and the BF4 cache root is bf4-experts-<its directory name>")
     d.add_argument("--allocated-context", type=int, default=32768, help="tokens of KV the chain allocates (usable: this minus 64)")
     d.add_argument("--mesh-descriptor", default=str(HERE.parent / "serve" / "line-1x4-2links.textproto"))
     d.add_argument("--score", help="instead of serving: teacher-force the items of this file (quality set or JSONL, see tt/ref/ref_a.py) and write the quality TSV")

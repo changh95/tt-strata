@@ -20,4 +20,4 @@ owner has not answered yet) or *Superseded by ADR-nnn*. Change a decision by add
 | [013](ADR-013-model-scope-and-weights.md) | Model scope and weight source: Qwen first, DeepSeek later; original BF16 first, then Strata's packs | Accepted |
 | [014](ADR-014-namespace-sandbox.md) | Device processes run in a private namespace that holds only the leased nodes | Accepted (first real use needs the owner's OK) |
 | [015](ADR-015-engine-process-and-line.md) | The engine is one process that leases its own chips (`chip exec`); the 4-chip line is an induced path | Accepted |
-| [016](ADR-016-bf4-quantizer.md) | Routed experts: GPTQ on the device's BF4 grid (CPU port), cache keyed by the quantizer | Accepted (escalation of 003 item 2) |
+| [016](ADR-016-bf4-quantizer.md) | Routed experts: GPTQ on the device's BF4 grid (CPU port), cache keyed by the quantizer | Shelved 2026-11-11 (scope: engine runs, not model quality) |

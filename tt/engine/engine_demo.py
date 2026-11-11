@@ -30,6 +30,11 @@ class DemoStartupError(RuntimeError):
     pass
 
 
+def bf4_root(cache_root: Path, quant_store) -> Path:
+    """The routed-expert cache root: one per quantizer id (the store directory's name), `bf4-experts` for the checkpoint's own weights. The demo's cache key does not contain the weights (ADR-016)."""
+    return Path(cache_root) / "caches" / ("bf4-experts" if not quant_store else f"bf4-experts-{Path(quant_store).name}")
+
+
 def to_demo_sampling(s: Sampling | None, modules) -> object | None:
     """Our Sampling -> the demo's Qwen38SamplingRequest (None = greedy). `penalty_last_n` has no counterpart: the demo penalizes over its own history."""
     if s is None:
@@ -135,12 +140,15 @@ class DeviceRuntime:
             sys.path.insert(0, str(TT_METAL))
         import ttnn                                                                   # noqa: F401  (the checkout's own build; admit_runtime verifies it)
         m = lambda name: importlib.import_module(f"{PKG}.{name}")                     # noqa: E731
+        if getattr(ns, "quant_store", None):                                          # ADR-016: the routed experts come from the quantized store (strict: every backbone layer), before any expert is read
+            import engine_quant_server
+            engine_quant_server.install_store(ns.quant_store)
         hwp, adm, sess_mod, ev = m("tools.hardware_profiles"), m("tools.runtime_admission"), m("tools.qwen38_chat_session"), m("tools.evidence_records")
         server_mod, chat = m("tools.qwen38_chat_server"), m("chat")
         cache_root = Path(ns.cache_root)
         label = f"c{ns.allocated_context}-{ns.hardware_profile}"
         args = SimpleNamespace(checkpoint=Path(ns.checkpoint), component_cache_root=cache_root / "caches" / label / "components",
-                               routed_bf4_scratch_root=cache_root / "caches" / "bf4-experts", model_io_cache_root=cache_root / "caches" / label / "model-io",
+                               routed_bf4_scratch_root=bf4_root(cache_root, getattr(ns, "quant_store", None)), model_io_cache_root=cache_root / "caches" / label / "model-io",
                                allocated_context=ns.allocated_context)
         run_dir = cache_root / "runs" / f"engine-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
         (run_dir / "tmp").mkdir(parents=True, exist_ok=True)

@@ -21,6 +21,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tt" / "engine"))
 import engine_profiles as P  # noqa: E402
+from engine_demo import bf4_root  # noqa: E402                         # the one definition of the cache root of a quantizer id (the engine uses the same)
 
 TT_METAL = Path("/home/ttuser/experiments/strata-deps/tt-metal")
 DATA = Path("/home/ttuser/experiments/strata-data")
@@ -45,11 +46,6 @@ def env(cache_root: Path, run_dir: Path, threads: int = 4, op_timeout_s: int = 6
         "PYTHONDONTWRITEBYTECODE": "1",
         "OMP_NUM_THREADS": str(threads),
     }
-
-
-def bf4_root(cache_root: Path, quant_store: Path | None) -> Path:
-    """The routed-expert cache root: one per quantizer id (the store directory's name); `bf4-experts` when the checkpoint's own weights are packed (plain rounding)."""
-    return cache_root / "caches" / ("bf4-experts" if quant_store is None else f"bf4-experts-{quant_store.name}")
 
 
 def server_args(profile: str, checkpoint: Path, cache_root: Path, run_dir: Path, mode: str, allocated_context: int = 32768,
