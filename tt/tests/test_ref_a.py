@@ -146,3 +146,59 @@ def test_patched_import_takes_fp32_rope_and_refuses_bf16_without_importing_ttnn(
     """)
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={"PATH": "/usr/bin:/bin", "TT_VISIBLE_DEVICES": "", "PYTHONPATH": str(O.DEFAULT_ROOT)})
     assert r.returncode == 0 and r.stdout.strip() == "ok", r.stderr[-800:]
+
+
+# ----------------------------------------------------------------------------------------------- check_ref_a.py (record check, torch-free part)
+def _acceptance(tmp_path, monkeypatch, prompt=(5, 6, 7), gen=tuple(range(100, 197))):
+    import check_ref_a as C
+    p = tmp_path / "greedy.jsonl"
+    p.write_text(json.dumps({"mode": "json", "prompt_token_ids": list(prompt), "generated_token_ids": list(gen), "stop_reason": "max_continuation"}) + "\n")
+    monkeypatch.setattr(C, "ACCEPTANCE", p)
+    return C
+
+
+def test_record_items_are_the_prompt_plus_the_96_compared_tokens(tmp_path, monkeypatch):
+    C = _acceptance(tmp_path, monkeypatch)
+    out = tmp_path / "items.jsonl"
+    assert C.main(["record-items", "--record", "json", "--out", str(out)]) == 0
+    row = json.loads(out.read_text())
+    assert row["name"] == "acceptance-json" and row["ids"] == [5, 6, 7] + list(range(100, 196)) and row["prompt_tokens"] == 3
+    assert A.load_items(str(out))[0].ids == row["ids"]
+
+
+def _tsv_for_record(path, ids, n_prompt, wrong_at=()):
+    rows = []
+    for q in range(len(ids) - 1):
+        target = ids[q + 1]
+        argmax = target + 1 if (q - (n_prompt - 1)) in wrong_at else target
+        top = [(argmax, -0.1)] + [(1000 + k, -5.0 - k) for k in range(strata_tsv.TOPK - 1)]
+        rows.append(strata_tsv.Row(q, target, -0.1, top, -9.0))
+    strata_tsv.write(str(path), [("acceptance-json", rows)])
+
+
+def test_record_agreement_counts_top1_hits_over_the_96_greedy_positions(tmp_path, monkeypatch, capsys):
+    C = _acceptance(tmp_path, monkeypatch)
+    ids = [5, 6, 7] + list(range(100, 196))
+    t = tmp_path / "r.tsv"
+    _tsv_for_record(t, ids, 3, wrong_at={10, 50})
+    assert C.main(["record-agree", "--tsv", str(t), "--record", "json"]) == 0              # 94/96 >= the default 90
+    assert "94/96" in capsys.readouterr().out
+    assert C.main(["record-agree", "--tsv", str(t), "--record", "json", "--min-agree", "95"]) == 1
+
+
+def test_record_agreement_refuses_a_tsv_of_another_text(tmp_path, monkeypatch):
+    C = _acceptance(tmp_path, monkeypatch)
+    t = tmp_path / "r.tsv"
+    _tsv_for_record(t, [5, 6, 7] + list(range(300, 396)), 3)
+    with pytest.raises(AssertionError, match="not the record's token"):
+        C.main(["record-agree", "--tsv", str(t), "--record", "json"])
+
+
+@needs_torch
+def test_pearson_of_identical_and_scaled_and_noisy_tensors():
+    import torch
+    import check_ref_a as C
+    g = torch.Generator().manual_seed(2)
+    x = torch.randn(1000, generator=g)
+    assert C.pearson(x, x) == pytest.approx(1.0, abs=1e-9) and C.pearson(x, 3 * x + 1) == pytest.approx(1.0, abs=1e-9)
+    assert 0.9 < C.pearson(x, x + 0.3 * torch.randn(1000, generator=g)) < 0.99

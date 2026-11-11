@@ -113,8 +113,12 @@ def causal_mask(length: int):
     return torch.where(visible, torch.tensor(0.0, dtype=torch.float32), torch.tensor(torch.finfo(torch.float32).min, dtype=torch.float32)).view(1, 1, length, length)
 
 
+class StopRun(Exception):
+    """Raised by an `after_layer` hook to end `run` early (the checks of check_ref_a.py look at a few layers only)."""
+
+
 def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out: str | None = None, save_every: int = 4,
-        root: Path | None = None, log=lambda m: print(m, file=sys.stderr, flush=True)) -> dict:
+        root: Path | None = None, log=lambda m: print(m, file=sys.stderr, flush=True), after_layer=None) -> dict:
     import torch
     import ref_oracle
     t_start = time.monotonic()
@@ -150,6 +154,8 @@ def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out
             del layer
             gc.collect()
             log(f"layer {i + 1}/{layers} done in {time.monotonic() - t0:.1f} s ({sum(x.shape[1] for x in ids)} tokens)")
+            if after_layer is not None:
+                after_layer(i, hs)
             if (i + 1) % save_every == 0 and i + 1 < layers:
                 tmp = state_path.with_suffix(".tmp")
                 torch.save({"key": key, "checkpoint": str(Path(checkpoint).resolve()), "next_layer": i + 1, "hs": hs, "routing": routing}, tmp)
