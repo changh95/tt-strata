@@ -4,8 +4,13 @@ tt/tools/chip leases the chips, sets TT_VISIBLE_DEVICES (BDF list of the lease) 
 process. Without a lease id a device test must not run, even if someone calls `pytest` without `-m "not device"`.
 """
 import os
+import sys
+from pathlib import Path
 
 import pytest
+
+# tt/tools holds chiplib.py (and later tools): importable from every test
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 
 def pytest_collection_modifyitems(config, items):

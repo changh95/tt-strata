@@ -1,0 +1,19 @@
+# Tray 2 allowlist (ADR-012). tt/tools/chip refuses every PCI address that is not listed here.
+# Written from sysfs on 2026-11-10 (no chip was opened). tt-smi numbers Blackhole trays by PCI bus: tray 2 = bus 0x40.
+# "dev" is the /dev/tenstorrent/N number on this host; chips are always selected by BDF, never by integer.
+# `ethernet` and `groups` stay empty until the Stage B probe has read the topology.
+tray: 2
+pci_bus: "0x40"
+
+chips:
+  - {bdf: "0000:41:00.0", dev: 8,  link: "Gen5 x1"}
+  - {bdf: "0000:42:00.0", dev: 9,  link: "Gen5 x1"}
+  - {bdf: "0000:43:00.0", dev: 10, link: "Gen5 x1"}
+  - {bdf: "0000:44:00.0", dev: 11, link: "Gen5 x1"}
+  - {bdf: "0000:45:00.0", dev: 12, link: "Gen5 x1"}
+  - {bdf: "0000:46:00.0", dev: 13, link: "Gen5 x8", x8: true}   # the only x8 chip of the tray
+  - {bdf: "0000:47:00.0", dev: 14, link: "Gen5 x1"}
+  - {bdf: "0000:48:00.0", dev: 15, link: "Gen5 x1"}
+
+ethernet: []   # [[bdf_a, bdf_b, link_count], ...] from the probe
+groups: {}     # name -> [bdf, ...]: connected groups usable as meshes, from the probe
