@@ -80,3 +80,12 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
 - Host reads: all five unmounted NVMe drives are `ceph_bluestore` (not available; R13 updated); 1 GiB hugepages: 32, all in use, 2 MiB: 0 (ADR-006 updated).
 - Updated: `PINS.md` (tt-metal and checkpoint rows), `docs/phases.md` (R13, R14), ADR-001, ADR-006, `docs/tt/reference-plan.md`.
 - Next: clone the pinned tag into `/home/ttuser/experiments/strata-deps/tt-metal` and build (8 cores plus siblings, 16 jobs, `nice`).
+
+## 2026-11-11: M0 Stage C done (tt-metal built and tested; no chip opened)
+- Pinned tag `v0.83.0-dev20261107` (`0652853d`) cloned to `/home/ttuser/experiments/strata-deps/tt-metal`; the cited lines of the research were re-opened there (all hold, details in `docs/tt/tt-metal-pin.md`).
+- Build: `./build_metal.sh --release`, 16 jobs on 8 cores plus siblings, `nice -n 10`: `build exit: 0`. Python env created, Transformers 5.16.1 installed.
+- `tt/tools/chip run --none` added (empty `/dev/tenstorrent`, no lease): `import ttnn` works with no chip visible; the demo's device-free tests ran through it: **1,381 passed, 114 skipped (all need the checkpoint), 0 failed, 9 min 6 s**.
+  Evidence: `tt/bench/runs.jsonl` (2 lines, mode `none`, bdfs `[]`), log `/home/ttuser/experiments/strata-data/logs/demo-device-free-tests-0652853d.log`.
+- Decision: Python on ttnn for the engine process (`docs/tt/tt-metal-pin.md`). 169 device-free tests in this repo pass.
+- M0 status: items 5-7, 9, 10, 12 done; items 1 and 3 (topology, isolation test) need Stage B, 4 and 8 need Stage D, 11 needs Stage E; storage (R13) is open.
+- Waiting for the owner: which caches to delete (the list of 2026-11-11), Stage E (66 GB download), then Stage B and D.

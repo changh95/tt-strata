@@ -69,3 +69,18 @@ at `README.md:23`; the clang-20 toolchain at `build_metal.sh:99`; the JIT prefer
 Originally listed for re-check:
 Tag `v0.83.0-dev20261107` resolves to `0652853d`; the demo tree and its three commits; UMD submodule `5da9fe5a`; `sfpi-version` 7.95.0; `firmware_utils.cpp:37-48`, `topology_discovery.cpp:701-722`, `firmware_capability.cpp:27,47,62`;
 `checkpoint.py:24-30`, `qwen38_chat_server.py:2336-2341, 2544`, `qwen38_chat_session.py:1759-1768`, `hardware_profiles.py:170`, `run_qwen38_chat_server.sh:62,134,169-178`; `bf4.py:109-111`; `build_metal.sh:99`.
+
+## Built and tested (2026-11-11)
+- Checkout `/home/ttuser/experiments/strata-deps/tt-metal` (outside the repo; the others' v0.81.1 trees were not touched) at `v0.83.0-dev20261107` = `0652853dd15c81c4f2f334618ca0bc612b82e9ac`,
+  submodules UMD `5da9fe5a`, tracy `a8a54219`, tt-cluster-descriptors `187a384d`. 5.1 GB with the build (`build_Release` 2.4 GB), Python env 3.4 GB.
+- `./build_metal.sh --release` under `nice -n 10` and `taskset` on cores 16-23 plus siblings 48-55, `CMAKE_BUILD_PARALLEL_LEVEL=16`: configured with cmake 4.3.1 and Clang 20.1.8, ninja finished, `build exit: 0`
+  (log kept outside the repo in `/home/ttuser/experiments/strata-data/logs/`). `libtt_metal.so`, `_ttnn.so`, `_ttnncpp.so` exist. Build host march `x86-64-v3`, warnings as errors, SFPI 7.95.0 downloaded into `runtime/sfpi`.
+- `./create_venv.sh`: Python 3.10.19, torch 2.11.0+cpu, then `transformers==5.16.1` (README:23); ttnn `0.75.0rc10.dev4537+g0652853dd15` editable from the checkout.
+- **`import ttnn` works with no chip visible** (`tt/tools/chip run --none`: `/dev/tenstorrent` empty inside, `TT_VISIBLE_DEVICES=''`).
+- **The demo's device-free tests: 1,381 passed, 114 skipped, 0 failed in 9 min 6 s**, run through `tt/tools/chip run --none` (cores 16-19 plus siblings; `runs.jsonl`). All 114 skips need
+  `QWEN38_CHECKPOINT` (the research expected 1,369 passing; actual is 12 more). The device-free test selection is the filename list above (`*_no_device.py`, `*_static.py`, `test_config_and_checkpoint.py`, `test_production_*.py`).
+- Not done: any run that opens a chip; the checkpoint and BF4 cache (disk, R13).
+
+## Decision: the engine process is Python on ttnn (item 9)
+The demo is Python on ttnn with fused C++ kernels (`ttnn/fused/*/kernels` through `generic_op`), and its session API takes and returns token ids (`Qwen38ChatSession.complete`, `tools/qwen38_chat_session.py`). M1 therefore writes a Python engine
+process that speaks the Strata protocol and drives that session; C++ stays in kernels (M2 host tier, M4 fusions). Revisit in M4 if per-op host overhead dominates the step time.
