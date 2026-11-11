@@ -1,4 +1,4 @@
-"""tt/quant/store.py: packed codes, the layer directory and the tensor_slice wrapper. Torch tests: run with the demo's interpreter (`chip run --none`)."""
+"""tt/quant/bf4_store.py: packed codes, the layer directory and the tensor_slice wrapper. Torch tests: run with the demo's interpreter (`chip run --none`)."""
 import importlib.util
 import sys
 from pathlib import Path
@@ -12,7 +12,7 @@ needs_torch = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reas
 @pytest.fixture
 def tiny(monkeypatch):
     """The store with 4 experts and small matrices instead of 512 x (1280 x 2560, 2560 x 640)."""
-    import store as S
+    import bf4_store as S
     monkeypatch.setattr(S, "EXPERTS", 4)
     monkeypatch.setattr(S, "SHAPES", {"gate_up": (64, 96), "down": (96, 32)})
     return S
@@ -21,7 +21,7 @@ def tiny(monkeypatch):
 @needs_torch
 def test_pack_and_unpack_are_inverse_for_every_signed_code():
     import torch
-    import store as S
+    import bf4_store as S
     code = torch.arange(-7, 8, dtype=torch.int8).repeat(2)[:30].reshape(3, 10)
     assert torch.equal(S.unpack_codes(S.pack_codes(code)), code)
     big = (torch.randint(-7, 8, (5, 7, 64))).to(torch.int8)
@@ -33,7 +33,7 @@ def test_pack_and_unpack_are_inverse_for_every_signed_code():
 def test_dequantize_equals_the_quantizers_own_dequantize():
     import torch
     import gptq_bf4 as G
-    import store as S
+    import bf4_store as S
     g = torch.Generator().manual_seed(1)
     W = torch.randn(2, 32, 64, generator=g) * 0.02
     H = torch.eye(64)[None].repeat(2, 1, 1)
@@ -102,4 +102,27 @@ def test_the_wrapper_serves_expert_tensors_of_stored_layers_and_nothing_else(tin
     assert ck.tensor_slice("model.language_model.layers.3.mlp.experts.down_proj", sel)[0] == "checkpoint"
     undo = S.install(Ck, tmp_path, dtype=torch.float32)
     assert Ck().tensor_slice("model.language_model.layers.3.mlp.experts.down_proj", sel).dtype == torch.float32
+    undo()
+
+
+@needs_torch
+def test_strict_refuses_a_layer_without_a_directory_instead_of_reading_the_checkpoint(tiny, tmp_path):
+    import torch
+    S = tiny
+    w = S.LayerWriter(tmp_path, 1, {})
+    for kind, (out, n) in S.SHAPES.items():
+        w.put([0, 1, 2, 3], kind, torch.zeros(4, out, n, dtype=torch.int8), torch.zeros(4, out // 16, n, dtype=torch.int8))
+    w.finish([0, 0, 0, 0])
+
+    class Ck:
+        def tensor_slice(self, name, selection):
+            return "checkpoint"
+
+    undo = S.install(Ck, tmp_path, strict=True)
+    sel = (slice(0, 1), slice(None), slice(None))
+    assert Ck().tensor_slice("model.language_model.layers.1.mlp.experts.down_proj", sel).shape == (1, 96, 32)
+    with pytest.raises(FileNotFoundError, match="no finished layer 2"):
+        Ck().tensor_slice("model.language_model.layers.2.mlp.experts.gate_up_proj", sel)
+    assert Ck().tensor_slice("model.language_model.layers.2.mlp.router.weight", sel) == "checkpoint"                 # only expert tensors are strict
+    assert Ck().tensor_slice("mtp.layers.0.mlp.experts.down_proj", sel) == "checkpoint"                              # the MTP layer is not part of the store (M1 has no MTP)
     undo()

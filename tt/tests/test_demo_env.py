@@ -49,3 +49,30 @@ def test_command_is_env_then_the_demos_python_and_refuses_unknown_lines(tmp_path
     assert str(run_dir).startswith(str(tmp_path / "cr" / "runs"))
     with pytest.raises(ValueError):
         D.command("tray2-41-42-46-45", "validate", CK, tmp_path)                       # a ring
+
+
+def test_a_quant_store_gets_its_own_bf4_cache_root_the_wrapper_entry_and_the_env_variable(tmp_path):
+    store = Path("/q/gptq-bf4-v1-071b0d29")
+    plain = D.server_args("tray2-41-45-46-47", CK, CR, tmp_path, "prepare")
+    quant = D.server_args("tray2-41-45-46-47", CK, CR, tmp_path, "prepare", quant_store=store)
+    assert plain[plain.index("--routed-bf4-scratch-root") + 1] == "/cr/caches/bf4-experts"
+    assert quant[quant.index("--routed-bf4-scratch-root") + 1] == "/cr/caches/bf4-experts-gptq-bf4-v1-071b0d29"           # the demo's cache key does not contain the weights
+    argv, e, _ = D.command("tray2-41-45-46-47", "prepare", CK, tmp_path / "cr", quant_store=store)
+    assert argv[argv.index("-m") + 1] == "engine_quant_server" and e["STRATA_QUANT_STORE"] == str(store) and f"STRATA_QUANT_STORE={store}" in argv
+    argv, e, _ = D.command("tray2-41-45-46-47", "acceptance", CK, tmp_path / "cr")
+    assert argv[argv.index("-m") + 1] == D.SERVER and "STRATA_QUANT_STORE" not in e
+    with pytest.raises(ValueError, match="prepare and acceptance"):
+        D.command("tray2-41-45-46-47", "validate", CK, tmp_path / "cr", quant_store=store)
+    D.make_dirs(tmp_path / "cr", tmp_path / "run", "tray2-41-45-46-47", 32768, store)
+    assert (tmp_path / "cr" / "caches" / "bf4-experts-gptq-bf4-v1-071b0d29").is_dir() and not (tmp_path / "cr" / "caches" / "bf4-experts").exists()
+
+
+def test_the_wrapper_entry_refuses_to_start_without_a_store(monkeypatch):
+    sys.path.insert(0, str(ROOT / "tt" / "engine"))
+    import engine_quant_server as W
+    monkeypatch.delenv("STRATA_QUANT_STORE", raising=False)
+    with pytest.raises(SystemExit, match="STRATA_QUANT_STORE"):
+        W.main()
+    monkeypatch.setenv("STRATA_QUANT_STORE", "/does/not/exist")
+    with pytest.raises(SystemExit, match="STRATA_QUANT_STORE"):
+        W.main()

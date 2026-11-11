@@ -5,7 +5,10 @@ The demo's launcher script is never used (R14: it exports tray 1 by default and 
 does for the environment (`run_qwen38_chat_server.sh:169-178`) and nothing else; the lease, TT_VISIBLE_DEVICES, CPU pinning and the sandbox come
 from `tt/tools/chip`. Print a ready command with:
 
-    python3 tt/serve/demo_env.py --line tray2-41-45-46-47 --mode validate|prepare|acceptance [--stage-limit N] [--checkpoint DIR] [--cache-root DIR]
+    python3 tt/serve/demo_env.py --line tray2-41-45-46-47 --mode validate|prepare|acceptance [--stage-limit N] [--checkpoint DIR] [--cache-root DIR] [--quant-store DIR]
+
+With `--quant-store DIR` (ADR-016) the demo's server runs through `tt/engine/engine_quant_server.py`, which installs the quantized expert store, and the BF4 expert cache goes to its own root named by the
+store's id (`caches/bf4-experts-<id>`, id = the store directory's name): the demo's cache key does not contain the weights, so two quantizers must never share a cache.
 """
 from __future__ import annotations
 
@@ -44,13 +47,18 @@ def env(cache_root: Path, run_dir: Path, threads: int = 4, op_timeout_s: int = 6
     }
 
 
+def bf4_root(cache_root: Path, quant_store: Path | None) -> Path:
+    """The routed-expert cache root: one per quantizer id (the store directory's name); `bf4-experts` when the checkpoint's own weights are packed (plain rounding)."""
+    return cache_root / "caches" / ("bf4-experts" if quant_store is None else f"bf4-experts-{quant_store.name}")
+
+
 def server_args(profile: str, checkpoint: Path, cache_root: Path, run_dir: Path, mode: str, allocated_context: int = 32768,
-                stage_limit: int | None = None) -> list[str]:
+                stage_limit: int | None = None, quant_store: Path | None = None) -> list[str]:
     label = f"c{allocated_context}-{profile}"
     caches = cache_root / "caches" / label
     args = ["--hardware-profile", profile, "--checkpoint", str(checkpoint),
             "--component-cache-root", str(caches / "components"),
-            "--routed-bf4-scratch-root", str(cache_root / "caches" / "bf4-experts"),
+            "--routed-bf4-scratch-root", str(bf4_root(cache_root, quant_store)),
             "--model-io-cache-root", str(caches / "model-io"),
             "--phase-log", str(run_dir / "phase-markers.jsonl"), "--evidence", str(run_dir),
             "--allocated-context", str(allocated_context)]
@@ -65,22 +73,27 @@ def server_args(profile: str, checkpoint: Path, cache_root: Path, run_dir: Path,
     return args
 
 
-def make_dirs(cache_root: Path, run_dir: Path, profile: str, allocated_context: int) -> None:
+def make_dirs(cache_root: Path, run_dir: Path, profile: str, allocated_context: int, quant_store: Path | None = None) -> None:
     caches = cache_root / "caches" / f"c{allocated_context}-{profile}"
-    for d in (caches / "components", caches / "model-io", cache_root / "caches" / "bf4-experts", cache_root / "jit-cache", run_dir / "tmp", run_dir / "metal-logs"):
+    for d in (caches / "components", caches / "model-io", bf4_root(cache_root, quant_store), cache_root / "jit-cache", run_dir / "tmp", run_dir / "metal-logs"):
         d.mkdir(parents=True, exist_ok=True)
 
 
 def command(line: str, mode: str, checkpoint: Path, cache_root: Path, stage_limit: int | None = None, allocated_context: int = 32768,
-            run_dir: Path | None = None) -> tuple[list[str], dict[str, str], Path]:
+            run_dir: Path | None = None, quant_store: Path | None = None) -> tuple[list[str], dict[str, str], Path]:
     """(argv for `chip run ... --`, environment, run dir): `env K=V ... python -m <server> <args>`."""
     lines = {P.line_name(o) for o in P.candidate_lines()}
     if line not in lines:
         raise ValueError(f"unknown line {line!r}")
     run_dir = run_dir or cache_root / "runs" / f"demo-{mode}-{line}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
     e = env(cache_root, run_dir)
-    argv = ["env", *[f"{k}={v}" for k, v in e.items()], str(TT_METAL / "python_env" / "bin" / "python"), "-m", SERVER,
-            *server_args(line, checkpoint, cache_root, run_dir, mode, allocated_context, stage_limit)]
+    if quant_store is not None:
+        if not (mode in ("prepare", "acceptance")):
+            raise ValueError("--quant-store applies to the modes that read the routed experts: prepare and acceptance")
+        e["STRATA_QUANT_STORE"] = str(quant_store)
+    entry = SERVER if quant_store is None else "engine_quant_server"
+    argv = ["env", *[f"{k}={v}" for k, v in e.items()], str(TT_METAL / "python_env" / "bin" / "python"), "-m", entry,
+            *server_args(line, checkpoint, cache_root, run_dir, mode, allocated_context, stage_limit, quant_store)]
     return argv, e, run_dir
 
 
@@ -92,11 +105,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cache-root", default=str(DATA / "tt-cache"))
     p.add_argument("--stage-limit", type=int)
     p.add_argument("--allocated-context", type=int, default=32768)
+    p.add_argument("--quant-store", help="the quantized expert store (ADR-016): the demo's server runs through engine_quant_server and the BF4 cache gets its own root")
     p.add_argument("--mkdirs", action="store_true", help="create the cache and run directories")
     ns = p.parse_args(argv)
-    cmd, _env, run_dir = command(ns.line, ns.mode, Path(ns.checkpoint), Path(ns.cache_root), ns.stage_limit, ns.allocated_context)
+    store = Path(ns.quant_store) if ns.quant_store else None
+    cmd, _env, run_dir = command(ns.line, ns.mode, Path(ns.checkpoint), Path(ns.cache_root), ns.stage_limit, ns.allocated_context, quant_store=store)
     if ns.mkdirs:
-        make_dirs(Path(ns.cache_root), run_dir, ns.line, ns.allocated_context)
+        make_dirs(Path(ns.cache_root), run_dir, ns.line, ns.allocated_context, store)
     print(" ".join(shlex.quote(c) for c in cmd))
     return 0
 

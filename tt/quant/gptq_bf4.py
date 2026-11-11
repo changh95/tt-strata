@@ -5,7 +5,7 @@ inverse of the damped Hessian H = X^T X of the layer's inputs, so the layer outp
 of one input column share an exponent E, a value is sign * q * 2**(E - 2), q in 0..7. Because the groups lie along the OUTPUT dimension, the exponent of a group is chosen inside the
 column step, from the current error-corrected column: E = floor(log2(group peak)) + shift, the shift (from `shifts`) with the smallest error of this column; shift 0 is the packer's own exponent.
 
-Returned: the dequantized weights (float32), the signed integer codes (int8, sign * q) and the exponents (int8, one per group and column): everything `store.py` keeps.
+Returned: the dequantized weights (float32), the signed integer codes (int8, sign * q) and the exponents (int8, one per group and column): everything `bf4_store.py` keeps.
 """
 from __future__ import annotations
 

@@ -116,9 +116,10 @@ def has_layer(root, layer: int) -> bool:
     return (Path(root) / f"layer-{layer:02d}" / "meta.json").exists()
 
 
-def install(checkpoint_class, root, dtype=None):
+def install(checkpoint_class, root, dtype=None, strict: bool = False):
     """Replace `checkpoint_class.tensor_slice` for the routed-expert tensors of the layers that have a directory under `root`. `dtype` defaults to bfloat16 (what the checkpoint holds); the CPU reference passes float32.
-    Returns a function that undoes it (tests). Only the selection `(slice, slice(None), slice(None))` is served; any other selection of such a tensor is refused, not silently read from the checkpoint."""
+    With `strict`, a layer without a directory is an error instead of falling back to the checkpoint: the device side (cache build, engine) always passes it, so a half-built store can never put round-to-nearest layers
+    into a cache that is labelled with the quantizer's id. Returns a function that undoes it (tests). Only the selection `(slice, slice(None), slice(None))` is served; any other selection of such a tensor is refused, not silently read from the checkpoint."""
     import torch
     out_dtype = torch.bfloat16 if dtype is None else dtype
     original = checkpoint_class.tensor_slice
@@ -126,6 +127,8 @@ def install(checkpoint_class, root, dtype=None):
 
     def tensor_slice(self, name, selection):
         m = NAME.match(name)
+        if m is not None and strict and not has_layer(root, int(m.group(1))):
+            raise FileNotFoundError(f"the quantized store {root} has no finished layer {int(m.group(1))}; refusing to read its experts from the checkpoint")
         if m is None or not has_layer(root, int(m.group(1))):
             return original(self, name, selection)
         layer, kind = int(m.group(1)), m.group(2)
