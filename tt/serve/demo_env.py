@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Environment and command lines for running the upstream demo's own entry points on a leased line (M1 stage D; docs/tt/bringup.md). Device-free.
+
+The demo's launcher script is never used (R14: it exports tray 1 by default and only knows numeric device nodes). This module does what the launcher
+does for the environment (`run_qwen38_chat_server.sh:169-178`) and nothing else; the lease, TT_VISIBLE_DEVICES, CPU pinning and the sandbox come
+from `tt/tools/chip`. Print a ready command with:
+
+    python3 tt/serve/demo_env.py --line tray2-41-45-46-47 --mode validate|prepare|acceptance [--stage-limit N] [--checkpoint DIR] [--cache-root DIR]
+"""
+from __future__ import annotations
+
+import argparse
+import shlex
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tt" / "engine"))
+import engine_profiles as P  # noqa: E402
+
+TT_METAL = Path("/home/ttuser/experiments/strata-deps/tt-metal")
+DATA = Path("/home/ttuser/experiments/strata-data")
+DESCRIPTOR = REPO / "tt" / "serve" / "line-1x4-2links.textproto"
+SERVER = "models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_server"
+DEMO_TESTS = "models/demos/blackhole/qwen38_flash_next/tests"
+
+
+def env(cache_root: Path, run_dir: Path, threads: int = 4, op_timeout_s: int = 600) -> dict[str, str]:
+    """What the demo needs in its environment. TT_VISIBLE_DEVICES is deliberately absent: `chip run|exec` sets it from the lease."""
+    return {
+        "TT_METAL_HOME": str(TT_METAL),
+        "TT_MESH_GRAPH_DESC_PATH": str(DESCRIPTOR),
+        "TT_METAL_TRACE_ALLOC_TRACKING": "1",                       # the server refuses to start without it (qwen38_chat_server.py:2339)
+        "TT_METAL_CACHE": str(cache_root / "jit-cache"),
+        "TT_METAL_LOGS_PATH": str(run_dir / "metal-logs"),
+        "TMPDIR": str(run_dir / "tmp"),
+        "TT_METAL_OPERATION_TIMEOUT_SECONDS": str(op_timeout_s),    # a hung device operation raises instead of blocking for ever (ttnn device.cpp:474-494)
+        "QWEN38_HARDWARE_PROFILE_TABLE": "engine_profiles",         # our tray-2 line profiles (tt/engine/engine_profiles.py)
+        "PYTHONPATH": f"{TT_METAL}:{REPO / 'tt' / 'engine'}",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "OMP_NUM_THREADS": str(threads),
+    }
+
+
+def server_args(profile: str, checkpoint: Path, cache_root: Path, run_dir: Path, mode: str, allocated_context: int = 32768,
+                stage_limit: int | None = None) -> list[str]:
+    label = f"c{allocated_context}-{profile}"
+    caches = cache_root / "caches" / label
+    args = ["--hardware-profile", profile, "--checkpoint", str(checkpoint),
+            "--component-cache-root", str(caches / "components"),
+            "--routed-bf4-scratch-root", str(cache_root / "caches" / "bf4-experts"),
+            "--model-io-cache-root", str(caches / "model-io"),
+            "--phase-log", str(run_dir / "phase-markers.jsonl"), "--evidence", str(run_dir),
+            "--allocated-context", str(allocated_context)]
+    if mode == "validate":
+        args += ["--validate-only"]
+    elif mode == "prepare":
+        args += ["--prepare-only"] + (["--bf4-stage-limit", str(stage_limit)] if stage_limit is not None else [])
+    elif mode == "acceptance":
+        args += ["--acceptance", "--require-json-96", "--acceptance-only"]
+    else:
+        raise ValueError(f"unknown mode {mode!r}")
+    return args
+
+
+def make_dirs(cache_root: Path, run_dir: Path, profile: str, allocated_context: int) -> None:
+    caches = cache_root / "caches" / f"c{allocated_context}-{profile}"
+    for d in (caches / "components", caches / "model-io", cache_root / "caches" / "bf4-experts", cache_root / "jit-cache", run_dir / "tmp", run_dir / "metal-logs"):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def command(line: str, mode: str, checkpoint: Path, cache_root: Path, stage_limit: int | None = None, allocated_context: int = 32768,
+            run_dir: Path | None = None) -> tuple[list[str], dict[str, str], Path]:
+    """(argv for `chip run ... --`, environment, run dir): `env K=V ... python -m <server> <args>`."""
+    lines = {P.line_name(o) for o in P.candidate_lines()}
+    if line not in lines:
+        raise ValueError(f"unknown line {line!r}")
+    run_dir = run_dir or cache_root / "runs" / f"demo-{mode}-{line}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    e = env(cache_root, run_dir)
+    argv = ["env", *[f"{k}={v}" for k, v in e.items()], str(TT_METAL / "python_env" / "bin" / "python"), "-m", SERVER,
+            *server_args(line, checkpoint, cache_root, run_dir, mode, allocated_context, stage_limit)]
+    return argv, e, run_dir
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--line", required=True)
+    p.add_argument("--mode", choices=("validate", "prepare", "acceptance"), required=True)
+    p.add_argument("--checkpoint", default=str(DATA / "checkpoint" / "f5d08274bafd"))
+    p.add_argument("--cache-root", default=str(DATA / "tt-cache"))
+    p.add_argument("--stage-limit", type=int)
+    p.add_argument("--allocated-context", type=int, default=32768)
+    p.add_argument("--mkdirs", action="store_true", help="create the cache and run directories")
+    ns = p.parse_args(argv)
+    cmd, _env, run_dir = command(ns.line, ns.mode, Path(ns.checkpoint), Path(ns.cache_root), ns.stage_limit, ns.allocated_context)
+    if ns.mkdirs:
+        make_dirs(Path(ns.cache_root), run_dir, ns.line, ns.allocated_context)
+    print(" ".join(shlex.quote(c) for c in cmd))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

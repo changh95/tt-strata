@@ -1,0 +1,33 @@
+# Bring-up runbook for the 4-chip line (M1 stage D)
+
+Written 2026-11-11 before any step ran. Every step below that opens a chip waits for the owner's word that the other tray owners were told (R15, `docs/tt/notice-tray-owners.md`).
+Order: read-only checks first, then the demo's own tests from small to large, then the cache build, then the demo's acceptance run. Each step ends with a `runs.jsonl` line and a
+`docs/progress.md` entry; the first run of each kind is traced with `tt/tools/strace_devices.py` (`--leased N --bdfs ...`) and must show only the leased nodes.
+Line (first choice): `tray2-41-45-46-47` = `0000:41:00.0,0000:45:00.0,0000:46:00.0,0000:47:00.0` (`/dev/tenstorrent/8, 12, 13, 14`), 8 links to other trays. Fallback: `tray2-45-46-47-48`.
+
+Command pattern (the lease, `TT_VISIBLE_DEVICES`, CPU pinning and the sandbox come from `chip`; `demo_env.py` prints the rest):
+
+    cd /home/ttuser/experiments/strata-data/run-cwd
+    CMD=$(python3 /home/ttuser/experiments/strata/tt/serve/demo_env.py --line tray2-41-45-46-47 --mode MODE [--stage-limit N] --mkdirs)
+    /home/ttuser/experiments/strata/tt/tools/chip run --chips 0000:41:00.0,0000:45:00.0,0000:46:00.0,0000:47:00.0 --cores 8 --timeout SECONDS --note "..." -- bash -c "$CMD"
+
+## Steps
+| # | Step | Opens a chip? | Expect | Stop and ask if |
+| --- | --- | --- | --- | --- |
+| D0 | `--mode validate` through `chip run --none` (provenance and CPU preparation, no mesh) | no | passes with the checkpoint in place | any digest or revision check fails |
+| D1 | UMD-only cluster descriptor of the 4 BDFs (`tt/tools/probe_topology.py`, read-only, as in stage B) | UMD only | 4 chips, a [1,2,2,1] link graph with 2 links per pair, no remote chips | the graph is not a line, or a link count differs from `chips.yaml` |
+| D2 | open and close a 1x4 mesh with our descriptor and profile, nothing else (first tt-metal open of a chip with outward links) | yes | the mesh opens, `physical_route` accepts the line, close is clean | a fabric or descriptor error (note which: `count`, STRICT, route), a hang |
+| D3 | the demo's single-op tests: `QWEN38_FUSED_DEVICE_TEST=1 pytest .../tests/test_gr_device.py` then `test_router_tail_device`, `test_gdn_rows_device`, `test_gdn_step_device`, `test_qsa_block_device`, `test_gdn_public_device`, `test_sampling_tails_device` | yes | all pass (PCC floors in `tests/pcc_thresholds.json`) | a failure: firmware/KMD (R1) is the first suspect, then our descriptor |
+| D4 | one layer against the torch oracle: `test_gdn_tp` (layers 0, 46), `test_qsa_tp`, `test_layer_tp` (layers 0, 3); `test_moe_tp` only after the BF4 cache of its layers exists | yes | PCC above the floors | below a floor |
+| D5 | BF4 cache build, layer by layer: `--mode prepare --stage-limit 1`, then 2, 4, 8, ... (each run hashes the layers already built; the cache key binds to the line, so the line is final before this step) | yes | `caches/bf4-experts/<key>/layer-NN` appear; 1.4156 GB per layer (69.4 GB for 49 layers on an 8-bank ring, 76.5 GB on 7 banks) | `df` below 60 GB free, a hash error, a hang |
+| D6 | the demo's acceptance run without MTP: `--mode acceptance` (`--acceptance --require-json-96 --acceptance-only`) | yes | the `json` record matches 96/96; the other records are reported | below 96/96 |
+
+README says the validated command uses `--mtp 4`; we start without MTP (M1) and add it only if the acceptance run needs it.
+
+## If something hangs
+Kill our own job (never another agent's), mark the 4 chips suspect, stop every job of ours on tray 2, write `docs/incidents/<date>.md`, ask the owner. A reset is tray-wide: never run one ourselves.
+`TT_METAL_OPERATION_TIMEOUT_SECONDS` (600 in `demo_env.py`) makes a stuck device operation raise instead of blocking for ever; `chip run --timeout` is the outer bound.
+
+## Not known until D2
+Whether the demo accepts our profile fields and the 2-link descriptor on tray 2 (derived from reading `hardware_profiles.py`, `physical_route.py` and `control_plane.cpp`); the firmware and KMD (19.13.1.0, 2.10.0) are older than the tested stack (R1);
+the BF4 build time and host RAM peak (not documented upstream); the JIT cache size.
