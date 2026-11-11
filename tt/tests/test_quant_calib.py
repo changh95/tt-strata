@@ -25,11 +25,11 @@ def test_ngram_overlap_is_found_anywhere_in_a_window_and_short_sequences_never_o
 def test_choose_drops_overlapping_windows_counts_them_and_is_seeded():
     gate = C.ngram_set([[7] * 9], n=8)
     cands = [(f"w{i}", [i] * 12) for i in range(6)] + [("bad", [7] * 12)]
-    a, dropped_a = C.choose(cands, 4, gate, random.Random(5))
-    b, dropped_b = C.choose(cands, 4, gate, random.Random(5))
+    a, dropped_a = C.choose(cands, 4, gate, random.Random(5), n=8)
+    b, dropped_b = C.choose(cands, 4, gate, random.Random(5), n=8)
     assert [n for n, _ in a] == [n for n, _ in b] and dropped_a == dropped_b                  # same seed, same choice
     assert "bad" not in [n for n, _ in a] and len(a) == 4
-    everything, dropped = C.choose(cands, 99, gate, random.Random(1))
+    everything, dropped = C.choose(cands, 99, gate, random.Random(1), n=8)
     assert len(everything) == 6 and dropped == 1                                                # asking for more than exist returns what is clean, and says one was dropped
 
 

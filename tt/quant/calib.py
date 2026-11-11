@@ -49,15 +49,15 @@ def overlaps(ids: list[int], grams: set, n: int = NGRAM) -> bool:
     return any(tuple(ids[i:i + n]) in grams for i in range(len(ids) - n + 1))
 
 
-def choose(candidates: list, count: int, grams: set, rng: random.Random) -> tuple[list, int]:
-    """Shuffle with `rng`, drop windows that share an n-gram with the gate's text, take `count`. Returns (chosen, number dropped for overlap among those looked at)."""
+def choose(candidates: list, count: int, grams: set, rng: random.Random, n: int = NGRAM) -> tuple[list, int]:
+    """Shuffle with `rng`, drop windows that share an n-gram with the gate's text (`grams` must have been built with the same `n`), take `count`. Returns (chosen, number dropped for overlap among those looked at)."""
     order = list(range(len(candidates)))
     rng.shuffle(order)
     chosen, dropped = [], 0
     for i in order:
         if len(chosen) == count:
             break
-        if overlaps(candidates[i][1], grams):
+        if overlaps(candidates[i][1], grams, n):
             dropped += 1
             continue
         chosen.append(candidates[i])
