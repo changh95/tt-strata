@@ -1,0 +1,40 @@
+# The Tenstorrent engine process (M1)
+
+Written 2026-11-11 (M1 stage A). ADR-015 has the decisions; `docs/tt/protocol.md` has the protocol; `docs/tt/bringup.md` has the device steps. Nothing here has run on a chip yet.
+
+## What exists
+| Part | File | State |
+| --- | --- | --- |
+| Protocol layer (stdout, STOP/QUIT, PP heartbeat, DONE, fatal path) | `tt/engine/engine_protocol.py` | tested: 33 process tests + 6 against Strata's real server |
+| Backend interface | `tt/engine/engine_backend.py` | |
+| Fake backend (tests) | `tt/engine/engine_fake.py` | |
+| Demo backend (the upstream session, in-process) | `tt/engine/engine_demo.py` | contract tested with a fake session (15 tests); `DeviceRuntime.open` is read from the demo's `main()` and **never ran** |
+| Scoring mode (teacher-forced, quality TSV) | `tt/engine/engine_score.py`, `--score` | tested with a fake session; needs the device for real |
+| Entry point and exe shim | `tt/engine/engine_main.py`, `tt/engine/strata-tt-engine` | `chip exec` relaunch tested with the fake backend |
+| Line profiles and descriptor | `tt/engine/engine_profiles.py`, `tt/serve/line-1x4-2links.textproto` | fields read from the demo, not run |
+| Run-config, tokenizer dir, demo environment | `tt/serve/make_run_config.py`, `make_tokenizer_dir.py`, `demo_env.py` | tested; the tokenizer files equal Strata's pins byte for byte |
+| Ref A | `tt/ref/ref_a.py`, `ref_oracle.py`, `strata_tsv.py` | code and tests done; first real run waits for the checkpoint |
+
+## Run it
+Without a device (fake backend), as Strata's server would start it:
+
+    tt/engine/strata-tt-engine --serve --backend fake [--fake-ascii --fake-eos-id 257 --fake-token-ms 20 ...]
+
+Through Strata's server (needs the repo's `serve/`, jinja2 and psutil): `tt/tests/test_engine_server.py` shows how (Popen redirected to the shim, a byte tokenizer, HTTP requests).
+A run-config for the real thing: `python3 tt/serve/make_run_config.py --line tray2-41-45-46-47 --tokenizer strata-data/tokenizer-ista-q2_0 --out cfg.json`, then
+`python serve/server.py --engine strata --config cfg.json`. The first start leases the four chips, so it needs the owner's word about the tray owners (R15) and a finished BF4 cache (bringup.md D5).
+
+Scoring (the gate's engine side), under the same lease: add `--score ITEMS --score-out engine.tsv [--score-limit N --score-max-tokens M]` to the engine arguments; the TSV is read by `tools/quant_quality.py compare REF.tsv engine.tsv`.
+
+## Protocol decisions (from `docs/tt/protocol.md`, tested)
+`INFO engine=0.1.59`, then the backend's INFO, `READY <ctx> stop` (ctx = allocated context - 64 = 32,704); `RESUME n` once before the first PP when the session reuses a prefix; `PP done total ms tok/s` per chunk and a repeat at least every 20 s while the backend is alive;
+one `T` per token including the stop token; one 9-token `DONE`; one `ERR` instead of a DONE for a request we refuse; `ERR fatal GPU error` and exit 3 when the session is unusable; QUIT, EOF and SIGTERM close the backend (device free) and exit 0.
+
+## Not supported, on purpose (the request gets `ERR`, or the key is ignored with a note)
+- `GENI` (images), `logit_bias`, `logprobs > 0` (an `LP` line the server awaits for 0.5 s per token would stall decoding), SAVE/RESTORE and VRAM exchanges (not enabled in the run-config), penalties with temperature 0.
+- `top_k` above 32 is clamped to 32 (the demo's device sampler limit); `penalty_last_n` has no counterpart in the demo's sampler and is ignored; a request without `seed` gets a random one.
+- MTP and any drafting (M4); the server must not be given `vision`, `parallel` or a drafter.
+
+## Unverified until stage D/E
+The demo's session recipe (`DeviceRuntime.open`) and its cleanup order; that the demo accepts our profile and the 2-link descriptor; the startup replay time and whether the demo's acceptance records pass without MTP; STOP latency during a long prefill (the override polls every chunk, 32 rows after alignment);
+what a clean close leaves on the Ethernet cores; the BF4 build time.
