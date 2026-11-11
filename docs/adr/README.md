@@ -18,3 +18,4 @@ owner has not answered yet) or *Superseded by ADR-nnn*. Change a decision by add
 | [011](ADR-011-fork-workflow.md) | Work in a Strata fork; additions live under `tt/`; nothing pushed without asking | Accepted |
 | [012](ADR-012-device-isolation.md) | Tray 2 only, BDF allowlist, lease launcher, hooks | Accepted |
 | [013](ADR-013-model-scope-and-weights.md) | Model scope and weight source: Qwen first, DeepSeek later; original BF16 first, then Strata's packs | Accepted |
+| [014](ADR-014-namespace-sandbox.md) | Device processes run in a private namespace that holds only the leased nodes | Accepted (first real use needs the owner's OK) |

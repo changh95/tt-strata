@@ -20,8 +20,9 @@ Every milestone starts in plan mode: restate the acceptance criteria and the fil
 - **R4 Shared machine.** Other agents use the other trays, the same host CPUs and the same kernel driver.
   `/dev/tenstorrent/*` is world-writable. Never touch or kill their processes.
 - **R5 UMD enumeration.** UMD briefly opens every chip's `/dev` node (reads BDF and attributes; no reset, no power vote),
-  also outside `TT_VISIBLE_DEVICES`. The owner accepts this if no other process is affected. The M0 isolation test
-  records exactly which nodes are opened (strace).
+  also outside `TT_VISIBLE_DEVICES`. The owner accepts this if no other process is affected. ADR-014 removes it for leased
+  runs: the process runs in a namespace that holds only the leased nodes. The M0 isolation test records exactly which nodes
+  are opened (strace).
 - **R6 No GPU.** Expert quantization starts with RTN bfp4_b; GPTQ only through a CPU port if RTN misses the gate (ADR-003).
 - **R7 Protocol drift.** fnx speaks engine 0.1.40.4; upstream is 0.1.59.
 - **R8 CPU.** 64 logical CPUs are shared. Pin per instance, stagger starts; tt-metal builds are limited to 16 threads.
@@ -35,6 +36,9 @@ Every milestone starts in plan mode: restate the acceptance criteria and the fil
   offline on the CPU before M1.5 fixes a format per tensor class.
 - **R12 DeepSeek later.** V4.1-Flash-1017 is 763B parameters with Engram, DSpark and mHC, and tt-metal has only V4 prefill code. It gets
   its own plan after Qwen M5 (ADR-013); until then only the design constraints in ADR-013 apply.
+- **R13 Storage.** `/` has 323 GB free; the original checkpoint is 360 GB, plus about 69 GB of converted experts and the pack (66 GB for
+  Q2_0). Four 7 TB NVMe drives and one 894 GB NVMe are present but unmounted; their content is unknown and they were not touched. The
+  owner decides (`docs/tt/reference-plan.md`). It blocks M1's weight cache and Ref A, not Stages A, C or E.
 
 ## M0 Discovery (no engine changes)
 Acceptance:

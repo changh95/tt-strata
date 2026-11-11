@@ -51,3 +51,21 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
   constraints only until then. ADR-003 item 3 is superseded.
 - Updated: `CLAUDE.md`, `PINS.md`, `docs/phases.md` (M0 items 11-12, new M1.5, R11, R12, Phase 2), ADR-003, ADR-007, `docs/adr/README.md`;
   new ADR-013. Open for M0: the pack download (about 66 GB for Q2_0) needs the owner's OK.
+
+## 2026-11-11: M0 Stage A (device-free)
+- Hook bug found and fixed: a command with backslash-newline continuations made the guard fail to parse and then block on a forbidden word that
+  was only inside a quoted commit message. The parser now joins continuations; five regression tests added (`tt/tests/test_claude_hooks.py`).
+- `tt/tools/chip` (`chiplib.py`, `tt/config/{host,chips}.yaml`): allowlist by BDF, flock leases, whole-core CPU pool (16-31 plus siblings 48-63),
+  timeout by process group, `runs.jsonl`, namespace sandbox (ADR-014). 43 tests. The sandbox was tried with stand-in nodes only; no Tenstorrent
+  device was opened and nothing was written to `tt/bench/runs.jsonl`. Gotcha found: the bind-source directory fd must be opened after `unshare`.
+- `tt/tools/budget.py` read the 131 shard headers of Qwen3.8-Flash-Next @ 812d96e1 (about 180 KB; header bytes equal the index `total_size`):
+  `docs/tt/budget.md`, `tt/config/budget-qwen3.8-flash-next.json`. It reproduces the recon numbers: routed experts 67,947,724,800 B in bfp4_b
+  (24,576 x 2,764,800 B); on one chip 24.07 GiB (9,348 experts, 38%) are left at 32K context and 21.28 GiB (8,265, 34%) at 262K, with a 2 GiB reserve that is
+  an assumption; two chips would need 99% of each chip for experts alone. 24 tests.
+- `docs/tt/speed-baseline.md`: the published rows are `docs/DETAILS.md:43-73`; the code-agent prompts of those rows (`bench/prompts/*/...-code-agent.ids`) are not in the repo, so our
+  table uses equivalent prompts of the same sizes and says so.
+- `docs/tt/reference-plan.md`: gates use Strata's own yardstick (`tools/quant_quality.py` on `data/quant_quality/v1`, top-1 and KL over the 64 most likely tokens).
+  **Blocking finding: storage.** 323 GB free vs a 360 GB checkpoint plus caches (R13); not touched, the owner decides.
+- ADR-014 written. Still open in Stage A: `docs/tt/protocol.md` (drafted by a read-only agent, citations to be spot-checked).
+- Evidence: `git log` (commits e05be6f1, 3b8efcf0), `.venv-tt/bin/python -m pytest ... tt` (167 passed).
+- Waiting for the owner: Stage B (first device contact), Stage D (pin ladder), Stage E (66 GB download), the storage question.
