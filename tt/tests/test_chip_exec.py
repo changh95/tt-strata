@@ -80,8 +80,11 @@ def test_record_end_is_a_no_op_outside_chip_exec(monkeypatch, tmp_path):
 def test_exec_lease_is_held_while_the_command_runs_and_freed_when_it_is_killed(cfg):
     p = _popen(cfg, "exec", "--chips", X8, "--", "sleep", "60")
     try:
+        # the start line is written after the lease is taken and before the exec; polling the lease itself would race with it
+        assert _wait(lambda: any(x.get("event") == "start" for x in runs(cfg))), "exec did not start"
         # the same chip cannot be leased while the exec'd command lives
-        assert _wait(lambda: "busy" in chip(cfg, "run", "--chips", X8, "--", "true").stderr)
+        r = chip(cfg, "run", "--chips", X8, "--", "true")
+        assert r.returncode != 0 and "busy" in r.stderr, r.stderr
         os.kill(p.pid, signal.SIGKILL)
         p.wait(timeout=10)
         assert _wait(lambda: chip(cfg, "run", "--chips", X8, "--", "true").returncode == 0)   # freed by the kernel, no cleanup code ran

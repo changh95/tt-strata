@@ -11,6 +11,8 @@ import pytest
 
 # tt/tools holds chiplib.py (and later tools): importable from every test
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+# tt/engine holds the protocol layer and the backends (engine_backend.py, engine_protocol.py, engine_fake.py, ...): importable from every test
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine"))
 
 
 def pytest_collection_modifyitems(config, items):
