@@ -1,0 +1,192 @@
+{
+ "classes": {
+  "embed_tokens": {
+   "bytes": 1271398400,
+   "device_bytes": 0,
+   "format": "bf16",
+   "params": 635699200,
+   "tensors": 1
+  },
+  "experts_routed": {
+   "bytes": 241591910400,
+   "device_bytes": 67947724800,
+   "format": "bfp4_b",
+   "params": 120795955200,
+   "tensors": 96
+  },
+  "experts_shared": {
+   "bytes": 472104960,
+   "device_bytes": 254853120,
+   "format": "bfp8_b",
+   "params": 236052480,
+   "tensors": 192
+  },
+  "gdn": {
+   "bytes": 4173020928,
+   "device_bytes": 2619571968,
+   "format": "bfp8_b",
+   "params": 2086510464,
+   "tensors": 324
+  },
+  "hyper_conn": {
+   "bytes": 1281249280,
+   "device_bytes": 1336299520,
+   "format": "bf16",
+   "params": 640624640,
+   "tensors": 387
+  },
+  "lm_head": {
+   "bytes": 1271398400,
+   "device_bytes": 675430400,
+   "format": "bfp8_b",
+   "params": 635699200,
+   "tensors": 1
+  },
+  "mtp_experts_routed": {
+   "bytes": 5033164800,
+   "device_bytes": 1415577600,
+   "format": "bfp4_b",
+   "params": 2516582400,
+   "tensors": 2
+  },
+  "mtp_experts_shared": {
+   "bytes": 9835520,
+   "device_bytes": 5309440,
+   "format": "bfp8_b",
+   "params": 4917760,
+   "tensors": 4
+  },
+  "mtp_fc": {
+   "bytes": 26240000,
+   "device_bytes": 26240000,
+   "format": "bf16",
+   "params": 13120000,
+   "tensors": 4
+  },
+  "mtp_hyper_conn": {
+   "bytes": 39546880,
+   "device_bytes": 40693760,
+   "format": "bf16",
+   "params": 19773440,
+   "tensors": 11
+  },
+  "mtp_qsa_attn": {
+   "bytes": 99615744,
+   "device_bytes": 52921344,
+   "format": "bfp8_b",
+   "params": 49807872,
+   "tensors": 6
+  },
+  "mtp_qsa_indexer": {
+   "bytes": 3277312,
+   "device_bytes": 3277312,
+   "format": "bf16",
+   "params": 1638656,
+   "tensors": 3
+  },
+  "mtp_router": {
+   "bytes": 2621440,
+   "device_bytes": 2621440,
+   "format": "bf16",
+   "params": 1310720,
+   "tensors": 1
+  },
+  "ngram_table": {
+   "bytes": 102400491520,
+   "device_bytes": 0,
+   "format": "bf16",
+   "params": 51200245760,
+   "tensors": 128
+  },
+  "ple": {
+   "bytes": 65679640,
+   "device_bytes": 86569030,
+   "format": "bf16",
+   "params": 32839715,
+   "tensors": 9
+  },
+  "qsa_attn": {
+   "bytes": 1195388928,
+   "device_bytes": 635056128,
+   "format": "bfp8_b",
+   "params": 597694464,
+   "tensors": 72
+  },
+  "qsa_indexer": {
+   "bytes": 39327744,
+   "device_bytes": 39327744,
+   "format": "bf16",
+   "params": 19663872,
+   "tensors": 36
+  },
+  "router": {
+   "bytes": 125829120,
+   "device_bytes": 125829120,
+   "format": "bf16",
+   "params": 62914560,
+   "tensors": 48
+  },
+  "vision": {
+   "bytes": 897862112,
+   "device_bytes": 0,
+   "format": "bf16",
+   "params": 448931056,
+   "tensors": 333
+  }
+ },
+ "kv": {
+  "gdn_conv_state_bytes_fp32": 4423680,
+  "gdn_layers": 36,
+  "gdn_state_bytes_fp32": 113246208,
+  "kv_per_token_backbone_bf16": 24576,
+  "kv_per_token_per_layer_bf16": 2048,
+  "kv_per_token_per_layer_bfp8": 1088,
+  "kv_per_token_with_mtp_bf16": 26624,
+  "kv_per_token_with_mtp_bfp8": 14144,
+  "qsa_layers": 12
+ },
+ "repo": "Qwen/Qwen3.8-Flash-Next",
+ "reserve_gib_assumption": 2.0,
+ "rev": "812d96e10a0dd82b69d749e68693698cf6c36daa",
+ "single_chip": [
+  {
+   "chip_bytes": 34225520640,
+   "coverage_of_experts": 0.3790690104166667,
+   "ctx": 32768,
+   "dense_device_bytes": 5772937030,
+   "expert_bytes": 2764800,
+   "experts_resident": 9316,
+   "experts_total": 24576,
+   "free_for_experts_bytes": 25759611066,
+   "kv_bytes": 427819008,
+   "reserve_bytes": 2147483648,
+   "state_bytes": 117669888
+  },
+  {
+   "chip_bytes": 34225520640,
+   "coverage_of_experts": 0.3601888020833333,
+   "ctx": 131072,
+   "dense_device_bytes": 5772937030,
+   "expert_bytes": 2764800,
+   "experts_resident": 8852,
+   "experts_total": 24576,
+   "free_for_experts_bytes": 24476154042,
+   "kv_bytes": 1711276032,
+   "reserve_bytes": 2147483648,
+   "state_bytes": 117669888
+  },
+  {
+   "chip_bytes": 34225520640,
+   "coverage_of_experts": 0.3350016276041667,
+   "ctx": 262144,
+   "dense_device_bytes": 5772937030,
+   "expert_bytes": 2764800,
+   "experts_resident": 8233,
+   "experts_total": 24576,
+   "free_for_experts_bytes": 22764878010,
+   "kv_bytes": 3422552064,
+   "reserve_bytes": 2147483648,
+   "state_bytes": 117669888
+  }
+ ]
+}
