@@ -134,3 +134,41 @@ def test_cli_exit_code_follows_the_violations(tmp_path):
     assert run(ok).returncode == 0
     r = run(bad)
     assert r.returncode == 1 and json.loads(r.stdout)["violations"] == [3]
+
+
+# ---------------------------------------------------------------------------------------------- real lines of the first device run (B1, 2026-11-11)
+B1_LINES = """\
+4242  openat(AT_FDCWD</home/ttuser/experiments/strata>, "/dev/tenstorrent/", O_RDONLY|O_CLOEXEC|O_DIRECTORY) = 6</dev/tenstorrent>
+4242  openat(AT_FDCWD</home/ttuser/experiments/strata>, "/dev/tenstorrent/13", O_RDWR|O_APPEND|O_CLOEXEC) = 6</dev/tenstorrent/13>
+4242  ioctl(6</dev/tenstorrent/13>, _IOC(_IOC_NONE, 0xfa, 0, 0), 0x7fff63110bc8) = 0
+4242  openat(AT_FDCWD</home/ttuser/experiments/strata>, "/sys/bus/pci/slots/55/address", O_RDONLY) = 7</sys/bus/pci/slots/55/address>
+"""
+
+
+def test_strace_y_format_with_cwd_after_at_fdcwd_is_parsed():
+    r = parse_text(B1_LINES, {13}, {"0000:46:00.0"})
+    assert r["opened_nodes"] == [13] and r["ioctl_nodes"] == [13] and r["violations"] == []
+
+
+def test_strace_y_format_still_catches_an_open_outside_the_lease():
+    bad = B1_LINES + '4242  openat(AT_FDCWD</home/ttuser/experiments/strata>, "/dev/tenstorrent/3", O_RDWR|O_CLOEXEC) = 8</dev/tenstorrent/3>\n'
+    assert parse_text(bad, {13})["violations"] == [3]
+    huge = B1_LINES + '4242  openat(AT_FDCWD</x>, "/dev/hugepages-1G/device_20_tenstorrent", O_RDWR) = 8</dev/hugepages-1G/device_20_tenstorrent>\n'
+    assert parse_text(huge, {13})["violations"] == [20]
+
+
+def test_load_probe_skips_umd_log_lines_before_the_json():
+    text = "2026-11-11 03:19:12.005 | info | UMD | Starting topology discovery. (topology_discovery.cpp:156)\n" \
+           "2026-11-11 03:19:12.015 | info | UMD | Completed topology discovery. (topology_discovery.cpp:161)\n" \
+           '{\n "chips": {"0": "0000:46:00.0"},\n "ethernet": {}\n}\n'
+    assert topology.load_probe(text) == {"chips": {"0": "0000:46:00.0"}, "ethernet": {}}
+    assert topology.load_probe('{\n "chips": {}\n}\n') == {"chips": {}}
+
+
+def test_outside_links_come_from_active_channels_without_a_local_connection():
+    probe = grid_probe(links=1)
+    probe["active_eth_channels"] = {str(c): sorted(int(ch) for ch in chans) for c, chans in probe["ethernet"].items()}
+    probe["active_eth_channels"]["3"] = probe["active_eth_channels"]["3"] + [14, 15]       # two links to peers that are not visible
+    a = topology.analyze(probe)
+    assert a["outside"] == {BDFS[3]: 2}
+    assert len(a["edges"]) == 10 and a["components"] == [BDFS]

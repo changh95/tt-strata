@@ -99,3 +99,15 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
 - Source reading that shapes Stage B: the ttnn init path (`MetalContext` -> `Cluster`) starts the device and asserts RISC reset, so it is not "read-only"; the probe uses UMD's topology discovery instead, which on Blackhole only reads
   (retrain is a no-op, no remote devices, no writes). Details and the procedure: `docs/tt/stage-b-plan.md`.
 - Waiting for the owner's OK for Stage B (that plan), Stage E, the storage question and the list of caches to delete.
+
+## 2026-11-11: M0 Stage B done (first device contact, read-only) and the approved cleanup
+- Owner approved Stage B in full, Stage E, and the deletion of four items. Deleted: docker image `upstream-tests-bh-glx:v0.70.0-dev20260418` (20 GB), HF `lerobot/pi05_base` and `pi05_libero` (28 GB, no other entry referenced the two blobs),
+  `qwen3-32b/tt_cache_serve` and `tt_metal_cache_rel` (83 GB; none in use, last modified 2026-10-14). `uv cache prune` removed 12 GiB of cache files but **freed no disk space** (the files are hardlinked into venvs); the "36 GB" estimate was wrong.
+  Free space: 332 GB -> 464 GB. Not deleted: `qwen3-32b/models/Qwen3-32B` (62 GB weights, not a cache) and the rest of that directory (logs 16 GB, wt 16 GB, tt-inference-server 13 GB, tt-metal 10 GB).
+- Stage B (`docs/tt/isolation-2026-11-11.md`): B1 the x8 chip, B2/B3 the other seven chips one by one, B4/B4b all eight, B5 a 4-chip group with four single leases at once plus a refused lease: 15 runs, every one opened only its leased nodes
+  (strace verdicts in `docs/tt/evidence/`, independent grep over all logs, tray-2 sysfs state unchanged). Topology: a 2x4 grid, 2 links per adjacent pair, 24 links to chips outside the tray; row-b (`0000:45-48`) holds the x8 chip.
+- Mistakes found and fixed: the strace analyzer missed every open of a `-y` run (found by comparing with the raw log; fixed with regression tests and an independent grep); the first probe turned the ethernet scan off by setting
+  `discover_remote_devices` false (B1-B4 found no links; B4b and B5 used the corrected probe).
+- New in the repo: `chips.yaml` topology fields, `tt/tools/{probe_topology.py,topology.py,strace_devices.py,stage_b_run.sh,stage_b_concurrency.sh,fetch_pack.sh}`, `docs/tt/evidence/`; 185 device-free tests.
+- Stage E: the first download attempt failed with HTTP 404 (the files live under `Q2_0/` in the repo); the script is fixed and the download is running/verified (see the next entry).
+- New risk R15 (shared ethernet links with other trays). Still open: Stage D (pin ladder), the 360 GB checkpoint for M1 (disk: 464 GB free vs about 452 GB needed plus the 66 GB pack), R13.

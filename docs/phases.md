@@ -1,6 +1,6 @@
 # Phases
 
-Status 2026-11-11: docs and hooks written; model scope and weight source decided (ADR-013, option C); next is M0 plan mode. Where the owner did not answer a
+Status 2026-11-11: M0 in progress. Done: Stages A, B and C (tt-metal built and tested; chips probed read-only, topology known, isolation shown). Open: Stage D (pin ladder, needs the owner's OK for sizes), Stage E (pack downloaded: verification pending), storage (R13). Where the owner did not answer a
 question, the default stated in the matching ADR applies; ADRs marked *Proposed* are not yet confirmed.
 Every milestone starts in plan mode: restate the acceptance criteria and the files below, then wait for approval.
 
@@ -45,6 +45,8 @@ Every milestone starts in plan mode: restate the acceptance criteria and the fil
   chips in BDF order (tray 1), and `--devices` assumes node number = index (`docs/tt/tt-metal-pin.md`). We never run the launcher: `qwen38_chat_server.py` starts through `tt/tools/chip`
   with a custom hardware-profile table holding BDF tokens. The demo also pins HF revision `f5d08274bafd` (it refuses `main`'s tokenizer files), and `--prepare-only` (BF4 cache build) opens the
   mesh, so that step is a device run on four chips.
+- **R15 Shared ethernet links.** Stage B found 24 ethernet links from tray 2 to chips outside it (`tt/config/chips.yaml`, `outside_links`; the x8 chip has none). M1's mesh open configures the ethernet cores of our
+  chips (`FABRIC_1D`), and other agents' fabric jobs may route over the same cross-tray links. Not yet known whether our init disturbs them. Answer it (source reading, then the owner and the other agents) before the first ttnn mesh open.
 
 ## M0 Discovery (no engine changes)
 Acceptance:

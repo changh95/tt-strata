@@ -1,0 +1,323 @@
+[
+ {
+  "run": "B1-0000-46",
+  "leased_bdfs": [
+   "0000:46:00.0"
+  ],
+  "opened_nodes": [
+   13
+  ],
+  "ioctl_nodes": [
+   13
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 488,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B2B3-0000-41-00.0",
+  "leased_bdfs": [
+   "0000:41:00.0"
+  ],
+  "opened_nodes": [
+   8
+  ],
+  "ioctl_nodes": [
+   8
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 360,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B2B3-0000-42-00.0",
+  "leased_bdfs": [
+   "0000:42:00.0"
+  ],
+  "opened_nodes": [
+   9
+  ],
+  "ioctl_nodes": [
+   9
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 600,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B2B3-0000-43-00.0",
+  "leased_bdfs": [
+   "0000:43:00.0"
+  ],
+  "opened_nodes": [
+   10
+  ],
+  "ioctl_nodes": [
+   10
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 296,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B2B3-0000-44-00.0",
+  "leased_bdfs": [
+   "0000:44:00.0"
+  ],
+  "opened_nodes": [
+   11
+  ],
+  "ioctl_nodes": [
+   11
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 552,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B2B3-0000-45-00.0",
+  "leased_bdfs": [
+   "0000:45:00.0"
+  ],
+  "opened_nodes": [
+   12
+  ],
+  "ioctl_nodes": [
+   12
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 856,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B2B3-0000-47-00.0",
+  "leased_bdfs": [
+   "0000:47:00.0"
+  ],
+  "opened_nodes": [
+   14
+  ],
+  "ioctl_nodes": [
+   14
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 808,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B2B3-0000-48-00.0",
+  "leased_bdfs": [
+   "0000:48:00.0"
+  ],
+  "opened_nodes": [
+   15
+  ],
+  "ioctl_nodes": [
+   15
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 728,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B4-all",
+  "leased_bdfs": [
+   "0000:41:00.0",
+   "0000:42:00.0",
+   "0000:43:00.0",
+   "0000:44:00.0",
+   "0000:45:00.0",
+   "0000:46:00.0",
+   "0000:47:00.0",
+   "0000:48:00.0"
+  ],
+  "opened_nodes": [
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15
+  ],
+  "ioctl_nodes": [
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 3435,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B4b-all",
+  "leased_bdfs": [
+   "0000:41:00.0",
+   "0000:42:00.0",
+   "0000:43:00.0",
+   "0000:44:00.0",
+   "0000:45:00.0",
+   "0000:46:00.0",
+   "0000:47:00.0",
+   "0000:48:00.0"
+  ],
+  "opened_nodes": [
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15
+  ],
+  "ioctl_nodes": [
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 3435,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B5-group-row-b",
+  "leased_bdfs": [
+   "0000:45:00.0",
+   "0000:46:00.0",
+   "0000:47:00.0",
+   "0000:48:00.0"
+  ],
+  "opened_nodes": [
+   12,
+   13,
+   14,
+   15
+  ],
+  "ioctl_nodes": [
+   12,
+   13,
+   14,
+   15
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 93891,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B5-single-41",
+  "leased_bdfs": [
+   "0000:41:00.0"
+  ],
+  "opened_nodes": [
+   8
+  ],
+  "ioctl_nodes": [
+   8
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 14571,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B5-single-42",
+  "leased_bdfs": [
+   "0000:42:00.0"
+  ],
+  "opened_nodes": [
+   9
+  ],
+  "ioctl_nodes": [
+   9
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 24171,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B5-single-43",
+  "leased_bdfs": [
+   "0000:43:00.0"
+  ],
+  "opened_nodes": [
+   10
+  ],
+  "ioctl_nodes": [
+   10
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 12011,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ },
+ {
+  "run": "B5-single-44",
+  "leased_bdfs": [
+   "0000:44:00.0"
+  ],
+  "opened_nodes": [
+   11
+  ],
+  "ioctl_nodes": [
+   11
+  ],
+  "hugepage_files_opened": [],
+  "violations": [],
+  "failed_opens_of_other_nodes": 0,
+  "sysfs_class_paths_of_other_nodes": 0,
+  "strace_lines": 22251,
+  "note": "analyzer v1 missed opens made with strace -y (fixed 2026-11-11); this summary is from the fixed analyzer"
+ }
+]

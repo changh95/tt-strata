@@ -10,6 +10,12 @@ import json
 import sys
 
 
+def load_probe(text: str) -> dict:
+    """Parse a probe dump; UMD writes its log lines to stdout before the JSON object."""
+    start = text.index("\n{\n") + 1 if "\n{\n" in text else 0
+    return json.loads(text[start:])
+
+
 def analyze(probe: dict) -> dict:
     bdf = {int(k): v for k, v in probe["chips"].items()}
     ends: dict[tuple[str, str], int] = {}
@@ -22,6 +28,13 @@ def analyze(probe: dict) -> dict:
                 outside[a] = outside.get(a, 0) + 1
             elif b != a:
                 ends[tuple(sorted((a, b)))] = ends.get(tuple(sorted((a, b))), 0) + 1
+    # a link to a peer that is not visible shows up only as an active channel without a local connection
+    connected = {bdf[int(c)]: {int(ch) for ch in chans} for c, chans in probe.get("ethernet", {}).items()}
+    for c, chans in probe.get("active_eth_channels", {}).items():
+        a = bdf.get(int(c))
+        extra = {int(ch) for ch in chans} - connected.get(a, set()) if a else set()
+        if extra:
+            outside[a] = outside.get(a, 0) + len(extra)
     edges = [[a, b, (n + 1) // 2] for (a, b), n in sorted(ends.items())]
     return {"chips": sorted(bdf.values()), "edges": edges, "outside": dict(sorted(outside.items())),
             "components": components(sorted(bdf.values()), edges)}
@@ -84,7 +97,7 @@ def merge_into_chips_cfg(chips_cfg: dict, analysis: dict, line_len: int = 4) -> 
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    probe = json.load(open(argv[0]))
+    probe = load_probe(open(argv[0]).read())
     a = analyze(probe)
     print(json.dumps({**a, "lines4": chains(a["chips"], a["edges"], 4)[:12]}, indent=1))
     return 0

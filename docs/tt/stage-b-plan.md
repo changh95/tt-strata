@@ -17,7 +17,11 @@ no `assert_risc_reset`, no firmware load, no program, no mesh, no pinned memory,
   `retrain_eth_cores` is a no-op ("Retraining ETH cores skipped for Blackhole", `topology_discovery_blackhole.cpp:213-215`); `create_remote_device` returns `nullptr` (:36-42), so no chip is ever reached over Ethernet;
   `init_first_device` only reads the board type (:180-183); the other overrides read telemetry words and ethernet-core status words (`read_from_device`). `grep` finds no `write_to_device`, `write_reg` or ARC message in
   `topology_discovery_blackhole.cpp` or `topology_discovery.cpp`.
-- `wait_on_ethernet_link_training` only polls the training state (`topology_discovery.cpp:730-744`); the probe sets it to false. `perform_6u_eth_retrain` is used only by the Wormhole class (`topology_discovery_wormhole.cpp:233`).
+- **The ethernet scan** (`topology_discovery.cpp:316-470`) runs only with `discover_remote_devices` true (the name is misleading: with false the loop `continue`s right after the firmware-version check, :342-344,
+  and no link is found; B1-B4 ran that way on 2026-11-11 and returned `ethernet: {}`). Per ethernet core of each visible chip it reads: port-disabled mask, ERISC0 reset state, FW version, link-trained flag, the
+  peer's ASIC id from the **local** core's L1. For Blackhole the heartbeat check is skipped (:372-376), and a peer that is not a visible chip is only recorded by ASIC id and the loop moves on (:432-445):
+  `create_remote_device` is never reached, the remote chip is never touched. The probe therefore sets it true (second round, B4b onward).
+- `wait_on_ethernet_link_training` only polls the training state (`topology_discovery.cpp:730-744`); the probe keeps it false. `perform_6u_eth_retrain` is used only by the Wormhole class (`topology_discovery_wormhole.cpp:233`).
 - **Unverified:** what creating a `TTDevice` does beyond opening the node, mapping BARs and reading firmware telemetry (I did not read `TTDevice` initialisation line by line); whether reading ethernet-core L1 words has any
   side effect on a link (it is a plain read of a status word).
 
@@ -40,3 +44,6 @@ A non-zero exit, a timeout, any exception from UMD, a strace violation, or a chi
 
 ## What the owner approves
 A read-only probe of the tray-2 chips (`0000:41`-`48`), one chip at a time first, through the namespace sandbox, as above. Not covered: any ttnn device open, firmware or reset actions, pinned-memory tests (Stage D).
+
+## Result (2026-11-11)
+Done as planned: B1-B5, 15 runs, zero violations, the topology read, chips.yaml filled. Results, the two mistakes found on the way (an analyzer regex and a probe option) and R15: `docs/tt/isolation-2026-11-11.md`.

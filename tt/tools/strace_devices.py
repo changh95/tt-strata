@@ -14,7 +14,8 @@ import re
 import sys
 from collections import Counter
 
-OPEN_RE = re.compile(r'\b(?:openat2?|open)\((?:AT_FDCWD, )?"(?P<path>[^"]+)"[^=]*=\s*(?P<ret>-?\d+)(?:<[^>]*>)?(?:\s+(?P<err>E[A-Z0-9]+))?')
+# `strace -y` prints AT_FDCWD</cwd>, "path": the <cwd> part must be accepted (a first version of this regex missed every open of a run made with -y)
+OPEN_RE = re.compile(r'\b(?:openat2?|open)\((?:AT_FDCWD(?:<[^>]*>)?, )?"(?P<path>[^"]+)"[^=]*=\s*(?P<ret>-?\d+)(?:<[^>]*>)?(?:\s+(?P<err>E[A-Z0-9]+))?')
 IOCTL_RE = re.compile(r'\bioctl\((?P<fd>\d+)<(?P<path>[^>]*)>')
 NODE_RE = re.compile(r"^/dev/tenstorrent/(\d+)$")
 HUGE_RE = re.compile(r"^/dev/hugepages-1G/device_(\d+)_tenstorrent$")

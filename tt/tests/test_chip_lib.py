@@ -290,3 +290,20 @@ def test_a_busy_chip_is_refused_while_a_disjoint_group_and_single_run_together(c
     finally:
         big.terminate()
         big.wait(timeout=30)
+
+
+def test_the_measured_topology_is_a_2x4_grid_with_two_links_per_pair():
+    chips = yaml.safe_load((REAL_CFG / "chips.yaml").read_text())
+    edges = chips["ethernet"]
+    pairs = {frozenset(e[:2]) for e in edges}
+    assert len(edges) == 10 and len(pairs) == 10 and all(e[2] == 2 for e in edges)
+    row_a, row_b = TRAY2[:4], TRAY2[4:]
+    for row in (row_a, row_b):
+        assert all(frozenset((x, y)) in pairs for x, y in zip(row, row[1:]))                 # each row is a line
+    assert all(frozenset((x, y)) in pairs for x, y in zip(row_a, row_b))                     # and the columns join them
+    assert chips["groups"]["row-b"] == row_b and "0000:46:00.0" in chips["groups"]["row-b"]  # the x8 chip is in row-b
+    chiplib.check_connected(row_b, chips)                                                    # a real row passes without --assume-connected
+    chiplib.check_connected(chips["groups"]["tray2"], chips)
+    with pytest.raises(chiplib.ChipError, match="connected"):
+        chiplib.check_connected([TRAY2[0], TRAY2[4], TRAY2[3], TRAY2[7]], chips)             # 41-45 and 44-48 are two separate pairs
+    assert sum(chips["outside_links"].values()) == 24

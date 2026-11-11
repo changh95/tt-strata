@@ -33,10 +33,14 @@ node (`pci_device.cpp:253-266`); the probe in this mode shows no access to `/dev
 does) or ignores the variable. The "opens every node" behaviour (R5) belongs to a non-empty list: `get_bdf_to_device_id_map()` opens each node it finds to read its BDF (`pci_device.cpp:1232-1244`, `read_device_info` at :183).
 That is what the namespace removes for leased runs. The tt-metal demo's no-device tests run this way.
 
+## Verified on real nodes (Stage B, 2026-11-11)
+15 runs through the launcher (single chips, all eight, a 4-chip group next to four single leases): each opened only its leased nodes, and the namespace listed only them; a lease on a chip inside a busy group was refused. Evidence:
+`docs/tt/isolation-2026-11-11.md`. R5 is closed for leased runs.
+
 ## What it does not do
 - It does not hide `/sys` (PCI attributes and `/sys/class/tenstorrent/*` stay readable), does not stop a process that does not go through the launcher, and
   does not restrict what a leased chip's own firmware does. The hooks and the lease cover the rest (ADR-012).
 
 ## Consequences
-- R5 is closed for leased runs once Stage B confirms with strace that only leased nodes are ever opened.
+- R5 is closed for leased runs: Stage B confirmed with strace that only leased nodes are opened (the trace covers openat, open and ioctl only).
 - Runs need `python3` on the PATH inside the namespace (same filesystem view), and the target must not need `/dev/tenstorrent/by-id` (not provided; Stage B checks).

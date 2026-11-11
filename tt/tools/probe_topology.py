@@ -5,9 +5,10 @@ Run ONLY through the launcher, in the pinned UMD's Python:
 
     tt/tools/chip run --x8 --timeout 120 -- /home/ttuser/experiments/strata-deps/venv-umd/bin/python tt/tools/probe_topology.py
 
-What it does, on purpose and nothing more: UMD's PCIe enumeration, then `TopologyDiscovery.create_cluster_descriptor` with remote discovery and
-link-training waits switched off. On Blackhole that reads telemetry and ethernet-core status words; it does not start the device, load firmware,
-touch reset state, retrain links or send ARC power messages (see docs/tt/stage-b-plan.md for the source lines). No ttnn, no mesh, no program.
+What it does, on purpose and nothing more: UMD's PCIe enumeration, then `TopologyDiscovery.create_cluster_descriptor` with link-training waits switched off.
+On Blackhole that reads telemetry and, per ethernet core, status words (port disabled, reset state, FW version, link trained, the peer's ASIC id from
+the LOCAL core's L1); a peer that is not one of the visible chips is only named, never created or touched. It does not start the device, load
+firmware, touch reset state, retrain links or send ARC power messages (see docs/tt/stage-b-plan.md for the source lines). No ttnn, no mesh, no program.
 With no chip visible (`chip run --none`) it prints empty lists: that is how the script is tested without a device.
 """
 from __future__ import annotations
@@ -37,7 +38,9 @@ def main() -> int:
                            "function": v.pci_function, "vendor": hex(v.vendor_id), "device_id": hex(v.device_id)}
                   for k, v in infos.items()}
     opts = tt_umd.TopologyDiscoveryOptions()
-    opts.discover_remote_devices = False                                    # Blackhole creates none anyway: belt and braces
+    # The name is misleading: with False UMD skips the whole ethernet scan (topology_discovery.cpp:324-344) and finds no links at all (B1-B4 of
+    # 2026-11-11 ran that way and returned `ethernet: {}`). On Blackhole True only reads local ethernet cores; no remote device is ever created.
+    opts.discover_remote_devices = True
     opts.wait_on_ethernet_link_training = False                             # only polls; keep the probe free of waits
     desc = tt_umd.TopologyDiscovery.create_cluster_descriptor(opts)
     mmio = desc.get_chips_with_mmio()                                       # {chip id: pci device number}
