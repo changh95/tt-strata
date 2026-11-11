@@ -120,20 +120,32 @@ def to_fp32(t):
     return t.to(__import__("torch").float32) if t.is_floating_point() else t
 
 
-def bf4_expert_rounding():
+def bf4_expert_rounding(kind: str = "bf4"):
     """A `prepare_layer(index, layer)` hook for `ref_a.run`: the routed experts of the layer are rounded to the BF4 values the device holds ("Ref B4").
 
     Same emulation as the demo's `bf4` oracle column (`tools/qwen38_reference_corpus.bfp4_round`: blocks of 16 output rows share the largest exponent, 3 mantissa bits,
     round to nearest even); the rounding is applied the first time a token needs an expert, and only the rounded copy is kept. The shared expert, the dense weights, the
-    router and the activations stay float32, so the difference to Ref A is the routed-expert rounding alone: a lower bound of the device's error, not the device's error."""
+    router and the activations stay float32, so the difference to Ref A is the routed-expert rounding alone: a lower bound of the device's error, not the device's error.
+
+    kind "bf4": the demo's rounding (the packer's own exponent). kind "bf4best": the same grid, the exponent of every block chosen for the smallest squared error (`tt/quant/bf4_grid.py`)."""
     import importlib
     mods: dict = {}
+    if kind not in ("bf4", "bf4best"):
+        raise ValueError(f"unknown expert rounding {kind!r}")
 
     def prepare(layer_index: int, layer) -> None:
         if not mods:                                                                   # imported on first use: after `load` installed the patched sources
             mods["corpus"] = importlib.import_module(f"{PKG}.tools.qwen38_reference_corpus")
             mods["moe"] = importlib.import_module(f"{PKG}.tt.moe")
         corpus, moe = mods["corpus"], mods["moe"]
+        if "round" not in mods:
+            if kind == "bf4":
+                mods["round"] = corpus.bfp4_round
+            else:
+                sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "quant"))
+                import bf4_grid
+                mods["round"] = bf4_grid.round_best_exponent
+        rounder = mods["round"]
         weights = layer.mlp.weights
         original, rounded = weights.expert, {}
 
@@ -141,7 +153,7 @@ def bf4_expert_rounding():
             got = rounded.get(expert_index)
             if got is None:
                 exact = original(expert_index)
-                got = moe.Qwen38ExpertWeights(corpus.bfp4_round(exact.gate_up).float(), corpus.bfp4_round(exact.down).float(), exact.intermediate_size)
+                got = moe.Qwen38ExpertWeights(rounder(exact.gate_up).float(), rounder(exact.down).float(), exact.intermediate_size)
                 rounded[expert_index] = got
                 weights._expert_cache.pop(expert_index, None)
             return got

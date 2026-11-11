@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Ref A: a float32 forward of the original Qwen3.8-Flash-Next checkpoint on the host CPU, teacher-forced, streamed layer by layer (ADR-013).
 
-    python tt/ref/ref_a.py --checkpoint DIR --items ITEMS --out ref-a.tsv --work WORKDIR [--routing ref-a.routing.pt] [--limit N] [--max-tokens M] [--experts bf16|bf4]
+    python tt/ref/ref_a.py --checkpoint DIR --items ITEMS --out ref-a.tsv --work WORKDIR [--routing ref-a.routing.pt] [--limit N] [--max-tokens M] [--experts bf16|bf4|bf4best]
 
 ITEMS is the quality set of Strata (`data/quant_quality/v1/set.ids.json`: segments with `ids`), a JSONL file with `item_id`/`token_ids` (the demo's
 Q38-REF-v1 corpus) or a JSONL file with `name`/`ids`. Every item is one token sequence; position q is scored on the token at q + 1.
@@ -177,7 +177,7 @@ def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out
     meta = {"tool": "tt/ref/ref_a.py", "checkpoint": str(Path(checkpoint).resolve()), "items_sha256": key, "positions": counts,
             "torch": torch.__version__, "threads": torch.get_num_threads(), "wall_s": round(time.monotonic() - t_start, 1),
             "patches_sha256": hashlib.sha256(json.dumps(ref_oracle.PATCHES).encode()).hexdigest(), "dtype": "float32",
-            "routed_experts": "bf16 weights in float32 math" if experts == "bf16" else "BF4-rounded (demo bfp4_round), float32 math (Ref B4)"}
+            "routed_experts": {"bf16": "bf16 weights in float32 math", "bf4": "BF4-rounded (demo bfp4_round), float32 math (Ref B4)", "bf4best": "BF4 grid, best exponent per block (tt/quant/bf4_grid.py), float32 math"}[experts]}
     Path(out_tsv + ".meta.json").write_text(json.dumps(meta, indent=1))
     return meta
 
@@ -192,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--limit", type=int)
     p.add_argument("--max-tokens", type=int)
     p.add_argument("--save-every", type=int, default=4)
-    p.add_argument("--experts", choices=("bf16", "bf4"), default="bf16", help="bf4: Ref B4, the routed experts rounded to the device's BF4 values (a CPU estimate of the quantization error)")
+    p.add_argument("--experts", choices=("bf16", "bf4", "bf4best"), default="bf16", help="bf4: Ref B4, the routed experts rounded to the device's BF4 values (a CPU estimate of the quantization error); bf4best: the same grid with the best exponent per block")
     p.add_argument("--dry-run", action="store_true", help="load and list the items, check the patches, run nothing")
     ns = p.parse_args(argv)
     items = load_items(ns.items, ns.limit, ns.max_tokens)
@@ -203,9 +203,9 @@ def main(argv: list[str] | None = None) -> int:
         print("patches:", "ok" if not problems else problems, file=sys.stderr)
         return 1 if problems else 0
     prepare = None
-    if ns.experts == "bf4":
+    if ns.experts != "bf16":
         import ref_oracle
-        prepare = ref_oracle.bf4_expert_rounding()
+        prepare = ref_oracle.bf4_expert_rounding(ns.experts)
     meta = run(ns.checkpoint, items, ns.out, ns.work, ns.routing, ns.save_every, prepare_layer=prepare, experts=ns.experts)
     print(json.dumps(meta, indent=1))
     return 0

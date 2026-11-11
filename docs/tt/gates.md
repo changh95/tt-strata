@@ -44,6 +44,9 @@ Ref A for the quality set took 5 min 15 s, for the 13 records 7 min 36 s (16 cor
 | agent | 87.09% | 0.2126 | 4.442 / 4.514 |
 | **all** | **90.31%** | **0.0923** (p99 1.31) | 3.999 / 4.030 |
 
+Best exponent per block (`--experts bf4best`, the shared exponent chosen for the smallest weight error; 8 min 17 s): **all 90.19% / 0.0932** (p99 1.53), PPL 3.924; code 95.8 / 0.042, docs 82.6 / 0.125, english 90.5 / 0.044, multilingual 94.9 / 0.032, agent 87.2 / 0.222.
+No gain: the weight error is not what the output feels. Verified on the CPU that the block structure of the emulation is the device's (`tt/quant/check_layout.py`: all 204,800 W0/W1 and 102,400 W2 runs of 16 values per expert are 16 consecutive outputs at one input index, both rings) and, by reading `bfp_simd.hpp`, that grid values pack without loss. ADR-016 decides the remedy.
+
 Gate: top-1 >= 0.92 and mean KL <= 0.06. Both miss, by 1.7 points of top-1 and by 1.5x in KL. The perplexity on the true next token does not get worse, so the loss is in the argmax of near-ties and in the tail of the distribution, mostly in `docs` and `agent`.
 This is a lower bound for the device (the device also runs bfloat16 activations and fused kernels). The gate stays as it is. Remedies that keep the device format (the packer is lossless for values already on its grid, so any better quantizer can feed it): an error-minimizing choice of the shared exponent
 per block, then GPTQ with calibration (ADR-003); per-class formats and a gate change by ADR are the other two options and need the owner. See ADR-016.
