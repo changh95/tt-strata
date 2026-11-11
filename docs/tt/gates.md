@@ -16,7 +16,7 @@ A line is only marked **done** when the number is in `docs/progress.md` with an 
 | G1 | The demo's CPU components equal the official `qwen4_exp` of Transformers 5.16.1 on the real weights | all pass | the demo's no-device tests with `QWEN38_CHECKPOINT` and `QWEN38_TRANSFORMERS_SRC` | **done**: 67 passed, 0 skipped; whole suite 1,489 passed |
 | G2 | Ref A is the demo's oracle with only its dtype guards changed | layer-wise PCC of FP32 vs the demo's BF16 run near 1; the same-code FP32 runs equal | `tt/ref/check_ref_a.py layers` + `compare` (layers 0-3, 96 tokens) | **done**: FP32 stock vs driver loop relative error 0.00000; BF16 vs FP32 PCC 0.99994-0.99997 (relative error 0.9-1.1%) |
 | G3 | Ref A agrees with the demo's CPU greedy records (a different run of the same model) | `json` record 96/96; every record at least 94% | `check_ref_a.py record-agree --record all` | **done**: 1,110 / 1,128 (98.4%); `json` 96/96; all 18 misses are near-ties (gap at most 0.32 nat) |
-| G4 | Estimate of the BF4 error on the quality set (Ref B4 vs Ref A) | same as G6, as an early warning | `tools/quant_quality.py compare ref-a-quality.tsv ref-b4-quality.tsv` | running |
+| G4 | Estimate of the BF4 error on the quality set (Ref B4 vs Ref A) | same as G6, as an early warning | `tools/quant_quality.py compare ref-a-quality.tsv ref-b4-quality.tsv` | **measured: FAILS the G6 thresholds** (top-1 90.31%, mean KL 0.0923; see below) |
 | G5 | The demo's startup replay on the line | `json` record 96/96 (`--acceptance --require-json-96`), speculative decoding off | bringup D6, and at every engine start | not run (needs the chips) |
 | G6 | Short-context quality on the device | top-1 >= 0.92 and mean KL <= 0.06 vs Ref A on `data/quant_quality/v1` | `strata-tt-engine --score .../set.ids.json --score-out run.tsv`, then `quant_quality.py compare ref-a-quality.tsv run.tsv` | not run |
 | G7 | GSM8K first 50 | engine >= Ref A - 2 | not built yet (data source: the `openai/gsm8k` test split, about 2 MB, or the demo corpus's 2 GSM8K items for a smoke test) | not built |
@@ -31,6 +31,22 @@ Ref A for the quality set took 5 min 15 s, for the 13 records 7 min 36 s (16 cor
     ref_a.py --checkpoint CK --items data/quant_quality/v1/set.ids.json --out ref-a-quality.tsv --work WORK --routing ref-a-quality.routing.pt
     check_ref_a.py record-items --record all --out records.jsonl ; ref_a.py ... --items records.jsonl --out ref-a-records.tsv ; check_ref_a.py record-agree --tsv ref-a-records.tsv --record all
     ref_a.py --experts bf4 ... --out ref-b4-quality.tsv
+
+## G4 result (2026-11-11): RTN BF4 of the original weights misses the gate
+`quant_quality.py compare --segments ref-a-quality.tsv ref-b4-quality.tsv` (4,995 positions, routed experts of all 48 layers rounded with the demo's `bfp4_round`, everything else float32):
+
+| segment | top-1 | mean KL | PPL (B4 / A) |
+| --- | ---: | ---: | ---: |
+| code | 95.10% | 0.0497 | 2.012 / 2.046 |
+| docs | 84.88% | 0.1221 | 9.994 / 10.073 |
+| english | 89.99% | 0.0426 | 4.241 / 4.225 |
+| multilingual | 94.49% | 0.0343 | 2.701 / 2.704 |
+| agent | 87.09% | 0.2126 | 4.442 / 4.514 |
+| **all** | **90.31%** | **0.0923** (p99 1.31) | 3.999 / 4.030 |
+
+Gate: top-1 >= 0.92 and mean KL <= 0.06. Both miss, by 1.7 points of top-1 and by 1.5x in KL. The perplexity on the true next token does not get worse, so the loss is in the argmax of near-ties and in the tail of the distribution, mostly in `docs` and `agent`.
+This is a lower bound for the device (the device also runs bfloat16 activations and fused kernels). The gate stays as it is. Remedies that keep the device format (the packer is lossless for values already on its grid, so any better quantizer can feed it): an error-minimizing choice of the shared exponent
+per block, then GPTQ with calibration (ADR-003); per-class formats and a gate change by ADR are the other two options and need the owner. See ADR-016.
 
 ## Reading G4 (Ref B4)
 If Ref B4 already misses the G6 thresholds, the device cannot pass them with this weight format: the rounding of the experts alone costs too much. Then the next steps are the ones listed in the M1 plan:
