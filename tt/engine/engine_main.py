@@ -53,6 +53,7 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--fake-start-s", type=float, default=0.0)
     f.add_argument("--fake-eos-id", type=int, default=248046)
     f.add_argument("--fake-close-error", help="close() reports this error (the engine must then exit non-zero)")
+    f.add_argument("--fake-close-hang-s", type=float, default=0.0, help="close() sleeps this long (a mesh that does not close: the engine's deadline must end the process)")
     f.add_argument("--fake-ascii", action="store_true", help="tokens are letters a-z (byte ids), for tests with a byte tokenizer")
     return p
 
@@ -65,7 +66,8 @@ def make_backend(ns: argparse.Namespace):
             kw["context"] = ns.context
         return FakeBackend(token_ms=ns.fake_token_ms, prefill_ms_per_token=ns.fake_prefill_ms, eos_after=ns.fake_eos_after,
                            fail_at=ns.fake_fail_at, hang_after_chunks=ns.fake_hang_after_chunks, hang_s=ns.fake_hang_s,
-                           noise=ns.fake_noise, start_s=ns.fake_start_s, eos=ns.fake_eos_id, ascii_tokens=ns.fake_ascii, close_error=ns.fake_close_error, **kw)
+                           noise=ns.fake_noise, start_s=ns.fake_start_s, eos=ns.fake_eos_id, ascii_tokens=ns.fake_ascii, close_error=ns.fake_close_error,
+                           close_hang_s=ns.fake_close_hang_s, **kw)
     from engine_demo import DemoBackend                     # imports ttnn: only inside a leased process
     return DemoBackend(ns)
 
@@ -137,6 +139,12 @@ def run_serve(ns: argparse.Namespace) -> int:
     if ns.backend == "demo":
         demo_environment(ns)
     backend = make_backend(ns)
+    import engine_lifeline as lifeline
+    deadline = lifeline.Deadline(float(os.environ.get("TT_ENGINE_TERM_GRACE_S", lifeline.DEFAULT_GRACE_S)), log)
+    if not ns.score and os.environ.get("TT_ENGINE_LIFELINE", "1") != "0":
+        # the server's lifeline kills the engine with SIGKILL when the server dies: replace it with SIGTERM (graceful: the mesh is closed) and bound the graceful end with a deadline
+        lifeline.parent_death_signal()
+        lifeline.watch_parent(deadline, log)
     if ns.score:
         rc = 1
         try:
@@ -148,7 +156,7 @@ def run_serve(ns: argparse.Namespace) -> int:
             except Exception:                                 # noqa: BLE001
                 pass
         return rc
-    eng = protocol.Engine(backend, sys.stdin, protocol.LineWriter(out), log)
+    eng = protocol.Engine(backend, sys.stdin, protocol.LineWriter(out), log, deadline=deadline)
     rc = 1
     try:
         rc = eng.serve()

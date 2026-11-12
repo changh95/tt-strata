@@ -243,8 +243,9 @@ class _Hooks:
 
 
 class Engine:
-    def __init__(self, backend: Backend, stdin: TextIO, writer: LineWriter, log: Callable[[str], None]):
+    def __init__(self, backend: Backend, stdin: TextIO, writer: LineWriter, log: Callable[[str], None], deadline=None):
         self.backend, self.stdin, self.writer, self.log = backend, stdin, writer, log
+        self.deadline = deadline                                  # engine_lifeline.Deadline: SIGKILL if the graceful end after a signal does not finish in time
         self.inbox = Inbox(log)
         self._active: _Active | None = None
         self._active_lock = threading.Lock()
@@ -326,10 +327,14 @@ class Engine:
     # ---- the whole life of the engine
     def serve(self) -> int:
         threading.Thread(target=self.inbox.pump, args=(self.stdin,), name="stdin", daemon=True).start()
-        def on_signal(*_):
+        def on_signal(signum=None, *_):
+            if self.deadline is not None:
+                self.deadline.start(f"signal {signum}")
             self.inbox.request_quit()
 
-        def during_start(*_):                                     # like the demo: end the start-up now so its cleanup runs (the quit flag alone is read only after start returns, minutes later)
+        def during_start(signum=None, *_):                        # like the demo: end the start-up now so its cleanup runs (the quit flag alone is read only after start returns, minutes later)
+            if self.deadline is not None:
+                self.deadline.start(f"signal {signum} during start-up")
             raise _Interrupted()
 
         def set_handlers(handler) -> None:
@@ -379,6 +384,7 @@ class Engine:
             rc = 1
         finally:
             self._closing.set()
+            self.log("shutting down: closing the backend" if (started or rc == 1) else "shutting down")
             if started or rc == 1:
                 try:
                     errors = self.backend.close()
@@ -388,6 +394,8 @@ class Engine:
                 except BaseException:                             # noqa: BLE001
                     traceback.print_exc(file=sys.stderr)
                     rc = rc or 1
+            if self.deadline is not None:
+                self.deadline.cancel()                            # the end was graceful and complete: nothing left to kill
         return rc
 
 

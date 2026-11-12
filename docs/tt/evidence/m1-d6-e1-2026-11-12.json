@@ -1,0 +1,371 @@
+{
+ "d6_demo_acceptance": {
+  "command": "demo_env.py --mode acceptance (the demo server: --acceptance-prompts greedy-prompts.jsonl --require-json-96 --acceptance-only), no MTP",
+  "gate_pass": true,
+  "gate_prompt": "json",
+  "note": "decode tok/s here is the replay's own timing on four x1 chips at short context: a reference only, not a performance result (CLAUDE.md: no numbers from x1 chips)",
+  "records": [
+   {
+    "compared": 96,
+    "decode_tok_s": 39.8,
+    "first_divergence": null,
+    "matched": 96,
+    "prefill_s": 0.3,
+    "prompt_tokens": 85,
+    "record": "json"
+   },
+   {
+    "compared": 96,
+    "decode_tok_s": 39.17,
+    "first_divergence": 26,
+    "matched": 26,
+    "prefill_s": 0.417,
+    "prompt_tokens": 177,
+    "record": "chat"
+   },
+   {
+    "compared": 96,
+    "decode_tok_s": 39.94,
+    "first_divergence": null,
+    "matched": 96,
+    "prefill_s": 0.225,
+    "prompt_tokens": 46,
+    "record": "code"
+   },
+   {
+    "compared": 68,
+    "decode_tok_s": 39.64,
+    "first_divergence": 15,
+    "matched": 15,
+    "prefill_s": 0.226,
+    "prompt_tokens": 46,
+    "record": "fact"
+   },
+   {
+    "compared": 96,
+    "decode_tok_s": 40.08,
+    "first_divergence": 46,
+    "matched": 46,
+    "prefill_s": 0.227,
+    "prompt_tokens": 47,
+    "record": "list"
+   },
+   {
+    "compared": 96,
+    "decode_tok_s": 39.47,
+    "first_divergence": 63,
+    "matched": 63,
+    "prefill_s": 0.342,
+    "prompt_tokens": 99,
+    "record": "math"
+   },
+   {
+    "compared": 78,
+    "decode_tok_s": 40.0,
+    "first_divergence": 39,
+    "matched": 39,
+    "prefill_s": 0.232,
+    "prompt_tokens": 43,
+    "record": "multilingual"
+   },
+   {
+    "compared": 96,
+    "decode_tok_s": 39.35,
+    "first_divergence": 13,
+    "matched": 13,
+    "prefill_s": 0.228,
+    "prompt_tokens": 58,
+    "record": "prose"
+   },
+   {
+    "compared": 96,
+    "decode_tok_s": 39.07,
+    "first_divergence": 24,
+    "matched": 24,
+    "prefill_s": 0.705,
+    "prompt_tokens": 434,
+    "record": "refactor"
+   },
+   {
+    "compared": 29,
+    "decode_tok_s": 39.87,
+    "first_divergence": 19,
+    "matched": 19,
+    "prefill_s": 0.22,
+    "prompt_tokens": 37,
+    "record": "sky"
+   },
+   {
+    "compared": 96,
+    "decode_tok_s": 39.96,
+    "first_divergence": 6,
+    "matched": 6,
+    "prefill_s": 0.23,
+    "prompt_tokens": 44,
+    "record": "story"
+   },
+   {
+    "compared": 89,
+    "decode_tok_s": 39.69,
+    "first_divergence": 34,
+    "matched": 34,
+    "prefill_s": 0.479,
+    "prompt_tokens": 221,
+    "record": "summary"
+   }
+  ],
+  "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0",
+  "wall_s": 527.2
+ },
+ "d6_vs_refs": [
+  {
+   "b4_first_miss": null,
+   "device_first_divergence": null,
+   "record": "json",
+   "ref_a_logp_gap_cpu_minus_device": null,
+   "ref_a_rank_of_device_token": null
+  },
+  {
+   "b4_first_miss": 1,
+   "device_first_divergence": 26,
+   "record": "chat",
+   "ref_a_logp_gap_cpu_minus_device": 0.325,
+   "ref_a_rank_of_device_token": 3
+  },
+  {
+   "b4_first_miss": null,
+   "device_first_divergence": null,
+   "record": "code",
+   "ref_a_logp_gap_cpu_minus_device": null,
+   "ref_a_rank_of_device_token": null
+  },
+  {
+   "b4_first_miss": 15,
+   "device_first_divergence": 15,
+   "record": "fact",
+   "ref_a_logp_gap_cpu_minus_device": 0.51,
+   "ref_a_rank_of_device_token": 2
+  },
+  {
+   "b4_first_miss": 56,
+   "device_first_divergence": 46,
+   "record": "list",
+   "ref_a_logp_gap_cpu_minus_device": 0.615,
+   "ref_a_rank_of_device_token": 3
+  },
+  {
+   "b4_first_miss": null,
+   "device_first_divergence": 63,
+   "record": "math",
+   "ref_a_logp_gap_cpu_minus_device": 0.233,
+   "ref_a_rank_of_device_token": 2
+  },
+  {
+   "b4_first_miss": 40,
+   "device_first_divergence": 39,
+   "record": "multilingual",
+   "ref_a_logp_gap_cpu_minus_device": 0.453,
+   "ref_a_rank_of_device_token": 2
+  },
+  {
+   "b4_first_miss": 13,
+   "device_first_divergence": 13,
+   "record": "prose",
+   "ref_a_logp_gap_cpu_minus_device": 0.077,
+   "ref_a_rank_of_device_token": 3
+  },
+  {
+   "b4_first_miss": 24,
+   "device_first_divergence": 24,
+   "record": "refactor",
+   "ref_a_logp_gap_cpu_minus_device": 0.347,
+   "ref_a_rank_of_device_token": 2
+  },
+  {
+   "b4_first_miss": 19,
+   "device_first_divergence": 19,
+   "record": "sky",
+   "ref_a_logp_gap_cpu_minus_device": 0.328,
+   "ref_a_rank_of_device_token": 2
+  },
+  {
+   "b4_first_miss": 19,
+   "device_first_divergence": 6,
+   "record": "story",
+   "ref_a_logp_gap_cpu_minus_device": 0.285,
+   "ref_a_rank_of_device_token": 2
+  },
+  {
+   "b4_first_miss": 61,
+   "device_first_divergence": 34,
+   "record": "summary",
+   "ref_a_logp_gap_cpu_minus_device": -0.158,
+   "ref_a_rank_of_device_token": 1
+  }
+ ],
+ "e1_engine_smoke": {
+  "config": "/home/ttuser/experiments/strata-data/run-cwd/engine-cfg.json",
+  "ok": false,
+  "phases": {
+   "errors": {
+    "checks": [
+     {
+      "err": "ERR token id 999999999 is outside the vocabulary (0..248319)",
+      "ok": true
+     },
+     {
+      "err": "ERR prompt (10 tokens) + max_new (40000) exceeds the context (32704)",
+      "ok": true
+     },
+     {
+      "ok": true,
+      "usable_after": 8
+     }
+    ],
+    "ok": true
+   },
+   "greedy": {
+    "checks": [
+     {
+      "done": [
+       "DONE",
+       "96",
+       "85",
+       "317.9",
+       "2363.5",
+       "length",
+       "0",
+       "0",
+       "0"
+      ],
+      "equal": true,
+      "first_token_s": 0.3180379379991791,
+      "ok": true,
+      "pp": 2,
+      "tokens": 96
+     }
+    ],
+    "ok": true
+   },
+   "quit": {
+    "checks": [
+     {
+      "chips_free": false,
+      "exit_code": 0,
+      "ok": true
+     },
+     {
+      "chips_free": true,
+      "ok": false
+     }
+    ],
+    "ok": false
+   },
+   "records": {
+    "checks": [
+     {
+      "done": [
+       "DONE",
+       "96",
+       "46",
+       "278.3",
+       "2360.4",
+       "length",
+       "0",
+       "0",
+       "0"
+      ],
+      "equal": true,
+      "ok": true,
+      "record": "acceptance-code",
+      "tokens": 96
+     }
+    ],
+    "ok": true
+   },
+   "repeat": {
+    "checks": [
+     {
+      "first_token_s": 0.047028880999278044,
+      "identical": true,
+      "ok": true,
+      "resume": 84,
+      "reused": "84"
+     }
+    ],
+    "ok": true
+   },
+   "sampled": {
+    "checks": [
+     {
+      "done": [
+       "DONE",
+       "48",
+       "177",
+       "484.7",
+       "1207.9",
+       "length",
+       "0",
+       "0",
+       "0"
+      ],
+      "n": 48,
+      "ok": true,
+      "same_seed_identical": true
+     },
+     {
+      "ok": true,
+      "other_seed_differs": true
+     }
+    ],
+    "ok": true
+   },
+   "start": {
+    "checks": [
+     {
+      "info": [
+       "INFO engine=0.1.59",
+       "INFO backend=demo ctx=32704 mesh=1x4 startup_s=108 line=tray2-41-45-46-47 replay=pass replay_records=2/12_records_identical"
+      ],
+      "ok": true,
+      "ready": "READY 32704 stop",
+      "ready_s": 108.3
+     }
+    ],
+    "ok": true
+   },
+   "stop": {
+    "checks": [
+     {
+      "finish": "cancel",
+      "ok": true,
+      "stop_to_done_s": 0.04934959499951219,
+      "tokens": 6
+     },
+     {
+      "lines_after_done": [],
+      "ok": true
+     },
+     {
+      "done": [
+       "DONE",
+       "16",
+       "85",
+       "47.2",
+       "371.8",
+       "length",
+       "0",
+       "0",
+       "84"
+      ],
+      "next_request_tokens": 16,
+      "ok": true
+     }
+    ],
+    "ok": true
+   }
+  }
+ },
+ "line": "tray2-41-45-46-47",
+ "written": "2026-11-12"
+}
