@@ -51,6 +51,30 @@ def test_command_is_env_then_the_demos_python_and_refuses_unknown_lines(tmp_path
         D.command("tray2-41-42-46-45", "validate", CK, tmp_path)                       # a ring
 
 
+def test_pytest_mode_runs_the_demos_device_tests_with_the_mesh_and_checkpoint_variables(tmp_path):
+    argv, e, run_dir = D.pytest_command("tray2-41-45-46-47", ["test_gr_device.py", "test_gdn_tp.py::test_x[0-1]"], CK, tmp_path / "cr", extra=["-k", "rows"])
+    assert argv[0] == "env" and argv[argv.index("-m") + 1] == "pytest" and argv[argv.index("-m") - 1].endswith("python_env/bin/python")
+    assert "QWEN38_FUSED_DEVICE_TEST=1" in argv and "QWEN38_CHECKPOINT=/ck" in argv
+    assert not any(x.startswith("TT_VISIBLE_DEVICES=") for x in argv)                                # only `chip run` sets it
+    files = [x for x in argv if "/qwen38_flash_next/tests/" in x]
+    assert files == [f"{D.TT_METAL}/{D.DEMO_TESTS}/test_gr_device.py", f"{D.TT_METAL}/{D.DEMO_TESTS}/test_gdn_tp.py::test_x[0-1]"]
+    assert "-x" in argv and "no:cacheprovider" in argv and argv[-2:] == ["-k", "rows"]
+    assert str(run_dir).startswith(str(tmp_path / "cr" / "runs"))
+    for bad in ([], ["../x.py"], ["test_x.py; rm"], ["conftest.py"]):
+        with pytest.raises(ValueError):
+            D.pytest_command("tray2-41-45-46-47", bad, CK, tmp_path)
+    with pytest.raises(ValueError):
+        D.pytest_command("tray2-41-42-46-45", ["test_gr_device.py"], CK, tmp_path)                  # a ring
+
+
+def test_pytest_mode_on_the_command_line_prints_one_command_and_refuses_quant_store(tmp_path, capsys):
+    assert D.main(["--line", "tray2-41-45-46-47", "--mode", "pytest", "--tests", "test_gr_device.py", "--cache-root", str(tmp_path), "--mkdirs"]) == 0
+    out = capsys.readouterr().out
+    assert out.count("\n") == 1 and "test_gr_device.py" in out and (tmp_path / "jit-cache").is_dir()
+    with pytest.raises(SystemExit):
+        D.main(["--line", "tray2-41-45-46-47", "--mode", "pytest", "--tests", "test_gr_device.py", "--quant-store", "/q/x"])
+
+
 def test_a_quant_store_gets_its_own_bf4_cache_root_the_wrapper_entry_and_the_env_variable(tmp_path):
     store = Path("/q/gptq-bf4-v1-071b0d29")
     plain = D.server_args("tray2-41-45-46-47", CK, CR, tmp_path, "prepare")

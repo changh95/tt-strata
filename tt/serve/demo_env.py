@@ -6,6 +6,7 @@ does for the environment (`run_qwen38_chat_server.sh:169-178`) and nothing else;
 from `tt/tools/chip`. Print a ready command with:
 
     python3 tt/serve/demo_env.py --line tray2-41-45-46-47 --mode validate|prepare|acceptance [--stage-limit N] [--checkpoint DIR] [--cache-root DIR] [--quant-store DIR]
+    python3 tt/serve/demo_env.py --line tray2-41-45-46-47 --mode pytest --tests test_gr_device.py [test_x.py::test_y ...] [--pytest-args "-k rows"]   # the demo's device tests (D3, D4)
 
 With `--quant-store DIR` (ADR-016) the demo's server runs through `tt/engine/engine_quant_server.py`, which installs the quantized expert store, and the BF4 expert cache goes to its own root named by the
 store's id (`caches/bf4-experts-<id>`, id = the store directory's name): the demo's cache key does not contain the weights, so two quantizers must never share a cache.
@@ -13,6 +14,7 @@ store's id (`caches/bf4-experts-<id>`, id = the store directory's name): the dem
 from __future__ import annotations
 
 import argparse
+import re
 import shlex
 import sys
 import time
@@ -93,10 +95,30 @@ def command(line: str, mode: str, checkpoint: Path, cache_root: Path, stage_limi
     return argv, e, run_dir
 
 
+def pytest_command(line: str, tests: list[str], checkpoint: Path, cache_root: Path, run_dir: Path | None = None,
+                   extra: list[str] | None = None) -> tuple[list[str], dict[str, str], Path]:
+    """The demo's own device tests (bring-up D3, D4): `env K=V ... python -m pytest <demo tests dir>/<file>[::test] ...`. The tests need the mesh and the checkpoint variables."""
+    lines = {P.line_name(o) for o in P.candidate_lines()}
+    if line not in lines:
+        raise ValueError(f"unknown line {line!r}")
+    bad = [t for t in tests if not re.fullmatch(r"test_[a-z0-9_]+\.py(::[A-Za-z0-9_\[\]\-.,]+)?", t)]
+    if not tests or bad:
+        raise ValueError(f"tests must be demo test files like test_gr_device.py or test_gr_device.py::test_name, got {bad or tests}")
+    run_dir = run_dir or cache_root / "runs" / f"demo-pytest-{line}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    e = env(cache_root, run_dir)
+    e["QWEN38_FUSED_DEVICE_TEST"] = "1"                         # the tests skip without it ("requires held four-die mesh")
+    e["QWEN38_CHECKPOINT"] = str(checkpoint)
+    argv = ["env", *[f"{k}={v}" for k, v in e.items()], str(TT_METAL / "python_env" / "bin" / "python"), "-m", "pytest",
+            *[str(TT_METAL / DEMO_TESTS / t) for t in tests], "-q", "-x", "-p", "no:cacheprovider", "--durations=15", *(extra or [])]
+    return argv, e, run_dir
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--line", required=True)
-    p.add_argument("--mode", choices=("validate", "prepare", "acceptance"), required=True)
+    p.add_argument("--mode", choices=("validate", "prepare", "acceptance", "pytest"), required=True)
+    p.add_argument("--tests", nargs="+", help="mode pytest: demo test files (test_gr_device.py) or test ids (test_gr_device.py::test_name)")
+    p.add_argument("--pytest-args", default="", help="mode pytest: more pytest arguments, one quoted string")
     p.add_argument("--checkpoint", default=str(DATA / "checkpoint" / "f5d08274bafd"))
     p.add_argument("--cache-root", default=str(DATA / "tt-cache"))
     p.add_argument("--stage-limit", type=int)
@@ -105,6 +127,15 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--mkdirs", action="store_true", help="create the cache and run directories")
     ns = p.parse_args(argv)
     store = Path(ns.quant_store) if ns.quant_store else None
+    if ns.mode == "pytest":
+        if store is not None or ns.stage_limit is not None:
+            p.error("--quant-store and --stage-limit do not apply to --mode pytest")
+        cmd, _env, run_dir = pytest_command(ns.line, ns.tests or [], Path(ns.checkpoint), Path(ns.cache_root), extra=shlex.split(ns.pytest_args))
+        if ns.mkdirs:
+            for d in (run_dir / "tmp", run_dir / "metal-logs", Path(ns.cache_root) / "jit-cache"):
+                d.mkdir(parents=True, exist_ok=True)
+        print(" ".join(shlex.quote(c) for c in cmd))
+        return 0
     cmd, _env, run_dir = command(ns.line, ns.mode, Path(ns.checkpoint), Path(ns.cache_root), ns.stage_limit, ns.allocated_context, quant_store=store)
     if ns.mkdirs:
         make_dirs(Path(ns.cache_root), run_dir, ns.line, ns.allocated_context, store)
