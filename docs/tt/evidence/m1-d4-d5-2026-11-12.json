@@ -1,0 +1,210 @@
+{
+ "bf4_cache": {
+  "backbone_layers": 48,
+  "key_dir": "8e711cb21749eaf557bd7d482e9bab6698f95c51b29dc5082717632a28d1cfb5",
+  "mtp_layers": 1,
+  "size": "65G",
+  "weights": "the checkpoint's own (plain rounding by the demo's cache builder); ADR-016 shelved"
+ },
+ "d4": {
+  "test_gdn_tp.py (layers 0, 46)": {
+   "pcc_lines": [
+    "layer 0 position 0: PCC 0.999985",
+    "layer 0 position 1: PCC 0.999973",
+    "layer 0 position 2: PCC 0.999980",
+    "layer 0 position 3: PCC 0.999982",
+    "layer 46 position 0: PCC 0.999988",
+    "layer 46 position 1: PCC 0.999980",
+    "layer 46 position 2: PCC 0.999987",
+    "layer 46 position 3: PCC 0.999979"
+   ],
+   "pytest": "2 passed, 1 warning in 12.42s",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  "test_layer_tp.py (layers 0 gdn, 3 qsa; routed experts from the BF4 cache)": {
+   "pcc_lines": [
+    "layer 0 position 0: PCC 0.998777, injection PCC 0.996368",
+    "layer 0 position 1: PCC 0.994014, injection PCC 0.984886",
+    "layer 0 position 2: PCC 0.989675, injection PCC 0.974952",
+    "layer 3 position 0: PCC 0.999442, injection PCC 0.999431",
+    "layer 3 position 1: PCC 0.999638, injection PCC 0.999631",
+    "layer 3 position 2: PCC 0.999461, injection PCC 0.999447"
+   ],
+   "pytest": "2 passed, 1 warning in 29.44s",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  "test_moe_tp.py (layer 0 BF4 experts, slab 512 and 2048)": {
+   "pcc_lines": [
+    "PCC 0.987106, experts [35, 481, 176, 93, 415, 134, 268, 349, 140, 149]",
+    "PCC 0.986030, experts [481, 322, 417, 93, 134, 328, 80, 470, 140, 0]",
+    "PCC 0.989072, experts [37, 313, 238, 487, 270, 38, 155, 402, 426, 374]",
+    "PCC 0.986399",
+    "PCC 0.986678"
+   ],
+   "pytest": "5 passed, 1 warning in 54.88s",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  "test_qsa_tp.py (layers 3, 47)": {
+   "pcc_lines": [],
+   "pytest": "2 passed, 1 warning in 40.59s",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  }
+ },
+ "d5": [
+  {
+   "inventory": [
+    "after-bf4-cache-inventory-missing-49"
+   ],
+   "layers_staged": [
+    "backbone-00"
+   ],
+   "run": "m1-d5-prepare-1",
+   "seconds_per_layer": [
+    13.0
+   ],
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  {
+   "inventory": [
+    "after-bf4-cache-inventory-missing-48"
+   ],
+   "layers_staged": [
+    "backbone-01",
+    "backbone-02",
+    "backbone-03"
+   ],
+   "run": "m1-d5-prepare-2",
+   "seconds_per_layer": [
+    12.9,
+    13.1,
+    12.9
+   ],
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  {
+   "inventory": [
+    "after-bf4-cache-inventory-missing-45"
+   ],
+   "layers_staged": [
+    "backbone-04",
+    "backbone-05",
+    "backbone-06",
+    "backbone-07",
+    "backbone-08",
+    "backbone-09",
+    "backbone-10",
+    "backbone-11",
+    "backbone-12",
+    "backbone-13",
+    "backbone-14",
+    "backbone-15",
+    "backbone-16",
+    "backbone-17",
+    "backbone-18",
+    "backbone-19"
+   ],
+   "run": "m1-d5-prepare-3",
+   "seconds_per_layer": [
+    13.1,
+    12.9,
+    12.9,
+    12.9,
+    13.0,
+    13.0,
+    13.1,
+    13.0,
+    13.4,
+    13.7,
+    13.2,
+    13.4,
+    13.4,
+    14.0,
+    13.6,
+    13.6
+   ],
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  {
+   "inventory": [
+    "after-bf4-cache-inventory-missing-29"
+   ],
+   "layers_staged": [
+    "backbone-20",
+    "backbone-21",
+    "backbone-22",
+    "backbone-23",
+    "backbone-24",
+    "backbone-25",
+    "backbone-26",
+    "backbone-27",
+    "backbone-28",
+    "backbone-29",
+    "backbone-30",
+    "backbone-31",
+    "backbone-32",
+    "backbone-33",
+    "backbone-34",
+    "backbone-35"
+   ],
+   "run": "m1-d5-prepare-4",
+   "seconds_per_layer": [
+    13.1,
+    13.0,
+    13.1,
+    13.9,
+    12.9,
+    12.9,
+    13.3,
+    13.1,
+    13.1,
+    13.5,
+    13.5,
+    13.0,
+    12.9,
+    13.0,
+    12.8,
+    13.1
+   ],
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  {
+   "inventory": [
+    "after-bf4-cache-inventory-missing-13"
+   ],
+   "layers_staged": [
+    "backbone-36",
+    "backbone-37",
+    "backbone-38",
+    "backbone-39",
+    "backbone-40",
+    "backbone-41",
+    "backbone-42",
+    "backbone-43",
+    "backbone-44",
+    "backbone-45",
+    "backbone-46",
+    "backbone-47",
+    "mtp-00"
+   ],
+   "run": "m1-d5-prepare-5",
+   "seconds_per_layer": [
+    13.0,
+    12.9,
+    13.1,
+    12.8,
+    13.1,
+    12.8,
+    13.5,
+    13.1,
+    13.2,
+    13.3,
+    13.1,
+    13.5,
+    13.6
+   ],
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  }
+ ],
+ "line": "tray2-41-45-46-47",
+ "written": "2026-11-12"
+}

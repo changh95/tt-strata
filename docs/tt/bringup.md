@@ -36,5 +36,9 @@ Kill our own job (never another agent's), mark the 4 chips suspect, stop every j
 
 - D3 (`tt/tools/run_demo_tests.sh LABEL TIMEOUT FILE...`, evidence `docs/tt/evidence/m1-d3-2026-11-12.json`): 44 tests pass on the line (gr 3, router tail 3, gdn step 2, qsa block 15, gdn public 19, sampling tails 2) and the demo's source-rounding test passes (3). **`test_gdn_rows_device` fails on this tag, in both parametrizations:** the fused kernel's softplus is the demo's frozen copy of an older stock softplus (about 1e-4 relative from exact), the chain's stock op is now accurate, and the test wants them bit-identical. The device reproduces the frozen numerics exactly, so this is not the firmware, KMD or descriptor; the test is left as it is and reported (progress.md 2026-11-12).
 
-## Not known until D4 and later
-Whether the demo's layer tests pass on this firmware/KMD (R1); the BF4 build time and host RAM peak (not documented upstream); the JIT cache size; the startup replay time.
+- D4 (evidence `docs/tt/evidence/m1-d4-d5-2026-11-12.json`): all pass, PCC far above the floors: GDN layers 0 and 46 0.99997+, QSA layers 3 and 47 0.9999, layer 3 with MoE 0.9994+, layer 0 with MoE 0.9988, 0.9940, 0.9897 (floor 0.98; injection 0.975 at worst, floor 0.95), MoE 0.986-0.989 (floor 0.98). `run_demo_tests.sh` sets `QWEN38_CACHE_ROOT`, so `test_layer_tp` and `test_moe_tp` find the BF4 cache that D5 built.
+- D5: the whole BF4 expert cache is built with the demo's own builder: 49 layers (48 backbone and the MTP layer the demo builds anyway), 12.9-13.1 s and 1.4 GB per layer, 65 GiB, 11 minutes of builder time; five `prepare` runs (1, 3, 16, 16, 13 layers) through `tt/tools/run_demo_mode.sh`; the cache key binds the line.
+- Gotcha found by D6's first attempt: the demo's acceptance options are `--acceptance-prompts FILE --require-json-96 --acceptance-only` (there is no `--acceptance`); `tests/test_demo_env.py` now parses every mode's arguments with the demo's own parser.
+
+## Not known until D6 and later
+The startup replay time and whether the demo's acceptance records pass without MTP (D6); the JIT cache size and the cold-start time of the full model.

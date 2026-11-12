@@ -24,7 +24,7 @@ def test_env_never_selects_chips_and_names_our_profiles_and_descriptor(tmp_path)
 @pytest.mark.parametrize("mode, expect, absent", [
     ("validate", ["--validate-only"], ["--prepare-only", "--acceptance"]),
     ("prepare", ["--prepare-only"], ["--validate-only", "--acceptance"]),
-    ("acceptance", ["--acceptance", "--require-json-96", "--acceptance-only"], ["--prepare-only", "--validate-only"]),
+    ("acceptance", ["--acceptance-prompts", "--require-json-96", "--acceptance-only"], ["--prepare-only", "--validate-only", "--acceptance"]),
 ])
 def test_server_args_per_mode(mode, expect, absent, tmp_path):
     a = D.server_args("tray2-41-45-46-47", CK, CR, tmp_path, mode)
@@ -32,6 +32,32 @@ def test_server_args_per_mode(mode, expect, absent, tmp_path):
     assert a[a.index("--hardware-profile") + 1] == "tray2-41-45-46-47" and a[a.index("--allocated-context") + 1] == "32768"
     assert "--mtp" not in a                                                           # M1: speculative decoding off
     assert a[a.index("--component-cache-root") + 1] == "/cr/caches/c32768-tray2-41-45-46-47/components"
+
+
+@pytest.mark.parametrize("mode", ["validate", "prepare", "acceptance"])
+def test_every_mode_parses_with_the_demos_own_argument_parser(mode, tmp_path):
+    """The first acceptance run died in the demo's parser (`--acceptance` does not exist): our options were never checked against it. Runs where the demo imports (its interpreter, `chip run --none`)."""
+    import importlib.util
+    import json
+    import os
+    import subprocess
+    if importlib.util.find_spec("ttnn") is None and not (D.TT_METAL / "ttnn").is_dir():
+        pytest.skip("the demo is not available (run with the demo's python through chip run --none)")
+    argv = D.server_args("tray2-41-45-46-47", CK, CR, tmp_path, mode, stage_limit=2 if mode == "prepare" else None)
+    code = ("import json, sys\n"
+            "from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_server as s\n"
+            "p = s._parser(); p.allow_abbrev = False       # an abbreviation that works today is an ambiguity tomorrow\n"
+            "a = p.parse_args(json.loads(sys.argv[1]))\n"
+            "print(json.dumps({'profile': a.hardware_profile, 'mtp': a.mtp, 'only': a.acceptance_only, 'require': a.require_json_96, 'prompts': str(a.acceptance_prompts)}))\n")
+    env = dict(os.environ, QWEN38_HARDWARE_PROFILE_TABLE="engine_profiles", PYTHONNOUSERSITE="1", TT_METAL_HOME=str(D.TT_METAL),
+               PYTHONPATH=f"{D.TT_METAL}:{ROOT / 'tt' / 'engine'}")            # the parser lists the profiles of this table as its choices, as in the real runs
+    py = D.TT_METAL / "python_env" / "bin" / "python"
+    r = subprocess.run([str(py) if py.exists() else sys.executable, "-c", code, json.dumps(argv)], capture_output=True, text=True, timeout=300, env=env, cwd=str(tmp_path))
+    assert r.returncode == 0, r.stderr[-800:]
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out["profile"] == "tray2-41-45-46-47" and out["mtp"] is None
+    if mode == "acceptance":
+        assert out["only"] and out["require"] and out["prompts"] == str(D.ACCEPTANCE_RECORDS)
 
 
 def test_stage_limit_only_with_prepare(tmp_path):
@@ -55,6 +81,7 @@ def test_pytest_mode_runs_the_demos_device_tests_with_the_mesh_and_checkpoint_va
     argv, e, run_dir = D.pytest_command("tray2-41-45-46-47", ["test_gr_device.py", "test_gdn_tp.py::test_x[0-1]"], CK, tmp_path / "cr", extra=["-k", "rows"])
     assert argv[0] == "env" and argv[argv.index("-m") + 1] == "pytest" and argv[argv.index("-m") - 1].endswith("python_env/bin/python")
     assert "QWEN38_FUSED_DEVICE_TEST=1" in argv and "QWEN38_CHECKPOINT=/ck" in argv
+    assert f"QWEN38_CACHE_ROOT={tmp_path / 'cr'}" in argv                                           # the demo harness looks for the BF4 cache under <root>/caches/bf4-experts
     assert not any(x.startswith("TT_VISIBLE_DEVICES=") for x in argv)                                # only `chip run` sets it
     files = [x for x in argv if "/qwen38_flash_next/tests/" in x]
     assert files == [f"{D.TT_METAL}/{D.DEMO_TESTS}/test_gr_device.py", f"{D.TT_METAL}/{D.DEMO_TESTS}/test_gdn_tp.py::test_x[0-1]"]

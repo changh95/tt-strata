@@ -30,6 +30,7 @@ DATA = Path("/home/ttuser/experiments/strata-data")
 DESCRIPTOR = REPO / "tt" / "serve" / "line-1x4-2links.textproto"
 SERVER = "models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_server"
 DEMO_TESTS = "models/demos/blackhole/qwen38_flash_next/tests"
+ACCEPTANCE_RECORDS = TT_METAL / "models/demos/blackhole/qwen38_flash_next/tools/acceptance/greedy-prompts.jsonl"      # the CPU study's greedy records (the json record must match 96/96)
 
 
 def env(cache_root: Path, run_dir: Path, threads: int = 4, op_timeout_s: int = 600) -> dict[str, str]:
@@ -65,7 +66,7 @@ def server_args(profile: str, checkpoint: Path, cache_root: Path, run_dir: Path,
     elif mode == "prepare":
         args += ["--prepare-only"] + (["--bf4-stage-limit", str(stage_limit)] if stage_limit is not None else [])
     elif mode == "acceptance":
-        args += ["--acceptance", "--require-json-96", "--acceptance-only"]
+        args += ["--acceptance-prompts", str(ACCEPTANCE_RECORDS), "--require-json-96", "--acceptance-only"]      # the demo's names (_parser, qwen38_chat_server.py:2094-2100); found by the first run, which the demo's parser refused
     else:
         raise ValueError(f"unknown mode {mode!r}")
     return args
@@ -108,6 +109,7 @@ def pytest_command(line: str, tests: list[str], checkpoint: Path, cache_root: Pa
     e = env(cache_root, run_dir)
     e["QWEN38_FUSED_DEVICE_TEST"] = "1"                         # the tests skip without it ("requires held four-die mesh")
     e["QWEN38_CHECKPOINT"] = str(checkpoint)
+    e["QWEN38_CACHE_ROOT"] = str(cache_root)                    # the harness reads the routed experts from <root>/caches/bf4-experts: the engine's cache (layer and MoE tests skip until D5 built the layers)
     argv = ["env", *[f"{k}={v}" for k, v in e.items()], str(TT_METAL / "python_env" / "bin" / "python"), "-m", "pytest",
             *[str(TT_METAL / DEMO_TESTS / t) for t in tests], "-q", "-x", "-p", "no:cacheprovider", "--durations=15", *(extra or [])]
     return argv, e, run_dir
