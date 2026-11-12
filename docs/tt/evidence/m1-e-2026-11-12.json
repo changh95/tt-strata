@@ -1,0 +1,581 @@
+{
+ "e1_smoke_protocol": {
+  "config": "/home/ttuser/experiments/strata-data/run-cwd/engine-cfg.json",
+  "ok": false,
+  "phases": {
+   "errors": {
+    "checks": [
+     {
+      "err": "ERR token id 999999999 is outside the vocabulary (0..248319)",
+      "ok": true
+     },
+     {
+      "err": "ERR prompt (10 tokens) + max_new (40000) exceeds the context (32704)",
+      "ok": true
+     },
+     {
+      "ok": true,
+      "usable_after": 8
+     }
+    ],
+    "ok": true
+   },
+   "greedy": {
+    "checks": [
+     {
+      "done": [
+       "DONE",
+       "96",
+       "85",
+       "317.9",
+       "2363.5",
+       "length",
+       "0",
+       "0",
+       "0"
+      ],
+      "equal": true,
+      "first_token_s": 0.3180379379991791,
+      "ok": true,
+      "pp": 2,
+      "tokens": 96
+     }
+    ],
+    "ok": true
+   },
+   "quit": {
+    "checks": [
+     {
+      "chips_free": false,
+      "exit_code": 0,
+      "ok": true
+     },
+     {
+      "chips_free": true,
+      "ok": false
+     }
+    ],
+    "ok": false
+   },
+   "records": {
+    "checks": [
+     {
+      "done": [
+       "DONE",
+       "96",
+       "46",
+       "278.3",
+       "2360.4",
+       "length",
+       "0",
+       "0",
+       "0"
+      ],
+      "equal": true,
+      "ok": true,
+      "record": "acceptance-code",
+      "tokens": 96
+     }
+    ],
+    "ok": true
+   },
+   "repeat": {
+    "checks": [
+     {
+      "first_token_s": 0.047028880999278044,
+      "identical": true,
+      "ok": true,
+      "resume": 84,
+      "reused": "84"
+     }
+    ],
+    "ok": true
+   },
+   "sampled": {
+    "checks": [
+     {
+      "done": [
+       "DONE",
+       "48",
+       "177",
+       "484.7",
+       "1207.9",
+       "length",
+       "0",
+       "0",
+       "0"
+      ],
+      "n": 48,
+      "ok": true,
+      "same_seed_identical": true
+     },
+     {
+      "ok": true,
+      "other_seed_differs": true
+     }
+    ],
+    "ok": true
+   },
+   "start": {
+    "checks": [
+     {
+      "info": [
+       "INFO engine=0.1.59",
+       "INFO backend=demo ctx=32704 mesh=1x4 startup_s=108 line=tray2-41-45-46-47 replay=pass replay_records=2/12_records_identical"
+      ],
+      "ok": true,
+      "ready": "READY 32704 stop",
+      "ready_s": 108.3
+     }
+    ],
+    "ok": true
+   },
+   "stop": {
+    "checks": [
+     {
+      "finish": "cancel",
+      "ok": true,
+      "stop_to_done_s": 0.04934959499951219,
+      "tokens": 6
+     },
+     {
+      "lines_after_done": [],
+      "ok": true
+     },
+     {
+      "done": [
+       "DONE",
+       "16",
+       "85",
+       "47.2",
+       "371.8",
+       "length",
+       "0",
+       "0",
+       "84"
+      ],
+      "next_request_tokens": 16,
+      "ok": true
+     }
+    ],
+    "ok": true
+   }
+  }
+ },
+ "e2_long_first_run": {
+  "config": "/home/ttuser/experiments/strata-data/run-cwd/engine-cfg.json",
+  "ok": false,
+  "phases": {
+   "long": {
+    "checks": [
+     {
+      "done": [
+       "DONE",
+       "8",
+       "32000",
+       "42439.9",
+       "192.5",
+       "length",
+       "0",
+       "0",
+       "0"
+      ],
+      "first_token_s": 42.44510256400099,
+      "last_pp": "PP 31968 31999 42279 756.1",
+      "max_pp_gap_s": 0.2,
+      "ok": true,
+      "pp_lines": 252,
+      "prompt_tokens": 32000,
+      "wall_s": 42.6
+     },
+     {
+      "finish": "stop",
+      "ok": false,
+      "stop_in_prefill_to_done_s": null,
+      "tokens": 28
+     }
+    ],
+    "ok": false
+   },
+   "quit": {
+    "checks": [
+     {
+      "exit_code": 0,
+      "ok": true
+     },
+     {
+      "chips_free_after_s": null,
+      "ok": false
+     }
+    ],
+    "ok": false
+   },
+   "start": {
+    "checks": [
+     {
+      "info": [
+       "INFO engine=0.1.59",
+       "INFO backend=demo ctx=32704 mesh=1x4 startup_s=101 line=tray2-41-45-46-47 replay=pass replay_records=2/12_records_identical"
+      ],
+      "ok": true,
+      "ready": "READY 32704 stop",
+      "ready_s": 101.5
+     }
+    ],
+    "ok": true
+   }
+  }
+ },
+ "e3_long_32000_tokens": {
+  "config": "/home/ttuser/experiments/strata-data/run-cwd/engine-cfg.json",
+  "ok": false,
+  "phases": {
+   "long": {
+    "checks": [
+     {
+      "done": [
+       "DONE",
+       "8",
+       "32000",
+       "42439.9",
+       "192.5",
+       "length",
+       "0",
+       "0",
+       "0"
+      ],
+      "first_token_s": 42.444964996000635,
+      "last_pp": "PP 31968 31999 42278 756.1",
+      "max_pp_gap_s": 0.2,
+      "ok": true,
+      "pp_lines": 252,
+      "prompt_tokens": 32000,
+      "wall_s": 42.6
+     },
+     {
+      "finish": "cancel",
+      "ok": true,
+      "pp_lines_before_done": 3,
+      "resume": null,
+      "stop_in_prefill_to_done_s": 0.2052806130013778,
+      "tokens": 0
+     },
+     {
+      "done": [
+       "DONE",
+       "8",
+       "64",
+       "285.7",
+       "1313.7",
+       "length",
+       "0",
+       "0",
+       "0"
+      ],
+      "ok": true,
+      "usable_after_stopped_prefill": 8
+     }
+    ],
+    "ok": true
+   },
+   "quit": {
+    "checks": [
+     {
+      "exit_code": 0,
+      "ok": true
+     },
+     {
+      "chips_free_after_s": null,
+      "ok": false
+     }
+    ],
+    "ok": false
+   },
+   "start": {
+    "checks": [
+     {
+      "info": [
+       "INFO engine=0.1.59",
+       "INFO backend=demo ctx=32704 mesh=1x4 startup_s=105 line=tray2-41-45-46-47 replay=pass replay_records=2/12_records_identical"
+      ],
+      "ok": true,
+      "ready": "READY 32704 stop",
+      "ready_s": 105.3
+     }
+    ],
+    "ok": true
+   }
+  }
+ },
+ "e4_sigterm_during_generation": {
+  "config": "/home/ttuser/experiments/strata-data/run-cwd/engine-cfg.json",
+  "ok": true,
+  "phases": {
+   "sigterm": {
+    "checks": [
+     {
+      "done": [
+       "DONE",
+       "6",
+       "85",
+       "319.0",
+       "124.2",
+       "cancel",
+       "0",
+       "0",
+       "0"
+      ],
+      "exit_code": 0,
+      "ok": true,
+      "signal_to_exit_s": 1.47,
+      "tokens_before": 6
+     },
+     {
+      "chips_free_after_s": 0.0,
+      "ok": true
+     }
+    ],
+    "ok": true
+   },
+   "start": {
+    "checks": [
+     {
+      "info": [
+       "INFO engine=0.1.59",
+       "INFO backend=demo ctx=32704 mesh=1x4 startup_s=107 line=tray2-41-45-46-47 replay=pass replay_records=2/12_records_identical"
+      ],
+      "ok": true,
+      "ready": "READY 32704 stop",
+      "ready_s": 106.8
+     }
+    ],
+    "ok": true
+   }
+  }
+ },
+ "e5_real_server_end_to_end": {
+  "config": "/home/ttuser/experiments/strata-data/run-cwd/engine-cfg.json",
+  "ok": true,
+  "phases": {
+   "idle": {
+    "checks": [
+     {
+      "health": {
+       "api_key": false,
+       "image_generation": false,
+       "images": false,
+       "loaded": true,
+       "max_context": 32704,
+       "model": "qwen3.8-flash-next",
+       "service": "strata",
+       "status": "ok"
+      },
+      "loaded_after_s": 106.2,
+      "ok": true
+     },
+     {
+      "engine_pids": [
+       265953
+      ],
+      "ok": true
+     },
+     {
+      "ok": true,
+      "request": {
+       "content": "Paris",
+       "finish": "stop",
+       "status": 200,
+       "usage": {
+        "completion_tokens": 2,
+        "prompt_tokens": 24,
+        "prompt_tokens_details": {
+         "cached_tokens": 0
+        },
+        "total_tokens": 26
+       },
+       "wall_s": 0.24
+      }
+     },
+     {
+      "chips_free_after_s": 0.0,
+      "engine_gone": true,
+      "ok": true,
+      "unloaded_after_s": 26.1
+     },
+     {
+      "ok": true,
+      "reloaded_request": {
+       "content": "Paris",
+       "finish": "stop",
+       "status": 200,
+       "usage": {
+        "completion_tokens": 2,
+        "prompt_tokens": 24,
+        "prompt_tokens_details": {
+         "cached_tokens": 0
+        },
+        "total_tokens": 26
+       },
+       "wall_s": 105.47
+      },
+      "wall_s": 105.5
+     },
+     {
+      "chips_free_after_s": 0.0,
+      "ok": true,
+      "server_exit": 0
+     }
+    ],
+    "ok": true
+   },
+   "kill": {
+    "checks": [
+     {
+      "health": {
+       "api_key": false,
+       "image_generation": false,
+       "images": false,
+       "loaded": true,
+       "max_context": 32704,
+       "model": "qwen3.8-flash-next",
+       "service": "strata",
+       "status": "ok"
+      },
+      "loaded_after_s": 106.2,
+      "ok": true
+     },
+     {
+      "engine_pids": [
+       265660
+      ],
+      "ok": true
+     },
+     {
+      "ok": true,
+      "request": {
+       "content": "Paris",
+       "finish": "stop",
+       "status": 200,
+       "usage": {
+        "completion_tokens": 2,
+        "prompt_tokens": 24,
+        "prompt_tokens_details": {
+         "cached_tokens": 0
+        },
+        "total_tokens": 26
+       },
+       "wall_s": 0.24
+      }
+     },
+     {
+      "engine_gone_after_s": 1.2,
+      "ok": true
+     },
+     {
+      "deadline_fired": false,
+      "graceful_end_logged": true,
+      "ok": true
+     },
+     {
+      "chips_free_after_s": 0.0,
+      "ok": true
+     }
+    ],
+    "ok": true
+   },
+   "serve": {
+    "checks": [
+     {
+      "health": {
+       "api_key": false,
+       "image_generation": false,
+       "images": false,
+       "loaded": true,
+       "max_context": 32704,
+       "model": "qwen3.8-flash-next",
+       "service": "strata",
+       "status": "ok"
+      },
+      "loaded_after_s": 107.2,
+      "ok": true
+     },
+     {
+      "engine_pids": [
+       265128
+      ],
+      "ok": true
+     },
+     {
+      "ok": true,
+      "request": {
+       "content": "Paris",
+       "finish": "stop",
+       "status": 200,
+       "usage": {
+        "completion_tokens": 2,
+        "prompt_tokens": 24,
+        "prompt_tokens_details": {
+         "cached_tokens": 0
+        },
+        "total_tokens": 26
+       },
+       "wall_s": 0.26
+      }
+     },
+     {
+      "identical_to_first": true,
+      "ok": true,
+      "wall_s": 0.1
+     },
+     {
+      "ok": true,
+      "stream": {
+       "chunks": 1,
+       "content": "Paris",
+       "done_marker": true,
+       "first_content_s": 0.049,
+       "wall_s": 0.1
+      }
+     },
+     {
+      "ok": true,
+      "server_default_sampling": {
+       "content": "Paris",
+       "finish": "stop",
+       "status": 200,
+       "usage": {
+        "completion_tokens": 2,
+        "prompt_tokens": 24,
+        "prompt_tokens_details": {
+         "cached_tokens": 23
+        },
+        "total_tokens": 26
+       },
+       "wall_s": 0.1
+      }
+     },
+     {
+      "models": [
+       "qwen3.8-flash-next"
+      ],
+      "ok": true
+     },
+     {
+      "chips_free_after_s": 0.0,
+      "engine_gone_after_s": 0.0,
+      "ok": true,
+      "server_exit": 0
+     }
+    ],
+    "ok": true
+   }
+  }
+ },
+ "line": "tray2-41-45-46-47",
+ "notes": [
+  "e1_smoke: its `quit` phase reported a failure because the driver read the wrong column of `chip list` (the link width, not the state); the engine had exited 0 and the chips were free (fixed in the driver, test added)",
+  "e2_long_first_run: the STOP-in-prefill check reused the previous prompt's prefix (no prefill, no PP lines), a driver bug; e3_long is the corrected run (its own quit check had the same chip-list bug, since fixed)",
+  "e4_sigterm and the real-server run use the fixed driver; speeds are first-start reference timings on four x1 chips, not performance results"
+ ],
+ "written": "2026-11-12"
+}
