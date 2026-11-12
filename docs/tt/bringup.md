@@ -16,7 +16,7 @@ Command pattern (the lease, `TT_VISIBLE_DEVICES`, CPU pinning and the sandbox co
 | --- | --- | --- | --- | --- |
 | D0 | the demo's no-device tests with the real checkpoint (`QWEN38_CHECKPOINT=...`, through `chip run --none`): the 114 tests that skipped without it | no | all pass | a failure (note which: checkpoint layout, config pins) |
 | D1 | UMD-only cluster descriptor of the 4 BDFs (`tt/tools/probe_topology.py`, read-only, as in stage B), then `--mode validate` (provenance and CPU preparation, no mesh) | UMD only | 4 chips, a [1,2,2,1] link graph with 2 links per pair, no remote chips; validate passes | the graph is not a line, a link count differs from `chips.yaml`, a digest or revision check fails |
-| D1b | `tt/quant/check_packer.py --checkpoint ...` on the leased line (UMD only; the host BFP4 packer needs a visible chip): the packer's rounding equals `bf4_grid.round_rtn`, and values on the grid are stored without loss (ADR-016) | UMD only | all combinations pass | any difference: the quantizer premise is wrong, stop before the cache build |
+| D1b (optional, not run: ADR-016 is shelved) | `tt/quant/check_packer.py --checkpoint ...` on the leased line (UMD only; the host BFP4 packer needs a visible chip): the packer's rounding equals `bf4_grid.round_rtn`, and values on the grid are stored without loss (ADR-016) | UMD only | all combinations pass | any difference: the quantizer premise is wrong, stop before the cache build |
 | D2 | open and close a 1x4 mesh with our descriptor and profile, nothing else (first tt-metal open of a chip with outward links) | yes | the mesh opens, `physical_route` accepts the line, close is clean | a fabric or descriptor error (note which: `count`, STRICT, route), a hang |
 | D3 | the demo's single-op tests: `QWEN38_FUSED_DEVICE_TEST=1 pytest .../tests/test_gr_device.py` then `test_router_tail_device`, `test_gdn_rows_device`, `test_gdn_step_device`, `test_qsa_block_device`, `test_gdn_public_device`, `test_sampling_tails_device` | yes | all pass (PCC floors in `tests/pcc_thresholds.json`) | a failure: firmware/KMD (R1) is the first suspect, then our descriptor |
 | D4 | one layer against the torch oracle: `test_gdn_tp` (layers 0, 46), `test_qsa_tp`, `test_layer_tp` (layers 0, 3); `test_moe_tp` only after the BF4 cache of its layers exists | yes | PCC above the floors | below a floor |
@@ -29,6 +29,10 @@ README says the validated command uses `--mtp 4`; we start without MTP (M1) and 
 Kill our own job (never another agent's), mark the 4 chips suspect, stop every job of ours on tray 2, write `docs/incidents/<date>.md`, ask the owner. A reset is tray-wide: never run one ourselves.
 `TT_METAL_OPERATION_TIMEOUT_SECONDS` (600 in `demo_env.py`) makes a stuck device operation raise instead of blocking for ever; `chip run --timeout` is the outer bound.
 
-## Not known until D2
-Whether the demo accepts our profile fields and the 2-link descriptor on tray 2 (derived from reading `hardware_profiles.py`, `physical_route.py` and `control_plane.cpp`); the firmware and KMD (19.13.1.0, 2.10.0) are older than the tested stack (R1);
-the BF4 build time and host RAM peak (not documented upstream); the JIT cache size.
+## Done (2026-11-12, evidence `docs/tt/evidence/m1-d1-d2-2026-11-12.json`)
+- D1: the UMD probe shows the induced line 41-45-46-47 with 2 links per pair; the demo's `--mode validate` passes (route [0,1,2,3] over nodes 8, 12, 13, 14).
+- D2 (`tt/tools/d2_open_close.py`, run through `chip run` under `strace`): the 1x4 mesh opens in 13.9 s with our profile and the `count: 2` descriptor, closes cleanly (0.01 s, no cleanup errors); only the leased nodes were opened. So the demo accepts our profile and descriptor, and the firmware/KMD (19.13.1.0, 2.10.0) open the line.
+- Seen, not caused by us: channels 6 and 7 of chips 45, 46, 47 face other trays and became active between D1 and D2 (they were already active when D2 began; see `docs/progress.md` 2026-11-12).
+
+## Not known until D3 and later
+Whether the demo's single-op and layer tests pass on this firmware/KMD (R1); the BF4 build time and host RAM peak (not documented upstream); the JIT cache size; the startup replay time.
