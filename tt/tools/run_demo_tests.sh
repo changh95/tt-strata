@@ -12,7 +12,7 @@ BDFS=${DEMO_BDFS:-0000:41:00.0,0000:45:00.0,0000:46:00.0,0000:47:00.0}
 NODES=${DEMO_NODES:-8,12,13,14}
 mkdir -p "$D/strace" "$D/probes" "$D/run-cwd"
 cd "$D/run-cwd" || exit 2
-CMD=$(python3 "$ROOT/tt/serve/demo_env.py" --line "$LINE" --mode pytest --tests "$@" --mkdirs) || exit 2
+CMD=$(python3 "$ROOT/tt/serve/demo_env.py" --line "$LINE" --mode pytest --tests "$@" ${DEMO_PYTEST_ARGS:+--pytest-args="$DEMO_PYTEST_ARGS"} --mkdirs) || exit 2   # DEMO_PYTEST_ARGS: more pytest arguments, e.g. "--maxfail=100"
 "$ROOT/tt/tools/chip" run --chips "$BDFS" --cores 8 --timeout "$TIMEOUT" --note "demo device tests $LABEL: $*" -- \
   strace -f -y -s 200 --seccomp-bpf -e trace=openat,open,ioctl -o "$D/strace/$LABEL.log" bash -c "$CMD" \
   > "$D/probes/$LABEL.out" 2> "$D/probes/$LABEL.err"

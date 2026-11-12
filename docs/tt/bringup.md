@@ -34,5 +34,7 @@ Kill our own job (never another agent's), mark the 4 chips suspect, stop every j
 - D2 (`tt/tools/d2_open_close.py`, run through `chip run` under `strace`): the 1x4 mesh opens in 13.9 s with our profile and the `count: 2` descriptor, closes cleanly (0.01 s, no cleanup errors); only the leased nodes were opened. So the demo accepts our profile and descriptor, and the firmware/KMD (19.13.1.0, 2.10.0) open the line.
 - Seen, not caused by us: channels 6 and 7 of chips 45, 46, 47 face other trays and became active between D1 and D2 (they were already active when D2 began; see `docs/progress.md` 2026-11-12).
 
-## Not known until D3 and later
-Whether the demo's single-op and layer tests pass on this firmware/KMD (R1); the BF4 build time and host RAM peak (not documented upstream); the JIT cache size; the startup replay time.
+- D3 (`tt/tools/run_demo_tests.sh LABEL TIMEOUT FILE...`, evidence `docs/tt/evidence/m1-d3-2026-11-12.json`): 44 tests pass on the line (gr 3, router tail 3, gdn step 2, qsa block 15, gdn public 19, sampling tails 2) and the demo's source-rounding test passes (3). **`test_gdn_rows_device` fails on this tag, in both parametrizations:** the fused kernel's softplus is the demo's frozen copy of an older stock softplus (about 1e-4 relative from exact), the chain's stock op is now accurate, and the test wants them bit-identical. The device reproduces the frozen numerics exactly, so this is not the firmware, KMD or descriptor; the test is left as it is and reported (progress.md 2026-11-12).
+
+## Not known until D4 and later
+Whether the demo's layer tests pass on this firmware/KMD (R1); the BF4 build time and host RAM peak (not documented upstream); the JIT cache size; the startup replay time.

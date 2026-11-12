@@ -1,0 +1,327 @@
+{
+ "demo_tests": {
+  "test_gdn_public_device.py": {
+   "pytest": "19 passed, 1 warning in 80.33s (0:01:20)",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  "test_gdn_rows_device.py": {
+   "pytest": "2 failed, 1 warning in 16.66s",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  "test_gdn_step_device.py": {
+   "pytest": "2 passed, 1 warning in 12.71s",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  "test_gr_device.py": {
+   "pytest": "3 passed, 1 warning in 22.86s",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  "test_qsa_block_device.py": {
+   "pytest": "15 passed, 1 warning in 77.16s (0:01:17)",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  "test_router_tail_device.py": {
+   "pytest": "3 passed, 1 warning in 21.04s",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  "test_sampling_tails_device.py": {
+   "pytest": "2 passed, 1 warning in 26.41s",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  },
+  "test_ttnn_source_sfpu_rounding.py": {
+   "pytest": "3 passed, 1 warning in 8.90s",
+   "strace": "opened nodes [8, 12, 13, 14], hugepage files [8, 12, 13, 14], ioctl on [8, 12, 13, 14]; violations []; failed opens of other nodes 0"
+  }
+ },
+ "gdn_rows_failure": {
+  "cases": [
+   {
+    "chain_vs_truth_ulp": {
+     "max": 2.064585218206048,
+     "mean": 0.47610007407395943,
+     "n": 384,
+     "n_nonzero": 384,
+     "n_over_1ulp": 33
+    },
+    "elements": 384,
+    "examples": [
+     {
+      "chain": -0.5476903319358826,
+      "fused": -0.5477062463760376,
+      "head": 0,
+      "row": 0,
+      "shifted": -0.1817549467086792,
+      "truth": -0.5476903024850336
+     },
+     {
+      "chain": -0.789946973323822,
+      "fused": -0.7899641394615173,
+      "head": 1,
+      "row": 0,
+      "shifted": 0.17084411159157753,
+      "truth": -0.7899469986999638
+     },
+     {
+      "chain": -0.780220627784729,
+      "fused": -0.780234694480896,
+      "head": 2,
+      "row": 0,
+      "shifted": -0.34214918315410614,
+      "truth": -0.7802206199850819
+     },
+     {
+      "chain": -0.6603794693946838,
+      "fused": -0.6603682041168213,
+      "head": 3,
+      "row": 0,
+      "shifted": -0.051089249551296234,
+      "truth": -0.6603794587905559
+     },
+     {
+      "chain": -0.5645413994789124,
+      "fused": -0.5645447969436646,
+      "head": 4,
+      "row": 0,
+      "shifted": 0.09414610266685486,
+      "truth": -0.5645414150430693
+     }
+    ],
+    "fused_vs_chain_differ": 384,
+    "fused_vs_chain_ulp": {
+     "max": 914.0,
+     "mean": 217.03125,
+     "n": 384,
+     "n_nonzero": 384,
+     "n_over_1ulp": 382
+    },
+    "fused_vs_truth_ulp": {
+     "max": 915.032304532826,
+     "mean": 216.9922661859067,
+     "n": 384,
+     "n_nonzero": 384,
+     "n_over_1ulp": 383
+    },
+    "rows": 32,
+    "seed": 711
+   },
+   {
+    "chain_vs_truth_ulp": {
+     "max": 2.125470519065857,
+     "mean": 0.46271372695143026,
+     "n": 384,
+     "n_nonzero": 384,
+     "n_over_1ulp": 29
+    },
+    "elements": 384,
+    "examples": [
+     {
+      "chain": -1.1286004781723022,
+      "fused": -1.128606915473938,
+      "head": 0,
+      "row": 0,
+      "shifted": 0.09364861249923706,
+      "truth": -1.1286004239294654
+     },
+     {
+      "chain": -0.5869339108467102,
+      "fused": -0.5869373083114624,
+      "head": 1,
+      "row": 0,
+      "shifted": 0.38645845651626587,
+      "truth": -0.5869339546653918
+     },
+     {
+      "chain": -0.9088107347488403,
+      "fused": -0.9088258147239685,
+      "head": 2,
+      "row": 0,
+      "shifted": 0.2939203530550003,
+      "truth": -0.908810692129937
+     },
+     {
+      "chain": -0.7998254895210266,
+      "fused": -0.7998095154762268,
+      "head": 3,
+      "row": 0,
+      "shifted": -0.04698742926120758,
+      "truth": -0.7998254503640448
+     },
+     {
+      "chain": -0.5145745277404785,
+      "fused": -0.5145688652992249,
+      "head": 4,
+      "row": 0,
+      "shifted": -0.49922652542591095,
+      "truth": -0.51457453599514
+     }
+    ],
+    "fused_vs_chain_differ": 384,
+    "fused_vs_chain_ulp": {
+     "max": 861.0,
+     "mean": 213.79166666666666,
+     "n": 384,
+     "n_nonzero": 384,
+     "n_over_1ulp": 383
+    },
+    "fused_vs_truth_ulp": {
+     "max": 862.4194448255002,
+     "mean": 213.78382771010124,
+     "n": 384,
+     "n_nonzero": 384,
+     "n_over_1ulp": 384
+    },
+    "rows": 32,
+    "seed": 712
+   },
+   {
+    "chain_vs_truth_ulp": {
+     "max": 1.9214764926582575,
+     "mean": 0.4593616402101664,
+     "n": 1536,
+     "n_nonzero": 1536,
+     "n_over_1ulp": 134
+    },
+    "elements": 1536,
+    "examples": [
+     {
+      "chain": -0.44221097230911255,
+      "fused": -0.4421963095664978,
+      "head": 0,
+      "row": 0,
+      "shifted": -0.029407203197479248,
+      "truth": -0.4422109658646914
+     },
+     {
+      "chain": -0.6895273923873901,
+      "fused": -0.689539909362793,
+      "head": 1,
+      "row": 0,
+      "shifted": 0.14112181589007378,
+      "truth": -0.6895273375229963
+     },
+     {
+      "chain": -0.7219799160957336,
+      "fused": -0.7219505906105042,
+      "head": 2,
+      "row": 0,
+      "shifted": 0.019202664494514465,
+      "truth": -0.7219798923812835
+     },
+     {
+      "chain": -0.7127096056938171,
+      "fused": -0.7127256989479065,
+      "head": 3,
+      "row": 0,
+      "shifted": 0.21633797883987427,
+      "truth": -0.7127096579252329
+     },
+     {
+      "chain": -0.4849081039428711,
+      "fused": -0.48491331934928894,
+      "head": 4,
+      "row": 0,
+      "shifted": -0.38221798837184906,
+      "truth": -0.4849081227708521
+     }
+    ],
+    "fused_vs_chain_differ": 1535,
+    "fused_vs_chain_ulp": {
+     "max": 789.0,
+     "mean": 205.27473958333334,
+     "n": 1536,
+     "n_nonzero": 1535,
+     "n_over_1ulp": 1534
+    },
+    "fused_vs_truth_ulp": {
+     "max": 788.8199004847556,
+     "mean": 205.31869567529552,
+     "n": 1536,
+     "n_nonzero": 1536,
+     "n_over_1ulp": 1536
+    },
+    "rows": 128,
+    "seed": 711
+   },
+   {
+    "chain_vs_truth_ulp": {
+     "max": 2.130730802193284,
+     "mean": 0.46155150897296454,
+     "n": 1536,
+     "n_nonzero": 1536,
+     "n_over_1ulp": 133
+    },
+    "elements": 1536,
+    "examples": [
+     {
+      "chain": -1.0558936595916748,
+      "fused": -1.0559172630310059,
+      "head": 0,
+      "row": 0,
+      "shifted": 0.18153849244117737,
+      "truth": -1.05589366259978
+     },
+     {
+      "chain": -0.8304231762886047,
+      "fused": -0.8304224014282227,
+      "head": 1,
+      "row": 0,
+      "shifted": 0.44810663163661957,
+      "truth": -0.8304232164185711
+     },
+     {
+      "chain": -0.6150778532028198,
+      "fused": -0.615091860294342,
+      "head": 2,
+      "row": 0,
+      "shifted": -0.14265862107276917,
+      "truth": -0.6150778494760457
+     },
+     {
+      "chain": -0.613682210445404,
+      "fused": -0.6136665940284729,
+      "head": 3,
+      "row": 0,
+      "shifted": -0.6078567206859589,
+      "truth": -0.6136822347764626
+     },
+     {
+      "chain": -0.6114426255226135,
+      "fused": -0.611457347869873,
+      "head": 4,
+      "row": 0,
+      "shifted": -0.30328408954665065,
+      "truth": -0.6114425615216138
+     }
+    ],
+    "fused_vs_chain_differ": 1533,
+    "fused_vs_chain_ulp": {
+     "max": 986.0,
+     "mean": 208.59765625,
+     "n": 1536,
+     "n_nonzero": 1533,
+     "n_over_1ulp": 1528
+    },
+    "fused_vs_truth_ulp": {
+     "max": 986.3944904040545,
+     "mean": 208.60567838103694,
+     "n": 1536,
+     "n_nonzero": 1536,
+     "n_over_1ulp": 1533
+    },
+    "rows": 128,
+    "seed": 712
+   }
+  ],
+  "diagnosis_tool": "tt/tools/diag_gdn_rows_g.py",
+  "message": "AssertionError: g (bitwise torch.equal of the fused kernel's g and the op chain's g)",
+  "not_changed": "the demo's test is not edited or skipped; it fails on this tag and is reported as such",
+  "reading": "nearly every element differs; the fused kernel is up to about 990 fp32 ulp (about 1e-4 relative) from the float64 value, the op chain's stock softplus within about 2 ulp. The fused kernel uses the demo's frozen copy of the older stock softplus (ttnn/fused/kernels/source_softplus.h, 'the source model's softplus', recorded on source commit cd9a1177 with SFPI 7.74, checked only to rtol 1e-3 against FP64); this tree's stock Blackhole softplus was rewritten since (ckernel_sfpu_softplus.h: 'the old degree-8 fit in a was thousands of ULP on [0, 5]'). The demo's test_ttnn_source_sfpu_rounding, which checks the frozen softplus against the source's exact words, passes (3 of 3) on this hardware with SFPI 7.95.0 (the pin of this tree). So the device reproduces the source numerics; the failing test's premise, that the stock op equals the frozen copy, does not hold at this tag.",
+  "test": "test_gdn_rows_sfpu_and_reuse (rows 32 and 128, seed 711)"
+ },
+ "line": "tray2-41-45-46-47",
+ "sfpi": {
+  "system_install": "7.67.0 (/opt/tenstorrent/sfpi, not used)",
+  "tree_pin": "7.95.0 (tt_metal/sfpi-version; runtime/sfpi of the checkout, used because TT_METAL_HOME points at it)"
+ },
+ "written": "2026-11-12"
+}

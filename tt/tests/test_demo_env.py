@@ -71,6 +71,10 @@ def test_pytest_mode_on_the_command_line_prints_one_command_and_refuses_quant_st
     assert D.main(["--line", "tray2-41-45-46-47", "--mode", "pytest", "--tests", "test_gr_device.py", "--cache-root", str(tmp_path), "--mkdirs"]) == 0
     out = capsys.readouterr().out
     assert out.count("\n") == 1 and "test_gr_device.py" in out and (tmp_path / "jit-cache").is_dir()
+    # a value that starts with "--" must be given as --pytest-args=VALUE (argparse reads the other form as a new option): tt/tools/run_demo_tests.sh does
+    assert D.main(["--line", "tray2-41-45-46-47", "--mode", "pytest", "--tests", "test_gr_device.py", "--cache-root", str(tmp_path), "--pytest-args=--maxfail=100 -k rows"]) == 0
+    assert capsys.readouterr().out.split()[-3:] == ["--maxfail=100", "-k", "rows"]
+    assert "--pytest-args=\"$DEMO_PYTEST_ARGS\"" in (ROOT / "tt" / "tools" / "run_demo_tests.sh").read_text()
     with pytest.raises(SystemExit):
         D.main(["--line", "tray2-41-45-46-47", "--mode", "pytest", "--tests", "test_gr_device.py", "--quant-store", "/q/x"])
 
