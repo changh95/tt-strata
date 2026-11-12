@@ -1,0 +1,143 @@
+{
+ "g6_quality_vs_ref_a": {
+  "command": "strata-tt-engine --serve --backend demo ... --score data/quant_quality/v1/set.ids.json --score-out dev-quality.tsv; tools/quant_quality.py compare --segments ref-a-quality.tsv dev-quality.tsv",
+  "compare_output": "reference: /home/ttuser/experiments/strata-data/ref/ref-a-quality.tsv\nrun                                      segment         pos    top1       KL   KL p99     PPL PPL ref\ndev-quality.tsv                          code            999  93.99%  0.07114      nan   2.087   2.046\ndev-quality.tsv                          docs            999  76.78%  0.21868      nan  10.616  10.073\ndev-quality.tsv                          english         999  88.89%  0.06644      nan   4.273   4.225\ndev-quality.tsv                          multilingual    999  92.59%  0.05319      nan   2.774   2.704\ndev-quality.tsv                          agent           999  84.58%  0.30056      nan   4.326   4.514\ndev-quality.tsv                          all            4995  87.37%  0.14200   2.2293   4.084   4.030\n",
+  "passes": false,
+  "segments": {
+   "agent": {
+    "kl_p99": null,
+    "mean_kl": 0.30056,
+    "positions": 999,
+    "ppl": 4.326,
+    "ppl_ref": 4.514,
+    "top1_pct": 84.58
+   },
+   "all": {
+    "kl_p99": 2.2293,
+    "mean_kl": 0.142,
+    "positions": 4995,
+    "ppl": 4.084,
+    "ppl_ref": 4.03,
+    "top1_pct": 87.37
+   },
+   "code": {
+    "kl_p99": null,
+    "mean_kl": 0.07114,
+    "positions": 999,
+    "ppl": 2.087,
+    "ppl_ref": 2.046,
+    "top1_pct": 93.99
+   },
+   "docs": {
+    "kl_p99": null,
+    "mean_kl": 0.21868,
+    "positions": 999,
+    "ppl": 10.616,
+    "ppl_ref": 10.073,
+    "top1_pct": 76.78
+   },
+   "english": {
+    "kl_p99": null,
+    "mean_kl": 0.06644,
+    "positions": 999,
+    "ppl": 4.273,
+    "ppl_ref": 4.225,
+    "top1_pct": 88.89
+   },
+   "multilingual": {
+    "kl_p99": null,
+    "mean_kl": 0.05319,
+    "positions": 999,
+    "ppl": 2.774,
+    "ppl_ref": 2.704,
+    "top1_pct": 92.59
+   }
+  },
+  "sha256": {
+   "dev-quality.tsv": "e54c3f428643ac5ed1c2de095eaa3e7ec585f769f17acb9929e3a1d055dbdf73",
+   "ref-a-quality.tsv": "8ad2eaabbe6ebab32d0eac3d92f4824511ae62dffcfd89c5992ad614b427a743",
+   "set.ids.json": "414634dda432e4d9a6199831ae6282bea6776b082c1cb7655d3e3dc5ed14f749"
+  },
+  "thresholds": {
+   "mean_kl_max": 0.06,
+   "top1_pct_min": 92.0
+  }
+ },
+ "g7_gsm8k_50": {
+  "correct": 49,
+  "finish": {
+   "length": 1,
+   "stop": 49
+  },
+  "greedy": true,
+  "max_new": 1024,
+  "new_tokens_median": 337,
+  "of": 50,
+  "ref_a_comparison": "not run (free-running generation with the float32 CPU reference was not attempted)",
+  "score_output": "gsm8k-000  ok   answer 18  gold 18  tokens 247  finish stop\ngsm8k-001  ok   answer 3  gold 3  tokens 266  finish stop\ngsm8k-002  ok   answer 70000  gold 70000  tokens 386  finish stop\ngsm8k-003  ok   answer 540  gold 540  tokens 252  finish stop\ngsm8k-004  ok   answer 20  gold 20  tokens 315  finish stop\ngsm8k-005  ok   answer 64  gold 64  tokens 490  finish stop\ngsm8k-006  ok   answer 260  gold 260  tokens 257  finish stop\ngsm8k-007  ok   answer 160  gold 160  tokens 477  finish stop\ngsm8k-008  ok   answer 45  gold 45  tokens 646  finish stop\ngsm8k-009  ok   answer 460  gold 460  tokens 328  finish stop\ngsm8k-010  ok   answer 366  gold 366  tokens 455  finish stop\ngsm8k-011  ok   answer 694  gold 694  tokens 488  finish stop\ngsm8k-012  BAD  answer 12  gold 13  tokens 1024  finish length\ngsm8k-013  ok   answer 18  gold 18  tokens 589  finish stop\ngsm8k-014  ok   answer 60  gold 60  tokens 322  finish stop\ngsm8k-015  ok   answer 125  gold 125  tokens 273  finish stop\ngsm8k-016  ok   answer 230  gold 230  tokens 239  finish stop\ngsm8k-017  ok   answer 57500  gold 57500  tokens 372  finish stop\ngsm8k-018  ok   answer 7  gold 7  tokens 227  finish stop\ngsm8k-019  ok   answer 6  gold 6  tokens 535  finish stop\ngsm8k-020  ok   answer 15  gold 15  tokens 534  finish stop\ngsm8k-021  ok   answer 14  gold 14  tokens 306  finish stop\ngsm8k-022  ok   answer 7  gold 7  tokens 206  finish stop\ngsm8k-023  ok   answer 8  gold 8  tokens 209  finish stop\ngsm8k-024  ok   answer 26  gold 26  tokens 422  finish stop\ngsm8k-025  ok   answer 2  gold 2  tokens 315  finish stop\ngsm8k-026  ok   answer 243  gold 243  tokens 462  finish stop\ngsm8k-027  ok   answer 16  gold 16  tokens 280  finish stop\ngsm8k-028  ok   answer 25  gold 25  tokens 251  finish stop\ngsm8k-029  ok   answer 104  gold 104  tokens 297  finish stop\ngsm8k-030  ok   answer 109  gold 109  tokens 367  finish stop\ngsm8k-031  ok   answer 80  gold 80  tokens 374  finish stop\ngsm8k-032  ok   answer 35  gold 35  tokens 190  finish stop\ngsm8k-033  ok   answer 70  gold 70  tokens 438  finish stop\ngsm8k-034  ok   answer 23  gold 23  tokens 209  finish stop\ngsm8k-035  ok   answer 9  gold 9  tokens 326  finish stop\ngsm8k-036  ok   answer 75  gold 75  tokens 238  finish stop\ngsm8k-037  ok   answer 2  gold 2  tokens 291  finish stop\ngsm8k-038  ok   answer 10  gold 10  tokens 384  finish stop\ngsm8k-039  ok   answer 18  gold 18  tokens 562  finish stop\ngsm8k-040  ok   answer 8  gold 8  tokens 477  finish stop\ngsm8k-041  ok   answer 200  gold 200  tokens 538  finish stop\ngsm8k-042  ok   answer 26  gold 26  tokens 230  finish stop\ngsm8k-043  ok   answer 48  gold 48  tokens 337  finish stop\ngsm8k-044  ok   answer 20  gold 20  tokens 336  finish stop\ngsm8k-045  ok   answer 104  gold 104  tokens 505  finish stop\ngsm8k-046  ok   answer 163  gold 163  tokens 460  finish stop\ngsm8k-047  ok   answer 800  gold 800  tokens 428  finish stop\ngsm8k-048  ok   answer 8  gold 8  tokens 282  finish stop\ngsm8k-049  ok   answer 30  gold 30  tokens 347  finish stop\naccuracy 49/50\n",
+  "template": "the demo's official chat template, non-thinking",
+  "wrong": [
+   "gsm8k-012"
+  ]
+ },
+ "g8_bitexact": {
+  "config": "/home/ttuser/experiments/strata-data/run-cwd/engine-cfg.json",
+  "ok": true,
+  "phases": {
+   "bitexact": {
+    "checks": [
+     {
+      "equals_cpu_record": true,
+      "json_runs_identical": true,
+      "ok": true,
+      "tokens": 96
+     },
+     {
+      "chat_runs_identical": true,
+      "ok": true,
+      "tokens": 96
+     },
+     {
+      "fresh_prefill_each_time": true,
+      "ok": true,
+      "resume_lines": [
+       null,
+       null,
+       null
+      ]
+     }
+    ],
+    "ok": true
+   },
+   "quit": {
+    "checks": [
+     {
+      "exit_code": 0,
+      "ok": true
+     },
+     {
+      "chips_free_after_s": 0.0,
+      "ok": true
+     }
+    ],
+    "ok": true
+   },
+   "start": {
+    "checks": [
+     {
+      "info": [
+       "INFO engine=0.1.59",
+       "INFO backend=demo ctx=32704 mesh=1x4 startup_s=102 line=tray2-41-45-46-47 replay=pass replay_records=2/12_records_identical"
+      ],
+      "ok": true,
+      "ready": "READY 32704 stop",
+      "ready_s": 101.8
+     }
+    ],
+    "ok": true
+   }
+  }
+ },
+ "line": "tray2-41-45-46-47",
+ "written": "2026-11-12"
+}

@@ -1,6 +1,6 @@
 # The Tenstorrent engine process (M1)
 
-Written 2026-11-11 (M1 stage A). ADR-015 has the decisions; `docs/tt/protocol.md` has the protocol; `docs/tt/bringup.md` has the device steps. Nothing here has run on a chip yet.
+Written 2026-11-11 (M1 stage A); the device results were added on 2026-11-12. ADR-015 has the decisions; `docs/tt/protocol.md` has the protocol; `docs/tt/bringup.md` has the device steps; `docs/TT_BLACKHOLE.md` is the user-facing summary. Everything in the table below has now run on the line 41-45-46-47 (see "Verified on the device").
 
 ## What exists
 | Part | File | State |
@@ -8,12 +8,12 @@ Written 2026-11-11 (M1 stage A). ADR-015 has the decisions; `docs/tt/protocol.md
 | Protocol layer (stdout, STOP/QUIT, PP heartbeat, DONE, fatal path) | `tt/engine/engine_protocol.py` | tested: 33 process tests + 6 against Strata's real server |
 | Backend interface | `tt/engine/engine_backend.py` | |
 | Fake backend (tests) | `tt/engine/engine_fake.py` | |
-| Demo backend (the upstream session, in-process) | `tt/engine/engine_demo.py` | contract tested with a fake session (15 tests); `DeviceRuntime.open` is read from the demo's `main()` and **never ran** |
-| Scoring mode (teacher-forced, quality TSV) | `tt/engine/engine_score.py`, `--score` | tested with a fake session; needs the device for real |
+| Demo backend (the upstream session, in-process) | `tt/engine/engine_demo.py` | contract tested with a fake session (15 tests); `DeviceRuntime.open` follows the demo's `main()` and **runs on the line** (stage E, 2026-11-12) |
+| Scoring mode (teacher-forced, quality TSV) | `tt/engine/engine_score.py`, `--score` | tested with a fake session; **ran on the device**: the quality set (4,995 positions) in 5 min 53 s including start-up (gate G6, `docs/tt/gates.md`) |
 | Entry point and exe shim | `tt/engine/engine_main.py`, `tt/engine/strata-tt-engine` | `chip exec` relaunch tested with the fake backend |
-| Line profiles and descriptor | `tt/engine/engine_profiles.py`, `tt/serve/line-1x4-2links.textproto` | fields read from the demo, not run |
+| Line profiles and descriptor | `tt/engine/engine_profiles.py`, `tt/serve/line-1x4-2links.textproto` | **accepted by the demo and by tt-metal on tray 2** (validate, a 1x4 mesh with the `count: 2` descriptor, everything after) |
 | Run-config, tokenizer dir, demo environment | `tt/serve/make_run_config.py`, `make_tokenizer_dir.py`, `demo_env.py` | tested; the tokenizer files equal Strata's pins byte for byte |
-| Ref A | `tt/ref/ref_a.py`, `ref_oracle.py`, `strata_tsv.py` | code and tests done; first real run waits for the checkpoint |
+| Ref A | `tt/ref/ref_a.py`, `ref_oracle.py`, `strata_tsv.py` | done and run on the real checkpoint (stage C); its quality set and the demo's records are the references of the device gates |
 
 ## Run it
 Without a device (fake backend), as Strata's server would start it:
@@ -46,6 +46,10 @@ one `T` per token including the stop token; one 9-token `DONE`; one `ERR` instea
 7. Smaller: `--hardware-profile` and `--checkpoint` are required up front; `--cache-root` defaults the same way in the environment and in the runtime; one run directory for TMPDIR and the evidence files; `--replay-gate report` serves after a missed start-up replay (diagnosis), `require` (default) refuses to start.
 Left as it is on purpose: the demo's vision warm hook is not run (`warm_hook=None`: no vision tower, so more free DRAM than the demo's own headroom numbers assume). `TT_METAL_OPERATION_TIMEOUT_SECONDS=600` is ours, not the demo's.
 
-## Unverified until stage D/E
-The demo's session recipe (`DeviceRuntime.open`) and its cleanup order (reviewed against the demo's code, never run); that the demo accepts our profile and the 2-link descriptor; the startup replay time and whether the demo's acceptance records pass without MTP; STOP latency during a long prefill (the override polls every chunk, 32 rows after alignment);
-what a clean close leaves on the Ethernet cores; the BF4 build time.
+## Verified on the device (2026-11-12; numbers and evidence in `docs/progress.md`, `docs/tt/gates.md`, `docs/tt/evidence/`)
+- The recipe (`DeviceRuntime.open`, `_close`): start-up 101-108 s with warm JIT caches (first full start 527 s), the demo accepts our profile and descriptor, every close was clean (no cleanup error, chips free at once), the post-build checks hold.
+- Start-up replay without MTP: the `json` record 96/96 at every start (all 10 engine starts logged `gate_pass=True`; 2 of 12 records are identical, the others leave the CPU stream at a near-tie).
+- Protocol: `READY 32704 stop`, greedy equals the CPU records, repeated requests resume their prefix, seeded sampling repeats, ERR cases, QUIT and SIGTERM exit 0; STOP 49 ms in decode and 0.205 s inside a 32,000-token prefill (`PP` lines at most 0.2 s apart; prefill 42.4 s, 756 tok/s on x1 chips, a reference only).
+- Strata's real server in front of it: correct answers over HTTP, server stopped, server killed (`kill -9`, the engine ends gracefully in 1.2 s: `engine_lifeline.py`), idle unload and reload.
+- Quality: G6 87.37% / KL 0.1420 against Ref A (misses the initial thresholds; reported, not optimized), GSM8K-50 49 of 50, repeated greedy runs from fresh prefills are identical.
+Not verified: context above 32,704 tokens (M2), more than one request at a time (batch 1 by design), speculative decoding (M4), a line other than 41-45-46-47, a host with a different firmware or KMD.

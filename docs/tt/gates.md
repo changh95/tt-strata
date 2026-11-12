@@ -1,7 +1,7 @@
 # M1 gates: what is measured, with which tool, and where it stands
 
 Written 2026-11-11 (M1 stage C). The thresholds come from CLAUDE.md "Gates"; this page says how each one is measured and keeps the numbers measured so far.
-A line is only marked **done** when the number is in `docs/progress.md` with an evidence path. Nothing on a device has run yet (stage D waits for the owner's R15 word).
+A line is only marked **done** when the number is in `docs/progress.md` with an evidence path. Device gates (G5-G9) were run from 2026-11-12 on the line 41-45-46-47 (bring-up D1-D6, stage E; evidence in `docs/tt/evidence/`).
 
 ## Scope note (2026-11-11)
 The goal is Strata's engine running on Blackhole, not better model quality. So: G0-G3 (the reference is trustworthy) are done and stay as they are. **G4 and G6 are numbers we report, not targets we optimize**: Ref B4 (the demo's plain rounding of the original weights) measured top-1 90.31% / KL 0.0923 against Ref A, which is below the initial 92% / 0.06;
@@ -22,11 +22,11 @@ The quantizer work of ADR-016 (GPTQ on the BF4 grid) is shelved; its pilot numbe
 | G2 | Ref A is the demo's oracle with only its dtype guards changed | layer-wise PCC of FP32 vs the demo's BF16 run near 1; the same-code FP32 runs equal | `tt/ref/check_ref_a.py layers` + `compare` (layers 0-3, 96 tokens) | **done**: FP32 stock vs driver loop relative error 0.00000; BF16 vs FP32 PCC 0.99994-0.99997 (relative error 0.9-1.1%) |
 | G3 | Ref A agrees with the demo's CPU greedy records (a different run of the same model) | `json` record 96/96; every record at least 94% | `check_ref_a.py record-agree --record all` | **done**: 1,110 / 1,128 (98.4%); `json` 96/96; all 18 misses are near-ties (gap at most 0.32 nat) |
 | G4 | Estimate of the BF4 error on the quality set (Ref B4 vs Ref A) | same as G6, as an early warning | `tools/quant_quality.py compare ref-a-quality.tsv ref-b4-quality.tsv` | **measured: FAILS the G6 thresholds** (top-1 90.31%, mean KL 0.0923; see below) |
-| G5 | The demo's startup replay on the line | `json` record 96/96 (`--acceptance --require-json-96`), speculative decoding off | bringup D6, and at every engine start | not run (needs the chips) |
-| G6 | Short-context quality on the device | top-1 >= 0.92 and mean KL <= 0.06 vs Ref A on `data/quant_quality/v1` | `strata-tt-engine --score .../set.ids.json --score-out run.tsv`, then `quant_quality.py compare ref-a-quality.tsv run.tsv` | not run |
-| G7 | GSM8K first 50 | engine >= Ref A - 2 | not built yet (data source: the `openai/gsm8k` test split, about 2 MB, or the demo corpus's 2 GSM8K items for a smoke test) | not built |
-| G8 | Repeated greedy runs are bit-identical | identical token streams | engine, twice, same prompt | not run |
-| G9 | Strata's unmodified server end to end | tokens in OpenAI response; STOP, QUIT and server kill behave | `tt/tests/test_engine_server.py` pattern against the real engine | fake backend done, device not run |
+| G5 | The demo's startup replay on the line | `json` record 96/96 (`--acceptance --require-json-96`), speculative decoding off | bringup D6, and at every engine start | **done** (2026-11-12): the demo's acceptance run passes (`json` 96/96, `gate_pass: True`); every engine start repeats the replay (12 records, the `json` gate) and logs it: all 10 engine starts of 2026-11-12 up to the GSM8K run (the four starts of the real-server run, four smoke runs, two scoring runs) logged `gate_pass=True`, none failed |
+| G6 | Short-context quality on the device | top-1 >= 0.92 and mean KL <= 0.06 vs Ref A on `data/quant_quality/v1` | `strata-tt-engine --score .../set.ids.json --score-out run.tsv`, then `quant_quality.py compare ref-a-quality.tsv run.tsv` | **measured: FAILS the thresholds** (2026-11-12: top-1 87.37%, mean KL 0.1420, PPL 4.084 vs Ref A's 4.030; see "G6 result"). A reported number, not a target we optimize |
+| G7 | GSM8K first 50 | engine >= Ref A - 2 | `tt/tools/engine_gsm8k.py` (the engine, greedy, token ids from `tt/ref/gsm8k.py build`) and `tt/ref/gsm8k.py score` | **measured: 49 of 50 correct** (2026-11-12, non-thinking template, up to 1,024 new tokens, 600 s for the 50 on the line; 49 ended by themselves, the one miss, `gsm8k-012`, hit the 1,024-token limit and was cut). The comparison the gate asks for, with Ref A's own answers, was **not run**: Ref A is a float32 CPU forward and free-running generation with it (50 answers of about 300 tokens, each token a pass over all layers) was not attempted; the number stands on its own (`strata-data/ref/dev-gsm8k50-answers.jsonl`) |
+| G8 | Repeated greedy runs are bit-identical | identical token streams | `tt/tools/engine_smoke.py --phases start,bitexact,quit` | **done** (2026-11-12): the `json` and the `chat` request, three times each with the other prompt in between so that every run prefills afresh (no `RESUME`), give identical 96-token streams; the `json` stream equals the CPU record. Also: the same request repeated with prefix reuse is identical, and the startup replay and the real-server runs reproduce their answers at every one of the engine starts |
+| G9 | Strata's unmodified server end to end | tokens in OpenAI response; STOP, QUIT and server kill behave | `tt/tools/server_e2e.py`: Strata's real server in front of the real engine | **done** (2026-11-12): correct answers over HTTP (greedy, streamed, server defaults), server stopped by SIGTERM takes the engine down, server `kill -9` ends the engine gracefully in 1.2 s, idle unload frees the chips and the next request reloads (`docs/tt/evidence/m1-e-2026-11-12.json`) |
 | N/A | speculative decoding on and off identical | | MTP is off in M1; this is M4 | |
 
 ## How to rerun the CPU part
@@ -60,3 +60,19 @@ per block, then GPTQ with calibration (ADR-003); per-class formats and a gate ch
 If Ref B4 already misses the G6 thresholds, the device cannot pass them with this weight format: the rounding of the experts alone costs too much. Then the next steps are the ones listed in the M1 plan:
 report the numbers, then per-class formats (for example bfp8_b for the experts that matter most), a GPTQ CPU port (ADR-003), or a gate change by ADR with the owner's OK. The gate is not loosened silently.
 If Ref B4 passes, G6 on the device can still fail for other reasons (bfloat16 activations, fused kernels), so G6 stays a device measurement.
+
+## G6 result (2026-11-12): the engine on the device, against Ref A
+`strata-tt-engine --score data/quant_quality/v1/set.ids.json` on the line 41-45-46-47 (five segments of 1,000 tokens, teacher-forced, full logits for every position, 5 min 53 s including start-up), then `tools/quant_quality.py compare --segments ref-a-quality.tsv dev-quality.tsv` (`strata-data/ref/dev-quality.tsv`):
+
+| segment | top-1 | mean KL | PPL (device / Ref A) | Ref B4 for comparison (top-1 / KL) |
+| --- | ---: | ---: | ---: | ---: |
+| code | 93.99% | 0.0711 | 2.087 / 2.046 | 95.10% / 0.0497 |
+| docs | 76.78% | 0.2187 | 10.616 / 10.073 | 84.88% / 0.1221 |
+| english | 88.89% | 0.0664 | 4.273 / 4.225 | 89.99% / 0.0426 |
+| multilingual | 92.59% | 0.0532 | 2.774 / 2.704 | 94.49% / 0.0343 |
+| agent | 84.58% | 0.3006 | 4.326 / 4.514 | 87.09% / 0.2126 |
+| **all (4,995 positions)** | **87.37%** | **0.1420** (p99 2.23) | 4.084 / 4.030 | 90.31% / 0.0923 |
+
+The gate (top-1 >= 92%, mean KL <= 0.06) is missed, by 4.6 points and a factor 2.4. The device is below Ref B4 in every segment, as expected for a lower bound (B4 rounds only the experts and computes in float32), but the whole of the extra loss (B4 to device, 90.3% to 87.4%) is not explained: it is some mix of bfloat16 activations, the fused kernels (including the frozen softplus of `docs/progress.md` 2026-11-12, D3) and the other ops' precision, and no experiment has separated them. The perplexity on the true next token is 1.3% above Ref A's (B4: 0.8% below), so the model is not broken; the loss is again in near-ties and in the tail.
+Evidence that the device computes the model it should: layers match the demo's torch oracle at PCC 0.99 and above (D4), the demo's startup replay passes at every start, the `json` record is reproduced 96/96, and the ten places where the device leaves a CPU record are near-ties of Ref A (logprob gap at most 0.62 nat).
+The threshold is not changed. Strata's own pack of 3 bits scores 87.9% / 0.142 against Q8_0 by the same tool (`docs/MAC.md:184`); this device run sits at 87.4% / 0.142 against a float32 reference, so what Strata ships on other hardware is in the same range, but the references differ and the comparison is for scale only.

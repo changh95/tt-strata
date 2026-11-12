@@ -47,6 +47,15 @@ def test_chip_list_parser_reads_the_state_column_not_the_link_width():
     assert len(live) == 8 and set(live.values()) <= {"free"} | {v for v in live.values() if v.startswith("BUSY")}      # all eight rows of the real tool parse
 
 
+@pytest.mark.skipif(not RECORDS.exists(), reason="the demo's records are not on this machine")
+def test_bitexact_phase_checks_fresh_prefills_against_each_other(tmp_path):
+    """With the fake engine (deterministic, no prefix reuse of its own) the runs are identical to each other but are not the CPU record: the two checks that do not need the record pass."""
+    r, report = run_smoke(tmp_path, "start,bitexact,quit")
+    checks = report["phases"]["bitexact"]["checks"]
+    assert checks[0]["json_runs_identical"] is True and checks[0]["equals_cpu_record"] is False
+    assert checks[1]["ok"] is True and checks[1]["chat_runs_identical"] is True
+
+
 def test_a_wrong_answer_is_reported_as_a_failure(tmp_path):
     """The fake engine does not produce the CPU record's tokens, so the greedy phase must fail and the exit code must say so."""
     if not RECORDS.exists():

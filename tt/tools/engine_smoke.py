@@ -29,7 +29,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 RECORDS = Path("/home/ttuser/experiments/strata-data/ref/records.jsonl")
-ALL_PHASES = ("start", "greedy", "repeat", "records", "sampled", "stop", "errors", "long", "sigterm", "quit")      # the default run has neither long nor sigterm
+ALL_PHASES = ("start", "greedy", "repeat", "records", "bitexact", "sampled", "stop", "errors", "long", "sigterm", "quit")      # the default run has neither long nor sigterm
 
 
 class Engine:
@@ -183,6 +183,17 @@ def main(argv: list[str]) -> int:
                 ids2, expected2 = load_record(name)
                 r = run("records", ids2, len(expected2))
                 check("records", r["tokens"] == expected2, record=name, tokens=len(r["tokens"]), equal=r["tokens"] == expected2, done=r["done"])
+        if "bitexact" in phases:                                  # gate G8: the same greedy request, each time from a fresh prefill, gives the same tokens
+            idsj, expj = load_record("acceptance-json")
+            idsc, expc = load_record("acceptance-chat")
+            js, cs, resumes = [], [], []
+            for _ in range(3):
+                a = run("bitexact", idsj, len(expj))
+                b = run("bitexact", idsc, len(expc))                 # a different prompt replaces the cached prefix: the next json run prefills again
+                js.append(a["tokens"]); cs.append(b["tokens"]); resumes.append(a["resume"])
+            check("bitexact", js[0] == js[1] == js[2] and len(js[0]) == len(expj), json_runs_identical=js[0] == js[1] == js[2], tokens=len(js[0]), equals_cpu_record=js[0] == expj)
+            check("bitexact", cs[0] == cs[1] == cs[2] and len(cs[0]) > 0, chat_runs_identical=cs[0] == cs[1] == cs[2], tokens=len(cs[0]))
+            check("bitexact", all(r is None for r in resumes), fresh_prefill_each_time=all(r is None for r in resumes), resume_lines=resumes)
         if "sampled" in phases:
             ids3, _ = load_record("acceptance-chat")
             k = "temperature=0.7 top_p=0.8 top_k=20"

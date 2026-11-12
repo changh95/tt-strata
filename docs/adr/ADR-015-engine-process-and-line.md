@@ -23,10 +23,16 @@ Status: Accepted (the owner approved the M1 plan on 2026-11-11). The first line 
    The BF4 expert cache key hashes the mesh and physical ids, so the line is chosen before the cache is built.
 6. **Requests the engine refuses with `ERR` instead of serving wrongly:** `GENI`, `logprobs > 0`, `logit_bias`, penalties with temperature 0, ids outside the vocabulary, prompt + max_new over the context. `top_k` above 32 is clamped to 32 with a note on stderr (the demo's device sampler limit).
 
+7. **The engine's own life line (added 2026-11-12, found at stage E).** Strata's server starts the engine with `PR_SET_PDEATHSIG = SIGKILL` (`serve/lifeline.py`): a server that dies by `kill -9` or a crash kills the engine at once, and a mesh that is never closed is the worst way to end a process that holds four chips with the fabric enabled (a reset after it would be tray-wide and is not ours to run). The server is not ours to change; the engine is. `tt/engine/engine_lifeline.py` sets the parent-death signal to SIGTERM (the path that cancels the request, closes the mesh and exits), a thread watches the parent pid (a Python signal handler cannot run while the main thread sits in a device call), and a deadline (120 s, `TT_ENGINE_TERM_GRACE_S`) kills the process itself if the graceful end has not finished, so the server's guarantee that the engine never outlives it stays. `TT_ENGINE_LIFELINE=0` switches it off.
+
 ## Consequences
 - The demo's own server, launcher and HTTP layer are not used; the session, chain and mesh code are (stage E).
-- Whether the demo accepts our profile and descriptor on tray 2 is not known until bring-up (stage D): the fields come from reading `hardware_profiles.py` and `physical_route.py`, not from a run.
-- Each mesh open and close resets the Ethernet cores of the four chips, including the 8 links that lead to other trays (R15). Every device step on a line waits for the owner's word that the other tray owners were told.
+- Each mesh open and close resets the Ethernet cores of the four chips, including the 8 links that lead to other trays (R15). Every device step on a line waited for the owner's word that the other tray owners were told (given 2026-11-12).
+
+## Verified on the device (2026-11-12, `docs/tt/evidence/`, `docs/progress.md`)
+The demo accepts our profile and the `count: 2` descriptor (validate, then a 1x4 mesh that opens in 13.9 s and closes without errors); its device tests pass except one that compares a frozen copy of an old softplus with the improved stock op; real layers match the demo's torch oracle (PCC 0.99 and above); the whole BF4 cache builds in 11 minutes.
+The engine, started the way Strata's server starts it: start-up replay passes, the `json` record is reproduced 96/96, STOP in 49 ms (decode) and 0.205 s (inside a 32,000-token prefill), `PP` lines at most 0.2 s apart, a repeated request resumes its prefix, one `ERR` per refused request, QUIT and SIGTERM end it with exit code 0 and the chips are free at once.
+Strata's real, unmodified server in front of it (HTTP): a chat request is answered correctly (greedy, streamed, and with the server's own sampling defaults and penalties); the server stopped by SIGTERM takes the engine with it; the server killed with `kill -9` ends the engine gracefully in 1.2 s (decision 7); `--idle-unload` frees the chips after the idle time and the next request loads the engine again (105 s).
 
 ## Verified so far (device-free)
 `tt/tests/test_chip_exec.py` (8), `test_engine_protocol.py` (33, a real process with the fake backend), `test_engine_server.py` (6, Strata's real `serve/server.py` in front of our exe: handshake, a full request, the stop token, sampling keys, logprobs -> HTTP 400,
