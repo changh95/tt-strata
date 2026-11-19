@@ -1,0 +1,5 @@
+- [Owner preferences](owner-preferences.md) — Korean chat, English artifacts; goal = engine runs (not model quality); push policy (`track` only)
+- [Project state](project-state.md) — M1 done on a 4-chip line; targets after the Galaxy (one p150a; QuietBox2 with Qwen and DeepSeek)
+- [Model scope and weights](model-scope.md) — Qwen3.8-Flash-Next now, DeepSeek V4.1-Flash later; packs vs original checkpoint
+- [Recon facts](recon-facts.md) — how Strata launches an engine, upstream demo location, IOMMU / pinning, speed baseline
+- [Hosts](hosts.md) — Galaxy era over; per-host rewrite of chip config, lease tool and guards; x1 links are not a perf target

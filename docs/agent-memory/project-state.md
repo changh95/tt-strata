@@ -1,0 +1,6 @@
+# Project state (as of 2026-11-19)
+
+- **M0** done (tag `m0`). **M1** done (tag `m1`, 2026-11-12): Strata's unmodified server drives our engine (`tt/engine/`) serving Qwen3.8-Flash-Next (all 512 experts, BF4 experts from the demo's converter) on a 1x4 line of Blackhole chips, TP 4, fabric 1D, context ≤ 32,704. Startup replay 96/96; GSM8K 49/50 (G7); repeats identical (G8); G6 short-context quality missed (top-1 87.37 %, KL 0.142 vs thresholds 92 % / 0.06) and reported. 32K prefill 42.4 s, decode ~40 tok/s on x1 links (reference only). Setup guide `docs/TT_BLACKHOLE.md`, log `docs/progress.md`.
+- Known: the demo's own `test_gdn_rows_device` fails at this tt-metal tag (frozen softplus copy vs improved stock softplus); the test is not edited.
+- **Next (docs/phases.md, "Owner requirements 2026-11-19"):** T1 = one p150a must run Qwen3.8-Flash-Next (tiered experts, pulls M2 single-chip forward, M5 speed table on that machine); T2 = QuietBox2 must run Qwen (M1 route, new line profile, BF4 cache rebuilt) and DeepSeek V4.1-Flash (Phase 2, host tier required from the start). Order: bring-up → T2 Qwen → T1 Qwen → packs as needed → T2 DeepSeek.
+- 2026-11-12: the Galaxy working tree was deleted; restored from `track` (nothing was uncommitted).

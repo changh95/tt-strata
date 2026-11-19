@@ -111,3 +111,7 @@ the host CPU, streamed layer by layer, teacher-forced; Ref A' = the same for the
 workers are idle.
 Every perf report: chips, link widths, mode, context length, drafter, decode tok/s at 1K/32K/128K/256K (speculative
 on/off), TTFT for 32K and 256K prompts, a per-token time split.
+
+## Agent memory
+Durable notes for Claude Code (owner preferences, project state, lessons) are in `docs/agent-memory/` — read `MEMORY.md` there at the start of a session and keep it updated (no machine identifiers, see its README).
+@docs/agent-memory/MEMORY.md
