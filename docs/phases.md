@@ -135,3 +135,30 @@ experts (top-6) + 1 shared, attention with 1 KV head of dim 512 plus a sliding w
 (110.6 GB, host gather), DSpark drafter. Tray 2 (255 GiB) holds the Coder pack in bfp4_b (about 151 GiB); the full model needs a host tier.
 tt-metal has V4 prefill code only (no V4.1, Engram or DSpark). The Strata protocol differs for this engine (ds4). Until this phase starts,
 the only obligations are the design constraints in ADR-013.
+
+## Owner requirements 2026-11-19: target hardware after the Galaxy
+Context: the working tree on the Galaxy was deleted on 2026-11-12 and restored from `track` (M1, tag `m1`) with nothing uncommitted.
+Work moves to two machines; tray 2 rules (R-list, `CLAUDE.md`, hooks, `tt/config/chips.yaml`, `tt/engine/engine_profiles.py`) are rewritten
+per host before any device is opened (lease tool and guards stay, only the allowed chips change).
+
+| Target | Hardware | Must run |
+| --- | --- | --- |
+| T1 | one **p150a** (Blackhole, 32 GB DRAM, PCIe Gen5 x16) in a desktop with an RTX 5090 | **Qwen3.8-Flash-Next** |
+| T2 | **QuietBox2** (chip count and Ethernet topology to be confirmed at bring-up; planned as 4 Blackhole chips) | **Qwen3.8-Flash-Next** and **DeepSeek V4.1-Flash** |
+
+T1, Qwen on one p150a (required; this pulls the single-chip work of M2 and the hand-off of M5 forward):
+- One chip cannot hold the BF4 experts (~69 GB), so this is the tiered path of M2: hot experts resident, cold experts read from pinned
+  host memory by the MoE kernels (ADR-004), placement from routing traces. x16 is the link this design was meant for (the Galaxy only had x1/x8).
+- Acceptance: the M1 acceptance list on one p150a (unmodified server, protocol, startup replay, gates G6-G8 reported) plus the M5 speed table
+  (1K/4K/32K tokens at least) measured on this machine. Host RAM and pin limits of the desktop are checked first (R-list entry for the new host).
+- The RTX 5090 is not used by the engine. It may run Strata's own CUDA build as a same-machine reference for the speed table (labelled as such).
+
+T2, QuietBox2 (required):
+- Qwen3.8-Flash-Next: the M1 route (all experts resident, TP over a connected 1x4 line). New line profile for this machine; the BF4 cache is
+  rebuilt because it binds to the line. Acceptance: M1 acceptance list on T2.
+- DeepSeek V4.1-Flash: Phase 2 below, with T2 as its target instead of tray 2. 4 x 32 GB = 128 GB of device DRAM is below even the Coder pack in
+  bfp4_b (~151 GiB), so a host tier is required from the start (cold experts and Engram on the host), sharing the tiered machinery of T1.
+  The Phase 2 plan is written against T2 and approved before work starts (ADR-013 constraints still apply).
+
+Order: host bring-up (T1, T2) -> T2 Qwen (re-run M1) -> T1 Qwen tiered (M2 single-chip) -> M1.5 packs as needed -> T2 DeepSeek (Phase 2).
+
