@@ -70,7 +70,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", required=True)
     ns = p.parse_args(argv)
     profile = ns.profile or H.detect().name
-    cfg = build(profile, ns.tokenizer, ns.checkpoint, ns.cache_root, ns.backend, ns.port, ns.allocated_context, ns.log, cpus=ns.cpus)
+    # absolute paths: the server opens `tokenizer` relative to its own cwd (serve/server.py:10182-10188), the engine runs in `cwd`
+    absolute = lambda s: str(Path(s).expanduser().resolve())  # noqa: E731
+    cfg = build(profile, absolute(ns.tokenizer), absolute(ns.checkpoint), absolute(ns.cache_root), ns.backend, ns.port, ns.allocated_context,
+                absolute(ns.log) if ns.log else None, cpus=ns.cpus)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

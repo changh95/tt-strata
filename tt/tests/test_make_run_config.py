@@ -56,3 +56,16 @@ def test_cli_writes_valid_json_and_the_server_parses_it(tmp_path):
     server.split_joined_args(parsed)
     assert parsed["exe"] == c["exe"] and parsed["args"] == c["args"]
     assert server.engine_nice(server.child_env(parsed)) == 0    # the run-config's env reaches the nice decision (serve/server.py:1203, 4431)
+
+
+def test_cli_writes_absolute_paths(tmp_path):
+    # the server opens `tokenizer` relative to its own cwd and the engine runs in the config's cwd: a relative path breaks one of them
+    out = tmp_path / "cfg.json"
+    r = subprocess.run([sys.executable, str(ROOT / "tt/serve/make_run_config.py"), "--profile", "tt-quietbox-2", "--tokenizer", "tok",
+                        "--checkpoint", "ck", "--cache-root", "cache", "--log", "logs/e.log", "--out", str(out)],
+                       capture_output=True, text=True, cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+    c = json.loads(out.read_text())
+    assert c["tokenizer"] == str(tmp_path / "tok") and c["log"] == str(tmp_path / "logs/e.log")
+    a = c["args"]
+    assert a[a.index("--checkpoint") + 1] == str(tmp_path / "ck") and a[a.index("--cache-root") + 1] == str(tmp_path / "cache")

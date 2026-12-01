@@ -1,0 +1,35 @@
+{
+ "date": "2026-12-02",
+ "stage": "T2 C4: the BF4 routed-expert cache, built by the demo's own builder (--prepare-only)",
+ "host": "T2 QuietBox 2 (4 Blackhole chips, tt-quietbox-2, 1x4 line)",
+ "checkpoint": "f5d08274bafd",
+ "runs": [
+  {
+   "command": "tt/tools/run_demo_mode.sh t2-c4-prepare-1 1800 prepare --stage-limit 1",
+   "inventory": "after-bf4-cache-inventory-missing-49",
+   "staged": ["backbone-00"],
+   "seconds_per_layer": [6.8],
+   "wall_s": 15
+  },
+  {
+   "command": "tt/tools/run_demo_mode.sh t2-c4-prepare-2 3600 prepare",
+   "inventory": "after-bf4-cache-inventory-missing-48",
+   "staged": "backbone-01 .. backbone-47 and mtp-00 (48)",
+   "seconds_per_layer": {"min": 6.5, "max": 8.4, "mean": 7.0, "sum": 337},
+   "admission": "expert 511 of backbone layer 0 compared, 2,764,800 bytes, 0.006 s",
+   "missing_after": 0,
+   "wall_s": 349
+  }
+ ],
+ "cache": {
+  "size": "65G (du -sh)",
+  "layers": "48 backbone + 1 MTP",
+  "key_dir": "8e711cb21749eaf557bd7d482e9bab6698f95c51b29dc5082717632a28d1cfb5",
+  "key_note": "the same key as the Galaxy line's cache (docs/tt/evidence/m1-d4-d5-2026-11-12.json). The key hashes the mesh shape, the device ids as the process sees them (device.get_device_ids(), ttnn/contracts.py:197-200), the DRAM bank ring order, the routed shape and the encoding (`BF4CacheIdentity`, ttnn/bf4.py:614-722); not the tray position."
+ },
+ "galaxy_comparison": "Galaxy line: 12.9-14.0 s per layer, 11 min of builder time for 49 layers; here 6.5-8.4 s, 5.7 min",
+ "disk_free_before_gb": 2451,
+ "cleanup_errors": [],
+ "holders_of_dev_tenstorrent_after": [],
+ "raw": "strata-data/probes/t2-c4-prepare-{1,2}.{out,err,start}"
+}

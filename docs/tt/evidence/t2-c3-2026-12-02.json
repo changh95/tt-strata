@@ -1,0 +1,81 @@
+{
+ "date": "2026-12-02",
+ "stage": "T2 C3: real model layers against the demo's torch oracle (GDN 0/46, QSA 3/47; then layer 0 and 3 and the MoE with the routed experts from the BF4 cache)",
+ "host": "T2 QuietBox 2 (4 Blackhole chips, tt-quietbox-2, 1x4 line)",
+ "checkpoint": "f5d08274bafd (145/145 files SHA-256 verified by the demo's downloader)",
+ "command": "DEMO_PYTEST_ARGS=-s tt/tools/run_demo_tests.sh t2-c3-gdn-qsa 1800 test_gdn_tp.py test_qsa_tp.py",
+ "result": {
+  "passed": 4,
+  "failed": 0,
+  "pytest_s": 28.42,
+  "wall_s": 32
+ },
+ "pcc_floor": "0.99 for both (tests/pcc_thresholds.json)",
+ "pcc": {
+  "test_gdn_tp layer 0": [
+   0.999985,
+   0.999973,
+   0.99998,
+   0.999982
+  ],
+  "test_gdn_tp layer 46": [
+   0.999988,
+   0.99998,
+   0.999987,
+   0.999979
+  ],
+  "test_qsa_tp layer 3": [
+   0.99999,
+   0.999966,
+   0.999944,
+   0.999958,
+   0.999949,
+   0.999938
+  ],
+  "test_qsa_tp layer 47": [
+   0.999985,
+   0.999928,
+   0.999974,
+   0.99997,
+   0.999943,
+   0.999894
+  ]
+ },
+ "galaxy_comparison": "the GDN values equal the Galaxy line's to six decimals (docs/tt/evidence/m1-d4-d5-2026-11-12.json); the Galaxy run did not keep the QSA values",
+ "holders_of_dev_tenstorrent_after": [],
+ "raw": "strata-data/probes/t2-c3-gdn-qsa.{out,err}",
+ "part2": {
+  "command": "DEMO_PYTEST_ARGS=-s tt/tools/run_demo_tests.sh t2-c3-layer-moe 2400 test_layer_tp.py test_moe_tp.py (after C4 built the BF4 cache)",
+  "result": {
+   "passed": 7,
+   "failed": 0,
+   "pytest_s": 56.05,
+   "wall_s": 60
+  },
+  "pcc_floor": "test_layer_tp 0.98 (injection 0.95), test_moe_tp 0.98 (tests/pcc_thresholds.json)",
+  "pcc": {
+   "test_layer_tp layer 0 (GDN + MoE)": [
+    "0.998777, injection 0.996368",
+    "0.994014, injection 0.984886",
+    "0.989675, injection 0.974952"
+   ],
+   "test_layer_tp layer 3 (QSA + MoE)": [
+    "0.999442, injection 0.999431",
+    "0.999638, injection 0.999631",
+    "0.999461, injection 0.999447"
+   ],
+   "test_moe_tp layer 0 rows": [
+    0.987106,
+    0.98603,
+    0.989072
+   ],
+   "test_moe_tp slabs 512 and 2048": [
+    0.986399,
+    0.986678
+   ]
+  },
+  "galaxy_comparison": "all 11 values equal the Galaxy line's to six decimals, as do the selected experts (docs/tt/evidence/m1-d4-d5-2026-11-12.json)",
+  "holders_of_dev_tenstorrent_after": [],
+  "raw": "strata-data/probes/t2-c3-layer-moe.{out,err}"
+ }
+}

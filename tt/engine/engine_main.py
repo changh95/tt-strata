@@ -128,6 +128,8 @@ def demo_environment(ns: argparse.Namespace) -> None:
     # and the pinned tree: a shell may carry another tt-metal (this host has one); the runtime reads TT_METAL_RUNTIME_ROOT first (rtoptions.cpp:357)
     os.environ["TT_METAL_HOME"] = e["TT_METAL_HOME"]
     os.environ["TT_METAL_RUNTIME_ROOT"] = e["TT_METAL_HOME"]
+    # and no pinned uploads: a pin of the checkpoint's file mapping can loop in the kernel where no signal but SIGKILL ends it (docs/incidents/2026-12-02.md)
+    os.environ[demo_env.PIN_LIMIT_VAR] = e[demo_env.PIN_LIMIT_VAR]
 
 
 def run_score(ns: argparse.Namespace, backend, log) -> int:

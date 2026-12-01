@@ -475,6 +475,19 @@ def test_the_interpreter_check_compares_environments_not_resolved_binaries(tmp_p
     assert M.runs_under(str(Path(sys.prefix) / "bin" / "python"))
 
 
+def test_the_engine_forces_no_pinned_uploads_whatever_the_parent_set(tmp_path, monkeypatch):
+    """A pinned upload of the checkpoint's file mapping looped in the kernel for 40 min (docs/incidents/2026-12-02.md): the engine sets the
+    pin cache limit to 0 even when the parent's environment carries another value."""
+    import argparse
+    import engine_main as M
+    env = {"TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES": "4294967296"}
+    monkeypatch.setattr(os, "environ", env)
+    ns = argparse.Namespace(hardware_profile="tt-quietbox-2", cache_root=str(tmp_path), mesh_descriptor=None)
+    M.demo_environment(ns)
+    assert env["TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES"] == "0"
+    assert env["TT_VISIBLE_DEVICES"] == "0,1,2,3"
+
+
 def test_the_engine_switches_interpreter_at_most_once(tmp_path):
     other = tmp_path / "python_env" / "bin"
     other.mkdir(parents=True)

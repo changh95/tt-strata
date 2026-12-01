@@ -32,6 +32,7 @@ DATA = paths.DATA
 SERVER = f"{paths.DEMO_PKG}.tools.qwen38_chat_server"
 DEMO_TESTS = str(paths.DEMO_REL / "tests")
 ACCEPTANCE_RECORDS = paths.ACCEPTANCE_RECORDS
+PIN_LIMIT_VAR = "TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES"            # rtoptions.cpp:671-695, default 4 GiB (rtoptions.hpp:284)
 
 
 def env(cache_root: Path, run_dir: Path, profile: H.HostProfile, threads: int = 4, op_timeout_s: int = 600,
@@ -47,6 +48,11 @@ def env(cache_root: Path, run_dir: Path, profile: H.HostProfile, threads: int = 
         "TT_METAL_LOGS_PATH": str(run_dir / "metal-logs"),
         "TMPDIR": str(run_dir / "tmp"),
         "TT_METAL_OPERATION_TIMEOUT_SECONDS": str(op_timeout_s),    # a hung device operation raises instead of blocking for ever (ttnn device.cpp:474-494)
+        # No pinned host memory for tensor uploads (docs/incidents/2026-12-02.md). With a translating IOMMU, uploads over 32 MB pin the host
+        # buffer read-only (tensor_apis.cpp:38-44, 169-199); the demo's checkpoint tensors borrow safetensors' private file mapping, and the
+        # long-term pin of that copy-on-write mapping looped in the kernel for 40 min (pin_user_pages -> __split_huge_pmd). A limit of 0 makes
+        # every pin attempt return null before the ioctl (pinned_memory_cache.cpp:115-122, 264-266), so uploads take the copy path, as on the Galaxy.
+        PIN_LIMIT_VAR: "0",
         "PYTHONPATH": f"{TT_METAL}:{REPO / 'tt' / 'engine'}",
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",

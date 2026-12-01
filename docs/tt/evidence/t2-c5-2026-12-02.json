@@ -1,0 +1,38 @@
+{
+ "date": "2026-12-02",
+ "stage": "T2 C5: the demo's acceptance replay (gate G5), MTP off",
+ "host": "T2 QuietBox 2 (4 Blackhole chips, tt-quietbox-2, ring opened as the 1x4 line 0-1-2-3)",
+ "first_attempt": {
+  "run": "t2-c5-acceptance",
+  "result": "livelock in the driver's PIN_PAGES ioctl during the target build; killed with SIGKILL after 40 min, chips reset with tt-smi -r",
+  "incident": "docs/incidents/2026-12-02.md"
+ },
+ "command": "tt/tools/run_demo_mode.sh t2-c5-acceptance-2 3600 acceptance (TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0 from tt/serve/demo_env.py)",
+ "result": {
+  "gate_pass": true,
+  "gate_prompt": "json",
+  "json_matched": "96/96",
+  "code_matched": "96/96",
+  "divergence_index_of_the_others": {"chat": 26, "fact": 15, "list": 46, "math": 63, "multilingual": 39, "prose": 13, "refactor": 24, "sky": 19, "story": 6, "summary": 34},
+  "galaxy_comparison": "the same divergence index for every record as the Galaxy line's D6 run (docs/progress.md, 2026-11-12)",
+  "decode_tokens_per_second": "39.4-40.4 (reference only: short context, no performance claim)",
+  "prefill_seconds": "0.18-0.64 for 37-434 tokens",
+  "route": [0, 1, 2, 3],
+  "route_ring_walk_agrees": true,
+  "mesh_closed": true,
+  "cleanup_errors": []
+ },
+ "start_up_seconds": {
+  "mesh_open": 3.9,
+  "bf4_cache_inventory": 28.0,
+  "target_build": 15.3,
+  "warm_passes_and_hooks": 249.4,
+  "to_replay": 283.0,
+  "replay": 29.2,
+  "total": 312.3,
+  "note": "first start on this host: the component (5.6G) and model-I/O (3.0G) caches were written during it; uploads take the copy path (pinned uploads off). Galaxy line, first full start: 527 s."
+ },
+ "wall_s": 315,
+ "holders_of_dev_tenstorrent_after": [],
+ "raw": "strata-data/probes/t2-c5-acceptance-2.{out,err,start}; strata-data/tt-cache/runs/demo-acceptance-tt-quietbox-2-20261201T165253Z/{result.json,acceptance.json,phase-markers.jsonl}"
+}
