@@ -1,6 +1,6 @@
 # Phases
 
-**Status 2026-12-02: the M1 acceptance passes on T2, the QuietBox 2 (stages A-D of the T2 bring-up done; E, the host tier measurements, open).**
+**Status 2026-12-02: the M1 acceptance passes on T2, the QuietBox 2 (stages A-E of the T2 bring-up done).**
 Strata's unmodified server runs in front of our engine on the 4 chips of the QuietBox 2 (demo profile `tt-quietbox-2`, the ring opened as the
 1x4 line) and answers correctly. G5, G8 and G9 pass; G7 is 49 of 50; G6 is reported (87.37% / 0.1420). Every layer PCC, every acceptance
 divergence point and every G6 segment equals the Galaxy's. Two host problems were found and fixed: the driver's pin of the checkpoint's file
@@ -195,4 +195,5 @@ Results (2026-12-02; `docs/progress.md` has each step with its evidence):
   PIN_PAGES livelock was found and pinned uploads were turned off (`docs/incidents/2026-12-02.md`).
 - **D done.** `engine_smoke.py` all phases (start 82 s, 32K prompt 42.4 s), SIGTERM 1.2 s; `server_e2e.py`: Paris over HTTP, `kill -9` handled in
   1.2 s, idle unload; G7 49/50; G6 87.37% / 0.1420; reference speed in `docs/tt/evidence/t2-d4-speed-2026-12-02.json`.
-- **E open.**
+- **E done** (`docs/tt/host-t2.md`): read-only and non-contiguous pins work, pins up to 1 GiB in under 0.5 ms; 7.2 GB/s host read per chip
+  (Gen4 x4, all four chips, one at a time); driver pins are not limited by memlock. Not measured: four chips reading at once.

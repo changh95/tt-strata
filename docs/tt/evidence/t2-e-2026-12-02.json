@@ -1,0 +1,206 @@
+{
+ "date": "2026-12-02",
+ "stage": "T2 E1-E3: host tier facts for T1 and DeepSeek (pins, host-read bandwidth, memlock)",
+ "host": "T2 QuietBox 2: 4 Blackhole chips, each on PCIe Gen4 x4; IOMMU DMA-FQ (translating); KMD 2.11.0; kernel 6.17; Ryzen 7 9700X, 249 GB RAM",
+ "e1_pins": {
+  "tool": "tt/bench/pin_probe.c (gcc -O2 -I/usr/src/tenstorrent-2.11.0), PIN_PROBE_NODE=0, anonymous memory written before the pin, every run under timeout -s KILL",
+  "results": [
+   {
+    "step": "ro_probe",
+    "mib": 4,
+    "flags": 8,
+    "errno": 0,
+    "phys": "0xff800000",
+    "pin_ms": 0.017,
+    "thp_mib": 4.0
+   },
+   {
+    "step": "plain_4k_pages",
+    "mib": 4,
+    "flags": 0,
+    "errno": 0,
+    "phys": "0xff000000",
+    "pin_ms": 0.09,
+    "thp_mib": 0.0
+   },
+   {
+    "step": "ladder",
+    "mib": 2,
+    "flags": 0,
+    "errno": 0,
+    "phys": "0xffc00000",
+    "pin_ms": 0.02,
+    "thp_mib": 2.0
+   },
+   {
+    "step": "ladder",
+    "mib": 4,
+    "flags": 0,
+    "errno": 0,
+    "phys": "0xff800000",
+    "pin_ms": 0.008,
+    "thp_mib": 4.0
+   },
+   {
+    "step": "ladder",
+    "mib": 16,
+    "flags": 0,
+    "errno": 0,
+    "phys": "0xfd000000",
+    "pin_ms": 0.013,
+    "thp_mib": 16.0
+   },
+   {
+    "step": "ladder",
+    "mib": 64,
+    "flags": 0,
+    "errno": 0,
+    "phys": "0xf8000000",
+    "pin_ms": 0.037,
+    "thp_mib": 64.0
+   },
+   {
+    "step": "ladder",
+    "mib": 256,
+    "flags": 0,
+    "errno": 0,
+    "phys": "0x90000000",
+    "pin_ms": 0.113,
+    "thp_mib": 256.0
+   },
+   {
+    "step": "ladder",
+    "mib": 1024,
+    "flags": 0,
+    "errno": 0,
+    "phys": "0x40000000",
+    "pin_ms": 0.461,
+    "thp_mib": 1024.0
+   }
+  ],
+  "reading": "the read-only flag works and a pin need not be physically contiguous (both refused on the Galaxy's identity domain); one pin of 1 GiB takes 0.46 ms; the returned addresses (IOMMU addresses) are all below 4 GiB. Sizes above 1 GiB were not tried (the approved range)."
+ },
+ "e2_host_read": {
+  "tool": "tt/bench/host_read_bench.cpp (tt/bench/build_host_read.py), 64 pins of 2 MiB = 128 MiB pool, 16 KiB reads, 4 GiB per point; one board visible (TT_VISIBLE_DEVICES=0,1 or 2,3): with a single p300 chip visible UMD calls the cluster CUSTOM and refuses without a mesh descriptor",
+  "tt_metal_params": "max_pins 4294967295, max_total_pin_size unlimited, can_map_to_noc true, supports_read_only true",
+  "chip0": [
+   {
+    "cores": 1,
+    "batch": 1,
+    "gb_per_s": 5.262,
+    "samples_ok": true
+   },
+   {
+    "cores": 1,
+    "batch": 4,
+    "gb_per_s": 6.636,
+    "samples_ok": true
+   },
+   {
+    "cores": 1,
+    "batch": 8,
+    "gb_per_s": 6.896,
+    "samples_ok": true
+   },
+   {
+    "cores": 2,
+    "batch": 1,
+    "gb_per_s": 7.243,
+    "samples_ok": true
+   },
+   {
+    "cores": 2,
+    "batch": 4,
+    "gb_per_s": 7.196,
+    "samples_ok": true
+   },
+   {
+    "cores": 2,
+    "batch": 8,
+    "gb_per_s": 7.197,
+    "samples_ok": true
+   },
+   {
+    "cores": 4,
+    "batch": 1,
+    "gb_per_s": 7.242,
+    "samples_ok": true
+   },
+   {
+    "cores": 4,
+    "batch": 4,
+    "gb_per_s": 7.194,
+    "samples_ok": true
+   },
+   {
+    "cores": 4,
+    "batch": 8,
+    "gb_per_s": 7.197,
+    "samples_ok": true
+   },
+   {
+    "cores": 8,
+    "batch": 1,
+    "gb_per_s": 7.196,
+    "samples_ok": true
+   },
+   {
+    "cores": 8,
+    "batch": 4,
+    "gb_per_s": 7.193,
+    "samples_ok": true
+   },
+   {
+    "cores": 8,
+    "batch": 8,
+    "gb_per_s": 7.194,
+    "samples_ok": true
+   }
+  ],
+  "chips_1_to_3": {
+   "chip1": [
+    [
+     2,
+     7.197,
+     true
+    ],
+    [
+     4,
+     7.195,
+     true
+    ]
+   ],
+   "chip2": [
+    [
+     2,
+     7.197,
+     true
+    ],
+    [
+     4,
+     7.197,
+     true
+    ]
+   ],
+   "chip3": [
+    [
+     2,
+     7.197,
+     true
+    ],
+    [
+     4,
+     7.196,
+     true
+    ]
+   ]
+  },
+  "reading": "7.2 GB/s per chip from 2 cores up, the same on all four chips (one at a time): about 91% of the 7.88 GB/s of a Gen4 x4 link. One core: 5.3 (batch 1) to 6.9 (batch 8) GB/s. All four chips at once was not measured: the bench opens one device and the rule is one device process at a time."
+ },
+ "e3_memlock_ram": {
+  "memlock": "ulimit -l = 32678608 KiB (31.2 GiB)",
+  "driver_accounting": "KMD 2.11.0 has no locked_vm/pinned_vm accounting (grep of /usr/src/tenstorrent-2.11.0/*.c), so its pins are not limited by RLIMIT_MEMLOCK; RAM is the limit",
+  "ram": "249 GB total"
+ },
+ "raw": "strata-data/probes/t2-e1-pin.{jsonl,err}, t2-e2-hostread-chip{0,1,2,3}.{jsonl,err}"
+}
