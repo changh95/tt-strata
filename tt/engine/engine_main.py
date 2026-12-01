@@ -1,9 +1,9 @@
 """Entry point of the engine process: `strata-tt-engine --serve [options]` (the `exe` of a Strata run-config, ADR-015).
 
 The process the server starts must itself be the engine (the server's lifeline signals only that pid, docs/tt/protocol.md section 1).
-For a device backend this process first leases the chips, pins the CPUs and enters the namespace sandbox through `chip exec`
-(a process replacement, no fork), and then runs again as the engine. The two steps are one invocation of the same script:
-the first has no TT_CHIP_LEASE_ID in its environment and replaces itself; the second serves.
+For the demo backend the process replaces itself (exec, the pid stays) with the demo's interpreter when it was started by
+another one, pins itself to its CPUs and sets the demo's environment before ttnn is imported. There is no lease and no sandbox
+(ADR-017): every chip of the box belongs to this engine, and one device process runs at a time.
 """
 from __future__ import annotations
 
@@ -17,7 +17,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "tools"))
 
-DEFAULT_DEMO_PYTHON = "/home/ttuser/experiments/strata-deps/tt-metal/python_env/bin/python"
+import host_profiles as H  # noqa: E402
+import paths  # noqa: E402
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -25,19 +26,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--serve", action="store_true", help="the flag Strata's server always passes")
     p.add_argument("--backend", choices=("fake", "demo"), default="demo")
     p.add_argument("--context", type=int, default=None, help="tokens per request (prompt + new); default: the backend's")
-    p.add_argument("--lease-chips", help="comma-separated BDFs to lease through `chip exec` (required for the demo backend)")
-    p.add_argument("--lease-cores", type=int, default=None, help="physical cores of the CPU pool (default: host.yaml)")
-    p.add_argument("--chip-config-dir", help="chip config directory (tests)")
-    p.add_argument("--python", default=os.environ.get("STRATA_TT_PYTHON", DEFAULT_DEMO_PYTHON), help="interpreter for the demo backend (it must import ttnn)")
+    p.add_argument("--cpus", help="CPUs the engine pins itself to, e.g. 1-7,9-15 (default: all but core 0 and its SMT siblings)")
+    p.add_argument("--python", default=os.environ.get("STRATA_TT_PYTHON", str(paths.DEMO_PYTHON)), help="interpreter for the demo backend (it must import ttnn)")
     d = p.add_argument_group("demo backend")
-    d.add_argument("--hardware-profile", help="a line profile of tt/engine/engine_profiles.py, e.g. tray2-41-45-46-47")
+    d.add_argument("--hardware-profile", help=f"the demo's hardware profile, one of {', '.join(sorted(H.PROFILES))} (tt/engine/host_profiles.py)")
     d.add_argument("--checkpoint", help="directory of the 131 shards at the demo's pinned revision")
     d.add_argument("--cache-root", help="the demo's cache root (BF4 expert cache, component caches, JIT cache)")
     d.add_argument("--quant-store", help="the quantized routed-expert store (ADR-016, tt/quant/): the experts come from it and the BF4 cache root is bf4-experts-<its directory name>")
     d.add_argument("--replay-gate", choices=("require", "report"), default="require",
                    help="require: the start-up replay (the demo's greedy records) must reproduce the json record 96/96 or the engine does not start; report: log the result and serve anyway (diagnosis)")
     d.add_argument("--allocated-context", type=int, default=32768, help="tokens of KV the chain allocates (usable: this minus 64)")
-    d.add_argument("--mesh-descriptor", default=str(HERE.parent / "serve" / "line-1x4-2links.textproto"))
+    d.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own, next to the demo's hardware_profiles.py)")
     d.add_argument("--score", help="instead of serving: teacher-force the items of this file (quality set or JSONL, see tt/ref/ref_a.py) and write the quality TSV")
     d.add_argument("--score-out", help="TSV path for --score (Ref A's format: tools/quant_quality.py compare reads it)")
     d.add_argument("--score-max-tokens", type=int, help="cut every item to this many tokens")
@@ -55,6 +54,8 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--fake-close-error", help="close() reports this error (the engine must then exit non-zero)")
     f.add_argument("--fake-close-hang-s", type=float, default=0.0, help="close() sleeps this long (a mesh that does not close: the engine's deadline must end the process)")
     f.add_argument("--fake-ascii", action="store_true", help="tokens are letters a-z (byte ids), for tests with a byte tokenizer")
+    f.add_argument("--fake-start-cleanup-s", type=float, default=0.0, help="an interrupted start() cleans up for this long (a second signal must not cut it)")
+    f.add_argument("--fake-plan-fail", action="store_true", help="plan() raises (the request must still get one terminator)")
     return p
 
 
@@ -67,25 +68,40 @@ def make_backend(ns: argparse.Namespace):
         return FakeBackend(token_ms=ns.fake_token_ms, prefill_ms_per_token=ns.fake_prefill_ms, eos_after=ns.fake_eos_after,
                            fail_at=ns.fake_fail_at, hang_after_chunks=ns.fake_hang_after_chunks, hang_s=ns.fake_hang_s,
                            noise=ns.fake_noise, start_s=ns.fake_start_s, eos=ns.fake_eos_id, ascii_tokens=ns.fake_ascii, close_error=ns.fake_close_error,
-                           close_hang_s=ns.fake_close_hang_s, **kw)
-    from engine_demo import DemoBackend                     # imports ttnn: only inside a leased process
+                           close_hang_s=ns.fake_close_hang_s, start_cleanup_s=ns.fake_start_cleanup_s, plan_fail=ns.fake_plan_fail, **kw)
+    from engine_demo import DemoBackend                     # imports ttnn only when the device runtime opens
     return DemoBackend(ns)
 
 
-def relaunch_under_lease(ns: argparse.Namespace, argv: list[str]) -> int:
-    import chiplib
-    if not ns.lease_chips:
-        print("strata-tt-engine: the demo backend needs --lease-chips BDF[,BDF...] (it never opens a chip outside `chip exec`)", file=sys.stderr)
+def pin_cpus(ns: argparse.Namespace) -> list[int]:
+    cpus = H.parse_cpus(ns.cpus) if ns.cpus else H.default_cpus()
+    os.sched_setaffinity(0, cpus)
+    return cpus
+
+
+REEXEC_MARK = "STRATA_TT_REEXEC"
+
+
+def runs_under(python: str) -> bool:
+    """True when this process is the interpreter of the environment `python` belongs to. Compared by the environment's prefix, not by the
+    resolved binary: two virtual environments built on one base CPython resolve to the same binary (found in the review of 2026-12-01)."""
+    env_root = Path(os.path.abspath(python)).parent.parent
+    return os.path.realpath(sys.prefix) == os.path.realpath(env_root)
+
+
+def reexec_with(python: str, argv: list[str]) -> int:
+    """Replace this process (same pid: the server's signals reach the engine) by the same script under `python`, at most once."""
+    if os.environ.get(REEXEC_MARK):
+        print(f"strata-tt-engine: started again under {python} but running in {sys.prefix}: refusing to loop "
+              "(--python must be the python of the pinned checkout's python_env)", file=sys.stderr)
         return 2
-    py = ns.python if ns.backend == "demo" else sys.executable
-    inner = [a for a in argv]
-    command = [py, str(Path(__file__).resolve()), *inner]
+    os.environ[REEXEC_MARK] = "1"
     try:
-        plan = chiplib.make_plan(command, chips=[ns.lease_chips], cores=ns.lease_cores, cfg_dir=ns.chip_config_dir)
-        return chiplib.exec_run(plan, ns.chip_config_dir, note="strata-tt-engine")
-    except chiplib.ChipError as e:
-        print(f"strata-tt-engine: {e}", file=sys.stderr)
+        os.execv(python, [python, str(Path(__file__).resolve()), *argv])
+    except OSError as e:
+        print(f"strata-tt-engine: cannot start the demo interpreter {python}: {e}", file=sys.stderr)
         return 2
+    return 2                                                  # not reached
 
 
 def demo_environment(ns: argparse.Namespace) -> None:
@@ -94,16 +110,24 @@ def demo_environment(ns: argparse.Namespace) -> None:
         raise SystemExit("strata-tt-engine: ttnn was imported before the demo environment was set (it reads TT_METAL_* once, at import): refusing to continue")
     sys.path.insert(0, str(HERE.parent / "serve"))
     import demo_env
-    cache_root = Path(ns.cache_root or demo_env.DATA / "tt-cache")
+    profile = H.get(ns.hardware_profile)
+    cache_root = Path(ns.cache_root or paths.CACHE_ROOT)
     ns.cache_root = str(cache_root)                           # the device runtime reads the same value
     run_dir = cache_root / "runs" / f"engine-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
-    for k, v in demo_env.env(cache_root, run_dir).items():
+    e = demo_env.env(cache_root, run_dir, profile, mesh_descriptor=Path(ns.mesh_descriptor) if ns.mesh_descriptor else None)
+    for k, v in e.items():
         if k != "PYTHONPATH":
             os.environ.setdefault(k, v)
     for d in (run_dir / "tmp", run_dir / "metal-logs", cache_root / "jit-cache"):
         d.mkdir(parents=True, exist_ok=True)
     os.environ["STRATA_ENGINE_RUN_DIR"] = str(run_dir)        # TMPDIR and the runtime's evidence files live in one directory
-    os.environ["TT_MESH_GRAPH_DESC_PATH"] = ns.mesh_descriptor
+    # the engine owns the chips of its profile: these two are always the profile's, whatever the parent's environment held
+    os.environ["TT_VISIBLE_DEVICES"] = e["TT_VISIBLE_DEVICES"]
+    os.environ["TT_MESH_GRAPH_DESC_PATH"] = e["TT_MESH_GRAPH_DESC_PATH"]
+    ns.mesh_descriptor = e["TT_MESH_GRAPH_DESC_PATH"]
+    # and the pinned tree: a shell may carry another tt-metal (this host has one); the runtime reads TT_METAL_RUNTIME_ROOT first (rtoptions.cpp:357)
+    os.environ["TT_METAL_HOME"] = e["TT_METAL_HOME"]
+    os.environ["TT_METAL_RUNTIME_ROOT"] = e["TT_METAL_HOME"]
 
 
 def run_score(ns: argparse.Namespace, backend, log) -> int:
@@ -137,6 +161,7 @@ def run_serve(ns: argparse.Namespace) -> int:
         print(f"[tt-engine {time.monotonic() - t0:8.1f}s] {msg}", file=sys.stderr, flush=True)
 
     if ns.backend == "demo":
+        log(f"pinned to CPUs {pin_cpus(ns)}")
         demo_environment(ns)
     backend = make_backend(ns)
     import engine_lifeline as lifeline
@@ -146,27 +171,9 @@ def run_serve(ns: argparse.Namespace) -> int:
         lifeline.parent_death_signal()
         lifeline.watch_parent(deadline, log)
     if ns.score:
-        rc = 1
-        try:
-            rc = run_score(ns, backend, log)
-        finally:
-            try:
-                import chiplib
-                chiplib.record_end(rc)
-            except Exception:                                 # noqa: BLE001
-                pass
-        return rc
+        return run_score(ns, backend, log)
     eng = protocol.Engine(backend, sys.stdin, protocol.LineWriter(out), log, deadline=deadline)
-    rc = 1
-    try:
-        rc = eng.serve()
-    finally:
-        try:
-            import chiplib
-            chiplib.record_end(rc)
-        except Exception:                                     # noqa: BLE001 - logging the end must never change the exit code
-            pass
-    return rc
+    return eng.serve()
 
 
 def entry(argv: list[str]) -> int:
@@ -178,10 +185,13 @@ def entry(argv: list[str]) -> int:
         if missing:
             print(f"strata-tt-engine: the demo backend needs {' and '.join(missing)}", file=sys.stderr)
             return 2
-    needs_lease = ns.lease_chips is not None or ns.backend == "demo"
-    if needs_lease and not os.environ.get("TT_CHIP_LEASE_ID"):
-        inner = [a for a in argv]
-        return relaunch_under_lease(ns, inner)
+        try:
+            H.get(ns.hardware_profile)
+        except H.HostError as e:
+            print(f"strata-tt-engine: {e}", file=sys.stderr)
+            return 2
+        if not runs_under(ns.python):
+            return reexec_with(ns.python, list(argv))
     return run_serve(ns)
 
 

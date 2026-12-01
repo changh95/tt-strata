@@ -1,6 +1,6 @@
 # ADR-015: The engine is one process that leases its own chips; the 4-chip line is an induced path
 
-Status: Accepted (the owner approved the M1 plan on 2026-11-11). The first line (41-45-46-47) is confirmed at bring-up by the topology and profile checks.
+Status: Accepted (the owner approved the M1 plan on 2026-11-11). The first line (41-45-46-47) is confirmed at bring-up by the topology and profile checks. **The lease (`chip exec`) and the Galaxy line are superseded by ADR-017 (2026-12-01); the engine as one process, the run-config `exe` and the life line stay.**
 
 ## Context
 - Strata's server starts the engine as `[exe, "--serve", *args]` and later signals only that pid (its lifeline terminates and kills the child pid; `docs/tt/protocol.md` section 1).

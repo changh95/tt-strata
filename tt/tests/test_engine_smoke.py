@@ -9,19 +9,34 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 SMOKE = ROOT / "tt" / "tools" / "engine_smoke.py"
 ENGINE = ROOT / "tt" / "engine" / "strata-tt-engine"
-RECORDS = Path("/home/ttuser/experiments/strata-data/ref/records.jsonl")
+sys.path.insert(0, str(ROOT / "tt" / "tools"))
+import paths  # noqa: E402
+
+RECORDS = paths.DATA / "ref" / "records.jsonl"
+
+
+def fake_records(tmp_path) -> Path:
+    """The three records the phases read, in the format of Ref A's records (name, prompt_tokens, prompt + 96 greedy ids). The ids are not
+    the fake engine's tokens, so a test that compares streams with the record sees a mismatch, as it should."""
+    path = tmp_path / "records.jsonl"
+    with open(path, "w") as f:
+        for k, name in enumerate(("acceptance-json", "acceptance-chat", "acceptance-document")):
+            prompt = [1000 + 37 * k + i for i in range(40)]
+            f.write(json.dumps({"name": name, "prompt_tokens": len(prompt), "ids": prompt + [5000 + i for i in range(96)]}) + "\n")
+    return path
 
 
 def run_smoke(tmp_path, phases, extra_args=()):
     cfg = tmp_path / "cfg.json"
     cfg.write_text(json.dumps({"exe": str(ENGINE), "args": ["--backend", "fake", "--fake-token-ms", "20", *extra_args], "cwd": str(tmp_path)}))
     out = tmp_path / "report.json"
-    r = subprocess.run([sys.executable, str(SMOKE), "--config", str(cfg), "--out", str(out), "--phases", phases, "--ready-timeout", "30"],
+    records = RECORDS if RECORDS.exists() else fake_records(tmp_path)
+    r = subprocess.run([sys.executable, str(SMOKE), "--config", str(cfg), "--out", str(out), "--phases", phases, "--ready-timeout", "30", "--records", str(records)],
                        capture_output=True, text=True, timeout=120)
     return r, json.loads(out.read_text()) if out.exists() else None
 
 
-@pytest.mark.skipif(not RECORDS.exists(), reason="the demo's records are not on this machine")
+@pytest.mark.slow                                             # a whole smoke run against the fake engine
 def test_start_stop_errors_and_quit_against_the_fake_engine(tmp_path):
     r, report = run_smoke(tmp_path, "start,stop,errors,quit")
     assert report is not None, r.stdout[-800:] + r.stderr[-800:]
@@ -31,23 +46,20 @@ def test_start_stop_errors_and_quit_against_the_fake_engine(tmp_path):
     assert stop[0]["finish"] == "cancel" and stop[0]["stop_to_done_s"] < 5.0       # STOP after 5 tokens ends the request with cancel
 
 
-def test_chip_list_parser_reads_the_state_column_not_the_link_width():
-    """The first device smoke read column 4 ("x1") for the state, so the chips were never 'free'. Real `chip list` rows, including a busy one and the x8 chip."""
+def test_device_holders_reads_the_fd_links_of_proc(tmp_path):
+    """Without a lease, 'the chips are free again' means no process holds a /dev/tenstorrent node: a fake /proc with one holder and one non-holder."""
     sys.path.insert(0, str(ROOT / "tt" / "tools"))
     import engine_smoke
-    text = ("dev  bdf           link     state\n"
-            "  8  0000:41:00.0  Gen5 x1  free\n"
-            "  9  0000:42:00.0  Gen5 x1  BUSY: lease 1a2b by strata-tt-engine pid 4242\n"
-            " 13  0000:46:00.0  Gen5 x8  free  (x8)\n"
-            " 14  0000:47:00.0  Gen5 x1  BUSY: lease c0ffee  (x8)\n")
-    s = engine_smoke.parse_chip_list(text)
-    assert s["0000:41:00.0"] == "free" and s["0000:46:00.0"] == "free"
-    assert s["0000:42:00.0"].startswith("BUSY") and s["0000:47:00.0"].startswith("BUSY") and len(s) == 4
-    live = engine_smoke.parse_chip_list(subprocess.run([str(ROOT / "tt" / "tools" / "chip"), "list"], capture_output=True, text=True).stdout)
-    assert len(live) == 8 and set(live.values()) <= {"free"} | {v for v in live.values() if v.startswith("BUSY")}      # all eight rows of the real tool parse
+    for pid, target in (("4242", "/dev/tenstorrent/2"), ("77", "/dev/null")):
+        fd = tmp_path / pid / "fd"
+        fd.mkdir(parents=True)
+        (fd / "3").symlink_to(target)
+    (tmp_path / "self").mkdir()
+    assert engine_smoke.device_holders(proc=tmp_path) == [4242]
+    assert engine_smoke.device_holders(dev_dir="/dev/other", proc=tmp_path) == []
 
 
-@pytest.mark.skipif(not RECORDS.exists(), reason="the demo's records are not on this machine")
+@pytest.mark.slow                                             # a whole smoke run against the fake engine
 def test_bitexact_phase_checks_fresh_prefills_against_each_other(tmp_path):
     """With the fake engine (deterministic, no prefix reuse of its own) the runs are identical to each other but are not the CPU record: the two checks that do not need the record pass."""
     r, report = run_smoke(tmp_path, "start,bitexact,quit")
@@ -56,14 +68,14 @@ def test_bitexact_phase_checks_fresh_prefills_against_each_other(tmp_path):
     assert checks[1]["ok"] is True and checks[1]["chat_runs_identical"] is True
 
 
+@pytest.mark.slow                                             # a whole smoke run against the fake engine
 def test_a_wrong_answer_is_reported_as_a_failure(tmp_path):
     """The fake engine does not produce the CPU record's tokens, so the greedy phase must fail and the exit code must say so."""
-    if not RECORDS.exists():
-        pytest.skip("the demo's records are not on this machine")
     r, report = run_smoke(tmp_path, "start,greedy,quit")
     assert r.returncode == 1 and report["ok"] is False and report["phases"]["greedy"]["ok"] is False
 
 
+@pytest.mark.slow
 def test_an_engine_that_never_says_ready_is_a_failure_not_a_hang(tmp_path):
     r, report = run_smoke(tmp_path, "start", extra_args=("--fake-start-s", "600"))
     assert r.returncode == 1 and report["phases"]["start"]["ok"] is False

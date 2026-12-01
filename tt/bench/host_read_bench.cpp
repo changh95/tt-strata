@@ -1,6 +1,6 @@
 // host_read_bench.cpp: Stage D2 microbenchmark. Bandwidth at which Tensix cores of one chip read pinned host memory over PCIe,
 // with the pool held as N separate 2 MiB pins (the only pin size that works on this host's identity IOMMU domain:
-// docs/tt/host-pin.md). Run only through tt/tools/chip, with TT_METAL_RUNTIME_ROOT set to the pinned tt-metal checkout.
+// docs/tt/host-pin.md). Run it directly (no lease, ADR-017; one device process at a time), with TT_METAL_RUNTIME_ROOT set to the pinned tt-metal checkout.
 //
 //   host_read_bench [--chunks N] [--cores LIST] [--batch LIST] [--page BYTES] [--gib TARGET] [--device ID]
 //

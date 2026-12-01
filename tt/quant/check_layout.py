@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Is a packer block (16 consecutive elements of a tile row, one shared exponent) the same set of weights as `bf4_grid`'s block (16 consecutive OUTPUT rows of one input column)? (ADR-016)
 
-    check_layout.py [--rings 8,7]          CPU only, no device and no checkpoint: run through `tt/tools/chip run --none`
+    check_layout.py [--rings 8,7]          CPU only, no device and no checkpoint: the demo's interpreter, TT_VISIBLE_DEVICES= empty
 
 The device does not pack the checkpoint matrix as it is: `ttnn/bf4.py` transposes it to [in, out] and the `moe_compute` layout packers (`prepare_w0_w1_tensor_for_moe_compute`,
 `prepare_w2_tensor_for_moe_compute`, pure torch) rearrange it per ring core before tt-metal's BFP4 packer takes every 16 consecutive elements of a tile row as one block
@@ -14,7 +14,12 @@ from __future__ import annotations
 import argparse
 import sys
 
-DEMO = "/home/ttuser/experiments/strata-deps/tt-metal"
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tt" / "tools"))
+import paths  # noqa: E402
+
+DEMO = str(paths.TT_METAL)
 HIDDEN, INTER = 2560, 640
 
 

@@ -1,6 +1,6 @@
 # ADR-012: Device isolation on a shared Galaxy
 
-Status: Accepted (owner: tray 2 only; others work on the other trays)
+Status: Accepted (owner: tray 2 only; others work on the other trays) **Superseded by ADR-017 (2026-12-01): the Galaxy is no longer used; T1 and T2 are single-tenant.**
 
 ## Context
 - Tray 2 is PCI bus 0x40: `0000:41:00.0`-`0000:48:00.0` = `/dev/tenstorrent/8..15` (tt-smi tray numbering from

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pick the GPTQ settings of ADR-016 on held-out inputs, one layer at a time (CPU only; run through `tt/tools/chip run --none --cores 16`).
+"""Pick the GPTQ settings of ADR-016 on held-out inputs, one layer at a time (CPU only; shelved with ADR-016).
 
     tune_layer.py --checkpoint DIR --calib data/quant_calib/v1/set.ids.json --layer L [--subset 24] [--configs JSON] [--val-every 5]
 

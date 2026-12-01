@@ -16,8 +16,9 @@ owner has not answered yet) or *Superseded by ADR-nnn*. Change a decision by add
 | [009](ADR-009-residency-and-prefix-reuse.md) | Single-chip residency shrinks as KV grows; prefix reuse is mandatory | Accepted |
 | [010](ADR-010-execution-modes.md) | Execution modes: 1-chip tiered, 4-chip and 8-chip all-resident; 2 chips tiered | Proposed |
 | [011](ADR-011-fork-workflow.md) | Work in a Strata fork; additions live under `tt/`; nothing pushed without asking | Accepted |
-| [012](ADR-012-device-isolation.md) | Tray 2 only, BDF allowlist, lease launcher, hooks | Accepted |
+| [012](ADR-012-device-isolation.md) | Tray 2 only, BDF allowlist, lease launcher, hooks | Superseded by 017 (Galaxy only) |
 | [013](ADR-013-model-scope-and-weights.md) | Model scope and weight source: Qwen first, DeepSeek later; original BF16 first, then Strata's packs | Accepted |
-| [014](ADR-014-namespace-sandbox.md) | Device processes run in a private namespace that holds only the leased nodes | Accepted (first real use needs the owner's OK) |
-| [015](ADR-015-engine-process-and-line.md) | The engine is one process that leases its own chips (`chip exec`); the 4-chip line is an induced path | Accepted |
+| [014](ADR-014-namespace-sandbox.md) | Device processes run in a private namespace that holds only the leased nodes | Superseded by 017 (Galaxy only) |
+| [015](ADR-015-engine-process-and-line.md) | The engine is one process that leases its own chips (`chip exec`); the 4-chip line is an induced path | Accepted; the lease and the Galaxy line superseded by 017 |
 | [016](ADR-016-bf4-quantizer.md) | Routed experts: GPTQ on the device's BF4 grid (CPU port), cache keyed by the quantizer | Shelved 2026-11-11 (scope: engine runs, not model quality) |
+| [017](ADR-017-single-tenant-hosts.md) | Single-tenant hosts (T1, T2): no chip tool, no sandbox; the demo's public profile decides the chips; agent may `tt-smi -r` after a hang | Accepted |

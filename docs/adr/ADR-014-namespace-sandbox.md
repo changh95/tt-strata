@@ -1,6 +1,6 @@
 # ADR-014: Run device processes in a private namespace that holds only the leased nodes
 
-Status: Accepted (design and feasibility, 2026-11-11). Its first use with real device nodes needs the owner's OK (M0 Stage B).
+Status: Accepted (design and feasibility, 2026-11-11). Its first use with real device nodes needs the owner's OK (M0 Stage B). **Superseded by ADR-017 (2026-12-01): the Galaxy is no longer used; T1 and T2 are single-tenant.**
 
 ## Context
 - `/dev/tenstorrent/*` is `crw-rw-rw-` and other agents run on the other trays (ADR-012). Until now only convention and the lease kept our

@@ -22,6 +22,9 @@ import sys
 import urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import paths  # noqa: E402
+
 REPO = "Qwen/Qwen3.8-Flash-Next"
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "F64": 8, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1, "BOOL": 1,
                "F8_E4M3": 1, "F8_E5M2": 1}
@@ -265,7 +268,7 @@ def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--repo", default=REPO)
     p.add_argument("--rev", required=True)
-    p.add_argument("--cache-dir", default=str(Path.home() / "experiments" / "strata-data" / "hf-headers"))
+    p.add_argument("--cache-dir", default=str(paths.DATA / "hf-headers"))
     p.add_argument("--out-json")
     p.add_argument("--out-md")
     p.add_argument("--reserve-gib", type=float, default=2.0, help="assumption: workspace/trace/fragmentation reserve per chip")

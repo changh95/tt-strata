@@ -10,7 +10,10 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tt" / "serve"))
 import make_tokenizer_dir as M  # noqa: E402
 
-PACK = Path("/home/ttuser/experiments/strata-data/packs/ista-qwen3.8-flash-next-gsq-rco/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf")
+sys.path.insert(0, str(ROOT / "tt" / "tools"))
+import paths  # noqa: E402
+
+PACK = paths.DATA / "packs" / "ista-qwen3.8-flash-next-gsq-rco" / "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf"
 
 
 def _str(s: str) -> bytes:

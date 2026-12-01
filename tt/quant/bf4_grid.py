@@ -5,7 +5,7 @@ and 3 mantissa bits: value = sign * q * 2**(E - 2) with q in 0..7 and E the shar
 
 Any value that is already on this grid is packed back to itself by the packer (if the block's largest q is 4 or more it picks the same E; if all q are below 4 the lower E it picks holds the same
 values exactly), so a quantizer may choose E and q freely and hand the result to the demo's cache builder as a bfloat16 tensor: the device then holds exactly what the quantizer chose.
-Torch is imported inside the functions (the repo's own interpreter has none; run with the demo's interpreter through `chip run --none`).
+Torch is imported inside the functions (the repo's own interpreter has none; run with the demo's interpreter).
 """
 from __future__ import annotations
 

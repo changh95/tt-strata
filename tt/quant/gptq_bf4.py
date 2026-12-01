@@ -1,4 +1,4 @@
-"""GPTQ on the device's BF4 grid (ADR-016). Batched over experts; CPU, float32; torch is imported inside the functions (run with the demo's interpreter through `chip run --none`).
+"""GPTQ on the device's BF4 grid (ADR-016). Batched over experts; CPU, float32; torch is imported inside the functions (run with the demo's interpreter).
 
 A weight W [out, in] is quantized column by column over the input dimension (Frantar et al., GPTQ): the error of every column is spread over the columns still to come with the
 inverse of the damped Hessian H = X^T X of the layer's inputs, so the layer output, not the weight, stays close. The grid is the device's (`bf4_grid.py`): 16 consecutive output rows

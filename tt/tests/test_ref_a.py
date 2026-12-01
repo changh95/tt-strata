@@ -1,5 +1,5 @@
 """Ref A (tt/ref/ref_a.py, ref_oracle.py): item loading and the patch list need no torch; the head and the patched import need torch (run them with the
-demo's interpreter through `tt/tools/chip run --none`; under .venv-tt they skip)."""
+demo's interpreter; under .venv-tt they skip)."""
 import importlib.util
 import json
 import subprocess
@@ -16,8 +16,9 @@ import ref_oracle as O  # noqa: E402
 import strata_tsv  # noqa: E402
 
 CHECKOUT = O.DEFAULT_ROOT / "models" / "demos" / "blackhole" / "qwen38_flash_next"
+needs_demo = pytest.mark.skipif(not CHECKOUT.is_dir(), reason="the pinned tt-metal checkout (its demo) is not on this machine")
 needs_torch = pytest.mark.skipif(importlib.util.find_spec("torch") is None,
-                                 reason="torch is not installed in this interpreter (run with the demo's python through chip run --none)")
+                                 reason="torch is not installed in this interpreter (run with the demo's python)")
 
 
 # ----------------------------------------------------------------------------------------------- items
@@ -239,6 +240,7 @@ def test_fp32_cast_leaves_integer_tensors_exact_so_the_ple_hash_constants_surviv
 
 
 @needs_torch
+@needs_demo
 def test_bf4_hook_rounds_each_routed_expert_once_to_the_demos_bf4_grid_and_keeps_only_the_copy():
     """Run with the demo's interpreter: the hook imports the demo's `bfp4_round`. The layer is a stub with the `mlp.weights.expert` / `_expert_cache` surface."""
     import torch

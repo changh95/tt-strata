@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Checks that Ref A is what it claims to be, on the real checkpoint (stage C; docs/tt/gates.md). CPU only, no device; run it through `tt/tools/chip run --none`.
+"""Checks that Ref A is what it claims to be, on the real checkpoint (stage C; docs/tt/gates.md). CPU only, no device; run it with the demo's interpreter and `TT_VISIBLE_DEVICES=` empty.
 
     layers MODE --checkpoint DIR --items FILE --item NAME --tokens T --layers K --out X.pt     MODE: bf16 | stock32 | driver32
     compare A.pt B.pt [--min-pcc P]            per-layer Pearson correlation and relative error of the hidden states of two runs
@@ -21,7 +21,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-ACCEPTANCE = Path("/home/ttuser/experiments/strata-deps/tt-metal/models/demos/blackhole/qwen38_flash_next/tools/acceptance/greedy-prompts.jsonl")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tt" / "tools"))
+import paths  # noqa: E402
+ACCEPTANCE = paths.ACCEPTANCE_RECORDS
 
 
 class _Enough(Exception):
@@ -74,7 +76,7 @@ def cmd_layers(ns) -> int:
                 pass
         else:
             if ns.mode == "bf16":
-                sys.path.insert(0, "/home/ttuser/experiments/strata-deps/tt-metal")
+                sys.path.insert(0, str(paths.TT_METAL))
                 from models.demos.blackhole.qwen38_flash_next.checkpoint import Qwen38Checkpoint
                 from models.demos.blackhole.qwen38_flash_next.config import Qwen38Placement
                 from models.demos.blackhole.qwen38_flash_next.tt.model import Qwen38TextModelOracle

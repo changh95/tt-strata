@@ -59,6 +59,7 @@ def start_server(tmp_path, *engine_args, env=None):
     return server, pid, err, w
 
 
+@pytest.mark.slow
 def test_deadline_kills_after_the_grace_and_not_after_cancel():
     killed = []
     d = L.Deadline(0.2, kill=lambda pid, sig: killed.append((pid, sig)))
@@ -102,6 +103,7 @@ def test_watch_parent_starts_the_deadline_and_asks_for_the_graceful_end_when_the
     t.join(timeout=2)
 
 
+@pytest.mark.slow
 def test_server_killed_with_sigkill_the_engine_closes_its_backend_and_exits(tmp_path):
     server, pid, err, w = start_server(tmp_path)
     try:
@@ -119,6 +121,7 @@ def test_server_killed_with_sigkill_the_engine_closes_its_backend_and_exits(tmp_
             os.kill(pid, signal.SIGKILL)
 
 
+@pytest.mark.slow
 def test_a_close_that_hangs_is_ended_by_the_deadline_so_the_engine_never_outlives_the_server(tmp_path):
     server, pid, err, w = start_server(tmp_path, "--fake-close-hang-s", "120", env={"TT_ENGINE_TERM_GRACE_S": "2"})
     try:
@@ -135,6 +138,7 @@ def test_a_close_that_hangs_is_ended_by_the_deadline_so_the_engine_never_outlive
             os.kill(pid, signal.SIGKILL)
 
 
+@pytest.mark.slow
 def test_sigterm_with_a_hanging_close_ends_with_sigkill_after_the_grace(tmp_path):
     env = dict(os.environ, TT_ENGINE_TERM_GRACE_S="2")
     p = subprocess.Popen([str(ENGINE), "--serve", "--backend", "fake", "--fake-close-hang-s", "120"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)

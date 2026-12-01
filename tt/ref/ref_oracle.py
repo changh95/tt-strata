@@ -17,7 +17,10 @@ import sys
 from pathlib import Path
 
 PKG = "models.demos.blackhole.qwen38_flash_next"
-DEFAULT_ROOT = Path("/home/ttuser/experiments/strata-deps/tt-metal")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tt" / "tools"))
+import paths  # noqa: E402
+
+DEFAULT_ROOT = paths.TT_METAL
 
 _W = "            if tensor.dtype != torch.bfloat16:"
 # (module under PKG, exact old text, new text). Each old text must occur exactly once in that module's source.

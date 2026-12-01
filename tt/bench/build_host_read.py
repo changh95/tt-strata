@@ -15,6 +15,8 @@ import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / "tt" / "engine"))
+import host_profiles  # noqa: E402
 
 
 def library_flags(metal: Path) -> list[str]:
@@ -50,7 +52,8 @@ def main(argv: list[str]) -> int:
         + [str(REPO / "tt/bench/host_read_bench.cpp"), "-o", str(out), f"-L{lib}", "-ltt_metal", "-ltt-umd", f"-Wl,-rpath,{lib}", "-lpthread"]
     )
     print("compiling", out.name, flush=True)
-    return subprocess.run(["nice", "-n", "10", "taskset", "-c", "16-23,48-55"] + cmd).returncode
+    cpus = ",".join(str(c) for c in host_profiles.default_cpus())     # not core 0 (owner, 2026-12-01)
+    return subprocess.run(["nice", "-n", "10", "taskset", "-c", cpus] + cmd).returncode
 
 
 if __name__ == "__main__":

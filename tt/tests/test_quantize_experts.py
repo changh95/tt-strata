@@ -1,4 +1,4 @@
-"""tt/quant/quantize_experts.py on a tiny fake MoE (demo interpreter, `chip run --none`): the collecting `_routed` equals the oracle's, the Hessians are the sums they should be, and what goes into the store is what the second pass uses."""
+"""tt/quant/quantize_experts.py on a tiny fake MoE (demo interpreter): the collecting `_routed` equals the oracle's, the Hessians are the sums they should be, and what goes into the store is what the second pass uses."""
 import importlib.util
 import sys
 from pathlib import Path
@@ -8,8 +8,12 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "quant"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "ref"))
-DEMO = "/home/ttuser/experiments/strata-deps/tt-metal"
-needs_torch = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="torch is not installed in this interpreter (run with the demo's python through chip run --none)")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import paths  # noqa: E402
+
+DEMO = str(paths.TT_METAL)
+needs_demo = pytest.mark.skipif(not paths.DEMO_DIR.is_dir(), reason="the pinned tt-metal checkout (its demo) is not on this machine")
+needs_torch = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="torch is not installed in this interpreter (run with the demo's python)")
 
 E, HID, INTER, K = 8, 32, 16, 2
 
@@ -26,6 +30,7 @@ def _moe():
 
 
 @needs_torch
+@needs_demo
 def test_the_collecting_routed_is_the_oracles_routed_bit_for_bit_and_the_hessians_are_the_sums():
     import torch
     import quantize_experts as Q
@@ -65,6 +70,7 @@ def test_hessians_get_the_layer_prior_and_an_expert_without_tokens_gets_the_iden
 
 
 @needs_torch
+@needs_demo
 def test_quantize_layer_writes_what_the_second_pass_uses_and_gptq_is_no_worse_than_rounding(monkeypatch, tmp_path):
     import torch
     import quantize_experts as Q

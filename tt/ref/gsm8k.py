@@ -18,7 +18,10 @@ import sys
 from pathlib import Path
 
 INSTRUCTION = "Solve the problem step by step. Finish with the final numeric answer on its own line in the form `#### <number>`."
-DEMO_ROOT = Path("/home/ttuser/experiments/strata-deps/tt-metal")
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tt" / "tools"))
+import paths  # noqa: E402
+
+DEMO_ROOT = paths.TT_METAL
 NUMBER = re.compile(r"-?\d[\d,]*(?:\.\d+)?")
 
 
@@ -112,7 +115,7 @@ def main(argv=None) -> int:
     s = sub.add_parser("score")
     s.add_argument("--items", required=True)
     s.add_argument("--answers", required=True)
-    s.add_argument("--tokenizer-checkpoint", default="/home/ttuser/experiments/strata-data/checkpoint/f5d08274bafd")
+    s.add_argument("--tokenizer-checkpoint", default=str(paths.CHECKPOINT))
     ns = p.parse_args(argv)
     return {"build": cmd_build, "score": cmd_score}[ns.cmd](ns)
 

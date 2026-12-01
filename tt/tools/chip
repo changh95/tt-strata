@@ -1,9 +1,0 @@
-#!/usr/bin/env python3
-"""tt/tools/chip: the only way to start a device process (ADR-012). Implementation: chiplib.py in this directory."""
-import os
-import sys
-
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-import chiplib  # noqa: E402
-
-sys.exit(chiplib.main(sys.argv[1:]))

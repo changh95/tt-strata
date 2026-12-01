@@ -1,4 +1,4 @@
-"""Bring-up D2 script (tt/tools/d2_open_close.py): the guards that need no device."""
+"""Bring-up C1 script (tt/tools/d2_open_close.py): the guards that need no device."""
 import os
 import subprocess
 import sys
@@ -14,9 +14,9 @@ def run(env_extra=None, drop=()):
     return subprocess.run([sys.executable, str(SCRIPT), "--hardware-profile", "tray2-41-45-46-47"], capture_output=True, text=True, timeout=60, env=env)
 
 
-def test_refuses_without_a_lease():
-    r = run(drop=("TT_CHIP_LEASE_ID",))
-    assert r.returncode == 2 and "without a lease" in r.stderr
+def test_refuses_a_profile_these_hosts_do_not_have_before_any_device_library_is_imported():
+    r = run()
+    assert r.returncode != 0 and "unknown hardware profile 'tray2-41-45-46-47'" in r.stderr and "ttnn" not in r.stderr
 
 
 def test_source_imports_the_device_library_only_after_the_environment_is_set():
@@ -25,6 +25,7 @@ def test_source_imports_the_device_library_only_after_the_environment_is_set():
     assert not any("ttnn" in l for l in code)                                   # no module-level import
     body = text[text.index("def main"):]
     assert body.index("os.environ.setdefault(k, v)") < body.index("import ttnn")
+    assert body.index('os.environ["TT_VISIBLE_DEVICES"] = e["TT_VISIBLE_DEVICES"]') < body.index("import ttnn")
     assert body.index("runtime._check_env()") < body.index("import ttnn")
 
 

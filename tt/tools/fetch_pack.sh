@@ -4,7 +4,7 @@
 # The vision reader (mmproj) is not downloaded. Output stays outside the repo and is never pushed.
 #   tt/tools/fetch_pack.sh [DEST_DIR]
 set -euo pipefail
-DEST="${1:-$HOME/experiments/strata-data/packs/ista-qwen3.8-flash-next-gsq-rco}"
+DEST="${1:-${STRATA_DATA:-$(cd "$(dirname "$0")/../../.." && pwd)/strata-data}/packs/ista-qwen3.8-flash-next-gsq-rco}"
 REPO="ISTA-DASLab/Qwen3.8-Flash-Next-GSQ-RCO-GGUF"
 REV="ed59f92082b1e93c0e96d60a8b11aab089b52f09"
 NAMES=("Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00001-of-00002.gguf" "Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-00002-of-00002.gguf")

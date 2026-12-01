@@ -2,20 +2,17 @@
 
 Every expectation is a rule from docs/tt/protocol.md; section numbers are in the test names' docstrings.
 """
-import json
 import os
 import queue
 import re
 import signal
 import subprocess
-import sys
 import threading
+import sys
 import time
 from pathlib import Path
 
 import pytest
-
-from test_chip_lib import cfg, runs  # noqa: F401  (cfg is a fixture)
 
 ROOT = Path(__file__).resolve().parents[2]
 ENGINE = ROOT / "tt" / "engine" / "strata-tt-engine"
@@ -296,6 +293,7 @@ def test_sampling_keys_reach_the_backend_and_top_k_is_clamped(engines):
 
 
 # ----------------------------------------------------------------------------------------------- liveness (section 5)
+@pytest.mark.slow
 def test_heartbeat_keeps_the_server_informed_during_a_long_device_step_but_not_forever(engines):
     """A healthy long prefill step is covered by repeated PP lines; a backend that stops polling for ALIVE_S is not hidden."""
     e = engines("--fake-hang-after-chunks", "1", "--fake-hang-s", "4")
@@ -344,28 +342,19 @@ def test_startup_does_not_answer_a_request_before_ready(engines):
     assert [l for _, l in e.all if l.startswith(("T ", "DONE", "PP "))] == []
 
 
-# ----------------------------------------------------------------------------------------------- under a lease
-def test_the_exe_leases_chips_through_chip_exec_and_logs_start_and_end(cfg):  # noqa: F811
-    x8 = "0000:46:00.0"
-    e = Eng("--lease-chips", x8, "--chip-config-dir", str(cfg), env={"PYTHONUNBUFFERED": "1"})
-    info = [l for _, l in e.all if l.startswith("INFO backend=")][0]
-    assert f"visible={x8}" in info and "lease=none" not in info
-    lines = e.gen("GEN 2 1,2,3")
-    assert len(tokens(lines)) == 2
-    assert e.stop_engine() == 0
-    rec = runs(cfg)
-    assert [r["event"] for r in rec] == ["start", "end"]
-    assert rec[0]["bdfs"] == [x8] and rec[0]["exec"] is True and rec[0]["pid"] == e.p.pid     # the engine IS the process the server started
-    assert rec[1]["rc"] == 0 and rec[1]["lease_id"] == rec[0]["lease_id"]
-
-
-DEMO_ARGS = ["--hardware-profile", "tray2-41-45-46-47", "--checkpoint", "/nonexistent"]
-
-
-def test_the_demo_backend_refuses_to_start_without_a_lease():
-    r = subprocess.run([str(ENGINE), "--serve", "--backend", "demo", *DEMO_ARGS], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
-    assert r.returncode == 2 and "--lease-chips" in r.stderr
+# ----------------------------------------------------------------------------------------------- the demo backend's start (no lease, ADR-017)
+def test_the_demo_backend_refuses_a_profile_these_hosts_do_not_have():
+    r = subprocess.run([str(ENGINE), "--serve", "--backend", "demo", "--hardware-profile", "tray2-41-45-46-47", "--checkpoint", "/nonexistent"],
+                       capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert r.returncode == 2 and "unknown hardware profile 'tray2-41-45-46-47'" in r.stderr and "tt-quietbox-2" in r.stderr
     assert "READY" not in r.stdout
+
+
+def test_the_demo_backend_replaces_itself_with_the_demo_interpreter_before_anything_else(tmp_path):
+    """The shim runs under any python3; the device runtime needs the pinned checkout's interpreter. A missing one is a clean refusal, not a late ImportError."""
+    r = subprocess.run([str(ENGINE), "--serve", "--backend", "demo", "--hardware-profile", "tt-quietbox-2", "--checkpoint", "/nonexistent",
+                        "--python", str(tmp_path / "no-python")], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert r.returncode == 2 and "cannot start the demo interpreter" in r.stderr and "READY" not in r.stdout
 
 
 def test_the_demo_backend_needs_a_profile_and_a_checkpoint_before_anything_else():
@@ -418,3 +407,106 @@ def test_the_signal_handler_cannot_deadlock_on_the_inbox_lock():
 
     threading.Thread(target=run, daemon=True).start()
     assert done.wait(3) and inbox.quit
+
+
+# ----------------------------------------------------------------------------------------------- found in the review of 2026-12-01
+def test_vram_save_and_restore_get_the_refusal_each_one_expects_and_the_engine_stays(engines):
+    """The server holds its FIFO for 120 s and then answers 503 when VRAM gets no reply (serve/server.py:1611-1640); a bare ERR to SAVE or
+    RESTORE makes it end the engine (3093-3097), SERR <kind> <0|1> <why> is the refusal it keeps the engine for (3078-3082)."""
+    e = engines()
+    e.send("VRAM 2048")
+    assert e.next().startswith("ERR VRAM:")
+    e.send("SAVE /tmp/x.session")
+    line = e.next()
+    parts = line.split(" ", 3)
+    assert parts[:3] == ["SERR", "invalid", "0"] and parts[3].startswith("SAVE:")
+    e.send("RESTORE /tmp/x.session")
+    assert e.next().startswith("SERR invalid 0 RESTORE:")
+    assert len(tokens(e.gen("GEN 3 1,2,3"))) == 3                                 # still in step
+    assert e.stop_engine() == 0
+
+
+def test_the_server_reads_our_session_refusal_as_a_refusal_not_a_lost_step():
+    sys.path.insert(0, str(ROOT))
+    server = pytest.importorskip("serve.server")
+    import engine_protocol as P
+    from io import StringIO
+    out = StringIO()
+    eng = P.Engine(None, StringIO(), P.LineWriter(out), lambda m: None)
+    eng._control("SAVE /x")
+    head, kind, published, why = out.getvalue().strip().split(" ", 3)
+    assert head == "SERR" and kind in server.SessionRefused.STATUS and published in ("0", "1") and why
+
+
+def test_a_plan_failure_still_ends_the_request_with_one_terminator(engines):
+    e = engines("--fake-plan-fail")
+    lines = e.gen("GEN 3 1,2,3")
+    assert lines == [lines[-1]] and lines[-1].startswith("ERR fatal GPU error: RuntimeError: fake plan failure")
+    assert e.p.wait(timeout=10) == 3
+
+
+def test_a_second_signal_during_the_start_up_cleanup_does_not_cut_it():
+    """The server's death sends SIGTERM twice (PDEATHSIG and the parent watcher): the second one must not interrupt the mesh close of the first."""
+    p = subprocess.Popen([str(ENGINE), "--serve", "--backend", "fake", "--fake-start-s", "30", "--fake-start-cleanup-s", "1.0"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        assert p.stdout.readline().startswith("INFO engine=")
+        time.sleep(0.3)
+        p.send_signal(signal.SIGTERM)
+        time.sleep(0.3)                                                            # inside the 1 s cleanup
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(timeout=10) == 0
+        err = p.stderr.read()
+        assert "fake start-up cleanup done" in err and "already ending" in err and "stopped during start-up" in err
+        assert "Traceback" not in err
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_the_interpreter_check_compares_environments_not_resolved_binaries(tmp_path):
+    """Two venvs on one base CPython resolve to the same binary; the engine must still switch to the demo's environment (review of 2026-12-01)."""
+    import engine_main as M
+    other = tmp_path / "python_env" / "bin"
+    other.mkdir(parents=True)
+    (other / "python").symlink_to(os.path.realpath(sys.executable))          # resolves to the very binary that runs this test
+    assert not M.runs_under(str(other / "python"))
+    assert M.runs_under(str(Path(sys.prefix) / "bin" / "python"))
+
+
+def test_the_engine_switches_interpreter_at_most_once(tmp_path):
+    other = tmp_path / "python_env" / "bin"
+    other.mkdir(parents=True)
+    (other / "python").symlink_to(os.path.realpath(sys.executable))
+    r = subprocess.run([str(ENGINE), "--serve", "--backend", "demo", "--hardware-profile", "tt-quietbox-2", "--checkpoint", "/nonexistent",
+                        "--python", str(other / "python")], capture_output=True, text=True, timeout=30, stdin=subprocess.DEVNULL)
+    assert r.returncode == 2 and "refusing to loop" in r.stderr and "READY" not in r.stdout
+
+
+def test_a_signal_during_start_up_sets_quit_so_a_swallowed_interrupt_cannot_lead_to_ready():
+    import engine_protocol as P
+    from io import StringIO
+
+    class Swallowing:
+        vocab, context = 10, 100
+
+        def start(self, log):
+            try:
+                os.kill(os.getpid(), signal.SIGTERM)
+                time.sleep(1)
+            except BaseException:                                                   # noqa: BLE001 - a backend that swallows everything
+                pass
+            return {}
+
+        def close(self):
+            return None
+
+    out = StringIO()
+    eng = P.Engine(Swallowing(), StringIO(), P.LineWriter(out), lambda m: None)
+    old = signal.getsignal(signal.SIGTERM)
+    try:
+        assert eng.serve() == 0
+    finally:
+        signal.signal(signal.SIGTERM, old)
+    assert "READY" not in out.getvalue()

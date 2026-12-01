@@ -11,7 +11,7 @@ from disk once per pass, not once per item. Only the hidden states of the items 
 every `--save-every` layers, so an interrupted run resumes. The model code is the demo's CPU oracle with its BF16 guards turned to FP32 (ref_oracle.py);
 the LM head is a float32 matmul over the full 248,320-token vocabulary. Output: the quality TSV (strata_tsv.py: top-64 log-probabilities per position, the
 file `tools/quant_quality.py compare` reads) and, with --routing, the routing trace (10 expert ids and weights per token per layer; ADR-004 placement plans).
-Run it only when the host workers are idle, inside `tt/tools/chip run --none --cores N` (CPU pool, no chip).
+Run it when the engine is not serving (RAM), with the demo's interpreter, `TT_VISIBLE_DEVICES=` empty (no chip) and `taskset -c 1-7,9-15`.
 """
 from __future__ import annotations
 

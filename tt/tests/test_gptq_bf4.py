@@ -1,4 +1,4 @@
-"""tt/quant/gptq_bf4.py: GPTQ on the BF4 grid. Torch tests: run with the demo's interpreter (`chip run --none`)."""
+"""tt/quant/gptq_bf4.py: GPTQ on the BF4 grid. Torch tests: run with the demo's interpreter."""
 import importlib.util
 import sys
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "quant"))
-needs_torch = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="torch is not installed in this interpreter (run with the demo's python through chip run --none)")
+needs_torch = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="torch is not installed in this interpreter (run with the demo's python)")
 
 
 def _problem(batch=3, out=64, n=256, tokens=3000, seed=0):

@@ -1,4 +1,4 @@
-"""tt/quant/bf4_grid.py. The torch tests run with the demo's interpreter (`chip run --none`): they also check the rounding against the demo's own `bfp4_round`."""
+"""tt/quant/bf4_grid.py. The torch tests run with the demo's interpreter: they also check the rounding against the demo's own `bfp4_round`."""
 import importlib.util
 import sys
 from pathlib import Path
@@ -6,8 +6,12 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "quant"))
-needs_torch = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="torch is not installed in this interpreter (run with the demo's python through chip run --none)")
-DEMO = "/home/ttuser/experiments/strata-deps/tt-metal"
+needs_torch = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="torch is not installed in this interpreter (run with the demo's python)")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import paths  # noqa: E402
+
+DEMO = str(paths.TT_METAL)
+needs_demo = pytest.mark.skipif(not paths.DEMO_DIR.is_dir(), reason="the pinned tt-metal checkout (its demo) is not on this machine")
 
 
 def _weights(rows=64, cols=48, seed=1):
@@ -17,6 +21,7 @@ def _weights(rows=64, cols=48, seed=1):
 
 
 @needs_torch
+@needs_demo
 def test_round_rtn_is_the_demos_bfp4_round_bit_for_bit():
     import torch
     sys.path.insert(0, DEMO)

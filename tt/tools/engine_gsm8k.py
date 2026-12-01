@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """GSM8K-50 through our engine (gate G7, docs/tt/gates.md): the items of `tt/ref/gsm8k.py build` go to the engine as token ids, greedy, and the generated ids are written
-for `tt/ref/gsm8k.py score`. Starts the engine from a run-config the way Strata's server does (the engine leases the chips); standard library only.
+for `tt/ref/gsm8k.py score`. Starts the engine from a run-config the way Strata's server does (the engine opens the chips of its profile); standard library only.
 
     tt/tools/engine_gsm8k.py --config cfg.json --items gsm8k50.items.jsonl --out answers.jsonl [--max-new 1024] [--limit N]
     python3 tt/ref/gsm8k.py score --items gsm8k50.items.jsonl --answers answers.jsonl

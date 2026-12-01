@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Does a weight that sits on the BF4 grid survive the device's packer unchanged? (ADR-016; CPU only, no device: run through `tt/tools/chip run --none`.)
+"""Does a weight that sits on the BF4 grid survive the device's packer unchanged? (ADR-016, shelved; CPU only, no device: the demo's interpreter, TT_VISIBLE_DEVICES= empty.)
 
     check_packer.py --checkpoint DIR [--layers 0,5,47] [--experts 0,1,300,511] [--rings 7,8]
 
@@ -17,7 +17,9 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-DEMO = "/home/ttuser/experiments/strata-deps/tt-metal"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tt" / "tools"))
+import paths  # noqa: E402
+DEMO = str(paths.TT_METAL)
 
 
 def main(argv=None) -> int:

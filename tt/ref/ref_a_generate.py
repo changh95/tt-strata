@@ -8,7 +8,7 @@ ITEMS rows have `name` and `ids` (the prompt as token ids; `tt/ref/gsm8k.py buil
 Same model code and patches as Ref A (`ref_oracle.load`); the stop tokens are the demo's (`<|im_end|>` 248046 and `<|endoftext|>` 248044) and are part of `token_ids`, like the demo's session returns them.
 All 48 layers stay loaded between steps (float32 dense weights); the routed experts a token needs are converted when first used, and the cache of them is dropped when the process passes
 `--rss-limit-gib` (the demo's corpus tool does the same). With `--experts store:DIR` the routed experts come from the quantized store of ADR-016 (strict: all 48 layers must be in it): the
-generator of the quantizer's replay record and of its GSM8K answers (`Ref B4g`). Run it through `tt/tools/chip run --none --cores N` when the host workers are idle.
+generator of the quantizer's replay record and of its GSM8K answers (`Ref B4g`). Run it with the demo's interpreter, `TT_VISIBLE_DEVICES=` empty (no chip) and pinned with `taskset`, when the engine is not serving.
 """
 from __future__ import annotations
 

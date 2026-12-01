@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stage E: Strata's real, unmodified server (`python -m serve.server --engine strata --config cfg.json`) in front of our engine on the device, over HTTP.
 
-Standard library plus psutil (the repo's .venv-tt has it). The server starts the engine; the engine leases the four chips. One engine start takes about 105 s, so each run is long.
+Standard library plus psutil (the repo's .venv-tt has it). The server starts the engine; the engine opens the chips of its profile (no lease, ADR-017). One engine start takes about 105 s, so each run is long.
   serve      start the server, wait for `loaded`, a chat request (greedy, answer checked), the same again (identical), a streamed one (chunks, time to first token), `/v1/models`;
              then stop the server the graceful way (SIGTERM: the server sends QUIT) and check that the engine exits 0 and the chips are free
   kill       start the server, one request, `kill -9` the server: the engine must close its mesh and exit by itself (engine_lifeline.py; the server's own lifeline would have sent SIGKILL)
@@ -120,10 +120,10 @@ def gone(pid: int, timeout: float) -> float | None:
     return None
 
 
-def free_within(bdfs: list[str], timeout: float) -> float | None:
+def free_within(timeout: float) -> float | None:
     t0 = time.monotonic()
     while time.monotonic() - t0 < timeout:
-        if chips_free(bdfs):
+        if chips_free():
             return round(time.monotonic() - t0, 1)
         time.sleep(0.5)
     return None
@@ -138,7 +138,6 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--load-timeout", type=float, default=1800.0)
     ns = ap.parse_args(argv)
     cfg = json.load(open(ns.config))
-    bdfs = cfg["args"][cfg["args"].index("--lease-chips") + 1].split(",") if "--lease-chips" in cfg["args"] else []      # none for the fake backend (tests)
     engine_log = Path(cfg["log"])
     out_dir = Path(ns.out).parent
     report: dict = {"config": ns.config, "phases": {}, "ok": True}
@@ -159,7 +158,7 @@ def main(argv: list[str]) -> int:
         if s.connect_ex(("127.0.0.1", ns.port)) == 0:
             check("setup", False, why=f"port {ns.port} is in use")
             return finish()
-    if not chips_free(bdfs):
+    if not chips_free():
         check("setup", False, why="the chips are not free")
         return finish()
     phases = [p for p in ns.phases.split(",") if p]
@@ -193,7 +192,7 @@ def main(argv: list[str]) -> int:
                 except subprocess.TimeoutExpired:
                     rc = None
                 took = gone(engine_pid, 120) if engine_pid else None
-                check(phase, rc is not None and took is not None, server_exit=rc, engine_gone_after_s=round(took, 1) if took is not None else None, chips_free_after_s=free_within(bdfs, 60))
+                check(phase, rc is not None and took is not None, server_exit=rc, engine_gone_after_s=round(took, 1) if took is not None else None, chips_free_after_s=free_within(60))
             elif phase == "kill":
                 t0 = time.monotonic()
                 server.p.kill()                                                       # kill -9: the server's lifeline would have killed the engine with SIGKILL
@@ -202,7 +201,7 @@ def main(argv: list[str]) -> int:
                 check(phase, took is not None, engine_gone_after_s=round(took, 1) if took is not None else None)
                 check(phase, "shutting down: closing the backend" in tail and "killing this process" not in tail, graceful_end_logged="shutting down: closing the backend" in tail,
                       deadline_fired="killing this process" in tail)
-                check(phase, free_within(bdfs, 60) is not None, chips_free_after_s=free_within(bdfs, 1))
+                check(phase, free_within(60) is not None, chips_free_after_s=free_within(1))
             elif phase == "idle":
                 went = None
                 t0 = time.monotonic()
@@ -213,7 +212,7 @@ def main(argv: list[str]) -> int:
                         break
                     time.sleep(2.0)
                 took = gone(engine_pid, 60) if engine_pid else None
-                check(phase, went is not None and took is not None, unloaded_after_s=went, engine_gone=took is not None, chips_free_after_s=free_within(bdfs, 60))
+                check(phase, went is not None and took is not None, unloaded_after_s=went, engine_gone=took is not None, chips_free_after_s=free_within(60))
                 t1 = time.monotonic()
                 again = chat(ns.port)                                                 # the server loads the engine again for this request
                 check(phase, again["status"] == 200 and "paris" in again["content"].lower(), reloaded_request=again, wall_s=round(time.monotonic() - t1, 1))
@@ -222,7 +221,7 @@ def main(argv: list[str]) -> int:
                     rc = server.p.wait(timeout=180)
                 except subprocess.TimeoutExpired:
                     rc = None
-                check(phase, rc is not None, server_exit=rc, chips_free_after_s=free_within(bdfs, 60))
+                check(phase, rc is not None, server_exit=rc, chips_free_after_s=free_within(60))
             server = None
     except BaseException as e:                                                       # noqa: BLE001
         check("driver", False, error=f"{type(e).__name__}: {e}")

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Stage E smoke test of the engine on the device: start it the way Strata's server does (`[exe, "--serve", *args]` from a run-config), speak the line protocol, check the rules.
 
-Standard library only; it holds no chip itself (the engine leases the four chips through `chip exec`, as in production). Phases, in one engine process:
+Standard library only; it holds no chip itself (the engine opens the chips of its profile, as in production; no lease, ADR-017). Phases, in one engine process:
   start      INFO / READY (`READY 32704 stop`), time to READY
   greedy     the demo's `json` record: the 96 tokens equal the CPU record (the start-up replay's own gate, through the protocol)
   repeat     the same request again: identical tokens, `RESUME n` before the first PP, DONE `reused` = n
@@ -10,7 +10,7 @@ Standard library only; it holds no chip itself (the engine leases the four chips
   stop       STOP after 5 tokens of a long request: DONE `cancel` within the limit, no token after DONE, the next request works
   errors     ids outside the vocabulary, prompt + max_new above the context: one ERR each, the engine stays usable
   long       (--long-tokens N) a prompt of N tokens: PP cadence, prefill time, STOP during the prefill
-  quit       QUIT: exit code 0 and the four chips are free again
+  quit       QUIT: exit code 0 and no process holds a /dev/tenstorrent node any more
     tt/tools/engine_smoke.py --config cfg.json --out report.json [--long-tokens 8192] [--phases start,greedy,...]
 """
 from __future__ import annotations
@@ -19,7 +19,6 @@ import argparse
 import json
 import os
 import queue
-import re
 import signal
 import subprocess
 import sys
@@ -28,7 +27,10 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-RECORDS = Path("/home/ttuser/experiments/strata-data/ref/records.jsonl")
+sys.path.insert(0, str(ROOT / "tt" / "tools"))
+import paths  # noqa: E402
+
+RECORDS = paths.DATA / "ref" / "records.jsonl"
 ALL_PHASES = ("start", "greedy", "repeat", "records", "bitexact", "sampled", "stop", "errors", "long", "sigterm", "quit")      # the default run has neither long nor sigterm
 
 
@@ -96,7 +98,7 @@ class Engine:
 
 
 def load_record(name: str) -> tuple[list[int], list[int]]:
-    for line in open(RECORDS):
+    for line in open(RECORDS):                                   # RECORDS may be replaced by --records
         item = json.loads(line)
         if item["name"] == name:
             n = item["prompt_tokens"]
@@ -104,21 +106,26 @@ def load_record(name: str) -> tuple[list[int], list[int]]:
     raise SystemExit(f"no record {name!r} in {RECORDS}")
 
 
-LIST_ROW = re.compile(r"^\s*(\d+)\s+(\S+)\s+(Gen\d+ x\d+)\s+(free|BUSY.*?)(?:\s+\(x8\))?\s*$")
+def device_holders(dev_dir: str = "/dev/tenstorrent", proc: Path = Path("/proc")) -> list[int]:
+    """pids that hold a node of dev_dir open (read from /proc/<pid>/fd; nothing is opened). Without a lease this is how a run shows the chips are free again."""
+    holders = []
+    for d in proc.iterdir():
+        if not d.name.isdigit():
+            continue
+        try:
+            if any(os.readlink(f).startswith(dev_dir + "/") for f in (d / "fd").iterdir()):
+                holders.append(int(d.name))
+        except OSError:                                           # another user's process, or one that just ended
+            continue
+    return holders
 
 
-def parse_chip_list(text: str) -> dict[str, str]:
-    """`chip list` -> {bdf: "free" | "BUSY..."}; the link column is two words ("Gen5 x1"), so a split by position reads the wrong column (found by the first device smoke)."""
-    return {m.group(2): m.group(4) for m in map(LIST_ROW.match, text.splitlines()) if m}
-
-
-def chips_free(bdfs: list[str]) -> bool:
-    out = subprocess.run([str(ROOT / "tt" / "tools" / "chip"), "list"], capture_output=True, text=True).stdout
-    state = parse_chip_list(out)
-    return bool(state) and all(state.get(b) == "free" for b in bdfs)
+def chips_free() -> bool:
+    return not device_holders()
 
 
 def main(argv: list[str]) -> int:
+    global RECORDS
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--config", required=True)
     ap.add_argument("--out", required=True)
@@ -126,12 +133,13 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--phases", default=",".join(p for p in ALL_PHASES if p not in ("long", "sigterm")))
     ap.add_argument("--long-tokens", type=int, default=0, help="enables the long phase with a prompt of this many tokens")
     ap.add_argument("--stop-limit-s", type=float, default=5.0)
+    ap.add_argument("--records", default=str(RECORDS), help="the CPU greedy records (JSONL: name, prompt_tokens, ids); default: Ref A's records in strata-data")
     ns = ap.parse_args(argv)
+    RECORDS = Path(ns.records)
     cfg = json.load(open(ns.config))
     phases = [p for p in ns.phases.split(",") if p]
     if ns.long_tokens and "long" not in phases:
         phases.insert(phases.index("quit") if "quit" in phases else len(phases), "long")
-    bdfs = cfg["args"][cfg["args"].index("--lease-chips") + 1].split(",") if "--lease-chips" in cfg["args"] else []      # none for the fake backend (tests)
     report: dict = {"config": ns.config, "phases": {}, "ok": True}
     stderr_path = Path(ns.out).with_suffix(".engine.err")
     t_launch = time.monotonic()
@@ -247,7 +255,7 @@ def main(argv: list[str]) -> int:
             t_exit = time.monotonic()
             free_after = None
             for _ in range(120):
-                if chips_free(bdfs):
+                if chips_free():
                     free_after = round(time.monotonic() - t_exit, 1)
                     break
                 time.sleep(0.5)
@@ -262,7 +270,7 @@ def main(argv: list[str]) -> int:
             t_exit = time.monotonic()
             free_after = None
             for _ in range(120):                                  # the chips must be free again soon after the exit: poll, and say how soon
-                if chips_free(bdfs):
+                if chips_free():
                     free_after = round(time.monotonic() - t_exit, 1)
                     break
                 time.sleep(0.5)

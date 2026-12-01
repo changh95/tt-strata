@@ -58,7 +58,7 @@ class Deadline:
     def __init__(self, grace_s: float = DEFAULT_GRACE_S, log: Callable[[str], None] | None = None, kill: Callable[[int, int], None] = os.kill):
         self.grace_s, self._log, self._kill = float(grace_s), log or (lambda m: None), kill
         self._cancelled = threading.Event()
-        self._started = threading.Lock()
+        self._started = threading.RLock()                     # re-entrant: a second signal handler can run on the main thread inside start()
         self._thread: threading.Thread | None = None
         self.why: str | None = None
 

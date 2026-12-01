@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Environment and command lines for running the upstream demo's own entry points on a leased line (M1 stage D; docs/tt/bringup.md). Device-free.
+"""Environment and command lines for running the upstream demo's own entry points on this host's chips (docs/tt/bringup.md, ADR-017). Device-free.
 
-The demo's launcher script is never used (R14: it exports tray 1 by default and only knows numeric device nodes). This module does what the launcher
-does for the environment (`run_qwen38_chat_server.sh:169-178`) and nothing else; the lease, TT_VISIBLE_DEVICES, CPU pinning and the sandbox come
-from `tt/tools/chip`. Print a ready command with:
+The demo's launcher script is not used: this module does what the launcher does for the environment (`run_qwen38_chat_server.sh:169-178`),
+with the profile's `TT_VISIBLE_DEVICES` and mesh graph descriptor (`tt/engine/host_profiles.py`), and pins the CPUs with `taskset`. There is no
+lease (ADR-017): run one device process at a time. Print a ready command with:
 
-    python3 tt/serve/demo_env.py --line tray2-41-45-46-47 --mode validate|prepare|acceptance [--stage-limit N] [--checkpoint DIR] [--cache-root DIR] [--quant-store DIR]
-    python3 tt/serve/demo_env.py --line tray2-41-45-46-47 --mode pytest --tests test_gr_device.py [test_x.py::test_y ...] [--pytest-args "-k rows"]   # the demo's device tests (D3, D4)
+    python3 tt/serve/demo_env.py --mode validate|prepare|acceptance [--profile tt-quietbox-2] [--stage-limit N] [--checkpoint DIR] [--cache-root DIR] [--quant-store DIR]
+    python3 tt/serve/demo_env.py --mode pytest --tests test_gr_device.py [test_x.py::test_y ...] [--pytest-args "-k rows"]   # the demo's device tests
 
-With `--quant-store DIR` (ADR-016) the demo's server runs through `tt/engine/engine_quant_server.py`, which installs the quantized expert store, and the BF4 expert cache goes to its own root named by the
-store's id (`caches/bf4-experts-<id>`, id = the store directory's name): the demo's cache key does not contain the weights, so two quantizers must never share a cache.
+The profile defaults to the one sysfs identifies (`host_profiles.detect`). With `--quant-store DIR` (ADR-016, shelved) the demo's server runs through
+`tt/engine/engine_quant_server.py` and the BF4 expert cache goes to its own root named by the store's id.
 """
 from __future__ import annotations
 
@@ -22,28 +22,31 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tt" / "engine"))
-import engine_profiles as P  # noqa: E402
+sys.path.insert(0, str(REPO / "tt" / "tools"))
+import host_profiles as H  # noqa: E402
+import paths  # noqa: E402
 from engine_demo import bf4_root  # noqa: E402                         # the one definition of the cache root of a quantizer id (the engine uses the same)
 
-TT_METAL = Path("/home/ttuser/experiments/strata-deps/tt-metal")
-DATA = Path("/home/ttuser/experiments/strata-data")
-DESCRIPTOR = REPO / "tt" / "serve" / "line-1x4-2links.textproto"
-SERVER = "models.demos.blackhole.qwen38_flash_next.tools.qwen38_chat_server"
-DEMO_TESTS = "models/demos/blackhole/qwen38_flash_next/tests"
-ACCEPTANCE_RECORDS = TT_METAL / "models/demos/blackhole/qwen38_flash_next/tools/acceptance/greedy-prompts.jsonl"      # the CPU study's greedy records (the json record must match 96/96)
+TT_METAL = paths.TT_METAL
+DATA = paths.DATA
+SERVER = f"{paths.DEMO_PKG}.tools.qwen38_chat_server"
+DEMO_TESTS = str(paths.DEMO_REL / "tests")
+ACCEPTANCE_RECORDS = paths.ACCEPTANCE_RECORDS
 
 
-def env(cache_root: Path, run_dir: Path, threads: int = 4, op_timeout_s: int = 600) -> dict[str, str]:
-    """What the demo needs in its environment. TT_VISIBLE_DEVICES is deliberately absent: `chip run|exec` sets it from the lease."""
+def env(cache_root: Path, run_dir: Path, profile: H.HostProfile, threads: int = 4, op_timeout_s: int = 600,
+        mesh_descriptor: Path | None = None) -> dict[str, str]:
+    """What the demo needs in its environment, set before ttnn is imported (it reads TT_METAL_* once, at import)."""
     return {
         "TT_METAL_HOME": str(TT_METAL),
-        "TT_MESH_GRAPH_DESC_PATH": str(DESCRIPTOR),
+        "TT_METAL_RUNTIME_ROOT": str(TT_METAL),                     # read before TT_METAL_HOME by the runtime (rtoptions.cpp:357); a shell may carry another tree
+        "TT_VISIBLE_DEVICES": profile.visible_devices,              # the demo compares it with the profile (qwen38_chat_server.py:2336-2341)
+        "TT_MESH_GRAPH_DESC_PATH": str(mesh_descriptor or H.descriptor_path(profile, TT_METAL)),
         "TT_METAL_TRACE_ALLOC_TRACKING": "1",                       # the server refuses to start without it (qwen38_chat_server.py:2339)
         "TT_METAL_CACHE": str(cache_root / "jit-cache"),
         "TT_METAL_LOGS_PATH": str(run_dir / "metal-logs"),
         "TMPDIR": str(run_dir / "tmp"),
         "TT_METAL_OPERATION_TIMEOUT_SECONDS": str(op_timeout_s),    # a hung device operation raises instead of blocking for ever (ttnn device.cpp:474-494)
-        "QWEN38_HARDWARE_PROFILE_TABLE": "engine_profiles",         # our tray-2 line profiles (tt/engine/engine_profiles.py)
         "PYTHONPATH": f"{TT_METAL}:{REPO / 'tt' / 'engine'}",
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
@@ -66,7 +69,7 @@ def server_args(profile: str, checkpoint: Path, cache_root: Path, run_dir: Path,
     elif mode == "prepare":
         args += ["--prepare-only"] + (["--bf4-stage-limit", str(stage_limit)] if stage_limit is not None else [])
     elif mode == "acceptance":
-        args += ["--acceptance-prompts", str(ACCEPTANCE_RECORDS), "--require-json-96", "--acceptance-only"]      # the demo's names (_parser, qwen38_chat_server.py:2094-2100); found by the first run, which the demo's parser refused
+        args += ["--acceptance-prompts", str(ACCEPTANCE_RECORDS), "--require-json-96", "--acceptance-only"]      # the demo's names (_parser, qwen38_chat_server.py:2094-2100)
     else:
         raise ValueError(f"unknown mode {mode!r}")
     return args
@@ -78,69 +81,74 @@ def make_dirs(cache_root: Path, run_dir: Path, profile: str, allocated_context: 
         d.mkdir(parents=True, exist_ok=True)
 
 
-def command(line: str, mode: str, checkpoint: Path, cache_root: Path, stage_limit: int | None = None, allocated_context: int = 32768,
-            run_dir: Path | None = None, quant_store: Path | None = None) -> tuple[list[str], dict[str, str], Path]:
-    """(argv for `chip run ... --`, environment, run dir): `env K=V ... python -m <server> <args>`."""
-    lines = {P.line_name(o) for o in P.candidate_lines()}
-    if line not in lines:
-        raise ValueError(f"unknown line {line!r}")
-    run_dir = run_dir or cache_root / "runs" / f"demo-{mode}-{line}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
-    e = env(cache_root, run_dir)
+def _prefix(e: dict[str, str], cpus: list[int] | None) -> list[str]:
+    pin = ["taskset", "-c", ",".join(str(c) for c in cpus)] if cpus else []
+    return [*pin, "env", *[f"{k}={v}" for k, v in e.items()]]
+
+
+def command(profile: str, mode: str, checkpoint: Path, cache_root: Path, stage_limit: int | None = None, allocated_context: int = 32768,
+            run_dir: Path | None = None, quant_store: Path | None = None, cpus: list[int] | None = None) -> tuple[list[str], dict[str, str], Path]:
+    """(argv, environment, run dir): `[taskset -c CPUS] env K=V ... python -m <server> <args>`."""
+    hp = H.get(profile)
+    run_dir = run_dir or cache_root / "runs" / f"demo-{mode}-{profile}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    e = env(cache_root, run_dir, hp)
     if quant_store is not None:
-        if not (mode in ("prepare", "acceptance")):
+        if mode not in ("prepare", "acceptance"):
             raise ValueError("--quant-store applies to the modes that read the routed experts: prepare and acceptance")
         e["STRATA_QUANT_STORE"] = str(quant_store)
     entry = SERVER if quant_store is None else "engine_quant_server"
-    argv = ["env", *[f"{k}={v}" for k, v in e.items()], str(TT_METAL / "python_env" / "bin" / "python"), "-m", entry,
-            *server_args(line, checkpoint, cache_root, run_dir, mode, allocated_context, stage_limit, quant_store)]
+    argv = [*_prefix(e, cpus), str(paths.DEMO_PYTHON), "-m", entry,
+            *server_args(profile, checkpoint, cache_root, run_dir, mode, allocated_context, stage_limit, quant_store)]
     return argv, e, run_dir
 
 
-def pytest_command(line: str, tests: list[str], checkpoint: Path, cache_root: Path, run_dir: Path | None = None,
-                   extra: list[str] | None = None) -> tuple[list[str], dict[str, str], Path]:
-    """The demo's own device tests (bring-up D3, D4): `env K=V ... python -m pytest <demo tests dir>/<file>[::test] ...`. The tests need the mesh and the checkpoint variables."""
-    lines = {P.line_name(o) for o in P.candidate_lines()}
-    if line not in lines:
-        raise ValueError(f"unknown line {line!r}")
+def pytest_command(profile: str, tests: list[str], checkpoint: Path, cache_root: Path, run_dir: Path | None = None,
+                   extra: list[str] | None = None, cpus: list[int] | None = None) -> tuple[list[str], dict[str, str], Path]:
+    """The demo's own device tests (bring-up C2, C3): `env K=V ... python -m pytest <demo tests dir>/<file>[::test] ...`."""
+    hp = H.get(profile)
     bad = [t for t in tests if not re.fullmatch(r"test_[a-z0-9_]+\.py(::[A-Za-z0-9_\[\]\-.,]+)?", t)]
     if not tests or bad:
         raise ValueError(f"tests must be demo test files like test_gr_device.py or test_gr_device.py::test_name, got {bad or tests}")
-    run_dir = run_dir or cache_root / "runs" / f"demo-pytest-{line}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
-    e = env(cache_root, run_dir)
+    run_dir = run_dir or cache_root / "runs" / f"demo-pytest-{profile}-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"
+    e = env(cache_root, run_dir, hp)
     e["QWEN38_FUSED_DEVICE_TEST"] = "1"                         # the tests skip without it ("requires held four-die mesh")
     e["QWEN38_CHECKPOINT"] = str(checkpoint)
-    e["QWEN38_CACHE_ROOT"] = str(cache_root)                    # the harness reads the routed experts from <root>/caches/bf4-experts: the engine's cache (layer and MoE tests skip until D5 built the layers)
-    argv = ["env", *[f"{k}={v}" for k, v in e.items()], str(TT_METAL / "python_env" / "bin" / "python"), "-m", "pytest",
+    e["QWEN38_CACHE_ROOT"] = str(cache_root)                    # the harness reads the routed experts from <root>/caches/bf4-experts
+    argv = [*_prefix(e, cpus), str(paths.DEMO_PYTHON), "-m", "pytest",
             *[str(TT_METAL / DEMO_TESTS / t) for t in tests], "-q", "-x", "-p", "no:cacheprovider", "--durations=15", *(extra or [])]
     return argv, e, run_dir
 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--line", required=True)
+    p.add_argument("--profile", help="the demo's hardware profile (default: the one sysfs identifies)")
     p.add_argument("--mode", choices=("validate", "prepare", "acceptance", "pytest"), required=True)
     p.add_argument("--tests", nargs="+", help="mode pytest: demo test files (test_gr_device.py) or test ids (test_gr_device.py::test_name)")
     p.add_argument("--pytest-args", default="", help="mode pytest: more pytest arguments, one quoted string")
-    p.add_argument("--checkpoint", default=str(DATA / "checkpoint" / "f5d08274bafd"))
-    p.add_argument("--cache-root", default=str(DATA / "tt-cache"))
+    p.add_argument("--checkpoint", default=str(paths.CHECKPOINT))
+    p.add_argument("--cache-root", default=str(paths.CACHE_ROOT))
     p.add_argument("--stage-limit", type=int)
     p.add_argument("--allocated-context", type=int, default=32768)
-    p.add_argument("--quant-store", help="the quantized expert store (ADR-016): the demo's server runs through engine_quant_server and the BF4 cache gets its own root")
+    p.add_argument("--quant-store", help="the quantized expert store (ADR-016, shelved)")
+    p.add_argument("--cpus", help="CPUs to pin to, e.g. 1-7,9-15 (default: all but core 0)")
     p.add_argument("--mkdirs", action="store_true", help="create the cache and run directories")
     ns = p.parse_args(argv)
+    profile = ns.profile or H.detect().name
+    cpus = H.parse_cpus(ns.cpus) if ns.cpus else H.default_cpus()
     store = Path(ns.quant_store) if ns.quant_store else None
     if ns.mode == "pytest":
         if store is not None or ns.stage_limit is not None:
             p.error("--quant-store and --stage-limit do not apply to --mode pytest")
-        cmd, _env, run_dir = pytest_command(ns.line, ns.tests or [], Path(ns.checkpoint), Path(ns.cache_root), extra=shlex.split(ns.pytest_args))
+        cmd, _env, run_dir = pytest_command(profile, ns.tests or [], Path(ns.checkpoint), Path(ns.cache_root), extra=shlex.split(ns.pytest_args), cpus=cpus)
         if ns.mkdirs:
             for d in (run_dir / "tmp", run_dir / "metal-logs", Path(ns.cache_root) / "jit-cache"):
                 d.mkdir(parents=True, exist_ok=True)
         print(" ".join(shlex.quote(c) for c in cmd))
         return 0
-    cmd, _env, run_dir = command(ns.line, ns.mode, Path(ns.checkpoint), Path(ns.cache_root), ns.stage_limit, ns.allocated_context, quant_store=store)
+    cmd, _env, run_dir = command(profile, ns.mode, Path(ns.checkpoint), Path(ns.cache_root), ns.stage_limit, ns.allocated_context,
+                                 quant_store=store, cpus=cpus)
     if ns.mkdirs:
-        make_dirs(Path(ns.cache_root), run_dir, ns.line, ns.allocated_context, store)
+        make_dirs(Path(ns.cache_root), run_dir, profile, ns.allocated_context, store)
     print(" ".join(shlex.quote(c) for c in cmd))
     return 0
 

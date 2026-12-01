@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The `exe` of a Strata run-config for the Tenstorrent engine (ADR-015). Implementation: engine_main.py in this directory.
 
-    {"exe": ".../tt/engine/strata-tt-engine", "args": ["--backend", "demo", "--lease-chips", "0000:41:00.0,...", ...], ...}
+    {"exe": ".../tt/engine/strata-tt-engine", "args": ["--backend", "demo", "--hardware-profile", "tt-quietbox-2", ...], ...}
 
 The server starts `[exe, "--serve", *args]`; this process is the engine itself (no wrapper that would be orphaned).
 """

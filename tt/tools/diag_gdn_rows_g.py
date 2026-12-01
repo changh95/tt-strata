@@ -3,10 +3,9 @@
 
 Same inputs as the test (seeds 711 and 712, rows 32 and 128), same two programs (`pre.run` and `pre.chain_on_device`), then the numbers the test does not print:
 how many elements differ, by how many fp32 ulp, and which side is closer to the exact value (float64 on the host: g = neg_exp_A * softplus(a + dt_bias),
-beta = 1, threshold 20). Nothing else runs on the device. Through the launcher, in the demo's interpreter:
+beta = 1, threshold 20). Nothing else runs on the device. Directly (no lease, ADR-017), in the demo's interpreter:
 
-    tt/tools/chip run --chips 0000:41:00.0,0000:45:00.0,0000:46:00.0,0000:47:00.0 --cores 4 --timeout 900 -- \\
-        env PYTHONPATH=... python tt/tools/diag_gdn_rows_g.py --hardware-profile tray2-41-45-46-47 --out RESULT.json
+    ../strata-deps/tt-metal/python_env/bin/python tt/tools/diag_gdn_rows_g.py [--hardware-profile tt-quietbox-2] --out RESULT.json
 """
 from __future__ import annotations
 
@@ -22,6 +21,7 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tt" / "engine"))
 sys.path.insert(0, str(ROOT / "tt" / "serve"))
+sys.path.insert(0, str(ROOT / "tt" / "tools"))
 
 
 def ulps(x, ref):
@@ -38,23 +38,27 @@ def stats(t):
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--hardware-profile", required=True)
+    ap.add_argument("--hardware-profile", help="the demo's profile (default: the one sysfs identifies, tt/engine/host_profiles.py)")
     ap.add_argument("--cache-root", default=None)
-    ap.add_argument("--mesh-descriptor", default=str(ROOT / "tt" / "serve" / "line-1x4-2links.textproto"))
+    ap.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own)")
     ap.add_argument("--out", default=None)
     ns = ap.parse_args(argv)
-    if not os.environ.get("TT_CHIP_LEASE_ID"):
-        print("diag_gdn_rows_g: not running under `tt/tools/chip`: refusing to open chips without a lease", file=sys.stderr)
-        return 2
     import demo_env
-    cache_root = Path(ns.cache_root or demo_env.DATA / "tt-cache")
+    import host_profiles
+    profile = host_profiles.get(ns.hardware_profile) if ns.hardware_profile else host_profiles.detect()
+    ns.hardware_profile = profile.name
+    cache_root = Path(ns.cache_root or demo_env.paths.CACHE_ROOT)
     run_dir = Path(os.environ.get("STRATA_ENGINE_RUN_DIR") or cache_root / "runs" / f"diag-g-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}")
-    for k, v in demo_env.env(cache_root, run_dir).items():
+    e = demo_env.env(cache_root, run_dir, profile, mesh_descriptor=Path(ns.mesh_descriptor) if ns.mesh_descriptor else None)
+    for k, v in e.items():
         if k != "PYTHONPATH":
             os.environ.setdefault(k, v)
     for d in (run_dir / "tmp", run_dir / "metal-logs", cache_root / "jit-cache"):
         d.mkdir(parents=True, exist_ok=True)
-    os.environ["TT_MESH_GRAPH_DESC_PATH"] = ns.mesh_descriptor
+    os.environ["TT_VISIBLE_DEVICES"] = e["TT_VISIBLE_DEVICES"]          # the profile's chips, whatever the shell held
+    for k in ("TT_METAL_HOME", "TT_METAL_RUNTIME_ROOT"):                 # the pinned tree, whatever the shell held
+        os.environ[k] = e[k]
+    os.environ["TT_MESH_GRAPH_DESC_PATH"] = ns.mesh_descriptor = e["TT_MESH_GRAPH_DESC_PATH"]
     import engine_demo
     runtime = engine_demo.DeviceRuntime(SimpleNamespace(mesh_descriptor=ns.mesh_descriptor))
     runtime._check_env()

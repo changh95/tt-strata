@@ -1,10 +1,11 @@
-"""The `demo` backend: the upstream demo's resident session on a leased 4-chip line, driven in-process (ADR-015, docs/tt/bringup.md, docs/tt/engine.md).
+"""The `demo` backend: the upstream demo's resident session on the 4-chip mesh of the host's profile, driven in-process (ADR-015, ADR-017, docs/tt/engine.md).
 
 The recipe is the demo server's `main()` (`tools/qwen38_chat_server.py:2277-2985`) cut down to text only: no HTTP server, no vision tower, no MTP, no lanes.
-It is written from a read of that code; it has NOT run on a device yet (stage D/E). Everything that needs ttnn lives in `DeviceRuntime`, so the rest of this
-module (sampling and finish mapping, RESUME, stop token, progress hook wiring, error classes) is tested device-free with an injected runtime and a fake session.
+It ran on the Galaxy's 1x4 line in M1 (2026-11-12, docs/progress.md). Everything that needs ttnn lives in `DeviceRuntime`, so the rest of this module
+(sampling and finish mapping, RESUME, stop token, progress hook wiring, error classes) is tested device-free with an injected runtime and a fake session.
 
-Never import this module's `DeviceRuntime.open` outside a process started by `tt/tools/chip exec` (`engine_main.py` refuses to start the demo backend without a lease).
+The profile is one of the demo's public profiles (`tt/engine/host_profiles.py`); `engine_main.demo_environment` sets TT_VISIBLE_DEVICES and the mesh graph
+descriptor before ttnn is imported. There is no lease (ADR-017): one device process at a time.
 """
 from __future__ import annotations
 
@@ -18,8 +19,11 @@ from typing import Callable
 
 from engine_backend import GenRequest, GenResult, Hooks, Sampling
 
-PKG = "models.demos.blackhole.qwen38_flash_next"
-TT_METAL = Path("/home/ttuser/experiments/strata-deps/tt-metal")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+import paths  # noqa: E402
+
+PKG = paths.DEMO_PKG
+TT_METAL = paths.TT_METAL
 VOCAB = 248320                                  # token ids the session accepts (checks in Qwen38ChatSession.complete)
 EOS_IDS = (248046, 248044)                      # <|im_end|>, <|endoftext|> (chat.py:33): the session's own default, kept explicit
 GUARDED_ENV = ("TT_METAL_DEVICE_PROFILER", "TT_METAL_PROFILER_CPP_POST_PROCESS", "TTNN_OP_PROFILER")     # the demo refuses to start with these set
@@ -133,16 +137,14 @@ class DeviceRuntime:
         bad = [k for k in GUARDED_ENV + MTP_ENV if os.environ.get(k)]
         if bad or os.environ.get("QWEN38_MTP_DEVICE_ACCEPT", "0") not in ("", "0"):
             raise DemoStartupError(f"the demo refuses these variables: {bad}")
-        if not os.environ.get("TT_CHIP_LEASE_ID"):
-            raise DemoStartupError("not running under `chip exec`: refusing to open chips without a lease")
+        if not os.environ.get("TT_VISIBLE_DEVICES") or not os.environ.get("TT_MESH_GRAPH_DESC_PATH"):
+            raise DemoStartupError("TT_VISIBLE_DEVICES and TT_MESH_GRAPH_DESC_PATH must be the profile's before ttnn is imported (engine_main.demo_environment sets them)")
         if "ttnn" in sys.modules:
             raise DemoStartupError("ttnn was imported before the environment was set: it reads TT_METAL_* once, at import, so the operation timeout and the cache paths would be ignored")
 
     def open(self, log: Callable[[str], None]) -> _Opened:
         ns = self.ns
         self._check_env()
-        os.environ.setdefault("QWEN38_HARDWARE_PROFILE_TABLE", "engine_profiles")
-        os.environ.setdefault("TT_MESH_GRAPH_DESC_PATH", ns.mesh_descriptor)
         if str(TT_METAL) not in sys.path:
             sys.path.insert(0, str(TT_METAL))
         import ttnn                                                                   # noqa: F401  (the checkout's own build; admit_runtime verifies it)
@@ -171,7 +173,7 @@ class DeviceRuntime:
         hp, _route = sess_mod.resolve_route(hp)
         prepared = adm.prepare_cpu(args, marker=marker, hardware_profile=hp, identity=identity)
         template = chat.Qwen38OfficialChatTemplate(prepared.checkpoint.root)
-        records = server_mod.slab_records_admitted(server_mod.load_acceptance_records(TT_METAL / "models/demos/blackhole/qwen38_flash_next/tools/acceptance/greedy-prompts.jsonl"), slab_rows=None)
+        records = server_mod.slab_records_admitted(server_mod.load_acceptance_records(paths.ACCEPTANCE_RECORDS), slab_rows=None)
 
         mesh = chain = session = None
         fabric_enabled = False
@@ -203,7 +205,7 @@ class DeviceRuntime:
 
         summary = f"{sum(1 for p in replay['prompts'] if p.get('divergence_index') is None)}/{len(replay['prompts'])} records identical"
         replay = dict(replay, summary=summary)
-        return _Opened(session, close, {"line": ns.hardware_profile, "replay": "pass" if replay["gate_pass"] else "FAIL", "replay_records": summary}, replay)
+        return _Opened(session, close, {"profile": ns.hardware_profile, "replay": "pass" if replay["gate_pass"] else "FAIL", "replay_records": summary}, replay)
 
     @staticmethod
     def _close(ttnn, mesh, chain, fabric_enabled, *, uncertain, log):

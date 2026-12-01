@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Bring-up D2 (docs/tt/bringup.md): open the leased 4-chip line as the demo's 1x4 mesh and close it again. Nothing else runs on the device.
+"""Bring-up C1 (docs/tt/bringup.md): open the 4 chips of the host's profile as the demo's 1x4 mesh and close it again. Nothing else runs on the device.
 
-The first tt-metal open of chips with outward links. It is the demo's own `open_partition_b_mesh` (fabric FABRIC_1D STRICT, profile route order, identity
-checks of the opened mesh) followed by our `DeviceRuntime._close` (the demo's cleanup order), so the two functions the engine depends on are exercised
-without the model. Run it only through the launcher, in the demo's interpreter:
+It is the demo's own `open_partition_b_mesh` (fabric FABRIC_1D, the route the demo derives from the ring and records, identity checks of the opened
+mesh) followed by our `DeviceRuntime._close` (the demo's cleanup order), so the two functions the engine depends on are exercised without the model.
+Run it directly (no lease, ADR-017; one device process at a time), in the demo's interpreter:
 
-    tt/tools/chip run --chips 0000:41:00.0,0000:45:00.0,0000:46:00.0,0000:47:00.0 --cores 4 --timeout 900 -- \\
-        env PYTHONPATH=... python tt/tools/d2_open_close.py --hardware-profile tray2-41-45-46-47 --out RESULT.json
+    taskset -c 1-7,9-15 ../strata-deps/tt-metal/python_env/bin/python tt/tools/d2_open_close.py [--hardware-profile tt-quietbox-2] --out RESULT.json
 
 It prints one JSON object (the last line of stdout) and exits 0 only when the mesh opened, the identity checks passed and every cleanup step succeeded.
 """
@@ -24,31 +23,35 @@ from types import SimpleNamespace
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tt" / "engine"))
 sys.path.insert(0, str(ROOT / "tt" / "serve"))
+sys.path.insert(0, str(ROOT / "tt" / "tools"))
 
 
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--hardware-profile", required=True)
+    ap.add_argument("--hardware-profile", help="the demo's profile (default: the one sysfs identifies, tt/engine/host_profiles.py)")
     ap.add_argument("--cache-root", default=None)
-    ap.add_argument("--mesh-descriptor", default=str(ROOT / "tt" / "serve" / "line-1x4-2links.textproto"))
+    ap.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own)")
     ap.add_argument("--out", default=None, help="write the result object here as well")
     ns = ap.parse_args(argv)
-    if not os.environ.get("TT_CHIP_LEASE_ID"):
-        print("d2_open_close: not running under `tt/tools/chip`: refusing to open chips without a lease", file=sys.stderr)
-        return 2
     if "ttnn" in sys.modules:
         print("d2_open_close: ttnn was imported before the environment was set", file=sys.stderr)
         return 2
-    import demo_env                                           # imports engine_profiles only (lazy table): no ttnn yet
-    cache_root = Path(ns.cache_root or demo_env.DATA / "tt-cache")
+    import demo_env                                           # device-free: no ttnn yet
+    import host_profiles
+    profile = host_profiles.get(ns.hardware_profile) if ns.hardware_profile else host_profiles.detect()
+    ns.hardware_profile = profile.name
+    cache_root = Path(ns.cache_root or demo_env.paths.CACHE_ROOT)
     run_dir = Path(os.environ.get("STRATA_ENGINE_RUN_DIR") or cache_root / "runs" / f"d2-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}")
-    for k, v in demo_env.env(cache_root, run_dir).items():
+    e = demo_env.env(cache_root, run_dir, profile, mesh_descriptor=Path(ns.mesh_descriptor) if ns.mesh_descriptor else None)
+    for k, v in e.items():
         if k != "PYTHONPATH":
             os.environ.setdefault(k, v)
     for d in (run_dir / "tmp", run_dir / "metal-logs", cache_root / "jit-cache"):
         d.mkdir(parents=True, exist_ok=True)
-    os.environ["TT_MESH_GRAPH_DESC_PATH"] = ns.mesh_descriptor
-    os.environ["QWEN38_HARDWARE_PROFILE_TABLE"] = "engine_profiles"
+    os.environ["TT_VISIBLE_DEVICES"] = e["TT_VISIBLE_DEVICES"]          # the profile's chips, whatever the shell held
+    for k in ("TT_METAL_HOME", "TT_METAL_RUNTIME_ROOT"):                 # the pinned tree, whatever the shell held
+        os.environ[k] = e[k]
+    os.environ["TT_MESH_GRAPH_DESC_PATH"] = ns.mesh_descriptor = e["TT_MESH_GRAPH_DESC_PATH"]
 
     import engine_demo
     log_lines: list[str] = []

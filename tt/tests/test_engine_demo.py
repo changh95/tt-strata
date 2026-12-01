@@ -74,7 +74,7 @@ class FakeRuntime:
     def __init__(self, session, replay=None, info=None, errors=()):
         self.session, self.closed = session, None
         self._replay = {"gate_pass": True, "prompts": [{"divergence_index": None}], "summary": "ok"} if replay is None else replay
-        self._info = info or {"line": "tray2-test"}
+        self._info = info or {"profile": "tt-quietbox-2"}
         self._errors = list(errors)
 
     def sampling_modules(self):
@@ -116,7 +116,7 @@ def req(ids=(1, 2, 3), max_new=4, sampling=None):
 def test_start_takes_the_context_from_the_session_and_reports_the_replay():
     b, rt = backend(FakeSession())
     info = b.start(lambda m: None)
-    assert b.context == 100 and info["backend"] == "demo" and info["ctx"] == 100 and info["line"] == "tray2-test" and info["mesh"] == "1x4"
+    assert b.context == 100 and info["backend"] == "demo" and info["ctx"] == 100 and info["profile"] == "tt-quietbox-2" and info["mesh"] == "1x4"
     b.close()
     assert rt.closed is False
 

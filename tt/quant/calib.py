@@ -25,8 +25,10 @@ from pathlib import Path
 SEG = 2048
 NGRAM = 32                                                                       # a copied passage, not the model-name URL and the badges every README translation shares (8 tokens drop them all)
 ROOT = Path(__file__).resolve().parents[2]
-CORPUS = Path("/home/ttuser/experiments/strata-deps/tt-metal/models/demos/blackhole/qwen38_flash_next/tools/reference/corpus-q38-ref-v1.jsonl")
-DEMO = "/home/ttuser/experiments/strata-deps/tt-metal"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tt" / "tools"))
+import paths  # noqa: E402
+CORPUS = paths.DEMO_DIR / "tools" / "reference" / "corpus-q38-ref-v1.jsonl"
+DEMO = str(paths.TT_METAL)
 PLAN = {"prose": 6, "docs": 8, "code": 8, "multilingual": 6}
 LANGS = ("es", "fr", "ja", "pl", "pt-BR", "zh-CN")
 DOC_SKIP = ("tt", "adr", "recon", "incidents", "data", "benchmarks")
@@ -90,7 +92,7 @@ def build(tokenize, out_dir: Path, seed: int, log=print) -> dict:
     rng = random.Random(seed)
     gate = json.loads((ROOT / "data/quant_quality/v1/set.ids.json").read_text())
     eval_seqs = [s["ids"] for s in gate["segments"]]
-    extra = ROOT.parent / "strata-data/ref/gsm8k50.items.jsonl"
+    extra = paths.DATA / "ref" / "gsm8k50.items.jsonl"
     if extra.exists():
         eval_seqs += [json.loads(line)["ids"] for line in extra.read_text().splitlines() if line.strip()]
     grams = ngram_set(eval_seqs)

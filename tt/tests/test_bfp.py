@@ -1,11 +1,10 @@
 """tt/tools/bfp.py against tt-metal's real C++ row packer (bfp_simd.hpp), bit for bit, plus known values and properties. Device-free.
 
-The C++ side is compiled from the pinned tt-metal checkout (default ~/experiments/strata-deps/tt-metal, or $TT_METAL_HOME) through tt/tools/bfp_ref/bfp_shim.cpp;
+The C++ side is compiled from the pinned tt-metal checkout (tt/tools/paths.py) through tt/tools/bfp_ref/bfp_shim.cpp;
 the tests skip when the checkout or a C++ compiler is missing.
 """
 import ctypes
 import hashlib
-import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -17,7 +16,9 @@ import bfp
 import dequant
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
-METAL = Path(os.environ.get("TT_METAL_HOME") or Path.home() / "experiments" / "strata-deps" / "tt-metal")
+import paths  # noqa: E402
+
+METAL = paths.TT_METAL
 HEADER = METAL / "tt_metal" / "impl" / "data_format" / "bfp_simd.hpp"
 
 

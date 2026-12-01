@@ -2,7 +2,7 @@
 
 `dequantize(type_name, raw_bytes, n_elements)` returns float32. The library is built once from third_party/strata-ggml/ggml/src/ggml-quants.c plus four stubs
 (ggml_abort, ggml_row_size, ggml_type_name, ggml_type_size: only the quantize paths call them; ggml-quants.c:1212 and following) into the build directory
-(TT_STRATA_BUILD_DIR, default ~/experiments/strata-data/build), keyed by a hash of the sources. F32, F16 and BF16 are plain numpy.
+(TT_STRATA_BUILD_DIR, default <data>/build, tt/tools/paths.py), keyed by a hash of the sources. F32, F16 and BF16 are plain numpy.
 Tensor element order is the GGUF order: ne[0] varies fastest, so one expert of `ne=[2560, 640, 512]` is the contiguous range [e*2560*640, (e+1)*2560*640).
 """
 from __future__ import annotations
@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 import gguf_header as gh
+import paths
 
 ROOT = Path(__file__).resolve().parents[2]
 GGML = ROOT / "third_party" / "strata-ggml" / "ggml"
@@ -37,7 +38,7 @@ _lib = None
 
 
 def build_dir() -> Path:
-    return Path(os.environ.get("TT_STRATA_BUILD_DIR") or Path.home() / "experiments" / "strata-data" / "build")
+    return Path(os.environ.get("TT_STRATA_BUILD_DIR") or paths.DATA / "build")
 
 
 def lib() -> ctypes.CDLL:

@@ -2,7 +2,7 @@
 
 The protocol layer (engine_protocol.py) knows lines, STOP flags, heartbeats and DONE fields. A backend knows the model: it turns token
 ids into token ids. Two backends exist: `fake` (deterministic, no device, for tests) and `demo` (the upstream tt-metal demo's
-session on a leased 4-chip line; imports ttnn, runs only through `tt/tools/chip exec`).
+session on the 4-chip mesh of the host's profile; imports ttnn, ADR-017).
 """
 from __future__ import annotations
 

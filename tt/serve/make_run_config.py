@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""Write a Strata run-config (JSON) that starts our engine as the `exe` (ADR-015). Device-free, standard library only.
+"""Write a Strata run-config (JSON) that starts our engine as the `exe` (ADR-015, ADR-017). Device-free, standard library only.
 
-    python3 tt/serve/make_run_config.py --line tray2-41-45-46-47 --tokenizer DIR --checkpoint DIR --cache-root DIR --out cfg.json [--backend fake] [--port 8080]
+    python3 tt/serve/make_run_config.py --tokenizer DIR --out cfg.json [--profile tt-quietbox-2] [--checkpoint DIR] [--cache-root DIR] [--cpus 1-7,9-15] [--backend fake] [--port 8080]
 
 `serve/server.py --engine strata --config cfg.json` then starts `[exe, "--serve", *args]` (docs/tt/protocol.md section 1). What the file fixes:
 speculative decoding off (`drafting: off`, `mtp: false`), no `vision`, no `parallel` (the protocol notes list all three as wedges), a long READY
-deadline (the first start builds caches and compiles kernels: the demo reports 486 s with warm BF4 caches and cold JIT), a log file.
+deadline (the first start builds caches and compiles kernels: the demo reports 486 s with warm BF4 caches and cold JIT), a log file, and
+`STRATA_ENGINE_NICE=0`: the server starts every engine at nice +5 on a host with built-in Radeon graphics (`serve/server.py:4186-4201`), which
+would slow our host thread for nothing. The profile defaults to the one sysfs identifies (`tt/engine/host_profiles.py`).
 """
 from __future__ import annotations
 
@@ -16,20 +18,25 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / "tt" / "engine"))
-import engine_profiles as P  # noqa: E402
+sys.path.insert(0, str(REPO / "tt" / "tools"))
+import host_profiles as H  # noqa: E402
+import paths  # noqa: E402
 
-DATA = Path("/home/ttuser/experiments/strata-data")
+DATA = paths.DATA
 
 
-def build(line: str, tokenizer: str, checkpoint: str, cache_root: str, backend: str = "demo", port: int = 8080,
-          allocated_context: int = 32768, log: str | None = None, ready_s: int = 3600) -> dict:
-    lines = {P.line_name(o): o for o in P.candidate_lines()}
-    if line not in lines:
-        raise SystemExit(f"unknown line {line!r}; induced 4-chip lines: {', '.join(sorted(lines))}")
-    chips = ",".join(sorted(lines[line]))
-    args = ["--backend", backend, "--lease-chips", chips]
+def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backend: str = "demo", port: int = 8080,
+          allocated_context: int = 32768, log: str | None = None, ready_s: int = 3600, cpus: str | None = None) -> dict:
+    try:
+        H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
+    except H.HostError as e:
+        raise SystemExit(str(e)) from None
+    args = ["--backend", backend]
+    if cpus:
+        H.parse_cpus(cpus)
+        args += ["--cpus", cpus]
     if backend == "demo":
-        args += ["--hardware-profile", line, "--checkpoint", checkpoint, "--cache-root", cache_root, "--allocated-context", str(allocated_context)]
+        args += ["--hardware-profile", profile, "--checkpoint", checkpoint, "--cache-root", cache_root, "--allocated-context", str(allocated_context)]
     return {
         "engine": "strata",
         "exe": str(REPO / "tt" / "engine" / "strata-tt-engine"),
@@ -37,6 +44,7 @@ def build(line: str, tokenizer: str, checkpoint: str, cache_root: str, backend: 
         "cwd": str(DATA / "run-cwd"),
         "log": log or str(DATA / "logs" / "engine-tt.log"),
         "tokenizer": tokenizer,
+        "env": {"STRATA_ENGINE_NICE": "0"},
         "model_name": "qwen3.8-flash-next",
         "arch": "qwen4exp",
         "drafting": "off",
@@ -50,17 +58,21 @@ def build(line: str, tokenizer: str, checkpoint: str, cache_root: str, backend: 
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--line", required=True)
+    p.add_argument("--profile", help="the demo's hardware profile (default: the one sysfs identifies)")
     p.add_argument("--tokenizer", required=True)
-    p.add_argument("--checkpoint", default=str(DATA / "checkpoint" / "f5d08274bafd"))
-    p.add_argument("--cache-root", default=str(DATA / "tt-cache"))
+    p.add_argument("--checkpoint", default=str(paths.CHECKPOINT))
+    p.add_argument("--cache-root", default=str(paths.CACHE_ROOT))
+    p.add_argument("--cpus", help="CPUs the engine pins itself to (default: the engine's, all but core 0)")
     p.add_argument("--backend", choices=("demo", "fake"), default="demo")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--allocated-context", type=int, default=32768)
     p.add_argument("--log")
     p.add_argument("--out", required=True)
     ns = p.parse_args(argv)
-    cfg = build(ns.line, ns.tokenizer, ns.checkpoint, ns.cache_root, ns.backend, ns.port, ns.allocated_context, ns.log)
+    profile = ns.profile or H.detect().name
+    cfg = build(profile, ns.tokenizer, ns.checkpoint, ns.cache_root, ns.backend, ns.port, ns.allocated_context, ns.log, cpus=ns.cpus)
+    for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
+        d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")
     print(f"wrote {ns.out}")
     return 0

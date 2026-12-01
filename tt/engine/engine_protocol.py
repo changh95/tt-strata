@@ -143,6 +143,9 @@ def parse_sampling(keys: dict[str, str]) -> tuple[Sampling | None, list[str]]:
                     penalty_present=pres, penalty_last_n=last_n, seed=seed), notes
 
 
+CONTROL = ("VRAM", "SAVE", "RESTORE")         # commands the server may send between requests; refused with the answer each one expects
+
+
 # ------------------------------------------------------------------------------------------------ input thread
 class Inbox:
     """Reads stdin on its own thread so that STOP and QUIT act at once, whatever the model thread is doing.
@@ -187,6 +190,8 @@ class Inbox:
                 elif head == "QUIT":
                     self.request_quit()
                     return
+                elif head in CONTROL:
+                    self.q.put((0, line))         # answered in order with the requests (the server sends them between requests)
                 elif head:
                     self._log(f"ignored line from the server: {line[:80]!r}")
         except (OSError, ValueError):
@@ -283,7 +288,15 @@ class Engine:
             return
         for n in notes:
             self.log(n)
-        reused = max(0, min(self.backend.plan(req.ids), len(req.ids) - 1))
+        try:
+            reused = max(0, min(self.backend.plan(req.ids), len(req.ids) - 1))
+        except ValueError as e:
+            self.writer.send(f"ERR {str(e) or 'invalid request'}")
+            return
+        except BaseException as e:                                # noqa: BLE001 - same rule as generate: the device state is unknown
+            traceback.print_exc(file=sys.stderr)
+            self.writer.send(f"ERR fatal GPU error: {type(e).__name__}: {str(e)[:200]}")
+            raise _Fatal() from e
         act = _Active(k, len(req.ids), reused)
         if reused > 0:
             self.writer.send(f"RESUME {reused}")
@@ -324,6 +337,15 @@ class Engine:
         # DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>  (9 tokens: the server reads all of them)
         self.writer.send(f"DONE {act.tokens} {len(req.ids)} {prompt_ms:.1f} {decode_ms:.1f} {finish} 0 0 {result.reused or reused}")
 
+    # ---- commands between requests that this engine does not support
+    def _control(self, line: str) -> None:
+        head = line.split(None, 1)[0]
+        if head == "VRAM":                                        # the server raises ValueError on ERR (serve/server.py:1628): a 400, the engine stays
+            self.writer.send("ERR VRAM: this engine has no elastic expert cache")
+        else:                                                     # SAVE / RESTORE: a bare ERR would make the server end the engine (serve/server.py:3093-3097)
+            self.writer.send(f"SERR invalid 0 {head}: session files are not supported by this engine yet (M3)")
+        self.log(f"refused {line[:80]!r}")
+
     # ---- the whole life of the engine
     def serve(self) -> int:
         threading.Thread(target=self.inbox.pump, args=(self.stdin,), name="stdin", daemon=True).start()
@@ -332,7 +354,14 @@ class Engine:
                 self.deadline.start(f"signal {signum}")
             self.inbox.request_quit()
 
+        interrupted = []
+
         def during_start(signum=None, *_):                        # like the demo: end the start-up now so its cleanup runs (the quit flag alone is read only after start returns, minutes later)
+            if interrupted:                                       # a second signal (the server's death sends PDEATHSIG and the parent watcher both) must not cut that cleanup
+                self.log(f"signal {signum} during the start-up cleanup: already ending")
+                return
+            interrupted.append(signum)
+            self.inbox.request_quit()                             # if something inside the backend swallows the exception, the engine still ends instead of sending READY
             if self.deadline is not None:
                 self.deadline.start(f"signal {signum} during start-up")
             raise _Interrupted()
@@ -365,6 +394,9 @@ class Engine:
                 if item is None:
                     break
                 k, line = item
+                if k == 0:
+                    self._control(line)
+                    continue
                 if self.inbox.quit and self.inbox.should_stop(k) == "quit":
                     # QUIT arrived while this GEN waited: answer it so the server sees one terminator, then leave
                     self.writer.send("DONE 0 0 0.0 0.0 cancel 0 0 0")

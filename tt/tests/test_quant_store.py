@@ -1,4 +1,4 @@
-"""tt/quant/bf4_store.py: packed codes, the layer directory and the tensor_slice wrapper. Torch tests: run with the demo's interpreter (`chip run --none`)."""
+"""tt/quant/bf4_store.py: packed codes, the layer directory and the tensor_slice wrapper. Torch tests: run with the demo's interpreter."""
 import importlib.util
 import sys
 from pathlib import Path
@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "quant"))
-needs_torch = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="torch is not installed in this interpreter (run with the demo's python through chip run --none)")
+needs_torch = pytest.mark.skipif(importlib.util.find_spec("torch") is None, reason="torch is not installed in this interpreter (run with the demo's python)")
 
 
 @pytest.fixture

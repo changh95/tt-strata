@@ -20,8 +20,10 @@ class FakeBackend:
     def __init__(self, context: int = 32704, vocab: int = 248320, eos: int = 248046, token_ms: float = 0.0,
                  prefill_ms_per_token: float = 0.0, eos_after: int | None = None, fail_at: int | None = None,
                  hang_after_chunks: int | None = None, hang_s: float = 0.0, noise: bool = False, start_s: float = 0.0,
-                 ascii_tokens: bool = False, close_error: str | None = None, close_hang_s: float = 0.0):
+                 ascii_tokens: bool = False, close_error: str | None = None, close_hang_s: float = 0.0, start_cleanup_s: float = 0.0,
+                 plan_fail: bool = False):
         self.context, self.vocab, self.eos = context, vocab, eos
+        self.start_cleanup_s, self.plan_fail = start_cleanup_s, plan_fail
         self.close_error, self.close_hang_s = close_error, close_hang_s
         self.token_ms, self.prefill_ms = token_ms, prefill_ms_per_token
         self.eos_after, self.fail_at = eos_after, fail_at
@@ -33,11 +35,18 @@ class FakeBackend:
     def start(self, log: Callable[[str], None]) -> dict[str, str]:
         if self.noise:
             print("DONE 0 0 0 0 stop 0 0 0")                       # a stray stdout line: the protocol layer must have moved it to stderr
-        time.sleep(self.start_s)
+        try:
+            time.sleep(self.start_s)
+        except BaseException:
+            time.sleep(self.start_cleanup_s)                      # the device runtime's own cleanup when start-up is interrupted (a mesh close takes seconds)
+            log("fake start-up cleanup done")
+            raise
         log("fake backend started")
-        return {"backend": "fake", "lease": os.environ.get("TT_CHIP_LEASE_ID", "none"), "visible": os.environ.get("TT_VISIBLE_DEVICES", "") or "none"}
+        return {"backend": "fake", "visible": os.environ.get("TT_VISIBLE_DEVICES", "") or "none"}
 
     def plan(self, ids: list[int]) -> int:
+        if self.plan_fail:
+            raise RuntimeError("fake plan failure")
         c = self.committed
         return len(c) if c and ids[: len(c)] == c else 0
 

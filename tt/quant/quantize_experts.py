@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Quantize the routed experts of all 48 layers with GPTQ on the device's BF4 grid and write the quantized store (ADR-016). CPU only: run through `tt/tools/chip run --none --cores 16`, workers idle.
+"""Quantize the routed experts of all 48 layers with GPTQ on the device's BF4 grid and write the quantized store (ADR-016). CPU only (shelved with ADR-016).
 
     python tt/quant/quantize_experts.py --checkpoint DIR --calib data/quant_calib/v1/set.ids.json --store ROOT --work WORK [--layers A-B] [--prior-tokens 256] [--damp 0.01] [--batch 16]
 

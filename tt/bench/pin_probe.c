@@ -1,5 +1,6 @@
 // pin_probe.c: raw KMD pin experiments for Stage D1 (docs/phases.md, ADR-006). No UMD, no tt-metal, no firmware contact:
-// it opens the ONE leased node and calls PIN_PAGES / UNPIN_PAGES on anonymous memory. Run it only through tt/tools/chip.
+// it opens one node of /dev/tenstorrent (PIN_PROBE_NODE=N, or the only node when there is one) and calls PIN_PAGES / UNPIN_PAGES on
+// anonymous memory. No lease (ADR-017): run it directly, one device process at a time.
 //
 //   pin_probe ro                  one 4 MiB pin with PIN_PAGES_READ_ONLY (expect -EOPNOTSUPP on an identity IOMMU domain)
 //   pin_probe plain4k             one 4 MiB plain pin on 4 KiB pages (MADV_NOHUGEPAGE): the contrast case
@@ -7,9 +8,9 @@
 //   pin_probe chunks TOTAL CHUNK  plain pins of CHUNK MiB each over a TOTAL MiB THP region; prints the physical address of each
 //                                 chunk and how many chunks follow each other (the longest physically contiguous run)
 //
-// Every result is one JSON line on stdout. Facts it tests (installed tt-kmd 2.10.0): on a non-translated (identity) IOMMU
-// domain the driver accepts a pin only if all pages are physically contiguous (memory.c:735-742) and rejects the read-only
-// flag (memory.c:576-580). ioctl numbers and structs: /usr/src/tenstorrent-2.10.0/ioctl.h:21,24,169-196.
+// Every result is one JSON line on stdout. Facts it tested on the Galaxy (tt-kmd 2.10.0, identity IOMMU domain): the driver accepts a pin
+// only if all pages are physically contiguous (memory.c:735-742) and rejects the read-only flag (memory.c:576-580). On a translating
+// domain (T2: DMA-FQ) neither condition is expected to apply; Stage E measures it. Build with -I/usr/src/tenstorrent-<installed version>.
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <errno.h>
@@ -24,7 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "ioctl.h"  // -I/usr/src/tenstorrent-2.10.0
+#include "ioctl.h"  // -I/usr/src/tenstorrent-<installed KMD version>
 
 #define MIB (1024ULL * 1024ULL)
 #define ALIGN_2M (2 * MIB)
@@ -40,8 +41,15 @@ static double now_ms(void) {
     return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
-// The one node of the sandboxed /dev/tenstorrent. More or fewer than one: refuse (the lease decides what is visible).
+// PIN_PROBE_NODE=N names the node; without it there must be exactly one node (refuse otherwise: never guess a chip).
 static int open_only_node(char *name, size_t cap) {
+    const char *want = getenv("PIN_PROBE_NODE");
+    if (want && *want) {
+        snprintf(name, cap, "/dev/tenstorrent/%s", want);
+        int fd = open(name, O_RDWR | O_CLOEXEC);
+        if (fd < 0) fprintf(stderr, "pin_probe: open %s: %s\n", name, strerror(errno));
+        return fd;
+    }
     DIR *d = opendir("/dev/tenstorrent");
     if (!d) {
         fprintf(stderr, "pin_probe: cannot open /dev/tenstorrent: %s\n", strerror(errno));
@@ -56,7 +64,7 @@ static int open_only_node(char *name, size_t cap) {
     }
     closedir(d);
     if (n != 1) {
-        fprintf(stderr, "pin_probe: expected exactly one node in /dev/tenstorrent, found %d: refusing\n", n);
+        fprintf(stderr, "pin_probe: %d nodes in /dev/tenstorrent and no PIN_PROBE_NODE: refusing\n", n);
         return -1;
     }
     int fd = open(name, O_RDWR | O_CLOEXEC);
