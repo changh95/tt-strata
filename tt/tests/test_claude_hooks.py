@@ -21,14 +21,10 @@ BLOCKED = [
     "tt-flash flash --fw fw.fwbundle",
     "sudo tt-flash --fw fw.fwbundle",
     "echo ok && sudo -E tt-flash x",
-    # tt-smi resets
-    "tt-smi -r",
-    "tt-smi -r 0",
-    "tt-smi --reset",
+    # Galaxy-wide resets
     "sudo tt-smi -glx_reset",
     "tt-smi -glx_reset_tray 2",
     "tt-smi -glx_reset_auto",
-    "timeout 60 tt-smi --reset 0000:41:00.0",
     # ipmitool
     "ipmitool raw 0x30 0x8b 0xf 0xff 0x0 0xf",
     "sudo ipmitool -I lanplus -H bmc -U u -P p raw 0x30 0x8B 0x4 0xff 0x0 0xf",
@@ -41,7 +37,7 @@ BLOCKED = [
     "sudo modprobe -r tenstorrent",
     "modprobe -rv tenstorrent",
     "modprobe --remove tenstorrent",
-    "sudo dkms remove tenstorrent/2.10.0 --all",
+    "sudo dkms remove tenstorrent/2.11.0 --all",
     # host power
     "reboot",
     "sudo reboot",
@@ -50,42 +46,31 @@ BLOCKED = [
     "systemctl reboot",
     "sudo systemctl poweroff",
     "init 6",
-    # TT_VISIBLE_DEVICES by hand
-    "TT_VISIBLE_DEVICES=0000:41:00.0 python3 x.py",
-    "export TT_VISIBLE_DEVICES=8",
-    "env TT_VISIBLE_DEVICES=8 python3 x.py",
-    "sudo -E TT_VISIBLE_DEVICES=8 python3 x.py",
-    'bash -c "TT_VISIBLE_DEVICES=8 python3 x.py"',
-    "tt/tools/chip run -- env TT_VISIBLE_DEVICES=0000:01:00.0 python3 x.py",
-    "python3 -c \"import os; os.environ['TT_VISIBLE_DEVICES']='8'\"",
-    # pytest -m device outside tools/chip
-    "pytest -m device",
-    "pytest -mdevice",
-    "python3 -m pytest tt/tests -m device",
-    "python -m pytest -m 'device and not slow'",
-    "pytest -m \"slow or device\"",
-    # additional rules (ADR-012)
-    "tt-smi -s",
-    "tt-smi",
-    "sudo tt-smi --list",
-    "python3 -c 'import ttnn; ttnn.open_device(0)'",
-    "python3 -c 'import tt_umd'",
+    "sudo kexec -e",
+    # PCI resets and removal, sysrq (found in the review of 2026-12-01)
+    "sudo setpci -s 01:00.0 COMMAND=0",
+    "echo 1 | sudo tee /sys/bus/pci/devices/0000:01:00.0/remove",
+    "echo 1 > /sys/bus/pci/devices/0000:01:00.0/reset",
+    "echo 1 | sudo tee /sys/bus/pci/rescan",
+    "echo b > /proc/sysrq-trigger",
+    "ls | xargs sudo reboot",
+    "watch -n 1 reboot",
+    "xargs -n 1 tt-flash",
+    "xargs -I {} sudo reboot",
+    "find . -exec reboot {} ;",
+    "find / -name x -execdir tt-flash {} +",
+    "sudo dd if=/dev/zero of=/sys/bus/pci/devices/0000:01:00.0/reset bs=1 count=1",
+    "echo 0000:01:00.0 | sudo tee /sys/bus/pci/drivers/tenstorrent/unbind",
+    "echo 1 >/sys/bus/pci/devices/0000:01:00.0/remove",
     # nesting
-    "echo hi && tt-smi -r",
     "true; sudo tt-flash x",
-    "echo $(tt-smi -r)",
     'echo "$(sudo reboot)"',
     "bash -c 'echo a; sudo reboot'",
     "eval 'tt-flash x'",
     "bash <<'EOF'\nsudo reboot\nEOF",
-    "python3 - <<'EOF'\nimport ttnn\nEOF",
-    # forbidden even through the chip launcher
-    "tt/tools/chip run -- tt-smi -r",
-    "tt/tools/chip run -- sudo tt-flash x",
     # line continuations must not hide a forbidden command
     "echo hi \\\n&& sudo tt-flash x",
-    "true \\\n; tt-smi -r",
-    "ls \\\n  -la \\\n&& TT_VISIBLE_DEVICES=8 python3 x.py",
+    "true \\\n; sudo tt-smi -glx_reset",
 ]
 
 ALLOWED = [
@@ -93,34 +78,34 @@ ALLOWED = [
     "git status",
     "git commit -m 'docs: explain why tt-flash and reboot are forbidden'",
     'grep -rn "tt-flash" docs/',
-    'grep -n "TT_VISIBLE_DEVICES=" docs/phases.md',
-    'echo "tt-smi -r is forbidden"',
-    "echo $TT_VISIBLE_DEVICES",
+    'echo "tt-flash is forbidden"',
     "cat /sys/module/tenstorrent/version",
-    "cat /sys/class/tenstorrent/tenstorrent\\!8/tt_fw_bundle_ver",
+    "cat /sys/class/tenstorrent/tenstorrent\\!0/tt_fw_bundle_ver",
+    "cat /sys/bus/pci/devices/0000:01:00.0/current_link_width",
+    "find . -name '*.py' -exec grep -l reboot {} ;",
+    "xargs grep -n reboot",
+    "watch -n 5 tt-smi -s",
+    'git commit -m "block tee /sys/bus/pci/rescan"',
+    'grep -n "> /proc/sysrq-trigger" docs/x.md',
     "ls /dev/tenstorrent/",
-    "tt-smi --version",
-    "tt-smi -h",
     "ipmitool sdr list",
     "modprobe -c",
     "systemctl status tenstorrent-dkms",
-    'pytest -m "not device"',
-    "python3 -m pytest tt/tests -m 'not device' -q",
-    "python3 -m pytest tt/tests -m 'smoke and not device'",
-    "pytest tt/tests",
-    "python3 -c 'print(1)'",
-    "taskset -c 0-7 python3 tt/tools/budget.py",
+    "taskset -c 1-7 python3 tt/tools/budget.py",
     "timeout 60 nice -n 10 python3 x.py",
     "bash script.sh",
-    "cat > notes.md <<'EOF'\nnever run tt-smi -r or tt-flash\nEOF",
-    # through the chip launcher
-    "tt/tools/chip run --chips 8 -- python3 x.py",
-    "tt/tools/chip run -- tt-smi -s",
-    "python3 tt/tools/chip.py run -- python3 -m pytest -m device tt/tests",
-    "timeout 600 tt/tools/chip run -- pytest -m device",
-    "tt/tools/chip run -- python3 -c 'import ttnn'",
+    "cat > notes.md <<'EOF'\nnever run tt-flash\nEOF",
+    # single-tenant hosts (ADR-017): the Galaxy launcher rules are gone, and the owner allows a reset of this host's chips after a hang
+    "tt-smi -s",
+    "tt-smi --version",
+    "tt-smi -r",
+    "sudo tt-smi --reset 0,1,2,3",
+    "TT_VISIBLE_DEVICES=0,1,2,3 python3 x.py",
+    "pytest -m device tt/tests",
+    'pytest -m "not device and not slow"',
+    "python3 -c 'import ttnn'",
     # multi-line commands with line continuations and forbidden words only inside quotes (a real commit command)
-    "git config user.name \"x\" \\\n&& git add .claude tt \\\n&& git commit -m \"guard blocks tt-flash and tt-smi resets\" \\\n  -m \"second paragraph about reboot\"",
+    "git config user.name \"x\" \\\n&& git add .claude tt \\\n&& git commit -m \"guard blocks tt-flash\" \\\n  -m \"second paragraph about reboot\"",
     "git log --format='%h %an <%ae>%n    %s' -3 && echo '(clean if empty)'",
 ]
 
@@ -143,9 +128,9 @@ def _run_guard(payload: str):
 
 
 def test_guard_script_blocks_with_exit_2_and_reason_on_stderr():
-    p = _run_guard(json.dumps({"tool_name": "Bash", "tool_input": {"command": "sudo tt-smi -r"}}))
+    p = _run_guard(json.dumps({"tool_name": "Bash", "tool_input": {"command": "sudo tt-flash x"}}))
     assert p.returncode == 2
-    assert "BLOCKED" in p.stderr and "tt-smi" in p.stderr
+    assert "BLOCKED" in p.stderr and "tt-flash" in p.stderr
     assert p.stdout == ""
 
 
@@ -196,6 +181,12 @@ def test_post_hook_fails_with_last_30_lines(tmp_path):
 
 def test_post_hook_does_not_run_device_tests(tmp_path):
     body = "import pytest\n\n@pytest.mark.device\ndef test_dev():\n    assert False, 'device test ran'\n"
+    p = _post(_mini_project(tmp_path, body))
+    assert p.returncode == 0, p.stderr
+
+
+def test_post_hook_does_not_run_slow_tests(tmp_path):
+    body = "import pytest\n\n@pytest.mark.slow\ndef test_slow():\n    assert False, 'slow test ran'\n"
     p = _post(_mini_project(tmp_path, body))
     assert p.returncode == 0, p.stderr
 
