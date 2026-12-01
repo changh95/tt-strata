@@ -1,8 +1,13 @@
 # Phases
 
-**Status 2026-12-01: T2 bring-up has started on the QuietBox 2 (this host).** The owner confirmed the targets: T2 = QuietBox 2 (Qwen3.8-Flash-Next and
-DeepSeek V4.1-Flash), T1 = one p150 (Qwen); the Galaxy was only a fast development machine. ADR-017 replaces the Galaxy's lease tool and sandbox
-(single-tenant hosts). Stage A (host port) and Stage B (dependencies) are under way; see "T2 bring-up" at the end and `docs/progress.md`.
+**Status 2026-12-02: the M1 acceptance passes on T2, the QuietBox 2 (stages A-D of the T2 bring-up done; E, the host tier measurements, open).**
+Strata's unmodified server runs in front of our engine on the 4 chips of the QuietBox 2 (demo profile `tt-quietbox-2`, the ring opened as the
+1x4 line) and answers correctly. G5, G8 and G9 pass; G7 is 49 of 50; G6 is reported (87.37% / 0.1420). Every layer PCC, every acceptance
+divergence point and every G6 segment equals the Galaxy's. Two host problems were found and fixed: the driver's pin of the checkpoint's file
+mapping livelocked in the kernel (`docs/incidents/2026-12-02.md`; pinned uploads are now off), and the engine inherited its parent's core-0
+affinity. Reference speed: prompt 700-800 tok/s, output 38.1 (1K) / 36.3 (4K, 32K) tok/s. See "T2 bring-up" and `docs/TT_BLACKHOLE.md`.
+Earlier, 2026-12-01: T2 bring-up started. The owner confirmed the targets: T2 = QuietBox 2 (Qwen3.8-Flash-Next and DeepSeek V4.1-Flash),
+T1 = one p150 (Qwen); the Galaxy was only a fast development machine. ADR-017 replaces the Galaxy's lease tool and sandbox (single-tenant hosts).
 
 **Status 2026-11-12: M1 is done (tag `m1`, pushed with `main` to the private tt-strata at the milestone end).** Strata's unmodified server runs in front of our engine on the 4-chip line 41-45-46-47 and answers correctly (stage D bring-up and stage E, `docs/progress.md`, `docs/TT_BLACKHOLE.md`). The gates that decide whether the engine is correct pass (start-up replay 96/96, repeated greedy runs identical, the server path with STOP, QUIT and server kill); the quality gate G6 is **missed and reported** (top-1 87.37%, KL 0.1420 against Ref A; `docs/tt/gates.md`), GSM8K-50 is 49 of 50. Next: M2 (context beyond 32K) and the 8-chip and single-chip modes.
 Earlier status 2026-11-11: M0 closed (tag `m0`, pushed to the private tt-strata). M1: plan approved, stage A (device-free groundwork: `chip exec`, engine protocol layer tested against Strata's real server, tokenizer dir, line profiles, Ref A code, demo backend and scoring mode; `docs/tt/engine.md`) done, stage B (checkpoint download) running, stage D waits for the owner's R15 word. M0 record: done: Stages A, B and C (tt-metal built and tested; chips probed read-only, topology known, isolation shown). Stage E done (pack verified, requantization measured). Stage D1 done (pin limits measured on the x8 chip: `docs/tt/host-pin.md`). Stage D2 done (x8 chip: 28.4 GB/s host read, `docs/tt/host-read.md`; the x1 bandwidth was dropped by the owner). All twelve M0 items have their evidence; open: storage (R13) and the M0 closeout. Where the owner did not answer a
@@ -182,3 +187,12 @@ Goal: the M1 acceptance list on T2 (unmodified Strata server -> our engine -> Qw
 - **E, host tier facts for T1 and DeepSeek:** `pin_probe` (read-only pin, pin sizes in steps; the 2 MiB limit was the Galaxy's identity
   IOMMU domain), `host_read_bench` on one chip and on all four at once (Gen4 x4 each), RAM and memlock against DeepSeek's host tier.
 Risks: the QB2 profile is untested upstream; Gen4 x4 links slow weight loading and host reads; RAM is half the Galaxy's.
+Results (2026-12-02; `docs/progress.md` has each step with its evidence):
+- **A and B done.** Device-free suite 0 failed on this host; the demo's device-free tests with the checkpoint 1,476 passed; G1 (the demo's CPU
+  components against Transformers' `qwen4_exp`) 67 passed.
+- **C done.** Mesh open 8.9 s (first) / 5.4 s; kernel tests 47 passed (the known `gdn_rows` pair fails); layers against the oracle with the
+  Galaxy's exact PCC values; BF4 cache in 5.7 min (its key does not bind the tray: the Galaxy's key again); acceptance `json` 96/96 after the
+  PIN_PAGES livelock was found and pinned uploads were turned off (`docs/incidents/2026-12-02.md`).
+- **D done.** `engine_smoke.py` all phases (start 82 s, 32K prompt 42.4 s), SIGTERM 1.2 s; `server_e2e.py`: Paris over HTTP, `kill -9` handled in
+  1.2 s, idle unload; G7 49/50; G6 87.37% / 0.1420; reference speed in `docs/tt/evidence/t2-d4-speed-2026-12-02.json`.
+- **E open.**

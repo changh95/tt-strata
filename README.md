@@ -161,7 +161,7 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 | **Apple Silicon · M1 or newer** | [Mac setup](docs/MAC.md) |
 | **AMD Ryzen AI Max · Strix Halo** | [Strix Halo setup](docs/STRIX_HALO.md) |
 | **NVIDIA DGX Spark · Linux** | [DGX Spark setup](docs/DGX_SPARK_LINUX.md) |
-| **Tenstorrent Blackhole · 4-chip line · experimental** | [Blackhole setup](docs/TT_BLACKHOLE.md) |
+| **Tenstorrent Blackhole · QuietBox 2 (4 chips) · experimental** | [Blackhole setup](docs/TT_BLACKHOLE.md) |
 
 <a id="using-it"></a>
 

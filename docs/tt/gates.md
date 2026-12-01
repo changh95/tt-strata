@@ -2,6 +2,7 @@
 
 Written 2026-11-11 (M1 stage C). The thresholds come from CLAUDE.md "Gates"; this page says how each one is measured and keeps the numbers measured so far.
 A line is only marked **done** when the number is in `docs/progress.md` with an evidence path. Device gates (G5-G9) were run from 2026-11-12 on the line 41-45-46-47 (bring-up D1-D6, stage E; evidence in `docs/tt/evidence/`).
+**T2 (QuietBox 2), 2026-12-02:** G5-G9 measured again on the QuietBox 2 with the same results (G5 pass at every start, G6 87.37% / 0.1420 with every segment equal to the Galaxy's, G7 49/50, G8 and G9 pass): `docs/tt/evidence/t2-gates-2026-12-02.json`. The table below keeps the Galaxy's runs.
 
 ## Scope note (2026-11-11)
 The goal is Strata's engine running on Blackhole, not better model quality. So: G0-G3 (the reference is trustworthy) are done and stay as they are. **G4 and G6 are numbers we report, not targets we optimize**: Ref B4 (the demo's plain rounding of the original weights) measured top-1 90.31% / KL 0.0923 against Ref A, which is below the initial 92% / 0.06;
@@ -30,7 +31,8 @@ The quantizer work of ADR-016 (GPTQ on the BF4 grid) is shelved; its pilot numbe
 | N/A | speculative decoding on and off identical | | MTP is off in M1; this is M4 | |
 
 ## How to rerun the CPU part
-All of it runs through `tt/tools/chip run --none --cores N` with the demo's interpreter (`strata-deps/tt-metal/python_env`), when the host workers are idle.
+With the demo's interpreter (`strata-deps/tt-metal/python_env`), `TT_VISIBLE_DEVICES=` (empty: no chip) and `taskset -c 1-7,9-15`, never while the engine serves (ADR-017; on the Galaxy this went through `tt/tools/chip run --none`).
+On T2 (2026-12-02) Ref A for the quality set took 357 s (14 threads, cold page cache).
 Ref A for the quality set took 5 min 15 s, for the 13 records 7 min 36 s (16 cores, page cache warm); one layer for 96 tokens takes about 1 s.
 
     ref_a.py --checkpoint CK --items data/quant_quality/v1/set.ids.json --out ref-a-quality.tsv --work WORK --routing ref-a-quality.routing.pt

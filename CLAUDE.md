@@ -51,6 +51,8 @@ detects it from sysfs. Facts of this host: `PINS.md` ("Host stack, T2").
   The hooks in `.claude/hooks/` block these (best effort; they read command lines, not scripts). Start Claude Code in this repository's
   root so that the hooks load.
 - Large pinned-memory tests (Stage E) go in steps (R3).
+- **Pinned uploads stay off** (`TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0`, set by `tt/serve/demo_env.py` and forced by the engine): a pin of the
+  checkpoint's private file mapping livelocked in the kernel on T2, where only SIGKILL ends it (`docs/incidents/2026-12-02.md`).
 - CPU (T2): 8 cores / 16 threads. Core 0 (+ sibling 8) is left to the OS and Strata's server; our jobs use `taskset -c 1-7,9-15` and the
   engine pins itself there by default. Keep weights in long-lived processes; never reload tens of GB per experiment.
 

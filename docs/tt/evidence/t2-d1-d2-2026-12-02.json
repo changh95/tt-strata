@@ -1,0 +1,464 @@
+{
+ "date": "2026-12-02",
+ "stage": "T2 D1 and D2: our engine through the line protocol (as Strata's server starts it), then Strata's unmodified server over HTTP",
+ "host": "T2 QuietBox 2 (4 Blackhole chips, tt-quietbox-2, 1x4 line); driver and server on core 0, the engine pins itself to 1-7,9-15",
+ "run_config": "strata-data/run-configs/t2-qwen-demo.json (tt/serve/make_run_config.py; backend demo, allocated context 32768, STRATA_ENGINE_NICE=0)",
+ "d1_smoke": {
+  "command": "taskset -c 0 python3 tt/tools/engine_smoke.py --config CFG --out t2-d1-smoke.json --long-tokens 32000",
+  "ok": true,
+  "phases": {
+   "bitexact": [
+    {
+     "equals_cpu_record": true,
+     "json_runs_identical": true,
+     "ok": true,
+     "tokens": 96
+    },
+    {
+     "chat_runs_identical": true,
+     "ok": true,
+     "tokens": 96
+    },
+    {
+     "fresh_prefill_each_time": true,
+     "ok": true,
+     "resume_lines": [
+      null,
+      null,
+      null
+     ]
+    }
+   ],
+   "errors": [
+    {
+     "err": "ERR token id 999999999 is outside the vocabulary (0..248319)",
+     "ok": true
+    },
+    {
+     "err": "ERR prompt (10 tokens) + max_new (40000) exceeds the context (32704)",
+     "ok": true
+    },
+    {
+     "ok": true,
+     "usable_after": 8
+    }
+   ],
+   "greedy": [
+    {
+     "done": [
+      "DONE",
+      "96",
+      "85",
+      "268.1",
+      "2371.4",
+      "length",
+      "0",
+      "0",
+      "0"
+     ],
+     "equal": true,
+     "first_token_s": 0.2681965110023157,
+     "ok": true,
+     "pp": 2,
+     "tokens": 96
+    }
+   ],
+   "long": [
+    {
+     "done": [
+      "DONE",
+      "8",
+      "32000",
+      "42368.0",
+      "193.2",
+      "length",
+      "0",
+      "0",
+      "0"
+     ],
+     "first_token_s": 42.37117907699576,
+     "last_pp": "PP 31968 31999 42234 756.9",
+     "max_pp_gap_s": 0.2,
+     "ok": true,
+     "pp_lines": 252,
+     "prompt_tokens": 32000,
+     "wall_s": 42.6
+    },
+    {
+     "finish": "cancel",
+     "ok": true,
+     "pp_lines_before_done": 3,
+     "resume": null,
+     "stop_in_prefill_to_done_s": 0.1846900789969368,
+     "tokens": 0
+    },
+    {
+     "done": [
+      "DONE",
+      "8",
+      "64",
+      "226.6",
+      "175.0",
+      "length",
+      "0",
+      "0",
+      "0"
+     ],
+     "ok": true,
+     "usable_after_stopped_prefill": 8
+    }
+   ],
+   "quit": [
+    {
+     "exit_code": 0,
+     "ok": true
+    },
+    {
+     "chips_free_after_s": 0.0,
+     "ok": true
+    }
+   ],
+   "records": [
+    {
+     "done": [
+      "DONE",
+      "96",
+      "46",
+      "217.5",
+      "2367.1",
+      "length",
+      "0",
+      "0",
+      "0"
+     ],
+     "equal": true,
+     "ok": true,
+     "record": "acceptance-code",
+     "tokens": 96
+    }
+   ],
+   "repeat": [
+    {
+     "first_token_s": 0.037335765999159776,
+     "identical": true,
+     "ok": true,
+     "resume": 84,
+     "reused": "84"
+    }
+   ],
+   "sampled": [
+    {
+     "done": [
+      "DONE",
+      "48",
+      "177",
+      "44.3",
+      "1181.7",
+      "length",
+      "0",
+      "0",
+      "176"
+     ],
+     "n": 48,
+     "ok": true,
+     "same_seed_identical": true
+    },
+    {
+     "ok": true,
+     "other_seed_differs": true
+    }
+   ],
+   "start": [
+    {
+     "info": [
+      "INFO engine=0.1.59",
+      "INFO backend=demo ctx=32704 mesh=1x4 startup_s=83 profile=tt-quietbox-2 replay=pass replay_records=2/12_records_identical"
+     ],
+     "ok": true,
+     "ready": "READY 32704 stop",
+     "ready_s": 82.9
+    }
+   ],
+   "stop": [
+    {
+     "finish": "cancel",
+     "ok": true,
+     "stop_to_done_s": 0.049806282004283275,
+     "tokens": 6
+    },
+    {
+     "lines_after_done": [],
+     "ok": true
+    },
+    {
+     "done": [
+      "DONE",
+      "16",
+      "85",
+      "37.4",
+      "373.3",
+      "length",
+      "0",
+      "0",
+      "84"
+     ],
+     "next_request_tokens": 16,
+     "ok": true
+    }
+   ]
+  }
+ },
+ "d1_sigterm": {
+  "command": "taskset -c 0 python3 tt/tools/engine_smoke.py --config CFG --out t2-d1-sigterm.json --phases start,sigterm",
+  "ok": true,
+  "phases": {
+   "sigterm": [
+    {
+     "done": [
+      "DONE",
+      "6",
+      "85",
+      "271.9",
+      "124.6",
+      "cancel",
+      "0",
+      "0",
+      "0"
+     ],
+     "exit_code": 0,
+     "ok": true,
+     "signal_to_exit_s": 1.21,
+     "tokens_before": 6
+    },
+    {
+     "chips_free_after_s": 0.0,
+     "ok": true
+    }
+   ],
+   "start": [
+    {
+     "info": [
+      "INFO engine=0.1.59",
+      "INFO backend=demo ctx=32704 mesh=1x4 startup_s=81 profile=tt-quietbox-2 replay=pass replay_records=2/12_records_identical"
+     ],
+     "ok": true,
+     "ready": "READY 32704 stop",
+     "ready_s": 81.2
+    }
+   ]
+  }
+ },
+ "d2_server": {
+  "command": "taskset -c 0 .venv-tt/bin/python tt/tools/server_e2e.py --config CFG --out t2-d2-server.json --phases serve,kill,idle --port 18080",
+  "ok": true,
+  "phases": {
+   "idle": [
+    {
+     "health": {
+      "api_key": false,
+      "image_generation": false,
+      "images": false,
+      "loaded": true,
+      "max_context": 32704,
+      "model": "qwen3.8-flash-next",
+      "service": "strata",
+      "status": "ok"
+     },
+     "loaded_after_s": 82.0,
+     "ok": true
+    },
+    {
+     "engine_pids": [
+      3928742
+     ],
+     "ok": true
+    },
+    {
+     "ok": true,
+     "request": {
+      "content": "Paris",
+      "finish": "stop",
+      "status": 200,
+      "usage": {
+       "completion_tokens": 2,
+       "prompt_tokens": 24,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       },
+       "total_tokens": 26
+      },
+      "wall_s": 0.19
+     }
+    },
+    {
+     "chips_free_after_s": 0.0,
+     "engine_gone": true,
+     "ok": true,
+     "unloaded_after_s": 26.0
+    },
+    {
+     "ok": true,
+     "reloaded_request": {
+      "content": "Paris",
+      "finish": "stop",
+      "status": 200,
+      "usage": {
+       "completion_tokens": 2,
+       "prompt_tokens": 24,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       },
+       "total_tokens": 26
+      },
+      "wall_s": 81.88
+     },
+     "wall_s": 81.9
+    },
+    {
+     "chips_free_after_s": 0.0,
+     "ok": true,
+     "server_exit": 0
+    }
+   ],
+   "kill": [
+    {
+     "health": {
+      "api_key": false,
+      "image_generation": false,
+      "images": false,
+      "loaded": true,
+      "max_context": 32704,
+      "model": "qwen3.8-flash-next",
+      "service": "strata",
+      "status": "ok"
+     },
+     "loaded_after_s": 82.0,
+     "ok": true
+    },
+    {
+     "engine_pids": [
+      3920739
+     ],
+     "ok": true
+    },
+    {
+     "ok": true,
+     "request": {
+      "content": "Paris",
+      "finish": "stop",
+      "status": 200,
+      "usage": {
+       "completion_tokens": 2,
+       "prompt_tokens": 24,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       },
+       "total_tokens": 26
+      },
+      "wall_s": 0.2
+     }
+    },
+    {
+     "engine_gone_after_s": 1.2,
+     "ok": true
+    },
+    {
+     "deadline_fired": false,
+     "graceful_end_logged": true,
+     "ok": true
+    },
+    {
+     "chips_free_after_s": 0.0,
+     "ok": true
+    }
+   ],
+   "serve": [
+    {
+     "health": {
+      "api_key": false,
+      "image_generation": false,
+      "images": false,
+      "loaded": true,
+      "max_context": 32704,
+      "model": "qwen3.8-flash-next",
+      "service": "strata",
+      "status": "ok"
+     },
+     "loaded_after_s": 82.1,
+     "ok": true
+    },
+    {
+     "engine_pids": [
+      3912352
+     ],
+     "ok": true
+    },
+    {
+     "ok": true,
+     "request": {
+      "content": "Paris",
+      "finish": "stop",
+      "status": 200,
+      "usage": {
+       "completion_tokens": 2,
+       "prompt_tokens": 24,
+       "prompt_tokens_details": {
+        "cached_tokens": 0
+       },
+       "total_tokens": 26
+      },
+      "wall_s": 0.19
+     }
+    },
+    {
+     "identical_to_first": true,
+     "ok": true,
+     "wall_s": 0.09
+    },
+    {
+     "ok": true,
+     "stream": {
+      "chunks": 1,
+      "content": "Paris",
+      "done_marker": true,
+      "first_content_s": 0.037,
+      "wall_s": 0.09
+     }
+    },
+    {
+     "ok": true,
+     "server_default_sampling": {
+      "content": "Paris",
+      "finish": "stop",
+      "status": 200,
+      "usage": {
+       "completion_tokens": 2,
+       "prompt_tokens": 24,
+       "prompt_tokens_details": {
+        "cached_tokens": 23
+       },
+       "total_tokens": 26
+      },
+      "wall_s": 0.09
+     }
+    },
+    {
+     "models": [
+      "qwen3.8-flash-next"
+     ],
+     "ok": true
+    },
+    {
+     "chips_free_after_s": 0.0,
+     "engine_gone_after_s": 0.0,
+     "ok": true,
+     "server_exit": 0
+    }
+   ]
+  }
+ },
+ "galaxy_comparison": "Galaxy line (docs/tt/evidence/m1-d6-e1-2026-11-12.json, m1-e-2026-11-12.json): start-up 101-108 s, 32,000-token prompt 42.4 s to the first token (756 tok/s), server kill -9: engine gone in 1.2 s. Here: start-up 81-83 s, 42.4 s (757 tok/s), 1.2 s.",
+ "fixed_before_the_run": "the engine's default CPUs came from the inherited affinity; with its parent on core 0 it ran on core 0 alone (first attempt stopped with SIGTERM during start-up, closed in 2 s). Now from the online CPUs within the cgroup's cpuset (host_profiles.host_cpus).",
+ "holders_of_dev_tenstorrent_after": [],
+ "raw": "strata-data/probes/t2-d1-smoke.{json,out,err}, t2-d1-sigterm.*, t2-d2-server.*"
+}

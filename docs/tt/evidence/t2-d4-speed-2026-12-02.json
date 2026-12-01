@@ -1,0 +1,104 @@
+{
+ "date": "2026-12-02",
+ "stage": "T2 D4: reference speed of the engine (not a performance result)",
+ "label": "QuietBox 2 (2x p300c, 4 Blackhole chips, each on PCIe Gen4 x4), 1x4 line on the ring, tensor parallel 4; experts bfp4_b from the original BF16 checkpoint (f5d08274bafd); MTP off; batch 1; strata-tt-engine 0.1.59 on tt-metal v0.83.0-dev20261107 (demo backend); pinned uploads off",
+ "method": "tt/tools/engine_speed.py: the engine started from the run-config as Strata's server starts it; greedy, 256 generated tokens; prompt tok/s = prompt tokens read / prompt_ms and output tok/s = generated / decode_ms from the engine's DONE, the formula of the server's timings (serve/server.py:6900-6921), which Strata's speed tables report",
+ "prompts": "tt/tools/engine_speed.py build: chat-template prompts (non-thinking) with a different slice of this repository's C++ sources and a request to review it; two per length; strata-data/ref/speed-prompts-code-review.jsonl. Strata's own code-agent prompt files are not in this tree.",
+ "first_attempt": "prompts made of a prose record cut at arbitrary tokens: the prompt speeds agree (686-767 tok/s), but four of six runs ended after 1-8 tokens, so their output speeds were not usable; replaced by the review prompts",
+ "ready_s": 81.6,
+ "runs": [
+  {
+   "name": "code-review-1000-r0",
+   "length": 1000,
+   "prompt_per_second": 704.4,
+   "predicted_per_second": 38.07,
+   "predicted_n": 256,
+   "finish": "length",
+   "reused": 0,
+   "first_token_s": 1.419865411997307,
+   "prompt_ms": 1419.6,
+   "predicted_ms": 6723.7
+  },
+  {
+   "name": "code-review-1000-r1",
+   "length": 1000,
+   "prompt_per_second": 701.2,
+   "predicted_per_second": 38.12,
+   "predicted_n": 256,
+   "finish": "length",
+   "reused": 0,
+   "first_token_s": 1.4265570470015518,
+   "prompt_ms": 1426.2,
+   "predicted_ms": 6715.3
+  },
+  {
+   "name": "code-review-4000-r0",
+   "length": 4000,
+   "prompt_per_second": 792.3,
+   "predicted_per_second": 36.26,
+   "predicted_n": 256,
+   "finish": "length",
+   "reused": 0,
+   "first_token_s": 5.049066466999648,
+   "prompt_ms": 5048.4,
+   "predicted_ms": 7060.6
+  },
+  {
+   "name": "code-review-4000-r1",
+   "length": 4000,
+   "prompt_per_second": 800.9,
+   "predicted_per_second": 36.28,
+   "predicted_n": 256,
+   "finish": "length",
+   "reused": 0,
+   "first_token_s": 4.9953423970000586,
+   "prompt_ms": 4994.5,
+   "predicted_ms": 7056.6
+  },
+  {
+   "name": "code-review-32000-r0",
+   "length": 32055,
+   "prompt_per_second": 803.8,
+   "predicted_per_second": 36.27,
+   "predicted_n": 256,
+   "finish": "length",
+   "reused": 0,
+   "first_token_s": 39.88436295599968,
+   "prompt_ms": 39881.5,
+   "predicted_ms": 7058.6
+  },
+  {
+   "name": "code-review-32000-r1",
+   "length": 32056,
+   "prompt_per_second": 784.2,
+   "predicted_per_second": 36.28,
+   "predicted_n": 256,
+   "finish": "length",
+   "reused": 0,
+   "first_token_s": 40.88018972399732,
+   "prompt_ms": 40877.2,
+   "predicted_ms": 7056.2
+  }
+ ],
+ "summary": {
+  "1K": {
+   "prompt_tok_s": "701-704",
+   "output_tok_s": 38.1,
+   "ttft_s": 1.42
+  },
+  "4K": {
+   "prompt_tok_s": "792-801",
+   "output_tok_s": 36.3,
+   "ttft_s": "5.0"
+  },
+  "32K": {
+   "prompt_tok_s": "784-804",
+   "output_tok_s": 36.3,
+   "ttft_s": "39.9-40.9"
+  }
+ },
+ "strata_published_for_scale": "bench/results/2026-09-29-speed-0126 (Strata engine 0.1.26, RTX 5070 12 GB PCIe 5.0 x16, Q2_0 pack, MTP --spec 4, greedy, 256 tokens): prompt 536 / 1,299 / 2,171 tok/s and output 87.3 / 93.0 / 81.8 tok/s at 1K / 4K / 32K. Different hardware, weights (2-bit pack vs 4-bit experts) and speculative decoding (on there, off here): for scale only.",
+ "galaxy_comparison": "Galaxy line (x1 PCIe chips): 32,000-token prompt 42.4 s (756 tok/s), decode about 40 tok/s at short context. Here the 32,000-token smoke prompt also took 42.4 s (757 tok/s, a repeated record) and the review prompts 39.9-40.9 s.",
+ "holders_of_dev_tenstorrent_after": [],
+ "raw": "strata-data/probes/t2-d4-speed.{json,out,engine.err}"
+}

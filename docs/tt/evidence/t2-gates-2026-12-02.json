@@ -1,0 +1,81 @@
+{
+ "date": "2026-12-02",
+ "stage": "T2 D3: gates G5-G9 on the QuietBox 2 (M1's gates, docs/tt/gates.md)",
+ "host": "T2 QuietBox 2 (4 Blackhole chips, tt-quietbox-2, 1x4 line); BF4 experts, MTP off, pinned uploads off",
+ "G5": {
+  "what": "start-up replay (json 96/96) at every start",
+  "result": "pass at every start: the demo's acceptance run (C5) and all 9 engine starts whose logs are kept (D1 smoke and sigterm, the 4 starts of the D2 server run, G6, G7, D4) logged gate_pass=True; none failed. The first D1 attempt (engine on core 0 alone) was stopped during start-up, before its replay; the first D4 attempt's engine log was overwritten by the second.",
+  "evidence": "docs/tt/evidence/t2-c5-2026-12-02.json, docs/tt/evidence/t2-d1-d2-2026-12-02.json"
+ },
+ "G6": {
+  "what": "top-1 and mean KL against Ref A on data/quant_quality/v1 (reported, not a target; owner 2026-11-11)",
+  "command": "strata-tt-engine --backend demo --hardware-profile tt-quietbox-2 ... --score data/quant_quality/v1/set.ids.json --score-out t2-dev-quality.tsv (247 s with start-up); Ref A recomputed on this host (tt/ref/ref_a.py, 357 s, cores 1-7,9-15); tools/quant_quality.py compare --segments",
+  "result": {
+   "all": {
+    "positions": 4995,
+    "top1": "87.37%",
+    "mean_kl": 0.14203,
+    "kl_p99": 2.2293,
+    "ppl_device": 4.084,
+    "ppl_ref_a": 4.03
+   },
+   "code": [
+    "93.99%",
+    0.07114,
+    2.087,
+    2.046
+   ],
+   "docs": [
+    "76.78%",
+    0.21868,
+    10.616,
+    10.073
+   ],
+   "english": [
+    "88.89%",
+    0.06656,
+    4.273,
+    4.229
+   ],
+   "multilingual": [
+    "92.59%",
+    0.05319,
+    2.774,
+    2.704
+   ],
+   "agent": [
+    "84.58%",
+    0.30057,
+    4.326,
+    4.514
+   ],
+   "segment_columns": [
+    "top1",
+    "mean_kl",
+    "ppl_device",
+    "ppl_ref_a"
+   ]
+  },
+  "thresholds": "top-1 >= 92%, mean KL <= 0.06: missed, as on the Galaxy",
+  "galaxy_comparison": "the device's numbers equal the Galaxy line's in every segment (docs/tt/gates.md, G6 result). Ref A recomputed here differs in one segment: english PPL 4.229 vs 4.225 and KL 0.0666 vs 0.0664 (the float32 CPU forward on another CPU); the device's own english PPL is unchanged (4.273).",
+  "raw": "strata-data/ref/t2-dev-quality.tsv, strata-data/ref/ref-a-quality.tsv, strata-data/logs/ref-a-quality-t2.log, strata-data/probes/t2-g6-score.*"
+ },
+ "G7": {
+  "what": "GSM8K first 50, greedy, non-thinking template, up to 1,024 new tokens",
+  "command": "tt/ref/gsm8k.py build (test split sha256 3730d312..., 1,319 problems) ; tt/tools/engine_gsm8k.py --max-new 1024 ; tt/ref/gsm8k.py score",
+  "result": "49 of 50 correct in 574 s; 49 ended by themselves (median 336.5 new tokens), the miss gsm8k-012 (answer 12, gold 13) was cut at the 1,024-token limit",
+  "galaxy_comparison": "the same: 49 of 50, the same miss cut at the limit, median 337",
+  "not_run": "the comparison with Ref A's own answers (free-running float32 generation on the CPU), as on the Galaxy",
+  "raw": "strata-data/ref/t2-gsm8k50-answers.jsonl, strata-data/probes/t2-g7-gsm8k.*"
+ },
+ "G8": {
+  "what": "repeated greedy runs are bit-identical",
+  "result": "pass: engine_smoke bitexact (json and chat three times each, fresh prefill every time) and repeat (prefix reuse)",
+  "evidence": "docs/tt/evidence/t2-d1-d2-2026-12-02.json"
+ },
+ "G9": {
+  "what": "Strata's unmodified server end to end",
+  "result": "pass: Paris over HTTP (greedy, repeated, streamed, server defaults), SIGTERM, kill -9 (engine gone in 1.2 s, deadline not fired), idle unload and reload",
+  "evidence": "docs/tt/evidence/t2-d1-d2-2026-12-02.json"
+ }
+}
