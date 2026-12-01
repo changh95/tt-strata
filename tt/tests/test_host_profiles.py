@@ -1,4 +1,5 @@
 """tt/engine/host_profiles.py: which demo profile this host runs, and the default CPU set (ADR-017). Device-free."""
+import ast
 import os
 import subprocess
 import sys
@@ -54,6 +55,30 @@ def test_default_cpus_leave_core_0_and_its_siblings_to_the_os(tmp_path):
     (topo / "thread_siblings_list").write_text("0,8\n")
     assert H.default_cpus(set(range(16)), tmp_path) == [1, 2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15]
     assert H.default_cpus({0, 8}, tmp_path) == [0, 8]                 # nothing else allowed: keep what there is
+
+
+def test_host_cpus_are_the_online_cpus_within_the_cgroups_cpuset(tmp_path):
+    sysfs, cg = tmp_path / "cpu", tmp_path / "cgroup"
+    sysfs.mkdir()
+    (sysfs / "online").write_text("0-15\n")
+    proc = tmp_path / "proc_cgroup"
+    proc.write_text("0::/a/b.scope\n")
+    assert H.host_cpus(sysfs, cg, proc) == set(range(16))                         # no cpuset in the cgroup: every online CPU
+    (cg / "a" / "b.scope").mkdir(parents=True)
+    (cg / "a" / "b.scope" / "cpuset.cpus.effective").write_text("0-3,8\n")
+    assert H.host_cpus(sysfs, cg, proc) == {0, 1, 2, 3, 8}
+    proc.write_text("12:cpuset:/x\n")                                             # cgroup v1 only: the online CPUs
+    assert H.host_cpus(sysfs, cg, proc) == set(range(16))
+
+
+@pytest.mark.skipif(len(H.host_cpus()) < 4, reason="needs a host with more CPUs than core 0 and its sibling")
+def test_a_parent_pinned_to_core_0_does_not_leave_the_engine_core_0_alone():
+    # Strata's server runs on core 0 (owner, 2026-12-01) and its engine inherits that affinity (found in T2 D1, 2026-12-02)
+    code = f"import sys; sys.path.insert(0, {str(ROOT / 'tt' / 'engine')!r}); import host_profiles as H; print(H.default_cpus())"
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30, preexec_fn=lambda: os.sched_setaffinity(0, {0}))
+    assert r.returncode == 0, r.stderr
+    cpus = ast.literal_eval(r.stdout.strip())
+    assert 0 not in cpus and len(cpus) >= 2
 
 
 @pytest.mark.slow                                             # starts the demo's interpreter (ttnn import)

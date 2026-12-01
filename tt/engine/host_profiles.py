@@ -15,6 +15,7 @@ from pathlib import Path
 
 SYSFS = Path("/sys/class/tenstorrent")
 CPU_SYSFS = Path("/sys/devices/system/cpu")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
 
 
 class HostError(RuntimeError):
@@ -89,9 +90,31 @@ def parse_cpus(text: str) -> list[int]:
     return sorted(out)
 
 
+def _cpu_file(path: Path) -> set[int] | None:
+    try:
+        text = path.read_text().strip()
+        return set(parse_cpus(text)) if text else None
+    except (OSError, ValueError):
+        return None
+
+
+def host_cpus(cpu_sysfs: Path = CPU_SYSFS, cgroup_root: Path = CGROUP_ROOT, proc_cgroup: Path = Path("/proc/self/cgroup")) -> set[int]:
+    """The CPUs the host lets this process use: the online CPUs, within its cgroup's cpuset when the cgroup has one (v2).
+
+    Not the inherited affinity: Strata's server pinned to core 0 would otherwise leave its engine core 0 alone (T2 D1, 2026-12-02)."""
+    online = _cpu_file(cpu_sysfs / "online") or set(os.sched_getaffinity(0))
+    try:
+        rel = next(line.split("::", 1)[1].strip() for line in proc_cgroup.read_text().splitlines() if line.startswith("0::"))
+    except (OSError, StopIteration):
+        return online
+    effective = _cpu_file(cgroup_root / rel.lstrip("/") / "cpuset.cpus.effective")
+    return (online & effective) or online if effective else online
+
+
 def default_cpus(allowed: set[int] | None = None, cpu_sysfs: Path = CPU_SYSFS) -> list[int]:
-    """Every CPU this process may use except core 0 and its SMT siblings (left to the OS and Strata's server; owner, 2026-12-01)."""
-    allowed = set(os.sched_getaffinity(0)) if allowed is None else set(allowed)
+    """Every CPU the host lets this process use (`host_cpus`), except core 0 and its SMT siblings (left to the OS and Strata's server;
+    owner, 2026-12-01). The engine widens its own affinity to these, whatever its parent was pinned to."""
+    allowed = host_cpus(cpu_sysfs) if allowed is None else set(allowed)
     try:
         core0 = set(parse_cpus((cpu_sysfs / "cpu0" / "topology" / "thread_siblings_list").read_text()))
     except (OSError, ValueError):
