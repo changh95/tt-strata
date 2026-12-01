@@ -19,7 +19,20 @@ decided (ADR-005). Change a pin only with an entry in `docs/progress.md`.
 | Reference model code (Ref A) | `transformers >= 5.16.0`, `modeling_qwen4_exp.py` | Proposed | config.json says 5.8.0.dev0, which is misleading; MTP is in SGLang only |
 | Galaxy guide | Galaxy Blackhole Server User Guide v1.8 (2026-08-11) | Seen | its software versions look copied from the Wormhole guide: do not trust them |
 
-## Host stack (this Galaxy; read-only check 2026-11-10)
+## Host stack, T2 (QuietBox 2, this host; read-only check 2026-12-01, sysfs and /proc only, no chip opened)
+| What | Value | Where read |
+| --- | --- | --- |
+| Chips | 4 Blackhole, `tt_card_type` p300c (2 cards x 2 chips), nodes `/dev/tenstorrent/0..3`; demo profile `tt-quietbox-2` (untested upstream) | `/sys/class/tenstorrent/tenstorrent!{0..3}/` |
+| PCIe | each chip Gen4 x4 now (device maximum x8; the CPU root port above each chip is x4) | `current_link_speed/width`, `max_link_width` of the chips and their root ports |
+| tt-kmd | 2.11.0 | `/sys/module/tenstorrent/version` |
+| Firmware bundle | 19.15.0.0 on all 4 chips (UMD `5da9fe5a` lists 19.14 as latest tested; a newer bundle is only logged) | `tt_fw_bundle_ver` |
+| Clocks | aiclk 800, axiclk 960 | sysfs |
+| IOMMU | default domain `DMA-FQ` (translating), one group per chip | `/sys/kernel/iommu_groups/*/type` |
+| Host | AMD Ryzen 7 9700X, 8 cores / 16 threads (SMT sibling = CPU + 8), 249 GB RAM, `ulimit -l` 32,678,608 KiB, THP `madvise`, `HugePages_Total` 0, one 3.6 TB NVMe (2.8 TB free) | `/proc`, `lscpu`, `df` |
+| OS | Ubuntu 24.04.5, Linux 6.17.0-14-generic, `kernel.apparmor_restrict_unprivileged_userns=1` (no unprivileged namespace sandbox, ADR-017) | `sysctl`, `/etc/os-release` |
+| Other | an AMD integrated GPU (Strata detects `hip` and would start engines at nice +5: run-configs set `STRATA_ENGINE_NICE=0`); tt-smi 6.7.0 in `~/.tenstorrent-venv`; another tt-metal tree (`~/tt-metal`, v0.68) belongs to other work and is not used | `serve/server.py:4186-4201` |
+
+## Host stack (Galaxy, read-only check 2026-11-10; no longer used)
 | What | Value | Where read |
 | --- | --- | --- |
 | tt-kmd | 2.10.0 (`tenstorrent-dkms 2.10.0`); module params `dma_address_bits=0`, `max_devices=32`, `auto_reset_timeout=10`, `reset_limit=10`, `power_policy=Y` | `/sys/module/tenstorrent/`, `dpkg -l` |

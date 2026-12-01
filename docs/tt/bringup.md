@@ -1,5 +1,7 @@
 # Bring-up runbook for the 4-chip line (M1 stage D)
 
+> **Hosts after 2026-12-01 (ADR-017):** this page describes the Galaxy run of M1 (tray 2, `tt/tools/chip`, line 41-45-46-47). On T1/T2 there is no lease tool or sandbox, the demo's public profile (`tt-quietbox-2` on T2) decides the chips, and commands run directly; the T2 bring-up is in `docs/phases.md` ("T2 bring-up") and `docs/progress.md`.
+
 Written 2026-11-11 before any step ran. Every step below that opens a chip waits for the owner's word that the other tray owners were told (R15, `docs/tt/notice-tray-owners.md`).
 Order: read-only checks first, then the demo's own tests from small to large, then the cache build, then the demo's acceptance run. Each step ends with a `runs.jsonl` line and a
 `docs/progress.md` entry; the first run of each kind is traced with `tt/tools/strace_devices.py` (`--leased N --bdfs ...`) and must show only the leased nodes.

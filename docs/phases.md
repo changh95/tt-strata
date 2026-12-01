@@ -1,5 +1,9 @@
 # Phases
 
+**Status 2026-12-01: T2 bring-up has started on the QuietBox 2 (this host).** The owner confirmed the targets: T2 = QuietBox 2 (Qwen3.8-Flash-Next and
+DeepSeek V4.1-Flash), T1 = one p150 (Qwen); the Galaxy was only a fast development machine. ADR-017 replaces the Galaxy's lease tool and sandbox
+(single-tenant hosts). Stage A (host port) and Stage B (dependencies) are under way; see "T2 bring-up" at the end and `docs/progress.md`.
+
 **Status 2026-11-12: M1 is done (tag `m1`, pushed with `main` to the private tt-strata at the milestone end).** Strata's unmodified server runs in front of our engine on the 4-chip line 41-45-46-47 and answers correctly (stage D bring-up and stage E, `docs/progress.md`, `docs/TT_BLACKHOLE.md`). The gates that decide whether the engine is correct pass (start-up replay 96/96, repeated greedy runs identical, the server path with STOP, QUIT and server kill); the quality gate G6 is **missed and reported** (top-1 87.37%, KL 0.1420 against Ref A; `docs/tt/gates.md`), GSM8K-50 is 49 of 50. Next: M2 (context beyond 32K) and the 8-chip and single-chip modes.
 Earlier status 2026-11-11: M0 closed (tag `m0`, pushed to the private tt-strata). M1: plan approved, stage A (device-free groundwork: `chip exec`, engine protocol layer tested against Strata's real server, tokenizer dir, line profiles, Ref A code, demo backend and scoring mode; `docs/tt/engine.md`) done, stage B (checkpoint download) running, stage D waits for the owner's R15 word. M0 record: done: Stages A, B and C (tt-metal built and tested; chips probed read-only, topology known, isolation shown). Stage E done (pack verified, requantization measured). Stage D1 done (pin limits measured on the x8 chip: `docs/tt/host-pin.md`). Stage D2 done (x8 chip: 28.4 GB/s host read, `docs/tt/host-read.md`; the x1 bandwidth was dropped by the owner). All twelve M0 items have their evidence; open: storage (R13) and the M0 closeout. Where the owner did not answer a
 question, the default stated in the matching ADR applies; ADRs marked *Proposed* are not yet confirmed.
@@ -162,3 +166,19 @@ T2, QuietBox2 (required):
 
 Order: host bring-up (T1, T2) -> T2 Qwen (re-run M1) -> T1 Qwen tiered (M2 single-chip) -> M1.5 packs as needed -> T2 DeepSeek (Phase 2).
 
+## T2 bring-up (plan approved 2026-12-01)
+Goal: the M1 acceptance list on T2 (unmodified Strata server -> our engine -> Qwen3.8-Flash-Next on the 4 chips of the QuietBox 2, demo profile
+`tt-quietbox-2`), then the host measurements that T1 and DeepSeek need. Gates G5, G7, G8 measured; G6 reported against Ref A.
+- **A, host port (device-free):** ADR-017, `tt/tools/paths.py`, `tt/engine/host_profiles.py`, engine without `chip exec`, hooks, tests, docs.
+  Exit: the device-free tests pass on this host and the PostToolUse hook stays short.
+- **B, dependencies (device-free):** tt-metal pin built in `strata-deps/tt-metal` with its venv; checkpoint `f5d08274bafd` (360 GB) in
+  `strata-data/checkpoint/`; tokenizer directory; the demo's device-free tests with the checkpoint; Ref A recomputed (quality set and records),
+  never while the engine serves (RAM 249 GB).
+- **C, first device contact (4 chips, one process at a time):** mesh open and close with the profile (`tt/tools/d2_open_close.py`, the ring's
+  derived route recorded); the demo's device tests (`test_gdn_rows_device` is known to fail at this tag); layers against the torch oracle; the
+  BF4 expert cache (`--prepare-only`, about 65 GiB; it binds to the mesh, so it is rebuilt here); the acceptance replay 96/96.
+- **D, engine and server:** `engine_smoke.py`, `server_e2e.py` with the unmodified server; gates; reference speed (1K, 4K, 32K decode, 32K
+  prefill; labelled QB2, Gen4 x4, BF4 experts, MTP off); `docs/TT_BLACKHOLE.md` QuietBox 2 section and README row.
+- **E, host tier facts for T1 and DeepSeek:** `pin_probe` (read-only pin, pin sizes in steps; the 2 MiB limit was the Galaxy's identity
+  IOMMU domain), `host_read_bench` on one chip and on all four at once (Gen4 x4 each), RAM and memlock against DeepSeek's host tier.
+Risks: the QB2 profile is untested upstream; Gen4 x4 links slow weight loading and host reads; RAM is half the Galaxy's.

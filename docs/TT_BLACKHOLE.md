@@ -1,5 +1,7 @@
 # Strata on Tenstorrent Blackhole (experimental)
 
+> **Hosts after 2026-12-01 (ADR-017):** this page describes the Galaxy run of M1 (tray 2, `tt/tools/chip`, line 41-45-46-47). On T1/T2 there is no lease tool or sandbox, the demo's public profile (`tt-quietbox-2` on T2) decides the chips, and commands run directly; the T2 bring-up is in `docs/phases.md` ("T2 bring-up") and `docs/progress.md`.
+
 Status 2026-11-12, milestone M1. Strata's server, web app and APIs are unchanged; only the engine process is new (`tt/engine/`).
 It serves **Qwen3.8-Flash-Next** (text only, all 512 routed experts) on a **line of four connected Blackhole chips**, started from a normal Strata run-config.
 Every number below was measured on one machine, a Blackhole Galaxy (tray 2, chips `41-45-46-47`), and the evidence files are named. Speed numbers come from a line whose chips have x1 PCIe links (one has x8) and are a reference, not a result.

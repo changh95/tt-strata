@@ -5,16 +5,21 @@ This repo is a fork of [Niko1221/Strata](https://github.com/Niko1221/Strata) (MI
 Plan and status: `docs/phases.md`, `docs/progress.md`. Decisions: `docs/adr/`. Pins: `PINS.md`.
 
 ## Goal
-A Strata **engine** that serves Qwen3.8-Flash-Next (text only, all 512 routed experts; DeepSeek V4.1-Flash-1017 later, ADR-013) on Tenstorrent Blackhole.
+A Strata **engine** that serves Qwen3.8-Flash-Next (text only, all 512 routed experts) and DeepSeek V4.1-Flash-1017 on Tenstorrent Blackhole.
 Strata's server, web app and OpenAI/Anthropic APIs stay unmodified; only the engine process changes. First a WORKING,
-CORRECT engine; speed after that. The final benchmark runs later on the owner's P150 desktop (PCIe Gen5 x16); our part
-is to have the tooling ready.
+CORRECT engine; speed after that. Goal = the engine runs correctly on the device; model quality is reported as a number, not tuned (owner, 2026-11-11).
+
+Target hardware (owner, 2026-11-19 and 2026-12-01; `docs/phases.md`). The Galaxy of M0/M1 was only a fast development machine.
+| Target | Hardware | Must run |
+| --- | --- | --- |
+| **T2** | **QuietBox 2**: 2x p300c = 4 Blackhole chips in one ring; demo profile `tt-quietbox-2` (this host) | Qwen3.8-Flash-Next (all experts resident, 1x4 line) and DeepSeek V4.1-Flash (host tier) |
+| **T1** | one **p150a** (PCIe Gen5 x16) in a desktop with an RTX 5090 | Qwen3.8-Flash-Next (single chip, tiered experts) |
 
 - Priorities, in order: correct output > works in BOTH single-chip and multi-chip mode > 262,144-token context >
   decode tok/s > TTFT.
 - Batch 1. Every model op runs on Blackhole. The host runs the server and tokenizer, gathers embedding and n-gram rows,
   and may be a memory tier (pinned RAM read by device kernels over PCIe). No CPU expert compute.
-- Out of scope: batch > 1, chips outside tray 2, vision, YaRN beyond 262,144, X280/L2CPU, other models (DeepSeek V4.1-Flash-1017 only after Qwen M5, ADR-013).
+- Out of scope: batch > 1, vision, YaRN beyond 262,144, X280/L2CPU, models other than these two.
 
 ## Language and style
 - Talk to the owner in Korean (technical terms in English). Code, docs, ADRs and commit messages are English.
@@ -30,37 +35,24 @@ is to have the tooling ready.
 - Never invent tt-metal, ttnn or fnx APIs: grep the pinned headers or package first and cite file:line.
 - Use subagents to read big codebases (Strata, fnx, tt-metal); keep the main context for decisions.
 
-## Device safety (hard rules)
-The dev machine is a Blackhole Galaxy (4 trays x 8 chips). **Only tray 2 is ours: PCI bus 0x40, BDFs
-`0000:41:00.0` ... `0000:48:00.0` = `/dev/tenstorrent/8..15`.** Other Claude agents work on the other trays at the same
-time. `/dev/tenstorrent/*` is world-writable, so isolation rests on `tt/tools/chip`, these rules and the hooks.
-Mapping checked read-only on 2026-11-10 (sysfs only; tt-smi was not run). tt-smi numbers Blackhole trays by bus:
-tray 1 = 0x00, 2 = 0x40, 3 = 0xC0, 4 = 0x80 (`tt_smi/constants.py:183-185`, tt-smi 6.8.1).
+## Device safety (hard rules, ADR-017)
+T1 and T2 are single-tenant: every chip of the host is ours and there is no lease tool or sandbox (the Galaxy's `tt/tools/chip`,
+ADR-012 and ADR-014 are superseded; they live at tag `m1`). The demo's public hardware profile decides the chips; `tt/engine/host_profiles.py`
+detects it from sysfs. Facts of this host: `PINS.md` ("Host stack, T2").
 
-| /dev node | BDF | PCIe link now | note |
-| --- | --- | --- | --- |
-| 8, 9, 10, 11, 12 | 0000:41 .. 0000:45 :00.0 | Gen5 x1 | |
-| **13** | **0000:46:00.0** | **Gen5 x8** | the only x8 chip of the tray: use it for speed-representative single-chip work |
-| 14, 15 | 0000:47, 0000:48 :00.0 | Gen5 x1 | |
-
-Other trays: `0000:01`-`08` (tray 1), `0000:c1`-`c8` (tray 3), `0000:81`-`88` (tray 4). Never open, reset or touch them.
-The /dev numbers of trays 3 and 4 do not follow BDF order, so always use BDFs, never integers.
-
-- Every device command goes through `tt/tools/chip`: flock lease of a chip or a connected group -> `TT_VISIBLE_DEVICES`
-  set (BDF list) before the process starts -> CPU pinning -> timeout -> one line in `tt/bench/runs.jsonl`.
-  `tt/tools/chip` does not exist until M0. Until then run NO device command (reading sysfs is fine).
-- Device-free tests of code that imports ttnn (the tt-metal demo's no-device tests) run as `tt/tools/chip run --none -- ...`: an empty `/dev/tenstorrent`, nothing can be opened (ADR-014).
-- Never set `TT_VISIBLE_DEVICES` by hand. Never run device tests outside `tt/tools/chip`. Device tests carry
-  `@pytest.mark.device` and skip unless `TT_CHIP_LEASE_ID` is set by `tt/tools/chip`.
-- Never run: `tt-flash`; `tt-smi -r/--reset`; `tt-smi -glx_reset*`; `ipmitool raw 0x30 0x8b` or any ipmitool power
-  control; unloading the tenstorrent driver; reboot, shutdown or poweroff of the host. The hooks in `.claude/hooks/`
-  block these (best effort; they read command lines, not scripts).
-- If something hangs: kill our own job, mark the chips suspect, stop all our jobs on tray 2, write
-  `docs/incidents/<date>.md`, and ask the owner. Never kill or touch another agent's process.
-- Resets are tray-wide. One hang can take down the tray, so large pinned-memory tests go in steps and need the owner's
-  OK first (`docs/phases.md`, R3).
-- CPU: 64 logical CPUs shared with other agents and builds. Pin per instance, stagger starts. Keep weights in
-  long-lived warm workers; never reload ~30 GB per experiment.
+- **One device process at a time.** UMD's per-chip `CHIP_IN_USE` lock makes a second process wait, which looks like a hang. Before a
+  device run check that nothing holds `/dev/tenstorrent/*` (`tt/tools/run_demo_*.sh` and the engine smoke tools do it).
+- Device tests carry `@pytest.mark.device` and run only when selected with `-m device`. Device-free runs of code that imports ttnn use
+  `TT_VISIBLE_DEVICES=` (empty).
+- **After a hang** (owner, 2026-12-01): kill our job, run `tt-smi -r` on this host's chips, write `docs/incidents/<date>.md`, then retry
+  or report. Never kill a process that is not ours.
+- **Never run:** `tt-flash`; `tt-smi -glx_reset*`; ipmitool power control or `raw 0x30 0x8b`; unloading the tenstorrent driver;
+  reboot, shutdown, poweroff or kexec of the host; `setpci`; writes to `/sys/bus/pci` (reset, remove, rescan) or `/proc/sysrq-trigger`.
+  The hooks in `.claude/hooks/` block these (best effort; they read command lines, not scripts). Start Claude Code in this repository's
+  root so that the hooks load.
+- Large pinned-memory tests (Stage E) go in steps (R3).
+- CPU (T2): 8 cores / 16 threads. Core 0 (+ sibling 8) is left to the OS and Strata's server; our jobs use `taskset -c 1-7,9-15` and the
+  engine pins itself there by default. Keep weights in long-lived processes; never reload tens of GB per experiment.
 
 ## Model facts (checked at HF revision 812d96e1; evidence in `docs/recon/2026-11-10.md` and `docs/recon/2026-11-11-models.md`)
 - `Qwen/Qwen3.8-Flash-Next` is the **post-trained** model (no base checkpoint is public) and it thinks by default.
@@ -89,20 +81,25 @@ The /dev numbers of trays 3 and 4 do not follow BDF order, so always use BDFs, n
   hardware row (and a Tenstorrent setup guide) may change. `serve/ apps/ src/ include/ metal/ sycl/` stay
   byte-identical to the pinned upstream commit.
 
-## Layout (planned)
+## Layout
 ```
+<parent>/tt-strata          this repository
+<parent>/strata-deps/tt-metal  the pinned tt-metal checkout with its python_env (PINS.md); tt/tools/paths.py, STRATA_TT_METAL
+<parent>/strata-data        checkpoint, caches, tokenizer dir, logs, reference outputs (never in git); STRATA_DATA
 tt/                 everything we add to the code base
-  tools/chip        lease + launcher (M0)        tools/sim   placement and bandwidth simulator (ADR-004)
-  config/chips.yaml tray-2 allowlist by BDF, links, topology (M0)
-  tests/            device-free tests (pytest -m "not device"); device tests are marked and lease-gated
-  bench/runs.jsonl  one line per device run
-docs/{phases.md, progress.md, adr/, incidents/, recon/, tt/}
+  engine/           the engine process (strata-tt-engine -> engine_main.py), protocol layer, demo backend, host_profiles.py
+  serve/            run-config and tokenizer-dir generators, the demo's environment (demo_env.py)
+  ref/ quant/       Ref A (CPU forward), gates tooling; quant/ is shelved (ADR-016)
+  tools/            paths.py, bring-up and smoke tools, dequant/bfp/gguf helpers
+  tests/            device-free tests; device tests are marked and run only with -m device
+docs/{phases.md, progress.md, adr/, incidents/, recon/, tt/, agent-memory/}
 .claude/            hooks (settings.json, hooks/)
 ```
 Device-free tests: `.venv-tt/bin/python -m pytest -c tt/pytest.ini --confcutdir=tt --rootdir=tt -m "not device" tt`
-(a PostToolUse hook runs them after every Write/Edit).
+(the PostToolUse hook runs `-m "not device and not slow"` after every Write/Edit; run the full set before a commit).
 
 ## Gates (initial; tighten later via ADR)
+Since 2026-11-11 the quality gates (G4, G6) are numbers to report, not targets (owner: the goal is a correct engine; `docs/tt/gates.md`).
 Short context: top-1 >= 0.92 and mean KL <= 0.06 vs the reference of the weights in use (Ref A or A'); GSM8K first 50 >= Ref A - 2; greedy output identical with
 speculative decoding on and off; repeated runs of a mode are bit-identical. Long context: passkey/needle at 4K, 32K,
 128K, 256K (>= 95% initially); agreement vs Ref A on one 32K and one 128K record, scored after token 2,048; continuing a

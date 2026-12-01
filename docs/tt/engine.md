@@ -1,5 +1,7 @@
 # The Tenstorrent engine process (M1)
 
+> **Hosts after 2026-12-01 (ADR-017):** this page describes the Galaxy run of M1 (tray 2, `tt/tools/chip`, line 41-45-46-47). On T1/T2 there is no lease tool or sandbox, the demo's public profile (`tt-quietbox-2` on T2) decides the chips, and commands run directly; the T2 bring-up is in `docs/phases.md` ("T2 bring-up") and `docs/progress.md`.
+
 Written 2026-11-11 (M1 stage A); the device results were added on 2026-11-12. ADR-015 has the decisions; `docs/tt/protocol.md` has the protocol; `docs/tt/bringup.md` has the device steps; `docs/TT_BLACKHOLE.md` is the user-facing summary. Everything in the table below has now run on the line 41-45-46-47 (see "Verified on the device").
 
 ## What exists
