@@ -1,0 +1,19 @@
+{
+ "date": "2026-12-01",
+ "stage": "T2 C2: the demo's kernel-level device tests (no checkpoint needed)",
+ "host": "T2 QuietBox 2 (4 Blackhole chips)",
+ "command": "tt/tools/run_demo_tests.sh t2-c2-kernels 2700 test_gr_device.py test_router_tail_device.py test_gdn_step_device.py test_qsa_block_device.py test_gdn_public_device.py test_sampling_tails_device.py test_ttnn_source_sfpu_rounding.py test_gdn_rows_device.py (DEMO_PYTEST_ARGS=--maxfail=100)",
+ "result": {
+  "passed": 47,
+  "failed": 2,
+  "wall_s": 203.78
+ },
+ "failed": [
+  "test_gdn_rows_device.py::test_gdn_rows_sfpu_and_reuse[rows 32]",
+  "test_gdn_rows_device.py::test_gdn_rows_sfpu_and_reuse[rows 128]"
+ ],
+ "failure": "AssertionError: g, rows=32, seed=711: torch.equal of the fused kernel's gate g against the stock op chain; values differ in the 4th decimal. The same failure as on the Galaxy (docs/tt/evidence/m1-d3-2026-11-12.json): the demo's frozen softplus copy vs this tag's improved stock softplus; not the hardware.",
+ "galaxy_comparison": "the same 7 files passed with the same 47 tests on the Galaxy line (3+3+2+15+19+2+3)",
+ "holders_of_dev_tenstorrent_after": [],
+ "raw": "strata-data/probes/t2-c2-kernels.{out,err}"
+}

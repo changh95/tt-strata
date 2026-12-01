@@ -1,0 +1,43 @@
+{
+ "date": "2026-12-01",
+ "stage": "T2 C1: mesh open and close (tt/tools/d2_open_close.py)",
+ "host": "T2 QuietBox 2 (2x p300c, 4 Blackhole chips)",
+ "tt_metal": "v0.83.0-dev20261107 (0652853d), UMD 5da9fe5a",
+ "firmware_bundle": "19.15.0 (UMD: 'Established firmware bundle version: 19.15.0')",
+ "profile": "tt-quietbox-2",
+ "opened": true,
+ "closed": true,
+ "open_s": 8.89,
+ "close_s": 0.02,
+ "cleanup_errors": [],
+ "mesh_shape": [
+  1,
+  4
+ ],
+ "fabric_config": "FABRIC_1D",
+ "collective_topology": "Linear",
+ "route_device_nodes": [
+  0,
+  1,
+  2,
+  3
+ ],
+ "ethernet_links_per_pair_from_umd_cluster_descriptor": {
+  "0-1": 2,
+  "1-2": 2,
+  "2-3": 2,
+  "3-0": 2
+ },
+ "dram_harvesting_mask": {
+  "all four chips": 0
+ },
+ "warnings": [
+  "Unknown motherboard 'B850M-C': falling back to bus_id as tray_id (informational)",
+  "Physical groupings: no PGD grouping could be placed; continuing without pinning hints (informational)"
+ ],
+ "holders_of_dev_tenstorrent_before_and_after": [
+  [],
+  []
+ ],
+ "raw": "strata-data/probes/t2-c1-open-close.{json,out,err}"
+}
