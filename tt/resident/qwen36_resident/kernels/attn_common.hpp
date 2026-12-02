@@ -396,7 +396,26 @@ constexpr uint32_t cb_sraw = 37;    // workers: ReLU(q' comp^T) of a tile row (r
 // [2] M, [3] partial sent, [4] compressed rows read, [5] scores written; R4.2b / c: [6] the block list, [7] sparse rows read)
 constexpr uint32_t kTsW = kQsa ? 8 : 4;
 // R4.2a: in the cb_ntiles page (batch 1, words 2 .. 15 free): the first compressed tile row this core scores, and how many
-constexpr uint32_t kQsaRow0Word = 8, kQsaRowsWord = 9;
+constexpr uint32_t kQsaRow0Word = 8, kQsaRowsWord = 9, kQsaCompleteWord = 10;
+// R4.2b (kQsa): the top-512 of the complete blocks (more than 512 of them), lowest index on ties, as a radix select on the bf16 bit
+// patterns (scores >= 0: their order is the values'). The 32 participants (chunk workers 0 .. 30 in block order, then the tail core,
+// slot 31) send the leader 256-bin histograms (round 1: high bytes; round 2: the low bytes within the leader's bin B1); the leader
+// finds the threshold T, gives the ties at T to the lowest-index participants (quotas) and each participant its offset in the list;
+// round 3: the participants write their chosen block ids (ascending) there. Semaphores: sem_sel on the leader counts the
+// participants' sends (32 a round), sem_selw on the workers the leader's broadcasts (one a round). Buffers (uint32 words): the
+// leader's kSelHist (32 x 256) | kSelList (512) | kSelGt (32) | kSelMsg; the workers' receive buffer (same address on each) the
+// message [B1, T, quotas (32), offsets (32)] at 0 and the list at kSelWList; a worker's own cb_selbuf: its histogram (256) | its ids
+// (512) | its scores (bf16, 32 a tile row).
+constexpr uint32_t sem_sel = get_named_compile_time_arg_val("sem_sel");
+constexpr uint32_t sem_selw = get_named_compile_time_arg_val("sem_selw");
+constexpr uint32_t kTopK = 512, kSelSlots = 32, kBins = 256;
+constexpr uint32_t kSelHist = 0, kSelList = kSelSlots * kBins, kSelGt = kSelList + kTopK, kSelMsg = kSelGt + kSelSlots;
+constexpr uint32_t kMsgB1 = 0, kMsgT = 1, kMsgQuota = 2, kMsgOff = 2 + kSelSlots, kMsgWords = 4 + 2 * kSelSlots;
+constexpr uint32_t kSelLeadWords = kSelMsg + kMsgWords;
+constexpr uint32_t kSelWList = 256, kSelWWords = kSelWList + kTopK;
+constexpr uint32_t cb_selbuf = 39;
+static_assert(!kQsa || kChunkWorkers + 1 == kSelSlots, "R4.2b: 31 chunk workers and the tail");
+constexpr uint32_t kSelBufIds = kBins, kSelBufScores = kBins + kTopK;  // (words)
 static_assert(
     !kQsa || (batch == 1 && !verify && groups == 1 && !packed && !kAttnPipe && !kKRot && !kKRtn && !kVBfp2 &&
               kTails == 1 && kKvTile == 2048 && kVTile == 2048),

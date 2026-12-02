@@ -345,12 +345,106 @@ void kernel_main() {
             stage_out(i);
         }
     }
+    // R4.2b (kQsa, attn_common.hpp kTopK): the selection's coordinator — args after the timeline and the token state: this core's
+    // selection buffer, the workers' receive buffer, the block list's debug buffer (DRAM, a 512-word page per layer copy; 0: none)
+    const uint32_t qsa_a = children_base + 3 + 2 * children;
+    volatile tt_l1_ptr uint32_t* sel = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kQsa ? get_arg_val<uint32_t>(qsa_a) : 0);
+    const uint32_t sel_w = kQsa ? get_arg_val<uint32_t>(qsa_a + 1) : 0;
+    const uint32_t list_dbg = kQsa ? get_arg_val<uint32_t>(qsa_a + 2) : 0;
+    uint32_t qsa_complete = 0;
+    if constexpr (kQsa) {
+        // (the position: token state word 1, batch 1)
+        const uint32_t tok_addr = get_arg_val<uint32_t>(children_base + 2 + 2 * children);
+        noc_async_read(get_noc_addr_from_bank_id<true>(0, tok_addr), reinterpret_cast<uint32_t>(sel + kSelMsg), 64);
+        noc_async_read_barrier();
+        qsa_complete = (sel[kSelMsg + 1] + 1) / 4;
+    }
+    volatile tt_l1_ptr uint32_t* sel_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_sel));
+    volatile tt_l1_ptr uint32_t* selw_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selw));
+    const uint64_t mc_selw = get_noc_multicast_addr(x0, y0, x1, y1, sel_w);
+    const uint64_t mc_selw_sem = get_noc_multicast_addr(x0, y0, x1, y1, get_semaphore(sem_selw));
+    auto qsa_select = [&](uint32_t it, uint32_t l) __attribute__((noinline)) {
+        volatile tt_l1_ptr uint32_t* msg = sel + kSelMsg;
+        volatile tt_l1_ptr uint32_t* gt = sel + kSelGt;
+        auto bcast = [&](uint32_t round) {
+            noc_async_write_multicast(reinterpret_cast<uint32_t>(msg), mc_selw, 4 * kMsgWords, mc_dests);
+            noc_async_write_barrier();
+            *selw_sem = 3 * it + round;
+            noc_semaphore_set_multicast(get_semaphore(sem_selw), mc_selw_sem, mc_dests);
+        };
+        // round 1: the bin B1 of the high bytes where the count from the top reaches kTopK; each slot's count above it
+        noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 1));
+        invalidate_l1_cache();
+        uint32_t cum = 0, B1 = 0;
+        for (uint32_t b = kBins; b-- > 0;) {
+            uint32_t tot = 0;
+            for (uint32_t w = 0; w < kSelSlots; w++) {
+                tot += sel[kSelHist + w * kBins + b];
+            }
+            if (cum + tot >= kTopK) {
+                B1 = b;
+                break;
+            }
+            cum += tot;
+        }
+        const uint32_t above1 = cum;
+        for (uint32_t w = 0; w < kSelSlots; w++) {
+            uint32_t g = 0;
+            for (uint32_t b = B1 + 1; b < kBins; b++) {
+                g += sel[kSelHist + w * kBins + b];
+            }
+            gt[w] = g;
+        }
+        msg[kMsgB1] = B1;
+        bcast(1);
+        // round 2: the low byte B2 within B1; T = B1 B2; the ties at T go to the lowest slots (lowest indices), the offsets follow
+        noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 2));
+        invalidate_l1_cache();
+        uint32_t cum2 = 0, B2 = 0;
+        for (uint32_t b = kBins; b-- > 0;) {
+            uint32_t tot = 0;
+            for (uint32_t w = 0; w < kSelSlots; w++) {
+                tot += sel[kSelHist + w * kBins + b];
+            }
+            if (above1 + cum2 + tot >= kTopK) {
+                B2 = b;
+                break;
+            }
+            cum2 += tot;
+        }
+        uint32_t need = kTopK - (above1 + cum2), off = 0;
+        for (uint32_t w = 0; w < kSelSlots; w++) {
+            uint32_t g = gt[w];
+            for (uint32_t b = B2 + 1; b < kBins; b++) {
+                g += sel[kSelHist + w * kBins + b];
+            }
+            const uint32_t ties = sel[kSelHist + w * kBins + B2];
+            const uint32_t q = ties < need ? ties : need;
+            need -= q;
+            msg[kMsgQuota + w] = q;
+            msg[kMsgOff + w] = off;
+            off += g + q;
+        }
+        msg[kMsgT] = (B1 << 8) | B2;
+        bcast(2);
+        // round 3: the list, written by the slots (ascending block ids: the slots are in block order)
+        noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 3));
+        if (list_dbg) {
+            const InterleavedAddrGen<true> dbg{.bank_base_address = list_dbg, .page_size = 4 * kTopK};
+            noc_async_write(reinterpret_cast<uint32_t>(sel + kSelList), dbg.get_noc_addr(l % copies), 4 * kTopK);
+            noc_async_write_barrier();
+        }
+    };
+    uint32_t sel_it = 0;
     for (uint32_t i = 0; !kLeadPipelined && i < layers * n_act; i++) {
         const uint32_t l = i / n_act, k = i % n_act, u = act.row[k];
         mark_it(i, 0);
         // q to the workers (a later user's q goes out as soon as the workers have this user's scores)
         if (k == 0) {
             send_q(i);
+        }
+        if (kQsa && qsa_complete > kTopK) {
+            qsa_select(sel_it++, l);  // (R4.2b)
         }
         mark(l, 4);
 

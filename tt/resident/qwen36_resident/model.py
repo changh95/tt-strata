@@ -1716,6 +1716,26 @@ class ResidentModel:
                     mesh_mapper=per_chip,
                 )
             )
+            # (R4.2b, kernels/attn_common.hpp kTopK: the leader's selection buffer (kSelLeadWords, rounded), the workers' receive
+            # buffer (kSelWWords), the block list's debug buffer (DRAM, a 512-word page per copy); a participant's scores: its
+            # tile rows at most — the 31 chunk workers share (C / 4) / 32 rows)
+            self.qsa_sel_lead_t = l1(
+                torch.zeros(1, 8832, dtype=torch.int32), lead_grid, [1, 8832], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            self.qsa_sel_w_t = l1(
+                torch.zeros(WORKERS, 768, dtype=torch.int32), work_grid, [1, 768], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            self.qsa_list_t = settled(
+                ttnn.from_torch(
+                    torch.zeros(d.n * attn_copies, 512, dtype=torch.int32),
+                    dtype=ttnn.uint32,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    device=mesh,
+                    memory_config=dram,
+                    mesh_mapper=per_chip,
+                )
+            )
+            self.qsa_sel_rows = (self.qsa_rows // QRATIO // TILE) // (WORKERS - 1) + 2
         else:
             self.K_t, self.V_t = settled(cache("K")), settled(cache("V"))
         # a chunk worker streams its KV tiles in blocks of kv_block (L1 independent of the context length)
@@ -2235,6 +2255,8 @@ class ResidentModel:
                     + [cb(62, prep_grid, QID // TILE), cb(63, prep_grid, QID // TILE)]
                     + [cb(34, lead_grid, QID // TILE), cb(35, lead_grid, QID // TILE)]
                     + [cb(36, work_grid, 2), cb(37, work_grid, 1)]
+                    # (R4.2b: a participant's selection scratch — histogram, ids, its scores; raw L1, attn_common.hpp cb_selbuf)
+                    + [cb(39, work_grid, 1, page=4 * 768 + 2 * TILE * self.qsa_sel_rows)]
                     if QSA_INPLACE
                     else []
                 ),
@@ -2391,6 +2413,11 @@ class ResidentModel:
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_ROUTE_HUB, core_ranges=hub_grid, initial_value=0))
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_RPART, core_ranges=grid, initial_value=0))
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_ROUTE_W, core_ranges=grid, initial_value=0))
+            if QSA_INPLACE:  # (R4.2b: the selection's rounds, the O-2 ids — not with it)
+                assert not self.attn_pipe
+                sems += [
+                    ttnn.SemaphoreDescriptor(id=i, core_ranges=attn_grid, initial_value=0) for i in (SEM_m1, SEM_PART1)
+                ]
             if self.attn_pipe:  # (O-2: the odd iterations' row-max / partial counts)
                 sems += [
                     ttnn.SemaphoreDescriptor(id=i, core_ranges=attn_grid, initial_value=0) for i in (SEM_m1, SEM_PART1)
@@ -2419,6 +2446,8 @@ class ResidentModel:
                 ("kv_v_bfp2", int(V_BFP2)),  # (attn_common.hpp kVBfp2: the tail reader rounds new v rows, S0-9)
                 ("kv_k_tile", KV_TILE_BYTES[K_DT]),  # (attn_common.hpp kKvTile: the K cache's tile, S0-8)
                 ("qsa", int(QSA_INPLACE)),  # (attn_common.hpp kQsa: R4.1b, the demo's [V | K] rows in place)
+                ("sem_sel", SEM_m1),  # (R4.2b: the selection's semaphores — the O-2 ids, unused without it; attn_common.hpp)
+                ("sem_selw", SEM_PART1),
                 ("hub_bfp8", int(HUB_BFP8 and self.groups > 1)),  # (O-1c: bfp8 hub partials)
                 ("gdn_out_sigmoid", int(GDN_OUT_SIGMOID)),  # tt-strata: the GDN output gate, sigmoid(z) for Flash-Next (gdn_head_compute.cpp)
                 ("hub_res", int(self.hub_res)),  # (O-1c accuracy: the hub adds the residual, mlp_hub.cpp kHubRes)
@@ -2830,6 +2859,12 @@ class ResidentModel:
                         # (R4.2a: the block scores' debug buffer; a chunk worker's with T)
                         + ([self.qsa_scores_t.buffer_address()] if QSA_INPLACE else [])
                         + ([self.qsa_T] if QSA_INPLACE and not is_tail else [])
+                        # (R4.2b: the leader's selection buffer, the workers' receive buffer)
+                        + (
+                            [self.qsa_sel_lead_t.buffer_address(), self.qsa_sel_w_t.buffer_address()]
+                            if QSA_INPLACE
+                            else []
+                        )
                     )
                     ac[c.x][c.y] = [role, len(ch)]
                 lr, lw, lc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -2846,6 +2881,15 @@ class ResidentModel:
                     + [v for grp in groups_ for v in (wphys[grp[0]].x, wphys[grp[0]].y)]
                     + [self.attn_ts_t.buffer_address() if self.attn_ts_t is not None else 0, tok_addr]
                     + [v for p in tail2_p for v in (p.x, p.y)]  # (kTails: the second tail core)
+                    + (  # (R4.2b: its selection buffer, the workers' receive buffer, the list's debug buffer)
+                        [
+                            self.qsa_sel_lead_t.buffer_address(),
+                            self.qsa_sel_w_t.buffer_address(),
+                            self.qsa_list_t.buffer_address(),
+                        ]
+                        if QSA_INPLACE
+                        else []
+                    )
                 )
                 lc[leader.x][leader.y] = [len(groups_)]
 
@@ -2941,6 +2985,7 @@ class ResidentModel:
             io += [taps_t, sub["hist"], sub["state"], norm_t, qw_t, kw_t, sub["K"]]
             io += ([] if sub["V"] is sub["K"] else [sub["V"]]) + [sub["tok"]]  # (R4.1b: one [V | K] tensor)
             io += [self.ring_t, self.comp_t, ikw_t, iqw_t, self.qsa_scores_t] if QSA_INPLACE else []  # (R4.1b-2, R4.2a)
+            io += [self.qsa_list_t] if QSA_INPLACE else []  # (R4.2b)
             io += self._keep
             if lm_head:
                 io += [sub["logits"]] + ([sub["argmax"]] if sub["argmax"] is not None else [])
@@ -3798,6 +3843,13 @@ class ResidentModel:
         cat = ttnn.ConcatMeshToTensor(self.mesh, dim=0)
         t = ttnn.to_torch(self.qsa_scores_t, mesh_composer=cat).float().reshape(self.d.n, self._attn_copies, self.qsa_T, TILE, TILE)
         return t[:, :, :, 0, :].reshape(self.d.n, self._attn_copies, -1)
+
+    def qsa_list(self):
+        """R4.2b: the block list of the last step per copy, [n, copies, 512] (the leader's, ascending ids; when more than 512 blocks
+        were complete)"""
+        assert QSA_INPLACE
+        t = ttnn.to_torch(self.qsa_list_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
+        return t.reshape(self.d.n, self._attn_copies, 512).long()
 
     def qsa_timeline(self):
         """R4.2a: the attention workers' per-layer words [n, WORKERS, n_attn, 8] (kernels/attn_common.hpp kTsW), or None"""

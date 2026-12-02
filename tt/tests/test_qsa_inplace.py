@@ -139,3 +139,68 @@ def test_the_reference_block_scores_are_the_mirrors():
     assert rel < 1e-2, rel
     overlap = len(set(got.float().topk(512).indices.tolist()) & set(want.topk(512).indices.tolist())) / 512
     assert overlap > 0.95, overlap
+
+
+def _radix_select(bits, slots, K=512):
+    """attn_worker_writer.cpp / attn_leader_writer.cpp qsa_select in Python: bits (uint16 bf16 patterns of scores >= 0) split into
+    `slots` contiguous slices; rounds 1 / 2 (high / low byte histograms), quotas for the ties at T by slot, offsets; the list"""
+    hist = [[0] * 256 for _ in slots]
+    for w, (a, b) in enumerate(slots):
+        for v in bits[a:b]:
+            hist[w][v >> 8] += 1
+    cum, B1 = 0, 0
+    for b in range(255, -1, -1):
+        tot = sum(h[b] for h in hist)
+        if cum + tot >= K:
+            B1 = b
+            break
+        cum += tot
+    above1 = cum
+    gt = [sum(h[b] for b in range(B1 + 1, 256)) for h in hist]
+    hist = [[0] * 256 for _ in slots]
+    for w, (a, b) in enumerate(slots):
+        for v in bits[a:b]:
+            if v >> 8 == B1:
+                hist[w][v & 0xFF] += 1
+    cum2, B2 = 0, 0
+    for b in range(255, -1, -1):
+        tot = sum(h[b] for h in hist)
+        if above1 + cum2 + tot >= K:
+            B2 = b
+            break
+        cum2 += tot
+    need, off, T = K - (above1 + cum2), 0, (B1 << 8) | B2
+    out = [None] * K
+    for w, (a, b) in enumerate(slots):
+        g = gt[w] + sum(hist[w][x] for x in range(B2 + 1, 256))
+        q = min(hist[w][B2], need)
+        need -= q
+        m = 0
+        for k in range(a, b):
+            if bits[k] > T or (bits[k] == T and q > 0):
+                q -= bits[k] == T
+                out[off + m] = k
+                m += 1
+        off += m
+    return out
+
+
+@pytest.mark.parametrize("case", ["random", "zeros", "plateau"])
+def test_the_kernels_radix_select_is_the_lowest_index_top_512(case):
+    """R4.2b: the kernels' selection (as _radix_select mirrors it: 31 chunk-worker slices of whole tile rows, then the tail's row)
+    equals fn_qsa.select(tie='low') — exactly, also when most scores tie at the threshold"""
+    import fn_qsa as Q
+    g = torch.Generator().manual_seed({"random": 5, "zeros": 6, "plateau": 7}[case])
+    P = 8 * 1024 + 37
+    complete = (P + 1) // 4
+    sc = torch.relu(torch.randn(complete, generator=g)).bfloat16()
+    if case == "zeros":
+        sc[torch.randperm(complete, generator=g)[: complete - 300]] = 0  # (300 nonzero: 212 of the zeros are taken, lowest first)
+    if case == "plateau":
+        sc[torch.randperm(complete, generator=g)[:900]] = torch.tensor(0.75).bfloat16()
+    bits = [int(x) & 0xFFFF for x in sc.view(torch.int16).tolist()]
+    Rw = (P // 4) // 32
+    slots = [(32 * (w * Rw // 31), 32 * ((w + 1) * Rw // 31)) for w in range(31)] + [(32 * Rw, complete)]
+    got = _radix_select(bits, slots)
+    want = sorted(Q.select(sc.float(), complete, tie="low").tolist())
+    assert got == want

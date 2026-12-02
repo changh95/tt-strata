@@ -171,6 +171,7 @@ void kernel_main() {
         }
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaRow0Word] = qsa_r0;
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaRowsWord] = qsa_n;
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaCompleteWord] = complete;
     }
     // (kSkipZeroParts, a group head: per active user the children with KV tiles — chunk worker c: its chunk; a tail:
     // one tile when it takes the user — children are the next workers w + 1 .. w + children)

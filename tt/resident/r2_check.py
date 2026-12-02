@@ -490,6 +490,11 @@ def d1_model(mesh, ns, inp: SimpleNamespace):
                 st.V[c][chip][:P0] = model_mod.quantize_rows(v, model_mod.V_DT)
         if model_mod.QSA_INPLACE:  # (R4.2a: the complete blocks' compressed keys and the open block's raw keys, random, every chip alike)
             comp = model_mod.bf16(torch.randn(P0 // 4, model_mod.QID, generator=g))
+            nz = getattr(ns, "qsa_nonzero_blocks", 0)
+            if nz:  # (R4.2b: only nz blocks (spread) nonzero — the rest score exactly 0: ties at the threshold, the quota logic)
+                keep = torch.zeros(P0 // 4, dtype=torch.bool)
+                keep[torch.randperm(P0 // 4, generator=g)[:nz]] = True
+                comp[~keep] = 0
             ring = model_mod.bf16(torch.randn(4, model_mod.QID, generator=g))
             for c in range(len(st.comp)):
                 for chip in range(d.n):
@@ -624,6 +629,17 @@ def device(ns) -> dict:
                         top = lambda t: set(t.topk(512).indices.tolist())  # noqa: E731
                         r["top512_overlap"] = len(top(got[0]) & top(want[0])) / 512
                     row[f"qsa_scores_vs_{k}"] = r
+                if nb > 512:  # (R4.2b: the device's block list against fn_qsa.select(tie='low') on the device's own scores — exact)
+                    import fn_qsa as Q
+                    lst = model.qsa_list()[:, 0]
+                    want = sorted(Q.select(sc[0, :nb].float(), nb, tie="low").tolist())
+                    thr = float(sc[0, :nb].float().topk(512).values[-1])
+                    row["qsa_list"] = dict(
+                        equal=[lst[c].tolist() == want for c in range(d.n)],
+                        ascending=[bool((lst[c][1:] > lst[c][:-1]).all()) for c in range(d.n)],
+                        threshold=thr, at_threshold=int((sc[0, :nb].float() == thr).sum()),
+                        above=int((sc[0, :nb].float() > thr).sum()),
+                        missing=sorted(set(want) - set(lst[0].tolist()))[:8], extra=sorted(set(lst[0].tolist()) - set(want))[:8])
             if V:  # (D2: the final mixer + LM head; logits per chip in vocab order, the argmax)
                 lg = model.logits().reshape(d.n, -1)[:, : d.vocab_chip].reshape(-1)
                 for k in ("exact", "lofi"):
@@ -760,18 +776,25 @@ def timing(ns) -> dict:
 
 
 def qsa_timeline(model, tick_us: float) -> dict:
-    """R4.2a: the attention workers' per-layer words (kernels/attn_common.hpp kTsW) as medians over chips and layers 1.. of each worker
-    kind, in us: the q wait after the first KV read ([1] - [0]), the compressed rows read after q ([4] - [1], chunk workers with rows),
-    the scores written after q ([5] - [1]), the partial sent after q ([3] - [1]); the last chunk worker's and the tail's apart."""
+    """R4.2a / b: the attention workers' per-layer words (kernels/attn_common.hpp kTsW) as medians over chips and layers 1.., in us after
+    q's arrival ([1]): the compressed rows read ([4], chunk workers with rows), the scores written ([5]), the selection done ([6]), the
+    partial sent ([3]) — per kind: the chunk workers, the last chunk worker, the tail. Marks a core did not write (0) and spans that
+    belong to another layer (negative) are left out."""
     import statistics
     ts = model.qsa_timeline().long()  # [n, WORKERS, layers, 8]
     n, W, L = ts.shape[:3]
-    d = lambda a, b: ((ts[..., a] - ts[..., b] + 2**31) % 2**32 - 2**31).float() * tick_us  # noqa: E731
     out = {}
-    for name, sel in (("chunk_first", [0]), ("chunk_last", [W - 2]), ("tail", [W - 1])):
+    for name, sel in (("chunk", list(range(W - 1))), ("chunk_last", [W - 2]), ("tail", [W - 1])):
         row = {}
-        for key, (a, b) in dict(q_wait=(1, 0), comp_read=(4, 1), scores=(5, 1), partial=(3, 1)).items():
-            v = [float(d(a, b)[c, w, l]) for c in range(n) for w in sel for l in range(1, L)]
+        for key, a in dict(comp_read=4, scores=5, selection=6, partial=3).items():
+            v = []
+            for c in range(n):
+                for w in sel:
+                    for l in range(1, L):
+                        t0, t1 = int(ts[c, w, l, 1]), int(ts[c, w, l, a])
+                        dt = ((t1 - t0 + 2**31) % 2**32) - 2**31
+                        if t1 and dt >= 0:
+                            v.append(dt * tick_us)
             row[key] = round(statistics.median(v), 2) if v else None
         out[name] = row
     return out
@@ -879,6 +902,8 @@ def main(argv=None) -> int:
     ap.add_argument("--router", action="store_true", help="timing: R2 D4, the pack layers' router on device (r3_check timing --router's skeleton)")
     ap.add_argument("--qsa", action="store_true", help="device: R4.1, the attention layer is checkpoint layer 3's QSA (dense below 2,048 tokens)")
     ap.add_argument("--max-pos", type=int, default=256, help="device: the State's (and the QSA caches') context")
+    ap.add_argument("--qsa-nonzero-blocks", type=int, default=0,
+                    help="device, with --start-pos: R4.2b, only this many complete blocks keep nonzero compressed keys (ties at 0)")
     ap.add_argument("--start-pos", type=int, default=0,
                     help="device: R4.1b, the first position (the KV rows below it random, the GDN state zero): > 32 runs the chunk workers")
     ap.add_argument("--ple", action="store_true", help="device / timing: R2 D3, the PLE at layer 1 (device: the pack's, e from the stub lookup)")

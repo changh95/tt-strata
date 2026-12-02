@@ -175,6 +175,65 @@ void kernel_main() {
     const uint32_t qsa_ia = tail_args + 4 + 2 * (workers - 1);
     const uint32_t qsa_r0 = kQsa ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_ntiles))[kQsaRow0Word] : 0;
     const uint32_t qsa_n = kQsa ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_ntiles))[kQsaRowsWord] : 0;
+    // R4.2b (kQsa, attn_common.hpp kTopK): a participant of the selection — slot w (a chunk worker) or kSelSlots - 1 (the tail);
+    // args after the debug buffer (and T): the leader's selection buffer, the workers' receive buffer
+    const uint32_t qsa_complete = kQsa ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_ntiles))[kQsaCompleteWord] : 0;
+    const uint32_t sel_slot = role >= 2 ? kSelSlots - 1 : w;
+    const uint32_t sel_a = role >= 2 ? qsa_ia + 4 : tail_args + 2;
+    const uint32_t sel_lead = kQsa ? get_arg_val<uint32_t>(sel_a) : 0;
+    volatile tt_l1_ptr uint32_t* sel_msg =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(kQsa ? get_arg_val<uint32_t>(sel_a + 1) : 0);
+    volatile tt_l1_ptr uint32_t* sel_hist = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+        kQsa ? get_local_cb_interface(cb_selbuf).fifo_limit - get_local_cb_interface(cb_selbuf).fifo_size : 0);
+    volatile tt_l1_ptr uint16_t* sel_sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sel_hist + kSelBufScores);
+    volatile tt_l1_ptr uint32_t* selw_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selw));
+    uint32_t sel_it = 0;
+    auto qsa_select = [&](uint32_t it, uint32_t block0, uint32_t valid) {
+        const uint64_t lead_sem = get_noc_addr(lx, ly, get_semaphore(sem_sel));
+        const uint64_t lead_hist = get_noc_addr(lx, ly, sel_lead + 4 * (kSelHist + sel_slot * kBins));
+        // round 1: the high bytes
+        for (uint32_t b = 0; b < kBins; b++) {
+            sel_hist[b] = 0;
+        }
+        for (uint32_t k = 0; k < valid; k++) {
+            sel_hist[sel_sc[k] >> 8]++;
+        }
+        noc_async_write(reinterpret_cast<uint32_t>(sel_hist), lead_hist, 4 * kBins);
+        noc_async_write_barrier();
+        noc_semaphore_inc(lead_sem, 1);
+        noc_semaphore_wait_min(selw_sem, 3 * it + 1);
+        invalidate_l1_cache();
+        const uint32_t B1 = sel_msg[kMsgB1];
+        // round 2: the low bytes within B1
+        for (uint32_t b = 0; b < kBins; b++) {
+            sel_hist[b] = 0;
+        }
+        for (uint32_t k = 0; k < valid; k++) {
+            if ((sel_sc[k] >> 8) == B1) {
+                sel_hist[sel_sc[k] & 0xff]++;
+            }
+        }
+        noc_async_write(reinterpret_cast<uint32_t>(sel_hist), lead_hist, 4 * kBins);
+        noc_async_write_barrier();
+        noc_semaphore_inc(lead_sem, 1);
+        noc_semaphore_wait_min(selw_sem, 3 * it + 2);
+        invalidate_l1_cache();
+        // round 3: the blocks above T, then the first `quota` at T, ascending, into the leader's list at this slot's offset
+        const uint32_t T = sel_msg[kMsgT];
+        uint32_t quota = sel_msg[kMsgQuota + sel_slot];
+        const uint32_t off = sel_msg[kMsgOff + sel_slot];
+        uint32_t m = 0;
+        for (uint32_t k = 0; k < valid; k++) {
+            const uint32_t sk = sel_sc[k];
+            if (sk > T || (sk == T && quota > 0)) {
+                quota -= sk == T ? 1 : 0;
+                noc_inline_dw_write(get_noc_addr(lx, ly, sel_lead + 4 * (kSelList + off + m)), block0 + k);
+                m++;
+            }
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(lead_sem, 1);
+    };
     auto qsa_head = [&](uint32_t l, uint32_t u) {
         const uint32_t c = l % copies;
         uint32_t dbg = 0, T = 0;
@@ -201,6 +260,13 @@ void kernel_main() {
         const InterleavedAddrGen<true> dbg_g{.bank_base_address = dbg, .page_size = kTile};
         for (uint32_t j = qsa_r0; j < qsa_r0 + qsa_n; j++) {
             cb_wait_front(cb_scores, 1);
+            // (R4.2b: the tile row's 32 scores — row 0: faces 0 / 1, row 0 — kept for the selection; packer-written)
+            invalidate_l1_cache();
+            volatile tt_l1_ptr uint16_t* t = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_read_ptr(cb_scores));
+            for (uint32_t e = 0; e < 16; e++) {
+                sel_sc[(j - qsa_r0) * 32 + e] = t[e];
+                sel_sc[(j - qsa_r0) * 32 + 16 + e] = t[256 + e];
+            }
             if (dbg) {
                 noc_async_write(get_read_ptr(cb_scores), dbg_g.get_noc_addr(c * T + j), kTile);
                 noc_async_write_barrier();
@@ -209,6 +275,15 @@ void kernel_main() {
         }
         if (ts_addr) {
             ts[l * kTsW + 5] = *clk;
+        }
+        if (qsa_complete > kTopK) {
+            // (R4.2b: this participant's part of the top-512 of the layer; block0, valid: its first block and how many are complete)
+            const uint32_t block0 = 32 * qsa_r0;
+            const uint32_t valid = role >= 2 ? (qsa_n ? qsa_complete - block0 : 0) : 32 * qsa_n;
+            qsa_select(sel_it++, block0, valid);
+            if (ts_addr) {
+                ts[l * kTsW + 6] = *clk;
+            }
         }
     };
     auto head = [&](uint32_t i) {
