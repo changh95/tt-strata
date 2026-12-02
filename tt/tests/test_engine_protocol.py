@@ -483,7 +483,12 @@ def test_the_engine_forces_no_pinned_uploads_whatever_the_parent_set(tmp_path, m
     env = {"TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES": "4294967296"}
     monkeypatch.setattr(os, "environ", env)
     ns = argparse.Namespace(hardware_profile="tt-quietbox-2", cache_root=str(tmp_path), mesh_descriptor=None)
-    M.demo_environment(ns)
+    saved = list(sys.path)
+    try:
+        M.demo_environment(ns)
+        assert sys.path[0] == env["TT_METAL_HOME"] and sys.path[1] == str(Path(env["TT_METAL_HOME"]) / "ttnn")   # the tree's ttnn, not the venv's
+    finally:
+        sys.path[:] = saved
     assert env["TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES"] == "0"
     assert env["TT_VISIBLE_DEVICES"] == "0,1,2,3"
 

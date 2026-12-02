@@ -137,6 +137,12 @@ def demo_environment(ns: argparse.Namespace) -> None:
     # and the pinned tree: a shell may carry another tt-metal (this host has one); the runtime reads TT_METAL_RUNTIME_ROOT first (rtoptions.cpp:357)
     os.environ["TT_METAL_HOME"] = e["TT_METAL_HOME"]
     os.environ["TT_METAL_RUNTIME_ROOT"] = e["TT_METAL_HOME"]
+    # and this process imports that tree's ttnn and demo, not the tree the venv's editable install names (STRATA_TT_METAL may select
+    # a patched build of the pin, tt/patches/): the host library must match the kernel sources the runtime compiles
+    for entry in (str(Path(e["TT_METAL_HOME"]) / "ttnn"), e["TT_METAL_HOME"]):
+        if entry in sys.path:
+            sys.path.remove(entry)
+        sys.path.insert(0, entry)
     # and no pinned uploads: a pin of the checkpoint's file mapping can loop in the kernel where no signal but SIGKILL ends it (docs/incidents/2026-12-02.md)
     os.environ[demo_env.PIN_LIMIT_VAR] = e[demo_env.PIN_LIMIT_VAR]
 
