@@ -1,0 +1,10 @@
+{
+ "date": "2026-12-03",
+ "stage": "P1: speed at 131,072 and 262,144 allocated context (owner: serve like the RTX 5090 runs, whose bar run D5 used 131,072)",
+ "config": "pack Q2_0, its records, MTP 4, slabs 2048/1024/512 + c1 + padded last slab (QWEN38_SLAB_PAD=1), packed-routing build; only --allocated-context differs",
+ "prompt_tok_s": {"32K alloc (s7-pad)": [1287, 1359, 1767, 1771, 2031, 2041], "131K alloc (s9-ctx131k)": [1110, 1142, 1385, 1395, 1558, 1561], "262K alloc (s9-ctx262k)": [802, 864, 1067, 1079, 1198, 1202], "columns": "1K r0/r1, 4K r0/r1, 32K r0/r1 (min/max per length)"},
+ "output_tok_s": {"32K alloc": "55-67", "131K alloc": "50-67", "262K alloc": "43-57"},
+ "reading": "the larger allocation costs 15-24% (131K) and 38-41% (262K) of prompt speed at every prompt length, and about 15% of output at 262K: the demo's QSA indexer, mask, score merge and top-k run over every allocated compressed block at every position (qsa.py:5574; docs/tt/context-131k-262k.md). The fix under way: score only the blocks that can be valid at the current position.",
+ "thermal": "started below 50 C; chips up to 68 C, AICLK 1287-1350 MHz, no trip",
+ "raw": "strata-data/probes/p1/s9-ctx131k.json, s9-ctx262k.json"
+}
