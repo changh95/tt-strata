@@ -533,13 +533,13 @@ def fixed(ns) -> dict:
 
 
 def routing_breakdown(model, layers: int, tick_us: float) -> dict:
-    """Slice 3: where a layer's routing time goes, from the timelines (per chip and layer >= 1, medians over them; us after the hub's
-    multicast of the MoE half's x, hub mark 4 of round 2 l, signed: earlier events negative). Router cores (median and `_last` = max):
-    reader's column in ring 2 (word 30), writer into the MoE half (writer mark 4), compute rmsnorm end (mark 6) and router matmul end
-    (mark 7; stamped after tensix_sync, so the packer's real end), writer's tile seen (27), list on the hub (28), gather sent (29), writer
-    mark 7; the core whose list is last (bank, j, role: counts over layers and chips). Hub: every list in (round 2 l word 6), merge done
-    (round 2 l + 1 word 6), record built (2 l + 1 word 7), record and route semaphore multicast (2 l word 7). MoE cores: record seen
-    (word 26), W0/W1 end (compute mark 7)."""
+    """Slice 3 (the TP router): where a layer's routing time goes, from the timelines (per chip and layer >= 1, medians over them; us after
+    the hub's multicast of the MoE half's x, hub mark 4 of round 2 l, signed: earlier events negative; `_last` = the max over the cores).
+    Router units (fn_moe.router_unit_of): reader's unit in ring 2 (word 30), compute rmsnorm end (mark 6) and router end (mark 7, after
+    tensix_sync: the owners' include their SFPU sum), writer: tile seen (27), sent (28: partners' row to the owner, owners' list / gate's
+    partial to the hub, acked), the owners' partner rows in (31), gather sent (29); the owner whose list is last (bank, j, role). Hub:
+    the local slots in (round 2 l word 6), its entry sent (2 l + 1 word 6), the other chips' entries in (2 l + 1 word 7), the record and
+    route semaphore multicast (2 l word 7). MoE cores: record seen (word 26), W0/W1 end (compute mark 7)."""
     import ttnn
     comp = ttnn.ConcatMeshToTensor(model.mesh, dim=0)
     ts = (ttnn.to_torch(model.ts_t, mesh_composer=comp).to(torch.int64) & 0xFFFFFFFF)
@@ -548,59 +548,56 @@ def routing_breakdown(model, layers: int, tick_us: float) -> dict:
     ts = ts.reshape(n, S, layers, 32)
     hub = hub.reshape(n, -1, 8)
     order = model.moe["ring_order"]
-    router, moe = [], []
+    owners, partners, gate, moe = [], [], [], []
     for i in range(S):
         bank, j = divmod(i, 4)
-        role = order.index(bank)
-        if j >= 2 or (j == 1 and role == 5):
-            router.append(i)
+        u = M.router_unit_of(order.index(bank), j)
+        if u is not None:
+            {"owner": owners, "partner": partners, "gate": gate}[u[0]].append(i)
         elif j == 0:
             moe.append(i)
-    rows = {k: [] for k in ("router_ring2_pushed", "router_ring2_pushed_last", "router_writer_in_last", "router_rmsnorm_end",
-                            "router_matmul_us", "router_matmul_end", "router_matmul_end_last", "router_tile_seen", "router_tile_seen_last",
-                            "router_list_done", "router_list_done_last", "router_gather_sent_last", "lists_sent_last", "hub_lists_in",
-                            "hub_merge_done", "hub_record_built", "hub_record_out", "moe_record_seen", "moe_w01_end", "moe_w01_after_record")}
+    units = owners + partners + gate
+    keys = ("unit_ring2_pushed_last", "unit_rmsnorm_end", "unit_matmul_end", "partner_matmul_end_last", "partner_sent_last",
+            "owner_rows_in", "owner_rows_in_last", "owner_sum_end", "owner_sum_end_last", "owner_tile_seen_last", "owner_list_done",
+            "owner_list_done_last", "gate_done_last", "gather_sent_last", "hub_local_in", "hub_entry_sent", "hub_entries_in",
+            "hub_record_out", "moe_record_seen", "moe_w01_end", "moe_w01_after_record")
+    rows = {k: [] for k in keys}
     slowest = {}
     med = lambda v: sorted(v)[len(v) // 2]  # noqa: E731
     for c in range(n):
         for l in range(1, layers):
             x_mc = int(hub[c, 2 * l, 4])
             rel_ = lambda t: ((((int(t) - x_mc) + 2**31) % 2**32) - 2**31) * tick_us  # noqa: E731
-            cm6 = [rel_(ts[c, i, l, 16 + 6]) for i in router]
-            cm7 = [rel_(ts[c, i, l, 16 + 7]) for i in router]
-            wm7 = [rel_(ts[c, i, l, 8 + 7]) for i in router]
-            moe7 = [rel_(ts[c, i, l, 16 + 7]) for i in moe]
-            seen = [rel_(ts[c, i, l, 26]) for i in moe]                    # (the MoE readers' record arrival, word 26)
-            pushed = [rel_(ts[c, i, l, 30]) for i in router]              # (router readers: ring 2 pushed, word 30; router writers:
-            tseen = [rel_(ts[c, i, l, 27]) for i in router]               # tile seen 27, list on the hub 28, gather sent 29)
-            ldone = [rel_(ts[c, i, l, 28]) for i in router]
-            gsent = [rel_(ts[c, i, l, 29]) for i in router]
-            rows["router_writer_in_last"].append(max(rel_(ts[c, i, l, 8 + 4]) for i in router))
-            rows["router_matmul_end"].append(med(cm7))
-            rows["router_ring2_pushed"].append(med(pushed))
-            rows["router_ring2_pushed_last"].append(max(pushed))
-            rows["router_tile_seen"].append(med(tseen))
-            rows["router_tile_seen_last"].append(max(tseen))
-            rows["router_list_done"].append(med(ldone))
-            rows["router_list_done_last"].append(max(ldone))
-            rows["router_gather_sent_last"].append(max(gsent))
-            k = router[max(range(len(router)), key=lambda q: ldone[q])]
+            w = lambda cores, word: [rel_(ts[c, i, l, word]) for i in cores]  # noqa: E731
+            rows["unit_ring2_pushed_last"].append(max(w(units, 30)))
+            rows["unit_rmsnorm_end"].append(med(w(units, 16 + 6)))
+            rows["unit_matmul_end"].append(med(w(partners + gate, 16 + 7)))
+            rows["partner_matmul_end_last"].append(max(w(partners, 16 + 7)))
+            rows["partner_sent_last"].append(max(w(partners, 28)))
+            rows["owner_rows_in"].append(med(w(owners, 31)))
+            rows["owner_rows_in_last"].append(max(w(owners, 31)))
+            rows["owner_sum_end"].append(med(w(owners, 16 + 7)))
+            rows["owner_sum_end_last"].append(max(w(owners, 16 + 7)))
+            rows["owner_tile_seen_last"].append(max(w(owners, 27)))
+            done = w(owners, 28)
+            rows["owner_list_done"].append(med(done))
+            rows["owner_list_done_last"].append(max(done))
+            rows["gate_done_last"].append(max(w(gate, 28)))
+            rows["gather_sent_last"].append(max(w(units, 29)))
+            k = owners[max(range(len(owners)), key=lambda q: done[q])]
             bank, j = divmod(k, 4)
             key = f"bank {bank} j {j} role {order.index(bank)}"
             slowest[key] = slowest.get(key, 0) + 1
-            rows["router_rmsnorm_end"].append(med(cm6))
-            rows["router_matmul_us"].append(med([b - a for a, b in zip(cm6, cm7)]))
-            rows["router_matmul_end_last"].append(max(cm7))
-            rows["lists_sent_last"].append(max(wm7))
-            rows["hub_lists_in"].append(rel_(hub[c, 2 * l, 6]))              # (the hub's route-phase marks, words 6 and 7)
-            rows["hub_merge_done"].append(rel_(hub[c, 2 * l + 1, 6]))      # (route-phase marks in the MoE round's unused words)
-            rows["hub_record_built"].append(rel_(hub[c, 2 * l + 1, 7]))
+            rows["hub_local_in"].append(rel_(hub[c, 2 * l, 6]))
+            rows["hub_entry_sent"].append(rel_(hub[c, 2 * l + 1, 6]))
+            rows["hub_entries_in"].append(rel_(hub[c, 2 * l + 1, 7]))
             rows["hub_record_out"].append(rel_(hub[c, 2 * l, 7]))
+            seen, moe7 = w(moe, 26), w(moe, 16 + 7)
             rows["moe_record_seen"].append(med(seen))
             rows["moe_w01_end"].append(med(moe7))
             rows["moe_w01_after_record"].append(med(moe7) - med(seen))
     out = {k: round(med(v), 2) for k, v in rows.items() if v}
-    out["slowest_router_list"] = dict(sorted(slowest.items(), key=lambda kv: -kv[1])[:3])
+    out["slowest_owner_list"] = dict(sorted(slowest.items(), key=lambda kv: -kv[1])[:3])
     return out
 
 
@@ -650,12 +647,18 @@ def time_model(mesh, model, xs, ref, layers, ns) -> dict:
 
 # ---- slice 3: the router on device (real pack MoE layers) ---------------------------------------------------------------------------
 
+def router_math() -> str:
+    """route()'s math for the device router's fidelity (model.py ROUTER_FIDELITY): HiFi2 = 'split' (exact weights, h at 7 bits)."""
+    from qwen36_resident.model import ROUTER_FIDELITY
+    return {"HiFi2": "split", "HiFi4": "exact"}[ROUTER_FIDELITY]
+
+
 def router_mlp_fn(lays: list, lofi: bool = False, log: list | None = None):
     """torch_step's mlp half with the routing computed from h (fn_moe.route, fp32 logits, the hub's Q16 weights / gate) and the shared
     expert; log gets (layer, Routing)."""
     def fn(l, h, x):
         lay = lays[l % len(lays)]
-        r = M.route(h, lay, q16_weights=True)
+        r = M.route(h, lay, q16_weights=True, math=router_math())
         if log is not None:
             log.append((l, r))
         y = sum(M.routed_partial(h, lay, r, c, lofi) + M.shared_partial(h, lay, r.gate, c, lofi) for c in range(M.CHIPS))
@@ -685,7 +688,7 @@ def router_inputs(mesh, lays: list, order, fill: dict | None):
         w01.append(t01)
         w2.append(t2)
     shared = [[M.shared_bank_stream(lays, chip, order.index(b)) for b in range(M.RING)] for chip in range(M.CHIPS)]
-    router = [[M.router_bank_stream(lays, order.index(b)) for b in range(M.RING)] for _ in range(M.CHIPS)]
+    router = [[M.router_bank_stream(lays, order.index(b), chip) for b in range(M.RING)] for chip in range(M.CHIPS)]
     sh, _ = M.bank_streams_tensor(mesh, shared, ttnn.bfloat8_b)
     rt, _ = M.bank_streams_tensor(mesh, router, ttnn.bfloat16)
     return dict(w01=w01, w2=w2, shared=sh, router=rt, ring_order=order)

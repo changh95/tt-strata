@@ -165,7 +165,8 @@ SEM_MOE = 15  # tt-strata P1 R3: the MoE cores' activation arrivals (streamers o
 MOE_CB_TILES = (10 * 20, 30, 10, 10, 10)  # tt-strata P1 R3: cb_moe_act, _aslice, _out, _tmp, _zero (streamer_common.hpp), tiny tiles
 MOE_SHARED_COLS = 5  # (slice 2: cb_moe_act holds the shared columns' tiles too: exactly kMoeActPages, so its FIFO wraps every layer)
 SEM_ROUTE, SEM_ROUTE_HUB = 12, 11  # (slice 3: the streamers' records-in count (SEM_GROUP is the heads' only); the hub's lists-in count)
-MOE_GATE_ROLE, MOE_ROUTER_RING = 5, 80 * 2048  # (slice 3: the gate tile's core is j1 of ring role 5; ring 2: a router column's 80 bf16 tiles)
+MOE_GATE_ROLE, MOE_ROUTER_RING = 5, 20 * 2048  # (slice 3: the gate unit's core is j1 of ring role 5; ring 2: a router unit's 20 bf16 tiles)
+SEM_RPART, CB_MOE_RPART = 13, 58  # (slice 3, the TP router: a column owner's partner rows in (streamers; groups == 1), their fp32 pages)
 # O-1d (RESIDENT_HUB_SLOTS 4, with HUB_BFP8 at row groups): the hub all-reduces a round's groups through four slots,
 # all sent before the first is summed (mlp_hub.cpp kSlots); bf16 slots: four do not fit L1
 HUB_SLOTS = int(os.environ.get("RESIDENT_HUB_SLOTS", "2"))
@@ -180,9 +181,10 @@ HUB_EARLY = os.environ.get("RESIDENT_HUB_EARLY", "1") == "1"
 # O-1h: the streamers' row-group rmsnorm (sums of squares, scaling) at this fidelity (LoFi / HiFi2 / HiFi3 / HiFi4);
 # the matmuls keep HiFi4 (streamer_compute.cpp kNormFid)
 NORM_FIDELITY = os.environ.get("RESIDENT_NORM_FIDELITY", "HiFi2")
-# R3 slice 3: the router's matmul (80 bf16 tiles per router core) at this fidelity (streamer_compute.cpp kRouterFid; HiFi4 = exact
-# products). HiFi2 = exact bf16 weights (SrcA) times the activation cut to 7 bits (fn_moe.router_logits math="split")
-ROUTER_FIDELITY = os.environ.get("RESIDENT_ROUTER_FIDELITY", "HiFi4")
+# R3 slice 3: the router's matmul (20 bf16 tiles per router unit) at this fidelity (streamer_compute.cpp kRouterFid; HiFi4 = exact
+# products). HiFi2 = exact bf16 weights (SrcA) times the activation cut to 7 bits (fn_moe.router_act; on device: the same top-10 ids
+# and pcc as HiFi4, 1.8x faster, r3_probe2)
+ROUTER_FIDELITY = os.environ.get("RESIDENT_ROUTER_FIDELITY", "HiFi2")
 KV_ROW = (HD // TILE) * TILE_BYTES[K_DT]  # one position tile of a K cache page (bf8; bfp4 with K_BFP4)
 # Strata S0 step 1 (RESIDENT_KV_V_BFP4, default off): the V caches / pool in bfp4 tiles, K stays bf8 (V tolerates 4-bit
 # mantissas: corpus NLL +0.13% at 8K, within noise at 32K; the pool holds ~34% more tokens per byte)
@@ -942,6 +944,7 @@ class ResidentModel:
         self.moe_shared = moe is not None and moe.get("shared") is not None
         self.moe_router = moe is not None and moe.get("router") is not None
         assert not self.moe_router or self.moe_shared, "slice 3 rides on slice 2 (the gate)"
+        assert not self.moe_router or n == 4, "slice 3, the TP router: 4 chips of 128 experts (mlp_hub.cpp kRouterCols)"
         moe_act_pages = MOE_CB_TILES[0] + (MOE_SHARED_COLS if self.moe_shared else 0)
         if verify:
             # row 1 continues each layer's state from row 0 of the same step: no state is reused within a step
@@ -1153,8 +1156,8 @@ class ResidentModel:
         extra += (2 * blk_tiles * 64 * B + 3 * 2048) if R == 2 else (n_shift * 2048 if verify else 0)
         if moe is not None:  # (tt-strata P1 R3: the MoE CBs, and the records' page per layer)
             extra += (sum(MOE_CB_TILES) - MOE_CB_TILES[0] + moe_act_pages) * 64 * B + layers * 128
-            if self.moe_router:  # (slice 3: ring 2 and the router's output tile)
-                extra += MOE_ROUTER_RING + 4096
+            if self.moe_router:  # (slice 3: ring 2, the router's output tile, a column owner's 3 partner rows)
+                extra += MOE_ROUTER_RING + 4096 + 3 * 4096
         ring_bytes = ((L1_WEIGHT_BUDGET - act_bytes(B, groups) + act_bytes(1) - extra) // lcm) * lcm
         # (row groups: the one-group ring, the most the L1 measurement below may grow the ring to)
         ring_one = ((L1_WEIGHT_BUDGET - act_bytes(B) + act_bytes(1) - extra) // lcm) * lcm
@@ -1630,8 +1633,9 @@ class ResidentModel:
             if self.moe is not None:  # tt-strata P1 R3 (streamer_common.hpp kMoe)
                 rec_cb = T(51, self.moe_rec_t) if self.moe_router else cb(51, grid, layers, ttnn.uint32, 128)
                 cbs += [cb(0, grid, moe_act_pages, page=64 * B, tiny_tile=True), rec_cb]
-                if self.moe_router:  # (slice 3: ring 2, the router core's fp32 output tile)
-                    cbs += [cb(56, grid, MOE_ROUTER_RING // 2048, ttnn.bfloat16, 2048), cb(57, grid, 1, ttnn.float32, 4096)]
+                if self.moe_router:  # (slice 3: ring 2, the router unit's fp32 output tile, an owner's partner rows)
+                    cbs += [cb(56, grid, MOE_ROUTER_RING // 2048, ttnn.bfloat16, 2048), cb(57, grid, 1, ttnn.float32, 4096),
+                            cb(CB_MOE_RPART, grid, 3, ttnn.float32, 4096)]
                 cbs += [tiny_cb(i, n_) for i, n_ in zip((52, 53, 54, 55), MOE_CB_TILES[1:])]
             if self.verify:
                 cbs.append(cb(36, grid, 3 if R == 2 else n_shift))
@@ -1655,7 +1659,8 @@ class ResidentModel:
             # (the feed: its candidates in fabric packets, mlp_hub.cpp cand_packets)
             cand_packets = -(-4 * self._cand_words // packet_bytes) if self.feed else 0
             free_headers = 2 * self.hub_slots if groups > 1 else 0  # (row groups: the slot-free signals, mlp_hub.cpp)
-            cbs.append(cb(1, hub_grid, 1, page=(hub_headers + 2 * cand_packets + free_headers) * 160 + 16))
+            route_headers = 4 if self.moe_router else 0  # (slice 3: the exchange entry's, 2 parities x 2 directions, mlp_hub.cpp)
+            cbs.append(cb(1, hub_grid, 1, page=(hub_headers + 2 * cand_packets + free_headers + route_headers) * 160 + 16))
             if groups > 1:
                 # the hub compute's sub-round count; the streamers' active-group mask (reader -> compute); the mixers'
                 # row buffer (E4.2, kernels/active_rows.hpp kCbRows)
@@ -1928,6 +1933,7 @@ class ResidentModel:
             if self.moe_router:  # (slice 3: records in on the streamers; router lists in on the hub, before the fabric's ids are taken)
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_ROUTE, core_ranges=grid, initial_value=0))
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_ROUTE_HUB, core_ranges=hub_grid, initial_value=0))
+                sems.append(ttnn.SemaphoreDescriptor(id=SEM_RPART, core_ranges=grid, initial_value=0))
             if self.attn_pipe:  # (O-2: the odd iterations' row-max / partial counts)
                 sems += [
                     ttnn.SemaphoreDescriptor(id=i, core_ranges=attn_grid, initial_value=0) for i in (SEM_m1, SEM_PART1)
@@ -1980,6 +1986,7 @@ class ResidentModel:
                 ("moe_router", int(self.moe_router)),  # (slice 3: the router on device, kMoeRouter)
                 ("sem_route", SEM_ROUTE),
                 ("sem_route_hub", SEM_ROUTE_HUB),
+                ("sem_rpart", SEM_RPART),
                 ("sem_moe", SEM_MOE),
             ]
 
@@ -2011,7 +2018,11 @@ class ResidentModel:
                     c.unpack_to_dest_mode = unpack
                 return c
 
-            streamer_compute = compute_cfg(ttnn.MathFidelity.HiFi4, True, True)
+            streamer_unpack = None
+            if self.moe_router:  # (slice 3: a column owner's partner rows are copied to DEST in fp32, streamer_compute.cpp moe_router)
+                streamer_unpack = type(ttnn.ComputeConfigDescriptor().unpack_to_dest_mode)([ttnn.UnpackToDestMode.Default] * 64)
+                streamer_unpack[CB_MOE_RPART] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            streamer_compute = compute_cfg(ttnn.MathFidelity.HiFi4, True, True, streamer_unpack)
             head_unpack = type(ttnn.ComputeConfigDescriptor().unpack_to_dest_mode)([ttnn.UnpackToDestMode.Default] * 64)
             for i in CHUNK_FP32_CBS if self.gdn_chunk else HEAD_FP32_CBS:
                 head_unpack[i] = ttnn.UnpackToDestMode.UnpackToDestFp32
@@ -2125,23 +2136,32 @@ class ResidentModel:
                         addrs = [a for t01, t2 in zip(m_["w01"], m_["w2"]) for a in (t01.buffer_address(), t2.buffer_address())]
                         if self.moe_shared:
                             addrs.append(m_["shared"].buffer_address())
-                        # core codes: 1 the bank's MoE core (j 0), 2 a shared core (slice 2: j 1 of roles 0..4), 3 a router core (slice 3:
-                        # j 2 / j 3 of every role, column tiles 2 role + j - 2; j 1 of role MOE_GATE_ROLE, the gate's tile), 0 none
+                        # core codes: 1 the bank's MoE core (j 0), 2 a shared core (slice 2: j 1 of roles 0..4), 3 a router core (slice 3,
+                        # the TP router, fn_moe.router_unit_of: j 2 / j 3 of every role = unit 2 role + j - 2 of this chip's column tile
+                        # unit // 4, K quarter unit % 4, its owner the quarter-0 unit (role 2 t, j 2); j 1 of role MOE_GATE_ROLE: the gate's
+                        # K quarter `chip`), 0 none
                         code = 1 if j == 0 else (2 if self.moe_shared and j == 1 and role < MOE_SHARED_COLS else 0)
-                        r_tile = 0xFFFFFFFF
+                        r_kind, r_val, r_k0, r_owner = 0, 0, 0, (0, 0)
                         if self.moe_router and (j >= 2 or (j == 1 and role == MOE_GATE_ROLE)):
-                            code, r_tile = 3, (2 * role + j - 2 if j >= 2 else 16)
+                            code = 3
+                            if j >= 2:
+                                t_, q_ = divmod(2 * role + j - 2, 4)
+                                r_kind, r_val, r_k0 = (1, t_, 0) if q_ == 0 else (2, q_, 20 * q_)
+                                o_ = sphys[m_["ring_order"][2 * t_] * PER_BANK + 2]
+                                r_owner = (o_.x, o_.y)
+                            else:
+                                r_kind, r_k0 = 3, 20 * chip
                         recs_addr = m_["records"].buffer_address() if m_.get("records") is not None else 0
                         moe_rr = [code, role, nxt, recs_addr, len(m_["w01"])] + addrs
                         if self.moe_router:  # (the router stream's address, this core's slot in it: 0 / 1 / 2 = the gate)
                             moe_rr += [m_["router"].buffer_address(), (j - 2 if j >= 2 else 2) if code == 3 else 0]
-                        moe_cr = [code, role, 10 * role]
+                        moe_cr = [code, role, 10 * role] + ([r_k0, int(r_kind == 1)] if self.moe_router else [])
                         moe_wr = [code, role, (80 + 2 * bank) if j == 3 else 0, 10 * role]
                         for r_ in range(len(m_["ring_order"])):
                             p_ = sphys[m_["ring_order"][r_] * PER_BANK]
                             moe_wr += [p_.x, p_.y, moe_act_offset(r_, role)]
                         if self.moe_router:
-                            moe_wr += [r_tile, self.moe_lists_t.buffer_address()]
+                            moe_wr += [r_kind, r_val, self.moe_lists_t.buffer_address(), *r_owner]
                     ent = []
                     for cnt, (t, stride, copies) in zip(counts, self.w_entries):
                         ent += [cnt if t is not None else 0, t.buffer_address() if t is not None else 0, stride, copies]

@@ -319,7 +319,7 @@ void kernel_main() {
             cb_push_back(cb_moe_rec, layers);
         }
     }
-    // slice 3 (kMoeRouter): records from the hub (page l of cb_moe_rec, after the route semaphore); a router core's column (runtime
+    // slice 3 (kMoeRouter): records from the hub (page l of cb_moe_rec, after the route semaphore); a router core's unit (runtime
     // args after the shared stream's address: the router stream's address, the core's slot 0 / 1 / 2) prefetched into ring 2
     const uint32_t moe_code = kMoe ? get_arg_val<uint32_t>(35) : 0;
     uint32_t router_addr = 0, router_slot = 0;
@@ -330,7 +330,7 @@ void kernel_main() {
         router_slot = get_arg_val<uint32_t>(ra + 1);
     }
     volatile tt_l1_ptr uint32_t* route_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_route));
-    auto router_issue = [&](uint32_t l) {  // (the column of layer copy l % copies: 80 tiles, contiguous in this bank)
+    auto router_issue = [&](uint32_t l) {  // (the unit of layer copy l % copies: kRouterKt tiles, contiguous in this bank)
         cb_reserve_back(cb_moe_ring2, kRouterKt);
         const uint32_t l1 = get_write_ptr(cb_moe_ring2);
         const uint32_t addr = router_addr + ((l % moe_copies) * kRouterCopyTiles + router_slot * kRouterKt) * kRouterTile;

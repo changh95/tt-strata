@@ -220,9 +220,13 @@ def hub_weight_bits(logit_bits: list[int], fp32: bool = True) -> list[int]:
 
 
 def hub_gate_bits(logit_bits: int, fp32: bool = True) -> int:
-    """The hub's shared-expert gate, sigmoid of the gate logit (fp32 bits, or bf16 with fp32=False), as fp32 bits: e = exp_q16(-|g|)
-    (|g| capped at 64), s = 2^32 / (2^16 + e) for g >= 0, else e 2^16 / (2^16 + e) (Q16), then u_to_f32_bits(s, 16)."""
-    g = q16_f32(logit_bits) if fp32 else q16(logit_bits)
+    """The hub's shared-expert gate, sigmoid of the gate logit (fp32 bits, or bf16 with fp32=False), as fp32 bits (hub_gate_bits_q16)."""
+    return hub_gate_bits_q16(q16_f32(logit_bits) if fp32 else q16(logit_bits))
+
+
+def hub_gate_bits_q16(g: int) -> int:
+    """sigmoid of a Q16 gate logit g as fp32 bits: e = exp_q16(-|g|) (|g| capped at 64), s = 2^32 / (2^16 + e) for g >= 0, else
+    e 2^16 / (2^16 + e) (Q16), then u_to_f32_bits(s, 16)."""
     e = exp_q16(-min(abs(g), 64 << 16))
     s = ((1 << 32) // (65536 + e)) if g >= 0 else ((e << 16) // (65536 + e))
     return u_to_f32_bits(s, 16)
@@ -603,24 +607,27 @@ def emulate_shared(h: torch.Tensor, st: dict, gate: float) -> torch.Tensor:
 #       (in0 = the 5 shared activation tiles at cb_moe_act tiles SHARED_ACT .., natural order on every role)
 #   j1  r < 5: shared-expert column r of this chip (gate | up over K: 4 half-format blocks [20 K x 2], bf8), a = silu(g) * u * gate,
 #       one tile to every MoE core; r == GATE_ROLE: the router's gate column tile (w_sg in column 0)
-#   j2, j3  router column tiles 2 r, 2 r + 1 (32 experts each, bf16, HiFi4 regular matmul with the 1 x 32 tiles of h as in0:
-#       llk_unpack_AB_matmul_api.h:88-96 takes the face rows from the CB; to be probed): its top-10 list to the hub
-# The hub merges the 16 lists (sampling.hpp merge), computes the weights and the gate (hub_weight_bits, hub_gate_bits), and multicasts
-# each chip's record (record(); same on every chip with the replicated router) and a route semaphore.
+#   j2, j3  router units (slice 3, the TP router below): a K quarter of one of this chip's 4 expert column tiles
+# The hubs merge the lists, exchange them over the fabric, compute the weights and the gate (hub_weight_bits, hub_gate_bits_q16), and
+# multicast each chip's record (record()) and a route semaphore.
 SHARED_COLS = SHARED_PER_CHIP // 32          # 5
 GATE_ROLE = 5
 SHARED_ACT = 10 * 20                          # the shared activation's first tile in cb_moe_act (after kMoeMax routed experts)
 TILE_B8, TILE_B16 = 1088, 2048
 SHARED_COPY_TILES = 4 * 40 + 20 + 20 + 12     # per bank and layer copy: column r's gate|up blocks (zeros for r >= 5), the down blocks (padded to 4)
-ROUTER_COPY_TILES = 3 * HT                    # per bank and layer copy: column tiles 2 r, 2 r + 1, the gate tile (role GATE_ROLE; zeros elsewhere)
+ROUTER_KQ = 20                                # K tiles of a router unit (a K quarter)
+ROUTER_COLS = NE // 32 // CHIPS               # a chip's expert column tiles (4: its 128 experts)
+ROUTER_COPY_TILES = 3 * ROUTER_KQ             # per bank and layer copy: the j2 unit's tiles, the j3 unit's, the gate quarter (GATE_ROLE)
 
 
-def router_tile_of(role: int, j: int):
-    """The router column tile core j of role's bank computes: 0..15 the experts' (32 each), 16 the gate's, or None."""
+def router_unit_of(role: int, j: int):
+    """Core j of role's bank in the TP router: (kind, column t, K quarter q). j2 / j3 = unit u = 2 role + j - 2 of column u // 4, quarter
+    u % 4 ('owner' for quarter 0, else 'partner'); j1 of GATE_ROLE: ('gate', ROUTER_COLS, the chip's index as quarter); else None."""
     if j in (2, 3):
-        return 2 * role + j - 2
+        t, q = divmod(2 * role + j - 2, 4)
+        return ("owner" if q == 0 else "partner", t, q)
     if j == 1 and role == GATE_ROLE:
-        return NE // 32
+        return ("gate", ROUTER_COLS, None)
     return None
 
 
@@ -637,27 +644,21 @@ def shared_bank_stream(lays: list, chip: int, role: int) -> list:
     return out
 
 
-def router_bank_stream(lays: list, role: int) -> list:
-    """The bf16 tiles bank ring_order[role] holds for the router, per layer copy ROUTER_COPY_TILES: column tile 2 role (its 80 K tiles),
-    column tile 2 role + 1, then the gate's column tile on role GATE_ROLE (zeros elsewhere). The same on every chip."""
+def router_bank_stream(lays: list, role: int, chip: int) -> list:
+    """The bf16 tiles chip's bank ring_order[role] holds for the TP router, per layer copy ROUTER_COPY_TILES: the j2 unit's ROUTER_KQ
+    K tiles (column ROUTER_COLS chip + t, K tiles ROUTER_KQ q ..), the j3 unit's, then on GATE_ROLE the gate column's K quarter `chip`
+    (zeros elsewhere)."""
     z = torch.zeros(32, 32)
+    tile = lambda w, k, col: w[32 * k: 32 * k + 32, 32 * col: 32 * col + 32]  # noqa: E731
     out = []
     for lay in lays:
         w = router_matrix(lay)
-        for t in (2 * role, 2 * role + 1, NE // 32):
-            out += [w[32 * k: 32 * k + 32, 32 * t: 32 * t + 32] for k in range(HT)] if (t < NE // 32 or role == GATE_ROLE) else [z] * HT
+        for j in (2, 3):
+            _, t, q = router_unit_of(role, j)
+            out += [tile(w, k, ROUTER_COLS * chip + t) for k in range(ROUTER_KQ * q, ROUTER_KQ * (q + 1))]
+        gq = range(ROUTER_KQ * chip, ROUTER_KQ * (chip + 1))
+        out += [tile(w, k, NE // 32) for k in gq] if role == GATE_ROLE else [z] * ROUTER_KQ
     return out
-
-
-def _list_insert(keys: list, ids: list, key: int, idx: int, k: int = 32):
-    """sampling.hpp insert (indices arrive ascending: an equal key ranks after the ones already there)."""
-    if key <= keys[k - 1]:
-        return
-    i = k - 1
-    while i > 0 and keys[i - 1] < key:
-        keys[i], ids[i] = keys[i - 1], ids[i - 1]
-        i -= 1
-    keys[i], ids[i] = key, idx
 
 
 def _merge(lists: list, k: int = 32):
@@ -678,55 +679,102 @@ def _merge(lists: list, k: int = 32):
     return keys, ids
 
 
-# ---- slice 3 (planned): the router on device, the hub's routing phase. The words below are the L1 layouts the kernels use. -------
-# Protocol, per layer l (MoE half; every round of the hub otherwise unchanged):
-#  1. the hub multicasts x of round 2 l + 1 (the mlp half's input) as today; every streamer computes h = rmsnorm(x)
-#  2. router core (j2 / j3 of role r: column tiles 2 r, 2 r + 1; j1 of role GATE_ROLE: the gate tile): its column's 80 bf16 K tiles
-#     (prefetched into a second ring, 160 KB, during the mixer half) through matmul_tiles at HiFi4 with cb_h's 1 x 32 tiles as in0
-#     -> one fp32 32 x 32 tile (row 0: the 32 logits; face 0 row 0 = words 0..15, face 1 row 0 = words 256..271: router_logit_words)
-#     -> its writer builds the list router_core_words (ROUTE_K fp32 order keys, then the ids; the gate core: gate_core_words) and
-#     writes it to the hub's list slot (route_lists L1 tensor, ROUTE_LIST_WORDS per slot, slot = column tile), then increments the
-#     hub's route semaphore (a program semaphore on the hub core, reset every launch)
-#  3. the hub, after finishing round 2 l (and before waiting for round 2 l + 1's partials), waits for ROUTE_LISTS (l + 1) increments,
-#     computes this chip's record (hub_route_record: merge, weights, gate), multicasts it into every streamer's record buffer page l
-#     (an L1 tensor on the streamers, its address known at build time: cb_moe_rec is backed by it), write barrier, then multicast-sets
-#     the streamers' route semaphore to l + 1
-#  4. MoE / shared cores: the reader waits for route >= l + 1, pushes cb_moe_rec page l (compute waits for it) and streams the experts;
-#     the writer waits for route >= l + 1 before reading the record
+# ---- slice 3: the router on device, split over the chips (the TP router). The words below are the L1 layouts the kernels use. --------
+# Per layer l (MoE half), on chip c, after the hub's multicast of x and every streamer's h = rmsnorm(x):
+#  1. router units (router_unit_of): j2 / j3 of role r = unit u = 2 r + j - 2: column tile ROUTER_COLS c + t (t = u // 4), K quarter
+#     q = u % 4: h's K tiles ROUTER_KQ q .. (bf16; at the router's fidelity: HiFi2 = the activation cut to 7 bits, the bf16 weights
+#     exact: router_act) . the unit's ROUTER_KQ bf16 tiles (prefetched into ring 2 during the mixer half) -> one fp32 32 x 32 tile (row 0)
+#  2. partners (q > 0): their writer sends row 0 (face 0 row 0, face 1 row 0) into the owner's partial page q - 1 and counts on its
+#     sem_rpart; the owner (q = 0): its compute adds the three to its own in fp32 on the SFPU ((p0 + p1) + p2) + p3 (combine_partials)
+#  3. the owner's writer: its 32 logits' top ROUTE_K by packed key (packed_key: one 32-bit compare, the id in the key) -> the hub's
+#     local slot t (owner_list_words); the gate core (j1 of GATE_ROLE: the gate column's K quarter c) -> slot ROUTER_COLS (its partial's
+#     fp32 bits); one count each on the hub's route semaphore
+#  4. the hub (after finishing round 2 l): ROUTE_LOCAL (l + 1) counts, merges its 4 lists -> its exchange entry (hub_chip_entry: keys,
+#     ids, the gate partial in Q16) at parity l & 1, sent to every other hub over the fabric (one fused write + count each way); waits
+#     for the other chips' entries, merges the CHIPS entries -> the global top ROUTE_K, the weights (hub_weight_bits of the keys), the
+#     gate (hub_gate_bits_q16 of the summed Q16 partials) -> this chip's record (hub_tp_record), multicast into every streamer's record
+#     page l, then their route semaphore = l + 1
+#  5. MoE / shared cores: as before (the reader waits for route >= l + 1, pushes cb_moe_rec page l, streams the experts)
 # The records of fixed mode (slices 1, 2: read from DRAM by the reader) keep the same layout (record()).
-ROUTE_K = TOPK                                 # entries per router-core list (its top 10 of 32 suffices for the global top 10)
-ROUTE_LISTS = NE // 32 + 1                     # 16 expert column tiles + the gate tile (slot 16)
-ROUTE_LIST_WORDS = 2 * ROUTE_K                 # keys (fp32 order keys, descending), then ids
+ROUTE_K = TOPK                                 # entries per list (a column's top 10 suffices for the global top 10)
+ROUTE_LIST_WORDS = 2 * ROUTE_K                 # keys (packed, descending), then ids
+ROUTE_LOCAL = ROUTER_COLS + 1                  # the hub's local slots: the 4 owners' lists, the gate partial
+XCH_WORDS = 24                                 # an exchange entry: ROUTE_K keys, ROUTE_K ids, the gate partial (Q16), 3 pad words
+
+
+def router_act(h: torch.Tensor, fidelity: str = "HiFi2") -> torch.Tensor:
+    """h as the router's matmul multiplies it: bf16, cut to 7 significand bits at HiFi2 (SrcB's high phase only; the bf16 weights in SrcA
+    are exact over its two phases); HiFi4 exact."""
+    hb = bf16(h[:H])
+    if fidelity == "HiFi4":
+        return hb
+    if fidelity == "HiFi2":
+        return keep_bits(hb, LOFI_B)
+    raise ValueError(fidelity)
+
+
+def router_partial(h: torch.Tensor, tiles: list, k0: int, fidelity: str = "HiFi2") -> torch.Tensor:
+    """A router unit's row: router_act(h)'s K tiles k0 .. k0 + ROUTER_KQ . its ROUTER_KQ tiles (fp64 sums, rounded to fp32): [32]."""
+    a = router_act(h, fidelity).reshape(HT, 32).double()[k0: k0 + len(tiles)]
+    return torch.einsum("ki,kio->o", a, torch.stack(tiles).double()).float()
+
+
+def combine_partials(parts: list) -> torch.Tensor:
+    """The owner's fp32 sum of its column's quarters, in the SFPU's order ((p0 + p1) + p2) + p3."""
+    s = parts[0].float().clone()
+    for p in parts[1:]:
+        s = s + p.float()
+    return s
+
+
+def packed_key(bits: int, c: int) -> int:
+    """The order key of a router logit in its column (c = 0..31): f32_key with its low 5 bits replaced by 31 - c, so one unsigned compare
+    ranks two logits (equal 27-bit keys: the smaller c first) and the key carries the expert's column."""
+    return (f32_key(bits) & 0xFFFFFFE0) | (31 - c)
+
+
+def owner_list_words(logit_bits: list, tile: int) -> list:
+    """An owner's list (ROUTE_LIST_WORDS words): its 32 logits' top ROUTE_K packed keys, descending, then the global ids
+    32 tile + 31 - (key & 31). The writer keeps them in registers, a branchless bubble per key (owner_bubble_words)."""
+    pk = sorted((packed_key(b, c) for c, b in enumerate(logit_bits)), reverse=True)[:ROUTE_K]
+    return pk + [32 * tile + 31 - (k & 31) for k in pk]
+
+
+def owner_bubble_words(logit_bits: list, tile: int) -> list:
+    """owner_list_words as the writer computes it: r[0..9] descending (0 = empty); a key above r[9] bubbles down, max / min per slot."""
+    r = [0] * ROUTE_K
+    for c, b in enumerate(logit_bits):
+        x = packed_key(b, c)
+        if x > r[ROUTE_K - 1]:
+            for i in range(ROUTE_K):
+                r[i], x = max(r[i], x), min(r[i], x)
+    return r + [32 * tile + 31 - (k & 31) for k in r]
+
+
+def _s32(v: int) -> int:
+    v &= 0xFFFFFFFF
+    return v - (1 << 32) if v & 0x80000000 else v
 
 
 def router_logit_words(tile_words: list) -> list:
-    """The 32 logits' fp32 bits from the fp32 32 x 32 tile the router core packs (faces of 16 x 16, row-major in a face)."""
+    """The 32 logits' fp32 bits from an fp32 32 x 32 tile (faces of 16 x 16, row-major in a face): row 0."""
     return list(tile_words[0:16]) + list(tile_words[256:272])
 
 
-def router_core_words(logit_bits: list, tile: int) -> list:
-    """A router core's list (ROUTE_LIST_WORDS words): its 32 logits inserted in ascending id order (sampling.hpp insert: an equal key
-    ranks after the ones already there, so the smaller id first), the top ROUTE_K kept; empty entries key 0, id 0xFFFFFFFF."""
-    keys, ids = [0] * ROUTE_K, [0xFFFFFFFF] * ROUTE_K
-    for c, b in enumerate(logit_bits):
-        _list_insert(keys, ids, f32_key(b), 32 * tile + c, k=ROUTE_K)
-    return keys + ids
+def hub_chip_entry(slots: list) -> list:
+    """The hub's exchange entry (XCH_WORDS words) from its ROUTE_LOCAL local slots: the 4 owners' lists merged (larger key, then smaller
+    id) -> ROUTE_K keys, ROUTE_K ids, then the gate core's partial (slot ROUTER_COLS word 0, fp32 bits) in Q16."""
+    keys, ids = _merge([(sl[:ROUTE_K], sl[ROUTE_K:]) for sl in slots[:ROUTER_COLS]], k=ROUTE_K)
+    return keys + ids + [q16_f32(slots[ROUTER_COLS][0]) & 0xFFFFFFFF] + [0] * (XCH_WORDS - 2 * ROUTE_K - 1)
 
 
-def gate_core_words(gate_bits: int) -> list:
-    """The gate core's slot: word 0 the gate logit's fp32 bits, the rest 0."""
-    return [gate_bits] + [0] * (ROUTE_LIST_WORDS - 1)
-
-
-def hub_route_record(slots: list, chip: int) -> list:
-    """The hub's routing phase on its list slots (ROUTE_LISTS x ROUTE_LIST_WORDS words): merge the 16 expert lists (sampling.hpp merge
-    order: larger key, then smaller id), the top ROUTE_K; weights and gate from the fp32 bits (hub_weight_bits, hub_gate_bits); this
-    chip's record (record()'s layout)."""
-    lists = [(sl[:ROUTE_K], sl[ROUTE_K:]) for sl in slots[:NE // 32]]
-    keys, ids = _merge(lists, k=ROUTE_K)
+def hub_tp_record(entries: list, chip: int) -> list:
+    """A hub's record from the CHIPS exchange entries: the global top ROUTE_K (merge), its weights (hub_weight_bits of the keys' fp32
+    values), the gate (hub_gate_bits_q16 of the summed Q16 partials); this chip's record (record()'s layout)."""
+    keys, ids = _merge([(e[:ROUTE_K], e[ROUTE_K:2 * ROUTE_K]) for e in entries], k=ROUTE_K)
     w = hub_weight_bits([f32_of_key(k) for k in keys])
     rec = [0] * REC_WORDS
-    rec[1] = hub_gate_bits(slots[NE // 32][0])
+    rec[1] = hub_gate_bits_q16(sum(_s32(e[2 * ROUTE_K]) for e in entries))
     loc = [(i - PER_CHIP * chip, wb, i) for i, wb in zip(ids, w) if i // PER_CHIP == chip]
     rec[0] = len(loc)
     for k, (e, wb, i) in enumerate(loc):
@@ -734,32 +782,27 @@ def hub_route_record(slots: list, chip: int) -> list:
     return rec
 
 
-def router_tile_words(h: torch.Tensor, column: list) -> list:
-    """A router core's packed output tile as fp32 words: row 0 = h (bf16) @ the column's 80 K tiles at HiFi4 (exact products, fp32 sums),
-    the other rows 0 (unread)."""
-    hb = bf16(h[:H]).reshape(HT, 32).double()
-    logits = torch.einsum("ki,kio->o", hb, torch.stack(column).double()).float()
-    tile = torch.zeros(4, 16, 16)
-    tile[0, 0], tile[1, 0] = logits[:16], logits[16:]
-    return (tile.reshape(-1).view(torch.int32).to(torch.int64) & 0xFFFFFFFF).tolist()
-
-
-def emulate_routing(h: torch.Tensor, router_streams: list, ring_order_roles: int = RING, copy: int = 0) -> tuple:
-    """Slice 3 end to end on the L1 words: each router core's output tile (router_tile_words), its list (router_core_words /
-    gate_core_words) in its hub slot, the hub's record per chip (hub_route_record). router_streams: per role router_bank_stream().
-    Returns (records per chip, the selected global ids)."""
-    slots = [None] * ROUTE_LISTS
-    for role in range(ring_order_roles):
-        st = router_streams[role][copy * ROUTER_COPY_TILES:(copy + 1) * ROUTER_COPY_TILES]
-        for j in (1, 2, 3):
-            t = router_tile_of(role, j)
-            if t is None:
-                continue
-            slot = 2 if t == NE // 32 else t - 2 * role
-            bits = router_logit_words(router_tile_words(h, st[slot * HT:(slot + 1) * HT]))
-            slots[t] = gate_core_words(bits[0]) if t == NE // 32 else router_core_words(bits, t)
-    recs = [hub_route_record(slots, chip) for chip in range(CHIPS)]
-    keys, ids = _merge([(sl[:ROUTE_K], sl[ROUTE_K:]) for sl in slots[:NE // 32]], k=ROUTE_K)
+def emulate_routing(h: torch.Tensor, router_streams: list, fidelity: str = "HiFi2", copy: int = 0) -> tuple:
+    """The TP router end to end on the L1 words. router_streams[chip][role] = router_bank_stream(.., role, chip). Per chip: every unit's
+    partial (router_partial), the owners' sums (combine_partials) and lists (owner_list_words), the gate core's partial, the hub's entry
+    (hub_chip_entry); then each chip's record (hub_tp_record). Returns (records per chip, the selected global ids)."""
+    entries = []
+    for chip in range(CHIPS):
+        parts = [[None] * 4 for _ in range(ROUTER_COLS)]
+        gate_bits = None
+        for role in range(RING):
+            st = router_streams[chip][role][copy * ROUTER_COPY_TILES:(copy + 1) * ROUTER_COPY_TILES]
+            for slot, j in enumerate((2, 3)):
+                _, t, q = router_unit_of(role, j)
+                parts[t][q] = router_partial(h, st[slot * ROUTER_KQ:(slot + 1) * ROUTER_KQ], ROUTER_KQ * q, fidelity)
+            if role == GATE_ROLE:
+                gate_bits = f32_bits(float(router_partial(h, st[2 * ROUTER_KQ:], ROUTER_KQ * chip, fidelity)[0]))
+        slots = [owner_list_words([f32_bits(float(v)) for v in combine_partials(parts[t])], ROUTER_COLS * chip + t)
+                 for t in range(ROUTER_COLS)]
+        slots.append([gate_bits] + [0] * (ROUTE_LIST_WORDS - 1))
+        entries.append(hub_chip_entry(slots))
+    recs = [hub_tp_record(entries, chip) for chip in range(CHIPS)]
+    _, ids = _merge([(e[:ROUTE_K], e[ROUTE_K:2 * ROUTE_K]) for e in entries], k=ROUTE_K)
     return recs, ids
 
 

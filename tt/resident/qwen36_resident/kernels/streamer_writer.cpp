@@ -316,13 +316,17 @@ void kernel_main() {
             moe_rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_moe_rec));
         }
     }
-    // slice 3 (kMoeRouter): runtime args after the MoE cores': this core's router column tile (0..15 experts, 16 the gate, else
-    // 0xFFFFFFFF), the hub's route lists address
-    uint32_t router_tile = 0xFFFFFFFF, route_lists = 0;
+    // slice 3 (kMoeRouter): runtime args after the MoE cores': this core's router role (kRouterNone / Owner / Partner / Gate), its
+    // value (an owner: its column t; a partner: its quarter q), the hub's route lists address, the column owner's NoC x, y (a partner)
+    uint32_t router_kind = kRouterNone, router_val = 0, route_lists = 0, owner_x = 0, owner_y = 0;
     if constexpr (kMoeRouter) {
-        router_tile = get_arg_val<uint32_t>(moe_args + 4 + 3 * kMoeRing);
-        route_lists = get_arg_val<uint32_t>(moe_args + 5 + 3 * kMoeRing);
+        router_kind = get_arg_val<uint32_t>(moe_args + 4 + 3 * kMoeRing);
+        router_val = get_arg_val<uint32_t>(moe_args + 5 + 3 * kMoeRing);
+        route_lists = get_arg_val<uint32_t>(moe_args + 6 + 3 * kMoeRing);
+        owner_x = get_arg_val<uint32_t>(moe_args + 7 + 3 * kMoeRing);
+        owner_y = get_arg_val<uint32_t>(moe_args + 8 + 3 * kMoeRing);
     }
+    volatile tt_l1_ptr uint32_t* rpart_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rpart));
     volatile tt_l1_ptr uint32_t* route_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_route));
     static_assert(!kMoe || (kSlots == 2 && !kHubBfp8), "R3 slice 1: the two bf16 slots of a batch-1 hub");
     // the partial of a MoE half: nt tiles from src to tiles t0 .. of this chip's slot, then this core's gather count (groups == 1)
@@ -339,60 +343,80 @@ void kernel_main() {
         noc_async_write_barrier();
         noc_semaphore_inc(hub_gather_sem, 1);
     };
-    // (slice 3) the router core's list from its fp32 logits tile (row 0: face 0 row 0 = words 0..15, face 1 row 0 = words 256..271),
-    // built in the tile's unused face 2 (words 512..): kRouteK fp32 order keys, then the ids (inserted in ascending id: on equal keys
-    // the smaller id first, sampling.hpp insert), the gate core's word 0 = its logit; to the hub's slot, one count on its route semaphore
-    auto router_list = [&](uint32_t l) {
-        cb_wait_front(cb_moe_rout, 1);
-        if (ts_addr) {  // (timeline word 27: the router tile seen)
-            ts[l * kTsWords + 27] = *clk;
-        }
-        volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_moe_rout));
-        volatile tt_l1_ptr uint32_t* list = t + 512;
-        uint32_t keys[kRouteK], ids[kRouteK];  // (built locally, written to L1 once)
-        for (uint32_t i = 0; i < kRouteK; i++) {
-            keys[i] = 0;
-            ids[i] = 0xFFFFFFFF;
-        }
-        if (router_tile == kRouteLists - 1) {
-            keys[0] = t[0];
-            ids[0] = 0;
-        } else {
-#pragma GCC unroll 1
-            for (uint32_t c = 0; c < 32; c++) {
-                const uint32_t b = c < 16 ? t[c] : t[256 + c - 16];
-                const uint32_t key = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-                if (key <= keys[kRouteK - 1]) {
-                    continue;
-                }
-                uint32_t i = kRouteK - 1;
-                while (i > 0 && keys[i - 1] < key) {
-                    keys[i] = keys[i - 1];
-                    ids[i] = ids[i - 1];
-                    i--;
-                }
-                keys[i] = key;
-                ids[i] = 32 * router_tile + c;
+    // (slice 3, fn_moe.py "slice 3") a router core's part of layer l's routing, from its fp32 output tile (row 0: face 0 row 0 = words
+    // 0..15, face 1 row 0 = words 256..271). A partner: that row into its owner's cb_moe_rpart page q - 1, one count on the owner's
+    // sem_rpart. An owner: its partners' rows first (handed to its compute, which adds them), then the column's list: the top kRouteK
+    // packed keys (fn_moe.packed_key: the fp32 order key, its low 5 bits 31 - c) kept in registers, a branchless max / min bubble per key
+    // above the tenth (owner_bubble_words), then the ids 32 (kRouterCols chip + t) + 31 - (key & 31), built in the tile's face 2 (words
+    // 512..) and written to the hub's local slot t. The gate core: its partial (word 0) to slot kRouterCols. Then one count on the hub's
+    // route semaphore. Timeline: 31 the owner's partner rows in, 27 the tile seen, 28 sent (and acked).
+    auto router_send = [&](uint32_t l) {
+        if (router_kind == kRouterOwner) {
+            noc_semaphore_wait_min(rpart_sem, 3 * (l + 1));
+            cb_reserve_back(cb_moe_rpart, 3);  // (3 pages: the FIFO is back at its base every layer, where the partners write)
+            cb_push_back(cb_moe_rpart, 3);
+            if (ts_addr) {
+                ts[l * kTsWords + 31] = *clk;
             }
         }
-        for (uint32_t i = 0; i < kRouteK; i++) {
-            list[i] = keys[i];
-            list[kRouteK + i] = ids[i];
+        cb_wait_front(cb_moe_rout, 1);
+        if (ts_addr) {
+            ts[l * kTsWords + 27] = *clk;
         }
-        noc_async_write(
-            reinterpret_cast<uint32_t>(list), get_noc_addr(hub_x, hub_y, route_lists + router_tile * kRouteListWords * 4),
-            kRouteListWords * 4);
-        noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(sem_route_hub)), 1);
+        const uint32_t tile = get_read_ptr(cb_moe_rout);
+        volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile);
+        if (router_kind == kRouterPartner) {
+            const uint32_t dst = cb_base(cb_moe_rpart) + (router_val - 1) * 4096;
+            noc_async_write(tile, get_noc_addr(owner_x, owner_y, dst), 64);
+            noc_async_write(tile + 1024, get_noc_addr(owner_x, owner_y, dst + 1024), 64);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(owner_x, owner_y, get_semaphore(sem_rpart)), 1);
+        } else {
+            volatile tt_l1_ptr uint32_t* list = t + 512;
+            uint32_t slot = kRouterCols;
+            if (router_kind == kRouterGate) {
+                list[0] = t[0];
+            } else {
+                slot = router_val;
+                uint32_t r[kRouteK];
+                for (uint32_t i = 0; i < kRouteK; i++) {
+                    r[i] = 0;
+                }
+#pragma GCC unroll 1
+                for (uint32_t c = 0; c < 32; c++) {
+                    const uint32_t b = c < 16 ? t[c] : t[240 + c];
+                    const uint32_t key = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+                    uint32_t x = (key & 0xFFFFFFE0u) | (31 - c);
+                    if (x > r[kRouteK - 1]) {
+#pragma GCC unroll 10
+                        for (uint32_t i = 0; i < kRouteK; i++) {
+                            const uint32_t hi = r[i] > x ? r[i] : x;
+                            x = r[i] > x ? x : r[i];
+                            r[i] = hi;
+                        }
+                    }
+                }
+                const uint32_t id0 = 32 * (kRouterCols * chip + router_val) + 31;
+                for (uint32_t i = 0; i < kRouteK; i++) {
+                    list[i] = r[i];
+                    list[kRouteK + i] = id0 - (r[i] & 31);
+                }
+            }
+            noc_async_write(
+                reinterpret_cast<uint32_t>(list), get_noc_addr(hub_x, hub_y, route_lists + slot * kRouteListWords * 4),
+                kRouteListWords * 4);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(sem_route_hub)), 1);
+        }
         cb_pop_front(cb_moe_rout, 1);
-        if (ts_addr) {  // (word 28: the list acked by the hub, its count issued)
+        if (ts_addr) {
             ts[l * kTsWords + 28] = *clk;
         }
     };
     auto moe_half = [&](uint32_t l) {
         const uint32_t round = 2 * l + 1 + kRound0;
-        if (kMoeRouter && router_tile != 0xFFFFFFFF) {
-            router_list(l);
+        if (kMoeRouter && router_kind != kRouterNone) {
+            router_send(l);
         }
         if (shared_core) {
             // (slice 2) the shared column's activation tile to every MoE core, at kMoeSharedAct + column
@@ -413,7 +437,7 @@ void kernel_main() {
         }
         if (!moe_core) {
             send_tiles(round, moe_zero, moe_pad, moe_pad ? 2 : 0);
-            if (kMoeRouter && ts_addr && router_tile != 0xFFFFFFFF) {  // (word 29: the router core's gather sent)
+            if (kMoeRouter && ts_addr && router_kind != kRouterNone) {  // (word 29: the router core's gather sent)
                 ts[l * kTsWords + 29] = *clk;
             }
             return;

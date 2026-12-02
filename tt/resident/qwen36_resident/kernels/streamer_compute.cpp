@@ -632,9 +632,11 @@ __attribute__((noinline)) void moe_shared_gu(uint32_t l) {
     cb_push_back(cb_moe_aslice, 1);
 }
 
-// (slice 3, a router core) its column's logits: h (cb_h's 1 x 32 bf16 tiles) . the column's 80 bf16 K tiles (ring 2) through
-// the matmul at kRouterFid (default HiFi4: exact products, fp32 sums), packed as one fp32 32 x 32 tile (row 0 = the 32 logits)
-__attribute__((noinline)) void moe_router() {
+// (slice 3, a router core) its unit's partial logits: h's K tiles k0 .. k0 + kRouterKt (cb_h's 1 x 32 bf16 tiles) . the unit's kRouterKt
+// bf16 K tiles (ring 2) at kRouterFid (default HiFi2: the bf16 weights exact, h at 7 bits; fp32 sums in DEST 0). A column's owner then
+// adds its three partners' rows (cb_moe_rpart, fp32, unpacked to DEST 1..3) on the SFPU: ((p0 + p1) + p2) + p3 (fn_moe.combine_partials).
+// Packed as one fp32 32 x 32 tile (row 0 = the 32 logits)
+__attribute__((noinline)) void moe_router(uint32_t k0, bool owner) {
     cb_wait_front(cb_h, Ht);
     cb_wait_front(cb_moe_ring2, kRouterKt);
     reconfig_full_operand<SrcOrder::Reverse>(cb_h, cb_moe_ring2);
@@ -647,8 +649,22 @@ __attribute__((noinline)) void moe_router() {
     cb_reserve_back(cb_moe_rout, 1);
     tile_regs_acquire();
     for (uint32_t k = 0; k < kRouterKt; k++) {
-        UNPACK((llk_unpack_AB_matmul(cb_h, cb_moe_ring2, k, k)));
+        UNPACK((llk_unpack_AB_matmul(cb_h, cb_moe_ring2, k0 + k, k)));
         MATH((llk_math_matmul<kRouterFid, MM_THROTTLE>(0)));
+    }
+    if (owner) {
+        // (the head kernels' fp32 copy + SFPU add, gdn_head_compute.cpp copy_to_dst / gates: reconfig_data_format.h, tile_move_copy.h
+        // copy_init / copy_tile, eltwise_binary_sfpu.h:103 add_binary_tile)
+        cb_wait_front(cb_moe_rpart, 3);
+        reconfig_data_format_srca(cb_moe_rpart);
+        copy_init(cb_moe_rpart);
+        for (uint32_t i = 0; i < 3; i++) {
+            copy_tile(cb_moe_rpart, i, 1 + i);
+        }
+        add_binary_tile_init();
+        for (uint32_t i = 0; i < 3; i++) {
+            add_binary_tile(0, 1 + i, 0);
+        }
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -656,6 +672,9 @@ __attribute__((noinline)) void moe_router() {
     tile_regs_release();
     cb_push_back(cb_moe_rout, 1);
     cb_pop_front(cb_moe_ring2, kRouterKt);
+    if (owner) {
+        cb_pop_front(cb_moe_rpart, 3);
+    }
 }
 
 // W0/W1 of the layer's n experts for this role's columns (DEST 0..3 = x [G_c, U_c, G_c+1, U_c+1] from the 8 pair blocks, an even
@@ -848,6 +867,9 @@ void kernel_main() {
     }
     const bool shared_core = kMoeShared && get_arg_val<uint32_t>(8) == 2;
     const bool router_core = kMoeRouter && get_arg_val<uint32_t>(8) == 3;
+    // (slice 3, a router core: its unit's first K tile of h, and whether it owns its column; runtime args after the MoE ones)
+    const uint32_t router_k0 = router_core ? get_arg_val<uint32_t>(11) : 0;
+    const bool router_owner = router_core && get_arg_val<uint32_t>(12) != 0;
     if constexpr (kMoe && !kMoeRouter) {
         if (moe_core || shared_core) {
             cb_wait_front(cb_moe_rec, layers);  // (kept to the end: read in place, layer l at page l)
@@ -917,7 +939,7 @@ void kernel_main() {
             } else if (router_core) {
                 rmsnorm();
                 mark(l, 6);
-                moe_router();
+                moe_router(router_k0, router_owner);
                 cb_pop_front(cb_h, Ht);
                 mark(l, 7);
             } else {

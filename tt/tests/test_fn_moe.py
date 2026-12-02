@@ -244,18 +244,43 @@ def test_hub_integer_conversions():
     assert M.bits_f32(M.hub_gate_bits(M.bf16_bits(0.0))) == 0.5
 
 
-def test_router_slice_equals_route():
-    """The router cores' lists, the hub's merge and its integer weights / gate give exactly record(route(q16_weights=True)) per chip."""
+def _close_record(got, want, tol=2e-4):
+    """Records equal but for the weights' and the gate's low bits (the K quarters' fp32 sums, the packed keys, the Q16 gate partials)."""
+    assert got[0] == want[0] and got[2:12] == want[2:12] and got[22:] == want[22:], (got, want)
+    for i in [1] + list(range(12, 12 + got[0])):
+        assert abs(M.bits_f32(got[i]) - M.bits_f32(want[i])) <= tol * max(1.0, abs(M.bits_f32(want[i]))), (i, got[i], want[i])
+
+
+def test_router_tp_equals_route():
+    """The TP router (units' K quarters, the owners' fp32 sums and packed-key lists, the hubs' merges, exchange, weights and summed gate)
+    gives route()'s ids and its record per chip up to the weights' low bits, at both fidelities (HiFi2: route's math 'split')."""
     lay = M.random_layer(11)
-    streams = [M.router_bank_stream([lay], r) for r in range(M.RING)]
-    for seed in range(6):
-        h = unit_h(40 + seed)
-        recs, ids = M.emulate_routing(h, streams)
-        r = M.route(h, lay, q16_weights=True)
-        assert ids == r.ids.tolist(), seed
-        assert recs == [M.record(r, c) for c in range(M.CHIPS)], seed
-    covered = sorted(t for role in range(M.RING) for j in range(4) if (t := M.router_tile_of(role, j)) is not None)
-    assert covered == list(range(M.NE // 32 + 1))
+    streams = [[M.router_bank_stream([lay], r, c) for r in range(M.RING)] for c in range(M.CHIPS)]
+    assert all(len(s_) == M.ROUTER_COPY_TILES for chip in streams for s_ in chip)
+    for fid, math in (("HiFi2", "split"), ("HiFi4", "exact")):
+        for seed in range(4):
+            h = unit_h(40 + seed)
+            recs, ids = M.emulate_routing(h, streams, fidelity=fid)
+            r = M.route(h, lay, q16_weights=True, math=math)
+            assert ids == r.ids.tolist(), (fid, seed)
+            for c in range(M.CHIPS):
+                _close_record(recs[c], M.record(r, c))
+    units = sorted((u[1], u[2]) for role in range(M.RING) for j in (2, 3) if (u := M.router_unit_of(role, j)))
+    assert units == [(t, q) for t in range(M.ROUTER_COLS) for q in range(4)]
+
+
+def test_owner_list_bubble_and_packed_keys():
+    g = torch.Generator().manual_seed(3)
+    for trial in range(20):
+        v = torch.randn(32, generator=g)
+        if trial % 4 == 0:
+            v[7] = v[20] = v[3]                              # equal logits: the smaller column first
+        bits = [M.f32_bits(float(x)) for x in v]
+        words = M.owner_list_words(bits, 5)
+        assert words == M.owner_bubble_words(bits, 5)
+        ids = words[M.ROUTE_K:]
+        order = sorted(range(32), key=lambda c: (-float(v[c]), c))
+        assert [i - 160 for i in ids] == order[:M.ROUTE_K]
 
 
 def test_shared_stream_emulator_equals_the_reference():
@@ -270,19 +295,25 @@ def test_shared_stream_emulator_equals_the_reference():
             assert rel(got, want) < 2e-3 and pcc(got, want) > 0.99999, (c, lofi, rel(got, want))
 
 
-def test_hub_merge_takes_the_smaller_id_on_a_tie_across_router_cores():
-    """Equal logits on two router cores at the cut: the record holds the smaller expert id (route()'s rule, sampling.hpp better)."""
-    slots = []
-    for t in range(M.NE // 32):
-        bits = [M.f32_bits(-1.0 - 0.01 * c) for c in range(32)]
-        if t in (3, 9):
-            bits[5] = M.f32_bits(2.0)                    # experts 101 and 293: the tenth largest, tied
-        if t < 9:
-            bits[0] = M.f32_bits(3.0 + t)                # nine larger ones: experts 0, 32, .., 256
-        slots.append(M.router_core_words(bits, t))
-    slots.append(M.gate_core_words(M.f32_bits(0.0)))
-    ids = [r for c in range(M.CHIPS) for r in M.hub_route_record(slots, c)[22:22 + M.hub_route_record(slots, c)[0]]]
+def test_hub_merge_takes_the_smaller_id_on_a_tie_across_chips():
+    """Equal logits at the cut in two chips' columns (same column offset c): the record holds the smaller expert id (route()'s rule)."""
+    entries = []
+    for chip in range(M.CHIPS):
+        slots = []
+        for t in range(M.ROUTER_COLS):
+            g = M.ROUTER_COLS * chip + t
+            bits = [M.f32_bits(-1.0 - 0.01 * c) for c in range(32)]
+            if g in (3, 9):
+                bits[5] = M.f32_bits(2.0)                    # experts 101 and 293: the tenth largest, tied
+            if g < 9:
+                bits[0] = M.f32_bits(3.0 + g)                # nine larger ones: experts 0, 32, .., 256
+            slots.append(M.owner_list_words(bits, g))
+        slots.append([M.f32_bits(0.0)] + [0] * (M.ROUTE_LIST_WORDS - 1))
+        entries.append(M.hub_chip_entry(slots))
+    recs = [M.hub_tp_record(entries, c) for c in range(M.CHIPS)]
+    ids = [i for rec in recs for i in rec[22:22 + rec[0]]]
     assert sorted(ids) == sorted([32 * t for t in range(9)] + [101])
+    assert M.bits_f32(recs[0][1]) == 0.5
     tile = [0] * 1024
     tile[0:16], tile[256:272] = list(range(16)), list(range(16, 32))
     assert M.router_logit_words(tile) == list(range(32))
