@@ -1,0 +1,11 @@
+{
+ "date": "2026-12-03",
+ "stage": "P1 R4: the demo decode's top-k tie order (ttnn.experimental.topk_large_indices k=512 on crafted tied bf16 score rows, 3 repeats, 4 chips; tt/resident/qsa_tie_probe.py)",
+ "results": "every case repeatable (3/3) and the same on all chips; valid_kept 512, no sentinels",
+ "rule_by_width": {
+  "context 32768 (8,192 cols, fused end-to-end)": "zeros at complete 8,192: highest ids kept; complete 525: 'other' (524..511 then stride 16); shuffled plateau: other",
+  "context 262144 (65,536 cols, classic)": "zeros / zeros_tail / plateau: lowest ids kept (output order strided 511, 495, 479, ...); shuffled plateau: other"
+ },
+ "decision": "the resident R4.2 selection keeps the lowest index among ties (the served 131K/262K demo decode's rule in the structured cases); the R5 teacher-forced gate decides the rest",
+ "raw": "strata-data/probes/p1/r0/qsa-ties.out, qsa-ties.json"
+}

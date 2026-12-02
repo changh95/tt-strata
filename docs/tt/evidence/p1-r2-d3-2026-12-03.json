@@ -376,5 +376,125 @@
    "d3": 88076,
    "router-hc-ple-lm": 96276
   }
+ },
+ "after_fix": {
+  "d3f_real_12_steps": [
+   {
+    "step": 0,
+    "R_rel_vs_exact": 0.034213,
+    "R_rel_vs_lofi": 0.007559,
+    "ple_ring_row_rel_vs_lofi": 0.004766,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220
+   },
+   {
+    "step": 1,
+    "R_rel_vs_exact": 0.038928,
+    "R_rel_vs_lofi": 0.006755,
+    "ple_ring_row_rel_vs_lofi": 0.004555,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220
+   },
+   {
+    "step": 2,
+    "R_rel_vs_exact": 0.040116,
+    "R_rel_vs_lofi": 0.009211,
+    "ple_ring_row_rel_vs_lofi": 0.012679,
+    "argmax_device": 104,
+    "argmax_lofi": 104,
+    "argmax_exact": 104
+   },
+   {
+    "step": 3,
+    "R_rel_vs_exact": 0.042985,
+    "R_rel_vs_lofi": 0.012402,
+    "ple_ring_row_rel_vs_lofi": 0.005201,
+    "argmax_device": 7304,
+    "argmax_lofi": 3220,
+    "argmax_exact": 3220
+   },
+   {
+    "step": 4,
+    "R_rel_vs_exact": 0.034652,
+    "R_rel_vs_lofi": 0.010193,
+    "ple_ring_row_rel_vs_lofi": 0.005015,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220
+   },
+   {
+    "step": 5,
+    "R_rel_vs_exact": 0.0552,
+    "R_rel_vs_lofi": 0.009747,
+    "ple_ring_row_rel_vs_lofi": 0.008253,
+    "argmax_device": 2300,
+    "argmax_lofi": 2300,
+    "argmax_exact": 2300
+   },
+   {
+    "step": 6,
+    "R_rel_vs_exact": 0.045741,
+    "R_rel_vs_lofi": 0.010165,
+    "ple_ring_row_rel_vs_lofi": 0.003807,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220
+   },
+   {
+    "step": 7,
+    "R_rel_vs_exact": 0.058162,
+    "R_rel_vs_lofi": 0.015069,
+    "ple_ring_row_rel_vs_lofi": 0.00715,
+    "argmax_device": 237,
+    "argmax_lofi": 237,
+    "argmax_exact": 237
+   },
+   {
+    "step": 8,
+    "R_rel_vs_exact": 0.055291,
+    "R_rel_vs_lofi": 0.006977,
+    "ple_ring_row_rel_vs_lofi": 0.007657,
+    "argmax_device": 5739,
+    "argmax_lofi": 5739,
+    "argmax_exact": 1792
+   },
+   {
+    "step": 9,
+    "R_rel_vs_exact": 0.045898,
+    "R_rel_vs_lofi": 0.010126,
+    "ple_ring_row_rel_vs_lofi": 0.006494,
+    "argmax_device": 3841,
+    "argmax_lofi": 3841,
+    "argmax_exact": 3841
+   },
+   {
+    "step": 10,
+    "R_rel_vs_exact": 0.039086,
+    "R_rel_vs_lofi": 0.00859,
+    "ple_ring_row_rel_vs_lofi": 0.004854,
+    "argmax_device": 6601,
+    "argmax_lofi": 6601,
+    "argmax_exact": 6601
+   },
+   {
+    "step": 11,
+    "R_rel_vs_exact": 0.054023,
+    "R_rel_vs_lofi": 0.008467,
+    "ple_ring_row_rel_vs_lofi": 0.004588,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220
+   }
+  ],
+  "reading": "R vs exact 3.4-5.8% (D2's band), vs LoFi 0.7-1.5%; argmax = LoFi 11/12, = exact 10/12; the conv ring wraps at step 9 and the device's own rows read back fine (0.4-1.3%)",
+  "timing_48_layers_traced_ms": {
+   "+ PLE (d3f-timing)": 7.277,
+   "+ router (d4f-router)": 7.513,
+   "+ router + PLE (d4f-router-ple)": 7.58
+  },
+  "timing_reading": "PLE costs +55 us without the router and +67 us with it (round_ple 17.5-18.8 us); the earlier +232 us came from the broken R (garbage routing). The skeleton without QSA: 7.58 ms per token",
+  "raw": "strata-data/probes/p1/r0/d3f-real12.*, d3f-timing.*, d4f-router.*, d4f-router-ple.*"
  }
 }
