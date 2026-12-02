@@ -332,3 +332,12 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
   e-mail addresses, host identifiers or large files; `serve/ apps/ src/ include/ metal/ sycl/` unchanged.
 - No tag `t2-m1`, and no new tags from now on: small commits go to `main` as work lands (`CLAUDE.md`, replaces ADR-011's push on
   request for the private repo). The public fork and anything outside the private repo still need the owner's word.
+
+## 2026-12-02: P1 planned and approved (Qwen on T2 from Strata's packs, faster than one RTX 5090)
+- Owner decisions: weights = Strata's packs (Q2_0 first, then IQ3_S); bar = Strata on one RTX 5090 with the same pack, target 1.5x; MTP
+  allowed with its agreement reported (ADR-018, new); demo patches allowed as patch files; pinned memory: fastest safe option, measured.
+- Research behind the plan (read-only, file:line in `docs/phases.md` P1 and the plan): the MoE kernel takes bfloat4_b experts only, so a pack
+  does not change device speed; decode already runs two traces (HEAD, TAIL) with device sampling and one host sync per token; about 8-9
+  collectives per layer on a 1D line; our engine runs with MTP off, no prefill slab and a sync after every 32-row chunk; pins could save at
+  most about 4 s of the 81.5 s start (BF4 inventory hash 28.3 s and replay 29.2 s are the large parts) and nothing per token.
+- Started: the Q2_0 pack download (`tt/tools/fetch_pack.sh`, 66.4 GB, SHA-256 pinned; log `strata-data/logs/fetch-q2_0-2026-12-02.log`).

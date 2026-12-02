@@ -17,9 +17,10 @@ Target hardware (owner, 2026-11-19 and 2026-12-01; `docs/phases.md`). The Galaxy
 
 - Priorities, in order: correct output > works in BOTH single-chip and multi-chip mode > 262,144-token context >
   decode tok/s > TTFT.
-- **Current focus (owner, 2026-12-02):** Qwen3.8-Flash-Next on T2, and its speed. The bar: beat Strata on ONE RTX card comfortably
-  (which card is open, `docs/phases.md`). **DeepSeek V4.1-Flash on T2 comes later and stays in scope:** no choice may block it
-  (host tier, pins, fabric, DRAM and host RAM budget).
+- **Current focus (owner, 2026-12-02): milestone P1** (`docs/phases.md`): Qwen3.8-Flash-Next on T2 from Strata's packs (Q2_0, then
+  IQ3_S), faster than Strata on ONE RTX 5090 with the same pack at 1K/4K/32K (target 1.5x, "comfortably"). MTP allowed (ADR-018).
+  Changes to the pinned demo are allowed as patch files in `tt/patches/`, applied on a branch of `strata-deps/tt-metal` (never `~/tt-metal`).
+  **DeepSeek V4.1-Flash on T2 comes later and stays in scope:** no choice may block it (host tier, pins, fabric, DRAM and host RAM budget).
 - Batch 1. Every model op runs on Blackhole. The host runs the server and tokenizer, gathers embedding and n-gram rows,
   and may be a memory tier (pinned RAM read by device kernels over PCIe). No CPU expert compute.
 - Out of scope: batch > 1, vision, YaRN beyond 262,144, X280/L2CPU, models other than these two.
@@ -108,8 +109,8 @@ Device-free tests: `.venv-tt/bin/python -m pytest -c tt/pytest.ini --confcutdir=
 
 ## Gates (initial; tighten later via ADR)
 Since 2026-11-11 the quality gates (G4, G6) are numbers to report, not targets (owner: the goal is a correct engine; `docs/tt/gates.md`).
-Short context: top-1 >= 0.92 and mean KL <= 0.06 vs the reference of the weights in use (Ref A or A'); GSM8K first 50 >= Ref A - 2; greedy output identical with
-speculative decoding on and off; repeated runs of a mode are bit-identical. Long context: passkey/needle at 4K, 32K,
+Short context: top-1 >= 0.92 and mean KL <= 0.06 vs the reference of the weights in use (Ref A or A'); GSM8K first 50 >= Ref A - 2; greedy agreement with
+speculative decoding on and off reported (ADR-018); repeated runs of a mode are bit-identical. Long context: passkey/needle at 4K, 32K,
 128K, 256K (>= 95% initially); agreement vs Ref A on one 32K and one 128K record, scored after token 2,048; continuing a
 saved 128K session equals a fresh prefill for 64 greedy tokens. Ref A = float32 forward of the original checkpoint on
 the host CPU, streamed layer by layer, teacher-forced; Ref A' = the same for the dequantized Strata pack (ADR-013). Run them when

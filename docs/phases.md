@@ -6,7 +6,7 @@ Strata's unmodified server runs in front of our engine on the 4 chips of the Qui
 divergence point and every G6 segment equals the Galaxy's. Two host problems were found and fixed: the driver's pin of the checkpoint's file
 mapping livelocked in the kernel (`docs/incidents/2026-12-02.md`; pinned uploads are now off), and the engine inherited its parent's core-0
 affinity. Reference speed: prompt 700-800 tok/s, output 38.1 (1K) / 36.3 (4K, 32K) tok/s. See "T2 bring-up" and `docs/TT_BLACKHOLE.md`.
-**Next (owner, 2026-12-02): Qwen3.8-Flash-Next on T2 and its speed.** The bar is to beat Strata on one RTX card comfortably. Strata's
+**Next (owner, 2026-12-02): milestone P1 (plan approved, section "P1" below).** The bar is to beat Strata on one RTX card comfortably; the owner then chose the RTX 5090. Strata's
 own table (RTX 5070, Q2_0, MTP on, `docs/DETAILS.md`) is prompt 536 / 1,299 / 2,171 and output 87.3 / 93.0 / 81.8 tok/s at 1K / 4K / 32K;
 community RTX 5090 runs give about 3,800-6,400 prompt and 170-180 output tok/s (`bench/results/2026-10-04-community-rtx-5090-9700x`,
 IQ3_XXS, MTP on). Which card is the bar is the owner's call. DeepSeek V4.1-Flash on T2 comes later and must not be blocked by choices
@@ -202,3 +202,30 @@ Results (2026-12-02; `docs/progress.md` has each step with its evidence):
   1.2 s, idle unload; G7 49/50; G6 87.37% / 0.1420; reference speed in `docs/tt/evidence/t2-d4-speed-2026-12-02.json`.
 - **E done** (`docs/tt/host-t2.md`): read-only and non-contiguous pins work, pins up to 1 GiB in under 0.5 ms; 7.2 GB/s host read per chip
   (Gen4 x4, all four chips, one at a time); driver pins are not limited by memlock. Not measured: four chips reading at once.
+
+## P1: Qwen3.8-Flash-Next on T2 from Strata's packs, faster than one RTX 5090 (plan approved 2026-12-02)
+Owner decisions (2026-12-02): focus on Qwen on T2 and its speed; DeepSeek V4.1-Flash later and never blocked; weights = Strata's packs, Q2_0
+first, then IQ3_S (ADR-013); the bar is Strata on one RTX 5090 with the same pack (nearest pack where none exists), target 1.5x; MTP allowed
+with its greedy agreement reported (ADR-018); demo changes allowed as patches (`tt/patches/`, a branch of `strata-deps/tt-metal`); pinned
+memory: measure and apply whatever is fastest and safe.
+Facts behind the plan: the demo's MoE kernel takes bfloat4_b experts only (`moe.py:1013-1014`), so the pack sets quality, not device speed;
+no per-token time split has been measured yet; pins can save at most about 4 s of the 81.5 s start and nothing per token.
+Acceptance:
+1. Both packs serve through the unmodified server. G5 (start-up replay, records from Ref A'), G8 and G9 pass; G6, G7 and the MTP agreement
+   are reported against Ref A' (the same pack's float32 CPU forward).
+2. Greedy, 256 tokens, prompt and output tok/s at 1K, 4K and 32K above the RTX 5090 values of `docs/tt/speed-bar.md` at every length.
+3. Every speed number has its per-token time split and evidence (`docs/tt/evidence/p1-*.json`).
+4. Nothing blocks DeepSeek (host tier, explicit pins, DRAM and RAM budget).
+Stages:
+- **0, bar and instruments:** `docs/tt/speed-bar.md` (the 5090 results by pack); `tt/tools/decode_profile.py` (per-token split: HEAD,
+  TAIL, host gap, ops by layer type, collectives); a roofline from bytes per token and measured DRAM bandwidth.
+- **1, engine-only levers:** prefill slab 2048 and the demo's event cadence; PLE page-cache prewarm; greedy without the sampler epilogue;
+  MTP `--mtp 4` (ADR-018); pinned uploads measured (warm start 0 vs 4 GiB, a pin of a shared `.tensorbin`) and turned on only where faster
+  and safe.
+- **2, M1.5a Q2_0:** download and verify; `tt/quant/pack_source.py` (the demo's checkpoint answered from the dequantized pack; MTP from
+  BF16; IQ4_NL n-gram rows dequantized on the host; cache roots per pack); Ref A' (quality set, GSM8K-50, replay records); device gates and
+  speed.
+- **3, profile-led demo patches:** ring fabric, fewer or fused collectives, matmul readers, host gap, prefill MoE limits; each patch
+  checked by layer PCC, replay and G8, measured before and after.
+- **4, M1.5b IQ3_S:** IQ dequant routines wired and tested, requantization error, Ref A', gates, speed against the 5090 IQ3_S results.
+- **5, start time (low priority):** the BF4 inventory hash (28 s) and the replay (29 s; changing it is the owner's call).
