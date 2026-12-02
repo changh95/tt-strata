@@ -1,0 +1,1291 @@
+From e6e3a763bbe58ab502c21dac74f80ccea4e33b6f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 03:11:14 +0900
+Subject: [PATCH 12/15] qwen38 prefill: score only the QSA blocks a chunk can
+ reach, per bucket (QWEN38_QSA_BLOCK_BUCKETS=1), opt-in
+
+The QSA indexer scores every allocated compressed block: a prompt of any length on a 262,144-token
+build pays for 65,536 blocks per QSA layer and per score tile (the scores, their gather and merge, the
+mask and the top-k), where a 32,768-token build pays for 8,192. The indexer's runtime kv_len does
+not shrink the work (its work split is keyed on the key tensor's T), so the width is fixed per trace.
+
+QWEN38_QSA_BLOCK_BUCKETS=1 (read when the generic and chunk states are allocated):
+- qsa.qsa_block_buckets: 8192 * 2**k blocks up to the allocated count; qsa_rows_needed_blocks
+  (P0 + rows) // 4 + 1; qsa_block_bucket_for picks the smallest bucket.
+- Qwen38TTNNQSA.set_scored_blocks / scored_blocks: on the scoring paths (decode fused and composite
+  scores, the chunk scores, the slab's selection and merge, the chunk and position input checks, the
+  chunk / verify constants checks) the width is the scored count; the indexer reads a zero-copy view
+  (ttnn.experimental.view) of the compressed cache's first B + 32 rows with its window at B. Cache
+  shapes and writes keep the allocated count; the lanes and the eager state path refuse a bucket.
+- Model: QSA position constants and every chunk state's chunk constants per smaller bucket;
+  qsa_block_bucket(B, chunk_states, extra_qsa, mtp_extensions) sets every QSA layer (and the MTP
+  layer's), the position constants and the chunk constants (and the MTP 128-row twin's) for the
+  warm passes and captures, restoring them on exit. The lane states refuse the switch.
+- Chat session: every chunk and slab form (padded forms too) warmed and captured once more per
+  smaller bucket (prefill_bucket_traces); the driver's bucket_traces replays the smallest bucket
+  each chunk's rows reach (timing.qsa_buckets). The decode and MTP verify bodies still score
+  every block.
+
+Expected bitwise (the same per-block scores, merge and mask on the prefix; the blocks past it are
+masked in the full form); to be confirmed on the device before use. No-device tests on fakes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../qwen38_flash_next/docs/PREFILL.md         |  15 +
+ .../tests/test_qsa_block_buckets_no_device.py | 281 ++++++++++++++++++
+ .../test_qwen38_prefill_driver_no_device.py   |  12 +-
+ .../tools/qwen38_chat_session.py              | 138 ++++++++-
+ .../tools/qwen38_prefill_driver.py            |  67 ++++-
+ .../blackhole/qwen38_flash_next/ttnn/model.py |  91 ++++++
+ .../blackhole/qwen38_flash_next/ttnn/qsa.py   | 162 ++++++++--
+ 7 files changed, 722 insertions(+), 44 deletions(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+index 582a2c47c3b..d94fadaba1a 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+@@ -94,6 +94,21 @@ to take over from them; the returned position P is where it runs the last prompt
+ to run on such a state (`Qwen38TracedChain.require_demo_handoff`) until a reset, and the next `complete` resets. Prompts
+ too short for the chunked prefill return None after the reset. `complete` keeps the hand-off whatever the switch says.
+ 
++## Scored-block buckets (long allocated contexts)
++
++The QSA indexer scores every allocated compressed block: a prompt of any length on a 262,144-token build pays for
++65,536 blocks per QSA layer (the scores, their all-gather and merge, the mask and the top-k), where a 32,768-token build
++pays for 8,192. `QWEN38_QSA_BLOCK_BUCKETS=1` (read when the generic and chunk states are allocated; off by default)
++captures every chunk and slab form once more per scored-block bucket below the allocated count (8,192 blocks times a
++power of two: 8,192 / 16,384 / 32,768 below 65,536 at 262K), and the driver replays the smallest bucket a chunk's rows
++reach from where it starts (`qsa.qsa_rows_needed_blocks`: `(P0 + rows) // 4 + 1`). A bucket's body scores a zero-copy
++view of the compressed cache's first `B + 32` rows with its indexer window at `B` (`Qwen38TTNNQSA.set_scored_blocks`,
++`_indexer_keys`) and takes the bucket's position and chunk constants (`Qwen38TTNNTextModel.qsa_block_bucket`); the
++cache writes are unchanged. Each block's score, the merge and the mask are the same on the prefix, and the blocks past
++it are masked in the full form: the selection is expected to be bitwise the full form's (a device test compares the
++sparse indices). The decode and MTP verify bodies still score every block; the lanes refuse the switch. Each bucket adds
++a warm pass and a trace per form at start; `Qwen38PrefillTiming.qsa_buckets` lists the bucket of every replay.
++
+ ## Numerics
+ 
+ The slab is tolerance class against the chunk bodies: its matmuls accumulate K in another block order than the
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_no_device.py
+new file mode 100644
+index 00000000000..d2b84a455fd
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_no_device.py
+@@ -0,0 +1,281 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The QSA scored-block buckets (``QWEN38_QSA_BLOCK_BUCKETS=1``) without a device: the bucket list, the switch, the
++driver's bucket per chunk and slab, the QSA layer's scored width (the indexer's keys, window and score slice) and the
++model's bucket context."""
++
++from __future__ import annotations
++
++from dataclasses import dataclass
++from types import SimpleNamespace
++from typing import Any
++
++import pytest
++
++from models.demos.blackhole.qwen38_flash_next.tools import qwen38_prefill_driver as driver_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import model as model_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
++from models.demos.blackhole.qwen38_flash_next.ttnn.layer import Qwen38TTNNLayerType
++
++BUCKETS_262K = (8192, 16384, 32768, 65536)
++
++
++def test_the_buckets_and_the_switch(expect_error) -> None:
++    assert qsa_module.qsa_block_buckets(65536) == BUCKETS_262K
++    assert qsa_module.qsa_block_buckets(32768) == (8192, 16384, 32768)
++    assert qsa_module.qsa_block_buckets(8192) == (8192,)
++    assert qsa_module.qsa_block_buckets(2048) == (2048,)  # an 8K build: its own count only
++    for bad in (24576, 0, -8192, True):
++        with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++            qsa_module.qsa_block_buckets(bad)
++    assert not qsa_module.qsa_block_buckets_enabled({})
++    assert not qsa_module.qsa_block_buckets_enabled({"QWEN38_QSA_BLOCK_BUCKETS": "0"})
++    assert qsa_module.qsa_block_buckets_enabled({"QWEN38_QSA_BLOCK_BUCKETS": "1"})
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        qsa_module.qsa_block_buckets_enabled({"QWEN38_QSA_BLOCK_BUCKETS": "on"})
++    # the blocks a chunk's rows reach: the last row's complete blocks and the open one
++    assert qsa_module.qsa_rows_needed_blocks(0, 2048) == 513
++    assert qsa_module.qsa_rows_needed_blocks(30720, 2048) == 8193
++    assert qsa_module.qsa_block_bucket_for(513, BUCKETS_262K) == 8192
++    assert qsa_module.qsa_block_bucket_for(8192, BUCKETS_262K) == 8192
++    assert qsa_module.qsa_block_bucket_for(8193, BUCKETS_262K) == 16384
++    assert qsa_module.qsa_block_bucket_for(70000, BUCKETS_262K) == 65536  # past every bucket: the largest
++
++
++# --------------------------------------------------------------------------- the driver's bucket per replay
++
++STATES = {rows: SimpleNamespace(rows=rows) for rows in (32, 128, 2048)}
++
++
++def _bucket_traces(forms=((32, False), (128, False), (2048, False))):
++    """{(rows, padded): {blocks: trace}}: trace ids that name their form and bucket."""
++
++    return {(rows, padded): {blocks: (rows, padded, blocks) for blocks in BUCKETS_262K} for rows, padded in forms}
++
++
++def _prefill(prefill_fakes, bucket_traces):
++    return driver_module.Qwen38ChunkPrefill(
++        prefill_fakes.model,
++        "mesh",
++        "state",
++        STATES[32],
++        1,
++        forced_step=prefill_fakes.forced_step,
++        long_chunk_state=STATES[128],
++        long_chunk_trace_id=2,
++        slab_state=STATES[2048],
++        slab_trace_id=30,
++        bucket_traces=bucket_traces,
++    )
++
++
++@pytest.mark.parametrize("count,start", [(999, 0), (40_000, 0), (2048 + 200, 32_768 - 2048 * 2), (5000, 62_000 - 32)])
++def test_every_replay_takes_the_smallest_bucket_its_rows_reach(prefill_fakes, count, start) -> None:
++    prefill_fakes.model.allocated_context = 262_144
++    start -= start % 32  # chunks start 32-aligned (no alignment steps here)
++    result = _prefill(prefill_fakes, _bucket_traces()).run(list(range(count)), start_position=start, ple_context=None)
++    replays = [entry[1] for entry in prefill_fakes.log if entry[0] == "replay"]
++    uploads = [entry[1] for entry in prefill_fakes.log if entry[0] == "upload"]
++    assert len(replays) == len(uploads) == len(result.timing.qsa_buckets)
++    position = start
++    for (rows, padded, blocks), form_rows, used in zip(replays, uploads, result.timing.qsa_buckets):
++        assert rows == form_rows and not padded and used == blocks
++        needed = (position + rows) // 4 + 1
++        assert blocks == min(bucket for bucket in BUCKETS_262K if bucket >= needed or bucket == BUCKETS_262K[-1])
++        assert blocks >= needed or blocks == BUCKETS_262K[-1]
++        position += rows  # every chunk but the padded tail is full; the tail is last
++    assert result.position == start + count
++
++
++def test_without_bucket_traces_nothing_changes(prefill_fakes) -> None:
++    result = _prefill(prefill_fakes, None).run(list(range(4000)), start_position=0, ple_context=None)
++    replays = [entry[1] for entry in prefill_fakes.log if entry[0] == "replay"]
++    assert set(replays) <= {1, 2, 30} and result.timing.qsa_buckets == ()
++
++
++def test_the_driver_refuses_bucket_traces_that_do_not_cover_the_chain(expect_error, prefill_fakes) -> None:
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        _prefill(prefill_fakes, _bucket_traces(forms=((32, False), (2048, False))))  # no 128-row form
++    uneven = _bucket_traces()
++    del uneven[(128, False)][8192]
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        _prefill(prefill_fakes, uneven)
++    broken = _bucket_traces()
++    broken[(32, False)][8192] = None
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        _prefill(prefill_fakes, broken)
++
++
++# --------------------------------------------------------------------------- the QSA layer's scored width
++
++
++@dataclass
++class _Tensor:
++    shape: tuple[int, ...]
++    dtype: str = "bf16"
++    layout: str = "rm"
++    name: str = ""
++
++
++def _qsa(monkeypatch, calls):
++    qsa = object.__new__(qsa_module.Qwen38TTNNQSA)
++    qsa.allocated_compressed_blocks = 65536
++    qsa.indexer_chunk_start = 65536
++    qsa.index_gate = "gate"
++    qsa.indexer_compute_config = "compute"
++    qsa.collective_topology = "linear"
++    qsa._rows_fused = None
++    qsa.mesh_contract = SimpleNamespace(
++        mark_local_partial=lambda tensor, **kwargs: calls.append(("partial", tensor.shape, kwargs["expected_shape"])),
++        validate_tensor=lambda *args, **kwargs: None,
++    )
++
++    def indexer(query, keys, gate, *, chunk_start_idx, **kwargs):
++        calls.append(("indexer", keys.name, keys.shape, chunk_start_idx))
++        return _Tensor((1, 1, 32, keys.shape[2]))
++
++    def slice_(tensor, begins, ends, memory_config=None):
++        calls.append(("slice", ends))
++        return _Tensor(tuple(e - b for b, e in zip(begins, ends)))
++
++    def view(tensor, shape):
++        calls.append(("view", tensor.name, shape))
++        return _Tensor(tuple(shape), name=f"view of {tensor.name}")
++
++    fake_ttnn = SimpleNamespace(
++        TILE_SIZE=32,
++        DRAM_MEMORY_CONFIG="dram",
++        bfloat16="bf16",
++        ROW_MAJOR_LAYOUT="rm",
++        deallocate=lambda tensor: None,
++        slice=slice_,
++        concat=lambda tensors, dim, memory_config=None: _Tensor((1, 1, 32 * len(tensors), tensors[0].shape[3])),
++        all_reduce=lambda tensor, **kwargs: _Tensor(tensor.shape),
++        add=lambda tensor, mask, **kwargs: (calls.append(("mask", mask.shape)), _Tensor(tensor.shape))[1],
++        experimental=SimpleNamespace(indexer_score_dsa=indexer, view=view),
++    )
++    monkeypatch.setattr(qsa_module, "ttnn", fake_ttnn)
++    return qsa
++
++
++def test_the_layer_scores_its_bucket_on_a_view_of_the_cache(expect_error, monkeypatch) -> None:
++    calls: list[tuple] = []
++    qsa = _qsa(monkeypatch, calls)
++    state = SimpleNamespace(compressed_index_cache=_Tensor((1, 1, 65536 + 32, 128), layout="tile", name="cache"))
++    query = _Tensor((1, 1, 128, 128))
++    # the allocated width: the cache itself, the window at the allocated count, the full score row
++    assert qsa.scored_blocks == 65536 and qsa._indexer_keys(state) is state.compressed_index_cache
++    chunk = SimpleNamespace(rows=128, indexer_neg_mask=_Tensor((1, 1, 128, 65536)))
++    masked = qsa._score_blocks_chunk(query, state, chunk)
++    assert masked.shape == (1, 1, 128, 65536)
++    indexer_calls = [call for call in calls if call[0] == "indexer"]
++    assert indexer_calls == [("indexer", "cache", (1, 1, 65568, 128), 65536)] * 4 and not any(
++        call[0] == "view" for call in calls
++    )
++    # a bucket: a view of its first B + 32 rows, the window at B, the score row and the mask B wide
++    calls.clear()
++    qsa.set_scored_blocks(8192)
++    assert qsa.scored_blocks == 8192 and qsa.indexer_chunk_start == 8192
++    chunk = SimpleNamespace(rows=128, indexer_neg_mask=_Tensor((1, 1, 128, 8192)))
++    masked = qsa._score_blocks_chunk(query, state, chunk)
++    assert masked.shape == (1, 1, 128, 8192)
++    assert [call for call in calls if call[0] == "view"] == [("view", "cache", (1, 1, 8192 + 32, 128))]
++    assert [call for call in calls if call[0] == "indexer"] == [
++        ("indexer", "view of cache", (1, 1, 8224, 128), 8192)
++    ] * 4
++    assert ("slice", (1, 1, 32, 8192)) in calls and ("partial", (1, 1, 128, 8192), (1, 1, 128, 8192)) in calls
++    # the lanes and the eager path score every block only; back to the allocated count
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        qsa._require_full_scoring("the QSA lanes")
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        qsa.set_scored_blocks(12000)
++    qsa.set_scored_blocks(None)
++    assert qsa.scored_blocks == 65536 and qsa.indexer_chunk_start == 65536
++    qsa._require_full_scoring("the QSA lanes")
++
++
++# --------------------------------------------------------------------------- the model's bucket context
++
++
++@dataclass(frozen=True)
++class _ChunkState:
++    rows: int
++    qsa_chunk_constants: Any
++    qsa_bucket_constants: Any
++
++
++@dataclass(frozen=True)
++class _Extension:
++    qsa_chunk_constants: Any = None
++
++
++def _model(monkeypatch, qsa_layers: int = 2):
++    model = object.__new__(model_module.Qwen38TTNNTextModel)
++    qsas = []
++    for _ in range(qsa_layers):
++        qsa = object.__new__(qsa_module.Qwen38TTNNQSA)
++        qsa.allocated_compressed_blocks = 65536
++        qsa.indexer_chunk_start = 65536
++        qsas.append(qsa)
++    model.layers = [SimpleNamespace(layer_type=Qwen38TTNNLayerType.GDN, attention=None)] + [
++        SimpleNamespace(layer_type=Qwen38TTNNLayerType.QSA, attention=qsa) for qsa in qsas
++    ]
++    model.qsa_position_constants = "position constants 65536"
++    model.qsa_bucket_position_constants = {blocks: f"position constants {blocks}" for blocks in BUCKETS_262K[:-1]}
++    return model, qsas
++
++
++def test_the_bucket_context_sets_and_restores_every_width(expect_error, monkeypatch) -> None:
++    model, qsas = _model(monkeypatch)
++    mtp_qsa = object.__new__(qsa_module.Qwen38TTNNQSA)
++    mtp_qsa.allocated_compressed_blocks = 65536
++    mtp_qsa.indexer_chunk_start = 65536
++
++    def state(rows):
++        return _ChunkState(
++            rows, f"chunk {rows} 65536", {blocks: f"chunk {rows} {blocks}" for blocks in BUCKETS_262K[:-1]}
++        )
++
++    short, long = state(32), state(128)
++    twin = _Extension(long.qsa_chunk_constants)  # the 128-row MTP twin holds the long state's constants
++    plain = _Extension(None)
++    assert model.qsa_block_buckets() == BUCKETS_262K
++    with model.qsa_block_bucket(16384, chunk_states=[short, long], extra_qsa=[mtp_qsa], mtp_extensions=[twin, plain]):
++        assert [qsa.scored_blocks for qsa in (*qsas, mtp_qsa)] == [16384] * 3
++        assert [qsa.indexer_chunk_start for qsa in (*qsas, mtp_qsa)] == [16384] * 3
++        assert model.qsa_position_constants == "position constants 16384"
++        assert short.qsa_chunk_constants == "chunk 32 16384" and long.qsa_chunk_constants == "chunk 128 16384"
++        assert twin.qsa_chunk_constants == "chunk 128 16384" and plain.qsa_chunk_constants is None
++    assert [qsa.scored_blocks for qsa in (*qsas, mtp_qsa)] == [65536] * 3
++    assert model.qsa_position_constants == "position constants 65536"
++    assert short.qsa_chunk_constants == "chunk 32 65536" and twin.qsa_chunk_constants == "chunk 128 65536"
++    # restored after a failure inside too
++    with expect_error(KeyError):  # allow-pytest.raises: pure contract test
++        with model.qsa_block_bucket(8192, chunk_states=[short]):
++            raise KeyError("inside")
++    assert qsas[0].scored_blocks == 65536 and short.qsa_chunk_constants == "chunk 32 65536"
++    # the allocated count swaps nothing; an unknown bucket or missing constants refuse before any change
++    with model.qsa_block_bucket(65536, chunk_states=[short]):
++        assert model.qsa_position_constants == "position constants 65536"
++        assert short.qsa_chunk_constants == "chunk 32 65536"
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        with model.qsa_block_bucket(4096):
++            pass
++    bare = _ChunkState(32, "chunk 32 65536", {})
++    with expect_error(RuntimeError):  # allow-pytest.raises: pure contract test
++        with model.qsa_block_bucket(8192, chunk_states=[bare]):
++            pass
++    assert qsas[0].scored_blocks == 65536 and bare.qsa_chunk_constants == "chunk 32 65536"
++    model.qsa_bucket_position_constants = {}
++    with expect_error(RuntimeError):  # allow-pytest.raises: pure contract test
++        with model.qsa_block_bucket(8192):
++            pass
++
++
++def test_the_lanes_refuse_the_switch(expect_error, monkeypatch) -> None:
++    model, _ = _model(monkeypatch)
++    model._require_healthy = lambda: None
++    monkeypatch.setenv("QWEN38_QSA_BLOCK_BUCKETS", "1")
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        model.allocate_lane_state(8)
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
+index d56e295f885..4ebbf5cf108 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
+@@ -218,8 +218,10 @@ def test_driver_source_pins() -> None:
+         "prepared, prepare_ns, feature_cursor = pending",
+         "ple_context = prepared.contexts[real_rows]",
+         "self.model.upload_chunk_inputs(chunk_state, prepared)",
+-        "self._run_chunk(blocking=True, kind=kind, chunk_state=chunk_state, padded=is_padded)",
+-        "self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state, padded=is_padded)",
++        "self._run_chunk(\n                        blocking=True,\n                        kind=kind,\n                        chunk_state=chunk_state,\n"
++        "                        padded=is_padded,\n                        start_position=position + start,\n",
++        "self._run_chunk(\n                        blocking=False,\n                        kind=kind,\n                        chunk_state=chunk_state,\n"
++        "                        padded=is_padded,\n                        start_position=position + start,\n",
+         "pending = self._prepare(\n                    plan, starts, index + 1, ple_context, position, positions, features, feature_cursor\n                )",
+         "ttnn.event_synchronize(ttnn.record_event(self.mesh, cq_id=0))",
+         "between_chunks(row_offset, len(remaining))",
+@@ -244,9 +246,9 @@ def test_driver_source_pins() -> None:
+     )
+     assert "slab_wait_ms.append((time.perf_counter_ns() - wait_started_ns)" in run
+     # A slab waits for the previous slab's event once its own replay is queued (the host runs one slab ahead).
+-    assert run.index(
+-        "self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state, padded=is_padded)"
+-    ) < run.index("ttnn.event_synchronize(slab_event)")
++    assert run.index("self._run_chunk(\n                        blocking=False,") < run.index(
++        "ttnn.event_synchronize(slab_event)"
++    )
+     assert run.index("ttnn.event_synchronize(slab_event)") < run.index(
+         "slab_event = ttnn.record_event(self.mesh, cq_id=0)"
+     )
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+index bdb877266f4..a447835ba48 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+@@ -54,6 +54,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import
+ from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_module
+ from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
+ from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
++from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
+ from models.demos.blackhole.qwen38_flash_next.ttnn.bf4 import (
+     BF4_TILE_BYTES,
+     BLACKHOLE_RING_SIZES,
+@@ -2123,6 +2124,9 @@ class Qwen38TracedChain:
+     # The position of the last prefill that skipped the demo's hand-off (prefill_external, R6): the demo's decode
+     # refuses until a reset clears it.
+     external_handoff: int | None = None
++    # QWEN38_QSA_BLOCK_BUCKETS=1: every chunk and slab form's trace per scored-block bucket,
++    # {(form rows, padded): {blocks: trace}}; the allocated count's entry is the form's own trace. Empty without it.
++    prefill_bucket_traces: dict[tuple[int, bool], dict[int, Any]] = field(default_factory=dict)
+     closed: bool = field(default=False, repr=False)
+ 
+     @property
+@@ -2290,6 +2294,7 @@ class Qwen38TracedChain:
+             ),
+             **({} if event_rows is None else {"event_rows": event_rows}),
+             handoff=handoff,
++            bucket_traces=getattr(self, "prefill_bucket_traces", None) or None,
+         ).run(
+             token_ids,
+             start_position=start_position,
+@@ -2585,6 +2590,11 @@ class Qwen38TracedChain:
+             for rows in slab_forms[1:]:
+                 extra_slab_states.append(model.allocate_chunk_state(state, rows=rows, base=chunk_state))
+                 model.reset_chunk_state_inplace(state, extra_slab_states[-1])
++        # QWEN38_QSA_BLOCK_BUCKETS=1: the scored-block buckets below the allocated count, each one more warm pass and one
++        # more trace of every chunk and slab form (the allocated count's are the forms' own).
++        qsa_lower_buckets: tuple[int, ...] = ()
++        if chunked_prefill and qsa_module.qsa_block_buckets_enabled():
++            qsa_lower_buckets = model.qsa_block_buckets()[:-1]
+         # The MTP states are allocated before any capture: every trace bakes their addresses in. With ``mtp_sampled``
+         # the sampling extension is built first: the split verify's candidates epilogue uses its constants.
+         chain_mtp = None
+@@ -2868,12 +2878,12 @@ class Qwen38TracedChain:
+         if slab_state is not None and slab_state.slab_pad is not None:
+             # QWEN38_SLAB_PAD=1: the padded body of every form too (its own programs: the masks and history picks).
+             slab_warm_passes += [(form, True) for form in (slab_state, *extra_slab_states)]
+-        for warm_state, warm_padded in slab_warm_passes:
++
++        def warm_slab(warm_state, warm_padded: bool, tag: str = "") -> None:
+             # One eager slab of every form from the reset state: its programs compile here, before the miss guard.
+             warm_rows = int(warm_state.rows)
+-            marker(
+-                "before-chat-slab-warm-pass" if warm_state is slab_state else f"before-chat-slab-{warm_rows}-warm-pass"
+-            )
++            label = "slab" if warm_state is slab_state else f"slab-{warm_rows}"
++            marker(f"before-chat-{tag}{label}-warm-pass")
+             slab_extension = None if chain_mtp is None else chain_mtp.long_chunk_extension
+             model.reset_generic_state_inplace(state)
+             model.reset_chunk_state_inplace(state, chunk_state)
+@@ -2894,13 +2904,12 @@ class Qwen38TracedChain:
+             actual = state.position.read()
+             if actual != warm_rows:
+                 raise Qwen38ChatChainError(f"warm slab position counter {actual} vs expected {warm_rows}")
+-            marker(
+-                "after-chat-slab-warm-pass" if warm_state is slab_state else f"after-chat-slab-{warm_rows}-warm-pass"
+-            )
+-        if long_chunks:
++            marker(f"after-chat-{tag}{label}-warm-pass")
++
++        def warm_long_chunk(tag: str = "") -> None:
+             # One eager 128-row chunk from the reset state (with MTP the 128-row twin's too): its programs compile
+             # here, before the miss guard.
+-            marker("before-chat-long-chunk-warm-pass")
++            marker(f"before-chat-{tag}long-chunk-warm-pass")
+             long_chunk_extension = None if chain_mtp is None else chain_mtp.long_chunk_extension
+             model.reset_generic_state_inplace(state)
+             model.reset_chunk_state_inplace(state, chunk_state)
+@@ -2917,11 +2926,11 @@ class Qwen38TracedChain:
+             actual = state.position.read()
+             if actual != LONG_CHUNK_ROWS:
+                 raise Qwen38ChatChainError(f"warm long chunk position counter {actual} vs expected {LONG_CHUNK_ROWS}")
+-            marker("after-chat-long-chunk-warm-pass")
+-        if chunked_prefill:
+-            # One eager chunk from the reset state (the chunk body's programs compile here) and both hand-off
+-            # forms (a closed block fills the staging tile; an open block copies it and selects a non-empty ring).
+-            marker("before-chat-chunk-warm-pass")
++            marker(f"after-chat-{tag}long-chunk-warm-pass")
++
++        def warm_chunk_body():
++            # One eager 32-row chunk from the reset state: the chunk body's programs compile here. Returns its MTP
++            # extension.
+             chunk_extension = None if chain_mtp is None else chain_mtp.chunk_extension
+             model.reset_generic_state_inplace(state)
+             model.reset_chunk_state_inplace(state, chunk_state)
+@@ -2938,6 +2947,51 @@ class Qwen38TracedChain:
+             actual = state.position.read()
+             if actual != CHUNK_ROWS:
+                 raise Qwen38ChatChainError(f"warm chunk position counter {actual} vs expected {CHUNK_ROWS}")
++            return chunk_extension
++
++        # QWEN38_QSA_BLOCK_BUCKETS=1: the QSA layers (the MTP layer's too), the position constants and every chunk
++        # state's constants at one scored-block bucket while its bodies warm and capture.
++        bucket_chunk_states = [
++            form for form in (chunk_state, long_chunk_state, slab_state, *extra_slab_states) if form is not None
++        ]
++        bucket_extra_qsa = [] if chain_mtp is None else [chain_mtp.alignment.layer.attention]
++        bucket_mtp_extensions = (
++            []
++            if chain_mtp is None
++            else [
++                extension
++                for extension in (chain_mtp.chunk_extension, chain_mtp.long_chunk_extension)
++                if extension is not None
++            ]
++        )
++
++        def qsa_bucket(blocks: int):
++            return model.qsa_block_bucket(
++                blocks,
++                chunk_states=bucket_chunk_states,
++                extra_qsa=bucket_extra_qsa,
++                mtp_extensions=bucket_mtp_extensions,
++            )
++
++        for blocks in qsa_lower_buckets:
++            # The smaller buckets first: each pass starts from the reset state, so the passes below run as before.
++            with qsa_bucket(blocks):
++                for warm_state, warm_padded in slab_warm_passes:
++                    warm_slab(warm_state, warm_padded, tag=f"qsa-{blocks}-")
++                if long_chunks:
++                    warm_long_chunk(tag=f"qsa-{blocks}-")
++                marker(f"before-chat-qsa-{blocks}-chunk-warm-pass")
++                warm_chunk_body()
++                marker(f"after-chat-qsa-{blocks}-chunk-warm-pass")
++        for warm_state, warm_padded in slab_warm_passes:
++            warm_slab(warm_state, warm_padded)
++        if long_chunks:
++            warm_long_chunk()
++        if chunked_prefill:
++            # One eager chunk from the reset state (the chunk body's programs compile here) and both hand-off
++            # forms (a closed block fills the staging tile; an open block copies it and selects a non-empty ring).
++            marker("before-chat-chunk-warm-pass")
++            chunk_extension = warm_chunk_body()
+             model.finish_prefill(state, chunk_state, CHUNK_ROWS)
+             model.finish_prefill(state, chunk_state, CHUNK_ROWS - 1)
+             if chunk_extension is not None:
+@@ -3211,6 +3265,56 @@ class Qwen38TracedChain:
+                     )
+                     synchronize()
+                     marker(f"after-chat-padded-slab-{padded_rows}-capture")
++        if qsa_lower_buckets:
++            # QWEN38_QSA_BLOCK_BUCKETS=1: every chunk and slab form once more per smaller scored-block bucket (the driver
++            # replays the smallest its rows reach); the allocated count's trace is the form's own.
++            full_blocks = model.qsa_block_buckets()[-1]
++            long_extension = None if chain_mtp is None else chain_mtp.long_chunk_extension
++            bucket_forms: list[tuple[int, bool, Any, Any, dict[str, Any], Any]] = [
++                (
++                    CHUNK_ROWS,
++                    False,
++                    chunk_state,
++                    None if chain_mtp is None else chain_mtp.chunk_extension,
++                    {"gdn_step_anchor": chunk_gdn_step_anchor},
++                    chain.chunk_trace_id,
++                )
++            ]
++            if long_chunks:
++                bucket_forms.append(
++                    (LONG_CHUNK_ROWS, False, long_chunk_state, long_extension, {}, chain.long_chunk_trace_id)
++                )
++            if slab_rows is not None:
++                for form_state, form_trace in zip(
++                    (slab_state, *extra_slab_states), (chain.slab_trace_id, *chain.extra_slab_trace_ids)
++                ):
++                    bucket_forms.append((int(form_state.rows), False, form_state, long_extension, {}, form_trace))
++                for padded_rows, padded_trace in chain.padded_slab_trace_ids.items():
++                    padded_state = next(
++                        form for form in (slab_state, *extra_slab_states) if int(form.rows) == padded_rows
++                    )
++                    bucket_forms.append(
++                        (padded_rows, True, padded_state, long_extension, {"padded": True}, padded_trace)
++                    )
++            bucket_traces = {(rows, padded): {full_blocks: trace} for rows, padded, _, _, _, trace in bucket_forms}
++            for blocks in qsa_lower_buckets:
++                with qsa_bucket(blocks):
++                    for rows, padded, form_state, extension, options, _trace in bucket_forms:
++                        label = f"qsa-{blocks}-{'padded-' if padded else ''}{rows}"
++                        marker(f"before-chat-{label}-capture")
++                        bucket_traces[(rows, padded)][blocks] = model.capture_prefill_chunk(
++                            form_state,
++                            state,
++                            guard=lambda phase, label=label: resident_decode.forbid_trace_body_host_io_and_sync(
++                                phase=f"chat {label} {phase}"
++                            ),
++                            cq_id=0,
++                            mtp=extension,
++                            **options,
++                        )
++                        synchronize()
++                        marker(f"after-chat-{label}-capture")
++            chain.prefill_bucket_traces = bucket_traces
+         if handoff_trace:
+             # The prefill's seed (every chunk state and MTP extension) and its hand-off per form, then the ring phases
+             # back at 0 (a hand-off capture leaves them at its form's).
+@@ -3396,6 +3500,11 @@ class Qwen38TracedChain:
+                     *self.padded_slab_trace_ids.values(),
+                     self.prefill_seed_trace_id,
+                     *self.prefill_handoff_trace_ids.values(),
++                    *(
++                        trace
++                        for by_blocks in getattr(self, "prefill_bucket_traces", {}).values()
++                        for blocks, trace in sorted(by_blocks.items())[:-1]  # the largest is the form's own trace
++                    ),
+                 )
+                 if trace_id is not None
+             ]
+@@ -3423,6 +3532,7 @@ class Qwen38TracedChain:
+         self.padded_slab_trace_ids = {}
+         self.prefill_seed_trace_id = None
+         self.prefill_handoff_trace_ids = {}
++        self.prefill_bucket_traces = {}
+         if self.mtp is not None:
+             self.mtp.traces = None
+             self.mtp.split_traces = None
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+index af33cf5ebe2..fefbcfdba60 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+@@ -25,6 +25,11 @@ cheapest by the host cost table ``PREFILL_COSTS_S`` and may end its slabs with o
+ prompt rows (a multiple of 32), the rest of its rows padding; the device position is written to the committed end after
+ its replay, and the rows after it (fewer than 32 when it is cheapest) run as chunks.
+ 
++With ``bucket_traces`` (QWEN38_QSA_BLOCK_BUCKETS=1: every chunk and slab form captured once per scored-block bucket,
++``ttnn/qsa.py`` ``qsa_block_buckets``) each replay takes the smallest bucket its rows can reach from where it starts
++(``qsa_rows_needed_blocks``): the QSA indexer, its merge, mask and top-k then cost what the position needs, not what the
++allocated context needs. The eager chunk body (no trace) scores every block.
++
+ ``handoff="external"`` (the chat session's ``prefill_external``, enabled by ``QWEN38_PREFILL_HANDOFF=external``) ends the
+ prefill at the drain instead of the hand-off: the generic decode state keeps what the chunks committed (the GDN states,
+ the caches) and the 32-row chunk state keeps the carries a hand-off reads (the GDN and PLE history rows, the kept KV and
+@@ -46,6 +51,7 @@ from ttnn.tools.trace_allocation_tracker import TraceAllocationTracker
+ import ttnn
+ from models.demos.blackhole.qwen38_flash_next import mrope, vision_splice
+ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS, LONG_CHUNK_ROWS, is_slab_rows
++from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import qsa_block_bucket_for, qsa_rows_needed_blocks
+ 
+ # Rows past the prompt in the padded tail chunk: any in-vocabulary id; their state is never read after the hand-off.
+ CHUNK_PAD_TOKEN_ID = 0
+@@ -225,6 +231,8 @@ class Qwen38PrefillTiming:
+     handoff_wait_ms: float = 0.0
+     # True: the prefill ended at the drain without the demo's hand-off (``handoff="external"``); handoff_ms is the drain.
+     handoff_external: bool = False
++    # The scored-block bucket of every chunk and slab replayed, in order (``bucket_traces``); empty without them.
++    qsa_buckets: tuple[int, ...] = ()
+ 
+ 
+ @dataclass(frozen=True)
+@@ -274,6 +282,7 @@ class Qwen38ChunkPrefill:
+         padded_slab_traces: dict[int, Any] | None = None,
+         handoff_traces: Qwen38PrefillHandoffTraces | None = None,
+         handoff: str = "demo",
++        bucket_traces: Mapping[tuple[int, bool], Mapping[int, Any]] | None = None,
+     ) -> None:
+         if isinstance(event_interval, bool) or type(event_interval) is not int or event_interval <= 0:
+             raise ValueError(f"event interval must be a positive int, got {event_interval!r}")
+@@ -368,6 +377,30 @@ class Qwen38ChunkPrefill:
+         if handoff not in PREFILL_HANDOFF_MODES:
+             raise ValueError(f"the hand-off must be one of {PREFILL_HANDOFF_MODES}, got {handoff!r}")
+         self.handoff = handoff
++        # QWEN38_QSA_BLOCK_BUCKETS=1: {(form rows, padded): {scored blocks: trace}} for every form the chain replays,
++        # one bucket set for all; the largest bucket's trace is the form's own.
++        self.bucket_traces = None
++        self.qsa_buckets: tuple[int, ...] = ()
++        if bucket_traces:
++            if chunk_trace_id is None:
++                raise ValueError("scored-block bucket traces belong to a traced chain")
++            bucket_sets = {tuple(sorted(by_blocks)) for by_blocks in bucket_traces.values()}
++            if len(bucket_sets) != 1:
++                raise ValueError(f"every form's bucket traces must cover one bucket set, got {sorted(bucket_sets)}")
++            forms = {(CHUNK_ROWS, False)}
++            if long_chunk_state is not None:
++                forms.add((LONG_CHUNK_ROWS, False))
++            forms |= {(int(form_state.rows), False) for form_state, _trace in self.slab_forms}
++            forms |= {(int(rows), True) for rows in (self.padded_slab_traces or {})}
++            if set(bucket_traces) != forms:
++                raise ValueError(f"bucket traces name the forms {sorted(bucket_traces)}, the chain has {sorted(forms)}")
++            for key, by_blocks in bucket_traces.items():
++                for blocks, trace in by_blocks.items():
++                    if trace is None or isinstance(trace, (bool, str, float)):
++                        raise ValueError(f"the {key} form's {blocks}-block trace must be a trace handle, got {trace!r}")
++            self.bucket_traces = {key: dict(by_blocks) for key, by_blocks in bucket_traces.items()}
++            self.qsa_buckets = bucket_sets.pop()
++        self._buckets_used: list[int] = []
+         self.forced_step = forced_step
+         self.pad_token_id = pad_token_id
+         self.event_interval = event_interval
+@@ -381,7 +414,15 @@ class Qwen38ChunkPrefill:
+         self.mtp = mtp
+         self.long_mtp = long_mtp
+ 
+-    def _run_chunk(self, *, blocking: bool, kind: str = "short", chunk_state: Any = None, padded: bool = False) -> None:
++    def _run_chunk(
++        self,
++        *,
++        blocking: bool,
++        kind: str = "short",
++        chunk_state: Any = None,
++        padded: bool = False,
++        start_position: int | None = None,
++    ) -> None:
+         """One chunk at the device position: the captured trace's replay, or the eager chunk body with the
+         re-anchor flag and the MTP extension of the chunk's form passed per chunk (a blocking eager chunk
+         synchronizes so its wall is the chunk's).  ``kind`` is ``slab``, ``long`` (128 rows) or ``short`` (32 rows);
+@@ -399,6 +440,12 @@ class Qwen38ChunkPrefill:
+                 "short": (self.chunk_state, self.chunk_trace_id),
+             }[kind]
+         if trace_id is not None:
++            if self.bucket_traces is not None and start_position is not None:
++                # the smallest scored-block bucket the rows can reach (the form's rows: a padded slab runs them all)
++                rows = int(chunk_state.rows)
++                blocks = qsa_block_bucket_for(qsa_rows_needed_blocks(start_position, rows), self.qsa_buckets)
++                trace_id = self.bucket_traces[(rows, padded)][blocks]
++                self._buckets_used.append(blocks)
+             self._replay_trace(trace_id, blocking=blocking)
+             return
+         short = kind == "short"
+@@ -496,6 +543,7 @@ class Qwen38ChunkPrefill:
+         never take the alignment steps, so such a prefill must start 32-aligned."""
+ 
+         tokens = [int(token) for token in token_ids]
++        self._buckets_used = []
+         if isinstance(start_position, bool) or type(start_position) is not int or start_position < 0:
+             raise ValueError(f"start position must be a non-negative int, got {start_position!r}")
+         if self.mtp is not None and following_token is None:
+@@ -693,10 +741,22 @@ class Qwen38ChunkPrefill:
+                     slab_upload_ms.append((replay_started_ns - upload_started_ns) / 1_000_000)
+                 if time_each_chunk:
+                     timings[kind][0].append((prepare_ns + replay_started_ns - host_started_ns) / 1_000_000)
+-                    self._run_chunk(blocking=True, kind=kind, chunk_state=chunk_state, padded=is_padded)
++                    self._run_chunk(
++                        blocking=True,
++                        kind=kind,
++                        chunk_state=chunk_state,
++                        padded=is_padded,
++                        start_position=position + start,
++                    )
+                     timings[kind][1].append((time.perf_counter_ns() - replay_started_ns) / 1_000_000)
+                 else:
+-                    self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state, padded=is_padded)
++                    self._run_chunk(
++                        blocking=False,
++                        kind=kind,
++                        chunk_state=chunk_state,
++                        padded=is_padded,
++                        start_position=position + start,
++                    )
+                 if is_padded:
+                     # The padded slab's trace advanced the position by its form's rows: the next chunk starts after
+                     # the committed ones (a host write queued behind the replay).
+@@ -790,6 +850,7 @@ class Qwen38ChunkPrefill:
+             slab_sizes=tuple(slab_rows_plan[:slabs_done]),
+             slab_accepts=tuple(slab_accepts[:slabs_done]),
+             handoff_external=self.handoff == "external" and bool(plan),
++            qsa_buckets=tuple(self._buckets_used),
+         )
+         return Qwen38PrefillResult(position, ple_context, timing, stopped)
+ 
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/model.py b/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
+index ae5574f6c12..4d6963d0075 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
+@@ -698,6 +698,10 @@ class Qwen38TTNNTextModelChunkState:
+     # A slab's padded-slab inputs (``slab_pad``, QWEN38_SLAB_PAD=1 at allocation): its padded body (``padded=True``)
+     # commits only the rows written by ``write_slab_accept``. None for the chunk forms and without the switch.
+     slab_pad: Any = None
++    # QWEN38_QSA_BLOCK_BUCKETS=1 at allocation: the QSA chunk constants of every scored-block bucket below the allocated
++    # count ({blocks: constants}); ``qsa_block_bucket`` puts one in ``qsa_chunk_constants`` while that bucket's bodies
++    # are warmed and captured. Empty without the switch.
++    qsa_bucket_constants: Any = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -1069,6 +1073,9 @@ class Qwen38TTNNTextModel:
+         # model lifetime so every captured address stays valid.
+         self.rope_table: Qwen38TTNNRoPETable | None = None
+         self.qsa_position_constants: Any | None = None
++        # QWEN38_QSA_BLOCK_BUCKETS=1: the position constants of every scored-block bucket below the allocated count
++        # ({blocks: constants}), built with the generic constants and kept as long.
++        self.qsa_bucket_position_constants: dict[int, Any] = {}
+         from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_kernels
+ 
+         if fused_kernels.enabled("position_derive"):
+@@ -1791,6 +1798,11 @@ class Qwen38TTNNTextModel:
+             self.qsa_position_constants = qsa_module.Qwen38TTNNQSAPositionConstants.build(
+                 self.mesh_device, self.mesh_contract, qsa.allocated_compressed_blocks
+             )
++            if qsa_module.qsa_block_buckets_enabled():
++                for blocks in self.qsa_block_buckets()[:-1]:
++                    self.qsa_bucket_position_constants[blocks] = qsa_module.Qwen38TTNNQSAPositionConstants.build(
++                        self.mesh_device, self.mesh_contract, blocks
++                    )
+         position = Qwen38TTNNDevicePosition.allocate(self.mesh_device, self.mesh_contract, position=0)
+         allocated: list[Qwen38TTNNDecoderLayerGenericState] = []
+         try:
+@@ -2371,6 +2383,7 @@ class Qwen38TTNNTextModel:
+             # The slab's GDN layers read the padded inputs from their shared rows constants.
+             rows_constants = dataclasses.replace(rows_constants, slab_pad=slab_pad)
+         qsa_chunk_constants = None
++        qsa_bucket_constants: dict[int, Any] = {}
+         local_combine_output = None
+         routed_tokens = None
+         token_row = None
+@@ -2383,6 +2396,13 @@ class Qwen38TTNNTextModel:
+             qsa_chunk_constants = qsa_module.Qwen38TTNNQSAChunkConstants.build(
+                 self.mesh_device, self.mesh_contract, qsa.allocated_compressed_blocks, rows=rows
+             )
++            bucket_blocks = tuple(getattr(self, "qsa_bucket_position_constants", None) or ())
++            if bucket_blocks:
++                # QWEN38_QSA_BLOCK_BUCKETS=1: this form's constants per smaller bucket (its slab hoist admission too)
++                for blocks in bucket_blocks:
++                    qsa_bucket_constants[blocks] = qsa_module.Qwen38TTNNQSAChunkConstants.build(
++                        self.mesh_device, self.mesh_contract, blocks, rows=rows
++                    )
+             if base is not None:
+                 # The shared combine buffer holds one moe_compute call's rows: the whole 128-row chunk, a slab's rows
+                 # in one call, or a 128-row block of a slab whose one call the op refuses.
+@@ -2438,6 +2458,7 @@ class Qwen38TTNNTextModel:
+                 routed_tokens_per_call=routed_tokens,
+                 position=state.position,
+                 slab_pad=slab_pad,
++                qsa_bucket_constants=qsa_bucket_constants,
+             )
+             self._validate_chunk_state(result)
+             return result
+@@ -2464,6 +2485,8 @@ class Qwen38TTNNTextModel:
+                     actions.append((label, lambda tensor=tensor: ttnn.deallocate(tensor)))
+             if qsa_chunk_constants is not None:
+                 actions.append(("QSA chunk constants", qsa_chunk_constants.deallocate))
++            for blocks, constants in qsa_bucket_constants.items():
++                actions.append((f"QSA chunk constants of the {blocks}-block bucket", constants.deallocate))
+             actions.append(("GDN rows constants", rows_constants.deallocate))
+             if slab_pad is not None:
+                 actions.append(("padded slab inputs", slab_pad.deallocate))
+@@ -2492,6 +2515,8 @@ class Qwen38TTNNTextModel:
+         if chunk_state.local_combine_output is not None:
+             actions.append(("chunk MoE combine buffer", lambda: ttnn.deallocate(chunk_state.local_combine_output)))
+         actions.append(("QSA chunk constants", chunk_state.qsa_chunk_constants.deallocate))
++        for blocks, constants in (chunk_state.qsa_bucket_constants or {}).items():
++            actions.append((f"QSA chunk constants of the {blocks}-block bucket", constants.deallocate))
+         actions.append(("GDN rows constants", chunk_state.rows_constants.deallocate))
+         if chunk_state.slab_pad is not None:
+             actions.append(("padded slab inputs", chunk_state.slab_pad.deallocate))
+@@ -2971,6 +2996,68 @@ class Qwen38TTNNTextModel:
+         except BaseException as error:
+             self._mark_poisoned("forward_prefill_chunk_generic", processed_layers, error)
+ 
++    def qsa_block_buckets(self) -> tuple[int, ...]:
++        """The scored-block buckets of this build (``qsa_module.qsa_block_buckets``), smallest first; the last is the
++        allocated count."""
++
++        qsa = next(layer.attention for layer in self.layers if layer.layer_type is Qwen38TTNNLayerType.QSA)
++        return qsa_module.qsa_block_buckets(qsa.allocated_compressed_blocks)
++
++    @contextlib.contextmanager
++    def qsa_block_bucket(self, blocks: int, *, chunk_states=(), extra_qsa=(), mtp_extensions=()):
++        """While inside: every backbone QSA layer and ``extra_qsa`` (the MTP layer's) score ``blocks`` compressed blocks,
++        the model's QSA position constants are the bucket's, and every chunk state in ``chunk_states`` (and the MTP
++        extension holding one of their constants) carries the bucket's chunk constants: the prefill bodies warmed and
++        captured inside take that width (QWEN38_QSA_BLOCK_BUCKETS). The allocated count changes nothing. Everything is
++        restored on exit. Host bookkeeping only: run it around eager passes and captures, never around a replay."""
++
++        buckets = self.qsa_block_buckets()
++        if blocks not in buckets:
++            raise ValueError(f"{blocks} scored blocks is not a bucket of {buckets}")
++        qsas = [layer.attention for layer in self.layers if layer.layer_type is Qwen38TTNNLayerType.QSA]
++        qsas += [qsa for qsa in extra_qsa if all(qsa is not seen for seen in qsas)]
++        full = blocks == buckets[-1]
++        if not full:
++            if blocks not in self.qsa_bucket_position_constants:
++                raise RuntimeError(
++                    f"no QSA position constants for the {blocks}-block bucket: the generic state was allocated without "
++                    f"{qsa_module.QSA_BLOCK_BUCKETS_ENV}=1"
++                )
++            for chunk_state in chunk_states:
++                if blocks not in (chunk_state.qsa_bucket_constants or {}):
++                    raise RuntimeError(
++                        f"the {chunk_state.rows}-row chunk state has no QSA chunk constants for the {blocks}-block bucket"
++                    )
++        saved_scored = [qsa.scored_blocks for qsa in qsas]
++        saved_position = self.qsa_position_constants
++        saved_chunks = [chunk_state.qsa_chunk_constants for chunk_state in chunk_states]
++        swaps = {
++            id(chunk_state.qsa_chunk_constants): (None if full else chunk_state.qsa_bucket_constants[blocks])
++            for chunk_state in chunk_states
++        }
++        saved_extensions = [getattr(extension, "qsa_chunk_constants", None) for extension in mtp_extensions]
++        try:
++            for qsa in qsas:
++                qsa.set_scored_blocks(blocks)
++            if not full:
++                self.qsa_position_constants = self.qsa_bucket_position_constants[blocks]
++                for chunk_state in chunk_states:
++                    # the state is frozen for its holders; the swap is host bookkeeping restored below
++                    object.__setattr__(chunk_state, "qsa_chunk_constants", chunk_state.qsa_bucket_constants[blocks])
++                for extension, constants in zip(mtp_extensions, saved_extensions):
++                    if constants is not None and swaps.get(id(constants)) is not None:
++                        object.__setattr__(extension, "qsa_chunk_constants", swaps[id(constants)])
++            yield
++        finally:
++            for qsa, scored in zip(qsas, saved_scored):
++                qsa.set_scored_blocks(scored)
++            self.qsa_position_constants = saved_position
++            for chunk_state, constants in zip(chunk_states, saved_chunks):
++                object.__setattr__(chunk_state, "qsa_chunk_constants", constants)
++            for extension, constants in zip(mtp_extensions, saved_extensions):
++                if constants is not None:
++                    object.__setattr__(extension, "qsa_chunk_constants", constants)
++
+     def capture_prefill_chunk(
+         self,
+         chunk_state: Qwen38TTNNTextModelChunkState,
+@@ -3079,6 +3166,10 @@ class Qwen38TTNNTextModel:
+ 
+         self._require_healthy()
+         lanes = require_lane_count(lanes, label="text-model lanes")
++        if qsa_module.qsa_block_buckets_enabled():
++            raise ValueError(
++                f"the lanes score every allocated QSA block: {qsa_module.QSA_BLOCK_BUCKETS_ENV}=1 is the chat chain's only"
++            )
+         if self.rope_table is None:
+             self.rope_table = Qwen38TTNNRoPETable.build(
+                 self.mesh_device, self.mesh_contract, self.config, self.allocated_context
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+index e5eb6301908..06e43c8a55e 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+@@ -17,6 +17,8 @@ from __future__ import annotations
+ 
+ import functools
+ import math
++import os
++from collections.abc import Mapping
+ from dataclasses import dataclass, replace
+ from pathlib import Path
+ from typing import Any
+@@ -144,6 +146,75 @@ def validate_qsa_cache_capacity(allocated_context: int) -> int:
+     return allocated_context
+ 
+ 
++# QWEN38_QSA_BLOCK_BUCKETS=1 (off by default): the prefill bodies are captured once per bucket of scored compressed
++# blocks and each replay takes the smallest bucket its rows can reach, so the indexer, its score merge, mask and top-k
++# cost what the prompt's position needs instead of what the allocated context needs. The smallest bucket is 32K tokens of
++# blocks; each larger one doubles it up to the allocated count.
++QSA_BLOCK_BUCKETS_ENV = "QWEN38_QSA_BLOCK_BUCKETS"
++QSA_MIN_BLOCK_BUCKET = 8192
++
++
++def qsa_block_buckets_enabled(environ: Mapping[str, str] = os.environ) -> bool:
++    """``QWEN38_QSA_BLOCK_BUCKETS``: ``1`` captures the prefill bodies per scored-block bucket; unset or ``0``: off."""
++
++    value = environ.get(QSA_BLOCK_BUCKETS_ENV, "").strip()
++    if value not in ("", "0", "1"):
++        raise ValueError(f"{QSA_BLOCK_BUCKETS_ENV} must be 0 or 1, got {value!r}")
++    return value == "1"
++
++
++def qsa_block_buckets(allocated_compressed_blocks: int) -> tuple[int, ...]:
++    """The scored-block buckets of a build, smallest first: ``8192 * 2**k`` up to the allocated count, which must be one
++    of them (a build below 8192 blocks has the one bucket of its own count)."""
++
++    blocks = allocated_compressed_blocks
++    if isinstance(blocks, bool) or type(blocks) is not int or blocks <= 0:
++        raise ValueError(f"the allocated compressed blocks must be a positive int, got {blocks!r}")
++    if blocks <= QSA_MIN_BLOCK_BUCKET:
++        return (blocks,)
++    buckets = [QSA_MIN_BLOCK_BUCKET]
++    while buckets[-1] < blocks:
++        buckets.append(2 * buckets[-1])
++    if buckets[-1] != blocks:
++        raise ValueError(
++            f"{blocks} allocated compressed blocks are not {QSA_MIN_BLOCK_BUCKET} * 2**k: no scored-block buckets"
++        )
++    return tuple(buckets)
++
++
++def qsa_block_bucket_for(needed_blocks: int, buckets: tuple[int, ...]) -> int:
++    """The smallest bucket holding ``needed_blocks`` scored blocks (the largest when none does)."""
++
++    for bucket in buckets:
++        if bucket >= needed_blocks:
++            return bucket
++    return buckets[-1]
++
++
++def qsa_rows_needed_blocks(start_position: int, rows: int) -> int:
++    """The scored blocks a chunk or slab of ``rows`` rows from ``start_position`` must see: its last row's complete
++    blocks ``(P0 + rows) // 4`` and the open one after them."""
++
++    return (start_position + rows) // COMPRESS_RATIO + 1
++
++
++def _scored_blocks_of(qsa) -> int:
++    """A QSA layer's scored blocks (``Qwen38TTNNQSA.scored_blocks``; a layer stand-in without the attribute scores
++    every allocated block)."""
++
++    scored = getattr(qsa, "_scored_blocks", None)
++    return qsa.allocated_compressed_blocks if scored is None else scored
++
++
++def _indexer_keys_of(qsa, state):
++    """``Qwen38TTNNQSA._indexer_keys`` for any layer object."""
++
++    blocks = _scored_blocks_of(qsa)
++    if blocks == qsa.allocated_compressed_blocks:
++        return state.compressed_index_cache
++    return ttnn.experimental.view(state.compressed_index_cache, (1, 1, blocks + ttnn.TILE_SIZE, INDEX_HEAD_DIM))
++
++
+ # Each expansion gather reads half the budget: the pinned runtime's ROW_MAJOR
+ # gather is exact only through its 1920-element single-core factory (the
+ # multi-core one past that width misplaces every slice not 64-byte aligned),
+@@ -3120,6 +3191,7 @@ class Qwen38TTNNQSA:
+         # tile past the last resident block (the compressed cache of the generic
+         # state carries that extra zero tile), so row 0 sees every resident column.
+         self.indexer_chunk_start = self.allocated_compressed_blocks
++        self._scored_blocks: int | None = None  # QWEN38_QSA_BLOCK_BUCKETS: set_scored_blocks while a bucket is captured
+         # paged_update_cache reads one height-sharded user per core.
+         self.compressed_row_memory_config = ttnn.create_sharded_memory_config(
+             (ttnn.TILE_SIZE, INDEX_HEAD_DIM),
+@@ -3455,6 +3527,43 @@ class Qwen38TTNNQSA:
+         _canonicalize_zero_allocation_topology(value, self.mesh_contract)
+         return value
+ 
++    @property
++    def scored_blocks(self) -> int:
++        """The compressed blocks the indexer scores: the allocated count, or the bucket ``set_scored_blocks`` set while
++        that bucket's prefill bodies are warmed and captured (QWEN38_QSA_BLOCK_BUCKETS). Cache shapes and writes always
++        take the allocated count."""
++
++        return _scored_blocks_of(self)
++
++    def set_scored_blocks(self, blocks: int | None) -> None:
++        """Score the first ``blocks`` compressed blocks (one of :func:`qsa_block_buckets`; None or the allocated count:
++        every block). The indexer then reads a zero-copy view of the cache's first ``blocks + 32`` rows with its window at
++        ``blocks`` (:meth:`_indexer_keys`), and the score row, merge, mask and top-k are ``blocks`` wide."""
++
++        full = self.allocated_compressed_blocks
++        if blocks is None or blocks == full:
++            self._scored_blocks = None
++            self.indexer_chunk_start = full
++            return
++        if blocks not in qsa_block_buckets(full):
++            raise ValueError(f"{blocks} scored blocks is not a bucket of {qsa_block_buckets(full)}")
++        self._scored_blocks = blocks
++        self.indexer_chunk_start = blocks
++
++    def _indexer_keys(self, state):
++        """The compressed keys the indexer scores: the generic cache itself at the full width, else a view of its first
++        ``scored_blocks + 32`` rows (the same buffer: an interleaved tile tensor's first pages; its last 32 rows, real
++        blocks past the bucket, are the query window whose columns are sliced away). Never deallocated: it is a view."""
++
++        return _indexer_keys_of(self, state)
++
++    def _require_full_scoring(self, label: str) -> None:
++        if _scored_blocks_of(self) != self.allocated_compressed_blocks:
++            raise ValueError(
++                f"{label} scores every allocated block: QSA scored-block buckets (QWEN38_QSA_BLOCK_BUCKETS) are the "
++                f"generic and prefill forms' only ({_scored_blocks_of(self)} of {self.allocated_compressed_blocks})"
++            )
++
+     def allocate_state(self) -> Qwen38TTNNQSAState:
+         """Allocate this layer's persistent caches and empty decode staging."""
+ 
+@@ -3584,7 +3693,7 @@ class Qwen38TTNNQSA:
+             (
+                 "indexer_neg_mask",
+                 position.indexer_neg_mask,
+-                (1, 1, 1, self.allocated_compressed_blocks),
++                (1, 1, 1, _scored_blocks_of(self)),
+                 ttnn.bfloat16,
+                 ttnn.ROW_MAJOR_LAYOUT,
+             ),
+@@ -4126,6 +4235,7 @@ class Qwen38TTNNQSA:
+         return query_padded
+ 
+     def _score_complete_blocks(self, index_query, state: Qwen38TTNNQSAState, complete_blocks: int):
++        self._require_full_scoring("the eager QSA state path")
+         if not 1 <= complete_blocks <= self.allocated_compressed_blocks:
+             raise ValueError(f"complete QSA block count is invalid: {complete_blocks}")
+         valid_padded = math.ceil(complete_blocks / ttnn.TILE_SIZE) * ttnn.TILE_SIZE
+@@ -4670,9 +4780,10 @@ class Qwen38TTNNQSA:
+         tile_shape = ttnn.Shape((1, INDEX_QUERY_HEADS_PER_DEVICE, ttnn.TILE_SIZE, INDEX_HEAD_DIM))
+         query_tile = ttnn.reshape(index_query, tile_shape, tile_shape)
+         _retag_tensor(query_tile, reference=index_query, shard_dim=1)
++        blocks = _scored_blocks_of(self)
+         local_scores = ttnn.experimental.indexer_score_dsa(
+             query_tile,
+-            state.compressed_index_cache,
++            _indexer_keys_of(self, state),
+             self.index_gate,
+             chunk_start_idx=self.indexer_chunk_start,
+             compute_kernel_config=self.indexer_compute_config,
+@@ -4681,18 +4792,18 @@ class Qwen38TTNNQSA:
+         score_row = ttnn.slice(
+             local_scores,
+             (0, 0, 0, 0),
+-            (1, 1, 1, self.allocated_compressed_blocks),
++            (1, 1, 1, blocks),
+             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+         )
+         _deallocate(local_scores)
+         self.mesh_contract.mark_local_partial(
+             score_row,
+             replicated_reference=state.compressed_index_cache,
+-            expected_shape=(1, 1, 1, self.allocated_compressed_blocks),
++            expected_shape=(1, 1, 1, blocks),
+         )
+         # the row as 2 KB pages: ttnn.all_gather's kernels refuse a page of 65,536 bytes or more (the whole row at a
+         # 131072-token context); device d's page c lands at gathered page d * pages + c, which the fused merge reads
+-        pages = self.allocated_compressed_blocks // SCORE_GATHER_PAGE
++        pages = blocks // SCORE_GATHER_PAGE
+         paged = ttnn.reshape(score_row, (1, 1, pages, SCORE_GATHER_PAGE))
+         _deallocate(score_row)
+         gathered = ttnn.all_gather(
+@@ -4708,7 +4819,7 @@ class Qwen38TTNNQSA:
+         # generic_op leaves the allocation's topology: stamp the placement the chain's add would have given it
+         _retag_tensor(masked, reference=state.compressed_index_cache, shard_dim=None)
+         self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
+-        _require_shape(masked, (1, 1, 1, self.allocated_compressed_blocks), "masked QSA block scores")
++        _require_shape(masked, (1, 1, 1, blocks), "masked QSA block scores")
+         return masked
+ 
+     def _materialize_row_fused(self, masked_scores, position, *, rows: int = 1, block_offsets=None):
+@@ -4885,9 +4996,10 @@ class Qwen38TTNNQSA:
+         )
+         # The window [chunk_start, chunk_start + 32) ends at the cache's last
+         # row, so the kernel's deduced kv_len (T) is the window's end.
++        blocks = _scored_blocks_of(self)
+         local_scores = ttnn.experimental.indexer_score_dsa(
+             query_tile,
+-            state.compressed_index_cache,
++            _indexer_keys_of(self, state),
+             self.index_gate,
+             chunk_start_idx=self.indexer_chunk_start,
+             compute_kernel_config=self.indexer_compute_config,
+@@ -4897,14 +5009,14 @@ class Qwen38TTNNQSA:
+         score_row = ttnn.slice(
+             local_scores,
+             (0, 0, 0, 0),
+-            (1, 1, 1, self.allocated_compressed_blocks),
++            (1, 1, 1, blocks),
+             memory_config=ttnn.DRAM_MEMORY_CONFIG,
+         )
+         _deallocate(local_scores)
+         self.mesh_contract.mark_local_partial(
+             score_row,
+             replicated_reference=state.compressed_index_cache,
+-            expected_shape=(1, 1, 1, self.allocated_compressed_blocks),
++            expected_shape=(1, 1, 1, blocks),
+         )
+         scores = ttnn.all_reduce(
+             score_row,
+@@ -4921,7 +5033,7 @@ class Qwen38TTNNQSA:
+             fast_and_approximate_mode=False,
+         )
+         _deallocate(scores)
+-        _require_shape(masked, (1, 1, 1, self.allocated_compressed_blocks), "masked QSA block scores")
++        _require_shape(masked, (1, 1, 1, blocks), "masked QSA block scores")
+         if masked.dtype != ttnn.bfloat16 or masked.layout != ttnn.ROW_MAJOR_LAYOUT:
+             raise RuntimeError(f"masked QSA block scores must be BF16 ROW_MAJOR, got {tensor_metadata(masked)}")
+         return masked
+@@ -5182,7 +5294,7 @@ class Qwen38TTNNQSA:
+         self.mesh_contract.validate_tensor(state.kept_raw, placement=TensorPlacement.REPLICATED)
+ 
+     def _validate_chunk_inputs(self, chunk: Qwen38TTNNQSAChunkInputs, *, completed_blocks: int | None = None) -> None:
+-        blocks = self.allocated_compressed_blocks
++        blocks = _scored_blocks_of(self)
+         rows = chunk.rows
+         # The 128-row chunk and the slab carry their page table (tile writes) instead of per-block indices.
+         slab = is_slab_rows(rows)
+@@ -5456,6 +5568,8 @@ class Qwen38TTNNQSA:
+         # resident column is visible to every row and the per-row additive mask hides the blocks at or past
+         # that row's complete-block count.  The long chunk concatenates its four score tiles.
+         rows = chunk.rows
++        blocks = _scored_blocks_of(self)
++        keys = _indexer_keys_of(self, state)
+         score_tiles = []
+         for start in range(0, rows, CHUNK_ROWS):
+             query_tile = (
+@@ -5470,7 +5584,7 @@ class Qwen38TTNNQSA:
+             )
+             local_scores = ttnn.experimental.indexer_score_dsa(
+                 query_tile,
+-                state.compressed_index_cache,
++                keys,
+                 self.index_gate,
+                 chunk_start_idx=self.indexer_chunk_start,
+                 compute_kernel_config=self.indexer_compute_config,
+@@ -5482,7 +5596,7 @@ class Qwen38TTNNQSA:
+                 ttnn.slice(
+                     local_scores,
+                     (0, 0, 0, 0),
+-                    (1, 1, CHUNK_ROWS, self.allocated_compressed_blocks),
++                    (1, 1, CHUNK_ROWS, blocks),
+                     memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                 )
+             )
+@@ -5495,7 +5609,7 @@ class Qwen38TTNNQSA:
+         self.mesh_contract.mark_local_partial(
+             score_rows,
+             replicated_reference=state.compressed_index_cache,
+-            expected_shape=(1, 1, rows, self.allocated_compressed_blocks),
++            expected_shape=(1, 1, rows, blocks),
+         )
+         if self._rows_fused is not None and rows == CHUNK_ROWS and chunk.indexer_neg_mask is not None:
+             # qsa_rows program 1: the all-reduce composite + mask add as one all-gather + the fused merge over the
+@@ -5504,7 +5618,7 @@ class Qwen38TTNNQSA:
+             _deallocate(score_rows)
+             _retag_tensor(masked, reference=state.compressed_index_cache, shard_dim=None)
+             self.mesh_contract.validate_tensor(masked, placement=TensorPlacement.REPLICATED)
+-            _require_shape(masked, (1, 1, rows, self.allocated_compressed_blocks), "masked QSA chunk block scores")
++            _require_shape(masked, (1, 1, rows, blocks), "masked QSA chunk block scores")
+             return masked
+         scores = ttnn.all_reduce(
+             score_rows,
+@@ -5521,7 +5635,7 @@ class Qwen38TTNNQSA:
+             fast_and_approximate_mode=False,
+         )
+         _deallocate(scores)
+-        _require_shape(masked, (1, 1, rows, self.allocated_compressed_blocks), "masked QSA chunk block scores")
++        _require_shape(masked, (1, 1, rows, blocks), "masked QSA chunk block scores")
+         if masked.dtype != ttnn.bfloat16 or masked.layout != ttnn.ROW_MAJOR_LAYOUT:
+             raise RuntimeError(f"masked QSA chunk block scores must be BF16 ROW_MAJOR, got {tensor_metadata(masked)}")
+         return masked
+@@ -5571,7 +5685,8 @@ class Qwen38TTNNQSA:
+ 
+         dram = ttnn.DRAM_MEMORY_CONFIG
+         rows = constants.rows
+-        blocks = self.allocated_compressed_blocks
++        blocks = _scored_blocks_of(self)
++        keys = _indexer_keys_of(self, state)
+         block_ids_parts = []
+         for start in range(0, rows, SLAB_SCORE_BLOCK_ROWS):
+             score_tiles = []
+@@ -5584,7 +5699,7 @@ class Qwen38TTNNQSA:
+                 )
+                 local_scores = ttnn.experimental.indexer_score_dsa(
+                     query_tile,
+-                    state.compressed_index_cache,
++                    keys,
+                     self.index_gate,
+                     chunk_start_idx=self.indexer_chunk_start,
+                     compute_kernel_config=self.indexer_compute_config,
+@@ -6009,10 +6124,10 @@ class Qwen38TTNNQSA:
+             block_start_cos, block_start_sin, constants.block_tiles * CHUNK_ROWS, "QSA chunk block-start RoPE"
+         )
+         self._validate_chunk_inputs(chunk)
+-        if constants.allocated_compressed_blocks != self.allocated_compressed_blocks:
++        if constants.allocated_compressed_blocks != _scored_blocks_of(self):
+             raise ValueError(
+                 f"QSA chunk constants were built for {constants.allocated_compressed_blocks} blocks, "
+-                f"the layer has {self.allocated_compressed_blocks}"
++                f"the layer scores {_scored_blocks_of(self)}"
+             )
+ 
+         full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
+@@ -6542,10 +6657,10 @@ class Qwen38TTNNQSA:
+         self._validate_rope_rows(cos, sin, CHUNK_ROWS, "QSA verify RoPE")
+         self._validate_rope_rows(block_start_cos, block_start_sin, CHUNK_ROWS, "QSA verify block-start RoPE")
+         self._validate_verify_inputs(verify)
+-        if constants.allocated_compressed_blocks != self.allocated_compressed_blocks:
++        if constants.allocated_compressed_blocks != _scored_blocks_of(self):
+             raise ValueError(
+                 f"QSA chunk constants were built for {constants.allocated_compressed_blocks} blocks, "
+-                f"the layer has {self.allocated_compressed_blocks}"
++                f"the layer scores {_scored_blocks_of(self)}"
+             )
+ 
+         full_hidden = self._all_gather_hidden_rows(hidden_rows, constants)
+@@ -7089,6 +7204,7 @@ class Qwen38TTNNQSA:
+             raise ValueError(
+                 f"QSA lanes run on the {CHUNK_ROWS}-row tile, the chunk constants have {constants.rows} rows"
+             )
++        self._require_full_scoring("the QSA lanes")
+         if constants.allocated_compressed_blocks != self.allocated_compressed_blocks:
+             raise ValueError(
+                 f"QSA chunk constants were built for {constants.allocated_compressed_blocks} blocks, "
+@@ -7405,6 +7521,7 @@ class Qwen38TTNNQSA:
+                 f"QSA lane verify inputs are for {inputs.lanes} lanes and the flat cache has {state.kv_scratch_rows} "
+                 f"scratch rows; the redirect needs {2 * CACHE_WRITE_ROWS}"
+             )
++        self._require_full_scoring("the QSA lane verify")
+         if constants.rows != CHUNK_ROWS or constants.allocated_compressed_blocks != self.allocated_compressed_blocks:
+             raise ValueError("QSA lane verify runs on the layer's 32-row chunk constants")
+         if (
+@@ -7448,6 +7565,7 @@ class Qwen38TTNNQSA:
+             raise ValueError(
+                 f"QSA lanes run on the {CHUNK_ROWS}-row tile, the chunk constants have {constants.rows} rows"
+             )
++        self._require_full_scoring("the QSA lanes")
+         if constants.allocated_compressed_blocks != self.allocated_compressed_blocks:
+             raise ValueError(
+                 f"QSA chunk constants were built for {constants.allocated_compressed_blocks} blocks, "
+-- 
+2.43.0
+

@@ -111,9 +111,11 @@ current 15-18 ms per token with MTP 4. MTP verify passes score the same width on
 - 32K build: one bucket, so the switch changes nothing.
 
 **What a bucket-B program does:**
-- It scores a zero-copy prefix view of the compressed cache, `ttnn.experimental.view(cache, (1, 1, B + 32, 128))`.
-  For an interleaved TILE tensor, `view_device` makes a buffer at the same address with fewer pages (`ttnn/core/tensor/tensor_ops.cpp:464-476`),
-  and page p sits in the same bank in both.
+- It scores a copy of the compressed cache's first B + 32 rows: one `ttnn.slice` per QSA layer and chunk, taken after the
+  chunk's own compressed rows are written and freed after scoring (at most 8 MiB, at B = 32,768).
+  - The first version used a zero-copy `ttnn.experimental.view` at that size. It failed at engine start (2026-12-03, s11-qb-131k):
+    from Python, every overload of the view goes through `infer_dims_for_reshape`, which refuses a smaller volume
+    (`reshape_common.cpp:58`). The fake ttnn in the no-device tests now refuses it too.
 - It sets `chunk_start_idx = B`, so query row 0 sees blocks `[0, B)`. The scores the window rows B..B+31 produce are cut
   off with the rest.
 - It slices the scores to `[0, B)`. The merge, mask and top-k then run at width B, using the bucket's position and chunk

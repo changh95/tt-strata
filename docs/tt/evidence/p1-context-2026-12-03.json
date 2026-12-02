@@ -94,5 +94,41 @@
   },
   "thermal": "every run started below 50 C; chips up to 67.5 C, AICLK 1287-1350 MHz under load, no trip",
   "raw": "strata-data/probes/p1/s8-pad.json, s10-best-32k.json, s10-best-131k.json, s10-best-262k.json"
+ },
+ "buckets": {
+  "config": "the combined levers + QSA block buckets (QWEN38_QSA_BLOCK_BUCKETS=1, tt/patches/p1-prefill-levers 0012 + 0014); run-configs t2-qwen-pack-mtp4-best-qb-ctx{131k,262k}.json",
+  "prompt_tok_s": {
+   "131K alloc (s11-qb-131k)": [
+    1733,
+    1780,
+    2102,
+    2109,
+    2259,
+    2265
+   ],
+   "262K alloc (s11-qb-262k)": [
+    1541,
+    1595,
+    1945,
+    1960,
+    2250,
+    2265
+   ],
+   "columns": "1K r0/r1, 4K r0/r1, 32K r0/r1 (min/max per length)"
+  },
+  "output_tok_s": {
+   "131K alloc": "50-60",
+   "262K alloc": "41-52 (decode is not bucketed: the resident decode replaces it)"
+  },
+  "startup_s": {
+   "131K": 155,
+   "262K": 252
+  },
+  "greedy_output": "identical on all six speed prompts to the same config without buckets (s10-best-131k/262k); the same six outputs also equal s7-pad (Ref A' checked: 92.2-96.1% argmax agreement) through s8-pad, s10-best-32k/131k/262k and s11-qb-131k/262k",
+  "device_check": "test_qsa_block_buckets_device (random scores, 262K context): bucket vs full-width sparse indices differ in all 10 cases from the first row that must choose (complete blocks > 512); suspected equal scores ordered differently by width; diagnosis 0015 queued",
+  "reading": "buckets remove the 131K allocation cost (prompt equals the 32K-allocation speed) and most of the 262K cost (1K -10%, 4K -7%, 32K equal)",
+  "serving default (2026-12-03)": "run-configs/t2-qwen-pack-mtp4.json = 131,072 allocated, slabs 2048/1024/512, all demo levers incl. buckets, pack Q2_0 + records, MTP 4 (tt/serve/make_run_config.py defaults); the 32K config kept as t2-qwen-pack-mtp4-ctx32k-2026-12-02.json",
+  "thermal": "started below 50 C; max 68.8 C; AICLK 1275-1350 MHz under load",
+  "raw": "strata-data/probes/p1/s11-qb-131k.json, s11-qb-262k.json, qb-check.out, qb-check-all.out"
  }
 }

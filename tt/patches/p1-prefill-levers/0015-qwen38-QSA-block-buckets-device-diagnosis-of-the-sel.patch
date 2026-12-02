@@ -1,0 +1,186 @@
+From c4a77b76bc8a9d8f645c69d138ca9fa2bb34980e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 04:52:28 +0900
+Subject: [PATCH 15/15] qwen38 QSA block buckets: device diagnosis of the
+ selection differences (ties or not)
+
+The strict bucket-vs-full check fails on device (sparse indices differ, e.g. 2048 rows from P0=96 from
+row 1955 on, the first rows with more than 512 complete blocks). test_bucket_selection_differs_only_by_ties
+captures every top-k call's input scores and ids at both widths (topk_large_indices wrapped) and reports
+per row whether the kept ids are equal, differ only in order among equal scores, differ only in which of
+several blocks tied at the 512th score is kept, or differ for real; it also checks that the bucket's
+masked scores equal the full width's on its columns, and that the top-k of the bucket's scores padded to
+the full width with the mask value gives the full width's ids (the tie order then depends on the row
+width only). It asserts no real differences, then the padded equality. Summary lines are printed (-s).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_qsa_block_buckets_device.py    | 155 ++++++++++++++++++
+ 1 file changed, 155 insertions(+)
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py
+index bae5de735e2..393e18db39e 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py
+@@ -169,3 +169,158 @@ def test_bucket_selection_equals_the_full_width(mesh_device, rows, fused_paths):
+         _free(*owned)
+         for constants in (*position_constants.values(), *chunk_constants.values()):
+             constants.deallocate()
++
++
++TIE_FORMS = (2048, 512, 32)
++TIE_STARTS = (96, 2016, 8160, 40000)
++
++
++def _tie_report(start, sub_start, masked_full, ids_full, masked_bucket, ids_bucket, ids_padded, blocks):
++    """Per top-k call (one 512-row slab score block, or a chunk's rows): the bucket's scores against the full width's
++    on its columns, and per row whether the kept block ids differ only among equal scores. A row keeps the first
++    min(complete blocks, 512) ids (the selection rows past them hold the open block, the same in both)."""
++
++    counts = dict(rows=0, equal=0, order_only=0, tie_membership=0, real=0, padded_equal=0)
++    scores_equal = torch.equal(
++        masked_bucket.view(torch.int16), masked_full[..., :blocks].contiguous().view(torch.int16)
++    )
++    full = masked_full.reshape(-1, masked_full.shape[-1]).float()
++    ids_f = ids_full.reshape(-1, ids_full.shape[-1])
++    ids_b = ids_bucket.reshape(-1, ids_bucket.shape[-1])
++    ids_p = None if ids_padded is None else ids_padded.reshape(-1, ids_padded.shape[-1])
++    first_real = None
++    for row in range(ids_f.shape[0]):
++        complete = (start + sub_start + row + 1) // qsa.COMPRESS_RATIO
++        kept = min(complete, qsa.BLOCK_TOPK)
++        f, b = ids_f[row, :kept], ids_b[row, :kept]
++        counts["rows"] += 1
++        if ids_p is not None and torch.equal(ids_p[row], ids_f[row]):
++            counts["padded_equal"] += 1
++        if torch.equal(f, b):
++            counts["equal"] += 1
++            continue
++        # the score sequence each list walks (the full width's scores for both): equal = the lists differ only in which
++        # of several equal-scored blocks sits where (and, at the 512th score, which of them is kept)
++        if torch.equal(full[row, f.long()], full[row, b.long()]):
++            same_set = torch.equal(torch.sort(f).values, torch.sort(b).values)
++            counts["order_only" if same_set else "tie_membership"] += 1
++        else:
++            counts["real"] += 1
++            if first_real is None:
++                first_real = (sub_start + row, f[:8].tolist(), b[:8].tolist())
++    return scores_equal, counts, first_real
++
++
++@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
++@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
++@pytest.mark.parametrize("rows", TIE_FORMS)
++def test_bucket_selection_differs_only_by_ties(mesh_device, rows, monkeypatch):
++    """Diagnosis of the strict test's failures: the bucket's masked scores equal the full width's on its columns, and
++    every kept-id difference is among equal scores (tie order or tie membership at the 512th score), none a real one.
++    Also: the top-k of the bucket's scores padded to the full width with the mask value (the full width's own values
++    past the bucket) gives the full width's ids, i.e. the top-k's tie order depends on the row width only."""
++
++    contract = Qwen38MeshContract(tuple(int(device_id) for device_id in mesh_device.get_device_ids()))
++    rng = torch.Generator().manual_seed(5000 + rows)
++    cache_host = torch.randn(1, 1, BLOCKS + ttnn.TILE_SIZE, qsa.INDEX_HEAD_DIM, generator=rng)
++    cache_host[:, :, BLOCKS:] = 0.0
++    original_topk = ttnn.experimental.topk_large_indices
++    calls: list[dict] = []
++    pad_to_full = {"on": False}
++
++    def capturing_topk(masked, k, **kwargs):
++        ids = original_topk(masked, k=k, **kwargs)
++        record = dict(masked=download_replica(masked), ids=uint32_bits(download_replica(ids)), padded=None)
++        width = int(masked.shape[-1])
++        if pad_to_full["on"] and width < BLOCKS:
++            padded = ttnn.pad(
++                masked,
++                [(0, 0), (0, 0), (0, 0), (0, BLOCKS - width)],
++                qsa.INDEXER_MASK_VALUE,
++                memory_config=ttnn.DRAM_MEMORY_CONFIG,
++            )
++            padded_ids = original_topk(padded, k=k, **kwargs)
++            record["padded"] = uint32_bits(download_replica(padded_ids))
++            _free(padded, padded_ids)
++        calls.append(record)
++        return ids
++
++    monkeypatch.setattr(ttnn.experimental, "topk_large_indices", capturing_topk)
++    owned = []
++    position_constants, chunk_constants = {}, {}
++    summary = []
++    try:
++        cache = upload(mesh_device, cache_host.to(torch.bfloat16), BF16)
++        state = SimpleNamespace(compressed_index_cache=cache)
++        index_gate = upload(
++            mesh_device, torch.full((1, 1, ttnn.TILE_SIZE, 1), qsa.INDEX_HEAD_DIM**-0.5, dtype=torch.bfloat16), BF16
++        )
++        sentinel_pad = qsa._upload_uint32(
++            mesh_device, contract, qsa.qsa_row_constants()["sentinel_pad"], layout=ttnn.ROW_MAJOR_LAYOUT
++        )
++        owned += [cache, index_gate, sentinel_pad]
++        for start in TIE_STARTS:
++            bucket = qsa.qsa_block_bucket_for(qsa.qsa_rows_needed_blocks(start, rows), BUCKETS)
++            for blocks in (bucket, BLOCKS):
++                if blocks not in position_constants:
++                    position_constants[blocks] = qsa.Qwen38TTNNQSAPositionConstants.build(mesh_device, contract, blocks)
++                    chunk_constants[blocks] = qsa.Qwen38TTNNQSAChunkConstants.build(
++                        mesh_device, contract, blocks, rows=rows
++                    )
++            query_host = torch.randn(1, DIES, rows, qsa.INDEX_HEAD_DIM, generator=rng).to(torch.bfloat16)
++            position = upload(mesh_device, torch.tensor([[[[start]]]]), U32, layout=RM)
++            owned.append(position)
++            per_width = {}
++            for blocks in (BLOCKS, bucket):
++                owner = _owner(
++                    mesh_device,
++                    contract,
++                    scored_blocks=blocks,
++                    index_gate=index_gate,
++                    sentinel_pad=sentinel_pad,
++                    fused_paths=True,
++                )
++                index_query = upload(mesh_device, query_host, BF16, shard_dim=1)
++                chunk = qsa.derive_qsa_chunk_inputs(position, position_constants[blocks], chunk_constants[blocks])
++                calls.clear()
++                pad_to_full["on"] = blocks != BLOCKS
++                try:
++                    sparse, _masked = _select(owner, index_query, state, chunk, chunk_constants[blocks], rows)
++                    _free(sparse)
++                finally:
++                    _free(index_query)
++                    chunk.deallocate()
++                per_width[blocks] = list(calls)
++            totals = dict(rows=0, equal=0, order_only=0, tie_membership=0, real=0, padded_equal=0)
++            scores_all_equal, first_real = True, None
++            block_rows = qsa.SLAB_SCORE_BLOCK_ROWS if is_slab_rows(rows) else rows
++            for index, (full_call, bucket_call) in enumerate(zip(per_width[BLOCKS], per_width[bucket], strict=True)):
++                scores_equal, counts, real = _tie_report(
++                    start,
++                    index * block_rows,
++                    full_call["masked"],
++                    full_call["ids"],
++                    bucket_call["masked"],
++                    bucket_call["ids"],
++                    bucket_call["padded"],
++                    bucket,
++                )
++                scores_all_equal &= scores_equal
++                first_real = first_real or real
++                for key, value in counts.items():
++                    totals[key] += value
++            line = (
++                f"{rows} rows from P0={start}, bucket {bucket} vs {BLOCKS}: scores equal on the bucket's columns "
++                f"{scores_all_equal}; rows {totals}; first real difference {first_real}"
++            )
++            print(line, flush=True)
++            summary.append((line, scores_all_equal, totals))
++    finally:
++        _free(*owned)
++        for constants in (*position_constants.values(), *chunk_constants.values()):
++            constants.deallocate()
++    for line, scores_all_equal, totals in summary:
++        assert scores_all_equal, f"the bucket's masked scores differ from the full width's: {line}"
++        assert totals["real"] == 0, f"kept ids differ beyond ties: {line}"
++    for line, _scores_all_equal, totals in summary:
++        assert totals["padded_equal"] == totals["rows"], f"the padded top-k differs from the full width's: {line}"
+-- 
+2.43.0
+

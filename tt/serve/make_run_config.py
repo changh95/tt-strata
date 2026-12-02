@@ -11,6 +11,9 @@ would slow our host thread for nothing. The profile defaults to the one sysfs id
 Engine defaults written here (owner decisions of 2026-12-02): Strata's recommended pack as the weights when it is on disk (`--pack none`: the
 original checkpoint) with its own start-up records, the engine's MTP with 4 drafts (`--mtp 0`: off; the server's own drafting stays off),
 prefill slabs of 2,048 rows, and the packed-routing build of the pin when it is built (`--tt-metal pinned`: the pinned tree).
+Added 2026-12-03 (P1; owner: serve at 131K or 262K like the RTX 5090 runs): 131,072 allocated context, and on the patched tree the demo's
+prefill levers (slab sizes 2048/1024/512 and DEMO_LEVERS: tt/patches/p1-prefill-levers, docs/tt/evidence/p1-context-2026-12-03.json):
+every lever keeps the greedy output identical on the speed streams; `--demo-levers off` and `--prefill-slab 2048` give the earlier setup.
 """
 from __future__ import annotations
 
@@ -30,6 +33,24 @@ DATA = paths.DATA
 
 DEFAULT_PACK = DATA / "packs" / "ista-qwen3.8-flash-next-gsq-rco"     # ISTA-DASLab GSQ-RCO GGUF (docs/tt/weights.md)
 PATCHED_TT_METAL = paths.TT_METAL.parent / "tt-metal-p1"                 # the pin + tt/patches/p1-packed-routing, built (PINS.md)
+# the demo's opt-in prefill switches, all on the patched tree only (tt/patches/p1-prefill-levers): the padded last slab, the
+# QSA slab score merge, the MTP layer's slab rows in one pass, the traced seed and hand-off, and QSA scoring of the reachable blocks only
+DEMO_LEVERS = {"QWEN38_SLAB_PAD": "1", "QWEN38_FUSED": "qsa_slab_score_merge", "QWEN38_MTP_SLAB_PASS": "1",
+               "QWEN38_PREFILL_HANDOFF_TRACE": "1", "QWEN38_QSA_BLOCK_BUCKETS": "1"}
+SLAB_ROWS = (512, 1024, 1536, 2048)                                       # the engine's (tt/engine/engine_main.py prefill_slab_arg)
+
+
+def slab_arg(text: str) -> str | None:
+    """`--prefill-slab`: '0' (off), one row count, or distinct comma-separated ones (the engine's form); returned as the engine's text."""
+    try:
+        sizes = [int(part) for part in text.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"slab row counts must be ints, got {text!r}") from None
+    if sizes == [0]:
+        return None
+    if any(size not in SLAB_ROWS for size in sizes) or len(set(sizes)) != len(sizes):
+        raise argparse.ArgumentTypeError(f"each slab is one of {SLAB_ROWS} and appears once (or 0 = off), got {text!r}")
+    return ",".join(str(size) for size in sorted(sizes, reverse=True))
 
 
 def patched_tree_default(tree: Path | None = None) -> Path | None:
@@ -46,8 +67,9 @@ def pack_records_default(tier: str, data: Path | None = None) -> Path | None:
 
 def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backend: str = "demo", port: int = 8080,
           allocated_context: int = 32768, log: str | None = None, ready_s: int = 3600, cpus: str | None = None,
-          mtp: int | None = None, prefill_slab: int | None = 2048, prefill_event_rows: int | None = None, pack: str | None = None,
-          pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None, tt_metal: str | None = None) -> dict:
+          mtp: int | None = None, prefill_slab: int | str | None = 2048, prefill_event_rows: int | None = None, pack: str | None = None,
+          pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None, tt_metal: str | None = None,
+          demo_env: dict[str, str] | None = None) -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -73,7 +95,7 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
         "cwd": str(DATA / "run-cwd"),
         "log": log or str(DATA / "logs" / "engine-tt.log"),
         "tokenizer": tokenizer,
-        "env": {"STRATA_ENGINE_NICE": "0", **({"STRATA_TT_METAL": tt_metal} if tt_metal else {})},
+        "env": {"STRATA_ENGINE_NICE": "0", **({"STRATA_TT_METAL": tt_metal} if tt_metal else {}), **(demo_env or {})},
         "model_name": "qwen3.8-flash-next",
         "arch": "qwen4exp",
         "drafting": "off",
@@ -94,13 +116,17 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--cpus", help="CPUs the engine pins itself to (default: the engine's, all but core 0)")
     p.add_argument("--backend", choices=("demo", "fake"), default="demo")
     p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--allocated-context", type=int, default=32768)
+    p.add_argument("--allocated-context", type=int, default=131072,
+                   help="KV tokens the demo allocates; default 131,072 (owner 2026-12-03: like the RTX 5090 bar run); 262144 also runs")
     p.add_argument("--log")
     p.add_argument("--mtp", type=int, choices=(0, 3, 4, 5), default=4,
                    help="the engine drafts with the MTP layer, K drafts per pass (ADR-018); default 4 (owner 2026-12-02, after G7 and the server end to end "
                         "passed with the Q2_0 pack); 0 = off")
-    p.add_argument("--prefill-slab", type=int, choices=(0, 512, 1024, 1536, 2048), default=2048,
-                   help="prefill slab rows (the demo's --prefill-slab); default 2048: +70%% prompt speed at 32K, identical greedy output (P1 stage 1); 0 = off")
+    p.add_argument("--prefill-slab", type=slab_arg, default=argparse.SUPPRESS,
+                   help="prefill slab rows (the demo's --prefill-slab), one or several comma-separated; default 2048,1024,512 on the patched tree, "
+                        "2048 on the pinned tree; 0 = off")
+    p.add_argument("--demo-levers", choices=("on", "off"), help="the demo's prefill switches (DEMO_LEVERS); default on with the patched tree, "
+                                                                 "off with the pinned tree (it has none of them)")
     p.add_argument("--prefill-event-rows", type=int, help="prefill rows between host syncs (engine default 32; 0 = the demo's cadence)")
     p.add_argument("--pack", default=str(DEFAULT_PACK) if DEFAULT_PACK.is_dir() else None,
                    help="directory of a Strata pack's GGUF shards (the weights; the checkpoint stays for MTP); default: Strata's recommended pack "
@@ -123,13 +149,19 @@ def main(argv: list[str] | None = None) -> int:
         ns.tt_metal = str(tree) if tree else None
     elif ns.tt_metal == "pinned":
         ns.tt_metal = None
+    if ns.demo_levers == "on" and not ns.tt_metal:
+        p.error("--demo-levers on needs the patched tree (tt/patches/p1-prefill-levers); the pinned tree has none of them")
+    levers = ns.demo_levers == "on" or (ns.demo_levers is None and ns.tt_metal is not None)
+    if not hasattr(ns, "prefill_slab"):                          # not given: the tree's best (several slab forms need the patched tree)
+        ns.prefill_slab = "2048,1024,512" if ns.tt_metal else "2048"
     profile = ns.profile or H.detect().name
     # absolute paths: the server opens `tokenizer` relative to its own cwd (serve/server.py:10182-10188), the engine runs in `cwd`
     absolute = lambda s: str(Path(s).expanduser().resolve())  # noqa: E731
     cfg = build(profile, absolute(ns.tokenizer), absolute(ns.checkpoint), absolute(ns.cache_root), ns.backend, ns.port, ns.allocated_context,
-                absolute(ns.log) if ns.log else None, cpus=ns.cpus, mtp=ns.mtp or None, prefill_slab=ns.prefill_slab or None, prefill_event_rows=ns.prefill_event_rows,
+                absolute(ns.log) if ns.log else None, cpus=ns.cpus, mtp=ns.mtp or None, prefill_slab=ns.prefill_slab, prefill_event_rows=ns.prefill_event_rows,
                 pack=absolute(ns.pack) if ns.pack else None, pack_tier=ns.pack_tier, replay_gate=ns.replay_gate,
-                replay_records=absolute(ns.replay_records) if ns.replay_records else None, tt_metal=absolute(ns.tt_metal) if ns.tt_metal else None)
+                replay_records=absolute(ns.replay_records) if ns.replay_records else None, tt_metal=absolute(ns.tt_metal) if ns.tt_metal else None,
+                demo_env=dict(DEMO_LEVERS) if levers else None)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

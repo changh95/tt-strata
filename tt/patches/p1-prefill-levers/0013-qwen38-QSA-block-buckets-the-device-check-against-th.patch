@@ -1,0 +1,199 @@
+From d3da49ca6818ddbd84e446dc883be60b54d15dcb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 03:20:42 +0900
+Subject: [PATCH 13/15] qwen38 QSA block buckets: the device check against the
+ full width (bitwise sparse indices)
+
+At a 262,144-token allocated context (65,536 blocks), every prefill form's block selection (2048 / 1024 /
+512-row slabs, 128 / 32-row chunks) from 32-aligned chunk starts 96, 2,016, 8,160, 28,672, 30,720 and
+40,000, scored over each bucket's prefix view, must give the full width's sparse indices bit for bit;
+the chunk forms' masked scores must agree on the bucket's columns. Random inputs (bf16 sums tie often,
+so a width-dependent top-k tie order shows). Both merge forms: the served fused ones and the chain.
+Gated by QWEN38_FUSED_DEVICE_TEST=1, as the QSA block device tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_qsa_block_buckets_device.py    | 171 ++++++++++++++++++
+ 1 file changed, 171 insertions(+)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py
+new file mode 100644
+index 00000000000..63ca74df0c2
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py
+@@ -0,0 +1,171 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The scored-block buckets (``QWEN38_QSA_BLOCK_BUCKETS=1``) against the full width on the 1x4 mesh: at a 262,144-token
++allocated context (65,536 compressed blocks), the block selection of every prefill form (the 2048 / 1024 / 512-row slabs and
++the 128 / 32-row chunks) from a chunk start P0, scored over a bucket's prefix view of the compressed cache, must give the
++same sparse indices bit for bit as the full-width scoring of the same cache and query; the chunk forms' masked scores must
++agree bit for bit on the bucket's columns too.
++
++The selection is the only part of the QSA layer the bucket changes: the KV gather and the attention read the sparse indices
++and the caches, so equal indices give equal outputs. The inputs are random (relu(q . k) sums in bf16 tie often, so a top-k
++that orders equal scores differently at another width would show here). The layer methods run on a stand-in owner that
++carries the module's attributes, as the slab no-device tests do. ``fused``: the served merges (the slab's fused score merge,
++opt-in as QWEN38_FUSED=qsa_slab_score_merge, and the 32-row chunk's qsa_rows programs); ``chain``: the all_reduce and add.
++
++Chunk starts are 32-aligned as the prefill plans them: 96, 2,016 and 8,160 (the decode positions 100, 2,047 and 8,190
++rounded down), 40,000, and 28,672 / 30,720 (a 2048-row slab ending just below and just past the first bucket's edge).
++
++Run: QWEN38_FUSED_DEVICE_TEST=1 tt/tools/run_demo_tests.sh qb 1800 test_qsa_block_buckets_device.py
++"""
++
++import os
++from types import MethodType, SimpleNamespace
++
++import pytest
++import torch
++
++import ttnn
++from models.demos.blackhole.qwen38_flash_next.tests.helpers.tp_harness import (
++    DEVICE_PARAMS,
++    assert_tensors_equal,
++    download_replica,
++    uint32_bits,
++    upload,
++)
++from models.demos.blackhole.qwen38_flash_next.ttnn import fused, qsa
++from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import MESH_SHAPE, Qwen38MeshContract, is_slab_rows
++
++pytestmark = pytest.mark.skipif(os.environ.get("QWEN38_FUSED_DEVICE_TEST") != "1", reason="requires held four-die mesh")
++
++ALLOCATED_CONTEXT = 262_144
++BLOCKS = ALLOCATED_CONTEXT // qsa.COMPRESS_RATIO  # 65,536
++BUCKETS = qsa.qsa_block_buckets(BLOCKS)  # 8192, 16384, 32768, 65536
++STARTS = (96, 2016, 8160, 28672, 30720, 40000)
++FORMS = (2048, 1024, 512, 128, 32)
++DIES = MESH_SHAPE[1]
++BF16, U32, RM = ttnn.bfloat16, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT
++
++
++def _free(*tensors):
++    for tensor in tensors:
++        if tensor is not None and tensor.is_allocated():
++            ttnn.deallocate(tensor)
++
++
++def _owner(mesh_device, contract, *, scored_blocks, index_gate, sentinel_pad, fused_paths: bool):
++    """The attributes the selection methods read, as ``Qwen38TTNNQSA.__init__`` and ``set_scored_blocks`` set them."""
++
++    owner = SimpleNamespace(
++        mesh_contract=contract,
++        index_gate=index_gate,
++        sentinel_pad=sentinel_pad,
++        allocated_compressed_blocks=BLOCKS,
++        _scored_blocks=None if scored_blocks == BLOCKS else scored_blocks,
++        indexer_chunk_start=scored_blocks,
++        indexer_compute_config=ttnn.init_device_compute_kernel_config(
++            mesh_device.arch(),
++            math_fidelity=ttnn.MathFidelity.HiFi4,
++            math_approx_mode=False,
++            fp32_dest_acc_en=False,
++            packer_l1_acc=False,
++        ),
++        collective_topology=ttnn.Topology.Linear,
++        _slab_score_merge_fused=None,
++        _rows_fused=None,
++    )
++    if fused_paths:
++        owner._slab_score_merge_fused = fused.kernel("qsa_slab_score_merge").fused
++        owner._rows_fused = fused.qsa_rows
++    owner._slab_score_merge = MethodType(qsa.Qwen38TTNNQSA._slab_score_merge, owner)
++    return owner
++
++
++def _select(owner, index_query, state, chunk, constants, rows):
++    """The form's sparse indices (and the chunk forms' masked scores, before the top-k) as forward_chunk_generic takes
++    them."""
++
++    if is_slab_rows(rows):
++        return qsa.Qwen38TTNNQSA._sparse_indices_slab(owner, index_query, state, chunk, constants), None
++    masked = qsa.Qwen38TTNNQSA._score_blocks_chunk(owner, index_query, state, chunk)
++    masked_host = download_replica(masked)
++    sparse = qsa.Qwen38TTNNQSA._materialize_rows_chunk(owner, masked, chunk, constants)  # frees the masked scores
++    return sparse, masked_host
++
++
++@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
++@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
++@pytest.mark.parametrize("fused_paths", [True, False], ids=["fused", "chain"])
++@pytest.mark.parametrize("rows", FORMS)
++def test_bucket_selection_equals_the_full_width(mesh_device, rows, fused_paths):
++    contract = Qwen38MeshContract(tuple(int(device_id) for device_id in mesh_device.get_device_ids()))
++    rng = torch.Generator().manual_seed(4000 + rows)
++    cache_host = torch.randn(1, 1, BLOCKS + ttnn.TILE_SIZE, qsa.INDEX_HEAD_DIM, generator=rng)
++    cache_host[:, :, BLOCKS:] = 0.0  # the indexer window tile stays zero, as the generic state allocates it
++    owned = []
++    position_constants, chunk_constants = {}, {}
++    try:
++        cache = upload(mesh_device, cache_host.to(torch.bfloat16), BF16)
++        state = SimpleNamespace(compressed_index_cache=cache)
++        index_gate = upload(
++            mesh_device, torch.full((1, 1, ttnn.TILE_SIZE, 1), qsa.INDEX_HEAD_DIM**-0.5, dtype=torch.bfloat16), BF16
++        )
++        sentinel_pad = qsa._upload_uint32(
++            mesh_device, contract, qsa.qsa_row_constants()["sentinel_pad"], layout=ttnn.ROW_MAJOR_LAYOUT
++        )
++        owned += [cache, index_gate, sentinel_pad]
++        for blocks in BUCKETS:
++            position_constants[blocks] = qsa.Qwen38TTNNQSAPositionConstants.build(mesh_device, contract, blocks)
++            chunk_constants[blocks] = qsa.Qwen38TTNNQSAChunkConstants.build(mesh_device, contract, blocks, rows=rows)
++        owners = {
++            blocks: _owner(
++                mesh_device,
++                contract,
++                scored_blocks=blocks,
++                index_gate=index_gate,
++                sentinel_pad=sentinel_pad,
++                fused_paths=fused_paths,
++            )
++            for blocks in BUCKETS
++        }
++        compared = 0
++        for start in STARTS:
++            needed = qsa.qsa_rows_needed_blocks(start, rows)
++            bucket = qsa.qsa_block_bucket_for(needed, BUCKETS)
++            if bucket == BLOCKS:
++                continue  # nothing narrower to compare at this start
++            query_host = torch.randn(1, DIES, rows, qsa.INDEX_HEAD_DIM, generator=rng).to(torch.bfloat16)
++            position = upload(mesh_device, torch.tensor([[[[start]]]]), U32, layout=RM)
++            owned.append(position)
++            results = {}
++            # every narrower bucket the rows fit, and the full width
++            for blocks in [b for b in BUCKETS if b >= bucket]:
++                index_query = upload(mesh_device, query_host, BF16, shard_dim=1)
++                chunk = qsa.derive_qsa_chunk_inputs(position, position_constants[blocks], chunk_constants[blocks])
++                try:
++                    sparse, masked = _select(owners[blocks], index_query, state, chunk, chunk_constants[blocks], rows)
++                    results[blocks] = (uint32_bits(download_replica(sparse)), masked)
++                    _free(sparse)
++                finally:
++                    _free(index_query)
++                    chunk.deallocate()
++            full_indices, full_masked = results[BLOCKS]
++            for blocks, (indices, masked) in results.items():
++                if blocks == BLOCKS:
++                    continue
++                label = (
++                    f"{rows} rows from P0={start}, bucket {blocks} vs {BLOCKS} ({'fused' if fused_paths else 'chain'})"
++                )
++                assert_tensors_equal(indices, full_indices, f"sparse indices, {label}")
++                if masked is not None:
++                    assert_tensors_equal(
++                        masked.view(torch.int16),
++                        full_masked[..., :blocks].contiguous().view(torch.int16),
++                        f"masked scores on the bucket's columns, {label}",
++                    )
++                compared += 1
++        assert compared > 0, f"no start position has a narrower bucket for {rows} rows"
++    finally:
++        _free(*owned)
++        for constants in (*position_constants.values(), *chunk_constants.values()):
++            constants.deallocate()
+-- 
+2.43.0
+

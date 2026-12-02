@@ -1,0 +1,243 @@
+From 2c95621a410063d2b91cfc3ac54e1b5d368040aa Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 04:07:09 +0900
+Subject: [PATCH 14/15] qwen38 QSA block buckets: score a slice of the cache
+ prefix, not a view (the view refused a smaller volume)
+
+The bucketed bodies scored ttnn.experimental.view(cache, (1, 1, B + 32, 128)); on device every Python
+overload of that view goes through infer_dims_for_reshape, which refuses a smaller volume
+(reshape_common.cpp:58), so the first bucketed warm slab failed at engine start (s11-qb-131k). A bucket
+now scores a copy of the cache's first B + 32 tile rows (ttnn.slice, one per layer and chunk, taken after
+the chunk's own compressed rows are written, freed after the scores: at most 8 MiB at B = 32,768); the
+full width keeps the cache itself. The no-device fake view now refuses a smaller volume as the device
+does (the old form fails that test), and the test checks the slice is taken once and freed after the
+indexer calls.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../qwen38_flash_next/docs/PREFILL.md         |  5 ++-
+ .../tests/test_qsa_block_buckets_device.py    |  2 +-
+ .../tests/test_qsa_block_buckets_no_device.py | 35 ++++++++++++------
+ .../blackhole/qwen38_flash_next/ttnn/qsa.py   | 37 ++++++++++++++-----
+ 4 files changed, 56 insertions(+), 23 deletions(-)
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+index d94fadaba1a..7946c137fc9 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+@@ -101,8 +101,9 @@ The QSA indexer scores every allocated compressed block: a prompt of any length
+ pays for 8,192. `QWEN38_QSA_BLOCK_BUCKETS=1` (read when the generic and chunk states are allocated; off by default)
+ captures every chunk and slab form once more per scored-block bucket below the allocated count (8,192 blocks times a
+ power of two: 8,192 / 16,384 / 32,768 below 65,536 at 262K), and the driver replays the smallest bucket a chunk's rows
+-reach from where it starts (`qsa.qsa_rows_needed_blocks`: `(P0 + rows) // 4 + 1`). A bucket's body scores a zero-copy
+-view of the compressed cache's first `B + 32` rows with its indexer window at `B` (`Qwen38TTNNQSA.set_scored_blocks`,
++reach from where it starts (`qsa.qsa_rows_needed_blocks`: `(P0 + rows) // 4 + 1`). A bucket's body scores a copy of
++the compressed cache's first `B + 32` rows (one tile-row slice per layer, freed after scoring; a view cannot shrink a
++tensor) with its indexer window at `B` (`Qwen38TTNNQSA.set_scored_blocks`,
+ `_indexer_keys`) and takes the bucket's position and chunk constants (`Qwen38TTNNTextModel.qsa_block_bucket`); the
+ cache writes are unchanged. Each block's score, the merge and the mask are the same on the prefix, and the blocks past
+ it are masked in the full form: the selection is expected to be bitwise the full form's (a device test compares the
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py
+index 63ca74df0c2..bae5de735e2 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_device.py
+@@ -3,7 +3,7 @@
+ 
+ """The scored-block buckets (``QWEN38_QSA_BLOCK_BUCKETS=1``) against the full width on the 1x4 mesh: at a 262,144-token
+ allocated context (65,536 compressed blocks), the block selection of every prefill form (the 2048 / 1024 / 512-row slabs and
+-the 128 / 32-row chunks) from a chunk start P0, scored over a bucket's prefix view of the compressed cache, must give the
++the 128 / 32-row chunks) from a chunk start P0, scored over a copy of the bucket's prefix of the compressed cache, must give the
+ same sparse indices bit for bit as the full-width scoring of the same cache and query; the chunk forms' masked scores must
+ agree bit for bit on the bucket's columns too.
+ 
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_no_device.py
+index d2b84a455fd..3699c1aa207 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_buckets_no_device.py
+@@ -7,6 +7,8 @@ model's bucket context."""
+ 
+ from __future__ import annotations
+ 
++import math
++
+ from dataclasses import dataclass
+ from types import SimpleNamespace
+ from typing import Any
+@@ -136,10 +138,13 @@ def _qsa(monkeypatch, calls):
+         return _Tensor((1, 1, 32, keys.shape[2]))
+ 
+     def slice_(tensor, begins, ends, memory_config=None):
+-        calls.append(("slice", ends))
+-        return _Tensor(tuple(e - b for b, e in zip(begins, ends)))
++        calls.append(("slice", tensor.name, ends))
++        return _Tensor(tuple(e - b for b, e in zip(begins, ends)), name=f"slice of {tensor.name}")
+ 
+     def view(tensor, shape):
++        # as ttnn.experimental.view (reshape_common.cpp infer_dims_for_reshape): the volume cannot change
++        if math.prod(shape) != math.prod(tensor.shape):
++            raise RuntimeError(f"TT_FATAL: new_volume == old_volume ({tensor.shape} -> {shape})")
+         calls.append(("view", tensor.name, shape))
+         return _Tensor(tuple(shape), name=f"view of {tensor.name}")
+ 
+@@ -148,7 +153,7 @@ def _qsa(monkeypatch, calls):
+         DRAM_MEMORY_CONFIG="dram",
+         bfloat16="bf16",
+         ROW_MAJOR_LAYOUT="rm",
+-        deallocate=lambda tensor: None,
++        deallocate=lambda tensor: calls.append(("deallocate", tensor.name)),
+         slice=slice_,
+         concat=lambda tensors, dim, memory_config=None: _Tensor((1, 1, 32 * len(tensors), tensors[0].shape[3])),
+         all_reduce=lambda tensor, **kwargs: _Tensor(tensor.shape),
+@@ -159,7 +164,7 @@ def _qsa(monkeypatch, calls):
+     return qsa
+ 
+ 
+-def test_the_layer_scores_its_bucket_on_a_view_of_the_cache(expect_error, monkeypatch) -> None:
++def test_the_layer_scores_its_bucket_on_a_copy_of_the_cache_prefix(expect_error, monkeypatch) -> None:
+     calls: list[tuple] = []
+     qsa = _qsa(monkeypatch, calls)
+     state = SimpleNamespace(compressed_index_cache=_Tensor((1, 1, 65536 + 32, 128), layout="tile", name="cache"))
+@@ -170,21 +175,29 @@ def test_the_layer_scores_its_bucket_on_a_view_of_the_cache(expect_error, monkey
+     masked = qsa._score_blocks_chunk(query, state, chunk)
+     assert masked.shape == (1, 1, 128, 65536)
+     indexer_calls = [call for call in calls if call[0] == "indexer"]
+-    assert indexer_calls == [("indexer", "cache", (1, 1, 65568, 128), 65536)] * 4 and not any(
+-        call[0] == "view" for call in calls
+-    )
+-    # a bucket: a view of its first B + 32 rows, the window at B, the score row and the mask B wide
++    assert indexer_calls == [("indexer", "cache", (1, 1, 65568, 128), 65536)] * 4
++    assert not any(call[0] == "view" or call[1:2] == ("cache",) for call in calls if call[0] in ("slice", "deallocate"))
++    # a bucket: a copy of its first B + 32 rows (sliced once, freed after the scores), the window at B, the score row
++    # and the mask B wide
+     calls.clear()
+     qsa.set_scored_blocks(8192)
+     assert qsa.scored_blocks == 8192 and qsa.indexer_chunk_start == 8192
+     chunk = SimpleNamespace(rows=128, indexer_neg_mask=_Tensor((1, 1, 128, 8192)))
+     masked = qsa._score_blocks_chunk(query, state, chunk)
+     assert masked.shape == (1, 1, 128, 8192)
+-    assert [call for call in calls if call[0] == "view"] == [("view", "cache", (1, 1, 8192 + 32, 128))]
++    assert not any(call[0] == "view" for call in calls)
++    assert [call for call in calls if call[0] == "slice" and call[1] == "cache"] == [
++        ("slice", "cache", (1, 1, 8192 + 32, 128))
++    ]
+     assert [call for call in calls if call[0] == "indexer"] == [
+-        ("indexer", "view of cache", (1, 1, 8224, 128), 8192)
++        ("indexer", "slice of cache", (1, 1, 8224, 128), 8192)
+     ] * 4
+-    assert ("slice", (1, 1, 32, 8192)) in calls and ("partial", (1, 1, 128, 8192), (1, 1, 128, 8192)) in calls
++    assert calls.index(("deallocate", "slice of cache")) > max(i for i, c in enumerate(calls) if c[0] == "indexer")
++    assert ("partial", (1, 1, 128, 8192), (1, 1, 128, 8192)) in calls
++    assert sum(1 for call in calls if call[0] == "slice" and call[2] == (1, 1, 32, 8192)) == 4
++    # the fake view refuses a smaller volume, as the device's does (what the first form of this lever met on device)
++    with expect_error(RuntimeError):  # allow-pytest.raises: pure contract test
++        qsa_module.ttnn.experimental.view(state.compressed_index_cache, (1, 1, 8224, 128))
+     # the lanes and the eager path score every block only; back to the allocated count
+     with expect_error(ValueError):  # allow-pytest.raises: pure contract test
+         qsa._require_full_scoring("the QSA lanes")
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+index 06e43c8a55e..2b62d96a5e0 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+@@ -212,7 +212,21 @@ def _indexer_keys_of(qsa, state):
+     blocks = _scored_blocks_of(qsa)
+     if blocks == qsa.allocated_compressed_blocks:
+         return state.compressed_index_cache
+-    return ttnn.experimental.view(state.compressed_index_cache, (1, 1, blocks + ttnn.TILE_SIZE, INDEX_HEAD_DIM))
++    # A copy of the first blocks + 32 rows (TILE rows, whole tiles): ttnn.experimental.view refuses a smaller volume
++    # (reshape_common.cpp infer_dims_for_reshape), and the indexer splits its work by the key tensor's own length.
++    return ttnn.slice(
++        state.compressed_index_cache,
++        (0, 0, 0, 0),
++        (1, 1, blocks + ttnn.TILE_SIZE, INDEX_HEAD_DIM),
++        memory_config=ttnn.DRAM_MEMORY_CONFIG,
++    )
++
++
++def _release_indexer_keys(keys, state) -> None:
++    """Free the keys ``_indexer_keys_of`` copied for a bucket (the generic cache itself is the state's)."""
++
++    if keys is not state.compressed_index_cache:
++        _deallocate(keys)
+ 
+ 
+ # Each expansion gather reads half the budget: the pinned runtime's ROW_MAJOR
+@@ -3551,9 +3565,10 @@ class Qwen38TTNNQSA:
+         self.indexer_chunk_start = blocks
+ 
+     def _indexer_keys(self, state):
+-        """The compressed keys the indexer scores: the generic cache itself at the full width, else a view of its first
+-        ``scored_blocks + 32`` rows (the same buffer: an interleaved tile tensor's first pages; its last 32 rows, real
+-        blocks past the bucket, are the query window whose columns are sliced away). Never deallocated: it is a view."""
++        """The compressed keys the indexer scores: the generic cache itself at the full width, else a copy of its first
++        ``scored_blocks + 32`` rows (taken after the chunk's own compressed rows are written; its last 32 rows, real blocks
++        past the bucket, are the query window whose columns are sliced away). The caller frees a copy
++        (``_release_indexer_keys``)."""
+ 
+         return _indexer_keys_of(self, state)
+ 
+@@ -4781,14 +4796,16 @@ class Qwen38TTNNQSA:
+         query_tile = ttnn.reshape(index_query, tile_shape, tile_shape)
+         _retag_tensor(query_tile, reference=index_query, shard_dim=1)
+         blocks = _scored_blocks_of(self)
++        keys = _indexer_keys_of(self, state)
+         local_scores = ttnn.experimental.indexer_score_dsa(
+             query_tile,
+-            _indexer_keys_of(self, state),
++            keys,
+             self.index_gate,
+             chunk_start_idx=self.indexer_chunk_start,
+             compute_kernel_config=self.indexer_compute_config,
+             seq_shard_axes=[STAGING_AXIS],
+         )
++        _release_indexer_keys(keys, state)
+         score_row = ttnn.slice(
+             local_scores,
+             (0, 0, 0, 0),
+@@ -4997,14 +5014,16 @@ class Qwen38TTNNQSA:
+         # The window [chunk_start, chunk_start + 32) ends at the cache's last
+         # row, so the kernel's deduced kv_len (T) is the window's end.
+         blocks = _scored_blocks_of(self)
++        keys = _indexer_keys_of(self, state)
+         local_scores = ttnn.experimental.indexer_score_dsa(
+             query_tile,
+-            _indexer_keys_of(self, state),
++            keys,
+             self.index_gate,
+             chunk_start_idx=self.indexer_chunk_start,
+             compute_kernel_config=self.indexer_compute_config,
+             seq_shard_axes=[STAGING_AXIS],
+         )
++        _release_indexer_keys(keys, state)
+         # query_tile shares index_query's buffer; the caller releases index_query.
+         score_row = ttnn.slice(
+             local_scores,
+@@ -5601,6 +5620,7 @@ class Qwen38TTNNQSA:
+                 )
+             )
+             _deallocate(local_scores)
++        _release_indexer_keys(keys, state)
+         if rows == CHUNK_ROWS:
+             score_rows = score_tiles[0]
+         else:
+@@ -5739,6 +5759,7 @@ class Qwen38TTNNQSA:
+             _require_shape(masked, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), "masked QSA slab block scores")
+             block_ids_parts.append(ttnn.experimental.topk_large_indices(masked, k=BLOCK_TOPK))
+             _deallocate(masked)
++        _release_indexer_keys(keys, state)
+         if len(block_ids_parts) == 1:
+             block_ids = block_ids_parts[0]  # ttnn.concat of one tensor returns it (an alias): the part is the result
+         else:
+@@ -6025,9 +6046,7 @@ class Qwen38TTNNQSA:
+         attention_tiles = (
+             [local_attention if in_shard else ttnn.to_memory_config(local_attention, self.out_act_memory_config)]
+             if rows == CHUNK_ROWS
+-            else []
+-            if slab
+-            else dram_sharded_row_tiles(local_attention, self.out_act_memory_config)
++            else [] if slab else dram_sharded_row_tiles(local_attention, self.out_act_memory_config)
+         )
+         partial_tiles = []
+         for attention_ws in attention_tiles:
+-- 
+2.43.0
+

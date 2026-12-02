@@ -1,0 +1,143 @@
+From 411a0238c21d2ccbf9be49888e086d369808880f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 02:30:37 +0900
+Subject: [PATCH 11/15] qwen38 chat session: open the mesh with a smaller
+ worker L1 (QWEN38_WORKER_L1_SIZE), opt-in
+
+A resident decode sharing this mesh (tt-strata P1 R6) needs a larger kernel config buffer. On Blackhole
+that buffer is the L1 between the config base and the allocator's start, which is BASE + SIZE -
+worker_l1_size (tt_metal/impl/context/metal_context.cpp, program/dispatch.cpp
+initialize_worker_config_buf_mgr): every byte taken off worker_l1_size (default 1,460,288) is a
+byte of kernel config buffer and a byte less for every op's circular buffers.
+
+QWEN38_WORKER_L1_SIZE (bytes, a multiple of 64; unset keeps the default) is passed to
+ttnn.open_mesh_device's worker_l1_size (ttnn/distributed/distributed.py:652). The open logs the L1
+view (bytes, allocated and largest free block per bank) and returns it in the topology record.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_worker_l1_switch_no_device.py  | 18 ++++++++
+ .../tools/qwen38_chat_session.py              | 41 +++++++++++++++++++
+ 2 files changed, 59 insertions(+)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_worker_l1_switch_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_worker_l1_switch_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_worker_l1_switch_no_device.py
+new file mode 100644
+index 00000000000..6c321075b7a
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_worker_l1_switch_no_device.py
+@@ -0,0 +1,18 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The mesh's worker L1 size switch (``QWEN38_WORKER_L1_SIZE``) without a device."""
++
++from __future__ import annotations
++
++from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
++
++
++def test_the_worker_l1_switch(expect_error) -> None:
++    """QWEN38_WORKER_L1_SIZE (the resident decode's larger kernel config buffer): unset keeps the runtime's default."""
++
++    assert session_module.worker_l1_size_request({}) is None
++    assert session_module.worker_l1_size_request({"QWEN38_WORKER_L1_SIZE": "1427520"}) == 1_427_520
++    for bad in ("0", "-64", "1000", "1.5e6", "big"):
++        with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++            session_module.worker_l1_size_request({"QWEN38_WORKER_L1_SIZE": bad})
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+index d0c064b7fc2..bdb877266f4 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+@@ -12,6 +12,7 @@ object; ``Qwen38TracedChain`` is the hardware one.
+ from __future__ import annotations
+ 
+ import json
++import os
+ import time
+ from dataclasses import dataclass, field, replace
+ from functools import partial
+@@ -19,6 +20,7 @@ from pathlib import Path
+ from typing import Any, Callable, Iterator, Mapping, Sequence
+ 
+ import torch
++from loguru import logger
+ from ttnn.tools.trace_allocation_tracker import TRACE_ALLOC_TRACKING, TraceAllocationTracker, acknowledge_corruptible
+ 
+ import ttnn
+@@ -1831,6 +1833,23 @@ def resolve_route(hardware_profile: ResidentHardwareProfile) -> tuple[ResidentHa
+     return hardware_profile, derivation
+ 
+ 
++WORKER_L1_SIZE_ENV = "QWEN38_WORKER_L1_SIZE"
++
++
++def worker_l1_size_request(environ: Mapping[str, str] = os.environ) -> int | None:
++    """``QWEN38_WORKER_L1_SIZE``: the worker L1 bytes the mesh opens with (unset: the runtime's default, 1,460,288 on
++    Blackhole). A smaller value moves the start of the allocator's L1 up and grows the kernel config buffer by the same
++    bytes (tt_metal/impl/program/dispatch.cpp initialize_worker_config_buf_mgr): what a resident decode sharing this
++    mesh needs for its kernels, at the cost of that much L1 for every op's circular buffers."""
++
++    value = environ.get(WORKER_L1_SIZE_ENV, "").strip()
++    if not value:
++        return None
++    if not value.isdigit() or int(value) <= 0 or int(value) % 64:
++        raise ValueError(f"{WORKER_L1_SIZE_ENV} must be a positive multiple of 64 bytes, got {value!r}")
++    return int(value)
++
++
+ def open_partition_b_mesh(
+     marker: Marker, hardware_profile: ResidentHardwareProfile, *, command_queues: int = 1
+ ) -> tuple[Any, dict]:
+@@ -1856,6 +1875,7 @@ def open_partition_b_mesh(
+         )
+     hardware_profile, derivation = resolve_route(hardware_profile)
+     chips_with_mmio = derivation["chips_with_mmio"]
++    worker_l1_size = worker_l1_size_request()
+     route, route_nodes = hardware_profile.route, hardware_profile.route_nodes
+     lock_proof = hardware_profiles.verify_inherited_locks(hardware_profile)
+     marker("before-fabric-enable")
+@@ -1869,12 +1889,18 @@ def open_partition_b_mesh(
+             l1_small_size=24576,
+             trace_region_size=0,
+             **({"num_command_queues": command_queues} if command_queues != 1 else {}),
++            **({} if worker_l1_size is None else {"worker_l1_size": worker_l1_size}),
+         )
+         if tuple(int(value) for value in mesh.shape) != MESH_SHAPE:
+             mesh.reshape(ttnn.MeshShape(*MESH_SHAPE))
+         Qwen38MeshContract(route).validate_mesh(mesh)
+         live_mapping = hardware_profiles.live_mapping(mesh, chips_with_mmio, hardware_profile)
+         mesh.enable_program_cache()
++        l1_after_open = _l1_view(mesh)
++        logger.info(
++            f"mesh opened with worker L1 {'default' if worker_l1_size is None else worker_l1_size} "
++            f"({WORKER_L1_SIZE_ENV}): L1 per bank {l1_after_open}"
++        )
+     except BaseException:
+         if mesh is not None:  # a failed identity check after the open: release the cards before the fabric
+             ttnn.close_mesh_device(mesh)
+@@ -1896,6 +1922,21 @@ def open_partition_b_mesh(
+         "collective_topology": "Linear",
+         "live_mapping": live_mapping,
+         "preopen_runner_lock_proof": lock_proof,
++        "worker_l1_size_request": worker_l1_size,
++        "l1_after_open": l1_after_open,
++    }
++
++
++def _l1_view(mesh) -> dict[str, int]:
++    """The mesh allocator's L1 view: per bank (one bank per worker core) its size, what is allocated and the largest
++    free block."""
++
++    view = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
++    return {
++        "num_banks": int(view.num_banks),
++        "bytes_per_bank": int(view.total_bytes_per_bank),
++        "allocated_bytes_per_bank": int(view.total_bytes_allocated_per_bank),
++        "largest_contiguous_bytes_free_per_bank": int(view.largest_contiguous_bytes_free_per_bank),
+     }
+ 
+ 
+-- 
+2.43.0
+

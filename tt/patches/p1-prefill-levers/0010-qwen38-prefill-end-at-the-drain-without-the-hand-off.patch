@@ -1,0 +1,534 @@
+From 456f154fe0989d41f7b95ca55e6170130d356f42 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 02:23:52 +0900
+Subject: [PATCH 10/15] qwen38 prefill: end at the drain without the hand-off
+ for an external decode (QWEN38_PREFILL_HANDOFF=external), opt-in
+
+For the resident decode's R6 hand-off (tt-strata docs/tt/resident-r6-handoff.md, version 2): the
+external decode reads the prefill's end state directly, so the demo's own hand-off (about 30 ms
+eager, or its traced form) is skipped.
+
+- Driver: handoff="demo" (default) or "external"; external ends at the drain (one synchronize, so
+  the caller's eager work cannot land in a running trace's addresses) and leaves the generic state
+  (GDN states, KV and compressed caches) and the 32-row chunk state's carries (GDN and PLE history
+  rows, kept KV slab and raw keys) as the chunks committed them. Timing: handoff_external.
+- Session: prefill_external(token_ids), enabled by QWEN38_PREFILL_HANDOFF=external: reset, chunk
+  prefill of all but the last token, no hand-off; returns the driver's result (None for prompts too
+  short for the chunked prefill). complete() keeps the hand-off whatever the switch says.
+- Chain: the demo's decode (execute_head / execute_tail / the pass replays) and another chunk
+  prefill refuse to run on such a state until a reset (require_demo_handoff); the next complete()
+  resets.
+- No-device tests on the driver fakes and chain / session stubs; PREFILL.md section.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../qwen38_flash_next/docs/PREFILL.md         |  10 +
+ ...test_prefill_external_handoff_no_device.py | 202 ++++++++++++++++++
+ .../tools/qwen38_chat_session.py              |  71 +++++-
+ .../tools/qwen38_prefill_driver.py            |  35 ++-
+ 4 files changed, 315 insertions(+), 3 deletions(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_handoff_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+index 77e6a4d5c66..582a2c47c3b 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+@@ -84,6 +84,16 @@ slab of an open block or zero. The ops are the eager ones, so the state they lea
+ hand-off trace is queued behind the last chunk's replay, so `prefill_handoff_wait_ms` then covers the replays still
+ queued and the hand-off together.
+ 
++## A prefill without the hand-off (for an external decode)
++
++`QWEN38_PREFILL_HANDOFF=external` (off by default) enables `Qwen38ChatSession.prefill_external(token_ids)`: a reset, the
++chunked prefill of all but the last prompt token, and an end at the drain, without the hand-off (eager or traced). The
++generic state then holds what the chunks committed (the GDN states, the KV and compressed caches) and the 32-row chunk
++state the carries a hand-off reads (the GDN and PLE history rows, the kept KV slab and raw keys), for another decode
++to take over from them; the returned position P is where it runs the last prompt token. The demo's own decode refuses
++to run on such a state (`Qwen38TracedChain.require_demo_handoff`) until a reset, and the next `complete` resets. Prompts
++too short for the chunked prefill return None after the reset. `complete` keeps the hand-off whatever the switch says.
++
+ ## Numerics
+ 
+ The slab is tolerance class against the chunk bodies: its matmuls accumulate K in another block order than the
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_handoff_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_handoff_no_device.py
+new file mode 100644
+index 00000000000..5632d2292b0
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_handoff_no_device.py
+@@ -0,0 +1,202 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""A prefill that ends without the demo's hand-off (``QWEN38_PREFILL_HANDOFF=external``, the resident decode's R6) without a
++device: the switch, the driver's drain-only end in the eager and the traced form, the chain's refusal of the demo's decode
++until a reset, and the session's ``prefill_external``."""
++
++from __future__ import annotations
++
++from types import SimpleNamespace
++
++import pytest
++
++from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
++from models.demos.blackhole.qwen38_flash_next.tools import qwen38_prefill_driver as driver_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import model as model_module
++
++STATES = {rows: SimpleNamespace(rows=rows) for rows in (32, 128, 2048)}
++
++
++def test_the_switch(expect_error) -> None:
++    assert driver_module.prefill_handoff_mode({}) == "demo"
++    assert driver_module.prefill_handoff_mode({"QWEN38_PREFILL_HANDOFF": "demo"}) == "demo"
++    assert driver_module.prefill_handoff_mode({"QWEN38_PREFILL_HANDOFF": "external"}) == "external"
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        driver_module.prefill_handoff_mode({"QWEN38_PREFILL_HANDOFF": "1"})
++
++
++def _prefill(prefill_fakes, handoff, traces=None):
++    return driver_module.Qwen38ChunkPrefill(
++        prefill_fakes.model,
++        "mesh",
++        "state",
++        STATES[32],
++        1,
++        forced_step=prefill_fakes.forced_step,
++        long_chunk_state=STATES[128],
++        long_chunk_trace_id=2,
++        slab_state=STATES[2048],
++        slab_trace_id=30,
++        handoff_traces=traces,
++        handoff=handoff,
++    )
++
++
++def _events_unnumbered(log):
++    return [entry[:1] if entry[0] in ("record", "wait") else entry for entry in log]
++
++
++@pytest.mark.parametrize("count", [85, 999, 2048 + 128, 3999])
++def test_the_eager_prefill_ends_at_the_drain(prefill_fakes, count) -> None:
++    """The same replays as with the demo's hand-off, then one synchronize and nothing else: no finish_prefill."""
++
++    tokens = list(range(1000, 1000 + count))
++    demo = _prefill(prefill_fakes, "demo").run(tokens, start_position=0, ple_context=None)
++    demo_log = list(prefill_fakes.log)
++    prefill_fakes.log.clear()
++    external = _prefill(prefill_fakes, "external").run(tokens, start_position=0, ple_context=None)
++    log = prefill_fakes.log
++    assert ("finish", 32, count) in demo_log and not any(entry[0] == "finish" for entry in log)
++    assert demo_log[-3:] == [("synchronize",), ("finish", 32, count), ("synchronize",)]
++    assert _events_unnumbered(log) == _events_unnumbered(demo_log[:-2])  # everything up to the drain is the same
++    assert external.position == demo.position == count and external.ple_context == demo.ple_context
++    assert external.timing.handoff_external and not demo.timing.handoff_external
++    assert 0.0 <= external.timing.handoff_wait_ms <= external.timing.handoff_ms
++
++
++def test_the_traced_prefill_replays_its_seed_but_no_hand_off(prefill_fakes) -> None:
++    log = prefill_fakes.log
++    model = prefill_fakes.model
++    model.prefill_seed_host = lambda state, chunk_state: log.append(("seed_host", state, chunk_state.rows))
++    model.prefill_handoff_host = lambda *args, **kwargs: log.append(("handoff_host",)) or (0, False)
++    forms = {form: 60 + index for index, form in enumerate(model_module.HANDOFF_FORMS)}
++    traces = driver_module.Qwen38PrefillHandoffTraces(seed=50, handoff=forms, ring_select="ring", mtp=False)
++    result = _prefill(prefill_fakes, "external", traces).run(list(range(999)), start_position=0, ple_context=None)
++    names = [entry[0] for entry in log]
++    replays = [entry[1] for entry in log if entry[0] == "replay"]
++    assert "seed_host" in names and replays[0] == 50
++    assert "handoff_host" not in names and not set(replays) & set(forms.values())
++    assert log[-1] == ("synchronize",) and result.timing.handoff_external
++
++
++def test_a_prompt_of_alignment_steps_only_has_nothing_to_skip(prefill_fakes) -> None:
++    """From P = 25, five tokens are all alignment steps (forced through the demo's decode): no chunk, no hand-off."""
++
++    result = _prefill(prefill_fakes, "external").run(list(range(5)), start_position=25, ple_context=None)
++    assert result.position == 30 and not result.timing.handoff_external
++    assert [entry[0] for entry in prefill_fakes.log] == ["forced_step"] * 5
++
++
++def test_the_driver_refuses_an_unknown_hand_off(expect_error, prefill_fakes) -> None:
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        _prefill(prefill_fakes, "resident")
++
++
++# --------------------------------------------------------------------------- the chain and the session
++
++
++def _chain(monkeypatch, log):
++    chain = object.__new__(session_module.Qwen38TracedChain)
++    chain.construction = SimpleNamespace(builder=SimpleNamespace(mesh_device="mesh"))
++    chain.head_trace_ids, chain.tail_trace_ids = [10, 11, 12, 13], [20, 21, 22, 23]
++    chain.mtp = None
++    chain.external_handoff = None
++    chain.built_target = SimpleNamespace(
++        model=SimpleNamespace(reset_generic_state_inplace=lambda state: log.append("reset"))
++    )
++    chain.state = SimpleNamespace(position=SimpleNamespace(read=lambda: 0))
++    chain.token_row_io = "row"
++    fake_ttnn = SimpleNamespace(
++        _ttnn_execute_trace=lambda mesh, trace_id, cq_id, blocking: log.append(("replay", trace_id)),
++        synchronize_device=lambda mesh: log.append("synchronize"),
++    )
++    monkeypatch.setattr(session_module, "ttnn", fake_ttnn)
++    monkeypatch.setattr(
++        session_module.Qwen38TracedChain, "write_token_row", lambda self, token: log.append(("row", token))
++    )
++    monkeypatch.setattr(session_module.resident_decode, "require_token_row_holds", lambda *args, **kwargs: None)
++    monkeypatch.setattr(session_module.resident_decode, "host_token_row", lambda token: token)
++    return chain
++
++
++def test_the_chain_refuses_the_demos_decode_until_a_reset(expect_error, monkeypatch) -> None:
++    log = []
++    chain = _chain(monkeypatch, log)
++    chain.execute_head(1)
++    chain.execute_tail(1)
++    assert log == [("replay", 11), ("replay", 21)]
++    chain.external_handoff = 998
++    for call in (
++        lambda: chain.execute_head(2),
++        lambda: chain.execute_tail(2),
++        lambda: chain._replay(5),
++        lambda: chain._enqueue(5),
++    ):
++        with expect_error(session_module.Qwen38ChatChainError):  # allow-pytest.raises: pure contract test
++            call()
++    with expect_error(session_module.Qwen38ChatChainError):  # allow-pytest.raises: pure contract test
++        chain.chunk_prefill([1] * 40, start_position=0, ple_context=None, forced_step=None)
++    assert log == [("replay", 11), ("replay", 21)]  # nothing reached the device
++    chain.reset_and_seed(7)
++    assert chain.external_handoff is None and "reset" in log
++    chain.execute_head(3)
++    assert log[-1] == ("replay", 13)
++
++
++def _session(monkeypatch, log, chain):
++    session = object.__new__(session_module.Qwen38ChatSession)
++    session.chain = chain
++    session.poisoned = False
++    session.context_limit = 32704
++    session.reset = lambda: log.append("session_reset")
++    session.chunk_prefill_rows = lambda count: count  # every row chunkable on this fake
++    return session
++
++
++def test_prefill_external_needs_the_switch_and_text(expect_error, monkeypatch) -> None:
++    log = []
++    session = _session(monkeypatch, log, SimpleNamespace(external_handoff=None))
++    monkeypatch.delenv("QWEN38_PREFILL_HANDOFF", raising=False)
++    with expect_error(session_module.Qwen38ChatRequestError):  # allow-pytest.raises: pure contract test
++        session.prefill_external([1, 2, 3])
++    monkeypatch.setenv("QWEN38_PREFILL_HANDOFF", "external")
++    image_pad = session_module.vision_splice.IMAGE_TOKEN_ID
++    with expect_error(session_module.Qwen38ChatRequestError):  # allow-pytest.raises: pure contract test
++        session.prefill_external([1, image_pad, 3] * 10)
++    with expect_error(session_module.Qwen38ChatRequestError):  # allow-pytest.raises: pure contract test
++        session.prefill_external([1] * 32704)
++    assert log == [] and not session.poisoned
++
++
++def test_prefill_external_resets_then_chunk_prefills_all_but_the_last_token(monkeypatch) -> None:
++    log = []
++    session = _session(monkeypatch, log, SimpleNamespace(external_handoff=None))
++    monkeypatch.setenv("QWEN38_PREFILL_HANDOFF", "external")
++    result = SimpleNamespace(position=99)
++
++    def chunked(token_ids, following, should_stop, vision=None, *, handoff="demo", **kwargs):
++        log.append(("chunked", list(token_ids), following, handoff))
++        return result
++
++    session._prefill_chunked = chunked
++    tokens = list(range(500, 600))
++    assert session.prefill_external(tokens) is result
++    assert log == ["session_reset", ("chunked", tokens[:-1], tokens[-1], "external")]
++    log.clear()
++    assert session.prefill_external(list(range(10))) is None  # too short for the chunks: reset only
++    assert log == ["session_reset"]
++
++
++def test_prefill_external_poisons_the_session_on_a_device_failure(expect_error, monkeypatch) -> None:
++    log = []
++    session = _session(monkeypatch, log, SimpleNamespace(external_handoff=None))
++    monkeypatch.setenv("QWEN38_PREFILL_HANDOFF", "external")
++
++    def broken(*args, **kwargs):
++        raise RuntimeError("device")
++
++    session._prefill_chunked = broken
++    with expect_error(RuntimeError):  # allow-pytest.raises: pure contract test
++        session.prefill_external(list(range(100)))
++    assert session.poisoned
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+index 3aedbf2ce02..d0c064b7fc2 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+@@ -47,6 +47,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import
+     Qwen38PrefillHandoffTraces,
+     Qwen38PrefillResult,
+     alignment_steps,
++    prefill_handoff_mode,
+ )
+ from models.demos.blackhole.qwen38_flash_next.ttnn import fused as fused_module
+ from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
+@@ -949,6 +950,7 @@ class Qwen38ChatSession:
+         *,
+         between_chunks: Callable[[int, int], None] | None = None,
+         event_rows: int | None = None,
++        handoff: str = "demo",
+     ) -> Qwen38PrefillResult:
+         """The chunk driver over ``token_ids`` from the committed position; its alignment steps are forced steps.
+ 
+@@ -976,6 +978,8 @@ class Qwen38ChatSession:
+             hooks["between_chunks"] = between_chunks
+         if event_rows is not None:
+             hooks["event_rows"] = event_rows
++        if handoff != "demo":
++            hooks["handoff"] = handoff
+         result = self.chain.chunk_prefill(
+             token_ids,
+             start_position=start,
+@@ -1343,6 +1347,43 @@ class Qwen38ChatSession:
+         self.row_token = None
+         self.committed_vision = ()
+ 
++    def prefill_external(
++        self, token_ids: Sequence[int], should_stop: Callable[[], str | None] | None = None
++    ) -> Qwen38PrefillResult | None:
++        """R6 (``QWEN38_PREFILL_HANDOFF=external``): reset, chunk-prefill all but the last prompt token, and end at the
++        drain without the demo's hand-off, for an external decode (the resident engine) to take the state over.
++
++        Returns the driver's result: ``position`` P is where the external decode runs the last prompt token, the
++        session's ``ple_context`` is the n-gram context after the prefilled ones. The generic state holds the chunks'
++        commits (GDN states, KV and compressed caches) and ``chain.chunk_state`` the carries (GDN and PLE history rows,
++        kept KV and raw keys). None when the prompt is too short for the chunked prefill: the device is reset and the
++        external decode teacher-forces the whole prompt. Text prompts only. Until the next reset the chain refuses the
++        demo's own decode, and the next ``complete`` resets."""
++
++        if prefill_handoff_mode() != "external":
++            raise Qwen38ChatRequestError("prefill_external needs QWEN38_PREFILL_HANDOFF=external")
++        token_ids = list(token_ids)
++        if not token_ids or any(type(value) is not int or not 0 <= value < VOCAB_SIZE for value in token_ids):
++            raise Qwen38ChatRequestError("prompt token ids must be a nonempty list of vocabulary ids")
++        if vision_splice.image_lanes(token_ids):
++            raise Qwen38ChatRequestError("prefill_external takes text prompts only")
++        if len(token_ids) >= self.context_limit:
++            raise Qwen38ChatRequestError(
++                f"context_length_exceeded: prompt {len(token_ids)} tokens leave no room under the limit {self.context_limit}"
++            )
++        if self.poisoned:
++            raise Qwen38ChatChainError("session is poisoned by an earlier device failure")
++        try:
++            self.reset()
++            if self.chunk_prefill_rows(len(token_ids) - 1) < CHUNK_PREFILL_MIN_ROWS:
++                return None
++            result = self._prefill_chunked(token_ids[:-1], token_ids[-1], should_stop, handoff="external")
++            self.row_unconsumed = False
++            return result
++        except BaseException:
++            self.poisoned = True
++            raise
++
+     def reusable_prefix(self, token_ids: Sequence[int], vision: Sequence[tuple[int, int, str]] = ()) -> tuple[int, str]:
+         """How the device meets ``token_ids``: ``(n, "extends")`` when they extend the committed ``n`` ids,
+         ``(n, "snapshot")`` when they extend the prompt-end snapshot's, else ``(0, "reset")``. The image spans'
+@@ -1440,6 +1481,8 @@ class Qwen38ChatSession:
+         started_ns = self.clock_ns()
+         spans = () if vision is None else vision.spans(token_ids)
+         common, reuse = self.reusable_prefix(token_ids, spans)
++        if getattr(self.chain, "external_handoff", None) is not None:
++            common, reuse = 0, "reset"  # the last prefill skipped the hand-off (prefill_external): nothing is reusable
+         if common and vision is not None:
+             # The extension's 1-row steps (alignment steps, or a short forced tail) must be text.
+             head = list(token_ids[common:-1])
+@@ -2036,6 +2079,9 @@ class Qwen38TracedChain:
+     mtp: Qwen38ChainMTP | None = None
+     # The prompt-end snapshot buffers, allocated before the warm pass.
+     snapshot: Any = None
++    # The position of the last prefill that skipped the demo's hand-off (prefill_external, R6): the demo's decode
++    # refuses until a reset clears it.
++    external_handoff: int | None = None
+     closed: bool = field(default=False, repr=False)
+ 
+     @property
+@@ -2059,12 +2105,23 @@ class Qwen38TracedChain:
+         self.mtp.step_inputs.write_next_token(next_token_id)
+         self.mtp.step_written = True
+ 
++    def require_demo_handoff(self) -> None:
++        """The demo's decode runs only on a state its own hand-off made: not after ``prefill_external`` until a reset."""
++
++        if getattr(self, "external_handoff", None) is not None:
++            raise Qwen38ChatChainError(
++                f"the prefill to position {self.external_handoff} skipped the demo's hand-off "
++                "(QWEN38_PREFILL_HANDOFF=external): its decode state belongs to the external decode; reset first"
++            )
++
+     def execute_head(self, residue: int) -> None:
++        self.require_demo_handoff()
+         if self.mtp is not None and not self.mtp.step_written:
+             self.write_mtp_next_token(None)  # a device-token step: the MTP row takes the resolved argmax
+         ttnn._ttnn_execute_trace(self.mesh, self.head_trace_ids[residue], cq_id=0, blocking=False)
+ 
+     def execute_tail(self, residue: int) -> None:
++        self.require_demo_handoff()
+         ttnn._ttnn_execute_trace(self.mesh, self.tail_trace_ids[residue], cq_id=0, blocking=False)
+         if self.mtp is not None:
+             self.mtp.step_written = False
+@@ -2108,6 +2165,7 @@ class Qwen38TracedChain:
+     def reset_and_seed(self, token_id: int) -> None:
+         """In-place state reset to position 0 and the seed token in the persistent row."""
+ 
++        self.external_handoff = None
+         self.built_target.model.reset_generic_state_inplace(self.state)
+         if self.mtp is not None:
+             self.mtp.alignment.layer.reset_generic_state_inplace(self.mtp.alignment.generic_state)
+@@ -2153,13 +2211,16 @@ class Qwen38TracedChain:
+         event_rows: int | None = None,
+         positions=None,
+         features=None,
++        handoff: str = "demo",
+     ) -> Qwen38PrefillResult:
+         """Run the chunk driver on this chain (not under the loop guard): alignment steps through ``forced_step``,
+-        the seed, chunk replays, the padded tail and the hand-off."""
++        the seed, chunk replays, the padded tail and the hand-off (``handoff="external"``: none, and the chain refuses
++        the demo's decode until a reset)."""
+ 
+         if self.chunk_trace_id is None:
+             raise Qwen38ChatChainError("the chain was opened without the chunk trace")
+-        return Qwen38ChunkPrefill(
++        self.require_demo_handoff()
++        result = Qwen38ChunkPrefill(
+             self.built_target.model,
+             self.mesh,
+             self.state,
+@@ -2187,6 +2248,7 @@ class Qwen38TracedChain:
+                 )
+             ),
+             **({} if event_rows is None else {"event_rows": event_rows}),
++            handoff=handoff,
+         ).run(
+             token_ids,
+             start_position=start_position,
+@@ -2197,6 +2259,9 @@ class Qwen38TracedChain:
+             features=features,
+             **({} if between_chunks is None else {"between_chunks": between_chunks}),
+         )
++        if result.timing.handoff_external:
++            self.external_handoff = result.position
++        return result
+ 
+     # -- the MTP pass loop primitives (mtp chains) ---------------------------------------------
+ 
+@@ -2204,9 +2269,11 @@ class Qwen38TracedChain:
+         return mtp_v2.verify_pass_fits(position, self.built_target.model.allocated_context)
+ 
+     def _replay(self, trace_id: int) -> None:
++        self.require_demo_handoff()
+         ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=True)
+ 
+     def _enqueue(self, trace_id: int) -> None:
++        self.require_demo_handoff()
+         ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=False)
+ 
+     def mtp_enter(
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+index 007c42782cb..af33cf5ebe2 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+@@ -24,10 +24,17 @@ With ``padded_slab_traces`` (QWEN38_SLAB_PAD=1: a padded trace per slab form, ``
+ cheapest by the host cost table ``PREFILL_COSTS_S`` and may end its slabs with one padded slab: a form run on fewer
+ prompt rows (a multiple of 32), the rest of its rows padding; the device position is written to the committed end after
+ its replay, and the rows after it (fewer than 32 when it is cheapest) run as chunks.
++
++``handoff="external"`` (the chat session's ``prefill_external``, enabled by ``QWEN38_PREFILL_HANDOFF=external``) ends the
++prefill at the drain instead of the hand-off: the generic decode state keeps what the chunks committed (the GDN states,
++the caches) and the 32-row chunk state keeps the carries a hand-off reads (the GDN and PLE history rows, the kept KV and
++raw keys), for another decode to take over from them (the resident decode's R6 hand-off). The demo's own 1-row decode
++must not run on such a state; the chain refuses until a reset.
+ """
+ 
+ from __future__ import annotations
+ 
++import os
+ import time
+ from collections.abc import Callable, Mapping, Sequence
+ from dataclasses import dataclass
+@@ -43,6 +50,18 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import CHUNK_ROWS,
+ # Rows past the prompt in the padded tail chunk: any in-vocabulary id; their state is never read after the hand-off.
+ CHUNK_PAD_TOKEN_ID = 0
+ CHUNK_EVENT_INTERVAL = 4
++PREFILL_HANDOFF_ENV = "QWEN38_PREFILL_HANDOFF"
++PREFILL_HANDOFF_MODES = ("demo", "external")
++
++
++def prefill_handoff_mode(environ: Mapping[str, str] = os.environ) -> str:
++    """``QWEN38_PREFILL_HANDOFF``: unset or ``demo``: every prefill ends with the demo's own hand-off; ``external``: the
++    chat session's ``prefill_external`` may end a prefill without it (an external decode takes the state over)."""
++
++    value = environ.get(PREFILL_HANDOFF_ENV, "").strip() or "demo"
++    if value not in PREFILL_HANDOFF_MODES:
++        raise ValueError(f"{PREFILL_HANDOFF_ENV} must be one of {PREFILL_HANDOFF_MODES}, got {value!r}")
++    return value
+ 
+ 
+ def alignment_steps(start_position: int, count: int) -> int:
+@@ -204,6 +223,8 @@ class Qwen38PrefillTiming:
+     # The hand-off's first part: the wait for the replays still queued after the loop (the chunks after the last
+     # event, the padded tail at least); ``handoff_ms`` includes it.
+     handoff_wait_ms: float = 0.0
++    # True: the prefill ended at the drain without the demo's hand-off (``handoff="external"``); handoff_ms is the drain.
++    handoff_external: bool = False
+ 
+ 
+ @dataclass(frozen=True)
+@@ -252,6 +273,7 @@ class Qwen38ChunkPrefill:
+         extra_slabs: Sequence[tuple[Any, Any]] = (),
+         padded_slab_traces: dict[int, Any] | None = None,
+         handoff_traces: Qwen38PrefillHandoffTraces | None = None,
++        handoff: str = "demo",
+     ) -> None:
+         if isinstance(event_interval, bool) or type(event_interval) is not int or event_interval <= 0:
+             raise ValueError(f"event interval must be a positive int, got {event_interval!r}")
+@@ -343,6 +365,9 @@ class Qwen38ChunkPrefill:
+                 if trace is None or isinstance(trace, (bool, str, float)):
+                     raise ValueError(f"the {name} trace must be a trace handle, got {trace!r}")
+         self.handoff_traces = handoff_traces
++        if handoff not in PREFILL_HANDOFF_MODES:
++            raise ValueError(f"the hand-off must be one of {PREFILL_HANDOFF_MODES}, got {handoff!r}")
++        self.handoff = handoff
+         self.forced_step = forced_step
+         self.pad_token_id = pad_token_id
+         self.event_interval = event_interval
+@@ -717,7 +742,12 @@ class Qwen38ChunkPrefill:
+             # keeps it within the next position's block start.  A stop inside an image leaves a state no request
+             # decodes from (an image prompt always resets), so its shift is clamped to a valid value.
+             rope_shift = 0 if positions is None else min(positions.shift_at(position), position & ~3)
+-            if self.handoff_traces is not None:
++            if self.handoff == "external":
++                # No hand-off: the drain only (the caller's eager work allocates, so no trace may still run). The
++                # generic state keeps the chunks' commits and the 32-row chunk state the carries the next decode reads.
++                ttnn.synchronize_device(self.mesh)
++                handoff_wait_ms = (time.perf_counter_ns() - handoff_started_ns) / 1_000_000
++            elif self.handoff_traces is not None:
+                 # The traced hand-off: its host half (queued behind the last replays), then the device half of its form
+                 # (with the MTP extension's) in one replay; the wait covers the replays still queued and the hand-off.
+                 form = self.model.prefill_handoff_host(
+@@ -759,12 +789,15 @@ class Qwen38ChunkPrefill:
+             slab_wait_ms=tuple(slab_wait_ms),
+             slab_sizes=tuple(slab_rows_plan[:slabs_done]),
+             slab_accepts=tuple(slab_accepts[:slabs_done]),
++            handoff_external=self.handoff == "external" and bool(plan),
+         )
+         return Qwen38PrefillResult(position, ple_context, timing, stopped)
+ 
+ 
+ __all__ = [
+     "CHUNK_EVENT_INTERVAL",
++    "PREFILL_HANDOFF_ENV",
++    "prefill_handoff_mode",
+     "Qwen38PrefillHandoffTraces",
+     "CHUNK_PAD_TOKEN_ID",
+     "Qwen38ChunkPrefill",
+-- 
+2.43.0
+

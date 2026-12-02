@@ -127,3 +127,45 @@ def test_the_patched_tree_is_used_when_built(tmp_path):
     cfg = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", tt_metal=str(tree))
     assert cfg["env"]["STRATA_TT_METAL"] == str(tree) and cfg["env"]["STRATA_ENGINE_NICE"] == "0"
     assert "STRATA_TT_METAL" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["env"]
+
+
+def test_cli_defaults_131k_slab_forms_and_levers_on_the_patched_tree(tmp_path, monkeypatch):
+    tree = tmp_path / "tt-metal-p1"
+    (tree / "ttnn" / "ttnn").mkdir(parents=True)
+    (tree / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (tree / "python_env").mkdir()
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", tree)
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", "none", "--cache-root", str(tmp_path / "c"), "--log", str(tmp_path / "l" / "e.log"),
+            "--out", str(out)]
+    M.main(base)
+    c = json.loads(out.read_text())
+    a = c["args"]
+    assert a[a.index("--allocated-context") + 1] == "131072"                      # owner 2026-12-03: serve at 131K like the RTX 5090 bar run
+    assert a[a.index("--prefill-slab") + 1] == "2048,1024,512"
+    assert c["env"]["STRATA_TT_METAL"] == str(tree) and all(c["env"][k] == v for k, v in M.DEMO_LEVERS.items())
+    M.main([*base, "--demo-levers", "off", "--prefill-slab", "2048", "--allocated-context", "32768"])
+    c = json.loads(out.read_text())
+    a = c["args"]
+    assert a[a.index("--prefill-slab") + 1] == "2048" and a[a.index("--allocated-context") + 1] == "32768"
+    assert not any(k in c["env"] for k in M.DEMO_LEVERS)
+    M.main([*base, "--prefill-slab", "0"])
+    assert "--prefill-slab" not in json.loads(out.read_text())["args"]
+    M.main([*base, "--prefill-slab", "512,2048"])
+    a = json.loads(out.read_text())["args"]
+    assert a[a.index("--prefill-slab") + 1] == "2048,512"
+
+
+def test_cli_on_the_pinned_tree_has_no_levers_and_one_slab_form(tmp_path):
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", "none", "--tt-metal", "pinned", "--cache-root", str(tmp_path / "c"),
+            "--log", str(tmp_path / "l" / "e.log"), "--out", str(out)]
+    M.main(base)
+    c = json.loads(out.read_text())
+    a = c["args"]
+    assert a[a.index("--prefill-slab") + 1] == "2048" and "STRATA_TT_METAL" not in c["env"]
+    assert not any(k in c["env"] for k in M.DEMO_LEVERS)
+    with pytest.raises(SystemExit):
+        M.main([*base, "--demo-levers", "on"])
+    with pytest.raises(SystemExit):
+        M.main([*base, "--prefill-slab", "777"])
