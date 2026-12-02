@@ -415,6 +415,16 @@ constexpr uint32_t kSelLeadWords = kSelMsg + kMsgWords;
 constexpr uint32_t kSelWList = 256, kSelWWords = kSelWList + kTopK;
 constexpr uint32_t cb_selbuf = 39;
 static_assert(!kQsa || kChunkWorkers + 1 == kSelSlots, "R4.2b: 31 chunk workers and the tail");
+// R4.2c (kQsa): a step is sparse when more than kTopK blocks are complete (P >= 2051); else every block is selected and the dense
+// path (R4.1b) is QSA, with no q', scores or selection, and the tail's indexer upkeep after its partial (off the critical path).
+// Sparse: the leader multicasts the list (kSelWList, after round 3: sem_selw 3 it + 3); the chunk workers take the listed blocks
+// below the tail tile (32 tp), round robin over the list's order (eligible entry e goes to worker e % 31), reading their 4 rows
+// each into the staging (8 blocks a position tile; the last tile's unused rows masked, cb_mask on the chunk workers); the tail takes
+// the listed blocks in its tile and the open rows 4 complete .. P (its mask built per layer from the list) — the tail tile holds
+// row P as this step writes it, which a chunk worker's DRAM read would miss. cb_qsc tile 3 word 0: the step is sparse (for the
+// leader compute).
+constexpr uint32_t kQscFlag = 3;
+FORCE_INLINE bool qsa_sparse(uint32_t complete) { return complete > kTopK; }
 constexpr uint32_t kSelBufIds = kBins, kSelBufScores = kBins + kTopK;  // (words)
 static_assert(
     !kQsa || (batch == 1 && !verify && groups == 1 && !packed && !kAttnPipe && !kKRot && !kKRtn && !kVBfp2 &&

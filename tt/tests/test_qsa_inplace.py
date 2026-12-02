@@ -204,3 +204,35 @@ def test_the_kernels_radix_select_is_the_lowest_index_top_512(case):
     got = _radix_select(bits, slots)
     want = sorted(Q.select(sc.float(), complete, tie="low").tolist())
     assert got == want
+
+
+@pytest.mark.parametrize("P", [2100, 2111, 8 * 1024 + 35, 262143])
+def test_the_sparse_rows_split_between_the_chunk_workers_and_the_tail(P):
+    """R4.2c (attn_worker_reader.cpp, a sparse step): the chunk workers take the listed blocks below the tail tile, eligible entry e
+    to worker e % 31 (at most 17 each); the tail its tile's listed blocks and the open rows 4 complete .. P. Together: exactly the
+    selected blocks' rows and the open rows, each once"""
+    g = torch.Generator().manual_seed(P)
+    complete = (P + 1) // 4
+    lst = sorted(torch.randperm(complete, generator=g)[:512].tolist())
+    lst[-1] = complete - 1  # (the newest block listed: when P % 4 == 3 it holds row P)
+    lst = sorted(set(lst))
+    while len(lst) < 512:
+        lst = sorted(set(lst) | {int(torch.randint(complete, (1,), generator=g))})
+    tail0 = 32 * (P // 32)
+    chunk_rows, per = [], []
+    for w in range(31):
+        ids = [b for e, b in enumerate(b for b in lst if 4 * b < tail0) if e % 31 == w]
+        assert len(ids) <= 17
+        per.append(len(ids))
+        chunk_rows += [4 * b + r for b in ids for r in range(4)]
+    bits = 0
+    for b in lst:
+        if 4 * b >= tail0:
+            bits |= 0xF << (4 * b - tail0)
+    for p in range(4 * complete, P + 1):
+        bits |= 1 << (p - tail0)
+    tail_rows = [tail0 + c for c in range(32) if bits >> c & 1]
+    want = sorted([4 * b + r for b in lst for r in range(4)] + list(range(4 * complete, P + 1)))
+    assert sorted(chunk_rows + tail_rows) == want
+    assert not set(chunk_rows) & set(tail_rows)
+    assert min(per) >= 1

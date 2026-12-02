@@ -170,8 +170,10 @@ void kernel_main() {
         cb_wait_front(cb_had, 1);
     }
     cb_wait_front(cb_rope, kRopeLead);
+    bool qsa_sp = false;
     if constexpr (kQsa) {
-        cb_wait_front(cb_qsc, 3);
+        cb_wait_front(cb_qsc, 4);
+        qsa_sp = read_tile_value(cb_qsc, kQscFlag, 0) != 0;  // (R4.2c: the step is sparse)
     }
     uint32_t mask = ~0u;
     if constexpr (rows_mode) {
@@ -196,8 +198,14 @@ void kernel_main() {
             } else {
                 norm_rope(cb_qraw, cb_qw, 0, cb_q_mc, cb_q_mc, packed ? kRopeQ + 3 * u : 3 * u);
                 if constexpr (kQsa) {
-                    // (R4.2a: q' of the 4 index heads after q in cb_q_mc, multicast with it)
-                    qsa_norm_rope4(cb_iqraw, cb_iqw, 3 * u, cb_q_mc);
+                    // (R4.2a: q' of the 4 index heads after q in cb_q_mc, multicast with it; R4.2c: a dense step sends the
+                    // pages unwritten — nothing reads them)
+                    if (qsa_sp) {
+                        qsa_norm_rope4(cb_iqraw, cb_iqw, 3 * u, cb_q_mc);
+                    } else {
+                        cb_reserve_back(cb_q_mc, kIt);
+                        cb_push_back(cb_q_mc, kIt);
+                    }
                 }
             }
             if constexpr (kGatePass) {

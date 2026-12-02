@@ -90,17 +90,23 @@ void kernel_main() {
 
     zero_tiles(cb_qraw, 2 * Dt);
     zero_tiles(cb_gate, 2 * Dt);
+    bool qsa_sp = false;  // (R4.2c: the step is sparse — q' only then)
     if constexpr (kQsa) {
-        // (R4.2a: rows 4 .. 31 of the index query tiles stay zero; the scalers as the workers' — tile 1, 1 / 128, for the norm)
+        // (R4.2a: rows 4 .. 31 of the index query tiles stay zero; the scalers as the workers' — tile 1, 1 / 128, for the norm;
+        // R4.2c: tile 3 word 0 the sparse flag, from the position in the token state)
         zero_tiles(cb_iqraw, kIt);
-        cb_reserve_back(cb_qsc, 3);
+        cb_reserve_back(cb_qsc, 4);
         volatile tt_l1_ptr uint16_t* sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_qsc));
+        noc_async_read(get_noc_addr_from_bank_id<true>(0, tok_addr), get_write_ptr(cb_qsc) + 3 * kTile, 64);
+        noc_async_read_barrier();
+        qsa_sp = qsa_sparse((reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_qsc) + 3 * kTile)[1] + 1) / 4);
         for (uint32_t i = 0; i < 1024; i++) {
             sc[i] = 0x3e80;
             sc[1024 + i] = 0x3c00;
             sc[2048 + i] = 0x3db5;
         }
-        cb_push_back(cb_qsc, 3);
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_qsc) + 3 * kTile)[0] = qsa_sp ? 1 : 0;
+        cb_push_back(cb_qsc, 4);
     }
     const InterleavedAddrGenFast<true> iqw_dram{
         .bank_base_address = kQsa ? get_arg_val<uint32_t>(6) : 0, .page_size = kTile, .data_format = DataFormat::Float16_b};
@@ -288,7 +294,7 @@ void kernel_main() {
             for (uint32_t d = 0; d < Dt; d++) {
                 noc_async_read_page((l % copies) * Dt + d, qw_dram, get_write_ptr(cb_qw) + d * kTile);
             }
-            if constexpr (kQsa) {
+            if (kQsa && qsa_sp) {
                 cb_reserve_back(cb_iqw, kIt);
                 for (uint32_t d = 0; d < kIt; d++) {
                     noc_async_read_page((l % copies) * kIt + d, iqw_dram, get_write_ptr(cb_iqw) + d * kTile);
@@ -296,13 +302,13 @@ void kernel_main() {
             }
             noc_async_read_barrier();
             cb_push_back(cb_qw, Dt);
-            if constexpr (kQsa) {
+            if (kQsa && qsa_sp) {
                 cb_push_back(cb_iqw, kIt);
             }
             noc_semaphore_wait_min(rows_sem, num_streamers * (l + 1));
             mark(l, 1);
             place_user(0);
-            if constexpr (kQsa) {
+            if (kQsa && qsa_sp) {
                 // (R4.2a: index head h's row -> row h of the kIt tiles; batch 1)
                 cb_reserve_back(cb_iqraw, kIt);
                 const uint32_t iq = get_write_ptr(cb_iqraw);

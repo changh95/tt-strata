@@ -621,7 +621,8 @@ def device(ns) -> dict:
                 nb = refs["exact"].qsa_last[(0, 0)]["complete"]
                 row["qsa_scores_complete"] = nb
                 row["qsa_scores_chips_equal"] = bool((sc[:, :nb] == sc[:1, :nb]).all())
-                for k in ("exact", "lofi", "lofi_tf32"):
+                # (R4.2c: the scores exist only for a sparse step — more than 512 complete blocks)
+                for k in ("exact", "lofi", "lofi_tf32") if nb > 512 else ():
                     want = torch.stack([refs[k].qsa_last[(0, c)]["scores"] for c in range(d.n)]).float()
                     got = sc[:, :nb]
                     r = dict(rel=_rel(got, want), max_abs=float((got - want).abs().max()) if nb else 0.0)
@@ -640,6 +641,10 @@ def device(ns) -> dict:
                         threshold=thr, at_threshold=int((sc[0, :nb].float() == thr).sum()),
                         above=int((sc[0, :nb].float() > thr).sum()),
                         missing=sorted(set(want) - set(lst[0].tolist()))[:8], extra=sorted(set(lst[0].tolist()) - set(want))[:8])
+                    # (R4.2c: the device's list against the references' own choice, on their scores)
+                    for k in ("exact", "lofi"):
+                        ch = set(refs[k].qsa_last[(0, 0)]["chosen"].tolist())
+                        row["qsa_list"][f"overlap_vs_{k}"] = len(ch & set(lst[0].tolist())) / 512
             if V:  # (D2: the final mixer + LM head; logits per chip in vocab order, the argmax)
                 lg = model.logits().reshape(d.n, -1)[:, : d.vocab_chip].reshape(-1)
                 for k in ("exact", "lofi"):

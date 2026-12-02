@@ -427,8 +427,16 @@ void kernel_main() {
         }
         msg[kMsgT] = (B1 << 8) | B2;
         bcast(2);
-        // round 3: the list, written by the slots (ascending block ids: the slots are in block order)
+        // round 3: the list, written by the slots (ascending block ids: the slots are in block order); R4.2c: to every worker
         noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 3));
+        noc_async_write_multicast(
+            reinterpret_cast<uint32_t>(sel + kSelList),
+            get_noc_multicast_addr(x0, y0, x1, y1, sel_w + 4 * kSelWList),
+            4 * kTopK,
+            mc_dests);
+        noc_async_write_barrier();
+        *selw_sem = 3 * it + 3;
+        noc_semaphore_set_multicast(get_semaphore(sem_selw), mc_selw_sem, mc_dests);
         if (list_dbg) {
             const InterleavedAddrGen<true> dbg{.bank_base_address = list_dbg, .page_size = 4 * kTopK};
             noc_async_write(reinterpret_cast<uint32_t>(sel + kSelList), dbg.get_noc_addr(l % copies), 4 * kTopK);

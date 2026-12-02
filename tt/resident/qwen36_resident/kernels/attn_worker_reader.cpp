@@ -76,6 +76,7 @@ FORCE_INLINE void fill_bf16(uint32_t addr, bool (*one)(uint32_t, uint32_t), uint
 uint32_t tail_r;
 uint32_t tail_u;  // (kTailBatched: the user whose placement matrix is being filled)
 uint32_t qsa_r;   // (R4.1b-2: the ring's / the compressed tile's row being filled)
+uint32_t qsa_cols;  // (R4.2c: the valid columns of a mask tile being filled — a chunk worker's count, the tail's bit set)
 
 }  // namespace
 
@@ -160,15 +161,23 @@ void kernel_main() {
     // (R4.2a: this core's compressed tile rows — chunk worker w: its share of rows 0 .. Rw - 1, Rw = (P / 4) / 32; the tail: row Rw
     // when it holds complete blocks — for compute and the writer)
     uint32_t qsa_r0 = 0, qsa_n = 0;
+    bool qsa_sp = false;
     if constexpr (kQsa) {
         const uint32_t P = tps[0] * 32 + tail_rs[0], Rw = (P / 4) / 32, complete = (P + 1) / 4;
+        const bool sp = qsa_sparse(complete);  // (R4.2c: scores and the selection only for a sparse step)
         if (role >= 2) {
             qsa_r0 = Rw;
-            qsa_n = complete > 32 * Rw ? 1 : 0;
+            qsa_n = sp && complete > 32 * Rw ? 1 : 0;
         } else {
             qsa_r0 = w * Rw / kChunkWorkers;
-            qsa_n = (w + 1) * Rw / kChunkWorkers - qsa_r0;
+            qsa_n = sp ? (w + 1) * Rw / kChunkWorkers - qsa_r0 : 0;
+            if (sp) {
+                // (R4.2c: its listed blocks instead of a dense chunk — at least 15 a layer: a KV chunk for the writer)
+                chs[0] = Chunk{0, 1, 1};
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[0] = 1;
+            }
         }
+        qsa_sp = sp;
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaRow0Word] = qsa_r0;
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaRowsWord] = qsa_n;
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaCompleteWord] = complete;
@@ -215,16 +224,6 @@ void kernel_main() {
                 p[i] = 0;
             }
         }
-        if constexpr (kQsa) {
-            // (R4.1b: the tail's staging rows r .. 31 — never read, the position is fixed for the launch — zero in every slot: the
-            // tail rows past the position must be finite, 0 x inf would poison the masked sums)
-            for (uint32_t cb : {cb_krm, cb_vrm}) {
-                volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base(cb));
-                for (uint32_t i = 0; i < get_local_cb_interface(cb).fifo_size / 4; i++) {
-                    p[i] = 0;
-                }
-            }
-        }
         if constexpr (packed) {
             // per pass and tail tile j: row (r, h) sees column c up to its row's position; per tail tile j: the
             // placement matrix of the new rows on it (row pos % 32 <- row r) and the rows it keeps
@@ -265,12 +264,16 @@ void kernel_main() {
             cb_push_back(cb_rope, kRopePages);
         }
         // per user: causal mask over the tail columns (0 up to r, -inf after); R = ones in row r, 1 - R
-        cb_reserve_back(cb_mask, packed ? 0 : kRows);
+        // (R4.2c: a sparse step's tail mask is built per layer from the list)
+        const bool resident_mask = !packed && !(kQsa && qsa_sp);
+        cb_reserve_back(cb_mask, resident_mask ? kRows : 0);
         cb_reserve_back(cb_rowsel, packed ? 0 : 2 * kRows + (kQsa ? 4 : 0));
         for (uint32_t u = 0; !packed && u < kRows; u++) {
             tail_r = tail_rs[u];
-            fill_bf16(
-                get_write_ptr(cb_mask) + u * kTile, [](uint32_t, uint32_t col) { return col <= tail_r; }, 0, 0xff80);
+            if (resident_mask) {
+                fill_bf16(
+                    get_write_ptr(cb_mask) + u * kTile, [](uint32_t, uint32_t col) { return col <= tail_r; }, 0, 0xff80);
+            }
             const uint32_t sel = get_write_ptr(cb_rowsel) + 2 * u * kTile;
             if constexpr (kTailBatched) {
                 // P_u: row u of the batched new rows into row r of the tail tile; keep: every other row
@@ -296,7 +299,9 @@ void kernel_main() {
             }
         }
         if constexpr (!packed) {
-            cb_push_back(cb_mask, kRows);
+            if (resident_mask) {
+                cb_push_back(cb_mask, kRows);
+            }
             cb_push_back(cb_rowsel, 2 * kRows + (kQsa ? 4 : 0));
             cb_reserve_back(cb_rope, kRopeTail);
             noc_async_read(
@@ -314,12 +319,23 @@ void kernel_main() {
     }
 
     if constexpr (kQsa) {
+        // (R4.1b: the staging rows a step never reads — the tail's r .. 31; R4.2c: a chunk worker's past its blocks' rows — zero in
+        // every slot: masked rows must be finite, 0 x inf would poison the sums)
+        for (uint32_t cb : {cb_krm, cb_vrm}) {
+            volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base(cb));
+            for (uint32_t i = 0; i < get_local_cb_interface(cb).fifo_size / 4; i++) {
+                p[i] = 0;
+            }
+        }
+    }
+    if constexpr (kQsa) {
         // (R4.1b-2 / R4.2a: the scalers — 0.25 (pooling), 1 / 128 (the norm's mean), the score scale 1 / sqrt(128) (bf16 0x3db5))
-        cb_reserve_back(cb_qsc, 3);
+        cb_reserve_back(cb_qsc, 4);
         fill_bf16(get_write_ptr(cb_qsc), [](uint32_t, uint32_t) { return true; }, 0x3e80, 0x3e80);
         fill_bf16(get_write_ptr(cb_qsc) + kTile, [](uint32_t, uint32_t) { return true; }, 0x3c00, 0x3c00);
         fill_bf16(get_write_ptr(cb_qsc) + 2 * kTile, [](uint32_t, uint32_t) { return true; }, 0x3db5, 0x3db5);
-        cb_push_back(cb_qsc, 3);
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_qsc) + 3 * kTile)[0] = qsa_sp ? 1 : 0;
+        cb_push_back(cb_qsc, 4);
     }
     // two_nocs: a chunk worker's KV reads alternate between the NOCs (the other one's counters start here)
     const bool dual = two_nocs && role == 1;
@@ -339,6 +355,11 @@ void kernel_main() {
     const uint32_t qsa_T = kQsa ? get_arg_val<uint32_t>(qsa_tail ? 13 : 10) : 0;
     const InterleavedAddrGenFast<true> qsa_ikw{
         .bank_base_address = qsa_tail ? get_arg_val<uint32_t>(14) : 0, .page_size = kTile, .data_format = DataFormat::Float16_b};
+    // R4.2c: the workers' receive buffer (the leader's broadcasts; list at kSelWList) and its semaphore; arg: 11 a chunk worker's, 15
+    // the tail's
+    volatile tt_l1_ptr uint32_t* qsa_list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+        kQsa ? get_arg_val<uint32_t>(role >= 2 ? 15 : 11) + 4 * kSelWList : 0);
+    volatile tt_l1_ptr uint32_t* selw_sem_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selw));
     // R4.1b (kQsa): rows row0 .. row0 + n - 1 of the [V | K] rows (a kQsaRow page each, interleaved): V halves into a position
     // tile's cb_vrm pages, K halves into its cb_krm pages, row-major (kQsaHalf a row); pushed once read
     const InterleavedAddrGen<true> qsa_kv{.bank_base_address = k_cache, .page_size = kQsaRow};
@@ -409,6 +430,65 @@ void kernel_main() {
     uint32_t vraw_base = 0;  // (S0-9 plain rows: the tail's cb_vraw tile set of the user / layer, for bfp2_encode_row)
     auto stage1 = [&](uint32_t i, bool rest) {
         if (rest) {
+            if (kQsa && qsa_sp) {
+                // (R4.2c: the layer's block list, the leader's round-3 multicast)
+                const uint32_t l = i / n_act;
+                noc_semaphore_wait_min(selw_sem_r, 3 * l + 3);
+                invalidate_l1_cache();
+                const uint32_t P = tps[0] * 32 + tail_rs[0], tail0 = 32 * tps[0], complete = (P + 1) / 4;
+                if (role == 1) {
+                    // its listed blocks below the tail tile: eligible entry e to worker e % 31 (the list ascending)
+                    uint32_t ids[kTopK / kChunkWorkers + 1], m = 0, e = 0;
+                    for (uint32_t k = 0; k < kTopK; k++) {
+                        const uint32_t b = qsa_list[k];
+                        if (4 * b >= tail0) {
+                            continue;
+                        }
+                        if (e++ % kChunkWorkers == w) {
+                            ids[m++] = b;
+                        }
+                    }
+                    const uint32_t nt = (4 * m + 31) / 32;
+                    cb_reserve_back(cb_mask, 2);
+                    qsa_cols = 4 * m - 32 * (nt - 1);
+                    fill_bf16(get_write_ptr(cb_mask), [](uint32_t, uint32_t col) { return col < qsa_cols; }, 0, 0xff80);
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_mask) + kTile)[0] = nt;
+                    cb_push_back(cb_mask, 2);
+                    for (uint32_t t = 0; t < nt; t++) {
+                        cb_reserve_back(cb_krm, Dt);
+                        cb_reserve_back(cb_vrm, Dt);
+                        const uint32_t kl = get_write_ptr(cb_krm), vl = get_write_ptr(cb_vrm);
+                        for (uint32_t j = 0; j < 8 && 8 * t + j < m; j++) {
+                            const uint32_t row0 = (l % copies) * copy_stride + 4 * ids[8 * t + j];
+                            for (uint32_t r = 0; r < 4; r++) {
+                                const uint8_t noc = dual && (r & 1) ? other_noc : noc_index;
+                                const uint32_t at = (4 * j + r) * kQsaHalf;
+                                noc_async_read(qsa_kv.get_noc_addr(row0 + r, 0, noc), vl + at, kQsaHalf, noc);
+                                noc_async_read(qsa_kv.get_noc_addr(row0 + r, kQsaHalf, noc), kl + at, kQsaHalf, noc);
+                            }
+                        }
+                        qsa_push();
+                    }
+                    mark(l, 7);
+                } else {
+                    // the tail: its tile's listed blocks and the open rows 4 complete .. P
+                    uint32_t bits = 0;
+                    for (uint32_t k = 0; k < kTopK; k++) {
+                        const uint32_t b = qsa_list[k];
+                        if (4 * b >= tail0) {
+                            bits |= 0xFu << (4 * b - tail0);
+                        }
+                    }
+                    for (uint32_t p = 4 * complete; p <= P; p++) {
+                        bits |= 1u << (p - tail0);
+                    }
+                    qsa_cols = bits;
+                    cb_reserve_back(cb_mask, 1);
+                    fill_bf16(get_write_ptr(cb_mask), [](uint32_t, uint32_t col) { return ((qsa_cols >> col) & 1) != 0; }, 0, 0xff80);
+                    cb_push_back(cb_mask, 1);
+                }
+                return;
+            }
             // (role 1: the user's remaining KV blocks — under O-2 after the previous user's M, as the compute may
             // finish that user before starting this one)
             if (role == 1) {
@@ -466,8 +546,8 @@ void kernel_main() {
             }
         };
         // the blocks that fit the ring are prefetched before q; the rest need compute to free slots
-        // (kQsa: one block — compute tilizes it before it waits for q; cb_k / cb_v hold that one block)
-        const uint32_t early = ch.n < kEarly ? ch.n : kEarly;
+        // (kQsa: one block — compute tilizes it before it waits for q; cb_k / cb_v hold that one block; R4.2c: none in a sparse step)
+        const uint32_t early = kQsa && qsa_sp ? 0 : (ch.n < kEarly ? ch.n : kEarly);
         volatile tt_l1_ptr uint32_t* tail_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_tail));
         if (role == 1) {
             if (waits_tail && u == cross) {

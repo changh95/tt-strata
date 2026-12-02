@@ -284,11 +284,13 @@ void kernel_main() {
     const uint32_t n_act = act.n;
     // (R4.2a: the compressed tile rows this core scores per layer, the reader's word kQsaRowsWord)
     [[maybe_unused]] const uint32_t qsa_rows = kQsa ? read_tile_value(cb_ntiles, 0, kQsaRowsWord) : 0;
+    // (R4.2c: the step is sparse — more than kTopK complete blocks)
+    [[maybe_unused]] const bool qsa_sp = kQsa && qsa_sparse(read_tile_value(cb_ntiles, 0, kQsaCompleteWord));
     if constexpr (kCoreRole != 2) {
         if (kCoreRole == 1 || role == 1) {
             compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_k, cb_s);
             if constexpr (kQsa) {
-                cb_wait_front(cb_qsc, 3);  // (R4.2a: the score scale, tile 2)
+                cb_wait_front(cb_qsc, 4);  // (R4.2a: the score scale, tile 2)
             }
             // (kSkipZeroParts: per user the children with KV tiles, from the reader)
             uint32_t cmask[kUsers];
@@ -353,8 +355,8 @@ void kernel_main() {
                 return;
             } else {
                 for (uint32_t i = 0; i < layers * n_act; i++) {
-                    const uint32_t n_tiles = n_of[act.row[i % n_act]];
-                    if (kQsa && n_tiles > 0) {
+                    uint32_t n_tiles = n_of[act.row[i % n_act]];
+                    if (kQsa && !qsa_sp && n_tiles > 0) {
                         // (R4.1b: the first block, read before q, tilized while q is made; cb_k / cb_v hold one block)
                         qsa_tilize(n_tiles < chunk_max ? n_tiles : chunk_max, cb_k, cb_v, chunk_max * Dt);
                     }
@@ -366,16 +368,21 @@ void kernel_main() {
                             qsa_score_row(cb_comp);
                             cb_pop_front(cb_comp, kIt);
                         }
+                        if (qsa_sp) {
+                            // (R4.2c: its listed blocks' position tiles this layer, the last one's unused rows masked)
+                            cb_wait_front(cb_mask, 2);
+                            n_tiles = read_tile_value(cb_mask, 1, 0);
+                        }
                     }
                     if (n_tiles > 0) {
                         for (uint32_t b0 = 0; b0 < n_tiles; b0 += chunk_max) {
                             const uint32_t nb = n_tiles - b0 < chunk_max ? n_tiles - b0 : chunk_max;
-                            if (kQsa && b0 > 0) {
+                            if (kQsa && (qsa_sp || b0 > 0)) {
                                 qsa_tilize(nb, cb_k, cb_v, chunk_max * Dt);
                             }
                             cb_wait_front(cb_k, chunk_max * Dt);
                             cb_wait_front(cb_v, chunk_max * Dt);
-                            scores(cb_q, cb_k, 0, nb, false);
+                            scores(cb_q, cb_k, 0, nb, kQsa && qsa_sp && b0 + nb == n_tiles);
                             online_block(nb, b0 == 0, kSt[0]);
                             cb_pop_front(cb_k, chunk_max * Dt);
                             cb_pop_front(cb_v, chunk_max * Dt);
@@ -385,6 +392,9 @@ void kernel_main() {
                         cb_wait_front(cb_M, 1);
                         zero_partial();
                         cb_pop_front(cb_M, 1);
+                    }
+                    if (kQsa && qsa_sp) {
+                        cb_pop_front(cb_mask, 2);
                     }
                     if (children > 0) {
                         sum_partials<true>(children, cmask[act.row[i % n_act]]);
@@ -432,10 +442,12 @@ void kernel_main() {
             }
             return;
         }
-        cb_wait_front(cb_mask, kRows);
+        if (!(kQsa && qsa_sp)) {
+            cb_wait_front(cb_mask, kRows);  // (R4.2c: a sparse step's mask comes per layer)
+        }
         cb_wait_front(cb_rowsel, 2 * kRows + (kQsa ? 4 : 0));  // (R4.1b-2: + the ring's / compressed row's masks)
         if constexpr (kQsa) {
-            cb_wait_front(cb_qsc, 3);
+            cb_wait_front(cb_qsc, 4);
         }
         if constexpr (kAttnPipe) {
             // O-2 (the batched single tail): per layer, user k + 1's placement, scores and row max between sending m(k)
@@ -538,23 +550,27 @@ void kernel_main() {
                     norm_rope(cb_kraw, cb_kw, 0, kKnewSrc, kKnewSrc, 3 * u);
                     cb_pop_front(cb_kw, Dt);
                     update_tail(2 * u);
-                    if constexpr (kQsa) {
-                        // (R4.1b-2 / R4.2a: the indexer's upkeep before q — the open block's tile row is scored below)
+                    if (kQsa && qsa_sp) {
+                        // (R4.1b-2 / R4.2a: a sparse step's indexer upkeep before q — the open block's tile row is scored below)
                         qsa_index_upkeep();
                     }
                 }
                 cb_wait_front(cb_q, kQT);
-                if constexpr (kQsa) {
+                if (kQsa && qsa_sp) {
                     // (R4.2a: the tile row of block P / 4, the upkeep's updated copy in cb_qx, when it holds complete blocks)
                     cb_wait_front(cb_qx, kIt);
                     if (qsa_rows > 0) {
                         qsa_score_row(cb_qx);
                     }
                     cb_pop_front(cb_qx, kIt);
+                    cb_wait_front(cb_mask, 1);  // (R4.2c: the layer's tail mask, from the list)
                 }
                 cb_wait_front(cb_tailk, Dt);
                 cb_wait_front(cb_tailv, Dt);
-                scores(cb_q, cb_tailk, 0, 1, true, u);
+                scores(cb_q, cb_tailk, 0, 1, true, kQsa && qsa_sp ? 0 : u);
+                if (kQsa && qsa_sp) {
+                    cb_pop_front(cb_mask, 1);
+                }
                 row_max(1);
                 probs_and_partial(cb_tailv, 0, 1);
                 if (children > 0) {
@@ -562,6 +578,11 @@ void kernel_main() {
                 }
                 cb_pop_front(cb_q, kQT);
                 pack_tail_bf8();
+                if (kQsa && !qsa_sp) {
+                    qsa_index_upkeep();  // (R4.2c: a dense step's upkeep after the partial, off the critical path)
+                    cb_wait_front(cb_qx, kIt);  // (its tile-row copy: no scores in a dense step)
+                    cb_pop_front(cb_qx, kIt);
+                }
                 if constexpr (kTailBatched) {
                     if (ka + 1 == n_act) {
                         cb_pop_front(cb_knew, Dt);

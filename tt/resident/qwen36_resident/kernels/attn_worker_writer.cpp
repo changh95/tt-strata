@@ -234,25 +234,32 @@ void kernel_main() {
         noc_async_write_barrier();
         noc_semaphore_inc(lead_sem, 1);
     };
+    // the tail: the ring and the compressed tile row its compute updated, written back whole
+    auto qsa_ring_comp = [&](uint32_t l, uint32_t u) {
+        const uint32_t c = l % copies, T = get_arg_val<uint32_t>(qsa_ia + 2);
+        const InterleavedAddrGen<true> ring_g{.bank_base_address = get_arg_val<uint32_t>(qsa_ia), .page_size = kTile};
+        const InterleavedAddrGen<true> comp_g{.bank_base_address = get_arg_val<uint32_t>(qsa_ia + 1), .page_size = kTile};
+        const uint32_t P = tile_of(u) * 32 + tail_pos[u];
+        const uint32_t trow = c * T + (P / 4) / 32;
+        cb_wait_front(cb_ringout, kIt);
+        cb_wait_front(cb_compout, kIt);
+        for (uint32_t j = 0; j < kIt; j++) {
+            noc_async_write(get_read_ptr(cb_ringout) + j * kTile, ring_g.get_noc_addr(c * kIt + j), kTile);
+            noc_async_write(get_read_ptr(cb_compout) + j * kTile, comp_g.get_noc_addr(trow * kIt + j), kTile);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(cb_ringout, kIt);
+        cb_pop_front(cb_compout, kIt);
+    };
     auto qsa_head = [&](uint32_t l, uint32_t u) {
         const uint32_t c = l % copies;
         uint32_t dbg = 0, T = 0;
         if (role >= 2) {
-            const InterleavedAddrGen<true> ring_g{.bank_base_address = get_arg_val<uint32_t>(qsa_ia), .page_size = kTile};
-            const InterleavedAddrGen<true> comp_g{.bank_base_address = get_arg_val<uint32_t>(qsa_ia + 1), .page_size = kTile};
             T = get_arg_val<uint32_t>(qsa_ia + 2);
             dbg = get_arg_val<uint32_t>(qsa_ia + 3);
-            const uint32_t P = tile_of(u) * 32 + tail_pos[u];
-            const uint32_t trow = c * T + (P / 4) / 32;
-            cb_wait_front(cb_ringout, kIt);
-            cb_wait_front(cb_compout, kIt);
-            for (uint32_t j = 0; j < kIt; j++) {
-                noc_async_write(get_read_ptr(cb_ringout) + j * kTile, ring_g.get_noc_addr(c * kIt + j), kTile);
-                noc_async_write(get_read_ptr(cb_compout) + j * kTile, comp_g.get_noc_addr(trow * kIt + j), kTile);
+            if (qsa_sparse(qsa_complete)) {
+                qsa_ring_comp(l, u);  // (R4.2c: a sparse step's upkeep runs before q; a dense step's after the partial, in rest)
             }
-            noc_async_write_barrier();
-            cb_pop_front(cb_ringout, kIt);
-            cb_pop_front(cb_compout, kIt);
         } else {
             dbg = get_arg_val<uint32_t>(tail_args);
             T = get_arg_val<uint32_t>(tail_args + 1);
@@ -457,6 +464,9 @@ void kernel_main() {
                 const InterleavedAddrGen<true> qsa_kv{.bank_base_address = get_arg_val<uint32_t>(tail_args), .page_size = kQsaRow};
                 const uint32_t P = tile_of(u) * 32 + tail_pos[u];
                 noc_async_write(row, qsa_kv.get_noc_addr((l % copies) * copy_stride + P, 0, wb_noc), kQsaRow, wb_noc);
+                if (!qsa_sparse(qsa_complete)) {
+                    qsa_ring_comp(l, u);  // (R4.2c: a dense step's indexer upkeep, after the partial)
+                }
             } else {
                 write_kv(0);
             }

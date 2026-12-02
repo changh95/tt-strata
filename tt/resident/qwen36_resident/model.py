@@ -163,6 +163,7 @@ QSA_INPLACE = MODEL == "flashnext" and os.environ.get("RESIDENT_QSA_INPLACE", "0
 # (every chip all 4 heads: R4.2 scores the blocks locally, no cross-chip sum), the raw-key ring and the compressed index cache per layer
 # copy, kernels/attn_common.hpp kIt / kIqT)
 QID, QRATIO, QIH = 128, 4, 4
+QTOPK = 512  # (R4.2c: the selected blocks of a sparse step)
 QSCALE = float(torch.tensor(QID**-0.5).bfloat16())  # (R4.2a: the block scores' scale as the kernels hold it, bf16)
 K_DT = ttnn.bfloat16 if QSA_INPLACE else (ttnn.bfloat4_b if K_BFP4 else ttnn.bfloat8_b)
 # (S0-8 A/B: 0 = the decode-written K rows truncated by the packer, no writer hop — a timing probe, not for serving)
@@ -663,8 +664,24 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
                 kn = bf16(rope(rmsnorm(k, wa["wk"]), cos, sin))
                 if K_BFP4:  # (S0-8: both rotated after RoPE, as the kernels do: bf16 in, bf16 out)
                     qn, kn = bf16(bf16(qn) @ HAD), bf16(kn @ HAD)
+                rows_sel = None
+                if QSA_INPLACE:  # (R4.1b-2: the indexer's ring row and the open block's compressed row, as the demo writes them)
+                    st.ring[c][chip][pos % QRATIO] = y[d.ik0 : d.ik0 + QID]
+                    st.comp[c][chip][pos // QRATIO] = qsa_comp_row(st.ring[c][chip], wa.get("wik", torch.ones(QID)), pos - pos % QRATIO)
+                    # (R4.2a: q' of the 4 index heads and the complete blocks' scores, as the kernels compute them — per head bf16,
+                    # the head sum x the bf16 scale; the same on every chip)
+                    complete = (pos + 1) // QRATIO
+                    qi, sc = qsa_block_scores(y[d.iq0 : d.ik0].view(QIH, QID), wa.get("wiq", torch.ones(QID)), st.comp[c][chip][:complete], pos)
+                    st.qsa_last[(c, chip)] = dict(q_idx=qi, scores=sc, complete=complete)
+                    if complete > QTOPK:  # (R4.2c: the top-512 blocks, lowest index on ties, and the open rows 4 complete .. pos)
+                        chosen = torch.sort(-sc.float(), stable=True).indices[:QTOPK]
+                        rows_sel = torch.cat([(QRATIO * chosen[:, None] + torch.arange(QRATIO)).reshape(-1),
+                                              torch.arange(QRATIO * complete, pos + 1)]).sort().values
+                        st.qsa_last[(c, chip)]["chosen"] = chosen.sort().values
                 K = torch.cat([st.K[c][chip][:pos], kn[None]])
                 V = torch.cat([st.V[c][chip][:pos], v[None]])
+                if rows_sel is not None:
+                    K, V = K[rows_sel], V[rows_sel]
                 p = torch.softmax(qn @ K.T, dim=-1)
                 if V_ROT:  # (S0-9: V rotated; the leader rotates the normalized output back before the gate)
                     o = bf16(bf16(bf16(p @ V) @ HAD) * torch.sigmoid(gate)).flatten()
@@ -674,14 +691,6 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
                     attn_out.append((l, chip, o))
                 st.K[c][chip][pos] = quantize_rows(kn[None], K_DT)[0]
                 st.V[c][chip][pos] = quantize_rows(v[None], V_DT)[0]
-                if QSA_INPLACE:  # (R4.1b-2: the indexer's ring row and the open block's compressed row, as the demo writes them)
-                    st.ring[c][chip][pos % QRATIO] = y[d.ik0 : d.ik0 + QID]
-                    st.comp[c][chip][pos // QRATIO] = qsa_comp_row(st.ring[c][chip], wa.get("wik", torch.ones(QID)), pos - pos % QRATIO)
-                    # (R4.2a: q' of the 4 index heads and the complete blocks' scores, as the kernels compute them — per head bf16,
-                    # the head sum x the bf16 scale; the same on every chip)
-                    complete = (pos + 1) // QRATIO
-                    qi, sc = qsa_block_scores(y[d.iq0 : d.ik0].view(QIH, QID), wa.get("wiq", torch.ones(QID)), st.comp[c][chip][:complete], pos)
-                    st.qsa_last[(c, chip)] = dict(q_idx=qi, scores=sc, complete=complete)
                 parts.append(mm(o, w["out"][l % len(w["out"])][chip]) + (x if chip == 0 and fold else 0))
             a_i += 1
         else:
@@ -2251,7 +2260,9 @@ class ResidentModel:
                     # (R4.2a: the compressed tile rows on every worker, two in flight; the scalers on the workers and the
                     # leader; the 4-tile scratch on the leader and the tail; the leader's index query rows and weight; the
                     # workers' score tiles)
-                    + [cb(57, work_grid, 2 * QID // TILE), cb(61, attn_grid, 3)]
+                    + [cb(57, work_grid, 2 * QID // TILE), cb(61, attn_grid, 4)]
+                    # (R4.2c: a chunk worker's per-layer mask of its last listed tile, and its tile count)
+                    + [cb(22, chunk_grid, 2)]
                     + [cb(62, prep_grid, QID // TILE), cb(63, prep_grid, QID // TILE)]
                     + [cb(34, lead_grid, QID // TILE), cb(35, lead_grid, QID // TILE)]
                     + [cb(36, work_grid, 2), cb(37, work_grid, 1)]
@@ -2845,6 +2856,8 @@ class ResidentModel:
                         )
                         # (R4.2a: a chunk worker's compressed cache, T at args 9, 10)
                         + ([self.comp_t.buffer_address(), self.qsa_T] if not is_tail and QSA_INPLACE else [])
+                        # (R4.2c: the workers' receive buffer — the block list — a chunk worker's arg 11, the tail's 15)
+                        + ([self.qsa_sel_w_t.buffer_address()] if QSA_INPLACE else [])
                         + ([lead_p.x, lead_p.y] if is_tail and groups > 1 else [])  # (the leader's row buffer)
                     )
                     aw[c.x][c.y] = (
