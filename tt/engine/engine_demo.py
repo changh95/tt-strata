@@ -226,7 +226,7 @@ class DeviceRuntime:
         prepared = adm.prepare_cpu(args, marker=marker, hardware_profile=hp, identity=identity)
         template = chat.Qwen38OfficialChatTemplate(prepared.checkpoint.root)
         opts = chain_options(ns)
-        records = server_mod.slab_records_admitted(server_mod.load_acceptance_records(paths.ACCEPTANCE_RECORDS), slab_rows=opts["chain"]["slab_rows"])
+        records = server_mod.slab_records_admitted(server_mod.load_acceptance_records(Path(getattr(ns, "replay_records", None) or paths.ACCEPTANCE_RECORDS)), slab_rows=opts["chain"]["slab_rows"])
 
         mesh = chain = session = None
         fabric_enabled = False

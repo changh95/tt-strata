@@ -85,3 +85,9 @@ def test_a_pack_and_the_replay_gate_pass_through():
     a = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", pack="/packs/q", pack_tier="Q2_0", replay_gate="report")["args"]
     assert a[a.index("--pack") + 1] == "/packs/q" and a[a.index("--pack-tier") + 1] == "Q2_0" and a[a.index("--replay-gate") + 1] == "report"
     assert "--pack" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]
+
+
+def test_a_packs_replay_records_pass_through():
+    a = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", pack="/packs/q", replay_records="/data/rec.jsonl")["args"]
+    assert a[a.index("--replay-records") + 1] == "/data/rec.jsonl"
+    assert "--replay-records" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]

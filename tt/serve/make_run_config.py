@@ -28,7 +28,7 @@ DATA = paths.DATA
 def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backend: str = "demo", port: int = 8080,
           allocated_context: int = 32768, log: str | None = None, ready_s: int = 3600, cpus: str | None = None,
           mtp: int | None = None, prefill_slab: int | None = 2048, prefill_event_rows: int | None = None, pack: str | None = None,
-          pack_tier: str = "Q2_0", replay_gate: str | None = None) -> dict:
+          pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None) -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -43,7 +43,8 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
         # GPU-engine settings and the engine drafts internally; DONE carries the draft counts
         if pack:                                               # Strata's pack as the weights (tt/quant/pack_source.py); the checkpoint stays for MTP
             args += ["--pack", pack, "--pack-tier", pack_tier]
-        for flag, value in (("--mtp", mtp), ("--prefill-slab", prefill_slab), ("--prefill-event-rows", prefill_event_rows), ("--replay-gate", replay_gate)):
+        for flag, value in (("--mtp", mtp), ("--prefill-slab", prefill_slab), ("--prefill-event-rows", prefill_event_rows), ("--replay-gate", replay_gate),
+                            ("--replay-records", replay_records)):
             if value is not None:
                 args += [flag, str(value)]
     return {
@@ -83,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pack", help="directory of a Strata pack's GGUF shards (the weights; the checkpoint stays for MTP)")
     p.add_argument("--pack-tier", default="Q2_0", choices=("Q2_0", "IQ2_XS", "IQ3_XXS", "IQ3_S"))
     p.add_argument("--replay-gate", choices=("require", "report"), help="the start-up replay: require 96/96 (engine default) or only report it")
+    p.add_argument("--replay-records", help="the start-up replay's records (a pack's own, tt/tools/pack_records.py); default the demo's")
     p.add_argument("--out", required=True)
     ns = p.parse_args(argv)
     profile = ns.profile or H.detect().name
@@ -90,7 +92,8 @@ def main(argv: list[str] | None = None) -> int:
     absolute = lambda s: str(Path(s).expanduser().resolve())  # noqa: E731
     cfg = build(profile, absolute(ns.tokenizer), absolute(ns.checkpoint), absolute(ns.cache_root), ns.backend, ns.port, ns.allocated_context,
                 absolute(ns.log) if ns.log else None, cpus=ns.cpus, mtp=ns.mtp, prefill_slab=ns.prefill_slab or None, prefill_event_rows=ns.prefill_event_rows,
-                pack=absolute(ns.pack) if ns.pack else None, pack_tier=ns.pack_tier, replay_gate=ns.replay_gate)
+                pack=absolute(ns.pack) if ns.pack else None, pack_tier=ns.pack_tier, replay_gate=ns.replay_gate,
+                replay_records=absolute(ns.replay_records) if ns.replay_records else None)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

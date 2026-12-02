@@ -37,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--pack-tier", default="Q2_0", choices=("Q2_0", "IQ2_XS", "IQ3_XXS", "IQ3_S"), help="which pack of the directory")
     d.add_argument("--replay-gate", choices=("require", "report"), default="require",
                    help="require: the start-up replay (the demo's greedy records) must reproduce the json record 96/96 or the engine does not start; report: log the result and serve anyway (diagnosis)")
+    d.add_argument("--replay-records", help="the start-up replay's greedy records (the demo's format); default the demo's own, made from the original checkpoint. A pack needs its own (tt/tools/pack_records.py)")
     d.add_argument("--allocated-context", type=int, default=32768, help="tokens of KV the chain allocates (usable: this minus 64)")
     d.add_argument("--prefill-slab", type=int, choices=(512, 1024, 1536, 2048), default=None,
                    help="prefill slabs of this many rows ahead of the 128-row chunks (the demo's --prefill-slab, docs/PREFILL.md)")
