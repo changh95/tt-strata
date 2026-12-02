@@ -36,6 +36,7 @@ from models.demos.blackhole.qwen36.tt import tp_common as tpc
 from qwen36_resident.prefill import pp_weights as PW
 from qwen36_resident.prefill.smm import SmallMatmul
 from qwen36_resident.common import BFP2, EPS, HIDDEN, INTER, TILE_BYTES, device_zeros, zero_dram
+from qwen36_resident.model import KV_TILE_BYTES as _KV_TB  # (the decode KV's tile bytes incl. bf16, model.py)
 from qwen36_resident.model import (
     CONV_K,
     DK,
@@ -61,7 +62,7 @@ from qwen36_resident.model import (
 
 KDIR = f"{PKG_DIR}/prefill/kernels/"
 # the decode pools' tile bytes, K (bf8) and V (bf8, or bfp4 with S0's RESIDENT_KV_V_BFP4): the handoff copies raw pages
-KV_TILE_BYTES = (TILE_BYTES[K_DT], TILE_BYTES[V_DT])  # (S0-8: K bfp4 with RESIDENT_KV_K_BFP4)
+KV_TILE_BYTES = (_KV_TB[K_DT], _KV_TB[V_DT])  # (S0-8: K bfp4 with RESIDENT_KV_K_BFP4; bf16 with tt-strata R4.1b RESIDENT_QSA_INPLACE)
 # (S0-9 stage 2b, V in Bfp2_b — a format ttnn has no dtype for: the prefill's V cache is bfp4_b holding values on the
 # Bfp2_b grid (kernels/v_rtn.cpp grid 2, then the typecast keeps them exactly), and the handoff transcodes tiles,
 # kernels/handoff.cpp job word 8: 1 bfp4 -> bfp2 into the decode pool, 2 back for load_prefix)
@@ -71,7 +72,7 @@ PP_V_DT = ttnn.bfloat4_b if V_DT == BFP2 else V_DT
 # GDN states (acc_agree 8K NLL 1.4359 vs 1.4461, results/20261126-s09b); "bfp2" — its attention reads V as the decode)
 PP_V_GRID = os.environ.get("RESIDENT_PP_V_GRID", "bfp4")
 assert PP_V_GRID in ("bfp2", "bfp4"), PP_V_GRID
-PP_TILE_BYTES = (TILE_BYTES[K_DT], TILE_BYTES[PP_V_DT])
+PP_TILE_BYTES = (_KV_TB[K_DT], _KV_TB[PP_V_DT])
 V_XC = int(V_DT == BFP2)
 
 

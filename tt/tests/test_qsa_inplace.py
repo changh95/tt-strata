@@ -87,3 +87,17 @@ def test_the_qsa_rows_round_to_bf16():
     x = torch.randn(5, HD)
     import ttnn
     assert torch.equal(M.quantize_rows(x, ttnn.bfloat16), x.bfloat16().float())
+
+
+def test_the_bringup_imports_with_the_inplace_flag():
+    """r41b-qsa12 died at import: prefill/pp_prefill.py looked bf16 up in common.TILE_BYTES (no bf16 entry by design)."""
+    import subprocess
+    import sys
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    code = "import qwen36_resident.tests.e0_bringup, qwen36_resident.prefill.pp_prefill as P; print(P.KV_TILE_BYTES)"
+    env = {**__import__("os").environ, "RESIDENT_MODEL": "flashnext", "RESIDENT_QSA_INPLACE": "1", "TT_VISIBLE_DEVICES": "",
+           "PYTHONPATH": f"{root / 'tt' / 'resident'}:" + __import__("os").environ.get("PYTHONPATH", "")}
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=300)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert "(2048, 2048)" in r.stdout
