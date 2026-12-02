@@ -127,6 +127,18 @@ and output (`docs/DETAILS.md:54,57,67,70`). So the Q2_0 bar uses the IQ3_S numbe
 A desktop Q2_0 run on a current engine may be faster than this stand-in; it has not been measured. Laptop Q2_0 (L3, not the bar):
 1,949.7 / 138.1 at 4K and 2,893.3 / 144.4 at 32K.
 
+### Stop line (owner, 2026-12-02)
+
+P1 stops when every cell below is reached: prompt and output, at 1K, 4K and 32K, with the Q2_0 pack (then IQ3_S for its own bar).
+The agent proposed "about 90% of the 5090" for output with MTP on (the 5090 runs draft with `--spec 4`); the owner agreed and asked that
+prompt speed come close too, so the same 90% applies to it. Values are 90% of the bar above, rounded; output is the agreed round figure.
+
+| Length | Prompt tok/s | Output tok/s (MTP on, agreement reported per ADR-018) |
+| --- | --- | --- |
+| 1K | >= 1,578 | >= 170 |
+| 4K | >= 4,825 | >= 170 |
+| 32K | >= 5,692 | >= 170 |
+
 ### Ours, for reference (not the same weights)
 
 QuietBox 2 (4 Blackhole chips), original BF16 checkpoint with bfp4_b experts, MTP off, greedy, 256 tokens, 2 runs per length,

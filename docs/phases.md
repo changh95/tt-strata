@@ -215,6 +215,10 @@ Owner decisions (2026-12-02): focus on Qwen on T2 and its speed; DeepSeek V4.1-F
 first, then IQ3_S (ADR-013); the bar is Strata on one RTX 5090 with the same pack (nearest pack where none exists), target 1.5x; MTP allowed
 with its greedy agreement reported (ADR-018); demo changes allowed as patches (`tt/patches/`, a branch of `strata-deps/tt-metal`); pinned
 memory: measure and apply whatever is fastest and safe.
+Owner decisions (2026-12-02, later): the stop line is about 90% of the 5090 for BOTH prompt and output tok/s at 1K, 4K and 32K (output
+>= 170 tok/s with MTP on, as the 5090 runs use MTP; prompt >= 1,578 / 4,825 / 5,692 tok/s; `docs/tt/speed-bar.md` "Stop line"); the order
+of decode and prefill work is ours. MTP 4 becomes the engine's default once G7 (GSM8K-50 with MTP, against MTP off on the same pack) and the
+server end to end pass. The pinned-upload livelock is not reported upstream.
 Facts behind the plan: the demo's MoE kernel takes bfloat4_b experts only (`moe.py:1013-1014`), so the pack sets quality, not device speed;
 no per-token time split has been measured yet; pins can save at most about 4 s of the 81.5 s start and nothing per token.
 Acceptance:
