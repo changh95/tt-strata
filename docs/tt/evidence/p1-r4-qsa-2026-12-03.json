@@ -1203,5 +1203,59 @@
   },
   "reading": "step 10.906 -> 8.064 ms (2K), 12.346 -> 9.492 (131K), 13.553 -> 10.671 (262K); selection itself 25 / 78 / 139 us per layer, still growing with the scores per worker (the participant's pass over its score tiles); scoring 4 / 48 / 86 us; sparse attention after selection ~44-68 us",
   "raw": "strata-data/probes/p1/r0/r43a-*"
+ },
+ "r43b": {
+  "what": "chunk workers read each [V|K] row whole (one 1 KB read) and tilize 16 tiles wide",
+  "correctness": "r43b-qsa12 (P=2100): list equal on all chips, R vs LoFi 0.7-1.5%, argmax 12/12; r43b-short (P=26): rows exact, 12/12",
+  "timing": {
+   "2K": {
+    "traced_step_ms": 8.043,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 0.86,
+      "scores": 4.18,
+      "selection": 29.5,
+      "partial": 72.28
+     },
+     "chunk_last": {
+      "comp_read": 4.65,
+      "scores": 5.74,
+      "selection": 29.76,
+      "partial": 72.04
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 8.9,
+      "selection": 27.73,
+      "partial": 70.89
+     }
+    }
+   },
+   "262K": {
+    "traced_step_ms": 10.65,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 85.19,
+      "scores": 86.22,
+      "selection": 225.11,
+      "partial": 291.08
+     },
+     "chunk_last": {
+      "comp_read": 86.07,
+      "scores": 87.1,
+      "selection": 225.08,
+      "partial": 290.85
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 8.79,
+      "selection": 198.67,
+      "partial": 289.71
+     }
+    }
+   }
+  },
+  "reading": "only ~20 us per step (2K 8.064 -> 8.043, 262K 10.671 -> 10.650): the sparse attention (~43 us at 2K, ~66 us at 262K per layer) is not bound by the read command count; likely the per-row DRAM latency of scattered rows",
+  "raw": "strata-data/probes/p1/r0/r43b-*"
  }
 }
