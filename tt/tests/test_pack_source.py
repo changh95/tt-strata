@@ -156,3 +156,61 @@ def test_zero_centred_norms_lose_the_stored_one_and_a_log_is_recovered():
                    "blk.0.ssm_a": -np.exp(np.array([(i % 16) * 3 + i // 16 for i in range(48)], np.float32) / 10)})
     assert np.allclose(P.build(pk, f"{P.LM}layers.0.attn_hyper_connection.hc_norm.weight"), [0.5, -0.25])
     assert np.allclose(P.build(pk, f"{P.LM}layers.0.linear_attn.A_log"), np.arange(48) / 10, atol=1e-6)
+
+
+def test_the_row_reader_dequantizes_a_batch_in_one_call_with_the_bytes_of_one_row_at_a_time(tmp_path):
+    """IQ4_NL rows (the pack's n-gram table type, 90 B per 160-value row) read in one batch: duplicates, any order, the same BF16 bytes as a
+    dequantize call and a rounding per row (the reader's earlier form) and as torch's bf16 conversion."""
+    torch = pytest.importorskip("torch")
+    import types
+    import dequant
+    mod = types.ModuleType("fake_ckpt_mod2")
+    sys.modules["fake_ckpt_mod2"] = mod
+
+    class Ckpt:
+        def tensor(self, name):
+            raise KeyError(name)
+        tensor_slice = tensor_rows = tensor
+    Ckpt.__module__ = "fake_ckpt_mod2"
+    mod.Qwen38CheckpointRowReader = lambda checkpoint, name: None
+    ple = types.ModuleType("fake_ple2")
+    blocks_per_row, block_bytes = P.PLE_DIM // 32, 18
+    parts, part_rows = 3, 40
+    rng = np.random.default_rng(7)
+    raw = rng.integers(0, 256, size=(parts * part_rows, blocks_per_row, block_bytes), dtype=np.uint8)
+    scales = rng.uniform(-2.0, 2.0, size=(parts * part_rows, blocks_per_row)).astype(np.float16)
+    scales[0, 0] = np.float16(6.5e4)                                        # large values: rounding carries into the exponent
+    raw[:, :, :2] = scales.view(np.uint8).reshape(parts * part_rows, blocks_per_row, 2)
+    f = tmp_path / "iq4.bin"
+    f.write_bytes(b"\0" * 64 + raw.tobytes())
+    pk = FakePack({})
+    pk.entries[P.PLE_TABLE] = P._Entry(str(f), {"data_offset": 64},
+                                       {"ne": [P.PLE_DIM, parts * part_rows], "type": 20, "type_name": "IQ4_NL", "offset": 0})
+    old_rows = P.PLE_PART_ROWS
+    P.PLE_PART_ROWS = part_rows
+    try:
+        undo = P.install(Ckpt, ple, pk)
+        part = 1
+        r = ple.Qwen38CheckpointRowReader(Ckpt(), f"{P.LM}layers.1.ple.ple_embedding.ngram_embedding.shard_{part}.weight")
+        assert r._raw_row == 90
+
+        def one_row(row):                                                   # the reader's earlier form: a call per row
+            v = dequant.dequantize("IQ4_NL", raw[part * part_rows + row].tobytes(), P.PLE_DIM)
+            return (v.view(np.uint32) + 0x7FFF + ((v.view(np.uint32) >> 16) & 1) >> 16).astype("<u2").tobytes()
+
+        def torch_row(row):
+            v = dequant.dequantize("IQ4_NL", raw[part * part_rows + row].tobytes(), P.PLE_DIM)
+            return torch.from_numpy(v).to(torch.bfloat16).view(torch.int16).numpy().tobytes()
+
+        for request in ([5], [0, 39, 7, 39, 0, 12], list(range(part_rows))[::-1], [3, 3, 3]):
+            got = r.read_rows(request)
+            assert got == [one_row(i) for i in request] == [torch_row(i) for i in request]
+            assert all(type(b) is bytes and len(b) == P.PLE_DIM * 2 for b in got)
+        assert r.read_rows_proven([]) == []
+        with pytest.raises(IndexError):
+            r.read_rows_proven([1, part_rows])
+        r.close()
+        undo()
+    finally:
+        P.PLE_PART_ROWS = old_rows
+        sys.modules.pop("fake_ckpt_mod2", None)

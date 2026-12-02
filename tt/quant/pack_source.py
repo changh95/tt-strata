@@ -12,7 +12,7 @@ tensor that the pack holds, so the cache builders, the start-up admission and th
 - the MTP head, the vision tower and the PLE constants (`layer_multipliers`, `ngram_heads_*`) are not in the pack and still come from the
   checkpoint (ADR-013: MTP from the original BF16), which must stay on disk (the demo checks its index, `checkpoint.py:135-137`);
 - the n-gram table rows come from the pack's IQ4_NL `per_layer_token_embd` (128 checkpoint parts of 2,500,012 rows, concatenated), dequantized
-  per row to the 320 BF16 bytes the demo expects.
+  to the 320 BF16 bytes per row the demo expects (one dequantize call per batch of rows).
 
 Every transform was checked against the original checkpoint with `tt/tools/verify_pack_map.py` (zero-centred norms stored + 1, the Gated DeltaNet
 value heads stored in another order, `ssm_a` = -exp(A_log)).
@@ -337,14 +337,25 @@ def install(checkpoint_class, ple_module, pack: Pack, dtype=None):
             return out
 
         def read_rows_proven(self, row_indices):
-            got: dict[int, bytes] = {}
-            for r in row_indices:
-                if r not in got:
-                    raw = os.pread(self._fd, self._raw_row, self._offset(r))
-                    if len(raw) != self._raw_row:
-                        raise ValueError(f"truncated pack row {r} of {self.name}")
-                    v = dequant.dequantize(self._type, raw, PLE_DIM)
-                    got[r] = (v.view(np.uint32) + 0x7FFF + ((v.view(np.uint32) >> 16) & 1) >> 16).astype("<u2").tobytes()   # round to nearest even bf16
+            """The BF16 bytes of `row_indices` in request order: one pread per distinct row, then ONE dequantize call over all of them (a row is
+            whole blocks, so the joined rows are a valid block stream) and one rounding pass. Same bytes as a row at a time; a 2048-row prefill
+            slab reads ~20K distinct rows, where a call per row cost ~2.6 us of Python and ctypes overhead each."""
+            distinct = list(dict.fromkeys(row_indices))
+            if not distinct:
+                return []
+            fd, raw_row, offset = self._fd, self._raw_row, self._offset
+            raws = []
+            for r in distinct:
+                raw = os.pread(fd, raw_row, offset(r))
+                if len(raw) != raw_row:
+                    raise ValueError(f"truncated pack row {r} of {self.name}")
+                raws.append(raw)
+            bits = dequant.dequantize(self._type, b"".join(raws), PLE_DIM * len(distinct)).view(np.uint32)
+            payload = ((bits + 0x7FFF + ((bits >> 16) & 1)) >> 16).astype("<u2").tobytes()   # round to nearest even bf16
+            n = self.row_bytes
+            if len(distinct) == len(row_indices):                           # the demo's batches: distinct rows, in this order
+                return [payload[i * n:(i + 1) * n] for i in range(len(distinct))]
+            got = {r: payload[i * n:(i + 1) * n] for i, r in enumerate(distinct)}
             return [got[r] for r in row_indices]
 
         def read(self, indices):
