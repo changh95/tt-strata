@@ -458,6 +458,188 @@ FORCE_INLINE void qsa_tilize(uint32_t n, uint32_t k_cb, uint32_t v_cb, uint32_t 
     cb_push_back(v_cb, pages);
 }
 
+// R4.1b-2 (kQsa): kIt tiles of out (and out2) = src x (1 - R) + R x row (row 0 of row_cb, broadcast down the rows): R, 1 - R at
+// tiles sel, sel + 1 of cb_rowsel (exact: 0/1 products, as update_tail)
+FORCE_INLINE void qsa_place(uint32_t src, uint32_t row_cb, uint32_t sel, uint32_t out, uint32_t out2) {
+    cb_reserve_back(out, kIt);
+    if (out2 != out) {
+        cb_reserve_back(out2, kIt);
+    }
+    tile_regs_acquire();
+    reconfig_data_format(src, cb_rowsel);
+    mul_init(src, cb_rowsel, false);
+    for (uint32_t i = 0; i < kIt; i++) {
+        mul_tiles(src, cb_rowsel, i, sel + 1, i);
+    }
+    reconfig_data_format(cb_rowsel, row_cb);
+    mul_bcast_rows_init(cb_rowsel, row_cb);
+    for (uint32_t i = 0; i < kIt; i++) {
+        mul_tiles_bcast_rows(cb_rowsel, row_cb, sel, i, kIt + i);
+    }
+    add_binary_tile_init();
+    for (uint32_t i = 0; i < kIt; i++) {
+        add_binary_tile(i, kIt + i, i);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(out);
+    for (uint32_t i = 0; i < kIt; i++) {
+        pack_tile(i, out);
+    }
+    if (out2 != out) {
+        pack_reconfig_data_format(out2);
+        for (uint32_t i = 0; i < kIt; i++) {
+            pack_tile(i, out2);
+        }
+    }
+    tile_regs_release();
+    cb_push_back(out, kIt);
+    if (out2 != out) {
+        cb_push_back(out2, kIt);
+    }
+}
+
+// R4.1b-2 (kQsa): the indexer's upkeep of the layer (attn_common.hpp kIt): the ring row, the compressed key of the open block
+// (0.25 x column sums -> x rsqrt(mean x^2 + eps) (1 + w_ik) -> partial rope at the block start), its row in the compressed tile row;
+// the updated ring and tile row go to the writer. Inputs: cb_ring, cb_comp, cb_ikraw, cb_ikw (kIt each), cb_rope's last 3 pages
+FORCE_INLINE void qsa_index_upkeep() {
+    cb_wait_front(cb_ring, kIt);
+    cb_wait_front(cb_ikraw, kIt);
+    qsa_place(cb_ring, cb_ikraw, kQsaSel, cb_ringout, cb_qx);  // (the ring for the writer, and a copy to pool)
+    cb_pop_front(cb_ring, kIt);
+    cb_pop_front(cb_ikraw, kIt);
+    // pooled = 0.25 x the column sums (row 0; ring rows 4 .. 31 are zero) -> cb_qy
+    cb_wait_front(cb_qx, kIt);
+    cb_reserve_back(cb_qy, kIt);
+    reconfig_data_format(cb_qx, cb_qsc);
+    pack_reconfig_data_format(cb_qy);
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL>(cb_qx, cb_qsc, cb_qy);
+    for (uint32_t i = 0; i < kIt; i++) {
+        tile_regs_acquire();
+        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL>(cb_qx, cb_qsc, i, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_qy);
+        tile_regs_release();
+    }
+    reduce_uninit();
+    cb_push_back(cb_qy, kIt);
+    cb_pop_front(cb_qx, kIt);
+    // 1 / rms of the row: x^2 -> cb_qx, the mean (scaler 1 / 128) + eps, rsqrt -> cb_rs
+    cb_wait_front(cb_qy, kIt);
+    cb_reserve_back(cb_qx, kIt);
+    reconfig_data_format(cb_qy, cb_qy);
+    pack_reconfig_data_format(cb_qx);
+    mul_init(cb_qy, cb_qy, false);
+    for (uint32_t i = 0; i < kIt; i++) {
+        tile_regs_acquire();
+        mul_tiles(cb_qy, cb_qy, i, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_qx);
+        tile_regs_release();
+    }
+    cb_push_back(cb_qx, kIt);
+    cb_wait_front(cb_qx, kIt);
+    cb_reserve_back(cb_rs, 1);
+    reconfig_data_format(cb_qsc, cb_qx);
+    pack_reconfig_data_format(cb_rs);
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_qx, cb_qsc, cb_rs);
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < kIt; i++) {
+        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(cb_qx, cb_qsc, i, 1, 0);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_rs);
+    tile_regs_release();
+    reduce_uninit();
+    cb_push_back(cb_rs, 1);
+    cb_pop_front(cb_qx, kIt);
+    cb_wait_front(cb_rs, 1);
+    cb_reserve_back(cb_rs, 1);
+    reconfig_data_format(cb_rs, cb_rs);
+    copy_init(cb_rs);
+    tile_regs_acquire();
+    copy_tile(cb_rs, 0, 0);
+    binop_with_scalar_tile_init();
+    add_unary_tile(0, eps_bits);
+    rsqrt_tile_init();
+    rsqrt_tile(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_rs);
+    tile_regs_release();
+    cb_pop_front(cb_rs, 1);
+    cb_push_back(cb_rs, 1);
+    // x rs (1 + w_ik) -> cb_qx
+    cb_wait_front(cb_rs, 1);
+    cb_wait_front(cb_ikw, kIt);
+    cb_reserve_back(cb_qx, kIt);
+    reconfig_data_format(cb_qy, cb_rs);
+    pack_reconfig_data_format(cb_qx);
+    for (uint32_t i = 0; i < kIt; i++) {
+        tile_regs_acquire();
+        mul_bcast_cols_init(cb_qy, cb_rs);
+        mul_tiles_bcast_cols(cb_qy, cb_rs, i, 0, 0);
+        mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_ikw);
+        mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_ikw, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_qx);
+        tile_regs_release();
+    }
+    cb_push_back(cb_qx, kIt);
+    cb_pop_front(cb_rs, 1);
+    cb_pop_front(cb_ikw, kIt);
+    cb_pop_front(cb_qy, kIt);
+    // partial rope at the block start (cb_rope's last 3 pages: cos, sin, -sin) -> cb_qy, as rope_stage
+    constexpr uint32_t rope = kRopeTail - 3;
+    cb_wait_front(cb_qx, kIt);
+    cb_reserve_back(cb_qy, kIt);
+    reconfig_data_format(cb_qx, cb_qx);
+    pack_reconfig_data_format(cb_qy);
+    tile_regs_acquire();
+    copy_init(cb_qx);
+    copy_tile(cb_qx, 0, 0);
+    copy_tile(cb_qx, 1, 1);
+    copy_tile(cb_rope, rope, 2);
+    copy_tile(cb_rope, rope + 1, 3);
+    copy_tile(cb_rope, rope + 2, 4);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 2, 5);
+    mul_binary_tile(1, 4, 6);
+    add_binary_tile_init();
+    add_binary_tile(5, 6, 5);
+    mul_binary_tile_init();
+    mul_binary_tile(1, 2, 6);
+    mul_binary_tile(0, 3, 7);
+    add_binary_tile_init();
+    add_binary_tile(6, 7, 6);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(5, cb_qy);
+    pack_tile(6, cb_qy);
+    tile_regs_release();
+    copy_init(cb_qx);
+    for (uint32_t i = rot_tiles; i < kIt; i++) {
+        tile_regs_acquire();
+        copy_tile(cb_qx, i, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_qy);
+        tile_regs_release();
+    }
+    cb_push_back(cb_qy, kIt);
+    cb_pop_front(cb_qx, kIt);
+    // the compressed row into the tile row (row (P / 4) % 32) for the writer
+    cb_wait_front(cb_qy, kIt);
+    cb_wait_front(cb_comp, kIt);
+    qsa_place(cb_comp, cb_qy, kQsaSel + 2, cb_compout, cb_compout);
+    cb_pop_front(cb_comp, kIt);
+    cb_pop_front(cb_qy, kIt);
+}
+
 // packed: the n_tail tail tiles (cb_tail8: k of each tile, then v of each) with every row's new k / v row (rows
 // 0 .. batch - 1 of cb_knew / cb_vraw) at its position: tail (x) keep + P @ new, per tile the keep mask and the
 // placement matrix P at tiles 2 j + 1, 2 j of cb_rowsel (exact: 0/1 products)

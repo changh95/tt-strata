@@ -22,7 +22,7 @@ sys.path.insert(0, str(HERE.parent / "quant"))
 
 from qwen36_resident.common import HIDDEN, HIDDEN_REAL, INTER_REAL, MODEL  # noqa: E402
 from qwen36_resident.common import quantize  # noqa: E402
-from qwen36_resident.model import DK, GU_DT, HD, NK, NKV, NQ, OUT_DT, PROJ_DT, DOWN_DT  # noqa: E402
+from qwen36_resident.model import DK, GU_DT, HD, NK, NKV, NQ, OUT_DT, PROJ_DT, DOWN_DT, QID, QSA_INPLACE  # noqa: E402
 
 if MODEL != "flashnext":
     raise RuntimeError("set RESIDENT_MODEL=flashnext before importing the resident engine for Flash-Next")
@@ -99,7 +99,8 @@ def shared_expert_mlp(src, i: int, d) -> list:
 def zero_attn_layer(d) -> tuple[dict, list, list]:
     """An attention layer that adds nothing (zero projections and MLP): R1 places Flash-Next's GDN layers before the QSA (R4) exists,
     and the engine needs at least one attention layer per step."""
-    attn = dict(chips=[dict(Wq=torch.zeros(HIDDEN, d.a_cols)) for _ in range(d.n)], wq=torch.ones(256), wk=torch.ones(256))
+    attn = dict(chips=[dict(Wq=torch.zeros(HIDDEN, d.a_cols)) for _ in range(d.n)], wq=torch.ones(256), wk=torch.ones(256),
+                wik=torch.ones(QID), wiq=torch.ones(QID))
     out = [torch.zeros(d.gv, HIDDEN) for _ in range(d.n)]
     mlp = [dict(G=torch.zeros(HIDDEN, d.ic), U=torch.zeros(HIDDEN, d.ic), D=torch.zeros(d.ic, HIDDEN)) for _ in range(d.n)]
     return attn, out, mlp
@@ -110,19 +111,26 @@ def qsa_layer(src, i: int, d) -> tuple[dict, list]:
     (q_proj's rows per head [q (256) | gate (256)], tt/qsa.py split_query_gate), the KV head c // (n / NKV) (the demo's pair grouping:
     chips 0, 1 head 0, chips 2, 3 head 1, a copy each), the zero-centred q / k norms folded as (1 + w) (bf16), o_proj's columns of the
     chip's heads. Below 2,048 tokens QSA selects every token, so this dense attention is QSA there (tt/resident/fn_qsa.py); the indexer
-    is R4.2's. Returns (attn, out) as zero_attn_layer's."""
+    is R4.2's. Returns (attn, out) as zero_attn_layer's.
+    R4.1b-2 (QSA in place, model.QSA_INPLACE): the indexer's columns after v — chip c's index query head c (index_qk_proj rows 128 c ..) and
+    the raw index key (rows 512 ..) — and its norms (1 + w) as wiq, wik."""
     qg = src.layer(i, "self_attn.q_proj.weight").reshape(NQ, 2, HD, -1)          # [24, q | gate, 256, 2560]
     k = src.layer(i, "self_attn.k_proj.weight").reshape(NKV, HD, -1)              # [2, 256, 2560]
     v = src.layer(i, "self_attn.v_proj.weight").reshape(NKV, HD, -1)
     o = src.layer(i, "self_attn.o_proj.weight")                                   # [2560, 6144]
+    iqk = src.layer(i, "self_attn.indexer.index_qk_proj.weight") if QSA_INPLACE else None  # [640, 2560]: 4 query heads | the key
     h = NQ // d.n
     chips = []
     for c in range(d.n):
         g = c // (d.n // NKV)
         W = torch.cat([qg[h * c:h * (c + 1), 0].reshape(-1, HIDDEN_REAL), qg[h * c:h * (c + 1), 1].reshape(-1, HIDDEN_REAL), k[g], v[g]])
+        if QSA_INPLACE:
+            W = torch.cat([W, iqk[QID * c:QID * (c + 1)], iqk[4 * QID:5 * QID]])
         chips.append(dict(Wq=quantize(_pad(W.T.bfloat16().float(), HIDDEN, d.a_cols), PROJ_DT)))
     one = lambda n_: (1.0 + src.layer(i, f"self_attn.{n_}.weight").float()).bfloat16().float()  # noqa: E731
     attn = dict(chips=chips, wq=one("q_norm"), wk=one("k_norm"))
+    if QSA_INPLACE:
+        attn.update(wiq=one("indexer.q_layernorm"), wik=one("indexer.k_layernorm"))
     out = [quantize(_pad(o[:, c * d.aq:(c + 1) * d.aq].T.bfloat16().float(), d.gv, HIDDEN), OUT_DT) for c in range(d.n)]
     return attn, out
 

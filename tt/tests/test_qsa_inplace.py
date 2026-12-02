@@ -101,3 +101,21 @@ def test_the_bringup_imports_with_the_inplace_flag():
     r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=300)
     assert r.returncode == 0, r.stderr[-2000:]
     assert "(2048, 2048)" in r.stdout
+
+
+def test_the_reference_compressed_row_is_the_mirrors_once_the_block_is_complete():
+    """model.qsa_comp_row (the demo decode's write: 0.25 x the ring's column sums, norm with (1 + w_ik) folded, rope at the block start)
+    against fn_qsa.compressed_key (the oracle's: the mean of the 4 raw keys) for a complete block; rows 4 .. of the ring zero"""
+    M = _model()
+    import fn_qsa as Q
+    g = torch.Generator().manual_seed(3)
+    raw4 = (torch.randn(4, Q.ID, generator=g)).bfloat16()
+    w = dict(index_k_norm=(0.1 * torch.randn(Q.ID, generator=g)).bfloat16())
+    ring = torch.zeros(32, Q.ID)
+    ring[:4] = raw4.float()
+    wik = (1.0 + w["index_k_norm"].float()).bfloat16().float()
+    for b in (0, 9, 513):
+        got = M.qsa_comp_row(ring, wik, 4 * b)
+        want = Q.compressed_key(raw4, w, 4 * b).float()
+        rel = float((got - want).norm() / want.norm())
+        assert rel < 1e-2, (b, rel)

@@ -120,7 +120,10 @@ def test_the_engines_gated_attention_with_the_qsa_layer_is_qsa_below_2048():
 
     class Src:
         def layer(self, i, name):
-            key = name.split(".")[1].removesuffix("_proj") if "_proj" in name else name.split(".")[1]
+            part = name.split(".")
+            if part[1] == "indexer":  # (R4.1b-2 with RESIDENT_QSA_INPLACE: the indexer's columns and norms)
+                return w[{"index_qk_proj": "index_qk", "q_layernorm": "index_q_norm", "k_layernorm": "index_k_norm"}[part[2]]].float()
+            key = part[1].removesuffix("_proj") if "_proj" in name else part[1]
             return w[{"q": "qg", "k": "k", "v": "v", "o": "out", "q_norm": "q_norm", "k_norm": "k_norm"}[key]].float()
 
     d = M.Dims(4, 8)

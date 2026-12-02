@@ -90,6 +90,8 @@ constexpr uint32_t batch = get_compile_time_arg_val(19);
 constexpr bool verify = get_compile_time_arg_val(20) != 0;
 constexpr bool round_robin = get_compile_time_arg_val(21) != 0;
 constexpr bool two_nocs = get_compile_time_arg_val(22) != 0;
+// tt-strata P1 R4.1b (named arg qsa): the demo's QSA caches in place — see below (kQsaRow) and R4.1b-2 (kIt)
+constexpr bool kQsa = get_named_compile_time_arg_val("qsa") != 0;
 static_assert(!verify || batch >= 2, "verify runs two or more rows of one user");
 constexpr uint32_t group_rows = get_compile_time_arg_val(23);
 constexpr bool packed = group_rows > 1;
@@ -210,7 +212,8 @@ FORCE_INLINE bool tail_takes(uint32_t role, uint32_t ka) { return kTails == 1 ||
 constexpr bool kSkipZeroParts = rows_mode && !verify && !packed;
 constexpr uint32_t kChildMaskOff = groups == 1 ? 64 + 512 : 640;  // (past the -inf rows / the reader's positions)
 constexpr uint32_t kRopeRows = 3 * batch * groups;
-constexpr uint32_t kRopeTail = kRopePages + (kTailBatched ? 3 : 0);  // the tail core's cb_rope pages
+// the tail core's cb_rope pages (R4.1b-2 kQsa: + the block start's cos, sin, -sin, after the position's in the token state)
+constexpr uint32_t kRopeTail = kRopePages + (kTailBatched ? 3 : 0) + (kQsa ? 3 : 0);
 // row groups (rows mode): the leader normalizes and ropes q for a pass of kQPerPass active users at once (user j of
 // the pass in rows j * heads + h, per-row rope tiles at kRopeQPass + 3 p of cb_rope, built by the leader reader); the
 // writer extracts each user's heads rows into cb_qstage (rows 0 .. heads - 1) and multicasts that
@@ -359,11 +362,24 @@ constexpr bool kVBfp2 = get_named_compile_time_arg_val("kv_v_bfp2") != 0;
 // past the position may hold anything, never read) and tilizes them into cb_tail8 / cb_tail8v; the new k / v row goes into the tail
 // tiles as before (update_tail), and its writer stores row r of the updated tail tiles (cb_flush / cb_flushv, bf16) as the cache's
 // row P, [V | K], one 1 KB write. Batch-1 decode only.
-constexpr bool kQsa = get_named_compile_time_arg_val("qsa") != 0;
 constexpr uint32_t kQsaHalf = Dt * 32 * 2;  // a row's V (or K) half: Dt x 32 bf16
 constexpr uint32_t kQsaRow = 2 * kQsaHalf;  // [V | K]
 constexpr uint32_t cb_krm = 52, cb_vrm = 53;  // row-major K / V halves of position tiles (2048 B pages, Dt per position tile)
 constexpr uint32_t cb_qsarow = 54;            // tail writer: the new row, [V | K] (one kQsaRow page)
+// R4.1b-2: the indexer's upkeep on the tail core, after the layer's partial (off the critical path), in the demo's way
+// (ttnn/qsa.py _write_compressed_index_generic): ring row P % 4 <- the raw index key (the projection row's ik columns, bf16); the
+// block's compressed key = partial rope at 4 (P / 4) of rms(0.25 x the ring's column sums) x (1 + w_ik), written to row P / 4 of the
+// compressed cache every step (final at P % 4 == 3). The ring [32, 128] and the compressed cache's tile row are read, updated by 0/1
+// masks (exact) and written back whole (kIt tiles each); per layer copy c: ring pages c kIt .., compressed tile row c T + (P / 4) / 32.
+constexpr uint32_t kIt = 4;                   // the index head's 128 columns in tiles
+constexpr uint32_t cb_ikraw = 55;             // the raw index key (row 0, kIt tiles; the rest zero)
+constexpr uint32_t cb_ring = 56, cb_comp = 57;  // the ring's / the compressed tile row's kIt tiles as read
+constexpr uint32_t cb_ikw = 58;               // the layer's (1 + w_ik), kIt tiles, rows replicated
+constexpr uint32_t cb_ringout = 59, cb_compout = 60;  // the updated ones, for the tail writer
+constexpr uint32_t cb_qsc = 61;               // scalers: 0.25 (the pooling), 1 / 128 (the norm's mean)
+constexpr uint32_t cb_qx = 62, cb_qy = 63;    // kIt-tile scratch
+// cb_rowsel pages past the user's two: the ring row's R, 1 - R (row P % 4), the compressed row's (row (P / 4) % 32)
+constexpr uint32_t kQsaSel = 2 * batch;
 static_assert(
     !kQsa || (batch == 1 && !verify && groups == 1 && !packed && !kAttnPipe && !kKRot && !kKRtn && !kVBfp2 &&
               kTails == 1 && kKvTile == 2048 && kVTile == 2048),

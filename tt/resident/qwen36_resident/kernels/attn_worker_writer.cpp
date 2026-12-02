@@ -21,6 +21,8 @@
 // reader's mask, word kMaskWord of the cb_ntiles page; row groups: the kUsers users of every group).
 // R4.1b (kQsa, attn_common.hpp): the k / v addresses are both the [V | K] row tensor, the stride is the rows per layer copy; the
 // tail writes only the new row: row r of the updated tail tiles, [V | K], one kQsaRow page at row (copy) * stride + position.
+// R4.1b-2: then the indexer's updated ring (pages c kIt ..) and compressed tile row (pages (c T + (P / 4) / 32) kIt ..), from the
+// tail args after the chunk workers' coordinates: the ring, the compressed cache, T.
 
 #include "api/dataflow/dataflow_api.h"
 #include "attn_common.hpp"
@@ -334,6 +336,22 @@ void kernel_main() {
                 const InterleavedAddrGen<true> qsa_kv{.bank_base_address = get_arg_val<uint32_t>(tail_args), .page_size = kQsaRow};
                 const uint32_t P = tile_of(u) * 32 + tail_pos[u];
                 noc_async_write(row, qsa_kv.get_noc_addr((l % copies) * copy_stride + P, 0, wb_noc), kQsaRow, wb_noc);
+                // (R4.1b-2: the ring and the compressed tile row the compute updated, written back whole)
+                const uint32_t ia = tail_args + 4 + 2 * (workers - 1), c = l % copies;
+                const InterleavedAddrGen<true> ring_g{.bank_base_address = get_arg_val<uint32_t>(ia), .page_size = kTile};
+                const InterleavedAddrGen<true> comp_g{.bank_base_address = get_arg_val<uint32_t>(ia + 1), .page_size = kTile};
+                const uint32_t trow = c * get_arg_val<uint32_t>(ia + 2) + (P / 4) / 32;
+                cb_wait_front(cb_ringout, kIt);
+                cb_wait_front(cb_compout, kIt);
+                for (uint32_t j = 0; j < kIt; j++) {
+                    noc_async_write(
+                        get_read_ptr(cb_ringout) + j * kTile, ring_g.get_noc_addr(c * kIt + j, 0, wb_noc), kTile, wb_noc);
+                    noc_async_write(
+                        get_read_ptr(cb_compout) + j * kTile, comp_g.get_noc_addr(trow * kIt + j, 0, wb_noc), kTile, wb_noc);
+                }
+                noc_async_write_barrier(wb_noc);
+                cb_pop_front(cb_ringout, kIt);
+                cb_pop_front(cb_compout, kIt);
             } else {
                 write_kv(0);
             }

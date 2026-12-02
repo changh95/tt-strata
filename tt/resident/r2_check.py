@@ -528,7 +528,7 @@ def device(ns) -> dict:
     import fn_hc
     import fn_moe as M
     from r3_check import moe_mlp_fn, time_model
-    from qwen36_resident.model import QSA_INPLACE, torch_step
+    from qwen36_resident.model import QRATIO, QSA_INPLACE, qsa_comp_row, torch_step
     inp = d1_inputs(ns)
     layers = interval = inp.layers
     grs, lays, routes, x0s = inp.grs, inp.lays, inp.routes, inp.x0s
@@ -587,6 +587,22 @@ def device(ns) -> dict:
                                                                                                        bool((got[2] == got[3]).all())])
                 row["qsa_rows_start_maxdiff"] = float((kv[:, :P0] - kv0).abs().max()) if P0 else 0.0
                 row["qsa_rows_past_max"] = float(kv[:, pos + 1:].abs().max()) if pos + 1 < kv.shape[1] else 0.0
+                # (R4.1b-2: the ring row P % 4 and the open block's compressed row P / 4 against the references'; the compressed row also
+                # from the device's own ring (the pooling / norm / rope arithmetic alone); the ring's rows 4 .. 31 and the compressed rows
+                # past the block untouched (zero))
+                ring, comp = (t[:, 0] for t in model.qsa_index_rows())
+                r4, b = pos % QRATIO, pos // QRATIO
+                wik = w["attn"][0].get("wik", torch.ones(128))
+                for k in ("exact", "lofi", "lofi_tf32"):
+                    rw = torch.stack([refs[k].ring[0][c][r4] for c in range(d.n)]).float()
+                    cw = torch.stack([refs[k].comp[0][c][b] for c in range(d.n)]).float()
+                    row[f"qsa_ring_vs_{k}"] = dict(rel=_rel(ring[:, r4], rw), max_abs=float((ring[:, r4] - rw).abs().max()))
+                    row[f"qsa_comp_vs_{k}"] = dict(rel=_rel(comp[:, b], cw), max_abs=float((comp[:, b] - cw).abs().max()))
+                own = torch.stack([qsa_comp_row(ring[c], wik, pos - r4) for c in range(d.n)]).float()
+                row["qsa_comp_vs_own_ring"] = dict(rel=_rel(comp[:, b], own), max_abs=float((comp[:, b] - own).abs().max()))
+                row["qsa_ring_rows_4_on_max"] = float(ring[:, QRATIO:].abs().max())
+                row["qsa_comp_past_max"] = float(comp[:, b + 1:].abs().max())
+                row["qsa_index_chips_equal"] = bool((ring == ring[:1]).all() and (comp == comp[:1]).all())
             if V:  # (D2: the final mixer + LM head; logits per chip in vocab order, the argmax)
                 lg = model.logits().reshape(d.n, -1)[:, : d.vocab_chip].reshape(-1)
                 for k in ("exact", "lofi"):

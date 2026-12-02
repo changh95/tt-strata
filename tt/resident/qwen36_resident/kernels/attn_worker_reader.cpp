@@ -21,6 +21,9 @@
 // the active mask goes to the writer and compute in word `batch` of the cb_ntiles page.
 // R4.1b (kQsa, attn_common.hpp): 2 = 3 = the [V | K] row tensor (a kQsaRow page per row), 4 = the rows per layer copy; position
 // tile t of copy c is rows c * (4) + 32 t ..; its rows' halves go row-major into cb_vrm / cb_krm, which compute tilizes.
+// R4.1b-2 (kQsa, the tail core): 11 the raw-key ring ([copies * 32, 128] bf16 tiles), 12 the compressed cache ([copies * T * 32, 128]
+// bf16 tiles), 13 T (its tile rows per copy), 14 the (1 + w_ik) tiles ([copies * kIt], rows replicated); per layer the ring, the
+// compressed tile row of block P / 4 and the weight, then (with k / v) the raw index key's row into cb_ikraw.
 
 #include "api/dataflow/dataflow_api.h"
 #include "attn_common.hpp"
@@ -70,6 +73,7 @@ FORCE_INLINE void fill_bf16(uint32_t addr, bool (*one)(uint32_t, uint32_t), uint
 
 uint32_t tail_r;
 uint32_t tail_u;  // (kTailBatched: the user whose placement matrix is being filled)
+uint32_t qsa_r;   // (R4.1b-2: the ring's / the compressed tile's row being filled)
 
 }  // namespace
 
@@ -244,7 +248,7 @@ void kernel_main() {
         }
         // per user: causal mask over the tail columns (0 up to r, -inf after); R = ones in row r, 1 - R
         cb_reserve_back(cb_mask, packed ? 0 : kRows);
-        cb_reserve_back(cb_rowsel, packed ? 0 : 2 * kRows);
+        cb_reserve_back(cb_rowsel, packed ? 0 : 2 * kRows + (kQsa ? 4 : 0));
         for (uint32_t u = 0; !packed && u < kRows; u++) {
             tail_r = tail_rs[u];
             fill_bf16(
@@ -259,11 +263,30 @@ void kernel_main() {
             }
             fill_bf16(sel + kTile, [](uint32_t row, uint32_t) { return row == tail_r; }, 0, 0x3f80);
         }
+        if constexpr (kQsa) {
+            // (R4.1b-2: R, 1 - R of the ring row P % 4 and of the compressed row (P / 4) % 32, after the user's two; the scalers)
+            const uint32_t P = tps[0] * 32 + tail_rs[0];
+            const uint32_t sel = get_write_ptr(cb_rowsel) + kQsaSel * kTile;
+            for (uint32_t j = 0; j < 2; j++) {
+                qsa_r = j == 0 ? P % 4 : (P / 4) % 32;
+                fill_bf16(sel + 2 * j * kTile, [](uint32_t row, uint32_t) { return row == qsa_r; }, 0x3f80, 0);
+                fill_bf16(sel + (2 * j + 1) * kTile, [](uint32_t row, uint32_t) { return row == qsa_r; }, 0, 0x3f80);
+            }
+            cb_reserve_back(cb_qsc, 2);
+            fill_bf16(get_write_ptr(cb_qsc), [](uint32_t, uint32_t) { return true; }, 0x3e80, 0x3e80);  // 0.25
+            fill_bf16(get_write_ptr(cb_qsc) + kTile, [](uint32_t, uint32_t) { return true; }, 0x3c00, 0x3c00);  // 1 / 128
+            cb_push_back(cb_qsc, 2);
+            volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base(cb_ikraw));
+            for (uint32_t i = 0; i < kIt * kTile / 4; i++) {
+                p[i] = 0;
+            }
+        }
         if constexpr (!packed) {
             cb_push_back(cb_mask, kRows);
-            cb_push_back(cb_rowsel, 2 * kRows);
+            cb_push_back(cb_rowsel, 2 * kRows + (kQsa ? 4 : 0));
             cb_reserve_back(cb_rope, kRopeTail);
-            noc_async_read(tok.get_noc_addr(0, rope_off), get_write_ptr(cb_rope), 3 * batch * groups * kTile);
+            noc_async_read(
+                tok.get_noc_addr(0, rope_off), get_write_ptr(cb_rope), (3 * batch * groups + (kQsa ? 3 : 0)) * kTile);
             noc_async_read_barrier();
             if constexpr (kTailBatched) {
                 build_rows_rope(get_write_ptr(cb_rope));
@@ -282,6 +305,15 @@ void kernel_main() {
     if (dual) {
         noc_local_state_init(other_noc);
     }
+    // R4.1b-2 (kQsa, the tail core): the ring, the compressed cache, the (1 + w_ik) tiles (bf16 tiles, interleaved)
+    const bool qsa_tail = kQsa && role >= 2;
+    const InterleavedAddrGenFast<true> qsa_ring{
+        .bank_base_address = qsa_tail ? get_arg_val<uint32_t>(11) : 0, .page_size = kTile, .data_format = DataFormat::Float16_b};
+    const InterleavedAddrGenFast<true> qsa_comp{
+        .bank_base_address = qsa_tail ? get_arg_val<uint32_t>(12) : 0, .page_size = kTile, .data_format = DataFormat::Float16_b};
+    const uint32_t qsa_T = qsa_tail ? get_arg_val<uint32_t>(13) : 0;
+    const InterleavedAddrGenFast<true> qsa_ikw{
+        .bank_base_address = qsa_tail ? get_arg_val<uint32_t>(14) : 0, .page_size = kTile, .data_format = DataFormat::Float16_b};
     // R4.1b (kQsa): rows row0 .. row0 + n - 1 of the [V | K] rows (a kQsaRow page each, interleaved): V halves into a position
     // tile's cb_vrm pages, K halves into its cb_krm pages, row-major (kQsaHalf a row); pushed once read
     const InterleavedAddrGen<true> qsa_kv{.bank_base_address = k_cache, .page_size = kQsaRow};
@@ -474,6 +506,16 @@ void kernel_main() {
             if (mine && kQsa) {
                 // (R4.1b: the tail tile's rows below the position; its staging rows r .. 31 stay zero)
                 qsa_rows((l % copies) * copy_stride + ch.t0 * 32, tail_rs[u]);
+                // (R4.1b-2: the ring, the compressed tile row of block P / 4, the (1 + w_ik) tiles of the copy)
+                const uint32_t c = l % copies, P = ch.t0 * 32 + tail_rs[u];
+                cb_reserve_back(cb_ring, kIt);
+                cb_reserve_back(cb_comp, kIt);
+                cb_reserve_back(cb_ikw, kIt);
+                for (uint32_t j = 0; j < kIt; j++) {
+                    noc_async_read_page(c * kIt + j, qsa_ring, get_write_ptr(cb_ring) + j * kTile);
+                    noc_async_read_page((c * qsa_T + (P / 4) / 32) * kIt + j, qsa_comp, get_write_ptr(cb_comp) + j * kTile);
+                    noc_async_read_page(c * kIt + j, qsa_ikw, get_write_ptr(cb_ikw) + j * kTile);
+                }
             } else if (mine) {
                 cb_reserve_back(cb_tail8, Dt);
                 cb_reserve_back(cb_tail8v, Dt);
@@ -491,6 +533,9 @@ void kernel_main() {
             noc_async_read_barrier();
             if (mine && kQsa) {
                 qsa_push();
+                cb_push_back(cb_ring, kIt);
+                cb_push_back(cb_comp, kIt);
+                cb_push_back(cb_ikw, kIt);
             } else if (mine) {
                 cb_push_back(cb_tail8, Dt);
                 cb_push_back(cb_tail8v, Dt);
@@ -530,8 +575,18 @@ void kernel_main() {
                     place_row0(grows + (k0 + d) * kRowTile + user_offset(u % batch), k + d * kTile);
                     place_row0(grows + (v0 + d) * kRowTile + user_offset(u % batch), v + d * kTile);
                 }
+                if constexpr (kQsa) {
+                    // (R4.1b-2: the raw index key, the projection row's tiles v0 + Dt + kIt .. (after the index query's kIt))
+                    cb_reserve_back(cb_ikraw, kIt);
+                    for (uint32_t d = 0; d < kIt; d++) {
+                        place_row0(grows + (v0 + Dt + kIt + d) * kRowTile + user_offset(u % batch), get_write_ptr(cb_ikraw) + d * kTile);
+                    }
+                }
                 noc_async_read_barrier();
                 vraw_base = v;
+                if constexpr (kQsa) {
+                    cb_push_back(cb_ikraw, kIt);
+                }
                 if constexpr (kVBfp2 && verify) {
                     invalidate_l1_cache();
                     for (uint32_t d = 0; d < Dt; d++) {

@@ -12,7 +12,7 @@ raw-key ring [1,1,32,128] TILE (rows < P % 4 the open block's keys, rows 4.. zer
 P % 4, compressed row P // 4 (written every step: final at P % 4 == 3, else the running mean), the layer output [2560], and the
 oracle's step (output, K / V row, selected rows) for the same inputs.
 
-    resident_bench.py qsa_demo_rows --positions 37,38,39,40,2051,2052,2053,2054 --context 4096 --out r0/qsa-demo-rows.pt
+    resident_bench.py qsa_demo_rows --positions 37,38,39,40,2051,2052,2053,2054 --context 8192 --out r0/qsa-demo-rows.pt
 (pinned tt-metal, RESIDENT_MODEL=flashnext). Recipe: tt-metal models/demos/blackhole/qwen38_flash_next tests/test_qsa_tp.py (module and
 weights), ttnn/qsa.py allocate_generic_state / forward_decode_generic / derive_qsa_position_inputs, ttnn/model.py Qwen38TTNNRoPETable,
 ttnn/contracts.py Qwen38TTNNDevicePosition (from the prefill agent, 2026-12-03).
@@ -50,7 +50,7 @@ def host_tensors(state, P: int, C: int, w: dict) -> dict:
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--positions", default="37,38,39,40,2051,2052,2053,2054")
-    ap.add_argument("--context", type=int, default=4096)
+    ap.add_argument("--context", type=int, default=8192)
     ap.add_argument("--layer", type=int, default=3)
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--pack", default="/home/ttuser/experiments/strata/strata-data/packs/ista-qwen3.8-flash-next-gsq-rco")
@@ -73,6 +73,12 @@ def main(argv=None) -> int:
     del tm
     undo = pack_source.install(Qwen38Checkpoint, ttnn_ple, pack_source.Pack.from_dir(ns.pack, ns.tier))
     C, L = ns.context, ns.layer
+    # (the demo's fused block scores, ttnn/qsa.py _score_blocks_fused: the score row is reshaped into C / 4 / 1024 pages of 1,024 and the
+    # row deallocated; with one page (C = 4096) the shape is unchanged and ttnn.reshape returns the row itself (pinned tt-metal
+    # ttnn/cpp/ttnn/operations/data_movement/reshape_view/reshape.cpp:327), so the all-gather gets a freed tensor — qsa-demo-rows-b
+    # died in MeshDevice::shape() under ttnn::all_gather. Two or more pages make the reshape a real op; the served contexts have 32+)
+    if C // 4 < 2 * 1024:
+        raise SystemExit(f"--context {C}: the demo's fused block-score gather needs C / 4 >= 2048 (C >= 8192)")
     rows = []
     ttnn.set_fabric_config(**FABRIC_CONFIG)
     mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 4), l1_small_size=24576, trace_region_size=0)

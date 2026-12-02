@@ -159,6 +159,9 @@ KV_TILE_BYTES = {**TILE_BYTES, ttnn.bfloat16: 2048}
 # place (kernels/attn_common.hpp kQsa): per chip one bf16 ROW_MAJOR tensor [copies * C, 512], a row [V | K] (the demo's packed_kv_cache
 # row: K normed and roped), C rows per layer copy (the allocated context); the attention KV CBs in bf16. Batch-1 decode only.
 QSA_INPLACE = MODEL == "flashnext" and os.environ.get("RESIDENT_QSA_INPLACE", "0") == "1"
+# (R4.1b-2: with it the indexer's upkeep — the projection row's index columns [q head (128) | raw key (128)] after v, the raw-key ring and
+# the compressed index cache per layer copy, kernels/attn_common.hpp kIt)
+QID, QRATIO = 128, 4
 K_DT = ttnn.bfloat16 if QSA_INPLACE else (ttnn.bfloat4_b if K_BFP4 else ttnn.bfloat8_b)
 # (S0-8 A/B: 0 = the decode-written K rows truncated by the packer, no writer hop — a timing probe, not for serving)
 K_RTN = os.environ.get("RESIDENT_KV_K_RTN", "1") == "1"
@@ -453,7 +456,10 @@ class Dims:
         self.aq = self.h * HD
         self.gate0, self.k0 = self.aq, 2 * self.aq
         self.v0 = self.k0 + HD
-        self.a_cols = pad(self.v0 + HD)
+        # (R4.1b-2, QSA in place: + the index query head of the chip and the raw index key)
+        self.iq0 = self.v0 + HD
+        self.ik0 = self.iq0 + QID
+        self.a_cols = pad(self.v0 + HD + (2 * QID if QSA_INPLACE else 0))
         assert self.aq == self.gv, "the out-projections of both mixers take the same K"
         self.Ot = self.gv // TILE
         self.ic = INTER // n
@@ -501,6 +507,16 @@ def rope(t, cos, sin):
     return t
 
 
+def qsa_comp_row(ring, wik, start):
+    """R4.1b-2: the compressed index key the demo decode writes for the open block every step (ttnn/qsa.py
+    _write_compressed_index_generic): 0.25 x the ring's column sums (bf16), x rsqrt(mean x^2 + eps) (1 + w_ik) (bf16), partial rope at the
+    block start (bf16); final once the block's 4 keys are in"""
+    pooled = bf16(0.25 * ring.float().sum(0))
+    normed = bf16(pooled * torch.rsqrt(pooled.square().mean() + EPS) * wik)
+    cos, sin = rope_tables(start)
+    return bf16(rope(normed, cos, sin))
+
+
 def quantize_rows(t, dtype=ttnn.bfloat8_b):
     """bf8 of each row on its own (bf8 shares exponents within 16 elements of a row); BFP2: the Bfp2_b grid"""
     if dtype == BFP2:
@@ -539,6 +555,12 @@ class State:
                 vs.append(v)
             self.K.append(ks)
             self.V.append(vs)
+        # (R4.1b-2, QSA in place: per copy and chip the raw-key ring [32, 128] (rows 4 .. zero) and the compressed index cache
+        # [max_pos / 4 + 32, 128], bf16, zero — the demo's layouts)
+        self.ring = [[torch.zeros(TILE, QID) for _ in range(d.n)] for _ in range(attn_copies)] if QSA_INPLACE else None
+        self.comp = (
+            [[torch.zeros(max_pos // QRATIO + TILE, QID) for _ in range(d.n)] for _ in range(attn_copies)] if QSA_INPLACE else None
+        )
 
 
 def _real(t, rows=None, cols=None):
@@ -640,6 +662,9 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
                     attn_out.append((l, chip, o))
                 st.K[c][chip][pos] = quantize_rows(kn[None], K_DT)[0]
                 st.V[c][chip][pos] = quantize_rows(v[None], V_DT)[0]
+                if QSA_INPLACE:  # (R4.1b-2: the indexer's ring row and the open block's compressed row, as the demo writes them)
+                    st.ring[c][chip][pos % QRATIO] = y[d.ik0 : d.ik0 + QID]
+                    st.comp[c][chip][pos // QRATIO] = qsa_comp_row(st.ring[c][chip], wa.get("wik", torch.ones(QID)), pos - pos % QRATIO)
                 parts.append(mm(o, w["out"][l % len(w["out"])][chip]) + (x if chip == 0 and fold else 0))
             a_i += 1
         else:
@@ -1587,6 +1612,13 @@ class ResidentModel:
         # as [copies * Dt] tiles in order: a (TILE, copies*HD) row-major tile order is copy-major
         qw_t = dram_t(qw.reshape(TILE, -1), ttnn.bfloat16, mapper=rep)
         kw_t = dram_t(kw.reshape(TILE, -1), ttnn.bfloat16, mapper=rep)
+        # (R4.1b-2: the (1 + w_ik) tiles per copy, rows replicated — as kw)
+        ikw_t = (
+            dram_t(torch.cat([rows32(wa.get("wik", torch.ones(QID))) for wa in w["attn"]] or [torch.ones(TILE, QID)], dim=1),
+                   ttnn.bfloat16, mapper=rep)
+            if QSA_INPLACE
+            else None
+        )
         max_tp = sts[0].max_pos // TILE
         rpb = (max_tp + banks - 1) // banks
         self.rpb = rpb
@@ -1643,6 +1675,10 @@ class ResidentModel:
             else:
                 kv_t = self._qsa_kv_tensor(sts[0], device=mesh, memory_config=dram)
             self.K_t = self.V_t = settled(kv_t)
+            # (R4.1b-2: the raw-key rings [copies * 32, 128] and compressed caches [copies * T * 32, 128] per chip, bf16 tiles; T the
+            # compressed cache's tile rows per copy: max_pos / 4 + 32 rows, the demo's)
+            self.qsa_T = (self.qsa_rows // QRATIO + TILE) // TILE
+            self.ring_t, self.comp_t = (settled(t) for t in self._qsa_index_tensors(sts[0], device=mesh, memory_config=dram))
         else:
             self.K_t, self.V_t = settled(cache("K")), settled(cache("V"))
         # a chunk worker streams its KV tiles in blocks of kv_block (L1 independent of the context length)
@@ -1659,7 +1695,8 @@ class ResidentModel:
         # (row groups: group gr's x0 at TOK_X0 + gr * Ht tiles, row r's rope at rope_off + r * 3 tiles, and the rows'
         # positions at tok_pos_off, 64 B aligned, one word per row)
         self.rope_off = TOK_X0 + (2 if self.fc or self.ple is not None else 1) * d.Ht * 64 * LR  # (D3: e after x0)
-        self.tok_words = (self.rope_off + 3 * 2048 * LR) // 4
+        # (R4.1b-2, QSA in place: + the block start's rope tiles after the position's, batch 1)
+        self.tok_words = (self.rope_off + 3 * 2048 * LR + (3 * 2048 if QSA_INPLACE else 0)) // 4
         if groups > 1:
             self.tok_pos_off = -(-(self.rope_off + 3 * 2048 * LR) // 64) * 64
             self.tok_words = (self.tok_pos_off + -(-4 * LR // 64) * 64) // 4
@@ -2147,6 +2184,9 @@ class ResidentModel:
                 # (R4.1b: two position tiles' K / V halves of the demo's rows, row-major; the tail writer's new row [V | K])
                 *(
                     [cb(52, work_grid, 2 * Dt), cb(53, work_grid, 2 * Dt), cb(54, tail_grid, 1, page=4 * HD)]
+                    # (R4.1b-2, attn_common.hpp kIt: the raw key, ring, compressed tile row, (1 + w_ik), their updates, the
+                    # scalers, scratch)
+                    + [cb(i, tail_grid, 2 if i == 61 else QID // TILE) for i in range(55, 64)]
                     if QSA_INPLACE
                     else []
                 ),
@@ -2192,7 +2232,8 @@ class ResidentModel:
                     # (per user its tail's k rope: users = groups at 4 x 8, 2 groups' worth at 8 x 4)
                     3 * LR + (3 * attn_users * groups + 3 * (self.vusers or groups) if packed else 0)
                     # (row groups: the leader's q-pass rope tiles / the tail core's per-row rope tiles)
-                    + (max(3, 3 * -(-LR // (TILE // heads_a))) if groups > 1 and not self.vrows else 0),
+                    + (max(3, 3 * -(-LR // (TILE // heads_a))) if groups > 1 and not self.vrows else 0)
+                    + (3 if QSA_INPLACE else 0),  # (R4.1b-2: the block start's rope tiles)
                 ),
                 T(29, mean_t),
                 # leader
@@ -2212,7 +2253,7 @@ class ResidentModel:
                 *([cb(50, lead_grid, 4, page=16)] if V_ROT and groups > 1 else []),
                 # tail core
                 cb(11, tail_grid, Dt),
-                cb(12, tail_grid, 4 * (self.vusers or groups) if packed else 2 * LR),
+                cb(12, tail_grid, 4 * (self.vusers or groups) if packed else 2 * LR + (4 if QSA_INPLACE else 0)),
                 cb(16, tail_grid, Dt),
                 cb(18, tail_grid, Dt),
                 # (verify rows: the tail tiles in bf8, as stored — a verify row then attends to the step's earlier rows
@@ -2718,6 +2759,11 @@ class ResidentModel:
                         + [kv_stride, len(ch), 0, tok_addr, self.rope_off]
                         + ([rows_addr, kw_t.buffer_address()] if is_tail else [])
                         + ([sub["pt"].buffer_address()] if self.kv_paged else [])
+                        + (  # (R4.1b-2: args 11 ..)
+                            [self.ring_t.buffer_address(), self.comp_t.buffer_address(), self.qsa_T, ikw_t.buffer_address()]
+                            if is_tail and QSA_INPLACE
+                            else []
+                        )
                         + ([lead_p.x, lead_p.y] if is_tail and groups > 1 else [])  # (the leader's row buffer)
                     )
                     aw[c.x][c.y] = (
@@ -2726,6 +2772,9 @@ class ResidentModel:
                         + [0]
                         + (kv_addrs + [kv_stride, tok_addr] if is_tail else [])
                         + ([v for k in range(WORKERS - 1) for v in (wphys[k].x, wphys[k].y)] if is_tail else [])
+                        + (  # (R4.1b-2)
+                            [self.ring_t.buffer_address(), self.comp_t.buffer_address(), self.qsa_T] if is_tail and QSA_INPLACE else []
+                        )
                     )
                     ac[c.x][c.y] = [role, len(ch)]
                 lr, lw, lc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
@@ -2834,6 +2883,7 @@ class ResidentModel:
             )
             io += [taps_t, sub["hist"], sub["state"], norm_t, qw_t, kw_t, sub["K"]]
             io += ([] if sub["V"] is sub["K"] else [sub["V"]]) + [sub["tok"]]  # (R4.1b: one [V | K] tensor)
+            io += [self.ring_t, self.comp_t, ikw_t] if QSA_INPLACE else []  # (R4.1b-2)
             io += self._keep
             if lm_head:
                 io += [sub["logits"]] + ([sub["argmax"]] if sub["argmax"] is not None else [])
@@ -3486,6 +3536,8 @@ class ResidentModel:
             # every position's compact entry, built once (expanding one costs microseconds)
             self._rope = rope_compact(self._max_pos)
         words[r0 : r0 + 3 * 1024 * B] = rope_expand(self._rope[pos]).reshape(-1)
+        if QSA_INPLACE:  # (R4.1b-2: the open block's start, for its compressed key)
+            words[r0 + 3 * 1024 * B : r0 + 3 * 1024 * (B + 1)] = rope_expand(self._rope[[pos[0] - pos[0] % QRATIO]]).reshape(-1)
         t = torch.from_numpy(words.view(np.int32).copy()).reshape(1, -1)
         return ttnn.from_torch(
             t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
@@ -3657,6 +3709,30 @@ class ResidentModel:
             mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
             **kw,
         )
+
+    def _qsa_index_tensors(self, st, **kw):
+        """R4.1b-2: st's rings and compressed caches as bf16 TILE tensors sharded per chip ([n * copies * 32, 128], [n * copies * T * 32,
+        128]; zero where st has none)"""
+        n, copies, T = self.d.n, self._attn_copies, self.qsa_T
+        ring, comp = torch.zeros(n, copies, TILE, QID), torch.zeros(n, copies, T * TILE, QID)
+        for c in range(min(len(st.ring or []), copies)):
+            for chip in range(n):
+                ring[chip, c] = st.ring[c][chip]
+                m = min(T * TILE, st.comp[c][chip].shape[0])
+                comp[chip, c, :m] = st.comp[c][chip][:m]
+        per_chip = ttnn.ShardTensorToMesh(self.mesh, dim=0)
+        return tuple(
+            ttnn.from_torch(t.reshape(-1, QID), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=per_chip, **kw)
+            for t in (ring, comp)
+        )
+
+    def qsa_index_rows(self):
+        """R4.1b-2: the device's rings [n, copies, 32, 128] and compressed caches [n, copies, T * 32, 128] (bf16 as float)"""
+        assert QSA_INPLACE
+        cat = ttnn.ConcatMeshToTensor(self.mesh, dim=0)
+        ring = ttnn.to_torch(self.ring_t, mesh_composer=cat).float().reshape(self.d.n, self._attn_copies, TILE, QID)
+        comp = ttnn.to_torch(self.comp_t, mesh_composer=cat).float().reshape(self.d.n, self._attn_copies, -1, QID)
+        return ring, comp
 
     def qsa_kv_rows(self):
         """R4.1b: the device's [V | K] rows, [n, copies, C, 2 HD] (bf16 as float)"""
@@ -3900,8 +3976,9 @@ class ResidentModel:
             # (paged: the whole pool, st's caches through user 0's block table)
             kv = self._kv_pool_host([st], which) if self.kv_paged else self._kv_host(st, which)
             hosts.append((self._pool_host_tensor(kv, which), dev))
-        if QSA_INPLACE:  # (R4.1b: one [V | K] row tensor)
+        if QSA_INPLACE:  # (R4.1b: one [V | K] row tensor; R4.1b-2: the rings, the compressed caches)
             hosts.append((self._qsa_kv_tensor(st), self.K_t))
+            hosts += list(zip(self._qsa_index_tensors(st), (self.ring_t, self.comp_t)))
         for host, dev in hosts:
             ttnn.copy_host_to_device_tensor(host, dev)
         ttnn.synchronize_device(self.mesh)

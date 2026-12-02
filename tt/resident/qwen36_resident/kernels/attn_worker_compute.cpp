@@ -420,7 +420,10 @@ void kernel_main() {
             return;
         }
         cb_wait_front(cb_mask, kRows);
-        cb_wait_front(cb_rowsel, 2 * kRows);
+        cb_wait_front(cb_rowsel, 2 * kRows + (kQsa ? 4 : 0));  // (R4.1b-2: + the ring's / compressed row's masks)
+        if constexpr (kQsa) {
+            cb_wait_front(cb_qsc, 2);
+        }
         if constexpr (kAttnPipe) {
             // O-2 (the batched single tail): per layer, user k + 1's placement, scores and row max between sending m(k)
             // and finishing k with M(k) — while k's tail tiles and scores still wait, k + 1's sit behind them (pending)
@@ -534,6 +537,9 @@ void kernel_main() {
                 }
                 cb_pop_front(cb_q, Dt);
                 pack_tail_bf8();
+                if constexpr (kQsa) {
+                    qsa_index_upkeep();  // (R4.1b-2: after the partial, off the critical path)
+                }
                 if constexpr (kTailBatched) {
                     if (ka + 1 == n_act) {
                         cb_pop_front(cb_knew, Dt);
