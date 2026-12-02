@@ -19,8 +19,9 @@ Target hardware (owner, 2026-11-19 and 2026-12-01; `docs/phases.md`). The Galaxy
   decode tok/s > TTFT.
 - **Current focus (owner, 2026-12-02): milestone P1** (`docs/phases.md`): Qwen3.8-Flash-Next on T2 from Strata's packs (Q2_0, then
   IQ3_S), faster than Strata on ONE RTX 5090 with the same pack at 1K/4K/32K. **Stop rule (owner, 2026-12-02): once the speed comes close to
-  the 5090, stop P1 and move to DeepSeek V4.1-Flash from its Strata pack.** MTP allowed (ADR-018). The owner recommends a *resident engine*
-  (`https://huggingface.co/changh95/qwen3.8-27b-p300x2`, the owner's own implementation on the same hardware) as the speed route.
+  the 5090, stop P1 and move to DeepSeek V4.1-Flash from its Strata pack.** MTP allowed (ADR-018). The owner suggests a *resident engine* (one persistent
+  program per chip per decode step; `https://huggingface.co/changh95/qwen3.8-27b-p300x2`, the owner's own, same hardware) as one option:
+  use it if the measurements say it is the better route, not because it was suggested.
   Changes to the pinned demo are allowed as patch files in `tt/patches/`, applied on a branch of `strata-deps/tt-metal` (never `~/tt-metal`).
   **DeepSeek V4.1-Flash on T2 comes later and stays in scope:** no choice may block it (host tier, pins, fabric, DRAM and host RAM budget).
 - Batch 1. Every model op runs on Blackhole. The host runs the server and tokenizer, gathers embedding and n-gram rows,

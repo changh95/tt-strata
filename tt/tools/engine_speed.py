@@ -66,6 +66,7 @@ def parse_done(done: list[str]) -> dict:
     tokens, prompt, prompt_ms, decode_ms, finish, reused = int(done[1]), int(done[2]), float(done[3]), float(done[4]), done[5], int(done[8])
     prompt_n = prompt - reused
     return {"prompt_n": prompt_n, "prompt_ms": prompt_ms, "reused": reused, "predicted_n": tokens, "predicted_ms": decode_ms, "finish": finish,
+            "drafts_accepted": int(done[6]), "drafts_offered": int(done[7]),                # MTP (ADR-018); the server's draft_n_accepted / draft_n
             "prompt_per_second": round(prompt_n / (prompt_ms / 1000), 1) if prompt_n and prompt_ms > 0 else None,
             "predicted_per_second": round(tokens / (decode_ms / 1000), 2) if tokens and decode_ms > 0 else None}
 

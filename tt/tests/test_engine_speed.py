@@ -38,7 +38,8 @@ def test_done_gives_the_servers_timings():
     # serve/server.py:6911-6918: prompt_n = prompt - cache_n, prompt_per_second = prompt_n / prompt_ms, predicted_per_second = generated / decode_ms
     t = E.parse_done("DONE 96 85 268.1 2371.4 length 0 0 0".split())
     assert t["prompt_n"] == 85 and t["prompt_per_second"] == round(85 / 0.2681, 1) and t["predicted_per_second"] == round(96 / 2.3714, 2)
-    t = E.parse_done("DONE 16 85 37.4 373.3 length 0 0 84".split())
+    t = E.parse_done("DONE 16 85 37.4 373.3 length 9 12 84".split())
+    assert (t["drafts_accepted"], t["drafts_offered"]) == (9, 12)
     assert t["reused"] == 84 and t["prompt_n"] == 1
 
 
