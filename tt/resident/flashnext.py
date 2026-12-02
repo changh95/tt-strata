@@ -44,6 +44,10 @@ class PackSource:
     def layer(self, i: int, name: str) -> torch.Tensor:
         return self.get(f"{LM}layers.{i}.{name}")
 
+    def rows(self, name: str, ids) -> torch.Tensor:
+        """Rows `ids` of a [rows, ...] tensor (e.g. the token embedding) without building the whole table."""
+        return torch.stack([torch.from_numpy(self._ps.build(self.pack, name, lead=(int(i), int(i) + 1)))[0] for i in ids])
+
 
 def _pad(t: torch.Tensor, rows: int, cols: int) -> torch.Tensor:
     out = torch.zeros(rows, cols, dtype=torch.float32)
@@ -123,3 +127,38 @@ def demo_gdn(src, i: int, demo_pkg):
                                                                      ("b", "in_proj_b.weight"), ("out", "out_proj.weight"), ("conv", "conv1d.weight"),
                                                                      ("dt_bias", "dt_bias"), ("A_log", "A_log"), ("norm", "norm.weight"))}
     return g.Qwen38GDN(g.Qwen38GDNWeights(layer_idx=i, dimensions=dims, rms_norm_eps=1e-6, output_gate="sigmoid", **t))
+
+
+# ---- R2: hyper-connections, PLE, final mixer (tt/resident/fn_hc.py has the arithmetic and the device decomposition) ------------------
+
+def hc_grs(src, layers: list[int], copy_of=None, quant=None) -> dict:
+    """{(l, "attn" | "mlp"): fn_hc.gr_device(...)} for engine layers l = 0.. taking checkpoint layer layers[l] (copy_of: an engine layer's
+    checkpoint layer, default layers[l])."""
+    import fn_hc
+    kw = {} if quant is None else dict(quant=quant)
+    out = {}
+    for l, L in enumerate(layers):
+        for block in ("attn", "mlp"):
+            out[(l, block)] = fn_hc.gr_device(fn_hc.weights(src, L if copy_of is None else copy_of(l), block), **kw)
+    return out
+
+
+def hc_final(src, quant=None) -> dict:
+    import fn_hc
+    return fn_hc.gr_device(fn_hc.weights(src, None, "final"), **({} if quant is None else dict(quant=quant)))
+
+
+def ple_weights(src, quant=None) -> dict:
+    import fn_hc
+    return fn_hc.ple_device(src, **({} if quant is None else dict(quant=quant)))
+
+
+def embed(src, ids) -> list:
+    """The token embeddings (bf16 values) of ids, each padded to HIDDEN: the step inputs x0."""
+    rows = src.rows(f"{LM}embed_tokens.weight", ids)
+    out = []
+    for r in rows:
+        x = torch.zeros(HIDDEN)
+        x[:HIDDEN_REAL] = r.float().bfloat16().float()
+        out.append(x)
+    return out

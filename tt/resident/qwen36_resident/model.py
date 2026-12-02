@@ -546,19 +546,28 @@ def random_weights(d, gdn_copies, attn_copies, mlp_copies, seed=0):
     return w
 
 
-def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=None, mlp_fn=None, mm=None):
+def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=None, mlp_fn=None, mm=None, hc=None):
     """One decode step at st.pos (fp32 reference, bf16 at the device's rounding points); updates st in place
     (states, histories, KV rows at pos) and returns x (and the per-chip logits with lm_head). xs (a list) gets
     x after every layer. mlp_fn (tt-strata P1 R3): mlp_fn(l, h, x) -> x replaces the mlp half of layer l (the routed MoE).
     mm (tt-strata P1 R3): mm(activation, weight) for the products the streamers run through custom_mm (projections, out-projection,
-    mlp, lm_head), e.g. its LoFi (tt/resident/fn_moe.py lofi_mv); default the exact product."""
+    mlp, lm_head), e.g. its LoFi (tt/resident/fn_moe.py lofi_mv); default the exact product.
+    hc (tt-strata P1 R2, tt/resident/fn_hc.py HcRef): the hyper-connections. The residual is hc's R (4 branches, fp32); each half-layer's
+    input is hc.read(l, "attn" | "mlp") instead of rmsnorm(x), its output y (no chip-0 residual fold) goes back by hc.write(a, y); the
+    LM head takes hc.final(). Returns hc.residual() ([4 x 2560]) instead of x; xs gets it after every layer."""
     mm = mm or (lambda a, b: a @ b)
     pos = st.pos
     cos, sin = rope_tables(pos)
     x = x0.clone()
+    if hc is not None:
+        hc.start(x0)
+    fold = hc is None  # (the chip-0 residual in the partials: not with hyper-connections)
     g_i = a_i = 0
     for l in range(layers):
-        h = bf16(rmsnorm(x, n=HIDDEN_REAL))
+        if hc is None:
+            h = bf16(rmsnorm(x, n=HIDDEN_REAL))
+        else:
+            h, a_hc = hc.read(l, "attn", HIDDEN)
         parts = []
         if is_attn(l, interval):
             c = a_i % len(w["attn"])
@@ -583,7 +592,7 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
                     attn_out.append((l, chip, o))
                 st.K[c][chip][pos] = quantize_rows(kn[None], K_DT)[0]
                 st.V[c][chip][pos] = quantize_rows(v[None], V_DT)[0]
-                parts.append(mm(o, w["out"][l % len(w["out"])][chip]) + (x if chip == 0 else 0))
+                parts.append(mm(o, w["out"][l % len(w["out"])][chip]) + (x if chip == 0 and fold else 0))
             a_i += 1
         else:
             c = g_i % len(w["gdn"])
@@ -616,27 +625,38 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
                 o = torch.cat(outs)
                 if attn_out is not None:
                     attn_out.append((l, chip, o))
-                parts.append(mm(o, w["out"][l % len(w["out"])][chip]) + (x if chip == 0 else 0))
+                parts.append(mm(o, w["out"][l % len(w["out"])][chip]) + (x if chip == 0 and fold else 0))
             g_i += 1
         x = sum(parts)
-        h = bf16(rmsnorm(x, n=HIDDEN_REAL))
+        if hc is None:
+            h = bf16(rmsnorm(x, n=HIDDEN_REAL))
+        else:
+            hc.write(a_hc, x)
+            h, a_hc = hc.read(l, "mlp", HIDDEN)
         if mlp_fn is not None:
-            x = mlp_fn(l, h, x)
+            if hc is None:
+                x = mlp_fn(l, h, x)
+            else:
+                x = mlp_fn(l, h, torch.zeros_like(x))  # (its y alone: the write adds it to every branch)
+                hc.write(a_hc, x)
             if xs is not None:
-                xs.append(x)
+                xs.append(x if hc is None else hc.residual())
             continue
         m = w["mlp"][l % len(w["mlp"])]
         x = sum(
-            mm(bf16(torch.nn.functional.silu(mm(h, cm["G"])) * mm(h, cm["U"])), cm["D"]) + (x if chip == 0 else 0)
+            mm(bf16(torch.nn.functional.silu(mm(h, cm["G"])) * mm(h, cm["U"])), cm["D"]) + (x if chip == 0 and fold else 0)
             for chip, cm in enumerate(m)
         )
+        if hc is not None:
+            hc.write(a_hc, x)
         if xs is not None:
-            xs.append(x)
+            xs.append(x if hc is None else hc.residual())
     st.pos += 1
+    out = x if hc is None else hc.residual()
     if lm_head:
-        h = bf16(rmsnorm(x, n=HIDDEN_REAL))
-        return x, [mm(h, wh) for wh in w["head"]]
-    return x
+        h = bf16(rmsnorm(x, n=HIDDEN_REAL)) if hc is None else hc.final(HIDDEN)
+        return out, [mm(h, wh) for wh in w["head"]]
+    return out
 
 
 class BankLayout:

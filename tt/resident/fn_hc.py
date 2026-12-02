@@ -14,6 +14,8 @@ down projection (the demo's own `gr_recip_last` order, docs/NUMERICS.md:46-47):
 """
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -100,3 +102,156 @@ def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
     a, b = a.flatten().double(), b.flatten().double()
     a, b = a - a.mean(), b - b.mean()
     return float((a @ b) / (a.norm() * b.norm() + 1e-30))
+
+
+# ---- R2 C1: the engine's hyper-connections at the device's rounding points (layout A, docs/tt/resident-r2-hc.md 4.3) -------------------
+# Per GR (`attn` / `mlp` of a layer, or the final mixer), with chip c owning the hidden columns S_c = [640 c, 640 c + 640) of every branch:
+#  S1  write   R_b[S_c] += a_b * y[S_c]                      (R fp32 on the streamers; y bf16 from the hub)
+#  S2  ss_c,b = sum R_b[S_c]^2 (fp32), sent as bf16 hi / lo at chip-own positions (the hub's sum is then a gather: exact)
+#  S3  DJ units (b, t), t = 0..10: P_c[b, 32 t ..] = in0_b[S_c] . dj[b, S_c, 32 t ..] (in0 = bf16(R) at HiFi2: 7 bits; fp32 DEST),
+#      packed bf16 into the slot; the hub sums the 4 chips in fp32 and packs bf16
+#  H1  round 1;  post-op on every streamer: r_b = rsqrt(ss_b / 2560 + eps), DJ = sum_b r_b P_b (fp32), L = bf16(silu(DJ[:320])),
+#      a = 2 sigmoid(DJ[320:324])
+#  S4  up + gate (hidden tile j of S_c on one streamer): G_b,j = sigmoid(L(7 bits) . up[:, b, j]), u = bf16(R_b r_b g_b),
+#      x_in[j] = bf16(sum_b G_b,j u_b,j);  H2 round 2 (a gather): x_in everywhere;  S5 the block on h = x_in (no rmsnorm)
+# g_b = (1 + w_b) / 4 folds the three /4 of the read (D, the inject logits, the branch mean) into the dj rows and into u.
+import fn_moe  # noqa: E402  (keep_bits, bfp_round; torch only)
+
+CHIPS, SLICE, DJ_COLS = 4, H // 4, 352          # 352 = down 320 | inject 4 | zeros 28: 11 column tiles
+PLE_LAYER, PLE_TAPS, PLE_DIL = 1, 4, 3          # 0-based layer 1 (config.py:202), conv kernel 4, dilation = ngram size 3
+
+
+def bf16(t: torch.Tensor) -> torch.Tensor:
+    return t.float().bfloat16().float()
+
+
+def act7(x: torch.Tensor) -> torch.Tensor:
+    """An activation as the regular matmul at HiFi2 takes it: bf16, cut to 7 significand bits (SrcB's high phase; r3_probe2)."""
+    return fn_moe.keep_bits(bf16(x), fn_moe.LOFI_B)
+
+
+def bfp8_kn(w: torch.Tensor) -> torch.Tensor:
+    """A [K, N] weight on the device's bfloat8_b grid (16 consecutive N share an exponent: fn_moe.cpu_quantize without ttnn)."""
+    w2 = w.float().reshape(-1, w.shape[-1])
+    return fn_moe.bfp_round(w2.T.contiguous(), 7).T.reshape(w.shape).contiguous()
+
+
+def gr_device(w: dict, quant=bfp8_kn) -> dict:
+    """A GR's device weights from its checkpoint-convention tensors (weights()): dj [4, 2560, 352] = g_b[j] (down | inject | 0) on
+    the dj grid (rows (b, j): the K of a unit (b, t)), up [320, 4, 2560] (K = rank, N = (b, j)), gamma g [4, 2560] fp32."""
+    g = ((1.0 + w["norm"].float()) / B).reshape(B, H)
+    dj = torch.zeros(B, H, DJ_COLS)
+    dj[:, :, :RANK] = (w["down"].float().reshape(RANK, B, H) * g[None]).permute(1, 2, 0)
+    if "inject" in w:
+        dj[:, :, RANK:RANK + B] = (w["inject"].float().reshape(B, B, H) * g[None]).permute(1, 2, 0)
+    up = w["up"].float().reshape(B, H, RANK).permute(2, 0, 1).reshape(RANK, B * H)
+    return dict(dj=quant(dj.reshape(B * H, DJ_COLS)).reshape(B, H, DJ_COLS), up=quant(up).reshape(RANK, B, H), gamma=g,
+                inject="inject" in w)
+
+
+def _hilo(v: torch.Tensor) -> torch.Tensor:
+    """An fp32 value through a bf16 slot as hi + lo (two bf16 values, at chip-own positions: the hub's sum passes them unchanged)."""
+    hi = bf16(v)
+    return hi + bf16(v - hi)
+
+
+def chip_sum(f) -> torch.Tensor:
+    """sum over the chips of f(S_c) (fp32 per chip), each chip's partial through the slot as hi / lo."""
+    return sum(_hilo(f(slice(c * SLICE, (c + 1) * SLICE))) for c in range(CHIPS))
+
+
+def hc_read_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
+    """The read of one GR from R [4, 2560] fp32 as layout A computes it: (h [HIDDEN-padded later by the caller: 2560] bf16, a [4] or
+    None, P_sum). fp32_slots: the per-chip partials P unrounded (the fp32-slot fallback)."""
+    in0 = act7(R)
+    P = torch.zeros(B, DJ_COLS)
+    for c in range(CHIPS):
+        S = slice(c * SLICE, (c + 1) * SLICE)
+        Pc = torch.einsum("bj,bjn->bn", in0[:, S].double(), gw["dj"][:, S].double()).float()
+        P = P + (Pc if fp32_slots else bf16(Pc))
+    P = P if fp32_slots else bf16(P)
+    ss = chip_sum(lambda S: R[:, S].double().pow(2).sum(-1).float())
+    r = torch.rsqrt(ss / H + EPS)
+    DJ = (r[:, None] * P).sum(0)
+    L = bf16(F.silu(DJ[:RANK]))
+    a = 2 * torch.sigmoid(DJ[RANK:RANK + B]) if gw["inject"] else None
+    G = torch.sigmoid(torch.einsum("k,kbj->bj", act7(L).double(), gw["up"].double()).float())
+    u = bf16(R * r[:, None] * gw["gamma"])
+    return bf16((G * u).sum(0)), a, P
+
+
+def hc_write_device(R: torch.Tensor, a: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+    """R_b += a_b * y (y as the hub multicasts it: bf16; R fp32)."""
+    return R + a[:, None] * bf16(y[:H])[None]
+
+
+def ple_device(src, quant=bfp8_kn) -> dict:
+    """The PLE's device weights (layer 1): key [2560, 4 x 2560] (K = e, N = (b, j)), value [2560, 2560] on the dj grid, the norms
+    nk / nq / nc [4, 2560] (zero-centred w, fp32) and the conv taps [4 (t-9, t-6, t-3, t), 4, 2560] bf16 (pack F16)."""
+    p = f"{LM}layers.{PLE_LAYER}.ple."
+    key = src.get(p + "key_proj.weight").float()                      # [10240, 2560]
+    value = src.get(p + "value_proj.weight").float()                  # [2560, 2560]
+    conv = src.get(p + "conv1d.weight").float().reshape(B * H, PLE_TAPS)
+    return dict(key=quant(key.T.contiguous()), value=quant(value.T.contiguous()),
+                nk=src.get(p + "norm_key.weight").float().reshape(B, H), nq=src.get(p + "norm_query.weight").float().reshape(B, H),
+                nc=src.get(p + "norm_conv.weight").float().reshape(B, H), taps=bf16(conv.T.reshape(PLE_TAPS, B, H)))
+
+
+def ple_device_step(R: torch.Tensor, e: torch.Tensor, pw: dict, hist: list) -> tuple:
+    """The PLE on the device's decomposition: e [2560] bf16 (the host's lookup), hist the last 9 normalised rows (oldest first, bf16
+    [4, 2560] each). Every streamer of chip c: its column slices of K = bf16(e . key), V = bf16(e . value) (HiFi2); per-chip partials of
+    ||K_b||^2, ||R_b||^2, <K_b (1 + nk_b), R_b (1 + nq_b)>, ||V||^2 through one round (hi / lo); then s_b, sign sqrt, sigmoid, GV, Nc, the
+    dilated conv and R += GV + C. Returns (R, Nc) (Nc: the new conv row)."""
+    e7 = act7(e)
+    K = bf16(e7.double() @ pw["key"].double()).float().reshape(B, H)
+    V = bf16(e7.double() @ pw["value"].double()).float()
+    kk = chip_sum(lambda S: K[:, S].double().pow(2).sum(-1).float())
+    rr = chip_sum(lambda S: R[:, S].double().pow(2).sum(-1).float())
+    kr = chip_sum(lambda S: ((K[:, S] * (1 + pw["nk"][:, S])).double() * (R[:, S] * (1 + pw["nq"][:, S])).double()).sum(-1).float())
+    vv = chip_sum(lambda S: V[S].double().pow(2).sum().float())
+    s = kr * torch.rsqrt(kk / H + EPS) * torch.rsqrt(rr / H + EPS) / math.sqrt(H)
+    s = torch.sign(s) * torch.sqrt(s.abs().clamp_min(1e-6))
+    sg = torch.sigmoid(s)
+    GV = sg[:, None] * V[None]
+    Nc = bf16(GV * torch.rsqrt(sg * sg * vv / H + EPS)[:, None] * (1 + pw["nc"]))
+    t = pw["taps"]
+    C = F.silu(t[0] * hist[-9] + t[1] * hist[-6] + t[2] * hist[-3] + t[3] * Nc)
+    return R + GV + C, Nc
+
+
+class HcRef:
+    """torch_step's hyper-connection state (hc=, R2 C1): R [4, 2560] fp32; read / write per GR (grs[(layer, block)], block "attn" |
+    "mlp"; a layer's copy by the caller) at the device's rounding points; the PLE before layer 1's attention read (ple= its device
+    weights; e: the step's looked-up row, set by the caller); the final mixer (final=). The PLE conv rows persist across steps."""
+
+    def __init__(self, grs: dict, final: dict | None = None, ple: dict | None = None, fp32_slots: bool = False):
+        self.grs, self.final_w, self.ple_w, self.fp32_slots = grs, final, ple, fp32_slots
+        self.R, self.e = None, None
+        self.hist = [torch.zeros(B, H) for _ in range((PLE_TAPS - 1) * PLE_DIL)]
+        self.trace = []                                   # (layer, block, x_in, a) of the last step
+
+    def start(self, x0: torch.Tensor):
+        self.R = x0[:H].float()[None].repeat(B, 1)        # every branch = the token embedding (tt/model.py:333)
+        self.trace = []
+
+    def read(self, l: int, block: str, width: int) -> tuple:
+        if l == PLE_LAYER and block == "attn" and self.ple_w is not None:
+            self.R, nc = ple_device_step(self.R, self.e, self.ple_w, self.hist)
+            self.hist = self.hist[1:] + [nc]
+        x, a, _ = hc_read_device(self.R, self.grs[(l, block)], self.fp32_slots)
+        self.trace.append((l, block, x, a))
+        h = torch.zeros(width)
+        h[:H] = x
+        return h, a
+
+    def write(self, a: torch.Tensor, y: torch.Tensor):
+        self.R = hc_write_device(self.R, a, y)
+
+    def final(self, width: int) -> torch.Tensor:
+        x, _, _ = hc_read_device(self.R, self.final_w, self.fp32_slots)
+        h = torch.zeros(width)
+        h[:H] = x
+        return h
+
+    def residual(self) -> torch.Tensor:
+        return self.R.reshape(-1).clone()
