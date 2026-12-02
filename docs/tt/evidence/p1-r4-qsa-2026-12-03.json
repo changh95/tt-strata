@@ -1126,5 +1126,82 @@
   ],
   "reading": "resident vs demo: K 1.3-1.7%, V 2.0-2.3%, ring 2.0-2.3%, compressed 1.1-1.8%; the demo's own K vs the oracle is 0.29-0.36%, so the gap is the resident's bf8 QSA projection (the demo's is bf16). For prefix reuse (R6 8.8) the demo prefill would read resident rows ~5x further from the oracle than its own. Proposed fix: bf16 for the cache-bound columns only (K, V, raw index key: ~1.6 MB more per layer, ~0.05 ms per token)",
   "raw": "strata-data/probes/p1/r0/qsa-demo-rows-u.pt, r4-demo-rows.{out,json}"
+ },
+ "r43a": {
+  "what": "the selection with sparse histograms (nonzero bins only; the leader merges touched bins); same rounds and list",
+  "correctness": "r43a-qsa12 (P=2100): list equal on all chips, argmax = LoFi 12/12; r43a-ties: equal, 6/6",
+  "timing": {
+   "2K": {
+    "traced_step_ms": 8.064,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 0.84,
+      "scores": 4.27,
+      "selection": 29.61,
+      "partial": 74.08
+     },
+     "chunk_last": {
+      "comp_read": 4.57,
+      "scores": 5.68,
+      "selection": 29.74,
+      "partial": 73.79
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 8.88,
+      "selection": 27.72,
+      "partial": 72.54
+     }
+    }
+   },
+   "131K": {
+    "traced_step_ms": 9.492,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 47.02,
+      "scores": 48.09,
+      "selection": 126.65,
+      "partial": 194.36
+     },
+     "chunk_last": {
+      "comp_read": 47.41,
+      "scores": 48.47,
+      "selection": 126.64,
+      "partial": 194.15
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 8.82,
+      "selection": 113.43,
+      "partial": 192.9
+     }
+    }
+   },
+   "262K": {
+    "traced_step_ms": 10.671,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 85.06,
+      "scores": 86.13,
+      "selection": 224.94,
+      "partial": 292.52
+     },
+     "chunk_last": {
+      "comp_read": 85.81,
+      "scores": 86.87,
+      "selection": 224.91,
+      "partial": 292.27
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 8.82,
+      "selection": 198.53,
+      "partial": 291.03
+     }
+    }
+   }
+  },
+  "reading": "step 10.906 -> 8.064 ms (2K), 12.346 -> 9.492 (131K), 13.553 -> 10.671 (262K); selection itself 25 / 78 / 139 us per layer, still growing with the scores per worker (the participant's pass over its score tiles); scoring 4 / 48 / 86 us; sparse attention after selection ~44-68 us",
+  "raw": "strata-data/probes/p1/r0/r43a-*"
  }
 }
