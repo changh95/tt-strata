@@ -168,10 +168,56 @@ void kernel_main() {
         }
         wb_pending = 0;
     };
+    // R4.1b-2 / R4.2a (kQsa), before the row max: the tail writes back the ring and the compressed tile row its compute updated
+    // (whole, before q — the open block's row is final in DRAM before the next layer of the copy reads it); every core then writes its
+    // block-score tiles to the debug buffer (0: none): tile row j of copy c at page c T + j. Args: a chunk worker tail_args + 0 / 1 =
+    // the debug buffer, T; the tail after the ring, the compressed cache and T: the debug buffer.
+    const uint32_t qsa_ia = tail_args + 4 + 2 * (workers - 1);
+    const uint32_t qsa_r0 = kQsa ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_ntiles))[kQsaRow0Word] : 0;
+    const uint32_t qsa_n = kQsa ? reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_ntiles))[kQsaRowsWord] : 0;
+    auto qsa_head = [&](uint32_t l, uint32_t u) {
+        const uint32_t c = l % copies;
+        uint32_t dbg = 0, T = 0;
+        if (role >= 2) {
+            const InterleavedAddrGen<true> ring_g{.bank_base_address = get_arg_val<uint32_t>(qsa_ia), .page_size = kTile};
+            const InterleavedAddrGen<true> comp_g{.bank_base_address = get_arg_val<uint32_t>(qsa_ia + 1), .page_size = kTile};
+            T = get_arg_val<uint32_t>(qsa_ia + 2);
+            dbg = get_arg_val<uint32_t>(qsa_ia + 3);
+            const uint32_t P = tile_of(u) * 32 + tail_pos[u];
+            const uint32_t trow = c * T + (P / 4) / 32;
+            cb_wait_front(cb_ringout, kIt);
+            cb_wait_front(cb_compout, kIt);
+            for (uint32_t j = 0; j < kIt; j++) {
+                noc_async_write(get_read_ptr(cb_ringout) + j * kTile, ring_g.get_noc_addr(c * kIt + j), kTile);
+                noc_async_write(get_read_ptr(cb_compout) + j * kTile, comp_g.get_noc_addr(trow * kIt + j), kTile);
+            }
+            noc_async_write_barrier();
+            cb_pop_front(cb_ringout, kIt);
+            cb_pop_front(cb_compout, kIt);
+        } else {
+            dbg = get_arg_val<uint32_t>(tail_args);
+            T = get_arg_val<uint32_t>(tail_args + 1);
+        }
+        const InterleavedAddrGen<true> dbg_g{.bank_base_address = dbg, .page_size = kTile};
+        for (uint32_t j = qsa_r0; j < qsa_r0 + qsa_n; j++) {
+            cb_wait_front(cb_scores, 1);
+            if (dbg) {
+                noc_async_write(get_read_ptr(cb_scores), dbg_g.get_noc_addr(c * T + j), kTile);
+                noc_async_write_barrier();
+            }
+            cb_pop_front(cb_scores, 1);
+        }
+        if (ts_addr) {
+            ts[l * kTsW + 5] = *clk;
+        }
+    };
     auto head = [&](uint32_t i) {
         const uint32_t l = i / n_act, u = act.row[i % n_act];
         const bool has_chunk = chunk_of_user[u];
         (void)l;
+        if constexpr (kQsa) {
+            qsa_head(l, u);
+        }
         // (O-2: odd iterations into the leader's second set of m slots, counted by its sem_m1)
         const uint64_t m_dst_i = m_dst + (kAttnPipe ? (i & 1) * workers * kMSlot : 0);
         if constexpr (kKRtn) {
@@ -241,7 +287,7 @@ void kernel_main() {
         noc_semaphore_inc(kAttnPipe && (i & 1) ? part_sem1 : part_sem, 1);
         cb_pop_front(out_cb, kPart);
         if (ts_addr) {
-            ts[l * 4 + 3] = *clk;
+            ts[l * kTsW + 3] = *clk;
         }
         if (packed && role == 2 && u % kPPU == kPPU - 1) {
             // the layer's tail tiles, once all passes have used them: k of each tile, then v (verify rows: the user's,
@@ -336,22 +382,6 @@ void kernel_main() {
                 const InterleavedAddrGen<true> qsa_kv{.bank_base_address = get_arg_val<uint32_t>(tail_args), .page_size = kQsaRow};
                 const uint32_t P = tile_of(u) * 32 + tail_pos[u];
                 noc_async_write(row, qsa_kv.get_noc_addr((l % copies) * copy_stride + P, 0, wb_noc), kQsaRow, wb_noc);
-                // (R4.1b-2: the ring and the compressed tile row the compute updated, written back whole)
-                const uint32_t ia = tail_args + 4 + 2 * (workers - 1), c = l % copies;
-                const InterleavedAddrGen<true> ring_g{.bank_base_address = get_arg_val<uint32_t>(ia), .page_size = kTile};
-                const InterleavedAddrGen<true> comp_g{.bank_base_address = get_arg_val<uint32_t>(ia + 1), .page_size = kTile};
-                const uint32_t trow = c * get_arg_val<uint32_t>(ia + 2) + (P / 4) / 32;
-                cb_wait_front(cb_ringout, kIt);
-                cb_wait_front(cb_compout, kIt);
-                for (uint32_t j = 0; j < kIt; j++) {
-                    noc_async_write(
-                        get_read_ptr(cb_ringout) + j * kTile, ring_g.get_noc_addr(c * kIt + j, 0, wb_noc), kTile, wb_noc);
-                    noc_async_write(
-                        get_read_ptr(cb_compout) + j * kTile, comp_g.get_noc_addr(trow * kIt + j, 0, wb_noc), kTile, wb_noc);
-                }
-                noc_async_write_barrier(wb_noc);
-                cb_pop_front(cb_ringout, kIt);
-                cb_pop_front(cb_compout, kIt);
             } else {
                 write_kv(0);
             }

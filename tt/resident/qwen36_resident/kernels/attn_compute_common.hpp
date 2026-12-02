@@ -22,6 +22,7 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/tilize.h"
+#include "api/compute/eltwise_unary/relu.h"
 #include "attn_common.hpp"
 
 namespace resident_attn {
@@ -499,41 +500,19 @@ FORCE_INLINE void qsa_place(uint32_t src, uint32_t row_cb, uint32_t sel, uint32_
     }
 }
 
-// R4.1b-2 (kQsa): the indexer's upkeep of the layer (attn_common.hpp kIt): the ring row, the compressed key of the open block
-// (0.25 x column sums -> x rsqrt(mean x^2 + eps) (1 + w_ik) -> partial rope at the block start), its row in the compressed tile row;
-// the updated ring and tile row go to the writer. Inputs: cb_ring, cb_comp, cb_ikraw, cb_ikw (kIt each), cb_rope's last 3 pages
-FORCE_INLINE void qsa_index_upkeep() {
-    cb_wait_front(cb_ring, kIt);
-    cb_wait_front(cb_ikraw, kIt);
-    qsa_place(cb_ring, cb_ikraw, kQsaSel, cb_ringout, cb_qx);  // (the ring for the writer, and a copy to pool)
-    cb_pop_front(cb_ring, kIt);
-    cb_pop_front(cb_ikraw, kIt);
-    // pooled = 0.25 x the column sums (row 0; ring rows 4 .. 31 are zero) -> cb_qy
-    cb_wait_front(cb_qx, kIt);
-    cb_reserve_back(cb_qy, kIt);
-    reconfig_data_format(cb_qx, cb_qsc);
-    pack_reconfig_data_format(cb_qy);
-    reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL>(cb_qx, cb_qsc, cb_qy);
-    for (uint32_t i = 0; i < kIt; i++) {
-        tile_regs_acquire();
-        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL>(cb_qx, cb_qsc, i, 0, 0);
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_tile(0, cb_qy);
-        tile_regs_release();
-    }
-    reduce_uninit();
-    cb_push_back(cb_qy, kIt);
-    cb_pop_front(cb_qx, kIt);
-    // 1 / rms of the row: x^2 -> cb_qx, the mean (scaler 1 / 128) + eps, rsqrt -> cb_rs
-    cb_wait_front(cb_qy, kIt);
+// R4.1b-2 / R4.2a (kQsa): kIt tiles of in_cb, every row on its own: x rsqrt(mean_row x^2 + eps) (w rows replicated, kIt tiles of
+// w_cb), then the partial rope with cb_rope pages rope .. rope + 2 (cos, sin, -sin; as rope_stage) into out_cb (kIt tiles; may be
+// in_cb). Pops in_cb and w_cb; cb_qx and cb_rs are its scratch, cb_qsc tile 1 the mean's 1 / 128
+FORCE_INLINE void qsa_norm_rope4(uint32_t in_cb, uint32_t w_cb, uint32_t rope, uint32_t out_cb) {
+    // 1 / rms of each row: x^2 -> cb_qx, the mean (scaler 1 / 128) + eps, rsqrt -> cb_rs
+    cb_wait_front(in_cb, kIt);
     cb_reserve_back(cb_qx, kIt);
-    reconfig_data_format(cb_qy, cb_qy);
+    reconfig_data_format(in_cb, in_cb);
     pack_reconfig_data_format(cb_qx);
-    mul_init(cb_qy, cb_qy, false);
+    mul_init(in_cb, in_cb, false);
     for (uint32_t i = 0; i < kIt; i++) {
         tile_regs_acquire();
-        mul_tiles(cb_qy, cb_qy, i, i, 0);
+        mul_tiles(in_cb, in_cb, i, i, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_qx);
@@ -572,18 +551,18 @@ FORCE_INLINE void qsa_index_upkeep() {
     tile_regs_release();
     cb_pop_front(cb_rs, 1);
     cb_push_back(cb_rs, 1);
-    // x rs (1 + w_ik) -> cb_qx
+    // x rs w -> cb_qx
     cb_wait_front(cb_rs, 1);
-    cb_wait_front(cb_ikw, kIt);
+    cb_wait_front(w_cb, kIt);
     cb_reserve_back(cb_qx, kIt);
-    reconfig_data_format(cb_qy, cb_rs);
+    reconfig_data_format(in_cb, cb_rs);
     pack_reconfig_data_format(cb_qx);
     for (uint32_t i = 0; i < kIt; i++) {
         tile_regs_acquire();
-        mul_bcast_cols_init(cb_qy, cb_rs);
-        mul_tiles_bcast_cols(cb_qy, cb_rs, i, 0, 0);
-        mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_ikw);
-        mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_ikw, i, 0);
+        mul_bcast_cols_init(in_cb, cb_rs);
+        mul_tiles_bcast_cols(in_cb, cb_rs, i, 0, 0);
+        mul_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(w_cb);
+        mul_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(w_cb, i, 0);
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_qx);
@@ -591,14 +570,13 @@ FORCE_INLINE void qsa_index_upkeep() {
     }
     cb_push_back(cb_qx, kIt);
     cb_pop_front(cb_rs, 1);
-    cb_pop_front(cb_ikw, kIt);
-    cb_pop_front(cb_qy, kIt);
-    // partial rope at the block start (cb_rope's last 3 pages: cos, sin, -sin) -> cb_qy, as rope_stage
-    constexpr uint32_t rope = kRopeTail - 3;
+    cb_pop_front(w_cb, kIt);
+    cb_pop_front(in_cb, kIt);
+    // the partial rope -> out_cb
     cb_wait_front(cb_qx, kIt);
-    cb_reserve_back(cb_qy, kIt);
+    cb_reserve_back(out_cb, kIt);
     reconfig_data_format(cb_qx, cb_qx);
-    pack_reconfig_data_format(cb_qy);
+    pack_reconfig_data_format(out_cb);
     tile_regs_acquire();
     copy_init(cb_qx);
     copy_tile(cb_qx, 0, 0);
@@ -618,8 +596,8 @@ FORCE_INLINE void qsa_index_upkeep() {
     add_binary_tile(6, 7, 6);
     tile_regs_commit();
     tile_regs_wait();
-    pack_tile(5, cb_qy);
-    pack_tile(6, cb_qy);
+    pack_tile(5, out_cb);
+    pack_tile(6, out_cb);
     tile_regs_release();
     copy_init(cb_qx);
     for (uint32_t i = rot_tiles; i < kIt; i++) {
@@ -627,17 +605,83 @@ FORCE_INLINE void qsa_index_upkeep() {
         copy_tile(cb_qx, i, 0);
         tile_regs_commit();
         tile_regs_wait();
+        pack_tile(0, out_cb);
+        tile_regs_release();
+    }
+    cb_push_back(out_cb, kIt);
+    cb_pop_front(cb_qx, kIt);
+}
+
+// R4.1b-2 (kQsa): the indexer's upkeep of the layer (attn_common.hpp kIt): the ring row, the compressed key of the open block
+// (0.25 x column sums -> x rsqrt(mean x^2 + eps) (1 + w_ik) -> partial rope at the block start), its row in the compressed tile row;
+// the updated ring and tile row go to the writer, the tile row also into cb_qx (R4.2a: the tail scores it, then pops it). Inputs: cb_ring,
+// cb_comp, cb_ikraw, cb_ikw (kIt each), cb_rope's last 3 pages
+FORCE_INLINE void qsa_index_upkeep() {
+    cb_wait_front(cb_ring, kIt);
+    cb_wait_front(cb_ikraw, kIt);
+    qsa_place(cb_ring, cb_ikraw, kQsaSel, cb_ringout, cb_qx);  // (the ring for the writer, and a copy to pool)
+    cb_pop_front(cb_ring, kIt);
+    cb_pop_front(cb_ikraw, kIt);
+    // pooled = 0.25 x the column sums (row 0; ring rows 4 .. 31 are zero) -> cb_qy
+    cb_wait_front(cb_qx, kIt);
+    cb_reserve_back(cb_qy, kIt);
+    reconfig_data_format(cb_qx, cb_qsc);
+    pack_reconfig_data_format(cb_qy);
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL>(cb_qx, cb_qsc, cb_qy);
+    for (uint32_t i = 0; i < kIt; i++) {
+        tile_regs_acquire();
+        reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL>(cb_qx, cb_qsc, i, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
         pack_tile(0, cb_qy);
         tile_regs_release();
     }
+    reduce_uninit();
     cb_push_back(cb_qy, kIt);
     cb_pop_front(cb_qx, kIt);
-    // the compressed row into the tile row (row (P / 4) % 32) for the writer
+    // norm with (1 + w_ik), rope at the block start (cb_rope's last 3 pages) -> cb_qy
+    qsa_norm_rope4(cb_qy, cb_ikw, kRopeTail - 3, cb_qy);
+    // the compressed row into the tile row (row (P / 4) % 32): for the writer, and a copy in cb_qx for the tail's scores
     cb_wait_front(cb_qy, kIt);
     cb_wait_front(cb_comp, kIt);
-    qsa_place(cb_comp, cb_qy, kQsaSel + 2, cb_compout, cb_compout);
+    qsa_place(cb_comp, cb_qy, kQsaSel + 2, cb_compout, cb_qx);
     cb_pop_front(cb_comp, kIt);
     cb_pop_front(cb_qy, kIt);
+}
+
+// R4.2a (kQsa): one tile row's block scores (32 blocks: the kIt tiles of comp_cb at its front) into cb_scores, row 0, bf16:
+// ReLU(q' comp^T) per index head (q' = cb_q tiles Dt .., rows 0 .. 3; bf16 as the demo's per-chip scores), the head sum x the
+// scale (cb_qsc tile 2)
+FORCE_INLINE void qsa_score_row(uint32_t comp_cb) {
+    cb_reserve_back(cb_sraw, 1);
+    reconfig_data_format(comp_cb, cb_q);
+    pack_reconfig_data_format(cb_sraw);
+    matmul_init(cb_q, comp_cb, 1 /* transpose */);
+    tile_regs_acquire();
+    for (uint32_t d = 0; d < kIt; d++) {
+        matmul_tiles(cb_q, comp_cb, Dt + d, d, 0);
+    }
+    relu_tile_init();
+    relu_tile(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_sraw);
+    tile_regs_release();
+    cb_push_back(cb_sraw, 1);
+    cb_wait_front(cb_sraw, 1);
+    cb_reserve_back(cb_scores, 1);
+    reconfig_data_format(cb_sraw, cb_qsc);
+    pack_reconfig_data_format(cb_scores);
+    reduce_init<PoolType::SUM, ReduceDim::REDUCE_COL>(cb_sraw, cb_qsc, cb_scores);
+    tile_regs_acquire();
+    reduce_tile<PoolType::SUM, ReduceDim::REDUCE_COL>(cb_sraw, cb_qsc, 0, 2, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_scores);
+    tile_regs_release();
+    reduce_uninit();
+    cb_push_back(cb_scores, 1);
+    cb_pop_front(cb_sraw, 1);
 }
 
 // packed: the n_tail tail tiles (cb_tail8: k of each tile, then v of each) with every row's new k / v row (rows

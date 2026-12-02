@@ -11,6 +11,8 @@
 // timeline buffer (0 = off; per layer 8 wall-clock words: [1] rows arrived, [2] rows placed,
 // [3] partials arrived), 3 token state address, 4 rope offset in it, 5 q norm weight address (DRAM,
 // [copies][Dt] bf16 tiles).
+// R4.2a (kQsa): 6 the (1 + w_iq) tiles ([copies * kIt], rows replicated); per layer the 4 index query heads' rows of the projection
+// row (tiles 2 heads Dt + 2 Dt ..: after q, gates, k, v) into rows 0 .. 3 of cb_iqraw, and the weight into cb_iqw.
 // Rows mode (active_rows.hpp): only the active users run; the active mask goes to compute in cb_lead_active.
 
 #include "api/dataflow/dataflow_api.h"
@@ -88,6 +90,20 @@ void kernel_main() {
 
     zero_tiles(cb_qraw, 2 * Dt);
     zero_tiles(cb_gate, 2 * Dt);
+    if constexpr (kQsa) {
+        // (R4.2a: rows 4 .. 31 of the index query tiles stay zero; the scalers as the workers' — tile 1, 1 / 128, for the norm)
+        zero_tiles(cb_iqraw, kIt);
+        cb_reserve_back(cb_qsc, 3);
+        volatile tt_l1_ptr uint16_t* sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_qsc));
+        for (uint32_t i = 0; i < 1024; i++) {
+            sc[i] = 0x3e80;
+            sc[1024 + i] = 0x3c00;
+            sc[2048 + i] = 0x3db5;
+        }
+        cb_push_back(cb_qsc, 3);
+    }
+    const InterleavedAddrGenFast<true> iqw_dram{
+        .bank_base_address = kQsa ? get_arg_val<uint32_t>(6) : 0, .page_size = kTile, .data_format = DataFormat::Float16_b};
     push_resident(cb_mean, 1);
     if constexpr (kKRot) {
         push_resident(cb_had, 1);  // (S0-8: HAD's tiles, resident)
@@ -272,11 +288,32 @@ void kernel_main() {
             for (uint32_t d = 0; d < Dt; d++) {
                 noc_async_read_page((l % copies) * Dt + d, qw_dram, get_write_ptr(cb_qw) + d * kTile);
             }
+            if constexpr (kQsa) {
+                cb_reserve_back(cb_iqw, kIt);
+                for (uint32_t d = 0; d < kIt; d++) {
+                    noc_async_read_page((l % copies) * kIt + d, iqw_dram, get_write_ptr(cb_iqw) + d * kTile);
+                }
+            }
             noc_async_read_barrier();
             cb_push_back(cb_qw, Dt);
+            if constexpr (kQsa) {
+                cb_push_back(cb_iqw, kIt);
+            }
             noc_semaphore_wait_min(rows_sem, num_streamers * (l + 1));
             mark(l, 1);
             place_user(0);
+            if constexpr (kQsa) {
+                // (R4.2a: index head h's row -> row h of the kIt tiles; batch 1)
+                cb_reserve_back(cb_iqraw, kIt);
+                const uint32_t iq = get_write_ptr(cb_iqraw);
+                for (uint32_t h = 0; h < 4; h++) {
+                    for (uint32_t d = 0; d < kIt; d++) {
+                        place_row(rows_base + (2 * gate0 + 2 * Dt + h * kIt + d) * kRowTile, 0, iq + d * kTile, h);
+                    }
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_iqraw, kIt);
+            }
             if (kLeadStaged && kQPerPass < n_act) {
                 place_user(kQPerPass);  // (O-2b: pass 1 too — compute stages it during pass 0)
             }

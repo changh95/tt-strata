@@ -170,6 +170,9 @@ void kernel_main() {
         cb_wait_front(cb_had, 1);
     }
     cb_wait_front(cb_rope, kRopeLead);
+    if constexpr (kQsa) {
+        cb_wait_front(cb_qsc, 3);
+    }
     uint32_t mask = ~0u;
     if constexpr (rows_mode) {
         constexpr uint32_t cb_lead_active = 7;
@@ -192,6 +195,10 @@ void kernel_main() {
                 }
             } else {
                 norm_rope(cb_qraw, cb_qw, 0, cb_q_mc, cb_q_mc, packed ? kRopeQ + 3 * u : 3 * u);
+                if constexpr (kQsa) {
+                    // (R4.2a: q' of the 4 index heads after q in cb_q_mc, multicast with it)
+                    qsa_norm_rope4(cb_iqraw, cb_iqw, 3 * u, cb_q_mc);
+                }
             }
             if constexpr (kGatePass) {
                 if (k % kQPerPass == 0) {

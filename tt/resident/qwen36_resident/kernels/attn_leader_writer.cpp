@@ -184,7 +184,7 @@ void kernel_main() {
         }
     }
     auto send_q = [&](uint32_t i) __attribute__((noinline)) {
-        cb_wait_front(cb_q_mc, Dt);
+        cb_wait_front(cb_q_mc, kQT);  // (R4.2a kQsa: q, then q')
         uint32_t src = get_read_ptr(cb_q_mc);
         const uint32_t ka = i % n_act;
         if constexpr (kLeadBatched) {
@@ -202,12 +202,12 @@ void kernel_main() {
         }
         // (O-2: user i's q into the workers' slot i & 1)
         const uint64_t q_dst = kAttnPipe ? get_noc_multicast_addr(x0, y0, x1, y1, q_addr + (i & 1) * Dt * kTile) : mc_q;
-        noc_async_write_multicast(src, q_dst, Dt * kTile, mc_dests);
+        noc_async_write_multicast(src, q_dst, kQT * kTile, mc_dests);
         noc_async_write_barrier();
         *q_sem = i + 1;
         noc_semaphore_set_multicast(get_semaphore(sem_q), mc_q_sem, mc_dests);
         if (!kLeadBatched || ka % kQPerPass == kQPerPass - 1 || ka + 1 == n_act) {
-            cb_pop_front(cb_q_mc, Dt);
+            cb_pop_front(cb_q_mc, kQT);
         }
     };
     // (S0-9 2d: pending passes in cb_out — first users, oldest first — and the next user of the oldest to stage)

@@ -382,6 +382,21 @@ constexpr uint32_t cb_qsc = 61;               // scalers: 0.25 (the pooling), 1 
 constexpr uint32_t cb_qx = 62, cb_qy = 63;    // kIt-tile scratch
 // cb_rowsel pages past the user's two: the ring row's R, 1 - R (row P % 4), the compressed row's (row (P / 4) % 32)
 constexpr uint32_t kQsaSel = 2 * batch;
+// R4.2a (kQsa): the index query q' = rope(rms(iq) (1 + w_iq)) of the 4 index heads (rows 0 .. 3, kIt tiles), made by the leader next
+// to q and multicast after it (the workers' cb_q holds kQT tiles: q's Dt, then q''s kIt); the block scores
+// s_b = sum_h ReLU(q'_h . comp_b) x kScoreScale, a tile row of the compressed cache (32 blocks) at a time: the chunk workers take
+// the tile rows 0 .. (P / 4) / 32 - 1 (complete in DRAM), the tail core the tile row of block P / 4 (its updated copy in L1, blocks
+// >= complete excluded by the selection). cb_qsc tile 2: the score scale; scores are bf16, row 0 of a tile per tile row.
+constexpr uint32_t kQT = Dt + (kQsa ? kIt : 0);
+constexpr uint32_t cb_iqraw = 34;   // leader: the 4 index heads' rows (rows 0 .. 3, kIt tiles; the rest zero)
+constexpr uint32_t cb_iqw = 35;     // leader: the layer's (1 + w_iq), kIt tiles, rows replicated
+constexpr uint32_t cb_scores = 36;  // workers: a tile row's scores (row 0), for the writer
+constexpr uint32_t cb_sraw = 37;    // workers: ReLU(q' comp^T) of a tile row (rows 0 .. 3), before the head sum
+// R4.2a: the attention cores' per-layer timeline words (reader arg 6 / the writer's; kQsa: 8 a layer — [0] KV read, [1] q,
+// [2] M, [3] partial sent, [4] compressed rows read, [5] scores written; R4.2b / c: [6] the block list, [7] sparse rows read)
+constexpr uint32_t kTsW = kQsa ? 8 : 4;
+// R4.2a: in the cb_ntiles page (batch 1, words 2 .. 15 free): the first compressed tile row this core scores, and how many
+constexpr uint32_t kQsaRow0Word = 8, kQsaRowsWord = 9;
 static_assert(
     !kQsa || (batch == 1 && !verify && groups == 1 && !packed && !kAttnPipe && !kKRot && !kKRtn && !kVBfp2 &&
               kTails == 1 && kKvTile == 2048 && kVTile == 2048),

@@ -163,6 +163,7 @@ QSA_INPLACE = MODEL == "flashnext" and os.environ.get("RESIDENT_QSA_INPLACE", "0
 # (every chip all 4 heads: R4.2 scores the blocks locally, no cross-chip sum), the raw-key ring and the compressed index cache per layer
 # copy, kernels/attn_common.hpp kIt / kIqT)
 QID, QRATIO, QIH = 128, 4, 4
+QSCALE = float(torch.tensor(QID**-0.5).bfloat16())  # (R4.2a: the block scores' scale as the kernels hold it, bf16)
 K_DT = ttnn.bfloat16 if QSA_INPLACE else (ttnn.bfloat4_b if K_BFP4 else ttnn.bfloat8_b)
 # (S0-8 A/B: 0 = the decode-written K rows truncated by the packer, no writer hop — a timing probe, not for serving)
 K_RTN = os.environ.get("RESIDENT_KV_K_RTN", "1") == "1"
@@ -518,6 +519,15 @@ def qsa_comp_row(ring, wik, start):
     return bf16(rope(normed, cos, sin))
 
 
+def qsa_block_scores(iq, wiq, comp, pos):
+    """R4.2a: (q' [4, 128], the block scores [len(comp)]) as the kernels compute them: q' = rope at pos of rms(iq) (1 + w_iq) per index
+    head (bf16), per head ReLU(q' . comp_b) (bf16, as the demo's per-chip scores), the head sum x the bf16 scale QSCALE (bf16)"""
+    cos, sin = rope_tables(pos)
+    qi = bf16(rope(bf16(rmsnorm(iq.float(), wiq)), cos, sin))
+    s_h = bf16(torch.relu(qi @ comp.float().T))
+    return qi, bf16(s_h.sum(0) * QSCALE)
+
+
 def quantize_rows(t, dtype=ttnn.bfloat8_b):
     """bf8 of each row on its own (bf8 shares exponents within 16 elements of a row); BFP2: the Bfp2_b grid"""
     if dtype == BFP2:
@@ -562,6 +572,7 @@ class State:
         self.comp = (
             [[torch.zeros(max_pos // QRATIO + TILE, QID) for _ in range(d.n)] for _ in range(attn_copies)] if QSA_INPLACE else None
         )
+        self.qsa_last = {}  # (R4.2a: torch_step's q' and block scores per (copy, chip) of the last step)
 
 
 def _real(t, rows=None, cols=None):
@@ -666,6 +677,11 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
                 if QSA_INPLACE:  # (R4.1b-2: the indexer's ring row and the open block's compressed row, as the demo writes them)
                     st.ring[c][chip][pos % QRATIO] = y[d.ik0 : d.ik0 + QID]
                     st.comp[c][chip][pos // QRATIO] = qsa_comp_row(st.ring[c][chip], wa.get("wik", torch.ones(QID)), pos - pos % QRATIO)
+                    # (R4.2a: q' of the 4 index heads and the complete blocks' scores, as the kernels compute them — per head bf16,
+                    # the head sum x the bf16 scale; the same on every chip)
+                    complete = (pos + 1) // QRATIO
+                    qi, sc = qsa_block_scores(y[d.iq0 : d.ik0].view(QIH, QID), wa.get("wiq", torch.ones(QID)), st.comp[c][chip][:complete], pos)
+                    st.qsa_last[(c, chip)] = dict(q_idx=qi, scores=sc, complete=complete)
                 parts.append(mm(o, w["out"][l % len(w["out"])][chip]) + (x if chip == 0 and fold else 0))
             a_i += 1
         else:
@@ -1566,17 +1582,19 @@ class ResidentModel:
         # too — the CBs over them, T(0) / T(3), take this build's own slots)
         nq = 2 if self.attn_pipe else 1
         nq_alloc = max(nq, int(self._l1_union.get("attn_q_slots", 1)))
+        # (R4.2a, QSA in place: q, then q' of the 4 index heads — QID / TILE tiles more, kernels/attn_common.hpp kQT)
+        qT = Dt + (QID // TILE if QSA_INPLACE else 0)
         q_t = l1(
-            torch.zeros(WORKERS * TILE * nq_alloc, Dt * TILE),
+            torch.zeros(WORKERS * TILE * nq_alloc, qT * TILE),
             work_grid,
-            [TILE * nq_alloc, Dt * TILE],
+            [TILE * nq_alloc, qT * TILE],
             tile=full,
             key="q",
         )
         M_t = l1(
             torch.zeros((WORKERS + 1) * TILE * nq_alloc, TILE), attn_grid, [TILE * nq_alloc, TILE], tile=full, key="M"
         )
-        self._attn_q_cb = (nq * Dt * TILE * TILE * 2, nq * TILE * TILE * 2)  # (bytes: the q / M CBs over q_t / M_t)
+        self._attn_q_cb = (nq * qT * TILE * TILE * 2, nq * TILE * TILE * 2)  # (bytes: the q / M CBs over q_t / M_t)
         # attention of a verify of R > 2 rows: passes of P rows (P * heads <= 32, P dividing R; attn_common.hpp)
         self.attn_group = (
             max(p for p in range(1, R + 1) if R % p == 0 and p * d.h <= TILE) if R > 2 and ATTN_PACKED else 1
@@ -1616,6 +1634,13 @@ class ResidentModel:
         # (R4.1b-2: the (1 + w_ik) tiles per copy, rows replicated — as kw)
         ikw_t = (
             dram_t(torch.cat([rows32(wa.get("wik", torch.ones(QID))) for wa in w["attn"]] or [torch.ones(TILE, QID)], dim=1),
+                   ttnn.bfloat16, mapper=rep)
+            if QSA_INPLACE
+            else None
+        )
+        # (R4.2a: the (1 + w_iq) tiles per copy for the leader's q')
+        iqw_t = (
+            dram_t(torch.cat([rows32(wa.get("wiq", torch.ones(QID))) for wa in w["attn"]] or [torch.ones(TILE, QID)], dim=1),
                    ttnn.bfloat16, mapper=rep)
             if QSA_INPLACE
             else None
@@ -1680,6 +1705,17 @@ class ResidentModel:
             # compressed cache's tile rows per copy: max_pos / 4 + 32 rows, the demo's)
             self.qsa_T = (self.qsa_rows // QRATIO + TILE) // TILE
             self.ring_t, self.comp_t = (settled(t) for t in self._qsa_index_tensors(sts[0], device=mesh, memory_config=dram))
+            # (R4.2a: the block scores' debug buffer, one bf16 tile per compressed tile row of each copy, row 0 the scores)
+            self.qsa_scores_t = settled(
+                ttnn.from_torch(
+                    torch.zeros(d.n * attn_copies * self.qsa_T * TILE, TILE),
+                    dtype=ttnn.bfloat16,
+                    layout=ttnn.TILE_LAYOUT,
+                    device=mesh,
+                    memory_config=dram,
+                    mesh_mapper=per_chip,
+                )
+            )
         else:
             self.K_t, self.V_t = settled(cache("K")), settled(cache("V"))
         # a chunk worker streams its KV tiles in blocks of kv_block (L1 independent of the context length)
@@ -1812,6 +1848,10 @@ class ResidentModel:
         self.l1_addrs += [ts_addr, self.hub_ts_t.buffer_address()] if timeline else []
         # (debug: the attention leader's timeline per (layer, user) iteration, row groups)
         self.attn_ts_t = ts_buf(lead_grid, 1, max(1, self.n_attn) * LR * 8) if ATTN_TS and groups > 1 else None
+        # (R4.2a, QSA in place: the attention workers' per-layer words, kernels/attn_common.hpp kTsW)
+        self.qsa_ts_t = ts_buf(work_grid, WORKERS, max(1, self.n_attn) * 8) if timeline and QSA_INPLACE else None
+        if self.qsa_ts_t is not None:
+            self.l1_addrs.append(self.qsa_ts_t.buffer_address())
         self.gdn_ts_t = ts_buf(head_grid, len(heads), 64 * 16) if GDN_TS and not self.gdn_chunk else None
         # (and the head readers' / writers' per-layer words: [0] rows in, [1] inputs pushed, [2] first o, [3] output out)
         self.gdn_io_ts_t = ts_buf(head_grid, len(heads), max(1, self.n_gdn) * 4) if self.gdn_ts_t is not None else None
@@ -2187,7 +2227,14 @@ class ResidentModel:
                     [cb(52, work_grid, 2 * Dt), cb(53, work_grid, 2 * Dt), cb(54, tail_grid, 1, page=4 * HD)]
                     # (R4.1b-2, attn_common.hpp kIt: the raw key, ring, compressed tile row, (1 + w_ik), their updates, the
                     # scalers, scratch)
-                    + [cb(i, tail_grid, 2 if i == 61 else QID // TILE) for i in range(55, 64)]
+                    + [cb(i, tail_grid, QID // TILE) for i in (55, 56, 58, 59, 60)]
+                    # (R4.2a: the compressed tile rows on every worker, two in flight; the scalers on the workers and the
+                    # leader; the 4-tile scratch on the leader and the tail; the leader's index query rows and weight; the
+                    # workers' score tiles)
+                    + [cb(57, work_grid, 2 * QID // TILE), cb(61, attn_grid, 3)]
+                    + [cb(62, prep_grid, QID // TILE), cb(63, prep_grid, QID // TILE)]
+                    + [cb(34, lead_grid, QID // TILE), cb(35, lead_grid, QID // TILE)]
+                    + [cb(36, work_grid, 2), cb(37, work_grid, 1)]
                     if QSA_INPLACE
                     else []
                 ),
@@ -2239,7 +2286,7 @@ class ResidentModel:
                 T(29, mean_t),
                 # leader
                 cb(2, lead_grid, 1, page=groups * heads_a * Dt * 64 * B),
-                cb(9, lead_grid, Dt if groups == 1 else 2 * Dt),  # (row groups: q passes, attn_common.hpp)
+                cb(9, lead_grid, (Dt if groups == 1 else 2 * Dt) + (QID // TILE if QSA_INPLACE else 0)),  # (row groups: q passes; R4.2a q')
                 cb(10, lead_grid, 2 * Dt),
                 cb(15, lead_grid, Dt),
                 cb(24, lead_grid, 2 * Dt),
@@ -2749,6 +2796,8 @@ class ResidentModel:
                         parent[w_i] = (wphys[grp[0]], k)
                 kids = {grp[0]: grp[1:] for grp in groups_}
                 ar, aw, ac = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+                # (R4.2a: the attention workers' per-layer timeline, kernels/attn_common.hpp kTsW; 0 = off)
+                qsa_ts = self.qsa_ts_t.buffer_address() if self.qsa_ts_t is not None else 0
                 for w_i, c in enumerate(workers):
                     is_tail = w_i >= WORKERS - self.attn_tails
                     role = 2 + (WORKERS - 1 - w_i) if is_tail else 1  # (kTails: 2 the last worker, 3 the one before)
@@ -2757,7 +2806,7 @@ class ResidentModel:
                     ar[c.x][c.y] = (
                         [role, w_i]
                         + kv_addrs
-                        + [kv_stride, len(ch), 0, tok_addr, self.rope_off]
+                        + [kv_stride, len(ch), qsa_ts, tok_addr, self.rope_off]
                         + ([rows_addr, kw_t.buffer_address()] if is_tail else [])
                         + ([sub["pt"].buffer_address()] if self.kv_paged else [])
                         + (  # (R4.1b-2: args 11 ..)
@@ -2765,22 +2814,29 @@ class ResidentModel:
                             if is_tail and QSA_INPLACE
                             else []
                         )
+                        # (R4.2a: a chunk worker's compressed cache, T at args 9, 10)
+                        + ([self.comp_t.buffer_address(), self.qsa_T] if not is_tail and QSA_INPLACE else [])
                         + ([lead_p.x, lead_p.y] if is_tail and groups > 1 else [])  # (the leader's row buffer)
                     )
                     aw[c.x][c.y] = (
                         [role, w_i, lead_p.x, lead_p.y, m_slots_t.buffer_address(), pp.x, pp.y, slot, len(ch)]
                         + [v for k in ch for v in (wphys[k].x, wphys[k].y)]
-                        + [0]
+                        + [qsa_ts]
                         + (kv_addrs + [kv_stride, tok_addr] if is_tail else [])
                         + ([v for k in range(WORKERS - 1) for v in (wphys[k].x, wphys[k].y)] if is_tail else [])
                         + (  # (R4.1b-2)
                             [self.ring_t.buffer_address(), self.comp_t.buffer_address(), self.qsa_T] if is_tail and QSA_INPLACE else []
                         )
+                        # (R4.2a: the block scores' debug buffer; a chunk worker's with T)
+                        + ([self.qsa_scores_t.buffer_address()] if QSA_INPLACE else [])
+                        + ([self.qsa_T] if QSA_INPLACE and not is_tail else [])
                     )
                     ac[c.x][c.y] = [role, len(ch)]
                 lr, lw, lc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
                 lr[leader.x][leader.y] = [rows_addr, len(groups_), 0, tok_addr, self.rope_off]
                 lr[leader.x][leader.y].append(qw_t.buffer_address())
+                if QSA_INPLACE:  # (R4.2a: the leader's (1 + w_iq), arg 6)
+                    lr[leader.x][leader.y].append(iqw_t.buffer_address())
                 w0p, w1p = wphys[0], wphys[-1]
                 lw[leader.x][leader.y] = (
                     [q_t.buffer_address(), M_t.buffer_address(), m_slots_t.buffer_address(), WORKERS]
@@ -2884,7 +2940,7 @@ class ResidentModel:
             )
             io += [taps_t, sub["hist"], sub["state"], norm_t, qw_t, kw_t, sub["K"]]
             io += ([] if sub["V"] is sub["K"] else [sub["V"]]) + [sub["tok"]]  # (R4.1b: one [V | K] tensor)
-            io += [self.ring_t, self.comp_t, ikw_t] if QSA_INPLACE else []  # (R4.1b-2)
+            io += [self.ring_t, self.comp_t, ikw_t, iqw_t, self.qsa_scores_t] if QSA_INPLACE else []  # (R4.1b-2, R4.2a)
             io += self._keep
             if lm_head:
                 io += [sub["logits"]] + ([sub["argmax"]] if sub["argmax"] is not None else [])
@@ -3734,6 +3790,21 @@ class ResidentModel:
         ring = ttnn.to_torch(self.ring_t, mesh_composer=cat).float().reshape(self.d.n, self._attn_copies, TILE, QID)
         comp = ttnn.to_torch(self.comp_t, mesh_composer=cat).float().reshape(self.d.n, self._attn_copies, -1, QID)
         return ring, comp
+
+    def qsa_scores(self):
+        """R4.2a: the block scores the device wrote to its debug buffer, [n, copies, T * 32] (row 0 of each tile; only the tile rows
+        that were scored are meaningful, blocks < complete)"""
+        assert QSA_INPLACE
+        cat = ttnn.ConcatMeshToTensor(self.mesh, dim=0)
+        t = ttnn.to_torch(self.qsa_scores_t, mesh_composer=cat).float().reshape(self.d.n, self._attn_copies, self.qsa_T, TILE, TILE)
+        return t[:, :, :, 0, :].reshape(self.d.n, self._attn_copies, -1)
+
+    def qsa_timeline(self):
+        """R4.2a: the attention workers' per-layer words [n, WORKERS, n_attn, 8] (kernels/attn_common.hpp kTsW), or None"""
+        if self.qsa_ts_t is None:
+            return None
+        t = ttnn.to_torch(self.qsa_ts_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
+        return t.reshape(self.d.n, WORKERS, -1, 8)
 
     def qsa_kv_rows(self):
         """R4.1b: the device's [V | K] rows, [n, copies, C, 2 HD] (bf16 as float)"""

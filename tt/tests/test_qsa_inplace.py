@@ -119,3 +119,23 @@ def test_the_reference_compressed_row_is_the_mirrors_once_the_block_is_complete(
         want = Q.compressed_key(raw4, w, 4 * b).float()
         rel = float((got - want).norm() / want.norm())
         assert rel < 1e-2, (b, rel)
+
+
+def test_the_reference_block_scores_are_the_mirrors():
+    """model.qsa_block_scores (the kernels' order: bf16 per-head ReLU scores, their sum x the bf16 scale) against fn_qsa.step's indexer
+    (q' = rope(zc_rms(iq, w)), sum_h ReLU(q' . comp_b) / sqrt(128)): close values, and nearly the same top-512 of 2,000 blocks"""
+    M = _model()
+    import fn_qsa as Q
+    g = torch.Generator().manual_seed(4)
+    iq = torch.randn(Q.IH, Q.ID, generator=g).bfloat16()
+    w = (0.1 * torch.randn(Q.ID, generator=g)).bfloat16()
+    comp = torch.randn(2000, Q.ID, generator=g).bfloat16()
+    P = 8003
+    _, got = M.qsa_block_scores(iq.float(), (1.0 + w.float()).bfloat16().float(), comp.float(), P)
+    cos, sin = Q.rope_rows([P])
+    qi = Q.partial_rope(Q.zc_rms(iq, w), cos[0], sin[0])
+    want = torch.relu(qi.float() @ comp.float().T).sum(0) / Q.ID ** 0.5
+    rel = float((got.float() - want).norm() / want.norm())
+    assert rel < 1e-2, rel
+    overlap = len(set(got.float().topk(512).indices.tolist()) & set(want.topk(512).indices.tolist())) / 512
+    assert overlap > 0.95, overlap

@@ -476,7 +476,7 @@ def d1_model(mesh, ns, inp: SimpleNamespace):
     w["mlp"] = []
     if V:
         w["head"] = head_weights(inp.src, d, V)
-    st = State(d, len(inp.gdn_layers), 1, 0, 256, zero=True)
+    st = State(d, len(inp.gdn_layers), 1, 0, getattr(ns, "max_pos", 256), zero=True)
     P0 = getattr(ns, "start_pos", 0)
     if P0:  # (R4.1b: from position P0, the KV rows below it random — per KV head, a chip pair's alike — the GDN / conv state zero)
         import qwen36_resident.model as model_mod
@@ -488,6 +488,13 @@ def d1_model(mesh, ns, inp: SimpleNamespace):
                 k, v = kv[chip * model_mod.NKV // d.n]
                 st.K[c][chip][:P0] = model_mod.quantize_rows(k, model_mod.K_DT)
                 st.V[c][chip][:P0] = model_mod.quantize_rows(v, model_mod.V_DT)
+        if model_mod.QSA_INPLACE:  # (R4.2a: the complete blocks' compressed keys and the open block's raw keys, random, every chip alike)
+            comp = model_mod.bf16(torch.randn(P0 // 4, model_mod.QID, generator=g))
+            ring = model_mod.bf16(torch.randn(4, model_mod.QID, generator=g))
+            for c in range(len(st.comp)):
+                for chip in range(d.n):
+                    st.comp[c][chip][:P0 // 4] = comp
+                    st.ring[c][chip][:P0 % 4] = ring[:P0 % 4]
     st0 = copy.deepcopy(st)
     moe = shared_moe_inputs(mesh, inp.lays, inp.routes, ns.E)
     ple = inp.pd is not None
@@ -603,6 +610,20 @@ def device(ns) -> dict:
                 row["qsa_ring_rows_4_on_max"] = float(ring[:, QRATIO:].abs().max())
                 row["qsa_comp_past_max"] = float(comp[:, b + 1:].abs().max())
                 row["qsa_index_chips_equal"] = bool((ring == ring[:1]).all() and (comp == comp[:1]).all())
+                # (R4.2a: the complete blocks' scores against the references' (q' and scores per chip; the same on every chip); the
+                # top-512 sets' overlap once more than 512 blocks are complete)
+                sc = model.qsa_scores()[:, 0]
+                nb = refs["exact"].qsa_last[(0, 0)]["complete"]
+                row["qsa_scores_complete"] = nb
+                row["qsa_scores_chips_equal"] = bool((sc[:, :nb] == sc[:1, :nb]).all())
+                for k in ("exact", "lofi", "lofi_tf32"):
+                    want = torch.stack([refs[k].qsa_last[(0, c)]["scores"] for c in range(d.n)]).float()
+                    got = sc[:, :nb]
+                    r = dict(rel=_rel(got, want), max_abs=float((got - want).abs().max()) if nb else 0.0)
+                    if nb > 512:
+                        top = lambda t: set(t.topk(512).indices.tolist())  # noqa: E731
+                        r["top512_overlap"] = len(top(got[0]) & top(want[0])) / 512
+                    row[f"qsa_scores_vs_{k}"] = r
             if V:  # (D2: the final mixer + LM head; logits per chip in vocab order, the argmax)
                 lg = model.logits().reshape(d.n, -1)[:, : d.vocab_chip].reshape(-1)
                 for k in ("exact", "lofi"):
@@ -730,9 +751,30 @@ def timing(ns) -> dict:
         if ns.timeline and not ns.no_hc:
             res["hc_timeline"] = hc_timeline(model, layers, out["timeline"]["tick_us"], ple=ns.ple)
             print(f"hc timeline (medians): {json.dumps(res['hc_timeline'])}", flush=True)
+        if ns.timeline and model.qsa_timeline() is not None:
+            res["qsa_timeline"] = qsa_timeline(model, out["timeline"]["tick_us"])
+            print(f"qsa timeline (medians, us): {json.dumps(res['qsa_timeline'])}", flush=True)
         print(f"{'no hc' if ns.no_hc else 'hc'}: traced step {out['step_ms']:.3f} ms ({layers} layers)", flush=True)
         del model
     return res
+
+
+def qsa_timeline(model, tick_us: float) -> dict:
+    """R4.2a: the attention workers' per-layer words (kernels/attn_common.hpp kTsW) as medians over chips and layers 1.. of each worker
+    kind, in us: the q wait after the first KV read ([1] - [0]), the compressed rows read after q ([4] - [1], chunk workers with rows),
+    the scores written after q ([5] - [1]), the partial sent after q ([3] - [1]); the last chunk worker's and the tail's apart."""
+    import statistics
+    ts = model.qsa_timeline().long()  # [n, WORKERS, layers, 8]
+    n, W, L = ts.shape[:3]
+    d = lambda a, b: ((ts[..., a] - ts[..., b] + 2**31) % 2**32 - 2**31).float() * tick_us  # noqa: E731
+    out = {}
+    for name, sel in (("chunk_first", [0]), ("chunk_last", [W - 2]), ("tail", [W - 1])):
+        row = {}
+        for key, (a, b) in dict(q_wait=(1, 0), comp_read=(4, 1), scores=(5, 1), partial=(3, 1)).items():
+            v = [float(d(a, b)[c, w, l]) for c in range(n) for w in sel for l in range(1, L)]
+            row[key] = round(statistics.median(v), 2) if v else None
+        out[name] = row
+    return out
 
 
 def host_build(ns) -> dict:
@@ -836,6 +878,7 @@ def main(argv=None) -> int:
     ap.add_argument("--grid-x", type=int, default=11, help="host-build / --fake: the fake mesh's logical grid width")
     ap.add_argument("--router", action="store_true", help="timing: R2 D4, the pack layers' router on device (r3_check timing --router's skeleton)")
     ap.add_argument("--qsa", action="store_true", help="device: R4.1, the attention layer is checkpoint layer 3's QSA (dense below 2,048 tokens)")
+    ap.add_argument("--max-pos", type=int, default=256, help="device: the State's (and the QSA caches') context")
     ap.add_argument("--start-pos", type=int, default=0,
                     help="device: R4.1b, the first position (the KV rows below it random, the GDN state zero): > 32 runs the chunk workers")
     ap.add_argument("--ple", action="store_true", help="device / timing: R2 D3, the PLE at layer 1 (device: the pack's, e from the stub lookup)")

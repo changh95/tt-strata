@@ -282,9 +282,14 @@ void kernel_main() {
     }
     const ActiveRows<kUsers> act(read_tile_value(cb_ntiles, 0, kMaskWord));
     const uint32_t n_act = act.n;
+    // (R4.2a: the compressed tile rows this core scores per layer, the reader's word kQsaRowsWord)
+    [[maybe_unused]] const uint32_t qsa_rows = kQsa ? read_tile_value(cb_ntiles, 0, kQsaRowsWord) : 0;
     if constexpr (kCoreRole != 2) {
         if (kCoreRole == 1 || role == 1) {
             compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_k, cb_s);
+            if constexpr (kQsa) {
+                cb_wait_front(cb_qsc, 3);  // (R4.2a: the score scale, tile 2)
+            }
             // (kSkipZeroParts: per user the children with KV tiles, from the reader)
             uint32_t cmask[kUsers];
             for (uint32_t u = 0; u < kUsers; u++) {
@@ -295,7 +300,7 @@ void kernel_main() {
                 // finishing k with M(k); q is released as soon as a user's scores are done
                 auto heavy = [&](uint32_t i, bool pending) {
                     const uint32_t n_tiles = n_of[act.row[i % n_act]];
-                    cb_wait_front(cb_q, Dt);
+                    cb_wait_front(cb_q, kQT);
                     for (uint32_t b0 = 0; b0 < n_tiles; b0 += chunk_max) {
                         const uint32_t nb = n_tiles - b0 < chunk_max ? n_tiles - b0 : chunk_max;
                         cb_wait_front(cb_k, chunk_max * Dt);
@@ -305,7 +310,7 @@ void kernel_main() {
                         cb_pop_front(cb_k, chunk_max * Dt);
                         cb_pop_front(cb_v, chunk_max * Dt);
                     }
-                    cb_pop_front(cb_q, Dt);
+                    cb_pop_front(cb_q, kQT);
                     if (n_tiles > 0) {
                         send_m(kSt[0], pending);
                     }
@@ -353,7 +358,15 @@ void kernel_main() {
                         // (R4.1b: the first block, read before q, tilized while q is made; cb_k / cb_v hold one block)
                         qsa_tilize(n_tiles < chunk_max ? n_tiles : chunk_max, cb_k, cb_v, chunk_max * Dt);
                     }
-                    cb_wait_front(cb_q, Dt);
+                    cb_wait_front(cb_q, kQT);
+                    if constexpr (kQsa) {
+                        // (R4.2a: the block scores of this worker's tile rows of the compressed cache, the reader's count)
+                        for (uint32_t j = 0; j < qsa_rows; j++) {
+                            cb_wait_front(cb_comp, kIt);
+                            qsa_score_row(cb_comp);
+                            cb_pop_front(cb_comp, kIt);
+                        }
+                    }
                     if (n_tiles > 0) {
                         for (uint32_t b0 = 0; b0 < n_tiles; b0 += chunk_max) {
                             const uint32_t nb = n_tiles - b0 < chunk_max ? n_tiles - b0 : chunk_max;
@@ -376,7 +389,7 @@ void kernel_main() {
                     if (children > 0) {
                         sum_partials<true>(children, cmask[act.row[i % n_act]]);
                     }
-                    cb_pop_front(cb_q, Dt);
+                    cb_pop_front(cb_q, kQT);
                 }
             }
             return;
@@ -405,14 +418,14 @@ void kernel_main() {
                     cb_wait_front(cb_tailk, tail_pages(n_tail) * Dt);
                     cb_wait_front(cb_tailv, tail_pages(n_tail) * Dt);
                 }
-                cb_wait_front(cb_q, Dt);
+                cb_wait_front(cb_q, kQT);
                 scores(cb_q, cb_tailk, 0, n_tail, true, 2 * u);
                 row_max(n_tail);
                 probs_and_partial(cb_tailv, 0, n_tail);
                 if (children > 0) {
                     sum_partials<true>(children);
                 }
-                cb_pop_front(cb_q, Dt);
+                cb_pop_front(cb_q, kQT);
                 if (u % kPPU == kPPU - 1) {
                     pack_tail_bf8(n_tail);
                 }
@@ -422,7 +435,7 @@ void kernel_main() {
         cb_wait_front(cb_mask, kRows);
         cb_wait_front(cb_rowsel, 2 * kRows + (kQsa ? 4 : 0));  // (R4.1b-2: + the ring's / compressed row's masks)
         if constexpr (kQsa) {
-            cb_wait_front(cb_qsc, 2);
+            cb_wait_front(cb_qsc, 3);
         }
         if constexpr (kAttnPipe) {
             // O-2 (the batched single tail): per layer, user k + 1's placement, scores and row max between sending m(k)
@@ -437,7 +450,7 @@ void kernel_main() {
                     cb_wait_front(cb_vraw, Dt);
                 }
                 update_tail_user(2 * u);
-                cb_wait_front(cb_q, Dt);
+                cb_wait_front(cb_q, kQT);
                 cb_wait_front(cb_tailk, (pending ? 2 : 1) * Dt);
                 if (pending) {
                     at_second(cb_tailk, Dt, true);
@@ -446,7 +459,7 @@ void kernel_main() {
                 if (pending) {
                     at_second(cb_tailk, Dt, false);
                 }
-                cb_pop_front(cb_q, Dt);
+                cb_pop_front(cb_q, kQT);
                 if (pending) {
                     cb_wait_front(cb_s, 2 * kSBlk);
                     at_second(cb_s, kSBlk, true);
@@ -501,14 +514,14 @@ void kernel_main() {
                     }
                     if (!tail_takes(role, ka)) {
                         // (kTails: the other tail's user — a chunk worker without a chunk)
-                        cb_wait_front(cb_q, Dt);
+                        cb_wait_front(cb_q, kQT);
                         cb_wait_front(cb_M, 1);
                         zero_partial();
                         cb_pop_front(cb_M, 1);
                         if (children > 0) {
                             sum_partials<true>(children);
                         }
-                        cb_pop_front(cb_q, Dt);
+                        cb_pop_front(cb_q, kQT);
                         if (ka + 1 == n_act) {
                             cb_pop_front(cb_knew, Dt);
                             cb_pop_front(cb_vraw, Dt);
@@ -525,8 +538,20 @@ void kernel_main() {
                     norm_rope(cb_kraw, cb_kw, 0, kKnewSrc, kKnewSrc, 3 * u);
                     cb_pop_front(cb_kw, Dt);
                     update_tail(2 * u);
+                    if constexpr (kQsa) {
+                        // (R4.1b-2 / R4.2a: the indexer's upkeep before q — the open block's tile row is scored below)
+                        qsa_index_upkeep();
+                    }
                 }
-                cb_wait_front(cb_q, Dt);
+                cb_wait_front(cb_q, kQT);
+                if constexpr (kQsa) {
+                    // (R4.2a: the tile row of block P / 4, the upkeep's updated copy in cb_qx, when it holds complete blocks)
+                    cb_wait_front(cb_qx, kIt);
+                    if (qsa_rows > 0) {
+                        qsa_score_row(cb_qx);
+                    }
+                    cb_pop_front(cb_qx, kIt);
+                }
                 cb_wait_front(cb_tailk, Dt);
                 cb_wait_front(cb_tailv, Dt);
                 scores(cb_q, cb_tailk, 0, 1, true, u);
@@ -535,11 +560,8 @@ void kernel_main() {
                 if (children > 0) {
                     sum_partials<true>(children);
                 }
-                cb_pop_front(cb_q, Dt);
+                cb_pop_front(cb_q, kQT);
                 pack_tail_bf8();
-                if constexpr (kQsa) {
-                    qsa_index_upkeep();  // (R4.1b-2: after the partial, off the critical path)
-                }
                 if constexpr (kTailBatched) {
                     if (ka + 1 == n_act) {
                         cb_pop_front(cb_knew, Dt);

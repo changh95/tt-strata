@@ -24,6 +24,8 @@
 // R4.1b-2 (kQsa, the tail core): 11 the raw-key ring ([copies * 32, 128] bf16 tiles), 12 the compressed cache ([copies * T * 32, 128]
 // bf16 tiles), 13 T (its tile rows per copy), 14 the (1 + w_ik) tiles ([copies * kIt], rows replicated); per layer the ring, the
 // compressed tile row of block P / 4 and the weight, then (with k / v) the raw index key's row into cb_ikraw.
+// R4.2a (kQsa, a chunk worker): 9 the compressed cache, 10 T; after q its share of the compressed tile rows 0 .. (P / 4) / 32 - 1
+// (contiguous, in order) into cb_comp for the scores (the tail core scores row (P / 4) / 32 from its updated copy).
 
 #include "api/dataflow/dataflow_api.h"
 #include "attn_common.hpp"
@@ -96,7 +98,7 @@ void kernel_main() {
     volatile uint32_t* clk = reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
     auto mark = [&](uint32_t l, uint32_t i) {
         if (ts_addr) {
-            ts[l * 4 + i] = *clk;
+            ts[l * kTsW + i] = *clk;
         }
     };
     push_resident(cb_one, 1);
@@ -154,6 +156,21 @@ void kernel_main() {
     }
     for (uint32_t u = 0; u < kUsers; u++) {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[u] = chs[u].n;
+    }
+    // (R4.2a: this core's compressed tile rows — chunk worker w: its share of rows 0 .. Rw - 1, Rw = (P / 4) / 32; the tail: row Rw
+    // when it holds complete blocks — for compute and the writer)
+    uint32_t qsa_r0 = 0, qsa_n = 0;
+    if constexpr (kQsa) {
+        const uint32_t P = tps[0] * 32 + tail_rs[0], Rw = (P / 4) / 32, complete = (P + 1) / 4;
+        if (role >= 2) {
+            qsa_r0 = Rw;
+            qsa_n = complete > 32 * Rw ? 1 : 0;
+        } else {
+            qsa_r0 = w * Rw / kChunkWorkers;
+            qsa_n = (w + 1) * Rw / kChunkWorkers - qsa_r0;
+        }
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaRow0Word] = qsa_r0;
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaRowsWord] = qsa_n;
     }
     // (kSkipZeroParts, a group head: per active user the children with KV tiles — chunk worker c: its chunk; a tail:
     // one tile when it takes the user — children are the next workers w + 1 .. w + children)
@@ -272,10 +289,6 @@ void kernel_main() {
                 fill_bf16(sel + 2 * j * kTile, [](uint32_t row, uint32_t) { return row == qsa_r; }, 0x3f80, 0);
                 fill_bf16(sel + (2 * j + 1) * kTile, [](uint32_t row, uint32_t) { return row == qsa_r; }, 0, 0x3f80);
             }
-            cb_reserve_back(cb_qsc, 2);
-            fill_bf16(get_write_ptr(cb_qsc), [](uint32_t, uint32_t) { return true; }, 0x3e80, 0x3e80);  // 0.25
-            fill_bf16(get_write_ptr(cb_qsc) + kTile, [](uint32_t, uint32_t) { return true; }, 0x3c00, 0x3c00);  // 1 / 128
-            cb_push_back(cb_qsc, 2);
             volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base(cb_ikraw));
             for (uint32_t i = 0; i < kIt * kTile / 4; i++) {
                 p[i] = 0;
@@ -299,6 +312,14 @@ void kernel_main() {
         }
     }
 
+    if constexpr (kQsa) {
+        // (R4.1b-2 / R4.2a: the scalers — 0.25 (pooling), 1 / 128 (the norm's mean), the score scale 1 / sqrt(128) (bf16 0x3db5))
+        cb_reserve_back(cb_qsc, 3);
+        fill_bf16(get_write_ptr(cb_qsc), [](uint32_t, uint32_t) { return true; }, 0x3e80, 0x3e80);
+        fill_bf16(get_write_ptr(cb_qsc) + kTile, [](uint32_t, uint32_t) { return true; }, 0x3c00, 0x3c00);
+        fill_bf16(get_write_ptr(cb_qsc) + 2 * kTile, [](uint32_t, uint32_t) { return true; }, 0x3db5, 0x3db5);
+        cb_push_back(cb_qsc, 3);
+    }
     // two_nocs: a chunk worker's KV reads alternate between the NOCs (the other one's counters start here)
     const bool dual = two_nocs && role == 1;
     const uint8_t other_noc = 1 - noc_index;
@@ -309,9 +330,12 @@ void kernel_main() {
     const bool qsa_tail = kQsa && role >= 2;
     const InterleavedAddrGenFast<true> qsa_ring{
         .bank_base_address = qsa_tail ? get_arg_val<uint32_t>(11) : 0, .page_size = kTile, .data_format = DataFormat::Float16_b};
+    // (R4.2a: a chunk worker's compressed cache and T at args 9, 10)
     const InterleavedAddrGenFast<true> qsa_comp{
-        .bank_base_address = qsa_tail ? get_arg_val<uint32_t>(12) : 0, .page_size = kTile, .data_format = DataFormat::Float16_b};
-    const uint32_t qsa_T = qsa_tail ? get_arg_val<uint32_t>(13) : 0;
+        .bank_base_address = kQsa ? get_arg_val<uint32_t>(qsa_tail ? 12 : 9) : 0,
+        .page_size = kTile,
+        .data_format = DataFormat::Float16_b};
+    const uint32_t qsa_T = kQsa ? get_arg_val<uint32_t>(qsa_tail ? 13 : 10) : 0;
     const InterleavedAddrGenFast<true> qsa_ikw{
         .bank_base_address = qsa_tail ? get_arg_val<uint32_t>(14) : 0, .page_size = kTile, .data_format = DataFormat::Float16_b};
     // R4.1b (kQsa): rows row0 .. row0 + n - 1 of the [V | K] rows (a kQsaRow page each, interleaved): V halves into a position
@@ -610,7 +634,19 @@ void kernel_main() {
         mark(l, 0);
         noc_semaphore_wait_min(q_sem, i + 1);
         mark(l, 1);
-        push_resident(cb_q, Dt);
+        push_resident(cb_q, kQT);
+        if (kQsa && role == 1) {
+            // (R4.2a: this worker's compressed tile rows of the layer copy, for the scores)
+            for (uint32_t j = qsa_r0; j < qsa_r0 + qsa_n; j++) {
+                cb_reserve_back(cb_comp, kIt);
+                for (uint32_t t = 0; t < kIt; t++) {
+                    noc_async_read_page(((l % copies) * qsa_T + j) * kIt + t, qsa_comp, get_write_ptr(cb_comp) + t * kTile);
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_comp, kIt);
+            }
+            mark(l, 4);
+        }
     };
     auto stage2 = [&](uint32_t i) {
         const uint32_t l = i / n_act;
