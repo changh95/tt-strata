@@ -1311,5 +1311,96 @@
   },
   "reading": "comp_read 47 -> 28 us (131K), 85 -> 51 us (262K) per layer; step 9.492 -> 9.284 ms (131K), 10.650 -> 10.288 (262K)",
   "raw": "strata-data/probes/p1/r0/r43c-*"
+ },
+ "qsa_proj_hifi2": {
+  "what": "RESIDENT_PROJ_FIDELITY=HiFi2 RESIDENT_PROJ_ENTRIES=attn: only the QSA projection off custom_mm's LoFi (5-bit weights) onto the regular matmul at HiFi2",
+  "resident_vs_demo_rows": [
+   {
+    "P": 37,
+    "k_vs_demo": 0.008733,
+    "v_vs_demo": 0.010065,
+    "ring_vs_demo": 0.008141,
+    "comp_vs_demo": 0.006152,
+    "k_vs_oracle": 0.009153,
+    "v_vs_oracle": 0.009977,
+    "demo_k_vs_oracle": 0.003125
+   },
+   {
+    "P": 38,
+    "k_vs_demo": 0.009529,
+    "v_vs_demo": 0.009589,
+    "ring_vs_demo": 0.00805,
+    "comp_vs_demo": 0.006326,
+    "k_vs_oracle": 0.00991,
+    "v_vs_oracle": 0.009597,
+    "demo_k_vs_oracle": 0.002949
+   },
+   {
+    "P": 39,
+    "k_vs_demo": 0.008358,
+    "v_vs_demo": 0.009599,
+    "ring_vs_demo": 0.009499,
+    "comp_vs_demo": 0.006717,
+    "k_vs_oracle": 0.008469,
+    "v_vs_oracle": 0.009598,
+    "demo_k_vs_oracle": 0.003344
+   },
+   {
+    "P": 40,
+    "k_vs_demo": 0.010279,
+    "v_vs_demo": 0.009946,
+    "ring_vs_demo": 0.01028,
+    "comp_vs_demo": 0.010791,
+    "k_vs_oracle": 0.010985,
+    "v_vs_oracle": 0.009835,
+    "demo_k_vs_oracle": 0.003223
+   },
+   {
+    "P": 2051,
+    "k_vs_demo": 0.00828,
+    "v_vs_demo": 0.009602,
+    "ring_vs_demo": 0.008627,
+    "comp_vs_demo": 0.005811,
+    "k_vs_oracle": 0.008797,
+    "v_vs_oracle": 0.009654,
+    "demo_k_vs_oracle": 0.00338
+   },
+   {
+    "P": 2052,
+    "k_vs_demo": 0.008684,
+    "v_vs_demo": 0.009823,
+    "ring_vs_demo": 0.008664,
+    "comp_vs_demo": 0.009635,
+    "k_vs_oracle": 0.008819,
+    "v_vs_oracle": 0.009784,
+    "demo_k_vs_oracle": 0.003537
+   },
+   {
+    "P": 2053,
+    "k_vs_demo": 0.008808,
+    "v_vs_demo": 0.009371,
+    "ring_vs_demo": 0.008757,
+    "comp_vs_demo": 0.007185,
+    "k_vs_oracle": 0.009089,
+    "v_vs_oracle": 0.009331,
+    "demo_k_vs_oracle": 0.003464
+   },
+   {
+    "P": 2054,
+    "k_vs_demo": 0.008128,
+    "v_vs_demo": 0.010297,
+    "ring_vs_demo": 0.007973,
+    "comp_vs_demo": 0.007525,
+    "k_vs_oracle": 0.008424,
+    "v_vs_oracle": 0.010301,
+    "demo_k_vs_oracle": 0.003588
+   }
+  ],
+  "timing_48_layers_traced_ms (P~37, no PLE/head)": {
+   "HiFi2 on attn": 7.37,
+   "LoFi (base, same build)": 7.252
+  },
+  "reading": "K 0.81-1.03%, V 0.94-1.03%, ring 0.80-1.03%, compressed 0.58-1.08% vs the demo's rows (LoFi: 1.3-2.3%); the rest is bf8 storage (the demo's own K is 0.3% from the oracle)",
+  "raw": "strata-data/probes/p1/r0/r4-demo-rows-hifi2.*, bf-timing*.out"
  }
 }
