@@ -22,7 +22,7 @@ sys.path.insert(0, str(HERE.parent / "quant"))
 
 from qwen36_resident.common import HIDDEN, HIDDEN_REAL, INTER_REAL, MODEL  # noqa: E402
 from qwen36_resident.common import quantize  # noqa: E402
-from qwen36_resident.model import DK, GU_DT, HD, NK, NKV, NQ, OUT_DT, PROJ_DT, DOWN_DT, QID, QSA_INPLACE  # noqa: E402
+from qwen36_resident.model import DK, GU_DT, HD, HEAD_DT, NK, NKV, NQ, OUT_DT, PROJ_DT, DOWN_DT, QID, QSA_INPLACE  # noqa: E402
 
 if MODEL != "flashnext":
     raise RuntimeError("set RESIDENT_MODEL=flashnext before importing the resident engine for Flash-Next")
@@ -194,4 +194,122 @@ def embed(src, ids) -> list:
         x = torch.zeros(HIDDEN)
         x[:HIDDEN_REAL] = r.float().bfloat16().float()
         out.append(x)
+    return out
+
+
+# ---- R5: the whole model from the pack ----------------------------------------------------------------------------------------------
+
+LAYERS, INTERVAL, VOCAB = 48, 4, 248320
+# the demo's BF4 routed-expert cache of the Q2_0 pack (the serving runs'): per layer backbone/layer-XX/{w0_w1,w2}_dtype_BFLOAT4_B_layout_TILE
+# .tensorbin, written by the demo's bf4.py (load_tensor onto the mesh in the live ring's memory config, bf4.py:1293)
+BF4_CACHE = Path("/home/ttuser/experiments/strata/strata-data/tt-cache/caches/bf4-experts-pack-Q2_0-99f2c6a2f433")
+
+
+def bf4_cache_dir(root: Path = BF4_CACHE) -> Path:
+    """The cache's identity directory (its manifest's identity_key)"""
+    import json
+    dirs = [p for p in root.iterdir() if (p / "manifest.json").exists()]
+    assert len(dirs) == 1, f"one BF4 cache identity under {root}: {dirs}"
+    m = json.loads((dirs[0] / "manifest.json").read_text())
+    assert m["identity_key"] == dirs[0].name
+    return dirs[0]
+
+
+def routed_from_cache(mesh, layers: list[int], root: Path = BF4_CACHE) -> tuple[list, list]:
+    """(w01, w2): per engine layer the demo's BF4 routed-expert tensors of checkpoint layer layers[l], loaded onto the mesh as the demo
+    loads them (ttnn.load_tensor(path, device=mesh): the stored ring memory config, experts split 128 per chip)"""
+    import ttnn
+    base = bf4_cache_dir(root) / "backbone"
+    w01, w2 = [], []
+    for L in layers:
+        d = base / f"layer-{L:02d}"
+        w01.append(ttnn.load_tensor(str(d / "w0_w1_dtype_BFLOAT4_B_layout_TILE.tensorbin"), device=mesh))
+        w2.append(ttnn.load_tensor(str(d / "w2_dtype_BFLOAT4_B_layout_TILE.tensorbin"), device=mesh))
+    return w01, w2
+
+
+def load_model(src, d, layers: int = LAYERS, vocab: int = VOCAB, log=print) -> dict:
+    """R5: the engine's weights for checkpoint layers 0 .. layers - 1 from the pack (src: PackSource; never the BF16 checkpoint):
+    w = (gdn: the GDN layers' mixers, attn: the QSA layers', out: every layer's out-projection in layer order, mlp: [] — the MoE is
+    the device's, head: the LM head's first `vocab` rows), grs (2 a layer, in order), final, ple (layer 1's device weights), lays
+    (fn_moe.PackMoe layers: router + shared expert; the routed experts come from the BF4 cache), seconds per part."""
+    import time
+    import fn_hc
+    import fn_moe as M
+    import fn_ple
+    t, secs = time.time(), {}
+    w = dict(gdn=[], attn=[], mlp=[], out=[])
+    for l in range(layers):
+        if (l + 1) % INTERVAL:
+            w["gdn"].append(gdn_layer(src, l, d))
+            w["out"].append(out_proj(src, l, d))
+        else:
+            attn, out = qsa_layer(src, l, d)
+            w["attn"].append(attn)
+            w["out"].append(out)
+    secs["mixers"] = time.time() - t
+    log(f"load_model: {len(w['gdn'])} GDN + {len(w['attn'])} QSA mixers in {secs['mixers']:.0f} s")
+    t = time.time()
+    g = hc_grs(src, list(range(layers)))
+    grs = [g[(l, b)] for l in range(layers) for b in ("attn", "mlp")]
+    final = dict(hc_final(src), inject=False)
+    ple = fn_ple.ple_weights_device(fn_hc.ple_device(src))
+    secs["hc_ple"] = time.time() - t
+    log(f"load_model: {len(grs)} GRs + final + PLE in {secs['hc_ple']:.0f} s")
+    t = time.time()
+    lays = [_pack_moe(src).layer(l) for l in range(layers)]
+    secs["moe"] = time.time() - t
+    log(f"load_model: {len(lays)} routers + shared experts in {secs['moe']:.0f} s")
+    t = time.time()
+    if vocab:
+        W = src.get(f"lm_head.weight")[:vocab].float()
+        w["head"] = []
+        for c in range(d.n):
+            m = torch.zeros(HIDDEN, d.vocab)
+            m[:HIDDEN_REAL, : d.vocab_chip] = W[c * d.vocab_chip:(c + 1) * d.vocab_chip].T
+            w["head"].append(quantize(m, HEAD_DT))
+        del W
+    secs["head"] = time.time() - t
+    log(f"load_model: LM head ({vocab} rows) in {secs['head']:.0f} s")
+    return dict(w=w, grs=grs, final=final, ple=ple, lays=lays, seconds=secs)
+
+
+_PM = {}
+
+
+def _pack_moe(src):
+    """the fn_moe.PackMoe view of src's pack (router, shared expert per layer), made once"""
+    import fn_moe as M
+    if id(src) not in _PM:
+        pm = M.PackMoe.__new__(M.PackMoe)
+        pm._ps, pm.pack = src._ps, src.pack
+        _PM[id(src)] = pm
+    return _PM[id(src)]
+
+
+def model_sizes(d, layers: int = LAYERS, vocab: int = VOCAB, context: int = 131072) -> dict:
+    """R5: the device DRAM per chip (MB) by part, from the tensor geometry: bf8 1088 B / bf4 576 B / bf16 2048 B a 32 x 32 tile; the
+    routed experts at the BF4 cache's size; the QSA caches at `context` (12 layers' [V | K] rows of 1 KB, the compressed rows)"""
+    import json
+    bf8, bf16 = 1088 / 1024, 2.0
+    n_attn = layers // INTERVAL
+    n_gdn = layers - n_attn
+    mb = lambda b: round(b / 2**20, 1)  # noqa: E731
+    m = json.loads((bf4_cache_dir() / "manifest.json").read_text())
+    routed = sum(v["w0_w1"]["bytes"] + v["w2"]["bytes"] for k, v in m["layers"].items() if k.startswith("backbone:")) / d.n
+    out = dict(
+        gdn_mixers=mb(n_gdn * HIDDEN * d.g_cols * bf8),
+        qsa_mixers=mb(n_attn * HIDDEN * d.a_cols * bf8),
+        out_proj=mb(layers * d.gv * HIDDEN * bf8),
+        shared_experts=mb(layers * 3 * 640 * HIDDEN_REAL / d.n * bf8),
+        routers=mb(layers * 512 * HIDDEN_REAL / d.n * bf16),
+        routed_experts=mb(routed * layers / 48),
+        grs=mb((2 * layers + 1) * (4 * HIDDEN_REAL * 352 + 320 * 4 * HIDDEN_REAL) * bf8),
+        ple=mb((HIDDEN_REAL * 4 * HIDDEN_REAL + HIDDEN_REAL * HIDDEN_REAL) * bf8),
+        lm_head=mb(HIDDEN * d.vocab * bf8) if vocab else 0,
+        qsa_kv=mb(n_attn * context * 1024),
+        qsa_compressed=mb(n_attn * (context // 4 + 32) * 128 * 2),
+        gdn_state=mb(n_gdn * (d.nv * 128 * 128 * 4)),
+    )
+    out["total"] = round(sum(out.values()), 1)
     return out

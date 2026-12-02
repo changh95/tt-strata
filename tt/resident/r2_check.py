@@ -668,6 +668,96 @@ def device(ns) -> dict:
     return res
 
 
+def r5_model(mesh, ns, loaded=None, fake_routed: bool = False):
+    """R5: the whole model on `mesh` — every layer's pack weights (flashnext.load_model: 36 GDN + 12 QSA mixers, out-projections, the
+    routers and shared experts, 97 GRs, PLE, the LM head over ns.vocab rows), the routed experts from the demo's BF4 cache (or zeroed
+    on device: fake_routed, a host-only build), the real router on device; a State at position 0 of ns.max_pos (zero: a fresh
+    sequence). Returns (model, d, loaded)."""
+    import fn_moe as M
+    import flashnext as F
+    from qwen36_resident.model import Dims, ResidentModel, State
+    from r3_check import router_inputs
+    layers = getattr(ns, "n_layers", F.LAYERS) or F.LAYERS
+    V = getattr(ns, "vocab", F.VOCAB)
+    d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=V)
+    if loaded is None:
+        loaded = F.load_model(F.PackSource(ns.pack, ns.tier), d, layers=layers, vocab=V)
+    moe = router_inputs(mesh, loaded["lays"], M.live_ring_order(mesh), None)
+    if not fake_routed:
+        t0 = time.time()
+        for t in moe["w01"] + moe["w2"]:
+            ttnn_deallocate(t)
+        moe["w01"], moe["w2"] = F.routed_from_cache(mesh, list(range(layers)))
+        loaded["seconds"]["routed_cache"] = time.time() - t0
+        print(f"r5: routed experts of {layers} layers from {F.bf4_cache_dir()} in {loaded['seconds']['routed_cache']:.0f} s", flush=True)
+    st = State(d, len(loaded["w"]["gdn"]), len(loaded["w"]["attn"]), 0, getattr(ns, "max_pos", 4096), zero=True)
+    hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"])
+    t0 = time.time()
+    model = ResidentModel(mesh, d, loaded["w"], st, layers, F.INTERVAL, moe=moe, lm_head=bool(V), hc=hc,
+                          timeline=getattr(ns, "timeline", False))
+    loaded["seconds"]["model_build"] = time.time() - t0
+    return model, d, loaded
+
+
+REF_AB = Path("/home/ttuser/experiments/strata/strata-data/ref/prefill-ab")
+
+
+def r5(ns) -> dict:
+    """R5.0 / R5.1 on device: the whole model (r5_model), then an item of the Ref A' set (REF_AB/items.jsonl: a speed stream's
+    prompt and the demo's 256 greedy tokens) teacher-forced from position 0, one decode step per token (the prompt too — no prefill
+    before R6). Per position p: the device's argmax against Ref A''s (ref.tsv, the pack's CPU forward) and, past the prompt, against the
+    demo's greedy token ids[p + 1]; the step's wall time and the host's PLE lookup apart. --steps: the first positions only."""
+    import ttnn
+    import flashnext as F
+    items = {json.loads(l)["name"]: json.loads(l)["ids"] for l in open(REF_AB / "items.jsonl")}
+    meta = json.loads((REF_AB / "meta.json").read_text())
+    seg = {s_["name"]: s_ for s_ in json.loads((REF_AB / "ref.tsv.seg.json").read_text())["segments"]}
+    ids, plen = items[ns.item], meta[ns.item]["prompt_len"]
+    lines = (REF_AB / "ref.tsv").read_text().splitlines()[seg[ns.item]["first_line"]:seg[ns.item]["end_line"]]
+    ref_argmax = [int(x.split("\t")[3]) for x in lines]
+    n = min(ns.steps or len(ref_argmax), len(ref_argmax))
+    src = F.PackSource(ns.pack, ns.tier)
+    emb = StubPLEEmbedding(src, demo())
+    ns.max_pos = max(ns.max_pos, -(-len(ids) // 1024) * 1024)  # (the item's positions)
+    res = dict(mode="r5", item=ns.item, prompt_len=plen, steps=n, rows=[])
+    with session(ns) as mesh:
+        t0 = time.time()
+        model, d, loaded = r5_model(mesh, ns, fake_routed=getattr(ns, "fake", False))
+        res["seconds"] = dict(loaded["seconds"], total_build=round(time.time() - t0, 1))
+        print(f"r5: built in {res['seconds']}", flush=True)
+        ctx, agree_ref, agree_demo, n_demo = None, 0, 0, 0
+        for p in range(n):
+            t1 = time.time()
+            e, ctx = emb.lookup(torch.tensor([[ids[p]]]), ctx)
+            t_ple = time.time() - t1
+            x0 = F.embed(src, [ids[p]])[0]
+            t2 = time.time()
+            model.step(model.token_state(x0, p, ple_e=e[0, 0].float()))
+            ttnn.synchronize_device(mesh)
+            t_step = time.time() - t2
+            am = model.argmax()
+            am = int(am[0] if isinstance(am, (list, tuple)) else am)
+            row = dict(p=p, argmax=am, ref=ref_argmax[p], ple_ms=round(t_ple * 1e3, 2), step_ms=round(t_step * 1e3, 2))
+            agree_ref += am == ref_argmax[p]
+            if p + 1 >= plen and p + 1 < len(ids):
+                row["demo"] = ids[p + 1]
+                agree_demo += am == ids[p + 1]
+                n_demo += 1
+            res["rows"].append(row)
+            if p < 8 or p % 100 == 0 or p + 1 == n:
+                print(f"r5 step {json.dumps(row)}; agree ref {agree_ref}/{p + 1}, demo {agree_demo}/{n_demo}", flush=True)
+        res.update(agree_ref=agree_ref / max(n, 1), agree_demo=agree_demo / max(n_demo, 1) if n_demo else None, n_demo=n_demo)
+        first = [r["p"] for r in res["rows"] if r["argmax"] != r["ref"]]
+        res["first_diff_vs_ref"] = first[0] if first else None
+        del model
+    return res
+
+
+def ttnn_deallocate(t):
+    import ttnn
+    ttnn.deallocate(t)
+
+
 def demo_rows(ns) -> dict:
     """R4 note 2: the cache rows the resident's QSA layer writes against the ones the demo's own decode wrote for the same inputs
     (qsa_demo_rows.py's file, --demo-rows; its inputs unit-rms). Per saved position P: the same history (the oracle's prefill of
@@ -891,7 +981,10 @@ def host_build(ns) -> dict:
         row = dict(config=name)
         try:
             with fake_mesh.fake_ttnn(ns.grid_x) as mesh:
-                if name[:2] in ("d1", "d2", "d3"):
+                if name == "r5":  # (R5.0: the whole model, real pack weights, routed experts zeroed on device)
+                    sub = copy.copy(ns)
+                    model = r5_model(mesh, sub, fake_routed=True)[0]
+                elif name[:2] in ("d1", "d2", "d3"):
                     sub = copy.copy(ns)
                     sub.preset = "identity" if name.endswith("identity") else "real"
                     sub.lm_head = 8192 if name[:2] in ("d2", "d3") else 0
@@ -903,7 +996,10 @@ def host_build(ns) -> dict:
                     parts = name.split("-")
                     sub.n_layers = int(parts[-1]) if parts[-1].isdigit() else ns.n_layers
                     kind = {"timing": "shared", "router": "router", "r1": "r1"}[parts[0]]
-                    model = timing_model(mesh, sub, parts[1] == "hc", kind, lm=8192 if "lm" in parts else 0, ple="ple" in parts)[0]
+                    # (lm: the LM head over 8,192 vocab rows; lmV: over V rows, e.g. lm248320 the full vocab — R5.0)
+                    lmv = [int(p[2:]) for p in parts if p.startswith("lm") and p[2:].isdigit()]
+                    lm = lmv[0] if lmv else (8192 if "lm" in parts else 0)
+                    model = timing_model(mesh, sub, parts[1] == "hc", kind, lm=lm, ple="ple" in parts)[0]
                 low = min(model.l1_addrs)
                 row.update(cb_top=model._cb_top, ring_bytes=model.ring_bytes, hc=model.hc is not None, hidden=HIDDEN,
                            l1_buffers_low=low, l1_slack_est=low - (fake_mesh.L1_BASE + model._cb_top))
@@ -954,7 +1050,7 @@ def _streamer_args(model, mesh) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("gr", "ple", "chain", "device", "timing", "host-build", "demo-rows"))
+    ap.add_argument("mode", choices=("gr", "ple", "chain", "device", "timing", "host-build", "demo-rows", "r5"))
     ap.add_argument("--pack", default=PACK)
     ap.add_argument("--tier", default="Q2_0")
     ap.add_argument("--residuals", default="/home/ttuser/experiments/strata/strata-data/ref/dump-q2_0/residuals.pt")
@@ -981,6 +1077,8 @@ def main(argv=None) -> int:
     ap.add_argument("--router", action="store_true", help="timing: R2 D4, the pack layers' router on device (r3_check timing --router's skeleton)")
     ap.add_argument("--qsa", action="store_true", help="device: R4.1, the attention layer is checkpoint layer 3's QSA (dense below 2,048 tokens)")
     ap.add_argument("--max-pos", type=int, default=256, help="device: the State's (and the QSA caches') context")
+    ap.add_argument("--vocab", type=int, default=248320, help="r5: the LM head's vocab rows (248,320: all)")
+    ap.add_argument("--item", default="s5-code-review-1000-r0", help="r5: the Ref A' item (REF_AB/items.jsonl) to teacher-force")
     ap.add_argument("--demo-rows", default="/home/ttuser/experiments/strata/strata-data/probes/p1/r0/qsa-demo-rows.pt",
                     help="demo-rows: qsa_demo_rows.py's file (unit-rms inputs)")
     ap.add_argument("--qsa-nonzero-blocks", type=int, default=0,
@@ -994,7 +1092,7 @@ def main(argv=None) -> int:
     torch.set_num_threads(14)
     if ns.mode == "timing" and not ns.time_steps:
         ns.time_steps = 50
-    if ns.mode not in ("device", "timing", "demo-rows") or ns.fake:  # (the device modes round with ttnn's own converter: the mesh is open)
+    if ns.mode not in ("device", "timing", "demo-rows", "r5") or ns.fake:  # (the device modes round with ttnn's own converter: the mesh is open)
         cpu_quantize_everywhere()
     if getattr(ns, "exact_blocks", False):
         import qwen36_resident.common as common
@@ -1002,7 +1100,7 @@ def main(argv=None) -> int:
         import flashnext
         common.quantize = model_mod.quantize = flashnext.quantize = lambda w, dtype: w.float()
     res = {"gr": gr, "ple": ple, "chain": chain, "device": device, "timing": timing, "host-build": host_build,
-           "demo-rows": demo_rows}[ns.mode](ns)
+           "demo-rows": demo_rows, "r5": r5}[ns.mode](ns)
     if ns.out:
         Path(ns.out).write_text(json.dumps(res, indent=1) + "\n")
     return 0
