@@ -34,6 +34,14 @@ sys.path.insert(0, str(HERE.parent / "tools"))
 import fn_qsa as Q  # noqa: E402
 
 
+def demo_inputs(seed: int, P: int) -> torch.Tensor:
+    """The rows x_0 .. x_P [P + 1, 2560] of position P's case: normal, each row scaled to rms 1 — the resident's check (r2_check
+    demo-rows) feeds x_P through its identity mixer (x_in = x / rms(x)), so both layers see the same input"""
+    g = torch.Generator().manual_seed(seed * 1_000_003 + P)
+    xs = torch.randn(P + 1, Q.H, generator=g)
+    return xs * torch.rsqrt(xs.square().mean(-1, keepdim=True))
+
+
 def host_tensors(state, P: int, C: int, w: dict) -> dict:
     """The demo state's buffers seeded from the oracle's history of P tokens (fn_qsa.Cache's rows, in the demo's per-chip layouts):
     kv [1, 4, C, 512] (chip d: KV head d // 2), comp [1, 1, C / 4 + 32, 128], ring [1, 1, 32, 128], staging [1, 4, 32, 512]"""
@@ -96,8 +104,7 @@ def main(argv=None) -> int:
             consts = tq.Qwen38TTNNQSAPositionConstants.build(mesh, h.contract, C // Q.RATIO)
             for P in (int(p) for p in ns.positions.split(",")):
                 t0 = time.time()
-                g = torch.Generator().manual_seed(ns.seed * 1_000_003 + P)
-                xs = torch.randn(P + 1, Q.H, generator=g)
+                xs = demo_inputs(ns.seed, P)
                 st = Q.oracle_run(orc, xs[:P])[1] if P else None
                 ht = host_tensors(st, P, C, wq)
                 state = layer.allocate_generic_state()
@@ -140,7 +147,7 @@ def main(argv=None) -> int:
         ttnn.close_mesh_device(mesh)
         ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
         undo()
-    torch.save(dict(context=C, layer=L, rows=rows), ns.out)
+    torch.save(dict(context=C, layer=L, rows=rows, inputs="unit-rms"), ns.out)  # (demo_inputs: r2_check demo-rows needs it)
     return 0
 
 

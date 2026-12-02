@@ -936,5 +936,108 @@
   "timing_48_layers_traced_ms (P~37, dense)": 7.219,
   "reading": "true QSA in the resident step: R vs exact 3.4-5.8% (the D2 band), logits vs LoFi 1.0-3.3%, argmax = LoFi 12/12 (exact 10/12) including P%4 == 3 steps where row P sits in a selected block; the short-path fix recovers r42a's +114 us (7.219 vs 7.215 ms)",
   "raw": "strata-data/probes/p1/r0/r42c-qsa12.*, r42c-ties.*, r42c-short.*, r42c-timing.*"
+ },
+ "r43": {
+  "what": "the 48-layer resident step (HC, no PLE/head) with sparse QSA at long positions; device caches zero-filled, random compressed keys; RESIDENT_QSA_DEBUG=0; dense P~37 = 7.219 ms",
+  "runs": {
+   "2K (P=2100)": {
+    "traced_step_ms": 10.906,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 0.87,
+      "scores": 4.69,
+      "selection": 269.53,
+      "partial": 313.59
+     },
+     "chunk_last": {
+      "comp_read": 5.19,
+      "scores": 6.3,
+      "selection": 269.73,
+      "partial": 313.4
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 8.77,
+      "selection": 267.73,
+      "partial": 312.17
+     }
+    }
+   },
+   "32K (P=32700)": {
+    "traced_step_ms": 11.328,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 18.18,
+      "scores": 19.24,
+      "selection": 294.27,
+      "partial": 349.7
+     },
+     "chunk_last": {
+      "comp_read": 19.09,
+      "scores": 20.27,
+      "selection": 294.57,
+      "partial": 349.58
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 8.77,
+      "selection": 290.91,
+      "partial": 348.32
+     }
+    }
+   },
+   "131K (P=131000)": {
+    "traced_step_ms": 12.346,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 46.5,
+      "scores": 47.57,
+      "selection": 366.61,
+      "partial": 433.49
+     },
+     "chunk_last": {
+      "comp_read": 46.91,
+      "scores": 47.98,
+      "selection": 366.59,
+      "partial": 433.4
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 8.73,
+      "selection": 352.68,
+      "partial": 432.18
+     }
+    }
+   },
+   "262K (P=262000)": {
+    "traced_step_ms": 13.553,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 84.51,
+      "scores": 85.55,
+      "selection": 465.54,
+      "partial": 532.47
+     },
+     "chunk_last": {
+      "comp_read": 85.33,
+      "scores": 86.38,
+      "selection": 465.43,
+      "partial": 532.18
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 8.69,
+      "selection": 437.67,
+      "partial": 530.93
+     }
+    }
+   },
+   "32K dense bf8 (old path, no QSA)": {
+    "traced_step_ms": 7.896
+   }
+  },
+  "reading": "the top-512 selection rounds cost 270-380 us per QSA layer (estimate was 20-30) and dominate: +3.7 ms at 2K up to +6.3 ms at 262K; scoring (compressed read + scores, replicated per chip) grows to ~86 us per layer at 262K. The old dense bf8 path at 32K is 7.90 ms, faster than sparse today. Next: cut the selection to <30 us per layer, then consider chip-split scoring for 131K/262K",
+  "thermal": "every run started below 50 C; max 58.3 C",
+  "raw": "strata-data/probes/p1/r0/r43-*.{out,json,thermal.jsonl}"
  }
 }

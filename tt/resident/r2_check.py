@@ -464,8 +464,9 @@ def d1_inputs(ns) -> SimpleNamespace:
                            routes=[M.fixed_routing([], gate=1.0) for _ in range(layers)], ids=ids, x0s=F.embed(src, ids))
 
 
-def d1_model(mesh, ns, inp: SimpleNamespace):
-    """The device check's model on `mesh` (a real one, or fake_mesh's): (model, d, w, st, taps)."""
+def d1_model(mesh, ns, inp: SimpleNamespace, zero_gdn_out: bool = False):
+    """The device check's model on `mesh` (a real one, or fake_mesh's): (model, d, w, st, taps). zero_gdn_out: the GDN layers'
+    out-projections zero (they add nothing to the residual; demo-rows)."""
     import flashnext as F
     from qwen36_resident.model import Dims, ResidentModel, State
     d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x)
@@ -474,6 +475,8 @@ def d1_model(mesh, ns, inp: SimpleNamespace):
         d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=V)
     w = F.load_gdn_block(inp.src, inp.gdn_layers, d, qsa=3 if getattr(ns, "qsa", False) else None)  # (R4.1: layer 3's QSA mixer)
     w["mlp"] = []
+    if zero_gdn_out:
+        w["out"] = [[torch.zeros_like(t) for t in o] for o in w["out"][: len(inp.gdn_layers)]] + w["out"][len(inp.gdn_layers):]
     if V:
         w["head"] = head_weights(inp.src, d, V)
     st = State(d, len(inp.gdn_layers), 1, 0, getattr(ns, "max_pos", 256), zero=True)
@@ -663,6 +666,67 @@ def device(ns) -> dict:
             res.update(time_model(mesh, model, x0s, refs["exact"], layers, ns))
         del model
     return res
+
+
+def demo_rows(ns) -> dict:
+    """R4 note 2: the cache rows the resident's QSA layer writes against the ones the demo's own decode wrote for the same inputs
+    (qsa_demo_rows.py's file, --demo-rows; its inputs unit-rms). Per saved position P: the same history (the oracle's prefill of
+    x_0 .. x_P-1, seeded into the resident's caches as qsa_demo_rows seeded the demo's), then one resident step of x_P through
+    the identity mixers with the GDN outputs and the MLPs zero, so the QSA layer (checkpoint layer 3) reads x_in = x_P / rms = x_P.
+    Per chip: the new [V | K] row P, ring row P % 4 and compressed row P / 4 against the demo's (rel, max abs), and K / V against
+    the oracle's."""
+    import ttnn
+    import fn_qsa as Q
+    import flashnext as F
+    import qwen36_resident.model as model_mod
+    from qsa_demo_rows import demo_inputs
+    assert model_mod.QSA_INPLACE, "demo-rows: RESIDENT_QSA_INPLACE=1"
+    data = torch.load(ns.demo_rows, weights_only=False)
+    assert data.get("inputs") == "unit-rms", "demo-rows: a qsa_demo_rows file with unit-rms inputs (regenerate it)"
+    C, L = data["context"], data["layer"]
+    src = F.PackSource(ns.pack, ns.tier)
+    w = Q.qsa_weights(src, L)
+    orc = Q.oracle(w, L)
+    sub = copy.copy(ns)
+    sub.preset, sub.qsa, sub.ple, sub.lm_head, sub.max_pos, sub.start_pos = "identity", True, False, 0, C, 0
+    inp = d1_inputs(sub)
+    inp.lays = [zero_moe_layer() for _ in inp.lays]
+    rows = []
+    with session(ns) as mesh:
+        model, d, wm, st0, _ = d1_model(mesh, sub, inp, zero_gdn_out=True)
+        for r in data["rows"]:
+            P = r["P"]
+            xs = demo_inputs(r["seed"], P)
+            ost = Q.oracle_run(orc, xs[:P])[1] if P else None
+            cache = Q.Cache.from_oracle(ost, w, C) if ost is not None else Q.Cache(C)
+            st = copy.deepcopy(st0)
+            st.pos = P
+            for chip in range(d.n):
+                st.K[0][chip][:P] = cache.kv[chip // 2, :P, Q.HD:].float()
+                st.V[0][chip][:P] = cache.kv[chip // 2, :P, :Q.HD].float()
+                st.ring[0][chip][: Q.RATIO] = cache.ring.float()
+                st.comp[0][chip][: cache.comp.shape[0]] = cache.comp.float()
+            model.load_state(st)
+            from qwen36_resident.common import HIDDEN
+            x0 = torch.zeros(HIDDEN)
+            x0[: Q.H] = Q.bf16(xs[P]).float()
+            model.step(model.token_state(x0, P))
+            ttnn.synchronize_device(mesh)
+            kv = model.qsa_kv_rows()[:, 0, P]
+            ring, comp = (t[:, 0] for t in model.qsa_index_rows())
+            cmp = lambda a, b: dict(rel=_rel(a, b.float()), max_abs=float((a - b.float()).abs().max()))  # noqa: E731
+            row = dict(P=P, k_vs_demo=cmp(kv[:, Q.HD:], r["demo_kv_row"][:, Q.HD:]),
+                       v_vs_demo=cmp(kv[:, :Q.HD], r["demo_kv_row"][:, :Q.HD]),
+                       ring_vs_demo=cmp(ring[:, P % Q.RATIO], r["demo_ring_row"]),
+                       comp_vs_demo=cmp(comp[:, P // Q.RATIO], r["demo_comp_row"]),
+                       k_vs_oracle=cmp(kv[:, Q.HD:], torch.stack([r["oracle_k"][c // 2] for c in range(d.n)])),
+                       v_vs_oracle=cmp(kv[:, :Q.HD], torch.stack([r["oracle_v"][c // 2] for c in range(d.n)])),
+                       demo_k_vs_oracle=cmp(r["demo_kv_row"][:, Q.HD:].float(),
+                                            torch.stack([r["oracle_k"][c // 2] for c in range(d.n)])))
+            rows.append(row)
+            print(f"demo-rows {json.dumps(row)}", flush=True)
+        del model
+    return dict(mode="demo-rows", file=str(ns.demo_rows), context=C, layer=L, rows=rows)
 
 
 def hc_timeline(model, layers: int, tick_us: float, ple: bool = False) -> dict:
@@ -890,7 +954,7 @@ def _streamer_args(model, mesh) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("gr", "ple", "chain", "device", "timing", "host-build"))
+    ap.add_argument("mode", choices=("gr", "ple", "chain", "device", "timing", "host-build", "demo-rows"))
     ap.add_argument("--pack", default=PACK)
     ap.add_argument("--tier", default="Q2_0")
     ap.add_argument("--residuals", default="/home/ttuser/experiments/strata/strata-data/ref/dump-q2_0/residuals.pt")
@@ -917,6 +981,8 @@ def main(argv=None) -> int:
     ap.add_argument("--router", action="store_true", help="timing: R2 D4, the pack layers' router on device (r3_check timing --router's skeleton)")
     ap.add_argument("--qsa", action="store_true", help="device: R4.1, the attention layer is checkpoint layer 3's QSA (dense below 2,048 tokens)")
     ap.add_argument("--max-pos", type=int, default=256, help="device: the State's (and the QSA caches') context")
+    ap.add_argument("--demo-rows", default="/home/ttuser/experiments/strata/strata-data/probes/p1/r0/qsa-demo-rows.pt",
+                    help="demo-rows: qsa_demo_rows.py's file (unit-rms inputs)")
     ap.add_argument("--qsa-nonzero-blocks", type=int, default=0,
                     help="device, with --start-pos: R4.2b, only this many complete blocks keep nonzero compressed keys (ties at 0)")
     ap.add_argument("--start-pos", type=int, default=0,
@@ -928,14 +994,15 @@ def main(argv=None) -> int:
     torch.set_num_threads(14)
     if ns.mode == "timing" and not ns.time_steps:
         ns.time_steps = 50
-    if ns.mode not in ("device", "timing") or ns.fake:  # (the device modes round with ttnn's own converter: the mesh is open)
+    if ns.mode not in ("device", "timing", "demo-rows") or ns.fake:  # (the device modes round with ttnn's own converter: the mesh is open)
         cpu_quantize_everywhere()
     if getattr(ns, "exact_blocks", False):
         import qwen36_resident.common as common
         import qwen36_resident.model as model_mod
         import flashnext
         common.quantize = model_mod.quantize = flashnext.quantize = lambda w, dtype: w.float()
-    res = {"gr": gr, "ple": ple, "chain": chain, "device": device, "timing": timing, "host-build": host_build}[ns.mode](ns)
+    res = {"gr": gr, "ple": ple, "chain": chain, "device": device, "timing": timing, "host-build": host_build,
+           "demo-rows": demo_rows}[ns.mode](ns)
     if ns.out:
         Path(ns.out).write_text(json.dumps(res, indent=1) + "\n")
     return 0
