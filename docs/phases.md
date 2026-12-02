@@ -220,6 +220,10 @@ Owner decisions (2026-12-02, later): the stop line is about 90% of the 5090 for 
 of decode and prefill work is ours. MTP 4 becomes the engine's default once G7 (GSM8K-50 with MTP, against MTP off on the same pack) and the
 server end to end pass (both passed on 2026-12-02 with the Q2_0 pack: run-configs now default to the pack, its own start-up records and
 MTP 4). The pinned-upload livelock is not reported upstream.
+Owner decision (2026-12-03): decode first. Finish the resident decode (R2-R7) to the output stop line; prefill keeps only the demo-level
+levers already in flight (multi-size slabs, flat GDN q/k, padded last slab, QSA score merge, MTP slab pass, traced hand-off, batched
+n-gram reads); a structural prefill redesign (the demo's slab body reaches at most ~85-90% of the 32K stop line even with every C++
+candidate: docs/tt/prefill-outlook.md) is planned separately after decode.
 Facts behind the plan: the demo's MoE kernel takes bfloat4_b experts only (`moe.py:1013-1014`), so the pack sets quality, not device speed;
 no per-token time split has been measured yet; pins can save at most about 4 s of the 81.5 s start and nothing per token.
 Acceptance:
