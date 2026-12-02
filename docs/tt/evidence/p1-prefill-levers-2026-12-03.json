@@ -2,16 +2,41 @@
  "date": "2026-12-03",
  "stage": "P1 prefill levers on the packed-routing build (strata-deps/tt-metal-p1 worktree, demo patches by the prefill sub-agent; every device run by the lead)",
  "levers_mtp_off_prefill_seconds": {
-  "baseline (one 2048 slab size)": {"1K": 1.40, "4K": 3.455, "32K": 15.89},
-  "(a) slab sizes 2048,1024,512 + (c1) GDN flat q/k (default)": {"1K": 1.035, "4K": 2.34, "32K": 14.2},
-  "(a) without (c1) (QWEN38_GDN_SLAB_QK=heads)": {"4K": 2.57, "32K": 15.17},
-  "(e1) padded last slab (QWEN38_SLAB_PAD=1)": {"1K": 0.61, "4K": 1.95, "32K": 14.3, "plans": "1K: one 1024 slab accepting 992 + 7-row tail; 4K: 2048 + 2048 accepting 1920 + 31-row tail"},
-  "(c2) QSA slab score merge (QWEN38_FUSED=qsa_slab_score_merge)": {"4K": 2.21, "32K": 13.80}
+  "baseline (one 2048 slab size)": {
+   "1K": 1.4,
+   "4K": 3.455,
+   "32K": 15.89
+  },
+  "(a) slab sizes 2048,1024,512 + (c1) GDN flat q/k (default)": {
+   "1K": 1.035,
+   "4K": 2.34,
+   "32K": 14.2
+  },
+  "(a) without (c1) (QWEN38_GDN_SLAB_QK=heads)": {
+   "4K": 2.57,
+   "32K": 15.17
+  },
+  "(e1) padded last slab (QWEN38_SLAB_PAD=1)": {
+   "1K": 0.61,
+   "4K": 1.95,
+   "32K": 14.3,
+   "plans": "1K: one 1024 slab accepting 992 + 7-row tail; 4K: 2048 + 2048 accepting 1920 + 31-row tail"
+  },
+  "(c2) QSA slab score merge (QWEN38_FUSED=qsa_slab_score_merge)": {
+   "4K": 2.21,
+   "32K": 13.8
+  }
  },
- "tok_s_best_so_far_mtp_off": {"1K": "~1,600 (e1)", "4K": "~2,050 (e1)", "32K": "2,322 (c2)"},
+ "tok_s_best_so_far_mtp_off": {
+  "1K": "~1,600 (e1)",
+  "4K": "~2,050 (e1)",
+  "32K": "2,322 (c2)"
+ },
  "handoff": "about 32-46 ms of eager finish per request; the rest of the measured hand-off is queued slab/tail work draining",
  "c1_quality": "Ref A' (Q2_0, CPU float32) teacher-forced on the 1K/4K speed streams (256 tokens, MTP 4): previous defaults (one slab size) 92.2-94.5% argmax-equal, 3-12 wider misses; slabs3 + c1 94.1-96.5%, 3-9 wider misses. c1 does not move the streams away from the model; the early divergence between the two runs is at near-ties. c1 stays on.",
  "start_up_replay": "json gate passes everywhere; with the pack's records 12/13 identical with slabs3+c1 (document diverges at token 24)",
  "speed_table_mtp4_slabs3_c1": "prompt 765-832 / 1,458-1,494 / 1,994-2,024 tok/s, output 53-62 tok/s (s6)",
- "raw": "strata-data/probes/p1/prof-pf-p1-*, s6-slabs3.json, strata-data/ref/prefill-ab"
+ "raw": "strata-data/probes/p1/prof-pf-p1-*, s6-slabs3.json, strata-data/ref/prefill-ab",
+ "e1_quality": "Ref A' teacher-forced on the s7-pad 1K/4K streams (pack, MTP 4, slabs3 + c1 + padded last slab): 92.2-96.1% argmax-equal, 2-11 wider misses; same range as the previous defaults (92.2-94.5%, 3-12) and slabs3+c1 (94.1-96.5%, 3-9). The padded slab does not move the streams away from the model.",
+ "speed_table_mtp4_slabs3_c1_pad": "s7-pad: prompt 1,287-1,359 / 1,767-1,771 / 2,031-2,041 tok/s, output 55-67 tok/s (pack, MTP 4, 32K allocated context)"
 }
