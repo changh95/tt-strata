@@ -260,7 +260,7 @@ class DeviceRuntime:
 
         summary = f"{sum(1 for p in replay['prompts'] if p.get('divergence_index') is None)}/{len(replay['prompts'])} records identical"
         replay = dict(replay, summary=summary)
-        return _Opened(session, close, {"profile": ns.hardware_profile, "weights": source or "checkpoint", "replay": "pass" if replay["gate_pass"] else "FAIL",
+        return _Opened(session, close, {"profile": ns.hardware_profile, "weights": source or "checkpoint", "tt_metal": paths.TT_METAL.name, "replay": "pass" if replay["gate_pass"] else "FAIL",
                                         "replay_records": summary}, replay)
 
     @staticmethod
