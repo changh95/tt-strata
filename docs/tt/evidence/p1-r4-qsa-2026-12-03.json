@@ -343,9 +343,59 @@
   "timing_reading": "no cost at P~37; long contexts in R4.3"
  },
  "open": [
-  "qsa-demo-rows harness segfaults in all_gather (MeshDevice::shape) during the demo QSA module build: the demo-row comparison is pending",
   "the resident QSA projection is bf8, the demo's bf16: rows written by the resident differ slightly from the demo's own (prefix reuse, R6 8.8)"
  ],
  "thermal": "every run started below 50 C",
- "raw": "strata-data/probes/p1/r0/r41a-qsa12.*, r41b-qsa12.*, r41b-timing.*, qsa-demo-rows-b.err"
+ "raw": "strata-data/probes/p1/r0/r41a-qsa12.*, r41b-qsa12.*, r41b-timing.*, qsa-demo-rows-b.err",
+ "r41b2": {
+  "what": "the indexer's raw-key ring and compressed-key rows written as the demo decode writes them (RESIDENT_QSA_INPLACE=1), 12 steps from P=26",
+  "layout [head c | key] (r41b2-qsa12)": {
+   "comp_vs_own_ring_rel": [
+    0.002565,
+    0.007899
+   ],
+   "ring_vs_lofi_rel": [
+    0.008048,
+    0.019234
+   ],
+   "comp_vs_lofi_rel": [
+    0.007117,
+    0.012985
+   ],
+   "row_integrity_all_steps": true,
+   "argmax_eq_lofi": "12/12"
+  },
+  "layout [4 heads | key] (r41b2h-qsa12, da0a9c13)": {
+   "comp_vs_own_ring_rel": [
+    0.002565,
+    0.007899
+   ],
+   "ring_vs_lofi_rel": [
+    0.008048,
+    0.019234
+   ],
+   "comp_vs_lofi_rel": [
+    0.007117,
+    0.012985
+   ],
+   "row_integrity_all_steps": true,
+   "argmax_eq_lofi": "12/12"
+  },
+  "timing_48_layers_traced_ms (4 heads, no PLE/head)": 7.215
+ },
+ "demo_rows": {
+  "what": "one demo QSA decode layer from a seeded state per P (qsa_demo_rows, C=8192): the demo's own rows and output, for the resident-vs-demo comparison",
+  "demo_out_vs_oracle_rel": {
+   "37": 0.01488,
+   "38": 0.01218,
+   "39": 0.01475,
+   "40": 0.01269,
+   "2051": 0.00796,
+   "2052": 0.03937,
+   "2053": 0.00835,
+   "2054": 0.00831
+  },
+  "note": "the harness segfaulted at C=4096: the demo's fused score path frees its own reshape when C/4/1024 <= 1 (served contexts unaffected)",
+  "raw": "strata-data/probes/p1/r0/qsa-demo-rows.pt, qsa-demo-rows-c.out"
+ }
 }
