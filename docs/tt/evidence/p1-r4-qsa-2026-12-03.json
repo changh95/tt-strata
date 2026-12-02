@@ -397,5 +397,205 @@
   },
   "note": "the harness segfaulted at C=4096: the demo's fused score path frees its own reshape when C/4/1024 <= 1 (served contexts unaffected)",
   "raw": "strata-data/probes/p1/r0/qsa-demo-rows.pt, qsa-demo-rows-c.out"
+ },
+ "r42a": {
+  "what": "the index query q' (leader) and the block scores on device (chunk workers by tile-row slice + tail), attention still dense; 12 steps from P=2100 (525-528 complete blocks) with random compressed rows below the start",
+  "steps": [
+   {
+    "step": 0,
+    "complete": 525,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.018486,
+     "max_abs": 0.125,
+     "top512_overlap": 0.9921875
+    },
+    "vs_exact": {
+     "rel": 0.025414,
+     "max_abs": 0.15625,
+     "top512_overlap": 0.99609375
+    },
+    "argmax_eq_lofi": true
+   },
+   {
+    "step": 1,
+    "complete": 525,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.014531,
+     "max_abs": 0.09375,
+     "top512_overlap": 0.99609375
+    },
+    "vs_exact": {
+     "rel": 0.019786,
+     "max_abs": 0.119140625,
+     "top512_overlap": 0.994140625
+    },
+    "argmax_eq_lofi": true
+   },
+   {
+    "step": 2,
+    "complete": 525,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.01511,
+     "max_abs": 0.09375,
+     "top512_overlap": 0.99609375
+    },
+    "vs_exact": {
+     "rel": 0.02263,
+     "max_abs": 0.140625,
+     "top512_overlap": 0.99609375
+    },
+    "argmax_eq_lofi": true
+   },
+   {
+    "step": 3,
+    "complete": 526,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.015868,
+     "max_abs": 0.1875,
+     "top512_overlap": 0.984375
+    },
+    "vs_exact": {
+     "rel": 0.019673,
+     "max_abs": 0.15625,
+     "top512_overlap": 0.990234375
+    },
+    "argmax_eq_lofi": true
+   },
+   {
+    "step": 4,
+    "complete": 526,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.011152,
+     "max_abs": 0.0625,
+     "top512_overlap": 0.986328125
+    },
+    "vs_exact": {
+     "rel": 0.021938,
+     "max_abs": 0.15625,
+     "top512_overlap": 0.9921875
+    },
+    "argmax_eq_lofi": true
+   },
+   {
+    "step": 5,
+    "complete": 526,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.013109,
+     "max_abs": 0.078125,
+     "top512_overlap": 0.994140625
+    },
+    "vs_exact": {
+     "rel": 0.031475,
+     "max_abs": 0.21875,
+     "top512_overlap": 0.994140625
+    },
+    "argmax_eq_lofi": true
+   },
+   {
+    "step": 6,
+    "complete": 526,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.01604,
+     "max_abs": 0.09375,
+     "top512_overlap": 0.990234375
+    },
+    "vs_exact": {
+     "rel": 0.031766,
+     "max_abs": 0.203125,
+     "top512_overlap": 0.994140625
+    },
+    "argmax_eq_lofi": true
+   },
+   {
+    "step": 7,
+    "complete": 527,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.014838,
+     "max_abs": 0.125,
+     "top512_overlap": 0.984375
+    },
+    "vs_exact": {
+     "rel": 0.028051,
+     "max_abs": 0.1875,
+     "top512_overlap": 0.986328125
+    },
+    "argmax_eq_lofi": true
+   },
+   {
+    "step": 8,
+    "complete": 527,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.012648,
+     "max_abs": 0.125,
+     "top512_overlap": 0.998046875
+    },
+    "vs_exact": {
+     "rel": 0.031992,
+     "max_abs": 0.2265625,
+     "top512_overlap": 0.990234375
+    },
+    "argmax_eq_lofi": true
+   },
+   {
+    "step": 9,
+    "complete": 527,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.016481,
+     "max_abs": 0.140625,
+     "top512_overlap": 0.994140625
+    },
+    "vs_exact": {
+     "rel": 0.028762,
+     "max_abs": 0.234375,
+     "top512_overlap": 0.98828125
+    },
+    "argmax_eq_lofi": true
+   },
+   {
+    "step": 10,
+    "complete": 527,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.013379,
+     "max_abs": 0.125,
+     "top512_overlap": 0.98828125
+    },
+    "vs_exact": {
+     "rel": 0.020756,
+     "max_abs": 0.15625,
+     "top512_overlap": 0.984375
+    },
+    "argmax_eq_lofi": true
+   },
+   {
+    "step": 11,
+    "complete": 528,
+    "chips_equal": true,
+    "vs_lofi": {
+     "rel": 0.012248,
+     "max_abs": 0.09375,
+     "top512_overlap": 0.9921875
+    },
+    "vs_exact": {
+     "rel": 0.020012,
+     "max_abs": 0.125,
+     "top512_overlap": 0.990234375
+    },
+    "argmax_eq_lofi": true
+   }
+  ],
+  "reading": "scores equal on all chips; vs LoFi rel 1.1-1.8%, top-512 overlap 98.4-99.8%; argmax = LoFi 12/12. Short regression from P=26 (tail-only scoring): rows exact, scores vs LoFi 0.7-1.6%, argmax = LoFi 12/12",
+  "timing_48_layers_traced_ms (P~37, no PLE/head)": 7.329,
+  "raw": "strata-data/probes/p1/r0/r42a-qsa12.*, r42a-short.*, r42a-timing.*"
  }
 }
