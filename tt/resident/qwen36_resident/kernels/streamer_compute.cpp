@@ -1076,7 +1076,7 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
 // an ss streamer (branch b): ss_b = sum of bf16(R_b)^2 (squares on the SFPU into an fp32 32 x 32 page, its column sums = ones . squares
 // as a bf16 1 x 32 tile (cb_hc_cs), their sum = sums . E0: element 0), one bf16 page into cb_hc_out (the writer moves it to element b of
 // slot tile kHcSs0 + b). fn_hc.ss_device mirrors it.
-__attribute__((noinline)) void hc_ss(uint32_t b) {
+__attribute__((noinline)) void hc_ss(uint32_t b, uint32_t out_cb = cb_hc_out) {
     {
         cb_reserve_back(cb_hc_d, 1);
         tile_regs_acquire();
@@ -1110,9 +1110,9 @@ __attribute__((noinline)) void hc_ss(uint32_t b) {
         hc_mm<kHcHi>(cb_hc_cs, cb_hc_r16, 0, kHcE0, 1, 0);
         tile_regs_commit();
         tile_regs_wait();
-        pack_reconfig_data_format(cb_hc_out);
-        pack_init(cb_hc_out);
-        pack_tile(0, cb_hc_out);
+        pack_reconfig_data_format(out_cb);
+        pack_init(out_cb);
+        pack_tile(0, out_cb);
         tile_regs_release();
         cb_pop_front(cb_hc_cs, 1);
     }
@@ -1354,18 +1354,18 @@ __attribute__((noinline)) void ple_partials(uint32_t ple_word, bool v, uint32_t 
     tile_regs_release();
     cb_push_back(cb_ple_p, 3);
     cb_pop_front(cb_ple_w, 4);
-    // the round's pages: V (as is), the sums . E0, rr_b
+    // the round's pages (cb_ple_out): V (as is), the sums . E0, rr_b
     const uint32_t pages = (v ? 2 : 0) + 2 + (ss_b1 ? 1 : 0);
-    cb_reserve_back(cb_hc_out, pages);
-    pack_reconfig_data_format(cb_hc_out);
-    pack_init(cb_hc_out);
+    cb_reserve_back(cb_ple_out, pages);
+    pack_reconfig_data_format(cb_ple_out);
+    pack_init(cb_ple_out);
     if (v) {
         tile_regs_acquire();
         hc_copy_from(cb_ple_kv);
         copy_tile(cb_ple_kv, nk, 0);
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile(0, cb_hc_out);
+        pack_tile(0, cb_ple_out);
         tile_regs_release();
     }
     cb_pop_front(cb_ple_kv, ncols);
@@ -1378,14 +1378,14 @@ __attribute__((noinline)) void ple_partials(uint32_t ple_word, bool v, uint32_t 
     tile_regs_commit();
     tile_regs_wait();
     for (uint32_t q = 0; q < (v ? 3u : 2u); q++) {
-        pack_tile(q, cb_hc_out);
+        pack_tile(q, cb_ple_out);
     }
     tile_regs_release();
     cb_pop_front(cb_ple_p, 3);
     if (ss_b1) {
-        hc_ss(ss_b1 - 1);
+        hc_ss(ss_b1 - 1, cb_ple_out);
     }
-    cb_push_back(cb_hc_out, pages);
+    cb_push_back(cb_ple_out, pages);
 }
 
 // P2 (after the PLE round, cb_x: the round's vector): the scalars sg_b, n_b, then per branch the update of R_b and the conv row Nc_b
@@ -1522,12 +1522,14 @@ __attribute__((noinline)) void ple_post() {
             add_binary_tile(4, 3, 4);
             tile_regs_commit();
             tile_regs_wait();
-            pack_reconfig_data_format(cb_hc_r32);
-            pack_init(cb_hc_r32);
-            pack_tile<true>(4, cb_hc_r32, b);
-            pack_reconfig_data_format(cb_hc_r16);
-            pack_init(cb_hc_r16);
-            pack_tile<true>(4, cb_hc_r16, b);
+            if constexpr (!kPleDebug) {
+                pack_reconfig_data_format(cb_hc_r32);
+                pack_init(cb_hc_r32);
+                pack_tile<true>(4, cb_hc_r32, b);
+                pack_reconfig_data_format(cb_hc_r16);
+                pack_init(cb_hc_r16);
+                pack_tile<true>(4, cb_hc_r16, b);
+            }
             tile_regs_release();
         });
     }

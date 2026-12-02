@@ -464,8 +464,8 @@ void kernel_main() {
     auto ple_send = [&](uint32_t round) {
         const bool v = hc_up_j != 0xFFFFFFFF;
         const uint32_t pages = (v ? 2 : 0) + 2 + (hc_ss_b1 ? 1 : 0);
-        cb_wait_front(cb_hc_out, pages);
-        const uint32_t slot = hc_slot(round), src = get_read_ptr(cb_hc_out);
+        cb_wait_front(cb_ple_out, pages);
+        const uint32_t slot = hc_slot(round), src = get_read_ptr(cb_ple_out);
         uint32_t p = 0;
         if (v) {
             noc_async_write(src, get_noc_addr(hub_x, hub_y, slot + (kHcSlice * chip + hc_up_j) * kTileBytes), kTileBytes);
@@ -500,14 +500,14 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         noc_semaphore_inc(hub_gather_sem, 1);
-        cb_pop_front(cb_hc_out, pages);
+        cb_pop_front(cb_ple_out, pages);
     };
     // (D3: the zero streamer stores the step's conv rows Nc_b (compute's cb_ple_nc pages) in the ring at slot t mod 9, after the DJ round
     // that follows the PLE: every streamer of the chip has then finished the PLE, i.e. read the slot's old row h(t - 9). Every streamer
     // then releases the pages: they alias cb_hc_S, which compute's next post-op packs once they are free)
     auto ple_store = [&]() {
         cb_wait_front(cb_ple_nc, 4);
-        if (hc_zero) {
+        if (hc_zero && !kPleDebug) {
             const InterleavedAddrGen<true> hring{.bank_base_address = ple_ring, .page_size = 2048};
             for (uint32_t b = 0; b < 4; b++) {
                 noc_async_write(get_read_ptr(cb_ple_nc) + b * 2048, hring.get_noc_addr(ple_slot * 4 + b), 2048);

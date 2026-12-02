@@ -179,7 +179,8 @@ MOE_INFLIGHT = int(os.environ.get("RESIDENT_MOE_INFLIGHT", "4"))
 # 4 j + b], hidden tile j on streamer HC_UP0 + j; the ss streamers (branch b on HC_SS0 + b), the zero streamer (the gather round's zeros),
 # the R dump's streamer (triage)
 HC_DJ_KT, HC_UP_KT, HC_UNITS, HC_SLICE = 20, 10, 48, 20
-HC_UP0, HC_SS0, HC_ZERO_CORE, HC_DUMP_CORE = 12, 16, 0, 0
+HC_UP0, HC_SS0, HC_ZERO_CORE = 12, 16, 0
+HC_DUMP_CORE = int(os.environ.get("RESIDENT_HC_DUMP_CORE", "0"))  # (triage: the streamer whose R views hc['dump'] dumps)
 HC_CB_DJ = 60  # (the up entry streams through the DJ entry's ring CB and geometry: its columns are one block each)
 # its streamer CBs (L1): R fp32 views 4 x 4096, R bf16 views + constants 7 x 2048, out 6 x 64, scratch 2 x 4096, Ea / Eb 2 x 4096,
 # squares 4096, S0 / S1 2 x 4096, L 2048, gamma 4 x 64, two tokens (and ss column sums 64)
@@ -192,8 +193,9 @@ HC_L1 = 4 * 4096 + 7 * 2048 + 7 * 64 + 2 * 4096 + 2 * 4096 + 4096 + 2 * 4096 + 2
 # + q: q = 0 kk, 1 kr, 2 vv), rr_b (element b of tile PLE_RR0 + b). Streamer CBs: e (Ht tiny tiles), K / V columns 4, w 4, partials 3
 # (the conv rows alias cb_hc_S; the constants stream through the ring, kPleC)
 PLE_LAYER, PLE_SEG0, PLE_RR0, PLE_VIEWS, PLE_RING = 1, 80, 88, 8, 9
-PLE_CB_C, PLE_CB_KV, PLE_CB_W, PLE_CB_P, PLE_CB_NC, PLE_CB_E = 32, 33, 34, 35, 36, 37
-PLE_L1 = 96 * 64 + 4 * 64 + 4 * 64 + 3 * 64
+PLE_CB_C, PLE_CB_KV, PLE_CB_W, PLE_CB_P, PLE_CB_NC, PLE_CB_E, PLE_CB_OUT = 32, 33, 34, 35, 36, 37, 38
+PLE_L1 = 96 * 64 + 4 * 64 + 4 * 64 + 3 * 64 + 5 * 64
+PLE_DEBUG = int(os.environ.get("RESIDENT_PLE_DEBUG", "0"))  # (triage: 1 = the PLE's R update and conv-row store not stored)
 SIZE_OS_KERNELS = ("streamer_reader.cpp", "streamer_writer.cpp", "streamer_compute.cpp")
 SIZE_OS_ENV = os.environ.get("RESIDENT_SIZE_OS")  # ("1": also without hc; "0": not even with hc)
 MOE_BANK_PRIORITY = os.environ.get("RESIDENT_MOE_BANK_PRIORITY", "1") == "1"
@@ -1959,7 +1961,7 @@ class ResidentModel:
                     cb(63, grid, 1, ttnn.uint32, 16),
                 ]
                 if self.ple is not None:  # (R2 D3: e, the K / V columns, w, the partials)
-                    cbs += [tiny_cb(PLE_CB_E, d.Ht), tiny_cb(PLE_CB_KV, 4), tiny_cb(PLE_CB_W, 4), tiny_cb(PLE_CB_P, 3)]
+                    cbs += [tiny_cb(PLE_CB_E, d.Ht), tiny_cb(PLE_CB_KV, 4), tiny_cb(PLE_CB_W, 4), tiny_cb(PLE_CB_P, 3), tiny_cb(PLE_CB_OUT, 5)]
             if self.verify:
                 cbs.append(cb(36, grid, 3 if R == 2 else n_shift))
             # hub: slots (2 parities x chips) and their sum x (32x32 views), fabric packet headers (2 parities x
@@ -2311,6 +2313,7 @@ class ResidentModel:
                 ("moe", int(self.moe is not None)),  # tt-strata P1 R3 (streamer_common.hpp kMoe)
                 ("hc", int(self.hc is not None)),  # tt-strata P1 R2 (streamer_common.hpp kHc, mlp_hub.cpp)
                 ("ple", int(self.ple is not None)),  # (R2 D3: the PLE, streamer_common.hpp kPle, mlp_hub.cpp)
+                ("ple_debug", PLE_DEBUG if self.ple is not None else 0),  # (triage, streamer_common.hpp kPleDebug)
                 *[(f"hc_dj_{k}", v) for k, v in zip(("kt", "sb", "pages", "page", "block"), (HC_DJ_KT, *block_geometry(HC_DJ_KT, PROJ_DT)))],
                 ("moe_shared", int(self.moe_shared)),  # (slice 2: + the shared expert, kMoeShared)
                 ("moe_router", int(self.moe_router)),  # (slice 3: the router on device, kMoeRouter)

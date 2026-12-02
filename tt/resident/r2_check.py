@@ -348,6 +348,7 @@ def round_checks(R_dev: list, taps: dict, gw_of, L: int, ple: bool = False) -> d
             worst = sorted(range(len(units)), key=lambda u: -unit[u])[:4]
             ss_t = fn_hc.dj_device(R, gw, tf32=True)[1]
             res["DJ"] = dict(P_rel=_rel(P_dev, P_cpu), ss_rel=[_rel(ss_dev[b:b + 1], ss_cpu[b:b + 1]) for b in range(4)],
+                             unit_err=[round(float(e), 3) for e in unit],
                              ss_rel_tf32=[_rel(ss_dev[b:b + 1], ss_t[b:b + 1]) for b in range(4)],
                              worst_units=[dict(unit=u, slot=units[u][0], b=units[u][1], streamer=u % 32, err=unit[u]) for u in worst])
             if r0 + 1 in taps:

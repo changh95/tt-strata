@@ -385,6 +385,11 @@ constexpr bool kPle = get_named_compile_time_arg_val("ple") != 0;
 constexpr uint32_t kPleLayer = 1;
 constexpr uint32_t kPleC = 7;  // the PLE constants' ring entry: blocks of kPleViews bf16 32 x 32 views, cb_ple_c over the ring
 constexpr uint32_t cb_ple_c = 32, cb_ple_kv = 33, cb_ple_w = 34, cb_ple_p = 35, cb_ple_nc = 36, cb_ple_e = 37;
+// (the PLE round's pages: their own CB, not cb_hc_out, whose 6 pages take the GR rounds' pushes of 1 or 2: a 4- or 5-page push there
+// could cross its end (the packer and the writer address a reservation as one block))
+constexpr uint32_t cb_ple_out = 38, kPleOutPages = 5;
+// (debug, named arg ple_debug: 1 = the PLE's R update computed but not stored, its conv rows not stored)
+constexpr bool kPleDebug = get_named_compile_time_arg_val("ple_debug") != 0;
 constexpr uint32_t kPleSeg0 = 80, kPleRr0 = 88, kPleViews = 8, kPleRing = 9;
 static_assert(!kPle || kHc, "R2 D3: the PLE runs on the hyper-connections' state");
 // (cb_ple_c's pages are 64 B, the ring's unit: a view is 32 pages, a block kPleViews x 32)

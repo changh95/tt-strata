@@ -344,5 +344,37 @@
  "d3_reading": "FAILS: the PLE round itself matches the LoFi reference (V_rel ~0.3%, seg_rel <1%, ring row ~0.5%), but layer 1's attention DJ round then reads wrong P for units 20-23 (P_rel ~5, x_in rel ~1500) and R blows up (rel 1e8-2e9 vs exact); argmax_device = LoFi 0/12. Suspected: the 4 conv-row pages that alias cb_hc_S between layer 1's post-op and the DJ round. Timings stand as cost estimates; the fix is pending.",
  "d4_reading": "device router + HC: 7.512 ms; the full skeleton without QSA (router + HC + PLE + 8K head) 7.744 ms; with R4's estimate (+0.12 ms at <=2K, +0.5 ms at 262K) about 7.9-8.3 ms per token before MTP",
  "thermal": "every run started below 50 C; max 56.4 C",
- "raw": "strata-data/probes/p1/r0/d3-real12.*, d3-timing.*, d4-router.*, d4-router-ple.*"
+ "raw": "strata-data/probes/p1/r0/d3-real12.*, d3-timing.*, d4-router.*, d4-router-ple.*",
+ "fix": {
+  "cause": "the PLE round pushed its 4-5 pages into cb_hc_out (a 6-page FIFO); on streamers 20-31 layer 0 leaves the write pointer at page 4, so the push ran 128 B past the CB end into the next CB (units 20-23's DJ inputs)",
+  "change": "the PLE pages get their own CB (cb_ple_out, index 38, 5 pages, +320 B L1); hc_ss takes the out CB; triage switches RESIDENT_PLE_DEBUG, RESIDENT_HC_DUMP_CORE; unit_err for all 48 DJ units",
+  "d3_dbg_fix_3_steps": [
+   {
+    "step": 0,
+    "R_rel_vs_exact_final": 0.034213,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "layer1_attn_DJ_P_rel": 0.001372
+   },
+   {
+    "step": 1,
+    "R_rel_vs_exact_final": 0.038928,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "layer1_attn_DJ_P_rel": 0.001907
+   },
+   {
+    "step": 2,
+    "R_rel_vs_exact_final": 0.040116,
+    "argmax_device": 104,
+    "argmax_lofi": 104,
+    "layer1_attn_DJ_P_rel": 0.000821
+   }
+  ],
+  "reading": "fixed: R vs exact 3.4-4.0% (D2's band), argmax = LoFi 3/3, DJ P_rel 0.08-0.19%; the 12-step check and the router+PLE timing are re-run next",
+  "kernel_text_bytes_N32_O3": {
+   "d3": 88076,
+   "router-hc-ple-lm": 96276
+  }
+ }
 }
