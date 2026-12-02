@@ -235,5 +235,11 @@
   },
   "gate_record": "json: 95 of 96 equal to Ref A''s argmax, 1 near-tie; no wider miss: the records were written (strata-data/ref/pack-q2_0-greedy-records.jsonl)",
   "reading": "1,113 of 1,213 compared tokens equal Ref A''s argmax; 20 wider misses (0.25-0.63 nat, one 1.35 nat in document at token 24) are the device's bfloat4_b experts, as the demo's own device leaves its CPU records in 10 of 12 records. Every later start must reproduce these streams (make_run_config picks them for --pack)."
+ },
+ "G5_G8_serving_defaults": {
+  "config": "strata-data/run-configs/t2-qwen-pack-mtp4.json (make_run_config defaults: --pack ista Q2_0, --replay-records pack-q2_0-greedy-records.jsonl, --mtp 4, --prefill-slab 2048), pinned build",
+  "cmd": "taskset -c 0 tt/tools/engine_smoke.py --config ... --phases start,repeat,bitexact,stop,errors,quit",
+  "result": "ok: INFO replay=pass replay_records=13/13_records_identical (READY in 102 s); bitexact (G8): json and chat runs identical with MTP 4, fresh prefill each time; stop (cancel in 0.07 s, next request fine), errors, quit (exit 0, chips free)",
+  "raw": "strata-data/probes/p1/smoke-pack-mtp4.*"
  }
 }
