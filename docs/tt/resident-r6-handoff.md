@@ -236,3 +236,66 @@ L1 (`QWEN38_WORKER_L1_SIZE`), both in tt/patches/p1-prefill-levers, and the CPU 
    PLE ring) read back and compared with `r6_handoff` applied to the demo tensors read back. Must be exact.
 3. **One resident decode step after the hand-off against the demo's own step at P** (logits PCC, top-1). Then 256-token
    greedy agreement against the demo decode, and G5 / G7.
+
+### 8.8 Prefix reuse (multi-turn) with the resident decode
+**Why it matters.** Strata's server reuses the committed prefix across turns through the protocol's repeat path
+(engine_smoke "repeat": `RESUME n`, `DONE reused = n`), and G8 includes it. "Reuse off" would mean a full re-prefill every turn,
+for example about 3-4 s for an 8K conversation instead of only its new tokens.
+
+**What must be valid at the reuse boundary B** (the committed position the next prompt extends from):
+- **QSA rows below B** (KV, compressed keys, the open block's raw keys): valid already. The resident writes the demo's caches
+  in place (§4.3), and a demo chunk starting at a 32-aligned position reads only rows below it (chunks use neither the
+  staging tile nor the ring).
+- **GDN fp32 states, GDN conv history, PLE history:** after decode they are in the resident's layout (`state_t`, `hist_t`, the PLE
+  ring). The demo's prefill seeds its chunk carry from the demo's generic state (`demo:ttnn/layer.py:1292-1317`): the
+  recurrent state in place, conv ring slots 1..3 at phase 0, PLE slots 0..8. So these must be back in the demo's layout at B.
+- **Host:**
+  - the committed tokens (prompt + generated; the engine tracks them, since the session's `committed` is stale in this mode);
+  - the n-gram context after B;
+  - the demo position scalar = B.
+- **B must be 32-aligned:** demo chunks start at P % 32 == 0. The resident teacher-forces the next prompt's first tokens from
+  the end of the last turn up to the next multiple of 32 (at most 31 steps), then hands the state back.
+
+**Options:**
+- **(a) Reverse hand-off at B,** done lazily: only when the next request extends the prefix.
+  - **GDN:** the same 36 page-copy jobs in reverse (resident pages c·192 .. c·192+191 to the demo's pages 0..191), bank-local,
+    28.3 MB per chip: about 0.2-1 ms (DRAM bound 0.12 ms).
+  - **Conv:** gather the resident's `hist_t` by `hist_index` into demo slots 1..3. The ring slot of age a at B is
+    (B + a) % 3. The demo slots are row 0 of each TILE slot, at phase 0 because B % 32 == 0.
+    - Size: 553 KB per chip; about 0.1 ms with a small kernel, or 1-2 ms with eager ops.
+    - Kernel needed: `hist_scatter.cpp`'s gather form handles only one target row in rows mode (`res:prefill/kernels/hist_scatter.cpp:16-19`),
+      so batch 1 needs a new small gather kernel.
+  - **PLE:** ring slot (B − 9 + i) % 9 to demo slot i (TILE [1,1,4,640]): 46 KB per chip, about 0.2-0.5 ms with eager ops.
+  - **Host writes:** `conv_phase` = 0, the position scalar = B, the session's committed tokens and n-gram context.
+  - **Cost per extending request:** about 1-4 ms on the device. Add the alignment steps (about 16 on average; about 0.1 s at
+    6 ms per resident step) and the forward hand-off after the new prefill (§4.1). It does not grow with the answer length.
+- **(b) The demo reads the resident's layout.** The GDN state is page-identical on both sides (§3, row 1), so the clean form is
+  shared buffers:
+  - the resident's GDN reader takes per-layer base addresses (36 runtime args per head core) and uses the demo's 36 recurrent
+    tensors in place;
+  - this removes the GDN copy in both directions and 28 MB of DRAM per chip;
+  - conv and PLE still need their small copies both ways.
+  - **Cost:** a resident kernel change (an address table in the GDN reader), plus (a)'s conv and PLE gathers. It saves only
+    about 0.2-1 ms per hand-off each way. Worth it if the resident's GDN reader changes anyway.
+- **(c) Re-prefill only the generated tail.**
+  - Keep the demo's state at the prompt end P. That needs the demo's own hand-off at P (version 1, not 2): +32-46 ms eager, or
+    a few ms traced (e2).
+  - The next turn prefills [the last prompt token + the generated tokens + the new tokens] from P.
+  - The QSA rows the resident wrote for the generated tokens are written again by the prefill (same tokens; prefill and
+    decode forms agree within tolerance, not bitwise).
+  - **Cost per turn:** the tail's prefill (about 0.1 s per 256 generated tokens, 0.5-1 s for 2,000), plus the alignment of P
+    through the demo's forced steps, which need the demo's decode traces (resident mode would otherwise skip them). Simple,
+    but it grows with the answer length.
+
+**Recommendation: (a), lazily at the start of an extending request.** It costs a few ms plus the alignment steps whatever the
+answer length, and the demo prefill stays unchanged (it seeds from its generic state as today). It needs:
+- a batch-1 `hist_t` gather: a new kernel file in tt/resident, or the resident agent extends `hist_scatter`'s gather;
+- a session entry `prefill_external(tokens, extend_from=B)`: a demo patch with no reset, starting at B, with the caller doing
+  the alignment;
+- the engine's committed-token bookkeeping for `RESUME` / `DONE reused`.
+
+**Snapshot reuse** (a regenerated answer to the same prompt): the resident keeps its own prompt-end snapshot (`snapshot_slot` /
+`restore_slot`, `res:model.py:2978-3100`), and the QSA rows below P stay valid. Restore, plus (a) when a prefill follows.
+
+**Check:** G8's repeat path (engine_smoke "repeat") with reuse on against a full re-prefill. The streams must agree within the
+decode's tie and ulp tolerance, and the reused count must be reported.
