@@ -28,6 +28,7 @@ No rebuild is needed for 0001-0006 and 0008-0009 (Python only). 0007 adds two da
 | 0013 | Device check: bucket vs full-width sparse indices | test only | - |
 | 0014 | Fix for 0012: score a slice of the cache prefix (a view cannot shrink the volume) | with 0012 | - |
 | 0015 | Device diagnosis of bucket vs full-width differences (ties or not) | test only | - |
+| 0016 | `prefill_external(..., extend_from=B)`: continue a prefix the external (resident) decode holds, for prefix reuse (R6 doc 8.8) | with `QWEN38_PREFILL_HANDOFF=external` | off |
 
 The demo's switches default off; the run-config turns all of them on with this tree (`tt/serve/make_run_config.py` DEMO_LEVERS, 2026-12-03).
 

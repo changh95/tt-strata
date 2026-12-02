@@ -1,0 +1,222 @@
+From 042133faa1797e8c728e3fba375c3f1cb4ae5718 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 05:19:54 +0900
+Subject: [PATCH] qwen38 chat session: prefill_external(..., extend_from=B)
+ continues a prefix the external decode holds, opt-in
+
+Prefix reuse with an external decode (tt-strata docs/tt/resident-r6-handoff.md 8.8, option a): the first
+B tokens are on the device and the caller has put the demo's own decode state back at B (GDN recurrent
+states, GDN conv ring at phase 0, PLE slots, device position); the QSA caches below B are the external
+decode's, written in place. prefill_external(token_ids, extend_from=B, ple_context=...) then skips the
+reset: it checks the device position is B, takes token_ids[:B] as committed and the caller's n-gram
+context, clears the chain's external-hand-off mark (the decode state is the demo's again), and chunk-
+prefills token_ids[B:-1] (the chunks seed their carry from the generic state as after any decode), ending
+at the drain as a new external prefill does. B must be a multiple of 32 with at least 16 prompt tokens
+after it before the last; shorter extensions are refused (the external decode teacher-forces them).
+Behind QWEN38_PREFILL_HANDOFF=external; extend_from=None keeps the new-prompt path unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../qwen38_flash_next/docs/PREFILL.md         |  7 ++
+ ...test_prefill_external_handoff_no_device.py | 64 +++++++++++++++
+ .../tools/qwen38_chat_session.py              | 79 ++++++++++++++++---
+ 3 files changed, 140 insertions(+), 10 deletions(-)
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+index 7946c137fc9..7e36105da6d 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+@@ -94,6 +94,13 @@ to take over from them; the returned position P is where it runs the last prompt
+ to run on such a state (`Qwen38TracedChain.require_demo_handoff`) until a reset, and the next `complete` resets. Prompts
+ too short for the chunked prefill return None after the reset. `complete` keeps the hand-off whatever the switch says.
+ 
++`prefill_external(token_ids, extend_from=B, ple_context=...)` continues a prompt whose first B tokens are on the device
++(prefix reuse with an external decode): the caller has put the demo's decode state back at B (the GDN recurrent states,
++the GDN conv ring at phase 0, the PLE slots, the device position) and the QSA caches below B are the external decode's,
++written in place. Nothing is reset; B must be a multiple of 32 with at least 16 prompt tokens after it before the last
++one (shorter extensions stay on the external decode), and the chunks seed their carry from the generic state as after
++any decode, then prefill `token_ids[B:-1]` and end at the drain as above.
++
+ ## Scored-block buckets (long allocated contexts)
+ 
+ The QSA indexer scores every allocated compressed block: a prompt of any length on a 262,144-token build pays for
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_handoff_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_handoff_no_device.py
+index 5632d2292b0..f8755cfb59f 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_handoff_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_handoff_no_device.py
+@@ -200,3 +200,67 @@ def test_prefill_external_poisons_the_session_on_a_device_failure(expect_error,
+     with expect_error(RuntimeError):  # allow-pytest.raises: pure contract test
+         session.prefill_external(list(range(100)))
+     assert session.poisoned
++
++
++def _extending_session(monkeypatch, log, position=64):
++    chain = SimpleNamespace(external_handoff=33, position=lambda: (log.append("position read"), position)[1])
++    session = _session(monkeypatch, log, chain)
++    session.snapshot = "prompt-end snapshot"
++    session.committed, session.ple_context = [9] * 40, (1, 2)
++    session.committed_vision, session.last_finish, session.row_token = (), "length", 7
++    monkeypatch.setenv("QWEN38_PREFILL_HANDOFF", "external")
++
++    def chunked(token_ids, following, should_stop, vision=None, *, handoff="demo", **kwargs):
++        log.append(("chunked", list(token_ids), following, handoff, chain.external_handoff, list(session.committed)))
++        return SimpleNamespace(position=len(session.committed) + len(token_ids))
++
++    session._prefill_chunked = chunked
++    return session, chain
++
++
++def test_prefill_external_extends_from_the_restored_state_without_a_reset(monkeypatch) -> None:
++    """R6 prefix reuse (docs R6 8.8 option a): the first B tokens are on the device and the decode state was put back at
++    B; no reset, the committed prefix and the n-gram context are the caller's, the chain may run a chunk again, and the
++    chunked prefill takes tokens B .. the one before the last."""
++
++    log = []
++    session, chain = _extending_session(monkeypatch, log, position=64)
++    tokens = list(range(500, 600))
++    result = session.prefill_external(tokens, extend_from=64, ple_context=(562, 563))
++    assert result.position == 64 + 35 and "session_reset" not in log
++    assert log == ["position read", ("chunked", tokens[64:-1], tokens[-1], "external", None, tokens[:64])]
++    assert session.committed == tokens[:64] and session.ple_context == (562, 563)
++    assert session.snapshot is None and session.row_token is None and session.last_finish is None
++    assert not session.poisoned
++
++
++def test_prefill_external_refuses_an_extension_it_cannot_run(expect_error, monkeypatch) -> None:
++    log = []
++    session, _chain = _extending_session(monkeypatch, log, position=64)
++    tokens = list(range(500, 600))
++    for kwargs in (
++        dict(extend_from=60),  # not a multiple of 32
++        dict(extend_from=0),
++        dict(extend_from=True),
++        dict(extend_from=96),  # 3 tokens left before the last: too few for the chunked prefill
++        dict(extend_from=99),
++        dict(extend_from=64, ple_context=(1, 2, 3)),
++        dict(ple_context=(1, 2)),  # a new prompt starts from the reset context
++    ):
++        with expect_error(session_module.Qwen38ChatRequestError):  # allow-pytest.raises: pure contract test
++            session.prefill_external(tokens, **kwargs)
++    assert log == [] and not session.poisoned
++    monkeypatch.delenv("QWEN38_PREFILL_HANDOFF")
++    with expect_error(session_module.Qwen38ChatRequestError):  # allow-pytest.raises: pure contract test
++        session.prefill_external(tokens, extend_from=64)
++
++
++def test_prefill_external_extension_checks_the_restored_position(expect_error, monkeypatch) -> None:
++    """The device position must be B (the caller restored it): a mismatch stops before any chunk and poisons the
++    session, as any device-section failure does."""
++
++    log = []
++    session, chain = _extending_session(monkeypatch, log, position=96)
++    with expect_error(session_module.Qwen38ChatChainError):  # allow-pytest.raises: pure contract test
++        session.prefill_external(list(range(500, 600)), extend_from=64)
++    assert log == ["position read"] and chain.external_handoff == 33 and session.poisoned
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+index a447835ba48..eee47112fea 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+@@ -1351,17 +1351,33 @@ class Qwen38ChatSession:
+         self.committed_vision = ()
+ 
+     def prefill_external(
+-        self, token_ids: Sequence[int], should_stop: Callable[[], str | None] | None = None
++        self,
++        token_ids: Sequence[int],
++        should_stop: Callable[[], str | None] | None = None,
++        *,
++        extend_from: int | None = None,
++        ple_context: tuple[int, int] | None = None,
+     ) -> Qwen38PrefillResult | None:
+-        """R6 (``QWEN38_PREFILL_HANDOFF=external``): reset, chunk-prefill all but the last prompt token, and end at the
+-        drain without the demo's hand-off, for an external decode (the resident engine) to take the state over.
++        """R6 (``QWEN38_PREFILL_HANDOFF=external``): chunk-prefill all but the last prompt token and end at the drain
++        without the demo's hand-off, for an external decode (the resident engine) to take the state over.
+ 
+         Returns the driver's result: ``position`` P is where the external decode runs the last prompt token, the
+         session's ``ple_context`` is the n-gram context after the prefilled ones. The generic state holds the chunks'
+         commits (GDN states, KV and compressed caches) and ``chain.chunk_state`` the carries (GDN and PLE history rows,
+-        kept KV and raw keys). None when the prompt is too short for the chunked prefill: the device is reset and the
+-        external decode teacher-forces the whole prompt. Text prompts only. Until the next reset the chain refuses the
+-        demo's own decode, and the next ``complete`` resets."""
++        kept KV and raw keys). Text prompts only. Until the next reset or extension the chain refuses the demo's own
++        decode, and the next ``complete`` resets.
++
++        ``extend_from`` None: a new prompt. The device is reset first; None is returned when the prompt is too short
++        for the chunked prefill (the external decode teacher-forces it from the reset state).
++
++        ``extend_from`` B (prefix reuse, docs R6 8.8 option a): ``token_ids[:B]`` are already on the device and the
++        caller has put the demo's own decode state back at B (the GDN recurrent states, the GDN conv ring at phase 0,
++        the PLE slots, the device position B); the QSA caches below B are the ones the external decode wrote in place.
++        B must be a multiple of 32 (a chunk starts there: the caller teacher-forces the tokens up to it on the external
++        decode) and below the prompt's last token; ``ple_context`` is the n-gram context after the B tokens. Nothing is
++        reset: the chunks seed their carry from the generic state as after any decode (``reset_chunk_state_inplace`` or
++        the traced seed), and prefill ``token_ids[B:-1]``. An extension too short for the chunked prefill is refused:
++        the external decode teacher-forces it instead, with no state handed back."""
+ 
+         if prefill_handoff_mode() != "external":
+             raise Qwen38ChatRequestError("prefill_external needs QWEN38_PREFILL_HANDOFF=external")
+@@ -1374,13 +1390,56 @@ class Qwen38ChatSession:
+             raise Qwen38ChatRequestError(
+                 f"context_length_exceeded: prompt {len(token_ids)} tokens leave no room under the limit {self.context_limit}"
+             )
++        if extend_from is None:
++            if ple_context is not None:
++                raise Qwen38ChatRequestError(
++                    "a new prompt starts from the reset n-gram context: pass ple_context only with extend_from"
++                )
++        else:
++            if isinstance(extend_from, bool) or type(extend_from) is not int or extend_from <= 0:
++                raise Qwen38ChatRequestError(f"extend_from must be a positive int, got {extend_from!r}")
++            if extend_from % CHUNK_ROWS:
++                raise Qwen38ChatRequestError(
++                    f"extend_from {extend_from} is not a multiple of {CHUNK_ROWS}: teacher-force up to one on the external decode"
++                )
++            if extend_from >= len(token_ids) - 1:
++                raise Qwen38ChatRequestError(
++                    f"extend_from {extend_from} leaves no prompt token to prefill before the last of {len(token_ids)}"
++                )
++            if len(token_ids) - 1 - extend_from < CHUNK_PREFILL_MIN_ROWS:
++                raise Qwen38ChatRequestError(
++                    f"{len(token_ids) - 1 - extend_from} tokens after {extend_from} are too few for the chunked prefill "
++                    f"(at least {CHUNK_PREFILL_MIN_ROWS}): teacher-force them on the external decode"
++                )
++            if ple_context is not None and (
++                not isinstance(ple_context, tuple)
++                or len(ple_context) != 2
++                or any(type(value) is not int or not 0 <= value < VOCAB_SIZE for value in ple_context)
++            ):
++                raise Qwen38ChatRequestError(f"ple_context must be None or two vocabulary ids, got {ple_context!r}")
+         if self.poisoned:
+             raise Qwen38ChatChainError("session is poisoned by an earlier device failure")
+         try:
+-            self.reset()
+-            if self.chunk_prefill_rows(len(token_ids) - 1) < CHUNK_PREFILL_MIN_ROWS:
+-                return None
+-            result = self._prefill_chunked(token_ids[:-1], token_ids[-1], should_stop, handoff="external")
++            if extend_from is None:
++                self.reset()
++                if self.chunk_prefill_rows(len(token_ids) - 1) < CHUNK_PREFILL_MIN_ROWS:
++                    return None
++            else:
++                # The caller put the decode state back at B (the docstring): the chain may run a chunk on it again.
++                position = self.chain.position()
++                if position != extend_from:
++                    raise Qwen38ChatChainError(
++                        f"extend_from {extend_from}: the device position is {position} (put the decode state back first)"
++                    )
++                self.chain.external_handoff = None
++                self.snapshot = None  # the prompt-end snapshot no longer matches the device
++                self.committed = token_ids[:extend_from]
++                self.committed_vision = ()
++                self.ple_context = ple_context
++                self.last_finish = None
++                self.row_token = None
++            start = 0 if extend_from is None else extend_from
++            result = self._prefill_chunked(token_ids[start:-1], token_ids[-1], should_stop, handoff="external")
+             self.row_unconsumed = False
+             return result
+         except BaseException:
+-- 
+2.43.0
+
