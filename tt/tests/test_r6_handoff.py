@@ -396,10 +396,8 @@ def test_a_decode_step_from_the_handed_off_state(monkeypatch, variant, low, high
     assert low <= pcc <= high, f"{variant}: PCC {pcc}"
 
 
-@pytest.mark.xfail(strict=True, reason="engine hook (R4/R6): the resident's RoPE table (rope_compact: fp64 angles) differs from the demo's "
-                                       "per-position fp32 path in the last bf16 bit at most positions; K rows written by the demo prefill and "
-                                       "the resident's Q must use one table. Remove this mark when the engine takes the demo's rows.")
 def test_the_resident_rope_table_is_the_demos():
+    """(R4: rope_compact takes the demo's per-position fp32 path for Flash-Next, model.rope_angles)"""
     torch = pytest.importorskip("torch")
     M = _resident()
     positions = [1000, 32767, 131071, 262143]

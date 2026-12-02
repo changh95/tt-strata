@@ -143,18 +143,45 @@ def build(kernel: dict, work: Path) -> dict:
     return out
 
 
+def program_kernel(kd) -> dict:
+    """one KernelDescriptor of chip 0's program as build() takes it"""
+    if type(kd.config).__name__ == "ComputeConfigDescriptor":
+        kind = "compute"
+    else:
+        kind = "brisc" if "RISCV_0" in str(kd.config.processor) else "ncrisc"
+    opt = kd.opt_level.name if getattr(kd, "opt_level", None) is not None else ("O3" if kind == "compute" else "O2")
+    noc = 0
+    if kind != "compute":
+        noc = 0 if "RISCV_0" in str(kd.config.noc) else 1
+    return dict(src=str(kd.kernel_source), ct=list(kd.compile_time_args), named=[tuple(x) for x in kd.named_compile_time_args],
+                defines=[tuple(x) for x in kd.defines], kind=kind, noc=noc, opt=opt)
+
+
 def streamer_kernels(model) -> list:
     """chip 0's streamer reader / writer / compute (the program's kernels 0, 1, 2) as build() takes them"""
     pd = model.mesh_pds[0].programs[0]
+    return [program_kernel(pd.kernels[k]) for k in range(3)]
+
+
+# (tt-strata P1 R4) the other core groups of the program, by kernel source and define: each core's kernels share its kernel config
+# buffer (the TT_FATAL sizes the program's buffer by its largest group, program.cpp:3861-3874)
+CORE_GROUPS = {
+    "hub": (("mlp_hub.cpp", None), ("hub_compute.cpp", None)),
+    "gdn_head": (("gdn_head_reader.cpp", None), ("gdn_head_writer.cpp", None), ("gdn_head_compute.cpp", None)),
+    "attn_chunk": (("attn_worker_reader.cpp", None), ("attn_worker_writer.cpp", None), ("attn_worker_compute.cpp", "ATTN_CHUNK_CORE")),
+    "attn_tail": (("attn_worker_reader.cpp", None), ("attn_worker_writer.cpp", None), ("attn_worker_compute.cpp", "ATTN_TAIL_CORE")),
+    "attn_leader": (("attn_leader_reader.cpp", None), ("attn_leader_writer.cpp", None), ("attn_leader_compute.cpp", None)),
+}
+
+
+def group_kernels(model, group: str) -> list:
+    pd = model.mesh_pds[0].programs[0]
     out = []
-    for k, kind in enumerate(("ncrisc", "brisc", "compute")):
-        kd = pd.kernels[k]
-        opt = kd.opt_level.name if getattr(kd, "opt_level", None) is not None else ("O3" if kind == "compute" else "O2")
-        noc = 0
-        if kind != "compute":
-            noc = 0 if "RISCV_0" in str(kd.config.noc) else 1
-        out.append(dict(src=str(kd.kernel_source), ct=list(kd.compile_time_args), named=[tuple(x) for x in kd.named_compile_time_args],
-                        defines=[tuple(x) for x in kd.defines], kind=kind, noc=noc, opt=opt))
+    for src, define in CORE_GROUPS[group]:
+        for kd in pd.kernels:
+            if Path(str(kd.kernel_source)).name == src and (define is None or define in [d[0] for d in kd.defines]):
+                out.append(program_kernel(kd))
+                break
     return out
 
 
@@ -169,6 +196,7 @@ def main(argv=None) -> int:
     ap.add_argument("--pack-layers", default="24")
     ap.add_argument("--grid-x", type=int, default=11)
     ap.add_argument("--keep", help="build directory to keep (default: a temporary one)")
+    ap.add_argument("--groups", default="streamer", help="core groups to size: streamer, " + ", ".join(CORE_GROUPS))
     ap.add_argument("--out")
     ns = ap.parse_args(argv)
     r2_check.cpu_quantize_everywhere()
@@ -193,13 +221,17 @@ def main(argv=None) -> int:
                         kind = {"timing": "shared", "router": "router", "r1": "r1"}[parts[0]]
                         model = r2_check.timing_model(mesh, sub, parts[1] == "hc", kind, lm=8192 if "lm" in parts else 0,
                                                       ple="ple" in parts)[0]
-                    kernels = streamer_kernels(model)
+                    groups = {g: (streamer_kernels(model) if g == "streamer" else group_kernels(model, g)) for g in ns.groups.split(",")}
                     del model
-                sizes = {}
-                for k in kernels:
-                    sizes.update(build(k, work_root / re.sub(r"\W", "_", name)))
-                total = sum(sizes.values())
-                row.update(sizes, text=total, budget=CONFIG_BUFFER - NON_TEXT, margin=CONFIG_BUFFER - NON_TEXT - total, ok=True)
+                for g, kernels in groups.items():
+                    sizes = {}
+                    for k in kernels:
+                        sizes.update(build(k, work_root / re.sub(r"\W", "_", name) / g))
+                    total = sum(sizes.values())
+                    key = "" if g == "streamer" else f"{g}_"
+                    row.update({f"{key}{p}": v for p, v in sizes.items()})
+                    row.update({f"{key}text": total, f"{key}margin": CONFIG_BUFFER - NON_TEXT - total})
+                row.update(budget=CONFIG_BUFFER - NON_TEXT, ok=True)
             except Exception as e:  # noqa: BLE001  (report every config)
                 row.update(ok=False, error=f"{type(e).__name__}: {e}"[:1500])
             rows.append(row)

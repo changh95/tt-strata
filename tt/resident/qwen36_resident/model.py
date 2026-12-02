@@ -37,6 +37,7 @@ from qwen36_resident.common import (
     bfp2_round,
     EPS,
     HIDDEN,
+    MODEL,
     HIDDEN_REAL,
     GDN_OUT_SIGMOID,
     INTER,
@@ -466,9 +467,19 @@ def moe_act_offset(dst, src, ring=8):
     raise ValueError(src)
 
 
-def rope_tables(pos):
+def rope_angles(pos):
+    """[len(pos), ROT / 2] the rotary angles of positions `pos` (a list or tensor). Flash-Next (tt-strata P1 R4): the demo's per-position
+    fp32 path (mrope.rope_row: fp32 inverse frequencies, the fp32 product position x frequency; tt/resident/r6_handoff.rope_rows), so the
+    resident's Q / new K rows and the K rows the demo prefill wrote use one table. The 27B: fp64 angles, as before."""
+    if MODEL == "flashnext":
+        inv = 1.0 / (float(ROPE_THETA) ** (torch.arange(0, ROT, 2, dtype=torch.float32) / ROT))
+        return torch.outer(torch.as_tensor(pos, dtype=torch.float32).reshape(-1), inv)
     inv = 1.0 / ROPE_THETA ** (torch.arange(0, ROT, 2, dtype=torch.float64) / ROT)
-    ang = pos * inv
+    return torch.as_tensor(pos, dtype=torch.float64).reshape(-1)[:, None] * inv
+
+
+def rope_tables(pos):
+    ang = rope_angles([pos])[0]
     return torch.cos(ang).float(), torch.sin(ang).float()
 
 
@@ -904,8 +915,7 @@ def tile_bytes_rows_replicated(v):
 def rope_compact(n):
     """[n, ROT] uint16: for positions 0..n-1 the bf16 bits of rope_tables' cos (ROT / 2) then sin (ROT / 2), the
     rope table the feeding hub expands (mlp_hub.cpp expand_rope; 128 B per position)"""
-    inv = 1.0 / ROPE_THETA ** (torch.arange(0, ROT, 2, dtype=torch.float64) / ROT)
-    ang = torch.arange(n, dtype=torch.float64)[:, None] * inv
+    ang = rope_angles(torch.arange(n))
     cos, sin = torch.cos(ang).float(), torch.sin(ang).float()
     return torch.cat([cos, sin], dim=1).bfloat16().view(torch.int16).numpy().astype(np.uint16)
 
