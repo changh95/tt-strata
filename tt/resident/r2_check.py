@@ -743,8 +743,18 @@ def timing_model(mesh, ns, hc_on: bool, kind: str = "shared", lm: int = 0, ple: 
     gc, ac, mc = 3, 2, 4
     w = random_weights(d, gc, ac, mc)
     xs = x_seq(4, HIDDEN)
-    st = State(d, gc, ac, 37, 256, seed=11)
-    ref = copy.deepcopy(st)
+    # (R4.3: --start-pos / --max-pos — past 4,096 positions no host KV images: the device caches start zeroed)
+    P0, maxp = getattr(ns, "start_pos", 0) or 37, getattr(ns, "max_pos", 256)
+    st = State(d, gc, ac, P0, maxp, seed=11, kv=maxp <= 4096)
+    import qwen36_resident.model as model_mod
+    if model_mod.QSA_INPLACE and st.ring is None:
+        # (R4.3: random compressed keys for the complete blocks — the scores and the selection see spread values, every chip alike)
+        g = torch.Generator().manual_seed(12)
+        comp = torch.zeros(maxp // 4 + 32, model_mod.QID)
+        comp[: P0 // 4] = model_mod.bf16(torch.randn(P0 // 4, model_mod.QID, generator=g))
+        st.ring = [[torch.zeros(32, model_mod.QID) for _ in range(d.n)] for _ in range(ac)]
+        st.comp = [[comp for _ in range(d.n)] for _ in range(ac)]
+    ref = st if maxp > 4096 else copy.deepcopy(st)
     if kind == "r1":
         moe = None
     elif kind == "router":

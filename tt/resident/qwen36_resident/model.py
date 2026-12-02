@@ -569,9 +569,12 @@ class State:
             self.V.append(vs)
         # (R4.1b-2, QSA in place: per copy and chip the raw-key ring [32, 128] (rows 4 .. zero) and the compressed index cache
         # [max_pos / 4 + 32, 128], bf16, zero — the demo's layouts)
-        self.ring = [[torch.zeros(TILE, QID) for _ in range(d.n)] for _ in range(attn_copies)] if QSA_INPLACE else None
+        # (kv=False: none — the device's start zeroed, R4.3's long-context timing)
+        self.ring = [[torch.zeros(TILE, QID) for _ in range(d.n)] for _ in range(attn_copies)] if QSA_INPLACE and kv else None
         self.comp = (
-            [[torch.zeros(max_pos // QRATIO + TILE, QID) for _ in range(d.n)] for _ in range(attn_copies)] if QSA_INPLACE else None
+            [[torch.zeros(max_pos // QRATIO + TILE, QID) for _ in range(d.n)] for _ in range(attn_copies)]
+            if QSA_INPLACE and kv
+            else None
         )
         self.qsa_last = {}  # (R4.2a: torch_step's q' and block scores per (copy, chip) of the last step)
 
@@ -1713,9 +1716,15 @@ class ResidentModel:
             # (R4.1b-2: the raw-key rings [copies * 32, 128] and compressed caches [copies * T * 32, 128] per chip, bf16 tiles; T the
             # compressed cache's tile rows per copy: max_pos / 4 + 32 rows, the demo's)
             self.qsa_T = (self.qsa_rows // QRATIO + TILE) // TILE
-            self.ring_t, self.comp_t = (settled(t) for t in self._qsa_index_tensors(sts[0], device=mesh, memory_config=dram))
-            # (R4.2a: the block scores' debug buffer, one bf16 tile per compressed tile row of each copy, row 0 the scores)
-            self.qsa_scores_t = settled(
+            if sts[0].ring is None:  # (R4.3: no host images — zero-filled on device)
+                self.ring_t = device_zeros(mesh, [attn_copies * TILE, QID], ttnn.bfloat16, dram)
+                self.comp_t = device_zeros(mesh, [attn_copies * self.qsa_T * TILE, QID], ttnn.bfloat16, dram)
+            else:
+                self.ring_t, self.comp_t = (settled(t) for t in self._qsa_index_tensors(sts[0], device=mesh, memory_config=dram))
+            # (R4.2a: the block scores' debug buffer, one bf16 tile per compressed tile row of each copy, row 0 the scores; R4.3:
+            # RESIDENT_QSA_DEBUG=0 leaves it and the list's out — 0 addresses, the kernels skip the writes)
+            qsa_dbg = os.environ.get("RESIDENT_QSA_DEBUG", "1") == "1"
+            self.qsa_scores_t = None if not qsa_dbg else settled(
                 ttnn.from_torch(
                     torch.zeros(d.n * attn_copies * self.qsa_T * TILE, TILE),
                     dtype=ttnn.bfloat16,
@@ -1734,7 +1743,7 @@ class ResidentModel:
             self.qsa_sel_w_t = l1(
                 torch.zeros(WORKERS, 768, dtype=torch.int32), work_grid, [1, 768], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             )
-            self.qsa_list_t = settled(
+            self.qsa_list_t = None if not qsa_dbg else settled(
                 ttnn.from_torch(
                     torch.zeros(d.n * attn_copies, 512, dtype=torch.int32),
                     dtype=ttnn.uint32,
@@ -2870,7 +2879,7 @@ class ResidentModel:
                             [self.ring_t.buffer_address(), self.comp_t.buffer_address(), self.qsa_T] if is_tail and QSA_INPLACE else []
                         )
                         # (R4.2a: the block scores' debug buffer; a chunk worker's with T)
-                        + ([self.qsa_scores_t.buffer_address()] if QSA_INPLACE else [])
+                        + ([self.qsa_scores_t.buffer_address() if self.qsa_scores_t is not None else 0] if QSA_INPLACE else [])
                         + ([self.qsa_T] if QSA_INPLACE and not is_tail else [])
                         # (R4.2b: the leader's selection buffer, the workers' receive buffer)
                         + (
@@ -2898,7 +2907,7 @@ class ResidentModel:
                         [
                             self.qsa_sel_lead_t.buffer_address(),
                             self.qsa_sel_w_t.buffer_address(),
-                            self.qsa_list_t.buffer_address(),
+                            self.qsa_list_t.buffer_address() if self.qsa_list_t is not None else 0,
                         ]
                         if QSA_INPLACE
                         else []
@@ -2997,8 +3006,8 @@ class ResidentModel:
             )
             io += [taps_t, sub["hist"], sub["state"], norm_t, qw_t, kw_t, sub["K"]]
             io += ([] if sub["V"] is sub["K"] else [sub["V"]]) + [sub["tok"]]  # (R4.1b: one [V | K] tensor)
-            io += [self.ring_t, self.comp_t, ikw_t, iqw_t, self.qsa_scores_t] if QSA_INPLACE else []  # (R4.1b-2, R4.2a)
-            io += [self.qsa_list_t] if QSA_INPLACE else []  # (R4.2b)
+            io += [self.ring_t, self.comp_t, ikw_t, iqw_t] if QSA_INPLACE else []  # (R4.1b-2, R4.2a)
+            io += [t for t in (self.qsa_scores_t, self.qsa_list_t) if t is not None] if QSA_INPLACE else []  # (R4.2a / b debug)
             io += self._keep
             if lm_head:
                 io += [sub["logits"]] + ([sub["argmax"]] if sub["argmax"] is not None else [])

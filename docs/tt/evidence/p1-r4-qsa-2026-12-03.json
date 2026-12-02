@@ -789,5 +789,152 @@
   "reading": "the device list equals fn_qsa.select(tie='low') on the device's own scores on all 4 chips every step, ascending, nothing missing or extra; real weights put 14-31 zero ties at the threshold, the crafted case 234-245",
   "timing_48_layers_traced_ms (P~37, no selection)": 7.331,
   "raw": "strata-data/probes/p1/r0/r42b-qsa12.*, r42b-ties.*, r42b-timing.*"
+ },
+ "r42c": {
+  "what": "sparse QSA attention over the device's top-512 list (P >= 2051): chunk workers read the listed blocks' [V|K] rows, the tail its own tile's listed blocks plus the open rows; the dense path (P < 2051) skips q', scores and selection and moves the indexer upkeep back after the partial; torch_step attends over the same rows",
+  "real_P2100": {
+   "steps": [
+    {
+     "step": 0,
+     "R_rel_vs_exact": 0.034223,
+     "R_rel_vs_lofi": 0.007807,
+     "logits_rel_vs_lofi": 0.012652,
+     "ties_at_threshold": 24
+    },
+    {
+     "step": 1,
+     "R_rel_vs_exact": 0.038938,
+     "R_rel_vs_lofi": 0.006788,
+     "logits_rel_vs_lofi": 0.0097,
+     "ties_at_threshold": 15
+    },
+    {
+     "step": 2,
+     "R_rel_vs_exact": 0.040098,
+     "R_rel_vs_lofi": 0.009312,
+     "logits_rel_vs_lofi": 0.033197,
+     "ties_at_threshold": 14
+    },
+    {
+     "step": 3,
+     "R_rel_vs_exact": 0.043065,
+     "R_rel_vs_lofi": 0.012712,
+     "logits_rel_vs_lofi": 0.02449,
+     "ties_at_threshold": 28
+    },
+    {
+     "step": 4,
+     "R_rel_vs_exact": 0.034813,
+     "R_rel_vs_lofi": 0.010438,
+     "logits_rel_vs_lofi": 0.013503,
+     "ties_at_threshold": 28
+    },
+    {
+     "step": 5,
+     "R_rel_vs_exact": 0.055303,
+     "R_rel_vs_lofi": 0.009958,
+     "logits_rel_vs_lofi": 0.020451,
+     "ties_at_threshold": 22
+    },
+    {
+     "step": 6,
+     "R_rel_vs_exact": 0.046113,
+     "R_rel_vs_lofi": 0.010277,
+     "logits_rel_vs_lofi": 0.017457,
+     "ties_at_threshold": 21
+    },
+    {
+     "step": 7,
+     "R_rel_vs_exact": 0.058195,
+     "R_rel_vs_lofi": 0.015248,
+     "logits_rel_vs_lofi": 0.023733,
+     "ties_at_threshold": 28
+    },
+    {
+     "step": 8,
+     "R_rel_vs_exact": 0.055316,
+     "R_rel_vs_lofi": 0.007218,
+     "logits_rel_vs_lofi": 0.013692,
+     "ties_at_threshold": 19
+    },
+    {
+     "step": 9,
+     "R_rel_vs_exact": 0.046176,
+     "R_rel_vs_lofi": 0.010316,
+     "logits_rel_vs_lofi": 0.023857,
+     "ties_at_threshold": 24
+    },
+    {
+     "step": 10,
+     "R_rel_vs_exact": 0.039271,
+     "R_rel_vs_lofi": 0.008768,
+     "logits_rel_vs_lofi": 0.014341,
+     "ties_at_threshold": 31
+    },
+    {
+     "step": 11,
+     "R_rel_vs_exact": 0.054073,
+     "R_rel_vs_lofi": 0.008733,
+     "logits_rel_vs_lofi": 0.016649,
+     "ties_at_threshold": 23
+    }
+   ],
+   "list_equal_all_chips_all_steps": true,
+   "argmax_eq_lofi": "12/12",
+   "argmax_eq_exact": "10/12"
+  },
+  "tie_heavy_300_nonzero": {
+   "steps": [
+    {
+     "step": 0,
+     "R_rel_vs_exact": 0.034223,
+     "R_rel_vs_lofi": 0.007811,
+     "logits_rel_vs_lofi": 0.012087,
+     "ties_at_threshold": 238
+    },
+    {
+     "step": 1,
+     "R_rel_vs_exact": 0.038939,
+     "R_rel_vs_lofi": 0.006783,
+     "logits_rel_vs_lofi": 0.009551,
+     "ties_at_threshold": 234
+    },
+    {
+     "step": 2,
+     "R_rel_vs_exact": 0.040092,
+     "R_rel_vs_lofi": 0.009308,
+     "logits_rel_vs_lofi": 0.032853,
+     "ties_at_threshold": 237
+    },
+    {
+     "step": 3,
+     "R_rel_vs_exact": 0.04305,
+     "R_rel_vs_lofi": 0.012695,
+     "logits_rel_vs_lofi": 0.023653,
+     "ties_at_threshold": 245
+    },
+    {
+     "step": 4,
+     "R_rel_vs_exact": 0.034803,
+     "R_rel_vs_lofi": 0.010438,
+     "logits_rel_vs_lofi": 0.013775,
+     "ties_at_threshold": 241
+    },
+    {
+     "step": 5,
+     "R_rel_vs_exact": 0.055265,
+     "R_rel_vs_lofi": 0.009924,
+     "logits_rel_vs_lofi": 0.020308,
+     "ties_at_threshold": 240
+    }
+   ],
+   "list_equal_all_chips_all_steps": true,
+   "argmax_eq_lofi": "6/6",
+   "argmax_eq_exact": "5/6"
+  },
+  "dense_regression_P26": "rows exact, argmax = LoFi 12/12",
+  "timing_48_layers_traced_ms (P~37, dense)": 7.219,
+  "reading": "true QSA in the resident step: R vs exact 3.4-5.8% (the D2 band), logits vs LoFi 1.0-3.3%, argmax = LoFi 12/12 (exact 10/12) including P%4 == 3 steps where row P sits in a selected block; the short-path fix recovers r42a's +114 us (7.219 vs 7.215 ms)",
+  "raw": "strata-data/probes/p1/r0/r42c-qsa12.*, r42c-ties.*, r42c-short.*, r42c-timing.*"
  }
 }
