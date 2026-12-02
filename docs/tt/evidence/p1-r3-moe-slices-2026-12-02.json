@@ -1,0 +1,21 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1 R3: routed MoE in the resident engine, slices 1-2 (fixed routing records, experts read in place in the demo's BF4 layout, unpadded bf8 shared expert) and the precision probe",
+ "code": "tt/resident/fn_moe.py (CPU reference, builders, emulators), r3_check.py, r3_probe.py + r3_probe_kernels/; engine kernels behind named compile-time args `moe` and `moe_shared` (streamer_common.hpp, streamer_reader/compute/writer.cpp, model.py)",
+ "cpu": "reference vs the demo's tt/moe.py oracle on real Q2_0 layers 0/24: PCC 0.999998-0.999999; kernel emulator vs reference exact; fp32-logit router reproduces Ref A' routing 99.27% (bf16 logits 87.9%) on real MoE inputs; shared expert must be bf8 (bf4: 13% rel)",
+ "device_upload": "r3_check upload --E 4: demo-layout expert tensors, shared/router streams and records round-trip equal; ring order [4,0,2,6,7,3,5,1]",
+ "device_fixed_4_layers": {
+  "slice1": "PCC 0.99978 -> 0.99967 over 4 steps vs exact torch_step (rel 0.022-0.027); vs the LoFi-emulating torch_step rel 0.0097-0.0122; pad tiles exactly 0; loads per chip include 0 and 5 experts",
+  "slice2_shared": "PCC 0.99972 -> 0.99957 (rel 0.025-0.030); vs LoFi torch_step rel 0.0103-0.0124; pad 0",
+  "moe_core_us": "W0/W1 19.3, W2 9.4-10.3 per layer (4-layer runs)"
+ },
+ "device_timing_48_layers": {"r1_baseline": "3.510 ms", "moe_routed": "5.100 ms", "moe_routed_plus_shared": "4.968 ms",
+  "moe_core_us_per_layer": "W0/W1 16.8, W2 7.2 (busiest chip averages 4.33 experts per layer): about 5.5 us per expert with one core per bank, about the bank's DRAM rate",
+  "note": "fixed records (no router yet), no hyper-connections, QSA or LM head; the first --baseline attempt hung after a TT_FATAL (incident 2026-12-02), fixed in r3_check (warm-up before capture, one model per process)"},
+ "probe": {"hifi4_matmul_tiles_1x32_in0_router": "rel 6.2e-5 vs exact, top-10 64/64 equal to exact, 63/64 equal to Ref A' (as exact)",
+           "custom_mm_weights": "bf16 rel 0.0237, bf8 0.0137, bf4 0.0047 vs exact; matches the LoFi emulation (5 significand bits of the weight): Blackhole custom_mm truncates bf8/bf16 weights",
+           "consequence": "the engine's bf8 projections (R1, the owner's 27B engine) compute with 5-bit weights; that is most of the 2-3% gap to the exact reference. A HiFi2 path is being timed (r3_probe2)."},
+ "regressions": "r1_check device (layers 0,1,2, 6 steps) and the 27B e0 random (4 layers) reproduce their earlier numbers exactly",
+ "thermal": "every run started below 50 C, no trip",
+ "raw": "strata-data/probes/p1/r0/r3-*"
+}

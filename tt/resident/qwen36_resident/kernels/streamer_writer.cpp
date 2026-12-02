@@ -36,6 +36,9 @@
 // candidates per chip instead of the logits. With sample it writes this core's top sampling::kTopK instead, for
 // the hub's on-device sampling (sampling.hpp): batch 1, or (rows mode) one list per row, the active rows' filled,
 // laid out [row][streamer] on the hub.
+//
+// tt-strata P1 R3 (named arg moe): the mlp half exchanges the MoE cores' activation tiles and sends their outputs instead
+// (streamer_common.hpp; runtime args after the runs, see moe_args).
 
 // (verify rows: built for size — the streamer core's kernels sit at the kernel config buffer's limit; model.py)
 #ifdef RESIDENT_DM_OS
@@ -286,6 +289,114 @@ void kernel_main() {
         }
     };
 
+    // tt-strata P1 R3 (kMoe, streamer_common.hpp): runtime args after the runs: MoE core (0 / 1), its ring role, its first pad tile
+    // (the bank's core j = 3: 80 + 2 bank, 2 zero tiles; else 0 = none), its first output tile (10 role), then per ring role r' the MoE
+    // core's (x, y) and where this role's activation tiles go in r''s rotated K order (fn_moe.act_offset)
+    const uint32_t moe_args = runs_base + 1 + 4 * n_runs;
+    bool moe_core = false, shared_core = false;
+    uint32_t moe_role = 0, moe_pad = 0, moe_x_off = 0, moe_seen = 0, moe_zero = 0;
+    volatile tt_l1_ptr uint32_t* moe_rec = nullptr;
+    volatile tt_l1_ptr uint32_t* moe_sem_ptr = nullptr;
+    if constexpr (kMoe) {
+        moe_core = get_arg_val<uint32_t>(moe_args) == 1;
+        shared_core = kMoeShared && get_arg_val<uint32_t>(moe_args) == 2;  // (slice 2: shared column = moe_role)
+        moe_role = get_arg_val<uint32_t>(moe_args + 1);
+        moe_pad = get_arg_val<uint32_t>(moe_args + 2);
+        moe_x_off = get_arg_val<uint32_t>(moe_args + 3);
+        moe_zero = cb_base(cb_moe_zero);
+        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(moe_zero);
+        for (uint32_t i = 0; i < kMoeOut * kTileBytes / 4; i++) {
+            z[i] = 0;
+        }
+        moe_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_moe));
+        if (moe_core || shared_core) {
+            cb_wait_front(cb_moe_rec, layers);  // (the reader's; read in place, never popped)
+            moe_rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_moe_rec));
+        }
+    }
+    static_assert(!kMoe || (kSlots == 2 && !kHubBfp8), "R3 slice 1: the two bf16 slots of a batch-1 hub");
+    // the partial of a MoE half: nt tiles from src to tiles t0 .. of this chip's slot, then this core's gather count (groups == 1)
+    auto send_tiles = [&](uint32_t round, uint32_t src, uint32_t t0, uint32_t nt) {
+        while (hub_slots == 0) {
+            invalidate_l1_cache();
+            hub_slots = *hub_addr_sem;
+        }
+        const uint32_t par = round % kSlots;
+        if (nt > 0) {
+            noc_async_write(
+                src, get_noc_addr(hub_x, hub_y, hub_slots + ((par * num_chips + chip) * Ht + t0) * kTileBytes), nt * kTileBytes);
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(hub_gather_sem, 1);
+    };
+    auto moe_half = [&](uint32_t l) {
+        const uint32_t round = 2 * l + 1 + kRound0;
+        if (shared_core) {
+            // (slice 2) the shared column's activation tile to every MoE core, at kMoeSharedAct + column
+            cb_wait_front(cb_moe_aslice, 1);
+            const uint32_t src = get_read_ptr(cb_moe_aslice), dst = cb_base(cb_moe_act) + (kMoeSharedAct + moe_role) * kTileBytes;
+#pragma GCC unroll 1
+            for (uint32_t r = 0; r < kMoeRing; r++) {
+                const uint32_t a = moe_args + 4 + 3 * r;
+                noc_async_write(src, get_noc_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), dst), kTileBytes);
+            }
+            noc_async_write_barrier();
+#pragma GCC unroll 1
+            for (uint32_t r = 0; r < kMoeRing; r++) {
+                const uint32_t a = moe_args + 4 + 3 * r;
+                noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), get_semaphore(sem_moe)), 1);
+            }
+            cb_pop_front(cb_moe_aslice, 1);
+        }
+        if (!moe_core) {
+            send_tiles(round, moe_zero, moe_pad, moe_pad ? 2 : 0);
+            return;
+        }
+        const uint32_t n = moe_rec[l * kMoeRecWords];
+        if (n == 0 && !kMoeShared) {
+            // (no expert of this chip: the partial is x on chip 0, else zeros)
+            send_tiles(round, chip == 0 ? cb_base(cb_x) + moe_x_off * kTileBytes : moe_zero, moe_x_off, kMoeOut);
+            return;
+        }
+        const uint32_t cols = (moe_role & 1) ? 2 : 3;
+        const uint32_t act_base = cb_base(cb_moe_act);
+        const uint32_t sem_addr_ = get_semaphore(sem_moe);
+#pragma GCC unroll 1
+        for (uint32_t k = 0; k < n; k++) {
+            cb_wait_front(cb_moe_aslice, cols);
+            const uint32_t src = get_read_ptr(cb_moe_aslice);
+#pragma GCC unroll 1
+            for (uint32_t r = 0; r < kMoeRing; r++) {
+                const uint32_t a = moe_args + 4 + 3 * r;
+                noc_async_write(
+                    src,
+                    get_noc_addr(
+                        get_arg_val<uint32_t>(a),
+                        get_arg_val<uint32_t>(a + 1),
+                        act_base + (k * kMoeK + get_arg_val<uint32_t>(a + 2)) * kTileBytes),
+                    cols * kTileBytes);
+            }
+            noc_async_write_barrier();
+#pragma GCC unroll 1
+            for (uint32_t r = 0; r < kMoeRing; r++) {
+                const uint32_t a = moe_args + 4 + 3 * r;
+                noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(a), get_arg_val<uint32_t>(a + 1), sem_addr_), 1);
+            }
+            cb_pop_front(cb_moe_aslice, cols);
+        }
+        mark(l, 5);
+        // every role's tiles of every expert in (and the shared columns' tiles, slice 2): hand the whole activation buffer to compute
+        // (kMoeActPages, so the FIFO returns to its base every layer and the peers' offsets hold)
+        moe_seen += kMoeRing * n + (kMoeShared ? kMoeSharedCols : 0);
+        noc_semaphore_wait_min(moe_sem_ptr, moe_seen);
+        cb_reserve_back(cb_moe_act, kMoeActPages);
+        cb_push_back(cb_moe_act, kMoeActPages);
+        mark(l, 6);
+        cb_wait_front(cb_moe_out, kMoeOut);
+        send_tiles(round, get_read_ptr(cb_moe_out), moe_x_off, kMoeOut);
+        cb_pop_front(cb_moe_out, kMoeOut);
+    };
+
     if constexpr (fc_in) {
         send_partial(0);
     }
@@ -392,6 +503,11 @@ void kernel_main() {
         // mlp half
         take_slots(2 * l + 1 + kRound0);
         mark(l, 4);
+        if constexpr (kMoe) {
+            moe_half(l);
+            mark(l, 7);
+            continue;
+        }
         cb_wait_front(cb_aslice, groups * kBlk);
         mark(l, 5);
         // (row groups: group gr's slice at gr * kBlk tiles, to block gr of every streamer's act, It tiles per group)

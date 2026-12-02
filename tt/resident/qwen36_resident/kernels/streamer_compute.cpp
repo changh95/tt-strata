@@ -16,6 +16,7 @@
 //
 // Runtime args: 0 ng, 1 nd, 2 pout_off, 3 GDN projection tiles, 4 attention projection tiles, 5 n_conv
 // (leading q|k|v columns among this core's GDN projection tiles), 6 lm_head tiles
+// tt-strata P1 R3 (named arg moe): the mlp half runs the routed experts on the MoE cores instead (streamer_common.hpp; args 8..10).
 
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
@@ -564,6 +565,195 @@ FORCE_INLINE void project_to_partial(uint32_t in0_cb, uint32_t in0_pages, uint32
     }
 }
 
+// ---- tt-strata P1 R3 (kMoe, streamer_common.hpp): the routed experts on a MoE core
+
+// one expert block from the ring (placed as the reader placed it), through the bf4 entry's CB; then the ring room it took is released
+template <typename F>
+FORCE_INLINE void with_moe_block(F fn) {
+    constexpr uint32_t cbw = Entry<kMoeEntry>::cb;
+    const uint32_t at = cursor.place_raw<kMoeBlock>();
+    UNPACK((get_local_cb_interface(cbw).fifo_rd_ptr = ring_base + (at >> cb_addr_shift)));
+    cb_wait_front(cbw, kMoeBlockTiles);
+    fn();
+    cb_pop_front(cbw, kMoeBlockTiles);
+    UNPACK((TT_SETDMAREG(0, cursor.units & 0xffff, 0, LO_16(4))));
+    UNPACK((TTI_STALLWAIT(p_stall::STALL_THCON, p_stall::UNPACK)));
+    UNPACK((TT_STOREREG(4, consumed_addr_word)));
+}
+
+// (slice 2) one bf8 block of the shared expert (bytes, tiles) from the ring, as with_moe_block
+template <uint32_t bytes, typename F>
+FORCE_INLINE void with_block8(F fn) {
+    constexpr uint32_t cb8 = Entry<kMoeEntry8>::cb;
+    const uint32_t at = cursor.place_bytes(bytes);
+    UNPACK((get_local_cb_interface(cb8).fifo_rd_ptr = ring_base + (at >> cb_addr_shift)));
+    cb_wait_front(cb8, bytes / kMoeTile8);
+    fn();
+    cb_pop_front(cb8, bytes / kMoeTile8);
+    UNPACK((TT_SETDMAREG(0, cursor.units & 0xffff, 0, LO_16(4))));
+    UNPACK((TTI_STALLWAIT(p_stall::STALL_THCON, p_stall::UNPACK)));
+    UNPACK((TT_STOREREG(4, consumed_addr_word)));
+}
+
+// (slice 2, a shared core) this chip's shared column = the core's role: DEST 0, 1 = x [G_i, U_i] over the 4 K quarters ([20 K x 2]
+// blocks), a = silu(g) * u * gate (record word 1) on the SFPU, packed (bf16) to cb_moe_aslice: one tile
+__attribute__((noinline)) void moe_shared_gu(uint32_t l) {
+    constexpr uint32_t cb8 = Entry<kMoeEntry8>::cb;
+    constexpr auto L = CustomMmDestLayout::DefaultSplitAcc;
+    constexpr uint32_t kQ = kMoeBlockTiles * kMoeTile8;
+    cb_wait_front(cb_h, Ht);
+    const uint32_t gate = read_tile_value(cb_moe_rec, l, 1);
+    cb_reserve_back(cb_moe_aslice, 1);
+    reconfig_full_operand<SrcOrder::Reverse>(cb_h, cb8);
+    custom_mm_block_init_short<false, L>(cb_h, cb8, cb_moe_aslice, 2);
+    pack_reconfig_data_format<true>(cb_moe_aslice);
+    pack_block_contiguous_init(cb_moe_aslice);
+    tile_regs_acquire();
+    for (uint32_t q = 0; q + 1 < 4; q++) {
+        with_block8<kQ>([&] { custom_mm_block<L, false>(cb_h, cb8, 20 * q, 0, 0, 20, 2); });
+    }
+    with_block8<kQ>([&] { custom_mm_block<L, true>(cb_h, cb8, 60, 0, 0, 20, 2); });
+    silu_tile_init();
+    silu_tile(0);
+    mul_binary_tile_init();
+    mul_binary_tile(0, 1, 0);
+    binop_with_scalar_tile_init();
+    mul_unary_tile(0, gate);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_block_contiguous(0, cb_moe_aslice, 1);
+    tile_regs_release();
+    custom_mm_block_uninit<L>(cb_moe_aslice);
+    cb_push_back(cb_moe_aslice, 1);
+}
+
+// W0/W1 of the layer's n experts for this role's columns (DEST 0..3 = x [G_c, U_c, G_c+1, U_c+1] from the 8 pair blocks, an even
+// role's DEST 4, 5 = x [G_c+2, U_c+2] from the 4 half blocks), then a = silu(g) * u * w_e on the SFPU, packed (bf16) to
+// cb_moe_aslice: the role's 3 or 2 activation tiles per expert, in column order
+__attribute__((noinline)) void moe_w01(uint32_t l, uint32_t n, bool even) {
+    constexpr uint32_t cbw = Entry<kMoeEntry>::cb;
+    constexpr auto L = CustomMmDestLayout::DefaultSplitAcc;
+    const uint32_t cols = even ? 3 : 2;
+    cb_wait_front(cb_h, Ht);
+    for (uint32_t k = 0; k < n; k++) {
+        const uint32_t w = read_tile_value(cb_moe_rec, l, 12 + k);  // the expert's weight (fp32 bits)
+        cb_reserve_back(cb_moe_aslice, cols);
+        reconfig_full_operand<SrcOrder::Reverse>(cb_h, cbw);
+        custom_mm_block_init_short<false, L>(cb_h, cbw, cb_moe_aslice, 4);
+        pack_reconfig_data_format<true>(cb_moe_aslice);
+        pack_block_contiguous_init(cb_moe_aslice);
+        tile_regs_acquire();
+        for (uint32_t kb = 0; kb + 1 < 8; kb++) {
+            with_moe_block([&] { custom_mm_block<L, false>(cb_h, cbw, 10 * kb, 0, 0, 10, 4); });
+        }
+        with_moe_block([&] { custom_mm_block<L, true>(cb_h, cbw, 70, 0, 0, 10, 4); });
+        if (even) {
+            custom_mm_block_init_short<false, L>(cb_h, cbw, cb_moe_aslice, 2);
+            for (uint32_t q = 0; q + 1 < 4; q++) {
+                with_moe_block([&] { custom_mm_block<L, false>(cb_h, cbw, 20 * q, 0, 4, 20, 2); });
+            }
+            with_moe_block([&] { custom_mm_block<L, true>(cb_h, cbw, 60, 0, 4, 20, 2); });
+        }
+        silu_tile_init();
+        for (uint32_t c = 0; c < cols; c++) {
+            silu_tile(2 * c);
+        }
+        mul_binary_tile_init();
+        for (uint32_t c = 0; c < cols; c++) {
+            mul_binary_tile(2 * c, 2 * c + 1, 2 * c);
+        }
+        binop_with_scalar_tile_init();
+        for (uint32_t c = 0; c < cols; c++) {
+            mul_unary_tile(2 * c, w);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t c = 0; c < cols; c++) {
+            pack_block_contiguous(2 * c, cb_moe_aslice, 1);
+        }
+        tile_regs_release();
+        custom_mm_block_uninit<L>(cb_moe_aslice);
+        cb_push_back(cb_moe_aslice, cols);
+    }
+}
+
+// W2: per iteration (4, 4, 2 of the role's output tiles) all n experts accumulate in DEST, in0 = expert k's activation in this role's
+// rotated K order (cb_moe_act tiles k kMoeK ..), finalized on the last; packed (bf16) to out_cb, kMoeOut tiles per layer.
+// (slice 2: the iteration's shared down block last, in0 = the shared activation at kMoeSharedAct, finalizing instead)
+__attribute__((noinline)) void moe_w2(uint32_t n, uint32_t out_cb) {
+    constexpr uint32_t cbw = Entry<kMoeEntry>::cb;
+    constexpr auto L = CustomMmDestLayout::DefaultSplitAcc;
+    cb_wait_front(cb_moe_act, kMoeActPages);
+    for (uint32_t it = 0; it < 3; it++) {
+        const uint32_t width = it < 2 ? 4 : 2;
+        reconfig_full_operand<SrcOrder::Reverse>(cb_moe_act, cbw);
+        custom_mm_block_init_short<false, L>(cb_moe_act, cbw, out_cb, width);
+        pack_reconfig_data_format<true>(out_cb);
+        pack_block_contiguous_init(out_cb);
+        cb_reserve_back(out_cb, width);
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < n; k++) {
+            const uint32_t a = k * kMoeK;
+            if (width == 4) {
+                with_moe_block([&] { custom_mm_block<L, false>(cb_moe_act, cbw, a, 0, 0, 10, 4); });
+                if (k + 1 == n && !kMoeShared) {
+                    with_moe_block([&] { custom_mm_block<L, true>(cb_moe_act, cbw, a + 10, 0, 0, 10, 4); });
+                } else {
+                    with_moe_block([&] { custom_mm_block<L, false>(cb_moe_act, cbw, a + 10, 0, 0, 10, 4); });
+                }
+            } else if (k + 1 == n && !kMoeShared) {
+                with_moe_block([&] { custom_mm_block<L, true>(cb_moe_act, cbw, a, 0, 0, 20, 2); });
+            } else {
+                with_moe_block([&] { custom_mm_block<L, false>(cb_moe_act, cbw, a, 0, 0, 20, 2); });
+            }
+        }
+        if constexpr (kMoeShared) {
+            constexpr uint32_t cb8 = Entry<kMoeEntry8>::cb;
+            reconfig_full_operand<SrcOrder::Reverse>(cb_moe_act, cb8);
+            custom_mm_block_init_short<false, L>(cb_moe_act, cb8, out_cb, width);
+            pack_reconfig_data_format<true>(out_cb);
+            pack_block_contiguous_init(out_cb);
+            if (width == 4) {
+                with_block8<20 * kMoeTile8>([&] { custom_mm_block<L, true>(cb_moe_act, cb8, kMoeSharedAct, 0, 0, kMoeSharedCols, 4); });
+            } else {
+                with_block8<10 * kMoeTile8>([&] { custom_mm_block<L, true>(cb_moe_act, cb8, kMoeSharedAct, 0, 0, kMoeSharedCols, 2); });
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_block_contiguous(0, out_cb, width);
+        tile_regs_release();
+        custom_mm_block_uninit<L>(out_cb);
+        cb_push_back(out_cb, width);
+    }
+    cb_pop_front(cb_moe_act, kMoeActPages);
+}
+
+// chip 0: cb_moe_out = cb_moe_tmp + x[x_off .. x_off + kMoeOut) (as add_residual)
+__attribute__((noinline)) void moe_residual(uint32_t x_off) {
+    cb_wait_front(cb_moe_tmp, kMoeOut);
+    reconfig_full_operand(cb_moe_tmp, cb_x);
+    add_init(cb_moe_tmp, cb_x);
+    pack_reconfig_data_format(cb_moe_out);
+    pack_init(cb_moe_out);
+    cb_reserve_back(cb_moe_out, kMoeOut);
+    for (uint32_t t0 = 0; t0 < kMoeOut; t0 += kDst) {
+        const uint32_t m = t0 + kDst <= kMoeOut ? kDst : kMoeOut - t0;
+        tile_regs_acquire();
+        for (uint32_t d = 0; d < m; d++) {
+            add_tiles(cb_moe_tmp, cb_x, t0 + d, x_off + t0 + d, d);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t d = 0; d < m; d++) {
+            pack_tile(d, cb_moe_out);
+        }
+        tile_regs_release();
+    }
+    cb_push_back(cb_moe_out, kMoeOut);
+    cb_pop_front(cb_moe_tmp, kMoeOut);
+}
+
 }  // namespace
 
 void kernel_main() {
@@ -575,6 +765,14 @@ void kernel_main() {
     const uint32_t n_conv = get_arg_val<uint32_t>(5);
     const uint32_t nv = get_arg_val<uint32_t>(6);
     const uint32_t ts_addr = get_arg_val<uint32_t>(7);
+    // tt-strata P1 R3 (kMoe): runtime args 8 MoE core (0 / 1), 9 its ring role, 10 its first output tile (10 role: also the residual's)
+    bool moe_core = false;
+    uint32_t moe_role = 0, moe_x_off = 0;
+    if constexpr (kMoe) {
+        moe_core = get_arg_val<uint32_t>(8) == 1;
+        moe_role = get_arg_val<uint32_t>(9);
+        moe_x_off = get_arg_val<uint32_t>(10);
+    }
     // the pack thread stamps the end of each phase's packing
     auto mark = [&](uint32_t l, uint32_t i) {
         PACK(({
@@ -613,6 +811,12 @@ void kernel_main() {
     if constexpr (verify) {
         cb_wait_front(cb_shift, verify_rows ? kShiftTiles : 3);
     }
+    const bool shared_core = kMoeShared && get_arg_val<uint32_t>(8) == 2;
+    if constexpr (kMoe) {
+        if (moe_core || shared_core) {
+            cb_wait_front(cb_moe_rec, layers);  // (kept to the end: read in place, layer l at page l)
+        }
+    }
 
     static_assert(!fc_in || groups == 1, "the MTP draft layer (fc_in) runs one group");
     if constexpr (fc_in) {
@@ -647,16 +851,47 @@ void kernel_main() {
         mark(l, 4);
         // mlp half
         mark(l, 5);
-        rmsnorm(nd, pout_off, kHInPlace && chip == 0 && !kHubRes);
-        mark(l, 6);
-        matmul<kGateUp>(cb_h, cb_g, 2 * ng, kBlk, cb_u, ng);
-        cb_pop_front(cb_h, groups * Ht);
-        mark(l, 7);
-        silu_mul(ng);
-        mark(l, 8);
-        project_to_partial<kDown>(cb_act, groups * It, nd, pout_off);
-        cb_pop_front(cb_x, groups * Ht);
-        mark(l, 9);
+        if constexpr (kMoe) {
+            // (tt-strata P1 R3: the routed experts on the MoE cores; the others only release x)
+            if (moe_core) {
+                rmsnorm();
+                mark(l, 6);
+                const uint32_t n = read_tile_value(cb_moe_rec, l, 0);
+                if (n > 0) {
+                    moe_w01(l, n, (moe_role & 1) == 0);
+                }
+                cb_pop_front(cb_h, Ht);
+                mark(l, 7);
+                if (n > 0 || kMoeShared) {
+                    moe_w2(n, chip == 0 ? cb_moe_tmp : cb_moe_out);
+                    if constexpr (chip == 0) {
+                        moe_residual(moe_x_off);
+                    }
+                }
+                mark(l, 8);
+            } else if (shared_core) {
+                rmsnorm();
+                mark(l, 6);
+                moe_shared_gu(l);
+                cb_pop_front(cb_h, Ht);
+                mark(l, 7);
+            } else {
+                cb_wait_front(cb_x, Ht);
+            }
+            cb_pop_front(cb_x, Ht);
+            mark(l, 9);
+        } else {
+            rmsnorm(nd, pout_off, kHInPlace && chip == 0 && !kHubRes);
+            mark(l, 6);
+            matmul<kGateUp>(cb_h, cb_g, 2 * ng, kBlk, cb_u, ng);
+            cb_pop_front(cb_h, groups * Ht);
+            mark(l, 7);
+            silu_mul(ng);
+            mark(l, 8);
+            project_to_partial<kDown>(cb_act, groups * It, nd, pout_off);
+            cb_pop_front(cb_x, groups * Ht);
+            mark(l, 9);
+        }
     }
     if constexpr (lm_head) {
         rmsnorm();

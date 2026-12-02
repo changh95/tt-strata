@@ -17,6 +17,8 @@
 // the taps and history are read).
 // Rows mode (active_rows.hpp): the history slots are read in canonical order, and the writer gets the active
 // rows and the preserve word instead of the ring step.
+// tt-strata P1 R3 (named arg moe): the mlp half streams the layer's routed expert blocks instead (runtime args 35.., see below);
+// with moe_shared also the shared expert's (runtime arg 35: 1 the bank's MoE core, 2 a shared core, 0 neither).
 
 // (verify rows: built for size — the streamer core's kernels sit at the kernel config buffer's limit; model.py)
 #ifdef RESIDENT_DM_OS
@@ -94,6 +96,68 @@ FORCE_INLINE void stream_entry(uint32_t bank_id, uint32_t vc, uint32_t slot, uin
         retire();
     }
 }
+
+// tt-strata P1 R3 (kMoe, streamer_common.hpp): a MoE core's expert blocks, read in place from the demo's BF4 tensors: local expert e's
+// W0/W1 piece in a bank at w01 + e kMoeW01Bytes, block b at + b kMoeBlock (W2 likewise; docs/tt/resident-r3-moe.md 1.5), into the
+// weight ring through the bf4 entry kMoeEntry's CB, kInFlight + 1 blocks in flight on transaction ids as stream_entry does.
+struct MoeStream {
+    uint32_t vc = 0, issued = 0, next_trid = 1, wait_trid = 1;
+
+    FORCE_INLINE void retire() {
+        noc_async_read_barrier_with_trid(wait_trid, 0);
+        noc_async_read_barrier_with_trid(wait_trid, 1);
+        cb_push_back(Entry<kMoeEntry>::cb, kMoeBlockTiles);
+        wait_trid = wait_trid == kInFlight + 1 ? 1 : wait_trid + 1;
+        issued--;
+    }
+
+    __attribute__((noinline)) void block(uint32_t bank, uint32_t addr) {
+        const uint32_t l1 = ring_base + cursor.place_raw<kMoeBlock>();
+        wait_for_room();
+        const uint64_t base0 = get_noc_addr_from_bank_id<true>(bank, addr, 0);
+        const uint64_t base1 = get_noc_addr_from_bank_id<true>(bank, addr, 1);
+        noc_async_read_one_packet_set_state<true>(base0, kMoePage, vc, 0);
+        noc_async_read_one_packet_set_state<true>(base1, kMoePage, vc, 1);
+        noc_async_read_set_trid(next_trid, 0);
+        noc_async_read_set_trid(next_trid, 1);
+        for (uint32_t p = 0; p < kMoePages; p++) {
+            const uint32_t off = p * kMoePage;
+            const uint8_t noc = p & 1;
+            noc_async_read_one_packet_with_state_with_trid(noc ? base1 : base0, off, l1 + off, next_trid, noc);
+        }
+        next_trid = next_trid == kInFlight + 1 ? 1 : next_trid + 1;
+        if (++issued == kInFlight + 1) {
+            retire();
+        }
+    }
+
+    FORCE_INLINE void drain() {
+        while (issued > 0) {
+            retire();
+        }
+    }
+
+    // (slice 2: a bf8 block of the shared expert, `bytes` = whole kMoePage8 packets, through the bf8 entry's CB; drains the bf4
+    // pipeline first so every transaction id retires into its own CB)
+    __attribute__((noinline)) void block8(uint32_t bank, uint32_t addr, uint32_t bytes) {
+        drain();
+        const uint32_t l1 = ring_base + cursor.place_bytes(bytes);
+        wait_for_room();
+        const uint64_t base0 = get_noc_addr_from_bank_id<true>(bank, addr, 0);
+        const uint64_t base1 = get_noc_addr_from_bank_id<true>(bank, addr, 1);
+        noc_async_read_one_packet_set_state<true>(base0, kMoePage8, vc, 0);
+        noc_async_read_one_packet_set_state<true>(base1, kMoePage8, vc, 1);
+        noc_async_read_set_trid(next_trid, 0);
+        noc_async_read_set_trid(next_trid, 1);
+        for (uint32_t off = 0, p = 0; off < bytes; off += kMoePage8, p++) {
+            const uint8_t noc = p & 1;
+            noc_async_read_one_packet_with_state_with_trid(noc ? base1 : base0, off, l1 + off, next_trid, noc);
+        }
+        noc_async_read_barrier_with_trid(next_trid, 0);
+        noc_async_read_barrier_with_trid(next_trid, 1);
+        cb_push_back(Entry<kMoeEntry8>::cb, bytes / kMoeTile8);
+    }
+};
 
 }  // namespace
 
@@ -233,6 +297,28 @@ void kernel_main() {
         stall_cycles = 0;
     };
     stall_cycles = 0;
+    // tt-strata P1 R3 (kMoe): runtime args 35 MoE core (0 / 1), 36 its ring role, 37 the bank of role + 1 (an even role's last half
+    // blocks), 38 the routing records (DRAM, layers x kMoeRecWords words), 39 MoE weight copies, then per copy the W0/W1 and W2 tensor
+    // addresses (layer l uses copy l % copies). The records go to cb_moe_rec for this RISC, the writer and compute.
+    bool moe_core = false;
+    uint32_t moe_role = 0, moe_next = 0, moe_copies = 1;
+    volatile tt_l1_ptr uint32_t* moe_rec = nullptr;
+    MoeStream moe;
+    if constexpr (kMoe) {
+        moe_core = get_arg_val<uint32_t>(35) == 1;
+        moe_role = get_arg_val<uint32_t>(36);
+        moe_next = get_arg_val<uint32_t>(37);
+        moe_copies = get_arg_val<uint32_t>(39);
+        moe.vc = vc;
+        if (get_arg_val<uint32_t>(35) != 0) {  // (the MoE and shared cores)
+            cb_reserve_back(cb_moe_rec, layers);
+            const InterleavedAddrGen<true> recs{.bank_base_address = get_arg_val<uint32_t>(38), .page_size = layers * kMoeRecBytes};
+            noc_async_read(recs.get_noc_addr(0), get_write_ptr(cb_moe_rec), layers * kMoeRecBytes);
+            noc_async_read_barrier();
+            moe_rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_moe_rec));
+            cb_push_back(cb_moe_rec, layers);
+        }
+    }
     if constexpr (fc_in) {
         stream_entry<kQkvz>(bank_id, vc, slot, slots, 0);
     }
@@ -297,10 +383,48 @@ void kernel_main() {
         mark(l, 0);
         stream_entry<kOut>(bank_id, vc, slot, slots, l);
         mark(l, 1);
-        stream_entry<kGateUp>(bank_id, vc, slot, slots, l);
-        mark(l, 2);
-        stream_entry<kDown>(bank_id, vc, slot, slots, l);
-        mark(l, 3);
+        if constexpr (kMoe) {
+            // this role's blocks of the layer's experts (in the order compute takes them: every expert's W0/W1, then W2 iteration by
+            // iteration over the experts)
+            const uint32_t n = moe_core ? moe_rec[l * kMoeRecWords] : 0;
+            const uint32_t copy = l % moe_copies;
+            const uint32_t w01 = get_arg_val<uint32_t>(40 + 2 * copy), w2 = get_arg_val<uint32_t>(41 + 2 * copy);
+            // (slice 2: this bank's shared-expert stream, layer copy `copy`; runtime arg 40 + 2 copies)
+            const uint32_t shared = kMoeShared ? get_arg_val<uint32_t>(40 + 2 * moe_copies) + copy * kMoeSharedCopyTiles * kMoeTile8 : 0;
+            if (kMoeShared && get_arg_val<uint32_t>(35) == 2) {
+                for (uint32_t q = 0; q < 4; q++) {  // column role's gate | up, K quarter q
+                    moe.block8(bank_id, shared + q * kMoeBlockTiles * kMoeTile8, kMoeBlockTiles * kMoeTile8);
+                }
+            }
+            for (uint32_t k = 0; k < n; k++) {
+                const uint32_t base = w01 + moe_rec[l * kMoeRecWords + 2 + k] * kMoeW01Bytes;
+                for (uint32_t b = (moe_role & 1) ? 2 : 0; b < 10; b++) {
+                    moe.block(bank_id, base + b * kMoeBlock);
+                }
+                for (uint32_t b = 0; !(moe_role & 1) && b < 2; b++) {
+                    moe.block(moe_next, base + b * kMoeBlock);
+                }
+            }
+            mark(l, 2);
+            for (uint32_t it = 0; it < 3; it++) {
+                for (uint32_t k = 0; k < n; k++) {
+                    const uint32_t base = w2 + moe_rec[l * kMoeRecWords + 2 + k] * kMoeW2Bytes;
+                    for (uint32_t b = 2 * it; b < (it < 2 ? 2 * it + 2 : 5); b++) {
+                        moe.block(bank_id, base + b * kMoeBlock);
+                    }
+                }
+                if (kMoeShared && moe_core) {  // the iteration's shared down block: [5 K x 4] (iterations 0, 1) or [5 K x 2]
+                    moe.block8(bank_id, shared + (kMoeSharedDown + 20 * it) * kMoeTile8, (it < 2 ? 20 : 10) * kMoeTile8);
+                }
+            }
+            moe.drain();
+            mark(l, 3);
+        } else {
+            stream_entry<kGateUp>(bank_id, vc, slot, slots, l);
+            mark(l, 2);
+            stream_entry<kDown>(bank_id, vc, slot, slots, l);
+            mark(l, 3);
+        }
     }
     if constexpr (lm_head) {
         stream_entry<kHead>(bank_id, vc, slot, slots, 0);

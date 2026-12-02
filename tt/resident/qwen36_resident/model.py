@@ -161,6 +161,9 @@ HUB_RES = os.environ.get("RESIDENT_HUB_RES", "1") == "1"
 # O-2 (default off until validated): row-group builds overlap a layer's attention users (attn_common.hpp kAttnPipe)
 ATTN_PIPE = os.environ.get("RESIDENT_ATTN_PIPE", "0") == "1"
 SEM_m1, SEM_PART1 = 14, 15  # (O-2: the odd iterations' row-max / partial semaphores, attention cores only)
+SEM_MOE = 15  # tt-strata P1 R3: the MoE cores' activation arrivals (streamers only; SEM_PART1 lives on the attention cores)
+MOE_CB_TILES = (10 * 20, 30, 10, 10, 10)  # tt-strata P1 R3: cb_moe_act, _aslice, _out, _tmp, _zero (streamer_common.hpp), tiny tiles
+MOE_SHARED_COLS = 5  # (slice 2: cb_moe_act holds the shared columns' tiles too: exactly kMoeActPages, so its FIFO wraps every layer)
 # O-1d (RESIDENT_HUB_SLOTS 4, with HUB_BFP8 at row groups): the hub all-reduces a round's groups through four slots,
 # all sent before the first is summed (mlp_hub.cpp kSlots); bf16 slots: four do not fit L1
 HUB_SLOTS = int(os.environ.get("RESIDENT_HUB_SLOTS", "2"))
@@ -407,6 +410,19 @@ class Dims:
         self.vocab_chip = vocab // n  # of which real vocab entries
 
 
+def moe_act_offset(dst, src, ring=8):
+    """tt-strata P1 R3 (fn_moe.act_offset): where ring role src's activation tiles start in role dst's rotated K order (chunks dst,
+    dst - 1, .., dst - 7, of 3 tiles for even roles and 2 for odd: moe_ring_common.h shard_tiles(20, r, 8))."""
+    cols = [3 if r % 2 == 0 else 2 for r in range(ring)]
+    off = 0
+    for j in range(ring):
+        c = (dst - j) % ring
+        if c == src:
+            return off
+        off += cols[c]
+    raise ValueError(src)
+
+
 def rope_tables(pos):
     inv = 1.0 / ROPE_THETA ** (torch.arange(0, ROT, 2, dtype=torch.float64) / ROT)
     ang = pos * inv
@@ -513,10 +529,13 @@ def random_weights(d, gdn_copies, attn_copies, mlp_copies, seed=0):
     return w
 
 
-def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=None):
+def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=None, mlp_fn=None, mm=None):
     """One decode step at st.pos (fp32 reference, bf16 at the device's rounding points); updates st in place
     (states, histories, KV rows at pos) and returns x (and the per-chip logits with lm_head). xs (a list) gets
-    x after every layer."""
+    x after every layer. mlp_fn (tt-strata P1 R3): mlp_fn(l, h, x) -> x replaces the mlp half of layer l (the routed MoE).
+    mm (tt-strata P1 R3): mm(activation, weight) for the products the streamers run through custom_mm (projections, out-projection,
+    mlp, lm_head), e.g. its LoFi (tt/resident/fn_moe.py lofi_mv); default the exact product."""
+    mm = mm or (lambda a, b: a @ b)
     pos = st.pos
     cos, sin = rope_tables(pos)
     x = x0.clone()
@@ -528,7 +547,7 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
             c = a_i % len(w["attn"])
             wa = w["attn"][c]
             for chip, cw in enumerate(wa["chips"]):
-                y = bf16(h @ cw["Wq"])
+                y = bf16(mm(h, cw["Wq"]))
                 q = y[: d.aq].view(d.h, HD)
                 gate = y[d.gate0 : d.k0].view(d.h, HD)
                 k, v = y[d.k0 : d.v0], y[d.v0 : d.v0 + HD]
@@ -547,14 +566,14 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
                     attn_out.append((l, chip, o))
                 st.K[c][chip][pos] = quantize_rows(kn[None], K_DT)[0]
                 st.V[c][chip][pos] = quantize_rows(v[None], V_DT)[0]
-                parts.append(o @ w["out"][l % len(w["out"])][chip] + (x if chip == 0 else 0))
+                parts.append(mm(o, w["out"][l % len(w["out"])][chip]) + (x if chip == 0 else 0))
             a_i += 1
         else:
             c = g_i % len(w["gdn"])
             wg = w["gdn"][c]
             scale = DK**-0.5
             for chip, cw in enumerate(wg["chips"]):
-                y = bf16(h @ cw["Wq"])
+                y = bf16(mm(h, cw["Wq"]))
                 qkv = y[: d.conv_ch]
                 window = torch.cat([st.hist[c][chip], qkv[None]], 0)  # oldest first
                 st.hist[c][chip] = window[1:]
@@ -580,13 +599,18 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
                 o = torch.cat(outs)
                 if attn_out is not None:
                     attn_out.append((l, chip, o))
-                parts.append(o @ w["out"][l % len(w["out"])][chip] + (x if chip == 0 else 0))
+                parts.append(mm(o, w["out"][l % len(w["out"])][chip]) + (x if chip == 0 else 0))
             g_i += 1
         x = sum(parts)
         h = bf16(rmsnorm(x, n=HIDDEN_REAL))
+        if mlp_fn is not None:
+            x = mlp_fn(l, h, x)
+            if xs is not None:
+                xs.append(x)
+            continue
         m = w["mlp"][l % len(w["mlp"])]
         x = sum(
-            bf16(torch.nn.functional.silu(h @ cm["G"]) * (h @ cm["U"])) @ cm["D"] + (x if chip == 0 else 0)
+            mm(bf16(torch.nn.functional.silu(mm(h, cm["G"])) * mm(h, cm["U"])), cm["D"]) + (x if chip == 0 else 0)
             for chip, cm in enumerate(m)
         )
         if xs is not None:
@@ -594,7 +618,7 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
     st.pos += 1
     if lm_head:
         h = bf16(rmsnorm(x, n=HIDDEN_REAL))
-        return x, [h @ wh for wh in w["head"]]
+        return x, [mm(h, wh) for wh in w["head"]]
     return x
 
 
@@ -781,6 +805,7 @@ class ResidentModel:
         groups=1,
         share=None,
         l1_union=None,
+        moe=None,
     ):
         """st: the decode state (State), or one State per user for a batch of len(st) users. More than 8 users
         run as sub-batches of 8, one launch each (the launches share the weights and buffers, each has its
@@ -821,7 +846,12 @@ class ResidentModel:
         history, token state, semaphores, programs, trace. Only one of the two may run at a time (sync between).
         l1_union (the model built first): sizes its shared L1 scratch for the other geometry too, a dict of
         slot_words (attention row-max slots), cand_words (hub candidates, per chip), attn_tails and attn_q_slots (O-2's
-        q / M slots)."""
+        q / M slots).
+        moe (tt-strata P1 R3, Flash-Next, tt/resident/fn_moe.py): every layer's mlp half runs the routed experts read in place from
+        the demo's BF4 tensors (kernels/streamer_common.hpp kMoe) instead of the SwiGLU of w["mlp"] (then empty). A dict:
+        w01, w2 (per MoE weight copy the device tensors of fn_moe.upload_routed; layer l uses copy l % copies), records (fn_moe.
+        records_tensor: per chip `layers` routing records), ring_order (fn_moe.live_ring_order), optionally shared (slice 2: the shared
+        expert's bank streams, fn_moe.bank_streams_tensor of fn_moe.shared_bank_stream, bf8; the gate is record word 1). Batch 1 decode."""
         self.mesh, self.d, self.layers, self.interval, self.lm_head = mesh, d, layers, interval, lm_head
         self._share, self._l1_union = share, dict(l1_union or {})
         assert share is None or (share.mesh is mesh and share.layers == layers and share.lm_head == lm_head)
@@ -895,7 +925,15 @@ class ResidentModel:
         self.n_gdn = layers - self.n_attn
         gdn_copies, attn_copies = max(len(w["gdn"]), 1), max(len(w["attn"]), 1)
         mlp_copies = len(w["mlp"])
-        assert len(w["out"]) == mlp_copies
+        assert len(w["out"]) == mlp_copies or (moe is not None and not w["mlp"])
+        self.moe = moe
+        if moe is not None:
+            assert B == 1 and groups == 1 and not verify and not rows and fc is None and not HUB_BFP8, "R3: batch 1 decode"
+            assert GU_DT == ttnn.bfloat4_b, "the expert blocks unpack through the gate|up entry's bf4 CB"
+            assert len(moe["w01"]) == len(moe["w2"]) >= 1 and len(moe["ring_order"]) == d.banks
+            assert moe.get("shared") is None or DOWN_DT == ttnn.bfloat8_b, "the shared expert unpacks through the down entry's bf8 CB"
+        self.moe_shared = moe is not None and moe.get("shared") is not None
+        moe_act_pages = MOE_CB_TILES[0] + (MOE_SHARED_COLS if self.moe_shared else 0)
         if verify:
             # row 1 continues each layer's state from row 0 of the same step: no state is reused within a step
             assert gdn_copies == self.n_gdn or not self.n_gdn, "verify: one GDN copy (state) per GDN layer"
@@ -1104,6 +1142,8 @@ class ResidentModel:
         # (verify rows: per group and tap one selection per history block, 16 / R blocks: 3 + 6 G at R = 8, 3 + 12 G at 4)
         n_shift = 3 + 3 * (16 // R) * groups if self.vrows else 9
         extra += (2 * blk_tiles * 64 * B + 3 * 2048) if R == 2 else (n_shift * 2048 if verify else 0)
+        if moe is not None:  # (tt-strata P1 R3: the MoE CBs, and the records' page per layer)
+            extra += (sum(MOE_CB_TILES) - MOE_CB_TILES[0] + moe_act_pages) * 64 * B + layers * 128
         ring_bytes = ((L1_WEIGHT_BUDGET - act_bytes(B, groups) + act_bytes(1) - extra) // lcm) * lcm
         # (row groups: the one-group ring, the most the L1 measurement below may grow the ring to)
         ring_one = ((L1_WEIGHT_BUDGET - act_bytes(B) + act_bytes(1) - extra) // lcm) * lcm
@@ -1571,6 +1611,9 @@ class ResidentModel:
                 *([T(21, self.o_in_t)] if groups == 1 else []),
                 cb(30, grid, groups * (3 if R == 2 or (self.rows and not self.vrows) else 1) * blk_tiles * B // TILE),
             ]
+            if self.moe is not None:  # tt-strata P1 R3 (streamer_common.hpp kMoe)
+                cbs += [cb(0, grid, moe_act_pages, page=64 * B, tiny_tile=True), cb(51, grid, layers, ttnn.uint32, 128)]
+                cbs += [tiny_cb(i, n_) for i, n_ in zip((52, 53, 54, 55), MOE_CB_TILES[1:])]
             if self.verify:
                 cbs.append(cb(36, grid, 3 if R == 2 else n_shift))
             # hub: slots (2 parities x chips) and their sum x (32x32 views), fabric packet headers (2 parities x
@@ -1861,6 +1904,8 @@ class ResidentModel:
             sems.append(ttnn.SemaphoreDescriptor(id=SEM_GROUP, core_ranges=head_grid, initial_value=0))
             if self.hub_slots > 2:  # (O-1d: the streamers count parities 2 / 3 in the hub's second gather word)
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_GATHER2, core_ranges=grid.merge(hub_grid), initial_value=0))
+            if self.moe is not None:  # (tt-strata P1 R3: the MoE cores' activation arrivals)
+                sems.append(ttnn.SemaphoreDescriptor(id=SEM_MOE, core_ranges=grid, initial_value=0))
             if self.attn_pipe:  # (O-2: the odd iterations' row-max / partial counts)
                 sems += [
                     ttnn.SemaphoreDescriptor(id=i, core_ranges=attn_grid, initial_value=0) for i in (SEM_m1, SEM_PART1)
@@ -1907,6 +1952,9 @@ class ResidentModel:
                 ("v_rot", int(V_ROT)),  # (attn_common.hpp kVRot, S0-9: the output rotated back before the gate)
                 ("kv_k_rtn", int(K_BFP4 and K_RTN)),  # (kKRtn: the tail writer rounds the decode-written K rows)
                 ("kv_k_patch", int(K_PATCH)),  # (kKPatch: ... re-encoding the packed row at the write-back)
+                ("moe", int(self.moe is not None)),  # tt-strata P1 R3 (streamer_common.hpp kMoe)
+                ("moe_shared", int(self.moe_shared)),  # (slice 2: + the shared expert, kMoeShared)
+                ("sem_moe", SEM_MOE),
             ]
 
             def kernel(src, core_ranges, ct, rt, config, named=(), defines=()):
@@ -2043,6 +2091,22 @@ class ResidentModel:
                     nvv, vfirst = nv_split[j]
                     v0 = (bank * v_bank + vfirst) * TILE
                     counts = [nd if self.fc else nqg, nqa, nd, 2 * ng, nd, nvv]
+                    moe_rr, moe_wr, moe_cr = [], [], []
+                    if self.moe is not None:  # tt-strata P1 R3: the MoE core of each bank (j = 0) and its ring role
+                        m_ = self.moe
+                        role = m_["ring_order"].index(bank)
+                        nxt = m_["ring_order"][role + 1] if role % 2 == 0 else bank
+                        addrs = [a for t01, t2 in zip(m_["w01"], m_["w2"]) for a in (t01.buffer_address(), t2.buffer_address())]
+                        if self.moe_shared:
+                            addrs.append(m_["shared"].buffer_address())
+                        # core codes: 1 the bank's MoE core (j 0), 2 a shared core (slice 2: j 1 of roles 0..4), 0 neither
+                        code = 1 if j == 0 else (2 if self.moe_shared and j == 1 and role < MOE_SHARED_COLS else 0)
+                        moe_rr = [code, role, nxt, m_["records"].buffer_address(), len(m_["w01"])] + addrs
+                        moe_cr = [code, role, 10 * role]
+                        moe_wr = [code, role, (80 + 2 * bank) if j == 3 else 0, 10 * role]
+                        for r_ in range(len(m_["ring_order"])):
+                            p_ = sphys[m_["ring_order"][r_] * PER_BANK]
+                            moe_wr += [p_.x, p_.y, moe_act_offset(r_, role)]
                     ent = []
                     for cnt, (t, stride, copies) in zip(counts, self.w_entries):
                         ent += [cnt if t is not None else 0, t.buffer_address() if t is not None else 0, stride, copies]
@@ -2058,6 +2122,7 @@ class ResidentModel:
                             ts_addr,
                             max(0, min(nqg, d.conv_tiles - (bank * qg_bank + qgf))),
                         ]
+                        + moe_rr
                     )
                     n_conv = max(0, min(nqg, d.conv_tiles - (bank * qg_bank + qgf)))
                     wr[c.x][c.y] = (
@@ -2074,8 +2139,9 @@ class ResidentModel:
                         + [max(0, min(nvv * TILE, d.vocab_chip - v0)), chip * d.vocab_chip + v0, i]
                         + [len(runs[i])]
                         + [v for r in runs[i] for v in r]
+                        + moe_wr
                     )
-                    cr[c.x][c.y] = [ng, nd, bank * ht_bank + dfirst, nqg, nqa, n_conv, nvv, ts_addr]
+                    cr[c.x][c.y] = [ng, nd, bank * ht_bank + dfirst, nqg, nqa, n_conv, nvv, ts_addr] + moe_cr
 
                 hub_args = [
                     sub["x"].buffer_address(),
@@ -2298,6 +2364,9 @@ class ResidentModel:
                 io += [sub["logits"]] + ([sub["argmax"]] if sub["argmax"] is not None else [])
             if self.kv_paged:
                 io.append(sub["pt"])
+            if self.moe is not None:  # (tt-strata P1 R3: the experts the kernels read in place, the records)
+                io += list(self.moe["w01"]) + list(self.moe["w2"]) + [self.moe["records"]]
+                io += [self.moe["shared"]] if self.moe_shared else []
             if self.feed:
                 io += [self.cand_t, self.rope_t, sub["out"], sub["params"], self.embed]
                 if self.feed_peer is not None:

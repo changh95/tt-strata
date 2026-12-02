@@ -207,6 +207,44 @@ constexpr uint32_t kRound0 = fc_in ? 1 : 0;  // hub round of layer 0's mixer hal
 
 FORCE_INLINE bool is_attn(uint32_t l) { return attn_interval > 0 && (l + 1) % attn_interval == 0; }
 
+// tt-strata P1 R3 (named arg moe, tt/resident/fn_moe.py, docs/tt/resident-r3-moe.md): every layer's mlp half is Flash-Next's routed
+// MoE instead of the SwiGLU. Slice 1: no router (the layers' routing records come from DRAM), no shared expert. One MoE core per DRAM
+// bank (the bank's core j = 0) runs ring role r = the bank's position in the demo's BF4 ring for this chip's experts of the layer
+// (record: n, then local expert index and weight per expert):
+//   W0/W1 of its role's intermediate columns (3 for even r, 2 for odd), straight from the demo's tensors in its bank (an even role also
+//   reads its odd column's last two half blocks from the next role's bank): 8 pair blocks [10 K x 4] (ct 4) and 4 half blocks
+//   [20 K x 2] (ct 2) into one DEST, then silu(g) * u * w_e on the SFPU and its activation tiles to every role, at that role's rotated
+//   offset (fn_moe.act_offset);
+//   W2 one iteration at a time (outputs 10 r .. 10 r + 3, + 4 .. + 7, + 8 .. + 9) over all its experts in one DEST, chip 0 adding the
+//   residual x (hub_res is off at batch 1), to the hub slot at tile 10 r. The bank's core j = 3 writes the pad tiles 80 + 2 b, 81 + 2 b
+//   as zeros; every streamer still counts once in the hub's gather per round.
+constexpr bool kMoe = get_named_compile_time_arg_val("moe") != 0;
+constexpr uint32_t sem_moe = get_named_compile_time_arg_val("sem_moe");  // activation arrivals (all 8 roles, per expert)
+constexpr uint32_t cb_moe_act = 0;      // the routed activations: kMoeMax experts x kMoeK tiles, this role's rotated K order
+constexpr uint32_t cb_moe_rec = 51;     // the routing records, one kMoeRecBytes page per layer (reader; the writer and compute read)
+constexpr uint32_t cb_moe_aslice = 52;  // this role's activation tiles of each expert (compute -> writer)
+constexpr uint32_t cb_moe_out = 53;     // this role's kMoeOut output tiles (compute -> writer)
+constexpr uint32_t cb_moe_tmp = 54;     // chip 0: the output before the residual
+constexpr uint32_t cb_moe_zero = 55;    // zero tiles (the writer's)
+constexpr uint32_t kMoeEntry = kGateUp;  // the ring CB (bfloat4_b pages) the expert blocks are unpacked through
+constexpr uint32_t kMoeBlockTiles = 40, kMoeBlock = kMoeBlockTiles * 576;  // a block: 23,040 B
+constexpr uint32_t kMoePage = 5760, kMoePages = kMoeBlock / kMoePage;    // read packets (10 tiles)
+constexpr uint32_t kMoeW01Bytes = 10 * kMoeBlock, kMoeW2Bytes = 5 * kMoeBlock;  // one expert's piece in a bank
+constexpr uint32_t kMoeMax = 10, kMoeK = 20, kMoeOut = 10, kMoeRing = 8, kMoeRecWords = 32, kMoeRecBytes = 4 * kMoeRecWords;
+static_assert(!kMoe || (batch == 1 && groups == 1 && !verify && !fc_in && !rows_mode && Ht >= 80), "R3 slice 1: batch 1 decode");
+// Slice 2 (named arg moe_shared): + the shared expert, this chip's TP/4 slice (5 intermediate columns, bf8, fn_moe.shared_bank_stream):
+// the bank's core j = 1 of roles 0..4 runs column i = its role (gate | up over K: 4 blocks [20 K x 2] through the bf8 entry's CB),
+// a = silu(g) * u * gate (record word 1), one tile to every MoE core at cb_moe_act tile kMoeSharedAct + i; each MoE core's W2 then
+// ends every iteration with the shared down block of its outputs ([5 K x 4] or [5 K x 2]), finalized there, so W2 always runs (also
+// with no routed expert on this chip). Per bank and layer copy kMoeSharedCopyTiles bf8 tiles: column role's 160 gate|up tiles (zeros
+// for roles 5..7), the 20 + 20 + 10 down tiles, 2 pad tiles. Core codes (runtime args): 1 MoE core, 2 shared core, 0 other.
+constexpr bool kMoeShared = get_named_compile_time_arg_val("moe_shared") != 0;
+constexpr uint32_t kMoeEntry8 = kDown;  // the ring CB (bfloat8_b pages) the shared expert's blocks are unpacked through
+constexpr uint32_t kMoeTile8 = 1088, kMoePage8 = 10 * kMoeTile8;
+constexpr uint32_t kMoeSharedCols = 5, kMoeSharedAct = kMoeMax * kMoeK, kMoeSharedCopyTiles = 212, kMoeSharedDown = 160;
+constexpr uint32_t kMoeActPages = kMoeSharedAct + (kMoeShared ? kMoeSharedCols : 0);
+static_assert(!kMoeShared || kMoe, "the shared expert rides on the MoE half");
+
 // The conv history of a GDN copy is a ring of 3 slots advanced once per use: GDN layer g (use g / copies
 // of copy g % copies within the step) at ring step s (token state word 0) is the ring's step
 // s * uses + g / copies; slot (step + j) % 3 holds the j-th oldest input and the step's input replaces slot
@@ -231,6 +269,31 @@ struct Entry {
 struct RingCursor {
     uint32_t pos = 0;
     uint32_t units = 0;
+
+    // (P1 R3, slice 2: the same placement for a size known only at run time)
+    uint32_t place_bytes(uint32_t block) {
+        if (pos + block > ring_bytes) {
+            units += (ring_bytes - pos) / kUnit;
+            pos = 0;
+        }
+        const uint32_t at = pos;
+        pos += block;
+        units += block / kUnit;
+        return at;
+    }
+
+    // (P1 R3: a block of `block` bytes outside the entries, the MoE expert blocks; the same placement as place<E>)
+    template <uint32_t block>
+    uint32_t place_raw() {
+        if (pos + block > ring_bytes) {
+            units += (ring_bytes - pos) / kUnit;
+            pos = 0;
+        }
+        const uint32_t at = pos;
+        pos += block;
+        units += block / kUnit;
+        return at;
+    }
 
     template <uint32_t E>
     uint32_t place() {
