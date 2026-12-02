@@ -682,14 +682,24 @@ def r5_model(mesh, ns, loaded=None, fake_routed: bool = False):
     d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=V)
     if loaded is None:
         loaded = F.load_model(F.PackSource(ns.pack, ns.tier), d, layers=layers, vocab=V)
-    moe = router_inputs(mesh, loaded["lays"], M.live_ring_order(mesh), None)
-    if not fake_routed:
+    order = M.live_ring_order(mesh)
+    if fake_routed:
+        moe = router_inputs(mesh, loaded["lays"], order, None)
+    else:
+        # (the routed experts straight from the cache — no zeroed tensors made and freed first: their holes broke the weight copies'
+        # back-to-back placement; then the shared experts' and routers' bank streams as router_inputs makes them)
+        import ttnn
         t0 = time.time()
-        for t in moe["w01"] + moe["w2"]:
-            ttnn_deallocate(t)
-        moe["w01"], moe["w2"] = F.routed_from_cache(mesh, list(range(layers)))
+        w01, w2 = F.routed_from_cache(mesh, list(range(layers)))
+        ttnn.synchronize_device(mesh)
         loaded["seconds"]["routed_cache"] = time.time() - t0
-        print(f"r5: routed experts of {layers} layers from {F.bf4_cache_dir()} in {loaded['seconds']['routed_cache']:.0f} s", flush=True)
+        print(f"r5: routed experts of {layers} layers from {F.bf4_cache_dir()} in {loaded['seconds']['routed_cache']:.0f} s "
+              f"(w0_w1 {tuple(w01[0].shape)} {w01[0].dtype}, allocated {w01[0].is_allocated()})", flush=True)
+        shared = [[M.shared_bank_stream(loaded["lays"], chip, order.index(b)) for b in range(M.RING)] for chip in range(M.CHIPS)]
+        router = [[M.router_bank_stream(loaded["lays"], order.index(b), chip) for b in range(M.RING)] for chip in range(M.CHIPS)]
+        sh, _ = M.bank_streams_tensor(mesh, shared, ttnn.bfloat8_b)
+        rt, _ = M.bank_streams_tensor(mesh, router, ttnn.bfloat16)
+        moe = dict(w01=w01, w2=w2, shared=sh, router=rt, ring_order=order)
     st = State(d, len(loaded["w"]["gdn"]), len(loaded["w"]["attn"]), 0, getattr(ns, "max_pos", 4096), zero=True)
     hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"])
     t0 = time.time()
@@ -751,11 +761,6 @@ def r5(ns) -> dict:
         res["first_diff_vs_ref"] = first[0] if first else None
         del model
     return res
-
-
-def ttnn_deallocate(t):
-    import ttnn
-    ttnn.deallocate(t)
 
 
 def demo_rows(ns) -> dict:

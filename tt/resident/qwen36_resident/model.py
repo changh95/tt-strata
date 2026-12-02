@@ -1388,7 +1388,29 @@ class ResidentModel:
             [lambda m=m: [mat(cm["D"]) for cm in m] for m in w["mlp"]],
             [lambda: [mat(h) for h in w["head"]]] if lm_head else [],
         ]
-        # one DRAM tensor per copy, allocated back to back so the copies sit at a fixed per-bank stride
+        # every copy of an entry in ONE DRAM tensor, stacked along K: copy k's tile rows k Kt .. of each bank's shard, so the copies sit at
+        # a fixed per-bank stride (Kt x the shard's tile columns x the tile's bytes) whatever the allocator's free space looks like (R5:
+        # 48 distinct real layers after other tensors came and went left holes, and copies allocated one by one landed in different
+        # ones). The host image is filled copy by copy (Deferred weights read one layer at a time).
+        def stacked(mats, layout, Kt, dt, mat_of=None):
+            """(tensor, stride, copies) for the copies' per-chip matrices: mats a list of functions giving every chip's matrix of a
+            copy (or, with mat_of, of items: mat_of(item, chip))"""
+            k = len(mats)
+            host = torch.zeros(n, 1, k * Kt * TILE, layout.width * TILE * banks)
+            for i, m in enumerate(mats):
+                per = [mat_of(m, c) for c in range(n)] if mat_of is not None else m()
+                for c in range(n):
+                    host[c, 0, i * Kt * TILE : (i + 1) * Kt * TILE] = layout(per[c])
+                del per
+            mc_ = ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+                ttnn.BufferType.DRAM,
+                ttnn.ShardSpec(dram_grid, [k * Kt * TILE, layout.width * TILE], ttnn.ShardOrientation.ROW_MAJOR),
+            )
+            t = settled(ttnn.from_torch(host, dtype=dt, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=mc_, mesh_mapper=per_chip))
+            del host
+            return t, Kt * layout.width * TILE_BYTES[dt], k
+
         self._keep = []
         self.w_entries = []  # (first copy's tensor or None, stride, copies)
         self._w_geo = [(e, g, c) for e, g, c in zip(entries, geo, cols_of)]
@@ -1403,30 +1425,9 @@ class ResidentModel:
                 self.w_entries.append((None, 0, 1))
                 continue
             layout = BankLayout(Kt, cc, sb)
-            mc = ttnn.MemoryConfig(
-                ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-                ttnn.BufferType.DRAM,
-                ttnn.ShardSpec(dram_grid, [Kt * TILE, layout.width * TILE], ttnn.ShardOrientation.ROW_MAJOR),
-            )
-            copies = []
-            for m in mats:
-                t = ttnn.from_torch(
-                    torch.stack([layout(mm) for mm in m()]).unsqueeze(1),
-                    dtype=dt,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=mesh,
-                    memory_config=mc,
-                    mesh_mapper=per_chip,
-                )
-                copies.append(settled(t))
-            addrs = [t.buffer_address() for t in copies]
-            stride = (addrs[1] - addrs[0]) & 0xFFFFFFFF if len(addrs) > 1 else 0
-            assert all(((b - a) & 0xFFFFFFFF) == stride for a, b in zip(addrs, addrs[1:])), (
-                "weight copies are not at a fixed DRAM stride",
-                addrs[:4],
-            )
-            self._keep += copies
-            self.w_entries.append((copies[0], stride, len(copies)))
+            t, stride, k = stacked(mats, layout, Kt, dt)
+            self._keep.append(t)
+            self.w_entries.append((t, stride if k > 1 else 0, k))
         Deferred.release()
         # tt-strata P1 R2: the HC entries (per GR copy one tensor per entry, at a fixed per-bank stride), the gamma tensor (per chip, per
         # GR copy and hidden tile j of the chip: g_b hi | lo as 8 bf16 1 x 32 tiles), the R dump
@@ -1440,21 +1441,9 @@ class ResidentModel:
             for Kt, cols, mat_of in ((HC_DJ_KT, dj_cols, hc_dj_mat), (HC_UP_KT, up_cols, hc_up_mat)):
                 sb_ = block_geometry(Kt, PROJ_DT)[0]
                 layout = BankLayout(Kt, cols, sb_)
-                mc = ttnn.MemoryConfig(
-                    ttnn.TensorMemoryLayout.WIDTH_SHARDED,
-                    ttnn.BufferType.DRAM,
-                    ttnn.ShardSpec(dram_grid, [Kt * TILE, layout.width * TILE], ttnn.ShardOrientation.ROW_MAJOR),
-                )
-                copies = []
-                for gw in self.hc_grs_all:
-                    t = ttnn.from_torch(torch.stack([layout(mat_of(gw, c)) for c in range(n)]).unsqueeze(1), dtype=PROJ_DT,
-                                        layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=mc, mesh_mapper=per_chip)
-                    copies.append(settled(t))
-                addrs = [t.buffer_address() for t in copies]
-                stride = (addrs[1] - addrs[0]) & 0xFFFFFFFF if len(addrs) > 1 else 0
-                assert all(((b - a) & 0xFFFFFFFF) == stride for a, b in zip(addrs, addrs[1:])), "HC copies not at a fixed stride"
-                self._keep += copies
-                self.hc_w.append((copies[0], stride, len(copies)))
+                t, stride, k = stacked(self.hc_grs_all, layout, Kt, PROJ_DT, mat_of=mat_of)  # (all GR copies in one tensor)
+                self._keep.append(t)
+                self.hc_w.append((t, stride if k > 1 else 0, k))
             gam = hc_gamma_rows(self.hc_grs_all, n)
             self.hc_gamma = dram_t(gam, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
             if hc.get("dump"):
