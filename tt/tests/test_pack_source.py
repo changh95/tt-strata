@@ -71,8 +71,9 @@ def test_gate_and_up_are_joined_gate_first_and_experts_are_sliced_without_the_re
 
 
 def test_transforms_alog_reshapes_and_split_indexer():
-    a_log = np.array([-1.0, 0.5, 2.0])
-    pk = FakePack({"blk.0.ssm_a": -np.exp(a_log), "blk.0.ssm_conv1d.weight": np.arange(4 * 10240, dtype=np.float32).reshape(4, 10240).T.copy(),
+    a_log = np.linspace(-1.0, 2.0, 48)                                       # checkpoint order
+    pack_order = [(i % 16) * 3 + i // 16 for i in range(48)]                 # pack head i holds checkpoint head pack_order[i]
+    pk = FakePack({"blk.0.ssm_a": -np.exp(a_log[pack_order]), "blk.0.ssm_conv1d.weight": np.arange(4 * 10240, dtype=np.float32).reshape(4, 10240).T.copy(),
                    "blk.3.indexer.q_proj.weight": np.ones((512, 2560), np.float32), "blk.3.indexer.k_proj.weight": np.zeros((128, 2560), np.float32),
                    "blk.0.ffn_gate_inp_shexp.weight": np.arange(2560, dtype=np.float32)})
     assert np.allclose(P.build(pk, f"{P.LM}layers.0.linear_attn.A_log"), a_log)
@@ -135,3 +136,23 @@ def test_install_serves_pack_tensors_and_leaves_the_rest_to_the_checkpoint(tmp_p
     finally:
         P.PLE_PART_ROWS = old_rows
         sys.modules.pop("fake_ckpt_mod", None)
+
+
+def test_value_heads_are_reordered_from_the_packs_tiling_to_the_checkpoints_grouping():
+    # pack head i = key head i % 16, copy i // 16; checkpoint head c = 3 * key head + copy  (measured, tt/tools/verify_pack_map.py 2026-12-02)
+    ck = np.arange(P.V_HEADS, dtype=np.float32)                              # a [48] tensor: value = checkpoint head index
+    pack = np.array([(i % 16) * 3 + i // 16 for i in range(48)], dtype=np.float32)
+    assert (P._v_heads(pack, 0, 0, 1) == ck).all()
+    blocks = np.repeat(pack, 2)                                              # head blocks of 2 behind a 4-row prefix
+    x = np.concatenate([np.full(4, -1.0, np.float32), blocks])
+    y = P._v_heads(x, 0, 4, 2)
+    assert (y[:4] == -1).all() and (y[4:] == np.repeat(ck, 2)).all()
+    m = np.stack([blocks, blocks + 100])                                     # along axis 1 (out_proj's input columns)
+    assert (P._v_heads(m, 1, 0, 2)[1] == np.repeat(ck, 2) + 100).all()
+
+
+def test_zero_centred_norms_lose_the_stored_one_and_a_log_is_recovered():
+    pk = FakePack({"blk.0.hc_attn_norm.weight": np.array([1.5, 0.75], np.float32),
+                   "blk.0.ssm_a": -np.exp(np.array([(i % 16) * 3 + i // 16 for i in range(48)], np.float32) / 10)})
+    assert np.allclose(P.build(pk, f"{P.LM}layers.0.attn_hyper_connection.hc_norm.weight"), [0.5, -0.25])
+    assert np.allclose(P.build(pk, f"{P.LM}layers.0.linear_attn.A_log"), np.arange(48) / 10, atol=1e-6)

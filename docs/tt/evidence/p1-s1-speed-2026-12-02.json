@@ -1,0 +1,400 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1 stage 1: engine-only levers (prefill slab, event cadence, MTP)",
+ "label": "QuietBox 2 (4 Blackhole, 1x4 line), original BF16 checkpoint with bfp4_b experts, greedy, 256 tokens, 2 prompts per length (code review, tt/tools/engine_speed.py), batch 1; strata-tt-engine on tt-metal v0.83.0-dev20261107; pinned uploads off",
+ "thermal": "every variant started below 50 C (tt/tools/thermal_log.py); no abort, no thermal trip; chip max and AICLK min per length below. CPU Tctl max 85.9 C",
+ "variants": {
+  "base": "",
+  "slab2048": "--prefill-slab 2048",
+  "slab2048-ev0": "--prefill-slab 2048 --prefill-event-rows 0",
+  "mtp4": "--mtp 4",
+  "mtp4-slab2048": "--mtp 4 --prefill-slab 2048 --prefill-event-rows 0"
+ },
+ "ready_s": {
+  "base": 81.1,
+  "slab2048": 114.8,
+  "slab2048-ev0": 88.9,
+  "mtp4": 175.8,
+  "mtp4-slab2048": 112.4
+ },
+ "startup_replay": "gate_pass=True at every start (12 records; 13 with a slab, the demo adds its slab record)",
+ "results": {
+  "base": {
+   "1K": {
+    "prompt_tps": [
+     713.6,
+     707.9
+    ],
+    "output_tps": [
+     38.1,
+     38.14
+    ],
+    "drafts_accepted/offered": [
+     "0/0",
+     "0/0"
+    ],
+    "greedy_agreement_vs_base": [
+     1.0,
+     1.0
+    ],
+    "first_divergence_vs_base": [
+     null,
+     null
+    ],
+    "chip_temp_max_c": 56.109,
+    "aiclk_min_mhz": 1343.0
+   },
+   "4K": {
+    "prompt_tps": [
+     794.2,
+     801.8
+    ],
+    "output_tps": [
+     36.3,
+     36.31
+    ],
+    "drafts_accepted/offered": [
+     "0/0",
+     "0/0"
+    ],
+    "greedy_agreement_vs_base": [
+     1.0,
+     1.0
+    ],
+    "first_divergence_vs_base": [
+     null,
+     null
+    ],
+    "chip_temp_max_c": 57.519,
+    "aiclk_min_mhz": 1337.0
+   },
+   "32K": {
+    "prompt_tps": [
+     803.9,
+     784.4
+    ],
+    "output_tps": [
+     36.3,
+     36.31
+    ],
+    "drafts_accepted/offered": [
+     "0/0",
+     "0/0"
+    ],
+    "greedy_agreement_vs_base": [
+     1.0,
+     1.0
+    ],
+    "first_divergence_vs_base": [
+     null,
+     null
+    ],
+    "chip_temp_max_c": 62.005,
+    "aiclk_min_mhz": 1331.0
+   }
+  },
+  "slab2048": {
+   "1K": {
+    "prompt_tps": [
+     713.7,
+     707.3
+    ],
+    "output_tps": [
+     38.11,
+     38.15
+    ],
+    "drafts_accepted/offered": [
+     "0/0",
+     "0/0"
+    ],
+    "greedy_agreement_vs_base": [
+     1.0,
+     1.0
+    ],
+    "first_divergence_vs_base": [
+     null,
+     null
+    ],
+    "chip_temp_max_c": 61.236,
+    "aiclk_min_mhz": 1343.0
+   },
+   "4K": {
+    "prompt_tps": [
+     1003.8,
+     1018.9
+    ],
+    "output_tps": [
+     36.31,
+     36.32
+    ],
+    "drafts_accepted/offered": [
+     "0/0",
+     "0/0"
+    ],
+    "greedy_agreement_vs_base": [
+     1.0,
+     1.0
+    ],
+    "first_divergence_vs_base": [
+     null,
+     null
+    ],
+    "chip_temp_max_c": 62.389,
+    "aiclk_min_mhz": 1300.0
+   },
+   "32K": {
+    "prompt_tps": [
+     1387.6,
+     1330.6
+    ],
+    "output_tps": [
+     36.31,
+     36.31
+    ],
+    "drafts_accepted/offered": [
+     "0/0",
+     "0/0"
+    ],
+    "greedy_agreement_vs_base": [
+     1.0,
+     1.0
+    ],
+    "first_divergence_vs_base": [
+     null,
+     null
+    ],
+    "chip_temp_max_c": 66.106,
+    "aiclk_min_mhz": 1287.0
+   }
+  },
+  "slab2048-ev0": {
+   "1K": {
+    "prompt_tps": [
+     715.4,
+     708.4
+    ],
+    "output_tps": [
+     38.12,
+     38.15
+    ],
+    "drafts_accepted/offered": [
+     "0/0",
+     "0/0"
+    ],
+    "greedy_agreement_vs_base": [
+     1.0,
+     1.0
+    ],
+    "first_divergence_vs_base": [
+     null,
+     null
+    ],
+    "chip_temp_max_c": 60.723,
+    "aiclk_min_mhz": 1343.0
+   },
+   "4K": {
+    "prompt_tps": [
+     1004.0,
+     1020.8
+    ],
+    "output_tps": [
+     36.32,
+     36.32
+    ],
+    "drafts_accepted/offered": [
+     "0/0",
+     "0/0"
+    ],
+    "greedy_agreement_vs_base": [
+     1.0,
+     1.0
+    ],
+    "first_divergence_vs_base": [
+     null,
+     null
+    ],
+    "chip_temp_max_c": 62.005,
+    "aiclk_min_mhz": 1343.0
+   },
+   "32K": {
+    "prompt_tps": [
+     1388.4,
+     1330.5
+    ],
+    "output_tps": [
+     36.31,
+     36.32
+    ],
+    "drafts_accepted/offered": [
+     "0/0",
+     "0/0"
+    ],
+    "greedy_agreement_vs_base": [
+     1.0,
+     1.0
+    ],
+    "first_divergence_vs_base": [
+     null,
+     null
+    ],
+    "chip_temp_max_c": 65.722,
+    "aiclk_min_mhz": 1287.0
+   }
+  },
+  "mtp4": {
+   "1K": {
+    "prompt_tps": [
+     684.2,
+     682.5
+    ],
+    "output_tps": [
+     56.68,
+     56.3
+    ],
+    "drafts_accepted/offered": [
+     "156/400",
+     "156/404"
+    ],
+    "greedy_agreement_vs_base": [
+     0.2891,
+     0.4102
+    ],
+    "first_divergence_vs_base": [
+     70,
+     103
+    ],
+    "chip_temp_max_c": 63.415,
+    "aiclk_min_mhz": 1343.0
+   },
+   "4K": {
+    "prompt_tps": [
+     765.8,
+     775.8
+    ],
+    "output_tps": [
+     61.17,
+     65.65
+    ],
+    "drafts_accepted/offered": [
+     "169/356",
+     "172/332"
+    ],
+    "greedy_agreement_vs_base": [
+     0.3398,
+     0.4766
+    ],
+    "first_divergence_vs_base": [
+     85,
+     66
+    ],
+    "chip_temp_max_c": 64.312,
+    "aiclk_min_mhz": 1331.0
+   },
+   "32K": {
+    "prompt_tps": [
+     776.3,
+     758.0
+    ],
+    "output_tps": [
+     60.17,
+     56.49
+    ],
+    "drafts_accepted/offered": [
+     "166/364",
+     "159/388"
+    ],
+    "greedy_agreement_vs_base": [
+     1.0,
+     0.9414
+    ],
+    "first_divergence_vs_base": [
+     null,
+     187
+    ],
+    "chip_temp_max_c": 67.773,
+    "aiclk_min_mhz": 1331.0
+   }
+  },
+  "mtp4-slab2048": {
+   "1K": {
+    "prompt_tps": [
+     692.8,
+     684.7
+    ],
+    "output_tps": [
+     56.78,
+     56.35
+    ],
+    "drafts_accepted/offered": [
+     "156/400",
+     "156/404"
+    ],
+    "greedy_agreement_vs_base": [
+     0.2891,
+     0.4102
+    ],
+    "first_divergence_vs_base": [
+     70,
+     103
+    ],
+    "chip_temp_max_c": 61.877,
+    "aiclk_min_mhz": 1343.0
+   },
+   "4K": {
+    "prompt_tps": [
+     961.8,
+     976.3
+    ],
+    "output_tps": [
+     61.22,
+     65.76
+    ],
+    "drafts_accepted/offered": [
+     "169/356",
+     "172/332"
+    ],
+    "greedy_agreement_vs_base": [
+     0.3398,
+     0.4766
+    ],
+    "first_divergence_vs_base": [
+     85,
+     66
+    ],
+    "chip_temp_max_c": 62.646,
+    "aiclk_min_mhz": 1331.0
+   },
+   "32K": {
+    "prompt_tps": [
+     1304.4,
+     1252.6
+    ],
+    "output_tps": [
+     60.25,
+     56.57
+    ],
+    "drafts_accepted/offered": [
+     "166/364",
+     "159/388"
+    ],
+    "greedy_agreement_vs_base": [
+     1.0,
+     0.9414
+    ],
+    "first_divergence_vs_base": [
+     null,
+     187
+    ],
+    "chip_temp_max_c": 66.235,
+    "aiclk_min_mhz": 1281.0
+   }
+  }
+ },
+ "findings": [
+  "slab 2048: prompt +26% at 4K and +70% at 32K (1,331-1,388 tok/s), output unchanged, greedy streams identical to base",
+  "event cadence (ev0): no measurable change",
+  "MTP 4: output +50-75% (56.3-65.8 tok/s), 39-52% of drafts accepted (2.6-3.1 tokens per pass); greedy streams diverge from MTP-off at tokens 66-187 in 5 of 6 prompts (ADR-018: reported)",
+  "MTP 4 + slab 2048 combine: output as MTP 4, prompt 1,253-1,304 tok/s at 32K"
+ ],
+ "raw": "strata-data/probes/p1/s1-*.{json,thermal.jsonl,engine.err}, s1-report.json"
+}

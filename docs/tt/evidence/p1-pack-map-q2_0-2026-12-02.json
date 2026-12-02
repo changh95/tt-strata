@@ -1,0 +1,454 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1 stage 2: the Q2_0 pack -> checkpoint map (tt/quant/pack_source.py) against the original BF16 checkpoint",
+ "pack": "ISTA-DASLab Qwen3.8-Flash-Next GSQ-RCO Q2_0 @ ed59f920, shard 1 (SHA-256 matched Strata's pin); shard 2 (n-gram table) still downloading",
+ "tool": "tt/tools/verify_pack_map.py (experts checked on experts 0, 255, 511 of each layer)",
+ "first_run": "411 of 1,163 tensors below cosine 0.9: zero-centred norms stored as weight + 1, and the Gated DeltaNet value heads stored in another order",
+ "found": {
+  "norms": "hc_norm (attn, mlp, final mixer), q_norm, k_norm, indexer q/k layernorm, PLE norms: pack = checkpoint + 1 exactly",
+  "gdn_value_heads": "pack head i = checkpoint head (i % 16) * 3 + i // 16 (in_proj_a rows match with cosine 0.9999997); applies to in_proj_qkv (v rows), in_proj_z, out_proj (input columns), in_proj_a/b, conv1d (v channels), A_log, dt_bias",
+  "ssm_a": "-exp(A_log)",
+  "linear_attn.norm": "stored as is"
+ },
+ "after_fix": {
+  "tensors": 1163,
+  "errors": 0,
+  "float_tensors": "exact (relative error 0)",
+  "quantized_tensors": "cosine by bit depth: Q2_0 0.84-0.94, Q3_K and up 0.92-0.999",
+  "by_class": {
+   "embed_tokens.weight": {
+    "n": 1,
+    "cos_min": 0.98839,
+    "cos_median": 0.98839,
+    "rel_err_max": 0.153,
+    "types": [
+     "Q3_K"
+    ]
+   },
+   "hyper_connection_mixer.hc_norm.weight": {
+    "n": 1,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "hyper_connection_mixer.input_mix_weight_down.weight": {
+    "n": 1,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "hyper_connection_mixer.input_mix_weight_up.weight": {
+    "n": 1,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.attn_hyper_connection.block_inject_weight.weight": {
+    "n": 48,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.attn_hyper_connection.hc_norm.weight": {
+    "n": 48,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.attn_hyper_connection.input_mix_weight_down.weight": {
+    "n": 48,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.attn_hyper_connection.input_mix_weight_up.weight": {
+    "n": 48,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.linear_attn.A_log": {
+    "n": 36,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.linear_attn.conv1d.weight": {
+    "n": 36,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.linear_attn.dt_bias": {
+    "n": 36,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.linear_attn.in_proj_a.weight": {
+    "n": 36,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.linear_attn.in_proj_b.weight": {
+    "n": 36,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.linear_attn.in_proj_qkv.weight": {
+    "n": 36,
+    "cos_min": 0.91841,
+    "cos_median": 0.98741,
+    "rel_err_max": 0.3962,
+    "types": [
+     "IQ4_XS",
+     "Q2_0",
+     "Q3_K",
+     "Q4_K"
+    ]
+   },
+   "layers.N.linear_attn.in_proj_z.weight": {
+    "n": 36,
+    "cos_min": 0.92067,
+    "cos_median": 0.9875,
+    "rel_err_max": 0.3913,
+    "types": [
+     "IQ4_XS",
+     "Q2_0",
+     "Q3_K",
+     "Q4_K"
+    ]
+   },
+   "layers.N.linear_attn.norm.weight": {
+    "n": 36,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.linear_attn.out_proj.weight": {
+    "n": 36,
+    "cos_min": 0.98737,
+    "cos_median": 0.99681,
+    "rel_err_max": 0.1585,
+    "types": [
+     "IQ4_XS",
+     "Q3_K",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ]
+   },
+   "layers.N.mlp.experts.down_proj": {
+    "n": 48,
+    "cos_min": 0.84126,
+    "cos_median": 0.91664,
+    "rel_err_max": 0.5503,
+    "types": [
+     "Q2_0"
+    ]
+   },
+   "layers.N.mlp.experts.gate_up_proj": {
+    "n": 48,
+    "cos_min": 0.83553,
+    "cos_median": 0.90871,
+    "rel_err_max": 0.5586,
+    "types": [
+     "Q2_0"
+    ]
+   },
+   "layers.N.mlp.gate.weight": {
+    "n": 48,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.mlp.shared_expert.down_proj.weight": {
+    "n": 48,
+    "cos_min": 0.90325,
+    "cos_median": 0.99581,
+    "rel_err_max": 0.4336,
+    "types": [
+     "IQ4_NL",
+     "Q2_0",
+     "Q4_0",
+     "Q5_0",
+     "Q8_0"
+    ]
+   },
+   "layers.N.mlp.shared_expert.gate_proj.weight": {
+    "n": 48,
+    "cos_min": 0.91104,
+    "cos_median": 0.98703,
+    "rel_err_max": 0.4129,
+    "types": [
+     "IQ4_XS",
+     "Q2_0",
+     "Q3_K",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ]
+   },
+   "layers.N.mlp.shared_expert.up_proj.weight": {
+    "n": 48,
+    "cos_min": 0.89679,
+    "cos_median": 0.98735,
+    "rel_err_max": 0.4428,
+    "types": [
+     "IQ4_XS",
+     "Q2_0",
+     "Q3_K",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ]
+   },
+   "layers.N.mlp.shared_expert_gate.weight": {
+    "n": 48,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.mlp_hyper_connection.block_inject_weight.weight": {
+    "n": 48,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.mlp_hyper_connection.hc_norm.weight": {
+    "n": 48,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.mlp_hyper_connection.input_mix_weight_down.weight": {
+    "n": 48,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.mlp_hyper_connection.input_mix_weight_up.weight": {
+    "n": 48,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.ple.conv1d.weight": {
+    "n": 1,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F16"
+    ]
+   },
+   "layers.N.ple.key_proj.weight": {
+    "n": 1,
+    "cos_min": 0.93567,
+    "cos_median": 0.93567,
+    "rel_err_max": 0.3529,
+    "types": [
+     "Q2_0"
+    ]
+   },
+   "layers.N.ple.norm_conv.weight": {
+    "n": 1,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.ple.norm_key.weight": {
+    "n": 1,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.ple.norm_query.weight": {
+    "n": 1,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.ple.value_proj.weight": {
+    "n": 1,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.self_attn.indexer.index_qk_proj.weight": {
+    "n": 12,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "BF16"
+    ]
+   },
+   "layers.N.self_attn.indexer.k_layernorm.weight": {
+    "n": 12,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.self_attn.indexer.q_layernorm.weight": {
+    "n": 12,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.self_attn.k_norm.weight": {
+    "n": 12,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.self_attn.k_proj.weight": {
+    "n": 12,
+    "cos_min": 0.98515,
+    "cos_median": 0.99593,
+    "rel_err_max": 0.1725,
+    "types": [
+     "IQ4_XS",
+     "Q3_K",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ]
+   },
+   "layers.N.self_attn.o_proj.weight": {
+    "n": 12,
+    "cos_min": 0.99674,
+    "cos_median": 0.99921,
+    "rel_err_max": 0.0807,
+    "types": [
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ]
+   },
+   "layers.N.self_attn.q_norm.weight": {
+    "n": 12,
+    "cos_min": 1.0,
+    "cos_median": 1.0,
+    "rel_err_max": 0.0,
+    "types": [
+     "F32"
+    ]
+   },
+   "layers.N.self_attn.q_proj.weight": {
+    "n": 12,
+    "cos_min": 0.91661,
+    "cos_median": 0.98775,
+    "rel_err_max": 0.4002,
+    "types": [
+     "IQ4_XS",
+     "Q2_0",
+     "Q3_K"
+    ]
+   },
+   "layers.N.self_attn.v_proj.weight": {
+    "n": 12,
+    "cos_min": 0.98502,
+    "cos_median": 0.99778,
+    "rel_err_max": 0.1729,
+    "types": [
+     "IQ4_XS",
+     "Q3_K",
+     "Q4_K",
+     "Q5_K",
+     "Q6_K"
+    ]
+   },
+   "lm_head.weight": {
+    "n": 1,
+    "cos_min": 0.99931,
+    "cos_median": 0.99931,
+    "rel_err_max": 0.0371,
+    "types": [
+     "Q5_K"
+    ]
+   }
+  }
+ },
+ "raw": "strata-data/probes/p1/verify-q2_0-shard1{,-v2}.jsonl"
+}

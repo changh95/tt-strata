@@ -20,6 +20,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import statistics
 import sys
 import time
@@ -68,6 +69,12 @@ def summarize_steps(calls: list[tuple[str, float, float]], token_times: list[flo
     return out
 
 
+def trace_number(t) -> str:
+    """`MeshTraceId(3)` (the chain's ids as Python prints them) or 3 -> "3", the CSV's METAL TRACE ID."""
+    m = re.search(r"(\d+)", str(t))
+    return m.group(1) if m else str(t)
+
+
 def analyze_device_csv(path: Path, head_ids, tail_ids) -> dict:
     """Per chip: device kernel ns by op over the HEAD/TAIL replays (median replay session), and per-replay totals."""
     rows = list(csv.DictReader(path.open()))
@@ -83,7 +90,7 @@ def analyze_device_csv(path: Path, head_ids, tail_ids) -> dict:
             return float(x)
         except (TypeError, ValueError):
             return 0.0
-    kinds = {**{str(t): "HEAD" for t in head_ids}, **{str(t): "TAIL" for t in tail_ids}}
+    kinds = {**{trace_number(t): "HEAD" for t in head_ids}, **{trace_number(t): "TAIL" for t in tail_ids}}
     by_replay = defaultdict(lambda: {"kernel_ns": 0.0, "gap_ns": 0.0, "ops": 0})
     by_op = defaultdict(lambda: defaultdict(lambda: {"n": 0, "kernel_ns": 0.0}))
     other_traces = defaultdict(int)

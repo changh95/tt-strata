@@ -341,3 +341,19 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
   collectives per layer on a 1D line; our engine runs with MTP off, no prefill slab and a sync after every 32-row chunk; pins could save at
   most about 4 s of the 81.5 s start (BF4 inventory hash 28.3 s and replay 29.2 s are the large parts) and nothing per token.
 - Started: the Q2_0 pack download (`tt/tools/fetch_pack.sh`, 66.4 GB, SHA-256 pinned; log `strata-data/logs/fetch-q2_0-2026-12-02.log`).
+
+## 2026-12-02: P1 stages 0 and 1 measured; the Q2_0 pack map checked against the checkpoint
+- **Stage 1, engine-only levers** (`docs/tt/evidence/p1-s1-speed-2026-12-02.json`; every run started below 50 C under `tt/tools/thermal_log.py`,
+  chips at most 68 C, AICLK at least 1,281 MHz, no thermal trip; start-up replay passed at every start):
+  - prefill slab 2048: prompt 711 / 1,011 / 1,359 tok/s at 1K / 4K / 32K (base 711 / 798 / 794), output unchanged, greedy streams identical.
+    Now the run-config default (`make_run_config.py --prefill-slab`, 0 = off).
+  - MTP 4: output 56.5 / 63.4 / 58.3 tok/s (base 38.1 / 36.3 / 36.3), 39-52% of drafts accepted; greedy streams diverge from MTP-off at
+    tokens 66-187 in 5 of 6 prompts (ADR-018: reported). MTP + slab combine. MTP stays opt-in until G7 and the server path are rechecked with it.
+  - the demo's own event cadence: no change.
+- **Stage 0.2, where a decode token goes** (`docs/tt/evidence/p1-s0-profile-2026-12-02.json`, `docs/tt/profile.md`): the host waits 26.09 of
+  26.24 ms; its own part is 0.11 ms. The device runs 1,143 kernels per token back to back (24.1 ms kernel time, 0.7 ms gaps; median op 14 us):
+  the demo's fused GenericOps 11.9 ms, Matmul 4.8, MoE 3.0, collectives 3.4. Removing every collective would leave about 21 ms; the RTX 5090 bar
+  is about 5.2 ms per token. Conclusion: the gap is the number and size of kernels, which the resident-engine design removes.
+- **Stage 2, the Q2_0 pack map** (`docs/tt/evidence/p1-pack-map-q2_0-2026-12-02.json`): shard 1 downloaded and SHA-checked; the first check found
+  zero-centred norms stored + 1 and the Gated DeltaNet value heads in another order; after the fix every float tensor matches exactly and
+  every quantized one by its bit depth (`docs/tt/weights.md`).

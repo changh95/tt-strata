@@ -76,4 +76,6 @@ def test_the_engines_mtp_and_prefill_options_pass_through_and_the_servers_drafti
     a = cfg["args"]
     assert a[a.index("--mtp") + 1] == "4" and a[a.index("--prefill-slab") + 1] == "2048" and a[a.index("--prefill-event-rows") + 1] == "0"
     assert cfg["mtp"] is False and cfg["drafting"] == "off"
-    assert "--mtp" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]
+    plain = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]
+    assert "--mtp" not in plain and plain[plain.index("--prefill-slab") + 1] == "2048"          # the slab is the default (P1 stage 1)
+    assert "--prefill-slab" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab=None)["args"]

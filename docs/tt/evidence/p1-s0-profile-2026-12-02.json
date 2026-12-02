@@ -1,0 +1,70 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1 stage 0.2: where a decode token's time goes (base config, MTP off)",
+ "tool": "tt/tools/decode_profile.py (docs/tt/profile.md)",
+ "host_timing": {
+  "prompt": "code-review-1000-r0 (1,000 tokens)",
+  "tokens": 64,
+  "ms_per_token_median": 26.241,
+  "host_wait_for_device_ms_median": 26.09,
+  "host_critical_path_ms_median": 0.112,
+  "ple_refresh_ms_median": 0.099
+ },
+ "device_profiler": {
+  "prompt": "64 tokens",
+  "tokens": 16,
+  "ms_per_token_profiled": 25.258,
+  "tail_replay_chip0": {
+   "ops": 1143,
+   "kernel_ms": 24.13,
+   "op_to_op_ms": 0.68,
+   "span_ms_at_1350MHz": 24.8
+  },
+  "by_op_chip0_ms": {
+   "GenericOp (the demo's fused kernels)": [
+    496,
+    11.88
+   ],
+   "Matmul": [
+    200,
+    4.83
+   ],
+   "MoECompute": [
+    47,
+    3.05
+   ],
+   "ReduceScatterMinimalAsync": [
+    47,
+    1.7
+   ],
+   "AllGather": [
+    116,
+    1.04
+   ],
+   "ReduceScatter": [
+    47,
+    0.69
+   ],
+   "QSA (SparseSDPA, TopK, IndexerScore)": [
+    36,
+    0.59
+   ],
+   "other": [
+    104,
+    0.35
+   ]
+  },
+  "op_duration_us": {
+   "median": 13.9,
+   "p90": 46.5,
+   "max": 100.3
+  },
+  "head_replay_chip0": "5 ops, about 0.06 ms kernel"
+ },
+ "reading": [
+  "The host is not the limit: it waits 26.09 of 26.24 ms per token; its own part (token, PLE lookup and write, TAIL enqueue) is 0.11 ms.",
+  "The device is busy, not idle: 1,143 kernels per token back to back (0.7 ms of gaps), each a batch-1 op of 14 us median.",
+  "Collectives are 3.4 ms of 24.1; removing every one would leave about 21 ms. Reaching the RTX 5090 (about 5.2 ms per token) needs far fewer, larger kernels that run near DRAM bandwidth: the resident-engine design."
+ ],
+ "raw": "strata-data/probes/p1/prof-{host,dev}-base/ (cpp_device_perf_report.csv kept; the 40 GB profile_log_device.csv deleted)"
+}

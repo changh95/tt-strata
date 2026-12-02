@@ -14,7 +14,8 @@ tensor that the pack holds, so the cache builders, the start-up admission and th
 - the n-gram table rows come from the pack's IQ4_NL `per_layer_token_embd` (128 checkpoint parts of 2,500,012 rows, concatenated), dequantized
   per row to the 320 BF16 bytes the demo expects.
 
-Transforms marked `VERIFY` are inferred from names and shapes; `tt/tools/verify_pack_map.py` checks every one against the original checkpoint.
+Every transform was checked against the original checkpoint with `tt/tools/verify_pack_map.py` (zero-centred norms stored + 1, the Gated DeltaNet
+value heads stored in another order, `ssm_a` = -exp(A_log)).
 """
 from __future__ import annotations
 
@@ -44,6 +45,30 @@ def _identity(a: np.ndarray) -> np.ndarray:
     return a
 
 
+# Measured against the original checkpoint (tt/tools/verify_pack_map.py, 2026-12-02, Q2_0):
+# - zero-centred norms are stored as weight + 1 (relative error 0 after subtracting 1);
+# - the Gated DeltaNet value heads are stored tiled by key head (pack head i = k + 16 j) where the checkpoint groups them per key head
+#   (checkpoint head 3 k + j): checkpoint head c is pack head (c % 3) * 16 + c // 3 (in_proj_a rows match with cosine 0.9999997; A_log and
+#   dt_bias then match exactly).
+K_HEADS, V_HEADS, HEAD_DIM = 16, 48, 128
+V_FROM_PACK = np.array([(c % (V_HEADS // K_HEADS)) * K_HEADS + c // (V_HEADS // K_HEADS) for c in range(V_HEADS)])
+
+
+def _minus_one(a: np.ndarray) -> np.ndarray:
+    return a - 1.0
+
+
+def _v_heads(a: np.ndarray, axis: int = 0, start: int = 0, dim: int = HEAD_DIM) -> np.ndarray:
+    """Reorder the value-head blocks (V_HEADS blocks of `dim` along `axis`, from `start`) from the pack's order to the checkpoint's."""
+    a = np.moveaxis(a, axis, 0)
+    blocks = a[start:start + V_HEADS * dim].reshape(V_HEADS, dim, *a.shape[1:])[V_FROM_PACK].reshape(V_HEADS * dim, *a.shape[1:])
+    out = np.concatenate([a[:start], blocks, a[start + V_HEADS * dim:]], axis=0)
+    return np.moveaxis(out, 0, axis)
+
+
+QK_ROWS = 2 * K_HEADS * HEAD_DIM                                         # q and k ahead of v in in_proj_qkv and conv1d (4,096 rows)
+
+
 @dataclass(frozen=True)
 class Spec:
     """How one checkpoint tensor is made from pack tensors: `parts` (GGUF names, numpy shape = reversed `ne`) joined along `axis` (None: one part),
@@ -70,7 +95,7 @@ def _layer_map(L: int) -> dict[str, Spec]:
     }
     for hc, g in (("attn_hyper_connection", "hc_attn_"), ("mlp_hyper_connection", "hc_ffn_")):
         m[f"{p}{hc}.block_inject_weight.weight"] = Spec((b + g + "inject.weight",))
-        m[f"{p}{hc}.hc_norm.weight"] = Spec((b + g + "norm.weight",), note="VERIFY norm convention")
+        m[f"{p}{hc}.hc_norm.weight"] = Spec((b + g + "norm.weight",), post=_minus_one)
         m[f"{p}{hc}.input_mix_weight_down.weight"] = Spec((b + g + "down.weight",))
         m[f"{p}{hc}.input_mix_weight_up.weight"] = Spec((b + g + "up.weight",))
     if L % 4 == 3:                                                      # QSA layers 3, 7, ..., 47 (full_attention_interval 4)
@@ -78,31 +103,33 @@ def _layer_map(L: int) -> dict[str, Spec]:
         m.update({
             a + "q_proj.weight": Spec((b + "attn_q.weight",)), a + "k_proj.weight": Spec((b + "attn_k.weight",)),
             a + "v_proj.weight": Spec((b + "attn_v.weight",)), a + "o_proj.weight": Spec((b + "attn_output.weight",)),
-            a + "q_norm.weight": Spec((b + "attn_q_norm.weight",), note="VERIFY norm convention"),
-            a + "k_norm.weight": Spec((b + "attn_k_norm.weight",), note="VERIFY norm convention"),
+            a + "q_norm.weight": Spec((b + "attn_q_norm.weight",), post=_minus_one),
+            a + "k_norm.weight": Spec((b + "attn_k_norm.weight",), post=_minus_one),
             a + "indexer.index_qk_proj.weight": Spec((b + "indexer.q_proj.weight", b + "indexer.k_proj.weight"), axis=0),
-            a + "indexer.q_layernorm.weight": Spec((b + "indexer.q_norm.weight",), note="VERIFY norm convention"),
-            a + "indexer.k_layernorm.weight": Spec((b + "indexer.k_norm.weight",), note="VERIFY norm convention"),
+            a + "indexer.q_layernorm.weight": Spec((b + "indexer.q_norm.weight",), post=_minus_one),
+            a + "indexer.k_layernorm.weight": Spec((b + "indexer.k_norm.weight",), post=_minus_one),
         })
     else:                                                               # Gated DeltaNet
         a = f"{p}linear_attn."
         m.update({
-            a + "in_proj_qkv.weight": Spec((b + "attn_qkv.weight",)), a + "in_proj_z.weight": Spec((b + "attn_gate.weight",)),
-            a + "out_proj.weight": Spec((b + "ssm_out.weight",)),
-            a + "in_proj_a.weight": Spec((b + "ssm_alpha.weight",)), a + "in_proj_b.weight": Spec((b + "ssm_beta.weight",)),
-            a + "conv1d.weight": Spec((b + "ssm_conv1d.weight",), shape=(10240, 1, 4)),
-            a + "A_log": Spec((b + "ssm_a",), post=lambda x: np.log(-x), note="VERIFY ssm_a = -exp(A_log)"),
-            a + "dt_bias": Spec((b + "ssm_dt.bias",)),
-            a + "norm.weight": Spec((b + "ssm_norm.weight",), note="VERIFY norm convention"),
+            a + "in_proj_qkv.weight": Spec((b + "attn_qkv.weight",), post=lambda x: _v_heads(x, 0, QK_ROWS)),
+            a + "in_proj_z.weight": Spec((b + "attn_gate.weight",), post=lambda x: _v_heads(x, 0)),
+            a + "out_proj.weight": Spec((b + "ssm_out.weight",), post=lambda x: _v_heads(x, 1)),
+            a + "in_proj_a.weight": Spec((b + "ssm_alpha.weight",), post=lambda x: _v_heads(x, 0, 0, 1)),
+            a + "in_proj_b.weight": Spec((b + "ssm_beta.weight",), post=lambda x: _v_heads(x, 0, 0, 1)),
+            a + "conv1d.weight": Spec((b + "ssm_conv1d.weight",), post=lambda x: _v_heads(x, 0, QK_ROWS), shape=(10240, 1, 4)),
+            a + "A_log": Spec((b + "ssm_a",), post=lambda x: _v_heads(np.log(-x), 0, 0, 1)),           # stored as -exp(A_log)
+            a + "dt_bias": Spec((b + "ssm_dt.bias",), post=lambda x: _v_heads(x, 0, 0, 1)),
+            a + "norm.weight": Spec((b + "ssm_norm.weight",)),
         })
     if L == PLE_LAYER:
         q = f"{p}ple."
         m.update({
             q + "key_proj.weight": Spec((b + "ple_key.weight",)), q + "value_proj.weight": Spec((b + "ple_value.weight",)),
-            q + "conv1d.weight": Spec((b + "ple_conv1d.weight",), shape=(10240, 1, 4), note="VERIFY conv layout"),
-            q + "norm_conv.weight": Spec((b + "ple_norm_conv.weight",), note="VERIFY norm convention"),
-            q + "norm_key.weight": Spec((b + "ple_norm_key.weight",), note="VERIFY norm convention"),
-            q + "norm_query.weight": Spec((b + "ple_norm_query.weight",), note="VERIFY norm convention"),
+            q + "conv1d.weight": Spec((b + "ple_conv1d.weight",), shape=(10240, 1, 4)),
+            q + "norm_conv.weight": Spec((b + "ple_norm_conv.weight",), post=_minus_one),
+            q + "norm_key.weight": Spec((b + "ple_norm_key.weight",), post=_minus_one),
+            q + "norm_query.weight": Spec((b + "ple_norm_query.weight",), post=_minus_one),
         })
     return m
 
@@ -111,7 +138,7 @@ def build_map(layers: int = 48) -> dict[str, Spec]:
     m: dict[str, Spec] = {
         "lm_head.weight": Spec(("output.weight",)),
         f"{LM}embed_tokens.weight": Spec(("token_embd.weight",)),
-        f"{LM}hyper_connection_mixer.hc_norm.weight": Spec(("output_hc_norm.weight",), note="VERIFY norm convention"),
+        f"{LM}hyper_connection_mixer.hc_norm.weight": Spec(("output_hc_norm.weight",), post=_minus_one),
         f"{LM}hyper_connection_mixer.input_mix_weight_down.weight": Spec(("output_hc_down.weight",)),
         f"{LM}hyper_connection_mixer.input_mix_weight_up.weight": Spec(("output_hc_up.weight",)),
     }

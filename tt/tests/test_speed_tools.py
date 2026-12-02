@@ -57,7 +57,7 @@ def test_profiler_csv_is_summed_per_chip_trace_kind_and_op(tmp_path):
         w = csv.writer(h)
         w.writerow(cols)
         w.writerows(rows)
-    out = DP.analyze_device_csv(f, head_ids=[9], tail_ids=[7])
+    out = DP.analyze_device_csv(f, head_ids=["MeshTraceId(9)"], tail_ids=[7])
     c = out["chips"]["0"]
     assert c["TAIL"]["replays"] == 2 and c["TAIL"]["kernel_ms_median"] == 0.004 and c["HEAD"]["kernel_ms_median"] == 0.0005
     assert c["ccl_ms_per_token"] == 0.003 and c["all_ops_ms_per_token"] == 0.0045 and out["other_trace_rows"] == {"99": 2}

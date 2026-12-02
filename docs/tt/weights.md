@@ -41,3 +41,9 @@ No MTP tensors: Strata re-quantizes the MTP head from the original BF16 for ever
 - All routed experts are plain Q2_0: one fp16 scale per 64 values, codes 0..3, value `(code-1)*d` (`ggml-common.h:187-192`). Converting them needs only that dequantizer, applied per expert row.
 - Everything else needs the full list of dequantizers above; all of them have reference code in Strata's `third_party/strata-ggml/ggml/src/ggml-quants.c` (`dequantize_row_`: q2_0 `:439`, q4_0 `:459`, q5_0 `:500`, q8_0 `:553`, q3_K `:1305`, q4_K `:1529`, q5_K `:1731`, q6_K `:1939`, iq4_nl `:2725`, iq4_xs `:2743`; checked).
 - The embedding and the head are quantized (Q3_K, Q5_K): the host dequantizes the embedding rows it gathers; the head is dequantized once.
+
+## Checked against the original checkpoint (2026-12-02, P1)
+`tt/tools/verify_pack_map.py` compared every mapped tensor of shard 1 with the original BF16 checkpoint (`docs/tt/evidence/p1-pack-map-q2_0-2026-12-02.json`). Two conventions differ from the table above, and `tt/quant/pack_source.py` undoes both:
+- Zero-centred norms (`hc_*_norm`, `output_hc_norm`, `attn_{q,k}_norm`, `indexer.{q,k}_norm`, `ple_norm_*`) are stored as weight + 1. `ssm_norm` is stored as is. `ssm_a` is -exp(A_log).
+- The Gated DeltaNet value heads are tiled by key head: pack head i is checkpoint head (i % 16) * 3 + i // 16. This reorders the v rows of `attn_qkv` and `ssm_conv1d`, the rows of `attn_gate`, `ssm_alpha`, `ssm_beta`, `ssm_a`, `ssm_dt.bias` and the input columns of `ssm_out`.
+After both, float tensors match exactly and quantized tensors match by their bit depth (Q2_0 cosine 0.84-0.94, Q3_K and up 0.92-0.999); gate/up order and every orientation in the table are confirmed.
