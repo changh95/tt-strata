@@ -1,5 +1,64 @@
 # R3 spike: routed MoE in the resident engine, reading the demo's BF4 experts in place
 
+## Implementation status (2026-12-02)
+
+Built in `tt/resident/` (commits e94a9452, 8685e49b, cuts 1-4, 583201d0). Enabled by `ResidentModel(moe=...)` with
+`RESIDENT_MODEL=flashnext`. Without `moe`, the 27B and R1 paths are unchanged: R1 step 5 PCC 0.999927 / rel 0.01209, 27B worst rel
+0.0554 / PCC 0.99852, identical after every cut.
+
+What was built:
+- **Slice 1 (named arg `moe`).** Routed experts read in place from the demo's BF4 tensors. One MoE core per bank (j0) streams its ring
+  role's blocks (`K/streamer_reader.cpp` MoeStream). Compute: custom_mm W0/W1, silu·u·w on the SFPU, ring activation exchange, W2
+  (`K/streamer_compute.cpp` moe_w01, moe_w2).
+- **Slice 2 (`moe_shared`).** Shared expert in bf8, unpadded TP/4 on j1 of roles 0-4; its down block finalizes each MoE core's W2.
+- **Slice 3 (`moe_router`).** Router on device, split over the chips. Per chip: 4 column tiles × 4 K quarters on j2/j3, and one K
+  quarter of the gate on j1 of role 5. Owners add partner rows in fp32 on the SFPU and keep a top-10 by packed key. The hub merges 4
+  lists, exchanges entries over the fabric, merges again, and sends a two-phase record (ids, then weights and gate) by linked
+  multicast (`K/mlp_hub.cpp` route_phase).
+- **Cuts 1-5.** Local list building; compute marks after `tensix_sync` (PACK stamps were issue times); one division for the
+  weights; linked multicast instead of a barrier (tt-1xx/blackhole/noc/noc.h:23-28); TP router; two-phase record; bank priority
+  (j1-j3 hold their prefetch while j0 streams the routed experts).
+- **Specification and checks.** `fn_moe.py` is the spec with bit-level mirrors (route, emulate_routing, hub_tp_record), 15 tests in
+  `tt/tests/test_fn_moe.py`. Device checks: `r3_check.py` (upload, fixed, router, timing + `routing_breakdown`), `r3_probe.py`,
+  `r3_probe2.py`.
+
+Switches (env → named arg, default): `RESIDENT_ROUTER_FIDELITY` → `router_fidelity` (HiFi2), `RESIDENT_MOE_BANK_PRIORITY` →
+`moe_bank_priority` (1), `RESIDENT_MOE_INFLIGHT` → `moe_inflight` (4, no measurable effect); `kRouteLinked` constant in `mlp_hub.cpp`.
+
+Measured on T2 (4 chips; 48-layer skeleton with random mixers; pack layer 24's MoE, Q2_0; traced decode step):
+
+| R1, no MoE | fixed records | slice 3 | cut 1 | cut 2 | cut 3 | cut 4 | cut 5 |
+|---|---|---|---|---|---|---|---|
+| 3.510 ms | 4.968 ms | 6.035 | 5.896 | 5.894 | 5.791 | 5.778 | **5.410** |
+
+- **Routing** (cut 4, medians in µs after the MoE half's x multicast): router matmul end 1.64; column lists at the hub 4.15 (last
+  4.53); entry sent 5.84; other chips' entries merged 8.15; record seen by MoE cores 8.85 (cut 5: 8.56); weights seen 10.65.
+- **Experts.** With bank priority, a MoE core has all its expert blocks 27.8 µs after the record: about 4.33 × 345 KB at about
+  53 GB/s, the bank rate. Without bank priority: 31.5 µs, step 5.715 ms.
+- **Not measured.** Timing runs use zero-filled experts (same byte counts as real experts).
+
+Precision:
+- **custom_mm** truncates weights to 5 significand bits on Blackhole (probe 1: rel 0.0026 vs the LoFi emulation for bf4, bf8 and
+  bf16 weights) and adds about 0.15% of its own (probe 2: 0.00157, vs 6.7e-5 for a LoFi matmul_tiles).
+- **Router needs fp32 logits.** Top-10 set agreement with Ref A' on 3,584 real rows from 7 layers (`r3_check router-real`): exact
+  fp32 99.27%, HiFi2 (h at 7 bits) 98.74%, bf8 weights 93.9%, custom_mm LoFi 92.6%, exact with bf16 logits 87.9%. On device,
+  HiFi2 and HiFi4 give the same ids (14/16) and PCC.
+- **Shared expert must be bf8.** Rel error of the MoE output: 0.0083 with bf8, 0.131 with bf4.
+- **Device vs exact torch_step** (4 layers, real router): rel 2.1-3.2%, PCC ≥ 0.99953. Most is the mixers' LoFi bf8 projections (a
+  LoFi torch_step accounts for all but about 1%); the MoE path alone (`--zero-mixers`) is 0.55%. The 2/16 record mismatches per step
+  are near-ties (10th-to-11th logit gap below the logit noise).
+
+Left:
+- **HiFi2 projections** (`proj_fidelity`, in progress): probe 2 measured rel 1.34% → 0.28% per bf8 projection.
+- **custom_mm's extra error on the experts.** matmul_block ct=4 at LoFi reads the demo's [10K × 4] blocks unchanged, at 23 ticks per
+  tile vs 12-14 for custom_mm.
+- **Gap to fixed records (0.44 ms).** Experts cannot be prefetched before the record; an expert ring would let j0 prefetch its
+  next-layer weights during routing (5.7). Remaining routing pieces: fabric exchange (about 2.3 µs), the hub's phases on its BRISC,
+  the owner list (about 1.1 µs).
+- **Not covered yet.** The MTP layer's MoE; single-chip T1 (the TP router assumes 4 chips × 128 experts).
+
+---
+
 Read-only spike, 2026-12-02. No device runs, no repo edits. One CPU-only check was run: the demo's packer
 (`moe_compute_utils.py`) was loaded under a stub `ttnn` module (just `TILE_SIZE = 32`) and fed tagged tensors, to confirm
 the tile maps in section 1 (script and output in the appendix). Numbers marked *estimate* are not measured.

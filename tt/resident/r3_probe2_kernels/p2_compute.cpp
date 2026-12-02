@@ -4,6 +4,8 @@
 //   0 custom_mm_block (LoFi only), ct columns per call, kt = K (the engine's form with ct = 1): fp32 1 x 32 tiles (pack_block_contiguous)
 //   1 matmul_tiles, one weight tile per call (matmul.h:166): fp32 32 x 32 tiles (row 0 holds the output)
 //   2 matmul_block, ct weight tiles per call sharing the in0 tile (matmul.h:208-277), rt 1: fp32 32 x 32 tiles
+//   3 matmul_tiles as 1, packed by pack_tile (pack_init) into a bf16 1 x 32 tile (cb 20): the engine's kProjHiFi pack
+//   4 matmul_tiles as 1, packed by pack_block_contiguous (pack_init, pack_block_contiguous_init) into the bf16 1 x 32 tile
 // The PACK thread stamps the wall clock after the first output's pack and after the last (cb_ts, 2 words), each after tensix_sync
 // (tt_llk_blackhole/common/inc/ckernel.h:224-227: blocks until the thread's issued Tensix instructions are done, so the stamp is the
 // packer's real progress, not the RISC-V's issue time): the loop's ticks per product tile are (t1 - t0) / ((R N / ct - 1) ct K).
@@ -20,7 +22,7 @@
 namespace {
 constexpr uint32_t R = get_compile_time_arg_val(0), K = get_compile_time_arg_val(1), N = get_compile_time_arg_val(2);
 constexpr uint32_t mode = get_compile_time_arg_val(3), ct = get_compile_time_arg_val(4);
-constexpr uint32_t cb_x = 0, cb_w = 1, cb_out_t = 16, cb_out_f = 17, cb_ts = 18;
+constexpr uint32_t cb_x = 0, cb_w = 1, cb_out_t = 16, cb_out_f = 17, cb_ts = 18, cb_out_b = 20;
 constexpr auto L = CustomMmDestLayout::DefaultSplitAcc;
 constexpr uint32_t G = N / ct;  // column groups per row
 static_assert(N % ct == 0 && ct <= 8, "ct columns per call, within DEST");
@@ -57,22 +59,26 @@ void kernel_main() {
         pack_block_contiguous_init(cb_out_t);
     } else {
         reconfig_full_operand<SrcOrder::Reverse>(cb_x, cb_w);
-        if constexpr (mode == 1) {
-            matmul_init(cb_x, cb_w);
-        } else {
+        if constexpr (mode == 2) {
             matmul_block_init(cb_x, cb_w, 0, ct, 1, K);
+        } else {
+            matmul_init(cb_x, cb_w);
         }
-        pack_reconfig_data_format<true>(cb_out_f);
-        pack_init(cb_out_f);
+        constexpr uint32_t ocb = mode >= 3 ? cb_out_b : cb_out_f;
+        pack_reconfig_data_format<true>(ocb);
+        pack_init(ocb);
+        if constexpr (mode == 4) {
+            pack_block_contiguous_init(ocb);
+        }
     }
     for (uint32_t r = 0; r < R; r++) {
         for (uint32_t g = 0; g < G; g++) {
-            const uint32_t out = mode == 0 ? cb_out_t : cb_out_f;
+            const uint32_t out = mode == 0 ? cb_out_t : (mode >= 3 ? cb_out_b : cb_out_f);
             cb_reserve_back(out, ct);
             tile_regs_acquire();
             if constexpr (mode == 0) {
                 custom_mm_block<L, true>(cb_x, cb_w, r * K, g * K * ct, 0, K, ct);
-            } else if constexpr (mode == 1) {
+            } else if constexpr (mode == 1 || mode >= 3) {
                 for (uint32_t k = 0; k < K; k++) {
                     matmul_tiles(cb_x, cb_w, r * K + k, g * K + k, 0);
                 }
@@ -85,6 +91,10 @@ void kernel_main() {
             tile_regs_wait();
             if constexpr (mode == 0) {
                 pack_block_contiguous(0, cb_out_t, ct);
+            } else if constexpr (mode == 3) {
+                pack_tile(0, cb_out_b);
+            } else if constexpr (mode == 4) {
+                pack_block_contiguous(0, cb_out_b, 1);
             } else {
                 for (uint32_t j = 0; j < ct; j++) {
                     pack_tile(j, cb_out_f);

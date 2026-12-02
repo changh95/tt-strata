@@ -292,6 +292,18 @@ FORCE_INLINE uint32_t conv_step(uint32_t s, uint32_t g, uint32_t copies) {
     return s * uses + g / copies;
 }
 
+// (named arg proj_fidelity, RESIDENT_PROJ_FIDELITY; 0 = off, else a MathFidelity value) the weight entries in the named arg
+// proj_entries mask (model.py: the bf8 ones) — and, with kDown's bit, the MoE shared expert's bf8 blocks — through the regular matmul
+// (llk_math_matmul at that fidelity, one [1 x 32] x [32 x 32] tile at a time) instead of custom_mm, whose SrcA keeps only 5 significand
+// bits (LoFi): r3_probe2, bf8 weights rel 1.34% -> 0.28% at HiFi2. Batch 1 and one row group only (else custom_mm as before).
+constexpr uint32_t kProjFidelity = get_named_compile_time_arg_val("proj_fidelity");
+constexpr uint32_t kProjEntries = get_named_compile_time_arg_val("proj_entries");
+constexpr bool kProjHiFi = kProjFidelity != 0 && batch == 1 && groups == 1;
+template <uint32_t E>
+constexpr bool proj_hifi() {
+    return kProjHiFi && ((kProjEntries >> E) & 1) != 0;
+}
+
 template <uint32_t E>
 struct Entry {
     static constexpr uint32_t Kt = get_compile_time_arg_val(23 + 5 * E + 0);

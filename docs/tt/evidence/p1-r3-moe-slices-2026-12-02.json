@@ -61,5 +61,26 @@
    "reading": "bank priority saves 0.3 ms per token; in-flight depth does not matter. The MoE core now reads its layer's expert blocks (W0/W1 + W2, about 345 KB per expert per bank, 4.33 experts on the busiest chip) at about 53 GB/s, near the bank's rate: the routed experts' floor is about 25 us per layer plus routing (ids at 8.6 us). 48-layer skeleton with real routing: 5.41 ms (fixed records 4.97 ms).",
    "regressions": "R1 and 27B identical"
   }
+ },
+ "hifi2_projections": {
+  "switch": "RESIDENT_PROJ_FIDELITY=HiFi2 (named args proj_fidelity, proj_entries; off by default): the bf8 entries (GDN/QSA in-projections, out, down, lm_head, the shared expert) through llk matmul at HiFi2 instead of custom_mm; bf4 entries stay on custom_mm (exact for bf4)",
+  "pack_check": "HiFi2 matmul packed into a 1x32 bf16 tile: rel 0.0031 vs exact, 99.98% bit-equal to the fp32 result rounded",
+  "r1_6_steps_rel_vs_exact": {
+   "off": "0.0084 -> 0.0121 (grows)",
+   "HiFi2": "0.0065 -> 0.0073 (flat)"
+  },
+  "router_4_layers_rel_vs_exact": {
+   "off": "0.021-0.024",
+   "HiFi2": "0.010-0.011 (ids 14/16)"
+  },
+  "owner_27B_4_layers_worst_rel": {
+   "off": "0.0554 (pcc 0.99852)",
+   "HiFi2": "0.0173 (pcc 0.99985)"
+  },
+  "timing_48_layers": {
+   "off": "5.410 ms",
+   "HiFi2": "6.002 ms (+0.59 ms)"
+  },
+  "decision": "kept as an option; the choice is made at R5 from G6 (quality set) with both settings"
  }
 }

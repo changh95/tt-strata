@@ -76,10 +76,18 @@ FORCE_INLINE void matmul_groups(
     uint32_t in0_cb, uint32_t out_cb, uint32_t n_tiles, uint32_t block_tiles, uint32_t out_b, uint32_t split);
 
 template <uint32_t E>
+__attribute__((noinline)) void matmul_fid(
+    uint32_t in0_cb, uint32_t out_cb, uint32_t n_tiles, uint32_t block_tiles, uint32_t out_b, uint32_t split);
+
+template <uint32_t E>
 FORCE_INLINE void matmul(
     uint32_t in0_cb, uint32_t out_cb, uint32_t n_tiles, uint32_t block_tiles, uint32_t out_b = 0, uint32_t split = 0) {
     if constexpr (groups > 1) {
         matmul_groups<E>(in0_cb, out_cb, n_tiles, block_tiles, out_b, split);
+        return;
+    }
+    if constexpr (proj_hifi<E>()) {
+        matmul_fid<E>(in0_cb, out_cb, n_tiles, block_tiles, out_b, split);
         return;
     }
     using En = Entry<E>;
@@ -109,6 +117,58 @@ FORCE_INLINE void matmul(
         cb_push_back(out_b, block_tiles);
     }
     custom_mm_block_uninit<CustomMmDestLayout::DefaultSplitAcc>(out_cb);
+}
+
+// (kProjHiFi) the regular matmul at kProjFid on a row-major [kt x ct] weight block of w_cb (tile k ct + c): DST dst0 + c +=
+// in0 tile in0_off + k . block tile k ct + c, one tile at a time (matmul.h:166-179's llk calls at the projections' fidelity, as
+// rmsnorm_rows_body does for kNormFid). Not inlined: one copy for every caller
+constexpr auto kProjFid = static_cast<MathFidelity>(kProjFidelity == 0 ? 2 : kProjFidelity);
+__attribute__((noinline)) void mm_tiles_fid(uint32_t in0_cb, uint32_t w_cb, uint32_t in0_off, uint32_t kt, uint32_t ct, uint32_t dst0) {
+    for (uint32_t k = 0; k < kt; k++) {
+        for (uint32_t c = 0; c < ct; c++) {
+            UNPACK((llk_unpack_AB_matmul(in0_cb, w_cb, in0_off + k, k * ct + c)));
+            MATH((llk_math_matmul<kProjFid, MM_THROTTLE>(dst0 + c)));
+        }
+    }
+}
+// (the init of mm_tiles_fid: matmul_init's llk calls, matmul.h:107-121, without the sentinel's state_configure)
+FORCE_INLINE void mm_fid_init(uint32_t in0_cb, uint32_t w_cb) {
+    reconfig_full_operand<SrcOrder::Reverse>(in0_cb, w_cb);
+    MATH((llk_math_matmul_init<kProjFid, MM_THROTTLE>(in0_cb, w_cb, 0)));
+    UNPACK((llk_unpack_AB_matmul_init(in0_cb, w_cb, 0)));
+}
+
+// matmul<E> through the regular matmul (kProjHiFi, proj_hifi<E>): per column its nkb blocks of sb K tiles into DST 0 (its output row
+// at DST rows 0 / 16, where custom_mm's Default layout has it too), packed into the 1 x 32 output tile by pack_tile (pack_init, as
+// matmul_groups packs custom_mm's DST into the batch x 32 tiles)
+template <uint32_t E>
+__attribute__((noinline)) void matmul_fid(
+    uint32_t in0_cb, uint32_t out_cb, uint32_t n_tiles, uint32_t block_tiles, uint32_t out_b, uint32_t split) {
+    using En = Entry<E>;
+    const bool two = split > 0;
+    cb_wait_front(in0_cb, En::Kt);
+    mm_fid_init(in0_cb, En::cb);
+    pack_reconfig_data_format<true>(out_cb);
+    pack_init(out_cb);
+    cb_reserve_back(out_cb, block_tiles);
+    if (two) {
+        cb_reserve_back(out_b, block_tiles);
+    }
+    for (uint32_t n = 0; n < n_tiles; n++) {
+        tile_regs_acquire();
+        for (uint32_t kb = 0; kb < En::nkb; kb++) {
+            with_block<E>([&] { mm_tiles_fid(in0_cb, En::cb, kb * En::sb, En::sb, 1, 0); });
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        const bool to_b = two && n >= split;
+        pack_tile<true>(0, to_b ? out_b : out_cb, to_b ? n - split : n);
+        tile_regs_release();
+    }
+    cb_push_back(out_cb, block_tiles);
+    if (two) {
+        cb_push_back(out_b, block_tiles);
+    }
 }
 
 // one weight block (in0 offset off within each group's Kt tiles) into every active group's DST tile g; not inlined:
@@ -603,17 +663,30 @@ __attribute__((noinline)) void moe_shared_gu(uint32_t l) {
     constexpr uint32_t cb8 = Entry<kMoeEntry8>::cb;
     constexpr auto L = CustomMmDestLayout::DefaultSplitAcc;
     constexpr uint32_t kQ = kMoeBlockTiles * kMoeTile8;
+    constexpr bool hifi = proj_hifi<kMoeEntry8>();  // (the shared expert's bf8 blocks through the regular matmul)
     cb_wait_front(cb_h, Ht);
     cb_reserve_back(cb_moe_aslice, 1);
-    reconfig_full_operand<SrcOrder::Reverse>(cb_h, cb8);
-    custom_mm_block_init_short<false, L>(cb_h, cb8, cb_moe_aslice, 2);
-    pack_reconfig_data_format<true>(cb_moe_aslice);
-    pack_block_contiguous_init(cb_moe_aslice);
-    tile_regs_acquire();
-    for (uint32_t q = 0; q + 1 < 4; q++) {
-        with_block8<kQ>([&] { custom_mm_block<L, false>(cb_h, cb8, 20 * q, 0, 0, 20, 2); });
+    if constexpr (hifi) {
+        mm_fid_init(cb_h, cb8);
+        pack_reconfig_data_format<true>(cb_moe_aslice);
+        pack_init(cb_moe_aslice);
+    } else {
+        reconfig_full_operand<SrcOrder::Reverse>(cb_h, cb8);
+        custom_mm_block_init_short<false, L>(cb_h, cb8, cb_moe_aslice, 2);
+        pack_reconfig_data_format<true>(cb_moe_aslice);
+        pack_block_contiguous_init(cb_moe_aslice);
     }
-    with_block8<kQ>([&] { custom_mm_block<L, true>(cb_h, cb8, 60, 0, 0, 20, 2); });
+    tile_regs_acquire();
+    if constexpr (hifi) {
+        for (uint32_t q = 0; q < 4; q++) {
+            with_block8<kQ>([&] { mm_tiles_fid(cb_h, cb8, 20 * q, 20, 2, 0); });
+        }
+    } else {
+        for (uint32_t q = 0; q + 1 < 4; q++) {
+            with_block8<kQ>([&] { custom_mm_block<L, false>(cb_h, cb8, 20 * q, 0, 0, 20, 2); });
+        }
+        with_block8<kQ>([&] { custom_mm_block<L, true>(cb_h, cb8, 60, 0, 0, 20, 2); });
+    }
     if constexpr (kMoeRouter) {
         cb_wait_front(cb_moe_rec, l + 1);  // (slice 3: the gate comes with the hub's record, after the column's matmuls)
         cb_wait_front(cb_moe_recw, 1);     // (its phase 2)
@@ -627,9 +700,15 @@ __attribute__((noinline)) void moe_shared_gu(uint32_t l) {
     mul_unary_tile(0, gate);
     tile_regs_commit();
     tile_regs_wait();
-    pack_block_contiguous(0, cb_moe_aslice, 1);
+    if constexpr (hifi) {
+        pack_tile(0, cb_moe_aslice);
+    } else {
+        pack_block_contiguous(0, cb_moe_aslice, 1);
+    }
     tile_regs_release();
-    custom_mm_block_uninit<L>(cb_moe_aslice);
+    if constexpr (!hifi) {
+        custom_mm_block_uninit<L>(cb_moe_aslice);
+    }
     cb_push_back(cb_moe_aslice, 1);
     if constexpr (kMoeRouter) {
         cb_pop_front(cb_moe_recw, 1);
@@ -742,6 +821,10 @@ __attribute__((noinline)) void moe_w01(uint32_t l, uint32_t n, bool even) {
 __attribute__((noinline)) void moe_w2(uint32_t n, uint32_t out_cb) {
     constexpr uint32_t cbw = Entry<kMoeEntry>::cb;
     constexpr auto L = CustomMmDestLayout::DefaultSplitAcc;
+    // (the shared down block through the regular matmul: the routed blocks finalize their split partials themselves, then the shared
+    // block adds into the same DST rows 0 / 16; the pack keeps custom_mm's block-contiguous configuration)
+    constexpr bool shared_hifi = kMoeShared && proj_hifi<kMoeEntry8>();
+    constexpr bool routed_last = !kMoeShared || shared_hifi;
     cb_wait_front(cb_moe_act, kMoeActPages);
     for (uint32_t it = 0; it < 3; it++) {
         const uint32_t width = it < 2 ? 4 : 2;
@@ -755,18 +838,26 @@ __attribute__((noinline)) void moe_w2(uint32_t n, uint32_t out_cb) {
             const uint32_t a = k * kMoeK;
             if (width == 4) {
                 with_moe_block([&] { custom_mm_block<L, false>(cb_moe_act, cbw, a, 0, 0, 10, 4); });
-                if (k + 1 == n && !kMoeShared) {
+                if (k + 1 == n && routed_last) {
                     with_moe_block([&] { custom_mm_block<L, true>(cb_moe_act, cbw, a + 10, 0, 0, 10, 4); });
                 } else {
                     with_moe_block([&] { custom_mm_block<L, false>(cb_moe_act, cbw, a + 10, 0, 0, 10, 4); });
                 }
-            } else if (k + 1 == n && !kMoeShared) {
+            } else if (k + 1 == n && routed_last) {
                 with_moe_block([&] { custom_mm_block<L, true>(cb_moe_act, cbw, a, 0, 0, 20, 2); });
             } else {
                 with_moe_block([&] { custom_mm_block<L, false>(cb_moe_act, cbw, a, 0, 0, 20, 2); });
             }
         }
-        if constexpr (kMoeShared) {
+        if constexpr (shared_hifi) {
+            constexpr uint32_t cb8 = Entry<kMoeEntry8>::cb;
+            mm_fid_init(cb_moe_act, cb8);
+            if (width == 4) {
+                with_block8<20 * kMoeTile8>([&] { mm_tiles_fid(cb_moe_act, cb8, kMoeSharedAct, kMoeSharedCols, 4, 0); });
+            } else {
+                with_block8<10 * kMoeTile8>([&] { mm_tiles_fid(cb_moe_act, cb8, kMoeSharedAct, kMoeSharedCols, 2, 0); });
+            }
+        } else if constexpr (kMoeShared) {
             constexpr uint32_t cb8 = Entry<kMoeEntry8>::cb;
             reconfig_full_operand<SrcOrder::Reverse>(cb_moe_act, cb8);
             custom_mm_block_init_short<false, L>(cb_moe_act, cb8, out_cb, width);

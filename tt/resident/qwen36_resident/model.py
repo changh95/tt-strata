@@ -191,6 +191,10 @@ NORM_FIDELITY = os.environ.get("RESIDENT_NORM_FIDELITY", "HiFi2")
 # products). HiFi2 = exact bf16 weights (SrcA) times the activation cut to 7 bits (fn_moe.router_act; on device: the same top-10 ids
 # and pcc as HiFi4, 1.8x faster, r3_probe2)
 ROUTER_FIDELITY = os.environ.get("RESIDENT_ROUTER_FIDELITY", "HiFi2")
+# R3 follow-up: the bf8 weight entries (projections, out_proj, lm_head; the MoE shared expert's blocks with kDown's) through the
+# regular matmul at this fidelity instead of custom_mm's LoFi (streamer_common.hpp kProjHiFi; batch 1, one row group). "" = off.
+# r3_probe2: bf8 rel vs exact 1.34% (custom_mm) -> 0.28% (HiFi2), ~23-29 ticks per tile against custom_mm's 12-14
+PROJ_FIDELITY = os.environ.get("RESIDENT_PROJ_FIDELITY", "")
 KV_ROW = (HD // TILE) * TILE_BYTES[K_DT]  # one position tile of a K cache page (bf8; bfp4 with K_BFP4)
 # Strata S0 step 1 (RESIDENT_KV_V_BFP4, default off): the V caches / pool in bfp4 tiles, K stays bf8 (V tolerates 4-bit
 # mantissas: corpus NLL +0.13% at 8K, within noise at 32K; the pool holds ~34% more tokens per byte)
@@ -1979,6 +1983,9 @@ class ResidentModel:
                 # 0.114 at HiFi2, past its tolerance)
                 ("norm_fidelity", int(getattr(ttnn.MathFidelity, "HiFi4" if verify else NORM_FIDELITY).value)),
                 ("router_fidelity", int(getattr(ttnn.MathFidelity, ROUTER_FIDELITY).value)),  # (R3 slice 3, kRouterFid)
+                # (kProjHiFi: the fidelity, 0 = off; the entries it applies to: the bf8 ones)
+                ("proj_fidelity", int(getattr(ttnn.MathFidelity, PROJ_FIDELITY).value) if PROJ_FIDELITY else 0),
+                ("proj_entries", sum(1 << e for e, (_, dt, _) in enumerate(entries) if dt == ttnn.bfloat8_b)),
                 ("sem_gather2", SEM_GATHER2),
                 ("tok_x0", TOK_X0),
                 ("attn_pipe", int(self.attn_pipe)),  # (attn_common.hpp kAttnPipe, O-2)

@@ -48,6 +48,9 @@ VARIANTS = (
     ("router_bf16_matmul_tiles_lofi", 1, 1, "LoFi", "bf16"),
     ("router_bf16_matmul_tiles_hifi2", 1, 1, "HiFi2", "bf16"),
     ("router_bf16_matmul_tiles_hifi4", 1, 1, "HiFi4", "bf16"),
+    # (the engine's kProjHiFi pack: a regular matmul's DEST tile into a bf16 1 x 32 tile, by pack_tile and by pack_block_contiguous)
+    ("matmul_tiles_hifi2_pack_tiny_bf16", 3, 1, "HiFi2", "bf8"),
+    ("matmul_tiles_hifi2_packblock_tiny_bf16", 4, 1, "HiFi2", "bf8"),
 )
 W_TILE = {"bf8": 1088, "bf16": 2048}
 
@@ -69,7 +72,7 @@ def run_variant(mesh, X, w_kn, mode, ct, fid, wdt, ns):
     put = lambda t, dt, layout: ttnn.from_torch(t, dtype=dt, layout=layout, device=mesh, memory_config=dram, mesh_mapper=rep)  # noqa: E731
     x_t = put(X, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
     w_t = put(weight_tiles(w_kn, ct), wtt, ttnn.TILE_LAYOUT)
-    out = put(torch.zeros(R, N * 32), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
+    out = put(torch.zeros(R, N * 32), ttnn.bfloat16 if mode >= 3 else ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
     ts = put(torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
     ttnn.synchronize_device(mesh)
     core = ttnn.CoreCoord(0, 0)
@@ -81,7 +84,8 @@ def run_variant(mesh, X, w_kn, mode, ct, fid, wdt, ns):
 
     cbs = [cb(0, R * KT, ttnn.bfloat16, 64, tiny=True), cb(1, N * KT, wtt, W_TILE[wdt]),
            cb(16, 8, ttnn.float32, 128, tiny=True), cb(17, 8, ttnn.float32, 4096), cb(18, 1, ttnn.uint32, 64),
-           cb(19, 1, ttnn.uint32, R * N * 128)]                   # (the writer's L1 staging of the outputs)
+           cb(19, 1, ttnn.uint32, R * N * 128),                   # (the writer's L1 staging of the outputs)
+           cb(20, 8, ttnn.bfloat16, 64, tiny=True)]               # (modes 3, 4: the bf16 1 x 32 output tiles)
     ctargs = [R, KT, N, mode, ct, W_TILE[wdt]]
 
     def rt(args):
@@ -147,6 +151,7 @@ def main(argv=None) -> int:
     print(f"rows: {X.shape[0]} real MoE inputs of layer {ns.layer}, weights [2560 x {32 * ns.cols}] bf8 ({time.time() - t0:.0f} s)", flush=True)
     res = dict(mode="device", layer=ns.layer, rows=X.shape[0], cols=ns.cols, variants={})
     only = set(ns.only.split(",")) if ns.only else None
+    outs = {}
     with C.device_session() as mesh:
         for name, mode, ct, fid, wdt in VARIANTS:
             if only and name not in only:
@@ -157,6 +162,12 @@ def main(argv=None) -> int:
             per_tile = sorted(ticks)[len(ticks) // 2] / ((outputs - 1) * ct * KT)
             row = dict(ticks_per_tile=round(per_tile, 2), ticks_per_tile_chips=[round(t_ / ((outputs - 1) * ct * KT), 2) for t_ in ticks],
                        chips_agree=same, **analyse(X, w_kn, dev))
+            if mode >= 3 and "matmul_tiles_hifi2" in outs:              # (the same products: the bf16 pack of the fp32 result?)
+                ref16 = outs["matmul_tiles_hifi2"].bfloat16().float()
+                row["bf16_equal_to_fp32_variant_rounded"] = round(float((dev == ref16).float().mean()), 4)
+                row["bf16_close_to_fp32_variant"] = round(float(((dev - outs["matmul_tiles_hifi2"]).abs()
+                                                                 <= 2 ** -7 * outs["matmul_tiles_hifi2"].abs() + 1e-30).float().mean()), 4)
+            outs[name] = dev
             res["variants"][name] = row
             print(f"{name}: {json.dumps(row)}", flush=True)
     if ns.out:
