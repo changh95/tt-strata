@@ -540,7 +540,8 @@ def routing_breakdown(model, layers: int, tick_us: float) -> dict:
     partial to the hub, acked), the owners' partner rows in (31), gather sent (29); the owner whose list is last (bank, j, role). Hub:
     the local slots in and merged (round 2 l word 6), its entry sent (2 l + 1 word 6), the other chips' entries in and merged (2 l + 1
     word 7), phase 1 of the record issued (2 l word 7). MoE cores: record seen (word 26: phase 1, the ids), its weights seen (writer,
-    word 27: phase 2), W0/W1 end (compute mark 7). Readers' ring stalls (words 4..7: cycles waiting for ring room in the phases ending
+    word 27: phase 2), their readers' expert blocks all in (reader mark 3; `_last` the latest core), W0/W1 end (compute mark 7).
+    Readers' ring stalls (words 4..7: cycles waiting for ring room in the phases ending
     at reader marks 0..3, as us) per core kind: where a full ring idles the bank."""
     import ttnn
     comp = ttnn.ConcatMeshToTensor(model.mesh, dim=0)
@@ -562,7 +563,8 @@ def routing_breakdown(model, layers: int, tick_us: float) -> dict:
     keys = ("unit_ring2_pushed_last", "unit_rmsnorm_end", "unit_matmul_end", "partner_matmul_end_last", "partner_sent_last",
             "owner_rows_in", "owner_rows_in_last", "owner_sum_end", "owner_sum_end_last", "owner_tile_seen_last", "owner_list_done",
             "owner_list_done_last", "gate_done_last", "gather_sent_last", "hub_local_in", "hub_entry_sent", "hub_entries_in",
-            "hub_record_out", "moe_record_seen", "moe_weights_seen", "moe_w01_end", "moe_w01_after_record")
+            "hub_record_out", "moe_record_seen", "moe_weights_seen", "moe_experts_in", "moe_experts_in_last", "moe_w01_end",
+            "moe_w01_after_record", "moe_experts_read_us")
     rows = {k: [] for k in keys}
     slowest = {}
     med = lambda v: sorted(v)[len(v) // 2]  # noqa: E731
@@ -597,6 +599,10 @@ def routing_breakdown(model, layers: int, tick_us: float) -> dict:
             seen, moe7 = w(moe, 26), w(moe, 16 + 7)
             rows["moe_record_seen"].append(med(seen))
             rows["moe_weights_seen"].append(med(w(moe, 27)))
+            ein = w(moe, 3)
+            rows["moe_experts_in"].append(med(ein))
+            rows["moe_experts_in_last"].append(max(ein))
+            rows["moe_experts_read_us"].append(med([a - b for a, b in zip(ein, seen)]))
             rows["moe_w01_end"].append(med(moe7))
             rows["moe_w01_after_record"].append(med(moe7) - med(seen))
     out = {k: round(med(v), 2) for k, v in rows.items() if v}

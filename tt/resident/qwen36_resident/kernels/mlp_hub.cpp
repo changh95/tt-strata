@@ -781,6 +781,31 @@ void kernel_main() {
         mark(s, 5);
     };
     // (slice 3) the routing phase of decoder layer l, between its mixer round 2 l and its MoE round 2 l + 1
+    // the top kRouteK of 4 lists of kRouteK (packed key, id) at base + s * stride (keys, then the ids at + kRouteK): larger key, then
+    // smaller id; each list's head kept locally, only the advanced list's next entry read from L1
+    auto merge4 = [&](volatile tt_l1_ptr uint32_t* base, uint32_t stride, uint32_t* keys, uint32_t* ids) {
+        uint32_t head[4], hk[4], hi[4];
+        for (uint32_t s = 0; s < 4; s++) {
+            head[s] = 0;
+            hk[s] = base[s * stride];
+            hi[s] = base[s * stride + kRouteK];
+        }
+        for (uint32_t r = 0; r < kRouteK; r++) {
+            uint32_t best = 0, bk = hk[0], bi = hi[0];
+            for (uint32_t s = 1; s < 4; s++) {
+                if (hk[s] > bk || (hk[s] == bk && hi[s] < bi)) {
+                    best = s;
+                    bk = hk[s];
+                    bi = hi[s];
+                }
+            }
+            keys[r] = bk;
+            ids[r] = bi;
+            const uint32_t h = ++head[best];
+            hk[best] = h < kRouteK ? base[best * stride + h] : 0;  // (an exhausted list: key 0, below every entry)
+            hi[best] = h < kRouteK ? base[best * stride + kRouteK + h] : 0xFFFFFFFFu;
+        }
+    };
     // keys / ids (kRouteK, descending) := the top kRouteK of them and the list at base (keys, then ids at + kRouteK): larger key, then
     // smaller id (an empty entry: key 0, id ~0)
     auto merge2 = [&](uint32_t* keys, uint32_t* ids, volatile tt_l1_ptr uint32_t* base) {
@@ -825,25 +850,14 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* rec = lists + 384;
         volatile tt_l1_ptr uint32_t* rec2 = lists + 416;
         volatile tt_l1_ptr uint32_t* rflag = lists + 352;
-        // 1. the local slots as they come (each counted in its own word): the owners' lists merged one by one, the gate's partial
+        // 1. the local slots (each counted in its own word; they come within ~0.4 us, merged at once: one by one was 0.3 us slower)
+        for (uint32_t s = 0; s < kRouteLocal; s++) {
+            noc_semaphore_wait_min(lists + kRouteCnt + s, l + 1);
+        }
+        mark(2 * l, 6);  // (hub timeline word 6 of the mixer round: the local slots in)
+        invalidate_l1_cache();
         uint32_t keys[kRouteK], ids[kRouteK];
-        for (uint32_t r = 0; r < kRouteK; r++) {
-            keys[r] = 0;
-            ids[r] = 0xFFFFFFFFu;
-        }
-        uint32_t pending = (1u << kRouteLocal) - 1;
-        while (pending != 0) {
-            invalidate_l1_cache();
-            for (uint32_t s = 0; s < kRouteLocal; s++) {
-                if (((pending >> s) & 1) && lists[kRouteCnt + s] >= l + 1) {
-                    pending &= ~(1u << s);
-                    if (s < kRouterCols) {
-                        merge2(keys, ids, lists + s * kRouteListWords);
-                    }
-                }
-            }
-        }
-        mark(2 * l, 6);  // (hub timeline word 6 of the mixer round: the local slots in and merged)
+        merge4(lists, kRouteListWords, keys, ids);
         // 2. this chip's entry to the other hubs
         const uint32_t par = l & 1;
         volatile tt_l1_ptr uint32_t* xch = lists + kXchOff + par * num_chips * kXchWords;
@@ -864,7 +878,7 @@ void kernel_main() {
         }
         mark(2 * l + 1, 6);  // (words 6, 7 of the MoE round, unused by its sub-round marks: the entry sent, the others' merged)
         // 3. the other chips' entries as they come (each sender's count in its own word), merged one by one
-        pending = ((1u << num_chips) - 1) & ~(1u << chip);
+        uint32_t pending = ((1u << num_chips) - 1) & ~(1u << chip);
         while (pending != 0) {
             invalidate_l1_cache();
             for (uint32_t c = 0; c < num_chips; c++) {

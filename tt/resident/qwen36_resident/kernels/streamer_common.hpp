@@ -270,6 +270,14 @@ constexpr uint32_t kRouteK = 10, kRouteListWords = 2 * kRouteK, kRouterCols = 4,
 constexpr uint32_t kRouterKt = 20, kRouterCopyTiles = 3 * kRouterKt, kRouterTile = 2048, kRouterPage = 4 * kRouterTile;
 constexpr uint32_t kRouterTrid = 8;
 constexpr uint32_t kRouteCnt = 120;  // (the hub's route lists tensor: per local slot its count word, mlp_hub.cpp)
+// (named arg moe_inflight, RESIDENT_MOE_INFLIGHT) expert blocks a MoE core's reader keeps in flight beyond the one it retires (the
+// static stream keeps 2): the expert stream starts only once the record is in, so its latency is not hidden by prefetch
+constexpr uint32_t kMoeInFlight = get_named_compile_time_arg_val("moe_inflight");
+static_assert(kMoeInFlight >= 1 && kMoeInFlight + 1 < kRouterTrid, "the expert stream's transaction ids below the router's");
+// (named arg moe_bank_priority, RESIDENT_MOE_BANK_PRIORITY; slice 3) bank priority for the routed experts: from the record of layer
+// l - 1 until the bank's MoE core has issued that layer's expert blocks (it counts on the other three cores' sem_moe, unused there),
+// cores j1..j3 issue no weight block of their (static, prefetched) stream of layer l
+constexpr bool kMoeBankPriority = get_named_compile_time_arg_val("moe_bank_priority") != 0;
 // router roles of a core (writer runtime arg): its column's owner, a partner (quarter 1..3), the gate core
 constexpr uint32_t kRouterNone = 0, kRouterOwner = 1, kRouterPartner = 2, kRouterGate = 3;
 static_assert(!kMoeRouter || kMoeShared, "the router rides on the shared-expert slice (the gate)");

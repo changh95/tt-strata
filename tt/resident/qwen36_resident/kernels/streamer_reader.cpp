@@ -40,8 +40,20 @@ RingCursor cursor;
 
 volatile uint32_t* clk = reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
 uint32_t stall_cycles;
+// (kMoeBankPriority, a core j1..j3: the layer its stream is at, its route semaphore and its bank's MoE-core count; null elsewhere)
+uint32_t prio_layer;
+volatile tt_l1_ptr uint32_t* prio_route = nullptr;
+volatile tt_l1_ptr uint32_t* prio_bank = nullptr;
 
 FORCE_INLINE void wait_for_room() {
+    if constexpr (kMoeRouter && kMoeBankPriority) {
+        // (no block of layer l while the bank's MoE core streams layer l - 1's experts: its record in, its count not yet l)
+        if (prio_bank != nullptr) {
+            while (*prio_route >= prio_layer && *prio_bank < prio_layer) {
+                invalidate_l1_cache();
+            }
+        }
+    }
     constexpr uint32_t ring_units = ring_bytes / kUnit;
     if (((cursor.units - *consumed) & 0xffff) > ring_units) {
         const uint32_t t0 = *clk;
@@ -107,7 +119,7 @@ struct MoeStream {
         noc_async_read_barrier_with_trid(wait_trid, 0);
         noc_async_read_barrier_with_trid(wait_trid, 1);
         cb_push_back(Entry<kMoeEntry>::cb, kMoeBlockTiles);
-        wait_trid = wait_trid == kInFlight + 1 ? 1 : wait_trid + 1;
+        wait_trid = wait_trid == kMoeInFlight + 1 ? 1 : wait_trid + 1;
         issued--;
     }
 
@@ -125,8 +137,8 @@ struct MoeStream {
             const uint8_t noc = p & 1;
             noc_async_read_one_packet_with_state_with_trid(noc ? base1 : base0, off, l1 + off, next_trid, noc);
         }
-        next_trid = next_trid == kInFlight + 1 ? 1 : next_trid + 1;
-        if (++issued == kInFlight + 1) {
+        next_trid = next_trid == kMoeInFlight + 1 ? 1 : next_trid + 1;
+        if (++issued == kMoeInFlight + 1) {
             retire();
         }
     }
@@ -328,6 +340,10 @@ void kernel_main() {
         const uint32_t ra = 40 + 2 * moe_copies + 1;
         router_addr = get_arg_val<uint32_t>(ra);
         router_slot = get_arg_val<uint32_t>(ra + 1);
+        if (kMoeBankPriority && moe_code != 1) {  // (j1..j3: hold the stream while the bank's MoE core streams its experts)
+            prio_route = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_route));
+            prio_bank = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_moe));
+        }
     }
     volatile tt_l1_ptr uint32_t* route_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_route));
     auto router_issue = [&](uint32_t l) {  // (the unit of layer copy l % copies: kRouterKt tiles, contiguous in this bank)
@@ -350,6 +366,7 @@ void kernel_main() {
     }
     uint32_t g = 0, a = 0;  // GDN / attention layers so far
     for (uint32_t l = 0; l < layers; l++) {
+        prio_layer = l;
         if (is_attn(l)) {
             stream_entry<kQkvg>(bank_id, vc, slot, slots, a++);
         } else {
@@ -443,8 +460,7 @@ void kernel_main() {
                 for (uint32_t q = 0; q < 4; q++) {  // column role's gate | up, K quarter q
                     moe.block8(bank_id, shared + q * kMoeBlockTiles * kMoeTile8, kMoeBlockTiles * kMoeTile8);
                 }
-                if constexpr (kMoeRouter) {  // (its record: the gate)
-                    noc_semaphore_wait_min(route_sem, l + 1);
+                if constexpr (kMoeRouter) {  // (its record page, read for the gate only after the writer's phase-2 token: no wait here)
                     cb_reserve_back(cb_moe_rec, 1);
                     cb_push_back(cb_moe_rec, 1);
                 }
@@ -472,6 +488,13 @@ void kernel_main() {
             }
             moe.drain();
             mark(l, 3);
+            if (kMoeRouter && moe_core) {  // (slice 3: this layer's expert blocks in; the bank's other cores may stream again)
+                const uint32_t pa = 40 + 2 * moe_copies + 3;
+                for (uint32_t p = 0; p < 3; p++) {
+                    noc_semaphore_inc(
+                        get_noc_addr(get_arg_val<uint32_t>(pa + 2 * p), get_arg_val<uint32_t>(pa + 2 * p + 1), get_semaphore(sem_moe)), 1);
+                }
+            }
         } else {
             stream_entry<kGateUp>(bank_id, vc, slot, slots, l);
             mark(l, 2);

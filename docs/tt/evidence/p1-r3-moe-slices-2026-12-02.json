@@ -50,6 +50,16 @@
   "probe2_clean": "custom_mm 9-12 ticks/tile (1.34%), matmul HiFi2 22.7-27.2 (0.28%), HiFi4 47-49 (0.006%); LoFi and HiFi2 take the same time (unpack-bound)",
   "remaining": "the 48-layer step is 0.93 ms above fixed records: routing about 0.5 ms (list/ack, hub merge, record build) and the lost expert prefetch about 0.45 ms; next: router split across chips, HiFi2 router, cheaper list/merge, expert ring",
   "cut3": "router split across the 4 chips (each its own 128 experts, K-split over 4 cores, fp32 SFPU combine, HiFi2 default), packed keys, hub fabric exchange of 10-entry lists: 48 layers 5.791 ms; record seen 10.2 us (router side done at 4.5 us, fabric exchange about 2 us, hub post-exchange 2.85 us); accuracy unchanged (ids 14/16); R1 and 27B regressions identical",
-  "cut4": "incremental merges as lists arrive, two-phase record (ids first, weights after): 48 layers 5.778 ms; expert ids seen at 8.85 us (weights 10.65 us); the remaining gap to fixed records (0.81 ms) is after the record (expert W0/W1 about 33.6 us); regressions identical"
+  "cut4": "incremental merges as lists arrive, two-phase record (ids first, weights after): 48 layers 5.778 ms; expert ids seen at 8.85 us (weights 10.65 us); the remaining gap to fixed records (0.81 ms) is after the record (expert W0/W1 about 33.6 us); regressions identical",
+  "cut5": {
+   "what": "bank priority (once a layer's record is in, the bank's other three cores hold their next-layer prefetch until the MoE core has issued its expert blocks), expert in-flight depth option, shared cores prefetch during routing, batch local merge",
+   "timing_48_layers": {
+    "priority_on_inflight_4": "5.410 ms (experts read 27.8 us after the record)",
+    "priority_off_inflight_4": "5.715 ms (31.5 us)",
+    "priority_off_inflight_2": "5.672 ms (32.6 us)"
+   },
+   "reading": "bank priority saves 0.3 ms per token; in-flight depth does not matter. The MoE core now reads its layer's expert blocks (W0/W1 + W2, about 345 KB per expert per bank, 4.33 experts on the busiest chip) at about 53 GB/s, near the bank's rate: the routed experts' floor is about 25 us per layer plus routing (ids at 8.6 us). 48-layer skeleton with real routing: 5.41 ms (fixed records 4.97 ms).",
+   "regressions": "R1 and 27B identical"
+  }
  }
 }

@@ -169,6 +169,10 @@ MOE_GATE_ROLE, MOE_ROUTER_RING = 5, 20 * 2048  # (slice 3: the gate unit's core 
 SEM_RPART, CB_MOE_RPART = 13, 58  # (slice 3, the TP router: a column owner's partner rows in (streamers; groups == 1), their fp32 pages)
 # (slice 3: the record's phase 2 (weights, gate) in on the streamers — id 14 is SEM_GATHER2's only with 4 hub slots — and its token CB)
 SEM_ROUTE_W, CB_MOE_RECW = 14, 59
+# R3: a MoE core's expert blocks in flight beyond the retiring one (streamer_common.hpp kMoeInFlight; the static stream keeps 2), and
+# slice 3's bank priority (kMoeBankPriority: the bank's other cores hold their prefetch while its MoE core streams the routed experts)
+MOE_INFLIGHT = int(os.environ.get("RESIDENT_MOE_INFLIGHT", "4"))
+MOE_BANK_PRIORITY = os.environ.get("RESIDENT_MOE_BANK_PRIORITY", "1") == "1"
 # O-1d (RESIDENT_HUB_SLOTS 4, with HUB_BFP8 at row groups): the hub all-reduces a round's groups through four slots,
 # all sent before the first is summed (mlp_hub.cpp kSlots); bf16 slots: four do not fit L1
 HUB_SLOTS = int(os.environ.get("RESIDENT_HUB_SLOTS", "2"))
@@ -1992,6 +1996,8 @@ class ResidentModel:
                 ("sem_route_hub", SEM_ROUTE_HUB),
                 ("sem_rpart", SEM_RPART),
                 ("sem_route_w", SEM_ROUTE_W),
+                ("moe_inflight", MOE_INFLIGHT),
+                ("moe_bank_priority", int(MOE_BANK_PRIORITY)),
                 ("sem_moe", SEM_MOE),
             ]
 
@@ -2160,6 +2166,8 @@ class ResidentModel:
                         moe_rr = [code, role, nxt, recs_addr, len(m_["w01"])] + addrs
                         if self.moe_router:  # (the router stream's address, this core's slot in it: 0 / 1 / 2 = the gate)
                             moe_rr += [m_["router"].buffer_address(), (j - 2 if j >= 2 else 2) if code == 3 else 0]
+                            # (the bank's cores j1..j3, whose sem_moe the MoE core counts on: kMoeBankPriority)
+                            moe_rr += [v for jj in (1, 2, 3) for v in (sphys[bank * PER_BANK + jj].x, sphys[bank * PER_BANK + jj].y)]
                         moe_cr = [code, role, 10 * role] + ([r_k0, int(r_kind == 1)] if self.moe_router else [])
                         moe_wr = [code, role, (80 + 2 * bank) if j == 3 else 0, 10 * role]
                         for r_ in range(len(m_["ring_order"])):
