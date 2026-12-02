@@ -349,10 +349,17 @@ void kernel_main() {
             } else {
                 for (uint32_t i = 0; i < layers * n_act; i++) {
                     const uint32_t n_tiles = n_of[act.row[i % n_act]];
+                    if (kQsa && n_tiles > 0) {
+                        // (R4.1b: the first block, read before q, tilized while q is made; cb_k / cb_v hold one block)
+                        qsa_tilize(n_tiles < chunk_max ? n_tiles : chunk_max, cb_k, cb_v, chunk_max * Dt);
+                    }
                     cb_wait_front(cb_q, Dt);
                     if (n_tiles > 0) {
                         for (uint32_t b0 = 0; b0 < n_tiles; b0 += chunk_max) {
                             const uint32_t nb = n_tiles - b0 < chunk_max ? n_tiles - b0 : chunk_max;
+                            if (kQsa && b0 > 0) {
+                                qsa_tilize(nb, cb_k, cb_v, chunk_max * Dt);
+                            }
                             cb_wait_front(cb_k, chunk_max * Dt);
                             cb_wait_front(cb_v, chunk_max * Dt);
                             scores(cb_q, cb_k, 0, nb, false);
@@ -507,6 +514,10 @@ void kernel_main() {
                     }
                     update_tail_user(2 * u);
                 } else {
+                    if constexpr (kQsa) {
+                        // (R4.1b: the tail tile's rows below the position, as read — rows r .. 31 zero — into the tail tiles)
+                        qsa_tilize(1, cb_tail8, cb_tail8v, Dt);
+                    }
                     cb_wait_front(cb_kw, Dt);
                     norm_rope(cb_kraw, cb_kw, 0, kKnewSrc, kKnewSrc, 3 * u);
                     cb_pop_front(cb_kw, Dt);

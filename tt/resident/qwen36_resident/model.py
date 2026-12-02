@@ -153,7 +153,13 @@ TOP_K = 32  # sampling::kTopK: the candidates of on-device sampling, the largest
 # Hadamard-rotated in bfp4 tiles — q and k rotated by HAD after RoPE (scores unchanged: HAD is orthogonal; the rotation
 # spreads K's outlier channels so 4-bit mantissas hold it: emulated NLL +0.28% at 8K, within noise at 32K)
 K_BFP4 = os.environ.get("RESIDENT_KV_K_BFP4", "0") == "1"
-K_DT = ttnn.bfloat4_b if K_BFP4 else ttnn.bfloat8_b
+# (the KV formats' tile bytes: common.py's block formats, and R4.1b's bf16 — apart, as common.TILE_BYTES sets the weight ring's alignment)
+KV_TILE_BYTES = {**TILE_BYTES, ttnn.bfloat16: 2048}
+# tt-strata P1 R4.1b (RESIDENT_QSA_INPLACE, Flash-Next only, default off): the attention KV in the demo's QSA layout, read and written in
+# place (kernels/attn_common.hpp kQsa): per chip one bf16 ROW_MAJOR tensor [copies * C, 512], a row [V | K] (the demo's packed_kv_cache
+# row: K normed and roped), C rows per layer copy (the allocated context); the attention KV CBs in bf16. Batch-1 decode only.
+QSA_INPLACE = MODEL == "flashnext" and os.environ.get("RESIDENT_QSA_INPLACE", "0") == "1"
+K_DT = ttnn.bfloat16 if QSA_INPLACE else (ttnn.bfloat4_b if K_BFP4 else ttnn.bfloat8_b)
 # (S0-8 A/B: 0 = the decode-written K rows truncated by the packer, no writer hop — a timing probe, not for serving)
 K_RTN = os.environ.get("RESIDENT_KV_K_RTN", "1") == "1"
 K_PATCH = int(os.environ.get("RESIDENT_KV_K_PATCH", "1"))
@@ -224,7 +230,7 @@ ROUTER_FIDELITY = os.environ.get("RESIDENT_ROUTER_FIDELITY", "HiFi2")
 # regular matmul at this fidelity instead of custom_mm's LoFi (streamer_common.hpp kProjHiFi; batch 1, one row group). "" = off.
 # r3_probe2: bf8 rel vs exact 1.34% (custom_mm) -> 0.28% (HiFi2), ~23-29 ticks per tile against custom_mm's 12-14
 PROJ_FIDELITY = os.environ.get("RESIDENT_PROJ_FIDELITY", "")
-KV_ROW = (HD // TILE) * TILE_BYTES[K_DT]  # one position tile of a K cache page (bf8; bfp4 with K_BFP4)
+KV_ROW = (HD // TILE) * KV_TILE_BYTES[K_DT]  # one position tile of a K cache page (bf8; bfp4 with K_BFP4)
 # Strata S0 step 1 (RESIDENT_KV_V_BFP4, default off): the V caches / pool in bfp4 tiles, K stays bf8 (V tolerates 4-bit
 # mantissas: corpus NLL +0.13% at 8K, within noise at 32K; the pool holds ~34% more tokens per byte)
 V_BFP4 = os.environ.get("RESIDENT_KV_V_BFP4", "0") == "1"
@@ -232,8 +238,9 @@ SPEC_SAMPLE = os.environ.get("RESIDENT_SPEC_SAMPLE", "0") == "1"
 # S0-9 stage 2 (RESIDENT_KV_V_BFP2, default off; with V_ROT): the V pool in Bfp2_b tiles (raw uint32 pages through the
 # host codec, common.py bfp2_*; CBs declared Bfp2_b), ~3.3M tokens; the decode writer rounds the new row to nearest
 V_BFP2 = os.environ.get("RESIDENT_KV_V_BFP2", "0") == "1"
-V_DT = BFP2 if V_BFP2 else (ttnn.bfloat4_b if V_BFP4 else ttnn.bfloat8_b)
-V_ROW = (HD // TILE) * TILE_BYTES[V_DT]  # one position tile of a V cache page
+V_DT = ttnn.bfloat16 if QSA_INPLACE else (BFP2 if V_BFP2 else (ttnn.bfloat4_b if V_BFP4 else ttnn.bfloat8_b))
+assert not (QSA_INPLACE and (K_BFP4 or V_BFP4 or V_BFP2)), "R4.1b: the demo's bf16 rows"
+V_ROW = (HD // TILE) * KV_TILE_BYTES[V_DT]  # one position tile of a V cache page
 
 
 def bf16(t):
@@ -498,6 +505,8 @@ def quantize_rows(t, dtype=ttnn.bfloat8_b):
     """bf8 of each row on its own (bf8 shares exponents within 16 elements of a row); BFP2: the Bfp2_b grid"""
     if dtype == BFP2:
         return bfp2_round(t)
+    if dtype == ttnn.bfloat16:  # (R4.1b: the QSA rows)
+        return bf16(t)
     rows = t.reshape(-1, t.shape[-1])
     padded = torch.zeros((rows.shape[0] + TILE - 1) // TILE * TILE, rows.shape[1])
     padded[: rows.shape[0]] = rows
@@ -1591,6 +1600,14 @@ class ResidentModel:
             ttnn.ShardSpec(dram_grid, [kv_users * attn_copies * rpb * TILE, HD], ttnn.ShardOrientation.ROW_MAJOR),
         )
 
+        if QSA_INPLACE:
+            # R4.1b: one [V | K] row tensor per chip for K and V (kernels/attn_common.hpp kQsa), layer copy c at rows c * C; the stride
+            # argument is C
+            assert B == 1 and groups == 1 and not verify and not rows and n_sub == 1 and not packed, "R4.1b: batch-1 decode"
+            assert kv_pool_blocks is None and share is None, "R4.1b: the demo's contiguous rows, no pool"
+            self.qsa_rows = max_tp * TILE
+            kv_stride = self.qsa_rows
+
         def cache(which, sts_=sts):
             assert not V_BFP4 and not V_BFP2, "RESIDENT_KV_V_BFP4 / _BFP2: paged KV only (one K / V stride)"
             assert not K_BFP4, "RESIDENT_KV_K_BFP4: paged KV only (the contiguous caches share one K / V stride)"
@@ -1620,6 +1637,12 @@ class ResidentModel:
                 self._kv_pool_setup(sts_all[:1] if verify else sts_all, kv_pool_blocks, kv_block_size, block_tables)
             if packed:  # the tail core's page list holds up to two tail tiles
                 self.kv_max_n = max(self.kv_max_n, 2)
+        elif QSA_INPLACE:
+            if sts[0].K is None:  # (stale rows only ever read masked, but finite: zero-filled on device)
+                kv_t = device_zeros(mesh, [attn_copies * self.qsa_rows, 2 * HD], ttnn.bfloat16, dram, ttnn.ROW_MAJOR_LAYOUT)
+            else:
+                kv_t = self._qsa_kv_tensor(sts[0], device=mesh, memory_config=dram)
+            self.K_t = self.V_t = settled(kv_t)
         else:
             self.K_t, self.V_t = settled(cache("K")), settled(cache("V"))
         # a chunk worker streams its KV tiles in blocks of kv_block (L1 independent of the context length)
@@ -2118,8 +2141,15 @@ class ResidentModel:
                 T(0, q_t, total_size=self._attn_q_cb[0]),
                 T(3, M_t, total_size=self._attn_q_cb[1]),
                 T(4, one_t),
-                cb(1, work_grid, 2 * kv_block * Dt, K_DT, TILE_BYTES[K_DT]),  # (S0-8: K's format)
-                cb(2, work_grid, 2 * kv_block * Dt, V_DT, TILE_BYTES[V_DT]),  # (S0: V's format)
+                # (R4.1b: one block — compute tilizes it from cb_krm / cb_vrm, attn_compute_common.hpp qsa_tilize)
+                cb(1, work_grid, (1 if QSA_INPLACE else 2) * kv_block * Dt, K_DT, KV_TILE_BYTES[K_DT]),  # (S0-8: K's format)
+                cb(2, work_grid, (1 if QSA_INPLACE else 2) * kv_block * Dt, V_DT, KV_TILE_BYTES[V_DT]),  # (S0: V's format)
+                # (R4.1b: two position tiles' K / V halves of the demo's rows, row-major; the tail writer's new row [V | K])
+                *(
+                    [cb(52, work_grid, 2 * Dt), cb(53, work_grid, 2 * Dt), cb(54, tail_grid, 1, page=4 * HD)]
+                    if QSA_INPLACE
+                    else []
+                ),
                 cb(6, work_grid, kv_block),
                 cb(9, chunk_grid, 2 * Dt, *f32),
                 cb(15, chunk_grid, 2, *f32),
@@ -2190,8 +2220,8 @@ class ResidentModel:
                 # decode of the same model; bf16 kept them unrounded within the step)
                 *(
                     [
-                        cb(19, tail_grid, 2 * Dt, K_DT, TILE_BYTES[K_DT]),
-                        cb(20, tail_grid, 2 * Dt, V_DT, TILE_BYTES[V_DT]),
+                        cb(19, tail_grid, 2 * Dt, K_DT, KV_TILE_BYTES[K_DT]),
+                        cb(20, tail_grid, 2 * Dt, V_DT, KV_TILE_BYTES[V_DT]),
                     ]
                     if self.vrows
                     # (O-2: the next user's tail tiles behind the pending ones)
@@ -2204,10 +2234,10 @@ class ResidentModel:
                 cb(22, tail_grid, 2 * attn_users * groups if packed else LR),
                 # the tail's k (bf8) and v (V's format) as read (31 / 32) and as written back (28 / 33)
                 # (O-2: the write-back's completion deferred to the next user's, two users' tiles, attn_worker_writer)
-                cb(28, tail_grid, (2 if packed or self.attn_pipe else 1) * Dt, K_DT, TILE_BYTES[K_DT]),
-                cb(31, tail_grid, (2 if packed else 1) * Dt, K_DT, TILE_BYTES[K_DT]),
-                cb(32, tail_grid, (2 if packed else 1) * Dt, V_DT, TILE_BYTES[V_DT]),
-                cb(33, tail_grid, (2 if packed or self.attn_pipe else 1) * Dt, V_DT, TILE_BYTES[V_DT]),
+                cb(28, tail_grid, (2 if packed or self.attn_pipe else 1) * Dt, K_DT, KV_TILE_BYTES[K_DT]),
+                cb(31, tail_grid, (2 if packed else 1) * Dt, K_DT, KV_TILE_BYTES[K_DT]),
+                cb(32, tail_grid, (2 if packed else 1) * Dt, V_DT, KV_TILE_BYTES[V_DT]),
+                cb(33, tail_grid, (2 if packed or self.attn_pipe else 1) * Dt, V_DT, KV_TILE_BYTES[V_DT]),
             ]
             if self.kv_paged:
                 # page lists of the workers' tiles, then a page-table window (attn_paged.hpp cb_pages)
@@ -2296,9 +2326,10 @@ class ResidentModel:
                 ("vrows_r", R if self.vrows else 0),  # verify rows: rows per user (active_rows.hpp)
                 ("sem_raddr", SEM_RADDR),
                 ("attn_tails", self.attn_tails),  # (attn_common.hpp kTails)
-                ("kv_v_tile", TILE_BYTES[V_DT]),  # (attn_common.hpp kVTile: the V cache's tile, S0)
+                ("kv_v_tile", KV_TILE_BYTES[V_DT]),  # (attn_common.hpp kVTile: the V cache's tile, S0)
                 ("kv_v_bfp2", int(V_BFP2)),  # (attn_common.hpp kVBfp2: the tail reader rounds new v rows, S0-9)
-                ("kv_k_tile", TILE_BYTES[K_DT]),  # (attn_common.hpp kKvTile: the K cache's tile, S0-8)
+                ("kv_k_tile", KV_TILE_BYTES[K_DT]),  # (attn_common.hpp kKvTile: the K cache's tile, S0-8)
+                ("qsa", int(QSA_INPLACE)),  # (attn_common.hpp kQsa: R4.1b, the demo's [V | K] rows in place)
                 ("hub_bfp8", int(HUB_BFP8 and self.groups > 1)),  # (O-1c: bfp8 hub partials)
                 ("gdn_out_sigmoid", int(GDN_OUT_SIGMOID)),  # tt-strata: the GDN output gate, sigmoid(z) for Flash-Next (gdn_head_compute.cpp)
                 ("hub_res", int(self.hub_res)),  # (O-1c accuracy: the hub adds the residual, mlp_hub.cpp kHubRes)
@@ -2801,7 +2832,8 @@ class ResidentModel:
                 + [q_t, M_t, m_slots_t, one_t, mean_t]
                 + ([had_t] if had_t is not None else [])
             )
-            io += [taps_t, sub["hist"], sub["state"], norm_t, qw_t, kw_t, sub["K"], sub["V"], sub["tok"]]
+            io += [taps_t, sub["hist"], sub["state"], norm_t, qw_t, kw_t, sub["K"]]
+            io += ([] if sub["V"] is sub["K"] else [sub["V"]]) + [sub["tok"]]  # (R4.1b: one [V | K] tensor)
             io += self._keep
             if lm_head:
                 io += [sub["logits"]] + ([sub["argmax"]] if sub["argmax"] is not None else [])
@@ -3603,6 +3635,35 @@ class ResidentModel:
                         t[chip, b, u, c, : sel.shape[0] * TILE] = sel.reshape(-1, HD)
         return t.reshape(n * banks * B * copies * rpb * TILE, HD)
 
+    # ---- R4.1b: the demo's QSA rows (kernels/attn_common.hpp kQsa)
+    def _qsa_kv_host(self, st):
+        """st's KV caches as every chip's [V | K] rows, [n * copies * C, 2 HD] (copy c of chip i at rows (i copies + c) C; rows past the
+        State's caches zero)"""
+        n, copies, C = self.d.n, self._attn_copies, self.qsa_rows
+        t = torch.zeros(n, copies, C, 2 * HD)
+        for c in range(min(len(st.K), copies)):
+            for chip in range(n):
+                m = min(C, st.K[c][chip].shape[0])
+                t[chip, c, :m, :HD] = st.V[c][chip][:m]
+                t[chip, c, :m, HD:] = st.K[c][chip][:m]
+        return t.reshape(-1, 2 * HD)
+
+    def _qsa_kv_tensor(self, st, **kw):
+        """st's [V | K] rows as a bf16 ROW_MAJOR tensor sharded per chip (kw: device=, memory_config= for a device tensor)"""
+        return ttnn.from_torch(
+            self._qsa_kv_host(st),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0),
+            **kw,
+        )
+
+    def qsa_kv_rows(self):
+        """R4.1b: the device's [V | K] rows, [n, copies, C, 2 HD] (bf16 as float)"""
+        assert QSA_INPLACE
+        t = ttnn.to_torch(self.K_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        return t.reshape(self.d.n, self._attn_copies, self.qsa_rows, 2 * HD)
+
     # ---- paged KV (attn_paged.hpp)
     def _kv_pool_setup(self, sts, blocks, block_size, tables):
         """the K / V pools of `blocks` blocks of block_size positions, the page-table geometry and the users'
@@ -3835,10 +3896,12 @@ class ResidentModel:
                 self.state_t,
             ),
         ]
-        for which, dev in (("K", self.K_t), ("V", self.V_t)):
+        for which, dev in () if QSA_INPLACE else (("K", self.K_t), ("V", self.V_t)):
             # (paged: the whole pool, st's caches through user 0's block table)
             kv = self._kv_pool_host([st], which) if self.kv_paged else self._kv_host(st, which)
             hosts.append((self._pool_host_tensor(kv, which), dev))
+        if QSA_INPLACE:  # (R4.1b: one [V | K] row tensor)
+            hosts.append((self._qsa_kv_tensor(st), self.K_t))
         for host, dev in hosts:
             ttnn.copy_host_to_device_tensor(host, dev)
         ttnn.synchronize_device(self.mesh)

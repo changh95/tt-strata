@@ -477,6 +477,17 @@ def d1_model(mesh, ns, inp: SimpleNamespace):
     if V:
         w["head"] = head_weights(inp.src, d, V)
     st = State(d, len(inp.gdn_layers), 1, 0, 256, zero=True)
+    P0 = getattr(ns, "start_pos", 0)
+    if P0:  # (R4.1b: from position P0, the KV rows below it random — per KV head, a chip pair's alike — the GDN / conv state zero)
+        import qwen36_resident.model as model_mod
+        g = torch.Generator().manual_seed(5)
+        st.pos = P0
+        kv = [(torch.randn(P0, model_mod.HD, generator=g), 0.5 * torch.randn(P0, model_mod.HD, generator=g)) for _ in range(model_mod.NKV)]
+        for c in range(len(st.K)):
+            for chip in range(d.n):
+                k, v = kv[chip * model_mod.NKV // d.n]
+                st.K[c][chip][:P0] = model_mod.quantize_rows(k, model_mod.K_DT)
+                st.V[c][chip][:P0] = model_mod.quantize_rows(v, model_mod.V_DT)
     st0 = copy.deepcopy(st)
     moe = shared_moe_inputs(mesh, inp.lays, inp.routes, ns.E)
     ple = inp.pd is not None
@@ -517,7 +528,7 @@ def device(ns) -> dict:
     import fn_hc
     import fn_moe as M
     from r3_check import moe_mlp_fn, time_model
-    from qwen36_resident.model import torch_step
+    from qwen36_resident.model import QSA_INPLACE, torch_step
     inp = d1_inputs(ns)
     layers = interval = inp.layers
     grs, lays, routes, x0s = inp.grs, inp.lays, inp.routes, inp.x0s
@@ -529,6 +540,8 @@ def device(ns) -> dict:
         print(f"built in {time.time() - t0:.1f} s; preset {ns.preset}, taps on layer {L}'s rounds {[r for r, _ in taps]}", flush=True)
         # (lofi_tf32: the LoFi reference with the post-op's S0 / S1 and the ss squares as the HiFi4 matmuls take them, fn_hc tf32)
         refs = {k: copy.deepcopy(st) for k in ("exact", "lofi", "lofi_tf32", "plain_exact", "plain_lofi")}
+        P0 = st.pos
+        kv0 = model.qsa_kv_rows()[:, 0, :P0] if QSA_INPLACE else None  # (R4.1b: the rows below the start, as uploaded)
         ple = inp.pd is not None
         hcs = {k: fn_hc.HcRef(grs, final=inp.final, tf32=(k == "lofi_tf32"), ple_d3=inp.pd) for k in ("exact", "lofi", "lofi_tf32")}
         hcs["lofi"].mm = hcs["lofi_tf32"].mm = M.lofi_mm  # (D3: the PLE's K / V columns on the projections' custom_mm path)
@@ -564,6 +577,16 @@ def device(ns) -> dict:
                 row["ple_ring_row_rel"] = {k: _rel(ring[pos % 9], hcs[k].ring[pos % 9]) for k in hcs}
                 row["ple_ring_rel_all"] = _rel(ring, hcs["lofi"].ring)
                 row["ple_sg"] = [round(float(v), 5) for v in info["sg"]]
+            if QSA_INPLACE:  # (R4.1b: the device's new row P [V | K] per chip against the references' rows; no other row touched)
+                kv = model.qsa_kv_rows()[:, 0]
+                for k in ("exact", "lofi", "lofi_tf32"):
+                    want = torch.stack([torch.cat([refs[k].V[0][c][pos], refs[k].K[0][c][pos]]) for c in range(d.n)]).float()
+                    got = kv[:, pos]
+                    row[f"qsa_row_vs_{k}"] = dict(rel_v=_rel(got[:, :256], want[:, :256]), rel_k=_rel(got[:, 256:], want[:, 256:]),
+                                                  max_abs=float((got - want).abs().max()), pair_equal=[bool((got[0] == got[1]).all()),
+                                                                                                       bool((got[2] == got[3]).all())])
+                row["qsa_rows_start_maxdiff"] = float((kv[:, :P0] - kv0).abs().max()) if P0 else 0.0
+                row["qsa_rows_past_max"] = float(kv[:, pos + 1:].abs().max()) if pos + 1 < kv.shape[1] else 0.0
             if V:  # (D2: the final mixer + LM head; logits per chip in vocab order, the argmax)
                 lg = model.logits().reshape(d.n, -1)[:, : d.vocab_chip].reshape(-1)
                 for k in ("exact", "lofi"):
@@ -797,6 +820,8 @@ def main(argv=None) -> int:
     ap.add_argument("--grid-x", type=int, default=11, help="host-build / --fake: the fake mesh's logical grid width")
     ap.add_argument("--router", action="store_true", help="timing: R2 D4, the pack layers' router on device (r3_check timing --router's skeleton)")
     ap.add_argument("--qsa", action="store_true", help="device: R4.1, the attention layer is checkpoint layer 3's QSA (dense below 2,048 tokens)")
+    ap.add_argument("--start-pos", type=int, default=0,
+                    help="device: R4.1b, the first position (the KV rows below it random, the GDN state zero): > 32 runs the chunk workers")
     ap.add_argument("--ple", action="store_true", help="device / timing: R2 D3, the PLE at layer 1 (device: the pack's, e from the stub lookup)")
     ap.add_argument("--fake", action="store_true", help="device / timing: on fake_mesh's host-only mesh (CPU; the host-side paths only)")
     ap.add_argument("--out")

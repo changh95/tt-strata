@@ -19,6 +19,8 @@
 // page table address. Paged: 2 / 3 are the K / V pools and 4 is 0.
 // Rows mode (active_rows.hpp): only the active users run (iteration i = layer * n + k for the k-th of the n);
 // the active mask goes to the writer and compute in word `batch` of the cb_ntiles page.
+// R4.1b (kQsa, attn_common.hpp): 2 = 3 = the [V | K] row tensor (a kQsaRow page per row), 4 = the rows per layer copy; position
+// tile t of copy c is rows c * (4) + 32 t ..; its rows' halves go row-major into cb_vrm / cb_krm, which compute tilizes.
 
 #include "api/dataflow/dataflow_api.h"
 #include "attn_common.hpp"
@@ -27,6 +29,8 @@
 #include "attn_rows.hpp"
 
 using namespace resident_attn;
+
+static_assert(!kQsa || !kv_paged, "R4.1b: the demo's contiguous rows");
 
 namespace {
 
@@ -189,6 +193,16 @@ void kernel_main() {
                 p[i] = 0;
             }
         }
+        if constexpr (kQsa) {
+            // (R4.1b: the tail's staging rows r .. 31 — never read, the position is fixed for the launch — zero in every slot: the
+            // tail rows past the position must be finite, 0 x inf would poison the masked sums)
+            for (uint32_t cb : {cb_krm, cb_vrm}) {
+                volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base(cb));
+                for (uint32_t i = 0; i < get_local_cb_interface(cb).fifo_size / 4; i++) {
+                    p[i] = 0;
+                }
+            }
+        }
         if constexpr (packed) {
             // per pass and tail tile j: row (r, h) sees column c up to its row's position; per tail tile j: the
             // placement matrix of the new rows on it (row pos % 32 <- row r) and the rows it keeps
@@ -268,6 +282,34 @@ void kernel_main() {
     if (dual) {
         noc_local_state_init(other_noc);
     }
+    // R4.1b (kQsa): rows row0 .. row0 + n - 1 of the [V | K] rows (a kQsaRow page each, interleaved): V halves into a position
+    // tile's cb_vrm pages, K halves into its cb_krm pages, row-major (kQsaHalf a row); pushed once read
+    const InterleavedAddrGen<true> qsa_kv{.bank_base_address = k_cache, .page_size = kQsaRow};
+    auto qsa_rows = [&](uint32_t row0, uint32_t n) {
+        cb_reserve_back(cb_krm, Dt);
+        cb_reserve_back(cb_vrm, Dt);
+        const uint32_t kl = get_write_ptr(cb_krm), vl = get_write_ptr(cb_vrm);
+        for (uint32_t r = 0; r < n; r++) {
+            const uint8_t noc = dual && (r & 1) ? other_noc : noc_index;
+            noc_async_read(qsa_kv.get_noc_addr(row0 + r, 0, noc), vl + r * kQsaHalf, kQsaHalf, noc);
+            noc_async_read(qsa_kv.get_noc_addr(row0 + r, kQsaHalf, noc), kl + r * kQsaHalf, kQsaHalf, noc);
+        }
+    };
+    auto qsa_push = [&]() {
+        noc_async_read_barrier();
+        if (dual) {
+            noc_async_read_barrier(other_noc);
+        }
+        cb_push_back(cb_krm, Dt);
+        cb_push_back(cb_vrm, Dt);
+    };
+    // (a chunk's tiles from, from + 1, ... of layer copy c: whole position tiles, one at a time)
+    auto qsa_tiles = [&](const Chunk& ch, uint32_t c, uint32_t from, uint32_t n) {
+        for (uint32_t k = from; k < from + n; k++) {
+            qsa_rows(c * copy_stride + (ch.t0 + k * ch.dt) * 32, 32);
+            qsa_push();
+        }
+    };
     // tiles from, from + 1, ... of chunk ch (tile t: row t / banks of bank t % banks; paged: page copy_page +
     // pages[k] of the pool at addr, attn_paged.hpp), one row (kKvRow for K, kVRow for V) each
     auto read_rows = [&](const Chunk& ch,
@@ -292,6 +334,7 @@ void kernel_main() {
     };
 
     constexpr uint32_t k0 = 2 * heads * Dt, v0 = k0 + Dt;
+    constexpr uint32_t kEarly = (kQsa ? 1 : 2) * chunk_max;  // (a chunk worker's tiles read before q)
     const uint32_t user_stride = verify ? 0 : copies * copy_stride;
     // verify: rows from `cross` on (the first row past row 0's tile) have that tile among their complete tiles;
     // whether this worker's chunk of theirs holds it
@@ -318,9 +361,13 @@ void kernel_main() {
                 const uint32_t v_addr = v_cache + u * user_stride + (l % copies) * copy_stride;
                 volatile tt_l1_ptr uint32_t* pages = kv_paged ? page_list(u) : nullptr;
                 const uint32_t copy_page = (l % copies) * kv_copy_pages;
-                const uint32_t early = ch.n < 2 * chunk_max ? ch.n : 2 * chunk_max;
+                const uint32_t early = ch.n < kEarly ? ch.n : kEarly;
                 for (uint32_t b0 = early; b0 < ch.n; b0 += chunk_max) {
                     const uint32_t nb = ch.n - b0 < chunk_max ? ch.n - b0 : chunk_max;
+                    if constexpr (kQsa) {
+                        qsa_tiles(ch, l % copies, b0, nb);
+                        continue;
+                    }
                     cb_reserve_back(cb_k, chunk_max * Dt);
                     cb_reserve_back(cb_v, chunk_max * Dt);
                     read_rows(ch, k_addr, b0, nb, get_write_ptr(cb_k), pages, copy_page, kKvRow);
@@ -345,6 +392,10 @@ void kernel_main() {
         auto read_blocks = [&](uint32_t from, uint32_t to) {
             for (uint32_t b0 = from; b0 < to; b0 += chunk_max) {
                 const uint32_t nb = ch.n - b0 < chunk_max ? ch.n - b0 : chunk_max;
+                if constexpr (kQsa) {
+                    qsa_tiles(ch, l % copies, b0, nb);
+                    continue;
+                }
                 cb_reserve_back(cb_k, chunk_max * Dt);
                 cb_reserve_back(cb_v, chunk_max * Dt);
                 read_rows(ch, k_addr, b0, nb, get_write_ptr(cb_k), pages, copy_page, kKvRow);
@@ -358,7 +409,8 @@ void kernel_main() {
             }
         };
         // the blocks that fit the ring are prefetched before q; the rest need compute to free slots
-        const uint32_t early = ch.n < 2 * chunk_max ? ch.n : 2 * chunk_max;
+        // (kQsa: one block — compute tilizes it before it waits for q; cb_k / cb_v hold that one block)
+        const uint32_t early = ch.n < kEarly ? ch.n : kEarly;
         volatile tt_l1_ptr uint32_t* tail_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_tail));
         if (role == 1) {
             if (waits_tail && u == cross) {
@@ -419,7 +471,10 @@ void kernel_main() {
             } else if (l >= copies) {
                 noc_semaphore_wait_min(tail_sem, i - copies * n_act + 1);
             }
-            if (mine) {
+            if (mine && kQsa) {
+                // (R4.1b: the tail tile's rows below the position; its staging rows r .. 31 stay zero)
+                qsa_rows((l % copies) * copy_stride + ch.t0 * 32, tail_rs[u]);
+            } else if (mine) {
                 cb_reserve_back(cb_tail8, Dt);
                 cb_reserve_back(cb_tail8v, Dt);
                 read_rows(ch, k_addr, 0, 1, get_write_ptr(cb_tail8), pages, copy_page, kKvRow);
@@ -434,7 +489,9 @@ void kernel_main() {
                 }
             }
             noc_async_read_barrier();
-            if (mine) {
+            if (mine && kQsa) {
+                qsa_push();
+            } else if (mine) {
                 cb_push_back(cb_tail8, Dt);
                 cb_push_back(cb_tail8v, Dt);
             }

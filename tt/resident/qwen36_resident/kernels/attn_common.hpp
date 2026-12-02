@@ -350,6 +350,24 @@ FORCE_INLINE void rtn_bfp4_tile_row(uint32_t tile, uint32_t row) {
 // (emax >= 2; a row of emax <= 1 — magnitudes below 2^-125 — becomes 0), the lane test borrow-free with guard bits 8 /
 // 24
 constexpr bool kVBfp2 = get_named_compile_time_arg_val("kv_v_bfp2") != 0;
+
+// tt-strata P1 R4.1b (named arg qsa): the KV cache in the demo's layout, read and written in place (the demo's packed_kv_cache,
+// ttnn/qsa.py generic state): one bf16 row-major row of kQsaRow bytes per position, [V (Dt x 32) | K (Dt x 32)], K normed and roped,
+// a 1 KB interleaved DRAM page per row (layer copy c at rows c * qsa_rows ..). A chunk worker reads its position tiles' 32 rows, each
+// as a V half into cb_vrm and a K half into cb_krm (row-major, Dt pages per position tile), and compute tilizes them into cb_k / cb_v
+// (bf16). The tail core reads its tile's rows below r (rows r .. 31 of its staging pages zeroed once at the start: stale cache rows
+// past the position may hold anything, never read) and tilizes them into cb_tail8 / cb_tail8v; the new k / v row goes into the tail
+// tiles as before (update_tail), and its writer stores row r of the updated tail tiles (cb_flush / cb_flushv, bf16) as the cache's
+// row P, [V | K], one 1 KB write. Batch-1 decode only.
+constexpr bool kQsa = get_named_compile_time_arg_val("qsa") != 0;
+constexpr uint32_t kQsaHalf = Dt * 32 * 2;  // a row's V (or K) half: Dt x 32 bf16
+constexpr uint32_t kQsaRow = 2 * kQsaHalf;  // [V | K]
+constexpr uint32_t cb_krm = 52, cb_vrm = 53;  // row-major K / V halves of position tiles (2048 B pages, Dt per position tile)
+constexpr uint32_t cb_qsarow = 54;            // tail writer: the new row, [V | K] (one kQsaRow page)
+static_assert(
+    !kQsa || (batch == 1 && !verify && groups == 1 && !packed && !kAttnPipe && !kKRot && !kKRtn && !kVBfp2 &&
+              kTails == 1 && kKvTile == 2048 && kVTile == 2048),
+    "R4.1b: batch-1 decode on the demo's bf16 KV rows");
 constexpr uint32_t cb_venc = 47;     // S0-9 plain rows: a user's encoded new v row (bfp2_encode_row's page)
 constexpr uint32_t kVEncPage = 128;  // (Dt x 2 face rows: their magnitude words, then their exponent bytes at 64)
 FORCE_INLINE uint32_t bfp2_emax(const uint32_t* w) {

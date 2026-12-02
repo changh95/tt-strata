@@ -19,6 +19,8 @@
 // (attn_paged.hpp): the k / v addresses are the pools, the stride is 0, and the tail tiles' pages come from the
 // reader's page lists (ready once cb_ntiles is). Rows mode (active_rows.hpp): only the active users run (the
 // reader's mask, word kMaskWord of the cb_ntiles page; row groups: the kUsers users of every group).
+// R4.1b (kQsa, attn_common.hpp): the k / v addresses are both the [V | K] row tensor, the stride is the rows per layer copy; the
+// tail writes only the new row: row r of the updated tail tiles, [V | K], one kQsaRow page at row (copy) * stride + position.
 
 #include "api/dataflow/dataflow_api.h"
 #include "attn_common.hpp"
@@ -26,6 +28,22 @@
 #include "active_rows.hpp"
 
 using namespace resident_attn;
+
+static_assert(!kQsa || !kv_paged, "R4.1b: the demo's contiguous rows");
+
+// R4.1b: row r of Dt bf16 32 x 32 tiles at `tiles` (L1, packer-written) into `row` (Dt x 32 bf16, row-major): per tile its two face
+// rows of 16 (faces 0 / 1 for rows < 16, 2 / 3 above)
+FORCE_INLINE void qsa_tile_row(uint32_t tiles, uint32_t r, uint32_t row) {
+    for (uint32_t d = 0; d < Dt; d++) {
+        volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tiles + d * kTile);
+        volatile tt_l1_ptr uint32_t* o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(row + d * 64);
+        const uint32_t base = (r < 16 ? 0 : 256) + (r & 15) * 8;  // (words: a face is 128, a face row 8)
+        for (uint32_t i = 0; i < 8; i++) {
+            o[i] = t[base + i];
+            o[8 + i] = t[base + 128 + i];
+        }
+    }
+}
 
 void kernel_main() {
     const uint32_t role = get_arg_val<uint32_t>(0);
@@ -306,7 +324,19 @@ void kernel_main() {
                         flush + d * kKvTile, tail_pos[u], knr + d * kTile, kTailBatched ? u : 0, kKPatch == 1);
                 }
             }
-            write_kv(0);
+            if constexpr (kQsa) {
+                // (the new row [V | K] from row r of the updated tail tiles — packer-written: Blackhole's RISC-V L1 cache
+                // invalidated first — staged in cb_qsarow, one write; finish_wb's barrier covers it before the next use)
+                invalidate_l1_cache();
+                const uint32_t row = get_write_ptr(cb_qsarow);
+                qsa_tile_row(get_read_ptr(cb_flushv), tail_pos[u], row);
+                qsa_tile_row(get_read_ptr(cb_flush), tail_pos[u], row + kQsaHalf);
+                const InterleavedAddrGen<true> qsa_kv{.bank_base_address = get_arg_val<uint32_t>(tail_args), .page_size = kQsaRow};
+                const uint32_t P = tile_of(u) * 32 + tail_pos[u];
+                noc_async_write(row, qsa_kv.get_noc_addr((l % copies) * copy_stride + P, 0, wb_noc), kQsaRow, wb_noc);
+            } else {
+                write_kv(0);
+            }
             if constexpr (kVBfp2 && !verify) {
                 // (S0-9: the new v row, encoded to nearest by the reader, into the packed Bfp2_b tail tile — the
                 // step's attention used it unrounded)
@@ -314,7 +344,9 @@ void kernel_main() {
                 invalidate_l1_cache();
                 bfp2_place_row(get_read_ptr(cb_venc), get_read_ptr(cb_flushv), tail_pos[u]);
             }
-            write_kv(1);
+            if constexpr (!kQsa) {
+                write_kv(1);
+            }
             wb_pending = i + 1;
             wb_owner = owner_sem && u == last;
             if (!kDeferWb || i % n_act + 1 == n_act) {

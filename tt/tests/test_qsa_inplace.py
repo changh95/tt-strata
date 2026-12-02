@@ -1,0 +1,89 @@
+"""P1 R4.1b: the resident engine's QSA KV in the demo's layout (RESIDENT_QSA_INPLACE, kernels/attn_common.hpp kQsa), device-free.
+
+The row-major staging and the tail writer's row extraction are checked on the layouts they index (a bf16 32 x 32 tile is four 16 x 16
+faces, row-major within a face: faces 0 / 1 the top rows' left / right halves, 2 / 3 the bottom rows'). The model's host image needs the
+demo's python (ttnn) with TT_VISIBLE_DEVICES= (empty); it skips elsewhere. Nothing here creates a ttnn tensor."""
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+torch = pytest.importorskip("torch")
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tt" / "resident"))
+
+HD, DT = 256, 8  # head_dim, its 32-column tiles
+
+
+def _faces(block):
+    """a [32, 32] block as the device's bf16 tile: [4 faces][16 rows][16 cols] flattened"""
+    return torch.stack([block[:16, :16], block[:16, 16:], block[16:, :16], block[16:, 16:]]).reshape(-1)
+
+
+def _writer_row(tiles, r):
+    """attn_worker_writer.cpp qsa_tile_row: per tile d, words base .. base + 7 and base + 128 .. (two bf16 a word), base = (r < 16 ? 0 :
+    256) + (r & 15) * 8, into elements d * 32 .. of the row"""
+    out = []
+    for t in tiles:
+        words = t.view(-1, 2)  # (element pairs = words)
+        base = (0 if r < 16 else 256) + (r & 15) * 8
+        out += [words[base:base + 8].reshape(-1), words[base + 128:base + 136].reshape(-1)]
+    return torch.cat(out)
+
+
+def test_the_tail_writer_takes_row_r_of_the_updated_tiles():
+    g = torch.Generator().manual_seed(0)
+    block = torch.randn(32, HD, generator=g).bfloat16()
+    tiles = [_faces(block[:, 32 * d:32 * (d + 1)]) for d in range(DT)]
+    for r in (0, 5, 15, 16, 17, 31):
+        assert torch.equal(_writer_row(tiles, r), block[r])
+
+
+def test_the_readers_staging_is_the_position_tiles_rows_row_major():
+    """attn_worker_reader.cpp qsa_rows: row rho's V half (bytes 0 .. 511 of its 1 KB page) at rho * 512 of cb_vrm's Dt pages, its K
+    half (bytes 512 ..) at rho * 512 of cb_krm's: each the [32, 256] row-major block tilize_block(icb, Dt, ..) takes (32 rows of Dt
+    tiles' width)"""
+    g = torch.Generator().manual_seed(1)
+    rows = torch.randn(64, 2 * HD, generator=g).bfloat16()  # (the demo's rows [V | K])
+    t = 1
+    pages = rows.view(torch.uint8).reshape(64, 1024)
+    vrm = torch.cat([pages[32 * t + rho, :512] for rho in range(32)])
+    krm = torch.cat([pages[32 * t + rho, 512:] for rho in range(32)])
+    assert vrm.numel() == krm.numel() == DT * 2048
+    assert torch.equal(vrm.view(torch.bfloat16).reshape(32, HD), rows[32 * t:32 * t + 32, :HD])
+    assert torch.equal(krm.view(torch.bfloat16).reshape(32, HD), rows[32 * t:32 * t + 32, HD:])
+
+
+def _model():
+    pytest.importorskip("ttnn")
+    os.environ.setdefault("RESIDENT_MODEL", "flashnext")
+    from qwen36_resident import common, model
+    if common.MODEL != "flashnext":
+        pytest.skip("qwen36_resident was imported for another model in this process")
+    return model
+
+
+def test_the_host_image_is_each_chips_v_then_k_rows_per_copy():
+    M = _model()
+    g = torch.Generator().manual_seed(2)
+    n, copies, C, P = 4, 2, 64, 40
+    st = SimpleNamespace(K=[[M.bf16(torch.randn(C, HD, generator=g)) for _ in range(n)] for _ in range(copies)],
+                         V=[[M.bf16(torch.randn(C, HD, generator=g)) for _ in range(n)] for _ in range(copies)])
+    stub = SimpleNamespace(d=SimpleNamespace(n=n), _attn_copies=copies, qsa_rows=C)
+    img = M.ResidentModel._qsa_kv_host(stub, st).reshape(n, copies, C, 2 * HD)
+    for chip in range(n):
+        for c in range(copies):
+            assert torch.equal(img[chip, c, :, :HD], st.V[c][chip])
+            assert torch.equal(img[chip, c, :, HD:], st.K[c][chip])
+    # (the kernels' page of row p of copy c on a chip: c * C + p, attn_worker_reader.cpp qsa_tiles / the writer's write)
+    flat = M.ResidentModel._qsa_kv_host(stub, st).reshape(n, copies * C, 2 * HD)
+    assert torch.equal(flat[3, 1 * C + P], torch.cat([st.V[1][3][P], st.K[1][3][P]]))
+
+
+def test_the_qsa_rows_round_to_bf16():
+    M = _model()
+    x = torch.randn(5, HD)
+    import ttnn
+    assert torch.equal(M.quantize_rows(x, ttnn.bfloat16), x.bfloat16().float())

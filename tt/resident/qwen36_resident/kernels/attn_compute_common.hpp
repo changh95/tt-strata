@@ -21,6 +21,7 @@
 #include "api/compute/eltwise_binary_sfpu.h"
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
+#include "api/compute/tilize.h"
 #include "attn_common.hpp"
 
 namespace resident_attn {
@@ -432,6 +433,29 @@ FORCE_INLINE void update_tail(uint32_t sel = 0) {
     cb_pop_front(cb_tail8v, Dt);
     cb_pop_front(cb_knew, Dt);
     cb_pop_front(cb_vraw, Dt);
+}
+
+// R4.1b (kQsa): n position tiles of the demo's rows, row-major in cb_krm / cb_vrm (Dt pages each, attn_worker_reader.cpp), into
+// tiles j * Dt .. of k_cb / v_cb (bf16, exact): a block of `pages` reserved and pushed. K and V alternate per position tile, as the
+// reader reads them (tt-metal api/compute/tilize.h: tilize_init :51, tilize_block :163 — out-of-order packs at output_tile_index,
+// managing DEST itself — tilize_uninit :235). Every CB here is bf16 (attn_common.hpp kQsa)
+FORCE_INLINE void qsa_tilize(uint32_t n, uint32_t k_cb, uint32_t v_cb, uint32_t pages) {
+    cb_reserve_back(k_cb, pages);
+    cb_reserve_back(v_cb, pages);
+    reconfig_data_format_srca(cb_krm);
+    pack_reconfig_data_format(k_cb);
+    for (uint32_t j = 0; j < n; j++) {
+        for (uint32_t kv = 0; kv < 2; kv++) {
+            const uint32_t in = kv == 0 ? cb_krm : cb_vrm, out = kv == 0 ? k_cb : v_cb;
+            tilize_init(in, Dt, out);
+            cb_wait_front(in, Dt);
+            tilize_block(in, Dt, out, 0, j * Dt);
+            cb_pop_front(in, Dt);
+        }
+    }
+    tilize_uninit(cb_vrm, v_cb);
+    cb_push_back(k_cb, pages);
+    cb_push_back(v_cb, pages);
 }
 
 // packed: the n_tail tail tiles (cb_tail8: k of each tile, then v of each) with every row's new k / v row (rows
