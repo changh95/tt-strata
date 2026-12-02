@@ -1,6 +1,7 @@
 """The `demo` backend: the upstream demo's resident session on the 4-chip mesh of the host's profile, driven in-process (ADR-015, ADR-017, docs/tt/engine.md).
 
-The recipe is the demo server's `main()` (`tools/qwen38_chat_server.py:2277-2985`) cut down to text only: no HTTP server, no vision tower, no MTP, no lanes.
+The recipe is the demo server's `main()` (`tools/qwen38_chat_server.py:2277-2985`) cut down to text only: no HTTP server, no vision tower, no lanes.
+MTP (`--mtp K`, ADR-018) and prefill slabs (`--prefill-slab ROWS`) are the demo server's own options, wired as it wires them (`chain_options`).
 It ran on the Galaxy's 1x4 line in M1 (2026-11-12, docs/progress.md). Everything that needs ttnn lives in `DeviceRuntime`, so the rest of this module
 (sampling and finish mapping, RESUME, stop token, progress hook wiring, error classes) is tested device-free with an injected runtime and a fake session.
 
@@ -39,6 +40,29 @@ def bf4_root(cache_root: Path, quant_store) -> Path:
     return Path(cache_root) / "caches" / ("bf4-experts" if not quant_store else f"bf4-experts-{Path(quant_store).name}")
 
 
+def chain_options(ns) -> dict:
+    """`construct_chain` keyword arguments and the mesh's command queues, as the demo server derives them from `--mtp`, `--prefill-slab` and
+    `--sampling` (`tools/qwen38_chat_server.py:172-186, 2345, 2373, 2541, 2639-2654`): the engine always samples (`sampling=True`); an MTP chain
+    samples on the host (the device sampler is refused with MTP), captures the split verify for sampled requests (`mtp_sampled`), and opens a
+    second command queue for the early PLE read (`mtp_ple_early`)."""
+    mtp = getattr(ns, "mtp", None)
+    slab = getattr(ns, "prefill_slab", None)
+    return {
+        "command_queues": 2 if mtp is not None else 1,
+        "chain": dict(chunked_prefill=True, sampling=True, bf4_stage_limit=None, long_chunks=True, slab_rows=slab, mtp=mtp, mtp_gdn_anchor="off",
+                      device_sampler=mtp is None, mtp_sampled=mtp is not None, mtp_device_accept=False, mtp_ple_early=mtp is not None),
+    }
+
+
+def draft_counts(completion, depth: int | None) -> tuple[int, int]:
+    """(accepted, offered) draft tokens of one request from the session's per-request MTP summary (`Qwen38ChatCompletion.mtp`,
+    `qwen38_chat_session.py:645-646, 1911-1925`): offered = passes x depth. (0, 0) without MTP or for a request that took the 1-row loop."""
+    m = getattr(completion, "mtp", None)
+    if not m or not depth:
+        return 0, 0
+    return int(m.get("accepted_drafts") or 0), int(m.get("passes") or 0) * int(depth)
+
+
 def to_demo_sampling(s: Sampling | None, modules) -> object | None:
     """Our Sampling -> the demo's Qwen38SamplingRequest (None = greedy). `penalty_last_n` has no counterpart: the demo penalizes over its own history."""
     if s is None:
@@ -59,6 +83,7 @@ class DemoBackend:
         self.session = None
         self._opened = None
         self._unclean = False
+        self.speculative = getattr(ns, "mtp", None) is not None       # ADR-018: requests draft with MTP when the chain has it; the start-up replay never does
 
     # ---- Backend interface
     def start(self, log: Callable[[str], None]) -> dict[str, str]:
@@ -87,21 +112,23 @@ class DemoBackend:
         s.progress = hooks.on_progress                      # called after every prefill chunk by the EngineSession override
         try:
             c = s.complete(req.ids, req.max_new, stop_ids=EOS_IDS, on_token=hooks.on_token, should_stop=hooks.should_stop, sampling=sampling,
-                           speculative=False)
+                           speculative=self.speculative)
         except BaseException:
             self._unclean = bool(getattr(s, "poisoned", True))
             raise
         finally:
             s.progress = None
         reused = int(c.prefix_reused)
+        accepted, offered = draft_counts(c, getattr(self.ns, "mtp", None))
+        drafts = dict(reused=reused, drafts_accepted=accepted, drafts_offered=offered)
         if c.finish_reason == "stop":
-            return GenResult("stop", stop_token=int(c.token_ids[-1]), reused=reused)        # the session returns the stop token but does not call on_token for it
+            return GenResult("stop", stop_token=int(c.token_ids[-1]), **drafts)        # the session returns the stop token but does not call on_token for it
         if c.finish_reason == "length":
-            return GenResult("length", reused=reused)
+            return GenResult("length", **drafts)
         if c.finish_reason == "error":
             self._unclean = True
             raise RuntimeError(f"the model produced token id {c.token_ids[-1] if c.token_ids else '?'}, outside the tokenizer")
-        return GenResult("cancel", reused=reused)            # should_stop answered "cancel" or "quit"
+        return GenResult("cancel", **drafts)                 # should_stop answered "cancel" or "quit"
 
     def close(self) -> list[str]:
         """Closes the mesh; returns the cleanup errors (the protocol layer turns them into a non-zero exit: a mesh that did not close cleanly is an incident)."""
@@ -173,26 +200,29 @@ class DeviceRuntime:
         hp, _route = sess_mod.resolve_route(hp)
         prepared = adm.prepare_cpu(args, marker=marker, hardware_profile=hp, identity=identity)
         template = chat.Qwen38OfficialChatTemplate(prepared.checkpoint.root)
-        records = server_mod.slab_records_admitted(server_mod.load_acceptance_records(paths.ACCEPTANCE_RECORDS), slab_rows=None)
+        opts = chain_options(ns)
+        records = server_mod.slab_records_admitted(server_mod.load_acceptance_records(paths.ACCEPTANCE_RECORDS), slab_rows=opts["chain"]["slab_rows"])
 
         mesh = chain = session = None
         fabric_enabled = False
         try:
-            mesh, _topology = sess_mod.open_partition_b_mesh(marker, hp, command_queues=1)
+            mesh, _topology = sess_mod.open_partition_b_mesh(marker, hp, command_queues=opts["command_queues"])
             fabric_enabled = True
-            chain = sess_mod.construct_chain(prepared, mesh, marker=marker, chunked_prefill=True, sampling=True, bf4_stage_limit=None, long_chunks=True,
-                                             slab_rows=None, mtp=None, mtp_gdn_anchor="off", device_sampler=True, mtp_sampled=False,
-                                             mtp_device_accept=False, mtp_ple_early=False, warm_hook=None)
+            chain = sess_mod.construct_chain(prepared, mesh, marker=marker, warm_hook=None, **opts["chain"])
             if chain.allocated_context != ns.allocated_context:
                 raise DemoStartupError(f"the chain allocated {chain.allocated_context} tokens of context, {ns.allocated_context} were requested")
-            session = _engine_session_class(sess_mod, m("tools.qwen38_prefill_driver"))(chain, template, prefill_mode="chunked")
+            session = _engine_session_class(sess_mod, m("tools.qwen38_prefill_driver"), event_rows=getattr(ns, "prefill_event_rows", 32))(
+                chain, template, prefill_mode="chunked")
             if session.prefill_mode != "chunked":
                 raise DemoStartupError(f"the session's prefill mode is {session.prefill_mode}, not chunked (no chunk trace: no PP lines, slow prefill)")
-            if session.sampling is None or getattr(session.sampling, "sampler", None) is None:
-                raise DemoStartupError("the session has no device sampler: sampled requests would fail")
-            if session.mtp is not None:
-                raise DemoStartupError("the session has an MTP drafter: M1 runs without speculative decoding")
-            replay = server_mod.replay_acceptance(session, records, require_gate=False)
+            if session.sampling is None:
+                raise DemoStartupError("the session has no sampling: sampled requests would fail")
+            if (getattr(session.sampling, "sampler", None) is not None) != opts["chain"]["device_sampler"]:
+                raise DemoStartupError(f"the session's device sampler differs from the requested {opts['chain']['device_sampler']} (an MTP chain samples on the host)")
+            want_mtp = getattr(ns, "mtp", None)
+            if (session.mtp is not None) != (want_mtp is not None):
+                raise DemoStartupError(f"the session's MTP drafter ({session.mtp is not None}) differs from --mtp {want_mtp}")
+            replay = replay_without_drafts(server_mod, session, records)
             log(f"startup replay: gate_pass={replay['gate_pass']} prompts={len(replay['prompts'])}")
             session.reset()
         except BaseException:
@@ -234,12 +264,24 @@ class DeviceRuntime:
         return errors
 
 
-def _engine_session_class(sess_mod, driver_mod):
+def replay_without_drafts(server_mod, session, records):
+    """The demo's start-up replay (G5) with speculative decoding off whatever the chain holds (ADR-018): `replay_acceptance` calls
+    `session.complete` with the default `speculative=True` (`qwen38_chat_server.py:1725`, `qwen38_chat_session.py:1359`)."""
+    complete = session.complete
+    session.complete = lambda *a, **k: complete(*a, **{**k, "speculative": False})
+    try:
+        return server_mod.replay_acceptance(session, records, require_gate=False)
+    finally:
+        del session.complete
+
+
+def _engine_session_class(sess_mod, driver_mod, event_rows: int = 32):
     """The demo's session with a progress callback after every prefill chunk and a stop poll every chunk (qwen38_chat_session.py:901-957, driver:470-487)."""
     base = sess_mod.Qwen38ChatSession
 
     class EngineSession(base):
         progress = None                                 # Callable[[done_tokens, total_tokens], None], set per request by DemoBackend.generate
+        engine_event_rows = event_rows                  # --prefill-event-rows: 32 (a sync and a STOP poll every 32-row chunk) or 0 (the demo's cadence)
 
         def _prefill_chunked(self, token_ids, following_token, should_stop, vision=None, *, between_chunks=None, event_rows=None):
             total = len(token_ids)
@@ -251,7 +293,8 @@ def _engine_session_class(sess_mod, driver_mod):
                 if between_chunks is not None:
                     between_chunks(done, rows)
 
+            rows = event_rows if event_rows is not None else EngineSession.engine_event_rows
             return super()._prefill_chunked(token_ids, following_token, should_stop, vision, between_chunks=hook,
-                                            event_rows=32 if event_rows is None else event_rows)
+                                            event_rows=rows or None)       # 0 -> None: the driver's own cadence (qwen38_prefill_driver.py:36, 470-476)
 
     return EngineSession

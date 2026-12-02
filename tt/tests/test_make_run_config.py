@@ -69,3 +69,11 @@ def test_cli_writes_absolute_paths(tmp_path):
     assert c["tokenizer"] == str(tmp_path / "tok") and c["log"] == str(tmp_path / "logs/e.log")
     a = c["args"]
     assert a[a.index("--checkpoint") + 1] == str(tmp_path / "ck") and a[a.index("--cache-root") + 1] == str(tmp_path / "cache")
+
+
+def test_the_engines_mtp_and_prefill_options_pass_through_and_the_servers_drafting_stays_off():
+    cfg = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", mtp=4, prefill_slab=2048, prefill_event_rows=0)
+    a = cfg["args"]
+    assert a[a.index("--mtp") + 1] == "4" and a[a.index("--prefill-slab") + 1] == "2048" and a[a.index("--prefill-event-rows") + 1] == "0"
+    assert cfg["mtp"] is False and cfg["drafting"] == "off"
+    assert "--mtp" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]

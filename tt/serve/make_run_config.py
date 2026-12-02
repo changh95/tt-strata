@@ -26,7 +26,8 @@ DATA = paths.DATA
 
 
 def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backend: str = "demo", port: int = 8080,
-          allocated_context: int = 32768, log: str | None = None, ready_s: int = 3600, cpus: str | None = None) -> dict:
+          allocated_context: int = 32768, log: str | None = None, ready_s: int = 3600, cpus: str | None = None,
+          mtp: int | None = None, prefill_slab: int | None = None, prefill_event_rows: int | None = None) -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -37,6 +38,11 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
         args += ["--cpus", cpus]
     if backend == "demo":
         args += ["--hardware-profile", profile, "--checkpoint", checkpoint, "--cache-root", cache_root, "--allocated-context", str(allocated_context)]
+        # the engine's own speculative decoding and prefill options (ADR-018): the server's `drafting`/`mtp` below stay off, they are Strata's
+        # GPU-engine settings and the engine drafts internally; DONE carries the draft counts
+        for flag, value in (("--mtp", mtp), ("--prefill-slab", prefill_slab), ("--prefill-event-rows", prefill_event_rows)):
+            if value is not None:
+                args += [flag, str(value)]
     return {
         "engine": "strata",
         "exe": str(REPO / "tt" / "engine" / "strata-tt-engine"),
@@ -67,13 +73,16 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--allocated-context", type=int, default=32768)
     p.add_argument("--log")
+    p.add_argument("--mtp", type=int, choices=(3, 4, 5), help="the engine drafts with the MTP layer, K drafts per pass (ADR-018)")
+    p.add_argument("--prefill-slab", type=int, choices=(512, 1024, 1536, 2048), help="prefill slab rows (the demo's --prefill-slab)")
+    p.add_argument("--prefill-event-rows", type=int, help="prefill rows between host syncs (engine default 32; 0 = the demo's cadence)")
     p.add_argument("--out", required=True)
     ns = p.parse_args(argv)
     profile = ns.profile or H.detect().name
     # absolute paths: the server opens `tokenizer` relative to its own cwd (serve/server.py:10182-10188), the engine runs in `cwd`
     absolute = lambda s: str(Path(s).expanduser().resolve())  # noqa: E731
     cfg = build(profile, absolute(ns.tokenizer), absolute(ns.checkpoint), absolute(ns.cache_root), ns.backend, ns.port, ns.allocated_context,
-                absolute(ns.log) if ns.log else None, cpus=ns.cpus)
+                absolute(ns.log) if ns.log else None, cpus=ns.cpus, mtp=ns.mtp, prefill_slab=ns.prefill_slab, prefill_event_rows=ns.prefill_event_rows)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

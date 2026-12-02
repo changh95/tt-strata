@@ -36,6 +36,12 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--replay-gate", choices=("require", "report"), default="require",
                    help="require: the start-up replay (the demo's greedy records) must reproduce the json record 96/96 or the engine does not start; report: log the result and serve anyway (diagnosis)")
     d.add_argument("--allocated-context", type=int, default=32768, help="tokens of KV the chain allocates (usable: this minus 64)")
+    d.add_argument("--prefill-slab", type=int, choices=(512, 1024, 1536, 2048), default=None,
+                   help="prefill slabs of this many rows ahead of the 128-row chunks (the demo's --prefill-slab, docs/PREFILL.md)")
+    d.add_argument("--prefill-event-rows", type=int, default=32,
+                   help="prefill rows between host syncs (progress and STOP are seen at each sync); 0 = the demo's own cadence")
+    d.add_argument("--mtp", type=int, choices=(3, 4, 5), default=None,
+                   help="speculative decoding with the MTP layer, this many drafts per pass (the demo's --mtp; ADR-018); default off")
     d.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own, next to the demo's hardware_profiles.py)")
     d.add_argument("--score", help="instead of serving: teacher-force the items of this file (quality set or JSONL, see tt/ref/ref_a.py) and write the quality TSV")
     d.add_argument("--score-out", help="TSV path for --score (Ref A's format: tools/quant_quality.py compare reads it)")

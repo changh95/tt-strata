@@ -37,6 +37,8 @@ class GenResult:
     finish: str                       # "stop" (a stop token was produced), "length" (max_new reached) or "cancel" (should_stop answered)
     stop_token: int | None = None     # the stop token the model produced; the protocol layer sends it as a `T` line (the server counts it)
     reused: int = 0                   # prompt tokens that were not read again (the RESUME value that was announced)
+    drafts_accepted: int = 0          # speculative decoding (MTP, ADR-018): draft tokens the verify accepted
+    drafts_offered: int = 0           # draft tokens offered (passes x depth); the server reports both (serve/server.py:1573, 6920)
 
 
 class Hooks(Protocol):

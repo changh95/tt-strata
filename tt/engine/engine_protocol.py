@@ -335,7 +335,7 @@ class Engine:
         prompt_ms = (t_first - act.t0) * 1000.0
         decode_ms = (t_last - t_first) * 1000.0
         # DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>  (9 tokens: the server reads all of them)
-        self.writer.send(f"DONE {act.tokens} {len(req.ids)} {prompt_ms:.1f} {decode_ms:.1f} {finish} 0 0 {result.reused or reused}")
+        self.writer.send(f"DONE {act.tokens} {len(req.ids)} {prompt_ms:.1f} {decode_ms:.1f} {finish} {int(result.drafts_accepted)} {int(result.drafts_offered)} {result.reused or reused}")
 
     # ---- commands between requests that this engine does not support
     def _control(self, line: str) -> None:

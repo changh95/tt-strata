@@ -352,3 +352,92 @@ def test_engine_main_has_the_quant_store_option():
     import engine_main as M
     ns = M.build_parser().parse_args(["--serve", "--backend", "fake", "--quant-store", "/q/x"])
     assert ns.quant_store == "/q/x" and M.build_parser().parse_args(["--serve", "--backend", "fake"]).quant_store is None
+
+
+# ----------------------------------------------------------------------------------------------- P1: MTP (ADR-018) and prefill slabs
+def test_chain_options_follow_the_demo_servers_derivation():
+    plain = D.chain_options(SimpleNamespace())
+    assert plain["command_queues"] == 1
+    assert plain["chain"]["mtp"] is None and plain["chain"]["slab_rows"] is None and plain["chain"]["device_sampler"] is True
+    assert plain["chain"]["mtp_sampled"] is False and plain["chain"]["mtp_ple_early"] is False and plain["chain"]["sampling"] is True
+    mtp = D.chain_options(SimpleNamespace(mtp=4, prefill_slab=2048))
+    assert mtp["command_queues"] == 2                                                 # the early PLE read runs on the second queue
+    assert mtp["chain"]["mtp"] == 4 and mtp["chain"]["slab_rows"] == 2048
+    assert mtp["chain"]["device_sampler"] is False                                    # the demo refuses the device sampler with MTP
+    assert mtp["chain"]["mtp_sampled"] is True and mtp["chain"]["mtp_ple_early"] is True and mtp["chain"]["long_chunks"] is True
+
+
+def test_draft_counts_come_from_the_requests_mtp_summary():
+    c = SimpleNamespace(mtp={"k": 4, "passes": 10, "accepted_drafts": 23})
+    assert D.draft_counts(c, 4) == (23, 40)
+    assert D.draft_counts(SimpleNamespace(mtp=None), 4) == (0, 0) and D.draft_counts(c, None) == (0, 0)
+    assert D.draft_counts(SimpleNamespace(), 4) == (0, 0)
+
+
+class MtpSession(FakeSession):
+    def complete(self, *a, **k):
+        c = super().complete(*a, **k)
+        c.mtp = {"k": 4, "passes": 2, "accepted_drafts": 5}
+        return c
+
+
+def test_with_mtp_requests_draft_and_done_reports_accepted_and_offered():
+    s = MtpSession(script=[40, 41, 42], finish="length")
+    rt = FakeRuntime(s)
+    b = D.DemoBackend(SimpleNamespace(allocated_context=32768, mtp=4), runtime=rt)
+    h = Harness(b)
+    h.wait_for("READY")
+    h.stdin_w.write("GEN 3 1,2,3\n")
+    h.wait_for("DONE")
+    done = [l for l in h.lines() if l.startswith("DONE")][0].split()
+    assert s.calls[-1]["speculative"] is True
+    assert done[6] == "5" and done[7] == "8" and len(done) == 9                     # serve/server.py:1573 reads f[6] accepted, f[7] offered
+    assert h.finish() == 0
+
+
+def test_without_mtp_requests_never_draft():
+    s = MtpSession(script=[40], finish="length")
+    b, _ = backend(s)
+    b.start(lambda m: None)
+    r = b.generate(req(max_new=1), Hk())
+    assert s.calls[-1]["speculative"] is False and (r.drafts_accepted, r.drafts_offered) == (0, 0)
+
+
+def test_the_startup_replay_runs_without_drafts_whatever_the_chain_holds():
+    seen = []
+
+    class S:
+        def complete(self, ids, n, *, stop_ids, speculative=True):
+            seen.append(speculative)
+            return "c"
+
+    s = S()
+    server_mod = SimpleNamespace(replay_acceptance=lambda session, records, require_gate: [session.complete([1], 2, stop_ids=()) for _ in records])
+    assert D.replay_without_drafts(server_mod, s, [1, 2]) == ["c", "c"]
+    assert seen == [False, False] and "complete" not in vars(s)                      # the instance is restored
+
+
+def test_prefill_event_rows_zero_hands_the_cadence_back_to_the_demo():
+    seen = {}
+
+    class Base:
+        committed = []
+
+        def _prefill_chunked(self, token_ids, following_token, should_stop, vision=None, *, between_chunks=None, event_rows=None):
+            seen["event_rows"] = event_rows
+
+    driver = SimpleNamespace(alignment_steps=lambda start, count: 0)
+    D._engine_session_class(SimpleNamespace(Qwen38ChatSession=Base), driver, event_rows=0)()._prefill_chunked([1, 2], 3, lambda: None)
+    assert seen["event_rows"] is None
+    D._engine_session_class(SimpleNamespace(Qwen38ChatSession=Base), driver, event_rows=128)()._prefill_chunked([1, 2], 3, lambda: None)
+    assert seen["event_rows"] == 128
+
+
+def test_engine_main_has_the_p1_options():
+    import engine_main as M
+    ns = M.build_parser().parse_args(["--serve", "--backend", "fake"])
+    assert ns.mtp is None and ns.prefill_slab is None and ns.prefill_event_rows == 32
+    ns = M.build_parser().parse_args(["--serve", "--mtp", "4", "--prefill-slab", "2048", "--prefill-event-rows", "0"])
+    assert ns.mtp == 4 and ns.prefill_slab == 2048 and ns.prefill_event_rows == 0
+    with pytest.raises(SystemExit):
+        M.build_parser().parse_args(["--serve", "--prefill-slab", "1000"])            # a multiple of 512 up to 2048 (docs/PREFILL.md)
