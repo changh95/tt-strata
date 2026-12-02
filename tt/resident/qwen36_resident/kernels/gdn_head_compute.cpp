@@ -40,6 +40,9 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/softplus.h"
 #include "api/dataflow/circular_buffer.h"
+
+// tt-strata (P1 R1): sigmoid(z) output gate for Qwen3.8-Flash-Next (model.py gdn_out_sigmoid); silu(z) for the 27B
+constexpr bool kOutSigmoid = get_named_compile_time_arg_val("gdn_out_sigmoid") != 0;
 #include "active_rows.hpp"
 
 namespace {
@@ -360,8 +363,13 @@ __attribute__((noinline)) void gated_out(uint32_t cb_o_in, uint32_t inv_dv, uint
     for (uint32_t t = 0; t < Vt; t++) {
         tile_regs_acquire();
         copy_to_dst(cb_z_in, t, 0);
-        silu_tile_init();
-        silu_tile(0);
+        if constexpr (kOutSigmoid) {  // tt-strata: Flash-Next's output gate
+            sigmoid_tile_init();
+            sigmoid_tile(0);
+        } else {
+            silu_tile_init();
+            silu_tile(0);
+        }
         tile_regs_commit();
         tile_regs_wait();
         pack_tile(0, cb_sz, t);

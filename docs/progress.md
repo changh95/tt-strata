@@ -369,3 +369,7 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
 - R0 (`docs/tt/evidence/p1-r0-resident-platform-2026-12-02.json`): `tt/resident/qwen36_resident` vendored from tt-metal `cd580b3db93` with three
   API changes for v0.83 (`tt/resident/README.md`). Random 4-layer bring-up: PCC 0.9985 (batch 1) / 0.9971 (batch 8) against the fp32 torch
   step. The 64-layer 27B step runs traced in **10.67 ms** on T2 (the owner's 11.55 ms TPOT), contiguous and paged KV bit-identical.
+- R1 (`docs/tt/evidence/p1-r1-gdn-2026-12-02.json`): Flash-Next's GDN layers run in the resident engine from the Q2_0 pack. The engine's
+  reference matches the demo's own GDN oracle (PCC 0.9998-0.9999 over 6 steps); the device matches the reference over 3 real GDN layers with their
+  shared experts (PCC >= 0.99993, padded hidden exactly 0). A 48-layer skeleton at Flash-Next's widths (no routed experts, hyper-connections or
+  QSA yet) steps in 3.57 ms.

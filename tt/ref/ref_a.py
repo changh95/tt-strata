@@ -118,11 +118,21 @@ class StopRun(Exception):
 
 
 def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out: str | None = None, save_every: int = 4,
-        root: Path | None = None, log=lambda m: print(m, file=sys.stderr, flush=True), after_layer=None, prepare_layer=None, experts: str = "bf16", expert_layers: tuple[int, int] | None = None, store_dir: str | None = None) -> dict:
+        root: Path | None = None, log=lambda m: print(m, file=sys.stderr, flush=True), after_layer=None, prepare_layer=None, experts: str = "bf16", expert_layers: tuple[int, int] | None = None, store_dir: str | None = None,
+        pack: tuple[str, str] | None = None) -> dict:
     import torch
     import ref_oracle
     t_start = time.monotonic()
-    oracle, mods = ref_oracle.load(checkpoint, root or ref_oracle.DEFAULT_ROOT)
+    patch, pack_id = None, None
+    if pack is not None:                                                              # Ref A': every backbone weight and the n-gram rows from Strata's pack (P1, tt/quant/pack_source.py)
+        sys.path.insert(0, str(HERE.parent / "quant"))
+        import pack_source
+        the_pack = pack_source.Pack.from_dir(*pack)
+        pack_id = f"pack-{pack[1]}-{the_pack.identity()}"
+
+        def patch(ck):
+            pack_source.install(ck.Qwen38Checkpoint, None, the_pack, torch.float32)      # the CPU oracle reads n-gram rows through tensor_rows (tt/ple.py:99)
+    oracle, mods = ref_oracle.load(checkpoint, root or ref_oracle.DEFAULT_ROOT, patch=patch)
     cfg, model = oracle.config, mods["model"]
     if store_dir is not None:                                                         # Ref B4g: the routed experts come from the quantized store (layers it has; the others from the checkpoint)
         import bf4_store as quant_store
@@ -130,7 +140,7 @@ def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out
     torch.set_num_threads(len(os.sched_getaffinity(0)))
     layers = cfg.num_hidden_layers
     ids = [torch.tensor([i.ids], dtype=torch.long) for i in items]
-    key = items_digest(items) + ("" if experts == "bf16" else f"+{experts}+{expert_layers}")   # a state of another expert format is not resumed
+    key = items_digest(items) + ("" if experts == "bf16" else f"+{experts}+{expert_layers}") + (f"+{pack_id}" if pack_id else "")   # a state of other weights is not resumed
     Path(work).mkdir(parents=True, exist_ok=True)
     state_path = Path(work) / "state.pt"
     hs, routing, first = None, None, 0
@@ -180,6 +190,7 @@ def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out
     meta = {"tool": "tt/ref/ref_a.py", "checkpoint": str(Path(checkpoint).resolve()), "items_sha256": key, "positions": counts,
             "torch": torch.__version__, "threads": torch.get_num_threads(), "wall_s": round(time.monotonic() - t_start, 1),
             "patches_sha256": hashlib.sha256(json.dumps(ref_oracle.PATCHES).encode()).hexdigest(), "dtype": "float32",
+            "weights": pack_id or "checkpoint",
             "routed_experts": {"bf16": "bf16 weights in float32 math", "bf4": "BF4-rounded (demo bfp4_round), float32 math (Ref B4)", "bf4best": "BF4 grid, best exponent per block (tt/quant/bf4_grid.py), float32 math"}.get(experts, f"quantized store {store_dir} (float32 math)"),
             "expert_layers": expert_layers}
     Path(out_tsv + ".meta.json").write_text(json.dumps(meta, indent=1))
@@ -199,6 +210,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--experts", default="bf16", help="bf16 | bf4 (Ref B4: the routed experts rounded to the device's BF4 values, a CPU estimate of the quantization error) | bf4best (same grid, best exponent per block) | store:DIR (the quantized store of ADR-016)")
     p.add_argument("--expert-layers", help="A-B (inclusive): quantize the routed experts of these layers only (bf4, bf4best); default all")
     p.add_argument("--dry-run", action="store_true", help="load and list the items, check the patches, run nothing")
+    p.add_argument("--pack", help="Ref A': a Strata pack directory; every backbone weight and the n-gram rows come from it (float32 math), MTP from the checkpoint")
+    p.add_argument("--pack-tier", default="Q2_0")
     ns = p.parse_args(argv)
     items = load_items(ns.items, ns.limit, ns.max_tokens)
     print(f"{len(items)} items, {sum(len(i.ids) for i in items)} tokens, sha256 {items_digest(items)[:16]}", file=sys.stderr)
@@ -221,7 +234,8 @@ def main(argv: list[str] | None = None) -> int:
         layers = (int(lo), int(hi or lo))
     if store_dir is not None:
         sys.path.insert(0, str(HERE.parent / "quant"))
-    meta = run(ns.checkpoint, items, ns.out, ns.work, ns.routing, ns.save_every, prepare_layer=prepare, experts=ns.experts, expert_layers=layers, store_dir=store_dir)
+    meta = run(ns.checkpoint, items, ns.out, ns.work, ns.routing, ns.save_every, prepare_layer=prepare, experts=ns.experts, expert_layers=layers, store_dir=store_dir,
+               pack=(ns.pack, ns.pack_tier) if ns.pack else None)
     print(json.dumps(meta, indent=1))
     return 0
 

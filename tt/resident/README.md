@@ -17,3 +17,10 @@ tt-metal `cd580b3db9374bab4ff5f8fdffef579fa080e8db` (branch `changh95/qwen38-row
 
 Run a module on the chips: `tt/tools/resident_bench.py qwen36_resident.tests.e0_bringup random --layers 4 --steps 4 --batches 1,8`
 (the demo's environment, `tt/resident` on PYTHONPATH; under taskset, timeout and the thermal log).
+
+## Flash-Next (P1 R1 and on)
+`RESIDENT_MODEL=flashnext` switches the engine to Flash-Next's widths (`qwen36_resident/common.py`): hidden 2560 and the shared-expert width 640
+are zero-padded to 3072 and 4096 (the engine wants whole 1024-element views of x and at least one gate and one up tile per streamer core); the
+norms divide by the real width; the GDN output gate is sigmoid(z). `tt/resident/flashnext.py` builds the per-chip weights from the pack;
+`tt/resident/r1_check.py cpu|device` checks them against the demo's oracle and on the chips. The engine needs at least one attention layer
+per step (a step without one crashes on the host).

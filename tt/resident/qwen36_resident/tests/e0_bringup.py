@@ -28,6 +28,7 @@ import torch
 
 import ttnn
 from qwen36_resident import weights as Q
+from qwen36_resident.common import HIDDEN, HIDDEN_REAL
 from qwen36_resident.model import Dims, ResidentModel, State, is_attn, random_weights, torch_step
 from qwen36_resident.prefill.pp_prefill import PPPrefill
 
@@ -71,7 +72,8 @@ def run_random(mesh, layers, steps, batches, interval=4, max_pos=256, start_pos=
         g = torch.Generator().manual_seed(100 + B)
         worst = (0.0, 1.0)
         for s in range(steps):
-            x0 = torch.randn(B, 5120, generator=g)
+            x0 = torch.zeros(B, HIDDEN)  # tt-strata: Flash-Next's real width, zero-padded (common.py)
+            x0[:, :HIDDEN_REAL] = torch.randn(B, HIDDEN_REAL, generator=g)
             pos = [r.pos for r in ref]
             tok = model.token_state(x0[0] if B == 1 else x0, pos[0] if B == 1 else pos, ring=None if B == 1 else s)
             model.step(tok)
@@ -80,6 +82,7 @@ def run_random(mesh, layers, steps, batches, interval=4, max_pos=256, start_pos=
             for u in range(B):
                 want = torch_step(x0[u], d, w, ref[u], layers, interval)
                 e, p = rel(got[u], want), pcc(got[u], want)
+                assert float(got[u][HIDDEN_REAL:].abs().max() if HIDDEN > HIDDEN_REAL else 0) == 0, "the padded hidden must stay 0"
                 worst = (max(worst[0], e), min(worst[1], p))
                 rows.append(dict(B=B, step=s, user=u, rel=e, pcc=p))
         print(
@@ -345,6 +348,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["random", "real", "paged"])
     ap.add_argument("--layers", type=int, default=4)
+    ap.add_argument("--interval", type=int, default=4, help="tt-strata: every interval-th layer is attention; 0 = GDN only (random mode)")
     ap.add_argument("--steps", type=int, default=4)
     ap.add_argument("--batches", default="1,2,4,8")
     ap.add_argument("--ref")
@@ -364,7 +368,7 @@ def main():
     mesh = open_mesh()
     try:
         if a.mode == "random":
-            res = run_random(mesh, a.layers, a.steps, [int(b) for b in a.batches.split(",")])
+            res = run_random(mesh, a.layers, a.steps, [int(b) for b in a.batches.split(",")], interval=a.interval)
         elif a.mode == "paged":
             res = run_paged(
                 mesh,

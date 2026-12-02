@@ -37,7 +37,10 @@ from qwen36_resident.common import (
     bfp2_round,
     EPS,
     HIDDEN,
+    HIDDEN_REAL,
+    GDN_OUT_SIGMOID,
     INTER,
+    INTER_REAL,
     L1_WEIGHT_BUDGET,
     PER_BANK,
     TILE,
@@ -363,8 +366,9 @@ class TraceL1Guard:
             )
 
 
-def rmsnorm(x, w=None):
-    y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + EPS)
+def rmsnorm(x, w=None, n=None):
+    """n: the width the mean divides by (tt-strata: HIDDEN_REAL for the zero-padded hidden of Flash-Next); default the last dim."""
+    y = x * torch.rsqrt(x.pow(2).sum(-1, keepdim=True) / (x.shape[-1] if n is None else n) + EPS)
     return y if w is None else y * w
 
 
@@ -456,9 +460,20 @@ class State:
             self.V.append(vs)
 
 
+def _real(t, rows=None, cols=None):
+    """tt-strata: zero the padded rows / columns (common.py: Flash-Next's hidden and MLP width are padded)."""
+    t = t.clone()
+    if rows is not None and rows < t.shape[0]:
+        t[rows:] = 0
+    if cols is not None and cols < t.shape[1]:
+        t[:, cols:] = 0
+    return t
+
+
 def random_weights(d, gdn_copies, attn_copies, mlp_copies, seed=0):
     g = torch.Generator().manual_seed(seed)
     rn = lambda *s: torch.randn(*s, generator=g)
+    ic_real = INTER_REAL // d.n
     w = dict(gdn=[], attn=[], mlp=[], out=[])
     for _ in range(gdn_copies):
         chips = []
@@ -467,7 +482,7 @@ def random_weights(d, gdn_copies, attn_copies, mlp_copies, seed=0):
             Wq[:, : d.b0 + d.nv] = rn(HIDDEN, d.b0 + d.nv) / math.sqrt(HIDDEN)
             chips.append(
                 dict(
-                    Wq=quantize(Wq, PROJ_DT),
+                    Wq=quantize(_real(Wq, rows=HIDDEN_REAL), PROJ_DT),
                     taps=bf16(0.5 * rn(d.conv_ch, CONV_K)),
                     dt=0.5 * rn(d.nv),
                     neg_a=-torch.exp(torch.rand(d.nv, generator=g) * 2 - 1),
@@ -479,22 +494,22 @@ def random_weights(d, gdn_copies, attn_copies, mlp_copies, seed=0):
         for _ in range(d.n):
             Wq = torch.zeros(HIDDEN, d.a_cols)
             Wq[:, : d.v0 + HD] = rn(HIDDEN, d.v0 + HD) / math.sqrt(HIDDEN)
-            chips.append(dict(Wq=quantize(Wq, PROJ_DT)))
+            chips.append(dict(Wq=quantize(_real(Wq, rows=HIDDEN_REAL), PROJ_DT)))
         w["attn"].append(dict(chips=chips, wq=bf16(1 + 0.1 * rn(HD)), wk=bf16(1 + 0.1 * rn(HD))))
     for _ in range(mlp_copies):
-        w["out"].append([quantize(rn(d.gv, HIDDEN) * (0.5 / math.sqrt(d.gv)), OUT_DT) for _ in range(d.n)])
+        w["out"].append([quantize(_real(rn(d.gv, HIDDEN) * (0.5 / math.sqrt(d.gv)), cols=HIDDEN_REAL), OUT_DT) for _ in range(d.n)])
         w["mlp"].append(
             [
                 dict(
-                    G=quantize(rn(HIDDEN, d.ic) / math.sqrt(HIDDEN), GU_DT),
-                    U=quantize(rn(HIDDEN, d.ic) / math.sqrt(HIDDEN), GU_DT),
-                    D=quantize(rn(d.ic, HIDDEN) * (0.5 / math.sqrt(d.ic)), DOWN_DT),
+                    G=quantize(_real(rn(HIDDEN, d.ic) / math.sqrt(HIDDEN), HIDDEN_REAL, ic_real), GU_DT),
+                    U=quantize(_real(rn(HIDDEN, d.ic) / math.sqrt(HIDDEN), HIDDEN_REAL, ic_real), GU_DT),
+                    D=quantize(_real(rn(d.ic, HIDDEN) * (0.5 / math.sqrt(ic_real)), ic_real, HIDDEN_REAL), DOWN_DT),
                 )
                 for _ in range(d.n)
             ]
         )
     if d.vocab:
-        w["head"] = [quantize(rn(HIDDEN, d.vocab) / math.sqrt(HIDDEN), HEAD_DT) for _ in range(d.n)]
+        w["head"] = [quantize(_real(rn(HIDDEN, d.vocab) / math.sqrt(HIDDEN), rows=HIDDEN_REAL), HEAD_DT) for _ in range(d.n)]
     return w
 
 
@@ -507,7 +522,7 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
     x = x0.clone()
     g_i = a_i = 0
     for l in range(layers):
-        h = bf16(rmsnorm(x))
+        h = bf16(rmsnorm(x, n=HIDDEN_REAL))
         parts = []
         if is_attn(l, interval):
             c = a_i % len(w["attn"])
@@ -560,14 +575,15 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
                     S = decay * S + torch.outer(kn, delta)
                     st.gdn[c][chip][hh] = S
                     on = rmsnorm(qn @ S, wg["norm_w"])
-                    outs.append(bf16(on * torch.nn.functional.silu(z[hh * DV : (hh + 1) * DV])))
+                    zg = z[hh * DV : (hh + 1) * DV]
+                    outs.append(bf16(on * (torch.sigmoid(zg) if GDN_OUT_SIGMOID else torch.nn.functional.silu(zg))))
                 o = torch.cat(outs)
                 if attn_out is not None:
                     attn_out.append((l, chip, o))
                 parts.append(o @ w["out"][l % len(w["out"])][chip] + (x if chip == 0 else 0))
             g_i += 1
         x = sum(parts)
-        h = bf16(rmsnorm(x))
+        h = bf16(rmsnorm(x, n=HIDDEN_REAL))
         m = w["mlp"][l % len(w["mlp"])]
         x = sum(
             bf16(torch.nn.functional.silu(h @ cm["G"]) * (h @ cm["U"])) @ cm["D"] + (x if chip == 0 else 0)
@@ -577,7 +593,7 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
             xs.append(x)
     st.pos += 1
     if lm_head:
-        h = bf16(rmsnorm(x))
+        h = bf16(rmsnorm(x, n=HIDDEN_REAL))
         return x, [h @ wh for wh in w["head"]]
     return x
 
@@ -1873,6 +1889,7 @@ class ResidentModel:
                 ("kv_v_bfp2", int(V_BFP2)),  # (attn_common.hpp kVBfp2: the tail reader rounds new v rows, S0-9)
                 ("kv_k_tile", TILE_BYTES[K_DT]),  # (attn_common.hpp kKvTile: the K cache's tile, S0-8)
                 ("hub_bfp8", int(HUB_BFP8 and self.groups > 1)),  # (O-1c: bfp8 hub partials)
+                ("gdn_out_sigmoid", int(GDN_OUT_SIGMOID)),  # tt-strata: the GDN output gate, sigmoid(z) for Flash-Next (gdn_head_compute.cpp)
                 ("hub_res", int(self.hub_res)),  # (O-1c accuracy: the hub adds the residual, mlp_hub.cpp kHubRes)
                 ("hub_slots", self.hub_slots),  # (O-1d, mlp_hub.cpp kSlots)
                 ("fabric_ring", int(FABRIC_RING)),  # (O-1f, mlp_hub.cpp kRing)
@@ -1997,7 +2014,7 @@ class ResidentModel:
                     chip,
                     ring_bytes,
                     f32_bits(EPS),
-                    f32_bits(1 / math.sqrt(HIDDEN)),
+                    f32_bits(1 / math.sqrt(HIDDEN_REAL)),  # tt-strata: the real width (zero-padded hidden, common.py)
                 ]
                 ct += [SEM_SLOTS, SEM_ACT, SEM_GATHER, SEM_HEADS, SEM_ROWS, ng_max, nd_max, nq_max, nv_max]
                 ct += [d.conv_tiles, d.Ot, d.nv * G, int(lm_head)]

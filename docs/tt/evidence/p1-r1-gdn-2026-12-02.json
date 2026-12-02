@@ -1,0 +1,55 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1 stage 3, R1: Qwen3.8-Flash-Next Gated DeltaNet layers in the resident engine, from Strata's Q2_0 pack",
+ "changes": [
+  "RESIDENT_MODEL=flashnext: hidden 2560 zero-padded to 3072 and the shared-expert width 640 to 4096 (the engine's tiling); norms divide by the real width",
+  "the GDN output gate sigmoid(z) (named compile-time arg gdn_out_sigmoid; the 27B keeps silu)",
+  "tt/resident/flashnext.py: the pack's checkpoint-named tensors -> the engine's per-chip layout (the demo's TP split); R1 uses plain rmsnorm before each block (the hyper-connections are R2) and the shared expert without its scalar gate (R1b)"
+ ],
+ "cpu_check": {
+  "what": "the engine's fp32 reference (torch_step, weights rounded to the device formats) against the demo's own GDN oracle (tt/gdn.py, bf16 weights), layer 0 of the pack, 6 decode steps from a zero state",
+  "pcc": [
+   0.999903,
+   0.999892,
+   0.999838,
+   0.999864,
+   0.999812,
+   0.999851
+  ],
+  "rel": [
+   0.01391,
+   0.01471,
+   0.01808,
+   0.01689,
+   0.01941,
+   0.01726
+  ]
+ },
+ "device_check": {
+  "what": "pack layers 0, 1, 2 (GDN + shared expert) and one empty attention layer on the 4 chips against torch_step, 6 decode steps",
+  "pcc": [
+   0.999968,
+   0.99996,
+   0.999944,
+   0.999941,
+   0.999939,
+   0.999927
+  ],
+  "rel": [
+   0.00839,
+   0.00934,
+   0.01066,
+   0.01097,
+   0.0111,
+   0.01209
+  ],
+  "padded_hidden_max": 0.0
+ },
+ "skeleton_step": {
+  "what": "48 layers at Flash-Next's widths (36 GDN + 12 of the 27B's attention, shared-expert MLP only, random weights), traced",
+  "ms": 3.567,
+  "note": "no routed experts, hyper-connections or QSA yet; for scale: the demo's TAIL is 24.1 ms of kernels"
+ },
+ "known_limit": "the vendored engine crashes on the host when a step has no attention layer (27B and Flash-Next alike); Flash-Next always has one per 4 layers",
+ "raw": "strata-data/probes/p1/r0/r1-*"
+}

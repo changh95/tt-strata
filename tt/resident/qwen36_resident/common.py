@@ -63,8 +63,19 @@ def bfp2_decode(b, C):
     return t.permute(0, 2, 1, 3).reshape(R * 32, nt * 32)
 
 
-HIDDEN = 5120
-INTER = 17408  # full MLP width; each chip holds INTER / num_chips
+# tt-strata (P1 R1): RESIDENT_MODEL=flashnext builds Qwen3.8-Flash-Next layers. Its hidden 2560 and shared-expert width 640 do not fit
+# the engine's tiling (whole 1024-element views of x; at least one gate and one up tile per streamer core), so both are zero-padded:
+# the pad stays 0 through every projection and the norms divide by the real width (HIDDEN_REAL).
+MODEL = os.environ.get("RESIDENT_MODEL", "qwen36-27b")
+if MODEL == "flashnext":
+    HIDDEN, HIDDEN_REAL = int(os.environ.get("RESIDENT_HIDDEN_PAD", "3072")), 2560
+    INTER, INTER_REAL = int(os.environ.get("RESIDENT_INTER_PAD", "4096")), 640  # each chip holds INTER / num_chips (1,024: 32 tiles, one gate + one up tile per streamer)
+    GDN_OUT_SIGMOID = True  # Flash-Next's GDN output gate is sigmoid(z) (the demo's tt/gdn.py:316-318); the 27B's is silu(z)
+else:
+    HIDDEN = 5120
+    INTER = 17408  # full MLP width; each chip holds INTER / num_chips
+    HIDDEN_REAL, INTER_REAL = HIDDEN, INTER
+    GDN_OUT_SIGMOID = False
 EPS = 1e-6
 PER_BANK = int(os.environ.get("RESIDENT_PER_BANK", "4"))  # streamer cores per DRAM bank
 L1_WEIGHT_BUDGET = int(os.environ.get("RESIDENT_RING_BYTES", "1000000"))  # weight ring bytes per streamer

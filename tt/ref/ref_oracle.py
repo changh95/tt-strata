@@ -166,8 +166,9 @@ def bf4_expert_rounding(kind: str = "bf4"):
     return prepare
 
 
-def load(checkpoint_dir: str, root: Path = DEFAULT_ROOT):
-    """Return `(oracle, modules)`: a Qwen38TextModelOracle whose checkpoint reads return float32, and the demo modules it came from."""
+def load(checkpoint_dir: str, root: Path = DEFAULT_ROOT, patch=None):
+    """Return `(oracle, modules)`: a Qwen38TextModelOracle whose checkpoint reads return float32, and the demo modules it came from.
+    `patch(checkpoint_module)` runs after the float32 wrapping and before the oracle reads anything (Ref A': the pack's weights, P1)."""
     problems = check_patches(root)
     if problems:
         raise RuntimeError("the pinned oracle changed, Ref A patches need review:\n" + "\n".join(problems))
@@ -184,6 +185,8 @@ def load(checkpoint_dir: str, root: Path = DEFAULT_ROOT):
             return to_fp32(_orig(self, *a, **k))
 
         setattr(ck.Qwen38Checkpoint, name, wrapped)
+    if patch is not None:
+        patch(ck)
     checkpoint = ck.Qwen38Checkpoint(checkpoint_dir)
     placement = cfg.Qwen38Placement(checkpoint.config, (1, 4), (0, 1, 2, 3))
     oracle = model.Qwen38TextModelOracle(checkpoint, placement)

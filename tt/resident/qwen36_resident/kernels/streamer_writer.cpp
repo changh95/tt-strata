@@ -450,7 +450,7 @@ void kernel_main() {
             if constexpr (sample) {
                 // per row its list (rows mode: the active rows'; the others stay cleared), staged one group at a time;
                 // row r's lists of every streamer back to back on the hub: [row][streamer]
-                static_assert(nd_max * kTileBytes >= batch * sampling::kListBytes, "the lists are staged in cb_pout");
+                static_assert(!sample || nd_max * kTileBytes >= batch * sampling::kListBytes, "the lists are staged in cb_pout");  // tt-strata: discarded-branch check; Flash-Next at batch 1 needs a larger staging area for device sampling (R5)
                 for (uint32_t gr = 0; gr < groups; gr++) {
                     if (!ag.has(gr)) {
                         continue;  // (an inactive group's rows: the hub feeds none of them)
