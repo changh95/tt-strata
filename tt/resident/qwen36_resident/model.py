@@ -65,7 +65,9 @@ KDIR = f"{PKG_DIR}/kernels/"
 # GDN
 NK, NV, DK, DV, CONV_K = 16, 48, 128, 128, 4
 # attention
-NQ, NKV, HD, ROT = 24, 4, 256, 64
+# (tt-strata P1 R4: Flash-Next's full-attention layers are QSA with 2 KV heads, each on a chip pair: the demo's pair grouping, chips 0, 1
+# KV head 0, chips 2, 3 head 1, each chip its 6 query heads; the 27B: 4 KV heads, one per chip)
+NQ, NKV, HD, ROT = 24, (2 if MODEL == "flashnext" else 4), 256, 64
 ROPE_THETA = 10_000_000.0
 PROJ_DT, OUT_DT, GU_DT, DOWN_DT, HEAD_DT = (
     ttnn.bfloat8_b,
@@ -439,7 +441,7 @@ class Dims:
         self.conv_tiles = self.conv_ch // TILE
         # attention projection row: q heads | gates | k | v
         self.h = NQ // n
-        assert NKV // n == 1, "one KV head per chip"
+        assert n % NKV == 0, "one KV head per chip (a KV head on n / NKV chips)"
         self.Dt = HD // TILE
         self.aq = self.h * HD
         self.gate0, self.k0 = self.aq, 2 * self.aq
@@ -614,7 +616,7 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
                 q = y[: d.aq].view(d.h, HD)
                 gate = y[d.gate0 : d.k0].view(d.h, HD)
                 k, v = y[d.k0 : d.v0], y[d.v0 : d.v0 + HD]
-                qn = rope(rmsnorm(q, wa["wq"] / math.sqrt(HD)), cos, sin)
+                qn = rope(rmsnorm(q, wa["wq"] / math.sqrt(HD)), cos, sin)  # (R4: QSA's zero-centred q / k norms, (1 + w) folded)
                 kn = bf16(rope(rmsnorm(k, wa["wk"]), cos, sin))
                 if K_BFP4:  # (S0-8: both rotated after RoPE, as the kernels do: bf16 in, bf16 out)
                     qn, kn = bf16(bf16(qn) @ HAD), bf16(kn @ HAD)

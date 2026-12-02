@@ -104,3 +104,54 @@ def test_the_demo_row_harness_seeds_the_demos_layouts():
     assert torch.equal(t["ring"][0, 0, :P % 4], st.raw_index_keys[0, P - P % 4:P]) and float(t["ring"][0, 0, P % 4:].abs().max()) == 0
     assert torch.equal(t["staging"][0, :, :P % 32], t["kv"][0, :, P - P % 32:P])
     assert torch.equal(t["comp"][0, 0, 5], Q.compressed_key(st.raw_index_keys[0, 20:24], w, 20))
+
+
+def test_the_engines_gated_attention_with_the_qsa_layer_is_qsa_below_2048():
+    """flashnext.qsa_layer's per-chip weights (6 query heads | gates | the pair's KV head, (1 + w) norms, o_proj's columns) through
+    torch_step's attention formula (dense over 0 .. P: QSA selects every token below 2,048) give the oracle's output"""
+    pytest.importorskip("ttnn")
+    import math
+    import os
+    os.environ.setdefault("RESIDENT_MODEL", "flashnext")
+    import flashnext as FN
+    from qwen36_resident import model as M
+    w = _weights(3)
+    names = dict(qg="q_proj", k="k_proj", v="v_proj", out="o_proj", q_norm="q_norm", k_norm="k_norm")
+
+    class Src:
+        def layer(self, i, name):
+            key = name.split(".")[1].removesuffix("_proj") if "_proj" in name else name.split(".")[1]
+            return w[{"q": "qg", "k": "k", "v": "v", "o": "out", "q_norm": "q_norm", "k_norm": "k_norm"}[key]].float()
+
+    d = M.Dims(4, 8)
+    quant, FN.quantize = FN.quantize, (lambda t, dt: t)
+    try:
+        attn, out = FN.qsa_layer(Src(), 3, d)
+    finally:
+        FN.quantize = quant
+    orc = Q.oracle(w)
+    g = torch.Generator().manual_seed(4)
+    P = 41
+    xs = torch.randn(P + 1, Q.H, generator=g)
+    _, st, _ = Q.oracle_run(orc, xs[:P])
+    want, st2, _ = Q.oracle_run(orc, xs[P:P + 1], st, P)
+    cos, sin = M.rope_tables(P)
+    h = torch.zeros(M.HIDDEN)
+    h[:Q.H] = Q.bf16(xs[P]).float()
+    tot = torch.zeros(M.HIDDEN)
+    for chip, cw in enumerate(attn["chips"]):
+        y = M.bf16(h @ cw["Wq"])
+        q = y[: d.aq].view(d.h, M.HD)
+        gate = y[d.gate0: d.k0].view(d.h, M.HD)
+        k, v = y[d.k0: d.v0], y[d.v0: d.v0 + M.HD]
+        qn = M.rope(M.rmsnorm(q, attn["wq"] / math.sqrt(M.HD)), cos, sin)
+        kn = M.bf16(M.rope(M.rmsnorm(k, attn["wk"]), cos, sin))
+        kv = chip // 2
+        K = torch.cat([st.keys[0, kv].float(), kn[None]])
+        V = torch.cat([st.values[0, kv].float(), v[None]])
+        o = M.bf16((torch.softmax(qn @ K.T, dim=-1) @ V) * torch.sigmoid(gate)).flatten()
+        tot += o @ out[chip]
+        assert float((kn - st2.keys[0, kv, P].float()).norm() / st2.keys[0, kv, P].float().norm()) < 1e-2
+    rel = float((tot[:Q.H] - want[0].float()).norm() / want[0].float().norm())
+    print(f"engine attention vs QSA oracle: rel {rel:.2e}")
+    assert rel < 2e-2, rel

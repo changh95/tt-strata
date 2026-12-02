@@ -22,7 +22,7 @@ sys.path.insert(0, str(HERE.parent / "quant"))
 
 from qwen36_resident.common import HIDDEN, HIDDEN_REAL, INTER_REAL, MODEL  # noqa: E402
 from qwen36_resident.common import quantize  # noqa: E402
-from qwen36_resident.model import DK, GU_DT, NK, OUT_DT, PROJ_DT, DOWN_DT  # noqa: E402
+from qwen36_resident.model import DK, GU_DT, HD, NK, NKV, NQ, OUT_DT, PROJ_DT, DOWN_DT  # noqa: E402
 
 if MODEL != "flashnext":
     raise RuntimeError("set RESIDENT_MODEL=flashnext before importing the resident engine for Flash-Next")
@@ -105,14 +105,39 @@ def zero_attn_layer(d) -> tuple[dict, list, list]:
     return attn, out, mlp
 
 
-def load_gdn_block(src, gdn_layers: list[int], d) -> dict:
-    """Weights for [gdn_layers..., one empty attention layer] (interval len + 1): the real GDN mixers and shared experts of those layers."""
+def qsa_layer(src, i: int, d) -> tuple[dict, list]:
+    """(R4.1) Checkpoint layer i's QSA mixer as the engine's gated attention with one KV head per chip: chip c's query heads 6 c .. 6 c + 5
+    (q_proj's rows per head [q (256) | gate (256)], tt/qsa.py split_query_gate), the KV head c // (n / NKV) (the demo's pair grouping:
+    chips 0, 1 head 0, chips 2, 3 head 1, a copy each), the zero-centred q / k norms folded as (1 + w) (bf16), o_proj's columns of the
+    chip's heads. Below 2,048 tokens QSA selects every token, so this dense attention is QSA there (tt/resident/fn_qsa.py); the indexer
+    is R4.2's. Returns (attn, out) as zero_attn_layer's."""
+    qg = src.layer(i, "self_attn.q_proj.weight").reshape(NQ, 2, HD, -1)          # [24, q | gate, 256, 2560]
+    k = src.layer(i, "self_attn.k_proj.weight").reshape(NKV, HD, -1)              # [2, 256, 2560]
+    v = src.layer(i, "self_attn.v_proj.weight").reshape(NKV, HD, -1)
+    o = src.layer(i, "self_attn.o_proj.weight")                                   # [2560, 6144]
+    h = NQ // d.n
+    chips = []
+    for c in range(d.n):
+        g = c // (d.n // NKV)
+        W = torch.cat([qg[h * c:h * (c + 1), 0].reshape(-1, HIDDEN_REAL), qg[h * c:h * (c + 1), 1].reshape(-1, HIDDEN_REAL), k[g], v[g]])
+        chips.append(dict(Wq=quantize(_pad(W.T.bfloat16().float(), HIDDEN, d.a_cols), PROJ_DT)))
+    one = lambda n_: (1.0 + src.layer(i, f"self_attn.{n_}.weight").float()).bfloat16().float()  # noqa: E731
+    attn = dict(chips=chips, wq=one("q_norm"), wk=one("k_norm"))
+    out = [quantize(_pad(o[:, c * d.aq:(c + 1) * d.aq].T.bfloat16().float(), d.gv, HIDDEN), OUT_DT) for c in range(d.n)]
+    return attn, out
+
+
+def load_gdn_block(src, gdn_layers: list[int], d, qsa: int | None = None) -> dict:
+    """Weights for [gdn_layers..., one attention layer] (interval len + 1): the real GDN mixers and shared experts of those layers; the
+    attention layer empty, or (R4.1, qsa = a checkpoint QSA layer) that layer's QSA mixer (its MLP still empty)."""
     w = dict(gdn=[], attn=[], mlp=[], out=[])
     for i in gdn_layers:
         w["gdn"].append(gdn_layer(src, i, d))
         w["out"].append(out_proj(src, i, d))
         w["mlp"].append(shared_expert_mlp(src, i, d))
     attn, out, mlp = zero_attn_layer(d)
+    if qsa is not None:
+        attn, out = qsa_layer(src, qsa, d)
     w["attn"].append(attn)
     w["out"].append(out)
     w["mlp"].append(mlp)

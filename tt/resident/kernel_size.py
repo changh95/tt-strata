@@ -214,6 +214,7 @@ def main(argv=None) -> int:
                         sub.preset = "identity" if name.endswith("identity") else "real"
                         sub.lm_head = 8192 if name[:2] in ("d2", "d3") else 0
                         sub.ple = name.startswith("d3")
+                        sub.qsa = "qsa" in name.split("-")
                         model = r2_check.d1_model(mesh, sub, r2_check.d1_inputs(sub))[0]
                     else:
                         parts = name.split("-")

@@ -472,7 +472,7 @@ def d1_model(mesh, ns, inp: SimpleNamespace):
     V = getattr(ns, "lm_head", 0)
     if V:
         d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=V)
-    w = F.load_gdn_block(inp.src, inp.gdn_layers, d)
+    w = F.load_gdn_block(inp.src, inp.gdn_layers, d, qsa=3 if getattr(ns, "qsa", False) else None)  # (R4.1: layer 3's QSA mixer)
     w["mlp"] = []
     if V:
         w["head"] = head_weights(inp.src, d, V)
@@ -713,6 +713,7 @@ def host_build(ns) -> dict:
                     sub.preset = "identity" if name.endswith("identity") else "real"
                     sub.lm_head = 8192 if name[:2] in ("d2", "d3") else 0
                     sub.ple = name.startswith("d3")
+                    sub.qsa = "qsa" in name.split("-")  # (R4.1: e.g. d3-real-qsa)
                     model = d1_model(mesh, sub, d1_inputs(sub))[0]
                 else:  # (timing-{hc,nohc}-N: the shared skeleton; router-{hc,nohc}-N; r1-{hc,nohc}-N)
                     sub = copy.copy(ns)
@@ -795,6 +796,7 @@ def main(argv=None) -> int:
     ap.add_argument("--pack-layers", default="24", help="host-build router-*: the pack layers of the MoE copies")
     ap.add_argument("--grid-x", type=int, default=11, help="host-build / --fake: the fake mesh's logical grid width")
     ap.add_argument("--router", action="store_true", help="timing: R2 D4, the pack layers' router on device (r3_check timing --router's skeleton)")
+    ap.add_argument("--qsa", action="store_true", help="device: R4.1, the attention layer is checkpoint layer 3's QSA (dense below 2,048 tokens)")
     ap.add_argument("--ple", action="store_true", help="device / timing: R2 D3, the PLE at layer 1 (device: the pack's, e from the stub lookup)")
     ap.add_argument("--fake", action="store_true", help="device / timing: on fake_mesh's host-only mesh (CPU; the host-side paths only)")
     ap.add_argument("--out")

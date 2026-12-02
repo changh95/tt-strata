@@ -67,7 +67,8 @@ def main(argv=None) -> int:
     from models.demos.blackhole.qwen38_flash_next.tt.qsa import Qwen38QSA, Qwen38QSAWeights
     from models.demos.blackhole.qwen38_flash_next.ttnn import ple as ttnn_ple
     from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as tq
-    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import FABRIC_CONFIG, Qwen38TTNNDevicePosition
+    from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (FABRIC_CONFIG, Qwen38TTNNDevicePosition,
+                                                                         replicate_tensor_2d_mesh_mapper)
     from models.demos.blackhole.qwen38_flash_next.ttnn.model import Qwen38TTNNRoPETable
     del tm
     undo = pack_source.install(Qwen38Checkpoint, ttnn_ple, pack_source.Pack.from_dir(ns.pack, ns.tier))
@@ -98,8 +99,10 @@ def main(argv=None) -> int:
                                                        ("compressed_index_cache", "comp", None, ttnn.TILE_LAYOUT),
                                                        ("raw_key_ring", "ring", None, ttnn.TILE_LAYOUT),
                                                        ("kv_staging", "staging", (None, 1), ttnn.TILE_LAYOUT)):
+                    # (replicated: the demo's (1, 4) two-axis replicate, contracts.py replicate_tensor_2d_mesh_mapper — the copy takes the
+                    # host tensor's topology, and the state check wants distribution (1, 4); ReplicateTensorToMesh gives (4,))
                     mapper = (ttnn.ShardTensor2dMesh(mesh, mesh_shape=(1, 4), dims=mapper_dims) if mapper_dims
-                              else ttnn.ReplicateTensorToMesh(mesh))
+                              else replicate_tensor_2d_mesh_mapper(mesh))
                     host = ttnn.from_torch(ht[key], dtype=ttnn.bfloat16, layout=layout, mesh_mapper=mapper)
                     ttnn.copy_host_to_device_tensor(host, getattr(state, name))
                 pos = Qwen38TTNNDevicePosition.allocate(mesh, h.contract, position=P)
