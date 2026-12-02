@@ -309,12 +309,16 @@ constexpr bool proj_hifi() {
 // every branch) as 4 fp32 32x32 views (cb_hc_r32; tiny tile j of view b = R_b's hidden tile 20 c + j, tiles 20..31 zero) and their bf16
 // copies (cb_hc_r16, pages 0..3). Each half-layer (a GR: the mixer's, then the MLP's) runs 3 hub rounds instead of 1:
 //   write  R_b += a_b y (y: the hub's previous round, its chip slice copied by the writer into the y view, cb_hc_r16 page 5)
-//   DJ     the units (b, t) of this streamer: P_b,t = bf16(R_b) . dj column 11 b + t (HiFi4 regular matmul, entry kHcDJ, K = 20
-//          tiles) -> slot tile 11 b + t; the ss streamer: ss_b = sum R16_b^2 -> slot tile kHcSs, column b  (round 1: summed over chips)
-//   post   every streamer: r_b = rsqrt(ss_b / 2560 + eps); J = sum_b P_b,10 diag(r_b) (HiFi4, fp32 diag tiles), a = 2 sigmoid(J);
-//          an up streamer (hidden tile j): D_t = sum_b P_b,t diag(r_b), L = bf16(silu(D)) (10 tiles), G_b = sigmoid(L . up column
-//          4 j + b) (K = 10 tiles: one block of the DJ entry's geometry, through its ring CB), x_in tile = bf16(sum_b G_b R_b,j r_b g_b)
-//          (g_b bf16) -> slot tile 20 c + j  (round 2: a gather)
+//   DJ     the units of this streamer (48 per chip, unit u on streamer u % 32): a unit is one 1 x 32 chunk of the DJ round's rows
+//          layout (fn_hc.dj_units / unit_columns): the hub vector's 32 x 32 tiles 0, 1 hold P_b,t as row t + 16 (b % 2) of tile b / 2,
+//          and chunk q of a tile = face q / 8, rows 2 (q % 8), 2 (q % 8) + 1; the unit's 32 dj columns are those positions, so its
+//          1 x 32 product bf16(R_b) . dj (HiFi2, entry kHcDJ, K = 20 tiles) goes to its slot tile as is; an ss streamer (one per branch):
+//          ss_b = sum R16_b^2 -> slot tile kHcSs0 + b, element b  (round 1: summed over chips)
+//   post   every streamer: r_b = rsqrt(ss_b / 2560 + eps); S0 = r_0 Ea + r_1 Eb, S1 = r_2 Ea + r_3 Eb (Ea, Eb: ones at (t, t), (t, 16 + t),
+//          t <= 10); O = S0 . T0 + S1 . T1 (HiFi4, 32 x 32: D_t at row t < 10, J at row 10); a = 2 sigmoid(J); an up streamer (hidden
+//          tile j): L = O sigmoid(O) (one bf16 32 x 32 tile, rows 0..9), G_b = sigmoid(L . up column 4 j + b) (K = 10 tiles: L's chunks
+//          0..4, 8..12, the up rows host-permuted to them; one block of the DJ entry's geometry), x_in tile = bf16(sum_b (G_b g_b,j)
+//          (R_b,j r_b)) -> slot tile 20 c + j  (round 2: a gather)
 //   block  h = x_in (no rmsnorm; the writer copies the gather round's vector into cb_h) through the block as before; its partial
 //          without the chip-0 residual  (round 3: y)
 // The model sets the define RESIDENT_SIZE_OS with hc: the MoE compute functions and the data-movement kernels are built for size (the
@@ -322,9 +326,13 @@ constexpr bool proj_hifi() {
 constexpr bool kHc = get_named_compile_time_arg_val("hc") != 0;
 constexpr uint32_t kHcDJ = 6;  // the HC ring entry (Entry<6>; geometry from named args; the up columns stream through it too)
 constexpr uint32_t cb_hc_r32 = 40, cb_hc_cs = 41, cb_hc_r16 = 42, cb_hc_r16t = 43, cb_hc_out = 44, cb_hc_s = 45;
-constexpr uint32_t cb_hc_m = 46, cb_hc_d = 48, cb_hc_L = 49, cb_hc_g = 50, cb_hc_dj = 60, cb_hc_tok = 62;
+constexpr uint32_t cb_hc_m = 46, cb_hc_d = 48, cb_hc_Lf = 49, cb_hc_g = 50, cb_hc_dj = 60, cb_hc_tok = 62;
+// (the post-op's S0, S1: fp32 32 x 32; L as one bf16 32 x 32 tile (cb_hc_Lf) and its 1 x 32 view (cb_hc_L, G's in0 chunks))
+constexpr uint32_t cb_hc_S = 61, cb_hc_L = 47;
 constexpr uint32_t cb_hc_sync = 63;  // (a compute-internal pack -> unpack token: the state views written by pack, read by unpack)
-constexpr uint32_t kHcUnits = 44, kHcCols = 11, kHcRank = 10, kHcSlice = 20, kHcSs = 44, kHcMaxUnits = 2;
+constexpr uint32_t kHcUnits = 48, kHcRank = 10, kHcSlice = 20, kHcSs0 = 64, kHcMaxUnits = 2;
+// a DJ unit's branch from its slot tile (fn_hc.dj_units: 32 (b / 2) + 8 (2 (b % 2) + fl) + k)
+constexpr uint32_t hc_unit_branch(uint32_t slot) { return 2 * (slot / 32) + (slot % 32) / 16; }
 // cb_hc_r16 pages (bf16 32x32): 0..3 the branches' bf16 R, 4 E0 (ones in column 0), 5 the y view, 6 its tiny tile 0 = ones (index 192)
 constexpr uint32_t kHcE0 = 4, kHcYView = 5, kHcOnesTiny = 6 * 32;
 static_assert(!kHc || (batch == 1 && groups == 1 && !verify && !fc_in && !rows_mode && Ht == 96), "R2: batch-1 Flash-Next decode");

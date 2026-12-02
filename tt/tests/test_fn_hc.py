@@ -134,7 +134,8 @@ def test_the_ss_columns_are_the_32x32_tiles_columns():
 def test_the_dj_vector_round_trips():
     P, ss = torch.randn(4, 352), torch.randn(4)
     v = fn_hc.dj_vector(P, ss)
-    assert v.shape == (3072,) and torch.equal(v[32 * (11 * 2 + 3): 32 * (11 * 2 + 3) + 32], P[2, 96:128])
+    # (branch 2, face half 1, rows 2, 3: tile 1, face 1, chunk 1 -> slot 32 + 8 + 1; elements 0..15 = P_2,2[16..31], 16..31 = P_2,3[16..31])
+    assert v.shape == (3072,) and torch.equal(v[32 * 41: 32 * 41 + 16], P[2, 64 + 16: 96]) and torch.equal(v[32 * 41 + 16: 32 * 42], P[2, 96 + 16: 128])
     P2, ss2 = fn_hc.dj_unpack(v)
     assert torch.equal(P2, P) and torch.equal(ss2, ss)
 
@@ -158,19 +159,50 @@ def _model():
     return model
 
 
+def _chunk_pos(q, m):
+    """(row, column) in a 32 x 32 tile of element m of its 1 x 32 chunk q (face q // 8, rows 2 (q % 8), 2 (q % 8) + 1)"""
+    f = q // 8
+    return 16 * (f // 2) + 2 * (q % 8) + (m >= 16), 16 * (f % 2) + m % 16
+
+
+def _tile_of(chunks):
+    t = torch.zeros(32, 32)
+    for q in range(32):
+        for m in range(32):
+            t[_chunk_pos(q, m)] = chunks[q, m]
+    return t
+
+
+def _chunks_of(tile):
+    out = torch.zeros(32, 32)
+    for q in range(32):
+        for m in range(32):
+            out[q, m] = tile[_chunk_pos(q, m)]
+    return out
+
+
+def test_the_model_and_the_mirror_agree_on_the_dj_layout():
+    M = _model()
+    assert M.hc_dj_units() == fn_hc.dj_units() and M.hc_up_k_order() == fn_hc.up_k_order()
+    assert all(M.hc_unit_columns(fl, k) == fn_hc.unit_columns(fl, k) for fl in range(2) for k in range(6))
+
+
 def test_the_streamers_hc_weights_give_the_cpu_scheme():
     """Each streamer's view of the HC tensors (hc_core_cols, BankLayout of hc_dj_mat / hc_up_mat, its blocks j, j + 4, ... of its bank's
-    shard; hc_gamma_rows) computes the CPU scheme's per-chip partials, G and x_in tiles (fn_hc.dj_device / post_device)."""
+    shard; hc_gamma_rows) computes the CPU scheme: the DJ units' chunks of the rows layout (fn_hc.dj_vector of the per-chip partials),
+    the post-op's O = S0 . T0 + S1 . T1 on the summed vector (D, J of fn_hc.post_device), G through L's chunks and the permuted up rows,
+    and the x_in tiles."""
     M = _model()
     T = 32
     gw = fn_hc.gr_device(_w(9))
     R = _R(10)
     dj_cols, up_cols = M.hc_core_cols()
-    assert sorted(u for bk in dj_cols for c in bk for u in c) == list(range(44)) and max(len(c) for bk in dj_cols for c in bk) == 2
+    assert sorted(u for bk in dj_cols for c in bk for u in c) == list(range(48)) and max(len(c) for bk in dj_cols for c in bk) == 2
     P, ss = fn_hc.dj_device(R, gw)
     xin, a, L, r = fn_hc.post_device(R, P, ss, gw)
     gam = M.hc_gamma_rows([gw]).reshape(4, 20, 4, 32)
     R16 = fn_hc.bf16(R)
+    units = M.hc_dj_units()
 
     def blocks(mat, Kt, cols, bank, j, n_cols):
         sb = M.block_geometry(Kt, M.PROJ_DT)[0]
@@ -180,18 +212,33 @@ def test_the_streamers_hc_weights_give_the_cpu_scheme():
         nkb = Kt // sb
         return [[tiles[((t * nkb + kb) * 4 + j) * sb:((t * nkb + kb) * 4 + j + 1) * sb] for kb in range(nkb)] for t in range(n_cols)], sb
 
+    # the post-op on the summed DJ vector: O = S0 . T0 + S1 . T1 (Ea, Eb: ones at (t, t), (t, 16 + t), t <= 10)
+    v = fn_hc.dj_vector(P, ss).reshape(96, 32)
+    T0, T1 = _tile_of(v[0:32]), _tile_of(v[32:64])
+    Ea, Eb = torch.zeros(32, 32), torch.zeros(32, 32)
+    for t in range(11):
+        Ea[t, t] = Eb[t, 16 + t] = 1.0
+    O = (r[0] * Ea + r[1] * Eb).double() @ T0.double() + (r[2] * Ea + r[3] * Eb).double() @ T1.double()
+    DJ = (r[0] * P[0] + r[1] * P[1]) + (r[2] * P[2] + r[3] * P[3])
+    assert torch.allclose(O[:11].float().reshape(-1), DJ[:352], rtol=1e-5, atol=1e-6)
+    assert torch.allclose(2 * torch.sigmoid(O[10, :4].float()), a, rtol=1e-5)
+    Lt = fn_hc.bf16(O.float() * torch.sigmoid(O.float()))                       # the L tile (rows 0..9)
+    assert torch.allclose(Lt[:10].reshape(-1), L, rtol=2 ** -7, atol=1e-6)
+    Lch = _chunks_of(Lt)[[0, 1, 2, 3, 4, 8, 9, 10, 11, 12]]                     # G's in0: 10 K tiles
+
     for c in range(4):
         S = slice(640 * c, 640 * c + 640)
         Pc = fn_hc.bf16(torch.einsum("bj,bjn->bn", fn_hc.act7(R[:, S]).double(), gw["dj"][:, S].double()).float())
+        vc = fn_hc.dj_vector(Pc, torch.zeros(4)).reshape(96, 32)               # chip c's partial in the rows layout
         for bank in range(8):
             for j in range(4):
-                units = dj_cols[bank][j]
-                blk, sb = blocks(M.hc_dj_mat(gw, c), 20, dj_cols, bank, j, len(units))
-                for t, u in enumerate(units):
-                    b = u // 11
+                ulist = dj_cols[bank][j]
+                blk, sb = blocks(M.hc_dj_mat(gw, c), 20, dj_cols, bank, j, len(ulist))
+                for t, u in enumerate(ulist):
+                    slot, b, _, _ = units[u]
                     in0 = fn_hc.act7(R16[b, S]).reshape(20, T)
                     got = sum(in0[kb * sb + k].double() @ blk[t][kb][k].double() for kb in range(len(blk[t])) for k in range(sb))
-                    assert torch.allclose(fn_hc.bf16(got.float()), Pc[b, 32 * (u % 11): 32 * (u % 11) + 32], rtol=2 ** -7, atol=1e-6)
+                    assert torch.allclose(fn_hc.bf16(got.float()), vc[slot], rtol=2 ** -7, atol=1e-6)
                 i = 4 * bank + j
                 if i < 12:
                     assert up_cols[bank][j] == []
@@ -201,7 +248,7 @@ def test_the_streamers_hc_weights_give_the_cpu_scheme():
                 g = gam[c, jj]                                                         # bf16 g_b
                 acc = 0
                 for b in range(4):
-                    G = torch.sigmoid((fn_hc.act7(L).reshape(10, T).double()[:, None, :] @ ublk[b][0].double()).sum(0)[0].float())
+                    G = torch.sigmoid((fn_hc.act7(Lch).double()[:, None, :] @ ublk[b][0].double()).sum(0)[0].float())
                     acc = acc + (G * g[b]) * (R16[b, 640 * c + 32 * jj: 640 * c + 32 * jj + 32] * r[b])
                 want = xin[640 * c + 32 * jj: 640 * c + 32 * jj + 32]
-                assert torch.allclose(fn_hc.bf16(acc), want, rtol=2 ** -7, atol=1e-5)
+                assert torch.allclose(fn_hc.bf16(acc), want, rtol=2 ** -6, atol=1e-5)

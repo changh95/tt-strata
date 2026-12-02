@@ -322,9 +322,9 @@ def per_chip_branch(got, want) -> list:
 
 
 def round_checks(R_dev: list, taps: dict, gw_of, L: int) -> dict:
-    """The tap layer's rounds from the device's own inputs: DJ(R after the previous write) against the DJ tap (per unit u = 11 b + t: its
-    streamer u % 32; ss), x_in(R, the DJ tap) against the gather tap (per chip, per up streamer j), the write R_dev[h + 1] against
-    R_dev[h] + a(DJ tap) bf16(y tap)."""
+    """The tap layer's rounds from the device's own inputs: DJ(R after the previous write) against the DJ tap (per unit u, fn_hc.dj_units:
+    its slot tile, streamer u % 32; ss), x_in(R, the DJ tap) against the gather tap (per chip, per up streamer j), the write R_dev[h + 1]
+    against R_dev[h] + a(DJ tap) bf16(y tap)."""
     import fn_hc
     out = {}
     for half, block in enumerate(("attn", "mlp")):
@@ -336,11 +336,13 @@ def round_checks(R_dev: list, taps: dict, gw_of, L: int) -> dict:
         if r0 in taps:
             P_dev, ss_dev = fn_hc.dj_unpack(taps[r0])
             P_cpu, ss_cpu = fn_hc.dj_device(R, gw)
-            sl = lambda u: (u // 11, slice(32 * (u % 11), 32 * (u % 11) + 32))  # noqa: E731
-            unit = [_maxn(P_dev[sl(u)], P_cpu[sl(u)], P_cpu[u // 11]) for u in range(44)]
-            worst = sorted(range(44), key=lambda u: -unit[u])[:4]
+            v_dev = taps[r0].float().reshape(-1, 32)
+            v_cpu = fn_hc.dj_vector(P_cpu, ss_cpu).reshape(-1, 32)
+            units = fn_hc.dj_units()
+            unit = [_maxn(v_dev[sl_], v_cpu[sl_], P_cpu[b]) for sl_, b, _, _ in units]
+            worst = sorted(range(len(units)), key=lambda u: -unit[u])[:4]
             res["DJ"] = dict(P_rel=_rel(P_dev, P_cpu), ss_rel=[_rel(ss_dev[b:b + 1], ss_cpu[b:b + 1]) for b in range(4)],
-                             worst_units=[dict(unit=u, b=u // 11, t=u % 11, streamer=u % 32, err=unit[u]) for u in worst])
+                             worst_units=[dict(unit=u, slot=units[u][0], b=units[u][1], streamer=u % 32, err=unit[u]) for u in worst])
             if r0 + 1 in taps:
                 x_dev = taps[r0 + 1]
                 x_cpu, a_cpu, _, _ = fn_hc.post_device(R, P_dev, ss_dev, gw)
@@ -509,6 +511,20 @@ def hc_timeline(model, layers: int, tick_us: float) -> dict:
                         if dt < 2**31:
                             seg[name].append(dt * tick_us)
     out["hc_steps"] = {k: med(v) for k, v in seg.items()}
+    # the hub's phases per round kind (mlp_hub.cpp marks: 0 every local partial in, 1 fabric sends issued, 2 the peers' slots in, 3 x
+    # summed, 4 x multicast): local = previous multicast -> 0 (the streamers' work and sends), then send, peers, sum, multicast
+    phases = ("local_us", "send_us", "peers_us", "sum_us", "mcast_us")
+    for k, name in enumerate(ROUND_NAMES):
+        segs = {p: [] for p in phases}
+        for c in range(model.d.n):
+            for l in range(1, layers):
+                s_ = 6 * l + k
+                w = [int(hub[c, s_ - 1, 4])] + [int(hub[c, s_, m]) for m in range(5)]
+                for m, p in enumerate(phases):
+                    dt = (w[m + 1] - w[m]) % 2**32
+                    if dt < 2**31:
+                        segs[p].append(dt * tick_us)
+        out[f"hub_{name}"] = {p: med(v) for p, v in segs.items()}
     out["hc_steps_note"] = "write_us counts from compute mark (l, 0): it includes the wait for the y round"
     return out
 

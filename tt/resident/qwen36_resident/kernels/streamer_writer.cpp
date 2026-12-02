@@ -342,15 +342,16 @@ void kernel_main() {
     static_assert(!kMoe || (kSlots == 2 && !kHubBfp8), "R3 slice 1: the two bf16 slots of a batch-1 hub");
 
     // tt-strata P1 R2 (kHc, streamer_common.hpp): runtime args after the MoE (and router) ones: the DJ unit ids (a byte each), their
-    // count, the ss streamer, the up streamer's hidden tile (0xFFFFFFFF: none), the zero streamer (writes the gather round's zeros),
+    // count, an ss streamer's branch + 1 (else 0), the up streamer's hidden tile (0xFFFFFFFF: none), the zero streamer (the zeros),
     // the R dump (DRAM, 0: off; per half-layer the 4 fp32 views, 16 KB, after its write)
     const uint32_t hc_args = kMoe ? moe_args + 4 + 3 * kMoeRing + (kMoeRouter ? 5 : 0) : moe_args;
     uint32_t hc_units = 0, hc_n_units = 0, hc_up_j = 0xFFFFFFFF, hc_dump = 0;
-    bool hc_ss_core = false, hc_zero = false;
+    uint32_t hc_ss_b1 = 0;  // (an ss streamer: its branch + 1)
+    bool hc_zero = false;
     if constexpr (kHc) {
         hc_units = get_arg_val<uint32_t>(hc_args);
         hc_n_units = get_arg_val<uint32_t>(hc_args + 1);
-        hc_ss_core = get_arg_val<uint32_t>(hc_args + 2) != 0;
+        hc_ss_b1 = get_arg_val<uint32_t>(hc_args + 2);
         hc_up_j = get_arg_val<uint32_t>(hc_args + 3);
         hc_zero = get_arg_val<uint32_t>(hc_args + 4) != 0;
         hc_dump = get_arg_val<uint32_t>(hc_args + 5);
@@ -385,9 +386,10 @@ void kernel_main() {
         }
         hc_half++;
     };
-    // the DJ round: the units' P pages to slot tiles 11 b + t; the ss streamer's 4 pages into one tile (ss_b at column b) at kHcSs
+    // the DJ round: the units' pages to their slot tiles (the bytes of hc_units); an ss streamer's page (ss_b at element 0) as element b
+    // of slot tile kHcSs0 + b
     auto hc_send_dj = [&](uint32_t round) {
-        const uint32_t pages = hc_n_units + (hc_ss_core ? 4 : 0);
+        const uint32_t pages = hc_n_units + (hc_ss_b1 ? 1 : 0);
         cb_wait_front(cb_hc_out, pages > 0 ? pages : 1);
         hc_dump_r();
         const uint32_t slot = hc_slot(round), src = get_read_ptr(cb_hc_out);
@@ -395,14 +397,23 @@ void kernel_main() {
             const uint32_t u = (hc_units >> (8 * k)) & 0xff;
             noc_async_write(src + k * kTileBytes, get_noc_addr(hub_x, hub_y, slot + u * kTileBytes), kTileBytes);
         }
-        if (hc_ss_core) {
-            // (a bf16 1 x 32 tile: element m < 16 at byte 2 m; the pages' element 0 is ss_b, the rest 0)
-            const uint32_t ss = src + hc_n_units * kTileBytes;
+        if (hc_ss_b1) {
+            // (a bf16 1 x 32 tile: element m < 16 at byte 2 m; the page's element 0 is ss_b, the rest 0)
+            const uint32_t b = hc_ss_b1 - 1, ss = src + hc_n_units * kTileBytes;
             volatile tt_l1_ptr uint16_t* t0 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ss);
-            for (uint32_t b = 1; b < 4; b++) {
-                t0[b] = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ss + b * kTileBytes)[0];
+            if (b > 0) {
+                t0[b] = t0[0];
+                t0[0] = 0;
             }
-            noc_async_write(ss, get_noc_addr(hub_x, hub_y, slot + kHcSs * kTileBytes), kTileBytes);
+            noc_async_write(ss, get_noc_addr(hub_x, hub_y, slot + (kHcSs0 + b) * kTileBytes), kTileBytes);
+        }
+        if (hc_zero) {
+            // (the rows layout's unwritten chunks 6, 7 (rows 12..15) of every face of tiles 0, 1: zeros, the post-op's S . T multiplies
+            // them by 0 and stale L1 may hold NaN; from the y view's zero tail)
+            const uint32_t zeros = cb_base(cb_hc_r16) + kHcYView * 2048 + kHcSlice * kTileBytes;
+            for (uint32_t q = 0; q < 8; q++) {
+                noc_async_write(zeros, get_noc_addr(hub_x, hub_y, slot + (32 * (q / 4) + 8 * (q % 4) + 6) * kTileBytes), 2 * kTileBytes);
+            }
         }
         noc_async_write_barrier();
         noc_semaphore_inc(hub_gather_sem, 1);

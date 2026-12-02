@@ -162,11 +162,72 @@ def chip_sum(f) -> torch.Tensor:
 
 # ---- R2 D1: the device's own scheme (streamer_compute.cpp hc_ss / hc_dj / hc_post / hc_write; no fp32 1 x 32 tiles) ------------------
 # ss: per chip from bf16(R) (squares exact in fp32, the 32 x 32 container's column sums packed bf16, their sum packed bf16), one bf16
-#     value per chip and branch in the slot's tile SS_TILE, the hub's pair sums in fp32, bf16 out
+#     value per chip and branch in the slot's tile SS0 + b, the hub's pair sums in fp32, bf16 out
 # x_in = bf16(((v_0 + v_1) + v_2) + v_3), v_b = (G_b g_b,j) (bf16(R_b,j) r_b) (g bf16 as the demo's norm weights), fp32 on the SFPU.
-# The weight products (DJ, G) at HiFi2 (the activation at 7 bits: act7), the post-op's (diag(r), ss) at HiFi4.
-# Not mirrored (each < 2^-10 relative): fp32 operands of the HiFi4 matmuls (the squares, diag(r_b)) enter SrcA as tf32.
-TILES, SS_TILE = 96, 44                          # the hub vector's 1 x 32 tiles; the DJ round's ss tile (P_b,t at tile 11 b + t)
+# The weight products (DJ, G) at HiFi2 (the activation at 7 bits: act7), the post-op's (S . T, ss) at HiFi4.
+# Not mirrored (each < 2^-10 relative): fp32 operands of the HiFi4 matmuls (the squares, S0 / S1) enter SrcA / SrcB as tf32.
+TILES = 96                                       # the hub vector's 1 x 32 tiles
+
+
+# ---- R2 stage B: the DJ round's vector as full-tile rows (streamer_compute.cpp hc_post: D, J = S0 . T0 + S1 . T1) ---------------------
+# The hub vector's first two 32 x 32 tiles (1 x 32 tiles 0..31, 32..63) hold P_b,t as rows: T_{b // 2} row t + 16 (b % 2) = P_b,t (t = 0..10).
+# A 1 x 32 tile q of a 32 x 32 tile ("chunk") is face q // 8, face rows 2 (q % 8), 2 (q % 8) + 1: elements m < 16 the first row's columns
+# 16 (face % 2) + m, m >= 16 the second's. A DJ unit computes one chunk: branch b, face half fl = face % 2, row pair k = 0..5 (rows 2 k,
+# 2 k + 1; row 11 empty): its 32 dj columns are 32 (2 k) + 16 fl + m (m < 16) and 32 (2 k + 1) + 16 fl + m - 16. 48 units; ss_b in
+# 1 x 32 tile SS0 + b, element b (one ss streamer per branch).
+SS0 = 64
+
+
+def dj_units() -> list:
+    """[(slot, b, fl, k)] of the 48 DJ units, in unit order (the DJ entry's column order; unit u on streamer u % 32)."""
+    out = []
+    for b in range(B):
+        for fl in range(2):
+            for k in range(6):
+                out.append((32 * (b // 2) + 8 * (2 * (b % 2) + fl) + k, b, fl, k))
+    return sorted(out)
+
+
+def unit_columns(fl: int, k: int) -> list:
+    """the 32 dj column indices (in 0..351, or -1: zero) of a unit's chunk"""
+    cols = []
+    for m in range(32):
+        t = 2 * k + (m >= 16)
+        cols.append(32 * t + 16 * fl + (m % 16) if t <= 10 else -1)
+    return cols
+
+
+def dj_vector(P: torch.Tensor, ss: torch.Tensor) -> torch.Tensor:
+    """The DJ round's hub vector [3072] from P [4, 352] and ss [4] (the device's stale tiles zero here)."""
+    v = torch.zeros(TILES, 32)
+    for slot, b, fl, k in dj_units():
+        cols = unit_columns(fl, k)
+        v[slot] = torch.tensor([float(P[b, c]) if c >= 0 else 0.0 for c in cols])
+    for b in range(B):
+        v[SS0 + b, b] = float(ss[b])
+    return v.reshape(-1)
+
+
+def dj_unpack(v: torch.Tensor) -> tuple:
+    """(P [4, 352], ss [4]) from a DJ round's hub vector."""
+    v = v.float().reshape(TILES, 32)
+    P = torch.zeros(B, DJ_COLS)
+    for slot, b, fl, k in dj_units():
+        for m, c in enumerate(unit_columns(fl, k)):
+            if c >= 0:
+                P[b, c] = v[slot, m]
+    return P, torch.stack([v[SS0 + b, b] for b in range(B)])
+
+
+def up_k_order() -> list:
+    """the rank index of each K row of the device's up weights: G's in0 are 1 x 32 chunks [0..4, 8..12] of the L tile (rows t = 0..9:
+    L_t = silu(D_t)), chunk q's element m = L[2 (q % 8) + (m >= 16)][16 (q // 8) + m % 16] = rank 32 row + column"""
+    order = []
+    for q in (0, 1, 2, 3, 4, 8, 9, 10, 11, 12):
+        for m in range(32):
+            order.append(32 * (2 * (q % 8) + (m >= 16)) + 16 * (q // 8) + m % 16)
+    return order
+
 
 
 def _ss_columns() -> torch.Tensor:
@@ -214,9 +275,11 @@ def dj_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
 def post_device(R: torch.Tensor, P: torch.Tensor, ss: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
     """The post-op on the DJ round's sums (hc_post): (x_in [2560] bf16, a [4] or None, L [320] bf16, r [4])."""
     r = torch.rsqrt(ss.float() / H + EPS)
-    DJ = (r[:, None] * P.float()).sum(0)
-    L = bf16(F.silu(DJ[:RANK]))
-    a = 2 * torch.sigmoid(DJ[RANK:RANK + B]) if gw["inject"] else None
+    Pf = P.float()
+    DJ = (r[0] * Pf[0] + r[1] * Pf[1]) + (r[2] * Pf[2] + r[3] * Pf[3])     # (O = S0 . T0 + S1 . T1)
+    sg = torch.sigmoid(DJ)
+    L = bf16(DJ[:RANK] * sg[:RANK])                                         # (silu = x sigmoid(x), one sigmoid pass)
+    a = 2 * sg[RANK:RANK + B] if gw["inject"] else None
     G = torch.sigmoid(torch.einsum("k,kbj->bj", act7(L).double(), gw["up"].double()).float())
     if fp32_slots:
         return bf16((G * bf16(R * r[:, None] * gw["gamma"])).sum(0)), a, L, r
@@ -229,19 +292,6 @@ def hc_read_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple
     P, ss = dj_device(R, gw, fp32_slots)
     x, a, _, _ = post_device(R, P, ss, gw, fp32_slots)
     return x, a, P
-
-
-def dj_vector(P: torch.Tensor, ss: torch.Tensor) -> torch.Tensor:
-    """The DJ round's hub vector [3072] (P_b,t at tile 11 b + t, ss_b at tile SS_TILE column b; the device's tiles 45.. are stale)."""
-    v = torch.zeros(TILES * 32)
-    v[: B * DJ_COLS] = P.float().reshape(-1)
-    v[SS_TILE * 32: SS_TILE * 32 + B] = ss.float()
-    return v
-
-
-def dj_unpack(v: torch.Tensor) -> tuple:
-    """(P [4, 352], ss [4]) from a DJ round's hub vector."""
-    return v[: B * DJ_COLS].reshape(B, DJ_COLS).float(), v[SS_TILE * 32: SS_TILE * 32 + B].float()
 
 
 def hc_write_device(R: torch.Tensor, a: torch.Tensor, y: torch.Tensor) -> torch.Tensor:

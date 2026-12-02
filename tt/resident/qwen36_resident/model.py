@@ -172,15 +172,16 @@ SEM_ROUTE_W, CB_MOE_RECW = 14, 59
 # R3: a MoE core's expert blocks in flight beyond the retiring one (streamer_common.hpp kMoeInFlight; the static stream keeps 2), and
 # slice 3's bank priority (kMoeBankPriority: the bank's other cores hold their prefetch while its MoE core streams the routed experts)
 MOE_INFLIGHT = int(os.environ.get("RESIDENT_MOE_INFLIGHT", "4"))
-# tt-strata P1 R2 (hc=, streamer_common.hpp kHc): the hyper-connections, layout A. Per chip: the DJ entry [20 K tiles, 44 unit columns
-# (b, t) = 11 b + t], unit u on streamer u % 32; the up entry [10 K tiles, 80 columns 4 j + b], hidden tile j on streamer HC_UP0 + j;
-# the ss streamer, the zero streamer (the gather round's zeros), the R dump's streamer (triage)
-HC_DJ_KT, HC_UP_KT, HC_UNITS, HC_COLS, HC_SLICE = 20, 10, 44, 11, 20
-HC_UP0, HC_SS_CORE, HC_ZERO_CORE, HC_DUMP_CORE = 12, 31, 0, 0
+# tt-strata P1 R2 (hc=, streamer_common.hpp kHc): the hyper-connections, layout A. Per chip: the DJ entry [20 K tiles, 48 unit columns:
+# the DJ round's rows layout, hc_dj_units], unit u on streamer u % 32; the up entry [10 K tiles (rows in hc_up_k_order), 80 columns
+# 4 j + b], hidden tile j on streamer HC_UP0 + j; the ss streamers (branch b on HC_SS0 + b), the zero streamer (the gather round's zeros),
+# the R dump's streamer (triage)
+HC_DJ_KT, HC_UP_KT, HC_UNITS, HC_SLICE = 20, 10, 48, 20
+HC_UP0, HC_SS0, HC_ZERO_CORE, HC_DUMP_CORE = 12, 16, 0, 0
 HC_CB_DJ = 60  # (the up entry streams through the DJ entry's ring CB and geometry: its columns are one block each)
-# its streamer CBs (L1): R fp32 views 4 x 4096, R bf16 views + constants 7 x 2048, out 6 x 64, scratch 2 x 4096, identity 4096, diag
-# 4 x 4096, L 10 x 64, gamma 4 x 64, two tokens (and ss column sums 64)
-HC_L1 = 4 * 4096 + 7 * 2048 + 7 * 64 + 2 * 4096 + 4096 + 4 * 4096 + 10 * 64 + 4 * 64 + 32
+# its streamer CBs (L1): R fp32 views 4 x 4096, R bf16 views + constants 7 x 2048, out 6 x 64, scratch 2 x 4096, Ea / Eb 2 x 4096,
+# squares 4096, S0 / S1 2 x 4096, L 2048, gamma 4 x 64, two tokens (and ss column sums 64)
+HC_L1 = 4 * 4096 + 7 * 2048 + 7 * 64 + 2 * 4096 + 2 * 4096 + 4096 + 2 * 4096 + 2048 + 4 * 64 + 32
 # the streamer kernels built for size with hc (the define RESIDENT_SIZE_OS: the MoE compute functions and the data-movement kernels; the
 # HC compute functions always are): their text must fit the 70688 B kernel config buffer (tt/resident/kernel_size.py measures it).
 # RESIDENT_SIZE_OS=1 also without hc (to time the size build alone)
@@ -674,8 +675,29 @@ def torch_step(x0, d, w, st, layers, interval, lm_head=False, attn_out=None, xs=
 
 
 # ---- tt-strata P1 R2: the hyper-connections' device tensors (ResidentModel hc=; tt/resident/fn_hc.py gr_device) ----------------------
+def hc_dj_units():
+    """[(slot, b, fl, k)] of the 48 DJ units in unit order (fn_hc.dj_units): unit (b, fl, k) computes the 1 x 32 chunk k of face 2 (b % 2)
+    + fl of the DJ round's 32 x 32 tile b // 2 (rows 2 k, 2 k + 1 = P_b,t for t = 2 k, 2 k + 1; row 11 empty), its slot tile 32 (b // 2)
+    + 8 (2 (b % 2) + fl) + k"""
+    return sorted((32 * (b // 2) + 8 * (2 * (b % 2) + fl) + k, b, fl, k) for b in range(4) for fl in range(2) for k in range(6))
+
+
+def hc_unit_columns(fl, k):
+    """the unit's 32 dj columns (-1: zero; fn_hc.unit_columns): element m < 16 row 2 k, column 16 fl + m; m >= 16 row 2 k + 1"""
+    out = []
+    for m in range(TILE):
+        t = 2 * k + (m >= 16)
+        out.append(TILE * t + 16 * fl + m % 16 if t <= 10 else -1)
+    return out
+
+
+def hc_up_k_order():
+    """the rank index of each K row of the device's up weights (fn_hc.up_k_order): G's in0 are the L tile's 1 x 32 chunks 0..4, 8..12"""
+    return [TILE * (2 * (q % 8) + (m >= 16)) + 16 * (q // 8) + m % 16 for q in (0, 1, 2, 3, 4, 8, 9, 10, 11, 12) for m in range(TILE)]
+
+
 def hc_core_cols(S=32, banks=8):
-    """Per bank and core j: the DJ entry's columns (unit u = 11 b + t on streamer u % S) and the up entry's (4 j' + b on up streamer
+    """Per bank and core j: the DJ entry's columns (unit u, hc_dj_units, on streamer u % S) and the up entry's (4 j' + b on up streamer
     HC_UP0 + j', the hidden tile j' of its chip)."""
     core = lambda bk, j: bk * PER_BANK + j  # noqa: E731
     dj = [[[u for u in range(HC_UNITS) if u % S == core(bk, j)] for j in range(PER_BANK)] for bk in range(banks)]
@@ -689,13 +711,20 @@ def _hc_slice(c):
 
 
 def hc_dj_mat(gw, c):
-    """Chip c's DJ matrix [640, 44 x 32]: column tile u = 11 b + t holds dj[b, chip c's rows, tile t]."""
-    return torch.cat([gw["dj"][u // HC_COLS, _hc_slice(c), TILE * (u % HC_COLS): TILE * (u % HC_COLS + 1)] for u in range(HC_UNITS)], dim=1)
+    """Chip c's DJ matrix [640, 48 x 32]: column tile u holds unit u's dj columns of branch b (chip c's rows; hc_dj_units)."""
+    dj = torch.cat([gw["dj"], torch.zeros(*gw["dj"].shape[:2], 1)], dim=2)  # (column 352: zeros, the empty row 11)
+    cols = [col for _, b, fl, k in hc_dj_units() for col in hc_unit_columns(fl, k)]
+    branch = torch.tensor([b for _, b, _, _ in hc_dj_units() for _ in range(TILE)])
+    idx = torch.tensor(cols)
+    idx = torch.where(idx < 0, torch.full_like(idx, dj.shape[2] - 1), idx)
+    rows = dj[:, _hc_slice(c), :]  # [4, 640, 353]
+    return rows[branch, :, idx].T.contiguous()  # [640, 48 x 32]
 
 
 def hc_up_mat(gw, c):
-    """Chip c's up matrix [320, 80 x 32]: column tile 4 j + b holds up[:, b, hidden tile 20 c + j]."""
-    return torch.cat([gw["up"][:, b, _hc_slice(c)][:, TILE * jj: TILE * (jj + 1)] for jj in range(HC_SLICE) for b in range(4)], dim=1)
+    """Chip c's up matrix [320, 80 x 32]: column tile 4 j + b holds up[:, b, hidden tile 20 c + j], its rows in hc_up_k_order."""
+    up = gw["up"][hc_up_k_order()]
+    return torch.cat([up[:, b, _hc_slice(c)][:, TILE * jj: TILE * (jj + 1)] for jj in range(HC_SLICE) for b in range(4)], dim=1)
 
 
 def hc_gamma_rows(grs, n=4):
@@ -1782,9 +1811,17 @@ class ResidentModel:
                     cb(41, grid, 1, page=64, tiny_tile=True),
                     cb(44, grid, 6, page=64, tiny_tile=True),
                     cb(45, grid, 2, *f32),
-                    cb(46, grid, 1, *f32),
-                    cb(48, grid, 4, *f32),
-                    cb(49, grid, 10, page=64, tiny_tile=True),
+                    cb(46, grid, 2, *f32),
+                    cb(48, grid, 1, *f32),
+                    cb(61, grid, 2, *f32),
+                    ttnn.CBDescriptor(  # (L: one bf16 32 x 32 tile, 49, and its 1 x 32 view, 47)
+                        total_size=2048,
+                        core_ranges=grid,
+                        format_descriptors=[
+                            ttnn.CBFormatDescriptor(buffer_index=49, data_format=ttnn.bfloat16, page_size=2048),
+                            ttnn.CBFormatDescriptor(buffer_index=47, data_format=ttnn.bfloat16, page_size=64, tile=ttnn.TileDescriptor(1, TILE)),
+                        ],
+                    ),
                     cb(50, grid, 4, page=64, tiny_tile=True),
                     cb(62, grid, 1, ttnn.uint32, 16),
                     cb(63, grid, 1, ttnn.uint32, 16),
@@ -2335,9 +2372,10 @@ class ResidentModel:
                     if self.hc is not None:  # tt-strata P1 R2: the streamer's HC roles (streamer_reader/writer/compute.cpp kHc)
                         units = [u for u in range(HC_UNITS) if u % S == i]
                         assert units == self.hc_cols[0][bank][j] and len(units) <= 2
-                        uw = sum(u << (8 * k) for k, u in enumerate(units))
+                        slots = [hc_dj_units()[u][0] for u in units]  # (the writer's slot tiles; compute's branch from them)
+                        uw = sum(sl_ << (8 * k) for k, sl_ in enumerate(slots))
                         up_j = i - HC_UP0 if i >= HC_UP0 else 0xFFFFFFFF
-                        ss_ = int(i == HC_SS_CORE)
+                        ss_ = i - HC_SS0 + 1 if HC_SS0 <= i < HC_SS0 + 4 else 0  # (an ss streamer: its branch + 1)
                         (djt, djs, djc), (upt, ups, upc) = self.hc_w
                         dump_ = self.hc_dump.buffer_address() if self.hc_dump is not None and i == HC_DUMP_CORE else 0
                         hc_cr = [uw, len(units), ss_, up_j]

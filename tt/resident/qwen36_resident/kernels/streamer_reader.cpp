@@ -360,13 +360,14 @@ void kernel_main() {
         hc_up_j = get_arg_val<uint32_t>(hc_args + 9);
         hc_gr_copies = get_arg_val<uint32_t>(hc_args + 7);
         // the views' zero tails (tiles 20..31 of every branch view, fp32 and bf16, and of the y view; the y view's tail is also the
-        // gather round's zero source), E0 (ones in column 0), the ones row (tiny tile 0 of page 6), the fp32 identity
+        // gather round's zero source), E0 (ones in column 0), the ones row (tiny tile 0 of page 6), the post-op's Ea, Eb (fp32 32 x 32:
+        // ones at (t, t) and (t, 16 + t), t <= 10)
         cb_reserve_back(cb_hc_r32, 4);
         cb_reserve_back(cb_hc_r16, 7);
-        cb_reserve_back(cb_hc_m, 1);
+        cb_reserve_back(cb_hc_m, 2);
         volatile tt_l1_ptr uint32_t* r32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hc_r32));
         volatile tt_l1_ptr uint32_t* r16 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hc_r16));
-        volatile tt_l1_ptr uint32_t* eye = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hc_m));
+        volatile tt_l1_ptr uint32_t* eab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hc_m));
         for (uint32_t v = 0; v < 4; v++) {
             for (uint32_t w = kHcSlice * 32; w < 1024; w++) {  // (fp32: a tiny tile is 32 words)
                 r32[v * 1024 + w] = 0;
@@ -385,15 +386,16 @@ void kernel_main() {
         for (uint32_t i = 0; i < 32; i++) {
             ones[i] = 0x3f80;
         }
-        for (uint32_t w = 0; w < 1024; w++) {
-            eye[w] = 0;
+        for (uint32_t w = 0; w < 2 * 1024; w++) {
+            eab[w] = 0;
         }
-        for (uint32_t i = 0; i < 32; i++) {  // (fp32 element (i, i): face (i / 16) * 3, its row and column i % 16)
-            eye[(i / 16) * 3 * 256 + (i % 16) * 16 + i % 16] = 0x3f800000;
+        for (uint32_t t = 0; t <= 10; t++) {  // (fp32 (t, t): face 0, its row and column t; (t, 16 + t): page 1, face 1)
+            eab[t * 16 + t] = 0x3f800000;
+            eab[1024 + 256 + t * 16 + t] = 0x3f800000;
         }
         cb_push_back(cb_hc_r32, 4);
         cb_push_back(cb_hc_r16, 7);
-        cb_push_back(cb_hc_m, 1);
+        cb_push_back(cb_hc_m, 2);
     }
     // one GR's weights in consumption order: its DJ units (copy gr % copies), then an up streamer's 4 up columns and its gamma tiles
     auto hc_stream = [&](uint32_t gr) {
