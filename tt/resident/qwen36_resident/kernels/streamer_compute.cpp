@@ -1389,7 +1389,6 @@ void kernel_main() {
         cb_wait_front(cb_hc_r16, 7);
         cb_wait_front(cb_hc_r32, 4);
     }
-    static_assert(!kHc || !lm_head, "R2 D1: the final mixer before the LM head comes with D2");
     if constexpr (kMoe && !kMoeRouter) {
         if (moe_core || shared_core) {
             cb_wait_front(cb_moe_rec, layers);  // (kept to the end: read in place, layer l at page l)
@@ -1511,15 +1510,24 @@ void kernel_main() {
         }
     }
     if constexpr (kHc) {
-        // the last block's y into R (the step's final residual; the writer may dump it after this token page)
-        hc_write(a_hc, false);
-        cb_reserve_back(cb_hc_out, 1);
-        cb_push_back(cb_hc_out, 1);
+        if constexpr (lm_head) {
+            // (R2 D2) the final mixer: a GR read (its write: the last block's y; no inject) whose x_in is the LM head's input, no norm
+            hc_read(false, a_hc, hc_units, hc_n_units, hc_ss_b1, hc_up_j != 0xFFFFFFFF, hc_up_j);
+        } else {
+            // the last block's y into R (the step's final residual; the writer may dump it after this token page)
+            hc_write(a_hc, false);
+            cb_reserve_back(cb_hc_out, 1);
+            cb_push_back(cb_hc_out, 1);
+        }
     }
     if constexpr (lm_head) {
-        rmsnorm();
+        if constexpr (!kHc) {
+            rmsnorm();
+        }
         matmul<kHead>(cb_h, cb_logits, nv, nv_max);
         cb_pop_front(cb_h, groups * Ht);
-        cb_pop_front(cb_x, groups * Ht);
+        if constexpr (!kHc) {
+            cb_pop_front(cb_x, groups * Ht);
+        }
     }
 }

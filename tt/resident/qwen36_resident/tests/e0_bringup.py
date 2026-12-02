@@ -28,7 +28,7 @@ import torch
 
 import ttnn
 from qwen36_resident import weights as Q
-from qwen36_resident.common import HIDDEN, HIDDEN_REAL
+from qwen36_resident.common import BH_L1_UNRESERVED_BASE, BH_WORKER_L1, HIDDEN, HIDDEN_REAL, KCB_EXTRA_KB
 from qwen36_resident.model import Dims, ResidentModel, State, is_attn, random_weights, torch_step
 from qwen36_resident.prefill.pp_prefill import PPPrefill
 
@@ -39,7 +39,18 @@ def open_mesh(trace_region=134217728):
     # (O-1f: RESIDENT_FABRIC_RING=1 opens the chips' ring for the hubs' routing, model.py FABRIC_RING)
     ring = os.environ.get("RESIDENT_FABRIC_RING", "0") == "1"
     ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_1D_RING if ring else ttnn.FabricConfig.FABRIC_1D)
-    return ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=trace_region)
+    if not KCB_EXTRA_KB:
+        return ttnn.open_mesh_device(ttnn.MeshShape(1, 4), trace_region_size=trace_region)
+    # (tt-strata P1 R2: RESIDENT_KCB_EXTRA_KB = N, common.py: N KB less worker L1 (distributed.py:644,652 ->
+    # device.cpp:529-549) moves the L1 allocator base, and with it the end of the kernel config buffer, up by N KB)
+    mesh = ttnn.open_mesh_device(
+        ttnn.MeshShape(1, 4), trace_region_size=trace_region, worker_l1_size=BH_WORKER_L1 - KCB_EXTRA_KB * 1024
+    )
+    base = ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1)
+    if base != BH_L1_UNRESERVED_BASE + KCB_EXTRA_KB * 1024:
+        close_mesh(mesh)
+        raise RuntimeError(f"RESIDENT_KCB_EXTRA_KB={KCB_EXTRA_KB}: the L1 base is {base}, not {BH_L1_UNRESERVED_BASE} + N KB")
+    return mesh
 
 
 def close_mesh(mesh):

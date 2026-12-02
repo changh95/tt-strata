@@ -786,15 +786,21 @@ void kernel_main() {
         mark(l, 7);
     }
     if constexpr (kHc) {
-        // the last block's y into R (compute's final write; its token page after it: the R dump)
         take_slots(6 * layers);
-        hc_ycopy();
-        cb_wait_front(cb_hc_out, 1);
-        hc_dump_r();
-        cb_pop_front(cb_hc_out, 1);
+        if constexpr (lm_head) {
+            hc_rounds(6 * layers, false);  // (R2 D2: the final mixer's rounds; x_in into cb_h, the LM head's input; the R dump in them)
+        } else {
+            // the last block's y into R (compute's final write; its token page after it: the R dump)
+            hc_ycopy();
+            cb_wait_front(cb_hc_out, 1);
+            hc_dump_r();
+            cb_pop_front(cb_hc_out, 1);
+        }
     }
     if constexpr (lm_head) {
-        take_slots(2 * layers + kRound0);
+        if constexpr (!kHc) {
+            take_slots(2 * layers + kRound0);
+        }
         // (row groups: the records go to the hub's parity-0 slots, free once every sub-round is summed; argmax_addr is
         // then only the on / off flag)
         uint32_t rec_addr = argmax_addr;

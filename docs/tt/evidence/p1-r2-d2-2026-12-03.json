@@ -1,0 +1,220 @@
+{
+ "date": "2026-12-03",
+ "stage": "P1 R2 D2: hyper-connection final mixer + LM head (8,192-row slice) in the resident step; kernel config buffer +32 KB (worker L1 -32 KB at mesh open)",
+ "build": "RESIDENT_MODEL=flashnext RESIDENT_KCB_EXTRA_KB=32; O3 unless noted (RESIDENT_SIZE_OS=0); pinned tt-metal",
+ "kernel_text_bytes_N32": {
+  "budget": 101248,
+  "d1": {
+   "Os": 60800,
+   "O3": 73000
+  },
+  "d2": {
+   "Os": 64484,
+   "O3": 77300
+  },
+  "timing-hc-lm": {
+   "Os": 65300,
+   "O3": 77600
+  },
+  "router-hc-lm": {
+   "Os": 69888,
+   "O3": 84092
+  }
+ },
+ "d1_identity_kcb32": "rc=0, 3 steps; R vs LoFi 1.0-1.5% (stage B identity values)",
+ "d2_identity": [
+  {
+   "step": 0,
+   "logits_rel_vs_lofi": 0.011076,
+   "logits_rel_vs_exact": 0.031504,
+   "argmax_device": 4574,
+   "argmax_lofi": 4574
+  },
+  {
+   "step": 1,
+   "logits_rel_vs_lofi": 0.011014,
+   "logits_rel_vs_exact": 0.032362,
+   "argmax_device": 806,
+   "argmax_lofi": 806
+  },
+  {
+   "step": 2,
+   "logits_rel_vs_lofi": 0.015769,
+   "logits_rel_vs_exact": 0.039478,
+   "argmax_device": 3570,
+   "argmax_lofi": 3570
+  }
+ ],
+ "d2_real_16_steps": [
+  {
+   "step": 0,
+   "R_rel_vs_exact": 0.037052,
+   "R_rel_vs_lofi": 0.007425,
+   "R_rel_vs_lofi_tf32": 0.008549,
+   "logits_rel_vs_lofi": 0.011784,
+   "argmax_device": 2972,
+   "argmax_lofi": 2972,
+   "argmax_exact": 2972
+  },
+  {
+   "step": 1,
+   "R_rel_vs_exact": 0.045641,
+   "R_rel_vs_lofi": 0.015047,
+   "R_rel_vs_lofi_tf32": 0.012358,
+   "logits_rel_vs_lofi": 0.023301,
+   "argmax_device": 2255,
+   "argmax_lofi": 2255,
+   "argmax_exact": 2255
+  },
+  {
+   "step": 2,
+   "R_rel_vs_exact": 0.069839,
+   "R_rel_vs_lofi": 0.025156,
+   "R_rel_vs_lofi_tf32": 0.025494,
+   "logits_rel_vs_lofi": 0.058274,
+   "argmax_device": 1427,
+   "argmax_lofi": 1427,
+   "argmax_exact": 1427
+  },
+  {
+   "step": 3,
+   "R_rel_vs_exact": 0.050066,
+   "R_rel_vs_lofi": 0.011513,
+   "R_rel_vs_lofi_tf32": 0.010395,
+   "logits_rel_vs_lofi": 0.017246,
+   "argmax_device": 7304,
+   "argmax_lofi": 7304,
+   "argmax_exact": 7304
+  },
+  {
+   "step": 4,
+   "R_rel_vs_exact": 0.042213,
+   "R_rel_vs_lofi": 0.012234,
+   "R_rel_vs_lofi_tf32": 0.01137,
+   "logits_rel_vs_lofi": 0.012281,
+   "argmax_device": 470,
+   "argmax_lofi": 470,
+   "argmax_exact": 1260
+  },
+  {
+   "step": 5,
+   "R_rel_vs_exact": 0.1022,
+   "R_rel_vs_lofi": 0.024053,
+   "R_rel_vs_lofi_tf32": 0.033839,
+   "logits_rel_vs_lofi": 0.067011,
+   "argmax_device": 2807,
+   "argmax_lofi": 2807,
+   "argmax_exact": 2807
+  },
+  {
+   "step": 6,
+   "R_rel_vs_exact": 0.052921,
+   "R_rel_vs_lofi": 0.012446,
+   "R_rel_vs_lofi_tf32": 0.01204,
+   "logits_rel_vs_lofi": 0.014898,
+   "argmax_device": 220,
+   "argmax_lofi": 220,
+   "argmax_exact": 220
+  },
+  {
+   "step": 7,
+   "R_rel_vs_exact": 0.067034,
+   "R_rel_vs_lofi": 0.01812,
+   "R_rel_vs_lofi_tf32": 0.008865,
+   "logits_rel_vs_lofi": 0.024039,
+   "argmax_device": 237,
+   "argmax_lofi": 237,
+   "argmax_exact": 237
+  },
+  {
+   "step": 8,
+   "R_rel_vs_exact": 0.05875,
+   "R_rel_vs_lofi": 0.009082,
+   "R_rel_vs_lofi_tf32": 0.009727,
+   "logits_rel_vs_lofi": 0.018507,
+   "argmax_device": 293,
+   "argmax_lofi": 293,
+   "argmax_exact": 293
+  },
+  {
+   "step": 9,
+   "R_rel_vs_exact": 0.09461,
+   "R_rel_vs_lofi": 0.018142,
+   "R_rel_vs_lofi_tf32": 0.013823,
+   "logits_rel_vs_lofi": 0.028236,
+   "argmax_device": 3841,
+   "argmax_lofi": 3841,
+   "argmax_exact": 3841
+  },
+  {
+   "step": 10,
+   "R_rel_vs_exact": 0.047881,
+   "R_rel_vs_lofi": 0.010177,
+   "R_rel_vs_lofi_tf32": 0.009204,
+   "logits_rel_vs_lofi": 0.02727,
+   "argmax_device": 6601,
+   "argmax_lofi": 6601,
+   "argmax_exact": 6601
+  },
+  {
+   "step": 11,
+   "R_rel_vs_exact": 0.081275,
+   "R_rel_vs_lofi": 0.021026,
+   "R_rel_vs_lofi_tf32": 0.015714,
+   "logits_rel_vs_lofi": 0.020634,
+   "argmax_device": 220,
+   "argmax_lofi": 220,
+   "argmax_exact": 220
+  },
+  {
+   "step": 12,
+   "R_rel_vs_exact": 0.046815,
+   "R_rel_vs_lofi": 0.008841,
+   "R_rel_vs_lofi_tf32": 0.010966,
+   "logits_rel_vs_lofi": 0.019015,
+   "argmax_device": 490,
+   "argmax_lofi": 490,
+   "argmax_exact": 490
+  },
+  {
+   "step": 13,
+   "R_rel_vs_exact": 0.048374,
+   "R_rel_vs_lofi": 0.006863,
+   "R_rel_vs_lofi_tf32": 0.006853,
+   "logits_rel_vs_lofi": 0.02462,
+   "argmax_device": 5372,
+   "argmax_lofi": 5372,
+   "argmax_exact": 5372
+  },
+  {
+   "step": 14,
+   "R_rel_vs_exact": 0.080582,
+   "R_rel_vs_lofi": 0.016495,
+   "R_rel_vs_lofi_tf32": 0.022752,
+   "logits_rel_vs_lofi": 0.026117,
+   "argmax_device": 3220,
+   "argmax_lofi": 3220,
+   "argmax_exact": 3220
+  },
+  {
+   "step": 15,
+   "R_rel_vs_exact": 0.047787,
+   "R_rel_vs_lofi": 0.009235,
+   "R_rel_vs_lofi_tf32": 0.010203,
+   "logits_rel_vs_lofi": 0.011678,
+   "argmax_device": 3841,
+   "argmax_lofi": 3841,
+   "argmax_exact": 1557
+  }
+ ],
+ "d2_real_reading": "R vs exact 3.7-10.2% per step, bounded, no trend (CPU mirror 3.7-8.8% over 12 steps); device argmax = LoFi reference argmax 16/16, = exact argmax 14/16 (steps 4 and 15 differ at the LoFi reference too); the gate stays R5 teacher-forced agreement",
+ "timing_48_layers_traced_ms": {
+  "Os (KCB 32)": 7.544,
+  "O3 (KCB 32)": 7.199,
+  "O3 + LM head 8192": 7.221,
+  "stage B (Os, KCB 0)": 7.543
+ },
+ "timing_reading": "the 32 KB KCB costs nothing (Os 7.544 vs 7.543); O3 saves 0.345 ms per step; the final mixer + 8K head add 22 us",
+ "thermal": "every run started below 50 C; max 56.5 C; AICLK 1350 MHz under load",
+ "raw": "strata-data/probes/p1/r0/d1-kcb-identity.*, d2-identity.*, d2-real16.*, d2-timing-{o3,os,lm}.*"
+}

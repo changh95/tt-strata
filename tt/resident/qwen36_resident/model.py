@@ -42,6 +42,8 @@ from qwen36_resident.common import (
     INTER,
     INTER_REAL,
     L1_WEIGHT_BUDGET,
+    BH_L1_UNRESERVED_BASE,
+    KCB_EXTRA_KB,
     PER_BANK,
     TILE,
     TILE_BYTES,
@@ -186,7 +188,7 @@ HC_L1 = 4 * 4096 + 7 * 2048 + 7 * 64 + 2 * 4096 + 2 * 4096 + 4096 + 2 * 4096 + 2
 # HC compute functions always are): their text must fit the 70688 B kernel config buffer (tt/resident/kernel_size.py measures it).
 # RESIDENT_SIZE_OS=1 also without hc (to time the size build alone)
 SIZE_OS_KERNELS = ("streamer_reader.cpp", "streamer_writer.cpp", "streamer_compute.cpp")
-SIZE_OS_ENV = os.environ.get("RESIDENT_SIZE_OS") == "1"
+SIZE_OS_ENV = os.environ.get("RESIDENT_SIZE_OS")  # ("1": also without hc; "0": not even with hc)
 MOE_BANK_PRIORITY = os.environ.get("RESIDENT_MOE_BANK_PRIORITY", "1") == "1"
 # O-1d (RESIDENT_HUB_SLOTS 4, with HUB_BFP8 at row groups): the hub all-reduces a round's groups through four slots,
 # all sent before the first is summed (mlp_hub.cpp kSlots); bf16 slots: four do not fit L1
@@ -1046,12 +1048,14 @@ class ResidentModel:
         mlp_copies = len(w["mlp"])
         assert len(w["out"]) == mlp_copies or (moe is not None and not w["mlp"])
         self.moe = moe
-        # tt-strata P1 R2: hc = {"grs": per GR copy (GR g = 2 l + half uses copy g % len) fn_hc.gr_device's dict, "dump": bool (the
+        # tt-strata P1 R2: hc = {"grs": per GR copy (GR g = 2 l + half uses copy g % len) fn_hc.gr_device's dict, "final": the final
+        # mixer's (D2: with lm_head, its x_in is the LM head's input, no norm), "dump": bool (the
         # writer of streamer HC_DUMP_CORE dumps R after every half-layer's write: self.hc_r()), "taps": [(round, tensor)] (taps by hub
         # round instead of by layer)}
         self.hc = hc
         if hc is not None:
-            assert B == 1 and groups == 1 and not verify and fc is None and not rows and not lm_head, "R2 D1: batch-1 decode, no LM head yet"
+            assert B == 1 and groups == 1 and not verify and fc is None and not rows, "R2: batch-1 decode"
+            assert not lm_head or hc.get("final") is not None, "R2 D2: the LM head takes the final mixer's x_in: hc['final']"
             assert d.n == 4 and HIDDEN == 3072 and d.Ht == 96 and not HUB_BFP8, "R2: Flash-Next on 4 chips"
             assert share is None and n_sub == 1, "R2 D1: one model, one launch"
             assert not taps, "hc: taps by hub round, hc['taps']"
@@ -1262,6 +1266,7 @@ class ResidentModel:
         # GR copy and hidden tile j of the chip: g_b hi | lo as 8 bf16 1 x 32 tiles), the R dump
         self.hc_w, self.hc_gamma, self.hc_dump = [], None, None
         if hc is not None:
+            self.hc_grs_all = list(hc["grs"]) + ([hc["final"]] if lm_head else [])
             assert S == 32 and banks == 8
             dj_cols, up_cols = self.hc_cols = hc_core_cols(S, banks)
             assert block_geometry(HC_UP_KT, PROJ_DT) == block_geometry(HC_DJ_KT, PROJ_DT) and block_geometry(HC_DJ_KT, PROJ_DT)[0] == HC_UP_KT, \
@@ -1275,7 +1280,7 @@ class ResidentModel:
                     ttnn.ShardSpec(dram_grid, [Kt * TILE, layout.width * TILE], ttnn.ShardOrientation.ROW_MAJOR),
                 )
                 copies = []
-                for gw in hc["grs"]:
+                for gw in self.hc_grs_all:
                     t = ttnn.from_torch(torch.stack([layout(mat_of(gw, c)) for c in range(n)]).unsqueeze(1), dtype=PROJ_DT,
                                         layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=mc, mesh_mapper=per_chip)
                     copies.append(settled(t))
@@ -1284,7 +1289,7 @@ class ResidentModel:
                 assert all(((b - a) & 0xFFFFFFFF) == stride for a, b in zip(addrs, addrs[1:])), "HC copies not at a fixed stride"
                 self._keep += copies
                 self.hc_w.append((copies[0], stride, len(copies)))
-            gam = hc_gamma_rows(hc["grs"], n)
+            gam = hc_gamma_rows(self.hc_grs_all, n)
             self.hc_gamma = dram_t(gam, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
             if hc.get("dump"):
                 self.hc_dump = dram_t(torch.zeros(n * (2 * layers + 1), 4 * 1024), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
@@ -1312,6 +1317,16 @@ class ResidentModel:
                 extra += MOE_ROUTER_RING + 4096 + 3 * 4096 + 16
         if hc is not None:  # (tt-strata P1 R2: the HC CBs, whole ring units: the CB region stays at or below the no-hc build's)
             extra += -(-HC_L1 // lcm) * lcm
+        # (tt-strata P1 R2: a bigger kernel config buffer, common.py KCB_EXTRA_KB: the mesh's L1 starts N KB higher, the
+        # ring gives them up: the ring shrinks by 0 or 1 ring unit, as the rounding below leaves room or not)
+        kcb = KCB_EXTRA_KB * 1024
+        if kcb:
+            kcb_base = ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1)
+            assert kcb_base >= BH_L1_UNRESERVED_BASE + kcb, (
+                f"RESIDENT_KCB_EXTRA_KB={KCB_EXTRA_KB} but the mesh's L1 base is {kcb_base} (< {BH_L1_UNRESERVED_BASE} + {kcb}): "
+                "open the mesh with e0_bringup.open_mesh (worker_l1_size) under the same variable"
+            )
+            extra += kcb
         ring_bytes = ((L1_WEIGHT_BUDGET - act_bytes(B, groups) + act_bytes(1) - extra) // lcm) * lcm
         # (row groups: the one-group ring, the most the L1 measurement below may grow the ring to)
         ring_one = ((L1_WEIGHT_BUDGET - act_bytes(B) + act_bytes(1) - extra) // lcm) * lcm
@@ -1610,7 +1625,7 @@ class ResidentModel:
         self.ts_t = ts_buf(grid, S, layers * 32) if timeline else None
         ts_addr = self.ts_t.buffer_address() if timeline else 0
         # the hub's: per round (per sub-round with row groups) 8 words (mlp_hub.cpp kHubTs)
-        hub_rounds = 6 * layers if hc is not None else 2 * layers + int(self.fc)
+        hub_rounds = 6 * layers + (2 if lm_head else 0) if hc is not None else 2 * layers + int(self.fc)
         self.hub_ts_t = ts_buf(hub_grid, 1, hub_rounds * self.groups * 8) if timeline else None
         self.l1_addrs += [ts_addr, self.hub_ts_t.buffer_address()] if timeline else []
         # (debug: the attention leader's timeline per (layer, user) iteration, row groups)
@@ -2193,7 +2208,7 @@ class ResidentModel:
                 # streamer core's kernels sit at the kernel config buffer's limit)
                 defines = list(defines) + ([("RESIDENT_DM_OS", "1")] if self.vrows and src in DM_OS_KERNELS else [])
                 # (tt-strata P1 R2: with hc the streamer kernels built for size, SIZE_OS_KERNELS)
-                size_os = (self.hc is not None or SIZE_OS_ENV) and src in SIZE_OS_KERNELS
+                size_os = (SIZE_OS_ENV == "1" or (self.hc is not None and SIZE_OS_ENV != "0")) and src in SIZE_OS_KERNELS
                 defines = list(defines) + ([("RESIDENT_SIZE_OS", "1")] if size_os else [])
                 return ttnn.KernelDescriptor(
                     kernel_source=KDIR + src,
@@ -2384,6 +2399,7 @@ class ResidentModel:
                         # (the up entry's 4 one-block columns read as 2 columns of the DJ entry's 2 blocks: streamer_reader.cpp hc_stream)
                         hc_rr += [len(self.hc_cols[1][bank][j]) // 2, upt.buffer_address(), ups, upc]
                         hc_rr += [self.hc_gamma.buffer_address(), up_j]
+                        hc_rr += [len(self.hc["grs"]), len(self.hc["grs"]) if lm_head else 0]  # (layer copies, the final mixer's copy)
                     ent = []
                     for cnt, (t, stride, copies) in zip(counts, self.w_entries):
                         ent += [cnt if t is not None else 0, t.buffer_address() if t is not None else 0, stride, copies]
@@ -2429,7 +2445,7 @@ class ResidentModel:
                 ] + rect_cover(mesh, cores)
                 # (R2, hc: 6 rounds a layer: DJ, gather, y of the mixer, then of the MLP; the last y goes to the streamers for the final
                 # write)
-                rounds = 6 * layers if self.hc is not None else 2 * layers + int(self.fc)
+                rounds = 6 * layers + (2 if lm_head else 0) if self.hc is not None else 2 * layers + int(self.fc)
                 hub_ct = [n, chip, HIDDEN * 2 * B, packet_bytes, rounds, S, SEM_GATHER, SEM_SLOTS]
                 hub_ct += [SEM_FLAG, int(lm_head or self.hc is not None), 1, 1, SEM_ADDR]
                 hub_ct += [int(self.feed), sts[0].max_pos, self.tok_words * 4, self.rope_off, 3 * 2048]

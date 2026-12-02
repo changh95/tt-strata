@@ -14,14 +14,16 @@ Use: with fake_ttnn() as mesh: ResidentModel(mesh, ...). CPU only; import with T
 from __future__ import annotations
 
 import contextlib
+import os
 
 import torch
 
 L1_TOP = 1536 * 1024
 ALIGN = 64
-# the L1 allocator's base (an estimate: dev_mem_map.h MEM_MAP_END = 41888 B on Blackhole, computed from the header, + a 69 KB kernel
-# config buffer); only differences between configs are meaningful
-L1_BASE = 41888 + 69 * 1024
+# the L1 allocator's base (Blackhole: dev_mem_map.h MEM_MAP_END = 41888 B, computed from the header, + a 69 KB kernel config buffer,
+# 64 B aligned: bh_hal_tensix.cpp:44,71; common.py BH_L1_UNRESERVED_BASE), N KB higher with RESIDENT_KCB_EXTRA_KB = N (the mesh
+# opened with N KB less worker L1, e0_bringup.open_mesh); only differences between configs are meaningful
+L1_BASE = 112576 + int(os.environ.get("RESIDENT_KCB_EXTRA_KB", "0")) * 1024
 
 _BYTES = None
 

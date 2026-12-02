@@ -354,11 +354,12 @@ void kernel_main() {
     // streamer's hidden tile (0xFFFFFFFF: none)
     const uint32_t hc_args =
         35 + (kMoe ? 5 + 2 * moe_copies + (kMoeShared ? 1 : 0) + (kMoeRouter ? 8 : 0) : 0);
-    uint32_t hc_gamma = 0, hc_up_j = 0xFFFFFFFF, hc_gr_copies = 1;
+    uint32_t hc_gamma = 0, hc_up_j = 0xFFFFFFFF, hc_layer_copies = 1, hc_final_copy = 0;
     if constexpr (kHc) {
         hc_gamma = get_arg_val<uint32_t>(hc_args + 8);
         hc_up_j = get_arg_val<uint32_t>(hc_args + 9);
-        hc_gr_copies = get_arg_val<uint32_t>(hc_args + 7);
+        hc_layer_copies = get_arg_val<uint32_t>(hc_args + 10);  // (the layers' GR copies; GR g uses g % them)
+        hc_final_copy = get_arg_val<uint32_t>(hc_args + 11);    // (R2 D2: the final mixer's copy, after them)
         // the views' zero tails (tiles 20..31 of every branch view, fp32 and bf16, and of the y view; the y view's tail is also the
         // gather round's zero source), E0 (ones in column 0), the ones row (tiny tile 0 of page 6), the post-op's Ea, Eb (fp32 32 x 32:
         // ones at (t, t) and (t, 16 + t), t <= 10)
@@ -397,16 +398,16 @@ void kernel_main() {
         cb_push_back(cb_hc_r16, 7);
         cb_push_back(cb_hc_m, 2);
     }
-    // one GR's weights in consumption order: its DJ units (copy gr % copies), then an up streamer's 4 up columns and its gamma tiles
-    auto hc_stream = [&](uint32_t gr) {
-        stream_entry<kHcDJ>(bank_id, vc, slot, slots, gr, hc_args);
+    // one GR's weights (its copy) in consumption order: its DJ units, then an up streamer's 4 up columns and its gamma tiles
+    auto hc_stream = [&](uint32_t copy) {
+        stream_entry<kHcDJ>(bank_id, vc, slot, slots, copy, hc_args);
         if (hc_up_j != 0xFFFFFFFF) {
             // (the up entry's 4 one-block columns (K = sb tiles) in the DJ entry's geometry: as 2 columns of nkb = 2 blocks, the same
             // block slots j, j + 4, j + 8, j + 12 of its bank; one stream_entry instance for both)
-            stream_entry<kHcDJ>(bank_id, vc, slot, slots, gr, hc_args + 4);
+            stream_entry<kHcDJ>(bank_id, vc, slot, slots, copy, hc_args + 4);
             const InterleavedAddrGen<true> gamma{.bank_base_address = hc_gamma, .page_size = 4 * 64};
             cb_reserve_back(cb_hc_g, 4);
-            noc_async_read(gamma.get_noc_addr((gr % hc_gr_copies) * kHcSlice + hc_up_j), get_write_ptr(cb_hc_g), 4 * 64);
+            noc_async_read(gamma.get_noc_addr(copy * kHcSlice + hc_up_j), get_write_ptr(cb_hc_g), 4 * 64);
             noc_async_read_barrier();
             cb_push_back(cb_hc_g, 4);
         }
@@ -433,7 +434,7 @@ void kernel_main() {
     for (uint32_t l = 0; l < layers; l++) {
         prio_layer = l;
         if constexpr (kHc) {
-            hc_stream(2 * l);  // (the mixer's GR)
+            hc_stream((2 * l) % hc_layer_copies);  // (the mixer's GR)
         }
         if (is_attn(l)) {
             stream_entry<kQkvg>(bank_id, vc, slot, slots, a++);
@@ -497,7 +498,7 @@ void kernel_main() {
         }
         stream_entry<kOut>(bank_id, vc, slot, slots, l);
         if constexpr (kHc) {
-            hc_stream(2 * l + 1);  // (the MLP's GR)
+            hc_stream((2 * l + 1) % hc_layer_copies);  // (the MLP's GR)
         }
         mark(l, 1);
         if constexpr (kMoeRouter) {
@@ -574,6 +575,9 @@ void kernel_main() {
         }
     }
     if constexpr (lm_head) {
+        if constexpr (kHc) {
+            hc_stream(hc_final_copy);  // (R2 D2: the final mixer)
+        }
         stream_entry<kHead>(bank_id, vc, slot, slots, 0);
     }
 }

@@ -165,7 +165,9 @@ def chip_sum(f) -> torch.Tensor:
 #     value per chip and branch in the slot's tile SS0 + b, the hub's pair sums in fp32, bf16 out
 # x_in = bf16(((v_0 + v_1) + v_2) + v_3), v_b = (G_b g_b,j) (bf16(R_b,j) r_b) (g bf16 as the demo's norm weights), fp32 on the SFPU.
 # The weight products (DJ, G) at HiFi2 (the activation at 7 bits: act7), the post-op's (S . T, ss) at HiFi4.
-# Not mirrored (each < 2^-10 relative): fp32 operands of the HiFi4 matmuls (the squares, S0 / S1) enter SrcA / SrcB as tf32.
+# Optional (tf32=, off by default): fp32 operands of the HiFi4 matmuls (the ss squares, the post-op's S0 / S1 = diag(r)) enter SrcA /
+# SrcB as tf32 (11 significand bits; emulated as truncation): < 2^-10 relative each, but the post-op's r scales D and J.
+TF32 = 11
 TILES = 96                                       # the hub vector's 1 x 32 tiles
 
 
@@ -240,9 +242,9 @@ def _ss_columns() -> torch.Tensor:
 _SS_COL = _ss_columns()
 
 
-def ss_device(R16: torch.Tensor) -> torch.Tensor:
+def ss_device(R16: torch.Tensor, tf32: bool = False) -> torch.Tensor:
     """One chip's ss_b as its ss streamer computes it (hc_ss) from its bf16 R slice [4, 640]: bf16 [4]."""
-    sq = R16.double().pow(2)
+    sq = fn_moe.keep_bits(R16.float().pow(2), TF32).double() if tf32 else R16.double().pow(2)
     cs = torch.zeros(B, 32, dtype=torch.float64).index_add_(1, _SS_COL, sq)
     return bf16(bf16(cs.float()).double().sum(-1).float())
 
@@ -257,7 +259,7 @@ def gamma_device(g: torch.Tensor) -> torch.Tensor:
     return bf16(g)
 
 
-def dj_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
+def dj_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False, tf32: bool = False) -> tuple:
     """The DJ round from R [4, 2560] fp32: (P [4, 352], ss [4]) as the hub publishes them. fp32_slots: the unrounded fallback (P's
     partials fp32, ss exact through hi / lo)."""
     in0 = act7(R)
@@ -268,15 +270,17 @@ def dj_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
         parts.append(Pc if fp32_slots else bf16(Pc))
     if fp32_slots:
         return sum(parts), chip_sum(lambda S: R[:, S].double().pow(2).sum(-1).float())
-    ss = hub_sum([ss_device(bf16(R[:, c * SLICE:(c + 1) * SLICE])) for c in range(CHIPS)])
+    ss = hub_sum([ss_device(bf16(R[:, c * SLICE:(c + 1) * SLICE]), tf32) for c in range(CHIPS)])
     return hub_sum(parts), ss
 
 
-def post_device(R: torch.Tensor, P: torch.Tensor, ss: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
-    """The post-op on the DJ round's sums (hc_post): (x_in [2560] bf16, a [4] or None, L [320] bf16, r [4])."""
+def post_device(R: torch.Tensor, P: torch.Tensor, ss: torch.Tensor, gw: dict, fp32_slots: bool = False, tf32: bool = False) -> tuple:
+    """The post-op on the DJ round's sums (hc_post): (x_in [2560] bf16, a [4] or None, L [320] bf16, r [4]). tf32: S0 / S1's r as the
+    matmul takes them (x_in's r stays the SFPU's fp32 scalar)."""
     r = torch.rsqrt(ss.float() / H + EPS)
+    rs = fn_moe.keep_bits(r, TF32) if tf32 else r
     Pf = P.float()
-    DJ = (r[0] * Pf[0] + r[1] * Pf[1]) + (r[2] * Pf[2] + r[3] * Pf[3])     # (O = S0 . T0 + S1 . T1)
+    DJ = (rs[0] * Pf[0] + rs[1] * Pf[1]) + (rs[2] * Pf[2] + rs[3] * Pf[3])  # (O = S0 . T0 + S1 . T1)
     sg = torch.sigmoid(DJ)
     L = bf16(DJ[:RANK] * sg[:RANK])                                         # (silu = x sigmoid(x), one sigmoid pass)
     a = 2 * sg[RANK:RANK + B] if gw["inject"] else None
@@ -287,10 +291,10 @@ def post_device(R: torch.Tensor, P: torch.Tensor, ss: torch.Tensor, gw: dict, fp
     return bf16(((Gu[0] + Gu[1]) + Gu[2]) + Gu[3]), a, L, r
 
 
-def hc_read_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
+def hc_read_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False, tf32: bool = False) -> tuple:
     """The read of one GR from R [4, 2560] fp32 as layout A computes it: (x_in [2560] bf16, a [4] or None, P [4, 352])."""
-    P, ss = dj_device(R, gw, fp32_slots)
-    x, a, _, _ = post_device(R, P, ss, gw, fp32_slots)
+    P, ss = dj_device(R, gw, fp32_slots, tf32)
+    x, a, _, _ = post_device(R, P, ss, gw, fp32_slots, tf32)
     return x, a, P
 
 
@@ -338,8 +342,8 @@ class HcRef:
     "mlp"; a layer's copy by the caller) at the device's rounding points; the PLE before layer 1's attention read (ple= its device
     weights; e: the step's looked-up row, set by the caller); the final mixer (final=). The PLE conv rows persist across steps."""
 
-    def __init__(self, grs: dict, final: dict | None = None, ple: dict | None = None, fp32_slots: bool = False):
-        self.grs, self.final_w, self.ple_w, self.fp32_slots = grs, final, ple, fp32_slots
+    def __init__(self, grs: dict, final: dict | None = None, ple: dict | None = None, fp32_slots: bool = False, tf32: bool = False):
+        self.grs, self.final_w, self.ple_w, self.fp32_slots, self.tf32 = grs, final, ple, fp32_slots, tf32
         self.R, self.e = None, None
         self.hist = [torch.zeros(B, H) for _ in range((PLE_TAPS - 1) * PLE_DIL)]
         self.trace = []                                   # (layer, block, x_in, a) of the last step
@@ -355,8 +359,8 @@ class HcRef:
             self.R, nc = ple_device_step(self.R, self.e, self.ple_w, self.hist)
             self.hist = self.hist[1:] + [nc]
         gw = self.grs[(l, block)]
-        P, ss = dj_device(self.R, gw, self.fp32_slots)
-        x, a, _, r = post_device(self.R, P, ss, gw, self.fp32_slots)
+        P, ss = dj_device(self.R, gw, self.fp32_slots, self.tf32)
+        x, a, _, r = post_device(self.R, P, ss, gw, self.fp32_slots, self.tf32)
         self.trace.append((l, block, x, a))
         self.log.append(dict(kind="read", l=l, block=block, R=self.R.clone(), P=P, ss=ss, x=x, a=a, r=r))
         h = torch.zeros(width)
@@ -372,7 +376,7 @@ class HcRef:
         return [e["R"] for e in self.log if e["kind"] in ("start", "write")]
 
     def final(self, width: int) -> torch.Tensor:
-        x, _, _ = hc_read_device(self.R, self.final_w, self.fp32_slots)
+        x, _, _ = hc_read_device(self.R, self.final_w, self.fp32_slots, self.tf32)
         h = torch.zeros(width)
         h[:H] = x
         return h

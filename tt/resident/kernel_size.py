@@ -33,6 +33,7 @@ JIT = Path(os.environ.get("STRATA_DATA") or HERE.parents[2] / "strata-data") / "
 GPP = TM / "runtime/sfpi/compiler/bin/riscv-tt-elf-g++"
 SIZE = TM / "runtime/sfpi/compiler/bin/riscv-tt-elf-size"
 CONFIG_BUFFER = 70688                       # Blackhole: MEM_MAP_END 41888 (dev_mem_map.h) .. + 69 KB aligned (bh_hal_tensix.cpp:44,71)
+CONFIG_BUFFER += int(os.environ.get("RESIDENT_KCB_EXTRA_KB", "0")) * 1024  # (the mesh opened with N KB less worker L1: common.py)
 NON_TEXT = 928 + 256 + 1024                 # the D1 TT_FATAL's runtime args, semaphores, CB configs (the streamer cores, 2026-12-02)
 
 COMMON = ("-std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math "
@@ -181,14 +182,15 @@ def main(argv=None) -> int:
             try:
                 with fake_mesh.fake_ttnn(ns.grid_x) as mesh:
                     sub = copy.copy(base)
-                    if name.startswith("d1"):
-                        sub.preset = "identity" if name == "d1-identity" else "real"
+                    if name.startswith("d1") or name.startswith("d2"):
+                        sub.preset = "identity" if name.endswith("identity") else "real"
+                        sub.lm_head = 8192 if name.startswith("d2") else 0
                         model = r2_check.d1_model(mesh, sub, r2_check.d1_inputs(sub))[0]
                     else:
                         parts = name.split("-")
                         sub.n_layers = int(parts[-1]) if parts[-1].isdigit() else 48
                         kind = {"timing": "shared", "router": "router", "r1": "r1"}[parts[0]]
-                        model = r2_check.timing_model(mesh, sub, parts[1] == "hc", kind)[0]
+                        model = r2_check.timing_model(mesh, sub, parts[1] == "hc", kind, lm=8192 if "lm" in parts else 0)[0]
                     kernels = streamer_kernels(model)
                     del model
                 sizes = {}

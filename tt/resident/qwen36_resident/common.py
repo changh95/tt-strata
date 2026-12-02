@@ -79,6 +79,15 @@ else:
 EPS = 1e-6
 PER_BANK = int(os.environ.get("RESIDENT_PER_BANK", "4"))  # streamer cores per DRAM bank
 L1_WEIGHT_BUDGET = int(os.environ.get("RESIDENT_RING_BYTES", "1000000"))  # weight ring bytes per streamer
+# (tt-strata P1 R2) a bigger kernel config buffer: N KB less worker L1 at the mesh open (e0_bringup.open_mesh,
+# worker_l1_size; device.cpp:529-549) moves the L1 allocator base up by N KB, and the kernel config buffer (the L1
+# from KERNEL_CONFIG to that base: program.cpp:117-124, dispatch.cpp:2626-2640) grows by N KB; the weight ring gives
+# the N KB up (model.py). The mesh opener and the model read the same variable. 0: the default (Blackhole: 70,688 B)
+KCB_EXTRA_KB = int(os.environ.get("RESIDENT_KCB_EXTRA_KB", "0"))
+# Blackhole's default L1 allocator base (DEFAULT_UNRESERVED: MEM_MAP_END 41,888 + 69 KB, 64 B aligned;
+# bh_hal_tensix.cpp:44,71, dev_mem_map.h:187) and worker L1 size (MEM_L1_SIZE 1,536 KB, dev_mem_map.h:33, less that base)
+BH_L1_UNRESERVED_BASE = 112576
+BH_WORKER_L1 = 1536 * 1024 - BH_L1_UNRESERVED_BASE
 
 
 def f32_bits(v):
