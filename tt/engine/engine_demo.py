@@ -40,6 +40,22 @@ def bf4_root(cache_root: Path, quant_store) -> Path:
     return Path(cache_root) / "caches" / ("bf4-experts" if not quant_store else f"bf4-experts-{Path(quant_store).name}")
 
 
+def weights_source(ns, pack_identity: Callable[[], str] | None = None) -> str | None:
+    """The id of the weights when they are not the checkpoint's own: a quantized store's directory name (ADR-016) or `pack-<tier>-<id>` for a
+    Strata pack (tt/quant/pack_source.py, P1 stage 2). It names the BF4 cache root and is appended to the component and model-I/O cache label,
+    because the demo's cache keys do not contain the weights (`bf4.py:615-632`, `builder.py:825`)."""
+    store, pack = getattr(ns, "quant_store", None), getattr(ns, "pack", None)
+    if store and pack:
+        raise DemoStartupError("--quant-store and --pack are two weight sources; give one")
+    if pack:
+        return f"pack-{getattr(ns, 'pack_tier', None) or 'Q2_0'}-{pack_identity() if pack_identity else 'unknown'}"
+    return Path(store).name if store else None
+
+
+def cache_label(ns, source: str | None) -> str:
+    return f"c{ns.allocated_context}-{ns.hardware_profile}" + (f"-{source}" if source else "")
+
+
 def chain_options(ns) -> dict:
     """`construct_chain` keyword arguments and the mesh's command queues, as the demo server derives them from `--mtp`, `--prefill-slab` and
     `--sampling` (`tools/qwen38_chat_server.py:172-186, 2345, 2373, 2541, 2639-2654`): the engine always samples (`sampling=True`); an MTP chain
@@ -161,7 +177,8 @@ class DeviceRuntime:
     def _check_env(self):
         if os.environ.get("TT_METAL_TRACE_ALLOC_TRACKING") != "1":
             raise DemoStartupError("TT_METAL_TRACE_ALLOC_TRACKING=1 must be set before ttnn is imported (the demo refuses to start without it)")
-        bad = [k for k in GUARDED_ENV + MTP_ENV if os.environ.get(k)]
+        guarded = MTP_ENV if os.environ.get("STRATA_ENGINE_PROFILE") == "1" else GUARDED_ENV + MTP_ENV     # tt/tools/decode_profile.py only: never set by a run-config
+        bad = [k for k in guarded if os.environ.get(k)]
         if bad or os.environ.get("QWEN38_MTP_DEVICE_ACCEPT", "0") not in ("", "0"):
             raise DemoStartupError(f"the demo refuses these variables: {bad}")
         if not os.environ.get("TT_VISIBLE_DEVICES") or not os.environ.get("TT_MESH_GRAPH_DESC_PATH"):
@@ -179,12 +196,20 @@ class DeviceRuntime:
         if getattr(ns, "quant_store", None):                                          # ADR-016: the routed experts come from the quantized store (strict: every backbone layer), before any expert is read
             import engine_quant_server
             engine_quant_server.install_store(ns.quant_store)
+        pack = None
+        if getattr(ns, "pack", None):                                                 # P1 stage 2: every backbone weight and the n-gram rows come from Strata's pack
+            sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "quant"))
+            import pack_source
+            pack = pack_source.Pack.from_dir(ns.pack, getattr(ns, "pack_tier", None) or "Q2_0")
+            pack_source.install(m("checkpoint").Qwen38Checkpoint, m("ttnn.ple"), pack)
+            pack_source.prewarm(pack, log)
+        source = weights_source(ns, pack.identity if pack is not None else None)
         hwp, adm, sess_mod, ev = m("tools.hardware_profiles"), m("tools.runtime_admission"), m("tools.qwen38_chat_session"), m("tools.evidence_records")
         server_mod, chat = m("tools.qwen38_chat_server"), m("chat")
         cache_root = Path(ns.cache_root)
-        label = f"c{ns.allocated_context}-{ns.hardware_profile}"
+        label = cache_label(ns, source)
         args = SimpleNamespace(checkpoint=Path(ns.checkpoint), component_cache_root=cache_root / "caches" / label / "components",
-                               routed_bf4_scratch_root=bf4_root(cache_root, getattr(ns, "quant_store", None)), model_io_cache_root=cache_root / "caches" / label / "model-io",
+                               routed_bf4_scratch_root=bf4_root(cache_root, source), model_io_cache_root=cache_root / "caches" / label / "model-io",
                                allocated_context=ns.allocated_context)
         run_dir = Path(os.environ.get("STRATA_ENGINE_RUN_DIR") or cache_root / "runs" / f"engine-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}")
         (run_dir / "tmp").mkdir(parents=True, exist_ok=True)
@@ -235,7 +260,8 @@ class DeviceRuntime:
 
         summary = f"{sum(1 for p in replay['prompts'] if p.get('divergence_index') is None)}/{len(replay['prompts'])} records identical"
         replay = dict(replay, summary=summary)
-        return _Opened(session, close, {"profile": ns.hardware_profile, "replay": "pass" if replay["gate_pass"] else "FAIL", "replay_records": summary}, replay)
+        return _Opened(session, close, {"profile": ns.hardware_profile, "weights": source or "checkpoint", "replay": "pass" if replay["gate_pass"] else "FAIL",
+                                        "replay_records": summary}, replay)
 
     @staticmethod
     def _close(ttnn, mesh, chain, fabric_enabled, *, uncertain, log):

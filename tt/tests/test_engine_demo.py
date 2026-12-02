@@ -441,3 +441,19 @@ def test_engine_main_has_the_p1_options():
     assert ns.mtp == 4 and ns.prefill_slab == 2048 and ns.prefill_event_rows == 0
     with pytest.raises(SystemExit):
         M.build_parser().parse_args(["--serve", "--prefill-slab", "1000"])            # a multiple of 512 up to 2048 (docs/PREFILL.md)
+
+
+def test_the_weights_source_names_the_caches_and_two_sources_are_refused():
+    from pathlib import Path
+    ns = SimpleNamespace(allocated_context=32768, hardware_profile="tt-quietbox-2")
+    assert D.weights_source(ns) is None and D.cache_label(ns, None) == "c32768-tt-quietbox-2"
+    ns.pack, ns.pack_tier = "/packs/x", "Q2_0"
+    src = D.weights_source(ns, lambda: "abc123")
+    assert src == "pack-Q2_0-abc123" and D.cache_label(ns, src) == "c32768-tt-quietbox-2-pack-Q2_0-abc123"
+    assert D.bf4_root(Path("/cr"), src) == Path("/cr/caches/bf4-experts-pack-Q2_0-abc123")
+    ns.quant_store = "/q/s"
+    with pytest.raises(D.DemoStartupError, match="two weight sources"):
+        D.weights_source(ns)
+    import engine_main as M
+    a = M.build_parser().parse_args(["--serve", "--pack", "/p", "--pack-tier", "IQ3_S"])
+    assert a.pack == "/p" and a.pack_tier == "IQ3_S" and M.build_parser().parse_args(["--serve"]).pack is None

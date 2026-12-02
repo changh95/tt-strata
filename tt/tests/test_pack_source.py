@@ -1,0 +1,137 @@
+"""tt/quant/pack_source.py with a fake pack (numpy arrays in GGUF shape) and a fake checkpoint class: the map's coverage of the real pack header,
+orientation, the gate/up order, transforms, expert slices, the checkpoint hooks and the n-gram row reader. Device-free; torch tests need the demo's
+python."""
+import json
+import os
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tt" / "quant"))
+sys.path.insert(0, str(ROOT / "tt" / "tools"))
+import pack_source as P  # noqa: E402
+import paths  # noqa: E402
+
+HEADER = paths.DATA / "packs" / "header-only" / "Q2_0-00001.header.gguf"
+INDEX = paths.CHECKPOINT / "model.safetensors.index.json"
+
+
+class FakePack:
+    """`Pack`'s read interface over numpy arrays held in the GGUF numpy shape (reversed `ne`)."""
+
+    def __init__(self, arrays):
+        self.arrays = arrays
+        self.entries = {k: None for k in arrays}
+        self.files = ()
+
+    def full(self, name):
+        return self.arrays[name].astype(np.float32)
+
+    def leading_slice(self, name, a, b):
+        return self.arrays[name][a:b].astype(np.float32)
+
+    def array(self, name, start=0, count=None):
+        if name in self.arrays:
+            flat = self.arrays[name].astype(np.float32).ravel()
+            return flat[start:None if count is None else start + count]
+        return P.Pack.array(self, name, start, count)                     # a real file entry (the n-gram table below)
+
+
+@pytest.mark.skipif(not HEADER.exists() or not INDEX.exists(), reason="needs the Q2_0 header file and the checkpoint index")
+def test_the_map_uses_every_pack_tensor_and_covers_every_backbone_tensor():
+    pk = P.Pack.open([HEADER])
+    used = {p for s in P.MAP.values() for p in s.parts}
+    assert used == set(pk.entries)                                          # 1,223 tensors, none left over, none missing
+    wmap = json.loads(INDEX.read_text())["weight_map"]
+    backbone = [n for n in wmap if n.startswith(P.LM) and "visual" not in n]
+    unmapped = sorted(n for n in backbone if n not in P.MAP and not P.PLE_PART.match(n))
+    assert unmapped == [f"{P.LM}layers.1.ple.ple_embedding.{k}" for k in ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes")]
+    assert all(n in wmap for n in P.MAP)
+    for name, spec in P.MAP.items():                                        # shapes: the pack's parts give the checkpoint's shape
+        shape = [pk.entries[p].shape for p in spec.parts]
+        if spec.axis is not None:
+            joined = list(shape[0])
+            joined[spec.axis] = sum(s[spec.axis] for s in shape)
+            shape = [tuple(joined)]
+        got = spec.shape or shape[0]
+        assert int(np.prod(got)) == int(np.prod(shape[0])), name
+
+
+def test_gate_and_up_are_joined_gate_first_and_experts_are_sliced_without_the_rest():
+    gate = np.arange(4 * 3 * 2, dtype=np.float32).reshape(4, 3, 2)          # 4 experts, 3 outputs, 2 inputs
+    up = -gate - 1
+    down = np.arange(4 * 2 * 3, dtype=np.float32).reshape(4, 2, 3)
+    pk = FakePack({"blk.0.ffn_gate_exps.weight": gate, "blk.0.ffn_up_exps.weight": up, "blk.0.ffn_down_exps.weight": down})
+    gu = P.build(pk, f"{P.LM}layers.0.mlp.experts.gate_up_proj", (1, 3))
+    assert gu.shape == (2, 6, 2) and (gu[:, :3] == gate[1:3]).all() and (gu[:, 3:] == up[1:3]).all()
+    assert (P.build(pk, f"{P.LM}layers.0.mlp.experts.down_proj") == down).all()
+
+
+def test_transforms_alog_reshapes_and_split_indexer():
+    a_log = np.array([-1.0, 0.5, 2.0])
+    pk = FakePack({"blk.0.ssm_a": -np.exp(a_log), "blk.0.ssm_conv1d.weight": np.arange(4 * 10240, dtype=np.float32).reshape(4, 10240).T.copy(),
+                   "blk.3.indexer.q_proj.weight": np.ones((512, 2560), np.float32), "blk.3.indexer.k_proj.weight": np.zeros((128, 2560), np.float32),
+                   "blk.0.ffn_gate_inp_shexp.weight": np.arange(2560, dtype=np.float32)})
+    assert np.allclose(P.build(pk, f"{P.LM}layers.0.linear_attn.A_log"), a_log)
+    assert P.build(pk, f"{P.LM}layers.0.linear_attn.conv1d.weight").shape == (10240, 1, 4)
+    qk = P.build(pk, f"{P.LM}layers.3.self_attn.indexer.index_qk_proj.weight")
+    assert qk.shape == (640, 2560) and qk[:512].all() and not qk[512:].any()
+    assert P.build(pk, f"{P.LM}layers.0.mlp.shared_expert_gate.weight").shape == (1, 2560)
+
+
+def test_install_serves_pack_tensors_and_leaves_the_rest_to_the_checkpoint(tmp_path):
+    torch = pytest.importorskip("torch")
+    import types
+    mod = types.ModuleType("fake_ckpt_mod")
+    sys.modules["fake_ckpt_mod"] = mod
+
+    class Ckpt:
+        def tensor(self, name):
+            return torch.full((2,), 7.0, dtype=torch.bfloat16)
+
+        def tensor_slice(self, name, selection):
+            return torch.zeros(1)
+
+        def tensor_rows(self, name, indices):
+            return torch.zeros(1)
+    Ckpt.__module__ = "fake_ckpt_mod"
+    mod.Qwen38CheckpointRowReader = lambda checkpoint, name: ("checkpoint reader", name)
+    ple = types.ModuleType("fake_ple")
+    ple.Qwen38CheckpointRowReader = mod.Qwen38CheckpointRowReader
+
+    # an n-gram table of F32 rows in a real file (the reader preads it), plus two small tensors
+    table = (np.arange(3 * P.PLE_DIM, dtype=np.float32) / 7).reshape(3, P.PLE_DIM)
+    f = tmp_path / "t.bin"
+    f.write_bytes(b"\0" * 32 + table.tobytes())
+    gate = np.arange(4 * 3 * 2, dtype=np.float32).reshape(4, 3, 2)
+    pk = FakePack({"blk.0.ffn_gate_exps.weight": gate, "blk.0.ffn_up_exps.weight": gate + 100, "output.weight": np.eye(2, dtype=np.float32)})
+    pk.entries[P.PLE_TABLE] = P._Entry(str(f), {"data_offset": 32}, {"ne": [P.PLE_DIM, 3], "type": 0, "type_name": "F32", "offset": 0})
+    old_rows = P.PLE_PART_ROWS
+    P.PLE_PART_ROWS = 1                                                     # 3 parts of one row each
+    try:
+        undo = P.install(Ckpt, ple, pk)
+        c = Ckpt()
+        t = c.tensor("lm_head.weight")
+        assert t.dtype == torch.bfloat16 and t.tolist() == [[1.0, 0.0], [0.0, 1.0]]
+        assert c.tensor("mtp.fc_hidden.weight").tolist() == [7.0, 7.0]                       # not in the pack: the checkpoint's
+        gu = c.tensor_slice(f"{P.LM}layers.0.mlp.experts.gate_up_proj", (slice(1, 2), slice(None), slice(None)))
+        assert gu.shape == (1, 6, 2) and gu[0, 3, 0].item() == 106.0
+        part2 = f"{P.LM}layers.1.ple.ple_embedding.ngram_embedding.shard_2.weight"
+        rows = c.tensor_rows(part2, torch.tensor([0, 0], dtype=torch.long))
+        assert rows.shape == (2, P.PLE_DIM) and torch.equal(rows[0], torch.from_numpy(table[2]).to(torch.bfloat16))
+        r = ple.Qwen38CheckpointRowReader(c, part2)
+        assert r.rows == 1 and r.row_shape == (P.PLE_DIM,) and r.shard == "t.bin"
+        r.prove_identity("test")
+        got = torch.frombuffer(bytearray(b"".join(r.read_rows([0]))), dtype=torch.bfloat16)
+        assert torch.equal(got, rows[0])                                    # the reader's own bf16 rounding equals torch's
+        assert torch.equal(r.read(torch.tensor([[0]], dtype=torch.long))[0, 0], rows[0])
+        r.close()
+        assert ple.Qwen38CheckpointRowReader(c, "other")[0] == "checkpoint reader"
+        undo()
+        assert c.tensor("lm_head.weight").tolist() == [7.0, 7.0] and ple.Qwen38CheckpointRowReader(c, part2)[0] == "checkpoint reader"
+    finally:
+        P.PLE_PART_ROWS = old_rows
+        sys.modules.pop("fake_ckpt_mod", None)

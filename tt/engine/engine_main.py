@@ -33,6 +33,8 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--checkpoint", help="directory of the 131 shards at the demo's pinned revision")
     d.add_argument("--cache-root", help="the demo's cache root (BF4 expert cache, component caches, JIT cache)")
     d.add_argument("--quant-store", help="the quantized routed-expert store (ADR-016, tt/quant/): the experts come from it and the BF4 cache root is bf4-experts-<its directory name>")
+    d.add_argument("--pack", help="directory of a Strata pack's GGUF shards (P1, tt/quant/pack_source.py): every backbone weight and the n-gram rows come from it; MTP stays the checkpoint's")
+    d.add_argument("--pack-tier", default="Q2_0", choices=("Q2_0", "IQ2_XS", "IQ3_XXS", "IQ3_S"), help="which pack of the directory")
     d.add_argument("--replay-gate", choices=("require", "report"), default="require",
                    help="require: the start-up replay (the demo's greedy records) must reproduce the json record 96/96 or the engine does not start; report: log the result and serve anyway (diagnosis)")
     d.add_argument("--allocated-context", type=int, default=32768, help="tokens of KV the chain allocates (usable: this minus 64)")
