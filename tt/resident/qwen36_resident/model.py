@@ -236,6 +236,11 @@ ROUTER_FIDELITY = os.environ.get("RESIDENT_ROUTER_FIDELITY", "HiFi2")
 # regular matmul at this fidelity instead of custom_mm's LoFi (streamer_common.hpp kProjHiFi; batch 1, one row group). "" = off.
 # r3_probe2: bf8 rel vs exact 1.34% (custom_mm) -> 0.28% (HiFi2), ~23-29 ticks per tile against custom_mm's 12-14
 PROJ_FIDELITY = os.environ.get("RESIDENT_PROJ_FIDELITY", "")
+# (which bf8 entries take it: RESIDENT_PROJ_ENTRIES, a comma list of gdn, attn, out, gu, down, head; default every bf8 entry. tt-strata
+# P1: attn alone — the QSA projection, whose k / v / raw index key go into the caches the demo also reads: r4-demo-rows put the rows
+# 1.3-2.3% from the demo's; custom_mm's 5-bit SrcA is most of it (CPU: bf8 weights at LoFi 2.0-2.2%, at 7 / 8 activation bits 0.7-1.0%)
+PROJ_ENTRIES = os.environ.get("RESIDENT_PROJ_ENTRIES", "")
+PROJ_ENTRY_NAMES = ("gdn", "attn", "out", "gu", "down", "head")
 KV_ROW = (HD // TILE) * KV_TILE_BYTES[K_DT]  # one position tile of a K cache page (bf8; bfp4 with K_BFP4)
 # Strata S0 step 1 (RESIDENT_KV_V_BFP4, default off): the V caches / pool in bfp4 tiles, K stays bf8 (V tolerates 4-bit
 # mantissas: corpus NLL +0.13% at 8K, within noise at 32K; the pool holds ~34% more tokens per byte)
@@ -2471,7 +2476,14 @@ class ResidentModel:
                 ("router_fidelity", int(getattr(ttnn.MathFidelity, ROUTER_FIDELITY).value)),  # (R3 slice 3, kRouterFid)
                 # (kProjHiFi: the fidelity, 0 = off; the entries it applies to: the bf8 ones)
                 ("proj_fidelity", int(getattr(ttnn.MathFidelity, PROJ_FIDELITY).value) if PROJ_FIDELITY else 0),
-                ("proj_entries", sum(1 << e for e, (_, dt, _) in enumerate(entries) if dt == ttnn.bfloat8_b)),
+                (
+                    "proj_entries",
+                    sum(
+                        1 << e
+                        for e, (_, dt, _) in enumerate(entries)
+                        if dt == ttnn.bfloat8_b and (not PROJ_ENTRIES or PROJ_ENTRY_NAMES[e] in PROJ_ENTRIES.split(","))
+                    ),
+                ),
                 ("sem_gather2", SEM_GATHER2),
                 ("tok_x0", TOK_X0),
                 ("attn_pipe", int(self.attn_pipe)),  # (attn_common.hpp kAttnPipe, O-2)
