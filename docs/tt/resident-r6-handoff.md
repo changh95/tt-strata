@@ -153,3 +153,86 @@ New files only: `tt/resident/r6_handoff.py` (mappings and job tables, no device)
 - **R2:** decided: slot = position mod 9, the slot of t−9 read before t is written; per chip [9, 4, 1024] with zeros past 640.
 - **R6 v1 or v2:** v2 saves 32-46 ms per request but needs a driver switch in the demo patch set.
 - **Layer 0:** the plan keeps two launches (A, then B from layer 1) around the host's PLE row. Both are resident, so all 36 GDN states move.
+
+## 8. Engine integration plan (2026-12-03; demo side settled, no code yet)
+
+Inputs that are in place: version 2 of the hand-off (`QWEN38_PREFILL_HANDOFF=external`, `prefill_external`), a smaller worker
+L1 (`QWEN38_WORKER_L1_SIZE`), both in tt/patches/p1-prefill-levers, and the CPU mapping (`tt/resident/r6_handoff.py`).
+
+### 8.1 Switches and one mesh
+- **Option:** an engine option `--decode resident` (plan R6). It sets:
+  - `QWEN38_PREFILL_HANDOFF=external`;
+  - `RESIDENT_MODEL=flashnext`;
+  - `RESIDENT_KCB_EXTRA_KB=N` together with `QWEN38_WORKER_L1_SIZE` = `BH_WORKER_L1 - N * 1024`. This is one value. The
+    resident checks the allocator base against it (`res:tests/e0_bringup.py:44-52`, `res:common.py:86-90`).
+  - MTP off until R7: the demo chain without its MTP extensions.
+- **One mesh,** opened by the demo's `open_partition_b_mesh`: route order reshaped to 1x4, FABRIC_1D with no tensix cores for
+  the fabric (`demo:ttnn/contracts.py:26-29`), l1_small 24,576. The resident takes this mesh and does not open its own.
+  Its core and line order must come from the mesh coordinates, not from device enumeration.
+
+### 8.2 Build order (`tt/engine/engine_demo.py` open, around 189-240)
+1. Open the mesh with the smaller worker L1.
+2. `construct_chain(..., warm_hook=build_resident)`. This builds the demo target, allocates the generic, chunk and slab states,
+   and runs the demo's warm passes. It then calls `warm_hook(chain)` before any demo capture (`demo:tools/qwen38_chat_session.py:2773-2775`).
+3. **In the hook:** build the `ResidentModel` from the demo views of §8.3. It allocates its DRAM state (`state_t`, `hist_t`, the
+   PLE ring, the token state) and its persistent L1 tensors, and warms (compiles) its programs. Nothing is captured yet.
+4. `construct_chain` goes on to the demo's captures (chunk, slab and seed traces). Their circular buffers are placed around the
+   resident's L1 tensors, which are now final (the trace warning at `res:model.py:251-258`).
+5. After `construct_chain` returns: capture the resident's decode trace, reset both, then the start-up replay through the
+   resident path (G5 records unchanged).
+
+**Rule:** no persistent L1 allocation by either engine after step 3. The demo's decode traces are still captured in v1
+(they are unused); skipping them is §8.6.
+
+### 8.3 What the engine hands the resident (a `DemoStateView` built in tt-strata from the chain; no demo change)
+
+| Item | Demo object | Resident use |
+| --- | --- | --- |
+| QSA caches x12 (+1 MTP, R7) | `chain.state.layers[L].attention.{packed_kv_cache, compressed_index_cache, raw_key_ring}`, L % 4 == 3 (`demo:ttnn/qsa.py:3617-3641`) | R4 reads and writes them in place; their addresses go into its runtime args at build |
+| GDN recurrent x36 | `chain.state.layers[L].attention.recurrent` (`demo:ttnn/gdn.py:630-659`) | the sources of the hand-off page copies. The job table (`r6_handoff.gdn_state_copies`, `res:page_jobs`) is built once at start |
+| GDN conv history x36 | `chain.chunk_state.layers[L].attention.history`, rows 0..2 | the per-request compact rows + `hist_scatter` |
+| PLE history | `chain.chunk_state.layers[1].ple` history rows (`demo:ttnn/ple.py:402-414`) | the per-request ring start (`r6_handoff.ple_ring_start`) |
+| Open-block raw keys | the 32-row chunk state's `kept_raw` | R4's open block (or the demo's ring-select matmul) |
+| Routed experts | the demo MoE layers' packed w0w1 / w2 bf4 tensors (`demo:ttnn/moe.py:887-891`) | `moe["w01"]`, `moe["w2"]` (`res:model.py:1158`), as R3 does |
+| Position, first token | none: P from `prefill_external`; the last prompt token from the request | the host writes the token state (P, `x0` = its embedding, RoPE rows at P from the demo's table) |
+| n-gram context | `session.ple_context` (host) | the first step's host PLE row |
+
+- **Addresses stay fixed:** the demo allocates these once per process and never reallocates them.
+- **A contract test should pin the attribute paths:** a tt-strata CPU test like C6.
+
+### 8.4 Per request
+1. `session.prefill_external(tokens)` gives P and the context. It returns None under 16 tokens; the resident then
+   teacher-forces the prompt from a zero state.
+2. The R6 programs, queued on CQ0 after the driver's drain:
+   - the GDN page copies (cached table);
+   - conv compact + `hist_scatter`;
+   - the PLE ring rows;
+   - the token-state write.
+3. The resident decode loop with its own sampling; tokens are streamed as today.
+4. Next request: the session resets (`prefill_external` always resets), and the resident resets.
+   Prefix reuse and snapshots are off in this mode.
+
+### 8.5 `engine_demo.py` changes
+- Option and environment (§8.1). The chain options drop MTP.
+- `open`: the warm hook (§8.2), then the resident capture.
+- The request path:
+  - `session.complete` becomes prefill_external + the hand-off + the resident loop;
+  - a new class in a new file (`tt/engine/engine_resident.py` or `tt/resident/r6_engine.py`).
+- `/health` reports decode=resident, the worker L1, and buckets on or off.
+- Close the resident before the demo chain, then the mesh (the current close order).
+
+### 8.6 Still open on the demo side
+- **Skip the demo's decode and MTP trace captures in this mode** (a chain option, a new demo patch). It saves start time and DRAM. v1 works without it.
+- **Trace region:** the demo opens with `trace_region_size=0`, while the resident's bring-up used 128 MiB. Check that the
+  resident's capture works with 0. If not, add `QWEN38_TRACE_REGION_SIZE` the same way as the worker L1 switch.
+- **RoPE:** the resident's Q and new K must use the demo's per-position fp32 table (the strict xfail in `tt/tests/test_r6_handoff.py`).
+- **L1:** the worker L1 check (base, -24, -32 KB) bounds the reduction. The resident's own persistent L1 comes on top of it
+  (the -96 / -160 KB runs).
+
+### 8.7 First device checks, in order
+1. **Open and build in this order with the L1 reduction.** The demo's start-up replay still passes, with the resident built
+   but not used.
+2. **The hand-off on its own:** prefill_external at P, the R6 programs, then the resident's images (`state_t`, `hist_t`, the
+   PLE ring) read back and compared with `r6_handoff` applied to the demo tensors read back. Must be exact.
+3. **One resident decode step after the hand-off against the demo's own step at P** (logits PCC, top-1). Then 256-token
+   greedy agreement against the demo decode, and G5 / G7.
