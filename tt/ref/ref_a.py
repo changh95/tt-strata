@@ -210,6 +210,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--experts", default="bf16", help="bf16 | bf4 (Ref B4: the routed experts rounded to the device's BF4 values, a CPU estimate of the quantization error) | bf4best (same grid, best exponent per block) | store:DIR (the quantized store of ADR-016)")
     p.add_argument("--expert-layers", help="A-B (inclusive): quantize the routed experts of these layers only (bf4, bf4best); default all")
     p.add_argument("--dry-run", action="store_true", help="load and list the items, check the patches, run nothing")
+    p.add_argument("--dump-layers", help="L1,L2,...: also save the residual entering these layers (float32 [tokens, 4 x 2560] per item; 0 = the embedding) to --dump")
+    p.add_argument("--dump", help="file for --dump-layers (torch.save of {'items': names, 'layers': {L: [tensor per item]}})")
     p.add_argument("--pack", help="Ref A': a Strata pack directory; every backbone weight and the n-gram rows come from it (float32 math), MTP from the checkpoint")
     p.add_argument("--pack-tier", default="Q2_0")
     ns = p.parse_args(argv)
@@ -234,8 +236,22 @@ def main(argv: list[str] | None = None) -> int:
         layers = (int(lo), int(hi or lo))
     if store_dir is not None:
         sys.path.insert(0, str(HERE.parent / "quant"))
-    meta = run(ns.checkpoint, items, ns.out, ns.work, ns.routing, ns.save_every, prepare_layer=prepare, experts=ns.experts, expert_layers=layers, store_dir=store_dir,
-               pack=(ns.pack, ns.pack_tier) if ns.pack else None)
+    after, dumped = None, {}
+    if ns.dump_layers:
+        if not ns.dump:
+            p.error("--dump-layers needs --dump")
+        want = {int(x) for x in ns.dump_layers.split(",")}
+
+        def after(i, hs):                                                             # hs now enters layer i + 1
+            if i + 1 in want:
+                dumped[i + 1] = [h[0].float().clone() for h in hs]
+        if 0 in want:
+            print("--dump-layers: layer 0's input is the embedding repeated 4 times; dump layer 1 or later", file=sys.stderr)
+    meta = run(ns.checkpoint, items, ns.out, ns.work, ns.routing, ns.save_every, after_layer=after, prepare_layer=prepare, experts=ns.experts,
+               expert_layers=layers, store_dir=store_dir, pack=(ns.pack, ns.pack_tier) if ns.pack else None)
+    if ns.dump_layers:
+        import torch
+        torch.save({"items": [i.name for i in items], "layers": dumped, "weights": meta.get("weights")}, ns.dump)
     print(json.dumps(meta, indent=1))
     return 0
 
