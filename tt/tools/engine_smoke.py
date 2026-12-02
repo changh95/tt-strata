@@ -2,13 +2,13 @@
 """Stage E smoke test of the engine on the device: start it the way Strata's server does (`[exe, "--serve", *args]` from a run-config), speak the line protocol, check the rules.
 
 Standard library only; it holds no chip itself (the engine opens the chips of its profile, as in production; no lease, ADR-017). Phases, in one engine process:
-  start      INFO / READY (`READY 32704 stop`), time to READY
+  start      INFO / READY (`READY <allocated context - 64> stop`, 32704 at the 32K default), time to READY
   greedy     the demo's `json` record: the 96 tokens equal the CPU record (the start-up replay's own gate, through the protocol)
   repeat     the same request again: identical tokens, `RESUME n` before the first PP, DONE `reused` = n
   records    the other records the device matched in the demo's acceptance replay (code), same comparison
   sampled    temperature/top_p/top_k with a seed twice: identical tokens; another seed: a different stream
   stop       STOP after 5 tokens of a long request: DONE `cancel` within the limit, no token after DONE, the next request works
-  errors     ids outside the vocabulary, prompt + max_new above the context: one ERR each, the engine stays usable
+  errors     ids outside the vocabulary, prompt + max_new above the context READY announced: one ERR each, the engine stays usable
   long       (--long-tokens N) a prompt of N tokens: PP cadence, prefill time, STOP during the prefill
   quit       QUIT: exit code 0 and no process holds a /dev/tenstorrent node any more
     tt/tools/engine_smoke.py --config cfg.json --out report.json [--long-tokens 8192] [--phases start,greedy,...]
@@ -31,6 +31,20 @@ sys.path.insert(0, str(ROOT / "tt" / "tools"))
 import paths  # noqa: E402
 
 RECORDS = paths.DATA / "ref" / "records.jsonl"
+def ready_context(line: str | None) -> int | None:
+    """The context of a `READY <n> stop` line, else None."""
+    parts = (line or "").split()
+    return int(parts[1]) if len(parts) == 3 and parts[0] == "READY" and parts[1].isdigit() and parts[2] == "stop" else None
+
+
+def expected_ready_context(args: list[str]) -> int:
+    """What READY must announce for these engine args: the demo's allocated context less its 64-token reserve (32,768 -> 32,704),
+    the fake backend's 32,704 otherwise (tt/engine/engine_fake.py)."""
+    if "--allocated-context" in args and "--backend" in args and args[args.index("--backend") + 1] == "demo":
+        return int(args[args.index("--allocated-context") + 1]) - 64
+    return 32704
+
+
 ALL_PHASES = ("start", "greedy", "repeat", "records", "bitexact", "sampled", "stop", "errors", "long", "sigterm", "quit")      # the default run has neither long nor sigterm
 
 
@@ -173,7 +187,10 @@ def main(argv: list[str]) -> int:
                 info_lines.append(line)
             elif line.startswith("READY"):
                 ready = line
-        check("start", ready == "READY 32704 stop", ready=ready, ready_s=round(time.monotonic() - t_launch, 1), info=info_lines)
+        ready_ctx = ready_context(ready)
+        want_ctx = expected_ready_context(cfg["args"])
+        check("start", ready_ctx is not None and ready_ctx == want_ctx, ready=ready, expected=f"READY {want_ctx} stop",
+              ready_s=round(time.monotonic() - t_launch, 1), info=info_lines)
 
         def run(name, ids, max_new, **kw):
             r = eng.gen(ids, max_new, **kw)
@@ -226,7 +243,7 @@ def main(argv: list[str]) -> int:
         if "errors" in phases:
             r = run("errors", [999999999, 1, 2], 4)
             check("errors", r["err"] is not None and str(r["err"]).startswith("ERR"), err=r["err"])
-            r = run("errors", [1] * 10, 40000)
+            r = run("errors", [1] * 10, (ready_ctx or 32704) + 100)          # above the context the engine announced
             check("errors", r["err"] is not None and str(r["err"]).startswith("ERR"), err=r["err"])
             r = run("errors", load_record("acceptance-json")[0], 8)
             check("errors", len(r["tokens"]) == 8 and r["done"] is not None, usable_after=len(r["tokens"]))

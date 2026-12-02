@@ -79,3 +79,11 @@ def test_a_wrong_answer_is_reported_as_a_failure(tmp_path):
 def test_an_engine_that_never_says_ready_is_a_failure_not_a_hang(tmp_path):
     r, report = run_smoke(tmp_path, "start", extra_args=("--fake-start-s", "600"))
     assert r.returncode == 1 and report["phases"]["start"]["ok"] is False
+
+
+def test_the_ready_context_follows_the_allocated_context():
+    import engine_smoke as S
+    assert S.ready_context("READY 131008 stop") == 131008 and S.ready_context("READY x stop") is None and S.ready_context(None) is None
+    demo = ["--backend", "demo", "--allocated-context", "131072"]
+    assert S.expected_ready_context(demo) == 131008                       # the demo keeps 64 tokens back (tt/engine/engine_demo.py)
+    assert S.expected_ready_context(["--backend", "demo"]) == 32704 and S.expected_ready_context(["--backend", "fake"]) == 32704
