@@ -327,6 +327,16 @@ void kernel_main() {
         owner_y = get_arg_val<uint32_t>(moe_args + 8 + 3 * kMoeRing);
     }
     volatile tt_l1_ptr uint32_t* rpart_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_rpart));
+    volatile tt_l1_ptr uint32_t* route_w_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_route_w));
+    // (slice 3, a MoE / shared core) the record's phase 2 (weights, gate) in: one cb_moe_recw page for its compute
+    auto recw_in = [&](uint32_t l) {
+        noc_semaphore_wait_min(route_w_sem, l + 1);
+        cb_reserve_back(cb_moe_recw, 1);
+        cb_push_back(cb_moe_recw, 1);
+        if (ts_addr) {  // (timeline word 27 on a MoE / shared core: the weights in)
+            ts[l * kTsWords + 27] = *clk;
+        }
+    };
     volatile tt_l1_ptr uint32_t* route_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_route));
     static_assert(!kMoe || (kSlots == 2 && !kHubBfp8), "R3 slice 1: the two bf16 slots of a batch-1 hub");
     // the partial of a MoE half: nt tiles from src to tiles t0 .. of this chip's slot, then this core's gather count (groups == 1)
@@ -406,7 +416,7 @@ void kernel_main() {
                 reinterpret_cast<uint32_t>(list), get_noc_addr(hub_x, hub_y, route_lists + slot * kRouteListWords * 4),
                 kRouteListWords * 4);
             noc_async_write_barrier();
-            noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(sem_route_hub)), 1);
+            noc_semaphore_inc(get_noc_addr(hub_x, hub_y, route_lists + (kRouteCnt + slot) * 4), 1);  // (the slot's own count)
         }
         cb_pop_front(cb_moe_rout, 1);
         if (ts_addr) {
@@ -419,6 +429,9 @@ void kernel_main() {
             router_send(l);
         }
         if (shared_core) {
+            if constexpr (kMoeRouter) {
+                recw_in(l);  // (its compute scales by the gate, phase 2 of the record)
+            }
             // (slice 2) the shared column's activation tile to every MoE core, at kMoeSharedAct + column
             cb_wait_front(cb_moe_aslice, 1);
             const uint32_t src = get_read_ptr(cb_moe_aslice), dst = cb_base(cb_moe_act) + (kMoeSharedAct + moe_role) * kTileBytes;
@@ -447,6 +460,9 @@ void kernel_main() {
             invalidate_l1_cache();
         }
         const uint32_t n = moe_rec[l * kMoeRecWords];
+        if constexpr (kMoeRouter) {
+            recw_in(l);  // (its compute scales each expert by its weight, phase 2 of the record)
+        }
         if (n == 0 && !kMoeShared) {
             // (no expert of this chip: the partial is x on chip 0, else zeros)
             send_tiles(round, chip == 0 ? cb_base(cb_x) + moe_x_off * kTileBytes : moe_zero, moe_x_off, kMoeOut);

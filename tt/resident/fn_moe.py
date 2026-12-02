@@ -689,12 +689,14 @@ def _merge(lists: list, k: int = 32):
 #  3. the owner's writer: its 32 logits' top ROUTE_K by packed key (packed_key: one 32-bit compare, the id in the key) -> the hub's
 #     local slot t (owner_list_words); the gate core (j1 of GATE_ROLE: the gate column's K quarter c) -> slot ROUTER_COLS (its partial's
 #     fp32 bits); one count each on the hub's route semaphore
-#  4. the hub (after finishing round 2 l): ROUTE_LOCAL (l + 1) counts, merges its 4 lists -> its exchange entry (hub_chip_entry: keys,
-#     ids, the gate partial in Q16) at parity l & 1, sent to every other hub over the fabric (one fused write + count each way); waits
-#     for the other chips' entries, merges the CHIPS entries -> the global top ROUTE_K, the weights (hub_weight_bits of the keys), the
-#     gate (hub_gate_bits_q16 of the summed Q16 partials) -> this chip's record (hub_tp_record), multicast into every streamer's record
-#     page l, then their route semaphore = l + 1
-#  5. MoE / shared cores: as before (the reader waits for route >= l + 1, pushes cb_moe_rec page l, streams the experts)
+#  4. the hub (after finishing round 2 l): its local slots as they come (a count word each), the 4 lists merged one by one -> its exchange
+#     entry (hub_chip_entry: keys, ids, the gate partial in Q16) at parity l & 1, sent to every other hub over the fabric (one fused write
+#     + count each way, into the receiver's word for this chip); the other chips' entries merged one by one as they come -> the global top
+#     ROUTE_K (merging is associative here: larger key, then smaller id); the record (hub_tp_record) in two phases into every streamer's
+#     record page l: words 0..11 (n, the local ids) and route = l + 1, then the whole record with the weights (hub_weight_bits of the
+#     keys) and the gate (hub_gate_bits_q16 of the summed Q16 partials) and route_w = l + 1
+#  5. MoE / shared cores: the reader waits for route >= l + 1, pushes cb_moe_rec page l, streams the experts; the writer waits for
+#     route_w >= l + 1 and hands its compute one cb_moe_recw page before the first weight (or the gate) is read
 # The records of fixed mode (slices 1, 2: read from DRAM by the reader) keep the same layout (record()).
 ROUTE_K = TOPK                                 # entries per list (a column's top 10 suffices for the global top 10)
 ROUTE_LIST_WORDS = 2 * ROUTE_K                 # keys (packed, descending), then ids

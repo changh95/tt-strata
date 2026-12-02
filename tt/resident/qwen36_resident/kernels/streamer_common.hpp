@@ -260,12 +260,16 @@ constexpr bool kMoeRouter = get_named_compile_time_arg_val("moe_router") != 0;
 constexpr uint32_t sem_route = get_named_compile_time_arg_val("sem_route");          // streamers: records in (the hub sets it)
 constexpr uint32_t sem_route_hub = get_named_compile_time_arg_val("sem_route_hub");  // hub: router lists in
 constexpr uint32_t sem_rpart = get_named_compile_time_arg_val("sem_rpart");          // a column owner: its partners' rows in
+constexpr uint32_t sem_route_w = get_named_compile_time_arg_val("sem_route_w");      // streamers: the record's weights / gate in
 constexpr uint32_t cb_moe_ring2 = 56;   // a router unit's kRouterKt bf16 K tiles (prefetched)
 constexpr uint32_t cb_moe_rout = 57;    // the router unit's fp32 32 x 32 output tile
 constexpr uint32_t cb_moe_rpart = 58;   // a column owner's 3 partner rows (fp32 32 x 32 pages, row 0 written; UnpackToDestFp32)
+// (a MoE / shared core: one page per layer once the record's phase 2 is in, writer -> compute: the weights / gate may be read)
+constexpr uint32_t cb_moe_recw = 59;
 constexpr uint32_t kRouteK = 10, kRouteListWords = 2 * kRouteK, kRouterCols = 4, kRouteLocal = kRouterCols + 1, kGateRole = 5;
 constexpr uint32_t kRouterKt = 20, kRouterCopyTiles = 3 * kRouterKt, kRouterTile = 2048, kRouterPage = 4 * kRouterTile;
 constexpr uint32_t kRouterTrid = 8;
+constexpr uint32_t kRouteCnt = 120;  // (the hub's route lists tensor: per local slot its count word, mlp_hub.cpp)
 // router roles of a core (writer runtime arg): its column's owner, a partner (quarter 1..3), the gate core
 constexpr uint32_t kRouterNone = 0, kRouterOwner = 1, kRouterPartner = 2, kRouterGate = 3;
 static_assert(!kMoeRouter || kMoeShared, "the router rides on the shared-expert slice (the gate)");

@@ -616,6 +616,7 @@ __attribute__((noinline)) void moe_shared_gu(uint32_t l) {
     with_block8<kQ>([&] { custom_mm_block<L, true>(cb_h, cb8, 60, 0, 0, 20, 2); });
     if constexpr (kMoeRouter) {
         cb_wait_front(cb_moe_rec, l + 1);  // (slice 3: the gate comes with the hub's record, after the column's matmuls)
+        cb_wait_front(cb_moe_recw, 1);     // (its phase 2)
     }
     const uint32_t gate = read_tile_value(cb_moe_rec, l, 1);
     silu_tile_init();
@@ -630,6 +631,9 @@ __attribute__((noinline)) void moe_shared_gu(uint32_t l) {
     tile_regs_release();
     custom_mm_block_uninit<L>(cb_moe_aslice);
     cb_push_back(cb_moe_aslice, 1);
+    if constexpr (kMoeRouter) {
+        cb_pop_front(cb_moe_recw, 1);
+    }
 }
 
 // (slice 3, a router core) its unit's partial logits: h's K tiles k0 .. k0 + kRouterKt (cb_h's 1 x 32 bf16 tiles) . the unit's kRouterKt
@@ -686,7 +690,6 @@ __attribute__((noinline)) void moe_w01(uint32_t l, uint32_t n, bool even) {
     const uint32_t cols = even ? 3 : 2;
     cb_wait_front(cb_h, Ht);
     for (uint32_t k = 0; k < n; k++) {
-        const uint32_t w = read_tile_value(cb_moe_rec, l, 12 + k);  // the expert's weight (fp32 bits)
         cb_reserve_back(cb_moe_aslice, cols);
         reconfig_full_operand<SrcOrder::Reverse>(cb_h, cbw);
         custom_mm_block_init_short<false, L>(cb_h, cbw, cb_moe_aslice, 4);
@@ -712,6 +715,12 @@ __attribute__((noinline)) void moe_w01(uint32_t l, uint32_t n, bool even) {
         for (uint32_t c = 0; c < cols; c++) {
             mul_binary_tile(2 * c, 2 * c + 1, 2 * c);
         }
+        if constexpr (kMoeRouter) {
+            if (k == 0) {
+                cb_wait_front(cb_moe_recw, 1);  // (slice 3: the record's weights, its phase 2, after the first expert's matmuls)
+            }
+        }
+        const uint32_t w = read_tile_value(cb_moe_rec, l, 12 + k);  // the expert's weight (fp32 bits)
         binop_with_scalar_tile_init();
         for (uint32_t c = 0; c < cols; c++) {
             mul_unary_tile(2 * c, w);
@@ -920,6 +929,10 @@ void kernel_main() {
                 const uint32_t n = read_tile_value(cb_moe_rec, l, 0);
                 if (n > 0) {
                     moe_w01(l, n, (moe_role & 1) == 0);
+                }
+                if constexpr (kMoeRouter) {  // (the record's phase-2 page of this layer, consumed whether or not w01 ran)
+                    cb_wait_front(cb_moe_recw, 1);
+                    cb_pop_front(cb_moe_recw, 1);
                 }
                 cb_pop_front(cb_h, Ht);
                 mark(l, 7);

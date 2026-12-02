@@ -167,6 +167,8 @@ MOE_SHARED_COLS = 5  # (slice 2: cb_moe_act holds the shared columns' tiles too:
 SEM_ROUTE, SEM_ROUTE_HUB = 12, 11  # (slice 3: the streamers' records-in count (SEM_GROUP is the heads' only); the hub's lists-in count)
 MOE_GATE_ROLE, MOE_ROUTER_RING = 5, 20 * 2048  # (slice 3: the gate unit's core is j1 of ring role 5; ring 2: a router unit's 20 bf16 tiles)
 SEM_RPART, CB_MOE_RPART = 13, 58  # (slice 3, the TP router: a column owner's partner rows in (streamers; groups == 1), their fp32 pages)
+# (slice 3: the record's phase 2 (weights, gate) in on the streamers — id 14 is SEM_GATHER2's only with 4 hub slots — and its token CB)
+SEM_ROUTE_W, CB_MOE_RECW = 14, 59
 # O-1d (RESIDENT_HUB_SLOTS 4, with HUB_BFP8 at row groups): the hub all-reduces a round's groups through four slots,
 # all sent before the first is summed (mlp_hub.cpp kSlots); bf16 slots: four do not fit L1
 HUB_SLOTS = int(os.environ.get("RESIDENT_HUB_SLOTS", "2"))
@@ -945,6 +947,7 @@ class ResidentModel:
         self.moe_router = moe is not None and moe.get("router") is not None
         assert not self.moe_router or self.moe_shared, "slice 3 rides on slice 2 (the gate)"
         assert not self.moe_router or n == 4, "slice 3, the TP router: 4 chips of 128 experts (mlp_hub.cpp kRouterCols)"
+        assert not self.moe_router or self.hub_slots == 2, "slice 3: SEM_ROUTE_W shares id 14 with the 4-slot hub's SEM_GATHER2"
         moe_act_pages = MOE_CB_TILES[0] + (MOE_SHARED_COLS if self.moe_shared else 0)
         if verify:
             # row 1 continues each layer's state from row 0 of the same step: no state is reused within a step
@@ -1157,7 +1160,7 @@ class ResidentModel:
         if moe is not None:  # (tt-strata P1 R3: the MoE CBs, and the records' page per layer)
             extra += (sum(MOE_CB_TILES) - MOE_CB_TILES[0] + moe_act_pages) * 64 * B + layers * 128
             if self.moe_router:  # (slice 3: ring 2, the router's output tile, a column owner's 3 partner rows)
-                extra += MOE_ROUTER_RING + 4096 + 3 * 4096
+                extra += MOE_ROUTER_RING + 4096 + 3 * 4096 + 16
         ring_bytes = ((L1_WEIGHT_BUDGET - act_bytes(B, groups) + act_bytes(1) - extra) // lcm) * lcm
         # (row groups: the one-group ring, the most the L1 measurement below may grow the ring to)
         ring_one = ((L1_WEIGHT_BUDGET - act_bytes(B) + act_bytes(1) - extra) // lcm) * lcm
@@ -1635,7 +1638,7 @@ class ResidentModel:
                 cbs += [cb(0, grid, moe_act_pages, page=64 * B, tiny_tile=True), rec_cb]
                 if self.moe_router:  # (slice 3: ring 2, the router unit's fp32 output tile, an owner's partner rows)
                     cbs += [cb(56, grid, MOE_ROUTER_RING // 2048, ttnn.bfloat16, 2048), cb(57, grid, 1, ttnn.float32, 4096),
-                            cb(CB_MOE_RPART, grid, 3, ttnn.float32, 4096)]
+                            cb(CB_MOE_RPART, grid, 3, ttnn.float32, 4096), cb(CB_MOE_RECW, grid, 1, ttnn.uint32, 16)]
                 cbs += [tiny_cb(i, n_) for i, n_ in zip((52, 53, 54, 55), MOE_CB_TILES[1:])]
             if self.verify:
                 cbs.append(cb(36, grid, 3 if R == 2 else n_shift))
@@ -1934,6 +1937,7 @@ class ResidentModel:
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_ROUTE, core_ranges=grid, initial_value=0))
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_ROUTE_HUB, core_ranges=hub_grid, initial_value=0))
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_RPART, core_ranges=grid, initial_value=0))
+                sems.append(ttnn.SemaphoreDescriptor(id=SEM_ROUTE_W, core_ranges=grid, initial_value=0))
             if self.attn_pipe:  # (O-2: the odd iterations' row-max / partial counts)
                 sems += [
                     ttnn.SemaphoreDescriptor(id=i, core_ranges=attn_grid, initial_value=0) for i in (SEM_m1, SEM_PART1)
@@ -1987,6 +1991,7 @@ class ResidentModel:
                 ("sem_route", SEM_ROUTE),
                 ("sem_route_hub", SEM_ROUTE_HUB),
                 ("sem_rpart", SEM_RPART),
+                ("sem_route_w", SEM_ROUTE_W),
                 ("sem_moe", SEM_MOE),
             ]
 

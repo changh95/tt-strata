@@ -203,19 +203,22 @@ constexpr uint32_t packets_per_vector = (slot_bytes + packet_bytes - 1) / packet
 constexpr uint32_t kRopeEntry = 128;  // compact rope table page: cos[32] | sin[32] bf16
 static_assert(rope_bytes == 3 * 2048, "the token state's rope tiles: cos, sin, -sin");
 // tt-strata P1 R3 slice 3 (named arg moe_router; tt/resident/fn_moe.py "slice 3", hub_chip_entry / hub_tp_record are this phase's
-// integer mirror): the TP router. After the mixer round of layer l the hub waits for kRouteLocal local slots (its 4 column owners'
-// lists of kRouteK packed keys and ids, the gate core's partial), merges the 4 lists into this chip's exchange entry (keys, ids, the
-// gate partial in Q16) and sends it to every other hub over the fabric (a fused write + count, one packet each way, like the feed's
-// candidates); then merges the num_chips entries (larger packed key, then smaller id), computes the top kRouteK's weights and the
-// gate in Q16 (sampling.hpp exp_q16; the data-movement cores have no FPU) and multicasts this chip's record (32 words) into every
-// streamer's record page l, then sets their route semaphore to l + 1. Runtime args after the timeline's: the streamers' record buffer
-// address, the route lists address (this core's L1 tensor of 512 words: the local slots at word 0, the exchange at kXchOff (2
-// parities x num_chips entries of kXchWords), the exchange count at kXchCnt, the route flag at 352, the record staged at 384).
+// integer mirror): the TP router. After the mixer round of layer l the hub takes its kRouteLocal local slots as they come (each counted
+// in a word of its own: its 4 column owners' lists of kRouteK packed keys and ids, merged one by one; the gate core's partial) into this
+// chip's exchange entry (keys, ids, the gate partial in Q16), sends it to every other hub over the fabric (a fused write + count into
+// the receiver's word for this chip, one packet each way, like the feed's candidates) and merges the other chips' entries one by one as
+// they come (larger packed key, then smaller id). Then the record in two phases: first n and the local ids (words 0..11, multicast
+// into every streamer's record page l, their route semaphore set to l + 1: the MoE readers start streaming), then the weights and the
+// gate in Q16 (sampling.hpp exp_q16; the data-movement cores have no FPU) with the whole record and their route_w semaphore.
+// Runtime args after the timeline's: the streamers' record buffer address, the route lists address (this core's L1 tensor of 512
+// words: the local slots at word 0, their counts at kRouteCnt, the exchange at kXchOff (2 parities x num_chips entries of kXchWords),
+// the counts per sending chip at kXchCnt, the route flag at 352, the phase-1 record staged at 384, the whole record at 416).
 constexpr bool kMoeRouter = get_named_compile_time_arg_val("moe_router") != 0;
 constexpr uint32_t kRouteK = 10, kRouteListWords = 2 * kRouteK, kRouterCols = 4, kRouteLocal = kRouterCols + 1;
-constexpr uint32_t kPerChip = 128, kRecWords = 32, kXchWords = 24, kXchOff = 128, kXchCnt = 336;
+constexpr uint32_t kPerChip = 128, kRecWords = 32, kXchWords = 24, kXchOff = 128, kXchCnt = 336, kRouteCnt = 120;
 static_assert(!kMoeRouter || num_chips == 4, "the TP router: 4 chips of 128 experts");
-static_assert(kXchOff + 2 * 4 * kXchWords <= kXchCnt, "the exchange slots below their count");
+static_assert(kRouteLocal * kRouteListWords <= kRouteCnt && kRouteCnt + kRouteLocal <= kXchOff, "the local slots, then their counts");
+static_assert(kXchOff + 2 * 4 * kXchWords <= kXchCnt, "the exchange slots below their counts");
 constexpr uint32_t num_headers =
     2 * packets_per_vector * 2 + (feed ? 2 * cand_packets : 0) + (groups > 1 ? 4 : 0) + (kMoeRouter ? 4 : 0);
 constexpr bool pooled = num_headers <= NUM_PACKET_HEADERS / MaxDMProcessorsPerCoreType;
@@ -508,7 +511,7 @@ void kernel_main() {
     // exchange word (built once, like the candidates')
     volatile PACKET_HEADER_TYPE* route_hdr[2][2] = {};
     if constexpr (kMoeRouter && num_chips > 1) {
-        const uint64_t cnt = get_noc_addr(my_x[0], my_y[0], lists_addr + kXchCnt * 4);
+        const uint64_t cnt = get_noc_addr(my_x[0], my_y[0], lists_addr + (kXchCnt + chip) * 4);  // (the receiver's word for this chip)
         for (uint32_t par = 0; par < 2; par++) {
             const uint64_t dst = get_noc_addr(my_x[0], my_y[0], lists_addr + (kXchOff + (par * num_chips + chip) * kXchWords) * 4);
             for (uint32_t dir = 0; dir < 2; dir++) {
@@ -519,8 +522,16 @@ void kernel_main() {
                 route_hdr[par][dir] = h;
             }
         }
-        // (the count of this launch's entries: zero before any peer can send one — theirs follow this hub's first round)
-        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lists_addr)[kXchCnt] = 0;
+    }
+    if constexpr (kMoeRouter) {
+        // (this launch's counts: zero before any router core or peer hub can count — theirs follow this hub's first round)
+        volatile tt_l1_ptr uint32_t* lw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lists_addr);
+        for (uint32_t i = 0; i < kRouteLocal; i++) {
+            lw[kRouteCnt + i] = 0;
+        }
+        for (uint32_t c = 0; c < num_chips; c++) {
+            lw[kXchCnt + c] = 0;
+        }
     }
     if (fabric.is_logically_connected()) {
         fabric.open_finish();
@@ -770,42 +781,70 @@ void kernel_main() {
         mark(s, 5);
     };
     // (slice 3) the routing phase of decoder layer l, between its mixer round 2 l and its MoE round 2 l + 1
-    // the top kRouteK of 4 lists of kRouteK (packed key, id) at base + s * stride (keys, then the ids at + kRouteK): larger key, then
-    // smaller id; each list's head kept locally, only the advanced list's next entry read from L1
-    auto merge4 = [&](volatile tt_l1_ptr uint32_t* base, uint32_t stride, uint32_t* keys, uint32_t* ids) {
-        uint32_t head[4], hk[4], hi[4];
-        for (uint32_t s = 0; s < 4; s++) {
-            head[s] = 0;
-            hk[s] = base[s * stride];
-            hi[s] = base[s * stride + kRouteK];
+    // keys / ids (kRouteK, descending) := the top kRouteK of them and the list at base (keys, then ids at + kRouteK): larger key, then
+    // smaller id (an empty entry: key 0, id ~0)
+    auto merge2 = [&](uint32_t* keys, uint32_t* ids, volatile tt_l1_ptr uint32_t* base) {
+        uint32_t nk[kRouteK], ni[kRouteK];
+        uint32_t i = 0, j = 0, bk = base[0], bi = base[kRouteK];
+        for (uint32_t r = 0; r < kRouteK; r++) {
+            if (keys[i] > bk || (keys[i] == bk && ids[i] < bi)) {
+                nk[r] = keys[i];
+                ni[r] = ids[i];
+                i++;
+            } else {
+                nk[r] = bk;
+                ni[r] = bi;
+                j++;
+                bk = j < kRouteK ? base[j] : 0;
+                bi = j < kRouteK ? base[kRouteK + j] : 0xFFFFFFFFu;
+            }
         }
         for (uint32_t r = 0; r < kRouteK; r++) {
-            uint32_t best = 0, bk = hk[0], bi = hi[0];
-            for (uint32_t s = 1; s < 4; s++) {
-                if (hk[s] > bk || (hk[s] == bk && hi[s] < bi)) {
-                    best = s;
-                    bk = hk[s];
-                    bi = hi[s];
-                }
-            }
-            keys[r] = bk;
-            ids[r] = bi;
-            const uint32_t h = ++head[best];
-            hk[best] = h < kRouteK ? base[best * stride + h] : 0;  // (an exhausted list: key 0, below every entry)
-            hi[best] = h < kRouteK ? base[best * stride + kRouteK + h] : 0xFFFFFFFFu;
+            keys[r] = nk[r];
+            ids[r] = ni[r];
+        }
+    };
+    // the record to every streamer's page l (bytes from src) and then `sem` = l + 1 (rflag), per rectangle as one linked chain: the
+    // record's multicast linked, the semaphore's unlinked one closing it. Linked commands to the same destination complete in order
+    // (tt-1xx/blackhole/noc/noc.h:23-28; both on the multicast write VC, dataflow_api.h:946-956 and 1773-1779), so no barrier between;
+    // the pinned tree relies on the same pair (layernorm reader_unary_interleaved_ln_large_tensor_welford.cpp:195-222)
+    auto send_record = [&](uint32_t l, uint32_t src, uint32_t bytes, uint32_t rflag_addr, uint32_t sem) {
+        for (uint32_t r = 0; r < rects; r++) {
+            noc_async_write_multicast(
+                src,
+                get_noc_multicast_addr(rect(r, 0), rect(r, 1), rect(r, 2), rect(r, 3), rec_addr + l * kRecWords * 4),
+                bytes,
+                rect(r, 4),
+                true);
+            noc_semaphore_set_multicast(
+                rflag_addr, get_noc_multicast_addr(rect(r, 0), rect(r, 1), rect(r, 2), rect(r, 3), sem), rect(r, 4), false);
         }
     };
     auto route_phase = [&](uint32_t l) {
         volatile tt_l1_ptr uint32_t* lists = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lists_addr);
         volatile tt_l1_ptr uint32_t* rec = lists + 384;
+        volatile tt_l1_ptr uint32_t* rec2 = lists + 416;
         volatile tt_l1_ptr uint32_t* rflag = lists + 352;
-        noc_semaphore_wait_min(
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_named_compile_time_arg_val("sem_route_hub"))),
-            kRouteLocal * (l + 1));
-        mark(2 * l, 6);  // (hub timeline word 6 of the mixer round: the local slots in)
-        invalidate_l1_cache();
+        // 1. the local slots as they come (each counted in its own word): the owners' lists merged one by one, the gate's partial
         uint32_t keys[kRouteK], ids[kRouteK];
-        merge4(lists, kRouteListWords, keys, ids);
+        for (uint32_t r = 0; r < kRouteK; r++) {
+            keys[r] = 0;
+            ids[r] = 0xFFFFFFFFu;
+        }
+        uint32_t pending = (1u << kRouteLocal) - 1;
+        while (pending != 0) {
+            invalidate_l1_cache();
+            for (uint32_t s = 0; s < kRouteLocal; s++) {
+                if (((pending >> s) & 1) && lists[kRouteCnt + s] >= l + 1) {
+                    pending &= ~(1u << s);
+                    if (s < kRouterCols) {
+                        merge2(keys, ids, lists + s * kRouteListWords);
+                    }
+                }
+            }
+        }
+        mark(2 * l, 6);  // (hub timeline word 6 of the mixer round: the local slots in and merged)
+        // 2. this chip's entry to the other hubs
         const uint32_t par = l & 1;
         volatile tt_l1_ptr uint32_t* xch = lists + kXchOff + par * num_chips * kXchWords;
         volatile tt_l1_ptr uint32_t* own = xch + chip * kXchWords;
@@ -823,17 +862,38 @@ void kernel_main() {
                 perform_payload_send(fabric.get_backward_connection(), src, kXchWords * 4, route_hdr[par][1]);
             }
         }
-        mark(2 * l + 1, 6);  // (words 6, 7 of the MoE round, unused by its sub-round marks: the entry sent, the others' in)
-        noc_semaphore_wait_min(
-            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lists_addr + kXchCnt * 4), (num_chips - 1) * (l + 1));
-        invalidate_l1_cache();
+        mark(2 * l + 1, 6);  // (words 6, 7 of the MoE round, unused by its sub-round marks: the entry sent, the others' merged)
+        // 3. the other chips' entries as they come (each sender's count in its own word), merged one by one
+        pending = ((1u << num_chips) - 1) & ~(1u << chip);
+        while (pending != 0) {
+            invalidate_l1_cache();
+            for (uint32_t c = 0; c < num_chips; c++) {
+                if (((pending >> c) & 1) && lists[kXchCnt + c] >= l + 1) {
+                    pending &= ~(1u << c);
+                    merge2(keys, ids, xch + c * kXchWords);
+                }
+            }
+        }
         mark(2 * l + 1, 7);
-        merge4(xch, kXchWords, keys, ids);
+        // 4. phase 1: n and this chip's local ids (words 0..11), the route semaphore: the MoE readers start streaming
+        uint32_t n = 0;
+        for (uint32_t r = 0; r < kRouteK; r++) {
+            if (ids[r] / kPerChip == chip) {
+                rec[2 + n] = ids[r] - kPerChip * chip;
+                n++;
+            }
+        }
+        rec[0] = n;
+        *rflag = l + 1;
+        send_record(l, reinterpret_cast<uint32_t>(rec), 48, reinterpret_cast<uint32_t>(rflag),
+                    get_semaphore(get_named_compile_time_arg_val("sem_route")));
+        mark(2 * l, 7);  // (word 7: phase 1 issued)
+        // 5. phase 2: the weights e_k = exp_q16(max(-64, q16(l_k) - q16(l_0))) of the keys' fp32 values, w_k (Q30) =
+        // (e_k floor(2^62 / total)) >> 32 (one division, fn_moe.hub_weight_bits); the gate: sigmoid of the chips' summed partials (Q16)
         int32_t g = 0;
         for (uint32_t c = 0; c < num_chips; c++) {
             g += static_cast<int32_t>(xch[c * kXchWords + 2 * kRouteK]);
         }
-        // weights: e_k = exp_q16(max(-64, q16(l_k) - q16(l_0))) of the keys' fp32 values; the gate: sigmoid of the summed partials (Q16)
         uint32_t e[kRouteK], total = 0;
         const int32_t q0 = route::q16_f32(route::f32_of_key(keys[0]));
         for (uint32_t r = 0; r < kRouteK; r++) {
@@ -845,15 +905,13 @@ void kernel_main() {
         const int32_t ga = g < 0 ? -g : g;
         const uint32_t ge = sampling::exp_q16(-(ga > (64 << 16) ? (64 << 16) : ga));
         const uint64_t sg = g >= 0 ? route::udiv(1ull << 32, 65536 + ge) : route::udiv(static_cast<uint64_t>(ge) << 16, 65536 + ge);
-        // (built locally, written to L1 once)
-        uint32_t rl[kRecWords];
+        const uint64_t inv = route::udiv(1ull << 62, total);
+        uint32_t rl[kRecWords];  // (built locally, written to L1 once)
         for (uint32_t w = 0; w < kRecWords; w++) {
             rl[w] = 0;
         }
         rl[1] = route::u_to_f32_bits(sg, 16);
-        // w_k (Q30) = (e_k floor(2^62 / total)) >> 32: one division (fn_moe.hub_weight_bits; e_k <= 2^16, the reciprocal < 2^47)
-        const uint64_t inv = route::udiv(1ull << 62, total);
-        uint32_t n = 0;
+        n = 0;
         for (uint32_t r = 0; r < kRouteK; r++) {
             if (ids[r] / kPerChip == chip) {
                 rl[2 + n] = ids[r] - kPerChip * chip;
@@ -864,42 +922,11 @@ void kernel_main() {
         }
         rl[0] = n;
         for (uint32_t w = 0; w < kRecWords; w++) {
-            rec[w] = rl[w];
+            rec2[w] = rl[w];
         }
-        *rflag = l + 1;
-        // into every streamer's record page l, then their route semaphore = l + 1, per rectangle as one linked chain: the record's
-        // multicast linked, the semaphore's unlinked one closing it. Linked commands to the same destination complete in order
-        // (tt-1xx/blackhole/noc/noc.h:23-28; both on the multicast write VC, dataflow_api.h:946-956 and 1773-1779), so no barrier
-        // between; the pinned tree relies on the same pair (layernorm reader_unary_interleaved_ln_large_tensor_welford.cpp:195-222).
-        // kRouteLinked = false: the previous form (every record multicast, a barrier, then the semaphore multicasts).
-        constexpr bool kRouteLinked = true;
-        const uint32_t sem_route_addr = get_semaphore(get_named_compile_time_arg_val("sem_route"));
-        for (uint32_t r = 0; r < rects; r++) {
-            noc_async_write_multicast(
-                reinterpret_cast<uint32_t>(rec),
-                get_noc_multicast_addr(rect(r, 0), rect(r, 1), rect(r, 2), rect(r, 3), rec_addr + l * kRecWords * 4),
-                kRecWords * 4,
-                rect(r, 4),
-                kRouteLinked);
-            if constexpr (kRouteLinked) {
-                noc_semaphore_set_multicast(
-                    reinterpret_cast<uint32_t>(rflag),
-                    get_noc_multicast_addr(rect(r, 0), rect(r, 1), rect(r, 2), rect(r, 3), sem_route_addr),
-                    rect(r, 4),
-                    false);
-            }
-        }
-        if constexpr (!kRouteLinked) {
-            noc_async_write_barrier();
-            for (uint32_t r = 0; r < rects; r++) {
-                noc_semaphore_set_multicast(
-                    reinterpret_cast<uint32_t>(rflag),
-                    get_noc_multicast_addr(rect(r, 0), rect(r, 1), rect(r, 2), rect(r, 3), sem_route_addr),
-                    rect(r, 4));
-            }
-        }
-        noc_async_write_barrier();  // (rec and rflag are rewritten by the next layer)
-        mark(2 * l, 7);  // (word 7: the record multicast and the route semaphore set)
+        send_record(l, reinterpret_cast<uint32_t>(rec2), kRecWords * 4, reinterpret_cast<uint32_t>(rflag),
+                    get_semaphore(get_named_compile_time_arg_val("sem_route_w")));
+        noc_async_write_barrier();  // (rec, rec2 and rflag are rewritten by the next layer)
     };
     if (groups == 1 || ag.n == 1) {
         for (uint32_t s = 0; s < layers * ag.n; s++) {

@@ -49,6 +49,7 @@
   "router_hifi2": "same accuracy on device (ids 14/16, 13/16), router matmul 2.65 us, record seen 10.95 us",
   "probe2_clean": "custom_mm 9-12 ticks/tile (1.34%), matmul HiFi2 22.7-27.2 (0.28%), HiFi4 47-49 (0.006%); LoFi and HiFi2 take the same time (unpack-bound)",
   "remaining": "the 48-layer step is 0.93 ms above fixed records: routing about 0.5 ms (list/ack, hub merge, record build) and the lost expert prefetch about 0.45 ms; next: router split across chips, HiFi2 router, cheaper list/merge, expert ring",
-  "cut3": "router split across the 4 chips (each its own 128 experts, K-split over 4 cores, fp32 SFPU combine, HiFi2 default), packed keys, hub fabric exchange of 10-entry lists: 48 layers 5.791 ms; record seen 10.2 us (router side done at 4.5 us, fabric exchange about 2 us, hub post-exchange 2.85 us); accuracy unchanged (ids 14/16); R1 and 27B regressions identical"
+  "cut3": "router split across the 4 chips (each its own 128 experts, K-split over 4 cores, fp32 SFPU combine, HiFi2 default), packed keys, hub fabric exchange of 10-entry lists: 48 layers 5.791 ms; record seen 10.2 us (router side done at 4.5 us, fabric exchange about 2 us, hub post-exchange 2.85 us); accuracy unchanged (ids 14/16); R1 and 27B regressions identical",
+  "cut4": "incremental merges as lists arrive, two-phase record (ids first, weights after): 48 layers 5.778 ms; expert ids seen at 8.85 us (weights 10.65 us); the remaining gap to fixed records (0.81 ms) is after the record (expert W0/W1 about 33.6 us); regressions identical"
  }
 }

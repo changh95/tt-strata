@@ -538,8 +538,10 @@ def routing_breakdown(model, layers: int, tick_us: float) -> dict:
     Router units (fn_moe.router_unit_of): reader's unit in ring 2 (word 30), compute rmsnorm end (mark 6) and router end (mark 7, after
     tensix_sync: the owners' include their SFPU sum), writer: tile seen (27), sent (28: partners' row to the owner, owners' list / gate's
     partial to the hub, acked), the owners' partner rows in (31), gather sent (29); the owner whose list is last (bank, j, role). Hub:
-    the local slots in (round 2 l word 6), its entry sent (2 l + 1 word 6), the other chips' entries in (2 l + 1 word 7), the record and
-    route semaphore multicast (2 l word 7). MoE cores: record seen (word 26), W0/W1 end (compute mark 7)."""
+    the local slots in and merged (round 2 l word 6), its entry sent (2 l + 1 word 6), the other chips' entries in and merged (2 l + 1
+    word 7), phase 1 of the record issued (2 l word 7). MoE cores: record seen (word 26: phase 1, the ids), its weights seen (writer,
+    word 27: phase 2), W0/W1 end (compute mark 7). Readers' ring stalls (words 4..7: cycles waiting for ring room in the phases ending
+    at reader marks 0..3, as us) per core kind: where a full ring idles the bank."""
     import ttnn
     comp = ttnn.ConcatMeshToTensor(model.mesh, dim=0)
     ts = (ttnn.to_torch(model.ts_t, mesh_composer=comp).to(torch.int64) & 0xFFFFFFFF)
@@ -560,7 +562,7 @@ def routing_breakdown(model, layers: int, tick_us: float) -> dict:
     keys = ("unit_ring2_pushed_last", "unit_rmsnorm_end", "unit_matmul_end", "partner_matmul_end_last", "partner_sent_last",
             "owner_rows_in", "owner_rows_in_last", "owner_sum_end", "owner_sum_end_last", "owner_tile_seen_last", "owner_list_done",
             "owner_list_done_last", "gate_done_last", "gather_sent_last", "hub_local_in", "hub_entry_sent", "hub_entries_in",
-            "hub_record_out", "moe_record_seen", "moe_w01_end", "moe_w01_after_record")
+            "hub_record_out", "moe_record_seen", "moe_weights_seen", "moe_w01_end", "moe_w01_after_record")
     rows = {k: [] for k in keys}
     slowest = {}
     med = lambda v: sorted(v)[len(v) // 2]  # noqa: E731
@@ -594,10 +596,15 @@ def routing_breakdown(model, layers: int, tick_us: float) -> dict:
             rows["hub_record_out"].append(rel_(hub[c, 2 * l, 7]))
             seen, moe7 = w(moe, 26), w(moe, 16 + 7)
             rows["moe_record_seen"].append(med(seen))
+            rows["moe_weights_seen"].append(med(w(moe, 27)))
             rows["moe_w01_end"].append(med(moe7))
             rows["moe_w01_after_record"].append(med(moe7) - med(seen))
     out = {k: round(med(v), 2) for k, v in rows.items() if v}
     out["slowest_owner_list"] = dict(sorted(slowest.items(), key=lambda kv: -kv[1])[:3])
+    kinds = {"j0_moe": moe, "j1": [i for i in range(S) if i % 4 == 1], "j2_j3": [i for i in range(S) if i % 4 >= 2]}
+    out["reader_ring_stall_us"] = {
+        name: [round(med([float(ts[c, i, l, 4 + e]) * tick_us for c in range(n) for l in range(1, layers) for i in cores]), 2)
+               for e in range(4)] for name, cores in kinds.items()}
     return out
 
 
