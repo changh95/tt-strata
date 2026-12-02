@@ -373,3 +373,22 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
   reference matches the demo's own GDN oracle (PCC 0.9998-0.9999 over 6 steps); the device matches the reference over 3 real GDN layers with their
   shared experts (PCC >= 0.99993, padded hidden exactly 0). A 48-layer skeleton at Flash-Next's widths (no routed experts, hyper-connections or
   QSA yet) steps in 3.57 ms.
+
+## 2026-12-02 (evening): owner decisions; Q2_0 pack gates G6 and G7; R2 and R3 design studies
+- **Owner decisions:** P1's stop line is about 90% of the RTX 5090 for prompt AND output at 1K/4K/32K (output >= 170 tok/s with MTP; prompt
+  >= 1,578 / 4,825 / 5,692 tok/s; `docs/tt/speed-bar.md` "Stop line"); decode and prefill order is ours. MTP 4 becomes the default after G7
+  and the server end to end pass. The pinned-upload livelock is not reported upstream.
+- **G6 for the pack** (`docs/tt/evidence/p1-pack-gates-q2_0-2026-12-02.json`): device against Ref A' (same pack, CPU float32): top-1 90.13%,
+  mean KL 0.084, PPL 4.762 vs 4.467. Closer to its reference than the original checkpoint was to Ref A (87.37% / 0.142); the rest is the
+  device's bfloat4_b requantization of the experts (widest in the agent segment). The pack itself against the original: 80.18% / 0.320.
+- **G7 for the pack:** 49/50 without MTP (the same miss as the original model), **50/50 with MTP 4 in 198 s instead of 416 s**; 31 of 50
+  answers token-identical between the two (ADR-018). G7 passes.
+- **Tools:** `decode_profile.py` reports the prefill too (the demo's per-request record, progress times, prefill traces per replay);
+  `pack_records.py` makes a pack's own start-up replay records (device greedy streams checked token by token against Ref A'); the engine and
+  run-config take `--replay-records FILE`.
+- **R3 study** (`docs/tt/resident-r3-moe.md`): the resident MoE can read the demo's bfloat4_b experts in place (one contiguous run per
+  expert per bank, addresses computed on the device from the routing record); estimate 1.5 ms per token for the MoE half. Measured: real
+  routing loads the busiest chip with 4.19 of 10 experts per layer (uniform: 4.18); the streamer kernels have room (41.7 of 69 KB).
+- **R2 study** (`docs/tt/resident-r2-hc.md`): hyper-connections cost 640M weights per token (about 0.4 ms per chip at bfp8) and, in the
+  recommended layout, 3 hub rounds per half-layer instead of 1; the round latency decides between it and replicating `up`. Next on the device:
+  the 48-layer skeleton's timelines (D0), the prefill split at 4K and 32K, the pack's replay records, and the server with MTP 4.

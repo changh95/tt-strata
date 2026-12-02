@@ -24,3 +24,19 @@ are zero-padded to 3072 and 4096 (the engine wants whole 1024-element views of x
 norms divide by the real width; the GDN output gate is sigmoid(z). `tt/resident/flashnext.py` builds the per-chip weights from the pack;
 `tt/resident/r1_check.py cpu|device` checks them against the demo's oracle and on the chips. The engine needs at least one attention layer
 per step (a step without one crashes on the host).
+
+## Design notes for R2-R4 (2026-12-02, read-only studies; nothing here is built yet)
+- `docs/tt/resident-r3-moe.md`: the routed MoE reads the demo's bfloat4_b experts in place. Per chip and bank, one expert's gate/up piece is one
+  contiguous 230,400 B run and its down slice one 115,200 B run; the engine's reader can compute those addresses at run time from an on-device
+  routing record; each bank's 4 streamers split an expert's 15 blocks. Estimate: about 1.5 ms per token for the MoE half (router, shared expert,
+  routed experts on the worst chip of each layer). `r3_verify_layout.py` prints the packer's tile map from tagged CPU tensors.
+  Measured since: real routing (Ref A's trace, 5,000 tokens x 48 layers) puts on average 4.19 of a token's 10 experts on the busiest chip of a
+  layer (uniform routing: 4.18) and 2.78 per layer on the busiest chip over a whole token; the R1 Flash-Next streamer kernels use 41.7 KB of
+  the 69 KB kernel config buffer (default `bh_hal_tensix.cpp:44`), so a MoE stage has room.
+  The R1 padding of the shared expert (640 -> 4096) streams about 0.69 ms of zeros per token; R3 replaces it with an unpadded TP/4 slice.
+- `docs/tt/resident-r2-hc.md`: hyper-connections (4 x 2560 residual, low-rank 320 read, injection scalars, final mixer) and the PLE. The
+  recommended design keeps each chip's slice of the residual on its streamers and needs 3 hub rounds per half-layer (291 per token, today 96);
+  the alternative replicates the `up` weights to save one round. The choice waits for the measured round latency (D0: timelines of the
+  48-layer skeleton, `tests/e0_bringup.py paged --timeline`).
+- R4 (QSA) is close to the 27B's gated attention (24 query heads, head 256, partial rotary 0.25, sigmoid output gate); the differences are 2 KV
+  heads (one per chip pair) and the indexer that picks 2,048 of the past tokens beyond 2,048.

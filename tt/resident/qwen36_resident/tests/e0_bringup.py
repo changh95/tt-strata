@@ -106,7 +106,8 @@ def shuffled_tables(users, max_pos, block=64, slack=1.5, seed=0):
 
 
 def run_paged(
-    mesh, layers, steps, batches, interval=4, max_pos=1024, start=37, spread=61, copies=None, ref=True, time_steps=0
+    mesh, layers, steps, batches, interval=4, max_pos=1024, start=37, spread=61, copies=None, ref=True, time_steps=0,
+    timeline=False,
 ):
     """paged vs contiguous KV with random weights: bit-identical x after every step (see the module doc).
     copies: (gdn, attn, mlp) weight copies (default one per layer); users start at start + spread * u"""
@@ -126,6 +127,8 @@ def run_paged(
         got, step_ms = {}, {}
         for mode in ("contiguous", "paged"):
             kw = dict(kv_pool_blocks=blocks, block_tables=tables) if mode == "paged" else {}
+            if timeline and B == 1:  # tt-strata: the streamers' and hubs' per-layer / per-round timelines (tests/dfl_e2.py readers)
+                kw["timeline"] = True
             t0 = time.time()
             model = ResidentModel(mesh, d, w, sts if B > 1 else sts[0], layers, interval, **kw)
             build_s = time.time() - t0
@@ -155,6 +158,14 @@ def run_paged(
                 ttnn.synchronize_device(mesh)
                 step_ms[mode] = (time.time() - t0) / time_steps * 1e3
                 model.release_trace()
+                if kw.get("timeline"):
+                    from qwen36_resident.tests.dfl_e2 import read_timeline, summarize_hub, summarize_timeline
+                    model.step(toks[0])
+                    ttnn.synchronize_device(mesh)
+                    tl = summarize_timeline(read_timeline(model, layers, interval), layers, interval, step_ms[mode])
+                    hub = summarize_hub(model, layers, interval, tl["tick_ms"])
+                    print(f"timeline B={B} {mode}: {json.dumps(tl)} hub {json.dumps(hub)}", flush=True)
+                    rows.append(dict(B=B, mode=mode, timeline=tl, hub=hub))
             print(
                 f"paged-test B={B} {mode}: build {build_s:.1f} s"
                 + (f", traced step {step_ms[mode]:.3f} ms" if time_steps else ""),
@@ -362,6 +373,7 @@ def main():
     ap.add_argument("--copies", help="gdn,attn,mlp weight copies (paged; default one per layer)")
     ap.add_argument("--no-ref", action="store_true")
     ap.add_argument("--time-steps", type=int, default=0)
+    ap.add_argument("--timeline", action="store_true", help="tt-strata: paged mode, batch 1: per-layer and per-round timelines after the timing")
     ap.add_argument("--verify", action="store_true", help="paged: also the verify (MTP) model")
     a = ap.parse_args()
     faulthandler.dump_traceback_later(300, repeat=True, file=sys.stderr)
@@ -381,6 +393,7 @@ def main():
                 copies=tuple(int(c) for c in a.copies.split(",")) if a.copies else None,
                 ref=not a.no_ref,
                 time_steps=a.time_steps,
+                timeline=a.timeline,
             )
             if a.verify:
                 res += run_paged_verify(mesh, a.layers, a.steps, max_pos=a.max_pos, start=a.start)

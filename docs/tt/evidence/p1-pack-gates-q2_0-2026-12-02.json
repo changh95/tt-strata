@@ -1,0 +1,24 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1: gates for Strata's Q2_0 pack on T2 (G6, G7 with and without MTP 4); G5 records and G9 with MTP follow",
+ "host": "T2 QuietBox 2 (4 Blackhole chips, 1x4 line); weights: ISTA GSQ-RCO Q2_0 pack through tt/quant/pack_source.py (routed experts requantized to bfloat4_b on the device), prefill slab 2048, pinned uploads off",
+ "thermal": "every run started below 50 C (tt/tools/thermal_log.py); chip max 62.6 (G6) / 70.7 (G7 base) / 67.6 C (G7 MTP 4); no thermal trip; AICLK minimum 800 MHz is the idle clock between requests",
+ "G6": {
+  "what": "teacher-forced quality set (data/quant_quality/v1, 4,995 positions) on the device against Ref A' (the same pack, float32 CPU forward: tt/ref/ref_a.py --pack)",
+  "command": "strata-tt-engine ... --pack PACK --replay-gate report --score data/quant_quality/v1/set.ids.json --score-out strata-data/ref/t2-pack-q2_0-quality.tsv; tools/quant_quality.py compare --segments ref-a-prime-q2_0-quality.tsv t2-pack-q2_0-quality.tsv",
+  "result": {"all": {"top1": "90.13%", "mean_kl": 0.08444, "kl_p99": 1.3425, "ppl_device": 4.762, "ppl_ref_a_prime": 4.467},
+             "code": ["95.60%", 0.03581, 2.170, 2.112], "docs": ["82.68%", 0.09776, 10.690, 10.429], "english": ["89.39%", 0.03666, 4.704, 4.558],
+             "multilingual": ["94.99%", 0.02527, 2.826, 2.813], "agent": ["87.99%", 0.22670, 7.942, 6.296],
+             "segment_columns": ["top1", "mean_kl", "ppl_device", "ppl_ref_a_prime"]},
+  "pack_vs_original": "Ref A' against Ref A (the pack's own error, CPU float32 both): top-1 80.18%, mean KL 0.320, PPL 4.467 vs 4.030",
+  "reading": "the device follows its own reference (the pack) more closely than it followed the original model (87.37% / 0.142 on the original checkpoint); the remaining gap is the device's bfloat4_b requantization of the pack's experts. The agent segment shows the widest gap (PPL 7.94 vs 6.30)."
+ },
+ "G7": {
+  "what": "GSM8K first 50, greedy, non-thinking template, up to 1,024 new tokens (tt/tools/engine_gsm8k.py, tt/ref/gsm8k.py score)",
+  "base": "49 of 50 in 416 s; the miss gsm8k-012 (answer 12, gold 13, ended by itself after 344 tokens), the same item the original checkpoint missed",
+  "mtp4": "50 of 50 in 198 s (2.1x less wall-clock for the 50 requests, prefill included)",
+  "mtp_agreement_vs_base": "31 of 50 answers token-identical to the MTP-off run; the other 19 leave it at token 15 at the earliest (median 143); 15,884 vs 16,809 generated tokens",
+  "gate": "pass (MTP >= base - 2, ADR-018: agreement reported)",
+  "raw": "strata-data/ref/t2-pack-q2_0-g7-{base,mtp4}-gsm8k50-answers.jsonl, strata-data/probes/p1/g7-*"
+ }
+}
