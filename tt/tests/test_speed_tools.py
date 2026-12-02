@@ -52,7 +52,8 @@ def test_profiler_csv_is_summed_per_chip_trace_kind_and_op(tmp_path):
     rows = []
     for sess in (1, 2):
         rows += [[1, 7, sess, 0, "Matmul", 1000, 100], [2, 7, sess, 0, "AllGatherAsync", 3000, 50], [3, 9, sess, 0, "Matmul", 500, 10],
-                 [4, 99, sess, 0, "Prefill", 1, 1]]
+                 [4, 99, sess, 0, "Prefill", 1_000_000, 1], [5, 99, sess, 0, "AllGatherAsync", 500_000, 1]]
+    rows.append([6, "", "", 0, "Untraced", 2_000_000, 0])
     with f.open("w", newline="") as h:
         w = csv.writer(h)
         w.writerow(cols)
@@ -60,4 +61,9 @@ def test_profiler_csv_is_summed_per_chip_trace_kind_and_op(tmp_path):
     out = DP.analyze_device_csv(f, head_ids=["MeshTraceId(9)"], tail_ids=[7])
     c = out["chips"]["0"]
     assert c["TAIL"]["replays"] == 2 and c["TAIL"]["kernel_ms_median"] == 0.004 and c["HEAD"]["kernel_ms_median"] == 0.0005
-    assert c["ccl_ms_per_token"] == 0.003 and c["all_ops_ms_per_token"] == 0.0045 and out["other_trace_rows"] == {"99": 2}
+    assert c["ccl_ms_per_token"] == 0.003 and c["all_ops_ms_per_token"] == 0.0045 and out["other_trace_rows"] == {"99": 4}
+    pf = out["prefill"]["0"]
+    t = pf["traces"]["99"]
+    assert t["replays"] == 2 and t["kernel_ms_median"] == 1.5 and t["kernel_ms_total"] == 3.0 and t["ops_per_replay"] == 2
+    assert t["ccl_ms_per_replay"] == 0.5 and t["top_ops"][0]["op"] == "Prefill"
+    assert pf["untraced"]["ops"] == 1 and pf["untraced"]["kernel_ms"] == 2.0

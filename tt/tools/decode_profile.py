@@ -12,6 +12,10 @@ Run it with the demo's python, on cores 1-7 and 9-15, with nothing else on the c
   `ttnn.ReadDeviceProfiler`, `cpp_device_perf_report.csv`; tt_metal/llrt/rtoptions.cpp:1057-1069, ttnn-nanobind/device.cpp:765-781,
   profiler_analysis.cpp:670-687). Per chip it sums device kernel time by op over the HEAD and TAIL replays of the request and per replay. The
   profiler rebuilds kernels with markers and syncs on each read, so its wall-clock numbers are not the unprofiled speed; take those from host timing.
+- Prefill (always): the demo's own per-request record (`Qwen38ChatCompletion.as_dict`, qwen38_chat_session.py:620-680: prefill seconds, slab,
+  chunk and tail replays, the slabs' host prepare / upload / wait ms) and the time of every prefill progress callback. With the profiler, the
+  prefill traces (every trace that is not HEAD or TAIL) are summed per trace and replay, and ops outside any trace are counted. Use
+  `--tokens 1` and a long `--prompt-name` to look at prefill alone.
 The engine refuses the profiler variables; this tool sets `STRATA_ENGINE_PROFILE=1`, the only way past that check (tt/engine/engine_demo.py).
 """
 from __future__ import annotations
@@ -109,7 +113,7 @@ def analyze_device_csv(path: Path, head_ids, tail_ids) -> dict:
         op = r.get(key_op) or "?"
         by_op[(dev, kind)][op]["n"] += 1
         by_op[(dev, kind)][op]["kernel_ns"] += num(r.get(key_dur))
-    out: dict = {"rows": len(rows), "other_trace_rows": dict(other_traces), "chips": {}}
+    out: dict = {"rows": len(rows), "other_trace_rows": dict(other_traces), "chips": {}, "prefill": prefill_traces(rows, kinds, key_trace, key_sess, key_dev, key_dur, key_op, num)}
     for (dev, kind, _t, _s), v in by_replay.items():
         c = out["chips"].setdefault(str(dev), {"HEAD": [], "TAIL": []})
         c[kind].append(v)
@@ -130,6 +134,46 @@ def analyze_device_csv(path: Path, head_ids, tail_ids) -> dict:
         c["ops"] = ops[:60]
         c["ccl_ms_per_token"] = round(sum(o["ms_per_replay"] for o in ops if o["ccl"]), 4)
         c["all_ops_ms_per_token"] = round(sum(o["ms_per_replay"] for o in ops), 4)
+    return out
+
+
+def prefill_traces(rows, kinds, key_trace, key_sess, key_dev, key_dur, key_op, num) -> dict:
+    """Per chip: the traces that are neither HEAD nor TAIL (the prefill slabs and chunks, the MTP passes), kernel time per replay and their
+    top ops, and the ops run outside any trace."""
+    per = defaultdict(lambda: defaultdict(lambda: {"kernel_ns": 0.0, "ops": 0}))
+    ops = defaultdict(lambda: defaultdict(lambda: {"n": 0, "kernel_ns": 0.0}))
+    untraced = defaultdict(lambda: defaultdict(lambda: {"n": 0, "kernel_ns": 0.0}))
+    for r in rows:
+        t = (r.get(key_trace) or "").strip()
+        dev = str(r.get(key_dev))
+        op = r.get(key_op) or "?"
+        ns = num(r.get(key_dur))
+        if not t:
+            untraced[dev][op]["n"] += 1
+            untraced[dev][op]["kernel_ns"] += ns
+            continue
+        if t in kinds:
+            continue
+        per[(dev, t)][r.get(key_sess)]["kernel_ns"] += ns
+        per[(dev, t)][r.get(key_sess)]["ops"] += 1
+        ops[(dev, t)][op]["n"] += 1
+        ops[(dev, t)][op]["kernel_ns"] += ns
+    out: dict = {}
+    for (dev, t), sessions in per.items():
+        reps = list(sessions.values())
+        n = len(reps)
+        top = sorted(({"op": op, "per_replay": round(v["n"] / n, 2), "ms_per_replay": round(v["kernel_ns"] / n / 1e6, 4), "ccl": any(c in op for c in CCL)}
+                      for op, v in ops[(dev, t)].items()), key=lambda o: -o["ms_per_replay"])
+        out.setdefault(dev, {"traces": {}, "untraced": {}})["traces"][t] = {
+            "replays": n, "kernel_ms_total": round(sum(x["kernel_ns"] for x in reps) / 1e6, 3),
+            "kernel_ms_median": round(statistics.median(x["kernel_ns"] for x in reps) / 1e6, 4),
+            "ops_per_replay": round(statistics.median(x["ops"] for x in reps)), "top_ops": top[:25],
+            "ccl_ms_per_replay": round(sum(o["ms_per_replay"] for o in top if o["ccl"]), 4)}
+    for dev, by_op in untraced.items():
+        c = out.setdefault(dev, {"traces": {}, "untraced": {}})
+        c["untraced"] = {"ops": sum(v["n"] for v in by_op.values()), "kernel_ms": round(sum(v["kernel_ns"] for v in by_op.values()) / 1e6, 3),
+                         "top_ops": sorted(({"op": op, "n": v["n"], "kernel_ms": round(v["kernel_ns"] / 1e6, 3)} for op, v in by_op.items()),
+                                           key=lambda o: -o["kernel_ms"])[:25]}
     return out
 
 
@@ -190,6 +234,14 @@ def main(argv: list[str]) -> int:
         setattr(obj, name, timed)
     for s in STEPS:
         wrap(chain, s)
+    completions: list[dict] = []
+    session_complete = backend.session.complete
+
+    def complete(*a, **k):
+        c = session_complete(*a, **k)
+        completions.append(c.as_dict() if hasattr(c, "as_dict") else {})
+        return c
+    backend.session.complete = complete
     report["head_trace_ids"] = list(getattr(chain, "head_trace_ids", []) or [])
     report["tail_trace_ids"] = list(getattr(chain, "tail_trace_ids", []) or [])
 
@@ -200,9 +252,11 @@ def main(argv: list[str]) -> int:
     class Hk:
         def __init__(self):
             self.times = []
+            self.t0 = time.monotonic()
+            self.progress = []
 
         def on_progress(self, done, total):
-            pass
+            self.progress.append((round(time.monotonic() - self.t0, 4), done, total))
 
         def on_token(self, t):
             self.times.append(time.monotonic())
@@ -215,6 +269,8 @@ def main(argv: list[str]) -> int:
             hk = Hk()
             res = backend.generate(GenRequest(max_new=ns.tokens, ids=list(ids), sampling=None, keys={}), hk)
             report[f"request_{rep}"] = {"finish": res.finish, "drafts_accepted": res.drafts_accepted, "drafts_offered": res.drafts_offered,
+                                        "demo": completions[-1] if completions else None, "prefill_progress_s": hk.progress,
+                                        "first_token_s": round(hk.times[0] - hk.t0, 4) if hk.times else None,
                                         **summarize_steps(calls, hk.times)}
             backend.session.reset()
         if ns.device_profiler:
