@@ -442,6 +442,36 @@ void kernel_main() {
     // stage 1 of iteration i: its tail / KV reads and q (role 1: its KV blocks after q); stage 2: M and the children's
     // partials. O-2 runs stage 1 of the layer's next user before stage 2 of this one (the compute's order)
     uint32_t vraw_base = 0;  // (S0-9 plain rows: the tail's cb_vraw tile set of the user / layer, for bfp2_encode_row)
+    // R4.3c: this worker's compressed tile rows of layer l's copy, the next ones up to row `upto` of its share (rows qsa_r0 ..), in
+    // batches that never cross cb_comp's end (comp_at: the CB position in rows, comp_done: the share's rows read this layer)
+    uint32_t comp_at = 0, comp_done = 0, comp_layer = ~0u;
+    auto comp_rows = [&](uint32_t l, uint32_t upto) {
+        if (comp_layer != l) {
+            comp_layer = l;
+            comp_done = 0;
+        }
+        while (comp_done < upto) {
+            uint32_t b = upto - comp_done;
+            b = b < kCompBatch ? b : kCompBatch;
+            b = b < kCompRows - comp_at ? b : kCompRows - comp_at;
+            cb_reserve_back(cb_comp, b * kIt);
+            const uint32_t l1 = get_write_ptr(cb_comp);
+            for (uint32_t r = 0; r < b; r++) {
+                const uint32_t row = (l % copies) * qsa_T + qsa_r0 + comp_done + r;
+                for (uint32_t t = 0; t < kIt; t++) {
+                    const uint8_t noc = dual && (t & 1) ? other_noc : noc_index;
+                    noc_async_read_page(row * kIt + t, qsa_comp, l1 + (r * kIt + t) * kTile, 0, noc);
+                }
+            }
+            noc_async_read_barrier();
+            if (dual) {
+                noc_async_read_barrier(other_noc);
+            }
+            cb_push_back(cb_comp, b * kIt);
+            comp_done += b;
+            comp_at = (comp_at + b) % kCompRows;
+        }
+    };
     auto stage1 = [&](uint32_t i, bool rest) {
         if (rest) {
             if (kQsa && qsa_sp) {
@@ -717,19 +747,14 @@ void kernel_main() {
             }
         }
         mark(l, 0);
+        if (kQsa && role == 1) {
+            comp_rows(l, qsa_n < kCompRows ? qsa_n : kCompRows);  // (R4.3c: while q is made)
+        }
         noc_semaphore_wait_min(q_sem, i + 1);
         mark(l, 1);
         push_resident(cb_q, kQT);
         if (kQsa && role == 1) {
-            // (R4.2a: this worker's compressed tile rows of the layer copy, for the scores)
-            for (uint32_t j = qsa_r0; j < qsa_r0 + qsa_n; j++) {
-                cb_reserve_back(cb_comp, kIt);
-                for (uint32_t t = 0; t < kIt; t++) {
-                    noc_async_read_page(((l % copies) * qsa_T + j) * kIt + t, qsa_comp, get_write_ptr(cb_comp) + t * kTile);
-                }
-                noc_async_read_barrier();
-                cb_push_back(cb_comp, kIt);
-            }
+            comp_rows(l, qsa_n);  // (R4.3c: the rest of the layer's compressed rows)
             mark(l, 4);
         }
     };

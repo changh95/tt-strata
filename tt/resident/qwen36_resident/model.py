@@ -2260,7 +2260,7 @@ class ResidentModel:
                     # (R4.2a: the compressed tile rows on every worker, two in flight; the scalers on the workers and the
                     # leader; the 4-tile scratch on the leader and the tail; the leader's index query rows and weight; the
                     # workers' score tiles)
-                    + [cb(57, work_grid, 2 * QID // TILE), cb(61, attn_grid, 4)]
+                    + [cb(57, work_grid, 8 * QID // TILE), cb(61, attn_grid, 4)]  # (R4.3c: 8 compressed rows, kCompRows)
                     # (R4.2c: a chunk worker's per-layer mask of its last listed tile, and its tile count)
                     + [cb(22, chunk_grid, 2)]
                     + [cb(62, prep_grid, QID // TILE), cb(63, prep_grid, QID // TILE)]

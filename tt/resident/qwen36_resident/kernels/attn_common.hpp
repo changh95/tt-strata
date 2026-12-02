@@ -428,6 +428,9 @@ static_assert(!kQsa || kChunkWorkers + 1 == kSelSlots, "R4.2b: 31 chunk workers 
 // row P as this step writes it, which a chunk worker's DRAM read would miss. cb_qsc tile 3 word 0: the step is sparse (for the
 // leader compute).
 constexpr uint32_t kQscFlag = 3;
+// R4.3c (kQsa): a chunk worker's compressed tile rows read in batches of up to kCompBatch rows (one barrier a batch, both NOCs), the
+// first kCompRows of them before q arrives (they do not depend on it); cb_comp holds kCompRows rows, a batch never crosses its end
+constexpr uint32_t kCompRows = 8, kCompBatch = 4;
 // R4.3b (kQsa): a chunk worker reads each [V | K] row whole (one kQsaRow read, not two halves) into cb_kvrm — 32 rows of a position
 // tile, row-major, 2 Dt pages — and compute tilizes 2 Dt tiles wide into cb_k: per position tile j its V tiles at j 2 Dt .., its K
 // tiles at j 2 Dt + Dt .. (kKvStride); the scores and the PV take that stride, cb_v is not used. The tail keeps the halves (krm / vrm).
