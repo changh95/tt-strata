@@ -1,0 +1,211 @@
+From cc453a5087a4ee690bda0d8b45350cf1fded6139 Mon Sep 17 00:00:00 2001
+From: Hyunggi Chang <hyunggi.chang95@gmail.com>
+Date: Wed, 2 Dec 2026 23:41:47 +0900
+Subject: [PATCH 4/9] qwen38 prefill slab tests: the served multi-form
+ schedules end to end on the fakes
+
+The multi-form driver runs every schedule the served prompts take (a 2048-row
+slab then one 128-row chunk; the slab record document's 2,227 rows; 2048 +
+1024 + 512 + 128-row chunks + the 32-row tail; the 32K prompt's 15 slabs, one
+1024 and the chunks), from 32-aligned and unaligned starts and twice on one
+driver, and checks the plan, each replay's trace, the uploads, the resets and
+the hand-off from the generic state, the verified traces and the timing. With
+MTP, every slab of any form writes its own rows' tokens one position ahead.
+Qwen38TracedChain.chunk_prefill hands the generic state and every slab form
+with its trace to the driver, and trace_ids lists them all. 23 of these fail on
+the state-rebinding loop b2e34812582 fixed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_ttnn_prefill_slab_no_device.py | 158 +++++++++++++++---
+ 1 file changed, 133 insertions(+), 25 deletions(-)
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+index c2950f8115a..2a7e17b0857 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+@@ -834,48 +834,156 @@ FORM_STATES = {rows: SimpleNamespace(rows=rows) for rows in FORMS}
+ FORM_TRACES = {2048: 30, 1024: 31, 512: 32}
+ 
+ 
+-@pytest.mark.parametrize("count", [100, 600, 1000, 1700, 2048 + 1024 + 512 + 3 * 128 + 31, 4000, 3 * 2048 + 1024 + 7])
+-def test_driver_runs_each_slab_form_largest_first_then_the_chunks(prefill_fakes, count: int) -> None:
+-    """Several slab forms: the largest while the rows allow, then each smaller form, then the 128-row and 32-row
+-    chunks; each slab replays its own form's trace, and only the forms a prefill uses are reset and verified."""
+-
+-    log = prefill_fakes.log
+-    tokens = list(range(1000, 1000 + count))
+-    prefill = driver_module.Qwen38ChunkPrefill(
++# The schedules the served prompts take: a 2048-row slab then exactly one 128-row chunk, the start-up replay's slab
++# record ``document`` (2,227 prefill rows: a slab, a 128-row chunk, a 32-row chunk and the tail), every form then the
++# chunks (the 4K speed prompt's 3,999 rows), and the 32K prompt's 32,054 rows (15 large slabs, one 1024, the chunks).
++MULTI_FORM_COUNTS = [
++    100,
++    600,
++    1000,
++    1700,
++    2048 + 128,
++    2227,
++    2048 + 1024 + 512 + 3 * 128 + 31,
++    3999,
++    3 * 2048 + 1024 + 7,
++]
++
++
++def _multi_form_prefill(prefill_fakes, *, traced: bool = True, **kwargs):
++    return driver_module.Qwen38ChunkPrefill(
+         prefill_fakes.model,
+         "mesh",
+         "state",
+         STATES[32],
+-        1,
++        1 if traced else None,
+         forced_step=prefill_fakes.forced_step,
+         long_chunk_state=STATES[128],
+-        long_chunk_trace_id=2,
++        long_chunk_trace_id=2 if traced else None,
+         slab_state=FORM_STATES[2048],
+-        slab_trace_id=FORM_TRACES[2048],
+-        extra_slabs=[(FORM_STATES[1024], FORM_TRACES[1024]), (FORM_STATES[512], FORM_TRACES[512])],
++        slab_trace_id=FORM_TRACES[2048] if traced else None,
++        extra_slabs=[(FORM_STATES[rows], FORM_TRACES[rows] if traced else None) for rows in (1024, 512)],
++        **kwargs,
+     )
+-    result = prefill.run(tokens, start_position=0, ple_context=None)
+-    slabs = driver_module.slab_plan(count, FORMS)
+-    long = (count - sum(slabs)) // 128
+-    short = math.ceil((count - sum(slabs) - long * 128) / 32)
++
++
++def _check_multi_form_run(log, prefill, result, tokens, start: int, *, traced: bool = True) -> None:
++    """The plan, every replay's form, the uploads landing in the state each chunk was prepared for, the resets from
++    the generic state, the verified traces, the timing and the hand-off of one multi-form prefill."""
++
++    count = len(tokens)
++    aligned = driver_module.alignment_steps(start, count)
++    remaining = count - aligned
++    slabs = driver_module.slab_plan(remaining, FORMS)
++    long = (remaining - sum(slabs)) // 128
++    short = math.ceil((remaining - sum(slabs) - long * 128) / 32)
+     plan = slabs + [128] * long + [32] * short
++    assert [call[1] for call in log if call[0] == "forced_step"] == tokens[:aligned]  # the alignment steps first
+     assert [call[1] for call in log if call[0] == "prepare"] == plan
+-    assert [token for call in log if call[0] == "prepare" for token in call[2]][:count] == tokens
+-    assert [call[1] for call in log if call[0] == "replay"] == [FORM_TRACES[rows] for rows in slabs] + [2] * long + [
+-        1
+-    ] * short
++    assert [token for call in log if call[0] == "prepare" for token in call[2]][:remaining] == tokens[aligned:]
++    # each chunk's rows land in the state of its own form, in plan order
++    assert [call[1] for call in log if call[0] == "upload"] == plan
++    rows_of = {**{rows: FORM_TRACES[rows] for rows in FORMS}, 128: 2, 32: 1}
++    if traced:
++        assert [call[1] for call in log if call[0] == "replay"] == [rows_of[rows] for rows in plan]
++        assert [call[1] for call in log if call[0] == "eager"] == []
++    else:
++        assert [call[1] for call in log if call[0] == "eager"] == plan
+     used = [rows for rows in FORMS if rows in slabs]
+     # every reset seeds a chunk state from the generic state the driver was given (never a slab state)
+     assert [call[1:] for call in log if call[0] == "reset"] == [
+         ("state", rows) for rows in [32] + ([128] if slabs or long else []) + used
+     ]
+-    assert prefill.state == "state" and log[-2][:2] == ("finish", 32)
+-    assert [call[1] for call in log if call[0] == "verify"] == [1] + ([2] if slabs or long else []) + [
+-        FORM_TRACES[rows] for rows in used
+-    ]
++    if traced:
++        assert [call[1] for call in log if call[0] == "verify"] == [1] + ([2] if slabs or long else []) + [
++            FORM_TRACES[rows] for rows in used
++        ]
++    assert prefill.state == "state" and log[-2:] == [("finish", 32, start + count), ("synchronize",)]
+     timing = result.timing
+     assert timing.slab_sizes == tuple(slabs) and timing.slabs == len(slabs) and timing.slab_rows == 2048
+-    assert (timing.long_chunks, timing.chunks) == (long, short) and result.position == count
++    assert (timing.long_chunks, timing.chunks, timing.alignment_steps) == (long, short, aligned)
++    assert len(timing.slab_prepare_ms) == len(timing.slab_wait_ms) == len(slabs) and result.position == start + count
++
++
++@pytest.mark.parametrize("start", [0, 5])
++@pytest.mark.parametrize("count", MULTI_FORM_COUNTS)
++def test_driver_runs_each_slab_form_largest_first_then_the_chunks(prefill_fakes, count: int, start: int) -> None:
++    """Several slab forms: the largest while the rows allow, then each smaller form, then the 128-row and 32-row
++    chunks; each slab replays its own form's trace, and only the forms a prefill uses are reset and verified."""
++
++    tokens = list(range(1000, 1000 + count))
++    prefill = _multi_form_prefill(prefill_fakes)
++    result = prefill.run(tokens, start_position=start, ple_context=None)
++    _check_multi_form_run(prefill_fakes.log, prefill, result, tokens, start)
++    # a second prompt on the same driver runs the same way (no state left from the first)
++    prefill_fakes.log.clear()
++    result = prefill.run(tokens, start_position=start, ple_context=None)
++    _check_multi_form_run(prefill_fakes.log, prefill, result, tokens, start)
++
++
++def test_driver_32k_prompt_runs_fifteen_large_slabs_one_1024_and_the_chunks(prefill_fakes) -> None:
++    tokens = list(range(1000, 1000 + 32054))
++    prefill = _multi_form_prefill(prefill_fakes)
++    result = prefill.run(tokens, start_position=0, ple_context=None)
++    _check_multi_form_run(prefill_fakes.log, prefill, result, tokens, 0)
++    assert result.timing.slab_sizes == (2048,) * 15 + (1024,) and result.timing.long_chunks == 2
++
++
++@pytest.mark.parametrize("count", [2048 + 128, 2227, 3999])
++def test_traced_multi_form_prefill_with_mtp_writes_each_slab_its_own_rows(prefill_fakes, count: int) -> None:
++    """With drafting, every slab of any form writes its rows' MTP tokens (one position ahead) into the 128-row twin's
++    slab form before its own trace replays; the chunks after write theirs through the 128-row and 32-row forms."""
++
++    written = []
++    long_mtp = SimpleNamespace(
++        rows=128,
++        slab_rows=2048,
++        reset_chunk=lambda: written.append(("reset-long",)),
++        write_slab_tokens=lambda model, ids, features=None: written.append(("slab", len(ids), ids[0], ids[-1])),
++        write_tokens=lambda model, ids, features=None: written.append(("long", len(ids), ids[0])),
++    )
++    mtp = SimpleNamespace(
++        rows=32,
++        reset_chunk=lambda: written.append(("reset",)),
++        write_tokens=lambda model, ids, features=None: written.append(("short", len(ids), ids[0])),
++        finish_chunk=lambda model, prefilled: written.append(("finish", prefilled)),
++    )
++    tokens = list(range(1000, 1000 + count))
++    prefill = _multi_form_prefill(prefill_fakes, mtp=mtp, long_mtp=long_mtp)
++    result = prefill.run(tokens, start_position=0, ple_context=None, following_token=7)
++    _check_multi_form_run(prefill_fakes.log, prefill, result, tokens, 0)
++    slabs = driver_module.slab_plan(count, FORMS)
++    offsets = [sum(slabs[:index]) for index in range(len(slabs))]
++    assert [entry for entry in written if entry[0] == "slab"] == [
++        ("slab", rows, 1000 + offset + 1, 1000 + offset + rows) for rows, offset in zip(slabs, offsets)
++    ]
++    assert written[:2] == [("reset",), ("reset-long",)] and written[-1] == ("finish", count)
++
++
++def test_the_chain_hands_every_slab_form_to_the_driver(prefill_fakes) -> None:
++    """``Qwen38TracedChain.chunk_prefill``: the generic state, the largest slab and the smaller forms with their traces
++    reach the driver, and ``trace_ids`` lists every slab trace."""
++
++    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
++
++    chain = object.__new__(session_module.Qwen38TracedChain)
++    chain.construction = SimpleNamespace(builder=SimpleNamespace(mesh_device="mesh"))
++    chain.built_target = SimpleNamespace(model=prefill_fakes.model)
++    chain.state = "state"
++    chain.chunk_state, chain.chunk_trace_id, chain.chunk_gdn_step_anchor = STATES[32], 1, False
++    chain.long_chunk_state, chain.long_chunk_trace_id = STATES[128], 2
++    chain.slab_state, chain.slab_trace_id = FORM_STATES[2048], FORM_TRACES[2048]
++    chain.extra_slab_states = (FORM_STATES[1024], FORM_STATES[512])
++    chain.extra_slab_trace_ids = (FORM_TRACES[1024], FORM_TRACES[512])
++    chain.mtp = None
++    chain.head_trace_ids, chain.tail_trace_ids = [10, 11], [12, 13]
++    tokens = list(range(1000, 1000 + 3999))
++    result = chain.chunk_prefill(tokens, start_position=0, ple_context=None, forced_step=prefill_fakes.forced_step)
++    assert result.timing.slab_sizes == (2048, 1024, 512) and result.position == 3999
++    replays = [call[1] for call in prefill_fakes.log if call[0] == "replay"]
++    assert replays == [30, 31, 32, 2, 2, 2, 1]
++    assert [call[1] for call in prefill_fakes.log if call[0] == "reset"] == ["state"] * 5
++    assert chain.trace_ids() == [10, 11, 12, 13, 1, 2, 30, 31, 32]
+ 
+ 
+ def test_driver_runs_the_smaller_forms_eagerly_with_the_mtp_slab_form(prefill_fakes) -> None:
+-- 
+2.43.0
+

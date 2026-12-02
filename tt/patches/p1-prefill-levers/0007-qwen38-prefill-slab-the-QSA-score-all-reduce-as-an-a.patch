@@ -1,0 +1,589 @@
+From d8f102d6c079b2efbe9ef19ed1bff563afe41f6e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 00:34:02 +0900
+Subject: [PATCH 7/9] qwen38 prefill slab: the QSA score all-reduce as an
+ all-gather and one fused merge (qsa_slab_score_merge, opt-in)
+
+Each QSA layer of a slab reduces its 512-row score blocks over TP with
+ttnn.all_reduce, whose composite on these ROW_MAJOR rows is all_broadcast,
+concat, tilize, moreh_sum and untilize, then adds the block's mask: per block on
+T2 about 1.2 ms (AllBroadcast 570 us, ConcatCodegen 184, Tilize 190, MorehSum
+96, Untilize 81, the add 105), about 58 ms per 2048-row slab over 48 blocks.
+
+With QWEN38_FUSED=qsa_slab_score_merge the block runs as the decode runs its
+one row (qsa_score_merge): the local score rows as 2 KB pages all-gathered over
+TP, then one fused program that sums the four devices' pages in moreh_sum's
+order and adds the mask (NearestEven), bitwise the composite and the add.
+score_merge_rows reuses score_merge's compute with new reader/writer kernels
+(JIT-compiled demo kernels, no tt-metal rebuild) that split the work over
+(row, chunk) units across the grid, where score_merge splits the chunks alone
+(8 units for a 512-row block). Registered BITWISE and opt-in; off, the slab is
+unchanged. tests/test_qsa_block_device.py::test_slab_score_merge_against_all_reduce
+checks the fused and the composed merge bitwise against the all_reduce and the
+add on the device.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../qwen38_flash_next/docs/PREFILL.md         |   5 +
+ .../tests/test_qsa_block_device.py            |  47 +++++++
+ .../tests/test_ttnn_prefill_slab_no_device.py | 129 +++++++++++++++++-
+ .../ttnn/fused/qsa_block/__init__.py          |  91 ++++++++++++
+ .../kernels/score_merge_units_reader.cpp      |  54 ++++++++
+ .../kernels/score_merge_units_writer.cpp      |  31 +++++
+ .../blackhole/qwen38_flash_next/ttnn/qsa.py   |  62 +++++++--
+ 7 files changed, 402 insertions(+), 17 deletions(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/kernels/score_merge_units_reader.cpp
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/kernels/score_merge_units_writer.cpp
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+index 37dc3fbdc36..5c47c8719df 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+@@ -33,6 +33,11 @@ call.
+ With `--mtp` the MTP layer's rows run inside the slab body as ROWS / 128 slices of the 128-row form, so its KV rows
+ land where the 128-row chunks would write them.
+ 
++`QWEN38_FUSED=qsa_slab_score_merge` (opt-in) runs each QSA layer's 512-row score blocks as the decode does its one
++row: the local score pages all-gathered over TP and one fused merge (moreh_sum's device order, then the mask add,
++`ttnn/fused/qsa_block.score_merge_rows`) instead of the `all_reduce` composite (all_broadcast, concat, tilize,
++moreh_sum, untilize) and the add. Bitwise the same scores.
++
+ ### The padded slab
+ 
+ `QWEN38_SLAB_PAD=1` (read when the slab states are allocated; off by default) captures a second, padded trace of every
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_device.py
+index b336fa3c0f1..5f1ec61d268 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_qsa_block_device.py
+@@ -290,3 +290,50 @@ def test_score_blocks_rows_against_all_reduce(mesh_device, rows):
+             cached = assert_program_cache_stable(mesh_device, cached)
+         finally:
+             _free(owned)
++
++
++# The prefill slab's 512-row score blocks (qsa_slab_score_merge, opt-in): the all_gather of the local score pages and
++# the many-row merge against the all_reduce composite and the add the slab runs without it.
++
++
++@pytest.mark.parametrize("mesh_device", [(1, 4)], indirect=True)
++@pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
++@pytest.mark.parametrize("rows", [qsa.SLAB_SCORE_BLOCK_ROWS])
++def test_slab_score_merge_against_all_reduce(mesh_device, rows):
++    entry = fused.kernel("qsa_slab_score_merge")
++    assert entry.tolerance == fused.BITWISE, f"{entry.name}: tolerance {entry.tolerance}"
++    contract = Qwen38MeshContract(tuple(int(device_id) for device_id in mesh_device.get_device_ids()))
++    mask_host = _position_rows(rows, "indexer_neg_mask")
++    pages = BLOCKS // qsa.SCORE_GATHER_PAGE
++    cached = None
++    for seed in (961, 962):
++        rng = torch.Generator().manual_seed(seed)
++        scores = torch.randn(1, DIES, rows, BLOCKS, generator=rng).to(torch.bfloat16)
++        owned = []
++        try:
++            mask = upload(mesh_device, mask_host, BF16, layout=RM)
++            owned.append(mask)
++
++            def score_rows():
++                tensor = upload(mesh_device, scores, BF16, layout=RM, shard_dim=1)
++                contract.mark_local_partial(tensor, replicated_reference=mask, expected_shape=(1, 1, rows, BLOCKS))
++                owned.append(tensor)
++                return tensor
++
++            # the slab without the merge: the all_reduce composite, then the add
++            reduced = ttnn.all_reduce(score_rows(), cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
++            expected = ttnn.add(reduced, mask, memory_config=ttnn.DRAM_MEMORY_CONFIG, fast_and_approximate_mode=False)
++            owned += [reduced, expected]
++            # with it: the score pages all-gathered over TP, then the fused merge (and its composed chain)
++            paged = ttnn.reshape(score_rows(), (1, 1, rows * pages, qsa.SCORE_GATHER_PAGE))
++            gathered = ttnn.all_gather(paged, dim=2, cluster_axis=TP_AXIS, memory_config=ttnn.DRAM_MEMORY_CONFIG)
++            owned.append(gathered)
++            merged = entry.fused(gathered, mask)
++            composed = entry.composed(gathered, mask)
++            owned += [merged, composed]
++            want = download_replica(expected)
++            assert_tensors_equal(download_replica(merged), want, f"fused slab merge, rows={rows}, seed={seed}")
++            assert_tensors_equal(download_replica(composed), want, f"composed slab merge, rows={rows}, seed={seed}")
++            cached = assert_program_cache_stable(mesh_device, cached)
++        finally:
++            _free(owned)
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+index 8f9a811b9d1..d0a1f142dc1 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+@@ -598,6 +598,18 @@ def _qsa_fake_ttnn(monkeypatch, blocks: int):
+         parts.append(made((1, 1, masked.shape[2], k), f"block_ids{len(parts)}", masked))
+         return parts[-1]
+ 
++    collectives = []
++
++    def all_reduce(tensor, **kwargs):
++        collectives.append(("all_reduce", tensor.shape))
++        return made(tensor.shape, "scores", tensor)
++
++    def all_gather(tensor, dim, **kwargs):
++        collectives.append(("all_gather", tensor.shape, dim, kwargs.get("cluster_axis")))
++        shape = list(tensor.shape)
++        shape[dim] *= qsa_module.TP_SIZE
++        return made(tuple(shape), "gathered", tensor)
++
+     fake_ttnn = SimpleNamespace(
+         DRAM_MEMORY_CONFIG="dram",
+         ROW_MAJOR_LAYOUT=rm,
+@@ -605,7 +617,9 @@ def _qsa_fake_ttnn(monkeypatch, blocks: int):
+         bfloat16="bfloat16",
+         slice=slice_,
+         concat=concat,
+-        all_reduce=lambda tensor, **kwargs: made(tensor.shape, "scores", tensor),
++        all_reduce=all_reduce,
++        all_gather=all_gather,
++        reshape=lambda tensor, shape: made(tuple(shape), f"{tensor.name}.view", tensor),
+         add=lambda lhs, rhs, **kwargs: made(lhs.shape, "sum", lhs, rhs),
+         ge=lambda lhs, rhs, **kwargs: made((1, 1, rhs.shape[2], lhs.shape[3]), "invalid_bits", lhs, rhs),
+         typecast=lambda tensor, dtype, **kwargs: made(tensor.shape, "invalid", tensor),
+@@ -626,15 +640,26 @@ def _qsa_fake_ttnn(monkeypatch, blocks: int):
+         ),
+     )
+     monkeypatch.setattr(qsa_module, "ttnn", fake_ttnn)
+-    return SimpleNamespace(freed=freed, parts=parts, live=live)
++    monkeypatch.setattr(qsa_module, "_retag_tensor", lambda tensor, **kwargs: live(tensor))
++    return SimpleNamespace(freed=freed, parts=parts, live=live, made=made, collectives=collectives)
+ 
+ 
++@pytest.mark.parametrize("merge", [False, True])
+ @pytest.mark.parametrize("rows", [512, 1024, 2048])
+-def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, rows: int) -> None:
+-    """Each top-k block-id part is freed exactly once, after the expansion reads it; nothing else is freed."""
+-    blocks, block_rows = 64, qsa_module.SLAB_SCORE_BLOCK_ROWS
++def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, rows: int, merge: bool) -> None:
++    """Each top-k block-id part is freed exactly once, after the expansion reads it; nothing else is freed. With the
++    slab score merge (qsa_slab_score_merge), each 512-row block's score pages are all-gathered over TP and merged
++    with the block's mask by the fused merge instead of the all_reduce composite and the add."""
++    blocks, block_rows = 2 * qsa_module.SCORE_GATHER_PAGE, qsa_module.SLAB_SCORE_BLOCK_ROWS
+     fake = _qsa_fake_ttnn(monkeypatch, blocks)
++    merged = []
++
++    def fused_merge(gathered, mask):
++        merged.append((gathered.shape, mask.name))
++        return fake.made((1, 1, block_rows, blocks), "masked", gathered, mask)
++
+     owner = SimpleNamespace(
++        _slab_score_merge_fused=fused_merge if merge else None,
+         allocated_compressed_blocks=blocks,
+         index_gate="gate",
+         indexer_chunk_start=0,
+@@ -655,15 +680,29 @@ def test_qsa_slab_selection_never_frees_its_block_ids_before_use(monkeypatch, ro
+         "pad": _AliasingTensor((1, 1, rows, capacity - budget), "pad"),
+     }
+     masks = tuple(_AliasingTensor((1, 1, block_rows, blocks), f"mask{i}") for i in range(rows // block_rows))
++    owner._slab_score_merge = lambda *args: qsa_module.Qwen38TTNNQSA._slab_score_merge(owner, *args)
+     result = qsa_module.Qwen38TTNNQSA._sparse_indices_slab(
+         owner,
+         inputs["index_query"],
+         SimpleNamespace(compressed_index_cache=inputs["cache"]),
+         SimpleNamespace(block_masks=masks, row_keep_bits=inputs["keep"], row_fill=inputs["fill"]),
+-        SimpleNamespace(rows=rows, block_offsets_rows=inputs["offsets"], sentinel_pad_rows=inputs["pad"]),
++        SimpleNamespace(
++            rows=rows, block_offsets_rows=inputs["offsets"], sentinel_pad_rows=inputs["pad"], arange_blocks_row="row"
++        ),
+     )
+     fake.live(result)
+     assert result.shape == (1, 1, rows, capacity), result.shape
++    pages = blocks // qsa_module.SCORE_GATHER_PAGE
++    if merge:
++        assert fake.collectives == [
++            ("all_gather", (1, 1, block_rows * pages, qsa_module.SCORE_GATHER_PAGE), 2, qsa_module.TP_AXIS)
++        ] * (rows // block_rows)
++        assert merged == [
++            ((1, 1, qsa_module.TP_SIZE * block_rows * pages, qsa_module.SCORE_GATHER_PAGE), f"mask{i}")
++            for i in range(rows // block_rows)
++        ]
++    else:
++        assert fake.collectives == [("all_reduce", (1, 1, block_rows, blocks))] * (rows // block_rows) and not merged
+     assert len(fake.parts) == rows // block_rows, [part.name for part in fake.parts]
+     for tensor in (*inputs.values(), *masks):
+         assert all(tensor is not gone for gone in fake.freed), tensor.name
+@@ -1372,3 +1411,81 @@ def test_slab_qk_form_switch(expect_error) -> None:
+     width = gdn_module.QK_WIDTH_PER_DEVICE
+     assert gdn_module._rows_qk_layout(SLAB, True) == ((1, 1, SLAB, width), 3)
+     assert gdn_module._rows_qk_layout(SLAB, False) == ((1, SLAB, gdn_module.VALUE_HEADS_PER_DEVICE, 128), 2)
++
++
++# --------------------------------------------------------------------------- the slab score merge (qsa_slab_score_merge)
++
++
++def test_the_slab_score_merge_is_registered_bitwise_and_opt_in() -> None:
++    from models.demos.blackhole.qwen38_flash_next.ttnn import fused
++
++    entry = fused.kernel("qsa_slab_score_merge")
++    assert entry.tolerance == fused.BITWISE and not entry.default_on
++    assert not fused.enabled("qsa_slab_score_merge", {})
++    assert fused.enabled("qsa_slab_score_merge", {"QWEN38_FUSED": "qsa_slab_score_merge"})
++    assert (
++        entry.fused is fused.qsa_block.score_merge_rows and entry.composed is fused.qsa_block.score_merge_rows_composed
++    )
++
++
++def _rm_bf16(shape):
++    import ttnn
++
++    return SimpleNamespace(shape=shape, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
++
++
++def test_the_slab_score_merge_takes_one_block_of_gathered_pages_and_its_mask(expect_error) -> None:
++    from models.demos.blackhole.qwen38_flash_next.ttnn import fused
++
++    shapes = fused.qsa_block._score_merge_rows_shapes
++    rows, width = qsa_module.SLAB_SCORE_BLOCK_ROWS, BLOCKS
++    chunks = width // 1024
++    assert shapes(_rm_bf16((1, 1, 4 * rows * chunks, 1024)), _rm_bf16((1, 1, rows, width))) == (rows, width, chunks)
++    for gathered, mask in (
++        ((1, 1, 4 * rows * chunks, 1024), (1, 1, rows, width + 32)),  # a width off the 1024-column chunks
++        ((1, 1, 4 * rows * chunks - 1, 1024), (1, 1, rows, width)),  # pages short of four devices' rows
++        ((1, 1, 4 * rows * chunks, 2048), (1, 1, rows, width)),  # not 2 KB pages
++    ):
++        with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++            shapes(_rm_bf16(gathered), _rm_bf16(mask))
++
++
++def test_the_composed_slab_merge_is_the_all_reduce_composites_local_reduce_and_the_add(monkeypatch) -> None:
++    """What the fused merge must equal bitwise: the device-major stack of the gathered pages, tilized, moreh_sum over
++    the devices, untilized, plus the mask (all_reduce_async.cpp local_sum, then the slab's ttnn.add)."""
++
++    import ttnn
++
++    from models.demos.blackhole.qwen38_flash_next.ttnn import fused
++
++    calls = []
++
++    def op(name):
++        def call(*args, **kwargs):
++            calls.append((name, args[1:], {key: value for key, value in kwargs.items() if key != "memory_config"}))
++            return SimpleNamespace(name=name)
++
++        return call
++
++    fake = SimpleNamespace(
++        DRAM_MEMORY_CONFIG="dram",
++        TILE_LAYOUT=ttnn.TILE_LAYOUT,
++        ROW_MAJOR_LAYOUT=ttnn.ROW_MAJOR_LAYOUT,
++        reshape=op("reshape"),
++        to_layout=op("to_layout"),
++        moreh_sum=op("moreh_sum"),
++        add=op("add"),
++        deallocate=lambda tensor: calls.append(("deallocate", tensor.name)),
++    )
++    monkeypatch.setattr(fused.qsa_block, "ttnn", fake)
++    rows, width = qsa_module.SLAB_SCORE_BLOCK_ROWS, BLOCKS
++    monkeypatch.setattr(fused.qsa_block, "BF16", ttnn.bfloat16)
++    fused.qsa_block.score_merge_rows_composed(
++        _rm_bf16((1, 1, 4 * rows * (width // 1024), 1024)), _rm_bf16((1, 1, rows, width))
++    )
++    ops = [call for call in calls if call[0] != "deallocate"]
++    assert [name for name, *_ in ops] == ["reshape", "to_layout", "moreh_sum", "to_layout", "add"]
++    assert ops[0][1] == ((4, 1, rows, width),)  # device-major stack: device d's rows at d
++    assert ops[1][1] == (ttnn.TILE_LAYOUT,) and ops[3][1] == (ttnn.ROW_MAJOR_LAYOUT,)
++    assert ops[2][2] == {"dim": 0, "keepdim": True} and ops[4][2] == {"fast_and_approximate_mode": False}
++    assert ops[4][1][0].shape == (1, 1, rows, width)  # the add takes the block's mask
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/__init__.py b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/__init__.py
+index a1fdb87a22d..504c30900c5 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/__init__.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/__init__.py
+@@ -33,6 +33,8 @@ SELECTION_ROW = fp.kernel_source(NAME, "selection_row.cpp")
+ LANE_SCORE_ROWS = fp.kernel_source(NAME, "lane_score_rows.cpp")
+ LANE_COLUMNS = 8  # lane u's core sits in column u % 8 of its core row: up to 32 lanes on 4 core rows
+ SCORE_MERGE = {role: fp.kernel_source(NAME, f"score_merge_{role}.cpp") for role in ("reader", "compute", "writer")}
++# The slab's many-row merge: score_merge's compute, its reads and writes over (row, chunk) units.
++SCORE_MERGE_UNITS = {role: fp.kernel_source(NAME, f"score_merge_units_{role}.cpp") for role in ("reader", "writer")}
+ MAIN_TAIL = {
+     role: fp.kernel_source(NAME, f"main_tail_{role}.cpp")
+     for role in (
+@@ -1325,6 +1327,95 @@ def score_merge_composed(gathered, mask):
+     return out
+ 
+ 
++def _score_merge_rows_shapes(gathered, mask) -> tuple[int, int, int]:
++    """(rows, width, chunks) of a many-row merge's operands, validated: ``gathered`` ``[1, 1, 4 * rows * chunks, 1024]``
++    and ``mask`` ``[1, 1, rows, width]``, both bf16 ROW_MAJOR."""
++
++    shape, mshape = tuple(gathered.shape), tuple(mask.shape)
++    if (
++        len(mshape) != 4
++        or mshape[:2] != (1, 1)
++        or mshape[3] % SCORE_CHUNK
++        or mask.dtype != BF16
++        or mask.layout != ttnn.ROW_MAJOR_LAYOUT
++    ):
++        raise ValueError(f"mask must be ROW_MAJOR bf16 [1, 1, rows, k * {SCORE_CHUNK}], got {mask.layout} {mshape}")
++    rows, width = mshape[2], mshape[3]
++    chunks = width // SCORE_CHUNK
++    if (
++        shape != (1, 1, DEVICES * rows * chunks, SCORE_CHUNK)
++        or gathered.dtype != BF16
++        or gathered.layout != ttnn.ROW_MAJOR_LAYOUT
++    ):
++        raise ValueError(
++            f"gathered score pages must be ROW_MAJOR bf16 [1, 1, {DEVICES * rows * chunks}, {SCORE_CHUNK}] for a "
++            f"{rows}-row mask, got {gathered.layout} {shape}"
++        )
++    return rows, width, chunks
++
++
++def score_merge_rows(gathered, mask):
++    """:func:`score_merge` for any number of rows (the slab's 512-row score blocks): the same per-element arithmetic
++    (moreh_sum's 16-bit-dest device-order accumulation, then the NearestEven mask add) with the work split over
++    ``rows * chunks`` (row, chunk) units over the grid instead of the chunks alone; ``mask`` has exactly the rows."""
++
++    rows, width, chunks = _score_merge_rows_shapes(gathered, mask)
++    mesh = gathered.device()
++    out = fp.allocate((1, 1, rows, width), BF16, ttnn.ROW_MAJOR_LAYOUT, mesh)
++    work = fp.split_work(rows * chunks, mesh)
++    cores = fp.core_rectangle(work, mesh)
++    cbs = [
++        fp.cb_descriptor(cb, BF16, TILE_BF16, pages, cores)
++        for cb, pages in ((0, DEVICES), (1, 1), (2, 1), (3, 1), (16, 1))
++    ]
++    reader = fp.reader_kernel(
++        SCORE_MERGE_UNITS["reader"],
++        cores,
++        [*fp.accessor_args(gathered), *fp.accessor_args(mask)],
++        [(w.core, [gathered.buffer_address(), mask.buffer_address(), rows, w.start, w.count, chunks]) for w in work],
++    )
++    # score_merge's compute: ``rows * chunks`` iterations of one unit each (its args are rows, chunks)
++    compute = fp.compute_kernel(
++        SCORE_MERGE["compute"], cores, [], [(w.core, [w.count, 1]) for w in work], fp32_dest=False
++    )
++    writer = fp.writer_kernel(
++        SCORE_MERGE_UNITS["writer"],
++        cores,
++        fp.accessor_args(out),
++        [(w.core, [out.buffer_address(), w.start, w.count, chunks]) for w in work],
++    )
++    return fp.run_program([gathered, mask, out], fp.program_descriptor([reader, compute, writer], cbs=cbs))
++
++
++def score_merge_rows_composed(gathered, mask):
++    """The all_reduce composite's local reduce (device-major stack, tilize, moreh_sum over the devices, untilize) and
++    the masked add, for ``rows`` rows on the gathered pages: what the slab ran before the fused merge."""
++
++    rows, width, _chunks = _score_merge_rows_shapes(gathered, mask)
++    dram = ttnn.DRAM_MEMORY_CONFIG
++    stacked = ttnn.reshape(gathered, (DEVICES, 1, rows, width))  # device-major pages, row-major within a device
++    tiled = ttnn.to_layout(stacked, ttnn.TILE_LAYOUT, memory_config=dram)
++    summed = ttnn.moreh_sum(tiled, dim=0, keepdim=True, memory_config=dram)
++    row_major = ttnn.to_layout(summed, ttnn.ROW_MAJOR_LAYOUT, memory_config=dram)
++    out = ttnn.add(row_major, mask, memory_config=dram, fast_and_approximate_mode=False)
++    for t in (tiled, summed, row_major):
++        ttnn.deallocate(t)
++    return out
++
++
++register(
++    FusedKernel(
++        name="qsa_slab_score_merge",
++        replaces="the prefill slab's QSA score all-reduce (all_broadcast, concat, tilize, moreh_sum, untilize) and mask "
++        "add per 512-row score block: an all_gather of the score pages and this merge (opt-in: QWEN38_FUSED)",
++        tolerance=BITWISE,
++        fused=score_merge_rows,
++        composed=score_merge_rows_composed,
++        gate=None,
++    )
++)
++
++
+ register(
+     FusedKernel(
+         name="qsa_score_merge",
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/kernels/score_merge_units_reader.cpp b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/kernels/score_merge_units_reader.cpp
+new file mode 100644
+index 00000000000..86776583cdb
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/kernels/score_merge_units_reader.cpp
+@@ -0,0 +1,54 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++// SPDX-License-Identifier: Apache-2.0
++//
++// score_merge_units reader (the slab's many-row score merge): the zero tile, then per (row, chunk) unit of this core,
++// in row-major unit order, the four devices' 2 KB chunks of the gathered score rows and the mask chunk.  The same CBs
++// and per-unit reads as score_merge_reader.cpp; only the work is split over rows as well as chunks.
++// CBs: 0 device chunks (bf16, 4), 1 zero (bf16, 1), 2 mask (bf16, 1).
++// Compile-time args: TensorAccessorArgs gathered ([1, 1, 4 * rows * chunks, 1024] ROW_MAJOR), mask ([1, 1, rows, W]).
++// Runtime args: 0 gathered, 1 mask addresses, 2 rows (all of them: the page stride of a device), 3 first unit,
++// 4 units on this core, 5 chunks per row (device d row r chunk c at page (d * rows + r) * chunks + c; unit u is row
++// u / chunks, chunk u % chunks).
++
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/tensor/noc_traits.h"
++#include "tile_rows.h"
++
++void kernel_main() {
++    const uint32_t gathered_addr = get_arg_val<uint32_t>(0);
++    const uint32_t mask_addr = get_arg_val<uint32_t>(1);
++    const uint32_t rows = get_arg_val<uint32_t>(2);
++    const uint32_t first_unit = get_arg_val<uint32_t>(3);
++    const uint32_t units = get_arg_val<uint32_t>(4);
++    const uint32_t total_chunks = get_arg_val<uint32_t>(5);
++    constexpr uint32_t cb_in = 0, cb_zero = 1, cb_mask = 2, devices = 4, chunk_bytes = tile_rows::tile_bytes;
++    constexpr auto gathered_args = TensorAccessorArgs<0>();
++    constexpr auto mask_args = TensorAccessorArgs<gathered_args.next_compile_time_args_offset()>();
++    const auto gathered = TensorAccessor(gathered_args, gathered_addr);
++    const auto mask = TensorAccessor(mask_args, mask_addr);
++    const Noc noc;
++
++    CircularBuffer(cb_zero).reserve_back(1);
++    tile_rows::fill_words(CircularBuffer(cb_zero).get_write_ptr(), chunk_bytes / 4, 0);
++    CircularBuffer(cb_zero).push_back(1);
++    for (uint32_t unit = first_unit; unit < first_unit + units; ++unit) {
++        const uint32_t r = unit / total_chunks, chunk = unit % total_chunks;
++        CircularBuffer(cb_in).reserve_back(devices);
++        CircularBuffer(cb_mask).reserve_back(1);
++        for (uint32_t d = 0; d < devices; ++d) {
++            noc.async_read(  // device d's row r, chunk c = one 2 KB page of the gathered pages
++                gathered,
++                CircularBuffer(cb_in),
++                chunk_bytes,
++                {.page_id = (d * rows + r) * total_chunks + chunk, .offset_bytes = 0},
++                {.offset_bytes = d * chunk_bytes});
++        }
++        noc.async_read(
++            mask, CircularBuffer(cb_mask), chunk_bytes, {.page_id = r, .offset_bytes = chunk * chunk_bytes}, {});
++        noc.async_read_barrier();
++        CircularBuffer(cb_in).push_back(devices);
++        CircularBuffer(cb_mask).push_back(1);
++    }
++}
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/kernels/score_merge_units_writer.cpp b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/kernels/score_merge_units_writer.cpp
+new file mode 100644
+index 00000000000..b20f2d69252
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/qsa_block/kernels/score_merge_units_writer.cpp
+@@ -0,0 +1,31 @@
++// SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++// SPDX-License-Identifier: Apache-2.0
++//
++// score_merge_units writer: per (row, chunk) unit of this core, in row-major unit order, the masked 2 KB chunk into
++// the output row.  CB 16.  Compile-time args: TensorAccessorArgs out ([1, 1, rows, W] ROW_MAJOR).
++// Runtime args: 0 out address, 1 first unit, 2 units on this core, 3 chunks per row.
++
++#include "api/dataflow/dataflow_api.h"
++#include "api/dataflow/noc.h"
++#include "api/dataflow/circular_buffer.h"
++#include "api/tensor/noc_traits.h"
++#include "tile_rows.h"
++
++void kernel_main() {
++    const uint32_t out_addr = get_arg_val<uint32_t>(0);
++    const uint32_t first_unit = get_arg_val<uint32_t>(1);
++    const uint32_t units = get_arg_val<uint32_t>(2);
++    const uint32_t total_chunks = get_arg_val<uint32_t>(3);
++    constexpr uint32_t cb_out = 16, chunk_bytes = tile_rows::tile_bytes;
++    constexpr auto out_args = TensorAccessorArgs<0>();
++    const auto out = TensorAccessor(out_args, out_addr);
++    const Noc noc;
++    for (uint32_t unit = first_unit; unit < first_unit + units; ++unit) {
++        const uint32_t r = unit / total_chunks, chunk = unit % total_chunks;
++        CircularBuffer(cb_out).wait_front(1);
++        noc.async_write(
++            CircularBuffer(cb_out), out, chunk_bytes, {}, {.page_id = r, .offset_bytes = chunk * chunk_bytes});
++        noc.async_write_barrier();
++        CircularBuffer(cb_out).pop_front(1);
++    }
++}
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+index fbdcd3ff3a2..e5eb6301908 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+@@ -3052,6 +3052,9 @@ class Qwen38TTNNQSA:
+     _widen_partial_fused = None
+     _selection_row_fused = None
+     _score_merge_fused = None
++    # the slab's 512-row score blocks: an all_gather of the score pages and ttnn/fused/qsa_block.score_merge_rows in
++    # place of the all_reduce composite and the mask add (qsa_slab_score_merge, opt-in: QWEN38_FUSED)
++    _slab_score_merge_fused = None
+     _post_attention_rows = None  # qsa_rows program 5: the tile's post-attention glue as one 48-core program
+     # its admission predicate, bound with the handle (the fused module is a local import of __init__)
+     _post_attention_rows_admits = None
+@@ -3230,6 +3233,8 @@ class Qwen38TTNNQSA:
+         if fused_kernels.enabled("qsa_score_merge"):
+             self._score_merge_fused = fused_kernels.kernel("qsa_score_merge").fused
+             self._lane_score_rows_of = fused_kernels.qsa_block.lane_score_rows_of
++        if fused_kernels.enabled("qsa_slab_score_merge"):
++            self._slab_score_merge_fused = fused_kernels.kernel("qsa_slab_score_merge").fused
+         if fused_kernels.enabled("qsa_rows"):
+             # the verify-form rows family (forward_verify_generic's glue on the 32-row tile), program by program
+             self._rows_fused = fused_kernels.qsa_rows
+@@ -5521,6 +5526,36 @@ class Qwen38TTNNQSA:
+             raise RuntimeError(f"masked QSA chunk block scores must be BF16 ROW_MAJOR, got {tensor_metadata(masked)}")
+         return masked
+ 
++    def _slab_score_merge(self, score_rows, chunk, constants, start: int, blocks: int, hoisted: bool):
++        """One 512-row score block's all-reduce and mask add as the decode's fused form does them for one row: the
++        local score rows as 2 KB pages all-gathered over TP (device d's row r, page c lands at ``(d * 512 + r) *
++        pages + c``), then the many-row merge (moreh_sum's device order, then the NearestEven mask add): bitwise the
++        all_reduce composite and the add it replaces. The score rows are freed after the gather (the pages are a view
++        of them)."""
++
++        dram = ttnn.DRAM_MEMORY_CONFIG
++        pages = blocks // SCORE_GATHER_PAGE
++        if blocks % SCORE_GATHER_PAGE:
++            raise ValueError(f"the slab score merge takes {SCORE_GATHER_PAGE}-block pages, got {blocks} blocks")
++        paged = ttnn.reshape(score_rows, (1, 1, SLAB_SCORE_BLOCK_ROWS * pages, SCORE_GATHER_PAGE))
++        gathered = ttnn.all_gather(paged, dim=2, cluster_axis=TP_AXIS, memory_config=dram)
++        _deallocate(paged, score_rows)
++        _require_shape(
++            gathered,
++            (1, 1, TP_SIZE * SLAB_SCORE_BLOCK_ROWS * pages, SCORE_GATHER_PAGE),
++            "gathered QSA slab score pages",
++        )
++        mask = (
++            chunk.block_masks[start // SLAB_SCORE_BLOCK_ROWS]
++            if hoisted
++            else slab_block_mask(chunk.complete_blocks_col, constants.arange_blocks_row, start, INDEXER_MASK_VALUE)
++        )
++        masked = self._slab_score_merge_fused(gathered, mask)
++        _deallocate(gathered, *(() if hoisted else (mask,)))
++        # generic_op leaves the allocation's topology: stamp the placement the composite's add would have given it
++        _retag_tensor(masked, reference=constants.arange_blocks_row, shard_dim=None)
++        return masked
++
+     def _sparse_indices_slab(
+         self,
+         index_query,
+@@ -5570,17 +5605,22 @@ class Qwen38TTNNQSA:
+             # The mask: block b of row j is hidden when b >= complete(j) (slab_block_mask), the layer's own (derived
+             # after the all-reduce) or the hoisted one (bitwise: the same function on the same operands, once per slab).
+             hoisted = bool(chunk.block_masks)
+-            scores = ttnn.all_reduce(
+-                score_rows, cluster_axis=TP_AXIS, memory_config=dram, topology=self.collective_topology
+-            )
+-            _deallocate(score_rows)
+-            mask = (
+-                chunk.block_masks[start // SLAB_SCORE_BLOCK_ROWS]
+-                if hoisted
+-                else slab_block_mask(chunk.complete_blocks_col, constants.arange_blocks_row, start, INDEXER_MASK_VALUE)
+-            )
+-            masked = ttnn.add(scores, mask, memory_config=dram, fast_and_approximate_mode=False)
+-            _deallocate(scores, *(() if hoisted else (mask,)))
++            if self._slab_score_merge_fused is not None:
++                masked = self._slab_score_merge(score_rows, chunk, constants, start, blocks, hoisted)
++            else:
++                scores = ttnn.all_reduce(
++                    score_rows, cluster_axis=TP_AXIS, memory_config=dram, topology=self.collective_topology
++                )
++                _deallocate(score_rows)
++                mask = (
++                    chunk.block_masks[start // SLAB_SCORE_BLOCK_ROWS]
++                    if hoisted
++                    else slab_block_mask(
++                        chunk.complete_blocks_col, constants.arange_blocks_row, start, INDEXER_MASK_VALUE
++                    )
++                )
++                masked = ttnn.add(scores, mask, memory_config=dram, fast_and_approximate_mode=False)
++                _deallocate(scores, *(() if hoisted else (mask,)))
+             _require_shape(masked, (1, 1, SLAB_SCORE_BLOCK_ROWS, blocks), "masked QSA slab block scores")
+             block_ids_parts.append(ttnn.experimental.topk_large_indices(masked, k=BLOCK_TOPK))
+             _deallocate(masked)
+-- 
+2.43.0
+

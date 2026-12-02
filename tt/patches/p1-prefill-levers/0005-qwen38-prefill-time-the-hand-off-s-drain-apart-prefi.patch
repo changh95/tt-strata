@@ -1,0 +1,102 @@
+From 2466484c7b06cd4ed48271469fe2836407be8cc4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 00:09:37 +0900
+Subject: [PATCH 5/9] qwen38 prefill: time the hand-off's drain apart
+ (prefill_handoff_wait_ms)
+
+The hand-off (prefill_handoff_ms) starts with a device synchronize that waits
+for the replays still queued after the loop (the padded 32-row tail at least),
+then runs the eager finish_prefill. prefill_handoff_wait_ms records that first
+wait, so a slow hand-off shows whether the device (the queued replays) or the
+host (the eager finish) took the time: on T2 the 4K prompt's hand-off with
+--prefill-slab 2048,1024,512 is 117-182 ms against 81-95 ms on every other
+plan (probes/p1/prof-pf-p1-slabs3-4k, -slabs3-heads-4k).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_ttnn_prefill_slab_no_device.py               | 1 +
+ .../qwen38_flash_next/tools/qwen38_chat_session.py          | 3 +++
+ .../qwen38_flash_next/tools/qwen38_prefill_driver.py        | 6 ++++++
+ 3 files changed, 10 insertions(+)
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+index 2a7e17b0857..a349adce544 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+@@ -903,6 +903,7 @@ def _check_multi_form_run(log, prefill, result, tokens, start: int, *, traced: b
+     assert timing.slab_sizes == tuple(slabs) and timing.slabs == len(slabs) and timing.slab_rows == 2048
+     assert (timing.long_chunks, timing.chunks, timing.alignment_steps) == (long, short, aligned)
+     assert len(timing.slab_prepare_ms) == len(timing.slab_wait_ms) == len(slabs) and result.position == start + count
++    assert 0.0 <= timing.handoff_wait_ms <= timing.handoff_ms  # the hand-off's drain is part of it
+ 
+ 
+ @pytest.mark.parametrize("start", [0, 5])
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+index b7e9c94ecb9..486296fa4c4 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+@@ -640,6 +640,7 @@ class Qwen38ChatCompletion:
+     prefill_slab_sizes: tuple[int, ...] = ()  # the rows of each slab replay, in order (several forms: largest first)
+     prefill_tail_rows: int = 0
+     prefill_handoff_ms: float = 0.0
++    prefill_handoff_wait_ms: float = 0.0  # its first part: the queued replays' drain (the tail chunk at least)
+     # The slabs' host work summed over the request's slabs: input preparation, input copy enqueue, event waits.
+     prefill_slab_prepare_ms: float = 0.0
+     prefill_slab_upload_ms: float = 0.0
+@@ -669,6 +670,7 @@ class Qwen38ChatCompletion:
+             "prefill_slab_sizes": list(self.prefill_slab_sizes),
+             "prefill_tail_rows": self.prefill_tail_rows,
+             "prefill_handoff_ms": round(self.prefill_handoff_ms, 3),
++            "prefill_handoff_wait_ms": round(self.prefill_handoff_wait_ms, 3),
+             "prefill_slab_prepare_ms": round(self.prefill_slab_prepare_ms, 3),
+             "prefill_slab_upload_ms": round(self.prefill_slab_upload_ms, 3),
+             "prefill_slab_wait_ms": round(self.prefill_slab_wait_ms, 3),
+@@ -1590,6 +1592,7 @@ class Qwen38ChatSession:
+             prefill_slab_sizes=() if chunked is None else tuple(chunked.timing.slab_sizes),
+             prefill_tail_rows=0 if chunked is None else chunked.timing.tail_rows,
+             prefill_handoff_ms=0.0 if chunked is None else chunked.timing.handoff_ms,
++            prefill_handoff_wait_ms=0.0 if chunked is None else chunked.timing.handoff_wait_ms,
+             prefill_slab_prepare_ms=0.0 if chunked is None else sum(chunked.timing.slab_prepare_ms),
+             prefill_slab_upload_ms=0.0 if chunked is None else sum(chunked.timing.slab_upload_ms),
+             prefill_slab_wait_ms=0.0 if chunked is None else sum(chunked.timing.slab_wait_ms),
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+index 3655963b603..05ae6db522c 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+@@ -100,6 +100,9 @@ class Qwen38PrefillTiming:
+     slab_upload_ms: tuple[float, ...] = ()
+     slab_wait_ms: tuple[float, ...] = ()
+     slab_sizes: tuple[int, ...] = ()  # the rows of every slab replayed, in order (``slab_rows`` is the largest form's)
++    # The hand-off's first part: the wait for the replays still queued after the loop (the chunks after the last
++    # event, the padded tail at least); ``handoff_ms`` includes it.
++    handoff_wait_ms: float = 0.0
+ 
+ 
+ @dataclass(frozen=True)
+@@ -385,6 +388,7 @@ class Qwen38ChunkPrefill:
+         ]
+         verify_ms = None
+         handoff_ms = 0.0
++        handoff_wait_ms = 0.0
+         replay_ms: list[float] = []
+         host_ms: list[float] = []
+         long_replay_ms: list[float] = []
+@@ -536,6 +540,7 @@ class Qwen38ChunkPrefill:
+             position += consumed
+             handoff_started_ns = time.perf_counter_ns()
+             ttnn.synchronize_device(self.mesh)
++            handoff_wait_ms = (time.perf_counter_ns() - handoff_started_ns) / 1_000_000
+             # The decode's shift after the prefill; a prompt that ends in text (Qwen38VisionPrompt.validate_prompt)
+             # keeps it within the next position's block start.  A stop inside an image leaves a state no request
+             # decodes from (an image prompt always resets), so its shift is clamped to a valid value.
+@@ -553,6 +558,7 @@ class Qwen38ChunkPrefill:
+             chunk_host_ms=tuple(host_ms),
+             verify_ms=verify_ms,
+             handoff_ms=handoff_ms,
++            handoff_wait_ms=handoff_wait_ms,
+             wall_ms=(time.perf_counter_ns() - started_ns) / 1_000_000,
+             traced=self.chunk_trace_id is not None,
+             gdn_step_anchor=self.gdn_step_anchor,
+-- 
+2.43.0
+

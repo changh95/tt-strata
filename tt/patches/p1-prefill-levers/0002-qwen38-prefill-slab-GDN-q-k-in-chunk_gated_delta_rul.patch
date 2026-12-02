@@ -1,0 +1,334 @@
+From 896ba61d37d1d427205b4bcc3916cca213ee359a Mon Sep 17 00:00:00 2001
+From: Hyunggi Chang <hyunggi.chang95@gmail.com>
+Date: Wed, 2 Dec 2026 23:29:14 +0900
+Subject: [PATCH 2/9] qwen38 prefill slab: GDN q/k in chunk_gated_delta_rule's
+ flat form
+
+The slab's GDN layers hand the causal conv's raw q | k columns to the public
+op's rank-3 flat path (chunk_gated_delta_rule.hpp: flat q/k; the prep kernel
+maps value heads to key heads, L2-normalizes with eps 1e-6 and folds the scale),
+instead of the chunk forms' chain: GQA expand matmul, head reshape with tile
+padding, fill, BF16 rms_norm, head_dim**-0.5 multiply, and the composite's head
+split (two transposes). Per GDN layer of a 2048-row slab that chain is about
+1.8 ms of kernel time (profile: ReshapeView 2 x 472 us, Transpose 2 x 181 us,
+the expand matmuls 2 x 105 us, ...), ~64 ms per slab over 36 layers.
+
+QWEN38_GDN_SLAB_QK=heads restores the previous slab path; the 32- and 128-row
+chunk forms are unchanged. The flat q/k buffers are [1,1,T,512] (16.8 MB less
+per slab state than the padded head form). Tolerance class against the head
+form (fp32 norm in the kernel vs two BF16 roundings): the slab record
+(document) of the start-up replay can move.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../qwen38_flash_next/docs/NUMERICS.md        |  4 +
+ .../tests/test_mtp_v2_step4_rows_no_device.py |  8 +-
+ .../tests/test_ttnn_prefill_slab_no_device.py | 78 +++++++++++++++++
+ .../blackhole/qwen38_flash_next/ttnn/gdn.py   | 84 +++++++++++++++----
+ 4 files changed, 158 insertions(+), 16 deletions(-)
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md b/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md
+index 38aa8222af8..81cdd7ed42f 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md
+@@ -29,6 +29,10 @@ in the run directory. The records carry their own system turn in their prompt id
+ - **GDN chunk recurrence**: main's `ttnn.transformer.chunk_gated_delta_rule` in every chunked form, the slab, the
+   verify-rows wrap and the lanes with the fold off. Its arithmetic differs from the source's in the last bits, so
+   greedy streams are not the source's word for word.
++- **Slab GDN q / k** (`QWEN38_GDN_SLAB_QK`, default `flat`): the slab hands the causal conv's raw q | k columns to
++  `chunk_gated_delta_rule`'s flat path, which maps the value heads to their key heads and L2-normalizes and scales in
++  fp32 in its prep kernel; `heads` keeps the chunk forms' BF16 chain (GQA expand, rms_norm, `head_dim ** -0.5`).
++  Tolerance class between the two; the chunk forms always run `heads`.
+ - **Prefill forms**: the slab body is tolerance class against the chunk bodies. A prompt shorter than 128 rows runs
+   32-row chunks in every chunked form, so the `json` record is the same in all of them ([PREFILL.md](PREFILL.md)).
+ - **MTP**: the verify rows compute the target in a multi-row shape, so the committed stream can part from plain
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_mtp_v2_step4_rows_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_mtp_v2_step4_rows_no_device.py
+index 4c04ba450e9..9002699f270 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_mtp_v2_step4_rows_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_mtp_v2_step4_rows_no_device.py
+@@ -381,7 +381,13 @@ def test_rows_paths_never_upload_or_take_per_pass_host_ints() -> None:
+         if isinstance(node, ast.Call) and ast.unparse(node.func) == "ttnn.transformer.chunk_gated_delta_rule"
+     )
+     positional = [ast.unparse(argument) for argument in source_call.args[:5]]
+-    assert positional == ["rows_state.q", "rows_state.k", "v_rows", "g_rows", "beta_rows"], positional
++    assert positional == ["q_rows", "k_rows", "v_rows", "g_rows", "beta_rows"], positional
++    # q / k are the rank-four buffers, or a slab's flat raw buffers as rank-3 views with the key-head count.
++    assert "q_rows, k_rows, flat = rows_state.q, rows_state.k, {}" in segment["_chunk_rows"]
++    assert (
++        '{"num_key_heads": QK_HEADS_PER_DEVICE}' in segment["_chunk_rows"]
++        and "if rows_state.flat_qk:" in segment["_chunk_rows"]
++    )
+     source_keywords = {keyword.arg: ast.unparse(keyword.value) for keyword in source_call.keywords}
+     scale_and_layout = (source_keywords.get("scale"), source_keywords.get("output_head_major"))
+     assert scale_and_layout == ("HEAD_DIM ** (-0.5)", "True"), source_keywords
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+index 6686b253c43..4cd4d97e141 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+@@ -1180,3 +1180,81 @@ def test_the_slab_working_set_is_the_measured_band_less_the_32k_state_and_the_ma
+     working_set = prefill_dense.SLAB_WORKING_SET_BYTES
+     assert working_set == 2_010_176_000 - 436_797_440 - (512 << 20) == 1_036_507_648, working_set
+     assert all(prefill_dense.slab_working_set_bytes(rows) == working_set for rows in (256, 512, 2048)), working_set
++
++
++# --------------------------------------------------------------------------- the slab GDN's q / k forms
++
++
++class _OpRecorder:
++    """A ttnn stand-in recording each op by name: ``output_tensor=`` ops return their target, others a new stub."""
++
++    def __init__(self) -> None:
++        self.calls: list[tuple] = []
++        self.L1_MEMORY_CONFIG, self.DRAM_MEMORY_CONFIG = "l1", "dram"
++        self.float32, self.bfloat16 = "fp32", "bf16"
++        self.transformer = SimpleNamespace(chunk_gated_delta_rule=self._op("chunk_gated_delta_rule"))
++
++    def _op(self, name):
++        def call(*args, **kwargs):
++            self.calls.append((name, args, kwargs))
++            if name == "chunk_gated_delta_rule":
++                return SimpleNamespace(name="output"), SimpleNamespace(name="final")
++            return kwargs.get("output_tensor") or SimpleNamespace(name=f"{name}#{len(self.calls)}")
++
++        return call
++
++    def __getattr__(self, name):
++        return self._op(name)
++
++
++@pytest.mark.parametrize("form", ["flat", "heads"])
++def test_slab_gdn_lands_raw_qk_for_the_kernel_flat_path_or_keeps_the_head_chain(monkeypatch, form: str) -> None:
++    fake = _OpRecorder()
++    monkeypatch.setattr(gdn_module, "ttnn", fake)
++    monkeypatch.setattr(gdn_module, "_retag_head_shard_after_reshape", lambda *a, **k: None)
++    monkeypatch.setattr(gdn_module, "_require_shape", lambda *a, **k: None)
++    monkeypatch.setattr(gdn_module, "_deallocate", lambda *tensors: None)
++    monkeypatch.setattr(gdn_module.Qwen38TTNNGDN, "_validate_chunk_rows", lambda self, o, s, rs, i, t: (o, s))
++    rows = SLAB
++    constants = SimpleNamespace(
++        rows=rows, tile_rows=rows, qk_expand="expand", row_mask_bf16="mask", row_mask_bf16_col="mask_col",
++        row_mask_fp32="mask32", eye="eye", tril="tril", ones="ones", masks="masks",
++    )  # fmt: skip
++    q, k = SimpleNamespace(name="q"), SimpleNamespace(name="k")
++    rows_state = SimpleNamespace(
++        constants=constants, flat_qk=form == "flat", q=q, k=k, v="v", beta="beta", g="g", validate=lambda: None
++    )
++    gdn = object.__new__(gdn_module.Qwen38TTNNGDN)
++    gdn.compute_config = "hifi4"
++    gdn.weights = SimpleNamespace(dt_bias="dt_bias", neg_exp_A="neg_exp_A")
++    monkeypatch.setattr(gdn_module.fused.gdn_rows_wrap, "buffers_of", lambda state: None)
++    gdn._make_chunk_inputs("conv", "a", "b", rows_state)
++    gdn._chunk_rows(rows_state, "initial")
++    names = [name for name, _args, _kwargs in fake.calls]
++    landed = [
++        (args[1][3], args[2][3], kwargs["output_tensor"].name)
++        for name, args, kwargs in fake.calls
++        if name == "slice" and "output_tensor" in kwargs
++    ]
++    (chunk,) = [
++        kwargs | {"q": args[0], "k": args[1]} for name, args, kwargs in fake.calls if name == "chunk_gated_delta_rule"
++    ]
++    width = gdn_module.QK_WIDTH_PER_DEVICE
++    if form == "flat":
++        assert landed == [(0, width, "q"), (width, 2 * width, "k")]
++        assert "matmul" not in names and "rms_norm" not in names  # no expand, no BF16 norm
++        assert [args[1] for name, args, _ in fake.calls if name == "reshape"][-2:] == [(1, rows, width)] * 2
++        assert chunk["num_key_heads"] == gdn_module.QK_HEADS_PER_DEVICE and chunk["q"].name != "q"
++    else:
++        assert landed == [] and names.count("matmul") == 2 and names.count("rms_norm") == 2
++        assert "num_key_heads" not in chunk and (chunk["q"], chunk["k"]) == (q, k)
++    assert chunk["scale"] == gdn_module.HEAD_DIM**-0.5 and chunk["chunk_size"] == gdn_module.CHUNK_SIZE
++
++
++def test_slab_qk_form_switch(expect_error) -> None:
++    assert gdn_module.slab_qk_form({}) == "flat" and gdn_module.slab_qk_form({"QWEN38_GDN_SLAB_QK": "heads"}) == "heads"
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        gdn_module.slab_qk_form({"QWEN38_GDN_SLAB_QK": "split"})
++    width = gdn_module.QK_WIDTH_PER_DEVICE
++    assert gdn_module._rows_qk_layout(SLAB, True) == ((1, 1, SLAB, width), 3)
++    assert gdn_module._rows_qk_layout(SLAB, False) == ((1, SLAB, gdn_module.VALUE_HEADS_PER_DEVICE, 128), 2)
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py b/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py
+index 4548f0ca333..05868ca5d81 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py
+@@ -11,6 +11,7 @@ gate is ``sigmoid(z)`` (Qwen3.6 uses ``silu(z)``); the row-parallel output is re
+ from __future__ import annotations
+ 
+ import functools
++import os
+ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any
+@@ -72,6 +73,15 @@ PROJECTION_WIDTH_PER_DEVICE = B_COLUMN + ttnn.TILE_SIZE
+ RMS_NORM_EPS = 1.0e-6
+ # FLA l2 normalization of q/k: rms_norm with eps / head_dim, then head_dim ** -0.5.
+ QK_L2_NORM_EPS = 1.0e-6
++# The slab's q / k (``QWEN38_GDN_SLAB_QK``, read when a slab rows state is allocated): ``flat`` lands the causal conv's
++# raw q | k columns token-major ``[1, 1, T, 512]`` and lets ``chunk_gated_delta_rule``'s flat path map the value heads
++# to their key heads, L2-normalize (eps 1e-6, as QK_L2_NORM_EPS) and scale in its prep kernel
++# (chunk_gated_delta_rule.hpp: rank-3 q/k; chunk_gated_delta_rule.cpp: OPT-A / OPT-B); ``heads`` keeps the chunk forms'
++# chain (GQA expand matmul, head reshape, BF16 rms_norm, head_dim ** -0.5) and the composite's head split. The two
++# are tolerance class (the norm in fp32 in the kernel vs two BF16 roundings); the chunk forms always run ``heads``.
++SLAB_QK_ENV = "QWEN38_GDN_SLAB_QK"
++SLAB_QK_FORMS = ("flat", "heads")
++
+ # Multi-row (MTP verify) path: the chunk kernel is handed exactly one full chunk of
+ # CHUNK_SIZE rows; the rows past the real ones are zeroed on device.  The FIR
+ # history is the CONV_KERNEL_SIZE - 1 rows before the first new row.
+@@ -1059,6 +1069,23 @@ def build_rows_selectors(accepted, constants: Qwen38TTNNGDNRowsConstants) -> Qwe
+     return selectors
+ 
+ 
++def slab_qk_form(environ=os.environ) -> str:
++    """The slab's q / k form from ``QWEN38_GDN_SLAB_QK`` (default ``flat``)."""
++
++    form = environ.get(SLAB_QK_ENV, "").strip() or SLAB_QK_FORMS[0]
++    if form not in SLAB_QK_FORMS:
++        raise ValueError(f"{SLAB_QK_ENV} must be one of {SLAB_QK_FORMS}, got {form!r}")
++    return form
++
++
++def _rows_qk_layout(tile_rows: int, flat_qk: bool) -> tuple[tuple[int, ...], int]:
++    """The local shape and head-shard dim of a rows state's q / k: head-split GQA-expanded, or a slab's flat form."""
++
++    if flat_qk:
++        return (1, 1, tile_rows, QK_WIDTH_PER_DEVICE), 3
++    return (1, tile_rows, VALUE_HEADS_PER_DEVICE, HEAD_DIM), 2
++
++
+ @dataclass
+ class Qwen38TTNNGDNRowsState:
+     """Per-layer persistent buffers of the ``rows``-row path (fixed addresses across passes).
+@@ -1072,7 +1099,8 @@ class Qwen38TTNNGDNRowsState:
+     constants: Qwen38TTNNGDNRowsConstants
+     history: Any  # [1, 1, CHUNK_SIZE, QKV_WIDTH_PER_DEVICE] BF16, rows 0..CONV_HISTORY_ROWS-1 valid
+     qkv: Any  # [1, 1, T, QKV_WIDTH_PER_DEVICE] BF16
+-    # [1, T, VALUE_HEADS_PER_DEVICE, HEAD_DIM] BF16, l2-normalized, GQA-expanded
++    # [1, T, VALUE_HEADS_PER_DEVICE, HEAD_DIM] BF16, l2-normalized, GQA-expanded; with ``flat_qk`` (a slab) the raw
++    # conv columns [1, 1, T, QK_WIDTH_PER_DEVICE] BF16 the kernel normalizes and maps to the value heads itself
+     q: Any
+     k: Any
+     v: Any  # [1, 1, T, VALUE_WIDTH_PER_DEVICE] BF16, token-major flat (head h at columns 128h..)
+@@ -1093,6 +1121,8 @@ class Qwen38TTNNGDNRowsState:
+     # The verify-rows fold's per-layer buffers (``fused.gdn_rows_scan.attach``: the prefix states), freed with the
+     # state; while they are here the fold owns the recurrence and the commit, and the wrap is not attached.
+     scan_buffers: Any = None
++    # A slab's q / k in the kernel's flat form (``slab_qk_form() == "flat"`` at allocation; a shared body's).
++    flat_qk: bool = False
+ 
+     @classmethod
+     def allocate(
+@@ -1124,7 +1154,8 @@ class Qwen38TTNNGDNRowsState:
+             return tensor
+ 
+         tile_rows = constants.tile_rows
+-        qk_shape = (1, tile_rows, VALUE_HEADS_PER_DEVICE, HEAD_DIM)
++        flat_qk = body.flat_qk if body is not None else is_slab_rows(constants.rows) and slab_qk_form() == "flat"
++        qk_shape, qk_shard_dim = _rows_qk_layout(tile_rows, flat_qk)
+         try:
+             result = cls(
+                 layer_index=layer_index,
+@@ -1139,8 +1170,8 @@ class Qwen38TTNNGDNRowsState:
+                     if body is not None
+                     else zero((1, 1, tile_rows, QKV_WIDTH_PER_DEVICE), ttnn.bfloat16, 3, "GDN rows qkv")
+                 ),
+-                q=body.q if body is not None else zero(qk_shape, ttnn.bfloat16, 2, "GDN rows q"),
+-                k=body.k if body is not None else zero(qk_shape, ttnn.bfloat16, 2, "GDN rows k"),
++                q=body.q if body is not None else zero(qk_shape, ttnn.bfloat16, qk_shard_dim, "GDN rows q"),
++                k=body.k if body is not None else zero(qk_shape, ttnn.bfloat16, qk_shard_dim, "GDN rows k"),
+                 v=(
+                     body.v
+                     if body is not None
+@@ -1164,6 +1195,7 @@ class Qwen38TTNNGDNRowsState:
+                 mesh_contract=mesh_contract,
+                 owns_history=history is None,
+                 owns_body=body is None,
++                flat_qk=flat_qk,
+             )
+             result.validate()
+             return result
+@@ -1176,12 +1208,14 @@ class Qwen38TTNNGDNRowsState:
+         if len({_tensor_key(tensor) for tensor in owned}) != len(owned):
+             raise RuntimeError(f"GDN rows state requires {len(owned)} distinct backing tensors")
+         tile_rows = self.constants.tile_rows
+-        qk_shape = (1, tile_rows, VALUE_HEADS_PER_DEVICE, HEAD_DIM)
++        if self.flat_qk and not is_slab_rows(self.constants.rows):
++            raise RuntimeError(f"the flat q / k form is a slab's, got a {self.constants.rows}-row rows state")
++        qk_shape, qk_shard_dim = _rows_qk_layout(tile_rows, self.flat_qk)
+         expected = {
+             "history": ((1, 1, CHUNK_SIZE, QKV_WIDTH_PER_DEVICE), ttnn.bfloat16, 3),
+             "qkv": ((1, 1, tile_rows, QKV_WIDTH_PER_DEVICE), ttnn.bfloat16, 3),
+-            "q": (qk_shape, ttnn.bfloat16, 2),
+-            "k": (qk_shape, ttnn.bfloat16, 2),
++            "q": (qk_shape, ttnn.bfloat16, qk_shard_dim),
++            "k": (qk_shape, ttnn.bfloat16, qk_shard_dim),
+             "v": ((1, 1, tile_rows, VALUE_WIDTH_PER_DEVICE), ttnn.bfloat16, 3),
+             "beta": ((1, 1, tile_rows, VALUE_HEADS_PER_DEVICE), ttnn.float32, 3),
+             "g": ((1, 1, tile_rows, VALUE_HEADS_PER_DEVICE), ttnn.float32, 3),
+@@ -2622,17 +2656,28 @@ class Qwen38TTNNGDN:
+         constants = rows_state.constants
+         tile_rows = constants.tile_rows
+         full_rows = constants.rows == tile_rows and tile_rows != CHUNK_SIZE  # the long chunk and the slab
+-        q_slice = ttnn.slice(conv, (0, 0, 0, 0), (1, 1, tile_rows, QK_WIDTH_PER_DEVICE), memory_config=l1)
+-        k_slice = ttnn.slice(
+-            conv, (0, 0, 0, QK_WIDTH_PER_DEVICE), (1, 1, tile_rows, 2 * QK_WIDTH_PER_DEVICE), memory_config=l1
+-        )
++        head_split = []
++        if rows_state.flat_qk:
++            # The slab's flat form: the raw q | k columns straight into the persistent buffers (the kernel's prep
++            # normalizes, scales and maps the value heads to their key heads).
++            for name, start, target in (("query", 0, rows_state.q), ("key", QK_WIDTH_PER_DEVICE, rows_state.k)):
++                landed = ttnn.slice(
++                    conv, (0, 0, 0, start), (1, 1, tile_rows, start + QK_WIDTH_PER_DEVICE), output_tensor=target
++                )
++                _require_landed(landed, target, label=f"GDN slab flat {name}")
++        else:
++            q_slice = ttnn.slice(conv, (0, 0, 0, 0), (1, 1, tile_rows, QK_WIDTH_PER_DEVICE), memory_config=l1)
++            k_slice = ttnn.slice(
++                conv, (0, 0, 0, QK_WIDTH_PER_DEVICE), (1, 1, tile_rows, 2 * QK_WIDTH_PER_DEVICE), memory_config=l1
++            )
++            head_split = [("query", q_slice, rows_state.q), ("key", k_slice, rows_state.k)]
+         v_slice = ttnn.slice(
+             conv, (0, 0, 0, 2 * QK_WIDTH_PER_DEVICE), (1, 1, tile_rows, QKV_WIDTH_PER_DEVICE), memory_config=l1
+         )
+         _deallocate(conv)
+         # Heads on dim 2 ([B, T, H, K], the kernel's token-major form); the tile padding of the head
+         # axis is zeroed so no padding value reaches the kernel's head split.
+-        for name, source, target in (("query", q_slice, rows_state.q), ("key", k_slice, rows_state.k)):
++        for name, source, target in head_split:
+             expanded = ttnn.matmul(
+                 source, constants.qk_expand, memory_config=l1, compute_kernel_config=self.compute_config
+             )
+@@ -2721,10 +2766,18 @@ class Qwen38TTNNGDN:
+         beta_rows = ttnn.reshape(beta, (1, tile_rows, VALUE_HEADS_PER_DEVICE))
+         g_rows = ttnn.reshape(g, (1, tile_rows, VALUE_HEADS_PER_DEVICE))
+         v_rows = ttnn.reshape(rows_state.v, (1, tile_rows, VALUE_WIDTH_PER_DEVICE))
+-        # Main's chunk_gated_delta_rule on the normalized rank-four rows; q still takes the HEAD_DIM**-0.5 fold.
++        if rows_state.flat_qk:
++            # The slab's flat form: rank-3 views of the raw q | k columns, normalized and scaled in the kernel.
++            q_rows = ttnn.reshape(rows_state.q, (1, tile_rows, QK_WIDTH_PER_DEVICE))
++            k_rows = ttnn.reshape(rows_state.k, (1, tile_rows, QK_WIDTH_PER_DEVICE))
++            flat = {"num_key_heads": QK_HEADS_PER_DEVICE}
++        else:
++            q_rows, k_rows, flat = rows_state.q, rows_state.k, {}
++        # Main's chunk_gated_delta_rule on the normalized rank-four rows (or the slab's flat raw rows); q takes the
++        # HEAD_DIM**-0.5 fold.
+         output, final_state = ttnn.transformer.chunk_gated_delta_rule(
+-            rows_state.q,
+-            rows_state.k,
++            q_rows,
++            k_rows,
+             v_rows,
+             g_rows,
+             beta_rows,
+@@ -2737,6 +2790,7 @@ class Qwen38TTNNGDN:
+             tril=constants.tril,
+             ones=constants.ones,
+             masks=constants.masks,
++            **flat,
+         )
+         _deallocate(*masked)
+         return self._validate_chunk_rows(output, final_state, rows_state, initial_state, tile_rows)
+-- 
+2.43.0
+

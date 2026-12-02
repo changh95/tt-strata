@@ -1,0 +1,102 @@
+From b2e34812582e7d86c77ccef73ddfa14f83e3f65b Mon Sep 17 00:00:00 2001
+From: Hyunggi Chang <hyunggi.chang95@gmail.com>
+Date: Wed, 2 Dec 2026 23:31:27 +0900
+Subject: [PATCH 3/9] qwen38 prefill driver: the slab-form check no longer
+ rebinds the generic state
+
+c3c0a221b38's validation loop over extra_slabs bound `state`, the constructor's
+generic-state argument, so self.state became the last smaller slab's state and
+the first prefill failed in reset_chunk_state_inplace ("generic text-model
+state was not allocated by this model owner"; T2 run pf-p1-slabs3-1k). The loop
+and the comprehensions now name their slab form `form_state` / `form`; the
+multi-form driver test checks that every reset seeds from the generic state the
+driver was given (it fails on the old loop).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_ttnn_prefill_slab_no_device.py    |  6 +++++-
+ .../tools/qwen38_prefill_driver.py               | 16 +++++++---------
+ 2 files changed, 12 insertions(+), 10 deletions(-)
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+index 4cd4d97e141..c2950f8115a 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+@@ -865,7 +865,11 @@ def test_driver_runs_each_slab_form_largest_first_then_the_chunks(prefill_fakes,
+         1
+     ] * short
+     used = [rows for rows in FORMS if rows in slabs]
+-    assert [call[2] for call in log if call[0] == "reset"] == [32] + ([128] if slabs or long else []) + used
++    # every reset seeds a chunk state from the generic state the driver was given (never a slab state)
++    assert [call[1:] for call in log if call[0] == "reset"] == [
++        ("state", rows) for rows in [32] + ([128] if slabs or long else []) + used
++    ]
++    assert prefill.state == "state" and log[-2][:2] == ("finish", 32)
+     assert [call[1] for call in log if call[0] == "verify"] == [1] + ([2] if slabs or long else []) + [
+         FORM_TRACES[rows] for rows in used
+     ]
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+index 3a6eedbe11c..3655963b603 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+@@ -146,7 +146,7 @@ class Qwen38ChunkPrefill:
+             ("chunk", chunk_trace_id),
+             ("long chunk", long_chunk_trace_id),
+             ("slab", slab_trace_id),
+-            *((f"{getattr(state, 'rows', None)}-row slab", trace) for state, trace in extra_slabs),
++            *((f"{getattr(form_state, 'rows', None)}-row slab", trace) for form_state, trace in extra_slabs),
+         ):
+             if isinstance(trace_id, (bool, str, float)):  # the runtime's trace handle (MeshTraceId) or None
+                 raise ValueError(f"{name} trace id must be a trace handle or None (the eager body), got {trace_id!r}")
+@@ -169,8 +169,8 @@ class Qwen38ChunkPrefill:
+             if slab_state is None:
+                 raise ValueError("smaller slab forms need the largest slab's state")
+             rows_seen = [int(slab_state.rows)]
+-            for state, trace in extra_slabs:
+-                rows = getattr(state, "rows", None)
++            for form_state, trace in extra_slabs:  # not ``state``: that is the generic state argument
++                rows = getattr(form_state, "rows", None)
+                 if not is_slab_rows(rows) or rows >= rows_seen[-1]:
+                     raise ValueError(
+                         f"the smaller slab forms take slab row counts below {rows_seen[-1]}, largest first, got "
+@@ -222,7 +222,7 @@ class Qwen38ChunkPrefill:
+ 
+         if kind == "slab":
+             chunk_state = self.slab_state if chunk_state is None else chunk_state
+-            trace_id = next(trace for state, trace in self.slab_forms if state is chunk_state)
++            trace_id = next(trace for form_state, trace in self.slab_forms if form_state is chunk_state)
+         else:
+             chunk_state, trace_id = {
+                 "long": (self.long_chunk_state, self.long_chunk_trace_id),
+@@ -350,7 +350,7 @@ class Qwen38ChunkPrefill:
+             ple_context = self.forced_step(token, ple_context)
+         position = start_position + aligned
+         remaining = tokens[aligned:]
+-        slab_states = {int(state.rows): state for state, _trace in self.slab_forms}
++        slab_states = {int(form_state.rows): form_state for form_state, _trace in self.slab_forms}
+         slab_rows_plan = slab_plan(len(remaining), tuple(slab_states))
+         slabs = len(slab_rows_plan)
+         after_slabs = len(remaining) - sum(slab_rows_plan)
+@@ -363,7 +363,7 @@ class Qwen38ChunkPrefill:
+         for rows in slab_rows_plan:
+             plan.append((slab_states[rows], "slab", remaining[offset : offset + rows], None))
+             offset += rows
+-        used_slab_states = [state for state, _trace in self.slab_forms if int(state.rows) in slab_rows_plan]
++        used_slab_states = [form for form, _trace in self.slab_forms if int(form.rows) in slab_rows_plan]
+         plan += [
+             (
+                 self.long_chunk_state,
+@@ -422,9 +422,7 @@ class Qwen38ChunkPrefill:
+                 for trace_id in (
+                     (self.chunk_trace_id,)
+                     + ((self.long_chunk_trace_id,) if long_chunks or slabs else ())
+-                    + tuple(
+-                        trace for state, trace in self.slab_forms if any(state is used for used in used_slab_states)
+-                    )
++                    + tuple(trace for form, trace in self.slab_forms if any(form is used for used in used_slab_states))
+                 ):
+                     if trace_id is not None:
+                         TraceAllocationTracker.verify_before_replay(self.mesh, trace_id)
+-- 
+2.43.0
+

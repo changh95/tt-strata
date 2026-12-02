@@ -1,0 +1,918 @@
+From d78841c3349082f65d2776e89eee85946cf19d55 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 01:21:44 +0900
+Subject: [PATCH 9/9] qwen38 prefill: the seed and the hand-off as traces
+ (QWEN38_PREFILL_HANDOFF_TRACE=1), opt-in
+
+Every prefill seeds its chunk states from the generic state (the GDN histories
+from the ring, the QSA kept buffers zeroed, the PLE history from its slots, the
+MTP extensions') and hands off to the 1-row body (the GDN ring slots, the PLE
+slots, the QSA staging tile and raw-key ring, the MTP layer's) eagerly: some
+450 ops, about 30 ms on each side on T2 (the padded 1K prompt: hand-off 518 ms
+of which 486 is the slab and the tail still queued, so ~32 ms of eager finish;
+~60 ms of seed and exposed first-slab preparation before the first replay).
+
+With QWEN38_PREFILL_HANDOFF_TRACE=1 the chain captures at start the device half
+of the seed over every chunk state and MTP extension (one trace) and of the
+hand-off once per form (P % 4, P % 32 != 0), five traces: the GDN ring slots its
+histories land in follow P % 4, the QSA staging tile is the kept slab or zero.
+Each prefill writes the host halves (the ring phases, the PLE contexts, the
+accept scalar, the position, the hand-off's ring-select rows in a persistent
+buffer) and replays the seed trace and its form's hand-off trace, the hand-off
+queued behind the last chunk with no wait in between. The captured ops are the
+eager ones, so the state is bitwise the eager hand-off's; a warm pass compiles
+both hand-off forms before the miss guard closes.
+
+Off (the default) nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../qwen38_flash_next/docs/PREFILL.md         |  11 +
+ .../test_prefill_handoff_trace_no_device.py   | 245 ++++++++++++++++++
+ .../tests/test_prefill_slab_pad_no_device.py  |   1 +
+ .../test_qwen38_prefill_driver_no_device.py   |   4 +-
+ .../tests/test_ttnn_prefill_slab_no_device.py |   1 +
+ .../tools/qwen38_chat_session.py              |  87 ++++++-
+ .../tools/qwen38_prefill_driver.py            |  87 +++++--
+ .../blackhole/qwen38_flash_next/ttnn/model.py | 187 +++++++++++++
+ .../blackhole/qwen38_flash_next/ttnn/ple.py   |   6 +
+ 9 files changed, 610 insertions(+), 19 deletions(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_prefill_handoff_trace_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+index 4f3afdc0782..77e6a4d5c66 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+@@ -73,6 +73,17 @@ At start, before any slab state:
+ 
+ `/health` reports `prefill_slab_rows`.
+ 
++## The traced seed and hand-off
++
++`QWEN38_PREFILL_HANDOFF_TRACE=1` (opt-in) captures the device halves of the prefill's seed (every chunk state and MTP
++extension seeded from the generic state) and of its hand-off as traces at start; each prefill writes their host halves
++(the ring phases, the PLE n-gram contexts, the accept scalar, the position, the hand-off's ring-select rows) and replays
++them instead of running some 450 eager ops (about 30 ms each side on T2). The hand-off has one trace per form
++`(P % 4, P % 32 != 0)`: the GDN ring slots its histories land in follow `P % 4`, and the QSA staging tile is the kept
++slab of an open block or zero. The ops are the eager ones, so the state they leave is bitwise the eager hand-off's. The
++hand-off trace is queued behind the last chunk's replay, so `prefill_handoff_wait_ms` then covers the replays still
++queued and the hand-off together.
++
+ ## Numerics
+ 
+ The slab is tolerance class against the chunk bodies: its matmuls accumulate K in another block order than the
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_handoff_trace_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_handoff_trace_no_device.py
+new file mode 100644
+index 00000000000..363f51fb6c7
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_handoff_trace_no_device.py
+@@ -0,0 +1,245 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The traced seed and hand-off of a prefill (``QWEN38_PREFILL_HANDOFF_TRACE=1``) without a device: the switch, the
++hand-off forms, the driver's replays around their host halves, the model's host halves and captures on fakes, and the
++chain's hand-over of the traces."""
++
++from __future__ import annotations
++
++import contextlib
++from types import SimpleNamespace
++
++import pytest
++
++from models.demos.blackhole.qwen38_flash_next.tools import qwen38_prefill_driver as driver_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import model as model_module
++
++STATES = {rows: SimpleNamespace(rows=rows) for rows in (32, 128, 2048)}
++FORM_TRACES = {form: 60 + index for index, form in enumerate(model_module.HANDOFF_FORMS)}
++
++
++def test_the_switch_and_the_forms(expect_error) -> None:
++    assert not model_module.prefill_handoff_trace_enabled({})
++    assert model_module.prefill_handoff_trace_enabled({"QWEN38_PREFILL_HANDOFF_TRACE": "1"})
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        model_module.prefill_handoff_trace_enabled({"QWEN38_PREFILL_HANDOFF_TRACE": "yes"})
++    # every prefill length has its form, and every form is captured at a length of that form
++    assert {model_module.handoff_form(prefilled) for prefilled in range(1, 500)} == set(model_module.HANDOFF_FORMS)
++    for form, prefilled in model_module.HANDOFF_CAPTURE_PREFILLED.items():
++        assert model_module.handoff_form(prefilled) == form
++    assert model_module.handoff_form(64) == (0, False) and model_module.handoff_form(999) == (3, True)
++
++
++def _traced_prefill(prefill_fakes, *, mtp=None, long_mtp=None, traces=None):
++    return driver_module.Qwen38ChunkPrefill(
++        prefill_fakes.model,
++        "mesh",
++        "state",
++        STATES[32],
++        1,
++        forced_step=prefill_fakes.forced_step,
++        long_chunk_state=STATES[128],
++        long_chunk_trace_id=2,
++        slab_state=STATES[2048],
++        slab_trace_id=30,
++        mtp=mtp,
++        long_mtp=long_mtp,
++        handoff_traces=traces
++        or driver_module.Qwen38PrefillHandoffTraces(
++            seed=50, handoff=dict(FORM_TRACES), ring_select="ring", mtp=mtp is not None
++        ),
++    )
++
++
++@pytest.mark.parametrize("count", [85, 999, 2048 + 128, 2227, 3999])
++def test_the_driver_replays_the_seed_and_the_hand_off_of_the_prompts_form(prefill_fakes, monkeypatch, count) -> None:
++    log = prefill_fakes.log
++    model = prefill_fakes.model
++    model.prefill_seed_host = lambda state, chunk_state: log.append(("seed_host", state, chunk_state.rows))
++    model.prefill_handoff_host = lambda state, chunk_state, prefilled, ring_select, rope_shift=0: (
++        log.append(("handoff_host", state, chunk_state.rows, prefilled, ring_select, rope_shift))
++        or model_module.handoff_form(prefilled)
++    )
++    tokens = list(range(1000, 1000 + count))
++    result = _traced_prefill(prefill_fakes).run(tokens, start_position=0, ple_context=None)
++    names = [entry[0] for entry in log]
++    # the seed: the host half, then its replay right after the synchronize, no eager reset
++    assert "reset" not in names and "finish" not in names
++    seed_at = names.index("seed_host")
++    assert names[seed_at - 1] == "synchronize" and log[seed_at + 1] == ("replay", 50, False)
++    assert log[seed_at] == ("seed_host", "state", 32)
++    # the hand-off: the host half after the last chunk's replay, then the form's trace, then one synchronize
++    form = model_module.handoff_form(count)
++    assert log[-3:] == [
++        ("handoff_host", "state", 32, count, "ring", 0),
++        ("replay", FORM_TRACES[form], False),
++        ("synchronize",),
++    ]
++    replays = [entry[1] for entry in log if entry[0] == "replay"]
++    assert replays[0] == 50 and replays[-1] == FORM_TRACES[form] and 50 not in replays[1:-1]
++    assert result.position == count and 0.0 <= result.timing.handoff_wait_ms <= result.timing.handoff_ms
++    assert [entry[1] for entry in log if entry[0] == "verify"][-6:] == [50, *FORM_TRACES.values()]
++
++
++def test_the_driver_refuses_traces_captured_with_another_mtp_form_or_without_a_traced_chain(
++    expect_error, prefill_fakes
++) -> None:
++    mtp = SimpleNamespace(rows=32)
++    long_mtp = SimpleNamespace(rows=128, slab_rows=2048)
++    without_mtp = driver_module.Qwen38PrefillHandoffTraces(
++        seed=50, handoff=dict(FORM_TRACES), ring_select="r", mtp=False
++    )
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        _traced_prefill(prefill_fakes, mtp=mtp, long_mtp=long_mtp, traces=without_mtp)
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        driver_module.Qwen38ChunkPrefill(
++            prefill_fakes.model,
++            "mesh",
++            "state",
++            STATES[32],
++            None,
++            forced_step=prefill_fakes.forced_step,
++            handoff_traces=without_mtp,
++        )
++    broken = driver_module.Qwen38PrefillHandoffTraces(seed=None, handoff=dict(FORM_TRACES), ring_select="r", mtp=False)
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        _traced_prefill(prefill_fakes, traces=broken)
++
++
++# --------------------------------------------------------------------------- the model's halves on fakes
++
++
++class _GDNState:
++    def __init__(self) -> None:
++        self.conv_phase = 2
++
++
++def _fake_model(monkeypatch, layers):
++    model = object.__new__(model_module.Qwen38TTNNTextModel)
++    model.layers = layers
++    model.allocated_context = 32768
++    model.mesh_device = "mesh"
++    monkeypatch.setattr(model_module.Qwen38TTNNTextModel, "_validate_generic_state", lambda self, state: None)
++    monkeypatch.setattr(model_module.Qwen38TTNNTextModel, "_validate_chunk_state", lambda self, state: None)
++    monkeypatch.setattr(gdn_module, "Qwen38TTNNGDNState", _GDNState)
++    return model
++
++
++def test_the_seed_and_hand_off_host_halves(monkeypatch) -> None:
++    writes = []
++    ple_rows = SimpleNamespace(load_context_from_state=lambda state: writes.append(("ple_context", state)))
++    state = SimpleNamespace(
++        layers=(
++            SimpleNamespace(attention=_GDNState(), ple=None),
++            SimpleNamespace(attention="qsa", ple=SimpleNamespace(token_context="ctx")),
++        ),
++        position=SimpleNamespace(reset=lambda position, shift: writes.append(("position", position, shift))),
++    )
++    chunk_state = SimpleNamespace(rows=32, layers=(SimpleNamespace(ple=None), SimpleNamespace(ple=ple_rows)))
++    model = _fake_model(monkeypatch, layers=(None, None))
++    monkeypatch.setattr(
++        model_module.Qwen38TTNNTextModel,
++        "write_chunk_accepted",
++        lambda self, chunk_state, accepted: writes.append(("accepted", accepted)),
++    )
++    monkeypatch.setattr(
++        model_module.Qwen38TTNNTextModel,
++        "write_handoff_ring_select",
++        lambda self, ring_select, prefilled: writes.append(("ring", ring_select, prefilled)),
++    )
++    model.prefill_seed_host(state, chunk_state)
++    assert state.layers[0].attention.conv_phase == 0
++    assert writes == [("ple_context", state.layers[1].ple), ("accepted", 31)]
++    writes.clear()
++    form = model.prefill_handoff_host(state, chunk_state, 999, "ring")
++    assert form == (3, True) and state.layers[0].attention.conv_phase == 3
++    assert state.layers[1].ple.token_context is None
++    assert writes == [("position", 999, 0), ("ring", "ring", 999), ("accepted", 31)]
++
++
++def test_the_captures_run_the_eager_device_halves_inside_one_trace_each(monkeypatch) -> None:
++    calls = []
++    fake_ttnn = SimpleNamespace(
++        begin_trace_capture=lambda mesh, cq_id: calls.append(("begin",)) or 77,
++        end_trace_capture=lambda mesh, trace, cq_id: calls.append(("end", trace)),
++    )
++    monkeypatch.setattr(model_module, "ttnn", fake_ttnn)
++    monkeypatch.setattr(model_module, "corruptible_allocation_scope", lambda mesh: contextlib.nullcontext())
++
++    class Layer:
++        def __init__(self, name):
++            self.name = name
++
++        def reset_chunk_state_inplace(self, layer_chunk, layer_state):
++            calls.append(("reset", self.name, layer_chunk))
++
++        def finish_chunk_state_inplace(self, layer_chunk, layer_state, *, prefilled, qsa_ring_select):
++            calls.append(("finish", self.name, layer_chunk, prefilled, qsa_ring_select))
++
++    model = _fake_model(monkeypatch, layers=(Layer("l0"), Layer("l1")))
++    state = SimpleNamespace(layers=("g0", "g1"))
++    chunk = {rows: SimpleNamespace(rows=rows, layers=(f"c{rows}.0", f"c{rows}.1")) for rows in (32, 128)}
++    guarded = []
++
++    @contextlib.contextmanager
++    def guard(label):
++        guarded.append(label)
++        yield
++
++    extension = SimpleNamespace(reset_chunk=lambda: calls.append(("mtp_reset",)))
++    assert model.capture_prefill_seed(state, [chunk[32], chunk[128]], guard=guard, mtp_extensions=(extension,)) == 77
++    assert calls == [
++        ("begin",),
++        ("reset", "l0", "c32.0"),
++        ("reset", "l1", "c32.1"),
++        ("reset", "l0", "c128.0"),
++        ("reset", "l1", "c128.1"),
++        ("mtp_reset",),
++        ("end", 77),
++    ]
++    calls.clear()
++    mtp_layer = Layer("mtp")
++    mtp = SimpleNamespace(
++        alignment=SimpleNamespace(layer=mtp_layer, generic_state="mtp_generic"), layer_chunk_state="mtp_chunk"
++    )
++    model.capture_prefill_handoff(state, chunk[32], (2, True), "ring", guard=guard, mtp_extension=mtp)
++    prefilled = model_module.HANDOFF_CAPTURE_PREFILLED[(2, True)]
++    assert calls == [
++        ("begin",),
++        ("finish", "l0", "c32.0", prefilled, "ring"),
++        ("finish", "l1", "c32.1", prefilled, "ring"),
++        ("finish", "mtp", "mtp_chunk", prefilled, "ring"),
++        ("end", 77),
++    ]
++    assert guarded == ["prefill seed capture", "prefill hand-off (2, True) capture"]
++
++
++def test_the_chain_hands_the_traced_seed_and_hand_off_to_the_driver(prefill_fakes) -> None:
++    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
++
++    log = prefill_fakes.log
++    model = prefill_fakes.model
++    model.prefill_seed_host = lambda state, chunk_state: log.append(("seed_host",))
++    model.prefill_handoff_host = lambda state, chunk_state, prefilled, ring_select, rope_shift=0: (
++        model_module.handoff_form(prefilled)
++    )
++    chain = object.__new__(session_module.Qwen38TracedChain)
++    chain.construction = SimpleNamespace(builder=SimpleNamespace(mesh_device="mesh"))
++    chain.built_target = SimpleNamespace(model=model)
++    chain.state = "state"
++    chain.chunk_state, chain.chunk_trace_id, chain.chunk_gdn_step_anchor = STATES[32], 1, False
++    chain.long_chunk_state, chain.long_chunk_trace_id = STATES[128], 2
++    chain.slab_state, chain.slab_trace_id = STATES[2048], 30
++    chain.extra_slab_states, chain.extra_slab_trace_ids, chain.padded_slab_trace_ids = (), (), {}
++    chain.prefill_seed_trace_id, chain.prefill_handoff_trace_ids = 50, dict(FORM_TRACES)
++    chain.handoff_ring_select = "ring"
++    chain.mtp = None
++    chain.head_trace_ids, chain.tail_trace_ids = [10], [12]
++    chain.chunk_prefill(
++        list(range(1000, 3227)), start_position=0, ple_context=None, forced_step=prefill_fakes.forced_step
++    )
++    replays = [entry[1] for entry in log if entry[0] == "replay"]
++    assert replays[0] == 50 and replays[-1] == FORM_TRACES[model_module.handoff_form(2227)]
++    assert chain.trace_ids() == [10, 12, 1, 2, 30, 50, *FORM_TRACES.values()]
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_slab_pad_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_slab_pad_no_device.py
+index 28d1dd259e5..4bf3b2a09aa 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_slab_pad_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_slab_pad_no_device.py
+@@ -275,6 +275,7 @@ def test_the_chain_hands_the_padded_traces_to_the_driver(prefill_fakes) -> None:
+     chain.extra_slab_trace_ids = (TRACES[1024], TRACES[512])
+     chain.padded_slab_trace_ids = dict(PADDED_TRACES)
+     chain.mtp = None
++    chain.prefill_seed_trace_id, chain.prefill_handoff_trace_ids = None, {}
+     chain.head_trace_ids, chain.tail_trace_ids = [10], [12]
+     result = chain.chunk_prefill(
+         list(range(1000, 4999)), start_position=0, ple_context=None, forced_step=prefill_fakes.forced_step
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
+index 2ba33d90239..d56e295f885 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
+@@ -252,7 +252,9 @@ def test_driver_source_pins() -> None:
+     )
+     assert run.count("ttnn.record_event(") == 2 and run.count("ttnn.event_synchronize(") == 2
+     chunk = inspect.getsource(Qwen38ChunkPrefill._run_chunk)
+-    assert "ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=blocking)" in chunk
++    assert "self._replay_trace(trace_id, blocking=blocking)" in chunk
++    replay = inspect.getsource(Qwen38ChunkPrefill._replay_trace)
++    assert "ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=blocking)" in replay
+     assert (
+         "self.model.forward_prefill_chunk_generic(\n"
+         "            chunk_state,\n"
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+index d0a1f142dc1..ce88a1b1a88 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+@@ -1017,6 +1017,7 @@ def test_the_chain_hands_every_slab_form_to_the_driver(prefill_fakes) -> None:
+     chain.extra_slab_trace_ids = (FORM_TRACES[1024], FORM_TRACES[512])
+     chain.mtp = None
+     chain.padded_slab_trace_ids = {}
++    chain.prefill_seed_trace_id, chain.prefill_handoff_trace_ids = None, {}
+     chain.head_trace_ids, chain.tail_trace_ids = [10, 11], [12, 13]
+     tokens = list(range(1000, 1000 + 3999))
+     result = chain.chunk_prefill(tokens, start_position=0, ple_context=None, forced_step=prefill_fakes.forced_step)
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+index 033a39cc65a..3aedbf2ce02 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+@@ -44,6 +44,7 @@ from models.demos.blackhole.qwen38_flash_next.tools.live_decode_construction imp
+ )
+ from models.demos.blackhole.qwen38_flash_next.tools.qwen38_prefill_driver import (
+     Qwen38ChunkPrefill,
++    Qwen38PrefillHandoffTraces,
+     Qwen38PrefillResult,
+     alignment_steps,
+ )
+@@ -74,7 +75,12 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
+ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDING_TOKEN
+ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan as gdn_rows_scan_module
+ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import mtp_accept as mtp_accept_module
+-from models.demos.blackhole.qwen38_flash_next.ttnn.model import GENERIC_HEAD_LAYERS, Qwen38TTNNGenericTraceKey
++from models.demos.blackhole.qwen38_flash_next.ttnn.model import (
++    GENERIC_HEAD_LAYERS,
++    HANDOFF_FORMS,
++    Qwen38TTNNGenericTraceKey,
++    prefill_handoff_trace_enabled,
++)
+ 
+ # Device positions must stay below allocated_context (RoPE lookup, KV write). CONTEXT_LIMIT is the default build's;
+ # a session derives its own from the chain's allocated context.
+@@ -2019,6 +2025,11 @@ class Qwen38TracedChain:
+     extra_slab_capture_ms: tuple[float, ...] = ()
+     # The padded trace of each slab form by its rows (QWEN38_SLAB_PAD=1, ttnn/slab_pad.py); empty without the switch.
+     padded_slab_trace_ids: dict[int, Any] = field(default_factory=dict)
++    # The traced seed and hand-off of the prefill (QWEN38_PREFILL_HANDOFF_TRACE=1): the seed trace, one hand-off trace
++    # per model.HANDOFF_FORMS entry and the ring-select rows they read; None / empty when the hand-off runs eagerly.
++    prefill_seed_trace_id: Any = None
++    prefill_handoff_trace_ids: dict[tuple[int, bool], Any] = field(default_factory=dict)
++    handoff_ring_select: Any = None
+     # The GDN state re-anchor the chunk trace was captured with (every chunk replay commits through it).
+     chunk_gdn_step_anchor: bool = False
+     sampling: sampling_step.Qwen38SamplingChainExtension | None = None
+@@ -2165,6 +2176,16 @@ class Qwen38TracedChain:
+             long_mtp=None if self.mtp is None else self.mtp.long_chunk_extension,
+             extra_slabs=tuple(zip(self.extra_slab_states, self.extra_slab_trace_ids)),
+             padded_slab_traces=dict(self.padded_slab_trace_ids) or None,
++            handoff_traces=(
++                None
++                if self.prefill_seed_trace_id is None
++                else Qwen38PrefillHandoffTraces(
++                    seed=self.prefill_seed_trace_id,
++                    handoff=dict(self.prefill_handoff_trace_ids),
++                    ring_select=self.handoff_ring_select,
++                    mtp=self.mtp is not None,
++                )
++            ),
+             **({} if event_rows is None else {"event_rows": event_rows}),
+         ).run(
+             token_ids,
+@@ -2334,6 +2355,8 @@ class Qwen38TracedChain:
+         slab_rows = slab_forms[0] if slab_forms else None  # the largest form; the smaller ones follow it
+         # QWEN38_MTP_SLAB_PASS=1: the MTP layer's slab rows in one pass per slab form (mtp_v2.Qwen38TTNNMTPSlabPass)
+         mtp_slab_pass = mtp is not None and bool(slab_forms) and mtp_v2.mtp_slab_pass_enabled()
++        # QWEN38_PREFILL_HANDOFF_TRACE=1: the prefill's seed and hand-off as traces (model.capture_prefill_*)
++        handoff_trace = chunked_prefill and prefill_handoff_trace_enabled()
+         if slab_rows is not None and (not is_slab_rows(slab_rows) or not long_chunks):
+             raise ValueError(f"a prefill slab needs a slab row count and the long chunks, got {slab_rows!r}")
+         # A slab under MTP runs the MTP rows through the 128-row twin's slab form; the slab requires the long chunks.
+@@ -2521,6 +2544,8 @@ class Qwen38TracedChain:
+             state,
+             extra_layers=() if chain_mtp is None else ((chain_mtp.alignment.layer, chain_mtp.alignment.generic_state),),
+         )
++        # The traced hand-off's ring-select rows, before any capture as the snapshot buffers.
++        handoff_ring_select = model.allocate_handoff_ring_select() if handoff_trace else None
+         token_row_io = model.model_io.embedding.upload_token_row(SEED_TOKEN_ID)
+         prepared = model.prepare_generic_decode_inputs(SEED_TOKEN_ID, state, device_token=token_row_io)
+         ple_row_mapper = ttnn.ShardTensor2dMesh(mesh, mesh_shape=MESH_SHAPE, dims=(None, 3))
+@@ -2842,6 +2867,24 @@ class Qwen38TracedChain:
+                         f"{snapshot_position}: max abs {float((actual.float() - expected.float()).abs().max())}"
+                     )
+         marker("after-chat-snapshot-warm-pass")
++        if handoff_trace:
++            # The traced seed and hand-off's programs, eagerly before the miss guard: every chunk state's seed and the
++            # hand-off with a closed and an open block (the MTP extensions' too). The reset below restores the state.
++            marker("before-chat-handoff-warm-pass")
++            synchronize()
++            for warm_chunk_state in (chunk_state, long_chunk_state, slab_state, *extra_slab_states):
++                if warm_chunk_state is not None:
++                    model.reset_chunk_state_inplace(state, warm_chunk_state)
++            if chain_mtp is not None:
++                for extension in (chain_mtp.chunk_extension, chain_mtp.long_chunk_extension):
++                    if extension is not None:
++                        extension.reset_chunk()
++            for warm_prefilled in (CHUNK_ROWS, CHUNK_ROWS + 4):
++                model.finish_prefill(state, chunk_state, warm_prefilled)
++                if chain_mtp is not None:
++                    chain_mtp.chunk_extension.finish_chunk(model, prefilled=warm_prefilled)
++            synchronize()
++            marker("after-chat-handoff-warm-pass")
+ 
+         # Pre-capture reset, the tracker's acknowledgements of every host- or trace-written buffer, then the miss
+         # guard closes.
+@@ -3060,6 +3103,41 @@ class Qwen38TracedChain:
+                     )
+                     synchronize()
+                     marker(f"after-chat-padded-slab-{padded_rows}-capture")
++        if handoff_trace:
++            # The prefill's seed (every chunk state and MTP extension) and its hand-off per form, then the ring phases
++            # back at 0 (a hand-off capture leaves them at its form's).
++            marker("before-chat-handoff-captures")
++
++            def handoff_guard(label: str):
++                return resident_decode.forbid_trace_body_host_io_and_sync(phase=f"chat {label}")
++
++            chain.handoff_ring_select = handoff_ring_select
++            chain.prefill_seed_trace_id = model.capture_prefill_seed(
++                state,
++                [form for form in (chunk_state, long_chunk_state, slab_state, *extra_slab_states) if form is not None],
++                guard=handoff_guard,
++                mtp_extensions=(
++                    ()
++                    if chain_mtp is None
++                    else tuple(
++                        extension
++                        for extension in (chain_mtp.chunk_extension, chain_mtp.long_chunk_extension)
++                        if extension is not None
++                    )
++                ),
++            )
++            for form in HANDOFF_FORMS:
++                chain.prefill_handoff_trace_ids[form] = model.capture_prefill_handoff(
++                    state,
++                    chunk_state,
++                    form,
++                    handoff_ring_select,
++                    guard=handoff_guard,
++                    mtp_extension=None if chain_mtp is None else chain_mtp.chunk_extension,
++                )
++            model.restore_gdn_conv_phases(state)
++            synchronize()
++            marker("after-chat-handoff-captures")
+         # The MTP traces term is what the MTP captures add after the last prefill capture.
+         dram_after_prefill_captures = dram_allocated_per_bank()
+ 
+@@ -3208,6 +3286,8 @@ class Qwen38TracedChain:
+                     self.slab_trace_id,
+                     *self.extra_slab_trace_ids,
+                     *self.padded_slab_trace_ids.values(),
++                    self.prefill_seed_trace_id,
++                    *self.prefill_handoff_trace_ids.values(),
+                 )
+                 if trace_id is not None
+             ]
+@@ -3233,6 +3313,8 @@ class Qwen38TracedChain:
+         self.slab_trace_id = None
+         self.extra_slab_trace_ids = ()
+         self.padded_slab_trace_ids = {}
++        self.prefill_seed_trace_id = None
++        self.prefill_handoff_trace_ids = {}
+         if self.mtp is not None:
+             self.mtp.traces = None
+             self.mtp.split_traces = None
+@@ -3258,6 +3340,9 @@ class Qwen38TracedChain:
+         if self.prepared.active:
+             self.prepared.release()
+         ttnn.deallocate(self.token_row_io)
++        if self.handoff_ring_select is not None:
++            ttnn.deallocate(self.handoff_ring_select)
++            self.handoff_ring_select = None
+         for extra_state in reversed(self.extra_slab_states):  # before the 32-row state whose histories they share
+             self.built_target.model.release_chunk_state(extra_state)
+         self.extra_slab_states = ()
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+index 49e02177d97..007c42782cb 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+@@ -29,7 +29,7 @@ its replay, and the rows after it (fewer than 32 when it is cheapest) run as chu
+ from __future__ import annotations
+ 
+ import time
+-from collections.abc import Callable, Sequence
++from collections.abc import Callable, Mapping, Sequence
+ from dataclasses import dataclass
+ from typing import Any
+ 
+@@ -206,6 +206,18 @@ class Qwen38PrefillTiming:
+     handoff_wait_ms: float = 0.0
+ 
+ 
++@dataclass(frozen=True)
++class Qwen38PrefillHandoffTraces:
++    """The traced seed and hand-off of a chain (QWEN38_PREFILL_HANDOFF_TRACE=1, model.capture_prefill_seed /
++    capture_prefill_handoff): the seed trace, one hand-off trace per ``model.HANDOFF_FORMS`` entry, the persistent
++    ring-select rows the hand-off reads, and whether the traces include the MTP extensions' seed and hand-off."""
++
++    seed: Any
++    handoff: Mapping[tuple[int, bool], Any]
++    ring_select: Any
++    mtp: bool
++
++
+ @dataclass(frozen=True)
+ class Qwen38PrefillResult:
+     position: int  # P after the prefill: the count of positions consumed
+@@ -239,6 +251,7 @@ class Qwen38ChunkPrefill:
+         long_mtp: Any = None,
+         extra_slabs: Sequence[tuple[Any, Any]] = (),
+         padded_slab_traces: dict[int, Any] | None = None,
++        handoff_traces: Qwen38PrefillHandoffTraces | None = None,
+     ) -> None:
+         if isinstance(event_interval, bool) or type(event_interval) is not int or event_interval <= 0:
+             raise ValueError(f"event interval must be a positive int, got {event_interval!r}")
+@@ -317,6 +330,19 @@ class Qwen38ChunkPrefill:
+                 if isinstance(trace, (bool, str, float)) or (trace is None) != (slab_trace_id is None):
+                     raise ValueError(f"the {rows}-row padded slab trace must be traced as the slab is, got {trace!r}")
+         self.padded_slab_traces = None if padded_slab_traces is None else dict(padded_slab_traces)
++        if handoff_traces is not None:
++            if chunk_trace_id is None:
++                raise ValueError("a traced seed and hand-off belong to a traced chain")
++            if handoff_traces.mtp != (mtp is not None):
++                raise ValueError(
++                    f"the hand-off traces were captured {'with' if handoff_traces.mtp else 'without'} the MTP "
++                    "extensions, "
++                    f"the driver runs {'with' if mtp is not None else 'without'} them"
++                )
++            for name, trace in (("seed", handoff_traces.seed), *handoff_traces.handoff.items()):
++                if trace is None or isinstance(trace, (bool, str, float)):
++                    raise ValueError(f"the {name} trace must be a trace handle, got {trace!r}")
++        self.handoff_traces = handoff_traces
+         self.forced_step = forced_step
+         self.pad_token_id = pad_token_id
+         self.event_interval = event_interval
+@@ -348,7 +374,7 @@ class Qwen38ChunkPrefill:
+                 "short": (self.chunk_state, self.chunk_trace_id),
+             }[kind]
+         if trace_id is not None:
+-            ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=blocking)
++            self._replay_trace(trace_id, blocking=blocking)
+             return
+         short = kind == "short"
+         self.model.forward_prefill_chunk_generic(
+@@ -361,6 +387,11 @@ class Qwen38ChunkPrefill:
+         if blocking:
+             ttnn.synchronize_device(self.mesh)
+ 
++    def _replay_trace(self, trace_id: Any, *, blocking: bool) -> None:
++        """One captured trace's replay on command queue 0 (the chunks, the slabs, the traced seed and hand-off)."""
++
++        ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=blocking)
++
+     @staticmethod
+     def _chunk_positions(
+         positions: mrope.Qwen38MRoPEPositions | None, chunk_start: int, rows: Sequence[int]
+@@ -535,15 +566,20 @@ class Qwen38ChunkPrefill:
+                     f"the padded tail chunk ends at {end}, past the allocated context {self.model.allocated_context}"
+                 )
+             ttnn.synchronize_device(self.mesh)
+-            self.model.reset_chunk_state_inplace(self.state, self.chunk_state)
+-            if long_chunks or slabs:
+-                self.model.reset_chunk_state_inplace(self.state, self.long_chunk_state)
+-            for slab_state in used_slab_states:
+-                self.model.reset_chunk_state_inplace(self.state, slab_state)
+-            if self.mtp is not None:
+-                self.mtp.reset_chunk()
+-                if (long_chunks or slabs) and self.long_mtp is not None:
+-                    self.long_mtp.reset_chunk()
++            if self.handoff_traces is not None:
++                # The traced seed: its host half, then every chunk state's device half in one replay.
++                self.model.prefill_seed_host(self.state, self.chunk_state)
++                self._replay_trace(self.handoff_traces.seed, blocking=False)
++            else:
++                self.model.reset_chunk_state_inplace(self.state, self.chunk_state)
++                if long_chunks or slabs:
++                    self.model.reset_chunk_state_inplace(self.state, self.long_chunk_state)
++                for slab_state in used_slab_states:
++                    self.model.reset_chunk_state_inplace(self.state, slab_state)
++                if self.mtp is not None:
++                    self.mtp.reset_chunk()
++                    if (long_chunks or slabs) and self.long_mtp is not None:
++                        self.long_mtp.reset_chunk()
+             if self.verify_allocations and self.chunk_trace_id is not None:
+                 verify_started_ns = time.perf_counter_ns()
+                 for trace_id in (
+@@ -551,6 +587,11 @@ class Qwen38ChunkPrefill:
+                     + ((self.long_chunk_trace_id,) if long_chunks or slabs else ())
+                     + tuple(trace for form, trace in self.slab_forms if any(form is used for used in used_slab_states))
+                     + tuple(self.padded_slab_traces[int(plan[index][0].rows)] for index in sorted(padded))
++                    + (
++                        ()
++                        if self.handoff_traces is None
++                        else (self.handoff_traces.seed, *self.handoff_traces.handoff.values())
++                    )
+                 ):
+                     if trace_id is not None:
+                         TraceAllocationTracker.verify_before_replay(self.mesh, trace_id)
+@@ -672,16 +713,27 @@ class Qwen38ChunkPrefill:
+                     between_chunks(row_offset, len(remaining))
+             position += consumed
+             handoff_started_ns = time.perf_counter_ns()
+-            ttnn.synchronize_device(self.mesh)
+-            handoff_wait_ms = (time.perf_counter_ns() - handoff_started_ns) / 1_000_000
+             # The decode's shift after the prefill; a prompt that ends in text (Qwen38VisionPrompt.validate_prompt)
+             # keeps it within the next position's block start.  A stop inside an image leaves a state no request
+             # decodes from (an image prompt always resets), so its shift is clamped to a valid value.
+             rope_shift = 0 if positions is None else min(positions.shift_at(position), position & ~3)
+-            self.model.finish_prefill(self.state, self.chunk_state, position, rope_shift=rope_shift)
+-            if self.mtp is not None:
+-                self.mtp.finish_chunk(self.model, prefilled=position)
+-            ttnn.synchronize_device(self.mesh)
++            if self.handoff_traces is not None:
++                # The traced hand-off: its host half (queued behind the last replays), then the device half of its form
++                # (with the MTP extension's) in one replay; the wait covers the replays still queued and the hand-off.
++                form = self.model.prefill_handoff_host(
++                    self.state, self.chunk_state, position, self.handoff_traces.ring_select, rope_shift=rope_shift
++                )
++                self._replay_trace(self.handoff_traces.handoff[form], blocking=False)
++                wait_started_ns = time.perf_counter_ns()
++                ttnn.synchronize_device(self.mesh)
++                handoff_wait_ms = (time.perf_counter_ns() - wait_started_ns) / 1_000_000
++            else:
++                ttnn.synchronize_device(self.mesh)
++                handoff_wait_ms = (time.perf_counter_ns() - handoff_started_ns) / 1_000_000
++                self.model.finish_prefill(self.state, self.chunk_state, position, rope_shift=rope_shift)
++                if self.mtp is not None:
++                    self.mtp.finish_chunk(self.model, prefilled=position)
++                ttnn.synchronize_device(self.mesh)
+             handoff_ms = (time.perf_counter_ns() - handoff_started_ns) / 1_000_000
+         timing = Qwen38PrefillTiming(
+             alignment_steps=aligned,
+@@ -713,6 +765,7 @@ class Qwen38ChunkPrefill:
+ 
+ __all__ = [
+     "CHUNK_EVENT_INTERVAL",
++    "Qwen38PrefillHandoffTraces",
+     "CHUNK_PAD_TOKEN_ID",
+     "Qwen38ChunkPrefill",
+     "Qwen38PrefillResult",
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/model.py b/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
+index 8b611587153..ae5574f6c12 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
+@@ -15,6 +15,7 @@ from __future__ import annotations
+ 
+ import contextlib
+ import dataclasses
++import os
+ import time
+ import warnings
+ from collections.abc import Callable, Sequence
+@@ -101,6 +102,29 @@ GENERIC_TRACE_PARTS_SINGLE = ("body",)
+ GENERIC_TRACE_PARTS_SPLIT = ("head", "tail")
+ 
+ 
++# The traced hand-off's forms (P % 4, P % 32 != 0): the GDN ring slots its histories land in follow P % 4, the QSA
++# staging tile is the kept slab (an open block) or zero; P % 32 == 0 implies P % 4 == 0. HANDOFF_CAPTURE_PREFILLED is
++# a prefill length of each form, the one a capture is recorded with.
++HANDOFF_FORMS = ((0, False), (0, True), (1, True), (2, True), (3, True))
++HANDOFF_CAPTURE_PREFILLED = {(0, False): 32, (0, True): 36, (1, True): 33, (2, True): 34, (3, True): 35}
++PREFILL_HANDOFF_TRACE_ENV = "QWEN38_PREFILL_HANDOFF_TRACE"
++
++
++def prefill_handoff_trace_enabled(environ=None) -> bool:
++    """``QWEN38_PREFILL_HANDOFF_TRACE``: ``1`` captures the prefill's seed and hand-off as traces; else eager."""
++
++    value = (os.environ if environ is None else environ).get(PREFILL_HANDOFF_TRACE_ENV, "").strip()
++    if value not in ("", "0", "1"):
++        raise ValueError(f"{PREFILL_HANDOFF_TRACE_ENV} must be 0 or 1, got {value!r}")
++    return value == "1"
++
++
++def handoff_form(prefilled: int) -> tuple[int, bool]:
++    """The hand-off form of a prefill of ``prefilled`` positions."""
++
++    return prefilled % 4, prefilled % 32 != 0
++
++
+ class Qwen38TTNNCleanupError(RuntimeError):
+     """One or more independent task-owned tensor releases failed."""
+ 
+@@ -2495,6 +2519,169 @@ class Qwen38TTNNTextModel:
+         except BaseException as error:
+             self._mark_poisoned("reset_chunk_state_inplace", 0, error)
+ 
++    # ------------------------------------------------------------------ the traced seed and hand-off of a prefill
++    # (QWEN38_PREFILL_HANDOFF_TRACE=1): the device halves of reset_chunk_state_inplace over every chunk state and of
++    # finish_prefill captured once at start (the hand-off once per HANDOFF_FORMS entry: the GDN ring slots it writes
++    # follow P % 4, the QSA staging tile P % 32 != 0); the host halves (the conv phases, the PLE contexts, the accept
++    # scalar, the position, the hand-off's ring select) written around each replay. The ops are the eager ones.
++
++    def allocate_handoff_ring_select(self):
++        """The hand-off's persistent ring-select rows (BF16 TILE ``[1,1,32,32]``, replicated), host-written before each
++        traced hand-off; allocate before any capture."""
++
++        return ttnn.from_torch(
++            torch.zeros((1, 1, CHUNK_ROWS, CHUNK_ROWS), dtype=torch.bfloat16),
++            dtype=ttnn.bfloat16,
++            layout=ttnn.TILE_LAYOUT,
++            device=self.mesh_device,
++            memory_config=ttnn.DRAM_MEMORY_CONFIG,
++            mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
++        )
++
++    def write_handoff_ring_select(self, ring_select, prefilled: int) -> None:
++        """Host write of the ring-select rows of a hand-off after ``prefilled`` positions (outside any trace)."""
++
++        host = ttnn.from_torch(
++            qsa_module.chunk_handoff_ring_select_rows(prefilled),
++            dtype=ttnn.bfloat16,
++            layout=ttnn.TILE_LAYOUT,
++            mesh_mapper=replicate_tensor_2d_mesh_mapper(self.mesh_device),
++        )
++        ttnn.copy_host_to_device_tensor(host, ring_select)
++
++    def _set_gdn_conv_phases(self, state: Qwen38TTNNTextModelGenericState, phase: int) -> None:
++        for layer_state in state.layers:
++            if isinstance(layer_state.attention, gdn_module.Qwen38TTNNGDNState):
++                layer_state.attention.conv_phase = phase
++
++    def restore_gdn_conv_phases(self, state: Qwen38TTNNTextModelGenericState) -> None:
++        """Every GDN ring phase back at 0 (after the hand-off captures, which leave them at their forms')."""
++
++        self._validate_generic_state(state)
++        self._set_gdn_conv_phases(state, 0)
++
++    def capture_prefill_seed(
++        self,
++        state: Qwen38TTNNTextModelGenericState,
++        chunk_states: Sequence[Qwen38TTNNTextModelChunkState],
++        *,
++        guard: Callable[[str], AbstractContextManager[Any]],
++        mtp_extensions: Sequence[Any] = (),
++        cq_id: int = 0,
++    ) -> int:
++        """Capture the device half of the seed of every chunk state (the 32-row one first) and of the MTP chunk
++        extensions: the GDN histories from the ring at phase 0, the QSA kept buffers zeroed, the PLE history from its
++        slots. Replay it after :meth:`prefill_seed_host`."""
++
++        self._validate_generic_state(state)
++        if not chunk_states or chunk_states[0].rows != CHUNK_ROWS:
++            raise ValueError("the prefill seed starts from the 32-row chunk state")
++        with corruptible_allocation_scope(self.mesh_device):
++            trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=cq_id)
++            try:
++                with guard("prefill seed capture"):
++                    for chunk_state in chunk_states:
++                        self._validate_chunk_state(chunk_state)
++                        for layer, layer_state, layer_chunk in zip(self.layers, state.layers, chunk_state.layers):
++                            layer.reset_chunk_state_inplace(layer_chunk, layer_state)
++                    for extension in mtp_extensions:
++                        extension.reset_chunk()
++            except BaseException as error:
++                self._abort_trace_capture(trace_id, cq_id=cq_id, part="prefill seed", error=error)
++                raise
++            ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=cq_id)
++        return trace_id
++
++    def prefill_seed_host(
++        self, state: Qwen38TTNNTextModelGenericState, chunk_state: Qwen38TTNNTextModelChunkState
++    ) -> None:
++        """The host half of the seed (outside any trace): every GDN ring at phase 0 (a chunk starts at P % 32 == 0),
++        the 32-row PLE rows state's n-gram context from the generic state, the accept scalar of a full chunk."""
++
++        self._validate_generic_state(state)
++        self._validate_chunk_state(chunk_state)
++        if chunk_state.rows != CHUNK_ROWS:
++            raise ValueError(f"the prefill seed's host half reads the {CHUNK_ROWS}-row chunk state")
++        self._set_gdn_conv_phases(state, 0)
++        for layer_state, layer_chunk in zip(state.layers, chunk_state.layers):
++            if layer_chunk.ple is not None:
++                layer_chunk.ple.load_context_from_state(layer_state.ple)
++        self.write_chunk_accepted(chunk_state, CHUNK_ROWS - 1)
++
++    def capture_prefill_handoff(
++        self,
++        state: Qwen38TTNNTextModelGenericState,
++        chunk_state: Qwen38TTNNTextModelChunkState,
++        form: tuple[int, bool],
++        ring_select,
++        *,
++        guard: Callable[[str], AbstractContextManager[Any]],
++        mtp_extension: Any = None,
++        cq_id: int = 0,
++    ) -> int:
++        """Capture the device half of :meth:`finish_prefill` for one hand-off form ``(P % 4, P % 32 != 0)`` (and of
++        the MTP 32-row extension's ``finish_chunk``) on the persistent ``ring_select``. The capture runs the eager
++        per-layer hand-off, so it leaves the GDN conv phases at the form's; the caller restores them."""
++
++        if form not in HANDOFF_FORMS:
++            raise ValueError(f"a hand-off form is one of {HANDOFF_FORMS}, got {form!r}")
++        self._validate_generic_state(state)
++        self._validate_chunk_state(chunk_state)
++        if chunk_state.rows != CHUNK_ROWS:
++            raise ValueError(f"the hand-off reads the {CHUNK_ROWS}-row chunk state, got {chunk_state.rows} rows")
++        prefilled = HANDOFF_CAPTURE_PREFILLED[form]
++        with corruptible_allocation_scope(self.mesh_device):
++            trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=cq_id)
++            try:
++                with guard(f"prefill hand-off {form} capture"):
++                    for layer, layer_state, layer_chunk in zip(self.layers, state.layers, chunk_state.layers):
++                        layer.finish_chunk_state_inplace(
++                            layer_chunk, layer_state, prefilled=prefilled, qsa_ring_select=ring_select
++                        )
++                    if mtp_extension is not None:
++                        mtp_extension.alignment.layer.finish_chunk_state_inplace(
++                            mtp_extension.layer_chunk_state,
++                            mtp_extension.alignment.generic_state,
++                            prefilled=prefilled,
++                            qsa_ring_select=ring_select,
++                        )
++            except BaseException as error:
++                self._abort_trace_capture(trace_id, cq_id=cq_id, part="prefill hand-off", error=error)
++                raise
++            ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=cq_id)
++        return trace_id
++
++    def prefill_handoff_host(
++        self,
++        state: Qwen38TTNNTextModelGenericState,
++        chunk_state: Qwen38TTNNTextModelChunkState,
++        prefilled: int,
++        ring_select,
++        *,
++        rope_shift: int = 0,
++    ) -> tuple[int, bool]:
++        """The host half of :meth:`finish_prefill` (outside any trace): ``P`` and the rotary shift, the GDN conv
++        phases at ``prefilled % 4``, the PLE context left to the caller, the ring-select rows and the accept scalar.
++        Returns the hand-off form whose trace replays the device half."""
++
++        self._validate_generic_state(state)
++        self._validate_chunk_state(chunk_state)
++        if chunk_state.rows != CHUNK_ROWS:
++            raise ValueError(f"the hand-off reads the {CHUNK_ROWS}-row chunk state, got {chunk_state.rows} rows")
++        if isinstance(prefilled, bool) or type(prefilled) is not int or not 0 <= prefilled <= self.allocated_context:
++            raise ValueError(
++                f"prefilled position count must be an int in [0,{self.allocated_context}], got {prefilled!r}"
++            )
++        require_rope_shift(rope_shift, prefilled)
++        state.position.reset(prefilled, rope_shift)
++        self._set_gdn_conv_phases(state, prefilled % gdn_module.CONV_KERNEL_SIZE)
++        for layer_state in state.layers:
++            if layer_state.ple is not None:
++                layer_state.ple.token_context = None  # the generic body's caller owns the n-gram context
++        self.write_handoff_ring_select(ring_select, prefilled)
++        self.write_chunk_accepted(chunk_state, CHUNK_ROWS - 1)
++        return handoff_form(prefilled)
++
+     def write_chunk_accepted(self, chunk_state: Qwen38TTNNTextModelChunkState, accepted: int) -> None:
+         """Host write of the accept scalar (outside any trace): 31 for a full chunk, r - 1 for r real rows."""
+ 
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/ple.py b/models/demos/blackhole/qwen38_flash_next/ttnn/ple.py
+index 8e1d98f93db..b0a1a4b281f 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/ple.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/ple.py
+@@ -480,6 +480,12 @@ class Qwen38TTNNPLERowsState:
+         combined = ttnn.concat(list(state.conv), dim=1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+         _copy_inplace(combined, self.history, label="PLE rows history load")
+         _deallocate(combined)
++        self.load_context_from_state(state)
++
++    def load_context_from_state(self, state: Qwen38TTNNPLEState) -> None:
++        """The host half of :meth:`load_from_state`: the committed stream's n-gram context (a traced seed replays the
++        device half)."""
++
+         self.token_context = None if state.token_context is None else tuple(int(v) for v in state.token_context[0])
+ 
+     def store_to_state(self, state: Qwen38TTNNPLEState) -> None:
+-- 
+2.43.0
+

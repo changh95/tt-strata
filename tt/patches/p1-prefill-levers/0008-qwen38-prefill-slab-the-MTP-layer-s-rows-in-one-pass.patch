@@ -1,0 +1,865 @@
+From d43b10339038c5fa8aed9c9021fd65cb10e2945b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 01:04:15 +0900
+Subject: [PATCH 8/9] qwen38 prefill slab: the MTP layer's rows in one pass
+ (QWEN38_MTP_SLAB_PASS=1), opt-in
+
+With --mtp a slab runs the MTP layer's rows as ROWS / 128 slices of the
+128-row form after layer 47 (on T2 MTP 4 prefill is about 10% slower than MTP
+off, ~0.1 s per 2048-row slab). With QWEN38_MTP_SLAB_PASS=1 the 128-row twin
+also holds a one-pass form per slab form (mtp_v2.Qwen38TTNNMTPSlabPass): the
+MTP layer's chunk state at the slab's rows (its QSA chunk buffers, a slab MoE
+on the slab state's shared combine buffer and call form), the slab's MTP token
+row and feature rows. The slab body hands forward_slab_rows its own QSA chunk
+inputs and constants, and the MTP layer's rows run through the layer's slab
+body over every row, as the backbone's layers run.
+
+- mtp.Qwen38TTNNMTPInput.rows takes a slab's rows: the fc projections as one
+  wide 2D-multicast linear per branch (the 32/128-row forms are unchanged).
+- moe: a slab instance flagged slab_without_residents (the MTP layer has no
+  resident prefill weights) runs the shared expert's gate and up as two
+  linears on interleaved copies; the backbone keeps the fused sibling and its
+  guard. The MTP QSA takes the slab body's existing K/V fallback.
+- the MTP admission adds an upper-bound term per pass (2 KB per row per device
+  + 256 KB, an eighth per bank + 64 KB): ~0.92 MB per bank for 2048,1024,512.
+
+Off (the default) nothing changes. The MTP layer's prefill KV rows are
+tolerance class against the slices': they feed the drafts only.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../qwen38_flash_next/docs/NUMERICS.md        |   2 +
+ .../qwen38_flash_next/docs/PREFILL.md         |   6 +-
+ .../tests/test_mtp_slab_pass_no_device.py     | 261 ++++++++++++++++++
+ .../tools/qwen38_chat_session.py              |  41 ++-
+ .../blackhole/qwen38_flash_next/ttnn/model.py |   9 +-
+ .../blackhole/qwen38_flash_next/ttnn/moe.py   |  43 ++-
+ .../blackhole/qwen38_flash_next/ttnn/mtp.py   |  46 ++-
+ .../qwen38_flash_next/ttnn/mtp_v2.py          | 146 +++++++++-
+ 8 files changed, 527 insertions(+), 27 deletions(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_mtp_slab_pass_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md b/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md
+index b544b75be31..1bdf9bb3dd7 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md
+@@ -36,6 +36,8 @@ in the run directory. The records carry their own system turn in their prompt id
+ - **Padded slab** (`QWEN38_SLAB_PAD=1`): its committed rows compute what the full slab computes on them (every op is
+   row-causal; the padded rows' masked `beta` / `g` leave the recurrent state as it is); a prompt it serves is
+   tolerance class against the chunk plan it replaces, as any slab is.
++- **MTP slab pass** (`QWEN38_MTP_SLAB_PASS=1`): the MTP layer's prefill KV rows from the slab body over every row
++  are tolerance class against the 128-row slices'; they feed the drafts only, so the committed stream is unchanged.
+ - **Prefill forms**: the slab body is tolerance class against the chunk bodies. A prompt shorter than 128 rows runs
+   32-row chunks in every chunked form, so the `json` record is the same in all of them ([PREFILL.md](PREFILL.md)).
+ - **MTP**: the verify rows compute the target in a multi-row shape, so the committed stream can part from plain
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+index 5c47c8719df..4f3afdc0782 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+@@ -31,7 +31,11 @@ recurrence as main's `ttnn.transformer.chunk_gated_delta_rule` over the whole sl
+ The PLE runs the 128-row pass per 128-row block, and so do the routed experts where `moe_compute` refuses the one
+ call.
+ With `--mtp` the MTP layer's rows run inside the slab body as ROWS / 128 slices of the 128-row form, so its KV rows
+-land where the 128-row chunks would write them.
++land where the 128-row chunks would write them. `QWEN38_MTP_SLAB_PASS=1` (opt-in) runs them in one pass instead: the
++MTP layer's slab body over every slab row (its own chunk state per slab form, on the slab's QSA inputs and shared MoE
++combine buffer; the input mixer's projections as wide linears). The MTP layer has no resident prefill weights, so its
++slab MoE runs the shared expert's gate and up as two linears and its QSA the K and V linears apart. Its KV rows are
++tolerance class against the slices': only the drafts can change, never the target stream.
+ 
+ `QWEN38_FUSED=qsa_slab_score_merge` (opt-in) runs each QSA layer's 512-row score blocks as the decode does its one
+ row: the local score pages all-gathered over TP and one fused merge (moreh_sum's device order, then the mask add,
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_mtp_slab_pass_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_mtp_slab_pass_no_device.py
+new file mode 100644
+index 00000000000..fe46ff9261c
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_mtp_slab_pass_no_device.py
+@@ -0,0 +1,261 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The MTP layer's slab rows in one pass (``QWEN38_MTP_SLAB_PASS=1``) without a device: the switch, the pass's
++allocation over a slab state, its token writes, the slab body's hand-over to the one-pass rows, the input mixer's slab
++projection, the MTP slab MoE's shared-expert fallback, and the admission's estimate term."""
++
++from __future__ import annotations
++
++import inspect
++from types import SimpleNamespace
++
++from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import model as model_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import moe as moe_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import mtp as mtp_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
++
++
++def _named(name, *shape):
++    return SimpleNamespace(name=name, shape=shape, update_tensor_topology=lambda topology: None)
++
++
++def test_the_switch_is_off_unless_set(expect_error) -> None:
++    assert not mtp_v2.mtp_slab_pass_enabled({}) and not mtp_v2.mtp_slab_pass_enabled({"QWEN38_MTP_SLAB_PASS": "0"})
++    assert mtp_v2.mtp_slab_pass_enabled({"QWEN38_MTP_SLAB_PASS": "1"})
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        mtp_v2.mtp_slab_pass_enabled({"QWEN38_MTP_SLAB_PASS": "on"})
++
++
++def test_a_slab_pass_is_the_mtp_layer_over_the_slab_states_rows(monkeypatch) -> None:
++    allocated = []
++    layer_state = SimpleNamespace(rows=1024, moe=SimpleNamespace(slab_without_residents=False))
++    layer = SimpleNamespace(
++        allocate_chunk_state=lambda constants, **kwargs: allocated.append((constants, kwargs)) or layer_state,
++        release_chunk_state=lambda state: allocated.append(("released", state)),
++    )
++    verify = SimpleNamespace(alignment=SimpleNamespace(layer=layer))
++    uploads = []
++    model = SimpleNamespace(
++        model_io=SimpleNamespace(
++            embedding=SimpleNamespace(upload_token_rows=lambda rows: uploads.append(rows) or _named("tokens", rows))
++        ),
++        _allocate_chunk_feature_rows=lambda rows: SimpleNamespace(tensor=_named("features", rows), rows=rows),
++    )
++    slab_state = SimpleNamespace(
++        rows=1024, rows_constants="constants1024", local_combine_output="combine1024", routed_tokens_per_call=1024
++    )
++    base = SimpleNamespace(layer_chunk_state="mtp_layer_32")
++    slab_pass = mtp_v2._allocate_slab_pass(model, verify, slab_state, base=base)
++    assert allocated == [
++        (
++            "constants1024",
++            {"base": "mtp_layer_32", "local_combine_output": "combine1024", "routed_tokens_per_call": 1024},
++        )
++    ]
++    assert slab_pass.rows == 1024 and slab_pass.layer_chunk_state is layer_state and uploads == [1024]
++    assert slab_pass.feature_rows.rows == 1024
++    assert layer_state.moe.slab_without_residents  # no resident prefill weights on the MTP layer: the fallback
++
++
++def _extension(passes=None, **kwargs):
++    tiles = tuple(f"tile{index}" for index in range(16))
++    return mtp_v2.Qwen38TTNNMTPChunkExtension(
++        alignment=SimpleNamespace(
++            layer=SimpleNamespace(reset_chunk_state_inplace=lambda state, generic: kwargs["resets"].append(state)),
++            generic_state="mtp_generic",
++        ),
++        layer_chunk_state="mtp_layer_128",
++        token_row="token_row",
++        rows=128,
++        slab_rows=2048,
++        slab_token_rows=tiles,
++        slab_feature_rows=tuple(SimpleNamespace(tensor=f"features{index}") for index in range(16)),
++        slab_position_offsets=tuple(f"offset{index}" for index in range(1, 16)),
++        qsa_chunk_constants="constants128",
++        slab_passes=passes or {},
++    )
++
++
++def test_a_slab_with_a_pass_writes_its_tokens_whole_and_runs_its_rows_in_one_pass(expect_error, monkeypatch) -> None:
++    passes = {
++        rows: mtp_v2.Qwen38TTNNMTPSlabPass(rows, f"mtp_layer_{rows}", f"tokens{rows}", f"features{rows}")
++        for rows in (2048, 512)
++    }
++    resets = []
++    extension = _extension(passes, resets=resets)
++    writes, forwards = [], []
++    monkeypatch.setattr(
++        mtp_v2.Qwen38TTNNMTPChunkExtension,
++        "_write_rows",
++        lambda self, model, ids, features, tile, feature_rows: writes.append((len(ids), tile, feature_rows)),
++    )
++    monkeypatch.setattr(
++        mtp_v2.Qwen38TTNNMTPChunkExtension,
++        "forward_chunk_rows",
++        lambda self, model, residual, **kwargs: forwards.append((residual.shape[2], kwargs)),
++    )
++    extension.write_slab_tokens(None, list(range(512)))
++    extension.write_slab_tokens(None, list(range(1024)))  # no pass for 1024 rows: the slices' tiles
++    assert writes[0] == (512, "tokens512", "features512")
++    assert writes[1:] == [(128, f"tile{index}", SimpleNamespace(tensor=f"features{index}")) for index in range(8)]
++    residual = _named("residual", 1, 4, 2048, 640)
++    extension.forward_slab_rows(
++        None, residual, rope_rows="rope2048", position_scalar="P", qsa_chunk="chunk2048", qsa_chunk_constants="c2048"
++    )
++    ((rows, kwargs),) = forwards
++    assert rows == 2048 and kwargs == {
++        "rope_rows": "rope2048",
++        "qsa_chunk": "chunk2048",
++        "qsa_chunk_constants": "c2048",
++        "selectors": None,
++        "token_row": "tokens2048",
++        "feature_rows": "features2048",
++        "layer_chunk_state": "mtp_layer_2048",
++    }
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        extension.forward_slab_rows(None, residual, rope_rows="rope2048", position_scalar="P")
++    extension.reset_chunk()
++    assert resets == ["mtp_layer_128", "mtp_layer_2048", "mtp_layer_512"]
++
++
++def test_the_one_pass_rows_run_the_layer_over_the_slab_rows(monkeypatch) -> None:
++    calls = []
++    fake_ttnn = SimpleNamespace(
++        DRAM_MEMORY_CONFIG="dram", add=lambda a, b, **k: calls.append(("splice", a.name, b.name)) or _named("spliced")
++    )
++    monkeypatch.setattr(mtp_v2, "ttnn", fake_ttnn)
++    monkeypatch.setattr(mtp_v2, "_deallocate", lambda *tensors: None)
++    rows = 1024
++    extension = _extension(resets=[])
++    extension = mtp_v2.Qwen38TTNNMTPChunkExtension(
++        alignment=SimpleNamespace(
++            input_mixer=SimpleNamespace(rows=lambda e, r: calls.append(("mix", e.name, r.name)) or _named("mixed")),
++            layer=SimpleNamespace(
++                forward_chunk_generic=lambda mixed, generic, state, **kwargs: calls.append(("layer", state, kwargs))
++                or _named("out")
++            ),
++            generic_state="mtp_generic",
++        ),
++        layer_chunk_state=extension.layer_chunk_state,
++        token_row="token_row",
++        rows=128,
++    )
++    model = SimpleNamespace(
++        model_io=SimpleNamespace(
++            embedding=SimpleNamespace(embed_device_token_rows=lambda tokens: _named(f"embed:{tokens}", 1, 1, rows, 640))
++        )
++    )
++    extension.forward_chunk_rows(
++        model,
++        _named("residual", 1, 4, rows, 640),
++        rope_rows="rope",
++        qsa_chunk="chunk",
++        qsa_chunk_constants="constants",
++        selectors=None,
++        token_row="tokens1024",
++        feature_rows=SimpleNamespace(tensor=_named("features1024", 1, 1, rows, 640)),
++        layer_chunk_state=SimpleNamespace(rows=rows, name="mtp_layer_1024"),
++    )
++    assert calls[0] == ("splice", "embed:tokens1024", "features1024") and calls[1] == ("mix", "spliced", "residual")
++    state, kwargs = calls[2][1], calls[2][2]
++    assert state.name == "mtp_layer_1024" and kwargs["qsa_chunk"] == "chunk" and kwargs["selectors"] is None
++    assert kwargs["qsa_chunk_constants"] == "constants" and kwargs["prepared_ple_rows"] is None
++
++
++def test_the_slab_body_hands_the_mtp_rows_its_qsa_inputs() -> None:
++    body = inspect.getsource(model_module.Qwen38TTNNTextModel._forward_prefill_chunk_body)
++    assert "qsa_chunk=qsa_chunk," in body and "qsa_chunk_constants=chunk_state.qsa_chunk_constants," in body
++
++
++def test_the_mixer_projects_a_slab_branch_by_branch_in_wide_linears(monkeypatch) -> None:
++    calls = []
++
++    def op(name):
++        def call(*args, **kwargs):
++            calls.append((name, args, kwargs))
++            return _named(f"{name}{len(calls)}")
++
++        return call
++
++    fake = SimpleNamespace(
++        DRAM_MEMORY_CONFIG="dram",
++        TILE_SIZE=32,
++        bfloat16="bf16",
++        linear=op("linear"),
++        slice=op("slice"),
++        concat=op("concat"),
++        deallocate=lambda tensor: None,
++    )
++    monkeypatch.setattr(mtp_module, "ttnn", fake)
++    monkeypatch.setattr(mtp_module, "wide_prefill_matmul_program_config", lambda mesh, rows, k, n: ("wide", rows, k, n))
++    mixer = object.__new__(mtp_module.Qwen38TTNNMTPInput)
++    mixer.mesh_device, mixer.projection_compute_config = "mesh", "hifi"
++    rows = 2048
++    mixer._project_rows(_named("embedding", 1, 1, rows, 2560), "fc_embedding", rows=rows)
++    ((name, args, kwargs),) = calls
++    assert name == "linear" and args[1] == "fc_embedding" and kwargs["program_config"] == ("wide", rows, 2560, 640)
++    calls.clear()
++    mixer._project_rows(_named("hidden", 1, 4, rows, 2560), "fc_hidden", rows=rows)
++    assert [name for name, *_ in calls] == ["slice", "linear"] * 4 + ["concat"]
++    assert [args[1:3] for name, args, _ in calls if name == "slice"] == [
++        ((0, branch, 0, 0), (1, branch + 1, rows, 2560)) for branch in range(4)
++    ]
++    assert calls[-1][2]["dim"] == 1
++
++
++def test_the_mtp_slab_moe_runs_gate_and_up_apart_without_residents(expect_error, monkeypatch) -> None:
++    linears = []
++
++    def prefill_linear(activation, weight, config, **kwargs):
++        linears.append((weight, config))
++        return _named(f"out:{weight}")
++
++    monkeypatch.setattr(moe_module, "prefill_linear", prefill_linear)
++    for helper in ("_deallocate",):
++        monkeypatch.setattr(moe_module, helper, lambda *tensors: None)
++    calls = []
++    fake = SimpleNamespace(
++        DRAM_MEMORY_CONFIG="dram",
++        silu=lambda tensor, **k: calls.append("silu") or _named("act"),
++        mul=lambda a, b, **k: calls.append(("mul", a.name, b.name)) or _named("inter"),
++    )
++    monkeypatch.setattr(moe_module, "ttnn", fake)
++    moe = object.__new__(moe_module.Qwen38TTNNMoE)
++    moe.rows = 2048
++    moe.prefill_dense = SimpleNamespace(resident=lambda name: None, retag_sharded=lambda *a, **k: None)
++    moe.weights = SimpleNamespace(
++        shared_gate="gate", shared_up="up", shared_down="down", shared_scalar_gate="scalar_gate"
++    )
++    moe.shared_compute_config = "compute"
++    moe.mesh_contract = SimpleNamespace(validate_tensor=lambda *a, **k: None, mark_local_partial=lambda *a, **k: None)
++    moe.row_contract = SimpleNamespace(full_hidden=(1, 1, 2048, 2560))
++    moe._slab_program_config = lambda k, n: ("config", k, n)
++    with expect_error(RuntimeError):  # allow-pytest.raises: pure contract test
++        moe._shared_partial_slab(_named("full_hidden"))  # a backbone slab without its residents
++    moe.slab_without_residents = True
++    with expect_error(AttributeError):  # allow-pytest.raises: the fake ttnn ends after the shared expert's linears
++        moe._shared_partial_slab(_named("full_hidden"))
++    assert linears[:2] == [("gate", ("config", 2560, 160)), ("up", ("config", 2560, 160))]
++    assert calls[:2] == ["silu", ("mul", "act", "out:up")]
++
++
++def test_the_admission_estimates_the_passes(expect_error) -> None:
++    context = 32768
++    without = session_module.mtp_capacity_admission(context, drafts=4, long_chunks=True, slab_rows=2048)
++    with_passes = session_module.mtp_capacity_admission(
++        context, drafts=4, long_chunks=True, slab_rows=2048, slab_pass_rows=(2048, 1024, 512)
++    )
++    term = sum(session_module.mtp_slab_pass_bytes_per_bank(rows) for rows in (2048, 1024, 512))
++    assert with_passes["mtp_slab_pass_bytes_per_bank"] == term and with_passes["slab_pass_rows"] == [2048, 1024, 512]
++    assert (
++        with_passes["mtp_long_chunk_extension_bytes_per_bank"] - without["mtp_long_chunk_extension_bytes_per_bank"]
++        == term
++    )
++    assert "mtp_slab_pass_bytes_per_bank" not in without
++    assert session_module.mtp_slab_pass_bytes_per_bank(2048) >= 2048 * 2048 // 8  # every pass byte on the banks
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        session_module.mtp_capacity_admission(
++            context, drafts=4, long_chunks=True, slab_rows=1024, slab_pass_rows=(2048,)
++        )
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+index 3fb4d4d132b..033a39cc65a 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+@@ -169,6 +169,24 @@ MTP_SLAB_TOKEN_TILE_BYTES = 32 * 32 * 4
+ MTP_SLAB_OFFSET_PAGE_BYTES = 32
+ 
+ 
++# The one-pass MTP slab form (QWEN38_MTP_SLAB_PASS=1) per slab form of R rows, an upper bound from the allocation
++# shapes (not yet device-measured): per device the MTP layer's QSA kept KV (R x 256 BF16) and raw keys (R x 128 BF16),
++# the feature rows (R x 640 BF16) and the token row, 2,048 bytes per row with the token tiles' padding, plus the slab
++# MoE instance's expert mapping and owner rows; per bank an eighth of it plus a page-rounding slack.
++MTP_SLAB_PASS_BYTES_PER_ROW_PER_DEVICE = 2048
++MTP_SLAB_PASS_FIXED_BYTES_PER_DEVICE = 256 << 10
++MTP_SLAB_PASS_PAGE_SLACK_BYTES_PER_BANK = 64 << 10
++
++
++def mtp_slab_pass_bytes_per_bank(slab_rows: int) -> int:
++    """The one-pass MTP slab form's DRAM per bank for a slab form of ``slab_rows`` rows (an upper bound)."""
++
++    if not is_slab_rows(slab_rows):
++        raise ValueError(f"slab_rows must be a slab row count, got {slab_rows!r}")
++    per_device = slab_rows * MTP_SLAB_PASS_BYTES_PER_ROW_PER_DEVICE + MTP_SLAB_PASS_FIXED_BYTES_PER_DEVICE
++    return -(-per_device // RESIDENT_DRAM_BANKS) + MTP_SLAB_PASS_PAGE_SLACK_BYTES_PER_BANK
++
++
+ def mtp_slab_form_bytes_per_bank(slab_rows: int) -> int:
+     """The slab form's DRAM per bank as an upper bound: every page on one bank (the pages are interleaved)."""
+ 
+@@ -224,6 +242,7 @@ def mtp_capacity_admission(
+     slab_rows: int | None = None,
+     vision_resident_bytes_per_bank: int = 0,
+     vision_peak_activation_bytes_per_bank: int = 0,
++    slab_pass_rows: Sequence[int] = (),
+ ) -> dict[str, Any]:
+     """Whether the MTP chain fits beside the resident build at ``allocated_context``; ``fits`` decides.
+ 
+@@ -250,6 +269,10 @@ def mtp_capacity_admission(
+         raise ValueError(f"gdn_rows_scan must be a bool, got {gdn_rows_scan!r}")
+     if slab_rows is not None and (not is_slab_rows(slab_rows) or not long_chunks):
+         raise ValueError(f"slab_rows takes a slab row count with long_chunks, got {slab_rows!r}")
++    if slab_pass_rows and (slab_rows is None or any(not is_slab_rows(r) or r > slab_rows for r in slab_pass_rows)):
++        raise ValueError(
++            f"slab_pass_rows takes slab row counts up to slab_rows {slab_rows}, got {list(slab_pass_rows)}"
++        )
+     for name, value in (
+         ("vision_resident_bytes_per_bank", vision_resident_bytes_per_bank),
+         ("vision_peak_activation_bytes_per_bank", vision_peak_activation_bytes_per_bank),
+@@ -299,7 +322,8 @@ def mtp_capacity_admission(
+     w2_per_bank = -(-(w2_bytes // BF4_TILE_BYTES) // RESIDENT_DRAM_BANKS) * BF4_TILE_BYTES
+     qsa_state = -(-Qwen38ResidentContext(allocated_context).qsa_generic_state_bytes // RESIDENT_DRAM_BANKS)
+     slab_form = mtp_slab_form_bytes_per_bank(slab_rows) if slab_rows is not None else 0
+-    extension = (MTP_LONG_CHUNK_EXTENSION_BYTES_PER_BANK if long_chunks else 0) + slab_form
++    slab_pass = sum(mtp_slab_pass_bytes_per_bank(rows) for rows in slab_pass_rows)
++    extension = (MTP_LONG_CHUNK_EXTENSION_BYTES_PER_BANK if long_chunks else 0) + slab_form + slab_pass
+     prefix_states = fold_prefix_states_bytes_per_bank(drafts) if gdn_rows_scan else 0
+     remainders = {
+         "components_beyond_pair": MTP_COMPONENTS_BEYOND_PAIR_BYTES_PER_BANK,
+@@ -349,6 +373,11 @@ def mtp_capacity_admission(
+         "mtp_long_chunk_extension_bytes_per_bank": extension,
+         "mtp_slab_form_bytes_per_bank": slab_form,
+         "slab_rows": slab_rows,
++        **(
++            {"mtp_slab_pass_bytes_per_bank": slab_pass, "slab_pass_rows": list(slab_pass_rows)}
++            if slab_pass_rows
++            else {}
++        ),
+         "mtp_gdn_prefix_states_bytes_per_bank": prefix_states,
+         "vision_resident_bytes_per_bank": vision_resident_bytes_per_bank,
+         "vision_peak_activation_bytes_per_bank": vision_peak_activation_bytes_per_bank,
+@@ -2303,6 +2332,8 @@ class Qwen38TracedChain:
+         except ValueError as error:
+             raise ValueError(f"a prefill slab needs slab row counts and the long chunks, got {slab_rows!r}") from error
+         slab_rows = slab_forms[0] if slab_forms else None  # the largest form; the smaller ones follow it
++        # QWEN38_MTP_SLAB_PASS=1: the MTP layer's slab rows in one pass per slab form (mtp_v2.Qwen38TTNNMTPSlabPass)
++        mtp_slab_pass = mtp is not None and bool(slab_forms) and mtp_v2.mtp_slab_pass_enabled()
+         if slab_rows is not None and (not is_slab_rows(slab_rows) or not long_chunks):
+             raise ValueError(f"a prefill slab needs a slab row count and the long chunks, got {slab_rows!r}")
+         # A slab under MTP runs the MTP rows through the 128-row twin's slab form; the slab requires the long chunks.
+@@ -2380,6 +2411,7 @@ class Qwen38TracedChain:
+                 live=dram_free_view(),
+                 verify_forms=len(forms),
+                 long_chunks=long_chunks,
++                slab_pass_rows=slab_forms if mtp_slab_pass else (),
+                 slab_rows=slab_rows,  # the twin's slab form under --prefill-slab: the default chain's
+                 gdn_rows_scan=fused_module.enabled(gdn_rows_scan_module.NAME),
+             )
+@@ -2464,7 +2496,12 @@ class Qwen38TracedChain:
+             if long_chunk_state is not None:
+                 # The 128-row twin runs the MTP rows inside the 128-row chunk body; part of the states term below.
+                 chain_mtp.long_chunk_extension = mtp_v2.Qwen38TTNNMTPChunkExtension.allocate(
+-                    model, verify, long_chunk_state, base=chain_mtp.chunk_extension, slab_rows=slab_rows
++                    model,
++                    verify,
++                    long_chunk_state,
++                    base=chain_mtp.chunk_extension,
++                    slab_rows=slab_rows,
++                    slab_pass_states=(slab_state, *extra_slab_states) if mtp_slab_pass else (),
+                 )
+             synchronize()
+             mtp_dram_bytes_per_bank["states"] = dram_allocated_per_bank() - allocated_before_mtp_states
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/model.py b/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
+index 53987c904e6..8b611587153 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
+@@ -2759,7 +2759,14 @@ class Qwen38TTNNTextModel:
+             if slab_mtp:
+                 # The 128-row twin over the slab's layer-47 residual, slice by slice (mtp_v2: the slab form), its
+                 # RoPE rows cut from the slab's host-written rows.
+-                mtp.forward_slab_rows(self, residual, rope_rows=rope, position_scalar=state.position.scalar)
++                mtp.forward_slab_rows(
++                    self,
++                    residual,
++                    rope_rows=rope,
++                    position_scalar=state.position.scalar,
++                    qsa_chunk=qsa_chunk,
++                    qsa_chunk_constants=chunk_state.qsa_chunk_constants,
++                )
+             elif mtp is not None:
+                 mtp.forward_chunk_rows(
+                     self,
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py b/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py
+index 4cc0cfb8e68..0a55d2926ea 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py
+@@ -460,6 +460,9 @@ class Qwen38TTNNMoE:
+     # The prefill slab's dense linears (ttnn/prefill_dense) for the shared expert; the router and every decode linear
+     # never read it.
+     prefill_dense: Qwen38TTNNPrefillDense | None = None
++    # A slab instance of a module the builder attaches no resident prefill weights to (the MTP layer's slab pass,
++    # QWEN38_MTP_SLAB_PASS=1): the shared expert's gate and up run as two linears instead of the fused sibling.
++    slab_without_residents = False
+ 
+     def __init__(
+         self,
+@@ -1588,19 +1591,35 @@ class Qwen38TTNNMoE:
+         local_intermediate = INTERMEDIATE_SIZE // MESH_SHAPE[1]
+         dense = self.prefill_dense
+         if dense.resident("shared_gate_up") is None:
+-            raise RuntimeError(
+-                "the slab's shared expert needs the resident [gate | up] prefill weight, which the builder attaches "
+-                "to a target built with enable_prefill_slab"
++            if not self.slab_without_residents:
++                raise RuntimeError(
++                    "the slab's shared expert needs the resident [gate | up] prefill weight, which the builder attaches "
++                    "to a target built with enable_prefill_slab"
++                )
++            # A module the builder attaches no residents to (the MTP layer's slab pass): gate and up as two linears on
++            # interleaved copies of the decode weights (tolerance class against the fused sibling's one linear).
++            gate = prefill_linear(
++                full_hidden,
++                self.weights.shared_gate,
++                self._slab_program_config(HIDDEN_SIZE, local_intermediate),
++                compute_kernel_config=self.shared_compute_config,
+             )
+-        # Literal slice bounds: the captured body admits no host-integer shape op.
+-        gate_up = dense.fused_linear(
+-            full_hidden, "shared_gate_up", self.rows, compute_kernel_config=self.shared_compute_config
+-        )
+-        gate = ttnn.slice(gate_up, (0, 0, 0, 0), (1, 1, self.rows, local_intermediate), memory_config=dram)
+-        up = ttnn.slice(
+-            gate_up, (0, 0, 0, local_intermediate), (1, 1, self.rows, 2 * local_intermediate), memory_config=dram
+-        )
+-        _deallocate(gate_up)
++            up = prefill_linear(
++                full_hidden,
++                self.weights.shared_up,
++                self._slab_program_config(HIDDEN_SIZE, local_intermediate),
++                compute_kernel_config=self.shared_compute_config,
++            )
++        else:
++            # Literal slice bounds: the captured body admits no host-integer shape op.
++            gate_up = dense.fused_linear(
++                full_hidden, "shared_gate_up", self.rows, compute_kernel_config=self.shared_compute_config
++            )
++            gate = ttnn.slice(gate_up, (0, 0, 0, 0), (1, 1, self.rows, local_intermediate), memory_config=dram)
++            up = ttnn.slice(
++                gate_up, (0, 0, 0, local_intermediate), (1, 1, self.rows, 2 * local_intermediate), memory_config=dram
++            )
++            _deallocate(gate_up)
+         dense.retag_sharded(gate, up, reference=full_hidden, shard_dim=3)
+         self.mesh_contract.validate_tensor(gate, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=3)
+         self.mesh_contract.validate_tensor(up, placement=TensorPlacement.INTERMEDIATE_SHARDED, shard_dim=3)
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/mtp.py b/models/demos/blackhole/qwen38_flash_next/ttnn/mtp.py
+index be997ade365..110d756862a 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/mtp.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/mtp.py
+@@ -33,9 +33,11 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
+     MESH_SHAPE,
+     Qwen38MeshContract,
+     TensorPlacement,
++    is_slab_rows,
+     same_buffer,
+ )
+ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import dense_dtype_tag, dense_math_fidelity_name
++from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import wide_prefill_matmul_program_config
+ 
+ TP_AXIS = 1
+ TP_SIZE = 4
+@@ -651,18 +653,20 @@ class Qwen38TTNNMTPInput:
+         return output
+ 
+     def rows(self, input_embedding_rows, hidden_residual_rows):
+-        """Chunked :meth:`__call__` over 32 or 128 token rows (:data:`CHUNK_ROW_COUNTS`).
++        """Chunked :meth:`__call__` over 32 or 128 token rows (:data:`CHUNK_ROW_COUNTS`), or a prefill slab's rows.
+ 
+         ``input_embedding_rows`` ``[1,1,rows,640]`` and branch-major ``hidden_residual_rows`` ``[1,4,rows,640]`` give
+-        ``[1,4,rows,640]``. Row j depends only on row j, so every row matches the 32-row form bitwise.
++        ``[1,4,rows,640]``. Row j depends only on row j, so every row of the chunk forms matches the 32-row form
++        bitwise; a slab's projections run as wide linears over every row (tolerance class: another K order).
+         """
+ 
+         if self.weights.released:
+             raise RuntimeError("cannot run MTP input fusion after its weights were deallocated")
+         rows = _shape(input_embedding_rows)[2]
+-        if rows not in CHUNK_ROW_COUNTS:
++        if rows not in CHUNK_ROW_COUNTS and not is_slab_rows(rows):
+             raise ValueError(
+-                f"MTP input rows take {CHUNK_ROW_COUNTS} token rows, got embedding rows {_shape(input_embedding_rows)}"
++                f"MTP input rows take {CHUNK_ROW_COUNTS} token rows or a slab's, got embedding rows "
++                f"{_shape(input_embedding_rows)}"
+             )
+         embedding_shape = (1, 1, rows, LOCAL_HIDDEN_SIZE)
+         residual_shape = (1, RESIDUAL_BRANCHES, rows, LOCAL_HIDDEN_SIZE)
+@@ -735,6 +739,8 @@ class Qwen38TTNNMTPInput:
+ 
+         if rows == ttnn.TILE_SIZE:
+             return project(gathered)
++        if is_slab_rows(rows):
++            return self._project_slab_rows(gathered, weight, rows=rows)
+         shape = _shape(gathered)
+         projected = []
+         for tile in range(rows // ttnn.TILE_SIZE):
+@@ -751,6 +757,38 @@ class Qwen38TTNNMTPInput:
+             ttnn.deallocate(tile)
+         return output
+ 
++    def _project_slab_rows(self, gathered, weight, *, rows: int):
++        """A slab's projection: one wide 2D-multicast linear over every row of each branch (the weights are
++        interleaved), the branches (dim 1) one at a time so a linear never spans more than the slab's rows."""
++
++        dram = ttnn.DRAM_MEMORY_CONFIG
++        config = wide_prefill_matmul_program_config(self.mesh_device, rows, HIDDEN_SIZE, LOCAL_HIDDEN_SIZE)
++        shape = _shape(gathered)
++
++        def project(branch_rows):
++            return ttnn.linear(
++                branch_rows,
++                weight,
++                memory_config=dram,
++                dtype=ttnn.bfloat16,
++                program_config=config,
++                compute_kernel_config=self.projection_compute_config,
++            )
++
++        if shape[1] == 1:
++            return project(gathered)
++        projected = []
++        for branch in range(shape[1]):
++            branch_rows = ttnn.slice(
++                gathered, (0, branch, 0, 0), (shape[0], branch + 1, rows, shape[3]), memory_config=dram
++            )
++            projected.append(project(branch_rows))
++            ttnn.deallocate(branch_rows)
++        output = ttnn.concat(projected, dim=1, memory_config=dram)
++        for branch_rows in projected:
++            ttnn.deallocate(branch_rows)
++        return output
++
+ 
+ validate_mtp_input_static_contract()
+ 
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/mtp_v2.py b/models/demos/blackhole/qwen38_flash_next/ttnn/mtp_v2.py
+index cde457ca1ff..6d4e644c394 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/mtp_v2.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/mtp_v2.py
+@@ -13,6 +13,7 @@ rewrites before any sparse row or indexer mask can expose them.
+ 
+ from __future__ import annotations
+ 
++import os
+ import time
+ from collections.abc import Callable, Mapping, Sequence
+ from contextlib import AbstractContextManager
+@@ -2898,6 +2899,32 @@ def forward_mtp_step_row(
+     _deallocate(out)
+ 
+ 
++# The MTP layer's rows of a slab in one pass (QWEN38_MTP_SLAB_PASS=1, read when the chain allocates its MTP chunk
++# extensions): the layer's slab body over every slab row, as the backbone's layers run, instead of rows / 128 slices of
++# the 128-row form. Off by default.
++MTP_SLAB_PASS_ENV = "QWEN38_MTP_SLAB_PASS"
++
++
++def mtp_slab_pass_enabled(environ: Mapping[str, str] = os.environ) -> bool:
++    """``QWEN38_MTP_SLAB_PASS``: ``1`` runs the MTP layer's slab rows in one pass; unset or ``0``: the slices."""
++
++    value = environ.get(MTP_SLAB_PASS_ENV, "").strip()
++    if value not in ("", "0", "1"):
++        raise ValueError(f"{MTP_SLAB_PASS_ENV} must be 0 or 1, got {value!r}")
++    return value == "1"
++
++
++@dataclass(frozen=True)
++class Qwen38TTNNMTPSlabPass:
++    """One slab form's one-pass MTP rows: the MTP layer's chunk state at the slab's rows (its QSA chunk buffers and a
++    slab MoE on the slab state's shared combine buffer) and the slab's MTP token row and feature rows."""
++
++    rows: int
++    layer_chunk_state: Any
++    token_row: Any
++    feature_rows: Any  # Qwen38TTNNChunkFeatureRows
++
++
+ @dataclass(frozen=True)
+ class Qwen38TTNNMTPChunkExtension:
+     """The MTP layer's rows of a prefill chunk (the model's ``mtp`` keyword) in the chunk state's form, 32 or 128 rows.
+@@ -2922,6 +2949,9 @@ class Qwen38TTNNMTPChunkExtension:
+     slab_feature_rows: tuple = ()  # one feature-rows buffer per 128-row slice (the slab form's ``feature_rows``)
+     slab_position_offsets: tuple = ()
+     qsa_chunk_constants: Any = None
++    # The one-pass form of each slab form (QWEN38_MTP_SLAB_PASS=1), by its rows: a slab with one runs the MTP layer
++    # over every row in one pass; without, in slices. Empty by default.
++    slab_passes: Mapping[int, Qwen38TTNNMTPSlabPass] = field(default_factory=dict)
+ 
+     @classmethod
+     def allocate(
+@@ -2932,10 +2962,13 @@ class Qwen38TTNNMTPChunkExtension:
+         *,
+         base: "Qwen38TTNNMTPChunkExtension | None" = None,
+         slab_rows: int | None = None,
++        slab_pass_states: Sequence[Any] = (),
+     ) -> "Qwen38TTNNMTPChunkExtension":
+         """The extension of ``chunk_state``'s form: the 32-row chunk state takes no ``base``; the 128-row chunk state
+         needs ``base``, the chain's 32-row extension (the hand-off form), and lends its shared MoE combine buffer.
+-        ``slab_rows`` (the 128-row twin only) adds the slab form: the slab's MTP token tiles and position offsets."""
++        ``slab_rows`` (the 128-row twin only) adds the slab form: the slab's MTP token tiles and position offsets.
++        ``slab_pass_states`` (the slab chunk states, QWEN38_MTP_SLAB_PASS=1) adds a one-pass form per slab form, at
++        most ``slab_rows`` rows each."""
+ 
+         _validate_verify_state(model, verify)
+         if slab_rows is not None and (not is_slab_rows(slab_rows) or int(chunk_state.rows) != LONG_CHUNK_ROWS):
+@@ -2993,6 +3026,27 @@ class Qwen38TTNNMTPChunkExtension:
+             _deallocate(*allocated)
+             verify.alignment.layer.release_chunk_state(layer_chunk_state)
+             raise
++        slab_passes: dict[int, Qwen38TTNNMTPSlabPass] = {}
++        try:
++            for slab_state in slab_pass_states:
++                pass_rows = int(slab_state.rows)
++                if (
++                    slab_rows is None
++                    or not is_slab_rows(pass_rows)
++                    or pass_rows > slab_rows
++                    or pass_rows in slab_passes
++                ):
++                    raise ValueError(
++                        f"one-pass MTP slab forms take distinct slab row counts up to the slab form's {slab_rows}, "
++                        f"got {[int(state.rows) for state in slab_pass_states]}"
++                    )
++                slab_passes[pass_rows] = _allocate_slab_pass(model, verify, slab_state, base=base)
++        except BaseException:
++            for slab_pass in slab_passes.values():
++                _release_slab_pass(verify.alignment, slab_pass)
++            _deallocate(*allocated)
++            verify.alignment.layer.release_chunk_state(layer_chunk_state)
++            raise
+         return cls(
+             verify.alignment,
+             layer_chunk_state,
+@@ -3004,12 +3058,20 @@ class Qwen38TTNNMTPChunkExtension:
+             slab_feature_rows=tuple(slab_feature_rows),
+             slab_position_offsets=tuple(slab_position_offsets),
+             qsa_chunk_constants=chunk_state.qsa_chunk_constants if slab_rows is not None else None,
++            slab_passes=slab_passes,
+         )
+ 
+     def release(self) -> None:
+         _run_cleanup(
+             "MTP chunk extension",
+             [
++                *(
++                    (
++                        f"MTP {rows}-row slab pass",
++                        lambda slab_pass=slab_pass: _release_slab_pass(self.alignment, slab_pass),
++                    )
++                    for rows, slab_pass in self.slab_passes.items()
++                ),
+                 ("MTP chunk token row", lambda: _deallocate(self.token_row)),
+                 ("MTP chunk feature rows", lambda: _deallocate(self.feature_rows.tensor)),
+                 ("MTP slab token rows", lambda: _deallocate(*self.slab_token_rows)),
+@@ -3021,6 +3083,8 @@ class Qwen38TTNNMTPChunkExtension:
+ 
+     def reset_chunk(self) -> None:
+         self.alignment.layer.reset_chunk_state_inplace(self.layer_chunk_state, self.alignment.generic_state)
++        for slab_pass in self.slab_passes.values():
++            self.alignment.layer.reset_chunk_state_inplace(slab_pass.layer_chunk_state, self.alignment.generic_state)
+ 
+     def _write_rows(self, model: Qwen38TTNNTextModel, token_ids: list[int], features, token_row, feature_rows) -> None:
+         """One tile's worth of MTP tokens with their feature rows: the token row with the zero sentinel at the image
+@@ -3063,6 +3127,11 @@ class Qwen38TTNNMTPChunkExtension:
+                 f"an MTP slab of this {self.slab_rows}-row form takes a slab row count of tokens up to "
+                 f"{self.slab_rows}, got {len(token_ids)}"
+             )
++        slab_pass = self.slab_passes.get(len(token_ids))
++        if slab_pass is not None:
++            # the one-pass form: every row in the form's own token row and feature rows
++            self._write_rows(model, token_ids, features, slab_pass.token_row, slab_pass.feature_rows)
++            return
+         cursor = 0
+         slices = len(token_ids) // LONG_CHUNK_ROWS
+         for index, (tile, feature_rows) in enumerate(
+@@ -3072,11 +3141,38 @@ class Qwen38TTNNMTPChunkExtension:
+             slice_features, cursor = vision_splice.split_features(slice_ids, features, cursor)
+             self._write_rows(model, slice_ids, slice_features, tile, feature_rows)
+ 
+-    def forward_slab_rows(self, model: Qwen38TTNNTextModel, residual_rows, *, rope_rows, position_scalar):
++    def forward_slab_rows(
++        self,
++        model: Qwen38TTNNTextModel,
++        residual_rows,
++        *,
++        rope_rows,
++        position_scalar,
++        qsa_chunk=None,
++        qsa_chunk_constants=None,
++    ):
+         """The MTP layer's rows of a slab, inside the slab body after layer 47: ``rows / 128`` slices (``rows`` the
+         slab's, from the residual, up to ``slab_rows``), each exactly the 128-row form of :meth:`forward_chunk_rows` on
+         its cut of the layer-47 residual and ``rope_rows``, so the MTP layer's KV rows land where the 128-row chunks
+-        would write them."""
++        would write them. A slab form with a one-pass form (QWEN38_MTP_SLAB_PASS=1) runs the layer's slab body over
++        every row instead, on the slab's own ``qsa_chunk`` inputs and constants (the same rows' positions)."""
++
++        slab_pass = self.slab_passes.get(_shape(residual_rows)[2]) if len(_shape(residual_rows)) == 4 else None
++        if slab_pass is not None:
++            if qsa_chunk is None or qsa_chunk_constants is None:
++                raise ValueError("the one-pass MTP slab rows need the slab's QSA chunk inputs and constants")
++            self.forward_chunk_rows(
++                model,
++                residual_rows,
++                rope_rows=rope_rows,
++                qsa_chunk=qsa_chunk,
++                qsa_chunk_constants=qsa_chunk_constants,
++                selectors=None,
++                token_row=slab_pass.token_row,
++                feature_rows=slab_pass.feature_rows,
++                layer_chunk_state=slab_pass.layer_chunk_state,
++            )
++            return
+ 
+         if self.rows != LONG_CHUNK_ROWS or not self.slab_rows:
+             raise ValueError("the slab form runs on the 128-row MTP chunk extension allocated with slab_rows")
+@@ -3156,15 +3252,18 @@ class Qwen38TTNNMTPChunkExtension:
+         selectors,
+         token_row=None,
+         feature_rows=None,
++        layer_chunk_state=None,
+     ):
+         """The MTP layer's rows at the chunk's positions: the token rows' embedding plus their vision feature rows,
+         mixed with the chunk's layer-47 residual rows (not consumed), through the layer's chunk body.
+ 
+-        ``selectors`` is the chunk's (None at 128 rows); ``token_row`` / ``feature_rows`` name a slab slice's tiles.
++        ``selectors`` is the chunk's (None at 128 rows); ``token_row`` / ``feature_rows`` name a slab slice's tiles, or
++        with ``layer_chunk_state`` a one-pass slab form's rows (the rows are then the slab's).
+         """
+ 
+-        residual_shape = (1, RESIDUAL_BRANCHES, self.rows, LOCAL_HIDDEN_SIZE)
+-        embedding_shape = (1, 1, self.rows, LOCAL_HIDDEN_SIZE)
++        rows = self.rows if layer_chunk_state is None else int(layer_chunk_state.rows)
++        residual_shape = (1, RESIDUAL_BRANCHES, rows, LOCAL_HIDDEN_SIZE)
++        embedding_shape = (1, 1, rows, LOCAL_HIDDEN_SIZE)
+         if _shape(residual_rows) != residual_shape:
+             raise RuntimeError(f"MTP chunk roots must be {residual_shape}, got {tensor_metadata(residual_rows)}")
+         embedding_rows = model.model_io.embedding.embed_device_token_rows(
+@@ -3183,7 +3282,7 @@ class Qwen38TTNNMTPChunkExtension:
+         out = self.alignment.layer.forward_chunk_generic(
+             mixed,
+             self.alignment.generic_state,
+-            self.layer_chunk_state,
++            self.layer_chunk_state if layer_chunk_state is None else layer_chunk_state,
+             prepared_ple_rows=None,
+             rope_rows=rope_rows,
+             qsa_chunk=qsa_chunk,
+@@ -3214,6 +3313,39 @@ class Qwen38TTNNMTPChunkExtension:
+             _deallocate(ring_select)
+ 
+ 
++def _allocate_slab_pass(model, verify, slab_state, *, base) -> Qwen38TTNNMTPSlabPass:
++    """One slab form's one-pass MTP rows: the MTP layer's chunk state over the slab state's rows constants (its 32-row
++    histories shared with the 32-row extension's) with a slab MoE on the slab state's combine buffer and call form, and
++    the slab's token row and feature rows. The MTP layer has no resident prefill weights: its slab MoE runs the shared
++    expert's gate and up as two linears, its QSA the K and V linears apart (both their slab bodies' fallbacks)."""
++
++    rows = int(slab_state.rows)
++    alignment = verify.alignment
++    layer_chunk_state = alignment.layer.allocate_chunk_state(
++        slab_state.rows_constants,
++        base=None if base is None else base.layer_chunk_state,
++        local_combine_output=slab_state.local_combine_output,
++        routed_tokens_per_call=slab_state.routed_tokens_per_call,
++    )
++    owned: list[Any] = []
++    try:
++        layer_chunk_state.moe.slab_without_residents = True
++        token_row = model.model_io.embedding.upload_token_rows(rows)
++        owned.append(token_row)
++        feature_rows = model._allocate_chunk_feature_rows(rows)
++        owned.append(feature_rows.tensor)
++    except BaseException:
++        _deallocate(*owned)
++        alignment.layer.release_chunk_state(layer_chunk_state)
++        raise
++    return Qwen38TTNNMTPSlabPass(rows, layer_chunk_state, token_row, feature_rows)
++
++
++def _release_slab_pass(alignment, slab_pass: Qwen38TTNNMTPSlabPass) -> None:
++    _deallocate(slab_pass.token_row, slab_pass.feature_rows.tensor)
++    alignment.layer.release_chunk_state(slab_pass.layer_chunk_state)
++
++
+ def enter_verify_mode(
+     model: Qwen38TTNNTextModel,
+     state: Qwen38TTNNTextModelGenericState,
+-- 
+2.43.0
+

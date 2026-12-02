@@ -1,0 +1,1013 @@
+From c3c0a221b381024812f1c9115fc8a486571ca9d6 Mon Sep 17 00:00:00 2001
+From: Hyunggi Chang <hyunggi.chang95@gmail.com>
+Date: Wed, 2 Dec 2026 23:08:27 +0900
+Subject: [PATCH 1/9] qwen38 prefill: several slab forms (--prefill-slab
+ 2048,1024,512)
+
+A chain may capture one slab form per size: the prefill runs the largest slab
+while the rows allow, then each smaller form, then the 128-row chunks. The rows
+after the last 2048-row slab then run as 1024/512-row slabs instead of 128-row
+chunks (measured on T2, MTP off: 2048 slab 0.97 s, 1024 slab 0.52 s, 512 slab
+0.31 s, 128-row chunk 0.155 s).
+
+- contracts.slab_sizes: one row count, several, or "2048,1024,512" -> sizes,
+  largest first.
+- prefill driver: extra_slabs (state, trace) after slab_state; slab_plan; each
+  slab replays its own form's trace; only the forms used are reset and
+  verified; timing.slab_sizes records each slab's rows.
+- chat session: one state, warm pass and trace per form; the DRAM admission
+  and the MTP slab form are sized for the largest; release in reverse order;
+  the completion record carries prefill_slab_sizes.
+- MTP slab form: write_slab_tokens / forward_slab_rows take any slab row count
+  up to slab_rows (the first rows/128 token tiles and slices).
+- server and launcher: --prefill-slab takes a comma-separated list; /health
+  adds prefill_slab_sizes.
+
+One size behaves as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../qwen38_flash_next/docs/PREFILL.md         |   9 +-
+ .../tests/test_mtp_long_chunks_no_device.py   |  77 ++++++++++
+ .../test_qwen38_prefill_driver_no_device.py   |   8 +-
+ .../tests/test_ttnn_prefill_slab_no_device.py | 136 ++++++++++++++++++
+ .../tools/qwen38_chat_server.py               |  37 +++--
+ .../tools/qwen38_chat_session.py              |  88 ++++++++++--
+ .../tools/qwen38_prefill_driver.py            | 102 +++++++++----
+ .../tools/run_qwen38_chat_server.sh           |  11 +-
+ .../qwen38_flash_next/ttnn/contracts.py       |  22 +++
+ .../blackhole/qwen38_flash_next/ttnn/model.py |   6 +-
+ .../qwen38_flash_next/ttnn/mtp_v2.py          |  41 ++++--
+ 11 files changed, 466 insertions(+), 71 deletions(-)
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+index ddceb500ed9..59eead6164b 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+@@ -11,13 +11,20 @@ raw-key ring, the PLE history and the device position.
+ |---|---|---|
+ | chunked (default) | `--prefill-mode chunked` | 128-row chunks where the prompt allows, then 32-row chunks and a padded tail; fewer than 16 rows after the alignment steps are teacher-forced |
+ | teacher-forced | `--prefill-mode teacher_forced` | every prompt token through the decode step |
+-| slab | `--prefill-slab ROWS` | slabs of ROWS rows (a multiple of 512 up to 2048) ahead of the 128-row chunks |
++| slab | `--prefill-slab ROWS[,ROWS...]` | slabs of ROWS rows (a multiple of 512 up to 2048) ahead of the 128-row chunks |
+ 
+ `--long-chunks` is accepted for compatibility: the 128-row chunks are the default. `--prefill-slab` implies it and
+ combines with `--mtp`.
+ 
+ ## The slab
+ 
++Several comma-separated sizes (`--prefill-slab 2048,1024,512`) give the chain one slab form of each, with its own state
++and trace: the prefill runs the largest slab while the rows allow, then each smaller form while they allow, then the
++128-row chunks. The rows after the last large slab then run as slabs instead of 128-row chunks where they can (a
++128-row chunk costs about 1.2 ms per row, a 2048-row slab about 0.47). The DRAM admission and the MTP slab form are
++sized for the largest form; a smaller slab uses the first ROWS / 128 slices of the MTP form. Each form adds a warm pass
++and a capture at start.
++
+ Inside a slab every layer runs all ROWS rows in one pass: the dense linears as one matmul over the rows, the GDN
+ recurrence as main's `ttnn.transformer.chunk_gated_delta_rule` over the whole slab, the routed experts on
+ `moe_compute`'s local output path, and the QSA layer's KV writes, block selection and sparse attention over all rows.
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_mtp_long_chunks_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_mtp_long_chunks_no_device.py
+index 20e5d199c76..d402200e1fa 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_mtp_long_chunks_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_mtp_long_chunks_no_device.py
+@@ -532,3 +532,80 @@ def test_admission_carries_the_slab_form_term(expect_error, monkeypatch) -> None
+     for bad in ({"slab_rows": 2048}, {"long_chunks": True, "slab_rows": 128}):
+         with expect_error(ValueError):  # allow-pytest.raises: pure contract test
+             session_module.mtp_capacity_admission(32768, drafts=4, **bad)
++
++
++def test_the_slab_form_serves_every_slab_up_to_its_rows(expect_error, monkeypatch) -> None:
++    """The 128-row twin's slab form is sized for the largest slab: a smaller slab writes its first rows / 128 token
++    tiles and runs rows / 128 slices of the 128-row form, each on its own cut of the residual and RoPE rows."""
++
++    from models.demos.blackhole.qwen38_flash_next.ttnn import mtp_v2
++
++    tiles = [f"tile{index}" for index in range(16)]
++    extension = mtp_v2.Qwen38TTNNMTPChunkExtension(
++        alignment=None,
++        layer_chunk_state=None,
++        token_row="token_row",
++        rows=128,
++        slab_rows=2048,
++        slab_token_rows=tuple(tiles),
++        slab_feature_rows=tuple(SimpleNamespace(tensor=f"features{index}") for index in range(16)),
++        slab_position_offsets=tuple(f"offset{index}" for index in range(1, 16)),
++        qsa_chunk_constants="constants",
++    )
++    writes = []
++    monkeypatch.setattr(
++        mtp_v2.Qwen38TTNNMTPChunkExtension,
++        "_write_rows",
++        lambda self, model, ids, features, tile, feature_rows: writes.append((tile, ids[0], len(ids))),
++    )
++    extension.write_slab_tokens(None, list(range(512)))
++    assert writes == [(tiles[index], 128 * index, 128) for index in range(4)]
++    for refused in (list(range(100)), list(range(4096)), list(range(128))):
++        with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++            extension.write_slab_tokens(None, refused)
++
++    tensor = lambda *shape: SimpleNamespace(shape=shape)  # noqa: E731
++    ops = []
++    fake_ttnn = SimpleNamespace(
++        DRAM_MEMORY_CONFIG="dram",
++        slice=lambda source, start, end, memory_config: ops.append(("slice", source.name, start[2], end[2])) or source,
++        add=lambda a, b, memory_config: ops.append(("add", b)) or "scalar+",
++    )
++    monkeypatch.setattr(mtp_v2, "ttnn", fake_ttnn)
++    monkeypatch.setattr(mtp_v2, "_deallocate", lambda *tensors: None)
++    monkeypatch.setattr(
++        mtp_v2.qsa_module, "derive_qsa_chunk_inputs", lambda *a: SimpleNamespace(deallocate=lambda: None)
++    )
++    monkeypatch.setattr(mtp_v2, "Qwen38TTNNRoPEInputs", lambda *a: SimpleNamespace(deallocate=lambda: None))
++    slices = []
++    monkeypatch.setattr(
++        mtp_v2.Qwen38TTNNMTPChunkExtension,
++        "forward_chunk_rows",
++        lambda self, model, residual, **kwargs: slices.append((kwargs["token_row"], kwargs["selectors"])),
++    )
++
++    def named(name, *shape):
++        value = tensor(*shape)
++        value.name = name
++        return value
++
++    rope = SimpleNamespace(
++        cos=named("cos", 1, 1, 512, 64),
++        sin=named("sin", 1, 1, 512, 64),
++        block_start_cos=named("bcos", 1, 1, 128, 64),
++        block_start_sin=named("bsin", 1, 1, 128, 64),
++    )
++    residual = named("residual", 1, 4, 512, 640)
++    model = SimpleNamespace(qsa_position_constants="positions")
++    extension.forward_slab_rows(model, residual, rope_rows=rope, position_scalar="scalar")
++    assert slices == [(tiles[index], None) for index in range(4)]
++    assert [op for op in ops if op[0] == "slice" and op[1] == "residual"] == [
++        ("slice", "residual", 128 * index, 128 * (index + 1)) for index in range(4)
++    ]
++    assert [op for op in ops if op[0] == "slice" and op[1] == "bcos"] == [
++        ("slice", "bcos", 32 * index, 32 * (index + 1)) for index in range(4)
++    ]
++    assert [op for op in ops if op[0] == "add"] == [("add", f"offset{index}") for index in range(1, 4)]
++    monkeypatch.setattr(mtp_v2, "tensor_metadata", lambda value: repr(value.shape))
++    with expect_error(RuntimeError):  # allow-pytest.raises: pure contract test
++        extension.forward_slab_rows(model, named("residual", 1, 4, 4096, 640), rope_rows=rope, position_scalar="s")
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
+index 7b417053c81..3cac7e90dfa 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
+@@ -218,8 +218,8 @@ def test_driver_source_pins() -> None:
+         "prepared, prepare_ns, feature_cursor = pending",
+         "ple_context = prepared.contexts[real_rows]",
+         "self.model.upload_chunk_inputs(chunk_state, prepared)",
+-        "self._run_chunk(blocking=True, kind=kind)",
+-        "self._run_chunk(blocking=False, kind=kind)",
++        "self._run_chunk(blocking=True, kind=kind, chunk_state=chunk_state)",
++        "self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state)",
+         "pending = self._prepare(\n                    plan, starts, index + 1, ple_context, position, positions, features, feature_cursor\n                )",
+         "ttnn.event_synchronize(ttnn.record_event(self.mesh, cq_id=0))",
+         "between_chunks(row_offset, len(remaining))",
+@@ -244,7 +244,9 @@ def test_driver_source_pins() -> None:
+     )
+     assert "slab_wait_ms.append((time.perf_counter_ns() - wait_started_ns)" in run
+     # A slab waits for the previous slab's event once its own replay is queued (the host runs one slab ahead).
+-    assert run.index("self._run_chunk(blocking=False, kind=kind)") < run.index("ttnn.event_synchronize(slab_event)")
++    assert run.index("self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state)") < run.index(
++        "ttnn.event_synchronize(slab_event)"
++    )
+     assert run.index("ttnn.event_synchronize(slab_event)") < run.index(
+         "slab_event = ttnn.record_event(self.mesh, cq_id=0)"
+     )
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+index 562879ca003..6686b253c43 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+@@ -817,6 +817,142 @@ def test_driver_rejects_a_slab_without_the_long_chunks_or_with_mtp(expect_error,
+     assert driver_module.slab_count(5000, slab_rows=SLAB) == 2 and driver_module.slab_count(5000, slab_rows=None) == 0
+ 
+ 
++def test_slab_sizes_parse_order_and_refuse(expect_error) -> None:
++    sizes = contracts_module.slab_sizes
++    assert sizes(None) == () and sizes(2048) == (2048,) and sizes("512") == (512,)
++    assert sizes("512,2048,1024") == (2048, 1024, 512) and sizes([1024, 2048]) == (2048, 1024)
++    for refused in ("", "2048,2048", "2048,100", "2048,x", 4096, [2048, 32], ()):
++        with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++            sizes(refused)
++    assert driver_module.slab_plan(4000, (2048, 1024, 512)) == [2048, 1024, 512]
++    assert driver_module.slab_plan(32054, (2048, 1024, 512)) == [2048] * 15 + [1024]
++    assert driver_module.slab_plan(1000, (2048, 1024, 512)) == [512] and driver_module.slab_plan(500, (512,)) == []
++
++
++FORMS = (2048, 1024, 512)
++FORM_STATES = {rows: SimpleNamespace(rows=rows) for rows in FORMS}
++FORM_TRACES = {2048: 30, 1024: 31, 512: 32}
++
++
++@pytest.mark.parametrize("count", [100, 600, 1000, 1700, 2048 + 1024 + 512 + 3 * 128 + 31, 4000, 3 * 2048 + 1024 + 7])
++def test_driver_runs_each_slab_form_largest_first_then_the_chunks(prefill_fakes, count: int) -> None:
++    """Several slab forms: the largest while the rows allow, then each smaller form, then the 128-row and 32-row
++    chunks; each slab replays its own form's trace, and only the forms a prefill uses are reset and verified."""
++
++    log = prefill_fakes.log
++    tokens = list(range(1000, 1000 + count))
++    prefill = driver_module.Qwen38ChunkPrefill(
++        prefill_fakes.model,
++        "mesh",
++        "state",
++        STATES[32],
++        1,
++        forced_step=prefill_fakes.forced_step,
++        long_chunk_state=STATES[128],
++        long_chunk_trace_id=2,
++        slab_state=FORM_STATES[2048],
++        slab_trace_id=FORM_TRACES[2048],
++        extra_slabs=[(FORM_STATES[1024], FORM_TRACES[1024]), (FORM_STATES[512], FORM_TRACES[512])],
++    )
++    result = prefill.run(tokens, start_position=0, ple_context=None)
++    slabs = driver_module.slab_plan(count, FORMS)
++    long = (count - sum(slabs)) // 128
++    short = math.ceil((count - sum(slabs) - long * 128) / 32)
++    plan = slabs + [128] * long + [32] * short
++    assert [call[1] for call in log if call[0] == "prepare"] == plan
++    assert [token for call in log if call[0] == "prepare" for token in call[2]][:count] == tokens
++    assert [call[1] for call in log if call[0] == "replay"] == [FORM_TRACES[rows] for rows in slabs] + [2] * long + [
++        1
++    ] * short
++    used = [rows for rows in FORMS if rows in slabs]
++    assert [call[2] for call in log if call[0] == "reset"] == [32] + ([128] if slabs or long else []) + used
++    assert [call[1] for call in log if call[0] == "verify"] == [1] + ([2] if slabs or long else []) + [
++        FORM_TRACES[rows] for rows in used
++    ]
++    timing = result.timing
++    assert timing.slab_sizes == tuple(slabs) and timing.slabs == len(slabs) and timing.slab_rows == 2048
++    assert (timing.long_chunks, timing.chunks) == (long, short) and result.position == count
++
++
++def test_driver_runs_the_smaller_forms_eagerly_with_the_mtp_slab_form(prefill_fakes) -> None:
++    """Untraced, every slab form runs the eager body with the 128-row twin, whose slab form takes the slab's rows."""
++
++    written = []
++    long_mtp = SimpleNamespace(
++        rows=128,
++        slab_rows=2048,
++        reset_chunk=lambda: None,
++        write_slab_tokens=lambda model, ids, features=None: written.append(("slab", len(ids), ids[0])),
++        write_tokens=lambda model, ids, features=None: written.append(("chunk", len(ids), ids[0])),
++    )
++    mtp = SimpleNamespace(
++        rows=32,
++        reset_chunk=lambda: None,
++        write_tokens=lambda model, ids, features=None: written.append(("short", len(ids), ids[0])),
++        finish_chunk=lambda model, prefilled: written.append(("finish", prefilled)),
++    )
++    count = 2048 + 1024 + 512 + 128 + 32
++    tokens = list(range(1000, 1000 + count))
++    prefill = driver_module.Qwen38ChunkPrefill(
++        prefill_fakes.model,
++        "mesh",
++        "state",
++        STATES[32],
++        None,
++        forced_step=prefill_fakes.forced_step,
++        long_chunk_state=STATES[128],
++        slab_state=FORM_STATES[2048],
++        extra_slabs=[(FORM_STATES[1024], None), (FORM_STATES[512], None)],
++        mtp=mtp,
++        long_mtp=long_mtp,
++    )
++    result = prefill.run(tokens, start_position=0, ple_context=None, following_token=7)
++    eager = [call for call in prefill_fakes.log if call[0] == "eager"]
++    assert [call[1] for call in eager] == [2048, 1024, 512, 128, 32]
++    assert [call[3] for call in eager] == [long_mtp] * 4 + [mtp]
++    # The MTP tokens sit one position ahead of each slab's rows.
++    assert written == [
++        ("slab", 2048, 1001),
++        ("slab", 1024, 1000 + 2049),
++        ("slab", 512, 1000 + 3073),
++        ("chunk", 128, 1000 + 3585),
++        ("short", 32, 1000 + 3713),
++        ("finish", count),
++    ]
++    assert result.timing.slab_sizes == (2048, 1024, 512)
++
++
++def test_driver_refuses_smaller_slab_forms_out_of_order_or_traced_unlike_the_largest(expect_error, prefill_fakes):
++    def chunk_prefill(extra, *, slab_trace_id=30, slab_state=FORM_STATES[2048]):
++        return driver_module.Qwen38ChunkPrefill(
++            prefill_fakes.model,
++            "mesh",
++            "state",
++            STATES[32],
++            1,
++            forced_step=prefill_fakes.forced_step,
++            long_chunk_state=STATES[128],
++            long_chunk_trace_id=2,
++            slab_state=slab_state,
++            slab_trace_id=slab_trace_id,
++            extra_slabs=extra,
++        )
++
++    for refused in (
++        [(FORM_STATES[512], 32), (FORM_STATES[1024], 31)],  # not largest first
++        [(FORM_STATES[2048], 31)],  # not below the largest
++        [(SimpleNamespace(rows=200), 31)],  # not a slab row count
++        [(FORM_STATES[1024], None)],  # untraced beside a traced largest slab
++        [(FORM_STATES[1024], "31")],  # not a trace handle
++    ):
++        with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++            chunk_prefill(refused)
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        chunk_prefill([(FORM_STATES[1024], None)], slab_trace_id=None, slab_state=None)
++    admitted = chunk_prefill([(FORM_STATES[1024], 31), (FORM_STATES[512], 32)])
++    assert [int(state.rows) for state, _ in admitted.slab_forms] == [2048, 1024, 512]
++
++
+ # --------------------------------------------------------------------------- the shared MoE combine buffer of a slab state
+ 
+ 
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_server.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_server.py
+index 1949c55aaac..3e3f56e4450 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_server.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_server.py
+@@ -95,7 +95,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.builder import (
+     RESIDENT_QSA_CACHE_CAPACITIES,
+     Qwen38ResidentContext,
+ )
+-from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import SLAB_ROWS_RULE, is_slab_rows
++from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import SLAB_ROWS_RULE, slab_sizes
+ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan as gdn_rows_scan_module
+ from models.demos.blackhole.qwen38_flash_next.ttnn.vision_residency import (
+     PEAK_ACTIVATION_BYTES_PER_ROW_PER_DIE,
+@@ -1674,6 +1674,17 @@ def load_acceptance_records(path: Path) -> list[dict[str, Any]]:
+ ACCEPTANCE_SLAB_RECORD_TOKENS = 2048
+ 
+ 
++def _prefill_slab_sizes(text: str) -> tuple[int, ...]:
++    """``--prefill-slab``: one slab row count or several, comma-separated (``contracts.slab_sizes``: largest first)."""
++
++    try:
++        return slab_sizes(text)
++    except ValueError as error:
++        raise argparse.ArgumentTypeError(
++            f"--prefill-slab takes {SLAB_ROWS_RULE} (or several, comma-separated): {error}"
++        ) from error
++
++
+ def slab_records_admitted(records: list[dict[str, Any]], *, slab_rows: int | None) -> list[dict[str, Any]]:
+     """The records this server replays: every record with a prefill slab, else those under the slab record length."""
+ 
+@@ -2146,12 +2157,13 @@ def _parser() -> argparse.ArgumentParser:
+     )
+     parser.add_argument(
+         "--prefill-slab",
+-        type=int,
++        type=_prefill_slab_sizes,
+         default=None,
+-        metavar="ROWS",
++        metavar="ROWS[,ROWS...]",
+         help=f"chunked prefill only: also capture a prefill slab of ROWS rows, {SLAB_ROWS_RULE}, and run slabs ahead "
+         "of the 128-row chunks (every dense linear as one matmul, the GDN state carried through the slab in one kernel "
+-        "call); implies --long-chunks; tolerance-class against the chunk bodies (docs/PREFILL.md)",
++        "call); several comma-separated sizes capture a slab of each and run the largest while the rows allow, then "
++        "the smaller ones; implies --long-chunks; tolerance-class against the chunk bodies (docs/PREFILL.md)",
+     )
+     parser.add_argument(
+         "--allocated-context",
+@@ -2278,8 +2290,6 @@ def main() -> int:
+     args = _parser().parse_args()
+     if args.acceptance_only and args.acceptance_prompts is None:
+         raise SystemExit("--acceptance-only needs --acceptance-prompts")
+-    if args.prefill_slab is not None and not is_slab_rows(args.prefill_slab):
+-        raise SystemExit(f"--prefill-slab takes {SLAB_ROWS_RULE}, got {args.prefill_slab}")
+     try:
+         hardware_profile = hardware_profiles.resolve_hardware_profile(args.hardware_profile)
+     except hardware_profiles.HardwareProfileError as error:
+@@ -2704,9 +2714,19 @@ def main() -> int:
+             "head_traces": len(chain.head_trace_ids),
+             "tail_traces": len(chain.tail_trace_ids),
+             "chunk_traces": len(
+-                [t for t in (chain.chunk_trace_id, chain.long_chunk_trace_id, chain.slab_trace_id) if t is not None]
++                [
++                    t
++                    for t in (
++                        chain.chunk_trace_id,
++                        chain.long_chunk_trace_id,
++                        chain.slab_trace_id,
++                        *chain.extra_slab_trace_ids,
++                    )
++                    if t is not None
++                ]
+             ),
+-            "prefill_slab_rows": args.prefill_slab,
++            "prefill_slab_rows": None if args.prefill_slab is None else args.prefill_slab[0],
++            "prefill_slab_sizes": None if args.prefill_slab is None else list(args.prefill_slab),
+             "prefill_slab_routed_tokens": None if chain.slab_state is None else chain.slab_state.routed_tokens_per_call,
+             "prefill_long_chunks": chain.long_chunk_trace_id is not None,
+             "chunk_capture_ms": chain.chunk_capture_ms,
+@@ -2861,6 +2881,7 @@ def main() -> int:
+                 "dram_workers_per_bank": report["chain"]["dram_workers_per_bank"],
+                 "moe_local_output": True,
+                 "prefill_slab_rows": report["chain"]["prefill_slab_rows"],
++                "prefill_slab_sizes": report["chain"]["prefill_slab_sizes"],
+                 "prefill_slab_routed_tokens": report["chain"]["prefill_slab_routed_tokens"],
+                 "dram_workers_fallback": report["chain"]["dram_workers_fallback"],
+                 "dram_workers_placement": report["chain"].get("dram_workers_placement"),
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+index 9b6ebc60d90..b7e9c94ecb9 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+@@ -69,6 +69,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
+     TP_SIZE,
+     Qwen38MeshContract,
+     is_slab_rows,
++    slab_sizes,
+ )
+ from models.demos.blackhole.qwen38_flash_next.ttnn.embedding import ZERO_EMBEDDING_TOKEN
+ from models.demos.blackhole.qwen38_flash_next.ttnn.fused import gdn_rows_scan as gdn_rows_scan_module
+@@ -636,6 +637,7 @@ class Qwen38ChatCompletion:
+     prefill_chunks: int = 0  # the 32-row chunk replays (full and the padded tail)
+     prefill_long_chunks: int = 0  # the 128-row chunk replays ahead of them (--long-chunks / a slab's remainder)
+     prefill_slabs: int = 0  # the slab replays ahead of those (--prefill-slab)
++    prefill_slab_sizes: tuple[int, ...] = ()  # the rows of each slab replay, in order (several forms: largest first)
+     prefill_tail_rows: int = 0
+     prefill_handoff_ms: float = 0.0
+     # The slabs' host work summed over the request's slabs: input preparation, input copy enqueue, event waits.
+@@ -664,6 +666,7 @@ class Qwen38ChatCompletion:
+             "prefill_chunks": self.prefill_chunks,
+             "prefill_long_chunks": self.prefill_long_chunks,
+             "prefill_slabs": self.prefill_slabs,
++            "prefill_slab_sizes": list(self.prefill_slab_sizes),
+             "prefill_tail_rows": self.prefill_tail_rows,
+             "prefill_handoff_ms": round(self.prefill_handoff_ms, 3),
+             "prefill_slab_prepare_ms": round(self.prefill_slab_prepare_ms, 3),
+@@ -1584,6 +1587,7 @@ class Qwen38ChatSession:
+             prefill_chunks=0 if chunked is None else chunked.timing.chunks,
+             prefill_long_chunks=0 if chunked is None else chunked.timing.long_chunks,
+             prefill_slabs=0 if chunked is None else chunked.timing.slabs,
++            prefill_slab_sizes=() if chunked is None else tuple(chunked.timing.slab_sizes),
+             prefill_tail_rows=0 if chunked is None else chunked.timing.tail_rows,
+             prefill_handoff_ms=0.0 if chunked is None else chunked.timing.handoff_ms,
+             prefill_slab_prepare_ms=0.0 if chunked is None else sum(chunked.timing.slab_prepare_ms),
+@@ -1973,6 +1977,11 @@ class Qwen38TracedChain:
+     slab_state: Any = None
+     slab_trace_id: int | None = None
+     slab_capture_ms: float = 0.0
++    # The smaller slab forms (largest first, below ``slab_state``'s rows), one state and trace each: the driver runs
++    # them after the largest slabs, ahead of the 128-row chunks.
++    extra_slab_states: tuple[Any, ...] = ()
++    extra_slab_trace_ids: tuple[Any, ...] = ()
++    extra_slab_capture_ms: tuple[float, ...] = ()
+     # The GDN state re-anchor the chunk trace was captured with (every chunk replay commits through it).
+     chunk_gdn_step_anchor: bool = False
+     sampling: sampling_step.Qwen38SamplingChainExtension | None = None
+@@ -2117,6 +2126,7 @@ class Qwen38TracedChain:
+             slab_state=self.slab_state,
+             slab_trace_id=self.slab_trace_id,
+             long_mtp=None if self.mtp is None else self.mtp.long_chunk_extension,
++            extra_slabs=tuple(zip(self.extra_slab_states, self.extra_slab_trace_ids)),
+             **({} if event_rows is None else {"event_rows": event_rows}),
+         ).run(
+             token_ids,
+@@ -2250,7 +2260,7 @@ class Qwen38TracedChain:
+         mtp: int | None = None,
+         mtp_gdn_anchor: str = "off",
+         device_sampler: bool = False,
+-        slab_rows: int | None = None,
++        slab_rows: int | Sequence[int] | None = None,
+         mtp_sampled: bool = False,
+         mtp_device_accept: bool = False,
+         mtp_ple_early: bool = False,
+@@ -2260,7 +2270,9 @@ class Qwen38TracedChain:
+         Every state is allocated before any capture: the traces bake their addresses in. Chunk, sampling and MTP
+         programs compile in the warm pass and are checked there against host references; ``warm_hook`` runs after
+         the warm pass, misses still allowed, for a caller's own eager programs. ``mtp_ple_early`` needs the mesh
+-        opened with two command queues.
++        opened with two command queues. ``slab_rows`` is one slab row count or several (``contracts.slab_sizes``):
++        the largest is the slab the DRAM admission and the MTP slab form are sized for; each smaller one adds a slab
++        state, a warm pass and a trace.
+         """
+ 
+         if type(chunk_gdn_step_anchor) is not bool:
+@@ -2277,6 +2289,11 @@ class Qwen38TracedChain:
+             raise ValueError(f"mtp drafts must be one of {MTP_DRAFTS} or None, got {mtp!r}")
+         if mtp_gdn_anchor not in MTP_GDN_ANCHORS:
+             raise ValueError(f"mtp_gdn_anchor must be one of {MTP_GDN_ANCHORS}, got {mtp_gdn_anchor!r}")
++        try:
++            slab_forms = slab_sizes(slab_rows)
++        except ValueError as error:
++            raise ValueError(f"a prefill slab needs slab row counts and the long chunks, got {slab_rows!r}") from error
++        slab_rows = slab_forms[0] if slab_forms else None  # the largest form; the smaller ones follow it
+         if slab_rows is not None and (not is_slab_rows(slab_rows) or not long_chunks):
+             raise ValueError(f"a prefill slab needs a slab row count and the long chunks, got {slab_rows!r}")
+         # A slab under MTP runs the MTP rows through the 128-row twin's slab form; the slab requires the long chunks.
+@@ -2389,9 +2406,13 @@ class Qwen38TracedChain:
+                 long_chunk_state = model.allocate_chunk_state(state, rows=LONG_CHUNK_ROWS, base=chunk_state)
+                 model.reset_chunk_state_inplace(state, long_chunk_state)
+         slab_state = None
++        extra_slab_states: list[Any] = []
+         if slab_rows is not None:
+             slab_state = model.allocate_chunk_state(state, rows=slab_rows, base=chunk_state)
+             model.reset_chunk_state_inplace(state, slab_state)
++            for rows in slab_forms[1:]:
++                extra_slab_states.append(model.allocate_chunk_state(state, rows=rows, base=chunk_state))
++                model.reset_chunk_state_inplace(state, extra_slab_states[-1])
+         # The MTP states are allocated before any capture: every trace bakes their addresses in. With ``mtp_sampled``
+         # the sampling extension is built first: the split verify's candidates epilogue uses its constants.
+         chain_mtp = None
+@@ -2664,28 +2685,33 @@ class Qwen38TracedChain:
+             synchronize()
+             marker("after-chat-mtp-warm-pass")
+ 
+-        if slab_rows is not None:
+-            # One eager slab from the reset state: its programs compile here, before the miss guard.
+-            marker("before-chat-slab-warm-pass")
++        for warm_state in [] if slab_state is None else [slab_state, *extra_slab_states]:
++            # One eager slab of every form from the reset state: its programs compile here, before the miss guard.
++            warm_rows = int(warm_state.rows)
++            marker(
++                "before-chat-slab-warm-pass" if warm_state is slab_state else f"before-chat-slab-{warm_rows}-warm-pass"
++            )
+             slab_extension = None if chain_mtp is None else chain_mtp.long_chunk_extension
+             model.reset_generic_state_inplace(state)
+             model.reset_chunk_state_inplace(state, chunk_state)
+-            model.reset_chunk_state_inplace(state, slab_state)
+-            warm_slab_tokens = list(WARM_LONG_CHUNK_TOKEN_IDS) * (slab_rows // LONG_CHUNK_ROWS)
+-            model.write_chunk_inputs(slab_state, warm_slab_tokens, ple_context=None)
++            model.reset_chunk_state_inplace(state, warm_state)
++            warm_slab_tokens = list(WARM_LONG_CHUNK_TOKEN_IDS) * (warm_rows // LONG_CHUNK_ROWS)
++            model.write_chunk_inputs(warm_state, warm_slab_tokens, ple_context=None)
+             if slab_extension is not None:
+-                # With MTP the 128-row twin's slab form compiles here too.
++                # With MTP the 128-row twin's slab form compiles here too (its first rows / 128 slices).
+                 chain_mtp.alignment.layer.reset_generic_state_inplace(chain_mtp.alignment.generic_state)
+                 chain_mtp.chunk_extension.reset_chunk()
+                 slab_extension.reset_chunk()
+                 slab_extension.write_slab_tokens(model, [*warm_slab_tokens[1:], warm_slab_tokens[0]])
+             synchronize()
+-            model.forward_prefill_chunk_generic(slab_state, state, mtp=slab_extension)
++            model.forward_prefill_chunk_generic(warm_state, state, mtp=slab_extension)
+             synchronize()
+             actual = state.position.read()
+-            if actual != slab_rows:
+-                raise Qwen38ChatChainError(f"warm slab position counter {actual} vs expected {slab_rows}")
+-            marker("after-chat-slab-warm-pass")
++            if actual != warm_rows:
++                raise Qwen38ChatChainError(f"warm slab position counter {actual} vs expected {warm_rows}")
++            marker(
++                "after-chat-slab-warm-pass" if warm_state is slab_state else f"after-chat-slab-{warm_rows}-warm-pass"
++            )
+         if long_chunks:
+             # One eager 128-row chunk from the reset state (with MTP the 128-row twin's too): its programs compile
+             # here, before the miss guard.
+@@ -2942,6 +2968,29 @@ class Qwen38TracedChain:
+             chain.slab_capture_ms = (clock_ns() - slab_capture_started_ns) / 1e6
+             synchronize()
+             marker("after-chat-slab-capture")
++            # The smaller slab forms after the largest, each its own trace on the same generic state.
++            extra_trace_ids, extra_capture_ms = [], []
++            chain.extra_slab_states = tuple(extra_slab_states)
++            for extra_state in extra_slab_states:
++                extra_rows = int(extra_state.rows)
++                marker(f"before-chat-slab-{extra_rows}-capture")
++                extra_started_ns = clock_ns()
++                extra_trace_ids.append(
++                    model.capture_prefill_chunk(
++                        extra_state,
++                        state,
++                        guard=lambda label, rows=extra_rows: resident_decode.forbid_trace_body_host_io_and_sync(
++                            phase=f"chat slab {rows} {label}"
++                        ),
++                        cq_id=0,
++                        mtp=None if chain_mtp is None else chain_mtp.long_chunk_extension,
++                    )
++                )
++                extra_capture_ms.append((clock_ns() - extra_started_ns) / 1e6)
++                chain.extra_slab_trace_ids = tuple(extra_trace_ids)
++                synchronize()
++                marker(f"after-chat-slab-{extra_rows}-capture")
++            chain.extra_slab_capture_ms = tuple(extra_capture_ms)
+         # The MTP traces term is what the MTP captures add after the last prefill capture.
+         dram_after_prefill_captures = dram_allocated_per_bank()
+ 
+@@ -3084,7 +3133,12 @@ class Qwen38TracedChain:
+             + self.tail_trace_ids
+             + [
+                 trace_id
+-                for trace_id in (self.chunk_trace_id, self.long_chunk_trace_id, self.slab_trace_id)
++                for trace_id in (
++                    self.chunk_trace_id,
++                    self.long_chunk_trace_id,
++                    self.slab_trace_id,
++                    *self.extra_slab_trace_ids,
++                )
+                 if trace_id is not None
+             ]
+             + ([] if self.mtp is None else self.mtp.captured_trace_ids())
+@@ -3107,6 +3161,7 @@ class Qwen38TracedChain:
+         self.chunk_trace_id = None
+         self.long_chunk_trace_id = None
+         self.slab_trace_id = None
++        self.extra_slab_trace_ids = ()
+         if self.mtp is not None:
+             self.mtp.traces = None
+             self.mtp.split_traces = None
+@@ -3132,6 +3187,9 @@ class Qwen38TracedChain:
+         if self.prepared.active:
+             self.prepared.release()
+         ttnn.deallocate(self.token_row_io)
++        for extra_state in reversed(self.extra_slab_states):  # before the 32-row state whose histories they share
++            self.built_target.model.release_chunk_state(extra_state)
++        self.extra_slab_states = ()
+         if self.slab_state is not None:  # before the 32-row state whose histories it shares
+             self.built_target.model.release_chunk_state(self.slab_state)
+             self.slab_state = None
+@@ -3173,7 +3231,7 @@ def construct_chain(
+     mtp: int | None = None,
+     mtp_gdn_anchor: str = "off",
+     device_sampler: bool = False,
+-    slab_rows: int | None = None,
++    slab_rows: int | Sequence[int] | None = None,
+     mtp_sampled: bool = False,
+     mtp_device_accept: bool = False,
+     mtp_ple_early: bool = False,
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+index 96d9d51c0cb..3a6eedbe11c 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+@@ -15,6 +15,10 @@ Per-chunk replay times are blocking replays, recorded only with ``time_each_chun
+ ``gdn_step_anchor`` must match what the chunk trace was captured with; the 128-row form has no anchor, so a chain with
+ the anchor on runs 32-row chunks only.  ``mtp`` / ``long_mtp`` are the MTP-drafting chain's chunk extensions (the
+ 32-row and the 128-row twin) the chunk traces were captured with; a slab runs the 128-row twin's slab form.
++
++A chain may hold several slab forms (``slab_state`` the largest, ``extra_slabs`` the smaller ones, each with its own
++state and trace): the plan takes the largest slab while the rows allow, then each smaller form while they allow, then
++the 128-row chunks, so the rows after the last large slab run as slabs instead of 128-row chunks where they can.
+ """
+ 
+ from __future__ import annotations
+@@ -54,6 +58,16 @@ def slab_count(count: int, *, slab_rows: int | None) -> int:
+     return count // slab_rows if slab_rows else 0
+ 
+ 
++def slab_plan(count: int, slab_rows: Sequence[int]) -> list[int]:
++    """The slab row counts of a ``count``-token chunked prefill over slab forms ``slab_rows`` (largest first): each
++    form while the rows left allow it, the largest first."""
++
++    plan: list[int] = []
++    for rows in slab_rows:
++        plan += [rows] * ((count - sum(plan)) // rows)
++    return plan
++
++
+ def chunk_accepts(count: int) -> list[int]:
+     """The accept scalar of every 32-row chunk of a ``count``-token chunked prefill: 31 per full chunk, r - 1 for the tail."""
+ 
+@@ -85,6 +99,7 @@ class Qwen38PrefillTiming:
+     slab_prepare_ms: tuple[float, ...] = ()
+     slab_upload_ms: tuple[float, ...] = ()
+     slab_wait_ms: tuple[float, ...] = ()
++    slab_sizes: tuple[int, ...] = ()  # the rows of every slab replayed, in order (``slab_rows`` is the largest form's)
+ 
+ 
+ @dataclass(frozen=True)
+@@ -118,6 +133,7 @@ class Qwen38ChunkPrefill:
+         slab_state: Any | None = None,
+         slab_trace_id: Any | None = None,
+         long_mtp: Any = None,
++        extra_slabs: Sequence[tuple[Any, Any]] = (),
+     ) -> None:
+         if isinstance(event_interval, bool) or type(event_interval) is not int or event_interval <= 0:
+             raise ValueError(f"event interval must be a positive int, got {event_interval!r}")
+@@ -125,7 +141,13 @@ class Qwen38ChunkPrefill:
+             isinstance(event_rows, bool) or type(event_rows) is not int or event_rows <= 0 or event_rows % CHUNK_ROWS
+         ):
+             raise ValueError(f"event rows must be a positive multiple of {CHUNK_ROWS} or None, got {event_rows!r}")
+-        for name, trace_id in (("chunk", chunk_trace_id), ("long chunk", long_chunk_trace_id), ("slab", slab_trace_id)):
++        extra_slabs = tuple(tuple(form) for form in extra_slabs)
++        for name, trace_id in (
++            ("chunk", chunk_trace_id),
++            ("long chunk", long_chunk_trace_id),
++            ("slab", slab_trace_id),
++            *((f"{getattr(state, 'rows', None)}-row slab", trace) for state, trace in extra_slabs),
++        ):
+             if isinstance(trace_id, (bool, str, float)):  # the runtime's trace handle (MeshTraceId) or None
+                 raise ValueError(f"{name} trace id must be a trace handle or None (the eager body), got {trace_id!r}")
+         if type(gdn_step_anchor) is not bool:
+@@ -142,6 +164,23 @@ class Qwen38ChunkPrefill:
+             raise ValueError("a slab needs the 128-row chunk state (its remainder) and a slab row count")
+         if slab_trace_id is not None and (slab_state is None or long_chunk_trace_id is None):
+             raise ValueError("a slab trace needs the slab state and the long chunk trace")
++        if extra_slabs:
++            # The smaller slab forms: below the largest, distinct, largest first, traced exactly when the largest is.
++            if slab_state is None:
++                raise ValueError("smaller slab forms need the largest slab's state")
++            rows_seen = [int(slab_state.rows)]
++            for state, trace in extra_slabs:
++                rows = getattr(state, "rows", None)
++                if not is_slab_rows(rows) or rows >= rows_seen[-1]:
++                    raise ValueError(
++                        f"the smaller slab forms take slab row counts below {rows_seen[-1]}, largest first, got "
++                        f"{[getattr(form[0], 'rows', None) for form in extra_slabs]!r} after {int(slab_state.rows)}"
++                    )
++                if (trace is None) != (slab_trace_id is None):
++                    raise ValueError(
++                        f"the {rows}-row slab is {'un' if trace is None else ''}traced, the largest is not"
++                    )
++                rows_seen.append(rows)
+         if slab_state is not None and mtp is not None:
+             # The slab's MTP rows run through the 128-row twin's slab form (mtp_v2: forward_slab_rows), captured in
+             # the slab trace; a slab with drafting but without that form is refused.
+@@ -160,6 +199,8 @@ class Qwen38ChunkPrefill:
+         self.slab_state = slab_state
+         self.slab_trace_id = slab_trace_id
+         self.slab_rows = 0 if slab_state is None else int(slab_state.rows)
++        # Every slab form, largest first: (state, trace id).
++        self.slab_forms = () if slab_state is None else ((slab_state, slab_trace_id), *extra_slabs)
+         self.forced_step = forced_step
+         self.pad_token_id = pad_token_id
+         self.event_interval = event_interval
+@@ -173,16 +214,20 @@ class Qwen38ChunkPrefill:
+         self.mtp = mtp
+         self.long_mtp = long_mtp
+ 
+-    def _run_chunk(self, *, blocking: bool, kind: str = "short") -> None:
++    def _run_chunk(self, *, blocking: bool, kind: str = "short", chunk_state: Any = None) -> None:
+         """One chunk at the device position: the captured trace's replay, or the eager chunk body with the
+         re-anchor flag and the MTP extension of the chunk's form passed per chunk (a blocking eager chunk
+-        synchronizes so its wall is the chunk's).  ``kind`` is ``slab``, ``long`` (128 rows) or ``short`` (32 rows)."""
++        synchronizes so its wall is the chunk's).  ``kind`` is ``slab``, ``long`` (128 rows) or ``short`` (32 rows);
++        a slab runs the form of ``chunk_state`` (default the largest), the chunk kinds their one form."""
+ 
+-        chunk_state, trace_id = {
+-            "slab": (self.slab_state, self.slab_trace_id),
+-            "long": (self.long_chunk_state, self.long_chunk_trace_id),
+-            "short": (self.chunk_state, self.chunk_trace_id),
+-        }[kind]
++        if kind == "slab":
++            chunk_state = self.slab_state if chunk_state is None else chunk_state
++            trace_id = next(trace for state, trace in self.slab_forms if state is chunk_state)
++        else:
++            chunk_state, trace_id = {
++                "long": (self.long_chunk_state, self.long_chunk_trace_id),
++                "short": (self.chunk_state, self.chunk_trace_id),
++            }[kind]
+         if trace_id is not None:
+             ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=blocking)
+             return
+@@ -305,17 +350,20 @@ class Qwen38ChunkPrefill:
+             ple_context = self.forced_step(token, ple_context)
+         position = start_position + aligned
+         remaining = tokens[aligned:]
+-        slabs = slab_count(len(remaining), slab_rows=self.slab_rows or None)
+-        after_slabs = len(remaining) - slabs * self.slab_rows
++        slab_states = {int(state.rows): state for state, _trace in self.slab_forms}
++        slab_rows_plan = slab_plan(len(remaining), tuple(slab_states))
++        slabs = len(slab_rows_plan)
++        after_slabs = len(remaining) - sum(slab_rows_plan)
+         long_chunks = long_chunk_count(after_slabs, long_chunks=self.long_chunk_state is not None)
+         accepts = chunk_accepts(after_slabs - long_chunks * LONG_CHUNK_ROWS)
+-        # The chunk sequence: (chunk state, kind, rows, accept scalar or None): the slabs, then the long chunks,
+-        # then the 32-row chunks and the padded tail.
+-        plan: list[tuple[Any, str, list[int], int | None]] = [
+-            (self.slab_state, "slab", remaining[self.slab_rows * index : self.slab_rows * (index + 1)], None)
+-            for index in range(slabs)
+-        ]
+-        offset = slabs * self.slab_rows
++        # The chunk sequence: (chunk state, kind, rows, accept scalar or None): the slabs (largest form first), then
++        # the long chunks, then the 32-row chunks and the padded tail.
++        plan: list[tuple[Any, str, list[int], int | None]] = []
++        offset = 0
++        for rows in slab_rows_plan:
++            plan.append((slab_states[rows], "slab", remaining[offset : offset + rows], None))
++            offset += rows
++        used_slab_states = [state for state, _trace in self.slab_forms if int(state.rows) in slab_rows_plan]
+         plan += [
+             (
+                 self.long_chunk_state,
+@@ -354,7 +402,7 @@ class Qwen38ChunkPrefill:
+         if plan:
+             if position % CHUNK_ROWS:
+                 raise AssertionError(f"chunks must start at P % {CHUNK_ROWS} == 0, got P = {position}")
+-            end = position + slabs * self.slab_rows + long_chunks * LONG_CHUNK_ROWS + CHUNK_ROWS * len(accepts)
++            end = position + sum(slab_rows_plan) + long_chunks * LONG_CHUNK_ROWS + CHUNK_ROWS * len(accepts)
+             if end > self.model.allocated_context:
+                 raise ValueError(
+                     f"the padded tail chunk ends at {end}, past the allocated context {self.model.allocated_context}"
+@@ -363,8 +411,8 @@ class Qwen38ChunkPrefill:
+             self.model.reset_chunk_state_inplace(self.state, self.chunk_state)
+             if long_chunks or slabs:
+                 self.model.reset_chunk_state_inplace(self.state, self.long_chunk_state)
+-            if slabs:
+-                self.model.reset_chunk_state_inplace(self.state, self.slab_state)
++            for slab_state in used_slab_states:
++                self.model.reset_chunk_state_inplace(self.state, slab_state)
+             if self.mtp is not None:
+                 self.mtp.reset_chunk()
+                 if (long_chunks or slabs) and self.long_mtp is not None:
+@@ -374,7 +422,9 @@ class Qwen38ChunkPrefill:
+                 for trace_id in (
+                     (self.chunk_trace_id,)
+                     + ((self.long_chunk_trace_id,) if long_chunks or slabs else ())
+-                    + ((self.slab_trace_id,) if slabs else ())
++                    + tuple(
++                        trace for state, trace in self.slab_forms if any(state is used for used in used_slab_states)
++                    )
+                 ):
+                     if trace_id is not None:
+                         TraceAllocationTracker.verify_before_replay(self.mesh, trace_id)
+@@ -429,8 +479,8 @@ class Qwen38ChunkPrefill:
+                     if kind == "slab":
+                         extension.write_slab_tokens(
+                             self.model,
+-                            following[start : start + self.slab_rows],
+-                            features=features_ahead(start, self.slab_rows),
++                            following[start : start + real_rows],
++                            features=features_ahead(start, real_rows),
+                         )
+                     else:
+                         width = CHUNK_ROWS if kind == "short" else LONG_CHUNK_ROWS
+@@ -446,10 +496,10 @@ class Qwen38ChunkPrefill:
+                     slab_upload_ms.append((replay_started_ns - upload_started_ns) / 1_000_000)
+                 if time_each_chunk:
+                     timings[kind][0].append((prepare_ns + replay_started_ns - host_started_ns) / 1_000_000)
+-                    self._run_chunk(blocking=True, kind=kind)
++                    self._run_chunk(blocking=True, kind=kind, chunk_state=chunk_state)
+                     timings[kind][1].append((time.perf_counter_ns() - replay_started_ns) / 1_000_000)
+                 else:
+-                    self._run_chunk(blocking=False, kind=kind)
++                    self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state)
+                 # The next chunk's host half under this chunk's replay (its copies are queued behind the replay on the
+                 # same command queue at the next iteration, so the device finishes reading the input buffers before
+                 # they change); a slab's wait for the previous slab's event follows, so the host runs one slab ahead.
+@@ -518,6 +568,7 @@ class Qwen38ChunkPrefill:
+             slab_prepare_ms=tuple(slab_prepare_ms),
+             slab_upload_ms=tuple(slab_upload_ms),
+             slab_wait_ms=tuple(slab_wait_ms),
++            slab_sizes=tuple(slab_rows_plan[:slabs_done]),
+         )
+         return Qwen38PrefillResult(position, ple_context, timing, stopped)
+ 
+@@ -532,4 +583,5 @@ __all__ = [
+     "chunk_accepts",
+     "long_chunk_count",
+     "slab_count",
++    "slab_plan",
+ ]
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/run_qwen38_chat_server.sh b/models/demos/blackhole/qwen38_flash_next/tools/run_qwen38_chat_server.sh
+index f1c38183edc..4a3e9e8b7d4 100755
+--- a/models/demos/blackhole/qwen38_flash_next/tools/run_qwen38_chat_server.sh
++++ b/models/demos/blackhole/qwen38_flash_next/tools/run_qwen38_chat_server.sh
+@@ -17,7 +17,8 @@
+ #   --mtp K                 multi-token-prediction drafting depth, 3, 4 or 5 (off by default; greedy chunked-mode requests draft, and with --sampling sampled ones too)
+ #   --long-chunks           accepted for compatibility: the 128-row chunks are the server's default (combines with --mtp)
+ #   --prefill-slab ROWS     prefill in slabs of ROWS rows (a multiple of 128 in 256..2048; the MoE serves the multiples of 512)
+-#                           ahead of the 128-row chunks (off by default; implies --long-chunks; combines with --mtp)
++#                           ahead of the 128-row chunks (off by default; implies --long-chunks; combines with --mtp);
++#                           several comma-separated sizes (e.g. 2048,1024,512) capture a slab of each, largest first
+ #   --no-sampling           serve greedy requests only (the default server takes --sampling: a request naming no
+ #                           sampling field is still the bitwise greedy stream, temperature > 0 samples)
+ #   --stall-seconds N       a request with no completed device step for N seconds ends the server with exit 1 so a
+@@ -197,8 +198,12 @@ if [[ -n "$mtp" ]]; then
+ fi
+ [[ -z "$long_chunks" ]] || args+=(--long-chunks)
+ if [[ -n "$prefill_slab" ]]; then
+-    [[ "$prefill_slab" =~ ^[0-9]+$ && $((prefill_slab % 128)) == 0 && "$prefill_slab" -ge 256 && "$prefill_slab" -le 2048 ]] \
+-        || die "--prefill-slab takes a multiple of 128 in 256..2048 (the MoE serves the multiples of 512; 2048 rows is the largest slab measured to serve), got $prefill_slab"
++    IFS=, read -r -a slab_sizes <<< "$prefill_slab"
++    [[ ${#slab_sizes[@]} -gt 0 ]] || die "--prefill-slab takes slab row counts, got '$prefill_slab'"
++    for slab in "${slab_sizes[@]}"; do
++        [[ "$slab" =~ ^[0-9]+$ && $((slab % 128)) == 0 && "$slab" -ge 256 && "$slab" -le 2048 ]] \
++            || die "--prefill-slab takes a multiple of 128 in 256..2048 (the MoE serves the multiples of 512; 2048 rows is the largest slab measured to serve), got $prefill_slab"
++    done
+     args+=(--prefill-slab "$prefill_slab")
+ fi
+ [[ -z "$sampling" ]] || args+=(--sampling)
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/contracts.py b/models/demos/blackhole/qwen38_flash_next/ttnn/contracts.py
+index 59d844a9285..d33a4d2792a 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/contracts.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/contracts.py
+@@ -64,6 +64,28 @@ def is_slab_rows(rows) -> bool:
+     )
+ 
+ 
++def slab_sizes(value) -> tuple[int, ...]:
++    """The prefill slab forms of a chain, largest first: ``None`` (no slab), one slab row count, a sequence of distinct
++    ones, or their comma-separated text (``"2048,1024,512"``, the server's ``--prefill-slab``).  The prefill runs the
++    largest slab while the rows allow, then each smaller one, then the 128-row chunks."""
++
++    if value is None:
++        return ()
++    if isinstance(value, str):
++        try:
++            value = [int(part) for part in value.split(",") if part.strip()]
++        except ValueError as error:
++            raise ValueError(f"prefill slab rows must be comma-separated ints, got {value!r}") from error
++    elif not isinstance(value, (list, tuple)):
++        value = [value]
++    sizes = tuple(value)
++    if not sizes or not all(is_slab_rows(rows) for rows in sizes):
++        raise ValueError(f"every prefill slab takes {SLAB_ROWS_RULE}, got {value!r}")
++    if len(set(sizes)) != len(sizes):
++        raise ValueError(f"prefill slab rows must be distinct, got {value!r}")
++    return tuple(sorted(sizes, reverse=True))
++
++
+ class Qwen38SlabRefused(ValueError):
+     """A prefill slab this build does not serve; the caller serves without the slab."""
+ 
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/model.py b/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
+index fcef23975ae..a1696701b74 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
+@@ -2647,11 +2647,11 @@ class Qwen38TTNNTextModel:
+         re-anchor; ``mtp`` runs the MTP layer's rows on the layer-47 residual rows. Any failure poisons this owner."""
+ 
+         slab_mtp = mtp is not None and is_slab_rows(chunk_state.rows)
+-        if slab_mtp and not (mtp.rows == LONG_CHUNK_ROWS and mtp.slab_rows == chunk_state.rows):
++        if slab_mtp and not (mtp.rows == LONG_CHUNK_ROWS and mtp.slab_rows >= chunk_state.rows):
+             raise ValueError(
+                 f"a {chunk_state.rows}-row slab with MTP drafting runs the {LONG_CHUNK_ROWS}-row twin's slab form "
+-                f"(allocated with slab_rows={chunk_state.rows}), got a {mtp.rows}-row extension with slab_rows="
+-                f"{mtp.slab_rows}"
++                f"(allocated with slab_rows of at least {chunk_state.rows}), got a {mtp.rows}-row extension with "
++                f"slab_rows={mtp.slab_rows}"
+             )
+         if mtp is not None and not slab_mtp and mtp.rows != chunk_state.rows:
+             raise ValueError(
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/mtp_v2.py b/models/demos/blackhole/qwen38_flash_next/ttnn/mtp_v2.py
+index 49480845205..cde457ca1ff 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/mtp_v2.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/mtp_v2.py
+@@ -2913,8 +2913,9 @@ class Qwen38TTNNMTPChunkExtension:
+     token_row: Any
+     rows: int = CHUNK_ROWS
+     feature_rows: Any = None  # Qwen38TTNNChunkFeatureRows: the tower's rows at the pad lanes of the tokens ahead
+-    # The slab form of the 128-row twin: the MTP rows of a slab run as ``slab_rows / 128`` slices, each exactly the
+-    # 128-row form (inputs derived at ``P + 128 i``; tokens from one ``slab_token_rows`` tile per slice).
++    # The slab form of the 128-row twin: the MTP rows of a slab run as ``rows / 128`` slices, each exactly the
++    # 128-row form (inputs derived at ``P + 128 i``; tokens from one ``slab_token_rows`` tile per slice). It is sized
++    # for the largest slab form (``slab_rows``); a smaller slab uses its first ``rows / 128`` tiles.
+     # ``slab_position_offsets`` are the UINT32 ``[1,1,1,1]`` scalars 128 i for i >= 1. Empty without slabs.
+     slab_rows: int = 0
+     slab_token_rows: tuple = ()
+@@ -3050,33 +3051,47 @@ class Qwen38TTNNMTPChunkExtension:
+         self._write_rows(model, token_ids, features, self.token_row, self.feature_rows)
+ 
+     def write_slab_tokens(self, model: Qwen38TTNNTextModel, token_ids: Sequence[int], features=None) -> None:
+-        """Host write of a slab's ``slab_rows`` MTP tokens (the tokens at P + 1 .. P + slab_rows) into the slab token
+-        tiles, 128 per slice, with their feature rows (the slab form of :meth:`write_tokens`)."""
++        """Host write of a slab's MTP tokens (the tokens at P + 1 .. P + rows, ``rows`` a slab row count up to
++        ``slab_rows``) into the first ``rows / 128`` slab token tiles, 128 per slice, with their feature rows (the slab
++        form of :meth:`write_tokens`)."""
+ 
+         if not self.slab_rows:
+             raise ValueError("this MTP chunk extension has no slab form (allocate it with slab_rows)")
+         token_ids = [int(token) for token in token_ids]
+-        if len(token_ids) != self.slab_rows:
+-            raise ValueError(f"a {self.slab_rows}-row MTP slab takes {self.slab_rows} tokens, got {len(token_ids)}")
++        if not is_slab_rows(len(token_ids)) or len(token_ids) > self.slab_rows:
++            raise ValueError(
++                f"an MTP slab of this {self.slab_rows}-row form takes a slab row count of tokens up to "
++                f"{self.slab_rows}, got {len(token_ids)}"
++            )
+         cursor = 0
+-        for index, (tile, feature_rows) in enumerate(zip(self.slab_token_rows, self.slab_feature_rows)):
++        slices = len(token_ids) // LONG_CHUNK_ROWS
++        for index, (tile, feature_rows) in enumerate(
++            zip(self.slab_token_rows[:slices], self.slab_feature_rows[:slices])
++        ):
+             slice_ids = token_ids[index * LONG_CHUNK_ROWS : (index + 1) * LONG_CHUNK_ROWS]
+             slice_features, cursor = vision_splice.split_features(slice_ids, features, cursor)
+             self._write_rows(model, slice_ids, slice_features, tile, feature_rows)
+ 
+     def forward_slab_rows(self, model: Qwen38TTNNTextModel, residual_rows, *, rope_rows, position_scalar):
+-        """The MTP layer's rows of a slab, inside the slab body after layer 47: ``slab_rows / 128`` slices, each
+-        exactly the 128-row form of :meth:`forward_chunk_rows` on its cut of the layer-47 residual and ``rope_rows``,
+-        so the MTP layer's KV rows land where the 128-row chunks would write them."""
++        """The MTP layer's rows of a slab, inside the slab body after layer 47: ``rows / 128`` slices (``rows`` the
++        slab's, from the residual, up to ``slab_rows``), each exactly the 128-row form of :meth:`forward_chunk_rows` on
++        its cut of the layer-47 residual and ``rope_rows``, so the MTP layer's KV rows land where the 128-row chunks
++        would write them."""
+ 
+         if self.rows != LONG_CHUNK_ROWS or not self.slab_rows:
+             raise ValueError("the slab form runs on the 128-row MTP chunk extension allocated with slab_rows")
+-        residual_shape = (1, RESIDUAL_BRANCHES, self.slab_rows, LOCAL_HIDDEN_SIZE)
++        rows = _shape(residual_rows)[2] if len(_shape(residual_rows)) == 4 else None
++        if rows is None or not is_slab_rows(rows) or rows > self.slab_rows:
++            raise RuntimeError(
++                f"MTP slab roots must be [1, {RESIDUAL_BRANCHES}, rows, {LOCAL_HIDDEN_SIZE}] with a slab row count "
++                f"up to {self.slab_rows}, got {tensor_metadata(residual_rows)}"
++            )
++        residual_shape = (1, RESIDUAL_BRANCHES, rows, LOCAL_HIDDEN_SIZE)
+         if _shape(residual_rows) != residual_shape:
+             raise RuntimeError(f"MTP slab roots must be {residual_shape}, got {tensor_metadata(residual_rows)}")
+-        slices = self.slab_rows // LONG_CHUNK_ROWS
++        slices = rows // LONG_CHUNK_ROWS
+         blocks_per_slice = LONG_CHUNK_ROWS // qsa_module.COMPRESS_RATIO
+-        rows_shape = (1, 1, self.slab_rows, qsa_module.ROPE_DIM)
++        rows_shape = (1, 1, rows, qsa_module.ROPE_DIM)
+         block_shape = (1, 1, slices * blocks_per_slice, qsa_module.ROPE_DIM)
+         for name, tensor, shape in (
+             ("cos", rope_rows.cos, rows_shape),
+-- 
+2.43.0
+

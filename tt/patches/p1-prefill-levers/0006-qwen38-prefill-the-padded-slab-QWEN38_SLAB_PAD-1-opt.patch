@@ -1,0 +1,1616 @@
+From dbde79f7a89ac953c817f72aa4cb843d797338b6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 3 Dec 2026 00:09:37 +0900
+Subject: [PATCH 6/9] qwen38 prefill: the padded slab (QWEN38_SLAB_PAD=1),
+ opt-in
+
+With QWEN38_SLAB_PAD=1 every slab form also captures a padded trace, and the
+plan is the cheapest mix by a host cost table (PREFILL_COSTS_S, measured on T2)
+of full slabs, chunks and at most one padded slab: a form run on fewer prompt
+rows (a multiple of 32), its other rows padding, last of the slabs. The 999-row
+prompt runs one 1024-row slab committing 992 rows and the 7-row tail chunk
+(plan cost 0.58 s vs 1.04 s); the 3,999-row prompt a 2048-row slab and a padded
+2048-row slab committing 1,920 rows, then the 31-row tail (1.97 s vs 2.29 s).
+The slab record document (2,227 rows) and the json record keep their plans.
+
+The padded trace (ttnn/slab_pad.py inputs, host-written before each padded
+replay): the GDN beta and log decay are multiplied by a row mask, so the padded
+rows are identity updates and the final state is the committed one; the GDN
+FIR history is the three rows before the committed end, by an exact 0/1 select
+matmul over the slab's qkv; the layer-1 PLE keeps the 128-row block holding
+the committed end by one-hot blends and lands the nine conv rows ending there
+in its history. The driver writes the device position to the committed end
+after the replay; the chunk after it starts on a 32-row boundary, and the KV and
+compressed rows the padded rows wrote past the prompt are rewritten before any
+row reads them, as the padded tail chunk's are.
+
+Off (the default) nothing changes: no padded inputs, no padded traces, the
+greedy plan. Full slabs always run their own trace, which reads none of this.
+On, each form adds a padded warm pass and a capture at start.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../qwen38_flash_next/docs/NUMERICS.md        |   3 +
+ .../qwen38_flash_next/docs/PREFILL.md         |  16 +
+ .../tests/helpers/prefill.py                  |  12 +-
+ .../tests/test_prefill_slab_pad_no_device.py  | 438 ++++++++++++++++++
+ .../test_qwen38_prefill_driver_no_device.py   |  18 +-
+ .../tests/test_ttnn_prefill_slab_no_device.py |   1 +
+ .../tools/qwen38_chat_session.py              |  35 +-
+ .../tools/qwen38_prefill_driver.py            | 215 +++++++--
+ .../blackhole/qwen38_flash_next/ttnn/gdn.py   |  30 +-
+ .../blackhole/qwen38_flash_next/ttnn/layer.py |  46 ++
+ .../blackhole/qwen38_flash_next/ttnn/model.py |  70 ++-
+ .../blackhole/qwen38_flash_next/ttnn/ple.py   |   3 +
+ .../qwen38_flash_next/ttnn/slab_pad.py        | 212 +++++++++
+ 13 files changed, 1043 insertions(+), 56 deletions(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_prefill_slab_pad_no_device.py
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/ttnn/slab_pad.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md b/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md
+index 81cdd7ed42f..b544b75be31 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/NUMERICS.md
+@@ -33,6 +33,9 @@ in the run directory. The records carry their own system turn in their prompt id
+   `chunk_gated_delta_rule`'s flat path, which maps the value heads to their key heads and L2-normalizes and scales in
+   fp32 in its prep kernel; `heads` keeps the chunk forms' BF16 chain (GQA expand, rms_norm, `head_dim ** -0.5`).
+   Tolerance class between the two; the chunk forms always run `heads`.
++- **Padded slab** (`QWEN38_SLAB_PAD=1`): its committed rows compute what the full slab computes on them (every op is
++  row-causal; the padded rows' masked `beta` / `g` leave the recurrent state as it is); a prompt it serves is
++  tolerance class against the chunk plan it replaces, as any slab is.
+ - **Prefill forms**: the slab body is tolerance class against the chunk bodies. A prompt shorter than 128 rows runs
+   32-row chunks in every chunked form, so the `json` record is the same in all of them ([PREFILL.md](PREFILL.md)).
+ - **MTP**: the verify rows compute the target in a multi-row shape, so the committed stream can part from plain
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+index 59eead6164b..37dc3fbdc36 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+@@ -33,6 +33,22 @@ call.
+ With `--mtp` the MTP layer's rows run inside the slab body as ROWS / 128 slices of the 128-row form, so its KV rows
+ land where the 128-row chunks would write them.
+ 
++### The padded slab
++
++`QWEN38_SLAB_PAD=1` (read when the slab states are allocated; off by default) captures a second, padded trace of every
++slab form (`ttnn/slab_pad.py`). The plan is then the cheapest mix by the host cost table
++(`qwen38_prefill_driver.PREFILL_COSTS_S`, measured on T2) of full slabs, chunks and at most one padded slab: a form run on
++fewer prompt rows, a multiple of 32, its other rows padding, last of the slabs. A 999-row prompt runs one 1024-row slab
++committing 992 rows and the 7-row tail chunk; a 3,999-row prompt a 2048-row slab and a padded 2048-row slab committing
++1,920, then the 31-row tail.
++
++The padded trace multiplies the GDN `beta` and log decay by a host-written row mask (the padded rows are identity
++updates), takes the GDN FIR history and the PLE conv history at the committed end by exact one-hot selects, and the
++driver writes the device position to the committed end after the replay. The chunk after it starts on a 32-row
++boundary; the KV and compressed rows the padded rows wrote past the prompt are rewritten before any row reads them, as
++the padded tail chunk's are. Full slabs run their own trace, which reads none of this. Each form adds a padded warm
++pass and a capture at start.
++
+ At start, before any slab state:
+ 
+ - `moe_compute` is asked, on a probe instance of layer 0, whether it takes the slab's rows in one call. Where it
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/helpers/prefill.py b/models/demos/blackhole/qwen38_flash_next/tests/helpers/prefill.py
+index 0a39588c149..86805780157 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/helpers/prefill.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/helpers/prefill.py
+@@ -55,8 +55,16 @@ class PrefillFakeModel:
+         self.calls.append(("finish", chunk_state.rows, prefilled))
+         self.vision.append(("finish", rope_shift))
+ 
+-    def forward_prefill_chunk_generic(self, chunk_state, state, *, gdn_step_anchor: bool = False, mtp=None) -> None:
+-        self.calls.append(("eager", chunk_state.rows, gdn_step_anchor, mtp))
++    def forward_prefill_chunk_generic(
++        self, chunk_state, state, *, gdn_step_anchor: bool = False, mtp=None, padded: bool = False
++    ) -> None:
++        self.calls.append(("eager", chunk_state.rows, gdn_step_anchor, mtp) + (("padded",) if padded else ()))
++
++    def write_slab_accept(self, chunk_state, accepted: int) -> None:
++        self.calls.append(("slab_accept", chunk_state.rows, accepted))
++
++    def seek_prefill_position(self, state, position: int) -> None:
++        self.calls.append(("seek", state, position))
+ 
+ 
+ def install_prefill_fakes(monkeypatch):
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_slab_pad_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_slab_pad_no_device.py
+new file mode 100644
+index 00000000000..28d1dd259e5
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_slab_pad_no_device.py
+@@ -0,0 +1,438 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The padded prefill slab (``QWEN38_SLAB_PAD=1``, ttnn/slab_pad.py) without a device: the host images of its inputs,
++the cost-table plan, the driver's padded replays (the accept write, the padded trace, the position seek), the GDN and
++PLE padded bodies on op recorders, the model's engaged switch and the chain's hand-over of the padded traces."""
++
++from __future__ import annotations
++
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from models.demos.blackhole.qwen38_flash_next.tools import qwen38_prefill_driver as driver_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import layer as layer_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import model as model_module
++from models.demos.blackhole.qwen38_flash_next.ttnn import slab_pad as pad_module
++
++FORMS = (2048, 1024, 512)
++STATES = {rows: SimpleNamespace(rows=rows) for rows in (32, 128, *FORMS)}
++TRACES = {2048: 30, 1024: 31, 512: 32}
++PADDED_TRACES = {2048: 40, 1024: 41, 512: 42}
++COSTS = driver_module.PREFILL_COSTS_S
++
++
++# --------------------------------------------------------------------------- the switch and the host images
++
++
++def test_the_switch_is_off_unless_set(expect_error) -> None:
++    assert not pad_module.slab_pad_enabled({}) and not pad_module.slab_pad_enabled({"QWEN38_SLAB_PAD": "0"})
++    assert pad_module.slab_pad_enabled({"QWEN38_SLAB_PAD": "1"})
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        pad_module.slab_pad_enabled({"QWEN38_SLAB_PAD": "yes"})
++
++
++@pytest.mark.parametrize("rows, accepted", [(1024, 992), (2048, 1920), (512, 128), (512, 32), (2048, 2048)])
++def test_host_images_commit_the_accepted_rows(rows: int, accepted: int) -> None:
++    images = pad_module.slab_pad_host_images(rows, accepted)
++    mask = images["mask_fp32"]
++    assert mask.shape == (1, 1, rows, 1) and mask.dtype == torch.float32
++    assert mask[0, 0, :accepted, 0].eq(1.0).all() and mask[0, 0, accepted:, 0].eq(0.0).all()
++    select = images["gdn_history_select"]
++    assert select.shape == (1, 1, 32, rows) and select.dtype == torch.bfloat16
++    assert [int(select[0, 0, row].nonzero()) for row in range(3)] == [accepted - 3, accepted - 2, accepted - 1]
++    assert select[0, 0, 3:].eq(0).all() and select.sum() == 3
++    blocks = [float(pick) for pick in images["ple_block_pick"]]
++    offsets = [float(pick) for pick in images["ple_offset_pick"]]
++    assert len(blocks) == rows // 128 and blocks.index(1.0) == (accepted - 1) // 128 and sum(blocks) == 1.0
++    end = pad_module.PLE_BLOCK_OFFSETS[offsets.index(1.0)]
++    assert sum(offsets) == 1.0 and 128 * blocks.index(1.0) + end == accepted  # the nine rows end at ``accepted``
++
++
++def test_host_images_refuse_rows_off_the_32_row_grid(expect_error) -> None:
++    for rows, accepted in ((1024, 1000), (1024, 0), (1024, 1056), (512, 16), (100, 32)):
++        with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++            pad_module.slab_pad_host_images(rows, accepted)
++
++
++# --------------------------------------------------------------------------- the plan
++
++
++def _greedy(count: int, forms=FORMS, long_chunks: bool = True):
++    slabs = driver_module.slab_plan(count, forms)
++    after = count - sum(slabs)
++    long = driver_module.long_chunk_count(after, long_chunks=long_chunks)
++    return (
++        [("slab", rows, rows) for rows in slabs]
++        + [("long", 128, 128)] * long
++        + [("short", 32, accept + 1) for accept in driver_module.chunk_accepts(after - long * 128)]
++    )
++
++
++def _items(plan):
++    return [(item.kind, item.rows, item.accepted) for item in plan]
++
++
++def _cost(plan) -> float:
++    return sum(COSTS[item.rows] for item in plan)
++
++
++@pytest.mark.parametrize("count", [0, 7, 32, 85, 177, 434, 999, 2048, 2227, 3999, 32054])
++def test_without_padded_forms_the_plan_is_the_greedy_one(count: int) -> None:
++    assert _items(driver_module.prefill_plan(count, slab_rows=FORMS, long_chunks=True)) == _greedy(count)
++    assert _items(driver_module.prefill_plan(count, slab_rows=(), long_chunks=True)) == _greedy(count, ())
++    assert _items(driver_module.prefill_plan(count)) == _greedy(count, (), long_chunks=False)
++
++
++@pytest.mark.parametrize(
++    "count, expected",
++    [
++        (999, [("slab", 1024, 992), ("short", 32, 7)]),  # the 1K prompt: one padded 1024-row slab and the tail
++        (3999, [("slab", 2048, 2048), ("slab", 2048, 1920), ("short", 32, 31)]),  # the 4K prompt
++        # the slab record document: a 128-row chunk and a 32-row chunk cost less than any padded slab
++        (2227, [("slab", 2048, 2048), ("long", 128, 128), ("short", 32, 32), ("short", 32, 19)]),
++        (85, [("short", 32, 32), ("short", 32, 32), ("short", 32, 21)]),  # the json record: no slab at all
++    ],
++)
++def test_padded_plans_of_the_served_prompts(count: int, expected) -> None:
++    plan = driver_module.prefill_plan(count, slab_rows=FORMS, long_chunks=True, padded_rows=FORMS)
++    assert _items(plan) == expected
++
++
++@pytest.mark.parametrize("count", list(range(1, 4200, 37)) + [32054, 32768 - 64])
++def test_padded_plans_cover_the_rows_never_cost_more_and_pad_at_most_one_slab(count: int) -> None:
++    plan = driver_module.prefill_plan(count, slab_rows=FORMS, long_chunks=True, padded_rows=FORMS)
++    assert sum(item.accepted for item in plan) == count
++    assert _cost(plan) <= _cost(driver_module.prefill_plan(count, slab_rows=FORMS, long_chunks=True)) + 1e-9
++    padded = [index for index, item in enumerate(plan) if item.kind == "slab" and item.accepted < item.rows]
++    assert len(padded) <= 1
++    kinds = [item.kind for item in plan]
++    assert kinds == sorted(kinds, key=("slab", "long", "short").index)  # slabs, then 128-row, then 32-row chunks
++    for index in padded:
++        item = plan[index]
++        assert item.accepted % 32 == 0 and 32 <= item.accepted < item.rows
++        assert index == kinds.count("slab") - 1  # the padded slab is the last slab
++    shorts = [item for item in plan if item.kind == "short"]
++    assert all(item.accepted == 32 for item in shorts[:-1]) and all(1 <= item.accepted <= 32 for item in shorts)
++    if padded:  # with a padded slab, only the tail follows it when that is cheapest
++        assert count % 32 == 0 or plan[-1].accepted == count % 32
++
++
++def test_a_padded_slab_must_end_within_the_room(expect_error) -> None:
++    roomy = driver_module.prefill_plan(999, slab_rows=FORMS, long_chunks=True, padded_rows=FORMS, room=1024)
++    assert _items(roomy)[0] == ("slab", 1024, 992)
++    tight = driver_module.prefill_plan(999, slab_rows=FORMS, long_chunks=True, padded_rows=FORMS, room=1000)
++    assert all(item.accepted == item.rows for item in tight if item.kind == "slab") and _cost(tight) > _cost(roomy)
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        driver_module.prefill_plan(999, slab_rows=(1024,), padded_rows=(512,))
++
++
++# --------------------------------------------------------------------------- the driver's padded replays
++
++
++def _padded_prefill(prefill_fakes, *, traced: bool = True, **kwargs):
++    return driver_module.Qwen38ChunkPrefill(
++        prefill_fakes.model,
++        "mesh",
++        "state",
++        STATES[32],
++        1 if traced else None,
++        forced_step=prefill_fakes.forced_step,
++        long_chunk_state=STATES[128],
++        long_chunk_trace_id=2 if traced else None,
++        slab_state=STATES[2048],
++        slab_trace_id=TRACES[2048] if traced else None,
++        extra_slabs=[(STATES[rows], TRACES[rows] if traced else None) for rows in (1024, 512)],
++        padded_slab_traces={rows: PADDED_TRACES[rows] if traced else None for rows in FORMS},
++        **kwargs,
++    )
++
++
++@pytest.mark.parametrize("start", [0, 5])
++@pytest.mark.parametrize("count", [999, 3999, 2227, 434, 300, 32054])
++def test_driver_runs_the_padded_plan(prefill_fakes, count: int, start: int) -> None:
++    """Each plan item replays its form (a padded slab its padded trace after the accept write), every chunk's rows
++    land padded to its form, the position is sought to the committed end after a padded slab, and the hand-off reads
++    the 32-row state at the prompt's end."""
++
++    log = prefill_fakes.log
++    tokens = list(range(1000, 1000 + count))
++    prefill = _padded_prefill(prefill_fakes)
++    result = prefill.run(tokens, start_position=start, ple_context=None)
++    aligned = driver_module.alignment_steps(start, count)
++    plan = driver_module.prefill_plan(
++        count - aligned,
++        slab_rows=FORMS,
++        long_chunks=True,
++        padded_rows=FORMS,
++        room=prefill_fakes.model.allocated_context - (start + aligned),
++    )
++    trace_of = {"long": 2, "short": 1}
++    expected_replays = [
++        (
++            (PADDED_TRACES if item.accepted < item.rows else TRACES)[item.rows]
++            if item.kind == "slab"
++            else trace_of[item.kind]
++        )
++        for item in plan
++    ]
++    assert [call[1] for call in log if call[0] == "replay"] == expected_replays
++    assert [call[1] for call in log if call[0] == "prepare"] == [item.rows for item in plan]
++    assert [len(call[2]) for call in log if call[0] == "upload"] == [item.rows for item in plan]
++    rows = [token for call in log if call[0] == "prepare" for token in call[2]]
++    real = []
++    offset = 0
++    for item in plan:
++        real += rows[offset : offset + item.accepted]
++        assert rows[offset + item.accepted : offset + item.rows] == [0] * (item.rows - item.accepted)
++        offset += item.rows
++    assert real == tokens[aligned:]
++    # the padded slab: its accept write before its replay, the position sought right after it
++    padded = [item for item in plan if item.kind == "slab" and item.accepted < item.rows]
++    accepts = [call[1:] for call in log if call[0] == "slab_accept"]
++    seeks = [call[1:] for call in log if call[0] == "seek"]
++    assert accepts == [(item.rows, item.accepted) for item in padded]
++    before = sum(item.accepted for item in plan[: plan.index(padded[0])]) if padded else 0
++    assert seeks == ([("state", start + aligned + before + padded[0].accepted)] if padded else [])
++    if padded:
++        accept_at = log.index(("slab_accept", padded[0].rows, padded[0].accepted))
++        replay_at = log.index(("replay", PADDED_TRACES[padded[0].rows], False))
++        assert accept_at < replay_at < log.index(("seek",) + seeks[0])
++    used = sorted({item.rows for item in plan if item.kind == "slab"}, reverse=True)
++    assert [call[1] for call in log if call[0] == "verify"] == [1] + ([2] if plan[0].kind != "short" else []) + [
++        TRACES[form] for form in used
++    ] + [PADDED_TRACES[item.rows] for item in padded]
++    assert [call[1:] for call in log if call[0] == "reset"] == [
++        ("state", form) for form in [32] + ([128] if plan[0].kind != "short" else []) + used
++    ]
++    assert log[-2:] == [("finish", 32, start + count), ("synchronize",)] and result.position == start + count
++    timing = result.timing
++    assert timing.slab_sizes == tuple(item.rows for item in plan if item.kind == "slab")
++    assert timing.slab_accepts == tuple(item.accepted for item in plan if item.kind == "slab")
++    assert 0.0 <= timing.handoff_wait_ms <= timing.handoff_ms  # the hand-off's drain is part of it
++
++
++def test_driver_runs_a_padded_slab_eagerly_and_writes_its_mtp_tokens_padded(prefill_fakes) -> None:
++    written = []
++    long_mtp = SimpleNamespace(
++        rows=128,
++        slab_rows=2048,
++        reset_chunk=lambda: None,
++        write_slab_tokens=lambda model, ids, features=None: written.append(("slab", list(ids))),
++        write_tokens=lambda model, ids, features=None: written.append(("long", list(ids))),
++    )
++    mtp = SimpleNamespace(
++        rows=32,
++        reset_chunk=lambda: None,
++        write_tokens=lambda model, ids, features=None: written.append(("short", list(ids))),
++        finish_chunk=lambda model, prefilled: written.append(("finish", prefilled)),
++    )
++    tokens = list(range(1000, 1999))  # 999 rows: a padded 1024-row slab committing 992, then the 7-row tail
++    prefill = _padded_prefill(prefill_fakes, traced=False, mtp=mtp, long_mtp=long_mtp)
++    result = prefill.run(tokens, start_position=0, ple_context=None, following_token=7)
++    eager = [call for call in prefill_fakes.log if call[0] == "eager"]
++    assert eager == [("eager", 1024, False, long_mtp, "padded"), ("eager", 32, False, mtp)]
++    (slab,) = [ids for kind, ids in written if kind == "slab"]
++    # the slab's MTP tokens one position ahead: the 998 following prompt tokens, the token after the prompt, padding
++    assert slab == tokens[1:] + [7] + [0] * (1024 - 999)
++    (short,) = [ids for kind, ids in written if kind == "short"]
++    assert short == tokens[993:] + [7] + [0] * 25 and written[-1] == ("finish", 999)
++    assert result.timing.slab_accepts == (992,) and result.timing.slab_sizes == (1024,)
++
++
++def test_driver_refuses_padded_traces_off_its_forms(expect_error, prefill_fakes) -> None:
++    for refused in ({4096: 50}, {}, {2048: None}, {2048: "40"}):
++        with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++            driver_module.Qwen38ChunkPrefill(
++                prefill_fakes.model,
++                "mesh",
++                "state",
++                STATES[32],
++                1,
++                forced_step=prefill_fakes.forced_step,
++                long_chunk_state=STATES[128],
++                long_chunk_trace_id=2,
++                slab_state=STATES[2048],
++                slab_trace_id=30,
++                padded_slab_traces=refused,
++            )
++
++
++def test_the_chain_hands_the_padded_traces_to_the_driver(prefill_fakes) -> None:
++    from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
++
++    chain = object.__new__(session_module.Qwen38TracedChain)
++    chain.construction = SimpleNamespace(builder=SimpleNamespace(mesh_device="mesh"))
++    chain.built_target = SimpleNamespace(model=prefill_fakes.model)
++    chain.state = "state"
++    chain.chunk_state, chain.chunk_trace_id, chain.chunk_gdn_step_anchor = STATES[32], 1, False
++    chain.long_chunk_state, chain.long_chunk_trace_id = STATES[128], 2
++    chain.slab_state, chain.slab_trace_id = STATES[2048], TRACES[2048]
++    chain.extra_slab_states = (STATES[1024], STATES[512])
++    chain.extra_slab_trace_ids = (TRACES[1024], TRACES[512])
++    chain.padded_slab_trace_ids = dict(PADDED_TRACES)
++    chain.mtp = None
++    chain.head_trace_ids, chain.tail_trace_ids = [10], [12]
++    result = chain.chunk_prefill(
++        list(range(1000, 4999)), start_position=0, ple_context=None, forced_step=prefill_fakes.forced_step
++    )
++    assert [call[1] for call in prefill_fakes.log if call[0] == "replay"] == [30, 40, 1]
++    assert result.timing.slab_accepts == (2048, 1920) and result.position == 3999
++    assert chain.trace_ids() == [10, 12, 1, 2, 30, 31, 32, 40, 41, 42]
++
++
++# --------------------------------------------------------------------------- the padded bodies on op recorders
++
++
++class _OpRecorder:
++    """A ttnn stand-in recording each op by name: ``output_tensor=`` / ``optional_output_tensor=`` ops return their
++    target, others a new named stub."""
++
++    def __init__(self) -> None:
++        self.calls: list[tuple] = []
++        self.L1_MEMORY_CONFIG, self.DRAM_MEMORY_CONFIG = "l1", "dram"
++        self.float32, self.bfloat16 = "fp32", "bf16"
++        self.ROW_MAJOR_LAYOUT, self.TILE_LAYOUT = "rm", "tile"
++
++    def _op(self, name):
++        def call(*args, **kwargs):
++            self.calls.append((name, args, kwargs))
++            target = kwargs.get("output_tensor") or kwargs.get("optional_output_tensor")
++            return target or _named(f"{name}#{len(self.calls)}")
++
++        return call
++
++    def __getattr__(self, name):
++        return self._op(name)
++
++
++def _named(name):
++    return SimpleNamespace(name=name, update_tensor_topology=lambda topology: None)
++
++
++def test_padded_gdn_masks_beta_and_g_and_picks_the_history(monkeypatch) -> None:
++    fake = _OpRecorder()
++    monkeypatch.setattr(gdn_module, "ttnn", fake)
++    for helper in ("_retag_head_shard_after_reshape", "_require_shape", "_deallocate"):
++        monkeypatch.setattr(gdn_module, helper, lambda *a, **k: None)
++    monkeypatch.setattr(gdn_module.fused.gdn_rows_scan, "buffers_of", lambda state: None)
++    history_select = _named("history_select")
++    history_select.shape = (1, 1, 32, 1024)
++    pad = SimpleNamespace(active=True, mask_fp32=_named("mask"), gdn_history_select=history_select)
++    constants = SimpleNamespace(
++        rows=1024, tile_rows=1024, slab_pad=pad, row_mask_fp32="unused", row_mask_bf16_col=_named("mask_col")
++    )
++    rows_state = SimpleNamespace(
++        constants=constants,
++        flat_qk=True,
++        q=_named("q"),
++        k=_named("k"),
++        v=_named("v"),
++        beta=_named("beta"),
++        g=_named("g"),
++        qkv=_named("qkv"),
++        history=_named("history"),
++        validate=lambda: None,
++    )
++    gdn = object.__new__(gdn_module.Qwen38TTNNGDN)
++    gdn.compute_config = "hifi4"
++    gdn.weights = SimpleNamespace(dt_bias="dt_bias", neg_exp_A="neg_exp_A")
++    gdn._make_chunk_inputs("conv", "a", "b", rows_state)
++    landed = {kwargs["output_tensor"].name: args for name, args, kwargs in fake.calls if "output_tensor" in kwargs}
++    assert landed["beta"][0].name.startswith("sigmoid") and landed["beta"][1].name == "mask"
++    assert landed["g"][1].name == "mask" and landed["g"][0].name.startswith("multiply")
++    fake.calls.clear()
++    monkeypatch.setattr(gdn_module.Qwen38TTNNGDN, "_validate_state", lambda self, state: None)
++    monkeypatch.setattr(gdn_module.Qwen38TTNNGDN, "_validate_rows_state", lambda self, state: 1024)
++    monkeypatch.setattr(gdn_module, "_copy_inplace", lambda source, target, label: fake.calls.append(("copy", (), {})))
++    state = SimpleNamespace(recurrent="recurrent", validate=lambda: None)
++    gdn.commit_rows_full(state, rows_state, SimpleNamespace(shape=(1, 12, 128, 128)))
++    (select,) = [(args, kwargs) for name, args, kwargs in fake.calls if name == "matmul"]
++    assert [arg.name for arg in select[0]] == ["history_select", "qkv"]
++    assert select[1]["optional_output_tensor"].name == "history"
++    assert not any(name in ("slice", "to_layout", "pad") for name, *_ in fake.calls)  # not the row-shift path
++    # Disengaged, the slab keeps its row-shift history path.
++    pad.active = False
++    fake.calls.clear()
++    gdn.commit_rows_full(state, rows_state, SimpleNamespace(shape=(1, 12, 128, 128)))
++    assert not any(name == "matmul" for name, *_ in fake.calls) and any(name == "to_layout" for name, *_ in fake.calls)
++
++
++def test_padded_ple_keeps_the_committed_block_and_lands_its_nine_rows(monkeypatch) -> None:
++    fake = _OpRecorder()
++    monkeypatch.setattr(layer_module, "ttnn", fake)
++    monkeypatch.setattr(layer_module, "_deallocate_unique", lambda *tensors: None)
++    monkeypatch.setattr(layer_module, "_shape", lambda tensor: (1, 4, 512, 640))
++    history = SimpleNamespace(name="history", tensor_id=lambda: 77)
++    blocks = [_named(f"block_pick{index}") for index in range(4)]
++    offsets = [_named(f"offset_pick{index}") for index in range(4)]
++    pad = SimpleNamespace(active=True, ple_block_pick=tuple(blocks), ple_offset_pick=tuple(offsets))
++    rows_state = SimpleNamespace(normalized=_named("normalized"), history=history, slab_pad=pad)
++    fake_ple = SimpleNamespace(
++        inject_rows=lambda residual, prepared, state: _named("injected"),
++        commit_rows_full=lambda state: fake.calls.append(("commit_full", (), {})),
++    )
++    layer = object.__new__(layer_module.Qwen38TTNNDecoderLayer)
++    layer.ple = fake_ple
++    prepared = SimpleNamespace(embedding_rows=SimpleNamespace(tensor_topology=lambda: "topology"))
++    monkeypatch.setattr(
++        layer_module, "Qwen38TTNNPLERowsPreparedInput", lambda rows, a, b: SimpleNamespace(release=lambda: None)
++    )
++    layer._inject_ple_slab("residual", prepared, rows_state)
++    names = [name for name, *_ in fake.calls]
++    picks = [
++        args[1].name
++        for name, args, _ in fake.calls
++        if name == "multiply" and getattr(args[0], "name", "") == "normalized"
++    ]
++    assert picks == [block.name for block in blocks] and names.count("commit_full") == 4
++    ends = [
++        args[2][1]
++        for name, args, _ in fake.calls
++        if name == "slice" and getattr(args[0], "name", "").startswith(("multiply", "add"))
++    ]
++    assert ends == list(pad_module.PLE_BLOCK_OFFSETS)  # the nine rows ending at 32, 64, 96, 128 of the kept block
++    starts = [
++        args[1][1]
++        for name, args, _ in fake.calls
++        if name == "slice" and getattr(args[0], "name", "").startswith(("multiply", "add"))
++    ]
++    assert starts == [end - 9 for end in pad_module.PLE_BLOCK_OFFSETS]
++    (landing,) = [
++        index for index, (_name, _args, kwargs) in enumerate(fake.calls) if kwargs.get("output_tensor") is history
++    ]
++    last_commit = len(names) - 1 - names[::-1].index("commit_full")
++    # the history lands after the last block's full commit (so it overrides it), before the blocks' concat
++    assert names[landing] == "add" and last_commit < landing < names.index("concat")
++    # Disengaged, no kept block and no history overwrite.
++    pad.active = False
++    fake.calls.clear()
++    layer._inject_ple_slab("residual", prepared, rows_state)
++    assert not any(kwargs.get("output_tensor") is history for _name, _args, kwargs in fake.calls)
++    assert not any(name == "multiply" for name, *_ in fake.calls)
++
++
++def test_the_model_engages_the_padded_body_only_for_a_padded_slab(expect_error, monkeypatch) -> None:
++    seen = []
++    monkeypatch.setattr(
++        model_module.Qwen38TTNNTextModel,
++        "_forward_prefill_chunk_body",
++        lambda self, chunk_state, state, **kwargs: seen.append(
++            chunk_state.slab_pad.active if chunk_state.slab_pad else None
++        ),
++    )
++    model = object.__new__(model_module.Qwen38TTNNTextModel)
++    pad = pad_module.Qwen38TTNNSlabPad(1024, None, None, (), ())
++    slab = SimpleNamespace(rows=1024, slab_pad=pad)
++    model.forward_prefill_chunk_generic(slab, "state", padded=True)
++    model.forward_prefill_chunk_generic(slab, "state")
++    assert seen == [True, False] and not pad.active
++    for refused in (SimpleNamespace(rows=1024, slab_pad=None), SimpleNamespace(rows=128, slab_pad=pad)):
++        with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++            model.forward_prefill_chunk_generic(refused, "state", padded=True)
++    with pad.engaged():
++        with expect_error(RuntimeError):  # allow-pytest.raises: pure contract test
++            model.forward_prefill_chunk_generic(slab, "state", padded=True)
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
+index 3cac7e90dfa..2ba33d90239 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_qwen38_prefill_driver_no_device.py
+@@ -218,8 +218,8 @@ def test_driver_source_pins() -> None:
+         "prepared, prepare_ns, feature_cursor = pending",
+         "ple_context = prepared.contexts[real_rows]",
+         "self.model.upload_chunk_inputs(chunk_state, prepared)",
+-        "self._run_chunk(blocking=True, kind=kind, chunk_state=chunk_state)",
+-        "self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state)",
++        "self._run_chunk(blocking=True, kind=kind, chunk_state=chunk_state, padded=is_padded)",
++        "self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state, padded=is_padded)",
+         "pending = self._prepare(\n                    plan, starts, index + 1, ple_context, position, positions, features, feature_cursor\n                )",
+         "ttnn.event_synchronize(ttnn.record_event(self.mesh, cq_id=0))",
+         "between_chunks(row_offset, len(remaining))",
+@@ -237,16 +237,16 @@ def test_driver_source_pins() -> None:
+         and "positions=chunk_positions, features=chunk_features" in prepare
+     )
+     assert "chunk_features, feature_cursor = vision_splice.split_features(rows, features, feature_cursor)" in prepare
+-    assert "rows = rows + [self.pad_token_id] * (CHUNK_ROWS - len(rows))" in prepare
++    assert "rows = rows + [self.pad_token_id] * (chunk_state.rows - len(rows))" in prepare
+     # The host half (the lookup and the packing) is timed apart from the copies' enqueue and the slab's event wait.
+     assert run.index("slab_prepare_ms.append(prepare_ns / 1_000_000)") < run.index(
+         "slab_upload_ms.append((replay_started_ns - upload_started_ns)"
+     )
+     assert "slab_wait_ms.append((time.perf_counter_ns() - wait_started_ns)" in run
+     # A slab waits for the previous slab's event once its own replay is queued (the host runs one slab ahead).
+-    assert run.index("self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state)") < run.index(
+-        "ttnn.event_synchronize(slab_event)"
+-    )
++    assert run.index(
++        "self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state, padded=is_padded)"
++    ) < run.index("ttnn.event_synchronize(slab_event)")
+     assert run.index("ttnn.event_synchronize(slab_event)") < run.index(
+         "slab_event = ttnn.record_event(self.mesh, cq_id=0)"
+     )
+@@ -255,7 +255,11 @@ def test_driver_source_pins() -> None:
+     assert "ttnn._ttnn_execute_trace(self.mesh, trace_id, cq_id=0, blocking=blocking)" in chunk
+     assert (
+         "self.model.forward_prefill_chunk_generic(\n"
+-        "            chunk_state, self.state, gdn_step_anchor=self.gdn_step_anchor and short, mtp=self._extension(kind)\n"
++        "            chunk_state,\n"
++        "            self.state,\n"
++        "            gdn_step_anchor=self.gdn_step_anchor and short,\n"
++        "            mtp=self._extension(kind),\n"
++        '            **({"padded": True} if padded else {}),\n'
+         "        )"
+     ) in chunk
+     extension = inspect.getsource(Qwen38ChunkPrefill._extension)
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+index a349adce544..8f9a811b9d1 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_ttnn_prefill_slab_no_device.py
+@@ -977,6 +977,7 @@ def test_the_chain_hands_every_slab_form_to_the_driver(prefill_fakes) -> None:
+     chain.extra_slab_states = (FORM_STATES[1024], FORM_STATES[512])
+     chain.extra_slab_trace_ids = (FORM_TRACES[1024], FORM_TRACES[512])
+     chain.mtp = None
++    chain.padded_slab_trace_ids = {}
+     chain.head_trace_ids, chain.tail_trace_ids = [10, 11], [12, 13]
+     tokens = list(range(1000, 1000 + 3999))
+     result = chain.chunk_prefill(tokens, start_position=0, ple_context=None, forced_step=prefill_fakes.forced_step)
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+index 486296fa4c4..3fb4d4d132b 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+@@ -638,6 +638,7 @@ class Qwen38ChatCompletion:
+     prefill_long_chunks: int = 0  # the 128-row chunk replays ahead of them (--long-chunks / a slab's remainder)
+     prefill_slabs: int = 0  # the slab replays ahead of those (--prefill-slab)
+     prefill_slab_sizes: tuple[int, ...] = ()  # the rows of each slab replay, in order (several forms: largest first)
++    prefill_slab_accepts: tuple[int, ...] = ()  # the prompt rows each slab committed (fewer than its rows: padded)
+     prefill_tail_rows: int = 0
+     prefill_handoff_ms: float = 0.0
+     prefill_handoff_wait_ms: float = 0.0  # its first part: the queued replays' drain (the tail chunk at least)
+@@ -668,6 +669,7 @@ class Qwen38ChatCompletion:
+             "prefill_long_chunks": self.prefill_long_chunks,
+             "prefill_slabs": self.prefill_slabs,
+             "prefill_slab_sizes": list(self.prefill_slab_sizes),
++            "prefill_slab_accepts": list(self.prefill_slab_accepts),
+             "prefill_tail_rows": self.prefill_tail_rows,
+             "prefill_handoff_ms": round(self.prefill_handoff_ms, 3),
+             "prefill_handoff_wait_ms": round(self.prefill_handoff_wait_ms, 3),
+@@ -1590,6 +1592,7 @@ class Qwen38ChatSession:
+             prefill_long_chunks=0 if chunked is None else chunked.timing.long_chunks,
+             prefill_slabs=0 if chunked is None else chunked.timing.slabs,
+             prefill_slab_sizes=() if chunked is None else tuple(chunked.timing.slab_sizes),
++            prefill_slab_accepts=() if chunked is None else tuple(chunked.timing.slab_accepts),
+             prefill_tail_rows=0 if chunked is None else chunked.timing.tail_rows,
+             prefill_handoff_ms=0.0 if chunked is None else chunked.timing.handoff_ms,
+             prefill_handoff_wait_ms=0.0 if chunked is None else chunked.timing.handoff_wait_ms,
+@@ -1985,6 +1988,8 @@ class Qwen38TracedChain:
+     extra_slab_states: tuple[Any, ...] = ()
+     extra_slab_trace_ids: tuple[Any, ...] = ()
+     extra_slab_capture_ms: tuple[float, ...] = ()
++    # The padded trace of each slab form by its rows (QWEN38_SLAB_PAD=1, ttnn/slab_pad.py); empty without the switch.
++    padded_slab_trace_ids: dict[int, Any] = field(default_factory=dict)
+     # The GDN state re-anchor the chunk trace was captured with (every chunk replay commits through it).
+     chunk_gdn_step_anchor: bool = False
+     sampling: sampling_step.Qwen38SamplingChainExtension | None = None
+@@ -2130,6 +2135,7 @@ class Qwen38TracedChain:
+             slab_trace_id=self.slab_trace_id,
+             long_mtp=None if self.mtp is None else self.mtp.long_chunk_extension,
+             extra_slabs=tuple(zip(self.extra_slab_states, self.extra_slab_trace_ids)),
++            padded_slab_traces=dict(self.padded_slab_trace_ids) or None,
+             **({} if event_rows is None else {"event_rows": event_rows}),
+         ).run(
+             token_ids,
+@@ -2688,7 +2694,11 @@ class Qwen38TracedChain:
+             synchronize()
+             marker("after-chat-mtp-warm-pass")
+ 
+-        for warm_state in [] if slab_state is None else [slab_state, *extra_slab_states]:
++        slab_warm_passes = [] if slab_state is None else [(form, False) for form in (slab_state, *extra_slab_states)]
++        if slab_state is not None and slab_state.slab_pad is not None:
++            # QWEN38_SLAB_PAD=1: the padded body of every form too (its own programs: the masks and history picks).
++            slab_warm_passes += [(form, True) for form in (slab_state, *extra_slab_states)]
++        for warm_state, warm_padded in slab_warm_passes:
+             # One eager slab of every form from the reset state: its programs compile here, before the miss guard.
+             warm_rows = int(warm_state.rows)
+             marker(
+@@ -2706,8 +2716,10 @@ class Qwen38TracedChain:
+                 chain_mtp.chunk_extension.reset_chunk()
+                 slab_extension.reset_chunk()
+                 slab_extension.write_slab_tokens(model, [*warm_slab_tokens[1:], warm_slab_tokens[0]])
++            if warm_padded:
++                model.write_slab_accept(warm_state, warm_rows - CHUNK_ROWS)
+             synchronize()
+-            model.forward_prefill_chunk_generic(warm_state, state, mtp=slab_extension)
++            model.forward_prefill_chunk_generic(warm_state, state, mtp=slab_extension, padded=warm_padded)
+             synchronize()
+             actual = state.position.read()
+             if actual != warm_rows:
+@@ -2994,6 +3006,23 @@ class Qwen38TracedChain:
+                 synchronize()
+                 marker(f"after-chat-slab-{extra_rows}-capture")
+             chain.extra_slab_capture_ms = tuple(extra_capture_ms)
++            if slab_state.slab_pad is not None:
++                # QWEN38_SLAB_PAD=1: the padded body of every form, its own trace on the same state.
++                for padded_state in (slab_state, *extra_slab_states):
++                    padded_rows = int(padded_state.rows)
++                    marker(f"before-chat-padded-slab-{padded_rows}-capture")
++                    chain.padded_slab_trace_ids[padded_rows] = model.capture_prefill_chunk(
++                        padded_state,
++                        state,
++                        guard=lambda label, rows=padded_rows: resident_decode.forbid_trace_body_host_io_and_sync(
++                            phase=f"chat padded slab {rows} {label}"
++                        ),
++                        cq_id=0,
++                        mtp=None if chain_mtp is None else chain_mtp.long_chunk_extension,
++                        padded=True,
++                    )
++                    synchronize()
++                    marker(f"after-chat-padded-slab-{padded_rows}-capture")
+         # The MTP traces term is what the MTP captures add after the last prefill capture.
+         dram_after_prefill_captures = dram_allocated_per_bank()
+ 
+@@ -3141,6 +3170,7 @@ class Qwen38TracedChain:
+                     self.long_chunk_trace_id,
+                     self.slab_trace_id,
+                     *self.extra_slab_trace_ids,
++                    *self.padded_slab_trace_ids.values(),
+                 )
+                 if trace_id is not None
+             ]
+@@ -3165,6 +3195,7 @@ class Qwen38TracedChain:
+         self.long_chunk_trace_id = None
+         self.slab_trace_id = None
+         self.extra_slab_trace_ids = ()
++        self.padded_slab_trace_ids = {}
+         if self.mtp is not None:
+             self.mtp.traces = None
+             self.mtp.split_traces = None
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+index 05ae6db522c..49e02177d97 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py
+@@ -19,6 +19,11 @@ the anchor on runs 32-row chunks only.  ``mtp`` / ``long_mtp`` are the MTP-draft
+ A chain may hold several slab forms (``slab_state`` the largest, ``extra_slabs`` the smaller ones, each with its own
+ state and trace): the plan takes the largest slab while the rows allow, then each smaller form while they allow, then
+ the 128-row chunks, so the rows after the last large slab run as slabs instead of 128-row chunks where they can.
++
++With ``padded_slab_traces`` (QWEN38_SLAB_PAD=1: a padded trace per slab form, ``ttnn/slab_pad.py``) the plan is the
++cheapest by the host cost table ``PREFILL_COSTS_S`` and may end its slabs with one padded slab: a form run on fewer
++prompt rows (a multiple of 32), the rest of its rows padding; the device position is written to the committed end after
++its replay, and the rows after it (fewer than 32 when it is cheapest) run as chunks.
+ """
+ 
+ from __future__ import annotations
+@@ -68,6 +73,101 @@ def slab_plan(count: int, slab_rows: Sequence[int]) -> list[int]:
+     return plan
+ 
+ 
++# Seconds per replay of each form on T2 (QuietBox 2, packed routing, MTP off; probes/p1 prof-pf-p1-slab512-1k,
++# prof-pf-p1-slab1024-4k, prof-pf-p1-host-4k): the slabs by their rows, the 128-row and 32-row chunks. A padded slab
++# costs its form's replay. Only the ratios steer the plan.
++PREFILL_COSTS_S = {2048: 0.95, 1536: 0.74, 1024: 0.51, 512: 0.30, LONG_CHUNK_ROWS: 0.155, CHUNK_ROWS: 0.068}
++
++
++@dataclass(frozen=True)
++class Qwen38PrefillPlanItem:
++    """One replay of a prefill plan: ``kind`` (``slab``, ``long`` or ``short``), the form's ``rows`` and the prompt
++    rows it commits (``accepted``: fewer than ``rows`` for a padded slab and the padded 32-row tail)."""
++
++    kind: str
++    rows: int
++    accepted: int
++
++
++def prefill_plan(
++    count: int,
++    *,
++    slab_rows: Sequence[int] = (),
++    long_chunks: bool = False,
++    padded_rows: Sequence[int] = (),
++    room: int | None = None,
++    costs: dict[int, float] | None = None,
++) -> list[Qwen38PrefillPlanItem]:
++    """The replays of a ``count``-row chunked prefill, in order: slabs (largest form first; a padded slab last of
++    them), 128-row chunks, 32-row chunks and the padded tail.
++
++    Without ``padded_rows`` this is the greedy plan (``slab_plan``, then ``long_chunk_count``, then
++    ``chunk_accepts``). With them, the 32-aligned rows take the cheapest mix of full slabs, chunks and at most one
++    padded slab of a ``padded_rows`` form by ``costs`` (default ``PREFILL_COSTS_S``), a padded slab only where it is
++    strictly cheaper and its rows end within ``room`` (the allocated context past the first chunk row); the rows past
++    the last multiple of 32 are the padded tail."""
++
++    slab_rows = tuple(sorted(slab_rows, reverse=True))
++    if not padded_rows:
++        slabs = slab_plan(count, slab_rows)
++        after_slabs = count - sum(slabs)
++        long = long_chunk_count(after_slabs, long_chunks=long_chunks)
++        return (
++            [Qwen38PrefillPlanItem("slab", rows, rows) for rows in slabs]
++            + [Qwen38PrefillPlanItem("long", LONG_CHUNK_ROWS, LONG_CHUNK_ROWS)] * long
++            + [
++                Qwen38PrefillPlanItem("short", CHUNK_ROWS, accept + 1)
++                for accept in chunk_accepts(after_slabs - long * LONG_CHUNK_ROWS)
++            ]
++        )
++    if not set(padded_rows) <= set(slab_rows):
++        raise ValueError(f"padded slab forms {sorted(padded_rows)} must be among the slab forms {list(slab_rows)}")
++    costs = PREFILL_COSTS_S if costs is None else costs
++    units, tail = divmod(count, CHUNK_ROWS)
++    # forms[u] in 32-row units: the full slabs, the 128-row chunk, the 32-row chunk
++    forms = [(rows // CHUNK_ROWS, "slab", rows) for rows in slab_rows]
++    if long_chunks:
++        forms.append((LONG_CHUNK_ROWS // CHUNK_ROWS, "long", LONG_CHUNK_ROWS))
++    forms.append((1, "short", CHUNK_ROWS))
++    best = [0.0] + [float("inf")] * units
++    choice: list[tuple[int, str, int] | None] = [None] * (units + 1)
++    for unit in range(1, units + 1):
++        for form in forms:
++            size, _kind, rows = form
++            if size <= unit and best[unit - size] + costs[rows] < best[unit] - 1e-12:
++                best[unit], choice[unit] = best[unit - size] + costs[rows], form
++
++    def unwind(unit: int) -> list[tuple[str, int]]:
++        picked = []
++        while unit:
++            size, kind, rows = choice[unit]
++            picked.append((kind, rows))
++            unit -= size
++        return picked
++
++    padded = None
++    total = best[units]
++    for rows in sorted(padded_rows, reverse=True):
++        for committed in range(1, min(rows // CHUNK_ROWS - 1, units) + 1):
++            cost = best[units - committed] + costs[rows]
++            if cost >= total - 1e-12:
++                continue
++            before = sum(form_rows for kind, form_rows in unwind(units - committed) if kind == "slab")
++            if room is not None and before + rows > room:
++                continue
++            total, padded = cost, (rows, committed * CHUNK_ROWS)
++    picked = unwind(units - (0 if padded is None else padded[1] // CHUNK_ROWS))
++    order = {"slab": 0, "long": 1, "short": 2}
++    picked.sort(key=lambda item: (order[item[0]], -item[1]))
++    plan = [Qwen38PrefillPlanItem(kind, rows, rows) for kind, rows in picked if kind == "slab"]
++    if padded is not None:
++        plan.append(Qwen38PrefillPlanItem("slab", *padded))
++    plan += [Qwen38PrefillPlanItem(kind, rows, rows) for kind, rows in picked if kind != "slab"]
++    if tail:
++        plan.append(Qwen38PrefillPlanItem("short", CHUNK_ROWS, tail))
++    return plan
++
++
+ def chunk_accepts(count: int) -> list[int]:
+     """The accept scalar of every 32-row chunk of a ``count``-token chunked prefill: 31 per full chunk, r - 1 for the tail."""
+ 
+@@ -100,6 +200,7 @@ class Qwen38PrefillTiming:
+     slab_upload_ms: tuple[float, ...] = ()
+     slab_wait_ms: tuple[float, ...] = ()
+     slab_sizes: tuple[int, ...] = ()  # the rows of every slab replayed, in order (``slab_rows`` is the largest form's)
++    slab_accepts: tuple[int, ...] = ()  # the prompt rows each of them committed (fewer than its rows: a padded slab)
+     # The hand-off's first part: the wait for the replays still queued after the loop (the chunks after the last
+     # event, the padded tail at least); ``handoff_ms`` includes it.
+     handoff_wait_ms: float = 0.0
+@@ -137,6 +238,7 @@ class Qwen38ChunkPrefill:
+         slab_trace_id: Any | None = None,
+         long_mtp: Any = None,
+         extra_slabs: Sequence[tuple[Any, Any]] = (),
++        padded_slab_traces: dict[int, Any] | None = None,
+     ) -> None:
+         if isinstance(event_interval, bool) or type(event_interval) is not int or event_interval <= 0:
+             raise ValueError(f"event interval must be a positive int, got {event_interval!r}")
+@@ -204,6 +306,17 @@ class Qwen38ChunkPrefill:
+         self.slab_rows = 0 if slab_state is None else int(slab_state.rows)
+         # Every slab form, largest first: (state, trace id).
+         self.slab_forms = () if slab_state is None else ((slab_state, slab_trace_id), *extra_slabs)
++        # The padded trace of each slab form (QWEN38_SLAB_PAD=1), by its rows; None: no padded slabs.
++        if padded_slab_traces is not None:
++            form_rows = {int(form_state.rows) for form_state, _trace in self.slab_forms}
++            if not padded_slab_traces or not set(padded_slab_traces) <= form_rows:
++                raise ValueError(
++                    f"padded slab traces name slab forms {sorted(form_rows)}, got {sorted(padded_slab_traces or ())}"
++                )
++            for rows, trace in padded_slab_traces.items():
++                if isinstance(trace, (bool, str, float)) or (trace is None) != (slab_trace_id is None):
++                    raise ValueError(f"the {rows}-row padded slab trace must be traced as the slab is, got {trace!r}")
++        self.padded_slab_traces = None if padded_slab_traces is None else dict(padded_slab_traces)
+         self.forced_step = forced_step
+         self.pad_token_id = pad_token_id
+         self.event_interval = event_interval
+@@ -217,15 +330,18 @@ class Qwen38ChunkPrefill:
+         self.mtp = mtp
+         self.long_mtp = long_mtp
+ 
+-    def _run_chunk(self, *, blocking: bool, kind: str = "short", chunk_state: Any = None) -> None:
++    def _run_chunk(self, *, blocking: bool, kind: str = "short", chunk_state: Any = None, padded: bool = False) -> None:
+         """One chunk at the device position: the captured trace's replay, or the eager chunk body with the
+         re-anchor flag and the MTP extension of the chunk's form passed per chunk (a blocking eager chunk
+         synchronizes so its wall is the chunk's).  ``kind`` is ``slab``, ``long`` (128 rows) or ``short`` (32 rows);
+-        a slab runs the form of ``chunk_state`` (default the largest), the chunk kinds their one form."""
++        a slab runs the form of ``chunk_state`` (default the largest), the chunk kinds their one form; ``padded`` runs
++        a slab form's padded body (its inputs written by ``write_slab_accept``)."""
+ 
+         if kind == "slab":
+             chunk_state = self.slab_state if chunk_state is None else chunk_state
+             trace_id = next(trace for form_state, trace in self.slab_forms if form_state is chunk_state)
++            if padded:
++                trace_id = self.padded_slab_traces[int(chunk_state.rows)]
+         else:
+             chunk_state, trace_id = {
+                 "long": (self.long_chunk_state, self.long_chunk_trace_id),
+@@ -236,7 +352,11 @@ class Qwen38ChunkPrefill:
+             return
+         short = kind == "short"
+         self.model.forward_prefill_chunk_generic(
+-            chunk_state, self.state, gdn_step_anchor=self.gdn_step_anchor and short, mtp=self._extension(kind)
++            chunk_state,
++            self.state,
++            gdn_step_anchor=self.gdn_step_anchor and short,
++            mtp=self._extension(kind),
++            **({"padded": True} if padded else {}),
+         )
+         if blocking:
+             ttnn.synchronize_device(self.mesh)
+@@ -287,8 +407,8 @@ class Qwen38ChunkPrefill:
+         if index >= len(plan):
+             return None
+         chunk_state, _kind, rows, accepted = plan[index]
+-        if accepted is not None and accepted != CHUNK_ROWS - 1:
+-            rows = rows + [self.pad_token_id] * (CHUNK_ROWS - len(rows))
++        if len(rows) < chunk_state.rows:  # the padded tail chunk, or a padded slab
++            rows = rows + [self.pad_token_id] * (chunk_state.rows - len(rows))
+         started_ns = time.perf_counter_ns()
+         chunk_positions = self._chunk_positions(positions, position + starts[index], rows)
+         chunk_features, feature_cursor = vision_splice.split_features(rows, features, feature_cursor)
+@@ -354,38 +474,41 @@ class Qwen38ChunkPrefill:
+         position = start_position + aligned
+         remaining = tokens[aligned:]
+         slab_states = {int(form_state.rows): form_state for form_state, _trace in self.slab_forms}
+-        slab_rows_plan = slab_plan(len(remaining), tuple(slab_states))
++        items = prefill_plan(
++            len(remaining),
++            slab_rows=tuple(slab_states),
++            long_chunks=self.long_chunk_state is not None,
++            padded_rows=() if self.padded_slab_traces is None else tuple(self.padded_slab_traces),
++            room=self.model.allocated_context - position,
++        )
++        slab_rows_plan = [item.rows for item in items if item.kind == "slab"]
++        slab_accepts = [item.accepted for item in items if item.kind == "slab"]
+         slabs = len(slab_rows_plan)
+-        after_slabs = len(remaining) - sum(slab_rows_plan)
+-        long_chunks = long_chunk_count(after_slabs, long_chunks=self.long_chunk_state is not None)
+-        accepts = chunk_accepts(after_slabs - long_chunks * LONG_CHUNK_ROWS)
+-        # The chunk sequence: (chunk state, kind, rows, accept scalar or None): the slabs (largest form first), then
+-        # the long chunks, then the 32-row chunks and the padded tail.
++        long_chunks = sum(1 for item in items if item.kind == "long")
++        accepts = [item.accepted - 1 for item in items if item.kind == "short"]
++        # The chunk sequence: (chunk state, kind, rows, accept scalar or None): the slabs (largest form first; a
++        # padded slab, fewer rows than its form, last of them), then the long chunks, then the 32-row chunks and the
++        # padded tail. ``padded`` holds the plan indices of padded slabs.
++        forms = {"long": self.long_chunk_state, "short": self.chunk_state}
+         plan: list[tuple[Any, str, list[int], int | None]] = []
++        padded: set[int] = set()
+         offset = 0
+-        for rows in slab_rows_plan:
+-            plan.append((slab_states[rows], "slab", remaining[offset : offset + rows], None))
+-            offset += rows
+-        used_slab_states = [form for form, _trace in self.slab_forms if int(form.rows) in slab_rows_plan]
+-        plan += [
+-            (
+-                self.long_chunk_state,
+-                "long",
+-                remaining[offset + LONG_CHUNK_ROWS * index : offset + LONG_CHUNK_ROWS * (index + 1)],
+-                None,
+-            )
+-            for index in range(long_chunks)
+-        ]
+-        offset += long_chunks * LONG_CHUNK_ROWS
+-        plan += [
+-            (
+-                self.chunk_state,
+-                "short",
+-                remaining[offset + CHUNK_ROWS * index : offset + CHUNK_ROWS * (index + 1)],
+-                accepted,
++        device_end = 0  # the last device row any replay writes (a padded slab writes all its form's rows)
++        for item in items:
++            chunk_state = slab_states[item.rows] if item.kind == "slab" else forms[item.kind]
++            if item.kind == "slab" and item.accepted < item.rows:
++                padded.add(len(plan))
++            plan.append(
++                (
++                    chunk_state,
++                    item.kind,
++                    remaining[offset : offset + item.accepted],
++                    item.accepted - 1 if item.kind == "short" else None,
++                )
+             )
+-            for index, accepted in enumerate(accepts)
+-        ]
++            device_end = max(device_end, offset + item.rows)
++            offset += item.accepted
++        used_slab_states = [form for form, _trace in self.slab_forms if int(form.rows) in slab_rows_plan]
+         verify_ms = None
+         handoff_ms = 0.0
+         handoff_wait_ms = 0.0
+@@ -406,7 +529,7 @@ class Qwen38ChunkPrefill:
+         if plan:
+             if position % CHUNK_ROWS:
+                 raise AssertionError(f"chunks must start at P % {CHUNK_ROWS} == 0, got P = {position}")
+-            end = position + sum(slab_rows_plan) + long_chunks * LONG_CHUNK_ROWS + CHUNK_ROWS * len(accepts)
++            end = position + device_end
+             if end > self.model.allocated_context:
+                 raise ValueError(
+                     f"the padded tail chunk ends at {end}, past the allocated context {self.model.allocated_context}"
+@@ -427,6 +550,7 @@ class Qwen38ChunkPrefill:
+                     (self.chunk_trace_id,)
+                     + ((self.long_chunk_trace_id,) if long_chunks or slabs else ())
+                     + tuple(trace for form, trace in self.slab_forms if any(form is used for used in used_slab_states))
++                    + tuple(self.padded_slab_traces[int(plan[index][0].rows)] for index in sorted(padded))
+                 ):
+                     if trace_id is not None:
+                         TraceAllocationTracker.verify_before_replay(self.mesh, trace_id)
+@@ -474,15 +598,20 @@ class Qwen38ChunkPrefill:
+                 ple_context = prepared.contexts[real_rows]
+                 upload_started_ns = time.perf_counter_ns()
+                 self.model.upload_chunk_inputs(chunk_state, prepared)
++                is_padded = index in padded
++                if is_padded:
++                    self.model.write_slab_accept(chunk_state, real_rows)
+                 extension = self._extension(kind)
+                 if extension is not None:
+                     # The extension of the chunk's form takes the chunk's rows one position ahead (a long chunk and a
+-                    # slab are always full; the padded 32-row tail pads its MTP tokens too).
++                    # full slab are always full; the padded 32-row tail and a padded slab pad their MTP tokens too).
+                     if kind == "slab":
++                        width = int(chunk_state.rows)
++                        ahead = following[start : start + width]
+                         extension.write_slab_tokens(
+                             self.model,
+-                            following[start : start + real_rows],
+-                            features=features_ahead(start, real_rows),
++                            ahead + [self.pad_token_id] * (width - len(ahead)),
++                            features=features_ahead(start, width),
+                         )
+                     else:
+                         width = CHUNK_ROWS if kind == "short" else LONG_CHUNK_ROWS
+@@ -498,10 +627,14 @@ class Qwen38ChunkPrefill:
+                     slab_upload_ms.append((replay_started_ns - upload_started_ns) / 1_000_000)
+                 if time_each_chunk:
+                     timings[kind][0].append((prepare_ns + replay_started_ns - host_started_ns) / 1_000_000)
+-                    self._run_chunk(blocking=True, kind=kind, chunk_state=chunk_state)
++                    self._run_chunk(blocking=True, kind=kind, chunk_state=chunk_state, padded=is_padded)
+                     timings[kind][1].append((time.perf_counter_ns() - replay_started_ns) / 1_000_000)
+                 else:
+-                    self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state)
++                    self._run_chunk(blocking=False, kind=kind, chunk_state=chunk_state, padded=is_padded)
++                if is_padded:
++                    # The padded slab's trace advanced the position by its form's rows: the next chunk starts after
++                    # the committed ones (a host write queued behind the replay).
++                    self.model.seek_prefill_position(self.state, position + start + real_rows)
+                 # The next chunk's host half under this chunk's replay (its copies are queued behind the replay on the
+                 # same command queue at the next iteration, so the device finishes reading the input buffers before
+                 # they change); a slab's wait for the previous slab's event follows, so the host runs one slab ahead.
+@@ -573,6 +706,7 @@ class Qwen38ChunkPrefill:
+             slab_upload_ms=tuple(slab_upload_ms),
+             slab_wait_ms=tuple(slab_wait_ms),
+             slab_sizes=tuple(slab_rows_plan[:slabs_done]),
++            slab_accepts=tuple(slab_accepts[:slabs_done]),
+         )
+         return Qwen38PrefillResult(position, ple_context, timing, stopped)
+ 
+@@ -586,6 +720,9 @@ __all__ = [
+     "alignment_steps",
+     "chunk_accepts",
+     "long_chunk_count",
++    "PREFILL_COSTS_S",
++    "Qwen38PrefillPlanItem",
++    "prefill_plan",
+     "slab_count",
+     "slab_plan",
+ ]
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py b/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py
+index 05868ca5d81..41e58b0da08 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py
+@@ -45,6 +45,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import (
+     weight_layout_tag,
+ )
+ from models.demos.blackhole.qwen38_flash_next.ttnn.prefill_dense import Qwen38TTNNPrefillDense
++from models.demos.blackhole.qwen38_flash_next.ttnn.slab_pad import active_pad
+ 
+ TP_SIZE = 4
+ TP_AXIS = 1
+@@ -868,6 +869,9 @@ class Qwen38TTNNGDNRowsConstants:
+     # verify-rows wrap (``fused.gdn_rows_wrap``) runs; None otherwise. Its commit masks ``beta_c`` / ``g_c`` element
+     # for element.
+     arange_c: Any = None
++    # A slab form's padded-slab inputs (``slab_pad.Qwen38TTNNSlabPad``, QWEN38_SLAB_PAD=1), shared by the slab's GDN
++    # layers; the slab body takes the padded form only while they are engaged (the padded trace and its warm pass).
++    slab_pad: Any = None
+ 
+     @property
+     def window_rows(self) -> int:
+@@ -2706,7 +2710,13 @@ class Qwen38TTNNGDN:
+ 
+         b_fp32 = ttnn.typecast(b, ttnn.float32, memory_config=l1)
+         _deallocate(b)
+-        if full_rows:
++        # A padded slab: rows past the committed ones get beta = g = 0, identity updates of the recurrent state.
++        pad = active_pad(constants)
++        if pad is not None:
++            beta_fp32 = ttnn.sigmoid(b_fp32, memory_config=l1)
++            landed = ttnn.multiply(beta_fp32, pad.mask_fp32, output_tensor=rows_state.beta)
++            _deallocate(beta_fp32)
++        elif full_rows:
+             landed = ttnn.sigmoid(b_fp32, output_tensor=rows_state.beta)
+         else:
+             beta_fp32 = ttnn.sigmoid(b_fp32, memory_config=l1)
+@@ -2719,7 +2729,11 @@ class Qwen38TTNNGDN:
+         _deallocate(a)
+         softplus = softplus_gate(a_fp32, self.weights.dt_bias, memory_config=l1)
+         _deallocate(a_fp32)
+-        if full_rows:
++        if pad is not None:
++            log_decay = ttnn.multiply(self.weights.neg_exp_A, softplus, memory_config=l1)
++            landed = ttnn.multiply(log_decay, pad.mask_fp32, output_tensor=rows_state.g)
++            _deallocate(log_decay)
++        elif full_rows:
+             landed = ttnn.multiply(self.weights.neg_exp_A, softplus, output_tensor=rows_state.g)
+         else:
+             log_decay = ttnn.multiply(self.weights.neg_exp_A, softplus, memory_config=l1)
+@@ -3216,7 +3230,17 @@ class Qwen38TTNNGDN:
+             _require_shape(final_state, (1, VALUE_HEADS_PER_DEVICE, HEAD_DIM, HEAD_DIM), label="GDN rows final state")
+             _copy_inplace(final_state, state.recurrent, label="GDN rows committed state")
+             _deallocate(final_state)
+-        if is_slab_rows(rows_state.constants.tile_rows):
++        pad = active_pad(rows_state.constants)
++        if pad is not None:
++            # A padded slab: the three rows before the first uncommitted one, by the host-written exact 0/1 select.
++            self._select_rows(
++                pad.gdn_history_select,
++                rows_state.qkv,
++                memory_config=ttnn.DRAM_MEMORY_CONFIG,
++                label="GDN padded slab history select",
++                output_tensor=rows_state.history,
++            )
++        elif is_slab_rows(rows_state.constants.tile_rows):
+             # The last three new rows into history rows 0..2 (rows 3..31 zero) by row shifts: the last row tile
+             # untilized, its rows 29..31 sliced, padded to a tile, tilized, copied into the persistent history.
+             dram = ttnn.DRAM_MEMORY_CONFIG
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py b/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py
+index 9fe56f6777f..1cce1b7f1fa 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py
+@@ -66,6 +66,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
+     Qwen38TTNNPLEState,
+ )
+ from models.demos.blackhole.qwen38_flash_next.ttnn.qsa import Qwen38TTNNQSA, Qwen38TTNNQSASelection, Qwen38TTNNQSAState
++from models.demos.blackhole.qwen38_flash_next.ttnn.slab_pad import PLE_BLOCK_OFFSETS, PLE_HISTORY_ROWS, active_pad
+ 
+ BACKBONE_LAYERS = 48
+ MTP_LAYERS = 1
+@@ -1322,6 +1323,8 @@ class Qwen38TTNNDecoderLayer:
+ 
+         dram = ttnn.DRAM_MEMORY_CONFIG
+         rows = _shape(residual_rows)[2]
++        pad = active_pad(rows_state)
++        kept = None  # a padded slab: the conv input rows of the block holding its last committed row
+         blocks = []
+         for start in range(0, rows, LONG_CHUNK_ROWS):
+             residual_block = ttnn.slice(
+@@ -1339,13 +1342,56 @@ class Qwen38TTNNDecoderLayer:
+             rows_block.update_tensor_topology(prepared.embedding_rows.tensor_topology())
+             block_prepared = Qwen38TTNNPLERowsPreparedInput(rows_block, (), ())
+             blocks.append(self.ple.inject_rows(residual_block, block_prepared, rows_state))
++            if pad is not None:
++                # Exact one-hot blend over the blocks (x * 1 and x * 0 summed): only the committed end's block stays.
++                picked = ttnn.multiply(
++                    rows_state.normalized, pad.ple_block_pick[start // LONG_CHUNK_ROWS], memory_config=dram
++                )
++                if kept is None:
++                    kept = picked
++                else:
++                    summed = ttnn.add(kept, picked, memory_config=dram)
++                    _deallocate_unique(kept, picked)
++                    kept = summed
+             self.ple.commit_rows_full(rows_state)
+             block_prepared.release()
++        if pad is not None:
++            self._commit_ple_padded_history(kept, pad, rows_state)
+         _deallocate_unique(residual_rows)
+         residual = ttnn.concat(blocks, dim=2, memory_config=dram)
+         _deallocate_unique(*blocks)
+         return residual
+ 
++    def _commit_ple_padded_history(self, kept, pad, rows_state) -> None:
++        """A padded slab's PLE history: the nine conv input rows ending at its last committed row, which ends its
++        block at one of the 32-aligned offsets; the offset's slice picked by the host-written one-hot scalars (exact),
++        written over the history the padded blocks' full commits left."""
++
++        dram = ttnn.DRAM_MEMORY_CONFIG
++        terms = []
++        for end, pick in zip(PLE_BLOCK_OFFSETS, pad.ple_offset_pick):
++            candidate = ttnn.slice(
++                kept,
++                (0, end - PLE_HISTORY_ROWS, 0, 0),
++                (1, end, RESIDUAL_BRANCHES, LOCAL_HIDDEN_SIZE),
++                memory_config=dram,
++            )
++            terms.append(ttnn.multiply(candidate, pick, memory_config=dram))
++            _deallocate_unique(candidate)
++        _deallocate_unique(kept)
++        total = terms[0]
++        for index, term in enumerate(terms[1:], start=1):
++            last = index == len(terms) - 1
++            summed = (
++                ttnn.add(total, term, output_tensor=rows_state.history)
++                if last
++                else ttnn.add(total, term, memory_config=dram)
++            )
++            _deallocate_unique(total, term)
++            total = summed
++        if _tensor_key(total) != _tensor_key(rows_state.history):
++            raise RuntimeError("the padded slab's PLE history did not land in its persistent buffer")
++
+     def forward_chunk_generic(
+         self,
+         residual_rows,
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/model.py b/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
+index a1696701b74..53987c904e6 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/model.py
+@@ -13,6 +13,8 @@ poisons the owner; the caller must then close the process / mesh without resetti
+ 
+ from __future__ import annotations
+ 
++import contextlib
++import dataclasses
+ import time
+ import warnings
+ from collections.abc import Callable, Sequence
+@@ -74,6 +76,7 @@ from models.demos.blackhole.qwen38_flash_next.ttnn.ple import (
+     Qwen38TTNNPLEPreparedInput,
+     Qwen38TTNNPLERowsPreparedInput,
+ )
++from models.demos.blackhole.qwen38_flash_next.ttnn.slab_pad import Qwen38TTNNSlabPad, slab_pad_enabled
+ 
+ TP_SIZE = 4
+ HIDDEN_SIZE = 2560
+@@ -668,6 +671,9 @@ class Qwen38TTNNTextModelChunkState:
+     # The generic state's device position: a caller that writes a chunk's inputs without the rows' positions (the
+     # eager tools) gets the plain rows from a readback of ``P``; the prefill driver passes the positions instead.
+     position: Any = None
++    # A slab's padded-slab inputs (``slab_pad``, QWEN38_SLAB_PAD=1 at allocation): its padded body (``padded=True``)
++    # commits only the rows written by ``write_slab_accept``. None for the chunk forms and without the switch.
++    slab_pad: Any = None
+ 
+ 
+ @dataclass(frozen=True)
+@@ -2331,6 +2337,15 @@ class Qwen38TTNNTextModel:
+         gdn = next(layer.attention for layer in self.layers if layer.layer_type is Qwen38TTNNLayerType.GDN)
+         qsa = next(layer.attention for layer in self.layers if layer.layer_type is Qwen38TTNNLayerType.QSA)
+         rows_constants = gdn.allocate_rows_constants(rows)
++        slab_pad = None
++        if is_slab_rows(rows) and slab_pad_enabled():
++            try:
++                slab_pad = Qwen38TTNNSlabPad.allocate(self.mesh_device, self.mesh_contract, rows)
++            except BaseException:
++                rows_constants.deallocate()
++                raise
++            # The slab's GDN layers read the padded inputs from their shared rows constants.
++            rows_constants = dataclasses.replace(rows_constants, slab_pad=slab_pad)
+         qsa_chunk_constants = None
+         local_combine_output = None
+         routed_tokens = None
+@@ -2366,6 +2381,8 @@ class Qwen38TTNNTextModel:
+                 )
+                 if is_slab_rows(rows) and gdn_body is None and layer.layer_type is Qwen38TTNNLayerType.GDN:
+                     gdn_body = allocated[-1].attention
++            if slab_pad is not None:
++                allocated[PLE_CHECKPOINT_LAYER].ple.slab_pad = slab_pad  # the slab's PLE pass reads them there
+             token_row = self.model_io.embedding.upload_token_rows(rows)
+             if rows == CHUNK_ROWS:
+                 accepted = ttnn.from_torch(
+@@ -2396,6 +2413,7 @@ class Qwen38TTNNTextModel:
+                 local_combine_output=local_combine_output,
+                 routed_tokens_per_call=routed_tokens,
+                 position=state.position,
++                slab_pad=slab_pad,
+             )
+             self._validate_chunk_state(result)
+             return result
+@@ -2423,6 +2441,8 @@ class Qwen38TTNNTextModel:
+             if qsa_chunk_constants is not None:
+                 actions.append(("QSA chunk constants", qsa_chunk_constants.deallocate))
+             actions.append(("GDN rows constants", rows_constants.deallocate))
++            if slab_pad is not None:
++                actions.append(("padded slab inputs", slab_pad.deallocate))
+             cause = _cleanup_failure_cause("chunk text-model state allocation", actions, error)
+             if cause is not error:
+                 self._mark_poisoned("allocate_chunk_state cleanup", 0, cause)
+@@ -2449,6 +2469,8 @@ class Qwen38TTNNTextModel:
+             actions.append(("chunk MoE combine buffer", lambda: ttnn.deallocate(chunk_state.local_combine_output)))
+         actions.append(("QSA chunk constants", chunk_state.qsa_chunk_constants.deallocate))
+         actions.append(("GDN rows constants", chunk_state.rows_constants.deallocate))
++        if chunk_state.slab_pad is not None:
++            actions.append(("padded slab inputs", chunk_state.slab_pad.deallocate))
+         try:
+             _run_cleanup_actions("chunk text-model state", actions)
+         except BaseException as error:
+@@ -2488,6 +2510,24 @@ class Qwen38TTNNTextModel:
+         )
+         ttnn.copy_host_to_device_tensor(host, chunk_state.accepted)
+ 
++    def write_slab_accept(self, chunk_state: Qwen38TTNNTextModelChunkState, accepted: int) -> None:
++        """Host writes of a padded slab's inputs (outside any trace): its padded body then commits ``accepted`` rows,
++        a multiple of 32 below the slab's rows."""
++
++        self._validate_chunk_state(chunk_state)
++        if chunk_state.slab_pad is None:
++            raise ValueError(f"the {chunk_state.rows}-row chunk state has no padded-slab inputs (QWEN38_SLAB_PAD=1)")
++        chunk_state.slab_pad.write(accepted)
++
++    def seek_prefill_position(self, state: Qwen38TTNNTextModelGenericState, position: int) -> None:
++        """Host write of the device position between prefill replays (a padded slab's trace advanced it by its rows;
++        the next chunk starts after the committed ones). The rotary shift is left as it is."""
++
++        self._validate_generic_state(state)
++        if isinstance(position, bool) or type(position) is not int or not 0 <= position < self.allocated_context:
++            raise ValueError(f"prefill position must be an int in [0,{self.allocated_context}), got {position!r}")
++        state.position.reset(position)
++
+     def chunk_rope_host_rows(
+         self, chunk_state: Qwen38TTNNTextModelChunkState, positions: torch.Tensor
+     ) -> tuple[Any, Any, Any, Any]:
+@@ -2640,11 +2680,32 @@ class Qwen38TTNNTextModel:
+         *,
+         gdn_step_anchor: bool = False,
+         mtp=None,
++        padded: bool = False,
+     ) -> None:
+         """One chunk: selectors (32-row form), RoPE rows and QSA chunk inputs from the device position, the rows-lane
+         embedding, 48 layers in place, ``P += rows``. No final mixer or LM head: the first decode replay after the
+         prefill consumes the last prompt token. ``gdn_step_anchor`` (32-row form) commits GDN through the 1-row step
+-        re-anchor; ``mtp`` runs the MTP layer's rows on the layer-47 residual rows. Any failure poisons this owner."""
++        re-anchor; ``mtp`` runs the MTP layer's rows on the layer-47 residual rows. ``padded`` (a slab with
++        padded-slab inputs) runs the padded body: the GDN and PLE commit the rows ``write_slab_accept`` named (the
++        position still advances by the slab's rows; the caller seeks it). Any failure poisons this owner."""
++
++        if padded and (not is_slab_rows(chunk_state.rows) or chunk_state.slab_pad is None):
++            raise ValueError(
++                f"the padded body is a slab's with padded-slab inputs (QWEN38_SLAB_PAD=1), got a "
++                f"{chunk_state.rows}-row chunk state {'without' if chunk_state.slab_pad is None else 'with'} them"
++            )
++        with chunk_state.slab_pad.engaged() if padded else contextlib.nullcontext():
++            self._forward_prefill_chunk_body(chunk_state, state, gdn_step_anchor=gdn_step_anchor, mtp=mtp)
++
++    def _forward_prefill_chunk_body(
++        self,
++        chunk_state: Qwen38TTNNTextModelChunkState,
++        state: Qwen38TTNNTextModelGenericState,
++        *,
++        gdn_step_anchor: bool,
++        mtp,
++    ) -> None:
++        """The chunk body of :meth:`forward_prefill_chunk_generic` (in the padded form while its inputs are engaged)."""
+ 
+         slab_mtp = mtp is not None and is_slab_rows(chunk_state.rows)
+         if slab_mtp and not (mtp.rows == LONG_CHUNK_ROWS and mtp.slab_rows >= chunk_state.rows):
+@@ -2725,16 +2786,19 @@ class Qwen38TTNNTextModel:
+         cq_id: int = 0,
+         gdn_step_anchor: bool = False,
+         mtp=None,
++        padded: bool = False,
+     ) -> int:
+         """Capture the chunk body once (after the decode captures, on the same generic state); returns the trace id.
+ 
+-        Same discipline as :meth:`capture_decode_generic`; ``gdn_step_anchor`` is baked into the trace.
++        Same discipline as :meth:`capture_decode_generic`; ``gdn_step_anchor`` and ``padded`` are baked into the trace.
+         """
+ 
+         with corruptible_allocation_scope(self.mesh_device):
+             trace_id = ttnn.begin_trace_capture(self.mesh_device, cq_id=cq_id)
+             with guard("prefill chunk capture"):
+-                self.forward_prefill_chunk_generic(chunk_state, state, gdn_step_anchor=gdn_step_anchor, mtp=mtp)
++                self.forward_prefill_chunk_generic(
++                    chunk_state, state, gdn_step_anchor=gdn_step_anchor, mtp=mtp, padded=padded
++                )
+             ttnn.end_trace_capture(self.mesh_device, trace_id, cq_id=cq_id)
+         return trace_id
+ 
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/ple.py b/models/demos/blackhole/qwen38_flash_next/ttnn/ple.py
+index 0d91cf6449b..8e1d98f93db 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/ple.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/ple.py
+@@ -415,6 +415,9 @@ class Qwen38TTNNPLERowsState:
+     owns_history: bool = (
+         True  # False: ``history`` is another rows state's buffer (the long chunk shares the 32-row one)
+     )
++    # A slab state's padded-slab inputs (``slab_pad.Qwen38TTNNSlabPad``, QWEN38_SLAB_PAD=1) on the PLE layer's rows
++    # state; the slab's PLE pass takes the padded history only while they are engaged.
++    slab_pad: Any = None
+ 
+     @classmethod
+     def allocate(
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/slab_pad.py b/models/demos/blackhole/qwen38_flash_next/ttnn/slab_pad.py
+new file mode 100644
+index 00000000000..f98ab2f2c5c
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/slab_pad.py
+@@ -0,0 +1,212 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The padded prefill slab (``QWEN38_SLAB_PAD=1``): a slab of ROWS rows that commits only its first ``accepted`` rows.
++
++The rows left after the full slabs can run as one slab of a captured form padded past the prompt, instead of 128-row
++and 32-row chunks, when the host cost table says it is cheaper (``qwen38_prefill_driver.prefill_plan``). ``accepted``
++is a multiple of 32 below ROWS, so the chunk after the padded slab starts on a 32-row boundary as every chunk does; the
++last ``r - accepted`` (< 32) rows of the prompt run through the padded 32-row tail chunk, which owns the open QSA block
++and the hand-off's kept rows as it does today.
++
++What a padded slab changes against a full one, through the inputs here (host-written before each padded replay):
++
++- GDN: ``beta`` and the log decay ``g`` are multiplied by ``mask_fp32`` (1.0 below ``accepted``, else 0.0), so the
++  padded rows are identity updates and the recurrence's final state is the state after ``accepted`` rows; the FIR
++  history is rows ``accepted - 3 .. accepted - 1``, picked from the slab's ``qkv`` by the exact 0/1 matmul
++  ``gdn_history_select`` (one nonzero per output row, HiFi4 fp32 accumulation: the bf16 rows themselves).
++- PLE (layer 1's 128-row blocks): the conv input rows of the block holding row ``accepted - 1`` are kept by one-hot
++  scalar blends (``ple_block_pick``), and the next history is the nine rows ending at ``accepted``, one of four
++  32-aligned offsets in that block (``ple_offset_pick``).
++- The device position: the trace advances it by ROWS; the driver writes ``P + accepted`` after the replay.
++
++The rows below ``accepted`` compute exactly what the full slab computes (every op is row-causal); the KV and compressed
++rows the padded rows write past the prompt are rewritten before any row reads them, as the padded tail chunk's are.
++A full slab runs its own trace, which reads none of this.
++"""
++
++from __future__ import annotations
++
++import contextlib
++import os
++from collections.abc import Iterator, Mapping
++from dataclasses import dataclass
++from typing import Any
++
++import torch
++
++import ttnn
++from models.demos.blackhole.qwen38_flash_next.ttnn.contracts import (
++    CHUNK_ROWS,
++    LONG_CHUNK_ROWS,
++    Qwen38MeshContract,
++    TensorPlacement,
++    is_slab_rows,
++    replicate_tensor_2d_mesh_mapper,
++)
++
++SLAB_PAD_ENV = "QWEN38_SLAB_PAD"
++# The PLE's conv history: the nine conv input rows before the next row (ple.CONV_STATE_LENGTH).
++PLE_HISTORY_ROWS = 9
++# The committed rows of a padded slab end on a 32-row boundary: inside its 128-row PLE block at one of these.
++PLE_BLOCK_OFFSETS = tuple(range(CHUNK_ROWS, LONG_CHUNK_ROWS + 1, CHUNK_ROWS))  # (32, 64, 96, 128)
++GDN_HISTORY_ROWS = 3
++GDN_HISTORY_TILE_ROWS = CHUNK_ROWS
++
++
++def slab_pad_enabled(environ: Mapping[str, str] = os.environ) -> bool:
++    """``QWEN38_SLAB_PAD``: ``1`` captures a padded trace per slab form for the plan to use; unset or ``0``: off."""
++
++    value = environ.get(SLAB_PAD_ENV, "").strip()
++    if value not in ("", "0", "1"):
++        raise ValueError(f"{SLAB_PAD_ENV} must be 0 or 1, got {value!r}")
++    return value == "1"
++
++
++def require_slab_accept(rows: int, accepted: int) -> int:
++    """A padded slab's committed rows: a multiple of 32 in [32, rows)."""
++
++    if not is_slab_rows(rows):
++        raise ValueError(f"a padded slab takes a slab row count, got {rows!r}")
++    if isinstance(accepted, bool) or type(accepted) is not int:
++        raise ValueError(f"a padded slab's committed rows must be an int, got {accepted!r}")
++    if accepted % CHUNK_ROWS or not CHUNK_ROWS <= accepted < rows:
++        raise ValueError(
++            f"a {rows}-row padded slab commits a multiple of {CHUNK_ROWS} in [{CHUNK_ROWS}, {rows}), got {accepted}"
++        )
++    return accepted
++
++
++def slab_pad_host_images(rows: int, accepted: int) -> dict[str, Any]:
++    """The host images of a padded slab's inputs for ``accepted`` committed rows (``accepted == rows``: a full one)."""
++
++    if accepted != rows:
++        require_slab_accept(rows, accepted)
++    elif not is_slab_rows(rows):
++        raise ValueError(f"a padded slab takes a slab row count, got {rows!r}")
++    mask = (torch.arange(rows) < accepted).float().reshape(1, 1, rows, 1)
++    select = torch.zeros(1, 1, GDN_HISTORY_TILE_ROWS, rows, dtype=torch.bfloat16)
++    for index in range(GDN_HISTORY_ROWS):
++        select[0, 0, index, accepted - GDN_HISTORY_ROWS + index] = 1.0
++    last = accepted - 1
++    block = last // LONG_CHUNK_ROWS
++    offset = PLE_BLOCK_OFFSETS.index(last % LONG_CHUNK_ROWS + 1)
++    one_hot = lambda count, hot: tuple(  # noqa: E731
++        torch.full((1, 1, 1, 1), 1.0 if index == hot else 0.0, dtype=torch.bfloat16) for index in range(count)
++    )
++    return {
++        "mask_fp32": mask,
++        "gdn_history_select": select,
++        "ple_block_pick": one_hot(rows // LONG_CHUNK_ROWS, block),
++        "ple_offset_pick": one_hot(len(PLE_BLOCK_OFFSETS), offset),
++    }
++
++
++@dataclass
++class Qwen38TTNNSlabPad:
++    """A slab state's padded-slab inputs (replicated DRAM tensors at fixed addresses, host-written before each padded
++    replay) and ``active``: True while the padded body is traced or run (``engaged``), when the GDN and PLE slab code
++    takes the padded form."""
++
++    rows: int
++    mask_fp32: Any  # [1, 1, rows, 1] FP32 TILE: multiplies the [1, 1, rows, heads] beta and log decay
++    gdn_history_select: Any  # [1, 1, 32, rows] BF16 TILE: rows 0..2 pick qkv rows accepted - 3 .. accepted - 1
++    ple_block_pick: tuple[Any, ...]  # rows / 128 BF16 [1, 1, 1, 1] scalars, one-hot on the block of row accepted - 1
++    ple_offset_pick: tuple[Any, ...]  # four BF16 scalars, one-hot on that block's 32-aligned end (32, 64, 96, 128)
++    mesh_device: Any = None
++    accepted: int | None = None  # the rows the inputs were last written for (host bookkeeping)
++    active: bool = False
++
++    @classmethod
++    def allocate(cls, mesh_device, mesh_contract: Qwen38MeshContract, rows: int) -> "Qwen38TTNNSlabPad":
++        """The inputs of a full slab (``accepted == rows``) until the first padded write."""
++
++        images = slab_pad_host_images(rows, rows)
++        owned: list[Any] = []
++
++        def upload(host: torch.Tensor, dtype):
++            tensor = ttnn.from_torch(
++                host.contiguous(),
++                dtype=dtype,
++                layout=ttnn.TILE_LAYOUT,
++                device=mesh_device,
++                memory_config=ttnn.DRAM_MEMORY_CONFIG,
++                mesh_mapper=replicate_tensor_2d_mesh_mapper(mesh_device),
++            )
++            owned.append(tensor)
++            mesh_contract.validate_tensor(tensor, placement=TensorPlacement.REPLICATED)
++            return tensor
++
++        try:
++            return cls(
++                rows=rows,
++                mask_fp32=upload(images["mask_fp32"], ttnn.float32),
++                gdn_history_select=upload(images["gdn_history_select"], ttnn.bfloat16),
++                ple_block_pick=tuple(upload(host, ttnn.bfloat16) for host in images["ple_block_pick"]),
++                ple_offset_pick=tuple(upload(host, ttnn.bfloat16) for host in images["ple_offset_pick"]),
++                mesh_device=mesh_device,
++                accepted=rows,
++            )
++        except BaseException:
++            for tensor in owned:
++                ttnn.deallocate(tensor)
++            raise
++
++    def tensors(self) -> tuple[Any, ...]:
++        return (self.mask_fp32, self.gdn_history_select, *self.ple_block_pick, *self.ple_offset_pick)
++
++    def write(self, accepted: int) -> None:
++        """Host writes of the inputs for ``accepted`` committed rows (outside any trace; queued behind the replays on
++        the command queue, so the slab replay before them has read the previous values)."""
++
++        if accepted == self.accepted:
++            return
++        images = slab_pad_host_images(self.rows, accepted)
++        mapper = replicate_tensor_2d_mesh_mapper(self.mesh_device)
++        hosts = (
++            (images["mask_fp32"], ttnn.float32, self.mask_fp32),
++            (images["gdn_history_select"], ttnn.bfloat16, self.gdn_history_select),
++            *((host, ttnn.bfloat16, target) for host, target in zip(images["ple_block_pick"], self.ple_block_pick)),
++            *((host, ttnn.bfloat16, target) for host, target in zip(images["ple_offset_pick"], self.ple_offset_pick)),
++        )
++        for host, dtype, target in hosts:
++            ttnn.copy_host_to_device_tensor(
++                ttnn.from_torch(host.contiguous(), dtype=dtype, layout=ttnn.TILE_LAYOUT, mesh_mapper=mapper), target
++            )
++        self.accepted = accepted
++
++    @contextlib.contextmanager
++    def engaged(self) -> Iterator["Qwen38TTNNSlabPad"]:
++        """The padded body while the block runs (its capture or its eager pass)."""
++
++        if self.active:
++            raise RuntimeError("the padded slab body is already engaged")
++        self.active = True
++        try:
++            yield self
++        finally:
++            self.active = False
++
++    def deallocate(self) -> None:
++        for tensor in self.tensors():
++            ttnn.deallocate(tensor)
++
++
++def active_pad(holder) -> Qwen38TTNNSlabPad | None:
++    """The engaged padded-slab inputs a GDN rows constants or a PLE rows state carries, else None."""
++
++    pad = getattr(holder, "slab_pad", None)
++    return pad if pad is not None and pad.active else None
++
++
++__all__ = [
++    "GDN_HISTORY_ROWS",
++    "PLE_BLOCK_OFFSETS",
++    "PLE_HISTORY_ROWS",
++    "Qwen38TTNNSlabPad",
++    "SLAB_PAD_ENV",
++    "active_pad",
++    "require_slab_accept",
++    "slab_pad_enabled",
++    "slab_pad_host_images",
++]
+-- 
+2.43.0
+
