@@ -326,3 +326,9 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
 - **E2, host-read bandwidth** (`tt/bench/host_read_bench.cpp`, 128 MiB pool of 2 MiB pins, 16 KiB reads, 4 GiB per point; one board visible, because a single visible p300 chip makes UMD ask for a custom mesh descriptor): **7.2 GB/s per chip from 2 cores up, the same on chips 0, 1, 2 and 3** (one at a time), about 91% of Gen4 x4; one core 5.3-6.9 GB/s; every sample check matched. Four chips at once was not measured (the bench opens one device; one device process at a time).
 - **E3, memlock:** `ulimit -l` is 31.2 GiB, but KMD 2.11.0 does no `locked_vm`/`pinned_vm` accounting, so the driver's pins are not limited by it; host RAM (249 GB) is. DeepSeek's Coder pack in bfp4_b (about 151 GiB) plus its Engram (110.6 GB) would exceed the host's RAM if both were on the host (recon numbers, not measured).
 - Notes and the table: `docs/tt/host-t2.md`; evidence `docs/tt/evidence/t2-e-2026-12-02.json`. **The T2 bring-up plan (stages A-E) is done**, except the four-chips-at-once host read, which needs a bench that drives four devices from one process.
+
+## 2026-12-02: owner decisions after the T2 bring-up
+- The nine T2 commits (`d902a6e8`..`54d88b15`) are pushed to `main` of the private tt-strata. The diff was checked first: no secrets,
+  e-mail addresses, host identifiers or large files; `serve/ apps/ src/ include/ metal/ sycl/` unchanged.
+- No tag `t2-m1`, and no new tags from now on: small commits go to `main` as work lands (`CLAUDE.md`, replaces ADR-011's push on
+  request for the private repo). The public fork and anything outside the private repo still need the owner's word.

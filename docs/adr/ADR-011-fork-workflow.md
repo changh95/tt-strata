@@ -1,6 +1,7 @@
 # ADR-011: Work in a Strata fork
 
 Status: Accepted (fork and push policy, by the owner on 2026-11-10)
+Amended 2026-12-02 by the owner: small commits go to `main` of the private tt-strata as work lands, without asking, and no new tags (`CLAUDE.md`). The public fork rule below is unchanged.
 
 ## Decision
 - Work happens in a fork of Strata so that the README's hardware list can name Tenstorrent. The working tree is a clone of

@@ -28,8 +28,11 @@ Target hardware (owner, 2026-11-19 and 2026-12-01; `docs/phases.md`). The Galaxy
   output tokens/s at 1K-262K; the README itself lists only DeepSeek values). Same prompts and method as
   `bench/results/2026-09-29-speed-0126`, and always state hardware, weight precision and engine version of both sides.
   Numbers from fnx, sjettTT or papers are references and are labelled as such.
-- Small commits. `docs/progress.md` is append-only, with evidence paths. Tag milestone ends.
-- Commit and push only when the owner asks (ADR-011). Publish nothing without asking.
+- Small commits. `docs/progress.md` is append-only, with evidence paths. No new tags: a milestone's end is its `docs/progress.md`
+  entry and commit (owner, 2026-12-02; `m0` and `m1` stay).
+- Push small commits to `main` of the private tt-strata as work lands, without asking each time (owner, 2026-12-02; this replaces
+  ADR-011's push on request). Check the diff for secrets and large files first. Publish nothing else without asking: the public fork,
+  upstream, and issues or posts outside the private repo.
 - Plan mode at the start of every milestone: restate acceptance criteria and the files to touch; wait for approval.
 - Ask when something is ambiguous, expensive to reverse, or a fact here turns out false. Never guess silently.
 - Never invent tt-metal, ttnn or fnx APIs: grep the pinned headers or package first and cite file:line.
