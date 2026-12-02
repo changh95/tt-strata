@@ -151,10 +151,10 @@ FORCE_INLINE void online_block(uint32_t nb, bool first, const St& st, bool pendi
         if (!first) {
             rescaled(st.orun, d, st.alpha);
         }
-        reconfig_data_format(cb_v, cb_p);
-        matmul_init(cb_p, cb_v, 0);
+        reconfig_data_format(cb_vv, cb_p);
+        matmul_init(cb_p, cb_vv, 0);
         for (uint32_t j = 0; j < nb; j++) {
-            matmul_tiles(cb_p, cb_v, j, j * Dt + d, 0);
+            matmul_tiles(cb_p, cb_vv, j, j * kKvStride + d, 0);  // (R4.3b kQsa: V tiles at j 2 Dt in cb_k)
         }
         tile_regs_commit();
         tile_regs_wait();
@@ -358,7 +358,7 @@ void kernel_main() {
                     uint32_t n_tiles = n_of[act.row[i % n_act]];
                     if (kQsa && !qsa_sp && n_tiles > 0) {
                         // (R4.1b: the first block, read before q, tilized while q is made; cb_k / cb_v hold one block)
-                        qsa_tilize(n_tiles < chunk_max ? n_tiles : chunk_max, cb_k, cb_v, chunk_max * Dt);
+                        qsa_tilize_kv(n_tiles < chunk_max ? n_tiles : chunk_max, cb_k, chunk_max * kKvStride);
                     }
                     cb_wait_front(cb_q, kQT);
                     if constexpr (kQsa) {
@@ -378,14 +378,18 @@ void kernel_main() {
                         for (uint32_t b0 = 0; b0 < n_tiles; b0 += chunk_max) {
                             const uint32_t nb = n_tiles - b0 < chunk_max ? n_tiles - b0 : chunk_max;
                             if (kQsa && (qsa_sp || b0 > 0)) {
-                                qsa_tilize(nb, cb_k, cb_v, chunk_max * Dt);
+                                qsa_tilize_kv(nb, cb_k, chunk_max * kKvStride);
                             }
-                            cb_wait_front(cb_k, chunk_max * Dt);
-                            cb_wait_front(cb_v, chunk_max * Dt);
-                            scores(cb_q, cb_k, 0, nb, kQsa && qsa_sp && b0 + nb == n_tiles);
+                            cb_wait_front(cb_k, chunk_max * kKvStride);
+                            if constexpr (!kQsa) {
+                                cb_wait_front(cb_v, chunk_max * Dt);
+                            }
+                            scores(cb_q, cb_k, kKBase, nb, kQsa && qsa_sp && b0 + nb == n_tiles, 0, kKvStride);
                             online_block(nb, b0 == 0, kSt[0]);
-                            cb_pop_front(cb_k, chunk_max * Dt);
-                            cb_pop_front(cb_v, chunk_max * Dt);
+                            cb_pop_front(cb_k, chunk_max * kKvStride);
+                            if constexpr (!kQsa) {
+                                cb_pop_front(cb_v, chunk_max * Dt);
+                            }
                         }
                         online_finish(kSt[0]);
                     } else {

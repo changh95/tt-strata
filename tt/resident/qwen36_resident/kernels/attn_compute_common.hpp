@@ -41,7 +41,7 @@ constexpr uint32_t kSBlk = chunk_max;
 // s[j] for j < n_tiles; with mask, tile mask_tile of cb_mask is added to the last tile (tail columns
 // past the position; packed: tile mask_tile + j to every tile, the tail tiles under per-row masks)
 FORCE_INLINE void scores(
-    uint32_t q_cb, uint32_t k_cb, uint32_t k_base, uint32_t n_tiles, bool mask, uint32_t mask_tile = 0) {
+    uint32_t q_cb, uint32_t k_cb, uint32_t k_base, uint32_t n_tiles, bool mask, uint32_t mask_tile = 0, uint32_t stride = Dt) {
     cb_reserve_back(cb_s, kSBlk);
     reconfig_data_format(k_cb, q_cb);
     pack_reconfig_data_format(cb_s);
@@ -49,7 +49,7 @@ FORCE_INLINE void scores(
     for (uint32_t j = 0; j < n_tiles; j++) {
         tile_regs_acquire();
         for (uint32_t d = 0; d < Dt; d++) {
-            matmul_tiles(q_cb, k_cb, d, k_base + j * Dt + d, 0);
+            matmul_tiles(q_cb, k_cb, d, k_base + j * stride + d, 0);
         }
         if (mask && (packed || j + 1 == n_tiles)) {
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(cb_mask);
@@ -457,6 +457,22 @@ FORCE_INLINE void qsa_tilize(uint32_t n, uint32_t k_cb, uint32_t v_cb, uint32_t 
     tilize_uninit(cb_vrm, v_cb);
     cb_push_back(k_cb, pages);
     cb_push_back(v_cb, pages);
+}
+
+// R4.3b (kQsa, a chunk worker): n position tiles of whole [V | K] rows, row-major in cb_kvrm (2 Dt pages each), into tiles j 2 Dt ..
+// of kv_cb, 2 Dt wide (V tiles, then K tiles); a block of `pages` reserved and pushed
+FORCE_INLINE void qsa_tilize_kv(uint32_t n, uint32_t kv_cb, uint32_t pages) {
+    cb_reserve_back(kv_cb, pages);
+    reconfig_data_format_srca(cb_kvrm);
+    pack_reconfig_data_format(kv_cb);
+    tilize_init(cb_kvrm, 2 * Dt, kv_cb);
+    for (uint32_t j = 0; j < n; j++) {
+        cb_wait_front(cb_kvrm, 2 * Dt);
+        tilize_block(cb_kvrm, 2 * Dt, kv_cb, 0, j * 2 * Dt);
+        cb_pop_front(cb_kvrm, 2 * Dt);
+    }
+    tilize_uninit(cb_kvrm, kv_cb);
+    cb_push_back(kv_cb, pages);
 }
 
 // R4.1b-2 (kQsa): kIt tiles of out (and out2) = src x (1 - R) + R x row (row 0 of row_cb, broadcast down the rows): R, 1 - R at

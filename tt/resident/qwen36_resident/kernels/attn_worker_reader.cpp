@@ -321,7 +321,7 @@ void kernel_main() {
     if constexpr (kQsa) {
         // (R4.1b: the staging rows a step never reads — the tail's r .. 31; R4.2c: a chunk worker's past its blocks' rows — zero in
         // every slot: masked rows must be finite, 0 x inf would poison the sums)
-        for (uint32_t cb : {cb_krm, cb_vrm}) {
+        for (uint32_t cb : {role >= 2 ? cb_krm : cb_kvrm, role >= 2 ? cb_vrm : cb_kvrm}) {  // (R4.3b: a chunk worker's cb_kvrm)
             volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base(cb));
             for (uint32_t i = 0; i < get_local_cb_interface(cb).fifo_size / 4; i++) {
                 p[i] = 0;
@@ -381,11 +381,25 @@ void kernel_main() {
         cb_push_back(cb_krm, Dt);
         cb_push_back(cb_vrm, Dt);
     };
+    // R4.3b: a chunk worker's position tile — rows row0 + r (r < n) at slots slot(r) — whole [V | K] rows, one read each, into cb_kvrm
+    auto kv_tile = [&](uint32_t n, auto row_of) {
+        cb_reserve_back(cb_kvrm, 2 * Dt);
+        const uint32_t l1 = get_write_ptr(cb_kvrm);
+        for (uint32_t r = 0; r < n; r++) {
+            const uint8_t noc = dual && (r & 1) ? other_noc : noc_index;
+            noc_async_read(qsa_kv.get_noc_addr(row_of(r), 0, noc), l1 + r * kQsaRow, kQsaRow, noc);
+        }
+        noc_async_read_barrier();
+        if (dual) {
+            noc_async_read_barrier(other_noc);
+        }
+        cb_push_back(cb_kvrm, 2 * Dt);
+    };
     // (a chunk's tiles from, from + 1, ... of layer copy c: whole position tiles, one at a time)
     auto qsa_tiles = [&](const Chunk& ch, uint32_t c, uint32_t from, uint32_t n) {
         for (uint32_t k = from; k < from + n; k++) {
-            qsa_rows(c * copy_stride + (ch.t0 + k * ch.dt) * 32, 32);
-            qsa_push();
+            const uint32_t row0 = c * copy_stride + (ch.t0 + k * ch.dt) * 32;
+            kv_tile(32, [&](uint32_t r) { return row0 + r; });
         }
     };
     // tiles from, from + 1, ... of chunk ch (tile t: row t / banks of bank t % banks; paged: page copy_page +
@@ -455,19 +469,9 @@ void kernel_main() {
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_mask) + kTile)[0] = nt;
                     cb_push_back(cb_mask, 2);
                     for (uint32_t t = 0; t < nt; t++) {
-                        cb_reserve_back(cb_krm, Dt);
-                        cb_reserve_back(cb_vrm, Dt);
-                        const uint32_t kl = get_write_ptr(cb_krm), vl = get_write_ptr(cb_vrm);
-                        for (uint32_t j = 0; j < 8 && 8 * t + j < m; j++) {
-                            const uint32_t row0 = (l % copies) * copy_stride + 4 * ids[8 * t + j];
-                            for (uint32_t r = 0; r < 4; r++) {
-                                const uint8_t noc = dual && (r & 1) ? other_noc : noc_index;
-                                const uint32_t at = (4 * j + r) * kQsaHalf;
-                                noc_async_read(qsa_kv.get_noc_addr(row0 + r, 0, noc), vl + at, kQsaHalf, noc);
-                                noc_async_read(qsa_kv.get_noc_addr(row0 + r, kQsaHalf, noc), kl + at, kQsaHalf, noc);
-                            }
-                        }
-                        qsa_push();
+                        // (8 blocks a position tile: row 4 j + r <- row r of block ids[8 t + j])
+                        const uint32_t base = (l % copies) * copy_stride, rows = 4 * m - 32 * t < 32 ? 4 * m - 32 * t : 32;
+                        kv_tile(rows, [&](uint32_t r) { return base + 4 * ids[8 * t + r / 4] + r % 4; });
                     }
                     mark(l, 7);
                 } else {

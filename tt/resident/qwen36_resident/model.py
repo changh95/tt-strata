@@ -2258,11 +2258,13 @@ class ResidentModel:
                 T(3, M_t, total_size=self._attn_q_cb[1]),
                 T(4, one_t),
                 # (R4.1b: one block — compute tilizes it from cb_krm / cb_vrm, attn_compute_common.hpp qsa_tilize)
-                cb(1, work_grid, (1 if QSA_INPLACE else 2) * kv_block * Dt, K_DT, KV_TILE_BYTES[K_DT]),  # (S0-8: K's format)
-                cb(2, work_grid, (1 if QSA_INPLACE else 2) * kv_block * Dt, V_DT, KV_TILE_BYTES[V_DT]),  # (S0: V's format)
+                # (R4.3b: a block of [V | K] position tiles, 2 Dt each — cb_v then unused, one page)
+                cb(1, work_grid, 2 * kv_block * Dt, K_DT, KV_TILE_BYTES[K_DT]),  # (S0-8: K's format)
+                cb(2, work_grid, 1 if QSA_INPLACE else 2 * kv_block * Dt, V_DT, KV_TILE_BYTES[V_DT]),  # (S0: V's format)
                 # (R4.1b: two position tiles' K / V halves of the demo's rows, row-major; the tail writer's new row [V | K])
                 *(
-                    [cb(52, work_grid, 2 * Dt), cb(53, work_grid, 2 * Dt), cb(54, tail_grid, 1, page=4 * HD)]
+                    # (R4.3b: the chunk workers' whole rows, two position tiles; the tail's halves)
+                    [cb(51, chunk_grid, 4 * Dt), cb(52, tail_grid, 2 * Dt), cb(53, tail_grid, 2 * Dt), cb(54, tail_grid, 1, page=4 * HD)]
                     # (R4.1b-2, attn_common.hpp kIt: the raw key, ring, compressed tile row, (1 + w_ik), their updates, the
                     # scalers, scratch)
                     + [cb(i, tail_grid, QID // TILE) for i in (55, 56, 58, 59, 60)]

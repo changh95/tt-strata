@@ -255,3 +255,15 @@ def test_the_sparse_rows_split_between_the_chunk_workers_and_the_tail(P):
     assert sorted(chunk_rows + tail_rows) == want
     assert not set(chunk_rows) & set(tail_rows)
     assert min(per) >= 1
+
+
+def test_a_chunk_workers_whole_rows_tilize_into_v_then_k_tiles():
+    """R4.3b (attn_worker_reader.cpp kv_tile, attn_compute_common.hpp qsa_tilize_kv): 32 whole [V | K] rows (1 KB each) row-major are a
+    [32, 512] block; tilized 2 Dt = 16 tiles wide, tile t holds columns 32 t ..: tiles 0 .. 7 the V half, 8 .. 15 the K half — the
+    scores read K at j 2 Dt + Dt + d, the PV reads V at j 2 Dt + d (kKBase, kKvStride)"""
+    g = torch.Generator().manual_seed(9)
+    rows = torch.randn(32, 2 * HD, generator=g).bfloat16()
+    tiles = [rows[:, 32 * t:32 * (t + 1)] for t in range(2 * DT)]
+    for d in range(DT):
+        assert torch.equal(tiles[d], rows[:, :HD][:, 32 * d:32 * (d + 1)])          # V
+        assert torch.equal(tiles[DT + d], rows[:, HD:][:, 32 * d:32 * (d + 1)])     # K
