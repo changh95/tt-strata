@@ -1,0 +1,1827 @@
+From 785eae1704c262f2c6602f5b1d4d60b48e774acf Mon Sep 17 00:00:00 2001
+From: atupe-tt <atupe@tenstorrent.com>
+Date: Tue, 24 Nov 2026 10:24:57 +0000
+Subject: [PATCH 2/2] moe_compute: packed (token, k) routing on the local
+ output path, no token cap
+
+Port of open PR #60469 by Samuel Jett onto main's expert rows restructure (#59945). On a single cluster the tilize cores route packed (token, k) lists and the combine cores stage nothing, so the 32 x data-parallel x token-parallel token cap no longer applies; Qwen3.8's 2048-token prefill slabs need it. Single-cluster calls stay on the ring kernel, the only path with the packed local output.
+---
+ .../test_moe_compute_single_card.py           | 423 ++++++++++++++++--
+ .../ccl/moe_compute/device/kernels/dm1.cpp    |  63 ++-
+ .../device/kernels/moe_ring_common.h          |  46 ++
+ .../device/kernels/tilize_reader.cpp          | 353 ++++++++++-----
+ .../device/kernels/tilize_writer.cpp          | 132 +++---
+ .../device/moe_compute_device_operation.cpp   |  90 +++-
+ .../moe_compute_device_operation_types.hpp    |   3 +-
+ .../device/moe_compute_program_factory.cpp    | 179 +++++---
+ .../device/moe_expert_rows_select.cpp         |   6 +
+ .../ccl/moe_compute/moe_compute_nanobind.cpp  |  12 +-
+ 10 files changed, 1027 insertions(+), 280 deletions(-)
+
+diff --git a/tests/ttnn/nightly/unit_tests/operations/experimental/test_moe_compute_single_card.py b/tests/ttnn/nightly/unit_tests/operations/experimental/test_moe_compute_single_card.py
+index 46cfb13b12b..6eb103bd699 100644
+--- a/tests/ttnn/nightly/unit_tests/operations/experimental/test_moe_compute_single_card.py
++++ b/tests/ttnn/nightly/unit_tests/operations/experimental/test_moe_compute_single_card.py
+@@ -50,6 +50,14 @@ from ttnn.experimental.moe_compute_utils import (
+ 
+ # Reuse 6U test helpers verbatim. The intent is that this single-card test
+ # never duplicates compute logic — same goldens, same validators.
++from models.common.moe.compute_helpers import (
++    compute_e_t_k_slot_golden,
++    decode_packed_token_lists,
++    token_list_header_words,
++    token_list_page_words,
++    token_list_segment_starts,
++    validate_packed_token_lists,
++)
+ from tests.nightly.tg.ccl.moe.test_moe_compute_6U import (
+     create_torch_w0,
+     create_torch_w1,
+@@ -705,27 +713,40 @@ def _run_moe_compute_single_card_test(
+         worker_mcast_bbox,
+     )
+ 
+-    activation_all_passed = validate_activation(
+-        mesh_device,
+-        experts_per_device,
+-        num_devices,
+-        expert_activation_output_tensor,
+-        golden_activation,
+-    )
+-
+-    e_t_all_passed = validate_e_t(
+-        mesh_device,
+-        total_tokens,
+-        experts_per_device,
+-        num_devices,
+-        e_t_output_tensor,
+-        golden_e_t,
+-    )
+-
+     # The local output path (an explicit cluster_axis of extent 1) writes the final tensor directly
+     # and never stages the expert outputs in the combine cores' L1, so slot 4 holds whatever the
+-    # shared buffer last carried; the final output below is the validated artifact there.
++    # shared buffer last carried; the final output below is the validated artifact there. It builds
++    # no activation rows (slot 1 is a placeholder) and keeps the expert -> token lists packed (slot 2).
+     local_output_path = not compute_only and op_cluster_axis is not None
++    if local_output_path:
++        activation_all_passed = True
++        logger.info("Expert Activation Tensor: not produced on the local output path (placeholder), skipped")
++        e_t_all_passed = validate_packed_token_lists(
++            mesh_device,
++            experts_per_device,
++            num_devices,
++            e_t_output_tensor,
++            golden_e_t,
++            compute_e_t_k_slot_golden(expert_indices, expert_mapping, mesh_shape, cluster_axis),
++        )
++    else:
++        activation_all_passed = validate_activation(
++            mesh_device,
++            experts_per_device,
++            num_devices,
++            expert_activation_output_tensor,
++            golden_activation,
++        )
++
++        e_t_all_passed = validate_e_t(
++            mesh_device,
++            total_tokens,
++            experts_per_device,
++            num_devices,
++            e_t_output_tensor,
++            golden_e_t,
++        )
++
+     if local_output_path:
+         matmul_all_passed = True
+         logger.info("Matmul Output Tensor: not staged on the local output path (slot 4 undefined), skipped")
+@@ -1027,6 +1048,18 @@ def _run_moe_compute_single_card_test(
+             with expect_error(RuntimeError, r"fully replicated input topology"):
+                 run_moe_compute_once(create_combine_output_tensor(), tilize_input_tensor=tt_sharded_input)
+             ttnn.deallocate(tt_sharded_input)
++            # So is a sharded output, even one whose per-device shard is a whole [k, T, H] buffer: the outputs
++            # take the replicated input topology, so it would come back relabeled.
++            tt_sharded_output = ttnn.from_torch(
++                torch.zeros([selected_experts_k * num_devices, total_tokens, hidden_size], dtype=torch.bfloat16),
++                device=mesh_device,
++                layout=ttnn.ROW_MAJOR_LAYOUT,
++                dtype=ttnn.bfloat16,
++                mesh_mapper=ttnn.ShardTensorToMesh(mesh_device, dim=0),
++            )
++            with expect_error(RuntimeError, r"fully replicated optional_output_tensor topology"):
++                run_moe_compute_once(tt_sharded_output)
++            ttnn.deallocate(tt_sharded_output)
+ 
+ 
+ # DeepSeek-shaped workload mirrored on a single WH card so kernels see the same dims.
+@@ -1311,6 +1344,339 @@ def test_moe_compute_single_card_explicit_axis0(mesh_device, mesh_shape, hidden_
+     )
+ 
+ 
++# ---------------------------------------------------------------------------------------------------------------------
++# The local output path at prefill token counts. One call over T tokens must write the same (token, expert) pages as
++# the fused local combine writes over the same rows in 128-token calls (today's production slab form): the ring
++# kernels never see the token count and every row's arithmetic is independent of its chunk-mates, so only the chunk
++# sequence differs. The routing tensors name 512 experts of which this device holds 128 (the mapping row sends the
++# other 384 to devices 1..3 that a 1x1 mesh does not have: exactly what one device of a 1x4 line sees).
++# ---------------------------------------------------------------------------------------------------------------------
++
++_PREFILL_HIDDEN = 2560
++_PREFILL_N = 640
++_PREFILL_EXPERTS_PER_DEVICE = 128
++_PREFILL_EXPERTS = 512
++_PREFILL_K = 10
++_PREFILL_REFERENCE_TOKENS = 128
++_PREFILL_TOKENS_PER_CHUNK = 32
++
++
++def _prefill_routing(case, tokens, seed=20260925):
++    """``(indices [tokens, K] int64 of global expert ids, scores [tokens, K] bf16)`` for one routing case. Local
++    experts are 0..127; ids 128..511 belong to other devices and produce no local pair."""
++    k = _PREFILL_K
++    experts = _PREFILL_EXPERTS
++    local = _PREFILL_EXPERTS_PER_DEVICE
++    generator = torch.Generator().manual_seed(seed)
++    slots = torch.arange(k)
++
++    def distinct_remote(num_slots):
++        # num_slots distinct ids >= local for every token (num_slots < 384, so the arithmetic progression is distinct).
++        return local + (num_slots * torch.arange(tokens)[:, None] + torch.arange(num_slots)[None, :]) % (
++            experts - local
++        )
++
++    if case == "zipf":
++        # A hot head over a random permutation of the 512 experts: about a quarter of the pairs land here,
++        # with one or a few experts taking hundreds of tokens (the captured natural-text shape).
++        weights = 1.0 / torch.arange(1, experts + 1, dtype=torch.float32) ** 0.8
++        weights = weights[torch.randperm(experts, generator=generator)]
++        indices = torch.multinomial(weights.expand(tokens, -1), k, replacement=False, generator=generator)
++    elif case == "one_expert":
++        # Every token routes slot 0 to local expert 5: one segment of `tokens` entries, tokens / 32 chunks.
++        indices = torch.empty(tokens, k, dtype=torch.int64)
++        indices[:, 0] = 5
++        indices[:, 1:] = distinct_remote(k - 1)
++    elif case == "uniform_local":
++        # Every slot local, every expert with tokens * K / 128 entries: the packed lists at their capacity.
++        indices = (k * torch.arange(tokens)[:, None] + slots[None, :]) % local
++    elif case == "random_local":
++        # Every slot local with random experts: capacity again, skewed segment lengths.
++        indices = torch.stack([torch.randperm(local, generator=generator)[:k] for _ in range(tokens)])
++    elif case == "no_local":
++        # No local pair at all: an empty call (zero chunks) that still writes its zero rows.
++        indices = distinct_remote(k)
++    else:
++        raise ValueError(case)
++    scores = torch.rand(tokens, k, generator=generator) + 0.05
++    scores = (scores / scores.sum(dim=1, keepdim=True)).to(torch.bfloat16)
++    return indices.to(torch.int64), scores
++
++
++def _prefill_local_lists(indices):
++    """Per local expert, the (token ids, k slots) of its pairs in ascending token order (the list order the tilize
++    cores produce), and the per-expert counts."""
++    lists = []
++    counts = torch.zeros(_PREFILL_EXPERTS_PER_DEVICE, dtype=torch.int64)
++    for e in range(_PREFILL_EXPERTS_PER_DEVICE):
++        where = torch.nonzero(indices == e)  # row-major: ascending token
++        lists.append((where[:, 0].tolist(), where[:, 1].tolist()))
++        counts[e] = where.shape[0]
++    return lists, counts
++
++
++def _bf16_bits(tensor):
++    return ttnn.to_torch(tensor).contiguous().view(torch.int16)
++
++
++@torch.no_grad()
++def _run_moe_compute_local_output_prefill_test(
++    mesh_device,
++    tokens,
++    routing_case,
++    sentinel_output=False,
++    second_routing_case=None,
++):
++    arch = mesh_device.arch()
++    if arch not in (ttnn.device.Arch.WORMHOLE_B0, ttnn.device.Arch.BLACKHOLE):
++        pytest.skip(f"MoE compute single-card test: arch {arch} is not supported (only WH and BH).")
++    torch.manual_seed(2003)
++
++    hidden_size, N, k = _PREFILL_HIDDEN, _PREFILL_N, _PREFILL_K
++    experts_per_device, experts = _PREFILL_EXPERTS_PER_DEVICE, _PREFILL_EXPERTS
++    output_width_shard_dim = auto_output_width_shard_dim(hidden_size)
++    output_height_shard_dim = 1  # the 128-token form on an 8-bank ring; the local output path ignores it
++    num_layers = 1
++    layer_id = 0
++
++    indices, scores = _prefill_routing(routing_case, tokens)
++    golden_lists, golden_counts = _prefill_local_lists(indices)
++    golden_chunks = int(((golden_counts + _PREFILL_TOKENS_PER_CHUNK - 1) // _PREFILL_TOKENS_PER_CHUNK).sum())
++    logger.info(
++        f"Local output prefill: tokens {tokens}, routing {routing_case}: {int(golden_counts.sum())} local pairs, "
++        f"{int((golden_counts > 0).sum())} active experts, max count {int(golden_counts.max())}, {golden_chunks} chunks"
++    )
++
++    # Every device of a 1x4 line sees this mapping row: experts 0..127 here, the rest elsewhere.
++    expert_mapping = (torch.arange(experts) // experts_per_device).to(torch.uint16).reshape(1, experts)
++    tt_expert_mapping = ttnn.from_torch(
++        expert_mapping,
++        device=mesh_device,
++        layout=ttnn.ROW_MAJOR_LAYOUT,
++        dtype=ttnn.uint16,
++        memory_config=ttnn.L1_MEMORY_CONFIG,
++    )
++
++    hidden = torch.randn(tokens, hidden_size, dtype=torch.float32).to(torch.bfloat16)
++
++    w0_w1_shard_map, w2_shard_map, dram_core_range_set = get_weight_core_shard_maps(mesh_device, hidden_size, N)
++    torch_w0 = create_torch_w0(num_layers, experts_per_device, hidden_size, N)
++    torch_w1 = create_torch_w1(num_layers, experts_per_device, hidden_size, N)
++    torch_w2 = create_torch_w2(num_layers, experts_per_device, N, hidden_size)
++    w0_w1_mem_config, w2_mem_config, _, _ = get_weight_mem_configs(
++        num_layers, experts_per_device, hidden_size, N, w0_w1_shard_map, w2_shard_map, dram_core_range_set
++    )
++    tt_w0_w1, tt_w2 = _build_quantized_weight_tensors_cpu_prepare(
++        mesh_device,
++        torch_w0,
++        torch_w1,
++        torch_w2,
++        None,
++        None,
++        None,
++        num_layers,
++        experts_per_device,
++        hidden_size,
++        N,
++        False,
++        w0_w1_shard_map,
++        w2_shard_map,
++        w0_w1_mem_config,
++        w2_mem_config,
++    )
++
++    drain = ttnn.experimental.get_moe_tilize_drain_core(
++        mesh_device, output_height_shard_dim, output_width_shard_dim, hidden_size
++    )
++    drain_core = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(drain.x, drain.y), ttnn.CoreCoord(drain.x, drain.y))})
++
++    def upload_call_inputs(rows, row_indices, row_scores, output_fill=0.0):
++        num_rows = rows.shape[0]
++        tt_rows = ttnn.from_torch(
++            rows.reshape(1, num_rows, hidden_size),
++            device=mesh_device,
++            layout=ttnn.ROW_MAJOR_LAYOUT,
++            dtype=ttnn.bfloat16,
++            memory_config=ttnn.DRAM_MEMORY_CONFIG,
++        )
++        tt_indices = ttnn.from_torch(
++            row_indices.to(torch.int32).reshape(1, num_rows, k),
++            device=mesh_device,
++            layout=ttnn.ROW_MAJOR_LAYOUT,
++            dtype=ttnn.uint16,
++            memory_config=create_sharded_memory_config(drain_core, [num_rows, k], ttnn.uint16),
++        )
++        tt_scores = ttnn.from_torch(
++            row_scores.reshape(1, num_rows, k),
++            device=mesh_device,
++            layout=ttnn.ROW_MAJOR_LAYOUT,
++            dtype=ttnn.bfloat16,
++            memory_config=create_sharded_memory_config(drain_core, [num_rows, k], ttnn.bfloat16),
++        )
++        tt_output = ttnn.from_torch(
++            torch.full((k, num_rows, hidden_size), output_fill, dtype=torch.bfloat16),
++            device=mesh_device,
++            layout=ttnn.ROW_MAJOR_LAYOUT,
++            dtype=ttnn.bfloat16,
++            memory_config=ttnn.DRAM_MEMORY_CONFIG,
++        )
++        return tt_rows, tt_indices, tt_scores, tt_output
++
++    def run(tt_rows, tt_indices, tt_scores, tt_output, cluster_axis):
++        return ttnn.experimental.moe_compute(
++            tt_rows,
++            tt_indices,
++            tt_scores,
++            tt_expert_mapping,
++            tt_w0_w1,
++            tt_w2,
++            layer_id=layer_id,
++            output_height_shard_dim=output_height_shard_dim,
++            intermediate_size=N,
++            has_bias=False,
++            cluster_axis=cluster_axis,
++            output_memory_config=ttnn.DRAM_MEMORY_CONFIG,
++            optional_output_tensor=tt_output,
++            activation_type=MoEActivationFunction.SILU,
++            compute_only=False,
++        )
++
++    def fused_reference_bits(indices, scores):
++        # The fused local combine (cluster_axis=None on a 1x1 mesh, today's production slab form) over the same
++        # rows, 128 tokens per call, pages re-indexed k * T + t; its buffer starts zero, so unowned rows read zero.
++        reference_bits = []
++        for start in range(0, tokens, _PREFILL_REFERENCE_TOKENS):
++            stop = min(start + _PREFILL_REFERENCE_TOKENS, tokens)
++            call_inputs = upload_call_inputs(hidden[start:stop], indices[start:stop], scores[start:stop])
++            outputs = run(*call_inputs, cluster_axis=None)
++            reference_bits.append(_bf16_bits(outputs[5]))
++            for tensor in (outputs[0], outputs[1], outputs[2], outputs[4], *call_inputs):
++                ttnn.deallocate(tensor)
++        reference_bits = torch.cat(reference_bits, dim=1)
++        assert reference_bits.shape == (k, tokens, hidden_size)
++        return reference_bits
++
++    reference_bits = fused_reference_bits(indices, scores)
++    if sentinel_output:
++        # The caller's buffer holds a sentinel: the unowned rows keep it, the owned rows are the reference.
++        sentinel_bits = torch.tensor(1.0, dtype=torch.bfloat16).view(torch.int16)
++        unowned = (indices >= experts_per_device).t().unsqueeze(-1)  # [K, T, 1]
++        assert bool(unowned.any()), "the sentinel check needs unowned rows"
++        expected_bits = torch.where(unowned, sentinel_bits, reference_bits)
++    else:
++        expected_bits = reference_bits
++
++    # One local output call over all tokens (cluster_axis=0, extent 1 on a 1x1 mesh).
++    call_inputs = upload_call_inputs(hidden, indices, scores, output_fill=1.0 if sentinel_output else 0.0)
++    outputs = run(*call_inputs, cluster_axis=0)
++    assert len(outputs) == 6
++    assert outputs[5].buffer_address() == call_inputs[3].buffer_address(), "slot 5 must be the caller's output"
++    output_bits = _bf16_bits(outputs[5])
++
++    counts = ttnn.to_torch(outputs[0]).to(torch.int64)[0, :experts_per_device]
++    assert torch.equal(counts, golden_counts), f"per-expert counts differ from the routing histogram: {counts}"
++
++    packed = ttnn.to_torch(outputs[2]).flatten().to(torch.int64) & 0xFFFFFFFF
++    assert packed.numel() == token_list_page_words(tokens, k, experts_per_device), "packed page size"
++    starts = packed[: experts_per_device + 1].tolist()
++    assert starts == token_list_segment_starts(golden_counts.tolist()), "segment starts differ from the alignment rule"
++    decoded = decode_packed_token_lists(packed, experts_per_device, golden_counts.tolist())
++    for e, ((token_ids, k_slots), (golden_tokens, golden_k)) in enumerate(zip(decoded, golden_lists)):
++        assert token_ids.tolist() == golden_tokens, f"expert {e}: token ids differ"
++        assert k_slots.tolist() == golden_k, f"expert {e}: k slots differ"
++    logger.info(
++        f"Packed token lists: {starts[-1]} entries in {experts_per_device} segments, "
++        f"header {token_list_header_words(experts_per_device)} words"
++    )
++
++    def assert_bitwise(output_bits, expected_bits, indices, what):
++        mismatches = output_bits != expected_bits
++        if bool(mismatches.any()):
++            k_slot, t, _ = torch.nonzero(mismatches)[0].tolist()
++            expert = int(indices[t, k_slot])
++            rows_differing = int(mismatches.any(dim=-1).sum())
++            raise AssertionError(
++                f"{what} differs from the expected pages: {int(mismatches.sum())} of {mismatches.numel()} bf16 values "
++                f"in {rows_differing} rows, first at (k={k_slot}, t={t}) routed to expert {expert} "
++                f"({'local' if expert < experts_per_device else 'remote'})"
++            )
++
++    assert_bitwise(output_bits, expected_bits, indices, f"local output at {tokens} tokens")
++    logger.info(
++        f"Local output at {tokens} tokens: {k * tokens} pages bitwise equal to the "
++        f"128-token fused local combine ({golden_chunks} chunks in one call"
++        f"{'; sentinel rows checked' if sentinel_output else ''})"
++    )
++    for tensor in (outputs[0], outputs[1], outputs[2], outputs[4], *call_inputs):
++        ttnn.deallocate(tensor)
++
++    if second_routing_case is not None:
++        # The same program (a cache hit: same T, K, shapes) on another routing: the drain reuses its page, its
++        # staging slots and the pair lists without clearing them, every read bounded by this call's counts.
++        indices_b, scores_b = _prefill_routing(second_routing_case, tokens, seed=20260926)
++        reference_b = fused_reference_bits(indices_b, scores_b)
++        call_inputs = upload_call_inputs(hidden, indices_b, scores_b)
++        outputs = run(*call_inputs, cluster_axis=0)
++        assert_bitwise(_bf16_bits(outputs[5]), reference_b, indices_b, f"cached program on {second_routing_case}")
++        logger.info(f"Local output at {tokens} tokens, cached program, routing {second_routing_case}: bitwise")
++        for tensor in (outputs[0], outputs[1], outputs[2], outputs[4], *call_inputs):
++            ttnn.deallocate(tensor)
++
++
++@pytest.mark.parametrize(
++    "device_params",
++    [{"dispatch_core_axis": ttnn.DispatchCoreAxis.COL, "trace_region_size": 500000}],
++    indirect=True,
++)
++@pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
++@pytest.mark.parametrize(
++    "tokens, routing_case, sentinel_output, second_routing_case",
++    [
++        (128, "zipf", False, None),
++        (512, "zipf", False, None),
++        (2048, "zipf", False, "random_local"),
++        (2048, "zipf", True, None),
++        (99, "zipf", False, None),
++        (2050, "zipf", False, None),
++        (2048, "one_expert", False, None),
++        (2048, "uniform_local", False, None),
++        (2048, "random_local", False, None),
++        (2048, "no_local", False, None),
++        (2048, "no_local", True, None),
++    ],
++    ids=[
++        "128-zipf",
++        "512-zipf",
++        "2048-zipf-then-random_local",
++        "2048-zipf-sentinel",
++        "99-zipf",
++        "2050-zipf",
++        "2048-one_expert",
++        "2048-uniform_local",
++        "2048-random_local",
++        "2048-no_local",
++        "2048-no_local-sentinel",
++    ],
++)
++def test_moe_compute_single_card_local_output_prefill(
++    mesh_device, mesh_shape, tokens, routing_case, sentinel_output, second_routing_case
++):
++    """One local output call over a prefill slab's tokens (Qwen3.8-Flash-Next shape: hidden 2560, N 640, 128 of 512
++    experts local, K 10) writes the same pages as the fused local combine over the same rows in 128-token calls,
++    bitwise; the per-expert counts are the routing histogram and the packed token lists decode to the golden lists.
++    Cases: the natural-text shape at 128 / 512 / 2048 tokens and at counts the four tilize cores split unevenly (99,
++    2050); one expert taking every token (a 64-chunk segment); every slot local, uniform (the lists at capacity) and
++    random; and no local pair (an empty call). With a sentinel-filled caller buffer the rows nobody owns keep the
++    sentinel, the owned rows being the reference; one row re-runs the cached program on a second routing."""
++    _run_moe_compute_local_output_prefill_test(
++        mesh_device,
++        tokens,
++        routing_case,
++        sentinel_output=sentinel_output,
++        second_routing_case=second_routing_case,
++    )
++
++
+ def _height_sharded_rows_memory_config(buffer_type, num_rows, hidden_size, num_cores):
+     """[num_rows, hidden_size] row-major HEIGHT_SHARDED over num_cores cores in a row of the grid,
+     whole token rows per shard: every page is one 2 x H byte row, the same page rule as the
+@@ -1378,8 +1744,8 @@ def test_moe_compute_multi_device_local_axis(mesh_device, mesh_shape, expect_err
+     output at every device, on a mesh opened without a fabric config. The replicated token set
+     and identical routing metadata go to every device, each device computes its own expert
+     shard, every device's partial matches the golden rows its experts own, all outputs keep the
+-    replicated input topology, and a dim-0-sharded input is rejected. With ccl_knobs the Galaxy-style topology / num_links / mux
+-    range / cross-device semaphore are passed too and must be accepted and unused. The
++    replicated input topology, and a dim-0-sharded input or output is rejected. With ccl_knobs the Galaxy-style topology / num_links / mux
++    range / cross-device semaphore are passed too and must be accepted (no link, mux worker or semaphore is used). The
+     mesh_device fixture skips this on machines with fewer than four devices."""
+     if mesh_device.get_num_devices() < 2:
+         pytest.skip("multi-device local combine needs at least two devices")
+@@ -2312,7 +2678,10 @@ def _single_device(case, cluster_axis=None, **precision):
+     """One SingleDevice call (SingleCluster with cluster_axis=0) on each path with a fresh program cache: outputs 0-2
+     against the goldens and each other, and the combine outputs bitwise equal. Returns the combine outputs."""
+     res = {}
+-    for name, programs in (("expert_rows", 2), ("ring", 1)):
++    # On SingleCluster a forced expert_rows call still runs the ring (1 program, which the ring call then reuses from the
++    # program cache): the packed local output exists only there.
++    single_cluster = cluster_axis is not None
++    for name, programs in (("expert_rows", 1 if single_cluster else 2), ("ring", 0 if single_cluster else 1)):
+         with _kernel(name), _env(_ROW_TILES_ENV, 1):
+             out = case.new_combine_output()
+             outs, added = _programs_added(
+@@ -2322,10 +2691,14 @@ def _single_device(case, cluster_axis=None, **precision):
+             assert len(outs) == 6, f"a call with the combine must return 6 tensors, got {len(outs)}"
+             assert added == programs, f"{name} call compiled {added} programs, expected {programs}"
+             res[name] = ttnn.to_torch(outs[5]).reshape(case.top_k, case.tokens, case.hidden_size)
+-            res[name + "_outs"] = case.read(outs[:5], check=True)
++            # The packed local output has packed e_t lists and no activation rows or staged rows: only the combine
++            # output is compared there.
++            res[name + "_outs"] = case.read(outs[:5], check=cluster_axis is None)
+             ttnn.deallocate(outs[5])
+     got, want = res["expert_rows"].view(torch.int16), res["ring"].view(torch.int16)
+     assert torch.equal(got, want), f"combine outputs differ: {_mismatch(got, want)}"
++    if cluster_axis is not None:
++        return res
+     expert_rows, ring = res["expert_rows_outs"], res["ring_outs"]
+     _assert_metadata_equal(case, expert_rows, ring, "SingleDevice expert rows vs ring")
+     if case.buffered_rows():  # the combine outputs above already hold every row
+@@ -2479,9 +2852,9 @@ def test_moe_compute_expert_rows_single_device(mesh_device, mesh_shape):
+ 
+ @pytest.mark.parametrize("device_params", _EXPERT_ROWS_DEVICE_PARAMS, indirect=True)
+ @pytest.mark.parametrize("mesh_shape, mesh_device", [((1, 1), (1, 1))], indirect=["mesh_device"])
+-def test_moe_compute_expert_rows_single_cluster(mesh_device, mesh_shape):
+-    """SingleCluster (cluster_axis=0, an axis of extent 1) at T 1: the combine output is bitwise equal to the ring's and
+-    within 1 % rel L2 of the FP32 golden."""
++def test_moe_compute_expert_rows_single_cluster_takes_ring(mesh_device, mesh_shape):
++    """SingleCluster (cluster_axis=0, an axis of extent 1) at T 1: a forced expert_rows call runs the ring (1 program);
++    the combine output is bitwise equal to the ring's and within 1 % rel L2 of the FP32 golden."""
+     _skip_unless_supported_arch(mesh_device)
+     local_experts, tokens, top_k, intermediate_size, hidden_size, act, limit = _EXPERT_ROWS_SHAPES["flash_next_e128_t1"]
+     case = _Case(mesh_device, local_experts, tokens, top_k, intermediate_size, hidden_size, act=act, limit=limit)
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp
+index 8359445ffb6..f710d15ff11 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/dm1.cpp
+@@ -7,6 +7,7 @@
+ #include "api/dataflow/circular_buffer.h"
+ #include "api/dataflow/noc.h"
+ #include "api/dataflow/noc_semaphore.h"
++#include "api/core_local_mem.h"
+ #include "tt_metal/fabric/hw/inc/noc_addr.h"
+ #include "moe_ring_common.h"
+ 
+@@ -175,19 +176,22 @@ void kernel_main() {
+     const auto combine_semaphore_addr = get_semaphore(matmul_combine_sync_semaphore_id);
+ 
+     // LOCAL_OUTPUT geometry: this core's slice of every token row is output_width_tiles_core tiles of
+-    // the hidden dim starting at tile width_tile_base; the map scratch holds one e_t entry per token
+-    // of the current chunk.
++    // the hidden dim starting at tile width_tile_base; the map scratch holds one chunk of the expert's
++    // packed (k slot, token id) entries (moe_ring::token_list: one DRAM page, `token_list_header_words`
++    // of segment starts, then every expert's entries back to back; the segment starts follow from the
++    // per-expert counts, so they are recomputed here instead of read).
+     [[maybe_unused]] constexpr uint32_t total_tokens = get_named_compile_time_arg_val("total_tokens");
+-    [[maybe_unused]] constexpr uint32_t e_t_entry_size = get_named_compile_time_arg_val("e_t_entry_size");
+-    [[maybe_unused]] constexpr uint32_t e_t_entry_words = e_t_entry_size / sizeof(uint32_t);
+-    static_assert(e_t_entry_size >= 2 * sizeof(uint32_t), "an e_t entry holds the token id and the k slot");
++    [[maybe_unused]] constexpr uint32_t token_list_header_words = moe_ring::token_list::header_words(num_experts);
++    [[maybe_unused]] constexpr uint32_t token_list_chunk_bytes = tile_height * moe_ring::token_list::ENTRY_BYTES;
+     [[maybe_unused]] const uint32_t local_output_row_bytes = output_width_tiles_core * tile_width_size_bytes;
+     [[maybe_unused]] const uint32_t local_output_col_offset_bytes = width_tile_base * tile_width_size_bytes;
+     uint32_t local_output_map_addr = 0;
+     if constexpr (local_output) {
++        // The map is the L1 destination of a DRAM read: DRAM-aligned inside the CB (the CB has the slack).
++        constexpr uint32_t dram_alignment = get_named_compile_time_arg_val("dram_alignment");
+         CircularBuffer cb_local_output_map(get_named_compile_time_arg_val("local_output_map_cb_id"));
+         cb_local_output_map.reserve_back(1);
+-        local_output_map_addr = cb_local_output_map.get_write_ptr();
++        local_output_map_addr = (cb_local_output_map.get_write_ptr() + dram_alignment - 1) & ~(dram_alignment - 1);
+     }
+ 
+     //-------------------------------------------------------------------------
+@@ -291,6 +295,8 @@ void kernel_main() {
+     bool output_buffer_idx = 0;
+     // both sections of the double buffer are initially free
+     uint32_t combine_semaphore_val = 0;
++    // LOCAL_OUTPUT: start of the current expert's segment in the packed token lists (entries).
++    [[maybe_unused]] uint32_t token_list_segment_start = 0;
+     for (uint32_t expert_id = 0; expert_id < num_experts; ++expert_id) {
+         const uint32_t num_expert_chunks = NUM_CHUNKS_PER_EXPERT[expert_id];
+         const uint32_t active_tokens = NUM_TOKENS_PER_EXPERT[expert_id];
+@@ -312,16 +318,20 @@ void kernel_main() {
+         for (uint32_t chunk = 0; chunk < num_expert_chunks; ++chunk) {
+             const uint32_t num_tokens_block = std::min(tile_height, active_tokens - chunk * tile_height);
+             if constexpr (local_output) {
+-                // Fetch this chunk's (token id, k slot) e_t entries; the read completes under the ring
+-                // A2A below and is waited for right before the output writes. A core with an empty w2
+-                // slice (hidden_tiles < ring size) owns no output columns and neither reads nor writes.
++                // Fetch this chunk's packed (k slot, token id) entries: always a whole chunk (the page keeps
++                // one chunk of tail past the last segment); the read completes under the ring A2A below
++                // and is waited for right before the output writes. A core with an empty w2 slice
++                // (hidden_tiles < ring size) owns no output columns and neither reads nor writes.
+                 if (output_width_tiles_core > 0) {
+                     const auto e_t_accessor = TensorAccessor(LoArgs::e_t_args, e_t_addr);
+-                    noc_async_read(
+-                        e_t_accessor.get_noc_addr(expert_id, chunk * tile_height * e_t_entry_size, /*noc=*/1),
+-                        local_output_map_addr,
+-                        num_tokens_block * e_t_entry_size,
+-                        /*noc=*/1);
++                    const uint32_t chunk_entry =
++                        token_list_header_words + token_list_segment_start + chunk * tile_height;
++                    noc1_obj.async_read(
++                        e_t_accessor,
++                        CoreLocalMem<uint32_t>(local_output_map_addr),
++                        token_list_chunk_bytes,
++                        {.page_id = 0, .offset_bytes = chunk_entry * moe_ring::token_list::ENTRY_BYTES},
++                        {});
+                 }
+             }
+ 
+@@ -434,20 +444,22 @@ void kernel_main() {
+                 // page; this core's slice of it lands in page k * T + t of [k, T, H] at the core's
+                 // column offset. Non-posted writes; the flush before pop_front below frees the source.
+                 if (output_width_tiles_core > 0) {
+-                    noc_async_read_barrier(/*noc=*/1);
++                    noc1_obj.async_read_barrier();
+                     volatile tt_l1_ptr uint32_t* map =
+                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(local_output_map_addr);
+                     const auto output_accessor = TensorAccessor(LoArgs::out_args, local_output_addr);
+                     for (uint32_t bt = 0; bt < num_tokens_block; ++bt) {
+-                        const uint32_t token_id = map[bt * e_t_entry_words];
+-                        const uint32_t k_slot = map[bt * e_t_entry_words + 1];
+-                        const uint64_t dst_noc_addr = output_accessor.get_noc_addr(
+-                            k_slot * total_tokens + token_id, local_output_col_offset_bytes, /*noc=*/1);
+-                        noc_async_write(
+-                            source_base_l1_addr + bt * source_width_tiles * tile_width_size_bytes,
+-                            dst_noc_addr,
++                        const uint32_t entry = map[bt];
++                        const uint32_t token_id = moe_ring::token_list::entry_token(entry);
++                        const uint32_t k_slot = moe_ring::token_list::entry_k_slot(entry);
++                        noc1_obj.async_write(
++                            CoreLocalMem<uint8_t>(
++                                source_base_l1_addr + bt * source_width_tiles * tile_width_size_bytes),
++                            output_accessor,
+                             local_output_row_bytes,
+-                            /*noc=*/1);
++                            {},
++                            {.page_id = k_slot * total_tokens + token_id,
++                             .offset_bytes = local_output_col_offset_bytes});
+                     }
+                 }
+             } else {
+@@ -557,6 +569,11 @@ void kernel_main() {
+         //  local_output: every chunk's writes were flushed before pop_front; the commit of the
+         //  output is waited for once at the end.)
+         output_buffer_idx = !output_buffer_idx;
++        if constexpr (local_output) {
++            // Same segment rule as the tilize drain that packs the lists.
++            token_list_segment_start =
++                moe_ring::token_list::next_segment_start(token_list_segment_start, active_tokens);
++        }
+     }
+ 
+     if constexpr (!has_combine) {
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/moe_ring_common.h b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/moe_ring_common.h
+index 9440a53f8ce..c4a3ae1a5fa 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/moe_ring_common.h
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/moe_ring_common.h
+@@ -21,6 +21,8 @@ constexpr uint32_t div_up() {
+ }  // namespace detail
+ 
+ constexpr uint32_t W0_W1_TXNS_PER_BLOCK = 2;
++// Tokens per expert chunk: one tile row of activations (the kernels' "tokens_per_chunk" compile arg).
++constexpr uint32_t TOKENS_PER_CHUNK = 32;
+ // DRAM transaction sizes in tiles. The host picks one per shape (tiles_per_txn_for_shape) and passes it to the kernels
+ // as the "tiles_per_txn" compile arg; every block height derives from it (block_tiles_h, half_block_tiles_h).
+ constexpr uint32_t DEFAULT_TILES_PER_TXN = 14;  // 8,064 B BF4 (one Wormhole NoC packet); blocks 4 wide x 7 K rows
+@@ -311,4 +313,48 @@ struct MoeRingConfig {
+         "W2 blocks per expert must be the full iterations' blocks plus the half iteration's");
+ };
+ 
++//-----------------------------------------------------------------------------
++// Packed (token, k) lists of the local output path (tilize_reader / tilize_writer produce, dm1 consumes).
++//-----------------------------------------------------------------------------
++// One page: `header_words` words of segment starts (`offsets[0..experts_per_device]`, the rest padding), then the
++// entries of every local expert back to back, expert e's `count_e` entries at `offsets[e]`. An entry is
++// `(k_slot << TOKEN_BITS) | token_id`. Segment starts are aligned to SEGMENT_ALIGN_ENTRIES entries (64 B) so that
++// dm1's per-chunk read of `tokens_per_chunk` entries at `(header_words + offsets[e] + tokens_per_chunk * c) * 4` B
++// starts on a DRAM-aligned address; the capacity keeps one chunk of tail (the bound needs half of one) so that read
++// never leaves the page. Mirrored by tests/nightly/tg/ccl/moe/test_moe_compute_6U.py (token_list_*).
++namespace token_list {
++
++constexpr uint32_t TOKEN_BITS = 24;
++constexpr uint32_t TOKEN_MASK = (1u << TOKEN_BITS) - 1;
++constexpr uint32_t MAX_K_SLOTS = 1u << (32 - TOKEN_BITS);
++constexpr uint32_t SEGMENT_ALIGN_ENTRIES = 16;
++constexpr uint32_t ENTRY_BYTES = 4;
++// A producer's pair: word 0 the token id, word 1 the local expert index in the high half and the k slot in the low.
++constexpr uint32_t PAIR_BYTES = 8;
++constexpr uint32_t PAIR_EXPERT_SHIFT = 16;
++
++constexpr uint32_t pack_entry(uint32_t token_id, uint32_t k_slot) { return (k_slot << TOKEN_BITS) | token_id; }
++constexpr uint32_t entry_token(uint32_t entry) { return entry & TOKEN_MASK; }
++constexpr uint32_t entry_k_slot(uint32_t entry) { return entry >> TOKEN_BITS; }
++
++constexpr uint32_t align_entries(uint32_t entries) {
++    return detail::div_up(entries, SEGMENT_ALIGN_ENTRIES) * SEGMENT_ALIGN_ENTRIES;
++}
++// Start of the segment after one that starts at `start` and holds `count` entries.
++constexpr uint32_t next_segment_start(uint32_t start, uint32_t count) { return align_entries(start + count); }
++constexpr uint32_t header_words(uint32_t experts_per_device) { return align_entries(experts_per_device + 1); }
++// Every (token, k slot) is listed at most once; every segment may carry SEGMENT_ALIGN_ENTRIES - 1 entries of padding.
++constexpr uint32_t entry_capacity(
++    uint32_t tokens, uint32_t selected_experts_k, uint32_t experts_per_device, uint32_t tokens_per_chunk) {
++    return align_entries(tokens * selected_experts_k + (SEGMENT_ALIGN_ENTRIES - 1) * experts_per_device) +
++           tokens_per_chunk;
++}
++constexpr uint32_t page_words(
++    uint32_t tokens, uint32_t selected_experts_k, uint32_t experts_per_device, uint32_t tokens_per_chunk) {
++    return header_words(experts_per_device) +
++           entry_capacity(tokens, selected_experts_k, experts_per_device, tokens_per_chunk);
++}
++
++}  // namespace token_list
++
+ }  // namespace moe_ring
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_reader.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_reader.cpp
+index 89bffaa9f5c..73d6060e8bc 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_reader.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_reader.cpp
+@@ -11,6 +11,7 @@
+ #include "api/dataflow/noc_semaphore.h"
+ #include "ttnn/cpp/ttnn/operations/ccl/common/kernels/moe_utils.hpp"
+ #include "api/tensor/noc_traits.h"
++#include "moe_ring_common.h"
+ 
+ using namespace ttnn::operations::ccl::common;
+ 
+@@ -363,10 +364,15 @@ void kernel_main() {
+     // When compute_only=1, the fused selective_reduce_combine path is bypassed and no combine
+     // kernels run on combine cores. Skip the metadata-ready signal to combine cores.
+     constexpr bool compute_only = get_named_compile_time_arg_val("compute_only") == 1;
+-    // When local_output=1 (moe_compute SingleCluster) there are no combine kernels either, and
+-    // moe_compute's dm1 reads the e_t tensor (token id + k slot per entry) for its output rows as
+-    // soon as metadata_ready releases it, so the drain publishes that tensor before the release.
++    // When local_output=1 (moe_compute SingleCluster) there are no combine kernels either: no activation rows are
++    // built and the expert -> token lists are packed (moe_ring::token_list) from per-RISC pair lists (NCRISC c_9,
++    // BRISC c_10; the non-drain cores' lists staged on the drain in c_12) by the drain, which publishes the page
++    // before releasing the matmul cores: dm1 reads it for its output rows.
++    // TODO(#60614): move the packed mapping into selective_reduce_combine and drop the activations tensor.
+     constexpr bool local_output = get_named_compile_time_arg_val("local_output") == 1;
++    [[maybe_unused]] constexpr uint32_t pairs_capacity_bytes = get_named_compile_time_arg_val("pairs_capacity_bytes");
++    [[maybe_unused]] constexpr uint32_t token_list_header_words =
++        moe_ring::token_list::header_words(experts_per_device);
+ 
+     Semaphore<> partial_metadata_ready_sem(partial_metadata_ready_semaphore_id);
+     Semaphore<> metadata_ready_sem(metadata_ready_semaphore_id);
+@@ -481,9 +487,14 @@ void kernel_main() {
+             {.offset_bytes = i * aligned_mapping_page_size});
+     }
+ 
+-    cb_expert_activation.reserve_back(tokens);
+-    init_expert_activation_buffer_async<selected_experts_k, tokens, experts_per_device, l1_alignment>(
+-        noc_obj, cb_expert_activation);
++    if constexpr (!local_output) {
++        cb_expert_activation.reserve_back(tokens);
++        init_expert_activation_buffer_async<selected_experts_k, tokens, experts_per_device, l1_alignment>(
++            noc_obj, cb_expert_activation);
++    } else {
++        // c_9 holds NCRISC's pair list on this path.
++        cb_expert_activation.reserve_back(one_page);
++    }
+ 
+     // ========== NON-DRAIN CORES: Read indices/scores from drain core ==========
+     // IMPORTANT: This must happen BEFORE pushing mapping_tensor_cb_id, since BRISC waits on that
+@@ -526,7 +537,9 @@ void kernel_main() {
+ 
+     // Now safe to signal BRISC - all data is in place
+     cb_mapping_tensor.push_back(mapping_pages);
+-    cb_expert_activation.push_back(tokens);
++    if constexpr (!local_output) {
++        cb_expert_activation.push_back(tokens);
++    }
+ 
+     // DEBUG: print_expert_activation_buffer<experts_per_device, l1_alignment>(cb_expert_activation, 0, tokens);
+ 
+@@ -571,7 +584,10 @@ void kernel_main() {
+ 
+     const uint32_t indices_base = cb_indices_tensor.get_read_ptr();
+     const uint32_t scores_base = cb_scores_tensor.get_read_ptr();
++    // Under local_output c_9 is NCRISC's pair list (moe_ring::token_list::PAIR_BYTES per hit), not activation rows.
+     const uint32_t expert_activation_base = cb_expert_activation.get_write_ptr();
++    const uint32_t ncrisc_pairs_base = expert_activation_base;
++    [[maybe_unused]] uint32_t ncrisc_num_pairs = 0;
+ 
+     // Cache source_device_mapping - only changes every tokens_per_device tokens
+     // Reduces mapping loads from 512 to 16 (dispatch_devices)
+@@ -614,26 +630,35 @@ void kernel_main() {
+             // Now check if it's one of our local experts
+             for (uint32_t e = 0; e < local_expert_count; e++) {
+                 if (selected_expert == local_expert_ids[e]) {
+-                    // First activation for this token - set up pointer and write token id
+-                    if (!activated) {
+-                        expert_activation_l1_ptr = reinterpret_cast<uint32_t*>(
+-                            expert_activation_base + num_activated_tokens * aligned_activation_row_bytes);
+-                        expert_activation_l1_ptr[0] = t;
+-                        activated = true;
++                    if constexpr (local_output) {
++                        // Pair list in arrival order (the drain scatters it into expert e's packed segment).
++                        uint32_t* pair = reinterpret_cast<uint32_t*>(
++                            ncrisc_pairs_base + ncrisc_num_pairs * moe_ring::token_list::PAIR_BYTES);
++                        pair[0] = t;
++                        pair[1] = (e << moe_ring::token_list::PAIR_EXPERT_SHIFT) | k;
++                        ncrisc_num_pairs++;
++                    } else {
++                        // First activation for this token - set up pointer and write token id
++                        if (!activated) {
++                            expert_activation_l1_ptr = reinterpret_cast<uint32_t*>(
++                                expert_activation_base + num_activated_tokens * aligned_activation_row_bytes);
++                            expert_activation_l1_ptr[0] = t;
++                        }
++
++                        // Write k-index and score for this expert
++                        expert_activation_l1_ptr[1 + e] = k;
++                        expert_activation_l1_ptr[1 + experts_per_device + e] = static_cast<uint32_t>(token_scores[k]);
++
++                        // Write to e_t buffer (16B aligned entries for NOC DMA compatibility): word 0 is
++                        // the token id (every consumer; the -1 sentinel), word 1 the token's k slot for
++                        // this expert (moe_compute's LOCAL_OUTPUT writer). Merges copy whole entries.
++                        const uint32_t e_t_offset =
++                            (e * (tokens + 1) + num_activated_tokens_per_expert[e]) * e_t_entry_size;
++                        uint32_t* e_t_entry = reinterpret_cast<uint32_t*>(e_t_buffer_base + e_t_offset);
++                        e_t_entry[0] = t;
++                        e_t_entry[1] = k;
+                     }
+-
+-                    // Write k-index and score for this expert
+-                    expert_activation_l1_ptr[1 + e] = k;
+-                    expert_activation_l1_ptr[1 + experts_per_device + e] = static_cast<uint32_t>(token_scores[k]);
+-
+-                    // Write to e_t buffer (16B aligned entries for NOC DMA compatibility): word 0 is
+-                    // the token id (every consumer; the -1 sentinel), word 1 the token's k slot for
+-                    // this expert (moe_compute's LOCAL_OUTPUT writer). Merges copy whole entries.
+-                    const uint32_t e_t_offset =
+-                        (e * (tokens + 1) + num_activated_tokens_per_expert[e]) * e_t_entry_size;
+-                    uint32_t* e_t_entry = reinterpret_cast<uint32_t*>(e_t_buffer_base + e_t_offset);
+-                    e_t_entry[0] = t;
+-                    e_t_entry[1] = k;
++                    activated = true;
+                     num_activated_tokens_per_expert[e]++;
+ 
+                     break;  // Each k can only match one local expert, no need to check others
+@@ -652,76 +677,93 @@ void kernel_main() {
+     volatile tt_l1_ptr uint32_t* brisc_counts =
+         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_brisc_expert_counts.get_read_ptr());
+ 
+-    // Wait for BRISC's e_t buffer to be ready
++    // Wait for BRISC's e_t buffer (its pair list under local_output) to be ready
+     cb_brisc_e_t.wait_front(one_page);
+     const uint32_t brisc_e_t_buffer_base = cb_brisc_e_t.get_read_ptr();
+ 
+-    // Wait for BRISC's expert_activation buffer and count
+-    cb_brisc_activated_count.wait_front(one_page);
+-    uint32_t brisc_activated_count =
+-        *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_brisc_activated_count.get_read_ptr());
+-    cb_brisc_expert_activation.wait_front(one_page);
+-    const uint32_t brisc_expert_activation_base = cb_brisc_expert_activation.get_read_ptr();
++    // Under local_output the pair lists stay where they are: the counts are merged here and the lists are
++    // scattered (drain) or pushed to the drain (non-drain) below.
++    [[maybe_unused]] uint32_t brisc_num_pairs = 0;
++    if constexpr (local_output) {
++        for (uint32_t e = 0; e < experts_per_device; e++) {
++            const uint32_t brisc_count = brisc_counts[e];
++            brisc_num_pairs += brisc_count;
++            num_activated_tokens_per_expert[e] += brisc_count;
++        }
++    } else {
++        // Wait for BRISC's expert_activation buffer and count
++        cb_brisc_activated_count.wait_front(one_page);
++        uint32_t brisc_activated_count =
++            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_brisc_activated_count.get_read_ptr());
++        cb_brisc_expert_activation.wait_front(one_page);
++        const uint32_t brisc_expert_activation_base = cb_brisc_expert_activation.get_read_ptr();
++
++        // Merge BRISC's e_t buffer entries into main e_t buffer using NOC DMA
++        // For each expert: copy BRISC's tokens after NCRISC's tokens
++        for (uint32_t e = 0; e < experts_per_device; e++) {
++            uint32_t ncrisc_count = num_activated_tokens_per_expert[e];
++            uint32_t brisc_count = brisc_counts[e];
++
++            if (brisc_count > 0) {
++                // Source: BRISC's e_t buffer for expert e (16B aligned entries)
++                uint32_t brisc_e_t_src_addr = brisc_e_t_buffer_base + e * brisc_tokens_capacity * e_t_entry_size;
+ 
+-    // Merge BRISC's e_t buffer entries into main e_t buffer using NOC DMA
+-    // For each expert: copy BRISC's tokens after NCRISC's tokens
+-    for (uint32_t e = 0; e < experts_per_device; e++) {
+-        uint32_t ncrisc_count = num_activated_tokens_per_expert[e];
+-        uint32_t brisc_count = brisc_counts[e];
++                // Destination: main e_t buffer, after NCRISC's entries (16B aligned entries)
++                uint32_t e_t_dst_addr = e_t_buffer_base + (e * (tokens + 1) + ncrisc_count) * e_t_entry_size;
+ 
+-        if (brisc_count > 0) {
+-            // Source: BRISC's e_t buffer for expert e (16B aligned entries)
+-            uint32_t brisc_e_t_src_addr = brisc_e_t_buffer_base + e * brisc_tokens_capacity * e_t_entry_size;
++                // Use NOC DMA for L1-to-L1 copy (local loopback)
++                // Device 2.0 migration: legacy primitive retained: get_noc_addr(local_l1_addr) is used
++                // to form a self-loopback NoC source for local L1->L1 copy
++                uint64_t src_noc_addr = get_noc_addr(brisc_e_t_src_addr);
++                noc_async_read(src_noc_addr, e_t_dst_addr, brisc_count * e_t_entry_size);
++            }
+ 
+-            // Destination: main e_t buffer, after NCRISC's entries (16B aligned entries)
+-            uint32_t e_t_dst_addr = e_t_buffer_base + (e * (tokens + 1) + ncrisc_count) * e_t_entry_size;
++            // Update total count for this expert
++            num_activated_tokens_per_expert[e] = ncrisc_count + brisc_count;
++        }
+ 
+-            // Use NOC DMA for L1-to-L1 copy (local loopback)
++        // Merge BRISC's expert_activation buffer using NOC DMA
++        // Copy all of BRISC's activated rows after NCRISC's activated rows
++        if (brisc_activated_count > 0) {
++            uint32_t expert_activation_dst_addr =
++                expert_activation_base + num_activated_tokens * aligned_activation_row_bytes;
+             // Device 2.0 migration: legacy primitive retained: get_noc_addr(local_l1_addr) is used
+             // to form a self-loopback NoC source for local L1->L1 copy
+-            uint64_t src_noc_addr = get_noc_addr(brisc_e_t_src_addr);
+-            noc_async_read(src_noc_addr, e_t_dst_addr, brisc_count * e_t_entry_size);
++            uint64_t brisc_activation_src_noc_addr = get_noc_addr(brisc_expert_activation_base);
++            noc_async_read(
++                brisc_activation_src_noc_addr,
++                expert_activation_dst_addr,
++                brisc_activated_count * aligned_activation_row_bytes);
+         }
+ 
+-        // Update total count for this expert
+-        num_activated_tokens_per_expert[e] = ncrisc_count + brisc_count;
+-    }
+-
+-    // Merge BRISC's expert_activation buffer using NOC DMA
+-    // Copy all of BRISC's activated rows after NCRISC's activated rows
+-    if (brisc_activated_count > 0) {
+-        uint32_t expert_activation_dst_addr =
+-            expert_activation_base + num_activated_tokens * aligned_activation_row_bytes;
+-        // Device 2.0 migration: legacy primitive retained: get_noc_addr(local_l1_addr) is used
+-        // to form a self-loopback NoC source for local L1->L1 copy
+-        uint64_t brisc_activation_src_noc_addr = get_noc_addr(brisc_expert_activation_base);
+-        noc_async_read(
+-            brisc_activation_src_noc_addr,
+-            expert_activation_dst_addr,
+-            brisc_activated_count * aligned_activation_row_bytes);
+-    }
++        // Wait for all NOC DMA copies to complete
++        noc_obj.async_read_barrier();
+ 
+-    // Wait for all NOC DMA copies to complete
+-    noc_obj.async_read_barrier();
+-
+-    // Update total activated token count to include BRISC's tokens
+-    num_activated_tokens += brisc_activated_count;
++        // Update total activated token count to include BRISC's tokens
++        num_activated_tokens += brisc_activated_count;
+ 
+-    // Pop BRISC's CBs (cleanup)
+-    cb_brisc_expert_counts.pop_front(one_page);
+-    cb_brisc_e_t.pop_front(one_page);
+-    cb_brisc_expert_activation.pop_front(one_page);
+-    cb_brisc_activated_count.pop_front(one_page);
++        // Pop BRISC's CBs (cleanup)
++        cb_brisc_expert_counts.pop_front(one_page);
++        cb_brisc_e_t.pop_front(one_page);
++        cb_brisc_expert_activation.pop_front(one_page);
++        cb_brisc_activated_count.pop_front(one_page);
++    }
+ 
+-    // The drain writes the consolidated e_t buffer to the e_t output tensor, one page per expert.
++    // The drain writes the consolidated e_t buffer to the e_t output tensor: one page per expert, or under
++    // local_output the used part of the packed page (segment starts + entries).
++    [[maybe_unused]] uint32_t packed_bytes_used = 0;
+     auto write_e_t_output = [&]() {
+-        for (uint32_t e = 0; e < experts_per_device; ++e) {
+-            noc_obj.async_write(
+-                cb_e_t,
+-                e_t_output_tensor_addr_gen,
+-                e_t_output_page_size,
+-                {.offset_bytes = e * e_t_output_page_size},
+-                {.page_id = e});
++        if constexpr (local_output) {
++            noc_obj.async_write(cb_e_t, e_t_output_tensor_addr_gen, packed_bytes_used, {}, {.page_id = 0});
++        } else {
++            for (uint32_t e = 0; e < experts_per_device; ++e) {
++                noc_obj.async_write(
++                    cb_e_t,
++                    e_t_output_tensor_addr_gen,
++                    e_t_output_page_size,
++                    {.offset_bytes = e * e_t_output_page_size},
++                    {.page_id = e});
++            }
+         }
+     };
+ 
+@@ -729,8 +771,67 @@ void kernel_main() {
+     // Non-drain cores: send counts to drain and wait for consolidated buffer
+     // Drain core: receive from non-drain, consolidate, multicast
+     if (is_drain_tilize_core) {
+-        // ========== Step 5: Drain receives counts from non-drain cores and consolidates ==========
+-        if (num_tilize_cores > 1) {
++        if constexpr (local_output) {
++            // ========== Step 5 (packed lists): every producer's counts, the segment starts, one scatter pass
++            // ========== Remote records: [counts[experts_per_device], NCRISC pairs, BRISC pairs]; their pair lists were
++            // pushed into this core's staging CB (two slots per non-drain core) before partial_metadata_ready was
++            // raised.
++            // Indexed by tilize core (entry 0, this core, unused).
++            uint32_t remote_ncrisc_pairs[num_tilize_cores];
++            uint32_t remote_brisc_pairs[num_tilize_cores];
++            if (num_tilize_cores > 1) {
++                partial_metadata_ready_sem.wait(num_tilize_cores - 1);
++                const uint32_t remote_counts_base = cb_remote_counts.get_read_ptr();
++                for (uint32_t core_idx = 1; core_idx < num_tilize_cores; core_idx++) {
++                    volatile tt_l1_ptr uint32_t* record = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
++                        remote_counts_base + (core_idx - 1) * remote_counts_entry_size);
++                    for (uint32_t e = 0; e < experts_per_device; e++) {
++                        num_activated_tokens_per_expert[e] += record[e];
++                    }
++                    remote_ncrisc_pairs[core_idx] = record[experts_per_device];
++                    remote_brisc_pairs[core_idx] = record[experts_per_device + 1];
++                }
++            }
++
++            // Segment starts (the page header), then the scatter. The header words double as the scatter cursors
++            // and are restored to the starts afterwards.
++            uint32_t* segment_start = reinterpret_cast<uint32_t*>(e_t_buffer_base);
++            uint32_t* entries = segment_start + token_list_header_words;
++            segment_start[0] = 0;
++            for (uint32_t e = 0; e < experts_per_device; e++) {
++                segment_start[e + 1] =
++                    moe_ring::token_list::next_segment_start(segment_start[e], num_activated_tokens_per_expert[e]);
++            }
++            auto scatter_pairs = [&](uint32_t list_base, uint32_t num_pairs) {
++                const uint32_t* pair = reinterpret_cast<const uint32_t*>(list_base);
++                for (uint32_t i = 0; i < num_pairs; i++, pair += moe_ring::token_list::PAIR_BYTES / sizeof(uint32_t)) {
++                    const uint32_t e = pair[1] >> moe_ring::token_list::PAIR_EXPERT_SHIFT;
++                    const uint32_t k = pair[1] & ((1u << moe_ring::token_list::PAIR_EXPERT_SHIFT) - 1);
++                    entries[segment_start[e]++] = moe_ring::token_list::pack_entry(pair[0], k);
++                }
++            };
++            // Producer order = the dense merge's concatenation order: this core's NCRISC then BRISC half, then each
++            // non-drain core's two halves in core order. Each list is in ascending token order, so every segment is.
++            scatter_pairs(ncrisc_pairs_base, ncrisc_num_pairs);
++            scatter_pairs(brisc_e_t_buffer_base, brisc_num_pairs);
++            if (num_tilize_cores > 1) {
++                // the staging CB exists only with non-drain cores
++                const uint32_t staging_base = cb_brisc_expert_activation.get_write_ptr();
++                for (uint32_t core_idx = 1; core_idx < num_tilize_cores; core_idx++) {
++                    const uint32_t slot = staging_base + (core_idx - 1) * 2 * pairs_capacity_bytes;
++                    scatter_pairs(slot, remote_ncrisc_pairs[core_idx]);
++                    scatter_pairs(slot + pairs_capacity_bytes, remote_brisc_pairs[core_idx]);
++                }
++            }
++            for (uint32_t e = 0; e < experts_per_device; e++) {
++                segment_start[e] -= num_activated_tokens_per_expert[e];
++            }
++            packed_bytes_used = (token_list_header_words + segment_start[experts_per_device]) * sizeof(uint32_t);
++
++            cb_brisc_expert_counts.pop_front(one_page);
++            cb_brisc_e_t.pop_front(one_page);
++        } else if (num_tilize_cores > 1) {
++            // ========== Step 5: Drain receives counts from non-drain cores and consolidates ==========
+             // Wait for all non-drain cores to send their counts
+             partial_metadata_ready_sem.wait(num_tilize_cores - 1);
+ 
+@@ -802,12 +903,14 @@ void kernel_main() {
+             noc_obj.async_read_barrier();
+         }
+ 
+-        // cap off e_t buffer with -1 (now includes merged counts, 16B aligned entries)
+-        for (uint32_t e = 0; e < experts_per_device; e++) {
+-            uint32_t e_t_buffer_addr = cb_e_t.get_write_ptr() + e * (tokens + 1) * e_t_entry_size;
+-            uint32_t* e_t_sentinel_ptr =
+-                reinterpret_cast<uint32_t*>(e_t_buffer_addr + num_activated_tokens_per_expert[e] * e_t_entry_size);
+-            *e_t_sentinel_ptr = static_cast<uint32_t>(-1);
++        if constexpr (!local_output) {
++            // cap off e_t buffer with -1 (now includes merged counts, 16B aligned entries)
++            for (uint32_t e = 0; e < experts_per_device; e++) {
++                uint32_t e_t_buffer_addr = cb_e_t.get_write_ptr() + e * (tokens + 1) * e_t_entry_size;
++                uint32_t* e_t_sentinel_ptr =
++                    reinterpret_cast<uint32_t*>(e_t_buffer_addr + num_activated_tokens_per_expert[e] * e_t_entry_size);
++                *e_t_sentinel_ptr = static_cast<uint32_t>(-1);
++            }
+         }
+ 
+         // Push per-expert token counts to CB for writer to read
+@@ -826,20 +929,24 @@ void kernel_main() {
+         *reinterpret_cast<uint32_t*>(cb_total_chunks.get_write_ptr()) = total_chunks;
+         cb_total_chunks.push_back(one_page);
+ 
+-        // ========== Write expert_activation buffer to DRAM ==========
+-        // Write to DRAM: activated rows (num_activated_tokens) rows
+-        uint32_t expert_activation_write_size = num_activated_tokens * aligned_activation_row_bytes;
+-        uint64_t expert_activation_dram_addr = expert_activation_output_tensor_addr_gen.get_noc_addr(0);
+-        if (num_activated_tokens > 0) {
+-            // Device 2.0 migration: legacy primitive retained: dst is a precomposed uint64_t DRAM
+-            // NoC address from get_noc_addr(0, accessor)
+-            noc_async_write(expert_activation_base, expert_activation_dram_addr, expert_activation_write_size);
++        if constexpr (!local_output) {
++            // ========== Write expert_activation buffer to DRAM ==========
++            // Write to DRAM: activated rows (num_activated_tokens) rows
++            uint32_t expert_activation_write_size = num_activated_tokens * aligned_activation_row_bytes;
++            uint64_t expert_activation_dram_addr = expert_activation_output_tensor_addr_gen.get_noc_addr(0);
++            if (num_activated_tokens > 0) {
++                // Device 2.0 migration: legacy primitive retained: dst is a precomposed uint64_t DRAM
++                // NoC address from get_noc_addr(0, accessor)
++                noc_async_write(expert_activation_base, expert_activation_dram_addr, expert_activation_write_size);
++            }
++            // Barrier for this write is at the very end of the kernel
+         }
+-        // Barrier for this write is at the very end of the kernel
+ 
+         // DEBUG: print_e_t_buffer<experts_per_device, tokens, e_t_entry_size>(cb_e_t);
+ 
+-        // Multicast e_t buffer, per_expert_counts, and total_chunks to non-drain-sync cores
++        // Multicast e_t buffer (the used part of the packed page under local_output), per_expert_counts, and
++        // total_chunks to non-drain-sync cores
++        const uint32_t e_t_mcast_bytes = local_output ? packed_bytes_used : e_t_buffer_total_size;
+         if (num_tilize_cores > 1) {
+             uint32_t e_t_cb_read_ptr = cb_e_t.get_read_ptr();
+             uint32_t per_expert_total_tokens_cb_read_ptr = cb_per_expert_total_tokens.get_read_ptr();
+@@ -867,7 +974,7 @@ void kernel_main() {
+             // with precomposed uint64_t multicast destination address; Noc::async_write_multicast does
+             // not take a raw uint64_t multicast destination
+             noc_async_write_multicast(
+-                e_t_cb_read_ptr, e_t_mcast_addr, e_t_buffer_total_size, tilize_bounding_box_num_cores - 1);
++                e_t_cb_read_ptr, e_t_mcast_addr, e_t_mcast_bytes, tilize_bounding_box_num_cores - 1);
+ 
+             // Multicast per_expert_counts to all tilize cores
+             // Device 2.0 migration: legacy primitive retained: see above
+@@ -961,7 +1068,32 @@ void kernel_main() {
+         for (uint32_t e = 0; e < experts_per_device; e++) {
+             counts_ptr[e] = num_activated_tokens_per_expert[e];
+         }
+-        counts_ptr[experts_per_device] = num_activated_tokens;
++        if constexpr (local_output) {
++            // The record carries both pair-list lengths, and the lists go into the drain's staging slots for this
++            // core (CBs sit at the same address on every tilize core), ahead of the same barrier and signal.
++            counts_ptr[experts_per_device] = ncrisc_num_pairs;
++            counts_ptr[experts_per_device + 1] = brisc_num_pairs;
++            const uint32_t staging_slot =
++                cb_brisc_expert_activation.get_write_ptr() + (tilize_core_idx - 1) * 2 * pairs_capacity_bytes;
++            const uint32_t list_bytes[2] = {
++                ncrisc_num_pairs * moe_ring::token_list::PAIR_BYTES,
++                brisc_num_pairs * moe_ring::token_list::PAIR_BYTES};
++            const uint32_t list_base[2] = {ncrisc_pairs_base, brisc_e_t_buffer_base};
++            for (uint32_t half = 0; half < 2; half++) {
++                if (list_bytes[half] > 0) {
++                    noc_obj.async_write(
++                        CoreLocalMem<uint32_t>(list_base[half]),
++                        UnicastEndpoint{},
++                        list_bytes[half],
++                        {},
++                        {.noc_x = drain_core_noc_x,
++                         .noc_y = drain_core_noc_y,
++                         .addr = staging_slot + half * pairs_capacity_bytes});
++                }
++            }
++        } else {
++            counts_ptr[experts_per_device] = num_activated_tokens;
++        }
+ 
+         // Write counts to drain core's remote_counts_cb
+         noc_obj.async_write(
+@@ -971,6 +1103,10 @@ void kernel_main() {
+             {},
+             {.noc_x = drain_core_noc_x, .noc_y = drain_core_noc_y, .addr = local_counts_addr + remote_counts_offset});
+         noc_obj.async_write_barrier();
++        if constexpr (local_output) {
++            cb_brisc_expert_counts.pop_front(one_page);
++            cb_brisc_e_t.pop_front(one_page);
++        }
+ 
+         // Signal drain core via semaphore increment
+         partial_metadata_ready_sem.up(noc_obj, drain_core_noc_x, drain_core_noc_y, 1);
+@@ -1023,11 +1159,15 @@ void kernel_main() {
+     // std::max(num_activated_tokens_per_expert[0], num_activated_tokens_per_expert[1]));
+ 
+     // ========== ALL CORES: Read activated tokens from sparse buffer and pack into tilize input CB ==========
+-    // The e_t buffer contains sparse token IDs for each expert, with 16B aligned entries
++    // The e_t buffer contains sparse token IDs for each expert, with 16B aligned entries; under local_output it is
++    // the packed page (segment starts, then 4-B entries whose low bits are the token id).
++    const uint32_t* packed_segment_start = reinterpret_cast<const uint32_t*>(e_t_buffer_base);
++    const uint32_t* packed_entries = packed_segment_start + token_list_header_words;
+     uint32_t num_chunks_sent = 0;
+     for (uint32_t e = 0; e < experts_per_device; e++) {
+         uint32_t num_tokens = num_activated_tokens_per_expert[e];
+         uint32_t e_t_expert_addr = e_t_buffer_base + e * (tokens + 1) * e_t_entry_size;
++        const uint32_t* packed_segment = packed_entries + packed_segment_start[e];
+ 
+         // Process tokens in chunks of tokens_per_chunk
+         for (uint32_t chunk_start = 0; chunk_start < num_tokens; chunk_start += tokens_per_chunk) {
+@@ -1037,8 +1177,13 @@ void kernel_main() {
+ 
+             // Read each activated token from the sparse input buffer
+             for (uint32_t i = 0; i < tokens_in_chunk; i++) {
+-                // Get sparse token ID from e_t buffer (16B aligned entries)
+-                uint32_t token_id = *reinterpret_cast<uint32_t*>(e_t_expert_addr + (chunk_start + i) * e_t_entry_size);
++                // Get sparse token ID from e_t buffer (16B aligned entries) or the packed segment
++                uint32_t token_id;
++                if constexpr (local_output) {
++                    token_id = moe_ring::token_list::entry_token(packed_segment[chunk_start + i]);
++                } else {
++                    token_id = *reinterpret_cast<uint32_t*>(e_t_expert_addr + (chunk_start + i) * e_t_entry_size);
++                }
+                 // read the token from the input tensor at the tilize subtoken offset and size
+                 noc_obj.async_read(
+                     input_tensor_addr_gen,
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_writer.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_writer.cpp
+index d3041c9fa41..69996eaa1be 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_writer.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/kernels/tilize_writer.cpp
+@@ -10,6 +10,7 @@
+ #include "api/core_local_mem.h"
+ #include "api/dataflow/noc_semaphore.h"
+ #include "ttnn/cpp/ttnn/operations/ccl/common/kernels/moe_utils.hpp"
++#include "moe_ring_common.h"
+ 
+ using namespace ttnn::operations::ccl::common;
+ 
+@@ -185,6 +186,10 @@ void kernel_main() {
+         get_named_compile_time_arg_val("previous_chunk_sent_semaphore_id");
+     constexpr uint32_t initial_gather_semaphore_id = get_named_compile_time_arg_val("initial_gather_semaphore_id");
+ 
++    // When local_output=1 (moe_compute SingleCluster) no combine reads the routing: BRISC keeps its (token, expert,
++    // k slot) hits as a pair list (moe_ring::token_list) for the drain's packed lists and builds no activation rows.
++    constexpr bool local_output = get_named_compile_time_arg_val("local_output") == 1;
++
+     Semaphore<> matmul_chunk_available_sem(matmul_chunk_available_semaphore_id);
+     Semaphore<> tilize_chunk_ready_sem(tilize_chunk_ready_semaphore_id);
+     Semaphore<> matmul_chunk_ready_sem(matmul_chunk_ready_semaphore_id);
+@@ -220,19 +225,19 @@ void kernel_main() {
+     [[maybe_unused]] uint32_t per_expert_total_tokens_output_tensor_address =
+         get_arg_val<uint32_t>(rt_args_idx++);  // 4 not used by writer
+     [[maybe_unused]] uint32_t expert_activation_output_address =
+-        get_arg_val<uint32_t>(rt_args_idx++);                                                 // 5 - not used by writer
+-    [[maybe_unused]] uint32_t e_t_output_address = get_arg_val<uint32_t>(rt_args_idx++);      // 6 - not used by writer
+-    bool is_drain_tilize_core = (bool)get_arg_val<uint32_t>(rt_args_idx++);                   // 7
+-    bool is_secondary_mcaster = (bool)get_arg_val<uint32_t>(rt_args_idx++);                   // 8
+-    uint32_t initial_mcast_gather_core_nox_x = get_arg_val<uint32_t>(rt_args_idx++);          // 9
+-    uint32_t initial_mcast_gather_core_nox_y = get_arg_val<uint32_t>(rt_args_idx++);          // 10
+-    uint32_t global_subtoken_offset = get_arg_val<uint32_t>(rt_args_idx++);                   // 11
+-    uint32_t mcast_group_subtoken_offset = get_arg_val<uint32_t>(rt_args_idx++);              // 12
+-    uint32_t mcast_group_subtoken_size = get_arg_val<uint32_t>(rt_args_idx++);                // 13
+-    uint32_t subtoken_size = get_arg_val<uint32_t>(rt_args_idx++);                            // 14
+-    uint32_t core_token_start = get_arg_val<uint32_t>(rt_args_idx++);                         // 15
+-    uint32_t core_token_end = get_arg_val<uint32_t>(rt_args_idx++);                           // 16
+-    [[maybe_unused]] uint32_t tilize_core_idx = get_arg_val<uint32_t>(rt_args_idx++);         // 17 - not used by writer
++        get_arg_val<uint32_t>(rt_args_idx++);                                             // 5 - not used by writer
++    [[maybe_unused]] uint32_t e_t_output_address = get_arg_val<uint32_t>(rt_args_idx++);  // 6 - not used by writer
++    bool is_drain_tilize_core = (bool)get_arg_val<uint32_t>(rt_args_idx++);               // 7
++    bool is_secondary_mcaster = (bool)get_arg_val<uint32_t>(rt_args_idx++);               // 8
++    uint32_t initial_mcast_gather_core_nox_x = get_arg_val<uint32_t>(rt_args_idx++);      // 9
++    uint32_t initial_mcast_gather_core_nox_y = get_arg_val<uint32_t>(rt_args_idx++);      // 10
++    uint32_t global_subtoken_offset = get_arg_val<uint32_t>(rt_args_idx++);               // 11
++    uint32_t mcast_group_subtoken_offset = get_arg_val<uint32_t>(rt_args_idx++);          // 12
++    uint32_t mcast_group_subtoken_size = get_arg_val<uint32_t>(rt_args_idx++);            // 13
++    uint32_t subtoken_size = get_arg_val<uint32_t>(rt_args_idx++);                        // 14
++    uint32_t core_token_start = get_arg_val<uint32_t>(rt_args_idx++);                     // 15
++    uint32_t core_token_end = get_arg_val<uint32_t>(rt_args_idx++);                       // 16
++    [[maybe_unused]] uint32_t tilize_core_idx = get_arg_val<uint32_t>(rt_args_idx++);     // 17 - not used by writer
+ 
+     // Constants
+     constexpr uint32_t one_page = 1;
+@@ -292,22 +297,26 @@ void kernel_main() {
+         }
+     }
+ 
+-    // Reserve BRISC's e_t buffer (single page contains all experts' token lists)
++    // Reserve BRISC's e_t buffer (single page contains all experts' token lists; under local_output its pair list)
+     cb_brisc_e_t.reserve_back(one_page);
+     const uint32_t brisc_e_t_buffer_base = cb_brisc_e_t.get_write_ptr();
+-
+-    // Reserve BRISC's expert_activation buffer (single page contains all activation rows)
+-    cb_brisc_expert_activation.reserve_back(one_page);
+-    const uint32_t brisc_expert_activation_base = cb_brisc_expert_activation.get_write_ptr();
+-
+-    // Initialize BRISC's expert_activation buffer with sentinel values (selected_experts_k)
+-    for (uint32_t row = 0; row < brisc_tokens_capacity; row++) {
+-        uint32_t* row_ptr =
+-            reinterpret_cast<uint32_t*>(brisc_expert_activation_base + row * aligned_activation_row_bytes);
+-        row_ptr[0] = 0;  // token_id placeholder
+-        for (uint32_t e = 0; e < experts_per_device; e++) {
+-            row_ptr[1 + e] = selected_experts_k;      // sentinel for k-index
+-            row_ptr[1 + experts_per_device + e] = 0;  // score placeholder
++    [[maybe_unused]] uint32_t brisc_num_pairs = 0;
++
++    [[maybe_unused]] uint32_t brisc_expert_activation_base = 0;
++    if constexpr (!local_output) {
++        // Reserve BRISC's expert_activation buffer (single page contains all activation rows)
++        cb_brisc_expert_activation.reserve_back(one_page);
++        brisc_expert_activation_base = cb_brisc_expert_activation.get_write_ptr();
++
++        // Initialize BRISC's expert_activation buffer with sentinel values (selected_experts_k)
++        for (uint32_t row = 0; row < brisc_tokens_capacity; row++) {
++            uint32_t* row_ptr =
++                reinterpret_cast<uint32_t*>(brisc_expert_activation_base + row * aligned_activation_row_bytes);
++            row_ptr[0] = 0;  // token_id placeholder
++            for (uint32_t e = 0; e < experts_per_device; e++) {
++                row_ptr[1 + e] = selected_experts_k;      // sentinel for k-index
++                row_ptr[1 + experts_per_device + e] = 0;  // score placeholder
++            }
+         }
+     }
+ 
+@@ -344,7 +353,7 @@ void kernel_main() {
+         const uint16_t* token_scores = reinterpret_cast<const uint16_t*>(scores_base + t * aligned_scores_page_size);
+ 
+         // Track if this token is activated for any local expert
+-        uint32_t* brisc_activation_l1_ptr = nullptr;
++        [[maybe_unused]] uint32_t* brisc_activation_l1_ptr = nullptr;
+         bool activated = false;
+ 
+         for (uint32_t k = 0; k < selected_experts_k; k++) {
+@@ -358,26 +367,37 @@ void kernel_main() {
+             // Check if it's one of our local experts
+             for (uint32_t e = 0; e < local_expert_count; e++) {
+                 if (selected_expert == local_expert_ids[e]) {
+-                    // First activation for this token - set up pointer and write token id
+-                    if (!activated) {
+-                        brisc_activation_l1_ptr = reinterpret_cast<uint32_t*>(
+-                            brisc_expert_activation_base + brisc_num_activated_tokens * aligned_activation_row_bytes);
+-                        brisc_activation_l1_ptr[0] = t;
+-                        activated = true;
++                    if constexpr (local_output) {
++                        // Pair list in arrival order (the drain scatters it into expert e's packed segment).
++                        uint32_t* pair = reinterpret_cast<uint32_t*>(
++                            brisc_e_t_buffer_base + brisc_num_pairs * moe_ring::token_list::PAIR_BYTES);
++                        pair[0] = t;
++                        pair[1] = (e << moe_ring::token_list::PAIR_EXPERT_SHIFT) | k;
++                        brisc_num_pairs++;
++                    } else {
++                        // First activation for this token - set up pointer and write token id
++                        if (!activated) {
++                            brisc_activation_l1_ptr = reinterpret_cast<uint32_t*>(
++                                brisc_expert_activation_base +
++                                brisc_num_activated_tokens * aligned_activation_row_bytes);
++                            brisc_activation_l1_ptr[0] = t;
++                        }
++
++                        // Write k-index and score for this expert
++                        brisc_activation_l1_ptr[1 + e] = k;
++                        brisc_activation_l1_ptr[1 + experts_per_device + e] = static_cast<uint32_t>(token_scores[k]);
++
++                        // Write to BRISC's e_t buffer (16B aligned entries): word 0 token id, word 1 the
++                        // token's k slot for this expert (same entry format as the NCRISC buffer; the
++                        // merge copies whole entries).
++                        const uint32_t brisc_e_t_offset =
++                            (e * brisc_tokens_capacity + brisc_num_tokens_per_expert[e]) * e_t_entry_size;
++                        uint32_t* brisc_e_t_entry =
++                            reinterpret_cast<uint32_t*>(brisc_e_t_buffer_base + brisc_e_t_offset);
++                        brisc_e_t_entry[0] = t;
++                        brisc_e_t_entry[1] = k;
+                     }
+-
+-                    // Write k-index and score for this expert
+-                    brisc_activation_l1_ptr[1 + e] = k;
+-                    brisc_activation_l1_ptr[1 + experts_per_device + e] = static_cast<uint32_t>(token_scores[k]);
+-
+-                    // Write to BRISC's e_t buffer (16B aligned entries): word 0 token id, word 1 the
+-                    // token's k slot for this expert (same entry format as the NCRISC buffer; the
+-                    // merge copies whole entries).
+-                    const uint32_t brisc_e_t_offset =
+-                        (e * brisc_tokens_capacity + brisc_num_tokens_per_expert[e]) * e_t_entry_size;
+-                    uint32_t* brisc_e_t_entry = reinterpret_cast<uint32_t*>(brisc_e_t_buffer_base + brisc_e_t_offset);
+-                    brisc_e_t_entry[0] = t;
+-                    brisc_e_t_entry[1] = k;
++                    activated = true;
+                     brisc_num_tokens_per_expert[e]++;
+                     break;
+                 }
+@@ -389,11 +409,13 @@ void kernel_main() {
+         }
+     }
+ 
+-    // Push BRISC's e_t buffer (no -1 cap needed, NCRISC will cap final merged buffer)
++    // Push BRISC's e_t buffer (no -1 cap needed, NCRISC will cap final merged buffer) or its pair list
+     cb_brisc_e_t.push_back(one_page);
+ 
+-    // Push BRISC's expert_activation buffer
+-    cb_brisc_expert_activation.push_back(one_page);
++    if constexpr (!local_output) {
++        // Push BRISC's expert_activation buffer
++        cb_brisc_expert_activation.push_back(one_page);
++    }
+ 
+     // Push BRISC's per-expert counts to CB for NCRISC to read
+     cb_brisc_expert_counts.reserve_back(one_page);
+@@ -403,10 +425,12 @@ void kernel_main() {
+     }
+     cb_brisc_expert_counts.push_back(one_page);
+ 
+-    // Push BRISC's activated token count
+-    cb_brisc_activated_count.reserve_back(one_page);
+-    *reinterpret_cast<uint32_t*>(cb_brisc_activated_count.get_write_ptr()) = brisc_num_activated_tokens;
+-    cb_brisc_activated_count.push_back(one_page);
++    if constexpr (!local_output) {
++        // Push BRISC's activated token count
++        cb_brisc_activated_count.reserve_back(one_page);
++        *reinterpret_cast<uint32_t*>(cb_brisc_activated_count.get_write_ptr()) = brisc_num_activated_tokens;
++        cb_brisc_activated_count.push_back(one_page);
++    }
+ 
+     // Wait for reader to push per-expert token counts (includes merged NCRISC + BRISC counts)
+     cb_per_expert_total_tokens.wait_front(1);
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_device_operation.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_device_operation.cpp
+index c02897ab214..0f55e07be4f 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_device_operation.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_device_operation.cpp
+@@ -20,8 +20,10 @@
+ 
+ #include <tt-umd/types/arch.hpp>
+ 
++#include <algorithm>
+ #include <array>
+ #include <cmath>
++#include <limits>
+ #include <utility>
+ 
+ namespace ttnn::experimental::prim {
+@@ -138,10 +140,47 @@ void MoEComputeDeviceOperation::validate_on_program_cache_miss(
+     const auto combine_token_parallel_cores = args.num_token_parallel_cores;
+     const auto combine_data_parallel_cores = args.num_data_parallel_cores;
+ 
+-    // make sure the shared L1 buffer is sufficiently large enough to contain all output tokens
+-    const auto max_tokens = detail::TOKEN_SIZE * combine_data_parallel_cores * combine_token_parallel_cores;
+-    TT_FATAL(
+-        max_tokens >= total_tokens, "Too many tokens in input, got: {} but expected max: {}", total_tokens, max_tokens);
++    if (args.path == MoEComputePath::SingleCluster) {
++        // Nothing is staged in the combine cores' L1 on this path and the tilize cores keep the routing as packed
++        // (token, k slot) lists (moe_ring::token_list), so the token count is bounded by the entry format, not by
++        // the shared buffer.
++        const auto select_experts_k = tensor_args.tilize_expert_indices_tensor.logical_shape()[-1];
++        TT_FATAL(
++            total_tokens <= moe_ring::token_list::TOKEN_MASK + 1,
++            "moe_compute over a mesh axis of extent 1 packs the token id into {} bits; got {} tokens",
++            moe_ring::token_list::TOKEN_BITS,
++            total_tokens);
++        TT_FATAL(
++            select_experts_k <= moe_ring::token_list::MAX_K_SLOTS,
++            "moe_compute over a mesh axis of extent 1 packs the k slot into {} bits; got k = {}",
++            32 - moe_ring::token_list::TOKEN_BITS,
++            select_experts_k);
++        // The packed page and the pair lists (two RISC halves of div_up(T, 2) x k pairs, staged together on the
++        // drain) are sized in 32 bits. Bound them in 64 bits so that a token count times k too large to represent
++        // is refused here instead of wrapping into an undersized buffer.
++        const uint32_t experts_per_device = tensor_args.matmul_w0_w1_tensor.logical_shape()[2];
++        const uint64_t num_pairs = uint64_t{total_tokens} * select_experts_k;
++        const uint64_t page_bytes = (uint64_t{moe_ring::token_list::header_words(experts_per_device)} + num_pairs +
++                                     uint64_t{moe_ring::token_list::SEGMENT_ALIGN_ENTRIES} * (experts_per_device + 1) +
++                                     moe_ring::TOKENS_PER_CHUNK) *
++                                    moe_ring::token_list::ENTRY_BYTES;
++        const uint64_t staged_pair_lists_bytes = (num_pairs + select_experts_k) * moe_ring::token_list::PAIR_BYTES +
++                                                 2 * tt::tt_metal::hal::get_l1_alignment();
++        TT_FATAL(
++            std::max(page_bytes, staged_pair_lists_bytes) <= std::numeric_limits<uint32_t>::max(),
++            "moe_compute over a mesh axis of extent 1 keeps {} tokens x k = {} as packed (token, k) lists, which would "
++            "need more than 4 GiB",
++            total_tokens,
++            select_experts_k);
++    } else {
++        // make sure the shared L1 buffer is sufficiently large enough to contain all output tokens
++        const auto max_tokens = detail::TOKEN_SIZE * combine_data_parallel_cores * combine_token_parallel_cores;
++        TT_FATAL(
++            max_tokens >= total_tokens,
++            "Too many tokens in input, got: {} but expected max: {}",
++            total_tokens,
++            max_tokens);
++    }
+ 
+     // Mode-specific validation of combine_params and optional_output_tensor.
+     // - ComputeOnly: no combine_params, no optional_output_tensor (5 outputs).
+@@ -180,7 +219,8 @@ void MoEComputeDeviceOperation::validate_on_program_cache_miss(
+                 args.combine_params->local_combine,
+                 "path=SingleDevice requires combine_params->local_combine to be true");
+         } else if (args.path == MoEComputePath::SingleCluster) {
+-            // The CCL knobs are accepted and unused on this path; num_links keeps its range check.
++            // No fabric runs on this path. The CCL knobs keep their checks (num_links > 0, Linear or Ring), and
++            // the worker placement still avoids mux_core_range_set.
+             TT_FATAL(args.combine_params->num_links > 0, "num_links must be greater than 0");
+             TT_FATAL(
+                 mesh_shape[args.combine_params->axis] == 1,
+@@ -477,6 +517,29 @@ MoEComputeDeviceOperation::spec_return_value_t MoEComputeDeviceOperation::comput
+     const auto output_spec = ttnn::experimental::prim::SelectiveReduceCombineDeviceOperation::compute_output_specs(
+         args.combine_params.value(), combine_tensor_args);
+ 
++    if (args.path == MoEComputePath::SingleCluster) {
++        // No combine reads the routing on this path: output 1 is a one-page placeholder and output 2 the packed
++        // token-list page (moe_ring::token_list) dm1 fetches one chunk at a time; neither scales L1 with the tokens.
++        const auto placeholder_row_words = l1_alignment / sizeof(uint32_t);
++        const auto tilize_expert_activation_placeholder_spec = TensorSpec(
++            ttnn::Shape({1, placeholder_row_words}),
++            TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), ttnn::DRAM_MEMORY_CONFIG));
++        const auto select_experts_k = tensor_args.tilize_expert_indices_tensor.logical_shape()[-1];
++        const auto packed_token_list_spec = TensorSpec(
++            ttnn::Shape(
++                {1,
++                 moe_ring::token_list::page_words(
++                     total_tokens, select_experts_k, experts_per_device, moe_ring::TOKENS_PER_CHUNK)}),
++            TensorLayout(DataType::UINT32, PageConfig(Layout::ROW_MAJOR), ttnn::DRAM_MEMORY_CONFIG));
++        return {
++            tilize_per_expert_total_tokens_spec,
++            tilize_expert_activation_placeholder_spec,
++            packed_token_list_spec,
++            tilize_output_spec,
++            matmul_output_spec,
++            output_spec};
++    }
++
+     return {
+         tilize_per_expert_total_tokens_spec,
+         tilize_expert_activation_spec,
+@@ -685,8 +748,8 @@ std::vector<ttnn::Tensor> moe_compute(
+     } else if (!compute_only) {
+         // An axis of extent 1 has nothing to combine (SingleCluster: dm1 writes the final output), so
+         // skip link discovery and the fabric topology lookup, both of which need an initialized
+-        // fabric context that a mesh opened without a fabric config lacks. Explicit CCL options are
+-        // accepted and unused there; num_links is still checked > 0 below.
++        // fabric context that a mesh opened without a fabric config lacks. Explicit CCL options keep
++        // their checks there (num_links > 0, Linear or Ring) and the placement still avoids the mux range.
+         const bool axis_has_neighbours = !single_cluster;
+         // The local output leaves one partial per mesh coordinate that the caller sums, so a
+         // shared expert would be counted once per coordinate.
+@@ -694,6 +757,19 @@ std::vector<ttnn::Tensor> moe_compute(
+             axis_has_neighbours || num_shared_experts_per_device.value_or(0) == 0,
+             "moe_compute over a mesh axis of extent 1 writes a local output and does not support shared experts; "
+             "run them separately and add their partial before the cross-device reduction");
++        // Every coordinate writes its partial into a whole [k, T, H] output, and the outputs take the inputs'
++        // replicated topology (compute_output_topologies), so a caller's output must be replicated too. Checked
++        // here, before launch: by the time the device op validates, a sharded tensor already carries the
++        // replicated label.
++        if (single_cluster && optional_output_tensor.has_value() && mesh_device->num_devices() > 1) {
++            for (const auto& placement : optional_output_tensor->tensor_topology().placements()) {
++                TT_FATAL(
++                    std::holds_alternative<tt::tt_metal::distributed::MeshMapperConfig::Replicate>(placement),
++                    "moe_compute over a mesh axis of extent 1 on a multi-device mesh requires a fully replicated "
++                    "optional_output_tensor topology (every coordinate writes its partial into a whole [k, tokens, "
++                    "hidden] buffer)");
++            }
++        }
+         // see #27196 for potential limitations
+         const uint32_t resolved_num_links = num_links.value_or(
+             axis_has_neighbours ? ttnn::operations::ccl::common::get_num_links(*mesh_device, *cluster_axis) : 1);
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_device_operation_types.hpp b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_device_operation_types.hpp
+index 32e699cefaf..ac4c2cbfc1c 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_device_operation_types.hpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_device_operation_types.hpp
+@@ -31,7 +31,8 @@ namespace ttnn::experimental::prim {
+ //   multi-device mesh the token set and its routing metadata must be replicated and every
+ //   coordinate writes only the rows of its own experts, like the combine; a caller that sums the
+ //   partials across the other axis passes a zeroed output tensor. Returns 6 tensors like
+-//   FullCcl, but slot 4 (the staged matmul output) is not written: nothing is staged.
++//   FullCcl, but slot 4 (the staged matmul output) is not written: nothing is staged; slots 1 and 2
++//   are a placeholder and the packed (token, k) lists (moe_ring::token_list).
+ //   `combine_params` only describes the output (k, tokens, hidden, memory config, axis).
+ // - `ComputeOnly` bypasses the combine path: no combine cores allocated, no fabric setup,
+ //   no global semaphores; op emits 5 tensors instead of 6 (matmul_output is the final output).
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp
+index 872ff0f9826..8e70a841cf5 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_compute_program_factory.cpp
+@@ -108,7 +108,12 @@ get_cores(
+     uint32_t bh_ring_size,
+     const tt::tt_metal::CoreRangeSet& mux_core_range_set) {
+     const auto selection = ttnn::operations::ccl::common::select_moe_compute_cores(
+-        mesh_device, combine_token_parallel_cores, combine_data_parallel_cores, hidden_size, mux_core_range_set, bh_ring_size);
++        mesh_device,
++        combine_token_parallel_cores,
++        combine_data_parallel_cores,
++        hidden_size,
++        mux_core_range_set,
++        bh_ring_size);
+ 
+     return {
+         selection.tilize_cores,
+@@ -658,16 +663,38 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+         std::max(tilize_units_per_core_work_group_1, tilize_units_per_core_work_group_2) *
+         tilize_subtoken_bytes_aligned;
+ 
+-    constexpr uint32_t tokens_per_chunk = 32;  // Hardcoding for now, can adjust when tiny tiles support added
++    constexpr uint32_t tokens_per_chunk = moe_ring::TOKENS_PER_CHUNK;
+ 
+-    // e_t buffer entry size must be 16B aligned for NOC DMA during BRISC->NCRISC merge
+-    push_cb(
+-        desc,
+-        e_t_cb_id,
+-        tilize_core_range_set,
+-        tilize_e_t_output_page_size,
+-        experts_per_device,  // number of experts on the device
+-        tilize_e_t_output_data_format);
++    // Per-token L1 on the tilize cores: the fused-combine paths keep dense token lists and activation rows (about
++    // 36 B per token per local expert, 4.6 KB at 128 experts); the local output path keeps pair lists (c_9 NCRISC,
++    // c_10 BRISC), the non-drain cores' lists staged on the drain (c_12) and the packed page (c_7,
++    // moe_ring::token_list), which admits a whole prefill slab.
++    uint32_t pairs_capacity_bytes = 0;
++    if (local_output) {
++        // The last tilize core takes the remainder of the token split (the runtime args below); each RISC
++        // processes half of its core's range.
++        const uint32_t max_tokens_per_tilize_core = tokens - (tilize_num_cores - 1) * (tokens / tilize_num_cores);
++        pairs_capacity_bytes = tt::align(
++            tt::div_up(max_tokens_per_tilize_core, 2) * selected_experts_k * moe_ring::token_list::PAIR_BYTES,
++            l1_alignment);
++        const uint32_t page_words =
++            moe_ring::token_list::page_words(tokens, selected_experts_k, experts_per_device, tokens_per_chunk);
++        TT_FATAL(
++            tilize_e_t_output_page_size == page_words * sizeof(uint32_t),
++            "moe_compute: the packed token-list page is {} B, the kernels expect {} words",
++            tilize_e_t_output_page_size,
++            page_words);
++        push_cb(desc, e_t_cb_id, tilize_core_range_set, tilize_e_t_output_page_size, 1, tilize_e_t_output_data_format);
++    } else {
++        // e_t buffer entry size must be 16B aligned for NOC DMA during BRISC->NCRISC merge
++        push_cb(
++            desc,
++            e_t_cb_id,
++            tilize_core_range_set,
++            tilize_e_t_output_page_size,
++            experts_per_device,  // number of experts on the device
++            tilize_e_t_output_data_format);
++    }
+ 
+     // Assume indices tensor is sharded in L1
+     push_cb(
+@@ -711,26 +738,6 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+         tokens_per_chunk,
+         tilize_input_data_format);
+ 
+-    push_cb(
+-        desc,
+-        expert_activation_cb_id,
+-        tilize_core_range_set,
+-        static_cast<uint32_t>(tt::align((2 * experts_per_device + 1) * sizeof(uint32_t), l1_alignment)),
+-        tokens,
+-        tt::DataFormat::UInt32);
+-
+-    // BRISC's e_t buffer for parallel metadata processing
+-    // BRISC processes the second half of tokens (tokens/2 to tokens)
+-    // Single page containing all experts' token lists, each with capacity ceil(tokens/2)
+-    // Uses same 16B entry alignment as main e_t buffer for NOC DMA compatibility
+-    push_cb(
+-        desc,
+-        brisc_e_t_cb_id,
+-        tilize_core_range_set,
+-        tt::div_up(tokens, 2) * l1_alignment * experts_per_device,  // full buffer, ceil(tokens/2) 16B entries/expert
+-        1,
+-        tt::DataFormat::UInt32);
+-
+     // BRISC's per-expert token counts to communicate to NCRISC
+     // Single page containing counts for all experts
+     push_cb(
+@@ -741,32 +748,72 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+         1,
+         tt::DataFormat::UInt32);
+ 
+-    // BRISC's expert activation buffer - same format as main expert_activation buffer
+-    // [token_id, k_indices[experts_per_device], scores[experts_per_device]] per activated token
+-    // Single page containing all activation rows (max ceil(tokens/2))
+-    uint32_t brisc_activation_row_size = tt::align((2 * experts_per_device + 1) * sizeof(uint32_t), l1_alignment);
+-    push_cb(
+-        desc,
+-        brisc_expert_activation_cb_id,
+-        tilize_core_range_set,
+-        brisc_activation_row_size * tt::div_up(tokens, 2),  // full buffer in one page
+-        1,
+-        tt::DataFormat::UInt32);
++    // Each non-drain core's record for the drain: its per-expert counts and an activated-token count, or under
++    // local_output its per-expert counts and both pair-list lengths; 16B aligned per core's data.
++    const uint32_t counts_per_remote_core = experts_per_device + (local_output ? 2 : 1);
++    const uint32_t remote_counts_entry_size = tt::align(counts_per_remote_core * sizeof(uint32_t), l1_alignment);
+ 
+-    // BRISC's activated token count (single uint32_t to communicate to NCRISC)
+-    push_cb(
+-        desc,
+-        brisc_activated_count_cb_id,
+-        tilize_core_range_set,
+-        static_cast<uint32_t>(sizeof(uint32_t)),
+-        1,
+-        tt::DataFormat::UInt32);
++    if (local_output) {
++        // Pair lists: NCRISC's (c_9) and BRISC's (c_10), one page each.
++        for (const auto pairs_cb_id : {expert_activation_cb_id, brisc_e_t_cb_id}) {
++            push_cb(desc, pairs_cb_id, tilize_core_range_set, pairs_capacity_bytes, 1, tt::DataFormat::UInt32);
++        }
++        // Staging on the drain: the two lists of every non-drain core (one page per core); the remote cores write
++        // it directly, like the counts record.
++        if (tilize_num_cores > 1) {
++            push_cb(
++                desc,
++                brisc_expert_activation_cb_id,
++                tilize_core_range_set,
++                2 * pairs_capacity_bytes,
++                tilize_num_cores - 1,
++                tt::DataFormat::UInt32);
++        }
++    } else {
++        push_cb(
++            desc,
++            expert_activation_cb_id,
++            tilize_core_range_set,
++            static_cast<uint32_t>(tt::align((2 * experts_per_device + 1) * sizeof(uint32_t), l1_alignment)),
++            tokens,
++            tt::DataFormat::UInt32);
+ 
+-    // CB for receiving counts from non-drain tilize cores (only used on drain core)
+-    // Each non-drain core sends: [e_t_count_expert0, e_t_count_expert1, activated_count]
+-    // Layout: 3 values per core × (tilize_num_cores - 1) cores, 16B aligned per core's data
+-    uint32_t counts_per_remote_core = experts_per_device + 1;  // e_t counts + activated count
+-    uint32_t remote_counts_entry_size = tt::align(counts_per_remote_core * sizeof(uint32_t), l1_alignment);
++        // BRISC's e_t buffer for parallel metadata processing
++        // BRISC processes the second half of tokens (tokens/2 to tokens)
++        // Single page containing all experts' token lists, each with capacity ceil(tokens/2)
++        // Uses same 16B entry alignment as main e_t buffer for NOC DMA compatibility
++        push_cb(
++            desc,
++            brisc_e_t_cb_id,
++            tilize_core_range_set,
++            tt::div_up(tokens, 2) * l1_alignment *
++                experts_per_device,  // full buffer, ceil(tokens/2) 16B entries/expert
++            1,
++            tt::DataFormat::UInt32);
++
++        // BRISC's expert activation buffer - same format as main expert_activation buffer
++        // [token_id, k_indices[experts_per_device], scores[experts_per_device]] per activated token
++        // Single page containing all activation rows (max ceil(tokens/2))
++        uint32_t brisc_activation_row_size = tt::align((2 * experts_per_device + 1) * sizeof(uint32_t), l1_alignment);
++        push_cb(
++            desc,
++            brisc_expert_activation_cb_id,
++            tilize_core_range_set,
++            brisc_activation_row_size * tt::div_up(tokens, 2),  // full buffer in one page
++            1,
++            tt::DataFormat::UInt32);
++
++        // BRISC's activated token count (single uint32_t to communicate to NCRISC)
++        push_cb(
++            desc,
++            brisc_activated_count_cb_id,
++            tilize_core_range_set,
++            static_cast<uint32_t>(sizeof(uint32_t)),
++            1,
++            tt::DataFormat::UInt32);
++    }
++
++    // CB for receiving the records from non-drain tilize cores (only used on drain core)
+     push_cb(
+         desc,
+         remote_counts_cb_id,
+@@ -838,11 +885,14 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+         push_cb(desc, index, matmul_core_range_set, bytes_per_tile, tiles_per_cb, data_format);
+     }
+ 
+-    // LOCAL_OUTPUT: dm1's per-chunk copy of the current expert's e_t entries (one 16-B entry per
+-    // token: word 0 token id, word 1 k slot). c_9 is free on the matmul cores (c_8 is the bias ones tile).
++    // LOCAL_OUTPUT: dm1's per-chunk copy of the current expert's packed entries (one 4-B (k slot, token id)
++    // entry per token, a whole chunk per read), read from the e_t output page in DRAM: the L1 destination of a
++    // DRAM read must be DRAM-aligned, so the CB carries one alignment of slack and dm1 aligns inside it. c_9 is
++    // free on the matmul cores (c_8 is the bias ones tile).
+     constexpr uint32_t local_output_map_cb_id = tt::CBIndex::c_9;
+     if (local_output) {
+-        const uint32_t map_bytes = tokens_per_chunk * l1_alignment;
++        const uint32_t map_bytes =
++            tt::align(tokens_per_chunk * moe_ring::token_list::ENTRY_BYTES, dram_alignment) + dram_alignment;
+         push_cb(
+             desc,
+             local_output_map_cb_id,
+@@ -1007,9 +1057,11 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+ 
+         // Bypass selective_reduce_combine path entirely (1=skip combine semaphore inc/wait/set).
+         {"compute_only", args.path == MoEComputePath::ComputeOnly ? 1u : 0u},
+-        // SingleCluster: no combine kernels either; the drain publishes the e_t tensor (token id + k
+-        // slot per entry) before releasing the matmul cores, since dm1 reads it for its output rows.
+-        {"local_output", local_output ? 1u : 0u}};
++        // SingleCluster: no combine kernels either; the drain packs the expert -> token lists (moe_ring::token_list)
++        // and publishes them before releasing the matmul cores, since dm1 reads them for its output
++        // rows. pairs_capacity_bytes sizes one RISC's pair list (a staging slot on the drain).
++        {"local_output", local_output ? 1u : 0u},
++        {"pairs_capacity_bytes", pairs_capacity_bytes}};
+ 
+     std::vector<uint32_t> tilize_compile_time_args = {};
+     tt::tt_metal::TensorAccessorArgs(tilize_input_tensor.buffer()).append_to(tilize_compile_time_args);
+@@ -1238,7 +1290,7 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+         tt::tt_metal::TensorAccessorArgs(*tensor->buffer()).append_to(matmul_compile_time_args);
+     }
+     if (local_output) {
+-        // LOCAL_OUTPUT: dm1 reads the e_t pages and writes the final output. Accessor args follow the
++        // LOCAL_OUTPUT: dm1 reads the packed token-list page and writes the final output. Accessor args follow the
+         // three matmul tensors; dm0 and compute stop after those. Addresses are Buffer* bindings below.
+         TT_FATAL(
+             tensor_return_value.size() == 6, "path=SingleCluster expects 6 output tensors, got {}", tensor_return_value.size());
+@@ -1378,10 +1430,11 @@ tt::tt_metal::ProgramDescriptor build_moe_compute_program_descriptor(
+         {"matmul_combine_sync_semaphore_id", matmul_combine_sync_semaphore_id},
+         // Bypass combine signaling/wait when no combine kernels are built.
+         {"compute_only", args.path == MoEComputePath::ComputeOnly ? 1u : 0u},
+-        // LOCAL_OUTPUT (dm1): write each token row slice straight into the final [k, T, H] output.
++        // LOCAL_OUTPUT (dm1): write each token row slice straight into the final [k, T, H] output,
++        // page k * total_tokens + t from the expert's packed token-list entries.
+         {"local_output", local_output ? 1u : 0u},
+         {"total_tokens", tokens},
+-        {"e_t_entry_size", l1_alignment},
++        {"dram_alignment", dram_alignment},
+         {"local_output_map_cb_id", local_output_map_cb_id},
+     };
+ 
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_expert_rows_select.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_expert_rows_select.cpp
+index ed797d6b662..d7229dcbce4 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_expert_rows_select.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/device/moe_expert_rows_select.cpp
+@@ -385,6 +385,12 @@ namespace {
+ std::optional<MoEExpertRowsParams> choose_path(
+     const MoEComputeParams& args, const MoEComputeInputs& tensor_args, ForcedKernel forced, uint32_t budget) {
+     auto* mesh_device = tensor_args.tilize_input_tensor.device();
++    // The packed (token, k) local output exists only on the ring path. A call forced to expert_rows on SingleCluster
++    // takes the ring too, instead of failing.
++    if (args.path == MoEComputePath::SingleCluster) {
++        log_debug(tt::LogOp, "moe_compute: ring kernel (SingleCluster)");
++        return std::nullopt;
++    }
+     if (forced == ForcedKernel::Ring) {
+         return ring_with_reason(forced, "TT_METAL_MOE_COMPUTE_KERNEL=ring");
+     }
+diff --git a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_nanobind.cpp b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_nanobind.cpp
+index 6865122b2b3..2115de488f6 100644
+--- a/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_nanobind.cpp
++++ b/ttnn/cpp/ttnn/operations/experimental/ccl/moe_compute/moe_compute_nanobind.cpp
+@@ -177,8 +177,10 @@ void bind_moe_compute(nb::module_& mod) {
+           expert-parallel mesh, or either axis of a 1x1 mesh). There is nothing to combine, so no
+           combine kernels run: the op's own writer puts each expert's token rows straight into the
+           final output. No fabric, mux cores, links or cross-device semaphore are used (the mesh
+-          may be opened without a fabric config); ``topology``, ``num_links``,
+-          ``mux_core_range_set`` and ``optional_cross_device_semaphore`` are accepted and unused.
++          may be opened without a fabric config), but the CCL options keep their checks: an
++          explicit ``topology`` must be ``Linear`` or ``Ring`` and ``num_links`` must be positive.
++          The worker placement still avoids ``mux_core_range_set``, so a range that leaves too
++          little room fails placement; ``optional_cross_device_semaphore`` is ignored.
+           On a multi-device mesh every coordinate must receive the same replicated token set and
+           routing metadata (expert indices, scores and mapping) and returns the partial of its own
+           experts: only the rows its experts own are written, as with the combine, and the other
+@@ -189,7 +191,11 @@ void bind_moe_compute(nb::module_& mod) {
+           INTERLEAVED or HEIGHT_SHARDED with whole rows per shard, DRAM or L1; WIDTH_SHARDED,
+           BLOCK_SHARDED and ND sharding are rejected (a row would span several pages). Nothing is
+           staged in the combine cores' L1, so the matmul-output tensor (slot 4) is not written on
+-          this path. That form does not support shared experts.
++          this path. That form does not support shared experts. Outputs 1 and 2 are a one-page
++          placeholder and the packed ``(token, k)`` lists
++          (layout: ``moe_ring::token_list`` in ``moe_ring_common.h``) instead of the activation rows and the
++          per-expert token pages, and a call is not capped at 32 tokens per combine core: the token
++          id must fit 24 bits and k 8 bits.
+ 
+         With ``compute_only=True``, ``cluster_axis``, ``topology``, ``num_links``,
+         ``mux_core_range_set``, ``optional_output_tensor``, and
+-- 
+2.43.0
+

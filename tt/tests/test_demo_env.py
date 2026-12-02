@@ -20,6 +20,7 @@ def test_env_selects_the_profiles_chips_and_its_own_descriptor(tmp_path):
     assert e["TT_MESH_GRAPH_DESC_PATH"] == str(D.TT_METAL / D.DEMO_TESTS.replace("tests", "tools") / "qb2_p300_1x4_line_mesh_graph_descriptor.textproto")
     assert D.env(tmp_path / "c", tmp_path / "r", HP, mesh_descriptor=Path("/m.textproto"))["TT_MESH_GRAPH_DESC_PATH"] == "/m.textproto"
     assert e["PYTHONPATH"].split(":")[0] == str(D.TT_METAL) and str(ROOT / "tt" / "engine") in e["PYTHONPATH"]
+    assert e["PYTHONPATH"].split(":")[1] == str(D.TT_METAL / "ttnn")             # the tree's ttnn before the venv's editable install
     assert int(e["TT_METAL_OPERATION_TIMEOUT_SECONDS"]) > 0                          # a hung operation must raise
     assert e["TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES"] == "0"                      # no pinned uploads (docs/incidents/2026-12-02.md)
     assert e["PYTHONDONTWRITEBYTECODE"] == "1" and e["PYTHONNOUSERSITE"] == "1"

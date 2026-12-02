@@ -1,0 +1,20 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1: where prefill time goes on T2 (tt/tools/decode_profile.py --tokens 1, prefill view)",
+ "host": "T2 QuietBox 2, original checkpoint with bfp4_b experts (the pack runs at the same speed), prefill slab 2048, pinned uploads off; every run started below 50 C, no thermal trip",
+ "host_timing": {
+  "32K": "32,055 tokens in 23.05 s (1,391 tok/s): 15 slabs of 2,048 rows (slab wait 19.3 s + host prepare 0.5 s, about 1.3-1.4 s per slab), then 10 chunks of 128 rows, 2 of 32 and a 22-row tail (about 1.6 s); hand-off 90 ms",
+  "4K": "4,000 tokens in 3.94 s (1,015 tok/s): one slab (about 1.44 s), then 15 chunks of 128 rows at 0.16 s each (2.4 s), 1 of 32 and a 31-row tail",
+  "reading": "per token: 0.70 ms in a slab, 1.25 ms in a 128-row chunk; the stop line (5,692 tok/s at 32K) needs about 0.18 ms"
+ },
+ "device_profiler_4K": {
+  "note": "the profiler's DRAM buffers overflowed (4,400 'buffers were full' lines), so replay counts are incomplete; per-replay medians and the one complete slab replay are used",
+  "slab_2048_rows_chip0": {"kernel_ms": 1358.9, "ops": 18657, "collectives_ms": 134.1, "chips_1_3_kernel_ms": [1358.7, 1360.1, 1360.6],
+   "top_ops_ms": {"MoECompute (768 calls = 16 per layer x 48)": 605.2, "SparseSDPA (12)": 81.2, "Tilize (988)": 79.8, "MoE fast reduce (768)": 63.5,
+                  "Matmul (632)": 63.2, "BinaryNg (1,197)": 60.8, "AllGather (385)": 60.3, "ReduceScatterMinimalAsync (48)": 47.5, "Slice (6,236)": 37.8,
+                  "ReshapeView (72)": 34.0, "AllBroadcast (48)": 27.5}},
+  "chunk_128_rows_chip0": {"kernel_ms_median": 111.3, "wall_ms": 160, "ops": 8688, "top_ops_ms": {"MoECompute (48)": 34.9, "Matmul (1,589)": 20.1, "SparseSDPA": 7.9}}
+ },
+ "reading": "the slab spends 45% of its device time in moe_compute, called 16 times per layer with 128 tokens each because the pinned op caps one call at 128 tokens (the demo's log: 'moe_compute refuses its one 2048-token call'). 128 tokens x 10 experts touch nearly all of a chip's 128 experts, so each call streams about all of the chip's expert bytes (0.79 ms per call, near DRAM rate): the experts are read 16 times per layer per slab. One call per layer (packed routing, upstream PR #60469, on tt-metal branch atupe/qwen38-flash-next as 834e1a17acb, which needs the expert-rows restructure #59945 that our pin lacks) would remove most of that. The 128-row chunks after the last slab cost 1.8x a slab's per-token time.",
+ "raw": "strata-data/probes/p1/prof-pf-host-32k, prof-pf-host-4k, prof-pf-dev-4k (decode-profile.json; the 70 GB raw profiler log deleted)"
+}

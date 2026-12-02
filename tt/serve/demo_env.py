@@ -53,7 +53,9 @@ def env(cache_root: Path, run_dir: Path, profile: H.HostProfile, threads: int = 
         # long-term pin of that copy-on-write mapping looped in the kernel for 40 min (pin_user_pages -> __split_huge_pmd). A limit of 0 makes
         # every pin attempt return null before the ioctl (pinned_memory_cache.cpp:115-122, 264-266), so uploads take the copy path, as on the Galaxy.
         PIN_LIMIT_VAR: "0",
-        "PYTHONPATH": f"{TT_METAL}:{REPO / 'tt' / 'engine'}",
+        # the tree's own ttnn package ahead of the venv's editable install, which points at the tree the venv was made for: with
+        # STRATA_TT_METAL naming another build of the pin (tt/patches/), `import ttnn` must load that build's package and _ttnn
+        "PYTHONPATH": f"{TT_METAL}:{TT_METAL / 'ttnn'}:{REPO / 'tt' / 'engine'}",
         "PYTHONNOUSERSITE": "1",
         "PYTHONDONTWRITEBYTECODE": "1",
         "OMP_NUM_THREADS": str(threads),
