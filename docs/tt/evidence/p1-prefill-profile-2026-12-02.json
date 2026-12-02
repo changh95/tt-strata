@@ -52,6 +52,37 @@
   "4K": "3.455 s (1,158 tok/s; pinned build 3.94 s): the slab about 0.97 s (1.44 s), the 15 chunks of 128 rows unchanged",
   "32K": "15.89 s (2,017 tok/s, +45%; pinned build 23.05 s): 15 slabs about 0.95 s each (1.3-1.4 s)",
   "reading": "one moe_compute call per layer removes about a third of a slab's time; the stop line (5,692 tok/s at 32K) is still 2.8x away. Next: the slab's new op breakdown, and the 128-row chunks after the last slab (1.8x a slab's per-token cost)",
-  "raw": "strata-data/probes/p1/prof-pf-p1-host-4k, prof-pf-p1-host-32k"
+  "raw": "strata-data/probes/p1/prof-pf-p1-host-4k, prof-pf-p1-host-32k",
+  "device_profiler_4K_slab_chip0": {
+   "kernel_ms": 889.6,
+   "ops": 12897,
+   "collectives_ms": 112.4,
+   "chips_1_3_kernel_ms": [
+    889.5,
+    890.9,
+    890.7
+   ],
+   "top_ops_ms": {
+    "MoECompute (48 calls, one per layer)": 164.2,
+    "SparseSDPA (12)": 81.2,
+    "MoE fast reduce (192)": 63.9,
+    "Matmul (632)": 63.2,
+    "BinaryNg (1,197)": 60.7,
+    "AllGather (385)": 60.5,
+    "Slice (4,508)": 58.4,
+    "Tilize (412)": 55.4,
+    "ReshapeView (72)": 34.0,
+    "AllBroadcast (48)": 27.6,
+    "ReduceScatterMinimalAsync (48)": 25.3,
+    "Concat + ConcatCodegen": 36.3,
+    "ReduceScatter (49)": 14.0,
+    "Transpose (104)": 13.6,
+    "Unary (560)": 13.3,
+    "IndexerScore (768)": 11.7,
+    "Copy (753)": 11.6,
+    "Typecast (482)": 9.1
+   },
+   "reading": "moe_compute drops from 605 to 164 ms per slab; the slab is 890 ms of kernel time, now spread over layout ops (slice/tilize/reshape/concat/copy/typecast/transpose about 220 ms), collectives (112 ms), QSA sparse attention (81), MoE reduce (64), matmuls (63) and eltwise (61). 0.36 s per slab (the 32K stop line) needs most of that tail removed."
+  }
  }
 }
