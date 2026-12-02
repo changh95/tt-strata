@@ -218,7 +218,8 @@ memory: measure and apply whatever is fastest and safe.
 Owner decisions (2026-12-02, later): the stop line is about 90% of the 5090 for BOTH prompt and output tok/s at 1K, 4K and 32K (output
 >= 170 tok/s with MTP on, as the 5090 runs use MTP; prompt >= 1,578 / 4,825 / 5,692 tok/s; `docs/tt/speed-bar.md` "Stop line"); the order
 of decode and prefill work is ours. MTP 4 becomes the engine's default once G7 (GSM8K-50 with MTP, against MTP off on the same pack) and the
-server end to end pass. The pinned-upload livelock is not reported upstream.
+server end to end pass (both passed on 2026-12-02 with the Q2_0 pack: run-configs now default to the pack, its own start-up records and
+MTP 4). The pinned-upload livelock is not reported upstream.
 Facts behind the plan: the demo's MoE kernel takes bfloat4_b experts only (`moe.py:1013-1014`), so the pack sets quality, not device speed;
 no per-token time split has been measured yet; pins can save at most about 4 s of the 81.5 s start and nothing per token.
 Acceptance:

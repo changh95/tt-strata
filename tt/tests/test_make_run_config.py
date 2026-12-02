@@ -98,3 +98,20 @@ def test_a_packs_own_records_are_found_by_tier(tmp_path):
     (tmp_path / "ref").mkdir()
     (tmp_path / "ref" / "pack-q2_0-greedy-records.jsonl").write_text("{}\n")
     assert M.pack_records_default("Q2_0", tmp_path) == tmp_path / "ref" / "pack-q2_0-greedy-records.jsonl"
+
+
+def test_the_cli_defaults_are_the_pack_and_mtp_4(tmp_path, monkeypatch):
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    monkeypatch.setattr(M, "DEFAULT_PACK", pack)
+    monkeypatch.setattr(M, "DATA", tmp_path)
+    tok = tmp_path / "tok"
+    tok.mkdir()
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", str(tok), "--profile", "tt-quietbox-2", "--cache-root", str(tmp_path / "c"), "--log", str(tmp_path / "l" / "e.log")]
+    M.main([*base, "--out", str(out)])
+    a = json.loads(out.read_text())["args"]
+    assert a[a.index("--mtp") + 1] == "4" and a[a.index("--pack") + 1] == str(pack)
+    M.main([*base, "--out", str(out), "--mtp", "0", "--pack", "none"])
+    a = json.loads(out.read_text())["args"]
+    assert "--mtp" not in a and "--pack" not in a

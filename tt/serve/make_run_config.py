@@ -8,6 +8,9 @@ speculative decoding off (`drafting: off`, `mtp: false`), no `vision`, no `paral
 deadline (the first start builds caches and compiles kernels: the demo reports 486 s with warm BF4 caches and cold JIT), a log file, and
 `STRATA_ENGINE_NICE=0`: the server starts every engine at nice +5 on a host with built-in Radeon graphics (`serve/server.py:4186-4201`), which
 would slow our host thread for nothing. The profile defaults to the one sysfs identifies (`tt/engine/host_profiles.py`).
+Engine defaults written here (owner decisions of 2026-12-02): Strata's recommended pack as the weights when it is on disk (`--pack none`: the
+original checkpoint) with its own start-up records, the engine's MTP with 4 drafts (`--mtp 0`: off; the server's own drafting stays off),
+prefill slabs of 2,048 rows.
 """
 from __future__ import annotations
 
@@ -23,6 +26,9 @@ import host_profiles as H  # noqa: E402
 import paths  # noqa: E402
 
 DATA = paths.DATA
+
+
+DEFAULT_PACK = DATA / "packs" / "ista-qwen3.8-flash-next-gsq-rco"     # ISTA-DASLab GSQ-RCO GGUF (docs/tt/weights.md)
 
 
 def pack_records_default(tier: str, data: Path | None = None) -> Path | None:
@@ -83,16 +89,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--allocated-context", type=int, default=32768)
     p.add_argument("--log")
-    p.add_argument("--mtp", type=int, choices=(3, 4, 5), help="the engine drafts with the MTP layer, K drafts per pass (ADR-018)")
+    p.add_argument("--mtp", type=int, choices=(0, 3, 4, 5), default=4,
+                   help="the engine drafts with the MTP layer, K drafts per pass (ADR-018); default 4 (owner 2026-12-02, after G7 and the server end to end "
+                        "passed with the Q2_0 pack); 0 = off")
     p.add_argument("--prefill-slab", type=int, choices=(0, 512, 1024, 1536, 2048), default=2048,
                    help="prefill slab rows (the demo's --prefill-slab); default 2048: +70%% prompt speed at 32K, identical greedy output (P1 stage 1); 0 = off")
     p.add_argument("--prefill-event-rows", type=int, help="prefill rows between host syncs (engine default 32; 0 = the demo's cadence)")
-    p.add_argument("--pack", help="directory of a Strata pack's GGUF shards (the weights; the checkpoint stays for MTP)")
+    p.add_argument("--pack", default=str(DEFAULT_PACK) if DEFAULT_PACK.is_dir() else None,
+                   help="directory of a Strata pack's GGUF shards (the weights; the checkpoint stays for MTP); default: Strata's recommended pack "
+                        "(owner 2026-12-02) when it is on disk; 'none' = the original checkpoint")
     p.add_argument("--pack-tier", default="Q2_0", choices=("Q2_0", "IQ2_XS", "IQ3_XXS", "IQ3_S"))
     p.add_argument("--replay-gate", choices=("require", "report"), help="the start-up replay: require 96/96 (engine default) or only report it")
     p.add_argument("--replay-records", help="the start-up replay's records (a pack's own, tt/tools/pack_records.py); default the demo's")
     p.add_argument("--out", required=True)
     ns = p.parse_args(argv)
+    if ns.pack == "none":
+        ns.pack = None
     if ns.pack and not ns.replay_records:                        # a pack's own start-up records when they exist (tt/tools/pack_records.py)
         own = pack_records_default(ns.pack_tier)
         if own is not None:
@@ -101,7 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     # absolute paths: the server opens `tokenizer` relative to its own cwd (serve/server.py:10182-10188), the engine runs in `cwd`
     absolute = lambda s: str(Path(s).expanduser().resolve())  # noqa: E731
     cfg = build(profile, absolute(ns.tokenizer), absolute(ns.checkpoint), absolute(ns.cache_root), ns.backend, ns.port, ns.allocated_context,
-                absolute(ns.log) if ns.log else None, cpus=ns.cpus, mtp=ns.mtp, prefill_slab=ns.prefill_slab or None, prefill_event_rows=ns.prefill_event_rows,
+                absolute(ns.log) if ns.log else None, cpus=ns.cpus, mtp=ns.mtp or None, prefill_slab=ns.prefill_slab or None, prefill_event_rows=ns.prefill_event_rows,
                 pack=absolute(ns.pack) if ns.pack else None, pack_tier=ns.pack_tier, replay_gate=ns.replay_gate,
                 replay_records=absolute(ns.replay_records) if ns.replay_records else None)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist

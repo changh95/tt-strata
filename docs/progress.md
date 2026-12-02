@@ -406,3 +406,10 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
   with `STRATA_TT_METAL` (demo_env now puts the tree's `ttnn` first on PYTHONPATH). The demo asks moe_compute at start whether one call
   takes the slab, so it needs no change.
 - Also found: tt-metal branch `atupe/qwen38-flash-next` is the demo's 8-chip (1x8, TP=8) form for a Galaxy group; it does not run on 4 chips.
+- **MTP 4 is the default** (owner's condition met): G7 50/50 with MTP (49/50 without), and Strata's unmodified server end to end with the pack
+  and MTP 4 passes (`serve`: Paris, identical repeat, stream, server sampling, models, SIGTERM; `kill`: the engine exits 1.2 s after the
+  server's `kill -9`, chips free). `make_run_config.py` now writes Strata's pack (when on disk), its own start-up records and `--mtp 4` by
+  default (`--pack none`, `--mtp 0` turn them off). Serving config: `strata-data/run-configs/t2-qwen-pack-mtp4.json`.
+- **Pack start-up records** (`strata-data/ref/pack-q2_0-greedy-records.jsonl`, evidence `p1-pack-gates-q2_0-2026-12-02.json` G5_records):
+  the gate record `json` matches Ref A''s argmax 95/96 plus one near-tie; 1,113 of 1,213 tokens over the 13 records.
+- **R2 D0** (`p1-r2-d0-rounds-2026-12-02.json`): one hub round is about 5-6.5 us; hyper-connections start with the replicated-`up` layout.
