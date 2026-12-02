@@ -63,3 +63,79 @@ def test_the_device_scheme_follows_the_c1_decomposition():
         d, dw = got - R, want - R
         assert float((d - dw).norm() / dw.norm()) < 2e-2, t
         assert float((aux["Nc"] - nc).norm() / nc.norm()) < 2e-2, t
+
+
+# ---- the model's host side of D3 (model.py ple_*): the columns, the selection matrices, the DRAM tables -----------------------------------
+
+def _model():
+    pytest.importorskip("ttnn")
+    import os
+    os.environ.setdefault("RESIDENT_MODEL", "flashnext")
+    from qwen36_resident import model
+    return model
+
+
+def _untile(v):
+    """a 32 x 32 tile's memory [1024] (faces of 16 x 16) -> the matrix"""
+    m = torch.zeros(32, 32)
+    for r in range(32):
+        for c in range(32):
+            m[r, c] = v[((r // 16) * 2 + c // 16) * 256 + (r % 16) * 16 + c % 16]
+    return m
+
+
+def test_the_model_splits_the_ple_columns_as_the_mirror():
+    M = _model()
+    assert M.ple_k_split() == fn_ple.k_split()
+    cols, vs = M.ple_core_cols(), fn_ple.v_split()
+    for bk in range(8):
+        for j in range(4):
+            i = 4 * bk + j
+            b, tiles = fn_ple.k_split()[i]
+            assert cols[bk][j] == [20 * b + t for t in tiles] + [80 + v for v in vs[i]]
+
+
+def test_the_selection_matrices_sum_the_segments_by_branch():
+    """streamer i = 8 b + k writes (kk, kr, vv) at elements 8 b + 0..2 of tile 80 + k; in0 . M_q summed over the 8 tiles gives kk_b, kr_b
+    at element b, vv at every element b < 4 (streamer_compute.cpp ple_post)"""
+    M = _model()
+    g = torch.Generator().manual_seed(3)
+    seg = torch.randn(32, 3, generator=g)
+    tiles = torch.zeros(8, 32)
+    for i in range(32):
+        b, k = divmod(i, 8)
+        tiles[k, 8 * b: 8 * b + 3] = seg[i]
+    sel = [_untile(v) for v in M.ple_sel_views()]
+    out = [sum(tiles[k] @ sel[q] for k in range(8)) for q in range(3)]
+    for b in range(4):
+        assert torch.allclose(out[0][b], seg[8 * b: 8 * b + 8, 0].sum(), atol=1e-5)
+        assert torch.allclose(out[1][b], seg[8 * b: 8 * b + 8, 1].sum(), atol=1e-5)
+        assert torch.allclose(out[2][b], seg[:, 2].sum(), atol=1e-5)
+    assert all(float(o[4:].abs().max()) == 0 for o in out)
+
+
+def test_the_ple_tables_place_each_streamers_inputs():
+    M = _model()
+    g = torch.Generator().manual_seed(4)
+    pd = dict(key=torch.randn(2560, 4 * 2560, generator=g), value=torch.randn(2560, 2560, generator=g), w=torch.randn(4, 2560, generator=g),
+              g=torch.randn(4, 2560, generator=g), taps=torch.randn(4, 4, 2560, generator=g))
+    ring = torch.randn(9, 4, 2560, generator=g)
+    w, cst, hr = M.ple_host_tables(pd, 4, ring)
+    w, cst, hr = w.reshape(4, 32, 128), cst.reshape(4, 23, 1024), hr.reshape(4, 36, 1024)
+    for c in range(4):
+        sl = slice(640 * c, 640 * c + 640)
+        for i, (b, tiles) in enumerate(fn_ple.k_split()):
+            for k, jj in enumerate(tiles):
+                assert torch.equal(w[c, i, 32 * k: 32 * k + 32], pd["w"][b, sl][32 * jj: 32 * jj + 32])
+        for b in range(4):
+            assert torch.equal(cst[c, 3 + 5 * b, :640], pd["g"][b, sl]) and float(cst[c, 3 + 5 * b, 640:].abs().max()) == 0
+            for k in range(4):
+                assert torch.equal(cst[c, 3 + 5 * b + 1 + k, :640], pd["taps"][k, b, sl])
+            for s in range(9):
+                assert torch.equal(hr[c, 4 * s + b, :640], ring[s, b, sl]) and float(hr[c, 4 * s + b, 640:].abs().max()) == 0
+        m = M.ple_mat(pd, c)
+        for b in range(4):
+            for j in range(20):
+                k0 = 2560 * b + 640 * c + 32 * j
+                assert torch.equal(m[:2560, 32 * (20 * b + j): 32 * (20 * b + j + 1)], pd["key"][:, k0: k0 + 32])
+        assert torch.equal(m[:2560, 32 * 80:], pd["value"][:, sl]) and float(m[2560:].abs().max()) == 0

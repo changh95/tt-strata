@@ -182,15 +182,17 @@ def main(argv=None) -> int:
             try:
                 with fake_mesh.fake_ttnn(ns.grid_x) as mesh:
                     sub = copy.copy(base)
-                    if name.startswith("d1") or name.startswith("d2"):
+                    if name[:2] in ("d1", "d2", "d3"):
                         sub.preset = "identity" if name.endswith("identity") else "real"
-                        sub.lm_head = 8192 if name.startswith("d2") else 0
+                        sub.lm_head = 8192 if name[:2] in ("d2", "d3") else 0
+                        sub.ple = name.startswith("d3")
                         model = r2_check.d1_model(mesh, sub, r2_check.d1_inputs(sub))[0]
                     else:
                         parts = name.split("-")
                         sub.n_layers = int(parts[-1]) if parts[-1].isdigit() else 48
                         kind = {"timing": "shared", "router": "router", "r1": "r1"}[parts[0]]
-                        model = r2_check.timing_model(mesh, sub, parts[1] == "hc", kind, lm=8192 if "lm" in parts else 0)[0]
+                        model = r2_check.timing_model(mesh, sub, parts[1] == "hc", kind, lm=8192 if "lm" in parts else 0,
+                                                      ple="ple" in parts)[0]
                     kernels = streamer_kernels(model)
                     del model
                 sizes = {}

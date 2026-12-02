@@ -187,6 +187,13 @@ HC_L1 = 4 * 4096 + 7 * 2048 + 7 * 64 + 2 * 4096 + 2 * 4096 + 4096 + 2 * 4096 + 2
 # the streamer kernels built for size with hc (the define RESIDENT_SIZE_OS: the MoE compute functions and the data-movement kernels; the
 # HC compute functions always are): their text must fit the 70688 B kernel config buffer (tt/resident/kernel_size.py measures it).
 # RESIDENT_SIZE_OS=1 also without hc (to time the size build alone)
+# tt-strata P1 R2 D3 (hc["ple"], streamer_common.hpp kPle; tt/resident/fn_ple.py the arithmetic): the PLE of layer PLE_LAYER in one more
+# hub round. Its round's vector: V's chip slices (tiles 20 c + j), the streamers' 16 B segments (tile PLE_SEG0 + i % 8, element 8 (i // 8)
+# + q: q = 0 kk, 1 kr, 2 vv), rr_b (element b of tile PLE_RR0 + b). Streamer CBs: e (Ht tiny tiles), K / V columns 4, w 4, partials 3
+# (the conv rows alias cb_hc_S; the constants stream through the ring, kPleC)
+PLE_LAYER, PLE_SEG0, PLE_RR0, PLE_VIEWS, PLE_RING = 1, 80, 88, 8, 9
+PLE_CB_C, PLE_CB_KV, PLE_CB_W, PLE_CB_P, PLE_CB_NC, PLE_CB_E = 32, 33, 34, 35, 36, 37
+PLE_L1 = 96 * 64 + 4 * 64 + 4 * 64 + 3 * 64
 SIZE_OS_KERNELS = ("streamer_reader.cpp", "streamer_writer.cpp", "streamer_compute.cpp")
 SIZE_OS_ENV = os.environ.get("RESIDENT_SIZE_OS")  # ("1": also without hc; "0": not even with hc)
 MOE_BANK_PRIORITY = os.environ.get("RESIDENT_MOE_BANK_PRIORITY", "1") == "1"
@@ -723,6 +730,84 @@ def hc_dj_mat(gw, c):
     return rows[branch, :, idx].T.contiguous()  # [640, 48 x 32]
 
 
+def ple_k_split():
+    """(R2 D3) per streamer i (32): (branch, [hidden tiles j of the chip slice]) of its K columns, 8 streamers per branch (fn_ple.k_split)"""
+    sizes = [3, 3, 3, 3, 2, 2, 2, 2]
+    out = []
+    for b in range(4):
+        j = 0
+        for n_ in sizes:
+            out.append((b, list(range(j, j + n_))))
+            j += n_
+    return out
+
+
+def ple_core_cols(S=32, banks=8):
+    """Per bank and core j: the PLE entry's columns (chip column tiles: K of (b, hidden tile j') at 20 b + j', V's hidden tile j' at 80 +
+    j'): streamer i's K tiles (ple_k_split), then on the up streamers V's tile i - HC_UP0."""
+    ks = ple_k_split()
+    core = lambda bk, j: bk * PER_BANK + j  # noqa: E731
+    return [[[HC_SLICE * ks[core(bk, j)][0] + jj for jj in ks[core(bk, j)][1]]
+             + ([4 * HC_SLICE + core(bk, j) - HC_UP0] if core(bk, j) >= HC_UP0 else []) for j in range(PER_BANK)] for bk in range(banks)]
+
+
+def ple_mat(pd, c):
+    """Chip c's PLE matrix [HIDDEN, 100 x 32]: rows e (2560, the rest zero), column tile 20 b + j = K_b's hidden tile 20 c + j (key column
+    b 2560 + 640 c + 32 j ..), 80 + j = V's (value column 640 c + 32 j ..)."""
+    key, value = pd["key"].float(), pd["value"].float()  # [2560, 4 x 2560], [2560, 2560]
+    m = torch.zeros(HIDDEN, 5 * HC_SLICE * TILE)
+    for b in range(4):
+        m[:HIDDEN_REAL, HC_SLICE * TILE * b: HC_SLICE * TILE * (b + 1)] = key[:, b * HIDDEN_REAL + _hc_slice(c).start: b * HIDDEN_REAL + _hc_slice(c).stop]
+    m[:HIDDEN_REAL, 4 * HC_SLICE * TILE:] = value[:, _hc_slice(c)]
+    return m
+
+
+def ple_sel_views():
+    """the PLE round's selection matrices (bf16 32 x 32, tile memory order) [3, 1024]: in0 . M_q (in0 a segment tile: element 8 b + q
+    = streamer (b, k)'s value q) -> element b: kk_b (q = 0), kr_b (1); vv (q = 2) to every element b"""
+    out = torch.zeros(3, 1024)
+    def put(q, r, col):
+        out[q, ((r // 16) * 2 + col // 16) * 256 + (r % 16) * 16 + col % 16] = 1.0
+    for b in range(4):
+        put(0, 8 * b, b)
+        put(1, 8 * b + 1, b)
+        for col in range(4):
+            put(2, 8 * b + 2, col)
+    return out
+
+
+def ple_view(v):
+    """a chip slice [640] as a 32 x 32 view's memory (bf16: the 20 1 x 32 tiles in order, tiles 20..31 zero) [1024]"""
+    out = torch.zeros(1024)
+    out[: HC_SLICE * TILE] = v
+    return out
+
+
+def ple_host_tables(pd, n=4, ring=None):
+    """(R2 D3) the PLE's DRAM tables, chips concatenated on dim 0: w [n 32, 128] (streamer i: its K tiles' w as bf16 1 x 32 tiles), the
+    constants [n 23, 1024] (views 0..2 the selection matrices, 3 + 5 b + 0 g_b, + 1 + k tap k of branch b), the conv ring [n 36, 1024] (view
+    4 slot + b: the chip slice of the row in ring slot `slot`; ring [9, 4, 2560], default zeros)"""
+    ks = ple_k_split()
+    w = torch.zeros(n, 32, 4 * TILE)
+    cst = torch.zeros(n, 3 + 20, 1024)
+    hr = torch.zeros(n, PLE_RING * 4, 1024)
+    sel = ple_sel_views()
+    for c in range(n):
+        sl = _hc_slice(c)
+        for i, (b, tiles) in enumerate(ks):
+            for k, jj in enumerate(tiles):
+                w[c, i, TILE * k: TILE * (k + 1)] = pd["w"][b, sl.start + TILE * jj: sl.start + TILE * (jj + 1)]
+        cst[c, :3] = sel
+        for b in range(4):
+            cst[c, 3 + 5 * b] = ple_view(pd["g"][b, sl])
+            for k in range(4):
+                cst[c, 3 + 5 * b + 1 + k] = ple_view(pd["taps"][k, b, sl])
+            if ring is not None:
+                for slot in range(PLE_RING):
+                    hr[c, 4 * slot + b] = ple_view(ring[slot, b, sl])
+    return w.reshape(n * 32, -1), cst.reshape(n * 23, -1), hr.reshape(n * PLE_RING * 4, -1)
+
+
 def hc_up_mat(gw, c):
     """Chip c's up matrix [320, 80 x 32]: column tile 4 j + b holds up[:, b, hidden tile 20 c + j], its rows in hc_up_k_order."""
     up = gw["up"][hc_up_k_order()]
@@ -1053,6 +1138,10 @@ class ResidentModel:
         # writer of streamer HC_DUMP_CORE dumps R after every half-layer's write: self.hc_r()), "taps": [(round, tensor)] (taps by hub
         # round instead of by layer)}
         self.hc = hc
+        # (R2 D3: hc["ple"] = fn_ple.ple_weights_device's dict (key, value, w, g, taps): the PLE of layer PLE_LAYER, its e row in the token
+        # state (token_state(ple_e=)); hc["ple_ring"]: the conv ring's start [9, 4, 2560] (the R6 hand-off's rows; default zeros))
+        self.ple = hc.get("ple") if hc is not None else None
+        assert self.ple is None or (layers > PLE_LAYER and embed is None), "R2 D3: the PLE needs layer 1, and the host's e row (no feed)"
         if hc is not None:
             assert B == 1 and groups == 1 and not verify and fc is None and not rows, "R2: batch-1 decode"
             assert not lm_head or hc.get("final") is not None, "R2 D2: the LM head takes the final mixer's x_in: hc['final']"
@@ -1293,6 +1382,24 @@ class ResidentModel:
             self.hc_gamma = dram_t(gam, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
             if hc.get("dump"):
                 self.hc_dump = dram_t(torch.zeros(n * (2 * layers + 1), 4 * 1024), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
+            if self.ple is not None:  # (R2 D3: the PLE's columns in the kQkvz entry's geometry; its tables)
+                (Kt0, dt0, _), (sb0, _, _, _) = entries[0], geo[0]
+                assert Kt0 == d.Ht and not self.fc
+                self.ple_cols = ple_core_cols(S, banks)
+                layout = BankLayout(Kt0, self.ple_cols, sb0)
+                mc = ttnn.MemoryConfig(
+                    ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+                    ttnn.BufferType.DRAM,
+                    ttnn.ShardSpec(dram_grid, [Kt0 * TILE, layout.width * TILE], ttnn.ShardOrientation.ROW_MAJOR),
+                )
+                self.ple_wt = settled(ttnn.from_torch(torch.stack([layout(ple_mat(self.ple, c)) for c in range(n)]).unsqueeze(1),
+                                                      dtype=dt0, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=mc,
+                                                      mesh_mapper=per_chip))
+                self._keep.append(self.ple_wt)
+                w_tab, c_tab, r_tab = ple_host_tables(self.ple, n, hc.get("ple_ring"))
+                self.ple_w_t = dram_t(w_tab, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+                self.ple_c_t = dram_t(c_tab, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+                self.ple_ring_t = dram_t(r_tab, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
 
         lcm = math.lcm(*TILE_BYTES.values())
 
@@ -1316,7 +1423,7 @@ class ResidentModel:
             if self.moe_router:  # (slice 3: ring 2, the router's output tile, a column owner's 3 partner rows)
                 extra += MOE_ROUTER_RING + 4096 + 3 * 4096 + 16
         if hc is not None:  # (tt-strata P1 R2: the HC CBs, whole ring units: the CB region stays at or below the no-hc build's)
-            extra += -(-HC_L1 // lcm) * lcm
+            extra += -(-(HC_L1 + (PLE_L1 if self.ple is not None else 0)) // lcm) * lcm
         # (tt-strata P1 R2: a bigger kernel config buffer, common.py KCB_EXTRA_KB: the mesh's L1 starts N KB higher, the
         # ring gives them up: the ring shrinks by 0 or 1 ring unit, as the rounding below leaves room or not)
         kcb = KCB_EXTRA_KB * 1024
@@ -1514,7 +1621,7 @@ class ResidentModel:
         # ---- token state: ring step, positions, x0, rope tables of the positions
         # (row groups: group gr's x0 at TOK_X0 + gr * Ht tiles, row r's rope at rope_off + r * 3 tiles, and the rows'
         # positions at tok_pos_off, 64 B aligned, one word per row)
-        self.rope_off = TOK_X0 + (2 if self.fc else 1) * d.Ht * 64 * LR
+        self.rope_off = TOK_X0 + (2 if self.fc or self.ple is not None else 1) * d.Ht * 64 * LR  # (D3: e after x0)
         self.tok_words = (self.rope_off + 3 * 2048 * LR) // 4
         if groups > 1:
             self.tok_pos_off = -(-(self.rope_off + 3 * 2048 * LR) // 64) * 64
@@ -1625,7 +1732,7 @@ class ResidentModel:
         self.ts_t = ts_buf(grid, S, layers * 32) if timeline else None
         ts_addr = self.ts_t.buffer_address() if timeline else 0
         # the hub's: per round (per sub-round with row groups) 8 words (mlp_hub.cpp kHubTs)
-        hub_rounds = 6 * layers + (2 if lm_head else 0) if hc is not None else 2 * layers + int(self.fc)
+        hub_rounds = 6 * layers + (2 if lm_head else 0) + (1 if self.ple is not None else 0) if hc is not None else 2 * layers + int(self.fc)
         self.hub_ts_t = ts_buf(hub_grid, 1, hub_rounds * self.groups * 8) if timeline else None
         self.l1_addrs += [ts_addr, self.hub_ts_t.buffer_address()] if timeline else []
         # (debug: the attention leader's timeline per (layer, user) iteration, row groups)
@@ -1753,6 +1860,10 @@ class ResidentModel:
                     + [  # (tt-strata P1 R2: the HC entries' CBs over the ring)
                         ttnn.CBFormatDescriptor(buffer_index=i, data_format=PROJ_DT, page_size=TILE_BYTES[PROJ_DT])
                         for i in ((HC_CB_DJ,) if self.hc is not None else ())
+                    ]
+                    + [  # (R2 D3: the PLE constants' views over the ring, kPleC: bf16 32 x 32 tiles on 64 B pages, the ring's unit)
+                        ttnn.CBFormatDescriptor(buffer_index=PLE_CB_C, data_format=ttnn.bfloat16, page_size=64)
+                        for _ in ((0,) if self.ple is not None else ())
                     ],
                 )
 
@@ -1828,7 +1939,13 @@ class ResidentModel:
                     cb(45, grid, 2, *f32),
                     cb(46, grid, 2, *f32),
                     cb(48, grid, 1, *f32),
-                    cb(61, grid, 2, *f32),
+                    ttnn.CBDescriptor(  # (S0 / S1: fp32 32 x 32, 61; R2 D3: the PLE's conv rows Nc_b, bf16 32 x 32, PLE_CB_NC)
+                        total_size=2 * 4096,
+                        core_ranges=grid,
+                        format_descriptors=[ttnn.CBFormatDescriptor(buffer_index=61, data_format=ttnn.float32, page_size=4096)]
+                        + ([ttnn.CBFormatDescriptor(buffer_index=PLE_CB_NC, data_format=ttnn.bfloat16, page_size=2048)]
+                           if self.ple is not None else []),
+                    ),
                     ttnn.CBDescriptor(  # (L: one bf16 32 x 32 tile, 49, and its 1 x 32 view, 47)
                         total_size=2048,
                         core_ranges=grid,
@@ -1841,6 +1958,8 @@ class ResidentModel:
                     cb(62, grid, 1, ttnn.uint32, 16),
                     cb(63, grid, 1, ttnn.uint32, 16),
                 ]
+                if self.ple is not None:  # (R2 D3: e, the K / V columns, w, the partials)
+                    cbs += [tiny_cb(PLE_CB_E, d.Ht), tiny_cb(PLE_CB_KV, 4), tiny_cb(PLE_CB_W, 4), tiny_cb(PLE_CB_P, 3)]
             if self.verify:
                 cbs.append(cb(36, grid, 3 if R == 2 else n_shift))
             # hub: slots (2 parities x chips) and their sum x (32x32 views), fabric packet headers (2 parities x
@@ -2191,6 +2310,7 @@ class ResidentModel:
                 ("kv_k_patch", int(K_PATCH)),  # (kKPatch: ... re-encoding the packed row at the write-back)
                 ("moe", int(self.moe is not None)),  # tt-strata P1 R3 (streamer_common.hpp kMoe)
                 ("hc", int(self.hc is not None)),  # tt-strata P1 R2 (streamer_common.hpp kHc, mlp_hub.cpp)
+                ("ple", int(self.ple is not None)),  # (R2 D3: the PLE, streamer_common.hpp kPle, mlp_hub.cpp)
                 *[(f"hc_dj_{k}", v) for k, v in zip(("kt", "sb", "pages", "page", "block"), (HC_DJ_KT, *block_geometry(HC_DJ_KT, PROJ_DT)))],
                 ("moe_shared", int(self.moe_shared)),  # (slice 2: + the shared expert, kMoeShared)
                 ("moe_router", int(self.moe_router)),  # (slice 3: the router on device, kMoeRouter)
@@ -2400,6 +2520,13 @@ class ResidentModel:
                         hc_rr += [len(self.hc_cols[1][bank][j]) // 2, upt.buffer_address(), ups, upc]
                         hc_rr += [self.hc_gamma.buffer_address(), up_j]
                         hc_rr += [len(self.hc["grs"]), len(self.hc["grs"]) if lm_head else 0]  # (layer copies, the final mixer's copy)
+                        if self.ple is not None:  # (R2 D3: streamer_reader / writer / compute.cpp kPle)
+                            pb, pt = ple_k_split()[i]
+                            assert self.ple_cols[bank][j] == [HC_SLICE * pb + t_ for t_ in pt] + ([80 + up_j] if up_j != 0xFFFFFFFF else [])
+                            hc_cr += [pb | (pt[0] << 8) | (len(pt) << 16)]
+                            hc_wr += [self.ple_ring_t.buffer_address(), (PLE_SEG0 + i % 8) * 64 + 16 * (i // 8)]
+                            hc_rr += [len(self.ple_cols[bank][j]), self.ple_wt.buffer_address(), 0, 1]
+                            hc_rr += [self.ple_w_t.buffer_address(), self.ple_c_t.buffer_address(), self.ple_ring_t.buffer_address(), i]
                     ent = []
                     for cnt, (t, stride, copies) in zip(counts, self.w_entries):
                         ent += [cnt if t is not None else 0, t.buffer_address() if t is not None else 0, stride, copies]
@@ -2445,7 +2572,8 @@ class ResidentModel:
                 ] + rect_cover(mesh, cores)
                 # (R2, hc: 6 rounds a layer: DJ, gather, y of the mixer, then of the MLP; the last y goes to the streamers for the final
                 # write)
-                rounds = 6 * layers + (2 if lm_head else 0) if self.hc is not None else 2 * layers + int(self.fc)
+                rounds = (6 * layers + (2 if lm_head else 0) + (1 if self.ple is not None else 0) if self.hc is not None
+                          else 2 * layers + int(self.fc))
                 hub_ct = [n, chip, HIDDEN * 2 * B, packet_bytes, rounds, S, SEM_GATHER, SEM_SLOTS]
                 hub_ct += [SEM_FLAG, int(lm_head or self.hc is not None), 1, 1, SEM_ADDR]
                 hub_ct += [int(self.feed), sts[0].max_pos, self.tok_words * 4, self.rope_off, 3 * 2048]
@@ -2694,6 +2822,13 @@ class ResidentModel:
         self.l1_addrs += [ttnn.get_global_semaphore_address(g) for g in sems]
         _LIVE_MODELS.add(self)
 
+    def ple_ring(self):
+        """(R2 D3) the PLE's conv ring [9, 4, HIDDEN_REAL] (slot = position mod 9): every chip's views, the chip slices concatenated"""
+        assert self.ple is not None
+        t = ttnn.to_torch(self.ple_ring_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
+        t = t.reshape(self.d.n, PLE_RING, 4, 1024)[..., : HC_SLICE * TILE]
+        return t.permute(1, 2, 0, 3).reshape(PLE_RING, 4, self.d.n * HC_SLICE * TILE)
+
     def hc_r(self):
         """(tt-strata P1 R2, hc dump) R after every half-layer's write of the last step: [2 layers + 1, 4, HIDDEN_REAL] fp32 (row 0:
         the step start, R_b = x0; row h: after the write of half-layer h - 1's y). Chip c's dump page holds its 4 views of R_b[640 c :
@@ -2716,7 +2851,7 @@ class ResidentModel:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    def token_state(self, x0, pos, ring=None, slot=0, words=None, prev=None, active=None, preserve=False):
+    def token_state(self, x0, pos, ring=None, slot=0, words=None, prev=None, active=None, preserve=False, ple_e=None):
         """host tensor of the token state: x0 [HIDDEN] at pos, or per user x0 [users, HIDDEN] at positions pos
         (a list); ring is the conv ring step (default: the position, batch 1). With sub-batches, one host
         tensor per sub-batch. Verify: rows [t, draft] at [p, p + 1]; after a step at ring k and slot s the
@@ -2744,7 +2879,7 @@ class ResidentModel:
             ]
         if self.gdn_chunk:
             words = {**(words or {}), TOK_PREV: 0xFFFFFFFF if prev is None else int(prev)}
-        return self._token_state(x0, pos, ring, slot, words, active, preserve)
+        return self._token_state(x0, pos, ring, slot, words, active, preserve, ple_e=ple_e)
 
     def token_state_rows(self, rows, preserve=False):
         """rows mode: the host token state of one launch from its active rows, rows = {row: (x0 [HIDDEN], pos)}
@@ -3261,7 +3396,7 @@ class ResidentModel:
                 snap[k] = ttnn.to_device(host[k], self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         return snap
 
-    def _token_state(self, x0, pos, ring, slot=0, extra=None, active=None, preserve=False):
+    def _token_state(self, x0, pos, ring, slot=0, extra=None, active=None, preserve=False, ple_e=None):
         B = self.launch_rows
         x0 = x0.reshape(B, -1)
         pos = [pos] if B == 1 and not isinstance(pos, (list, tuple)) else list(pos)
@@ -3293,6 +3428,12 @@ class ResidentModel:
         b = self.batch  # (row groups: x0 of group gr after group gr - 1's, each in its batch x 32 tiles)
         x0_dev = torch.cat([tiny_order(x0[g * b : (g + 1) * b]) for g in range(self.groups)])
         words[TOK_X0 // 2 : TOK_X0 // 2 + x0.numel()] = bf16_bits(x0_dev)
+        if self.ple is not None:  # (R2 D3: the PLE's e row after x0, zero-padded to HIDDEN; the host looks it up for the step's token)
+            e = torch.zeros(1, HIDDEN)
+            if ple_e is not None:
+                e[0, : ple_e.numel()] = ple_e.float().reshape(-1)
+            e0 = (TOK_X0 + self.d.Ht * 64) // 2
+            words[e0 : e0 + HIDDEN] = bf16_bits(tiny_order(e))
         r0 = self.rope_off // 2
         if not hasattr(self, "_rope"):
             # every position's compact entry, built once (expanding one costs microseconds)

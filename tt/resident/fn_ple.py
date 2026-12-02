@@ -8,11 +8,13 @@ read. On the device, per chip c (hidden slice S_c, 640 of each branch) and token
           column tiles (one on each of streamers 12 .. 31): k_split / v_split.
   partial each streamer: kk = sum K^2, kr = sum K w R (w = bf16((1 + nk)(1 + nq)), R as bf16), vv = sum V^2 over its columns; its
           per-element sums packed bf16, then their sum bf16 (fp32 between) -> 3 bf16 values in its 16-byte segment of the PLE round's
-          tiles 80..87 (streamer i: tile 80 + i // 4, segment i % 4)
+          tiles 80..87 (streamer i = 8 b + k: tile 80 + k, elements 8 b + 0, 1, 2; the round's selection matrices sum branch b's 8 into
+          element b, model.ple_sel_views)
   round   the hub sums the 4 chips' segments (pairs in fp32, bf16 out); V's chip slices gathered (tiles 20 c ..); rr_b = ss of R
           (fn_hc.ss_device, the ss streamers) in tiles 88 + b
   scalars every streamer: kk_b, kr_b = fp32 sums of branch b's 8 segments, vv the sum of all; s_b = kr_b rsqrt(kk_b / H + eps)
-          rsqrt(rr_b / H + eps) / sqrt(H), s = sign(s) sqrt(max(|s|, 1e-6)), sg = sigmoid(s), n_b = rsqrt(sg_b^2 vv / H + eps)
+          rsqrt(rr_b / H + eps) / sqrt(H), s = s rsqrt(max(|s|, 1e-6)) (the demo's sign(s) sqrt(max(|s|, 1e-6)) for |s| >= 1e-6, s 1e3
+          below: sigmoid differs by < 2.5e-4 there), sg = sigmoid(s), n_b = rsqrt(sg_b^2 vv / H + eps)
   update  every streamer, on the chip slice: GV_b = sg_b V, Nc_b = bf16(GV_b n_b g_b) (g = bf16(1 + nc)), C_b = silu(t0 h(t-9) +
           t1 h(t-6) + t2 h(t-3) + t3 Nc_b) (taps bf16), R_b += GV_b + C_b (fp32)
   ring    the conv rows Nc in a ring of 9 slots, slot = position mod 9: the taps read slots t, t + 3, t + 6 (mod 9) = tokens t - 9,
@@ -101,7 +103,7 @@ def ple_step(R: torch.Tensor, e: torch.Tensor, pd: dict, ring: torch.Tensor, t: 
     vv = seg[:, 2].double().sum().float()
     rr = fn_hc.hub_sum([fn_hc.ss_device(R16[:, c * SLICE:(c + 1) * SLICE]) for c in range(CHIPS)])
     s = kr * torch.rsqrt(kk / H + EPS) * torch.rsqrt(rr / H + EPS) / math.sqrt(H)
-    s = torch.sign(s) * torch.sqrt(s.abs().clamp_min(1e-6))                  # (the demo's: tt/ple.py:223)
+    s = s * torch.rsqrt(s.abs().clamp_min(1e-6))                            # (the demo's sign sqrt, tt/ple.py:223, as the device has it)
     sg = torch.sigmoid(s)
     n = torch.rsqrt(sg * sg * vv / H + EPS)
     GV = sg[:, None] * V[None]

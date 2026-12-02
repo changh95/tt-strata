@@ -111,6 +111,11 @@ FORCE_INLINE void stream_entry(uint32_t bank_id, uint32_t vc, uint32_t slot, uin
     }
 }
 
+// (R2 D3, kPle: stream_entry<kQkvz> not inlined, one copy for the GDN layers' projection and the PLE's columns: code size)
+__attribute__((noinline, noclone)) void stream_qkvz(uint32_t bank_id, uint32_t vc, uint32_t slot, uint32_t slots, uint32_t k, uint32_t arg0) {
+    stream_entry<kQkvz>(bank_id, vc, slot, slots, k, arg0);
+}
+
 // tt-strata P1 R3 (kMoe, streamer_common.hpp): a MoE core's expert blocks, read in place from the demo's BF4 tensors: local expert e's
 // W0/W1 piece in a bank at w01 + e kMoeW01Bytes, block b at + b kMoeBlock (W2 likewise; docs/tt/resident-r3-moe.md 1.5), into the
 // weight ring through the bf4 entry kMoeEntry's CB, kInFlight + 1 blocks in flight on transaction ids as stream_entry does.
@@ -211,9 +216,17 @@ void kernel_main() {
     if constexpr (kVRows) {  // the rows' ring steps (a word per row), for this RISC and the writer
         noc_async_read(tok.get_noc_addr(0, tok_ver_off + kTokVerRing), get_write_ptr(cb_dout) + kVRingCopy, 128);
     }
+    if constexpr (kPle) {  // (R2 D3: the PLE's e row, the token state's second vector, for the PLE's K / V columns)
+        cb_reserve_back(cb_ple_e, Ht);
+        noc_async_read(tok.get_noc_addr(0, kTokX0 + Ht * kTileBytes), get_write_ptr(cb_ple_e), Ht * kTileBytes);
+    }
     noc_async_read_barrier();
     volatile tt_l1_ptr uint32_t* head = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_dout));
     const uint32_t ring = rows_mode ? 0 : head[0];
+    const uint32_t ple_pos = kPle ? head[1] : 0;  // (R2 D3: the position, the PLE ring's slot rule; batch 1)
+    if constexpr (kPle) {
+        cb_push_back(cb_ple_e, Ht);
+    }
     // for the writer: the ring step + 1, or (rows mode) the active rows and the preserve word (high bit set)
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ring)) =
         rows_mode ? 0x80000000u | ((head[kTokPreserve] & 1) << 16) | (head[kTokActive] & 0xffff) : ring + 1;
@@ -398,6 +411,36 @@ void kernel_main() {
         cb_push_back(cb_hc_r16, 7);
         cb_push_back(cb_hc_m, 2);
     }
+    // tt-strata P1 R2 D3 (kPle, streamer_common.hpp): runtime args after the HC ones: the PLE columns' entry args (count, address,
+    // stride 0, 1 copy; the kQkvz entry's geometry), the w table (per streamer 4 bf16 1 x 32 tiles), the constants (bf16 32 x 32 views:
+    // 0..2 the selection matrices, 3 + 5 b + 0..4 branch b's g, taps t0..t3), the conv ring (view slot * 4 + b), this streamer's index.
+    // Layer kPleLayer's PLE inputs in compute's order: w (cb_ple_w), the PLE columns, then kPleC's blocks: 0 the selection views, 1 + b
+    // branch b's g, t0..t3 and the conv rows h(t-9), h(t-6), h(t-3) (ring slots t, t + 3, t + 6 mod 9: fn_ple.ring_slots)
+    const uint32_t ple_args = hc_args + 12;
+    auto ple_stream = [&]() {
+        const InterleavedAddrGen<true> wt{.bank_base_address = get_arg_val<uint32_t>(ple_args + 4), .page_size = 4 * kTileBytes};
+        const InterleavedAddrGen<true> cst{.bank_base_address = get_arg_val<uint32_t>(ple_args + 5), .page_size = 2048};
+        const InterleavedAddrGen<true> hring{.bank_base_address = get_arg_val<uint32_t>(ple_args + 6), .page_size = 2048};
+        cb_reserve_back(cb_ple_w, 4);
+        noc_async_read(wt.get_noc_addr(get_arg_val<uint32_t>(ple_args + 7)), get_write_ptr(cb_ple_w), 4 * kTileBytes);
+        noc_async_read_barrier();
+        cb_push_back(cb_ple_w, 4);
+        stream_qkvz(bank_id, vc, slot, slots, 0, ple_args);
+        const uint32_t t = ple_pos % kPleRing;
+        for (uint32_t blk = 0; blk < 5; blk++) {
+            const uint32_t l1 = ring_base + cursor.place<kPleC>();
+            wait_for_room();
+            const uint32_t n_const = blk == 0 ? 3 : 5, v0 = blk == 0 ? 0 : 3 + 5 * (blk - 1);
+            for (uint32_t v = 0; v < n_const; v++) {
+                noc_async_read(cst.get_noc_addr(v0 + v), l1 + v * 2048, 2048);
+            }
+            for (uint32_t k = 0; blk > 0 && k < 3; k++) {
+                noc_async_read(hring.get_noc_addr(((t + 3 * k) % kPleRing) * 4 + blk - 1), l1 + (5 + k) * 2048, 2048);
+            }
+            noc_async_read_barrier();
+            cb_push_back(cb_ple_c, Entry<kPleC>::sb);
+        }
+    };
     // one GR's weights (its copy) in consumption order: its DJ units, then an up streamer's 4 up columns and its gamma tiles
     auto hc_stream = [&](uint32_t copy) {
         stream_entry<kHcDJ>(bank_id, vc, slot, slots, copy, hc_args);
@@ -434,12 +477,19 @@ void kernel_main() {
     for (uint32_t l = 0; l < layers; l++) {
         prio_layer = l;
         if constexpr (kHc) {
+            if (kPle && l == kPleLayer) {
+                ple_stream();  // (R2 D3: the PLE, before the layer's mixer GR read)
+            }
             hc_stream((2 * l) % hc_layer_copies);  // (the mixer's GR)
         }
         if (is_attn(l)) {
             stream_entry<kQkvg>(bank_id, vc, slot, slots, a++);
         } else {
-            stream_entry<kQkvz>(bank_id, vc, slot, slots, g);
+            if constexpr (kPle) {
+                stream_qkvz(bank_id, vc, slot, slots, g, 4);  // (R2 D3: the one copy the PLE's columns share)
+            } else {
+                stream_entry<kQkvz>(bank_id, vc, slot, slots, g);
+            }
             // this layer's taps and history, oldest first (see conv_step); a copy used again within the step
             // waits for the writer's write-back of its previous use
             const uint32_t row = first_row + g % gdn_copies;

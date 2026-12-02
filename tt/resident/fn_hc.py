@@ -342,10 +342,15 @@ class HcRef:
     "mlp"; a layer's copy by the caller) at the device's rounding points; the PLE before layer 1's attention read (ple= its device
     weights; e: the step's looked-up row, set by the caller); the final mixer (final=). The PLE conv rows persist across steps."""
 
-    def __init__(self, grs: dict, final: dict | None = None, ple: dict | None = None, fp32_slots: bool = False, tf32: bool = False):
+    def __init__(self, grs: dict, final: dict | None = None, ple: dict | None = None, fp32_slots: bool = False, tf32: bool = False,
+                 ple_d3: dict | None = None):
         self.grs, self.final_w, self.ple_w, self.fp32_slots, self.tf32 = grs, final, ple, fp32_slots, tf32
         self.R, self.e = None, None
         self.hist = [torch.zeros(B, H) for _ in range((PLE_TAPS - 1) * PLE_DIL)]
+        # (R2 D3: ple_d3 = fn_ple.ple_weights_device's dict: the PLE on the device's decomposition (fn_ple.ple_step) with its ring of 9
+        # (slot = position mod 9); the caller sets e and pos per step; mm the K / V projections' product (default exact))
+        self.ple_d3, self.pos, self.mm, self.ple_info = ple_d3, None, None, None
+        self.ring = torch.zeros(9, B, H)
         self.trace = []                                   # (layer, block, x_in, a) of the last step
         self.log = []                                     # the last step's rounds (r2_check device): read / write dicts, in order
 
@@ -355,7 +360,11 @@ class HcRef:
         self.log = [dict(kind="start", R=self.R.clone())]
 
     def read(self, l: int, block: str, width: int) -> tuple:
-        if l == PLE_LAYER and block == "attn" and self.ple_w is not None:
+        if l == PLE_LAYER and block == "attn" and self.ple_d3 is not None:
+            import fn_ple
+            self.R, self.ple_info = fn_ple.ple_step(self.R, self.e, self.ple_d3, self.ring, self.pos, self.mm)
+            self.log.append(dict(kind="ple", R=self.R.clone(), **self.ple_info))
+        elif l == PLE_LAYER and block == "attn" and self.ple_w is not None:
             self.R, nc = ple_device_step(self.R, self.e, self.ple_w, self.hist)
             self.hist = self.hist[1:] + [nc]
         gw = self.grs[(l, block)]
@@ -372,8 +381,15 @@ class HcRef:
         self.log.append(dict(kind="write", y=bf16(y[:H]), R=self.R.clone()))
 
     def halves(self) -> list:
-        """R at the step start and after every write ([4, 2560] each): the rows of ResidentModel.hc_r()."""
-        return [e["R"] for e in self.log if e["kind"] in ("start", "write")]
+        """R at the step start and after every write ([4, 2560] each): the rows of ResidentModel.hc_r() (D3: the write before the PLE
+        with the PLE's update, as the device dumps R when the next DJ round's pages are ready)."""
+        out = []
+        for e in self.log:
+            if e["kind"] in ("start", "write"):
+                out.append(e["R"])
+            elif e["kind"] == "ple":
+                out[-1] = e["R"]
+        return out
 
     def final(self, width: int) -> torch.Tensor:
         x, _, _ = hc_read_device(self.R, self.final_w, self.fp32_slots, self.tf32)

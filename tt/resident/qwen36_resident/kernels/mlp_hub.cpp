@@ -217,6 +217,9 @@ constexpr bool kMoeRouter = get_named_compile_time_arg_val("moe_router") != 0;
 // tt-strata P1 R2 (named arg hc): 3 rounds per half-layer (the GR read's DJ and gather rounds, then the block's), so the MoE routing
 // phase follows the MLP half's gather round (6 l + 4) and its marks sit in rounds 6 l + 4 / 6 l + 5
 constexpr bool kHc = get_named_compile_time_arg_val("hc") != 0;
+// (R2 D3, named arg ple: the PLE's round 6 before layer 1's; the later layers' rounds one later, streamer_common.hpp hc_r0)
+constexpr bool kPle = get_named_compile_time_arg_val("ple") != 0;
+constexpr uint32_t hc_r0(uint32_t l) { return 6 * l + (kPle && l >= 1 ? 1 : 0); }
 constexpr uint32_t kRouteK = 10, kRouteListWords = 2 * kRouteK, kRouterCols = 4, kRouteLocal = kRouterCols + 1;
 constexpr uint32_t kPerChip = 128, kRecWords = 32, kXchWords = 24, kXchOff = 128, kXchCnt = 336, kRouteCnt = 120;
 static_assert(!kMoeRouter || num_chips == 4, "the TP router: 4 chips of 128 experts");
@@ -849,7 +852,7 @@ void kernel_main() {
         }
     };
     auto route_phase = [&](uint32_t l) {
-        const uint32_t m0 = kHc ? 6 * l + 4 : 2 * l, m1 = kHc ? 6 * l + 5 : 2 * l + 1;  // (its timeline rounds)
+        const uint32_t m0 = kHc ? hc_r0(l) + 4 : 2 * l, m1 = kHc ? hc_r0(l) + 5 : 2 * l + 1;  // (its timeline rounds)
         volatile tt_l1_ptr uint32_t* lists = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lists_addr);
         volatile tt_l1_ptr uint32_t* rec = lists + 384;
         volatile tt_l1_ptr uint32_t* rec2 = lists + 416;
@@ -951,8 +954,9 @@ void kernel_main() {
             send_sub(s);
             finish_sub(s);
             if constexpr (kMoeRouter) {
-                if (kHc ? s % 6 == 4 : s % 2 == 0) {
-                    route_phase(kHc ? s / 6 : s / 2);
+                const uint32_t sp = kPle && s > 6 ? s - 1 : s;  // (D3: the PLE's round 6 is no layer's)
+                if (kHc ? sp % 6 == 4 : s % 2 == 0) {
+                    route_phase(kHc ? sp / 6 : s / 2);
                 }
             }
         }

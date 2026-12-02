@@ -169,7 +169,9 @@ constexpr uint32_t kOinPages = kOinInAct ? groups * It : groups * Ot;
 constexpr uint32_t gdn_heads = get_compile_time_arg_val(21);
 constexpr bool lm_head = get_compile_time_arg_val(22) != 0;
 constexpr uint32_t Hf = Ht / 32;
-constexpr uint32_t kTokRope = kTokX0 + (get_compile_time_arg_val(60) ? 2 : 1) * Ht * kTileBytes;
+// (fc: the token state's second vector; tt-strata P1 R2 D3 (named arg ple): the PLE's e row, after x0)
+constexpr uint32_t kTokRope =
+    kTokX0 + ((get_compile_time_arg_val(60) || get_named_compile_time_arg_val("ple") != 0) ? 2 : 1) * Ht * kTileBytes;
 constexpr uint32_t kTokBytes = kTokRope + 3 * 2048 * batch;
 static_assert(
     get_compile_time_arg_val(15) <= 32 && get_compile_time_arg_val(17) <= 32, "column blocks exceed one full tile");
@@ -361,6 +363,42 @@ struct Entry : EntryGeo<E> {
     static constexpr uint32_t nkb = EntryGeo<E>::Kt / EntryGeo<E>::sb;
 };
 static_assert(!kHc || Entry<kHcDJ>::sb == kHcRank, "R2: an up column (K = the rank, 10 tiles) is one block of the DJ entry");
+
+// tt-strata P1 R2 D3 (named arg ple; tt/resident/fn_ple.py ple_step the arithmetic): the PLE of 0-based layer kPleLayer, between the
+// write of the previous layer's last y and the layer's mixer GR read, in one more hub round (hc_r0: the PLE's round is 6 kPleLayer, the
+// later layers' rounds one later). On streamer i of chip c:
+//   P0  K and V columns of e (the token state's second vector, cb_ple_e) through the kQkvz entry's geometry (e padded to Ht tiles):
+//       branch b = i / 8's hidden tiles [j0, j0 + nk) of the chip slice (fn_ple.k_split), then on the up streamers (12..31) V's hidden
+//       tile i - 12 (v_split) -> cb_ple_kv
+//   P1  per element sum_k K^2, sum_k (K w) R16_b (w = bf16((1 + nk)(1 + nq)), cb_ple_w) and V^2, packed bf16 (cb_ple_p), each summed
+//       over its 32 elements (. E0) -> pages kk, kr (, vv) of cb_hc_out, which the writer packs as bf16 elements 0..2 of its 16 B segment
+//       (tile kPleSeg0 + i % 8, bytes 16 (i / 8)); before them an up streamer's V tile (-> slot tile 20 c + i - 12), after them an ss
+//       streamer's rr_b = ss(R16_b) (-> element b of tile kPleRr0 + b)
+//   P2  after the round, every streamer: kk_b, kr_b, vv at element b of rows (selection matmuls of tiles 80..87 with kPleC block 0's
+//       views), rr_b (tiles 88..91); s = kr rsqrt(kk / H + eps) rsqrt(rr / H + eps) / sqrt(H), s rsqrt(max(|s|, 1e-6)), sg = sigmoid,
+//       n = rsqrt(sg^2 vv / H + eps) (scalars); per branch (kPleC block 1 + b: g, taps t0..t3, the conv rows h(t-9), h(t-6), h(t-3) as
+//       32 x 32 views): GV = sg V (V: the writer's copy of the round's chip slice in the y view), Nc = bf16(GV n g) (cb_ple_nc page b:
+//       streamer 0's writer stores it in the DRAM ring at slot t mod 9 after the next round, when every streamer of the chip has read
+//       the slot's old row), C = silu(((t0 h9 + t1 h6) + t2 h3) + t3 Nc), R_b += GV + C (both views).
+// The CB indices are the batch > 1 / verify / row-group ones (free in a kHc build).
+constexpr bool kPle = get_named_compile_time_arg_val("ple") != 0;
+constexpr uint32_t kPleLayer = 1;
+constexpr uint32_t kPleC = 7;  // the PLE constants' ring entry: blocks of kPleViews bf16 32 x 32 views, cb_ple_c over the ring
+constexpr uint32_t cb_ple_c = 32, cb_ple_kv = 33, cb_ple_w = 34, cb_ple_p = 35, cb_ple_nc = 36, cb_ple_e = 37;
+constexpr uint32_t kPleSeg0 = 80, kPleRr0 = 88, kPleViews = 8, kPleRing = 9;
+static_assert(!kPle || kHc, "R2 D3: the PLE runs on the hyper-connections' state");
+// (cb_ple_c's pages are 64 B, the ring's unit: a view is 32 pages, a block kPleViews x 32)
+template <>
+struct EntryGeo<kPleC, true> {
+    static constexpr uint32_t Kt = kPleViews * 32;
+    static constexpr uint32_t sb = kPleViews * 32;
+    static constexpr uint32_t pages = kPleViews;
+    static constexpr uint32_t page_size = 2048;
+    static constexpr uint32_t block_bytes = kPleViews * 2048;
+    static constexpr uint32_t cb = cb_ple_c;
+};
+// the hub round of layer l's first round (the mixer's DJ round), and of the final mixer's (l = layers)
+constexpr uint32_t hc_r0(uint32_t l) { return 6 * l + (kPle && l >= kPleLayer ? 1 : 0); }
 
 struct RingCursor {
     uint32_t pos = 0;

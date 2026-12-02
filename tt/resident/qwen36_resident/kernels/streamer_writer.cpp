@@ -356,6 +356,16 @@ void kernel_main() {
         hc_zero = get_arg_val<uint32_t>(hc_args + 4) != 0;
         hc_dump = get_arg_val<uint32_t>(hc_args + 5);
     }
+    // (R2 D3, kPle: runtime args after the HC ones: the PLE conv ring (DRAM, bf16 32 x 32 views, view slot * 4 + b), this streamer's
+    // segment of the PLE round (its byte offset in the slot: tile kPleSeg0 + i % 8, 16 (i / 8)); the position from the reader's copy of
+    // the token state head (cb_dout, before compute first writes it): the ring slot t mod 9 the zero streamer stores Nc in)
+    uint32_t ple_ring = 0, ple_seg = 0, ple_slot = 0;
+    if constexpr (kPle) {
+        ple_ring = get_arg_val<uint32_t>(hc_args + 6);
+        ple_seg = get_arg_val<uint32_t>(hc_args + 7);
+        invalidate_l1_cache();
+        ple_slot = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base(cb_dout))[1] % kPleRing;
+    }
     static_assert(!kHc || (kSlots == 2 && !kHubBfp8 && groups == 1), "R2: the two bf16 slots of a batch-1 hub");
     uint32_t hc_half = 0;  // (half-layers so far: the R dump's page)
     // the hub slot of round `round` (this chip's), once the hub has published its slots
@@ -448,15 +458,82 @@ void kernel_main() {
         noc_semaphore_inc(hub_gather_sem, 1);
         cb_pop_front(cb_hc_out, 1);
     };
+    // R2 D3 (kPle): the PLE round. Compute's pages [V (an up streamer)], kk, kr, [vv (an up streamer)], [rr_b (an ss streamer)]: V to
+    // slot tile 20 c + j; kk, kr, vv as bf16 elements 0..2 of this streamer's 16 B segment (built over the kk page, whose elements 1..
+    // are 0); rr_b as element b of tile kPleRr0 + b; the zero streamer zeros the other chips' V tiles
+    auto ple_send = [&](uint32_t round) {
+        const bool v = hc_up_j != 0xFFFFFFFF;
+        const uint32_t pages = (v ? 2 : 0) + 2 + (hc_ss_b1 ? 1 : 0);
+        cb_wait_front(cb_hc_out, pages);
+        const uint32_t slot = hc_slot(round), src = get_read_ptr(cb_hc_out);
+        uint32_t p = 0;
+        if (v) {
+            noc_async_write(src, get_noc_addr(hub_x, hub_y, slot + (kHcSlice * chip + hc_up_j) * kTileBytes), kTileBytes);
+            p = 1;
+        }
+        volatile tt_l1_ptr uint16_t* seg = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + p * kTileBytes);
+        seg[1] = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + (p + 1) * kTileBytes)[0];
+        seg[2] = v ? reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + (p + 2) * kTileBytes)[0] : 0;
+        noc_async_write(src + p * kTileBytes, get_noc_addr(hub_x, hub_y, slot + ple_seg), 16);
+        if (hc_ss_b1) {
+            const uint32_t b = hc_ss_b1 - 1, ss = src + (pages - 1) * kTileBytes;
+            volatile tt_l1_ptr uint16_t* t0 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ss);
+            if (b > 0) {
+                t0[b] = t0[0];
+                t0[0] = 0;
+            }
+            noc_async_write(ss, get_noc_addr(hub_x, hub_y, slot + (kPleRr0 + b) * kTileBytes), kTileBytes);
+        }
+        if (hc_zero) {
+            constexpr uint32_t kZ = 32 - kHcSlice;
+            const uint32_t zeros = cb_base(cb_hc_r16) + kHcYView * 2048 + kHcSlice * kTileBytes;
+            for (uint32_t t = 0; t < kPleSeg0;) {
+                if (t == kHcSlice * chip) {
+                    t += kHcSlice;
+                    continue;
+                }
+                const uint32_t end = t < kHcSlice * chip ? kHcSlice * chip : kPleSeg0;
+                const uint32_t n = end - t < kZ ? end - t : kZ;
+                noc_async_write(zeros, get_noc_addr(hub_x, hub_y, slot + t * kTileBytes), n * kTileBytes);
+                t += n;
+            }
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(hub_gather_sem, 1);
+        cb_pop_front(cb_hc_out, pages);
+    };
+    // (D3: the zero streamer stores the step's conv rows Nc_b (compute's cb_ple_nc pages) in the ring at slot t mod 9, after the DJ round
+    // that follows the PLE: every streamer of the chip has then finished the PLE, i.e. read the slot's old row h(t - 9). Every streamer
+    // then releases the pages: they alias cb_hc_S, which compute's next post-op packs once they are free)
+    auto ple_store = [&]() {
+        cb_wait_front(cb_ple_nc, 4);
+        if (hc_zero) {
+            const InterleavedAddrGen<true> hring{.bank_base_address = ple_ring, .page_size = 2048};
+            for (uint32_t b = 0; b < 4; b++) {
+                noc_async_write(get_read_ptr(cb_ple_nc) + b * 2048, hring.get_noc_addr(ple_slot * 4 + b), 2048);
+            }
+            noc_async_write_barrier();
+        }
+        cb_pop_front(cb_ple_nc, 4);
+    };
     // one GR read's rounds (the DJ round, the gather round) after the block input's predecessor: the write's y (or x0) is in cb_x
-    // (its chip slice into the y view for compute's write); then h = x_in into cb_h
-    auto hc_rounds = [&](uint32_t r0, bool first) {
+    // (its chip slice into the y view for compute's write); then h = x_in into cb_h. (D3, ple: the PLE's round r0 - 1 first: the y view
+    // gets y, then the PLE round's V; the conv rows stored after the DJ round)
+    auto hc_rounds = [&](uint32_t r0, bool first, bool ple = false) {
         if (first) {
             cb_wait_front(cb_x, Ht);  // (x0, the reader's; compute pops it only after the token below)
         }
         hc_ycopy();
+        if (ple) {
+            ple_send(r0 - 1);
+            take_slots(r0);
+            hc_ycopy();
+        }
         hc_send_dj(r0);
         take_slots(r0 + 1);
+        if (ple) {
+            ple_store();
+        }
         hc_send_x(r0 + 1);
         take_slots(r0 + 2);
         // h = x_in: the gather round's vector into cb_h for the block (as rmsnorm's output was)
@@ -550,7 +627,7 @@ void kernel_main() {
         }
     };
     auto moe_half = [&](uint32_t l) {
-        const uint32_t round = kHc ? 6 * l + 5 : 2 * l + 1 + kRound0;
+        const uint32_t round = kHc ? hc_r0(l) + 5 : 2 * l + 1 + kRound0;
         if (kMoeRouter && router_kind != kRouterNone) {
             router_send(l);
         }
@@ -643,9 +720,9 @@ void kernel_main() {
         // mixer half
         if constexpr (kHc) {
             if (l > 0) {
-                take_slots(6 * l);  // (the previous layer's y)
+                take_slots(hc_r0(l - 1) + 6);  // (the previous layer's y; D3: before the PLE's round)
             }
-            hc_rounds(6 * l, l == 0);
+            hc_rounds(hc_r0(l), l == 0, kPle && l == kPleLayer);
         } else {
             take_slots(2 * l + kRound0);
         }
@@ -740,13 +817,13 @@ void kernel_main() {
         // (row groups: the mixers wrote group gr's o at gr * Ot tiles; o_tiles == Ot, see static_assert)
         cb_reserve_back(cb_o_in, kOinPages);
         cb_push_back(cb_o_in, kOinPages);
-        send_partial(kHc ? 6 * l + 2 : 2 * l + kRound0);
+        send_partial(kHc ? hc_r0(l) + 2 : 2 * l + kRound0);
         mark(l, 3);
 
         // mlp half
         if constexpr (kHc) {
-            take_slots(6 * l + 3);
-            hc_rounds(6 * l + 3, false);
+            take_slots(hc_r0(l) + 3);
+            hc_rounds(hc_r0(l) + 3, false);
         } else {
             take_slots(2 * l + 1 + kRound0);
         }
@@ -782,13 +859,13 @@ void kernel_main() {
         mark(l, 6);
         cb_reserve_back(cb_act, groups * It);
         cb_push_back(cb_act, groups * It);
-        send_partial(kHc ? 6 * l + 5 : 2 * l + 1 + kRound0);
+        send_partial(kHc ? hc_r0(l) + 5 : 2 * l + 1 + kRound0);
         mark(l, 7);
     }
     if constexpr (kHc) {
-        take_slots(6 * layers);
+        take_slots(hc_r0(layers));
         if constexpr (lm_head) {
-            hc_rounds(6 * layers, false);  // (R2 D2: the final mixer's rounds; x_in into cb_h, the LM head's input; the R dump in them)
+            hc_rounds(hc_r0(layers), false);  // (R2 D2: the final mixer's rounds; x_in into cb_h, the LM head's input; the R dump in them)
         } else {
             // the last block's y into R (compute's final write; its token page after it: the R dump)
             hc_ycopy();

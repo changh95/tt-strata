@@ -1,0 +1,348 @@
+{
+ "date": "2026-12-03",
+ "stage": "P1 R2 D3 (PLE round + conv ring) and D4 (device router with HC), O3, KCB 32",
+ "build": "RESIDENT_MODEL=flashnext RESIDENT_KCB_EXTRA_KB=32 RESIDENT_SIZE_OS=0; pinned tt-metal",
+ "kernel_text_bytes_N32_O3": {
+  "budget": 101248,
+  "d3": 88056,
+  "timing-hc-ple-lm": 89472,
+  "router-hc-ple-lm": 95956
+ },
+ "timing_48_layers_traced_ms": {
+  "D2 hc + LM head 8192": 7.221,
+  "+ PLE (d3-timing)": 7.276,
+  "+ router (d4-router)": 7.512,
+  "+ router + PLE (d4-router-ple)": 7.744
+ },
+ "round_ple_us": 17.474,
+ "d3_real_12_steps": [
+  {
+   "step": 0,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.027152,
+    0.031111,
+    24.767494,
+    1404.984985,
+    1402.285156,
+    396205408.0,
+    396205408.0,
+    396205408.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.003156,
+    "seg_rel": 0.004731,
+    "rr_rel": 0.0,
+    "seg_worst": 0.001953125
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.021085,
+    "lofi": 0.004766,
+    "lofi_tf32": 0.003547
+   },
+   "argmax_device": 614,
+   "argmax_lofi": 220
+  },
+  {
+   "step": 1,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.024065,
+    0.032315,
+    25.328894,
+    1473.009521,
+    1468.333862,
+    1093664640.0,
+    1093664640.0,
+    1093664640.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.002925,
+    "seg_rel": 0.009171,
+    "rr_rel": 0.006291,
+    "seg_worst": 0.00390625
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.015804,
+    "lofi": 0.004555,
+    "lofi_tf32": 0.004059
+   },
+   "argmax_device": 5690,
+   "argmax_lofi": 220
+  },
+  {
+   "step": 2,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.025539,
+    0.038569,
+    24.112013,
+    1781.561768,
+    1777.942261,
+    1816114432.0,
+    1816114432.0,
+    1816114432.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.003366,
+    "seg_rel": 0.009608,
+    "rr_rel": 0.013035,
+    "seg_worst": 0.001953125
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.04133,
+    "lofi": 0.012679,
+    "lofi_tf32": 0.007202
+   },
+   "argmax_device": 338,
+   "argmax_lofi": 104
+  },
+  {
+   "step": 3,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.023291,
+    0.036423,
+    33.63237,
+    1856.652832,
+    1842.751465,
+    1306460928.0,
+    1306460928.0,
+    1306460928.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.003246,
+    "seg_rel": 0.006006,
+    "rr_rel": 0.008651,
+    "seg_worst": 0.001953125
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.020787,
+    "lofi": 0.005201,
+    "lofi_tf32": 0.00678
+   },
+   "argmax_device": 2029,
+   "argmax_lofi": 3220
+  },
+  {
+   "step": 4,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.022713,
+    0.028425,
+    35.268192,
+    2205.802002,
+    2188.170898,
+    2108932480.0,
+    2108932480.0,
+    2108932480.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.002692,
+    "seg_rel": 0.008228,
+    "rr_rel": 0.004715,
+    "seg_worst": 0.005859375
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.017856,
+    "lofi": 0.005015,
+    "lofi_tf32": 0.006198
+   },
+   "argmax_device": 338,
+   "argmax_lofi": 220
+  },
+  {
+   "step": 5,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.025846,
+    0.036594,
+    33.152035,
+    1271.888184,
+    1266.075073,
+    610246976.0,
+    610246976.0,
+    610246976.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.002923,
+    "seg_rel": 0.007089,
+    "rr_rel": 0.004207,
+    "seg_worst": 0.0029296875
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.016327,
+    "lofi": 0.008253,
+    "lofi_tf32": 0.009901
+   },
+   "argmax_device": 338,
+   "argmax_lofi": 2300
+  },
+  {
+   "step": 6,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.022228,
+    0.035636,
+    32.26791,
+    2017.10083,
+    2007.36377,
+    1437567872.0,
+    1437567872.0,
+    1437567872.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.002996,
+    "seg_rel": 0.004708,
+    "rr_rel": 0.004005,
+    "seg_worst": 0.001953125
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.022139,
+    "lofi": 0.003807,
+    "lofi_tf32": 0.004235
+   },
+   "argmax_device": 338,
+   "argmax_lofi": 220
+  },
+  {
+   "step": 7,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.027469,
+    0.03053,
+    31.624025,
+    2501.730469,
+    2485.321045,
+    2441990912.0,
+    2441990912.0,
+    2441990912.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.00295,
+    "seg_rel": 0.008862,
+    "rr_rel": 0.000127,
+    "seg_worst": 0.0048828125
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.018061,
+    "lofi": 0.00715,
+    "lofi_tf32": 0.00502
+   },
+   "argmax_device": 1115,
+   "argmax_lofi": 237
+  },
+  {
+   "step": 8,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.024984,
+    0.041731,
+    26.402212,
+    2226.752197,
+    2221.229248,
+    2306453760.0,
+    2306453760.0,
+    2306453760.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.003163,
+    "seg_rel": 0.009431,
+    "rr_rel": 0.000186,
+    "seg_worst": 0.005859375
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.037751,
+    "lofi": 0.007657,
+    "lofi_tf32": 0.006555
+   },
+   "argmax_device": 4558,
+   "argmax_lofi": 5739
+  },
+  {
+   "step": 9,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.024481,
+    0.035869,
+    30.572206,
+    1430.938599,
+    1425.407349,
+    846910656.0,
+    846910656.0,
+    846910656.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.003123,
+    "seg_rel": 0.008264,
+    "rr_rel": 0.000137,
+    "seg_worst": 0.001953125
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.02992,
+    "lofi": 0.006494,
+    "lofi_tf32": 0.010627
+   },
+   "argmax_device": 338,
+   "argmax_lofi": 3841
+  },
+  {
+   "step": 10,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.02293,
+    0.032406,
+    27.84012,
+    1782.122559,
+    1775.628662,
+    1442183808.0,
+    1442183808.0,
+    1442183808.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.003069,
+    "seg_rel": 0.002515,
+    "rr_rel": 0.005882,
+    "seg_worst": 0.0009765625
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.023223,
+    "lofi": 0.004854,
+    "lofi_tf32": 0.005049
+   },
+   "argmax_device": 338,
+   "argmax_lofi": 6601
+  },
+  {
+   "step": 11,
+   "R_rel_vs_exact_per_tap": [
+    0.0,
+    0.024603,
+    0.02788,
+    40.891701,
+    836.066467,
+    830.330444,
+    194822464.0,
+    194822464.0,
+    194822464.0
+   ],
+   "ple_round_vs_lofi": {
+    "V_rel": 0.002869,
+    "seg_rel": 0.004224,
+    "rr_rel": 0.005951,
+    "seg_worst": 0.0009765625
+   },
+   "ple_ring_row_rel": {
+    "exact": 0.014802,
+    "lofi": 0.004588,
+    "lofi_tf32": 0.005467
+   },
+   "argmax_device": 33,
+   "argmax_lofi": 220
+  }
+ ],
+ "d3_reading": "FAILS: the PLE round itself matches the LoFi reference (V_rel ~0.3%, seg_rel <1%, ring row ~0.5%), but layer 1's attention DJ round then reads wrong P for units 20-23 (P_rel ~5, x_in rel ~1500) and R blows up (rel 1e8-2e9 vs exact); argmax_device = LoFi 0/12. Suspected: the 4 conv-row pages that alias cb_hc_S between layer 1's post-op and the DJ round. Timings stand as cost estimates; the fix is pending.",
+ "d4_reading": "device router + HC: 7.512 ms; the full skeleton without QSA (router + HC + PLE + 8K head) 7.744 ms; with R4's estimate (+0.12 ms at <=2K, +0.5 ms at 262K) about 7.9-8.3 ms per token before MTP",
+ "thermal": "every run started below 50 C; max 56.4 C",
+ "raw": "strata-data/probes/p1/r0/d3-real12.*, d3-timing.*, d4-router.*, d4-router-ple.*"
+}

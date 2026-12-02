@@ -551,6 +551,13 @@ def routing_breakdown(model, layers: int, tick_us: float) -> dict:
     ts = ts.reshape(n, S, layers, 32)
     hub = hub.reshape(n, -1, 8)
     order = model.moe["ring_order"]
+    # (tt-strata P1 R2 D4, hc: the MoE half's x is the MLP GR's gather round, 6 l + 4, the routing phase's marks in it and 6 l + 5;
+    # with the PLE (D3) layers 1.. one round later: mlp_hub.cpp route_phase, streamer_common.hpp hc_r0)
+    if getattr(model, "hc", None) is not None:
+        sh = lambda l: 6 * l + (1 if getattr(model, "ple", None) is not None and l >= 1 else 0)  # noqa: E731
+        r_x, r_e = (lambda l: sh(l) + 4), (lambda l: sh(l) + 5)
+    else:
+        r_x, r_e = (lambda l: 2 * l), (lambda l: 2 * l + 1)
     owners, partners, gate, moe = [], [], [], []
     for i in range(S):
         bank, j = divmod(i, 4)
@@ -570,7 +577,7 @@ def routing_breakdown(model, layers: int, tick_us: float) -> dict:
     med = lambda v: sorted(v)[len(v) // 2]  # noqa: E731
     for c in range(n):
         for l in range(1, layers):
-            x_mc = int(hub[c, 2 * l, 4])
+            x_mc = int(hub[c, r_x(l), 4])
             rel_ = lambda t: ((((int(t) - x_mc) + 2**31) % 2**32) - 2**31) * tick_us  # noqa: E731
             w = lambda cores, word: [rel_(ts[c, i, l, word]) for i in cores]  # noqa: E731
             rows["unit_ring2_pushed_last"].append(max(w(units, 30)))
@@ -592,10 +599,10 @@ def routing_breakdown(model, layers: int, tick_us: float) -> dict:
             bank, j = divmod(k, 4)
             key = f"bank {bank} j {j} role {order.index(bank)}"
             slowest[key] = slowest.get(key, 0) + 1
-            rows["hub_local_in"].append(rel_(hub[c, 2 * l, 6]))
-            rows["hub_entry_sent"].append(rel_(hub[c, 2 * l + 1, 6]))
-            rows["hub_entries_in"].append(rel_(hub[c, 2 * l + 1, 7]))
-            rows["hub_record_out"].append(rel_(hub[c, 2 * l, 7]))
+            rows["hub_local_in"].append(rel_(hub[c, r_x(l), 6]))
+            rows["hub_entry_sent"].append(rel_(hub[c, r_e(l), 6]))
+            rows["hub_entries_in"].append(rel_(hub[c, r_e(l), 7]))
+            rows["hub_record_out"].append(rel_(hub[c, r_x(l), 7]))
             seen, moe7 = w(moe, 26), w(moe, 16 + 7)
             rows["moe_record_seen"].append(med(seen))
             rows["moe_weights_seen"].append(med(w(moe, 27)))

@@ -262,6 +262,11 @@ def chain(ns) -> dict:
 ROUND_NAMES = ("DJ_attn", "x_in_attn", "y_attn", "DJ_mlp", "x_in_mlp", "y_mlp")
 
 
+def hc_r0(l: int, ple: bool = False) -> int:
+    """layer l's first hub round (streamer_common.hpp hc_r0: with the PLE (D3) its round 6 shifts layers 1.. by one)"""
+    return 6 * l + (1 if ple and l >= 1 else 0)
+
+
 def identity_gr() -> dict:
     """The identity preset: dj = 0 (P = 0, J = 0: a = 2 sigmoid(0) = 1), up = 0 (G = 1 / 2), gamma = 1 / 2: x_in = bf16(bf16(R) r), every
     branch the plain residual (fn_hc tests: test_the_identity_preset_reads_the_plain_residual)."""
@@ -321,7 +326,7 @@ def per_chip_branch(got, want) -> list:
     return [[_rel(got[b, 640 * c:640 * c + 640], want[b, 640 * c:640 * c + 640]) for c in range(4)] for b in range(4)]
 
 
-def round_checks(R_dev: list, taps: dict, gw_of, L: int) -> dict:
+def round_checks(R_dev: list, taps: dict, gw_of, L: int, ple: bool = False) -> dict:
     """The tap layer's rounds from the device's own inputs: DJ(R after the previous write) against the DJ tap (per unit u, fn_hc.dj_units:
     its slot tile, streamer u % 32; ss), x_in(R, the DJ tap) against the gather tap (per chip, per up streamer j), the write R_dev[h + 1]
     against R_dev[h] + a(DJ tap) bf16(y tap)."""
@@ -329,7 +334,7 @@ def round_checks(R_dev: list, taps: dict, gw_of, L: int) -> dict:
     out = {}
     for half, block in enumerate(("attn", "mlp")):
         h = 2 * L + half
-        r0 = 6 * L + 3 * half
+        r0 = hc_r0(L, ple) + 3 * half
         gw = gw_of(L, block)
         R = R_dev[h]
         res = {}
@@ -367,14 +372,14 @@ def round_checks(R_dev: list, taps: dict, gw_of, L: int) -> dict:
     return out
 
 
-def ref_round_checks(taps: dict, hc_ref, L: int) -> dict:
+def ref_round_checks(taps: dict, hc_ref, L: int, ple: bool = False) -> dict:
     """The tap layer's round vectors against the reference's own (HcRef.log)."""
     import fn_hc
     reads = [e for e in hc_ref.log if e["kind"] == "read" and e["l"] == L]
     writes = [e for e in hc_ref.log if e["kind"] == "write"]
     out = {}
     for half, e in enumerate(reads):
-        r0 = 6 * L + 3 * half
+        r0 = hc_r0(L, ple) + 3 * half
         row = {}
         if r0 in taps:
             P_dev, ss_dev = fn_hc.dj_unpack(taps[r0])
@@ -385,6 +390,52 @@ def ref_round_checks(taps: dict, hc_ref, L: int) -> dict:
             row["y_rel"] = _rel(taps[r0 + 2][:2560], writes[2 * L + half]["y"])
         out[e["block"]] = row
     return out
+
+
+def ple_round_vector(info: dict) -> torch.Tensor:
+    """(R2 D3) the PLE round's vector [96 x 32] from fn_ple.ple_step's intermediates: V (tiles 0..79), the segments (tile 80 + k, element
+    8 b + q of streamer 8 b + k: kk, kr, vv), rr_b at element b of tile 88 + b"""
+    v = torch.zeros(96 * 32)
+    v[:2560] = info["V"]
+    for i in range(32):
+        b, k = divmod(i, 8)
+        for q in range(3):
+            v[32 * (80 + k) + 8 * b + q] = info["seg"][i, q]
+    for b in range(4):
+        v[32 * (88 + b) + b] = info["rr"][b]
+    return v
+
+
+def ple_round_check(tap: torch.Tensor, info: dict) -> dict:
+    """the PLE round's tap against the mirror's vector: V, the segments (kk, kr, vv per streamer), rr"""
+    want = ple_round_vector(info)
+    got = tap.float().reshape(-1)[: 96 * 32]
+    seg = lambda v: torch.stack([v[32 * (80 + k) + 8 * b + q] for b in range(4) for k in range(8) for q in range(3)])  # noqa: E731
+    return dict(V_rel=_rel(got[:2560], want[:2560]), seg_rel=_rel(seg(got), seg(want)),
+                rr_rel=_rel(torch.stack([got[32 * (88 + b) + b] for b in range(4)]), info["rr"]),
+                seg_worst=float((seg(got) - seg(want)).abs().max()))
+
+
+def ple_inputs(src, ids) -> tuple:
+    """(R2 D3) the PLE's device weights (fn_ple.ple_weights_device of fn_hc.ple_device) and the steps' e rows (the stub host lookup over the
+    pack's n-gram table)"""
+    import fn_hc
+    import fn_ple
+    emb = StubPLEEmbedding(src, demo())
+    es, ctx = [], None
+    for t in ids:
+        e, ctx = emb.lookup(torch.tensor([[t]]), ctx)
+        es.append(e[0, 0].float())
+    return fn_ple.ple_weights_device(fn_hc.ple_device(src)), es
+
+
+def rand_ple(seed: int = 7) -> dict:
+    """random PLE weights in fn_ple.ple_weights_device's form (timing)"""
+    import fn_hc
+    g = torch.Generator().manual_seed(seed)
+    r = lambda *sh, s=1.0: s * torch.randn(*sh, generator=g)  # noqa: E731
+    return dict(key=fn_hc.bfp8_kn(r(2560, 4 * 2560, s=0.02)), value=fn_hc.bfp8_kn(r(2560, 2560, s=0.02)),
+                w=fn_hc.bf16(1 + r(4, 2560, s=0.1)), g=fn_hc.bf16(1 + r(4, 2560, s=0.1)), taps=fn_hc.bf16(r(4, 4, 2560, s=0.3)))
 
 
 def d1_inputs(ns) -> SimpleNamespace:
@@ -405,7 +456,8 @@ def d1_inputs(ns) -> SimpleNamespace:
     if getattr(ns, "lm_head", 0):  # (D2: the final mixer; identity preset: the identity GR)
         final = identity_gr() if ns.preset == "identity" else F.hc_final(src)
         final = dict(final, inject=False)
-    return SimpleNamespace(src=src, gdn_layers=gdn_layers, layers=layers, grs=grs, final=final,
+    pd, es = ple_inputs(src, ids) if getattr(ns, "ple", False) else (None, None)
+    return SimpleNamespace(src=src, gdn_layers=gdn_layers, layers=layers, grs=grs, final=final, pd=pd, es=es,
                            gr_list=[grs[(l, b)] for l in range(layers) for b in ("attn", "mlp")],
                            lays=[pm.layer(i) for i in gdn_layers] + [zero_moe_layer()],
                            routes=[M.fixed_routing([], gate=1.0) for _ in range(layers)], ids=ids, x0s=F.embed(src, ids))
@@ -426,9 +478,12 @@ def d1_model(mesh, ns, inp: SimpleNamespace):
     st = State(d, len(inp.gdn_layers), 1, 0, 256, zero=True)
     st0 = copy.deepcopy(st)
     moe = shared_moe_inputs(mesh, inp.lays, inp.routes, ns.E)
-    taps = [(6 * ns.tap_layer + k, tap_tensor(mesh)) for k in range(5)]
+    ple = inp.pd is not None
+    # (D3: the PLE round before the tap layer's when it is layer 1)
+    rounds = ([6] if ple and ns.tap_layer == 1 else []) + [hc_r0(ns.tap_layer, ple) + k for k in range(5)]
+    taps = [(r, tap_tensor(mesh)) for r in rounds[:5]]
     model = ResidentModel(mesh, d, w, st, inp.layers, inp.layers, moe=moe, lm_head=bool(V),
-                          hc=dict(grs=inp.gr_list, final=inp.final, dump=True, taps=taps), timeline=ns.timeline)
+                          hc=dict(grs=inp.gr_list, final=inp.final, dump=True, taps=taps, ple=inp.pd), timeline=ns.timeline)
     return model, d, w, st0, taps
 
 
@@ -473,12 +528,17 @@ def device(ns) -> dict:
         print(f"built in {time.time() - t0:.1f} s; preset {ns.preset}, taps on layer {L}'s rounds {[r for r, _ in taps]}", flush=True)
         # (lofi_tf32: the LoFi reference with the post-op's S0 / S1 and the ss squares as the HiFi4 matmuls take them, fn_hc tf32)
         refs = {k: copy.deepcopy(st) for k in ("exact", "lofi", "lofi_tf32", "plain_exact", "plain_lofi")}
-        hcs = {k: fn_hc.HcRef(grs, final=inp.final, tf32=(k == "lofi_tf32")) for k in ("exact", "lofi", "lofi_tf32")}
+        ple = inp.pd is not None
+        hcs = {k: fn_hc.HcRef(grs, final=inp.final, tf32=(k == "lofi_tf32"), ple_d3=inp.pd) for k in ("exact", "lofi", "lofi_tf32")}
+        hcs["lofi"].mm = hcs["lofi_tf32"].mm = M.lofi_mm  # (D3: the PLE's K / V columns on the projections' custom_mm path)
         V = getattr(ns, "lm_head", 0)
         fns = {k: moe_mlp_fn(lays, routes, shared=True, lofi=("lofi" in k)) for k in refs}
         for s, x0 in enumerate(x0s):
             pos = refs["exact"].pos
-            model.step(model.token_state(x0, pos))
+            if ple:
+                for hc in hcs.values():
+                    hc.e, hc.pos = inp.es[s], pos
+            model.step(model.token_state(x0, pos, ple_e=inp.es[s] if ple else None))
             ttnn.synchronize_device(mesh)
             R_dev = list(model.hc_r())
             tv = {r: read_tap(mesh, t) for r, t in taps}
@@ -493,8 +553,16 @@ def device(ns) -> dict:
                 want = hc.halves()
                 row[f"R_rel_vs_{k}"] = [_rel(a, b) for a, b in zip(R_dev, want)]
             row["R_final_per_branch_chip_vs_lofi"] = per_chip_branch(R_dev[-1], hcs["lofi"].halves()[-1])
-            row["rounds_from_device_inputs"] = round_checks(R_dev, tv, lambda l, b: grs[(l, b)], L)
-            row["rounds_vs_lofi_reference"] = ref_round_checks(tv, hcs["lofi"], L)
+            row["rounds_from_device_inputs"] = round_checks(R_dev, tv, lambda l, b: grs[(l, b)], L, ple)
+            row["rounds_vs_lofi_reference"] = ref_round_checks(tv, hcs["lofi"], L, ple)
+            if ple:  # (D3: the PLE round's vector, the conv ring's new row, the scalars)
+                info = hcs["lofi"].ple_info
+                if 6 in tv:
+                    row["ple_round_vs_lofi"] = ple_round_check(tv[6], info)
+                ring = model.ple_ring()
+                row["ple_ring_row_rel"] = {k: _rel(ring[pos % 9], hcs[k].ring[pos % 9]) for k in hcs}
+                row["ple_ring_rel_all"] = _rel(ring, hcs["lofi"].ring)
+                row["ple_sg"] = [round(float(v), 5) for v in info["sg"]]
             if V:  # (D2: the final mixer + LM head; logits per chip in vocab order, the argmax)
                 lg = model.logits().reshape(d.n, -1)[:, : d.vocab_chip].reshape(-1)
                 for k in ("exact", "lofi"):
@@ -515,7 +583,7 @@ def device(ns) -> dict:
     return res
 
 
-def hc_timeline(model, layers: int, tick_us: float) -> dict:
+def hc_timeline(model, layers: int, tick_us: float, ple: bool = False) -> dict:
     """Medians over layers 1.. (and chips): the hub's round times by kind (multicast to multicast, hub mark 4), the streamers' GR reads
     (compute marks 0 -> 1: the mixer's, 5 -> 6 on the MoE cores: the MLP's)."""
     import ttnn
@@ -525,8 +593,11 @@ def hc_timeline(model, layers: int, tick_us: float) -> dict:
     med = lambda v: round(sorted(v)[len(v) // 2], 3) if v else None  # noqa: E731
     out = {}
     for k, name in enumerate(ROUND_NAMES):
-        v = [float((hub[c, 6 * l + k, 4] - hub[c, 6 * l + k - 1, 4]) % 2**32) * tick_us for c in range(model.d.n) for l in range(1, layers)]
+        v = [float((hub[c, hc_r0(l, ple) + k, 4] - hub[c, hc_r0(l, ple) + k - 1, 4]) % 2**32) * tick_us
+             for c in range(model.d.n) for l in range(1, layers)]
         out[f"round_{name}_us"] = med(v)
+    if ple:  # (D3: the PLE's round, multicast to multicast)
+        out["round_ple_us"] = med([float((hub[c, 6, 4] - hub[c, 5, 4]) % 2**32) * tick_us for c in range(model.d.n)])
     S = model.S
     mix, mlp = [], []
     for c in range(model.d.n):
@@ -558,7 +629,7 @@ def hc_timeline(model, layers: int, tick_us: float) -> dict:
         segs = {p: [] for p in phases}
         for c in range(model.d.n):
             for l in range(1, layers):
-                s_ = 6 * l + k
+                s_ = hc_r0(l, ple) + k
                 w = [int(hub[c, s_ - 1, 4])] + [int(hub[c, s_, m]) for m in range(5)]
                 for m, p in enumerate(phases):
                     dt = (w[m + 1] - w[m]) % 2**32
@@ -575,7 +646,7 @@ def _rand_gr_w(seed):
             "up": 0.05 * torch.randn(4 * 2560, 320, generator=g), "inject": 0.02 * torch.randn(4, 4 * 2560, generator=g)}
 
 
-def timing_model(mesh, ns, hc_on: bool, kind: str = "shared", lm: int = 0):
+def timing_model(mesh, ns, hc_on: bool, kind: str = "shared", lm: int = 0, ple: bool = False):
     """r3_check timing's skeleton (random weights): kind "shared" (fixed records, the bf8 shared expert; r3_check timing --shared),
     "router" (r3_check timing --router: the pack layers' router on device, routed experts zero) or "r1" (R1's padded SwiGLU, no MoE);
     with random GRs if hc_on: (model, xs, ref)."""
@@ -602,7 +673,7 @@ def timing_model(mesh, ns, hc_on: bool, kind: str = "shared", lm: int = 0):
         routes = fixed_routes(layers, ns.E, seed=4)
         _, moe = moe_inputs(mesh, ns.copies, ns.E, routes, shared=True)
         w = dict(w, mlp=[])
-    hc = dict(grs=grs, final=dict(fn_hc.gr_device(_rand_gr_w(99)), inject=False)) if hc_on else None
+    hc = dict(grs=grs, final=dict(fn_hc.gr_device(_rand_gr_w(99)), inject=False), ple=rand_ple() if ple else None) if hc_on else None
     model = ResidentModel(mesh, d, w, st, layers, interval, moe=moe, timeline=ns.timeline, hc=hc, lm_head=bool(lm))
     return model, xs, ref
 
@@ -611,13 +682,13 @@ def timing(ns) -> dict:
     """r3_check timing --shared's skeleton with the hyper-connections (random GRs), or without (--no-hc)."""
     from r3_check import time_model
     layers = ns.n_layers
-    res = dict(mode="timing", layers=layers, hc=not ns.no_hc, gr_copies=ns.gr_copies, lm_head=ns.lm_head)
+    res = dict(mode="timing", layers=layers, hc=not ns.no_hc, gr_copies=ns.gr_copies, router=ns.router, ple=ns.ple, lm_head=ns.lm_head)
     with session(ns) as mesh:
-        model, xs, ref = timing_model(mesh, ns, not ns.no_hc, lm=ns.lm_head)
+        model, xs, ref = timing_model(mesh, ns, not ns.no_hc, "router" if ns.router else "shared", lm=ns.lm_head, ple=ns.ple)
         out = time_model(mesh, model, xs, ref, layers, ns)
         res.update(out)
         if ns.timeline and not ns.no_hc:
-            res["hc_timeline"] = hc_timeline(model, layers, out["timeline"]["tick_us"])
+            res["hc_timeline"] = hc_timeline(model, layers, out["timeline"]["tick_us"], ple=ns.ple)
             print(f"hc timeline (medians): {json.dumps(res['hc_timeline'])}", flush=True)
         print(f"{'no hc' if ns.no_hc else 'hc'}: traced step {out['step_ms']:.3f} ms ({layers} layers)", flush=True)
         del model
@@ -636,17 +707,18 @@ def host_build(ns) -> dict:
         row = dict(config=name)
         try:
             with fake_mesh.fake_ttnn(ns.grid_x) as mesh:
-                if name.startswith("d1") or name.startswith("d2"):
+                if name[:2] in ("d1", "d2", "d3"):
                     sub = copy.copy(ns)
                     sub.preset = "identity" if name.endswith("identity") else "real"
-                    sub.lm_head = 8192 if name.startswith("d2") else 0
+                    sub.lm_head = 8192 if name[:2] in ("d2", "d3") else 0
+                    sub.ple = name.startswith("d3")
                     model = d1_model(mesh, sub, d1_inputs(sub))[0]
                 else:  # (timing-{hc,nohc}-N: the shared skeleton; router-{hc,nohc}-N; r1-{hc,nohc}-N)
                     sub = copy.copy(ns)
                     parts = name.split("-")
                     sub.n_layers = int(parts[-1]) if parts[-1].isdigit() else ns.n_layers
                     kind = {"timing": "shared", "router": "router", "r1": "r1"}[parts[0]]
-                    model = timing_model(mesh, sub, parts[1] == "hc", kind)[0]
+                    model = timing_model(mesh, sub, parts[1] == "hc", kind, lm=8192 if "lm" in parts else 0, ple="ple" in parts)[0]
                 low = min(model.l1_addrs)
                 row.update(cb_top=model._cb_top, ring_bytes=model.ring_bytes, hc=model.hc is not None, hidden=HIDDEN,
                            l1_buffers_low=low, l1_slack_est=low - (fake_mesh.L1_BASE + model._cb_top))
@@ -679,11 +751,15 @@ def _streamer_args(model, mesh) -> dict:
         r0 = 35 + ((5 + 2 * copies + int(model.moe_shared) + (8 if model.moe_router else 0)) if m else 0)
         c0 = 8 + ((5 if model.moe_router else 3) if m else 0)
         rd, wr, cp = (pd.kernels[k].runtime_args for k in range(3))
+        pl = model.ple is not None  # (D3: reader + 8, writer + 2, compute + 1; their PLE columns agree)
         bad = []
         for i, c in enumerate(cores):
             r_, w_, c_ = list(rd[c.x][c.y]), list(wr[c.x][c.y]), list(cp[c.x][c.y])
-            ok = len(r_) == r0 + 12 and len(c_) == c0 + 4 and r_[r0] == c_[c0 + 1] and r_[r0 + 9] == c_[c0 + 3]
-            ok = ok and w_[-6:-2] == c_[c0:c0 + 4] and (r_[r0 + 4] == 2) == (i >= 12)  # (up: 2 columns of 2 DJ-geometry blocks)
+            ok = len(r_) == r0 + 12 + 8 * pl and len(c_) == c0 + 4 + pl and r_[r0] == c_[c0 + 1] and r_[r0 + 9] == c_[c0 + 3]
+            wh = w_[-8:-4] if pl else w_[-6:-2]
+            ok = ok and wh == c_[c0:c0 + 4] and (r_[r0 + 4] == 2) == (i >= 12)  # (up: 2 columns of 2 DJ-geometry blocks)
+            if pl:
+                ok = ok and r_[r0 + 12] == (c_[c0 + 4] >> 16) + (i >= 12) and r_[r0 + 19] == i
             if not ok:
                 bad.append(i)
         out["hc_arg_positions_ok"] = not bad and len(cores) == model.S
@@ -717,6 +793,8 @@ def main(argv=None) -> int:
                     help="host-build: configs (d1-identity, d1-real, {timing,router,r1}-{hc,nohc}-N)")
     ap.add_argument("--pack-layers", default="24", help="host-build router-*: the pack layers of the MoE copies")
     ap.add_argument("--grid-x", type=int, default=11, help="host-build / --fake: the fake mesh's logical grid width")
+    ap.add_argument("--router", action="store_true", help="timing: R2 D4, the pack layers' router on device (r3_check timing --router's skeleton)")
+    ap.add_argument("--ple", action="store_true", help="device / timing: R2 D3, the PLE at layer 1 (device: the pack's, e from the stub lookup)")
     ap.add_argument("--fake", action="store_true", help="device / timing: on fake_mesh's host-only mesh (CPU; the host-side paths only)")
     ap.add_argument("--out")
     ns = ap.parse_args(argv)
