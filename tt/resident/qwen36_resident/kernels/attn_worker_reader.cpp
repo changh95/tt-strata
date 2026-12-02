@@ -576,10 +576,10 @@ void kernel_main() {
                     place_row0(grows + (v0 + d) * kRowTile + user_offset(u % batch), v + d * kTile);
                 }
                 if constexpr (kQsa) {
-                    // (R4.1b-2: the raw index key, the projection row's tiles v0 + Dt + kIt .. (after the index query's kIt))
+                    // (R4.1b-2: the raw index key, the projection row's tiles v0 + Dt + kIqT .. (after the 4 index query heads))
                     cb_reserve_back(cb_ikraw, kIt);
                     for (uint32_t d = 0; d < kIt; d++) {
-                        place_row0(grows + (v0 + Dt + kIt + d) * kRowTile + user_offset(u % batch), get_write_ptr(cb_ikraw) + d * kTile);
+                        place_row0(grows + (v0 + Dt + kIqT + d) * kRowTile + user_offset(u % batch), get_write_ptr(cb_ikraw) + d * kTile);
                     }
                 }
                 noc_async_read_barrier();

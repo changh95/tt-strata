@@ -159,9 +159,10 @@ KV_TILE_BYTES = {**TILE_BYTES, ttnn.bfloat16: 2048}
 # place (kernels/attn_common.hpp kQsa): per chip one bf16 ROW_MAJOR tensor [copies * C, 512], a row [V | K] (the demo's packed_kv_cache
 # row: K normed and roped), C rows per layer copy (the allocated context); the attention KV CBs in bf16. Batch-1 decode only.
 QSA_INPLACE = MODEL == "flashnext" and os.environ.get("RESIDENT_QSA_INPLACE", "0") == "1"
-# (R4.1b-2: with it the indexer's upkeep — the projection row's index columns [q head (128) | raw key (128)] after v, the raw-key ring and
-# the compressed index cache per layer copy, kernels/attn_common.hpp kIt)
-QID, QRATIO = 128, 4
+# (R4.1b-2: with it the indexer's upkeep — the projection row's index columns [the 4 index query heads (4 x 128) | raw key (128)] after v
+# (every chip all 4 heads: R4.2 scores the blocks locally, no cross-chip sum), the raw-key ring and the compressed index cache per layer
+# copy, kernels/attn_common.hpp kIt / kIqT)
+QID, QRATIO, QIH = 128, 4, 4
 K_DT = ttnn.bfloat16 if QSA_INPLACE else (ttnn.bfloat4_b if K_BFP4 else ttnn.bfloat8_b)
 # (S0-8 A/B: 0 = the decode-written K rows truncated by the packer, no writer hop — a timing probe, not for serving)
 K_RTN = os.environ.get("RESIDENT_KV_K_RTN", "1") == "1"
@@ -456,10 +457,10 @@ class Dims:
         self.aq = self.h * HD
         self.gate0, self.k0 = self.aq, 2 * self.aq
         self.v0 = self.k0 + HD
-        # (R4.1b-2, QSA in place: + the index query head of the chip and the raw index key)
+        # (R4.1b-2, QSA in place: + the 4 index query heads and the raw index key)
         self.iq0 = self.v0 + HD
-        self.ik0 = self.iq0 + QID
-        self.a_cols = pad(self.v0 + HD + (2 * QID if QSA_INPLACE else 0))
+        self.ik0 = self.iq0 + QIH * QID
+        self.a_cols = pad(self.v0 + HD + ((QIH + 1) * QID if QSA_INPLACE else 0))
         assert self.aq == self.gv, "the out-projections of both mixers take the same K"
         self.Ot = self.gv // TILE
         self.ic = INTER // n

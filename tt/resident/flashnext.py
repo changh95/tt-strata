@@ -112,8 +112,8 @@ def qsa_layer(src, i: int, d) -> tuple[dict, list]:
     chips 0, 1 head 0, chips 2, 3 head 1, a copy each), the zero-centred q / k norms folded as (1 + w) (bf16), o_proj's columns of the
     chip's heads. Below 2,048 tokens QSA selects every token, so this dense attention is QSA there (tt/resident/fn_qsa.py); the indexer
     is R4.2's. Returns (attn, out) as zero_attn_layer's.
-    R4.1b-2 (QSA in place, model.QSA_INPLACE): the indexer's columns after v — chip c's index query head c (index_qk_proj rows 128 c ..) and
-    the raw index key (rows 512 ..) — and its norms (1 + w) as wiq, wik."""
+    R4.1b-2 (QSA in place, model.QSA_INPLACE): the indexer's columns after v — the 4 index query heads (index_qk_proj rows 0 .. 511, on every
+    chip: R4.2 scores the blocks locally) and the raw index key (rows 512 ..) — and its norms (1 + w) as wiq, wik."""
     qg = src.layer(i, "self_attn.q_proj.weight").reshape(NQ, 2, HD, -1)          # [24, q | gate, 256, 2560]
     k = src.layer(i, "self_attn.k_proj.weight").reshape(NKV, HD, -1)              # [2, 256, 2560]
     v = src.layer(i, "self_attn.v_proj.weight").reshape(NKV, HD, -1)
@@ -125,7 +125,7 @@ def qsa_layer(src, i: int, d) -> tuple[dict, list]:
         g = c // (d.n // NKV)
         W = torch.cat([qg[h * c:h * (c + 1), 0].reshape(-1, HIDDEN_REAL), qg[h * c:h * (c + 1), 1].reshape(-1, HIDDEN_REAL), k[g], v[g]])
         if QSA_INPLACE:
-            W = torch.cat([W, iqk[QID * c:QID * (c + 1)], iqk[4 * QID:5 * QID]])
+            W = torch.cat([W, iqk[:4 * QID], iqk[4 * QID:5 * QID]])
         chips.append(dict(Wq=quantize(_pad(W.T.bfloat16().float(), HIDDEN, d.a_cols), PROJ_DT)))
     one = lambda n_: (1.0 + src.layer(i, f"self_attn.{n_}.weight").float()).bfloat16().float()  # noqa: E731
     attn = dict(chips=chips, wq=one("q_norm"), wk=one("k_norm"))

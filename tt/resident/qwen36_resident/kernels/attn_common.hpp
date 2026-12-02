@@ -372,6 +372,8 @@ constexpr uint32_t cb_qsarow = 54;            // tail writer: the new row, [V | 
 // compressed cache every step (final at P % 4 == 3). The ring [32, 128] and the compressed cache's tile row are read, updated by 0/1
 // masks (exact) and written back whole (kIt tiles each); per layer copy c: ring pages c kIt .., compressed tile row c T + (P / 4) / 32.
 constexpr uint32_t kIt = 4;                   // the index head's 128 columns in tiles
+// the projection row's index columns after v: the 4 index query heads (every chip all of them, R4.2 scores locally), then the raw key
+constexpr uint32_t kIqT = 4 * kIt;
 constexpr uint32_t cb_ikraw = 55;             // the raw index key (row 0, kIt tiles; the rest zero)
 constexpr uint32_t cb_ring = 56, cb_comp = 57;  // the ring's / the compressed tile row's kIt tiles as read
 constexpr uint32_t cb_ikw = 58;               // the layer's (1 + w_ik), kIt tiles, rows replicated
