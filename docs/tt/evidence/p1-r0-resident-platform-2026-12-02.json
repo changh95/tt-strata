@@ -1,0 +1,19 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1 stage 3, R0: the owner's resident engine (dense Qwen3.8-27B) on our pinned tt-metal and on T2",
+ "source": "tt-metal cd580b3db93 qwen36_resident, vendored in tt/resident/qwen36_resident with three API changes (tt/resident/README.md)",
+ "random_bringup": {
+  "cmd": "qwen36_resident.tests.e0_bringup random --layers 4 --steps 4 --batches 1,8",
+  "B1": "worst rel 0.0554, PCC 0.99852 against torch_step (fp32)",
+  "B8": "worst rel 0.0804, PCC 0.99708",
+  "reference": "the branch notes PCC 0.9974 at 4 layers for its 8-row verify (tests/db_verify.py:153); no recorded e0 numbers"
+ },
+ "tpot": {
+  "cmd": "qwen36_resident.tests.e0_bringup paged --layers 64 --steps 1 --batches 1 --time-steps 128 --no-ref --max-pos 2048",
+  "result": "traced step 10.667 ms (contiguous KV) / 10.662 ms (paged KV), the two bit-identical; 64 layers of the 27B shapes, random weights, batch 1, position 37",
+  "owner_reference": "11.55 ms TPOT at 128 prompt tokens (serve/README.md:52-53, real weights, through vLLM)",
+  "thermal": "chips at most 64 C, AICLK 1350 under load (800 at idle), no trip"
+ },
+ "reading": "the resident design runs on v0.83 and T2 at the owner's speed: one program per chip per step, near DRAM bandwidth. The microbenchmarks (dram_read_bench, ccl_allreduce_bench) have no driver in the package; the full-step time is the stronger check.",
+ "raw": "strata-data/probes/p1/r0/"
+}

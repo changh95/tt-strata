@@ -361,3 +361,11 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
   n-gram rows from the pack (n-gram rows checked too: cosine 0.997, IQ4_NL). First start 629 s with the pack's own caches. Answers are coherent and
   close to the checkpoint's; speed equals the checkpoint's (bfp4_b experts on the device either way). The start-up replay diverges from the
   original model's records at tokens 0-38, as expected: G5 for the pack needs Ref A' records.
+
+## 2026-12-02: P1 stage 3 approved: resident decode; R0 done (the owner's engine runs on our pin at its speed)
+- Plan (approved): decode as one persistent program per chip per step (the owner's resident design), prefill stays the demo's; one copy of
+  the experts (the resident MoE reads the demo's bfp4 layout); R0 platform, R1 GDN, R2 hyper-connections, R3 MoE, R4 QSA, R5 48 layers,
+  R6 engine with the state hand-off, R7 MTP; stop near the RTX 5090.
+- R0 (`docs/tt/evidence/p1-r0-resident-platform-2026-12-02.json`): `tt/resident/qwen36_resident` vendored from tt-metal `cd580b3db93` with three
+  API changes for v0.83 (`tt/resident/README.md`). Random 4-layer bring-up: PCC 0.9985 (batch 1) / 0.9971 (batch 8) against the fp32 torch
+  step. The 64-layer 27B step runs traced in **10.67 ms** on T2 (the owner's 11.55 ms TPOT), contiguous and paged KV bit-identical.
