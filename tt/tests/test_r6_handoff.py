@@ -119,6 +119,29 @@ def test_the_ple_ring_reads_what_the_demos_shift_register_reads(position):
         ring[R6.ple_ring_slot(t)] = new
 
 
+@pytest.mark.parametrize("position", [9, 13, 1000, 32766])
+def test_the_ple_ring_start_and_its_device_rows(position):
+    """The resident ring's layout: start [9, 4, 2560] in slot order (slot = position mod 9) from the 4 chips' [9, 4, 640] histories; the
+    device rows per chip [9, 4, 1024], the chip's slice in elements 0..639 and zeros in 640..1023."""
+    rng = np.random.default_rng(position)
+    chips = [rng.standard_normal((9, 4, 640)).astype(np.float32) for _ in range(4)]
+    start = R6.ple_ring_start(chips, position)
+    assert start.shape == (9, 4, 2560)
+    for i in range(9):                                                       # row i = token P - 9 + i
+        slot = (position - 9 + i) % 9
+        for chip in range(4):
+            assert np.array_equal(start[slot, :, 640 * chip:640 * chip + 640], chips[chip][i])
+    image = R6.ple_ring_device_image(start)
+    assert image.shape == (4, 9, 4, 1024) and image.nbytes // 4 * 2 == 4 * 73_728   # bf16 bytes per chip: 73,728
+    assert not image[:, :, :, 640:].any()
+    for chip in range(4):
+        assert np.array_equal(image[chip, :, :, :640], start[:, :, 640 * chip:640 * chip + 640])
+    taps = R6.ple_ring_taps(start, position)                                 # the first step reads tokens P-9, P-6, P-3
+    assert all(np.array_equal(t, np.concatenate([c[k] for c in chips], axis=-1)) for t, k in zip(taps, (0, 3, 6)))
+    with pytest.raises(ValueError):
+        R6.ple_ring_start(chips[:3], position)
+
+
 def test_the_ring_select_picks_the_open_blocks_keys():
     for position in (0, 4, 37, 63, 64, 1001):
         s = R6.ring_select_rows(position)
@@ -130,7 +153,7 @@ def test_the_ring_select_picks_the_open_blocks_keys():
 
 def test_the_plan_sizes():
     p = R6.handoff_plan(32000, 32768)
-    assert (p["gdn_bytes"], p["conv_bytes"], p["ple_bytes"], p["gdn_jobs"]) == (28_311_552, 552_960, 46_080, 36)
+    assert (p["gdn_bytes"], p["conv_bytes"], p["ple_bytes"], p["gdn_jobs"]) == (28_311_552, 552_960, 73_728, 36)
     assert p["qsa_resident_bytes"] == 13 * 35_700_736 == 464_109_568 and p["qsa_read"] == 0
     big = R6.handoff_plan(262000, 262144, qsa_in_place=False)
     assert R6.handoff_plan(262000, 262144)["qsa_resident_bytes"] == 13 * 285_261_824

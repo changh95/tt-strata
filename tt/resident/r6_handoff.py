@@ -36,6 +36,7 @@ GDN_TILES_PER_HEAD = (HEAD_DIM // TILE) ** 2     # 16 fp32 tiles of S[k][v]
 GDN_PAGE_BYTES = TILE * TILE * 4                 # 4,096
 GDN_PAGES_PER_LAYER = VALUE_HEADS_PER_CHIP * GDN_TILES_PER_HEAD                          # 192
 PLE_HISTORY, PLE_BRANCHES, PLE_COLS = 9, 4, 640  # layer 1's conv rows: 4 branches x the chip's hidden slice
+PLE_RING_COLS = 1024                             # the resident ring's row per chip: the 640-wide slice, then 384 zeros
 PLE_DILATION = 3                                 # taps t - 9, t - 6, t - 3 and t (kernel 4, dilation 3)
 QSA_KV_ROW_BYTES = 2 * 256 * 2                   # one token's [V 256 | K 256] bf16 row of a chip's KV head
 QSA_INDEX_DIM, QSA_COMPRESS, QSA_WRITE_ROWS = 128, 4, 32
@@ -178,7 +179,10 @@ def scatter_history(compact, pairs, copies: int, slot_elems: int, streamers: int
     return out
 
 
-# ---- 3. PLE conv history: the ring rule decided for R2 -------------------------------------------------------------------------------
+# ---- 3. PLE conv history: the ring of R2 -----------------------------------------------------------------------------------------------
+# The resident engine's device ring (resident agent, 2026-12-03): per chip [9 slots, 4 branches, 1024] bf16 row-major, elements 0..639 of a
+# row the chip's hidden slice (640 c .. 640 c + 639) and 640..1023 zero; slot = position mod 9, the slot of t - 9 read before t is written into
+# it. The host builder takes the ring's start as [9 slots, 4, 2560] (the chips' slices side by side).
 
 def ple_ring_slot(position: int) -> int:
     """Slot of the PLE row of token `position` in the resident's 9-slot ring."""
@@ -200,6 +204,26 @@ def ple_ring_from_history(rows9, position: int) -> np.ndarray:
 def ple_ring_taps(ring, position: int) -> tuple:
     """The three history rows the PLE conv of token `position` reads: tokens t-9, t-6, t-3 (read before slot t mod 9 is written)."""
     return tuple(ring[ple_ring_slot(position - d)] for d in (9, 6, 3))
+
+
+def ple_ring_start(chip_rows9, position: int) -> np.ndarray:
+    """The ring's start [9 slots, 4, 2560] at the hand-off from the demo's per-chip PLE history: chip_rows9[c] is chip c's [9, 4, 640]
+    (oldest first, the chunk state's rows history or the generic shift register), its columns the hidden 640 c .. 640 c + 639."""
+    chips = [np.asarray(rows) for rows in chip_rows9]
+    if len(chips) != CHIPS or any(rows.shape != (PLE_HISTORY, PLE_BRANCHES, PLE_COLS) for rows in chips):
+        raise ValueError(f"the PLE history is {CHIPS} chips of [{PLE_HISTORY}, {PLE_BRANCHES}, {PLE_COLS}]")
+    return ple_ring_from_history(np.concatenate(chips, axis=-1), position)
+
+
+def ple_ring_device_image(start) -> np.ndarray:
+    """The ring's start [9, 4, 2560] as the per-chip device rows [4 chips, 9, 4, 1024]: chip c's slice in elements 0..639, zeros after."""
+    a = np.asarray(start)
+    if a.shape != (PLE_HISTORY, PLE_BRANCHES, CHIPS * PLE_COLS):
+        raise ValueError(f"the PLE ring start is [{PLE_HISTORY}, {PLE_BRANCHES}, {CHIPS * PLE_COLS}], got {a.shape}")
+    image = np.zeros((CHIPS, PLE_HISTORY, PLE_BRANCHES, PLE_RING_COLS), dtype=a.dtype)
+    for chip in range(CHIPS):
+        image[chip, :, :, :PLE_COLS] = a[:, :, chip * PLE_COLS:(chip + 1) * PLE_COLS]
+    return image
 
 
 # ---- 4. QSA: the caches stay; what the prefill leaves real ----------------------------------------------------------------------------
@@ -260,7 +284,7 @@ def handoff_plan(position: int, context: int, *, qsa_layers: int = 13, qsa_in_pl
         raise ValueError("the position must be inside the allocated context")
     gdn = len(GDN_LAYERS) * GDN_PAGES_PER_LAYER * GDN_PAGE_BYTES
     conv = len(GDN_LAYERS) * CONV_HISTORY * CONV_COLS * 2
-    ple = PLE_HISTORY * PLE_BRANCHES * PLE_COLS * 2
+    ple = PLE_HISTORY * PLE_BRANCHES * PLE_RING_COLS * 2               # the ring's rows as written (46,080 B of them real)
     moved = gdn + conv + ple
     plan = dict(position=position, context=context, gdn_bytes=gdn, conv_bytes=conv, ple_bytes=ple, gdn_jobs=len(GDN_LAYERS),
                 qsa_resident_bytes=qsa_layers * qsa_cache_bytes(context))

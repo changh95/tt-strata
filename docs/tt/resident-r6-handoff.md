@@ -13,14 +13,14 @@ Hardware: T2, 4 Blackhole chips, 1x4 mesh, batch 1.
 - **What must move.** Only the GDN recurrent state, plus small history rows, has to be copied:
   - 28.3 MB per chip of GDN state;
   - 0.55 MB of GDN conv history;
-  - 46 KB of PLE history;
+  - 46 KB of PLE history (72 KB as the resident ring writes it, with its zero padding);
   - a 12 KB token state written by the host.
 - **What can stay.** The QSA caches can stay where the demo prefill wrote them, if R4 reads and writes them in place. R3 already does the same with the demo's experts. At a 32K allocated context the caches are 464 MB per chip, and 3.7 GB per chip at 262K.
 - **Cost.** Estimated 1.5-3.5 ms per request with eager ops, and 0.5-1.5 ms with one small gather kernel. Nothing goes through the host.
 - **It can replace the demo's own hand-off.** That eager finish measured 32-46 ms per request (`docs/tt/evidence/p1-prefill-levers-2026-12-03.json`, "handoff").
 - **Decisions this needs from other stages:**
   - (a) R4 keeps the demo's QSA cache formats and KV-head placement, and works on them in place (§4.3).
-  - (b) R2 fixes the PLE ring's index rule (§3, row 3).
+  - (b) R2 fixes the PLE ring's index rule (§3, row 3). Decided 2026-12-03: slot = position mod 9, in the resident agent's layout.
   - (c) R7 does the same as R4 for the MTP layer's caches.
 
 ## 2. When it runs
@@ -46,7 +46,7 @@ Per chip. Demo GDN layer L is resident GDN copy c = (number of GDN layers before
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1 | GDN recurrent state x36 | `generic_state.layers[L].attention.recurrent`, already final after the chunk commits (`demo:ttnn/gdn.py:630-659`; `layer.py:1445-1451`) | [1,12,128,128] fp32 TILE, DRAM interleaved, 192 pages of 4 KB; value heads 12d..12d+11; page h·16 + kt·4 + vt, S[k][v] | `state_t` (`res:model.py:1356-1359`, `_state_host` 3365-3375) | fp32 tiles, interleaved, page ((c·12 + h)·users + slot)·16 + kt·4 + vt; keys are rows | none: the bytes are the same. Layer L's 192 pages go to pages c·192 .. c·192+191 (batch 1, slot 0). Page p is in bank p % 8 on both sides, so every page stays in its bank. | 28,311,552 |
 | 2 | GDN conv history x36 (3 rows) | v2: chunk `history` rows 0..2 = tokens P−3..P−1 ([1,1,32,2560] bf16 TILE). v1: generic `conv` slots (P+1)%4, (P+2)%4, (P+3)%4 (`gdn.py:2434-2448`, `layer.py:1512-1515`) | bf16 TILE; row 0 of each slot tile is real; per-chip columns [q 4 heads \| k 4 \| v 12] (`tt/gdn.py:189-233`) | `hist_t` (`res:model.py:1335-1337`) | bf16 row-major, one 6,144 B row per (streamer, copy), 3 slots. The token of age a (0 = oldest) sits in slot (P + a) % 3 at ring step P (`res:kernels/streamer_common.hpp:285-292`, `_hist_host` 3276-3329) | take the 3 rows out of the tiles, put them in ring order for P % 3, then scatter the columns by `hist_index` (3252-3274). Same column order on both sides (`tt/resident/flashnext.py:58-80`). | 552,960 real (7,077,888 allocated) |
-| 3 | PLE conv history (layer 1, 9 rows) | v2: chunk PLE `history` [1,9,4,640], oldest first (`demo:ttnn/ple.py:402-414`). v1: generic `conv[0..8]`, a shift register where slot 0 is t−9 (`ple.py:289-316`, `1209-1224`) | bf16 TILE, rows 0..3 = the 4 branches, columns = the chip's 640 | the PLE ring of R2 (`docs/tt/resident-r2-hc.md` §4.6: 9 slots, taps t−9, t−6, t−3, writes slot t), not built | proposed: bf16 row-major [9, 4, 640] | proposed: row i (token P−9+i) goes to slot (P+i) % 9, with the ring indexed by position mod 9 | 46,080 |
+| 3 | PLE conv history (layer 1, 9 rows) | v2: chunk PLE `history` [1,9,4,640], oldest first (`demo:ttnn/ple.py:402-414`). v1: generic `conv[0..8]`, a shift register where slot 0 is t−9 (`ple.py:289-316`, `1209-1224`) | bf16 TILE, rows 0..3 = the 4 branches, columns = the chip's 640 | the PLE ring of R2 (`docs/tt/resident-r2-hc.md` §4.6: 9 slots, taps t−9, t−6, t−3, writes slot t; the slot of t−9 is read before t is written into it) | per chip [9 slots, 4 branches, 1024] bf16 row-major: elements 0..639 the chip's slice, 640..1023 zero (resident agent, 2026-12-03). The host builder `model.ple_host_tables(..., ring=)` takes its start as [9, 4, 2560], and `hc["ple_ring"]` holds that start | row i (token P−9+i) goes to slot (P+i) % 9; each chip's 640 columns are padded to 1024 with zeros (`r6_handoff.ple_ring_start`, `ple_ring_device_image`) | 73,728 written (46,080 real) |
 | 4 | QSA K/V x12 (+1 MTP) | `packed_kv_cache` (`demo:ttnn/qsa.py:3508-3526`); rows < P are real | [1,1,C,512] bf16 ROW_MAJOR, a row is [V 256 \| K 256] with K normed and roped; KV head 0 on chips 0 and 1, head 1 on chips 2 and 3; 1 KB pages | proposed: read and written in place by R4 | the demo's format | none | 33,554,432 per layer at C = 32,768 |
 | 5 | Indexer compressed keys x12 (+1) | `compressed_index_cache`; rows < P//4 are final; row P//4 is garbage until the ring rewrites it; the last 32 rows are zero | [1,1,C/4+32,128] bf16 TILE, the same on all chips | proposed: in place (R4) | the demo's format | none | 2,105,344 per layer |
 | 6 | Open-block raw keys x12 (+1) | v1: `raw_key_ring` rows 0..P%4−1, rows 4..31 must stay zero. v2: the 32-row chunk's `kept_raw` and the exact 0/1 ring-select matmul (`qsa.py:6042-6084`, `1653-1664`) | [1,1,32,128] bf16 TILE, the same on all chips | proposed: R4 uses the demo's ring in place | the demo's format | v2: one matmul per layer, as `finish_prefill` does | 8,192 per layer |
@@ -69,7 +69,7 @@ Hyper-connections and the MoE keep nothing between tokens (`demo:ttnn/model.py:1
 | --- | --- | --- | --- | --- |
 | GDN state | `prefill/kernels/handoff.cpp` kind 0, chip-local, via `page_jobs` / `_page_copy` on 8 cores (`res:model.py:836-867`, `2847-2892`); no edit | 36 jobs of 192 pages x 4 KB = 28.3 MB (6,912 pages) | the job table once at start: the addresses never change | 0.2-1 ms. Reading and writing 28.3 MB takes about 0.12 ms at ~480 GB/s, the DRAM rate if each of the 8 banks gives the ~60 GB/s that plan R0 checks for. `handoff.cpp` has no measured GB/s. |
 | Conv history | eager ttnn ops: per layer, slice rows 0..2, untilize, and a 3-row permutation for P % 3, then one concat into a compact [36·3·80, 32] bf16 row-major tensor; then `prefill/kernels/hist_scatter.cpp` (`res:hist_scatter.cpp:4-23`), no edit | 553 KB | per request; the 3 permutations can be built at start | 1-2 ms (about 110 eager ops). Later: one new gather kernel (a new file) reading the face rows straight into the compact pages, about 0.1 ms. |
-| PLE history | eager ttnn ops (untilize, rotate by P % 9) into the R2 ring, or one gather kernel | 46 KB | per request | 0.1-0.3 ms |
+| PLE history | eager ttnn ops (untilize, pad 640 → 1024 with zeros, rotate the 9 slots by P % 9) into the R2 ring, or one gather kernel | 72 KB | per request | 0.1-0.3 ms |
 | QSA open block (v2 only) | the demo's ring-select matmul (`qsa.py:6073-6084`) | 13 x 8 KB | per request (the select depends on P % 32 and P % 4) | 0.2-0.4 ms |
 | Token state | host write (`_token_state`) | 12 KB | per request | < 0.1 ms |
 
@@ -107,7 +107,7 @@ Hyper-connections and the MoE keep nothing between tokens (`demo:ttnn/model.py:1
 2. **Fixed addresses.** Both engines bake buffer addresses into their traces. The hand-off writes in place and only between programs. Nothing may be reallocated after either capture.
 3. **Ring conventions.**
    - The GDN ring has 4 slots at phase P % 4 in the demo and 3 slots at (P + age) % 3 in the resident.
-   - The PLE is a shift register in the demo and a ring of 9 in the resident; that rule is not fixed yet.
+   - The PLE is a shift register in the demo and a ring of 9 in the resident (slot = position mod 9, decided).
    - An off-by-one here is silent: the model still runs, but worse. The CPU checks C2-C4 catch it.
 4. **State orientation and head order.** Both sides use S[k][v], value heads 12c..12c+11 per chip, and [q|k|v] conv columns. This is read from the code (`demo:gdn.py:1933-1973`, `res:model.py:627-629`, `flashnext.py:58-80`) but not tested; C1 and C3 test it.
 5. **Garbage rows.** K/V rows ≥ P and compressed rows ≥ P//4 hold padding from the tail chunk or the padded slab.
@@ -133,7 +133,9 @@ New files only: `tt/resident/r6_handoff.py` (mappings and job tables, no device)
   - With the demo's CPU oracle (`demo:tt/gdn.py`), prefill 40 tokens chunked and decode token 41.
   - Map the state at P = 40 with C1 and C2 into a resident `State`, then run `torch_step` (R1 weights from the pack, two GDN layers plus the zero attention layer).
   - The layer outputs must reach PCC ≥ 0.999 against the oracle, the R1 gate.
-- **C4. PLE ring.** The same check as C2 for the 9-row ring, against the rule R2 picks. Written against a spec function now, then tied to R2's reference (`res:../fn_hc.py:252-306`).
+- **C4. PLE ring.** The resident layout (start [9, 4, 2560] in slot order; per chip [9, 4, 1024] with zeros past 640) and its taps
+  against the demo's shift register and its dilated conv. Written against the layout the resident agent gave; to be tied to
+  `model.ple_host_tables(..., ring=)` once it is in the tree.
 - **C5. Token state.**
   - `_token_state(x0, P)` words 0 and 1 must equal P.
   - The resident RoPE rows for P (`rope_compact`, theta 1e7, 64 dims) must equal the demo's rotary rows at P with S = 0, for P = 0, 1,000, 32,767 and 262,143.
@@ -148,6 +150,6 @@ New files only: `tt/resident/r6_handoff.py` (mappings and job tables, no device)
 ## 7. Open questions for the stage owners
 
 - **R4:** keep the demo's QSA formats in place (§4.3)? Pair-grouped KV heads mean `Dims` must allow 2 KV heads over 4 chips.
-- **R2:** the PLE ring rule. Slot = position mod 9, with the slot read for t−9 before it is written with t?
+- **R2:** decided: slot = position mod 9, the slot of t−9 read before t is written; per chip [9, 4, 1024] with zeros past 640.
 - **R6 v1 or v2:** v2 saves 32-46 ms per request but needs a driver switch in the demo patch set.
 - **Layer 0:** the plan keeps two launches (A, then B from layer 1) around the host's PLE row. Both are resident, so all 36 GDN states move.
