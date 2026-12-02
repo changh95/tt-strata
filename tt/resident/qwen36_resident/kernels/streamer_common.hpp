@@ -133,7 +133,8 @@ constexpr uint32_t cb_shift = 36;  // verify: even-row identity, row R - 1 -> od
 // position (32x32 bf16, rows replicated) at kTokRope
 constexpr uint32_t kTokX0 = 64;
 
-// optional timeline: per layer kTsWords words, reader [0, 8), writer [8, 16), compute [16, 26)
+// optional timeline: per layer kTsWords words, reader [0, 8), writer [8, 16), compute [16, 26); MoE (slice 3): 26 the MoE reader's
+// record seen, 27 / 28 / 29 the router writer's tile seen / list on the hub / gather sent, 30 the router reader's ring 2 push
 constexpr uint32_t kTsWords = 32;
 
 constexpr uint32_t layers = get_compile_time_arg_val(0);

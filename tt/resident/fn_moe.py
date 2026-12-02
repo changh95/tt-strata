@@ -210,13 +210,13 @@ def u_to_f32_bits(v: int, frac: int) -> int:
 
 
 def hub_weight_bits(logit_bits: list[int], fp32: bool = True) -> list[int]:
-    """The hub's renormalized top-k weights (planned mlp_hub.cpp routing phase) as fp32 bits, from the selected logits' bits (fp32,
-    or bf16 with fp32=False), largest first: e_k = exp_q16(max(-64, q16(l_k) - q16(l_0))) (Q16), w_k = floor(e_k 2^30 / sum e) (a
-    64 / 32-bit long division), then u_to_f32_bits(w_k, 30)."""
+    """The hub's renormalized top-k weights (mlp_hub.cpp route_phase) as fp32 bits, from the selected logits' bits (fp32, or bf16 with
+    fp32=False), largest first: e_k = exp_q16(max(-64, q16(l_k) - q16(l_0))) (Q16), w_k = (e_k floor(2^62 / sum e)) >> 32 (Q30: one
+    division, within 1 of floor(e_k 2^30 / sum e)), then u_to_f32_bits(w_k, 30)."""
     q = [q16_f32(b) if fp32 else q16(b) for b in logit_bits]
     e = [exp_q16(max(-(64 << 16), x - q[0])) for x in q]
-    total = sum(e)
-    return [u_to_f32_bits((x << 30) // total, 30) for x in e]
+    inv = (1 << 62) // sum(e)
+    return [u_to_f32_bits((x * inv) >> 32, 30) for x in e]
 
 
 def hub_gate_bits(logit_bits: int, fp32: bool = True) -> int:

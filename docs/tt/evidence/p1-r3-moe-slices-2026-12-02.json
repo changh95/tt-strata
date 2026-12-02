@@ -31,5 +31,23 @@
   "timing_48_layers": "6.035 ms with the device router (experts zero-filled) vs 4.968 ms with fixed records: routing adds about 22 us per layer (1.07 ms per token) on the MoE cores' critical path (W0/W1 43.7 us incl. the wait for the record)",
   "probe2": "ticks per bf8 [1x32]x[32x32] tile and rel vs exact: custom_mm LoFi 11.6-14 / 1.34%; matmul_tiles HiFi2 29.3 / 0.28%; matmul_block ct8 HiFi2 22.7 / 0.28%; matmul_block ct8 HiFi4 46.7 / 0.006% (DRAM budget about 80 ticks per tile per core): HiFi2 projections fit",
   "zero_mixers_slice2": "MoE path alone (fixed records): rel 0.0054-0.0059 vs exact (PCC >= 0.999984)"
+ },
+ "routing_cuts": {
+  "fix1": "native division, local-array merge and list, hub marks: 48 layers 6.035 -> 5.896 ms",
+  "cut2": "one division per layer (reciprocal), linked record + semaphore multicast without a barrier (noc.h:23-28), synced compute marks: 48 layers 5.898 ms (5.894 without timeline marks); accuracy unchanged",
+  "breakdown_4_layers_us_after_x": {
+   "router_matmul (HiFi4, 80 bf16 tiles)": 3.56,
+   "matmul_end_last": 4.6,
+   "list_done_last": 7.51,
+   "hub_lists_in": 7.59,
+   "hub_merge_done": 9.83,
+   "hub_record_built": 11.26,
+   "hub_record_out": 12.14,
+   "moe_record_seen": 11.92,
+   "expert W0/W1 after the record": 25.9
+  },
+  "router_hifi2": "same accuracy on device (ids 14/16, 13/16), router matmul 2.65 us, record seen 10.95 us",
+  "probe2_clean": "custom_mm 9-12 ticks/tile (1.34%), matmul HiFi2 22.7-27.2 (0.28%), HiFi4 47-49 (0.006%); LoFi and HiFi2 take the same time (unpack-bound)",
+  "remaining": "the 48-layer step is 0.93 ms above fixed records: routing about 0.5 ms (list/ack, hub merge, record build) and the lost expert prefetch about 0.45 ms; next: router split across chips, HiFi2 router, cheaper list/merge, expert ring"
  }
 }

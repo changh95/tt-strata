@@ -4,9 +4,11 @@
 //   0 custom_mm_block (LoFi only), ct columns per call, kt = K (the engine's form with ct = 1): fp32 1 x 32 tiles (pack_block_contiguous)
 //   1 matmul_tiles, one weight tile per call (matmul.h:166): fp32 32 x 32 tiles (row 0 holds the output)
 //   2 matmul_block, ct weight tiles per call sharing the in0 tile (matmul.h:208-277), rt 1: fp32 32 x 32 tiles
-// The PACK thread stamps the wall clock after the first output's pack and after the last (cb_ts, 2 words): the loop's ticks per
-// product tile are (t1 - t0) / ((R N / ct - 1) ct K).
-// Compile-time args: 0 R, 1 K, 2 N, 3 mode, 4 ct.
+// The PACK thread stamps the wall clock after the first output's pack and after the last (cb_ts, 2 words), each after tensix_sync
+// (tt_llk_blackhole/common/inc/ckernel.h:224-227: blocks until the thread's issued Tensix instructions are done, so the stamp is the
+// packer's real progress, not the RISC-V's issue time): the loop's ticks per product tile are (t1 - t0) / ((R N / ct - 1) ct K).
+// The writer only copies each output's 32 values to L1 (no DRAM write in the timed loop).
+// Compile-time args: 0 R, 1 K, 2 N, 3 mode, 4 ct, 5 weight tile bytes (reader).
 #include <cstdint>
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/matmul.h"
@@ -26,6 +28,7 @@ static_assert(N % ct == 0 && ct <= 8, "ct columns per call, within DEST");
 uint32_t t0 = 0;
 FORCE_INLINE void stamp(uint32_t i) {
     PACK(({
+        ckernel::tensix_sync();
         const uint32_t now = *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
         if (i == 0) {
             t0 = now;

@@ -417,10 +417,16 @@ void kernel_main() {
                 noc_async_read_barrier_with_trid(kRouterTrid, 0);
                 noc_async_read_barrier_with_trid(kRouterTrid, 1);
                 cb_push_back(cb_moe_ring2, kRouterKt);
+                if (ts_addr) {  // (timeline word 30: the router column in ring 2)
+                    ts[l * kTsWords + 30] = *clk;
+                }
             }
             // (the shared cores' gate|up blocks are static: streamed first, the record waited for after them, below)
             if (moe_code == 1) {
                 noc_semaphore_wait_min(route_sem, l + 1);
+                if (ts_addr) {  // (timeline word 26: the record of this layer seen by the MoE core)
+                    ts[l * kTsWords + 26] = *clk;
+                }
                 cb_reserve_back(cb_moe_rec, 1);
                 cb_push_back(cb_moe_rec, 1);
             }

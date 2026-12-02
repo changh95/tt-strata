@@ -3,7 +3,11 @@ only (its own kernels, tt/resident/r3_probe2_kernels; nothing of the engine is b
 data on the 4 chips; one program per variant, run one after another in one device session:
 
     custom_mm LoFi ct 1 (the engine's projections) and ct 8; matmul_tiles at LoFi / HiFi2 / HiFi4; matmul_block (ct weight tiles per call
-    sharing the in0 tile; its kt_dim is only in0's row stride, matmul.h:238-277) at HiFi2 with ct 1 / 4 / 8 and at HiFi4 with ct 8.
+    sharing the in0 tile; its kt_dim is only in0's row stride, matmul.h:238-277) at HiFi2 with ct 1 / 4 / 8 and at HiFi4 with ct 8;
+    and the router's own case, bf16 weights with matmul_tiles at LoFi / HiFi2 / HiFi4 (half the columns: L1).
+
+The stamps are taken after tensix_sync (the packer's real progress; a bare PACK-thread stamp is the RISC-V's issue time, which runs ahead)
+and the writer only copies each output to L1 (its DRAM writes come after the loop), so the loop is the compute's own rate.
 
 Rows: R real MoE inputs of layer L (r3_check.capture_moe_inputs, as r3_probe); weights: the first N column tiles of that layer's router as
 a [2560 x 32 N] bf8 matrix (ttnn's conversion). Per variant: wall-clock ticks per product tile ([1 x 32] x [32 x 32]) over the compute loop
@@ -30,18 +34,22 @@ import r3_probe as P1
 
 KDIR = Path(__file__).resolve().parent / "r3_probe2_kernels"
 KT = M.HT
-# (name, mode, ct, fidelity name)
+# (name, mode, ct, fidelity name, weight dtype)
 VARIANTS = (
-    ("custom_mm_ct1_lofi", 0, 1, "LoFi"),
-    ("custom_mm_ct8_lofi", 0, 8, "LoFi"),
-    ("matmul_tiles_lofi", 1, 1, "LoFi"),
-    ("matmul_tiles_hifi2", 1, 1, "HiFi2"),
-    ("matmul_tiles_hifi4", 1, 1, "HiFi4"),
-    ("matmul_block_ct1_hifi2", 2, 1, "HiFi2"),
-    ("matmul_block_ct4_hifi2", 2, 4, "HiFi2"),
-    ("matmul_block_ct8_hifi2", 2, 8, "HiFi2"),
-    ("matmul_block_ct8_hifi4", 2, 8, "HiFi4"),
+    ("custom_mm_ct1_lofi", 0, 1, "LoFi", "bf8"),
+    ("custom_mm_ct8_lofi", 0, 8, "LoFi", "bf8"),
+    ("matmul_tiles_lofi", 1, 1, "LoFi", "bf8"),
+    ("matmul_tiles_hifi2", 1, 1, "HiFi2", "bf8"),
+    ("matmul_tiles_hifi4", 1, 1, "HiFi4", "bf8"),
+    ("matmul_block_ct1_hifi2", 2, 1, "HiFi2", "bf8"),
+    ("matmul_block_ct4_hifi2", 2, 4, "HiFi2", "bf8"),
+    ("matmul_block_ct8_hifi2", 2, 8, "HiFi2", "bf8"),
+    ("matmul_block_ct8_hifi4", 2, 8, "HiFi4", "bf8"),
+    ("router_bf16_matmul_tiles_lofi", 1, 1, "LoFi", "bf16"),
+    ("router_bf16_matmul_tiles_hifi2", 1, 1, "HiFi2", "bf16"),
+    ("router_bf16_matmul_tiles_hifi4", 1, 1, "HiFi4", "bf16"),
 )
+W_TILE = {"bf8": 1088, "bf16": 2048}
 
 
 def weight_tiles(w_kn: torch.Tensor, ct: int) -> torch.Tensor:
@@ -52,14 +60,15 @@ def weight_tiles(w_kn: torch.Tensor, ct: int) -> torch.Tensor:
     return torch.cat([t(k, g * ct + j) for g in range(N // ct) for k in range(K) for j in range(ct)])
 
 
-def run_variant(mesh, X, w8_kn, mode, ct, fid, ns):
+def run_variant(mesh, X, w_kn, mode, ct, fid, wdt, ns):
     import ttnn
-    R, N = X.shape[0], w8_kn.shape[1] // 32
+    R, N = X.shape[0], w_kn.shape[1] // 32
+    wtt = {"bf8": ttnn.bfloat8_b, "bf16": ttnn.bfloat16}[wdt]
     rep = ttnn.ReplicateTensorToMesh(mesh)
     dram = ttnn.DRAM_MEMORY_CONFIG
     put = lambda t, dt, layout: ttnn.from_torch(t, dtype=dt, layout=layout, device=mesh, memory_config=dram, mesh_mapper=rep)  # noqa: E731
     x_t = put(X, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
-    w_t = put(weight_tiles(w8_kn, ct), ttnn.bfloat8_b, ttnn.TILE_LAYOUT)
+    w_t = put(weight_tiles(w_kn, ct), wtt, ttnn.TILE_LAYOUT)
     out = put(torch.zeros(R, N * 32), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
     ts = put(torch.zeros(1, 16, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
     ttnn.synchronize_device(mesh)
@@ -70,9 +79,10 @@ def run_variant(mesh, X, w8_kn, mode, ct, fid, ns):
         fd = ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=page, **({"tile": ttnn.TileDescriptor(1, 32)} if tiny else {}))
         return ttnn.CBDescriptor(total_size=pages * page, core_ranges=crs, format_descriptors=[fd])
 
-    cbs = [cb(0, R * KT, ttnn.bfloat16, 64, tiny=True), cb(1, N * KT, ttnn.bfloat8_b, 1088),
-           cb(16, 8, ttnn.float32, 128, tiny=True), cb(17, 8, ttnn.float32, 4096), cb(18, 1, ttnn.uint32, 64)]
-    ctargs = [R, KT, N, mode, ct]
+    cbs = [cb(0, R * KT, ttnn.bfloat16, 64, tiny=True), cb(1, N * KT, wtt, W_TILE[wdt]),
+           cb(16, 8, ttnn.float32, 128, tiny=True), cb(17, 8, ttnn.float32, 4096), cb(18, 1, ttnn.uint32, 64),
+           cb(19, 1, ttnn.uint32, R * N * 128)]                   # (the writer's L1 staging of the outputs)
+    ctargs = [R, KT, N, mode, ct, W_TILE[wdt]]
 
     def rt(args):
         r = ttnn.RuntimeArgs()
@@ -133,18 +143,20 @@ def main(argv=None) -> int:
     X, _ = P1.rows_of(argparse.Namespace(layer=ns.layer, rows=ns.rows, pack=ns.pack, tier=ns.tier, dump=ns.dump))
     w = M.PackMoe(ns.pack, ns.tier).layer(ns.layer).router[: 32 * ns.cols]      # [32 N, 2560] bf16 values
     w8_kn = M.bf8(w).T.contiguous()           # [2560, 32 N] on the bf8 grid (ttnn's conversion maps such values to themselves: r3_check upload)
+    w16_kn = w[: 16 * ns.cols].bfloat16().float().T.contiguous()  # (bf16: half the columns, the router's own weights)
     print(f"rows: {X.shape[0]} real MoE inputs of layer {ns.layer}, weights [2560 x {32 * ns.cols}] bf8 ({time.time() - t0:.0f} s)", flush=True)
     res = dict(mode="device", layer=ns.layer, rows=X.shape[0], cols=ns.cols, variants={})
     only = set(ns.only.split(",")) if ns.only else None
     with C.device_session() as mesh:
-        for name, mode, ct, fid in VARIANTS:
+        for name, mode, ct, fid, wdt in VARIANTS:
             if only and name not in only:
                 continue
-            dev, ticks, same = run_variant(mesh, X, w8_kn, mode, ct, fid, ns)
-            outputs = X.shape[0] * ns.cols // ct
+            w_kn = w8_kn if wdt == "bf8" else w16_kn
+            dev, ticks, same = run_variant(mesh, X, w_kn, mode, ct, fid, wdt, ns)
+            outputs = X.shape[0] * (w_kn.shape[1] // 32) // ct
             per_tile = sorted(ticks)[len(ticks) // 2] / ((outputs - 1) * ct * KT)
             row = dict(ticks_per_tile=round(per_tile, 2), ticks_per_tile_chips=[round(t_ / ((outputs - 1) * ct * KT), 2) for t_ in ticks],
-                       chips_agree=same, **analyse(X, w8_kn, dev))
+                       chips_agree=same, **analyse(X, w_kn, dev))
             res["variants"][name] = row
             print(f"{name}: {json.dumps(row)}", flush=True)
     if ns.out:

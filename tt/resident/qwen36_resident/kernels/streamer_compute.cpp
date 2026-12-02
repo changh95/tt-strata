@@ -174,6 +174,8 @@ FORCE_INLINE void matmul_groups(
 // HiFi4 its 2 x 40 tile ops were the hub round's tail (32 rows: step -1.2 ms; acc_agree 8K NLL +0.014%). The
 // projections' matmuls keep HiFi4.
 constexpr auto kNormFid = static_cast<MathFidelity>(get_named_compile_time_arg_val("norm_fidelity"));
+// R3 slice 3 (named arg router_fidelity, RESIDENT_ROUTER_FIDELITY, default HiFi4): the router matmul's fidelity
+constexpr auto kRouterFid = static_cast<MathFidelity>(get_named_compile_time_arg_val("router_fidelity"));
 
 // one group's rows (views o .. o + V of x and h): the sums of squares, 1 / rms and h = x * r
 __attribute__((noinline)) void rmsnorm_rows_body(uint32_t o) {
@@ -631,18 +633,22 @@ __attribute__((noinline)) void moe_shared_gu(uint32_t l) {
 }
 
 // (slice 3, a router core) its column's logits: h (cb_h's 1 x 32 bf16 tiles) . the column's 80 bf16 K tiles (ring 2) through
-// matmul_tiles at the kernel's fidelity (HiFi4: exact products, fp32 sums), packed as one fp32 32 x 32 tile (row 0 = the 32 logits)
+// the matmul at kRouterFid (default HiFi4: exact products, fp32 sums), packed as one fp32 32 x 32 tile (row 0 = the 32 logits)
 __attribute__((noinline)) void moe_router() {
     cb_wait_front(cb_h, Ht);
     cb_wait_front(cb_moe_ring2, kRouterKt);
     reconfig_full_operand<SrcOrder::Reverse>(cb_h, cb_moe_ring2);
-    matmul_init(cb_h, cb_moe_ring2);
+    // matmul_init / matmul_tiles (api/compute/matmul.h:107-121, 166-179) at kRouterFid instead of the kernel's MATH_FIDELITY, as
+    // rmsnorm_rows_body does for kNormFid (the sentinel's state_configure left out, as there)
+    MATH((llk_math_matmul_init<kRouterFid, MM_THROTTLE>(cb_h, cb_moe_ring2, 0)));
+    UNPACK((llk_unpack_AB_matmul_init(cb_h, cb_moe_ring2, 0)));
     pack_reconfig_data_format<true>(cb_moe_rout);
     pack_init(cb_moe_rout);
     cb_reserve_back(cb_moe_rout, 1);
     tile_regs_acquire();
     for (uint32_t k = 0; k < kRouterKt; k++) {
-        matmul_tiles(cb_h, cb_moe_ring2, k, k, 0);
+        UNPACK((llk_unpack_AB_matmul(cb_h, cb_moe_ring2, k, k)));
+        MATH((llk_math_matmul<kRouterFid, MM_THROTTLE>(0)));
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -798,10 +804,14 @@ void kernel_main() {
         moe_role = get_arg_val<uint32_t>(9);
         moe_x_off = get_arg_val<uint32_t>(10);
     }
-    // the pack thread stamps the end of each phase's packing
+    // the pack thread stamps the end of each phase's packing: after tensix_sync (tt_llk_blackhole/common/inc/ckernel.h:224-227, as
+    // the firmware's end of kernel, tt-1xx/trisc.cc:225), which blocks until this thread's issued Tensix instructions are done. Without it
+    // the stamp is the RISC-V's issue time: pack waits (tile_regs_wait, cb_push_back) are Tensix instructions, so the thread runs ahead
+    // of the packer (the router's matmul looked 0.2 us long)
     auto mark = [&](uint32_t l, uint32_t i) {
         PACK(({
             if (ts_addr) {
+                ckernel::tensix_sync();
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ts_addr)[l * kTsWords + 16 + i] =
                     *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
             }

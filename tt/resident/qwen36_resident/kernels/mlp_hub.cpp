@@ -355,17 +355,7 @@ inline int32_t q16_f32(uint32_t b) {  // fp32 bits -> Q16.16, truncated (fn_moe.
     const uint32_t v = shift >= 0 ? (m << (shift > 7 ? 7 : shift)) : (shift < -31 ? 0 : (m >> -shift));
     return (b & 0x80000000u) ? -static_cast<int32_t>(v) : static_cast<int32_t>(v);
 }
-inline uint64_t udiv(uint64_t n, uint32_t d) {  // n / d by shift and subtract (no 64-bit divide on the RISC)
-    uint64_t q = 0, r = 0;
-    for (int32_t i = 63; i >= 0; i--) {
-        r = (r << 1) | ((n >> i) & 1);
-        if (r >= d) {
-            r -= d;
-            q |= 1ull << i;
-        }
-    }
-    return q;
-}
+inline uint64_t udiv(uint64_t n, uint32_t d) { return n / d; }  // (libgcc's 64 / 64 division on the core's 32-bit divide, rv32im)
 inline uint32_t u_to_f32_bits(uint64_t v, int32_t frac) {  // v / 2^frac as fp32, significand truncated (fn_moe.u_to_f32_bits)
     if (v == 0) {
         return 0;
@@ -762,30 +752,32 @@ void kernel_main() {
         noc_semaphore_wait_min(
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_named_compile_time_arg_val("sem_route_hub"))),
             kRouteLists * (l + 1));
+        mark(2 * l, 6);  // (hub timeline word 6 of the mixer round: every router list in)
         invalidate_l1_cache();
-        // merge the 16 expert lists: the top kRouteK (larger key, then smaller id)
-        uint8_t head[kRouteLists - 1];
-        for (uint32_t s = 0; s < kRouteLists - 1; s++) {
+        // merge the 16 expert lists: the top kRouteK (larger key, then smaller id); each list's current head kept locally, only the
+        // advanced list's next entry read from L1
+        constexpr uint32_t kL = kRouteLists - 1;
+        uint32_t head[kL], hk[kL], hi[kL];
+        for (uint32_t s = 0; s < kL; s++) {
             head[s] = 0;
+            hk[s] = lists[s * kRouteListWords];
+            hi[s] = lists[s * kRouteListWords + kRouteK];
         }
         uint32_t keys[kRouteK], ids[kRouteK];
         for (uint32_t r = 0; r < kRouteK; r++) {
-            uint32_t best = kRouteLists, bk = 0, bi = 0;
-            for (uint32_t s = 0; s < kRouteLists - 1; s++) {
-                if (head[s] == kRouteK) {
-                    continue;
-                }
-                const uint32_t k = lists[s * kRouteListWords + head[s]], i = lists[s * kRouteListWords + kRouteK + head[s]];
-                if (best == kRouteLists || k > bk || (k == bk && i < bi)) {
+            uint32_t best = 0;
+            for (uint32_t s = 1; s < kL; s++) {
+                if (hk[s] > hk[best] || (hk[s] == hk[best] && hi[s] < hi[best])) {
                     best = s;
-                    bk = k;
-                    bi = i;
                 }
             }
-            keys[r] = bk;
-            ids[r] = bi;
-            head[best]++;
+            keys[r] = hk[best];
+            ids[r] = hi[best];
+            const uint32_t h = ++head[best];
+            hk[best] = h < kRouteK ? lists[best * kRouteListWords + h] : 0;  // (an exhausted list: key 0, below every entry)
+            hi[best] = h < kRouteK ? lists[best * kRouteListWords + kRouteK + h] : 0xFFFFFFFFu;
         }
+        mark(2 * l + 1, 6);  // (words 6, 7 of the MoE round, unused by its sub-round marks: the merge done, the record built)
         // weights: e_k = exp_q16(max(-64, q16(l_k) - q16(l_0))), w_k = floor(e_k 2^30 / sum e); the gate: sigmoid in Q16
         uint32_t e[kRouteK], total = 0;
         const int32_t q0 = route::q16_f32(route::f32_of_key(keys[0]));
@@ -803,34 +795,53 @@ void kernel_main() {
             rec[w] = 0;
         }
         rec[1] = route::u_to_f32_bits(sg, 16);
+        // w_k (Q30) = (e_k floor(2^62 / total)) >> 32: one division (fn_moe.hub_weight_bits; e_k <= 2^16, the reciprocal < 2^47)
+        const uint64_t inv = route::udiv(1ull << 62, total);
         uint32_t n = 0;
         for (uint32_t r = 0; r < kRouteK; r++) {
             if (ids[r] / kPerChip == chip) {
                 rec[2 + n] = ids[r] - kPerChip * chip;
-                rec[12 + n] = route::u_to_f32_bits(route::udiv(static_cast<uint64_t>(e[r]) << 30, total), 30);
+                rec[12 + n] = route::u_to_f32_bits((static_cast<uint64_t>(e[r]) * inv) >> 32, 30);
                 rec[22 + n] = ids[r];
                 n++;
             }
         }
         rec[0] = n;
-        // into every streamer's record page l, then their route semaphore = l + 1
+        *rflag = l + 1;
+        mark(2 * l + 1, 7);
+        // into every streamer's record page l, then their route semaphore = l + 1, per rectangle as one linked chain: the record's
+        // multicast linked, the semaphore's unlinked one closing it. Linked commands to the same destination complete in order
+        // (tt-1xx/blackhole/noc/noc.h:23-28; both on the multicast write VC, dataflow_api.h:946-956 and 1773-1779), so no barrier
+        // between; the pinned tree relies on the same pair (layernorm reader_unary_interleaved_ln_large_tensor_welford.cpp:195-222).
+        // kRouteLinked = false: the previous form (every record multicast, a barrier, then the semaphore multicasts).
+        constexpr bool kRouteLinked = true;
+        const uint32_t sem_route_addr = get_semaphore(get_named_compile_time_arg_val("sem_route"));
         for (uint32_t r = 0; r < rects; r++) {
             noc_async_write_multicast(
                 reinterpret_cast<uint32_t>(rec),
                 get_noc_multicast_addr(rect(r, 0), rect(r, 1), rect(r, 2), rect(r, 3), rec_addr + l * kRecWords * 4),
                 kRecWords * 4,
-                rect(r, 4));
+                rect(r, 4),
+                kRouteLinked);
+            if constexpr (kRouteLinked) {
+                noc_semaphore_set_multicast(
+                    reinterpret_cast<uint32_t>(rflag),
+                    get_noc_multicast_addr(rect(r, 0), rect(r, 1), rect(r, 2), rect(r, 3), sem_route_addr),
+                    rect(r, 4),
+                    false);
+            }
         }
-        noc_async_write_barrier();
-        *rflag = l + 1;
-        for (uint32_t r = 0; r < rects; r++) {
-            noc_semaphore_set_multicast(
-                reinterpret_cast<uint32_t>(rflag),
-                get_noc_multicast_addr(
-                    rect(r, 0), rect(r, 1), rect(r, 2), rect(r, 3), get_semaphore(get_named_compile_time_arg_val("sem_route"))),
-                rect(r, 4));
+        if constexpr (!kRouteLinked) {
+            noc_async_write_barrier();
+            for (uint32_t r = 0; r < rects; r++) {
+                noc_semaphore_set_multicast(
+                    reinterpret_cast<uint32_t>(rflag),
+                    get_noc_multicast_addr(rect(r, 0), rect(r, 1), rect(r, 2), rect(r, 3), sem_route_addr),
+                    rect(r, 4));
+            }
         }
-        noc_async_write_barrier();
+        noc_async_write_barrier();  // (rec and rflag are rewritten by the next layer)
+        mark(2 * l, 7);  // (word 7: the record multicast and the route semaphore set)
     };
     if (groups == 1 || ag.n == 1) {
         for (uint32_t s = 0; s < layers * ag.n; s++) {

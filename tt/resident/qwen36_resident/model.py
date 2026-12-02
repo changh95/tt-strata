@@ -180,6 +180,9 @@ HUB_EARLY = os.environ.get("RESIDENT_HUB_EARLY", "1") == "1"
 # O-1h: the streamers' row-group rmsnorm (sums of squares, scaling) at this fidelity (LoFi / HiFi2 / HiFi3 / HiFi4);
 # the matmuls keep HiFi4 (streamer_compute.cpp kNormFid)
 NORM_FIDELITY = os.environ.get("RESIDENT_NORM_FIDELITY", "HiFi2")
+# R3 slice 3: the router's matmul (80 bf16 tiles per router core) at this fidelity (streamer_compute.cpp kRouterFid; HiFi4 = exact
+# products). HiFi2 = exact bf16 weights (SrcA) times the activation cut to 7 bits (fn_moe.router_logits math="split")
+ROUTER_FIDELITY = os.environ.get("RESIDENT_ROUTER_FIDELITY", "HiFi4")
 KV_ROW = (HD // TILE) * TILE_BYTES[K_DT]  # one position tile of a K cache page (bf8; bfp4 with K_BFP4)
 # Strata S0 step 1 (RESIDENT_KV_V_BFP4, default off): the V caches / pool in bfp4 tiles, K stays bf8 (V tolerates 4-bit
 # mantissas: corpus NLL +0.13% at 8K, within noise at 32K; the pool holds ~34% more tokens per byte)
@@ -1961,6 +1964,7 @@ class ResidentModel:
                 # (O-1h, kNormFid: plain builds only — the verify rows keep HiFi4: db_verify random's worst rel 0.097 ->
                 # 0.114 at HiFi2, past its tolerance)
                 ("norm_fidelity", int(getattr(ttnn.MathFidelity, "HiFi4" if verify else NORM_FIDELITY).value)),
+                ("router_fidelity", int(getattr(ttnn.MathFidelity, ROUTER_FIDELITY).value)),  # (R3 slice 3, kRouterFid)
                 ("sem_gather2", SEM_GATHER2),
                 ("tok_x0", TOK_X0),
                 ("attn_pipe", int(self.attn_pipe)),  # (attn_common.hpp kAttnPipe, O-2)
