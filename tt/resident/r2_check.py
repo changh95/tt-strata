@@ -609,7 +609,7 @@ def _streamer_args(model, mesh) -> dict:
         for i, c in enumerate(cores):
             r_, w_, c_ = list(rd[c.x][c.y]), list(wr[c.x][c.y]), list(cp[c.x][c.y])
             ok = len(r_) == r0 + 10 and len(c_) == c0 + 4 and r_[r0] == c_[c0 + 1] and r_[r0 + 9] == c_[c0 + 3]
-            ok = ok and w_[-6:-2] == c_[c0:c0 + 4] and (r_[r0 + 4] == 4) == (i >= 12)
+            ok = ok and w_[-6:-2] == c_[c0:c0 + 4] and (r_[r0 + 4] == 2) == (i >= 12)  # (up: 2 columns of 2 DJ-geometry blocks)
             if not ok:
                 bad.append(i)
         out["hc_arg_positions_ok"] = not bad and len(cores) == model.S

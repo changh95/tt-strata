@@ -20,8 +20,9 @@
 // tt-strata P1 R3 (named arg moe): the mlp half streams the layer's routed expert blocks instead (runtime args 35.., see below);
 // with moe_shared also the shared expert's (runtime arg 35: 1 the bank's MoE core, 2 a shared core, 0 neither).
 
-// (verify rows: built for size — the streamer core's kernels sit at the kernel config buffer's limit; model.py)
-#ifdef RESIDENT_DM_OS
+// (verify rows; RESIDENT_SIZE_OS, R2 with hc: built for size — the streamer core's kernels sit at the kernel config buffer's
+// limit; model.py)
+#if defined(RESIDENT_DM_OS) || defined(RESIDENT_SIZE_OS)
 #pragma GCC optimize("Os")
 #endif
 #include "api/dataflow/dataflow_api.h"
@@ -348,9 +349,9 @@ void kernel_main() {
     }
     volatile tt_l1_ptr uint32_t* route_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_route));
     // tt-strata P1 R2 (kHc, streamer_common.hpp): runtime args after the MoE ones: the DJ entry's 4 (its column count = this
-    // streamer's units), the up entry's 4 (4 columns on an up streamer, else 0), the gamma tensor (DRAM: per GR copy and hidden tile j
-    // of the chip, its 4 branches' g as bf16 1 x 32 tiles hi_0..3 | lo_0..3 (g = hi + lo), 512 B), the up streamer's hidden tile
-    // (0xFFFFFFFF: none)
+    // streamer's units), the up entry's 4 (its 4 one-block columns through the DJ entry's geometry: count 2 on an up streamer, else
+    // 0), the gamma tensor (DRAM: per GR copy and hidden tile j of the chip, its 4 branches' g as bf16 1 x 32 tiles, 256 B), the up
+    // streamer's hidden tile (0xFFFFFFFF: none)
     const uint32_t hc_args =
         35 + (kMoe ? 5 + 2 * moe_copies + (kMoeShared ? 1 : 0) + (kMoeRouter ? 8 : 0) : 0);
     uint32_t hc_gamma = 0, hc_up_j = 0xFFFFFFFF, hc_gr_copies = 1;
@@ -398,12 +399,14 @@ void kernel_main() {
     auto hc_stream = [&](uint32_t gr) {
         stream_entry<kHcDJ>(bank_id, vc, slot, slots, gr, hc_args);
         if (hc_up_j != 0xFFFFFFFF) {
-            stream_entry<kHcUp>(bank_id, vc, slot, slots, gr, hc_args + 4);
-            const InterleavedAddrGen<true> gamma{.bank_base_address = hc_gamma, .page_size = 8 * 64};
-            cb_reserve_back(cb_hc_g, 8);
-            noc_async_read(gamma.get_noc_addr((gr % hc_gr_copies) * kHcSlice + hc_up_j), get_write_ptr(cb_hc_g), 8 * 64);
+            // (the up entry's 4 one-block columns (K = sb tiles) in the DJ entry's geometry: as 2 columns of nkb = 2 blocks, the same
+            // block slots j, j + 4, j + 8, j + 12 of its bank; one stream_entry instance for both)
+            stream_entry<kHcDJ>(bank_id, vc, slot, slots, gr, hc_args + 4);
+            const InterleavedAddrGen<true> gamma{.bank_base_address = hc_gamma, .page_size = 4 * 64};
+            cb_reserve_back(cb_hc_g, 4);
+            noc_async_read(gamma.get_noc_addr((gr % hc_gr_copies) * kHcSlice + hc_up_j), get_write_ptr(cb_hc_g), 4 * 64);
             noc_async_read_barrier();
-            cb_push_back(cb_hc_g, 8);
+            cb_push_back(cb_hc_g, 4);
         }
     };
     auto router_issue = [&](uint32_t l) {  // (the unit of layer copy l % copies: kRouterKt tiles, contiguous in this bank)

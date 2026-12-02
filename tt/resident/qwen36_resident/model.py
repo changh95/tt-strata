@@ -177,10 +177,15 @@ MOE_INFLIGHT = int(os.environ.get("RESIDENT_MOE_INFLIGHT", "4"))
 # the ss streamer, the zero streamer (the gather round's zeros), the R dump's streamer (triage)
 HC_DJ_KT, HC_UP_KT, HC_UNITS, HC_COLS, HC_SLICE = 20, 10, 44, 11, 20
 HC_UP0, HC_SS_CORE, HC_ZERO_CORE, HC_DUMP_CORE = 12, 31, 0, 0
-HC_CB_DJ, HC_CB_UP = 60, 61
+HC_CB_DJ = 60  # (the up entry streams through the DJ entry's ring CB and geometry: its columns are one block each)
 # its streamer CBs (L1): R fp32 views 4 x 4096, R bf16 views + constants 7 x 2048, out 6 x 64, scratch 2 x 4096, identity 4096, diag
-# 4 x 4096, L 10 x 64, gamma hi / lo 8 x 64, two tokens (and ss column sums 64)
-HC_L1 = 4 * 4096 + 7 * 2048 + 7 * 64 + 2 * 4096 + 4096 + 4 * 4096 + 10 * 64 + 8 * 64 + 32
+# 4 x 4096, L 10 x 64, gamma 4 x 64, two tokens (and ss column sums 64)
+HC_L1 = 4 * 4096 + 7 * 2048 + 7 * 64 + 2 * 4096 + 4096 + 4 * 4096 + 10 * 64 + 4 * 64 + 32
+# the streamer kernels built for size with hc (the define RESIDENT_SIZE_OS: the MoE compute functions and the data-movement kernels; the
+# HC compute functions always are): their text must fit the 70688 B kernel config buffer (tt/resident/kernel_size.py measures it).
+# RESIDENT_SIZE_OS=1 also without hc (to time the size build alone)
+SIZE_OS_KERNELS = ("streamer_reader.cpp", "streamer_writer.cpp", "streamer_compute.cpp")
+SIZE_OS_ENV = os.environ.get("RESIDENT_SIZE_OS") == "1"
 MOE_BANK_PRIORITY = os.environ.get("RESIDENT_MOE_BANK_PRIORITY", "1") == "1"
 # O-1d (RESIDENT_HUB_SLOTS 4, with HUB_BFP8 at row groups): the hub all-reduces a round's groups through four slots,
 # all sent before the first is summed (mlp_hub.cpp kSlots); bf16 slots: four do not fit L1
@@ -694,16 +699,14 @@ def hc_up_mat(gw, c):
 
 
 def hc_gamma_rows(grs, n=4):
-    """The gamma tensor [n x copies x 20, 256] (per chip, GR copy g and hidden tile j of the chip, row g 20 + j: g_b hi (bf16 1 x 32
-    tiles 0..3) then lo (4..7), g = hi + lo)."""
-    gam = torch.zeros(n, len(grs) * HC_SLICE, 8, TILE)
+    """The gamma tensor [n x copies x 20, 128] (per chip, GR copy g and hidden tile j of the chip, row g 20 + j: g_b as 4 bf16 1 x 32
+    tiles, b = 0..3; bf16 as the demo's norm weights)."""
+    gam = torch.zeros(n, len(grs) * HC_SLICE, 4, TILE)
     for g_, gw in enumerate(grs):
         for c in range(n):
             gs = gw["gamma"][:, _hc_slice(c)].float().reshape(4, HC_SLICE, TILE)  # [b, j, 32]
-            hi = gs.bfloat16().float()
-            gam[c, g_ * HC_SLICE: (g_ + 1) * HC_SLICE, :4] = hi.permute(1, 0, 2)
-            gam[c, g_ * HC_SLICE: (g_ + 1) * HC_SLICE, 4:] = (gs - hi).bfloat16().float().permute(1, 0, 2)
-    return gam.reshape(n * len(grs) * HC_SLICE, 8 * TILE)
+            gam[c, g_ * HC_SLICE: (g_ + 1) * HC_SLICE] = gs.bfloat16().float().permute(1, 0, 2)
+    return gam.reshape(n * len(grs) * HC_SLICE, 4 * TILE)
 
 
 class BankLayout:
@@ -1232,6 +1235,8 @@ class ResidentModel:
         if hc is not None:
             assert S == 32 and banks == 8
             dj_cols, up_cols = self.hc_cols = hc_core_cols(S, banks)
+            assert block_geometry(HC_UP_KT, PROJ_DT) == block_geometry(HC_DJ_KT, PROJ_DT) and block_geometry(HC_DJ_KT, PROJ_DT)[0] == HC_UP_KT, \
+                "an up column = one block of the DJ entry's geometry (sb = K = 10 tiles)"
             for Kt, cols, mat_of in ((HC_DJ_KT, dj_cols, hc_dj_mat), (HC_UP_KT, up_cols, hc_up_mat)):
                 sb_ = block_geometry(Kt, PROJ_DT)[0]
                 layout = BankLayout(Kt, cols, sb_)
@@ -1703,7 +1708,7 @@ class ResidentModel:
                     ]
                     + [  # (tt-strata P1 R2: the HC entries' CBs over the ring)
                         ttnn.CBFormatDescriptor(buffer_index=i, data_format=PROJ_DT, page_size=TILE_BYTES[PROJ_DT])
-                        for i in ((HC_CB_DJ, HC_CB_UP) if self.hc is not None else ())
+                        for i in ((HC_CB_DJ,) if self.hc is not None else ())
                     ],
                 )
 
@@ -1780,7 +1785,7 @@ class ResidentModel:
                     cb(46, grid, 1, *f32),
                     cb(48, grid, 4, *f32),
                     cb(49, grid, 10, page=64, tiny_tile=True),
-                    cb(50, grid, 8, page=64, tiny_tile=True),
+                    cb(50, grid, 4, page=64, tiny_tile=True),
                     cb(62, grid, 1, ttnn.uint32, 16),
                     cb(63, grid, 1, ttnn.uint32, 16),
                 ]
@@ -2134,8 +2139,7 @@ class ResidentModel:
                 ("kv_k_patch", int(K_PATCH)),  # (kKPatch: ... re-encoding the packed row at the write-back)
                 ("moe", int(self.moe is not None)),  # tt-strata P1 R3 (streamer_common.hpp kMoe)
                 ("hc", int(self.hc is not None)),  # tt-strata P1 R2 (streamer_common.hpp kHc, mlp_hub.cpp)
-                *[(f"hc_{nm}_{k}", v) for nm, Kt in (("dj", HC_DJ_KT), ("up", HC_UP_KT))
-                  for k, v in zip(("kt", "sb", "pages", "page", "block"), (Kt, *block_geometry(Kt, PROJ_DT)))],
+                *[(f"hc_dj_{k}", v) for k, v in zip(("kt", "sb", "pages", "page", "block"), (HC_DJ_KT, *block_geometry(HC_DJ_KT, PROJ_DT)))],
                 ("moe_shared", int(self.moe_shared)),  # (slice 2: + the shared expert, kMoeShared)
                 ("moe_router", int(self.moe_router)),  # (slice 3: the router on device, kMoeRouter)
                 ("sem_route", SEM_ROUTE),
@@ -2151,6 +2155,9 @@ class ResidentModel:
                 # (verify rows: the streamer's data-movement kernels built for size, see streamer_common.hpp — the
                 # streamer core's kernels sit at the kernel config buffer's limit)
                 defines = list(defines) + ([("RESIDENT_DM_OS", "1")] if self.vrows and src in DM_OS_KERNELS else [])
+                # (tt-strata P1 R2: with hc the streamer kernels built for size, SIZE_OS_KERNELS)
+                size_os = (self.hc is not None or SIZE_OS_ENV) and src in SIZE_OS_KERNELS
+                defines = list(defines) + ([("RESIDENT_SIZE_OS", "1")] if size_os else [])
                 return ttnn.KernelDescriptor(
                     kernel_source=KDIR + src,
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -2336,7 +2343,8 @@ class ResidentModel:
                         hc_cr = [uw, len(units), ss_, up_j]
                         hc_wr = [uw, len(units), ss_, up_j, int(i == HC_ZERO_CORE), dump_]
                         hc_rr = [len(units), djt.buffer_address(), djs, djc]
-                        hc_rr += [len(self.hc_cols[1][bank][j]), upt.buffer_address(), ups, upc]
+                        # (the up entry's 4 one-block columns read as 2 columns of the DJ entry's 2 blocks: streamer_reader.cpp hc_stream)
+                        hc_rr += [len(self.hc_cols[1][bank][j]) // 2, upt.buffer_address(), ups, upc]
                         hc_rr += [self.hc_gamma.buffer_address(), up_j]
                     ent = []
                     for cnt, (t, stride, copies) in zip(counts, self.w_entries):

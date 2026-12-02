@@ -309,16 +309,20 @@ constexpr bool proj_hifi() {
 // every branch) as 4 fp32 32x32 views (cb_hc_r32; tiny tile j of view b = R_b's hidden tile 20 c + j, tiles 20..31 zero) and their bf16
 // copies (cb_hc_r16, pages 0..3). Each half-layer (a GR: the mixer's, then the MLP's) runs 3 hub rounds instead of 1:
 //   write  R_b += a_b y (y: the hub's previous round, its chip slice copied by the writer into the y view, cb_hc_r16 page 5)
-//   DJ     the units (b, t) of this streamer: P_b,t = bf16(R_b) . dj column 11 b + t (HiFi2 regular matmul, entry kHcDJ, K = 20
+//   DJ     the units (b, t) of this streamer: P_b,t = bf16(R_b) . dj column 11 b + t (HiFi4 regular matmul, entry kHcDJ, K = 20
 //          tiles) -> slot tile 11 b + t; the ss streamer: ss_b = sum R16_b^2 -> slot tile kHcSs, column b  (round 1: summed over chips)
 //   post   every streamer: r_b = rsqrt(ss_b / 2560 + eps); J = sum_b P_b,10 diag(r_b) (HiFi4, fp32 diag tiles), a = 2 sigmoid(J);
 //          an up streamer (hidden tile j): D_t = sum_b P_b,t diag(r_b), L = bf16(silu(D)) (10 tiles), G_b = sigmoid(L . up column
-//          4 j + b) (entry kHcUp, K = 10), x_in tile = bf16(sum_b G_b R_b,j r_b g_b,j) -> slot tile 20 c + j  (round 2: a gather)
-//   block  h = x_in (no rmsnorm) through the block as before; its partial without the chip-0 residual  (round 3: y)
+//          4 j + b) (K = 10 tiles: one block of the DJ entry's geometry, through its ring CB), x_in tile = bf16(sum_b G_b R_b,j r_b g_b)
+//          (g_b bf16) -> slot tile 20 c + j  (round 2: a gather)
+//   block  h = x_in (no rmsnorm; the writer copies the gather round's vector into cb_h) through the block as before; its partial
+//          without the chip-0 residual  (round 3: y)
+// The model sets the define RESIDENT_SIZE_OS with hc: the MoE compute functions and the data-movement kernels are built for size (the
+// streamer kernels' text must fit the 70688 B kernel config buffer); the HC compute functions always are.
 constexpr bool kHc = get_named_compile_time_arg_val("hc") != 0;
-constexpr uint32_t kHcDJ = 6, kHcUp = 7;  // their ring entries (Entry<6>, Entry<7>; geometry from named args)
+constexpr uint32_t kHcDJ = 6;  // the HC ring entry (Entry<6>; geometry from named args; the up columns stream through it too)
 constexpr uint32_t cb_hc_r32 = 40, cb_hc_cs = 41, cb_hc_r16 = 42, cb_hc_r16t = 43, cb_hc_out = 44, cb_hc_s = 45;
-constexpr uint32_t cb_hc_m = 46, cb_hc_d = 48, cb_hc_L = 49, cb_hc_g = 50, cb_hc_dj = 60, cb_hc_up = 61, cb_hc_tok = 62;
+constexpr uint32_t cb_hc_m = 46, cb_hc_d = 48, cb_hc_L = 49, cb_hc_g = 50, cb_hc_dj = 60, cb_hc_tok = 62;
 constexpr uint32_t cb_hc_sync = 63;  // (a compute-internal pack -> unpack token: the state views written by pack, read by unpack)
 constexpr uint32_t kHcUnits = 44, kHcCols = 11, kHcRank = 10, kHcSlice = 20, kHcSs = 44, kHcMaxUnits = 2;
 // cb_hc_r16 pages (bf16 32x32): 0..3 the branches' bf16 R, 4 E0 (ones in column 0), 5 the y view, 6 its tiny tile 0 = ones (index 192)
@@ -343,20 +347,12 @@ struct EntryGeo<kHcDJ, true> {
     static constexpr uint32_t block_bytes = get_named_compile_time_arg_val("hc_dj_block");
     static constexpr uint32_t cb = cb_hc_dj;
 };
-template <>
-struct EntryGeo<kHcUp, true> {
-    static constexpr uint32_t Kt = get_named_compile_time_arg_val("hc_up_kt");
-    static constexpr uint32_t sb = get_named_compile_time_arg_val("hc_up_sb");
-    static constexpr uint32_t pages = get_named_compile_time_arg_val("hc_up_pages");
-    static constexpr uint32_t page_size = get_named_compile_time_arg_val("hc_up_page");
-    static constexpr uint32_t block_bytes = get_named_compile_time_arg_val("hc_up_block");
-    static constexpr uint32_t cb = cb_hc_up;
-};
 
 template <uint32_t E>
 struct Entry : EntryGeo<E> {
     static constexpr uint32_t nkb = EntryGeo<E>::Kt / EntryGeo<E>::sb;
 };
+static_assert(!kHc || Entry<kHcDJ>::sb == kHcRank, "R2: an up column (K = the rank, 10 tiles) is one block of the DJ entry");
 
 struct RingCursor {
     uint32_t pos = 0;

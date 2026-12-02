@@ -1,0 +1,11 @@
+{
+ "date": "2026-12-03",
+ "stage": "P1 R2 D1: hyper-connections in the resident engine (layout A: 3 hub rounds per half-layer), on the device",
+ "build": "named arg hc; HC compute at -Os, MoE compute and reader/writer at -Os under RESIDENT_SIZE_OS (on with hc) to fit the 70,688 B kernel config buffer (first attempt 87,920 B); kernel text measured offline by tt/resident/kernel_size.py (D1 59,012 B of a 68,480 B budget)",
+ "identity_preset": "dj=0, up=0, gamma=1/2 (x_in = rmsnorm(R)): branches exactly equal, DJ/write exact, x_in rel 0.09-0.1%, pad 0; R vs the LoFi reference 1.0-1.2% over 2 steps",
+ "real_layers": "pack layers 0-2 + an empty attention layer, real HC weights, bf8 shared expert, 3 steps, taps on layer 1: per-round errors recomputed from the device's own inputs DJ P 0.15-0.21%, ss <= 0.8%, x_in 0.09-0.2%, write <= 0.05%, pad 0; R vs LoFi reference 1.0-1.2%, vs exact 3.7-4.3% (the LoFi mixers)",
+ "timing_48_layers": {"hc": "9.901 ms", "no_hc": "4.967 ms", "hc_timeline_us": {"round_DJ": 13.9, "round_x_in": 35.0, "round_y": "51.7-56.6", "gr_read_compute_mixer": 99.1, "gr_read_compute_mlp": 49.1}, "reading": "+4.93 ms against the +0.8-1.3 ms planned: the GR read compute (50-100 us per half) is the cost; being optimised"},
+ "os_cost": "RESIDENT_SIZE_OS=1 without hc (r3_check timing --shared, 48 layers): 5.231 ms vs 4.963 ms (+0.27 ms)",
+ "regressions": "R1 (step 5 PCC 0.999927 rel 0.01209), R3 router (pcc 0.999791/0.99973, ids 14/16) and 27B (worst rel 0.0554) identical without hc",
+ "raw": "strata-data/probes/p1/r0/d1b-*, os-*"
+}

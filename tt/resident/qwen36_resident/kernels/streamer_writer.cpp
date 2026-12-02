@@ -40,8 +40,9 @@
 // tt-strata P1 R3 (named arg moe): the mlp half exchanges the MoE cores' activation tiles and sends their outputs instead
 // (streamer_common.hpp; runtime args after the runs, see moe_args).
 
-// (verify rows: built for size — the streamer core's kernels sit at the kernel config buffer's limit; model.py)
-#ifdef RESIDENT_DM_OS
+// (verify rows; RESIDENT_SIZE_OS, R2 with hc: built for size — the streamer core's kernels sit at the kernel config buffer's
+// limit; model.py)
+#if defined(RESIDENT_DM_OS) || defined(RESIDENT_SIZE_OS)
 #pragma GCC optimize("Os")
 #endif
 #include "api/dataflow/dataflow_api.h"
@@ -437,14 +438,21 @@ void kernel_main() {
         cb_pop_front(cb_hc_out, 1);
     };
     // one GR read's rounds (the DJ round, the gather round) after the block input's predecessor: the write's y (or x0) is in cb_x
+    // (its chip slice into the y view for compute's write); then h = x_in into cb_h
     auto hc_rounds = [&](uint32_t r0, bool first) {
-        if (!first) {
-            hc_ycopy();
+        if (first) {
+            cb_wait_front(cb_x, Ht);  // (x0, the reader's; compute pops it only after the token below)
         }
+        hc_ycopy();
         hc_send_dj(r0);
         take_slots(r0 + 1);
         hc_send_x(r0 + 1);
         take_slots(r0 + 2);
+        // h = x_in: the gather round's vector into cb_h for the block (as rmsnorm's output was)
+        cb_reserve_back(cb_h, Ht);
+        noc_async_write(cb_base(cb_x), get_noc_addr(get_write_ptr(cb_h)), Ht * kTileBytes);
+        noc_async_write_barrier();
+        cb_push_back(cb_h, Ht);
     };
     // the partial of a MoE half: nt tiles from src to tiles t0 .. of this chip's slot, then this core's gather count (groups == 1)
     auto send_tiles = [&](uint32_t round, uint32_t src, uint32_t t0, uint32_t nt) {

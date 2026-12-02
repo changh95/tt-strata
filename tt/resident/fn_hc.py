@@ -108,7 +108,7 @@ def pcc(a: torch.Tensor, b: torch.Tensor) -> float:
 # Per GR (`attn` / `mlp` of a layer, or the final mixer), with chip c owning the hidden columns S_c = [640 c, 640 c + 640) of every branch:
 #  S1  write   R_b[S_c] += a_b * y[S_c]                      (R fp32 on the streamers; y bf16 from the hub)
 #  S2  ss_c,b = sum R_b[S_c]^2 (fp32), sent as bf16 hi / lo at chip-own positions (the hub's sum is then a gather: exact)
-#  S3  DJ units (b, t), t = 0..10: P_c[b, 32 t ..] = in0_b[S_c] . dj[b, S_c, 32 t ..] (in0 = bf16(R) at HiFi2: 7 bits; fp32 DEST),
+#  S3  DJ units (b, t), t = 0..10: P_c[b, 32 t ..] = in0_b[S_c] . dj[b, S_c, 32 t ..] (in0 = bf16(R), HiFi4: exact; fp32 DEST),
 #      packed bf16 into the slot; the hub sums the 4 chips in fp32 and packs bf16
 #  H1  round 1;  post-op on every streamer: r_b = rsqrt(ss_b / 2560 + eps), DJ = sum_b r_b P_b (fp32), L = bf16(silu(DJ[:320])),
 #      a = 2 sigmoid(DJ[320:324])
@@ -163,7 +163,8 @@ def chip_sum(f) -> torch.Tensor:
 # ---- R2 D1: the device's own scheme (streamer_compute.cpp hc_ss / hc_dj / hc_post / hc_write; no fp32 1 x 32 tiles) ------------------
 # ss: per chip from bf16(R) (squares exact in fp32, the 32 x 32 container's column sums packed bf16, their sum packed bf16), one bf16
 #     value per chip and branch in the slot's tile SS_TILE, the hub's pair sums in fp32, bf16 out
-# u:  bf16(R_b,j) g_b,j r_b with g = hi + lo (two bf16 tiles), all fp32 on the SFPU; x_in = bf16(((G_0 u_0 + G_1 u_1) + G_2 u_2) + G_3 u_3)
+# u:  bf16(R_b,j) g_b,j r_b with g bf16 (as the demo's norm weights), fp32 on the SFPU; x_in = bf16(((G_0 u_0 + G_1 u_1) + G_2 u_2) + G_3 u_3)
+# All HC matmuls at HiFi4 (one matmul init instance in the kernels: the text must fit the kernel config buffer): bf16 operands exact.
 # Not mirrored (each < 2^-10 relative): fp32 operands of the HiFi4 matmuls (the squares, diag(r_b)) enter SrcA as tf32.
 TILES, SS_TILE = 96, 44                          # the hub vector's 1 x 32 tiles; the DJ round's ss tile (P_b,t at tile 11 b + t)
 
@@ -191,15 +192,14 @@ def hub_sum(parts: list) -> torch.Tensor:
 
 
 def gamma_device(g: torch.Tensor) -> torch.Tensor:
-    """g as the streamers hold it: hi + lo, two bf16 tiles (ResidentModel's gamma tensor)."""
-    hi = bf16(g)
-    return hi + bf16(g.float() - hi)
+    """g as the streamers hold it: bf16 (ResidentModel's gamma tensor, model.hc_gamma_rows)."""
+    return bf16(g)
 
 
 def dj_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
     """The DJ round from R [4, 2560] fp32: (P [4, 352], ss [4]) as the hub publishes them. fp32_slots: the unrounded fallback (P's
     partials fp32, ss exact through hi / lo)."""
-    in0 = act7(R)
+    in0 = bf16(R)
     parts = []
     for c in range(CHIPS):
         S = slice(c * SLICE, (c + 1) * SLICE)
@@ -217,7 +217,7 @@ def post_device(R: torch.Tensor, P: torch.Tensor, ss: torch.Tensor, gw: dict, fp
     DJ = (r[:, None] * P.float()).sum(0)
     L = bf16(F.silu(DJ[:RANK]))
     a = 2 * torch.sigmoid(DJ[RANK:RANK + B]) if gw["inject"] else None
-    G = torch.sigmoid(torch.einsum("k,kbj->bj", act7(L).double(), gw["up"].double()).float())
+    G = torch.sigmoid(torch.einsum("k,kbj->bj", L.double(), gw["up"].double()).float())
     if fp32_slots:
         return bf16((G * bf16(R * r[:, None] * gw["gamma"])).sum(0)), a, L, r
     u = bf16(R) * gamma_device(gw["gamma"]) * r[:, None]

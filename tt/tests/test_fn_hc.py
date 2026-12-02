@@ -169,7 +169,7 @@ def test_the_streamers_hc_weights_give_the_cpu_scheme():
     assert sorted(u for bk in dj_cols for c in bk for u in c) == list(range(44)) and max(len(c) for bk in dj_cols for c in bk) == 2
     P, ss = fn_hc.dj_device(R, gw)
     xin, a, L, r = fn_hc.post_device(R, P, ss, gw)
-    gam = M.hc_gamma_rows([gw]).reshape(4, 20, 8, 32)
+    gam = M.hc_gamma_rows([gw]).reshape(4, 20, 4, 32)
     R16 = fn_hc.bf16(R)
 
     def blocks(mat, Kt, cols, bank, j, n_cols):
@@ -182,14 +182,14 @@ def test_the_streamers_hc_weights_give_the_cpu_scheme():
 
     for c in range(4):
         S = slice(640 * c, 640 * c + 640)
-        Pc = fn_hc.bf16(torch.einsum("bj,bjn->bn", fn_hc.act7(R[:, S]).double(), gw["dj"][:, S].double()).float())
+        Pc = fn_hc.bf16(torch.einsum("bj,bjn->bn", fn_hc.bf16(R[:, S]).double(), gw["dj"][:, S].double()).float())
         for bank in range(8):
             for j in range(4):
                 units = dj_cols[bank][j]
                 blk, sb = blocks(M.hc_dj_mat(gw, c), 20, dj_cols, bank, j, len(units))
                 for t, u in enumerate(units):
                     b = u // 11
-                    in0 = fn_hc.act7(R16[b, S]).reshape(20, T)
+                    in0 = R16[b, S].reshape(20, T)
                     got = sum(in0[kb * sb + k].double() @ blk[t][kb][k].double() for kb in range(len(blk[t])) for k in range(sb))
                     assert torch.allclose(fn_hc.bf16(got.float()), Pc[b, 32 * (u % 11): 32 * (u % 11) + 32], rtol=2 ** -7, atol=1e-6)
                 i = 4 * bank + j
@@ -198,10 +198,10 @@ def test_the_streamers_hc_weights_give_the_cpu_scheme():
                     continue
                 jj = i - 12
                 ublk, _ = blocks(M.hc_up_mat(gw, c), 10, up_cols, bank, j, 4)
-                g = gam[c, jj, :4] + gam[c, jj, 4:]                                    # hi + lo
+                g = gam[c, jj]                                                         # bf16 g_b
                 acc = 0
                 for b in range(4):
-                    G = torch.sigmoid((fn_hc.act7(L).reshape(10, T).double()[:, None, :] @ ublk[b][0].double()).sum(0)[0].float())
+                    G = torch.sigmoid((L.reshape(10, T).double()[:, None, :] @ ublk[b][0].double()).sum(0)[0].float())
                     acc = acc + G * (R16[b, 640 * c + 32 * jj: 640 * c + 32 * jj + 32] * g[b] * r[b])
                 want = xin[640 * c + 32 * jj: 640 * c + 32 * jj + 32]
                 assert torch.allclose(fn_hc.bf16(acc), want, rtol=2 ** -7, atol=1e-5)
