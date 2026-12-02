@@ -67,3 +67,52 @@ def test_profiler_csv_is_summed_per_chip_trace_kind_and_op(tmp_path):
     assert t["replays"] == 2 and t["kernel_ms_median"] == 1.5 and t["kernel_ms_total"] == 3.0 and t["ops_per_replay"] == 2
     assert t["ccl_ms_per_replay"] == 0.5 and t["top_ops"][0]["op"] == "Prefill"
     assert pf["untraced"]["ops"] == 1 and pf["untraced"]["kernel_ms"] == 2.0
+
+
+def test_prefill_op_dump_takes_a_complete_replay_and_rebuilds_a_trace_no_replay_holds_whole(tmp_path):
+    f = tmp_path / "r.csv"
+    cols = ["GLOBAL CALL COUNT", "METAL TRACE ID", "METAL TRACE REPLAY SESSION ID", "DEVICE ID", "OP NAME", "CORE COUNT", "DEVICE KERNEL DURATION [ns]",
+            "OP TO OP LATENCY [ns]"]
+    rows = [[1024, 7, 1, 0, "Tail", 110, 10, 1]]                                                      # a TAIL replay: not a prefill trace
+    # trace 99 (a slab): three ops at call counts 2048, 3072, 4096; session 1 lost its middle op, session 2 is whole
+    rows += [[2048, 99, 1, 0, "Slice", 110, 900, 5_000_000], [4096, 99, 1, 0, "Matmul", 60, 5000, 400]]
+    rows += [[2048, 99, 2, 0, "Slice", 110, 1000, 7_000_000], [3072, 99, 2, 0, "Tilize", 98, 2000, 300], [4096, 99, 2, 0, "Matmul", 60, 6000, 500]]
+    # trace 98 (a chunk): ops at 10240, 11264, 12288, 13312 and 14336; no session holds all, and none holds 13312
+    rows += [[10240, 98, 3, 0, "Matmul", 60, 100, 9_000_000], [11264, 98, 3, 0, "Slice", 110, 10, 1000], [14336, 98, 3, 0, "Concat", 110, 30, 50]]
+    rows += [[10240, 98, 4, 0, "Matmul", 60, 300, 8_000_000], [12288, 98, 4, 0, "Copy", 110, 20, 200], [14336, 98, 4, 0, "Concat", 110, 50, 70]]
+    with f.open("w", newline="") as h:
+        w = csv.writer(h)
+        w.writerow(cols)
+        w.writerows(rows)
+    out = DP.analyze_device_csv(f, head_ids=[], tail_ids=["MeshTraceId(7)"], ops_dir=tmp_path / "ops")
+    assert out["prefill"]["0"]["traces"]["99"]["ops_per_replay"] in (2, 3)                         # the existing summary is unchanged
+    slab = out["prefill_ops"]["0"]["99"]
+    assert slab["dumped"] == "2" and slab["ops"] == 3 and slab["ops_unseen"] == 0 and slab["complete_sessions"] == ["2"]
+    assert slab["incomplete_sessions_missing_ops"] == {"1": 1} and slab["kernel_ms"] == 0.009
+    assert slab["op_to_op_ms_in_trace"] == 0.0008                                                    # 300 + 500 ns: the first op's latency left out
+    assert slab["top_ops"][0] == {"op": "Matmul", "n": 1, "kernel_ms": 0.006, "op_to_op_ms": 0.0005}
+    table = list(csv.DictReader((tmp_path / "ops" / slab["file"]).open()))
+    assert [r["op"] for r in table] == ["Slice", "Tilize", "Matmul"] and [r["kernel_ns"] for r in table] == ["1000", "2000", "6000"]
+    assert table[1]["cores"] == "98" and table[1]["index"] == "1"
+    chunk = out["prefill_ops"]["0"]["98"]
+    assert chunk["dumped"] == "union" and chunk["complete_sessions"] == [] and chunk["ops"] == 4 and chunk["ops_unseen"] == 1
+    assert chunk["incomplete_sessions_missing_ops"] == {"3": 2, "4": 2}
+    table = list(csv.DictReader((tmp_path / "ops" / chunk["file"]).open()))
+    assert [r["op"] for r in table] == ["Matmul", "Slice", "Copy", "Concat"]
+    assert [r["kernel_ns"] for r in table] == ["200", "10", "20", "40"] and [r["sessions_holding"] for r in table] == ["2", "1", "1", "2"]
+    assert not (tmp_path / "ops" / "dev0-trace7.csv").exists()
+
+
+def test_a_session_holding_the_union_is_not_complete_while_call_counts_are_unseen(tmp_path):
+    f = tmp_path / "r.csv"
+    cols = ["GLOBAL CALL COUNT", "METAL TRACE ID", "METAL TRACE REPLAY SESSION ID", "DEVICE ID", "OP NAME", "CORE COUNT", "DEVICE KERNEL DURATION [ns]",
+            "OP TO OP LATENCY [ns]"]
+    rows = [[1024, 5, 1, 0, "Matmul", 60, 100_000, 9], [3072, 5, 1, 0, "Slice", 110, 10_000, 1], [3072, 5, 2, 0, "Slice", 110, 30_000, 3]]
+    rows += [[8192, 6, 3, 0, "Copy", 110, 1000, 1], [9216, 6, 3, 0, "Copy", 110, 1000, 1]]          # trace 6 shows the step of one op: 1024
+    with f.open("w", newline="") as h:
+        w = csv.writer(h)
+        w.writerow(cols)
+        w.writerows(rows)
+    t = DP.analyze_device_csv(f, head_ids=[], tail_ids=[], ops_dir=tmp_path / "ops")["prefill_ops"]["0"]["5"]
+    assert t["ops"] == 2 and t["ops_unseen"] == 1 and t["dumped"] == "union" and t["complete_sessions"] == []
+    assert t["incomplete_sessions_missing_ops"] == {"1": 1, "2": 2} and t["kernel_ms"] == 0.12                   # 100 us + the median 20 us

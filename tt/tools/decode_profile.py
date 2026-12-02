@@ -16,6 +16,12 @@ Run it with the demo's python, on cores 1-7 and 9-15, with nothing else on the c
   chunk and tail replays, the slabs' host prepare / upload / wait ms) and the time of every prefill progress callback. With the profiler, the
   prefill traces (every trace that is not HEAD or TAIL) are summed per trace and replay, and ops outside any trace are counted. Use
   `--tokens 1` and a long `--prompt-name` to look at prefill alone.
+- Per-op dump (with the profiler): `DIR/prefill-ops/dev{D}-trace{T}.csv`, one row per op of one replay of every prefill trace in call order
+  (op, cores, kernel ns, op-to-op ns), and `device.prefill_ops` in the report. The profiler's DRAM buffers can overflow and drop ops, so a
+  trace's op set is the union of the GLOBAL CALL COUNTs seen over all its replay sessions; a replay is complete when it holds all of them.
+  The dump is a complete replay when one exists, else the union rebuilt op by op (median over the sessions that hold each op), and the
+  summary names the incomplete sessions and the ops no session holds (gaps in the call-count stride). `--from-csv` redoes the device
+  analysis and the dump on DIR's saved CSV and report, without opening the chips.
 The engine refuses the profiler variables; this tool sets `STRATA_ENGINE_PROFILE=1`, the only way past that check (tt/engine/engine_demo.py).
 """
 from __future__ import annotations
@@ -79,8 +85,9 @@ def trace_number(t) -> str:
     return m.group(1) if m else str(t)
 
 
-def analyze_device_csv(path: Path, head_ids, tail_ids) -> dict:
-    """Per chip: device kernel ns by op over the HEAD/TAIL replays (median replay session), and per-replay totals."""
+def analyze_device_csv(path: Path, head_ids, tail_ids, ops_dir: Path | None = None) -> dict:
+    """Per chip: device kernel ns by op over the HEAD/TAIL replays (median replay session), and per-replay totals. With `ops_dir`, also the
+    per-op dump of every prefill trace (`prefill_op_dump`) under `prefill_ops`."""
     rows = list(csv.DictReader(path.open()))
     if not rows:
         return {"rows": 0}
@@ -134,6 +141,75 @@ def analyze_device_csv(path: Path, head_ids, tail_ids) -> dict:
         c["ops"] = ops[:60]
         c["ccl_ms_per_token"] = round(sum(o["ms_per_replay"] for o in ops if o["ccl"]), 4)
         c["all_ops_ms_per_token"] = round(sum(o["ms_per_replay"] for o in ops), 4)
+    if ops_dir is not None:
+        out["prefill_ops"] = prefill_op_dump(rows, kinds, ops_dir, key_trace, key_sess, key_dev, key_dur, key_gap, key_op, num)
+    return out
+
+
+OP_DUMP_COLUMNS = ("index", "call_count", "op", "cores", "kernel_ns", "op_to_op_ns", "sessions_holding")
+
+
+def prefill_op_dump(rows, kinds, ops_dir: Path, key_trace, key_sess, key_dev, key_dur, key_gap, key_op, num) -> dict:
+    """One replay of every prefill trace, op by op in GLOBAL CALL COUNT order, as `ops_dir/dev{D}-trace{T}.csv`; returns the per-trace summary.
+
+    The trace's op set is the union of the call counts over its replay sessions (the profiler drops ops when its DRAM buffers fill). `ops_unseen`
+    counts the call counts missing from the union inside its stride (ops no session kept), assuming a trace's ops take consecutive call counts
+    (a capture records nothing else); the stride is the smallest call-count step inside any trace's union. A session holding the whole union with nothing unseen is complete; the dump is the last complete session,
+    else the union with each op's median kernel and op-to-op ns over the sessions that hold it (`sessions_holding` per row), and its
+    `kernel_ms` then lacks the unseen ops. `incomplete_sessions_missing_ops` counts each other session's missing ops against the stride. `op_to_op_ms_in_trace` leaves out the first op's latency (the time
+    since the previous command, not part of the replay)."""
+    ops_dir.mkdir(parents=True, exist_ok=True)
+    replays = defaultdict(lambda: defaultdict(dict))            # (dev, trace) -> session -> call count -> row
+    for r in rows:
+        t = (r.get(key_trace) or "").strip()
+        if not t or t in kinds:
+            continue
+        try:
+            call = int(float(r.get("GLOBAL CALL COUNT") or ""))
+        except ValueError:
+            continue
+        replays[(str(r.get(key_dev)), t)][r.get(key_sess)][call] = r
+    # The call-count step of one op: the smallest step between the call counts of any trace's union (one stride for the whole CSV).
+    steps = [b - a for sessions in replays.values() for u in [sorted(set().union(*(x.keys() for x in sessions.values())))]
+             for a, b in zip(u, u[1:]) if b > a]
+    stride = min(steps) if steps else 1
+    out: dict = {}
+    for (dev, t), sessions in sorted(replays.items(), key=lambda kv: (kv[0][0], (0, int(kv[0][1]), "") if kv[0][1].isdigit() else (1, 0, kv[0][1]))):
+        union = sorted(set().union(*(s.keys() for s in sessions.values())))
+        span = (union[-1] - union[0]) // stride + 1 if union else 0
+        # complete: every op of the union and no call count unseen inside its stride (else no session can be shown whole)
+        complete = [s for s, ops in sessions.items() if len(ops) == len(union) == span]
+        incomplete = {s: span - len(ops) for s, ops in sessions.items() if s not in complete}
+        table = []
+        if complete:
+            chosen = complete[-1]
+            for call in union:
+                r = sessions[chosen][call]
+                table.append((call, r.get(key_op) or "?", r.get("CORE COUNT") or "", num(r.get(key_dur)), num(r.get(key_gap)) if key_gap else 0.0, 1))
+        else:
+            chosen = "union"
+            for call in union:
+                held = [s[call] for s in sessions.values() if call in s]
+                table.append((call, held[0].get(key_op) or "?", held[0].get("CORE COUNT") or "",
+                              statistics.median(num(r.get(key_dur)) for r in held),
+                              statistics.median(num(r.get(key_gap)) for r in held) if key_gap else 0.0, len(held)))
+        name = f"dev{dev}-trace{t}.csv"
+        with (ops_dir / name).open("w", newline="") as h:
+            w = csv.writer(h)
+            w.writerow(OP_DUMP_COLUMNS)
+            for i, (call, op, cores, k, g, n) in enumerate(table):
+                w.writerow((i, call, op, cores, int(k), int(g), n))
+        by_op = defaultdict(lambda: {"n": 0, "kernel_ns": 0.0, "op_to_op_ns": 0.0})
+        for i, (_call, op, _cores, k, g, _n) in enumerate(table):
+            by_op[op]["n"] += 1
+            by_op[op]["kernel_ns"] += k
+            by_op[op]["op_to_op_ns"] += g if i else 0.0
+        out.setdefault(dev, {})[t] = {
+            "file": name, "dumped": chosen, "ops": len(union), "ops_unseen": span - len(union), "sessions": {s: len(ops) for s, ops in sessions.items()},
+            "complete_sessions": complete, "incomplete_sessions_missing_ops": incomplete,
+            "kernel_ms": round(sum(x[3] for x in table) / 1e6, 4), "op_to_op_ms_in_trace": round(sum(x[4] for x in table[1:]) / 1e6, 4),
+            "top_ops": sorted(({"op": op, "n": v["n"], "kernel_ms": round(v["kernel_ns"] / 1e6, 4), "op_to_op_ms": round(v["op_to_op_ns"] / 1e6, 4)}
+                               for op, v in by_op.items()), key=lambda o: -o["kernel_ms"])[:25]}
     return out
 
 
@@ -177,6 +253,21 @@ def prefill_traces(rows, kinds, key_trace, key_sess, key_dev, key_dur, key_op, n
     return out
 
 
+def reanalyze(out: Path) -> int:
+    """`--from-csv`: the device section of OUT/decode-profile.json (and OUT/prefill-ops) rebuilt from OUT's profiler CSV; the host timing and
+    the request records are kept as they were."""
+    report_path = out / "decode-profile.json"
+    csv_path = out / "profiler" / ".logs" / "cpp_device_perf_report.csv"
+    if not report_path.exists() or not csv_path.exists():
+        print(f"--from-csv needs {report_path} and {csv_path}", file=sys.stderr)
+        return 2
+    report = json.loads(report_path.read_text())
+    report["device"] = analyze_device_csv(csv_path, report.get("head_trace_ids", []), report.get("tail_trace_ids", []), ops_dir=out / "prefill-ops")
+    report_path.write_text(json.dumps(report, indent=1, default=str) + "\n")
+    print(json.dumps(report["device"].get("prefill_ops", {}), indent=1)[:4000])
+    return 0
+
+
 def main(argv: list[str]) -> int:
     if "--" in argv:
         i = argv.index("--")
@@ -191,9 +282,12 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--tokens", type=int, default=32)
     ap.add_argument("--device-profiler", action="store_true")
     ap.add_argument("--programs", type=int, default=20000, help="TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT (DRAM reserved: about 4.8 KB per program per DRAM channel)")
+    ap.add_argument("--from-csv", action="store_true", help="no device: redo the device analysis and the per-op dump from OUT's saved profiler CSV and report")
     ns = ap.parse_args(own)
     out = Path(ns.out)
     out.mkdir(parents=True, exist_ok=True)
+    if ns.from_csv:
+        return reanalyze(out)
 
     import engine_main as M
     import host_profiles as H
@@ -276,7 +370,8 @@ def main(argv: list[str]) -> int:
         if ns.device_profiler:
             ttnn.ReadDeviceProfiler(chain.mesh)
             csv_path = out / "profiler" / ".logs" / "cpp_device_perf_report.csv"
-            report["device"] = analyze_device_csv(csv_path, report["head_trace_ids"], report["tail_trace_ids"]) if csv_path.exists() else {"missing": str(csv_path)}
+            report["device"] = (analyze_device_csv(csv_path, report["head_trace_ids"], report["tail_trace_ids"], ops_dir=out / "prefill-ops")
+                                if csv_path.exists() else {"missing": str(csv_path)})
     finally:
         report["close_errors"] = backend.close()
         (out / "decode-profile.json").write_text(json.dumps(report, indent=1, default=str) + "\n")

@@ -21,6 +21,20 @@ import host_profiles as H  # noqa: E402
 import paths  # noqa: E402
 
 
+SLAB_ROWS = (512, 1024, 1536, 2048)  # the slab row counts the demo's MoE serves (multiples of its 512-row reduce block)
+
+
+def prefill_slab_arg(text: str) -> int | tuple[int, ...]:
+    """`--prefill-slab`: one slab row count (an int, as before) or several comma-separated distinct ones (a tuple, largest first)."""
+    try:
+        sizes = [int(part) for part in text.split(",")]
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"slab row counts must be ints, got {text!r}") from None
+    if any(size not in SLAB_ROWS for size in sizes) or len(set(sizes)) != len(sizes):
+        raise argparse.ArgumentTypeError(f"each slab is one of {SLAB_ROWS} and appears once, got {text!r}")
+    return sizes[0] if len(sizes) == 1 else tuple(sorted(sizes, reverse=True))
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="strata-tt-engine", description="Strata engine for Qwen3.8-Flash-Next on Tenstorrent Blackhole")
     p.add_argument("--serve", action="store_true", help="the flag Strata's server always passes")
@@ -39,8 +53,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="require: the start-up replay (the demo's greedy records) must reproduce the json record 96/96 or the engine does not start; report: log the result and serve anyway (diagnosis)")
     d.add_argument("--replay-records", help="the start-up replay's greedy records (the demo's format); default the demo's own, made from the original checkpoint. A pack needs its own (tt/tools/pack_records.py)")
     d.add_argument("--allocated-context", type=int, default=32768, help="tokens of KV the chain allocates (usable: this minus 64)")
-    d.add_argument("--prefill-slab", type=int, choices=(512, 1024, 1536, 2048), default=None,
-                   help="prefill slabs of this many rows ahead of the 128-row chunks (the demo's --prefill-slab, docs/PREFILL.md)")
+    d.add_argument("--prefill-slab", type=prefill_slab_arg, default=None, metavar="ROWS[,ROWS...]",
+                   help="prefill slabs of this many rows ahead of the 128-row chunks (the demo's --prefill-slab, docs/PREFILL.md), each of "
+                        f"{', '.join(map(str, SLAB_ROWS))}; several comma-separated sizes (e.g. 2048,1024,512) capture a slab of each and run the "
+                        "largest while the rows allow, then the smaller ones (needs a demo with several slab forms)")
     d.add_argument("--prefill-event-rows", type=int, default=32,
                    help="prefill rows between host syncs (progress and STOP are seen at each sync); 0 = the demo's own cadence")
     d.add_argument("--mtp", type=int, choices=(3, 4, 5), default=None,

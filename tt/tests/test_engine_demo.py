@@ -439,6 +439,11 @@ def test_engine_main_has_the_p1_options():
     assert ns.mtp is None and ns.prefill_slab is None and ns.prefill_event_rows == 32
     ns = M.build_parser().parse_args(["--serve", "--mtp", "4", "--prefill-slab", "2048", "--prefill-event-rows", "0"])
     assert ns.mtp == 4 and ns.prefill_slab == 2048 and ns.prefill_event_rows == 0
+    ns = M.build_parser().parse_args(["--serve", "--prefill-slab", "512,2048,1024"])
+    assert ns.prefill_slab == (2048, 1024, 512) and D.chain_options(ns)["chain"]["slab_rows"] == (2048, 1024, 512)
+    for refused in ("2048,2048", "4096", "2048,256", "x"):
+        with pytest.raises(SystemExit):
+            M.build_parser().parse_args(["--serve", "--prefill-slab", refused])
     with pytest.raises(SystemExit):
         M.build_parser().parse_args(["--serve", "--prefill-slab", "1000"])            # a multiple of 512 up to 2048 (docs/PREFILL.md)
 
