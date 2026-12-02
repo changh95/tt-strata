@@ -125,10 +125,10 @@
    "262K": 252
   },
   "greedy_output": "identical on all six speed prompts to the same config without buckets (s10-best-131k/262k); the same six outputs also equal s7-pad (Ref A' checked: 92.2-96.1% argmax agreement) through s8-pad, s10-best-32k/131k/262k and s11-qb-131k/262k",
-  "device_check": "test_qsa_block_buckets_device (random scores, 262K context): bucket vs full-width sparse indices differ in all 10 cases from the first row that must choose (complete blocks > 512); suspected equal scores ordered differently by width; diagnosis 0015 queued",
+  "device_check": "test_qsa_block_buckets_device (random scores, 262K context): bucket vs full-width sparse indices differ in all 10 cases from the first row that must choose (complete blocks > 512). Diagnosis (0015, qb-ties, 3 passed): scores equal on the bucket's columns in every case; every differing row is order_only or tie_membership, real = 0 (2048-row slab P0=8160: 378 order_only + 1670 tie_membership of 2048 rows); top-k of the bucket's scores padded to the full width gives the full width's ids in every row. Cause (code, prefill + resident agents): topk_large_indices runs FusedEndToEnd with a position stamp at <= 16,384 columns and Classic (values-only merge, tie order set by the split; tt-metal #63408) at 32,768/65,536 (topk_large_indices_program_factory.cpp:149-161). Decision (lead, 2026-12-03): accept (option a): buckets give the 32K build's stamp order; padding back (option b, ~10% of the saving) not taken.",
   "reading": "buckets remove the 131K allocation cost (prompt equals the 32K-allocation speed) and most of the 262K cost (1K -10%, 4K -7%, 32K equal)",
   "serving default (2026-12-03)": "run-configs/t2-qwen-pack-mtp4.json = 131,072 allocated, slabs 2048/1024/512, all demo levers incl. buckets, pack Q2_0 + records, MTP 4 (tt/serve/make_run_config.py defaults); the 32K config kept as t2-qwen-pack-mtp4-ctx32k-2026-12-02.json",
   "thermal": "started below 50 C; max 68.8 C; AICLK 1275-1350 MHz under load",
-  "raw": "strata-data/probes/p1/s11-qb-131k.json, s11-qb-262k.json, qb-check.out, qb-check-all.out"
+  "raw": "strata-data/probes/p1/s11-qb-131k.json, s11-qb-262k.json, qb-check.out, qb-check-all.out, qb-ties.out"
  }
 }
