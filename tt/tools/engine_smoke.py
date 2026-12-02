@@ -35,8 +35,11 @@ ALL_PHASES = ("start", "greedy", "repeat", "records", "bitexact", "sampled", "st
 
 
 class Engine:
-    def __init__(self, exe: str, args: list[str], cwd: str, stderr_path: Path):
-        self.p = subprocess.Popen([exe, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(stderr_path, "w"), text=True, bufsize=1, cwd=cwd)
+    def __init__(self, exe: str, args: list[str], cwd: str, stderr_path: Path, env: dict | None = None):
+        # the run-config's `env` reaches the engine as Strata's server passes it (serve/server.py:4431-4432)
+        full_env = {**os.environ, **{str(k): str(v) for k, v in (env or {}).items()}}
+        self.p = subprocess.Popen([exe, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(stderr_path, "w"), text=True, bufsize=1,
+                                  cwd=cwd, env=full_env)
         self.q: queue.Queue = queue.Queue()
         self.lines: list[tuple[float, str]] = []
         threading.Thread(target=self._read, daemon=True).start()
@@ -143,7 +146,7 @@ def main(argv: list[str]) -> int:
     report: dict = {"config": ns.config, "phases": {}, "ok": True}
     stderr_path = Path(ns.out).with_suffix(".engine.err")
     t_launch = time.monotonic()
-    eng = Engine(cfg["exe"], cfg["args"], cfg.get("cwd") or ".", stderr_path)
+    eng = Engine(cfg["exe"], cfg["args"], cfg.get("cwd") or ".", stderr_path, cfg.get("env"))
 
     def check(phase: str, ok: bool, **info):
         report["phases"].setdefault(phase, {"ok": True, "checks": []})

@@ -106,7 +106,7 @@ def cmd_run(ns) -> int:
     prompts = [json.loads(line) for line in Path(ns.prompts).read_text().splitlines() if line.strip()]
     cfg = json.loads(Path(ns.config).read_text())
     out = Path(ns.out)
-    eng = S.Engine(cfg["exe"], cfg.get("args", []), cfg.get("cwd") or ".", out.with_suffix(".engine.err"))
+    eng = S.Engine(cfg["exe"], cfg.get("args", []), cfg.get("cwd") or ".", out.with_suffix(".engine.err"), cfg.get("env"))
     report: dict = {"config": ns.config, "prompts": ns.prompts, "gen": ns.gen, "runs": [], "ok": True}
     t_launch = time.monotonic()
     try:

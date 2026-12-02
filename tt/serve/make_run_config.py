@@ -10,7 +10,7 @@ deadline (the first start builds caches and compiles kernels: the demo reports 4
 would slow our host thread for nothing. The profile defaults to the one sysfs identifies (`tt/engine/host_profiles.py`).
 Engine defaults written here (owner decisions of 2026-12-02): Strata's recommended pack as the weights when it is on disk (`--pack none`: the
 original checkpoint) with its own start-up records, the engine's MTP with 4 drafts (`--mtp 0`: off; the server's own drafting stays off),
-prefill slabs of 2,048 rows.
+prefill slabs of 2,048 rows, and the packed-routing build of the pin when it is built (`--tt-metal pinned`: the pinned tree).
 """
 from __future__ import annotations
 
@@ -29,6 +29,13 @@ DATA = paths.DATA
 
 
 DEFAULT_PACK = DATA / "packs" / "ista-qwen3.8-flash-next-gsq-rco"     # ISTA-DASLab GSQ-RCO GGUF (docs/tt/weights.md)
+PATCHED_TT_METAL = paths.TT_METAL.parent / "tt-metal-p1"                 # the pin + tt/patches/p1-packed-routing, built (PINS.md)
+
+
+def patched_tree_default(tree: Path | None = None) -> Path | None:
+    """The packed-routing build of the pin when it is on disk and built (its _ttnn.so exists); else None (the pinned tree)."""
+    tree = tree or PATCHED_TT_METAL
+    return tree if (tree / "ttnn" / "ttnn" / "_ttnn.so").exists() and (tree / "python_env").exists() else None
 
 
 def pack_records_default(tier: str, data: Path | None = None) -> Path | None:
@@ -40,7 +47,7 @@ def pack_records_default(tier: str, data: Path | None = None) -> Path | None:
 def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backend: str = "demo", port: int = 8080,
           allocated_context: int = 32768, log: str | None = None, ready_s: int = 3600, cpus: str | None = None,
           mtp: int | None = None, prefill_slab: int | None = 2048, prefill_event_rows: int | None = None, pack: str | None = None,
-          pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None) -> dict:
+          pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None, tt_metal: str | None = None) -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -66,7 +73,7 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
         "cwd": str(DATA / "run-cwd"),
         "log": log or str(DATA / "logs" / "engine-tt.log"),
         "tokenizer": tokenizer,
-        "env": {"STRATA_ENGINE_NICE": "0"},
+        "env": {"STRATA_ENGINE_NICE": "0", **({"STRATA_TT_METAL": tt_metal} if tt_metal else {})},
         "model_name": "qwen3.8-flash-next",
         "arch": "qwen4exp",
         "drafting": "off",
@@ -101,6 +108,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--pack-tier", default="Q2_0", choices=("Q2_0", "IQ2_XS", "IQ3_XXS", "IQ3_S"))
     p.add_argument("--replay-gate", choices=("require", "report"), help="the start-up replay: require 96/96 (engine default) or only report it")
     p.add_argument("--replay-records", help="the start-up replay's records (a pack's own, tt/tools/pack_records.py); default the demo's")
+    p.add_argument("--tt-metal", help="tt-metal tree the engine runs (STRATA_TT_METAL); default: the packed-routing build of the pin "
+                                     "(strata-deps/tt-metal-p1, tt/patches/p1-packed-routing) when built, else the pinned tree; 'pinned' = the pinned tree")
     p.add_argument("--out", required=True)
     ns = p.parse_args(argv)
     if ns.pack == "none":
@@ -109,13 +118,18 @@ def main(argv: list[str] | None = None) -> int:
         own = pack_records_default(ns.pack_tier)
         if own is not None:
             ns.replay_records = str(own)
+    if ns.tt_metal is None:
+        tree = patched_tree_default()
+        ns.tt_metal = str(tree) if tree else None
+    elif ns.tt_metal == "pinned":
+        ns.tt_metal = None
     profile = ns.profile or H.detect().name
     # absolute paths: the server opens `tokenizer` relative to its own cwd (serve/server.py:10182-10188), the engine runs in `cwd`
     absolute = lambda s: str(Path(s).expanduser().resolve())  # noqa: E731
     cfg = build(profile, absolute(ns.tokenizer), absolute(ns.checkpoint), absolute(ns.cache_root), ns.backend, ns.port, ns.allocated_context,
                 absolute(ns.log) if ns.log else None, cpus=ns.cpus, mtp=ns.mtp or None, prefill_slab=ns.prefill_slab or None, prefill_event_rows=ns.prefill_event_rows,
                 pack=absolute(ns.pack) if ns.pack else None, pack_tier=ns.pack_tier, replay_gate=ns.replay_gate,
-                replay_records=absolute(ns.replay_records) if ns.replay_records else None)
+                replay_records=absolute(ns.replay_records) if ns.replay_records else None, tt_metal=absolute(ns.tt_metal) if ns.tt_metal else None)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

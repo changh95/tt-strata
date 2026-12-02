@@ -32,7 +32,7 @@ def main(argv: list[str]) -> int:
     cfg = json.load(open(ns.config))
     items = [json.loads(l) for l in open(ns.items) if l.strip()][: ns.limit]
     out = Path(ns.out)
-    eng = Engine(cfg["exe"], cfg["args"], cfg.get("cwd") or ".", out.with_suffix(".engine.err"))
+    eng = Engine(cfg["exe"], cfg["args"], cfg.get("cwd") or ".", out.with_suffix(".engine.err"), cfg.get("env"))
     rc = 1
     try:
         deadline = time.monotonic() + ns.ready_timeout

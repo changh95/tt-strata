@@ -115,3 +115,15 @@ def test_the_cli_defaults_are_the_pack_and_mtp_4(tmp_path, monkeypatch):
     M.main([*base, "--out", str(out), "--mtp", "0", "--pack", "none"])
     a = json.loads(out.read_text())["args"]
     assert "--mtp" not in a and "--pack" not in a
+
+
+def test_the_patched_tree_is_used_when_built(tmp_path):
+    tree = tmp_path / "tt-metal-p1"
+    assert M.patched_tree_default(tree) is None
+    (tree / "ttnn" / "ttnn").mkdir(parents=True)
+    (tree / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (tree / "python_env").mkdir()
+    assert M.patched_tree_default(tree) == tree
+    cfg = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", tt_metal=str(tree))
+    assert cfg["env"]["STRATA_TT_METAL"] == str(tree) and cfg["env"]["STRATA_ENGINE_NICE"] == "0"
+    assert "STRATA_TT_METAL" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["env"]
