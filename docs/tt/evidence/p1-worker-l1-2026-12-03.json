@@ -1,0 +1,42 @@
+{
+ "date": "2026-12-03",
+ "stage": "P1 R6 prep: the demo prefill with less worker L1 (patch 0002 QWEN38_WORKER_L1_SIZE), i.e. room for the resident engine's +KCB and its own L1 tensors on a shared mesh",
+ "config": "pack Q2_0 + records, slabs 2048/1024/512 + pad (QWEN38_SLAB_PAD=1), MTP off, 32K allocated, decode_profile --tokens 32 on code-review-4000-r0; tt-metal-p1 at e6e3a763bbe",
+ "runs": {
+  "base": {
+   "QWEN38_WORKER_L1_SIZE": null,
+   "prefill_seconds_4k": 1.8899,
+   "start_s": 120.5,
+   "l1_bytes_per_bank": 1435712
+  },
+  "l1m24": {
+   "QWEN38_WORKER_L1_SIZE": 1435712,
+   "prefill_seconds_4k": 1.8919,
+   "start_s": 100.3,
+   "l1_bytes_per_bank": 1411136
+  },
+  "l1m32": {
+   "QWEN38_WORKER_L1_SIZE": 1427520,
+   "prefill_seconds_4k": 1.8893,
+   "start_s": 99.9,
+   "l1_bytes_per_bank": 1402944
+  },
+  "l1m96": {
+   "QWEN38_WORKER_L1_SIZE": 1362048,
+   "prefill_seconds_4k": 1.8863,
+   "start_s": 99.5,
+   "l1_bytes_per_bank": 1337472
+  },
+  "l1m160": {
+   "QWEN38_WORKER_L1_SIZE": 1296448,
+   "prefill_seconds_4k": 1.8897,
+   "start_s": 96.4,
+   "l1_bytes_per_bank": 1271872
+  }
+ },
+ "checks": "every run: rc=0, no TT_FATAL / CB clash, moe_compute takes the 2048, 1024 and 512-row slabs in one call per layer (no refusal), start-up replay pass",
+ "reading": "down to -160 KB of worker L1 (1,271,872 B per bank) the demo prefill starts, keeps the one-call MoE form and runs at the same speed; the resident engine's +32 KB kernel config buffer costs the demo nothing, and up to ~128 KB more is room for resident L1 tensors",
+ "gaps": "not yet checked with MTP 4 or at 131K/262K allocated context (QSA and MTP programs at those shapes); recheck at R6 with the serving config",
+ "thermal": "every run started below 50 C; max 61.7 C",
+ "raw": "strata-data/probes/p1/prof-pf-{base,l1m24,l1m32,l1m96,l1m160}-4k/"
+}
