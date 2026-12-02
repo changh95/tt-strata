@@ -1039,5 +1039,92 @@
   "reading": "the top-512 selection rounds cost 270-380 us per QSA layer (estimate was 20-30) and dominate: +3.7 ms at 2K up to +6.3 ms at 262K; scoring (compressed read + scores, replicated per chip) grows to ~86 us per layer at 262K. The old dense bf8 path at 32K is 7.90 ms, faster than sparse today. Next: cut the selection to <30 us per layer, then consider chip-split scoring for 131K/262K",
   "thermal": "every run started below 50 C; max 58.3 C",
   "raw": "strata-data/probes/p1/r0/r43-*.{out,json,thermal.jsonl}"
+ },
+ "resident_vs_demo_rows": {
+  "what": "one QSA decode step at P from the same seeded history and unit-rms input: the resident's new K/V row, ring row and compressed row against the demo decode's own (qsa_demo_rows -> r2_check demo-rows), rel per P",
+  "rows": [
+   {
+    "P": 37,
+    "k_vs_demo": 0.016043,
+    "v_vs_demo": 0.021368,
+    "ring_vs_demo": 0.02176,
+    "comp_vs_demo": 0.012548,
+    "k_vs_oracle": 0.01636,
+    "v_vs_oracle": 0.021281,
+    "demo_k_vs_oracle": 0.003125
+   },
+   {
+    "P": 38,
+    "k_vs_demo": 0.01668,
+    "v_vs_demo": 0.020672,
+    "ring_vs_demo": 0.022052,
+    "comp_vs_demo": 0.012436,
+    "k_vs_oracle": 0.017186,
+    "v_vs_oracle": 0.020666,
+    "demo_k_vs_oracle": 0.002949
+   },
+   {
+    "P": 39,
+    "k_vs_demo": 0.015855,
+    "v_vs_demo": 0.020476,
+    "ring_vs_demo": 0.02137,
+    "comp_vs_demo": 0.01211,
+    "k_vs_oracle": 0.016098,
+    "v_vs_oracle": 0.020411,
+    "demo_k_vs_oracle": 0.003344
+   },
+   {
+    "P": 40,
+    "k_vs_demo": 0.017357,
+    "v_vs_demo": 0.022845,
+    "ring_vs_demo": 0.02271,
+    "comp_vs_demo": 0.017627,
+    "k_vs_oracle": 0.017857,
+    "v_vs_oracle": 0.022636,
+    "demo_k_vs_oracle": 0.003223
+   },
+   {
+    "P": 2051,
+    "k_vs_demo": 0.014759,
+    "v_vs_demo": 0.02209,
+    "ring_vs_demo": 0.020247,
+    "comp_vs_demo": 0.011076,
+    "k_vs_oracle": 0.014837,
+    "v_vs_oracle": 0.022126,
+    "demo_k_vs_oracle": 0.00338
+   },
+   {
+    "P": 2052,
+    "k_vs_demo": 0.013494,
+    "v_vs_demo": 0.022245,
+    "ring_vs_demo": 0.01984,
+    "comp_vs_demo": 0.014914,
+    "k_vs_oracle": 0.013631,
+    "v_vs_oracle": 0.022116,
+    "demo_k_vs_oracle": 0.003537
+   },
+   {
+    "P": 2053,
+    "k_vs_demo": 0.014973,
+    "v_vs_demo": 0.022039,
+    "ring_vs_demo": 0.021409,
+    "comp_vs_demo": 0.014341,
+    "k_vs_oracle": 0.015286,
+    "v_vs_oracle": 0.022012,
+    "demo_k_vs_oracle": 0.003464
+   },
+   {
+    "P": 2054,
+    "k_vs_demo": 0.01401,
+    "v_vs_demo": 0.021244,
+    "ring_vs_demo": 0.022624,
+    "comp_vs_demo": 0.013873,
+    "k_vs_oracle": 0.01434,
+    "v_vs_oracle": 0.021269,
+    "demo_k_vs_oracle": 0.003588
+   }
+  ],
+  "reading": "resident vs demo: K 1.3-1.7%, V 2.0-2.3%, ring 2.0-2.3%, compressed 1.1-1.8%; the demo's own K vs the oracle is 0.29-0.36%, so the gap is the resident's bf8 QSA projection (the demo's is bf16). For prefix reuse (R6 8.8) the demo prefill would read resident rows ~5x further from the oracle than its own. Proposed fix: bf16 for the cache-bound columns only (K, V, raw index key: ~1.6 MB more per layer, ~0.05 ms per token)",
+  "raw": "strata-data/probes/p1/r0/qsa-demo-rows-u.pt, r4-demo-rows.{out,json}"
  }
 }
