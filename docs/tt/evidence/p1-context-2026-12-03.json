@@ -2,9 +2,97 @@
  "date": "2026-12-03",
  "stage": "P1: speed at 131,072 and 262,144 allocated context (owner: serve like the RTX 5090 runs, whose bar run D5 used 131,072)",
  "config": "pack Q2_0, its records, MTP 4, slabs 2048/1024/512 + c1 + padded last slab (QWEN38_SLAB_PAD=1), packed-routing build; only --allocated-context differs",
- "prompt_tok_s": {"32K alloc (s7-pad)": [1287, 1359, 1767, 1771, 2031, 2041], "131K alloc (s9-ctx131k)": [1110, 1142, 1385, 1395, 1558, 1561], "262K alloc (s9-ctx262k)": [802, 864, 1067, 1079, 1198, 1202], "columns": "1K r0/r1, 4K r0/r1, 32K r0/r1 (min/max per length)"},
- "output_tok_s": {"32K alloc": "55-67", "131K alloc": "50-67", "262K alloc": "43-57"},
+ "prompt_tok_s": {
+  "32K alloc (s7-pad)": [
+   1287,
+   1359,
+   1767,
+   1771,
+   2031,
+   2041
+  ],
+  "131K alloc (s9-ctx131k)": [
+   1110,
+   1142,
+   1385,
+   1395,
+   1558,
+   1561
+  ],
+  "262K alloc (s9-ctx262k)": [
+   802,
+   864,
+   1067,
+   1079,
+   1198,
+   1202
+  ],
+  "columns": "1K r0/r1, 4K r0/r1, 32K r0/r1 (min/max per length)"
+ },
+ "output_tok_s": {
+  "32K alloc": "55-67",
+  "131K alloc": "50-67",
+  "262K alloc": "43-57"
+ },
  "reading": "the larger allocation costs 15-24% (131K) and 38-41% (262K) of prompt speed at every prompt length, and about 15% of output at 262K: the demo's QSA indexer, mask, score merge and top-k run over every allocated compressed block at every position (qsa.py:5574; docs/tt/context-131k-262k.md). The fix under way: score only the blocks that can be valid at the current position.",
  "thermal": "started below 50 C; chips up to 68 C, AICLK 1287-1350 MHz, no trip",
- "raw": "strata-data/probes/p1/s9-ctx131k.json, s9-ctx262k.json"
+ "raw": "strata-data/probes/p1/s9-ctx131k.json, s9-ctx262k.json",
+ "combined_levers": {
+  "config": "pack Q2_0, its records, MTP 4, slabs 2048/1024/512 + c1 + e1 pad + e3 batched n-gram rows + c2 QSA score merge (QWEN38_FUSED=qsa_slab_score_merge) + b MTP slab pass (QWEN38_MTP_SLAB_PASS=1) + e2 traced hand-off (QWEN38_PREFILL_HANDOFF_TRACE=1); run-configs t2-qwen-pack-mtp4-best-ctx{32k,131k,262k}.json",
+  "prompt_tok_s": {
+   "32K alloc (s10-best-32k)": [
+    1733,
+    1766,
+    2108,
+    2112,
+    2259,
+    2264
+   ],
+   "131K alloc (s10-best-131k)": [
+    1489,
+    1523,
+    1696,
+    1699,
+    1808,
+    1811
+   ],
+   "262K alloc (s10-best-262k)": [
+    1180,
+    1202,
+    1357,
+    1359,
+    1434,
+    1437
+   ],
+   "columns": "1K r0/r1, 4K r0/r1, 32K r0/r1 (min/max per length)"
+  },
+  "output_tok_s": {
+   "32K alloc": "55-67",
+   "131K alloc": "50-67",
+   "262K alloc": "44-59"
+  },
+  "mtp_accept_32k_alloc": "152-176 of 328-412 drafts offered per 256-token reply",
+  "startup_s": {
+   "32K": 127,
+   "131K": 109,
+   "262K": 120
+  },
+  "replay": "pass, 12/13 records identical at every allocation",
+  "against the stop line (1,578 / 4,825 / 5,692 prompt; 170 output)": "32K alloc: 1K 110% (passes), 4K 44%, 32K 40%, output ~35%; the allocation cost at 131K/262K stays (14-20% / 32-37% of prompt)",
+  "e3 alone (s8-pad: s7-pad + e3)": {
+   "prompt_tok_s": [
+    1478,
+    1517,
+    1884,
+    1884,
+    2059,
+    2061
+   ],
+   "output_tok_s": "55-67",
+   "startup_s": 204,
+   "note": "first start after e3; 127 s again at s10"
+  },
+  "thermal": "every run started below 50 C; chips up to 67.5 C, AICLK 1287-1350 MHz under load, no trip",
+  "raw": "strata-data/probes/p1/s8-pad.json, s10-best-32k.json, s10-best-131k.json, s10-best-262k.json"
+ }
 }
