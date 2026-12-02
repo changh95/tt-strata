@@ -1,0 +1,66 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1 stage 2.4: the first device run from Strata's Q2_0 pack (M1.5a)",
+ "label": "QuietBox 2 (4 Blackhole, 1x4 line); weights = ISTA-DASLab Qwen3.8-Flash-Next GSQ-RCO Q2_0 @ ed59f920 through tt/quant/pack_source.py (experts requantized to bfp4_b and dense to bfp8_b by the demo's own converters; MTP head from the original BF16, not used here); prefill slab 2048; MTP off; greedy, 256 tokens",
+ "engine_info": [
+  "INFO engine=0.1.59",
+  "INFO backend=demo ctx=32704 mesh=1x4 startup_s=629 profile=tt-quietbox-2 weights=pack-Q2_0-99f2c6a2f433 replay=FAIL replay_records=0/13_records_identical"
+ ],
+ "first_start_s": 628.6,
+ "first_start_note": "includes building the pack's own BF4 expert cache (48 layers, about 10 s each) and dense/model-io caches under cache roots keyed by the pack identity 99f2c6a2f433",
+ "runs": [
+  {
+   "name": "code-review-1000-r0",
+   "length": 1000,
+   "prompt_per_second": 701.8,
+   "predicted_per_second": 38.05,
+   "predicted_n": 256,
+   "finish": "length"
+  },
+  {
+   "name": "code-review-1000-r1",
+   "length": 1000,
+   "prompt_per_second": 696.1,
+   "predicted_per_second": 37.92,
+   "predicted_n": 256,
+   "finish": "length"
+  },
+  {
+   "name": "code-review-4000-r0",
+   "length": 4000,
+   "prompt_per_second": 950.8,
+   "predicted_per_second": 36.04,
+   "predicted_n": 256,
+   "finish": "length"
+  },
+  {
+   "name": "code-review-4000-r1",
+   "length": 4000,
+   "prompt_per_second": 972.5,
+   "predicted_per_second": 35.93,
+   "predicted_n": 256,
+   "finish": "length"
+  },
+  {
+   "name": "code-review-32000-r0",
+   "length": 32055,
+   "prompt_per_second": 1385.6,
+   "predicted_per_second": 36.25,
+   "predicted_n": 256,
+   "finish": "length"
+  },
+  {
+   "name": "code-review-32000-r1",
+   "length": 32056,
+   "prompt_per_second": 1327.6,
+   "predicted_per_second": 36.3,
+   "predicted_n": 256,
+   "finish": "length"
+  }
+ ],
+ "startup_replay": "13 records against the demo's CPU records of the ORIGINAL model: divergence at tokens 0-38 (expected: other weights). G5 for the pack needs records from Ref A' (not yet computed); the engine ran with --replay-gate report",
+ "output_check": "decoded by hand: all six answers are coherent code reviews of the given C++ (e.g. 'This is a sophisticated CUDA implementation of a Gated DeltaNet (GDN) recurrence ... WY representation'), close in content to the BF16 checkpoint's answers to the same prompts",
+ "speed_vs_checkpoint": "the same within 1-6%: prompt 696-702 / 951-973 / 1,328-1,386 and output 37.9-38.1 / 35.9-36.0 / 36.3 tok/s at 1K / 4K / 32K (the device holds bfp4_b experts either way)",
+ "thermal": "chips at most 74.6 C (this run also built the caches), AICLK at least 1,281 MHz, no trip",
+ "raw": "strata-data/probes/p1/s1-pack-q2_0.{json,thermal.jsonl,engine.err}"
+}

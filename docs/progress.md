@@ -357,3 +357,7 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
 - **Stage 2, the Q2_0 pack map** (`docs/tt/evidence/p1-pack-map-q2_0-2026-12-02.json`): shard 1 downloaded and SHA-checked; the first check found
   zero-centred norms stored + 1 and the Gated DeltaNet value heads in another order; after the fix every float tensor matches exactly and
   every quantized one by its bit depth (`docs/tt/weights.md`).
+- **Stage 2.4, first device run from the Q2_0 pack** (`docs/tt/evidence/p1-s2-pack-q2_0-2026-12-02.json`): `--pack` serves all backbone weights and the
+  n-gram rows from the pack (n-gram rows checked too: cosine 0.997, IQ4_NL). First start 629 s with the pack's own caches. Answers are coherent and
+  close to the checkpoint's; speed equals the checkpoint's (bfp4_b experts on the device either way). The start-up replay diverges from the
+  original model's records at tokens 0-38, as expected: G5 for the pack needs Ref A' records.
