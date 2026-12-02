@@ -1257,5 +1257,59 @@
   },
   "reading": "only ~20 us per step (2K 8.064 -> 8.043, 262K 10.671 -> 10.650): the sparse attention (~43 us at 2K, ~66 us at 262K per layer) is not bound by the read command count; likely the per-row DRAM latency of scattered rows",
   "raw": "strata-data/probes/p1/r0/r43b-*"
+ },
+ "r43c": {
+  "what": "compressed-row reads batched (4 rows, both NOCs, one barrier) and the first 8 rows prefetched before q",
+  "correctness": "r43c-qsa12 (P=2100): list equal on all chips, argmax = LoFi 12/12",
+  "timing": {
+   "131K": {
+    "traced_step_ms": 9.284,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 27.58,
+      "scores": 30.49,
+      "selection": 110.34,
+      "partial": 176.52
+     },
+     "chunk_last": {
+      "comp_read": 28.09,
+      "scores": 31.35,
+      "selection": 110.33,
+      "partial": 176.3
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 11.15,
+      "selection": 97.09,
+      "partial": 175.1
+     }
+    }
+   },
+   "262K": {
+    "traced_step_ms": 10.288,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 51.35,
+      "scores": 54.26,
+      "selection": 193.84,
+      "partial": 259.98
+     },
+     "chunk_last": {
+      "comp_read": 51.88,
+      "scores": 55.45,
+      "selection": 193.83,
+      "partial": 259.73
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 8.94,
+      "selection": 167.41,
+      "partial": 258.55
+     }
+    }
+   }
+  },
+  "reading": "comp_read 47 -> 28 us (131K), 85 -> 51 us (262K) per layer; step 9.492 -> 9.284 ms (131K), 10.650 -> 10.288 (262K)",
+  "raw": "strata-data/probes/p1/r0/r43c-*"
  }
 }
