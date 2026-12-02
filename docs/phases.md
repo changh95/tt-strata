@@ -6,6 +6,11 @@ Strata's unmodified server runs in front of our engine on the 4 chips of the Qui
 divergence point and every G6 segment equals the Galaxy's. Two host problems were found and fixed: the driver's pin of the checkpoint's file
 mapping livelocked in the kernel (`docs/incidents/2026-12-02.md`; pinned uploads are now off), and the engine inherited its parent's core-0
 affinity. Reference speed: prompt 700-800 tok/s, output 38.1 (1K) / 36.3 (4K, 32K) tok/s. See "T2 bring-up" and `docs/TT_BLACKHOLE.md`.
+**Next (owner, 2026-12-02): Qwen3.8-Flash-Next on T2 and its speed.** The bar is to beat Strata on one RTX card comfortably. Strata's
+own table (RTX 5070, Q2_0, MTP on, `docs/DETAILS.md`) is prompt 536 / 1,299 / 2,171 and output 87.3 / 93.0 / 81.8 tok/s at 1K / 4K / 32K;
+community RTX 5090 runs give about 3,800-6,400 prompt and 170-180 output tok/s (`bench/results/2026-10-04-community-rtx-5090-9700x`,
+IQ3_XXS, MTP on). Which card is the bar is the owner's call. DeepSeek V4.1-Flash on T2 comes later and must not be blocked by choices
+made for Qwen. The speed milestone starts in plan mode.
 Earlier, 2026-12-01: T2 bring-up started. The owner confirmed the targets: T2 = QuietBox 2 (Qwen3.8-Flash-Next and DeepSeek V4.1-Flash),
 T1 = one p150 (Qwen); the Galaxy was only a fast development machine. ADR-017 replaces the Galaxy's lease tool and sandbox (single-tenant hosts).
 

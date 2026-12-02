@@ -17,6 +17,9 @@ Target hardware (owner, 2026-11-19 and 2026-12-01; `docs/phases.md`). The Galaxy
 
 - Priorities, in order: correct output > works in BOTH single-chip and multi-chip mode > 262,144-token context >
   decode tok/s > TTFT.
+- **Current focus (owner, 2026-12-02):** Qwen3.8-Flash-Next on T2, and its speed. The bar: beat Strata on ONE RTX card comfortably
+  (which card is open, `docs/phases.md`). **DeepSeek V4.1-Flash on T2 comes later and stays in scope:** no choice may block it
+  (host tier, pins, fabric, DRAM and host RAM budget).
 - Batch 1. Every model op runs on Blackhole. The host runs the server and tokenizer, gathers embedding and n-gram rows,
   and may be a memory tier (pinned RAM read by device kernels over PCIe). No CPU expert compute.
 - Out of scope: batch > 1, vision, YaRN beyond 262,144, X280/L2CPU, models other than these two.
