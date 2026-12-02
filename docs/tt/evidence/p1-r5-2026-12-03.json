@@ -1,0 +1,81 @@
+{
+ "date": "2026-12-03",
+ "stage": "P1 R5: the full 48-layer resident decode with real Q2_0 pack weights (36 GDN + 12 QSA, routers, shared and routed experts from the demo's bf4 pack cache, 97 GRs, PLE, 248,320-row LM head), teacher-forced one decode step per token; KCB 48, O3, QSA in place, pinned tt-metal",
+ "smoke_r50_smoke_b": {
+  "item": "s5-code-review-1000-r0, first 32 positions (prompt)",
+  "build_s": "{'mixers': 19.48116159439087, 'hc_ple': 13.633556365966797, 'moe': 2.3002512454986572, 'head': 3.755803346633911, 'routed_cache': 5.075890064239502, 'model_build': 14.626726388931274, 'total_build': 66.0}",
+  "argmax_eq_ref_a": "8/9 (printed steps; 29/32 over all 32)",
+  "steps_printed": [
+   {
+    "p": 0,
+    "argmax": 846,
+    "ref": 846,
+    "ple_ms": 7.48,
+    "step_ms": 5538.77
+   },
+   {
+    "p": 1,
+    "argmax": 198,
+    "ref": 198,
+    "ple_ms": 0.67,
+    "step_ms": 9.09
+   },
+   {
+    "p": 2,
+    "argmax": 96220,
+    "ref": 96220,
+    "ple_ms": 0.45,
+    "step_ms": 8.54
+   },
+   {
+    "p": 3,
+    "argmax": 248046,
+    "ref": 248046,
+    "ple_ms": 0.52,
+    "step_ms": 8.62
+   },
+   {
+    "p": 4,
+    "argmax": 248046,
+    "ref": 248046,
+    "ple_ms": 0.39,
+    "step_ms": 8.6
+   },
+   {
+    "p": 5,
+    "argmax": 248046,
+    "ref": 248046,
+    "ple_ms": 0.65,
+    "step_ms": 8.55
+   },
+   {
+    "p": 6,
+    "argmax": 248046,
+    "ref": 397,
+    "ple_ms": 2.77,
+    "step_ms": 8.61
+   },
+   {
+    "p": 7,
+    "argmax": 248046,
+    "ref": 248046,
+    "ple_ms": 1.15,
+    "step_ms": 8.74
+   },
+   {
+    "p": 31,
+    "argmax": 248046,
+    "ref": 248046,
+    "ple_ms": 1.62,
+    "step_ms": 8.72
+   }
+  ],
+  "reading": "the full model builds in 66 s (routed experts 5 s from the page cache), runs at ~8.6 ms per untraced step plus a 0.4-1.6 ms host PLE lookup, and its argmax equals Ref A' at 29 of the first 32 prompt positions (the demo's streams agree 92-95% with Ref A')"
+ },
+ "regression_stacked_weights": "r5fix-d3f (d1 model, real taps, PLE + 8K head, 12 steps): R vs exact/LoFi identical to d3f-real12 to 4 decimals; argmax = LoFi 11/12 as before",
+ "lm_head_full_vocab": {
+  "r50-lm0 (no head) traced step ms": 7.246,
+  "r50-lmfull (248,320 rows + argmax) traced step ms": 7.647
+ },
+ "raw": "strata-data/probes/p1/r0/r50-smoke-b.*, r5fix-d3f.*, r50-lm0.*, r50-lmfull.*"
+}
