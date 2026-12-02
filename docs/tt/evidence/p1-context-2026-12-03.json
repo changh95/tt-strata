@@ -130,5 +130,12 @@
   "serving default (2026-12-03)": "run-configs/t2-qwen-pack-mtp4.json = 131,072 allocated, slabs 2048/1024/512, all demo levers incl. buckets, pack Q2_0 + records, MTP 4 (tt/serve/make_run_config.py defaults); the 32K config kept as t2-qwen-pack-mtp4-ctx32k-2026-12-02.json",
   "thermal": "started below 50 C; max 68.8 C; AICLK 1275-1350 MHz under load",
   "raw": "strata-data/probes/p1/s11-qb-131k.json, s11-qb-262k.json, qb-check.out, qb-check-all.out, qb-ties.out"
+ },
+ "serving_default_smoke": {
+  "config": "run-configs/t2-qwen-pack-mtp4.json (make_run_config defaults: 131,072 allocated, slabs 2048/1024/512, DEMO_LEVERS incl. buckets, pack Q2_0 + records, MTP 4, tt-metal-p1)",
+  "phases": "start (READY 131008 stop, 137 s, replay pass 12/13 records identical), bitexact (json and chat 96-token runs identical across repeats; fresh prefill each time), stop (cancel in 0.07 s, nothing after DONE, next request fine), errors (vocab ERR, prompt + max_new over 131,008 ERR, usable after), quit (exit 0, chips free)",
+  "result": "ok (smoke-serve131k-b); the first run (smoke-serve131k) failed only the harness's fixed 32704 checks, fixed in engine_smoke (15b8e63c)",
+  "thermal": "start 48.2 C, max 62.4 C",
+  "raw": "strata-data/probes/p1/smoke-serve131k-b.json, smoke-serve131k.json"
  }
 }
