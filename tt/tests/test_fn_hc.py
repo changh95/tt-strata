@@ -3,8 +3,8 @@ import sys
 from pathlib import Path
 
 import pytest
-import torch
 
+torch = pytest.importorskip("torch")
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tt" / "resident"))
 import fn_hc  # noqa: E402
