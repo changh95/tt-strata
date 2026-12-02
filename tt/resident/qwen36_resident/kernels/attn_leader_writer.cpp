@@ -365,60 +365,64 @@ void kernel_main() {
     const uint64_t mc_selw_sem = get_noc_multicast_addr(x0, y0, x1, y1, get_semaphore(sem_selw));
     auto qsa_select = [&](uint32_t it, uint32_t l) __attribute__((noinline)) {
         volatile tt_l1_ptr uint32_t* msg = sel + kSelMsg;
-        volatile tt_l1_ptr uint32_t* gt = sel + kSelGt;
         auto bcast = [&](uint32_t round) {
             noc_async_write_multicast(reinterpret_cast<uint32_t>(msg), mc_selw, 4 * kMsgWords, mc_dests);
             noc_async_write_barrier();
             *selw_sem = 3 * it + round;
             noc_semaphore_set_multicast(get_semaphore(sem_selw), mc_selw_sem, mc_dests);
         };
-        // round 1: the bin B1 of the high bytes where the count from the top reaches kTopK; each slot's count above it
+        // (R4.3a: the slots' sparse histograms — [n, (gt1,) n x (bin << 16 | count)] — added into tot; read plainly after the
+        // invalidate, nothing writes them until the next round)
+        uint32_t* tot = const_cast<uint32_t*>(sel + kSelTot);
+        auto slot = [&](uint32_t w) { return const_cast<const uint32_t*>(sel + kSelHist + w * kSlotW); };
+        auto add = [&](uint32_t at) {
+            for (uint32_t b = 0; b < kBins; b++) {
+                tot[b] = 0;
+            }
+            for (uint32_t w = 0; w < kSelSlots; w++) {
+                const uint32_t* m = slot(w);
+                for (uint32_t i = 0; i < m[0]; i++) {
+                    tot[m[at + i] >> 16] += m[at + i] & 0xffff;
+                }
+            }
+        };
+        // round 1: the bin B1 of the high bytes where the count from the top reaches kTopK
         noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 1));
         invalidate_l1_cache();
+        add(1);
         uint32_t cum = 0, B1 = 0;
         for (uint32_t b = kBins; b-- > 0;) {
-            uint32_t tot = 0;
-            for (uint32_t w = 0; w < kSelSlots; w++) {
-                tot += sel[kSelHist + w * kBins + b];
-            }
-            if (cum + tot >= kTopK) {
+            if (cum + tot[b] >= kTopK) {
                 B1 = b;
                 break;
             }
-            cum += tot;
+            cum += tot[b];
         }
         const uint32_t above1 = cum;
-        for (uint32_t w = 0; w < kSelSlots; w++) {
-            uint32_t g = 0;
-            for (uint32_t b = B1 + 1; b < kBins; b++) {
-                g += sel[kSelHist + w * kBins + b];
-            }
-            gt[w] = g;
-        }
         msg[kMsgB1] = B1;
         bcast(1);
         // round 2: the low byte B2 within B1; T = B1 B2; the ties at T go to the lowest slots (lowest indices), the offsets follow
+        // (a slot's count above T: its count above B1, the slot's own word, and its low bins above B2)
         noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 2));
         invalidate_l1_cache();
+        add(2);
         uint32_t cum2 = 0, B2 = 0;
         for (uint32_t b = kBins; b-- > 0;) {
-            uint32_t tot = 0;
-            for (uint32_t w = 0; w < kSelSlots; w++) {
-                tot += sel[kSelHist + w * kBins + b];
-            }
-            if (above1 + cum2 + tot >= kTopK) {
+            if (above1 + cum2 + tot[b] >= kTopK) {
                 B2 = b;
                 break;
             }
-            cum2 += tot;
+            cum2 += tot[b];
         }
         uint32_t need = kTopK - (above1 + cum2), off = 0;
         for (uint32_t w = 0; w < kSelSlots; w++) {
-            uint32_t g = gt[w];
-            for (uint32_t b = B2 + 1; b < kBins; b++) {
-                g += sel[kSelHist + w * kBins + b];
+            const uint32_t* m = slot(w);
+            uint32_t g = m[1], ties = 0;
+            for (uint32_t i = 0; i < m[0]; i++) {
+                const uint32_t lo = m[2 + i] >> 16, c = m[2 + i] & 0xffff;
+                g += lo > B2 ? c : 0;
+                ties = lo == B2 ? c : ties;
             }
-            const uint32_t ties = sel[kSelHist + w * kBins + B2];
             const uint32_t q = ties < need ? ties : need;
             need -= q;
             msg[kMsgQuota + w] = q;

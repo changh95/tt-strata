@@ -1738,7 +1738,7 @@ class ResidentModel:
             # buffer (kSelWWords), the block list's debug buffer (DRAM, a 512-word page per copy); a participant's scores: its
             # tile rows at most — the 31 chunk workers share (C / 4) / 32 rows)
             self.qsa_sel_lead_t = l1(
-                torch.zeros(1, 8832, dtype=torch.int32), lead_grid, [1, 8832], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+                torch.zeros(1, 9344, dtype=torch.int32), lead_grid, [1, 9344], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             )
             self.qsa_sel_w_t = l1(
                 torch.zeros(WORKERS, 768, dtype=torch.int32), work_grid, [1, 768], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT

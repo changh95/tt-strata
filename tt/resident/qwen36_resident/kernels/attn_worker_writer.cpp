@@ -190,32 +190,48 @@ void kernel_main() {
     uint32_t sel_it = 0;
     auto qsa_select = [&](uint32_t it, uint32_t block0, uint32_t valid) {
         const uint64_t lead_sem = get_noc_addr(lx, ly, get_semaphore(sem_sel));
-        const uint64_t lead_hist = get_noc_addr(lx, ly, sel_lead + 4 * (kSelHist + sel_slot * kBins));
+        const uint64_t lead_slot = get_noc_addr(lx, ly, sel_lead + 4 * (kSelHist + sel_slot * kSlotW));
+        // (R4.3a: this RISC's own scratch, read and written plainly — only the leader's message is NOC-written)
+        uint32_t* hist = const_cast<uint32_t*>(sel_hist);
+        uint32_t* out = hist + kSelBufIds;  // (the sparse message, kSlotW words)
+        const uint16_t* sc = const_cast<const uint16_t*>(sel_sc);
+        auto send = [&](uint32_t at) {  // (the nonzero bins, high to low, after `at` header words; then to the leader)
+            uint32_t n = 0;
+            for (uint32_t b = kBins; b-- > 0;) {
+                if (hist[b]) {
+                    out[at + n++] = (b << 16) | hist[b];
+                }
+            }
+            out[0] = n;
+            noc_async_write(reinterpret_cast<uint32_t>(out), lead_slot, (4 * (at + n) + 15) & ~15u);
+            noc_async_write_barrier();
+            noc_semaphore_inc(lead_sem, 1);
+        };
         // round 1: the high bytes
         for (uint32_t b = 0; b < kBins; b++) {
-            sel_hist[b] = 0;
+            hist[b] = 0;
         }
         for (uint32_t k = 0; k < valid; k++) {
-            sel_hist[sel_sc[k] >> 8]++;
+            hist[sc[k] >> 8]++;
         }
-        noc_async_write(reinterpret_cast<uint32_t>(sel_hist), lead_hist, 4 * kBins);
-        noc_async_write_barrier();
-        noc_semaphore_inc(lead_sem, 1);
+        send(1);
         noc_semaphore_wait_min(selw_sem, 3 * it + 1);
         invalidate_l1_cache();
         const uint32_t B1 = sel_msg[kMsgB1];
-        // round 2: the low bytes within B1
+        // round 2: the low bytes within B1, and the count above B1
         for (uint32_t b = 0; b < kBins; b++) {
-            sel_hist[b] = 0;
+            hist[b] = 0;
         }
+        uint32_t gt1 = 0;
         for (uint32_t k = 0; k < valid; k++) {
-            if ((sel_sc[k] >> 8) == B1) {
-                sel_hist[sel_sc[k] & 0xff]++;
+            const uint32_t h = sc[k] >> 8;
+            if (h == B1) {
+                hist[sc[k] & 0xff]++;
             }
+            gt1 += h > B1 ? 1 : 0;
         }
-        noc_async_write(reinterpret_cast<uint32_t>(sel_hist), lead_hist, 4 * kBins);
-        noc_async_write_barrier();
-        noc_semaphore_inc(lead_sem, 1);
+        out[1] = gt1;
+        send(2);
         noc_semaphore_wait_min(selw_sem, 3 * it + 2);
         invalidate_l1_cache();
         // round 3: the blocks above T, then the first `quota` at T, ascending, into the leader's list at this slot's offset
@@ -224,7 +240,7 @@ void kernel_main() {
         const uint32_t off = sel_msg[kMsgOff + sel_slot];
         uint32_t m = 0;
         for (uint32_t k = 0; k < valid; k++) {
-            const uint32_t sk = sel_sc[k];
+            const uint32_t sk = sc[k];
             if (sk > T || (sk == T && quota > 0)) {
                 quota -= sk == T ? 1 : 0;
                 noc_inline_dw_write(get_noc_addr(lx, ly, sel_lead + 4 * (kSelList + off + m)), block0 + k);

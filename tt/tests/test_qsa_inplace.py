@@ -142,46 +142,65 @@ def test_the_reference_block_scores_are_the_mirrors():
 
 
 def _radix_select(bits, slots, K=512):
-    """attn_worker_writer.cpp / attn_leader_writer.cpp qsa_select in Python: bits (uint16 bf16 patterns of scores >= 0) split into
-    `slots` contiguous slices; rounds 1 / 2 (high / low byte histograms), quotas for the ties at T by slot, offsets; the list"""
-    hist = [[0] * 256 for _ in slots]
-    for w, (a, b) in enumerate(slots):
+    """attn_worker_writer.cpp / attn_leader_writer.cpp qsa_select in Python (R4.3a's sparse messages): bits (uint16 bf16 patterns of
+    scores >= 0) split into `slots` contiguous slices; round 1: each slot's nonzero high-byte bins (bin << 16 | count); round 2: its
+    count above B1 and its nonzero low-byte bins within B1; the leader's sums, B1, B2, the quotas for the ties at T by slot, the
+    offsets; round 3: the list"""
+    def pairs(hist):
+        out = [(b << 16) | hist[b] for b in range(255, -1, -1) if hist[b]]
+        assert all((p & 0xFFFF) == hist[p >> 16] for p in out)  # (counts fit 16 bits)
+        return out
+    msgs1 = []
+    for a, b in slots:
+        h = [0] * 256
         for v in bits[a:b]:
-            hist[w][v >> 8] += 1
+            h[v >> 8] += 1
+        msgs1.append(pairs(h))
+    tot = [0] * 256
+    for m in msgs1:
+        for p in m:
+            tot[p >> 16] += p & 0xFFFF
     cum, B1 = 0, 0
     for b in range(255, -1, -1):
-        tot = sum(h[b] for h in hist)
-        if cum + tot >= K:
+        if cum + tot[b] >= K:
             B1 = b
             break
-        cum += tot
+        cum += tot[b]
     above1 = cum
-    gt = [sum(h[b] for b in range(B1 + 1, 256)) for h in hist]
-    hist = [[0] * 256 for _ in slots]
-    for w, (a, b) in enumerate(slots):
+    msgs2 = []
+    for a, b in slots:
+        h, gt1 = [0] * 256, 0
         for v in bits[a:b]:
             if v >> 8 == B1:
-                hist[w][v & 0xFF] += 1
+                h[v & 0xFF] += 1
+            gt1 += (v >> 8) > B1
+        msgs2.append((gt1, pairs(h)))
+    tot = [0] * 256
+    for _, m in msgs2:
+        for p in m:
+            tot[p >> 16] += p & 0xFFFF
     cum2, B2 = 0, 0
     for b in range(255, -1, -1):
-        tot = sum(h[b] for h in hist)
-        if above1 + cum2 + tot >= K:
+        if above1 + cum2 + tot[b] >= K:
             B2 = b
             break
-        cum2 += tot
+        cum2 += tot[b]
     need, off, T = K - (above1 + cum2), 0, (B1 << 8) | B2
     out = [None] * K
     for w, (a, b) in enumerate(slots):
-        g = gt[w] + sum(hist[w][x] for x in range(B2 + 1, 256))
-        q = min(hist[w][B2], need)
+        gt1, m = msgs2[w]
+        g = gt1 + sum(p & 0xFFFF for p in m if (p >> 16) > B2)
+        ties = sum(p & 0xFFFF for p in m if (p >> 16) == B2)
+        q = q0 = min(ties, need)
         need -= q
-        m = 0
+        k_out = 0
         for k in range(a, b):
             if bits[k] > T or (bits[k] == T and q > 0):
                 q -= bits[k] == T
-                out[off + m] = k
-                m += 1
-        off += m
+                out[off + k_out] = k
+                k_out += 1
+        assert k_out == g + q0  # (the leader's offset step: the slot's count above T and its quota)
+        off += g + q0
     return out
 
 

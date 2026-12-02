@@ -409,7 +409,11 @@ constexpr uint32_t kQsaRow0Word = 8, kQsaRowsWord = 9, kQsaCompleteWord = 10;
 constexpr uint32_t sem_sel = get_named_compile_time_arg_val("sem_sel");
 constexpr uint32_t sem_selw = get_named_compile_time_arg_val("sem_selw");
 constexpr uint32_t kTopK = 512, kSelSlots = 32, kBins = 256;
-constexpr uint32_t kSelHist = 0, kSelList = kSelSlots * kBins, kSelGt = kSelList + kTopK, kSelMsg = kSelGt + kSelSlots;
+// R4.3a: a slot's histogram goes to the leader sparse — [n, (round 2: its count above B1,) n x (bin << 16 | count)] — kSlotW words a
+// slot; the leader adds the pairs into kSelTot and scans that once (the dense 32 x 256 scans cost ~270 us a layer on the RISC-V)
+constexpr uint32_t kSlotW = 264;
+constexpr uint32_t kSelHist = 0, kSelList = kSelSlots * kSlotW, kSelTot = kSelList + kTopK, kSelGt = kSelTot + kBins;
+constexpr uint32_t kSelMsg = kSelGt + kSelSlots;
 constexpr uint32_t kMsgB1 = 0, kMsgT = 1, kMsgQuota = 2, kMsgOff = 2 + kSelSlots, kMsgWords = 4 + 2 * kSelSlots;
 constexpr uint32_t kSelLeadWords = kSelMsg + kMsgWords;
 constexpr uint32_t kSelWList = 256, kSelWWords = kSelWList + kTopK;
