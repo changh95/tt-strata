@@ -413,3 +413,20 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
 - **Pack start-up records** (`strata-data/ref/pack-q2_0-greedy-records.jsonl`, evidence `p1-pack-gates-q2_0-2026-12-02.json` G5_records):
   the gate record `json` matches Ref A''s argmax 95/96 plus one near-tie; 1,113 of 1,213 tokens over the 13 records.
 - **R2 D0** (`p1-r2-d0-rounds-2026-12-02.json`): one hub round is about 5-6.5 us; hyper-connections start with the replicated-`up` layout.
+
+## 2026-12-02 (night): R3 MoE in the resident engine (slices 1-3); packed routing measured; serving defaults pass G5/G8
+- **R3** (`docs/tt/evidence/p1-r3-moe-slices-2026-12-02.json`, code by a sub-agent, every device run by the lead): the routed experts are
+  read in place from the demo's BF4 layout (one MoE core per DRAM bank, about 5.5 us per expert, the bank's rate), the shared expert is an
+  unpadded bf8 TP/4 slice (bf4 would be 13% off), and the router runs on device (HiFi4 `matmul_tiles` with 1x32 in0, fp32 logits: 99.27%
+  top-10 agreement with Ref A' on real inputs vs 87.9% with bf16 logits; hub merge, Q16 weights, record multicast). 48-layer skeleton:
+  3.51 ms (R1) -> 4.97 ms (MoE + shared, fixed records) -> 6.04 ms (device router; routing waits about 22 us per layer, being cut).
+  Record mismatches against the reference (12-16 of 16) are 10th/11th-place near-ties of the device's own input.
+- **Precision finding** (probes 1-2): the engine's `custom_mm` keeps 5 significand bits of the weights (LoFi): bf8 projections are about
+  1.3% off per matmul, most of the 2-3% gap to the exact reference, in R1 and in the owner's 27B engine too. `matmul_block` at HiFi2 takes
+  that to 0.28% at about 23 ticks per tile against a DRAM budget of about 80: planned as an option after the router work.
+- **R2 numerics** (`p1-r2-hc-numerics-2026-12-02.json`): the split hyper-connection read matches the demo on real residuals; HC weights
+  must be bfp8.
+- **Prefill with packed routing:** 32K 2,017 tok/s (was 1,391); a slab is 890 ms of device time, now spread over layout ops (about
+  220 ms), collectives (112), sparse attention (81), MoE (164) and more. The stop line needs about 0.36 s per slab.
+- **Serving defaults** (pack, its records, MTP 4) pass G5 (13/13 records identical) and G8 on the pinned build.
+- Incident: one R3 timing run blocked after a TT_FATAL during trace capture; stopped, chips reset (`docs/incidents/2026-12-02.md`).
