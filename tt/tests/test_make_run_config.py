@@ -79,3 +79,9 @@ def test_the_engines_mtp_and_prefill_options_pass_through_and_the_servers_drafti
     plain = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]
     assert "--mtp" not in plain and plain[plain.index("--prefill-slab") + 1] == "2048"          # the slab is the default (P1 stage 1)
     assert "--prefill-slab" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab=None)["args"]
+
+
+def test_a_pack_and_the_replay_gate_pass_through():
+    a = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", pack="/packs/q", pack_tier="Q2_0", replay_gate="report")["args"]
+    assert a[a.index("--pack") + 1] == "/packs/q" and a[a.index("--pack-tier") + 1] == "Q2_0" and a[a.index("--replay-gate") + 1] == "report"
+    assert "--pack" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]
