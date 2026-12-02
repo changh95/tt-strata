@@ -1,0 +1,13 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1 R2 D0: the resident engine's hub round latency on T2 (decides the hyper-connection layout, docs/tt/resident-r2-hc.md 4.5)",
+ "cmd": "RESIDENT_MODEL=flashnext resident_bench.py qwen36_resident.tests.e0_bringup paged --layers 48 --steps 1 --batches 1 --time-steps 128 --no-ref --max-pos 2048 --timeline",
+ "step": "traced step 3.571 ms (contiguous KV) / 3.573 ms (paged), bit-identical; the R1 skeleton: 36 GDN + 12 attention layers at Flash-Next widths, random weights, no routed experts, hyper-connections or QSA",
+ "per_layer_us": {"gdn": 76.6, "attn": 68.0},
+ "gdn_phases_us": {"rms1_to_proj": 8.7, "proj_to_conv": 3.8, "conv_to_out": 3.9, "out_to_mlp (incl. the wait for the mixer round and the GDN head cores)": 33.4, "rms2_to_gate_up (the padded shared expert)": 20.7, "gate_up_to_silu": 1.1, "silu_to_down": 0.9, "down": 6.0},
+ "hub_round_us_median": {"gdn_mixer": {"send": 0.43, "peers": 4.38, "sum": 0.36, "mcast": 1.53}, "gdn_mlp": {"send": 0.25, "peers": 3.55, "sum": 0.35, "mcast": 1.6},
+                         "attn_mixer": {"send": 0.25, "peers": 2.71, "sum": 0.36, "mcast": 1.6}, "attn_mlp": {"send": 0.25, "peers": 3.98, "sum": 0.35, "mcast": 1.61}},
+ "reading": "one round (gather, fabric exchange with the 3 peer hubs, sum, multicast) is about 5-6.5 us; today's 96 rounds are about 0.6 ms of the 3.57 ms step. The recommended hyper-connection layout adds 2 rounds per half-layer (about +1.15 ms per token); alternative G (replicate `up` on every chip, about 93 MB more per token per chip in bfp4) adds 1 round (about +0.6 ms) and hides its bytes behind prefetch. G is the better start.",
+ "thermal": "started below 50 C, no trip",
+ "raw": "strata-data/probes/p1/r0/r2-d0-timeline48.*"
+}

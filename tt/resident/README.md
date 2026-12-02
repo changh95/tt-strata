@@ -36,7 +36,7 @@ per step (a step without one crashes on the host).
   The R1 padding of the shared expert (640 -> 4096) streams about 0.69 ms of zeros per token; R3 replaces it with an unpadded TP/4 slice.
 - `docs/tt/resident-r2-hc.md`: hyper-connections (4 x 2560 residual, low-rank 320 read, injection scalars, final mixer) and the PLE. The
   recommended design keeps each chip's slice of the residual on its streamers and needs 3 hub rounds per half-layer (291 per token, today 96);
-  the alternative replicates the `up` weights to save one round. The choice waits for the measured round latency (D0: timelines of the
-  48-layer skeleton, `tests/e0_bringup.py paged --timeline`).
+  the alternative replicates the `up` weights to save one round. D0 measured a round at about 5-6.5 us (`docs/tt/evidence/p1-r2-d0-rounds-2026-12-02.json`):
+  the recommended layout would add about 1.15 ms per token, alternative G about 0.6 ms; R2 starts with G.
 - R4 (QSA) is close to the 27B's gated attention (24 query heads, head 256, partial rotary 0.25, sigmoid output gate); the differences are 2 KV
   heads (one per chip pair) and the indexer that picks 2,048 of the past tokens beyond 2,048.
