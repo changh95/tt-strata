@@ -244,6 +244,22 @@ constexpr uint32_t kMoeTile8 = 1088, kMoePage8 = 10 * kMoeTile8;
 constexpr uint32_t kMoeSharedCols = 5, kMoeSharedAct = kMoeMax * kMoeK, kMoeSharedCopyTiles = 212, kMoeSharedDown = 160;
 constexpr uint32_t kMoeActPages = kMoeSharedAct + (kMoeShared ? kMoeSharedCols : 0);
 static_assert(!kMoeShared || kMoe, "the shared expert rides on the MoE half");
+// Slice 3 (named arg moe_router; fn_moe.py "slice 3" for the word layouts, emulate_routing for the arithmetic): the router on device.
+// Router cores (code 3): j2 / j3 of role r compute column tiles 2 r, 2 r + 1 of the 512 experts' logits, j1 of role kGateRole the gate's
+// tile: the column's 80 bf16 K tiles (prefetched into ring 2 during the mixer half, from the router's bank stream: per bank and layer
+// copy kRouterCopyTiles, slot 0 / 1 / 2) through matmul_tiles at the kernel's HiFi4 with cb_h's 1 x 32 tiles as in0 (probe-verified),
+// one fp32 tile; the writer builds its list (kRouteK fp32 order keys, then the ids) into the hub's route lists (slot = tile) and counts
+// once on the hub's route semaphore. The hub merges, computes the weights and the gate and multicasts each layer's record of this chip
+// into every streamer's record page (cb_moe_rec, backed by an L1 tensor), then sets the streamers' route semaphore to l + 1; the
+// MoE / shared cores wait for it instead of reading records from DRAM.
+constexpr bool kMoeRouter = get_named_compile_time_arg_val("moe_router") != 0;
+constexpr uint32_t sem_route = get_named_compile_time_arg_val("sem_route");          // streamers: records in (the hub sets it)
+constexpr uint32_t sem_route_hub = get_named_compile_time_arg_val("sem_route_hub");  // hub: router lists in
+constexpr uint32_t cb_moe_ring2 = 56;   // a router column's 80 bf16 K tiles (prefetched)
+constexpr uint32_t cb_moe_rout = 57;    // the router core's fp32 32 x 32 output tile
+constexpr uint32_t kRouteK = 10, kRouteListWords = 2 * kRouteK, kRouteLists = 17, kGateRole = 5, kRouterCopyTiles = 240;
+constexpr uint32_t kRouterKt = 80, kRouterTile = 2048, kRouterPage = 4 * kRouterTile, kRouterTrid = 8;
+static_assert(!kMoeRouter || kMoeShared, "the router rides on the shared-expert slice (the gate)");
 
 // The conv history of a GDN copy is a ring of 3 slots advanced once per use: GDN layer g (use g / copies
 // of copy g % copies within the step) at ring step s (token state word 0) is the ring's step

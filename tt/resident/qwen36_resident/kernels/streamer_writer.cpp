@@ -310,10 +310,20 @@ void kernel_main() {
         }
         moe_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_moe));
         if (moe_core || shared_core) {
-            cb_wait_front(cb_moe_rec, layers);  // (the reader's; read in place, never popped)
+            if constexpr (!kMoeRouter) {
+                cb_wait_front(cb_moe_rec, layers);  // (the reader's; read in place, never popped)
+            }
             moe_rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_moe_rec));
         }
     }
+    // slice 3 (kMoeRouter): runtime args after the MoE cores': this core's router column tile (0..15 experts, 16 the gate, else
+    // 0xFFFFFFFF), the hub's route lists address
+    uint32_t router_tile = 0xFFFFFFFF, route_lists = 0;
+    if constexpr (kMoeRouter) {
+        router_tile = get_arg_val<uint32_t>(moe_args + 4 + 3 * kMoeRing);
+        route_lists = get_arg_val<uint32_t>(moe_args + 5 + 3 * kMoeRing);
+    }
+    volatile tt_l1_ptr uint32_t* route_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_route));
     static_assert(!kMoe || (kSlots == 2 && !kHubBfp8), "R3 slice 1: the two bf16 slots of a batch-1 hub");
     // the partial of a MoE half: nt tiles from src to tiles t0 .. of this chip's slot, then this core's gather count (groups == 1)
     auto send_tiles = [&](uint32_t round, uint32_t src, uint32_t t0, uint32_t nt) {
@@ -329,8 +339,49 @@ void kernel_main() {
         noc_async_write_barrier();
         noc_semaphore_inc(hub_gather_sem, 1);
     };
+    // (slice 3) the router core's list from its fp32 logits tile (row 0: face 0 row 0 = words 0..15, face 1 row 0 = words 256..271),
+    // built in the tile's unused face 2 (words 512..): kRouteK fp32 order keys, then the ids (inserted in ascending id: on equal keys
+    // the smaller id first, sampling.hpp insert), the gate core's word 0 = its logit; to the hub's slot, one count on its route semaphore
+    auto router_list = [&]() {
+        cb_wait_front(cb_moe_rout, 1);
+        volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_moe_rout));
+        volatile tt_l1_ptr uint32_t* list = t + 512;
+        for (uint32_t i = 0; i < kRouteK; i++) {
+            list[i] = 0;
+            list[kRouteK + i] = 0xFFFFFFFF;
+        }
+        if (router_tile == kRouteLists - 1) {
+            list[0] = t[0];
+        } else {
+#pragma GCC unroll 1
+            for (uint32_t c = 0; c < 32; c++) {
+                const uint32_t b = c < 16 ? t[c] : t[256 + c - 16];
+                const uint32_t key = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+                if (key <= list[kRouteK - 1]) {
+                    continue;
+                }
+                uint32_t i = kRouteK - 1;
+                while (i > 0 && list[i - 1] < key) {
+                    list[i] = list[i - 1];
+                    list[kRouteK + i] = list[kRouteK + i - 1];
+                    i--;
+                }
+                list[i] = key;
+                list[kRouteK + i] = 32 * router_tile + c;
+            }
+        }
+        noc_async_write(
+            reinterpret_cast<uint32_t>(list), get_noc_addr(hub_x, hub_y, route_lists + router_tile * kRouteListWords * 4),
+            kRouteListWords * 4);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(hub_x, hub_y, get_semaphore(sem_route_hub)), 1);
+        cb_pop_front(cb_moe_rout, 1);
+    };
     auto moe_half = [&](uint32_t l) {
         const uint32_t round = 2 * l + 1 + kRound0;
+        if (kMoeRouter && router_tile != 0xFFFFFFFF) {
+            router_list();
+        }
         if (shared_core) {
             // (slice 2) the shared column's activation tile to every MoE core, at kMoeSharedAct + column
             cb_wait_front(cb_moe_aslice, 1);
@@ -351,6 +402,10 @@ void kernel_main() {
         if (!moe_core) {
             send_tiles(round, moe_zero, moe_pad, moe_pad ? 2 : 0);
             return;
+        }
+        if constexpr (kMoeRouter) {  // (the hub's record of this layer)
+            noc_semaphore_wait_min(route_sem, l + 1);
+            invalidate_l1_cache();
         }
         const uint32_t n = moe_rec[l * kMoeRecWords];
         if (n == 0 && !kMoeShared) {

@@ -17,7 +17,10 @@ through tt/tools/resident_bench.py (the demo's environment, tt/resident on PYTHO
                                                                       kernel slice 1 (fixed expert ids, no router, no shared expert):
                                                                       random mixers + the routed experts of fixed records, device x
                                                                       after every step against torch_step with fn_moe as the mlp half
-    python -m r3_check timing [--n-layers 48] [--E 8] [--time-steps 50] [--timeline] [--shared | --baseline]
+    python -m r3_check router [--n-layers 4] [--pack-layers 24] [--steps 4] [--time-steps 50] [--timeline] [--zero-mixers]
+                                                                      slice 3: the router on device with real pack MoE layers; x and
+                                                                      the hub's records against the references
+    python -m r3_check timing [--n-layers 48] [--E 8] [--time-steps 50] [--timeline] [--shared | --router | --baseline]
                                                                       the 48-layer skeleton's traced step with the MoE mlp half, or
                                                                       (--baseline, its own process) with R1's padded SwiGLU
 Later steps add the router and real pack layers.
@@ -529,6 +532,47 @@ def fixed(ns) -> dict:
     return res
 
 
+def routing_breakdown(model, layers: int, tick_us: float) -> dict:
+    """Slice 3: where a layer's routing time goes, from the timelines (per chip and layer >= 1, medians over them; us after the hub's
+    multicast of the MoE half's x, hub mark 4 of round 2 l): the router cores' rmsnorm end (compute mark 6) and router matmul end (mark
+    7), the last router core's list + gather send (writer mark 7), the MoE cores' W0/W1 end (compute mark 7; includes the record wait).
+    The hub's merge and record multicast lie between the last list and the MoE cores' start of W0/W1."""
+    import ttnn
+    comp = ttnn.ConcatMeshToTensor(model.mesh, dim=0)
+    ts = (ttnn.to_torch(model.ts_t, mesh_composer=comp).to(torch.int64) & 0xFFFFFFFF)
+    hub = (ttnn.to_torch(model.hub_ts_t, mesh_composer=comp).to(torch.int64) & 0xFFFFFFFF)
+    S, n = model.S, model.d.n
+    ts = ts.reshape(n, S, layers, 32)
+    hub = hub.reshape(n, -1, 8)
+    order = model.moe["ring_order"]
+    router, moe = [], []
+    for i in range(S):
+        bank, j = divmod(i, 4)
+        role = order.index(bank)
+        if j >= 2 or (j == 1 and role == 5):
+            router.append(i)
+        elif j == 0:
+            moe.append(i)
+    rows = {k: [] for k in ("router_rmsnorm_end", "router_matmul_us", "router_matmul_end_last", "lists_sent_last", "moe_w01_end",
+                            "moe_w01_after_lists")}
+    med = lambda v: sorted(v)[len(v) // 2]  # noqa: E731
+    for c in range(n):
+        for l in range(1, layers):
+            x_mc = int(hub[c, 2 * l, 4])
+            rel_ = lambda t: ((int(t) - x_mc) % 2**32) * tick_us  # noqa: E731
+            cm6 = [rel_(ts[c, i, l, 16 + 6]) for i in router]
+            cm7 = [rel_(ts[c, i, l, 16 + 7]) for i in router]
+            wm7 = [rel_(ts[c, i, l, 8 + 7]) for i in router]
+            moe7 = [rel_(ts[c, i, l, 16 + 7]) for i in moe]
+            rows["router_rmsnorm_end"].append(med(cm6))
+            rows["router_matmul_us"].append(med([b - a for a, b in zip(cm6, cm7)]))
+            rows["router_matmul_end_last"].append(max(cm7))
+            rows["lists_sent_last"].append(max(wm7))
+            rows["moe_w01_end"].append(med(moe7))
+            rows["moe_w01_after_lists"].append(med(moe7) - max(wm7))
+    return {k: round(med(v), 2) for k, v in rows.items() if v}
+
+
 def time_model(mesh, model, xs, ref, layers, ns) -> dict:
     """Traced step time: two eager steps first (every program compiled and in the program cache: a trace records only cached
     programs), then the capture (capture_trace_safely), replays, and the trace released in a finally."""
@@ -566,7 +610,135 @@ def time_model(mesh, model, xs, ref, layers, ns) -> dict:
             med = lambda v: sorted(v)[len(v) // 2]  # noqa: E731
             print(f"MoE cores, median over layers: W0/W1 {med([p[0] for p in per]):.2f} us, W2 {med([p[1] for p in per]):.2f} us, "
                   f"mlp half {med([p[2] for p in per]):.2f} us (tick {us * 1e3:.3f} ns)", flush=True)
+        if getattr(model, "moe_router", False):
+            rb = routing_breakdown(model, layers, us)
+            out["routing"] = rb
+            print(f"routing (us after the MoE half's x multicast, medians): {json.dumps(rb)}", flush=True)
     return out
+
+
+# ---- slice 3: the router on device (real pack MoE layers) ---------------------------------------------------------------------------
+
+def router_mlp_fn(lays: list, lofi: bool = False, log: list | None = None):
+    """torch_step's mlp half with the routing computed from h (fn_moe.route, fp32 logits, the hub's Q16 weights / gate) and the shared
+    expert; log gets (layer, Routing)."""
+    def fn(l, h, x):
+        lay = lays[l % len(lays)]
+        r = M.route(h, lay, q16_weights=True)
+        if log is not None:
+            log.append((l, r))
+        y = sum(M.routed_partial(h, lay, r, c, lofi) + M.shared_partial(h, lay, r.gate, c, lofi) for c in range(M.CHIPS))
+        out = x.clone()
+        out[:M.H] += y
+        return out
+    return fn
+
+
+def router_inputs(mesh, lays: list, order, fill: dict | None):
+    """The device MoE inputs of slice 3: the routed experts (E = 128, the whole local index range the hub may address; fill: per copy
+    and chip the local experts to fill, the rest zero; None: no host image, zeroed on device), the shared expert's and the router's
+    bank streams (bank b holds ring role order.index(b)'s)."""
+    import ttnn
+    from qwen36_resident.common import zero_dram
+    E = M.PER_CHIP
+    w01, w2 = [], []
+    for c, lay in enumerate(lays):
+        if fill is None:
+            mc = ttnn.experimental.get_weight_mem_configs(mesh, num_layers=1, experts_per_device=E, hidden_size=M.H, intermediate_size=M.I,
+                                                          has_bias=False)
+            t01 = ttnn.allocate_tensor_on_device(ttnn.Shape([M.RING, 1, E, M.W01_BLOCKS, 320, 128]), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, mesh, mc.w0_w1)
+            t2 = ttnn.allocate_tensor_on_device(ttnn.Shape([M.RING, 1, E, M.W2_BLOCKS, 320, 128]), ttnn.bfloat4_b, ttnn.TILE_LAYOUT, mesh, mc.w2)
+            zero_dram(mesh, [t01, t2])
+        else:
+            t01, t2 = M.upload_routed(mesh, *M.pack_routed(lay, E, fill[c]), E)
+        w01.append(t01)
+        w2.append(t2)
+    shared = [[M.shared_bank_stream(lays, chip, order.index(b)) for b in range(M.RING)] for chip in range(M.CHIPS)]
+    router = [[M.router_bank_stream(lays, order.index(b)) for b in range(M.RING)] for _ in range(M.CHIPS)]
+    sh, _ = M.bank_streams_tensor(mesh, shared, ttnn.bfloat8_b)
+    rt, _ = M.bank_streams_tensor(mesh, router, ttnn.bfloat16)
+    return dict(w01=w01, w2=w2, shared=sh, router=rt, ring_order=order)
+
+
+def router_check(ns) -> dict:
+    """Slice 3 on device: random mixers (as fixed; --zero-mixers: none), real MoE layers of the pack (router, shared expert, routed
+    experts; layer l uses ns.pack_layers[l % copies]). A CPU pre-pass (torch_step exact and with LoFi) finds the experts the routing
+    reaches; only those are packed. Per step: the device's x against both references, and the hub's records (read back from the
+    streamers' record pages) against record(route(h)) of the LoFi reference: the ids exactly (order included), the weights and the gate
+    within tolerance (the device's h is not the reference's bit for bit)."""
+    import copy
+    import ttnn
+    from qwen36_resident.model import Dims, ResidentModel, State, is_attn, random_weights, torch_step
+    from qwen36_resident.common import HIDDEN, HIDDEN_REAL
+    layers, interval = ns.n_layers, 4
+    n_attn = sum(is_attn(l, interval) for l in range(layers))
+    n_gdn = layers - n_attn
+    src = M.PackMoe(ns.pack, ns.tier)
+    lays = [src.layer(int(L)) for L in ns.pack_layers.split(",")]
+    xs = x_seq(ns.steps, HIDDEN)
+    rows = []
+    with device_session() as mesh:
+        d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x)
+        w = random_weights(d, n_gdn, n_attn, layers)
+        w["mlp"] = []
+        if ns.zero_mixers:
+            w["out"] = [[torch.zeros_like(o) for o in out] for out in w["out"]]
+        st = State(d, n_gdn, n_attn, 37, 256, seed=11)
+        # the CPU pre-pass: which experts each copy's routing reaches (exact and LoFi references)
+        fill = [{c: set() for c in range(M.CHIPS)} for _ in lays]
+        t0 = time.time()
+        for lofi in (False, True):
+            s_ = copy.deepcopy(st)
+            log = []
+            for x0 in xs:
+                torch_step(x0, d, w, s_, layers, interval, mlp_fn=router_mlp_fn(lays, lofi, log), mm=M.lofi_mm if lofi else None)
+            for l, r in log:
+                for c in range(M.CHIPS):
+                    fill[l % len(lays)][c] |= {e for e, _ in r.local(c)}
+        fill = [{c: sorted(v) for c, v in f.items()} for f in fill]
+        print(f"pre-pass {time.time() - t0:.0f} s: experts per copy and chip {[[len(f[c]) for c in range(M.CHIPS)] for f in fill]}", flush=True)
+        order = M.live_ring_order(mesh)
+        moe = router_inputs(mesh, lays, order, fill)
+        ref, ref_lofi = copy.deepcopy(st), copy.deepcopy(st)
+        model = ResidentModel(mesh, d, w, st, layers, interval, moe=moe, timeline=ns.timeline)
+        S = model.S
+        for s, x0 in enumerate(xs):
+            tok = model.token_state(x0, ref.pos)
+            model.step(tok)
+            ttnn.synchronize_device(mesh)
+            got = model.x().reshape(-1)
+            log = []
+            want = torch_step(x0, d, w, ref, layers, interval, mlp_fn=router_mlp_fn(lays))
+            want_lofi = torch_step(x0, d, w, ref_lofi, layers, interval, mlp_fn=router_mlp_fn(lays, True, log), mm=M.lofi_mm)
+            recs = (ttnn.to_torch(model.moe_rec_t, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0)).to(torch.int64) & 0xFFFFFFFF)
+            recs = recs.reshape(M.CHIPS, S, layers, 32)
+            # (the device's h differs from the reference's by the LoFi residual: ids compared exactly, weights and gate within tolerance)
+            same_ids, w_diff, g_diff, diffs = 0, 0.0, 0.0, []
+            for l, r in log:
+                for c in range(M.CHIPS):
+                    dev = recs[c, 0, l].tolist()
+                    want_rec = M.record(r, c)
+                    ok = dev[0] == want_rec[0] and dev[22:22 + dev[0]] == want_rec[22:22 + want_rec[0]]
+                    same_ids += ok
+                    g_diff = max(g_diff, abs(M.bits_f32(dev[1]) - M.bits_f32(want_rec[1])))
+                    if ok:
+                        w_diff = max(w_diff, max((abs(M.bits_f32(a) - M.bits_f32(b)) for a, b in zip(dev[12:12 + dev[0]], want_rec[12:12 + dev[0]])),
+                                                 default=0.0))
+                    elif len(diffs) < 4:
+                        diffs.append(dict(layer=l, chip=c, dev_ids=dev[22:22 + dev[0]], want_ids=want_rec[22:22 + want_rec[0]]))
+            agree = bool(all(torch.equal(recs[c, 0], recs[c, i]) for c in range(M.CHIPS) for i in range(1, S)))
+            g_, w_, wl_ = got[:HIDDEN_REAL], want[:HIDDEN_REAL], want_lofi[:HIDDEN_REAL]
+            row = dict(step=s, pcc=round(pcc(g_, w_), 6), rel=round(rel(g_, w_), 5), rel_lofi=round(rel(g_, wl_), 5),
+                       record_ids_equal=f"{same_ids}/{layers * M.CHIPS}", max_weight_diff=float(f"{w_diff:.3g}"),
+                       max_gate_diff=float(f"{g_diff:.3g}"),
+                       records_same_on_every_streamer=agree, pad_max=float(got[HIDDEN_REAL:].abs().max()), diffs=diffs)
+            rows.append(row)
+            print(f"router step {s}: {json.dumps(row)}", flush=True)
+        res = dict(mode="router", rows=rows)
+        if ns.time_steps:
+            res.update(time_model(mesh, model, xs, ref, layers, ns))
+        del model
+    return res
 
 
 def lofi_study(ns) -> dict:
@@ -615,7 +787,7 @@ def timing(ns) -> dict:
     from qwen36_resident.model import Dims, ResidentModel, State, is_attn, random_weights
     from qwen36_resident.common import HIDDEN
     layers, interval = ns.n_layers, 4
-    kind = "r1" if ns.baseline else ("moe_shared" if ns.shared else "moe")
+    kind = "r1" if ns.baseline else ("moe_router" if ns.router else ("moe_shared" if ns.shared else "moe"))
     res = dict(mode="timing", layers=layers, kind=kind)
     with device_session() as mesh:
         d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x)
@@ -626,6 +798,11 @@ def timing(ns) -> dict:
         ref = copy.deepcopy(st)
         if kind == "r1":
             model = ResidentModel(mesh, d, w, st, layers, interval, timeline=ns.timeline)
+        elif ns.router:  # (slice 3: the real router of the pack layers, the shared expert, routed experts zero on device)
+            src = M.PackMoe(ns.pack, ns.tier)
+            lays = [src.layer(int(L)) for L in ns.pack_layers.split(",")]
+            moe = router_inputs(mesh, lays, M.live_ring_order(mesh), None)
+            model = ResidentModel(mesh, d, dict(w, mlp=[]), st, layers, interval, moe=moe, timeline=ns.timeline)
         else:
             routes = fixed_routes(layers, ns.E, seed=4)
             _, moe = moe_inputs(mesh, ns.copies, ns.E, routes, shared=ns.shared)
@@ -639,7 +816,7 @@ def timing(ns) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("cpu", "shared-dtype", "precision", "router-real", "lofi-study", "upload", "fixed", "timing"))
+    ap.add_argument("mode", choices=("cpu", "shared-dtype", "precision", "router-real", "lofi-study", "upload", "fixed", "router", "timing"))
     ap.add_argument("--pack", default="/home/ttuser/experiments/strata/strata-data/packs/ista-qwen3.8-flash-next-gsq-rco")
     ap.add_argument("--tier", default="Q2_0")
     ap.add_argument("--layers", default="0,1")
@@ -653,12 +830,14 @@ def main(argv=None) -> int:
     ap.add_argument("--baseline", action="store_true", help="timing: the skeleton with R1's padded SwiGLU mlp half instead (its own process)")
     ap.add_argument("--loads", default="default", choices=("default", "zero", "one", "last"), help="fixed: records preset (triage)")
     ap.add_argument("--shared", action="store_true", help="fixed / timing: slice 2, + the shared expert (bf8, the gate from the records)")
-    ap.add_argument("--zero-mixers", action="store_true", help="fixed: the mixers' out-projections zero (the MoE path alone)")
+    ap.add_argument("--zero-mixers", action="store_true", help="fixed / router: the mixers' out-projections zero (the MoE path alone)")
+    ap.add_argument("--router", action="store_true", help="timing: slice 3 (the pack layers' router on device, routed experts zero)")
+    ap.add_argument("--pack-layers", default="24", help="router / timing --router: the pack layers of the MoE copies (layer l: l %% copies)")
     ap.add_argument("--dump", default="/home/ttuser/experiments/strata/strata-data/ref/dump-q2_0", help="router-real: the residual / routing dump")
     ap.add_argument("--out")
     ns = ap.parse_args(argv)
     res = {"cpu": cpu, "shared-dtype": shared_dtype, "precision": precision, "router-real": router_real, "lofi-study": lofi_study,
-           "upload": upload, "fixed": fixed, "timing": timing}[ns.mode](ns)
+           "upload": upload, "fixed": fixed, "router": router_check, "timing": timing}[ns.mode](ns)
     if ns.out:
         open(ns.out, "w").write(json.dumps(res, indent=1) + "\n")
     return 0

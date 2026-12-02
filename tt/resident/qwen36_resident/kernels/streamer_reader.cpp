@@ -310,7 +310,7 @@ void kernel_main() {
         moe_next = get_arg_val<uint32_t>(37);
         moe_copies = get_arg_val<uint32_t>(39);
         moe.vc = vc;
-        if (get_arg_val<uint32_t>(35) != 0) {  // (the MoE and shared cores)
+        if (get_arg_val<uint32_t>(35) != 0 && get_arg_val<uint32_t>(35) != 3 && !kMoeRouter) {  // (the MoE and shared cores)
             cb_reserve_back(cb_moe_rec, layers);
             const InterleavedAddrGen<true> recs{.bank_base_address = get_arg_val<uint32_t>(38), .page_size = layers * kMoeRecBytes};
             noc_async_read(recs.get_noc_addr(0), get_write_ptr(cb_moe_rec), layers * kMoeRecBytes);
@@ -319,6 +319,32 @@ void kernel_main() {
             cb_push_back(cb_moe_rec, layers);
         }
     }
+    // slice 3 (kMoeRouter): records from the hub (page l of cb_moe_rec, after the route semaphore); a router core's column (runtime
+    // args after the shared stream's address: the router stream's address, the core's slot 0 / 1 / 2) prefetched into ring 2
+    const uint32_t moe_code = kMoe ? get_arg_val<uint32_t>(35) : 0;
+    uint32_t router_addr = 0, router_slot = 0;
+    if constexpr (kMoeRouter) {
+        moe_rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_moe_rec));
+        const uint32_t ra = 40 + 2 * moe_copies + 1;
+        router_addr = get_arg_val<uint32_t>(ra);
+        router_slot = get_arg_val<uint32_t>(ra + 1);
+    }
+    volatile tt_l1_ptr uint32_t* route_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_route));
+    auto router_issue = [&](uint32_t l) {  // (the column of layer copy l % copies: 80 tiles, contiguous in this bank)
+        cb_reserve_back(cb_moe_ring2, kRouterKt);
+        const uint32_t l1 = get_write_ptr(cb_moe_ring2);
+        const uint32_t addr = router_addr + ((l % moe_copies) * kRouterCopyTiles + router_slot * kRouterKt) * kRouterTile;
+        const uint64_t base0 = get_noc_addr_from_bank_id<true>(bank_id, addr, 0);
+        const uint64_t base1 = get_noc_addr_from_bank_id<true>(bank_id, addr, 1);
+        noc_async_read_one_packet_set_state<true>(base0, kRouterPage, vc, 0);
+        noc_async_read_one_packet_set_state<true>(base1, kRouterPage, vc, 1);
+        noc_async_read_set_trid(kRouterTrid, 0);
+        noc_async_read_set_trid(kRouterTrid, 1);
+        for (uint32_t off = 0, p = 0; off < kRouterKt * kRouterTile; off += kRouterPage, p++) {
+            const uint8_t noc = p & 1;
+            noc_async_read_one_packet_with_state_with_trid(noc ? base1 : base0, off, l1 + off, kRouterTrid, noc);
+        }
+    };
     if constexpr (fc_in) {
         stream_entry<kQkvz>(bank_id, vc, slot, slots, 0);
     }
@@ -381,8 +407,24 @@ void kernel_main() {
             g++;
         }
         mark(l, 0);
+        if (kMoeRouter && moe_code == 3) {
+            router_issue(l);  // (after the conv reads' barrier: the column arrives during the out-projection's stream)
+        }
         stream_entry<kOut>(bank_id, vc, slot, slots, l);
         mark(l, 1);
+        if constexpr (kMoeRouter) {
+            if (moe_code == 3) {
+                noc_async_read_barrier_with_trid(kRouterTrid, 0);
+                noc_async_read_barrier_with_trid(kRouterTrid, 1);
+                cb_push_back(cb_moe_ring2, kRouterKt);
+            }
+            // (the shared cores' gate|up blocks are static: streamed first, the record waited for after them, below)
+            if (moe_code == 1) {
+                noc_semaphore_wait_min(route_sem, l + 1);
+                cb_reserve_back(cb_moe_rec, 1);
+                cb_push_back(cb_moe_rec, 1);
+            }
+        }
         if constexpr (kMoe) {
             // this role's blocks of the layer's experts (in the order compute takes them: every expert's W0/W1, then W2 iteration by
             // iteration over the experts)
@@ -394,6 +436,11 @@ void kernel_main() {
             if (kMoeShared && get_arg_val<uint32_t>(35) == 2) {
                 for (uint32_t q = 0; q < 4; q++) {  // column role's gate | up, K quarter q
                     moe.block8(bank_id, shared + q * kMoeBlockTiles * kMoeTile8, kMoeBlockTiles * kMoeTile8);
+                }
+                if constexpr (kMoeRouter) {  // (its record: the gate)
+                    noc_semaphore_wait_min(route_sem, l + 1);
+                    cb_reserve_back(cb_moe_rec, 1);
+                    cb_push_back(cb_moe_rec, 1);
                 }
             }
             for (uint32_t k = 0; k < n; k++) {

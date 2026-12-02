@@ -335,6 +335,48 @@ FORCE_INLINE void wait_half(volatile tt_l1_ptr uint32_t* sem, uint32_t shift, ui
     }
 }
 
+// tt-strata P1 R3 slice 3 (named arg moe_router; tt/resident/fn_moe.py hub_route_record is this phase's integer mirror): after the
+// mixer round of layer l the hub waits for the router cores' kRouteLists lists (its route semaphore), merges the 16 expert lists (larger
+// fp32 order key first, then the smaller id), computes the top kRouteK's weights and the shared gate in Q16 (sampling.hpp exp_q16; the
+// data-movement cores have no FPU) and multicasts this chip's record (32 words) into every streamer's record page l, then sets their
+// route semaphore to l + 1. Runtime args after the timeline's: the streamers' record buffer address, the route lists address (this
+// core's L1 tensor: kRouteLists lists of 2 kRouteK words, a flag word at word 352, the record staged at word 384).
+constexpr bool kMoeRouter = get_named_compile_time_arg_val("moe_router") != 0;
+constexpr uint32_t kRouteK = 10, kRouteLists = 17, kRouteListWords = 2 * kRouteK, kPerChip = 128, kRecWords = 32;
+
+namespace route {
+inline int32_t q16_f32(uint32_t b) {  // fp32 bits -> Q16.16, truncated (fn_moe.q16_f32)
+    const int32_t e = (b >> 23) & 0xff;
+    if (e == 0) {
+        return 0;
+    }
+    const uint32_t m = (b & 0x7fffff) | 0x800000;
+    const int32_t shift = e - 134;
+    const uint32_t v = shift >= 0 ? (m << (shift > 7 ? 7 : shift)) : (shift < -31 ? 0 : (m >> -shift));
+    return (b & 0x80000000u) ? -static_cast<int32_t>(v) : static_cast<int32_t>(v);
+}
+inline uint64_t udiv(uint64_t n, uint32_t d) {  // n / d by shift and subtract (no 64-bit divide on the RISC)
+    uint64_t q = 0, r = 0;
+    for (int32_t i = 63; i >= 0; i--) {
+        r = (r << 1) | ((n >> i) & 1);
+        if (r >= d) {
+            r -= d;
+            q |= 1ull << i;
+        }
+    }
+    return q;
+}
+inline uint32_t u_to_f32_bits(uint64_t v, int32_t frac) {  // v / 2^frac as fp32, significand truncated (fn_moe.u_to_f32_bits)
+    if (v == 0) {
+        return 0;
+    }
+    const int32_t msb = 63 - __builtin_clzll(v);
+    const uint64_t mant = msb > 23 ? (v >> (msb - 23)) : (v << (23 - msb));
+    return (static_cast<uint32_t>(msb - frac + 127) << 23) | static_cast<uint32_t>(mant & 0x7fffff);
+}
+inline uint32_t f32_of_key(uint32_t k) { return (k & 0x80000000u) ? (k & 0x7fffffffu) : ~k; }
+}  // namespace route
+
 void kernel_main() {
     size_t arg_idx = 0;
     const uint32_t arg0 = get_arg_val<uint32_t>(arg_idx++);
@@ -386,6 +428,11 @@ void kernel_main() {
     // optional timeline (0 = off): per round kHubTs wall-clock words (partials gathered, fabric sends issued, peers'
     // slots in, x summed, x multicast, round done)
     volatile tt_l1_ptr uint32_t* ts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(arg_idx++));
+    uint32_t rec_addr = 0, lists_addr = 0;
+    if constexpr (kMoeRouter) {
+        rec_addr = get_arg_val<uint32_t>(arg_idx++);
+        lists_addr = get_arg_val<uint32_t>(arg_idx++);
+    }
     volatile uint32_t* clk = reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
     auto mark = [&](uint32_t l, uint32_t i) {
         if (ts != nullptr) {
@@ -707,10 +754,93 @@ void kernel_main() {
         }
         mark(s, 5);
     };
+    // (slice 3) the routing phase of decoder layer l, between its mixer round 2 l and its MoE round 2 l + 1
+    auto route_phase = [&](uint32_t l) {
+        volatile tt_l1_ptr uint32_t* lists = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lists_addr);
+        volatile tt_l1_ptr uint32_t* rec = lists + 384;
+        volatile tt_l1_ptr uint32_t* rflag = lists + 352;
+        noc_semaphore_wait_min(
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(get_named_compile_time_arg_val("sem_route_hub"))),
+            kRouteLists * (l + 1));
+        invalidate_l1_cache();
+        // merge the 16 expert lists: the top kRouteK (larger key, then smaller id)
+        uint8_t head[kRouteLists - 1];
+        for (uint32_t s = 0; s < kRouteLists - 1; s++) {
+            head[s] = 0;
+        }
+        uint32_t keys[kRouteK], ids[kRouteK];
+        for (uint32_t r = 0; r < kRouteK; r++) {
+            uint32_t best = kRouteLists, bk = 0, bi = 0;
+            for (uint32_t s = 0; s < kRouteLists - 1; s++) {
+                if (head[s] == kRouteK) {
+                    continue;
+                }
+                const uint32_t k = lists[s * kRouteListWords + head[s]], i = lists[s * kRouteListWords + kRouteK + head[s]];
+                if (best == kRouteLists || k > bk || (k == bk && i < bi)) {
+                    best = s;
+                    bk = k;
+                    bi = i;
+                }
+            }
+            keys[r] = bk;
+            ids[r] = bi;
+            head[best]++;
+        }
+        // weights: e_k = exp_q16(max(-64, q16(l_k) - q16(l_0))), w_k = floor(e_k 2^30 / sum e); the gate: sigmoid in Q16
+        uint32_t e[kRouteK], total = 0;
+        const int32_t q0 = route::q16_f32(route::f32_of_key(keys[0]));
+        for (uint32_t r = 0; r < kRouteK; r++) {
+            int32_t d = route::q16_f32(route::f32_of_key(keys[r])) - q0;
+            d = d < -(64 << 16) ? -(64 << 16) : d;
+            e[r] = sampling::exp_q16(d);
+            total += e[r];
+        }
+        const int32_t g = route::q16_f32(lists[(kRouteLists - 1) * kRouteListWords]);
+        const int32_t ga = g < 0 ? -g : g;
+        const uint32_t ge = sampling::exp_q16(-(ga > (64 << 16) ? (64 << 16) : ga));
+        const uint64_t sg = g >= 0 ? route::udiv(1ull << 32, 65536 + ge) : route::udiv(static_cast<uint64_t>(ge) << 16, 65536 + ge);
+        for (uint32_t w = 0; w < kRecWords; w++) {
+            rec[w] = 0;
+        }
+        rec[1] = route::u_to_f32_bits(sg, 16);
+        uint32_t n = 0;
+        for (uint32_t r = 0; r < kRouteK; r++) {
+            if (ids[r] / kPerChip == chip) {
+                rec[2 + n] = ids[r] - kPerChip * chip;
+                rec[12 + n] = route::u_to_f32_bits(route::udiv(static_cast<uint64_t>(e[r]) << 30, total), 30);
+                rec[22 + n] = ids[r];
+                n++;
+            }
+        }
+        rec[0] = n;
+        // into every streamer's record page l, then their route semaphore = l + 1
+        for (uint32_t r = 0; r < rects; r++) {
+            noc_async_write_multicast(
+                reinterpret_cast<uint32_t>(rec),
+                get_noc_multicast_addr(rect(r, 0), rect(r, 1), rect(r, 2), rect(r, 3), rec_addr + l * kRecWords * 4),
+                kRecWords * 4,
+                rect(r, 4));
+        }
+        noc_async_write_barrier();
+        *rflag = l + 1;
+        for (uint32_t r = 0; r < rects; r++) {
+            noc_semaphore_set_multicast(
+                reinterpret_cast<uint32_t>(rflag),
+                get_noc_multicast_addr(
+                    rect(r, 0), rect(r, 1), rect(r, 2), rect(r, 3), get_semaphore(get_named_compile_time_arg_val("sem_route"))),
+                rect(r, 4));
+        }
+        noc_async_write_barrier();
+    };
     if (groups == 1 || ag.n == 1) {
         for (uint32_t s = 0; s < layers * ag.n; s++) {
             send_sub(s);
             finish_sub(s);
+            if constexpr (kMoeRouter) {
+                if (s % 2 == 0) {
+                    route_phase(s / 2);
+                }
+            }
         }
     } else {
         for (uint32_t r = 0; r < layers; r++) {

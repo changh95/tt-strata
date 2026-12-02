@@ -9,13 +9,27 @@
   "slice2_shared": "PCC 0.99972 -> 0.99957 (rel 0.025-0.030); vs LoFi torch_step rel 0.0103-0.0124; pad 0",
   "moe_core_us": "W0/W1 19.3, W2 9.4-10.3 per layer (4-layer runs)"
  },
- "device_timing_48_layers": {"r1_baseline": "3.510 ms", "moe_routed": "5.100 ms", "moe_routed_plus_shared": "4.968 ms",
+ "device_timing_48_layers": {
+  "r1_baseline": "3.510 ms",
+  "moe_routed": "5.100 ms",
+  "moe_routed_plus_shared": "4.968 ms",
   "moe_core_us_per_layer": "W0/W1 16.8, W2 7.2 (busiest chip averages 4.33 experts per layer): about 5.5 us per expert with one core per bank, about the bank's DRAM rate",
-  "note": "fixed records (no router yet), no hyper-connections, QSA or LM head; the first --baseline attempt hung after a TT_FATAL (incident 2026-12-02), fixed in r3_check (warm-up before capture, one model per process)"},
- "probe": {"hifi4_matmul_tiles_1x32_in0_router": "rel 6.2e-5 vs exact, top-10 64/64 equal to exact, 63/64 equal to Ref A' (as exact)",
-           "custom_mm_weights": "bf16 rel 0.0237, bf8 0.0137, bf4 0.0047 vs exact; matches the LoFi emulation (5 significand bits of the weight): Blackhole custom_mm truncates bf8/bf16 weights",
-           "consequence": "the engine's bf8 projections (R1, the owner's 27B engine) compute with 5-bit weights; that is most of the 2-3% gap to the exact reference. A HiFi2 path is being timed (r3_probe2)."},
+  "note": "fixed records (no router yet), no hyper-connections, QSA or LM head; the first --baseline attempt hung after a TT_FATAL (incident 2026-12-02), fixed in r3_check (warm-up before capture, one model per process)"
+ },
+ "probe": {
+  "hifi4_matmul_tiles_1x32_in0_router": "rel 6.2e-5 vs exact, top-10 64/64 equal to exact, 63/64 equal to Ref A' (as exact)",
+  "custom_mm_weights": "bf16 rel 0.0237, bf8 0.0137, bf4 0.0047 vs exact; matches the LoFi emulation (5 significand bits of the weight): Blackhole custom_mm truncates bf8/bf16 weights",
+  "consequence": "the engine's bf8 projections (R1, the owner's 27B engine) compute with 5-bit weights; that is most of the 2-3% gap to the exact reference. A HiFi2 path is being timed (r3_probe2)."
+ },
  "regressions": "r1_check device (layers 0,1,2, 6 steps) and the 27B e0 random (4 layers) reproduce their earlier numbers exactly",
  "thermal": "every run started below 50 C, no trip",
- "raw": "strata-data/probes/p1/r0/r3-*"
+ "raw": "strata-data/probes/p1/r0/r3-*",
+ "slice3_router": {
+  "what": "router on device: 17 router cores per chip (HiFi4 matmul_tiles, 1x32 in0, fp32 logits, top-10 lists), hub merge + Q16 weights + gate, record multicast and route semaphore (named arg moe_router)",
+  "router_4_layers_pack_layer_24": "pcc 0.99979 -> 0.99953 over 4 steps (rel 0.021-0.032), rel vs LoFi torch_step 0.011-0.017; records identical on every streamer; weights within 0.004, gate within 0.002; record ids equal to the LoFi reference's routing in 12-13 of 16 (layer x chip) per step, each miss one swapped id near 10th place (under investigation: near-ties of the device's own h or a merge issue)",
+  "router_zero_mixers": "pcc 0.99995-0.99997, rel 0.0076-0.0097; record ids 14/16, 13/16, 16/16, 16/16",
+  "timing_48_layers": "6.035 ms with the device router (experts zero-filled) vs 4.968 ms with fixed records: routing adds about 22 us per layer (1.07 ms per token) on the MoE cores' critical path (W0/W1 43.7 us incl. the wait for the record)",
+  "probe2": "ticks per bf8 [1x32]x[32x32] tile and rel vs exact: custom_mm LoFi 11.6-14 / 1.34%; matmul_tiles HiFi2 29.3 / 0.28%; matmul_block ct8 HiFi2 22.7 / 0.28%; matmul_block ct8 HiFi4 46.7 / 0.006% (DRAM budget about 80 ticks per tile per core): HiFi2 projections fit",
+  "zero_mixers_slice2": "MoE path alone (fixed records): rel 0.0054-0.0059 vs exact (PCC >= 0.999984)"
+ }
 }

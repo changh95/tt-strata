@@ -602,7 +602,6 @@ __attribute__((noinline)) void moe_shared_gu(uint32_t l) {
     constexpr auto L = CustomMmDestLayout::DefaultSplitAcc;
     constexpr uint32_t kQ = kMoeBlockTiles * kMoeTile8;
     cb_wait_front(cb_h, Ht);
-    const uint32_t gate = read_tile_value(cb_moe_rec, l, 1);
     cb_reserve_back(cb_moe_aslice, 1);
     reconfig_full_operand<SrcOrder::Reverse>(cb_h, cb8);
     custom_mm_block_init_short<false, L>(cb_h, cb8, cb_moe_aslice, 2);
@@ -613,6 +612,10 @@ __attribute__((noinline)) void moe_shared_gu(uint32_t l) {
         with_block8<kQ>([&] { custom_mm_block<L, false>(cb_h, cb8, 20 * q, 0, 0, 20, 2); });
     }
     with_block8<kQ>([&] { custom_mm_block<L, true>(cb_h, cb8, 60, 0, 0, 20, 2); });
+    if constexpr (kMoeRouter) {
+        cb_wait_front(cb_moe_rec, l + 1);  // (slice 3: the gate comes with the hub's record, after the column's matmuls)
+    }
+    const uint32_t gate = read_tile_value(cb_moe_rec, l, 1);
     silu_tile_init();
     silu_tile(0);
     mul_binary_tile_init();
@@ -625,6 +628,28 @@ __attribute__((noinline)) void moe_shared_gu(uint32_t l) {
     tile_regs_release();
     custom_mm_block_uninit<L>(cb_moe_aslice);
     cb_push_back(cb_moe_aslice, 1);
+}
+
+// (slice 3, a router core) its column's logits: h (cb_h's 1 x 32 bf16 tiles) . the column's 80 bf16 K tiles (ring 2) through
+// matmul_tiles at the kernel's fidelity (HiFi4: exact products, fp32 sums), packed as one fp32 32 x 32 tile (row 0 = the 32 logits)
+__attribute__((noinline)) void moe_router() {
+    cb_wait_front(cb_h, Ht);
+    cb_wait_front(cb_moe_ring2, kRouterKt);
+    reconfig_full_operand<SrcOrder::Reverse>(cb_h, cb_moe_ring2);
+    matmul_init(cb_h, cb_moe_ring2);
+    pack_reconfig_data_format<true>(cb_moe_rout);
+    pack_init(cb_moe_rout);
+    cb_reserve_back(cb_moe_rout, 1);
+    tile_regs_acquire();
+    for (uint32_t k = 0; k < kRouterKt; k++) {
+        matmul_tiles(cb_h, cb_moe_ring2, k, k, 0);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, cb_moe_rout);
+    tile_regs_release();
+    cb_push_back(cb_moe_rout, 1);
+    cb_pop_front(cb_moe_ring2, kRouterKt);
 }
 
 // W0/W1 of the layer's n experts for this role's columns (DEST 0..3 = x [G_c, U_c, G_c+1, U_c+1] from the 8 pair blocks, an even
@@ -812,7 +837,8 @@ void kernel_main() {
         cb_wait_front(cb_shift, verify_rows ? kShiftTiles : 3);
     }
     const bool shared_core = kMoeShared && get_arg_val<uint32_t>(8) == 2;
-    if constexpr (kMoe) {
+    const bool router_core = kMoeRouter && get_arg_val<uint32_t>(8) == 3;
+    if constexpr (kMoe && !kMoeRouter) {
         if (moe_core || shared_core) {
             cb_wait_front(cb_moe_rec, layers);  // (kept to the end: read in place, layer l at page l)
         }
@@ -856,6 +882,9 @@ void kernel_main() {
             if (moe_core) {
                 rmsnorm();
                 mark(l, 6);
+                if constexpr (kMoeRouter) {
+                    cb_wait_front(cb_moe_rec, l + 1);  // (slice 3: the hub's record of this layer; pages kept, read in place)
+                }
                 const uint32_t n = read_tile_value(cb_moe_rec, l, 0);
                 if (n > 0) {
                     moe_w01(l, n, (moe_role & 1) == 0);
@@ -873,6 +902,12 @@ void kernel_main() {
                 rmsnorm();
                 mark(l, 6);
                 moe_shared_gu(l);
+                cb_pop_front(cb_h, Ht);
+                mark(l, 7);
+            } else if (router_core) {
+                rmsnorm();
+                mark(l, 6);
+                moe_router();
                 cb_pop_front(cb_h, Ht);
                 mark(l, 7);
             } else {

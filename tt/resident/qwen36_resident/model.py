@@ -164,6 +164,8 @@ SEM_m1, SEM_PART1 = 14, 15  # (O-2: the odd iterations' row-max / partial semaph
 SEM_MOE = 15  # tt-strata P1 R3: the MoE cores' activation arrivals (streamers only; SEM_PART1 lives on the attention cores)
 MOE_CB_TILES = (10 * 20, 30, 10, 10, 10)  # tt-strata P1 R3: cb_moe_act, _aslice, _out, _tmp, _zero (streamer_common.hpp), tiny tiles
 MOE_SHARED_COLS = 5  # (slice 2: cb_moe_act holds the shared columns' tiles too: exactly kMoeActPages, so its FIFO wraps every layer)
+SEM_ROUTE, SEM_ROUTE_HUB = 12, 11  # (slice 3: the streamers' records-in count (SEM_GROUP is the heads' only); the hub's lists-in count)
+MOE_GATE_ROLE, MOE_ROUTER_RING = 5, 80 * 2048  # (slice 3: the gate tile's core is j1 of ring role 5; ring 2: a router column's 80 bf16 tiles)
 # O-1d (RESIDENT_HUB_SLOTS 4, with HUB_BFP8 at row groups): the hub all-reduces a round's groups through four slots,
 # all sent before the first is summed (mlp_hub.cpp kSlots); bf16 slots: four do not fit L1
 HUB_SLOTS = int(os.environ.get("RESIDENT_HUB_SLOTS", "2"))
@@ -851,7 +853,9 @@ class ResidentModel:
         the demo's BF4 tensors (kernels/streamer_common.hpp kMoe) instead of the SwiGLU of w["mlp"] (then empty). A dict:
         w01, w2 (per MoE weight copy the device tensors of fn_moe.upload_routed; layer l uses copy l % copies), records (fn_moe.
         records_tensor: per chip `layers` routing records), ring_order (fn_moe.live_ring_order), optionally shared (slice 2: the shared
-        expert's bank streams, fn_moe.bank_streams_tensor of fn_moe.shared_bank_stream, bf8; the gate is record word 1). Batch 1 decode."""
+        expert's bank streams, fn_moe.bank_streams_tensor of fn_moe.shared_bank_stream, bf8; the gate is record word 1), optionally router
+        (slice 3, with shared: the router's bank streams, fn_moe.router_bank_stream, bf16; the records then come from the hub, records
+        unused). Batch 1 decode."""
         self.mesh, self.d, self.layers, self.interval, self.lm_head = mesh, d, layers, interval, lm_head
         self._share, self._l1_union = share, dict(l1_union or {})
         assert share is None or (share.mesh is mesh and share.layers == layers and share.lm_head == lm_head)
@@ -933,6 +937,8 @@ class ResidentModel:
             assert len(moe["w01"]) == len(moe["w2"]) >= 1 and len(moe["ring_order"]) == d.banks
             assert moe.get("shared") is None or DOWN_DT == ttnn.bfloat8_b, "the shared expert unpacks through the down entry's bf8 CB"
         self.moe_shared = moe is not None and moe.get("shared") is not None
+        self.moe_router = moe is not None and moe.get("router") is not None
+        assert not self.moe_router or self.moe_shared, "slice 3 rides on slice 2 (the gate)"
         moe_act_pages = MOE_CB_TILES[0] + (MOE_SHARED_COLS if self.moe_shared else 0)
         if verify:
             # row 1 continues each layer's state from row 0 of the same step: no state is reused within a step
@@ -1144,6 +1150,8 @@ class ResidentModel:
         extra += (2 * blk_tiles * 64 * B + 3 * 2048) if R == 2 else (n_shift * 2048 if verify else 0)
         if moe is not None:  # (tt-strata P1 R3: the MoE CBs, and the records' page per layer)
             extra += (sum(MOE_CB_TILES) - MOE_CB_TILES[0] + moe_act_pages) * 64 * B + layers * 128
+            if self.moe_router:  # (slice 3: ring 2 and the router's output tile)
+                extra += MOE_ROUTER_RING + 4096
         ring_bytes = ((L1_WEIGHT_BUDGET - act_bytes(B, groups) + act_bytes(1) - extra) // lcm) * lcm
         # (row groups: the one-group ring, the most the L1 measurement below may grow the ring to)
         ring_one = ((L1_WEIGHT_BUDGET - act_bytes(B) + act_bytes(1) - extra) // lcm) * lcm
@@ -1370,6 +1378,11 @@ class ResidentModel:
         rec_words = S * LR * (2 * TOP_K if self.sample else 4)  # (sampling: B = 1, or rows mode)
         # (row groups: the records live in the hub's parity-0 slots instead, mlp_hub.cpp; this L1 tensor would take its
         # range on every core: 262 KB at 32 sampled rows)
+        # (slice 3) the streamers' record pages (cb_moe_rec over them: the hub writes there) and the hub's route lists / staging
+        self.moe_rec_t = self.moe_lists_t = None
+        if self.moe_router:
+            self.moe_rec_t = l1(torch.zeros(S * layers, 32, dtype=torch.int32), grid, [layers, 32], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            self.moe_lists_t = l1(torch.zeros(1, 512, dtype=torch.int32), hub_grid, [1, 512], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
         self.argmax_t = (
             l1(
                 torch.zeros(1, rec_words, dtype=torch.int32),
@@ -1612,7 +1625,10 @@ class ResidentModel:
                 cb(30, grid, groups * (3 if R == 2 or (self.rows and not self.vrows) else 1) * blk_tiles * B // TILE),
             ]
             if self.moe is not None:  # tt-strata P1 R3 (streamer_common.hpp kMoe)
-                cbs += [cb(0, grid, moe_act_pages, page=64 * B, tiny_tile=True), cb(51, grid, layers, ttnn.uint32, 128)]
+                rec_cb = T(51, self.moe_rec_t) if self.moe_router else cb(51, grid, layers, ttnn.uint32, 128)
+                cbs += [cb(0, grid, moe_act_pages, page=64 * B, tiny_tile=True), rec_cb]
+                if self.moe_router:  # (slice 3: ring 2, the router core's fp32 output tile)
+                    cbs += [cb(56, grid, MOE_ROUTER_RING // 2048, ttnn.bfloat16, 2048), cb(57, grid, 1, ttnn.float32, 4096)]
                 cbs += [tiny_cb(i, n_) for i, n_ in zip((52, 53, 54, 55), MOE_CB_TILES[1:])]
             if self.verify:
                 cbs.append(cb(36, grid, 3 if R == 2 else n_shift))
@@ -1906,6 +1922,9 @@ class ResidentModel:
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_GATHER2, core_ranges=grid.merge(hub_grid), initial_value=0))
             if self.moe is not None:  # (tt-strata P1 R3: the MoE cores' activation arrivals)
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_MOE, core_ranges=grid, initial_value=0))
+            if self.moe_router:  # (slice 3: records in on the streamers; router lists in on the hub, before the fabric's ids are taken)
+                sems.append(ttnn.SemaphoreDescriptor(id=SEM_ROUTE, core_ranges=grid, initial_value=0))
+                sems.append(ttnn.SemaphoreDescriptor(id=SEM_ROUTE_HUB, core_ranges=hub_grid, initial_value=0))
             if self.attn_pipe:  # (O-2: the odd iterations' row-max / partial counts)
                 sems += [
                     ttnn.SemaphoreDescriptor(id=i, core_ranges=attn_grid, initial_value=0) for i in (SEM_m1, SEM_PART1)
@@ -1954,6 +1973,9 @@ class ResidentModel:
                 ("kv_k_patch", int(K_PATCH)),  # (kKPatch: ... re-encoding the packed row at the write-back)
                 ("moe", int(self.moe is not None)),  # tt-strata P1 R3 (streamer_common.hpp kMoe)
                 ("moe_shared", int(self.moe_shared)),  # (slice 2: + the shared expert, kMoeShared)
+                ("moe_router", int(self.moe_router)),  # (slice 3: the router on device, kMoeRouter)
+                ("sem_route", SEM_ROUTE),
+                ("sem_route_hub", SEM_ROUTE_HUB),
                 ("sem_moe", SEM_MOE),
             ]
 
@@ -2099,14 +2121,23 @@ class ResidentModel:
                         addrs = [a for t01, t2 in zip(m_["w01"], m_["w2"]) for a in (t01.buffer_address(), t2.buffer_address())]
                         if self.moe_shared:
                             addrs.append(m_["shared"].buffer_address())
-                        # core codes: 1 the bank's MoE core (j 0), 2 a shared core (slice 2: j 1 of roles 0..4), 0 neither
+                        # core codes: 1 the bank's MoE core (j 0), 2 a shared core (slice 2: j 1 of roles 0..4), 3 a router core (slice 3:
+                        # j 2 / j 3 of every role, column tiles 2 role + j - 2; j 1 of role MOE_GATE_ROLE, the gate's tile), 0 none
                         code = 1 if j == 0 else (2 if self.moe_shared and j == 1 and role < MOE_SHARED_COLS else 0)
-                        moe_rr = [code, role, nxt, m_["records"].buffer_address(), len(m_["w01"])] + addrs
+                        r_tile = 0xFFFFFFFF
+                        if self.moe_router and (j >= 2 or (j == 1 and role == MOE_GATE_ROLE)):
+                            code, r_tile = 3, (2 * role + j - 2 if j >= 2 else 16)
+                        recs_addr = m_["records"].buffer_address() if m_.get("records") is not None else 0
+                        moe_rr = [code, role, nxt, recs_addr, len(m_["w01"])] + addrs
+                        if self.moe_router:  # (the router stream's address, this core's slot in it: 0 / 1 / 2 = the gate)
+                            moe_rr += [m_["router"].buffer_address(), (j - 2 if j >= 2 else 2) if code == 3 else 0]
                         moe_cr = [code, role, 10 * role]
                         moe_wr = [code, role, (80 + 2 * bank) if j == 3 else 0, 10 * role]
                         for r_ in range(len(m_["ring_order"])):
                             p_ = sphys[m_["ring_order"][r_] * PER_BANK]
                             moe_wr += [p_.x, p_.y, moe_act_offset(r_, role)]
+                        if self.moe_router:
+                            moe_wr += [r_tile, self.moe_lists_t.buffer_address()]
                     ent = []
                     for cnt, (t, stride, copies) in zip(counts, self.w_entries):
                         ent += [cnt if t is not None else 0, t.buffer_address() if t is not None else 0, stride, copies]
@@ -2173,6 +2204,8 @@ class ResidentModel:
                         hub_args.append(self.feed_peer.buffer_address())
                 hub_args += [t.buffer_address() for _, t in self.taps]
                 hub_args.append(self.hub_ts_t.buffer_address() if self.hub_ts_t is not None else 0)
+                if self.moe_router:  # (slice 3, mlp_hub.cpp route_phase: before the fabric's args)
+                    hub_args += [self.moe_rec_t.buffer_address(), self.moe_lists_t.buffer_address()]
                 hub_rt = ttnn.RuntimeArgs()
                 hub_rt[hub.x][hub.y] = hub_args
 
@@ -2365,8 +2398,10 @@ class ResidentModel:
             if self.kv_paged:
                 io.append(sub["pt"])
             if self.moe is not None:  # (tt-strata P1 R3: the experts the kernels read in place, the records)
-                io += list(self.moe["w01"]) + list(self.moe["w2"]) + [self.moe["records"]]
+                io += list(self.moe["w01"]) + list(self.moe["w2"])
+                io += [self.moe["records"]] if self.moe.get("records") is not None else []
                 io += [self.moe["shared"]] if self.moe_shared else []
+                io += [self.moe["router"], self.moe_rec_t, self.moe_lists_t] if self.moe_router else []
             if self.feed:
                 io += [self.cand_t, self.rope_t, sub["out"], sub["params"], self.embed]
                 if self.feed_peer is not None:
