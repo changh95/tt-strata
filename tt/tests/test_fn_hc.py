@@ -182,14 +182,14 @@ def test_the_streamers_hc_weights_give_the_cpu_scheme():
 
     for c in range(4):
         S = slice(640 * c, 640 * c + 640)
-        Pc = fn_hc.bf16(torch.einsum("bj,bjn->bn", fn_hc.bf16(R[:, S]).double(), gw["dj"][:, S].double()).float())
+        Pc = fn_hc.bf16(torch.einsum("bj,bjn->bn", fn_hc.act7(R[:, S]).double(), gw["dj"][:, S].double()).float())
         for bank in range(8):
             for j in range(4):
                 units = dj_cols[bank][j]
                 blk, sb = blocks(M.hc_dj_mat(gw, c), 20, dj_cols, bank, j, len(units))
                 for t, u in enumerate(units):
                     b = u // 11
-                    in0 = R16[b, S].reshape(20, T)
+                    in0 = fn_hc.act7(R16[b, S]).reshape(20, T)
                     got = sum(in0[kb * sb + k].double() @ blk[t][kb][k].double() for kb in range(len(blk[t])) for k in range(sb))
                     assert torch.allclose(fn_hc.bf16(got.float()), Pc[b, 32 * (u % 11): 32 * (u % 11) + 32], rtol=2 ** -7, atol=1e-6)
                 i = 4 * bank + j
@@ -201,7 +201,7 @@ def test_the_streamers_hc_weights_give_the_cpu_scheme():
                 g = gam[c, jj]                                                         # bf16 g_b
                 acc = 0
                 for b in range(4):
-                    G = torch.sigmoid((L.reshape(10, T).double()[:, None, :] @ ublk[b][0].double()).sum(0)[0].float())
-                    acc = acc + G * (R16[b, 640 * c + 32 * jj: 640 * c + 32 * jj + 32] * g[b] * r[b])
+                    G = torch.sigmoid((fn_hc.act7(L).reshape(10, T).double()[:, None, :] @ ublk[b][0].double()).sum(0)[0].float())
+                    acc = acc + (G * g[b]) * (R16[b, 640 * c + 32 * jj: 640 * c + 32 * jj + 32] * r[b])
                 want = xin[640 * c + 32 * jj: 640 * c + 32 * jj + 32]
                 assert torch.allclose(fn_hc.bf16(acc), want, rtol=2 ** -7, atol=1e-5)

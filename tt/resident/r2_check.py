@@ -494,6 +494,22 @@ def hc_timeline(model, layers: int, tick_us: float) -> dict:
             if i % 4 == 0:
                 mlp += [float((t[l, 22] - t[l, 21]) % 2**32) * tick_us for l in range(1, layers)]
     out["compute_gr_read_mixer_us"], out["compute_gr_read_mlp_us"] = med(mix), med(mlp)
+    # (the mixer GR read's HC words 26..31, streamer_compute.cpp hc_mark: write done, DJ pages done, DJ round in, a known, L done, x_in
+    # done; the shared-expert build only: the router uses them): per step, medians over layers 1.. and the streamers that have the step
+    names = ("write_us", "dj_units_us", "dj_round_wait_us", "r_diag_J_us", "D_L_us", "G_xin_us")
+    seg = {k: [] for k in names}
+    for c in range(model.d.n):
+        for i in range(S):
+            t = ts[c * S + i].reshape(layers, 32)
+            for l in range(1, layers):
+                w = [int(t[l, 16])] + [int(t[l, 26 + k]) for k in range(6)]
+                for k, name in enumerate(names):
+                    if w[k] and w[k + 1] and (k < 4 or i >= 12):
+                        dt = (w[k + 1] - w[k]) % 2**32
+                        if dt < 2**31:
+                            seg[name].append(dt * tick_us)
+    out["hc_steps"] = {k: med(v) for k, v in seg.items()}
+    out["hc_steps_note"] = "write_us counts from compute mark (l, 0): it includes the wait for the y round"
     return out
 
 
