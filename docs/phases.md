@@ -224,6 +224,10 @@ Owner decision (2026-12-03): decode first. Finish the resident decode (R2-R7) to
 levers already in flight (multi-size slabs, flat GDN q/k, padded last slab, QSA score merge, MTP slab pass, traced hand-off, batched
 n-gram reads); a structural prefill redesign (the demo's slab body reaches at most ~85-90% of the 32K stop line even with every C++
 candidate: docs/tt/prefill-outlook.md) is planned separately after decode.
+Owner direction (2026-12-03): serve with a 131,072 or 262,144-token context, as the RTX 5090 runs do (the bar's run D5 uses 131,072,
+INT8 KV, 32,768 resident): T2 has far more memory. The engine allocated 32,768 so far; 131K/262K speed tables are queued (the demo's
+QSA indexer scores every allocated compressed block, so a larger allocation may cost speed: measure). The resident decode (R4/R5)
+targets 262,144.
 Facts behind the plan: the demo's MoE kernel takes bfloat4_b experts only (`moe.py:1013-1014`), so the pack sets quality, not device speed;
 no per-token time split has been measured yet; pins can save at most about 4 s of the 81.5 s start and nothing per token.
 Acceptance:
