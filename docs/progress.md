@@ -392,3 +392,17 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
 - **R2 study** (`docs/tt/resident-r2-hc.md`): hyper-connections cost 640M weights per token (about 0.4 ms per chip at bfp8) and, in the
   recommended layout, 3 hub rounds per half-layer instead of 1; the round latency decides between it and replicating `up`. Next on the device:
   the 48-layer skeleton's timelines (D0), the prefill split at 4K and 32K, the pack's replay records, and the server with MTP 4.
+
+## 2026-12-02 (evening): where prefill time goes; packed-routing patches building
+- **Prefill split** (`docs/tt/evidence/p1-prefill-profile-2026-12-02.json`): 32K = 15 slabs of 2,048 (about 1.3-1.4 s each) + 1,335 tokens
+  in 128-row chunks (1.6 s), 23.05 s; 4K = 1 slab (1.44 s) + 15 chunks of 128 (2.4 s), 3.94 s. Per token: 0.70 ms in a slab, 1.25 ms in a
+  128-row chunk; the stop line needs about 0.18 ms.
+- **Device profile of a slab (4K):** 1,359 ms of kernel time per chip, 18,657 ops; **moe_compute is 605 ms (45%), 768 calls**: the pinned op
+  takes at most 128 tokens per call, so each layer routes the slab in 16 calls, and each call streams nearly all of the chip's experts.
+  Then SparseSDPA 81 ms, tilize 80, MoE reduce 64, matmul 63, collectives 134 in total.
+- **Fix under way:** upstream's packed routing (`834e1a17acb`, port of PR #60469, on branch `atupe/qwen38-flash-next`) with its base
+  (`f0404f1e30d`, #59945) cherry-pick onto the pin with one trivial conflict; they do not touch the BF4 cache's hashed sources. Kept as
+  `tt/patches/p1-packed-routing/`, built in a separate worktree `strata-deps/tt-metal-p1` (the pinned build untouched); the engine selects it
+  with `STRATA_TT_METAL` (demo_env now puts the tree's `ttnn` first on PYTHONPATH). The demo asks moe_compute at start whether one call
+  takes the slab, so it needs no change.
+- Also found: tt-metal branch `atupe/qwen38-flash-next` is the demo's 8-chip (1x8, TP=8) form for a Galaxy group; it does not run on 4 chips.
