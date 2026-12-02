@@ -597,5 +597,197 @@
   "reading": "scores equal on all chips; vs LoFi rel 1.1-1.8%, top-512 overlap 98.4-99.8%; argmax = LoFi 12/12. Short regression from P=26 (tail-only scoring): rows exact, scores vs LoFi 0.7-1.6%, argmax = LoFi 12/12",
   "timing_48_layers_traced_ms (P~37, no PLE/head)": 7.329,
   "raw": "strata-data/probes/p1/r0/r42a-qsa12.*, r42a-short.*, r42a-timing.*"
+ },
+ "r42b": {
+  "what": "top-512 block selection on device: radix select on bf16 bits (two histogram rounds to the leader), ties to the lowest index by per-slot quotas, ids written inline into the leader's list; attention still dense",
+  "real_P2100_12_steps": [
+   {
+    "step": 0,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 24,
+    "above": 501,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 1,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 15,
+    "above": 510,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 2,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 14,
+    "above": 511,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 3,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 28,
+    "above": 498,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 4,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 28,
+    "above": 498,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 5,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 22,
+    "above": 504,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 6,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 21,
+    "above": 505,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 7,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 28,
+    "above": 499,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 8,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 19,
+    "above": 508,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 9,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 24,
+    "above": 503,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 10,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 31,
+    "above": 496,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 11,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 23,
+    "above": 505,
+    "missing": 0,
+    "extra": 0
+   }
+  ],
+  "real_argmax_eq_lofi": "12/12",
+  "tie_heavy_300_nonzero_6_steps": [
+   {
+    "step": 0,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 238,
+    "above": 287,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 1,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 234,
+    "above": 291,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 2,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 237,
+    "above": 288,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 3,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 245,
+    "above": 281,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 4,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 241,
+    "above": 285,
+    "missing": 0,
+    "extra": 0
+   },
+   {
+    "step": 5,
+    "equal_all_chips": true,
+    "ascending": true,
+    "threshold": 0.0,
+    "at_threshold": 240,
+    "above": 286,
+    "missing": 0,
+    "extra": 0
+   }
+  ],
+  "tie_heavy_argmax_eq_lofi": "6/6",
+  "reading": "the device list equals fn_qsa.select(tie='low') on the device's own scores on all 4 chips every step, ascending, nothing missing or extra; real weights put 14-31 zero ties at the threshold, the crafted case 234-245",
+  "timing_48_layers_traced_ms (P~37, no selection)": 7.331,
+  "raw": "strata-data/probes/p1/r0/r42b-qsa12.*, r42b-ties.*, r42b-timing.*"
  }
 }
