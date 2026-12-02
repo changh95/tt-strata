@@ -6,10 +6,51 @@
  "G6": {
   "what": "teacher-forced quality set (data/quant_quality/v1, 4,995 positions) on the device against Ref A' (the same pack, float32 CPU forward: tt/ref/ref_a.py --pack)",
   "command": "strata-tt-engine ... --pack PACK --replay-gate report --score data/quant_quality/v1/set.ids.json --score-out strata-data/ref/t2-pack-q2_0-quality.tsv; tools/quant_quality.py compare --segments ref-a-prime-q2_0-quality.tsv t2-pack-q2_0-quality.tsv",
-  "result": {"all": {"top1": "90.13%", "mean_kl": 0.08444, "kl_p99": 1.3425, "ppl_device": 4.762, "ppl_ref_a_prime": 4.467},
-             "code": ["95.60%", 0.03581, 2.170, 2.112], "docs": ["82.68%", 0.09776, 10.690, 10.429], "english": ["89.39%", 0.03666, 4.704, 4.558],
-             "multilingual": ["94.99%", 0.02527, 2.826, 2.813], "agent": ["87.99%", 0.22670, 7.942, 6.296],
-             "segment_columns": ["top1", "mean_kl", "ppl_device", "ppl_ref_a_prime"]},
+  "result": {
+   "all": {
+    "top1": "90.13%",
+    "mean_kl": 0.08444,
+    "kl_p99": 1.3425,
+    "ppl_device": 4.762,
+    "ppl_ref_a_prime": 4.467
+   },
+   "code": [
+    "95.60%",
+    0.03581,
+    2.17,
+    2.112
+   ],
+   "docs": [
+    "82.68%",
+    0.09776,
+    10.69,
+    10.429
+   ],
+   "english": [
+    "89.39%",
+    0.03666,
+    4.704,
+    4.558
+   ],
+   "multilingual": [
+    "94.99%",
+    0.02527,
+    2.826,
+    2.813
+   ],
+   "agent": [
+    "87.99%",
+    0.2267,
+    7.942,
+    6.296
+   ],
+   "segment_columns": [
+    "top1",
+    "mean_kl",
+    "ppl_device",
+    "ppl_ref_a_prime"
+   ]
+  },
   "pack_vs_original": "Ref A' against Ref A (the pack's own error, CPU float32 both): top-1 80.18%, mean KL 0.320, PPL 4.467 vs 4.030",
   "reading": "the device follows its own reference (the pack) more closely than it followed the original model (87.37% / 0.142 on the original checkpoint); the remaining gap is the device's bfloat4_b requantization of the pack's experts. The agent segment shows the widest gap (PPL 7.94 vs 6.30)."
  },
@@ -20,5 +61,179 @@
   "mtp_agreement_vs_base": "31 of 50 answers token-identical to the MTP-off run; the other 19 leave it at token 15 at the earliest (median 143); 15,884 vs 16,809 generated tokens",
   "gate": "pass (MTP >= base - 2, ADR-018: agreement reported)",
   "raw": "strata-data/ref/t2-pack-q2_0-g7-{base,mtp4}-gsm8k50-answers.jsonl, strata-data/probes/p1/g7-*"
+ },
+ "G5_records": {
+  "what": "the pack's own start-up replay records (tt/tools/pack_records.py): the device's greedy streams of the demo's 13 record prompts (97 tokens, stops off, no drafts, Q2_0 pack, slab 2048), each token checked against Ref A' teacher-forced on the same stream",
+  "result": {
+   "chat": {
+    "compared": 96,
+    "argmax_equal": 92,
+    "near_ties_le_0.25_nat": 1,
+    "wider": [
+     [
+      16,
+      0.327743
+     ],
+     [
+      84,
+      0.585669
+     ],
+     [
+      88,
+      0.270056
+     ]
+    ]
+   },
+   "code": {
+    "compared": 96,
+    "argmax_equal": 96,
+    "near_ties_le_0.25_nat": 0,
+    "wider": []
+   },
+   "document": {
+    "compared": 96,
+    "argmax_equal": 91,
+    "near_ties_le_0.25_nat": 2,
+    "wider": [
+     [
+      24,
+      1.349028
+     ],
+     [
+      45,
+      0.408362
+     ],
+     [
+      49,
+      0.550738
+     ]
+    ]
+   },
+   "fact": {
+    "compared": 72,
+    "argmax_equal": 66,
+    "near_ties_le_0.25_nat": 3,
+    "wider": [
+     [
+      37,
+      0.476177
+     ],
+     [
+      42,
+      0.272536
+     ],
+     [
+      65,
+      0.294611
+     ]
+    ]
+   },
+   "json": {
+    "compared": 96,
+    "argmax_equal": 95,
+    "near_ties_le_0.25_nat": 1,
+    "wider": []
+   },
+   "list": {
+    "compared": 96,
+    "argmax_equal": 94,
+    "near_ties_le_0.25_nat": 2,
+    "wider": []
+   },
+   "math": {
+    "compared": 96,
+    "argmax_equal": 95,
+    "near_ties_le_0.25_nat": 0,
+    "wider": [
+     [
+      40,
+      0.406275
+     ]
+    ]
+   },
+   "multilingual": {
+    "compared": 71,
+    "argmax_equal": 67,
+    "near_ties_le_0.25_nat": 3,
+    "wider": [
+     [
+      27,
+      0.400519
+     ]
+    ]
+   },
+   "prose": {
+    "compared": 96,
+    "argmax_equal": 84,
+    "near_ties_le_0.25_nat": 9,
+    "wider": [
+     [
+      5,
+      0.38261
+     ],
+     [
+      12,
+      0.331783
+     ],
+     [
+      29,
+      0.250769
+     ]
+    ]
+   },
+   "refactor": {
+    "compared": 96,
+    "argmax_equal": 92,
+    "near_ties_le_0.25_nat": 3,
+    "wider": [
+     [
+      56,
+      0.442272
+     ]
+    ]
+   },
+   "sky": {
+    "compared": 25,
+    "argmax_equal": 24,
+    "near_ties_le_0.25_nat": 1,
+    "wider": []
+   },
+   "story": {
+    "compared": 96,
+    "argmax_equal": 89,
+    "near_ties_le_0.25_nat": 4,
+    "wider": [
+     [
+      10,
+      0.579104
+     ],
+     [
+      70,
+      0.634176
+     ],
+     [
+      92,
+      0.406891
+     ]
+    ]
+   },
+   "summary": {
+    "compared": 77,
+    "argmax_equal": 72,
+    "near_ties_le_0.25_nat": 3,
+    "wider": [
+     [
+      46,
+      0.39176
+     ],
+     [
+      64,
+      0.419257
+     ]
+    ]
+   }
+  },
+  "gate_record": "json: 95 of 96 equal to Ref A''s argmax, 1 near-tie; no wider miss: the records were written (strata-data/ref/pack-q2_0-greedy-records.jsonl)",
+  "reading": "1,113 of 1,213 compared tokens equal Ref A''s argmax; 20 wider misses (0.25-0.63 nat, one 1.35 nat in document at token 24) are the device's bfloat4_b experts, as the demo's own device leaves its CPU records in 10 of 12 records. Every later start must reproduce these streams (make_run_config picks them for --pack)."
  }
 }

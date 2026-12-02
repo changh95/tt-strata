@@ -91,3 +91,10 @@ def test_a_packs_replay_records_pass_through():
     a = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", pack="/packs/q", replay_records="/data/rec.jsonl")["args"]
     assert a[a.index("--replay-records") + 1] == "/data/rec.jsonl"
     assert "--replay-records" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]
+
+
+def test_a_packs_own_records_are_found_by_tier(tmp_path):
+    assert M.pack_records_default("Q2_0", tmp_path) is None
+    (tmp_path / "ref").mkdir()
+    (tmp_path / "ref" / "pack-q2_0-greedy-records.jsonl").write_text("{}\n")
+    assert M.pack_records_default("Q2_0", tmp_path) == tmp_path / "ref" / "pack-q2_0-greedy-records.jsonl"

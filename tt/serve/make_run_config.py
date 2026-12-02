@@ -25,6 +25,12 @@ import paths  # noqa: E402
 DATA = paths.DATA
 
 
+def pack_records_default(tier: str, data: Path | None = None) -> Path | None:
+    """`<data>/ref/pack-<tier>-greedy-records.jsonl`, the pack's start-up replay records, if made (G5 for a pack)."""
+    path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}-greedy-records.jsonl"
+    return path if path.is_file() else None
+
+
 def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backend: str = "demo", port: int = 8080,
           allocated_context: int = 32768, log: str | None = None, ready_s: int = 3600, cpus: str | None = None,
           mtp: int | None = None, prefill_slab: int | None = 2048, prefill_event_rows: int | None = None, pack: str | None = None,
@@ -87,6 +93,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--replay-records", help="the start-up replay's records (a pack's own, tt/tools/pack_records.py); default the demo's")
     p.add_argument("--out", required=True)
     ns = p.parse_args(argv)
+    if ns.pack and not ns.replay_records:                        # a pack's own start-up records when they exist (tt/tools/pack_records.py)
+        own = pack_records_default(ns.pack_tier)
+        if own is not None:
+            ns.replay_records = str(own)
     profile = ns.profile or H.detect().name
     # absolute paths: the server opens `tokenizer` relative to its own cwd (serve/server.py:10182-10188), the engine runs in `cwd`
     absolute = lambda s: str(Path(s).expanduser().resolve())  # noqa: E731
