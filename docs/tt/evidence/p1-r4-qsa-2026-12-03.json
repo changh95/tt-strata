@@ -1,0 +1,351 @@
+{
+ "date": "2026-12-03",
+ "stage": "P1 R4.1: QSA in the resident step below 2,048 tokens (every block selected), layer 3 real, with HC + PLE + 8K head; O3, KCB 32, pinned tt-metal",
+ "r41a": {
+  "what": "a real QSA layer on the existing attention kernels (NKV 2 over chip pairs, q|gate, (1+w) norms, o_proj columns from the checkpoint), engine bf8 KV",
+  "steps": [
+   {
+    "step": 0,
+    "R_rel_vs_exact": 0.034288,
+    "R_rel_vs_lofi": 0.007634,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220
+   },
+   {
+    "step": 1,
+    "R_rel_vs_exact": 0.039089,
+    "R_rel_vs_lofi": 0.006903,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220
+   },
+   {
+    "step": 2,
+    "R_rel_vs_exact": 0.040266,
+    "R_rel_vs_lofi": 0.009323,
+    "argmax_device": 104,
+    "argmax_lofi": 104,
+    "argmax_exact": 104
+   },
+   {
+    "step": 3,
+    "R_rel_vs_exact": 0.043405,
+    "R_rel_vs_lofi": 0.01271,
+    "argmax_device": 3220,
+    "argmax_lofi": 3220,
+    "argmax_exact": 3220
+   },
+   {
+    "step": 4,
+    "R_rel_vs_exact": 0.035294,
+    "R_rel_vs_lofi": 0.010609,
+    "argmax_device": 2643,
+    "argmax_lofi": 2643,
+    "argmax_exact": 2643
+   },
+   {
+    "step": 5,
+    "R_rel_vs_exact": 0.055331,
+    "R_rel_vs_lofi": 0.010177,
+    "argmax_device": 2300,
+    "argmax_lofi": 2300,
+    "argmax_exact": 2300
+   },
+   {
+    "step": 6,
+    "R_rel_vs_exact": 0.046301,
+    "R_rel_vs_lofi": 0.010478,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220
+   },
+   {
+    "step": 7,
+    "R_rel_vs_exact": 0.058306,
+    "R_rel_vs_lofi": 0.0155,
+    "argmax_device": 8183,
+    "argmax_lofi": 8183,
+    "argmax_exact": 237
+   },
+   {
+    "step": 8,
+    "R_rel_vs_exact": 0.055289,
+    "R_rel_vs_lofi": 0.007519,
+    "argmax_device": 5739,
+    "argmax_lofi": 5739,
+    "argmax_exact": 5739
+   },
+   {
+    "step": 9,
+    "R_rel_vs_exact": 0.046165,
+    "R_rel_vs_lofi": 0.01036,
+    "argmax_device": 5739,
+    "argmax_lofi": 5739,
+    "argmax_exact": 5739
+   },
+   {
+    "step": 10,
+    "R_rel_vs_exact": 0.039474,
+    "R_rel_vs_lofi": 0.008823,
+    "argmax_device": 6601,
+    "argmax_lofi": 6601,
+    "argmax_exact": 6601
+   },
+   {
+    "step": 11,
+    "R_rel_vs_exact": 0.053951,
+    "R_rel_vs_lofi": 0.0089,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220
+   }
+  ],
+  "reading": "argmax = LoFi 12/12, = exact 11/12; layer-3 attn rounds DJ P_rel ~0.25%, x_in <= 0.17%, write <= 8e-5"
+ },
+ "r41b": {
+  "what": "RESIDENT_QSA_INPLACE=1: KV read and written in place in the demo's [V|K] bf16 row layout; 12 steps from P=26 (crossing the tile edge at 32: steps 6-11 read back rows the device wrote)",
+  "steps": [
+   {
+    "step": 0,
+    "R_rel_vs_exact": 0.034287,
+    "R_rel_vs_lofi": 0.007703,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.018868,
+     "rel_k": 0.027405,
+     "max_abs": 0.1171875,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   },
+   {
+    "step": 1,
+    "R_rel_vs_exact": 0.039068,
+    "R_rel_vs_lofi": 0.006913,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.014788,
+     "rel_k": 0.016901,
+     "max_abs": 0.08203125,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   },
+   {
+    "step": 2,
+    "R_rel_vs_exact": 0.040251,
+    "R_rel_vs_lofi": 0.009338,
+    "argmax_device": 104,
+    "argmax_lofi": 104,
+    "argmax_exact": 104,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.015873,
+     "rel_k": 0.015489,
+     "max_abs": 0.0625,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   },
+   {
+    "step": 3,
+    "R_rel_vs_exact": 0.043346,
+    "R_rel_vs_lofi": 0.012865,
+    "argmax_device": 3220,
+    "argmax_lofi": 3220,
+    "argmax_exact": 3220,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.023792,
+     "rel_k": 0.023038,
+     "max_abs": 0.09765625,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   },
+   {
+    "step": 4,
+    "R_rel_vs_exact": 0.035207,
+    "R_rel_vs_lofi": 0.010487,
+    "argmax_device": 2643,
+    "argmax_lofi": 2643,
+    "argmax_exact": 2643,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.016514,
+     "rel_k": 0.016951,
+     "max_abs": 0.0703125,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   },
+   {
+    "step": 5,
+    "R_rel_vs_exact": 0.055325,
+    "R_rel_vs_lofi": 0.010117,
+    "argmax_device": 2300,
+    "argmax_lofi": 2300,
+    "argmax_exact": 2300,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.025833,
+     "rel_k": 0.024146,
+     "max_abs": 0.09375,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   },
+   {
+    "step": 6,
+    "R_rel_vs_exact": 0.046409,
+    "R_rel_vs_lofi": 0.010417,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.019707,
+     "rel_k": 0.021597,
+     "max_abs": 0.109375,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   },
+   {
+    "step": 7,
+    "R_rel_vs_exact": 0.058285,
+    "R_rel_vs_lofi": 0.015479,
+    "argmax_device": 8183,
+    "argmax_lofi": 8183,
+    "argmax_exact": 237,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.023136,
+     "rel_k": 0.022888,
+     "max_abs": 0.087890625,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   },
+   {
+    "step": 8,
+    "R_rel_vs_exact": 0.055301,
+    "R_rel_vs_lofi": 0.007465,
+    "argmax_device": 5739,
+    "argmax_lofi": 5739,
+    "argmax_exact": 5739,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.018795,
+     "rel_k": 0.018474,
+     "max_abs": 0.0859375,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   },
+   {
+    "step": 9,
+    "R_rel_vs_exact": 0.046189,
+    "R_rel_vs_lofi": 0.010374,
+    "argmax_device": 5739,
+    "argmax_lofi": 5739,
+    "argmax_exact": 5739,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.023039,
+     "rel_k": 0.02227,
+     "max_abs": 0.08721923828125,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   },
+   {
+    "step": 10,
+    "R_rel_vs_exact": 0.039472,
+    "R_rel_vs_lofi": 0.008828,
+    "argmax_device": 6601,
+    "argmax_lofi": 6601,
+    "argmax_exact": 6601,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.018126,
+     "rel_k": 0.019159,
+     "max_abs": 0.078125,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   },
+   {
+    "step": 11,
+    "R_rel_vs_exact": 0.053901,
+    "R_rel_vs_lofi": 0.008803,
+    "argmax_device": 220,
+    "argmax_lofi": 220,
+    "argmax_exact": 220,
+    "qsa_rows_start_maxdiff": 0.0,
+    "qsa_rows_past_max": 0.0,
+    "qsa_row_vs_lofi": {
+     "rel_v": 0.010428,
+     "rel_k": 0.01421,
+     "max_abs": 0.0625,
+     "pair_equal": [
+      true,
+      true
+     ]
+    }
+   }
+  ],
+  "reading": "rows below the start unchanged and nothing written past P (max 0 every step); chip pairs write equal rows; new row vs LoFi rel_v 1.0-2.6%, rel_k 1.4-2.7% (bf8 projection); argmax = LoFi 12/12, = exact 11/12",
+  "timing_48_layers_traced_ms": {
+   "in place (r41b-timing, no PLE/head)": 7.203,
+   "D2 O3 same config (d2-timing-o3)": 7.199
+  },
+  "timing_reading": "no cost at P~37; long contexts in R4.3"
+ },
+ "open": [
+  "qsa-demo-rows harness segfaults in all_gather (MeshDevice::shape) during the demo QSA module build: the demo-row comparison is pending",
+  "the resident QSA projection is bf8, the demo's bf16: rows written by the resident differ slightly from the demo's own (prefix reuse, R6 8.8)"
+ ],
+ "thermal": "every run started below 50 C",
+ "raw": "strata-data/probes/p1/r0/r41a-qsa12.*, r41b-qsa12.*, r41b-timing.*, qsa-demo-rows-b.err"
+}
