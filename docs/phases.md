@@ -204,6 +204,9 @@ Results (2026-12-02; `docs/progress.md` has each step with its evidence):
   (Gen4 x4, all four chips, one at a time); driver pins are not limited by memlock. Not measured: four chips reading at once.
 
 ## P1: Qwen3.8-Flash-Next on T2 from Strata's packs, faster than one RTX 5090 (plan approved 2026-12-02)
+Stop rule (owner, 2026-12-02, later): once the speed comes close to the RTX 5090, stop P1 and move to DeepSeek V4.1-Flash from its Strata
+pack. T2 has a broken fan: speed is measured under a thermal log (`tt/tools/thermal_log.py`). The owner recommends a resident engine
+(`https://huggingface.co/changh95/qwen3.8-27b-p300x2`) as the speed route.
 Owner decisions (2026-12-02): focus on Qwen on T2 and its speed; DeepSeek V4.1-Flash later and never blocked; weights = Strata's packs, Q2_0
 first, then IQ3_S (ADR-013); the bar is Strata on one RTX 5090 with the same pack (nearest pack where none exists), target 1.5x; MTP allowed
 with its greedy agreement reported (ADR-018); demo changes allowed as patches (`tt/patches/`, a branch of `strata-deps/tt-metal`); pinned

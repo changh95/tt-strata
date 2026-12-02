@@ -18,7 +18,9 @@ Target hardware (owner, 2026-11-19 and 2026-12-01; `docs/phases.md`). The Galaxy
 - Priorities, in order: correct output > works in BOTH single-chip and multi-chip mode > 262,144-token context >
   decode tok/s > TTFT.
 - **Current focus (owner, 2026-12-02): milestone P1** (`docs/phases.md`): Qwen3.8-Flash-Next on T2 from Strata's packs (Q2_0, then
-  IQ3_S), faster than Strata on ONE RTX 5090 with the same pack at 1K/4K/32K (target 1.5x, "comfortably"). MTP allowed (ADR-018).
+  IQ3_S), faster than Strata on ONE RTX 5090 with the same pack at 1K/4K/32K. **Stop rule (owner, 2026-12-02): once the speed comes close to
+  the 5090, stop P1 and move to DeepSeek V4.1-Flash from its Strata pack.** MTP allowed (ADR-018). The owner recommends a *resident engine*
+  (`https://huggingface.co/changh95/qwen3.8-27b-p300x2`, the owner's own implementation on the same hardware) as the speed route.
   Changes to the pinned demo are allowed as patch files in `tt/patches/`, applied on a branch of `strata-deps/tt-metal` (never `~/tt-metal`).
   **DeepSeek V4.1-Flash on T2 comes later and stays in scope:** no choice may block it (host tier, pins, fabric, DRAM and host RAM budget).
 - Batch 1. Every model op runs on Blackhole. The host runs the server and tokenizer, gathers embedding and n-gram rows,
@@ -58,6 +60,9 @@ detects it from sysfs. Facts of this host: `PINS.md` ("Host stack, T2").
   The hooks in `.claude/hooks/` block these (best effort; they read command lines, not scripts). Start Claude Code in this repository's
   root so that the hooks load.
 - Large pinned-memory tests (Stage E) go in steps (R3).
+- **T2 has a broken fan (owner, 2026-12-02):** heat can lower speed. Every device run that measures speed runs under
+  `tt/tools/thermal_log.py` (sysfs only): start below 50 C, log temperature, power and AICLK each second, SIGTERM our engine at 85 C or
+  on a thermal trip. Report every speed number with its temperature and clock window.
 - **Pinned uploads stay off** (`TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES=0`, set by `tt/serve/demo_env.py` and forced by the engine): a pin of the
   checkpoint's private file mapping livelocked in the kernel on T2, where only SIGKILL ends it (`docs/incidents/2026-12-02.md`).
 - CPU (T2): 8 cores / 16 threads. Core 0 (+ sibling 8) is left to the OS and Strata's server; our jobs use `taskset -c 1-7,9-15` and the

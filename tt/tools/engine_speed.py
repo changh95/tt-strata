@@ -23,6 +23,7 @@ import json
 import subprocess
 import sys
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
@@ -96,6 +97,10 @@ def cmd_build(ns) -> int:
     return 0
 
 
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
 def cmd_run(ns) -> int:
     prompts = [json.loads(line) for line in Path(ns.prompts).read_text().splitlines() if line.strip()]
     cfg = json.loads(Path(ns.config).read_text())
@@ -116,8 +121,11 @@ def cmd_run(ns) -> int:
                 ready = item[1]
         report.update(ready=ready, ready_s=round(time.monotonic() - t_launch, 1), info=info)
         for p in prompts:
+            t_start = utc_now()
             r = eng.gen(p["ids"], ns.gen, timeout=3 * 3600)
-            row = {"name": p["name"], "length": len(p["ids"]), "first_token_s": r["t_first_token"], "err": r["err"]}
+            # wall-clock window (for the thermal log, tt/tools/thermal_log.py) and the token ids (greedy agreement between modes, ADR-018)
+            row = {"name": p["name"], "length": len(p["ids"]), "first_token_s": r["t_first_token"], "err": r["err"], "t_start": t_start, "t_end": utc_now(),
+                   "tokens": r["tokens"]}
             if r["done"] is not None:
                 row.update(parse_done(r["done"]))
                 row["body_reused"] = row["reused"] > MAX_TEMPLATE_REUSE
