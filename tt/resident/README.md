@@ -37,6 +37,8 @@ per step (a step without one crashes on the host).
 - `docs/tt/resident-r2-hc.md`: hyper-connections (4 x 2560 residual, low-rank 320 read, injection scalars, final mixer) and the PLE. The
   recommended design keeps each chip's slice of the residual on its streamers and needs 3 hub rounds per half-layer (291 per token, today 96);
   the alternative replicates the `up` weights to save one round. D0 measured a round at about 5-6.5 us (`docs/tt/evidence/p1-r2-d0-rounds-2026-12-02.json`):
-  the recommended layout would add about 1.15 ms per token, alternative G about 0.6 ms; R2 starts with G.
+  the recommended layout would add about 1.15 ms per token, alternative G about 0.6 ms of rounds. The HC weights must be bfp8 (bfp4 is 5-12%
+  off on real residuals, `docs/tt/evidence/p1-r2-hc-numerics-2026-12-02.json`), so G's replicated `up` adds about 0.5 ms of reads: the two
+  layouts are about equal; pick the simpler one when R2's kernels are written.
 - R4 (QSA) is close to the 27B's gated attention (24 query heads, head 256, partial rotary 0.25, sigmoid output gate); the differences are 2 KV
   heads (one per chip pair) and the indexer that picks 2,048 of the past tokens beyond 2,048.

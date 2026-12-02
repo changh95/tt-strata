@@ -1,0 +1,212 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1 R2 C2: the engine's split hyper-connection read (tt/resident/fn_hc.py) against the demo's gated_residual_read on real residuals",
+ "cmd": "tt/resident/fn_hc_check.py --pack PACK --residuals strata-data/ref/dump-q2_0/residuals.pt --layers 2,12,24,47 --tokens 48 (residuals: tt/ref/ref_a.py --pack --dump-layers, quality set code+docs, 2 x 256 tokens)",
+ "note": "both GRs of a layer are read from the residual entering the layer (the arithmetic at real magnitudes); weights rounded after the gamma fold as the device would store them; fp32 state and partials",
+ "rows": [
+  {
+   "gr": "layer 2 attn",
+   "fp32": {
+    "x_in_pcc_min": 0.999992,
+    "x_in_rel_max": 0.00404,
+    "a_abs_max": 0.00063
+   },
+   "bf16": {
+    "x_in_pcc_min": 0.999992,
+    "x_in_rel_max": 0.00403,
+    "a_abs_max": 0.00064
+   },
+   "bfp8": {
+    "x_in_pcc_min": 0.999985,
+    "x_in_rel_max": 0.00543,
+    "a_abs_max": 0.00252
+   },
+   "bfp4": {
+    "x_in_pcc_min": 0.997929,
+    "x_in_rel_max": 0.06649,
+    "a_abs_max": 0.17436
+   }
+  },
+  {
+   "gr": "layer 2 mlp",
+   "fp32": {
+    "x_in_pcc_min": 0.999989,
+    "x_in_rel_max": 0.00468,
+    "a_abs_max": 0.00445
+   },
+   "bf16": {
+    "x_in_pcc_min": 0.999988,
+    "x_in_rel_max": 0.00487,
+    "a_abs_max": 0.00412
+   },
+   "bfp8": {
+    "x_in_pcc_min": 0.999971,
+    "x_in_rel_max": 0.00784,
+    "a_abs_max": 0.01157
+   },
+   "bfp4": {
+    "x_in_pcc_min": 0.993135,
+    "x_in_rel_max": 0.12377,
+    "a_abs_max": 0.27237
+   }
+  },
+  {
+   "gr": "layer 12 attn",
+   "fp32": {
+    "x_in_pcc_min": 0.999993,
+    "x_in_rel_max": 0.00371,
+    "a_abs_max": 0.00099
+   },
+   "bf16": {
+    "x_in_pcc_min": 0.999993,
+    "x_in_rel_max": 0.00372,
+    "a_abs_max": 0.00097
+   },
+   "bfp8": {
+    "x_in_pcc_min": 0.999989,
+    "x_in_rel_max": 0.00469,
+    "a_abs_max": 0.00259
+   },
+   "bfp4": {
+    "x_in_pcc_min": 0.998618,
+    "x_in_rel_max": 0.05256,
+    "a_abs_max": 0.06915
+   }
+  },
+  {
+   "gr": "layer 12 mlp",
+   "fp32": {
+    "x_in_pcc_min": 0.999993,
+    "x_in_rel_max": 0.00382,
+    "a_abs_max": 0.00382
+   },
+   "bf16": {
+    "x_in_pcc_min": 0.999993,
+    "x_in_rel_max": 0.00377,
+    "a_abs_max": 0.00378
+   },
+   "bfp8": {
+    "x_in_pcc_min": 0.999987,
+    "x_in_rel_max": 0.00515,
+    "a_abs_max": 0.01904
+   },
+   "bfp4": {
+    "x_in_pcc_min": 0.997944,
+    "x_in_rel_max": 0.06547,
+    "a_abs_max": 0.22447
+   }
+  },
+  {
+   "gr": "layer 24 attn",
+   "fp32": {
+    "x_in_pcc_min": 0.999992,
+    "x_in_rel_max": 0.00402,
+    "a_abs_max": 0.0032
+   },
+   "bf16": {
+    "x_in_pcc_min": 0.999992,
+    "x_in_rel_max": 0.00401,
+    "a_abs_max": 0.00328
+   },
+   "bfp8": {
+    "x_in_pcc_min": 0.999983,
+    "x_in_rel_max": 0.00585,
+    "a_abs_max": 0.01313
+   },
+   "bfp4": {
+    "x_in_pcc_min": 0.998133,
+    "x_in_rel_max": 0.06146,
+    "a_abs_max": 0.23791
+   }
+  },
+  {
+   "gr": "layer 24 mlp",
+   "fp32": {
+    "x_in_pcc_min": 0.999993,
+    "x_in_rel_max": 0.00374,
+    "a_abs_max": 0.00502
+   },
+   "bf16": {
+    "x_in_pcc_min": 0.999993,
+    "x_in_rel_max": 0.00369,
+    "a_abs_max": 0.0053
+   },
+   "bfp8": {
+    "x_in_pcc_min": 0.999988,
+    "x_in_rel_max": 0.00497,
+    "a_abs_max": 0.01699
+   },
+   "bfp4": {
+    "x_in_pcc_min": 0.998509,
+    "x_in_rel_max": 0.05472,
+    "a_abs_max": 0.18478
+   }
+  },
+  {
+   "gr": "layer 47 attn",
+   "fp32": {
+    "x_in_pcc_min": 0.999993,
+    "x_in_rel_max": 0.00364,
+    "a_abs_max": 0.00311
+   },
+   "bf16": {
+    "x_in_pcc_min": 0.999994,
+    "x_in_rel_max": 0.00359,
+    "a_abs_max": 0.00307
+   },
+   "bfp8": {
+    "x_in_pcc_min": 0.999985,
+    "x_in_rel_max": 0.0056,
+    "a_abs_max": 0.02019
+   },
+   "bfp4": {
+    "x_in_pcc_min": 0.997916,
+    "x_in_rel_max": 0.06536,
+    "a_abs_max": 0.21339
+   }
+  },
+  {
+   "gr": "layer 47 mlp",
+   "fp32": {
+    "x_in_pcc_min": 0.999993,
+    "x_in_rel_max": 0.00372,
+    "a_abs_max": 0.00577
+   },
+   "bf16": {
+    "x_in_pcc_min": 0.999993,
+    "x_in_rel_max": 0.00379,
+    "a_abs_max": 0.00593
+   },
+   "bfp8": {
+    "x_in_pcc_min": 0.999983,
+    "x_in_rel_max": 0.0059,
+    "a_abs_max": 0.02117
+   },
+   "bfp4": {
+    "x_in_pcc_min": 0.997345,
+    "x_in_rel_max": 0.073,
+    "a_abs_max": 0.21872
+   }
+  },
+  {
+   "gr": "final mixer on layer 47's input",
+   "fp32": {
+    "x_in_pcc_min": 0.999989,
+    "x_in_rel_max": 0.0051
+   },
+   "bf16": {
+    "x_in_pcc_min": 0.999989,
+    "x_in_rel_max": 0.00512
+   },
+   "bfp8": {
+    "x_in_pcc_min": 0.999986,
+    "x_in_rel_max": 0.0054
+   },
+   "bfp4": {
+    "x_in_pcc_min": 0.998628,
+    "x_in_rel_max": 0.06005
+   }
+  }
+ ],
+ "reading": "fp32/bf16 weights: PCC >= 0.999989, rel <= 0.5% (the demo's own bf16 activations). bfp8: PCC >= 0.999971, rel <= 0.8%, injection coefficients within 0.021. bfp4: rel 5-12%, injections off by up to 0.27: not usable. So the HC weights are bfp8 (down|inject and up), and alternative G's replicated `up` costs about 251 MB per token per chip in bfp8 (about 0.5 ms), the same as the round it saves: the two layouts are about equal on T2."
+}
