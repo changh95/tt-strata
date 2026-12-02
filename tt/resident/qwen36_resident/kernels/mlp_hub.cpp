@@ -214,6 +214,9 @@ static_assert(rope_bytes == 3 * 2048, "the token state's rope tiles: cos, sin, -
 // words: the local slots at word 0, their counts at kRouteCnt, the exchange at kXchOff (2 parities x num_chips entries of kXchWords),
 // the counts per sending chip at kXchCnt, the route flag at 352, the phase-1 record staged at 384, the whole record at 416).
 constexpr bool kMoeRouter = get_named_compile_time_arg_val("moe_router") != 0;
+// tt-strata P1 R2 (named arg hc): 3 rounds per half-layer (the GR read's DJ and gather rounds, then the block's), so the MoE routing
+// phase follows the MLP half's gather round (6 l + 4) and its marks sit in rounds 6 l + 4 / 6 l + 5
+constexpr bool kHc = get_named_compile_time_arg_val("hc") != 0;
 constexpr uint32_t kRouteK = 10, kRouteListWords = 2 * kRouteK, kRouterCols = 4, kRouteLocal = kRouterCols + 1;
 constexpr uint32_t kPerChip = 128, kRecWords = 32, kXchWords = 24, kXchOff = 128, kXchCnt = 336, kRouteCnt = 120;
 static_assert(!kMoeRouter || num_chips == 4, "the TP router: 4 chips of 128 experts");
@@ -846,6 +849,7 @@ void kernel_main() {
         }
     };
     auto route_phase = [&](uint32_t l) {
+        const uint32_t m0 = kHc ? 6 * l + 4 : 2 * l, m1 = kHc ? 6 * l + 5 : 2 * l + 1;  // (its timeline rounds)
         volatile tt_l1_ptr uint32_t* lists = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lists_addr);
         volatile tt_l1_ptr uint32_t* rec = lists + 384;
         volatile tt_l1_ptr uint32_t* rec2 = lists + 416;
@@ -854,7 +858,7 @@ void kernel_main() {
         for (uint32_t s = 0; s < kRouteLocal; s++) {
             noc_semaphore_wait_min(lists + kRouteCnt + s, l + 1);
         }
-        mark(2 * l, 6);  // (hub timeline word 6 of the mixer round: the local slots in)
+        mark(m0, 6);  // (hub timeline word 6 of the mixer round: the local slots in)
         invalidate_l1_cache();
         uint32_t keys[kRouteK], ids[kRouteK];
         merge4(lists, kRouteListWords, keys, ids);
@@ -876,7 +880,7 @@ void kernel_main() {
                 perform_payload_send(fabric.get_backward_connection(), src, kXchWords * 4, route_hdr[par][1]);
             }
         }
-        mark(2 * l + 1, 6);  // (words 6, 7 of the MoE round, unused by its sub-round marks: the entry sent, the others' merged)
+        mark(m1, 6);  // (words 6, 7 of the MoE round, unused by its sub-round marks: the entry sent, the others' merged)
         // 3. the other chips' entries as they come (each sender's count in its own word), merged one by one
         uint32_t pending = ((1u << num_chips) - 1) & ~(1u << chip);
         while (pending != 0) {
@@ -888,7 +892,7 @@ void kernel_main() {
                 }
             }
         }
-        mark(2 * l + 1, 7);
+        mark(m1, 7);
         // 4. phase 1: n and this chip's local ids (words 0..11), the route semaphore: the MoE readers start streaming
         uint32_t n = 0;
         for (uint32_t r = 0; r < kRouteK; r++) {
@@ -901,7 +905,7 @@ void kernel_main() {
         *rflag = l + 1;
         send_record(l, reinterpret_cast<uint32_t>(rec), 48, reinterpret_cast<uint32_t>(rflag),
                     get_semaphore(get_named_compile_time_arg_val("sem_route")));
-        mark(2 * l, 7);  // (word 7: phase 1 issued)
+        mark(m0, 7);  // (word 7: phase 1 issued)
         // 5. phase 2: the weights e_k = exp_q16(max(-64, q16(l_k) - q16(l_0))) of the keys' fp32 values, w_k (Q30) =
         // (e_k floor(2^62 / total)) >> 32 (one division, fn_moe.hub_weight_bits); the gate: sigmoid of the chips' summed partials (Q16)
         int32_t g = 0;
@@ -947,8 +951,8 @@ void kernel_main() {
             send_sub(s);
             finish_sub(s);
             if constexpr (kMoeRouter) {
-                if (s % 2 == 0) {
-                    route_phase(s / 2);
+                if (kHc ? s % 6 == 4 : s % 2 == 0) {
+                    route_phase(kHc ? s / 6 : s / 2);
                 }
             }
         }

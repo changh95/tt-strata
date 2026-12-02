@@ -339,6 +339,113 @@ void kernel_main() {
     };
     volatile tt_l1_ptr uint32_t* route_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_route));
     static_assert(!kMoe || (kSlots == 2 && !kHubBfp8), "R3 slice 1: the two bf16 slots of a batch-1 hub");
+
+    // tt-strata P1 R2 (kHc, streamer_common.hpp): runtime args after the MoE (and router) ones: the DJ unit ids (a byte each), their
+    // count, the ss streamer, the up streamer's hidden tile (0xFFFFFFFF: none), the zero streamer (writes the gather round's zeros),
+    // the R dump (DRAM, 0: off; per half-layer the 4 fp32 views, 16 KB, after its write)
+    const uint32_t hc_args = kMoe ? moe_args + 4 + 3 * kMoeRing + (kMoeRouter ? 5 : 0) : moe_args;
+    uint32_t hc_units = 0, hc_n_units = 0, hc_up_j = 0xFFFFFFFF, hc_dump = 0;
+    bool hc_ss_core = false, hc_zero = false;
+    if constexpr (kHc) {
+        hc_units = get_arg_val<uint32_t>(hc_args);
+        hc_n_units = get_arg_val<uint32_t>(hc_args + 1);
+        hc_ss_core = get_arg_val<uint32_t>(hc_args + 2) != 0;
+        hc_up_j = get_arg_val<uint32_t>(hc_args + 3);
+        hc_zero = get_arg_val<uint32_t>(hc_args + 4) != 0;
+        hc_dump = get_arg_val<uint32_t>(hc_args + 5);
+    }
+    static_assert(!kHc || (kSlots == 2 && !kHubBfp8 && groups == 1), "R2: the two bf16 slots of a batch-1 hub");
+    uint32_t hc_half = 0;  // (half-layers so far: the R dump's page)
+    // the hub slot of round `round` (this chip's), once the hub has published its slots
+    auto hc_slot = [&](uint32_t round) -> uint32_t {
+        while (hub_slots == 0) {
+            invalidate_l1_cache();
+            hub_slots = *hub_addr_sem;
+        }
+        return hub_slots + ((round % kSlots) * num_chips + chip) * Ht * kTileBytes;
+    };
+    // y's chip slice (the hub's last multicast: tiles [20 c, 20 c + 20) of cb_x) into the y view (cb_hc_r16 page kHcYView), then one
+    // cb_hc_tok page: compute's write may read it
+    auto hc_ycopy = [&]() {
+        noc_async_write(
+            cb_base(cb_x) + kHcSlice * chip * kTileBytes,
+            get_noc_addr(cb_base(cb_hc_r16) + kHcYView * 2048),
+            kHcSlice * kTileBytes);
+        noc_async_write_barrier();
+        cb_reserve_back(cb_hc_tok, 1);
+        cb_push_back(cb_hc_tok, 1);
+    };
+    // the R dump (triage): the 4 fp32 views after compute's latest write (it has produced its next pages)
+    auto hc_dump_r = [&]() {
+        if (hc_dump) {
+            const InterleavedAddrGen<true> dump{.bank_base_address = hc_dump, .page_size = 4 * 4096};
+            noc_async_write(cb_base(cb_hc_r32), dump.get_noc_addr(hc_half), 4 * 4096);
+            noc_async_write_barrier();
+        }
+        hc_half++;
+    };
+    // the DJ round: the units' P pages to slot tiles 11 b + t; the ss streamer's 4 pages into one tile (ss_b at column b) at kHcSs
+    auto hc_send_dj = [&](uint32_t round) {
+        const uint32_t pages = hc_n_units + (hc_ss_core ? 4 : 0);
+        cb_wait_front(cb_hc_out, pages > 0 ? pages : 1);
+        hc_dump_r();
+        const uint32_t slot = hc_slot(round), src = get_read_ptr(cb_hc_out);
+        for (uint32_t k = 0; k < hc_n_units; k++) {
+            const uint32_t u = (hc_units >> (8 * k)) & 0xff;
+            noc_async_write(src + k * kTileBytes, get_noc_addr(hub_x, hub_y, slot + u * kTileBytes), kTileBytes);
+        }
+        if (hc_ss_core) {
+            // (a bf16 1 x 32 tile: element m < 16 at byte 2 m; the pages' element 0 is ss_b, the rest 0)
+            const uint32_t ss = src + hc_n_units * kTileBytes;
+            volatile tt_l1_ptr uint16_t* t0 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ss);
+            for (uint32_t b = 1; b < 4; b++) {
+                t0[b] = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ss + b * kTileBytes)[0];
+            }
+            noc_async_write(ss, get_noc_addr(hub_x, hub_y, slot + kHcSs * kTileBytes), kTileBytes);
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(hub_gather_sem, 1);
+        cb_pop_front(cb_hc_out, pages > 0 ? pages : 1);
+    };
+    // the gather round: an up streamer's x_in tile to slot tile 20 c + j; the zero streamer zeros every other tile of the slot
+    // (from the y view's zero tail, 12 tiles), so that the 4 chips' sum is the gather
+    auto hc_send_x = [&](uint32_t round) {
+        cb_wait_front(cb_hc_out, 1);
+        const uint32_t slot = hc_slot(round);
+        if (hc_up_j != 0xFFFFFFFF) {
+            noc_async_write(
+                get_read_ptr(cb_hc_out),
+                get_noc_addr(hub_x, hub_y, slot + (kHcSlice * chip + hc_up_j) * kTileBytes),
+                kTileBytes);
+        }
+        if (hc_zero) {
+            constexpr uint32_t kZ = 32 - kHcSlice;
+            const uint32_t zeros = cb_base(cb_hc_r16) + kHcYView * 2048 + kHcSlice * kTileBytes;
+            for (uint32_t t = 0; t < Ht;) {
+                if (t == kHcSlice * chip) {
+                    t += kHcSlice;
+                    continue;
+                }
+                const uint32_t end = t < kHcSlice * chip ? kHcSlice * chip : Ht;
+                const uint32_t n = end - t < kZ ? end - t : kZ;
+                noc_async_write(zeros, get_noc_addr(hub_x, hub_y, slot + t * kTileBytes), n * kTileBytes);
+                t += n;
+            }
+        }
+        noc_async_write_barrier();
+        noc_semaphore_inc(hub_gather_sem, 1);
+        cb_pop_front(cb_hc_out, 1);
+    };
+    // one GR read's rounds (the DJ round, the gather round) after the block input's predecessor: the write's y (or x0) is in cb_x
+    auto hc_rounds = [&](uint32_t r0, bool first) {
+        if (!first) {
+            hc_ycopy();
+        }
+        hc_send_dj(r0);
+        take_slots(r0 + 1);
+        hc_send_x(r0 + 1);
+        take_slots(r0 + 2);
+    };
     // the partial of a MoE half: nt tiles from src to tiles t0 .. of this chip's slot, then this core's gather count (groups == 1)
     auto send_tiles = [&](uint32_t round, uint32_t src, uint32_t t0, uint32_t nt) {
         while (hub_slots == 0) {
@@ -424,7 +531,7 @@ void kernel_main() {
         }
     };
     auto moe_half = [&](uint32_t l) {
-        const uint32_t round = 2 * l + 1 + kRound0;
+        const uint32_t round = kHc ? 6 * l + 5 : 2 * l + 1 + kRound0;
         if (kMoeRouter && router_kind != kRouterNone) {
             router_send(l);
         }
@@ -465,7 +572,7 @@ void kernel_main() {
         }
         if (n == 0 && !kMoeShared) {
             // (no expert of this chip: the partial is x on chip 0, else zeros)
-            send_tiles(round, chip == 0 ? cb_base(cb_x) + moe_x_off * kTileBytes : moe_zero, moe_x_off, kMoeOut);
+            send_tiles(round, chip == 0 && !kHc ? cb_base(cb_x) + moe_x_off * kTileBytes : moe_zero, moe_x_off, kMoeOut);
             return;
         }
         const uint32_t cols = (moe_role & 1) ? 2 : 3;
@@ -515,7 +622,14 @@ void kernel_main() {
     for (uint32_t l = 0; l < layers; l++) {
         const bool attn = is_attn(l);
         // mixer half
-        take_slots(2 * l + kRound0);
+        if constexpr (kHc) {
+            if (l > 0) {
+                take_slots(6 * l);  // (the previous layer's y)
+            }
+            hc_rounds(6 * l, l == 0);
+        } else {
+            take_slots(2 * l + kRound0);
+        }
         mark(l, 0);
         cb_wait_front(cb_qkvz_out, groups * kBlk);
         mark(l, 1);
@@ -607,11 +721,16 @@ void kernel_main() {
         // (row groups: the mixers wrote group gr's o at gr * Ot tiles; o_tiles == Ot, see static_assert)
         cb_reserve_back(cb_o_in, kOinPages);
         cb_push_back(cb_o_in, kOinPages);
-        send_partial(2 * l + kRound0);
+        send_partial(kHc ? 6 * l + 2 : 2 * l + kRound0);
         mark(l, 3);
 
         // mlp half
-        take_slots(2 * l + 1 + kRound0);
+        if constexpr (kHc) {
+            take_slots(6 * l + 3);
+            hc_rounds(6 * l + 3, false);
+        } else {
+            take_slots(2 * l + 1 + kRound0);
+        }
         mark(l, 4);
         if constexpr (kMoe) {
             moe_half(l);
@@ -644,8 +763,16 @@ void kernel_main() {
         mark(l, 6);
         cb_reserve_back(cb_act, groups * It);
         cb_push_back(cb_act, groups * It);
-        send_partial(2 * l + 1 + kRound0);
+        send_partial(kHc ? 6 * l + 5 : 2 * l + 1 + kRound0);
         mark(l, 7);
+    }
+    if constexpr (kHc) {
+        // the last block's y into R (compute's final write; its token page after it: the R dump)
+        take_slots(6 * layers);
+        hc_ycopy();
+        cb_wait_front(cb_hc_out, 1);
+        hc_dump_r();
+        cb_pop_front(cb_hc_out, 1);
     }
     if constexpr (lm_head) {
         take_slots(2 * layers + kRound0);

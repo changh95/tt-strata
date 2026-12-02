@@ -64,12 +64,13 @@ FORCE_INLINE void wait_for_room() {
 }
 
 // copy k (of this entry's kind) of the weights
+// (arg0: the entry's 4 runtime args (column count, address, copy stride, copies); default 4 + 4 E, the R2 entries' come later)
 template <uint32_t E>
-FORCE_INLINE void stream_entry(uint32_t bank_id, uint32_t vc, uint32_t slot, uint32_t slots, uint32_t k) {
+FORCE_INLINE void stream_entry(uint32_t bank_id, uint32_t vc, uint32_t slot, uint32_t slots, uint32_t k, uint32_t arg0 = 4 + 4 * E) {
     using En = Entry<E>;
-    const uint32_t n_tiles = get_arg_val<uint32_t>(4 + 4 * E);
-    const uint32_t copies = get_arg_val<uint32_t>(7 + 4 * E);
-    const uint32_t weight_addr = get_arg_val<uint32_t>(5 + 4 * E) + (k % copies) * get_arg_val<uint32_t>(6 + 4 * E);
+    const uint32_t n_tiles = get_arg_val<uint32_t>(arg0);
+    const uint32_t copies = get_arg_val<uint32_t>(arg0 + 3);
+    const uint32_t weight_addr = get_arg_val<uint32_t>(arg0 + 1) + (k % copies) * get_arg_val<uint32_t>(arg0 + 2);
     const uint32_t num_blocks = n_tiles * En::nkb;
     const uint64_t base0 = get_noc_addr_from_bank_id<true>(bank_id, weight_addr, 0);
     const uint64_t base1 = get_noc_addr_from_bank_id<true>(bank_id, weight_addr, 1);
@@ -346,6 +347,65 @@ void kernel_main() {
         }
     }
     volatile tt_l1_ptr uint32_t* route_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_route));
+    // tt-strata P1 R2 (kHc, streamer_common.hpp): runtime args after the MoE ones: the DJ entry's 4 (its column count = this
+    // streamer's units), the up entry's 4 (4 columns on an up streamer, else 0), the gamma tensor (DRAM: per GR copy and hidden tile j
+    // of the chip, its 4 branches' g as bf16 1 x 32 tiles hi_0..3 | lo_0..3 (g = hi + lo), 512 B), the up streamer's hidden tile
+    // (0xFFFFFFFF: none)
+    const uint32_t hc_args =
+        35 + (kMoe ? 5 + 2 * moe_copies + (kMoeShared ? 1 : 0) + (kMoeRouter ? 8 : 0) : 0);
+    uint32_t hc_gamma = 0, hc_up_j = 0xFFFFFFFF, hc_gr_copies = 1;
+    if constexpr (kHc) {
+        hc_gamma = get_arg_val<uint32_t>(hc_args + 8);
+        hc_up_j = get_arg_val<uint32_t>(hc_args + 9);
+        hc_gr_copies = get_arg_val<uint32_t>(hc_args + 7);
+        // the views' zero tails (tiles 20..31 of every branch view, fp32 and bf16, and of the y view; the y view's tail is also the
+        // gather round's zero source), E0 (ones in column 0), the ones row (tiny tile 0 of page 6), the fp32 identity
+        cb_reserve_back(cb_hc_r32, 4);
+        cb_reserve_back(cb_hc_r16, 7);
+        cb_reserve_back(cb_hc_m, 1);
+        volatile tt_l1_ptr uint32_t* r32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hc_r32));
+        volatile tt_l1_ptr uint32_t* r16 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hc_r16));
+        volatile tt_l1_ptr uint32_t* eye = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hc_m));
+        for (uint32_t v = 0; v < 4; v++) {
+            for (uint32_t w = kHcSlice * 32; w < 1024; w++) {  // (fp32: a tiny tile is 32 words)
+                r32[v * 1024 + w] = 0;
+            }
+        }
+        for (uint32_t v = 0; v < 7; v++) {
+            for (uint32_t w = (v == kHcE0 || v == 6) ? 0 : kHcSlice * 16; w < 512; w++) {  // (bf16: a tiny tile is 16 words)
+                r16[v * 512 + w] = 0;
+            }
+        }
+        volatile tt_l1_ptr uint16_t* e0 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_hc_r16) + kHcE0 * 2048);
+        for (uint32_t row = 0; row < 32; row++) {  // (element (row, 0): face (row / 16) * 2, its row row % 16, column 0)
+            e0[((row / 16) * 2) * 256 + (row % 16) * 16] = 0x3f80;
+        }
+        volatile tt_l1_ptr uint16_t* ones = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_hc_r16) + 6 * 2048);
+        for (uint32_t i = 0; i < 32; i++) {
+            ones[i] = 0x3f80;
+        }
+        for (uint32_t w = 0; w < 1024; w++) {
+            eye[w] = 0;
+        }
+        for (uint32_t i = 0; i < 32; i++) {  // (fp32 element (i, i): face (i / 16) * 3, its row and column i % 16)
+            eye[(i / 16) * 3 * 256 + (i % 16) * 16 + i % 16] = 0x3f800000;
+        }
+        cb_push_back(cb_hc_r32, 4);
+        cb_push_back(cb_hc_r16, 7);
+        cb_push_back(cb_hc_m, 1);
+    }
+    // one GR's weights in consumption order: its DJ units (copy gr % copies), then an up streamer's 4 up columns and its gamma tiles
+    auto hc_stream = [&](uint32_t gr) {
+        stream_entry<kHcDJ>(bank_id, vc, slot, slots, gr, hc_args);
+        if (hc_up_j != 0xFFFFFFFF) {
+            stream_entry<kHcUp>(bank_id, vc, slot, slots, gr, hc_args + 4);
+            const InterleavedAddrGen<true> gamma{.bank_base_address = hc_gamma, .page_size = 8 * 64};
+            cb_reserve_back(cb_hc_g, 8);
+            noc_async_read(gamma.get_noc_addr((gr % hc_gr_copies) * kHcSlice + hc_up_j), get_write_ptr(cb_hc_g), 8 * 64);
+            noc_async_read_barrier();
+            cb_push_back(cb_hc_g, 8);
+        }
+    };
     auto router_issue = [&](uint32_t l) {  // (the unit of layer copy l % copies: kRouterKt tiles, contiguous in this bank)
         cb_reserve_back(cb_moe_ring2, kRouterKt);
         const uint32_t l1 = get_write_ptr(cb_moe_ring2);
@@ -367,6 +427,9 @@ void kernel_main() {
     uint32_t g = 0, a = 0;  // GDN / attention layers so far
     for (uint32_t l = 0; l < layers; l++) {
         prio_layer = l;
+        if constexpr (kHc) {
+            hc_stream(2 * l);  // (the mixer's GR)
+        }
         if (is_attn(l)) {
             stream_entry<kQkvg>(bank_id, vc, slot, slots, a++);
         } else {
@@ -428,6 +491,9 @@ void kernel_main() {
             router_issue(l);  // (after the conv reads' barrier: the column arrives during the out-projection's stream)
         }
         stream_entry<kOut>(bank_id, vc, slot, slots, l);
+        if constexpr (kHc) {
+            hc_stream(2 * l + 1);  // (the MLP's GR)
+        }
         mark(l, 1);
         if constexpr (kMoeRouter) {
             if (moe_code == 3) {

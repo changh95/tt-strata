@@ -160,24 +160,89 @@ def chip_sum(f) -> torch.Tensor:
     return sum(_hilo(f(slice(c * SLICE, (c + 1) * SLICE))) for c in range(CHIPS))
 
 
-def hc_read_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
-    """The read of one GR from R [4, 2560] fp32 as layout A computes it: (h [HIDDEN-padded later by the caller: 2560] bf16, a [4] or
-    None, P_sum). fp32_slots: the per-chip partials P unrounded (the fp32-slot fallback)."""
+# ---- R2 D1: the device's own scheme (streamer_compute.cpp hc_ss / hc_dj / hc_post / hc_write; no fp32 1 x 32 tiles) ------------------
+# ss: per chip from bf16(R) (squares exact in fp32, the 32 x 32 container's column sums packed bf16, their sum packed bf16), one bf16
+#     value per chip and branch in the slot's tile SS_TILE, the hub's pair sums in fp32, bf16 out
+# u:  bf16(R_b,j) g_b,j r_b with g = hi + lo (two bf16 tiles), all fp32 on the SFPU; x_in = bf16(((G_0 u_0 + G_1 u_1) + G_2 u_2) + G_3 u_3)
+# Not mirrored (each < 2^-10 relative): fp32 operands of the HiFi4 matmuls (the squares, diag(r_b)) enter SrcA as tf32.
+TILES, SS_TILE = 96, 44                          # the hub vector's 1 x 32 tiles; the DJ round's ss tile (P_b,t at tile 11 b + t)
+
+
+def _ss_columns() -> torch.Tensor:
+    """The 32 x 32 container column of each of a chip's 640 elements of a branch view (1 x 32 tile k at bytes 64 k: element e at byte
+    2 e = face e // 256, face row (e % 256) // 16, face column e % 16; faces 1 and 3 are columns 16..31)."""
+    e = torch.arange(SLICE)
+    return 16 * ((e // 256) % 2) + e % 16
+
+
+_SS_COL = _ss_columns()
+
+
+def ss_device(R16: torch.Tensor) -> torch.Tensor:
+    """One chip's ss_b as its ss streamer computes it (hc_ss) from its bf16 R slice [4, 640]: bf16 [4]."""
+    sq = R16.double().pow(2)
+    cs = torch.zeros(B, 32, dtype=torch.float64).index_add_(1, _SS_COL, sq)
+    return bf16(bf16(cs.float()).double().sum(-1).float())
+
+
+def hub_sum(parts: list) -> torch.Tensor:
+    """The hub's sum of the chips' bf16 slots (hub_compute.cpp: pairs in fp32 DEST, bf16 out)."""
+    return bf16((parts[0].float() + parts[1].float()) + (parts[2].float() + parts[3].float()))
+
+
+def gamma_device(g: torch.Tensor) -> torch.Tensor:
+    """g as the streamers hold it: hi + lo, two bf16 tiles (ResidentModel's gamma tensor)."""
+    hi = bf16(g)
+    return hi + bf16(g.float() - hi)
+
+
+def dj_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
+    """The DJ round from R [4, 2560] fp32: (P [4, 352], ss [4]) as the hub publishes them. fp32_slots: the unrounded fallback (P's
+    partials fp32, ss exact through hi / lo)."""
     in0 = act7(R)
-    P = torch.zeros(B, DJ_COLS)
+    parts = []
     for c in range(CHIPS):
         S = slice(c * SLICE, (c + 1) * SLICE)
         Pc = torch.einsum("bj,bjn->bn", in0[:, S].double(), gw["dj"][:, S].double()).float()
-        P = P + (Pc if fp32_slots else bf16(Pc))
-    P = P if fp32_slots else bf16(P)
-    ss = chip_sum(lambda S: R[:, S].double().pow(2).sum(-1).float())
-    r = torch.rsqrt(ss / H + EPS)
-    DJ = (r[:, None] * P).sum(0)
+        parts.append(Pc if fp32_slots else bf16(Pc))
+    if fp32_slots:
+        return sum(parts), chip_sum(lambda S: R[:, S].double().pow(2).sum(-1).float())
+    ss = hub_sum([ss_device(bf16(R[:, c * SLICE:(c + 1) * SLICE])) for c in range(CHIPS)])
+    return hub_sum(parts), ss
+
+
+def post_device(R: torch.Tensor, P: torch.Tensor, ss: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
+    """The post-op on the DJ round's sums (hc_post): (x_in [2560] bf16, a [4] or None, L [320] bf16, r [4])."""
+    r = torch.rsqrt(ss.float() / H + EPS)
+    DJ = (r[:, None] * P.float()).sum(0)
     L = bf16(F.silu(DJ[:RANK]))
     a = 2 * torch.sigmoid(DJ[RANK:RANK + B]) if gw["inject"] else None
     G = torch.sigmoid(torch.einsum("k,kbj->bj", act7(L).double(), gw["up"].double()).float())
-    u = bf16(R * r[:, None] * gw["gamma"])
-    return bf16((G * u).sum(0)), a, P
+    if fp32_slots:
+        return bf16((G * bf16(R * r[:, None] * gw["gamma"])).sum(0)), a, L, r
+    u = bf16(R) * gamma_device(gw["gamma"]) * r[:, None]
+    Gu = G * u
+    return bf16(((Gu[0] + Gu[1]) + Gu[2]) + Gu[3]), a, L, r
+
+
+def hc_read_device(R: torch.Tensor, gw: dict, fp32_slots: bool = False) -> tuple:
+    """The read of one GR from R [4, 2560] fp32 as layout A computes it: (x_in [2560] bf16, a [4] or None, P [4, 352])."""
+    P, ss = dj_device(R, gw, fp32_slots)
+    x, a, _, _ = post_device(R, P, ss, gw, fp32_slots)
+    return x, a, P
+
+
+def dj_vector(P: torch.Tensor, ss: torch.Tensor) -> torch.Tensor:
+    """The DJ round's hub vector [3072] (P_b,t at tile 11 b + t, ss_b at tile SS_TILE column b; the device's tiles 45.. are stale)."""
+    v = torch.zeros(TILES * 32)
+    v[: B * DJ_COLS] = P.float().reshape(-1)
+    v[SS_TILE * 32: SS_TILE * 32 + B] = ss.float()
+    return v
+
+
+def dj_unpack(v: torch.Tensor) -> tuple:
+    """(P [4, 352], ss [4]) from a DJ round's hub vector."""
+    return v[: B * DJ_COLS].reshape(B, DJ_COLS).float(), v[SS_TILE * 32: SS_TILE * 32 + B].float()
 
 
 def hc_write_device(R: torch.Tensor, a: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
@@ -229,23 +294,33 @@ class HcRef:
         self.R, self.e = None, None
         self.hist = [torch.zeros(B, H) for _ in range((PLE_TAPS - 1) * PLE_DIL)]
         self.trace = []                                   # (layer, block, x_in, a) of the last step
+        self.log = []                                     # the last step's rounds (r2_check device): read / write dicts, in order
 
     def start(self, x0: torch.Tensor):
         self.R = x0[:H].float()[None].repeat(B, 1)        # every branch = the token embedding (tt/model.py:333)
         self.trace = []
+        self.log = [dict(kind="start", R=self.R.clone())]
 
     def read(self, l: int, block: str, width: int) -> tuple:
         if l == PLE_LAYER and block == "attn" and self.ple_w is not None:
             self.R, nc = ple_device_step(self.R, self.e, self.ple_w, self.hist)
             self.hist = self.hist[1:] + [nc]
-        x, a, _ = hc_read_device(self.R, self.grs[(l, block)], self.fp32_slots)
+        gw = self.grs[(l, block)]
+        P, ss = dj_device(self.R, gw, self.fp32_slots)
+        x, a, _, r = post_device(self.R, P, ss, gw, self.fp32_slots)
         self.trace.append((l, block, x, a))
+        self.log.append(dict(kind="read", l=l, block=block, R=self.R.clone(), P=P, ss=ss, x=x, a=a, r=r))
         h = torch.zeros(width)
         h[:H] = x
         return h, a
 
     def write(self, a: torch.Tensor, y: torch.Tensor):
         self.R = hc_write_device(self.R, a, y)
+        self.log.append(dict(kind="write", y=bf16(y[:H]), R=self.R.clone()))
+
+    def halves(self) -> list:
+        """R at the step start and after every write ([4, 2560] each): the rows of ResidentModel.hc_r()."""
+        return [e["R"] for e in self.log if e["kind"] in ("start", "write")]
 
     def final(self, width: int) -> torch.Tensor:
         x, _, _ = hc_read_device(self.R, self.final_w, self.fp32_slots)
