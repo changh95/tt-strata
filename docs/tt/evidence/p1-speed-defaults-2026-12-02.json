@@ -1,0 +1,90 @@
+{
+ "date": "2026-12-02",
+ "stage": "P1: speed with the serving defaults on the packed-routing build",
+ "config": "strata-data/run-configs/t2-qwen-pack-mtp4.json (Q2_0 pack, its start-up records, MTP 4, prefill slab 2048) with STRATA_TT_METAL=strata-deps/tt-metal-p1 (the pin + tt/patches/p1-packed-routing)",
+ "cmd": "tt/tools/engine_speed.py run --prompts strata-data/ref/speed-prompts-code-review.jsonl --gen 256 (greedy, 2 prompts per length); tt/tools/speed_report.py",
+ "rows": [
+  {
+   "variant": "s5-p1-default",
+   "name": "code-review-1000-r0",
+   "length": 1000,
+   "prompt_tps": 687.2,
+   "output_tps": 68.84,
+   "generated": 256,
+   "drafts": "174/332",
+   "temp_max_c": 65.337,
+   "aiclk_min_mhz": 1343.0,
+   "cpu_max_c": 85.5
+  },
+  {
+   "variant": "s5-p1-default",
+   "name": "code-review-1000-r1",
+   "length": 1000,
+   "prompt_tps": 682.4,
+   "output_tps": 61.59,
+   "generated": 256,
+   "drafts": "162/372",
+   "temp_max_c": 65.466,
+   "aiclk_min_mhz": 1343.0,
+   "cpu_max_c": 85.625
+  },
+  {
+   "variant": "s5-p1-default",
+   "name": "code-review-4000-r0",
+   "length": 4000,
+   "prompt_tps": 1030.8,
+   "output_tps": 57.44,
+   "generated": 256,
+   "drafts": "160/384",
+   "temp_max_c": 65.978,
+   "aiclk_min_mhz": 1337.0,
+   "cpu_max_c": 85.75
+  },
+  {
+   "variant": "s5-p1-default",
+   "name": "code-review-4000-r1",
+   "length": 4000,
+   "prompt_tps": 1045.5,
+   "output_tps": 68.75,
+   "generated": 256,
+   "drafts": "178/320",
+   "temp_max_c": 66.363,
+   "aiclk_min_mhz": 1343.0,
+   "cpu_max_c": 85.75
+  },
+  {
+   "variant": "s5-p1-default",
+   "name": "code-review-32000-r0",
+   "length": 32055,
+   "prompt_tps": 1822.2,
+   "output_tps": 62.68,
+   "generated": 256,
+   "drafts": "168/352",
+   "temp_max_c": 68.157,
+   "aiclk_min_mhz": 1331.0,
+   "cpu_max_c": 85.75
+  },
+  {
+   "variant": "s5-p1-default",
+   "name": "code-review-32000-r1",
+   "length": 32056,
+   "prompt_tps": 1815.5,
+   "output_tps": 58.77,
+   "generated": 256,
+   "drafts": "161/376",
+   "temp_max_c": 68.926,
+   "aiclk_min_mhz": 1312.0,
+   "cpu_max_c": 85.875
+  }
+ ],
+ "summary": {
+  "1K": "prompt 682-687, output 61.6-68.8 tok/s",
+  "4K": "prompt 1,031-1,046, output 57.4-68.8",
+  "32K": "prompt 1,816-1,822, output 58.8-62.7",
+  "drafts": "43-52% of MTP drafts accepted",
+  "vs_stage1_base": "prompt 711 / 1,011 / 1,359 and output 38 / 36 / 36 (original checkpoint, no MTP, no slab, pinned build)",
+  "vs_stop_line": "prompt 1,578 / 4,825 / 5,692 and output 170 at every length: prompt 43% / 22% / 32%, output about 37%"
+ },
+ "thermal": "started below 50 C; chips up to 68.9 C, AICLK 1312-1343 MHz under load, no trip; CPU Tctl up to 85.9 C",
+ "note": "the MTP agreement with the MTP-off stream is not part of this run (G7 reports it: 31/50 GSM8K answers identical)"
+}
