@@ -76,7 +76,10 @@ def test_the_streams_name_their_decode_and_write_keeps_the_resident_records_apar
     assert PR.streams_decode({"engine_args": ["--pack", "/p"], "streams": s}) == "demo"
     tsv = _tsv(tmp_path, s)
     for decode, name, rc in (("resident", "pack-q2_0-resident-greedy-records.jsonl", 0), ("resident", "pack-q2_0-greedy-records.jsonl", 1),
-                             ("demo", "pack-q2_0-greedy-records.jsonl", 0), ("demo", "pack-q2_0-resident-greedy-records.jsonl", 1)):
+                             ("demo", "pack-q2_0-greedy-records.jsonl", 0), ("demo", "pack-q2_0-resident-greedy-records.jsonl", 1),
+                             ("resident-mtp", "pack-q2_0-resident-mtp-greedy-records.jsonl", 0),
+                             ("resident-mtp", "pack-q2_0-resident-greedy-records.jsonl", 1),
+                             ("resident", "pack-q2_0-resident-mtp-greedy-records.jsonl", 1)):
         streams = tmp_path / f"streams-{decode}.json"
         streams.write_text(json.dumps({"engine_args": [], "decode": decode, "streams": s}))
         check = tmp_path / "check.json"

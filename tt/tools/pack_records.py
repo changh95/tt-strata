@@ -212,10 +212,12 @@ def main(argv: list[str]) -> int:
         print("pack_records: a repeat round gave other tokens (streams' repeat_identical): no records written", file=sys.stderr)
         return 1
     decode = streams_decode(doc)
-    resident_name = "-resident-" in Path(ns.out).name
-    if (decode == "resident") != resident_name:
-        print(f"pack_records: the streams come from the {decode} decode, the name {Path(ns.out).name} says "
-              f"{'resident' if resident_name else 'demo'} (pack-<tier>-resident-greedy-records.jsonl for the resident path)", file=sys.stderr)
+    name = Path(ns.out).name                           # the records' path names their decode (tt/serve/make_run_config.py pack_records_default)
+    name_decode = "resident-mtp" if "-resident-mtp-" in name else "resident" if "-resident-" in name else "demo"
+    if decode != name_decode:
+        print(f"pack_records: the streams come from the {decode} decode, the name {name} says {name_decode} "
+              f"(pack-<tier>-resident-greedy-records.jsonl for the resident path, pack-<tier>-resident-mtp-greedy-records.jsonl with MTP)",
+              file=sys.stderr)
         return 1
     Path(ns.out).write_text("\n".join(record_line(s) for s in streams) + "\n")
     print(f"pack_records: {len(streams)} records of the {decode} decode -> {ns.out}")
