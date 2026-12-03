@@ -332,9 +332,15 @@ decode's tie and ulp tolerance, and the reused count must be reported.
     the server keeps only the INFO pairs that come before READY (`serve/server.py:1238-1241`) and skips later INFO lines (`:3094`).
 - **Start-up replay (G5):** it runs through the resident path. The gate defaults to `report`, because the resident's greedy tokens are
   not the demo's bit for bit.
-  - The resident path's records are made like a pack's: `tt/tools/pack_records.py device -- --decode resident ...` streams through the
-    resident path, then `items`, Ref A', `check` (the 0.25-nat near-tie rule; it must pass) and `write`.
+  - The resident path's records are made like a pack's: `tt/tools/pack_records.py device --repeat 2 -- --decode resident ...` streams through
+    the resident path twice in one process (any difference: no records), then `items`, Ref A', `check` (the 0.25-nat near-tie rule; it must
+    pass) and `write` (queue script: `records-resident.sh device`, then `cpu`).
   - With `--replay-records` set to those records and `--replay-gate require`, the start-up checks determinism and quality.
+  - **The records belong to one resident build** (lead, 2026-12-03). The build is the KCB / worker-L1 N, the compile flags (O3 or Os per part),
+    the persistent L1 arena layout and the kernels. N also sizes the weight ring, and so the read blocking and the accumulation order.
+    - Any change to these is made together with new records (`--repeat 2`, Ref A' `check`, `write`).
+    - Otherwise every start replays records of the old build against the new one, and `require` stops at the first token that differs.
+    - The serving default and the records are at N = 32 (`pack-q2_0-resident-greedy-records.jsonl`, made by queue73).
 - **INFO (/health):** `decode=resident`, `kcb_extra_kb`, `worker_l1`, `qsa_buckets`, `prefix_reuse=off`, and the resident's own pairs as `resident_*`.
   DONE keeps its nine fields, with drafts 0 0 and reused 0. `plan()` returns 0, so there is no RESUME.
 - **Tests:**
