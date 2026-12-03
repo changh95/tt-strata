@@ -28,6 +28,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "streamer_common.hpp"
 #include "active_rows.hpp"
+#include "r7_trace.hpp"  // (R7.1 incident 2: the watcher hang probe)
 
 using namespace resident;
 
@@ -317,6 +318,7 @@ void kernel_main() {
 
     volatile tt_l1_ptr uint32_t* ts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ts_addr);
     auto mark = [&](uint32_t l, uint32_t e) {
+        R7_TRACE(3, l, e);
         if (ts_addr) {
             ts[l * kTsWords + e] = *clk;
             ts[l * kTsWords + 4 + e] = stall_cycles;

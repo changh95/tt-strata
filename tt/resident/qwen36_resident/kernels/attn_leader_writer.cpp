@@ -21,6 +21,7 @@
 #include "attn_common.hpp"
 #include "qsa_xchg.hpp"
 #include "active_rows.hpp"
+#include "r7_trace.hpp"  // (R7.1 incident 2: the watcher hang probe)
 
 using namespace resident_attn;
 
@@ -89,11 +90,13 @@ void kernel_main() {
     volatile uint32_t* clk = reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
     // (row groups: the timeline is per iteration instead, mark_it: 8 words per (layer, user) iteration)
     auto mark_it = [&](uint32_t it, uint32_t k) {
+        R7_TRACE(6, it, 0x80 | k);
         if (groups > 1 && ts_addr) {
             ts[it * 8 + k] = *clk;
         }
     };
     auto mark = [&](uint32_t l, uint32_t i) {
+        R7_TRACE(6, l, i);
         if (groups == 1 && ts_addr) {
             ts[l * 8 + i] = *clk;
         }

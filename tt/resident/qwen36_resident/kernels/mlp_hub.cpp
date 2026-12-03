@@ -87,6 +87,7 @@
 #include "sampling.hpp"
 #include "qsa_xchg.hpp"
 #include "active_rows.hpp"
+#include "r7_trace.hpp"  // (R7.1 incident 2: the watcher hang probe)
 
 constexpr uint32_t num_chips = get_compile_time_arg_val(0);
 constexpr uint32_t chip = get_compile_time_arg_val(1);
@@ -471,6 +472,7 @@ void kernel_main() {
     }
     volatile uint32_t* clk = reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
     auto mark = [&](uint32_t l, uint32_t i) {
+        R7_TRACE(1, l, i);
         if (ts != nullptr) {
             ts[l * kHubTs + i] = *clk;
         }

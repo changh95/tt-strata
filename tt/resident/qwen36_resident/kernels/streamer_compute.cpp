@@ -37,6 +37,7 @@
 #include "api/compute/bcast.h"
 #include "streamer_common.hpp"
 #include "active_rows.hpp"
+#include "r7_trace.hpp"  // (R7.1 incident 2: the watcher hang probe)
 
 using namespace resident;
 
@@ -1047,6 +1048,7 @@ FORCE_INLINE void hc_face_mul(uint32_t i0, uint32_t i1, uint32_t o) {
 uint32_t hc_ts_row = 0;
 FORCE_INLINE void hc_mark(uint32_t w) {
     PACK(({
+        R7_TRACE(5, 0, w);
         if (hc_ts_row) {
             ckernel::tensix_sync();
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hc_ts_row)[26 + w] =
@@ -2029,6 +2031,7 @@ void kernel_main() {
     // of the packer (the router's matmul looked 0.2 us long)
     auto mark = [&](uint32_t l, uint32_t i) {
         PACK(({
+            R7_TRACE(4, l, i);
             if (ts_addr) {
                 ckernel::tensix_sync();
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ts_addr)[l * kTsWords + 16 + i] =

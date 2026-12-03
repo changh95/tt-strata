@@ -542,8 +542,10 @@ def verify2(ns) -> dict:
                               hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd))
         # (R7.1: the 1-row decode beside it, the same weights and MoE tensors, fed the accepted tokens only: each verify row must equal
         # its 1-row step bit for bit — row 0 the step at p, row 1 (an accepted draft) the step at p + 1)
-        one = ResidentModel(mesh, d, w, State(d, len(inp.gdn_layers), 1, 0, ns.max_pos, zero=True), layers, interval,
-                            lm_head=bool(V), moe=moe, hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd))
+        # (--alone: the verify model only — incident 2026-12-03 (2) splits its two suspects: the 2-row path, two programs on one mesh)
+        one = None if getattr(ns, "alone", False) else ResidentModel(
+            mesh, d, w, State(d, len(inp.gdn_layers), 1, 0, ns.max_pos, zero=True), layers, interval,
+            lm_head=bool(V), moe=moe, hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd))
         exact = dict(rows=[0, 0], equal=[0, 0])
 
         def one_step(q):
@@ -587,7 +589,7 @@ def verify2(ns) -> dict:
             else:
                 a = 1
             # (bit equality per row against the 1-row decode: every half's R dump, the logits, the argmax)
-            for k in range(1 + a):
+            for k in range(1 + a if one is not None else 0):
                 R1, lg1, am1 = one_step(p + k)
                 eq = dict(R=[bool(torch.equal(R_dev[h, k], R1[h])) for h in range(R1.shape[0])])
                 if V:
@@ -1437,6 +1439,7 @@ def main(argv=None) -> int:
     ap.add_argument("--grid-x", type=int, default=11, help="host-build / --fake: the fake mesh's logical grid width")
     ap.add_argument("--router", action="store_true", help="timing: R2 D4, the pack layers' router on device (r3_check timing --router's skeleton)")
     ap.add_argument("--moe", action="store_true", help="verify2: R7.1(b), the layers' real MoE on the 2 rows (router on device, routed experts)")
+    ap.add_argument("--alone", action="store_true", help="verify2: the verify model only (no 1-row model beside it: no bit-equality check)")
     ap.add_argument("--qsa", action="store_true", help="device: R4.1, the attention layer is checkpoint layer 3's QSA (dense below 2,048 tokens)")
     ap.add_argument("--max-pos", type=int, default=256, help="device: the State's (and the QSA caches') context")
     ap.add_argument("--vocab", type=int, default=248320, help="r5: the LM head's vocab rows (248,320: all)")

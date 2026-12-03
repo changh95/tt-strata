@@ -44,6 +44,7 @@
 // tt-strata (P1 R1): sigmoid(z) output gate for Qwen3.8-Flash-Next (model.py gdn_out_sigmoid); silu(z) for the 27B
 constexpr bool kOutSigmoid = get_named_compile_time_arg_val("gdn_out_sigmoid") != 0;
 #include "active_rows.hpp"
+#include "r7_trace.hpp"  // (R7.1 incident 2: the watcher hang probe)
 
 namespace {
 
@@ -397,6 +398,7 @@ void kernel_main() {
     uint32_t it = 0;
     auto mark = [&](uint32_t k) {
         PACK(({
+            R7_TRACE(9, it, k);
             if (ts_addr && it < 64) {
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ts_addr)[it * 16 + k] =
                     *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);

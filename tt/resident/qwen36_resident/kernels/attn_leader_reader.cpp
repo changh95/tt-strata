@@ -19,6 +19,7 @@
 #include "attn_common.hpp"
 #include "active_rows.hpp"
 #include "attn_rows.hpp"
+#include "r7_trace.hpp"  // (R7.1 incident 2: the watcher hang probe)
 
 using namespace resident_attn;
 
@@ -83,6 +84,7 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* ts = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ts_addr);
     volatile uint32_t* clk = reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
     auto mark = [&](uint32_t l, uint32_t i) {
+        R7_TRACE(7, l, i);
         if (ts_addr) {
             ts[l * 8 + i] = *clk;
         }
