@@ -415,7 +415,12 @@ constexpr uint32_t kSlotW = 264;
 constexpr uint32_t kSelHist = 0, kSelList = kSelSlots * kSlotW, kSelTot = kSelList + kTopK, kSelGt = kSelTot + kBins;
 constexpr uint32_t kSelMsg = kSelGt + kSelSlots;
 constexpr uint32_t kMsgB1 = 0, kMsgT = 1, kMsgQuota = 2, kMsgOff = 2 + kSelSlots, kMsgWords = 4 + 2 * kSelSlots;
-constexpr uint32_t kSelLeadWords = kSelMsg + kMsgWords;
+// R4.3d (named arg qsa_cs, qsa_xchg.hpp): the chip-split exchange's areas on the leader — the hub's four entries of a round (kSelX),
+// this chip's entry staged (kSelEnt), the assembled list (kSelFull); semaphore sem_selx counts the hub's rounds
+constexpr bool kQsaCs = kQsa && get_named_compile_time_arg_val("qsa_cs") != 0;
+constexpr uint32_t sem_selx = get_named_compile_time_arg_val("sem_selx");
+constexpr uint32_t kSelX = (kSelMsg + kMsgWords + 15) & ~15u, kSelEnt = kSelX + 4 * 528, kSelFull = kSelEnt + 528;
+constexpr uint32_t kSelLeadWords = kSelFull + kTopK;
 constexpr uint32_t kSelWList = 256, kSelWWords = kSelWList + kTopK;
 constexpr uint32_t cb_selbuf = 39;
 static_assert(!kQsa || kChunkWorkers + 1 == kSelSlots, "R4.2b: 31 chunk workers and the tail");

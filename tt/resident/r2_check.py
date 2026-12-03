@@ -498,6 +498,14 @@ def d1_model(mesh, ns, inp: SimpleNamespace, zero_gdn_out: bool = False):
                 keep = torch.zeros(P0 // 4, dtype=torch.bool)
                 keep[torch.randperm(P0 // 4, generator=g)[:nz]] = True
                 comp[~keep] = 0
+            tb = getattr(ns, "qsa_tie_boundary", 0)
+            if tb:  # (R4.3d: tb equal compressed rows — equal scores — around chip 2's first block b of the chip-split, 200 rows at twice
+                # theirs below b - tb, the rest 2^-8 as large: the ties at the threshold straddle chips 1 and 2; exact in bf16)
+                b = 32 * (2 * ((P0 // model_mod.QRATIO) // 32) // d.n)
+                r = comp[0].clone()
+                comp = comp * 2**-8
+                comp[b - tb // 2: b + tb // 2] = r
+                comp[torch.randperm(b - tb, generator=g)[:200]] = 2 * r
             ring = model_mod.bf16(torch.randn(4, model_mod.QID, generator=g))
             for c in range(len(st.comp)):
                 for chip in range(d.n):
@@ -543,7 +551,7 @@ def device(ns) -> dict:
     import fn_hc
     import fn_moe as M
     from r3_check import moe_mlp_fn, time_model
-    from qwen36_resident.model import QRATIO, QSA_INPLACE, qsa_comp_row, torch_step
+    from qwen36_resident.model import QRATIO, QSA_CHIPSPLIT, QSA_CS_MIN_BLOCKS, QSA_INPLACE, qsa_comp_row, torch_step
     inp = d1_inputs(ns)
     layers = interval = inp.layers
     grs, lays, routes, x0s = inp.grs, inp.lays, inp.routes, inp.x0s
@@ -623,6 +631,15 @@ def device(ns) -> dict:
                 sc = model.qsa_scores()[:, 0]
                 nb = refs["exact"].qsa_last[(0, 0)]["complete"]
                 row["qsa_scores_complete"] = nb
+                if QSA_CHIPSPLIT and nb > QSA_CS_MIN_BLOCKS:
+                    # (R4.3d: chip c scored only its quarter of the tile rows 0 .. Rw - 1, the last chip the tail row Rw: the four parts
+                    # merged, then checked as one chip's scores were)
+                    Rw, n = (pos // QRATIO) // 32, d.n
+                    m = sc[n - 1].clone()
+                    for c in range(n - 1):
+                        m[32 * (c * Rw // n): 32 * ((c + 1) * Rw // n)] = sc[c, 32 * (c * Rw // n): 32 * ((c + 1) * Rw // n)]
+                    sc = m.unsqueeze(0).expand(n, -1)
+                    row["qsa_chip_split"] = True
                 row["qsa_scores_chips_equal"] = bool((sc[:, :nb] == sc[:1, :nb]).all())
                 # (R4.2c: the scores exist only for a sparse step — more than 512 complete blocks)
                 for k in ("exact", "lofi", "lofi_tf32") if nb > 512 else ():
@@ -644,6 +661,18 @@ def device(ns) -> dict:
                         threshold=thr, at_threshold=int((sc[0, :nb].float() == thr).sum()),
                         above=int((sc[0, :nb].float() > thr).sum()),
                         missing=sorted(set(want) - set(lst[0].tolist()))[:8], extra=sorted(set(lst[0].tolist()) - set(want))[:8])
+                    if row.get("qsa_chip_split"):  # (R4.3d: the listed blocks per chip quarter, the tail row with the last chip)
+                        Rw, n = (pos // QRATIO) // 32, d.n
+                        e = [32 * (c * Rw // n) for c in range(n)] + [nb]
+                        row["qsa_list"]["per_chip"] = [int(((lst[0] >= e[c]) & (lst[0] < e[c + 1])).sum()) for c in range(n)]
+                        row["qsa_list"]["at_threshold_per_chip"] = [
+                            int((sc[0, e[c]:e[c + 1]].float() == thr).sum()) for c in range(n)]
+                        rs = refs["exact"].qsa_last[(0, 0)]  # (the exact reference's own: its chosen blocks and ties per chip quarter)
+                        rch, rsc = torch.as_tensor(rs["chosen"]).long(), rs["scores"].float()
+                        rthr = float(rsc[:nb].topk(512).values[-1])
+                        row["qsa_list"]["ref_exact_per_chip"] = [int(((rch >= e[c]) & (rch < e[c + 1])).sum()) for c in range(n)]
+                        row["qsa_list"]["ref_exact_at_threshold_per_chip"] = [
+                            int((rsc[e[c]:e[c + 1]] == rthr).sum()) for c in range(n)]
                     # (R4.2c: the device's list against the references' own choice, on their scores)
                     for k in ("exact", "lofi"):
                         ch = set(refs[k].qsa_last[(0, 0)]["chosen"].tolist())
@@ -878,6 +907,25 @@ def hc_timeline(model, layers: int, tick_us: float, ple: bool = False) -> dict:
                         segs[p].append(dt * tick_us)
         out[f"hub_{name}"] = {p: med(v) for p, v in segs.items()}
     out["hc_steps_note"] = "write_us counts from compute mark (l, 0): it includes the wait for the y round"
+    # (R4.3d, mlp_hub.cpp qsa_phase — the chip-split selection's exchange, QSA layers 1.. only, when it ran: words 6, 7 of the layer's
+    # x_in round, then 6, 7 of its y round = the leader's round-1 entry in, rounds 1, 2, 3 relayed back to the leader): scores = x_in
+    # multicast -> the leader's first entry (q, the scores, round 1's histograms); round1 its exchange; round2 B1's broadcast, the slots'
+    # second histograms and that exchange; round3 the chip lists' exchange)
+    qx = {p: [] for p in ("scores_us", "round1_us", "round2_us", "round3_us")}
+    for c in range(model.d.n):
+        for l in range(1, layers):
+            if (l + 1) % model.interval:
+                continue
+            r1 = hc_r0(l, ple) + 1
+            w = [int(hub[c, r1, 4]), int(hub[c, r1, 6]), int(hub[c, r1, 7]), int(hub[c, r1 + 1, 6]), int(hub[c, r1 + 1, 7])]
+            if not all(w[1:]):
+                continue
+            for m, p in enumerate(qx):
+                dt = (w[m + 1] - w[m]) % 2**32
+                if dt < 2**31:
+                    qx[p].append(dt * tick_us)
+    if any(qx.values()):
+        out["hub_qsa_xchg"] = {p: med(v) for p, v in qx.items()}
     return out
 
 
@@ -1088,6 +1136,8 @@ def main(argv=None) -> int:
                     help="demo-rows: qsa_demo_rows.py's file (unit-rms inputs)")
     ap.add_argument("--qsa-nonzero-blocks", type=int, default=0,
                     help="device, with --start-pos: R4.2b, only this many complete blocks keep nonzero compressed keys (ties at 0)")
+    ap.add_argument("--qsa-tie-boundary", type=int, default=0,
+                    help="device: R4.3d, that many equal compressed rows around chip 2's first block (ties straddling the chip-split)")
     ap.add_argument("--start-pos", type=int, default=0,
                     help="device: R4.1b, the first position (the KV rows below it random, the GDN state zero): > 32 runs the chunk workers")
     ap.add_argument("--ple", action="store_true", help="device / timing: R2 D3, the PLE at layer 1 (device: the pack's, e from the stub lookup)")

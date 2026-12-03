@@ -163,6 +163,11 @@ QSA_INPLACE = MODEL == "flashnext" and os.environ.get("RESIDENT_QSA_INPLACE", "0
 # (every chip all 4 heads: R4.2 scores the blocks locally, no cross-chip sum), the raw-key ring and the compressed index cache per layer
 # copy, kernels/attn_common.hpp kIt / kIqT)
 QID, QRATIO, QIH = 128, 4, 4
+# (R4.3d: chip-split scoring from more than 8,192 complete blocks, kernels/qsa_xchg.hpp; RESIDENT_QSA_CHIPSPLIT=0 turns it off)
+QSA_CHIPSPLIT = QSA_INPLACE and os.environ.get("RESIDENT_QSA_CHIPSPLIT", "1") != "0"
+QSA_CS_MIN_BLOCKS = 8192  # (qsa_xchg::kCsMinBlocks: the split runs with more complete blocks than this)
+QSA_XWORDS = 3 * 4 * 528 + 16  # (qsa_xchg::kXWords)
+QSA_SELX = 9328  # (attn_common.hpp kSelX: the leader's receive area in its selection buffer, words)
 QTOPK = 512  # (R4.2c: the selected blocks of a sparse step)
 QSCALE = float(torch.tensor(QID**-0.5).bfloat16())  # (R4.2a: the block scores' scale as the kernels hold it, bf16)
 K_DT = ttnn.bfloat16 if QSA_INPLACE else (ttnn.bfloat4_b if K_BFP4 else ttnn.bfloat8_b)
@@ -1731,8 +1736,14 @@ class ResidentModel:
             # (R4.2b, kernels/attn_common.hpp kTopK: the leader's selection buffer (kSelLeadWords, rounded), the workers' receive
             # buffer (kSelWWords), the block list's debug buffer (DRAM, a 512-word page per copy); a participant's scores: its
             # tile rows at most — the 31 chunk workers share (C / 4) / 32 rows)
-            self.qsa_sel_lead_t = l1(
-                torch.zeros(1, 9344, dtype=torch.int32), lead_grid, [1, 9344], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            self.qsa_sel_lead_t = l1(  # (R4.3d: + the exchange's areas, attn_common.hpp kSelLeadWords = 12,480)
+                torch.zeros(1, 12480, dtype=torch.int32), lead_grid, [1, 12480], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            # (R4.3d: the hub's exchange buffer, qsa_xchg::kXWords words, the same address on every chip)
+            self.qsa_x_t = (
+                l1(torch.zeros(1, 6400, dtype=torch.int32), hub_grid, [1, 6400], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+                if QSA_CHIPSPLIT
+                else None
             )
             self.qsa_sel_w_t = l1(
                 torch.zeros(WORKERS, 768, dtype=torch.int32), work_grid, [1, 768], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
@@ -2130,7 +2141,10 @@ class ResidentModel:
             cand_packets = -(-4 * self._cand_words // packet_bytes) if self.feed else 0
             free_headers = 2 * self.hub_slots if groups > 1 else 0  # (row groups: the slot-free signals, mlp_hub.cpp)
             route_headers = 4 if self.moe_router else 0  # (slice 3: the exchange entry's, 2 parities x 2 directions, mlp_hub.cpp)
-            cbs.append(cb(1, hub_grid, 1, page=(hub_headers + 2 * cand_packets + free_headers + route_headers) * 160 + 16))
+            qsa_headers = 2 * 3 if QSA_CHIPSPLIT else 0  # (R4.3d: the exchange entry's, 3 rounds x 2 directions, mlp_hub.cpp qx_hdr)
+            cbs.append(
+                cb(1, hub_grid, 1, page=(hub_headers + 2 * cand_packets + free_headers + route_headers + qsa_headers) * 160 + 16)
+            )
             if groups > 1:
                 # the hub compute's sub-round count; the streamers' active-group mask (reader -> compute); the mixers'
                 # row buffer (E4.2, kernels/active_rows.hpp kCbRows)
@@ -2429,10 +2443,10 @@ class ResidentModel:
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_ROUTE_HUB, core_ranges=hub_grid, initial_value=0))
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_RPART, core_ranges=grid, initial_value=0))
                 sems.append(ttnn.SemaphoreDescriptor(id=SEM_ROUTE_W, core_ranges=grid, initial_value=0))
-            if QSA_INPLACE:  # (R4.2b: the selection's rounds, the O-2 ids — not with it)
-                assert not self.attn_pipe
+            if QSA_INPLACE:  # (R4.2b: the selection's rounds, the O-2 ids — not with it; R4.3d: the leader's exchange count)
+                assert not self.attn_pipe and groups == 1
                 sems += [
-                    ttnn.SemaphoreDescriptor(id=i, core_ranges=attn_grid, initial_value=0) for i in (SEM_m1, SEM_PART1)
+                    ttnn.SemaphoreDescriptor(id=i, core_ranges=attn_grid, initial_value=0) for i in (SEM_m1, SEM_PART1, SEM_RADDR)
                 ]
             if self.attn_pipe:  # (O-2: the odd iterations' row-max / partial counts)
                 sems += [
@@ -2464,6 +2478,10 @@ class ResidentModel:
                 ("qsa", int(QSA_INPLACE)),  # (attn_common.hpp kQsa: R4.1b, the demo's [V | K] rows in place)
                 ("sem_sel", SEM_m1),  # (R4.2b: the selection's semaphores — the O-2 ids, unused without it; attn_common.hpp)
                 ("sem_selw", SEM_PART1),
+                # (R4.3d: chip-split scoring; its leader semaphore — the row-group id, unused at one group; the hub's QSA layers)
+                ("qsa_cs", int(QSA_CHIPSPLIT)),
+                ("sem_selx", SEM_RADDR),
+                ("attn_interval", interval),
                 ("hub_bfp8", int(HUB_BFP8 and self.groups > 1)),  # (O-1c: bfp8 hub partials)
                 ("gdn_out_sigmoid", int(GDN_OUT_SIGMOID)),  # tt-strata: the GDN output gate, sigmoid(z) for Flash-Next (gdn_head_compute.cpp)
                 ("hub_res", int(self.hub_res)),  # (O-1c accuracy: the hub adds the residual, mlp_hub.cpp kHubRes)
@@ -2788,6 +2806,14 @@ class ResidentModel:
                 hub_args.append(self.hub_ts_t.buffer_address() if self.hub_ts_t is not None else 0)
                 if self.moe_router:  # (slice 3, mlp_hub.cpp route_phase: before the fabric's args)
                     hub_args += [self.moe_rec_t.buffer_address(), self.moe_lists_t.buffer_address()]
+                if QSA_CHIPSPLIT:  # (R4.3d, mlp_hub.cpp qsa_phase: its buffer, the leader's NOC x, y, receive area, the token state)
+                    hub_args += [
+                        self.qsa_x_t.buffer_address(),
+                        lead_p.x,
+                        lead_p.y,
+                        self.qsa_sel_lead_t.buffer_address() + 4 * QSA_SELX,
+                        tok_addr,
+                    ]
                 hub_rt = ttnn.RuntimeArgs()
                 hub_rt[hub.x][hub.y] = hub_args
 
@@ -2870,6 +2896,7 @@ class ResidentModel:
                         + ([self.comp_t.buffer_address(), self.qsa_T] if not is_tail and QSA_INPLACE else [])
                         # (R4.2c: the workers' receive buffer — the block list — a chunk worker's arg 11, the tail's 15)
                         + ([self.qsa_sel_w_t.buffer_address()] if QSA_INPLACE else [])
+                        + ([chip] if QSA_CHIPSPLIT else [])  # (R4.3d: this chip — a chunk worker's arg 12, the tail's 16)
                         + ([lead_p.x, lead_p.y] if is_tail and groups > 1 else [])  # (the leader's row buffer)
                     )
                     aw[c.x][c.y] = (
@@ -2915,6 +2942,8 @@ class ResidentModel:
                         if QSA_INPLACE
                         else []
                     )
+                    # (R4.3d: this chip, its hub's NOC x, y and exchange buffer)
+                    + ([chip, hub_p.x, hub_p.y, self.qsa_x_t.buffer_address()] if QSA_CHIPSPLIT else [])
                 )
                 lc[leader.x][leader.y] = [len(groups_)]
 

@@ -29,6 +29,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "attn_common.hpp"
+#include "qsa_xchg.hpp"
 #include "attn_paged.hpp"
 #include "active_rows.hpp"
 #include "attn_rows.hpp"
@@ -165,12 +166,18 @@ void kernel_main() {
     if constexpr (kQsa) {
         const uint32_t P = tps[0] * 32 + tail_rs[0], Rw = (P / 4) / 32, complete = (P + 1) / 4;
         const bool sp = qsa_sparse(complete);  // (R4.2c: scores and the selection only for a sparse step)
+        // (R4.3d: chip-split — chip c's chunk workers take its quarter of the rows 0 .. Rw - 1, the tail row goes to the last chip; the
+        // chip index: a chunk worker's arg 12, the tail's 16)
+        const bool cs = kQsaCs && complete > qsa_xchg::kCsMinBlocks;
+        const uint32_t cs_chip = cs ? get_arg_val<uint32_t>(role >= 2 ? 16 : 12) : 0;
+        const uint32_t lo = cs ? cs_chip * Rw / qsa_xchg::kChips : 0;
+        const uint32_t cnt = cs ? (cs_chip + 1) * Rw / qsa_xchg::kChips - lo : Rw;
         if (role >= 2) {
             qsa_r0 = Rw;
-            qsa_n = sp && complete > 32 * Rw ? 1 : 0;
+            qsa_n = sp && complete > 32 * Rw && (!cs || cs_chip + 1 == qsa_xchg::kChips) ? 1 : 0;
         } else {
-            qsa_r0 = w * Rw / kChunkWorkers;
-            qsa_n = sp ? (w + 1) * Rw / kChunkWorkers - qsa_r0 : 0;
+            qsa_r0 = lo + w * cnt / kChunkWorkers;
+            qsa_n = sp ? lo + (w + 1) * cnt / kChunkWorkers - qsa_r0 : 0;
             if (sp) {
                 // (R4.2c: its listed blocks instead of a dense chunk — at least 15 a layer: a KV chunk for the writer)
                 chs[0] = Chunk{0, 1, 1};

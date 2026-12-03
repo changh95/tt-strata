@@ -85,6 +85,7 @@
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
 #include "cpp/ttnn/operations/ccl/common/kernels/minimal_ccl_common.hpp"
 #include "sampling.hpp"
+#include "qsa_xchg.hpp"
 #include "active_rows.hpp"
 
 constexpr uint32_t num_chips = get_compile_time_arg_val(0);
@@ -225,8 +226,17 @@ constexpr uint32_t kPerChip = 128, kRecWords = 32, kXchWords = 24, kXchOff = 128
 static_assert(!kMoeRouter || num_chips == 4, "the TP router: 4 chips of 128 experts");
 static_assert(kRouteLocal * kRouteListWords <= kRouteCnt && kRouteCnt + kRouteLocal <= kXchOff, "the local slots, then their counts");
 static_assert(kXchOff + 2 * 4 * kXchWords <= kXchCnt, "the exchange slots below their counts");
-constexpr uint32_t num_headers =
-    2 * packets_per_vector * 2 + (feed ? 2 * cand_packets : 0) + (groups > 1 ? 4 : 0) + (kMoeRouter ? 4 : 0);
+// tt-strata P1 R4.3d (named args qsa, qsa_cs, attn_interval; qsa_xchg.hpp): the chip-split selection's exchange — per QSA layer of a
+// step with more than kCsMinBlocks complete blocks, after the layer's x_in round (the attention mixer runs; this hub only waits for its
+// output), three rounds relaying the leader's entry to the other hubs and their entries back. Runtime args after the router's: this
+// hub's exchange buffer (L1, qsa_xchg::kXWords words, the same address on every chip), the leader's NOC x, y, its receive area, the
+// token state (the position decides the switch, as on every attention core). Timeline words 6, 7 of the x_in round (the leader's
+// round-1 entry in, round 1 relayed) and of the next round (rounds 2, 3 relayed).
+constexpr bool kQsaCs = get_named_compile_time_arg_val("qsa") != 0 && get_named_compile_time_arg_val("qsa_cs") != 0;
+constexpr uint32_t kAttnInterval = get_named_compile_time_arg_val("attn_interval");
+static_assert(!kQsaCs || num_chips == qsa_xchg::kChips, "R4.3d: four chips");
+constexpr uint32_t num_headers = 2 * packets_per_vector * 2 + (feed ? 2 * cand_packets : 0) + (groups > 1 ? 4 : 0) +
+                                 (kMoeRouter ? 4 : 0) + (kQsaCs ? 2 * qsa_xchg::kRounds : 0);
 constexpr bool pooled = num_headers <= NUM_PACKET_HEADERS / MaxDMProcessorsPerCoreType;
 
 // row `row` (row_bytes, in L1) as row u of the R x 32 tiles at `dst` (face rows of 32 B)
@@ -439,6 +449,14 @@ void kernel_main() {
         rec_addr = get_arg_val<uint32_t>(arg_idx++);
         lists_addr = get_arg_val<uint32_t>(arg_idx++);
     }
+    uint32_t qx_addr = 0, qx_lx = 0, qx_ly = 0, qx_lead = 0, qx_tok = 0;
+    if constexpr (kQsaCs) {
+        qx_addr = get_arg_val<uint32_t>(arg_idx++);
+        qx_lx = get_arg_val<uint32_t>(arg_idx++);
+        qx_ly = get_arg_val<uint32_t>(arg_idx++);
+        qx_lead = get_arg_val<uint32_t>(arg_idx++);
+        qx_tok = get_arg_val<uint32_t>(arg_idx++);
+    }
     volatile uint32_t* clk = reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
     auto mark = [&](uint32_t l, uint32_t i) {
         if (ts != nullptr) {
@@ -528,6 +546,34 @@ void kernel_main() {
                 route_hdr[par][dir] = h;
             }
         }
+    }
+    // (R4.3d) per round the exchange entry's header each way: this chip's entry into the other hubs' slot of the round, a count on their
+    // word for this chip; this launch's counts zeroed (the peers' first entries follow rounds that need this hub); the switch
+    volatile PACKET_HEADER_TYPE* qx_hdr[qsa_xchg::kRounds][2] = {};
+    bool qx_on = false;
+    if constexpr (kQsaCs) {
+        using namespace qsa_xchg;
+        const uint64_t cnt = get_noc_addr(my_x[0], my_y[0], qx_addr + (kXCnt + chip) * 4);
+        for (uint32_t k = 0; k < kRounds; k++) {
+            const uint64_t dst = get_noc_addr(my_x[0], my_y[0], qx_addr + (k * kChips + chip) * kXE * 4);
+            for (uint32_t dir = 0; dir < 2; dir++) {
+                volatile PACKET_HEADER_TYPE* h = allocate();
+                h->to_chip_multicast(tt::tt_fabric::MulticastRoutingCommandHeader{1, hops_of(dir, 0)});
+                h->to_noc_fused_unicast_write_atomic_inc(
+                    tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{dst, cnt, 1, true}, kXE * 4);
+                qx_hdr[k][dir] = h;
+            }
+        }
+        volatile tt_l1_ptr uint32_t* xw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(qx_addr);
+        for (uint32_t c = 0; c <= kChips; c++) {
+            xw[kXCnt + c] = 0;
+        }
+        // (the position: token state word 1, batch 1; read into the buffer's spare words)
+        noc_async_read(get_noc_addr_from_bank_id<true>(0, qx_tok), qx_addr + (kXCnt + 8) * 4, 32);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        const uint32_t complete = (xw[kXCnt + 8 + 1] + 1) / 4;
+        qx_on = complete > kCsMinBlocks;
     }
     if constexpr (kMoeRouter) {
         // (this launch's counts: zero before any router core or peer hub can count — theirs follow this hub's first round)
@@ -949,10 +995,47 @@ void kernel_main() {
                     get_semaphore(get_named_compile_time_arg_val("sem_route_w")));
         noc_async_write_barrier();  // (rec, rec2 and rflag are rewritten by the next layer)
     };
+    // R4.3d: the chip-split selection's three rounds of QSA layer l (the it-th of the launch): the leader's entry in, out to the other
+    // hubs, theirs in, the round's four entries to the leader
+    auto qsa_phase = [&](uint32_t l, uint32_t it) {
+        using namespace qsa_xchg;
+        const uint32_t r1 = hc_r0(l) + 1;
+        volatile tt_l1_ptr uint32_t* xw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(qx_addr);
+        const uint64_t lead_sem = get_noc_addr(qx_lx, qx_ly, get_semaphore(get_named_compile_time_arg_val("sem_selx")));
+        for (uint32_t k = 0; k < kRounds; k++) {
+            noc_semaphore_wait_min(xw + kXCnt + kChips, kRounds * it + k + 1);
+            if (k == 0) {
+                mark(r1, 6);
+            }
+            const uint32_t src = qx_addr + (k * kChips + chip) * kXE * 4;
+            if (fabric.has_forward_connection() && hops_of(0, 0) > 0) {
+                perform_payload_send(fabric.get_forward_connection(), src, kXE * 4, qx_hdr[k][0]);
+            }
+            if (fabric.has_backward_connection() && hops_of(1, 0) > 0) {
+                perform_payload_send(fabric.get_backward_connection(), src, kXE * 4, qx_hdr[k][1]);
+            }
+            for (uint32_t c = 0; c < kChips; c++) {
+                if (c != chip) {
+                    noc_semaphore_wait_min(xw + kXCnt + c, kRounds * it + k + 1);
+                }
+            }
+            noc_async_write(qx_addr + k * kChips * kXE * 4, get_noc_addr(qx_lx, qx_ly, qx_lead), kChips * kXE * 4);
+            noc_async_write_barrier();
+            noc_semaphore_inc(lead_sem, 1);
+            mark(k == 0 ? r1 : r1 + 1, k == 0 ? 7 : 5 + k);
+        }
+    };
+    uint32_t qx_it = 0;
     if (groups == 1 || ag.n == 1) {
         for (uint32_t s = 0; s < layers * ag.n; s++) {
             send_sub(s);
             finish_sub(s);
+            if constexpr (kQsaCs && kHc) {
+                const uint32_t sp = kPle && s > 6 ? s - 1 : s;  // (D3: the PLE's round 6 is no layer's)
+                if (qx_on && !(kPle && s == 6) && sp % 6 == 1 && (sp / 6 + 1) % kAttnInterval == 0) {
+                    qsa_phase(sp / 6, qx_it++);  // (after a QSA layer's x_in round)
+                }
+            }
             if constexpr (kMoeRouter) {
                 const uint32_t sp = kPle && s > 6 ? s - 1 : s;  // (D3: the PLE's round 6 is no layer's)
                 if (kHc ? sp % 6 == 4 : s % 2 == 0) {

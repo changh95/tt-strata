@@ -267,3 +267,109 @@ def test_a_chunk_workers_whole_rows_tilize_into_v_then_k_tiles():
     for d in range(DT):
         assert torch.equal(tiles[d], rows[:, :HD][:, 32 * d:32 * (d + 1)])          # V
         assert torch.equal(tiles[DT + d], rows[:, HD:][:, 32 * d:32 * (d + 1)])     # K
+
+
+def _slots_cs(P, chips=4, workers=31):
+    """R4.3d (attn_worker_reader.cpp, chip-split): per chip its 32 slots' block ranges — chip c's chunk workers share its quarter of the
+    complete tile rows 0 .. Rw - 1, the tail row (Rw) on the last chip only"""
+    complete, Rw = (P + 1) // 4, (P // 4) // 32
+    out = []
+    for c in range(chips):
+        lo, cnt = c * Rw // chips, (c + 1) * Rw // chips - c * Rw // chips
+        sl = []
+        for w in range(workers):
+            r0, n = lo + w * cnt // workers, (w + 1) * cnt // workers - w * cnt // workers
+            sl.append((32 * r0, 32 * (r0 + n)))
+        tail = complete > 32 * Rw and c == chips - 1
+        sl.append((32 * Rw, complete) if tail else (32 * Rw, 32 * Rw))
+        out.append(sl)
+    return out
+
+
+def _radix_select_cs(bits, chip_slots, K=512):
+    """attn_leader_writer.cpp qsa_select with the chip-split exchange (mlp_hub.cpp qsa_phase relays the chips' entries) in Python: per
+    chip the slots' sparse histograms summed into the chip's entry; the four entries summed — B1, then B2 / T with each chip's count
+    above B1 — the ties at T to the chips in order, then to each chip's slots; the chips' parts at their offsets"""
+    def hist(vals, f):
+        h = [0] * 256
+        for v in vals:
+            k = f(v)
+            if k is not None:
+                h[k] += 1
+        return h
+    chips = len(chip_slots)
+    # round 1
+    e1 = [hist([v for a, b in sl for v in bits[a:b]], lambda v: v >> 8) for sl in chip_slots]
+    assert all(max(h) < 1 << 16 for h in e1)
+    tot = [sum(h[b] for h in e1) for b in range(256)]
+    cum, B1 = 0, 0
+    for b in range(255, -1, -1):
+        if cum + tot[b] >= K:
+            B1 = b
+            break
+        cum += tot[b]
+    above1 = cum
+    # round 2
+    e2 = [(sum(1 for a, b in sl for v in bits[a:b] if v >> 8 > B1),
+           hist([v for a, b in sl for v in bits[a:b]], lambda v: v & 0xFF if v >> 8 == B1 else None)) for sl in chip_slots]
+    tot = [sum(h[b] for _, h in e2) for b in range(256)]
+    cum2, B2 = 0, 0
+    for b in range(255, -1, -1):
+        if above1 + cum2 + tot[b] >= K:
+            B2 = b
+            break
+        cum2 += tot[b]
+    T, need = (B1 << 8) | B2, K - (above1 + cum2)
+    chip_q, chip_off, go = [], [], 0
+    for gt1, h in e2:
+        g = gt1 + sum(h[b] for b in range(B2 + 1, 256))
+        q = min(h[B2], need)
+        need -= q
+        chip_q.append(q)
+        chip_off.append(go)
+        go += g + q
+    # round 3: per chip its slots (quotas from the chip's), its part; the parts at their offsets
+    full = [None] * K
+    for c, sl in enumerate(chip_slots):
+        need_c, part = chip_q[c], []
+        for a, b in sl:
+            ties = sum(1 for v in bits[a:b] if v == T)
+            q = min(ties, need_c)
+            need_c -= q
+            for k in range(a, b):
+                if bits[k] > T or (bits[k] == T and q > 0):
+                    q -= bits[k] == T
+                    part.append(k)
+        full[chip_off[c]:chip_off[c] + len(part)] = part
+    return full
+
+
+@pytest.mark.parametrize("case", ["random", "zeros", "plateau", "boundary_ties"])
+def test_the_chip_split_selection_is_the_lowest_index_top_512(case):
+    """R4.3d: the four chips' exchange (each chip a quarter of the rows, the tail row on the last chip) gives exactly
+    fn_qsa.select(tie='low') — also with the ties at the threshold straddling a chip boundary (the lowest ids win across chips)"""
+    import fn_qsa as Q
+    P = 40 * 1024 + 37
+    complete = (P + 1) // 4
+    g = torch.Generator().manual_seed({"random": 1, "zeros": 2, "plateau": 3, "boundary_ties": 4}[case])
+    sc = torch.relu(torch.randn(complete, generator=g)).bfloat16()
+    slots = _slots_cs(P)
+    if case == "zeros":
+        sc[torch.randperm(complete, generator=g)[: complete - 300]] = 0
+    if case == "plateau":
+        sc[torch.randperm(complete, generator=g)[:900]] = torch.tensor(0.75).bfloat16()
+    if case == "boundary_ties":
+        # (a plateau of 600 equal top scores around chip 1 / chip 2's boundary, 200 strictly above it elsewhere: 312 of the 600 ties
+        # are taken — the lowest ids, from chip 1's end into chip 2)
+        b = slots[2][0][0]
+        sc = (0.01 * torch.rand(complete, generator=g)).bfloat16()
+        sc[b - 300:b + 300] = torch.tensor(1.0).bfloat16()
+        sc[torch.randperm(b - 400, generator=g)[:200]] = torch.tensor(2.0).bfloat16()
+    bits = [int(x) & 0xFFFF for x in sc.view(torch.int16).tolist()]
+    assert sum(b - a for sl in slots for a, b in sl) == complete
+    got = _radix_select_cs(bits, slots)
+    want = sorted(Q.select(sc.float(), complete, tie="low").tolist())
+    assert got == want
+    if case == "boundary_ties":
+        b = slots[2][0][0]
+        assert min(x for x in got if x >= b - 300) == b - 300 and any(x >= b for x in got)

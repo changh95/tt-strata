@@ -19,6 +19,7 @@
 
 #include "api/dataflow/dataflow_api.h"
 #include "attn_common.hpp"
+#include "qsa_xchg.hpp"
 #include "active_rows.hpp"
 
 using namespace resident_attn;
@@ -363,8 +364,26 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* selw_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selw));
     const uint64_t mc_selw = get_noc_multicast_addr(x0, y0, x1, y1, sel_w);
     const uint64_t mc_selw_sem = get_noc_multicast_addr(x0, y0, x1, y1, get_semaphore(sem_selw));
+    // R4.3d: the chip-split exchange (more than kCsMinBlocks complete blocks; args qsa_a + 3 .. 6: this chip, its hub's NOC x, y and
+    // exchange buffer): this chip's entry of round k to the hub, the four chips' entries back into kSelX
+    const bool cs = kQsaCs && qsa_complete > qsa_xchg::kCsMinBlocks;
+    const uint32_t cs_chip = cs ? get_arg_val<uint32_t>(qsa_a + 3) : 0;
+    const uint32_t hub_x = cs ? get_arg_val<uint32_t>(qsa_a + 4) : 0, hub_y = cs ? get_arg_val<uint32_t>(qsa_a + 5) : 0;
+    const uint32_t hub_xbuf = cs ? get_arg_val<uint32_t>(qsa_a + 6) : 0;
+    volatile tt_l1_ptr uint32_t* selx_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selx));
     auto qsa_select = [&](uint32_t it, uint32_t l) __attribute__((noinline)) {
+        using namespace qsa_xchg;
         volatile tt_l1_ptr uint32_t* msg = sel + kSelMsg;
+        uint32_t* xe = const_cast<uint32_t*>(sel + kSelX);
+        uint32_t* ent = const_cast<uint32_t*>(sel + kSelEnt);
+        auto xchg = [&](uint32_t k, uint32_t words) {
+            noc_async_write(reinterpret_cast<uint32_t>(ent), get_noc_addr(hub_x, hub_y, hub_xbuf + (k * kChips + cs_chip) * kXE * 4),
+                            (4 * words + 15) & ~15u);
+            noc_async_write_barrier();
+            noc_semaphore_inc(get_noc_addr(hub_x, hub_y, hub_xbuf + (kXCnt + kChips) * 4), 1);
+            noc_semaphore_wait_min(selx_sem, kRounds * it + k + 1);
+            invalidate_l1_cache();
+        };
         auto bcast = [&](uint32_t round) {
             noc_async_write_multicast(reinterpret_cast<uint32_t>(msg), mc_selw, 4 * kMsgWords, mc_dests);
             noc_async_write_barrier();
@@ -386,10 +405,36 @@ void kernel_main() {
                 }
             }
         };
-        // round 1: the bin B1 of the high bytes where the count from the top reaches kTopK
+        // (R4.3d) tot's nonzero bins into this chip's entry from word `at`; the four chips' entries' bins added into tot
+        auto pack = [&](uint32_t at) {
+            uint32_t n = 0;
+            for (uint32_t b = kBins; b-- > 0;) {
+                if (tot[b]) {
+                    ent[at + n++] = (b << 16) | tot[b];
+                }
+            }
+            ent[0] = n;
+            return n;
+        };
+        auto add_x = [&](uint32_t at) {
+            for (uint32_t b = 0; b < kBins; b++) {
+                tot[b] = 0;
+            }
+            for (uint32_t c = 0; c < kChips; c++) {
+                const uint32_t* e = xe + c * kXE;
+                for (uint32_t i = 0; i < e[0]; i++) {
+                    tot[e[at + i] >> 16] += e[at + i] & 0xffff;
+                }
+            }
+        };
+        // round 1: the bin B1 of the high bytes where the count from the top reaches kTopK (chip-split: over the four chips)
         noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 1));
         invalidate_l1_cache();
         add(1);
+        if (cs) {
+            xchg(0, pack(1) + 1);
+            add_x(1);
+        }
         uint32_t cum = 0, B1 = 0;
         for (uint32_t b = kBins; b-- > 0;) {
             if (cum + tot[b] >= kTopK) {
@@ -406,6 +451,17 @@ void kernel_main() {
         noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 2));
         invalidate_l1_cache();
         add(2);
+        uint32_t chip_off[kChips] = {}, chip_m[kChips] = {};
+        if (cs) {
+            uint32_t gt1 = 0;
+            for (uint32_t w = 0; w < kSelSlots; w++) {
+                gt1 += slot(w)[1];
+            }
+            const uint32_t n = pack(2);
+            ent[1] = gt1;
+            xchg(1, n + 2);
+            add_x(2);
+        }
         uint32_t cum2 = 0, B2 = 0;
         for (uint32_t b = kBins; b-- > 0;) {
             if (above1 + cum2 + tot[b] >= kTopK) {
@@ -415,6 +471,27 @@ void kernel_main() {
             cum2 += tot[b];
         }
         uint32_t need = kTopK - (above1 + cum2), off = 0;
+        if (cs) {
+            // (the ties at T to the chips in order — chip c's blocks are the c-th quarter — then to this chip's slots; each chip's
+            // count and its offset in the list)
+            uint32_t go = 0, mine = 0;
+            for (uint32_t c = 0; c < kChips; c++) {
+                const uint32_t* e = xe + c * kXE;
+                uint32_t g = e[1], ties = 0;
+                for (uint32_t i = 0; i < e[0]; i++) {
+                    const uint32_t lo = e[2 + i] >> 16, n_ = e[2 + i] & 0xffff;
+                    g += lo > B2 ? n_ : 0;
+                    ties = lo == B2 ? n_ : ties;
+                }
+                const uint32_t q = ties < need ? ties : need;
+                need -= q;
+                chip_off[c] = go;
+                chip_m[c] = g + q;
+                go += g + q;
+                mine = c == cs_chip ? q : mine;
+            }
+            need = mine;
+        }
         for (uint32_t w = 0; w < kSelSlots; w++) {
             const uint32_t* m = slot(w);
             uint32_t g = m[1], ties = 0;
@@ -432,9 +509,27 @@ void kernel_main() {
         msg[kMsgT] = (B1 << 8) | B2;
         bcast(2);
         // round 3: the list, written by the slots (ascending block ids: the slots are in block order); R4.2c: to every worker
+        // (R4.3d: this chip's part — its slots' offsets start at 0 — exchanged; the four parts at their chips' offsets in kSelFull)
         noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 3));
+        uint32_t list = reinterpret_cast<uint32_t>(sel + kSelList);
+        if (cs) {
+            invalidate_l1_cache();
+            ent[0] = off;
+            for (uint32_t i = 0; i < off; i++) {
+                ent[1 + i] = sel[kSelList + i];
+            }
+            xchg(2, off + 1);
+            uint32_t* full = const_cast<uint32_t*>(sel + kSelFull);
+            for (uint32_t c = 0; c < kChips; c++) {
+                const uint32_t* e = xe + c * kXE;
+                for (uint32_t i = 0; i < e[0] && i < chip_m[c]; i++) {
+                    full[chip_off[c] + i] = e[1 + i];
+                }
+            }
+            list = reinterpret_cast<uint32_t>(full);
+        }
         noc_async_write_multicast(
-            reinterpret_cast<uint32_t>(sel + kSelList),
+            list,
             get_noc_multicast_addr(x0, y0, x1, y1, sel_w + 4 * kSelWList),
             4 * kTopK,
             mc_dests);
@@ -443,7 +538,7 @@ void kernel_main() {
         noc_semaphore_set_multicast(get_semaphore(sem_selw), mc_selw_sem, mc_dests);
         if (list_dbg) {
             const InterleavedAddrGen<true> dbg{.bank_base_address = list_dbg, .page_size = 4 * kTopK};
-            noc_async_write(reinterpret_cast<uint32_t>(sel + kSelList), dbg.get_noc_addr(l % copies), 4 * kTopK);
+            noc_async_write(list, dbg.get_noc_addr(l % copies), 4 * kTopK);
             noc_async_write_barrier();
         }
     };
