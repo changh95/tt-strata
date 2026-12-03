@@ -1497,5 +1497,127 @@
    }
   },
   "raw": "strata-data/probes/p1/r0/r43e-*"
+ },
+ "r43f": {
+  "what": "a chunk worker issues all its sparse KV tiles at once (NOC transaction id per tile) and pushes each as it lands; finer timeline (list in, first KV tile, row max sent)",
+  "correctness": "r43f-qsa12 (P=2100) and r43f-qsa12-split (P=32769, split off): list equal on all chips, argmax 12/12",
+  "timing": {
+   "2K": {
+    "traced_step_ms": 7.686,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 0.07,
+      "scores": 2.23,
+      "selection": 18.42,
+      "list": 20.02,
+      "kv_first": 26.11,
+      "kv_read": 26.59,
+      "m_sent": 33.85,
+      "row_max": 38.62,
+      "partial": 42.29
+     },
+     "chunk_last": {
+      "comp_read": 0.06,
+      "scores": 2.23,
+      "selection": 18.66,
+      "list": 20.02,
+      "kv_first": 25.96,
+      "kv_read": 26.09,
+      "m_sent": 32.2,
+      "row_max": 38.62,
+      "partial": 41.98
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 9.5,
+      "selection": 16.2,
+      "list": 20.02,
+      "kv_first": null,
+      "kv_read": null,
+      "m_sent": 24.29,
+      "row_max": 38.63,
+      "partial": 40.82
+     }
+    }
+   },
+   "131K": {
+    "traced_step_ms": 9.053,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 34.78,
+      "scores": 47.66,
+      "selection": 104.3,
+      "list": 134.2,
+      "kv_first": 140.21,
+      "kv_read": 140.71,
+      "m_sent": 147.3,
+      "row_max": 152.58,
+      "partial": 156.3
+     },
+     "chunk_last": {
+      "comp_read": 35.14,
+      "scores": 47.99,
+      "selection": 104.26,
+      "list": 134.2,
+      "kv_first": 140.1,
+      "kv_read": 140.19,
+      "m_sent": 146.29,
+      "row_max": 152.58,
+      "partial": 155.98
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 11.75,
+      "selection": 83.71,
+      "list": 134.2,
+      "kv_first": null,
+      "kv_read": null,
+      "m_sent": 138.42,
+      "row_max": 152.57,
+      "partial": 154.78
+     }
+    }
+   },
+   "262K": {
+    "traced_step_ms": 10.183,
+    "qsa_timeline_us": {
+     "chunk": {
+      "comp_read": 80.38,
+      "scores": 93.27,
+      "selection": 199.01,
+      "list": 228.85,
+      "kv_first": 234.94,
+      "kv_read": 235.39,
+      "m_sent": 241.85,
+      "row_max": 247.2,
+      "partial": 251.01
+     },
+     "chunk_last": {
+      "comp_read": 80.74,
+      "scores": 93.74,
+      "selection": 199.01,
+      "list": 228.86,
+      "kv_first": 234.74,
+      "kv_read": 234.84,
+      "m_sent": 240.93,
+      "row_max": 247.2,
+      "partial": 250.59
+     },
+     "tail": {
+      "comp_read": null,
+      "scores": 9.89,
+      "selection": 157.99,
+      "list": 228.86,
+      "kv_first": null,
+      "kv_read": null,
+      "m_sent": 233.07,
+      "row_max": 247.2,
+      "partial": 249.4
+     }
+    }
+   }
+  },
+  "reading": "same step time as R4.3e; the finer marks show the KV reads take ~6 us at every length, and the earlier 'kv_read 38 us' at long context is the wait for the leader's list (selection -> list: 1.6 us at 2K, 30 us at 131K). Remaining long-context costs scale with the blocks: scores, selection rounds, list assembly",
+  "raw": "strata-data/probes/p1/r0/r43f-*"
  }
 }
