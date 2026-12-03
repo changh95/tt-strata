@@ -198,6 +198,41 @@ def test_the_resident_decode_requires_its_own_records_when_they_exist_and_only_r
     M.main([*base, "--replay-gate", "report"])
     a = json.loads(out.read_text())["args"]
     assert a[a.index("--replay-gate") + 1] == "report"
-    M.main([*base[:-2]])                                                                  # the demo decode keeps the demo path's records
+    M.main([*base[:-2], "--decode", "demo"])                                              # the demo decode keeps the demo path's records
     a = json.loads(out.read_text())["args"]
-    assert a[a.index("--replay-records") + 1] == str(demo_rec)
+    assert a[a.index("--replay-records") + 1] == str(demo_rec) and a[a.index("--mtp") + 1] == "4" and "--decode" not in a
+
+
+def test_the_resident_decode_is_the_default_where_its_records_exist(tmp_path, monkeypatch):
+    tree = tmp_path / "tt-metal-p1"
+    (tree / "ttnn" / "ttnn").mkdir(parents=True)
+    (tree / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (tree / "python_env").mkdir()
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", tree)
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    monkeypatch.setattr(M, "DEFAULT_PACK", pack)
+    monkeypatch.setattr(M, "DATA", tmp_path)
+    (tmp_path / "ref").mkdir()
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", str(pack), "--cache-root", str(tmp_path / "c"), "--log", str(tmp_path / "l" / "e.log"),
+            "--out", str(out)]
+    args = lambda: json.loads(out.read_text())["args"]  # noqa: E731
+    M.main(base)                                                                          # no resident records yet: the demo with MTP 4
+    assert "--decode" not in args() and args()[args().index("--mtp") + 1] == "4"
+    res_rec = tmp_path / "ref" / "pack-q2_0-resident-greedy-records.jsonl"
+    res_rec.write_text("{}\n")
+    M.main(base)                                                                          # checked: the resident decode, its records required
+    a = args()
+    assert a[a.index("--decode") + 1] == "resident" and "--mtp" not in a
+    assert a[a.index("--replay-records") + 1] == str(res_rec) and a[a.index("--replay-gate") + 1] == "require"
+    M.main([*base, "--mtp", "4"])                                                         # an MTP count of its own asks for the demo decode
+    assert "--decode" not in args() and args()[args().index("--mtp") + 1] == "4"
+    M.main([*base, "--resident-kcb-kb", "48"])
+    assert args()[args().index("--resident-kcb-kb") + 1] == "48" and args()[args().index("--decode") + 1] == "resident"
+    M.main([*base[:5], "none", *base[6:]])                                                # the original checkpoint has no resident records
+    assert "--decode" not in args()
+    M.main([*base, "--tt-metal", "pinned"])                                               # the pinned tree has no resident path
+    assert "--decode" not in args()
+    with pytest.raises(SystemExit):
+        M.main([*base, "--decode", "resident", "--mtp", "4"])

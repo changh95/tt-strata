@@ -258,5 +258,25 @@
   "what": "RESIDENT_QSA_CHIPSPLIT=1 RESIDENT_QSA_CS_PROBE=1 (bounded exchange waits with status words), d1 model, P=32769..32771",
   "result": "no hang; at P=32771 the leaders on all 4 chips turned the split on (complete 8193) and timed out waiting for round 1; the hubs never did (launches_on 0, complete 0): the hub reads P from the wrong token-state word, so hub and leader disagree on the switch -> the 2026-12-03 hang",
   "raw": "strata-data/probes/p1/r0/hp-qsa.out"
- }
+ },
+ "smoke_resident_b": {
+  "config": "run-configs/t2-qwen-pack-resident.json with its own records under --replay-gate require (KCB 32, host sampler from top-64 lists)",
+  "start": "READY 131008 in 234.8 s (resident build 98 s); INFO replay=pass 13/13_records_identical, decode=resident, resident_sampler=host_top-64, resident_ple=ram",
+  "bitexact": "json and chat 96-token repeats identical; fresh prefill each time (no RESUME: prefix_reuse=off)",
+  "sampled": "R6.1 on device for the first time: same seed -> identical 48 tokens, another seed -> different tokens; 48 tokens in 607.6 ms decode = 12.7 ms/token against ~8 ms greedy (the stop phase's 16 greedy tokens: 127.2 ms): ~4 ms/token of sampler overhead, with the resident sub-agent",
+  "stop": "cancel after 6 tokens, DONE 0.14 s after STOP, no lines after DONE, the next request runs",
+  "errors": "out-of-vocabulary id and prompt + max_new over 131,008 refused with ERR; usable afterwards",
+  "quit": "exit 0, chips free at once",
+  "thermal": "start below 50 C, max 63.7 C, AICLK median 1350 MHz on all chips (min 800 MHz: idle)",
+  "raw": "strata-data/probes/p1/smoke-resident-b.{json,out,err,thermal.jsonl} (queue74)"
+ },
+ "G7_resident": {
+  "what": "GSM8K first 50 through the resident decode (tt/tools/engine_gsm8k.py --config run-configs/t2-qwen-pack-resident.json --max-new 1024, tt/ref/gsm8k.py score), greedy, non-thinking template",
+  "result": "50 of 50 in 153 s for the 50 requests, prefill included (demo decode: base 49/50 in 416 s, MTP 4 50/50 in 198 s; p1-pack-gates-q2_0-2026-12-02.json G7)",
+  "agreement_vs_demo": "11 of 50 answers token-identical to the demo's MTP-off run (first difference at token 29 median, at token 0 for some: the resident's own numerics, bf8 dense weights and custom_mm; its teacher-forced argmax agreement with Ref A' is the demo's or better, p1-r5-2026-12-03.json R5.1); 15,582 generated tokens vs 15,884",
+  "gate": "pass (>= Ref A' - 2; the demo's base was 49/50)",
+  "thermal": "max 67.4 C, AICLK median 1350 MHz on all chips, no trips",
+  "raw": "strata-data/ref/t2-pack-q2_0-resident-gsm8k50-answers.jsonl, strata-data/probes/p1/g7-resident.{out,err,thermal.jsonl} (queue74)"
+ },
+ "serving_default": "2026-12-03: tt/serve/make_run_config.py writes --decode resident by default where the patched tree, a pack and the pack's resident records are all there (records then required); --decode demo or an --mtp N of its own give the demo decode with MTP 4 as before (run-configs/t2-qwen-pack-mtp4.json). The defaults reproduce run-configs/t2-qwen-pack-resident.json (log path aside)."
 }

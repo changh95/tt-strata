@@ -430,3 +430,26 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
   220 ms), collectives (112), sparse attention (81), MoE (164) and more. The stop line needs about 0.36 s per slab.
 - **Serving defaults** (pack, its records, MTP 4) pass G5 (13/13 records identical) and G8 on the pinned build.
 - Incident: one R3 timing run blocked after a TT_FATAL during trace capture; stopped, chips reset (`docs/incidents/2026-12-02.md`).
+
+## 2026-12-03: 131K serving with the demo's prefill levers; the resident decode (R4-R6) serves and becomes the default
+- **Prefill levers** (`tt/patches/p1-prefill-levers`, `docs/tt/evidence/p1-prefill-levers-2026-12-03.json`): slab sizes 2048/1024/512, GDN flat
+  q/k, padded last slab, QSA slab score merge, MTP slab pass, traced hand-off; greedy streams unchanged against Ref A' (teacher-forced).
+- **131K and 262K context** (owner: serve like the RTX 5090 runs; `p1-context-2026-12-03.json`): the larger allocation cost 15-24% (131K) and
+  38-41% (262K) of prompt speed until QSA block buckets scored only the reachable blocks: demo with MTP 4 at 131K, prompt 1,733-1,780 /
+  2,102-2,109 / 2,259-2,265 tok/s at 1K / 4K / 32K, output 50-60. Top-k tie order at 32K+ columns: ties only (`p1-r4-qsa-ties-2026-12-03.json`).
+- **R4 QSA in the resident step** (`p1-r4-qsa-2026-12-03.json`): KV, raw-key ring and compressed rows in place in the demo's caches; scores,
+  radix top-512 selection and sparse attention on device; 48 layers at 2K / 131K / 262K: 7.7 / 9.1 / 10.2 ms. The chip-split variant hung
+  (`docs/incidents/2026-12-03.md`); cause found (the hub's token read was not 64 B-aligned), fix committed (aec2ae49), device probe pending.
+- **R5 full decode** (`p1-r5-2026-12-03.json`): real Q2_0 weights, 48 layers + full LM head; teacher-forced argmax agreement with Ref A' on
+  generated tokens equal to the demo's or better (95.7 / 96.5 / 94.9% vs 94.5 / 96.5 / 92.2%); TPOT 8.4 / 10.0 / 11.6 / 11.3 ms at 1K / 4K /
+  32K / 131K.
+- **R6 in the engine** (`p1-r6-bringup-2026-12-03.json`): `strata-tt-engine --decode resident` takes the demo's prefill state on device
+  (hand-off images bit-equal) and decodes with the resident engine. Serving at 131K with the levers: prompt 1,731-1,734 / 2,160-2,167 /
+  2,343-2,348 tok/s, output 117.7-118.0 / 107.3-107.5 / 94.0-95.8 tok/s at 1K / 4K / 32K (start below 50 C, max 65.5 C, AICLK 1300-1350 MHz).
+  Its own start-up records (13/13 deterministic, Ref A' check pass) are required at start. Engine smoke incl. seeded sampling: ok.
+  G7 (GSM8K-50): 50/50 in 153 s (demo: 49/50 in 416 s, MTP 4 50/50 in 198 s).
+- **Serving default:** `tt/serve/make_run_config.py` now writes the resident decode where the patched tree, a pack and its resident records
+  are there (`strata-data/run-configs/t2-qwen-pack-resident.json`); `--mtp 4` or `--decode demo` keep the demo decode with MTP 4
+  (`t2-qwen-pack-mtp4.json`).
+- **Against the stop line:** prompt 1K passes (1,731 vs 1,578); 4K and 32K are at 45% and 41%; output 94-118 vs 170. Next: resident MTP (R7),
+  then the prefill redesign.

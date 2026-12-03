@@ -15,7 +15,10 @@ Added 2026-12-03 (P1; owner: serve at 131K or 262K like the RTX 5090 runs): 131,
 prefill levers (slab sizes 2048/1024/512 and DEMO_LEVERS: tt/patches/p1-prefill-levers, docs/tt/evidence/p1-context-2026-12-03.json):
 every lever keeps the greedy output identical on the speed streams; `--demo-levers off` and `--prefill-slab 2048` give the earlier setup.
 `--decode resident` (P1 R6): the resident engine decodes after the demo's prefill (the engine's `--decode resident`); MTP is then off by default
-and refused when asked for, and the patched tree is required.
+and refused when asked for, and the patched tree is required. Since 2026-12-03 it is the default when the patched tree, a pack and the pack's
+resident records (`pack-<tier>-resident-greedy-records.jsonl`, then required) are all there: output 118 / 107 / 95 tok/s at 1K / 4K / 32K
+against 50-60 for the demo with MTP 4 (docs/tt/evidence/p1-r6-bringup-2026-12-03.json). Otherwise, or with `--decode demo` or an `--mtp N`
+of its own, the demo decode with MTP 4 as before.
 """
 from __future__ import annotations
 
@@ -129,8 +132,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--mtp", type=int, choices=(0, 3, 4, 5), default=None,
                    help="the engine drafts with the MTP layer, K drafts per pass (ADR-018); default 4 (owner 2026-12-02, after G7 and the server end to end "
                         "passed with the Q2_0 pack), off with --decode resident; 0 = off")
-    p.add_argument("--decode", choices=("demo", "resident"), default="demo",
-                   help="the engine's decode: the demo's own traces, or the resident engine after the demo's prefill (P1 R6; needs the patched tree)")
+    p.add_argument("--decode", choices=("demo", "resident"),
+                   help="the engine's decode: the demo's own traces, or the resident engine after the demo's prefill (P1 R6; needs the patched tree); "
+                        "default resident when the patched tree, a pack and the pack's resident records are there and no --mtp is given, else demo")
     p.add_argument("--resident-kcb-kb", type=int, help="--decode resident: the resident's extra kernel config KB = the demo's worker L1 cut (engine default 32)")
     p.add_argument("--prefill-slab", type=slab_arg, default=argparse.SUPPRESS,
                    help="prefill slab rows (the demo's --prefill-slab), one or several comma-separated; default 2048,1024,512 on the patched tree, "
@@ -150,6 +154,14 @@ def main(argv: list[str] | None = None) -> int:
     ns = p.parse_args(argv)
     if ns.pack == "none":
         ns.pack = None
+    if ns.tt_metal is None:
+        tree = patched_tree_default()
+        ns.tt_metal = str(tree) if tree else None
+    elif ns.tt_metal == "pinned":
+        ns.tt_metal = None
+    if ns.decode is None:                     # the resident decode where it has been checked with its own records; an --mtp N asks for the demo's
+        checked = bool(ns.tt_metal and ns.pack and pack_records_default(ns.pack_tier, decode="resident"))
+        ns.decode = "resident" if ns.resident_kcb_kb is not None or (checked and ns.mtp is None) else "demo"
     if ns.pack and not ns.replay_records:                        # a pack's own start-up records when they exist (tt/tools/pack_records.py)
         resident = pack_records_default(ns.pack_tier, decode="resident") if ns.decode == "resident" else None
         if resident is not None:                                  # the resident path's records: G5 requires them (determinism + quality)
@@ -159,11 +171,6 @@ def main(argv: list[str] | None = None) -> int:
             own = pack_records_default(ns.pack_tier)
             if own is not None:
                 ns.replay_records = str(own)
-    if ns.tt_metal is None:
-        tree = patched_tree_default()
-        ns.tt_metal = str(tree) if tree else None
-    elif ns.tt_metal == "pinned":
-        ns.tt_metal = None
     if ns.mtp is None:
         ns.mtp = 0 if ns.decode == "resident" else 4
     if ns.decode == "resident" and ns.mtp:
