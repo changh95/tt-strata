@@ -367,5 +367,70 @@
   "sparse_r71s_far": "P0 30719 (~7,680 complete blocks), 3 steps: argmax = reference = 1-row model, lists equal on all chips, overlap 0.988-0.994",
   "serving": "smoke-resident-i at 5cefeb8a: replay 13/13",
   "raw": "strata-data/probes/p1/r0/r71q-*, r71s-*, smoke-resident-{h,i}.* (queues 98, 100)"
+ },
+ "r7_t2_over_t1": {
+  "what": "r2_check tpot --rows 1|2 --feed stream (b8ca1e0f): the full 48-layer pack model (router on device, routed experts from the BF4 cache, PLE, full LM head), 128 steps from the item's stream at P0; the 2-row verify step vs the 1-row step, same build (KCB 48, O3, QSA in place, no chip-split); device time per step = median of 16 synced steps",
+  "device_ms": {
+   "1K": [
+    8.17,
+    13.856
+   ],
+   "1.7K": [
+    8.167,
+    13.842
+   ],
+   "2.1K": [
+    8.595,
+    14.717
+   ],
+   "32K": [
+    9.649,
+    16.726
+   ],
+   "131K": [
+    11.176,
+    19.66
+   ],
+   "32K without the timeline": [
+    9.643,
+    16.721
+   ]
+  },
+  "t2_over_t1": {
+   "1K": 1.696,
+   "1.7K": 1.695,
+   "2.1K": 1.712,
+   "32K": 1.733,
+   "131K": 1.759
+  },
+  "per_layer_1K_us": {
+   "moe experts per layer": [
+    10.0,
+    16.8
+   ],
+   "w01 per expert": [
+    15.1,
+    14.9
+   ],
+   "mlp half": [
+    76.2,
+    119.7
+   ],
+   "mixer block (y_attn round)": [
+    53.6,
+    90.5
+   ],
+   "GR read before the mixer": [
+    75.6,
+    130.2
+   ],
+   "hc write": [
+    131,
+    228
+   ]
+  },
+  "reading": "K=1 MTP at this ratio gains ~1.03x (1.75 tokens per step at alpha 0.75 / 1.70): the 2-row step must get cheaper first. The added ~112 us per layer splits about evenly: the 2-row hyper-connection code paths (avoidable: whole-tile passes and per-view rebuilds), the GDN recurrence run once per row (the owner's chunked kernel can take both rows), and the MoE union of both rows' experts (10 -> 16.8). Per-expert W01 time ~10-15 us vs ~4.3 us at the bank rate also slows the 1-row step.",
+  "thermal": "every run started below 50 C, max 58.5 C, AICLK median 1350 MHz",
+  "raw": "strata-data/probes/p1/r0/r7t-*.{out,json,thermal.jsonl} (queue101)"
  }
 }
