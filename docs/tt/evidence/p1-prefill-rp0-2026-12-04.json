@@ -70,8 +70,155 @@
   "raw": "strata-data/probes/p1/rp0-cpu/stats.json (windows), strata-data/probes/p1/rp0-cpu/routing-code-review-4000.pt"
  },
  "d1_per_block_device_time": {
-  "status": "first run failed before the warm pass (queue122 rp0-d1-4k, rc 1): the label wrapper of ttnn._ttnn_execute_trace hid the binding's signature line, which the chain's runtime surface check reads (demo tools/resident_decode.py:167, 183-184). Fixed (functools.wraps; a test runs that check with the labels installed); rerun rp0-d1.sh",
-  "raw": "strata-data/probes/p1/rp0-d1-4k/run.err"
+  "status": "rerun passed (queue123: rp0-d1.sh unchanged, 2026-12-03 16:35-17:08 UTC, both runs rc 0, thermal 0; the first run of queue122 had failed on the trace wrapper's lost doc line, fixed in 0bbbceae)",
+  "method": "tt/tools/decode_profile.py --device-profiler --block-labels --drain-each-progress (demo decode, MTP 4, slab forms 2048/1024/512, 131K allocated), then tt/tools/prefill_blocks.py analyze; the per-block numbers are device kernel time per op of one slab trace replay, summed by the demo call that dispatched it (labelled share 99.5%)",
+  "slab_at_context_0": {
+   "kernel_ms": {
+    "code-review-4000": 828.654,
+    "code-review-32000": 832.958
+   },
+   "ops": "12811 of 12811 (complete in both runs)",
+   "blocks_ms_4k": {
+    "moe.compute": 164.299,
+    "moe.combine": 131.184,
+    "moe.reduce": 37.753,
+    "moe.router_shared": 28.578,
+    "hc": 121.458,
+    "qsa.attention": 88.825,
+    "qsa.indexer": 71.37,
+    "qsa.proj": 21.811,
+    "qsa.cache_write": 1.43,
+    "gdn": 92.151,
+    "ple": 35.984,
+    "mtp": 29.322,
+    "outside": 4.49
+   },
+   "blocks_ms_32k": {
+    "moe.compute": 157.734,
+    "moe.combine": 131.187,
+    "moe.reduce": 49.785,
+    "moe.router_shared": 28.536,
+    "hc": 118.884,
+    "qsa.attention": 90.332,
+    "qsa.indexer": 71.303,
+    "qsa.proj": 20.861,
+    "qsa.cache_write": 1.431,
+    "gdn": 92.919,
+    "ple": 35.957,
+    "mtp": 29.49,
+    "outside": 4.541
+   }
+  },
+  "slab_at_2048": {
+   "kernel_ms": 881.323,
+   "blocks_ms": {
+    "moe.compute": 158.835,
+    "moe.combine": 131.293,
+    "moe.reduce": 46.361,
+    "moe.router_shared": 28.52,
+    "hc": 118.795,
+    "qsa.attention": 137.109,
+    "qsa.indexer": 71.4,
+    "qsa.proj": 21.064,
+    "qsa.cache_write": 1.431,
+    "gdn": 92.821,
+    "ple": 35.987,
+    "mtp": 33.14,
+    "outside": 4.567
+   },
+   "note": "qsa.attention 90 -> 137 ms from context 0 to 2048; everything else within 3 ms"
+  },
+  "reading": [
+   "The routed MoE that RP1 replaces is moe.compute (one moe_compute call per layer, 158-164 ms) plus moe.combine (the routed partial's other ops and the local sum, 131 ms): about 290 ms of an 830 ms slab, 35%. Its collectives (moe.reduce, 38-50 ms) and the router with the shared expert (29 ms) stay.",
+   "Then hyper-connections 119-121 ms, the QSA blocks 183-185 ms (attention 89-90, indexer 71, projections 21-22), GDN 92-93, PLE 36, the MTP layer's slab rows 29.",
+   "Two runs at context 0 agree within 1% (828.7 and 833.0 ms; moe.compute 164 vs 158, moe.reduce 38 vs 50 are the largest differences)."
+  ],
+  "summaries": {
+   "rp0-d1-4k": {
+    "request": 0,
+    "slabs": 2,
+    "complete_slabs": 1,
+    "mean_slab_ms": 828.654,
+    "per_slab": [
+     {
+      "position": 0,
+      "trace": 18,
+      "kernel_ms": 828.654,
+      "ops": 12811,
+      "ops_captured": 12811,
+      "complete": true
+     },
+     {
+      "position": 2048,
+      "trace": 21,
+      "kernel_ms": 877.395,
+      "ops": 11921,
+      "ops_captured": 12745,
+      "complete": false
+     }
+    ]
+   },
+   "rp0-d1-32k": {
+    "request": 0,
+    "slabs": 5,
+    "complete_slabs": 2,
+    "mean_slab_ms": 857.14,
+    "per_slab": [
+     {
+      "position": 0,
+      "trace": 18,
+      "kernel_ms": 832.958,
+      "ops": 12811,
+      "ops_captured": 12811,
+      "complete": true
+     },
+     {
+      "position": 2048,
+      "trace": 18,
+      "kernel_ms": 881.323,
+      "ops": 12811,
+      "ops_captured": 12811,
+      "complete": true
+     },
+     {
+      "position": 4096,
+      "trace": 18,
+      "kernel_ms": 878.256,
+      "ops": 12645,
+      "ops_captured": 12811,
+      "complete": false
+     },
+     {
+      "position": 6144,
+      "trace": 18,
+      "kernel_ms": 857.173,
+      "ops": 11341,
+      "ops_captured": 12811,
+      "complete": false
+     },
+     {
+      "position": 8192,
+      "trace": 18,
+      "kernel_ms": 541.246,
+      "ops": 7681,
+      "ops_captured": 12811,
+      "complete": false
+     }
+    ]
+   }
+  },
+  "raw": [
+   "strata-data/probes/p1/rp0-d1-4k/blocks.json",
+   "strata-data/probes/p1/rp0-d1-32k/blocks.json",
+   "strata-data/probes/p1/rp0/rp0-d1b.log"
+  ],
+  "incomplete_captures": {
+   "why": "The profiler's buffers are drained only at progress calls, and the driver calls back only after a non-slab chunk's event (qwen38_prefill_driver.py:797, `between_chunks ... kind != \"slab\"`), so a long prompt replays all its slabs between two drains and the buffers keep the first ones.",
+   "4k": "request 0's slab at P 0 is complete (828.7 ms, the table above); its second 2048-row slab (the padded form, trace 21) holds 11,921 of 12,745 ops; request 1 holds 1,363 of 12,811. The old summary took the last request, so it reported that partial slab.",
+   "32k": "request 0's 15 slabs: complete at P 0 and 2048, partial at 4096 (12,645 ops), 6144 (11,341) and 8192 (7,681), the rest absent; request 1 absent. So no slab near 30K.",
+   "request_index": "prefill_blocks.summary now takes the last request that has a complete slab and picks complete slabs only; every slab of that request is listed with its completeness (per_slab).",
+   "fix": "decode_profile.py --drain-each-replay: synchronize and read the profiler before every prefill trace replay (the driver's _replay_trace), so each slab (about 12.8K ops, within --programs) is captured whole; kernel times are unchanged, the host's one-slab-ahead overlap is lost (wall time only). Rerun: rp0-d1c.sh (the 32K request only)."
+  }
  },
  "d2_host_split": {
   "status": "measured 2026-12-03 16:19-16:23Z (queue122), rp0-d2.sh: the serving run-config (resident MTP decode, 131,072 allocated, KCB 40, demo levers), one start, two requests per prompt, the second's numbers; start 46.0 C, max 63.2 C, AICLK 1256-1350 MHz under load, no thermal trip",

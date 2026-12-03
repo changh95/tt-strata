@@ -163,6 +163,15 @@ def test_analyze_splits_each_session_by_block_and_finds_the_requests_and_positio
     sm = B.summary(res)
     assert sm["request"] == 1 and sm["slabs"] == 2 and sm["slab_p0"]["position"] == 0 and sm["slab_last"]["position"] == 2048
     assert sm["slab_p0"]["complete"] and list(sm["slab_p0"]["blocks_ms"])[0] == "moe.compute"
+    assert sm["complete_slabs"] == 2 and [x["position"] for x in sm["per_slab"]] == [0, 2048]
+    # the profiler's buffers filled: request 1 kept part of its first slab only, request 0's second slab is partial -> request 0's
+    # complete first slab is picked for both ends, the partial ones are only listed
+    cut = {k: v for k, v in sessions.items() if k != (t2048, 3) and k != (t2048, 4)}
+    cut[(t2048, 3)] = sessions[(t2048, 3)][:5]
+    cut[(t2048, 2)] = sessions[(t2048, 2)][:5]
+    sm = B.summary(B.analyze_sessions(cut, labels))
+    assert sm["request"] == 0 and sm["complete_slabs"] == 1 and sm["slab_p0"]["position"] == sm["slab_last"]["position"] == 0
+    assert sm["slab_p0"]["complete"] and [x["complete"] for x in sm["per_slab"]] == [True, False]
 
 
 def test_read_sessions_takes_one_devices_trace_rows(tmp_path):

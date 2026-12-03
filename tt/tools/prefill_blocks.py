@@ -360,26 +360,35 @@ def positions(sessions: list[dict]) -> None:
         p_of[s["request"]] += s["rows"]
 
 
+def _complete(s: dict) -> bool:
+    return s["ops_captured"] is None or s["ops"] >= s["ops_captured"]
+
+
 def summary(result: dict, rows: int = 2048) -> dict:
-    """The first and the last `rows`-row slab of the last request (context 0 and the deepest position), side by side with the plan's blocks."""
-    reqs = [s["request"] for s in result["sessions"] if s["request"] is not None]
-    if not reqs:
+    """The first and the last complete `rows`-row slab (context 0 and the deepest position) of the last request that has a complete one,
+    side by side with the plan's blocks. The profiler's buffers can fill during a request, so a later request (or a later slab) may hold
+    only part of its ops: those are listed (`per_slab`) but not picked while a complete one exists."""
+    slabs_all = [s for s in result["sessions"] if s["request"] is not None and s["rows"] == rows]
+    if not slabs_all:
         return {}
-    last = max(reqs)
-    slabs = [s for s in result["sessions"] if s["request"] == last and s["rows"] == rows]
-    if not slabs:
-        return {}
-    pick = {"slab_p0": slabs[0], "slab_last": slabs[-1]}
+    reqs = sorted({s["request"] for s in slabs_all})
+    with_complete = [r for r in reqs if any(_complete(s) for s in slabs_all if s["request"] == r)]
+    last = (with_complete or reqs)[-1]
+    slabs = [s for s in slabs_all if s["request"] == last]
+    full = [s for s in slabs if _complete(s)] or slabs
+    pick = {"slab_p0": full[0], "slab_last": full[-1]}
     out = {}
     for k, s in pick.items():
         out[k] = {"position": s["position"], "trace": s["trace"], "session": s["session"], "kernel_ms": s["kernel_ms"], "ops": s["ops"],
-                  "ops_captured": s["ops_captured"], "complete": s["ops_captured"] is None or s["ops"] >= s["ops_captured"],
-                  "labelled_share": s["labelled_share"],
+                  "ops_captured": s["ops_captured"], "complete": _complete(s), "labelled_share": s["labelled_share"],
                   "blocks_ms": {b: s["blocks"][b]["ms"] for b in BLOCK_ORDER if b in s["blocks"]},
                   "categories_ms": {c: v["ms"] for c, v in sorted(s["categories"].items(), key=lambda kv: -kv[1]["ms"])}}
     out["request"] = last
     out["slabs"] = len(slabs)
-    out["mean_slab_ms"] = round(sum(s["kernel_ms"] for s in slabs) / len(slabs), 3)
+    out["complete_slabs"] = sum(_complete(s) for s in slabs)
+    out["mean_slab_ms"] = round(sum(s["kernel_ms"] for s in full) / len(full), 3)
+    out["per_slab"] = [{"position": s["position"], "trace": s["trace"], "kernel_ms": s["kernel_ms"], "ops": s["ops"], "ops_captured": s["ops_captured"],
+                        "complete": _complete(s)} for s in slabs]
     return out
 
 

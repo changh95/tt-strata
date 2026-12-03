@@ -51,6 +51,22 @@ def profiler_env(out: Path, programs: int) -> dict[str, str]:
             "TT_METAL_PROFILER_DIR": str(out / "profiler"), "STRATA_ENGINE_PROFILE": "1"}
 
 
+def drain_before_replays(ttnn, driver_cls) -> None:
+    """Make the prefill driver (the demo's Qwen38ChunkPrefill, tools/qwen38_prefill_driver.py:462 `_replay_trace`) synchronize and read
+    the device profiler before every trace replay, so each slab's ops fit the profiler's buffers by themselves (a 2048 slab is about
+    12.8K ops; without this the driver replays every slab of a long prompt before the next progress call drains, and the buffers keep
+    only the first few slabs). It serializes the host's one-slab-ahead prepare with the device: kernel times are unchanged, wall times
+    are not."""
+    replay = driver_cls._replay_trace
+
+    def drained(self, trace_id, *, blocking):
+        ttnn.synchronize_device(self.mesh)
+        ttnn.ReadDeviceProfiler(self.mesh)
+        return replay(self, trace_id, blocking=blocking)
+    drained.__wrapped__ = replay
+    driver_cls._replay_trace = drained
+
+
 def pct(xs, q):
     xs = sorted(xs)
     return xs[min(len(xs) - 1, int(round(q * (len(xs) - 1))))] if xs else None
@@ -289,6 +305,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--drain-each-progress", action="store_true",
                     help="with --device-profiler: read the device profiler at every prefill progress call, so a long prompt's later slabs are not "
                          "dropped when the profiler's buffers fill (it adds host time between slabs, not kernel time)")
+    ap.add_argument("--drain-each-replay", action="store_true",
+                    help="with --device-profiler: synchronize and read the device profiler before every prefill trace replay (drain_before_replays), "
+                         "so every slab of a long prompt is captured whole (kernel times unchanged, wall times not)")
     ns = ap.parse_args(own)
     out = Path(ns.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -376,6 +395,10 @@ def main(argv: list[str]) -> int:
                                  "after_driver_ms": round(r.prefill_seconds * 1e3 - wall, 3) if wall is not None else None})
             return r
         flow.run = run
+    if ns.drain_each_replay and ns.device_profiler:                    # P1 RP0 D1: one complete slab near 30K (after the start's own replays)
+        import importlib as _importlib
+        import ttnn as _ttnn
+        drain_before_replays(_ttnn, _importlib.import_module(f"{M.paths.DEMO_PKG}.tools.qwen38_prefill_driver").Qwen38ChunkPrefill)
     report["head_trace_ids"] = list(getattr(chain, "head_trace_ids", []) or [])
     report["tail_trace_ids"] = list(getattr(chain, "tail_trace_ids", []) or [])
 
