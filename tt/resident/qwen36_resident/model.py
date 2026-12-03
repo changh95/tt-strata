@@ -2011,8 +2011,8 @@ class ResidentModel:
             assert lm_head and B == 1 and groups == 1 and not self.sample and not verify and not self.rows, "R6.1: batch 1, no device feed"
             self.cand_stage_t = l1(torch.zeros(S, 2 * CAND_K + 16, dtype=torch.int32), grid, [1, 2 * CAND_K + 16], ttnn.uint32,
                                    layout=ttnn.ROW_MAJOR_LAYOUT)
-            # (the lists the host reads: DRAM, a 2 CAND_K-word page per streamer, chip c's at its own pages — one DRAM read a chip)
-            self.cand_dram_t = dram_t(torch.zeros(n * S, 2 * CAND_K, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
+            # (the lists the host reads: DRAM, one page a chip — the S streamers' 2 CAND_K-word lists in turn — one contiguous read)
+            self.cand_dram_t = dram_t(torch.zeros(n, S * 2 * CAND_K, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         # (row groups: the records live in the hub's parity-0 slots instead, mlp_hub.cpp; this L1 tensor would take its
         # range on every core: 262 KB at 32 sampled rows)
         # (slice 3) the streamers' record pages (cb_moe_rec over them: the hub writes there) and the hub's route lists / staging

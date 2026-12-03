@@ -990,11 +990,12 @@ void kernel_main() {
                         }
                     }
                     if constexpr (kCandStage) {
-                        // (R6.1: the list to page `core` of the DRAM list tensor, common runtime arg 1 — the host reads all of a chip's
-                        // lists in one DRAM read; a read of the 32 streamers' L1 staging areas was ~4 ms a token, smoke-resident-b)
+                        // (R6.1: the list at offset `core` of the chip's one page of the DRAM list tensor, common runtime arg 1 — the
+                        // host reads a chip's lists as one contiguous page; 32 pages a chip, or the 32 streamers' L1 staging areas,
+                        // cost ms a token, smoke-resident-b / -c)
                         const InterleavedAddrGen<true> cand_dram{
-                            .bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = sampling::kListBytes};
-                        noc_async_write(stage, cand_dram.get_noc_addr(core), sampling::kListBytes);
+                            .bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = num_streamers * sampling::kListBytes};
+                        noc_async_write(stage, cand_dram.get_noc_addr(0, core * sampling::kListBytes), sampling::kListBytes);
                     }
                     for (uint32_t u = 0; !kCandStage && u < batch; u++) {
                         const uint32_t r = gr * batch + u;
