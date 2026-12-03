@@ -584,11 +584,15 @@ def verify2(ns) -> dict:
     import flashnext as F
     from qwen36_resident.model import Dims, ResidentModel, State, torch_step
     ns.preset = "real"
+    n_steps = ns.steps
+    if getattr(ns, "accept", "argmax") != "argmax":  # (--accept all / alt: up to two tokens a step)
+        ns.steps = 2 * n_steps + 2
     inp = d1_inputs(ns)
+    ns.steps = n_steps
     layers = interval = inp.layers
     V = getattr(ns, "lm_head", 0)
     ple = inp.pd is not None
-    res = dict(mode="verify2", rows=[])
+    res = dict(mode="verify2", rows=[], accept=getattr(ns, "accept", "argmax"))
     with session(ns) as mesh:
         t0 = time.time()
         d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, **(dict(vocab=V) if V else {}))
@@ -660,6 +664,7 @@ def verify2(ns) -> dict:
         hc.mm = M.lofi_mm
         ids, x0s, es = inp.ids, inp.x0s, inp.es
         p, ring, slot, step = 0, 0, 0, 0
+        prev = None  # (the chunked GDN at R = 2, model.GDN_CHUNK2: the previous step's accepted row; None: the first step)
         while p + 1 < len(ids) and step < ns.steps:
             # the reference, row by row on copies (row 1 from row 0's state)
             states, hcs, outs = [], [], []
@@ -671,7 +676,7 @@ def verify2(ns) -> dict:
                 states.append(r_st)
                 hcs.append(r_hc)
                 outs.append(torch.cat([lg[: d.vocab_chip] for lg in o[1]]) if V else None)
-            ts = model.token_state(torch.stack([x0s[p], x0s[p + 1]]), [P0 + p, P0 + p + 1], ring=ring, slot=slot,
+            ts = model.token_state(torch.stack([x0s[p], x0s[p + 1]]), [P0 + p, P0 + p + 1], ring=ring, slot=slot, prev=prev,
                                    ple_e=torch.stack([es[p], es[p + 1]]) if ple else None)
             model.step(ts)
             ttnn.synchronize_device(mesh)
@@ -695,6 +700,10 @@ def verify2(ns) -> dict:
                 a = 1 if int(am[0]) == ids[p + 1] else 0
             else:
                 a = 1
+            # (--accept: all — both rows taken every step, the stream fed two tokens a step; alt — rows 0, 1 alternately: the
+            # next step continues from either row, e.g. the chunked GDN's commit of row a, model.GDN_CHUNK2)
+            acc = getattr(ns, "accept", "argmax")
+            a = 1 if acc == "all" else (step % 2 if acc == "alt" else a)
             sparse = lists and (P0 + p + 2) // 4 > 512  # (the last row's switch: then both rows select, row 0 possibly all of 512)
             if sparse:
                 lst = model.qsa_list()[:, 0]  # [n, 2, 512]
@@ -745,7 +754,7 @@ def verify2(ns) -> dict:
             res["rows"].append(row)
             print(f"verify2 {json.dumps(row)}", flush=True)
             ref, hc = states[a], hcs[a]
-            ring, slot, p, step = ring + 1 + a, slot ^ a, p + 1 + a, step + 1
+            ring, slot, p, step, prev = ring + 1 + a, slot ^ a, p + 1 + a, step + 1, a
         res["bit_equal_vs_1row"] = exact
         print(f"verify2 bit-equal to the 1-row decode: row 0 {exact['equal'][0]}/{exact['rows'][0]}, "
               f"row 1 {exact['equal'][1]}/{exact['rows'][1]}", flush=True)
@@ -1164,7 +1173,7 @@ def tpot(ns) -> dict:
         res["seconds"] = dict(loaded["seconds"], total_build=round(pc() - t0, 1))
         print(f"tpot: built in {res['seconds']}", flush=True)
         ctx = None
-        ring, slot = 0, 0  # (R = 2: the verify's conv ring step and GDN state slot, model.token_state)
+        ring, slot, prev = 0, 0, None  # (R = 2: the verify's conv ring step, GDN state slot and (GDN_CHUNK2) accepted row, model.token_state)
 
         def state_for(tok, p):  # (the host's part of a token: PLE row, embedding row, token state; times in ms; R = 2: a pair at p, p + 1)
             nonlocal ctx
@@ -1178,7 +1187,7 @@ def tpot(ns) -> dict:
             x0s = [embed(t) for t in toks]
             c = pc()
             if R == 2:
-                ts = model.token_state(torch.stack(x0s), [p, p + 1], ring=ring, slot=slot, ple_e=torch.stack(es))
+                ts = model.token_state(torch.stack(x0s), [p, p + 1], ring=ring, slot=slot, prev=prev, ple_e=torch.stack(es))
             else:
                 ts = model.token_state(x0s[0], p, ple_e=es[0])
             return ts, dict(ple=(b - a) * 1e3, embed=(c - b) * 1e3, state=(pc() - c) * 1e3)
@@ -1198,7 +1207,7 @@ def tpot(ns) -> dict:
         ttnn.synchronize_device(mesh)
         res["first_step_ms"] = round((pc() - a) * 1e3, 2)
         am = argmax()
-        ring, slot = ring + 2, slot ^ 1
+        ring, slot, prev = ring + 2, slot ^ 1, 1
         capture_trace_safely(model)
         prompt, gen = [], []
         agree_ref = int(ref_argmax is not None and am == ref_argmax[0])
@@ -1234,7 +1243,7 @@ def tpot(ns) -> dict:
                 row["wall"] = (pc() - a) * 1e3
                 row["split"] = split
                 if R == 2:  # (each row's argmax against the stream's next token: the acceptance a K = 1 draft equal to it would see)
-                    ring, slot = ring + 2, slot ^ 1
+                    ring, slot, prev = ring + 2, slot ^ 1, 1
                     nxt = fed(j + 2)
                     row["argmax_rows"] = am
                     agree_stream[0] += am[0] == tok[1]
@@ -1280,6 +1289,29 @@ def tpot(ns) -> dict:
     return res
 
 
+def gdn_head_timeline(model, tick_us: float) -> dict:
+    """RESIDENT_GDN_TS=1 (the sequential GDN head path): per head core its first 64 (layer, row) steps' marks (gdn_head_compute.cpp: 0 start,
+    1 the q / k norms, 2 the gates, 3 delta, 4 k^T, 5 the state update, 6 o, 8 the gated output), medians over the chips' head cores and
+    layers 1..; R = 2 rows (verify): step 2 l + r, and row 1's start after row 0's end of the same layer (its wait for row 0's stored state)"""
+    import ttnn
+    g = ttnn.to_torch(model.gdn_ts_t, mesh_composer=ttnn.ConcatMeshToTensor(model.mesh, dim=0)).to(torch.int64) & 0xFFFFFFFF
+    g = g.reshape(-1, 64, 16)
+    R = model.R if model.verify else 1
+    med = lambda v: round(sorted(v)[len(v) // 2], 3) if v else None  # noqa: E731
+    span = lambda c, it, a, b: ((int(g[c, it, b]) - int(g[c, it, a])) % 2**32) * tick_us  # noqa: E731
+    parts = dict(norms=(0, 1), gates=(1, 2), delta=(2, 3), kt=(3, 4), state=(4, 5), o=(5, 6), out=(7, 8), step=(0, 8))
+    out = {}
+    for k, (a, b) in parts.items():
+        for r in range(R):
+            v = [span(c, it, a, b) for c in range(g.shape[0]) for it in range(R + r, 64, R) if g[c, it, a] and g[c, it, b]]
+            out[f"{k}_us" if R == 1 else f"{k}_row{r}_us"] = med(v)
+    if R == 2:
+        v = [((int(g[c, it + 1, 0]) - int(g[c, it, 8])) % 2**32) * tick_us for c in range(g.shape[0]) for it in range(2, 63, 2)
+             if g[c, it, 8] and g[c, it + 1, 0]]
+        out["row1_start_after_row0_end_us"] = med(v)
+    return out
+
+
 def step_timeline(model, layers: int, step_ms: float) -> dict:
     """P1 R7.1 (tpot --timeline): the last step's stages, medians over layers 1.. (and chips, cores): the MoE cores' W0/W1, W2 and MLP
     half (r3_check.moe_timeline; ticks to us by the step's device time over the readers' span) and per routed expert (the core's time
@@ -1318,6 +1350,11 @@ def step_timeline(model, layers: int, step_ms: float) -> dict:
         out["moe"].update(experts_per_layer_mean=round(sum(map(sum, nexp)) / layers, 3),
                           experts_per_chip_mean=round(sum(map(sum, nexp)) / (layers * model.d.n), 3),
                           experts_per_chip_max=max(max(v) for v in nexp))
+    if getattr(model, "gdn_ts_t", None) is not None:  # (RESIDENT_GDN_TS=1, the sequential GDN head: gdn_head_compute.cpp marks)
+        try:
+            out["gdn"] = gdn_head_timeline(model, us)
+        except Exception as e:  # noqa: BLE001
+            out["gdn"] = dict(error=f"{type(e).__name__}: {e}"[:400])
     for key, fn in (("routing", lambda: routing_breakdown(model, layers, us) if getattr(model, "moe_router", False) else None),
                     ("hc", lambda: hc_timeline(model, layers, us, ple=getattr(model, "ple", None) is not None)
                      if getattr(model, "hub_ts_t", None) is not None and getattr(model, "hc", None) is not None else None),
@@ -1682,6 +1719,9 @@ def main(argv=None) -> int:
     ap.add_argument("--moe", action="store_true", help="verify2: R7.1(b), the layers' real MoE on the 2 rows (router on device, routed experts)")
     ap.add_argument("--taps", action="store_true", help="verify2: the hub taps layer --tap-layer's rounds on both models (verify_round_checks)")
     ap.add_argument("--alone", action="store_true", help="verify2: the verify model only (no 1-row model beside it: no bit-equality check)")
+    ap.add_argument("--accept", default="argmax", choices=("argmax", "all", "alt"),
+                    help="verify2: the row the next step continues from — row 0's argmax equal to the draft (argmax), always 1 (all), "
+                         "alternately 0 / 1 (alt)")
     ap.add_argument("--qsa", action="store_true", help="device: R4.1, the attention layer is checkpoint layer 3's QSA (dense below 2,048 tokens)")
     ap.add_argument("--max-pos", type=int, default=256, help="device: the State's (and the QSA caches') context")
     ap.add_argument("--vocab", type=int, default=248320, help="r5: the LM head's vocab rows (248,320: all)")

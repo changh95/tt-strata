@@ -168,6 +168,7 @@ def streamer_kernels(model) -> list:
 CORE_GROUPS = {
     "hub": (("mlp_hub.cpp", None), ("hub_compute.cpp", None)),
     "gdn_head": (("gdn_head_reader.cpp", None), ("gdn_head_writer.cpp", None), ("gdn_head_compute.cpp", None)),
+    "gdn_chunk": (("gdn_chunk_reader.cpp", None), ("gdn_chunk_writer.cpp", None), ("gdn_chunk_compute.cpp", None)),
     "attn_chunk": (("attn_worker_reader.cpp", None), ("attn_worker_writer.cpp", None), ("attn_worker_compute.cpp", "ATTN_CHUNK_CORE")),
     "attn_tail": (("attn_worker_reader.cpp", None), ("attn_worker_writer.cpp", None), ("attn_worker_compute.cpp", "ATTN_TAIL_CORE")),
     "attn_leader": (("attn_leader_reader.cpp", None), ("attn_leader_writer.cpp", None), ("attn_leader_compute.cpp", None)),

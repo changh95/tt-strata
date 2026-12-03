@@ -107,6 +107,9 @@ HEAD_FP32_CBS = (5, 6, 7, 15, 30, 31)
 CHUNK_FP32_CBS = (5, 6, 11, 16, 25, 28)
 # (GDN of a verify of R > 2 rows in the chunked / WY form, gdn_chunk_*.cpp; 0: the rows one after another)
 GDN_CHUNK = os.environ.get("RESIDENT_GDN_CHUNK", "1") == "1"
+# (P1 R7.1: the 2-row verify too — its two rows in one state pass instead of row 1 after row 0's stored state; RESIDENT_GDN_CHUNK2=1, off
+# until measured: the token state then carries prev = a, the previous step's accepted row, instead of the GDN state slot)
+GDN_CHUNK2 = os.environ.get("RESIDENT_GDN_CHUNK2", "0") == "1"
 # (attention of a verify of R > 2 rows in packed passes of several rows, attn_common.hpp; 0: a pass per row)
 ATTN_PACKED = os.environ.get("RESIDENT_ATTN_PACKED", "1") == "1"
 # (row groups: attention tail cores taking the active users alternately, attn_common.hpp kTails; 1 = one tail. Two
@@ -1255,7 +1258,7 @@ class ResidentModel:
         R = 0 if not verify else (2 if verify is True else int(verify))
         assert R in (0, 2, 4, 8), "verify runs 2, 4 or 8 rows"
         self.verify, self.R = bool(verify), R
-        self.gdn_chunk = R > 2 and GDN_CHUNK
+        self.gdn_chunk = (R > 2 or (R == 2 and GDN_CHUNK2)) and GDN_CHUNK
         self.taps = list(taps or [])
         assert len(self.taps) <= 5
         self.rows = rows

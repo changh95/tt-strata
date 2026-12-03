@@ -36,7 +36,7 @@ constexpr uint32_t batch = get_compile_time_arg_val(8);
 constexpr uint32_t st = Kt * Vt;
 constexpr uint32_t kTokPrev = 14;  // token state word: the previous verify step's accepted drafts (kNone: none)
 constexpr uint32_t kNone = 0xFFFFFFFFu;
-static_assert(batch > 2 && batch <= 16, "a chunk of R rows of one user");
+static_assert(batch >= 2 && batch <= 16, "a chunk of R rows of one user (P1 R7.1: R = 2 too, model.py GDN_CHUNK2)");
 
 // CBs (see gdn_chunk_compute.cpp)
 constexpr uint32_t cb_q_in = 0, cb_k_in = 1, cb_v_in = 2, cb_z_in = 3, cb_norm_w = 4, cb_s_base = 5;
