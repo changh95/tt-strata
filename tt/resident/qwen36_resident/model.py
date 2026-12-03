@@ -163,8 +163,8 @@ QSA_INPLACE = MODEL == "flashnext" and os.environ.get("RESIDENT_QSA_INPLACE", "0
 # (every chip all 4 heads: R4.2 scores the blocks locally, no cross-chip sum), the raw-key ring and the compressed index cache per layer
 # copy, kernels/attn_common.hpp kIt / kIqT)
 QID, QRATIO, QIH = 128, 4, 4
-# (R4.3d: chip-split scoring from more than 8,192 complete blocks, kernels/qsa_xchg.hpp; RESIDENT_QSA_CHIPSPLIT=0 turns it off)
-QSA_CHIPSPLIT = QSA_INPLACE and os.environ.get("RESIDENT_QSA_CHIPSPLIT", "1") != "0"
+# (R4.3d: chip-split scoring from more than 8,192 complete blocks, kernels/qsa_xchg.hpp; RESIDENT_QSA_CHIPSPLIT=1 turns it on; off by default since it hung on T2)
+QSA_CHIPSPLIT = QSA_INPLACE and os.environ.get("RESIDENT_QSA_CHIPSPLIT", "0") == "1"  # (default OFF: hung on T2 at its first split step, docs/incidents/2026-12-03.md)
 QSA_CS_MIN_BLOCKS = 8192  # (qsa_xchg::kCsMinBlocks: the split runs with more complete blocks than this)
 QSA_XWORDS = 3 * 4 * 528 + 16  # (qsa_xchg::kXWords)
 QSA_SELX = 9328  # (attn_common.hpp kSelX: the leader's receive area in its selection buffer, words)
