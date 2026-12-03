@@ -1,4 +1,4 @@
-# Project state (as of 2026-12-03)
+# Project state (as of 2026-12-04)
 
 - **M0** done (tag `m0`). **M1** done on the Galaxy (tag `m1`, 2026-11-12): Strata's unmodified server drives our engine (`tt/engine/`) serving Qwen3.8-Flash-Next (all 512 experts, BF4 experts from the demo's converter) on a 1x4 line, TP 4, fabric 1D, context ≤ 32,704. Startup replay 96/96; GSM8K 49/50 (G7); repeats identical (G8); G6 missed and reported (top-1 87.37 %, KL 0.142). 32K prefill 42.4 s, decode ~40 tok/s on x1 links (reference only).
 - **Targets (owner, 2026-11-19 and 2026-12-01):** T2 = QuietBox 2 (2x p300c = 4 Blackhole chips in a ring; Qwen on the M1 route, then DeepSeek V4.1-Flash with a host tier); T1 = one p150a (Qwen, single chip, tiered experts). The Galaxy was only a fast dev machine and is no longer used.
@@ -9,3 +9,7 @@
 - Known: the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs improved stock softplus); the test is not edited.
 - **Parallel T1 work (2026-12-02):** the owner may work on one p150 elsewhere on a branch (e.g. `t1-p150`); T2 stays on `main`. When a shared module changes (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options), say so in the commit message. A T1 session must record its own host facts (PINS.md "Host stack, T1").
 - **P1 status 2026-12-03 (evening):** serving default = the resident decode after the demo's prefill (`strata-tt-engine --decode resident`, `tt/resident`, run-config `t2-qwen-pack-resident.json`): 131K allocated, the demo prefill levers (`tt/patches/p1-prefill-levers`), pack Q2_0, its own resident start-up records required (records belong to one resident build: any kernel/KCB/flag/arena change -> new records). Prompt 1,731 / 2,160 / 2,343 tok/s, output 118 / 107 / 95 tok/s at 1K / 4K / 32K; G7 50/50; smoke incl. sampling ok. The demo decode with MTP 4 stays (`--mtp 4`, 50-60 tok/s). Stop line: 1K prompt passes; 4K/32K prompt ~45/41%; output 55-69%. Next: resident MTP (R7), sampler overhead (~4 ms/token), chip-split fix check; then the structural prefill redesign (owner's order). DeepSeek V4.1-Flash after P1.
+- **P1 status 2026-12-04:** resident-mtp got its own start-up records (13, `--repeat 2` deterministic; Ref A' pass, 11 hard mismatches,
+  27 near-ties) and G7 50/50, so `make_run_config` without `--decode` now writes the resident-mtp run-config (KCB 40, records required:
+  `t2-qwen-pack-resident-mtp.json`). The prefill redesign plan (Option 2a, RP0-RP5, `docs/tt/prefill-redesign-plan.md`) is approved; the
+  prefill sub-agent runs RP0 (measurements). Lessons from the bare-metal QB2 engine: `docs/tt/qb2-regen-lessons.md` (principles only).

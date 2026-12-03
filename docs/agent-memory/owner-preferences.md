@@ -15,3 +15,9 @@
   of its code, firmware, layouts or mechanisms). We design our own solutions in our stack, decided by our own measurements; no A/B or
   adoption of its engine or weights. The principles must carry over to the DeepSeek V4.1-Flash Strata implementation later
   (`docs/tt/qb2-regen-lessons.md`).
+- **Prefill redesign answers (owner, 2026-12-04):** a tolerance-level change of the prompt state is fine as long as the evals pass (Ref A',
+  G7, records remade); the RP1 slab-MoE drop-in may go into serving early at the lead's judgment; the decode expert layout is reviewed later.
+- **Form of the engine (owner, 2026-12-04):** our engine is Python code, not one binary (unlike the bare-metal engine). Host code is Python
+  driving ttnn / `ttnn.generic_op`; device kernels are C++ sources that tt-metal compiles at run time; no host binary or firmware of our own.
+  A binary at run time only if ever needed. Follow Strata's engine rules as closely as possible: the server starts `[exe, "--serve", *args]`
+  from the run-config, the stdin/stdout line protocol, one process, start-up records (ADR-002, ADR-015).
