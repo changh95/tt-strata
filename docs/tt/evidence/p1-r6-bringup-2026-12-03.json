@@ -524,5 +524,66 @@
   },
   "reading": "the 2-row MoE core is now faster per expert than the 1-row one (7.2 vs 8.1 us): the 1-row path's whole-tile SFPU ops cost per expert too, the next lever for the serving step",
   "raw": "strata-data/probes/p1/r0/r7hcm-alt, r7mw-* (queue104)"
+ },
+ "r7m1_one_row_moe": {
+  "what": "5e05391d: row-limited SFPU passes in the 1-row MoE (silu, silu x u, the expert weight, the shared expert's gate path): an R6 binary change (trisc1), the packed values the same",
+  "stream_knobs_first": "1-row expert stream at 8.12 us/expert regardless of RESIDENT_MOE_INFLIGHT 2/4/6 (not in-flight bound); BANK_PRIORITY=0 worse (9.17 us)",
+  "tpot_1K_1_row": {
+   "device_ms": [
+    8.176,
+    7.502
+   ],
+   "tpot_ms": [
+    8.507,
+    7.869
+   ],
+   "per_expert_us": [
+    8.12,
+    7.08
+   ],
+   "bank_GBps": [
+    42.6,
+    48.8
+   ],
+   "y_mlp_us": [
+    62.8,
+    50.1
+   ]
+  },
+  "tpot_1K_2_rows_device_ms": 10.884,
+  "serving_smoke": "smoke-resident-j at 5e05391d: replay 13/13 identical (the serving output unchanged), bitexact ok",
+  "speed_table_s14": {
+   "prompt_tok_s": {
+    "1K": [
+     1730,
+     1716
+    ],
+    "4K": [
+     2162,
+     2165
+    ],
+    "32K": [
+     2343,
+     2348
+    ]
+   },
+   "output_tok_s": {
+    "1K": [
+     126.9,
+     127.2
+    ],
+    "4K": [
+     114.8,
+     114.6
+    ],
+    "32K": [
+     101.7,
+     99.6
+    ]
+   }
+  },
+  "against_s13": "output +8% at 1K (118 -> 127), +7% at 4K (107 -> 115), +6% at 32K (95 -> 101); prompt unchanged",
+  "thermal": "start below 50 C, max 65.8 C, AICLK median 1350 MHz",
+  "raw": "strata-data/probes/p1/r0/r7s-*, r7m1-*, strata-data/probes/p1/smoke-resident-j.*, s14-resident.* (queues 105-106)"
  }
 }
