@@ -61,6 +61,7 @@ def test_the_resident_decode_runs_its_calls_on_the_fake_mesh():
 
 
 def _run():
+    import ttnn
     import fake_mesh
     import r6_engine
     with fake_mesh.fake_ttnn() as mesh:
@@ -76,6 +77,28 @@ def _run():
         for t in (m.qsa_sel_lead_t, m.qsa_sel_w_t, m.moe_rec_t, m.moe_lists_t, m.o_in_t, m.logits_t):
             assert a <= t.buffer_address() < a + size
         r.capture()
+        # (r6-s2-handoff: a host write into a demo-owned tensor must use the demo's 2-D mapper (r6_engine.demo_mapper), or the
+        # tensor's topology is re-tagged and the demo's next validate_tensor refuses it; the fake mesh has no topology, so the writes
+        # into the view's tensors are recorded with their mappers)
+        demo_ids = {id(x) for q in view.qsa for x in (q.packed_kv_cache, q.compressed_index_cache, q.raw_key_ring, q.kept_raw)}
+        demo_ids |= {id(t) for _, t in list(view.gdn_recurrent) + list(view.gdn_history)} | {id(view.ple_history)}
+        demo_ids |= {id(t) for row in view.routed for t in row[1:]}
+        sentinel, writes = object(), []
+        r6_engine.demo_mapper = lambda mesh: sentinel
+        from_torch, copy = ttnn.from_torch, ttnn.copy_host_to_device_tensor
+
+        def from_torch_tagged(*a, mesh_mapper=None, **kw):
+            t = from_torch(*a, mesh_mapper=mesh_mapper, **kw)
+            t._mapper = mesh_mapper
+            return t
+        ttnn.from_torch = from_torch_tagged
+        ttnn.copy_host_to_device_tensor = lambda host, dev, *a, **kw: (writes.append((getattr(host, "_mapper", None), id(dev))),
+                                                                       copy(host, dev, *a, **kw))[1]
+        r.start(100, 1919, None, from_demo=True)
+        r.reset()
+        ttnn.from_torch, ttnn.copy_host_to_device_tensor = from_torch, copy
+        into_demo = [m_ for m_, d_ in writes if d_ in demo_ids]
+        assert len(into_demo) == 1 and all(m_ is sentinel for m_ in into_demo), (len(writes), into_demo)  # (the one QSA layer's ring)
         r.start(100, 1919, None, from_demo=True)
         t = r.step()
         assert isinstance(t, int) and r.p == 101

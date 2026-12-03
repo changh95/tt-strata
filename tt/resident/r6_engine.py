@@ -90,6 +90,24 @@ def draw(vals, ids, sampling, position: int) -> int:
     return int(ids[j])
 
 
+def demo_mapper(mesh):
+    """the mapper of a host write into a DEMO-owned replicated tensor: the demo's own (contracts.replicate_tensor_2d_mesh_mapper,
+    contracts.py:278-287: replicate over both axes of the (1, n) mesh), so the tensor keeps its (1, n) topology. A 1-D
+    ReplicateTensorToMesh re-tags it (n,), and the demo's next validate_tensor (contracts.py:361) refuses the tensor: r6-s2-handoff
+    poisoned the demo's reset_generic_state_inplace that way (the raw-key rings)."""
+    import ttnn
+    return ttnn.create_mesh_mapper(
+        mesh, ttnn.MeshMapperConfig([ttnn.PlacementReplicate(), ttnn.PlacementReplicate()], ttnn.MeshShape(1, mesh.get_num_devices())))
+
+
+def topology_of(t):
+    """a device tensor's distribution shape (tensor_topology), or None where the tensor has none (the fake mesh)"""
+    try:
+        return tuple(t.tensor_topology().distribution_shape())
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def _row(r):
     """a view row as a tuple (layer, ...): the engine's QsaView (engine_resident.py) gives (layer, KV rows, compressed keys, raw-key ring,
     the chunk state's kept raw keys)"""
@@ -321,10 +339,14 @@ class ResidentDecode:
         ring = img["ple_ring"].reshape(-1, img["ple_ring"].shape[-1])  # ([chips 9 4, 1024]: ple_host_tables' ring rows)
         ttnn.copy_host_to_device_tensor(
             ttnn.from_torch(ring, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=per_chip), m.ple_ring_t)
-        rep = ttnn.ReplicateTensorToMesh(self.mesh)
+        # (the raw-key rings are the DEMO's tensors: written with the demo's mapper, their topology checked unchanged)
+        rep2 = demo_mapper(self.mesh)
         for q, raw in zip(self.qsa, img["raw_ring"]):
+            before = topology_of(q[3])
             ttnn.copy_host_to_device_tensor(
-                ttnn.from_torch(raw.reshape(tuple(q[3].shape)), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), q[3])
+                ttnn.from_torch(raw.reshape(tuple(q[3].shape)), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep2), q[3])
+            if topology_of(q[3]) != before:
+                raise RuntimeError(f"R6 hand-off: the demo's raw-key ring of layer {q[0]} changed topology {before} -> {topology_of(q[3])}")
 
     # ---- the engine's hand-off check (tt/tools/r6_check.py) ----------------------------------------------------------------------------
     def read_images(self) -> dict:
