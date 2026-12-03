@@ -997,11 +997,11 @@ def device(ns) -> dict:
     return res
 
 
-def r5_model(mesh, ns, loaded=None, fake_routed: bool = False):
+def r5_model(mesh, ns, loaded=None, fake_routed: bool = False, verify: bool = False):
     """R5: the whole model on `mesh` — every layer's pack weights (flashnext.load_model: 36 GDN + 12 QSA mixers, out-projections, the
     routers and shared experts, 97 GRs, PLE, the LM head over ns.vocab rows), the routed experts from the demo's BF4 cache (or zeroed
     on device: fake_routed, a host-only build), the real router on device; a State at position 0 of ns.max_pos (zero: a fresh
-    sequence). Returns (model, d, loaded)."""
+    sequence). verify: the 2-row verify step (R7.1) of the same model. Returns (model, d, loaded)."""
     import fn_moe as M
     import flashnext as F
     from qwen36_resident.model import Dims, ResidentModel, State
@@ -1033,7 +1033,7 @@ def r5_model(mesh, ns, loaded=None, fake_routed: bool = False):
     hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"])
     t0 = time.time()
     model = ResidentModel(mesh, d, loaded["w"], st, layers, F.INTERVAL, moe=moe, lm_head=bool(V), hc=hc,
-                          timeline=getattr(ns, "timeline", False))
+                          timeline=getattr(ns, "timeline", False), verify=verify)
     loaded["seconds"]["model_build"] = time.time() - t0
     return model, d, loaded
 
@@ -1123,7 +1123,13 @@ def tpot(ns) -> dict:
     against Ref A' as r5), then --gen tokens fed from the device's argmax (compared with the demo's greedy continuation); --start-pos
     P0 = a seeded State (r5_state) and --gen fed tokens from P0 (the item's last prompt token first). The first step runs eagerly (it
     compiles the program), then the trace is captured; the last --split-steps generated tokens synchronize after the replay, which
-    splits device time from the read-back (they are left out of the TPOT)."""
+    splits device time from the read-back (they are left out of the TPOT).
+    P1 R7.1, the K = 1 decision (--rows 2, from a --start-pos P0): the 2-row verify step of the same model (r5_model verify), fed the
+    item's stream — its last prompt token, then the demo's greedy continuation, cyclic — two tokens a step at p, p + 1, both taken
+    (ring + 2, slot ^ 1: the step's work does not depend on the acceptance); a row of the output is a step (the TPOT keys are per step).
+    --feed stream feeds the 1-row step the same stream one token a step (the same tokens, the same routing history), instead of its
+    own argmax. --timeline: after the run, the last step's stages (step_timeline: MoE W0/W1 and W2 per core and per expert, the experts
+    per chip, the router's phases, the hub rounds, the QSA workers' marks)."""
     import ttnn
     import flashnext as F
     from r3_check import capture_trace_safely
@@ -1132,6 +1138,11 @@ def tpot(ns) -> dict:
     meta = json.loads((REF_AB / "meta.json").read_text())
     ids, plen = items[ns.item], meta[ns.item]["prompt_len"]
     P0 = ns.start_pos or 0
+    R = getattr(ns, "rows", 1)
+    stream_feed = R == 2 or getattr(ns, "feed", "argmax") == "stream"
+    if stream_feed and not P0:
+        raise ValueError("--rows 2 / --feed stream: from a seeded --start-pos P0 > 0")
+    stream = ids[plen - 1:]  # (the last prompt token, then the demo's greedy continuation)
     ref_argmax = None
     if not P0:
         seg = {s_["name"]: s_ for s_ in json.loads((REF_AB / "ref.tsv.seg.json").read_text())["segments"]}
@@ -1139,42 +1150,55 @@ def tpot(ns) -> dict:
         ref_argmax = [int(x.split("\t")[3]) for x in lines]
         ns.max_pos = max(ns.max_pos, -(-(plen + ns.gen) // 1024) * 1024)
     else:
-        ns.max_pos = max(ns.max_pos, -(-(P0 + ns.gen + 1) // 1024) * 1024)
+        ns.max_pos = max(ns.max_pos, -(-(P0 + R * (ns.gen + 1) + 1) // 1024) * 1024)
     src = F.PackSource(ns.pack, ns.tier)
     emb, embed = ple_lookup(src, ns), embed_rows(src)
     n_split = min(ns.split_steps, ns.gen)
     res = dict(mode="tpot", item=ns.item, start_pos=P0, prompt_len=plen if not P0 else None, gen=ns.gen, split_steps=n_split,
-               max_pos=ns.max_pos, qsa_debug=os.environ.get("RESIDENT_QSA_DEBUG"), ple_host=ns.ple_host, rows=[])
+               max_pos=ns.max_pos, qsa_debug=os.environ.get("RESIDENT_QSA_DEBUG"), ple_host=ns.ple_host, verify_rows=R,
+               feed="stream" if stream_feed else "argmax", rows=[])
     med = lambda v: round(sorted(v)[len(v) // 2], 3) if v else None  # noqa: E731
     with session(ns) as mesh:
         t0 = pc()
-        model, d, loaded = r5_model(mesh, ns, fake_routed=getattr(ns, "fake", False))
+        model, d, loaded = r5_model(mesh, ns, fake_routed=getattr(ns, "fake", False), verify=R == 2)
         res["seconds"] = dict(loaded["seconds"], total_build=round(pc() - t0, 1))
         print(f"tpot: built in {res['seconds']}", flush=True)
         ctx = None
+        ring, slot = 0, 0  # (R = 2: the verify's conv ring step and GDN state slot, model.token_state)
 
-        def state_for(tok, p):  # (the host's part of a token: PLE row, embedding row, token state; times in ms)
+        def state_for(tok, p):  # (the host's part of a token: PLE row, embedding row, token state; times in ms; R = 2: a pair at p, p + 1)
             nonlocal ctx
+            toks = list(tok) if R == 2 else [tok]
             a = pc()
-            e, ctx = emb.lookup(torch.tensor([[tok]]), ctx)
+            es = []
+            for t in toks:
+                e, ctx = emb.lookup(torch.tensor([[t]]), ctx)
+                es.append(e[0, 0].float())
             b = pc()
-            x0 = embed(tok)
+            x0s = [embed(t) for t in toks]
             c = pc()
-            ts = model.token_state(x0, p, ple_e=e[0, 0].float())
+            if R == 2:
+                ts = model.token_state(torch.stack(x0s), [p, p + 1], ring=ring, slot=slot, ple_e=torch.stack(es))
+            else:
+                ts = model.token_state(x0s[0], p, ple_e=es[0])
             return ts, dict(ple=(b - a) * 1e3, embed=(c - b) * 1e3, state=(pc() - c) * 1e3)
 
         def argmax():
             am = model.argmax()
-            return int(am[0] if isinstance(am, (list, tuple)) else am)
+            return [int(v) for v in am] if R == 2 else int(am[0] if isinstance(am, (list, tuple)) else am)
+
+        def fed(q):  # (the stream's tokens of step / token q, the first step's q = 0)
+            return [stream[(2 * q) % len(stream)], stream[(2 * q + 1) % len(stream)]] if R == 2 else stream[q % len(stream)]
 
         # the first position eagerly (the program compiled and cached), then the trace
-        p, tok = (0, ids[0]) if not P0 else (P0, ids[plen - 1])
+        p, tok = (0, ids[0]) if not P0 else (P0, fed(0))
         ts, _ = state_for(tok, p)
         a = pc()
         model.step(ts)
         ttnn.synchronize_device(mesh)
         res["first_step_ms"] = round((pc() - a) * 1e3, 2)
         am = argmax()
+        ring, slot = ring + 2, slot ^ 1
         capture_trace_safely(model)
         prompt, gen = [], []
         agree_ref = int(ref_argmax is not None and am == ref_argmax[0])
@@ -1190,11 +1214,11 @@ def tpot(ns) -> dict:
                 agree_ref += am == ref_argmax[p]
                 if p % 500 == 0:
                     print(f"tpot prompt p={p}: agree ref {agree_ref}/{p + 1}, step+argmax {prompt[-1]['step_argmax']:.2f} ms", flush=True)
-            # the fed tokens: each the device's argmax of the step before
-            p0 = plen if not P0 else P0 + 1
-            same_demo, diverged = 0, False
+            # the fed tokens: each the device's argmax of the step before (--feed stream / R = 2: the stream's)
+            p0 = plen if not P0 else P0 + R
+            same_demo, diverged, agree_stream = 0, False, [0] * R
             for j in range(ns.gen):
-                p, tok, split = p0 + j, am, j >= ns.gen - n_split
+                p, tok, split = p0 + R * j, (fed(j + 1) if stream_feed else am), j >= ns.gen - n_split
                 a = pc()
                 ts, hs = state_for(tok, p)
                 b = pc()
@@ -1209,6 +1233,14 @@ def tpot(ns) -> dict:
                 row["argmax"] = (pc() - c) * 1e3
                 row["wall"] = (pc() - a) * 1e3
                 row["split"] = split
+                if R == 2:  # (each row's argmax against the stream's next token: the acceptance a K = 1 draft equal to it would see)
+                    ring, slot = ring + 2, slot ^ 1
+                    nxt = fed(j + 2)
+                    row["argmax_rows"] = am
+                    agree_stream[0] += am[0] == tok[1]
+                    agree_stream[1] += am[1] == nxt[0]
+                elif stream_feed:
+                    agree_stream[0] += am == fed(j + 2)
                 if not P0 and p + 1 < len(ids) and not diverged:  # (the demo's greedy token at p + 1)
                     if am == ids[p + 1]:
                         same_demo += 1
@@ -1219,6 +1251,8 @@ def tpot(ns) -> dict:
                     print(f"tpot gen {json.dumps({k: round(v, 3) if isinstance(v, float) else v for k, v in row.items()})}", flush=True)
         finally:
             model.release_trace()
+        if stream_feed:
+            res["argmax_eq_stream_next"] = [round(a_ / max(len(gen), 1), 3) for a_ in agree_stream]
         timed = [r for r in gen if not r["split"]]
         sp = [r for r in gen if r["split"]]
         res["rows"] = [{k: round(v, 3) if isinstance(v, float) else v for k, v in r.items()} for r in gen]
@@ -1229,15 +1263,72 @@ def tpot(ns) -> dict:
             split_ms={k: med([r[k] for r in timed]) for k in ("ple", "embed", "state", "enqueue", "argmax")},
             split_sync_ms={k: med([r[k] for r in sp]) for k in ("device", "argmax")} if sp else None,
         )
+        if R == 2:
+            res["note"] = "R = 2: tpot_ms, tok_s and the splits are per step of 2 rows"
         if prompt:
             res["prompt"] = dict(steps=len(prompt) + 1, wall_ms=med([r["wall"] for r in prompt]),
                                  step_argmax_ms=med([r["step_argmax"] for r in prompt]), ple_ms=med([r["ple"] for r in prompt]),
                                  agree_ref=round(agree_ref / plen, 4))
         if not P0:
             res["gen_same_as_demo_prefix"] = same_demo
-        print(f"tpot: {json.dumps({k: v for k, v in res.items() if k != 'rows'})}", flush=True)
+        if getattr(ns, "timeline", False):  # (the last step's, a split one: its device time calibrates the ticks)
+            ms = res["split_sync_ms"]["device"] if res.get("split_sync_ms") else res["tpot_ms"]
+            res["timeline"] = step_timeline(model, getattr(ns, "n_layers", F.LAYERS) or F.LAYERS, ms)
+            print(f"tpot timeline: {json.dumps(res['timeline'])}", flush=True)
+        print(f"tpot: {json.dumps({k: v for k, v in res.items() if k not in ('rows', 'timeline')})}", flush=True)
         del model
     return res
+
+
+def step_timeline(model, layers: int, step_ms: float) -> dict:
+    """P1 R7.1 (tpot --timeline): the last step's stages, medians over layers 1.. (and chips, cores): the MoE cores' W0/W1, W2 and MLP
+    half (r3_check.moe_timeline; ticks to us by the step's device time over the readers' span) and per routed expert (the core's time
+    over its chip's experts in the layer's record, word 0: one expert's slice per bank, so a core's time is its chip's experts'), the
+    experts per chip and per layer (R = 2: the rows' union); the router's phases (r3_check.routing_breakdown); the hub rounds and the
+    GR reads (hc_timeline); the QSA workers' marks after q (qsa_timeline; R = 2: the layer's marks are its last row's)."""
+    import ttnn
+    from r3_check import moe_timeline, routing_breakdown
+    med = lambda v: round(sorted(v)[len(v) // 2], 3) if v else None  # noqa: E731
+    out = {}
+    try:
+        tl = moe_timeline(model, layers, step_ms)
+    except Exception as e:  # noqa: BLE001  (a timeline that does not parse leaves the run's numbers)
+        return dict(error=f"moe_timeline: {type(e).__name__}: {e}"[:400])
+    us = out["tick_us"] = tl["tick_us"]
+    rec = None
+    if getattr(model, "moe_rec_t", None) is not None:
+        rec = ttnn.to_torch(model.moe_rec_t, mesh_composer=ttnn.ConcatMeshToTensor(model.mesh, dim=0)).to(torch.int64) & 0xFFFFFFFF
+        rec = rec.reshape(model.d.n, model.S, layers, model.moe_rec_words)
+    w01, w2, half, w01e, w2e = [], [], [], [], []
+    for c in tl["cores"]:
+        for l in range(1, layers):
+            if not c["w01"][l] or c["w01"][l] >= 2**31:
+                continue
+            a, b = c["w01"][l] * us, c["w2"][l] * us
+            w01.append(a)
+            w2.append(b)
+            half.append(c["half"][l] * us)
+            n = int(rec[c["chip"], 0, l, 0]) if rec is not None else 0
+            if n:
+                w01e.append(a / n)
+                w2e.append(b / n)
+    out["moe"] = dict(w01_us=med(w01), w2_us=med(w2), mlp_half_us=med(half), w01_per_expert_us=med(w01e), w2_per_expert_us=med(w2e))
+    if rec is not None:
+        nexp = [[int(rec[c, 0, l, 0]) for c in range(model.d.n)] for l in range(layers)]
+        out["moe"].update(experts_per_layer_mean=round(sum(map(sum, nexp)) / layers, 3),
+                          experts_per_chip_mean=round(sum(map(sum, nexp)) / (layers * model.d.n), 3),
+                          experts_per_chip_max=max(max(v) for v in nexp))
+    for key, fn in (("routing", lambda: routing_breakdown(model, layers, us) if getattr(model, "moe_router", False) else None),
+                    ("hc", lambda: hc_timeline(model, layers, us, ple=getattr(model, "ple", None) is not None)
+                     if getattr(model, "hub_ts_t", None) is not None and getattr(model, "hc", None) is not None else None),
+                    ("qsa", lambda: qsa_timeline(model, us) if model.qsa_timeline() is not None else None)):
+        try:
+            v = fn()
+        except Exception as e:  # noqa: BLE001
+            v = dict(error=f"{type(e).__name__}: {e}"[:400])
+        if v is not None:
+            out[key] = v
+    return out
 
 
 def demo_rows(ns) -> dict:
@@ -1609,6 +1700,10 @@ def main(argv=None) -> int:
     ap.add_argument("--ple-host", default="fast", choices=("fast", "ram", "stub"),
                     help="r5 / tpot: R5.3, the host PLE lookup (ple_host.py, bit-identical; ram: its table loaded into memory first) or the "
                          "per-row stub")
+    ap.add_argument("--rows", type=int, default=1, choices=(1, 2),
+                    help="tpot: R7.1, 2 = the 2-row verify step of the same model, fed the item's stream two tokens a step (K = 1's cost)")
+    ap.add_argument("--feed", default="argmax", choices=("argmax", "stream"),
+                    help="tpot, 1 row: the next token from the device's argmax, or the item's stream (the --rows 2 feed, one a step)")
     ap.add_argument("--split-steps", type=int, default=16,
                     help="tpot: the last generated tokens synchronized after the replay (device time apart; not in the TPOT)")
     ap.add_argument("--out")
