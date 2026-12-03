@@ -638,5 +638,21 @@
    "host E": 1.6
   },
   "raw": "strata-data/probes/p1/r0/r72fu-s5.* (queue109)"
+ },
+ "r72_fed_loop_traced": {
+  "what": "2aa07b55: the MTP K=1 loop fed by the hubs (main hub kind 1 writes the draft's head, positions, rope, T_E rows and h slices; draft hub kind 2 writes the main's next head, x0 rows, rope); shared LM head; one 128 B readback and one PLE-row write per step on the host; main + draft replayed as one trace; verify3 --fed 256 --tok-check 2 --trace over s5-code-review-1000-r0 after its 1,000-token prompt",
+  "state_checks": "first 2 fed steps: the draft's and the main's token states equal the host's token_words in every region (h max_abs 0.0); draft record = draft argmax; records 256/256 consistent; T_E 16/16 rows bf16-exact against fn_mtp",
+  "traced_step_ms": 11.958,
+  "host_ms_per_step": {
+   "PLE rows": 0.101,
+   "write": 0.075
+  },
+  "fed_accept_rate": 0.66,
+  "tokens_per_step": 1.66,
+  "ms_per_token": 7.309,
+  "tok_s": 136.8,
+  "against_no_mtp": "the serving step without MTP: 7.87 ms/token at 1K (s14: 127 tok/s)",
+  "open": "acceptance 0.66 vs 0.755-0.79 in the host-driven verify3 runs: the fed path's state around accept or the generated text (the device's own greedy continuation agrees with the item's in 18 of 425); to be separated by a host-driven run over the fed run's own tokens",
+  "raw": "strata-data/probes/p1/r0/r72fed-s5.* (queue110)"
  }
 }
