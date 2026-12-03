@@ -84,3 +84,17 @@ def _run():
         r.stop()
         r.close()
     print("r6 fake-mesh run ok", flush=True)
+
+
+def test_by_layer_takes_the_engines_qsa_view_rows():
+    """r6-s1-idle (2026-12-03) failed: the engine hands QsaView dataclasses, the resident indexed rows as tuples."""
+    import types
+    from pathlib import Path
+    src = (Path(__file__).resolve().parents[1] / "resident" / "r6_engine.py").read_text()
+    ns = {}
+    exec(src[src.index("def _row(r):"): src.index("class ResidentDecode")], ns)
+    Q = types.SimpleNamespace
+    rows = [Q(layer=7, packed_kv_cache="kv7", compressed_index_cache="c7", raw_key_ring="r7", kept_raw="k7"),
+            Q(layer=3, packed_kv_cache="kv3", compressed_index_cache="c3", raw_key_ring="r3", kept_raw="k3")]
+    assert ns["_by_layer"](rows, [3, 7], "QSA caches") == [(3, "kv3", "c3", "r3", "k3"), (7, "kv7", "c7", "r7", "k7")]
+    assert ns["_by_layer"]([(1, "a", "b"), (0, "c", "d")], [0, 1], "routed") == [(0, "c", "d"), (1, "a", "b")]

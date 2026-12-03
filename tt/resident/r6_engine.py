@@ -57,8 +57,16 @@ def ngram_spec():
                                      ple_layer_index=0, seed=1234, divisible_by=128)
 
 
+def _row(r):
+    """a view row as a tuple (layer, ...): the engine's QsaView (engine_resident.py) gives (layer, KV rows, compressed keys, raw-key ring,
+    the chunk state's kept raw keys)"""
+    if hasattr(r, "packed_kv_cache"):
+        return (r.layer, r.packed_kv_cache, r.compressed_index_cache, r.raw_key_ring, r.kept_raw)
+    return tuple(r)
+
+
 def _by_layer(rows, layers, what):
-    rows = sorted(rows, key=lambda r: r[0])
+    rows = sorted((_row(r) for r in rows), key=lambda r: r[0])
     got = [r[0] for r in rows]
     if got != list(layers):
         raise ValueError(f"the view's {what}: layers {got}, want {list(layers)}")
