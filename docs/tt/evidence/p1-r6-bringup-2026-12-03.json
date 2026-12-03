@@ -738,5 +738,106 @@
   "replay": "2/13 against the demo path's records (report): MTP-on needs its own records (ADR-018), next",
   "serving_r6_unchanged": "smoke-resident-k at 5f04e05f: R6, replay 13/13",
   "raw": "strata-data/probes/p1/smoke-mtp-{a,b}.*, smoke-resident-k.* (queues 113-114)"
+ },
+ "speed_table_s15_mtp": {
+  "what": "the serving speed table with the resident MTP decode (--decode resident-mtp, K = 1, HEAD a9ac221c..cd109100; s12/s14's method: engine_speed.py, code-review prompts, 256 generated)",
+  "131K_kcb40": {
+   "start": "smoke-mtp-kcb40: READY at 131,072 allocated with KCB 40 beside the demo's MTP chain and the 131K + levers warm pass",
+   "prompt_tok_s": {
+    "1K": [
+     1623,
+     1616
+    ],
+    "4K": [
+     2062,
+     2062
+    ],
+    "32K": [
+     2254,
+     2259
+    ]
+   },
+   "output_tok_s": {
+    "1K": [
+     142.0,
+     140.7
+    ],
+    "4K": [
+     126.0,
+     133.1
+    ],
+    "32K": [
+     105.9,
+     112.5
+    ]
+   },
+   "drafts_accepted_offered": {
+    "1K": [
+     [
+      108,
+      147
+     ],
+     [
+      106,
+      149
+     ]
+    ],
+    "4K": [
+     [
+      109,
+      146
+     ],
+     [
+      117,
+      138
+     ]
+    ],
+    "32K": [
+     [
+      107,
+      148
+     ],
+     [
+      118,
+      137
+     ]
+    ]
+   }
+  },
+  "32K_kcb48": {
+   "output_tok_s": {
+    "1K": [
+     142.5,
+     140.7
+    ],
+    "4K": [
+     126.3,
+     133.7
+    ],
+    "32K": [
+     105.6,
+     112.3
+    ]
+   },
+   "prompt_tok_s": {
+    "1K": [
+     1630,
+     1629
+    ],
+    "4K": [
+     2066,
+     2069
+    ],
+    "32K": [
+     2255,
+     2260
+    ]
+   },
+   "note": "the same draft counts as at 131K: the same tokens"
+  },
+  "against_s14_no_mtp": "output +11% (1K: 127 -> 141), +13% (4K: 115 -> 130), +8% (32K: 101 -> 109); prompt -4 to -6% (the demo's MTP slab pass in prefill)",
+  "against_stop_line": "output 83% / 76% / 64% of 170 at 1K / 4K / 32K; prompt 1K passes (1,616-1,623 vs 1,578), 4K 43%, 32K 40%",
+  "thermal": "start below 50 C, max 66.0 C, AICLK median 1350 MHz",
+  "raw": "strata-data/probes/p1/smoke-mtp-kcb40.*, s15-mtp-32k.*, s15-mtp-131k.* (queue115)"
  }
 }
