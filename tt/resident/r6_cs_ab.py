@@ -101,11 +101,14 @@ def main(argv=None) -> int:
             rc = 2
             break
     toks = [r["tokens"] for r in report["runs"]]
-    ok = (rc == 0 and len(toks) == len(ns.modes.split(",")) and all(len(t) == ns.new for t in toks)
-          and all(r["ready"] and r["done"] is not None and r["err"] is None for r in report["runs"]))
+    # (complete: max_new tokens, or an earlier end-of-sequence — DONE finish "stop" — at the same length in every mode; cs-ab-33000 ended at 34)
+    ok = (rc == 0 and len(toks) == len(ns.modes.split(","))
+          and all(r["ready"] and r["done"] is not None and r["err"] is None for r in report["runs"])
+          and all(len(t) == ns.new or r["done"][5] == "stop" for t, r in zip(toks, report["runs"])))
     report["identical"] = ok and all(t == toks[0] for t in toks)
     if ok and not report["identical"]:
-        report["first_difference"] = next(i for i in range(ns.new) if len({t[i] for t in toks}) > 1)
+        n = min(len(t) for t in toks)
+        report["first_difference"] = next((i for i in range(n) if len({t[i] for t in toks}) > 1), n)
     report["ok"] = bool(report["identical"])
     out.write_text(json.dumps(report, indent=1) + "\n")
     print(f"[cs-ab] identical={report['identical']} "
