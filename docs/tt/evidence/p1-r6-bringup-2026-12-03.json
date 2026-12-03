@@ -610,5 +610,33 @@
   "first_try": "r72v3-s5 failed in read_binaries (R_RISCV_HI20 at 0x96ec without a matching LO12: the draft's r0 branch inside hc_write reordered blocks); fixed in 92ff6bf3, kernel_size now runs the loader's pairing check",
   "reading": "alpha ~0.76-0.79 on device, as the CPU estimate (0.74-0.79); with traced steps and the fusion on device the K=1 loop should give ~1.75 tokens per verify step",
   "raw": "strata-data/probes/p1/r0/r72v3-s5.*, r72v3c-s5.* (queues 107-108)"
+ },
+ "r72_fusion_on_device": {
+  "what": "a668320e: the MTP input fusion inside the draft model (four hub rounds of chip-local K-split partials of fc_hidden(diag(1 + nh_b) h_b) and the ss of h_b; R_b = rsqrt(ss / 10240 + eps) P_b + E); verify3 --fuse: the host writes only h and E",
+  "starting_residual_vs_cpu_fusion_rel": [
+   0.0128,
+   0.0137
+  ],
+  "acceptance": {
+   "generated": [
+    0.7549,
+    253
+   ],
+   "greedy path": [
+    0.7895,
+    228
+   ],
+   "host fusion before": [
+    0.7628,
+    0.7939
+   ]
+  },
+  "drafts": "the same as the host-fusion run in steps 0-3",
+  "eager_ms_per_step": {
+   "main": 15.2,
+   "draft (incl. the 4 rounds)": 4.03,
+   "host E": 1.6
+  },
+  "raw": "strata-data/probes/p1/r0/r72fu-s5.* (queue109)"
  }
 }
