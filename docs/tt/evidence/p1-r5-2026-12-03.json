@@ -242,9 +242,29 @@
     },
     "gen_same_as_demo_prefix": null,
     "first_step_ms": 750.65
+   },
+   "r5tpot-1k-b (clean rerun)": {
+    "item": "s5-code-review-1000-r0",
+    "start_pos": 0,
+    "ple_host": "fast",
+    "tpot_ms": 8.444,
+    "tpot_mean_ms": 8.451,
+    "tok_s": 118.43,
+    "split_ms": {
+     "ple": 0.062,
+     "embed": 0.001,
+     "state": 0.147,
+     "enqueue": 0.038,
+     "argmax": 8.146
+    },
+    "split_sync_ms": {
+     "device": 8.034,
+     "argmax": 0.224
+    },
+    "gen_same_as_demo_prefix": 30
    }
   },
-  "reading": "TPOT 9.5 / 10.0 / 11.6 / 11.3 ms at 1K / 4K / 32K / 131K (105 / 100 / 86 / 88 tok/s; synced device step 8.06 / 8.89 / 9.50 / 10.98 ms). The demo serves 50-67 tok/s with MTP 4 at the same lengths, so the resident decode is 1.5-1.8x faster before its own MTP. The fast PLE lookup saves 1.2 ms per token against the stub (1K: 10.69 -> 9.49 ms); its time rises to 0.8-1.7 ms when the n-gram rows miss the page cache (4K gen, 32K seeded). r5tpot-1k overlapped a CPU job (rerun queued). Greedy streams diverge from the demo's at near-ties (4K: the first generated position after the prompt is a 0.08-nat tie where the resident = Ref A').",
+  "reading": "TPOT 8.44 (clean rerun; 9.49 with an overlapping CPU job) / 10.0 / 11.6 / 11.3 ms at 1K / 4K / 32K / 131K (118 / 100 / 86 / 88 tok/s; synced device step 8.06 / 8.89 / 9.50 / 10.98 ms). The demo serves 50-67 tok/s with MTP 4 at the same lengths, so the resident decode is 1.5-1.8x faster before its own MTP. The fast PLE lookup saves 1.2 ms per token against the stub (1K: 10.69 -> 9.49 ms); its time rises to 0.8-1.7 ms when the n-gram rows miss the page cache (4K gen, 32K seeded). r5tpot-1k overlapped a CPU job (rerun queued). Greedy streams diverge from the demo's at near-ties (4K: the first generated position after the prompt is a 0.08-nat tie where the resident = Ref A').",
   "raw": "strata-data/probes/p1/r0/r5tpot-*.json"
  }
 }
