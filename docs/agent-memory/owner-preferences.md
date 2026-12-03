@@ -10,3 +10,6 @@
   proves better on this hardware, use DFlash2 instead. (2) Run the structural prefill redesign in parallel with the decode work (plan mode
   first). (3) Thermal start: correctness runs start below 53 C, speed runs below 50 C (`COOL_BELOW` in the probe runner; every run still logs
   temperature/AICLK and aborts at 85 C).
+- **Other QB2 engines (owner, 2026-12-03):** keep our model and weights (Strata's packs) and our stack. From apbernalTT/qwen3.8-flash-next-qb2-regen
+  ("tt-lab", bare-metal firmware, Apache-2.0) take the LESSONS only and apply them in our own code for speed; no A/B or adoption of its
+  engine or weights. The lessons must carry over to the DeepSeek V4.1-Flash Strata implementation later (`docs/tt/qb2-regen-lessons.md`).
