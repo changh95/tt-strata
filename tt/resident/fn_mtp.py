@@ -221,18 +221,19 @@ def mtp_moe_device(mesh, lay) -> dict:
 
 
 def mtp_model(mesh, d, mw: dict, head: list, max_pos: int, moe: dict | None = None, timeline: bool = False, dump: bool = False,
-              fuse: bool = False, **feed):
+              fuse: bool = False, st=None, **feed):
     """The draft model (R7.2, the two-model route): one layer — the MTP's QSA mixer with its own caches, its MoE (moe: mtp_moe_device;
     None: fake routed experts, zeroed), its two GRs and final mixer — and the LM head (head: the backbone's per-chip weights); a verify of 2
     rows whose step starts from the fused residual (hc r0: token_state(r0=[2, 4, 2560])). fuse (R7.2 (1)): the fusion on device, from
     token_state(r0=[2, 5, 2560]) = the backbone's residual h (4 branches) and fusion_e of the rows' tokens. feed (R7.2 (1)(B), the hub-fed
-    loop): ResidentModel's embed (the embedding's quarter table), tok, feed_peer (the main model's token state), feed_out, head_share"""
+    loop): ResidentModel's embed (the embedding's quarter table), tok, feed_peer (the main model's token state), feed_out, head_share. st:
+    its State (default: a fresh one at position 0; R7.2 (3) tpot --mtp: r2_check.seeded_state)"""
     import fn_moe as M
     from qwen36_resident.model import ResidentModel, State
     from r3_check import router_inputs
     if moe is None:
         moe = router_inputs(mesh, [mw["lay"]], M.live_ring_order(mesh), None)
-    st = State(d, 0, 1, 0, max_pos, zero=True)
+    st = State(d, 0, 1, 0, max_pos, zero=True) if st is None else st
     return ResidentModel(mesh, d, dict(mw["w"], head=head), st, 1, 1, lm_head=True, verify=True, moe=moe, timeline=timeline,
                          hc=dict(grs=mw["grs"], final=mw["final"], r0=True, dump=dump, fuse=mw["fw"] if fuse else None), **feed)
 

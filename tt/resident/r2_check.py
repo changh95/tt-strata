@@ -1058,6 +1058,13 @@ def r5_state(d, loaded, ns):
     n_g, n_a = len(loaded["w"]["gdn"]), len(loaded["w"]["attn"])
     if not P0:
         return State(d, n_g, n_a, 0, maxp, zero=True)
+    return seeded_state(d, n_g, n_a, P0, maxp)
+
+
+def seeded_state(d, n_g, n_a, P0, maxp):
+    """r5_state's seeded State at P0 for n_g GDN and n_a QSA layer copies (R7.2 (3): the MTP draft model's one QSA layer too)"""
+    import qwen36_resident.model as model_mod
+    from qwen36_resident.model import State
     assert P0 < maxp, (P0, maxp)
     st = State(d, n_g, n_a, P0, maxp, zero=True, kv=False)
     if model_mod.QSA_INPLACE:
@@ -1416,6 +1423,8 @@ def verify3(ns) -> dict:
     items = {json.loads(l)["name"]: json.loads(l)["ids"] for l in open(REF_AB / "items.jsonl")}
     meta = json.loads((REF_AB / "meta.json").read_text())
     ids, plen = items[ns.item], meta[ns.item]["prompt_len"]
+    if getattr(ns, "ids_json", None):  # (R7.2 (3): the stream a verify3 --fed run committed — its own greedy path — teacher-forced)
+        ids = fed_sequence(json.loads(Path(ns.ids_json).read_text()), ids)
     n_steps = min(ns.steps or 10**9, (len(ids) - 3) // 2)
     ns.max_pos = max(ns.max_pos, -(-(2 * n_steps + 8) // 1024) * 1024)
     src = F.PackSource(ns.pack, ns.tier)
@@ -1707,6 +1716,194 @@ def verify3_fed(ns) -> dict:
     if res["step_ms"] and res["tokens_per_step"]:
         res["ms_per_token"] = round((res["step_ms"] + res["ple_ms"] + res["write_ms"]) / res["tokens_per_step"], 3)
     print(f"verify3-fed: {json.dumps({k: v for k, v in res.items() if k not in ('steps', 'checks', 'tokens')})}", flush=True)
+    return res
+
+
+def fed_sequence(fed: dict, ids: list) -> list:
+    """the token stream a verify3 --fed run committed (its result's steps: step k commits d_k, a1 when accepted, else a0; d_0 the placeholder
+    = the prompt's last token, d_k the previous step's draft) after the item's prompt"""
+    P = fed["prompt_len"]
+    seq, d = list(ids[:P]), ids[P - 1]
+    for s_ in fed["steps"]:
+        seq += [d, s_["a"][1]] if s_["accept"] else [s_["a"][0]]
+        d = s_["d"]
+    return seq
+
+
+def aiclk_mhz():
+    """the chips' AICLK (sysfs tt_aiclk, MHz; tt/tools/thermal_log.py's source), median; None if unreadable"""
+    import statistics
+    vals = []
+    for p in sorted(Path("/sys/class/tenstorrent").glob("tenstorrent!*")):
+        try:
+            vals.append(float((p / "tt_aiclk").read_text().split()[0]))
+        except (OSError, ValueError, IndexError):
+            pass
+    return statistics.median(vals) if vals else None
+
+
+def draft_timeline(draft, tick_us: float) -> dict:
+    """(R7.2 (3)) the fused draft model's last step from its hub's marks (mlp_hub.cpp: per round word 4 its multicast, 5 done; round 0
+    word 6 the hub's start, kHcFuseRounds): per round the multicast after the previous one's (round 0: after the start), the four fusion
+    rounds together (start to round 3's multicast) and the hub's span (start to the last round done; the LM head's argmax and the feed
+    follow it). Medians over chips."""
+    import ttnn
+    hub = (ttnn.to_torch(draft.hub_ts_t, mesh_composer=ttnn.ConcatMeshToTensor(draft.mesh, dim=0)).to(torch.int64) & 0xFFFFFFFF)
+    hub = hub.reshape(draft.d.n, -1, 8)
+    n, R = hub.shape[0], hub.shape[1]
+    med = lambda v: round(sorted(v)[len(v) // 2], 3) if v else None  # noqa: E731
+    dt = lambda a, b: float((int(a) - int(b)) % 2**32) * tick_us  # noqa: E731
+    rounds = [med([dt(hub[c, r, 4], hub[c, r - 1, 4] if r else hub[c, 0, 6]) for c in range(n)]) for r in range(R)]
+    return dict(round_us=rounds, fusion_us=med([dt(hub[c, 3, 4], hub[c, 0, 6]) for c in range(n)]),
+                layer_us=med([dt(hub[c, R - 3, 4], hub[c, 3, 4]) for c in range(n)]),
+                final_mixer_us=med([dt(hub[c, R - 1, 4], hub[c, R - 3, 4]) for c in range(n)]),
+                hub_span_us=med([dt(hub[c, R - 1, 5], hub[c, 0, 6]) for c in range(n)]), rounds=R)
+
+
+def tpot_mtp(ns) -> dict:
+    """P1 R7.2 (3) (tpot --mtp): the traced K = 1 step of the hub-fed MTP pair (verify3_fed's two models) from a seeded --start-pos P0
+    (r5_state; the draft's QSA caches seeded alike, seeded_state). Per step: the pair's trace replayed (the main model's 2-row verify step,
+    then the draft step), the 128 B readback of the two records, the host's PLE e rows for the next rows (n-gram contexts of the committed
+    tokens) and their write — the loop's period. The last --split-steps replay the main and the draft as two traces with a synchronize
+    after each (their device times; the period's median leaves them out). The tokens are the device's own on a seeded (random) history:
+    their acceptance is not the model's, so ms per accepted token is the period over 1 + --alpha (verify3 --fed's rate), and also given at
+    the run's own rate. --timeline: the last step's stages — the main model's (step_timeline over its device time) and the draft's
+    (draft_timeline: its hub's rounds, the fusion's four); ticks also as AICLK cycles (the tt-metal profiler's unit,
+    profiler_state_manager.cpp:33-40; sysfs tt_aiclk at the end)."""
+    import ttnn
+    import flashnext as F
+    import fn_mtp
+    from qwen36_resident.model import Dims, ResidentModel, TraceL1Guard
+    items = {json.loads(l)["name"]: json.loads(l)["ids"] for l in open(REF_AB / "items.jsonl")}
+    meta = json.loads((REF_AB / "meta.json").read_text())
+    ids, plen = items[ns.item], meta[ns.item]["prompt_len"]
+    P0 = ns.start_pos or 0
+    assert P0 > 0, "tpot --mtp: from a seeded --start-pos P0"
+    n_gen, n_split = int(ns.gen), min(ns.split_steps, ns.gen)
+    ns.max_pos = max(ns.max_pos, -(-(P0 + 2 * (n_gen + 2) + 8) // 1024) * 1024)
+    src = F.PackSource(ns.pack, ns.tier)
+    emb, embed = ple_lookup(src, ns), embed_rows(src)
+    fw = fn_mtp.fusion_weights(fn_mtp.MtpSource())
+    te = fn_mtp.te_table(src, fw, ns.tier)
+    alpha = float(ns.alpha)
+    res = dict(mode="tpot-mtp", item=ns.item, start_pos=P0, gen=n_gen, split_steps=n_split, max_pos=ns.max_pos, alpha=alpha,
+               qsa_debug=os.environ.get("RESIDENT_QSA_DEBUG"), ple_host=ns.ple_host, rows=[])
+    pc = time.perf_counter
+    med = lambda v: round(sorted(v)[len(v) // 2], 3) if v else None  # noqa: E731
+
+    def ple_rows(before, t, dd):
+        e0, _ = emb.lookup(torch.tensor([[t]]), _ctx_of(before))
+        e1, _ = emb.lookup(torch.tensor([[dd]]), _ctx_of(before + [t]))
+        return torch.stack([e0[0, 0].float(), e1[0, 0].float()])
+
+    def capture(models):
+        tid, ok_ = ttnn.begin_trace_capture(mesh, cq_id=0), False
+        try:
+            for m in models:
+                ttnn.generic_op(m.ios[0], m.mesh_pds[0])
+            ok_ = True
+        finally:
+            ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            if not ok_:
+                ttnn.release_trace(mesh, tid)
+        return tid
+
+    with session(ns) as mesh:
+        t0 = pc()
+        V = getattr(ns, "vocab", F.VOCAB)
+        d0_ = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=V)
+        main_tok = ResidentModel.tok_tensor(mesh, d0_, 2, vectors=2)
+        draft_tok = ResidentModel.tok_tensor(mesh, d0_, 2, vectors=5)
+        te_q = fn_mtp.quarter_table(mesh, te)
+        emb_q = fn_mtp.quarter_table(mesh, fn_mtp.embed_table(src))
+        main, d, loaded = r5_model(mesh, ns, fake_routed=getattr(ns, "fake", False), verify=True, embed=te_q, tok=main_tok,
+                                   feed_peer=draft_tok)
+        mw = fn_mtp.mtp_weights(d)
+        moe = None if getattr(ns, "fake", False) else fn_mtp.mtp_moe_device(mesh, mw["lay"])
+        draft = fn_mtp.mtp_model(mesh, d, mw, loaded["w"]["head"], ns.max_pos, moe=moe, timeline=ns.timeline, fuse=True,
+                                 st=seeded_state(d, 0, 1, P0, ns.max_pos), embed=emb_q, tok=draft_tok, feed_peer=main_tok,
+                                 feed_out=(main.out_t, 64), head_share=main)
+        res["seconds"] = dict(loaded["seconds"], total_build=round(pc() - t0, 1))
+        print(f"tpot-mtp: built in {res['seconds']}", flush=True)
+        out_v = ttnn.get_device_tensors(main.out_t)[0]
+        seq = list(ids[:plen])  # (the PLE contexts' nominal history: the item's prompt, then the committed tokens)
+        p, t, dd = P0, ids[plen - 1], ids[plen - 1]
+        ring, slot, prev = 0, 0, None
+        main.write_ple(main.ple_host(ple_rows(seq[:-1], t, dd)))
+        a = pc()
+        main.step(main.token_state(torch.stack([embed(t), embed(dd)]), [p, p + 1], ring=ring, slot=slot, prev=prev, words={5: dd, 6: t, 10: 0}))
+        draft.step(None)
+        rec = ttnn.to_torch(ttnn.from_device(out_v, blocking=True)).reshape(-1)[:32].tolist()
+        res["first_step_ms"] = round((pc() - a) * 1e3, 2)
+
+        def commit(rec):
+            nonlocal p, t, dd
+            accept, a0, a1 = (int(v) for v in rec[:3])
+            dn, tn, pn = (int(v) for v in rec[16:19])
+            seq.extend([dd, a1] if accept else [a0])
+            ok = tn == seq[-1] and pn == p + 1 + accept
+            p, t, dd = pn, tn, dn
+            return accept, ok
+
+        commit(rec)
+        main.write_ple(main.ple_host(ple_rows(seq[:-1], t, dd)))
+        ttnn.synchronize_device(mesh)
+        tid_pair, tid_m, tid_d = capture([main, draft]), capture([main]), capture([draft])
+        ttnn.synchronize_device(mesh)
+        guard = TraceL1Guard(mesh, "mtp", cb_top=max(main._cb_top, draft._cb_top))
+        bad = 0
+        try:
+            for j in range(n_gen):
+                split = j >= n_gen - n_split
+                guard.check()
+                a = pc()
+                row = dict(p=p, split=split)
+                if split:  # (the main and the draft apart, each synchronized: their device times)
+                    ttnn.execute_trace(mesh, tid_m, cq_id=0, blocking=False)
+                    ttnn.synchronize_device(mesh)
+                    b0 = pc()
+                    ttnn.execute_trace(mesh, tid_d, cq_id=0, blocking=False)
+                    ttnn.synchronize_device(mesh)
+                    row.update(main_ms=(b0 - a) * 1e3, draft_ms=(pc() - b0) * 1e3)
+                else:
+                    ttnn.execute_trace(mesh, tid_pair, cq_id=0, blocking=False)
+                rec = ttnn.to_torch(ttnn.from_device(out_v, blocking=True)).reshape(-1)[:32].tolist()
+                b = pc()
+                accept, ok = commit(rec)
+                bad += int(not ok)
+                e_ = ple_rows(seq[:-1], t, dd)
+                c = pc()
+                main.write_ple(main.ple_host(e_))
+                e = pc()
+                row.update(accept=accept, ok=ok, launch_readback=(b - a) * 1e3, ple=(c - b) * 1e3, write=(e - c) * 1e3, period=(e - a) * 1e3)
+                res["rows"].append(row)
+                if j < 4 or j % 64 == 0:
+                    print(f"tpot-mtp {json.dumps({k: round(v, 3) if isinstance(v, float) else v for k, v in row.items()})}", flush=True)
+        finally:
+            ttnn.synchronize_device(mesh)
+            for tid in (tid_pair, tid_m, tid_d):
+                ttnn.release_trace(mesh, tid)
+        rows = res["rows"]
+        timed, sp = [r for r in rows if not r["split"]], [r for r in rows if r["split"]]
+        main_ms, draft_ms = med([r["main_ms"] for r in sp]), med([r["draft_ms"] for r in sp])
+        res.update(records_bad=bad, period_ms=med([r["period"] for r in timed]), launch_readback_ms=med([r["launch_readback"] for r in timed]),
+                   host_ple_ms=med([r["ple"] for r in timed]), host_write_ms=med([r["write"] for r in timed]),
+                   main_device_ms=main_ms, draft_device_ms=draft_ms, run_accept_rate=round(sum(r["accept"] for r in rows) / len(rows), 4))
+        if res["period_ms"]:
+            res["ms_per_token_alpha"] = round(res["period_ms"] / (1 + alpha), 3)
+            res["ms_per_token_run"] = round(res["period_ms"] / (1 + res["run_accept_rate"]), 3)
+            res["tok_s_alpha"] = round(1e3 / res["ms_per_token_alpha"], 1)
+        if ns.timeline and main_ms:
+            # (the last replay was the draft trace alone: both models' timelines hold the last split step's)
+            res["timeline_main"] = step_timeline(main, main.layers, main_ms)
+            tick = res["timeline_main"].get("tick_us")
+            mhz = aiclk_mhz()
+            res["aiclk_mhz"] = mhz
+            res["timeline_draft"] = draft_timeline(draft, tick if tick else 1.0 / mhz)
+            if mhz:
+                res["timeline_draft_aiclk"] = draft_timeline(draft, 1.0 / mhz)
+        del draft, main
+    print(f"tpot-mtp: {json.dumps({k: v for k, v in res.items() if k != 'rows'})}", flush=True)
     return res
 
 
@@ -2092,6 +2289,9 @@ def main(argv=None) -> int:
     ap.add_argument("--fed", type=int, default=0, help="verify3: R7.2 (1)(B), then this many steps of the hub-fed MTP loop (verify3_fed)")
     ap.add_argument("--tok-check", type=int, default=2, help="verify3 --fed: the first fed steps that also check both token states")
     ap.add_argument("--trace", action="store_true", help="verify3 --fed: after the checked steps the two launches replay as one trace")
+    ap.add_argument("--mtp", action="store_true", help="tpot: R7.2 (3), the hub-fed MTP pair's traced K = 1 step (tpot_mtp)")
+    ap.add_argument("--alpha", type=float, default=0.77, help="tpot --mtp: the draft acceptance for ms per accepted token (verify3 --fed's)")
+    ap.add_argument("--ids-json", help="verify3: teacher-force the stream a verify3 --fed result committed (its own greedy path)")
     ap.add_argument("--rows", type=int, default=1, choices=(1, 2),
                     help="tpot: R7.1, 2 = the 2-row verify step of the same model, fed the item's stream two tokens a step (K = 1's cost)")
     ap.add_argument("--feed", default="argmax", choices=("argmax", "stream"),
@@ -2111,7 +2311,7 @@ def main(argv=None) -> int:
         import flashnext
         common.quantize = model_mod.quantize = flashnext.quantize = lambda w, dtype: w.float()
     res = {"gr": gr, "ple": ple, "chain": chain, "device": device, "timing": timing, "host-build": host_build,
-           "demo-rows": demo_rows, "r5": r5, "tpot": tpot, "verify2": verify2, "verify3": verify3_fed if getattr(ns, "fed", 0) else verify3}[ns.mode](ns)
+           "demo-rows": demo_rows, "r5": r5, "tpot": tpot_mtp if getattr(ns, "mtp", False) else tpot, "verify2": verify2, "verify3": verify3_fed if getattr(ns, "fed", 0) else verify3}[ns.mode](ns)
     if ns.out:
         Path(ns.out).write_text(json.dumps(res, indent=1) + "\n")
     return 0

@@ -591,6 +591,9 @@ void kernel_main() {
             ts[l * kHubTs + i] = *clk;
         }
     };
+    if constexpr (kHcFuseRounds > 0) {
+        mark(0, 6);  // (R7.2 (3): the fused draft's start — round 0 is the fusion's, words 6, 7 no phase's; r2_check draft_timeline)
+    }
     const uint32_t flag_addr = get_semaphore(sem_flag);
     auto fabric =
         FabricConnectionManager::build_from_args<FabricConnectionManager::BUILD_AND_OPEN_CONNECTION_START_ONLY>(
