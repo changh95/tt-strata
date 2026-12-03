@@ -606,6 +606,10 @@ def device(ns) -> dict:
                 if V:
                     logits[k] = torch.cat([lg[: d.vocab_chip] for lg in o[1]])
             row = dict(step=s, token=inp.ids[s])
+            cs_st = model.qsa_cs_status()  # (the R4.3d hang probe, RESIDENT_QSA_CS_PROBE=1: None without it)
+            if cs_st is not None:
+                row["qsa_cs_status"] = cs_st
+                print(f"step {s} P={pos} qsa_cs_status {json.dumps(cs_st)}", flush=True)
             for k, hc in hcs.items():
                 want = hc.halves()
                 row[f"R_rel_vs_{k}"] = [_rel(a, b) for a, b in zip(R_dev, want)]
@@ -1160,6 +1164,9 @@ def timing(ns) -> dict:
         if ns.timeline and model.qsa_timeline() is not None:
             res["qsa_timeline"] = qsa_timeline(model, out["timeline"]["tick_us"])
             print(f"qsa timeline (medians, us): {json.dumps(res['qsa_timeline'])}", flush=True)
+        if model.qsa_cs_status() is not None:  # (the R4.3d hang probe: the run's first failed exchange wait, if any)
+            res["qsa_cs_status"] = model.qsa_cs_status()
+            print(f"qsa_cs_status {json.dumps(res['qsa_cs_status'])}", flush=True)
         print(f"{'no hc' if ns.no_hc else 'hc'}: traced step {out['step_ms']:.3f} ms ({layers} layers)", flush=True)
         del model
     return res

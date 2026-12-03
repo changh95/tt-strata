@@ -367,14 +367,16 @@ void kernel_main() {
     }
     // R4.1b-2 (kQsa, the tail core): the ring, the compressed cache, the (1 + w_ik) tiles (bf16 tiles, interleaved)
     const bool qsa_tail = kQsa && role >= 2;
-    const InterleavedAddrGenFast<true> qsa_ring{
+    InterleavedAddrGenFast<true> qsa_ring{
         .bank_base_address = qsa_tail ? get_arg_val<uint32_t>(11) : 0, .page_size = kTile, .data_format = DataFormat::Float16_b};
     // (R4.2a: a chunk worker's compressed cache and T at args 9, 10)
-    const InterleavedAddrGenFast<true> qsa_comp{
+    InterleavedAddrGenFast<true> qsa_comp{
         .bank_base_address = kQsa ? get_arg_val<uint32_t>(qsa_tail ? 12 : 9) : 0,
         .page_size = kTile,
         .data_format = DataFormat::Float16_b};
     const uint32_t qsa_T = kQsa ? get_arg_val<uint32_t>(qsa_tail ? 13 : 10) : 0;
+    // (R6, kQsaExt: the copy multiplier of the compressed / ring pages is 0 — each copy its own tensor, bound per layer by qsa_bind)
+    const uint32_t qsa_Tc = kQsaExt ? 0 : qsa_T, qsa_kc = kQsaExt ? 0 : kIt;
     const InterleavedAddrGenFast<true> qsa_ikw{
         .bank_base_address = qsa_tail ? get_arg_val<uint32_t>(14) : 0, .page_size = kTile, .data_format = DataFormat::Float16_b};
     // R4.2c: the workers' receive buffer (the leader's broadcasts; list at kSelWList) and its semaphore; arg: 11 a chunk worker's, 15
@@ -384,7 +386,15 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* selw_sem_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selw));
     // R4.1b (kQsa): rows row0 .. row0 + n - 1 of the [V | K] rows (a kQsaRow page each, interleaved): V halves into a position
     // tile's cb_vrm pages, K halves into its cb_krm pages, row-major (kQsaHalf a row); pushed once read
-    const InterleavedAddrGen<true> qsa_kv{.bank_base_address = k_cache, .page_size = kQsaRow};
+    InterleavedAddrGen<true> qsa_kv{.bank_base_address = k_cache, .page_size = kQsaRow};
+    // (R6, kQsaExt: layer copy c's own tensors from the tables; the host passes copy_stride 0)
+    auto qsa_bind = [&](uint32_t c) {
+        if constexpr (kQsaExt) {
+            qsa_kv.bank_base_address = qsa_ext_kv(c);
+            qsa_comp.bank_base_address = qsa_ext_comp(c);
+            qsa_ring.bank_base_address = qsa_ext_ring(c);
+        }
+    };
     auto qsa_rows = [&](uint32_t row0, uint32_t n) {
         cb_reserve_back(cb_krm, Dt);
         cb_reserve_back(cb_vrm, Dt);
@@ -479,7 +489,7 @@ void kernel_main() {
             cb_reserve_back(cb_comp, b * kIt);
             const uint32_t l1 = get_write_ptr(cb_comp);
             for (uint32_t r = 0; r < b; r++) {
-                const uint32_t row = (l % copies) * qsa_T + qsa_r0 + comp_done + r;
+                const uint32_t row = (l % copies) * qsa_Tc + qsa_r0 + comp_done + r;
                 for (uint32_t t = 0; t < kIt; t++) {
                     const uint8_t noc = dual && (t & 1) ? other_noc : noc_index;
                     noc_async_read_page(row * kIt + t, qsa_comp, l1 + (r * kIt + t) * kTile, 0, noc);
@@ -495,6 +505,9 @@ void kernel_main() {
         }
     };
     auto stage1 = [&](uint32_t i, bool rest) {
+        if constexpr (kQsaExt) {
+            qsa_bind((i / n_act) % copies);
+        }
         if (rest) {
             if (kQsa && qsa_sp) {
                 // (R4.2c: the layer's block list, the leader's round-3 multicast)
@@ -702,8 +715,8 @@ void kernel_main() {
                 cb_reserve_back(cb_comp, kIt);
                 cb_reserve_back(cb_ikw, kIt);
                 for (uint32_t j = 0; j < kIt; j++) {
-                    noc_async_read_page(c * kIt + j, qsa_ring, get_write_ptr(cb_ring) + j * kTile);
-                    noc_async_read_page((c * qsa_T + (P / 4) / 32) * kIt + j, qsa_comp, get_write_ptr(cb_comp) + j * kTile);
+                    noc_async_read_page(c * qsa_kc + j, qsa_ring, get_write_ptr(cb_ring) + j * kTile);
+                    noc_async_read_page((c * qsa_Tc + (P / 4) / 32) * kIt + j, qsa_comp, get_write_ptr(cb_comp) + j * kTile);
                     noc_async_read_page(c * kIt + j, qsa_ikw, get_write_ptr(cb_ikw) + j * kTile);
                 }
             } else if (mine) {

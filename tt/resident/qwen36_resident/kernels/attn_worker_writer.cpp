@@ -305,9 +305,12 @@ void kernel_main() {
     };
     // the tail: the ring and the compressed tile row its compute updated, written back whole
     auto qsa_ring_comp = [&](uint32_t l, uint32_t u) {
-        const uint32_t c = l % copies, T = get_arg_val<uint32_t>(qsa_ia + 2);
-        const InterleavedAddrGen<true> ring_g{.bank_base_address = get_arg_val<uint32_t>(qsa_ia), .page_size = kTile};
-        const InterleavedAddrGen<true> comp_g{.bank_base_address = get_arg_val<uint32_t>(qsa_ia + 1), .page_size = kTile};
+        // (R6, kQsaExt: copy c's own ring and compressed tensors from the table, the copy offsets 0)
+        const uint32_t c = kQsaExt ? 0 : l % copies, T = get_arg_val<uint32_t>(qsa_ia + 2);
+        const InterleavedAddrGen<true> ring_g{
+            .bank_base_address = kQsaExt ? qsa_ext_ring(l % copies) : get_arg_val<uint32_t>(qsa_ia), .page_size = kTile};
+        const InterleavedAddrGen<true> comp_g{
+            .bank_base_address = kQsaExt ? qsa_ext_comp(l % copies) : get_arg_val<uint32_t>(qsa_ia + 1), .page_size = kTile};
         const uint32_t P = tile_of(u) * 32 + tail_pos[u];
         const uint32_t trow = c * T + (P / 4) / 32;
         cb_wait_front(cb_ringout, kIt);
@@ -538,7 +541,8 @@ void kernel_main() {
                 const uint32_t row = get_write_ptr(cb_qsarow);
                 qsa_tile_row(get_read_ptr(cb_flushv), tail_pos[u], row);
                 qsa_tile_row(get_read_ptr(cb_flush), tail_pos[u], row + kQsaHalf);
-                const InterleavedAddrGen<true> qsa_kv{.bank_base_address = get_arg_val<uint32_t>(tail_args), .page_size = kQsaRow};
+                const InterleavedAddrGen<true> qsa_kv{
+                    .bank_base_address = kQsaExt ? qsa_ext_kv(l % copies) : get_arg_val<uint32_t>(tail_args), .page_size = kQsaRow};
                 const uint32_t P = tile_of(u) * 32 + tail_pos[u];
                 noc_async_write(row, qsa_kv.get_noc_addr((l % copies) * copy_stride + P, 0, wb_noc), kQsaRow, wb_noc);
                 if (!qsa_sparse(qsa_complete)) {

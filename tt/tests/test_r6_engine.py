@@ -1,0 +1,86 @@
+"""tt/resident/r6_engine.py (P1 R6): the resident decode the engine imports, on fake_mesh's host-only mesh with a fake view of the demo's
+state (4 layers: GDN 0..2 + QSA 3; the routed experts zero tensors as fn_moe.router_inputs makes them): build (every program once), capture,
+start from the demo's state and from zero, step (greedy, teacher forcing), the hand-off images, reset, close. CPU only (TT_VISIBLE_DEVICES
+empty); reads the Q2_0 pack (slow: the 4 layers, the full LM head). In a child process with the engine's environment
+(RESIDENT_MODEL=flashnext, RESIDENT_QSA_INPLACE=1: the resident reads them at import, and other tests import it without)."""
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+torch = pytest.importorskip("torch")
+ROOT = Path(__file__).resolve().parents[2]
+for p in ("tt/resident", "tt/quant", "tt/tools"):
+    sys.path.insert(0, str(ROOT / p))
+PACK = Path("/home/ttuser/experiments/strata/strata-data/packs/ista-qwen3.8-flash-next-gsq-rco")
+pytestmark = [pytest.mark.slow, pytest.mark.skipif(not PACK.exists(), reason="the Q2_0 pack")]
+
+
+def _fake_view(mesh, C=4096, layers=4):
+    import ttnn
+    import fn_moe as M
+    import pack_source
+    rep, per = ttnn.ReplicateTensorToMesh(mesh), ttnn.ShardTensorToMesh(mesh, dim=0)
+    dev = lambda t, dt, lay, m=rep: ttnn.from_torch(t, dtype=dt, layout=lay, device=mesh, mesh_mapper=m)  # noqa: E731
+    g = torch.Generator().manual_seed(0)
+    qsa = []
+    for L in range(3, layers, 4):
+        qsa.append((L, dev(torch.zeros(1, 1, C, 512), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
+                    dev(torch.zeros(1, 1, C // 4 + 32, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+                    dev(torch.zeros(1, 1, 32, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+                    dev(torch.randn(1, 1, 32, 128, generator=g), ttnn.bfloat16, ttnn.TILE_LAYOUT)))
+    gdn = [L for L in range(layers) if L % 4 != 3]
+    rec = [(L, dev(torch.randn(4, 12, 128, 128, generator=g), ttnn.float32, ttnn.TILE_LAYOUT, per)) for L in gdn]
+    hist = [(L, dev(torch.randn(4, 1, 32, 2560, generator=g), ttnn.bfloat16, ttnn.TILE_LAYOUT, per)) for L in gdn]
+    pleh = dev(torch.randn(4, 9, 4, 640, generator=g), ttnn.bfloat16, ttnn.TILE_LAYOUT, per)
+    pack = pack_source.Pack.from_dir(str(PACK), "Q2_0")
+    pm = M.PackMoe(str(PACK), "Q2_0")
+    import flashnext as F
+    from qwen36_resident.model import Dims
+    d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=F.VOCAB)
+    lays = [pm.layer(L) for L in range(layers)]
+    from r3_check import router_inputs
+    zero = router_inputs(mesh, lays, M.live_ring_order(mesh), None)
+    routed = [(L, zero["w01"][L], zero["w2"][L]) for L in range(layers)]
+    return SimpleNamespace(mesh=mesh, allocated_context=C, qsa=qsa, gdn_recurrent=rec, gdn_history=hist, ple_history=pleh,
+                           routed=routed, pack=pack, rope_rows=None, ple_lookup=None, chain=None), d
+
+
+def test_the_resident_decode_runs_its_calls_on_the_fake_mesh():
+    import subprocess
+    env = {**os.environ, "RESIDENT_MODEL": "flashnext", "RESIDENT_QSA_INPLACE": "1", "TT_VISIBLE_DEVICES": "",
+           "RESIDENT_KCB_EXTRA_KB": os.environ.get("RESIDENT_KCB_EXTRA_KB", "48"),
+           "PYTHONPATH": ":".join([str(ROOT / "tt" / "tests")] + [str(ROOT / p) for p in ("tt/resident", "tt/quant", "tt/tools")]
+                                  + [os.environ.get("PYTHONPATH", "")])}
+    r = subprocess.run([sys.executable, "-c", "import test_r6_engine as t; t._run()"], capture_output=True, text=True, env=env,
+                       timeout=1800)
+    assert r.returncode == 0 and "r6 fake-mesh run ok" in r.stdout, (r.stdout[-2000:], r.stderr[-4000:])
+
+
+def _run():
+    import fake_mesh
+    import r6_engine
+    with fake_mesh.fake_ttnn() as mesh:
+        view, _ = _fake_view(mesh)
+        r = r6_engine.ResidentDecode.build(view, log=lambda m: None, layers=4)
+        assert r.info["resident"] == "R6" and r.model.qsa_ext is not None
+        r.capture()
+        r.start(100, 1919, None, from_demo=True)
+        t = r.step()
+        assert isinstance(t, int) and r.p == 101
+        r.step(force=7)
+        img = r.read_images()
+        assert set(img) == {"state", "hist", "ple_ring", "token"}
+        demo = dict(recurrent={L: torch.zeros(4, 12, 128, 128) for L in r.gdn_l},
+                    history={L: torch.zeros(4, 32, 2560, dtype=torch.bfloat16) for L in r.gdn_l},
+                    ple_history=torch.zeros(4, 9, 4, 640, dtype=torch.bfloat16), ple_context=None, token=1919)
+        exp = r.expected_images(demo, 100)
+        assert set(exp) == set(img)
+        r.reset()
+        r.start(0, 1919, None, from_demo=False)
+        r.step(force=5)
+        r.stop()
+        r.close()
+    print("r6 fake-mesh run ok", flush=True)

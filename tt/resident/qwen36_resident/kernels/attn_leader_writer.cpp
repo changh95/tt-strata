@@ -366,7 +366,13 @@ void kernel_main() {
     const uint64_t mc_selw_sem = get_noc_multicast_addr(x0, y0, x1, y1, get_semaphore(sem_selw));
     // R4.3d: the chip-split exchange (more than kCsMinBlocks complete blocks; args qsa_a + 3 .. 6: this chip, its hub's NOC x, y and
     // exchange buffer): this chip's entry of round k to the hub, the four chips' entries back into kSelX
-    const bool cs = kQsaCs && qsa_complete > qsa_xchg::kCsMinBlocks;
+    bool cs = kQsaCs && qsa_complete > qsa_xchg::kCsMinBlocks;  // (the hang probe drops it for the launch after a failed wait)
+    constexpr bool kCsProbe = kQsaCs && get_named_compile_time_arg_val("qsa_cs_probe") != 0;
+    uint32_t* const cs_st = const_cast<uint32_t*>(sel) + kSelLeadWords;  // (the probe's status words, qsa_xchg.hpp)
+    if constexpr (kCsProbe) {
+        cs_st[0] += cs;
+        cs_st[7] = qsa_complete;
+    }
     const uint32_t cs_chip = cs ? get_arg_val<uint32_t>(qsa_a + 3) : 0;
     const uint32_t hub_x = cs ? get_arg_val<uint32_t>(qsa_a + 4) : 0, hub_y = cs ? get_arg_val<uint32_t>(qsa_a + 5) : 0;
     const uint32_t hub_xbuf = cs ? get_arg_val<uint32_t>(qsa_a + 6) : 0;
@@ -384,13 +390,27 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* msg = sel + kSelMsg;
         uint32_t* xe = const_cast<uint32_t*>(sel + kSelX);
         uint32_t* ent = const_cast<uint32_t*>(sel + kSelEnt);
-        auto xchg = [&](uint32_t k, uint32_t words) {
+        auto xchg = [&](uint32_t k, uint32_t words) -> bool {
             noc_async_write(reinterpret_cast<uint32_t>(ent), get_noc_addr(hub_x, hub_y, hub_xbuf + (k * kChips + cs_chip) * kXE * 4),
                             (4 * words + 15) & ~15u);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(hub_x, hub_y, hub_xbuf + (kXCnt + kChips) * 4), 1);
-            noc_semaphore_wait_min(selx_sem, kRounds * it + k + 1);
+            if (!probe_wait<kCsProbe>(selx_sem, kRounds * it + k + 1)) {
+                if (cs_st[2] == 0) {  // (the run's first failure kept)
+                    cs_st[2] = k + 1;
+                    cs_st[3] = *selx_sem;
+                    cs_st[4] = kRounds * it + k + 1;
+                    cs_st[5] = it;
+                    cs_st[6] = cs_st[0];
+                }
+                cs = false;
+                return false;
+            }
             invalidate_l1_cache();
+            if constexpr (kCsProbe) {
+                cs_st[1]++;
+            }
+            return true;
         };
         auto bcast = [&](uint32_t round) {
             noc_async_write_multicast(reinterpret_cast<uint32_t>(msg), mc_selw, 4 * kMsgWords, mc_dests);
@@ -447,8 +467,7 @@ void kernel_main() {
         noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 1));
         invalidate_l1_cache();
         add(1);
-        if (cs) {
-            xchg(0, pack(1) + 1);
+        if (cs && xchg(0, pack(1) + 1)) {
             add_x(1);
         }
         uint32_t cum = 0, B1 = 0;
@@ -475,8 +494,9 @@ void kernel_main() {
             }
             const uint32_t n = pack(2);
             ent[1] = gt1;
-            xchg(1, n + 2);
-            add_x(2);
+            if (xchg(1, n + 2)) {
+                add_x(2);
+            }
         }
         uint32_t cum2 = 0, B2 = 0;
         for (uint32_t b = b_hi + 1; b-- > 0;) {
@@ -534,12 +554,18 @@ void kernel_main() {
             for (uint32_t i = 0; i < off; i++) {
                 ent[1 + i] = sel[kSelList + i];
             }
-            xchg(2, off + 1);
             uint32_t* full = const_cast<uint32_t*>(sel + kSelFull);
-            for (uint32_t c = 0; c < kChips; c++) {
-                const uint32_t* e = xe + c * kXE;
-                for (uint32_t i = 0; i < e[0] && i < chip_m[c]; i++) {
-                    full[chip_off[c] + i] = e[1 + i];
+            if (xchg(2, off + 1)) {
+                for (uint32_t c = 0; c < kChips; c++) {
+                    const uint32_t* e = xe + c * kXE;
+                    for (uint32_t i = 0; i < e[0] && i < chip_m[c]; i++) {
+                        full[chip_off[c] + i] = e[1 + i];
+                    }
+                }
+            } else {
+                // (the probe's fallback: this chip's part, the rest block 0 — valid ids, the step completes, its output is wrong)
+                for (uint32_t i = 0; i < kTopK; i++) {
+                    full[i] = i < off ? sel[kSelList + i] : 0;
                 }
             }
             list = reinterpret_cast<uint32_t>(full);

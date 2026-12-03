@@ -234,6 +234,7 @@ static_assert(kXchOff + 2 * 4 * kXchWords <= kXchCnt, "the exchange slots below 
 // round-1 entry in, round 1 relayed) and of the next round (rounds 2, 3 relayed).
 constexpr bool kQsaCs = get_named_compile_time_arg_val("qsa") != 0 && get_named_compile_time_arg_val("qsa_cs") != 0;
 constexpr uint32_t kAttnInterval = get_named_compile_time_arg_val("attn_interval");
+constexpr bool kCsProbe = kQsaCs && get_named_compile_time_arg_val("qsa_cs_probe") != 0;  // (qsa_xchg.hpp probe_wait)
 static_assert(!kQsaCs || num_chips == qsa_xchg::kChips, "R4.3d: four chips");
 constexpr uint32_t num_headers = 2 * packets_per_vector * 2 + (feed ? 2 * cand_packets : 0) + (groups > 1 ? 4 : 0) +
                                  (kMoeRouter ? 4 : 0) + (kQsaCs ? 2 * qsa_xchg::kRounds : 0);
@@ -574,6 +575,10 @@ void kernel_main() {
         invalidate_l1_cache();
         const uint32_t complete = (xw[kXCnt + 8 + 1] + 1) / 4;
         qx_on = complete > kCsMinBlocks;
+        if constexpr (kCsProbe) {
+            xw[kXStat] += qx_on;
+            xw[kXStat + 13] = complete;
+        }
     }
     if constexpr (kMoeRouter) {
         // (this launch's counts: zero before any router core or peer hub can count — theirs follow this hub's first round)
@@ -1002,26 +1007,58 @@ void kernel_main() {
         const uint32_t r1 = hc_r0(l) + 1;
         volatile tt_l1_ptr uint32_t* xw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(qx_addr);
         const uint64_t lead_sem = get_noc_addr(qx_lx, qx_ly, get_semaphore(get_named_compile_time_arg_val("sem_selx")));
+        if constexpr (kCsProbe) {
+            xw[kXStat + 1]++;
+        }
+        auto fail = [&](uint32_t code, uint32_t seen, uint32_t want) {
+            if (xw[kXStat + 3] == 0) {  // (the run's first failure kept)
+                xw[kXStat + 3] = code;
+                xw[kXStat + 4] = seen;
+                xw[kXStat + 5] = want;
+                for (uint32_t c = 0; c <= kChips; c++) {
+                    xw[kXStat + 6 + c] = xw[kXCnt + c];
+                }
+                xw[kXStat + 11] = xw[kXStat];
+                xw[kXStat + 12] = it;
+            }
+            qx_on = false;
+        };
         for (uint32_t k = 0; k < kRounds; k++) {
-            noc_semaphore_wait_min(xw + kXCnt + kChips, kRounds * it + k + 1);
+            const uint32_t want = kRounds * it + k + 1;
+            if (!probe_wait<kCsProbe>(xw + kXCnt + kChips, want)) {
+                fail(1 + 16 * k, xw[kXCnt + kChips], want);
+                return;
+            }
             if (k == 0) {
                 mark(r1, 6);
             }
             const uint32_t src = qx_addr + (k * kChips + chip) * kXE * 4;
             if (fabric.has_forward_connection() && hops_of(0, 0) > 0) {
+                if (!probe_slot<kCsProbe>(fabric.get_forward_connection())) {
+                    fail(1 + 16 * k + 8, fabric.get_forward_connection().get_num_free_write_slots(), 1);
+                    return;
+                }
                 perform_payload_send(fabric.get_forward_connection(), src, kXE * 4, qx_hdr[k][0]);
             }
             if (fabric.has_backward_connection() && hops_of(1, 0) > 0) {
+                if (!probe_slot<kCsProbe>(fabric.get_backward_connection())) {
+                    fail(1 + 16 * k + 9, fabric.get_backward_connection().get_num_free_write_slots(), 1);
+                    return;
+                }
                 perform_payload_send(fabric.get_backward_connection(), src, kXE * 4, qx_hdr[k][1]);
             }
             for (uint32_t c = 0; c < kChips; c++) {
-                if (c != chip) {
-                    noc_semaphore_wait_min(xw + kXCnt + c, kRounds * it + k + 1);
+                if (c != chip && !probe_wait<kCsProbe>(xw + kXCnt + c, want)) {
+                    fail(1 + 16 * k + 1 + c, xw[kXCnt + c], want);
+                    return;
                 }
             }
             noc_async_write(qx_addr + k * kChips * kXE * 4, get_noc_addr(qx_lx, qx_ly, qx_lead), kChips * kXE * 4);
             noc_async_write_barrier();
             noc_semaphore_inc(lead_sem, 1);
+            if constexpr (kCsProbe) {
+                xw[kXStat + 2]++;
+            }
             mark(k == 0 ? r1 : r1 + 1, k == 0 ? 7 : 5 + k);
         }
     };

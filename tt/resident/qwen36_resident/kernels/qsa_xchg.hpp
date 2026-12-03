@@ -17,6 +17,48 @@ constexpr uint32_t kChips = 4;
 constexpr uint32_t kXE = 528;  // an entry's words (round 3: 1 + 512 ids; 16 B aligned)
 constexpr uint32_t kRounds = 3;
 constexpr uint32_t kXCnt = kRounds * kChips * kXE;  // the hub's count words: per sending chip, then the leader's
-constexpr uint32_t kXWords = kXCnt + 16;            // the hub's buffer
+constexpr uint32_t kXWords = kXCnt + 32;            // the hub's buffer (+ 16: the probe's status words at kXStat)
 constexpr uint32_t kCsMinBlocks = 8192;             // chip-split from more complete blocks than this
+// (hang probe, named arg qsa_cs_probe: every exchange wait bounded by kProbeTicks of the wall clock (~19 ms: a 0.749 ns tick), the hub's
+// fabric slot waits too; a wait that runs out records its status (the first failure of the run is kept: the host zeroes the
+// buffers once, the kernels never clear them) and drops the chip-split for the rest of the launch (the step completes, its output
+// is wrong). Hub (kXStat ..): 0 launches with the split on, 1 phases entered, 2 rounds done, 3 the failed wait: 1 + 16 k + (0 its
+// leader's entry | 1 + c peer c's | 8 + dir a fabric slot), 4 its count seen (or the free slots), 5 wanted, 6..9 the peers' counts
+// then, 10 its leader's, 11 the launch (word 0) of the failure, 12 it, 13 complete. Leader (kSelLeadWords ..): 0 launches with the
+// split on, 1 rounds done, 2 the failed round + 1, 3 sem_selx seen, 4 wanted, 5 it, 6 the launch of the failure, 7 complete)
+constexpr uint32_t kXStat = kXCnt + 16, kLeadStat = 16;
+constexpr uint32_t kProbeTicks = 25000000;
+template <bool kProbe, typename Conn>
+FORCE_INLINE bool probe_slot(Conn& conn) {  // (perform_payload_send's wait_for_empty_write_slot, edm_fabric_worker_adapters.hpp:322)
+    if constexpr (!kProbe) {
+        return true;
+    } else {
+        volatile uint32_t* clk = reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        const uint32_t t0 = *clk;
+        do {
+            invalidate_l1_cache();
+            if (conn.edm_has_space_for_packet()) {  // (edm_fabric_worker_adapters.hpp:318)
+                return true;
+            }
+        } while (*clk - t0 < kProbeTicks);
+        return false;
+    }
+}
+template <bool kProbe>
+FORCE_INLINE bool probe_wait(volatile tt_l1_ptr uint32_t* a, uint32_t v) {
+    if constexpr (!kProbe) {
+        noc_semaphore_wait_min(a, v);
+        return true;
+    } else {
+        volatile uint32_t* clk = reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
+        const uint32_t t0 = *clk;
+        do {
+            invalidate_l1_cache();
+            if (*a >= v) {
+                return true;
+            }
+        } while (*clk - t0 < kProbeTicks);
+        return false;
+    }
+}
 }  // namespace qsa_xchg

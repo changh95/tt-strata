@@ -419,6 +419,13 @@ constexpr uint32_t kMsgB1 = 0, kMsgT = 1, kMsgQuota = 2, kMsgOff = 2 + kSelSlots
 // R4.3d (named arg qsa_cs, qsa_xchg.hpp): the chip-split exchange's areas on the leader — the hub's four entries of a round (kSelX),
 // this chip's entry staged (kSelEnt), the assembled list (kSelFull); semaphore sem_selx counts the hub's rounds
 constexpr bool kQsaCs = kQsa && get_named_compile_time_arg_val("qsa_cs") != 0;
+// P1 R6 (named arg qsa_ext): the demo's QSA caches in place, one tensor per QSA layer — copy c's [V | K] rows, compressed keys and
+// raw-key ring at common runtime args c, copies + c, 2 copies + c (the attention workers' readers and writers; get_common_arg_val,
+// dataflow_api.h:168); the copy offsets (c * stride) are then 0 (the host passes the KV copy stride 0)
+constexpr bool kQsaExt = kQsa && get_named_compile_time_arg_val("qsa_ext") != 0;
+FORCE_INLINE uint32_t qsa_ext_kv(uint32_t c) { return get_common_arg_val<uint32_t>(c); }
+FORCE_INLINE uint32_t qsa_ext_comp(uint32_t c) { return get_common_arg_val<uint32_t>(copies + c); }
+FORCE_INLINE uint32_t qsa_ext_ring(uint32_t c) { return get_common_arg_val<uint32_t>(2 * copies + c); }
 constexpr uint32_t sem_selx = get_named_compile_time_arg_val("sem_selx");
 constexpr uint32_t kSelX = (kSelMsg + kMsgWords + 15) & ~15u, kSelEnt = kSelX + 4 * 528, kSelFull = kSelEnt + 528;
 // R4.3e: the leader's touched bins of kSelTot (uint8, in touch order: only those are reset, the scans start at the highest)

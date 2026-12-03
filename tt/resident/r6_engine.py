@@ -1,0 +1,285 @@
+"""P1 R6: the resident decode serving through the engine (tt/engine/engine_resident.py's ResidentFlow; docs/tt/resident-r6-handoff.md
+section 8), on the demo's mesh, with the demo's tensors in place.
+
+`ResidentDecode` is what the engine imports (`r6_engine:ResidentDecode`):
+
+- build(view, *, log): inside the demo's warm hook (after its warm passes, before any demo trace capture). The resident's own weights from the
+  pack the engine already has open (flashnext.load_model: the GDN / QSA mixers, out-projections, GRs, PLE, routers + shared experts, the full
+  LM head); the routed experts are the demo MoE's BF4 tensors and the 12 QSA layers' caches (KV rows, compressed keys, raw-key ring) the
+  demo's, both read and written in place (no second copy: 68 GB of experts do not fit twice). The GDN states, conv histories, PLE ring and
+  token state are the resident's own. Every device program the resident will ever run runs once here (the demo forbids program-cache misses
+  after the hook): the GDN state page copy (prefill/kernels/handoff.cpp) and one decode step. Everything else per request is a host read or
+  write (no program).
+- capture(): the decode step's trace.
+- start(position, token, ple_context, *, sampling, from_demo): from_demo — the R6 hand-off of the demo's state at P (the GDN states copied
+  device to device; the conv histories, the PLE history and the open block's raw keys through the host packers of r6_handoff.py / the
+  model), then the token state of `token` at P; else the zero state, position 0.
+- step(force=None) -> int: the fed token's step (the trace replayed), the device's argmax read back (greedy: R6; host sampling from the
+  streamers' top-K candidates is R6.1), the next fed token's PLE row (ple_host, exact), embedding row and token state written.
+- stop(), reset(), close(), info; read_images() / expected_images(demo, position) for the engine's hand-off check (tt/tools/r6_check.py).
+
+Device-free here: nothing runs at import. The view (engine_resident.DemoStateView): mesh, allocated_context, qsa[12] (layer,
+packed_kv_cache, compressed_index_cache, raw_key_ring, kept_raw), gdn_recurrent[36] (L, t), gdn_history[36] (L, t), ple_history, routed[48]
+(L, w01, w2), ple_lookup, rope_rows(P), pack (pack_source.Pack), chain.
+"""
+from __future__ import annotations
+
+import functools
+import os
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+
+HERE = Path(__file__).resolve().parent
+for p in (HERE, HERE.parent / "quant", HERE.parent / "tools"):
+    if str(p) not in sys.path:
+        sys.path.insert(0, str(p))
+
+LAYERS, INTERVAL = 48, 4
+EOS = 248044
+
+
+def qsa_layers(layers: int = LAYERS) -> list:
+    return [L for L in range(layers) if L % INTERVAL == INTERVAL - 1]
+
+
+def gdn_layers(layers: int = LAYERS) -> list:
+    return [L for L in range(layers) if L % INTERVAL != INTERVAL - 1]
+
+
+def ngram_spec():
+    """the PLE's n-gram hash spec (the checkpoint's: r2_check.StubPLEEmbedding), from the demo's reference"""
+    from models.demos.blackhole.qwen38_flash_next import reference as ref
+    return ref.build_ngram_hash_spec(unigram_vocab_size=248320, ngram_size=3, heads_per_ngram=8, ngram_vocab_size_base=20_000_000,
+                                     ple_layer_index=0, seed=1234, divisible_by=128)
+
+
+def _by_layer(rows, layers, what):
+    rows = sorted(rows, key=lambda r: r[0])
+    got = [r[0] for r in rows]
+    if got != list(layers):
+        raise ValueError(f"the view's {what}: layers {got}, want {list(layers)}")
+    return rows
+
+
+class ResidentDecode:
+    """the resident decode of one engine process (batch 1)"""
+
+    def __init__(self):
+        self.model, self.view, self.trace = None, None, False
+        self.p, self.ctx, self._ts, self.sampling = 0, None, None, None
+        self.info = {}
+
+    # ---- build -------------------------------------------------------------------------------------------------------------------------
+    @classmethod
+    def build(cls, view, *, log=print, layers: int = LAYERS):
+        """layers: the first N checkpoint layers only (CPU tests on the fake mesh; the engine always takes 48)"""
+        r = cls()
+        r._build(view, log, layers)
+        return r
+
+    def _build(self, view, log, layers=LAYERS):
+        import ttnn
+        import fn_moe as M
+        import flashnext as F
+        import pack_source
+        import ple_host
+        import r6_handoff as H
+        import qwen36_resident.model as RM
+        from qwen36_resident.model import Dims, ResidentModel, State
+        if os.environ.get("RESIDENT_MODEL") != "flashnext" or not RM.QSA_INPLACE:
+            raise RuntimeError("R6: RESIDENT_MODEL=flashnext and RESIDENT_QSA_INPLACE=1 before the resident is imported")
+        t0 = time.time()
+        self.view, self.mesh, self.log, self.layers = view, view.mesh, log, layers
+        self.qsa_l, self.gdn_l = qsa_layers(layers), gdn_layers(layers)
+        n = self.mesh.get_num_devices()
+        self.d = d = Dims(n, self.mesh.dram_grid_size().x, vocab=F.VOCAB)
+        src = F.PackSource.__new__(F.PackSource)
+        src._ps, src.pack = pack_source, view.pack
+        self.src = src
+        loaded = F.load_model(src, d, layers=layers, vocab=F.VOCAB, log=log)
+        secs = dict(loaded["seconds"])
+        # the routed experts: the demo MoE's BF4 tensors, in place; the shared experts' and routers' bank streams are the resident's
+        routed = _by_layer(view.routed, range(layers), "routed experts")
+        order = M.live_ring_order(self.mesh)
+        shared = [[M.shared_bank_stream(loaded["lays"], chip, order.index(b)) for b in range(M.RING)] for chip in range(M.CHIPS)]
+        router = [[M.router_bank_stream(loaded["lays"], order.index(b), chip) for b in range(M.RING)] for chip in range(M.CHIPS)]
+        sh, _ = M.bank_streams_tensor(self.mesh, shared, ttnn.bfloat8_b)
+        rt, _ = M.bank_streams_tensor(self.mesh, router, ttnn.bfloat16)
+        moe = dict(w01=[r[1] for r in routed], w2=[r[2] for r in routed], shared=sh, router=rt, ring_order=order)
+        # the QSA caches: the demo's, one (KV rows, compressed keys, raw-key ring) per QSA layer, in place
+        self.qsa = _by_layer(view.qsa, self.qsa_l, "QSA caches")
+        self.C = int(view.allocated_context)
+        st = State(d, len(loaded["w"]["gdn"]), len(loaded["w"]["attn"]), 0, self.C, zero=True, kv=False)
+        hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"])
+        t1 = time.time()
+        self.model = m = ResidentModel(self.mesh, d, loaded["w"], st, layers, INTERVAL, moe=moe, lm_head=True, hc=hc,
+                                       qsa_ext=[(q[1], q[2], q[3]) for q in self.qsa])
+        secs["model_build"] = time.time() - t1
+        self.state = st
+        # the host feed: the exact fast PLE lookup (ple_host, R5.3), the embedding rows (memoized)
+        self.ple = ple_host.PLEHostLookup(view.pack, ngram_spec(), EOS)
+        self.ple.prewarm(log=log)
+        self.embed = functools.lru_cache(maxsize=32768)(lambda t: F.embed(src, [t])[0])
+        # the hand-off's device program: the GDN states' page copies (one job per layer; the demo's states never move)
+        self.gdn_src = [t for _, t in _by_layer(view.gdn_recurrent, self.gdn_l, "GDN recurrent states")]
+        self.gdn_copies = H.gdn_state_copies(self.gdn_src, m.state_t, layers=self.gdn_l)
+        self.gdn_hist = [t for _, t in _by_layer(view.gdn_history, self.gdn_l, "GDN conv histories")]
+        # every program once (the demo allows no program-cache miss after its warm hook): the page copy, a decode step
+        t1 = time.time()
+        m._page_copy(self.gdn_copies)
+        m.reset()
+        self._feed(0, 0, None)
+        m.step(self._ts)
+        ttnn.synchronize_device(self.mesh)
+        m.argmax()
+        m.reset()
+        secs["warm"] = time.time() - t1
+        secs["total"] = time.time() - t0
+        self.info = {"resident": "R6", "resident_build_s": f"{secs['total']:.0f}", "resident_context": str(self.C),
+                     "resident_sampler": "greedy", "resident_trace": "off"}
+        log(f"resident: built in {secs['total']:.0f} s ({ {k: round(v, 1) for k, v in secs.items()} })")
+
+    def capture(self):
+        """the decode step's trace (r3_check.capture_trace_safely: every begun capture ended; the step ran in build)"""
+        from r3_check import capture_trace_safely
+        capture_trace_safely(self.model)
+        self.trace = True
+        self.info["resident_trace"] = "on"
+
+    # ---- per request ---------------------------------------------------------------------------------------------------------------------
+    def _feed(self, token: int, position: int, ctx):
+        """the token state of `token` at `position` (its PLE row from the n-gram context ctx), kept for the next step; the next context"""
+        if position >= self.C:
+            raise RuntimeError(f"position {position} is past the allocated context {self.C}")
+        e, self.ctx = self.ple.lookup(torch.tensor([[int(token)]]), ctx)
+        self._ts = self.model.token_state(self.embed(int(token)), position, ple_e=e[0, 0].float())
+        self.p = position
+
+    def start(self, position: int, token: int, ple_context, *, sampling=None, from_demo: bool = True):
+        if sampling is not None:
+            raise NotImplementedError("R6: greedy only (sampled requests run on the demo decode until R6.1)")
+        self.sampling = sampling
+        if from_demo:
+            self._handoff(position)
+        else:
+            if position != 0:
+                raise ValueError("from the zero state the first position is 0")
+            self.reset()
+        self._feed(token, position, ple_context)
+        ttnn_copy = __import__("ttnn").copy_host_to_device_tensor
+        ttnn_copy(self._ts, self.model.subs[0]["tok"])
+
+    def step(self, force=None) -> int:
+        """the fed token's step; returns the next token (the argmax) and feeds it, or `force` instead"""
+        import ttnn  # noqa: F401
+        self.model.step(self._ts)
+        am = self.model.argmax()
+        nxt = int(am[0] if isinstance(am, (list, tuple)) else am)
+        self._feed(nxt if force is None else int(force), self.p + 1, self.ctx)
+        return nxt
+
+    def stop(self):
+        import ttnn
+        ttnn.synchronize_device(self.mesh)
+
+    def reset(self):
+        """the zero state: GDN states, conv histories (model.reset: host writes of the initial contents), the PLE ring; the QSA caches
+        stay (a step reads only the rows below its position, which this request writes)"""
+        import ttnn
+        self.model.reset()
+        rows, cols = tuple(self.model.ple_ring_t.shape)[-2:]  # (one chip's; the host tensor holds the chips' rows in turn)
+        z = torch.zeros(self.d.n * rows, cols)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(z, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0)),
+            self.model.ple_ring_t)
+        self.p, self.ctx, self._ts = 0, None, None
+
+    def close(self):
+        if self.model is not None:
+            if self.trace:
+                self.model.release_trace()
+            self.ple.close()
+            self.model = None
+
+    # ---- the hand-off ----------------------------------------------------------------------------------------------------------------------
+    def _demo_host(self) -> dict:
+        """host copies of the demo's per-request state (the small parts): conv history rows [chip][copy] [3, 2560] (oldest first), the PLE
+        history [chip] [9, 4, 640], the open block's kept raw keys [qsa layer] [32, 128]"""
+        import ttnn
+        cat = ttnn.ConcatMeshToTensor(self.mesh, dim=0)
+        n = self.d.n
+        hist = [[None] * len(self.gdn_hist) for _ in range(n)]
+        for g, t in enumerate(self.gdn_hist):
+            a = ttnn.to_torch(t, mesh_composer=cat).reshape(n, -1, t.shape[-1])
+            for c in range(n):
+                hist[c][g] = a[c, :3].to(torch.bfloat16)
+        ple = ttnn.to_torch(self.view.ple_history, mesh_composer=cat).reshape(n, 9, 4, -1).to(torch.bfloat16)
+        kept = [ttnn.to_torch(q[4], mesh_composer=cat).reshape(n, 32, -1)[0].to(torch.bfloat16) for q in self.qsa]
+        return dict(history=hist, ple_history=ple, kept_raw=kept)
+
+    def images_from_demo(self, demo: dict, position: int) -> dict:
+        """the resident's host images at the hand-off from host copies of the demo's state (the packers start() writes): hist (the conv
+        history tensor), ple_ring (the PLE ring's rows), raw_ring (per QSA layer the open block's raw keys)"""
+        import r6_handoff as H
+        n, st = self.d.n, self.state
+        st.pos = position
+        for c in range(n):
+            for g in range(len(self.gdn_hist)):
+                st.hist[g][c] = demo["history"][c][g].float()
+        hist = self.model._hist_host([st], ring=position)
+        ple = np.asarray(demo["ple_history"].float().numpy())
+        ring = H.ple_ring_device_image(H.ple_ring_start([ple[c] for c in range(n)], position))
+        sel = torch.from_numpy(H.ring_select_rows(position))
+        raw = [sel @ k.float() for k in demo["kept_raw"]]
+        return dict(hist=hist, ple_ring=torch.from_numpy(ring.astype(np.float32)), raw_ring=raw)
+
+    def _handoff(self, position: int):
+        """the R6 hand-off (v2, the demo prefill ended at its drain): the GDN states copied on the device (queued behind the prefill); the
+        conv histories, the PLE history and the raw-key rings through the host"""
+        import ttnn
+        m = self.model
+        m._page_copy(self.gdn_copies)
+        img = self.images_from_demo(self._demo_host(), position)
+        per_chip = ttnn.ShardTensorToMesh(self.mesh, dim=0)
+        ttnn.copy_host_to_device_tensor(ttnn.from_torch(img["hist"], dtype=ttnn.bfloat16, mesh_mapper=per_chip), m.hist_t)
+        ring = img["ple_ring"].reshape(-1, img["ple_ring"].shape[-1])  # ([chips 9 4, 1024]: ple_host_tables' ring rows)
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(ring, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=per_chip), m.ple_ring_t)
+        rep = ttnn.ReplicateTensorToMesh(self.mesh)
+        for q, raw in zip(self.qsa, img["raw_ring"]):
+            ttnn.copy_host_to_device_tensor(
+                ttnn.from_torch(raw.reshape(tuple(q[3].shape)), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, mesh_mapper=rep), q[3])
+
+    # ---- the engine's hand-off check (tt/tools/r6_check.py) ----------------------------------------------------------------------------
+    def read_images(self) -> dict:
+        """host copies of the resident's state right after start(): state (GDN pages), hist, ple_ring, token-state words (per chip)"""
+        import ttnn
+        cat = ttnn.ConcatMeshToTensor(self.mesh, dim=0)
+        m, n = self.model, self.d.n
+        out = {k: ttnn.to_torch(t, mesh_composer=cat).reshape(n, -1) for k, t in
+               (("state", m.state_t), ("hist", m.hist_t), ("ple_ring", m.ple_ring_t))}
+        # (the token state the next step reads: the device copy, written by the last step() / start(); chip 0's — every chip's alike)
+        out["token"] = ttnn.to_torch(m.subs[0]["tok"], mesh_composer=cat).reshape(n, -1)[0]
+        return out
+
+    def expected_images(self, demo: dict, position: int) -> dict:
+        """the same keys built by the resident's own host packers from host copies of the demo's tensors: demo = {recurrent: {L: [4, 12,
+        128, 128] fp32}, history: {L: [4, 32, cols] bf16}, ple_history: [4, 9, 4, 640] bf16, ple_context, token}"""
+        import ttnn
+        n, st = self.d.n, self.state
+        for g, L in enumerate(self.gdn_l):
+            for c in range(n):
+                st.gdn[g][c] = demo["recurrent"][L][c].float()
+        state = self.model._state_host([st])
+        host = dict(history=[[demo["history"][L][c][:3] for L in self.gdn_l] for c in range(n)],
+                    ple_history=demo["ple_history"], kept_raw=[torch.zeros(32, 128) for _ in self.qsa])
+        img = self.images_from_demo(host, position)
+        e, _ = self.ple.lookup(torch.tensor([[int(demo["token"])]]), demo["ple_context"])
+        ts = self.model.token_state(self.embed(int(demo["token"])), position, ple_e=e[0, 0].float())
+        return dict(state=torch.as_tensor(state).reshape(n, -1), hist=torch.as_tensor(img["hist"]).reshape(n, -1),
+                    ple_ring=img["ple_ring"].reshape(n, -1),
+                    token=ttnn.to_torch(ts, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).reshape(n, -1)[0])

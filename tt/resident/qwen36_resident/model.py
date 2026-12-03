@@ -165,9 +165,17 @@ QSA_INPLACE = MODEL == "flashnext" and os.environ.get("RESIDENT_QSA_INPLACE", "0
 QID, QRATIO, QIH = 128, 4, 4
 # (R4.3d: chip-split scoring from more than 8,192 complete blocks, kernels/qsa_xchg.hpp; RESIDENT_QSA_CHIPSPLIT=1 turns it on; off by default since it hung on T2)
 QSA_CHIPSPLIT = QSA_INPLACE and os.environ.get("RESIDENT_QSA_CHIPSPLIT", "0") == "1"  # (default OFF: hung on T2 at its first split step, docs/incidents/2026-12-03.md)
+# (the R4.3d hang probe: every exchange wait bounded (~19 ms of the wall clock); a wait that runs out records its status words — the
+# hub's at qsa_x_t word kXCnt+16.., the leader's at qsa_sel_lead_t word kSelLeadWords.. — and drops the split for the launch,
+# qsa_xchg.hpp probe_wait; r2_check reads them, qsa_cs_status)
+QSA_CS_PROBE = QSA_CHIPSPLIT and os.environ.get("RESIDENT_QSA_CS_PROBE", "0") == "1"
 QSA_CS_MIN_BLOCKS = 8192  # (qsa_xchg::kCsMinBlocks: the split runs with more complete blocks than this)
 QSA_XWORDS = 3 * 4 * 528 + 16  # (qsa_xchg::kXWords)
 QSA_SELX = 9328  # (attn_common.hpp kSelX: the leader's receive area in its selection buffer, words)
+QSA_XSTAT, QSA_LEADSTAT = 3 * 4 * 528 + 16, 12544  # (the hang probe's status words: qsa_xchg.hpp kXStat, attn_common.hpp kSelLeadWords)
+QSA_HUB_STAT = ("launches_on", "phases", "rounds_done", "failed", "seen", "wanted", "cnt0", "cnt1", "cnt2", "cnt3", "cnt_lead",
+                "fail_launch", "fail_it", "complete")
+QSA_LEAD_STAT = ("launches_on", "rounds_done", "failed_round", "seen", "wanted", "fail_it", "fail_launch", "complete")
 QTOPK = 512  # (R4.2c: the selected blocks of a sparse step)
 QSCALE = float(torch.tensor(QID**-0.5).bfloat16())  # (R4.2a: the block scores' scale as the kernels hold it, bf16)
 K_DT = ttnn.bfloat16 if QSA_INPLACE else (ttnn.bfloat4_b if K_BFP4 else ttnn.bfloat8_b)
@@ -1097,6 +1105,7 @@ class ResidentModel:
         l1_union=None,
         moe=None,
         hc=None,
+        qsa_ext=None,
     ):
         """st: the decode state (State), or one State per user for a batch of len(st) users. More than 8 users
         run as sub-batches of 8, one launch each (the launches share the weights and buffers, each has its
@@ -1225,6 +1234,7 @@ class ResidentModel:
         # writer of streamer HC_DUMP_CORE dumps R after every half-layer's write: self.hc_r()), "taps": [(round, tensor)] (taps by hub
         # round instead of by layer)}
         self.hc = hc
+        self.qsa_ext = None  # (P1 R6: the demo's QSA caches, set with QSA_INPLACE below)
         # (R2 D3: hc["ple"] = fn_ple.ple_weights_device's dict (key, value, w, g, taps): the PLE of layer PLE_LAYER, its e row in the token
         # state (token_state(ple_e=)); hc["ple_ring"]: the conv ring's start [9, 4, 2560] (the R6 hand-off's rows; default zeros))
         self.ple = hc.get("ple") if hc is not None else None
@@ -1707,22 +1717,35 @@ class ResidentModel:
             if packed:  # the tail core's page list holds up to two tail tiles
                 self.kv_max_n = max(self.kv_max_n, 2)
         elif QSA_INPLACE:
-            if sts[0].K is None:  # (stale rows only ever read masked, but finite: zero-filled on device)
-                kv_t = device_zeros(mesh, [attn_copies * self.qsa_rows, 2 * HD], ttnn.bfloat16, dram, ttnn.ROW_MAJOR_LAYOUT)
-            else:
-                kv_t = self._qsa_kv_tensor(sts[0], device=mesh, memory_config=dram)
-            self.K_t = self.V_t = settled(kv_t)
             # (R4.1b-2: the raw-key rings [copies * 32, 128] and compressed caches [copies * T * 32, 128] per chip, bf16 tiles; T the
             # compressed cache's tile rows per copy: max_pos / 4 + 32 rows, the demo's)
             self.qsa_T = (self.qsa_rows // QRATIO + TILE) // TILE
-            if sts[0].ring is None:  # (R4.3: no host images — zero-filled on device)
+            self.qsa_ext = None
+            if qsa_ext is not None:
+                # P1 R6: the demo's QSA caches in place, one (KV rows, compressed keys, raw-key ring) per QSA layer (copy): the attention
+                # workers take each copy's addresses from their common runtime args (attn_common.hpp kQsaExt), the KV copy stride 0
+                assert len(qsa_ext) == attn_copies and sts[0].K is None, "R6: one demo cache set per QSA layer, no host KV images"
+                for kv_, comp_, ring_ in qsa_ext:
+                    assert tuple(kv_.shape)[-2:] == (self.qsa_rows, 2 * HD), (tuple(kv_.shape), self.qsa_rows)
+                    assert tuple(comp_.shape)[-2:] == (self.qsa_T * TILE, QID) and tuple(ring_.shape)[-2:] == (TILE, QID)
+                self.qsa_ext = list(qsa_ext)
+                self.K_t = self.V_t = qsa_ext[0][0]
+                self.comp_t, self.ring_t = qsa_ext[0][1], qsa_ext[0][2]
+                kv_stride = 0
+            elif sts[0].K is None:  # (stale rows only ever read masked, but finite: zero-filled on device)
+                kv_t = device_zeros(mesh, [attn_copies * self.qsa_rows, 2 * HD], ttnn.bfloat16, dram, ttnn.ROW_MAJOR_LAYOUT)
+                self.K_t = self.V_t = settled(kv_t)
+            else:
+                kv_t = self._qsa_kv_tensor(sts[0], device=mesh, memory_config=dram)
+                self.K_t = self.V_t = settled(kv_t)
+            if self.qsa_ext is None and sts[0].ring is None:  # (R4.3: no host images — zero-filled on device)
                 self.ring_t = device_zeros(mesh, [attn_copies * TILE, QID], ttnn.bfloat16, dram)
                 self.comp_t = device_zeros(mesh, [attn_copies * self.qsa_T * TILE, QID], ttnn.bfloat16, dram)
-            else:
+            elif self.qsa_ext is None:
                 self.ring_t, self.comp_t = (settled(t) for t in self._qsa_index_tensors(sts[0], device=mesh, memory_config=dram))
             # (R4.2a: the block scores' debug buffer, one bf16 tile per compressed tile row of each copy, row 0 the scores; R4.3:
             # RESIDENT_QSA_DEBUG=0 leaves it and the list's out — 0 addresses, the kernels skip the writes)
-            qsa_dbg = os.environ.get("RESIDENT_QSA_DEBUG", "1") == "1"
+            qsa_dbg = os.environ.get("RESIDENT_QSA_DEBUG", "1") == "1" and self.qsa_ext is None  # (R6: the debug readers' stacked caches)
             self.qsa_scores_t = None if not qsa_dbg else settled(
                 ttnn.from_torch(
                     torch.zeros(d.n * attn_copies * self.qsa_T * TILE, TILE),
@@ -1736,8 +1759,10 @@ class ResidentModel:
             # (R4.2b, kernels/attn_common.hpp kTopK: the leader's selection buffer (kSelLeadWords, rounded), the workers' receive
             # buffer (kSelWWords), the block list's debug buffer (DRAM, a 512-word page per copy); a participant's scores: its
             # tile rows at most — the 31 chunk workers share (C / 4) / 32 rows)
+            # (the hang probe: + its status words, qsa_xchg.hpp kLeadStat)
+            sel_lead = 12544 + (16 if QSA_CS_PROBE else 0)
             self.qsa_sel_lead_t = l1(  # (R4.3d: + the exchange's areas; R4.3e: + the touched bins, attn_common.hpp kSelLeadWords)
-                torch.zeros(1, 12544, dtype=torch.int32), lead_grid, [1, 12544], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+                torch.zeros(1, sel_lead, dtype=torch.int32), lead_grid, [1, sel_lead], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             )
             # (R4.3d: the hub's exchange buffer, qsa_xchg::kXWords words, the same address on every chip)
             self.qsa_x_t = (
@@ -2481,6 +2506,7 @@ class ResidentModel:
                 ("sem_selw", SEM_PART1),
                 # (R4.3d: chip-split scoring; its leader semaphore — the row-group id, unused at one group; the hub's QSA layers)
                 ("qsa_cs", int(QSA_CHIPSPLIT)),
+                ("qsa_ext", int(QSA_INPLACE and self.qsa_ext is not None)),  # (P1 R6: the demo's caches, attn_common.hpp kQsaExt)
                 ("sem_selx", SEM_RADDR),
                 ("attn_interval", interval),
                 ("hub_bfp8", int(HUB_BFP8 and self.groups > 1)),  # (O-1c: bfp8 hub partials)
@@ -2488,6 +2514,7 @@ class ResidentModel:
                 ("hub_res", int(self.hub_res)),  # (O-1c accuracy: the hub adds the residual, mlp_hub.cpp kHubRes)
                 ("hub_slots", self.hub_slots),  # (O-1d, mlp_hub.cpp kSlots)
                 ("fabric_ring", int(FABRIC_RING)),  # (O-1f, mlp_hub.cpp kRing)
+                ("qsa_cs_probe", int(QSA_CS_PROBE)),  # (the R4.3d hang probe: bounded exchange waits, qsa_xchg.hpp probe_wait)
                 ("hub_early", int(HUB_EARLY)),  # (O-1g, mlp_hub.cpp kEarly)
                 # (O-1h, kNormFid: plain builds only — the verify rows keep HiFi4: db_verify random's worst rel 0.097 ->
                 # 0.114 at HiFi2, past its tolerance)
@@ -2529,7 +2556,7 @@ class ResidentModel:
                 ("sem_moe", SEM_MOE),
             ]
 
-            def kernel(src, core_ranges, ct, rt, config, named=(), defines=()):
+            def kernel(src, core_ranges, ct, rt, config, named=(), defines=(), common=()):
                 # (verify rows: the streamer's data-movement kernels built for size, see streamer_common.hpp — the
                 # streamer core's kernels sit at the kernel config buffer's limit)
                 defines = list(defines) + ([("RESIDENT_DM_OS", "1")] if self.vrows and src in DM_OS_KERNELS else [])
@@ -2544,6 +2571,7 @@ class ResidentModel:
                     named_compile_time_args=list(named) + common_named,
                     defines=defines,
                     runtime_args=rt,
+                    common_runtime_args=list(common),
                     config=config,
                 )
 
@@ -2920,6 +2948,14 @@ class ResidentModel:
                         )
                     )
                     ac[c.x][c.y] = [role, len(ch)]
+                # (P1 R6: the demo's caches — per copy its KV rows, compressed keys, raw-key ring; attn_common.hpp qsa_ext_*)
+                qsa_common = (
+                    [t.buffer_address() for kv_c, _, _ in self.qsa_ext for t in (kv_c,)]
+                    + [comp_c.buffer_address() for _, comp_c, _ in self.qsa_ext]
+                    + [ring_c.buffer_address() for _, _, ring_c in self.qsa_ext]
+                    if QSA_INPLACE and self.qsa_ext is not None
+                    else []
+                )
                 lr, lw, lc = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
                 lr[leader.x][leader.y] = [rows_addr, len(groups_), 0, tok_addr, self.rope_off]
                 lr[leader.x][leader.y].append(qw_t.buffer_address())
@@ -2989,8 +3025,8 @@ class ResidentModel:
                     ]
                 if self.n_attn:
                     kernels += [
-                        kernel("attn_worker_reader.cpp", work_grid, attn_ct, ar, dm(NCRISC, NOC1), kv_named),
-                        kernel("attn_worker_writer.cpp", work_grid, attn_ct, aw, dm(BRISC, NOC0), kv_named),
+                        kernel("attn_worker_reader.cpp", work_grid, attn_ct, ar, dm(NCRISC, NOC1), kv_named, common=qsa_common),
+                        kernel("attn_worker_writer.cpp", work_grid, attn_ct, aw, dm(BRISC, NOC0), kv_named, common=qsa_common),
                         # (each binary with its own role's code only: ATTN_CHUNK_CORE / ATTN_TAIL_CORE)
                         # (O-2 bisect switches: RESIDENT_DBG_CHUNK_SEQ / _TAIL_SEQ run that role's users unoverlapped)
                         kernel(
@@ -3040,6 +3076,7 @@ class ResidentModel:
             io += [taps_t, sub["hist"], sub["state"], norm_t, qw_t, kw_t, sub["K"]]
             io += ([] if sub["V"] is sub["K"] else [sub["V"]]) + [sub["tok"]]  # (R4.1b: one [V | K] tensor)
             io += [self.ring_t, self.comp_t, ikw_t, iqw_t] if QSA_INPLACE else []  # (R4.1b-2, R4.2a)
+            io += [t for set_ in (self.qsa_ext or []) for t in set_] if QSA_INPLACE else []  # (P1 R6: the demo's caches)
             io += [t for t in (self.qsa_scores_t, self.qsa_list_t) if t is not None] if QSA_INPLACE else []  # (R4.2a / b debug)
             io += self._keep
             if lm_head:
@@ -3912,6 +3949,18 @@ class ResidentModel:
             return None
         t = ttnn.to_torch(self.qsa_ts_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
         return t.reshape(self.d.n, WORKERS, -1, 16)  # (R4.3f: kTsW)
+
+    def qsa_cs_status(self):
+        """The R4.3d hang probe (RESIDENT_QSA_CS_PROBE=1, kernels/qsa_xchg.hpp probe_wait): per chip the hub's and the leader's status
+        words by name (QSA_HUB_STAT, QSA_LEAD_STAT), or None. hub["failed"]: 0 none, else 1 + 16 k + (0 the leader's entry of round k,
+        1 + c peer c's count, 8 / 9 a forward / backward fabric slot); leader["failed_round"]: 0 none, else k + 1 (sem_selx)."""
+        if not QSA_CS_PROBE:
+            return None
+        rd = lambda t: ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).reshape(self.d.n, -1)  # noqa: E731
+        x, s = rd(self.qsa_x_t), rd(self.qsa_sel_lead_t)
+        hub = [dict(zip(QSA_HUB_STAT, x[c, QSA_XSTAT: QSA_XSTAT + len(QSA_HUB_STAT)].tolist())) for c in range(self.d.n)]
+        lead = [dict(zip(QSA_LEAD_STAT, s[c, QSA_LEADSTAT: QSA_LEADSTAT + len(QSA_LEAD_STAT)].tolist())) for c in range(self.d.n)]
+        return dict(hub=hub, leader=lead)
 
     def qsa_kv_rows(self):
         """R4.1b: the device's [V | K] rows, [n, copies, C, 2 HD] (bf16 as float)"""
