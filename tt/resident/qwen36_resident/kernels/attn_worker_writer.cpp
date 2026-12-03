@@ -218,6 +218,17 @@ void kernel_main() {
         nx[k] = sel_last[b];
         sel_last[b] = k;
     };
+#ifdef RESIDENT_QSA_SEL_TS
+    // (P1 R7 (c), a debug build — model.py RESIDENT_QSA_SEL_TS=1: the selection rounds' marks of layer sel_l, [11] B1 in, [12] this
+    // slot's round-2 histogram sent, [13] T in; r2_check qsa_timeline)
+    uint32_t sel_l = 0;
+#define QSA_SEL_MARK(i)                        \
+    if (ts_addr) {                             \
+        ts[sel_l * kTsW + (i)] = *clk;         \
+    }
+#else
+#define QSA_SEL_MARK(i)
+#endif
     auto qsa_select = [&](uint32_t it, uint32_t block0, uint32_t valid) {
         const uint64_t lead_sem = get_noc_addr(lx, ly, get_semaphore(sem_sel));
         const uint64_t lead_slot = get_noc_addr(lx, ly, sel_lead + 4 * (kSelHist + sel_slot * kSlotW));
@@ -239,6 +250,7 @@ void kernel_main() {
         noc_semaphore_wait_min(selw_sem, 3 * it + 1);
         invalidate_l1_cache();
         const uint32_t B1 = sel_msg[kMsgB1];
+        QSA_SEL_MARK(11)
         // round 2: the count above B1 (from the histogram), the low bytes of bin B1's chain
         uint32_t gt1 = 0;
         for (uint32_t i = 0; i < n1; i++) {
@@ -253,8 +265,10 @@ void kernel_main() {
         }
         out[1] = gt1;
         send(t2, n2, h2, 2);
+        QSA_SEL_MARK(12)
         noc_semaphore_wait_min(selw_sem, 3 * it + 2);
         invalidate_l1_cache();
+        QSA_SEL_MARK(13)
         // round 3: the blocks above T — the bins above B1, bin B1's low bytes above B2 — and the first `quota` at T (the chains run
         // from the highest index down: the slot's other ties at T, the highest ones, are skipped first) into the bitmap; then the
         // bitmap's indices, ascending, into the leader's list at this slot's offset
@@ -370,6 +384,9 @@ void kernel_main() {
         }
         if (qsa_complete > kTopK) {
             // (R4.2b: this participant's part of the top-512 of the layer)
+#ifdef RESIDENT_QSA_SEL_TS
+            sel_l = l;
+#endif
             qsa_select(sel_it++, block0, valid);
             if (ts_addr) {
                 ts[l * kTsW + 6] = *clk;

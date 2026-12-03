@@ -22,7 +22,12 @@ constexpr uint32_t kXWords = kXCnt + 64;            // the hub's buffer (+ 16: t
 // NOC_DRAM_READ_ALIGNMENT_BYTES = 64 (noc_parameters.h:379); the first R4.3d read went to kXCnt + 8, 32 B off, and read garbage:
 // the hubs computed complete = 0 and never ran the split while the leaders did — the hang, hp-qsa 2026-12-03)
 constexpr uint32_t kXTok = kXCnt + 32;
-constexpr uint32_t kCsMinBlocks = 8192;             // chip-split from more complete blocks than this
+// chip-split from more complete blocks than this (P1 R7 (b): model.py sets the define QSA_CS_MIN_BLOCKS, from RESIDENT_QSA_CS_MIN_BLOCKS,
+// only when it is not 8192 — the default builds compile as before)
+#ifndef QSA_CS_MIN_BLOCKS
+#define QSA_CS_MIN_BLOCKS 8192
+#endif
+constexpr uint32_t kCsMinBlocks = QSA_CS_MIN_BLOCKS;
 // (hang probe, named arg qsa_cs_probe: every exchange wait bounded by kProbeTicks of the wall clock (~19 ms: a 0.749 ns tick), the hub's
 // fabric slot waits too; a wait that runs out records its status (the first failure of the run is kept: the host zeroes the
 // buffers once, the kernels never clear them) and drops the chip-split for the rest of the launch (the step completes, its output

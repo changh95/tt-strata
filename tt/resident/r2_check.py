@@ -2196,15 +2196,16 @@ def qsa_timeline(model, tick_us: float) -> dict:
     q's arrival ([1]): the compressed rows read ([4], chunk workers with rows), the scores written ([5]), the selection done ([6]), the
     list in (R4.3f: [8]), the first listed KV tile pushed ([9]), the last ([7], a chunk worker's reader), the row max sent ([10], the
     writer), the global row max in ([2]), the partial sent ([3]) — per kind: the chunk workers, the last chunk worker, the tail. Marks a
-    core did not write (0) and spans that belong to another layer (negative) are left out."""
+    core did not write (0) and spans that belong to another layer (negative) are left out. P1 R7 (c), with RESIDENT_QSA_SEL_TS=1: the
+    selection's rounds — B1 in ([11]), the slot's round-2 histogram sent ([12]), T in ([13]); else None."""
     import statistics
     ts = model.qsa_timeline().long()  # [n, WORKERS, layers, 8]
     n, W, L = ts.shape[:3]
     out = {}
     for name, sel in (("chunk", list(range(W - 1))), ("chunk_last", [W - 2]), ("tail", [W - 1])):
         row = {}
-        for key, a in dict(comp_read=4, scores=5, selection=6, list=8, kv_first=9, kv_read=7, m_sent=10, row_max=2,
-                           partial=3).items():
+        for key, a in dict(comp_read=4, scores=5, b1_in=11, r2_sent=12, t_in=13, selection=6, list=8, kv_first=9, kv_read=7,
+                           m_sent=10, row_max=2, partial=3).items():
             v = []
             for c in range(n):
                 for w in sel:

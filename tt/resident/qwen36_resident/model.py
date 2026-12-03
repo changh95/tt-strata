@@ -179,7 +179,12 @@ QSA_CHIPSPLIT = QSA_INPLACE and os.environ.get("RESIDENT_QSA_CHIPSPLIT", "0") ==
 # hub's at qsa_x_t word kXCnt+16.., the leader's at qsa_sel_lead_t word kSelLeadWords.. — and drops the split for the launch,
 # qsa_xchg.hpp probe_wait; r2_check reads them, qsa_cs_status)
 QSA_CS_PROBE = QSA_CHIPSPLIT and os.environ.get("RESIDENT_QSA_CS_PROBE", "0") == "1"
-QSA_CS_MIN_BLOCKS = 8192  # (qsa_xchg::kCsMinBlocks: the split runs with more complete blocks than this)
+# (qsa_xchg::kCsMinBlocks: the split runs with more complete blocks than this. P1 R7 (b): RESIDENT_QSA_CS_MIN_BLOCKS moves it for the
+# crossover measurement — passed to every kernel as the define QSA_CS_MIN_BLOCKS only when it is not 8192, so that the default builds stay
+# byte for byte; at least kTopK = 512: a split step must be a sparse one, the hub's exchange runs only where the leader selects)
+QSA_CS_MIN_DEFAULT = 8192
+QSA_CS_MIN_BLOCKS = int(os.environ.get("RESIDENT_QSA_CS_MIN_BLOCKS", str(QSA_CS_MIN_DEFAULT)))
+assert QSA_CS_MIN_BLOCKS >= 512, f"RESIDENT_QSA_CS_MIN_BLOCKS={QSA_CS_MIN_BLOCKS}: at least kTopK = 512 complete blocks"
 QSA_XWORDS = 3 * 4 * 528 + 16  # (qsa_xchg::kXStat)
 QSA_X_WORDS = 3 * 4 * 528 + 64  # (qsa_xchg::kXWords: the hub's exchange buffer, 6,400 words)
 QSA_SELX = 9328  # (attn_common.hpp kSelX: the leader's receive area in its selection buffer, words)
@@ -459,6 +464,11 @@ def cb_places(cbs, align=64):
 def dbg_define(name):
     """a kernel define set from the environment variable of the same name (debug switches)"""
     return [(name, "1")] if os.environ.get(name) == "1" else []
+
+
+def qsa_cs_min_define():
+    """the chip-split threshold's define (qsa_xchg.hpp kCsMinBlocks), only when it is not the default 8,192 (P1 R7 (b))"""
+    return [("QSA_CS_MIN_BLOCKS", str(QSA_CS_MIN_BLOCKS))] if QSA_CS_MIN_BLOCKS != QSA_CS_MIN_DEFAULT else []
 
 
 def meets_grid(r, grid):
@@ -2856,6 +2866,8 @@ class ResidentModel:
                     else (SIZE_OS_ENV == "1" or (self.hc is not None and SIZE_OS_ENV != "0")) and src in SIZE_OS_KERNELS
                 )
                 defines = list(defines) + ([("RESIDENT_SIZE_OS", "1")] if size_os else [])
+                # (P1 R7 (b): the chip-split threshold, qsa_xchg.hpp — the hub and the attention kernels alike)
+                defines = list(defines) + qsa_cs_min_define()
                 return ttnn.KernelDescriptor(
                     kernel_source=KDIR + src,
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -3333,7 +3345,9 @@ class ResidentModel:
                 if self.n_attn:
                     kernels += [
                         kernel("attn_worker_reader.cpp", work_grid, attn_ct, ar, dm(NCRISC, NOC1), kv_named, common=qsa_common),
-                        kernel("attn_worker_writer.cpp", work_grid, attn_ct, aw, dm(BRISC, NOC0), kv_named, common=qsa_common),
+                        # (P1 R7 (c): RESIDENT_QSA_SEL_TS=1 adds the selection rounds' marks, words 11 .. 13 — r2_check qsa_timeline)
+                        kernel("attn_worker_writer.cpp", work_grid, attn_ct, aw, dm(BRISC, NOC0), kv_named, common=qsa_common,
+                               defines=dbg_define("RESIDENT_QSA_SEL_TS")),
                         # (each binary with its own role's code only: ATTN_CHUNK_CORE / ATTN_TAIL_CORE)
                         # (O-2 bisect switches: RESIDENT_DBG_CHUNK_SEQ / _TAIL_SEQ run that role's users unoverlapped)
                         kernel(
