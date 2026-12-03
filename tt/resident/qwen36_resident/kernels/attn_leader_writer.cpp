@@ -423,7 +423,7 @@ void kernel_main() {
         auto bcast = [&](uint32_t round) {
             noc_async_write_multicast(reinterpret_cast<uint32_t>(msg), mc_selw, 4 * kMsgWords, mc_dests);
             noc_async_write_barrier();
-            *selw_sem = 3 * it + round;
+            *selw_sem = kSelCasts * it + round;
             noc_semaphore_set_multicast(get_semaphore(sem_selw), mc_selw_sem, mc_dests);
         };
         // (R4.3a: the slots' sparse histograms — [n, (gt1,) n x (bin << 16 | count)] — added into tot; read plainly after the
@@ -454,7 +454,7 @@ void kernel_main() {
                 }
             }
         };
-        // (R4.3d) tot's nonzero bins into this chip's entry from word `at`; the four chips' entries' bins added into tot
+        // (R4.3d, round 1) tot's nonzero bins into this chip's entry from word `at`; the four chips' entries' bins added into tot
         auto pack = [&](uint32_t at) {
             for (uint32_t i = 0; i < n_touch; i++) {
                 ent[at + i] = (uint32_t(touch[i]) << 16) | tot[touch[i]];
@@ -472,7 +472,7 @@ void kernel_main() {
             }
         };
         // round 1: the bin B1 of the high bytes where the count from the top reaches kTopK (chip-split: over the four chips)
-        noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 1));
+        noc_semaphore_wait_min(sel_sem, kSelSlots * (kSelSends * it + 1));
         invalidate_l1_cache();
         add(1);
         if (cs && xchg(0, pack(1) + 1)) {
@@ -489,44 +489,64 @@ void kernel_main() {
         const uint32_t above1 = cum;
         msg[kMsgB1] = B1;
         bcast(1);
-        // round 2: the low byte B2 within B1; T = B1 B2; the ties at T go to the lowest slots (lowest indices), the offsets follow
-        // (a slot's count above T: its count above B1, the slot's own word, and its low bins above B2)
-        noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 2));
+        // round 2 (P1 R7 (c), dense): every slot's suffix counts S_w(b) — its blocks of bin B1 with a low byte >= b, 16-bit pairs from
+        // word kSelSuf — in, and the slots' sums of them by bin, 8 bins each in parallel (attn_worker_writer.cpp), in tot: T(b), the
+        // blocks of B1 with a low byte >= b (R4.3d: this chip's; the four chips' summed after the exchange). B2 = the highest b with
+        // above1 + T(b) >= kTopK; T = B1 B2. A slot's count above T: its count above B1 and S_w(B2 + 1); its ties at T: S_w(B2) -
+        // S_w(B2 + 1), to the lowest slots (the lowest indices) first; the offsets follow. (R4.3a's sparse sums here cost ~83 us a layer
+        // per row at 32K on this one core, r7cs-sel-32k-r1: the serial part grew with the distinct low bytes)
+        // (a slot sends its counts here before it pushes their pieces, so its three counts — histogram, counts, totals — mean both in)
+        noc_semaphore_wait_min(sel_sem, kSelSlots * (kSelSends * it + 3));
         invalidate_l1_cache();
-        add(2);
+        auto suf = [](const uint32_t* m, uint32_t b) -> uint32_t {  // (S(b) of a message's pairs; S(kBins) = 0)
+            return b < kBins ? (m[kSelSuf + b / 2] >> (16 * (b & 1))) & 0xffff : 0;
+        };
+        volatile tt_l1_ptr uint32_t* const tv = sel + kSelTot;  // (tot as the slots wrote it: NOC-written, read as volatile)
         uint32_t chip_off[kChips] = {}, chip_m[kChips] = {};
         if (cs) {
+            // (this chip's T into its entry, 16-bit pairs as the slots' — a chip holds at most a quarter of 65,536 blocks and the tail row;
+            // the four entries summed into tot, wide)
             uint32_t gt1 = 0;
             for (uint32_t w = 0; w < kSelSlots; w++) {
                 gt1 += slot(w)[1];
             }
-            const uint32_t n = pack(2);
+            ent[0] = 0;
             ent[1] = gt1;
-            if (xchg(1, n + 2)) {
-                add_x(2);
+            for (uint32_t i = 0; i < kBins / 2; i++) {
+                ent[kSelSuf + i] = tv[2 * i] | (tv[2 * i + 1] << 16);
+            }
+            if (xchg(1, kSelSuf + kBins / 2)) {
+                for (uint32_t i = 0; i < kBins / 2; i++) {
+                    uint32_t lo = 0, hi = 0;
+                    for (uint32_t c = 0; c < kChips; c++) {
+                        const uint32_t wd = xe[c * kXE + kSelSuf + i];
+                        lo += wd & 0xffff;
+                        hi += wd >> 16;
+                    }
+                    tot[2 * i] = lo;
+                    tot[2 * i + 1] = hi;
+                }
             }
         }
-        uint32_t cum2 = 0, B2 = 0;
-        for (uint32_t b = b_hi + 1; b-- > 0;) {
-            if (above1 + cum2 + tot[b] >= kTopK) {
-                B2 = b;
-                break;
+        // (T falls with b and T(0) — all of bin B1 — reaches kTopK - above1: the highest b that does, by bisection)
+        uint32_t B2 = 0;
+        for (uint32_t hi = kBins - 1; B2 < hi;) {
+            const uint32_t mid = (B2 + hi + 1) / 2;
+            if (above1 + tv[mid] >= kTopK) {
+                B2 = mid;
+            } else {
+                hi = mid - 1;
             }
-            cum2 += tot[b];
         }
-        uint32_t need = kTopK - (above1 + cum2), off = 0;
+        const uint32_t gtT = above1 + (B2 + 1 < kBins ? tv[B2 + 1] : 0);
+        uint32_t need = gtT < kTopK ? kTopK - gtT : 0, off = 0;
         if (cs) {
             // (the ties at T to the chips in order — chip c's blocks are the c-th quarter — then to this chip's slots; each chip's
             // count and its offset in the list)
             uint32_t go = 0, mine = 0;
             for (uint32_t c = 0; c < kChips; c++) {
                 const uint32_t* e = xe + c * kXE;
-                uint32_t g = e[1], ties = 0;
-                for (uint32_t i = 0; i < e[0]; i++) {
-                    const uint32_t lo = e[2 + i] >> 16, n_ = e[2 + i] & 0xffff;
-                    g += lo > B2 ? n_ : 0;
-                    ties = lo == B2 ? n_ : ties;
-                }
+                const uint32_t g = e[1] + suf(e, B2 + 1), ties = suf(e, B2) - suf(e, B2 + 1);
                 const uint32_t q = ties < need ? ties : need;
                 need -= q;
                 chip_off[c] = go;
@@ -538,23 +558,23 @@ void kernel_main() {
         }
         for (uint32_t w = 0; w < kSelSlots; w++) {
             const uint32_t* m = slot(w);
-            uint32_t g = m[1], ties = 0;
-            for (uint32_t i = 0; i < m[0]; i++) {
-                const uint32_t lo = m[2 + i] >> 16, c = m[2 + i] & 0xffff;
-                g += lo > B2 ? c : 0;
-                ties = lo == B2 ? c : ties;
-            }
+            const uint32_t g = m[1] + suf(m, B2 + 1), ties = suf(m, B2) - suf(m, B2 + 1);
             const uint32_t q = ties < need ? ties : need;
             need -= q;
             msg[kMsgQuota + w] = q;
             msg[kMsgOff + w] = off;
             off += g + q;
         }
+        // (tot zero again for the next selection's round 1, no bins touched)
+        for (uint32_t b = 0; b < kBins; b++) {
+            tot[b] = 0;
+        }
+        n_touch = b_hi = 0;
         msg[kMsgT] = (B1 << 8) | B2;
         bcast(2);
         // round 3: the list, written by the slots (ascending block ids: the slots are in block order); R4.2c: to every worker
         // (R4.3d: this chip's part — its slots' offsets start at 0 — exchanged; the four parts at their chips' offsets in kSelFull)
-        noc_semaphore_wait_min(sel_sem, kSelSlots * (3 * it + 3));
+        noc_semaphore_wait_min(sel_sem, kSelSlots * (kSelSends * it + 4));
         uint32_t list = reinterpret_cast<uint32_t>(sel + kSelList);
         if (cs) {
             invalidate_l1_cache();
@@ -584,7 +604,7 @@ void kernel_main() {
             4 * kTopK,
             mc_dests);
         noc_async_write_barrier();
-        *selw_sem = 3 * it + 3;
+        *selw_sem = kSelCasts * it + 3;
         noc_semaphore_set_multicast(get_semaphore(sem_selw), mc_selw_sem, mc_dests);
         if (list_dbg) {
             const InterleavedAddrGen<true> dbg{.bank_base_address = list_dbg, .page_size = 4 * kTopK};

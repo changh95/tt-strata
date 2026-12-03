@@ -3257,9 +3257,11 @@ class ResidentModel:
                         # (R4.2a: the block scores' debug buffer; a chunk worker's with T)
                         + ([self.qsa_scores_t.buffer_address() if self.qsa_scores_t is not None else 0] if QSA_INPLACE else [])
                         + ([self.qsa_T] if QSA_INPLACE and not is_tail else [])
-                        # (R4.2b: the leader's selection buffer, the workers' receive buffer)
+                        # (R4.2b: the leader's selection buffer, the workers' receive buffer; P1 R7 (c): every slot's NOC x | y << 16,
+                        # slot w = worker w — the round-2 pieces go to their slots by NOC write, attn_common.hpp kSelBufRd)
                         + (
                             [self.qsa_sel_lead_t.buffer_address(), self.qsa_sel_w_t.buffer_address()]
+                            + [p.x | (p.y << 16) for p in wphys]
                             if QSA_INPLACE
                             else []
                         )

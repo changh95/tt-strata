@@ -857,6 +857,11 @@ def device(ns) -> dict:
     import fn_moe as M
     from r3_check import moe_mlp_fn, time_model
     from qwen36_resident.model import QRATIO, QSA_CHIPSPLIT, QSA_CS_MIN_BLOCKS, QSA_INPLACE, qsa_comp_row, torch_step
+    if QSA_INPLACE and os.environ.get("RESIDENT_QSA_DEBUG", "1") != "1":
+        # (the per-step checks read the QSA debug readers — model.qsa_scores / qsa_list — which RESIDENT_QSA_DEBUG=0 leaves out,
+        # model.py qsa_dbg: refuse before the build, not at the first step's readback, r7cs-acc 2026-12-03)
+        raise SystemExit("r2_check device reads the QSA debug buffers (block scores, list): run it with RESIDENT_QSA_DEBUG=1 "
+                         "(the default), not the speed runs' 0")
     inp = d1_inputs(ns)
     layers = interval = inp.layers
     grs, lays, routes, x0s = inp.grs, inp.lays, inp.routes, inp.x0s
@@ -1130,6 +1135,18 @@ def r5(ns) -> dict:
     return res
 
 
+def pos_schedule(spec, rows: int = 1) -> list:
+    """tpot --pos-schedule 'P:N,P:N,..': each step's first position, N steps from P a segment (a step covers `rows` positions)"""
+    out = []
+    for seg in (spec or "").split(","):
+        if seg.strip():
+            p, n = (int(v) for v in seg.split(":"))
+            if p < rows or n < 1:
+                raise ValueError(f"--pos-schedule segment {seg!r}: P >= {rows}, N >= 1")
+            out += [p + rows * k for k in range(n)]
+    return out
+
+
 def tpot(ns) -> dict:
     """R5.2 on device: the whole model (r5_model) decoding with the host feed — per token: the token state written and the trace
     replayed (model.step), the device's argmax read back (model.argmax: every streamer's best candidate, the host takes the largest),
@@ -1153,9 +1170,14 @@ def tpot(ns) -> dict:
     items = {json.loads(l)["name"]: json.loads(l)["ids"] for l in open(REF_AB / "items.jsonl")}
     meta = json.loads((REF_AB / "meta.json").read_text())
     ids, plen = items[ns.item], meta[ns.item]["prompt_len"]
-    P0 = ns.start_pos or 0
     R = getattr(ns, "rows", 1)
+    sched = pos_schedule(getattr(ns, "pos_schedule", None), R)
+    if sched:
+        ns.start_pos, ns.gen = sched[0] - R, len(sched)
+    P0 = ns.start_pos or 0
     stream_feed = R == 2 or getattr(ns, "feed", "argmax") == "stream"
+    if sched and not stream_feed:
+        raise ValueError("--pos-schedule: with --feed stream or --rows 2 (the fed tokens do not follow the device's argmax)")
     if stream_feed and not P0:
         raise ValueError("--rows 2 / --feed stream: from a seeded --start-pos P0 > 0")
     stream = ids[plen - 1:]  # (the last prompt token, then the demo's greedy continuation)
@@ -1166,12 +1188,13 @@ def tpot(ns) -> dict:
         ref_argmax = [int(x.split("\t")[3]) for x in lines]
         ns.max_pos = max(ns.max_pos, -(-(plen + ns.gen) // 1024) * 1024)
     else:
-        ns.max_pos = max(ns.max_pos, -(-(P0 + R * (ns.gen + 1) + 1) // 1024) * 1024)
+        ns.max_pos = max(ns.max_pos, -(-(max([P0 + R * (ns.gen + 1)] + [q + R for q in sched]) + 1) // 1024) * 1024)
     src = F.PackSource(ns.pack, ns.tier)
     emb, embed = ple_lookup(src, ns), embed_rows(src)
     n_split = min(ns.split_steps, ns.gen)
     res = dict(mode="tpot", item=ns.item, start_pos=P0, prompt_len=plen if not P0 else None, gen=ns.gen, split_steps=n_split,
                max_pos=ns.max_pos, qsa_debug=os.environ.get("RESIDENT_QSA_DEBUG"), ple_host=ns.ple_host, verify_rows=R,
+               pos_schedule=getattr(ns, "pos_schedule", None),
                feed="stream" if stream_feed else "argmax", rows=[])
     med = lambda v: round(sorted(v)[len(v) // 2], 3) if v else None  # noqa: E731
     with session(ns) as mesh:
@@ -1234,7 +1257,7 @@ def tpot(ns) -> dict:
             p0 = plen if not P0 else P0 + R
             same_demo, diverged, agree_stream = 0, False, [0] * R
             for j in range(ns.gen):
-                p, tok, split = p0 + R * j, (fed(j + 1) if stream_feed else am), j >= ns.gen - n_split
+                p, tok, split = (sched[j] if sched else p0 + R * j), (fed(j + 1) if stream_feed else am), j >= ns.gen - n_split
                 a = pc()
                 ts, hs = state_for(tok, p)
                 b = pc()
@@ -2197,15 +2220,16 @@ def qsa_timeline(model, tick_us: float) -> dict:
     list in (R4.3f: [8]), the first listed KV tile pushed ([9]), the last ([7], a chunk worker's reader), the row max sent ([10], the
     writer), the global row max in ([2]), the partial sent ([3]) — per kind: the chunk workers, the last chunk worker, the tail. Marks a
     core did not write (0) and spans that belong to another layer (negative) are left out. P1 R7 (c), with RESIDENT_QSA_SEL_TS=1: the
-    selection's rounds — B1 in ([11]), the slot's round-2 histogram sent ([12]), T in ([13]); else None."""
+    selection's rounds — B1 in ([11]), the slot's round-2 counts sent ([12]), its bins' totals sent ([14], R7 (c)), T in ([13]); else
+    None."""
     import statistics
     ts = model.qsa_timeline().long()  # [n, WORKERS, layers, 8]
     n, W, L = ts.shape[:3]
     out = {}
     for name, sel in (("chunk", list(range(W - 1))), ("chunk_last", [W - 2]), ("tail", [W - 1])):
         row = {}
-        for key, a in dict(comp_read=4, scores=5, b1_in=11, r2_sent=12, t_in=13, selection=6, list=8, kv_first=9, kv_read=7,
-                           m_sent=10, row_max=2, partial=3).items():
+        for key, a in dict(comp_read=4, scores=5, b1_in=11, r2_sent=12, sums_sent=14, t_in=13, selection=6, list=8, kv_first=9,
+                           kv_read=7, m_sent=10, row_max=2, partial=3).items():
             v = []
             for c in range(n):
                 for w in sel:
@@ -2370,6 +2394,10 @@ def main(argv=None) -> int:
                     help="tpot, 1 row: the next token from the device's argmax, or the item's stream (the --rows 2 feed, one a step)")
     ap.add_argument("--split-steps", type=int, default=16,
                     help="tpot: the last generated tokens synchronized after the replay (device time apart; not in the TPOT)")
+    ap.add_argument("--pos-schedule",
+                    help="tpot (with --feed stream / --rows 2): P1 R7 (c), segments 'P:N,P:N,..' — N steps from position P each, in one "
+                         "process and one trace (e.g. 4200:8,100:8,4200:8: sparse, dense, sparse again, as serving switches requests); "
+                         "--start-pos and --gen come from it")
     ap.add_argument("--out")
     ns = ap.parse_args(argv)
     torch.set_num_threads(14)

@@ -187,6 +187,8 @@ void kernel_main() {
         kQsa ? get_local_cb_interface(cb_selbuf).fifo_limit - get_local_cb_interface(cb_selbuf).fifo_size : 0);
     volatile tt_l1_ptr uint16_t* sel_sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sel_hist + kSelBufScores);
     volatile tt_l1_ptr uint32_t* selw_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selw));
+    // (P1 R7 (c): this slot's own sem_sel — on a worker it counts the 32 pieces of the slots' round-2 counts it sums, attn_common.hpp)
+    volatile tt_l1_ptr uint32_t* own_sel_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_sel));
     uint32_t sel_it = 0;
     // R4.3e (attn_common.hpp kSelBufH2 ..): the scratch's histograms, chains, touched bins and bitmap; zero (and no chains) at the
     // start, each kept so after a layer by resetting only what it touched
@@ -220,7 +222,7 @@ void kernel_main() {
     };
 #ifdef RESIDENT_QSA_SEL_TS
     // (P1 R7 (c), a debug build — model.py RESIDENT_QSA_SEL_TS=1: the selection rounds' marks of layer sel_l, [11] B1 in, [12] this
-    // slot's round-2 histogram sent, [13] T in; r2_check qsa_timeline)
+    // slot's round-2 counts sent, [13] T in; [14] its bins' totals sent; r2_check qsa_timeline)
     uint32_t sel_l = 0;
 #define QSA_SEL_MARK(i)                        \
     if (ts_addr) {                             \
@@ -236,18 +238,21 @@ void kernel_main() {
         uint32_t* out = h1 + kSelBufIds;  // (the sparse message, kSlotW words)
         const uint16_t* sc = const_cast<const uint16_t*>(sel_sc);
         // (the touched bins' counts — in touch order; the leader's sums do not depend on it — after `at` header words; to the leader)
+        auto post = [&](uint32_t words) {
+            noc_async_write(reinterpret_cast<uint32_t>(out), lead_slot, (4 * words + 15) & ~15u);
+            noc_async_write_barrier();
+            noc_semaphore_inc(lead_sem, 1);
+        };
         auto send = [&](const uint8_t* t, uint32_t n, const uint32_t* h, uint32_t at) {
             for (uint32_t i = 0; i < n; i++) {
                 out[at + i] = (uint32_t(t[i]) << 16) | h[t[i]];
             }
             out[0] = n;
-            noc_async_write(reinterpret_cast<uint32_t>(out), lead_slot, (4 * (at + n) + 15) & ~15u);
-            noc_async_write_barrier();
-            noc_semaphore_inc(lead_sem, 1);
+            post(at + n);
         };
         // round 1: the high bytes (the histogram is already built)
         send(t1, n1, h1, 1);
-        noc_semaphore_wait_min(selw_sem, 3 * it + 1);
+        noc_semaphore_wait_min(selw_sem, kSelCasts * it + 1);
         invalidate_l1_cache();
         const uint32_t B1 = sel_msg[kMsgB1];
         QSA_SEL_MARK(11)
@@ -263,10 +268,52 @@ void kernel_main() {
             }
             h2[lo] = c + 1;
         }
+        // (P1 R7 (c): dense — the slot's suffix counts S(b), its blocks of bin B1 with a low byte >= b, as 16-bit pairs from word
+        // kSelSuf: S(2 i) | S(2 i + 1) << 16; a slot holds at most 32 x 67 blocks (262,144 positions over 31 chunk workers), so a
+        // count fits 16 bits)
         out[1] = gt1;
-        send(t2, n2, h2, 2);
+        uint32_t s_ = 0;
+        for (uint32_t i = kBins / 2; i-- > 0;) {
+            const uint32_t hi = s_ + h2[2 * i + 1];
+            s_ = hi + h2[2 * i];
+            out[kSelSuf + i] = s_ | (hi << 16);
+        }
+        post(kSelSuf + kBins / 2);
         QSA_SEL_MARK(12)
-        noc_semaphore_wait_min(selw_sem, 3 * it + 2);
+        // (R7 (c): the slots' sums by bin, in parallel — piece w of these counts, words kSelSuf + 4 w .. + 3 (bins 8 w .. 8 w + 7), to
+        // slot w at 16 B x this slot in its receive area (NOC writes; args sel_a + 2 + w: slot w's NOC x | y << 16), all of them, then a
+        // count on each slot's own sem_sel; this slot, its 32 pieces in, adds them up and writes the 8 totals into the leader's kSelTot.
+        // No NOC reads on this RISC: two_nocs, attn_common.hpp)
+        volatile tt_l1_ptr uint32_t* const rd = out + kSelBufRd;  // (NOC-written: read as volatile)
+        for (uint32_t w = 0; w < kSelSlots; w++) {
+            const uint32_t xy = get_arg_val<uint32_t>(sel_a + 2 + w);
+            noc_async_write(reinterpret_cast<uint32_t>(out + kSelSuf + 4 * w),
+                            get_noc_addr(xy & 0xffff, xy >> 16, reinterpret_cast<uint32_t>(rd + 4 * sel_slot)), 16);
+        }
+        noc_async_write_barrier();
+        for (uint32_t w = 0; w < kSelSlots; w++) {
+            const uint32_t xy = get_arg_val<uint32_t>(sel_a + 2 + w);
+            noc_semaphore_inc(get_noc_addr(xy & 0xffff, xy >> 16, get_semaphore(sem_sel)), 1);
+        }
+        noc_semaphore_wait_min(own_sel_sem, kSelSlots * (it + 1));
+        invalidate_l1_cache();
+        uint32_t acc[8] = {};
+        for (uint32_t v = 0; v < kSelSlots; v++) {
+            for (uint32_t j = 0; j < 4; j++) {
+                const uint32_t wd = rd[4 * v + j];
+                acc[2 * j] += wd & 0xffff;
+                acc[2 * j + 1] += wd >> 16;
+            }
+        }
+        uint32_t* const tot8 = out + kSelBufTot;
+        for (uint32_t j = 0; j < 8; j++) {
+            tot8[j] = acc[j];
+        }
+        noc_async_write(reinterpret_cast<uint32_t>(tot8), get_noc_addr(lx, ly, sel_lead + 4 * (kSelTot + 8 * sel_slot)), 32);
+        noc_async_write_barrier();
+        noc_semaphore_inc(lead_sem, 1);
+        QSA_SEL_MARK(14)
+        noc_semaphore_wait_min(selw_sem, kSelCasts * it + 2);
         invalidate_l1_cache();
         QSA_SEL_MARK(13)
         // round 3: the blocks above T — the bins above B1, bin B1's low bytes above B2 — and the first `quota` at T (the chains run

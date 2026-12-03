@@ -932,6 +932,177 @@
   "reading": "at 32K the 2-row QSA layer adds ~152 us (12 layers: ~1.8 ms per step), mostly the per-row selection; at 32K positions complete blocks (~8,000) stay below the chip-split threshold (8,192), and the 2-row verify has no split yet",
   "raw": "strata-data/probes/p1/r0/r7mix-{1k,32k}-r{1,2}.* (queue117)"
  },
+ "r7_extra_row_breakdown": {
+  "what": "what the second row of a 2-row verify step costs at 1K (r7mix-1k-r1 vs -r2: tpot --rows 1|2 --feed stream --start-pos 1000 --gen 128 --timeline, KCB 48, O3, QSA in place, no chip-split), from the hub's per-round phases (r2_check hc_timeline hub_*: medians over chips and layers 1..47 of local = the round's own wait for this chip's streamers / mixers, send, peers = the wait for the 3 other hubs, sum, mcast); per step = per layer x 48",
+  "tpot_ms_r1_r2": [
+   7.873,
+   11.453
+  ],
+  "device_ms_r1_r2": [
+   7.528,
+   10.901
+  ],
+  "extra_row_ms_per_step": {
+   "hc_DJ_and_x_in_local": 1.331,
+   "mixers_y_attn_local": 0.45,
+   "moe_union_y_mlp_local": 0.59,
+   "moe_imbalance_y_mlp_peers": 0.412,
+   "round_fixed_send_sum_mcast_and_other_peers": 0.167,
+   "total": 2.949
+  },
+  "extra_row_us_per_layer": {
+   "hc": 27.719,
+   "mixers": 9.384,
+   "moe_union": 12.289,
+   "moe_imbalance": 8.573,
+   "round_fixed": 3.477
+  },
+  "by_type_check_ms": {
+   "mixers_y_attn": 0.772,
+   "moe_y_mlp": 0.916,
+   "layers": {
+    "qsa": 12,
+    "gdn": 35
+   },
+   "note": "the all-layer medians above take the GDN layers' mixer (+10.9 us); per type the QSA layers add +32.5 us each, so the mixers' share is ~0.77 ms, not 0.45; the MoE round per type ~0.92 ms against 0.59 + 0.41 = 1.00 from the medians"
+  },
+  "phases_us_r1_r2": {
+   "DJ_attn": {
+    "local_us": [
+     6.388,
+     11.749
+    ],
+    "send_us": [
+     0.475,
+     0.69
+    ],
+    "peers_us": [
+     2.648,
+     2.79
+    ],
+    "sum_us": [
+     0.37,
+     0.533
+    ],
+    "mcast_us": [
+     1.708,
+     1.662
+    ]
+   },
+   "x_in_attn": {
+    "local_us": [
+     9.068,
+     17.534
+    ],
+    "send_us": [
+     0.475,
+     0.69
+    ],
+    "peers_us": [
+     2.481,
+     2.515
+    ],
+    "sum_us": [
+     0.37,
+     0.534
+    ],
+    "mcast_us": [
+     1.657,
+     1.662
+    ]
+   },
+   "y_attn": {
+    "local_us": [
+     48.618,
+     58.002
+    ],
+    "send_us": [
+     0.475,
+     0.691
+    ],
+    "peers_us": [
+     2.702,
+     3.296
+    ],
+    "sum_us": [
+     0.37,
+     0.533
+    ],
+    "mcast_us": [
+     1.63,
+     1.666
+    ]
+   },
+   "DJ_mlp": {
+    "local_us": [
+     6.305,
+     11.725
+    ],
+    "send_us": [
+     0.475,
+     0.69
+    ],
+    "peers_us": [
+     2.357,
+     2.584
+    ],
+    "sum_us": [
+     0.37,
+     0.534
+    ],
+    "mcast_us": [
+     1.63,
+     1.663
+    ]
+   },
+   "x_in_mlp": {
+    "local_us": [
+     9.076,
+     17.548
+    ],
+    "send_us": [
+     0.472,
+     0.686
+    ],
+    "peers_us": [
+     2.764,
+     2.895
+    ],
+    "sum_us": [
+     0.37,
+     0.533
+    ],
+    "mcast_us": [
+     1.688,
+     1.776
+    ]
+   },
+   "y_mlp": {
+    "local_us": [
+     35.875,
+     48.164
+    ],
+    "send_us": [
+     0.478,
+     0.69
+    ],
+    "peers_us": [
+     11.547,
+     20.12
+    ],
+    "sum_us": [
+     0.371,
+     0.534
+    ],
+    "mcast_us": [
+     1.721,
+     1.687
+    ]
+   }
+  },
+  "reading": "at 1K the extra row costs ~2.9-3.3 ms per step: the hyper-connections' own work on the streamers (DJ and x_in local, ~1.33 ms) is the largest part, then the mixers (~0.45-0.77), the MoE expert union (~0.59) and the MoE imbalance (~0.41: the y_mlp round waits 11.5 -> 20.1 us for the busiest chip, every other round ~2.6); the rounds' fixed parts barely move with the rows (send 0.48 -> 0.69, sum 0.37 -> 0.53, mcast ~1.7 us). At 32K the per-row QSA selection adds ~1.8-2.0 ms more (r7cs_threshold_and_selection_probe)",
+  "raw": "strata-data/probes/p1/r0/r7mix-1k-r{1,2}.json (queue117)"
+ },
  "resident_mtp_serving_default": {
   "what": "the resident MTP decode (R7, K=1) as the serving default (owner 2026-12-03: serve with MTP on): its own start-up records, Ref A', G7, the make_run_config default, the engine smoke and Strata's unmodified server with the records required",
   "config": "run-configs/t2-qwen-pack-resident-mtp.json: --decode resident-mtp, KCB 40, 131,072 allocated (131,008 usable), Q2_0 pack, the demo prefill levers, --replay-gate require",
