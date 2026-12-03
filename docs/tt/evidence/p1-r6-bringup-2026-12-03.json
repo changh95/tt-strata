@@ -870,5 +870,66 @@
   },
   "decision": "kept off (N = 0, the shared full head): the head saves ~0.34 ms per step but costs 3.5 (64K) to 7 (32K) points of acceptance, net ~1.6% at best on code-review English and likely worse on other text",
   "raw": "strata-data/probes/p1/r0/r7voc-* (queue116)"
+ },
+ "r7_mixer_by_type": {
+  "what": "tpot --rows 1|2 --feed stream --timeline with the per-type hub round medians (22edf31f), 1K and 32K start positions, KCB 48, O3, QSA in place, no chip-split",
+  "device_ms": {
+   "1K": [
+    7.528,
+    10.901
+   ],
+   "32K": [
+    9.022,
+    13.771
+   ]
+  },
+  "y_attn_us_r1_r2": {
+   "1K": {
+    "qsa": [
+     53.7,
+     86.1
+    ],
+    "gdn": [
+     53.6,
+     64.5
+    ]
+   },
+   "32K": {
+    "qsa": [
+     186.0,
+     337.8
+    ],
+    "gdn": [
+     53.0,
+     63.5
+    ]
+   }
+  },
+  "hc_rounds_us_r1_r2": "DJ ~11.3 -> ~17.2, x_in ~14.0 -> ~23.0 per round, the same for both layer types and both contexts",
+  "y_mlp_us_r1_r2": {
+   "1K": {
+    "qsa": [
+     57.4,
+     68.1
+    ],
+    "gdn": [
+     50.2,
+     72.7
+    ]
+   },
+   "32K": {
+    "qsa": [
+     55.5,
+     65.2
+    ],
+    "gdn": [
+     49.3,
+     71.8
+    ]
+   }
+  },
+  "qsa_timeline_32K": "1 row: scores done at 12.7 us, selection done at 116.5 us (~104 us of top-512 selection), list 118.1, partial 142.3; 2 rows run the selection per row",
+  "reading": "at 32K the 2-row QSA layer adds ~152 us (12 layers: ~1.8 ms per step), mostly the per-row selection; at 32K positions complete blocks (~8,000) stay below the chip-split threshold (8,192), and the 2-row verify has no split yet",
+  "raw": "strata-data/probes/p1/r0/r7mix-{1k,32k}-r{1,2}.* (queue117)"
  }
 }
