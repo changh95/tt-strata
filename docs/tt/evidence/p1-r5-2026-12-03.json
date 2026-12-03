@@ -77,5 +77,62 @@
   "r50-lm0 (no head) traced step ms": 7.246,
   "r50-lmfull (248,320 rows + argmax) traced step ms": 7.647
  },
- "raw": "strata-data/probes/p1/r0/r50-smoke-b.*, r5fix-d3f.*, r50-lm0.*, r50-lmfull.*"
+ "raw": "strata-data/probes/p1/r0/r50-smoke-b.*, r5fix-d3f.*, r50-lm0.*, r50-lmfull.*",
+ "r51": {
+  "what": "the full 48-layer real-weight resident decode teacher-forced over whole speed streams (one decode step per token, LoFi QSA projection, KCB 48, O3); argmax vs Ref A' (CPU float32, --pack Q2_0) at every position, and vs the demo's greedy token at generated positions; near-tie = the chosen token within 0.25 nat of Ref A''s best",
+  "per_stream": {
+   "s5-code-review-1000-r0": {
+    "generated": {
+     "n": 256,
+     "resident": 0.957,
+     "resident_neartie": 0.9922,
+     "demo": 0.9453,
+     "demo_neartie": 0.9844
+    },
+    "prompt": {
+     "n": 999,
+     "resident": 0.8308,
+     "resident_neartie": 0.8509
+    },
+    "agree_demo_greedy": 0.957
+   },
+   "s6-code-review-1000-r0": {
+    "generated": {
+     "n": 256,
+     "resident": 0.9648,
+     "resident_neartie": 0.9844,
+     "demo": 0.9648,
+     "demo_neartie": 0.9805
+    },
+    "prompt": {
+     "n": 999,
+     "resident": 0.8308,
+     "resident_neartie": 0.8509
+    },
+    "agree_demo_greedy": 0.9453
+   },
+   "s5-code-review-4000-r0": {
+    "generated": {
+     "n": 256,
+     "resident": 0.9492,
+     "resident_neartie": 0.9727,
+     "demo": 0.9219,
+     "demo_neartie": 0.9531
+    },
+    "prompt": {
+     "n": 3999,
+     "resident": 0.92,
+     "resident_neartie": 0.9435
+    },
+    "agree_demo_greedy": 0.9336
+   }
+  },
+  "build_s": {
+   "s5-code-review-1000-r0": 64.8,
+   "s6-code-review-1000-r0": 82.1,
+   "s5-code-review-4000-r0": 66.0
+  },
+  "reading": "on the 256 generated positions of each stream the resident decode agrees with Ref A' as often as or more than the demo itself: s5-1000-r0 95.7% vs 94.5%, s6-1000-r0 96.5% vs 96.5%, s5-4000-r0 94.9% vs 92.2% (near-tie tolerant 97.3-99.2% vs 95.3-98.4%). R5 quality gate passed without HiFi2.",
+  "raw": "strata-data/probes/p1/r0/r51-*.json, r51-summary.json; Ref A' in strata-data/ref/prefill-ab/ref.tsv"
+ }
 }
