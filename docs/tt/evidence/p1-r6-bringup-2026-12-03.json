@@ -432,5 +432,37 @@
   "reading": "K=1 MTP at this ratio gains ~1.03x (1.75 tokens per step at alpha 0.75 / 1.70): the 2-row step must get cheaper first. The added ~112 us per layer splits about evenly: the 2-row hyper-connection code paths (avoidable: whole-tile passes and per-view rebuilds), the GDN recurrence run once per row (the owner's chunked kernel can take both rows), and the MoE union of both rows' experts (10 -> 16.8). Per-expert W01 time ~10-15 us vs ~4.3 us at the bank rate also slows the 1-row step.",
   "thermal": "every run started below 50 C, max 58.5 C, AICLK median 1350 MHz",
   "raw": "strata-data/probes/p1/r0/r7t-*.{out,json,thermal.jsonl} (queue101)"
+ },
+ "r7_gdn_chunk_r2": {
+  "what": "the owner's chunked WY GDN kernel for the 2-row verify (539a34c6, RESIDENT_GDN_CHUNK2=1) instead of row 1 waiting for row 0's stored state",
+  "accuracy": "verify2 --accept alt (sparse from P0 4089, accept alternating 0/1 so both commits run), chunked vs sequential: the same accept/position trajectory and the same argmax for both rows at all 12 steps; R_rel 0.006-0.017 in both, no jump after an accepted draft",
+  "speed_1K_device_ms": {
+   "1 row": 8.17,
+   "2 rows sequential GDN": 13.856,
+   "2 rows chunked GDN": 12.942
+  },
+  "t2_over_t1_1K": {
+   "sequential": 1.696,
+   "chunked": 1.584
+  },
+  "per_layer_us": {
+   "mixer block (y_attn) 1 row / 2 seq / 2 chunked": [
+    53.6,
+    90.5,
+    64.8
+   ],
+   "MoE (y_mlp)": [
+    62.5,
+    96.7,
+    97.1
+   ],
+   "GR read before the mixer": [
+    75.6,
+    130.2,
+    131.3
+   ]
+  },
+  "gdn_head_timeline_sequential": "row 1's head step ~33 us per GDN layer (state 4.9, out 8.7, gates 3.5, norms 12.4 us), started right after row 0's",
+  "raw": "strata-data/probes/p1/r0/r7gc-alt, r7sq-alt, r7gc-1k-r2, r7ts-1k-r2 (queue102)"
  }
 }
