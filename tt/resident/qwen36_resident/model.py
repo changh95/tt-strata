@@ -315,6 +315,19 @@ def l1_low_water(mesh):
     return min(lows) if lows else None
 
 
+def _l1_name(depth: int = 2, key=None) -> str:
+    """the name an L1 buffer is assigned to at its l1() call (the caller's line, or the two lines above it), else its key or line"""
+    import linecache
+    import re
+    import sys
+    f = sys._getframe(depth)
+    for k in range(3):
+        m = re.search(r"([A-Za-z_][\w.]*)\s*=\s*(?:\(|slot\(|alias_into_logits\(|l1\()", linecache.getline(f.f_code.co_filename, f.f_lineno - k))
+        if m:
+            return m.group(1)
+    return key or f"model.py:{f.f_lineno}"
+
+
 def cb_bytes_on(cbs, cores):
     """the CB bytes (no backing tensor, 64 B rounded) the descriptors take on the busiest of `cores` ((x, y) pairs)"""
     want = set(cores)
@@ -1327,6 +1340,7 @@ class ResidentModel:
             return t
 
         self.l1_addrs = []  # persistent L1 buffers (see l1_layout)
+        self.l1_report = []  # (name, address, bytes per bank, cores) of each (l1_report_lines)
         self._l1_by_key = {}  # key -> (tensor, grid, shard): what a model built with share=self may adopt
 
         def l1(t, grid_, shard, dtype=ttnn.bfloat16, tile=tiny, mapper=rep, layout=ttnn.TILE_LAYOUT, key=None):
@@ -1340,6 +1354,8 @@ class ResidentModel:
                 return st_
             out = settled(_l1(t, grid_, shard, dtype, tile, mapper, layout))
             self.l1_addrs.append(out.buffer_address())
+            eb = {ttnn.bfloat16: 2, ttnn.uint32: 4, ttnn.float32: 4, ttnn.bfloat8_b: 1088 / 1024}.get(dtype, 2)
+            self.l1_report.append((_l1_name(key=key), out.buffer_address(), int(shard[0] * shard[1] * eb), grid_.num_cores()))
             if key is not None:
                 self._l1_by_key[key] = (out, grid_, list(shard))
             return out
@@ -3164,6 +3180,7 @@ class ResidentModel:
             self.set_page_table(self.block_tables)
         sems = self.ccl_sems + (self.feed_sems if self.feed else [])
         self.l1_addrs += [ttnn.get_global_semaphore_address(g) for g in sems]
+        self.l1_report += [("global_semaphore", ttnn.get_global_semaphore_address(g), 16, 0) for g in sems]
         _LIVE_MODELS.add(self)
 
     def ple_ring(self):
@@ -4002,6 +4019,28 @@ class ResidentModel:
             return None
         t = ttnn.to_torch(self.qsa_ts_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
         return t.reshape(self.d.n, WORKERS, -1, 16)  # (R4.3f: kTsW)
+
+    def l1_report_lines(self) -> list:
+        """P1 R6: the resident's persistent L1 buffers (name, address, offset from the L1 allocator's base, bytes per bank, cores; highest
+        first) and the allocator's view of the whole L1 now (every owner's buffers): allocated / free / largest free block per bank, the
+        free blocks and the lowest allocated block (block table addresses as the allocator reports them)"""
+        base = ttnn.get_allocator_base_address(self.mesh, ttnn.BufferType.L1)
+        rows = sorted(self.l1_report, key=lambda r: -r[1])
+        lo = min(r[1] for r in rows) if rows else 0
+        out = [f"resident L1: {len(rows)} buffers, {sum(r[2] for r in rows)} B a bank in all; allocator base {base}; lowest {lo} "
+               f"(base + {lo - base}); highest end {max((r[1] + r[2] for r in rows), default=0)}"]
+        out += [f"resident L1:   {n:<24} @{a} (base + {a - base}) {b} B on {c or 'its'} cores" for n, a, b, c in rows]
+        try:
+            mv = ttnn.get_memory_view(self.mesh, ttnn.BufferType.L1)
+            blocks = [(int(b["address"]), int(b["size"]), b["allocated"] == "yes") for b in mv.block_table]
+            free = sorted(((s, a) for a, s, used in blocks if not used), reverse=True)
+            used = [a for a, s, u in blocks if u]
+            out.append(f"L1 allocator: {mv.total_bytes_allocated_per_bank} B allocated, {mv.total_bytes_free_per_bank} B free, largest free "
+                       f"block {mv.largest_contiguous_bytes_free_per_bank} B a bank; lowest allocated block {min(used) if used else None}; "
+                       f"free blocks (size @address, largest first) {free[:8]}")
+        except Exception as e:  # noqa: BLE001  (a report line, never a failure)
+            out.append(f"L1 allocator: no memory view ({type(e).__name__}: {e})")
+        return out
 
     def qsa_cs_status(self):
         """The R4.3d hang probe (RESIDENT_QSA_CS_PROBE=1, kernels/qsa_xchg.hpp probe_wait): per chip the hub's and the leader's status

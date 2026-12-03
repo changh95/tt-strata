@@ -199,6 +199,8 @@ class ResidentDecode:
             m.reset()
         secs["warm"] = time.time() - t1
         secs["total"] = time.time() - t0
+        for line in m.l1_report_lines():  # (the resident's persistent L1 and the allocator's view after the build: R6 L1 budget)
+            log(line)
         self.info = {"resident": "R6", "resident_build_s": f"{secs['total']:.0f}", "resident_context": str(self.C),
                      "resident_sampler": f"host top-{RM.CAND_K} (temperature, top_k, top_p; seeded)", "resident_trace": "off",
                      "resident_ple": "ram" if self.ple.ram is not None else "page cache"}
