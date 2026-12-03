@@ -394,7 +394,8 @@ constexpr uint32_t cb_scores = 36;  // workers: a tile row's scores (row 0), for
 constexpr uint32_t cb_sraw = 37;    // workers: ReLU(q' comp^T) of a tile row (rows 0 .. 3), before the head sum
 // R4.2a: the attention cores' per-layer timeline words (reader arg 6 / the writer's; kQsa: 8 a layer — [0] KV read, [1] q,
 // [2] M, [3] partial sent, [4] compressed rows read, [5] scores written; R4.2b / c: [6] the block list, [7] sparse rows read)
-constexpr uint32_t kTsW = kQsa ? 8 : 4;
+// (R4.3f: kQsa 16 words a layer — 8 the list in, 9 the first KV tile pushed, 10 the row max sent; model.py qsa_ts_t, r2_check.py)
+constexpr uint32_t kTsW = kQsa ? 16 : 4;
 // R4.2a: in the cb_ntiles page (batch 1, words 2 .. 15 free): the first compressed tile row this core scores, and how many
 constexpr uint32_t kQsaRow0Word = 8, kQsaRowsWord = 9, kQsaCompleteWord = 10;
 // R4.2b (kQsa): the top-512 of the complete blocks (more than 512 of them), lowest index on ties, as a radix select on the bf16 bit

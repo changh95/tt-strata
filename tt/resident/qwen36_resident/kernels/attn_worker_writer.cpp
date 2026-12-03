@@ -420,6 +420,9 @@ void kernel_main() {
         }
         noc_async_write_barrier();
         noc_semaphore_inc(kAttnPipe && (i & 1) ? m_sem1 : m_sem, 1);
+        if (kQsa && ts_addr) {
+            ts[l * kTsW + 10] = *clk;  // (R4.3f: the row max sent)
+        }
         if (has_chunk) {
             cb_pop_front(cb_m, 1);
         }

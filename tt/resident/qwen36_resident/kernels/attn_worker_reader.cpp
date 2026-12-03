@@ -404,27 +404,24 @@ void kernel_main() {
         cb_push_back(cb_vrm, Dt);
     };
     // R4.3b: a chunk worker's position tile — rows row0 + r (r < n) at slots slot(r) — whole [V | K] rows, one read each, into cb_kvrm
-    // (R4.3e: `between` runs after the reads are issued, before their barrier — while they are in flight)
-    auto kv_tile = [&](uint32_t n, auto row_of, auto between) {
+    auto kv_tile = [&](uint32_t n, auto row_of) {
         cb_reserve_back(cb_kvrm, 2 * Dt);
         const uint32_t l1 = get_write_ptr(cb_kvrm);
         for (uint32_t r = 0; r < n; r++) {
             const uint8_t noc = dual && (r & 1) ? other_noc : noc_index;
             noc_async_read(qsa_kv.get_noc_addr(row_of(r), 0, noc), l1 + r * kQsaRow, kQsaRow, noc);
         }
-        between();
         noc_async_read_barrier();
         if (dual) {
             noc_async_read_barrier(other_noc);
         }
         cb_push_back(cb_kvrm, 2 * Dt);
     };
-    auto nothing = []() {};
     // (a chunk's tiles from, from + 1, ... of layer copy c: whole position tiles, one at a time)
     auto qsa_tiles = [&](const Chunk& ch, uint32_t c, uint32_t from, uint32_t n) {
         for (uint32_t k = from; k < from + n; k++) {
             const uint32_t row0 = c * copy_stride + (ch.t0 + k * ch.dt) * 32;
-            kv_tile(32, [&](uint32_t r) { return row0 + r; }, nothing);
+            kv_tile(32, [&](uint32_t r) { return row0 + r; });
         }
     };
     // tiles from, from + 1, ... of chunk ch (tile t: row t / banks of bank t % banks; paged: page copy_page +
@@ -504,6 +501,7 @@ void kernel_main() {
                 const uint32_t l = i / n_act;
                 noc_semaphore_wait_min(selw_sem_r, 3 * l + 3);
                 invalidate_l1_cache();
+                mark(l, 8);  // (R4.3f: the list in)
                 const uint32_t P = tps[0] * 32 + tail_rs[0], tail0 = 32 * tps[0], complete = (P + 1) / 4;
                 if (role == 1) {
                     // its listed blocks below the tail tile: eligible entry e to worker e % 31 — the list ascending, the eligible
@@ -516,7 +514,7 @@ void kernel_main() {
                         ids[m++] = qsa_list[e];
                     }
                     const uint32_t nt = (4 * m + 31) / 32;
-                    // (R4.3e: the mask — the last tile's valid columns, the tile count — made while the first tile's reads are in flight)
+                    // (R4.3e: the mask — the last tile's valid columns, the tile count — made while the KV reads are in flight)
                     auto mask = [&]() {
                         cb_reserve_back(cb_mask, 2);
                         const uint32_t cols = 4 * m - 32 * (nt - 1);
@@ -524,17 +522,41 @@ void kernel_main() {
                         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_mask) + kTile)[0] = nt;
                         cb_push_back(cb_mask, 2);
                     };
+                    // (R4.3f: all of its position tiles — at most 3, cb_kvrm holds 3 — read at once, tile t under transaction id t + 1
+                    // on both NOCs, and pushed as its reads land: one DRAM latency a layer, not one a tile; 8 blocks a position tile:
+                    // row 4 j + r <- row r of block ids[8 t + j])
+                    static_assert(kTopK / kChunkWorkers + 1 <= 3 * 8, "R4.3f: a chunk worker's listed blocks fit 3 position tiles");
+                    const uint32_t base = (l % copies) * copy_stride, tile_b = 32 * kQsaRow;
+                    cb_reserve_back(cb_kvrm, nt * 2 * Dt);
+                    const uint32_t lim = get_local_cb_interface(cb_kvrm).fifo_limit, sz = get_local_cb_interface(cb_kvrm).fifo_size;
                     for (uint32_t t = 0; t < nt; t++) {
-                        // (8 blocks a position tile: row 4 j + r <- row r of block ids[8 t + j])
-                        const uint32_t base = (l % copies) * copy_stride, rows = 4 * m - 32 * t < 32 ? 4 * m - 32 * t : 32;
-                        if (t == 0) {
-                            kv_tile(rows, [&](uint32_t r) { return base + 4 * ids[8 * t + r / 4] + r % 4; }, mask);
-                        } else {
-                            kv_tile(rows, [&](uint32_t r) { return base + 4 * ids[8 * t + r / 4] + r % 4; }, nothing);
+                        noc_async_read_set_trid(t + 1, noc_index);
+                        if (dual) {
+                            noc_async_read_set_trid(t + 1, other_noc);
+                        }
+                        uint32_t l1 = get_write_ptr(cb_kvrm) + t * tile_b;
+                        l1 = l1 >= lim ? l1 - sz : l1;
+                        const uint32_t rows = 4 * m - 32 * t < 32 ? 4 * m - 32 * t : 32;
+                        for (uint32_t r = 0; r < rows; r++) {
+                            const uint8_t noc = dual && (r & 1) ? other_noc : noc_index;
+                            noc_async_read(
+                                qsa_kv.get_noc_addr(base + 4 * ids[8 * t + r / 4] + r % 4, 0, noc), l1 + r * kQsaRow, kQsaRow, noc);
                         }
                     }
-                    if (nt == 0) {
-                        mask();
+                    mask();
+                    for (uint32_t t = 0; t < nt; t++) {
+                        noc_async_read_barrier_with_trid(t + 1, noc_index);
+                        if (dual) {
+                            noc_async_read_barrier_with_trid(t + 1, other_noc);
+                        }
+                        cb_push_back(cb_kvrm, 2 * Dt);
+                        if (t == 0) {
+                            mark(l, 9);
+                        }
+                    }
+                    noc_async_read_set_trid(0, noc_index);
+                    if (dual) {
+                        noc_async_read_set_trid(0, other_noc);
                     }
                     mark(l, 7);
                 } else {

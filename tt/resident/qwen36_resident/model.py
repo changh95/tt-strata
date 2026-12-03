@@ -1892,7 +1892,7 @@ class ResidentModel:
         # (debug: the attention leader's timeline per (layer, user) iteration, row groups)
         self.attn_ts_t = ts_buf(lead_grid, 1, max(1, self.n_attn) * LR * 8) if ATTN_TS and groups > 1 else None
         # (R4.2a, QSA in place: the attention workers' per-layer words, kernels/attn_common.hpp kTsW)
-        self.qsa_ts_t = ts_buf(work_grid, WORKERS, max(1, self.n_attn) * 8) if timeline and QSA_INPLACE else None
+        self.qsa_ts_t = ts_buf(work_grid, WORKERS, max(1, self.n_attn) * 16) if timeline and QSA_INPLACE else None  # (kTsW)
         if self.qsa_ts_t is not None:
             self.l1_addrs.append(self.qsa_ts_t.buffer_address())
         self.gdn_ts_t = ts_buf(head_grid, len(heads), 64 * 16) if GDN_TS and not self.gdn_chunk else None
@@ -2272,7 +2272,7 @@ class ResidentModel:
                 # (R4.1b: two position tiles' K / V halves of the demo's rows, row-major; the tail writer's new row [V | K])
                 *(
                     # (R4.3b: the chunk workers' whole rows, two position tiles; the tail's halves)
-                    [cb(51, chunk_grid, 4 * Dt), cb(52, tail_grid, 2 * Dt), cb(53, tail_grid, 2 * Dt), cb(54, tail_grid, 1, page=4 * HD)]
+                    [cb(51, chunk_grid, 6 * Dt), cb(52, tail_grid, 2 * Dt), cb(53, tail_grid, 2 * Dt), cb(54, tail_grid, 1, page=4 * HD)]
                     # (R4.1b-2, attn_common.hpp kIt: the raw key, ring, compressed tile row, (1 + w_ik), their updates, the
                     # scalers, scratch)
                     + [cb(i, tail_grid, QID // TILE) for i in (55, 56, 58, 59, 60)]
@@ -3907,11 +3907,11 @@ class ResidentModel:
         return t.reshape(self.d.n, self._attn_copies, 512).long()
 
     def qsa_timeline(self):
-        """R4.2a: the attention workers' per-layer words [n, WORKERS, n_attn, 8] (kernels/attn_common.hpp kTsW), or None"""
+        """R4.2a: the attention workers' per-layer words [n, WORKERS, n_attn, 16] (kernels/attn_common.hpp kTsW), or None"""
         if self.qsa_ts_t is None:
             return None
         t = ttnn.to_torch(self.qsa_ts_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
-        return t.reshape(self.d.n, WORKERS, -1, 8)
+        return t.reshape(self.d.n, WORKERS, -1, 16)  # (R4.3f: kTsW)
 
     def qsa_kv_rows(self):
         """R4.1b: the device's [V | K] rows, [n, copies, C, 2 HD] (bf16 as float)"""
