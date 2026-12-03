@@ -21,3 +21,5 @@
   driving ttnn / `ttnn.generic_op`; device kernels are C++ sources that tt-metal compiles at run time; no host binary or firmware of our own.
   A binary at run time only if ever needed. Follow Strata's engine rules as closely as possible: the server starts `[exe, "--serve", *args]`
   from the run-config, the stdin/stdout line protocol, one process, start-up records (ADR-002, ADR-015).
+- **Ring fabric (owner, 2026-12-04):** measuring the T2 chips as a ring (FABRIC_1D_RING, the idle 3-0 links) against today's line is
+  approved; whether serving switches to a ring is decided later from the numbers (the owner expects the ring to be faster).
