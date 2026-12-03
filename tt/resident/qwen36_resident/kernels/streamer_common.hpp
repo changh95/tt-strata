@@ -368,7 +368,11 @@ constexpr uint32_t hc_unit_branch(uint32_t slot) {
 // tiny tile 2 u + h row 0 ones at the columns R of half h, R = u mod NR), E_i (kHcOTiles kHcTViews pages: S_i's 0 / 1 selection)
 constexpr uint32_t kHcE0 = 4 * kHcRV, kHcYView = kHcE0 + 1, kHcOnesPage = kHcYView + kHcRV, kHcOnesTiny = kHcOnesPage * kHcTpv;
 constexpr uint32_t kHcUPage = kHcOnesPage + 1, kHcEuPage = kHcUPage + kNR, kHcIndPage = kHcEuPage + 1, kHcEPage = kHcIndPage + 1;
-constexpr uint32_t kHcR16Pages = kNR == 1 ? kHcOnesPage + 1 : kHcEPage + kHcOTiles * kHcTViews;
+// (NR > 1: then L, the post-op's 32 x 32 L = O sigmoid(O) for G's in0 — read as cb_hc_r16t's NR-row tiles, not through cb_hc_L: r71p
+// showed the matmul's in0 from cb_hc_L's tiny tiles 8 and 12 (its faces 2, 3) arriving as tiles 1 and 5; cb_hc_r16t's tiles of every
+// face read right, the DJ round's own in0)
+constexpr uint32_t kHcLPage = kHcEPage + kHcOTiles * kHcTViews;
+constexpr uint32_t kHcR16Pages = kNR == 1 ? kHcOnesPage + 1 : kHcLPage + 1;
 // the tiny tile (in cb_hc_r16t's NR-row tiles) of branch b's hidden tile j
 constexpr uint32_t hc_r16_tiny(uint32_t b, uint32_t j) { return b * kHcRV * kHcTpv + j; }
 static_assert(
@@ -427,11 +431,9 @@ constexpr uint32_t cb_ple_c = 32, cb_ple_kv = 33, cb_ple_w = 34, cb_ple_p = 35, 
 constexpr uint32_t cb_ple_out = 38, kPleOutPages = 5;
 // (debug, named arg ple_debug: 1 = the PLE's R update computed but not stored, its conv rows not stored)
 constexpr bool kPleDebug = get_named_compile_time_arg_val("ple_debug") != 0;
-// (R7.1 triage, NR > 1 only; model.py HC_PROBE / HC_WMODE) named arg hc_probe: 1 = each up streamer sends, instead of its x_in tile, the
-// post-op stage j % 6 of branch 0 (0 x_in, 1 Rs_0, 2 g_0 R16_0,j, 3 W_0, 4 W_0 after cb_hc_S, 5 G_0); named arg hc_wmode: 1 = W_b's row
-// scales as hc_write's (sum_u r_u,b U_u, whole-tile SFPU ops) instead of the e_u tiles and row ops
+// (R7.1 triage, NR > 1 only; model.py HC_PROBE) named arg hc_probe: 1 = each up streamer sends, instead of its x_in tile, the post-op
+// stage j % 6 of branch 0 (0 x_in, 1 Rs_0, 2 g_0 R16_0,j, 3 W_0, 4 W_0 after cb_hc_S, 5 G_0)
 constexpr uint32_t kHcProbe = get_named_compile_time_arg_val("hc_probe");
-constexpr uint32_t kHcWMode = get_named_compile_time_arg_val("hc_wmode");
 // (R7.1(a): a verify step's conv ring has 16 slots, position mod 16 — rejected rows never overwrite a slot the next step reads;
 // fn_hcb.PLE_RING)
 constexpr uint32_t kPleSeg0 = 80, kPleRr0 = 88, kPleRing = verify ? 16 : 9;

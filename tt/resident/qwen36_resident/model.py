@@ -242,9 +242,18 @@ def hc_l1(nr, ple=False):
     if nr == 1:
         return HC_L1
     rv, tv = hc_rv(nr), hc_t_views(nr)
-    r16 = 4 * rv + 1 + rv + 1 + nr + 1 + 1 + tv
+    r16 = hc_r16_pages(nr)
     s_ = max(max(tv, 4) * 4096, 4 * rv * 2048 if ple else 0)
     return 4 * rv * 4096 + r16 * 2048 + 7 * 64 * nr + 2 * 4096 + 2 * 4096 + rv * 4096 + s_ + 2048 + 4 * 64 * nr + 32
+
+
+def hc_r16_pages(nr):
+    """(R7.1(a)) cb_hc_r16's pages (streamer_common.hpp kHcR16Pages): nr = 1 the 7 of R2; nr > 1 the branches' views, E0, the y view(s),
+    the selector page, U_u, e_u, Ind, the E_i views, and L (the post-op's 32 x 32 L for G's in0, kHcLPage)"""
+    if nr == 1:
+        return 7
+    rv, tv = hc_rv(nr), hc_t_views(nr)
+    return 4 * rv + 1 + rv + 1 + nr + 1 + 1 + tv + 1
 
 
 def hc_t_views(nr):
@@ -267,10 +276,9 @@ def ple_view_rows(v, nr):
     return out.reshape(rv, 1024)
 PLE_L1 = 96 * 64 + 4 * 64 + 4 * 64 + 3 * 64 + 5 * 64
 PLE_DEBUG = int(os.environ.get("RESIDENT_PLE_DEBUG", "0"))  # (triage: 1 = the PLE's R update and conv-row store not stored)
-# (R7.1 triage, NR > 1 builds only — the batch-1 code is unchanged: streamer_common.hpp kHcProbe / kHcWMode) RESIDENT_HC_PROBE=1: the up
-# streamers send post-op stage j % 6 instead of x_in (r2_check verify2 --taps reads them); RESIDENT_HC_WMODE=1: W_b's row scales as hc_write's
+# (R7.1 triage, NR > 1 builds only — the batch-1 code is unchanged: streamer_common.hpp kHcProbe) RESIDENT_HC_PROBE=1: the up streamers
+# send post-op stage j % 6 instead of x_in (r2_check verify2 --taps reads them)
 HC_PROBE = int(os.environ.get("RESIDENT_HC_PROBE", "0"))
-HC_WMODE = int(os.environ.get("RESIDENT_HC_WMODE", "0"))
 SIZE_OS_KERNELS = ("streamer_reader.cpp", "streamer_writer.cpp", "streamer_compute.cpp")
 SIZE_OS_ENV = os.environ.get("RESIDENT_SIZE_OS")  # ("1": also without hc; "0": not even with hc)
 # (P1, KCB budget: RESIDENT_SIZE_OS may also name the streamer kernels built for size, e.g. "writer" or "reader,writer" — the others O3;
@@ -2317,7 +2325,7 @@ class ResidentModel:
                 # (f32: build()'s (ttnn.float32, 4096); R7.1(a): B verify rows — the state views per branch hc_rv(B), cb_hc_r16's page map
                 # with the row constants (streamer_common.hpp kHcR16Pages), S's T views, every tiny CB in B-row tiles)
                 rv, tv = hc_rv(B), hc_t_views(B)
-                r16_pages = 7 if B == 1 else 4 * rv + 1 + rv + 1 + B + 1 + 1 + tv
+                r16_pages = hc_r16_pages(B)
                 s_pages = 2 if B == 1 else max(tv, 4)
                 cbs += [
                     cb(40, grid, 4 * rv, *f32),
@@ -2758,7 +2766,6 @@ class ResidentModel:
                 ("ple", int(self.ple is not None)),  # (R2 D3: the PLE, streamer_common.hpp kPle, mlp_hub.cpp)
                 ("ple_debug", PLE_DEBUG if self.ple is not None else 0),  # (triage, streamer_common.hpp kPleDebug)
                 ("hc_probe", HC_PROBE if B > 1 else 0),  # (R7.1 triage, streamer_common.hpp kHcProbe)
-                ("hc_wmode", HC_WMODE if B > 1 else 0),
                 *[(f"hc_dj_{k}", v) for k, v in zip(("kt", "sb", "pages", "page", "block"), (HC_DJ_KT, *block_geometry(HC_DJ_KT, PROJ_DT)))],
                 ("moe_shared", int(self.moe_shared)),  # (slice 2: + the shared expert, kMoeShared)
                 ("moe_router", int(self.moe_router)),  # (slice 3: the router on device, kMoeRouter)

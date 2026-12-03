@@ -1388,6 +1388,10 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
     pack_init(cb_hc_s);
     pack_tile(1, cb_hc_s);
     if (up) {
+        // (L for G's in0 as cb_hc_r16 page kHcLPage, read through cb_hc_r16t, see streamer_common.hpp; cb_hc_Lf's push below orders it)
+        pack_reconfig_data_format(cb_hc_r16);
+        pack_init(cb_hc_r16);
+        pack_tile<true>(0, cb_hc_r16, kHcLPage);
         pack_reconfig_data_format(cb_hc_Lf);
         pack_init(cb_hc_Lf);
         pack_tile(0, cb_hc_Lf);
@@ -1415,29 +1419,17 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
         const uint32_t stage = kHcProbe ? j % 6 : 0;  // (hc_probe: this streamer's stage, branch 0)
         for (uint32_t b = 0; b < 4; b++) {
             tile_regs_acquire();
-            if constexpr (kHcWMode == 1) {
-                // (hc_wmode 1) Rs_b as hc_write's Av_b: sum_u r_u,b U_u (32 x 32, row R: r_{R mod NR, b}), whole-tile ops
-                hc_copy_from(cb_hc_r16);
-                binop_with_scalar_tile_init();
-                for (uint32_t u = 0; u < kNR; u++) {
-                    copy_tile(cb_hc_r16, kHcUPage + u, u == 0 ? 0 : 1);
-                    mul_unary_tile(u == 0 ? 0 : 1, r[4 * u + b]);
-                    if (u > 0) {
-                        add_binary_tile_init();
-                        add_binary_tile(0, 1, 0);
-                        binop_with_scalar_tile_init();
-                    }
-                }
-            } else {
-                for (uint32_t u = 0; u < kNR; u++) {
-                    hc_copy_from(cb_hc_r16t);
-                    copy_tile(cb_hc_r16t, kHcEuPage * kHcTpv + u, u == 0 ? 0 : 1);
+            // Rs_b = sum_u r_u,b U_u (32 x 32, row R: r_{R mod NR, b}) as hc_write builds Av_b, whole-tile ops (r71p: the row-op scaling of
+            // the e_u tiles left Rs_b = 1, x_in without r)
+            hc_copy_from(cb_hc_r16);
+            binop_with_scalar_tile_init();
+            for (uint32_t u = 0; u < kNR; u++) {
+                copy_tile(cb_hc_r16, kHcUPage + u, u == 0 ? 0 : 1);
+                mul_unary_tile(u == 0 ? 0 : 1, r[4 * u + b]);
+                if (u > 0) {
+                    add_binary_tile_init();
+                    add_binary_tile(0, 1, 0);
                     binop_with_scalar_tile_init();
-                    hc_row_mul_s(u == 0 ? 0 : 1, r[4 * u + b]);
-                    if (u > 0) {
-                        add_binary_tile_init();
-                        hc_row_add(0, 1, 0);
-                    }
                 }
             }
             hc_copy_from(cb_hc_r16t);
@@ -1445,16 +1437,9 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
             hc_copy_from(cb_hc_g);
             copy_tile(cb_hc_g, b, 2);
             mul_binary_tile_init();
-            if constexpr (kHcWMode == 1) {
-                mul_binary_tile(1, 2, 1);
-                if (!(kHcProbe && b == 0 && stage == 2)) {
-                    mul_binary_tile(1, 0, 1);
-                }
-            } else {
-                hc_row_mul(1, 2, 1);
-                if (!(kHcProbe && b == 0 && stage == 2)) {
-                    hc_row_mul(1, 0, 1);
-                }
+            mul_binary_tile(1, 2, 1);
+            if (!(kHcProbe && b == 0 && stage == 2)) {
+                mul_binary_tile(1, 0, 1);
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -1471,12 +1456,12 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
         cb_push_back(cb_hc_S, 4);
         cb_wait_front(cb_hc_S, 4);
         cb_wait_front(cb_hc_Lf, 1);
-        hc_mm_init<kHcLo>(cb_hc_L, Entry<kHcDJ>::cb);
+        hc_mm_init<kHcLo>(cb_hc_r16t, Entry<kHcDJ>::cb);
         tile_regs_acquire();
         for (uint32_t b = 0; b < 4; b++) {
             with_block<kHcDJ>([&] {
                 for (uint32_t i = 0; i < 2 * 5; i++) {
-                    hc_mm<kHcLo>(cb_hc_L, Entry<kHcDJ>::cb, hc_in0_chunk(i), i, 1, b);
+                    hc_mm<kHcLo>(cb_hc_r16t, Entry<kHcDJ>::cb, kHcLPage * kHcTpv + hc_in0_chunk(i), i, 1, b);
                 }
             });
         }
