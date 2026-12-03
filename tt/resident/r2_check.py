@@ -1006,7 +1006,7 @@ def device(ns) -> dict:
     return res
 
 
-def r5_model(mesh, ns, loaded=None, fake_routed: bool = False, verify: bool = False, hc_dump: bool = False):
+def r5_model(mesh, ns, loaded=None, fake_routed: bool = False, verify: bool = False, hc_dump: bool = False, **feed):
     """R5: the whole model on `mesh` — every layer's pack weights (flashnext.load_model: 36 GDN + 12 QSA mixers, out-projections, the
     routers and shared experts, 97 GRs, PLE, the LM head over ns.vocab rows), the routed experts from the demo's BF4 cache (or zeroed
     on device: fake_routed, a host-only build), the real router on device; a State at position 0 of ns.max_pos (zero: a fresh
@@ -1042,7 +1042,7 @@ def r5_model(mesh, ns, loaded=None, fake_routed: bool = False, verify: bool = Fa
     hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"], dump=hc_dump)
     t0 = time.time()
     model = ResidentModel(mesh, d, loaded["w"], st, layers, F.INTERVAL, moe=moe, lm_head=bool(V), hc=hc,
-                          timeline=getattr(ns, "timeline", False), verify=verify)
+                          timeline=getattr(ns, "timeline", False), verify=verify, **feed)  # (feed: R7.2 (1)(B), verify3 --fed)
     loaded["seconds"]["model_build"] = time.time() - t0
     return model, d, loaded
 
@@ -1504,6 +1504,217 @@ def verify3(ns) -> dict:
     return res
 
 
+def _ctx_of(seq):
+    """the PLE lookup's n-gram context after the token sequence seq (ple_host.PLEHostLookup.lookup: its last two tokens, EOS before
+    the start)"""
+    return None if not seq else torch.tensor([[seq[-2] if len(seq) > 1 else EOS, seq[-1]]], dtype=torch.long)
+
+
+def _tok_regions(m, vectors, rope_rows: int) -> dict:
+    """(R7.2 (1)(B)) per chip c the half-word ranges of a token state a feeding hub writes: the head, chip c's slice of each vector in
+    `vectors` ({name: index}), the rope tiles (rows' and their block starts')"""
+    from qwen36_resident.model import TOK_X0, HC_SLICE
+    B, Ht = m.launch_rows, m.d.Ht
+    tb = 64 * B
+    out = {}
+    for c in range(m.d.n):
+        r = {"head": (0, 32), "rope": (m.rope_off // 2, (m.rope_off + rope_rows * 3 * 2048) // 2)}
+        for name, v in vectors.items():
+            o = TOK_X0 + (v * Ht + HC_SLICE * c) * tb
+            r[name] = (o // 2, (o + HC_SLICE * tb) // 2)
+        out[c] = r
+    return out
+
+
+def _tok_compare(dev, want, regions, tol_bf16: tuple = ()) -> dict:
+    """dev [chips, words] int32 (the device's token state copies), want numpy uint16 (token_words): per region the differing half words
+    over the chips; regions in tol_bf16 compared as bf16 values: the largest |difference| (the h slices: R16 = the packer's rounding of
+    the dump's fp32)"""
+    import numpy as np
+    d16 = dev.numpy().view(np.uint16)
+    out = {}
+    for name in regions[0]:
+        bad, mx = 0, 0.0
+        for c, r in regions.items():
+            a, b = r[name]
+            x, y = d16[c, a:b], want[a:b]
+            bad += int((x != y).sum())
+            if name in tol_bf16:
+                xv = torch.from_numpy(x.astype(np.int32) << 16).view(torch.float32)
+                yv = torch.from_numpy(y.astype(np.int32) << 16).view(torch.float32)
+                mx = max(mx, float((xv - yv).abs().max()))
+        out[name] = bad if name not in tol_bf16 else dict(differ=bad, max_abs=mx)
+    return out
+
+
+def verify3_fed(ns) -> dict:
+    """P1 R7.2 (1)(B) + (2): the MTP loop with the hubs feeding each other (mlp_hub.cpp feed_hc). --item's prompt teacher-forced as
+    verify3 --fuse (host token states, two tokens a step; with an even prompt length the last step keeps only its row 0), then --fed
+    steps of the loop from the prompt's last token (row 1 first a placeholder draft): the main model's hub writes the draft model's head,
+    positions, rope and E rows (T_E, fn_mtp.te_table) and its streamers the draft's h; the draft model's hub writes the main model's head
+    (accept, the next rows t', d', ring, slot, prev), x0 rows (the embedding's quarter table) and rope; the host reads the step's two
+    records (one 128 B readback: the main's (accept, a0, a1, p), the draft's (d', t', p')) and writes the next PLE e rows (write_ple),
+    nothing else. --tok-check K: the first K fed steps also compare both token states with the host's (token_words; the h slices as bf16
+    values against the dump's) and the draft record with the draft's argmax. --trace: then the two launches replay as one trace.
+    Reports: the records' consistency with the host's commit, the loop's acceptance and tokens a step, the generated tokens against the
+    item's continuation, per step the launch-to-records ms and the host's PLE ms (medians)."""
+    import numpy as np
+    import ttnn
+    import flashnext as F
+    import fn_mtp
+    from qwen36_resident.common import HIDDEN
+    from qwen36_resident.model import Dims, ResidentModel, TraceL1Guard
+    items = {json.loads(l)["name"]: json.loads(l)["ids"] for l in open(REF_AB / "items.jsonl")}
+    meta = json.loads((REF_AB / "meta.json").read_text())
+    ids, P = items[ns.item], meta[ns.item]["prompt_len"]
+    n_fed, n_chk = int(ns.fed), int(getattr(ns, "tok_check", 2))
+    n_tf = P // 2  # (teacher-forced steps: rows 2 s, 2 s + 1; positions 0 .. P - 2 kept)
+    ns.max_pos = max(ns.max_pos, -(-(P + 2 * n_fed + 8) // 1024) * 1024)
+    src = F.PackSource(ns.pack, ns.tier)
+    emb, embed = ple_lookup(src, ns), embed_rows(src)
+    fw = fn_mtp.fusion_weights(fn_mtp.MtpSource())
+    te = fn_mtp.te_table(src, fw, ns.tier)
+    res = dict(mode="verify3-fed", item=ns.item, prompt_len=P, tf_steps=n_tf, fed=n_fed, tok_check=n_chk, trace=bool(ns.trace),
+               te_check=fn_mtp.te_check(src, fw, te, ids[P - 8: P + 8]), checks=[], steps=[])
+    print(f"verify3-fed: te_check {json.dumps(res['te_check'])}", flush=True)
+    pc = time.perf_counter
+
+    def ple_rows(before, t, dd):  # (the PLE e rows of t after `before`, then dd after t)
+        e0, _ = emb.lookup(torch.tensor([[t]]), _ctx_of(before))
+        e1, _ = emb.lookup(torch.tensor([[dd]]), _ctx_of(before + [t]))
+        return torch.stack([e0[0, 0].float(), e1[0, 0].float()])
+
+    with session(ns) as mesh:
+        t0 = pc()
+        V = getattr(ns, "vocab", F.VOCAB)
+        d0_ = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=V)
+        main_tok = ResidentModel.tok_tensor(mesh, d0_, 2, vectors=2)
+        draft_tok = ResidentModel.tok_tensor(mesh, d0_, 2, vectors=5)
+        te_q = fn_mtp.quarter_table(mesh, te)
+        emb_q = fn_mtp.quarter_table(mesh, fn_mtp.embed_table(src))
+        main, d, loaded = r5_model(mesh, ns, fake_routed=getattr(ns, "fake", False), verify=True, hc_dump=True, embed=te_q, tok=main_tok,
+                                   feed_peer=draft_tok)
+        mw = fn_mtp.mtp_weights(d)
+        moe = None if getattr(ns, "fake", False) else fn_mtp.mtp_moe_device(mesh, mw["lay"])
+        draft = fn_mtp.mtp_model(mesh, d, mw, loaded["w"]["head"], ns.max_pos, moe=moe, dump=True, fuse=True, embed=emb_q, tok=draft_tok,
+                                 feed_peer=main_tok, feed_out=(main.out_t, 64), head_share=main)
+        res["build_s"] = round(pc() - t0, 1)
+        print(f"verify3-fed: built in {res['build_s']} s", flush=True)
+        reg_m = _tok_regions(main, {"x0": 0}, 4 if model_qsa_inplace() else 2)
+        reg_d = _tok_regions(draft, {"h0": 0, "h1": 1, "h2": 2, "h3": 3, "E": 4}, 4 if model_qsa_inplace() else 2)
+        tok_dev = lambda m: ttnn.to_torch(m.tok_t, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))  # noqa: E731
+        # ---- the prompt, teacher-forced (verify3 --fuse with the E rows from T_E)
+        ring, slot, prev = 0, 0, None
+        tf_acc = []
+        for s_ in range(n_tf):
+            p = 2 * s_
+            main.write_ple(main.ple_host(ple_rows(ids[:p], ids[p], ids[p + 1])))
+            main.step(main.token_state(torch.stack([embed(ids[p]), embed(ids[p + 1])]), [p, p + 1], ring=ring, slot=slot, prev=prev))
+            ttnn.synchronize_device(mesh)
+            a0, a1 = [int(v) for v in main.argmax()]
+            h = main.hc_r()[-1].float().reshape(2, 4, -1)
+            r0_in = torch.cat([h, te[[ids[p + 1], ids[p + 2]]].float()[:, None]], dim=1)
+            draft.step(draft.token_state(torch.zeros(2, HIDDEN), [p, p + 1], ring=p, r0=r0_in))
+            ttnn.synchronize_device(mesh)
+            dd0, dd1 = [int(v) for v in draft.argmax()]
+            tf_acc.append((p, a0, a1, dd0, dd1))
+            if s_ == n_tf - 1 and P % 2 == 0:  # (the prompt's last token at P - 1 is the loop's first row 0: keep row 0 only)
+                ring, prev = ring + 1, 0
+            else:
+                ring, slot, prev = ring + 2, slot ^ 1, 1
+        res["tf_s"] = round(pc() - t0 - res["build_s"], 1)
+        print(f"verify3-fed: prompt teacher-forced in {res['tf_s']} s ({n_tf} steps)", flush=True)
+        # ---- the fed loop
+        seq = list(ids[:P])
+        p, t, dd = P - 1, ids[P - 1], ids[P - 1]
+        main.write_ple(main.ple_host(ple_rows(seq[:-1], t, dd)))
+        main_ts = main.token_state(torch.stack([embed(t), embed(dd)]), [p, p + 1], ring=ring, slot=slot, prev=prev,
+                                   words={5: dd, 6: t, 10: 0})
+        out_v = ttnn.get_device_tensors(main.out_t)[0]
+        bad_rec = 0
+        traced = False
+        for k in range(n_fed):
+            chk = k < n_chk
+            a_ = pc()
+            if traced:
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+            else:
+                main.step(main_ts if k == 0 else None)
+                if chk:  # (the draft's token state as the main model's hub and streamers wrote it)
+                    ttnn.synchronize_device(mesh)
+                    a0c, a1c = [int(v) for v in main.argmax()]
+                    acc_c = int(a0c == dd)
+                    hd = main.hc_r()[-1].float().reshape(2, 4, -1)
+                    want = draft.token_words(torch.zeros(2, HIDDEN), [p, p + 1], ring=p, prev=0,
+                                             words={5: acc_c, 6: a0c, 7: a1c, 8: ring, 9: slot, 10: 0},
+                                             r0=torch.cat([hd, te[[a0c, a1c]].float()[:, None]], dim=1))
+                    res["checks"].append(dict(k=k, model="draft", regions=_tok_compare(tok_dev(draft), want, reg_d,
+                                                                                    ("h0", "h1", "h2", "h3"))))
+                draft.step(None)
+            rec = ttnn.to_torch(ttnn.from_device(out_v, blocking=True)).reshape(-1)[:32].tolist()
+            b_ = pc()
+            accept, a0, a1, pm = (int(v) for v in rec[:4])
+            dn, tn, pn = (int(v) for v in rec[16:19])
+            seq += [dd, a1] if accept else [a0]
+            ok = pm == p and accept == int(a0 == dd) and tn == seq[-1] and pn == p + 1 + accept
+            bad_rec += int(not ok)
+            if chk and not traced:  # (the main model's token state as the draft model's hub wrote it; the draft record against its argmax)
+                ttnn.synchronize_device(mesh)
+                dr = [int(v) for v in draft.argmax()]
+                want = main.token_words(torch.stack([embed(tn), embed(dn)]), [pn, pn + 1], ring=ring + 1 + accept, slot=slot ^ accept,
+                                        prev=accept, words={5: dn, 6: tn, 10: 0})
+                res["checks"].append(dict(k=k, model="main", regions=_tok_compare(tok_dev(main), want, reg_m),
+                                          draft_record=dn == dr[accept]))
+                print(f"verify3-fed check {json.dumps(res['checks'][-2:])}", flush=True)
+            ring, slot, prev = ring + 1 + accept, slot ^ accept, accept
+            p, t, dd = pn, tn, dn
+            e_ = ple_rows(seq[:-1], t, dd)
+            c_ = pc()
+            main.write_ple(main.ple_host(e_))
+            res["steps"].append(dict(p=pm, accept=accept, a=[a0, a1], d=dn, ok=ok, ms=round((b_ - a_) * 1e3, 3),
+                                     ple_ms=round((c_ - b_) * 1e3, 3), write_ms=round((pc() - c_) * 1e3, 3)))
+            if k < 4 or k % 50 == 0:
+                print(f"verify3-fed {json.dumps(res['steps'][-1])}", flush=True)
+            if ns.trace and not traced and k + 1 >= n_chk:
+                ttnn.synchronize_device(mesh)
+                tid, ok_ = ttnn.begin_trace_capture(mesh, cq_id=0), False
+                try:
+                    ttnn.generic_op(main.ios[0], main.mesh_pds[0])
+                    ttnn.generic_op(draft.ios[0], draft.mesh_pds[0])
+                    ok_ = True
+                finally:
+                    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+                    if not ok_:
+                        ttnn.release_trace(mesh, tid)
+                ttnn.synchronize_device(mesh)
+                guard = TraceL1Guard(mesh, "mtp", cb_top=max(main._cb_top, draft._cb_top))
+                traced = True
+            elif traced:
+                guard.check()
+        ttnn.synchronize_device(mesh)
+        if traced:
+            ttnn.release_trace(mesh, tid)
+        del draft, main
+    gen = seq[P:]
+    st = res["steps"]
+    med = lambda xs: round(sorted(xs)[len(xs) // 2], 3) if xs else None  # noqa: E731
+    run = st[n_chk:] or st
+    agree = next((i for i, (a, b) in enumerate(zip(gen, ids[P:])) if a != b), min(len(gen), len(ids) - P))
+    res.update(records_ok=len(st) - bad_rec, records_bad=bad_rec, fed_accept_rate=round(sum(x["accept"] for x in st) / len(st), 4) if st else None,
+               tokens_per_step=round(len(gen) / len(st), 4) if st else None, generated=len(gen), agree_with_item=agree,
+               step_ms=med([x["ms"] for x in run]), ple_ms=med([x["ple_ms"] for x in run]), write_ms=med([x["write_ms"] for x in run]),
+               tokens=gen[:64], tf_draft_match=round(sum(c[3] == c[2] for c in tf_acc) / len(tf_acc), 4) if tf_acc else None)
+    if res["step_ms"] and res["tokens_per_step"]:
+        res["ms_per_token"] = round((res["step_ms"] + res["ple_ms"] + res["write_ms"]) / res["tokens_per_step"], 3)
+    print(f"verify3-fed: {json.dumps({k: v for k, v in res.items() if k not in ('steps', 'checks', 'tokens')})}", flush=True)
+    return res
+
+
+def model_qsa_inplace() -> bool:
+    import qwen36_resident.model as model_mod
+    return bool(model_mod.QSA_INPLACE)
+
+
 def demo_rows(ns) -> dict:
     """R4 note 2: the cache rows the resident's QSA layer writes against the ones the demo's own decode wrote for the same inputs
     (qsa_demo_rows.py's file, --demo-rows; its inputs unit-rms). Per saved position P: the same history (the oracle's prefill of
@@ -1878,6 +2089,9 @@ def main(argv=None) -> int:
                          "per-row stub")
     ap.add_argument("--ref-steps", type=int, default=0, help="verify3: the first steps' draft rows also on the CPU (fn_mtp.mtp_step)")
     ap.add_argument("--fuse", action="store_true", help="verify3: the MTP's input fusion on device (R7.2 (1))")
+    ap.add_argument("--fed", type=int, default=0, help="verify3: R7.2 (1)(B), then this many steps of the hub-fed MTP loop (verify3_fed)")
+    ap.add_argument("--tok-check", type=int, default=2, help="verify3 --fed: the first fed steps that also check both token states")
+    ap.add_argument("--trace", action="store_true", help="verify3 --fed: after the checked steps the two launches replay as one trace")
     ap.add_argument("--rows", type=int, default=1, choices=(1, 2),
                     help="tpot: R7.1, 2 = the 2-row verify step of the same model, fed the item's stream two tokens a step (K = 1's cost)")
     ap.add_argument("--feed", default="argmax", choices=("argmax", "stream"),
@@ -1897,7 +2111,7 @@ def main(argv=None) -> int:
         import flashnext
         common.quantize = model_mod.quantize = flashnext.quantize = lambda w, dtype: w.float()
     res = {"gr": gr, "ple": ple, "chain": chain, "device": device, "timing": timing, "host-build": host_build,
-           "demo-rows": demo_rows, "r5": r5, "tpot": tpot, "verify2": verify2, "verify3": verify3}[ns.mode](ns)
+           "demo-rows": demo_rows, "r5": r5, "tpot": tpot, "verify2": verify2, "verify3": verify3_fed if getattr(ns, "fed", 0) else verify3}[ns.mode](ns)
     if ns.out:
         Path(ns.out).write_text(json.dumps(res, indent=1) + "\n")
     return 0

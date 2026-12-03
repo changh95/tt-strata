@@ -72,3 +72,15 @@ def test_the_fusion_units_cover_every_branch_tile_once_in_round_order():
     for t in tiles:
         w = sum(t_ << (8 * k) for k, t_ in enumerate(t)) | (len(t) << 24)
         assert [(w >> (8 * k)) & 0xFF for k in range(w >> 24)] == t
+
+
+def test_the_fed_loops_ple_context_is_the_chained_lookups():
+    """(R7.2 (1)(B)) r2_check._ctx_of(seq): the n-gram context PLEHostLookup.lookup chains to after seq — (c1, token) a step from (EOS,
+    EOS) — so the fed loop can look a row up after any committed prefix, a rejected draft never entering it"""
+    import r2_check as RC
+    seq = [11, 7, 7, 248046, 3, 999]
+    c0 = c1 = RC.EOS
+    for k, t in enumerate(seq):
+        c0, c1 = c1, t
+        assert RC._ctx_of(seq[: k + 1]).tolist() == [[c0, c1]]
+    assert RC._ctx_of([]) is None

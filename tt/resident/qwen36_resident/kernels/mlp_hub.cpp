@@ -377,6 +377,118 @@ void feed_verify(
     noc_async_write_barrier();
 }
 
+// tt-strata P1 R7.2 (1)(B) (named arg feed_hc, with hc: Flash-Next's MTP two-model loop, tt/resident/fn_mtp.py; r2_check verify3 --fed):
+// feed kinds 1 / 2 as feed_verify's head words, but every chip writes only its own slice of the peer's vector (hidden tiles [20 c,
+// 20 c + 20), kQTiles 2-row tiles) from a column-quarter table in DRAM (row t: this chip's 640 bf16 columns, kQRowBytes a page):
+//   kind 1 (the main model): rows T_E[a0], T_E[a1] (fn_mtp.te_table: the fusion's embedding half by token) into the draft's vector 4,
+//     the draft's positions p - base, p + 1 - base; the draft's vectors 0..3 (the main's residual h) are the main streamers' (feed_h);
+//   kind 2 (the draft model): the embedding rows of t' and d' into the main's x0 (vector 0; its PLE e row comes from the host: model.py
+//     ple_ext), and the main's word 14 (prev, the chunked GDN's) = accept.
+// Both: the rope tiles of the rows' positions, then with QSA in place (named arg qsa) those of their open blocks' starts (q - q % 4),
+// at the peer's rope offset (compile arg 19).
+constexpr bool kFeedHc = get_named_compile_time_arg_val("feed_hc") != 0;
+constexpr bool kFeedQsa = get_named_compile_time_arg_val("qsa") != 0;
+constexpr uint32_t kQTiles = 20, kQRowBytes = kQTiles * 64, kQsaRatio = 4;
+static_assert(!kFeedHc || (feed_kind > 0 && kBatch == 2), "the HC feed: the 2-row verify kinds");
+static void feed_hc(
+    volatile tt_l1_ptr uint32_t* h,
+    const uint32_t* best,
+    uint32_t stage,
+    uint32_t table_addr,
+    uint32_t rope_addr,
+    uint32_t peer_tok_addr,
+    uint32_t out_addr) {
+    // stage: head | peer head | the slice (kQTiles 2-row tiles) | rope (2 rows, then their 2 block starts) | 2 quarter rows | 4 compact
+    // rope entries
+    constexpr uint32_t kRowTile = vector_bytes / hidden_tiles;  // (a 2 x 32 bf16 tile)
+    const uint32_t ph = stage + 64, sl = stage + 128;
+    const uint32_t rope = sl + kQTiles * kRowTile, rows_l1 = rope + 4 * rope_bytes, ent = rows_l1 + 2 * kQRowBytes;
+    volatile tt_l1_ptr uint32_t* g = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ph);
+    const uint32_t a0 = best[0], a1 = best[1];
+    uint32_t p, toks[2], vec;
+    for (uint32_t i = 0; i < 16; i++) {
+        g[i] = 0;
+    }
+    uint32_t rope_p;  // the peer's position of row 0
+    if constexpr (feed_kind == 1) {
+        p = h[1];
+        rope_p = p - h[10];
+        const uint32_t accept = a0 == h[5];
+        toks[0] = a0;
+        toks[1] = a1;
+        vec = 4;
+        g[0] = rope_p;
+        g[1] = rope_p;
+        g[2] = rope_p + 1;
+        g[10] = h[10];
+        g[5] = accept;
+        g[6] = a0;
+        g[7] = a1;
+        g[8] = h[0];
+        g[9] = h[4];
+        h[0] = accept;
+        h[1] = a0;
+        h[2] = a1;
+        h[3] = p;
+    } else {
+        const uint32_t accept = h[5];
+        p = h[1] + h[10] + 1 + accept;
+        rope_p = p;
+        const uint32_t d = accept ? a1 : a0, t = accept ? h[7] : h[6];
+        toks[0] = t;
+        toks[1] = d;
+        vec = 0;
+        g[0] = h[8] + 1 + accept;
+        g[1] = p;
+        g[2] = p + 1;
+        g[4] = h[9] ^ accept;
+        g[5] = d;
+        g[6] = t;
+        g[10] = h[10];
+        g[14] = accept;
+        h[0] = d;
+        h[1] = t;
+        h[2] = p;
+        h[3] = 0;
+    }
+    uint32_t q[4];
+    q[0] = rope_p < max_pos ? rope_p : max_pos - 1;
+    q[1] = rope_p + 1 < max_pos ? rope_p + 1 : max_pos - 1;
+    q[2] = q[0] - q[0] % kQsaRatio;
+    q[3] = q[1] - q[1] % kQsaRatio;
+    constexpr uint32_t n_rope = kFeedQsa ? 4 : 2;
+    const InterleavedAddrGen<true> tab{.bank_base_address = table_addr, .page_size = kQRowBytes};
+    const InterleavedAddrGen<true> rtab{.bank_base_address = rope_addr, .page_size = kRopeEntry};
+    noc_async_read(tab.get_noc_addr(toks[0]), rows_l1, kQRowBytes);
+    noc_async_read(tab.get_noc_addr(toks[1]), rows_l1 + kQRowBytes, kQRowBytes);
+    for (uint32_t k = 0; k < n_rope; k++) {
+        noc_async_read(rtab.get_noc_addr(q[k]), ent + k * kRopeEntry, kRopeEntry);
+    }
+    noc_async_read_barrier();
+    for (uint32_t k = 0; k < n_rope; k++) {
+        expand_rope(ent + k * kRopeEntry, rope + k * rope_bytes);
+    }
+    // (quarter row u as row u of the slice's 2-row tiles: face f's 16 values (32 B) at (2 f + u) 32 of tile t, as scatter_row)
+    volatile tt_l1_ptr uint32_t* out_t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sl);
+    for (uint32_t u = 0; u < 2; u++) {
+        volatile tt_l1_ptr uint32_t* src = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rows_l1 + u * kQRowBytes);
+        for (uint32_t t = 0; t < kQTiles; t++) {
+            for (uint32_t f = 0; f < 2; f++) {
+                for (uint32_t w = 0; w < 8; w++) {
+                    out_t[t * 32 + (f * 2 + u) * 8 + w] = src[t * 16 + f * 8 + w];
+                }
+            }
+        }
+    }
+    const InterleavedAddrGen<true> peer{.bank_base_address = peer_tok_addr, .page_size = 64};
+    noc_async_write(ph, peer.get_noc_addr(0), 64);
+    noc_async_write(sl, peer.get_noc_addr(0, kTokX0 + (vec * hidden_tiles + kQTiles * chip) * kRowTile), kQTiles * kRowTile);
+    noc_async_write(rope, peer.get_noc_addr(0, peer_rope_off), n_rope * rope_bytes);
+    const InterleavedAddrGen<true> out{.bank_base_address = out_addr, .page_size = 64};
+    noc_async_write(stage, out.get_noc_addr(0), 64);
+    noc_async_write_barrier();
+}
+
 // row groups: wait until half `shift` / 16 of a semaphore word (two 16-bit counters) reaches n
 FORCE_INLINE void wait_half(volatile tt_l1_ptr uint32_t* sem, uint32_t shift, uint32_t n) {
     while (((*sem >> shift) & 0xffff) < n) {
@@ -1219,9 +1331,13 @@ void kernel_main() {
                     num_chips * vector_bytes,
             "kind 0 staging overlaps the compact rope entries");
         static_assert(
-            feed_kind == 0 || 128 + 2 * vector_bytes + 2 * rope_bytes + 2 * row_bytes + 128 + 2 * kRopeEntry <=
+            feed_kind == 0 || kFeedHc || 128 + 2 * vector_bytes + 2 * rope_bytes + 2 * row_bytes + 128 + 2 * kRopeEntry <=
                                   num_chips * vector_bytes,
             "verify staging overlaps the compact rope entries");
+        static_assert(
+            !kFeedHc || 128 + kQTiles * vector_bytes / hidden_tiles + 4 * rope_bytes + 2 * kQRowBytes + 4 * kRopeEntry + 64 <=
+                            num_chips * vector_bytes,
+            "R7.2 (1)(B): the HC feed's staging within the parity-1 slots");
         if constexpr (sample && !rows_mode) {
             const InterleavedAddrGen<true> par{.bank_base_address = params_addr, .page_size = 64};
             noc_async_read(par.get_noc_addr(0), params, 64);
@@ -1237,7 +1353,9 @@ void kernel_main() {
                 h[1],
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(weights));
         }
-        if constexpr (feed_kind > 0) {
+        if constexpr (feed_kind > 0 && kFeedHc) {
+            feed_hc(h, best_is, stage, embed_addr, rope_addr, peer_tok_addr, out_addr);  // (R7.2 (1)(B): embed_addr the quarter table)
+        } else if constexpr (feed_kind > 0) {
             feed_verify(h, best_is, stage, embed_addr, rope_addr, peer_tok_addr, out_addr, cb_base(2), rope_c);
         } else if constexpr (rows_mode && groups > 1) {
             // row groups: the same staging, one group at a time (x0 / rope / params / outputs of group gr at its offset

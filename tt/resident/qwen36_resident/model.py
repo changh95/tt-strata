@@ -220,6 +220,7 @@ MOE_INFLIGHT = int(os.environ.get("RESIDENT_MOE_INFLIGHT", "4"))
 HC_DJ_KT, HC_UP_KT, HC_UNITS, HC_SLICE = 20, 10, 48, 20
 HC_UP0, HC_SS0, HC_ZERO_CORE = 12, 16, 0
 HC_DUMP_CORE = int(os.environ.get("RESIDENT_HC_DUMP_CORE", "0"))  # (triage: the streamer whose R views hc['dump'] dumps)
+FEED_H_CORE = 1  # (P1 R7.2 (1)(B): the streamer that writes the main model's residual into the draft model's token state)
 HC_CB_DJ = 60  # (the up entry streams through the DJ entry's ring CB and geometry: its columns are one block each)
 # its streamer CBs (L1): R fp32 views 4 x 4096, R bf16 views + constants 7 x 2048, out 6 x 64, scratch 2 x 4096, Ea / Eb 2 x 4096,
 # squares 4096, S0 / S1 2 x 4096, L 2048, gamma 4 x 64, two tokens (and ss column sums 64)
@@ -1225,6 +1226,8 @@ class ResidentModel:
         qsa_ext=None,
         cand_lists=False,
         l1_pack=None,
+        head_share=None,
+        feed_out=None,
     ):
         """st: the decode state (State), or one State per user for a batch of len(st) users. More than 8 users
         run as sub-batches of 8, one launch each (the launches share the weights and buffers, each has its
@@ -1236,7 +1239,12 @@ class ResidentModel:
         its K slice [2 HIDDEN / n, HIDDEN] of the fc that makes x0 from the token state's two vectors per row
         (see streamer_common.hpp). tok: the token state tensor (default: a new one, see tok_tensor).
         verify with embed: the hub feeds the MTP draft loop (mlp_hub.cpp kinds 1 and 2), writing the next
-        token state of feed_peer's model (the draft model for the main one and back).
+        token state of feed_peer's model (the draft model for the main one and back). With hc (P1 R7.2 (1)(B), Flash-Next): embed is a
+        column-quarter table on device (fn_mtp.quarter_table: the main model's T_E, the draft model's (hc fuse) token embedding), each
+        hub writes its chip's slice of the peer's vector (mlp_hub.cpp feed_hc); the main model's streamers write the draft's h (feed_h)
+        and its PLE e row comes from the host (write_ple, ple_ext); feed_out = (tensor, byte offset): where the hub writes its out record
+        (the draft model's after the main model's: one readback a step). head_share: a model whose LM head weights this one reads (the
+        MTP draft model's are the backbone's).
         verify = R (an int, 4 or 8): a step runs R rows of the user at p .. p + R - 1 (DFlash2: a token and R - 1
         drafts); GDN states in R slots, the conv history a ring of single-row slots (streamer_common.hpp), the next
         step continues from row a at ring + 1 + a, slot (slot + a) % R (token_state).
@@ -1364,7 +1372,10 @@ class ResidentModel:
         # token_state(r0=[B, 5, <= HIDDEN]): the main model's residual h_0..h_3 after its last layer and E = fc_embedding(norm_e(e)))
         self.hc_fuse = hc.get("fuse") if hc is not None else None
         assert self.hc_fuse is None or self.hc_r0, "R7.2 (1): the fusion is the draft model's (hc r0)"
-        assert self.ple is None or (layers > PLE_LAYER and embed is None), "R2 D3: the PLE needs layer 1, and the host's e row (no feed)"
+        # (R7.2 (1)(B): the main model of the MTP loop takes its PLE e row from its own buffer, ple_ext)
+        self.feed_hc = hc is not None and embed is not None and bool(verify) and not rows
+        assert self.ple is None or (layers > PLE_LAYER and (embed is None or self.feed_hc)), \
+            "R2 D3: the PLE needs layer 1, and the host's e row (no feed but the MTP loop's)"
         if hc is not None:
             assert groups == 1 and fc is None and not rows and (B == 1 or (verify and B == 2 and R == 2)), \
                 "R2: batch-1 decode; R7.1(a): or a verify of 2 rows"
@@ -1574,8 +1585,12 @@ class ResidentModel:
             assert share._w_geo == self._w_geo, "share: another weight layout"
             self._keep, self.w_entries = share._keep, share.w_entries
             per_entry_mats = [[] for _ in per_entry_mats]
-        for (Kt, dt, _), (sb, _, _, _), cc, mats in zip(entries, geo, cols_of, per_entry_mats):
+        for e_, ((Kt, dt, _), (sb, _, _, _), cc, mats) in enumerate(zip(entries, geo, cols_of, per_entry_mats)):
             if share is not None:
+                continue
+            if e_ == len(entries) - 1 and mats and head_share is not None:  # (R7.2: the backbone's LM head tensor, no second copy)
+                assert head_share._w_geo[e_] == self._w_geo[e_] and head_share.w_entries[e_][0] is not None, "head_share: its LM head layout"
+                self.w_entries.append(head_share.w_entries[e_])
                 continue
             if not mats:
                 self.w_entries.append((None, 0, 1))
@@ -2129,12 +2144,15 @@ class ResidentModel:
             rope = rope_compact(sts[0].max_pos).view(np.int32)
             self.rope_t = dram_t(torch.from_numpy(rope.copy()), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, rep)
             # (rows mode: per launch, 16 B of out and 16 parameter words per row)
-            out_words, par_words = (4 * LR, 16 * LR) if rows else (16, 16)
+            out_words, par_words = (4 * LR, 16 * LR) if rows else (32 if self.feed_hc else 16, 16)  # (R7.2: + the draft's record)
             self._feed_io = lambda: (
                 dram_t(torch.zeros(1, out_words, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, rep),
                 dram_t(torch.zeros(1, par_words, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, rep),
             )
             self.out_t, self.params_t = self._feed_io()
+        self.ple_t = None
+        if self.feed_hc and self.ple is not None:  # (R7.2 (1)(B): the PLE e rows' own buffer, the host's each step: write_ple)
+            self.ple_t = dram_t(torch.zeros(1, d.Ht * 64 * B // 4, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, rep)
 
         # ---- optional timelines
         def ts_buf(grid_, count, words):
@@ -2812,6 +2830,9 @@ class ResidentModel:
                 ("hc_probe", HC_PROBE if B > 1 else 0),  # (R7.1 triage, streamer_common.hpp kHcProbe)
                 ("hc_r0", int(self.hc_r0)),  # (R7.2: the MTP draft model's starting residual, streamer_common.hpp kHcR0)
                 ("hc_fuse", int(self.hc_fuse is not None)),  # (R7.2 (1): its input fusion on device, kHcFuse, mlp_hub.cpp)
+                ("feed_hc", int(self.feed_hc)),  # (R7.2 (1)(B): the MTP loop's hub feed, mlp_hub.cpp feed_hc)
+                ("feed_h", int(self.feed_hc and self.hc_fuse is None)),  # (its main model's h to the draft, streamer_common.hpp kFeedH)
+                ("ple_ext", int(self.feed_hc and self.ple is not None)),  # (its PLE e row from the host's buffer, kPleExt)
                 *[(f"hc_dj_{k}", v) for k, v in zip(("kt", "sb", "pages", "page", "block"), (HC_DJ_KT, *block_geometry(HC_DJ_KT, PROJ_DT)))],
                 ("moe_shared", int(self.moe_shared)),  # (slice 2: + the shared expert, kMoeShared)
                 ("moe_router", int(self.moe_router)),  # (slice 3: the router on device, kMoeRouter)
@@ -3033,6 +3054,10 @@ class ResidentModel:
                             hc_wr += [self.ple_ring_t.buffer_address(), (PLE_SEG0 + i % 8) * 64 + 16 * (i // 8)]
                             hc_rr += [len(self.ple_cols[bank][j]), self.ple_wt.buffer_address(), 0, 1]
                             hc_rr += [self.ple_w_t.buffer_address(), self.ple_c_t.buffer_address(), self.ple_ring_t.buffer_address(), i]
+                        if self.ple is not None and self.feed_hc:  # (R7.2 (1)(B): the PLE e row's buffer, kPleExt)
+                            hc_rr += [self.ple_t.buffer_address()]
+                        if self.feed_hc and self.hc_fuse is None:  # (R7.2 (1)(B): streamer FEED_H_CORE writes h to the draft, kFeedH)
+                            hc_wr += [self.feed_peer.buffer_address() if i == FEED_H_CORE else 0]
                         if self.hc_fuse is not None:  # (R7.2 (1): the fusion units, streamer_reader / writer / compute.cpp kHcFuse)
                             ft = hc_fuse_tiles(i)
                             fw_ = sum(t_ << (8 * k) for k, t_ in enumerate(ft)) | (len(ft) << 24)
@@ -3089,8 +3114,10 @@ class ResidentModel:
                 hub_ct = [n, chip, HIDDEN * 2 * B, packet_bytes, rounds, S, SEM_GATHER, SEM_SLOTS]
                 hub_ct += [SEM_FLAG, int(lm_head or self.hc is not None), 1, 1, SEM_ADDR]
                 hub_ct += [int(self.feed), sts[0].max_pos, self.tok_words * 4, self.rope_off, 3 * 2048]
-                feed_kind = (2 if self.fc else 1) if self.feed and verify and not self.rows else 0
-                hub_ct += [feed_kind, TOK_X0 + (1 if self.fc else 2) * d.Ht * 64 * B, HIDDEN * 2, int(self.sample)]
+                feed_kind = (2 if self.fc or self.hc_fuse is not None else 1) if self.feed and verify and not self.rows else 0
+                # (the peer's rope offset: R7.2 (1)(B) the draft model's (h_0..h_3, E) after the main model's, its (x0, e) after the draft's)
+                peer_vecs = (5 if feed_kind == 1 else 2) if self.feed_hc else (1 if self.fc else 2)
+                hub_ct += [feed_kind, TOK_X0 + peer_vecs * d.Ht * 64 * B, HIDDEN * 2, int(self.sample)]
                 # taps: the hub round holding x after the tap's decoder layer
                 # (R2, hc: the taps name their hub round, 6 l + 0 .. 5: DJ_attn, x_in_attn, y_attn, DJ_mlp, x_in_mlp, y_mlp)
                 rounds_of = [r if self.hc is not None else 2 * r + 1 + int(self.fc) for r, _ in self.taps]
@@ -3104,7 +3131,7 @@ class ResidentModel:
                         tok_addr,
                         self.embed.buffer_address(),
                         self.rope_t.buffer_address(),
-                        sub["out"].buffer_address(),
+                        sub["out"].buffer_address() if feed_out is None else feed_out[0].buffer_address() + feed_out[1],
                         sub["params"].buffer_address(),
                     ]
                     if feed_kind:
@@ -3372,6 +3399,10 @@ class ResidentModel:
                 io += [self.cand_t, self.rope_t, sub["out"], sub["params"], self.embed]
                 if self.feed_peer is not None:
                     io.append(self.feed_peer)
+                if self.ple_t is not None:
+                    io.append(self.ple_t)
+                if feed_out is not None:  # (R7.2 (1)(B): the main model's out, this hub's record after its own)
+                    io.append(feed_out[0])
             if timeline:
                 io += [self.ts_t, self.hub_ts_t]
             io += [t for _, t in self.taps]
@@ -3416,9 +3447,14 @@ class ResidentModel:
         return t.permute(1, 2, 0, 3).reshape(2 * self.layers + 1, 4, self.d.n * HC_SLICE * TILE)
 
     @staticmethod
-    def tok_tensor(mesh, d, batch, fc=False):
-        """a zero token state tensor for a model of `batch` rows (fc: the MTP draft model)"""
-        words = (TOK_X0 + (2 if fc else 1) * d.Ht * 64 * batch + 3 * 2048 * batch) // 4
+    def tok_tensor(mesh, d, batch, fc=False, vectors=None):
+        """a zero token state tensor for a model of `batch` rows (fc: the MTP draft model). vectors (P1 R7.2 (1)(B), Flash-Next's MTP
+        loop): its hidden vectors — 2 the main model's (x0, the PLE's e), 5 the draft model's (h_0..h_3, E) — and with QSA in place the
+        block starts' rope tiles too (the model's tok_words)"""
+        if vectors is not None:
+            words = (TOK_X0 + vectors * d.Ht * 64 * batch + 3 * 2048 * batch * (2 if QSA_INPLACE else 1)) // 4
+        else:
+            words = (TOK_X0 + (2 if fc else 1) * d.Ht * 64 * batch + 3 * 2048 * batch) // 4
         return ttnn.from_torch(
             torch.zeros(1, words, dtype=torch.int32),
             dtype=ttnn.uint32,
@@ -3427,6 +3463,12 @@ class ResidentModel:
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
+
+    def token_words(self, x0, pos, ring=None, slot=0, words=None, prev=None, ple_e=None, r0=None):
+        """(R7.2 (1)(B)) token_state's bytes as numpy uint16 (one launch, no sub-batches): what a hub-fed step should find in the token state"""
+        if self.gdn_chunk:
+            words = {**(words or {}), TOK_PREV: 0xFFFFFFFF if prev is None else int(prev)}
+        return self._token_words(x0, pos, ring, slot, words, None, False, ple_e, r0)
 
     def token_state(self, x0, pos, ring=None, slot=0, words=None, prev=None, active=None, preserve=False, ple_e=None, r0=None):
         """host tensor of the token state: x0 [HIDDEN] at pos, or per user x0 [users, HIDDEN] at positions pos
@@ -3457,6 +3499,22 @@ class ResidentModel:
         if self.gdn_chunk:
             words = {**(words or {}), TOK_PREV: 0xFFFFFFFF if prev is None else int(prev)}
         return self._token_state(x0, pos, ring, slot, words, active, preserve, ple_e=ple_e, r0=r0)
+
+    def ple_host(self, ple_e):
+        """(P1 R7.2 (1)(B), ple_ext) the host tensor of the rows' PLE e rows [B, <= HIDDEN] for write_ple: the token state's second
+        vector's bytes"""
+        B = self.launch_rows
+        e = torch.zeros(B, HIDDEN)
+        pe = ple_e.float().reshape(-1, ple_e.shape[-1])
+        e[: pe.shape[0], : pe.shape[1]] = pe
+        words = np.zeros(HIDDEN * B, dtype=np.uint16)
+        words[:] = bf16_bits(tiny_order(e))
+        t = torch.from_numpy(words.view(np.int32).copy()).reshape(1, -1)
+        return ttnn.from_torch(t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh))
+
+    def write_ple(self, host):
+        """(R7.2 (1)(B)) the next step's PLE e rows (ple_host's tensor) into the model's own buffer: the MTP loop's one small write a step"""
+        ttnn.copy_host_to_device_tensor(host, self.ple_t)
 
     def token_state_rows(self, rows, preserve=False):
         """rows mode: the host token state of one launch from its active rows, rows = {row: (x0 [HIDDEN], pos)}
@@ -3974,6 +4032,15 @@ class ResidentModel:
         return snap
 
     def _token_state(self, x0, pos, ring, slot=0, extra=None, active=None, preserve=False, ple_e=None, r0=None):
+        words = self._token_words(x0, pos, ring, slot, extra, active, preserve, ple_e, r0)
+        t = torch.from_numpy(words.view(np.int32).copy()).reshape(1, -1)
+        return ttnn.from_torch(
+            t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
+        )
+
+    def _token_words(self, x0, pos, ring, slot=0, extra=None, active=None, preserve=False, ple_e=None, r0=None):
+        """the token state's bytes as bf16 / half words (numpy uint16), _token_state's (R7.2 (1)(B): the fed loop's check compares the
+        hubs' writes with them)"""
         B = self.launch_rows
         x0 = x0.reshape(B, -1)
         pos = [pos] if B == 1 and not isinstance(pos, (list, tuple)) else list(pos)
@@ -4033,10 +4100,7 @@ class ResidentModel:
                 # selects per row, from the last row's switch — the chip-split for a verify is (b2)(iii))
                 raise NotImplementedError(f"R7.1(b2): a verify step with the chip-split (more than {QSA_CS_MIN_BLOCKS} complete blocks) at {pos}")
             words[r0 + 3 * 1024 * B : r0 + 3 * 1024 * 2 * B] = rope_expand(self._rope[[p - p % QRATIO for p in pos]]).reshape(-1)
-        t = torch.from_numpy(words.view(np.int32).copy()).reshape(1, -1)
-        return ttnn.from_torch(
-            t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)
-        )
+        return words
 
     def hist_index(self):
         """(streamer row, element in the row's 32 x 32 slot, conv column of the chip's q | k | v columns) of

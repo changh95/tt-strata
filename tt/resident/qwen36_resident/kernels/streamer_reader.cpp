@@ -219,7 +219,15 @@ void kernel_main() {
     }
     if constexpr (kPle) {  // (R2 D3: the PLE's e row, the token state's second vector, for the PLE's K / V columns)
         cb_reserve_back(cb_ple_e, Ht);
-        noc_async_read(tok.get_noc_addr(0, kTokX0 + Ht * kTileBytes), get_write_ptr(cb_ple_e), Ht * kTileBytes);
+        if constexpr (kPleExt) {
+            // (R7.2 (1)(B): from its own DRAM buffer, the runtime arg after the PLE ones — hc_args below, + 12 + 8)
+            const uint32_t mc = kMoe ? get_arg_val<uint32_t>(39) : 1;
+            const uint32_t pe_arg = 35 + (kMoe ? 5 + 2 * mc + (kMoeShared ? 1 : 0) + (kMoeRouter ? 8 : 0) : 0) + 12 + 8;
+            const InterleavedAddrGen<true> pe{.bank_base_address = get_arg_val<uint32_t>(pe_arg), .page_size = Ht * kTileBytes};
+            noc_async_read(pe.get_noc_addr(0), get_write_ptr(cb_ple_e), Ht * kTileBytes);
+        } else {
+            noc_async_read(tok.get_noc_addr(0, kTokX0 + Ht * kTileBytes), get_write_ptr(cb_ple_e), Ht * kTileBytes);
+        }
     }
     // (R7.2 (1), kHcFuse: the vectors h_0..h_3 and E, 5 of them)
     constexpr uint32_t kR0Vectors = kHcFuse ? 5 : 4;

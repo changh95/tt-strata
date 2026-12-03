@@ -450,6 +450,13 @@ static_assert(!kHcR0 || (!kPle && groups == 1 && kNR > 1), "R7.2: the draft mode
 constexpr bool kHcFuse = kHcR0 && get_named_compile_time_arg_val("hc_fuse") != 0;
 constexpr uint32_t kHcFuseRounds = kHcFuse ? 4 : 0, kFuseSs0 = 80, cb_fuse_out = 38, kFuseOutPages = 16;
 static_assert(!kHcFuse || (kNR == 2 && Ht >= kFuseSs0 + 4 && 4 * 3 + 1 <= kFuseOutPages), "R7.2 (1): 2 rows, the ss tiles after x");
+// (P1 R7.2 (1)(B), the main model of the MTP loop) named arg feed_h: one streamer per chip (a writer runtime arg after the HC / PLE /
+// fusion ones: the draft model's token state, 0 elsewhere) copies the chip slice of the residual after the last layer — the bf16 state
+// views of the final mixer's write, branch b's kHcSlice tiny tiles — into the draft's vectors 0..3 (kHcFuse's h, at kTokX0 + (b Ht +
+// kHcSlice c) tiles); named arg ple_ext: the PLE's e row from a DRAM buffer of its own (a reader runtime arg after the PLE ones: the host
+// writes it each step, the hubs write the rest of the token state) instead of the token state's second vector
+constexpr bool kFeedH = kHc && get_named_compile_time_arg_val("feed_h") != 0;
+constexpr bool kPleExt = kPle && get_named_compile_time_arg_val("ple_ext") != 0;
 // (R7.1(a): a verify step's conv ring has 16 slots, position mod 16 — rejected rows never overwrite a slot the next step reads;
 // fn_hcb.PLE_RING)
 constexpr uint32_t kPleSeg0 = 80, kPleRr0 = 88, kPleRing = verify ? 16 : 9;

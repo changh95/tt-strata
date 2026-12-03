@@ -105,6 +105,63 @@ def fusion(e: torch.Tensor, R: torch.Tensor, fw: dict, eps: float = EPS) -> torc
     return hid + emb.unsqueeze(-2)
 
 
+TABLES = Path("/home/ttuser/experiments/strata/strata-data/tt-cache/caches")
+
+
+def embed_table(src) -> torch.Tensor:
+    """[VOCAB, 2560] bf16: the pack's token embedding as flashnext.embed rounds it (the main model's x0 rows; R7.2 (1)(B): the draft
+    hub's table for the main model's next x0)"""
+    import flashnext as F
+    return src.get(F.LM + "embed_tokens.weight").bfloat16()
+
+
+def te_table(src, fw: dict, tier: str = "Q2_0", root: Path = TABLES, chunk: int = 8192, log=print) -> torch.Tensor:
+    """[VOCAB, 2560] bf16: fusion_e of every token's embedding row (fp32, rounded to bf16 once) — the draft model's E by token id, the
+    main hub's table (R7.2 (1)(B)). Cached once under root / mtp-te-pack-<tier>-<pack identity>-<the fusion weights' hash> (te.pt and a
+    manifest), like the other resident caches."""
+    import hashlib
+    import time
+    h = hashlib.sha256()
+    for k in ("ne", "fe"):
+        h.update(fw[k].float().contiguous().numpy().tobytes())
+    d = Path(root) / f"mtp-te-pack-{tier}-{src.pack.identity()}-{h.hexdigest()[:12]}"
+    if (d / "te.pt").exists():
+        return torch.load(d / "te.pt", weights_only=True)
+    t0 = time.time()
+    E = embed_table(src)
+    out = torch.empty(E.shape[0], H, dtype=torch.bfloat16)
+    for i in range(0, E.shape[0], chunk):
+        out[i: i + chunk] = fusion_e(E[i: i + chunk].float(), fw).bfloat16()
+    d.mkdir(parents=True, exist_ok=True)
+    torch.save(out, d / "te.part")
+    (d / "te.part").rename(d / "te.pt")
+    (d / "manifest.json").write_text(json.dumps(dict(shape=list(out.shape), dtype="bfloat16", tier=tier, pack=src.pack.identity(),
+                                                     fusion_weights=h.hexdigest(), rows="fn_mtp.fusion_e(embed_table(src).float())",
+                                                     seconds=round(time.time() - t0, 1)), indent=1) + "\n")
+    log(f"te_table: {out.shape[0]} rows in {time.time() - t0:.0f} s -> {d}")
+    return out
+
+
+def te_check(src, fw: dict, te: torch.Tensor, ids) -> dict:
+    """rows ids of te against fusion_e of flashnext.embed's rows (the host fusion verify3 ran): max |diff| and bf16-exact rows"""
+    import flashnext as F
+    e = torch.stack([r[:H] for r in F.embed(src, list(ids))])
+    want = fusion_e(e, fw)
+    got = te[list(ids)].float()
+    wb = want.bfloat16().float()
+    return dict(max_abs=float((got - want).abs().max()), rel=_rel(got, want), rows=len(ids),
+                exact_bf16_rows=int(sum(torch.equal(got[k], wb[k]) for k in range(len(ids)))),
+                bf16_diff_elems=int((got != wb).sum()))  # (the table's fp32 sums in another order: a rounding flip here and there)
+
+
+def quarter_table(mesh, t: torch.Tensor):
+    """a [rows, 2560] bf16 table on the mesh as column quarters: chip c's DRAM tensor [rows, 640] (row-major, a 1280 B page a row) holds
+    columns 640 c .. — the hub reads its chip's slice of a row by id (mlp_hub.cpp feed_hc)"""
+    import ttnn
+    return ttnn.from_torch(t.bfloat16().contiguous(), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                           memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
+
+
 def mtp_weights(d, src: MtpSource | None = None, exact: bool = False) -> dict:
     """The MTP as a one-layer model's weights (ResidentModel / torch_step with layers = interval = 1): w (attn: its QSA mixer, out, mlp []),
     grs [(0, attn), (0, mlp)], final, lay (its fn_moe MoeLayer: router, shared expert, experts), fw (the fusion's)"""
@@ -164,11 +221,12 @@ def mtp_moe_device(mesh, lay) -> dict:
 
 
 def mtp_model(mesh, d, mw: dict, head: list, max_pos: int, moe: dict | None = None, timeline: bool = False, dump: bool = False,
-              fuse: bool = False):
+              fuse: bool = False, **feed):
     """The draft model (R7.2, the two-model route): one layer — the MTP's QSA mixer with its own caches, its MoE (moe: mtp_moe_device;
     None: fake routed experts, zeroed), its two GRs and final mixer — and the LM head (head: the backbone's per-chip weights); a verify of 2
     rows whose step starts from the fused residual (hc r0: token_state(r0=[2, 4, 2560])). fuse (R7.2 (1)): the fusion on device, from
-    token_state(r0=[2, 5, 2560]) = the backbone's residual h (4 branches) and fusion_e of the rows' tokens"""
+    token_state(r0=[2, 5, 2560]) = the backbone's residual h (4 branches) and fusion_e of the rows' tokens. feed (R7.2 (1)(B), the hub-fed
+    loop): ResidentModel's embed (the embedding's quarter table), tok, feed_peer (the main model's token state), feed_out, head_share"""
     import fn_moe as M
     from qwen36_resident.model import ResidentModel, State
     from r3_check import router_inputs
@@ -176,7 +234,7 @@ def mtp_model(mesh, d, mw: dict, head: list, max_pos: int, moe: dict | None = No
         moe = router_inputs(mesh, [mw["lay"]], M.live_ring_order(mesh), None)
     st = State(d, 0, 1, 0, max_pos, zero=True)
     return ResidentModel(mesh, d, dict(mw["w"], head=head), st, 1, 1, lm_head=True, verify=True, moe=moe, timeline=timeline,
-                         hc=dict(grs=mw["grs"], final=mw["final"], r0=True, dump=dump, fuse=mw["fw"] if fuse else None))
+                         hc=dict(grs=mw["grs"], final=mw["final"], r0=True, dump=dump, fuse=mw["fw"] if fuse else None), **feed)
 
 
 def _rel(a, b) -> float:

@@ -953,6 +953,21 @@ void kernel_main() {
         take_slots(hc_r0(layers));
         if constexpr (lm_head) {
             hc_rounds(hc_r0(layers), false);  // (R2 D2: the final mixer's rounds; x_in into cb_h, the LM head's input; the R dump in them)
+            if constexpr (kFeedH) {
+                // (R7.2 (1)(B): R after the last layer — the state views of the final mixer's write, done before its DJ pages — into the
+                // draft model's token state, this chip's slice of h_b; runtime arg after the HC, PLE and fusion ones)
+                const uint32_t feed_h = get_arg_val<uint32_t>(hc_args + 6 + (kPle ? 2 : 0));
+                if (feed_h) {
+                    const InterleavedAddrGen<true> peer{.bank_base_address = feed_h, .page_size = 64};
+                    for (uint32_t b = 0; b < 4; b++) {
+                        noc_async_write(
+                            cb_base(cb_hc_r16) + b * kHcRV * 2048,
+                            peer.get_noc_addr(0, kTokX0 + (b * Ht + kHcSlice * chip) * kTileBytes),
+                            kHcSlice * kTileBytes);
+                    }
+                    noc_async_write_barrier();
+                }
+            }
         } else {
             // the last block's y into R (compute's final write; its token page after it: the R dump)
             hc_ycopy();
