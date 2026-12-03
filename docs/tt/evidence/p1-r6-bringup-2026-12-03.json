@@ -179,5 +179,52 @@
   "r6_check compared fp32 vs bf16 images (68bf5dc2)",
   "the session's _prefill_chunked override dropped handoff= (64937db1)"
  ],
- "raw": "strata-data/probes/p1/r6-s1-idle-pack32.*, r6-s2-handoff-fix4.*, r6-s3-request-fix4.*"
+ "raw": "strata-data/probes/p1/r6-s1-idle-pack32.*, r6-s2-handoff-fix4.*, r6-s3-request-fix4.*",
+ "serving_resident": {
+  "config": "run-configs/t2-qwen-pack-resident.json (make_run_config --decode resident: 131,072 allocated, slabs 2048/1024/512, demo levers incl. buckets, pack Q2_0, MTP off, KCB 32 engine default, replay gate report until resident records exist)",
+  "smoke": "smoke-resident: start (READY 131008, 176 s), bitexact (json and chat 96-token repeats identical), stop (cancel 0.08 s), errors (vocab, over-context), quit (exit 0, chips free): ok",
+  "speed_table_s12": {
+   "prompt_tok_s": {
+    "1K": [
+     1731,
+     1734
+    ],
+    "4K": [
+     2160,
+     2167
+    ],
+    "32K": [
+     2343,
+     2348
+    ]
+   },
+   "output_tok_s": {
+    "1K": [
+     117.7,
+     118.0
+    ],
+    "4K": [
+     107.3,
+     107.5
+    ],
+    "32K": [
+     94.0,
+     95.8
+    ]
+   },
+   "startup_s": 176
+  },
+  "against_demo_mtp4_at_131k (s11-qb-131k)": {
+   "output_tok_s": "50-60",
+   "prompt_tok_s": {
+    "1K": "1733-1780",
+    "4K": "2102-2109",
+    "32K": "2259-2265"
+   }
+  },
+  "against the stop line": "prompt 1K passes (1,731 vs 1,578), 4K 45%, 32K 41%; output 94-118 vs 170 (55-69%): MTP on the resident (R7) is next",
+  "replay": "replay=FAIL 3/13 against the demo path's records (gate report, expected): the resident's own records are made next",
+  "thermal": "start 48.5 C, max 65.5 C, AICLK 1300-1350 MHz",
+  "raw": "strata-data/probes/p1/smoke-resident.json, s12-resident.json"
+ }
 }
