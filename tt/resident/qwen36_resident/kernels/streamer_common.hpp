@@ -427,6 +427,11 @@ constexpr uint32_t cb_ple_c = 32, cb_ple_kv = 33, cb_ple_w = 34, cb_ple_p = 35, 
 constexpr uint32_t cb_ple_out = 38, kPleOutPages = 5;
 // (debug, named arg ple_debug: 1 = the PLE's R update computed but not stored, its conv rows not stored)
 constexpr bool kPleDebug = get_named_compile_time_arg_val("ple_debug") != 0;
+// (R7.1 triage, NR > 1 only; model.py HC_PROBE / HC_WMODE) named arg hc_probe: 1 = each up streamer sends, instead of its x_in tile, the
+// post-op stage j % 6 of branch 0 (0 x_in, 1 Rs_0, 2 g_0 R16_0,j, 3 W_0, 4 W_0 after cb_hc_S, 5 G_0); named arg hc_wmode: 1 = W_b's row
+// scales as hc_write's (sum_u r_u,b U_u, whole-tile SFPU ops) instead of the e_u tiles and row ops
+constexpr uint32_t kHcProbe = get_named_compile_time_arg_val("hc_probe");
+constexpr uint32_t kHcWMode = get_named_compile_time_arg_val("hc_wmode");
 // (R7.1(a): a verify step's conv ring has 16 slots, position mod 16 — rejected rows never overwrite a slot the next step reads;
 // fn_hcb.PLE_RING)
 constexpr uint32_t kPleSeg0 = 80, kPleRr0 = 88, kPleRing = verify ? 16 : 9;

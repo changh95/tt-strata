@@ -267,6 +267,10 @@ def ple_view_rows(v, nr):
     return out.reshape(rv, 1024)
 PLE_L1 = 96 * 64 + 4 * 64 + 4 * 64 + 3 * 64 + 5 * 64
 PLE_DEBUG = int(os.environ.get("RESIDENT_PLE_DEBUG", "0"))  # (triage: 1 = the PLE's R update and conv-row store not stored)
+# (R7.1 triage, NR > 1 builds only — the batch-1 code is unchanged: streamer_common.hpp kHcProbe / kHcWMode) RESIDENT_HC_PROBE=1: the up
+# streamers send post-op stage j % 6 instead of x_in (r2_check verify2 --taps reads them); RESIDENT_HC_WMODE=1: W_b's row scales as hc_write's
+HC_PROBE = int(os.environ.get("RESIDENT_HC_PROBE", "0"))
+HC_WMODE = int(os.environ.get("RESIDENT_HC_WMODE", "0"))
 SIZE_OS_KERNELS = ("streamer_reader.cpp", "streamer_writer.cpp", "streamer_compute.cpp")
 SIZE_OS_ENV = os.environ.get("RESIDENT_SIZE_OS")  # ("1": also without hc; "0": not even with hc)
 # (P1, KCB budget: RESIDENT_SIZE_OS may also name the streamer kernels built for size, e.g. "writer" or "reader,writer" — the others O3;
@@ -2753,6 +2757,8 @@ class ResidentModel:
                 ("hc", int(self.hc is not None)),  # tt-strata P1 R2 (streamer_common.hpp kHc, mlp_hub.cpp)
                 ("ple", int(self.ple is not None)),  # (R2 D3: the PLE, streamer_common.hpp kPle, mlp_hub.cpp)
                 ("ple_debug", PLE_DEBUG if self.ple is not None else 0),  # (triage, streamer_common.hpp kPleDebug)
+                ("hc_probe", HC_PROBE if B > 1 else 0),  # (R7.1 triage, streamer_common.hpp kHcProbe)
+                ("hc_wmode", HC_WMODE if B > 1 else 0),
                 *[(f"hc_dj_{k}", v) for k, v in zip(("kt", "sb", "pages", "page", "block"), (HC_DJ_KT, *block_geometry(HC_DJ_KT, PROJ_DT)))],
                 ("moe_shared", int(self.moe_shared)),  # (slice 2: + the shared expert, kMoeShared)
                 ("moe_router", int(self.moe_router)),  # (slice 3: the router on device, kMoeRouter)

@@ -1412,16 +1412,32 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
         // W_b = (g_b R16_b,j) Rs_b -> cb_hc_S pages 0..3 (DEST 0 Rs_b, 1 R16, 2 g)
         cb_wait_front(cb_hc_g, 4);
         cb_reserve_back(cb_hc_S, 4);
+        const uint32_t stage = kHcProbe ? j % 6 : 0;  // (hc_probe: this streamer's stage, branch 0)
         for (uint32_t b = 0; b < 4; b++) {
             tile_regs_acquire();
-            for (uint32_t u = 0; u < kNR; u++) {
-                hc_copy_from(cb_hc_r16t);
-                copy_tile(cb_hc_r16t, kHcEuPage * kHcTpv + u, u == 0 ? 0 : 1);
+            if constexpr (kHcWMode == 1) {
+                // (hc_wmode 1) Rs_b as hc_write's Av_b: sum_u r_u,b U_u (32 x 32, row R: r_{R mod NR, b}), whole-tile ops
+                hc_copy_from(cb_hc_r16);
                 binop_with_scalar_tile_init();
-                hc_row_mul_s(u == 0 ? 0 : 1, r[4 * u + b]);
-                if (u > 0) {
-                    add_binary_tile_init();
-                    hc_row_add(0, 1, 0);
+                for (uint32_t u = 0; u < kNR; u++) {
+                    copy_tile(cb_hc_r16, kHcUPage + u, u == 0 ? 0 : 1);
+                    mul_unary_tile(u == 0 ? 0 : 1, r[4 * u + b]);
+                    if (u > 0) {
+                        add_binary_tile_init();
+                        add_binary_tile(0, 1, 0);
+                        binop_with_scalar_tile_init();
+                    }
+                }
+            } else {
+                for (uint32_t u = 0; u < kNR; u++) {
+                    hc_copy_from(cb_hc_r16t);
+                    copy_tile(cb_hc_r16t, kHcEuPage * kHcTpv + u, u == 0 ? 0 : 1);
+                    binop_with_scalar_tile_init();
+                    hc_row_mul_s(u == 0 ? 0 : 1, r[4 * u + b]);
+                    if (u > 0) {
+                        add_binary_tile_init();
+                        hc_row_add(0, 1, 0);
+                    }
                 }
             }
             hc_copy_from(cb_hc_r16t);
@@ -1429,13 +1445,27 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
             hc_copy_from(cb_hc_g);
             copy_tile(cb_hc_g, b, 2);
             mul_binary_tile_init();
-            hc_row_mul(1, 2, 1);
-            hc_row_mul(1, 0, 1);
+            if constexpr (kHcWMode == 1) {
+                mul_binary_tile(1, 2, 1);
+                if (!(kHcProbe && b == 0 && stage == 2)) {
+                    mul_binary_tile(1, 0, 1);
+                }
+            } else {
+                hc_row_mul(1, 2, 1);
+                if (!(kHcProbe && b == 0 && stage == 2)) {
+                    hc_row_mul(1, 0, 1);
+                }
+            }
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_hc_S);
             pack_init(cb_hc_S);
             pack_tile<true>(1, cb_hc_S, b);
+            if (kHcProbe && b == 0 && stage >= 1 && stage <= 3) {  // (Rs_0 in DEST 0; g R16 or W_0 in DEST 1)
+                pack_reconfig_data_format(cb_hc_out);
+                pack_init(cb_hc_out);
+                pack_tile(stage == 1 ? 0 : 1, cb_hc_out);
+            }
             tile_regs_release();
         }
         cb_push_back(cb_hc_S, 4);
@@ -1458,19 +1488,23 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
         for (uint32_t b = 0; b < 4; b++) {
             copy_tile(cb_hc_S, b, 4 + b);
         }
-        mul_binary_tile_init();
-        for (uint32_t b = 0; b < 4; b++) {
-            hc_row_mul(b, 4 + b, b);
-        }
-        add_binary_tile_init();
-        for (uint32_t b = 1; b < 4; b++) {
-            hc_row_add(0, b, 0);
+        if (!(kHcProbe && stage >= 4)) {  // (hc_probe 4, 5: W_0 as unpacked in DEST 4, G_0 in DEST 0, unmultiplied)
+            mul_binary_tile_init();
+            for (uint32_t b = 0; b < 4; b++) {
+                hc_row_mul(b, 4 + b, b);
+            }
+            add_binary_tile_init();
+            for (uint32_t b = 1; b < 4; b++) {
+                hc_row_add(0, b, 0);
+            }
         }
         tile_regs_commit();
         tile_regs_wait();
-        pack_reconfig_data_format(cb_hc_out);
-        pack_init(cb_hc_out);
-        pack_tile(0, cb_hc_out);
+        if (!(kHcProbe && stage >= 1 && stage <= 3)) {
+            pack_reconfig_data_format(cb_hc_out);
+            pack_init(cb_hc_out);
+            pack_tile(kHcProbe && stage == 4 ? 4 : 0, cb_hc_out);
+        }
         tile_regs_release();
         cb_pop_front(cb_hc_Lf, 1);
         cb_pop_front(cb_hc_S, 4);
