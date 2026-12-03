@@ -1619,5 +1619,23 @@
   },
   "reading": "same step time as R4.3e; the finer marks show the KV reads take ~6 us at every length, and the earlier 'kv_read 38 us' at long context is the wait for the leader's list (selection -> list: 1.6 us at 2K, 30 us at 131K). Remaining long-context costs scale with the blocks: scores, selection rounds, list assembly",
   "raw": "strata-data/probes/p1/r0/r43f-*"
+ },
+ "r43d_chip_split_after_fix": {
+  "what": "R4.3d chip-split QSA scoring with the 64 B-aligned token reads (aec2ae49), without the hang probe; RESIDENT_QSA_CHIPSPLIT=1, KCB 48, O3, QSA in place, pinned tt-metal; every run started below 50 C",
+  "correctness_r43d_qsa12b": "12 steps from P=32769 (real layer 3 + PLE + 8K head): steps 0-1 complete 8192 (split off), steps 2-11 complete 8193-8195 (split on); the 4 chips' top-512 lists equal, nothing missing or extra against the reference, overlap vs LoFi 0.982-0.994, argmax = LoFi reference at every step",
+  "ties_r43d_tieb": "4 steps from P=33000 with 600 tied blocks at the threshold split 300/300 across chips 1|2: lists equal on all chips, nothing missing or extra",
+  "timing_48_layers_ms": {
+   "131K split off": 9.065,
+   "131K split on": 8.324,
+   "262K split off": 10.201,
+   "262K split on": 8.792
+  },
+  "qsa_layer_end_us_131K": {
+   "split off (chunk partial)": 156.73,
+   "split on": 93.63
+  },
+  "reading": "the split saves 0.74 ms (131K) and 1.41 ms (262K) per step; it turns on from 8,193 complete blocks (P > 32,771), so decode after a 32K prompt uses it too. Default still off: the R6 serving build's L1 arena has no room for it yet (to be scoped)",
+  "thermal": "max 56.5 C, AICLK 1350 MHz",
+  "raw": "strata-data/probes/p1/r0/r43d-{qsa12b,tieb,t131kb,t131kb-off,t262kb,t262kb-off}.* (queue85)"
  }
 }
