@@ -492,3 +492,22 @@ r7_reduced_draft_vocab, r7_mixer_by_type, resident_mtp_serving_default).
   RP0 (measurements) started. Prompt is 43% / 40% of the stop line at 4K / 32K.
 - **Lessons from a bare-metal QB2 engine** (`docs/tt/qb2-regen-lessons.md`): 15 principles with our measured costs and their DeepSeek
   relevance; no code or mechanism of that engine is adopted (owner).
+
+## 2026-12-03 (late): the QSA selection off the serial path (+20% output at 32K); two decode deltas reverted on the gates; prefill RP0 done
+Evidence: `docs/tt/evidence/p1-r6-bringup-2026-12-03.json` (r7cs_threshold_and_selection_probe, r7sel3_dense_selection,
+speed_table_s17_r7sel3), `docs/tt/evidence/p1-prefill-rp0-2026-12-04.json`, `docs/incidents/2026-12-03.md` (incident 3).
+- **QSA selection:** a probe found that ~83 of the ~104 us per row per QSA layer at 32K was the leader core's serial sum of the
+  slots' round-2 histograms (the chip-split helps little and its threshold stays 8,192). The dense round 2 (slots send suffix counts,
+  sum them by bin in parallel; the leader bisects) first hung the device in the serving smoke (incident 3: the workers' writers issued
+  NOC reads in two-NOC mode; reverted, chips reset). The fixed version (55d61580, writes only) passed a sparse -> dense -> sparse
+  repro, lists equal on all chips, and both serving gates bit-identical. Leader round 2: 83 -> 8 us; 32K step 9.40 -> 8.52 ms (1 row),
+  14.25 -> 12.66 ms (2 rows).
+- **Serving speed table s17** (resident-mtp, 131K, KCB 40): output 141.8 / 140.2, 132.7 / 139.7, 127.0 / 136.9 tok/s at 1K / 4K /
+  32K (s15: 142.0 / 140.7, 126.0 / 133.1, 105.9 / 112.5), the same tokens as s15 on all six streams; prompt unchanged (1.62K /
+  2.06K / 2.26K). Against the stop line (output 170): 83% / 80% / 78%.
+- **Lever (1), the HC write split** (bit-identical on R6): reverted (7aa8880f) because the fed main's streamer program overflowed KCB
+  40 by 144 B on the device; the fake-mesh size check had left out runtime args, semaphores and CB config. It returns with a size
+  check calibrated on that failure.
+- **Prefill RP0:** the gate passes (SP <-> TP switches 29.6 ms per slab in bfp8, projections 177 TFLOPS); one 2048-row slab at
+  context 0 is 833 ms, of which the MoE is 368 ms (44%), layout ops 187 ms, collectives 142 ms, matmuls 57 ms. RP1 (the slab MoE,
+  version 0) is written and queued for the device; the ring fabric measurement is approved (owner) and being written.

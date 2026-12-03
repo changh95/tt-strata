@@ -1164,5 +1164,72 @@
   "argmax_eq_stream_next": "equal off / on at every point (0.531 / 0.547 / 0.547)",
   "reading": "the selection's cost is the leader's serial round-2 merge (~83 us of ~104 us per row per QSA layer at 32K), not the block count: a quarter of the blocks per chip leaves ~69 us. The split wins only at 32K and by 0.1 ms (1-row only; a 2-row verify keeps it off), so the threshold stays 8,192. Next (c): a round-2 merge whose serial part is O(bins) and runs in parallel, the two verify rows on different cores; ~0.9 ms per 1-row and ~1.8-2.0 ms per 2-row step at 32K if the merge drops to ~10 us",
   "raw": "strata-data/probes/p1/r0/r7cs-* (queue120, queue121; r7cs-acc failed on the host: QSA debug readers off)"
+ },
+ "r7sel3_dense_selection": {
+  "what": "55d61580 (r3-moe's r7sel3 f440de26): the QSA selection's round 2 dense with no NOC reads on the workers' writers (incident 3's fix); queue129 / 129b",
+  "repro": "rep-a: tpot rows 1, 16 sparse steps from 4200 on the 48-layer model (12 sparse QSA layers a launch, the pattern that hung r7sel); rep-b / rep-c: --pos-schedule 4200:8,100:8,4200:8 (sparse -> dense -> sparse in one process) rows 1 / 2: all finished (900 s KILL caps unused)",
+  "lists_equal": "r2_check device: split off 12/12, split on at 1,024 blocks 12/12, ties at 33K 4/4 steps (all chips)",
+  "gates": "smoke-r7sel2-res (t2-qwen-pack-resident.json): replay 13/13 records identical, document's sparse decode included; smoke-r7sel2-mtp (the serving default): its records 13/13 identical",
+  "selection_32K_1row_us": {
+   "before (r7cs-sel-32k-r1)": {
+    "r2_sent": 28.65,
+    "t_in": 111.75,
+    "selection": 116.36
+   },
+   "after (r7sel2-sel-32k-r1)": {
+    "r2_sent": 27.08,
+    "sums_sent": 32.04,
+    "t_in": 35.03,
+    "selection": 39.69
+   }
+  },
+  "leader_round2_us": "83.1 -> 8.0 per row per QSA layer at 32K (1 row); 82.5 -> 8.6 (2 rows)",
+  "tpot_ms_32K": {
+   "rows 1": [
+    9.395,
+    8.52
+   ],
+   "rows 2 (SEL_TS build)": [
+    14.247,
+    12.658
+   ]
+  },
+  "raw": "strata-data/probes/p1/r0/r7sel2-* (queue129, queue129b)"
+ },
+ "speed_table_s17_r7sel3": {
+  "what": "the serving speed table at 55d61580 (resident-mtp, K = 1, 131,072 allocated, KCB 40, records required: t2-qwen-pack-resident-mtp.json); engine_speed.py, code-review prompts, 256 generated, s15's method",
+  "prompt_tok_s": {
+   "1K": [
+    1617.1,
+    1621.5
+   ],
+   "4K": [
+    2059.5,
+    2064.4
+   ],
+   "32K": [
+    2254.9,
+    2259.9
+   ]
+  },
+  "output_tok_s": {
+   "1K": [
+    141.82,
+    140.24
+   ],
+   "4K": [
+    132.67,
+    139.72
+   ],
+   "32K": [
+    126.95,
+    136.85
+   ]
+  },
+  "against_s15": "output 1K unchanged (dense steps: no selection); 4K +5% (126.0 / 133.1 -> 132.7 / 139.7); 32K +20% / +22% (105.9 / 112.5 -> 127.0 / 136.9); prompt unchanged",
+  "tokens_vs_s15": "all six streams' 256 tokens identical to s15's; drafts accepted / offered identical",
+  "thermal": "start 49.96 C, max 66.5 C, AICLK 1350 MHz under load",
+  "stop_line": "output 170: 83% / 80% / 78% at 1K / 4K / 32K (means 141.0 / 136.2 / 131.9)",
+  "raw": "strata-data/probes/p1/s17-mtp-131k.{json,out,thermal.jsonl}"
  }
 }
