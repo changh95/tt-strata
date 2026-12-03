@@ -463,10 +463,27 @@ void kernel_main() {
         cb_wait_front(cb_hc_out, 1);
         const uint32_t slot = hc_slot(round);
         if (hc_up_j != 0xFFFFFFFF) {
+#ifdef HC_PROBE_LO  // (R7.1 triage, hc_probe 2: L, O, S_i chunks from L1, streamer_common.hpp kHcProbe; model.py's define)
+            {
+                const uint32_t t = kHcSlice * chip + hc_up_j;
+                uint32_t src = get_read_ptr(cb_hc_out);
+                if (t < 16) {
+                    src = cb_base(cb_hc_r16) + kHcLPage * 2048 + t * kTileBytes;
+                } else if (t < 32) {
+                    src = cb_base(cb_hc_Lf) + (t - 16) * kTileBytes;
+                } else if (t < 72) {
+                    const uint32_t i = (t - 32) / 10, k = (t - 32) % 10;
+                    const uint32_t off = k < 3 ? 2048 + 128 * k : k < 6 ? 3072 + 128 * (k - 3) : k < 8 ? 256 + 128 * (k - 6) : 1280 + 128 * (k - 8);
+                    src = cb_base(cb_hc_S) + i * 4096 + off;
+                }
+                noc_async_write(src, get_noc_addr(hub_x, hub_y, slot + (kHcSlice * chip + hc_up_j) * kTileBytes), kTileBytes);
+            }
+#else
             noc_async_write(
                 get_read_ptr(cb_hc_out),
                 get_noc_addr(hub_x, hub_y, slot + (kHcSlice * chip + hc_up_j) * kTileBytes),
                 kTileBytes);
+#endif
         }
         if (hc_zero) {
             constexpr uint32_t kZ = 32 - kHcSlice;

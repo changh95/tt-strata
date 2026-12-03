@@ -432,7 +432,11 @@ constexpr uint32_t cb_ple_out = 38, kPleOutPages = 5;
 // (debug, named arg ple_debug: 1 = the PLE's R update computed but not stored, its conv rows not stored)
 constexpr bool kPleDebug = get_named_compile_time_arg_val("ple_debug") != 0;
 // (R7.1 triage, NR > 1 only; model.py HC_PROBE) named arg hc_probe: 1 = each up streamer sends, instead of its x_in tile, the post-op
-// stage j % 6 of branch 0 (0 x_in, 1 Rs_0, 2 g_0 R16_0,j, 3 W_0, 4 W_0 after cb_hc_S, 5 G_0)
+// stage j % 6 of branch 0 (0 x_in, 1 Rs_0, 2 g_0 R16_0,j, 3 W_0, 4 W_0 after cb_hc_S, 5 G_0); 2 = the writer sends 128 B of L1 instead:
+// gather tile t = 20 chip + j: t < 16 L's tiny tile t (cb_hc_r16 page kHcLPage, as G reads it), t < 32 O's tiny tile t - 16 (the
+// post-op's O = sum_i S_i T_i before the gate, bf16 in cb_hc_Lf), t < 72 S_i's chunk (t - 32) % 10 of i = (t - 32) / 10 (fp32 cb_hc_S
+// page i, kept: no W packed): bytes 2048 + 128 k (k < 3: face 2 rows 0..5), 3072 + 128 (k - 3) (face 3 rows 0..5), 256 + 128 (k - 6)
+// (face 0 rows 4..7), 1280 + 128 (k - 8) (face 1 rows 4..7); t >= 72 x_in as usual
 constexpr uint32_t kHcProbe = get_named_compile_time_arg_val("hc_probe");
 // (R7.1(a): a verify step's conv ring has 16 slots, position mod 16 — rejected rows never overwrite a slot the next step reads;
 // fn_hcb.PLE_RING)

@@ -2789,6 +2789,9 @@ class ResidentModel:
                     else (SIZE_OS_ENV == "1" or (self.hc is not None and SIZE_OS_ENV != "0")) and src in SIZE_OS_KERNELS
                 )
                 defines = list(defines) + ([("RESIDENT_SIZE_OS", "1")] if size_os else [])
+                # (R7.1 triage, hc_probe 2: the writer's gather send reads L / O / S_i from L1, streamer_writer.cpp; a define, so that no
+                # other build's writer changes)
+                defines = list(defines) + ([("HC_PROBE_LO", "1")] if HC_PROBE == 2 and src == "streamer_writer.cpp" else [])
                 return ttnn.KernelDescriptor(
                     kernel_source=KDIR + src,
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
