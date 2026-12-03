@@ -344,6 +344,58 @@ def _maxn(a, b, scale) -> float:
     return round(float((a.float() - b.float()).abs().max() / (scale.float().pow(2).mean().sqrt() + 1e-30)), 6)
 
 
+def read_tap_rows(mesh, t, rows: int) -> torch.Tensor:
+    """a hub tap's first `rows` rows [rows, HIDDEN] (a verify step's NR rows: row u of every batch x 32 tile, mlp_hub.cpp write_tap)"""
+    import ttnn
+    from qwen36_resident.common import HIDDEN
+    return ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=-1)).float().reshape(-1, HIDDEN)[:rows]
+
+
+def verify_round_checks(R_dev: torch.Tensor, taps: dict, grs: dict, L: int, ple: bool, refs: list) -> dict:
+    """(R7.1) round_checks for NR rows (fn_hcb's device scheme): per half of layer L, from the device's own inputs — the DJ round (fn_hcb
+    dj_round of R_dev's rows) against the DJ tap, x_in (post_rows of R_dev and the DJ tap) against the gather tap, the write (R_dev[h] +
+    a . bf16(y tap)) against R_dev[h + 1] — and every tapped stage against the per-row references' own (refs[u].log: P, ss, x, a, y)."""
+    import fn_hcb as HB
+    nr = R_dev.shape[1]
+
+    def vec(t):
+        v = HB.Vec(3 * nr, nr)
+        for k in range(t.shape[1] // 32):
+            v.put(k, t[:, 32 * k: 32 * k + 32])
+        return v
+    out = {}
+    for half, block in enumerate(("attn", "mlp")):
+        h, r0, gw = 2 * L + half, hc_r0(L, ple) + 3 * half, grs[(L, block)]
+        R = R_dev[h]
+        reads = [[e for e in rf.log if e["kind"] == "read" and e["l"] == L][half] for rf in refs]
+        y_ref = [[e for e in rf.log if e["kind"] == "write"][h]["y"] for rf in refs]
+        res = {}
+        if r0 in taps:
+            v_dev = vec(taps[r0])
+            P_dev, ss_dev = HB.dj_unpack_rows(v_dev, nr)
+            P_cpu, ss_cpu = HB.dj_unpack_rows(HB.dj_round(R, gw, nr), nr)
+            res["DJ"] = dict(P_rel=[_rel(P_dev[u], P_cpu[u]) for u in range(nr)], ss_rel=[_rel(ss_dev[u], ss_cpu[u]) for u in range(nr)],
+                             P_rel_vs_ref=[_rel(P_dev[u], reads[u]["P"]) for u in range(nr)],
+                             ss_rel_vs_ref=[_rel(ss_dev[u], reads[u]["ss"]) for u in range(nr)])
+            x_cpu, a_cpu, _, r_cpu, _ = HB.post_rows(R, v_dev, gw, nr, tf32=True)
+            res["a"] = dict(cpu=[[round(float(v), 5) for v in a_cpu[u]] for u in range(nr)] if a_cpu is not None else None,
+                            ref=[[round(float(v), 5) for v in reads[u]["a"]] for u in range(nr)] if reads[0]["a"] is not None else None)
+            if r0 + 1 in taps:
+                x_dev = taps[r0 + 1][:, :2560]
+                res["x_in"] = dict(rel=[_rel(x_dev[u], x_cpu[u]) for u in range(nr)], rel_vs_ref=[_rel(x_dev[u], reads[u]["x"]) for u in range(nr)],
+                                   per_chip=[[_rel(x_dev[u, 640 * c: 640 * c + 640], x_cpu[u, 640 * c: 640 * c + 640]) for c in range(4)]
+                                             for u in range(nr)],
+                                   pad_max=float(taps[r0 + 1][:, 2560:].abs().max()))
+            if r0 + 2 in taps and a_cpu is not None:
+                y = HB.bf16(taps[r0 + 2][:, :2560])
+                want = HB.write_rows(R, a_cpu, y)
+                res["y"] = dict(rel_vs_ref=[_rel(y[u], y_ref[u]) for u in range(nr)])
+                res["write"] = dict(rel=[_rel(R_dev[h + 1][u], want[u]) for u in range(nr)],
+                                    per_branch_chip=[per_chip_branch(R_dev[h + 1][u], want[u]) for u in range(nr)])
+        out[f"layer {L} {block}"] = res
+    return out
+
+
 def per_chip_branch(got, want) -> list:
     """[branch][chip] rel of R [4, 2560] (chip c: columns [640 c, 640 c + 640))."""
     return [[_rel(got[b, 640 * c:640 * c + 640], want[b, 640 * c:640 * c + 640]) for c in range(4)] for b in range(4)]
@@ -538,21 +590,28 @@ def verify2(ns) -> dict:
                 out = x.clone()
                 out[:M.H] += y
                 return out
+        # (--taps: the hub taps layer --tap-layer's 5 rounds — its mixer half's DJ round, x_in and y, its MLP half's DJ round and x_in
+        # (D3: the PLE round first at layer 1) — on both models, B rows each: verify_round_checks localizes the first wrong stage)
+        TL = ns.tap_layer if getattr(ns, "taps", False) else None
+        rounds = ([6] if ple and TL == 1 else []) + [hc_r0(TL, ple) + k for k in range(5)] if TL is not None else []
+        taps = [(r, tap_tensor(mesh)) for r in rounds[:5]]
+        one_taps = [(r, tap_tensor(mesh)) for r in rounds[:5]]
         model = ResidentModel(mesh, d, w, st, layers, interval, lm_head=bool(V), verify=True, moe=moe,
-                              hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd))
+                              hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd, taps=taps))
         # (R7.1: the 1-row decode beside it, the same weights and MoE tensors, fed the accepted tokens only: each verify row must equal
         # its 1-row step bit for bit — row 0 the step at p, row 1 (an accepted draft) the step at p + 1)
         # (--alone: the verify model only — incident 2026-12-03 (2) splits its two suspects: the 2-row path, two programs on one mesh)
         one = None if getattr(ns, "alone", False) else ResidentModel(
             mesh, d, w, State(d, len(inp.gdn_layers), 1, 0, ns.max_pos, zero=True), layers, interval,
-            lm_head=bool(V), moe=moe, hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd))
+            lm_head=bool(V), moe=moe, hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd, taps=one_taps))
         exact = dict(rows=[0, 0], equal=[0, 0])
 
         def one_step(q):
             one.step(one.token_state(x0s[q], q, ple_e=es[q] if ple else None))
             ttnn.synchronize_device(mesh)
             lg1 = one.logits().reshape(d.n, -1)[:, : d.vocab_chip].reshape(-1) if V else None
-            return one.hc_r(), lg1, (int(one.argmax()) if V else None)
+            tv1 = {r: read_tap_rows(mesh, t, 1)[0] for r, t in one_taps}
+            return one.hc_r(), lg1, (int(one.argmax()) if V else None), tv1
         print(f"verify2: built in {time.time() - t0:.1f} s", flush=True)
         ref = copy.deepcopy(st)
         hc = fn_hc.HcRef(inp.grs, final=inp.final, ple_d3=inp.pd)
@@ -576,6 +635,9 @@ def verify2(ns) -> dict:
             ttnn.synchronize_device(mesh)
             row = dict(step=step, p=p, tokens=[ids[p], ids[p + 1]], ring=ring, slot=slot)
             R_dev = model.hc_r()  # [halves, 2, 4, 2560]
+            tv = {r: read_tap_rows(mesh, t, 2) for r, t in taps}
+            if tv:
+                row["rounds"] = verify_round_checks(R_dev, tv, inp.grs, TL, ple, hcs)
             for k in range(2):
                 want = hcs[k].halves()
                 row[f"R_rel_row{k}"] = [round(_rel(R_dev[h, k], want[h]), 5) for h in range(min(len(want), R_dev.shape[0]))]
@@ -590,7 +652,10 @@ def verify2(ns) -> dict:
                 a = 1
             # (bit equality per row against the 1-row decode: every half's R dump, the logits, the argmax)
             for k in range(1 + a if one is not None else 0):
-                R1, lg1, am1 = one_step(p + k)
+                R1, lg1, am1, tv1 = one_step(p + k)
+                if tv:  # (the tapped rounds, row k against the 1-row model's: bit equality and rel)
+                    row[f"taps_vs_1row_row{k}"] = {r: dict(equal=bool(torch.equal(tv[r][k], tv1[r])), rel=_rel(tv[r][k], tv1[r]))
+                                                   for r in tv}
                 # (the 1-row model's own numbers against the same reference: is the 1-row decode right in this process)
                 want = hcs[k].halves()
                 row[f"one_R_rel_row{k}"] = [round(_rel(R1[h], want[h]), 5) for h in range(min(len(want), R1.shape[0]))]
@@ -1445,6 +1510,7 @@ def main(argv=None) -> int:
     ap.add_argument("--grid-x", type=int, default=11, help="host-build / --fake: the fake mesh's logical grid width")
     ap.add_argument("--router", action="store_true", help="timing: R2 D4, the pack layers' router on device (r3_check timing --router's skeleton)")
     ap.add_argument("--moe", action="store_true", help="verify2: R7.1(b), the layers' real MoE on the 2 rows (router on device, routed experts)")
+    ap.add_argument("--taps", action="store_true", help="verify2: the hub taps layer --tap-layer's rounds on both models (verify_round_checks)")
     ap.add_argument("--alone", action="store_true", help="verify2: the verify model only (no 1-row model beside it: no bit-equality check)")
     ap.add_argument("--qsa", action="store_true", help="device: R4.1, the attention layer is checkpoint layer 3's QSA (dense below 2,048 tokens)")
     ap.add_argument("--max-pos", type=int, default=256, help="device: the State's (and the QSA caches') context")
