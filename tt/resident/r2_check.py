@@ -102,6 +102,26 @@ class StubPLEEmbedding:
         return e, ctx
 
 
+def ple_lookup(src, ns):
+    """R5.3: the decode's host PLE lookup — ple_host.PLEHostLookup (default: the same bits as the stub, ~0.02 ms a token instead of
+    0.24-2.2 ms; the n-gram table asked into the page cache first, while the model builds) or StubPLEEmbedding (--ple-host stub)"""
+    stub = StubPLEEmbedding(src, demo())
+    if getattr(ns, "ple_host", "fast") == "stub":
+        return stub
+    import ple_host
+    fast = ple_host.PLEHostLookup(src.pack, stub.spec, EOS)
+    fast.prewarm(log=lambda m: print(m, flush=True))
+    return fast
+
+
+def embed_rows(src, cache: int = 32768):
+    """R5.3: flashnext.embed of one token (dequantized from the pack, ~0.04 ms: a file open and a dequantize call each), memoized for
+    the last `cache` distinct tokens (a decode's tokens repeat; 12 KB a row)"""
+    import functools
+    import flashnext as F
+    return functools.lru_cache(maxsize=cache)(lambda t: F.embed(src, [t])[0])
+
+
 def demo_ple(src, D):
     p = f"{F_LM}layers.1.ple."
     t = {f: src.get(p + n).bfloat16() for f, n in (("key", "key_proj.weight"), ("value", "value_proj.weight"), ("norm_key", "norm_key.weight"),
@@ -778,9 +798,9 @@ def r5(ns) -> dict:
     ref_argmax = [int(x.split("\t")[3]) for x in lines]
     n = min(ns.steps or len(ref_argmax), len(ref_argmax))
     src = F.PackSource(ns.pack, ns.tier)
-    emb = StubPLEEmbedding(src, demo())
+    emb, embed = ple_lookup(src, ns), embed_rows(src)
     ns.max_pos = max(ns.max_pos, -(-len(ids) // 1024) * 1024)  # (the item's positions)
-    res = dict(mode="r5", item=ns.item, prompt_len=plen, steps=n, rows=[])
+    res = dict(mode="r5", item=ns.item, prompt_len=plen, steps=n, ple_host=ns.ple_host, rows=[])
     with session(ns) as mesh:
         t0 = time.time()
         model, d, loaded = r5_model(mesh, ns, fake_routed=getattr(ns, "fake", False))
@@ -791,7 +811,7 @@ def r5(ns) -> dict:
             t1 = time.time()
             e, ctx = emb.lookup(torch.tensor([[ids[p]]]), ctx)
             t_ple = time.time() - t1
-            x0 = F.embed(src, [ids[p]])[0]
+            x0 = embed(ids[p])
             t2 = time.time()
             model.step(model.token_state(x0, p, ple_e=e[0, 0].float()))
             ttnn.synchronize_device(mesh)
@@ -841,10 +861,10 @@ def tpot(ns) -> dict:
     else:
         ns.max_pos = max(ns.max_pos, -(-(P0 + ns.gen + 1) // 1024) * 1024)
     src = F.PackSource(ns.pack, ns.tier)
-    emb = StubPLEEmbedding(src, demo())
+    emb, embed = ple_lookup(src, ns), embed_rows(src)
     n_split = min(ns.split_steps, ns.gen)
     res = dict(mode="tpot", item=ns.item, start_pos=P0, prompt_len=plen if not P0 else None, gen=ns.gen, split_steps=n_split,
-               max_pos=ns.max_pos, qsa_debug=os.environ.get("RESIDENT_QSA_DEBUG"), rows=[])
+               max_pos=ns.max_pos, qsa_debug=os.environ.get("RESIDENT_QSA_DEBUG"), ple_host=ns.ple_host, rows=[])
     med = lambda v: round(sorted(v)[len(v) // 2], 3) if v else None  # noqa: E731
     with session(ns) as mesh:
         t0 = pc()
@@ -858,7 +878,7 @@ def tpot(ns) -> dict:
             a = pc()
             e, ctx = emb.lookup(torch.tensor([[tok]]), ctx)
             b = pc()
-            x0 = F.embed(src, [tok])[0]
+            x0 = embed(tok)
             c = pc()
             ts = model.token_state(x0, p, ple_e=e[0, 0].float())
             return ts, dict(ple=(b - a) * 1e3, embed=(c - b) * 1e3, state=(pc() - c) * 1e3)
@@ -1293,6 +1313,8 @@ def main(argv=None) -> int:
     ap.add_argument("--ple", action="store_true", help="device / timing: R2 D3, the PLE at layer 1 (device: the pack's, e from the stub lookup)")
     ap.add_argument("--fake", action="store_true", help="device / timing: on fake_mesh's host-only mesh (CPU; the host-side paths only)")
     ap.add_argument("--gen", type=int, default=128, help="tpot: R5.2, the tokens fed from the device's argmax")
+    ap.add_argument("--ple-host", default="fast", choices=("fast", "stub"),
+                    help="r5 / tpot: R5.3, the host PLE lookup (ple_host.py, bit-identical) or the per-row stub")
     ap.add_argument("--split-steps", type=int, default=16,
                     help="tpot: the last generated tokens synchronized after the replay (device time apart; not in the TPOT)")
     ap.add_argument("--out")
