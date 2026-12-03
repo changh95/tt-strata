@@ -1760,7 +1760,8 @@ class ResidentModel:
             # buffer (kSelWWords), the block list's debug buffer (DRAM, a 512-word page per copy); a participant's scores: its
             # tile rows at most — the 31 chunk workers share (C / 4) / 32 rows)
             # (the hang probe: + its status words, qsa_xchg.hpp kLeadStat)
-            sel_lead = 12544 + (16 if QSA_CS_PROBE else 0)
+            # (P1 R6: without the chip-split, no exchange areas — 9,392 words: attn_common.hpp kSelLeadWords)
+            sel_lead = (12544 if QSA_CHIPSPLIT else 9392) + (16 if QSA_CS_PROBE else 0)
             self.qsa_sel_lead_t = l1(  # (R4.3d: + the exchange's areas; R4.3e: + the touched bins, attn_common.hpp kSelLeadWords)
                 torch.zeros(1, sel_lead, dtype=torch.int32), lead_grid, [1, sel_lead], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             )

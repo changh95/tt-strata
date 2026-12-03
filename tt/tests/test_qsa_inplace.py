@@ -548,3 +548,21 @@ def test_the_column_mask_tile_is_fill_bf16s(cols):
                 words[f * 128 + r * 8 + c] = row[(f & 1) * 8 + c]
     new = [h for wd in words for h in (wd & 0xFFFF, wd >> 16)]
     assert new == old
+
+
+def test_the_leaders_selection_buffer_is_the_kernels_layout():
+    """model.py's qsa_sel_lead_t words (12,544 with the chip-split, 9,392 without: P1 R6 drops the exchange areas) and QSA_SELX against
+    attn_common.hpp's offsets, recomputed from its constants"""
+    import re
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2] / "tt" / "resident" / "qwen36_resident"
+    hpp = (root / "kernels" / "attn_common.hpp").read_text()
+    val = lambda name: int(re.search(rf"\b{name} = (\d+)", hpp).group(1))  # noqa: E731
+    top_k, slots, bins, slot_w = val("kTopK"), val("kSelSlots"), val("kBins"), val("kSlotW")
+    msg = slots * slot_w + top_k + bins + slots
+    sel_x = (msg + 4 + 2 * slots + 15) & ~15
+    full = sel_x + 4 * 528 + 528
+    assert "kSelTouch = kQsaCs ? kSelFull + kTopK : kSelX" in hpp
+    src = (root / "model.py").read_text()
+    assert f"QSA_SELX = {sel_x}" in src
+    assert f"sel_lead = ({full + top_k + bins // 4} if QSA_CHIPSPLIT else {sel_x + bins // 4})" in src

@@ -429,7 +429,9 @@ FORCE_INLINE uint32_t qsa_ext_ring(uint32_t c) { return get_common_arg_val<uint3
 constexpr uint32_t sem_selx = get_named_compile_time_arg_val("sem_selx");
 constexpr uint32_t kSelX = (kSelMsg + kMsgWords + 15) & ~15u, kSelEnt = kSelX + 4 * 528, kSelFull = kSelEnt + 528;
 // R4.3e: the leader's touched bins of kSelTot (uint8, in touch order: only those are reset, the scans start at the highest)
-constexpr uint32_t kSelTouch = kSelFull + kTopK, kSelLeadWords = kSelTouch + kBins / 4;
+// (P1 R6: the exchange's areas only with the chip-split — without it the touched bins follow the message: 12.6 KB less of the L1 the
+// allocator reserves on every bank for this one core's buffer; model.py qsa_sel_lead_t)
+constexpr uint32_t kSelTouch = kQsaCs ? kSelFull + kTopK : kSelX, kSelLeadWords = kSelTouch + kBins / 4;
 constexpr uint32_t kSelWList = 256, kSelWWords = kSelWList + kTopK;
 constexpr uint32_t cb_selbuf = 39;
 static_assert(!kQsa || kChunkWorkers + 1 == kSelSlots, "R4.2b: 31 chunk workers and the tail");
