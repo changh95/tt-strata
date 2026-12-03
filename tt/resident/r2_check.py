@@ -2023,6 +2023,21 @@ def demo_rows(ns) -> dict:
     return dict(mode="demo-rows", file=str(ns.demo_rows), context=C, layer=L, rows=rows)
 
 
+def round_medians_by_type(hub, layers: int, tick_us: float, interval: int = 4, ple: bool = False) -> dict:
+    """hc_timeline's round medians (multicast to multicast, hub mark 4) over the QSA layers and the GDN layers apart (layers 1..; hub
+    [chips, rounds, 8] wall-clock words): {"qsa": {round_<name>_us}, "gdn": {...}, "layers": {"qsa": n, "gdn": n}}"""
+    med = lambda v: round(sorted(v)[len(v) // 2], 3) if v else None  # noqa: E731
+    out, count = {}, {}
+    for kind in ("qsa", "gdn"):
+        ls = [l for l in range(1, layers) if (l % interval == interval - 1) == (kind == "qsa")]
+        count[kind] = len(ls)
+        out[kind] = {f"round_{name}_us": med([float((int(hub[c, hc_r0(l, ple) + k, 4]) - int(hub[c, hc_r0(l, ple) + k - 1, 4])) % 2**32) * tick_us
+                                              for c in range(hub.shape[0]) for l in ls])
+                     for k, name in enumerate(ROUND_NAMES)}
+    out["layers"] = count
+    return out
+
+
 def hc_timeline(model, layers: int, tick_us: float, ple: bool = False) -> dict:
     """Medians over layers 1.. (and chips): the hub's round times by kind (multicast to multicast, hub mark 4), the streamers' GR reads
     (compute marks 0 -> 1: the mixer's, 5 -> 6 on the MoE cores: the MLP's)."""
@@ -2036,6 +2051,8 @@ def hc_timeline(model, layers: int, tick_us: float, ple: bool = False) -> dict:
         v = [float((hub[c, hc_r0(l, ple) + k, 4] - hub[c, hc_r0(l, ple) + k - 1, 4]) % 2**32) * tick_us
              for c in range(model.d.n) for l in range(1, layers)]
         out[f"round_{name}_us"] = med(v)
+    # (P1 R7: the same per layer type — the QSA layers (l % interval == interval - 1) and the GDN layers apart: their mixers differ)
+    out["by_type"] = round_medians_by_type(hub, layers, tick_us, getattr(model, "interval", 4), ple)
     if ple:  # (D3: the PLE's round, multicast to multicast)
         out["round_ple_us"] = med([float((hub[c, 6, 4] - hub[c, 5, 4]) % 2**32) * tick_us for c in range(model.d.n)])
     S = model.S
