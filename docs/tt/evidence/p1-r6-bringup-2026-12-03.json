@@ -488,5 +488,41 @@
   },
   "reading": "the 2-row MoE core spends ~1.7x per expert: per-expert compute (the exact per-row weight scaling), not the bank stream; 1 row streams at 42.6 GB/s per bank vs ~53 in R3",
   "raw": "strata-data/probes/p1/r0/r7hc-* (queue103)"
+ },
+ "r7_moe_row_scale": {
+  "what": "c3cb02f2: the 2-row MoE's per-row scale and activations by row-limited SFPU passes (moe_row_scale, built for bit-exactness, removed)",
+  "exactness": "verify2 --qsa --moe --accept alt equal to the previous build's (r7hcm-alt) in every number over 12 steps",
+  "speed_1K_device_ms": {
+   "1 row": 8.176,
+   "2 rows before": 12.522,
+   "2 rows after": 10.891
+  },
+  "t2_over_t1_1K": 1.33,
+  "stream_fit_2_rows": {
+   "before": {
+    "per_expert_us": 13.82,
+    "bank_GBps": 25.0
+   },
+   "after": {
+    "per_expert_us": 7.2,
+    "bank_GBps": 48.0
+   }
+  },
+  "per_layer_us_2_rows": {
+   "mlp half": [
+    117.1,
+    95.8
+   ],
+   "y_mlp round": [
+    97.3,
+    70.2
+   ],
+   "GR read before the mixer": [
+    127.0,
+    93.9
+   ]
+  },
+  "reading": "the 2-row MoE core is now faster per expert than the 1-row one (7.2 vs 8.1 us): the 1-row path's whole-tile SFPU ops cost per expert too, the next lever for the serving step",
+  "raw": "strata-data/probes/p1/r0/r7hcm-alt, r7mw-* (queue104)"
  }
 }
