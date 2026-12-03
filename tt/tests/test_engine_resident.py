@@ -169,6 +169,12 @@ def test_the_environment_takes_the_values_once_and_refuses_a_different_n():
         R.apply_resident_env({"QWEN38_WORKER_L1_SIZE": "1435712"}, 48)
     with pytest.raises(R.ResidentConfigError, match="QWEN38_PREFILL_HANDOFF"):
         R.apply_resident_env({"QWEN38_PREFILL_HANDOFF": "demo"}, 48)
+    for k, bad in (("RESIDENT_QSA_INPLACE", "0"), ("RESIDENT_SIZE_OS", "1"), ("RESIDENT_QSA_DEBUG", "1")):     # the resident's build switches
+        with pytest.raises(R.ResidentConfigError, match=k):
+            R.apply_resident_env({k: bad}, 48)
+    ok = {"RESIDENT_SIZE_OS": "", "RESIDENT_QSA_DEBUG": "0"}                     # empty or equal: taken over
+    R.apply_resident_env(ok, 48)
+    assert ok["RESIDENT_SIZE_OS"] == "0" and ok["RESIDENT_QSA_INPLACE"] == "1"
 
 
 def test_engine_main_sets_the_resident_variables_before_ttnn(tmp_path, monkeypatch):

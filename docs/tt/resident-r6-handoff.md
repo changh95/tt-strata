@@ -302,8 +302,9 @@ decode's tie and ulp tolerance, and the reused count must be reported.
 
 ### 8.9 Engine side as built (2026-12-03; device runs pending the resident's class)
 - **Options:** `strata-tt-engine --decode resident [--resident-kcb-kb N]` (default N = 48). `engine_main.demo_environment` sets the four variables of §8.1
-  from N before ttnn is imported (`engine_resident.resident_env`: N = 48 gives worker L1 1,411,136), plus `RESIDENT_QSA_INPLACE=1` (the resident's
-  QSA layers use the demo's caches in place; `r6_engine.build` refuses without it). A run-config or shell value that differs is refused.
+  from N before ttnn is imported (`engine_resident.resident_env`: N = 48 gives worker L1 1,411,136), plus the resident's build switches of every
+  R4/R5 device run: `RESIDENT_QSA_INPLACE=1` (its QSA layers use the demo's caches in place; `r6_engine.build` refuses without it),
+  `RESIDENT_SIZE_OS=0` (-O3) and `RESIDENT_QSA_DEBUG=0` (no debug buffers). A run-config or shell value that differs is refused.
   `--mtp`, `--score` and the fake backend are refused with it. `make_run_config.py --decode resident` writes it with MTP off; it needs the patched tree.
   `--decode resident-idle` (bring-up, check 1 of §8.7): the same switches, and the resident is built in the hook and captured. But the replay
   (gate `require`, the demo's own records) and every request run on the demo's decode, so the demo is shown unchanged with the resident beside it.
