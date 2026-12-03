@@ -52,7 +52,7 @@ def _fake_view(mesh, C=4096, layers=4):
 def test_the_resident_decode_runs_its_calls_on_the_fake_mesh():
     import subprocess
     env = {**os.environ, "RESIDENT_MODEL": "flashnext", "RESIDENT_QSA_INPLACE": "1", "TT_VISIBLE_DEVICES": "",
-           "RESIDENT_KCB_EXTRA_KB": os.environ.get("RESIDENT_KCB_EXTRA_KB", "48"), "RESIDENT_PLE_RAM": "0", "RESIDENT_QSA_CHIPSPLIT": "0",  # (the R6 engine runs without the chip-split: its L1 arena)
+           "RESIDENT_KCB_EXTRA_KB": os.environ.get("RESIDENT_KCB_EXTRA_KB", "48"), "RESIDENT_PLE_RAM": "0", "RESIDENT_QSA_CHIPSPLIT": "1",  # (as the engine runs it: resident_env)
            "PYTHONPATH": ":".join([str(ROOT / "tt" / "tests")] + [str(ROOT / p) for p in ("tt/resident", "tt/quant", "tt/tools", "tt/engine")]
                                   + [os.environ.get("PYTHONPATH", "")])}
     r = subprocess.run([sys.executable, "-c", "import test_r6_engine as t; t._run()"], capture_output=True, text=True, env=env,
@@ -74,8 +74,15 @@ def _run():
         a = m.arena_t.buffer_address()
         size = next(b for n, _, b, _ in m.l1_report if n == "self.arena_t")
         assert {n for n, *_ in m.l1_report} <= {"self.arena_t", "self.cand_stage_t", "self.argmax_t", "global_semaphore"}
-        for t in (m.qsa_sel_lead_t, m.qsa_sel_w_t, m.moe_rec_t, m.moe_lists_t, m.o_in_t, m.logits_t):
+        for t in (m.qsa_sel_lead_t, m.qsa_sel_w_t, m.moe_rec_t, m.moe_lists_t, m.o_in_t, m.logits_t, m.qsa_x_t):
             assert a <= t.buffer_address() < a + size
+        # (R4.3d in the arena: the hub's exchange buffer (6,400 words) after the route lists, the leader's selection buffer with the
+        # exchange areas (12,544 words) and its m slots after it: the arena ends at the leader's)
+        import qwen36_resident.model as model_mod
+        assert model_mod.QSA_CHIPSPLIT and model_mod.QSA_X_WORDS == 6400
+        lists_end = m.moe_lists_t.buffer_address() + 512 * m.moe_rows * 4
+        assert lists_end <= m.qsa_x_t.buffer_address() and m.qsa_x_t.buffer_address() + 4 * 6400 <= a + size
+        assert m.qsa_sel_lead_t.buffer_address() + 4 * 12544 <= a + size
         r.capture()
         # (r6-s2-handoff: a host write into a demo-owned tensor must use the demo's 2-D mapper (r6_engine.demo_mapper), or the
         # tensor's topology is re-tagged and the demo's next validate_tensor refuses it; the fake mesh has no topology, so the writes

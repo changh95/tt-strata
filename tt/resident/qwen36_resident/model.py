@@ -166,14 +166,18 @@ QSA_INPLACE = MODEL == "flashnext" and os.environ.get("RESIDENT_QSA_INPLACE", "0
 # (every chip all 4 heads: R4.2 scores the blocks locally, no cross-chip sum), the raw-key ring and the compressed index cache per layer
 # copy, kernels/attn_common.hpp kIt / kIqT)
 QID, QRATIO, QIH = 128, 4, 4
-# (R4.3d: chip-split scoring from more than 8,192 complete blocks, kernels/qsa_xchg.hpp; RESIDENT_QSA_CHIPSPLIT=1 turns it on; off by default since it hung on T2)
-QSA_CHIPSPLIT = QSA_INPLACE and os.environ.get("RESIDENT_QSA_CHIPSPLIT", "0") == "1"  # (default OFF: hung on T2 at its first split step, docs/incidents/2026-12-03.md)
+# (R4.3d: chip-split scoring from more than 8,192 complete blocks, kernels/qsa_xchg.hpp; RESIDENT_QSA_CHIPSPLIT=1 turns it on. Off by default
+# for standalone builds; the R6 engine turns it on (tt/engine/engine_resident.py resident_env) since its hang was fixed (aec2ae49) and it
+# saved 0.74 / 1.41 ms a step at 131K / 262K. With l1_pack its two buffers lie in the arena: the hub's exchange buffer after the route
+# lists, the leader's exchange areas in its selection buffer, +12,608 B of arena)
+QSA_CHIPSPLIT = QSA_INPLACE and os.environ.get("RESIDENT_QSA_CHIPSPLIT", "0") == "1"
 # (the R4.3d hang probe: every exchange wait bounded (~19 ms of the wall clock); a wait that runs out records its status words — the
 # hub's at qsa_x_t word kXCnt+16.., the leader's at qsa_sel_lead_t word kSelLeadWords.. — and drops the split for the launch,
 # qsa_xchg.hpp probe_wait; r2_check reads them, qsa_cs_status)
 QSA_CS_PROBE = QSA_CHIPSPLIT and os.environ.get("RESIDENT_QSA_CS_PROBE", "0") == "1"
 QSA_CS_MIN_BLOCKS = 8192  # (qsa_xchg::kCsMinBlocks: the split runs with more complete blocks than this)
-QSA_XWORDS = 3 * 4 * 528 + 16  # (qsa_xchg::kXWords)
+QSA_XWORDS = 3 * 4 * 528 + 16  # (qsa_xchg::kXStat)
+QSA_X_WORDS = 3 * 4 * 528 + 64  # (qsa_xchg::kXWords: the hub's exchange buffer, 6,400 words)
 QSA_SELX = 9328  # (attn_common.hpp kSelX: the leader's receive area in its selection buffer, words)
 QSA_XSTAT, QSA_LEADSTAT = 3 * 4 * 528 + 16, 12544  # (the hang probe's status words: qsa_xchg.hpp kXStat, attn_common.hpp kSelLeadWords)
 QSA_HUB_STAT = ("launches_on", "phases", "rounds_done", "failed", "seen", "wanted", "cnt0", "cnt1", "cnt2", "cnt3", "cnt_lead",
@@ -1627,11 +1631,15 @@ class ResidentModel:
         # set's buffer overlaps them it is written before it is read (the leader's histogram slots). CBs over these take the slot's
         # offset, cores and format (T below). (R6: 104 -> 71 -> ~63 KB a bank of resident L1.)
         self.arena_t, arena, arena_fmt = None, {}, {}
+        # (R4.2b, kernels/attn_common.hpp kTopK: the leader's selection buffer (kSelLeadWords, rounded); R4.3d: + the exchange's areas;
+        # R4.3e: + the touched bins; the hang probe: + its status words, qsa_xchg.hpp kLeadStat)
+        # (P1 R6: without the chip-split, no exchange areas — 9,392 words: attn_common.hpp kSelLeadWords)
+        sel_lead = (12544 if QSA_CHIPSPLIT else 9392) + (16 if QSA_CS_PROBE else 0)
         if l1_pack is None:  # (RESIDENT_L1_PACK=1: wherever it applies — r2_check's R5 models; the R6 engine passes True)
-            l1_pack = (os.environ.get("RESIDENT_L1_PACK", "0") == "1" and QSA_INPLACE and not QSA_CHIPSPLIT and share is None
+            l1_pack = (os.environ.get("RESIDENT_L1_PACK", "0") == "1" and QSA_INPLACE and not QSA_CS_PROBE and share is None
                        and not self._l1_union and groups == 1 and self.moe_router and not K_BFP4)
         if l1_pack:
-            assert (QSA_INPLACE and not QSA_CHIPSPLIT and share is None and not self._l1_union and groups == 1 and self.moe_router
+            assert (QSA_INPLACE and not QSA_CS_PROBE and share is None and not self._l1_union and groups == 1 and self.moe_router
                     and not K_BFP4 and not self.attn_pipe and self.attn_tails == 1), "l1_pack: the R6 model"
             w0, w1 = workers[0], workers[-1]
             xy = lambda cs: {(c.x, c.y) for c in cs}  # noqa: E731
@@ -1654,12 +1662,13 @@ class ResidentModel:
                          q=(TILE * nq_ * qT_ * TILE * 2, work_grid, (ttnn.bfloat16, TILE * TILE * 2, full_d)),
                          sel_w=(4 * 768, work_grid, None),
                          one=(TILE * TILE * 2, work_grid, (ttnn.bfloat16, TILE * TILE * 2, full_d)),
-                         sel_lead=(4 * 9392, lead_grid, None),  # (attn_common.hpp kSelLeadWords without the chip-split)
+                         sel_lead=(4 * sel_lead, lead_grid, None),  # (attn_common.hpp kSelLeadWords)
                          m_slots=(WORKERS * sw_ * 2, lead_grid, None),
                          o_in=(LR * d.gv * 2, grid, (ttnn.bfloat16, 64 * B, tiny_d)),
                          moe_rec=(layers * self.moe_rec_words * 4, grid, (ttnn.uint32, self.moe_rec_words * 4, full_d)),
                          logits=(LR * nv_max * TILE * 2, grid, (ttnn.bfloat16, 64 * B, tiny_d)),
-                         moe_lists=(512 * self.moe_rows * 4, hub_grid, None))
+                         moe_lists=(512 * self.moe_rows * 4, hub_grid, None),
+                         qsa_x=(4 * QSA_X_WORDS, hub_grid, None))  # (the chip-split's hub buffer, only with it)
             end = {}
 
             def place(name, at):
@@ -1672,7 +1681,12 @@ class ResidentModel:
             place("one", place("sel_w", place("q", a_end)))
             place("m_slots", place("sel_lead", a_end))
             place("logits", place("moe_rec", place("o_in", a_end)))
-            place("moe_lists", 0)
+            h_end = place("moe_lists", 0)
+            if QSA_CHIPSPLIT:
+                # (the hub's exchange buffer after the route lists, the same offset on every chip; where the arena's constants (mean,
+                # 2,048 .. 4,096) overlap it they lie in round 1's entries of chip 0, which every launch writes before it reads them, and
+                # its count words are zeroed by mlp_hub.cpp at each launch)
+                place("qsa_x", h_end)
             words = max(end.values()) // 4
             agrid = grid.merge(work_grid).merge(lead_grid).merge(head_grid).merge(hub_grid)
             img = torch.zeros(agrid.num_cores(), words, dtype=torch.int32)
@@ -1921,18 +1935,16 @@ class ResidentModel:
                     mesh_mapper=per_chip,
                 )
             )
-            # (R4.2b, kernels/attn_common.hpp kTopK: the leader's selection buffer (kSelLeadWords, rounded), the workers' receive
-            # buffer (kSelWWords), the block list's debug buffer (DRAM, a 512-word page per copy); a participant's scores: its
-            # tile rows at most — the 31 chunk workers share (C / 4) / 32 rows)
-            # (the hang probe: + its status words, qsa_xchg.hpp kLeadStat)
-            # (P1 R6: without the chip-split, no exchange areas — 9,392 words: attn_common.hpp kSelLeadWords)
-            sel_lead = (12544 if QSA_CHIPSPLIT else 9392) + (16 if QSA_CS_PROBE else 0)
+            # (R4.2b: the leader's selection buffer (sel_lead words, above), the workers' receive buffer (kSelWWords), the block
+            # list's debug buffer (DRAM, a 512-word page per copy); a participant's scores: its tile rows at most — the 31 chunk
+            # workers share (C / 4) / 32 rows)
             self.qsa_sel_lead_t = slot("sel_lead") or l1(  # (R4.3d: + the exchange's areas; R4.3e: + the touched bins, kSelLeadWords)
                 torch.zeros(1, sel_lead, dtype=torch.int32), lead_grid, [1, sel_lead], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             )
             # (R4.3d: the hub's exchange buffer, qsa_xchg::kXWords words, the same address on every chip)
             self.qsa_x_t = (
-                l1(torch.zeros(1, 6400, dtype=torch.int32), hub_grid, [1, 6400], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)  # (kXWords)
+                (slot("qsa_x") or l1(torch.zeros(1, QSA_X_WORDS, dtype=torch.int32), hub_grid, [1, QSA_X_WORDS], ttnn.uint32,
+                                     layout=ttnn.ROW_MAJOR_LAYOUT))
                 if QSA_CHIPSPLIT
                 else None
             )

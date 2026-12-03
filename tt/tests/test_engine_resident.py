@@ -138,11 +138,12 @@ PROMPT = list(range(100, 140))                    # 40 tokens: the chunked prefi
 
 
 # ---- switches -----------------------------------------------------------------------------------------------------------------------------
-def test_one_n_gives_the_kernel_config_buffer_and_the_worker_l1():
+def test_one_n_gives_the_kernel_config_buffer_and_the_worker_l1(monkeypatch):
+    monkeypatch.delenv("RESIDENT_QSA_CHIPSPLIT", raising=False)
     e = R.resident_env(48)
     assert e == {"QWEN38_PREFILL_HANDOFF": "external", "RESIDENT_MODEL": "flashnext", "RESIDENT_KCB_EXTRA_KB": "48",
                  "QWEN38_WORKER_L1_SIZE": str(1_460_288 - 48 * 1024), "RESIDENT_QSA_INPLACE": "1",
-                 "RESIDENT_SIZE_OS": "0", "RESIDENT_QSA_DEBUG": "0"}
+                 "RESIDENT_SIZE_OS": "0", "RESIDENT_QSA_DEBUG": "0", "RESIDENT_QSA_CHIPSPLIT": "1"}
     assert e["QWEN38_WORKER_L1_SIZE"] == "1411136"
     assert R.resident_env(0)["QWEN38_WORKER_L1_SIZE"] == "1460288"
     assert all(int(R.resident_env(n)["QWEN38_WORKER_L1_SIZE"]) % 64 == 0 for n in range(0, 257, 8))    # the demo's switch wants a multiple of 64
@@ -160,7 +161,27 @@ def test_the_worker_l1_base_is_the_residents():
     assert 'os.environ.get("RESIDENT_KCB_EXTRA_KB", "0")' in src and 'os.environ.get("RESIDENT_MODEL"' in src
 
 
-def test_the_environment_takes_the_values_once_and_refuses_a_different_n():
+def test_the_chip_split_is_on_unless_the_run_turns_it_off(monkeypatch):
+    """RESIDENT_QSA_CHIPSPLIT: on by default (P1 R6 + R4.3d); "0" in the run's environment keeps it off (the split-on / split-off A/B), and
+    the check before ttnn (engine_demo.open: os.environ against resident_env) agrees with what apply_resident_env set"""
+    monkeypatch.delenv("RESIDENT_QSA_CHIPSPLIT", raising=False)
+    env = {}
+    assert R.apply_resident_env(env, 32)["RESIDENT_QSA_CHIPSPLIT"] == "1" and env["RESIDENT_QSA_CHIPSPLIT"] == "1"
+    env = {"RESIDENT_QSA_CHIPSPLIT": "0"}
+    assert R.apply_resident_env(env, 32)["RESIDENT_QSA_CHIPSPLIT"] == "0" and env["RESIDENT_QSA_CHIPSPLIT"] == "0"
+    for v in ("", "1", "yes"):
+        env = {"RESIDENT_QSA_CHIPSPLIT": v}
+        if v in ("", "1"):
+            assert R.apply_resident_env(env, 32)["RESIDENT_QSA_CHIPSPLIT"] == "1"
+        else:
+            with pytest.raises(R.ResidentConfigError, match="RESIDENT_QSA_CHIPSPLIT"):
+                R.apply_resident_env(env, 32)
+    monkeypatch.setenv("RESIDENT_QSA_CHIPSPLIT", "0")
+    assert R.resident_env(32)["RESIDENT_QSA_CHIPSPLIT"] == "0"
+
+
+def test_the_environment_takes_the_values_once_and_refuses_a_different_n(monkeypatch):
+    monkeypatch.delenv("RESIDENT_QSA_CHIPSPLIT", raising=False)
     env = {"QWEN38_SLAB_PAD": "1"}
     R.apply_resident_env(env, 48)
     assert env["RESIDENT_KCB_EXTRA_KB"] == "48" and env["QWEN38_WORKER_L1_SIZE"] == "1411136" and env["QWEN38_SLAB_PAD"] == "1"

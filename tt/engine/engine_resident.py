@@ -56,12 +56,15 @@ def builds_resident(mode: str) -> bool:
     return mode in ("resident", "resident-idle")
 
 
-def resident_env(kcb_kb: int = DEFAULT_KCB_KB) -> dict[str, str]:
+def resident_env(kcb_kb: int = DEFAULT_KCB_KB, environ=None) -> dict[str, str]:
     """The variables of `--decode resident`, the sizes from one N: the resident reads RESIDENT_KCB_EXTRA_KB at import and checks the L1 allocator
     base against it (qwen36_resident/common.py, tests/e0_bringup.py:44-52); the demo opens the mesh with QWEN38_WORKER_L1_SIZE (patch 0011).
     RESIDENT_QSA_INPLACE=1: the resident's QSA layers read and write the demo's caches in place (qwen36_resident/model.py:158-161, read at
     import; r6_engine.build refuses to build without it). RESIDENT_SIZE_OS=0 (O3 kernels: Os costs ~0.35 ms per step, and O3 fits at KCB 48)
-    and RESIDENT_QSA_DEBUG=0 (no score/list debug buffers), as every R4/R5 device run used."""
+    and RESIDENT_QSA_DEBUG=0 (no score/list debug buffers), as every R4/R5 device run used. RESIDENT_QSA_CHIPSPLIT=1: the QSA selection split
+    over the 4 chips past 8,192 complete blocks (32K positions; the same block lists, 0.74 / 1.41 ms a step less at 131K / 262K); the one
+    switch a run may set itself: "0" in `environ` (default os.environ: a run-config's env) keeps it off, for the split-on / split-off A/B
+    (tt/resident/r6_cs_ab.py)."""
     if isinstance(kcb_kb, bool) or type(kcb_kb) is not int or not 0 <= kcb_kb <= MAX_KCB_KB:
         raise ResidentConfigError(f"the resident's extra kernel config KB must be an int in 0..{MAX_KCB_KB}, got {kcb_kb!r}")
     return {
@@ -72,13 +75,14 @@ def resident_env(kcb_kb: int = DEFAULT_KCB_KB) -> dict[str, str]:
         "RESIDENT_QSA_INPLACE": "1",
         "RESIDENT_SIZE_OS": "0",
         "RESIDENT_QSA_DEBUG": "0",
+        "RESIDENT_QSA_CHIPSPLIT": "0" if (os.environ if environ is None else environ).get("RESIDENT_QSA_CHIPSPLIT") == "0" else "1",
     }
 
 
 def apply_resident_env(environ, kcb_kb: int = DEFAULT_KCB_KB) -> dict[str, str]:
     """Sets resident_env(kcb_kb) in `environ`. A value already there that differs (a run-config's env, a shell) is refused: the two engines must
     agree on one N, and a stale worker L1 would only show as a failed base check after minutes of loading."""
-    want = resident_env(kcb_kb)
+    want = resident_env(kcb_kb, environ)
     clash = {k: environ[k] for k, v in want.items() if environ.get(k) not in (None, "", v)}
     if clash:
         raise ResidentConfigError(f"--decode resident sets {want}; the environment already holds {clash}")
