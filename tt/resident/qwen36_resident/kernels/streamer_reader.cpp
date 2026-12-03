@@ -239,8 +239,10 @@ void kernel_main() {
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_groups)) = ag.mask;
         cb_push_back(cb_groups, 1);
     }
-    if constexpr (batch > 1) {
+    if constexpr (batch > 1 && !kHc) {
         // rmsnorm constants: ones, the fold matrix (1 where row = column mod batch), the identity, bf16 32x32
+        // (not with kHc: no rmsnorm there, and ids 32, 33, 38 are its PLE CBs (cb_ple_c over the ring, cb_ple_kv, cb_ple_out), which
+        // a 2 KB tile per id would overrun and miscount; model.py defines these CBs only without hc)
         cb_reserve_back(cb_ones_full, 1);
         cb_reserve_back(cb_fold, 1);
         cb_reserve_back(cb_eye, 1);
@@ -496,8 +498,10 @@ void kernel_main() {
                 }
             } else {
                 // (R7.1(a): the constants t0..t3, g_w (host pages 3 + (4 + kHcRV)(b) ..); the conv rows of row u at position ple_pos + u - 9,
-                // - 6, - 3 (ring slots mod 16; one 1 x 32 tile j per 64 B there) into row u of view w's NR-row tiny tiles, 32 B halves; the
-                // views' tails (tiny tiles 20 ..) zero)
+                // - 6, - 3 (ring slots mod 16; one 1 x 32 tile j per 64 B there) into row u of view w's NR-row tiny tiles; the views' tails
+                // (tiny tiles 20 ..) zero. A DRAM read keeps its source's offset mod NOC_DRAM_READ_ALIGNMENT_BYTES = 64 (noc_parameters.h:379;
+                // the watcher's check, sanitize.h:746; the R4.3d hang): row u's 64 B tile lands whole at byte 64 u of its tiny tile, its
+                // halves are put in place below, after the barrier)
                 const uint32_t b = blk - 1;
                 for (uint32_t w = 0; w < kHcRV; w++) {
                     // (the host's constants: 3 + 5 (kHcRV b + w) + 0..4 = g_w, t0_w..t3_w; NR = 1 the batch-1 pages)
@@ -508,22 +512,46 @@ void kernel_main() {
                     for (uint32_t d = 0; d < 3; d++) {
                         const uint32_t view = l1 + ple_vh(d, w) * 2048;
                         volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(view);
-                        for (uint32_t q = 0; q < 512; q++) {
+                        for (uint32_t q = ple_used(w) * kTileBytes / 4; q < 512; q++) {  // (the tail only: the reads fill the rest)
                             z[q] = 0;
                         }
                         for (uint32_t u = 0; u < kNR; u++) {
                             const uint32_t slot = (ple_pos + u + kPleRing - 9 + 3 * d) % kPleRing;
                             const uint64_t src = hring.get_noc_addr(slot * 4 + b);
-                            for (uint32_t jj = 0; jj < kHcTpv && w * kHcTpv + jj < kHcSlice; jj++) {
-                                const uint32_t j = w * kHcTpv + jj;
-                                noc_async_read(src + j * 64, view + jj * kTileBytes + u * 32, 32);
-                                noc_async_read(src + j * 64 + 32, view + jj * kTileBytes + (kNR + u) * 32, 32);
+                            for (uint32_t jj = 0; jj < ple_used(w); jj++) {
+                                noc_async_read(src + (w * kHcTpv + jj) * 64, view + jj * kTileBytes + u * 64, 64);
                             }
                         }
                     }
                 }
             }
             noc_async_read_barrier();
+            if constexpr (kNR > 1) {
+                if (blk > 0) {
+                    // (the conv rows read above: in each used tiny tile 32 B chunk 2 u + h holds row u's half h, which belongs at chunk
+                    // h NR + u (face h, row u); the reads were by NoC: invalidate first, cache.h:12)
+                    invalidate_l1_cache();
+                    for (uint32_t w = 0; w < kHcRV; w++) {
+                        for (uint32_t d = 0; d < 3; d++) {
+                            for (uint32_t jj = 0; jj < ple_used(w); jj++) {
+                                volatile tt_l1_ptr uint32_t* p =
+                                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1 + ple_vh(d, w) * 2048 + jj * kTileBytes);
+                                uint32_t c[16 * kNR];
+                                for (uint32_t i = 0; i < 16 * kNR; i++) {
+                                    c[i] = p[i];
+                                }
+                                for (uint32_t u = 0; u < kNR; u++) {
+                                    for (uint32_t h = 0; h < 2; h++) {
+                                        for (uint32_t q = 0; q < 8; q++) {
+                                            p[(h * kNR + u) * 8 + q] = c[(2 * u + h) * 8 + q];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             cb_push_back(cb_ple_c, Entry<kPleC>::sb);
         }
     };

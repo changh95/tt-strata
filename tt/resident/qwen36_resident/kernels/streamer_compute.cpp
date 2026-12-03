@@ -2060,7 +2060,8 @@ void kernel_main() {
             }
         }
     }
-    if constexpr (batch > 1) {
+    if constexpr (batch > 1 && !kHc) {
+        // (the rmsnorm constants: kHc has no rmsnorm, and its PLE CBs take ids 32, 33, 38; streamer_reader.cpp)
         cb_wait_front(cb_ones_full, 1);
         cb_wait_front(cb_fold, 1);
         cb_wait_front(cb_eye, 1);
@@ -2086,9 +2087,13 @@ void kernel_main() {
         if constexpr (kPle) {
             ple_word = get_arg_val<uint32_t>(hc_args + 4);  // (D3: this streamer's PLE K columns, ple_partials)
         }
-        cb_wait_front(cb_hc_m, 2);    // (the reader's constants: Ea, Eb; R views zeroed, E0, ones: kept to the end)
-        cb_wait_front(cb_hc_r16, 7);
-        cb_wait_front(cb_hc_r32, 4);
+        // (the reader's constants, kept to the end: R views zeroed, E0, ones (NR > 1: the row constants, streamer_common.hpp's page
+        // map); NR = 1 also Ea, Eb in cb_hc_m, which NR > 1 uses as the post-op's scratch: nothing to wait for (incident 2026-12-03 (2))
+        if constexpr (kNR == 1) {
+            cb_wait_front(cb_hc_m, 2);
+        }
+        cb_wait_front(cb_hc_r16, kHcR16Pages);
+        cb_wait_front(cb_hc_r32, 4 * kHcRV);
     }
     if constexpr (kMoe && !kMoeRouter) {
         if (moe_core || shared_core) {

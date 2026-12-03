@@ -436,6 +436,8 @@ constexpr uint32_t kPleViews = 8 * kHcRV;
 constexpr uint32_t ple_vg(uint32_t w) { return 8 * w; }
 constexpr uint32_t ple_vt(uint32_t k, uint32_t w) { return 8 * w + 1 + k; }
 constexpr uint32_t ple_vh(uint32_t d, uint32_t w) { return 8 * w + 5 + d; }
+// (the tiny tiles of view w that hold hidden tiles: kHcSlice of them over a branch's kHcRV views, the rest a zero tail)
+constexpr uint32_t ple_used(uint32_t w) { return kHcSlice - w * kHcTpv < kHcTpv ? kHcSlice - w * kHcTpv : kHcTpv; }
 static_assert(!kPle || kHc, "R2 D3: the PLE runs on the hyper-connections' state");
 // (cb_ple_c's pages are 64 B, the ring's unit: a view is 32 pages, a block kPleViews x 32)
 template <>
