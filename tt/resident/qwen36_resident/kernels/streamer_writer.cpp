@@ -422,6 +422,7 @@ void kernel_main() {
     auto hc_send_dj = [&](uint32_t round) {
         const uint32_t pages = hc_n_units + (hc_ss_b1 ? 1 : 0);
         cb_wait_front(cb_hc_out, pages > 0 ? pages : 1);
+        hc_dump_r();
         const uint32_t slot = hc_slot(round), src = get_read_ptr(cb_hc_out);
         for (uint32_t k = 0; k < hc_n_units; k++) {
             const uint32_t u = (hc_units >> (8 * k)) & 0xff;
@@ -460,7 +461,6 @@ void kernel_main() {
     // (from the y view's zero tail, 12 tiles), so that the 4 chips' sum is the gather
     auto hc_send_x = [&](uint32_t round) {
         cb_wait_front(cb_hc_out, 1);
-        hc_dump_r();  // (P1 R7 speed: after the post-op — compute writes its other branches after its DJ pages, streamer_compute.cpp hc_read)
         const uint32_t slot = hc_slot(round);
         if (hc_up_j != 0xFFFFFFFF) {
             noc_async_write(
