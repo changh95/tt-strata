@@ -266,5 +266,26 @@
   },
   "reading": "TPOT 8.44 (clean rerun; 9.49 with an overlapping CPU job) / 10.0 / 11.6 / 11.3 ms at 1K / 4K / 32K / 131K (118 / 100 / 86 / 88 tok/s; synced device step 8.06 / 8.89 / 9.50 / 10.98 ms). The demo serves 50-67 tok/s with MTP 4 at the same lengths, so the resident decode is 1.5-1.8x faster before its own MTP. The fast PLE lookup saves 1.2 ms per token against the stub (1K: 10.69 -> 9.49 ms); its time rises to 0.8-1.7 ms when the n-gram rows miss the page cache (4K gen, 32K seeded). r5tpot-1k overlapped a CPU job (rerun queued). Greedy streams diverge from the demo's at near-ties (4K: the first generated position after the prompt is a 0.08-nat tie where the resident = Ref A').",
   "raw": "strata-data/probes/p1/r0/r5tpot-*.json"
+ },
+ "os_parts_ab": {
+  "what": "1K TPOT (r2_check tpot, s5-code-review-1000-r0, 128 generated) with the streamer parts built for size one at a time (RESIDENT_SIZE_OS, commit 24bbabca); KCB 48, L1 arena, QSA in place, pinned tt-metal; each run started below 50 C",
+  "tpot_ms": {
+   "O3 (0)": 8.44,
+   "writer Os": 8.518,
+   "compute Os (MoE functions)": 8.76
+  },
+  "device_sync_ms": {
+   "O3 (0)": 8.03,
+   "writer Os": 8.105,
+   "compute Os": 8.321
+  },
+  "streamer_text_saved_B": {
+   "writer Os": 4184,
+   "compute Os": 11208
+  },
+  "tokens": "128/128 identical to O3 in both",
+  "reading": "writer Os costs ~0.08 ms (1%) for 4.2 KB, compute Os ~0.32 ms (4%) for 11.2 KB; at KCB 48 O3 leaves 21.4 KB of text margin (R7.1(a) adds 104 B to the R6 config), so O3 stays; writer Os is the first lever if R7 needs text",
+  "thermal": "max 59.4 C, AICLK median 1350 MHz on all chips in all three",
+  "raw": "strata-data/probes/p1/r0/r5tpot-1k-os-{0,writer,compute}.{out,json,thermal.jsonl} (queue76)"
  }
 }
