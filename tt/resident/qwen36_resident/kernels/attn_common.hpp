@@ -213,7 +213,8 @@ constexpr bool kSkipZeroParts = rows_mode && !verify && !packed;
 constexpr uint32_t kChildMaskOff = groups == 1 ? 64 + 512 : 640;  // (past the -inf rows / the reader's positions)
 constexpr uint32_t kRopeRows = 3 * batch * groups;
 // the tail core's cb_rope pages (R4.1b-2 kQsa: + the block start's cos, sin, -sin, after the position's in the token state)
-constexpr uint32_t kRopeTail = kRopePages + (kTailBatched ? 3 : 0) + (kQsa ? 3 : 0);
+// (R7.1(b2): a verify's row u: its block start's 3 pages at kRopeTail - 3 batch + 3 u)
+constexpr uint32_t kRopeTail = kRopePages + (kTailBatched ? 3 : 0) + (kQsa ? 3 * batch : 0);
 // row groups (rows mode): the leader normalizes and ropes q for a pass of kQPerPass active users at once (user j of
 // the pass in rows j * heads + h, per-row rope tiles at kRopeQPass + 3 p of cb_rope, built by the leader reader); the
 // writer extracts each user's heads rows into cb_qstage (rows 0 .. heads - 1) and multicasts that
@@ -380,7 +381,8 @@ constexpr uint32_t cb_ikw = 58;               // the layer's (1 + w_ik), kIt til
 constexpr uint32_t cb_ringout = 59, cb_compout = 60;  // the updated ones, for the tail writer
 constexpr uint32_t cb_qsc = 61;               // scalers: 0.25 (the pooling), 1 / 128 (the norm's mean)
 constexpr uint32_t cb_qx = 62, cb_qy = 63;    // kIt-tile scratch
-// cb_rowsel pages past the user's two: the ring row's R, 1 - R (row P % 4), the compressed row's (row (P / 4) % 32)
+// cb_rowsel pages past the users' two: the ring row's R, 1 - R (row P % 4), the compressed row's (row (P / 4) % 32); R7.1(b2): row u's
+// four at kQsaSel + 4 u
 constexpr uint32_t kQsaSel = 2 * batch;
 // R4.2a (kQsa): the index query q' = rope(rms(iq) (1 + w_iq)) of the 4 index heads (rows 0 .. 3, kIt tiles), made by the leader next
 // to q and multicast after it (the workers' cb_q holds kQT tiles: q's Dt, then q''s kIt); the block scores
@@ -465,10 +467,12 @@ constexpr uint32_t kSelBufIds = kBins, kSelBufH2 = kSelBufIds + kTopK, kSelBufLa
                    kSelBufT1 = kSelBufLast + kBins / 2, kSelBufT2 = kSelBufT1 + kBins / 4, kSelBufScores = kSelBufT2 + kBins / 4;
 constexpr uint32_t kSelNone = 0xffff;
 static_assert(kSelBufScores == 1280, "model.py cb 39's page: 4 x 1280 + 144 a tile row");
+// (P1 R7.1(b2): or a verify of 2 rows — one user's rows at p, p + 1, unpacked (iteration 2 l + u), both on the same rows; the dense
+// path only, (p + 2) / 4 <= kTopK complete blocks: model.token_state refuses a sparse verify step)
 static_assert(
-    !kQsa || (batch == 1 && !verify && groups == 1 && !packed && !kAttnPipe && !kKRot && !kKRtn && !kVBfp2 &&
-              kTails == 1 && kKvTile == 2048 && kVTile == 2048),
-    "R4.1b: batch-1 decode on the demo's bf16 KV rows");
+    !kQsa || (((batch == 1 && !verify) || (verify && batch == 2)) && groups == 1 && !packed && !kAttnPipe && !kKRot && !kKRtn &&
+              !kVBfp2 && kTails == 1 && kKvTile == 2048 && kVTile == 2048),
+    "R4.1b: batch-1 decode on the demo's bf16 KV rows; R7.1(b2): or a verify of 2 rows");
 constexpr uint32_t cb_venc = 47;     // S0-9 plain rows: a user's encoded new v row (bfp2_encode_row's page)
 constexpr uint32_t kVEncPage = 128;  // (Dt x 2 face rows: their magnitude words, then their exponent bytes at 64)
 FORCE_INLINE uint32_t bfp2_emax(const uint32_t* w) {

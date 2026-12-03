@@ -449,7 +449,7 @@ void kernel_main() {
         if (!(kQsa && qsa_sp)) {
             cb_wait_front(cb_mask, kRows);  // (R4.2c: a sparse step's mask comes per layer)
         }
-        cb_wait_front(cb_rowsel, 2 * kRows + (kQsa ? 4 : 0));  // (R4.1b-2: + the ring's / compressed row's masks)
+        cb_wait_front(cb_rowsel, 2 * kRows + (kQsa ? 4 * kRows : 0));  // (R4.1b-2: + the ring's / compressed row's masks, per row)
         if constexpr (kQsa) {
             cb_wait_front(cb_qsc, 4);
         }
@@ -556,7 +556,7 @@ void kernel_main() {
                     update_tail(2 * u);
                     if (kQsa && qsa_sp) {
                         // (R4.1b-2 / R4.2a: a sparse step's indexer upkeep before q — the open block's tile row is scored below)
-                        qsa_index_upkeep();
+                        qsa_index_upkeep(u);
                     }
                 }
                 cb_wait_front(cb_q, kQT);
@@ -583,7 +583,7 @@ void kernel_main() {
                 cb_pop_front(cb_q, kQT);
                 pack_tail_bf8();
                 if (kQsa && !qsa_sp) {
-                    qsa_index_upkeep();  // (R4.2c: a dense step's upkeep after the partial, off the critical path)
+                    qsa_index_upkeep(u);  // (R4.2c: a dense step's upkeep after the partial, off the critical path)
                     cb_wait_front(cb_qx, kIt);  // (its tile-row copy: no scores in a dense step)
                     cb_pop_front(cb_qx, kIt);
                 }

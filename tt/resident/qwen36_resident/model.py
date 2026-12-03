@@ -1873,7 +1873,9 @@ class ResidentModel:
         if QSA_INPLACE:
             # R4.1b: one [V | K] row tensor per chip for K and V (kernels/attn_common.hpp kQsa), layer copy c at rows c * C; the stride
             # argument is C
-            assert B == 1 and groups == 1 and not verify and not rows and n_sub == 1 and not packed, "R4.1b: batch-1 decode"
+            # (P1 R7.1(b2): or a verify of 2 rows, unpacked — the dense path only: token_state refuses a sparse verify step)
+            assert groups == 1 and not rows and n_sub == 1 and not packed and ((B == 1 and not verify) or (verify and B == 2 and R == 2)), (
+                "R4.1b: batch-1 decode; R7.1(b2): or a verify of 2 rows")
             assert kv_pool_blocks is None and share is None, "R4.1b: the demo's contiguous rows, no pool"
             self.qsa_rows = max_tp * TILE
             kv_stride = self.qsa_rows
@@ -1991,7 +1993,7 @@ class ResidentModel:
         # positions at tok_pos_off, 64 B aligned, one word per row)
         self.rope_off = TOK_X0 + (2 if self.fc or self.ple is not None else 1) * d.Ht * 64 * LR  # (D3: e after x0)
         # (R4.1b-2, QSA in place: + the block start's rope tiles after the position's, batch 1)
-        self.tok_words = (self.rope_off + 3 * 2048 * LR + (3 * 2048 if QSA_INPLACE else 0)) // 4
+        self.tok_words = (self.rope_off + 3 * 2048 * LR + (3 * 2048 * LR if QSA_INPLACE else 0)) // 4  # (R7.1(b2): per row)
         if groups > 1:
             self.tok_pos_off = -(-(self.rope_off + 3 * 2048 * LR) // 64) * 64
             self.tok_words = (self.tok_pos_off + -(-4 * LR // 64) * 64) // 4
@@ -2579,7 +2581,7 @@ class ResidentModel:
                     3 * LR + (3 * attn_users * groups + 3 * (self.vusers or groups) if packed else 0)
                     # (row groups: the leader's q-pass rope tiles / the tail core's per-row rope tiles)
                     + (max(3, 3 * -(-LR // (TILE // heads_a))) if groups > 1 and not self.vrows else 0)
-                    + (3 if QSA_INPLACE else 0),  # (R4.1b-2: the block start's rope tiles)
+                    + (3 * LR if QSA_INPLACE else 0),  # (R4.1b-2: the block start's rope tiles; R7.1(b2): per row)
                 ),
                 T(29, mean_t),
                 # leader
@@ -2599,7 +2601,7 @@ class ResidentModel:
                 *([cb(50, lead_grid, 4, page=16)] if V_ROT and groups > 1 else []),
                 # tail core
                 cb(11, tail_grid, Dt),
-                cb(12, tail_grid, 4 * (self.vusers or groups) if packed else 2 * LR + (4 if QSA_INPLACE else 0)),
+                cb(12, tail_grid, 4 * (self.vusers or groups) if packed else 2 * LR + (4 * LR if QSA_INPLACE else 0)),
                 cb(16, tail_grid, Dt),
                 cb(18, tail_grid, Dt),
                 # (verify rows: the tail tiles in bf8, as stored — a verify row then attends to the step's earlier rows
@@ -3965,8 +3967,10 @@ class ResidentModel:
             # every position's compact entry, built once (expanding one costs microseconds)
             self._rope = rope_compact(self._max_pos)
         words[r0 : r0 + 3 * 1024 * B] = rope_expand(self._rope[pos]).reshape(-1)
-        if QSA_INPLACE:  # (R4.1b-2: the open block's start, for its compressed key)
-            words[r0 + 3 * 1024 * B : r0 + 3 * 1024 * (B + 1)] = rope_expand(self._rope[[pos[0] - pos[0] % QRATIO]]).reshape(-1)
+        if QSA_INPLACE:  # (R4.1b-2: the open block's start, for its compressed key; R7.1(b2): each row's)
+            if self.verify and (pos[-1] + 2) // QRATIO > QTOPK:
+                raise NotImplementedError(f"R7.1(b2): a verify step with more than {QTOPK} complete blocks (the sparse path) at {pos}")
+            words[r0 + 3 * 1024 * B : r0 + 3 * 1024 * 2 * B] = rope_expand(self._rope[[p - p % QRATIO for p in pos]]).reshape(-1)
         t = torch.from_numpy(words.view(np.int32).copy()).reshape(1, -1)
         return ttnn.from_torch(
             t, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)

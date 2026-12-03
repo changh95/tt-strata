@@ -101,7 +101,8 @@ void kernel_main() {
         volatile tt_l1_ptr uint16_t* sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_qsc));
         noc_async_read(get_noc_addr_from_bank_id<true>(0, tok_addr), get_write_ptr(cb_qsc) + 3 * kTile, 64);
         noc_async_read_barrier();
-        qsa_sp = qsa_sparse((reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_qsc) + 3 * kTile)[1] + 1) / 4);
+        // (token state word 1 .. batch: the rows' positions; R7.1(b2) a verify's switch from its last row)
+        qsa_sp = qsa_sparse((reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_qsc) + 3 * kTile)[batch] + 1) / 4);
         for (uint32_t i = 0; i < 1024; i++) {
             sc[i] = 0x3e80;
             sc[1024 + i] = 0x3c00;

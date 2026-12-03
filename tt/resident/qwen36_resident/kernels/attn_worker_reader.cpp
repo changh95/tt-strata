@@ -181,7 +181,8 @@ void kernel_main() {
     uint32_t qsa_r0 = 0, qsa_n = 0;
     bool qsa_sp = false;
     if constexpr (kQsa) {
-        const uint32_t P = tps[0] * 32 + tail_rs[0], Rw = (P / 4) / 32, complete = (P + 1) / 4;
+        // (R7.1(b2), a verify of 2 rows: the step's switch from its last row, p + 1)
+        const uint32_t P = tps[batch - 1] * 32 + tail_rs[batch - 1], Rw = (P / 4) / 32, complete = (P + 1) / 4;
         const bool sp = qsa_sparse(complete);  // (R4.2c: scores and the selection only for a sparse step)
         // (R4.3d: chip-split — chip c's chunk workers take its quarter of the rows 0 .. Rw - 1, the tail row goes to the last chip; the
         // chip index: a chunk worker's arg 12, the tail's 16)
@@ -291,7 +292,7 @@ void kernel_main() {
         // (R4.2c: a sparse step's tail mask is built per layer from the list)
         const bool resident_mask = !packed && !(kQsa && qsa_sp);
         cb_reserve_back(cb_mask, resident_mask ? kRows : 0);
-        cb_reserve_back(cb_rowsel, packed ? 0 : 2 * kRows + (kQsa ? 4 : 0));
+        cb_reserve_back(cb_rowsel, packed ? 0 : 2 * kRows + (kQsa ? 4 * kRows : 0));
         for (uint32_t u = 0; !packed && u < kRows; u++) {
             tail_r = tail_rs[u];
             if (resident_mask) {
@@ -309,13 +310,26 @@ void kernel_main() {
             fill_bf16(sel + kTile, [](uint32_t row, uint32_t) { return row == tail_r; }, 0, 0x3f80);
         }
         if constexpr (kQsa) {
-            // (R4.1b-2: R, 1 - R of the ring row P % 4 and of the compressed row (P / 4) % 32, after the user's two; the scalers)
-            const uint32_t P = tps[0] * 32 + tail_rs[0];
-            const uint32_t sel = get_write_ptr(cb_rowsel) + kQsaSel * kTile;
-            for (uint32_t j = 0; j < 2; j++) {
-                qsa_r = j == 0 ? P % 4 : (P / 4) % 32;
-                fill_bf16(sel + 2 * j * kTile, [](uint32_t row, uint32_t) { return row == qsa_r; }, 0x3f80, 0);
-                fill_bf16(sel + (2 * j + 1) * kTile, [](uint32_t row, uint32_t) { return row == qsa_r; }, 0, 0x3f80);
+            // (R4.1b-2: R, 1 - R of the ring row P % 4 and of the compressed row (P / 4) % 32, after the users' two; R7.1(b2): per row —
+            // the batch-1 form kept as it was, so that its code stays byte for byte)
+            if constexpr (kRows == 1) {
+                const uint32_t P = tps[0] * 32 + tail_rs[0];
+                const uint32_t sel = get_write_ptr(cb_rowsel) + kQsaSel * kTile;
+                for (uint32_t j = 0; j < 2; j++) {
+                    qsa_r = j == 0 ? P % 4 : (P / 4) % 32;
+                    fill_bf16(sel + 2 * j * kTile, [](uint32_t row, uint32_t) { return row == qsa_r; }, 0x3f80, 0);
+                    fill_bf16(sel + (2 * j + 1) * kTile, [](uint32_t row, uint32_t) { return row == qsa_r; }, 0, 0x3f80);
+                }
+            } else {
+                for (uint32_t u = 0; u < kRows; u++) {
+                    const uint32_t P = tps[u] * 32 + tail_rs[u];
+                    const uint32_t sel = get_write_ptr(cb_rowsel) + (kQsaSel + 4 * u) * kTile;
+                    for (uint32_t j = 0; j < 2; j++) {
+                        qsa_r = j == 0 ? P % 4 : (P / 4) % 32;
+                        fill_bf16(sel + 2 * j * kTile, [](uint32_t row, uint32_t) { return row == qsa_r; }, 0x3f80, 0);
+                        fill_bf16(sel + (2 * j + 1) * kTile, [](uint32_t row, uint32_t) { return row == qsa_r; }, 0, 0x3f80);
+                    }
+                }
             }
             volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base(cb_ikraw));
             for (uint32_t i = 0; i < kIt * kTile / 4; i++) {
@@ -326,10 +340,10 @@ void kernel_main() {
             if (resident_mask) {
                 cb_push_back(cb_mask, kRows);
             }
-            cb_push_back(cb_rowsel, 2 * kRows + (kQsa ? 4 : 0));
+            cb_push_back(cb_rowsel, 2 * kRows + (kQsa ? 4 * kRows : 0));
             cb_reserve_back(cb_rope, kRopeTail);
             noc_async_read(
-                tok.get_noc_addr(0, rope_off), get_write_ptr(cb_rope), (3 * batch * groups + (kQsa ? 3 : 0)) * kTile);
+                tok.get_noc_addr(0, rope_off), get_write_ptr(cb_rope), (3 * batch * groups + (kQsa ? 3 * batch : 0)) * kTile);
             noc_async_read_barrier();
             if constexpr (kTailBatched) {
                 build_rows_rope(get_write_ptr(cb_rope));
@@ -703,7 +717,8 @@ void kernel_main() {
             const bool mine = takes[u];
             // the user's tail of this copy was written back by its previous use (verify: by row u - 1, same tile)
             if (!mine) {
-            } else if (verify && u > 0 && tps[u] == tps[u - 1]) {
+            } else if (verify && u > 0 && (kQsa || tps[u] == tps[u - 1])) {
+                // (R7.1(b2): with the indexer, row 1 also needs row 0's ring and compressed row in DRAM — in the next tile too)
                 noc_semaphore_wait_min(tail_sem, i);
             } else if (l >= copies) {
                 noc_semaphore_wait_min(tail_sem, i - copies * n_act + 1);

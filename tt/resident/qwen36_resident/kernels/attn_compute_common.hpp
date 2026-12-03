@@ -631,11 +631,11 @@ FORCE_INLINE void qsa_norm_rope4(uint32_t in_cb, uint32_t w_cb, uint32_t rope, u
 // R4.1b-2 (kQsa): the indexer's upkeep of the layer (attn_common.hpp kIt): the ring row, the compressed key of the open block
 // (0.25 x column sums -> x rsqrt(mean x^2 + eps) (1 + w_ik) -> partial rope at the block start), its row in the compressed tile row;
 // the updated ring and tile row go to the writer, the tile row also into cb_qx (R4.2a: the tail scores it, then pops it). Inputs: cb_ring,
-// cb_comp, cb_ikraw, cb_ikw (kIt each), cb_rope's last 3 pages
-FORCE_INLINE void qsa_index_upkeep() {
+// cb_comp, cb_ikraw, cb_ikw (kIt each), cb_rope's block-start pages. R7.1(b2): user u's (a verify's row u: its rowsel and rope pages)
+FORCE_INLINE void qsa_index_upkeep(uint32_t u) {
     cb_wait_front(cb_ring, kIt);
     cb_wait_front(cb_ikraw, kIt);
-    qsa_place(cb_ring, cb_ikraw, kQsaSel, cb_ringout, cb_qx);  // (the ring for the writer, and a copy to pool)
+    qsa_place(cb_ring, cb_ikraw, kQsaSel + 4 * u, cb_ringout, cb_qx);  // (the ring for the writer, and a copy to pool)
     cb_pop_front(cb_ring, kIt);
     cb_pop_front(cb_ikraw, kIt);
     // pooled = 0.25 x the column sums (row 0; ring rows 4 .. 31 are zero) -> cb_qy
@@ -656,11 +656,11 @@ FORCE_INLINE void qsa_index_upkeep() {
     cb_push_back(cb_qy, kIt);
     cb_pop_front(cb_qx, kIt);
     // norm with (1 + w_ik), rope at the block start (cb_rope's last 3 pages) -> cb_qy
-    qsa_norm_rope4(cb_qy, cb_ikw, kRopeTail - 3, cb_qy);
+    qsa_norm_rope4(cb_qy, cb_ikw, kRopeTail - 3 * batch + 3 * u, cb_qy);
     // the compressed row into the tile row (row (P / 4) % 32): for the writer, and a copy in cb_qx for the tail's scores
     cb_wait_front(cb_qy, kIt);
     cb_wait_front(cb_comp, kIt);
-    qsa_place(cb_comp, cb_qy, kQsaSel + 2, cb_compout, cb_qx);
+    qsa_place(cb_comp, cb_qy, kQsaSel + 4 * u + 2, cb_compout, cb_qx);
     cb_pop_front(cb_comp, kIt);
     cb_pop_front(cb_qy, kIt);
 }

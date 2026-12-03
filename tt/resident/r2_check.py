@@ -592,10 +592,15 @@ def verify2(ns) -> dict:
     with session(ns) as mesh:
         t0 = time.time()
         d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, **(dict(vocab=V) if V else {}))
-        w = F.load_gdn_block(inp.src, inp.gdn_layers, d, qsa=None)  # (w["mlp"]: the shared experts as SwiGLU, a zero one at layer 3)
+        # (w["mlp"]: the shared experts as SwiGLU, a zero one at layer 3; --qsa: layer 3's QSA mixer in place, R7.1(b2) — the dense
+        # path: from --start-pos P0 (random KV rows, compressed and raw keys below it) while (P0 + p + 2) / 4 <= 512)
+        qsa = getattr(ns, "qsa", False)
+        w = F.load_gdn_block(inp.src, inp.gdn_layers, d, qsa=3 if qsa else None)
         if V:
             w["head"] = head_weights(inp.src, d, V)
         st = State(d, len(inp.gdn_layers), 1, 0, ns.max_pos, zero=True)
+        seed_start_state(st, d, ns)
+        P0, st0 = st.pos, copy.deepcopy(st)
         moe, mlp_fn = None, None
         if getattr(ns, "moe", False):
             # (R7.1(b): every layer's real MoE — the router on device routing each row, the shared expert, the routed experts from the
@@ -634,18 +639,18 @@ def verify2(ns) -> dict:
         # its 1-row step bit for bit — row 0 the step at p, row 1 (an accepted draft) the step at p + 1)
         # (--alone: the verify model only — incident 2026-12-03 (2) splits its two suspects: the 2-row path, two programs on one mesh)
         one = None if getattr(ns, "alone", False) else ResidentModel(
-            mesh, d, w, State(d, len(inp.gdn_layers), 1, 0, ns.max_pos, zero=True), layers, interval,
+            mesh, d, w, copy.deepcopy(st0), layers, interval,
             lm_head=bool(V), moe=moe, hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd, taps=one_taps))
         exact = dict(rows=[0, 0], equal=[0, 0])
 
         def one_step(q):
-            one.step(one.token_state(x0s[q], q, ple_e=es[q] if ple else None))
+            one.step(one.token_state(x0s[q], P0 + q, ple_e=es[q] if ple else None))
             ttnn.synchronize_device(mesh)
             lg1 = one.logits().reshape(d.n, -1)[:, : d.vocab_chip].reshape(-1) if V else None
             tv1 = {r: read_tap_rows(mesh, t, 1)[0] for r, t in one_taps}
             return one.hc_r(), lg1, (int(one.argmax()) if V else None), tv1
         print(f"verify2: built in {time.time() - t0:.1f} s", flush=True)
-        ref = copy.deepcopy(st)
+        ref = copy.deepcopy(st0)
         hc = fn_hc.HcRef(inp.grs, final=inp.final, ple_d3=inp.pd)
         hc.mm = M.lofi_mm
         ids, x0s, es = inp.ids, inp.x0s, inp.es
@@ -656,16 +661,16 @@ def verify2(ns) -> dict:
             r_st, r_hc = ref, hc
             for k in range(2):
                 r_st, r_hc = copy.deepcopy(r_st), copy.deepcopy(r_hc)
-                r_hc.e, r_hc.pos = (es[p + k] if ple else None), p + k
+                r_hc.e, r_hc.pos = (es[p + k] if ple else None), P0 + p + k
                 o = torch_step(x0s[p + k], d, w, r_st, layers, interval, mm=M.lofi_mm, hc=r_hc, lm_head=bool(V), mlp_fn=mlp_fn)
                 states.append(r_st)
                 hcs.append(r_hc)
                 outs.append(torch.cat([lg[: d.vocab_chip] for lg in o[1]]) if V else None)
-            ts = model.token_state(torch.stack([x0s[p], x0s[p + 1]]), [p, p + 1], ring=ring, slot=slot,
+            ts = model.token_state(torch.stack([x0s[p], x0s[p + 1]]), [P0 + p, P0 + p + 1], ring=ring, slot=slot,
                                    ple_e=torch.stack([es[p], es[p + 1]]) if ple else None)
             model.step(ts)
             ttnn.synchronize_device(mesh)
-            row = dict(step=step, p=p, tokens=[ids[p], ids[p + 1]], ring=ring, slot=slot)
+            row = dict(step=step, p=P0 + p, tokens=[ids[p], ids[p + 1]], ring=ring, slot=slot)
             R_dev = model.hc_r()  # [halves, 2, 4, 2560]
             tv = {r: read_tap_rows(mesh, t, 2) for r, t in taps}
             if tv:
@@ -729,22 +734,10 @@ def verify2(ns) -> dict:
     return res
 
 
-def d1_model(mesh, ns, inp: SimpleNamespace, zero_gdn_out: bool = False):
-    """The device check's model on `mesh` (a real one, or fake_mesh's): (model, d, w, st, taps). zero_gdn_out: the GDN layers'
-    out-projections zero (they add nothing to the residual; demo-rows)."""
-    import flashnext as F
-    from qwen36_resident.model import Dims, ResidentModel, State
-    d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x)
-    V = getattr(ns, "lm_head", 0)
-    if V:
-        d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=V)
-    w = F.load_gdn_block(inp.src, inp.gdn_layers, d, qsa=3 if getattr(ns, "qsa", False) else None)  # (R4.1: layer 3's QSA mixer)
-    w["mlp"] = []
-    if zero_gdn_out:
-        w["out"] = [[torch.zeros_like(t) for t in o] for o in w["out"][: len(inp.gdn_layers)]] + w["out"][len(inp.gdn_layers):]
-    if V:
-        w["head"] = head_weights(inp.src, d, V)
-    st = State(d, len(inp.gdn_layers), 1, 0, getattr(ns, "max_pos", 256), zero=True)
+def seed_start_state(st, d, ns):
+    """(R4.1b, --start-pos P0) st from position P0: the KV rows below it random (per KV head, a chip pair's alike), the GDN / conv state
+    zero; with QSA in place the complete blocks' compressed keys and the open block's raw keys random, every chip alike (R4.2a / b, R4.3d
+    options --qsa-nonzero-blocks, --qsa-tie-boundary). Used by d1_model and verify2 (R7.1(b2))."""
     P0 = getattr(ns, "start_pos", 0)
     if P0:  # (R4.1b: from position P0, the KV rows below it random — per KV head, a chip pair's alike — the GDN / conv state zero)
         import qwen36_resident.model as model_mod
@@ -776,6 +769,25 @@ def d1_model(mesh, ns, inp: SimpleNamespace, zero_gdn_out: bool = False):
                 for chip in range(d.n):
                     st.comp[c][chip][:P0 // 4] = comp
                     st.ring[c][chip][:P0 % 4] = ring[:P0 % 4]
+
+
+def d1_model(mesh, ns, inp: SimpleNamespace, zero_gdn_out: bool = False):
+    """The device check's model on `mesh` (a real one, or fake_mesh's): (model, d, w, st, taps). zero_gdn_out: the GDN layers'
+    out-projections zero (they add nothing to the residual; demo-rows)."""
+    import flashnext as F
+    from qwen36_resident.model import Dims, ResidentModel, State
+    d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x)
+    V = getattr(ns, "lm_head", 0)
+    if V:
+        d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=V)
+    w = F.load_gdn_block(inp.src, inp.gdn_layers, d, qsa=3 if getattr(ns, "qsa", False) else None)  # (R4.1: layer 3's QSA mixer)
+    w["mlp"] = []
+    if zero_gdn_out:
+        w["out"] = [[torch.zeros_like(t) for t in o] for o in w["out"][: len(inp.gdn_layers)]] + w["out"][len(inp.gdn_layers):]
+    if V:
+        w["head"] = head_weights(inp.src, d, V)
+    st = State(d, len(inp.gdn_layers), 1, 0, getattr(ns, "max_pos", 256), zero=True)
+    seed_start_state(st, d, ns)
     st0 = copy.deepcopy(st)
     moe = shared_moe_inputs(mesh, inp.lays, inp.routes, ns.E)
     ple = inp.pd is not None

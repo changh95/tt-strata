@@ -366,7 +366,7 @@ void kernel_main() {
         noc_async_read(get_noc_addr_from_bank_id<true>(0, tok_addr), tok_l1, 64);
         noc_async_read_barrier();
         invalidate_l1_cache();
-        qsa_complete = (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tok_l1)[1] + 1) / 4;
+        qsa_complete = (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tok_l1)[batch] + 1) / 4;  // (R7.1(b2): the last row's)
     }
     volatile tt_l1_ptr uint32_t* sel_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_sel));
     volatile tt_l1_ptr uint32_t* selw_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selw));
