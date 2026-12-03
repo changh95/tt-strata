@@ -208,7 +208,7 @@ def test_engine_main_sets_the_resident_variables_before_ttnn(tmp_path, monkeypat
 def test_engine_main_options_and_refusals(capsys):
     import engine_main as M
     ns = M.build_parser().parse_args(["--serve"])
-    assert ns.decode == "demo" and ns.resident_kcb_kb == 48 and ns.replay_gate is None
+    assert ns.decode == "demo" and ns.resident_kcb_kb == 32 and ns.replay_gate is None
     ns = M.build_parser().parse_args(["--serve", "--decode", "resident", "--resident-kcb-kb", "24"])
     assert ns.decode == "resident" and ns.resident_kcb_kb == 24
     base = ["--serve", "--hardware-profile", "tt-quietbox-2", "--checkpoint", "/nonexistent", "--decode", "resident"]

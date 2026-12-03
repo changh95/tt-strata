@@ -66,7 +66,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="demo: the demo's own decode traces; resident: the demo prefills (prefill_external) and the resident engine (tt/resident) decodes "
                         "on the same mesh (P1 R6, docs/tt/resident-r6-handoff.md section 8); MTP off; needs the patched tree (tt/patches/p1-prefill-levers); "
                         "resident-idle: the resident is built and captured but the demo decodes (bring-up)")
-    d.add_argument("--resident-kcb-kb", type=int, default=48, metavar="N",
+    d.add_argument("--resident-kcb-kb", type=int, default=32, metavar="N",
                    help="--decode resident(-idle): N KB more kernel config buffer for the resident (RESIDENT_KCB_EXTRA_KB) and N KB less worker L1 for the demo "
                         "(QWEN38_WORKER_L1_SIZE): one value for both engines")
     d.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own, next to the demo's hardware_profiles.py)")

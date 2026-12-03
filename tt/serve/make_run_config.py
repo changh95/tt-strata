@@ -131,7 +131,7 @@ def main(argv: list[str] | None = None) -> int:
                         "passed with the Q2_0 pack), off with --decode resident; 0 = off")
     p.add_argument("--decode", choices=("demo", "resident"), default="demo",
                    help="the engine's decode: the demo's own traces, or the resident engine after the demo's prefill (P1 R6; needs the patched tree)")
-    p.add_argument("--resident-kcb-kb", type=int, help="--decode resident: the resident's extra kernel config KB = the demo's worker L1 cut (engine default 48)")
+    p.add_argument("--resident-kcb-kb", type=int, help="--decode resident: the resident's extra kernel config KB = the demo's worker L1 cut (engine default 32)")
     p.add_argument("--prefill-slab", type=slab_arg, default=argparse.SUPPRESS,
                    help="prefill slab rows (the demo's --prefill-slab), one or several comma-separated; default 2048,1024,512 on the patched tree, "
                         "2048 on the pinned tree; 0 = off")

@@ -37,7 +37,7 @@ DECODE_MODES = ("demo", "resident", "resident-idle")
 # Blackhole's default worker L1: MEM_L1_SIZE 1,536 KB less the default L1 allocator base 112,576 B (tt/resident/qwen36_resident/common.py
 # BH_WORKER_L1; bh_hal_tensix.cpp:44,71, dev_mem_map.h:33,187). N KB less worker L1 moves the base, and the end of the kernel config buffer, up by N KB.
 BH_WORKER_L1 = 1_460_288
-DEFAULT_KCB_KB = 48
+DEFAULT_KCB_KB = 32  # (P1 R6 bring-up 2026-12-03: at 48 the demo's 131K + levers slab warm pass did not fit next to the resident's L1; 32 fits)
 MAX_KCB_KB = 256                      # bounds the worker L1 cut (the demo's 4K prefill ran at -160 KB, strata-data/probes/p1/queue24.log)
 LAYERS = 48
 QSA_EVERY = 4                         # layer L is QSA when L % 4 == 3 (12 layers); the other 36 are GDN
