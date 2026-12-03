@@ -249,11 +249,11 @@ def hc_l1(nr, ple=False):
 
 def hc_r16_pages(nr):
     """(R7.1(a)) cb_hc_r16's pages (streamer_common.hpp kHcR16Pages): nr = 1 the 7 of R2; nr > 1 the branches' views, E0, the y view(s),
-    the selector page, U_u, e_u, Ind, the E_i views, and L (the post-op's 32 x 32 L for G's in0, kHcLPage)"""
+    the selector page, U_u, e_u, Ind, the E_i views"""
     if nr == 1:
         return 7
     rv, tv = hc_rv(nr), hc_t_views(nr)
-    return 4 * rv + 1 + rv + 1 + nr + 1 + 1 + tv + 1
+    return 4 * rv + 1 + rv + 1 + nr + 1 + 1 + tv
 
 
 def hc_t_views(nr):
@@ -2789,9 +2789,6 @@ class ResidentModel:
                     else (SIZE_OS_ENV == "1" or (self.hc is not None and SIZE_OS_ENV != "0")) and src in SIZE_OS_KERNELS
                 )
                 defines = list(defines) + ([("RESIDENT_SIZE_OS", "1")] if size_os else [])
-                # (R7.1 triage, hc_probe 2: the writer's gather send reads L / O / S_i from L1, streamer_writer.cpp; a define, so that no
-                # other build's writer changes)
-                defines = list(defines) + ([("HC_PROBE_LO", "1")] if HC_PROBE == 2 and src == "streamer_writer.cpp" else [])
                 return ttnn.KernelDescriptor(
                     kernel_source=KDIR + src,
                     source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,

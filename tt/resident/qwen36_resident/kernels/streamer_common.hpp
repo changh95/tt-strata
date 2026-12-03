@@ -368,11 +368,7 @@ constexpr uint32_t hc_unit_branch(uint32_t slot) {
 // tiny tile 2 u + h row 0 ones at the columns R of half h, R = u mod NR), E_i (kHcOTiles kHcTViews pages: S_i's 0 / 1 selection)
 constexpr uint32_t kHcE0 = 4 * kHcRV, kHcYView = kHcE0 + 1, kHcOnesPage = kHcYView + kHcRV, kHcOnesTiny = kHcOnesPage * kHcTpv;
 constexpr uint32_t kHcUPage = kHcOnesPage + 1, kHcEuPage = kHcUPage + kNR, kHcIndPage = kHcEuPage + 1, kHcEPage = kHcIndPage + 1;
-// (NR > 1: then L, the post-op's 32 x 32 L = O sigmoid(O) for G's in0 — read as cb_hc_r16t's NR-row tiles, not through cb_hc_L: r71p
-// showed the matmul's in0 from cb_hc_L's tiny tiles 8 and 12 (its faces 2, 3) arriving as tiles 1 and 5; cb_hc_r16t's tiles of every
-// face read right, the DJ round's own in0)
-constexpr uint32_t kHcLPage = kHcEPage + kHcOTiles * kHcTViews;
-constexpr uint32_t kHcR16Pages = kNR == 1 ? kHcOnesPage + 1 : kHcLPage + 1;
+constexpr uint32_t kHcR16Pages = kNR == 1 ? kHcOnesPage + 1 : kHcEPage + kHcOTiles * kHcTViews;
 // the tiny tile (in cb_hc_r16t's NR-row tiles) of branch b's hidden tile j
 constexpr uint32_t hc_r16_tiny(uint32_t b, uint32_t j) { return b * kHcRV * kHcTpv + j; }
 static_assert(
@@ -432,11 +428,8 @@ constexpr uint32_t cb_ple_out = 38, kPleOutPages = 5;
 // (debug, named arg ple_debug: 1 = the PLE's R update computed but not stored, its conv rows not stored)
 constexpr bool kPleDebug = get_named_compile_time_arg_val("ple_debug") != 0;
 // (R7.1 triage, NR > 1 only; model.py HC_PROBE) named arg hc_probe: 1 = each up streamer sends, instead of its x_in tile, the post-op
-// stage j % 6 of branch 0 (0 x_in, 1 Rs_0, 2 g_0 R16_0,j, 3 W_0, 4 W_0 after cb_hc_S, 5 G_0); 2 = the writer sends 128 B of L1 instead:
-// gather tile t = 20 chip + j: t < 16 L's tiny tile t (cb_hc_r16 page kHcLPage, as G reads it), t < 32 O's tiny tile t - 16 (the
-// post-op's O = sum_i S_i T_i before the gate, bf16 in cb_hc_Lf), t < 72 S_i's chunk (t - 32) % 10 of i = (t - 32) / 10 (fp32 cb_hc_S
-// page i, kept: no W packed): bytes 2048 + 128 k (k < 3: face 2 rows 0..5), 3072 + 128 (k - 3) (face 3 rows 0..5), 256 + 128 (k - 6)
-// (face 0 rows 4..7), 1280 + 128 (k - 8) (face 1 rows 4..7); t >= 72 x_in as usual
+// stage j % 6 of branch 0 (0 x_in, 1 Rs_0, 2 g_0 R16_0,j, 3 W_0, 4 W_0 after cb_hc_S, 5 G_0). (Mode 2, the L / O / S_i dump from L1
+// that found r71lo's stale unpack geometry, is in tt-strata deb11602.)
 constexpr uint32_t kHcProbe = get_named_compile_time_arg_val("hc_probe");
 // (R7.1(a): a verify step's conv ring has 16 slots, position mod 16 — rejected rows never overwrite a slot the next step reads;
 // fn_hcb.PLE_RING)

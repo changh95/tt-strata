@@ -1384,15 +1384,8 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
     sigmoid_tile_init();
     sigmoid_tile(1);
     if (up) {
-        if constexpr (kHcProbe == 2) {  // (L in DEST 2, O kept in DEST 0 for the probe)
-            copy_dest_values_init();
-            copy_dest_values<DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b>(0, 2);
-            mul_binary_tile_init();
-            mul_binary_tile(2, 1, 2);
-        } else {
-            mul_binary_tile_init();
-            mul_binary_tile(0, 1, 0);
-        }
+        mul_binary_tile_init();
+        mul_binary_tile(0, 1, 0);
     }
     tile_regs_commit();
     tile_regs_wait();
@@ -1400,10 +1393,6 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
     pack_init(cb_hc_s);
     pack_tile(1, cb_hc_s);
     if (up) {
-        // (L for G's in0 as cb_hc_r16 page kHcLPage, read through cb_hc_r16t, see streamer_common.hpp; cb_hc_Lf's push below orders it)
-        pack_reconfig_data_format(cb_hc_r16);
-        pack_init(cb_hc_r16);
-        pack_tile<true>(kHcProbe == 2 ? 2 : 0, cb_hc_r16, kHcLPage);
         pack_reconfig_data_format(cb_hc_Lf);
         pack_init(cb_hc_Lf);
         pack_tile(0, cb_hc_Lf);
@@ -1470,12 +1459,12 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
         cb_push_back(cb_hc_S, 4);
         cb_wait_front(cb_hc_S, 4);
         cb_wait_front(cb_hc_Lf, 1);
-        hc_mm_init<kHcLo>(cb_hc_r16t, Entry<kHcDJ>::cb);
+        hc_mm_init<kHcLo>(cb_hc_L, Entry<kHcDJ>::cb);
         tile_regs_acquire();
         for (uint32_t b = 0; b < 4; b++) {
             with_block<kHcDJ>([&] {
                 for (uint32_t i = 0; i < 2 * 5; i++) {
-                    hc_mm<kHcLo>(cb_hc_r16t, Entry<kHcDJ>::cb, kHcLPage * kHcTpv + hc_in0_chunk(i), i, 1, b);
+                    hc_mm<kHcLo>(cb_hc_L, Entry<kHcDJ>::cb, hc_in0_chunk(i), i, 1, b);
                 }
             });
         }
