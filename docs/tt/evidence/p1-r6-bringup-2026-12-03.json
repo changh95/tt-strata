@@ -1,0 +1,183 @@
+{
+ "date": "2026-12-03",
+ "stage": "P1 R6: the resident decode serving inside our engine on the demo's mesh (strata-tt-engine --decode resident), bring-up per docs/tt/resident-r6-handoff.md 8.7",
+ "config": "pack Q2_0, 131,072 allocated, slabs 2048/1024/512, demo levers (pad, fused QSA score merge, traced hand-off, QSA block buckets), MTP off, --resident-kcb-kb 32 (worker L1 1,427,520), resident L1 arena (59.7 KB/bank), O3, QSA in place, PLE table in RAM, tt-metal-p1",
+ "step1_resident_idle": {
+  "info": {
+   "backend": "demo",
+   "ctx": 131008,
+   "mesh": "1x4",
+   "startup_s": "203",
+   "profile": "tt-quietbox-2",
+   "weights": "pack-Q2_0-99f2c6a2f433",
+   "tt_metal": "tt-metal-p1",
+   "replay": "pass",
+   "replay_records": "12/13 records identical",
+   "decode": "resident-idle",
+   "kcb_extra_kb": "32",
+   "worker_l1": "1427520",
+   "qsa_buckets": "on",
+   "prefix_reuse": "off",
+   "resident_resident": "R6",
+   "resident_build_s": "67",
+   "resident_context": "131072",
+   "resident_sampler": "host top-64 (temperature, top_k, top_p; seeded)",
+   "resident_trace": "on",
+   "resident_ple": "ram"
+  },
+  "start_s": 203.1,
+  "replay_log": [
+   "startup replay: gate_pass=True prompts=13"
+  ],
+  "reading": "the resident builds inside the demo's warm hook and captures its trace; the demo's own start-up replay still passes (12/13 records identical, gate require); no TT_FATAL, no CB clash, no program-cache miss"
+ },
+ "step2_handoff": {
+  "rows": [
+   {
+    "name": "code-review-1000-r0",
+    "position": 999,
+    "keys": {
+     "state": {
+      "equal": true,
+      "elements": 28311552,
+      "differ": 0,
+      "first": null
+     },
+     "hist": {
+      "equal": true,
+      "elements": 14155776,
+      "differ": 0,
+      "first": null
+     },
+     "ple_ring": {
+      "equal": true,
+      "elements": 147456,
+      "differ": 0,
+      "first": null
+     },
+     "token": {
+      "equal": true,
+      "elements": 6160,
+      "differ": 0,
+      "first": null
+     }
+    },
+    "equal": true,
+    "reset_errors": []
+   },
+   {
+    "name": "code-review-4000-r0",
+    "position": 3999,
+    "keys": {
+     "state": {
+      "equal": true,
+      "elements": 28311552,
+      "differ": 0,
+      "first": null
+     },
+     "hist": {
+      "equal": true,
+      "elements": 14155776,
+      "differ": 0,
+      "first": null
+     },
+     "ple_ring": {
+      "equal": true,
+      "elements": 147456,
+      "differ": 0,
+      "first": null
+     },
+     "token": {
+      "equal": true,
+      "elements": 6160,
+      "differ": 0,
+      "first": null
+     }
+    },
+    "equal": true,
+    "reset_errors": []
+   },
+   {
+    "name": "code-review-32000-r0",
+    "position": 32054,
+    "keys": {
+     "state": {
+      "equal": true,
+      "elements": 28311552,
+      "differ": 0,
+      "first": null
+     },
+     "hist": {
+      "equal": true,
+      "elements": 14155776,
+      "differ": 0,
+      "first": null
+     },
+     "ple_ring": {
+      "equal": true,
+      "elements": 147456,
+      "differ": 0,
+      "first": null
+     },
+     "token": {
+      "equal": true,
+      "elements": 6160,
+      "differ": 0,
+      "first": null
+     }
+    },
+    "equal": true,
+    "reset_errors": []
+   }
+  ],
+  "reading": "after prefill_external the resident's images equal the demo-derived expectation bit for bit at P = 999, 3999, 32054: GDN recurrent state (28.3M elements), conv history, PLE ring, token state"
+ },
+ "step3_request": {
+  "runs": [
+   {
+    "name": "code-review-1000-r0",
+    "prompt_tokens": 1000,
+    "resident": {
+     "prefill_s": 0.568,
+     "decode_s": 2.172,
+     "tok_s": 117.87,
+     "mode": "chunked"
+    },
+    "demo": {
+     "prefill_s": 0.518,
+     "decode_s": 7.088,
+     "tok_s": 35.97587014079147,
+     "wall_s": 7.634
+    },
+    "first_difference": 116
+   },
+   {
+    "name": "code-review-4000-r0",
+    "prompt_tokens": 4000,
+    "resident": {
+     "prefill_s": 1.842,
+     "decode_s": 2.4,
+     "tok_s": 106.65,
+     "mode": "chunked"
+    },
+    "demo": {
+     "prefill_s": 1.788,
+     "decode_s": 7.417,
+     "tok_s": 34.380812343030684,
+     "wall_s": 9.234
+    },
+    "first_difference": 1
+   }
+  ],
+  "reading": "one greedy 256-token request per prompt: resident 117.9 tok/s (1K) and 106.7 tok/s (4K); the demo decode on the same MTP-less chain 36 / 34 tok/s; the streams first differ at token 116 (1K) and token 1 (4K: the 0.08-nat near-tie where the resident = Ref A')"
+ },
+ "l1_history": "KCB 48 failed the demo's 131K+levers slab warm pass (resident L1 116.7 KB/bank -> fragmentation / CB clash); the resident's persistent L1 went to one top arena (59.7 KB/bank); KCB 48 + arena was still ~3 KB short; KCB 32 + arena passes (streamer O3 ~95.9 KB of the 101,248 B budget)",
+ "fixes_found": [
+  "QsaView rows vs tuples (d845762f)",
+  "demo (c0, c1) tuple PLE context (f0f3c59f)",
+  "raw-key ring written with a 1-D mapper re-tagged the demo's topology (1c630a9d)",
+  "r6_check compared fp32 vs bf16 images (68bf5dc2)",
+  "the session's _prefill_chunked override dropped handoff= (64937db1)"
+ ],
+ "raw": "strata-data/probes/p1/r6-s1-idle-pack32.*, r6-s2-handoff-fix4.*, r6-s3-request-fix4.*"
+}
