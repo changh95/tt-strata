@@ -57,8 +57,11 @@ def builds_resident(mode: str) -> bool:
 
 
 def resident_env(kcb_kb: int = DEFAULT_KCB_KB) -> dict[str, str]:
-    """The four variables of `--decode resident`, all from one N: the resident reads RESIDENT_KCB_EXTRA_KB at import and checks the L1 allocator
-    base against it (qwen36_resident/common.py, tests/e0_bringup.py:44-52); the demo opens the mesh with QWEN38_WORKER_L1_SIZE (patch 0011)."""
+    """The variables of `--decode resident`, the sizes from one N: the resident reads RESIDENT_KCB_EXTRA_KB at import and checks the L1 allocator
+    base against it (qwen36_resident/common.py, tests/e0_bringup.py:44-52); the demo opens the mesh with QWEN38_WORKER_L1_SIZE (patch 0011).
+    RESIDENT_QSA_INPLACE=1: the resident's QSA layers read and write the demo's caches in place (qwen36_resident/model.py:158-161, read at
+    import; r6_engine.build refuses to build without it). RESIDENT_SIZE_OS=0 (O3 kernels: Os costs ~0.35 ms per step, and O3 fits at KCB 48)
+    and RESIDENT_QSA_DEBUG=0 (no score/list debug buffers), as every R4/R5 device run used."""
     if isinstance(kcb_kb, bool) or type(kcb_kb) is not int or not 0 <= kcb_kb <= MAX_KCB_KB:
         raise ResidentConfigError(f"the resident's extra kernel config KB must be an int in 0..{MAX_KCB_KB}, got {kcb_kb!r}")
     return {
@@ -66,6 +69,9 @@ def resident_env(kcb_kb: int = DEFAULT_KCB_KB) -> dict[str, str]:
         "RESIDENT_MODEL": "flashnext",
         "RESIDENT_KCB_EXTRA_KB": str(kcb_kb),
         "QWEN38_WORKER_L1_SIZE": str(BH_WORKER_L1 - kcb_kb * 1024),
+        "RESIDENT_QSA_INPLACE": "1",
+        "RESIDENT_SIZE_OS": "0",
+        "RESIDENT_QSA_DEBUG": "0",
     }
 
 

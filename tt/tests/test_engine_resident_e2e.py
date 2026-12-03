@@ -265,7 +265,8 @@ def test_r6_check_compares_images_bit_for_bit():
 
 
 class HandoffResident(E2EResident):
-    """read_images / expected_images as agreed (r3-moe, 2026-12-03): the fake's "image" is the demo state it was handed, unless `corrupt`."""
+    """read_images / expected_images as agreed (r3-moe, 2026-12-03; both instance methods, keys state / hist / ple_ring / token): the fake's
+    "image" is the demo state it was handed, unless `corrupt`."""
 
     corrupt = False
 
@@ -278,14 +279,13 @@ class HandoffResident(E2EResident):
         rec = {L: torch.full((4, 12, 128, 128), float(L)) for L, _ in self.view.gdn_recurrent}
         if self.corrupt:
             rec[0][1, 2, 3, 4] = -1.0
-        return {"state": rec, "words": [self.position, self.token]}
+        return {"state": rec, "token": [self.position, self.token]}
 
-    @classmethod
-    def expected_images(cls, demo, position):
+    def expected_images(self, demo, position):
         assert set(demo) == {"recurrent", "history", "ple_history", "ple_context", "token"}
         assert demo["recurrent"][0].shape == (4, 12, 128, 128) and demo["history"][0].shape[:2] == (4, 32)
         assert demo["ple_history"].shape == (4, 9, 4, 640)
-        return {"state": demo["recurrent"], "words": [position, demo["token"]]}
+        return {"state": demo["recurrent"], "token": [position, demo["token"]]}
 
 
 @pytest.mark.parametrize("corrupt", [False, True])
@@ -310,7 +310,7 @@ def test_r6_check_handoff_reads_the_demo_state_starts_the_resident_and_compares(
     EVENTS.clear()
     res = r6_check.handoff_check(b, PROMPT, per_chip)
     assert res["position"] == len(PROMPT) - 1 and res["equal"] is (not corrupt)
-    assert res["keys"]["words"]["equal"] and res["keys"]["state"]["equal"] is (not corrupt)
+    assert res["keys"]["token"]["equal"] and res["keys"]["state"]["equal"] is (not corrupt)
     if corrupt:
         assert res["keys"]["state"]["differ"] == 1
     assert EVENTS[:2] == ["session.reset", ("prefill", len(PROMPT) - 1, "external", 32)]

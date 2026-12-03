@@ -141,7 +141,8 @@ PROMPT = list(range(100, 140))                    # 40 tokens: the chunked prefi
 def test_one_n_gives_the_kernel_config_buffer_and_the_worker_l1():
     e = R.resident_env(48)
     assert e == {"QWEN38_PREFILL_HANDOFF": "external", "RESIDENT_MODEL": "flashnext", "RESIDENT_KCB_EXTRA_KB": "48",
-                 "QWEN38_WORKER_L1_SIZE": str(1_460_288 - 48 * 1024)}
+                 "QWEN38_WORKER_L1_SIZE": str(1_460_288 - 48 * 1024), "RESIDENT_QSA_INPLACE": "1",
+                 "RESIDENT_SIZE_OS": "0", "RESIDENT_QSA_DEBUG": "0"}
     assert e["QWEN38_WORKER_L1_SIZE"] == "1411136"
     assert R.resident_env(0)["QWEN38_WORKER_L1_SIZE"] == "1460288"
     assert all(int(R.resident_env(n)["QWEN38_WORKER_L1_SIZE"]) % 64 == 0 for n in range(0, 257, 8))    # the demo's switch wants a multiple of 64

@@ -100,7 +100,7 @@ def handoff_check(backend, ids: list[int], per_chip) -> dict:
     demo = dict(read_demo_state(view, per_chip), ple_context=p.ple_context, token=ids[-1])
     r.start(int(p.position), ids[-1], p.ple_context, sampling=None, from_demo=True)
     r.stop()
-    got, want = r.read_images(), type(r).expected_images(demo, int(p.position))
+    got, want = r.read_images(), r.expected_images(demo, int(p.position))      # an instance method: it needs the built layers and ring geometry
     res = {"position": int(p.position), "keys": compare_images(got, want)}
     res["equal"] = all(v.get("equal") for v in res["keys"].values())
     r.reset()

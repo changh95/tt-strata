@@ -169,7 +169,7 @@ def demo_environment(ns: argparse.Namespace) -> None:
         sys.path.insert(0, entry)
     # and no pinned uploads: a pin of the checkpoint's file mapping can loop in the kernel where no signal but SIGKILL ends it (docs/incidents/2026-12-02.md)
     os.environ[demo_env.PIN_LIMIT_VAR] = e[demo_env.PIN_LIMIT_VAR]
-    # and --decode resident's four variables from one N (tt/engine/engine_resident.py): read at import by the resident and at the mesh open by the demo
+    # and --decode resident's variables from one N, plus RESIDENT_QSA_INPLACE=1 (tt/engine/engine_resident.py): read at import by the resident, at the mesh open by the demo
     if getattr(ns, "decode", "demo") in ("resident", "resident-idle"):
         import engine_resident
         try:
