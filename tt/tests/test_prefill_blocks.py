@@ -115,7 +115,9 @@ def test_the_labeler_records_nested_calls_roles_captures_and_replays():
     assert d["captures"] == [{"trace": 8, "start": 100, "end": ids.n}] and d["replays"] == [{"trace": 8, "request": 1}, {"trace": 8, "request": 1}]
     # the demo checks `_ttnn_execute_trace`'s doc for its blocking keyword (tools/resident_decode.py:167, 183-184): the wrapper keeps it
     import inspect
-    assert "blocking: bool" in inspect.getdoc(tt._ttnn_execute_trace).splitlines()[0] and tt.execute_trace is tt._ttnn_execute_trace
+    first = lambda f: inspect.getdoc(f).splitlines()[0]                # noqa: E731
+    assert first(tt._ttnn_execute_trace) == first(tt._ttnn_execute_trace.__wrapped__) and "blocking: bool" in first(tt._ttnn_execute_trace)
+    assert tt.execute_trace is tt._ttnn_execute_trace
     assert B.trace_rows(d) == {8: 2048}
     # the innermost label of every id of the capture
     idx = B.IntervalIndex(d["intervals"])

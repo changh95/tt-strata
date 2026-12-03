@@ -116,8 +116,9 @@
     "drain_ms": 952.8
    }
   },
-  "reading": "the resident's start after the prefill (the R7 hand-off) costs about 80 ms per request at every length: 13% of the 1K prompt time, 4% at 4K. The host's n-gram lookup and row packing are 31 / 75 / 662 ms at 1K / 4K / 32K; the driver's wall time is the sum of prepare + upload + slab waits + the final drain, so how much of the host work hides under the device cannot be told from these timings (the slab waits are the device's share at least)",
-  "raw": "strata-data/probes/p1/rp0-d2-host/decode-profile.json"
+  "reading": "the resident's start after the prefill (the R7 hand-off, with the MTP layer's caches) costs about 80 ms per request at every length, not the 50 ms the plan took from R6: 13% of the 1K prompt time, 4% at 4K. The host's n-gram lookup and row packing (31 / 75 / 662 ms at 1K / 4K / 32K) run under the previous slab's replay (driver :763-765) except for the first slab's, so the slab waits and the drain are the device's time: 4K about 0.80 + 0.96 s, 32K about 12.45 + 0.95 s",
+  "raw": "strata-data/probes/p1/rp0-d2-host/decode-profile.json",
+  "what_handoff_ms_is": "with QWEN38_PREFILL_HANDOFF=external the driver's handoff_ms is only the drain: synchronize_device right after the replay loop (demo tools/qwen38_prefill_driver.py:799-808, 827). It therefore holds the device execution of everything still queued when the loop ends: the host runs one slab ahead (after enqueuing slab i it prepares slab i+1's inputs under slab i's replay, then waits for slab i-1's event, :763-776), so the last slab and the padded tail chunk at least. 1K (one slab): 489 ms is nearly the whole device prefill; 4K and 32K: 958 / 953 ms is about the last 2048 slab plus the tail chunk"
  },
  "d3_gate": {
   "status": "measured 2026-12-03 16:0x-16:19Z (queue122), rp0-d3.sh; start 42.5 C, max 52.3 C, AICLK 1293-1350 MHz under load (median 1350), no thermal trip",
