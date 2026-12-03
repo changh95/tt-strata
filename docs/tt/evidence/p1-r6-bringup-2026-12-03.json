@@ -284,5 +284,15 @@
   "result": "no hang. P=32769/32770 (complete 8192): split off as designed. P=32771 (complete 8193): hub launches_on 1, phases 1, rounds_done 3, failed 0 on all 4 chips; leaders failed_round 0, rounds_done 3; qsa_list equal on all chips, ascending, missing/extra empty (per chip 131/148/129/104 entries); top-512 overlap vs LoFi 0.986, argmax 104 = reference",
   "thermal": "start below 50 C, max 56.0 C, AICLK median 1350 MHz",
   "raw": "strata-data/probes/p1/r0/hp-qsa2.{out,json} (queue75)"
+ },
+ "smoke_resident_c_sampler_fix": {
+  "what": "the serving config's engine smoke after aec2ae49 (QSA token reads 64 B-aligned) and 61e57a5f (R6.1b: each chip's candidate lists in one DRAM read, numpy merge/draw, splitmix64 draws)",
+  "replay": "pass, 13/13 records identical: the resident records still hold for this build",
+  "sampled": "48 tokens in 476.3 ms decode = 9.9 ms/token (R6.1: 12.7); same seed identical, other seed differs",
+  "greedy_same_run": "16 tokens in 129.3 ms = 8.1 ms/token",
+  "open": "~1.8 ms/token of sampler overhead remains (device-side list insertion or the DRAM read: to be split with a sampled-mode timing)",
+  "other_phases": "start (READY in 205 s), bitexact, stop (cancel 0.15 s), errors, quit: ok",
+  "thermal": "start below 50 C, max 63.0 C, AICLK median 1350.0 MHz",
+  "raw": "strata-data/probes/p1/smoke-resident-c.{json,out,err,thermal.jsonl} (queue77)"
  }
 }
