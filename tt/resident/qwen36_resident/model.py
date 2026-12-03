@@ -229,6 +229,13 @@ PLE_L1 = 96 * 64 + 4 * 64 + 4 * 64 + 3 * 64 + 5 * 64
 PLE_DEBUG = int(os.environ.get("RESIDENT_PLE_DEBUG", "0"))  # (triage: 1 = the PLE's R update and conv-row store not stored)
 SIZE_OS_KERNELS = ("streamer_reader.cpp", "streamer_writer.cpp", "streamer_compute.cpp")
 SIZE_OS_ENV = os.environ.get("RESIDENT_SIZE_OS")  # ("1": also without hc; "0": not even with hc)
+# (P1, KCB budget: RESIDENT_SIZE_OS may also name the streamer kernels built for size, e.g. "writer" or "reader,writer" — the others O3;
+# reader / writer: the whole data-movement kernel, compute: its MoE functions — to time each part's cost against its text)
+_SIZE_OS_PART = {"reader": "streamer_reader.cpp", "writer": "streamer_writer.cpp", "compute": "streamer_compute.cpp"}
+SIZE_OS_ONLY = (
+    tuple(_SIZE_OS_PART[p.strip()] for p in SIZE_OS_ENV.split(",") if p.strip())
+    if SIZE_OS_ENV not in (None, "", "0", "1") else None
+)
 MOE_BANK_PRIORITY = os.environ.get("RESIDENT_MOE_BANK_PRIORITY", "1") == "1"
 # O-1d (RESIDENT_HUB_SLOTS 4, with HUB_BFP8 at row groups): the hub all-reduces a round's groups through four slots,
 # all sent before the first is summed (mlp_hub.cpp kSlots); bf16 slots: four do not fit L1
@@ -2682,7 +2689,10 @@ class ResidentModel:
                 # streamer core's kernels sit at the kernel config buffer's limit)
                 defines = list(defines) + ([("RESIDENT_DM_OS", "1")] if self.vrows and src in DM_OS_KERNELS else [])
                 # (tt-strata P1 R2: with hc the streamer kernels built for size, SIZE_OS_KERNELS)
-                size_os = (SIZE_OS_ENV == "1" or (self.hc is not None and SIZE_OS_ENV != "0")) and src in SIZE_OS_KERNELS
+                size_os = (
+                    src in SIZE_OS_ONLY if SIZE_OS_ONLY is not None
+                    else (SIZE_OS_ENV == "1" or (self.hc is not None and SIZE_OS_ENV != "0")) and src in SIZE_OS_KERNELS
+                )
                 defines = list(defines) + ([("RESIDENT_SIZE_OS", "1")] if size_os else [])
                 return ttnn.KernelDescriptor(
                     kernel_source=KDIR + src,
