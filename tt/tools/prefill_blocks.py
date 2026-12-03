@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import bisect
 import csv
+import functools
 import json
 import sys
 from collections import defaultdict
@@ -189,18 +190,23 @@ class Labeler:
         begin, end = ttnn.begin_trace_capture, ttnn.end_trace_capture
         execute = getattr(ttnn, "_ttnn_execute_trace", None) or ttnn.execute_trace
 
+        # functools.wraps keeps each binding's doc: the demo reads `_ttnn_execute_trace`'s signature line to check its blocking keyword
+        # (tools/resident_decode.py:167, 183-184)
+        @functools.wraps(begin)
         def begin_trace_capture(*a, **k):
             start = labeler.get_id()
             trace = begin(*a, **k)
             labeler._open_captures[int(trace)] = start
             return trace
 
+        @functools.wraps(end)
         def end_trace_capture(mesh, trace, *a, **k):
             out = end(mesh, trace, *a, **k)
             t = int(trace)
             labeler.captures.append({"trace": t, "start": labeler._open_captures.pop(t, None), "end": labeler.get_id()})
             return out
 
+        @functools.wraps(execute)
         def execute_trace(mesh, trace, *a, **k):
             labeler.replays.append({"trace": int(trace), "request": labeler.request})
             return execute(mesh, trace, *a, **k)

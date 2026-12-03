@@ -92,6 +92,7 @@ def fake_ttnn(ids):
         return None
 
     def execute(mesh, trace, cq_id=0, blocking=False):
+        """execute_trace(mesh_device: ttnn.MeshDevice, trace_id: ttnn.MeshTraceId, *, cq_id: int = 0, blocking: bool = True) -> None"""
         return None
     return types.SimpleNamespace(begin_trace_capture=begin, end_trace_capture=end, _ttnn_execute_trace=execute, execute_trace=execute)
 
@@ -112,6 +113,9 @@ def test_the_labeler_records_nested_calls_roles_captures_and_replays():
     paths = [p for s, e, depth, p in d["intervals"]]
     assert "L3:r2048/gr.attn.read" in paths and "L3:r2048/gr.mlp.write" in paths and "L3:r2048/moe/moe.compute" in paths
     assert d["captures"] == [{"trace": 8, "start": 100, "end": ids.n}] and d["replays"] == [{"trace": 8, "request": 1}, {"trace": 8, "request": 1}]
+    # the demo checks `_ttnn_execute_trace`'s doc for its blocking keyword (tools/resident_decode.py:167, 183-184): the wrapper keeps it
+    import inspect
+    assert "blocking: bool" in inspect.getdoc(tt._ttnn_execute_trace).splitlines()[0] and tt.execute_trace is tt._ttnn_execute_trace
     assert B.trace_rows(d) == {8: 2048}
     # the innermost label of every id of the capture
     idx = B.IntervalIndex(d["intervals"])
@@ -199,3 +203,27 @@ def test_every_wrapped_method_is_a_method_of_the_demo(forget_demo_oracles):
     if bad and any(m.endswith("forward_chunk_rows") or m.endswith("forward_slab_rows") for m in bad) and len(bad) <= 2:
         pytest.skip(f"{paths.TT_METAL} lacks the MTP slab pass (tt/patches/p1-prefill-levers): {bad}")
     assert bad == []
+
+
+def test_the_demos_runtime_check_still_passes_with_the_labels_installed(forget_demo_oracles, monkeypatch):
+    """RP0 D1's first run died in the chain's runtime surface check (tools/resident_decode.py:183-184): the wrapped `_ttnn_execute_trace`
+    had lost the binding's signature line. With the labels installed on the real ttnn the check passes."""
+    pytest.importorskip("torch")
+    if os.environ.get("TT_VISIBLE_DEVICES", None) != "":
+        pytest.skip("importing the demo's ttnn modules needs TT_VISIBLE_DEVICES= (empty)")
+    ttnn = pytest.importorskip("ttnn")
+    if not (paths.DEMO_DIR / "reference.py").exists():
+        pytest.skip("the demo is not on this machine")
+    if str(paths.TT_METAL) not in sys.path:
+        sys.path.insert(0, str(paths.TT_METAL))
+    for name in ("begin_trace_capture", "end_trace_capture", "_ttnn_execute_trace", "execute_trace"):
+        monkeypatch.setattr(ttnn, name, getattr(ttnn, name))          # restored after the test
+    for mod, cls, meth, _label in B.WRAPS:                            # the wrapped demo methods are restored after the test too
+        c = getattr(importlib.import_module(f"{B.PKG}.{mod}"), cls, None)
+        if c is not None and meth in c.__dict__:
+            monkeypatch.setattr(c, meth, c.__dict__[meth])
+    resident_decode = importlib.import_module(f"{B.PKG}.tools.resident_decode")
+    before = resident_decode.b5b_runtime_surface()["execute_trace"]
+    lab = B.install(importlib.import_module, ttnn, get_id=lambda: 0)
+    assert ttnn._ttnn_execute_trace.__wrapped__ is not None and lab.installed
+    assert resident_decode.b5b_runtime_surface()["execute_trace"] == before

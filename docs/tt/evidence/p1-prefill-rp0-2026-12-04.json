@@ -1,6 +1,6 @@
 {
  "date": "2026-12-04",
- "stage": "P1 prefill redesign RP0 (docs/tt/prefill-redesign-plan.md §1 and §3): the measurements that fix the baseline and the gate before RP1",
+ "stage": "P1 prefill redesign RP0 (docs/tt/prefill-redesign-plan.md \u00a71 and \u00a73): the measurements that fix the baseline and the gate before RP1",
  "tools": {
   "tt/tools/prefill_blocks.py": "D1: labels every device op with the demo call that dispatched it (runtime ids around the wrapped calls, trace captures and replays recorded), then splits the profiler CSV per block, op category and replay session",
   "tt/tools/decode_profile.py": "--block-labels, --drain-each-progress (D1); several --prompt-name values in one start and the resident path's prefill split (D2)",
@@ -10,24 +10,244 @@
  "c1_qsa_selection_union": {
   "method": "Ref A' (float32 CPU forward of the Q2_0 pack, tt/ref/ref_a.py) over code-review-4000-r0 and -r1 (4,000 tokens each); every QSA layer's per-row selection (demo tt/layer.py:36-38, Qwen38DecoderLayerAux.selected_tokens); rows 2,051..3,999 (more than 512 complete blocks, so the selection is sparse); the union of the selected complete blocks over tiles of 32 / 64 / 128 consecutive rows, counting the blocks complete for the tile's first row",
   "selected_tokens_per_row": "2,048 in every sampled row (512 blocks x 4)",
-  "tile_32": {"union_blocks_median": 735, "p90": 885, "max": 967, "union_over_512_median": 1.436, "p90_ratio": 1.729, "kv_read_vs_per_row_gather_median": 0.0449, "tiles": 1440},
-  "tile_64": {"union_blocks_median": 749, "p90": 912, "union_over_512_median": 1.463, "kv_read_vs_per_row_gather_median": 0.0229, "tiles": 696},
-  "tile_128": {"union_blocks_median": 751, "p90": 924, "union_over_512_median": 1.467, "kv_read_vs_per_row_gather_median": 0.0115, "tiles": 336},
+  "tile_32": {
+   "union_blocks_median": 735,
+   "p90": 885,
+   "max": 967,
+   "union_over_512_median": 1.436,
+   "p90_ratio": 1.729,
+   "kv_read_vs_per_row_gather_median": 0.0449,
+   "tiles": 1440
+  },
+  "tile_64": {
+   "union_blocks_median": 749,
+   "p90": 912,
+   "union_over_512_median": 1.463,
+   "kv_read_vs_per_row_gather_median": 0.0229,
+   "tiles": 696
+  },
+  "tile_128": {
+   "union_blocks_median": 751,
+   "p90": 924,
+   "union_over_512_median": 1.467,
+   "kv_read_vs_per_row_gather_median": 0.0115,
+   "tiles": 336
+  },
   "reading": "between 2K and 4K a 32-row tile's union is about 1.4x one row's 512 blocks: nearly every complete block (about 512-1,000 exist there). A tile that loads its union once reads about 4.5% of the KV that per-row gathers read (32 rows), 1.2% for 128-row tiles. The 32K regime (about 8,000 blocks) cannot be measured on the CPU: the oracle's dense [T, T] attention does not fit at 32K. It needs the device's selections (RP3)",
   "wall_s": 742.5,
   "raw": "strata-data/probes/p1/rp0-cpu/stats.json"
  },
  "d4_expert_load_2048_windows": {
   "method": "the same Ref A' run's routing (10 experts per token per layer): per 2,048-row window (2 per prompt, 48 layers: 192 windows) tokens per expert and token-expert pairs per chip with the demo's ownership, expert e on chip e // 128 (ttnn/moe.py:57, 263-267)",
-  "hottest_expert_tokens": {"median": 864, "p90": 1290, "max": 1709, "min": 286},
-  "experts_over_128_tokens": {"median": 36, "p90": 44, "max": 50},
-  "experts_over_256_tokens": {"median": 13, "p90": 17, "max": 24},
-  "experts_used": {"median": 428, "p90": 469, "max": 489},
-  "busiest_chip_share_of_pairs": {"median": 0.2967, "p90": 0.3456, "max": 0.4582, "even": 0.25},
-  "reading": "the hottest expert of a layer takes 42% of a 2,048-row window's tokens at the median (as projected in plan §2.3 from 1,000-token windows: 700-1,700). 13 experts per window exceed 256 tokens. So the slab MoE must split hot experts over cores (by columns, weights read once). The busiest chip's 30% (p90 35%, max 46%) is about 6,100 pairs, about 60 GFLOP: 0.4 ms at 150 TFLOPS, under the 0.92 ms weight read",
+  "hottest_expert_tokens": {
+   "median": 864,
+   "p90": 1290,
+   "max": 1709,
+   "min": 286
+  },
+  "experts_over_128_tokens": {
+   "median": 36,
+   "p90": 44,
+   "max": 50
+  },
+  "experts_over_256_tokens": {
+   "median": 13,
+   "p90": 17,
+   "max": 24
+  },
+  "experts_used": {
+   "median": 428,
+   "p90": 469,
+   "max": 489
+  },
+  "busiest_chip_share_of_pairs": {
+   "median": 0.2967,
+   "p90": 0.3456,
+   "max": 0.4582,
+   "even": 0.25
+  },
+  "reading": "the hottest expert of a layer takes 42% of a 2,048-row window's tokens at the median (as projected in plan \u00a72.3 from 1,000-token windows: 700-1,700). 13 experts per window exceed 256 tokens. So the slab MoE must split hot experts over cores (by columns, weights read once). The busiest chip's 30% (p90 35%, max 46%) is about 6,100 pairs, about 60 GFLOP: 0.4 ms at 150 TFLOPS, under the 0.92 ms weight read",
   "raw": "strata-data/probes/p1/rp0-cpu/stats.json (windows), strata-data/probes/p1/rp0-cpu/routing-code-review-4000.pt"
  },
- "d1_per_block_device_time": {"status": "pending: scratchpad rp0-scripts/rp0-d1.sh (the lead's queue)"},
- "d2_host_split": {"status": "pending: rp0-d2.sh"},
- "d3_gate": {"status": "pending: rp0-d3.sh", "gate": {"ccl_slab_ms_limit": 35.0, "matmul_weighted_tflops_limit": 150.0}}
+ "d1_per_block_device_time": {
+  "status": "first run failed before the warm pass (queue122 rp0-d1-4k, rc 1): the label wrapper of ttnn._ttnn_execute_trace hid the binding's signature line, which the chain's runtime surface check reads (demo tools/resident_decode.py:167, 183-184). Fixed (functools.wraps; a test runs that check with the labels installed); rerun rp0-d1.sh",
+  "raw": "strata-data/probes/p1/rp0-d1-4k/run.err"
+ },
+ "d2_host_split": {
+  "status": "measured 2026-12-03 16:19-16:23Z (queue122), rp0-d2.sh: the serving run-config (resident MTP decode, 131,072 allocated, KCB 40, demo levers), one start, two requests per prompt, the second's numbers; start 46.0 C, max 63.2 C, AICLK 1256-1350 MHz under load, no thermal trip",
+  "per_prompt": {
+   "code-review-1000-r0": {
+    "prompt_tokens": 1000,
+    "prefill_s": 0.6132,
+    "driver_wall_ms": 533.4,
+    "after_driver_ms (the R7 hand-off and the resident's start)": 79.763,
+    "slabs": 1,
+    "chunks": 1,
+    "long_chunks": 0,
+    "host_prepare_ms (n-gram lookup, row packing)": 30.8,
+    "host_upload_ms": 1.1,
+    "slab_wait_ms": 0.0,
+    "drain_ms": 488.9
+   },
+   "code-review-4000-r0": {
+    "prompt_tokens": 4000,
+    "prefill_s": 1.922,
+    "driver_wall_ms": 1843.9,
+    "after_driver_ms (the R7 hand-off and the resident's start)": 78.092,
+    "slabs": 2,
+    "chunks": 1,
+    "long_chunks": 0,
+    "host_prepare_ms (n-gram lookup, row packing)": 74.5,
+    "host_upload_ms": 2.6,
+    "slab_wait_ms": 796.1,
+    "drain_ms": 958.1
+   },
+   "code-review-32000-r0": {
+    "prompt_tokens": 32055,
+    "prefill_s": 14.195,
+    "driver_wall_ms": 14113.2,
+    "after_driver_ms (the R7 hand-off and the resident's start)": 81.783,
+    "slabs": 17,
+    "chunks": 1,
+    "long_chunks": 0,
+    "host_prepare_ms (n-gram lookup, row packing)": 662.0,
+    "host_upload_ms": 27.6,
+    "slab_wait_ms": 12452.8,
+    "drain_ms": 952.8
+   }
+  },
+  "reading": "the resident's start after the prefill (the R7 hand-off) costs about 80 ms per request at every length: 13% of the 1K prompt time, 4% at 4K. The host's n-gram lookup and row packing are 31 / 75 / 662 ms at 1K / 4K / 32K; the driver's wall time is the sum of prepare + upload + slab waits + the final drain, so how much of the host work hides under the device cannot be told from these timings (the slab waits are the device's share at least)",
+  "raw": "strata-data/probes/p1/rp0-d2-host/decode-profile.json"
+ },
+ "d3_gate": {
+  "status": "measured 2026-12-03 16:0x-16:19Z (queue122), rp0-d3.sh; start 42.5 C, max 52.3 C, AICLK 1293-1350 MHz under load (median 1350), no thermal trip",
+  "grid": [
+   11,
+   10
+  ],
+  "gate": {
+   "ccl_slab_ms": 29.645,
+   "ccl_limit_ms": 35.0,
+   "matmul_weighted_tflops": 177.2,
+   "matmul_limit_tflops": 150.0,
+   "ccl_pass": true,
+   "matmul_pass": true,
+   "pass": true
+  },
+  "reading": "PASS. The SP <-> TP switches of a 2048-row slab (2 all-gathers + 2 reduce-scatters per layer, 49 layers, bfp8_b) take 29.6 ms (bf16: 40.6 ms), under 35. The projections' best configs reach 177 TFLOPS weighted by their FLOPs per slab (19.4 ms of matmul per slab), over 150; ttnn's own choice gives 121-172 TFLOPS on the large projections",
+  "ccl_ms_per_call": {
+   "all_gather_rows/2048/bfloat16": 0.2018,
+   "reduce_scatter_rows/2048/bfloat16": 0.2123,
+   "all_gather_width/2048/bfloat16": 0.2059,
+   "all_gather_rows/2048/bfloat8_b": 0.1167,
+   "reduce_scatter_rows/2048/bfloat8_b": 0.1858,
+   "all_gather_width/2048/bfloat8_b": 0.1126,
+   "all_gather_rows/4096/bfloat16": 0.3861,
+   "reduce_scatter_rows/4096/bfloat16": 0.4005,
+   "all_gather_width/4096/bfloat16": 0.3743,
+   "all_gather_rows/4096/bfloat8_b": 0.2153,
+   "reduce_scatter_rows/4096/bfloat8_b": 0.3609,
+   "all_gather_width/4096/bfloat8_b": 0.2148
+  },
+  "matmul_best_at_2048_bf8_act": {
+   "gdn_in": {
+    "ms": 0.1608,
+    "tflops": 269.1,
+    "grid_in0w_subblock": [
+     [
+      11,
+      10
+     ],
+     8,
+     [
+      7,
+      1
+     ]
+    ]
+   },
+   "gdn_out": {
+    "ms": 0.0828,
+    "tflops": 194.4,
+    "grid_in0w_subblock": [
+     [
+      10,
+      10
+     ],
+     8,
+     [
+      1,
+      8
+     ]
+    ]
+   },
+   "qsa_in": {
+    "ms": 0.165,
+    "tflops": 268.5,
+    "grid_in0w_subblock": [
+     [
+      11,
+      10
+     ],
+     8,
+     [
+      7,
+      1
+     ]
+    ]
+   },
+   "qsa_out": {
+    "ms": 0.0834,
+    "tflops": 193.2,
+    "grid_in0w_subblock": [
+     [
+      10,
+      10
+     ],
+     8,
+     [
+      1,
+      8
+     ]
+    ]
+   },
+   "shared_gate_up": {
+    "ms": 0.0463,
+    "tflops": 72.4,
+    "grid_in0w_subblock": [
+     [
+      10,
+      10
+     ],
+     8,
+     [
+      7,
+      1
+     ]
+    ]
+   },
+   "shared_down": {
+    "ms": 0.0533,
+    "tflops": 31.5,
+    "grid_in0w_subblock": null
+   },
+   "router": {
+    "ms": 0.0509,
+    "tflops": 105.5,
+    "grid_in0w_subblock": [
+     [
+      11,
+      10
+     ],
+     8,
+     [
+      7,
+      1
+     ]
+    ]
+   }
+  },
+  "matmul_slab_ms": 19.373,
+  "notes": "the per-chip compute grid is 11 x 10 = 110 cores (the probe's compute_with_storage_grid_size), not 13 x 10; shared-expert and router shapes are small (31-105 TFLOPS) but weigh little",
+  "raw": "strata-data/probes/p1/rp0-d3-probe/probe.json"
+ }
 }
