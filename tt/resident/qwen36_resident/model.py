@@ -1549,11 +1549,83 @@ class ResidentModel:
         # ---- streamer tensors
         # (row groups: a shard holds every group's rows, tile row gr = group gr: o block gr at gr * o_tiles tiles)
         LR = self.launch_rows
+
+        # P1 R6 (l1_pack): the L1 allocator reserves a buffer's range on every bank, so buffers on disjoint core sets share one range: ONE
+        # arena (a single L1 allocation, the build's first) over the streamers, the attention workers, the leader, the GDN heads and the
+        # hub. Its range: [0, A) the buffers of several sets (M: workers + leader, mean: leader + tails, the mixer rows: heads + leader +
+        # tails), then per set its own from A — the leader's selection buffer and row-max slots, the workers' q, selection receive
+        # buffer and ones tile, the streamers' o, MoE records and logits; the hub's route lists at 0. The host-read buffers (argmax_t,
+        # cand_stage_t) stay apart (model.logits() / mixer_output(), debug reads, are not served with it). The constants (ones, 1 / HD) are written at their offsets on every core of the arena: where another
+        # set's buffer overlaps them it is written before it is read (the leader's histogram slots). CBs over these take the slot's
+        # offset, cores and format (T below). (R6: 104 -> 71 -> ~63 KB a bank of resident L1.)
+        self.arena_t, arena, arena_fmt = None, {}, {}
+        if l1_pack is None:  # (RESIDENT_L1_PACK=1: wherever it applies — r2_check's R5 models; the R6 engine passes True)
+            l1_pack = (os.environ.get("RESIDENT_L1_PACK", "0") == "1" and QSA_INPLACE and not QSA_CHIPSPLIT and share is None
+                       and not self._l1_union and groups == 1 and self.moe_router and not K_BFP4)
+        if l1_pack:
+            assert (QSA_INPLACE and not QSA_CHIPSPLIT and share is None and not self._l1_union and groups == 1 and self.moe_router
+                    and not K_BFP4 and not self.attn_pipe and self.attn_tails == 1), "l1_pack: the R6 model"
+            w0, w1 = workers[0], workers[-1]
+            xy = lambda cs: {(c.x, c.y) for c in cs}  # noqa: E731
+            sets = dict(lead=xy([leader]), work={(x, y) for x in range(w0.x, w1.x + 1) for y in range(w0.y, w1.y + 1)},
+                        stream=xy(cores), heads=xy(heads), hub=xy([hub]))
+            names = list(sets)
+            assert all(not (sets[a_] & sets[b_]) for i, a_ in enumerate(names) for b_ in names[i + 1:]), "l1_pack: disjoint core sets"
+            assert xy(tail_cores) <= sets["work"]
+            al = lambda b: (b + 63) // 64 * 64  # noqa: E731
+            full_d, tiny_d = ttnn.TileDescriptor(TILE, TILE), ttnn.TileDescriptor(B, TILE)
+            nq_ = 2 if self.attn_pipe else 1
+            ag_ = max(p for p in range(1, R + 1) if R % p == 0 and p * d.h <= TILE) if R > 2 and ATTN_PACKED else 1
+            sw_ = (512 if ag_ > 1 and ag_ * d.h > 16 else 128) * nq_
+            qT_ = d.Dt + QID // TILE
+            row_w_ = max(d.g_cols, d.a_cols)
+            # (name: bytes, cores, CB format (dtype, page, tile) when a CB lies over it)
+            sizes = dict(M=(TILE * nq_ * TILE * 2, attn_grid, (ttnn.bfloat16, TILE * TILE * 2, full_d)),
+                         mean=(TILE * TILE * 2, prep_grid, (ttnn.bfloat16, TILE * TILE * 2, full_d)),
+                         rows=(LR * row_w_ * 2, mixer_grid, None),
+                         q=(TILE * nq_ * qT_ * TILE * 2, work_grid, (ttnn.bfloat16, TILE * TILE * 2, full_d)),
+                         sel_w=(4 * 768, work_grid, None),
+                         one=(TILE * TILE * 2, work_grid, (ttnn.bfloat16, TILE * TILE * 2, full_d)),
+                         sel_lead=(4 * 9392, lead_grid, None),  # (attn_common.hpp kSelLeadWords without the chip-split)
+                         m_slots=(WORKERS * sw_ * 2, lead_grid, None),
+                         o_in=(LR * d.gv * 2, grid, (ttnn.bfloat16, 64 * B, tiny_d)),
+                         moe_rec=(layers * 32 * 4, grid, (ttnn.uint32, 128, full_d)),
+                         logits=(LR * nv_max * TILE * 2, grid, (ttnn.bfloat16, 64 * B, tiny_d)),
+                         moe_lists=(512 * 4, hub_grid, None))
+            end = {}
+
+            def place(name, at):
+                arena[name] = (at, sizes[name][1])
+                arena_fmt[name] = sizes[name]
+                end[name] = al(at + sizes[name][0])
+                return end[name]
+
+            a_end = place("rows", place("mean", place("M", 0)))
+            place("one", place("sel_w", place("q", a_end)))
+            place("m_slots", place("sel_lead", a_end))
+            place("logits", place("moe_rec", place("o_in", a_end)))
+            place("moe_lists", 0)
+            words = max(end.values()) // 4
+            agrid = grid.merge(work_grid).merge(lead_grid).merge(head_grid).merge(hub_grid)
+            img = torch.zeros(agrid.num_cores(), words, dtype=torch.int32)
+            for name, val in (("one", 1.0), ("mean", 1.0 / HD)):
+                bits = int(torch.tensor(val).bfloat16().view(torch.int16)) & 0xFFFF
+                w_ = bits | (bits << 16)
+                img[:, arena[name][0] // 4: (arena[name][0] + sizes[name][0]) // 4] = w_ - (1 << 32) if w_ >> 31 else w_
+            self.arena_t = l1(img, agrid, [1, words], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+        slot_of = {}
+
+        def slot(name):
+            if name not in arena:
+                return None
+            sl = _L1Alias(self.arena_t, arena[name][0])
+            slot_of[id(sl)] = name
+            return sl
         # (row groups: o shares the streamers' activation CB instead, streamer_common.hpp kOinInAct)
-        self.o_in_t = l1(torch.zeros(S * LR, d.gv), grid, [LR, d.gv]) if groups == 1 else None
+        self.o_in_t = (slot("o_in") or l1(torch.zeros(S * LR, d.gv), grid, [LR, d.gv])) if groups == 1 else None
         o_in_addr = self.o_in_t.buffer_address() if self.o_in_t is not None else 0
         self.logits_t = (
-            l1(torch.zeros(S * LR, nv_max * TILE), grid, [LR, nv_max * TILE], key="logits") if lm_head else None
+            (slot("logits") or l1(torch.zeros(S * LR, nv_max * TILE), grid, [LR, nv_max * TILE], key="logits")) if lm_head else None
         )
         streamer_xy = {(c.x, c.y) for c in cores}
         logits_core_bytes = LR * nv_max * TILE * 2
@@ -1561,8 +1633,8 @@ class ResidentModel:
         def alias_into_logits(core, nbytes):
             """(L1_ALIAS) a scratch of nbytes on `core` inside the logits buffer's range, when the core holds no
             logits and it fits; else None"""
-            if not (L1_ALIAS and self.logits_t is not None) or (core.x, core.y) in streamer_xy:
-                return None
+            if not (L1_ALIAS and self.logits_t is not None) or (core.x, core.y) in streamer_xy or self.arena_t is not None:
+                return None  # (l1_pack: the logits are an arena slot; the arena holds those scratches itself)
             return _L1Alias(self.logits_t) if nbytes <= logits_core_bytes else None
 
         blk = blk_tiles * TILE * B
@@ -1602,7 +1674,7 @@ class ResidentModel:
         # ---- mixer rows (GDN heads, attention leader and tail core)
         row_w = max(d.g_cols, d.a_cols)
         # (row groups, E4.2: a CB on the mixer cores instead, kernels/active_rows.hpp kCbRows)
-        rows_t = l1(torch.zeros((len(heads) + 2) * LR, row_w), mixer_grid, [LR, row_w]) if groups == 1 else None
+        rows_t = (slot("rows") or l1(torch.zeros((len(heads) + 2) * LR, row_w), mixer_grid, [LR, row_w])) if groups == 1 else None
         rows_addr = rows_t.buffer_address() if rows_t is not None else 0
 
         # ---- GDN heads: state [copy][head][16] fp32 tiles (interleaved: a state's tiles spread over the
@@ -1626,29 +1698,6 @@ class ResidentModel:
         nq_alloc = max(nq, int(self._l1_union.get("attn_q_slots", 1)))
         # (R4.2a, QSA in place: q, then q' of the 4 index heads — QID / TILE tiles more, kernels/attn_common.hpp kQT)
         qT = Dt + (QID // TILE if QSA_INPLACE else 0)
-        # P1 R6 (l1_pack): the L1 allocator reserves a buffer's range on every bank, so buffers on disjoint cores share one range — an
-        # arena over the leader, the attention workers and the streamers: the leader's selection buffer at 0; the workers' q at 0, their
-        # selection receive buffer after it; the streamers' MoE records at 0 (33.8 KB less a bank at R6: the demo's prefill needs it)
-        self.arena_t, arena = None, {}
-        if l1_pack is None:  # (RESIDENT_L1_PACK=1: wherever it applies — r2_check's R5 models; the R6 engine passes True)
-            l1_pack = (os.environ.get("RESIDENT_L1_PACK", "0") == "1" and QSA_INPLACE and not QSA_CHIPSPLIT and share is None
-                       and not self._l1_union and groups == 1 and self.moe_router)
-        if l1_pack:
-            assert QSA_INPLACE and not QSA_CHIPSPLIT and share is None and not self._l1_union and groups == 1 and self.moe_router, (
-                "l1_pack: the R6 model (QSA in place, no chip-split, one row group, the MoE router)")
-            w0, w1 = workers[0], workers[-1]
-            on = dict(lead={(leader.x, leader.y)}, work={(x, y) for x in range(w0.x, w1.x + 1) for y in range(w0.y, w1.y + 1)},
-                      stream={(c.x, c.y) for c in cores})
-            assert not (on["lead"] & on["work"] or on["lead"] & on["stream"] or on["work"] & on["stream"]), "l1_pack: disjoint cores"
-            al = lambda b: (b + 63) // 64 * 64  # noqa: E731
-            q_bytes = al(TILE * nq_alloc * qT * TILE * 2)
-            arena = dict(q=(0, work_grid), sel_w=(q_bytes, work_grid), sel_lead=(0, lead_grid), moe_rec=(0, grid))
-            need = max(4 * 9392, q_bytes + 4 * 768, 4 * layers * 32)  # (attn_common.hpp kSelLeadWords, kSelWWords; the records)
-            words = al(need) // 4
-            agrid = grid.merge(work_grid).merge(lead_grid)
-            self.arena_t = l1(torch.zeros(agrid.num_cores(), words, dtype=torch.int32), agrid, [1, words], ttnn.uint32,
-                              layout=ttnn.ROW_MAJOR_LAYOUT)
-        slot = lambda name: (_L1Alias(self.arena_t, arena[name][0]) if name in arena else None)  # noqa: E731
         q_t = slot("q") or l1(
             torch.zeros(WORKERS * TILE * nq_alloc, qT * TILE),
             work_grid,
@@ -1656,7 +1705,7 @@ class ResidentModel:
             tile=full,
             key="q",
         )
-        M_t = l1(
+        M_t = slot("M") or l1(
             torch.zeros((WORKERS + 1) * TILE * nq_alloc, TILE), attn_grid, [TILE * nq_alloc, TILE], tile=full, key="M"
         )
         self._attn_q_cb = (nq * qT * TILE * TILE * 2, nq * TILE * TILE * 2)  # (bytes: the q / M CBs over q_t / M_t)
@@ -1671,18 +1720,22 @@ class ResidentModel:
         sw_alloc = max(slot_words, int(self._l1_union.get("slot_words", 0)))
         # (O-2: two sets of slots, the odd iterations in the second)
         sw_alloc *= nq
-        m_slots_t = alias_into_logits(leader, WORKERS * sw_alloc * 2) or l1(
+        # (l1_pack: the arena's slots were sized before these geometries; they must hold them)
+        for name_, need_ in dict(q=TILE * nq_alloc * qT * TILE * 2, M=TILE * nq_alloc * TILE * 2, m_slots=WORKERS * sw_alloc * 2,
+                                 rows=LR * row_w * 2 if rows_t is not None else 0, o_in=LR * d.gv * 2).items():
+            assert name_ not in arena or need_ <= arena_fmt[name_][0], ("l1_pack", name_, need_, arena_fmt[name_][0])
+        m_slots_t = slot("m_slots") or alias_into_logits(leader, WORKERS * sw_alloc * 2) or l1(
             torch.zeros(1, WORKERS * sw_alloc),
             lead_grid,
             [1, WORKERS * sw_alloc],
             layout=ttnn.ROW_MAJOR_LAYOUT,
             key="m_slots",
         )
-        one_t = l1(torch.ones(WORKERS * TILE, TILE), work_grid, [TILE, TILE], tile=full, key="one")
+        one_t = slot("one") or l1(torch.ones(WORKERS * TILE, TILE), work_grid, [TILE, TILE], tile=full, key="one")
         # (one tile per core of prep_grid: the leader and the tail core(s); l1_union: the other geometry's tails too)
         u_tails = max(self.attn_tails, int(self._l1_union.get("attn_tails", 0)))
         mean_grid = lead_grid.merge(C(workers[len(workers) - u_tails :])) if u_tails > self.attn_tails else prep_grid
-        mean_t = l1(torch.full(((1 + u_tails) * TILE, TILE), 1.0 / HD), mean_grid, [TILE, TILE], tile=full, key="mean")
+        mean_t = slot("mean") or l1(torch.full(((1 + u_tails) * TILE, TILE), 1.0 / HD), mean_grid, [TILE, TILE], tile=full, key="mean")
         # (S0-8: HAD on the leader and the tail core(s) — norm_rope rotates q and k after RoPE; +-1/16 is exact in bfp4)
         # (as H32 / 16: norm_rope applies HAD = (H8 x H32) / 16 as 8 tile matmuls + 3 butterfly stages)
         had_t = (
@@ -1897,7 +1950,8 @@ class ResidentModel:
         if self.moe_router:
             self.moe_rec_t = slot("moe_rec") or l1(torch.zeros(S * layers, 32, dtype=torch.int32), grid, [layers, 32], ttnn.uint32,
                                                    layout=ttnn.ROW_MAJOR_LAYOUT)
-            self.moe_lists_t = l1(torch.zeros(1, 512, dtype=torch.int32), hub_grid, [1, 512], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            self.moe_lists_t = slot("moe_lists") or l1(torch.zeros(1, 512, dtype=torch.int32), hub_grid, [1, 512], ttnn.uint32,
+                                                       layout=ttnn.ROW_MAJOR_LAYOUT)
         self.argmax_t = (
             l1(
                 torch.zeros(1, rec_words, dtype=torch.int32),
@@ -2088,14 +2142,14 @@ class ResidentModel:
 
             def T(idx, t, total_size=0):
                 """a CB over a sharded tensor; over an arena slot (l1_pack): the arena at the slot's offset, on its cores, in its format"""
-                if not (isinstance(t, _L1Alias) and self.arena_t is not None and t.host is self.arena_t):
+                if not (isinstance(t, _L1Alias) and id(t) in slot_of):
                     return T0(idx, t, total_size=total_size)
-                name = "q" if t is q_t else "moe_rec" if t is self.moe_rec_t else None
-                assert name is not None, "an arena slot without a CB format"
+                name = slot_of[id(t)]
                 off, cgrid = arena[name]
-                dt, page, size = dict(q=(ttnn.bfloat16, TILE * TILE * 2, total_size), moe_rec=(ttnn.uint32, 128, layers * 128))[name]
-                d_ = T0(idx, self.arena_t, address_offset=off, total_size=size, core_ranges=cgrid)
-                d_.format_descriptors = [ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=page)]
+                size, _, fmt = arena_fmt[name]
+                assert fmt is not None and total_size <= size, (name, total_size, size)
+                d_ = T0(idx, self.arena_t, address_offset=off, total_size=total_size or size, core_ranges=cgrid)
+                d_.format_descriptors = [ttnn.CBFormatDescriptor(buffer_index=idx, data_format=fmt[0], page_size=fmt[1], tile=fmt[2])]
                 return d_
 
             def ring_cb(size):
@@ -4396,6 +4450,8 @@ class ResidentModel:
         (the last sub-batch's users: the launches share the buffer)"""
         if self.o_in_t is None:
             raise NotImplementedError("row groups: o lives in the streamers' activation CB")
+        if isinstance(self.o_in_t, _L1Alias):
+            raise NotImplementedError("l1_pack: o lives in the L1 arena")
         o = ttnn.to_torch(self.o_in_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).float()
         o = o.reshape(self.d.n, self.S, self.launch_rows, -1)[:, 0]
         return o[:, 0] if self.launch_rows == 1 else o
@@ -4494,6 +4550,8 @@ class ResidentModel:
         """per-chip logits [n, vocab_chip] in vocab order, or [users, n, vocab_chip]; launches: only those launches'
         users ([8 * len(launches), n, vocab_chip], launch order as given)"""
         B = self.launch_rows
+        if isinstance(self.logits_t, _L1Alias):
+            raise NotImplementedError("l1_pack: the logits live in the L1 arena")
         if not hasattr(self, "_vocab_src"):
             # vocab column -> (streamer, column in its slice); one gather instead of a loop per streamer
             src_i = torch.full((self.d.vocab,), -1, dtype=torch.long)

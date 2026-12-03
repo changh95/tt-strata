@@ -67,9 +67,14 @@ def _run():
         view, _ = _fake_view(mesh)
         r = r6_engine.ResidentDecode.build(view, log=lambda m: None, layers=4)
         assert r.info["resident"] == "R6" and r.model.qsa_ext is not None
-        # (l1_pack: the leader's selection buffer, the workers' q and receive buffer, the streamers' MoE records share one L1 range)
-        a = r.model.arena_t.buffer_address()
-        assert r.model.qsa_sel_lead_t.buffer_address() == a == r.model.moe_rec_t.buffer_address() < r.model.qsa_sel_w_t.buffer_address()
+        # (l1_pack: every persistent L1 buffer but the host-read ones and the semaphores lies in ONE arena, buffers of disjoint core
+        # sets sharing its range)
+        m = r.model
+        a = m.arena_t.buffer_address()
+        size = next(b for n, _, b, _ in m.l1_report if n == "self.arena_t")
+        assert {n for n, *_ in m.l1_report} <= {"self.arena_t", "self.cand_stage_t", "self.argmax_t", "global_semaphore"}
+        for t in (m.qsa_sel_lead_t, m.qsa_sel_w_t, m.moe_rec_t, m.moe_lists_t, m.o_in_t, m.logits_t):
+            assert a <= t.buffer_address() < a + size
         r.capture()
         r.start(100, 1919, None, from_demo=True)
         t = r.step()
