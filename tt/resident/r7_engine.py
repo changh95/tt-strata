@@ -354,7 +354,7 @@ class ResidentSpecDecode:
         for c in range(n):
             for g in range(len(self.gdn_hist)):
                 st.hist[g][c] = demo["history"][c][g].float()
-        hist = self.model._hist_host([st], ring=position)
+        hist = self.model._hist_host([st] * self.model.launch_rows, ring=position)  # (the verify model's rows: its tiles' width; smoke-mtp-a)
         ple = np.asarray(demo["ple_history"].float().numpy())
         ring = H.ple_ring_device_image(H.ple_ring_start([ple[c] for c in range(n)], position, slots=PLE_RING_VERIFY))
         sel = torch.from_numpy(H.ring_select_rows(position))

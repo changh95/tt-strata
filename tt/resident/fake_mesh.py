@@ -210,9 +210,12 @@ def fake_ttnn(gx: int = 11):
 
     def from_torch(t, dtype=None, layout=None, device=None, memory_config=None, mesh_mapper=None, **kw):
         t = t if isinstance(t, torch.Tensor) else torch.as_tensor(t)
-        if device is None:
-            return FakeTensor(data=t, shape=t.shape, dtype=dtype, layout=layout)
         n_shard = mesh.n if isinstance(mesh_mapper, Mapper) and mesh_mapper.kind == "shard" else 1
+        if device is None:  # (a host tensor: its per-chip shape after the mapper, which copy_host_to_device_tensor checks)
+            pds = list(t.shape)
+            if n_shard > 1:
+                pds[mesh_mapper.dim % len(pds)] //= n_shard
+            return FakeTensor(data=t, shape=t.shape, dtype=dtype, layout=layout, per_device_shape=pds)
         shape = list(t.shape)
         if n_shard > 1:
             d = mesh_mapper.dim % len(shape)
@@ -270,7 +273,13 @@ def fake_ttnn(gx: int = 11):
     patch(ttnn, "to_torch", to_torch)
     patch(ttnn, "to_device", to_device)
     patch(ttnn, "from_device", lambda t, *a, **kw: t)
-    patch(ttnn, "copy_host_to_device_tensor", lambda *a, **kw: None)
+    def copy_host_to_device_tensor(host, dev, *a, **kw):
+        # (ttnn's own check, tensor_apis.cpp:157: the host tensor's logical shape — per chip — is the device tensor's; R7 smoke-mtp-a
+        # failed on it after a fake-mesh run that did not check)
+        if isinstance(host, FakeTensor) and isinstance(dev, FakeTensor) and host.shape and dev.shape:
+            assert tuple(host.shape) == tuple(dev.shape), f"copy_host_to_device_tensor: host {tuple(host.shape)} != device {tuple(dev.shape)}"
+
+    patch(ttnn, "copy_host_to_device_tensor", copy_host_to_device_tensor)
     patch(ttnn, "deallocate", lambda *a, **kw: None)
     patch(ttnn, "synchronize_device", lambda *a, **kw: None)
     patch(ttnn, "generic_op", lambda io, pd, *a, **kw: io[-1])
