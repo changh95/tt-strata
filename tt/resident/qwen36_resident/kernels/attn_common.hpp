@@ -397,7 +397,8 @@ constexpr uint32_t cb_sraw = 37;    // workers: ReLU(q' comp^T) of a tile row (r
 // R4.2a: the attention cores' per-layer timeline words (reader arg 6 / the writer's; kQsa: 8 a layer — [0] KV read, [1] q,
 // [2] M, [3] partial sent, [4] compressed rows read, [5] scores written; R4.2b / c: [6] the block list, [7] sparse rows read)
 // (R4.3f: kQsa 16 words a layer — 8 the list in, 9 the first KV tile pushed, 10 the row max sent; model.py qsa_ts_t, r2_check.py)
-// (P1 R7 (c), RESIDENT_QSA_SEL_TS builds: 11 B1 in, 12 the slot's round-2 histogram sent, 13 T in — attn_worker_writer.cpp qsa_select)
+// (P1 R7 (c), RESIDENT_QSA_SEL_TS builds: 11 B1 in, 12 the slot's round-2 counts sent, 13 T in, 14 its bins' totals sent —
+// attn_worker_writer.cpp qsa_select)
 constexpr uint32_t kTsW = kQsa ? 16 : 4;
 // R4.2a: in the cb_ntiles page (batch 1, words 2 .. 15 free): the first compressed tile row this core scores, and how many
 constexpr uint32_t kQsaRow0Word = 8, kQsaRowsWord = 9, kQsaCompleteWord = 10;
@@ -419,8 +420,8 @@ static_assert(!verify || (kQsaRowCompleteWord + batch) * 4 <= kNegInfOff, "the r
 constexpr uint32_t sem_sel = get_named_compile_time_arg_val("sem_sel");
 constexpr uint32_t sem_selw = get_named_compile_time_arg_val("sem_selw");
 constexpr uint32_t kTopK = 512, kSelSlots = 32, kBins = 256;
-// R4.3a: a slot's histogram goes to the leader sparse — [n, (round 2: its count above B1,) n x (bin << 16 | count)] — kSlotW words a
-// slot; the leader adds the pairs into kSelTot and scans that once (the dense 32 x 256 scans cost ~270 us a layer on the RISC-V)
+// R4.3a: a slot's round-1 histogram goes to the leader sparse — [n, n x (bin << 16 | count)] — kSlotW words a slot; the leader adds the
+// pairs into kSelTot and scans that once (the dense 32 x 256 scans cost ~270 us a layer on the RISC-V); round 2: P1 R7 (c), below
 constexpr uint32_t kSlotW = 264;
 constexpr uint32_t kSelHist = 0, kSelList = kSelSlots * kSlotW, kSelTot = kSelList + kTopK, kSelGt = kSelTot + kBins;
 constexpr uint32_t kSelMsg = kSelGt + kSelSlots;
@@ -474,6 +475,17 @@ constexpr uint32_t kSelBufIds = kBins, kSelBufH2 = kSelBufIds + kTopK, kSelBufLa
                    kSelBufT1 = kSelBufLast + kBins / 2, kSelBufT2 = kSelBufT1 + kBins / 4, kSelBufScores = kSelBufT2 + kBins / 4;
 constexpr uint32_t kSelNone = 0xffff;
 static_assert(kSelBufScores == 1280, "model.py cb 39's page: 4 x 1280 + 144 a tile row");
+// P1 R7 (c): round 2 dense. A slot's round-2 message is [-, its count above B1, -, -, S(0) | S(1) << 16, .., S(254) | S(255) << 16]: its
+// suffix counts S(b), the blocks of bin B1 with a low byte >= b, 16-bit pairs from word kSelSuf (16 B aligned: the slots read them in
+// 16 B pieces). Once all are on the leader, slot w reads words kSelSuf + 4 w .. + 3 of every message (kSelBufRd in its message area),
+// adds them up by bin and writes the 8 totals, bins 8 w .. 8 w + 7, into the leader's kSelTot (kSelBufTot): the leader's own work no
+// longer grows with the slots' distinct low bytes (R4.3a's sparse sums cost ~83 us a layer per row at 32K, r7cs-sel-32k-r1). A
+// selection's steps, counted by sem_sel (32 sends a step) and sem_selw (one broadcast a step): B1; the slots' suffix counts in (the
+// leader's go); T, the quotas and offsets; the list.
+constexpr uint32_t kSelSuf = 4, kSelBufRd = 256, kSelBufTot = kSelBufRd + 4 * kSelSlots, kSelSteps = 4;
+static_assert(kSelSuf % 4 == 0 && kSlotW % 4 == 0 && kSelTot % 4 == 0 && kSelBufRd % 4 == 0 && kSelBufTot % 4 == 0, "16 B pieces");
+static_assert(kSelSuf + kBins / 2 <= kSlotW && kSelSuf + kBins / 2 <= kSelBufRd && kSelBufTot + 8 <= kTopK && kBins == 8 * kSelSlots,
+              "a slot's message, its pieces and totals in its message area; 8 bins a slot");
 // (P1 R7.1(b2): or a verify of 2 rows — one user's rows at p, p + 1, unpacked (iteration 2 l + u), both on the same rows; dense or
 // sparse by the last row's complete blocks, every iteration of a sparse step its own selection (kQsaPrevWord); without the chip-split
 // (mlp_hub.cpp runs one exchange a QSA layer: model.token_state refuses a verify step past qsa_xchg::kCsMinBlocks with it on))

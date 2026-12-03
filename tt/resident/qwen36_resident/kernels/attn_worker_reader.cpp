@@ -541,7 +541,7 @@ void kernel_main() {
                 const uint32_t l = i / n_act;
                 // (R7.1(b2)(ii): a verify's row u = act.row[i % n_act] has its own selection, the i-th, and its own position)
                 const uint32_t it = verify ? i : l, ur = verify ? act.row[i % n_act] : 0;
-                noc_semaphore_wait_min(selw_sem_r, 3 * it + 3);
+                noc_semaphore_wait_min(selw_sem_r, kSelSteps * it + kSelSteps);
                 invalidate_l1_cache();
                 mark(l, 8);  // (R4.3f: the list in)
                 const uint32_t P = tps[ur] * 32 + tail_rs[ur], tail0 = 32 * tps[ur], complete = (P + 1) / 4;
