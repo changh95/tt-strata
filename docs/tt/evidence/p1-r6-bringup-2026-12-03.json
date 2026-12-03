@@ -839,5 +839,36 @@
   "against_stop_line": "output 83% / 76% / 64% of 170 at 1K / 4K / 32K; prompt 1K passes (1,616-1,623 vs 1,578), 4K 43%, 32K 40%",
   "thermal": "start below 50 C, max 66.0 C, AICLK median 1350 MHz",
   "raw": "strata-data/probes/p1/smoke-mtp-kcb40.*, s15-mtp-32k.*, s15-mtp-131k.* (queue115)"
+ },
+ "r7_reduced_draft_vocab": {
+  "what": "c3fd9319: the draft's own head over the first N token ids (--draft-vocab N); verify3 --fuse acceptance over s5-code-review-1000-r0 and tpot --mtp at 1K",
+  "acceptance_generated_greedy": {
+   "full (shared head)": [
+    0.7549,
+    0.7895
+   ],
+   "N 65536": [
+    0.7194,
+    0.7544
+   ],
+   "N 32768": [
+    0.6838,
+    0.7149
+   ]
+  },
+  "draft_device_ms_1K": {
+   "full": 0.999,
+   "N 65536": 0.663
+  },
+  "period_ms_1K": {
+   "full": 12.301,
+   "N 65536": 11.864
+  },
+  "ms_per_token_at_each_alpha": {
+   "full": 7.01,
+   "N 65536": 6.9
+  },
+  "decision": "kept off (N = 0, the shared full head): the head saves ~0.34 ms per step but costs 3.5 (64K) to 7 (32K) points of acceptance, net ~1.6% at best on code-review English and likely worse on other text",
+  "raw": "strata-data/probes/p1/r0/r7voc-* (queue116)"
  }
 }
