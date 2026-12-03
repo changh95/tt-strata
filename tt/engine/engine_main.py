@@ -49,8 +49,9 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--quant-store", help="the quantized routed-expert store (ADR-016, tt/quant/): the experts come from it and the BF4 cache root is bf4-experts-<its directory name>")
     d.add_argument("--pack", help="directory of a Strata pack's GGUF shards (P1, tt/quant/pack_source.py): every backbone weight and the n-gram rows come from it; MTP stays the checkpoint's")
     d.add_argument("--pack-tier", default="Q2_0", choices=("Q2_0", "IQ2_XS", "IQ3_XXS", "IQ3_S"), help="which pack of the directory")
-    d.add_argument("--replay-gate", choices=("require", "report"), default="require",
-                   help="require: the start-up replay (the demo's greedy records) must reproduce the json record 96/96 or the engine does not start; report: log the result and serve anyway (diagnosis)")
+    d.add_argument("--replay-gate", choices=("require", "report"), default=None,
+                   help="require: the start-up replay (the demo's greedy records) must reproduce the json record 96/96 or the engine does not start; report: log the result and serve anyway "
+                        "(diagnosis). Default: require; report with --decode resident (its greedy tokens are not the demo's bit for bit)")
     d.add_argument("--replay-records", help="the start-up replay's greedy records (the demo's format); default the demo's own, made from the original checkpoint. A pack needs its own (tt/tools/pack_records.py)")
     d.add_argument("--allocated-context", type=int, default=32768, help="tokens of KV the chain allocates (usable: this minus 64)")
     d.add_argument("--prefill-slab", type=prefill_slab_arg, default=None, metavar="ROWS[,ROWS...]",
@@ -61,6 +62,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="prefill rows between host syncs (progress and STOP are seen at each sync); 0 = the demo's own cadence")
     d.add_argument("--mtp", type=int, choices=(3, 4, 5), default=None,
                    help="speculative decoding with the MTP layer, this many drafts per pass (the demo's --mtp; ADR-018); default off")
+    d.add_argument("--decode", choices=("demo", "resident"), default="demo",
+                   help="demo: the demo's own decode traces; resident: the demo prefills (prefill_external) and the resident engine (tt/resident) decodes "
+                        "on the same mesh (P1 R6, docs/tt/resident-r6-handoff.md section 8); MTP off; needs the patched tree (tt/patches/p1-prefill-levers)")
+    d.add_argument("--resident-kcb-kb", type=int, default=48, metavar="N",
+                   help="--decode resident: N KB more kernel config buffer for the resident (RESIDENT_KCB_EXTRA_KB) and N KB less worker L1 for the demo "
+                        "(QWEN38_WORKER_L1_SIZE): one value for both engines")
     d.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own, next to the demo's hardware_profiles.py)")
     d.add_argument("--score", help="instead of serving: teacher-force the items of this file (quality set or JSONL, see tt/ref/ref_a.py) and write the quality TSV")
     d.add_argument("--score-out", help="TSV path for --score (Ref A's format: tools/quant_quality.py compare reads it)")
@@ -161,6 +168,13 @@ def demo_environment(ns: argparse.Namespace) -> None:
         sys.path.insert(0, entry)
     # and no pinned uploads: a pin of the checkpoint's file mapping can loop in the kernel where no signal but SIGKILL ends it (docs/incidents/2026-12-02.md)
     os.environ[demo_env.PIN_LIMIT_VAR] = e[demo_env.PIN_LIMIT_VAR]
+    # and --decode resident's four variables from one N (tt/engine/engine_resident.py): read at import by the resident and at the mesh open by the demo
+    if getattr(ns, "decode", "demo") == "resident":
+        import engine_resident
+        try:
+            engine_resident.apply_resident_env(os.environ, ns.resident_kcb_kb)
+        except engine_resident.ResidentConfigError as err:
+            raise SystemExit(f"strata-tt-engine: {err}") from None
 
 
 def run_score(ns: argparse.Namespace, backend, log) -> int:
@@ -223,8 +237,17 @@ def entry(argv: list[str]) -> int:
         except H.HostError as e:
             print(f"strata-tt-engine: {e}", file=sys.stderr)
             return 2
+        if ns.decode == "resident":
+            bad = [why for why, cond in (("--mtp (the resident's MTP layer is R7)", ns.mtp is not None), ("--score (it teacher-forces on the demo)", bool(ns.score)),
+                                          (f"--resident-kcb-kb outside 0..256 ({ns.resident_kcb_kb})", not 0 <= ns.resident_kcb_kb <= 256)) if cond]
+            if bad:
+                print(f"strata-tt-engine: --decode resident does not take {', '.join(bad)}", file=sys.stderr)
+                return 2
         if not runs_under(ns.python):
             return reexec_with(ns.python, list(argv))
+    elif ns.decode != "demo":
+        print("strata-tt-engine: --decode resident needs the demo backend", file=sys.stderr)
+        return 2
     return run_serve(ns)
 
 

@@ -1,0 +1,292 @@
+"""`--decode resident` (P1 R6, docs/tt/resident-r6-handoff.md section 8): the demo prefill ends at its drain (`prefill_external`, demo patch 0010) and
+the resident decode engine (tt/resident) takes the state over on the same mesh and decodes.
+
+Device-free in this module: the switches (one N sets both the resident's kernel config buffer and the demo's worker L1), the view of the demo's
+state that the resident reads and writes in place (`DemoStateView`), and the per-request flow over a session and a resident object (`ResidentFlow`).
+The resident object belongs to the resident engine (tt/resident); the engine calls only this:
+
+    R.build(view, *, log) -> r    inside construct_chain's warm hook: allocate, load and run every program once. No program-cache miss is
+                                  allowed after the hook (qwen38_chat_session.py:3145) until the chain closes.
+    r.capture()                   after construct_chain returns: the decode trace
+    r.start(position, token, ple_context, *, sampling, from_demo)
+                                  from_demo: the R6 hand-off from the demo's state at P, then `token` fed at P; else the zero state at 0
+    r.step(force=None) -> int     one step on the fed token; returns the sampled next token and feeds it, or feeds `force` instead (teacher forcing)
+    r.stop()                      the request ends: nothing of it is left queued
+    r.reset()                     the zero state (GDN, conv and PLE history, token state); the QSA caches are left as they are
+    r.close()                     frees the resident's buffers and traces, before the demo chain closes
+    r.info                        INFO pairs (str -> str)
+
+`sampling` is None (greedy: argmax) or (temperature, top_k, top_p, seed): the resident's sampler (`ResidentModel.sampling_words`). A request with
+min_p or a penalty runs on the demo's own decode instead (`needs_demo_decode`); its traces are still captured in this version (section 8.6).
+"""
+from __future__ import annotations
+
+import dataclasses
+import importlib
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+DECODE_MODES = ("demo", "resident")
+# Blackhole's default worker L1: MEM_L1_SIZE 1,536 KB less the default L1 allocator base 112,576 B (tt/resident/qwen36_resident/common.py
+# BH_WORKER_L1; bh_hal_tensix.cpp:44,71, dev_mem_map.h:33,187). N KB less worker L1 moves the base, and the end of the kernel config buffer, up by N KB.
+BH_WORKER_L1 = 1_460_288
+DEFAULT_KCB_KB = 48
+MAX_KCB_KB = 256                      # bounds the worker L1 cut (the demo's 4K prefill ran at -160 KB, strata-data/probes/p1/queue24.log)
+LAYERS = 48
+QSA_EVERY = 4                         # layer L is QSA when L % 4 == 3 (12 layers); the other 36 are GDN
+PLE_LAYER = 1
+RESIDENT_ENTRY_ENV = "STRATA_RESIDENT_ENTRY"
+RESIDENT_ENTRY = "r6_engine:ResidentDecode"     # module:Class under tt/resident (the resident engine's; STRATA_RESIDENT_ENTRY overrides)
+RESIDENT_DIR = Path(__file__).resolve().parents[1] / "resident"
+
+
+class ResidentConfigError(RuntimeError):
+    pass
+
+
+# ---- switches -------------------------------------------------------------------------------------------------------------------------------
+def resident_env(kcb_kb: int = DEFAULT_KCB_KB) -> dict[str, str]:
+    """The four variables of `--decode resident`, all from one N: the resident reads RESIDENT_KCB_EXTRA_KB at import and checks the L1 allocator
+    base against it (qwen36_resident/common.py, tests/e0_bringup.py:44-52); the demo opens the mesh with QWEN38_WORKER_L1_SIZE (patch 0011)."""
+    if isinstance(kcb_kb, bool) or type(kcb_kb) is not int or not 0 <= kcb_kb <= MAX_KCB_KB:
+        raise ResidentConfigError(f"the resident's extra kernel config KB must be an int in 0..{MAX_KCB_KB}, got {kcb_kb!r}")
+    return {
+        "QWEN38_PREFILL_HANDOFF": "external",
+        "RESIDENT_MODEL": "flashnext",
+        "RESIDENT_KCB_EXTRA_KB": str(kcb_kb),
+        "QWEN38_WORKER_L1_SIZE": str(BH_WORKER_L1 - kcb_kb * 1024),
+    }
+
+
+def apply_resident_env(environ, kcb_kb: int = DEFAULT_KCB_KB) -> dict[str, str]:
+    """Sets resident_env(kcb_kb) in `environ`. A value already there that differs (a run-config's env, a shell) is refused: the two engines must
+    agree on one N, and a stale worker L1 would only show as a failed base check after minutes of loading."""
+    want = resident_env(kcb_kb)
+    clash = {k: environ[k] for k, v in want.items() if environ.get(k) not in (None, "", v)}
+    if clash:
+        raise ResidentConfigError(f"--decode resident sets {want}; the environment already holds {clash}")
+    for k, v in want.items():
+        environ[k] = v
+    return want
+
+
+def load_resident_class(entry: str | None = None):
+    """The resident's class from `module:Class` (tt/resident on sys.path). Imported after the environment is set: qwen36_resident.common reads
+    RESIDENT_MODEL and RESIDENT_KCB_EXTRA_KB once, at import."""
+    entry = entry or os.environ.get(RESIDENT_ENTRY_ENV) or RESIDENT_ENTRY
+    module, _, name = entry.partition(":")
+    if not module or not name:
+        raise ResidentConfigError(f"the resident entry must be module:Class, got {entry!r}")
+    _resident_on_path()
+    return getattr(importlib.import_module(module), name)
+
+
+def _resident_on_path() -> None:
+    if str(RESIDENT_DIR) not in sys.path:
+        sys.path.insert(0, str(RESIDENT_DIR))
+
+
+# ---- the demo's state, handed to the resident --------------------------------------------------------------------------------------------
+@dataclasses.dataclass(frozen=True)
+class QsaView:
+    layer: int
+    packed_kv_cache: Any              # [C, 512] bf16 ROW_MAJOR, [V|K] rows, pair-grouped heads (chips 0,1: head 0; 2,3: head 1)
+    compressed_index_cache: Any       # [C/4 + 32, 128] bf16 TILE, replicated; the last 32 rows the indexer's never-written window
+    raw_key_ring: Any                 # [32, 128] bf16 TILE; rows 4..31 stay zero
+    kept_raw: Any                     # the 32-row chunk state's raw index keys (the open block's ring slots after a prefill)
+
+
+@dataclasses.dataclass(frozen=True)
+class DemoStateView:
+    """What the resident reads and writes of the demo's state (docs/tt/resident-r6-handoff.md 8.3). Addresses are fixed for the process: the demo
+    allocates these once, before any capture, and never reallocates them."""
+
+    mesh: Any
+    allocated_context: int
+    qsa: tuple[QsaView, ...]                          # 12, by layer
+    gdn_recurrent: tuple[tuple[int, Any], ...]        # 36 (L, [1,12,128,128] fp32 TILE per chip)
+    gdn_history: tuple[tuple[int, Any], ...]          # 36 (L, [1,1,32,QKV/4] bf16, rows 0..2 the conv history after a prefill)
+    ple_history: Any                                  # [1,9,4,640] per chip, token-major: the nine conv input rows before P
+    routed: tuple[tuple[int, Any, Any], ...]          # 48 (L, packed w0_w1, packed w2) bfloat4_b, expert-sharded: use in place
+    ple_lookup: Callable[[int, Any], tuple[Any, Any]]  # the demo's host n-gram rows: (token, context) -> (payload, next context)
+    rope_rows: Callable[[int], tuple[Any, Any]]       # P -> (cos, sin) [64] bf16 by the demo's fp32 path (r6_handoff.rope_rows)
+    pack: Any = None                                  # pack_source.Pack (the embedding rows), None for the checkpoint's weights
+    chain: Any = dataclasses.field(default=None, repr=False, compare=False)   # for diagnosis only
+
+    @classmethod
+    def from_chain(cls, chain, *, pack=None) -> "DemoStateView":
+        if getattr(chain, "mtp", None) is not None:
+            raise ResidentConfigError("the resident decode runs on a chain without MTP (R7 adds the MTP layer)")
+        state, chunk = chain.state, chain.chunk_state
+        if chunk is None:
+            raise ResidentConfigError("the chain has no chunk state: prefill_external needs the chunked prefill")
+        layers, rows = tuple(state.layers), tuple(chunk.layers)
+        if len(layers) != LAYERS or len(rows) != LAYERS:
+            raise ResidentConfigError(f"the chain has {len(layers)} generic and {len(rows)} chunk layer states, not {LAYERS}")
+        for L, (g, c) in enumerate(zip(layers, rows)):
+            if g.layer_index != L or c.layer_index != L:
+                raise ResidentConfigError(f"layer state {L} holds layer {g.layer_index} (generic) / {c.layer_index} (chunk)")
+        qsa = tuple(QsaView(L, layers[L].attention.packed_kv_cache, layers[L].attention.compressed_index_cache, layers[L].attention.raw_key_ring,
+                            rows[L].attention.kept_raw) for L in range(LAYERS) if is_qsa(L))
+        gdn = [L for L in range(LAYERS) if not is_qsa(L)]
+        _resident_on_path()
+        import r6_handoff
+        return cls(
+            mesh=chain.mesh,
+            allocated_context=int(chain.allocated_context),
+            qsa=qsa,
+            gdn_recurrent=tuple((L, layers[L].attention.recurrent) for L in gdn),
+            gdn_history=tuple((L, rows[L].attention.history) for L in gdn),
+            ple_history=rows[PLE_LAYER].ple.history,
+            routed=routed_pairs(chain.construction.builder.expert_streamer),
+            ple_lookup=chain.built_target.model.layers[PLE_LAYER].ple.resident_lookup.lookup_token,
+            rope_rows=r6_handoff.rope_rows,
+            pack=pack,
+            chain=chain,
+        )
+
+
+def is_qsa(layer: int) -> bool:
+    return layer % QSA_EVERY == QSA_EVERY - 1
+
+
+def routed_pairs(streamer, layers: Sequence[int] = range(LAYERS)) -> tuple[tuple[int, Any, Any], ...]:
+    """Each backbone layer's resident (packed w0_w1, packed w2) pair from the demo's BF4 owner (bf4.py Qwen38BF4ResidentSet.layer: a borrow that
+    only marks the layer active; the owner keeps the tensors until the chain closes, and the resident closes first)."""
+    out = []
+    for L in layers:
+        with streamer.layer(L) as pair:
+            if not isinstance(pair, tuple) or len(pair) != 2:
+                raise ResidentConfigError(f"the BF4 owner gave layer {L} {type(pair).__name__}, not (w0_w1, w2)")
+            out.append((L, pair[0], pair[1]))
+    return tuple(out)
+
+
+# ---- sampling ---------------------------------------------------------------------------------------------------------------------------
+def needs_demo_decode(s) -> bool:
+    """A sampled request the resident's sampler cannot draw (min_p or a penalty): it runs on the demo's own decode."""
+    return s is not None and (s.min_p != 0.0 or s.penalty_repeat != 1.0 or s.penalty_freq != 0.0 or s.penalty_present != 0.0)
+
+
+def resident_sampling(s, seed_source: Callable[[], int] | None = None):
+    """Our Sampling -> the resident's (temperature, top_k, top_p, seed), None for greedy. A missing seed is drawn here so a request is repeatable
+    from the log."""
+    if s is None:
+        return None
+    if needs_demo_decode(s):
+        raise ValueError("min_p and the penalties run on the demo's decode, not the resident's sampler")
+    seed = s.seed if s.seed is not None else (seed_source() if seed_source else int.from_bytes(os.urandom(4), "big") or 1)
+    return (float(s.temperature), int(s.top_k), float(s.top_p), int(seed))
+
+
+# ---- one request -------------------------------------------------------------------------------------------------------------------------
+@dataclasses.dataclass
+class FlowResult:
+    token_ids: list[int]
+    finish: str                       # "stop", "length" or "cancel"
+    stop_token: int | None
+    position: int                     # P: where the resident ran the last prompt token
+    prefill_mode: str                 # "chunked" (prefill_external) or "teacher_forced" (a short prompt on the resident)
+    forced_tokens: int
+    prefill_seconds: float
+    decode_seconds: float
+    prefill: Any = None               # the driver's Qwen38PrefillResult (None when teacher-forced)
+
+
+class ResidentFlow:
+    """prefill_external -> the resident's start (the R6 hand-off) -> its decode loop -> stop and reset (docs/tt/resident-r6-handoff.md 8.4).
+
+    `unclean` turns True when the device state is unknown (any failure after the device was touched): the backend then closes without the
+    release work, as after a poisoned session."""
+
+    def __init__(self, session, resident, *, vocab: int, log: Callable[[str], None] = lambda m: None, clock=time.monotonic):
+        self.session, self.resident, self.vocab, self.log, self.clock = session, resident, vocab, log, clock
+        self.unclean = False
+
+    def run(self, ids: Sequence[int], max_new: int, *, stop_ids: Sequence[int], on_token: Callable[[int], None],
+            should_stop: Callable[[], str | None], sampling=None, on_progress: Callable[[int, int], None] | None = None) -> FlowResult:
+        ids = [int(t) for t in ids]
+        if not ids:
+            raise ValueError("the prompt needs at least one token")
+        max_new = self.session.require_budget(len(ids), max_new)      # a ValueError before any device work: the request is refused
+        stops = frozenset(int(t) for t in stop_ids)
+        t0 = self.clock()
+        try:
+            return self._run(ids, max_new, stops, on_token, should_stop, sampling, on_progress, t0)
+        except BaseException as e:
+            self.unclean = True
+            if isinstance(e, ValueError):                              # the device was touched: not a request error any more
+                raise RuntimeError(f"the resident request failed after the device was touched: {e}") from e
+            raise
+
+    def _run(self, ids, max_new, stops, on_token, should_stop, sampling, on_progress, t0) -> FlowResult:
+        s, r = self.session, self.resident
+        prefill = s.prefill_external(ids, should_stop)
+        forced = 0
+        if prefill is not None and prefill.stopped:
+            t1 = self.clock()
+            return FlowResult([], "cancel", None, int(prefill.position), "chunked", 0, t1 - t0, 0.0, prefill)
+        if prefill is not None:
+            P = int(prefill.position)
+            if P != len(ids) - 1:
+                raise RuntimeError(f"prefill_external ended at {P}, not at the last prompt token {len(ids) - 1}")
+            r.start(P, ids[-1], prefill.ple_context, sampling=sampling, from_demo=True)
+            mode = "chunked"
+        else:                                                           # too short for the chunked prefill: the resident teacher-forces it
+            r.start(0, ids[0], None, sampling=sampling, from_demo=False)
+            for i, t in enumerate(ids[1:], start=1):
+                if should_stop():
+                    r.stop()
+                    r.reset()
+                    t1 = self.clock()
+                    return FlowResult([], "cancel", None, i - 1, "teacher_forced", forced, t1 - t0, 0.0)
+                r.step(force=t)
+                forced += 1
+                if on_progress is not None:
+                    on_progress(i, len(ids) - 1)
+            P, mode = len(ids) - 1, "teacher_forced"
+        t1 = self.clock()
+        out: list[int] = []
+        finish, stop_token = "length", None
+        while len(out) < max_new:
+            if should_stop():
+                finish = "cancel"
+                break
+            t = int(r.step())
+            if not 0 <= t < self.vocab:
+                raise RuntimeError(f"the resident produced token id {t}, outside the vocabulary")
+            out.append(t)
+            if t in stops:
+                finish, stop_token = "stop", t
+                break
+            on_token(t)
+        r.stop()
+        t2 = self.clock()
+        r.reset()
+        return FlowResult(out, finish, stop_token, P, mode, forced, t1 - t0, t2 - t1, prefill)
+
+
+def completion(fr: FlowResult, prompt_tokens: int):
+    """The fields of the demo's Qwen38ChatCompletion that its start-up replay reads (qwen38_chat_server.py:1735-1757), for a resident request."""
+    from types import SimpleNamespace
+    timing = getattr(fr.prefill, "timing", None)
+    return SimpleNamespace(
+        token_ids=list(fr.token_ids), finish_reason=fr.finish, prompt_tokens=prompt_tokens,
+        prefix_reused=0, reset=True, prefill_tokens=prompt_tokens - 1, prefill_seconds=fr.prefill_seconds, decode_seconds=fr.decode_seconds,
+        tokens_per_second=(len(fr.token_ids) / fr.decode_seconds) if fr.decode_seconds > 0 else None, position=fr.position + len(fr.token_ids),
+        prefill_mode=fr.prefill_mode, prefill_forced_tokens=fr.forced_tokens, prefill_chunks=getattr(timing, "chunks", 0) or 0,
+        prefill_long_chunks=getattr(timing, "long_chunks", 0) or 0, prefill_slabs=getattr(timing, "slabs", 0) or 0,
+        prefill_handoff_ms=float(getattr(timing, "handoff_ms", 0.0) or 0.0), mtp=None)
+
+
+def info_pairs(kcb_kb: int, environ=os.environ, resident_info: dict | None = None) -> dict[str, str]:
+    """INFO pairs of a resident engine (the server shows them on /health): the decode, the one N and the worker L1 it gives, the prefill's bucket
+    switch, prefix reuse, and the resident's own pairs (prefixed `resident_`)."""
+    out = {"decode": "resident", "kcb_extra_kb": str(kcb_kb), "worker_l1": environ.get("QWEN38_WORKER_L1_SIZE", "default"),
+           "qsa_buckets": "on" if environ.get("QWEN38_QSA_BLOCK_BUCKETS") == "1" else "off", "prefix_reuse": "off"}
+    for k, v in (resident_info or {}).items():
+        out[k if str(k).startswith("resident_") else f"resident_{k}"] = str(v)
+    return out

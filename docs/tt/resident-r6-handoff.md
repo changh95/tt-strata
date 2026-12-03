@@ -299,3 +299,33 @@ answer length, and the demo prefill stays unchanged (it seeds from its generic s
 
 **Check:** G8's repeat path (engine_smoke "repeat") with reuse on against a full re-prefill. The streams must agree within the
 decode's tie and ulp tolerance, and the reused count must be reported.
+
+### 8.9 Engine side as built (2026-12-03; device runs pending the resident's class)
+- **Options:** `strata-tt-engine --decode resident [--resident-kcb-kb N]` (default N = 48). `engine_main.demo_environment` sets the four variables of §8.1
+  from N before ttnn is imported (`engine_resident.resident_env`: N = 48 gives worker L1 1,411,136). A run-config or shell value that differs is refused.
+  `--mtp`, `--score` and the fake backend are refused with it. `make_run_config.py --decode resident` writes it with MTP off; it needs the patched tree.
+- **Files:**
+  - `tt/engine/engine_resident.py`: the switches, `DemoStateView.from_chain` (the §8.3 table plus the demo's host PLE lookup
+    `built_target.model.layers[1].ple.resident_lookup.lookup_token` and the RoPE rows), and `ResidentFlow` (one request).
+  - `tt/engine/engine_demo.py`: `construct_with_resident` (the build in the warm hook, the capture after `construct_chain`),
+    `replay_through_resident`, the resident path in `generate`, and the close order (resident, chain, mesh).
+  - `tt/tools/r6_check.py`: device checks 1 and 3.
+- **The resident's calls:** `build(view, log)` in the hook, `capture()`, `start(P, token, ple_context, sampling, from_demo)`,
+  `step(force=None) -> token`, `stop()`, `reset()`, `close()`, `info`. The entry is `STRATA_RESIDENT_ENTRY`, `module:Class` under tt/resident.
+- **Program cache:** the demo refuses program-cache misses from the end of the warm hook until `chain.close`
+  (`demo:tools/qwen38_chat_session.py:3145`). So `build` must run every program the resident ever runs, the hand-off copies included.
+- **Per request:** `require_budget` (a refused request touches nothing), then `prefill_external`, then `start(P, last prompt token,
+  context, from_demo=True)`, then `step()` until a stop token, max_new or STOP, then `stop()` and `reset()`.
+  - A prompt shorter than 17 tokens: `start(0, ids[0], from_demo=False)`, then `step(force=t)` over the prompt.
+  - A STOP during the prefill: the resident is never started.
+  - Any failure after the device was touched is fatal, and the close is uncertain.
+- **Sampling:** greedy, or (temperature, top_k, top_p, seed) on the resident's sampler. A request with min_p or a penalty runs on the demo's
+  own decode after a session reset (its traces are still captured; §8.6 would remove them).
+- **Start-up replay (G5):** it runs through the resident path. The gate defaults to `report`, because the resident's greedy tokens are
+  not the demo's bit for bit. Once records come from the resident path, `require` turns it into a determinism check.
+- **INFO (/health):** `decode=resident`, `kcb_extra_kb`, `worker_l1`, `qsa_buckets`, `prefix_reuse=off`, and the resident's own pairs as `resident_*`.
+  DONE keeps its nine fields, with drafts 0 0 and reused 0. `plan()` returns 0, so there is no RESUME.
+- **Tests:**
+  - `tt/tests/test_engine_resident.py`: fakes; the flow, the build and close order, the replay, INFO, the options, and the protocol layer end to end.
+  - `tt/tests/test_r6_demo_contract.py`: the demo's state fields and paths, the hook before the miss guard and before every capture, and the
+    `prefill_external` contract. It needs the demo's python and the patched tree, and skips elsewhere.

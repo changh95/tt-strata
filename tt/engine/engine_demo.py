@@ -7,6 +7,9 @@ It ran on the Galaxy's 1x4 line in M1 (2026-11-12, docs/progress.md). Everything
 
 The profile is one of the demo's public profiles (`tt/engine/host_profiles.py`); `engine_main.demo_environment` sets TT_VISIBLE_DEVICES and the mesh graph
 descriptor before ttnn is imported. There is no lease (ADR-017): one device process at a time.
+
+`--decode resident` (P1 R6, docs/tt/resident-r6-handoff.md section 8, `engine_resident.py`): the demo prefills (`prefill_external`) and the resident
+engine (tt/resident) decodes on the same mesh. It is built in construct_chain's warm hook, before the demo's captures, and captures its own trace after them.
 """
 from __future__ import annotations
 
@@ -18,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 
+import engine_resident
 from engine_backend import GenRequest, GenResult, Hooks, Sampling
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -63,11 +67,27 @@ def chain_options(ns) -> dict:
     second command queue for the early PLE read (`mtp_ple_early`)."""
     mtp = getattr(ns, "mtp", None)
     slab = getattr(ns, "prefill_slab", None)
+    if decode_mode(ns) == "resident" and mtp is not None:
+        raise DemoStartupError("--decode resident runs without MTP (the resident's MTP layer is R7)")
     return {
         "command_queues": 2 if mtp is not None else 1,
         "chain": dict(chunked_prefill=True, sampling=True, bf4_stage_limit=None, long_chunks=True, slab_rows=slab, mtp=mtp, mtp_gdn_anchor="off",
                       device_sampler=mtp is None, mtp_sampled=mtp is not None, mtp_device_accept=False, mtp_ple_early=mtp is not None),
     }
+
+
+def decode_mode(ns) -> str:
+    """`--decode`: "demo" (the demo's own decode traces) or "resident" (the resident engine, R6)."""
+    mode = getattr(ns, "decode", None) or "demo"
+    if mode not in engine_resident.DECODE_MODES:
+        raise DemoStartupError(f"--decode must be one of {engine_resident.DECODE_MODES}, got {mode!r}")
+    return mode
+
+
+def replay_gate_mode(ns) -> str:
+    """`--replay-gate`, or its default: "require" for the demo decode; "report" for the resident decode, whose greedy tokens are not the demo's
+    bit for bit (R5: about 95% agreement), until records made on the resident path exist."""
+    return getattr(ns, "replay_gate", None) or ("report" if decode_mode(ns) == "resident" else "require")
 
 
 def draft_counts(completion, depth: int | None) -> tuple[int, int]:
@@ -100,16 +120,23 @@ class DemoBackend:
         self._opened = None
         self._unclean = False
         self.speculative = getattr(ns, "mtp", None) is not None       # ADR-018: requests draft with MTP when the chain has it; the start-up replay never does
+        self.decode = decode_mode(ns)
+        self.flow = None                                               # engine_resident.ResidentFlow with --decode resident
+        self._log: Callable[[str], None] = lambda m: None
 
     # ---- Backend interface
     def start(self, log: Callable[[str], None]) -> dict[str, str]:
         t0 = time.monotonic()
+        self._log = log
         self._opened = self.runtime.open(log)
         self.session = self._opened.session
+        self.flow = getattr(self._opened, "flow", None)
+        if (self.flow is not None) != (self.decode == "resident"):
+            raise DemoStartupError(f"--decode {self.decode}: the runtime {'built' if self.flow is not None else 'did not build'} the resident decode")
         self.context = int(self.session.context_limit)
         replay = self._opened.replay
         if replay is not None and not replay["gate_pass"]:
-            if getattr(self.ns, "replay_gate", "require") == "require":
+            if replay_gate_mode(self.ns) == "require":
                 raise DemoStartupError(f"the startup replay did not match 96/96: {replay.get('summary')}")
             log(f"startup replay did NOT match 96/96 ({replay.get('summary')}): serving anyway, --replay-gate report")
         info = {"backend": "demo", "ctx": self.context, "mesh": "1x4", "startup_s": f"{time.monotonic() - t0:.0f}"}
@@ -117,12 +144,19 @@ class DemoBackend:
         return info
 
     def plan(self, ids: list[int]) -> int:
+        if self.decode == "resident":
+            return 0                                        # prefix reuse with the resident decode is R6 8.8 (later): every request prefills whole
         n, _kind = self.session.reusable_prefix(ids)
         return int(n)
 
     def generate(self, req: GenRequest, hooks: Hooks) -> GenResult:
         if req.max_new < 1:
             raise ValueError("max_new must be at least 1")
+        if self.decode == "resident":
+            if not engine_resident.needs_demo_decode(req.sampling):
+                return self._generate_resident(req, hooks)
+            self._log("decode=resident: min_p or a penalty: this request decodes on the demo's own traces")
+            self.session.reset()                            # no reuse (plan() announced none) and the demo's own hand-off
         sampling = to_demo_sampling(req.sampling, self.runtime.sampling_modules())
         s = self.session
         s.progress = hooks.on_progress                      # called after every prefill chunk by the EngineSession override
@@ -146,6 +180,21 @@ class DemoBackend:
             raise RuntimeError(f"the model produced token id {c.token_ids[-1] if c.token_ids else '?'}, outside the tokenizer")
         return GenResult("cancel", **drafts)                 # should_stop answered "cancel" or "quit"
 
+    def _generate_resident(self, req: GenRequest, hooks: Hooks) -> GenResult:
+        flow, s = self.flow, self.session
+        s.progress = hooks.on_progress                      # the EngineSession override reports every prefill chunk
+        try:
+            r = flow.run(req.ids, req.max_new, stop_ids=EOS_IDS, on_token=hooks.on_token, should_stop=hooks.should_stop,
+                         sampling=engine_resident.resident_sampling(req.sampling), on_progress=hooks.on_progress)
+        except BaseException:
+            self._unclean = flow.unclean or bool(getattr(s, "poisoned", False))
+            raise
+        finally:
+            s.progress = None
+        if r.finish == "stop":
+            return GenResult("stop", stop_token=r.stop_token)
+        return GenResult(r.finish)
+
     def close(self) -> list[str]:
         """Closes the mesh; returns the cleanup errors (the protocol layer turns them into a non-zero exit: a mesh that did not close cleanly is an incident)."""
         errors: list[str] = []
@@ -156,8 +205,8 @@ class DemoBackend:
 
 
 class _Opened:
-    def __init__(self, session, close, info, replay):
-        self.session, self.close, self.info, self.replay = session, close, info, replay
+    def __init__(self, session, close, info, replay, flow=None):
+        self.session, self.close, self.info, self.replay, self.flow = session, close, info, replay, flow
 
 
 class DeviceRuntime:
@@ -193,6 +242,12 @@ class DeviceRuntime:
             sys.path.insert(0, str(TT_METAL))
         import ttnn                                                                   # noqa: F401  (the checkout's own build; admit_runtime verifies it)
         m = lambda name: importlib.import_module(f"{PKG}.{name}")                     # noqa: E731
+        resident_cls = None
+        if decode_mode(ns) == "resident":                                             # after the environment (engine_main.demo_environment): the resident reads it at import
+            want = engine_resident.resident_env(getattr(ns, "resident_kcb_kb", engine_resident.DEFAULT_KCB_KB))
+            if any(os.environ.get(k) != v for k, v in want.items()):
+                raise DemoStartupError(f"--decode resident needs {want} in the environment before ttnn is imported (engine_main.demo_environment)")
+            resident_cls = engine_resident.load_resident_class()
         if getattr(ns, "quant_store", None):                                          # ADR-016: the routed experts come from the quantized store (strict: every backbone layer), before any expert is read
             import engine_quant_server
             engine_quant_server.install_store(ns.quant_store)
@@ -228,12 +283,14 @@ class DeviceRuntime:
         opts = chain_options(ns)
         records = server_mod.slab_records_admitted(server_mod.load_acceptance_records(Path(getattr(ns, "replay_records", None) or paths.ACCEPTANCE_RECORDS)), slab_rows=opts["chain"]["slab_rows"])
 
-        mesh = chain = session = None
+        mesh = chain = session = flow = None
         fabric_enabled = False
+        built: dict = {}                                                              # {"resident": r} once the warm hook built it (the error path closes it)
         try:
             mesh, _topology = sess_mod.open_partition_b_mesh(marker, hp, command_queues=opts["command_queues"])
             fabric_enabled = True
-            chain = sess_mod.construct_chain(prepared, mesh, marker=marker, warm_hook=None, **opts["chain"])
+            chain = construct_with_resident(sess_mod, prepared, mesh, marker=marker, chain_opts=opts["chain"], resident_cls=resident_cls, pack=pack,
+                                            log=log, built=built)
             if chain.allocated_context != ns.allocated_context:
                 raise DemoStartupError(f"the chain allocated {chain.allocated_context} tokens of context, {ns.allocated_context} were requested")
             session = _engine_session_class(sess_mod, m("tools.qwen38_prefill_driver"), event_rows=getattr(ns, "prefill_event_rows", 32))(
@@ -247,25 +304,35 @@ class DeviceRuntime:
             want_mtp = getattr(ns, "mtp", None)
             if (session.mtp is not None) != (want_mtp is not None):
                 raise DemoStartupError(f"the session's MTP drafter ({session.mtp is not None}) differs from --mtp {want_mtp}")
-            replay = replay_without_drafts(server_mod, session, records)
+            if resident_cls is not None:
+                flow = engine_resident.ResidentFlow(session, built["resident"], vocab=VOCAB, log=log)
+                replay = replay_through_resident(server_mod, session, flow, records)
+            else:
+                replay = replay_without_drafts(server_mod, session, records)
             log(f"startup replay: gate_pass={replay['gate_pass']} prompts={len(replay['prompts'])}")
             session.reset()
         except BaseException:
             # the demo's error path (qwen38_chat_server.py:2910-2950): the release work is skipped only when the session is poisoned
-            self._close(ttnn, mesh, chain, fabric_enabled, uncertain=bool(getattr(session, "poisoned", False)), log=log)
+            uncertain = bool(getattr(session, "poisoned", False)) or bool(flow is not None and flow.unclean)
+            self._close(ttnn, mesh, chain, fabric_enabled, uncertain=uncertain, log=log, resident=built.get("resident"))
             raise
 
         def close(uncertain: bool) -> list[str]:
-            return self._close(ttnn, mesh, chain, fabric_enabled, uncertain=uncertain, log=log)
+            return self._close(ttnn, mesh, chain, fabric_enabled, uncertain=uncertain, log=log, resident=built.get("resident"))
 
         summary = f"{sum(1 for p in replay['prompts'] if p.get('divergence_index') is None)}/{len(replay['prompts'])} records identical"
         replay = dict(replay, summary=summary)
-        return _Opened(session, close, {"profile": ns.hardware_profile, "weights": source or "checkpoint", "tt_metal": paths.TT_METAL.name, "replay": "pass" if replay["gate_pass"] else "FAIL",
-                                        "replay_records": summary}, replay)
+        info = {"profile": ns.hardware_profile, "weights": source or "checkpoint", "tt_metal": paths.TT_METAL.name, "replay": "pass" if replay["gate_pass"] else "FAIL",
+                "replay_records": summary}
+        if flow is not None:
+            info.update(engine_resident.info_pairs(getattr(ns, "resident_kcb_kb", engine_resident.DEFAULT_KCB_KB), os.environ,
+                                                   getattr(built["resident"], "info", None)))
+        return _Opened(session, close, info, replay, flow=flow)
 
     @staticmethod
-    def _close(ttnn, mesh, chain, fabric_enabled, *, uncertain, log):
-        """The demo's own cleanup order (qwen38_chat_server.py:2922-2962); each step is attempted whatever happened before."""
+    def _close(ttnn, mesh, chain, fabric_enabled, *, uncertain, log, resident=None):
+        """The demo's own cleanup order (qwen38_chat_server.py:2922-2962), the resident decode first (its buffers and trace sit beside the chain's
+        and it borrows the chain's tensors); each step is attempted whatever happened before."""
         errors = []
 
         def attempt(label, fn):
@@ -274,6 +341,8 @@ class DeviceRuntime:
             except BaseException as e:                                                # noqa: BLE001
                 errors.append(f"{label}: {type(e).__name__}: {e}")
 
+        if resident is not None and not uncertain:
+            attempt("resident.close", resident.close)
         if chain is not None and not uncertain:
             attempt("chain.close", chain.close)
         if mesh is not None:
@@ -295,6 +364,43 @@ def replay_without_drafts(server_mod, session, records):
     `session.complete` with the default `speculative=True` (`qwen38_chat_server.py:1725`, `qwen38_chat_session.py:1359`)."""
     complete = session.complete
     session.complete = lambda *a, **k: complete(*a, **{**k, "speculative": False})
+    try:
+        return server_mod.replay_acceptance(session, records, require_gate=False)
+    finally:
+        del session.complete
+
+
+def construct_with_resident(sess_mod, prepared, mesh, *, marker, chain_opts, resident_cls, pack, log, built: dict):
+    """construct_chain, with the resident decode built in its warm hook when `resident_cls` is given (docs/tt/resident-r6-handoff.md 8.2):
+    the hook runs after the demo's warm pass and before its captures (qwen38_chat_session.py:2832-2836), so the resident's DRAM buffers and
+    persistent L1 are final before any demo trace bakes an address, and its programs compile while misses are still allowed (they are refused
+    from the end of the hook, :3145). The resident captures its own trace after construct_chain returns."""
+
+    def build_resident(chain) -> None:
+        marker("before-resident-build")
+        view = engine_resident.DemoStateView.from_chain(chain, pack=pack)
+        built["resident"] = resident_cls.build(view, log=log)
+        marker("after-resident-build")
+
+    chain = sess_mod.construct_chain(prepared, mesh, marker=marker, warm_hook=build_resident if resident_cls is not None else None, **chain_opts)
+    if resident_cls is not None:
+        if built.get("resident") is None:
+            raise DemoStartupError("construct_chain did not call the warm hook: the resident decode was not built")
+        marker("before-resident-capture")
+        built["resident"].capture()
+        marker("after-resident-capture")
+    return chain
+
+
+def replay_through_resident(server_mod, session, flow, records):
+    """The demo's start-up replay (G5) through the resident path: `replay_acceptance` resets the session and calls `session.complete(ids, n,
+    stop_ids=())` per record (qwen38_chat_server.py:1734-1737); here that call is prefill_external + the resident's decode."""
+
+    def complete(token_ids, max_tokens, stop_ids=(), **_kw):
+        r = flow.run(token_ids, max_tokens, stop_ids=stop_ids, on_token=lambda t: None, should_stop=lambda: None)
+        return engine_resident.completion(r, len(token_ids))
+
+    session.complete = complete
     try:
         return server_mod.replay_acceptance(session, records, require_gate=False)
     finally:

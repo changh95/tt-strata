@@ -14,6 +14,8 @@ prefill slabs of 2,048 rows, and the packed-routing build of the pin when it is 
 Added 2026-12-03 (P1; owner: serve at 131K or 262K like the RTX 5090 runs): 131,072 allocated context, and on the patched tree the demo's
 prefill levers (slab sizes 2048/1024/512 and DEMO_LEVERS: tt/patches/p1-prefill-levers, docs/tt/evidence/p1-context-2026-12-03.json):
 every lever keeps the greedy output identical on the speed streams; `--demo-levers off` and `--prefill-slab 2048` give the earlier setup.
+`--decode resident` (P1 R6): the resident engine decodes after the demo's prefill (the engine's `--decode resident`); MTP is then off by default
+and refused when asked for, and the patched tree is required.
 """
 from __future__ import annotations
 
@@ -69,7 +71,7 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           allocated_context: int = 32768, log: str | None = None, ready_s: int = 3600, cpus: str | None = None,
           mtp: int | None = None, prefill_slab: int | str | None = 2048, prefill_event_rows: int | None = None, pack: str | None = None,
           pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None, tt_metal: str | None = None,
-          demo_env: dict[str, str] | None = None) -> dict:
+          demo_env: dict[str, str] | None = None, decode: str = "demo", resident_kcb_kb: int | None = None) -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -84,8 +86,12 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
         # GPU-engine settings and the engine drafts internally; DONE carries the draft counts
         if pack:                                               # Strata's pack as the weights (tt/quant/pack_source.py); the checkpoint stays for MTP
             args += ["--pack", pack, "--pack-tier", pack_tier]
+        if decode == "resident":
+            if mtp is not None:
+                raise SystemExit("--decode resident runs without MTP (the resident's MTP layer is R7): give --mtp 0")
+            args += ["--decode", "resident"]
         for flag, value in (("--mtp", mtp), ("--prefill-slab", prefill_slab), ("--prefill-event-rows", prefill_event_rows), ("--replay-gate", replay_gate),
-                            ("--replay-records", replay_records)):
+                            ("--replay-records", replay_records), ("--resident-kcb-kb", resident_kcb_kb if decode == "resident" else None)):
             if value is not None:
                 args += [flag, str(value)]
     return {
@@ -119,9 +125,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--allocated-context", type=int, default=131072,
                    help="KV tokens the demo allocates; default 131,072 (owner 2026-12-03: like the RTX 5090 bar run); 262144 also runs")
     p.add_argument("--log")
-    p.add_argument("--mtp", type=int, choices=(0, 3, 4, 5), default=4,
+    p.add_argument("--mtp", type=int, choices=(0, 3, 4, 5), default=None,
                    help="the engine drafts with the MTP layer, K drafts per pass (ADR-018); default 4 (owner 2026-12-02, after G7 and the server end to end "
-                        "passed with the Q2_0 pack); 0 = off")
+                        "passed with the Q2_0 pack), off with --decode resident; 0 = off")
+    p.add_argument("--decode", choices=("demo", "resident"), default="demo",
+                   help="the engine's decode: the demo's own traces, or the resident engine after the demo's prefill (P1 R6; needs the patched tree)")
+    p.add_argument("--resident-kcb-kb", type=int, help="--decode resident: the resident's extra kernel config KB = the demo's worker L1 cut (engine default 48)")
     p.add_argument("--prefill-slab", type=slab_arg, default=argparse.SUPPRESS,
                    help="prefill slab rows (the demo's --prefill-slab), one or several comma-separated; default 2048,1024,512 on the patched tree, "
                         "2048 on the pinned tree; 0 = off")
@@ -149,6 +158,14 @@ def main(argv: list[str] | None = None) -> int:
         ns.tt_metal = str(tree) if tree else None
     elif ns.tt_metal == "pinned":
         ns.tt_metal = None
+    if ns.mtp is None:
+        ns.mtp = 0 if ns.decode == "resident" else 4
+    if ns.decode == "resident" and ns.mtp:
+        p.error("--decode resident runs without MTP (the resident's MTP layer is R7)")
+    if ns.decode == "resident" and not ns.tt_metal:
+        p.error("--decode resident needs the patched tree (prefill_external and the worker L1 switch: tt/patches/p1-prefill-levers)")
+    if ns.decode != "resident" and ns.resident_kcb_kb is not None:
+        p.error("--resident-kcb-kb goes with --decode resident")
     if ns.demo_levers == "on" and not ns.tt_metal:
         p.error("--demo-levers on needs the patched tree (tt/patches/p1-prefill-levers); the pinned tree has none of them")
     levers = ns.demo_levers == "on" or (ns.demo_levers is None and ns.tt_metal is not None)
@@ -161,7 +178,7 @@ def main(argv: list[str] | None = None) -> int:
                 absolute(ns.log) if ns.log else None, cpus=ns.cpus, mtp=ns.mtp or None, prefill_slab=ns.prefill_slab, prefill_event_rows=ns.prefill_event_rows,
                 pack=absolute(ns.pack) if ns.pack else None, pack_tier=ns.pack_tier, replay_gate=ns.replay_gate,
                 replay_records=absolute(ns.replay_records) if ns.replay_records else None, tt_metal=absolute(ns.tt_metal) if ns.tt_metal else None,
-                demo_env=dict(DEMO_LEVERS) if levers else None)
+                demo_env=dict(DEMO_LEVERS) if levers else None, decode=ns.decode, resident_kcb_kb=ns.resident_kcb_kb)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")
