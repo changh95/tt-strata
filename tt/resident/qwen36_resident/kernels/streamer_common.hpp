@@ -332,12 +332,36 @@ constexpr uint32_t cb_hc_m = 46, cb_hc_d = 48, cb_hc_Lf = 49, cb_hc_g = 50, cb_h
 // (the post-op's S0, S1: fp32 32 x 32; L as one bf16 32 x 32 tile (cb_hc_Lf) and its 1 x 32 view (cb_hc_L, G's in0 chunks))
 constexpr uint32_t cb_hc_S = 61, cb_hc_L = 47;
 constexpr uint32_t cb_hc_sync = 63;  // (a compute-internal pack -> unpack token: the state views written by pack, read by unpack)
-constexpr uint32_t kHcUnits = 48, kHcRank = 10, kHcSlice = 20, kHcSs0 = 64, kHcMaxUnits = 2;
-// a DJ unit's branch from its slot tile (fn_hc.dj_units: 32 (b / 2) + 8 (2 (b % 2) + fl) + k)
-constexpr uint32_t hc_unit_branch(uint32_t slot) { return 2 * (slot / 32) + (slot % 32) / 16; }
-// cb_hc_r16 pages (bf16 32x32): 0..3 the branches' bf16 R, 4 E0 (ones in column 0), 5 the y view, 6 its tiny tile 0 = ones (index 192)
-constexpr uint32_t kHcE0 = 4, kHcYView = 5, kHcOnesTiny = 6 * 32;
-static_assert(!kHc || (batch == 1 && groups == 1 && !verify && !fc_in && !rows_mode && Ht == 96), "R2: batch-1 Flash-Next decode");
+constexpr uint32_t kHcUnits = 48, kHcRank = 10, kHcSlice = 20, kHcMaxUnits = 2;
+// P1 R7.1(a) (tt/resident/fn_hcb.py, layout A for NR rows): a verify step's NR = batch rows (one user's token and its drafts at
+// positions p .. p + NR - 1) through the same hyper-connections, every HC buffer in the step's NR x 32 tile format (tiny tiles of NR
+// rows, row u = user u; a 32 x 32 view's row R holds user R % NR). NR = 1 is the batch-1 layout above exactly. Per NR: a branch's 20
+// tiny tiles take kHcRV views; the DJ round's units (the same 48 products, NR rows each) fill kHcTViews T views (kHcPerFace units a
+// face, kHcHalves half blocks a branch), the ss tiles follow at kHcSs0; the post-op's O rows rho(t, u) = NR t + u (kHcOTiles tiles).
+constexpr uint32_t kNR = kHc ? batch : 1;
+constexpr uint32_t kHcTpv = 32 / kNR;                                     // tiny tiles a 32 x 32 view
+constexpr uint32_t kHcRV = (kHcSlice * kNR + 31) / 32;                   // views a branch (R32, R16, the y view)
+constexpr uint32_t kHcPerFace = 8 / kNR;
+constexpr uint32_t kHcHalves = (6 + kHcPerFace - 1) / kHcPerFace;
+constexpr uint32_t kHcTViews = (4 * kHcHalves + 1) / 2;
+constexpr uint32_t kHcSs0 = kHcTViews * kHcTpv;
+constexpr uint32_t kHcOTiles = (11 * kNR + 31) / 32;
+// a DJ unit's branch from its slot tile (fn_hcb.unit_place; NR = 1: fn_hc.dj_units' 32 (b / 2) + 8 (2 (b % 2) + fl) + k)
+constexpr uint32_t hc_unit_branch(uint32_t slot) {
+    return (2 * (slot / kHcTpv) + ((slot % kHcTpv) / kHcPerFace) / 2) / kHcHalves;
+}
+// cb_hc_r16 pages (bf16 32x32): 0 .. 4 kHcRV - 1 the branches' bf16 R (branch b from page b kHcRV), then E0 (ones in column 0), the y
+// view(s) (kHcRV pages), a page whose tiny tile 0 is ones (NR = 1) / the user selector (row u: ones at columns = u mod NR), then for
+// NR > 1 the row constants: U_u (32 x 32, rows = u mod NR ones; kNR pages), e_u (tiny tile u of one page: row u ones), Ind_h,u (one page:
+// tiny tile 2 u + h row 0 ones at the columns R of half h, R = u mod NR), E_i (kHcOTiles kHcTViews pages: S_i's 0 / 1 selection)
+constexpr uint32_t kHcE0 = 4 * kHcRV, kHcYView = kHcE0 + 1, kHcOnesPage = kHcYView + kHcRV, kHcOnesTiny = kHcOnesPage * kHcTpv;
+constexpr uint32_t kHcUPage = kHcOnesPage + 1, kHcEuPage = kHcUPage + kNR, kHcIndPage = kHcEuPage + 1, kHcEPage = kHcIndPage + 1;
+constexpr uint32_t kHcR16Pages = kNR == 1 ? kHcOnesPage + 1 : kHcEPage + kHcOTiles * kHcTViews;
+// the tiny tile (in cb_hc_r16t's NR-row tiles) of branch b's hidden tile j
+constexpr uint32_t hc_r16_tiny(uint32_t b, uint32_t j) { return b * kHcRV * kHcTpv + j; }
+static_assert(
+    !kHc || (groups == 1 && !fc_in && !rows_mode && Ht == 96 && (batch == 1 || (verify && batch <= 4))),
+    "R2 / R7.1(a): batch-1 Flash-Next decode, or a verify of 2 or 4 rows");
 
 template <uint32_t E, bool hc = (E >= kEntries)>
 struct EntryGeo {
@@ -384,13 +408,22 @@ static_assert(!kHc || Entry<kHcDJ>::sb == kHcRank, "R2: an up column (K = the ra
 constexpr bool kPle = get_named_compile_time_arg_val("ple") != 0;
 constexpr uint32_t kPleLayer = 1;
 constexpr uint32_t kPleC = 7;  // the PLE constants' ring entry: blocks of kPleViews bf16 32 x 32 views, cb_ple_c over the ring
-constexpr uint32_t cb_ple_c = 32, cb_ple_kv = 33, cb_ple_w = 34, cb_ple_p = 35, cb_ple_nc = 36, cb_ple_e = 37;
+// (R7.1(a): cb_ple_nc on 39 — 36 is verify's cb_shift; 39 is the row groups' only)
+constexpr uint32_t cb_ple_c = 32, cb_ple_kv = 33, cb_ple_w = 34, cb_ple_p = 35, cb_ple_nc = 39, cb_ple_e = 37;
 // (the PLE round's pages: their own CB, not cb_hc_out, whose 6 pages take the GR rounds' pushes of 1 or 2: a 4- or 5-page push there
 // could cross its end (the packer and the writer address a reservation as one block))
 constexpr uint32_t cb_ple_out = 38, kPleOutPages = 5;
 // (debug, named arg ple_debug: 1 = the PLE's R update computed but not stored, its conv rows not stored)
 constexpr bool kPleDebug = get_named_compile_time_arg_val("ple_debug") != 0;
-constexpr uint32_t kPleSeg0 = 80, kPleRr0 = 88, kPleViews = 8, kPleRing = 9;
+// (R7.1(a): a verify step's conv ring has 16 slots, position mod 16 — rejected rows never overwrite a slot the next step reads;
+// fn_hcb.PLE_RING)
+constexpr uint32_t kPleSeg0 = 80, kPleRr0 = 88, kPleRing = verify ? 16 : 9;
+// kPleC's blocks: 0 the selection views; 1 + b branch b's, per view w of its kHcRV: [g, t0..t3, h(t-9), h(t-6), h(t-3)] (R7.1(a): the
+// NR-row view layout, row u = user u: g and the taps replicated over the rows, the conv rows of row u's position)
+constexpr uint32_t kPleViews = 8 * kHcRV;
+constexpr uint32_t ple_vg(uint32_t w) { return 8 * w; }
+constexpr uint32_t ple_vt(uint32_t k, uint32_t w) { return 8 * w + 1 + k; }
+constexpr uint32_t ple_vh(uint32_t d, uint32_t w) { return 8 * w + 5 + d; }
 static_assert(!kPle || kHc, "R2 D3: the PLE runs on the hyper-connections' state");
 // (cb_ple_c's pages are 64 B, the ring's unit: a view is 32 pages, a block kPleViews x 32)
 template <>

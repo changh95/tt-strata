@@ -366,12 +366,13 @@ void kernel_main() {
     // (R2 D3, kPle: runtime args after the HC ones: the PLE conv ring (DRAM, bf16 32 x 32 views, view slot * 4 + b), this streamer's
     // segment of the PLE round (its byte offset in the slot: tile kPleSeg0 + i % 8, 16 (i / 8)); the position from the reader's copy of
     // the token state head (cb_dout, before compute first writes it): the ring slot t mod 9 the zero streamer stores Nc in)
-    uint32_t ple_ring = 0, ple_seg = 0, ple_slot = 0;
+    uint32_t ple_ring = 0, ple_seg = 0, ple_slot = 0, ple_pos0 = 0;
     if constexpr (kPle) {
         ple_ring = get_arg_val<uint32_t>(hc_args + 6);
         ple_seg = get_arg_val<uint32_t>(hc_args + 7);
         invalidate_l1_cache();
-        ple_slot = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base(cb_dout))[1] % kPleRing;
+        ple_pos0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cb_base(cb_dout))[1];  // (R7.1(a): row u's position ple_pos0 + u)
+        ple_slot = ple_pos0 % kPleRing;
     }
     static_assert(!kHc || (kSlots == 2 && !kHubBfp8 && groups == 1), "R2: the two bf16 slots of a batch-1 hub");
     uint32_t hc_half = 0;  // (half-layers so far: the R dump's page)
@@ -397,8 +398,8 @@ void kernel_main() {
     // the R dump (triage): the 4 fp32 views after compute's latest write (it has produced its next pages)
     auto hc_dump_r = [&]() {
         if (hc_dump) {
-            const InterleavedAddrGen<true> dump{.bank_base_address = hc_dump, .page_size = 4 * 4096};
-            noc_async_write(cb_base(cb_hc_r32), dump.get_noc_addr(hc_half), 4 * 4096);
+            const InterleavedAddrGen<true> dump{.bank_base_address = hc_dump, .page_size = 4 * kHcRV * 4096};
+            noc_async_write(cb_base(cb_hc_r32), dump.get_noc_addr(hc_half), 4 * kHcRV * 4096);
             noc_async_write_barrier();
         }
         hc_half++;
@@ -418,18 +419,25 @@ void kernel_main() {
             // (a bf16 1 x 32 tile: element m < 16 at byte 2 m; the page's element 0 is ss_b, the rest 0)
             const uint32_t b = hc_ss_b1 - 1, ss = src + hc_n_units * kTileBytes;
             volatile tt_l1_ptr uint16_t* t0 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ss);
-            if (b > 0) {
-                t0[b] = t0[0];
-                t0[0] = 0;
+            for (uint32_t u = 0; b > 0 && u < kNR; u++) {  // (row u: face 0's elements at 16 u; R7.1(a): every row)
+                t0[16 * u + b] = t0[16 * u];
+                t0[16 * u] = 0;
             }
             noc_async_write(ss, get_noc_addr(hub_x, hub_y, slot + (kHcSs0 + b) * kTileBytes), kTileBytes);
         }
         if (hc_zero) {
-            // (the rows layout's unwritten chunks 6, 7 (rows 12..15) of every face of tiles 0, 1: zeros, the post-op's S . T multiplies
-            // them by 0 and stale L1 may hold NaN; from the y view's zero tail)
+            // (the rows layout's unwritten chunks of the T views' faces (NR = 1: chunks 6, 7, rows 12..15 of every face of tiles 0, 1;
+            // fn_hcb: a half block holds min(per face, 6 - its first k) units): zeros, the post-op's S . T multiplies them by 0 and
+            // stale L1 may hold NaN; from the y view's zero tail)
             const uint32_t zeros = cb_base(cb_hc_r16) + kHcYView * 2048 + kHcSlice * kTileBytes;
-            for (uint32_t q = 0; q < 8; q++) {
-                noc_async_write(zeros, get_noc_addr(hub_x, hub_y, slot + (32 * (q / 4) + 8 * (q % 4) + 6) * kTileBytes), 2 * kTileBytes);
+            for (uint32_t blk = 0; blk < 2 * kHcTViews; blk++) {
+                const uint32_t ib = blk % kHcHalves, used = blk < 4 * kHcHalves ? (6 - ib * kHcPerFace < kHcPerFace ? 6 - ib * kHcPerFace : kHcPerFace) : 0;
+                for (uint32_t f = 2 * (blk % 2); f < 2 * (blk % 2) + 2; f++) {
+                    for (uint32_t q = used; q < kHcPerFace; q++) {
+                        noc_async_write(
+                            zeros, get_noc_addr(hub_x, hub_y, slot + ((blk / 2) * kHcTpv + f * kHcPerFace + q) * kTileBytes), kTileBytes);
+                    }
+                }
             }
         }
         noc_async_write_barrier();
@@ -478,16 +486,22 @@ void kernel_main() {
             noc_async_write(src, get_noc_addr(hub_x, hub_y, slot + (kHcSlice * chip + hc_up_j) * kTileBytes), kTileBytes);
             p = 1;
         }
-        volatile tt_l1_ptr uint16_t* seg = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + p * kTileBytes);
-        seg[1] = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + (p + 1) * kTileBytes)[0];
-        seg[2] = v ? reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + (p + 2) * kTileBytes)[0] : 0;
-        noc_async_write(src + p * kTileBytes, get_noc_addr(hub_x, hub_y, slot + ple_seg), 16);
+        // (per row u, R7.1(a): its kk, kr, vv at elements 0..2 of row u's 16 B segment — the kk page's row u, face 0 at 32 u; the segment
+        // (host ple_seg: byte 16 s of the batch-1 1 x 32 tile, s = i / 8) at row u: face 0 (s < 2) 32 u + 16 s, face 1 32 (NR + u) + 16 (s - 2))
+        for (uint32_t u = 0; u < kNR; u++) {
+            volatile tt_l1_ptr uint16_t* seg = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + p * kTileBytes + 32 * u);
+            seg[1] = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + (p + 1) * kTileBytes + 32 * u)[0];
+            seg[2] = v ? reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src + (p + 2) * kTileBytes + 32 * u)[0] : 0;
+            const uint32_t s16 = ple_seg % 64, tile = ple_seg - s16;
+            const uint32_t at = s16 < 32 ? 32 * u + s16 : 32 * (kNR + u) + s16 - 32;
+            noc_async_write(src + p * kTileBytes + 32 * u, get_noc_addr(hub_x, hub_y, slot + tile * kNR + at), 16);
+        }
         if (hc_ss_b1) {
             const uint32_t b = hc_ss_b1 - 1, ss = src + (pages - 1) * kTileBytes;
             volatile tt_l1_ptr uint16_t* t0 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(ss);
-            if (b > 0) {
-                t0[b] = t0[0];
-                t0[0] = 0;
+            for (uint32_t u = 0; b > 0 && u < kNR; u++) {
+                t0[16 * u + b] = t0[16 * u];
+                t0[16 * u] = 0;
             }
             noc_async_write(ss, get_noc_addr(hub_x, hub_y, slot + (kPleRr0 + b) * kTileBytes), kTileBytes);
         }
@@ -513,15 +527,30 @@ void kernel_main() {
     // that follows the PLE: every streamer of the chip has then finished the PLE, i.e. read the slot's old row h(t - 9). Every streamer
     // then releases the pages: they alias cb_hc_S, which compute's next post-op packs once they are free)
     auto ple_store = [&]() {
-        cb_wait_front(cb_ple_nc, 4);
+        cb_wait_front(cb_ple_nc, 4 * kHcRV);
         if (hc_zero && !kPleDebug) {
             const InterleavedAddrGen<true> hring{.bank_base_address = ple_ring, .page_size = 2048};
-            for (uint32_t b = 0; b < 4; b++) {
-                noc_async_write(get_read_ptr(cb_ple_nc) + b * 2048, hring.get_noc_addr(ple_slot * 4 + b), 2048);
+            if constexpr (kNR == 1) {
+                for (uint32_t b = 0; b < 4; b++) {
+                    noc_async_write(get_read_ptr(cb_ple_nc) + b * 2048, hring.get_noc_addr(ple_slot * 4 + b), 2048);
+                }
+            } else {
+                // (R7.1(a): row u's Nc to its position's slot, as the batch-1 ring rows: 1 x 32 tile j from row u of NR-row tiny tile
+                // j % tpv of page b kHcRV + j / tpv, 32 B halves)
+                for (uint32_t u = 0; u < kNR; u++) {
+                    for (uint32_t b = 0; b < 4; b++) {
+                        const uint64_t dst = hring.get_noc_addr(((ple_pos0 + u) % kPleRing) * 4 + b);
+                        for (uint32_t j = 0; j < kHcSlice; j++) {
+                            const uint32_t src = get_read_ptr(cb_ple_nc) + (b * kHcRV + j / kHcTpv) * 2048 + (j % kHcTpv) * kTileBytes;
+                            noc_async_write(src + 32 * u, dst + 64 * j, 32);
+                            noc_async_write(src + 32 * (kNR + u), dst + 64 * j + 32, 32);
+                        }
+                    }
+                }
             }
             noc_async_write_barrier();
         }
-        cb_pop_front(cb_ple_nc, 4);
+        cb_pop_front(cb_ple_nc, 4 * kHcRV);
     };
     // one GR read's rounds (the DJ round, the gather round) after the block input's predecessor: the write's y (or x0) is in cb_x
     // (its chip slice into the y view for compute's write); then h = x_in into cb_h. (D3, ple: the PLE's round r0 - 1 first: the y view

@@ -218,10 +218,12 @@ def main(argv=None) -> int:
                         model = r2_check.d1_model(mesh, sub, r2_check.d1_inputs(sub))[0]
                     else:
                         parts = name.split("-")
-                        sub.n_layers = int(parts[-1]) if parts[-1].isdigit() else 48
+                        nums = [p for p in parts[2:] if p.isdigit()]
+                        sub.n_layers = int(nums[-1]) if nums else 48
                         kind = {"timing": "shared", "router": "router", "r1": "r1"}[parts[0]]
+                        vr = [int(p[1:]) for p in parts if p[:1] == "v" and p[1:].isdigit()]  # (R7.1(a): -v2, a verify of 2 rows)
                         model = r2_check.timing_model(mesh, sub, parts[1] == "hc", kind, lm=8192 if "lm" in parts else 0,
-                                                      ple="ple" in parts)[0]
+                                                      ple="ple" in parts, verify=vr[0] if vr else 0)[0]
                     groups = {g: (streamer_kernels(model) if g == "streamer" else group_kernels(model, g)) for g in ns.groups.split(",")}
                     del model
                 for g, kernels in groups.items():

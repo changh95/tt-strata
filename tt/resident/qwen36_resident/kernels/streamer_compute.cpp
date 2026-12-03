@@ -34,6 +34,7 @@
 #include "api/compute/eltwise_unary/rsqrt.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/compute/copy_dest_values.h"
+#include "api/compute/bcast.h"
 #include "streamer_common.hpp"
 #include "active_rows.hpp"
 
@@ -1034,6 +1035,52 @@ FORCE_INLINE void hc_mark_in(uint32_t w) {
 __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
     cb_wait_front(cb_x, Ht);
     cb_wait_front(cb_hc_tok, 1);
+    if constexpr (kNR > 1) {
+        // (R7.1(a)) per branch b: Av_b = sum_u a_u,b U_u (DEST 0: row R of the view a_{R % NR, b}; a[4 u + b]), then per view w of its
+        // kHcRV: R_b,w += Av_b . Y_w (DEST 1 the product, 2 R), packed to both state views; first: R_b,w = Y_w
+        for (uint32_t b = 0; b < 4; b++) {
+            for (uint32_t w = 0; w < kHcRV; w++) {
+                tile_regs_acquire();
+                hc_copy_from(cb_hc_r16);
+                if (!first) {
+                    binop_with_scalar_tile_init();
+                    for (uint32_t u = 0; u < kNR; u++) {
+                        copy_tile(cb_hc_r16, kHcUPage + u, u == 0 ? 0 : 1);
+                        mul_unary_tile(u == 0 ? 0 : 1, a[4 * u + b]);
+                        if (u > 0) {
+                            add_binary_tile_init();
+                            add_binary_tile(0, 1, 0);
+                            binop_with_scalar_tile_init();
+                        }
+                    }
+                }
+                hc_copy_from(cb_hc_r16);
+                copy_tile(cb_hc_r16, kHcYView + w, 1);
+                if (!first) {
+                    mul_binary_tile_init();
+                    mul_binary_tile(1, 0, 1);
+                    hc_copy_from(cb_hc_r32);
+                    copy_tile(cb_hc_r32, b * kHcRV + w, 2);
+                    add_binary_tile_init();
+                    add_binary_tile(2, 1, 1);
+                }
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_reconfig_data_format(cb_hc_r32);
+                pack_init(cb_hc_r32);
+                pack_tile<true>(1, cb_hc_r32, b * kHcRV + w);
+                pack_reconfig_data_format(cb_hc_r16);
+                pack_init(cb_hc_r16);
+                pack_tile<true>(1, cb_hc_r16, b * kHcRV + w);
+                tile_regs_release();
+            }
+        }
+        cb_pop_front(cb_hc_tok, 1);
+        cb_pop_front(cb_x, Ht);
+        hc_sync();
+        hc_mark(0);
+        return;
+    }
     // (one acquire for the 4 branches: y in DEST 4..7, R_b in 0..3; their sums in 4..7)
     tile_regs_acquire();
     hc_copy_from(cb_hc_r16);
@@ -1077,6 +1124,52 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
 // as a bf16 1 x 32 tile (cb_hc_cs), their sum = sums . E0: element 0), one bf16 page into cb_hc_out (the writer moves it to element b of
 // slot tile kHcSs0 + b). fn_hc.ss_device mirrors it.
 __attribute__((noinline)) void hc_ss(uint32_t b, uint32_t out_cb = cb_hc_out) {
+    if constexpr (kNR > 1) {
+        // (R7.1(a)) the branch's kHcRV views squared (cb_hc_d pages), the selector's products summed over them (row u: user u's column
+        // sums), packed bf16 (cb_hc_cs), then . E0 (column 0 of row u: ss_u,b)
+        cb_reserve_back(cb_hc_d, kHcRV);
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            tile_regs_acquire();
+            hc_copy_from(cb_hc_r16);
+            copy_tile(cb_hc_r16, b * kHcRV + w, 0);
+            mul_binary_tile_init();
+            mul_binary_tile(0, 0, 0);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_hc_d);
+            pack_init(cb_hc_d);
+            pack_tile<true>(0, cb_hc_d, w);
+            tile_regs_release();
+        }
+        cb_push_back(cb_hc_d, kHcRV);
+        cb_wait_front(cb_hc_d, kHcRV);
+        cb_reserve_back(cb_hc_cs, 1);
+        hc_mm_init<kHcHi>(cb_hc_r16t, cb_hc_d);
+        tile_regs_acquire();
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            hc_mm<kHcHi>(cb_hc_r16t, cb_hc_d, kHcOnesTiny, w, 1, 0);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_hc_cs);
+        pack_init(cb_hc_cs);
+        pack_tile(0, cb_hc_cs);
+        tile_regs_release();
+        cb_push_back(cb_hc_cs, 1);
+        cb_pop_front(cb_hc_d, kHcRV);
+        cb_wait_front(cb_hc_cs, 1);
+        hc_mm_init<kHcHi>(cb_hc_cs, cb_hc_r16);
+        tile_regs_acquire();
+        hc_mm<kHcHi>(cb_hc_cs, cb_hc_r16, 0, kHcE0, 1, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(out_cb);
+        pack_init(out_cb);
+        pack_tile(0, out_cb);
+        tile_regs_release();
+        cb_pop_front(cb_hc_cs, 1);
+        return;
+    }
     {
         cb_reserve_back(cb_hc_d, 1);
         tile_regs_acquire();
@@ -1132,7 +1225,7 @@ __attribute__((noinline)) void hc_dj(uint32_t units_word, uint32_t n_units, uint
             const uint32_t b = hc_unit_branch((units_word >> (8 * i)) & 0xff);
             tile_regs_acquire();
             for (uint32_t kb = 0; kb < Entry<kHcDJ>::nkb; kb++) {
-                with_block<kHcDJ>([&] { hc_mm<kHcLo>(cb_hc_r16t, Entry<kHcDJ>::cb, 32 * b + kb * sb, 0, sb, 0); });
+                with_block<kHcDJ>([&] { hc_mm<kHcLo>(cb_hc_r16t, Entry<kHcDJ>::cb, hc_r16_tiny(b, 0) + kb * sb, 0, sb, 0); });
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -1147,11 +1240,221 @@ __attribute__((noinline)) void hc_dj(uint32_t units_word, uint32_t n_units, uint
     cb_push_back(cb_hc_out, pages > 0 ? pages : 1);
 }
 
+// R7.1(a) (fn_hcb.post_rows; NR > 1 rows, one O tile: NR <= 2). r_u,b from the ss tiles' rows; S_i = E_i . bcast_row(rv_i) (rv_i: row 0
+// = r of each T view row's user and branch, built from the Ind tiles; cb_hc_m the scratch, Ea / Eb unused at NR > 1), O = sum_i S_i . T_i
+// (HiFi4), a_u,b = 2 sigmoid(J) from O row NR 10 + u; an up streamer: W_b = (g_b R16_b,j) Rs_b (Rs_b = sum_u r_u,b e_u: row u r_u,b) into
+// cb_hc_S, G_b = sigmoid(L chunks . up) (in0: L's NR-row chunks kHcIn0 in the up weights' K order), x_in = sum_b G_b W_b
+constexpr uint32_t hc_in0_chunk(uint32_t i) {
+    const uint32_t fl = i / 5, k = i % 5, row = kNR * 2 * k;
+    return (row / 32) * kHcTpv + (2 * ((row % 32) / 16) + fl) * kHcPerFace + (row % 16) / (2 * kNR);
+}
+// (an element's index in an fp32 32 x 32 tile: faces of 16 x 16)
+constexpr uint32_t hc_fidx(uint32_t row, uint32_t col) { return ((row / 16) * 2 + col / 16) * 256 + (row % 16) * 16 + col % 16; }
+__attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, uint32_t* r) {
+    static_assert(kHcOTiles == 1, "R7.1(a): NR <= 2 (one O tile)");
+    cb_wait_front(cb_x, Ht);
+    hc_mark_in(2);
+    cb_reserve_back(cb_hc_s, 1);
+    tile_regs_acquire();
+    hc_copy_from(cb_x);
+    for (uint32_t b = 0; b < 4; b++) {
+        copy_tile(cb_x, kHcSs0 + b, b);
+    }
+    add_binary_tile_init();
+    for (uint32_t b = 1; b < 4; b++) {
+        hc_row_add(0, b, 0);
+    }
+    binop_with_scalar_tile_init();
+    hc_row_mul_s(0, kHcInv2560);
+    hc_row_add_s(0, eps_bits);
+    rsqrt_tile_init();
+    hc_row_rsqrt(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(cb_hc_s);
+    pack_init(cb_hc_s);
+    pack_tile(0, cb_hc_s);
+    tile_regs_release();
+    cb_push_back(cb_hc_s, 1);
+    cb_wait_front(cb_hc_s, 1);
+    for (uint32_t u = 0; u < kNR; u++) {
+        for (uint32_t b = 0; b < 4; b++) {
+            r[4 * u + b] = read_tile_value(cb_hc_s, 0, hc_fidx(u, b));
+        }
+    }
+    cb_pop_front(cb_hc_s, 1);
+    // S_i, one view at a time (rv_i through cb_hc_m)
+    cb_reserve_back(cb_hc_S, kHcTViews);
+    for (uint32_t i = 0; i < kHcTViews; i++) {
+        cb_reserve_back(cb_hc_m, 1);
+        tile_regs_acquire();
+        bool any = false;
+        for (uint32_t h = 0; h < 2; h++) {
+            const uint32_t blk = 2 * i + h;
+            if (blk >= 4 * kHcHalves) {
+                continue;
+            }
+            const uint32_t b = blk / kHcHalves;
+            for (uint32_t u = 0; u < kNR; u++) {
+                hc_copy_from(cb_hc_r16t);
+                copy_tile(cb_hc_r16t, kHcIndPage * kHcTpv + 2 * u + h, any ? 1 : 0);
+                binop_with_scalar_tile_init();
+                hc_row_mul_s(any ? 1 : 0, r[4 * u + b]);
+                if (any) {
+                    add_binary_tile_init();
+                    hc_row_add(0, 1, 0);
+                }
+                any = true;
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_hc_m);
+        pack_init(cb_hc_m);
+        pack_tile(0, cb_hc_m);
+        tile_regs_release();
+        cb_push_back(cb_hc_m, 1);
+        cb_wait_front(cb_hc_m, 1);
+        reconfig_data_format(cb_hc_r16, cb_hc_m);
+        mul_bcast_rows_init(cb_hc_r16, cb_hc_m);
+        tile_regs_acquire();
+        mul_tiles_bcast_rows(cb_hc_r16, cb_hc_m, kHcEPage + i, 0, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_hc_S);
+        pack_init(cb_hc_S);
+        pack_tile<true>(0, cb_hc_S, i);
+        tile_regs_release();
+        cb_pop_front(cb_hc_m, 1);
+    }
+    cb_push_back(cb_hc_S, kHcTViews);
+    cb_wait_front(cb_hc_S, kHcTViews);
+    // O (DEST 0), sigmoid(O) (DEST 1): a from row NR 10 + u, L = O sigmoid(O) over the whole tile
+    cb_reserve_back(cb_hc_s, 1);
+    if (up) {
+        cb_reserve_back(cb_hc_Lf, 1);
+    }
+    hc_mm_init<kHcHi>(cb_hc_S, cb_x_full);
+    tile_regs_acquire();
+    for (uint32_t i = 0; i < kHcTViews; i++) {
+        hc_mm<kHcHi>(cb_hc_S, cb_x_full, i, i, 1, 0);
+    }
+    copy_dest_values_init();
+    copy_dest_values<DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b>(0, 1);
+    sigmoid_tile_init();
+    sigmoid_tile(1);
+    if (up) {
+        mul_binary_tile_init();
+        mul_binary_tile(0, 1, 0);
+    }
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(cb_hc_s);
+    pack_init(cb_hc_s);
+    pack_tile(1, cb_hc_s);
+    if (up) {
+        pack_reconfig_data_format(cb_hc_Lf);
+        pack_init(cb_hc_Lf);
+        pack_tile(0, cb_hc_Lf);
+    }
+    tile_regs_release();
+    cb_push_back(cb_hc_s, 1);
+    if (up) {
+        cb_push_back(cb_hc_Lf, 1);
+    }
+    cb_pop_front(cb_hc_S, kHcTViews);
+    cb_wait_front(cb_hc_s, 1);
+    for (uint32_t u = 0; u < kNR; u++) {
+        for (uint32_t b = 0; b < 4; b++) {
+            a[4 * u + b] = read_tile_value(cb_hc_s, 0, hc_fidx(10 * kNR + u, b)) + (1u << 23);
+        }
+    }
+    cb_pop_front(cb_hc_s, 1);
+    hc_mark(3);
+    cb_reserve_back(cb_hc_out, 1);
+    if (up) {
+        hc_mark(4);
+        // W_b = (g_b R16_b,j) Rs_b -> cb_hc_S pages 0..3 (DEST 0 Rs_b, 1 R16, 2 g)
+        cb_wait_front(cb_hc_g, 4);
+        cb_reserve_back(cb_hc_S, 4);
+        for (uint32_t b = 0; b < 4; b++) {
+            tile_regs_acquire();
+            for (uint32_t u = 0; u < kNR; u++) {
+                hc_copy_from(cb_hc_r16t);
+                copy_tile(cb_hc_r16t, kHcEuPage * kHcTpv + u, u == 0 ? 0 : 1);
+                binop_with_scalar_tile_init();
+                hc_row_mul_s(u == 0 ? 0 : 1, r[4 * u + b]);
+                if (u > 0) {
+                    add_binary_tile_init();
+                    hc_row_add(0, 1, 0);
+                }
+            }
+            hc_copy_from(cb_hc_r16t);
+            copy_tile(cb_hc_r16t, hc_r16_tiny(b, j), 1);
+            hc_copy_from(cb_hc_g);
+            copy_tile(cb_hc_g, b, 2);
+            mul_binary_tile_init();
+            hc_row_mul(1, 2, 1);
+            hc_row_mul(1, 0, 1);
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_reconfig_data_format(cb_hc_S);
+            pack_init(cb_hc_S);
+            pack_tile<true>(1, cb_hc_S, b);
+            tile_regs_release();
+        }
+        cb_push_back(cb_hc_S, 4);
+        cb_wait_front(cb_hc_S, 4);
+        cb_wait_front(cb_hc_Lf, 1);
+        hc_mm_init<kHcLo>(cb_hc_L, Entry<kHcDJ>::cb);
+        tile_regs_acquire();
+        for (uint32_t b = 0; b < 4; b++) {
+            with_block<kHcDJ>([&] {
+                for (uint32_t i = 0; i < 2 * 5; i++) {
+                    hc_mm<kHcLo>(cb_hc_L, Entry<kHcDJ>::cb, hc_in0_chunk(i), i, 1, b);
+                }
+            });
+        }
+        sigmoid_tile_init();
+        for (uint32_t b = 0; b < 4; b++) {
+            hc_row_sigmoid(b);
+        }
+        hc_copy_from(cb_hc_S);
+        for (uint32_t b = 0; b < 4; b++) {
+            copy_tile(cb_hc_S, b, 4 + b);
+        }
+        mul_binary_tile_init();
+        for (uint32_t b = 0; b < 4; b++) {
+            hc_row_mul(b, 4 + b, b);
+        }
+        add_binary_tile_init();
+        for (uint32_t b = 1; b < 4; b++) {
+            hc_row_add(0, b, 0);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_hc_out);
+        pack_init(cb_hc_out);
+        pack_tile(0, cb_hc_out);
+        tile_regs_release();
+        cb_pop_front(cb_hc_Lf, 1);
+        cb_pop_front(cb_hc_S, 4);
+        cb_pop_front(cb_hc_g, 4);
+        hc_mark(5);
+    }
+    cb_push_back(cb_hc_out, 1);
+    cb_pop_front(cb_x, Ht);
+}
+
 // after the DJ round (cb_x: P as rows of its 32 x 32 tiles 0, 1 (cb_x_full), ss_b at element b of tile kHcSs0 + b): r_b, a = 2 sigmoid(J);
 // an up streamer (hidden tile j): L = bf16(silu(D)), G_b = sigmoid(L . up column 4 j + b), x_in tile = bf16(sum_b (G_b g_b,j) (R_b,j r_b))
 // -> one page of cb_hc_out (the others: a token page). SFPU ops on 1 x 32 data run on its DEST rows only (hc_row_*), on S / O on faces
 // 0, 1 (VectorMode::R).
 __attribute__((noinline)) void hc_post(bool up, uint32_t j, uint32_t* a, uint32_t* r) {
+    if constexpr (kNR > 1) {
+        hc_post_rows(up, j, a, r);
+        return;
+    }
     cb_wait_front(cb_x, Ht);
     hc_mark_in(2);
     // r: the 4 ss tiles summed into row 0 of DEST 0 (ss_b at column b)
@@ -1324,7 +1627,7 @@ __attribute__((noinline)) void ple_partials(uint32_t ple_word, bool v, uint32_t 
     for (uint32_t k = 0; k < nk; k++) {
         copy_tile(cb_ple_kv, k, 3);
         copy_tile(cb_ple_w, k, 4);
-        copy_tile(cb_hc_r16t, 32 * b + j0 + k, 5);
+        copy_tile(cb_hc_r16t, hc_r16_tiny(b, j0 + k), 5);
         mul_binary_tile_init();
         hc_row_mul(3, 3, k == 0 ? 0 : 6);
         hc_row_mul(3, 4, 4);
@@ -1389,9 +1692,108 @@ __attribute__((noinline)) void ple_partials(uint32_t ple_word, bool v, uint32_t 
 }
 
 // P2 (after the PLE round, cb_x: the round's vector): the scalars sg_b, n_b, then per branch the update of R_b and the conv row Nc_b
+// R7.1(a) (NR > 1): the PLE's per-branch update on the NR-row views. Per branch b and view w: GV = V_w . SGv_b (SGv_b = sum_u sg_u,b
+// U_u, a row-scalar view; V_w the y view w: the PLE round's V), Nc_w = bf16((GV . Nv_b) . g_w) (Nv_b likewise of n) -> cb_ple_nc page
+// 4 w + b... (page b kHcRV + w); C = silu(((t0 h9 + t1 h6) + t2 h3) + t3 Nc); R_b,w += GV + C
+// (DEST d0 = sum_u v[4 u + b] U_u into d0, using d0 + 1 as the temporary)
+FORCE_INLINE void ple_row_view(uint32_t d0, const uint32_t* v, uint32_t b) {
+    for (uint32_t u = 0; u < kNR; u++) {
+        hc_copy_from(cb_hc_r16);
+        copy_tile(cb_hc_r16, kHcUPage + u, u == 0 ? d0 : d0 + 1);
+        binop_with_scalar_tile_init();
+        mul_unary_tile(u == 0 ? d0 : d0 + 1, v[4 * u + b]);
+        if (u > 0) {
+            add_binary_tile_init();
+            add_binary_tile(d0, d0 + 1, d0);
+        }
+    }
+}
+__attribute__((noinline)) void ple_post_rows(const uint32_t* sg, const uint32_t* nn) {
+    cb_wait_front(cb_hc_tok, 1);
+    for (uint32_t b = 0; b < 4; b++) {
+        with_block<kPleC>([&] {
+            for (uint32_t w = 0; w < kHcRV; w++) {
+                // Nc_w (DEST 0 SGv -> GV, 2 Nv, 3 V, 4 g)
+                cb_reserve_back(cb_ple_nc, 1);
+                tile_regs_acquire();
+                ple_row_view(0, sg, b);
+                ple_row_view(2, nn, b);
+                hc_copy_from(cb_hc_r16);
+                copy_tile(cb_hc_r16, kHcYView + w, 3);
+                hc_copy_from(cb_ple_c);
+                copy_tile(cb_ple_c, 32 * ple_vg(w), 4);
+                mul_binary_tile_init();
+                mul_binary_tile(3, 0, 0);
+                mul_binary_tile(0, 2, 2);
+                mul_binary_tile(2, 4, 2);
+                tile_regs_commit();
+                tile_regs_wait();
+                pack_reconfig_data_format(cb_ple_nc);
+                pack_init(cb_ple_nc);
+                pack_tile(2, cb_ple_nc);
+                tile_regs_release();
+                cb_push_back(cb_ple_nc, 1);
+                // C and the update (DEST 0 GV, 1 Nc, 2 t3, 3 t0, 4 h9, 5 t1, 6 h6; then 1 t2, 4 h3; 4 R)
+                cb_wait_front(cb_ple_nc, b * kHcRV + w + 1);  // (never popped by compute: page b kHcRV + w from the base)
+                tile_regs_acquire();
+                ple_row_view(0, sg, b);
+                hc_copy_from(cb_hc_r16);
+                copy_tile(cb_hc_r16, kHcYView + w, 1);
+                mul_binary_tile_init();
+                mul_binary_tile(1, 0, 0);
+                hc_copy_from(cb_ple_nc);
+                copy_tile(cb_ple_nc, b * kHcRV + w, 1);
+                hc_copy_from(cb_ple_c);
+                copy_tile(cb_ple_c, 32 * ple_vt(3, w), 2);
+                copy_tile(cb_ple_c, 32 * ple_vt(0, w), 3);
+                copy_tile(cb_ple_c, 32 * ple_vh(0, w), 4);
+                copy_tile(cb_ple_c, 32 * ple_vt(1, w), 5);
+                copy_tile(cb_ple_c, 32 * ple_vh(1, w), 6);
+                mul_binary_tile_init();
+                mul_binary_tile(2, 1, 2);
+                mul_binary_tile(3, 4, 3);
+                mul_binary_tile(5, 6, 5);
+                hc_copy_from(cb_ple_c);
+                copy_tile(cb_ple_c, 32 * ple_vt(2, w), 1);
+                copy_tile(cb_ple_c, 32 * ple_vh(2, w), 4);
+                mul_binary_tile_init();
+                mul_binary_tile(1, 4, 1);
+                add_binary_tile_init();
+                add_binary_tile(3, 5, 3);
+                add_binary_tile(3, 1, 3);
+                add_binary_tile(3, 2, 3);
+                copy_dest_values_init();
+                copy_dest_values<DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b>(3, 5);
+                sigmoid_tile_init();
+                sigmoid_tile<VectorMode::RC, false, DST_ACCUM_MODE, 8>(5);
+                mul_binary_tile_init();
+                mul_binary_tile(3, 5, 3);
+                add_binary_tile_init();
+                add_binary_tile(0, 3, 3);
+                hc_copy_from(cb_hc_r32);
+                copy_tile(cb_hc_r32, b * kHcRV + w, 4);
+                add_binary_tile_init();
+                add_binary_tile(4, 3, 4);
+                tile_regs_commit();
+                tile_regs_wait();
+                if constexpr (!kPleDebug) {
+                    pack_reconfig_data_format(cb_hc_r32);
+                    pack_init(cb_hc_r32);
+                    pack_tile<true>(4, cb_hc_r32, b * kHcRV + w);
+                    pack_reconfig_data_format(cb_hc_r16);
+                    pack_init(cb_hc_r16);
+                    pack_tile<true>(4, cb_hc_r16, b * kHcRV + w);
+                }
+                tile_regs_release();
+            }
+        });
+    }
+    cb_pop_front(cb_hc_tok, 1);
+}
+
 __attribute__((noinline)) void ple_post() {
     cb_wait_front(cb_x, Ht);
-    uint32_t sg[4], nn[4];
+    uint32_t sg[4 * kNR], nn[4 * kNR];
     // rows (element b): DEST 0 kk_b, 1 kr_b, 2 vv (selection matmuls of the segment tiles with kPleC block 0's views 0..2: fn_ple.sel),
     // 3 rr_b (tiles kPleRr0 + b, element b each)
     cb_reserve_back(cb_hc_s, 2);
@@ -1454,11 +1856,19 @@ __attribute__((noinline)) void ple_post() {
     });
     cb_push_back(cb_hc_s, 2);
     cb_wait_front(cb_hc_s, 2);
-    for (uint32_t b = 0; b < 4; b++) {
-        sg[b] = read_tile_value(cb_hc_s, 0, b);
-        nn[b] = read_tile_value(cb_hc_s, 1, b);
+    for (uint32_t u = 0; u < kNR; u++) {
+        for (uint32_t b = 0; b < 4; b++) {
+            sg[4 * u + b] = read_tile_value(cb_hc_s, 0, hc_fidx(u, b));
+            nn[4 * u + b] = read_tile_value(cb_hc_s, 1, hc_fidx(u, b));
+        }
     }
     cb_pop_front(cb_hc_s, 2);
+    if constexpr (kNR > 1) {
+        ple_post_rows(sg, nn);
+        cb_pop_front(cb_x, Ht);
+        hc_sync();
+        return;
+    }
     // per branch (kPleC block 1 + b: views 0 g, 1..4 t0..t3, 5..7 h(t-9), h(t-6), h(t-3)); V in the y view (the writer's token)
     cb_wait_front(cb_hc_tok, 1);
     for (uint32_t b = 0; b < 4; b++) {
@@ -1467,7 +1877,7 @@ __attribute__((noinline)) void ple_post() {
             cb_reserve_back(cb_ple_nc, 1);
             tile_regs_acquire();
             hc_copy_from(cb_hc_r16);
-            copy_tile(cb_ple_c, 0, 1);
+            copy_tile(cb_ple_c, 32 * ple_vg(0), 1);
             copy_tile(cb_hc_r16, kHcYView, 2);
             binop_with_scalar_tile_init();
             mul_unary_tile(2, sg[b]);
@@ -1487,18 +1897,18 @@ __attribute__((noinline)) void ple_post() {
             hc_copy_from(cb_hc_r16);
             copy_tile(cb_hc_r16, kHcYView, 0);
             copy_tile(cb_ple_nc, b, 1);
-            copy_tile(cb_ple_c, 32 * 4, 2);
-            copy_tile(cb_ple_c, 32 * 1, 3);
-            copy_tile(cb_ple_c, 32 * 5, 4);
-            copy_tile(cb_ple_c, 32 * 2, 5);
-            copy_tile(cb_ple_c, 32 * 6, 6);
+            copy_tile(cb_ple_c, 32 * ple_vt(3, 0), 2);
+            copy_tile(cb_ple_c, 32 * ple_vt(0, 0), 3);
+            copy_tile(cb_ple_c, 32 * ple_vh(0, 0), 4);
+            copy_tile(cb_ple_c, 32 * ple_vt(1, 0), 5);
+            copy_tile(cb_ple_c, 32 * ple_vh(1, 0), 6);
             mul_binary_tile_init();
             mul_binary_tile(2, 1, 2);
             mul_binary_tile(3, 4, 3);
             mul_binary_tile(5, 6, 5);
             hc_copy_from(cb_ple_c);
-            copy_tile(cb_ple_c, 32 * 3, 1);
-            copy_tile(cb_ple_c, 32 * 7, 4);
+            copy_tile(cb_ple_c, 32 * ple_vt(2, 0), 1);
+            copy_tile(cb_ple_c, 32 * ple_vh(2, 0), 4);
             mul_binary_tile_init();
             mul_binary_tile(1, 4, 1);
             add_binary_tile_init();
@@ -1543,7 +1953,7 @@ __attribute__((noinline)) void ple_post() {
 // (D3: the PLE between the write and the DJ round on layer kPleLayer's mixer read, ple_word its columns)
 FORCE_INLINE void hc_read(bool first, uint32_t* a, uint32_t units_word, uint32_t n_units, uint32_t ss_b1, bool up, uint32_t up_j,
                           uint32_t ple_word = 0xFFFFFFFF) {
-    uint32_t r[4];
+    uint32_t r[4 * kNR];
     hc_write(a, first);
     const bool ple = kPle && ple_word != 0xFFFFFFFF;
     if (ple) {
@@ -1553,7 +1963,7 @@ FORCE_INLINE void hc_read(bool first, uint32_t* a, uint32_t units_word, uint32_t
     hc_dj(units_word, n_units, ss_b1);
     if (ple) {
         // (the conv rows' pages alias cb_hc_S, which hc_post packs: first the writer's release of them, after its ring store)
-        cb_reserve_back(cb_ple_nc, 4);
+        cb_reserve_back(cb_ple_nc, 4 * kHcRV);
     }
     hc_post(up, up_j, a, r);
     cb_wait_front(cb_x, Ht);  // (the gather round's x_in: the writer copied it into cb_h)
@@ -1630,7 +2040,7 @@ void kernel_main() {
     // (tt-strata P1 R2, kHc: runtime args after the MoE ones: the DJ units' slots (a byte each), their count, ss branch + 1, the up
     // streamer's hidden tile (0xFFFFFFFF: none))
     constexpr uint32_t hc_args = 8 + (kMoe ? (kMoeRouter ? 5 : 3) : 0);
-    uint32_t hc_units = 0, hc_n_units = 0, hc_up_j = 0xFFFFFFFF, a_hc[4] = {0, 0, 0, 0};
+    uint32_t hc_units = 0, hc_n_units = 0, hc_up_j = 0xFFFFFFFF, a_hc[4 * kNR] = {};
     uint32_t hc_ss_b1 = 0, ple_word = 0xFFFFFFFF;
     if constexpr (kHc) {
         hc_units = get_arg_val<uint32_t>(hc_args);

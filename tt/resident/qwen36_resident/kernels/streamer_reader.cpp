@@ -376,6 +376,56 @@ void kernel_main() {
         // the views' zero tails (tiles 20..31 of every branch view, fp32 and bf16, and of the y view; the y view's tail is also the
         // gather round's zero source), E0 (ones in column 0), the ones row (tiny tile 0 of page 6), the post-op's Ea, Eb (fp32 32 x 32:
         // ones at (t, t) and (t, 16 + t), t <= 10)
+        if constexpr (kNR > 1) {
+            // (R7.1(a): the NR-row state zeroed, then the constants of streamer_common.hpp's page map: E0, the user selector, U_u, e_u,
+            // Ind_h,u, E_i (fn_hcb: S_i's selection, row NR t + u from T view i's row of (b, t, u)))
+            cb_reserve_back(cb_hc_r32, 4 * kHcRV);
+            cb_reserve_back(cb_hc_r16, kHcR16Pages);
+            volatile tt_l1_ptr uint32_t* r32 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hc_r32));
+            for (uint32_t w = 0; w < 4 * kHcRV * 1024; w++) {
+                r32[w] = 0;
+            }
+            volatile tt_l1_ptr uint32_t* r16w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hc_r16));
+            for (uint32_t w = 0; w < kHcR16Pages * 512; w++) {
+                r16w[w] = 0;
+            }
+            volatile tt_l1_ptr uint16_t* r16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_hc_r16));
+            auto at = [](uint32_t row, uint32_t col) { return ((row / 16) * 2 + col / 16) * 256 + (row % 16) * 16 + col % 16; };
+            auto tiny_at = [](uint32_t row, uint32_t col) { return (col / 16) * kNR * 16 + row * 16 + col % 16; };  // (an NR x 32 tile)
+            for (uint32_t row = 0; row < 32; row++) {
+                r16[kHcE0 * 1024 + at(row, 0)] = 0x3f80;
+                for (uint32_t col = 0; col < 32; col++) {
+                    r16[(kHcUPage + row % kNR) * 1024 + at(row, col)] = 0x3f80;
+                }
+            }
+            for (uint32_t u = 0; u < kNR; u++) {
+                for (uint32_t col = 0; col < 32; col++) {
+                    if (col % kNR == u) {
+                        r16[kHcOnesPage * 1024 + tiny_at(u, col)] = 0x3f80;
+                        // (Ind_h,u: tiny tile 2 u + h, row 0 at the columns R of half h with R = u mod NR)
+                        r16[kHcIndPage * 1024 + (2 * u + col / 16) * 32 * kNR + tiny_at(0, col)] = 0x3f80;
+                    }
+                    r16[kHcEuPage * 1024 + u * 32 * kNR + tiny_at(u, col)] = 0x3f80;
+                }
+            }
+            for (uint32_t i = 0; i < kHcTViews; i++) {
+                for (uint32_t R = 0; R < 32; R++) {
+                    const uint32_t blk = 2 * i + R / 16, fr = R % 16;
+                    if (blk >= 4 * kHcHalves) {
+                        continue;
+                    }
+                    const uint32_t u = fr % kNR, par = (fr / kNR) % 2, k = (blk % kHcHalves) * kHcPerFace + fr / (2 * kNR);
+                    const uint32_t t = 2 * k + par;
+                    if (t <= 10) {
+                        r16[(kHcEPage + i) * 1024 + at(kNR * t + u, R)] = 0x3f80;
+                    }
+                }
+            }
+            cb_push_back(cb_hc_r32, 4 * kHcRV);
+            cb_push_back(cb_hc_r16, kHcR16Pages);
+        }
+    }
+    if constexpr (kHc && kNR == 1) {
         cb_reserve_back(cb_hc_r32, 4);
         cb_reserve_back(cb_hc_r16, 7);
         cb_reserve_back(cb_hc_m, 2);
@@ -430,12 +480,46 @@ void kernel_main() {
         for (uint32_t blk = 0; blk < 5; blk++) {
             const uint32_t l1 = ring_base + cursor.place<kPleC>();
             wait_for_room();
-            const uint32_t n_const = blk == 0 ? 3 : 5, v0 = blk == 0 ? 0 : 3 + 5 * (blk - 1);
-            for (uint32_t v = 0; v < n_const; v++) {
-                noc_async_read(cst.get_noc_addr(v0 + v), l1 + v * 2048, 2048);
-            }
-            for (uint32_t k = 0; blk > 0 && k < 3; k++) {
-                noc_async_read(hring.get_noc_addr(((t + 3 * k) % kPleRing) * 4 + blk - 1), l1 + (5 + k) * 2048, 2048);
+            if constexpr (kNR == 1) {
+                const uint32_t n_const = blk == 0 ? 3 : 5, v0 = blk == 0 ? 0 : 3 + 5 * (blk - 1);
+                for (uint32_t v = 0; v < n_const; v++) {
+                    noc_async_read(cst.get_noc_addr(v0 + v), l1 + v * 2048, 2048);
+                }
+                for (uint32_t k = 0; blk > 0 && k < 3; k++) {
+                    noc_async_read(hring.get_noc_addr(((t + 3 * k) % kPleRing) * 4 + blk - 1), l1 + (5 + k) * 2048, 2048);
+                }
+            } else if (blk == 0) {
+                for (uint32_t v = 0; v < 3; v++) {
+                    noc_async_read(cst.get_noc_addr(v), l1 + v * 2048, 2048);
+                }
+            } else {
+                // (R7.1(a): the constants t0..t3, g_w (host pages 3 + (4 + kHcRV)(b) ..); the conv rows of row u at position ple_pos + u - 9,
+                // - 6, - 3 (ring slots mod 16; one 1 x 32 tile j per 64 B there) into row u of view w's NR-row tiny tiles, 32 B halves; the
+                // views' tails (tiny tiles 20 ..) zero)
+                const uint32_t b = blk - 1;
+                for (uint32_t w = 0; w < kHcRV; w++) {
+                    // (the host's constants: 3 + 5 (kHcRV b + w) + 0..4 = g_w, t0_w..t3_w; NR = 1 the batch-1 pages)
+                    const uint32_t v0 = 3 + 5 * (kHcRV * b + w);
+                    for (uint32_t k = 0; k < 5; k++) {
+                        noc_async_read(cst.get_noc_addr(v0 + k), l1 + (ple_vg(w) + k) * 2048, 2048);
+                    }
+                    for (uint32_t d = 0; d < 3; d++) {
+                        const uint32_t view = l1 + ple_vh(d, w) * 2048;
+                        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(view);
+                        for (uint32_t q = 0; q < 512; q++) {
+                            z[q] = 0;
+                        }
+                        for (uint32_t u = 0; u < kNR; u++) {
+                            const uint32_t slot = (ple_pos + u + kPleRing - 9 + 3 * d) % kPleRing;
+                            const uint64_t src = hring.get_noc_addr(slot * 4 + b);
+                            for (uint32_t jj = 0; jj < kHcTpv && w * kHcTpv + jj < kHcSlice; jj++) {
+                                const uint32_t j = w * kHcTpv + jj;
+                                noc_async_read(src + j * 64, view + jj * kTileBytes + u * 32, 32);
+                                noc_async_read(src + j * 64 + 32, view + jj * kTileBytes + (kNR + u) * 32, 32);
+                            }
+                        }
+                    }
+                }
             }
             noc_async_read_barrier();
             cb_push_back(cb_ple_c, Entry<kPleC>::sb);
@@ -448,9 +532,9 @@ void kernel_main() {
             // (the up entry's 4 one-block columns (K = sb tiles) in the DJ entry's geometry: as 2 columns of nkb = 2 blocks, the same
             // block slots j, j + 4, j + 8, j + 12 of its bank; one stream_entry instance for both)
             stream_entry<kHcDJ>(bank_id, vc, slot, slots, copy, hc_args + 4);
-            const InterleavedAddrGen<true> gamma{.bank_base_address = hc_gamma, .page_size = 4 * 64};
+            const InterleavedAddrGen<true> gamma{.bank_base_address = hc_gamma, .page_size = 4 * kTileBytes};
             cb_reserve_back(cb_hc_g, 4);
-            noc_async_read(gamma.get_noc_addr(copy * kHcSlice + hc_up_j), get_write_ptr(cb_hc_g), 4 * 64);
+            noc_async_read(gamma.get_noc_addr(copy * kHcSlice + hc_up_j), get_write_ptr(cb_hc_g), 4 * kTileBytes);
             noc_async_read_barrier();
             cb_push_back(cb_hc_g, 4);
         }

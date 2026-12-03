@@ -487,6 +487,77 @@ def d1_inputs(ns) -> SimpleNamespace:
                            routes=[M.fixed_routing([], gate=1.0) for _ in range(layers)], ids=ids, x0s=F.embed(src, ids))
 
 
+def verify2(ns) -> dict:
+    """R7.1(a) on device: a verify step of 2 rows (the token at p, the draft at p + 1; R = 2) through the hyper-connections, the PLE, pack
+    layers 0..2 (GDN) + a zero attention layer, the shared expert as each layer's SwiGLU (no MoE, no QSA in place: both batch 1 still) and
+    the final mixer + LM head over ns.lm_head rows, against the CPU reference of 2 sequential steps (torch_step with HcRef on copies, LoFi
+    like the device: row 1 continues row 0's state). The draft is the stream's next token, so a row-0 argmax equal to it accepts it (a = 1):
+    the next step at p + 1 + a, ring + 1 + a, slot ^ a (model.token_state), the reference from the matching row's state. Per step and row:
+    the device's argmax and logits against the reference's, the R dumps (hc['dump']) against HcRef's halves."""
+    import ttnn
+    import fn_hc
+    import fn_moe as M
+    import flashnext as F
+    from qwen36_resident.model import Dims, ResidentModel, State, torch_step
+    ns.preset = "real"
+    inp = d1_inputs(ns)
+    layers = interval = inp.layers
+    V = getattr(ns, "lm_head", 0)
+    ple = inp.pd is not None
+    res = dict(mode="verify2", rows=[])
+    with session(ns) as mesh:
+        t0 = time.time()
+        d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, **(dict(vocab=V) if V else {}))
+        w = F.load_gdn_block(inp.src, inp.gdn_layers, d, qsa=None)  # (w["mlp"]: the shared experts as SwiGLU, a zero one at layer 3)
+        if V:
+            w["head"] = head_weights(inp.src, d, V)
+        st = State(d, len(inp.gdn_layers), 1, 0, ns.max_pos, zero=True)
+        model = ResidentModel(mesh, d, w, st, layers, interval, lm_head=bool(V), verify=True,
+                              hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd))
+        print(f"verify2: built in {time.time() - t0:.1f} s", flush=True)
+        ref = copy.deepcopy(st)
+        hc = fn_hc.HcRef(inp.grs, final=inp.final, ple_d3=inp.pd)
+        hc.mm = M.lofi_mm
+        ids, x0s, es = inp.ids, inp.x0s, inp.es
+        p, ring, slot, step = 0, 0, 0, 0
+        while p + 1 < len(ids) and step < ns.steps:
+            # the reference, row by row on copies (row 1 from row 0's state)
+            states, hcs, outs = [], [], []
+            r_st, r_hc = ref, hc
+            for k in range(2):
+                r_st, r_hc = copy.deepcopy(r_st), copy.deepcopy(r_hc)
+                r_hc.e, r_hc.pos = (es[p + k] if ple else None), p + k
+                o = torch_step(x0s[p + k], d, w, r_st, layers, interval, mm=M.lofi_mm, hc=r_hc, lm_head=bool(V))
+                states.append(r_st)
+                hcs.append(r_hc)
+                outs.append(torch.cat([lg[: d.vocab_chip] for lg in o[1]]) if V else None)
+            ts = model.token_state(torch.stack([x0s[p], x0s[p + 1]]), [p, p + 1], ring=ring, slot=slot,
+                                   ple_e=torch.stack([es[p], es[p + 1]]) if ple else None)
+            model.step(ts)
+            ttnn.synchronize_device(mesh)
+            row = dict(step=step, p=p, tokens=[ids[p], ids[p + 1]], ring=ring, slot=slot)
+            R_dev = model.hc_r()  # [halves, 2, 4, 2560]
+            for k in range(2):
+                want = hcs[k].halves()
+                row[f"R_rel_row{k}"] = [round(_rel(R_dev[h, k], want[h]), 5) for h in range(min(len(want), R_dev.shape[0]))]
+            if V:
+                lg = model.logits().reshape(2, d.n, -1)[:, :, : d.vocab_chip].reshape(2, -1)
+                am = model.argmax()
+                for k in range(2):
+                    row[f"logits_rel_row{k}"] = round(_rel(lg[k], outs[k]), 5)
+                    row[f"argmax_row{k}"] = [int(am[k]), int(outs[k].argmax()), int(lg[k].argmax())]
+                a = 1 if int(am[0]) == ids[p + 1] else 0
+            else:
+                a = 1
+            row["accept"] = a
+            res["rows"].append(row)
+            print(f"verify2 {json.dumps(row)}", flush=True)
+            ref, hc = states[a], hcs[a]
+            ring, slot, p, step = ring + 1 + a, slot ^ a, p + 1 + a, step + 1
+        del model
+    return res
+
+
 def d1_model(mesh, ns, inp: SimpleNamespace, zero_gdn_out: bool = False):
     """The device check's model on `mesh` (a real one, or fake_mesh's): (model, d, w, st, taps). zero_gdn_out: the GDN layers'
     out-projections zero (they add nothing to the residual; demo-rows)."""
@@ -1110,7 +1181,7 @@ def _rand_gr_w(seed):
             "up": 0.05 * torch.randn(4 * 2560, 320, generator=g), "inject": 0.02 * torch.randn(4, 4 * 2560, generator=g)}
 
 
-def timing_model(mesh, ns, hc_on: bool, kind: str = "shared", lm: int = 0, ple: bool = False):
+def timing_model(mesh, ns, hc_on: bool, kind: str = "shared", lm: int = 0, ple: bool = False, verify: int = 0):
     """r3_check timing's skeleton (random weights): kind "shared" (fixed records, the bf8 shared expert; r3_check timing --shared),
     "router" (r3_check timing --router: the pack layers' router on device, routed experts zero) or "r1" (R1's padded SwiGLU, no MoE);
     with random GRs if hc_on: (model, xs, ref)."""
@@ -1123,6 +1194,9 @@ def timing_model(mesh, ns, hc_on: bool, kind: str = "shared", lm: int = 0, ple: 
     grs = [fn_hc.gr_device(_rand_gr_w(100 + k)) for k in range(ns.gr_copies)] if hc_on else None
     d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=lm)
     gc, ac, mc = 3, 2, 4
+    if verify:  # (R7.1(a): a verify of `verify` rows keeps one state per layer: one GDN copy a GDN layer, one KV cache an attention layer)
+        ac = layers // interval
+        gc = layers - ac
     w = random_weights(d, gc, ac, mc)
     xs = x_seq(4, HIDDEN)
     # (R4.3: --start-pos / --max-pos — past 4,096 positions no host KV images: the device caches start zeroed)
@@ -1148,7 +1222,8 @@ def timing_model(mesh, ns, hc_on: bool, kind: str = "shared", lm: int = 0, ple: 
         _, moe = moe_inputs(mesh, ns.copies, ns.E, routes, shared=True)
         w = dict(w, mlp=[])
     hc = dict(grs=grs, final=dict(fn_hc.gr_device(_rand_gr_w(99)), inject=False), ple=rand_ple() if ple else None) if hc_on else None
-    model = ResidentModel(mesh, d, w, st, layers, interval, moe=moe, timeline=ns.timeline, hc=hc, lm_head=bool(lm))
+    model = ResidentModel(mesh, d, w, st, layers, interval, moe=moe, timeline=ns.timeline, hc=hc, lm_head=bool(lm),
+                          verify=verify or False)
     return model, xs, ref
 
 
@@ -1227,12 +1302,15 @@ def host_build(ns) -> dict:
                 else:  # (timing-{hc,nohc}-N: the shared skeleton; router-{hc,nohc}-N; r1-{hc,nohc}-N)
                     sub = copy.copy(ns)
                     parts = name.split("-")
-                    sub.n_layers = int(parts[-1]) if parts[-1].isdigit() else ns.n_layers
+                    nums = [p for p in parts[2:] if p.isdigit()]
+                    sub.n_layers = int(nums[-1]) if nums else ns.n_layers
                     kind = {"timing": "shared", "router": "router", "r1": "r1"}[parts[0]]
                     # (lm: the LM head over 8,192 vocab rows; lmV: over V rows, e.g. lm248320 the full vocab — R5.0)
                     lmv = [int(p[2:]) for p in parts if p.startswith("lm") and p[2:].isdigit()]
                     lm = lmv[0] if lmv else (8192 if "lm" in parts else 0)
-                    model = timing_model(mesh, sub, parts[1] == "hc", kind, lm=lm, ple="ple" in parts)[0]
+                    # (R7.1(a): "v2", a verify of 2 rows: e.g. r1-hc-ple-lm-4-v2, RESIDENT_QSA_INPLACE=0)
+                    vr = [int(p[1:]) for p in parts if p[:1] == "v" and p[1:].isdigit()]
+                    model = timing_model(mesh, sub, parts[1] == "hc", kind, lm=lm, ple="ple" in parts, verify=vr[0] if vr else 0)[0]
                 low = min(model.l1_addrs)
                 row.update(cb_top=model._cb_top, ring_bytes=model.ring_bytes, hc=model.hc is not None, hidden=HIDDEN,
                            l1_buffers_low=low, l1_slack_est=low - (fake_mesh.L1_BASE + model._cb_top))
@@ -1283,7 +1361,7 @@ def _streamer_args(model, mesh) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("gr", "ple", "chain", "device", "timing", "host-build", "demo-rows", "r5", "tpot"))
+    ap.add_argument("mode", choices=("gr", "ple", "chain", "device", "timing", "host-build", "demo-rows", "r5", "tpot", "verify2"))
     ap.add_argument("--pack", default=PACK)
     ap.add_argument("--tier", default="Q2_0")
     ap.add_argument("--residuals", default="/home/ttuser/experiments/strata/strata-data/ref/dump-q2_0/residuals.pt")
@@ -1333,7 +1411,7 @@ def main(argv=None) -> int:
     torch.set_num_threads(14)
     if ns.mode == "timing" and not ns.time_steps:
         ns.time_steps = 50
-    if ns.mode not in ("device", "timing", "demo-rows", "r5", "tpot") or ns.fake:  # (the device modes round with ttnn's own converter: the mesh is open)
+    if ns.mode not in ("device", "timing", "demo-rows", "r5", "tpot", "verify2") or ns.fake:  # (the device modes round with ttnn's own converter: the mesh is open)
         cpu_quantize_everywhere()
     if getattr(ns, "exact_blocks", False):
         import qwen36_resident.common as common
@@ -1341,7 +1419,7 @@ def main(argv=None) -> int:
         import flashnext
         common.quantize = model_mod.quantize = flashnext.quantize = lambda w, dtype: w.float()
     res = {"gr": gr, "ple": ple, "chain": chain, "device": device, "timing": timing, "host-build": host_build,
-           "demo-rows": demo_rows, "r5": r5, "tpot": tpot}[ns.mode](ns)
+           "demo-rows": demo_rows, "r5": r5, "tpot": tpot, "verify2": verify2}[ns.mode](ns)
     if ns.out:
         Path(ns.out).write_text(json.dumps(res, indent=1) + "\n")
     return 0
