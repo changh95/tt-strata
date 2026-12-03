@@ -6,3 +6,7 @@
 - **Repos and push policy:** the PRIVATE tracking repo is `changh95/tt-strata`; the PUBLIC fork is `changh95/Strata`; upstream = Niko1221/Strata. Remote names differ per clone: check `git remote -v` before any push (on the T2 clone `origin` IS the private tt-strata and there is no remote for the public fork). Commit in small steps and push them to `main` of the private repo as work lands, without asking each time; **no new tags** (owner, 2026-12-02: "just keep pushing to main"; `m0` and `m1` stay). Never `--tags` (a clone of the fork carries ~80 upstream tags). **Never push to the public fork without an explicit word** (everything there is public). Before each push check the diff for secrets and large files; never push weights, tokens, keys or raw device logs.
 - **Fork rule:** additions live under `tt/`, `docs/`, `.claude/`, `CLAUDE.md`, `PINS.md`; `serve/ apps/ src/ include/ metal/ sycl/` stay byte-identical to the pin; merge upstream deliberately at milestone boundaries.
 - Commit author = the identity of the existing commits (`git log -1`), with the Co-Authored-By trailer.
+- **P1 decisions (owner, 2026-12-03 evening):** (1) serve with MTP on (the resident MTP decode once its own records and G7 pass); if DFlash2
+  proves better on this hardware, use DFlash2 instead. (2) Run the structural prefill redesign in parallel with the decode work (plan mode
+  first). (3) Thermal start: correctness runs start below 53 C, speed runs below 50 C (`COOL_BELOW` in the probe runner; every run still logs
+  temperature/AICLK and aborts at 85 C).
