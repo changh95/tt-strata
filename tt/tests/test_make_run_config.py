@@ -236,3 +236,14 @@ def test_the_resident_decode_is_the_default_where_its_records_exist(tmp_path, mo
     assert "--decode" not in args()
     with pytest.raises(SystemExit):
         M.main([*base, "--decode", "resident", "--mtp", "4"])
+    mtp_rec = tmp_path / "ref" / "pack-q2_0-resident-mtp-greedy-records.jsonl"       # the MTP decode's own records: it becomes the default
+    mtp_rec.write_text("{}\n")
+    M.main(base)
+    a = args()
+    assert a[a.index("--decode") + 1] == "resident-mtp" and "--mtp" not in a and a[a.index("--resident-kcb-kb") + 1] == "40"
+    assert a[a.index("--replay-records") + 1] == str(mtp_rec) and a[a.index("--replay-gate") + 1] == "require"
+    M.main([*base, "--decode", "resident"])                                               # the resident decode without MTP stays available
+    a = args()
+    assert a[a.index("--decode") + 1] == "resident" and a[a.index("--replay-records") + 1] == str(res_rec)
+    M.main([*base, "--mtp", "4"])                                                         # and the demo decode with MTP 4
+    assert "--decode" not in args() and args()[args().index("--mtp") + 1] == "4"

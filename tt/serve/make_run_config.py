@@ -18,7 +18,9 @@ every lever keeps the greedy output identical on the speed streams; `--demo-leve
 and refused when asked for, and the patched tree is required. Since 2026-12-03 it is the default when the patched tree, a pack and the pack's
 resident records (`pack-<tier>-resident-greedy-records.jsonl`, then required) are all there: output 118 / 107 / 95 tok/s at 1K / 4K / 32K
 against 50-60 for the demo with MTP 4 (docs/tt/evidence/p1-r6-bringup-2026-12-03.json). Otherwise, or with `--decode demo` or an `--mtp N`
-of its own, the demo decode with MTP 4 as before.
+of its own, the demo decode with MTP 4 as before. Since 2026-12-03 (owner: serve with MTP on) the resident MTP decode (`--decode
+resident-mtp`, K = 1, KCB 40) is the default where its own records (`pack-<tier>-resident-mtp-greedy-records.jsonl`) are there too: output
+141 / 130 / 109 tok/s at 1K / 4K / 32K against 127 / 115 / 101 for the resident decode without MTP (prompt -4 to -6%).
 """
 from __future__ import annotations
 
@@ -42,7 +44,10 @@ PATCHED_TT_METAL = paths.TT_METAL.parent / "tt-metal-p1"                 # the p
 # QSA slab score merge, the MTP layer's slab rows in one pass, the traced seed and hand-off, and QSA scoring of the reachable blocks only
 DEMO_LEVERS = {"QWEN38_SLAB_PAD": "1", "QWEN38_FUSED": "qsa_slab_score_merge", "QWEN38_MTP_SLAB_PASS": "1",
                "QWEN38_PREFILL_HANDOFF_TRACE": "1", "QWEN38_QSA_BLOCK_BUCKETS": "1"}
-SLAB_ROWS = (512, 1024, 1536, 2048)                                       # the engine's (tt/engine/engine_main.py prefill_slab_arg)
+SLAB_ROWS = (512, 1024, 1536, 2048)
+# --decode resident-mtp: the fed 2-row main streamer needs >= 39 KB of extra kernel config (107,636 B of text); 40 also leaves the demo's
+# 131K + levers warm pass room beside the MTP chain (smoke-mtp-kcb40, docs/tt/evidence/p1-r6-bringup-2026-12-03.json speed_table_s15_mtp)
+RESIDENT_MTP_KCB_KB = 40                                       # the engine's (tt/engine/engine_main.py prefill_slab_arg)
 
 
 def slab_arg(text: str) -> str | None:
@@ -164,8 +169,15 @@ def main(argv: list[str] | None = None) -> int:
     elif ns.tt_metal == "pinned":
         ns.tt_metal = None
     if ns.decode is None:                     # the resident decode where it has been checked with its own records; an --mtp N asks for the demo's
-        checked = bool(ns.tt_metal and ns.pack and pack_records_default(ns.pack_tier, decode="resident"))
-        ns.decode = "resident" if ns.resident_kcb_kb is not None or (checked and ns.mtp is None) else "demo"
+        base = bool(ns.tt_metal and ns.pack)
+        mtp_checked = base and pack_records_default(ns.pack_tier, decode="resident-mtp") is not None
+        checked = base and pack_records_default(ns.pack_tier, decode="resident") is not None
+        if mtp_checked and ns.mtp is None:    # owner 2026-12-03: serve with MTP on (the resident MTP decode, K = 1) once its records exist
+            ns.decode = "resident-mtp"
+        else:
+            ns.decode = "resident" if ns.resident_kcb_kb is not None or (checked and ns.mtp is None) else "demo"
+    if ns.decode == "resident-mtp" and ns.resident_kcb_kb is None:
+        ns.resident_kcb_kb = RESIDENT_MTP_KCB_KB
     if ns.pack and not ns.replay_records:                        # a pack's own start-up records when they exist (tt/tools/pack_records.py)
         resident = pack_records_default(ns.pack_tier, decode=ns.decode) if ns.decode in ("resident", "resident-mtp") else None
         if resident is not None:                                  # the resident path's records: G5 requires them (determinism + quality)
