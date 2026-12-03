@@ -947,5 +947,51 @@
   "thermal": "starts: records 49.96 C, G7 49.96 C, smoke 50.6 C, e2e 52.9 C (correctness runs: below 53 C); max during the runs 63.0-68.8 C; AICLK 1350 MHz under load (800 idle)",
   "reading": "the serving default is now resident-mtp: output 141 / 130 / 109 tok/s at 1K / 4K / 32K (speed_table_s15_mtp), G7 50/50, records required at start",
   "raw": "strata-data/probes/p1/{records-resident-mtp-cpu.log, g7-mtp.*, smoke-mtp-req.*, e2e-mtp-req.*} (queue118, queue119)"
+ },
+ "r7cs_threshold_and_selection_probe": {
+  "what": "49587212 (r3-moe's r7cs): the chip-split threshold as a switch (RESIDENT_QSA_CS_MIN_BLOCKS) and marks of the selection rounds (RESIDENT_QSA_SEL_TS); r2_check tpot --rows 1|2 --feed stream --gen 128 --timeline, KCB 48, O3, QSA in place; split on = CHIPSPLIT=1 CS_MIN_BLOCKS=1024",
+  "split_correct_at_1024": "r7cs-acc2: r2_check device --preset real --qsa --ple --lm-head 8192 --tap-layer 3, 12 steps from 4200 (1,050 complete blocks, split on): qsa_list equal on all 4 chips and scores equal across chips at every step; argmax vs the LoFi reference 12/12; R_rel vs LoFi as r43f-qsa12 (0.0056-0.0098)",
+  "crossover_tpot_ms_off_on": {
+   "8K": [
+    8.728,
+    8.906
+   ],
+   "16K": [
+    8.971,
+    9.077
+   ],
+   "32K": [
+    9.395,
+    9.289
+   ]
+  },
+  "selection_us_off_on": {
+   "8K": [
+    51.2,
+    57.1
+   ],
+   "16K": [
+    70.1,
+    73.9
+   ],
+   "32K": [
+    103.7,
+    90.4
+   ]
+  },
+  "selection_rounds_32K_1row_us": {
+   "scores": 12.71,
+   "b1_in": 24.22,
+   "r2_sent": 28.65,
+   "t_in": 111.75,
+   "selection": 116.36,
+   "list": 118.0,
+   "spans": "round 1 11.5; the slot's own round 2 4.4; the leader's serial round-2 sum + quota loop + broadcast 83.1; round 3 4.6"
+  },
+  "selection_rounds_32K_2row_us": "tpot 14.247 ms; the same split: r2_sent 36.93 -> t_in 119.4 (82.5 us for the row whose marks are kept; both rows run it in turn)",
+  "selection_rounds_32K_split_on_us": "tpot 9.281 ms; scores 3.89, r2_sent 23.92 -> t_in 92.75 (68.8 us per chip with a quarter of the blocks)",
+  "argmax_eq_stream_next": "equal off / on at every point (0.531 / 0.547 / 0.547)",
+  "reading": "the selection's cost is the leader's serial round-2 merge (~83 us of ~104 us per row per QSA layer at 32K), not the block count: a quarter of the blocks per chip leaves ~69 us. The split wins only at 32K and by 0.1 ms (1-row only; a 2-row verify keeps it off), so the threshold stays 8,192. Next (c): a round-2 merge whose serial part is O(bins) and runs in parallel, the two verify rows on different cores; ~0.9 ms per 1-row and ~1.8-2.0 ms per 2-row step at 32K if the merge drops to ~10 us",
+  "raw": "strata-data/probes/p1/r0/r7cs-* (queue120, queue121; r7cs-acc failed on the host: QSA debug readers off)"
  }
 }
