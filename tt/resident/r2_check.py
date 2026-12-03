@@ -1437,7 +1437,8 @@ def verify3(ns) -> dict:
         main, d, loaded = r5_model(mesh, ns, fake_routed=getattr(ns, "fake", False), verify=True, hc_dump=True)
         mw = fn_mtp.mtp_weights(d)
         moe = None if getattr(ns, "fake", False) else fn_mtp.mtp_moe_device(mesh, mw["lay"])
-        draft = fn_mtp.mtp_model(mesh, d, mw, loaded["w"]["head"], ns.max_pos, moe=moe, dump=True, fuse=fuse)
+        dd, dhead, _ = fn_mtp.draft_head_args(src, d, getattr(ns, "draft_vocab", 0), None, loaded["w"]["head"])
+        draft = fn_mtp.mtp_model(mesh, dd, mw, dhead, ns.max_pos, moe=moe, dump=True, fuse=fuse)
         res["build_s"] = round(pc() - t0, 1)
         print(f"verify3: built in {res['build_s']} s", flush=True)
         ref_st = None
@@ -1618,12 +1619,13 @@ def verify3_fed(ns) -> dict:
                                    feed_peer=draft_tok)
         mw = fn_mtp.mtp_weights(d)
         moe = None if getattr(ns, "fake", False) else fn_mtp.mtp_moe_device(mesh, mw["lay"])
-        draft = fn_mtp.mtp_model(mesh, d, mw, loaded["w"]["head"], ns.max_pos, moe=moe, dump=True, fuse=True, embed=emb_q, tok=draft_tok,
-                                 feed_peer=main_tok, feed_out=(main.out_t, 64), head_share=main)
+        dd, dhead, hshare = fn_mtp.draft_head_args(src, d, getattr(ns, "draft_vocab", 0), main, loaded["w"]["head"])
+        draft = fn_mtp.mtp_model(mesh, dd, mw, dhead, ns.max_pos, moe=moe, dump=True, fuse=True, embed=emb_q, tok=draft_tok,
+                                 feed_peer=main_tok, feed_out=(main.out_t, 64), **hshare)
         ref = None
-        if use_ref:  # (the reference draft: host-driven, its own caches; the fed draft's experts and the main's LM head)
-            ref = fn_mtp.mtp_model(mesh, d, mw, loaded["w"]["head"], ns.max_pos, moe=draft.moe if moe is None else moe, fuse=True,
-                                   head_share=main)
+        if use_ref:  # (the reference draft: host-driven, its own caches; the fed draft's experts and LM head)
+            ref = fn_mtp.mtp_model(mesh, dd, mw, dhead, ns.max_pos, moe=draft.moe if moe is None else moe, fuse=True,
+                                   head_share=main if hshare else draft)
         res["build_s"] = round(pc() - t0, 1)
         print(f"verify3-fed: built in {res['build_s']} s", flush=True)
         reg_m = _tok_regions(main, {"x0": 0}, 4 if model_qsa_inplace() else 2)
@@ -1867,9 +1869,10 @@ def tpot_mtp(ns) -> dict:
                                    feed_peer=draft_tok)
         mw = fn_mtp.mtp_weights(d)
         moe = None if getattr(ns, "fake", False) else fn_mtp.mtp_moe_device(mesh, mw["lay"])
-        draft = fn_mtp.mtp_model(mesh, d, mw, loaded["w"]["head"], ns.max_pos, moe=moe, timeline=ns.timeline, fuse=True,
-                                 st=seeded_state(d, 0, 1, P0, ns.max_pos), embed=emb_q, tok=draft_tok, feed_peer=main_tok,
-                                 feed_out=(main.out_t, 64), head_share=main)
+        dd, dhead, hshare = fn_mtp.draft_head_args(src, d, getattr(ns, "draft_vocab", 0), main, loaded["w"]["head"])
+        draft = fn_mtp.mtp_model(mesh, dd, mw, dhead, ns.max_pos, moe=moe, timeline=ns.timeline, fuse=True,
+                                 st=seeded_state(dd, 0, 1, P0, ns.max_pos), embed=emb_q, tok=draft_tok, feed_peer=main_tok,
+                                 feed_out=(main.out_t, 64), **hshare)
         res["seconds"] = dict(loaded["seconds"], total_build=round(pc() - t0, 1))
         print(f"tpot-mtp: built in {res['seconds']}", flush=True)
         out_v = ttnn.get_device_tensors(main.out_t)[0]
@@ -2341,6 +2344,8 @@ def main(argv=None) -> int:
     ap.add_argument("--ids-json", help="verify3: teacher-force the stream a verify3 --fed result committed (its own greedy path)")
     ap.add_argument("--ref", action="store_true", help="verify3 --fed: the exact reference draft over the committed rows (the reject path)")
     ap.add_argument("--save-h", help="verify3 (--fed): torch file of the main model's h at the (committed) positions, for fedcmp")
+    ap.add_argument("--draft-vocab", type=int, default=0,
+                    help="verify3 / tpot --mtp: R7 lever, the draft's LM head over the first N token ids only (fn_mtp.draft_dims; 0: all, the main's head)")
     ap.add_argument("--rows", type=int, default=1, choices=(1, 2),
                     help="tpot: R7.1, 2 = the 2-row verify step of the same model, fed the item's stream two tokens a step (K = 1's cost)")
     ap.add_argument("--feed", default="argmax", choices=("argmax", "stream"),

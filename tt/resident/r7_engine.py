@@ -146,9 +146,11 @@ class ResidentSpecDecode:
         mw = fn_mtp.mtp_weights(d)
         dmoe = fn_mtp.mtp_moe_from(self.mesh, mw["lay"], view.mtp_routed[0], view.mtp_routed[1])
         q = self.mtp_q
-        self.draft = fn_mtp.mtp_model(self.mesh, d, mw, loaded["w"]["head"], C, moe=dmoe, fuse=True,
-                                      st=State(d, 0, 1, 0, C, zero=True, kv=False), embed=emb_q, tok=draft_tok, feed_peer=main_tok,
-                                      feed_out=(m.out_t, 64), head_share=m, qsa_ext=[(q[1], q[2], q[3])], l1_pack=True)
+        # (RESIDENT_MTP_VOCAB=N: the draft's LM head over the first N token ids, its own tensor — the R7 lever; 0: the main's head)
+        dd, dhead, hshare = fn_mtp.draft_head_args(src, d, int(os.environ.get("RESIDENT_MTP_VOCAB", "0")), m, loaded["w"]["head"])
+        self.draft = fn_mtp.mtp_model(self.mesh, dd, mw, dhead, C, moe=dmoe, fuse=True,
+                                      st=State(dd, 0, 1, 0, C, zero=True, kv=False), embed=emb_q, tok=draft_tok, feed_peer=main_tok,
+                                      feed_out=(m.out_t, 64), qsa_ext=[(q[1], q[2], q[3])], l1_pack=True, **hshare)
         secs["model_build"] = time.time() - t1
         self.out_v = ttnn.get_device_tensors(m.out_t)[0]
         self.ple = ple_host.PLEHostLookup(view.pack, ngram_spec(), EOS)

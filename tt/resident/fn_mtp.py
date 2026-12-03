@@ -247,6 +247,38 @@ def mtp_model(mesh, d, mw: dict, head: list, max_pos: int, moe: dict | None = No
                          hc=dict(grs=mw["grs"], final=mw["final"], r0=True, dump=dump, fuse=mw["fw"] if fuse else None), **feed)
 
 
+def draft_dims(d, vocab: int):
+    """(P1 R7 lever: a reduced draft vocabulary) the draft model's Dims with its LM head over the first `vocab` token ids — the tokenizer's
+    low ids, its most frequent merges — so the draft's argmax index is the token id itself (the hubs need no map); a multiple of 4 x 32"""
+    from qwen36_resident.model import Dims
+    if vocab <= 0 or vocab % (d.n * 32) or vocab > (d.vocab_chip * d.n if d.vocab else vocab):
+        raise ValueError(f"the draft vocabulary {vocab}: a positive multiple of {d.n * 32}, at most the model's")
+    return Dims(d.n, d.banks, vocab=vocab)
+
+
+def draft_head(src, dd) -> list:
+    """the LM head's first dd.vocab_chip x n rows, per chip [HIDDEN, dd.vocab] (flashnext.load_model's layout for that vocabulary): chip c
+    rows c dd.vocab_chip .., HEAD_DT"""
+    import qwen36_resident.model as model_mod
+    from qwen36_resident.common import HIDDEN, HIDDEN_REAL
+    W = src.get("lm_head.weight")[: dd.vocab_chip * dd.n].float()
+    out = []
+    for c in range(dd.n):
+        m = torch.zeros(HIDDEN, dd.vocab)
+        m[:HIDDEN_REAL, : dd.vocab_chip] = W[c * dd.vocab_chip:(c + 1) * dd.vocab_chip].T
+        out.append(model_mod.quantize(m, model_mod.HEAD_DT))
+    return out
+
+
+def draft_head_args(src, d, vocab: int, main, head: list):
+    """(the draft's Dims, its LM head's per-chip weights, mtp_model's sharing kwargs): vocab 0 — the full vocabulary, the main model's LM
+    head tensor (head_share; main None: a copy of `head`); vocab > 0 — the reduced draft vocabulary (draft_dims), a head of its own"""
+    if not vocab:
+        return d, head, (dict(head_share=main) if main is not None else {})
+    dd = draft_dims(d, vocab)
+    return dd, draft_head(src, dd), {}
+
+
 def _rel(a, b) -> float:
     a, b = a.float().flatten(), b.float().flatten()
     return float((a - b).norm() / (b.norm() + 1e-30))

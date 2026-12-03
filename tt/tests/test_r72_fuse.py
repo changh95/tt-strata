@@ -84,3 +84,29 @@ def test_the_fed_loops_ple_context_is_the_chained_lookups():
         c0, c1 = c1, t
         assert RC._ctx_of(seq[: k + 1]).tolist() == [[c0, c1]]
     assert RC._ctx_of([]) is None
+
+
+def test_the_reduced_draft_vocabulary_keeps_the_first_ids_so_the_argmax_is_the_token(monkeypatch):
+    """(R7 lever) fn_mtp.draft_dims / draft_head: the draft's LM head over the first N token ids, chip c its rows c N/4 .. — the streamers'
+    global index (chip x vocab_chip + column) is then the token id; draft_head_args: N = 0 keeps the main model's head (head_share)"""
+    M = _model()
+    d = M.Dims(4, 8, vocab=248320)
+    dd = fn_mtp.draft_dims(d, 32768)
+    assert dd.vocab_chip == 8192 and dd.vocab == 8192 and dd.Ht == d.Ht and dd.g_cols == d.g_cols
+    with pytest.raises(ValueError):
+        fn_mtp.draft_dims(d, 1000)
+    g = torch.Generator().manual_seed(9)
+    W = torch.randn(1024, H, generator=g)
+    src = type("Src", (), {"get": staticmethod(lambda name: W if name == "lm_head.weight" else None)})()
+    monkeypatch.setattr(M, "quantize", lambda m, dt: m)
+    d2 = fn_mtp.draft_dims(M.Dims(4, 8, vocab=4096), 512)
+    head = fn_mtp.draft_head(src, d2)
+    assert len(head) == 4 and tuple(head[0].shape) == (M.HIDDEN, d2.vocab)
+    for c in range(4):
+        for col in (0, 77, d2.vocab_chip - 1):
+            assert torch.equal(head[c][:H, col], W[c * d2.vocab_chip + col])
+        assert not head[c][:, d2.vocab_chip:].any() and not head[c][H:].any()
+    main = object()
+    assert fn_mtp.draft_head_args(src, d2, 0, main, ["h"]) == (d2, ["h"], {"head_share": main})
+    dd3, h3, kw = fn_mtp.draft_head_args(src, d2, 512, main, ["h"])
+    assert dd3.vocab_chip == 128 and len(h3) == 4 and kw == {}
