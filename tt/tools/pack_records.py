@@ -4,7 +4,7 @@
 The demo's records (`tools/acceptance/greedy-prompts.jsonl`) are CPU greedy streams of the original checkpoint, so a pack's device stream
 leaves them early (P1 stage 2.4). A pack needs its own records. They are made in four steps; only `device` opens the chips:
 
-    pack_records.py device --out streams.json [-- ENGINE OPTIONS]      demo python, cores 1-7 and 9-15, thermal log: the engine's demo backend
+    pack_records.py device --out streams.json [--repeat N] [-- ENGINE OPTIONS]   demo python, cores 1-7 and 9-15, thermal log: the engine's demo backend
                                                                        in this process, every record's prompt greedy (97 tokens or EOS, no drafts);
                                                                        with `--decode resident` the resident path's streams (P1 R6)
     pack_records.py items  --streams streams.json --out items.jsonl    prompt + device stream per record, for tt/ref/ref_a.py --pack DIR
@@ -24,6 +24,8 @@ the engine reads with `--replay-records FILE`.
 The resident decode (P1 R6) has its own records, made the same way with `device -- --decode resident ...`: its greedy tokens are not the demo
 path's bit for bit, so the demo path's records are only reported against it. `write` names the path its streams came from; the run-config
 generator looks for `<data>/ref/pack-<tier>-resident-greedy-records.jsonl` and then requires them (tt/serve/make_run_config.py).
+`--repeat N` runs the prompts N times in the one process; a round with other tokens fails the step and `write` refuses those streams, since the
+records are a bit-for-bit gate at every start (a repeat in a new process is that start).
 """
 from __future__ import annotations
 
@@ -127,7 +129,18 @@ def device_stream(backend, prompt_ids: list[int]) -> tuple[list[int], str]:
     return list(c.token_ids), c.finish_reason
 
 
-def device(out: Path, engine_argv: list[str]) -> int:
+def repeat_rounds(streams: list[dict], rounds: list[list[list[int]]]) -> bool:
+    """Marks each stream with `repeat_identical` (every later round produced the same tokens on that prompt, in one engine process) and
+    returns whether all are. The records become a bit-for-bit start-up gate, so a decode that is not repeatable must not write them."""
+    ok = True
+    for k, s in enumerate(streams):
+        same = all(r[k] == s["device_token_ids"] for r in rounds)
+        s["repeat_identical"] = same
+        ok = ok and same
+    return ok
+
+
+def device(out: Path, engine_argv: list[str], repeat: int = 1) -> int:
     import engine_main as M
     import host_profiles as H
     import paths
@@ -140,17 +153,21 @@ def device(out: Path, engine_argv: list[str]) -> int:
     records = [json.loads(line) for line in Path(paths.ACCEPTANCE_RECORDS).read_text().splitlines() if line.strip()]
     backend = DemoBackend(ens)
     info = backend.start(lambda m: print(m, flush=True))
-    streams = []
+    streams, rounds, deterministic = [], [], None
     try:
         for r in records:
             ids, finish = device_stream(backend, r["prompt_token_ids"])
             streams.append({"prompt": r["prompt"], "prompt_token_ids": r["prompt_token_ids"], "device_token_ids": ids, "finish": finish})
             print(f"{r['prompt']}: {len(ids)} tokens", flush=True)
+        for k in range(1, repeat):                                          # --repeat: the same prompts again in this process
+            rounds.append([device_stream(backend, r["prompt_token_ids"])[0] for r in records])
+            print(f"repeat round {k}: {sum(a == s['device_token_ids'] for a, s in zip(rounds[-1], streams))}/{len(streams)} streams identical", flush=True)
+        deterministic = repeat_rounds(streams, rounds) if rounds else None
     finally:
         errors = backend.close()
         out.write_text(json.dumps({"engine_args": engine_argv, "info": info, "decode": getattr(backend, "decode", "demo"), "close_errors": errors,
-                                   "streams": streams}, indent=1) + "\n")
-    return 0 if not errors else 1
+                                   "repeat": repeat, "deterministic": deterministic, "streams": streams}, indent=1) + "\n")
+    return 0 if not errors and deterministic is not False else 1
 
 
 def main(argv: list[str]) -> int:
@@ -159,6 +176,7 @@ def main(argv: list[str]) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     d = sub.add_parser("device")
     d.add_argument("--out", required=True)
+    d.add_argument("--repeat", type=int, default=1, help="run the prompts this many times in the one process; any difference fails the step and `write`")
     i = sub.add_parser("items")
     i.add_argument("--streams", required=True)
     i.add_argument("--out", required=True)
@@ -173,7 +191,7 @@ def main(argv: list[str]) -> int:
     w.add_argument("--out", required=True)
     ns = ap.parse_args(own)
     if ns.cmd == "device":
-        return device(Path(ns.out), engine_argv)
+        return device(Path(ns.out), engine_argv, repeat=ns.repeat)
     doc = json.loads(Path(ns.streams).read_text())
     streams = doc["streams"]
     if ns.cmd == "items":
@@ -189,6 +207,9 @@ def main(argv: list[str]) -> int:
     res = json.loads(Path(ns.check).read_text())
     if not res.get("pass"):
         print("pack_records: the check did not pass; no records written", file=sys.stderr)
+        return 1
+    if doc.get("deterministic") is False:
+        print("pack_records: a repeat round gave other tokens (streams' repeat_identical): no records written", file=sys.stderr)
         return 1
     decode = streams_decode(doc)
     resident_name = "-resident-" in Path(ns.out).name

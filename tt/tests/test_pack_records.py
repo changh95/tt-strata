@@ -85,3 +85,22 @@ def test_the_streams_name_their_decode_and_write_keeps_the_resident_records_apar
         out.unlink(missing_ok=True)
         assert PR.main(["write", "--streams", str(streams), "--check", str(check), "--out", str(out)]) == rc
         assert out.exists() == (rc == 0)
+
+
+
+def test_a_stream_that_does_not_repeat_writes_no_records(tmp_path):
+    """`device --repeat N`: the records are a bit-for-bit start-up gate, so a decode that gives other tokens on a second round writes none."""
+    s = _streams()
+    assert PR.repeat_rounds([dict(x) for x in s], [[x["device_token_ids"] for x in s]]) is True
+    marked = [dict(x) for x in s]
+    other = [list(x["device_token_ids"]) for x in s]
+    other[1][0] += 1
+    assert PR.repeat_rounds(marked, [[x["device_token_ids"] for x in s], other]) is False
+    assert [m["repeat_identical"] for m in marked] == [True, False]
+    tsv = _tsv(tmp_path, s)
+    streams = tmp_path / "streams.json"
+    streams.write_text(json.dumps({"engine_args": [], "decode": "resident", "repeat": 2, "deterministic": False, "streams": s}))
+    check = tmp_path / "check.json"
+    assert PR.main(["check", "--streams", str(streams), "--tsv", tsv, "--out", str(check)]) == 0
+    out = tmp_path / "pack-q2_0-resident-greedy-records.jsonl"
+    assert PR.main(["write", "--streams", str(streams), "--check", str(check), "--out", str(out)]) == 1 and not out.exists()
