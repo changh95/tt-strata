@@ -1097,11 +1097,6 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
     cb_wait_front(cb_x, Ht);
     cb_wait_front(cb_hc_tok, 1);
     if constexpr (kNR > 1) {
-        // (R7.2, kHcR0: the draft model's first write takes branch b from cb_hc_r0's pages b kHcRV .. instead of the y view)
-        const bool r0 = kHcR0 && first;
-        if (r0) {
-            cb_wait_front(cb_hc_r0, 4 * kHcRV);
-        }
         // (R7.1(a)) per branch b: Av_b = sum_u a_u,b U_u (DEST 0: row R of the view a_{R % NR, b}; a[4 u + b]), then per view w of its
         // kHcRV: R_b,w += Av_b . Y_w (DEST 1 + w the product, 1 + kHcRV + w R), packed to both state views; first: R_b,w = Y_w.
         // (R7.2 speed: one acquire a branch, Av_b once for its views, the copies and ops grouped by kind — one init each; the same
@@ -1124,15 +1119,8 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
                 }
                 hc_copy_from(cb_hc_r16);
             }
-            if (r0) {
-                hc_copy_from(cb_hc_r0);
-                for (uint32_t w = 0; w < kHcRV; w++) {
-                    copy_tile(cb_hc_r0, b * kHcRV + w, 1 + w);
-                }
-            } else {
-                for (uint32_t w = 0; w < kHcRV; w++) {
-                    copy_tile(cb_hc_r16, kHcYView + w, 1 + w);
-                }
+            for (uint32_t w = 0; w < kHcRV; w++) {
+                copy_tile(cb_hc_r16, kHcYView + w, 1 + w);
             }
             if (!first) {
                 mul_binary_tile_init();
@@ -1161,9 +1149,6 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
                 pack_tile<true>(1 + w, cb_hc_r16, b * kHcRV + w);
             }
             tile_regs_release();
-        }
-        if (r0) {
-            cb_pop_front(cb_hc_r0, 4 * kHcRV);
         }
         cb_pop_front(cb_hc_tok, 1);
         cb_pop_front(cb_x, Ht);
@@ -1204,6 +1189,41 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
         pack_tile<true>(4 + b, cb_hc_r16, b);
     }
     tile_regs_release();
+    cb_pop_front(cb_hc_tok, 1);
+    cb_pop_front(cb_x, Ht);
+    hc_sync();
+    hc_mark(0);
+}
+
+// (R7.2, kHcR0: the draft model) the step's first write: R_b = branch b of its starting residual (cb_hc_r0's pages b kHcRV ..), packed
+// to both state views — as hc_write(first) with the y view, per branch; its own function, hc_write untouched (r72v3-s5: a branch inside
+// hc_write moved a hoisted lui of an SFPU function's address after its addi in the block order, which tt-metal's loader rejects,
+// tt_elffile.cpp:955)
+__attribute__((noinline)) void hc_start_r0() {
+    cb_wait_front(cb_x, Ht);
+    cb_wait_front(cb_hc_tok, 1);
+    cb_wait_front(cb_hc_r0, 4 * kHcRV);
+    for (uint32_t b = 0; b < 4; b++) {
+        tile_regs_acquire();
+        hc_copy_from(cb_hc_r0);
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            copy_tile(cb_hc_r0, b * kHcRV + w, w);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_hc_r32);
+        pack_init(cb_hc_r32);
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            pack_tile<true>(w, cb_hc_r32, b * kHcRV + w);
+        }
+        pack_reconfig_data_format(cb_hc_r16);
+        pack_init(cb_hc_r16);
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            pack_tile<true>(w, cb_hc_r16, b * kHcRV + w);
+        }
+        tile_regs_release();
+    }
+    cb_pop_front(cb_hc_r0, 4 * kHcRV);
     cb_pop_front(cb_hc_tok, 1);
     cb_pop_front(cb_x, Ht);
     hc_sync();
@@ -2110,7 +2130,15 @@ __attribute__((noinline)) void ple_post() {
 FORCE_INLINE void hc_read(bool first, uint32_t* a, uint32_t units_word, uint32_t n_units, uint32_t ss_b1, bool up, uint32_t up_j,
                           uint32_t ple_word = 0xFFFFFFFF) {
     uint32_t r[4 * kNR];
-    hc_write(a, first);
+    if constexpr (kHcR0) {
+        if (first) {
+            hc_start_r0();  // (R7.2: the draft model starts from its own residual per branch)
+        } else {
+            hc_write(a, first);
+        }
+    } else {
+        hc_write(a, first);
+    }
     const bool ple = kPle && ple_word != 0xFFFFFFFF;
     if (ple) {
         ple_partials(ple_word, up, ss_b1);

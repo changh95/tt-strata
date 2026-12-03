@@ -32,6 +32,7 @@ TM = Path(os.environ.get("STRATA_TT_METAL") or HERE.parents[2] / "strata-deps" /
 JIT = Path(os.environ.get("STRATA_DATA") or HERE.parents[2] / "strata-data") / "tt-cache" / "jit-cache"
 GPP = TM / "runtime/sfpi/compiler/bin/riscv-tt-elf-g++"
 SIZE = TM / "runtime/sfpi/compiler/bin/riscv-tt-elf-size"
+READELF = TM / "runtime/sfpi/compiler/bin/riscv-tt-elf-readelf"
 CONFIG_BUFFER = 70688                       # Blackhole: MEM_MAP_END 41888 (dev_mem_map.h) .. + 69 KB aligned (bh_hal_tensix.cpp:44,71)
 CONFIG_BUFFER += int(os.environ.get("RESIDENT_KCB_EXTRA_KB", "0")) * 1024  # (the mesh opened with N KB less worker L1: common.py)
 NON_TEXT = 928 + 256 + 1024                 # the D1 TT_FATAL's runtime args, semaphores, CB configs (the streamer cores, 2026-12-02)
@@ -140,7 +141,41 @@ def build(kernel: dict, work: Path) -> dict:
         if r.returncode:
             raise RuntimeError(f"{name} {proc}: link failed:\n" + "\n".join(r.stderr.splitlines()[-15:]))
         out[proc] = text_bytes(pd / f"{proc}.elf")
+        bad = reloc_unmatched(pd / f"{proc}.elf")
+        if bad:
+            raise RuntimeError(f"{name} {proc}: tt-metal's loader would reject it (tt_elffile.cpp:955), unmatched relocations {bad[:4]}")
     return out
+
+
+def reloc_unmatched(elf: Path) -> list:
+    """tt-metal's loader's pairing of a kernel's absolute HI20 / LO12 relocations (tt_elffile.cpp:900-955: each LO12 takes the nearest
+    earlier HI20 of its symbol; a HI20 left without a LO12 is an error — r72v3-s5: a hoisted lui placed after its addi): the unmatched
+    ones, [(kind, offset, symbol)]"""
+    import re
+    out = subprocess.run([str(READELF), "-r", "-W", str(elf)], capture_output=True, text=True).stdout
+    sec, his, los = None, [], []
+    for line in out.splitlines():
+        m = re.match(r"Relocation section '([^']+)'", line)
+        if m:
+            sec = m.group(1)
+            continue
+        f = line.split()
+        if sec != ".rela.text" or len(f) < 5 or not re.match(r"^[0-9a-f]+$", f[0]):
+            continue
+        if f[2] == "R_RISCV_HI20":
+            his.append((int(f[0], 16), f[4]))
+        elif f[2] in ("R_RISCV_LO12_I", "R_RISCV_LO12_S"):
+            los.append((int(f[0], 16), f[4]))
+    his.sort()
+    used = {h: 0 for h in his}
+    bad = []
+    for off, sym in los:
+        cand = [h for h in his if h[0] < off and h[1] == sym]
+        if cand:
+            used[cand[-1]] += 1
+        else:
+            bad.append(("LO12", hex(off), sym))
+    return bad + [("HI20", hex(o), sym) for (o, sym), n in used.items() if n == 0]
 
 
 def program_kernel(kd) -> dict:
