@@ -385,7 +385,8 @@ def verify_round_checks(R_dev: torch.Tensor, taps: dict, grs: dict, L: int, ple:
                 res["x_in"] = dict(rel=[_rel(x_dev[u], x_cpu[u]) for u in range(nr)], rel_vs_ref=[_rel(x_dev[u], reads[u]["x"]) for u in range(nr)],
                                    per_chip=[[_rel(x_dev[u, 640 * c: 640 * c + 640], x_cpu[u, 640 * c: 640 * c + 640]) for c in range(4)]
                                              for u in range(nr)],
-                                   pad_max=float(taps[r0 + 1][:, 2560:].abs().max()))
+                                   pad_max=float(taps[r0 + 1][:, 2560:].abs().max()),
+                                   **x_in_hypotheses(R, v_dev, gw, nr, x_dev))
             if r0 + 2 in taps and a_cpu is not None:
                 y = HB.bf16(taps[r0 + 2][:, :2560])
                 want = HB.write_rows(R, a_cpu, y)
@@ -393,6 +394,37 @@ def verify_round_checks(R_dev: torch.Tensor, taps: dict, grs: dict, L: int, ple:
                 res["write"] = dict(rel=[_rel(R_dev[h + 1][u], want[u]) for u in range(nr)],
                                     per_branch_chip=[per_chip_branch(R_dev[h + 1][u], want[u]) for u in range(nr)])
         out[f"layer {L} {block}"] = res
+    return out
+
+
+def x_in_hypotheses(R: torch.Tensor, v_dev, gw: dict, nr: int, x_dev: torch.Tensor) -> dict:
+    """(R7.1 triage) the gather tap x_dev [nr, 2560] against variants of fn_hcb.post_rows' x_in from the device's own inputs (its DJ tap and
+    R): x = sum_b G_b g_b bf16(R_b) r_b with one factor dropped, halved or taken from the other row; its best scale c per row (<x_dev, x> /
+    |x|^2), norm ratio and cosine; and per row the least-squares fit of x_dev over the 8 terms T_b,u' = G g bf16(R) r of branch b and row
+    u' (a dropped factor or a mixed-up row shows as coefficients != [1 on its own row, 0 on the other])."""
+    import fn_hc as HC
+    import fn_hcb as HB
+    x, _, _, r, in0 = HB.post_rows(R, v_dev, gw, nr, tf32=True)
+    up = gw["up"][HC.up_k_order()]
+    G = torch.sigmoid(torch.einsum("uk,kbj->ubj", HC.act7(in0).double(), up.double()).float())  # [nr, 4, 2560]
+    g = HC.gamma_device(gw["gamma"])[None]
+    Rb = HB.bf16(R)
+    rr = r[:, :, None]
+    sb = lambda t: HB.bf16(t.sum(1))  # noqa: E731  (the sum over the branches)
+    hyp = dict(full=sb(G * g * Rb * rr), no_r=sb(G * g * Rb), no_G=sb(g * Rb * rr), G_half=sb(0.5 * g * Rb * rr), no_gamma=sb(G * Rb * rr),
+               r_other_row=sb(G * g * Rb * rr.flip(0)), G_other_row=sb(G.flip(0) * g * Rb * rr), R_other_row=sb(G * g * Rb.flip(0) * rr),
+               r_row0=sb(G * g * Rb * rr[:1]), G_row0=sb(G[:1] * g * Rb * rr), twice=2 * x)
+    out = dict(hyp={k: [_rel(x_dev[u], v[u]) for u in range(nr)] for k, v in hyp.items()},
+               scale=[round(float((x_dev[u] * x[u]).sum() / ((x[u] * x[u]).sum() + 1e-30)), 6) for u in range(nr)],
+               norm_ratio=[round(float(x_dev[u].norm() / (x[u].norm() + 1e-30)), 6) for u in range(nr)],
+               cos=[round(float(torch.nn.functional.cosine_similarity(x_dev[u], x[u], dim=0)), 6) for u in range(nr)])
+    T = (G * g * Rb * rr).reshape(nr * 4, -1).double()  # [(u', b), 2560]
+    fit = []
+    for u in range(nr):
+        c = torch.linalg.lstsq(T.T, x_dev[u].double()[:, None]).solution.reshape(nr, 4)
+        fit.append([[round(float(v), 4) for v in c[u_]] for u_ in range(nr)])
+    out["lstsq_coef_rows_branches"] = fit
+    out["r"] = [[round(float(v), 4) for v in r[u]] for u in range(nr)]
     return out
 
 
@@ -638,6 +670,9 @@ def verify2(ns) -> dict:
             tv = {r: read_tap_rows(mesh, t, 2) for r, t in taps}
             if tv:
                 row["rounds"] = verify_round_checks(R_dev, tv, inp.grs, TL, ple, hcs)
+                if getattr(ns, "out", None):  # (the raw taps and R dumps, for offline triage: <out>.step<k>.taps.pt)
+                    torch.save(dict(taps=tv, R=R_dev, layer=TL, ple=ple, tokens=[ids[p], ids[p + 1]], p=p),
+                               str(ns.out).replace(".json", "") + f".step{step}.taps.pt")
             for k in range(2):
                 want = hcs[k].halves()
                 row[f"R_rel_row{k}"] = [round(_rel(R_dev[h, k], want[h]), 5) for h in range(min(len(want), R_dev.shape[0]))]
@@ -653,9 +688,22 @@ def verify2(ns) -> dict:
             # (bit equality per row against the 1-row decode: every half's R dump, the logits, the argmax)
             for k in range(1 + a if one is not None else 0):
                 R1, lg1, am1, tv1 = one_step(p + k)
-                if tv:  # (the tapped rounds, row k against the 1-row model's: bit equality and rel)
-                    row[f"taps_vs_1row_row{k}"] = {r: dict(equal=bool(torch.equal(tv[r][k], tv1[r])), rel=_rel(tv[r][k], tv1[r]))
-                                                   for r in tv}
+                if tv:  # (the tapped rounds, row k against the 1-row model's: bit equality and rel; the DJ rounds' vectors differ in layout
+                    # between NR = 2 and 1, so those compare their unpacked P and ss)
+                    import fn_hcb as HB
+                    cmp = {}
+                    for r_, t_ in tv.items():
+                        if r_ in (hc_r0(TL, ple), hc_r0(TL, ple) + 3):
+                            v2 = HB.Vec(6, 2)
+                            for q in range(96):
+                                v2.put(q, t_[:, 32 * q: 32 * q + 32])
+                            P2, ss2 = HB.dj_unpack_rows(v2, 2)
+                            P1, ss1 = fn_hc.dj_unpack(tv1[r_])
+                            cmp[r_] = dict(P_equal=bool(torch.equal(P2[k], P1)), P_rel=_rel(P2[k], P1), ss_equal=bool(torch.equal(ss2[k], ss1)),
+                                           ss_rel=_rel(ss2[k], ss1))
+                        else:
+                            cmp[r_] = dict(equal=bool(torch.equal(t_[k], tv1[r_])), rel=_rel(t_[k], tv1[r_]))
+                    row[f"taps_vs_1row_row{k}"] = cmp
                 # (the 1-row model's own numbers against the same reference: is the 1-row decode right in this process)
                 want = hcs[k].halves()
                 row[f"one_R_rel_row{k}"] = [round(_rel(R1[h], want[h]), 5) for h in range(min(len(want), R1.shape[0]))]

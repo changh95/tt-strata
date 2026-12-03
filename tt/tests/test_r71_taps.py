@@ -55,3 +55,26 @@ def test_taps_built_from_the_references_check_out():
         assert res["x_in"]["rel"] == [0.0, 0.0] and max(res["x_in"]["rel_vs_ref"]) < 2e-2 and res["x_in"]["pad_max"] == 0.0
     assert att["y"]["rel_vs_ref"] == [0.0, 0.0] and max(att["write"]["rel"]) < 1e-2
     assert "write" not in mlp  # (its y round, r0 + 5, is past the 5 taps)
+
+
+def test_the_x_in_hypotheses_name_a_dropped_factor():
+    """x_in_hypotheses: the device's x_in equal to post_rows' gives full ~ 0 and coefficients 1 on its own row; one built without r gives
+    no_r ~ 0 and coefficients 1 / r"""
+    nr, L = 2, 0
+    gw = _gw(4)
+    g = torch.Generator().manual_seed(5)
+    R = torch.stack([HC.bf16(0.02 * torch.randn(3072, generator=g))[:2560][None].repeat(4, 1) for _ in range(nr)])  # [nr, 4, 2560]
+    v = HB.dj_round(R, gw, nr)
+    x, _, _, r, in0 = HB.post_rows(R, v, gw, nr, tf32=True)
+    out = RC.x_in_hypotheses(R, v, gw, nr, x)
+    assert max(out["hyp"]["full"]) < 1e-6 and min(out["hyp"]["no_r"]) > 0.5
+    for u in range(nr):
+        assert all(abs(c - 1) < 1e-2 for c in out["lstsq_coef_rows_branches"][u][u])
+        assert all(abs(c) < 1e-2 for c in out["lstsq_coef_rows_branches"][u][1 - u])
+    up = gw["up"][HC.up_k_order()]
+    G = torch.sigmoid(torch.einsum("uk,kbj->ubj", HC.act7(in0).double(), up.double()).float())
+    x_nor = HB.bf16((G * HC.gamma_device(gw["gamma"])[None] * HB.bf16(R)).sum(1))
+    out = RC.x_in_hypotheses(R, v, gw, nr, x_nor)
+    assert max(out["hyp"]["no_r"]) < 1e-6 and min(out["hyp"]["full"]) > 0.5
+    for u in range(nr):
+        assert all(abs(c * float(r[u, b]) - 1) < 2e-2 for b, c in enumerate(out["lstsq_coef_rows_branches"][u][u]))
