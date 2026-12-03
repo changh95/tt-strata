@@ -222,10 +222,21 @@ constexpr bool kHc = get_named_compile_time_arg_val("hc") != 0;
 constexpr bool kPle = get_named_compile_time_arg_val("ple") != 0;
 constexpr uint32_t hc_r0(uint32_t l) { return 6 * l + (kPle && l >= 1 ? 1 : 0); }
 constexpr uint32_t kRouteK = 10, kRouteListWords = 2 * kRouteK, kRouterCols = 4, kRouteLocal = kRouterCols + 1;
-constexpr uint32_t kPerChip = 128, kRecWords = 32, kXchWords = 24, kXchOff = 128, kXchCnt = 336, kRouteCnt = 120;
+// (tt-strata P1 R7.1(b), named arg moe_rows: a verify of 2 rows routes each row on its own — per local slot a list per row (row r at
+// + r kRouteListWords), an exchange entry of a row entry each (row r at + r kXchRowWords, one packet), the record of the rows' union
+// (fn_moe.hub_tp_record_rows); one row: the layout above, word for word)
+constexpr uint32_t kMoeRows = kMoeRouter ? get_named_compile_time_arg_val("moe_rows") : 1;
+constexpr uint32_t kPerChip = 128, kXchRowWords = 24, kXchWords = kXchRowWords * kMoeRows, kRouteSlotWords = kRouteListWords * kMoeRows;
+constexpr uint32_t kRecWords = kMoeRows == 1 ? 32 : 96, kRecMax = 10 * kMoeRows, kRecGate = 1, kRecIds = 1 + kMoeRows;
+constexpr uint32_t kRecGid = kRecIds + kRecMax * (1 + kMoeRows), kRecPhase1Bytes = ((kRecIds + kRecMax) * 4 + 15) & ~15u;
+constexpr uint32_t kRouteCnt = kMoeRows == 1 ? 120 : 208, kXchOff = kMoeRows == 1 ? 128 : 224;
+constexpr uint32_t kXchCnt = kMoeRows == 1 ? 336 : kXchOff + 2 * 4 * kXchWords, kRflag = kMoeRows == 1 ? 352 : kXchCnt + 16;
+constexpr uint32_t kRec1 = kMoeRows == 1 ? 384 : kRflag + 16, kRec2 = kMoeRows == 1 ? 416 : kRec1 + kRecWords;
 static_assert(!kMoeRouter || num_chips == 4, "the TP router: 4 chips of 128 experts");
-static_assert(kRouteLocal * kRouteListWords <= kRouteCnt && kRouteCnt + kRouteLocal <= kXchOff, "the local slots, then their counts");
+static_assert(kMoeRows == 1 || kMoeRows == 2, "one row, or a verify of 2");
+static_assert(kRouteLocal * kRouteSlotWords <= kRouteCnt && kRouteCnt + kRouteLocal <= kXchOff, "the local slots, then their counts");
 static_assert(kXchOff + 2 * 4 * kXchWords <= kXchCnt, "the exchange slots below their counts");
+static_assert(kRec2 + kRecWords <= (kMoeRows == 1 ? 512 : 1024) && (kMoeRows > 1 || kRecPhase1Bytes == 48), "model.py moe_lists_t");
 // tt-strata P1 R4.3d (named args qsa, qsa_cs, attn_interval; qsa_xchg.hpp): the chip-split selection's exchange — per QSA layer of a
 // step with more than kCsMinBlocks complete blocks, after the layer's x_in round (the attention mixer runs; this hub only waits for its
 // output), three rounds relaying the leader's entry to the other hubs and their entries back. Runtime args after the router's: this
@@ -587,6 +598,7 @@ void kernel_main() {
         for (uint32_t i = 0; i < kRouteLocal; i++) {
             lw[kRouteCnt + i] = 0;
         }
+        static_assert(kRecGate == 1 && (kMoeRows > 1 || (kRecIds == 2 && kRecGid == 22)), "record()'s words for one row");
         for (uint32_t c = 0; c < num_chips; c++) {
             lw[kXchCnt + c] = 0;
         }
@@ -906,26 +918,30 @@ void kernel_main() {
     auto route_phase = [&](uint32_t l) {
         const uint32_t m0 = kHc ? hc_r0(l) + 4 : 2 * l, m1 = kHc ? hc_r0(l) + 5 : 2 * l + 1;  // (its timeline rounds)
         volatile tt_l1_ptr uint32_t* lists = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lists_addr);
-        volatile tt_l1_ptr uint32_t* rec = lists + 384;
-        volatile tt_l1_ptr uint32_t* rec2 = lists + 416;
-        volatile tt_l1_ptr uint32_t* rflag = lists + 352;
+        volatile tt_l1_ptr uint32_t* rec = lists + kRec1;
+        volatile tt_l1_ptr uint32_t* rec2 = lists + kRec2;
+        volatile tt_l1_ptr uint32_t* rflag = lists + kRflag;
         // 1. the local slots (each counted in its own word; they come within ~0.4 us, merged at once: one by one was 0.3 us slower)
         for (uint32_t s = 0; s < kRouteLocal; s++) {
             noc_semaphore_wait_min(lists + kRouteCnt + s, l + 1);
         }
         mark(m0, 6);  // (hub timeline word 6 of the mixer round: the local slots in)
         invalidate_l1_cache();
-        uint32_t keys[kRouteK], ids[kRouteK];
-        merge4(lists, kRouteListWords, keys, ids);
-        // 2. this chip's entry to the other hubs
+        uint32_t keys_[kMoeRows][kRouteK], ids_[kMoeRows][kRouteK];
+        // 2. this chip's entry to the other hubs (per row: its owners' lists merged, the gate core's partial of the row in Q16)
         const uint32_t par = l & 1;
         volatile tt_l1_ptr uint32_t* xch = lists + kXchOff + par * num_chips * kXchWords;
         volatile tt_l1_ptr uint32_t* own = xch + chip * kXchWords;
-        for (uint32_t r = 0; r < kRouteK; r++) {
-            own[r] = keys[r];
-            own[kRouteK + r] = ids[r];
+        for (uint32_t q = 0; q < kMoeRows; q++) {
+            uint32_t* keys = keys_[q];
+            uint32_t* ids = ids_[q];
+            merge4(lists + q * kRouteListWords, kRouteSlotWords, keys, ids);
+            for (uint32_t r = 0; r < kRouteK; r++) {
+                own[q * kXchRowWords + r] = keys[r];
+                own[q * kXchRowWords + kRouteK + r] = ids[r];
+            }
+            own[q * kXchRowWords + 2 * kRouteK] = static_cast<uint32_t>(route::q16_f32(lists[kRouterCols * kRouteSlotWords + q]));
         }
-        own[2 * kRouteK] = static_cast<uint32_t>(route::q16_f32(lists[kRouterCols * kRouteListWords]));
         if constexpr (num_chips > 1) {
             const uint32_t src = lists_addr + (kXchOff + (par * num_chips + chip) * kXchWords) * 4;
             if (fabric.has_forward_connection() && hops_of(0, 0) > 0) {
@@ -943,57 +959,78 @@ void kernel_main() {
             for (uint32_t c = 0; c < num_chips; c++) {
                 if (((pending >> c) & 1) && lists[kXchCnt + c] >= l + 1) {
                     pending &= ~(1u << c);
-                    merge2(keys, ids, xch + c * kXchWords);
+                    for (uint32_t q = 0; q < kMoeRows; q++) {
+                        merge2(keys_[q], ids_[q], xch + c * kXchWords + q * kXchRowWords);
+                    }
                 }
             }
         }
         mark(m1, 7);
-        // 4. phase 1: n and this chip's local ids (words 0..11), the route semaphore: the MoE readers start streaming
-        uint32_t n = 0;
-        for (uint32_t r = 0; r < kRouteK; r++) {
-            if (ids[r] / kPerChip == chip) {
-                rec[2 + n] = ids[r] - kPerChip * chip;
-                n++;
+        // 4. phase 1: n and this chip's local ids (words 0..11; rows: the union — row 0's in its order, then each later row's new ones),
+        // the route semaphore: the MoE readers start streaming
+        uint32_t n = 0, uid[kRecMax];
+        for (uint32_t q = 0; q < kMoeRows; q++) {
+            for (uint32_t r = 0; r < kRouteK; r++) {
+                const uint32_t id = ids_[q][r];
+                bool seen = false;
+                for (uint32_t k = 0; kMoeRows > 1 && k < n; k++) {
+                    seen = seen || uid[k] == id;
+                }
+                if (id / kPerChip == chip && !seen) {
+                    uid[n] = id;
+                    rec[kRecIds + n] = id - kPerChip * chip;
+                    n++;
+                }
             }
         }
         rec[0] = n;
         *rflag = l + 1;
-        send_record(l, reinterpret_cast<uint32_t>(rec), 48, reinterpret_cast<uint32_t>(rflag),
+        send_record(l, reinterpret_cast<uint32_t>(rec), kRecPhase1Bytes, reinterpret_cast<uint32_t>(rflag),
                     get_semaphore(get_named_compile_time_arg_val("sem_route")));
         mark(m0, 7);  // (word 7: phase 1 issued)
         // 5. phase 2: the weights e_k = exp_q16(max(-64, q16(l_k) - q16(l_0))) of the keys' fp32 values, w_k (Q30) =
         // (e_k floor(2^62 / total)) >> 32 (one division, fn_moe.hub_weight_bits); the gate: sigmoid of the chips' summed partials (Q16)
-        int32_t g = 0;
-        for (uint32_t c = 0; c < num_chips; c++) {
-            g += static_cast<int32_t>(xch[c * kXchWords + 2 * kRouteK]);
-        }
-        uint32_t e[kRouteK], total = 0;
-        const int32_t q0 = route::q16_f32(route::f32_of_key(keys[0]));
-        for (uint32_t r = 0; r < kRouteK; r++) {
-            int32_t d = route::q16_f32(route::f32_of_key(keys[r])) - q0;
-            d = d < -(64 << 16) ? -(64 << 16) : d;
-            e[r] = sampling::exp_q16(d);
-            total += e[r];
-        }
-        const int32_t ga = g < 0 ? -g : g;
-        const uint32_t ge = sampling::exp_q16(-(ga > (64 << 16) ? (64 << 16) : ga));
-        const uint64_t sg = g >= 0 ? route::udiv(1ull << 32, 65536 + ge) : route::udiv(static_cast<uint64_t>(ge) << 16, 65536 + ge);
-        const uint64_t inv = route::udiv(1ull << 62, total);
         uint32_t rl[kRecWords];  // (built locally, written to L1 once)
         for (uint32_t w = 0; w < kRecWords; w++) {
             rl[w] = 0;
         }
-        rl[1] = route::u_to_f32_bits(sg, 16);
-        n = 0;
-        for (uint32_t r = 0; r < kRouteK; r++) {
-            if (ids[r] / kPerChip == chip) {
-                rl[2 + n] = ids[r] - kPerChip * chip;
-                rl[12 + n] = route::u_to_f32_bits((static_cast<uint64_t>(e[r]) * inv) >> 32, 30);
-                rl[22 + n] = ids[r];
-                n++;
-            }
+        for (uint32_t k = 0; k < n; k++) {
+            rl[kRecIds + k] = uid[k] - kPerChip * chip;
+            rl[kRecGid + k] = uid[k];
         }
         rl[0] = n;
+        for (uint32_t q = 0; q < kMoeRows; q++) {
+            const uint32_t* keys = keys_[q];
+            const uint32_t* ids = ids_[q];
+            int32_t g = 0;
+            for (uint32_t c = 0; c < num_chips; c++) {
+                g += static_cast<int32_t>(xch[c * kXchWords + q * kXchRowWords + 2 * kRouteK]);
+            }
+            uint32_t e[kRouteK], total = 0;
+            const int32_t q0 = route::q16_f32(route::f32_of_key(keys[0]));
+            for (uint32_t r = 0; r < kRouteK; r++) {
+                int32_t d = route::q16_f32(route::f32_of_key(keys[r])) - q0;
+                d = d < -(64 << 16) ? -(64 << 16) : d;
+                e[r] = sampling::exp_q16(d);
+                total += e[r];
+            }
+            const int32_t ga = g < 0 ? -g : g;
+            const uint32_t ge = sampling::exp_q16(-(ga > (64 << 16) ? (64 << 16) : ga));
+            const uint64_t sg =
+                g >= 0 ? route::udiv(1ull << 32, 65536 + ge) : route::udiv(static_cast<uint64_t>(ge) << 16, 65536 + ge);
+            const uint64_t inv = route::udiv(1ull << 62, total);
+            rl[kRecGate + q] = route::u_to_f32_bits(sg, 16);
+            // (row q's weight of every union expert it picked; the union's order: rows before q's new ones come after its own)
+            for (uint32_t r = 0; r < kRouteK; r++) {
+                if (ids[r] / kPerChip == chip) {
+                    uint32_t k = 0;
+                    while (uid[k] != ids[r]) {
+                        k++;
+                    }
+                    rl[kRecIds + kRecMax * (1 + q) + k] = route::u_to_f32_bits((static_cast<uint64_t>(e[r]) * inv) >> 32, 30);
+                }
+            }
+        }
         for (uint32_t w = 0; w < kRecWords; w++) {
             rec2[w] = rl[w];
         }

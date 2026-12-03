@@ -317,3 +317,62 @@ def test_hub_merge_takes_the_smaller_id_on_a_tie_across_chips():
     tile = [0] * 1024
     tile[0:16], tile[256:272] = list(range(16)), list(range(16, 32))
     assert M.router_logit_words(tile) == list(range(32))
+
+
+# ---- R7.1(b): the routing of a verify of 2 rows --------------------------------------------------------------------------------------
+
+def test_the_record_of_one_row_is_record(layer):
+    """record_rows([r]) is record(r) word for word (the 1-row kernels' layout: gate 1, ids 2, weights 12, global ids 22)"""
+    for seed in range(3):
+        r = M.route(unit_h(60 + seed), layer)
+        for c in range(M.CHIPS):
+            assert M.record_rows([r], c) == M.record(r, c)
+    lay = M.rec_layout(1)
+    assert (lay["gate"], lay["ids"], lay["w"], lay["gid"], lay["words"]) == ([1], 2, [12], 22, M.REC_WORDS)
+
+
+def test_the_record_of_two_rows_is_the_union_with_each_rows_weights(layer):
+    """record_rows of 2 rows: the union of the rows' experts on each chip (row 0's in its order, then row 1's new ones), each row's weight
+    of every union expert (0 where it did not pick it) and its own gate; the weights of a row sum to its routing's"""
+    lay = M.rec_layout(2)
+    assert lay["words"] == 96 and lay["gid"] + lay["max"] <= lay["words"]
+    for seed in range(4):
+        r0, r1 = M.route(unit_h(70 + seed), layer), M.route(unit_h(80 + seed), layer)
+        both = set(r0.ids.tolist()) | set(r1.ids.tolist())
+        seen = []
+        for c in range(M.CHIPS):
+            w = M.record_rows([r0, r1], c)
+            n = w[0]
+            assert M.bits_f32(w[1]) == pytest.approx(r0.gate) and M.bits_f32(w[2]) == pytest.approx(r1.gate)
+            gids = w[lay["gid"]: lay["gid"] + n]
+            assert all(g // M.PER_CHIP == c for g in gids) and len(set(gids)) == n
+            seen += gids
+            for k, g in enumerate(gids):
+                assert w[lay["ids"] + k] == g - M.PER_CHIP * c
+                for r, rt in enumerate((r0, r1)):
+                    ids = rt.ids.tolist()
+                    want = float(rt.weights[ids.index(g)]) if g in ids else 0.0
+                    assert M.bits_f32(w[lay["w"][r] + k]) == pytest.approx(want)
+        assert sorted(seen) == sorted(both)
+
+
+def test_the_tp_router_of_two_rows_routes_each_row_alone():
+    """emulate_routing_rows: per row the same ids as emulate_routing of that row alone, and per chip the union record of their routings"""
+    lay = M.random_layer(13)
+    streams = [[M.router_bank_stream([lay], r, c) for r in range(M.RING)] for c in range(M.CHIPS)]
+    hs = torch.stack([unit_h(90), unit_h(91)])
+    recs, ids = M.emulate_routing_rows(hs, streams)
+    for r in range(2):
+        one_recs, one_ids = M.emulate_routing(hs[r], streams)
+        assert ids[r] == one_ids
+    one = [M.emulate_routing(h, streams)[0] for h in hs]
+    l2 = M.rec_layout(2)
+    for c in range(M.CHIPS):
+        n = recs[c][0]
+        gids = recs[c][l2["gid"]: l2["gid"] + n]
+        for r in range(2):
+            o = one[r][c]
+            for k in range(o[0]):
+                g = o[22 + k]
+                assert recs[c][l2["w"][r] + gids.index(g)] == o[12 + k]   # (the same hub weight bits as that row alone)
+            assert recs[c][l2["gate"][r]] == o[1]

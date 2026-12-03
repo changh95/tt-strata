@@ -1328,7 +1328,9 @@ class ResidentModel:
             self.taps = list(hc.get("taps") or [])
             assert len(self.taps) <= 5
         if moe is not None:
-            assert B == 1 and groups == 1 and not verify and not rows and fc is None and not HUB_BFP8, "R3: batch 1 decode"
+            assert groups == 1 and not rows and fc is None and not HUB_BFP8 and (
+                (B == 1 and not verify) or (verify and B == 2 and R == 2 and moe.get("router") is not None)
+            ), "R3: batch 1 decode; R7.1(b): or a verify of 2 rows (the router on device)"
             assert GU_DT == ttnn.bfloat4_b, "the expert blocks unpack through the gate|up entry's bf4 CB"
             assert len(moe["w01"]) == len(moe["w2"]) >= 1 and len(moe["ring_order"]) == d.banks
             assert moe.get("shared") is None or DOWN_DT == ttnn.bfloat8_b, "the shared expert unpacks through the down entry's bf8 CB"
@@ -1337,7 +1339,11 @@ class ResidentModel:
         assert not self.moe_router or self.moe_shared, "slice 3 rides on slice 2 (the gate)"
         assert not self.moe_router or n == 4, "slice 3, the TP router: 4 chips of 128 experts (mlp_hub.cpp kRouterCols)"
         assert not self.moe_router or self.hub_slots == 2, "slice 3: SEM_ROUTE_W shares id 14 with the 4-slot hub's SEM_GATHER2"
-        moe_act_pages = MOE_CB_TILES[0] + (MOE_SHARED_COLS if self.moe_shared else 0)
+        # (R7.1(b): a verify of 2 rows routes each row; the MoE cores take the union of their experts — up to 10 a row on a chip — and a
+        # record of 96 words: streamer_common.hpp kMoeRows, fn_moe.rec_layout)
+        self.moe_rows = 2 if moe is not None and verify else 1
+        self.moe_rec_words = 32 if self.moe_rows == 1 else 96
+        moe_act_pages = MOE_CB_TILES[0] * self.moe_rows + (MOE_SHARED_COLS if self.moe_shared else 0)
         if verify:
             # row 1 continues each layer's state from row 0 of the same step: no state is reused within a step
             assert gdn_copies == self.n_gdn or not self.n_gdn, "verify: one GDN copy (state) per GDN layer"
@@ -1588,7 +1594,7 @@ class ResidentModel:
         n_shift = 3 + 3 * (16 // R) * groups if self.vrows else 9
         extra += (2 * blk_tiles * 64 * B + 3 * 2048) if R == 2 else (n_shift * 2048 if verify else 0)
         if moe is not None:  # (tt-strata P1 R3: the MoE CBs, and the records' page per layer)
-            extra += (sum(MOE_CB_TILES) - MOE_CB_TILES[0] + moe_act_pages) * 64 * B + layers * 128
+            extra += (sum(MOE_CB_TILES) - MOE_CB_TILES[0] + moe_act_pages + 2 * (self.moe_rows - 1)) * 64 * B + layers * 4 * self.moe_rec_words
             if self.moe_router:  # (slice 3: ring 2, the router's output tile, a column owner's 3 partner rows)
                 extra += MOE_ROUTER_RING + 4096 + 3 * 4096 + 16
         if hc is not None:  # (tt-strata P1 R2: the HC CBs, whole ring units: the CB region stays at or below the no-hc build's)
@@ -1651,9 +1657,9 @@ class ResidentModel:
                          sel_lead=(4 * 9392, lead_grid, None),  # (attn_common.hpp kSelLeadWords without the chip-split)
                          m_slots=(WORKERS * sw_ * 2, lead_grid, None),
                          o_in=(LR * d.gv * 2, grid, (ttnn.bfloat16, 64 * B, tiny_d)),
-                         moe_rec=(layers * 32 * 4, grid, (ttnn.uint32, 128, full_d)),
+                         moe_rec=(layers * self.moe_rec_words * 4, grid, (ttnn.uint32, self.moe_rec_words * 4, full_d)),
                          logits=(LR * nv_max * TILE * 2, grid, (ttnn.bfloat16, 64 * B, tiny_d)),
-                         moe_lists=(512 * 4, hub_grid, None))
+                         moe_lists=(512 * self.moe_rows * 4, hub_grid, None))
             end = {}
 
             def place(name, at):
@@ -2012,9 +2018,11 @@ class ResidentModel:
         # (slice 3) the streamers' record pages (cb_moe_rec over them: the hub writes there) and the hub's route lists / staging
         self.moe_rec_t = self.moe_lists_t = None
         if self.moe_router:
-            self.moe_rec_t = slot("moe_rec") or l1(torch.zeros(S * layers, 32, dtype=torch.int32), grid, [layers, 32], ttnn.uint32,
+            rw_ = self.moe_rec_words
+            self.moe_rec_t = slot("moe_rec") or l1(torch.zeros(S * layers, rw_, dtype=torch.int32), grid, [layers, rw_], ttnn.uint32,
                                                    layout=ttnn.ROW_MAJOR_LAYOUT)
-            self.moe_lists_t = slot("moe_lists") or l1(torch.zeros(1, 512, dtype=torch.int32), hub_grid, [1, 512], ttnn.uint32,
+            lw_ = 512 * self.moe_rows  # (mlp_hub.cpp: the route lists, counts, exchange, flag and records; R7.1(b) rows: 1024 words)
+            self.moe_lists_t = slot("moe_lists") or l1(torch.zeros(1, lw_, dtype=torch.int32), hub_grid, [1, lw_], ttnn.uint32,
                                                        layout=ttnn.ROW_MAJOR_LAYOUT)
         self.argmax_t = (
             l1(
@@ -2283,12 +2291,12 @@ class ResidentModel:
                 cb(30, grid, groups * (3 if R == 2 or (self.rows and not self.vrows) else 1) * blk_tiles * B // TILE),
             ]
             if self.moe is not None:  # tt-strata P1 R3 (streamer_common.hpp kMoe)
-                rec_cb = T(51, self.moe_rec_t) if self.moe_router else cb(51, grid, layers, ttnn.uint32, 128)
+                rec_cb = T(51, self.moe_rec_t) if self.moe_router else cb(51, grid, layers, ttnn.uint32, 4 * self.moe_rec_words)
                 cbs += [cb(0, grid, moe_act_pages, page=64 * B, tiny_tile=True), rec_cb]
                 if self.moe_router:  # (slice 3: ring 2, the router unit's fp32 output tile, an owner's partner rows)
                     cbs += [cb(56, grid, MOE_ROUTER_RING // 2048, ttnn.bfloat16, 2048), cb(57, grid, 1, ttnn.float32, 4096),
                             cb(CB_MOE_RPART, grid, 3, ttnn.float32, 4096), cb(CB_MOE_RECW, grid, 1, ttnn.uint32, 16)]
-                cbs += [tiny_cb(i, n_) for i, n_ in zip((52, 53, 54, 55), MOE_CB_TILES[1:])]
+                cbs += [tiny_cb(i, n_) for i, n_ in zip((52, 53, 54, 55), MOE_CB_TILES[1:4] + (MOE_CB_TILES[4] + 2 * (self.moe_rows - 1),))]
             if self.hc is not None:  # tt-strata P1 R2 (streamer_common.hpp kHc, cb_hc_*)
                 # (f32: build()'s (ttnn.float32, 4096); R7.1(a): B verify rows — the state views per branch hc_rv(B), cb_hc_r16's page map
                 # with the row constants (streamer_common.hpp kHcR16Pages), S's T views, every tiny CB in B-row tiles)
@@ -2736,6 +2744,7 @@ class ResidentModel:
                 *[(f"hc_dj_{k}", v) for k, v in zip(("kt", "sb", "pages", "page", "block"), (HC_DJ_KT, *block_geometry(HC_DJ_KT, PROJ_DT)))],
                 ("moe_shared", int(self.moe_shared)),  # (slice 2: + the shared expert, kMoeShared)
                 ("moe_router", int(self.moe_router)),  # (slice 3: the router on device, kMoeRouter)
+                ("moe_rows", self.moe_rows),  # (R7.1(b): a verify of 2 rows routes each row, streamer_common.hpp / mlp_hub.cpp kMoeRows)
                 ("sem_route", SEM_ROUTE),
                 ("sem_route_hub", SEM_ROUTE_HUB),
                 ("sem_rpart", SEM_RPART),

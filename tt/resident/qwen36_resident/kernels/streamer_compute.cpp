@@ -667,6 +667,27 @@ FORCE_INLINE void with_block8(F fn) {
     UNPACK((TT_STOREREG(4, consumed_addr_word)));
 }
 
+// (R7.1(b), a verify of 2 rows) DEST a := its row 0 x s0, its row 1 x s1 (fp32 bits), bit for bit as the one-row path's scalar multiply
+// of each row: t = a (DEST t free), a x s0, t x s1 on the SFPU (binop_with_scalar.h mul_unary_tile), then a = a m0 + t m1 with the 0 / 1
+// row masks of cb_moe_zero (tiles kMoeMaskTile, + 1; the writer's, never pushed: read in place) copied to DEST m, m + 1 — x 1, x 0 and
+// + 0 are exact. copy_dest_values (copy_dest_values.h:33), copy_tile (tile_move_copy.h), mul / add_binary_tile (eltwise_binary_sfpu.h)
+FORCE_INLINE void moe_row_scale(uint32_t a, uint32_t t, uint32_t m, uint32_t s0, uint32_t s1) {
+    copy_dest_values_init();
+    copy_dest_values<DST_ACCUM_MODE ? DataFormat::Float32 : DataFormat::Float16_b>(a, t);
+    binop_with_scalar_tile_init();
+    mul_unary_tile(a, s0);
+    mul_unary_tile(t, s1);
+    reconfig_data_format_srca(cb_moe_zero);
+    copy_init(cb_moe_zero);
+    copy_tile(cb_moe_zero, kMoeMaskTile, m);
+    copy_tile(cb_moe_zero, kMoeMaskTile + 1, m + 1);
+    mul_binary_tile_init();
+    mul_binary_tile(a, m, a);
+    mul_binary_tile(t, m + 1, t);
+    add_binary_tile_init();
+    add_binary_tile(a, t, a);
+}
+
 // (slice 2, a shared core) this chip's shared column = the core's role: DEST 0, 1 = x [G_i, U_i] over the 4 K quarters ([20 K x 2]
 // blocks), a = silu(g) * u * gate (record word 1) on the SFPU, packed (bf16) to cb_moe_aslice: one tile
 __attribute__((noinline)) void moe_shared_gu(uint32_t l) {
@@ -701,13 +722,17 @@ __attribute__((noinline)) void moe_shared_gu(uint32_t l) {
         cb_wait_front(cb_moe_rec, l + 1);  // (slice 3: the gate comes with the hub's record, after the column's matmuls)
         cb_wait_front(cb_moe_recw, 1);     // (its phase 2)
     }
-    const uint32_t gate = read_tile_value(cb_moe_rec, l, 1);
+    const uint32_t gate = read_tile_value(cb_moe_rec, l, kRecGate);
     silu_tile_init();
     silu_tile(0);
     mul_binary_tile_init();
     mul_binary_tile(0, 1, 0);
-    binop_with_scalar_tile_init();
-    mul_unary_tile(0, gate);
+    if constexpr (kMoeRows == 1) {
+        binop_with_scalar_tile_init();
+        mul_unary_tile(0, gate);
+    } else {
+        moe_row_scale(0, 1, 2, gate, read_tile_value(cb_moe_rec, l, kRecGate + 1));  // (R7.1(b): each row its own gate)
+    }
     tile_regs_commit();
     tile_regs_wait();
     if constexpr (hifi) {
@@ -809,10 +834,18 @@ __attribute__((noinline)) void moe_w01(uint32_t l, uint32_t n, bool even) {
                 cb_wait_front(cb_moe_recw, 1);  // (slice 3: the record's weights, its phase 2, after the first expert's matmuls)
             }
         }
-        const uint32_t w = read_tile_value(cb_moe_rec, l, 12 + k);  // the expert's weight (fp32 bits)
-        binop_with_scalar_tile_init();
-        for (uint32_t c = 0; c < cols; c++) {
-            mul_unary_tile(2 * c, w);
+        const uint32_t w = read_tile_value(cb_moe_rec, l, rec_w(0) + k);  // the expert's weight (fp32 bits)
+        if constexpr (kMoeRows == 1) {
+            binop_with_scalar_tile_init();
+            for (uint32_t c = 0; c < cols; c++) {
+                mul_unary_tile(2 * c, w);
+            }
+        } else {
+            // (R7.1(b): each row by its own weight of the expert, 0 where the row did not pick it; DEST 6, 7 the masks)
+            const uint32_t w1 = read_tile_value(cb_moe_rec, l, rec_w(1) + k);
+            for (uint32_t c = 0; c < cols; c++) {
+                moe_row_scale(2 * c, 2 * c + 1, 6, w, w1);
+            }
         }
         tile_regs_commit();
         tile_regs_wait();

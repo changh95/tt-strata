@@ -808,6 +808,90 @@ def emulate_routing(h: torch.Tensor, router_streams: list, fidelity: str = "HiFi
     return recs, ids
 
 
+
+# ---- R7.1(b): the routing of a verify of R rows (2: the token at p, the draft at p + 1) ---------------------------------------------------
+# Each row routes on its own (its own top ROUTE_K and gate); a chip's MoE cores stream the union of the rows' experts once and scale each
+# row's activation by that row's weight (0 where the row did not pick the expert). The record of R rows (record_rows) generalizes
+# record(): [0] n = the union's experts of this chip, [1 + r] row r's gate, then MOE_MAX R local indices, MOE_MAX R weights per row and
+# MOE_MAX R global ids — R = 1 is record() word for word.
+MOE_MAX = 10                                   # experts of one row on a chip (all of its top 10 at most)
+
+
+def rec_layout(rows: int = 1) -> dict:
+    """the word offsets of a record of `rows` rows: gate(r), ids, w(r), gid, words (record() at rows = 1: 1, 2, 12, 22)"""
+    mx = MOE_MAX * rows
+    ids = 1 + rows
+    return dict(gate=[1 + r for r in range(rows)], ids=ids, w=[ids + mx * (1 + r) for r in range(rows)], gid=ids + mx * (1 + rows),
+                max=mx, words=max(REC_WORDS, -(-(ids + mx * (2 + rows)) // 32) * 32))
+
+
+def union_local(rs: list, chip: int) -> list:
+    """the union of the rows' experts on chip, in order: row 0's in its routing order, then each later row's new ones in its order;
+    per expert (local index, global id, [row r's weight or 0.0])"""
+    out, at = [], {}
+    for r, rt in enumerate(rs):
+        for e, wt in rt.local(chip):
+            if e not in at:
+                at[e] = len(out)
+                out.append([e, e + PER_CHIP * chip, [0.0] * len(rs)])
+            out[at[e]][2][r] = wt
+    return out
+
+
+def record_rows(rs: list, chip: int) -> list[int]:
+    """the routing record of len(rs) rows (rec_layout): record() of rs[0] when there is one row"""
+    lay = rec_layout(len(rs))
+    w = [0] * lay["words"]
+    u = union_local(rs, chip)
+    w[0] = len(u)
+    for r, rt in enumerate(rs):
+        w[lay["gate"][r]] = f32_bits(rt.gate)
+    for k, (e, gid, wts) in enumerate(u):
+        w[lay["ids"] + k], w[lay["gid"] + k] = e, gid
+        for r, wt in enumerate(wts):
+            w[lay["w"][r] + k] = f32_bits(wt) if wt else 0
+    return w
+
+
+def hub_tp_record_rows(entries_rows: list, chip: int) -> list:
+    """a hub's record of R rows from the CHIPS chips' exchange entries per row (entries_rows[r][chip], hub_chip_entry each): per row the
+    global top ROUTE_K, its weights and gate as hub_tp_record, then the union (record_rows' layout)"""
+    rs = []
+    for entries in entries_rows:
+        keys, ids = _merge([(e[:ROUTE_K], e[ROUTE_K:2 * ROUTE_K]) for e in entries], k=ROUTE_K)
+        wb = hub_weight_bits([f32_of_key(k) for k in keys])
+        gb = hub_gate_bits_q16(sum(_s32(e[2 * ROUTE_K]) for e in entries))
+        rs.append(Routing(torch.tensor(ids, dtype=torch.long), torch.zeros(len(ids)), torch.tensor([bits_f32(b) for b in wb]),
+                          bits_f32(gb)))
+    return record_rows(rs, chip)
+
+
+def emulate_routing_rows(hs: torch.Tensor, router_streams: list, fidelity: str = "HiFi2", copy: int = 0) -> tuple:
+    """emulate_routing for a verify of R rows (hs [R, H]): every row through the same units, lists and entries (the kernels keep rows
+    apart: a unit's fp32 tile holds them in its rows 0 .. R - 1); per chip the record of R rows (hub_tp_record_rows) and per row the
+    selected global ids"""
+    per_row = []
+    for h in hs:
+        entries = []
+        for chip in range(CHIPS):
+            parts = [[None] * 4 for _ in range(ROUTER_COLS)]
+            gate_bits = None
+            for role in range(RING):
+                st = router_streams[chip][role][copy * ROUTER_COPY_TILES:(copy + 1) * ROUTER_COPY_TILES]
+                for slot, j in enumerate((2, 3)):
+                    _, t, q = router_unit_of(role, j)
+                    parts[t][q] = router_partial(h, st[slot * ROUTER_KQ:(slot + 1) * ROUTER_KQ], ROUTER_KQ * q, fidelity)
+                if role == GATE_ROLE:
+                    gate_bits = f32_bits(float(router_partial(h, st[2 * ROUTER_KQ:], ROUTER_KQ * chip, fidelity)[0]))
+            slots = [owner_list_words([f32_bits(float(v)) for v in combine_partials(parts[t])], ROUTER_COLS * chip + t)
+                     for t in range(ROUTER_COLS)]
+            slots.append([gate_bits] + [0] * (ROUTE_LIST_WORDS - 1))
+            entries.append(hub_chip_entry(slots))
+        per_row.append(entries)
+    recs = [hub_tp_record_rows(per_row, chip) for chip in range(CHIPS)]
+    ids = [_merge([(e[:ROUTE_K], e[ROUTE_K:2 * ROUTE_K]) for e in entries], k=ROUTE_K)[1] for entries in per_row]
+    return recs, ids
+
 def emulate_shared_stream(h: torch.Tensor, chip_streams: list, gate: float, copy: int = 0, lofi: bool = False) -> torch.Tensor:
     """One chip's shared-expert partial from its bank streams (per role shared_bank_stream()) as the planned kernels compute it: the
     j1 cores' columns (4 blocks [20 K x 2] each), a = bf16(silu(g) * u * gate), then each MoE core's down blocks over the 5 tiles."""

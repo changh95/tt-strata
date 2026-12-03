@@ -672,7 +672,7 @@ void kernel_main() {
                 }
             }
             for (uint32_t k = 0; k < n; k++) {
-                const uint32_t base = w01 + moe_rec[l * kMoeRecWords + 2 + k] * kMoeW01Bytes;
+                const uint32_t base = w01 + moe_rec[l * kMoeRecWords + kRecIds + k] * kMoeW01Bytes;
                 for (uint32_t b = (moe_role & 1) ? 2 : 0; b < 10; b++) {
                     moe.block(bank_id, base + b * kMoeBlock);
                 }
@@ -683,7 +683,7 @@ void kernel_main() {
             mark(l, 2);
             for (uint32_t it = 0; it < 3; it++) {
                 for (uint32_t k = 0; k < n; k++) {
-                    const uint32_t base = w2 + moe_rec[l * kMoeRecWords + 2 + k] * kMoeW2Bytes;
+                    const uint32_t base = w2 + moe_rec[l * kMoeRecWords + kRecIds + k] * kMoeW2Bytes;
                     for (uint32_t b = 2 * it; b < (it < 2 ? 2 * it + 2 : 5); b++) {
                         moe.block(bank_id, base + b * kMoeBlock);
                     }

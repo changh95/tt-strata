@@ -512,8 +512,45 @@ def verify2(ns) -> dict:
         if V:
             w["head"] = head_weights(inp.src, d, V)
         st = State(d, len(inp.gdn_layers), 1, 0, ns.max_pos, zero=True)
-        model = ResidentModel(mesh, d, w, st, layers, interval, lm_head=bool(V), verify=True,
+        moe, mlp_fn = None, None
+        if getattr(ns, "moe", False):
+            # (R7.1(b): every layer's real MoE — the router on device routing each row, the shared expert, the routed experts from the
+            # demo's BF4 cache (--fake: zeroed on device) — instead of the shared expert as SwiGLU; the reference routes each row as the
+            # TP router does: route(q16 weights, math "split" = HiFi2), fn_moe's partials at LoFi)
+            from r3_check import router_inputs
+            pm = M.PackMoe(ns.pack, ns.tier)
+            lays = [pm.layer(i) for i in range(layers)]
+            order = M.live_ring_order(mesh)
+            if ns.fake:
+                moe = router_inputs(mesh, lays, order, None)
+            else:
+                w01, w2 = F.routed_from_cache(mesh, list(range(layers)))
+                shared = [[M.shared_bank_stream(lays, chip, order.index(b)) for b in range(M.RING)] for chip in range(M.CHIPS)]
+                router = [[M.router_bank_stream(lays, order.index(b), chip) for b in range(M.RING)] for chip in range(M.CHIPS)]
+                sh, _ = M.bank_streams_tensor(mesh, shared, ttnn.bfloat8_b)
+                rt, _ = M.bank_streams_tensor(mesh, router, ttnn.bfloat16)
+                moe = dict(w01=w01, w2=w2, shared=sh, router=rt, ring_order=order)
+            w = dict(w, mlp=[])
+
+            def mlp_fn(l, h, x):
+                r = M.route(h, lays[l], q16_weights=True, math="split")
+                y = sum(M.routed_partial(h, lays[l], r, c, True) + M.shared_partial(h, lays[l], r.gate, c, True) for c in range(M.CHIPS))
+                out = x.clone()
+                out[:M.H] += y
+                return out
+        model = ResidentModel(mesh, d, w, st, layers, interval, lm_head=bool(V), verify=True, moe=moe,
                               hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd))
+        # (R7.1: the 1-row decode beside it, the same weights and MoE tensors, fed the accepted tokens only: each verify row must equal
+        # its 1-row step bit for bit — row 0 the step at p, row 1 (an accepted draft) the step at p + 1)
+        one = ResidentModel(mesh, d, w, State(d, len(inp.gdn_layers), 1, 0, ns.max_pos, zero=True), layers, interval,
+                            lm_head=bool(V), moe=moe, hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd))
+        exact = dict(rows=[0, 0], equal=[0, 0])
+
+        def one_step(q):
+            one.step(one.token_state(x0s[q], q, ple_e=es[q] if ple else None))
+            ttnn.synchronize_device(mesh)
+            lg1 = one.logits().reshape(d.n, -1)[:, : d.vocab_chip].reshape(-1) if V else None
+            return one.hc_r(), lg1, (int(one.argmax()) if V else None)
         print(f"verify2: built in {time.time() - t0:.1f} s", flush=True)
         ref = copy.deepcopy(st)
         hc = fn_hc.HcRef(inp.grs, final=inp.final, ple_d3=inp.pd)
@@ -527,7 +564,7 @@ def verify2(ns) -> dict:
             for k in range(2):
                 r_st, r_hc = copy.deepcopy(r_st), copy.deepcopy(r_hc)
                 r_hc.e, r_hc.pos = (es[p + k] if ple else None), p + k
-                o = torch_step(x0s[p + k], d, w, r_st, layers, interval, mm=M.lofi_mm, hc=r_hc, lm_head=bool(V))
+                o = torch_step(x0s[p + k], d, w, r_st, layers, interval, mm=M.lofi_mm, hc=r_hc, lm_head=bool(V), mlp_fn=mlp_fn)
                 states.append(r_st)
                 hcs.append(r_hc)
                 outs.append(torch.cat([lg[: d.vocab_chip] for lg in o[1]]) if V else None)
@@ -549,12 +586,25 @@ def verify2(ns) -> dict:
                 a = 1 if int(am[0]) == ids[p + 1] else 0
             else:
                 a = 1
+            # (bit equality per row against the 1-row decode: every half's R dump, the logits, the argmax)
+            for k in range(1 + a):
+                R1, lg1, am1 = one_step(p + k)
+                eq = dict(R=[bool(torch.equal(R_dev[h, k], R1[h])) for h in range(R1.shape[0])])
+                if V:
+                    eq.update(logits=bool(torch.equal(lg[k], lg1)), argmax=int(am[k]) == am1)
+                ok = all(eq["R"]) and eq.get("logits", True) and eq.get("argmax", True)
+                row[f"bit_equal_row{k}"] = ok if ok else eq
+                exact["rows"][k] += 1
+                exact["equal"][k] += int(ok)
             row["accept"] = a
             res["rows"].append(row)
             print(f"verify2 {json.dumps(row)}", flush=True)
             ref, hc = states[a], hcs[a]
             ring, slot, p, step = ring + 1 + a, slot ^ a, p + 1 + a, step + 1
-        del model
+        res["bit_equal_vs_1row"] = exact
+        print(f"verify2 bit-equal to the 1-row decode: row 0 {exact['equal'][0]}/{exact['rows'][0]}, "
+              f"row 1 {exact['equal'][1]}/{exact['rows'][1]}", flush=True)
+        del model, one
     return res
 
 
@@ -1386,6 +1436,7 @@ def main(argv=None) -> int:
     ap.add_argument("--pack-layers", default="24", help="host-build router-*: the pack layers of the MoE copies")
     ap.add_argument("--grid-x", type=int, default=11, help="host-build / --fake: the fake mesh's logical grid width")
     ap.add_argument("--router", action="store_true", help="timing: R2 D4, the pack layers' router on device (r3_check timing --router's skeleton)")
+    ap.add_argument("--moe", action="store_true", help="verify2: R7.1(b), the layers' real MoE on the 2 rows (router on device, routed experts)")
     ap.add_argument("--qsa", action="store_true", help="device: R4.1, the attention layer is checkpoint layer 3's QSA (dense below 2,048 tokens)")
     ap.add_argument("--max-pos", type=int, default=256, help="device: the State's (and the QSA caches') context")
     ap.add_argument("--vocab", type=int, default=248320, help="r5: the LM head's vocab rows (248,320: all)")

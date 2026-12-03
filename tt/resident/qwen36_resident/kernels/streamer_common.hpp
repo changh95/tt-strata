@@ -229,13 +229,24 @@ constexpr uint32_t cb_moe_rec = 51;     // the routing records, one kMoeRecBytes
 constexpr uint32_t cb_moe_aslice = 52;  // this role's activation tiles of each expert (compute -> writer)
 constexpr uint32_t cb_moe_out = 53;     // this role's kMoeOut output tiles (compute -> writer)
 constexpr uint32_t cb_moe_tmp = 54;     // chip 0: the output before the residual
-constexpr uint32_t cb_moe_zero = 55;    // zero tiles (the writer's)
+constexpr uint32_t cb_moe_zero = 55;    // zero tiles (the writer's); R7.1(b) rows: + the 0 / 1 row masks at kMoeMaskTile, kMoeMaskTile + 1
+constexpr uint32_t kMoeMaskTile = 10;   // (= kMoeOut: the zero tiles before them)
 constexpr uint32_t kMoeEntry = kGateUp;  // the ring CB (bfloat4_b pages) the expert blocks are unpacked through
 constexpr uint32_t kMoeBlockTiles = 40, kMoeBlock = kMoeBlockTiles * 576;  // a block: 23,040 B
 constexpr uint32_t kMoePage = 5760, kMoePages = kMoeBlock / kMoePage;    // read packets (10 tiles)
 constexpr uint32_t kMoeW01Bytes = 10 * kMoeBlock, kMoeW2Bytes = 5 * kMoeBlock;  // one expert's piece in a bank
-constexpr uint32_t kMoeMax = 10, kMoeK = 20, kMoeOut = 10, kMoeRing = 8, kMoeRecWords = 32, kMoeRecBytes = 4 * kMoeRecWords;
-static_assert(!kMoe || (batch == 1 && groups == 1 && !verify && !fc_in && !rows_mode && Ht >= 80), "R3 slice 1: batch 1 decode");
+// tt-strata P1 R7.1(b) (named arg moe_rows): the MoE of a verify of 2 rows (verify_pair: the token at p, the draft at p + 1). Each row
+// routes on its own; a record holds the union of the rows' experts of this chip (kMoeMax: 10 a row), a gate per row and a weight per
+// (row, expert), 0 where the row did not pick the expert (fn_moe.rec_layout / record_rows; one row: record()'s words 1, 2, 12, 22)
+constexpr uint32_t kMoeRows = get_named_compile_time_arg_val("moe_rows");
+constexpr uint32_t kMoeMax = 10 * kMoeRows, kMoeK = 20, kMoeOut = 10, kMoeRing = 8;
+constexpr uint32_t kMoeRecWords = kMoeRows == 1 ? 32 : 96, kMoeRecBytes = 4 * kMoeRecWords;
+constexpr uint32_t kRecGate = 1, kRecIds = 1 + kMoeRows, kRecGid = kRecIds + kMoeMax * (1 + kMoeRows);
+constexpr uint32_t rec_w(uint32_t r) { return kRecIds + kMoeMax * (1 + r); }  // (row r's weights)
+static_assert(kRecGid + kMoeMax <= kMoeRecWords && (kMoeRows == 1 || rec_w(0) == 23), "fn_moe.rec_layout");
+static_assert(!kMoe || ((batch == 1 || (verify_pair && kMoeRows == 2)) && batch == kMoeRows && groups == 1 && (!verify || verify_pair) &&
+                        !fc_in && !rows_mode && Ht >= 80),
+              "R3 slice 1: batch 1 decode; R7.1(b): or a verify of 2 rows");
 // Slice 2 (named arg moe_shared): + the shared expert, this chip's TP/4 slice (5 intermediate columns, bf8, fn_moe.shared_bank_stream):
 // the bank's core j = 1 of roles 0..4 runs column i = its role (gate | up over K: 4 blocks [20 K x 2] through the bf8 entry's CB),
 // a = silu(g) * u * gate (record word 1), one tile to every MoE core at cb_moe_act tile kMoeSharedAct + i; each MoE core's W2 then
@@ -271,7 +282,8 @@ constexpr uint32_t cb_moe_recw = 59;
 constexpr uint32_t kRouteK = 10, kRouteListWords = 2 * kRouteK, kRouterCols = 4, kRouteLocal = kRouterCols + 1, kGateRole = 5;
 constexpr uint32_t kRouterKt = 20, kRouterCopyTiles = 3 * kRouterKt, kRouterTile = 2048, kRouterPage = 4 * kRouterTile;
 constexpr uint32_t kRouterTrid = 8;
-constexpr uint32_t kRouteCnt = 120;  // (the hub's route lists tensor: per local slot its count word, mlp_hub.cpp)
+// (the hub's route lists tensor, mlp_hub.cpp: per local slot kMoeRows lists of kRouteListWords, then their count words at kRouteCnt)
+constexpr uint32_t kRouteSlotWords = kRouteListWords * kMoeRows, kRouteCnt = kMoeRows == 1 ? 120 : 208;
 // (named arg moe_inflight, RESIDENT_MOE_INFLIGHT) expert blocks a MoE core's reader keeps in flight beyond the one it retires (the
 // static stream keeps 2): the expert stream starts only once the record is in, so its latency is not hidden by prefetch
 constexpr uint32_t kMoeInFlight = get_named_compile_time_arg_val("moe_inflight");

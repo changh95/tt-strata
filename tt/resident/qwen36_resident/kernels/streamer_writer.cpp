@@ -316,6 +316,17 @@ void kernel_main() {
         for (uint32_t i = 0; i < kMoeOut * kTileBytes / 4; i++) {
             z[i] = 0;
         }
+        if constexpr (kMoeRows == 2) {
+            // (R7.1(b): the row masks after the zero tiles, for the compute's per-row scale: mask r = 1.0 in row r of both faces —
+            // a [2 x 32] tile is face 0's rows, then face 1's, 32 B a row — 0 elsewhere)
+            volatile tt_l1_ptr uint32_t* m = z + kMoeMaskTile * kTileBytes / 4;
+            for (uint32_t r = 0; r < 2; r++) {
+                for (uint32_t i = 0; i < kTileBytes / 4; i++) {
+                    const uint32_t row = (i * 4 / 32) % 2;  // (32 B rows: face f row q at (2 f + q) 32)
+                    m[r * kTileBytes / 4 + i] = row == r ? 0x3F803F80u : 0u;
+                }
+            }
+        }
         moe_sem_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_moe));
         if (moe_core || shared_core) {
             if constexpr (!kMoeRouter) {
@@ -615,45 +626,51 @@ void kernel_main() {
         const uint32_t tile = get_read_ptr(cb_moe_rout);
         volatile tt_l1_ptr uint32_t* t = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile);
         if (router_kind == kRouterPartner) {
+            // (rows 0 .. kMoeRows - 1 of faces 0 and 1: a face row is 64 B; R7.1(b) a verify of 2 rows sends both)
             const uint32_t dst = cb_base(cb_moe_rpart) + (router_val - 1) * 4096;
-            noc_async_write(tile, get_noc_addr(owner_x, owner_y, dst), 64);
-            noc_async_write(tile + 1024, get_noc_addr(owner_x, owner_y, dst + 1024), 64);
+            noc_async_write(tile, get_noc_addr(owner_x, owner_y, dst), 64 * kMoeRows);
+            noc_async_write(tile + 1024, get_noc_addr(owner_x, owner_y, dst + 1024), 64 * kMoeRows);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(owner_x, owner_y, get_semaphore(sem_rpart)), 1);
         } else {
             volatile tt_l1_ptr uint32_t* list = t + 512;
             uint32_t slot = kRouterCols;
             if (router_kind == kRouterGate) {
-                list[0] = t[0];
+                for (uint32_t q = 0; q < kMoeRows; q++) {  // (row q's partial: face 0 row q, word 0)
+                    list[q] = t[16 * q];
+                }
             } else {
                 slot = router_val;
-                uint32_t r[kRouteK];
-                for (uint32_t i = 0; i < kRouteK; i++) {
-                    r[i] = 0;
-                }
+                // (R7.1(b): a list per row, row q's logits in face 0 / 1 row q: words 16 q .., 256 + 16 q ..)
+                for (uint32_t q = 0; q < kMoeRows; q++) {
+                    uint32_t r[kRouteK];
+                    for (uint32_t i = 0; i < kRouteK; i++) {
+                        r[i] = 0;
+                    }
 #pragma GCC unroll 1
-                for (uint32_t c = 0; c < 32; c++) {
-                    const uint32_t b = c < 16 ? t[c] : t[240 + c];
-                    const uint32_t key = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
-                    uint32_t x = (key & 0xFFFFFFE0u) | (31 - c);
-                    if (x > r[kRouteK - 1]) {
+                    for (uint32_t c = 0; c < 32; c++) {
+                        const uint32_t b = c < 16 ? t[16 * q + c] : t[240 + 16 * q + c];
+                        const uint32_t key = (b & 0x80000000u) ? ~b : (b | 0x80000000u);
+                        uint32_t x = (key & 0xFFFFFFE0u) | (31 - c);
+                        if (x > r[kRouteK - 1]) {
 #pragma GCC unroll 10
-                        for (uint32_t i = 0; i < kRouteK; i++) {
-                            const uint32_t hi = r[i] > x ? r[i] : x;
-                            x = r[i] > x ? x : r[i];
-                            r[i] = hi;
+                            for (uint32_t i = 0; i < kRouteK; i++) {
+                                const uint32_t hi = r[i] > x ? r[i] : x;
+                                x = r[i] > x ? x : r[i];
+                                r[i] = hi;
+                            }
                         }
                     }
-                }
-                const uint32_t id0 = 32 * (kRouterCols * chip + router_val) + 31;
-                for (uint32_t i = 0; i < kRouteK; i++) {
-                    list[i] = r[i];
-                    list[kRouteK + i] = id0 - (r[i] & 31);
+                    const uint32_t id0 = 32 * (kRouterCols * chip + router_val) + 31;
+                    for (uint32_t i = 0; i < kRouteK; i++) {
+                        list[q * kRouteListWords + i] = r[i];
+                        list[q * kRouteListWords + kRouteK + i] = id0 - (r[i] & 31);
+                    }
                 }
             }
             noc_async_write(
-                reinterpret_cast<uint32_t>(list), get_noc_addr(hub_x, hub_y, route_lists + slot * kRouteListWords * 4),
-                kRouteListWords * 4);
+                reinterpret_cast<uint32_t>(list), get_noc_addr(hub_x, hub_y, route_lists + slot * kRouteSlotWords * 4),
+                kRouteSlotWords * 4);
             noc_async_write_barrier();
             noc_semaphore_inc(get_noc_addr(hub_x, hub_y, route_lists + (kRouteCnt + slot) * 4), 1);  // (the slot's own count)
         }
