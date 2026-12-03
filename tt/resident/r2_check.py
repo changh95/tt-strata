@@ -1445,6 +1445,7 @@ def verify3(ns) -> dict:
             from qwen36_resident.model import State
             ref_st = State(d, 0, 1, 0, ns.max_pos, zero=True)
         ctx, ring, slot, prev = None, 0, 0, None
+        saved_h = {}
         for s_ in range(n_steps):
             p = 2 * s_
             row = dict(p=p)
@@ -1486,11 +1487,16 @@ def verify3(ns) -> dict:
                     r_, _, am = fn_mtp.mtp_step(e2[u], h[u], d, mw, ref_st, loaded["w"]["head"])
                     cpu.append(dict(draft=am, residual_rel=round(fn_mtp._rel(dev_res[u], r_.reshape(4, -1)), 5)))
                 row["cpu"] = cpu
+            if getattr(ns, "save_h", None):  # (R7.2: the main's h at p, p + 1, bf16, for fedcmp against a fed run's)
+                saved_h[p], saved_h[p + 1] = h.float().reshape(2, 4, -1).bfloat16()
             ring, slot, prev = ring + 2, slot ^ 1, 1
             res["rows"].append(row)
             if s_ < 4 or s_ % 50 == 0:
                 print(f"verify3 {json.dumps(row)}", flush=True)
         del draft, main
+        if getattr(ns, "save_h", None):
+            pos = sorted(saved_h)
+            torch.save(dict(pos=pos, h=torch.stack([saved_h[q] for q in pos]) if pos else None), ns.save_h)
     # acceptance: d0 of step s (token p + 2) against a1 of step s; d1 (token p + 3) against a0 of step s + 1
     rows = res["rows"]
     cand = []  # (token position q the draft predicts, draft, verifier's token at q)
@@ -1566,7 +1572,13 @@ def verify3_fed(ns) -> dict:
     nothing else. --tok-check K: the first K fed steps also compare both token states with the host's (token_words; the h slices as bf16
     values against the dump's) and the draft record with the draft's argmax. --trace: then the two launches replay as one trace.
     Reports: the records' consistency with the host's commit, the loop's acceptance and tokens a step, the generated tokens against the
-    item's continuation, per step the launch-to-records ms and the host's PLE ms (medians)."""
+    item's continuation, per step the launch-to-records ms and the host's PLE ms (medians).
+    --ref (the reject path's exact check): a second, host-driven draft model (the same weights, experts and LM head) runs the prompt with
+    the fed one, and after the loop the committed rows only — (h_j, t_j+1) for every kept position j, teacher-forced in pairs, h_j the
+    fed main model's own (its R dump at the step that kept j: the bits the main's streamers gave the fed draft) and E from T_E. A row's
+    result depends only on its inputs and the KV history, so with the stale rows of rejected steps handled right every fed draft d' equals
+    the reference's draft for its position, after accepts and after rejects alike; reported with the first difference. --save-h PATH:
+    the h of the committed positions (bf16, {"pos", "h"}) for verify3 --ids-json --save-h's (the main side, fedcmp)."""
     import numpy as np
     import ttnn
     import flashnext as F
@@ -1584,7 +1596,8 @@ def verify3_fed(ns) -> dict:
     fw = fn_mtp.fusion_weights(fn_mtp.MtpSource())
     te = fn_mtp.te_table(src, fw, ns.tier)
     res = dict(mode="verify3-fed", item=ns.item, prompt_len=P, tf_steps=n_tf, fed=n_fed, tok_check=n_chk, trace=bool(ns.trace),
-               te_check=fn_mtp.te_check(src, fw, te, ids[P - 8: P + 8]), checks=[], steps=[])
+               te_check=fn_mtp.te_check(src, fw, te, ids[P - 8: P + 8]), checks=[], steps=[], ref=None)
+    use_ref = bool(getattr(ns, "ref", False))
     print(f"verify3-fed: te_check {json.dumps(res['te_check'])}", flush=True)
     pc = time.perf_counter
 
@@ -1607,6 +1620,10 @@ def verify3_fed(ns) -> dict:
         moe = None if getattr(ns, "fake", False) else fn_mtp.mtp_moe_device(mesh, mw["lay"])
         draft = fn_mtp.mtp_model(mesh, d, mw, loaded["w"]["head"], ns.max_pos, moe=moe, dump=True, fuse=True, embed=emb_q, tok=draft_tok,
                                  feed_peer=main_tok, feed_out=(main.out_t, 64), head_share=main)
+        ref = None
+        if use_ref:  # (the reference draft: host-driven, its own caches; the fed draft's experts and the main's LM head)
+            ref = fn_mtp.mtp_model(mesh, d, mw, loaded["w"]["head"], ns.max_pos, moe=draft.moe if moe is None else moe, fuse=True,
+                                   head_share=main)
         res["build_s"] = round(pc() - t0, 1)
         print(f"verify3-fed: built in {res['build_s']} s", flush=True)
         reg_m = _tok_regions(main, {"x0": 0}, 4 if model_qsa_inplace() else 2)
@@ -1624,6 +1641,8 @@ def verify3_fed(ns) -> dict:
             h = main.hc_r()[-1].float().reshape(2, 4, -1)
             r0_in = torch.cat([h, te[[ids[p + 1], ids[p + 2]]].float()[:, None]], dim=1)
             draft.step(draft.token_state(torch.zeros(2, HIDDEN), [p, p + 1], ring=p, r0=r0_in))
+            if ref is not None:
+                ref.step(ref.token_state(torch.zeros(2, HIDDEN), [p, p + 1], ring=p, r0=r0_in))
             ttnn.synchronize_device(mesh)
             dd0, dd1 = [int(v) for v in draft.argmax()]
             tf_acc.append((p, a0, a1, dd0, dd1))
@@ -1642,6 +1661,8 @@ def verify3_fed(ns) -> dict:
         out_v = ttnn.get_device_tensors(main.out_t)[0]
         bad_rec = 0
         traced = False
+        kept_h = {}  # (--ref / --save-h: position -> the fed main's h there, bf16 [4, 2560], at the step that kept it)
+        fed_d = []  # (the fed drafts: (step, the position drafted, d', the step's accept))
         for k in range(n_fed):
             chk = k < n_chk
             a_ = pc()
@@ -1664,6 +1685,7 @@ def verify3_fed(ns) -> dict:
             b_ = pc()
             accept, a0, a1, pm = (int(v) for v in rec[:4])
             dn, tn, pn = (int(v) for v in rec[16:19])
+            fed_d.append((k, pm + 1, dd, accept))
             seq += [dd, a1] if accept else [a0]
             ok = pm == p and accept == int(a0 == dd) and tn == seq[-1] and pn == p + 1 + accept
             bad_rec += int(not ok)
@@ -1682,6 +1704,11 @@ def verify3_fed(ns) -> dict:
             main.write_ple(main.ple_host(e_))
             res["steps"].append(dict(p=pm, accept=accept, a=[a0, a1], d=dn, ok=ok, ms=round((b_ - a_) * 1e3, 3),
                                      ple_ms=round((c_ - b_) * 1e3, 3), write_ms=round((pc() - c_) * 1e3, 3)))
+            if use_ref or getattr(ns, "save_h", None):  # (after the timed part; the main's dump holds this step's R until the next)
+                hk = main.hc_r()[-1].float().reshape(2, 4, -1).bfloat16()
+                kept_h[pm] = hk[0]
+                if accept:
+                    kept_h[pm + 1] = hk[1]
             if k < 4 or k % 50 == 0:
                 print(f"verify3-fed {json.dumps(res['steps'][-1])}", flush=True)
             if ns.trace and not traced and k + 1 >= n_chk:
@@ -1703,7 +1730,27 @@ def verify3_fed(ns) -> dict:
         ttnn.synchronize_device(mesh)
         if traced:
             ttnn.release_trace(mesh, tid)
-        del draft, main
+        if ref is not None:  # (the committed rows, teacher-forced in pairs from the loop's first position: the reference drafts)
+            ref_d = {}
+            j = P - 1
+            while j + 1 in kept_h and j + 2 < len(seq):
+                r0_in = torch.cat([torch.stack([kept_h[j], kept_h[j + 1]]).float(), te[[seq[j + 1], seq[j + 2]]].float()[:, None]], dim=1)
+                ref.step(ref.token_state(torch.zeros(2, HIDDEN), [j, j + 1], ring=j, r0=r0_in))
+                ttnn.synchronize_device(mesh)
+                ref_d[j + 2], ref_d[j + 3] = [int(v) for v in ref.argmax()]
+                j += 2
+            cmp = [(k_, q, dk, ref_d[q], acc_k) for k_, q, dk, acc_k in fed_d[1:] if q in ref_d]
+            prev = {k_: a_ for k_, _, _, a_ in fed_d}
+            rate = lambda xs: (round(sum(xs) / len(xs), 4), len(xs)) if xs else None  # noqa: E731
+            res["ref"] = dict(rows=len(ref_d), compared=len(cmp), equal=rate([x[2] == x[3] for x in cmp]),
+                              equal_after_accept=rate([x[2] == x[3] for x in cmp if prev.get(x[0] - 1) == 1]),
+                              equal_after_reject=rate([x[2] == x[3] for x in cmp if prev.get(x[0] - 1) == 0]),
+                              first_difference=next(([x[0], x[1], x[2], x[3]] for x in cmp if x[2] != x[3]), None))
+            print(f"verify3-fed ref {json.dumps(res['ref'])}", flush=True)
+        if getattr(ns, "save_h", None):
+            pos = sorted(kept_h)
+            torch.save(dict(pos=pos, h=torch.stack([kept_h[q] for q in pos]) if pos else None), ns.save_h)
+        del draft, main, ref
     gen = seq[P:]
     st = res["steps"]
     med = lambda xs: round(sorted(xs)[len(xs) // 2], 3) if xs else None  # noqa: E731
@@ -2292,6 +2339,8 @@ def main(argv=None) -> int:
     ap.add_argument("--mtp", action="store_true", help="tpot: R7.2 (3), the hub-fed MTP pair's traced K = 1 step (tpot_mtp)")
     ap.add_argument("--alpha", type=float, default=0.77, help="tpot --mtp: the draft acceptance for ms per accepted token (verify3 --fed's)")
     ap.add_argument("--ids-json", help="verify3: teacher-force the stream a verify3 --fed result committed (its own greedy path)")
+    ap.add_argument("--ref", action="store_true", help="verify3 --fed: the exact reference draft over the committed rows (the reject path)")
+    ap.add_argument("--save-h", help="verify3 (--fed): torch file of the main model's h at the (committed) positions, for fedcmp")
     ap.add_argument("--rows", type=int, default=1, choices=(1, 2),
                     help="tpot: R7.1, 2 = the 2-row verify step of the same model, fed the item's stream two tokens a step (K = 1's cost)")
     ap.add_argument("--feed", default="argmax", choices=("argmax", "stream"),
