@@ -389,8 +389,15 @@ void kernel_main() {
             for (uint32_t w = 0; w < 4 * kHcRV * 1024; w++) {
                 r32[w] = 0;
             }
+            // (all but the y view's data, kHcSlice tiny tiles from page kHcYView: the writer copies x0's slice there (hc_ycopy) as soon
+            // as x0 is pushed above, without waiting for these pages, so its copy may land before this loop; zeroing it wiped R's start
+            // (r71w2: R = 0 at the step start). NR = 1 zeroes the views' tails only, below)
             volatile tt_l1_ptr uint32_t* r16w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_hc_r16));
-            for (uint32_t w = 0; w < kHcR16Pages * 512; w++) {
+            constexpr uint32_t kY0 = kHcYView * 512, kY1 = kY0 + kHcSlice * kTileBytes / 4;
+            for (uint32_t w = 0; w < kY0; w++) {
+                r16w[w] = 0;
+            }
+            for (uint32_t w = kY1; w < kHcR16Pages * 512; w++) {
                 r16w[w] = 0;
             }
             volatile tt_l1_ptr uint16_t* r16 = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_write_ptr(cb_hc_r16));

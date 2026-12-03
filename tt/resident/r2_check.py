@@ -591,6 +591,12 @@ def verify2(ns) -> dict:
             # (bit equality per row against the 1-row decode: every half's R dump, the logits, the argmax)
             for k in range(1 + a if one is not None else 0):
                 R1, lg1, am1 = one_step(p + k)
+                # (the 1-row model's own numbers against the same reference: is the 1-row decode right in this process)
+                want = hcs[k].halves()
+                row[f"one_R_rel_row{k}"] = [round(_rel(R1[h], want[h]), 5) for h in range(min(len(want), R1.shape[0]))]
+                if V:
+                    row[f"one_logits_rel_row{k}"] = round(_rel(lg1, outs[k]), 5)
+                    row[f"one_argmax_row{k}"] = [am1, int(outs[k].argmax()), int(lg1.argmax())]
                 eq = dict(R=[bool(torch.equal(R_dev[h, k], R1[h])) for h in range(R1.shape[0])])
                 if V:
                     eq.update(logits=bool(torch.equal(lg[k], lg1)), argmax=int(am[k]) == am1)
