@@ -718,5 +718,17 @@
   "alpha_cross_check": "r72tf-s5: teacher-forced over the fed run's own stream, acceptance at the fed-drafted positions 0.671 vs fed 0.663, fed draft = reference draft 95.3%, after-accept 0.720 / 0.714 and after-reject 0.575 / 0.563 (reference / fed): the fed path keeps acceptance; alpha is text-dependent (0.66-0.79 measured)",
   "thermal": "every run started below 50 C, max 58.9 C, AICLK 1350 MHz",
   "raw": "strata-data/probes/p1/r0/r72tf-s5.*, r72tpm-{1k,32k,131k}.* (queue111)"
+ },
+ "r72_reject_path_exact": {
+  "what": "da5d77b1: verify3 --fed 256 --ref (a host-driven reference draft over the committed rows with the fed main's own h) and --save-h; then verify3 --ids-json over that run's stream with --save-h",
+  "draft_side": "the fed draft equals the reference draft at all 255 compared positions: after an accept 168/168, after a reject 87/87, no first difference",
+  "main_side_h_rel_median": {
+   "row 0 after reject": 0.0222,
+   "row 0 after accept": 0.0233,
+   "row 1 after reject": 0.0233,
+   "row 1 after accept": 0.024
+  },
+  "reading": "no state effect of the reject path on either side (a wrong GDN prev = 0 commit or ring/slot step would show O(0.1-1) after rejects); the ~2% is the 2-row pairing difference",
+  "raw": "strata-data/probes/p1/r0/r72ref-s5.{json,h.pt}, r72tfh-s5.{json,h.pt} (queue112)"
  }
 }
