@@ -255,3 +255,10 @@ work in that phase.
 `ttnn.generic_op`, and the device kernels are C++ sources (`tt/slab/kernels/*.cpp`) that tt-metal compiles at run time, as the resident
 decode's are. There is no host binary or firmware of our own. The engine keeps Strata's engine rules: started by the server as
 `[exe, "--serve", *args]` from the run-config, the line protocol on stdin/stdout, one process, start-up records (ADR-002, ADR-015).
+
+**Amendment, RP1 exit (2026-12-04, after the first device run):** the demo's own slab MoE partial (moe_compute at LoFi, no fp32
+accumulation) is 0.020-0.026 (relative) from the fp32 oracle, so "PCC >= 0.9999, rel <= 1e-2 against the demo's output" cannot pass
+for any kernel more exact than the demo's. The RP1 accuracy gate is instead, per chip on a real slab: ours no further from the fp32
+oracle than the demo's partial (rel and PCC), PCC(ours, demo) >= 0.999, and the kernels against the CPU model of their own arithmetic
+(rel <= 4e-3); then, when it serves, Ref A' agreement, G7 and new records as the acceptance says (owner 2026-12-04: the prompt state may
+differ if the evals pass). The time gate (<= 1.3 ms per layer) is unchanged. Details: `docs/tt/prefill-rp1-slab-moe.md` §10-11.
