@@ -371,6 +371,14 @@ void kernel_main() {
     const uint32_t hub_x = cs ? get_arg_val<uint32_t>(qsa_a + 4) : 0, hub_y = cs ? get_arg_val<uint32_t>(qsa_a + 5) : 0;
     const uint32_t hub_xbuf = cs ? get_arg_val<uint32_t>(qsa_a + 6) : 0;
     volatile tt_l1_ptr uint32_t* selx_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selx));
+    // (R4.3e: kSelTot zero once at the start, then reset bin by bin; its touched bins, kSelTouch)
+    uint8_t* const touch = reinterpret_cast<uint8_t*>(const_cast<uint32_t*>(sel + kSelTouch));
+    uint32_t n_touch = 0, b_hi = 0;
+    if constexpr (kQsa) {
+        for (uint32_t b = 0; b < kBins; b++) {
+            const_cast<uint32_t*>(sel)[kSelTot + b] = 0;
+        }
+    }
     auto qsa_select = [&](uint32_t it, uint32_t l) __attribute__((noinline)) {
         using namespace qsa_xchg;
         volatile tt_l1_ptr uint32_t* msg = sel + kSelMsg;
@@ -394,36 +402,44 @@ void kernel_main() {
         // invalidate, nothing writes them until the next round)
         uint32_t* tot = const_cast<uint32_t*>(sel + kSelTot);
         auto slot = [&](uint32_t w) { return const_cast<const uint32_t*>(sel + kSelHist + w * kSlotW); };
-        auto add = [&](uint32_t at) {
-            for (uint32_t b = 0; b < kBins; b++) {
-                tot[b] = 0;
+        // (R4.3e: tot is zero but for its touched bins; a sum resets those first and notes the ones it touches and the highest)
+        auto bin_add = [&](uint32_t p) {
+            const uint32_t b = p >> 16;
+            if (tot[b] == 0) {
+                touch[n_touch++] = b;
+                b_hi = b > b_hi ? b : b_hi;
             }
+            tot[b] += p & 0xffff;
+        };
+        auto reset = [&]() {
+            for (uint32_t i = 0; i < n_touch; i++) {
+                tot[touch[i]] = 0;
+            }
+            n_touch = b_hi = 0;
+        };
+        auto add = [&](uint32_t at) {
+            reset();
             for (uint32_t w = 0; w < kSelSlots; w++) {
                 const uint32_t* m = slot(w);
                 for (uint32_t i = 0; i < m[0]; i++) {
-                    tot[m[at + i] >> 16] += m[at + i] & 0xffff;
+                    bin_add(m[at + i]);
                 }
             }
         };
         // (R4.3d) tot's nonzero bins into this chip's entry from word `at`; the four chips' entries' bins added into tot
         auto pack = [&](uint32_t at) {
-            uint32_t n = 0;
-            for (uint32_t b = kBins; b-- > 0;) {
-                if (tot[b]) {
-                    ent[at + n++] = (b << 16) | tot[b];
-                }
+            for (uint32_t i = 0; i < n_touch; i++) {
+                ent[at + i] = (uint32_t(touch[i]) << 16) | tot[touch[i]];
             }
-            ent[0] = n;
-            return n;
+            ent[0] = n_touch;
+            return n_touch;
         };
         auto add_x = [&](uint32_t at) {
-            for (uint32_t b = 0; b < kBins; b++) {
-                tot[b] = 0;
-            }
+            reset();
             for (uint32_t c = 0; c < kChips; c++) {
                 const uint32_t* e = xe + c * kXE;
                 for (uint32_t i = 0; i < e[0]; i++) {
-                    tot[e[at + i] >> 16] += e[at + i] & 0xffff;
+                    bin_add(e[at + i]);
                 }
             }
         };
@@ -436,7 +452,7 @@ void kernel_main() {
             add_x(1);
         }
         uint32_t cum = 0, B1 = 0;
-        for (uint32_t b = kBins; b-- > 0;) {
+        for (uint32_t b = b_hi + 1; b-- > 0;) {
             if (cum + tot[b] >= kTopK) {
                 B1 = b;
                 break;
@@ -463,7 +479,7 @@ void kernel_main() {
             add_x(2);
         }
         uint32_t cum2 = 0, B2 = 0;
-        for (uint32_t b = kBins; b-- > 0;) {
+        for (uint32_t b = b_hi + 1; b-- > 0;) {
             if (above1 + cum2 + tot[b] >= kTopK) {
                 B2 = b;
                 break;

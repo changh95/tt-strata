@@ -1736,8 +1736,8 @@ class ResidentModel:
             # (R4.2b, kernels/attn_common.hpp kTopK: the leader's selection buffer (kSelLeadWords, rounded), the workers' receive
             # buffer (kSelWWords), the block list's debug buffer (DRAM, a 512-word page per copy); a participant's scores: its
             # tile rows at most — the 31 chunk workers share (C / 4) / 32 rows)
-            self.qsa_sel_lead_t = l1(  # (R4.3d: + the exchange's areas, attn_common.hpp kSelLeadWords = 12,480)
-                torch.zeros(1, 12480, dtype=torch.int32), lead_grid, [1, 12480], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            self.qsa_sel_lead_t = l1(  # (R4.3d: + the exchange's areas; R4.3e: + the touched bins, attn_common.hpp kSelLeadWords)
+                torch.zeros(1, 12544, dtype=torch.int32), lead_grid, [1, 12544], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             )
             # (R4.3d: the hub's exchange buffer, qsa_xchg::kXWords words, the same address on every chip)
             self.qsa_x_t = (
@@ -2285,8 +2285,9 @@ class ResidentModel:
                     + [cb(62, prep_grid, QID // TILE), cb(63, prep_grid, QID // TILE)]
                     + [cb(34, lead_grid, QID // TILE), cb(35, lead_grid, QID // TILE)]
                     + [cb(36, work_grid, 2), cb(37, work_grid, 1)]
-                    # (R4.2b: a participant's selection scratch — histogram, ids, its scores; raw L1, attn_common.hpp cb_selbuf)
-                    + [cb(39, work_grid, 1, page=4 * 768 + 2 * TILE * self.qsa_sel_rows)]
+                    # (R4.2b: a participant's selection scratch — histogram, ids, its scores; raw L1, attn_common.hpp cb_selbuf; R4.3e:
+                    # the histograms, chains, touched bins: 1,280 words, then per tile row 32 scores, 32 links (uint16), a bitmap word)
+                    + [cb(39, work_grid, 1, page=4 * 1280 + 144 * self.qsa_sel_rows)]
                     if QSA_INPLACE
                     else []
                 ),

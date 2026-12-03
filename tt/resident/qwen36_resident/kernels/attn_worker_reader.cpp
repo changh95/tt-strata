@@ -74,10 +74,25 @@ FORCE_INLINE void fill_bf16(uint32_t addr, bool (*one)(uint32_t, uint32_t), uint
     }
 }
 
+// R4.3e: a bf16 tile whose 32 rows are all alike — column c on (c >> col_bits) & 1 — as word stores (fill_bf16 takes ~1,000 calls)
+FORCE_INLINE void fill_cols_bf16(uint32_t addr, uint32_t col_bits, uint16_t on, uint16_t off) {
+    uint32_t row[16];
+    for (uint32_t c = 0; c < 16; c++) {
+        row[c] = uint32_t((col_bits >> (2 * c)) & 1 ? on : off) | (uint32_t((col_bits >> (2 * c + 1)) & 1 ? on : off) << 16);
+    }
+    volatile tt_l1_ptr uint32_t* m = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+    for (uint32_t f = 0; f < 4; f++) {  // (faces: rows 0-15 / 16-31 by f / 2, columns 0-15 / 16-31 by f % 2; 16 rows of 8 words)
+        for (uint32_t r = 0; r < 16; r++) {
+            for (uint32_t c = 0; c < 8; c++) {
+                m[f * 128 + r * 8 + c] = row[(f & 1) * 8 + c];
+            }
+        }
+    }
+}
+
 uint32_t tail_r;
 uint32_t tail_u;  // (kTailBatched: the user whose placement matrix is being filled)
 uint32_t qsa_r;   // (R4.1b-2: the ring's / the compressed tile's row being filled)
-uint32_t qsa_cols;  // (R4.2c: the valid columns of a mask tile being filled — a chunk worker's count, the tail's bit set)
 
 }  // namespace
 
@@ -389,24 +404,27 @@ void kernel_main() {
         cb_push_back(cb_vrm, Dt);
     };
     // R4.3b: a chunk worker's position tile — rows row0 + r (r < n) at slots slot(r) — whole [V | K] rows, one read each, into cb_kvrm
-    auto kv_tile = [&](uint32_t n, auto row_of) {
+    // (R4.3e: `between` runs after the reads are issued, before their barrier — while they are in flight)
+    auto kv_tile = [&](uint32_t n, auto row_of, auto between) {
         cb_reserve_back(cb_kvrm, 2 * Dt);
         const uint32_t l1 = get_write_ptr(cb_kvrm);
         for (uint32_t r = 0; r < n; r++) {
             const uint8_t noc = dual && (r & 1) ? other_noc : noc_index;
             noc_async_read(qsa_kv.get_noc_addr(row_of(r), 0, noc), l1 + r * kQsaRow, kQsaRow, noc);
         }
+        between();
         noc_async_read_barrier();
         if (dual) {
             noc_async_read_barrier(other_noc);
         }
         cb_push_back(cb_kvrm, 2 * Dt);
     };
+    auto nothing = []() {};
     // (a chunk's tiles from, from + 1, ... of layer copy c: whole position tiles, one at a time)
     auto qsa_tiles = [&](const Chunk& ch, uint32_t c, uint32_t from, uint32_t n) {
         for (uint32_t k = from; k < from + n; k++) {
             const uint32_t row0 = c * copy_stride + (ch.t0 + k * ch.dt) * 32;
-            kv_tile(32, [&](uint32_t r) { return row0 + r; });
+            kv_tile(32, [&](uint32_t r) { return row0 + r; }, nothing);
         }
     };
     // tiles from, from + 1, ... of chunk ch (tile t: row t / banks of bank t % banks; paged: page copy_page +
@@ -488,44 +506,48 @@ void kernel_main() {
                 invalidate_l1_cache();
                 const uint32_t P = tps[0] * 32 + tail_rs[0], tail0 = 32 * tps[0], complete = (P + 1) / 4;
                 if (role == 1) {
-                    // its listed blocks below the tail tile: eligible entry e to worker e % 31 (the list ascending)
-                    uint32_t ids[kTopK / kChunkWorkers + 1], m = 0, e = 0;
-                    for (uint32_t k = 0; k < kTopK; k++) {
-                        const uint32_t b = qsa_list[k];
-                        if (4 * b >= tail0) {
-                            continue;
-                        }
-                        if (e++ % kChunkWorkers == w) {
-                            ids[m++] = b;
-                        }
+                    // its listed blocks below the tail tile: eligible entry e to worker e % 31 — the list ascending, the eligible
+                    // entries are its first E (R4.3e: worker w's are entries w, w + 31, ..., not a scan of all 512 with a remainder each)
+                    uint32_t ids[kTopK / kChunkWorkers + 1], m = 0, E = kTopK;
+                    while (E > 0 && 4 * qsa_list[E - 1] >= tail0) {
+                        E--;
+                    }
+                    for (uint32_t e = w; e < E; e += kChunkWorkers) {
+                        ids[m++] = qsa_list[e];
                     }
                     const uint32_t nt = (4 * m + 31) / 32;
-                    cb_reserve_back(cb_mask, 2);
-                    qsa_cols = 4 * m - 32 * (nt - 1);
-                    fill_bf16(get_write_ptr(cb_mask), [](uint32_t, uint32_t col) { return col < qsa_cols; }, 0, 0xff80);
-                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_mask) + kTile)[0] = nt;
-                    cb_push_back(cb_mask, 2);
+                    // (R4.3e: the mask — the last tile's valid columns, the tile count — made while the first tile's reads are in flight)
+                    auto mask = [&]() {
+                        cb_reserve_back(cb_mask, 2);
+                        const uint32_t cols = 4 * m - 32 * (nt - 1);
+                        fill_cols_bf16(get_write_ptr(cb_mask), cols >= 32 ? 0xffffffffu : (1u << cols) - 1, 0, 0xff80);
+                        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_mask) + kTile)[0] = nt;
+                        cb_push_back(cb_mask, 2);
+                    };
                     for (uint32_t t = 0; t < nt; t++) {
                         // (8 blocks a position tile: row 4 j + r <- row r of block ids[8 t + j])
                         const uint32_t base = (l % copies) * copy_stride, rows = 4 * m - 32 * t < 32 ? 4 * m - 32 * t : 32;
-                        kv_tile(rows, [&](uint32_t r) { return base + 4 * ids[8 * t + r / 4] + r % 4; });
+                        if (t == 0) {
+                            kv_tile(rows, [&](uint32_t r) { return base + 4 * ids[8 * t + r / 4] + r % 4; }, mask);
+                        } else {
+                            kv_tile(rows, [&](uint32_t r) { return base + 4 * ids[8 * t + r / 4] + r % 4; }, nothing);
+                        }
+                    }
+                    if (nt == 0) {
+                        mask();
                     }
                     mark(l, 7);
                 } else {
-                    // the tail: its tile's listed blocks and the open rows 4 complete .. P
+                    // the tail: its tile's listed blocks — the list's last entries (ascending) — and the open rows 4 complete .. P
                     uint32_t bits = 0;
-                    for (uint32_t k = 0; k < kTopK; k++) {
-                        const uint32_t b = qsa_list[k];
-                        if (4 * b >= tail0) {
-                            bits |= 0xFu << (4 * b - tail0);
-                        }
+                    for (uint32_t k = kTopK; k-- > 0 && 4 * qsa_list[k] >= tail0;) {
+                        bits |= 0xFu << (4 * qsa_list[k] - tail0);
                     }
                     for (uint32_t p = 4 * complete; p <= P; p++) {
                         bits |= 1u << (p - tail0);
                     }
-                    qsa_cols = bits;
                     cb_reserve_back(cb_mask, 1);
-                    fill_bf16(get_write_ptr(cb_mask), [](uint32_t, uint32_t col) { return ((qsa_cols >> col) & 1) != 0; }, 0, 0xff80);
+                    fill_cols_bf16(get_write_ptr(cb_mask), bits, 0, 0xff80);
                     cb_push_back(cb_mask, 1);
                 }
                 return;

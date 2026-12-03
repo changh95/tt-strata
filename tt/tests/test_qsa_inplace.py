@@ -373,3 +373,178 @@ def test_the_chip_split_selection_is_the_lowest_index_top_512(case):
     if case == "boundary_ties":
         b = slots[2][0][0]
         assert min(x for x in got if x >= b - 300) == b - 300 and any(x >= b for x in got)
+
+
+class _Participant:
+    """R4.3e attn_worker_writer.cpp in Python: a participant's histogram, touched bins and per-bin chains built as its scores arrive
+    (sel_add); round 1 the touched bins in touch order; round 2 the count above B1 from the histogram and bin B1's chain's low bytes;
+    round 3 the bins above B1 and bin B1's chain (from the highest index down: the ties beyond the quota skipped first) into a bitmap,
+    read out ascending"""
+
+    def __init__(self, bits, block0=0):
+        self.bits, self.block0 = bits, block0
+        self.h1, self.last, self.t1, self.nx = {}, {}, [], {}
+        for k, s in enumerate(bits):
+            b = s >> 8
+            if not self.h1.get(b):
+                self.t1.append(b)
+            self.h1[b] = self.h1.get(b, 0) + 1
+            self.nx[k], self.last[b] = self.last.get(b), k
+
+    def chain(self, b):
+        k = self.last.get(b)
+        while k is not None:
+            yield k
+            k = self.nx[k]
+
+    def round1(self):
+        return [(b << 16) | self.h1[b] for b in self.t1]
+
+    def round2(self, B1):
+        self.B1, self.h2, self.t2 = B1, {}, []
+        for k in self.chain(B1):
+            lo = self.bits[k] & 0xFF
+            if not self.h2.get(lo):
+                self.t2.append(lo)
+            self.h2[lo] = self.h2.get(lo, 0) + 1
+        gt1 = sum(self.h1[b] for b in self.t1 if b > B1)
+        return gt1, [(b << 16) | self.h2[b] for b in self.t2]
+
+    def round3(self, T, quota):
+        B1, B2, bitmap = self.B1, T & 0xFF, 0
+        for b in self.t1:
+            if b > B1:
+                for k in self.chain(b):
+                    bitmap |= 1 << k
+        skip = self.h2.get(B2, 0) - quota
+        assert skip >= 0
+        for k in self.chain(B1):
+            lo = self.bits[k] & 0xFF
+            if lo == B2 and skip > 0:
+                skip -= 1
+            elif lo >= B2:
+                bitmap |= 1 << k
+        return [self.block0 + k for k in range(len(self.bits)) if bitmap >> k & 1]
+
+
+def _select_r43e(bits, slots, K=512):
+    """R4.3e: the leader's sums over the participants' messages (touched bins, scans from the highest touched bin), its quotas and
+    offsets; each participant's round 3 at its offset"""
+    parts = [_Participant(bits[a:b], a) for a, b in slots]
+
+    def total(msgs):
+        tot = {}
+        for m in msgs:
+            for p in m:
+                tot[p >> 16] = tot.get(p >> 16, 0) + (p & 0xFFFF)
+        return tot
+
+    tot = total(p.round1() for p in parts)
+    cum, B1 = 0, None
+    for b in range(max(tot), -1, -1):
+        if cum + tot.get(b, 0) >= K:
+            B1 = b
+            break
+        cum += tot.get(b, 0)
+    above1 = cum
+    msgs2 = [p.round2(B1) for p in parts]
+    tot = total(m for _, m in msgs2)
+    cum2, B2 = 0, None
+    for b in range(max(tot), -1, -1):
+        if above1 + cum2 + tot.get(b, 0) >= K:
+            B2 = b
+            break
+        cum2 += tot.get(b, 0)
+    need, off, T, out = K - (above1 + cum2), 0, (B1 << 8) | B2, []
+    for p, (gt1, m) in zip(parts, msgs2):
+        g = gt1 + sum(x & 0xFFFF for x in m if (x >> 16) > B2)
+        ties = sum(x & 0xFFFF for x in m if (x >> 16) == B2)
+        q = min(ties, need)
+        need -= q
+        part = p.round3(T, q)
+        assert len(part) == g + q and len(out) == off
+        out += part
+        off += g + q
+    return out
+
+
+@pytest.mark.parametrize("case", ["random", "zeros", "plateau", "one_bin", "tail_ties"])
+@pytest.mark.parametrize("P", [2100, 40 * 1024 + 37, 262143])
+def test_the_participants_chains_give_the_lowest_index_top_512(case, P):
+    """R4.3e: the histogram / chain participants (and the leader's touched-bin sums) give exactly fn_qsa.select(tie='low'), with the
+    single-chip slots and the chip-split's, including all ties in one bin and ties that run past a slot's end"""
+    import fn_qsa as Q
+    complete = (P + 1) // 4
+    g = torch.Generator().manual_seed(1000 * ["random", "zeros", "plateau", "one_bin", "tail_ties"].index(case) + P % 997)
+    sc = torch.relu(torch.randn(complete, generator=g)).bfloat16()
+    if case == "zeros":
+        sc[torch.randperm(complete, generator=g)[: complete - 300]] = 0
+    if case == "plateau":
+        sc[torch.randperm(complete, generator=g)[:900]] = torch.tensor(0.75).bfloat16()
+    if case == "one_bin":  # (every score in one high-byte bin: B1's chain is everything)
+        sc = (1.0 + torch.randint(0, 128, (complete,), generator=g) / 128.0).bfloat16()
+    if case == "tail_ties":  # (the top ties in the last slots only)
+        sc = (0.01 * torch.rand(complete, generator=g)).bfloat16()
+        sc[-700:] = torch.tensor(1.0).bfloat16()
+    bits = [int(x) & 0xFFFF for x in sc.view(torch.int16).tolist()]
+    want = sorted(Q.select(sc.float(), complete, tie="low").tolist())
+    Rw = (P // 4) // 32
+    one = [(32 * (w * Rw // 31), 32 * ((w + 1) * Rw // 31)) for w in range(31)] + [(32 * Rw, complete)]
+    assert _select_r43e(bits, one) == want
+    if complete > 8192:
+        flat = [s for sl in _slots_cs(P) for s in sl]
+        assert _select_r43e(bits, flat) == want
+
+
+@pytest.mark.parametrize("P", [2100, 2111, 40 * 1024 + 37, 262143])
+def test_a_chunk_workers_listed_blocks_are_entries_w_w31_of_the_eligible_prefix(P):
+    """R4.3e attn_worker_reader.cpp: worker w's blocks — the list's eligible entries (below the tail tile) e with e % 31 == w — are the
+    entries w, w + 31, ... of the list's first E (ascending: the tail tile's blocks last); the tail's are the entries from the end"""
+    complete, tail0 = (P + 1) // 4, 32 * (P // 32)
+    g = torch.Generator().manual_seed(P)
+    for trial in range(20):
+        lst = sorted(torch.randperm(complete, generator=g)[:512].tolist())
+        if trial % 2:  # (the tail tile's complete blocks all listed)
+            tb = [b for b in range(complete) if 4 * b >= tail0]
+            lst = sorted(set(lst[: 512 - len(tb)]) | set(tb))
+            lst = (lst + sorted(set(range(complete)) - set(lst))[: 512 - len(lst)])
+            lst = sorted(lst)
+        assert len(lst) == 512 and lst == sorted(lst)
+        E = 512
+        while E > 0 and 4 * lst[E - 1] >= tail0:
+            E -= 1
+        for w in range(31):
+            old, e = [], 0
+            for b in lst:
+                if 4 * b >= tail0:
+                    continue
+                if e % 31 == w:
+                    old.append(b)
+                e += 1
+            assert old == [lst[k] for k in range(w, E, 31)]
+            assert len(old) <= 512 // 31 + 1
+        bits_old = sum(0xF << (4 * b - tail0) for b in lst if 4 * b >= tail0)
+        bits_new, k = 0, 511
+        while k >= 0 and 4 * lst[k] >= tail0:
+            bits_new |= 0xF << (4 * lst[k] - tail0)
+            k -= 1
+        assert bits_old == bits_new
+
+
+@pytest.mark.parametrize("cols", [0x1, 0xF, 0xFFFF, 0xFFFFFFFF, 0x80000001, 0x0F0F00F0])
+def test_the_column_mask_tile_is_fill_bf16s(cols):
+    """R4.3e fill_cols_bf16 (16 words a row pattern, 4 faces x 16 rows x 8 words) writes the tile fill_bf16 did for a row-independent
+    column predicate: element (row, col) at ((row / 16) 2 + col / 16) 256 + (row % 16) 16 + col % 16"""
+    on, off = 0, 0xFF80
+    old = [0] * 1024
+    for row in range(32):
+        for col in range(32):
+            old[((row // 16) * 2 + col // 16) * 256 + (row % 16) * 16 + col % 16] = on if (cols >> col) & 1 else off
+    row = [(on if (cols >> (2 * c)) & 1 else off) | ((on if (cols >> (2 * c + 1)) & 1 else off) << 16) for c in range(16)]
+    words = [0] * 512
+    for f in range(4):
+        for r in range(16):
+            for c in range(8):
+                words[f * 128 + r * 8 + c] = row[(f & 1) * 8 + c]
+    new = [h for wd in words for h in (wd & 0xFFFF, wd >> 16)]
+    assert new == old

@@ -420,7 +420,8 @@ constexpr uint32_t kMsgB1 = 0, kMsgT = 1, kMsgQuota = 2, kMsgOff = 2 + kSelSlots
 constexpr bool kQsaCs = kQsa && get_named_compile_time_arg_val("qsa_cs") != 0;
 constexpr uint32_t sem_selx = get_named_compile_time_arg_val("sem_selx");
 constexpr uint32_t kSelX = (kSelMsg + kMsgWords + 15) & ~15u, kSelEnt = kSelX + 4 * 528, kSelFull = kSelEnt + 528;
-constexpr uint32_t kSelLeadWords = kSelFull + kTopK;
+// R4.3e: the leader's touched bins of kSelTot (uint8, in touch order: only those are reset, the scans start at the highest)
+constexpr uint32_t kSelTouch = kSelFull + kTopK, kSelLeadWords = kSelTouch + kBins / 4;
 constexpr uint32_t kSelWList = 256, kSelWWords = kSelWList + kTopK;
 constexpr uint32_t cb_selbuf = 39;
 static_assert(!kQsa || kChunkWorkers + 1 == kSelSlots, "R4.2b: 31 chunk workers and the tail");
@@ -444,7 +445,16 @@ constexpr uint32_t kKvStride = kQsa ? 2 * Dt : Dt;  // (a chunk worker's KV tile
 constexpr uint32_t kKBase = kQsa ? Dt : 0;          // (its K tiles' offset in a position tile)
 constexpr uint32_t cb_vv = kQsa ? cb_k : cb_v;      // (the CB its V tiles are in)
 FORCE_INLINE bool qsa_sparse(uint32_t complete) { return complete > kTopK; }
-constexpr uint32_t kSelBufIds = kBins, kSelBufScores = kBins + kTopK;  // (words)
+// R4.3e (kQsa): a participant's cb_selbuf (words): its round-1 histogram (256) | the message out (512) | its round-2 histogram (256)
+// | per high-byte bin the bin's last score index (uint16, 0xffff none: 128) | the touched high bins, then low bins, in touch order
+// (uint8, 64 + 64) | its scores (uint16, 32 a tile row), then their chain links (uint16: the bin's previous index), then one bitmap
+// word a tile row (round 3's picks). The histogram and the chains are built as the score tiles arrive (the writer copies row 0 of
+// each anyway, while compute makes the next): rounds 2 and 3 walk only bin B1's chain and the bins above it, not every score
+// (three passes over ~2,100 scores a worker cost ~140 us a layer at 262K, R4.3a on T2)
+constexpr uint32_t kSelBufIds = kBins, kSelBufH2 = kSelBufIds + kTopK, kSelBufLast = kSelBufH2 + kBins,
+                   kSelBufT1 = kSelBufLast + kBins / 2, kSelBufT2 = kSelBufT1 + kBins / 4, kSelBufScores = kSelBufT2 + kBins / 4;
+constexpr uint32_t kSelNone = 0xffff;
+static_assert(kSelBufScores == 1280, "model.py cb 39's page: 4 x 1280 + 144 a tile row");
 static_assert(
     !kQsa || (batch == 1 && !verify && groups == 1 && !packed && !kAttnPipe && !kKRot && !kKRtn && !kVBfp2 &&
               kTails == 1 && kKvTile == 2048 && kVTile == 2048),

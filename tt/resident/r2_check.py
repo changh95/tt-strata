@@ -1000,6 +1000,7 @@ def timing(ns) -> dict:
 def qsa_timeline(model, tick_us: float) -> dict:
     """R4.2a / b: the attention workers' per-layer words (kernels/attn_common.hpp kTsW) as medians over chips and layers 1.., in us after
     q's arrival ([1]): the compressed rows read ([4], chunk workers with rows), the scores written ([5]), the selection done ([6]), the
+    listed KV tiles read (R4.3e readout: [7], a chunk worker's reader after its last tile's barrier), the global row max in ([2]), the
     partial sent ([3]) — per kind: the chunk workers, the last chunk worker, the tail. Marks a core did not write (0) and spans that
     belong to another layer (negative) are left out."""
     import statistics
@@ -1008,7 +1009,7 @@ def qsa_timeline(model, tick_us: float) -> dict:
     out = {}
     for name, sel in (("chunk", list(range(W - 1))), ("chunk_last", [W - 2]), ("tail", [W - 1])):
         row = {}
-        for key, a in dict(comp_read=4, scores=5, selection=6, partial=3).items():
+        for key, a in dict(comp_read=4, scores=5, selection=6, kv_read=7, row_max=2, partial=3).items():
             v = []
             for c in range(n):
                 for w in sel:

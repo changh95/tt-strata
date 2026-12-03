@@ -188,67 +188,120 @@ void kernel_main() {
     volatile tt_l1_ptr uint16_t* sel_sc = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(sel_hist + kSelBufScores);
     volatile tt_l1_ptr uint32_t* selw_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selw));
     uint32_t sel_it = 0;
+    // R4.3e (attn_common.hpp kSelBufH2 ..): the scratch's histograms, chains, touched bins and bitmap; zero (and no chains) at the
+    // start, each kept so after a layer by resetting only what it touched
+    uint32_t* const h1 = const_cast<uint32_t*>(sel_hist);
+    uint32_t* const h2 = h1 + kSelBufH2;
+    uint16_t* const sel_last = reinterpret_cast<uint16_t*>(h1 + kSelBufLast);
+    uint8_t* const t1 = reinterpret_cast<uint8_t*>(h1 + kSelBufT1);
+    uint8_t* const t2 = reinterpret_cast<uint8_t*>(h1 + kSelBufT2);
+    uint16_t* const nx = const_cast<uint16_t*>(sel_sc) + 32 * qsa_n;
+    uint32_t* const bits = h1 + kSelBufScores + 32 * qsa_n;
+    uint32_t n1 = 0, n2 = 0;
+    if constexpr (kQsa) {
+        for (uint32_t b = 0; b < kBins; b++) {
+            h1[b] = 0;
+            h2[b] = 0;
+            sel_last[b] = kSelNone;
+        }
+        for (uint32_t j = 0; j < qsa_n; j++) {
+            bits[j] = 0;
+        }
+    }
+    // (score k of this participant, its bf16 bits s: into the round-1 histogram and its bin's chain)
+    auto sel_add = [&](uint32_t k, uint32_t s) {
+        const uint32_t b = s >> 8, c = h1[b];
+        if (c == 0) {
+            t1[n1++] = b;
+        }
+        h1[b] = c + 1;
+        nx[k] = sel_last[b];
+        sel_last[b] = k;
+    };
     auto qsa_select = [&](uint32_t it, uint32_t block0, uint32_t valid) {
         const uint64_t lead_sem = get_noc_addr(lx, ly, get_semaphore(sem_sel));
         const uint64_t lead_slot = get_noc_addr(lx, ly, sel_lead + 4 * (kSelHist + sel_slot * kSlotW));
         // (R4.3a: this RISC's own scratch, read and written plainly — only the leader's message is NOC-written)
-        uint32_t* hist = const_cast<uint32_t*>(sel_hist);
-        uint32_t* out = hist + kSelBufIds;  // (the sparse message, kSlotW words)
+        uint32_t* out = h1 + kSelBufIds;  // (the sparse message, kSlotW words)
         const uint16_t* sc = const_cast<const uint16_t*>(sel_sc);
-        auto send = [&](uint32_t at) {  // (the nonzero bins, high to low, after `at` header words; then to the leader)
-            uint32_t n = 0;
-            for (uint32_t b = kBins; b-- > 0;) {
-                if (hist[b]) {
-                    out[at + n++] = (b << 16) | hist[b];
-                }
+        // (the touched bins' counts — in touch order; the leader's sums do not depend on it — after `at` header words; to the leader)
+        auto send = [&](const uint8_t* t, uint32_t n, const uint32_t* h, uint32_t at) {
+            for (uint32_t i = 0; i < n; i++) {
+                out[at + i] = (uint32_t(t[i]) << 16) | h[t[i]];
             }
             out[0] = n;
             noc_async_write(reinterpret_cast<uint32_t>(out), lead_slot, (4 * (at + n) + 15) & ~15u);
             noc_async_write_barrier();
             noc_semaphore_inc(lead_sem, 1);
         };
-        // round 1: the high bytes
-        for (uint32_t b = 0; b < kBins; b++) {
-            hist[b] = 0;
-        }
-        for (uint32_t k = 0; k < valid; k++) {
-            hist[sc[k] >> 8]++;
-        }
-        send(1);
+        // round 1: the high bytes (the histogram is already built)
+        send(t1, n1, h1, 1);
         noc_semaphore_wait_min(selw_sem, 3 * it + 1);
         invalidate_l1_cache();
         const uint32_t B1 = sel_msg[kMsgB1];
-        // round 2: the low bytes within B1, and the count above B1
-        for (uint32_t b = 0; b < kBins; b++) {
-            hist[b] = 0;
-        }
+        // round 2: the count above B1 (from the histogram), the low bytes of bin B1's chain
         uint32_t gt1 = 0;
-        for (uint32_t k = 0; k < valid; k++) {
-            const uint32_t h = sc[k] >> 8;
-            if (h == B1) {
-                hist[sc[k] & 0xff]++;
+        for (uint32_t i = 0; i < n1; i++) {
+            gt1 += t1[i] > B1 ? h1[t1[i]] : 0;
+        }
+        for (uint32_t k = sel_last[B1]; k != kSelNone; k = nx[k]) {
+            const uint32_t lo = sc[k] & 0xff, c = h2[lo];
+            if (c == 0) {
+                t2[n2++] = lo;
             }
-            gt1 += h > B1 ? 1 : 0;
+            h2[lo] = c + 1;
         }
         out[1] = gt1;
-        send(2);
+        send(t2, n2, h2, 2);
         noc_semaphore_wait_min(selw_sem, 3 * it + 2);
         invalidate_l1_cache();
-        // round 3: the blocks above T, then the first `quota` at T, ascending, into the leader's list at this slot's offset
-        const uint32_t T = sel_msg[kMsgT];
-        uint32_t quota = sel_msg[kMsgQuota + sel_slot];
+        // round 3: the blocks above T — the bins above B1, bin B1's low bytes above B2 — and the first `quota` at T (the chains run
+        // from the highest index down: the slot's other ties at T, the highest ones, are skipped first) into the bitmap; then the
+        // bitmap's indices, ascending, into the leader's list at this slot's offset
+        const uint32_t T = sel_msg[kMsgT], B2 = T & 0xff;
+        const uint32_t quota = sel_msg[kMsgQuota + sel_slot];
         const uint32_t off = sel_msg[kMsgOff + sel_slot];
-        uint32_t m = 0;
-        for (uint32_t k = 0; k < valid; k++) {
-            const uint32_t sk = sc[k];
-            if (sk > T || (sk == T && quota > 0)) {
-                quota -= sk == T ? 1 : 0;
-                noc_inline_dw_write(get_noc_addr(lx, ly, sel_lead + 4 * (kSelList + off + m)), block0 + k);
-                m++;
+        for (uint32_t i = 0; i < n1; i++) {
+            if (t1[i] > B1) {
+                for (uint32_t k = sel_last[t1[i]]; k != kSelNone; k = nx[k]) {
+                    bits[k >> 5] |= 1u << (k & 31);
+                }
             }
+        }
+        uint32_t skip = h2[B2] - quota;
+        for (uint32_t k = sel_last[B1]; k != kSelNone; k = nx[k]) {
+            const uint32_t lo = sc[k] & 0xff;
+            if (lo == B2 && skip > 0) {
+                skip--;
+            } else if (lo >= B2) {
+                bits[k >> 5] |= 1u << (k & 31);
+            }
+        }
+        uint32_t m = 0;
+        for (uint32_t j = 0; j < (valid + 31) / 32; j++) {
+            uint32_t wd = bits[j];
+            if (wd == 0) {
+                continue;
+            }
+            bits[j] = 0;
+            do {
+                const uint32_t e = __builtin_ctz(wd);  // (Zbb ctz on tt-bh)
+                noc_inline_dw_write(get_noc_addr(lx, ly, sel_lead + 4 * (kSelList + off + m)), block0 + 32 * j + e);
+                m++;
+                wd &= wd - 1;
+            } while (wd);
         }
         noc_async_write_barrier();
         noc_semaphore_inc(lead_sem, 1);
+        // (the next layer's: the touched bins zero again, their chains ended)
+        for (uint32_t i = 0; i < n1; i++) {
+            h1[t1[i]] = 0;
+            sel_last[t1[i]] = kSelNone;
+        }
+        for (uint32_t i = 0; i < n2; i++) {
+            h2[t2[i]] = 0;
+        }
+        n1 = n2 = 0;
     };
     // the tail: the ring and the compressed tile row its compute updated, written back whole
     auto qsa_ring_comp = [&](uint32_t l, uint32_t u) {
@@ -281,14 +334,21 @@ void kernel_main() {
             T = get_arg_val<uint32_t>(tail_args + 1);
         }
         const InterleavedAddrGen<true> dbg_g{.bank_base_address = dbg, .page_size = kTile};
+        // (R4.2b: this participant's first block and how many of its blocks are complete)
+        const uint32_t block0 = 32 * qsa_r0;
+        const uint32_t valid = role >= 2 ? (qsa_n ? qsa_complete - block0 : 0) : 32 * qsa_n;
         for (uint32_t j = qsa_r0; j < qsa_r0 + qsa_n; j++) {
             cb_wait_front(cb_scores, 1);
-            // (R4.2b: the tile row's 32 scores — row 0: faces 0 / 1, row 0 — kept for the selection; packer-written)
+            // (R4.2b: the tile row's 32 scores — row 0: faces 0 / 1, row 0 — kept for the selection; packer-written; R4.3e: each
+            // complete block's also into the histogram and its bin's chain)
             invalidate_l1_cache();
             volatile tt_l1_ptr uint16_t* t = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(get_read_ptr(cb_scores));
-            for (uint32_t e = 0; e < 16; e++) {
-                sel_sc[(j - qsa_r0) * 32 + e] = t[e];
-                sel_sc[(j - qsa_r0) * 32 + 16 + e] = t[256 + e];
+            for (uint32_t e = 0; e < 32; e++) {
+                const uint32_t k = (j - qsa_r0) * 32 + e, s_ = t[e < 16 ? e : 256 + e - 16];
+                sel_sc[k] = s_;
+                if (k < valid) {
+                    sel_add(k, s_);
+                }
             }
             if (dbg) {
                 noc_async_write(get_read_ptr(cb_scores), dbg_g.get_noc_addr(c * T + j), kTile);
@@ -300,9 +360,7 @@ void kernel_main() {
             ts[l * kTsW + 5] = *clk;
         }
         if (qsa_complete > kTopK) {
-            // (R4.2b: this participant's part of the top-512 of the layer; block0, valid: its first block and how many are complete)
-            const uint32_t block0 = 32 * qsa_r0;
-            const uint32_t valid = role >= 2 ? (qsa_n ? qsa_complete - block0 : 0) : 32 * qsa_n;
+            // (R4.2b: this participant's part of the top-512 of the layer)
             qsa_select(sel_it++, block0, valid);
             if (ts_addr) {
                 ts[l * kTsW + 6] = *clk;
