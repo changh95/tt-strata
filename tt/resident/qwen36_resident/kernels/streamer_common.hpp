@@ -431,6 +431,13 @@ constexpr bool kPleDebug = get_named_compile_time_arg_val("ple_debug") != 0;
 // stage j % 6 of branch 0 (0 x_in, 1 Rs_0, 2 g_0 R16_0,j, 3 W_0, 4 W_0 after cb_hc_S, 5 G_0). (Mode 2, the L / O / S_i dump from L1
 // that found r71lo's stale unpack geometry, is in tt-strata deb11602.)
 constexpr uint32_t kHcProbe = get_named_compile_time_arg_val("hc_probe");
+// (P1 R7.2, named arg hc_r0: the MTP draft model) the step starts from a residual of its own per branch — the MTP's input fusion —
+// instead of x0 on every branch: the token state holds R0 as 4 vectors (branch b at kTokX0 + b Ht tiles, x0's layout); the reader puts
+// each branch's chip slice into cb_hc_r0 (kHcRV pages a branch, the y view's layout: kHcSlice tiles, then zeros) and the first write takes
+// R_b from there (streamer_compute.cpp hc_write). CB 37: the PLE's e (no PLE in the draft model) / the row groups' (one group)
+constexpr bool kHcR0 = kHc && get_named_compile_time_arg_val("hc_r0") != 0;
+constexpr uint32_t cb_hc_r0 = 37;
+static_assert(!kHcR0 || (!kPle && groups == 1 && kNR > 1), "R7.2: the draft model — no PLE, one group, a verify of 2 rows");
 // (R7.1(a): a verify step's conv ring has 16 slots, position mod 16 — rejected rows never overwrite a slot the next step reads;
 // fn_hcb.PLE_RING)
 constexpr uint32_t kPleSeg0 = 80, kPleRr0 = 88, kPleRing = verify ? 16 : 9;

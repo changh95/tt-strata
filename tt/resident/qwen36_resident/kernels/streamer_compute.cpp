@@ -1097,6 +1097,11 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
     cb_wait_front(cb_x, Ht);
     cb_wait_front(cb_hc_tok, 1);
     if constexpr (kNR > 1) {
+        // (R7.2, kHcR0: the draft model's first write takes branch b from cb_hc_r0's pages b kHcRV .. instead of the y view)
+        const bool r0 = kHcR0 && first;
+        if (r0) {
+            cb_wait_front(cb_hc_r0, 4 * kHcRV);
+        }
         // (R7.1(a)) per branch b: Av_b = sum_u a_u,b U_u (DEST 0: row R of the view a_{R % NR, b}; a[4 u + b]), then per view w of its
         // kHcRV: R_b,w += Av_b . Y_w (DEST 1 + w the product, 1 + kHcRV + w R), packed to both state views; first: R_b,w = Y_w.
         // (R7.2 speed: one acquire a branch, Av_b once for its views, the copies and ops grouped by kind — one init each; the same
@@ -1119,8 +1124,15 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
                 }
                 hc_copy_from(cb_hc_r16);
             }
-            for (uint32_t w = 0; w < kHcRV; w++) {
-                copy_tile(cb_hc_r16, kHcYView + w, 1 + w);
+            if (r0) {
+                hc_copy_from(cb_hc_r0);
+                for (uint32_t w = 0; w < kHcRV; w++) {
+                    copy_tile(cb_hc_r0, b * kHcRV + w, 1 + w);
+                }
+            } else {
+                for (uint32_t w = 0; w < kHcRV; w++) {
+                    copy_tile(cb_hc_r16, kHcYView + w, 1 + w);
+                }
             }
             if (!first) {
                 mul_binary_tile_init();
@@ -1149,6 +1161,9 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
                 pack_tile<true>(1 + w, cb_hc_r16, b * kHcRV + w);
             }
             tile_regs_release();
+        }
+        if (r0) {
+            cb_pop_front(cb_hc_r0, 4 * kHcRV);
         }
         cb_pop_front(cb_hc_tok, 1);
         cb_pop_front(cb_x, Ht);

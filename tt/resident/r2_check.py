@@ -1006,7 +1006,7 @@ def device(ns) -> dict:
     return res
 
 
-def r5_model(mesh, ns, loaded=None, fake_routed: bool = False, verify: bool = False):
+def r5_model(mesh, ns, loaded=None, fake_routed: bool = False, verify: bool = False, hc_dump: bool = False):
     """R5: the whole model on `mesh` — every layer's pack weights (flashnext.load_model: 36 GDN + 12 QSA mixers, out-projections, the
     routers and shared experts, 97 GRs, PLE, the LM head over ns.vocab rows), the routed experts from the demo's BF4 cache (or zeroed
     on device: fake_routed, a host-only build), the real router on device; a State at position 0 of ns.max_pos (zero: a fresh
@@ -1039,7 +1039,7 @@ def r5_model(mesh, ns, loaded=None, fake_routed: bool = False, verify: bool = Fa
         rt, _ = M.bank_streams_tensor(mesh, router, ttnn.bfloat16)
         moe = dict(w01=w01, w2=w2, shared=sh, router=rt, ring_order=order)
     st = r5_state(d, loaded, ns)
-    hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"])
+    hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"], dump=hc_dump)
     t0 = time.time()
     model = ResidentModel(mesh, d, loaded["w"], st, layers, F.INTERVAL, moe=moe, lm_head=bool(V), hc=hc,
                           timeline=getattr(ns, "timeline", False), verify=verify)
@@ -1397,6 +1397,102 @@ def step_timeline(model, layers: int, step_ms: float) -> dict:
     return out
 
 
+def verify3(ns) -> dict:
+    """P1 R7.2, the two-model route host-driven: the main model's 2-row verify step (r5_model: the whole pack model, its R dump on) and the
+    MTP draft model (fn_mtp.mtp_model: the MTP's QSA layer, 512-expert MoE from the BF4 cache, GRs, final mixer, the backbone's LM head),
+    fed --item's stream from position 0 two tokens a step, both taken (rows t_p, t_p+1 at p, p + 1: a teacher-forced K = 1 trajectory).
+    Per step: the main rows' argmax a0 (p + 1's), a1 (p + 2's) and the backbone residuals h_p, h_p+1 (hc_r's last half); the host fuses
+    (fn_mtp.fusion) e(t_p+1) with h_p and e(t_p+2) with h_p+1 into the draft step's starting residuals (token_state r0); the draft rows'
+    argmax d0 (p + 2's draft), d1 (p + 3's). Acceptance: d0 against a1 — the verifier's token at p + 2 after the true prefix — and d1
+    against the next step's a0, over the generated positions, and over those where the stream is the verifier's own greedy path (the
+    rate MTP-on decoding of the model's own text would see). --ref-steps: the first steps' draft rows also on the CPU (fn_mtp.mtp_step on
+    the device's h and the same weights): the drafts' argmax and the residual against the device's."""
+    import ttnn
+    import flashnext as F
+    import fn_mtp
+    from qwen36_resident.common import HIDDEN
+    items = {json.loads(l)["name"]: json.loads(l)["ids"] for l in open(REF_AB / "items.jsonl")}
+    meta = json.loads((REF_AB / "meta.json").read_text())
+    ids, plen = items[ns.item], meta[ns.item]["prompt_len"]
+    n_steps = min(ns.steps or 10**9, (len(ids) - 3) // 2)
+    ns.max_pos = max(ns.max_pos, -(-(2 * n_steps + 8) // 1024) * 1024)
+    src = F.PackSource(ns.pack, ns.tier)
+    emb, embed = ple_lookup(src, ns), embed_rows(src)
+    res = dict(mode="verify3", item=ns.item, prompt_len=plen, steps=n_steps, rows=[])
+    pc = time.perf_counter
+    with session(ns) as mesh:
+        t0 = pc()
+        main, d, loaded = r5_model(mesh, ns, fake_routed=getattr(ns, "fake", False), verify=True, hc_dump=True)
+        mw = fn_mtp.mtp_weights(d)
+        moe = None if getattr(ns, "fake", False) else fn_mtp.mtp_moe_device(mesh, mw["lay"])
+        draft = fn_mtp.mtp_model(mesh, d, mw, loaded["w"]["head"], ns.max_pos, moe=moe, dump=True)
+        res["build_s"] = round(pc() - t0, 1)
+        print(f"verify3: built in {res['build_s']} s", flush=True)
+        ref_st = None
+        if getattr(ns, "ref_steps", 0):
+            from qwen36_resident.model import State
+            ref_st = State(d, 0, 1, 0, ns.max_pos, zero=True)
+        ctx, ring, slot, prev = None, 0, 0, None
+        for s_ in range(n_steps):
+            p = 2 * s_
+            row = dict(p=p)
+            a_ = pc()
+            es = []
+            for t in (ids[p], ids[p + 1]):
+                e, ctx = emb.lookup(torch.tensor([[t]]), ctx)
+                es.append(e[0, 0].float())
+            ts = main.token_state(torch.stack([embed(ids[p]), embed(ids[p + 1])]), [p, p + 1], ring=ring, slot=slot, prev=prev,
+                                  ple_e=torch.stack(es))
+            main.step(ts)
+            ttnn.synchronize_device(mesh)
+            a0, a1 = [int(v) for v in main.argmax()]
+            h = main.hc_r()[-1]  # [2, 4, 2560]: the residual after the last layer, per row
+            b_ = pc()
+            e2 = torch.stack([embed(ids[p + 1])[:2560], embed(ids[p + 2])[:2560]])
+            r0 = fn_mtp.fusion(e2, h, mw["fw"])
+            c_ = pc()
+            draft.step(draft.token_state(torch.zeros(2, HIDDEN), [p, p + 1], ring=p, r0=r0))
+            ttnn.synchronize_device(mesh)
+            d0, d1 = [int(v) for v in draft.argmax()]
+            row.update(a=[a0, a1], d=[d0, d1], main_ms=round((b_ - a_) * 1e3, 2), fusion_ms=round((c_ - b_) * 1e3, 2),
+                       draft_ms=round((pc() - c_) * 1e3, 2))
+            if s_ < 2 or ref_st is not None and s_ < ns.ref_steps:
+                r_start = draft.hc_r()[0]  # (the draft step's starting residual as the device holds it: r0 in bf16)
+                row["r0_max_abs"] = float((r_start - r0.bfloat16().float()).abs().max())
+            if ref_st is not None and s_ < ns.ref_steps:  # (the CPU's draft rows on the device's h)
+                dev_res = draft.hc_r()[-1]
+                cpu = []
+                for u in range(2):
+                    r_, _, am = fn_mtp.mtp_step(e2[u], h[u], d, mw, ref_st, loaded["w"]["head"])
+                    cpu.append(dict(draft=am, residual_rel=round(fn_mtp._rel(dev_res[u], r_.reshape(4, -1)), 5)))
+                row["cpu"] = cpu
+            ring, slot, prev = ring + 2, slot ^ 1, 1
+            res["rows"].append(row)
+            if s_ < 4 or s_ % 50 == 0:
+                print(f"verify3 {json.dumps(row)}", flush=True)
+        del draft, main
+    # acceptance: d0 of step s (token p + 2) against a1 of step s; d1 (token p + 3) against a0 of step s + 1
+    rows = res["rows"]
+    cand = []  # (token position q the draft predicts, draft, verifier's token at q)
+    for k, r in enumerate(rows):
+        cand.append((r["p"] + 2, r["d"][0], r["a"][1]))
+        if k + 1 < len(rows):
+            cand.append((r["p"] + 3, r["d"][1], rows[k + 1]["a"][0]))
+    a_at = {}  # (the verifier's argmax at position q, predicting q + 1)
+    for r in rows:
+        a_at[r["p"]], a_at[r["p"] + 1] = r["a"][0], r["a"][1]
+    gen = [c for c in cand if c[0] >= plen]
+    greedy = [c for c in gen if all(ids[q] == a_at.get(q - 1, -1) for q in (c[0] - 1, c[0]) if q < len(ids))]
+    rate = lambda cs: round(sum(c[1] == c[2] for c in cs) / len(cs), 4) if cs else None  # noqa: E731
+    res.update(acceptance_generated=rate(gen), n_generated=len(gen), acceptance_greedy_path=rate(greedy), n_greedy_path=len(greedy),
+               acceptance_prompt=rate([c for c in cand if c[0] < plen]),
+               main_ms=round(sorted(r["main_ms"] for r in rows)[len(rows) // 2], 2) if rows else None,
+               draft_ms=round(sorted(r["draft_ms"] for r in rows)[len(rows) // 2], 2) if rows else None,
+               fusion_ms=round(sorted(r["fusion_ms"] for r in rows)[len(rows) // 2], 2) if rows else None)
+    print(f"verify3: {json.dumps({k: v for k, v in res.items() if k != 'rows'})}", flush=True)
+    return res
+
+
 def demo_rows(ns) -> dict:
     """R4 note 2: the cache rows the resident's QSA layer writes against the ones the demo's own decode wrote for the same inputs
     (qsa_demo_rows.py's file, --demo-rows; its inputs unit-rms). Per saved position P: the same history (the oracle's prefill of
@@ -1720,7 +1816,7 @@ def _streamer_args(model, mesh) -> dict:
 
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("gr", "ple", "chain", "device", "timing", "host-build", "demo-rows", "r5", "tpot", "verify2"))
+    ap.add_argument("mode", choices=("gr", "ple", "chain", "device", "timing", "host-build", "demo-rows", "r5", "tpot", "verify2", "verify3"))
     ap.add_argument("--pack", default=PACK)
     ap.add_argument("--tier", default="Q2_0")
     ap.add_argument("--residuals", default="/home/ttuser/experiments/strata/strata-data/ref/dump-q2_0/residuals.pt")
@@ -1769,6 +1865,7 @@ def main(argv=None) -> int:
     ap.add_argument("--ple-host", default="fast", choices=("fast", "ram", "stub"),
                     help="r5 / tpot: R5.3, the host PLE lookup (ple_host.py, bit-identical; ram: its table loaded into memory first) or the "
                          "per-row stub")
+    ap.add_argument("--ref-steps", type=int, default=0, help="verify3: the first steps' draft rows also on the CPU (fn_mtp.mtp_step)")
     ap.add_argument("--rows", type=int, default=1, choices=(1, 2),
                     help="tpot: R7.1, 2 = the 2-row verify step of the same model, fed the item's stream two tokens a step (K = 1's cost)")
     ap.add_argument("--feed", default="argmax", choices=("argmax", "stream"),
@@ -1780,7 +1877,7 @@ def main(argv=None) -> int:
     torch.set_num_threads(14)
     if ns.mode == "timing" and not ns.time_steps:
         ns.time_steps = 50
-    if ns.mode not in ("device", "timing", "demo-rows", "r5", "tpot", "verify2") or ns.fake:  # (the device modes round with ttnn's own converter: the mesh is open)
+    if ns.mode not in ("device", "timing", "demo-rows", "r5", "tpot", "verify2", "verify3") or ns.fake:  # (the device modes round with ttnn's own converter: the mesh is open)
         cpu_quantize_everywhere()
     if getattr(ns, "exact_blocks", False):
         import qwen36_resident.common as common
@@ -1788,7 +1885,7 @@ def main(argv=None) -> int:
         import flashnext
         common.quantize = model_mod.quantize = flashnext.quantize = lambda w, dtype: w.float()
     res = {"gr": gr, "ple": ple, "chain": chain, "device": device, "timing": timing, "host-build": host_build,
-           "demo-rows": demo_rows, "r5": r5, "tpot": tpot, "verify2": verify2}[ns.mode](ns)
+           "demo-rows": demo_rows, "r5": r5, "tpot": tpot, "verify2": verify2, "verify3": verify3}[ns.mode](ns)
     if ns.out:
         Path(ns.out).write_text(json.dumps(res, indent=1) + "\n")
     return 0

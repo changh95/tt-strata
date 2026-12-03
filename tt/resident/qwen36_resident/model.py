@@ -1337,6 +1337,9 @@ class ResidentModel:
         # (R2 D3: hc["ple"] = fn_ple.ple_weights_device's dict (key, value, w, g, taps): the PLE of layer PLE_LAYER, its e row in the token
         # state (token_state(ple_e=)); hc["ple_ring"]: the conv ring's start [9, 4, 2560] (the R6 hand-off's rows; default zeros))
         self.ple = hc.get("ple") if hc is not None else None
+        # (P1 R7.2: hc["r0"] — the MTP draft model, streamer_common.hpp kHcR0: the step starts from a residual per branch, token_state(r0=))
+        self.hc_r0 = bool(hc.get("r0")) if hc is not None else False
+        assert not self.hc_r0 or (self.ple is None and verify and R == 2), "R7.2: the draft model — no PLE, a verify of 2 rows"
         assert self.ple is None or (layers > PLE_LAYER and embed is None), "R2 D3: the PLE needs layer 1, and the host's e row (no feed)"
         if hc is not None:
             assert groups == 1 and fc is None and not rows and (B == 1 or (verify and B == 2 and R == 2)), \
@@ -1996,7 +1999,7 @@ class ResidentModel:
         # ---- token state: ring step, positions, x0, rope tables of the positions
         # (row groups: group gr's x0 at TOK_X0 + gr * Ht tiles, row r's rope at rope_off + r * 3 tiles, and the rows'
         # positions at tok_pos_off, 64 B aligned, one word per row)
-        self.rope_off = TOK_X0 + (2 if self.fc or self.ple is not None else 1) * d.Ht * 64 * LR  # (D3: e after x0)
+        self.rope_off = TOK_X0 + (4 if self.hc_r0 else 2 if self.fc or self.ple is not None else 1) * d.Ht * 64 * LR  # (D3: e after x0)
         # (R4.1b-2, QSA in place: + the block start's rope tiles after the position's, batch 1)
         self.tok_words = (self.rope_off + 3 * 2048 * LR + (3 * 2048 * LR if QSA_INPLACE else 0)) // 4  # (R7.1(b2): per row)
         if groups > 1:
@@ -2370,6 +2373,8 @@ class ResidentModel:
                 ]
                 if self.ple is not None:  # (R2 D3: e, the K / V columns, w, the partials)
                     cbs += [tiny_cb(PLE_CB_E, d.Ht), tiny_cb(PLE_CB_KV, 4), tiny_cb(PLE_CB_W, 4), tiny_cb(PLE_CB_P, 3), tiny_cb(PLE_CB_OUT, 5)]
+                if self.hc_r0:  # (R7.2: the starting residual's chip slices, kHcRV bf16 32 x 32 pages a branch, streamer_common.hpp cb_hc_r0)
+                    cbs.append(cb(37, grid, 4 * rv))
             if self.verify:
                 cbs.append(cb(36, grid, 3 if R == 2 else n_shift))
             # hub: slots (2 parities x chips) and their sum x (32x32 views), fabric packet headers (2 parities x
@@ -2773,6 +2778,7 @@ class ResidentModel:
                 ("ple", int(self.ple is not None)),  # (R2 D3: the PLE, streamer_common.hpp kPle, mlp_hub.cpp)
                 ("ple_debug", PLE_DEBUG if self.ple is not None else 0),  # (triage, streamer_common.hpp kPleDebug)
                 ("hc_probe", HC_PROBE if B > 1 else 0),  # (R7.1 triage, streamer_common.hpp kHcProbe)
+                ("hc_r0", int(self.hc_r0)),  # (R7.2: the MTP draft model's starting residual, streamer_common.hpp kHcR0)
                 *[(f"hc_dj_{k}", v) for k, v in zip(("kt", "sb", "pages", "page", "block"), (HC_DJ_KT, *block_geometry(HC_DJ_KT, PROJ_DT)))],
                 ("moe_shared", int(self.moe_shared)),  # (slice 2: + the shared expert, kMoeShared)
                 ("moe_router", int(self.moe_router)),  # (slice 3: the router on device, kMoeRouter)
@@ -3383,7 +3389,7 @@ class ResidentModel:
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
-    def token_state(self, x0, pos, ring=None, slot=0, words=None, prev=None, active=None, preserve=False, ple_e=None):
+    def token_state(self, x0, pos, ring=None, slot=0, words=None, prev=None, active=None, preserve=False, ple_e=None, r0=None):
         """host tensor of the token state: x0 [HIDDEN] at pos, or per user x0 [users, HIDDEN] at positions pos
         (a list); ring is the conv ring step (default: the position, batch 1). With sub-batches, one host
         tensor per sub-batch. Verify: rows [t, draft] at [p, p + 1]; after a step at ring k and slot s the
@@ -3411,7 +3417,7 @@ class ResidentModel:
             ]
         if self.gdn_chunk:
             words = {**(words or {}), TOK_PREV: 0xFFFFFFFF if prev is None else int(prev)}
-        return self._token_state(x0, pos, ring, slot, words, active, preserve, ple_e=ple_e)
+        return self._token_state(x0, pos, ring, slot, words, active, preserve, ple_e=ple_e, r0=r0)
 
     def token_state_rows(self, rows, preserve=False):
         """rows mode: the host token state of one launch from its active rows, rows = {row: (x0 [HIDDEN], pos)}
@@ -3928,7 +3934,7 @@ class ResidentModel:
                 snap[k] = ttnn.to_device(host[k], self.mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         return snap
 
-    def _token_state(self, x0, pos, ring, slot=0, extra=None, active=None, preserve=False, ple_e=None):
+    def _token_state(self, x0, pos, ring, slot=0, extra=None, active=None, preserve=False, ple_e=None, r0=None):
         B = self.launch_rows
         x0 = x0.reshape(B, -1)
         pos = [pos] if B == 1 and not isinstance(pos, (list, tuple)) else list(pos)
@@ -3960,6 +3966,14 @@ class ResidentModel:
         b = self.batch  # (row groups: x0 of group gr after group gr - 1's, each in its batch x 32 tiles)
         x0_dev = torch.cat([tiny_order(x0[g * b : (g + 1) * b]) for g in range(self.groups)])
         words[TOK_X0 // 2 : TOK_X0 // 2 + x0.numel()] = bf16_bits(x0_dev)
+        if self.hc_r0:  # (R7.2, the draft model: r0 [B, 4, <= HIDDEN] the starting residual, branch b as vector b at TOK_X0 + b Ht tiles)
+            assert r0 is not None, "the draft model's step starts from r0"
+            r0 = r0.float().reshape(B, 4, -1)
+            for bb in range(4):
+                v = torch.zeros(B, HIDDEN)
+                v[:, : r0.shape[-1]] = r0[:, bb]
+                o = (TOK_X0 + bb * self.d.Ht * 64 * B) // 2
+                words[o : o + HIDDEN * B] = bf16_bits(tiny_order(v))
         if self.ple is not None:  # (R2 D3: the PLE's e row after x0, zero-padded to HIDDEN; the host looks it up for the step's token)
             e = torch.zeros(B, HIDDEN)
             if ple_e is not None:

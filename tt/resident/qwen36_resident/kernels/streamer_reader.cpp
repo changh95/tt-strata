@@ -221,12 +221,29 @@ void kernel_main() {
         cb_reserve_back(cb_ple_e, Ht);
         noc_async_read(tok.get_noc_addr(0, kTokX0 + Ht * kTileBytes), get_write_ptr(cb_ple_e), Ht * kTileBytes);
     }
+    if constexpr (kHcR0) {
+        // (R7.2: the draft model's starting residual, branch b's chip slice — tiles [kHcSlice c, + kHcSlice) of vector b — into its
+        // kHcRV pages of cb_hc_r0, the rest of the pages zero as the y view's tail; source offsets multiples of 64 B, noc_parameters.h:379)
+        cb_reserve_back(cb_hc_r0, 4 * kHcRV);
+        const uint32_t r0 = get_write_ptr(cb_hc_r0);
+        volatile tt_l1_ptr uint32_t* z = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(r0);
+        for (uint32_t i = 0; i < 4 * kHcRV * 2048 / 4; i++) {
+            z[i] = 0;
+        }
+        for (uint32_t b = 0; b < 4; b++) {
+            noc_async_read(tok.get_noc_addr(0, kTokX0 + (b * Ht + kHcSlice * chip) * kTileBytes), r0 + b * kHcRV * 2048,
+                           kHcSlice * kTileBytes);
+        }
+    }
     noc_async_read_barrier();
     volatile tt_l1_ptr uint32_t* head = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_dout));
     const uint32_t ring = rows_mode ? 0 : head[0];
     const uint32_t ple_pos = kPle ? head[1] : 0;  // (R2 D3: the position, the PLE ring's slot rule; batch 1)
     if constexpr (kPle) {
         cb_push_back(cb_ple_e, Ht);
+    }
+    if constexpr (kHcR0) {
+        cb_push_back(cb_hc_r0, 4 * kHcRV);
     }
     // for the writer: the ring step + 1, or (rows mode) the active rows and the preserve word (high bit set)
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_ring)) =
