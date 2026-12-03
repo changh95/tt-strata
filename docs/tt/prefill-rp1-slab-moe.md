@@ -5,17 +5,20 @@ slab, as `ttnn.generic_op` kernels from tt-strata.
 - It is used first as a drop-in inside the demo's slab and later inside our own slab program (RP4).
 - The CPU half is done and is below: the oracle, a mirror of the kernel's work units, the schedule on real routing, the L1 plan, and the
   drop-in hook.
-- The device half waits for RP0's D3 gate.
+- RP0's D3 gate passed. The device code, version 0, is in §9: written and checked on the CPU, waiting for its first device run.
 
 Demo paths are relative to `strata-deps/tt-metal-p1/models/demos/blackhole/qwen38_flash_next/`.
 
 ## 1. What it replaces, and why it is the largest block
 
-- **Today's path.** A slab routes its experts one 128-row block at a time: `_routed_partial_blocks` (ttnn/moe.py:1475-1505) calls the
-  128-row worker's `moe_compute` once per block, 16 calls per layer.
-  - Each call streams nearly all of the chip's 128 experts (354 MB per layer).
-  - So a 2048 slab reads each expert about 16 times. In the last profile that was `moe_compute` 164 ms plus the combine (slices,
-    tilize, weighted reduce, concat) 156 ms of an ~805 ms slab (`prefill-outlook.md` §2).
+- **Today's path.** With the packed routing patches (`tt/patches/p1-packed-routing`) a 2048 slab calls `moe_compute` once per layer on
+  all its rows, then the slab's weighted reduce in 512-row blocks (ttnn/moe.py:1023-1086, `_weighted_reduce_slab_blocks`). The
+  128-row-block stream (`_routed_partial_blocks`, 16 calls per layer, each streaming nearly all of the chip's experts) is the fallback
+  when one call is not admitted.
+  - RP0 D1 (the serving prefill, 32K prompt, the slab at context 0, every op of the slab captured): `moe_compute` 158 ms and the combine
+    (the routed partial's other ops and the local sum) 131 ms of an 833 ms slab. The collectives (all-gather, reduce-scatter: 50 ms) and
+    the router and shared expert (29 ms) stay.
+  - Before packed routing (the block stream) it was 605 ms of `moe_compute` per slab (`prefill-outlook.md` §2).
 - **The weight floor.** One read of 354 MB per layer at about 384 GB/s is 0.92 ms, about 44 ms per slab.
 - **The principle.** Read each expert's weights once per slab and reuse them for all of its tokens (plan §2.1).
 
@@ -128,11 +131,14 @@ config buffer (70,688 B + N KB); three small kernels per phase are far below the
 
 `QWEN38_SLAB_MOE=module:function` (demo ttnn/moe.py):
 - `slab_moe_hook()` imports the function once.
-- `_routed_partial` sends a block slab to `_routed_partial_hook`, which calls `fn(moe, full_hidden, routing, packed_w0_w1, packed_w2)`.
-- It refuses a result that is not [1,1,R,2560] BF16 TILE, and marks the partial as the block stream does.
-- Without the variable, or outside a block slab, nothing changes.
+- `_routed_partial` sends every slab form (one call or 128-row blocks) to `_routed_partial_hook`, which calls
+  `fn(moe, full_hidden, routing, packed_w0_w1, packed_w2)`.
+- It refuses a result that is not [1,1,R,2560] BF16 TILE, and marks the partial as the stream does.
+- The demo's own stream moves unchanged into `_routed_partial_stream`; the function may call it for the demo's partial (the tap of §9 does).
+- Without the variable, or outside a slab, nothing changes.
 - The function runs in the warm pass and while the slab trace is captured, so it may only enqueue device work.
-- The no-device test is `tests/test_slab_moe_hook_no_device.py` (4 tests).
+- The patch is `tt/patches/p1-slab-moe/0001` on the `tt-metal-p1` branch after the levers; its no-device test is
+  `tests/test_slab_moe_hook_no_device.py` (5 tests).
 - The engine side, for RP1's serving try: `QWEN38_SLAB_MOE=slab.moe:routed_partial` in the run-config's env, with tt-strata's `tt/` on
   `sys.path`.
 
@@ -141,7 +147,7 @@ config buffer (70,688 B + N KB); three small kernels per phase are far below the
 1. `tt/slab/moe.py` (the three programs and their host builder) and `tt/slab/kernels/moe_{dispatch,gate_up,down,combine}.cpp`.
 2. `tt/tools/slab_check.py moe`, a standalone check on the engine's mesh:
    - one layer's real experts in place, and a real slab's x and routing (saved from one demo slab);
-   - against the demo's `_routed_partial_blocks` on the same inputs: PCC and relative error;
+   - against the demo's stream on the same inputs: PCC and relative error;
    - kernel time per phase, with the device profiler.
 3. The drop-in through the engine:
    - the speed table with the drop-in against without it;
@@ -154,3 +160,62 @@ Exit (plan §3): ≤ 1.3 ms per layer plus the reduce-scatter, PCC ≥ 0.9999, r
 The same kernel with other sizes as parameters: 384 experts top-6, hidden 5120, expert intermediate 2304, MXFP4 experts.
 - Its host-tier experts come over PCIe, so one read per slab is necessary there, not an option.
 - The reader of host memory is new. The schedule and the phases carry over.
+
+## 9. Device code, version 0 (2026-12-04)
+
+**Files.**
+- `tt/slab/bf4_layout.py`: where every gate, up and down tile of the demo's packed experts sits (shard, block, tile; the index in a ring
+  role's strip). `tt/tests/test_slab_bf4_layout.py` runs the demo's packer (`moe_compute_utils.py:589-815`) on tagged tensors under a stub
+  ttnn and checks every tile, the strips and the kernels' index formulas, and that `unpack_expert` inverts the packer.
+- `tt/slab/moe_work.py`: the device work lists (per core: units of phase A, B, C), the tables (gathered rows, token slots), their DRAM
+  images, and a CPU mirror of the three kernels' arithmetic. Tests: `tt/tests/test_slab_moe_work.py` (cover, L1 limits, mirror = oracle,
+  images, determinism, real routing windows).
+- `tt/slab/kernels/moe_{a,b,c}_{reader,compute,writer}.cpp` and `moe_common.hpp`: run-time-compiled kernels, every tt-metal API cited
+  file:line in the sources.
+- `tt/slab/moe.py`: `SlabMoe`, the three programs (`ttnn.generic_op`, one MeshProgramDescriptor over the 1 x 4 mesh), the scratch buffers
+  and the upload of the per-chip tables. `tt/tests/test_slab_moe_device_contract.py` builds the programs against a fake ttnn and checks
+  that every kernel gets the circular buffers, named compile-time args and runtime args it reads, that the kernels' constants equal the
+  host's, and that the circular buffers fit.
+- `tt/slab/moe_tap.py` and `tt/tools/slab_check.py` (`synthetic`, `moe`): the device checks. The demo patch is
+  `tt/patches/p1-slab-moe/0001` (the hook of §6).
+
+**What version 0 does, against §3:**
+- x is untilized once per layer (`ttnn.untilize` to ROW_MAJOR, 21 MB of DRAM traffic) so that a unit can gather token rows as whole
+  1,280 B pieces; the compute tilizes them.
+- No x multicast yet. A phase A unit holds its rows' x in L1 (up to 3 row tiles, 480 KB) for its run of roles, so x is read once per unit;
+  a hot expert is cut into row blocks of at most 3 tiles (phase B: 8), and each block reads the weights again.
+- The score is folded in phase A on the SFPU: a = s · silu(G x) ⊙ (U x), fp32 DEST, then bf16 into the scratch.
+- Phase B untilizes its output in the packer (`pack_untilize_dest`), so the writer scatters 640 B rows to the contribution buffer.
+- Phase C sums a token's slots in slot order in fp32 (row-major data, element-wise) and tilizes the sum.
+- The work lists are built on the host from the routing read back. That is enough for `slab_check`; the drop-in inside the demo's traced
+  slab needs them built on the device (phase 0, the dispatch kernel), which is the next step.
+
+**L1** (circular buffers per core, `tt/slab/moe.py` CbPlan): A 1,148,928 B with 3 row tiles of x (1,315,072 B with 4), B 603,136 B,
+C 758,784 B, against about 1,326,336 B free at KCB 40 beside the resident (§5).
+
+**Time on paper** (`moe_work.summary`, the worst chip of each 2048-row window of RP0 D4's routing, 96 layer windows; DRAM-floor bound,
+the per-core loads are below the floor):
+
+| DRAM per chip | x row tiles in A | Layer median | p90 | max |
+| --- | --- | --- | --- | --- |
+| 400 GB/s | 3 | 1.34 ms | 1.44 | 1.73 |
+| 400 GB/s | 4 | 1.29 ms | 1.38 | 1.64 |
+| 450 GB/s | 3 | 1.20 ms | 1.28 | 1.55 |
+| 500 GB/s | 3 | 1.08 ms | 1.15 | 1.40 |
+
+Bytes per layer at the median: A 314 MB (the weights of about 107 used experts, 197 MB, plus hot experts' row blocks, x and the a
+scratch), B 161 MB, C 41 MB, the untilize 21 MB. So version 0 meets 1.3 ms only if the chip's DRAM gives more than about 410 GB/s; the
+device run measures it. The levers after that, in order of bytes: x multicast and larger A row blocks (fewer re-reads), a combine fused
+into phase B (the 60 MB contribution round trip).
+
+**Device checks** (`tt/tools/slab_check.py`; the lead's script runs them in this order). Each is one layer and hang-safe on the host side:
+the first run goes phase by phase, each synchronized under a watchdog (300 s, JIT compiles included), and so does every timing trace; a
+step past its budget is named in the log and the tool exits 4 before the script's KILL timeout. The kernels have no bounded waits of their
+own (tt-metal's circular-buffer waits block).
+1. `synthetic`: the mesh as the engine opens it, 16 random experts per chip in the demo's own packing and placement, a 2048-row routing with
+   a 600-row hot expert. Per chip: the a scratch, the contributions and the partial against the mirror on the device's own BF4 values,
+   and the partial against the fp32 oracle. It isolates the kernels from the model and fails fast.
+2. `moe`: the serving engine in-process with the tap; one request of code-review-4000-r0. On layer 24's real slab: our partial against
+   the demo's (PCC >= 0.9999, rel <= 1e-2) and the oracle, the demo's stream repeated on the tapped inputs (bit-equal), and the traced time
+   per layer, ours (untilize + A + B + C, each alone too) and the demo's stream (`_routed_partial_stream`), against 1.3 ms; then 4 row
+   tiles of x in A for comparison.

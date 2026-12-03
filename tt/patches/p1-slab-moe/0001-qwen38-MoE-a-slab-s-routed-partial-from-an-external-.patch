@@ -1,0 +1,222 @@
+From 4fd40289b73fdc440558c3af17f20a23a26790a3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 02:56:57 +0900
+Subject: [PATCH] qwen38 MoE: a slab's routed partial from an external function
+ (QWEN38_SLAB_MOE=module:function), opt-in
+
+The prefill redesign's RP1 (tt-strata docs/tt/prefill-rp1-slab-moe.md): the slab MoE kernel reads each expert once per slab. With the
+variable set, every slab form (one moe_compute call and the slab's weighted reduce, or the 128-row blocks) takes its routed partial
+from the named function; the function's partial is checked ([1,1,rows,2560] BF16 TILE) and marked as the stream marks its own. The
+demo's own stream moves unchanged into _routed_partial_stream, which the function may call for the demo's partial. Off by default:
+without the variable, and outside a slab, nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_slab_moe_hook_no_device.py     | 110 ++++++++++++++++++
+ .../blackhole/qwen38_flash_next/ttnn/moe.py   |  52 +++++++++
+ 2 files changed, 162 insertions(+)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_slab_moe_hook_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_slab_moe_hook_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_moe_hook_no_device.py
+new file mode 100644
+index 0000000..e59738b
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_moe_hook_no_device.py
+@@ -0,0 +1,110 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The slab's routed-partial hook (``QWEN38_SLAB_MOE=module:function``) without a device: the switch, that only a slab takes it (every
++slab form: one routed call or 128-row blocks), the contract it checks on the returned partial, the marking, and that without it the
++demo's own stream runs unchanged."""
++
++from __future__ import annotations
++
++import sys
++import types
++from types import SimpleNamespace
++
++import ttnn
++
++from models.demos.blackhole.qwen38_flash_next.ttnn import moe as moe_module
++
++ROWS = 2048
++
++
++def _tensor(shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
++    return SimpleNamespace(shape=shape, dtype=dtype, layout=layout)
++
++
++def _moe(calls, *, rows=ROWS, routed_calls=1):
++    moe = object.__new__(moe_module.Qwen38TTNNMoE)
++    moe.row_contract = SimpleNamespace(full_hidden=(1, 1, rows, moe_module.HIDDEN_SIZE), routing=(1, 1, rows, moe_module.TOP_K))
++    moe.mesh_contract = SimpleNamespace(validate_tensor=lambda *a, **k: None,
++                                        mark_local_partial=lambda t, **k: calls.append(("mark", t, k["expected_shape"])))
++    moe.rows = rows                                  # a slab: a multiple of 128 in 256 .. 2048 (contracts.is_slab_rows)
++    moe.routed_calls = routed_calls                  # 1: the one-call slab; rows // 128: the 128-row-block slab
++    moe._routed_partial_blocks = lambda *a: calls.append(("blocks",)) or "blocks"
++    moe._routed_partial_tiles = lambda *a: calls.append(("tiles",)) or "tiles"
++    return moe
++
++
++def _args(rows=ROWS):
++    weights = _tensor((8, 1, moe_module.EXPERTS_PER_DEVICE, 10, 320, 128), ttnn.bfloat4_b)
++    routing = moe_module.Qwen38TTNNRouting(_tensor((1, 1, rows, 10)), _tensor((1, 1, rows, 10)))
++    return _tensor((1, 1, rows, moe_module.HIDDEN_SIZE)), routing, weights, weights
++
++
++def _install(monkeypatch, fn, name="fake_slab_moe"):
++    module = types.ModuleType(name)
++    module.routed_partial = fn
++    monkeypatch.setitem(sys.modules, name, module)
++    monkeypatch.setattr(moe_module, "_SLAB_MOE_HOOKS", {})
++    monkeypatch.setenv(moe_module.SLAB_MOE_ENV, f"{name}:routed_partial")
++
++
++def test_the_switch(monkeypatch, expect_error) -> None:
++    monkeypatch.setattr(moe_module, "_SLAB_MOE_HOOKS", {})
++    assert moe_module.slab_moe_hook({}) is None and moe_module.slab_moe_hook({"QWEN38_SLAB_MOE": ""}) is None
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        moe_module.slab_moe_hook({"QWEN38_SLAB_MOE": "no_colon"})
++    fn = lambda *a: None  # noqa: E731
++    _install(monkeypatch, fn)
++    assert moe_module.slab_moe_hook() is fn and moe_module.slab_moe_hook() is fn
++
++
++def test_every_slab_form_takes_the_hook_and_marks_its_partial(monkeypatch) -> None:
++    for routed_calls in (1, ROWS // 128):                  # the one-call slab and the 128-row-block slab
++        calls = []
++        partial = _tensor((1, 1, ROWS, moe_module.HIDDEN_SIZE))
++
++        def routed_partial(moe, full_hidden, routing, w01, w2, calls=calls, partial=partial):
++            calls.append(("hook", moe, full_hidden.shape, routing.scores.shape, w01.dtype))
++            return partial
++
++        _install(monkeypatch, routed_partial)
++        moe = _moe(calls, routed_calls=routed_calls)
++        assert moe.slab
++        out = moe._routed_partial(*_args())
++        assert out is partial
++        assert [c[0] for c in calls] == ["hook", "mark"]
++        assert calls[0][1] is moe and calls[1][1] is partial and calls[1][2] == moe.row_contract.full_hidden
++
++
++def test_without_the_switch_and_outside_a_slab_the_demos_stream_runs(monkeypatch) -> None:
++    calls = []
++    monkeypatch.delenv(moe_module.SLAB_MOE_ENV, raising=False)
++    assert _moe(calls, routed_calls=ROWS // 128)._routed_partial(*_args()) == "blocks"
++    _install(monkeypatch, lambda *a: (_ for _ in ()).throw(AssertionError("the hook must not run")))
++    long_chunk = _moe(calls, rows=128, routed_calls=4)      # not a slab: the 32-row tiles
++    assert not long_chunk.slab
++    assert long_chunk._routed_partial(*_args(128)) == "tiles"
++
++
++def test_the_hook_can_call_the_demos_stream(monkeypatch) -> None:
++    calls = []
++
++    def routed_partial(moe, full_hidden, routing, w01, w2):
++        return moe._routed_partial_stream(full_hidden, routing, w01, w2)
++
++    _install(monkeypatch, routed_partial)
++    moe = _moe(calls, routed_calls=ROWS // 128)
++    blocks = _tensor((1, 1, ROWS, moe_module.HIDDEN_SIZE))
++    moe._routed_partial_blocks = lambda *a: calls.append(("blocks",)) or blocks
++    assert moe._routed_partial(*_args()) is blocks
++    assert [c[0] for c in calls] == ["blocks", "mark"]
++
++
++def test_a_wrong_partial_is_refused(monkeypatch, expect_error) -> None:
++    calls = []
++    _install(monkeypatch, lambda *a: _tensor((1, 1, ROWS // 2, moe_module.HIDDEN_SIZE)))
++    with expect_error(RuntimeError, match="expected"):  # allow-pytest.raises: pure contract test
++        _moe(calls)._routed_partial(*_args())
++    _install(monkeypatch, lambda *a: _tensor((1, 1, ROWS, moe_module.HIDDEN_SIZE), ttnn.bfloat8_b))
++    with expect_error(RuntimeError, match="BF16 TILE"):  # allow-pytest.raises: pure contract test
++        _moe(calls)._routed_partial(*_args())
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py b/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py
+index 0a55d29..baa5980 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py
+@@ -10,6 +10,8 @@ gated shared-expert partial and reduce-scatters the sum over the expert-parallel
+ 
+ from __future__ import annotations
+ 
++import importlib
++import os
+ import warnings
+ from dataclasses import dataclass
+ from enum import Enum
+@@ -150,6 +152,29 @@ def _shape(tensor) -> tuple[int, ...]:
+     return tuple(int(item) for item in tensor.shape)
+ 
+ 
++# QWEN38_SLAB_MOE=module:function (opt-in): a slab's routed partial from an external kernel instead of the demo's routed stream
++# (_routed_partial_stream: one moe_compute call and the slab's weighted reduce, or the 128-row blocks). The function is called as
++# `fn(moe, full_hidden, routing, packed_w0_w1, packed_w2)` in the warm pass and while the slab trace is captured, so it may only
++# enqueue device work. It returns the chip's partial [1, 1, rows, 2560] BF16 TILE in DRAM, the stream's contract; the caller adds the
++# shared partial and reduce-scatters. It may call `moe._routed_partial_stream(...)` for the demo's own partial.
++SLAB_MOE_ENV = "QWEN38_SLAB_MOE"
++_SLAB_MOE_HOOKS: dict[str, Any] = {}
++
++
++def slab_moe_hook(environ=os.environ):
++    """The function QWEN38_SLAB_MOE names (imported once), or None when it is unset or empty."""
++
++    spec = environ.get(SLAB_MOE_ENV, "")
++    if not spec:
++        return None
++    if spec not in _SLAB_MOE_HOOKS:
++        module, sep, name = spec.partition(":")
++        if not sep or not module or not name:
++            raise ValueError(f"{SLAB_MOE_ENV} must be module:function, got {spec!r}")
++        _SLAB_MOE_HOOKS[spec] = getattr(importlib.import_module(module), name)
++    return _SLAB_MOE_HOOKS[spec]
++
++
+ def _tensor_key(tensor) -> tuple[str, int]:
+     return (str(tensor.device()), int(tensor.tensor_id))
+ 
+@@ -1016,6 +1041,18 @@ class Qwen38TTNNMoE:
+         if packed_w0_w1.dtype != ttnn.bfloat4_b or packed_w2.dtype != ttnn.bfloat4_b:
+             raise RuntimeError("routed expert tensors must be BFLOAT4_B")
+ 
++        if self.slab:
++            hook = slab_moe_hook()
++            if hook is not None:
++                return self._routed_partial_hook(hook, full_hidden, routing, packed_w0_w1, packed_w2, phase_observer)
++        return self._routed_partial_stream(full_hidden, routing, packed_w0_w1, packed_w2, phase_observer=phase_observer)
++
++    def _routed_partial_stream(self, full_hidden, routing: Qwen38TTNNRouting, packed_w0_w1, packed_w2, *, phase_observer=None):
++        """The demo's own routed stream on inputs ``_routed_partial`` checked: what it runs without the QWEN38_SLAB_MOE function, and
++        what that function may call for the demo's partial."""
++
++        if phase_observer is None:
++            phase_observer = _ignore_phase
+         if self.block_slab:
+             return self._routed_partial_blocks(full_hidden, routing, packed_w0_w1, packed_w2, phase_observer)
+         if self.routed_calls != 1:
+@@ -1472,6 +1509,21 @@ class Qwen38TTNNMoE:
+                 configs[key] = self.prefill_dense.program_config(self.rows, k, n)
+         return configs[key]
+ 
++    def _routed_partial_hook(self, hook, full_hidden, routing: Qwen38TTNNRouting, packed_w0_w1, packed_w2, phase_observer):
++        """A slab's routed partial from the QWEN38_SLAB_MOE function; its result is checked and marked as the stream's is."""
++
++        phase_observer("before-routed-dispatch")
++        partial = hook(self, full_hidden, routing, packed_w0_w1, packed_w2)
++        if _shape(partial) != self.row_contract.full_hidden:
++            raise RuntimeError(f"{SLAB_MOE_ENV} returned {_shape(partial)}, expected {self.row_contract.full_hidden}")
++        if partial.dtype != ttnn.bfloat16 or partial.layout != ttnn.TILE_LAYOUT:
++            raise RuntimeError(f"{SLAB_MOE_ENV} must return a BF16 TILE partial, got {partial.dtype} {partial.layout}")
++        phase_observer("after-routed-dispatch")
++        self.mesh_contract.mark_local_partial(
++            partial, replicated_reference=full_hidden, expected_shape=self.row_contract.full_hidden
++        )
++        return partial
++
+     def _routed_partial_blocks(self, full_hidden, routing: Qwen38TTNNRouting, packed_w0_w1, packed_w2, phase_observer):
+         """The 128-row-block slab's routed stream: the 128-row instance's call (``moe_compute`` on 128 tokens, the
+         tilize, the weighted reduce) once per 128-row block of the slab, on the block's rows (a whole-tile slice) and
+-- 
+2.43.0
+

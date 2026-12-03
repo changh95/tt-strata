@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0
+// tt-strata P1 RP1 slab MoE, phase A (gate/up), reader. Per unit (expert e, row tiles [g0, g0 + mt), roles [role_lo, role_hi)), see
+// tt/slab/moe_work.py:
+//   1. the rows-table pages of the unit's row tiles (token ids, bf16 scores);
+//   2. x: for each row tile and quarter (640 columns), the 32 rows' 1,280 B from the ROW_MAJOR x [R, 2560] (one page per token row),
+//      a padding row from a zeroed L1 run; pushed as 20 tiles' worth of row-major data for the compute's tilize;
+//   3. the score tiles (one per row tile, bf16, row r = the row's score in all 32 columns), mt_max tiles pushed;
+//   4. per role, its gate/up strip: 12 (even role) or 8 (odd) blocks of 23,040 B, each one contiguous run in bank ring_order[shard]
+//      at w01 + e * 230,400 + block * 23,040 (tt/slab/bf4_layout.py), pushed as a 480-tile slot; the first role's strip is read
+//      before step 2, so that it overlaps the previous unit's compute.
+// The core's list page (cb_list) is read first and pushed once; the compute and the writer read it, nobody pops it.
+// APIs (tt-metal pinned tree): InterleavedAddrGen, tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:281-303;
+// get_noc_addr_from_bank_id<true>, :516; get_noc_addr(l1 addr), :272; noc_async_read, tt_metal/hw/inc/api/dataflow/dataflow_api.h:547;
+// noc_async_read_barrier, :1921; cb_reserve_back / cb_push_back / get_write_ptr, :406 / :208 / :325; get_arg_val / get_common_arg_val,
+// :148 / :168.
+// Runtime args: 0 the core's list slot. Common runtime args: 0 list tensor, 1 rows table, 2 x (ROW_MAJOR), 3 packed w0_w1 (addresses).
+#include "api/dataflow/dataflow_api.h"
+#include "moe_common.hpp"
+
+using namespace slab;
+
+constexpr uint32_t cb_list = 0, cb_stage = 1, cb_score = 4, cb_w = 3, cb_scratch = 5;
+constexpr uint32_t mt_max = get_named_compile_time_arg_val("mt_max");
+constexpr uint32_t list_bytes = get_named_compile_time_arg_val("list_bytes");
+constexpr uint32_t bank[kRing] = {
+    get_named_compile_time_arg_val("bank0"), get_named_compile_time_arg_val("bank1"), get_named_compile_time_arg_val("bank2"),
+    get_named_compile_time_arg_val("bank3"), get_named_compile_time_arg_val("bank4"), get_named_compile_time_arg_val("bank5"),
+    get_named_compile_time_arg_val("bank6"), get_named_compile_time_arg_val("bank7")};
+
+// a role's gate/up strip into one cb_w slot
+inline void push_strip(uint32_t w01, uint32_t e, uint32_t role) {
+    cb_reserve_back(cb_w, kW01StripTiles);
+    const uint32_t dst = get_write_ptr(cb_w);
+    for (uint32_t i = 0; i < w01_strip_blocks(role); i++) {
+        uint32_t shard, block;
+        w01_strip_block(role, i, shard, block);
+        const uint64_t src = get_noc_addr_from_bank_id<true>(bank[shard], w01 + e * kW01BankBytes + block * kBlockBytes);
+        noc_async_read(src, dst + i * kBlockBytes, kBlockBytes);
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_w, kW01StripTiles);
+}
+
+void kernel_main() {
+    const uint32_t slot = get_arg_val<uint32_t>(0);
+    const InterleavedAddrGen<true> lists{.bank_base_address = get_common_arg_val<uint32_t>(0), .page_size = list_bytes};
+    const InterleavedAddrGen<true> rows{.bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = kRowsWords * 4};
+    const InterleavedAddrGen<true> xs{.bank_base_address = get_common_arg_val<uint32_t>(2), .page_size = kXRowBytes};
+    const uint32_t w01 = get_common_arg_val<uint32_t>(3);
+
+    cb_reserve_back(cb_list, 1);
+    const uint32_t list_l1 = get_write_ptr(cb_list);
+    noc_async_read(lists.get_noc_addr(slot), list_l1, list_bytes);
+    // scratch: the unit's rows-table pages (mt_max x 256 B), then a zero x quarter row
+    const uint32_t rows_l1 = get_write_ptr(cb_scratch);
+    const uint32_t zero_l1 = rows_l1 + mt_max * kRowsWords * 4;
+    volatile tt_l1_ptr uint32_t* zero = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zero_l1);
+    for (uint32_t i = 0; i < kXQuarterBytes / 4; i++) {
+        zero[i] = 0;
+    }
+    noc_async_read_barrier();
+    cb_push_back(cb_list, 1);
+
+    volatile tt_l1_ptr uint32_t* list = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(list_l1);
+    volatile tt_l1_ptr uint32_t* tab = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rows_l1);
+    const uint32_t n = list[0];
+    for (uint32_t u = 0; u < n; u++) {
+        volatile tt_l1_ptr uint32_t* w = list + 1 + kUnitWords * u;
+        const uint32_t e = w[0], g0 = w[1], mt = w[2], role_lo = w[3], role_hi = w[4];
+
+        for (uint32_t i = 0; i < mt; i++) {
+            noc_async_read(rows.get_noc_addr(g0 + i), rows_l1 + i * kRowsWords * 4, kRowsWords * 4);
+        }
+        noc_async_read_barrier();
+        // the first role's strip ahead of x: it overlaps the previous unit's compute (exactly one ahead: cb_w has two slots and the
+        // compute takes x before any strip, so a second one ahead could wait for a slot the compute frees only after x)
+        push_strip(w01, e, role_lo);
+
+        for (uint32_t rt = 0; rt < mt; rt++) {
+            for (uint32_t q = 0; q < 4; q++) {
+                cb_reserve_back(cb_stage, kXQuarterTiles);
+                const uint32_t dst = get_write_ptr(cb_stage);
+                for (uint32_t r = 0; r < 32; r++) {
+                    const uint32_t tok = tab[rt * kRowsWords + r];
+                    const uint64_t src = tok == kPad ? get_noc_addr(zero_l1) : xs.get_noc_addr(tok, q * kXQuarterBytes);
+                    noc_async_read(src, dst + r * kXQuarterBytes, kXQuarterBytes);
+                }
+                noc_async_read_barrier();
+                cb_push_back(cb_stage, kXQuarterTiles);
+            }
+        }
+
+        // the score tiles: bf16 32 x 32 in four 16 x 16 faces (face (r / 16) * 2 + c / 16, element (r % 16) * 16 + c % 16)
+        cb_reserve_back(cb_score, mt_max);
+        for (uint32_t rt = 0; rt < mt; rt++) {
+            volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_score) + rt * kBf16Tile);
+            for (uint32_t r = 0; r < 32; r++) {
+                const uint32_t v = tab[rt * kRowsWords + 32 + r] & 0xFFFF;
+                const uint32_t word = v | (v << 16);
+                const uint32_t face = (r >> 4) * 2;
+                for (uint32_t f = face; f < face + 2; f++) {
+                    for (uint32_t c = 0; c < 8; c++) {
+                        s[f * 128 + (r & 15) * 8 + c] = word;
+                    }
+                }
+            }
+        }
+        cb_push_back(cb_score, mt_max);
+
+        for (uint32_t role = role_lo + 1; role < role_hi; role++) {
+            push_strip(w01, e, role);
+        }
+    }
+}
