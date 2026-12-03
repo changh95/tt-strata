@@ -1945,11 +1945,13 @@ class ResidentModel:
         # (P1 R6.1, cand_lists: host sampling — the streamers' top-CAND_K lists while the host has set their flag (set_candidates), else
         # the argmax records; each streamer's staging area holds its list (read there: candidates), the flag at word 2 CAND_K;
         # streamer_writer.cpp kCandStage. 576 B of L1 a bank, not S lists on the hub: the L1 allocator is lockstep over the banks)
-        self.cand, self.cand_on, self.cand_stage_t = bool(cand_lists), False, None
+        self.cand, self.cand_on, self.cand_stage_t, self.cand_dram_t = bool(cand_lists), False, None, None
         if self.cand:
             assert lm_head and B == 1 and groups == 1 and not self.sample and not verify and not self.rows, "R6.1: batch 1, no device feed"
             self.cand_stage_t = l1(torch.zeros(S, 2 * CAND_K + 16, dtype=torch.int32), grid, [1, 2 * CAND_K + 16], ttnn.uint32,
                                    layout=ttnn.ROW_MAJOR_LAYOUT)
+            # (the lists the host reads: DRAM, a 2 CAND_K-word page per streamer, chip c's at its own pages — one DRAM read a chip)
+            self.cand_dram_t = dram_t(torch.zeros(n * S, 2 * CAND_K, dtype=torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         # (row groups: the records live in the hub's parity-0 slots instead, mlp_hub.cpp; this L1 tensor would take its
         # range on every core: 262 KB at 32 sampled rows)
         # (slice 3) the streamers' record pages (cb_moe_rec over them: the hub writes there) and the hub's route lists / staging
@@ -3119,7 +3121,7 @@ class ResidentModel:
                     kernel("streamer_reader.cpp", grid, ct, rr, dm(NCRISC, NOC0)),
                     kernel("streamer_writer.cpp", grid, ct, wr, dm(BRISC, NOC1),
                            defines=[("SAMPLING_TOP_K", str(CAND_K))] if self.cand else (),
-                           common=[self.cand_stage_t.buffer_address()] if self.cand else ()),
+                           common=[self.cand_stage_t.buffer_address(), self.cand_dram_t.buffer_address()] if self.cand else ()),
                     kernel("streamer_compute.cpp", grid, ct, cr, streamer_compute),
                     kernel("mlp_hub.cpp", hub_grid, hub_ct, hub_rt, dm(BRISC, NOC0)),
                     kernel(
@@ -4523,7 +4525,7 @@ class ResidentModel:
             LR = self.launch_rows
             if self.cand_on:  # (R6.1: the lists in the streamers' staging areas, entry 0 each streamer's largest)
                 k, i = self.candidates()
-                c = torch.stack([k[:, 0], i[:, 0]], -1).reshape(-1, self.S, 1, 2)
+                c = torch.from_numpy(np.stack([k[:, 0], i[:, 0]], -1).astype(np.int64)).reshape(-1, self.S, 1, 2)
             elif self.sample:  # each streamer's list starts with its largest (key, index); lists [row][streamer]
                 c = raw.reshape(-1, LR, self.S, 2, TOP_K)[..., 0].transpose(1, 2)
             else:
@@ -4549,12 +4551,12 @@ class ResidentModel:
         self.cand_on = bool(on)
 
     def candidates(self):
-        """P1 R6.1 (set_candidates(True)): the last step's lists — (order keys, vocab ids) [n * S, CAND_K] int64, each streamer's top
-        CAND_K largest first (sampling.hpp key_of: bf16 bits in value order; unused entries key 0)"""
+        """P1 R6.1 (set_candidates(True)): the last step's lists — (order keys, vocab ids) [n * S, CAND_K] uint32 (numpy), each
+        streamer's top CAND_K largest first (sampling.hpp key_of: bf16 bits in value order; unused entries key 0)"""
         assert self.cand_on, "set_candidates(True) before the step"
-        raw = ttnn.to_torch(self.cand_stage_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
-        c = raw.to(torch.int64).reshape(-1, 2 * CAND_K + 16) & 0xFFFFFFFF  # ([n * S]: the chips' streamers in turn)
-        return c[:, :CAND_K], c[:, CAND_K: 2 * CAND_K]
+        raw = ttnn.to_torch(self.cand_dram_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))  # (one DRAM read a chip)
+        c = raw.numpy().view(np.uint32).reshape(-1, 2 * CAND_K)  # ([n * S]: the chips' streamers in turn)
+        return c[:, :CAND_K], c[:, CAND_K:]
 
     def logits(self, launches=None):
         """per-chip logits [n, vocab_chip] in vocab order, or [users, n, vocab_chip]; launches: only those launches'

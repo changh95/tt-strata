@@ -39,9 +39,10 @@
 //
 // tt-strata P1 R6.1 (named arg cand_stage, model.py cand_lists: host sampling): the lm_head writes this core's top sampling::kTopK
 // list (SAMPLING_TOP_K) instead of its largest while the host has set the flag word of its staging area — common runtime arg 0, an L1
-// area of 2 kTopK + 16 words, the flag at word 2 kTopK, set per request (model.set_candidates); there is no device feed. The list stays
-// there (the host reads the streamers' areas; no hub record: the hub's L1 would hold S lists, on every bank — the L1 allocator is
-// lockstep). cb_pout's tiny pages are too small for a list at batch 1.
+// area of 2 kTopK + 16 words, the flag at word 2 kTopK, set per request (model.set_candidates); there is no device feed. The list is
+// built there and written to page `core` of a DRAM tensor (common runtime arg 1, one kListBytes page per streamer): the host reads a
+// chip's lists in one DRAM read (no hub record: the hub's L1 would hold S lists, on every bank — the L1 allocator is lockstep).
+// cb_pout's tiny pages are too small for a list at batch 1.
 //
 // tt-strata P1 R3 (named arg moe): the mlp half exchanges the MoE cores' activation tiles and sends their outputs instead
 // (streamer_common.hpp; runtime args after the runs, see moe_args).
@@ -940,7 +941,14 @@ void kernel_main() {
                             }
                         }
                     }
-                    for (uint32_t u = 0; !kCandStage && u < batch; u++) {  // (R6.1: the list stays in the staging area)
+                    if constexpr (kCandStage) {
+                        // (R6.1: the list to page `core` of the DRAM list tensor, common runtime arg 1 — the host reads all of a chip's
+                        // lists in one DRAM read; a read of the 32 streamers' L1 staging areas was ~4 ms a token, smoke-resident-b)
+                        const InterleavedAddrGen<true> cand_dram{
+                            .bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = sampling::kListBytes};
+                        noc_async_write(stage, cand_dram.get_noc_addr(core), sampling::kListBytes);
+                    }
+                    for (uint32_t u = 0; !kCandStage && u < batch; u++) {
                         const uint32_t r = gr * batch + u;
                         noc_async_write(
                             stage + u * sampling::kListBytes,

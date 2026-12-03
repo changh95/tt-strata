@@ -64,29 +64,45 @@ def ngram_spec():
 
 
 def merge_candidates(keys, ids, k: int):
-    """the top k of the streamers' lists (model.candidates: order keys and vocab ids, [lists, K] int64) as (logits float32, ids int64),
-    largest first, the smaller id first on equal logits (the argmax rule: entry 0 is the greedy token)"""
-    keys, ids = keys.reshape(-1).to(torch.int64), ids.reshape(-1).to(torch.int64)
-    top = (keys * 2**32 + (2**32 - 1 - ids)).topk(k).indices  # (keys < 2^16: the order key first, then the smaller id)
-    kk, ii = keys[top], ids[top]
-    bits = torch.where(kk & 0x8000 != 0, kk & 0x7FFF, ~kk & 0xFFFF)  # (sampling.hpp bf16_of)
-    return (bits.to(torch.int32) << 16).view(torch.float32), ii
+    """the top k of the streamers' lists (model.candidates: order keys and vocab ids, [lists, K]) as numpy (logits float32, ids int64),
+    largest first, the smaller id first on equal logits (the argmax rule: entry 0 is the greedy token). numpy: ~10 us for 4 x 32 lists"""
+    keys = np.asarray(keys).astype(np.uint64).reshape(-1)
+    ids = np.asarray(ids).astype(np.uint64).reshape(-1)
+    comp = (keys << np.uint64(32)) | (np.uint64(0xFFFFFFFF) - ids)  # (keys < 2^16: the order key first, then the smaller id)
+    top = np.argpartition(comp, -k)[-k:]
+    top = top[np.argsort(comp[top])[::-1]]
+    kk = keys[top].astype(np.int64)
+    bits = np.where(kk & 0x8000, kk & 0x7FFF, ~kk & 0xFFFF)  # (sampling.hpp bf16_of)
+    return (bits.astype(np.uint32) << np.uint32(16)).view(np.float32), ids[top].astype(np.int64)
+
+
+_M64 = (1 << 64) - 1
+
+
+def uniform(seed: int, position: int) -> float:
+    """the draw's random number in [0, 1) of (seed, position): splitmix64 — a seeded request repeats, nothing carries over"""
+    x = (int(seed) * 0x9E3779B97F4A7C15 + int(position) + 0x632BE59BD9B4E019) & _M64
+    x = ((x ^ (x >> 30)) * 0xBF58476D1CE4E5B9) & _M64
+    x = ((x ^ (x >> 27)) * 0x94D049BB133111EB) & _M64
+    return ((x ^ (x >> 31)) >> 11) / float(1 << 53)
 
 
 def draw(vals, ids, sampling, position: int) -> int:
     """one token from the candidates (merge_candidates, largest first): sampling = (temperature, top_k, top_p, seed); temperature, then
-    top-k (<= len(vals)), then top-p, then a draw with the random number of (seed, position)"""
+    top-k (<= len(vals)), then top-p, then a draw with the random number of (seed, position) (numpy, float64)"""
     temperature, top_k, top_p, seed = sampling
+    vals, ids = np.asarray(vals, dtype=np.float64), np.asarray(ids)
     k = len(vals) if top_k <= 0 else min(int(top_k), len(vals))
     if temperature <= 0.0 or k == 1:
         return int(ids[0])
-    p = torch.softmax(vals[:k].double() / float(temperature), 0)
+    z = vals[:k] / float(temperature)
+    p = np.exp(z - z.max())
+    p /= p.sum()
     if top_p < 1.0:
-        c = torch.cumsum(p, 0)
+        c = np.cumsum(p)
         p = p * ((c - p) < float(top_p))  # (the smallest prefix whose mass reaches top_p; the first always)
-    g = torch.Generator().manual_seed((int(seed) * 0x9E3779B97F4A7C15 + int(position)) % (2**63 - 1))
-    u = torch.rand((), generator=g, dtype=torch.float64) * p.sum()
-    j = int(torch.searchsorted(torch.cumsum(p, 0), u, right=True).clamp(max=k - 1))
+    u = uniform(seed, position) * p.sum()
+    j = min(int(np.searchsorted(np.cumsum(p), u, side="right")), k - 1)
     return int(ids[j])
 
 

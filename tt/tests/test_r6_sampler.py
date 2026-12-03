@@ -37,11 +37,11 @@ def test_the_merged_candidates_are_the_global_top_k_with_the_argmax_tie_rule():
     logits = torch.randn(5000, generator=g) * 4
     logits[[17, 4000]] = 30.0  # (a tie at the top: the smaller id first)
     keys, ids = _lists(logits, 24)
-    vals, got = R.merge_candidates(keys, ids, K)
+    vals, got = R.merge_candidates(keys.numpy().astype("uint32"), ids.numpy().astype("uint32"), K)
     b = logits.bfloat16().float()
     want = sorted(range(len(b)), key=lambda j: (-float(b[j]), j))[:K]
     assert got.tolist() == want
-    assert torch.equal(vals, b[want])
+    assert vals.tolist() == b[want].tolist()
     assert int(got[0]) == 17
 
 
@@ -75,3 +75,26 @@ def test_the_draws_follow_temperature_top_k_then_top_p():
         cnt[R.draw(vals, ids, (T, k, top_p, 1 + i), 0)] += 1
     assert cnt[k:].sum() == 0
     assert torch.allclose(cnt[:k].double() / n, p, atol=0.015), (cnt / n, p)
+
+
+def test_the_host_path_of_a_sampled_token_is_fast():
+    """R6.1b: the host's share of a sampled token — merging 4 chips x 32 streamers' top-64 lists and the draw — stays far below the
+    device step (smoke-resident-b: 12.7 vs 8.5 ms a token came from reading the 32 streamers' L1 areas, now one DRAM read a chip)"""
+    import time
+    import numpy as np
+    g = np.random.default_rng(3)
+    keys = g.integers(0x8000, 0xC000, size=(128, K), dtype=np.uint32)
+    ids = g.integers(0, 248320, size=(128, K), dtype=np.uint32)
+    t0 = time.perf_counter()
+    for p in range(200):
+        vals, top = R.merge_candidates(keys, ids, K)
+        R.draw(vals, top, (0.8, 20, 0.95, 7), p)
+    per = (time.perf_counter() - t0) / 200
+    assert per < 0.5e-3, per
+
+
+def test_the_random_number_is_uniform_and_seeded():
+    import numpy as np
+    u = np.array([R.uniform(5, p) for p in range(20000)])
+    assert 0.0 <= u.min() and u.max() < 1.0 and abs(u.mean() - 0.5) < 0.01
+    assert R.uniform(5, 7) == R.uniform(5, 7) != R.uniform(6, 7)
