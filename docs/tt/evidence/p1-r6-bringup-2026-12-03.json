@@ -931,5 +931,21 @@
   "qsa_timeline_32K": "1 row: scores done at 12.7 us, selection done at 116.5 us (~104 us of top-512 selection), list 118.1, partial 142.3; 2 rows run the selection per row",
   "reading": "at 32K the 2-row QSA layer adds ~152 us (12 layers: ~1.8 ms per step), mostly the per-row selection; at 32K positions complete blocks (~8,000) stay below the chip-split threshold (8,192), and the 2-row verify has no split yet",
   "raw": "strata-data/probes/p1/r0/r7mix-{1k,32k}-r{1,2}.* (queue117)"
+ },
+ "resident_mtp_serving_default": {
+  "what": "the resident MTP decode (R7, K=1) as the serving default (owner 2026-12-03: serve with MTP on): its own start-up records, Ref A', G7, the make_run_config default, the engine smoke and Strata's unmodified server with the records required",
+  "config": "run-configs/t2-qwen-pack-resident-mtp.json: --decode resident-mtp, KCB 40, 131,072 allocated (131,008 usable), Q2_0 pack, the demo prefill levers, --replay-gate require",
+  "records": {
+   "device": "records-resident-mtp.sh device (queue118, HEAD ee03a4b5): 13 streams through the resident-mtp path, repeat round 1: 13/13 streams identical (deterministic)",
+   "ref_a_prime": "teacher-forced against the dequantized pack (CPU): pass, gate_exact true, 11 hard mismatches, 27 near-ties within 0.25 nat; first hard mismatch by stream: chat 22, document 14, fact 39, list 70, math 19, multilingual 16, prose 83, refactor 0, story 10",
+   "file": "strata-data/ref/pack-q2_0-resident-mtp-greedy-records.jsonl (13 records)"
+  },
+  "G7": "GSM8K first 50, max_new 1024, t2-qwen-pack-resident-mtp-kcb40.json (the same build, gate report): 50/50 (resident 1-row: G7_resident; the gate is >= 49/50)",
+  "default": "make_run_config.py without --decode now writes the resident-mtp run-config (KCB 40, records required): its args equal t2-qwen-pack-resident-mtp.json's",
+  "smoke": "engine_smoke start,bitexact,sampled,stop,errors,quit at HEAD d92321da: ok; start-up replay pass 13/13 records identical, READY 131008 in 185 s; json and chat 96 tokens identical over fresh prefills; same seed identical, other seed differs; STOP -> DONE 0.151 s, the next request works; ERR for an id outside the vocabulary and for prompt + max_new over the context; QUIT exit 0, chips free at once",
+  "server_e2e": "server_e2e serve,kill (Strata's unmodified server, HEAD af90b952): serve: loaded after 278 s, a greedy chat answer 'Paris' (finish stop), the same again identical, streamed (first content 0.204 s), the server's default sampling, /v1/models; SIGTERM: server exit 0, engine gone, chips free. kill: kill -9 of the server -> the engine ends gracefully in 2.4 s (no deadline), chips free",
+  "thermal": "starts: records 49.96 C, G7 49.96 C, smoke 50.6 C, e2e 52.9 C (correctness runs: below 53 C); max during the runs 63.0-68.8 C; AICLK 1350 MHz under load (800 idle)",
+  "reading": "the serving default is now resident-mtp: output 141 / 130 / 109 tok/s at 1K / 4K / 32K (speed_table_s15_mtp), G7 50/50, records required at start",
+  "raw": "strata-data/probes/p1/{records-resident-mtp-cpu.log, g7-mtp.*, smoke-mtp-req.*, e2e-mtp-req.*} (queue118, queue119)"
  }
 }

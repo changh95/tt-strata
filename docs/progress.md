@@ -468,3 +468,27 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
   MoE and with QSA in place (dense): row-0 argmax equal to the 1-row model 11/11 (QSA) and 9/11 (QSA + MoE, the 1-row model is 9/11 vs the
   reference too). Bit-exactness against the 1-row step would need a redesign of the 2-row post-op's summation order, so the target is
   ADR-018's (greedy agreement reported; MTP-on gets its own records and G7). Next: the sparse 2-row QSA, then the draft layer (R7.2).
+
+## 2026-12-03 (night): the resident MTP decode (R7) serves by default; the prefill redesign plan approved
+Evidence: `docs/tt/evidence/p1-r6-bringup-2026-12-03.json` (keys r7_hc_rewrite, r72_*, r7_engine_bringup, speed_table_s15_mtp,
+r7_reduced_draft_vocab, r7_mixer_by_type, resident_mtp_serving_default).
+- **R7.2, the MTP draft on the resident engine:** the 1-layer draft (its own QSA caches, the 512-expert MoE from the demo's BF4 MTP cache,
+  the shared LM head) beside the 2-row verify; the draft's input fused on the device (hub-fed); acceptance on device 0.76-0.79 on the
+  code-review stream (0.66-0.86 by text); the reject path exact (the fed draft equals a host reference draft at 255/255 positions).
+  K = 1 step: 12.3 / 15.3 / 18.4 ms at 1K / 32K / 131K (main 2-row 11.0 / 14.0 / 16.7, draft 1.0 / 1.26 / 1.53).
+  A draft head over the first 64K ids was measured and kept off (-0.34 ms per step, -3.5 points of acceptance).
+- **Engine `--decode resident-mtp`** (KCB 40 at 131K): speed table s15 (code-review prompts, 256 generated): output 141 / 130 / 109 tok/s
+  at 1K / 4K / 32K (no MTP, s14: 127 / 115 / 101); prompt 1,616-1,623 / 2,062 / 2,254-2,259 tok/s.
+- **Its own gates (ADR-018):** start-up records made through the resident-mtp path (13, `--repeat 2` identical; Ref A' pass: 11 hard
+  mismatches, 27 near-ties within 0.25 nat); G7 GSM8K first 50: **50/50**. `make_run_config` without `--decode` now writes the
+  resident-mtp run-config (KCB 40, records required); with it the engine smoke passes (replay 13/13, bitexact, sampled, STOP 0.15 s,
+  errors, quit) and so does Strata's unmodified server in front (serve; kill -9 of the server -> graceful engine end in 2.4 s).
+- **Where the 2-row step's time goes** (r7_mixer_by_type): at 32K the per-row top-512 selection (~104 us per row per QSA layer; the scores
+  are done at 12.7 us) adds ~1.8 ms per step; at 1K the extra row costs ~2.9 ms (hyper-connections 1.33, MoE union 0.59, MoE imbalance
+  0.41, mixers 0.45). Next: the chip-split threshold and a selection probe (r7cs), a selection whose serial part does not grow with
+  context, the 2-row hyper-connection pass, the 2-row chip-split.
+- **Prefill redesign** (`docs/tt/prefill-redesign-plan.md`, approved by the owner): Option 2a, our own slab program of few large programs
+  (bfp8 activations, a sequence-parallel residual in L1, a slab MoE that reads each expert once, prefill writing the decode's state);
+  RP0 (measurements) started. Prompt is 43% / 40% of the stop line at 4K / 32K.
+- **Lessons from a bare-metal QB2 engine** (`docs/tt/qb2-regen-lessons.md`): 15 principles with our measured costs and their DeepSeek
+  relevance; no code or mechanism of that engine is adopted (owner).
