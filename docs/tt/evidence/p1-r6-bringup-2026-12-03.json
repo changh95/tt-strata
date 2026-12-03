@@ -325,5 +325,40 @@
   "r71g_moe": "with the MoE on both rows, 11 steps: row 0 at the 1-row model's level every step; row-0 argmax equal to the 1-row model's at 10 of 11 (the 11th: verify = reference, 1-row model differs); row 1 at p+1 reproduces the next step's row 0 (argmax and logits rel equal to 5 digits)",
   "bit_exactness": "not yet: R equal at half 0, rounding-level differences from half 1 (target under review)",
   "raw": "strata-data/probes/p1/r0/r71{n,w2,t,h,p,w,x,lo,g}-*.{out,json,taps.pt} (queues 86-97)"
+ },
+ "speed_table_s13_head_8a6f10af": {
+  "what": "the serving config's speed table at HEAD 8a6f10af (resident decode, chip-split in the serving build, R6.1c sampler; s12's method: engine_speed.py, code-review prompts, 256 generated, 131K allocated)",
+  "prompt_tok_s": {
+   "1K": [
+    1721,
+    1728
+   ],
+   "4K": [
+    2158,
+    2165
+   ],
+   "32K": [
+    2343,
+    2348
+   ]
+  },
+  "output_tok_s": {
+   "1K": [
+    116.7,
+    118.1
+   ],
+   "4K": [
+    106.8,
+    107.1
+   ],
+   "32K": [
+    95.4,
+    94.0
+   ]
+  },
+  "reading": "the same as s12 within run-to-run spread: the 32K point (32,055 prompt tokens = 8,013 complete blocks) stays below the split's 8,192-block switch, so the split first helps past ~32.8K (120K: -0.86 ms/token, chip_split_in_serving)",
+  "thermal": "start below 50 C, max 66.0 C, AICLK median 1350 MHz",
+  "smoke": "smoke-resident-h at the same HEAD: start, replay 13/13, bitexact, quit ok",
+  "raw": "strata-data/probes/p1/s13-resident.*, smoke-resident-h.* (queues 98-99)"
  }
 }
