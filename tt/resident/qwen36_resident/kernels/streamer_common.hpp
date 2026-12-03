@@ -438,6 +438,18 @@ constexpr uint32_t kHcProbe = get_named_compile_time_arg_val("hc_probe");
 constexpr bool kHcR0 = kHc && get_named_compile_time_arg_val("hc_r0") != 0;
 constexpr uint32_t cb_hc_r0 = 37;
 static_assert(!kHcR0 || (!kPle && groups == 1 && kNR > 1), "R7.2: the draft model — no PLE, one group, a verify of 2 rows");
+// (P1 R7.2 (1), named arg hc_fuse, with hc_r0: the MTP's input fusion on device, fn_mtp.fusion) the token state holds the main model's
+// residual h after its last layer (4 vectors, branch b at kTokX0 + b Ht tiles) and E = fc_embedding(norm_e(e)) of the rows' tokens
+// (vector 4: a host table by token id), not R0; R0_b = rs fc_hidden((1 + nh_b) h_b) + E with rs = rsqrt(sum_b |h_b|^2 / 10240 + eps)
+// per row. Chip c's K slice in four hub rounds 0..3 before layer 0's (hc_r0 shifted by kHcFuseRounds): round b the partials of
+// branch b, a fusion unit (b, j) the [K = 20 tiles] product bf16(h_b) . W_b of hidden tile j (W_b = diag(1 + nh_b) fh^T, chip c's rows;
+// the DJ entry's geometry, its own tensor streamed before layer 0's GR), to slot tile j; streamer i's tiles j = i, i + 32 (, i + 64
+// < 80) in a runtime word (bytes 0..2, byte 3 the count); round 3 also the ss streamers' ss_b of h_b (slot tile kFuseSs0 + b, element 0
+// of each row). The writer copies each round's chip slice P_b into cb_hc_r0's pages b kHcRV (h_b there was copied to cb_hc_r16 first,
+// the units' in0); the step's first write sets R_b = rs_u P_b + E (row u). cb_fuse_out: the units' pages, all rounds' without a wrap.
+constexpr bool kHcFuse = kHcR0 && get_named_compile_time_arg_val("hc_fuse") != 0;
+constexpr uint32_t kHcFuseRounds = kHcFuse ? 4 : 0, kFuseSs0 = 80, cb_fuse_out = 38, kFuseOutPages = 16;
+static_assert(!kHcFuse || (kNR == 2 && Ht >= kFuseSs0 + 4 && 4 * 3 + 1 <= kFuseOutPages), "R7.2 (1): 2 rows, the ss tiles after x");
 // (R7.1(a): a verify step's conv ring has 16 slots, position mod 16 — rejected rows never overwrite a slot the next step reads;
 // fn_hcb.PLE_RING)
 constexpr uint32_t kPleSeg0 = 80, kPleRr0 = 88, kPleRing = verify ? 16 : 9;
@@ -460,8 +472,8 @@ struct EntryGeo<kPleC, true> {
     static constexpr uint32_t block_bytes = kPleViews * 2048;
     static constexpr uint32_t cb = cb_ple_c;
 };
-// the hub round of layer l's first round (the mixer's DJ round), and of the final mixer's (l = layers)
-constexpr uint32_t hc_r0(uint32_t l) { return 6 * l + (kPle && l >= kPleLayer ? 1 : 0); }
+// the hub round of layer l's first round (the mixer's DJ round), and of the final mixer's (l = layers); R7.2 (1): after the fusion's
+constexpr uint32_t hc_r0(uint32_t l) { return kHcFuseRounds + 6 * l + (kPle && l >= kPleLayer ? 1 : 0); }
 
 struct RingCursor {
     uint32_t pos = 0;

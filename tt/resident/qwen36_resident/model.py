@@ -914,6 +914,26 @@ def hc_dj_mat(gw, c):
     return rows[branch, :, idx].T.contiguous()  # [640, 48 x 32]
 
 
+def hc_fuse_tiles(i):
+    """(R7.2 (1), streamer_common.hpp kHcFuse) streamer i's fusion units: the hidden tiles i, i + 32, i + 64 (< 80), the same each round"""
+    return [j for j in (i, i + 32, i + 64) if j < HIDDEN_REAL // TILE]
+
+
+def hc_fuse_cols(S=32, banks=8):
+    """(R7.2 (1)) per bank and core j: its fusion columns in consumption order, round b's units (column 80 b + j') before round b + 1's"""
+    core = lambda bk, j: bk * PER_BANK + j  # noqa: E731
+    nt = HIDDEN_REAL // TILE
+    return [[[nt * b + t for b in range(4) for t in hc_fuse_tiles(core(bk, j))] for j in range(PER_BANK)] for bk in range(banks)]
+
+
+def hc_fuse_mat(fw, c):
+    """(R7.2 (1)) chip c's fusion matrix [640, 4 x 2560]: column 2560 b + n = row n of fc_hidden times (1 + nh_b) on chip c's input
+    columns (fn_mtp.fusion: norm_4H's weight folded into fc_hidden per branch; the rsqrt scale is the device's, after the K sum)"""
+    sl = _hc_slice(c)
+    fh, nh = fw["fh"].float(), fw["nh"].float().reshape(4, HIDDEN_REAL)
+    return torch.cat([(1.0 + nh[b, sl])[:, None] * fh[:, sl].T for b in range(4)], dim=1)
+
+
 def ple_k_split():
     """(R2 D3) per streamer i (32): (branch, [hidden tiles j of the chip slice]) of its K columns, 8 streamers per branch (fn_ple.k_split)"""
     sizes = [3, 3, 3, 3, 2, 2, 2, 2]
@@ -1340,6 +1360,10 @@ class ResidentModel:
         # (P1 R7.2: hc["r0"] — the MTP draft model, streamer_common.hpp kHcR0: the step starts from a residual per branch, token_state(r0=))
         self.hc_r0 = bool(hc.get("r0")) if hc is not None else False
         assert not self.hc_r0 or (self.ple is None and verify and R == 2), "R7.2: the draft model — no PLE, a verify of 2 rows"
+        # (P1 R7.2 (1): hc["fuse"] — fn_mtp.fusion_weights' dict (ne, nh, fe, fh): the input fusion on device, streamer_common.hpp kHcFuse;
+        # token_state(r0=[B, 5, <= HIDDEN]): the main model's residual h_0..h_3 after its last layer and E = fc_embedding(norm_e(e)))
+        self.hc_fuse = hc.get("fuse") if hc is not None else None
+        assert self.hc_fuse is None or self.hc_r0, "R7.2 (1): the fusion is the draft model's (hc r0)"
         assert self.ple is None or (layers > PLE_LAYER and embed is None), "R2 D3: the PLE needs layer 1, and the host's e row (no feed)"
         if hc is not None:
             assert groups == 1 and fc is None and not rows and (B == 1 or (verify and B == 2 and R == 2)), \
@@ -1578,6 +1602,11 @@ class ResidentModel:
                 self.hc_w.append((t, stride if k > 1 else 0, k))
             gam = hc_gamma_rows(self.hc_grs_all, n, B)
             self.hc_gamma = dram_t(gam, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+            self.hc_fuse_t = None
+            if self.hc_fuse is not None:  # (R7.2 (1): the fusion units' columns in the DJ entry's geometry, hc_fuse_mat / hc_fuse_cols)
+                layout = BankLayout(HC_DJ_KT, hc_fuse_cols(S, banks), block_geometry(HC_DJ_KT, PROJ_DT)[0])
+                self.hc_fuse_t, _, _ = stacked([self.hc_fuse], layout, HC_DJ_KT, PROJ_DT, mat_of=hc_fuse_mat)
+                self._keep.append(self.hc_fuse_t)
             if hc.get("dump"):
                 self.hc_dump = dram_t(torch.zeros(n * (2 * layers + 1), 4 * hc_rv(B) * 1024), ttnn.float32, ttnn.ROW_MAJOR_LAYOUT)
             if self.ple is not None:  # (R2 D3: the PLE's columns in the kQkvz entry's geometry; its tables)
@@ -1999,7 +2028,7 @@ class ResidentModel:
         # ---- token state: ring step, positions, x0, rope tables of the positions
         # (row groups: group gr's x0 at TOK_X0 + gr * Ht tiles, row r's rope at rope_off + r * 3 tiles, and the rows'
         # positions at tok_pos_off, 64 B aligned, one word per row)
-        self.rope_off = TOK_X0 + (4 if self.hc_r0 else 2 if self.fc or self.ple is not None else 1) * d.Ht * 64 * LR  # (D3: e after x0)
+        self.rope_off = TOK_X0 + (5 if self.hc_fuse is not None else 4 if self.hc_r0 else 2 if self.fc or self.ple is not None else 1) * d.Ht * 64 * LR  # (D3: e after x0)
         # (R4.1b-2, QSA in place: + the block start's rope tiles after the position's, batch 1)
         self.tok_words = (self.rope_off + 3 * 2048 * LR + (3 * 2048 * LR if QSA_INPLACE else 0)) // 4  # (R7.1(b2): per row)
         if groups > 1:
@@ -2125,7 +2154,8 @@ class ResidentModel:
         self.ts_t = ts_buf(grid, S, layers * 32) if timeline else None
         ts_addr = self.ts_t.buffer_address() if timeline else 0
         # the hub's: per round (per sub-round with row groups) 8 words (mlp_hub.cpp kHubTs)
-        hub_rounds = 6 * layers + (2 if lm_head else 0) + (1 if self.ple is not None else 0) if hc is not None else 2 * layers + int(self.fc)
+        hub_rounds = (6 * layers + (2 if lm_head else 0) + (1 if self.ple is not None else 0) + (4 if self.hc_fuse is not None else 0)
+                      if hc is not None else 2 * layers + int(self.fc))
         self.hub_ts_t = ts_buf(hub_grid, 1, hub_rounds * self.groups * 8) if timeline else None
         self.l1_addrs += [ts_addr, self.hub_ts_t.buffer_address()] if timeline else []
         # (debug: the attention leader's timeline per (layer, user) iteration, row groups)
@@ -2374,7 +2404,9 @@ class ResidentModel:
                 if self.ple is not None:  # (R2 D3: e, the K / V columns, w, the partials)
                     cbs += [tiny_cb(PLE_CB_E, d.Ht), tiny_cb(PLE_CB_KV, 4), tiny_cb(PLE_CB_W, 4), tiny_cb(PLE_CB_P, 3), tiny_cb(PLE_CB_OUT, 5)]
                 if self.hc_r0:  # (R7.2: the starting residual's chip slices, kHcRV bf16 32 x 32 pages a branch, streamer_common.hpp cb_hc_r0)
-                    cbs.append(cb(37, grid, 4 * rv))
+                    cbs.append(cb(37, grid, (5 if self.hc_fuse is not None else 4) * rv))  # (R7.2 (1): h_0..h_3, E)
+                if self.hc_fuse is not None:  # (R7.2 (1): the fusion units' pages, streamer_common.hpp cb_fuse_out / kFuseOutPages)
+                    cbs.append(tiny_cb(38, 16))
             if self.verify:
                 cbs.append(cb(36, grid, 3 if R == 2 else n_shift))
             # hub: slots (2 parities x chips) and their sum x (32x32 views), fabric packet headers (2 parities x
@@ -2779,6 +2811,7 @@ class ResidentModel:
                 ("ple_debug", PLE_DEBUG if self.ple is not None else 0),  # (triage, streamer_common.hpp kPleDebug)
                 ("hc_probe", HC_PROBE if B > 1 else 0),  # (R7.1 triage, streamer_common.hpp kHcProbe)
                 ("hc_r0", int(self.hc_r0)),  # (R7.2: the MTP draft model's starting residual, streamer_common.hpp kHcR0)
+                ("hc_fuse", int(self.hc_fuse is not None)),  # (R7.2 (1): its input fusion on device, kHcFuse, mlp_hub.cpp)
                 *[(f"hc_dj_{k}", v) for k, v in zip(("kt", "sb", "pages", "page", "block"), (HC_DJ_KT, *block_geometry(HC_DJ_KT, PROJ_DT)))],
                 ("moe_shared", int(self.moe_shared)),  # (slice 2: + the shared expert, kMoeShared)
                 ("moe_router", int(self.moe_router)),  # (slice 3: the router on device, kMoeRouter)
@@ -3000,6 +3033,12 @@ class ResidentModel:
                             hc_wr += [self.ple_ring_t.buffer_address(), (PLE_SEG0 + i % 8) * 64 + 16 * (i // 8)]
                             hc_rr += [len(self.ple_cols[bank][j]), self.ple_wt.buffer_address(), 0, 1]
                             hc_rr += [self.ple_w_t.buffer_address(), self.ple_c_t.buffer_address(), self.ple_ring_t.buffer_address(), i]
+                        if self.hc_fuse is not None:  # (R7.2 (1): the fusion units, streamer_reader / writer / compute.cpp kHcFuse)
+                            ft = hc_fuse_tiles(i)
+                            fw_ = sum(t_ << (8 * k) for k, t_ in enumerate(ft)) | (len(ft) << 24)
+                            hc_cr += [fw_]
+                            hc_wr += [fw_]
+                            hc_rr += [4 * len(ft), self.hc_fuse_t.buffer_address(), 0, 1]
                     ent = []
                     for cnt, (t, stride, copies) in zip(counts, self.w_entries):
                         ent += [cnt if t is not None else 0, t.buffer_address() if t is not None else 0, stride, copies]
@@ -3045,8 +3084,8 @@ class ResidentModel:
                 ] + rect_cover(mesh, cores)
                 # (R2, hc: 6 rounds a layer: DJ, gather, y of the mixer, then of the MLP; the last y goes to the streamers for the final
                 # write)
-                rounds = (6 * layers + (2 if lm_head else 0) + (1 if self.ple is not None else 0) if self.hc is not None
-                          else 2 * layers + int(self.fc))
+                rounds = (6 * layers + (2 if lm_head else 0) + (1 if self.ple is not None else 0) + (4 if self.hc_fuse is not None else 0)
+                          if self.hc is not None else 2 * layers + int(self.fc))  # (R7.2 (1): + the fusion's 4)
                 hub_ct = [n, chip, HIDDEN * 2 * B, packet_bytes, rounds, S, SEM_GATHER, SEM_SLOTS]
                 hub_ct += [SEM_FLAG, int(lm_head or self.hc is not None), 1, 1, SEM_ADDR]
                 hub_ct += [int(self.feed), sts[0].max_pos, self.tok_words * 4, self.rope_off, 3 * 2048]
@@ -3967,9 +4006,11 @@ class ResidentModel:
         x0_dev = torch.cat([tiny_order(x0[g * b : (g + 1) * b]) for g in range(self.groups)])
         words[TOK_X0 // 2 : TOK_X0 // 2 + x0.numel()] = bf16_bits(x0_dev)
         if self.hc_r0:  # (R7.2, the draft model: r0 [B, 4, <= HIDDEN] the starting residual, branch b as vector b at TOK_X0 + b Ht tiles)
+            # (R7.2 (1), hc fuse: r0 [B, 5, <= HIDDEN] the fusion's inputs, h_0..h_3 then E)
             assert r0 is not None, "the draft model's step starts from r0"
-            r0 = r0.float().reshape(B, 4, -1)
-            for bb in range(4):
+            nvec = 5 if self.hc_fuse is not None else 4
+            r0 = r0.float().reshape(B, nvec, -1)
+            for bb in range(nvec):
                 v = torch.zeros(B, HIDDEN)
                 v[:, : r0.shape[-1]] = r0[:, bb]
                 o = (TOK_X0 + bb * self.d.Ht * 64 * B) // 2

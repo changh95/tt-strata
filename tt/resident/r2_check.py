@@ -1406,7 +1406,9 @@ def verify3(ns) -> dict:
     argmax d0 (p + 2's draft), d1 (p + 3's). Acceptance: d0 against a1 — the verifier's token at p + 2 after the true prefix — and d1
     against the next step's a0, over the generated positions, and over those where the stream is the verifier's own greedy path (the
     rate MTP-on decoding of the model's own text would see). --ref-steps: the first steps' draft rows also on the CPU (fn_mtp.mtp_step on
-    the device's h and the same weights): the drafts' argmax and the residual against the device's."""
+    the device's h and the same weights): the drafts' argmax and the residual against the device's. --fuse (R7.2 (1)): the fusion on
+    device — the host writes h and fn_mtp.fusion_e of the tokens (token_state r0 [2, 5, 2560]); r0_rel / r0_max_abs: the device's starting
+    residual against the host's fp32 fusion."""
     import ttnn
     import flashnext as F
     import fn_mtp
@@ -1418,14 +1420,15 @@ def verify3(ns) -> dict:
     ns.max_pos = max(ns.max_pos, -(-(2 * n_steps + 8) // 1024) * 1024)
     src = F.PackSource(ns.pack, ns.tier)
     emb, embed = ple_lookup(src, ns), embed_rows(src)
-    res = dict(mode="verify3", item=ns.item, prompt_len=plen, steps=n_steps, rows=[])
+    fuse = bool(getattr(ns, "fuse", False))
+    res = dict(mode="verify3", item=ns.item, prompt_len=plen, steps=n_steps, fuse=fuse, rows=[])
     pc = time.perf_counter
     with session(ns) as mesh:
         t0 = pc()
         main, d, loaded = r5_model(mesh, ns, fake_routed=getattr(ns, "fake", False), verify=True, hc_dump=True)
         mw = fn_mtp.mtp_weights(d)
         moe = None if getattr(ns, "fake", False) else fn_mtp.mtp_moe_device(mesh, mw["lay"])
-        draft = fn_mtp.mtp_model(mesh, d, mw, loaded["w"]["head"], ns.max_pos, moe=moe, dump=True)
+        draft = fn_mtp.mtp_model(mesh, d, mw, loaded["w"]["head"], ns.max_pos, moe=moe, dump=True, fuse=fuse)
         res["build_s"] = round(pc() - t0, 1)
         print(f"verify3: built in {res['build_s']} s", flush=True)
         ref_st = None
@@ -1449,16 +1452,24 @@ def verify3(ns) -> dict:
             h = main.hc_r()[-1]  # [2, 4, 2560]: the residual after the last layer, per row
             b_ = pc()
             e2 = torch.stack([embed(ids[p + 1])[:2560], embed(ids[p + 2])[:2560]])
-            r0 = fn_mtp.fusion(e2, h, mw["fw"])
+            if fuse:  # (R7.2 (1): the device fuses; the host's fp32 fusion only for the check below)
+                r0_in = torch.cat([h.float().reshape(2, 4, -1), fn_mtp.fusion_e(e2, mw["fw"])[:, None]], dim=1)
+            else:
+                r0 = r0_in = fn_mtp.fusion(e2, h, mw["fw"])
             c_ = pc()
-            draft.step(draft.token_state(torch.zeros(2, HIDDEN), [p, p + 1], ring=p, r0=r0))
+            draft.step(draft.token_state(torch.zeros(2, HIDDEN), [p, p + 1], ring=p, r0=r0_in))
             ttnn.synchronize_device(mesh)
             d0, d1 = [int(v) for v in draft.argmax()]
             row.update(a=[a0, a1], d=[d0, d1], main_ms=round((b_ - a_) * 1e3, 2), fusion_ms=round((c_ - b_) * 1e3, 2),
                        draft_ms=round((pc() - c_) * 1e3, 2))
             if s_ < 2 or ref_st is not None and s_ < ns.ref_steps:
                 r_start = draft.hc_r()[0]  # (the draft step's starting residual as the device holds it: r0 in bf16)
-                row["r0_max_abs"] = float((r_start - r0.bfloat16().float()).abs().max())
+                if fuse:
+                    r0 = fn_mtp.fusion(e2, h, mw["fw"])
+                    row["r0_rel"] = round(fn_mtp._rel(r_start, r0), 5)
+                    row["r0_max_abs"] = float((r_start - r0).abs().max())
+                else:
+                    row["r0_max_abs"] = float((r_start - r0.bfloat16().float()).abs().max())
             if ref_st is not None and s_ < ns.ref_steps:  # (the CPU's draft rows on the device's h)
                 dev_res = draft.hc_r()[-1]
                 cpu = []
@@ -1866,6 +1877,7 @@ def main(argv=None) -> int:
                     help="r5 / tpot: R5.3, the host PLE lookup (ple_host.py, bit-identical; ram: its table loaded into memory first) or the "
                          "per-row stub")
     ap.add_argument("--ref-steps", type=int, default=0, help="verify3: the first steps' draft rows also on the CPU (fn_mtp.mtp_step)")
+    ap.add_argument("--fuse", action="store_true", help="verify3: the MTP's input fusion on device (R7.2 (1))")
     ap.add_argument("--rows", type=int, default=1, choices=(1, 2),
                     help="tpot: R7.1, 2 = the 2-row verify step of the same model, fed the item's stream two tokens a step (K = 1's cost)")
     ap.add_argument("--feed", default="argmax", choices=("argmax", "stream"),

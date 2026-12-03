@@ -768,6 +768,38 @@ void kernel_main() {
     if constexpr (fc_in) {
         send_partial(0);
     }
+    if constexpr (kHcFuse) {
+        // (R7.2 (1): runtime arg after the HC ones — this streamer's fusion units, streamer_common.hpp; all of it in this block: a
+        // lambda defined outside it changed the other builds' code)
+        const uint32_t fuse_word = get_arg_val<uint32_t>(hc_args + 6);
+        // R7.2 (1) (kHcFuse): fusion round b. Compute's pages (cb_fuse_out): the units' tiles to their slot tiles (fuse_word), then (round 3)
+        // an ss streamer's ss page to slot tile kFuseSs0 + its branch; then the round's sum: its chip slice P_b into cb_hc_r0's pages b kHcRV
+        // (2560 B of tiny tiles, the views' tails stay zero) before the next round's partial (the hub's next sum lands in cb_x after it)
+        auto hc_fuse = [&](uint32_t b) {
+            const uint32_t n = fuse_word >> 24, ss = b == 3 ? hc_ss_b1 : 0, pages = n + (ss ? 1 : 0);
+            cb_wait_front(cb_fuse_out, pages);
+            const uint32_t slot = hc_slot(b), src = get_read_ptr(cb_fuse_out);
+            for (uint32_t k = 0; k < n; k++) {
+                const uint32_t j = (fuse_word >> (8 * k)) & 0xff;
+                noc_async_write(src + k * kTileBytes, get_noc_addr(hub_x, hub_y, slot + j * kTileBytes), kTileBytes);
+            }
+            if (ss) {
+                noc_async_write(src + n * kTileBytes, get_noc_addr(hub_x, hub_y, slot + (kFuseSs0 + ss - 1) * kTileBytes), kTileBytes);
+            }
+            noc_async_write_barrier();
+            noc_semaphore_inc(hub_gather_sem, 1);
+            cb_pop_front(cb_fuse_out, pages);
+            noc_semaphore_wait_min(slots_sem, b + 1);
+            noc_async_write(
+                cb_base(cb_x) + kHcSlice * chip * kTileBytes,
+                get_noc_addr(cb_base(cb_hc_r0) + b * kHcRV * 2048),
+                kHcSlice * kTileBytes);
+            noc_async_write_barrier();
+        };
+        for (uint32_t b = 0; b < 4; b++) {
+            hc_fuse(b);  // (the fusion's rounds 0..3; layer 0's first write follows hc_rounds' token)
+        }
+    }
     uint32_t g = 0;
     uint32_t o_expected = 0;  // o writes so far: o_heads per GDN layer, the leader per attention layer
     for (uint32_t l = 0; l < layers; l++) {

@@ -2124,6 +2124,136 @@ __attribute__((noinline)) void ple_post() {
     hc_sync();
 }
 
+// (R7.2 (1), kHcFuse: the MTP's input fusion, streamer_common.hpp) the step's h_b (cb_hc_r0's pages b kHcRV) as the bf16 state views:
+// the fusion units' in0 (cb_hc_r16t's tiny tiles) and the ss streamers' squares; cb_hc_r0 stays at the front (the writer puts P_b there)
+__attribute__((noinline)) void hc_fuse_in() {
+    cb_wait_front(cb_hc_r0, 5 * kHcRV);
+    for (uint32_t b = 0; b < 4; b++) {
+        tile_regs_acquire();
+        hc_copy_from(cb_hc_r0);
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            copy_tile(cb_hc_r0, b * kHcRV + w, w);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_hc_r16);
+        pack_init(cb_hc_r16);
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            pack_tile<true>(w, cb_hc_r16, b * kHcRV + w);
+        }
+        tile_regs_release();
+    }
+    hc_sync();
+}
+
+// (R7.2 (1)) fusion round b's pages: this streamer's units (fw: hidden tiles in bytes 0..2, their count in byte 3), bf16(h_b) . W_b's
+// column of each (two blocks of the DJ entry), then (round 3) an ss streamer's ss page of h_b (ss_b1 = b' + 1), as hc_dj's
+__attribute__((noinline)) void hc_fuse_round(uint32_t b, uint32_t fw, uint32_t ss_b1) {
+    constexpr uint32_t sb = Entry<kHcDJ>::sb;
+    const uint32_t n = fw >> 24, pages = n + (ss_b1 ? 1 : 0);
+    cb_reserve_back(cb_fuse_out, pages);
+    hc_mm_init<kHcLo>(cb_hc_r16t, Entry<kHcDJ>::cb);
+    pack_reconfig_data_format(cb_fuse_out);
+    pack_init(cb_fuse_out);
+    for (uint32_t i = 0; i < n; i++) {
+        tile_regs_acquire();
+        for (uint32_t kb = 0; kb < Entry<kHcDJ>::nkb; kb++) {
+            with_block<kHcDJ>([&] { hc_mm<kHcLo>(cb_hc_r16t, Entry<kHcDJ>::cb, hc_r16_tiny(b, 0) + kb * sb, 0, sb, 0); });
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(0, cb_fuse_out);
+        tile_regs_release();
+    }
+    if (ss_b1) {
+        hc_ss(ss_b1 - 1, cb_fuse_out);
+    }
+    cb_push_back(cb_fuse_out, pages);
+}
+
+// (R7.2 (1)) the step's first write of the fused draft: rs_u = rsqrt(sum_b ss_b,u / 10240 + eps) from round 3's ss tiles (cb_x, whose
+// front is the reader's x0: the hub's rounds land at its base; the writer's token after round 3's copy), then per branch R_b,w = Av . P_b,w
+// + E_w (Av: row R of the view rs_{R % NR}; P_b and E bf16 in cb_hc_r0), packed to both state views — hc_write's per-branch scheme
+constexpr uint32_t kHcInv10240 = __builtin_bit_cast(uint32_t, __builtin_bit_cast(float, kHcInv2560) * 0.25f);
+__attribute__((noinline)) void hc_fuse_r0() {
+    cb_wait_front(cb_x, Ht);
+    cb_wait_front(cb_hc_tok, 1);
+    uint32_t rs[kNR];
+    cb_reserve_back(cb_hc_s, 1);
+    tile_regs_acquire();
+    hc_copy_from(cb_x);
+    for (uint32_t b = 0; b < 4; b++) {
+        copy_tile(cb_x, kFuseSs0 + b, b);
+    }
+    add_binary_tile_init();
+    for (uint32_t b = 1; b < 4; b++) {
+        hc_row_add(0, b, 0);
+    }
+    binop_with_scalar_tile_init();
+    hc_row_mul_s(0, kHcInv10240);
+    hc_row_add_s(0, eps_bits);
+    rsqrt_tile_init();
+    hc_row_rsqrt(0);
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_reconfig_data_format(cb_hc_s);
+    pack_init(cb_hc_s);
+    pack_tile(0, cb_hc_s);
+    tile_regs_release();
+    cb_push_back(cb_hc_s, 1);
+    cb_wait_front(cb_hc_s, 1);
+    for (uint32_t u = 0; u < kNR; u++) {
+        rs[u] = read_tile_value(cb_hc_s, 0, hc_fidx(u, 0));
+    }
+    cb_pop_front(cb_hc_s, 1);
+    for (uint32_t b = 0; b < 4; b++) {
+        tile_regs_acquire();
+        hc_copy_from(cb_hc_r16);
+        for (uint32_t u = 0; u < kNR; u++) {
+            copy_tile(cb_hc_r16, kHcUPage + u, u);
+        }
+        binop_with_scalar_tile_init();
+        for (uint32_t u = 0; u < kNR; u++) {
+            mul_unary_tile(u, rs[u]);
+        }
+        add_binary_tile_init();
+        for (uint32_t u = 1; u < kNR; u++) {
+            add_binary_tile(0, u, 0);
+        }
+        hc_copy_from(cb_hc_r0);
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            copy_tile(cb_hc_r0, b * kHcRV + w, 1 + w);
+            copy_tile(cb_hc_r0, 4 * kHcRV + w, 1 + kHcRV + w);
+        }
+        mul_binary_tile_init();
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            mul_binary_tile(1 + w, 0, 1 + w);
+        }
+        add_binary_tile_init();
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            add_binary_tile(1 + kHcRV + w, 1 + w, 1 + w);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_reconfig_data_format(cb_hc_r32);
+        pack_init(cb_hc_r32);
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            pack_tile<true>(1 + w, cb_hc_r32, b * kHcRV + w);
+        }
+        pack_reconfig_data_format(cb_hc_r16);
+        pack_init(cb_hc_r16);
+        for (uint32_t w = 0; w < kHcRV; w++) {
+            pack_tile<true>(1 + w, cb_hc_r16, b * kHcRV + w);
+        }
+        tile_regs_release();
+    }
+    cb_pop_front(cb_hc_r0, 5 * kHcRV);
+    cb_pop_front(cb_hc_tok, 1);
+    cb_pop_front(cb_x, Ht);
+    hc_sync();
+    hc_mark(0);
+}
+
 // one GR read of the half-layer: the write of the previous block's y (or R from x0 at the step start), the DJ round's pages, the
 // post-op after it (a for the next write); h = x_in reaches the block through cb_h (the writer's copy of the gather round's vector).
 // (D3: the PLE between the write and the DJ round on layer kPleLayer's mixer read, ple_word its columns)
@@ -2132,7 +2262,11 @@ FORCE_INLINE void hc_read(bool first, uint32_t* a, uint32_t units_word, uint32_t
     uint32_t r[4 * kNR];
     if constexpr (kHcR0) {
         if (first) {
-            hc_start_r0();  // (R7.2: the draft model starts from its own residual per branch)
+            if constexpr (kHcFuse) {
+                hc_fuse_r0();  // (R7.2 (1): from the fusion's rounds)
+            } else {
+                hc_start_r0();  // (R7.2: the draft model starts from its own residual per branch)
+            }
         } else {
             hc_write(a, first);
         }
@@ -2250,6 +2384,15 @@ void kernel_main() {
         }
     }
 
+    if constexpr (kHcFuse) {
+        // (R7.2 (1): the fusion's rounds 0..3, before layer 0's; its first write takes R from them, hc_fuse_r0. Runtime arg after the
+        // HC ones: this streamer's fusion units)
+        const uint32_t fuse_word = get_arg_val<uint32_t>(hc_args + 4);
+        hc_fuse_in();
+        for (uint32_t b = 0; b < 4; b++) {
+            hc_fuse_round(b, fuse_word, b == 3 ? hc_ss_b1 : 0);
+        }
+    }
     static_assert(!fc_in || groups == 1, "the MTP draft layer (fc_in) runs one group");
     if constexpr (fc_in) {
         // this chip's K slice of the fc (see streamer_common.hpp); no residual

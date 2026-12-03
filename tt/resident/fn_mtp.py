@@ -90,10 +90,16 @@ def zc_rms(x: torch.Tensor, w: torch.Tensor, eps: float = EPS) -> torch.Tensor:
     return x * torch.rsqrt(x.square().mean(dim=-1, keepdim=True) + eps) * (1.0 + w.float())
 
 
+def fusion_e(e: torch.Tensor, fw: dict, eps: float = EPS) -> torch.Tensor:
+    """the fusion's embedding half fc_embedding(norm(e)) [..., 2560] in fp32: a function of the token alone (R7.2 (1): the draft model's
+    token state carries it, E; the device adds fc_hidden(norm_4H(R)) to it)"""
+    return zc_rms(e[..., :H], fw["ne"], eps) @ fw["fe"].float().T
+
+
 def fusion(e: torch.Tensor, R: torch.Tensor, fw: dict, eps: float = EPS) -> torch.Tensor:
     """reference.mtp_input_fusion in fp32: e [..., 2560] (the token's embedding), R [..., 4, 2560] or [..., 10240] (the backbone's
     residual) -> the MTP's starting residual [..., 4, 2560]: branch b = fc_hidden(norm_4H(R))_b + fc_embedding(norm(e))"""
-    emb = zc_rms(e[..., :H], fw["ne"], eps) @ fw["fe"].float().T
+    emb = fusion_e(e, fw, eps)
     lead = R.shape[:-2] if R.shape[-2:] == (B, H) else R.shape[:-1]
     hid = zc_rms(R.reshape(*lead, B * H), fw["nh"], eps).reshape(*lead, B, H) @ fw["fh"].float().T
     return hid + emb.unsqueeze(-2)
@@ -157,10 +163,12 @@ def mtp_moe_device(mesh, lay) -> dict:
     return dict(w01=w01, w2=w2, shared=sh, router=rt, ring_order=order)
 
 
-def mtp_model(mesh, d, mw: dict, head: list, max_pos: int, moe: dict | None = None, timeline: bool = False, dump: bool = False):
+def mtp_model(mesh, d, mw: dict, head: list, max_pos: int, moe: dict | None = None, timeline: bool = False, dump: bool = False,
+              fuse: bool = False):
     """The draft model (R7.2, the two-model route): one layer — the MTP's QSA mixer with its own caches, its MoE (moe: mtp_moe_device;
     None: fake routed experts, zeroed), its two GRs and final mixer — and the LM head (head: the backbone's per-chip weights); a verify of 2
-    rows whose step starts from the fused residual (hc r0: token_state(r0=[2, 4, 2560]))"""
+    rows whose step starts from the fused residual (hc r0: token_state(r0=[2, 4, 2560])). fuse (R7.2 (1)): the fusion on device, from
+    token_state(r0=[2, 5, 2560]) = the backbone's residual h (4 branches) and fusion_e of the rows' tokens"""
     import fn_moe as M
     from qwen36_resident.model import ResidentModel, State
     from r3_check import router_inputs
@@ -168,7 +176,7 @@ def mtp_model(mesh, d, mw: dict, head: list, max_pos: int, moe: dict | None = No
         moe = router_inputs(mesh, [mw["lay"]], M.live_ring_order(mesh), None)
     st = State(d, 0, 1, 0, max_pos, zero=True)
     return ResidentModel(mesh, d, dict(mw["w"], head=head), st, 1, 1, lm_head=True, verify=True, moe=moe, timeline=timeline,
-                         hc=dict(grs=mw["grs"], final=mw["final"], r0=True, dump=dump))
+                         hc=dict(grs=mw["grs"], final=mw["final"], r0=True, dump=dump, fuse=mw["fw"] if fuse else None))
 
 
 def _rel(a, b) -> float:

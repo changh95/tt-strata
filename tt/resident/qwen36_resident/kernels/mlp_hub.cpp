@@ -221,7 +221,9 @@ constexpr bool kMoeRouter = get_named_compile_time_arg_val("moe_router") != 0;
 constexpr bool kHc = get_named_compile_time_arg_val("hc") != 0;
 // (R2 D3, named arg ple: the PLE's round 6 before layer 1's; the later layers' rounds one later, streamer_common.hpp hc_r0)
 constexpr bool kPle = get_named_compile_time_arg_val("ple") != 0;
-constexpr uint32_t hc_r0(uint32_t l) { return 6 * l + (kPle && l >= 1 ? 1 : 0); }
+// (R7.2 (1), named arg hc_fuse: the MTP draft model's input fusion in rounds 0..3, the layers' rounds 4 later; streamer_common.hpp)
+constexpr uint32_t kHcFuseRounds = get_named_compile_time_arg_val("hc_fuse") != 0 ? 4 : 0;
+constexpr uint32_t hc_r0(uint32_t l) { return kHcFuseRounds + 6 * l + (kPle && l >= 1 ? 1 : 0); }
 constexpr uint32_t kRouteK = 10, kRouteListWords = 2 * kRouteK, kRouterCols = 4, kRouteLocal = kRouterCols + 1;
 // (tt-strata P1 R7.1(b), named arg moe_rows: a verify of 2 rows routes each row on its own — per local slot a list per row (row r at
 // + r kRouteListWords), an exchange entry of a row entry each (row r at + r kXchRowWords, one packet), the record of the rows' union
@@ -1107,15 +1109,17 @@ void kernel_main() {
         for (uint32_t s = 0; s < layers * ag.n; s++) {
             send_sub(s);
             finish_sub(s);
+            // (R7.2 (1): the fusion's rounds are no layer's)
+            const uint32_t sf = s - kHcFuseRounds;
             if constexpr (kQsaCs && kHc) {
-                const uint32_t sp = kPle && s > 6 ? s - 1 : s;  // (D3: the PLE's round 6 is no layer's)
-                if (qx_on && !(kPle && s == 6) && sp % 6 == 1 && (sp / 6 + 1) % kAttnInterval == 0) {
+                const uint32_t sp = kPle && sf > 6 ? sf - 1 : sf;  // (D3: the PLE's round 6 is no layer's)
+                if (s >= kHcFuseRounds && qx_on && !(kPle && sf == 6) && sp % 6 == 1 && (sp / 6 + 1) % kAttnInterval == 0) {
                     qsa_phase(sp / 6, qx_it++);  // (after a QSA layer's x_in round)
                 }
             }
             if constexpr (kMoeRouter) {
-                const uint32_t sp = kPle && s > 6 ? s - 1 : s;  // (D3: the PLE's round 6 is no layer's)
-                if (kHc ? sp % 6 == 4 : s % 2 == 0) {
+                const uint32_t sp = kPle && sf > 6 ? sf - 1 : sf;  // (D3: the PLE's round 6 is no layer's)
+                if (s >= kHcFuseRounds && (kHc ? sp % 6 == 4 : s % 2 == 0)) {
                     route_phase(kHc ? sp / 6 : s / 2);
                 }
             }
