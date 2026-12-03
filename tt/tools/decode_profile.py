@@ -283,6 +283,12 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--device-profiler", action="store_true")
     ap.add_argument("--programs", type=int, default=20000, help="TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT (DRAM reserved: about 4.8 KB per program per DRAM channel)")
     ap.add_argument("--from-csv", action="store_true", help="no device: redo the device analysis and the per-op dump from OUT's saved profiler CSV and report")
+    ap.add_argument("--block-labels", action="store_true",
+                    help="P1 RP0 D1: record which demo call dispatched every device op (tt/tools/prefill_blocks.py install) into OUT/block-labels.json, "
+                         "for prefill_blocks.py analyze")
+    ap.add_argument("--drain-each-progress", action="store_true",
+                    help="with --device-profiler: read the device profiler at every prefill progress call, so a long prompt's later slabs are not "
+                         "dropped when the profiler's buffers fill (it adds host time between slabs, not kernel time)")
     ns = ap.parse_args(own)
     out = Path(ns.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -300,11 +306,29 @@ def main(argv: list[str]) -> int:
     M.pin_cpus(ens)
     M.demo_environment(ens)
 
-    prompt = next(json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip() and json.loads(l)["name"] == ns.prompt_name)
-    ids = prompt["ids"][: ns.prompt_tokens] if ns.prompt_tokens else prompt["ids"]
+    by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
+    names = [n for n in ns.prompt_name.split(",") if n]                  # several names (P1 RP0 D2): two requests each, in one engine start
+    if ns.device_profiler and len(names) > 1:
+        ap.error("--device-profiler takes one prompt")
+    prompts = {n: (by_name[n]["ids"][: ns.prompt_tokens] if ns.prompt_tokens else by_name[n]["ids"]) for n in names}
+    ids = prompts[names[0]]
 
     from engine_backend import GenRequest
+    import engine_demo
     from engine_demo import DemoBackend
+    labeler = None
+    if ns.block_labels:
+        # the labels go in after the engine's environment check (it refuses an earlier ttnn import) and before the chain captures its traces
+        import importlib
+        import prefill_blocks
+        check_env = engine_demo.DeviceRuntime._check_env
+
+        def check_env_then_label(self):
+            nonlocal labeler
+            check_env(self)
+            import ttnn as _ttnn_mod
+            labeler = prefill_blocks.install(importlib.import_module, _ttnn_mod)
+        engine_demo.DeviceRuntime._check_env = check_env_then_label
     backend = DemoBackend(ens)
     log_lines = []
     t_open = time.monotonic()
@@ -336,6 +360,22 @@ def main(argv: list[str]) -> int:
         completions.append(c.as_dict() if hasattr(c, "as_dict") else {})
         return c
     backend.session.complete = complete
+    flow_results: list[dict] = []
+    flow = getattr(backend, "flow", None)
+    if flow is not None:                                     # --decode resident(-mtp): the request goes prefill_external -> hand-off -> resident decode
+        flow_run = flow.run
+
+        def run(*a, **k):
+            import dataclasses
+            r = flow_run(*a, **k)
+            timing = getattr(getattr(r, "prefill", None), "timing", None)
+            wall = getattr(timing, "wall_ms", None)
+            flow_results.append({"prefill_s": round(r.prefill_seconds, 4), "decode_s": round(r.decode_seconds, 4), "prefill_mode": r.prefill_mode,
+                                 "driver_timing": dataclasses.asdict(timing) if dataclasses.is_dataclass(timing) else None,
+                                 # the resident's start (the R6/R7 hand-off) and what else prefill_external does beyond the driver's wall time
+                                 "after_driver_ms": round(r.prefill_seconds * 1e3 - wall, 3) if wall is not None else None})
+            return r
+        flow.run = run
     report["head_trace_ids"] = list(getattr(chain, "head_trace_ids", []) or [])
     report["tail_trace_ids"] = list(getattr(chain, "tail_trace_ids", []) or [])
 
@@ -351,6 +391,8 @@ def main(argv: list[str]) -> int:
 
         def on_progress(self, done, total):
             self.progress.append((round(time.monotonic() - self.t0, 4), done, total))
+            if ns.drain_each_progress and ns.device_profiler:
+                ttnn.ReadDeviceProfiler(chain.mesh)
 
         def on_token(self, t):
             self.times.append(time.monotonic())
@@ -358,15 +400,21 @@ def main(argv: list[str]) -> int:
         def should_stop(self):
             return None
     try:
-        for rep in range(2):                                 # the first request warms; the second is measured
-            calls.clear()
-            hk = Hk()
-            res = backend.generate(GenRequest(max_new=ns.tokens, ids=list(ids), sampling=None, keys={}), hk)
-            report[f"request_{rep}"] = {"finish": res.finish, "drafts_accepted": res.drafts_accepted, "drafts_offered": res.drafts_offered,
-                                        "demo": completions[-1] if completions else None, "prefill_progress_s": hk.progress,
-                                        "first_token_s": round(hk.times[0] - hk.t0, 4) if hk.times else None,
-                                        **summarize_steps(calls, hk.times)}
-            backend.session.reset()
+        for name in names:
+            ids = prompts[name]
+            target = report if len(names) == 1 else report.setdefault("by_prompt", {}).setdefault(name, {"prompt_tokens": len(ids)})
+            for rep in range(2):                             # the first request warms; the second is measured
+                if labeler is not None:
+                    labeler.request = rep
+                calls.clear()
+                hk = Hk()
+                res = backend.generate(GenRequest(max_new=ns.tokens, ids=list(ids), sampling=None, keys={}), hk)
+                target[f"request_{rep}"] = {"finish": res.finish, "drafts_accepted": res.drafts_accepted, "drafts_offered": res.drafts_offered,
+                                            "demo": completions[-1] if completions else None, "resident_flow": flow_results[-1] if flow_results else None,
+                                            "prefill_progress_s": hk.progress,
+                                            "first_token_s": round(hk.times[0] - hk.t0, 4) if hk.times else None,
+                                            **summarize_steps(calls, hk.times)}
+                backend.session.reset()
         if ns.device_profiler:
             ttnn.ReadDeviceProfiler(chain.mesh)
             csv_path = out / "profiler" / ".logs" / "cpp_device_perf_report.csv"
@@ -375,6 +423,8 @@ def main(argv: list[str]) -> int:
     finally:
         report["close_errors"] = backend.close()
         (out / "decode-profile.json").write_text(json.dumps(report, indent=1, default=str) + "\n")
+        if labeler is not None:
+            (out / "block-labels.json").write_text(json.dumps(labeler.dump()) + "\n")
     r = report.get("request_1", {})
     print(json.dumps({"ms_per_token_median": r.get("ms_per_token_median"), "host_sync_to_tail_enqueue_ms_median": r.get("host_sync_to_tail_enqueue_ms_median"),
                       "steps": r.get("steps_ms")}, indent=1))
