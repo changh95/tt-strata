@@ -678,7 +678,9 @@ FORCE_INLINE void moe_row_scale(uint32_t a, uint32_t t, uint32_t m, uint32_t s0,
     binop_with_scalar_tile_init();
     mul_unary_tile(a, s0);
     mul_unary_tile(t, s1);
-    reconfig_data_format_srca(cb_moe_zero);
+    // (cb_moe_zero's B-row tiles after the matmuls' 32 x 32 srcA: format and geometry, reconfig_data_format.h:270 — the format-only
+    // reconfig keeps the previous face geometry, as in the post-op's S_i, r71lo)
+    reconfig_full_operand_srca(cb_moe_zero);
     copy_init(cb_moe_zero);
     copy_tile(cb_moe_zero, kMoeMaskTile, m);
     copy_tile(cb_moe_zero, kMoeMaskTile + 1, m + 1);
@@ -1350,7 +1352,10 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
         tile_regs_release();
         cb_push_back(cb_hc_m, 1);
         cb_wait_front(cb_hc_m, 1);
-        reconfig_data_format(cb_hc_r16, cb_hc_m);
+        // (the formats and the tile geometry: srcA was last the NR-row Ind tiles (cb_hc_r16t); the format-only reconfig_data_format
+        // left that face geometry, and E_i's faces 2, 3 were unpacked from 128 B in (face 0 rows 4 ..): S_i rows 16 .. wrong, so O's D_8,
+        // D_9 and J (r71lo). reconfig_full_operand: reconfig_data_format.h:240)
+        reconfig_full_operand(cb_hc_r16, cb_hc_m);
         mul_bcast_rows_init(cb_hc_r16, cb_hc_m);
         tile_regs_acquire();
         mul_tiles_bcast_rows(cb_hc_r16, cb_hc_m, kHcEPage + i, 0, 0);
