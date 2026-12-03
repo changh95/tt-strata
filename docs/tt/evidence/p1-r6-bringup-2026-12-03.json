@@ -278,5 +278,11 @@
   "thermal": "max 67.4 C, AICLK median 1350 MHz on all chips, no trips",
   "raw": "strata-data/ref/t2-pack-q2_0-resident-gsm8k50-answers.jsonl, strata-data/probes/p1/g7-resident.{out,err,thermal.jsonl} (queue74)"
  },
- "serving_default": "2026-12-03: tt/serve/make_run_config.py writes --decode resident by default where the patched tree, a pack and the pack's resident records are all there (records then required); --decode demo or an --mtp N of its own give the demo decode with MTP 4 as before (run-configs/t2-qwen-pack-mtp4.json). The defaults reproduce run-configs/t2-qwen-pack-resident.json (log path aside)."
+ "serving_default": "2026-12-03: tt/serve/make_run_config.py writes --decode resident by default where the patched tree, a pack and the pack's resident records are all there (records then required); --decode demo or an --mtp N of its own give the demo decode with MTP 4 as before (run-configs/t2-qwen-pack-mtp4.json). The defaults reproduce run-configs/t2-qwen-pack-resident.json (log path aside).",
+ "r43d_hang_fix_check": {
+  "what": "hp-qsa2: the hang probe's command again after aec2ae49 (the hub's and the leader's token-state DRAM reads into 64 B-aligned L1 slots); RESIDENT_QSA_CHIPSPLIT=1 RESIDENT_QSA_CS_PROBE=1, P=32769..32771, KCB 48, O3, QSA in place",
+  "result": "no hang. P=32769/32770 (complete 8192): split off as designed. P=32771 (complete 8193): hub launches_on 1, phases 1, rounds_done 3, failed 0 on all 4 chips; leaders failed_round 0, rounds_done 3; qsa_list equal on all chips, ascending, missing/extra empty (per chip 131/148/129/104 entries); top-512 overlap vs LoFi 0.986, argmax 104 = reference",
+  "thermal": "start below 50 C, max 56.0 C, AICLK median 1350 MHz",
+  "raw": "strata-data/probes/p1/r0/hp-qsa2.{out,json} (queue75)"
+ }
 }
