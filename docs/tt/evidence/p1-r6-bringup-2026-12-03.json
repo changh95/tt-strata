@@ -585,5 +585,30 @@
   "against_s13": "output +8% at 1K (118 -> 127), +7% at 4K (107 -> 115), +6% at 32K (95 -> 101); prompt unchanged",
   "thermal": "start below 50 C, max 65.8 C, AICLK median 1350 MHz",
   "raw": "strata-data/probes/p1/r0/r7s-*, r7m1-*, strata-data/probes/p1/smoke-resident-j.*, s14-resident.* (queues 105-106)"
+ },
+ "r72_mtp_acceptance_on_device": {
+  "what": "R7.2 bring-up (4d27ddfc + 92ff6bf3): the 1-layer 2-row MTP draft model (its own QSA caches, the 512-expert MoE from the demo's BF4 MTP cache, 2 GRs, final mixer, the backbone's full-vocab LM head) beside the 48-layer 2-row verify model; r2_check verify3, host-driven (main step, host fusion of embed + the main model's last residual, draft step), teacher-forced over s5-code-review-1000-r0 (626 steps, 1,256 positions, dense QSA)",
+  "acceptance": {
+   "generated positions": [
+    0.7628,
+    253
+   ],
+   "on the verifier's greedy path": [
+    0.7939,
+    228
+   ],
+   "prompt (teacher-forced, not meaningful)": [
+    0.1062
+   ]
+  },
+  "checks": "the draft step's starting residual landed exactly (r0_max_abs 0.0); device drafts equal the CPU fn_mtp drafts at 7 of 8 in the first 4 steps",
+  "eager_ms_per_step": {
+   "main 2-row (with the R dump read)": 15.17,
+   "draft": 3.89,
+   "host fusion": 3.09
+  },
+  "first_try": "r72v3-s5 failed in read_binaries (R_RISCV_HI20 at 0x96ec without a matching LO12: the draft's r0 branch inside hc_write reordered blocks); fixed in 92ff6bf3, kernel_size now runs the loader's pairing check",
+  "reading": "alpha ~0.76-0.79 on device, as the CPU estimate (0.74-0.79); with traced steps and the fusion on device the K=1 loop should give ~1.75 tokens per verify step",
+  "raw": "strata-data/probes/p1/r0/r72v3-s5.*, r72v3c-s5.* (queues 107-108)"
  }
 }
