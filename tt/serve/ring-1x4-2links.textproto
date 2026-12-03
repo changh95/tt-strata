@@ -1,0 +1,14 @@
+# T2 (QuietBox 2, 2x p300c): the four Blackhole chips as one 1x4 RING, 2 Ethernet links per neighbour pair
+# (0-1, 1-2, 2-3 and the wrap 3-0; docs/tt/evidence/t2-c1-2026-12-01.json). For measurement only (tt/tools/fabric_ring_probe.py):
+# serving keeps the demo's LINE descriptor (qb2_p300_1x4_line_mesh_graph_descriptor.textproto). The same text as that file
+# except dim 1, the 4-wide axis, which is RING here. A fabric config wraps it only if its fabric type has a torus on that
+# axis (tt_metal/fabric/fabric_host_utils.cpp get_fabric_type, tt_metal/fabric/mesh_graph.cpp get_valid_connections).
+mesh_descriptors {
+  name: "M0"
+  arch: BLACKHOLE
+  device_topology { dims: [ 1, 4 ] dim_types: [ LINE, RING ] }
+  host_topology   { dims: [ 1, 1 ] }
+  channels { count: 2 policy: RELAXED }
+}
+
+top_level_instance { mesh { mesh_descriptor: "M0" mesh_id: 0 } }
