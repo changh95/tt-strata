@@ -134,5 +134,117 @@
   },
   "reading": "on the 256 generated positions of each stream the resident decode agrees with Ref A' as often as or more than the demo itself: s5-1000-r0 95.7% vs 94.5%, s6-1000-r0 96.5% vs 96.5%, s5-4000-r0 94.9% vs 92.2% (near-tie tolerant 97.3-99.2% vs 95.3-98.4%). R5 quality gate passed without HiFi2.",
   "raw": "strata-data/probes/p1/r0/r51-*.json, r51-summary.json; Ref A' in strata-data/ref/prefill-ab/ref.tsv"
+ },
+ "r52_tpot": {
+  "what": "the full 48-layer real-weight resident decode, traced step + device argmax + host feed (PLE lookup, embedding row, token state), 128 generated tokens; 1K/4K after a teacher-forced real prompt, 32K/131K from seeded caches (random compressed keys, zero KV); MTP off; KCB 48, O3, QSA in place, chip split off",
+  "runs": {
+   "r5tpot-1k": {
+    "item": "s5-code-review-1000-r0",
+    "start_pos": 0,
+    "ple_host": "fast",
+    "tpot_ms": 9.49,
+    "tpot_mean_ms": 10.196,
+    "tok_s": 105.37,
+    "split_ms": {
+     "ple": 0.296,
+     "embed": 0.004,
+     "state": 0.313,
+     "enqueue": 0.082,
+     "argmax": 8.308
+    },
+    "split_sync_ms": {
+     "device": 8.06,
+     "argmax": 0.52
+    },
+    "gen_same_as_demo_prefix": 30,
+    "first_step_ms": 8290.65
+   },
+   "r5tpot-4k": {
+    "item": "s5-code-review-4000-r0",
+    "start_pos": 0,
+    "ple_host": "fast",
+    "tpot_ms": 9.962,
+    "tpot_mean_ms": 10.059,
+    "tok_s": 100.38,
+    "split_ms": {
+     "ple": 0.807,
+     "embed": 0.001,
+     "state": 0.155,
+     "enqueue": 0.039,
+     "argmax": 8.962
+    },
+    "split_sync_ms": {
+     "device": 8.887,
+     "argmax": 0.23
+    },
+    "gen_same_as_demo_prefix": 0,
+    "first_step_ms": 2469.4
+   },
+   "r5tpot-1k-stub": {
+    "item": "s5-code-review-1000-r0",
+    "start_pos": 0,
+    "ple_host": "stub",
+    "tpot_ms": 10.686,
+    "tpot_mean_ms": 10.403,
+    "tok_s": 93.58,
+    "split_ms": {
+     "ple": 2.382,
+     "embed": 0.001,
+     "state": 0.141,
+     "enqueue": 0.038,
+     "argmax": 8.168
+    },
+    "split_sync_ms": {
+     "device": 8.037,
+     "argmax": 0.191
+    },
+    "gen_same_as_demo_prefix": 30,
+    "first_step_ms": 49.0
+   },
+   "r5tpot-32k": {
+    "item": "s5-code-review-1000-r0",
+    "start_pos": 32768,
+    "ple_host": "fast",
+    "tpot_ms": 11.613,
+    "tpot_mean_ms": 11.221,
+    "tok_s": 86.11,
+    "split_ms": {
+     "ple": 1.746,
+     "embed": 0.07,
+     "state": 0.152,
+     "enqueue": 0.04,
+     "argmax": 9.585
+    },
+    "split_sync_ms": {
+     "device": 9.495,
+     "argmax": 0.227
+    },
+    "gen_same_as_demo_prefix": null,
+    "first_step_ms": 2393.45
+   },
+   "r5tpot-131k": {
+    "item": "s5-code-review-1000-r0",
+    "start_pos": 131072,
+    "ple_host": "fast",
+    "tpot_ms": 11.338,
+    "tpot_mean_ms": 11.381,
+    "tok_s": 88.2,
+    "split_ms": {
+     "ple": 0.064,
+     "embed": 0.069,
+     "state": 0.149,
+     "enqueue": 0.039,
+     "argmax": 11.044
+    },
+    "split_sync_ms": {
+     "device": 10.981,
+     "argmax": 0.233
+    },
+    "gen_same_as_demo_prefix": null,
+    "first_step_ms": 750.65
+   }
+  },
+  "reading": "TPOT 9.5 / 10.0 / 11.6 / 11.3 ms at 1K / 4K / 32K / 131K (105 / 100 / 86 / 88 tok/s; synced device step 8.06 / 8.89 / 9.50 / 10.98 ms). The demo serves 50-67 tok/s with MTP 4 at the same lengths, so the resident decode is 1.5-1.8x faster before its own MTP. The fast PLE lookup saves 1.2 ms per token against the stub (1K: 10.69 -> 9.49 ms); its time rises to 0.8-1.7 ms when the n-gram rows miss the page cache (4K gen, 32K seeded). r5tpot-1k overlapped a CPU job (rerun queued). Greedy streams diverge from the demo's at near-ties (4K: the first generated position after the prompt is a 0.08-nat tie where the resident = Ref A').",
+  "raw": "strata-data/probes/p1/r0/r5tpot-*.json"
  }
 }
