@@ -312,5 +312,18 @@
   "ab_120K": "prompt 120,000 tokens: 63 tokens each, ended by end-of-sequence, identical; decode 12.14 ms/token split on vs 13.0 off (-0.86 ms); prefill 56.8 s (2,114 tok/s)",
   "thermal": "each A/B started below 50 C; max 68.0 C (33K), 71.4 C (120K); AICLK median 1350 MHz",
   "raw": "strata-data/probes/p1/{smoke-kcb45,smoke-resident-g,cs-ab-33000,cs-ab-120000}.* (queues 87, 89, 90, 92)"
+ },
+ "r71_verify2_bringup": {
+  "what": "R7.1: the 2-row verify step (row 0 = the last accepted token, row 1 = the draft) on device, verify2 against the reference and a 1-row model in the same process; KCB 48, O3, QSA in place off (the 2-row path has none yet), pinned tt-metal",
+  "fixes_on_the_way": [
+   "a92ba9a5: the streamer prologue waited for cb_hc_m pages only the 1-row reader pushes (deadlock before layer 0, incident 2026-12-03 (2)); rmsnorm constants under hc; 64 B-aligned PLE conv-row reads",
+   "4f77eb68: the reader zeroed the y view the writer had already filled (R = 0 at the step start)",
+   "d406c599: W row scales by whole-tile U_u (the e_u row-op scaling did nothing)",
+   "4d489833: reconfig_full_operand before the post-op's S_i build and moe_row_scale (reconfig_data_format keeps the previous tile geometry: S_i's bottom half came from E_i shifted 4 rows)"
+  ],
+  "r71g_pair": "no MoE: layer 0 x_in rel 0.0013 / 0.0015; R_rel per half row 0 [0, 0.0088, ..., 0.0067], row 1 [0, 0.0100, ..., 0.0066] vs the 1-row model [0, 0.0084, ..., 0.0065]; logits rel 0.010 / 0.012; argmax 220 / 220 (reference 220)",
+  "r71g_moe": "with the MoE on both rows, 11 steps: row 0 at the 1-row model's level every step; row-0 argmax equal to the 1-row model's at 10 of 11 (the 11th: verify = reference, 1-row model differs); row 1 at p+1 reproduces the next step's row 0 (argmax and logits rel equal to 5 digits)",
+  "bit_exactness": "not yet: R equal at half 0, rounding-level differences from half 1 (target under review)",
+  "raw": "strata-data/probes/p1/r0/r71{n,w2,t,h,p,w,x,lo,g}-*.{out,json,taps.pt} (queues 86-97)"
  }
 }
