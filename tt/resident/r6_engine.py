@@ -14,8 +14,14 @@ section 8), on the demo's mesh, with the demo's tensors in place.
 - start(position, token, ple_context, *, sampling, from_demo): from_demo — the R6 hand-off of the demo's state at P (the GDN states copied
   device to device; the conv histories, the PLE history and the open block's raw keys through the host packers of r6_handoff.py / the
   model), then the token state of `token` at P; else the zero state, position 0.
-- step(force=None) -> int: the fed token's step (the trace replayed), the device's argmax read back (greedy: R6; host sampling from the
-  streamers' top-K candidates is R6.1), the next fed token's PLE row (ple_host, exact), embedding row and token state written.
+- step(force=None) -> int: the fed token's step (the trace replayed), the next token — greedy: the device's argmax records; sampled (R6.1):
+  drawn on the host from the streamers' top-64 lists (draw()) — then the next fed token's PLE row (ple_host, exact), embedding row and
+  token state written.
+- sampling (R6.1): (temperature, top_k, top_p, seed) as engine_resident.resident_sampling makes it; temperature, then top-k, then top-p
+  (vLLM's order, as sampling.hpp) over the merged top CAND_K = 64 logits of the step, the random number from (seed, position): a seeded
+  request repeats, nothing carries over between steps. Exact for top_k <= 64 (the engine's protocol clamps top_k to 1 .. 32); a larger
+  top_k is taken as 64, so top-p then sees only the 64 largest logits (the mass beyond them is dropped before renormalizing). min_p and
+  the penalties run on the demo's decode (engine_resident.needs_demo_decode).
 - stop(), reset(), close(), info; read_images() / expected_images(demo, position) for the engine's hand-off check (tt/tools/r6_check.py).
 
 Device-free here: nothing runs at import. The view (engine_resident.DemoStateView): mesh, allocated_context, qsa[12] (layer,
@@ -57,6 +63,33 @@ def ngram_spec():
                                      ple_layer_index=0, seed=1234, divisible_by=128)
 
 
+def merge_candidates(keys, ids, k: int):
+    """the top k of the streamers' lists (model.candidates: order keys and vocab ids, [lists, K] int64) as (logits float32, ids int64),
+    largest first, the smaller id first on equal logits (the argmax rule: entry 0 is the greedy token)"""
+    keys, ids = keys.reshape(-1).to(torch.int64), ids.reshape(-1).to(torch.int64)
+    top = (keys * 2**32 + (2**32 - 1 - ids)).topk(k).indices  # (keys < 2^16: the order key first, then the smaller id)
+    kk, ii = keys[top], ids[top]
+    bits = torch.where(kk & 0x8000 != 0, kk & 0x7FFF, ~kk & 0xFFFF)  # (sampling.hpp bf16_of)
+    return (bits.to(torch.int32) << 16).view(torch.float32), ii
+
+
+def draw(vals, ids, sampling, position: int) -> int:
+    """one token from the candidates (merge_candidates, largest first): sampling = (temperature, top_k, top_p, seed); temperature, then
+    top-k (<= len(vals)), then top-p, then a draw with the random number of (seed, position)"""
+    temperature, top_k, top_p, seed = sampling
+    k = len(vals) if top_k <= 0 else min(int(top_k), len(vals))
+    if temperature <= 0.0 or k == 1:
+        return int(ids[0])
+    p = torch.softmax(vals[:k].double() / float(temperature), 0)
+    if top_p < 1.0:
+        c = torch.cumsum(p, 0)
+        p = p * ((c - p) < float(top_p))  # (the smallest prefix whose mass reaches top_p; the first always)
+    g = torch.Generator().manual_seed((int(seed) * 0x9E3779B97F4A7C15 + int(position)) % (2**63 - 1))
+    u = torch.rand((), generator=g, dtype=torch.float64) * p.sum()
+    j = int(torch.searchsorted(torch.cumsum(p, 0), u, right=True).clamp(max=k - 1))
+    return int(ids[j])
+
+
 def _row(r):
     """a view row as a tuple (layer, ...): the engine's QsaView (engine_resident.py) gives (layer, KV rows, compressed keys, raw-key ring,
     the chunk state's kept raw keys)"""
@@ -73,8 +106,21 @@ def _by_layer(rows, layers, what):
     return rows
 
 
+def _check_routed(rows):
+    """the demo's routed experts as the MoE kernels read them in place: bfloat4_b tiles in DRAM (the demo's own check, bf4.py:1295-1300,
+    pins the exact ring memory config)"""
+    import ttnn
+    for L, w01, w2 in rows:
+        for name, t in (("w01", w01), ("w2", w2)):
+            mc = t.memory_config()
+            if t.dtype != ttnn.bfloat4_b or t.layout != ttnn.TILE_LAYOUT or mc.buffer_type != ttnn.BufferType.DRAM:
+                raise ValueError(f"routed experts of layer {L} ({name}): {t.dtype} {t.layout} {mc}, want bfloat4_b TILE in DRAM")
+
+
 class ResidentDecode:
     """the resident decode of one engine process (batch 1)"""
+
+    samples = True  # (engine_resident: sampled requests are drawn here, R6.1; min_p and penalties are not)
 
     def __init__(self):
         self.model, self.view, self.trace = None, None, False
@@ -112,6 +158,7 @@ class ResidentDecode:
         secs = dict(loaded["seconds"])
         # the routed experts: the demo MoE's BF4 tensors, in place; the shared experts' and routers' bank streams are the resident's
         routed = _by_layer(view.routed, range(layers), "routed experts")
+        _check_routed(routed)
         order = M.live_ring_order(self.mesh)
         shared = [[M.shared_bank_stream(loaded["lays"], chip, order.index(b)) for b in range(M.RING)] for chip in range(M.CHIPS)]
         router = [[M.router_bank_stream(loaded["lays"], order.index(b), chip) for b in range(M.RING)] for chip in range(M.CHIPS)]
@@ -125,12 +172,15 @@ class ResidentDecode:
         hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"])
         t1 = time.time()
         self.model = m = ResidentModel(self.mesh, d, loaded["w"], st, layers, INTERVAL, moe=moe, lm_head=True, hc=hc,
-                                       qsa_ext=[(q[1], q[2], q[3]) for q in self.qsa])
+                                       qsa_ext=[(q[1], q[2], q[3]) for q in self.qsa], cand_lists=True, l1_pack=True)
         secs["model_build"] = time.time() - t1
         self.state = st
         # the host feed: the exact fast PLE lookup (ple_host, R5.3), the embedding rows (memoized)
         self.ple = ple_host.PLEHostLookup(view.pack, ngram_spec(), EOS)
-        self.ple.prewarm(log=log)
+        if os.environ.get("RESIDENT_PLE_RAM", "1") == "1":  # (the n-gram table in this process's memory: no page-cache miss per token)
+            secs["ple_ram"] = self.ple.load_ram(log=log)
+        else:
+            self.ple.prewarm(log=log)
         self.embed = functools.lru_cache(maxsize=32768)(lambda t: F.embed(src, [t])[0])
         # the hand-off's device program: the GDN states' page copies (one job per layer; the demo's states never move)
         self.gdn_src = [t for _, t in _by_layer(view.gdn_recurrent, self.gdn_l, "GDN recurrent states")]
@@ -140,15 +190,18 @@ class ResidentDecode:
         t1 = time.time()
         m._page_copy(self.gdn_copies)
         m.reset()
-        self._feed(0, 0, None)
-        m.step(self._ts)
-        ttnn.synchronize_device(self.mesh)
-        m.argmax()
-        m.reset()
+        for lists in (True, False):  # (the sampler's lists and the argmax records: the same program, the flag a host write)
+            m.set_candidates(lists)
+            self._feed(0, 0, None)
+            m.step(self._ts)
+            ttnn.synchronize_device(self.mesh)
+            m.candidates() if lists else m.argmax()
+            m.reset()
         secs["warm"] = time.time() - t1
         secs["total"] = time.time() - t0
         self.info = {"resident": "R6", "resident_build_s": f"{secs['total']:.0f}", "resident_context": str(self.C),
-                     "resident_sampler": "greedy", "resident_trace": "off"}
+                     "resident_sampler": f"host top-{RM.CAND_K} (temperature, top_k, top_p; seeded)", "resident_trace": "off",
+                     "resident_ple": "ram" if self.ple.ram is not None else "page cache"}
         log(f"resident: built in {secs['total']:.0f} s ({ {k: round(v, 1) for k, v in secs.items()} })")
 
     def capture(self):
@@ -169,8 +222,13 @@ class ResidentDecode:
 
     def start(self, position: int, token: int, ple_context, *, sampling=None, from_demo: bool = True):
         if sampling is not None:
-            raise NotImplementedError("R6: greedy only (sampled requests run on the demo decode until R6.1)")
-        self.sampling = sampling
+            temperature, top_k, top_p, seed = sampling
+            if not 0.0 < float(top_p) <= 1.0:
+                raise ValueError(f"top_p {top_p} not in (0, 1]")
+            if float(temperature) <= 0.0 or int(top_k) == 1:
+                sampling = None  # (greedy: the argmax records)
+        self.sampling = None if sampling is None else (float(sampling[0]), int(sampling[1]), float(sampling[2]), int(sampling[3]))
+        self.model.set_candidates(self.sampling is not None)
         if from_demo:
             self._handoff(position)
         else:
@@ -182,11 +240,15 @@ class ResidentDecode:
         ttnn_copy(self._ts, self.model.subs[0]["tok"])
 
     def step(self, force=None) -> int:
-        """the fed token's step; returns the next token (the argmax) and feeds it, or `force` instead"""
-        import ttnn  # noqa: F401
+        """the fed token's step; returns the next token (the argmax, or drawn: R6.1) and feeds it, or `force` instead"""
+        import qwen36_resident.model as RM
         self.model.step(self._ts)
-        am = self.model.argmax()
-        nxt = int(am[0] if isinstance(am, (list, tuple)) else am)
+        if self.sampling is not None:
+            vals, ids = merge_candidates(*self.model.candidates(), RM.CAND_K)
+            nxt = draw(vals, ids, self.sampling, self.p + 1)
+        else:
+            am = self.model.argmax()
+            nxt = int(am[0] if isinstance(am, (list, tuple)) else am)
         self._feed(nxt if force is None else int(force), self.p + 1, self.ctx)
         return nxt
 

@@ -12,7 +12,9 @@ critical path between two steps: the next token is known only after the device's
   p 2,500,012 + r, 90 bytes), then ONE dequantize call over the 16 joined rows (whole IQ4_NL blocks: a valid block stream) and one bf16
   rounding (torch's float32 -> bfloat16, round to nearest even, as the stub);
 - prewarm(): the table asked into the page cache once (posix_fadvise WILLNEED, quant/pack_source.py prewarm), so no row read waits for the
-  disk.
+  disk — unless the kernel has evicted those pages again (R5.2: 1.75 ms tokens at 32K with seeded random-ish tokens);
+- load_ram() (P1 R6, the robust option): the whole table (28.8 GB) read once into this process's anonymous memory (several threads of
+  large preads; nothing the page cache can take back), then rows() gathers the 16 rows from it with no system call.
 
 The rows are copied out of pread buffers (never a view of a file mapping: docs/incidents/2026-12-02.md).
 """
@@ -20,6 +22,8 @@ from __future__ import annotations
 
 import os
 import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -61,11 +65,36 @@ class PLEHostLookup:
         self.rows_total = ps.PLE_PARTS * ps.PLE_PART_ROWS
         self.fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
         self._pack = pack
+        self.ram = None  # (load_ram: the table's bytes, uint8)
 
     def prewarm(self, log=print):
         ps.prewarm(self._pack, log=log)
 
+    def load_ram(self, threads: int = 8, chunk: int = 256 << 20, log=print) -> float:
+        """the whole table into anonymous memory (rows_total x raw_row bytes; np.empty, then `threads` workers pread `chunk`-byte pieces
+        straight into it — os.preadv releases the GIL); rows() reads from it afterwards. Returns the seconds it took."""
+        t0 = time.time()
+        n = self.rows_total * self.raw_row
+        buf = np.empty(n, dtype=np.uint8)
+        view = memoryview(buf)
+
+        def piece(off):
+            end = min(off + chunk, n)
+            while off < end:
+                got = os.preadv(self.fd, [view[off:end]], self.base + off)
+                if got <= 0:
+                    raise ValueError(f"truncated n-gram table at byte {off} of {n}")
+                off += got
+
+        with ThreadPoolExecutor(max_workers=threads) as ex:
+            list(ex.map(piece, range(0, n, chunk)))
+        self.ram = buf
+        secs = time.time() - t0
+        log(f"ple_host: n-gram table in RAM: {n / 1e9:.1f} GB in {secs:.1f} s ({n / 1e9 / max(secs, 1e-9):.1f} GB/s, {threads} threads)")
+        return secs
+
     def close(self):
+        self.ram = None
         if self.fd is not None:
             os.close(self.fd)
             self.fd = None
@@ -83,6 +112,13 @@ class PLEHostLookup:
     def rows(self, ids: list) -> torch.Tensor:
         """[len(ids), 160] bf16: the table rows, one pread each and one dequantize call"""
         fd, rr, base = self.fd, self.raw_row, self.base
+        if self.ram is not None:
+            a = np.asarray(ids, dtype=np.int64)
+            if a.size and not (0 <= int(a.min()) and int(a.max()) < self.rows_total):
+                raise IndexError(f"n-gram row outside the table: {ids}")
+            raw = self.ram[(a[:, None] * rr + np.arange(rr)).reshape(-1)].tobytes()  # (a copy, never a view of the table)
+            x = dequant.dequantize(self.type_name, raw, ps.PLE_DIM * len(ids))
+            return torch.from_numpy(x.reshape(len(ids), ps.PLE_DIM)).bfloat16()
         raws = []
         for i in ids:
             if not 0 <= i < self.rows_total:

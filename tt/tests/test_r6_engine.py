@@ -1,6 +1,6 @@
 """tt/resident/r6_engine.py (P1 R6): the resident decode the engine imports, on fake_mesh's host-only mesh with a fake view of the demo's
 state (4 layers: GDN 0..2 + QSA 3; the routed experts zero tensors as fn_moe.router_inputs makes them): build (every program once), capture,
-start from the demo's state and from zero, step (greedy, teacher forcing), the hand-off images, reset, close. CPU only (TT_VISIBLE_DEVICES
+start from the demo's state and from zero, step (greedy, teacher forcing, R6.1 sampled), the hand-off images, reset, close. CPU only (TT_VISIBLE_DEVICES
 empty); reads the Q2_0 pack (slow: the 4 layers, the full LM head). In a child process with the engine's environment
 (RESIDENT_MODEL=flashnext, RESIDENT_QSA_INPLACE=1: the resident reads them at import, and other tests import it without)."""
 import os
@@ -24,13 +24,14 @@ def _fake_view(mesh, C=4096, layers=4):
     import pack_source
     rep, per = ttnn.ReplicateTensorToMesh(mesh), ttnn.ShardTensorToMesh(mesh, dim=0)
     dev = lambda t, dt, lay, m=rep: ttnn.from_torch(t, dtype=dt, layout=lay, device=mesh, mesh_mapper=m)  # noqa: E731
+    from engine_resident import QsaView  # (the engine's own view type: r6-s1-idle failed on it)
     g = torch.Generator().manual_seed(0)
     qsa = []
     for L in range(3, layers, 4):
-        qsa.append((L, dev(torch.zeros(1, 1, C, 512), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
-                    dev(torch.zeros(1, 1, C // 4 + 32, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT),
-                    dev(torch.zeros(1, 1, 32, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT),
-                    dev(torch.randn(1, 1, 32, 128, generator=g), ttnn.bfloat16, ttnn.TILE_LAYOUT)))
+        qsa.append(QsaView(L, dev(torch.zeros(1, 1, C, 512), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT),
+                           dev(torch.zeros(1, 1, C // 4 + 32, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+                           dev(torch.zeros(1, 1, 32, 128), ttnn.bfloat16, ttnn.TILE_LAYOUT),
+                           dev(torch.randn(1, 1, 32, 128, generator=g), ttnn.bfloat16, ttnn.TILE_LAYOUT)))
     gdn = [L for L in range(layers) if L % 4 != 3]
     rec = [(L, dev(torch.randn(4, 12, 128, 128, generator=g), ttnn.float32, ttnn.TILE_LAYOUT, per)) for L in gdn]
     hist = [(L, dev(torch.randn(4, 1, 32, 2560, generator=g), ttnn.bfloat16, ttnn.TILE_LAYOUT, per)) for L in gdn]
@@ -51,8 +52,8 @@ def _fake_view(mesh, C=4096, layers=4):
 def test_the_resident_decode_runs_its_calls_on_the_fake_mesh():
     import subprocess
     env = {**os.environ, "RESIDENT_MODEL": "flashnext", "RESIDENT_QSA_INPLACE": "1", "TT_VISIBLE_DEVICES": "",
-           "RESIDENT_KCB_EXTRA_KB": os.environ.get("RESIDENT_KCB_EXTRA_KB", "48"),
-           "PYTHONPATH": ":".join([str(ROOT / "tt" / "tests")] + [str(ROOT / p) for p in ("tt/resident", "tt/quant", "tt/tools")]
+           "RESIDENT_KCB_EXTRA_KB": os.environ.get("RESIDENT_KCB_EXTRA_KB", "48"), "RESIDENT_PLE_RAM": "0",
+           "PYTHONPATH": ":".join([str(ROOT / "tt" / "tests")] + [str(ROOT / p) for p in ("tt/resident", "tt/quant", "tt/tools", "tt/engine")]
                                   + [os.environ.get("PYTHONPATH", "")])}
     r = subprocess.run([sys.executable, "-c", "import test_r6_engine as t; t._run()"], capture_output=True, text=True, env=env,
                        timeout=1800)
@@ -66,6 +67,9 @@ def _run():
         view, _ = _fake_view(mesh)
         r = r6_engine.ResidentDecode.build(view, log=lambda m: None, layers=4)
         assert r.info["resident"] == "R6" and r.model.qsa_ext is not None
+        # (l1_pack: the leader's selection buffer, the workers' q and receive buffer, the streamers' MoE records share one L1 range)
+        a = r.model.arena_t.buffer_address()
+        assert r.model.qsa_sel_lead_t.buffer_address() == a == r.model.moe_rec_t.buffer_address() < r.model.qsa_sel_w_t.buffer_address()
         r.capture()
         r.start(100, 1919, None, from_demo=True)
         t = r.step()
@@ -81,6 +85,19 @@ def _run():
         r.reset()
         r.start(0, 1919, None, from_demo=False)
         r.step(force=5)
+        r.stop()
+        # (R6.1: a sampled request — the streamers' lists on, drawn on the host; greedy parameters keep the argmax records)
+        assert r.samples and r.model.cand
+        r.reset()
+        r.start(0, 1919, None, sampling=(0.8, 20, 0.9, 7), from_demo=False)
+        assert r.model.cand_on
+        t = r.step()
+        assert isinstance(t, int) and r.p == 1
+        r.stop()
+        r.reset()
+        r.start(0, 1919, None, sampling=(0.0, 20, 1.0, 7), from_demo=False)
+        assert not r.model.cand_on and r.sampling is None
+        r.step()
         r.stop()
         r.close()
     print("r6 fake-mesh run ok", flush=True)

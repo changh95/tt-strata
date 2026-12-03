@@ -149,6 +149,9 @@ TOK_SLOT = 4  # token state word: the GDN state slot of row 0 (verify)
 TOK_SLOT_ROWS = 15  # the same for a verify of R > 2 rows (words 1 .. R hold their positions)
 TOK_ACTIVE, TOK_PRESERVE = 9, 10  # rows mode token state words (kernels/active_rows.hpp)
 TOP_K = 32  # sampling::kTopK: the candidates of on-device sampling, the largest top-k it serves
+# tt-strata P1 R6.1 (cand_lists): the host sampler's candidates, each streamer's top CAND_K logits (sampling.hpp SAMPLING_TOP_K on the
+# streamer writer); a top_k up to CAND_K is drawn exactly
+CAND_K = 64
 # Strata S0 step 2 part 1 (S0-8, RESIDENT_KV_K_BFP4, default off — WORK IN PROGRESS, the kernels follow): K stored
 # Hadamard-rotated in bfp4 tiles — q and k rotated by HAD after RoPE (scores unchanged: HAD is orthogonal; the rotation
 # spreads K's outlier channels so 4-bit mantissas hold it: emulated NLL +0.28% at 8K, within noise at 32K)
@@ -1106,6 +1109,8 @@ class ResidentModel:
         moe=None,
         hc=None,
         qsa_ext=None,
+        cand_lists=False,
+        l1_pack=None,
     ):
         """st: the decode state (State), or one State per user for a batch of len(st) users. More than 8 users
         run as sub-batches of 8, one launch each (the launches share the weights and buffers, each has its
@@ -1605,7 +1610,30 @@ class ResidentModel:
         nq_alloc = max(nq, int(self._l1_union.get("attn_q_slots", 1)))
         # (R4.2a, QSA in place: q, then q' of the 4 index heads — QID / TILE tiles more, kernels/attn_common.hpp kQT)
         qT = Dt + (QID // TILE if QSA_INPLACE else 0)
-        q_t = l1(
+        # P1 R6 (l1_pack): the L1 allocator reserves a buffer's range on every bank, so buffers on disjoint cores share one range — an
+        # arena over the leader, the attention workers and the streamers: the leader's selection buffer at 0; the workers' q at 0, their
+        # selection receive buffer after it; the streamers' MoE records at 0 (33.8 KB less a bank at R6: the demo's prefill needs it)
+        self.arena_t, arena = None, {}
+        if l1_pack is None:  # (RESIDENT_L1_PACK=1: wherever it applies — r2_check's R5 models; the R6 engine passes True)
+            l1_pack = (os.environ.get("RESIDENT_L1_PACK", "0") == "1" and QSA_INPLACE and not QSA_CHIPSPLIT and share is None
+                       and not self._l1_union and groups == 1 and self.moe_router)
+        if l1_pack:
+            assert QSA_INPLACE and not QSA_CHIPSPLIT and share is None and not self._l1_union and groups == 1 and self.moe_router, (
+                "l1_pack: the R6 model (QSA in place, no chip-split, one row group, the MoE router)")
+            w0, w1 = workers[0], workers[-1]
+            on = dict(lead={(leader.x, leader.y)}, work={(x, y) for x in range(w0.x, w1.x + 1) for y in range(w0.y, w1.y + 1)},
+                      stream={(c.x, c.y) for c in cores})
+            assert not (on["lead"] & on["work"] or on["lead"] & on["stream"] or on["work"] & on["stream"]), "l1_pack: disjoint cores"
+            al = lambda b: (b + 63) // 64 * 64  # noqa: E731
+            q_bytes = al(TILE * nq_alloc * qT * TILE * 2)
+            arena = dict(q=(0, work_grid), sel_w=(q_bytes, work_grid), sel_lead=(0, lead_grid), moe_rec=(0, grid))
+            need = max(4 * 9392, q_bytes + 4 * 768, 4 * layers * 32)  # (attn_common.hpp kSelLeadWords, kSelWWords; the records)
+            words = al(need) // 4
+            agrid = grid.merge(work_grid).merge(lead_grid)
+            self.arena_t = l1(torch.zeros(agrid.num_cores(), words, dtype=torch.int32), agrid, [1, words], ttnn.uint32,
+                              layout=ttnn.ROW_MAJOR_LAYOUT)
+        slot = lambda name: (_L1Alias(self.arena_t, arena[name][0]) if name in arena else None)  # noqa: E731
+        q_t = slot("q") or l1(
             torch.zeros(WORKERS * TILE * nq_alloc, qT * TILE),
             work_grid,
             [TILE * nq_alloc, qT * TILE],
@@ -1762,7 +1790,7 @@ class ResidentModel:
             # (the hang probe: + its status words, qsa_xchg.hpp kLeadStat)
             # (P1 R6: without the chip-split, no exchange areas — 9,392 words: attn_common.hpp kSelLeadWords)
             sel_lead = (12544 if QSA_CHIPSPLIT else 9392) + (16 if QSA_CS_PROBE else 0)
-            self.qsa_sel_lead_t = l1(  # (R4.3d: + the exchange's areas; R4.3e: + the touched bins, attn_common.hpp kSelLeadWords)
+            self.qsa_sel_lead_t = slot("sel_lead") or l1(  # (R4.3d: + the exchange's areas; R4.3e: + the touched bins, kSelLeadWords)
                 torch.zeros(1, sel_lead, dtype=torch.int32), lead_grid, [1, sel_lead], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             )
             # (R4.3d: the hub's exchange buffer, qsa_xchg::kXWords words, the same address on every chip)
@@ -1771,7 +1799,7 @@ class ResidentModel:
                 if QSA_CHIPSPLIT
                 else None
             )
-            self.qsa_sel_w_t = l1(
+            self.qsa_sel_w_t = slot("sel_w") or l1(
                 torch.zeros(WORKERS, 768, dtype=torch.int32), work_grid, [1, 768], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             )
             self.qsa_list_t = None if not qsa_dbg else settled(
@@ -1838,12 +1866,21 @@ class ResidentModel:
         # per streamer (order key, vocab index) of its largest logit, written by the streamer writers
         # (sample: its top-k list, sampling.hpp)
         rec_words = S * LR * (2 * TOP_K if self.sample else 4)  # (sampling: B = 1, or rows mode)
+        # (P1 R6.1, cand_lists: host sampling — the streamers' top-CAND_K lists while the host has set their flag (set_candidates), else
+        # the argmax records; each streamer's staging area holds its list (read there: candidates), the flag at word 2 CAND_K;
+        # streamer_writer.cpp kCandStage. 576 B of L1 a bank, not S lists on the hub: the L1 allocator is lockstep over the banks)
+        self.cand, self.cand_on, self.cand_stage_t = bool(cand_lists), False, None
+        if self.cand:
+            assert lm_head and B == 1 and groups == 1 and not self.sample and not verify and not self.rows, "R6.1: batch 1, no device feed"
+            self.cand_stage_t = l1(torch.zeros(S, 2 * CAND_K + 16, dtype=torch.int32), grid, [1, 2 * CAND_K + 16], ttnn.uint32,
+                                   layout=ttnn.ROW_MAJOR_LAYOUT)
         # (row groups: the records live in the hub's parity-0 slots instead, mlp_hub.cpp; this L1 tensor would take its
         # range on every core: 262 KB at 32 sampled rows)
         # (slice 3) the streamers' record pages (cb_moe_rec over them: the hub writes there) and the hub's route lists / staging
         self.moe_rec_t = self.moe_lists_t = None
         if self.moe_router:
-            self.moe_rec_t = l1(torch.zeros(S * layers, 32, dtype=torch.int32), grid, [layers, 32], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+            self.moe_rec_t = slot("moe_rec") or l1(torch.zeros(S * layers, 32, dtype=torch.int32), grid, [layers, 32], ttnn.uint32,
+                                                   layout=ttnn.ROW_MAJOR_LAYOUT)
             self.moe_lists_t = l1(torch.zeros(1, 512, dtype=torch.int32), hub_grid, [1, 512], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
         self.argmax_t = (
             l1(
@@ -2031,7 +2068,19 @@ class ResidentModel:
                 ]
                 return ttnn.CBDescriptor(total_size=tiles * 64 * B, core_ranges=grid, format_descriptors=fds)
 
-            T = ttnn.cb_descriptor_from_sharded_tensor
+            T0 = ttnn.cb_descriptor_from_sharded_tensor
+
+            def T(idx, t, total_size=0):
+                """a CB over a sharded tensor; over an arena slot (l1_pack): the arena at the slot's offset, on its cores, in its format"""
+                if not (isinstance(t, _L1Alias) and self.arena_t is not None and t.host is self.arena_t):
+                    return T0(idx, t, total_size=total_size)
+                name = "q" if t is q_t else "moe_rec" if t is self.moe_rec_t else None
+                assert name is not None, "an arena slot without a CB format"
+                off, cgrid = arena[name]
+                dt, page, size = dict(q=(ttnn.bfloat16, TILE * TILE * 2, total_size), moe_rec=(ttnn.uint32, 128, layers * 128))[name]
+                d_ = T0(idx, self.arena_t, address_offset=off, total_size=size, core_ranges=cgrid)
+                d_.format_descriptors = [ttnn.CBFormatDescriptor(buffer_index=idx, data_format=dt, page_size=page)]
+                return d_
 
             def ring_cb(size):
                 return ttnn.CBDescriptor(
@@ -2495,6 +2544,7 @@ class ResidentModel:
                 ("row_tiles", row_w // TILE),
                 ("o_tiles", d.gv // TILE),  # the streamers' o_in tiles per row group (gdn_head_writer.cpp)
                 ("tok_pos_off", self.tok_pos_off),  # the rows' positions with row groups (active_rows.hpp)
+                ("cand_stage", int(self.cand)),  # (P1 R6.1: the host sampler's lists on request, streamer_writer.cpp kCandStage)
                 ("tok_ver_off", self.tok_ver_off),  # verify rows: per-row ring / slot / prev words (active_rows.hpp)
                 ("vrows_r", R if self.vrows else 0),  # verify rows: rows per user (active_rows.hpp)
                 ("sem_raddr", SEM_RADDR),
@@ -2987,7 +3037,9 @@ class ResidentModel:
 
                 kernels = [
                     kernel("streamer_reader.cpp", grid, ct, rr, dm(NCRISC, NOC0)),
-                    kernel("streamer_writer.cpp", grid, ct, wr, dm(BRISC, NOC1)),
+                    kernel("streamer_writer.cpp", grid, ct, wr, dm(BRISC, NOC1),
+                           defines=[("SAMPLING_TOP_K", str(CAND_K))] if self.cand else (),
+                           common=[self.cand_stage_t.buffer_address()] if self.cand else ()),
                     kernel("streamer_compute.cpp", grid, ct, cr, streamer_compute),
                     kernel("mlp_hub.cpp", hub_grid, hub_ct, hub_rt, dm(BRISC, NOC0)),
                     kernel(
@@ -4364,7 +4416,10 @@ class ResidentModel:
         for sub in self.subs:
             raw = ttnn.to_torch(sub["argmax"], mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
             LR = self.launch_rows
-            if self.sample:  # each streamer's list starts with its largest (key, index); lists [row][streamer]
+            if self.cand_on:  # (R6.1: the lists in the streamers' staging areas, entry 0 each streamer's largest)
+                k, i = self.candidates()
+                c = torch.stack([k[:, 0], i[:, 0]], -1).reshape(-1, self.S, 1, 2)
+            elif self.sample:  # each streamer's list starts with its largest (key, index); lists [row][streamer]
                 c = raw.reshape(-1, LR, self.S, 2, TOP_K)[..., 0].transpose(1, 2)
             else:
                 c = raw.reshape(-1, self.S, LR, 4)[..., :2]
@@ -4374,6 +4429,27 @@ class ResidentModel:
                 best = cu[:, 0].max()
                 out.append(int(cu[cu[:, 0] == best, 1].min()))
         return out[0] if self.users == 1 else out
+
+    def set_candidates(self, on: bool):
+        """P1 R6.1 (cand_lists): from the next step on the streamers write their top-CAND_K lists (on) or their argmax records (off) — the
+        flag word of every streamer's staging area, a host write (no program; a captured trace is unaffected)"""
+        assert self.cand, "cand_lists=True"
+        if bool(on) == self.cand_on:
+            return
+        z = torch.zeros(self.S, 2 * CAND_K + 16, dtype=torch.int32)
+        z[:, 2 * CAND_K] = int(bool(on))
+        ttnn.copy_host_to_device_tensor(
+            ttnn.from_torch(z, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh)),
+            self.cand_stage_t)
+        self.cand_on = bool(on)
+
+    def candidates(self):
+        """P1 R6.1 (set_candidates(True)): the last step's lists — (order keys, vocab ids) [n * S, CAND_K] int64, each streamer's top
+        CAND_K largest first (sampling.hpp key_of: bf16 bits in value order; unused entries key 0)"""
+        assert self.cand_on, "set_candidates(True) before the step"
+        raw = ttnn.to_torch(self.cand_stage_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
+        c = raw.to(torch.int64).reshape(-1, 2 * CAND_K + 16) & 0xFFFFFFFF  # ([n * S]: the chips' streamers in turn)
+        return c[:, :CAND_K], c[:, CAND_K: 2 * CAND_K]
 
     def logits(self, launches=None):
         """per-chip logits [n, vocab_chip] in vocab order, or [users, n, vocab_chip]; launches: only those launches'

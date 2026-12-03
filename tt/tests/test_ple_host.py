@@ -79,3 +79,37 @@ def test_the_rows_are_the_stubs_bit_for_bit_on_a_served_stream(demo):
             assert torch.equal(cs, cf)
         print(f"per token: stub {ts / len(stream) * 1e3:.3f} ms, fast {tf / len(stream) * 1e3:.3f} ms")
     fast.close()
+
+
+def test_the_ram_table_gives_the_pread_rows_bit_for_bit(tmp_path):
+    """load_ram (P1 R6: the n-gram table in the process's memory) then rows(): the same bytes as the pread path — on a small IQ4_NL table
+    in a temporary file (rows_total cut to its rows; the header offset and the tensor offset both applied; chunks smaller than the table,
+    so several workers and a partial last chunk)"""
+    from types import SimpleNamespace
+    import numpy as np
+    import ple_host
+    import pack_source as ps
+    rows, rr, data_off, t_off = 1000, 90, 4096, 512
+    g = np.random.default_rng(0)
+    raw = g.integers(0, 256, size=rows * rr, dtype=np.uint8)
+    for r in range(rows):  # (finite block scales: each 18-byte IQ4_NL block starts with an fp16 scale)
+        for b in range(5):
+            raw[r * rr + 18 * b: r * rr + 18 * b + 2] = np.frombuffer(np.float16(g.uniform(-1, 1)).tobytes(), dtype=np.uint8)
+    path = tmp_path / "table.bin"
+    path.write_bytes(b"\0" * (data_off + t_off) + raw.tobytes())
+    e = SimpleNamespace(path=str(path), header={"data_offset": data_off}, tensor={"offset": t_off, "type": 20, "type_name": "IQ4_NL"})
+    look = ple_host.PLEHostLookup(SimpleNamespace(entries={ps.PLE_TABLE: e}), SimpleNamespace(
+        ngram_size=3, layer_multipliers=torch.tensor([1, 2, 3]), head_vocab_sizes=torch.tensor([7] * 16),
+        head_offsets=torch.tensor([0] * 16), heads_per_ngram=8), eos=0)
+    assert look.raw_row == rr
+    look.rows_total = rows
+    ids = [0, 999, 17, 17, 500, 3, 998, 1, 250, 251, 252, 600, 700, 800, 900, 42]
+    want = look.rows(ids)
+    secs = look.load_ram(threads=3, chunk=7 * 1024 + 13, log=lambda m: None)
+    assert look.ram is not None and look.ram.nbytes == rows * rr and secs >= 0
+    assert bytes(look.ram) == raw.tobytes()
+    got = look.rows(ids)
+    assert torch.equal(got.view(torch.int16), want.view(torch.int16))
+    with pytest.raises(IndexError):
+        look.rows([rows])
+    look.close()

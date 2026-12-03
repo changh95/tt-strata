@@ -37,6 +37,12 @@
 // the hub's on-device sampling (sampling.hpp): batch 1, or (rows mode) one list per row, the active rows' filled,
 // laid out [row][streamer] on the hub.
 //
+// tt-strata P1 R6.1 (named arg cand_stage, model.py cand_lists: host sampling): the lm_head writes this core's top sampling::kTopK
+// list (SAMPLING_TOP_K) instead of its largest while the host has set the flag word of its staging area — common runtime arg 0, an L1
+// area of 2 kTopK + 16 words, the flag at word 2 kTopK, set per request (model.set_candidates); there is no device feed. The list stays
+// there (the host reads the streamers' areas; no hub record: the hub's L1 would hold S lists, on every bank — the L1 allocator is
+// lockstep). cb_pout's tiny pages are too small for a list at batch 1.
+//
 // tt-strata P1 R3 (named arg moe): the mlp half exchanges the MoE cores' activation tiles and sends their outputs instead
 // (streamer_common.hpp; runtime args after the runs, see moe_args).
 
@@ -902,7 +908,15 @@ void kernel_main() {
                     base + (gr * nv_max + i / 32) * kTileBytes + ((c / 16) * batch + u) * 32)[(c % 16) / 2];
             };
             volatile tt_l1_ptr uint32_t* rec = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_pout));
-            if constexpr (sample) {
+            constexpr bool kCandStage = get_named_compile_time_arg_val("cand_stage") != 0;  // (R6.1, see the top)
+            bool lists = sample;
+            uint32_t stage = get_write_ptr(cb_pout);
+            if constexpr (kCandStage) {
+                stage = get_common_arg_val<uint32_t>(0);  // (dataflow_api.h:168)
+                invalidate_l1_cache();  // (the host's write of the flag)
+                lists = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage)[2 * sampling::kTopK] != 0;
+            }
+            if (lists) {
                 // per row its list (rows mode: the active rows'; the others stay cleared), staged one group at a time;
                 // row r's lists of every streamer back to back on the hub: [row][streamer]
                 static_assert(!sample || nd_max * kTileBytes >= batch * sampling::kListBytes, "the lists are staged in cb_pout");  // tt-strata: discarded-branch check; Flash-Next at batch 1 needs a larger staging area for device sampling (R5)
@@ -912,7 +926,8 @@ void kernel_main() {
                     }
                     noc_async_write_barrier();  // the previous group's lists have left cb_pout
                     for (uint32_t u = 0; u < batch; u++) {
-                        volatile tt_l1_ptr uint32_t* list = rec + u * 2 * sampling::kTopK;
+                        volatile tt_l1_ptr uint32_t* list =
+                            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage) + u * 2 * sampling::kTopK;
                         sampling::clear(list);
                         if (rows_mode && !((active_mask >> (gr * batch + u)) & 1)) {
                             continue;
@@ -925,10 +940,10 @@ void kernel_main() {
                             }
                         }
                     }
-                    for (uint32_t u = 0; u < batch; u++) {
+                    for (uint32_t u = 0; !kCandStage && u < batch; u++) {  // (R6.1: the list stays in the staging area)
                         const uint32_t r = gr * batch + u;
                         noc_async_write(
-                            get_write_ptr(cb_pout) + u * sampling::kListBytes,
+                            stage + u * sampling::kListBytes,
                             get_noc_addr(hub_x, hub_y, rec_addr + (r * num_streamers + core) * sampling::kListBytes),
                             sampling::kListBytes);
                     }

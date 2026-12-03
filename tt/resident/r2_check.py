@@ -110,7 +110,10 @@ def ple_lookup(src, ns):
         return stub
     import ple_host
     fast = ple_host.PLEHostLookup(src.pack, stub.spec, EOS)
-    fast.prewarm(log=lambda m: print(m, flush=True))
+    if getattr(ns, "ple_host", "fast") == "ram":  # (P1 R6: the whole table in this process's memory, timed)
+        fast.load_ram(log=lambda m: print(m, flush=True))
+    else:
+        fast.prewarm(log=lambda m: print(m, flush=True))
     return fast
 
 
@@ -1320,8 +1323,9 @@ def main(argv=None) -> int:
     ap.add_argument("--ple", action="store_true", help="device / timing: R2 D3, the PLE at layer 1 (device: the pack's, e from the stub lookup)")
     ap.add_argument("--fake", action="store_true", help="device / timing: on fake_mesh's host-only mesh (CPU; the host-side paths only)")
     ap.add_argument("--gen", type=int, default=128, help="tpot: R5.2, the tokens fed from the device's argmax")
-    ap.add_argument("--ple-host", default="fast", choices=("fast", "stub"),
-                    help="r5 / tpot: R5.3, the host PLE lookup (ple_host.py, bit-identical) or the per-row stub")
+    ap.add_argument("--ple-host", default="fast", choices=("fast", "ram", "stub"),
+                    help="r5 / tpot: R5.3, the host PLE lookup (ple_host.py, bit-identical; ram: its table loaded into memory first) or the "
+                         "per-row stub")
     ap.add_argument("--split-steps", type=int, default=16,
                     help="tpot: the last generated tokens synchronized after the replay (device time apart; not in the TPOT)")
     ap.add_argument("--out")

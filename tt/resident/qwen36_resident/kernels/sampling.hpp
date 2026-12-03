@@ -18,7 +18,10 @@
 
 namespace sampling {
 
-constexpr uint32_t kTopK = 32;
+#ifndef SAMPLING_TOP_K
+#define SAMPLING_TOP_K 32  // (tt-strata P1 R6.1: the host sampler's candidate lists set 64 on the streamer writer, model.py CAND_K)
+#endif
+constexpr uint32_t kTopK = SAMPLING_TOP_K;
 constexpr uint32_t kListBytes = 8 * kTopK;
 
 // bf16 bits -> unsigned key in the order of the values, and back
