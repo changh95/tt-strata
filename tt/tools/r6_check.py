@@ -3,11 +3,13 @@
 greedy stream against the demo's own greedy stream from the same prefill.
 
     r6_check.py --out OUT.json [--prompts code-review-1000-r0,code-review-4000-r0] [--tokens 256] -- ENGINE OPTIONS (with --decode resident)
+    r6_check.py --out OUT.json -- ENGINE OPTIONS with --decode resident-idle        (check 1 alone: built, captured, unused)
 
 Run it with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under tt/tools/thermal_log.py.
 
 1. Start (check 1): open, the demo's warm pass, the resident built in the warm hook, the demo's captures, the resident's capture, the start-up
-   replay through the resident path (gate: report). The report holds the engine's INFO pairs and the replay summary.
+   replay: through the resident path (gate: report), or with `--decode resident-idle` through the demo's decode (gate: require), so the demo is
+   shown unchanged with the resident beside it. The report holds the engine's INFO pairs and the replay summary; resident-idle stops there.
 2. Per prompt (check 3): the resident path (prefill_external -> hand-off -> resident steps, greedy, no stop tokens) and then the demo path
    (`session.complete`, greedy, no drafts: its own hand-off and decode traces) on the same prompt. The report holds both streams, the first
    index where they differ, and both decode speeds. The demo's greedy stream is the reference only up to its own ties: compare the
@@ -51,8 +53,8 @@ def main(argv: list[str]) -> int:
     import engine_main as M
     import host_profiles as H
     ens = M.build_parser().parse_args(["--serve", *engine_argv])
-    if ens.decode != "resident":
-        ap.error("give the engine options with --decode resident after --")
+    if ens.decode not in ("resident", "resident-idle"):
+        ap.error("give the engine options with --decode resident or resident-idle after --")
     ens.hardware_profile = ens.hardware_profile or H.detect().name
     ens.checkpoint = ens.checkpoint or str(M.paths.CHECKPOINT)
     M.pin_cpus(ens)
@@ -75,7 +77,7 @@ def main(argv: list[str]) -> int:
         report["start_s"] = round(time.monotonic() - t0, 1)
         report["replay_log"] = [m for m in logs if "replay" in m]
         s, flow = backend.session, backend.flow
-        for name in names:
+        for name in names if flow is not None else ():                               # resident-idle: check 1 only
             ids = prompts[name]
             row: dict = {"name": name, "prompt_tokens": len(ids)}
             r = flow.run(ids, ns.tokens, stop_ids=(), on_token=lambda t: None, should_stop=lambda: None)

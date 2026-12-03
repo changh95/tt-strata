@@ -18,6 +18,16 @@ import paths
 PKG = "models.demos.blackhole.qwen38_flash_next"
 
 
+@pytest.fixture(scope="module", autouse=True)
+def _forget_the_demo_oracles():
+    """tt/ref/ref_oracle.install patches the demo's CPU oracle modules (`<demo>.tt.*`) and refuses when they were imported before it
+    (test_ref_a, in the same pytest process): the oracle modules this file imported are dropped again after its tests."""
+    before = set(sys.modules)
+    yield
+    for name in [m for m in sys.modules if m not in before and (m == f"{PKG}.tt" or m.startswith(f"{PKG}.tt."))]:
+        del sys.modules[name]
+
+
 def _demo(module: str):
     pytest.importorskip("torch")
     if not (paths.DEMO_DIR / "reference.py").exists():

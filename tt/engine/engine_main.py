@@ -62,11 +62,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="prefill rows between host syncs (progress and STOP are seen at each sync); 0 = the demo's own cadence")
     d.add_argument("--mtp", type=int, choices=(3, 4, 5), default=None,
                    help="speculative decoding with the MTP layer, this many drafts per pass (the demo's --mtp; ADR-018); default off")
-    d.add_argument("--decode", choices=("demo", "resident"), default="demo",
+    d.add_argument("--decode", choices=("demo", "resident", "resident-idle"), default="demo",
                    help="demo: the demo's own decode traces; resident: the demo prefills (prefill_external) and the resident engine (tt/resident) decodes "
-                        "on the same mesh (P1 R6, docs/tt/resident-r6-handoff.md section 8); MTP off; needs the patched tree (tt/patches/p1-prefill-levers)")
+                        "on the same mesh (P1 R6, docs/tt/resident-r6-handoff.md section 8); MTP off; needs the patched tree (tt/patches/p1-prefill-levers); "
+                        "resident-idle: the resident is built and captured but the demo decodes (bring-up)")
     d.add_argument("--resident-kcb-kb", type=int, default=48, metavar="N",
-                   help="--decode resident: N KB more kernel config buffer for the resident (RESIDENT_KCB_EXTRA_KB) and N KB less worker L1 for the demo "
+                   help="--decode resident(-idle): N KB more kernel config buffer for the resident (RESIDENT_KCB_EXTRA_KB) and N KB less worker L1 for the demo "
                         "(QWEN38_WORKER_L1_SIZE): one value for both engines")
     d.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own, next to the demo's hardware_profiles.py)")
     d.add_argument("--score", help="instead of serving: teacher-force the items of this file (quality set or JSONL, see tt/ref/ref_a.py) and write the quality TSV")
@@ -169,7 +170,7 @@ def demo_environment(ns: argparse.Namespace) -> None:
     # and no pinned uploads: a pin of the checkpoint's file mapping can loop in the kernel where no signal but SIGKILL ends it (docs/incidents/2026-12-02.md)
     os.environ[demo_env.PIN_LIMIT_VAR] = e[demo_env.PIN_LIMIT_VAR]
     # and --decode resident's four variables from one N (tt/engine/engine_resident.py): read at import by the resident and at the mesh open by the demo
-    if getattr(ns, "decode", "demo") == "resident":
+    if getattr(ns, "decode", "demo") in ("resident", "resident-idle"):
         import engine_resident
         try:
             engine_resident.apply_resident_env(os.environ, ns.resident_kcb_kb)
@@ -237,16 +238,16 @@ def entry(argv: list[str]) -> int:
         except H.HostError as e:
             print(f"strata-tt-engine: {e}", file=sys.stderr)
             return 2
-        if ns.decode == "resident":
+        if ns.decode in ("resident", "resident-idle"):
             bad = [why for why, cond in (("--mtp (the resident's MTP layer is R7)", ns.mtp is not None), ("--score (it teacher-forces on the demo)", bool(ns.score)),
                                           (f"--resident-kcb-kb outside 0..256 ({ns.resident_kcb_kb})", not 0 <= ns.resident_kcb_kb <= 256)) if cond]
             if bad:
-                print(f"strata-tt-engine: --decode resident does not take {', '.join(bad)}", file=sys.stderr)
+                print(f"strata-tt-engine: --decode {ns.decode} does not take {', '.join(bad)}", file=sys.stderr)
                 return 2
         if not runs_under(ns.python):
             return reexec_with(ns.python, list(argv))
     elif ns.decode != "demo":
-        print("strata-tt-engine: --decode resident needs the demo backend", file=sys.stderr)
+        print(f"strata-tt-engine: --decode {ns.decode} needs the demo backend", file=sys.stderr)
         return 2
     return run_serve(ns)
 

@@ -67,8 +67,8 @@ def chain_options(ns) -> dict:
     second command queue for the early PLE read (`mtp_ple_early`)."""
     mtp = getattr(ns, "mtp", None)
     slab = getattr(ns, "prefill_slab", None)
-    if decode_mode(ns) == "resident" and mtp is not None:
-        raise DemoStartupError("--decode resident runs without MTP (the resident's MTP layer is R7)")
+    if engine_resident.builds_resident(decode_mode(ns)) and mtp is not None:
+        raise DemoStartupError(f"--decode {decode_mode(ns)} runs without MTP (the resident's MTP layer is R7)")
     return {
         "command_queues": 2 if mtp is not None else 1,
         "chain": dict(chunked_prefill=True, sampling=True, bf4_stage_limit=None, long_chunks=True, slab_rows=slab, mtp=mtp, mtp_gdn_anchor="off",
@@ -77,7 +77,7 @@ def chain_options(ns) -> dict:
 
 
 def decode_mode(ns) -> str:
-    """`--decode`: "demo" (the demo's own decode traces) or "resident" (the resident engine, R6)."""
+    """`--decode`: "demo" (the demo's own decode traces), "resident" (the resident engine decodes, R6) or "resident-idle" (built, unused)."""
     mode = getattr(ns, "decode", None) or "demo"
     if mode not in engine_resident.DECODE_MODES:
         raise DemoStartupError(f"--decode must be one of {engine_resident.DECODE_MODES}, got {mode!r}")
@@ -122,6 +122,7 @@ class DemoBackend:
         self.speculative = getattr(ns, "mtp", None) is not None       # ADR-018: requests draft with MTP when the chain has it; the start-up replay never does
         self.decode = decode_mode(ns)
         self.flow = None                                               # engine_resident.ResidentFlow with --decode resident
+        self.fallbacks = 0                                             # --decode resident: requests that decoded on the demo's traces (min_p, penalties)
         self._log: Callable[[str], None] = lambda m: None
 
     # ---- Backend interface
@@ -153,9 +154,10 @@ class DemoBackend:
         if req.max_new < 1:
             raise ValueError("max_new must be at least 1")
         if self.decode == "resident":
-            if not engine_resident.needs_demo_decode(req.sampling):
+            if not engine_resident.needs_demo_decode(req.sampling, samples=bool(getattr(self.flow.resident, "samples", False))):
                 return self._generate_resident(req, hooks)
-            self._log("decode=resident: min_p or a penalty: this request decodes on the demo's own traces")
+            self.fallbacks += 1
+            self._log(f"decode=resident: a sampled request the resident does not draw: it decodes on the demo's own traces (resident_fallbacks={self.fallbacks})")
             self.session.reset()                            # no reuse (plan() announced none) and the demo's own hand-off
         sampling = to_demo_sampling(req.sampling, self.runtime.sampling_modules())
         s = self.session
@@ -243,10 +245,11 @@ class DeviceRuntime:
         import ttnn                                                                   # noqa: F401  (the checkout's own build; admit_runtime verifies it)
         m = lambda name: importlib.import_module(f"{PKG}.{name}")                     # noqa: E731
         resident_cls = None
-        if decode_mode(ns) == "resident":                                             # after the environment (engine_main.demo_environment): the resident reads it at import
+        mode = decode_mode(ns)
+        if engine_resident.builds_resident(mode):                                     # after the environment (engine_main.demo_environment): the resident reads it at import
             want = engine_resident.resident_env(getattr(ns, "resident_kcb_kb", engine_resident.DEFAULT_KCB_KB))
             if any(os.environ.get(k) != v for k, v in want.items()):
-                raise DemoStartupError(f"--decode resident needs {want} in the environment before ttnn is imported (engine_main.demo_environment)")
+                raise DemoStartupError(f"--decode {mode} needs {want} in the environment before ttnn is imported (engine_main.demo_environment)")
             resident_cls = engine_resident.load_resident_class()
         if getattr(ns, "quant_store", None):                                          # ADR-016: the routed experts come from the quantized store (strict: every backbone layer), before any expert is read
             import engine_quant_server
@@ -304,7 +307,7 @@ class DeviceRuntime:
             want_mtp = getattr(ns, "mtp", None)
             if (session.mtp is not None) != (want_mtp is not None):
                 raise DemoStartupError(f"the session's MTP drafter ({session.mtp is not None}) differs from --mtp {want_mtp}")
-            if resident_cls is not None:
+            if mode == "resident":                                                    # resident-idle: built and captured, the demo decodes
                 flow = engine_resident.ResidentFlow(session, built["resident"], vocab=VOCAB, log=log)
                 replay = replay_through_resident(server_mod, session, flow, records)
             else:
@@ -324,9 +327,9 @@ class DeviceRuntime:
         replay = dict(replay, summary=summary)
         info = {"profile": ns.hardware_profile, "weights": source or "checkpoint", "tt_metal": paths.TT_METAL.name, "replay": "pass" if replay["gate_pass"] else "FAIL",
                 "replay_records": summary}
-        if flow is not None:
+        if resident_cls is not None:
             info.update(engine_resident.info_pairs(getattr(ns, "resident_kcb_kb", engine_resident.DEFAULT_KCB_KB), os.environ,
-                                                   getattr(built["resident"], "info", None)))
+                                                   getattr(built["resident"], "info", None), decode=mode))
         return _Opened(session, close, info, replay, flow=flow)
 
     @staticmethod

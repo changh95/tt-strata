@@ -52,9 +52,10 @@ class FakeSession:
         return SimpleNamespace(position=len(ids) - 1, ple_context=(ids[-3], ids[-2]), stopped=None,
                                timing=SimpleNamespace(chunks=3, long_chunks=1, slabs=2, handoff_ms=1.5))
 
-    def complete(self, ids, max_tokens, *, stop_ids, on_token, should_stop, sampling, speculative):
+    def complete(self, ids, max_tokens, *, stop_ids=(), on_token=None, should_stop=None, sampling=None, speculative=True):
         self.events.append(("session.complete", len(ids), speculative))
-        on_token(7)
+        if on_token is not None:
+            on_token(7)
         return SimpleNamespace(token_ids=[7], finish_reason="length", prefix_reused=0)
 
 
@@ -65,6 +66,7 @@ class FakeResident:
         self.events, self.script, self.fail_at, self.error = events, list(script), fail_at, error
         self.steps, self.fed = 0, []
         self.info = {"l1_bytes": 1234, "resident_trace": "on"}
+        self.samples = True                              # the fake draws sampled requests (the real v1 is greedy only)
 
     @classmethod
     def build(cls, view, *, log):
@@ -183,6 +185,11 @@ def test_engine_main_sets_the_resident_variables_before_ttnn(tmp_path, monkeypat
         monkeypatch.setattr(os, "environ", env2)
         with pytest.raises(SystemExit, match="already holds"):
             M.demo_environment(ns)
+        env4 = {}
+        monkeypatch.setattr(os, "environ", env4)
+        M.demo_environment(argparse.Namespace(hardware_profile="tt-quietbox-2", cache_root=str(tmp_path), mesh_descriptor=None, decode="resident-idle",
+                                              resident_kcb_kb=48))
+        assert env4["QWEN38_WORKER_L1_SIZE"] == "1411136" and env4["QWEN38_PREFILL_HANDOFF"] == "external"
         env3 = {}
         monkeypatch.setattr(os, "environ", env3)
         M.demo_environment(argparse.Namespace(hardware_profile="tt-quietbox-2", cache_root=str(tmp_path), mesh_descriptor=None, decode="demo"))
@@ -201,6 +208,7 @@ def test_engine_main_options_and_refusals(capsys):
     assert M.entry([*base, "--mtp", "4"]) == 2 and "--mtp" in capsys.readouterr().err
     assert M.entry([*base, "--resident-kcb-kb", "300"]) == 2
     assert M.entry(["--serve", "--backend", "fake", "--decode", "resident"]) == 2 and "demo backend" in capsys.readouterr().err
+    assert M.entry([*base[:-1], "resident-idle", "--mtp", "4"]) == 2 and "resident-idle" in capsys.readouterr().err
 
 
 def test_the_replay_gate_defaults_to_report_with_the_resident_decode_only():
@@ -360,6 +368,7 @@ def test_sampling_maps_to_the_residents_four_words_and_the_rest_goes_to_the_demo
         with pytest.raises(ValueError):
             R.resident_sampling(Sampling(temperature=0.7, **extra))
     assert not R.needs_demo_decode(None) and not R.needs_demo_decode(s)
+    assert R.needs_demo_decode(s, samples=False) and not R.needs_demo_decode(None, samples=False)     # v1: greedy only on the resident
 
 
 # ---- the backend ------------------------------------------------------------------------------------------------------------------------------
@@ -405,11 +414,49 @@ def test_the_backend_runs_requests_through_the_flow_and_done_has_no_drafts_and_n
     assert b.close() == [] and rt.closed is False
 
 
-def test_a_penalty_request_decodes_on_the_demo_after_a_reset():
+def test_a_penalty_request_decodes_on_the_demo_after_a_reset_and_is_counted():
     b, rt, ev, _, logs = resident_backend()
     res = b.generate(GenRequest(max_new=2, ids=PROMPT, sampling=Sampling(temperature=0.8, penalty_repeat=1.1), keys={}), Hk())
     assert names(ev) == ["session.reset", "session.complete"] and ev[1][2] is False      # no drafts
-    assert res.finish == "length" and any("demo's own traces" in m for m in logs)
+    assert res.finish == "length" and b.fallbacks == 1 and any("resident_fallbacks=1" in m for m in logs)
+    b.generate(GenRequest(max_new=2, ids=PROMPT, sampling=Sampling(temperature=0.8, min_p=0.05), keys={}), Hk())
+    assert b.fallbacks == 2 and any("resident_fallbacks=2" in m for m in logs)
+
+
+def test_a_greedy_only_resident_sends_every_sampled_request_to_the_demo():
+    b, rt, ev, _, logs = resident_backend(script=[5, EOS])
+    del b.flow.resident.samples                                                  # the v1 resident declares nothing: greedy only
+    b.generate(GenRequest(max_new=2, ids=PROMPT, sampling=Sampling(temperature=0.8, seed=3), keys={}), Hk())
+    assert names(ev) == ["session.reset", "session.complete"] and b.fallbacks == 1
+    ev.clear()
+    res = b.generate(GenRequest(max_new=4, ids=PROMPT, sampling=None, keys={}), Hk())
+    assert res.finish == "stop" and "resident.start" in names(ev) and b.fallbacks == 1
+
+
+def test_neutral_min_p_and_penalties_stay_on_the_resident():
+    b, rt, ev, _, logs = resident_backend(script=[5, EOS])
+    neutral = Sampling(temperature=0.8, top_p=0.95, top_k=20, min_p=0.0, penalty_repeat=1.0, penalty_freq=0.0, penalty_present=0.0, seed=3)
+    res = b.generate(GenRequest(max_new=4, ids=PROMPT, sampling=neutral, keys={}), Hk())
+    assert res.finish == "stop" and b.fallbacks == 0 and "session.complete" not in names(ev)
+    assert [e for e in ev if e[0] == "resident.start"][0][4] == (0.8, 20, 0.95, 3)
+
+
+def test_resident_idle_builds_the_resident_but_serves_on_the_demo():
+    ev = []
+    s = FakeSession(ev)
+    rt = FakeRuntime(s, None, info={"decode": "resident-idle"})
+    ns = SimpleNamespace(allocated_context=32768, decode="resident-idle")
+    b = D.DemoBackend(ns, runtime=rt)
+    assert b.start(lambda m: None)["decode"] == "resident-idle" and b.flow is None
+    assert D.replay_gate_mode(ns) == "require"                                   # the demo's own records, the demo's decode
+    s.committed = PROMPT[:10]
+    assert b.plan(PROMPT) == 10                                                  # the demo's reuse is untouched
+    b.generate(GenRequest(max_new=2, ids=PROMPT, sampling=None, keys={}), Hk())
+    assert names(ev) == ["session.complete"]
+    assert D.chain_options(ns)["chain"]["mtp"] is None
+    with pytest.raises(D.DemoStartupError):
+        D.chain_options(SimpleNamespace(decode="resident-idle", mtp=4))
+    assert R.builds_resident("resident-idle") and R.builds_resident("resident") and not R.builds_resident("demo")
 
 
 def test_a_resident_failure_makes_the_close_uncertain():
@@ -537,3 +584,15 @@ def test_the_protocol_layer_streams_the_residents_tokens_and_done_keeps_nine_fie
     assert len(done) == 9 and done[1] == "3" and done[2] == str(len(PROMPT)) and done[5] == "stop" and done[6:] == ["0", "0", "0"]
     assert h.finish() == 0 and rt.closed is False
     assert names(ev)[-2:] == ["resident.stop", "resident.reset"]
+
+
+def test_pack_records_takes_the_resident_paths_stream_when_the_engine_has_one():
+    import pack_records as PR
+    b, rt, ev, _, _ = resident_backend(script=[5, 6, EOS, 8])
+    ids, finish = PR.device_stream(b, PROMPT)
+    assert ids[:4] == [5, 6, EOS, 8] and finish == "length" and len(ids) == PR.CONTINUATION      # stops off: EOS does not end it
+    assert names(ev)[:3] == ["session.reset", "prefill_external", "resident.start"]
+    ev.clear()
+    b.flow = None
+    ids, finish = PR.device_stream(b, PROMPT)
+    assert names(ev) == ["session.reset", "session.complete"] and ids == [7]

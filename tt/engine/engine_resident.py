@@ -15,9 +15,11 @@ The resident object belongs to the resident engine (tt/resident); the engine cal
     r.reset()                     the zero state (GDN, conv and PLE history, token state); the QSA caches are left as they are
     r.close()                     frees the resident's buffers and traces, before the demo chain closes
     r.info                        INFO pairs (str -> str)
+    R.samples                     True when the resident draws sampled requests; absent or False: greedy only (v1)
 
-`sampling` is None (greedy: argmax) or (temperature, top_k, top_p, seed): the resident's sampler (`ResidentModel.sampling_words`). A request with
-min_p or a penalty runs on the demo's own decode instead (`needs_demo_decode`); its traces are still captured in this version (section 8.6).
+`sampling` is None (greedy: argmax) or (temperature, top_k, top_p, seed): the resident's sampler (`ResidentModel.sampling_words`). A request the
+resident cannot draw (any sampled request while `samples` is False; min_p or a penalty always) runs on the demo's own decode instead
+(`needs_demo_decode`); the demo's decode traces are still captured in this version (section 8.6).
 """
 from __future__ import annotations
 
@@ -29,7 +31,9 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-DECODE_MODES = ("demo", "resident")
+# demo: the demo's own decode; resident: the resident engine decodes (R6); resident-idle: the resident is built and captured as for `resident` but
+# unused (the replay and every request run on the demo's decode): the first bring-up step of docs/tt/resident-r6-handoff.md 8.7
+DECODE_MODES = ("demo", "resident", "resident-idle")
 # Blackhole's default worker L1: MEM_L1_SIZE 1,536 KB less the default L1 allocator base 112,576 B (tt/resident/qwen36_resident/common.py
 # BH_WORKER_L1; bh_hal_tensix.cpp:44,71, dev_mem_map.h:33,187). N KB less worker L1 moves the base, and the end of the kernel config buffer, up by N KB.
 BH_WORKER_L1 = 1_460_288
@@ -48,6 +52,10 @@ class ResidentConfigError(RuntimeError):
 
 
 # ---- switches -------------------------------------------------------------------------------------------------------------------------------
+def builds_resident(mode: str) -> bool:
+    return mode in ("resident", "resident-idle")
+
+
 def resident_env(kcb_kb: int = DEFAULT_KCB_KB) -> dict[str, str]:
     """The four variables of `--decode resident`, all from one N: the resident reads RESIDENT_KCB_EXTRA_KB at import and checks the L1 allocator
     base against it (qwen36_resident/common.py, tests/e0_bringup.py:44-52); the demo opens the mesh with QWEN38_WORKER_L1_SIZE (patch 0011)."""
@@ -166,9 +174,12 @@ def routed_pairs(streamer, layers: Sequence[int] = range(LAYERS)) -> tuple[tuple
 
 
 # ---- sampling ---------------------------------------------------------------------------------------------------------------------------
-def needs_demo_decode(s) -> bool:
-    """A sampled request the resident's sampler cannot draw (min_p or a penalty): it runs on the demo's own decode."""
-    return s is not None and (s.min_p != 0.0 or s.penalty_repeat != 1.0 or s.penalty_freq != 0.0 or s.penalty_present != 0.0)
+def needs_demo_decode(s, samples: bool = True) -> bool:
+    """A sampled request the resident cannot draw: it runs on the demo's own decode. `samples` False (the resident is greedy only): every sampled
+    request; else those with min_p or a penalty. min_p 0 and the neutral penalties (repeat 1, frequency and presence 0) count as absent."""
+    if s is None:
+        return False
+    return not samples or s.min_p != 0.0 or s.penalty_repeat != 1.0 or s.penalty_freq != 0.0 or s.penalty_present != 0.0
 
 
 def resident_sampling(s, seed_source: Callable[[], int] | None = None):
@@ -282,10 +293,11 @@ def completion(fr: FlowResult, prompt_tokens: int):
         prefill_handoff_ms=float(getattr(timing, "handoff_ms", 0.0) or 0.0), mtp=None)
 
 
-def info_pairs(kcb_kb: int, environ=os.environ, resident_info: dict | None = None) -> dict[str, str]:
-    """INFO pairs of a resident engine (the server shows them on /health): the decode, the one N and the worker L1 it gives, the prefill's bucket
-    switch, prefix reuse, and the resident's own pairs (prefixed `resident_`)."""
-    out = {"decode": "resident", "kcb_extra_kb": str(kcb_kb), "worker_l1": environ.get("QWEN38_WORKER_L1_SIZE", "default"),
+def info_pairs(kcb_kb: int, environ=os.environ, resident_info: dict | None = None, decode: str = "resident") -> dict[str, str]:
+    """INFO pairs of a resident engine: the decode, the one N and the worker L1 it gives, the prefill's bucket switch, prefix reuse, and the
+    resident's own pairs (prefixed `resident_`). The server keeps the INFO pairs it reads before READY (serve/server.py:1238-1241) and skips
+    later INFO lines (:3094), so a count that changes while serving (the demo-decode fallbacks) goes to the engine log instead."""
+    out = {"decode": decode, "kcb_extra_kb": str(kcb_kb), "worker_l1": environ.get("QWEN38_WORKER_L1_SIZE", "default"),
            "qsa_buckets": "on" if environ.get("QWEN38_QSA_BLOCK_BUCKETS") == "1" else "off", "prefix_reuse": "off"}
     for k, v in (resident_info or {}).items():
         out[k if str(k).startswith("resident_") else f"resident_{k}"] = str(v)

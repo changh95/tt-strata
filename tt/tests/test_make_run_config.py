@@ -169,3 +169,35 @@ def test_cli_on_the_pinned_tree_has_no_levers_and_one_slab_form(tmp_path):
         M.main([*base, "--demo-levers", "on"])
     with pytest.raises(SystemExit):
         M.main([*base, "--prefill-slab", "777"])
+
+
+def test_the_resident_decode_requires_its_own_records_when_they_exist_and_only_reports_the_demo_paths(tmp_path, monkeypatch):
+    tree = tmp_path / "tt-metal-p1"
+    (tree / "ttnn" / "ttnn").mkdir(parents=True)
+    (tree / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (tree / "python_env").mkdir()
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", tree)
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    monkeypatch.setattr(M, "DATA", tmp_path)
+    (tmp_path / "ref").mkdir()
+    demo_rec = tmp_path / "ref" / "pack-q2_0-greedy-records.jsonl"
+    demo_rec.write_text("{}\n")
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", str(pack), "--cache-root", str(tmp_path / "c"), "--log", str(tmp_path / "l" / "e.log"),
+            "--out", str(out), "--decode", "resident"]
+    M.main(base)
+    a = json.loads(out.read_text())["args"]
+    assert a[a.index("--replay-records") + 1] == str(demo_rec) and "--replay-gate" not in a and "--mtp" not in a      # the engine reports them
+    res_rec = tmp_path / "ref" / "pack-q2_0-resident-greedy-records.jsonl"
+    res_rec.write_text("{}\n")
+    assert M.pack_records_default("Q2_0", tmp_path, decode="resident") == res_rec
+    M.main(base)
+    a = json.loads(out.read_text())["args"]
+    assert a[a.index("--replay-records") + 1] == str(res_rec) and a[a.index("--replay-gate") + 1] == "require"
+    M.main([*base, "--replay-gate", "report"])
+    a = json.loads(out.read_text())["args"]
+    assert a[a.index("--replay-gate") + 1] == "report"
+    M.main([*base[:-2]])                                                                  # the demo decode keeps the demo path's records
+    a = json.loads(out.read_text())["args"]
+    assert a[a.index("--replay-records") + 1] == str(demo_rec)

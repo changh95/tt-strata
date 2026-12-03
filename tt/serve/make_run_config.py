@@ -61,9 +61,10 @@ def patched_tree_default(tree: Path | None = None) -> Path | None:
     return tree if (tree / "ttnn" / "ttnn" / "_ttnn.so").exists() and (tree / "python_env").exists() else None
 
 
-def pack_records_default(tier: str, data: Path | None = None) -> Path | None:
-    """`<data>/ref/pack-<tier>-greedy-records.jsonl`, the pack's start-up replay records, if made (G5 for a pack)."""
-    path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}-greedy-records.jsonl"
+def pack_records_default(tier: str, data: Path | None = None, decode: str = "demo") -> Path | None:
+    """`<data>/ref/pack-<tier>-greedy-records.jsonl`, the pack's start-up replay records, if made (G5 for a pack); with the resident decode
+    `pack-<tier>-resident-greedy-records.jsonl`, the resident path's own (tt/tools/pack_records.py with `--decode resident`)."""
+    path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}{'-resident' if decode == 'resident' else ''}-greedy-records.jsonl"
     return path if path.is_file() else None
 
 
@@ -150,9 +151,14 @@ def main(argv: list[str] | None = None) -> int:
     if ns.pack == "none":
         ns.pack = None
     if ns.pack and not ns.replay_records:                        # a pack's own start-up records when they exist (tt/tools/pack_records.py)
-        own = pack_records_default(ns.pack_tier)
-        if own is not None:
-            ns.replay_records = str(own)
+        resident = pack_records_default(ns.pack_tier, decode="resident") if ns.decode == "resident" else None
+        if resident is not None:                                  # the resident path's records: G5 requires them (determinism + quality)
+            ns.replay_records = str(resident)
+            ns.replay_gate = ns.replay_gate or "require"
+        else:                                                     # the demo path's: with the resident decode only reported (engine default)
+            own = pack_records_default(ns.pack_tier)
+            if own is not None:
+                ns.replay_records = str(own)
     if ns.tt_metal is None:
         tree = patched_tree_default()
         ns.tt_metal = str(tree) if tree else None

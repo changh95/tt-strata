@@ -66,3 +66,22 @@ def test_records_have_the_demo_format():
     assert gate["mode"] == "greedy" and gate["prompt_length"] == 3 and len(gate["generated_token_ids"]) == 97 and gate["stop_reason"] == "max_continuation"
     assert sky["generated_token_ids"] == [7, 8, 248046] and sky["stop_reason"] == "eos"
     assert len(sky["sha256"]) == 64 and set(sky["sha256"]) <= set("0123456789abcdef")
+
+
+def test_the_streams_name_their_decode_and_write_keeps_the_resident_records_apart(tmp_path, capsys):
+    """The resident decode (P1 R6) has its own records (pack-<tier>-resident-greedy-records.jsonl): `write` refuses a name that says the other path."""
+    s = _streams()
+    assert PR.streams_decode({"decode": "resident", "streams": s}) == "resident"
+    assert PR.streams_decode({"engine_args": ["--pack", "/p", "--decode", "resident"], "streams": s}) == "resident"
+    assert PR.streams_decode({"engine_args": ["--pack", "/p"], "streams": s}) == "demo"
+    tsv = _tsv(tmp_path, s)
+    for decode, name, rc in (("resident", "pack-q2_0-resident-greedy-records.jsonl", 0), ("resident", "pack-q2_0-greedy-records.jsonl", 1),
+                             ("demo", "pack-q2_0-greedy-records.jsonl", 0), ("demo", "pack-q2_0-resident-greedy-records.jsonl", 1)):
+        streams = tmp_path / f"streams-{decode}.json"
+        streams.write_text(json.dumps({"engine_args": [], "decode": decode, "streams": s}))
+        check = tmp_path / "check.json"
+        assert PR.main(["check", "--streams", str(streams), "--tsv", tsv, "--out", str(check)]) == 0
+        out = tmp_path / name
+        out.unlink(missing_ok=True)
+        assert PR.main(["write", "--streams", str(streams), "--check", str(check), "--out", str(out)]) == rc
+        assert out.exists() == (rc == 0)

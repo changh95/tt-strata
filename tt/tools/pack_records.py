@@ -5,7 +5,8 @@ The demo's records (`tools/acceptance/greedy-prompts.jsonl`) are CPU greedy stre
 leaves them early (P1 stage 2.4). A pack needs its own records. They are made in four steps; only `device` opens the chips:
 
     pack_records.py device --out streams.json [-- ENGINE OPTIONS]      demo python, cores 1-7 and 9-15, thermal log: the engine's demo backend
-                                                                       in this process, every record's prompt greedy (97 tokens or EOS, no drafts)
+                                                                       in this process, every record's prompt greedy (97 tokens or EOS, no drafts);
+                                                                       with `--decode resident` the resident path's streams (P1 R6)
     pack_records.py items  --streams streams.json --out items.jsonl    prompt + device stream per record, for tt/ref/ref_a.py --pack DIR
     pack_records.py check  --streams streams.json --tsv ref.tsv --out check.json [--max-margin 0.25]
     pack_records.py write  --streams streams.json --check check.json --out records.jsonl
@@ -19,6 +20,10 @@ and reported, as the demo reports its 10 non-gate records today. `write` refuses
 gate); the check file says how far each stream follows Ref A'. It writes the demo's record format
 (`qwen38_chat_server.py:1624-1670`: mode greedy, prompt, prompt ids, generated ids cut after the first EOS, stop_reason, a sha256), which
 the engine reads with `--replay-records FILE`.
+
+The resident decode (P1 R6) has its own records, made the same way with `device -- --decode resident ...`: its greedy tokens are not the demo
+path's bit for bit, so the demo path's records are only reported against it. `write` names the path its streams came from; the run-config
+generator looks for `<data>/ref/pack-<tier>-resident-greedy-records.jsonl` and then requires them (tt/serve/make_run_config.py).
 """
 from __future__ import annotations
 
@@ -102,6 +107,26 @@ def record_line(s: dict) -> str:
                        "generated_token_ids": gen, "stop_reason": stop, "sha256": digest}, separators=(",", ":"))
 
 
+def streams_decode(doc: dict) -> str:
+    """The decode a streams file came from: its `decode` (device step since R6), else the engine arguments (`--decode X`), else the demo's."""
+    if doc.get("decode"):
+        return doc["decode"]
+    args = doc.get("engine_args") or []
+    return args[args.index("--decode") + 1] if "--decode" in args[:-1] else "demo"
+
+
+def device_stream(backend, prompt_ids: list[int]) -> tuple[list[int], str]:
+    """One record's greedy stream with stops off, as the replay runs it (qwen38_chat_server.py:1734-1737): the demo's decode, or with
+    `--decode resident` the resident path (engine_resident.ResidentFlow), which the replay then goes through."""
+    backend.session.reset()
+    flow = getattr(backend, "flow", None)
+    if flow is not None:
+        r = flow.run(prompt_ids, CONTINUATION, stop_ids=(), on_token=lambda t: None, should_stop=lambda: None)
+        return list(r.token_ids), r.finish
+    c = backend.session.complete(prompt_ids, CONTINUATION, stop_ids=())
+    return list(c.token_ids), c.finish_reason
+
+
 def device(out: Path, engine_argv: list[str]) -> int:
     import engine_main as M
     import host_profiles as H
@@ -118,14 +143,13 @@ def device(out: Path, engine_argv: list[str]) -> int:
     streams = []
     try:
         for r in records:
-            backend.session.reset()
-            c = backend.session.complete(r["prompt_token_ids"], CONTINUATION, stop_ids=())    # stops off, as the replay (qwen38_chat_server.py:1720)
-            streams.append({"prompt": r["prompt"], "prompt_token_ids": r["prompt_token_ids"], "device_token_ids": list(c.token_ids),
-                            "finish": c.finish_reason})
-            print(f"{r['prompt']}: {len(c.token_ids)} tokens", flush=True)
+            ids, finish = device_stream(backend, r["prompt_token_ids"])
+            streams.append({"prompt": r["prompt"], "prompt_token_ids": r["prompt_token_ids"], "device_token_ids": ids, "finish": finish})
+            print(f"{r['prompt']}: {len(ids)} tokens", flush=True)
     finally:
         errors = backend.close()
-        out.write_text(json.dumps({"engine_args": engine_argv, "info": info, "close_errors": errors, "streams": streams}, indent=1) + "\n")
+        out.write_text(json.dumps({"engine_args": engine_argv, "info": info, "decode": getattr(backend, "decode", "demo"), "close_errors": errors,
+                                   "streams": streams}, indent=1) + "\n")
     return 0 if not errors else 1
 
 
@@ -150,7 +174,8 @@ def main(argv: list[str]) -> int:
     ns = ap.parse_args(own)
     if ns.cmd == "device":
         return device(Path(ns.out), engine_argv)
-    streams = json.loads(Path(ns.streams).read_text())["streams"]
+    doc = json.loads(Path(ns.streams).read_text())
+    streams = doc["streams"]
     if ns.cmd == "items":
         Path(ns.out).write_text("\n".join(items_lines(streams)) + "\n")
         return 0
@@ -165,7 +190,14 @@ def main(argv: list[str]) -> int:
     if not res.get("pass"):
         print("pack_records: the check did not pass; no records written", file=sys.stderr)
         return 1
+    decode = streams_decode(doc)
+    resident_name = "-resident-" in Path(ns.out).name
+    if (decode == "resident") != resident_name:
+        print(f"pack_records: the streams come from the {decode} decode, the name {Path(ns.out).name} says "
+              f"{'resident' if resident_name else 'demo'} (pack-<tier>-resident-greedy-records.jsonl for the resident path)", file=sys.stderr)
+        return 1
     Path(ns.out).write_text("\n".join(record_line(s) for s in streams) + "\n")
+    print(f"pack_records: {len(streams)} records of the {decode} decode -> {ns.out}")
     return 0
 
 
