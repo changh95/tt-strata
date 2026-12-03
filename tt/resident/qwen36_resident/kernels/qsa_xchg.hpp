@@ -17,7 +17,11 @@ constexpr uint32_t kChips = 4;
 constexpr uint32_t kXE = 528;  // an entry's words (round 3: 1 + 512 ids; 16 B aligned)
 constexpr uint32_t kRounds = 3;
 constexpr uint32_t kXCnt = kRounds * kChips * kXE;  // the hub's count words: per sending chip, then the leader's
-constexpr uint32_t kXWords = kXCnt + 32;            // the hub's buffer (+ 16: the probe's status words at kXStat)
+constexpr uint32_t kXWords = kXCnt + 64;            // the hub's buffer (+ 16: the probe's status words at kXStat; + 32: kXTok)
+// (the token state's 64 B read lands in a 64 B-aligned slot from word kXTok: Blackhole's DRAM reads keep the source's offset modulo
+// NOC_DRAM_READ_ALIGNMENT_BYTES = 64 (noc_parameters.h:379); the first R4.3d read went to kXCnt + 8, 32 B off, and read garbage:
+// the hubs computed complete = 0 and never ran the split while the leaders did — the hang, hp-qsa 2026-12-03)
+constexpr uint32_t kXTok = kXCnt + 32;
 constexpr uint32_t kCsMinBlocks = 8192;             // chip-split from more complete blocks than this
 // (hang probe, named arg qsa_cs_probe: every exchange wait bounded by kProbeTicks of the wall clock (~19 ms: a 0.749 ns tick), the hub's
 // fabric slot waits too; a wait that runs out records its status (the first failure of the run is kept: the host zeroes the

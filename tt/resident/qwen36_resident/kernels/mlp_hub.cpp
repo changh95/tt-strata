@@ -570,10 +570,11 @@ void kernel_main() {
             xw[kXCnt + c] = 0;
         }
         // (the position: token state word 1, batch 1; read into the buffer's spare words)
-        noc_async_read(get_noc_addr_from_bank_id<true>(0, qx_tok), qx_addr + (kXCnt + 8) * 4, 32);
+        const uint32_t tok_l1 = (qx_addr + kXTok * 4 + 63) & ~63u;  // (64 B-aligned: qsa_xchg.hpp kXTok)
+        noc_async_read(get_noc_addr_from_bank_id<true>(0, qx_tok), tok_l1, 64);
         noc_async_read_barrier();
         invalidate_l1_cache();
-        const uint32_t complete = (xw[kXCnt + 8 + 1] + 1) / 4;
+        const uint32_t complete = (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tok_l1)[1] + 1) / 4;
         qx_on = complete > kCsMinBlocks;
         if constexpr (kCsProbe) {
             xw[kXStat] += qx_on;

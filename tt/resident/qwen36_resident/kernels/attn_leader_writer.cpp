@@ -356,9 +356,14 @@ void kernel_main() {
     if constexpr (kQsa) {
         // (the position: token state word 1, batch 1)
         const uint32_t tok_addr = get_arg_val<uint32_t>(children_base + 2 + 2 * children);
-        noc_async_read(get_noc_addr_from_bank_id<true>(0, tok_addr), reinterpret_cast<uint32_t>(sel + kSelMsg), 64);
+        // (a 64 B-aligned slot in the message area, written later: Blackhole's DRAM reads keep the source's offset modulo 64,
+        // noc_parameters.h:379 NOC_DRAM_READ_ALIGNMENT_BYTES — the selection buffer's base need not be 64 B-aligned)
+        const uint32_t tok_l1 = (reinterpret_cast<uint32_t>(sel + kSelMsg) + 63) & ~63u;
+        static_assert(kMsgWords >= 2 * 16 - 1, "the aligned 64 B read stays inside the message area");
+        noc_async_read(get_noc_addr_from_bank_id<true>(0, tok_addr), tok_l1, 64);
         noc_async_read_barrier();
-        qsa_complete = (sel[kSelMsg + 1] + 1) / 4;
+        invalidate_l1_cache();
+        qsa_complete = (reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tok_l1)[1] + 1) / 4;
     }
     volatile tt_l1_ptr uint32_t* sel_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_sel));
     volatile tt_l1_ptr uint32_t* selw_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_selw));

@@ -1864,7 +1864,7 @@ class ResidentModel:
             )
             # (R4.3d: the hub's exchange buffer, qsa_xchg::kXWords words, the same address on every chip)
             self.qsa_x_t = (
-                l1(torch.zeros(1, 6400, dtype=torch.int32), hub_grid, [1, 6400], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+                l1(torch.zeros(1, 6400, dtype=torch.int32), hub_grid, [1, 6400], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)  # (kXWords)
                 if QSA_CHIPSPLIT
                 else None
             )

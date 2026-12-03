@@ -52,7 +52,7 @@ def _fake_view(mesh, C=4096, layers=4):
 def test_the_resident_decode_runs_its_calls_on_the_fake_mesh():
     import subprocess
     env = {**os.environ, "RESIDENT_MODEL": "flashnext", "RESIDENT_QSA_INPLACE": "1", "TT_VISIBLE_DEVICES": "",
-           "RESIDENT_KCB_EXTRA_KB": os.environ.get("RESIDENT_KCB_EXTRA_KB", "48"), "RESIDENT_PLE_RAM": "0",
+           "RESIDENT_KCB_EXTRA_KB": os.environ.get("RESIDENT_KCB_EXTRA_KB", "48"), "RESIDENT_PLE_RAM": "0", "RESIDENT_QSA_CHIPSPLIT": "0",  # (the R6 engine runs without the chip-split: its L1 arena)
            "PYTHONPATH": ":".join([str(ROOT / "tt" / "tests")] + [str(ROOT / p) for p in ("tt/resident", "tt/quant", "tt/tools", "tt/engine")]
                                   + [os.environ.get("PYTHONPATH", "")])}
     r = subprocess.run([sys.executable, "-c", "import test_r6_engine as t; t._run()"], capture_output=True, text=True, env=env,
