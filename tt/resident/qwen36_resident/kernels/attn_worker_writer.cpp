@@ -339,7 +339,13 @@ void kernel_main() {
         const InterleavedAddrGen<true> dbg_g{.bank_base_address = dbg, .page_size = kTile};
         // (R4.2b: this participant's first block and how many of its blocks are complete)
         const uint32_t block0 = 32 * qsa_r0;
-        const uint32_t valid = role >= 2 ? (qsa_n ? qsa_complete - block0 : 0) : 32 * qsa_n;
+        uint32_t valid = role >= 2 ? (qsa_n ? qsa_complete - block0 : 0) : 32 * qsa_n;
+        if constexpr (verify) {
+            // (R7.1(b2)(ii): a verify's tail counts row u's own, (p + u + 1) / 4 — the step's word is the last row's)
+            if (role >= 2 && qsa_n) {
+                valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_read_ptr(cb_ntiles))[kQsaRowCompleteWord + u] - block0;
+            }
+        }
         for (uint32_t j = qsa_r0; j < qsa_r0 + qsa_n; j++) {
             cb_wait_front(cb_scores, 1);
             // (R4.2b: the tile row's 32 scores — row 0: faces 0 / 1, row 0 — kept for the selection; packer-written; R4.3e: each

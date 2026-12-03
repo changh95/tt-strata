@@ -592,8 +592,9 @@ def verify2(ns) -> dict:
     with session(ns) as mesh:
         t0 = time.time()
         d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, **(dict(vocab=V) if V else {}))
-        # (w["mlp"]: the shared experts as SwiGLU, a zero one at layer 3; --qsa: layer 3's QSA mixer in place, R7.1(b2) — the dense
-        # path: from --start-pos P0 (random KV rows, compressed and raw keys below it) while (P0 + p + 2) / 4 <= 512)
+        # (w["mlp"]: the shared experts as SwiGLU, a zero one at layer 3; --qsa: layer 3's QSA mixer in place, R7.1(b2) — from
+        # --start-pos P0 (random KV rows, compressed and raw keys below it): dense while (P0 + p + 2) / 4 <= 512, then (ii) sparse — each
+        # row its own top-512 (with RESIDENT_QSA_DEBUG=1 the per-row block lists against the reference's and the 1-row model's))
         qsa = getattr(ns, "qsa", False)
         w = F.load_gdn_block(inp.src, inp.gdn_layers, d, qsa=3 if qsa else None)
         if V:
@@ -642,10 +643,14 @@ def verify2(ns) -> dict:
             mesh, d, w, copy.deepcopy(st0), layers, interval,
             lm_head=bool(V), moe=moe, hc=dict(grs=inp.gr_list, final=inp.final, dump=True, ple=inp.pd, taps=one_taps))
         exact = dict(rows=[0, 0], equal=[0, 0])
+        lists = qsa and model.qsa_list_t is not None  # (R7.1(b2)(ii): the block lists, RESIDENT_QSA_DEBUG=1)
+        one_lists = {}
 
         def one_step(q):
             one.step(one.token_state(x0s[q], P0 + q, ple_e=es[q] if ple else None))
             ttnn.synchronize_device(mesh)
+            if lists and (P0 + q + 1) // 4 > 512:
+                one_lists[q] = one.qsa_list()[0, 0]
             lg1 = one.logits().reshape(d.n, -1)[:, : d.vocab_chip].reshape(-1) if V else None
             tv1 = {r: read_tap_rows(mesh, t, 1)[0] for r, t in one_taps}
             return one.hc_r(), lg1, (int(one.argmax()) if V else None), tv1
@@ -690,9 +695,23 @@ def verify2(ns) -> dict:
                 a = 1 if int(am[0]) == ids[p + 1] else 0
             else:
                 a = 1
+            sparse = lists and (P0 + p + 2) // 4 > 512  # (the last row's switch: then both rows select, row 0 possibly all of 512)
+            if sparse:
+                lst = model.qsa_list()[:, 0]  # [n, 2, 512]
+                for k in range(2):
+                    rs = states[k].qsa_last[(0, 0)]
+                    want = rs["chosen"].tolist() if "chosen" in rs else list(range(rs["complete"]))
+                    got = lst[0, k].tolist()
+                    row[f"qsa_list_row{k}"] = dict(
+                        complete=rs["complete"], chips_equal=bool((lst[:, k] == lst[:1, k]).all()), ascending=got == sorted(got),
+                        equal_ref=got == sorted(want), overlap_ref=len(set(got) & set(want)) / 512,
+                        missing=sorted(set(want) - set(got))[:8], extra=sorted(set(got) - set(want))[:8])
             # (bit equality per row against the 1-row decode: every half's R dump, the logits, the argmax)
             for k in range(1 + a if one is not None else 0):
                 R1, lg1, am1, tv1 = one_step(p + k)
+                if sparse and p + k in one_lists:  # (row k's list against the 1-row model's at the same position)
+                    l1 = one_lists[p + k].tolist()
+                    row[f"qsa_list_row{k}"].update(equal_1row=lst[0, k].tolist() == l1, overlap_1row=len(set(lst[0, k].tolist()) & set(l1)) / 512)
                 if tv:  # (the tapped rounds, row k against the 1-row model's: bit equality and rel; the DJ rounds' vectors differ in layout
                     # between NR = 2 and 1, so those compare their unpacked P and ss)
                     import fn_hcb as HB

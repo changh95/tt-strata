@@ -400,6 +400,12 @@ constexpr uint32_t cb_sraw = 37;    // workers: ReLU(q' comp^T) of a tile row (r
 constexpr uint32_t kTsW = kQsa ? 16 : 4;
 // R4.2a: in the cb_ntiles page (batch 1, words 2 .. 15 free): the first compressed tile row this core scores, and how many
 constexpr uint32_t kQsaRow0Word = 8, kQsaRowsWord = 9, kQsaCompleteWord = 10;
+// (R7.1(b2)(ii), a sparse verify of 2 rows: the tile rows' split and the tail's tile row are row 0's (block p / 4's); word 11, bit u: row u
+// opens the next tile row (p + 1 a multiple of 128) — none of its blocks complete there, so the tail scores row 0's tile row instead, read
+// back from DRAM after row 0's write-back; the valid blocks, the tail's open rows and the selection's round count are per row)
+constexpr uint32_t kQsaPrevWord = 11;
+constexpr uint32_t kQsaRowCompleteWord = 12;  // (R7.1(b2)(ii), a verify: words 12 .. 11 + batch, row u's complete blocks (p + u + 1) / 4)
+static_assert(!verify || (kQsaRowCompleteWord + batch) * 4 <= kNegInfOff, "the rows' complete words overlap the -inf rows");
 // R4.2b (kQsa): the top-512 of the complete blocks (more than 512 of them), lowest index on ties, as a radix select on the bf16 bit
 // patterns (scores >= 0: their order is the values'). The 32 participants (chunk workers 0 .. 30 in block order, then the tail core,
 // slot 31) send the leader 256-bin histograms (round 1: high bytes; round 2: the low bytes within the leader's bin B1); the leader
@@ -467,8 +473,9 @@ constexpr uint32_t kSelBufIds = kBins, kSelBufH2 = kSelBufIds + kTopK, kSelBufLa
                    kSelBufT1 = kSelBufLast + kBins / 2, kSelBufT2 = kSelBufT1 + kBins / 4, kSelBufScores = kSelBufT2 + kBins / 4;
 constexpr uint32_t kSelNone = 0xffff;
 static_assert(kSelBufScores == 1280, "model.py cb 39's page: 4 x 1280 + 144 a tile row");
-// (P1 R7.1(b2): or a verify of 2 rows — one user's rows at p, p + 1, unpacked (iteration 2 l + u), both on the same rows; the dense
-// path only, (p + 2) / 4 <= kTopK complete blocks: model.token_state refuses a sparse verify step)
+// (P1 R7.1(b2): or a verify of 2 rows — one user's rows at p, p + 1, unpacked (iteration 2 l + u), both on the same rows; dense or
+// sparse by the last row's complete blocks, every iteration of a sparse step its own selection (kQsaPrevWord); without the chip-split
+// (mlp_hub.cpp runs one exchange a QSA layer: model.token_state refuses a verify step past qsa_xchg::kCsMinBlocks with it on))
 static_assert(
     !kQsa || (((batch == 1 && !verify) || (verify && batch == 2)) && groups == 1 && !packed && !kAttnPipe && !kKRot && !kKRtn &&
               !kVBfp2 && kTails == 1 && kKvTile == 2048 && kVTile == 2048),

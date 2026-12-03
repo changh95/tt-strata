@@ -178,11 +178,13 @@ void kernel_main() {
     }
     // (R4.2a: this core's compressed tile rows — chunk worker w: its share of rows 0 .. Rw - 1, Rw = (P / 4) / 32; the tail: row Rw
     // when it holds complete blocks — for compute and the writer)
-    uint32_t qsa_r0 = 0, qsa_n = 0;
+    uint32_t qsa_r0 = 0, qsa_n = 0, qsa_prev = 0;
     bool qsa_sp = false;
     if constexpr (kQsa) {
-        // (R7.1(b2), a verify of 2 rows: the step's switch from its last row, p + 1)
-        const uint32_t P = tps[batch - 1] * 32 + tail_rs[batch - 1], Rw = (P / 4) / 32, complete = (P + 1) / 4;
+        // (R7.1(b2), a verify of 2 rows: the step's switch from its last row, p + 1; (ii) the tile rows' split from row 0's, p: the
+        // chunk workers score the same rows for both, the tail row 0's tile row — row 1's, when it opens the next one, holds no complete
+        // block — attn_common.hpp kQsaPrevWord)
+        const uint32_t P = tps[batch - 1] * 32 + tail_rs[batch - 1], Rw = ((tps[0] * 32 + tail_rs[0]) / 4) / 32, complete = (P + 1) / 4;
         const bool sp = qsa_sparse(complete);  // (R4.2c: scores and the selection only for a sparse step)
         // (R4.3d: chip-split — chip c's chunk workers take its quarter of the rows 0 .. Rw - 1, the tail row goes to the last chip; the
         // chip index: a chunk worker's arg 12, the tail's 16)
@@ -206,6 +208,15 @@ void kernel_main() {
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaRow0Word] = qsa_r0;
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaRowsWord] = qsa_n;
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaCompleteWord] = complete;
+        if constexpr (verify) {
+            for (uint32_t u = 1; role >= 2 && u < batch; u++) {
+                qsa_prev |= (qsa_n > 0 && ((tps[u] * 32 + tail_rs[u]) / 4) / 32 != Rw ? 1u : 0u) << u;
+            }
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaPrevWord] = qsa_prev;
+            for (uint32_t u = 0; u < batch; u++) {
+                reinterpret_cast<volatile tt_l1_ptr uint32_t*>(scratch)[kQsaRowCompleteWord + u] = (tps[u] * 32 + tail_rs[u] + 1) / 4;
+            }
+        }
     }
     // (kSkipZeroParts, a group head: per active user the children with KV tiles — chunk worker c: its chunk; a tail:
     // one tile when it takes the user — children are the next workers w + 1 .. w + children)
@@ -528,10 +539,12 @@ void kernel_main() {
             if (kQsa && qsa_sp) {
                 // (R4.2c: the layer's block list, the leader's round-3 multicast)
                 const uint32_t l = i / n_act;
-                noc_semaphore_wait_min(selw_sem_r, 3 * l + 3);
+                // (R7.1(b2)(ii): a verify's row u = act.row[i % n_act] has its own selection, the i-th, and its own position)
+                const uint32_t it = verify ? i : l, ur = verify ? act.row[i % n_act] : 0;
+                noc_semaphore_wait_min(selw_sem_r, 3 * it + 3);
                 invalidate_l1_cache();
                 mark(l, 8);  // (R4.3f: the list in)
-                const uint32_t P = tps[0] * 32 + tail_rs[0], tail0 = 32 * tps[0], complete = (P + 1) / 4;
+                const uint32_t P = tps[ur] * 32 + tail_rs[ur], tail0 = 32 * tps[ur], complete = (P + 1) / 4;
                 if (role == 1) {
                     // its listed blocks below the tail tile: eligible entry e to worker e % 31 — the list ascending, the eligible
                     // entries are its first E (R4.3e: worker w's are entries w, w + 31, ..., not a scan of all 512 with a remainder each)
@@ -756,6 +769,18 @@ void kernel_main() {
                 cb_push_back(cb_ring, kIt);
                 cb_push_back(cb_comp, kIt);
                 cb_push_back(cb_ikw, kIt);
+                if constexpr (verify) {
+                    if ((qsa_prev >> u) & 1) {
+                        // (R7.1(b2)(ii): this row opens the next tile row — it scores row 0's, final in DRAM since row 0's
+                        // write-back (the wait above), in a second cb_comp set after the upkeep's)
+                        cb_reserve_back(cb_comp, kIt);
+                        for (uint32_t j = 0; j < kIt; j++) {
+                            noc_async_read_page(((l % copies) * qsa_Tc + qsa_r0) * kIt + j, qsa_comp, get_write_ptr(cb_comp) + j * kTile);
+                        }
+                        noc_async_read_barrier();
+                        cb_push_back(cb_comp, kIt);
+                    }
+                }
             } else if (mine) {
                 cb_push_back(cb_tail8, Dt);
                 cb_push_back(cb_tail8v, Dt);
@@ -870,6 +895,9 @@ void kernel_main() {
         }
     } else {
         for (uint32_t i = 0; i < layers * n_act; i++) {
+            if constexpr (kQsa && verify) {
+                comp_layer = ~0u;  // (R7.1(b2)(ii): each row of a verify scores this worker's compressed tile rows again)
+            }
             for (uint32_t step = 0; step < 3; step++) {
                 if (step < 2) {
                     stage1(i, step == 1);

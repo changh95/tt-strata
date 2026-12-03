@@ -588,7 +588,7 @@ void kernel_main() {
         noc_semaphore_set_multicast(get_semaphore(sem_selw), mc_selw_sem, mc_dests);
         if (list_dbg) {
             const InterleavedAddrGen<true> dbg{.bank_base_address = list_dbg, .page_size = 4 * kTopK};
-            noc_async_write(list, dbg.get_noc_addr(l % copies), 4 * kTopK);
+            noc_async_write(list, dbg.get_noc_addr(verify ? l : l % copies), 4 * kTopK);  // (R7.1(b2)(ii): a verify's page per row)
             noc_async_write_barrier();
         }
     };
@@ -601,7 +601,7 @@ void kernel_main() {
             send_q(i);
         }
         if (kQsa && qsa_complete > kTopK) {
-            qsa_select(sel_it++, l);  // (R4.2b)
+            qsa_select(sel_it++, verify ? (l % copies) * batch + u : l);  // (R4.2b; R7.1(b2)(ii): a verify's every row, the last row's switch)
         }
         mark(l, 4);
 

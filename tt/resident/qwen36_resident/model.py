@@ -1965,9 +1965,10 @@ class ResidentModel:
             self.qsa_sel_w_t = slot("sel_w") or l1(
                 torch.zeros(WORKERS, 768, dtype=torch.int32), work_grid, [1, 768], ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
             )
+            # (R7.1(b2)(ii): a verify's list per row, page (copy) x B + row, attn_leader_writer.cpp)
             self.qsa_list_t = None if not qsa_dbg else settled(
                 ttnn.from_torch(
-                    torch.zeros(d.n * attn_copies, 512, dtype=torch.int32),
+                    torch.zeros(d.n * attn_copies * (B if self.verify else 1), 512, dtype=torch.int32),
                     dtype=ttnn.uint32,
                     layout=ttnn.ROW_MAJOR_LAYOUT,
                     device=mesh,
@@ -3968,8 +3969,10 @@ class ResidentModel:
             self._rope = rope_compact(self._max_pos)
         words[r0 : r0 + 3 * 1024 * B] = rope_expand(self._rope[pos]).reshape(-1)
         if QSA_INPLACE:  # (R4.1b-2: the open block's start, for its compressed key; R7.1(b2): each row's)
-            if self.verify and (pos[-1] + 2) // QRATIO > QTOPK:
-                raise NotImplementedError(f"R7.1(b2): a verify step with more than {QTOPK} complete blocks (the sparse path) at {pos}")
+            if self.verify and QSA_CHIPSPLIT and (pos[-1] + 1) // QRATIO > QSA_CS_MIN_BLOCKS:
+                # (R7.1(b2)(ii): the hub runs one exchange a QSA layer and takes row 0's position (mlp_hub.cpp qsa_phase); a verify
+                # selects per row, from the last row's switch — the chip-split for a verify is (b2)(iii))
+                raise NotImplementedError(f"R7.1(b2): a verify step with the chip-split (more than {QSA_CS_MIN_BLOCKS} complete blocks) at {pos}")
             words[r0 + 3 * 1024 * B : r0 + 3 * 1024 * 2 * B] = rope_expand(self._rope[[p - p % QRATIO for p in pos]]).reshape(-1)
         t = torch.from_numpy(words.view(np.int32).copy()).reshape(1, -1)
         return ttnn.from_torch(
@@ -4177,10 +4180,10 @@ class ResidentModel:
 
     def qsa_list(self):
         """R4.2b: the block list of the last step per copy, [n, copies, 512] (the leader's, ascending ids; when more than 512 blocks
-        were complete)"""
+        were complete); R7.1(b2)(ii) a verify's per row, [n, copies, B, 512]"""
         assert QSA_INPLACE
         t = ttnn.to_torch(self.qsa_list_t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0))
-        return t.reshape(self.d.n, self._attn_copies, 512).long()
+        return t.reshape(self.d.n, self._attn_copies, *((self.batch,) if self.verify else ()), 512).long()
 
     def qsa_timeline(self):
         """R4.2a: the attention workers' per-layer words [n, WORKERS, n_attn, 16] (kernels/attn_common.hpp kTsW), or None"""

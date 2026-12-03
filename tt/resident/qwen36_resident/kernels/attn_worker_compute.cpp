@@ -286,6 +286,8 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t qsa_rows = kQsa ? read_tile_value(cb_ntiles, 0, kQsaRowsWord) : 0;
     // (R4.2c: the step is sparse — more than kTopK complete blocks)
     [[maybe_unused]] const bool qsa_sp = kQsa && qsa_sparse(read_tile_value(cb_ntiles, 0, kQsaCompleteWord));
+    // (R7.1(b2)(ii), a sparse verify's tail: bit u — row u scores row 0's tile row, a second cb_comp set, attn_common.hpp kQsaPrevWord)
+    [[maybe_unused]] const uint32_t qsa_prev = kQsa && verify ? read_tile_value(cb_ntiles, 0, kQsaPrevWord) : 0;
     if constexpr (kCoreRole != 2) {
         if (kCoreRole == 1 || role == 1) {
             compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q, cb_k, cb_s);
@@ -563,10 +565,22 @@ void kernel_main() {
                 if (kQsa && qsa_sp) {
                     // (R4.2a: the tile row of block P / 4, the upkeep's updated copy in cb_qx, when it holds complete blocks)
                     cb_wait_front(cb_qx, kIt);
-                    if (qsa_rows > 0) {
-                        qsa_score_row(cb_qx);
+                    if constexpr (verify) {
+                        if (qsa_rows > 0 && !((qsa_prev >> u) & 1)) {
+                            qsa_score_row(cb_qx);
+                        }
+                        cb_pop_front(cb_qx, kIt);
+                        if ((qsa_prev >> u) & 1) {
+                            cb_wait_front(cb_comp, kIt);
+                            qsa_score_row(cb_comp);
+                            cb_pop_front(cb_comp, kIt);
+                        }
+                    } else {
+                        if (qsa_rows > 0) {
+                            qsa_score_row(cb_qx);
+                        }
+                        cb_pop_front(cb_qx, kIt);
                     }
-                    cb_pop_front(cb_qx, kIt);
                     cb_wait_front(cb_mask, 1);  // (R4.2c: the layer's tail mask, from the list)
                 }
                 cb_wait_front(cb_tailk, Dt);

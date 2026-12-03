@@ -340,6 +340,26 @@ void kernel_main() {
             if (k + ahead < n_act) {
                 place_user(k + ahead);
             }
+            if constexpr (kQsa && verify) {
+                if (qsa_sp && k + 1 < n_act) {
+                    // (R7.1(b2)(ii): a sparse verify's next row — its own q' from its index heads' rows; compute's prep pops the
+                    // weight with them, so the weight again)
+                    cb_reserve_back(cb_iqw, kIt);
+                    for (uint32_t d = 0; d < kIt; d++) {
+                        noc_async_read_page((l % copies) * kIt + d, iqw_dram, get_write_ptr(cb_iqw) + d * kTile);
+                    }
+                    cb_reserve_back(cb_iqraw, kIt);
+                    const uint32_t iq = get_write_ptr(cb_iqraw);
+                    for (uint32_t h = 0; h < 4; h++) {
+                        for (uint32_t d = 0; d < kIt; d++) {
+                            place_row(rows_base + (2 * gate0 + 2 * Dt + h * kIt + d) * kRowTile, act.row[k + 1], iq + d * kTile, h);
+                        }
+                    }
+                    noc_async_read_barrier();
+                    cb_push_back(cb_iqw, kIt);
+                    cb_push_back(cb_iqraw, kIt);
+                }
+            }
         }
         if constexpr (kGatePass && !kVRotPass) {
             extract_gs(k);
