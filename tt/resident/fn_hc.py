@@ -181,7 +181,7 @@ SS0 = 64
 
 
 def dj_units() -> list:
-    """[(slot, b, fl, k)] of the 48 DJ units, in unit order (the DJ entry's column order; unit u on streamer u % 32)."""
+    """[(slot, b, fl, k)] of the 48 DJ units, in unit order (the DJ entry's column order; unit u on streamer model.hc_unit_streamer(u))."""
     out = []
     for b in range(B):
         for fl in range(2):

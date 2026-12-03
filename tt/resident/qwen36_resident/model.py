@@ -219,11 +219,12 @@ SEM_ROUTE_W, CB_MOE_RECW = 14, 59
 # slice 3's bank priority (kMoeBankPriority: the bank's other cores hold their prefetch while its MoE core streams the routed experts)
 MOE_INFLIGHT = int(os.environ.get("RESIDENT_MOE_INFLIGHT", "4"))
 # tt-strata P1 R2 (hc=, streamer_common.hpp kHc): the hyper-connections, layout A. Per chip: the DJ entry [20 K tiles, 48 unit columns:
-# the DJ round's rows layout, hc_dj_units], unit u on streamer u % 32; the up entry [10 K tiles (rows in hc_up_k_order), 80 columns
-# 4 j + b], hidden tile j on streamer HC_UP0 + j; the ss streamers (branch b on HC_SS0 + b), the zero streamer (the gather round's zeros),
+# the DJ round's rows layout, hc_dj_units], unit u on streamer hc_unit_streamer(u); the up entry [10 K tiles (rows in hc_up_k_order), 80
+# columns 4 j + b], hidden tile j on streamer HC_UP0 + j; the ss streamers (branch b on hc_ss_streamer(b)), the zero streamer (the gather
+# round's zeros),
 # the R dump's streamer (triage)
 HC_DJ_KT, HC_UP_KT, HC_UNITS, HC_SLICE = 20, 10, 48, 20
-HC_UP0, HC_SS0, HC_ZERO_CORE = 12, 16, 0
+HC_UP0, HC_ZERO_CORE = 12, 0
 HC_DUMP_CORE = int(os.environ.get("RESIDENT_HC_DUMP_CORE", "0"))  # (triage: the streamer whose R views hc['dump'] dumps)
 FEED_H_CORE = 1  # (P1 R7.2 (1)(B): the streamer that writes the main model's residual into the draft model's token state)
 HC_CB_DJ = 60  # (the up entry streams through the DJ entry's ring CB and geometry: its columns are one block each)
@@ -900,11 +901,26 @@ def hc_up_k_order():
     return [TILE * (2 * (q % 8) + (m >= 16)) + 16 * (q // 8) + m % 16 for q in (0, 1, 2, 3, 4, 8, 9, 10, 11, 12) for m in range(TILE)]
 
 
+def hc_unit_streamer(u):
+    """(P1 R7 speed) the streamer of DJ unit u, branch-major: branch b's 12 units (hc_dj_units order) on streamers 8 b .. 8 b + 7, two on
+    the first four, one on the others — a streamer's units and its ss (hc_ss_streamer) are one branch's, so the write before its DJ pages
+    is that branch's only (streamer_compute.cpp hc_read); the numbers are the same wherever a unit runs. (32 streamers)"""
+    b = hc_dj_units()[u][1]
+    k = [v for v in range(HC_UNITS) if hc_dj_units()[v][1] == b].index(u)
+    return 8 * b + (k % 4 if k < 8 else k - 4)
+
+
+def hc_ss_streamer(b):
+    """the ss streamer of branch b (its sum of squares in the DJ round): 8 b + 7, one of the branch's one-unit streamers"""
+    return 8 * b + 7
+
+
 def hc_core_cols(S=32, banks=8):
-    """Per bank and core j: the DJ entry's columns (unit u, hc_dj_units, on streamer u % S) and the up entry's (4 j' + b on up streamer
-    HC_UP0 + j', the hidden tile j' of its chip)."""
+    """Per bank and core j: the DJ entry's columns (unit u, hc_dj_units, on streamer hc_unit_streamer(u)) and the up entry's (4 j' + b on up
+    streamer HC_UP0 + j', the hidden tile j' of its chip)."""
+    assert S == 32
     core = lambda bk, j: bk * PER_BANK + j  # noqa: E731
-    dj = [[[u for u in range(HC_UNITS) if u % S == core(bk, j)] for j in range(PER_BANK)] for bk in range(banks)]
+    dj = [[[u for u in range(HC_UNITS) if hc_unit_streamer(u) == core(bk, j)] for j in range(PER_BANK)] for bk in range(banks)]
     up = [[([4 * (core(bk, j) - HC_UP0) + b for b in range(4)] if core(bk, j) >= HC_UP0 else []) for j in range(PER_BANK)]
           for bk in range(banks)]
     return dj, up
@@ -3044,12 +3060,12 @@ class ResidentModel:
                             moe_wr += [r_kind, r_val, self.moe_lists_t.buffer_address(), *r_owner]
                     hc_rr, hc_wr, hc_cr = [], [], []
                     if self.hc is not None:  # tt-strata P1 R2: the streamer's HC roles (streamer_reader/writer/compute.cpp kHc)
-                        units = [u for u in range(HC_UNITS) if u % S == i]
+                        units = [u for u in range(HC_UNITS) if hc_unit_streamer(u) == i]
                         assert units == self.hc_cols[0][bank][j] and len(units) <= 2
                         slots = [hc_unit_slot(*hc_dj_units()[u][1:], B) for u in units]  # (the writer's slot tiles; compute's branch)
                         uw = sum(sl_ << (8 * k) for k, sl_ in enumerate(slots))
                         up_j = i - HC_UP0 if i >= HC_UP0 else 0xFFFFFFFF
-                        ss_ = i - HC_SS0 + 1 if HC_SS0 <= i < HC_SS0 + 4 else 0  # (an ss streamer: its branch + 1)
+                        ss_ = next((b + 1 for b in range(4) if hc_ss_streamer(b) == i), 0)  # (an ss streamer: its branch + 1)
                         (djt, djs, djc), (upt, ups, upc) = self.hc_w
                         dump_ = self.hc_dump.buffer_address() if self.hc_dump is not None and i == HC_DUMP_CORE else 0
                         hc_cr = [uw, len(units), ss_, up_j]
