@@ -464,5 +464,29 @@
   },
   "gdn_head_timeline_sequential": "row 1's head step ~33 us per GDN layer (state 4.9, out 8.7, gates 3.5, norms 12.4 us), started right after row 0's",
   "raw": "strata-data/probes/p1/r0/r7gc-alt, r7sq-alt, r7gc-1k-r2, r7ts-1k-r2 (queue102)"
+ },
+ "r7_hc_rewrite": {
+  "what": "1d10ade1: the 2-row hyper-connection paths regrouped (one acquire per branch, Av_b once, grouped inits), arithmetic unchanged; chunked GDN the 2-row default",
+  "exactness": "verify2 --accept alt equal to the previous build's (r7gc-alt) in every number over 12 steps",
+  "speed_1K_device_ms": {
+   "1 row": 8.176,
+   "2 rows before": 12.942,
+   "2 rows after": 12.522
+  },
+  "t2_over_t1_1K": 1.53,
+  "moe_stream_fit": {
+   "1 row": {
+    "per_expert_us": 8.12,
+    "fixed_us": 2.7,
+    "bank_GBps": 42.6
+   },
+   "2 rows": {
+    "per_expert_us": 13.82,
+    "fixed_us": -12.0,
+    "bank_GBps": 25.0
+   }
+  },
+  "reading": "the 2-row MoE core spends ~1.7x per expert: per-expert compute (the exact per-row weight scaling), not the bank stream; 1 row streams at 42.6 GB/s per bank vs ~53 in R3",
+  "raw": "strata-data/probes/p1/r0/r7hc-* (queue103)"
  }
 }
