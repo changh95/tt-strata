@@ -294,5 +294,14 @@
   "other_phases": "start (READY in 205 s), bitexact, stop (cancel 0.15 s), errors, quit: ok",
   "thermal": "start below 50 C, max 63.0 C, AICLK median 1350.0 MHz",
   "raw": "strata-data/probes/p1/smoke-resident-c.{json,out,err,thermal.jsonl} (queue77)"
+ },
+ "smoke_resident_d_after_r71": "HEAD 47629252 (R7.1(a) + R7.1(b1) changed the R6 streamer/hub text slightly), after the first R7.1 hang's chip reset: start, bitexact, quit ok; replay 13/13 identical (records still valid). raw: strata-data/probes/p1/smoke-resident-d.* (queue82)",
+ "smoke_resident_e_samp2": {
+  "what": "the serving smoke after 5b874dd0 (R6.1c: each chip's candidate lists in one 16 KB DRAM page)",
+  "replay": "pass, 13/13 identical",
+  "sampled": "48 tokens in 415.3 ms decode = 8.65 ms/token (R6.1: 12.7, R6.1b: 9.9); same seed identical, other seed differs",
+  "greedy_same_run": "16 tokens in 127.1 ms = 7.9 ms/token",
+  "thermal": "start below 50 C, max 62.4 C, AICLK median 1350.0 MHz",
+  "raw": "strata-data/probes/p1/smoke-resident-e.* (queue85)"
  }
 }
