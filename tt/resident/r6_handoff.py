@@ -184,20 +184,20 @@ def scatter_history(compact, pairs, copies: int, slot_elems: int, streamers: int
 # row the chip's hidden slice (640 c .. 640 c + 639) and 640..1023 zero; slot = position mod 9, the slot of t - 9 read before t is written into
 # it. The host builder takes the ring's start as [9 slots, 4, 2560] (the chips' slices side by side).
 
-def ple_ring_slot(position: int) -> int:
-    """Slot of the PLE row of token `position` in the resident's 9-slot ring."""
-    return position % PLE_HISTORY
+def ple_ring_slot(position: int, slots: int = PLE_HISTORY) -> int:
+    """Slot of the PLE row of token `position` in the resident's 9-slot ring (P1 R7: a verify step's ring has 16, position mod 16)."""
+    return position % slots
 
 
-def ple_ring_from_history(rows9, position: int) -> np.ndarray:
+def ple_ring_from_history(rows9, position: int, slots: int = PLE_HISTORY) -> np.ndarray:
     """The demo's 9 PLE history rows at the hand-off (oldest first: tokens P-9 .. P-1, its shift register slots 0..8) -> the ring, row i in
-    slot (P - 9 + i) mod 9."""
+    slot (P - 9 + i) mod 9 (slots: 16 for the 2-row verify model's ring, the rest of its slots zero)."""
     a = np.asarray(rows9)
     if a.shape[0] != PLE_HISTORY:
         raise ValueError(f"the PLE history has {PLE_HISTORY} rows, got {a.shape[0]}")
-    ring = np.zeros_like(a)
+    ring = np.zeros((slots, *a.shape[1:]), dtype=a.dtype)
     for i in range(PLE_HISTORY):
-        ring[ple_ring_slot(position - PLE_HISTORY + i)] = a[i]
+        ring[ple_ring_slot(position - PLE_HISTORY + i, slots)] = a[i]
     return ring
 
 
@@ -206,21 +206,21 @@ def ple_ring_taps(ring, position: int) -> tuple:
     return tuple(ring[ple_ring_slot(position - d)] for d in (9, 6, 3))
 
 
-def ple_ring_start(chip_rows9, position: int) -> np.ndarray:
+def ple_ring_start(chip_rows9, position: int, slots: int = PLE_HISTORY) -> np.ndarray:
     """The ring's start [9 slots, 4, 2560] at the hand-off from the demo's per-chip PLE history: chip_rows9[c] is chip c's [9, 4, 640]
     (oldest first, the chunk state's rows history or the generic shift register), its columns the hidden 640 c .. 640 c + 639."""
     chips = [np.asarray(rows) for rows in chip_rows9]
     if len(chips) != CHIPS or any(rows.shape != (PLE_HISTORY, PLE_BRANCHES, PLE_COLS) for rows in chips):
         raise ValueError(f"the PLE history is {CHIPS} chips of [{PLE_HISTORY}, {PLE_BRANCHES}, {PLE_COLS}]")
-    return ple_ring_from_history(np.concatenate(chips, axis=-1), position)
+    return ple_ring_from_history(np.concatenate(chips, axis=-1), position, slots)
 
 
 def ple_ring_device_image(start) -> np.ndarray:
     """The ring's start [9, 4, 2560] as the per-chip device rows [4 chips, 9, 4, 1024]: chip c's slice in elements 0..639, zeros after."""
     a = np.asarray(start)
-    if a.shape != (PLE_HISTORY, PLE_BRANCHES, CHIPS * PLE_COLS):
-        raise ValueError(f"the PLE ring start is [{PLE_HISTORY}, {PLE_BRANCHES}, {CHIPS * PLE_COLS}], got {a.shape}")
-    image = np.zeros((CHIPS, PLE_HISTORY, PLE_BRANCHES, PLE_RING_COLS), dtype=a.dtype)
+    if a.ndim != 3 or a.shape[0] not in (PLE_HISTORY, 16) or a.shape[1:] != (PLE_BRANCHES, CHIPS * PLE_COLS):
+        raise ValueError(f"the PLE ring start is [{PLE_HISTORY} or 16, {PLE_BRANCHES}, {CHIPS * PLE_COLS}], got {a.shape}")
+    image = np.zeros((CHIPS, a.shape[0], PLE_BRANCHES, PLE_RING_COLS), dtype=a.dtype)
     for chip in range(CHIPS):
         image[chip, :, :, :PLE_COLS] = a[:, :, chip * PLE_COLS:(chip + 1) * PLE_COLS]
     return image

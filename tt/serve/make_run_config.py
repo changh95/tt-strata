@@ -66,8 +66,10 @@ def patched_tree_default(tree: Path | None = None) -> Path | None:
 
 def pack_records_default(tier: str, data: Path | None = None, decode: str = "demo") -> Path | None:
     """`<data>/ref/pack-<tier>-greedy-records.jsonl`, the pack's start-up replay records, if made (G5 for a pack); with the resident decode
-    `pack-<tier>-resident-greedy-records.jsonl`, the resident path's own (tt/tools/pack_records.py with `--decode resident`)."""
-    path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}{'-resident' if decode == 'resident' else ''}-greedy-records.jsonl"
+    `pack-<tier>-resident-greedy-records.jsonl`, the resident path's own (tt/tools/pack_records.py with `--decode resident`); with resident-mtp
+    (P1 R7, ADR-018: MTP-on has records of its own) `pack-<tier>-resident-mtp-greedy-records.jsonl`."""
+    suffix = {"resident": "-resident", "resident-mtp": "-resident-mtp"}.get(decode, "")
+    path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}{suffix}-greedy-records.jsonl"
     return path if path.is_file() else None
 
 
@@ -90,12 +92,13 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
         # GPU-engine settings and the engine drafts internally; DONE carries the draft counts
         if pack:                                               # Strata's pack as the weights (tt/quant/pack_source.py); the checkpoint stays for MTP
             args += ["--pack", pack, "--pack-tier", pack_tier]
-        if decode == "resident":
+        if decode in ("resident", "resident-mtp"):
             if mtp is not None:
-                raise SystemExit("--decode resident runs without MTP (the resident's MTP layer is R7): give --mtp 0")
-            args += ["--decode", "resident"]
+                raise SystemExit(f"--decode {decode} takes no --mtp (resident runs without MTP; resident-mtp opens the chain's MTP itself): give --mtp 0")
+            args += ["--decode", decode]
         for flag, value in (("--mtp", mtp), ("--prefill-slab", prefill_slab), ("--prefill-event-rows", prefill_event_rows), ("--replay-gate", replay_gate),
-                            ("--replay-records", replay_records), ("--resident-kcb-kb", resident_kcb_kb if decode == "resident" else None)):
+                            ("--replay-records", replay_records),
+                            ("--resident-kcb-kb", resident_kcb_kb if decode in ("resident", "resident-mtp") else None)):
             if value is not None:
                 args += [flag, str(value)]
     return {
@@ -132,9 +135,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--mtp", type=int, choices=(0, 3, 4, 5), default=None,
                    help="the engine drafts with the MTP layer, K drafts per pass (ADR-018); default 4 (owner 2026-12-02, after G7 and the server end to end "
                         "passed with the Q2_0 pack), off with --decode resident; 0 = off")
-    p.add_argument("--decode", choices=("demo", "resident"),
+    p.add_argument("--decode", choices=("demo", "resident", "resident-mtp"),
                    help="the engine's decode: the demo's own traces, or the resident engine after the demo's prefill (P1 R6; needs the patched tree); "
-                        "default resident when the patched tree, a pack and the pack's resident records are there and no --mtp is given, else demo")
+                        "default resident when the patched tree, a pack and the pack's resident records are there and no --mtp is given, else demo; "
+                        "resident-mtp: the resident with MTP speculative decoding, K = 1 (P1 R7)")
     p.add_argument("--resident-kcb-kb", type=int, help="--decode resident: the resident's extra kernel config KB = the demo's worker L1 cut (engine default 32)")
     p.add_argument("--prefill-slab", type=slab_arg, default=argparse.SUPPRESS,
                    help="prefill slab rows (the demo's --prefill-slab), one or several comma-separated; default 2048,1024,512 on the patched tree, "
@@ -163,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
         checked = bool(ns.tt_metal and ns.pack and pack_records_default(ns.pack_tier, decode="resident"))
         ns.decode = "resident" if ns.resident_kcb_kb is not None or (checked and ns.mtp is None) else "demo"
     if ns.pack and not ns.replay_records:                        # a pack's own start-up records when they exist (tt/tools/pack_records.py)
-        resident = pack_records_default(ns.pack_tier, decode="resident") if ns.decode == "resident" else None
+        resident = pack_records_default(ns.pack_tier, decode=ns.decode) if ns.decode in ("resident", "resident-mtp") else None
         if resident is not None:                                  # the resident path's records: G5 requires them (determinism + quality)
             ns.replay_records = str(resident)
             ns.replay_gate = ns.replay_gate or "require"
@@ -171,14 +175,15 @@ def main(argv: list[str] | None = None) -> int:
             own = pack_records_default(ns.pack_tier)
             if own is not None:
                 ns.replay_records = str(own)
+    resident_decode = ns.decode in ("resident", "resident-mtp")
     if ns.mtp is None:
-        ns.mtp = 0 if ns.decode == "resident" else 4
-    if ns.decode == "resident" and ns.mtp:
-        p.error("--decode resident runs without MTP (the resident's MTP layer is R7)")
-    if ns.decode == "resident" and not ns.tt_metal:
-        p.error("--decode resident needs the patched tree (prefill_external and the worker L1 switch: tt/patches/p1-prefill-levers)")
-    if ns.decode != "resident" and ns.resident_kcb_kb is not None:
-        p.error("--resident-kcb-kb goes with --decode resident")
+        ns.mtp = 0 if resident_decode else 4
+    if resident_decode and ns.mtp:
+        p.error(f"--decode {ns.decode} takes no --mtp (resident runs without MTP; resident-mtp opens the chain's MTP itself)")
+    if resident_decode and not ns.tt_metal:
+        p.error(f"--decode {ns.decode} needs the patched tree (prefill_external and the worker L1 switch: tt/patches/p1-prefill-levers)")
+    if not resident_decode and ns.resident_kcb_kb is not None:
+        p.error("--resident-kcb-kb goes with --decode resident or resident-mtp")
     if ns.demo_levers == "on" and not ns.tt_metal:
         p.error("--demo-levers on needs the patched tree (tt/patches/p1-prefill-levers); the pinned tree has none of them")
     levers = ns.demo_levers == "on" or (ns.demo_levers is None and ns.tt_metal is not None)

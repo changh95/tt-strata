@@ -380,7 +380,8 @@ void feed_verify(
 // tt-strata P1 R7.2 (1)(B) (named arg feed_hc, with hc: Flash-Next's MTP two-model loop, tt/resident/fn_mtp.py; r2_check verify3 --fed):
 // feed kinds 1 / 2 as feed_verify's head words, but every chip writes only its own slice of the peer's vector (hidden tiles [20 c,
 // 20 c + 20), kQTiles 2-row tiles) from a column-quarter table in DRAM (row t: this chip's 640 bf16 columns, kQRowBytes a page):
-//   kind 1 (the main model): rows T_E[a0], T_E[a1] (fn_mtp.te_table: the fusion's embedding half by token) into the draft's vector 4,
+//   kind 1 (the main model): rows T_E[a0], T_E[a1] (fn_mtp.te_table: the fusion's embedding half by token; a teacher-forced pair — head
+//     word 11 set — T_E of words 12, 13) into the draft's vector 4,
 //     the draft's positions p - base, p + 1 - base; the draft's vectors 0..3 (the main's residual h) are the main streamers' (feed_h);
 //   kind 2 (the draft model): the embedding rows of t' and d' into the main's x0 (vector 0; its PLE e row comes from the host: model.py
 //     ple_ext), and the main's word 14 (prev, the chunked GDN's) = accept.
@@ -414,8 +415,11 @@ static void feed_hc(
         p = h[1];
         rope_p = p - h[10];
         const uint32_t accept = a0 == h[5];
-        toks[0] = a0;
-        toks[1] = a1;
+        // (R7 engine: words 11..13 of a teacher-forced pair's head — 1, then the tokens after its rows: the draft's E rows of the forced
+        // tokens instead of the argmaxes; r7_engine.py)
+        const bool forced = h[11] != 0;
+        toks[0] = forced ? h[12] : a0;
+        toks[1] = forced ? h[13] : a1;
         vec = 4;
         g[0] = rope_p;
         g[1] = rope_p;

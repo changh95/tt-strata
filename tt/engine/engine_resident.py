@@ -10,11 +10,13 @@ The resident object belongs to the resident engine (tt/resident); the engine cal
     r.capture()                   after construct_chain returns: the decode trace
     r.start(position, token, ple_context, *, sampling, from_demo)
                                   from_demo: the R6 hand-off from the demo's state at P, then `token` fed at P; else the zero state at 0
-    r.step(force=None) -> int     one step on the fed token; returns the sampled next token and feeds it, or feeds `force` instead (teacher forcing)
+    r.step(force=None) -> int     one step on the fed token; returns the sampled next token and feeds it, or feeds `force` instead (teacher forcing);
+                                  a speculative resident (resident-mtp, P1 R7) returns the list of tokens the step commits (one or two)
     r.stop()                      the request ends: nothing of it is left queued
     r.reset()                     the zero state (GDN, conv and PLE history, token state); the QSA caches are left as they are
     r.close()                     frees the resident's buffers and traces, before the demo chain closes
     r.info                        INFO pairs (str -> str)
+    r.spec_counts() -> (a, o)     (optional, resident-mtp) the request's accepted and offered drafts
     R.samples                     True when the resident draws sampled requests; absent or False: greedy only (v1)
 
 `sampling` is None (greedy: argmax) or (temperature, top_k, top_p, seed): the resident's sampler (`ResidentModel.sampling_words`). A request the
@@ -33,7 +35,12 @@ from typing import Any, Callable, Sequence
 
 # demo: the demo's own decode; resident: the resident engine decodes (R6); resident-idle: the resident is built and captured as for `resident` but
 # unused (the replay and every request run on the demo's decode): the first bring-up step of docs/tt/resident-r6-handoff.md 8.7
-DECODE_MODES = ("demo", "resident", "resident-idle")
+DECODE_MODES = ("demo", "resident", "resident-idle", "resident-mtp")
+# resident-mtp (P1 R7, ADR-018): the resident decodes with MTP speculative decoding (K = 1: tt/resident/r7_engine.py). The demo chain is opened
+# with its MTP (MTP_CHAIN_DRAFTS, the fewest it takes) so that its prefill's slab pass fills the MTP layer's caches the resident's draft model
+# reads in place; the demo's own MTP decode serves only the requests the resident sends to it (sampled ones)
+MTP_CHAIN_DRAFTS = 3
+MTP_KCB_KB = 48  # (resident-mtp's default N: the 2-row main model's streamer kernels need more than 32 KB of extra kernel config buffer)
 # Blackhole's default worker L1: MEM_L1_SIZE 1,536 KB less the default L1 allocator base 112,576 B (tt/resident/qwen36_resident/common.py
 # BH_WORKER_L1; bh_hal_tensix.cpp:44,71, dev_mem_map.h:33,187). N KB less worker L1 moves the base, and the end of the kernel config buffer, up by N KB.
 BH_WORKER_L1 = 1_460_288
@@ -44,6 +51,7 @@ QSA_EVERY = 4                         # layer L is QSA when L % 4 == 3 (12 layer
 PLE_LAYER = 1
 RESIDENT_ENTRY_ENV = "STRATA_RESIDENT_ENTRY"
 RESIDENT_ENTRY = "r6_engine:ResidentDecode"     # module:Class under tt/resident (the resident engine's; STRATA_RESIDENT_ENTRY overrides)
+RESIDENT_MTP_ENTRY = "r7_engine:ResidentSpecDecode"  # (resident-mtp's)
 RESIDENT_DIR = Path(__file__).resolve().parents[1] / "resident"
 
 
@@ -53,10 +61,19 @@ class ResidentConfigError(RuntimeError):
 
 # ---- switches -------------------------------------------------------------------------------------------------------------------------------
 def builds_resident(mode: str) -> bool:
-    return mode in ("resident", "resident-idle")
+    return mode in ("resident", "resident-idle", "resident-mtp")
 
 
-def resident_env(kcb_kb: int = DEFAULT_KCB_KB, environ=None) -> dict[str, str]:
+def decodes_resident(mode: str) -> bool:
+    """the resident decodes the requests (resident-idle only builds it)"""
+    return mode in ("resident", "resident-mtp")
+
+
+def default_kcb_kb(mode: str) -> int:
+    return MTP_KCB_KB if mode == "resident-mtp" else DEFAULT_KCB_KB
+
+
+def resident_env(kcb_kb: int = DEFAULT_KCB_KB, environ=None, mode: str = "resident") -> dict[str, str]:
     """The variables of `--decode resident`, the sizes from one N: the resident reads RESIDENT_KCB_EXTRA_KB at import and checks the L1 allocator
     base against it (qwen36_resident/common.py, tests/e0_bringup.py:44-52); the demo opens the mesh with QWEN38_WORKER_L1_SIZE (patch 0011).
     RESIDENT_QSA_INPLACE=1: the resident's QSA layers read and write the demo's caches in place (qwen36_resident/model.py:158-161, read at
@@ -64,7 +81,8 @@ def resident_env(kcb_kb: int = DEFAULT_KCB_KB, environ=None) -> dict[str, str]:
     and RESIDENT_QSA_DEBUG=0 (no score/list debug buffers), as every R4/R5 device run used. RESIDENT_QSA_CHIPSPLIT=1: the QSA selection split
     over the 4 chips past 8,192 complete blocks (32K positions; the same block lists, 0.74 / 1.41 ms a step less at 131K / 262K); the one
     switch a run may set itself: "0" in `environ` (default os.environ: a run-config's env) keeps it off, for the split-on / split-off A/B
-    (tt/resident/r6_cs_ab.py)."""
+    (tt/resident/r6_cs_ab.py). resident-mtp: the split off (the 2-row verify step has no chip-split yet: model.py refuses it past 8,192
+    blocks)."""
     if isinstance(kcb_kb, bool) or type(kcb_kb) is not int or not 0 <= kcb_kb <= MAX_KCB_KB:
         raise ResidentConfigError(f"the resident's extra kernel config KB must be an int in 0..{MAX_KCB_KB}, got {kcb_kb!r}")
     return {
@@ -75,26 +93,27 @@ def resident_env(kcb_kb: int = DEFAULT_KCB_KB, environ=None) -> dict[str, str]:
         "RESIDENT_QSA_INPLACE": "1",
         "RESIDENT_SIZE_OS": "0",
         "RESIDENT_QSA_DEBUG": "0",
-        "RESIDENT_QSA_CHIPSPLIT": "0" if (os.environ if environ is None else environ).get("RESIDENT_QSA_CHIPSPLIT") == "0" else "1",
+        "RESIDENT_QSA_CHIPSPLIT": "0" if mode == "resident-mtp" or (os.environ if environ is None else environ).get("RESIDENT_QSA_CHIPSPLIT") == "0"
+        else "1",
     }
 
 
-def apply_resident_env(environ, kcb_kb: int = DEFAULT_KCB_KB) -> dict[str, str]:
+def apply_resident_env(environ, kcb_kb: int = DEFAULT_KCB_KB, mode: str = "resident") -> dict[str, str]:
     """Sets resident_env(kcb_kb) in `environ`. A value already there that differs (a run-config's env, a shell) is refused: the two engines must
     agree on one N, and a stale worker L1 would only show as a failed base check after minutes of loading."""
-    want = resident_env(kcb_kb, environ)
+    want = resident_env(kcb_kb, environ, mode)
     clash = {k: environ[k] for k, v in want.items() if environ.get(k) not in (None, "", v)}
     if clash:
-        raise ResidentConfigError(f"--decode resident sets {want}; the environment already holds {clash}")
+        raise ResidentConfigError(f"--decode {mode} sets {want}; the environment already holds {clash}")
     for k, v in want.items():
         environ[k] = v
     return want
 
 
-def load_resident_class(entry: str | None = None):
+def load_resident_class(entry: str | None = None, mode: str = "resident"):
     """The resident's class from `module:Class` (tt/resident on sys.path). Imported after the environment is set: qwen36_resident.common reads
-    RESIDENT_MODEL and RESIDENT_KCB_EXTRA_KB once, at import."""
-    entry = entry or os.environ.get(RESIDENT_ENTRY_ENV) or RESIDENT_ENTRY
+    RESIDENT_MODEL and RESIDENT_KCB_EXTRA_KB once, at import. resident-mtp: R7's by default."""
+    entry = entry or os.environ.get(RESIDENT_ENTRY_ENV) or (RESIDENT_MTP_ENTRY if mode == "resident-mtp" else RESIDENT_ENTRY)
     module, _, name = entry.partition(":")
     if not module or not name:
         raise ResidentConfigError(f"the resident entry must be module:Class, got {entry!r}")
@@ -133,11 +152,18 @@ class DemoStateView:
     rope_rows: Callable[[int], tuple[Any, Any]]       # P -> (cos, sin) [64] bf16 by the demo's fp32 path (r6_handoff.rope_rows)
     pack: Any = None                                  # pack_source.Pack (the embedding rows), None for the checkpoint's weights
     chain: Any = dataclasses.field(default=None, repr=False, compare=False)   # for diagnosis only
+    # resident-mtp (P1 R7): the MTP layer's caches (chain.mtp.alignment's generic state, filled by the prefill's slab pass: rows < P; the
+    # open block's raw keys in the 32-row chunk extension's kept_raw) and its routed experts (the demo MoE's MTP pair)
+    mtp: QsaView | None = None
+    mtp_routed: tuple[Any, Any] | None = None
 
     @classmethod
-    def from_chain(cls, chain, *, pack=None) -> "DemoStateView":
-        if getattr(chain, "mtp", None) is not None:
-            raise ResidentConfigError("the resident decode runs on a chain without MTP (R7 adds the MTP layer)")
+    def from_chain(cls, chain, *, pack=None, mtp: bool = False) -> "DemoStateView":
+        has = getattr(chain, "mtp", None) is not None
+        if has and not mtp:
+            raise ResidentConfigError("the resident decode runs on a chain without MTP (resident-mtp decodes with the chain's MTP layer)")
+        if mtp and not has:
+            raise ResidentConfigError("resident-mtp needs the demo chain opened with its MTP (its slab pass fills the MTP layer's caches)")
         state, chunk = chain.state, chain.chunk_state
         if chunk is None:
             raise ResidentConfigError("the chain has no chunk state: prefill_external needs the chunked prefill")
@@ -164,7 +190,26 @@ class DemoStateView:
             rope_rows=r6_handoff.rope_rows,
             pack=pack,
             chain=chain,
+            mtp=mtp_view(chain) if mtp else None,
+            mtp_routed=mtp_routed_pair(chain.construction.builder.expert_streamer) if mtp else None,
         )
+
+
+def mtp_view(chain) -> QsaView:
+    """the MTP layer's caches (layer LAYERS: the one after the backbone's): the alignment state's generic QSA state (the demo's
+    Qwen38ChainMTP.alignment, qwen38_chat_session.py:2052; mtp_v2.py Qwen38TTNNVerifyAlignment) and the 32-row chunk extension's kept raw keys
+    (mtp_v2.py Qwen38TTNNMTPChunkExtension.layer_chunk_state)"""
+    att = chain.mtp.alignment.generic_state.attention
+    kept = chain.mtp.chunk_extension.layer_chunk_state.attention.kept_raw
+    return QsaView(LAYERS, att.packed_kv_cache, att.compressed_index_cache, att.raw_key_ring, kept)
+
+
+def mtp_routed_pair(streamer) -> tuple[Any, Any]:
+    """the MTP layer's resident (packed w0_w1, packed w2) from the demo's BF4 owner (bf4.py layer(0, namespace="mtp"))"""
+    with streamer.layer(0, namespace="mtp") as pair:
+        if not isinstance(pair, tuple) or len(pair) != 2:
+            raise ResidentConfigError(f"the BF4 owner gave the MTP layer {type(pair).__name__}, not (w0_w1, w2)")
+        return pair[0], pair[1]
 
 
 def is_qsa(layer: int) -> bool:
@@ -215,6 +260,7 @@ class FlowResult:
     prefill_seconds: float
     decode_seconds: float
     prefill: Any = None               # the driver's Qwen38PrefillResult (None when teacher-forced)
+    drafts: tuple[int, int] | None = None   # resident-mtp: (accepted, offered) drafts
 
 
 class ResidentFlow:
@@ -276,18 +322,25 @@ class ResidentFlow:
             if should_stop():
                 finish = "cancel"
                 break
-            t = int(r.step())
-            if not 0 <= t < self.vocab:
-                raise RuntimeError(f"the resident produced token id {t}, outside the vocabulary")
-            out.append(t)
-            if t in stops:
-                finish, stop_token = "stop", t
+            got = r.step()
+            for t in (got if isinstance(got, (list, tuple)) else [got]):  # (resident-mtp: the step's one or two committed tokens)
+                t = int(t)
+                if not 0 <= t < self.vocab:
+                    raise RuntimeError(f"the resident produced token id {t}, outside the vocabulary")
+                out.append(t)
+                if t in stops:
+                    finish, stop_token = "stop", t
+                    break
+                on_token(t)
+                if len(out) >= max_new:
+                    break
+            if finish == "stop":
                 break
-            on_token(t)
         r.stop()
         t2 = self.clock()
+        drafts = tuple(r.spec_counts()) if hasattr(r, "spec_counts") else None
         r.reset()
-        return FlowResult(out, finish, stop_token, P, mode, forced, t1 - t0, t2 - t1, prefill)
+        return FlowResult(out, finish, stop_token, P, mode, forced, t1 - t0, t2 - t1, prefill, drafts)
 
 
 def completion(fr: FlowResult, prompt_tokens: int):

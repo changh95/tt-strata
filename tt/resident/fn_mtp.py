@@ -210,8 +210,17 @@ def mtp_moe_device(mesh, lay) -> dict:
     import flashnext as F
     import fn_moe as M
     base = F.bf4_cache_dir() / "mtp" / "layer-00"
-    w01 = [ttnn.load_tensor(str(base / "w0_w1_dtype_BFLOAT4_B_layout_TILE.tensorbin"), device=mesh)]
-    w2 = [ttnn.load_tensor(str(base / "w2_dtype_BFLOAT4_B_layout_TILE.tensorbin"), device=mesh)]
+    w01 = ttnn.load_tensor(str(base / "w0_w1_dtype_BFLOAT4_B_layout_TILE.tensorbin"), device=mesh)
+    w2 = ttnn.load_tensor(str(base / "w2_dtype_BFLOAT4_B_layout_TILE.tensorbin"), device=mesh)
+    return mtp_moe_from(mesh, lay, w01, w2)
+
+
+def mtp_moe_from(mesh, lay, w01, w2) -> dict:
+    """mtp_moe_device's dict with the routed experts given (P1 R7 engine: the demo MoE's MTP pair, expert_streamer.layer(0, namespace="mtp"),
+    used in place)"""
+    import ttnn
+    import fn_moe as M
+    w01, w2 = [w01], [w2]
     order = M.live_ring_order(mesh)
     shared = [[M.shared_bank_stream([lay], chip, order.index(b)) for b in range(M.RING)] for chip in range(M.CHIPS)]
     router = [[M.router_bank_stream([lay], order.index(b), chip) for b in range(M.RING)] for chip in range(M.CHIPS)]
