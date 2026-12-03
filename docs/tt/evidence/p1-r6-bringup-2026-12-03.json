@@ -226,5 +226,37 @@
   "replay": "replay=FAIL 3/13 against the demo path's records (gate report, expected): the resident's own records are made next",
   "thermal": "start 48.5 C, max 65.5 C, AICLK 1300-1350 MHz",
   "raw": "strata-data/probes/p1/smoke-resident.json, s12-resident.json"
+ },
+ "resident_records": {
+  "what": "the resident decode's own start-up replay records (tt/tools/pack_records.py device --repeat 2 with the resident serving run-config, Ref A' --pack Q2_0 on the CPU, check with 0.25-nat near ties, write); run-configs/t2-qwen-pack-resident.json now replays them with --replay-gate require",
+  "determinism": "13/13 streams identical across 2 rounds in one engine process",
+  "check": {
+   "max_margin": 0.25,
+   "gate_ok": true,
+   "gate_exact": true,
+   "hard_mismatches": 15,
+   "first_hard_mismatch": {
+    "chat": 22,
+    "document": 55,
+    "fact": 37,
+    "math": 40,
+    "multilingual": 16,
+    "prose": 47,
+    "refactor": 51,
+    "summary": 7
+   },
+   "pass": true
+  },
+  "file": "strata-data/ref/pack-q2_0-resident-greedy-records.jsonl (made at KCB 32: records belong to one resident build, R6 doc 8.9)"
+ },
+ "kcb48_with_arena2": {
+  "what": "r6-bringup step 1 and 3 at KCB 48 with the resident L1 arena of 59.7 KB/bank (40d69c0d)",
+  "result": "step 1 pass (demo replay pass, no fatal/miss); step 3: 117.3 / 106.7 tok/s at 1K / 4K and the resident's 256 tokens bit-identical to the KCB 32 run on both prompts",
+  "reading": "KCB 48 fits again with arena2: R7's kernel headroom is available; the serving default stays 32 until R7 needs 48 (then new records)"
+ },
+ "r43d_hang_probe": {
+  "what": "RESIDENT_QSA_CHIPSPLIT=1 RESIDENT_QSA_CS_PROBE=1 (bounded exchange waits with status words), d1 model, P=32769..32771",
+  "result": "no hang; at P=32771 the leaders on all 4 chips turned the split on (complete 8193) and timed out waiting for round 1; the hubs never did (launches_on 0, complete 0): the hub reads P from the wrong token-state word, so hub and leader disagree on the switch -> the 2026-12-03 hang",
+  "raw": "strata-data/probes/p1/r0/hp-qsa.out"
  }
 }
