@@ -453,3 +453,18 @@ Add a dated entry for every step that matters, with evidence paths. Never edit a
   (`t2-qwen-pack-mtp4.json`).
 - **Against the stop line:** prompt 1K passes (1,731 vs 1,578); 4K and 32K are at 45% and 41%; output 94-118 vs 170. Next: resident MTP (R7),
   then the prefill redesign.
+
+## 2026-12-03 (later): chip-split QSA in serving, a faster sampler, the 2-row verify (R7.1) runs on device
+- **Chip-split QSA** (`p1-r4-qsa-2026-12-03.json` r43d_chip_split_after_fix, `p1-r6-bringup-2026-12-03.json` chip_split_in_serving): the hang
+  was a 32 B-misaligned DRAM read on the hub (aec2ae49); after the fix the split passes without the probe (lists equal on all chips, ties
+  across chips) and saves 0.74 / 1.41 ms per 48-layer step at 131K / 262K. It is on in the serving build since 1e48ff1f (+12.6 KB of L1
+  arena; a KCB 45 start showed the room); split on/off give identical greedy tokens at 33K and 120K prompts, 120K decode 13.0 -> 12.1 ms.
+- **Sampler** (R6.1b/c): each chip's candidate lists in one DRAM page: sampled decode 12.7 -> 8.65 ms/token (greedy 7.9).
+- **Serving speed table at 8a6f10af** (s13): prompt 1,721-1,728 / 2,158-2,165 / 2,343-2,348 tok/s, output 116.7-118.1 / 106.8-107.1 /
+  94.0-95.4 tok/s at 1K / 4K / 32K; replay 13/13. The 32K point (8,013 complete blocks) is just below the split's switch.
+- **R7.1, the 2-row verify** (`p1-r6-bringup-2026-12-03.json` r71_verify2_bringup): the first device runs hung (incident 2026-12-03 (2):
+  a prologue wait only the 1-row reader satisfies) and then gave wrong numbers; four fixes later (a92ba9a5, 4f77eb68, d406c599, 4d489833:
+  the last one a format-only unpacker reconfig that kept the previous tile geometry) both rows run at the 1-row model's accuracy, with the
+  MoE and with QSA in place (dense): row-0 argmax equal to the 1-row model 11/11 (QSA) and 9/11 (QSA + MoE, the 1-row model is 9/11 vs the
+  reference too). Bit-exactness against the 1-row step would need a redesign of the 2-row post-op's summation order, so the target is
+  ADR-018's (greedy agreement reported; MTP-on gets its own records and G7). Next: the sparse 2-row QSA, then the draft layer (R7.2).
