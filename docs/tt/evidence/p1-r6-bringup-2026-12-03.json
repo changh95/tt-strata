@@ -654,5 +654,69 @@
   "against_no_mtp": "the serving step without MTP: 7.87 ms/token at 1K (s14: 127 tok/s)",
   "open": "acceptance 0.66 vs 0.755-0.79 in the host-driven verify3 runs: the fed path's state around accept or the generated text (the device's own greedy continuation agrees with the item's in 18 of 425); to be separated by a host-driven run over the fed run's own tokens",
   "raw": "strata-data/probes/p1/r0/r72fed-s5.* (queue110)"
+ },
+ "r72_k1_timing": {
+  "what": "18212464: r2_check tpot --mtp, the traced hub-fed K=1 step (2-row main verify + 1-layer draft) from seeded positions, 256 steps; period = replay + 128 B readback + PLE rows + write; main/draft device times by split traces; KCB 48, O3, QSA in place, no chip-split (a 2-row verify refuses it past 8,192 blocks)",
+  "period_ms": {
+   "1K": 12.301,
+   "32K": 15.323,
+   "131K": 18.4
+  },
+  "main_device_ms": {
+   "1K": 11.029,
+   "32K": 14.017,
+   "131K": 16.738
+  },
+  "draft_device_ms": {
+   "1K": 0.999,
+   "32K": 1.257,
+   "131K": 1.528
+  },
+  "host_ms": {
+   "1K": [
+    0.18,
+    0.155
+   ],
+   "32K": [
+    0.088,
+    0.084
+   ],
+   "131K": [
+    0.085,
+    0.08
+   ]
+  },
+  "draft_timeline_us": {
+   "1K": {
+    "fusion": 133.2,
+    "layer": 341.1,
+    "final mixer": 40.9,
+    "hub span": 515.2
+   },
+   "32K": {
+    "fusion": 130.8,
+    "layer": 606.7,
+    "hub span": 776.7
+   },
+   "131K": {
+    "fusion": 130.6,
+    "layer": 879.6,
+    "hub span": 1049.8
+   }
+  },
+  "ms_per_token_at_alpha_0.66": {
+   "1K": 7.41,
+   "32K": 9.23,
+   "131K": 11.08
+  },
+  "tok_s_at_alpha_0.66": {
+   "1K": 135.0,
+   "32K": 108.3,
+   "131K": 90.2
+  },
+  "against_no_mtp_serving": "s14: 127 / 101 tok/s at 1K / 32K",
+  "alpha_cross_check": "r72tf-s5: teacher-forced over the fed run's own stream, acceptance at the fed-drafted positions 0.671 vs fed 0.663, fed draft = reference draft 95.3%, after-accept 0.720 / 0.714 and after-reject 0.575 / 0.563 (reference / fed): the fed path keeps acceptance; alpha is text-dependent (0.66-0.79 measured)",
+  "thermal": "every run started below 50 C, max 58.9 C, AICLK 1350 MHz",
+  "raw": "strata-data/probes/p1/r0/r72tf-s5.*, r72tpm-{1k,32k,131k}.* (queue111)"
  }
 }
