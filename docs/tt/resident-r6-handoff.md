@@ -311,7 +311,8 @@ decode's tie and ulp tolerance, and the reused count must be reported.
     `built_target.model.layers[1].ple.resident_lookup.lookup_token` and the RoPE rows), and `ResidentFlow` (one request).
   - `tt/engine/engine_demo.py`: `construct_with_resident` (the build in the warm hook, the capture after `construct_chain`),
     `replay_through_resident`, the resident path in `generate`, and the close order (resident, chain, mesh).
-  - `tt/tools/r6_check.py`: device checks 1 (with `--decode resident-idle`) and 3.
+  - `tt/tools/r6_check.py`: device checks 1 (with `--decode resident-idle`), 2 (`--handoff`: the resident's `read_images()` against its
+    `expected_images(demo, P)` on the demo's state read back, bit for bit, before any resident step) and 3.
 - **The resident's calls:** `build(view, log)` in the hook, `capture()`, `start(P, token, ple_context, sampling, from_demo)`,
   `step(force=None) -> token`, `stop()`, `reset()`, `close()`, `info`. The entry is `STRATA_RESIDENT_ENTRY`, `module:Class` under tt/resident.
 - **Program cache:** the demo refuses program-cache misses from the end of the warm hook until `chain.close`
@@ -336,5 +337,8 @@ decode's tie and ulp tolerance, and the reused count must be reported.
   DONE keeps its nine fields, with drafts 0 0 and reused 0. `plan()` returns 0, so there is no RESUME.
 - **Tests:**
   - `tt/tests/test_engine_resident.py`: fakes; the flow, the build and close order, the replay, INFO, the options, and the protocol layer end to end.
+  - `tt/tests/test_engine_resident_e2e.py`: the protocol, the backend and the real `DeviceRuntime.open` over fake demo modules and a fake resident
+    class loaded by its entry, for `resident` and `resident-idle`, plus r6_check's hand-off check. It found that the engine's session subclass
+    dropped `prefill_external`'s `handoff` keyword (every resident request would have died with a TypeError); fixed, and pinned in the contract test.
   - `tt/tests/test_r6_demo_contract.py`: the demo's state fields and paths, the hook before the miss guard and before every capture, and the
     `prefill_external` contract. It needs the demo's python and the patched tree, and skips elsewhere.

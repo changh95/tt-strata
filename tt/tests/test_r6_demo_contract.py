@@ -130,3 +130,15 @@ def test_the_replay_resets_and_calls_complete_with_ids_count_and_no_stops():
     for name in ("token_ids", "prefill_seconds", "prefill_mode", "prefill_chunks", "prefill_long_chunks", "prefill_slabs", "prefill_forced_tokens",
                  "prefill_handoff_ms", "tokens_per_second", "mtp"):
         assert f"completion.{name}" in src or name == "token_ids"
+
+
+def test_the_engines_session_override_takes_every_keyword_of_the_demos_prefill():
+    """prefill_external calls `self._prefill_chunked(..., handoff="external")`: the engine's EngineSession override (progress and STOP every
+    chunk) must pass the demo's keywords on, or every resident request dies with a TypeError before its first chunk."""
+    s, driver = _session(), _demo("tools.qwen38_prefill_driver")
+    import engine_demo
+    demo_kw = {n for n, p in inspect.signature(s.Qwen38ChatSession._prefill_chunked).parameters.items() if p.kind is inspect.Parameter.KEYWORD_ONLY}
+    assert "handoff" in demo_kw
+    override = engine_demo._engine_session_class(s, driver)._prefill_chunked
+    params = inspect.signature(override).parameters
+    assert any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()) or demo_kw <= set(params)

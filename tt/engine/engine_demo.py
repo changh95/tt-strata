@@ -132,6 +132,7 @@ class DemoBackend:
         self._opened = self.runtime.open(log)
         self.session = self._opened.session
         self.flow = getattr(self._opened, "flow", None)
+        self.resident = getattr(self._opened, "resident", None)       # also with resident-idle (built, unused): tt/tools/r6_check.py --handoff
         if (self.flow is not None) != (self.decode == "resident"):
             raise DemoStartupError(f"--decode {self.decode}: the runtime {'built' if self.flow is not None else 'did not build'} the resident decode")
         self.context = int(self.session.context_limit)
@@ -207,8 +208,8 @@ class DemoBackend:
 
 
 class _Opened:
-    def __init__(self, session, close, info, replay, flow=None):
-        self.session, self.close, self.info, self.replay, self.flow = session, close, info, replay, flow
+    def __init__(self, session, close, info, replay, flow=None, resident=None):
+        self.session, self.close, self.info, self.replay, self.flow, self.resident = session, close, info, replay, flow, resident
 
 
 class DeviceRuntime:
@@ -330,7 +331,7 @@ class DeviceRuntime:
         if resident_cls is not None:
             info.update(engine_resident.info_pairs(getattr(ns, "resident_kcb_kb", engine_resident.DEFAULT_KCB_KB), os.environ,
                                                    getattr(built["resident"], "info", None), decode=mode))
-        return _Opened(session, close, info, replay, flow=flow)
+        return _Opened(session, close, info, replay, flow=flow, resident=built.get("resident"))
 
     @staticmethod
     def _close(ttnn, mesh, chain, fabric_enabled, *, uncertain, log, resident=None):
@@ -418,7 +419,8 @@ def _engine_session_class(sess_mod, driver_mod, event_rows: int = 32):
         progress = None                                 # Callable[[done_tokens, total_tokens], None], set per request by DemoBackend.generate
         engine_event_rows = event_rows                  # --prefill-event-rows: 32 (a sync and a STOP poll every 32-row chunk) or 0 (the demo's cadence)
 
-        def _prefill_chunked(self, token_ids, following_token, should_stop, vision=None, *, between_chunks=None, event_rows=None):
+        def _prefill_chunked(self, token_ids, following_token, should_stop, vision=None, *, between_chunks=None, event_rows=None, **driver_kw):
+            # driver_kw: the demo's other keywords, passed through (prefill_external calls this with handoff="external", demo patch 0010)
             total = len(token_ids)
             aligned = driver_mod.alignment_steps(len(self.committed), total)
 
@@ -430,6 +432,6 @@ def _engine_session_class(sess_mod, driver_mod, event_rows: int = 32):
 
             rows = event_rows if event_rows is not None else EngineSession.engine_event_rows
             return super()._prefill_chunked(token_ids, following_token, should_stop, vision, between_chunks=hook,
-                                            event_rows=rows or None)       # 0 -> None: the driver's own cadence (qwen38_prefill_driver.py:36, 470-476)
+                                            event_rows=rows or None, **driver_kw)     # 0 -> None: the driver's own cadence (qwen38_prefill_driver.py:36, 470-476)
 
     return EngineSession
