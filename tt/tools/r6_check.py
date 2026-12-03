@@ -103,8 +103,12 @@ def handoff_check(backend, ids: list[int], per_chip) -> dict:
     got, want = r.read_images(), r.expected_images(demo, int(p.position))      # an instance method: it needs the built layers and ring geometry
     res = {"position": int(p.position), "keys": compare_images(got, want)}
     res["equal"] = all(v.get("equal") for v in res["keys"].values())
-    r.reset()
-    s.reset()
+    res["reset_errors"] = []                       # kept apart: a failed reset does not hide the comparison above
+    for label, reset in (("resident.reset", r.reset), ("session.reset", s.reset)):
+        try:
+            reset()
+        except Exception as e:                     # noqa: BLE001  (the caller stops after it and closes as after a failed request)
+            res["reset_errors"].append(f"{label}: {type(e).__name__}: {e}")
     return res
 
 
@@ -162,9 +166,13 @@ def main(argv: list[str]) -> int:
             for name in names:
                 row = dict(name=name, **handoff_check(backend, prompts[name], per_chip))
                 print(json.dumps({"handoff": name, "equal": row.get("equal"), "position": row.get("position"),
-                                  "differ": {k: v.get("differ") for k, v in row.get("keys", {}).items() if not v.get("equal")}}), flush=True)
+                                  "differ": {k: v.get("differ") for k, v in row.get("keys", {}).items() if not v.get("equal")},
+                                  "reset_errors": row.get("reset_errors") or None}), flush=True)
                 report["handoff"].append(row)
-                rc = rc or (0 if row.get("equal", True) else 1)
+                rc = rc or (0 if row.get("equal", True) and not row.get("reset_errors") else 1)
+                if row.get("reset_errors"):                                         # the device state is unknown: no further prompt, an uncertain close
+                    backend._unclean = True
+                    break
         for name in names if flow is not None else ():                               # resident-idle: checks 1 (and 2) only
             ids = prompts[name]
             row: dict = {"name": name, "prompt_tokens": len(ids)}

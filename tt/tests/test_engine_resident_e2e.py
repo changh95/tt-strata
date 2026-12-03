@@ -318,3 +318,29 @@ def test_r6_check_handoff_reads_the_demo_state_starts_the_resident_and_compares(
     assert not any(isinstance(e, tuple) and e[0] == "resident.force" for e in EVENTS)
     assert r6_check.handoff_check(b, SHORT, per_chip)["skipped"]
     b.close()
+
+
+
+def test_r6_check_keeps_the_comparison_when_a_reset_fails(monkeypatch, tmp_path):
+    """queue62 step 2: the session's reset raised after the resident's start/reset; the comparison must still be reported, the error apart."""
+    torch = pytest.importorskip("torch")
+    import r6_check
+    _fake_demo(monkeypatch, tmp_path)
+    monkeypatch.setenv(R.RESIDENT_ENTRY_ENV, "test_engine_resident_e2e:HandoffResident")
+    b = D.DemoBackend(_ns(tmp_path, "resident-idle"))
+    b.start(lambda m: None)
+
+    calls = []
+
+    def failing_reset():                                                             # prefill_external's own reset works; the one after the check fails
+        calls.append(1)
+        if len(calls) > 1:
+            raise RuntimeError("replicated tensor distribution (4,) must be (1, 4)")
+
+    monkeypatch.setattr(b.session, "reset", failing_reset)
+    per_chip = lambda t: ([torch.full((1, 12, 128, 128), float(int(str(t)[3:])))] * 4 if str(t).startswith("rec")      # noqa: E731
+                          else [torch.zeros(1, 1, 32, 640, dtype=torch.bfloat16)] * 4 if str(t).startswith("hist")
+                          else [torch.zeros(1, 9, 4, 640, dtype=torch.bfloat16)] * 4)
+    res = r6_check.handoff_check(b, PROMPT, per_chip)
+    assert res["equal"] is True and res["keys"]["state"]["equal"]
+    assert res["reset_errors"] == ["session.reset: RuntimeError: replicated tensor distribution (4,) must be (1, 4)"]
