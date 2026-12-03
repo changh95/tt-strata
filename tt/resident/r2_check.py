@@ -1350,6 +1350,35 @@ def step_timeline(model, layers: int, step_ms: float) -> dict:
         out["moe"].update(experts_per_layer_mean=round(sum(map(sum, nexp)) / layers, 3),
                           experts_per_chip_mean=round(sum(map(sum, nexp)) / (layers * model.d.n), 3),
                           experts_per_chip_max=max(max(v) for v in nexp))
+        if getattr(model, "moe_router", False):
+            # (the expert stream's rate: per MoE core (j0 of a bank) and layer 1.., its readers' expert blocks all in (reader mark 3) after
+            # its record (word 26), and its W0/W1 end (compute mark 7) after it, against its chip's experts: a least-squares line t = a + b n,
+            # b the time an expert (W0/W1 230,400 B + W2 115,200 B of a bank), a the fixed part; and the layer's slowest chip's experts)
+            try:
+                ts = ttnn.to_torch(model.ts_t, mesh_composer=ttnn.ConcatMeshToTensor(model.mesh, dim=0)).to(torch.int64) & 0xFFFFFFFF
+                ts = ts.reshape(model.d.n, model.S, layers, 32)
+
+                def fit(word):
+                    pts = []
+                    for c in range(model.d.n):
+                        for i in range(0, model.S, 4):
+                            for l in range(1, layers):
+                                t0, t1 = int(ts[c, i, l, 26]), int(ts[c, i, l, word])
+                                dt = ((t1 - t0 + 2**31) % 2**32) - 2**31
+                                if t0 and t1 and dt >= 0:
+                                    pts.append((nexp[l][c], dt * us))
+                    if len({n for n, _ in pts}) < 2:
+                        return dict(points=len(pts))
+                    mn, mt = sum(n for n, _ in pts) / len(pts), sum(t for _, t in pts) / len(pts)
+                    b = sum((n - mn) * (t - mt) for n, t in pts) / sum((n - mn) ** 2 for n, _ in pts)
+                    return dict(per_expert_us=round(b, 3), fixed_us=round(mt - b * mn, 3), points=len(pts))
+                f_in, f_w01 = fit(3), fit(16 + 7)
+                if "per_expert_us" in f_in and f_in["per_expert_us"] > 0:
+                    f_in["bank_GBps"] = round(345600 / (f_in["per_expert_us"] * 1e3), 2)
+                out["moe"].update(stream_fit=f_in, w01_end_fit=f_w01,
+                                  slowest_chip_experts_mean=round(sum(max(v) for v in nexp[1:]) / (layers - 1), 3))
+            except Exception as e:  # noqa: BLE001
+                out["moe"]["stream_fit"] = dict(error=f"{type(e).__name__}: {e}"[:300])
     if getattr(model, "gdn_ts_t", None) is not None:  # (RESIDENT_GDN_TS=1, the sequential GDN head: gdn_head_compute.cpp marks)
         try:
             out["gdn"] = gdn_head_timeline(model, us)
