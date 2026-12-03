@@ -113,3 +113,29 @@ def test_the_ram_table_gives_the_pread_rows_bit_for_bit(tmp_path):
     with pytest.raises(IndexError):
         look.rows([rows])
     look.close()
+
+
+def test_the_lookup_takes_the_demos_tuple_context(tmp_path):
+    """r6_engine.start passes Qwen38PrefillResult.ple_context, a (c0, c1) tuple (the demo's ngram_token_ids_decode_step order): the same
+    rows and next context as the stub's [1, 2] tensor (a small IQ4_NL table in a temporary file; rows_total cut to its rows)"""
+    from types import SimpleNamespace
+    import numpy as np
+    import ple_host
+    import pack_source as ps
+    rows, rr = 997, 90
+    g = np.random.default_rng(1)
+    raw = g.integers(0, 256, size=rows * rr, dtype=np.uint8)
+    for r in range(rows):
+        for b in range(5):
+            raw[r * rr + 18 * b: r * rr + 18 * b + 2] = np.frombuffer(np.float16(g.uniform(-1, 1)).tobytes(), dtype=np.uint8)
+    path = tmp_path / "table.bin"
+    path.write_bytes(raw.tobytes())
+    e = SimpleNamespace(path=str(path), header={"data_offset": 0}, tensor={"offset": 0, "type": 20, "type_name": "IQ4_NL"})
+    spec = SimpleNamespace(ngram_size=3, layer_multipliers=torch.tensor([3, 5, 7]), head_vocab_sizes=torch.tensor([61] * 16),
+                           head_offsets=torch.tensor([60 * k for k in range(16)]), heads_per_ngram=8)
+    look = ple_host.PLEHostLookup(SimpleNamespace(entries={ps.PLE_TABLE: e}), spec, eos=9)
+    look.rows_total = rows
+    a, ca = look.lookup(torch.tensor([[11]]), torch.tensor([[4, 9]]))
+    b, cb = look.lookup(torch.tensor([[11]]), (4, 9))
+    assert torch.equal(a.view(torch.int16), b.view(torch.int16)) and ca.tolist() == cb.tolist() == [[9, 11]]
+    look.close()

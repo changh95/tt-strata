@@ -131,11 +131,14 @@ class PLEHostLookup:
         return torch.from_numpy(x.reshape(len(ids), ps.PLE_DIM)).bfloat16()
 
     def lookup(self, input_ids, previous_context=None):
+        """previous_context: None (EOS history), the stub's [1, 2] tensor, or the demo's (c0, c1) tuple (Qwen38PrefillResult.ple_context,
+        ttnn/ple.py ngram_token_ids_decode_step: the same order — the next context is (c1, token))"""
         assert input_ids.numel() == 1, "one token a step"
         tok = int(input_ids.reshape(-1)[0])
         if previous_context is None:
             c0 = c1 = self.eos
         else:
-            c0, c1 = (int(v) for v in previous_context.reshape(-1).tolist())
+            c = previous_context.reshape(-1).tolist() if hasattr(previous_context, "reshape") else list(previous_context)
+            c0, c1 = (int(v) for v in c)
         e = self.rows(self.ids(tok, c0, c1)).reshape(1, 1, -1)
         return e, torch.tensor([[c1, tok]], dtype=torch.long)
