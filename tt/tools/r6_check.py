@@ -52,6 +52,18 @@ def bits(x):
     return a.view({1: np.int8, 2: np.int16, 4: np.int32, 8: np.int64}[a.itemsize]) if a.dtype.kind == "f" else a
 
 
+def _as_got_dtype(got, want):
+    """The expected image in the dtype the device holds: a float32 packer image against a bf16 device read is rounded to bf16 (torch rounds to
+    nearest even, as the host-to-device conversion does) before the bit comparison (r6-s2-handoff-fix3: hist / ple_ring compared fp32 to bf16)."""
+    if isinstance(want, dict) and isinstance(got, dict):
+        return {k: _as_got_dtype(got.get(k), v) for k, v in want.items()}
+    if isinstance(want, (list, tuple)) and isinstance(got, (list, tuple)) and len(got) == len(want):
+        return [_as_got_dtype(g, w) for g, w in zip(got, want)]
+    if hasattr(want, "detach") and hasattr(got, "detach") and want.is_floating_point() and got.is_floating_point() and want.dtype != got.dtype:
+        return want.to(got.dtype)
+    return want
+
+
 def compare_images(got: dict, want: dict) -> dict:
     """Per key of `want`: equal, or the count of differing elements and the first one (flat index), bit for bit."""
     import numpy as np
@@ -60,7 +72,7 @@ def compare_images(got: dict, want: dict) -> dict:
         if key not in got:
             out[key] = {"equal": False, "missing": True}
             continue
-        g, w = bits(got[key]), bits(want[key])
+        g, w = bits(got[key]), bits(_as_got_dtype(got[key], want[key]))
 
         def flat(v):
             if isinstance(v, dict):

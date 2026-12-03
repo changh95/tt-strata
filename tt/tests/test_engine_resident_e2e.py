@@ -344,3 +344,13 @@ def test_r6_check_keeps_the_comparison_when_a_reset_fails(monkeypatch, tmp_path)
     res = r6_check.handoff_check(b, PROMPT, per_chip)
     assert res["equal"] is True and res["keys"]["state"]["equal"]
     assert res["reset_errors"] == ["session.reset: RuntimeError: replicated tensor distribution (4,) must be (1, 4)"]
+
+
+def test_compare_images_rounds_a_float32_expectation_to_the_devices_bf16():
+    torch = pytest.importorskip("torch")
+    import r6_check
+    want = {"hist": torch.tensor([1.0, 1.00390625, 3.14159], dtype=torch.float32)}
+    got = {"hist": want["hist"].to(torch.bfloat16)}
+    assert r6_check.compare_images(got, want)["hist"]["equal"]
+    got_bad = {"hist": (want["hist"] + 1).to(torch.bfloat16)}
+    assert not r6_check.compare_images(got_bad, want)["hist"]["equal"]
