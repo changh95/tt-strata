@@ -730,5 +730,13 @@
   },
   "reading": "no state effect of the reject path on either side (a wrong GDN prev = 0 commit or ring/slot step would show O(0.1-1) after rejects); the ~2% is the 2-row pairing difference",
   "raw": "strata-data/probes/p1/r0/r72ref-s5.{json,h.pt}, r72tfh-s5.{json,h.pt} (queue112)"
+ },
+ "r7_engine_bringup": {
+  "what": "the engine with --decode resident-mtp (5f04e05f + b50f8110): the demo's chain opened with its MTP (slab pass fills the MTP layer's caches), r7_engine.ResidentSpecDecode (2-row verify main + fused 1-layer draft on the demo's MTP caches and experts, hub-fed, traced), run-config t2-qwen-pack-resident-mtp-32k.json (32,768 allocated, KCB 48, replay gate report)",
+  "first_try": "smoke-mtp-a: R7 built (86 s; L1 7 buffers 68,416 B a bank, arena 67,264 B) and warmed, then the hand-off's GDN history image had 1-row width (96, 2048) vs hist_t (96, 4096): fixed in b50f8110; the fake mesh now checks copy shapes",
+  "smoke_mtp_b": "start (READY 32704 in 206 s, resident build 89 s, INFO resident_resident=R7 (MTP K=1)), bitexact (json and chat 96-token repeats identical: MTP-on is deterministic), stop (cancel 0.19 s; a 16-token request: drafts 8 offered / 8 accepted, 110.9 ms decode), errors, quit: all ok",
+  "replay": "2/13 against the demo path's records (report): MTP-on needs its own records (ADR-018), next",
+  "serving_r6_unchanged": "smoke-resident-k at 5f04e05f: R6, replay 13/13",
+  "raw": "strata-data/probes/p1/smoke-mtp-{a,b}.*, smoke-resident-k.* (queues 113-114)"
  }
 }
