@@ -303,5 +303,14 @@
   "greedy_same_run": "16 tokens in 127.1 ms = 7.9 ms/token",
   "thermal": "start below 50 C, max 62.4 C, AICLK median 1350.0 MHz",
   "raw": "strata-data/probes/p1/smoke-resident-e.* (queue85)"
+ },
+ "chip_split_in_serving": {
+  "what": "the R4.3d chip-split in the R6 serving build (1e48ff1f: hub exchange buffer and leader exchange areas in the L1 arena, +12,608 B; resident_env RESIDENT_QSA_CHIPSPLIT=1), checked through the engine with tt/resident/r6_cs_ab.py: the serving run-config started twice, split on then off, one greedy request after a long prompt each",
+  "l1_margin": "smoke-kcb45: the serving config started at KCB 45 (13,312 B less worker L1 than the default 32) with the demo's 131K + levers warm pass: READY, replay 13/13; so the +12,608 B arena fits at KCB 32",
+  "serving_smoke_1e48ff1f": "start (READY 131008), resident replay 13/13 identical, bitexact ok, quit ok (smoke-resident-g; its greedy/records phases compare with the BF16 checkpoint's records, which a pack never matches)",
+  "ab_33K": "prompt 33,000 tokens (8,250 complete blocks at the first step): 34 tokens each, ended by end-of-sequence, identical; decode 12.53 ms/token split on vs 12.85 off",
+  "ab_120K": "prompt 120,000 tokens: 63 tokens each, ended by end-of-sequence, identical; decode 12.14 ms/token split on vs 13.0 off (-0.86 ms); prefill 56.8 s (2,114 tok/s)",
+  "thermal": "each A/B started below 50 C; max 68.0 C (33K), 71.4 C (120K); AICLK median 1350 MHz",
+  "raw": "strata-data/probes/p1/{smoke-kcb45,smoke-resident-g,cs-ab-33000,cs-ab-120000}.* (queues 87, 89, 90, 92)"
  }
 }
