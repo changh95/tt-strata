@@ -360,5 +360,12 @@
   "thermal": "start below 50 C, max 66.0 C, AICLK median 1350 MHz",
   "smoke": "smoke-resident-h at the same HEAD: start, replay 13/13, bitexact, quit ok",
   "raw": "strata-data/probes/p1/s13-resident.*, smoke-resident-h.* (queues 98-99)"
+ },
+ "r71_qsa_2row": {
+  "dense_r71q": "8a6f10af, P0 1000, 11 steps: row-0 argmax = reference = 1-row model 11/11; with the MoE (r71q-moe) 9/11 against both (the 1-row model is 9/11 against the reference too)",
+  "sparse_r71s_pair": "5cefeb8a, P0 4089, 11 steps incl. p % 4 == 2 and the 128 boundary at p = 4095: row-0 argmax = 1-row model 11/11; both rows' top-512 lists equal on all chips and ascending, overlap with the reference's own selection 0.992-0.998, row 1's list equals the next step's row 0 list",
+  "sparse_r71s_far": "P0 30719 (~7,680 complete blocks), 3 steps: argmax = reference = 1-row model, lists equal on all chips, overlap 0.988-0.994",
+  "serving": "smoke-resident-i at 5cefeb8a: replay 13/13",
+  "raw": "strata-data/probes/p1/r0/r71q-*, r71s-*, smoke-resident-{h,i}.* (queues 98, 100)"
  }
 }
