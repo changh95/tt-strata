@@ -29,10 +29,14 @@ constexpr uint32_t kCombineWords = 3;                             // combine uni
 constexpr uint32_t kXRowBytes = kHt * 32 * 2;                     // one ROW_MAJOR bf16 x row: 5,120
 constexpr uint32_t kXQuarterTiles = 20;                           // gate/up gathers and tilizes x a quarter row (640 columns) at a time
 constexpr uint32_t kXQuarterBytes = kXQuarterTiles * 32 * 2;      // 1,280 per row
-constexpr uint32_t kContribRowBytes = kHt * 32 * 2;               // a contribution row: 2,560 bf16 = 5,120 B (one page)
 constexpr uint32_t kRoleOutBytes = kW2RoleTiles * 32 * 2;         // a role's 320 output values of one row: 640
-constexpr uint32_t kCombineTiles = 16;                            // combine chunk: 512 columns
-constexpr uint32_t kCombineRowBytes = kCombineTiles * 32 * 2;     // 1,024
+// The contribution buffer in (row tile, role) blocks (docs/tt/prefill-rp1-slab-moe.md §16): block (g, role) holds the 32 gathered rows
+// of row tile g for the role's 320 output columns, row-major [32, 320] bf16, 20,480 B, one DRAM page: phase B writes a slot with one
+// write and phase C reads a row's 640 B from it. Its page is g * 8 + (role + g) mod 8, so a role's blocks sit in all 8 banks.
+constexpr uint32_t kContribBlockBytes = 32 * kRoleOutBytes;       // 20,480
+inline uint32_t contrib_page(uint32_t g, uint32_t role) { return g * kRing + ((role + g) & (kRing - 1)); }
+constexpr uint32_t kCombineTiles = kW2RoleTiles;                  // combine chunk: one role's 320 columns (10 tiles)
+constexpr uint32_t kCombineRowBytes = kCombineTiles * 32 * 2;     // 640
 constexpr uint32_t kMaxPlanes = 10;                               // top-10: at most 10 local slots per token
 
 // The kernels' probes (named compile-time arg "probe", 0 in normal runs; tt/tools/slab_check.py times them to find a phase's bound):

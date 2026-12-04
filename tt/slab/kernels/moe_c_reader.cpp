@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
-// tt-strata P1 RP1 slab MoE, phase C (combine), reader. Per unit (row tile rt, chunk ch, planes P), see tt/slab/moe_work.py: the token
+// tt-strata P1 RP1 slab MoE, phase C (combine), reader. Per unit (row tile rt, role ch, planes P), see tt/slab/moe_work.py: the token
 // table's page for rt (per token: its local slot count, then the gathered rows of its local slots in slot order), then P planes, each the
-// 32 tokens' 1,024 B (512 columns from 512 ch) of their p-th local slot's contribution row (ROW_MAJOR [G * 32, 2560], page per row), or
-// a zeroed L1 run for a token with fewer slots; pushed as a fixed 10-plane slot (160 tiles' worth).
-// APIs: as moe_a_reader.cpp.
+// 32 tokens' 640 B (the role's 320 columns) of their p-th local slot's contribution row q: 640 B at row q % 32 of the contribution block
+// (q / 32, ch) (moe_common.hpp contrib_page), or a zeroed L1 run for a token with fewer slots; pushed as a fixed 10-plane slot (100
+// tiles' worth). rd_mode 2: the reads alternate between NOC 0 and NOC 1 (the core's writer issues no reads); otherwise the reader's NOC.
+// APIs: as moe_a_reader.cpp; noc_async_read (src, dst, size, noc) and noc_async_read_barrier (noc), tt_metal/hw/inc/api/dataflow/
+// dataflow_api.h:547 / :1921; InterleavedAddrGen::get_noc_addr (id, offset, noc), tt_metal/hw/inc/internal/dataflow/
+// dataflow_api_addrgen.h:292; get_noc_addr (l1 addr, noc), :272.
 // Runtime args: 0 the core's list slot. Common runtime args: 0 list tensor, 1 token table, 2 contribution buffer.
 #include "api/dataflow/dataflow_api.h"
 #include "moe_common.hpp"
@@ -12,15 +15,17 @@ using namespace slab;
 
 constexpr uint32_t cb_list = 0, cb_planes = 1, cb_scratch = 2;
 constexpr uint32_t list_bytes = get_named_compile_time_arg_val("list_bytes");
+constexpr bool kTwoNoc = get_named_compile_time_arg_val("rd_mode") == 2;
 constexpr uint32_t kTokPageBytes = 32 * kTokWords * 4;                // 2,048
-constexpr uint32_t kPlaneBytes = 32 * kCombineRowBytes;               // 32,768
-constexpr uint32_t kPlaneSlot = kMaxPlanes * kCombineTiles;           // 160 tiles
+constexpr uint32_t kPlaneBytes = 32 * kCombineRowBytes;               // 20,480
+constexpr uint32_t kPlaneSlot = kMaxPlanes * kCombineTiles;           // 100 tiles
+inline uint8_t rd_noc(uint32_t i) { return (kTwoNoc && (i & 1)) ? (noc_index == 0 ? 1 : 0) : noc_index; }
 
 void kernel_main() {
     const uint32_t slot = get_arg_val<uint32_t>(0);
     const InterleavedAddrGen<true> lists{.bank_base_address = get_common_arg_val<uint32_t>(0), .page_size = list_bytes};
     const InterleavedAddrGen<true> toks{.bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = kTokPageBytes};
-    const InterleavedAddrGen<true> contrib{.bank_base_address = get_common_arg_val<uint32_t>(2), .page_size = kContribRowBytes};
+    const InterleavedAddrGen<true> contrib{.bank_base_address = get_common_arg_val<uint32_t>(2), .page_size = kContribBlockBytes};
 
     cb_reserve_back(cb_list, 1);
     const uint32_t list_l1 = get_write_ptr(cb_list);
@@ -51,12 +56,21 @@ void kernel_main() {
         for (uint32_t p = 0; p < planes; p++) {
             for (uint32_t r = 0; r < 32; r++) {
                 const uint32_t count = tab[r * kTokWords];
-                const uint64_t src = p < count ? contrib.get_noc_addr(tab[r * kTokWords + 1 + p], ch * kCombineRowBytes)
-                                               : get_noc_addr(zero_l1);
-                noc_async_read(src, base + p * kPlaneBytes + r * kCombineRowBytes, kCombineRowBytes);
+                const uint8_t noc = rd_noc(r);
+                uint64_t src;
+                if (p < count) {
+                    const uint32_t q = tab[r * kTokWords + 1 + p];
+                    src = contrib.get_noc_addr(contrib_page(q / 32, ch), (q % 32) * kCombineRowBytes, noc);
+                } else {
+                    src = get_noc_addr(zero_l1, noc);
+                }
+                noc_async_read(src, base + p * kPlaneBytes + r * kCombineRowBytes, kCombineRowBytes, noc);
             }
         }
-        noc_async_read_barrier();
+        noc_async_read_barrier(noc_index);
+        if constexpr (kTwoNoc) {
+            noc_async_read_barrier(noc_index == 0 ? 1 : 0);
+        }
         cb_push_back(cb_planes, kPlaneSlot);
     }
 }

@@ -184,8 +184,8 @@ def test_the_programs_carry_the_knobs(monkeypatch):
     x = FakeTensor([1, 1, R, 2560], "bfloat16", "TILE_LAYOUT")
     w01, w2 = FakeTensor([8, 1, 128, 10, 320, 128], "bfloat4_b"), FakeTensor([8, 1, 128, 5, 320, 128], "bfloat4_b")
     comp = struct.unpack("<I", struct.pack("<f", W.SCORE_COMP))[0]
-    for fidelity, kw, want in (("LoFi", {}, (1, 0, comp, 2, 11520, 0)), ("HiFi3", {}, (1, 0, 0, 2, 11520, 0)),
-                               ("LoFi", {"role_rot": False, "probe": 3, "rd_mode": 0, "rd_pkt": 5760, "wr_noc2": 1}, (0, 3, comp, 0, 5760, 1))):
+    for fidelity, kw, want in (("LoFi", {}, (1, 0, comp, 2, 11520, 1)), ("HiFi3", {}, (1, 0, 0, 2, 11520, 1)),
+                               ("LoFi", {"role_rot": False, "probe": 3, "rd_mode": 0, "rd_pkt": 5760, "wr_noc2": 0}, (0, 3, comp, 0, 5760, 0))):
         t.calls.clear()
         moe = SM.SlabMoe(mesh, R, [4, 0, 2, 6, 7, 3, 5, 1], fidelity=fidelity, **kw)
         moe.plan(ind, sc)
@@ -325,3 +325,26 @@ def test_the_byte_calibration_and_rates_variants():
     for f in ("moe_a_writer.cpp", "moe_b_writer.cpp"):
         src = (KDIR / f).read_text()
         assert 'get_named_compile_time_arg_val("wr_noc2")' in src and "kProbeNoWrites" in src, f
+
+
+def test_the_contribution_blocks_and_their_readback():
+    """Phase B writes each (row tile, role) block [32, 320] whole into page g * 8 + (role + g) mod 8 of the contribution buffer
+    (moe_common.hpp contrib_page); moe.contrib_rows turns the device's pages back into the logical rows; phase C reads a row's role piece
+    at row q % 32 of block (q / 32, role). The C units are one role each (8 chunks of 10 tiles), and the kernels' constants agree."""
+    from slab import moe as SM
+    src = (KDIR / "moe_common.hpp").read_text()
+    assert "return g * kRing + ((role + g) & (kRing - 1));" in src and "kCombineTiles = kW2RoleTiles;" in src
+    G = 5
+    logical = torch.arange(G * 32 * 2560, dtype=torch.float32).reshape(G * 32, 2560)
+    pages = torch.zeros(G * 8, 32 * 320)
+    for g in range(G):
+        for role in range(8):
+            pages[g * 8 + (role + g) % 8] = logical[g * 32:(g + 1) * 32, role * 320:(role + 1) * 320].reshape(-1)
+    assert torch.equal(SM.contrib_rows(pages), logical)
+    assert torch.equal(SM.contrib_rows(torch.cat([pages, torch.zeros(16, 32 * 320)]), G), logical)
+    q, role = 77, 5                                             # C's read of row q, role 5: block (2, 5), row 13
+    page = pages[(q // 32) * 8 + (role + q // 32) % 8].reshape(32, 320)
+    assert torch.equal(page[q % 32], logical[q, role * 320:(role + 1) * 320])
+    assert W.C_TILES == 10 and W.C_CHUNKS == 8
+    for f in ("moe_b_writer.cpp", "moe_c_reader.cpp"):
+        assert "contrib_page(" in (KDIR / f).read_text(), f

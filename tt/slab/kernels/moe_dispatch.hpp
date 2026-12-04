@@ -19,7 +19,8 @@ namespace dispatch {
 constexpr uint32_t kExperts = 128;                // local experts per chip
 constexpr uint32_t kTopK = 10;
 constexpr uint32_t kRoles = 8;
-constexpr uint32_t kChunks = 5;                   // combine chunks of 16 output tiles
+constexpr uint32_t kChunks = 8;                   // combine chunks: one role's 10 output tiles each (moe_common.hpp kCombineTiles)
+constexpr uint32_t kCombinePlaneBytes = 32 * 320 * 2;   // a combine plane: 32 rows x 320 bf16 (moe_work.CombineUnit.nbytes)
 constexpr uint32_t kMaxWords = 6;
 constexpr uint32_t kRoleTiles[kRoles] = {3, 2, 3, 2, 3, 2, 3, 2};
 constexpr uint32_t kStripBlocks[kRoles] = {12, 8, 12, 8, 12, 8, 12, 8};
@@ -267,7 +268,7 @@ inline uint32_t combine_units(const uint32_t* tile_max, uint32_t row_tiles, cons
     uint32_t n = 0;
     for (uint32_t rt = 0; rt < row_tiles; rt++) {
         const uint32_t planes = tile_max[rt] ? tile_max[rt] : 1;
-        const uint32_t cost = (planes + 1) * 32768 / r.core_bpns + r.unit_ns;
+        const uint32_t cost = (planes + 1) * kCombinePlaneBytes / r.core_bpns + r.unit_ns;
         for (uint32_t ch = 0; ch < kChunks; ch++) {
             Unit& u = out[n++];
             u.w[0] = rt;

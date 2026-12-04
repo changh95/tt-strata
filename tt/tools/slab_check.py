@@ -474,7 +474,8 @@ def chip_report(ttnn, moe, chip: int, experts: dict | None, x, partial_dev, demo
     exact = W.mirror(plan, x, experts)
     real = model["real"]
     a_dev = one_chip(ttnn, moe.a, chip).reshape(-1, INTER)[:rows]
-    c_dev = one_chip(ttnn, moe.contrib, chip).reshape(-1, HIDDEN)[:rows]
+    from slab.moe import contrib_rows
+    c_dev = contrib_rows(one_chip(ttnn, moe.contrib, chip), plan.tiles)
     rep["a_vs_model"] = stats(a_dev, model["a"])
     rep["contrib_vs_model"] = stats(c_dev[real], model["contrib"][real])
     rep["partial_vs_model"] = stats(got, model["partial"])
