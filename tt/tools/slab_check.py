@@ -69,7 +69,8 @@ MODEL_PCC, MODEL_REL = 0.99999, 4e-3   # the kernels against the CPU model of th
 DEMO_PCC = 0.999                       # ours against the demo's partial: a wrong row, expert or slot falls far below
 HANG_EXIT = 4                          # the watchdog's exit code: a device step did not finish in its budget (reset the chips)
 STEP_BUDGET_S = 300                    # a first run (JIT compiles included) or one timing trace
-VARIANTS = {                           # name: SlabMoe attributes; phases A and B timed with them
+KNOBS = ("role_rot", "probe", "rd_mode", "rd_pkt")    # the SlabMoe attributes a variant may set (moe.py's knobs)
+VARIANTS = {                           # name: SlabMoe attributes; phases A and B timed with them (or an inline "k=v:k=v" spec of KNOBS)
     "rot0": {"role_rot": False},
     "nomath": {"probe": 1},
     "noreads": {"probe": 2},
@@ -204,18 +205,40 @@ def time_ours(ttnn, mesh, moe, x, w01, w2, reps: int, log=print, guard: MissGuar
     return out
 
 
-def time_variants(ttnn, mesh, moe, x, w01, w2, reps: int, names, log=print, guard: MissGuard | None = None) -> dict:
-    """Phases A and B with each variant's knobs (VARIANTS): warmed (compiled) with misses allowed, then timed. The knobs are put back
-    after each; a variant's error is reported, not raised. The probes leave garbage in the scratch and the partial: run them last."""
+def variant_knobs(name: str) -> dict:
+    """A variant's SlabMoe attributes: a VARIANTS name, or an inline spec "k=v:k=v" over KNOBS (integers), e.g. "rd_mode=2:probe=1"."""
+    if name in VARIANTS:
+        return dict(VARIANTS[name])
+    knobs = {}
+    for item in name.split(":"):
+        k, eq, v = item.partition("=")
+        if not eq or k not in KNOBS:
+            raise ValueError(f"variant {name!r}: want a name of {sorted(VARIANTS)} or k=v:k=v over {KNOBS}")
+        knobs[k] = int(v)
+    return knobs
+
+
+def time_variants(ttnn, mesh, moe, x, w01, w2, reps: int, names, log=print, guard: MissGuard | None = None, ref: list | None = None) -> dict:
+    """Phases A and B with each variant's knobs (variant_knobs): warmed (compiled) with misses allowed, then timed. The knobs are put back
+    after each; a variant's error is reported, not raised. The probes leave garbage in the scratch and the partial: run them last. A
+    variant without a probe (a read path, the rotation) computes the real partial: with `ref` (the default's partial per chip) its
+    partial must be equal bit for bit (equal_default), since a read path or a role order changes no element's arithmetic."""
+    import torch
     out = {}
     for name in names:
-        knobs = VARIANTS[name]
+        knobs = variant_knobs(name)
         saved = {k: getattr(moe, k) for k in knobs}
+        real = not knobs.get("probe", 0)
         try:
             for k, v in knobs.items():
                 setattr(moe, k, v)
-            first_run(ttnn, mesh, moe, x, w01, w2, log, phases="AB")
+            first_run(ttnn, mesh, moe, x, w01, w2, log, phases="ABC" if real and ref is not None else "AB")
+            equal = None
+            if real and ref is not None:
+                equal = all(torch.equal(g, r) for g, r in zip(per_chip(ttnn, moe.partial), ref))
             out[name] = time_ours(ttnn, mesh, moe, x, w01, w2, reps, log, guard, sets=("A", "B"))
+            if equal is not None:
+                out[name]["equal_default"] = equal
         except Exception as e:                                       # noqa: BLE001
             out[name] = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
         finally:
@@ -445,9 +468,11 @@ def upload_experts(ttnn, mesh, experts: list[dict], E: int):
 
 def variant_names(ns) -> list[str]:
     names = [v for v in ns.variants.split(",") if v]
-    unknown = set(names) - set(VARIANTS)
-    if unknown:
-        raise SystemExit(f"unknown --variants {sorted(unknown)}; known: {sorted(VARIANTS)}")
+    for v in names:
+        try:
+            variant_knobs(v)
+        except ValueError as e:
+            raise SystemExit(f"--variants: {e}") from None
     return names
 
 
@@ -502,7 +527,7 @@ def run_synthetic(ns, ens, log) -> dict:
         report["ms"] = time_ours(ttnn, mesh, moe, xt, w01, w2, ns.reps, log, guard, routing=dispatch_routing)
         report["gbps"] = phase_rates(report["chips"], report["ms"])
         log(json.dumps({"ms": report["ms"], "gbps": report["gbps"]}))
-        report["ms_variants"] = time_variants(ttnn, mesh, moe, xt, w01, w2, ns.reps, variant_names(ns), log, guard)
+        report["ms_variants"] = time_variants(ttnn, mesh, moe, xt, w01, w2, ns.reps, variant_names(ns), log, guard, dev)
         report["bounds"] = bounds(report["ms"], report["ms_variants"])
         report["calibrated"] = calibrate(ttnn, mesh, moe, xt, w01, w2, ns.reps, dev, report["ms_variants"], log, guard, routing, ns.dispatch)
         moe.close()
@@ -628,7 +653,8 @@ def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe
     report["verdict_ms"] = {"pass": report["ms"]["ours"]["total"] <= EXIT_MS, "ms": report["ms"]["ours"]["total"], "limit": EXIT_MS}
     report["gbps"] = phase_rates(report["chips"], report["ms"]["ours"])
     log(json.dumps({"ms": report["ms"], "gbps": report["gbps"]}))
-    report["ms_variants"] = time_variants(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, variant_names(ns), log, guard)
+    report["ms_variants"] = time_variants(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, variant_names(ns), log, guard,
+                                         dev)
     report["bounds"] = bounds(report["ms"]["ours"], report["ms_variants"])
     report["calibrated"] = calibrate(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, dev, report["ms_variants"], log, guard,
                                      tap_routing, ns.dispatch)
@@ -670,7 +696,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--also-mt-a", default="4", help="moe: other --mt-a values to check against the demo and time after the main check")
     ap.add_argument("--dispatch", default="device", choices=("device", "host"),
                     help="the tables and lists: built on the device from the routing (compared with the host's), or uploaded from the host")
-    ap.add_argument("--variants", default=",".join(VARIANTS), help=f"phase A and B timing variants after the main timing ({', '.join(VARIANTS)}; empty: none)")
+    ap.add_argument("--variants", default=",".join(VARIANTS),
+                    help=f"phase A and B timing variants after the main timing: names ({', '.join(VARIANTS)}) or inline specs k=v:k=v over "
+                         f"{', '.join(KNOBS)}; empty: none")
     ns = ap.parse_args(own)
     ns.engine_argv = engine_argv
     variant_names(ns)

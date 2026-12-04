@@ -38,8 +38,11 @@ constexpr uint32_t kMaxPlanes = 10;                               // top-10: at 
 // The kernels' probes (named compile-time arg "probe", 0 in normal runs; tt/tools/slab_check.py times them to find a phase's bound):
 // kProbeNoMath: the compute does no FPU or SFPU work (no tilize, matmul, silu, products), only the circular-buffer handshakes and
 // the packs; kProbeNoReads: the reader issues no DRAM reads of weights or activations (it reserves and pushes the same slots).
+// kProbeNoWReads (phases A and B): no weight reads only; kProbeNoXReads: no activation reads only (x in A, the a tiles in B).
 constexpr uint32_t kProbeNoMath = 1;
 constexpr uint32_t kProbeNoReads = 2;
+constexpr uint32_t kProbeNoXReads = 4;
+constexpr uint32_t kProbeNoWReads = 8;
 
 // The i-th role a unit's three kernels run, of its run [lo, hi), and the core's rotation. Role r's weights sit in DRAM bank ring_order[r]
 // for every expert, so if every core walked its roles from lo, all cores would read one bank at a time (on real routing every phase A

@@ -11,7 +11,9 @@
 //      before step 2, so that it overlaps the previous unit's compute. The roles run in the unit's order (moe_common.hpp unit_role: with
 //      role_rot a core starts at role_lo + role_rotation(slot) mod the run's length, so the cores spread their strip reads over the 8
 //      banks).
-// probe (moe_common.hpp): with kProbeNoReads the strips and x are not read (the slots are pushed as they are), for timing only.
+// probe (moe_common.hpp): kProbeNoReads skips the strips' and x's reads, kProbeNoWReads the strips', kProbeNoXReads x's (the slots are
+// pushed as they are), for timing only. rd_mode / rd_pkt choose the read path (moe_read.hpp); with rd_mode 1 or 2 the first strip is
+// waited for after x, so it is in flight while x is read.
 // The core's list page (cb_list) is read first and pushed once; the compute and the writer read it, nobody pops it.
 // APIs (tt-metal pinned tree): InterleavedAddrGen, tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:281-303;
 // get_noc_addr_from_bank_id<true>, :516; get_noc_addr(l1 addr), :272; noc_async_read, tt_metal/hw/inc/api/dataflow/dataflow_api.h:547;
@@ -20,6 +22,7 @@
 // Runtime args: 0 the core's list slot. Common runtime args: 0 list tensor, 1 rows table, 2 x (ROW_MAJOR), 3 packed w0_w1 (addresses).
 #include "api/dataflow/dataflow_api.h"
 #include "moe_common.hpp"
+#include "moe_read.hpp"
 
 using namespace slab;
 
@@ -27,25 +30,42 @@ constexpr uint32_t cb_list = 0, cb_stage = 1, cb_score = 4, cb_w = 3, cb_scratch
 constexpr uint32_t mt_max = get_named_compile_time_arg_val("mt_max");
 constexpr uint32_t role_rot = get_named_compile_time_arg_val("role_rot");
 constexpr uint32_t probe = get_named_compile_time_arg_val("probe");
-constexpr bool kReads = (probe & kProbeNoReads) == 0;
+constexpr bool kWReads = (probe & (kProbeNoReads | kProbeNoWReads)) == 0;
+constexpr bool kXReads = (probe & (kProbeNoReads | kProbeNoXReads)) == 0;
+constexpr uint32_t rd_mode = get_named_compile_time_arg_val("rd_mode");
+using R = Reads<rd_mode, get_named_compile_time_arg_val("rd_pkt")>;
 constexpr uint32_t list_bytes = get_named_compile_time_arg_val("list_bytes");
 constexpr uint32_t bank[kRing] = {
     get_named_compile_time_arg_val("bank0"), get_named_compile_time_arg_val("bank1"), get_named_compile_time_arg_val("bank2"),
     get_named_compile_time_arg_val("bank3"), get_named_compile_time_arg_val("bank4"), get_named_compile_time_arg_val("bank5"),
     get_named_compile_time_arg_val("bank6"), get_named_compile_time_arg_val("bank7")};
 
-// a role's gate/up strip into one cb_w slot
-inline void push_strip(uint32_t w01, uint32_t e, uint32_t role) {
+// a role's gate/up strip into the next cb_w slot: issue (reserving the slot), then wait and push. The strip's blocks are two
+// contiguous runs (an even role: its shard's blocks 0-9 and its neighbour's 0-1; an odd role: blocks 2-9), each read as one run.
+inline void issue_strip(uint32_t w01, uint32_t e, uint32_t role) {
     cb_reserve_back(cb_w, kW01StripTiles);
     const uint32_t dst = get_write_ptr(cb_w);
-    if constexpr (kReads) {
-        for (uint32_t i = 0; i < w01_strip_blocks(role); i++) {
+    if constexpr (kWReads) {
+        uint32_t i = 0;
+        while (i < w01_strip_blocks(role)) {
             uint32_t shard, block;
             w01_strip_block(role, i, shard, block);
-            const uint64_t src = get_noc_addr_from_bank_id<true>(bank[shard], w01 + e * kW01BankBytes + block * kBlockBytes);
-            noc_async_read(src, dst + i * kBlockBytes, kBlockBytes);
+            uint32_t n = 1;                                  // the run: the next blocks in the same shard, consecutive
+            for (uint32_t s2, b2; i + n < w01_strip_blocks(role); n++) {
+                w01_strip_block(role, i + n, s2, b2);
+                if (s2 != shard || b2 != block + n) {
+                    break;
+                }
+            }
+            R::weights(bank[shard], w01 + e * kW01BankBytes + block * kBlockBytes, dst + i * kBlockBytes, n * kBlockBytes);
+            i += n;
         }
-        noc_async_read_barrier();
+    }
+}
+
+inline void finish_strip() {
+    if constexpr (kWReads) {
+        R::weights_wait();
     }
     cb_push_back(cb_w, kW01StripTiles);
 }
@@ -57,6 +77,7 @@ void kernel_main() {
     const InterleavedAddrGen<true> rows{.bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = kRowsWords * 4};
     const InterleavedAddrGen<true> xs{.bank_base_address = get_common_arg_val<uint32_t>(2), .page_size = kXRowBytes};
     const uint32_t w01 = get_common_arg_val<uint32_t>(3);
+    R::begin();
 
     cb_reserve_back(cb_list, 1);
     const uint32_t list_l1 = get_write_ptr(cb_list);
@@ -83,21 +104,27 @@ void kernel_main() {
         }
         noc_async_read_barrier();
         // the first role's strip ahead of x: it overlaps the previous unit's compute (exactly one ahead: cb_w has two slots and the
-        // compute takes x before any strip, so a second one ahead could wait for a slot the compute frees only after x)
-        push_strip(w01, e, unit_role(role_lo, role_hi, 0, rot));
+        // compute takes x before any strip, so a second one ahead could wait for a slot the compute frees only after x). Version 0's path
+        // (rd_mode 0) waits for it before x; with transaction ids it is waited for after x and the scores.
+        issue_strip(w01, e, unit_role(role_lo, role_hi, 0, rot));
+        if constexpr (rd_mode == 0) {
+            finish_strip();
+        }
 
         for (uint32_t rt = 0; rt < mt; rt++) {
             for (uint32_t q = 0; q < 4; q++) {
                 cb_reserve_back(cb_stage, kXQuarterTiles);
                 const uint32_t dst = get_write_ptr(cb_stage);
-                if constexpr (kReads) {
+                if constexpr (kXReads) {
+                    R::act_begin();
                     for (uint32_t r = 0; r < 32; r++) {
                         const bool real = rt * 32 + r < nvalid;
-                        const uint64_t src = real ? xs.get_noc_addr(tab[rt * kRowsWords + r * kRowEntryWords], q * kXQuarterBytes)
-                                                  : get_noc_addr(zero_l1);
-                        noc_async_read(src, dst + r * kXQuarterBytes, kXQuarterBytes);
+                        const uint8_t noc = R::act_noc(r);
+                        const uint64_t src = real ? xs.get_noc_addr(tab[rt * kRowsWords + r * kRowEntryWords], q * kXQuarterBytes, noc)
+                                                  : get_noc_addr(zero_l1, noc);
+                        R::act(src, dst + r * kXQuarterBytes, kXQuarterBytes, noc);
                     }
-                    noc_async_read_barrier();
+                    R::act_wait();
                 }
                 cb_push_back(cb_stage, kXQuarterTiles);
             }
@@ -119,9 +146,15 @@ void kernel_main() {
             }
         }
         cb_push_back(cb_score, mt_max);
+        if constexpr (rd_mode != 0) {
+            finish_strip();
+        }
 
         for (uint32_t i = 1; i < role_hi - role_lo; i++) {
-            push_strip(w01, e, unit_role(role_lo, role_hi, i, rot));
+            issue_strip(w01, e, unit_role(role_lo, role_hi, i, rot));
+            finish_strip();
         }
+        R::end();                                            // the next unit's table reads are plain reads
     }
+    R::end();
 }

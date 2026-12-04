@@ -184,7 +184,8 @@ def test_the_programs_carry_the_knobs(monkeypatch):
     x = FakeTensor([1, 1, R, 2560], "bfloat16", "TILE_LAYOUT")
     w01, w2 = FakeTensor([8, 1, 128, 10, 320, 128], "bfloat4_b"), FakeTensor([8, 1, 128, 5, 320, 128], "bfloat4_b")
     comp = struct.unpack("<I", struct.pack("<f", W.SCORE_COMP))[0]
-    for fidelity, kw, want in (("LoFi", {}, (1, 0, comp)), ("HiFi3", {}, (1, 0, 0)), ("LoFi", {"role_rot": False, "probe": 3}, (0, 3, comp))):
+    for fidelity, kw, want in (("LoFi", {}, (1, 0, comp, 0, 5760)), ("HiFi3", {}, (1, 0, 0, 0, 5760)),
+                               ("LoFi", {"role_rot": False, "probe": 3, "rd_mode": 2, "rd_pkt": 11520}, (0, 3, comp, 2, 11520))):
         t.calls.clear()
         moe = SM.SlabMoe(mesh, R, [4, 0, 2, 6, 7, 3, 5, 1], fidelity=fidelity, **kw)
         moe.plan(ind, sc)
@@ -194,7 +195,7 @@ def test_the_programs_carry_the_knobs(monkeypatch):
         for program, phase in ((pa, "a"), (pb, "b")):
             for k in program.kernels:
                 named = dict(k.named_compile_time_args)
-                assert (named["role_rot"], named["probe"]) == want[:2]
+                assert (named["role_rot"], named["probe"], named["rd_mode"], named["rd_pkt"]) == want[:2] + want[3:]
                 if phase == "a":
                     assert named["score_comp"] == want[2]
                 per_core = sorted(v[0] for col in k.runtime_args.values() for v in col.values())
@@ -237,3 +238,49 @@ def test_the_calibrated_schedule_balances_phase_b_on_real_routing():
     after = max(W.tile_matmuls(p)["B"]["max"] for p in cal)
     mean = max(W.tile_matmuls(p)["B"]["mean"] for p in cal)
     assert before >= 2 * mean and after <= 1.4 * mean
+
+
+def test_inline_variant_specs():
+    assert S.variant_knobs("nomath") == {"probe": 1}
+    assert S.variant_knobs("rd_mode=2:rd_pkt=11520:probe=1") == {"rd_mode": 2, "rd_pkt": 11520, "probe": 1}
+    for bad in ("rd_mode", "speed=3", "bogus"):
+        with pytest.raises(ValueError):
+            S.variant_knobs(bad)
+    S.variant_names(types.SimpleNamespace(variants="rot0,rd_mode=1:probe=1"))
+    with pytest.raises(SystemExit):
+        S.variant_names(types.SimpleNamespace(variants="rd_mode=1:speed=2"))
+
+
+def test_a_real_variant_must_equal_the_default_partial():
+    mesh = FakeMesh()
+    guard = S.MissGuard(mesh, engine_forbids=False)
+    state = {"partial": None}
+    tt = types.SimpleNamespace(
+        synchronize_device=lambda m: None, begin_trace_capture=lambda m, cq_id: 7, end_trace_capture=lambda m, t, cq_id: None,
+        execute_trace=lambda m, t, cq_id, blocking: None, release_trace=lambda m, t: None,
+        get_device_tensors=lambda t: t, to_torch=lambda d: d)
+    ref = [torch.ones(4), torch.zeros(4)]
+
+    class Moe:
+        role_rot, probe, rd_mode, rd_pkt, x_rm = True, 0, 0, 5760, None
+        partial = None
+
+        def run(self, x, w01, w2, phases, routing=None):
+            if "C" in phases:                                 # mode 2 is "broken" here: a different partial
+                self.partial = [r + (1 if self.rd_mode == 2 else 0) for r in ref]
+    moe = Moe()
+    out = S.time_variants(tt, mesh, moe, "x", "w01", "w2", 2, ["rd_mode=1", "rd_mode=2", "rd_mode=2:probe=1"], lambda m: None, guard, ref)
+    assert out["rd_mode=1"]["equal_default"] is True and out["rd_mode=2"]["equal_default"] is False
+    assert "equal_default" not in out["rd_mode=2:probe=1"] and moe.rd_mode == 0
+
+
+def test_the_a_and_b_writers_issue_no_noc_reads():
+    """Two-NOC readers (rd_mode 2) own both NOCs' read counters: the writers on the same cores must issue no reads (incident
+    2026-12-03 (3)); the read paths live in the readers' header only."""
+    for f in ("moe_a_writer.cpp", "moe_b_writer.cpp"):
+        src = (KDIR / f).read_text()
+        assert "noc_async_read" not in src and "moe_read.hpp" not in src, f
+    for f in ("moe_a_reader.cpp", "moe_b_reader.cpp"):
+        src = (KDIR / f).read_text()
+        assert '#include "moe_read.hpp"' in src and "R::begin();" in src and src.rstrip().endswith("R::end();\n}".rstrip()), f
+    assert "noc_async_read" not in (KDIR / "moe_common.hpp").read_text()          # (included by the compute kernels)

@@ -396,3 +396,32 @@ Per phase, the design's estimate (`moe_work.summary`, chip 0's bytes at 400 GB/s
    - the calibrated schedule, and `mt_a` 4.
 
    The go/no-go for 2a is `ms.ours.total` (or `calibrated.ms.total`) against 1.3 ms, with `verdict_accuracy`.
+
+## 12. Run 2 and the read paths (2026-12-04)
+
+**Run 2** (queue132, `strata-data/probes/p1/rp1f-{syn,hifi3,moe}/`), layer 24's real slab of code-review-4000-r0:
+- Accuracy, per chip: ours against the oracle rel 0.0051-0.0052, PCC 0.99999; the demo's 0.057-0.060, PCC 0.99955; ours against the
+  demo's PCC 0.99954; without the score compensation 0.0092. The synthetic case: 0.0059 (LoFi), 0.0029 (HiFi3, 1.78 ms against 1.46).
+- Time: 2.25 ms per layer against the demo stream's 6.41. Per phase:
+
+| Phase | MB (worst chip) | ms | GB/s | Rotation off | nomath | noreads | floor |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| A | 308 | 1.479 | 208 | 1.631 | 1.344 | 0.253 | 0.061 |
+| B | 159 | 0.597 | 267 | 0.670 | 0.563 | 0.263 | 0.211 |
+
+  X 0.070, C 0.172 (231 GB/s). The calibrated schedule: 2.24 ms. `mt_a` 4 does not fit inside the serving engine: its circular buffers
+  would end at 1,468,608 B, above an L1 buffer at 1,392,512 B (the resident's), so phase A has about 90 KB of L1 left at most.
+- So A and B are bound by their data movement, not their compute, and they read at 230-280 GB/s, against the 384-424 GB/s of the
+  resident's streamers (48-53 GB/s per bank; `qb2-regen-lessons.md` L5).
+
+**The read paths** (`kernels/moe_read.hpp`, named compile-time args `rd_mode`, `rd_pkt`; default 0, the run-2 path):
+- 0: `noc_async_read` per contiguous run on the reader's NOC (NOC 1); one barrier per strip.
+- 1: one-packet reads of `rd_pkt` bytes with a preset state, on transaction ids: the weights under one id, the activations under another,
+  so a unit's first strip stays in flight while its x rows (A) or a tiles (B) are read.
+- 2: as 1, the packets alternating between NOC 0 and NOC 1, as the resident's streamers read. A bank has a different endpoint per NOC
+  (`tt_metal/soc_descriptors/blackhole_140_arch.yaml:11-36`), so this uses two endpoints and both NOCs' links. The A and B writers issue
+  no NOC reads (the rule after incident 3; `tt/tests/test_slab_rp1_fixes.py` checks it).
+- The probes now also split the reads: `kProbeNoXReads` (4: no activation reads) and `kProbeNoWReads` (8: no weight reads).
+- `slab_check --variants` takes inline specs (`rd_mode=2:rd_pkt=11520:probe=1`). A variant without a probe computes the real partial,
+  which must equal the default's bit for bit (`equal_default`).
+- `rp1-readpath.sh` measures them: nomath across the read paths, its split into weights and activations, and the real runs.
