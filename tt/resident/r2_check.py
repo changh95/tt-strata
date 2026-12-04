@@ -2184,7 +2184,9 @@ def timing_model(mesh, ns, hc_on: bool, kind: str = "shared", lm: int = 0, ple: 
         moe = router_inputs(mesh, [pm.layer(int(L)) for L in ns.pack_layers.split(",")], M.live_ring_order(mesh), None)
         w = dict(w, mlp=[])
     else:
-        routes = fixed_routes(layers, ns.E, seed=4)
+        # (P1 R7 probe, --loads: the experts per chip of every layer's fixed record, e.g. 3,3,2,2 — rotated a chip per layer; default the
+        # rotating mix of r3_check.fixed_routes, busiest chip ~4)
+        routes = fixed_routes(layers, ns.E, seed=4, loads=parse_loads(getattr(ns, "loads", None), layers))
         _, moe = moe_inputs(mesh, ns.copies, ns.E, routes, shared=True)
         w = dict(w, mlp=[])
     hc = dict(grs=grs, final=dict(fn_hc.gr_device(_rand_gr_w(99)), inject=False), ple=rand_ple() if ple else None) if hc_on else None
@@ -2193,14 +2195,39 @@ def timing_model(mesh, ns, hc_on: bool, kind: str = "shared", lm: int = 0, ple: 
     return model, xs, ref
 
 
+def parse_loads(spec, layers: int):
+    """--loads "a,b,c,d": every layer's experts per chip (at most 10 in all), the pattern rotated by one chip a layer (each chip as
+    often the busiest); None / "": fixed_routes' default mix"""
+    if not spec:
+        return None
+    pat = [int(v) for v in spec.split(",")]
+    assert len(pat) == 4 and sum(pat) <= 10 and min(pat) >= 0, f"--loads: 4 counts, at most 10 in all: {spec}"
+    return [pat[l % 4:] + pat[:l % 4] for l in range(layers)]
+
+
 def timing(ns) -> dict:
-    """r3_check timing --shared's skeleton with the hyper-connections (random GRs), or without (--no-hc)."""
+    """r3_check timing --shared's skeleton with the hyper-connections (random GRs), or without (--no-hc). P1 R7 probes: --rows 2 times
+    the 2-row verify step (R1's MLP, --mlp r1: no routing, so the HC marks of hc_timeline are compiled; streamer_compute.cpp hc_mark);
+    --loads fixes the experts per chip of the MoE skeleton (the balanced-MoE measurement: every chip's routed bytes alike)."""
     from r3_check import time_model
     layers = ns.n_layers
-    res = dict(mode="timing", layers=layers, hc=not ns.no_hc, gr_copies=ns.gr_copies, router=ns.router, ple=ns.ple, lm_head=ns.lm_head)
+    rows = getattr(ns, "rows", 1)
+    kind = "router" if ns.router else getattr(ns, "mlp", "shared")
+    assert rows == 1 or kind == "r1", "timing --rows 2: with --mlp r1 (the MoE skeleton's fixed records are 1-row)"
+    res = dict(mode="timing", layers=layers, hc=not ns.no_hc, gr_copies=ns.gr_copies, router=ns.router, ple=ns.ple, lm_head=ns.lm_head,
+               rows=rows, mlp=kind, loads=getattr(ns, "loads", None))
     with session(ns) as mesh:
-        model, xs, ref = timing_model(mesh, ns, not ns.no_hc, "router" if ns.router else "shared", lm=ns.lm_head, ple=ns.ple)
-        out = time_model(mesh, model, xs, ref, layers, ns)
+        model, xs, ref = timing_model(mesh, ns, not ns.no_hc, kind, lm=ns.lm_head, ple=ns.ple, verify=2 if rows == 2 else 0)
+        # (2 rows: the verify step's rows [x, x'] at [p, p + 1], every step from the committed state)
+        token = (lambda x: model.token_state(torch.stack([x.reshape(-1), x.reshape(-1).flip(0)]), [ref.pos, ref.pos + 1], ring=0, slot=0)) \
+            if rows == 2 else None
+        out = time_model(mesh, model, xs, ref, layers, ns, token=token)
+        if ns.timeline and "timeline" not in out:  # (no MoE, --mlp r1: the ticks from the readers' span of the last step, as moe_timeline)
+            from r3_check import moe_timeline
+            import ttnn
+            model.step(token(xs[0]) if token is not None else model.token_state(xs[0], ref.pos))
+            ttnn.synchronize_device(mesh)
+            out["timeline"] = dict(tick_us=moe_timeline(model, layers, out["step_ms"])["tick_us"])
         res.update(out)
         if ns.timeline and not ns.no_hc:
             res["hc_timeline"] = hc_timeline(model, layers, out["timeline"]["tick_us"], ple=ns.ple)
@@ -2354,6 +2381,9 @@ def main(argv=None) -> int:
     ap.add_argument("--pack-layers", default="24", help="host-build router-*: the pack layers of the MoE copies")
     ap.add_argument("--grid-x", type=int, default=11, help="host-build / --fake: the fake mesh's logical grid width")
     ap.add_argument("--router", action="store_true", help="timing: R2 D4, the pack layers' router on device (r3_check timing --router's skeleton)")
+    ap.add_argument("--mlp", default="shared", choices=("shared", "r1"),
+                    help="timing: the MLP half — the MoE skeleton (fixed records, the shared expert) or R1's padded SwiGLU (no routing; --rows 2)")
+    ap.add_argument("--loads", default="", help="timing, MoE skeleton: every layer's experts per chip, e.g. 3,3,2,2 (rotated a chip a layer)")
     ap.add_argument("--moe", action="store_true", help="verify2: R7.1(b), the layers' real MoE on the 2 rows (router on device, routed experts)")
     ap.add_argument("--taps", action="store_true", help="verify2: the hub taps layer --tap-layer's rounds on both models (verify_round_checks)")
     ap.add_argument("--alone", action="store_true", help="verify2: the verify model only (no 1-row model beside it: no bit-equality check)")

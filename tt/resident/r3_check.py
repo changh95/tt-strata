@@ -621,11 +621,12 @@ def routing_breakdown(model, layers: int, tick_us: float) -> dict:
     return out
 
 
-def time_model(mesh, model, xs, ref, layers, ns) -> dict:
+def time_model(mesh, model, xs, ref, layers, ns, token=None) -> dict:
     """Traced step time: two eager steps first (every program compiled and in the program cache: a trace records only cached
-    programs), then the capture (capture_trace_safely), replays, and the trace released in a finally."""
+    programs), then the capture (capture_trace_safely), replays, and the trace released in a finally. token(x): the host token
+    state of x (default: model.token_state(x, ref.pos); r2_check timing --rows 2 builds a 2-row one)."""
     import ttnn
-    toks = [model.token_state(x, ref.pos) for x in xs[:4]]
+    toks = [token(x) if token is not None else model.token_state(x, ref.pos) for x in xs[:4]]
     for t in toks[:2]:                             # warm-up
         model.step(t)
     ttnn.synchronize_device(mesh)
