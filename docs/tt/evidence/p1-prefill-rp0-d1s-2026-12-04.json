@@ -1,0 +1,751 @@
+{
+ "date": "2026-12-04",
+ "stage": "P1 RP0 D1 again (d1s), on the serving prefill: slab MoE (RP1) and slab QSA (RP3a) drop-ins",
+ "tools": "tt/tools/decode_profile.py --device-profiler --block-labels --drain-each-replay; tt/tools/prefill_blocks.py analyze (95430fc4: the slab MoE's calls as their own block, the equal-span tie by call depth); probes/p1/rp0/rp0-d1s.sh aea08df0, queue165",
+ "method": "code-review-32000-r0, 32,055 tokens: 15 slabs of 2048 rows, 1024, 512 and the padded 2048. The profiler run: the serving prefill (slab forms 2048 / 1024 / 512, --prefill-moe slab, --prefill-qsa slab, the serving env) with rp0-d1d's decode settings (the demo's decode, MTP 4: the resident's programs leave 2,192 B of kernel config buffer at KCB 40 and the profiler grows every kernel; the prefill is the same driver). The profiler drained before every slab replay. Kernel ms are device kernel time per op of one slab replay (device 0), summed by the demo call that dispatched each op. The host run: the serving config itself (resident-mtp, KCB 40), no profiler.",
+ "slabs": {
+  "request": 1,
+  "slabs": 15,
+  "complete": 15,
+  "mean_slab_ms": 555.1,
+  "per_slab_kernel_ms": [
+   [
+    0,
+    529.0
+   ],
+   [
+    2048,
+    535.3
+   ],
+   [
+    4096,
+    537.9
+   ],
+   [
+    6144,
+    541.7
+   ],
+   [
+    8192,
+    545.6
+   ],
+   [
+    10240,
+    551.9
+   ],
+   [
+    12288,
+    554.9
+   ],
+   [
+    14336,
+    558.3
+   ],
+   [
+    16384,
+    556.0
+   ],
+   [
+    18432,
+    560.6
+   ],
+   [
+    20480,
+    566.1
+   ],
+   [
+    22528,
+    567.4
+   ],
+   [
+    24576,
+    573.6
+   ],
+   [
+    26624,
+    575.9
+   ],
+   [
+    30208,
+    572.0
+   ]
+  ],
+  "rp0_d1d_mean_slab_ms": 877.5
+ },
+ "blocks_ms": {
+  "P 0": {
+   "kernel_ms": 529.0,
+   "ops": 11779,
+   "labelled_share": 0.9949,
+   "blocks": {
+    "moe.slab": 83.4,
+    "moe.reduce": 30.5,
+    "moe.router_shared": 28.5,
+    "hc": 119.2,
+    "qsa.slab": 18.7,
+    "qsa.attention": 2.0,
+    "qsa.indexer": 71.5,
+    "qsa.proj": 20.9,
+    "qsa.cache_write": 1.4,
+    "gdn": 93.2,
+    "ple": 36.0,
+    "mtp": 19.1,
+    "outside": 4.5
+   },
+   "rp0_d1d": {
+    "kernel_ms": 834.1,
+    "blocks": {
+     "moe.compute": 157.6,
+     "moe.combine": 131.4,
+     "moe.reduce": 49.8,
+     "moe.router_shared": 28.6,
+     "hc": 119.6,
+     "qsa.attention": 90.3,
+     "qsa.indexer": 72.3,
+     "qsa.proj": 20.4,
+     "qsa.cache_write": 1.4,
+     "gdn": 92.7,
+     "ple": 36.0,
+     "mtp": 29.5,
+     "outside": 4.6
+    }
+   }
+  },
+  "P 30208 (near 30K)": {
+   "kernel_ms": 572.0,
+   "ops": 11713,
+   "labelled_share": 0.9949,
+   "blocks": {
+    "moe.slab": 85.8,
+    "moe.reduce": 27.7,
+    "moe.router_shared": 28.6,
+    "hc": 119.2,
+    "qsa.slab": 57.0,
+    "qsa.attention": 2.0,
+    "qsa.indexer": 71.5,
+    "qsa.proj": 21.2,
+    "qsa.cache_write": 1.4,
+    "gdn": 94.0,
+    "ple": 37.2,
+    "mtp": 21.9,
+    "outside": 4.5
+   },
+   "rp0_d1d": {
+    "kernel_ms": 882.7,
+    "blocks": {
+     "moe.compute": 159.0,
+     "moe.combine": 131.5,
+     "moe.reduce": 43.6,
+     "moe.router_shared": 28.6,
+     "hc": 119.6,
+     "qsa.attention": 136.5,
+     "qsa.indexer": 72.4,
+     "qsa.proj": 20.4,
+     "qsa.cache_write": 1.4,
+     "gdn": 94.0,
+     "ple": 37.3,
+     "mtp": 33.9,
+     "outside": 4.5
+    }
+   }
+  }
+ },
+ "categories_ms": {
+  "P 0": {
+   "collective": 123.0,
+   "layout": 114.1,
+   "generic": 109.4,
+   "eltwise": 69.9,
+   "matmul": 57.3,
+   "attention": 21.1,
+   "reduce": 17.6,
+   "norm": 16.2,
+   "other": 0.4
+  },
+  "P 30208 (near 30K)": {
+   "generic": 152.7,
+   "collective": 120.3,
+   "layout": 113.2,
+   "eltwise": 71.6,
+   "matmul": 58.8,
+   "attention": 21.1,
+   "reduce": 17.6,
+   "norm": 16.2,
+   "other": 0.4
+  }
+ },
+ "block_category_ms_near_30k": {
+  "outside": {
+   "eltwise": 3.2,
+   "layout": 0.6,
+   "other": 0.2,
+   "collective": 0.4
+  },
+  "hc": {
+   "norm": 9.5,
+   "collective": 27.2,
+   "layout": 28.0,
+   "eltwise": 32.7,
+   "matmul": 14.9,
+   "reduce": 6.9
+  },
+  "gdn": {
+   "collective": 14.7,
+   "layout": 39.6,
+   "matmul": 17.3,
+   "eltwise": 13.9,
+   "attention": 7.6,
+   "norm": 0.8
+  },
+  "moe.reduce": {
+   "collective": 24.3,
+   "eltwise": 3.4
+  },
+  "moe.router_shared": {
+   "layout": 4.3,
+   "matmul": 14.8,
+   "norm": 1.5,
+   "reduce": 4.1,
+   "eltwise": 3.9
+  },
+  "moe.slab": {
+   "generic": 83.1,
+   "layout": 2.7
+  },
+  "ple": {
+   "layout": 11.4,
+   "collective": 13.1,
+   "matmul": 2.0,
+   "norm": 3.1,
+   "eltwise": 6.5,
+   "reduce": 1.1
+  },
+  "qsa.proj": {
+   "collective": 7.9,
+   "layout": 4.8,
+   "matmul": 7.5,
+   "norm": 0.6,
+   "attention": 0.4
+  },
+  "qsa.cache_write": {
+   "layout": 0.5,
+   "matmul": 0.6,
+   "norm": 0.1,
+   "attention": 0.2
+  },
+  "qsa.indexer": {
+   "layout": 15.6,
+   "attention": 11.8,
+   "collective": 27.4,
+   "generic": 6.4,
+   "reduce": 4.9,
+   "eltwise": 5.4
+  },
+  "qsa.slab": {
+   "layout": 0.3,
+   "generic": 56.7
+  },
+  "qsa.attention": {
+   "eltwise": 1.1,
+   "layout": 0.9
+  },
+  "mtp": {
+   "eltwise": 1.5,
+   "layout": 4.5,
+   "other": 0.2,
+   "collective": 5.3,
+   "norm": 0.5,
+   "matmul": 1.7,
+   "reduce": 0.6,
+   "attention": 1.0,
+   "generic": 6.6
+  }
+ },
+ "op_breakdown_near_30k": {
+  "hc": {
+   "ms": 119.2,
+   "ops": 2880,
+   "by_op": {
+    "AllGather": [
+     27.2,
+     192
+    ],
+    "BinaryNg": [
+     25.1,
+     480
+    ],
+    "Matmul": [
+     14.9,
+     192
+    ],
+    "Slice": [
+     12.4,
+     864
+    ],
+    "Concat": [
+     10.6,
+     192
+    ],
+    "Unary": [
+     7.6,
+     192
+    ],
+    "FastReduceNC": [
+     6.9,
+     192
+    ],
+    "LayerNormPostAllGather": [
+     6.0,
+     96
+    ],
+    "LayerNormPreAllGather": [
+     3.5,
+     96
+    ],
+    "Copy": [
+     2.3,
+     192
+    ]
+   }
+  },
+  "gdn": {
+   "ms": 94.0,
+   "ops": 2412,
+   "by_op": {
+    "Matmul": [
+     17.3,
+     108
+    ],
+    "Slice": [
+     11.0,
+     900
+    ],
+    "Tilize": [
+     10.9,
+     108
+    ],
+    "ReduceScatter": [
+     7.9,
+     36
+    ],
+    "ChunkGdn": [
+     7.6,
+     36
+    ],
+    "AllGather": [
+     6.9,
+     36
+    ],
+    "Copy": [
+     6.4,
+     252
+    ],
+    "Ternary": [
+     5.9,
+     108
+    ],
+    "ConcatCodegen": [
+     5.5,
+     108
+    ],
+    "BinaryNg": [
+     4.9,
+     252
+    ]
+   }
+  },
+  "qsa.indexer": {
+   "ms": 71.5,
+   "ops": 2664,
+   "by_op": {
+    "AllGather": [
+     27.4,
+     48
+    ],
+    "IndexerScore": [
+     11.8,
+     768
+    ],
+    "GenericOp": [
+     6.4,
+     48
+    ],
+    "BinaryNg": [
+     5.1,
+     36
+    ],
+    "TopkLargeIndices": [
+     4.9,
+     48
+    ],
+    "Permute": [
+     4.6,
+     24
+    ],
+    "Slice": [
+     4.1,
+     1548
+    ],
+    "Concat": [
+     2.4,
+     48
+    ],
+    "ConcatCodegen": [
+     2.4,
+     36
+    ],
+    "ReshapeCodegen": [
+     2.1,
+     48
+    ]
+   }
+  },
+  "ple": {
+   "ms": 37.2,
+   "ops": 939,
+   "by_op": {
+    "AllGather": [
+     13.1,
+     96
+    ],
+    "BinaryNg": [
+     4.5,
+     150
+    ],
+    "FillPad": [
+     2.7,
+     64
+    ],
+    "Typecast": [
+     2.4,
+     32
+    ],
+    "LayerNormPostAllGather": [
+     2.0,
+     48
+    ],
+    "Matmul": [
+     2.0,
+     32
+    ],
+    "Slice": [
+     1.2,
+     116
+    ],
+    "Ternary": [
+     1.2,
+     48
+    ],
+    "LayerNormPreAllGather": [
+     1.1,
+     48
+    ],
+    "CloneOperation": [
+     1.1,
+     16
+    ]
+   }
+  },
+  "moe.slab": {
+   "ms": 85.8,
+   "ops": 240,
+   "by_op": {
+    "GenericOp": [
+     83.1,
+     192
+    ],
+    "UntilizeCodegen": [
+     2.7,
+     48
+    ]
+   }
+  },
+  "qsa.slab": {
+   "ms": 57.0,
+   "ops": 24,
+   "by_op": {
+    "GenericOp": [
+     56.7,
+     12
+    ],
+    "Copy": [
+     0.3,
+     12
+    ]
+   }
+  },
+  "moe.reduce": {
+   "ms": 27.7,
+   "ops": 144,
+   "by_op": {
+    "ReduceScatterMinimalAsync": [
+     15.0,
+     48
+    ],
+    "AllGather": [
+     9.2,
+     48
+    ],
+    "BinaryNg": [
+     3.4,
+     48
+    ]
+   }
+  },
+  "moe.router_shared": {
+   "ms": 28.6,
+   "ops": 1152,
+   "by_op": {
+    "Matmul": [
+     14.8,
+     192
+    ],
+    "TopK": [
+     4.0,
+     48
+    ],
+    "BinaryNg": [
+     3.5,
+     144
+    ],
+    "Softmax": [
+     1.5,
+     48
+    ],
+    "Typecast": [
+     1.4,
+     144
+    ],
+    "Copy": [
+     1.1,
+     144
+    ],
+    "UntilizeWithUnpadding": [
+     1.0,
+     96
+    ],
+    "Slice": [
+     0.4,
+     96
+    ],
+    "FillPad": [
+     0.4,
+     48
+    ],
+    "Unary": [
+     0.4,
+     96
+    ]
+   }
+  },
+  "qsa.proj": {
+   "ms": 21.2,
+   "ops": 528,
+   "by_op": {
+    "Matmul": [
+     7.5,
+     60
+    ],
+    "ReduceScatter": [
+     5.6,
+     12
+    ],
+    "AllGather": [
+     2.3,
+     12
+    ],
+    "Slice": [
+     1.6,
+     240
+    ],
+    "Typecast": [
+     1.3,
+     24
+    ],
+    "Concat": [
+     1.1,
+     60
+    ],
+    "Copy": [
+     0.9,
+     48
+    ],
+    "LayerNorm": [
+     0.6,
+     36
+    ],
+    "RotaryEmbeddingHf": [
+     0.4,
+     36
+    ]
+   }
+  },
+  "mtp": {
+   "ms": 21.9,
+   "ops": 418,
+   "by_op": {
+    "GenericOp": [
+     6.6,
+     9
+    ],
+    "AllGather": [
+     4.4,
+     15
+    ],
+    "Matmul": [
+     1.7,
+     21
+    ],
+    "BinaryNg": [
+     1.2,
+     21
+    ],
+    "IndexerScore": [
+     1.0,
+     64
+    ],
+    "Slice": [
+     1.0,
+     177
+    ],
+    "ReshapeCodegen": [
+     0.9,
+     7
+    ],
+    "Transpose": [
+     0.8,
+     2
+    ],
+    "ReduceScatter": [
+     0.6,
+     2
+    ],
+    "Concat": [
+     0.6,
+     17
+    ]
+   }
+  }
+ },
+ "collectives_by_block_near_30k": {
+  "outside": 0.4,
+  "hc": 27.2,
+  "gdn": 14.7,
+  "moe.reduce": 24.3,
+  "ple": 13.1,
+  "qsa.proj": 7.9,
+  "qsa.indexer": 27.4,
+  "mtp": 5.3
+ },
+ "host_split": {
+  "config": "run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa.json (the serving default)",
+  "start_s": 180.7,
+  "prompt_tokens": 32055,
+  "info": {
+   "replay": "pass",
+   "prefill_moe": "slab.moe:routed_partial",
+   "prefill_qsa": "slab.qsa:attention_rows",
+   "decode": "resident-mtp"
+  },
+  "requests": [
+   {
+    "prefill_s": 9.2274,
+    "wall_ms": 9144.2,
+    "handoff_ms": 642.5,
+    "slab_rows": 32256,
+    "slab_sizes": [
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     1024,
+     512,
+     2048
+    ],
+    "ms_per_2048_rows": 539.8,
+    "slab_prepare_ms_median": 40.2,
+    "slab_upload_ms_median": 1.76,
+    "slab_wait_ms": [
+     0.1,
+     457.9,
+     487.7,
+     499.6,
+     500.4,
+     502.4,
+     506.9,
+     516.3,
+     524.0,
+     520.4,
+     525.9,
+     532.0,
+     537.0,
+     556.8,
+     566.3,
+     319.1,
+     241.4
+    ],
+    "after_driver_ms": 83.19
+   },
+   {
+    "prefill_s": 9.228,
+    "wall_ms": 9145.4,
+    "handoff_ms": 642.9,
+    "slab_rows": 32256,
+    "slab_sizes": [
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     2048,
+     1024,
+     512,
+     2048
+    ],
+    "ms_per_2048_rows": 539.8,
+    "slab_prepare_ms_median": 40.5,
+    "slab_upload_ms_median": 1.68,
+    "slab_wait_ms": [
+     0.1,
+     456.6,
+     492.5,
+     503.9,
+     505.7,
+     508.4,
+     507.8,
+     519.5,
+     523.8,
+     520.9,
+     526.6,
+     529.8,
+     529.5,
+     553.7,
+     566.6,
+     313.7,
+     241.4
+    ],
+    "after_driver_ms": 82.578
+   }
+  ],
+  "reading": "32,055 tokens in 9.23 s (3,473 tok/s), 540 ms per 2048 rows; the host's slab prepare (about 40 ms) overlaps the device, which is busy throughout: wall per slab is about the kernel sum."
+ },
+ "reading": "A 2048-row slab is 529 ms of device kernel time at P 0 and 572 near 30K (rp0-d1d, the demo's slab: 834 / 883). The slab MoE takes 83-86 ms where the demo's compute + combine took 289-291; the slab QSA 19-57 where sparse_sdpa took 90-137. What is left: hc 119, gdn 94, the indexer 71.5, our MoE 86, PLE 37, the MoE's router / shared 29 and reduce 28, our QSA 57, qsa.proj 21, mtp 22. By category near 30K: generic (ours) 153, collective 120, layout 113, eltwise 72, matmul 59."
+}
