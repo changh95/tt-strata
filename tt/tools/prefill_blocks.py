@@ -57,6 +57,7 @@ WRAPS = [
     ("ttnn.qsa", "Qwen38TTNNQSA", "_main_projection_rows", "qsa.proj"),
     ("ttnn.qsa", "Qwen38TTNNQSA", "_write_packed_kv_chunk", "qsa.cache_write"),
     ("ttnn.qsa", "Qwen38TTNNQSA", "_sparse_value_attention_rows", "qsa.attention"),
+    ("ttnn.qsa", "Qwen38TTNNQSA", "_slab_qsa_hook_rows", "qsa.slab"),                  # qsa.py:6016, tt/patches/p1-slab-qsa (RP3a)
     ("ttnn.qsa", "Qwen38TTNNQSA", "_project_output_rows", "qsa.out_proj"),
     ("ttnn.moe", "Qwen38TTNNMoE", "forward", "moe"),                                     # moe.py:1750
     ("ttnn.moe", "Qwen38TTNNMoE", "_all_gather_hidden", "moe.gather"),
@@ -66,6 +67,7 @@ WRAPS = [
     ("ttnn.moe", "Qwen38TTNNMoE", "_routed_local_sum", "moe.routed"),
     ("ttnn.moe", "Qwen38TTNNMoE", "_routed_partial", "moe.routed"),
     ("ttnn.moe", "Qwen38TTNNMoE", "_moe_compute", "moe.compute"),                        # moe.py:890
+    ("ttnn.moe", "Qwen38TTNNMoE", "_routed_partial_hook", "moe.slab"),                   # moe.py:1512, tt/patches/p1-slab-moe (RP1)
     ("ttnn.mtp_v2", "Qwen38TTNNMTPChunkExtension", "forward_slab_rows", "mtp"),          # mtp_v2.py:3144 (the MTP layer's slab rows)
     ("ttnn.mtp_v2", "Qwen38TTNNMTPChunkExtension", "forward_chunk_rows", "mtp"),         # its 32- and 128-row chunks
 ]
@@ -78,10 +80,11 @@ BLOCK_OF_LABEL = {
     "qsa.cache_write": "qsa.cache_write", "qsa.indexer": "qsa.indexer", "qsa.attention": "qsa.attention",
     "moe": "moe.reduce", "moe.gather": "moe.reduce", "moe.router": "moe.router_shared", "moe.shared": "moe.router_shared",
     "moe.routed": "moe.combine", "moe.compute": "moe.compute",
+    "moe.slab": "moe.slab", "qsa.slab": "qsa.slab",            # the serving drop-ins' calls (RP1's slab MoE, RP3a's slab QSA)
     "layer": "layer.other",
 }
-BLOCK_ORDER = ("moe.compute", "moe.combine", "moe.reduce", "moe.router_shared", "hc", "qsa.attention", "qsa.indexer", "qsa.proj", "qsa.cache_write",
-               "qsa.other", "gdn", "ple", "mtp", "layer.other", "outside")
+BLOCK_ORDER = ("moe.slab", "moe.compute", "moe.combine", "moe.reduce", "moe.router_shared", "hc", "qsa.slab", "qsa.attention", "qsa.indexer",
+               "qsa.proj", "qsa.cache_write", "qsa.other", "gdn", "ple", "mtp", "layer.other", "outside")
 
 _LAYOUT = ("Slice", "Concat", "Tilize", "Untilize", "Transpose", "Permute", "Reshape", "Typecast", "Copy", "Clone", "Pad", "FillPad",
            "ShardedToInterleaved", "InterleavedToSharded", "Repeat", "MeshPartition")

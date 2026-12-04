@@ -126,6 +126,12 @@ def test_the_labeler_records_nested_calls_roles_captures_and_replays():
     assert labels[7] == "L3:r2048/moe" and labels[8] == "L3:r2048/moe/moe.compute" and labels[13] == "L3:r2048"
     assert [B.block_of(l) for l in labels] == ["hc"] * 7 + ["moe.reduce", "moe.compute"] + ["moe.reduce"] * 4 + ["layer.other"] + ["hc"] * 3
     assert idx.label(99) is None and idx.label(ids.n) is None and B.block_of(None) == "outside"
+    # the serving drop-ins' own calls (RP1 slab MoE, RP3a slab QSA) are blocks of their own; what their callers do around them stays
+    assert B.block_of("L3:r2048/moe/moe.routed/moe.slab") == "moe.slab" and B.block_of("L3:r2048/moe/moe.routed") == "moe.combine"
+    assert B.block_of("L3:r2048/qsa/qsa.attention/qsa.slab") == "qsa.slab" and B.block_of("L3:r2048/qsa/qsa.attention") == "qsa.attention"
+    assert B.BLOCK_ORDER.index("moe.slab") < B.BLOCK_ORDER.index("moe.compute") and "qsa.slab" in B.BLOCK_ORDER
+    wrapped = {(c, m): lab for _mod, c, m, lab in B.WRAPS}
+    assert wrapped[("Qwen38TTNNMoE", "_routed_partial_hook")] == "moe.slab" and wrapped[("Qwen38TTNNQSA", "_slab_qsa_hook_rows")] == "qsa.slab"
 
 
 def test_analyze_splits_each_session_by_block_and_finds_the_requests_and_positions():
