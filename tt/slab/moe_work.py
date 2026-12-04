@@ -41,6 +41,14 @@ TOK_WORDS = 16                 # token-table words per token
 X_ROW_BYTES = HIDDEN * 2
 A_TILE_BYTES = 2048
 UNIT_WORDS = {"A": 5, "B": 5, "C": 3}
+# LoFi (and HiFi2) feed the FPU's SrcB operand (in0: x in phase A, a in phase B) with its hidden bit and 6 mantissa bits, truncated toward
+# zero (tt-metal tech_reports/matrix_engine/matrix_engine.md:64-71); the bf4 weights in SrcA are exact. For log-uniform mantissas the
+# dropped bit costs 2^-8 / (2 ln 2) = 0.282% of the operand on average. A contribution meets three such products (G x through silu, U x,
+# the down projection), so phase A multiplies the score by SCORE_COMP: the systematic part of the error goes, the random part stays
+# (docs/tt/prefill-rp1-slab-moe.md §11; the CPU model reproduces the first device run's errors to 3%).
+LOFI_TRUNC_MEAN = 2.0 ** -8 / (2.0 * math.log(2.0))
+SCORE_COMP = (1.0 - LOFI_TRUNC_MEAN) ** -3
+TRUNCATING_FIDELITIES = ("LoFi", "HiFi2")      # HiFi3 and HiFi4 add the pass over SrcB's low bits: exact bf16 x bf4 products
 
 
 @dataclasses.dataclass(frozen=True)
@@ -53,9 +61,11 @@ class Rates:
     core_gbps: float = 25.0
     core_tflops: float = 1.5
     unit_us: float = 2.0
+    a_tflops: float | None = None      # phase A's and B's own compute rates, when measured (slab_check's calibrated schedule)
+    b_tflops: float | None = None
 
-    def us(self, nbytes: float, flops: float, cores: int = 0) -> float:
-        return max(nbytes / (self.core_gbps * 1e9) * 1e6, flops / (self.core_tflops * 1e12) * 1e6) + self.unit_us
+    def us(self, nbytes: float, flops: float, cores: int = 0, tflops: float | None = None) -> float:
+        return max(nbytes / (self.core_gbps * 1e9) * 1e6, flops / ((tflops or self.core_tflops) * 1e12) * 1e6) + self.unit_us
 
     def floor_us(self, nbytes: float) -> float:
         return nbytes / (self.chip_gbps * 1e9) * 1e6
@@ -79,7 +89,7 @@ class GateUpUnit:
 
     def cost(self, rates: Rates, cores: int) -> float:
         flops = 2.0 * self.mt * TILE * HIDDEN * 2 * TILE * sum(L.ROLE_TILES[r] for r in range(self.role_lo, self.role_hi))
-        return rates.us(self.nbytes(), flops, cores)
+        return rates.us(self.nbytes(), flops, cores, rates.a_tflops)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -99,7 +109,7 @@ class DownUnit:
 
     def cost(self, rates: Rates, cores: int) -> float:
         flops = 2.0 * self.mt * TILE * INTER * L.W2_ROLE_TILES * TILE * (self.role_hi - self.role_lo)
-        return rates.us(self.nbytes(), flops, cores)
+        return rates.us(self.nbytes(), flops, cores, rates.b_tflops)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -280,19 +290,30 @@ def check_cover(plan: ChipPlan) -> None:
         raise AssertionError("phase C units do not cover every row tile and chunk exactly once")
 
 
-def mirror(plan: ChipPlan, x, experts: dict, round_bf16: bool = True) -> dict:
+def srcb_lofi(t):
+    """A SrcB operand as LoFi and HiFi2 multiply it: the hidden bit and the 6 top mantissa bits, truncated toward zero (the fp32 pattern's
+    low 17 bits cleared)."""
+    import torch
+    return (t.float().contiguous().view(torch.int32) & -(1 << 17)).view(torch.float32)
+
+
+def mirror(plan: ChipPlan, x, experts: dict, round_bf16: bool = True, srcb_trunc: bool = False, score_scale: float = 1.0) -> dict:
     """The chip's partial computed unit by unit as the kernels do: a (bf16 scratch), the contributions (bf16), the combine (fp32 sum in
-    slot order, bf16 out). `experts[e]` = (gate_up [1280, 2560], down [2560, 640]) of local expert e. Exact fp32 products (the device's
-    LoFi products differ by its fidelity)."""
+    slot order, bf16 out). `experts[e]` = (gate_up [1280, 2560], down [2560, 640]) of local expert e. Exact fp32 products, or with
+    `srcb_trunc` the products of LoFi / HiFi2 (srcb_lofi on x and on a: the device's arithmetic); `score_scale` the kernels' score
+    compensation (SCORE_COMP, or 1.0 when off). The packer's fp32 -> bf16 rounds to nearest (the first device run: a model with
+    truncation instead is 30% off its errors)."""
     import torch
     import torch.nn.functional as F
     rnd = (lambda t: t.bfloat16().float()) if round_bf16 else (lambda t: t)    # noqa: E731
+    sb = srcb_lofi if srcb_trunc else (lambda t: t)                            # noqa: E731
     P = plan.tiles * TILE
     tok = torch.tensor(plan.row_token, dtype=torch.int64)
     real = tok != PAD
-    score = torch.tensor([_bits_to_float(b) for b in plan.row_score_bits])
+    score = torch.tensor([_bits_to_float(b) for b in plan.row_score_bits]) * torch.tensor(score_scale, dtype=torch.float32)
     xg = torch.zeros(P, HIDDEN)
     xg[real] = rnd(x.float())[tok[real]]
+    xg = sb(xg)
     a = torch.zeros(P, INTER)
     for units in plan.a:
         for u in units:
@@ -304,13 +325,14 @@ def mirror(plan: ChipPlan, x, experts: dict, round_bf16: bool = True) -> dict:
                 ux = F.linear(xg[rows], gate_up[INTER + cols])
                 a[rows, cols[0]: cols[-1] + 1] = rnd(F.silu(gx) * ux * score[rows, None])
     contrib = torch.zeros(P, HIDDEN)
+    a_in = sb(a)
     for units in plan.b:
         for u in units:
             rows = slice(u.g0 * TILE, (u.g0 + u.mt) * TILE)
             down = experts[u.expert][1].float()
             for role in range(u.role_lo, u.role_hi):
                 cols = slice(role * L.W2_ROLE_TILES * TILE, (role + 1) * L.W2_ROLE_TILES * TILE)
-                y = rnd(F.linear(a[rows], down[cols]))
+                y = rnd(F.linear(a_in[rows], down[cols]))
                 contrib[rows, cols] = torch.where(real[rows, None], y, torch.zeros(()))
     out = torch.zeros(plan.rows, HIDDEN)
     for t, rows in enumerate(plan.tok_rows):
@@ -326,10 +348,31 @@ def _bits_to_float(b: int) -> float:
     return struct.unpack("<f", struct.pack("<I", (b & 0xFFFF) << 16))[0]
 
 
+TILE_MATMUL_FLOPS = 2 * TILE ** 3
+
+
+def tile_matmuls(plan: ChipPlan) -> dict:
+    """Per phase A and B, the busiest core's and the mean core's 32 x 32 x 32 tile products (A: 2 x 80 per row tile and intermediate
+    tile; B: 20 x 10 per row tile and role)."""
+    a = [sum(u.mt * sum(L.ROLE_TILES[r] for r in range(u.role_lo, u.role_hi)) * 2 * (HIDDEN // TILE) for u in units) for units in plan.a]
+    b = [sum(u.mt * (u.role_hi - u.role_lo) * (INTER // TILE) * L.W2_ROLE_TILES for u in units) for units in plan.b]
+    return {"A": {"max": max(a), "mean": round(sum(a) / len(a))}, "B": {"max": max(b), "mean": round(sum(b) / len(b))}}
+
+
+def calibrated(rates: Rates, plans: Sequence[ChipPlan], compute_ms: dict) -> Rates:
+    """The rates with phase A's and B's compute rates measured: `compute_ms` = the phases' time without DRAM reads (slab_check's
+    noreads probe), set by the busiest core of the busiest chip; each phase's rate = that core's tile products over the time."""
+    out = {}
+    for ph, key in (("A", "a_tflops"), ("B", "b_tflops")):
+        busiest = max(tile_matmuls(p)[ph]["max"] for p in plans)
+        out[key] = round(busiest * TILE_MATMUL_FLOPS / (compute_ms[ph] * 1e-3) / 1e12, 3)
+    return dataclasses.replace(rates, **out)
+
+
 def summary(plan: ChipPlan, cores: int, rates: Rates | None = None) -> dict:
     """Units, the busiest core's modelled time and the phase's bytes (for slab_check's report next to the measured times)."""
     rates = rates or Rates()
-    out = {"pairs": sum(len(r) for r in plan.tok_rows), "row_tiles": plan.tiles}
+    out = {"pairs": sum(len(r) for r in plan.tok_rows), "row_tiles": plan.tiles, "tile_matmuls": tile_matmuls(plan)}
     total = rates.floor_us(2 * plan.rows * X_ROW_BYTES)          # the untilize of x (read and write)
     out["X"] = {"mb": round(2 * plan.rows * X_ROW_BYTES / 1e6, 1), "estimate_us": round(total, 1)}
     for name, per_core in (("A", plan.a), ("B", plan.b), ("C", plan.c)):

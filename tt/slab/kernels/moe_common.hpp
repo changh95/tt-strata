@@ -34,6 +34,22 @@ constexpr uint32_t kCombineTiles = 16;                            // combine chu
 constexpr uint32_t kCombineRowBytes = kCombineTiles * 32 * 2;     // 1,024
 constexpr uint32_t kMaxPlanes = 10;                               // top-10: at most 10 local slots per token
 
+// The kernels' probes (named compile-time arg "probe", 0 in normal runs; tt/tools/slab_check.py times them to find a phase's bound):
+// kProbeNoMath: the compute does no FPU or SFPU work (no tilize, matmul, silu, products), only the circular-buffer handshakes and
+// the packs; kProbeNoReads: the reader issues no DRAM reads of weights or activations (it reserves and pushes the same slots).
+constexpr uint32_t kProbeNoMath = 1;
+constexpr uint32_t kProbeNoReads = 2;
+
+// The i-th role a unit's three kernels run, of its run [lo, hi), and the core's rotation. Role r's weights sit in DRAM bank ring_order[r]
+// for every expert, so if every core walked its roles from lo, all cores would read one bank at a time (on real routing every phase A
+// unit is the full run [0, 8): all 110 cores on one bank, step after step). With the rotation on (named compile-time arg "role_rot") a
+// core starts at lo + rotation mod (hi - lo). slot + slot / 8 rather than the slot: the longest-first assignment puts an expert block's
+// role runs ([0, 4), [4, 8), ...) on neighbouring slots, so the slot alone would tie a run's start to the slot's parity
+// (tt/tests/test_slab_rp1_fixes.py measures the bank spread on the synthetic and the real routing). The reader, the compute and the
+// writer use the same order.
+inline uint32_t role_rotation(uint32_t slot) { return slot + (slot >> 3); }
+inline uint32_t unit_role(uint32_t lo, uint32_t hi, uint32_t i, uint32_t rot) { return lo + (i + rot) % (hi - lo); }
+
 // gate/up intermediate tiles of a ring role: [3, 2, 3, 2, 3, 2, 3, 2] starting at [0, 3, 5, 8, 10, 13, 15, 18]
 inline constexpr uint32_t role_tiles(uint32_t r) { return (r & 1) ? 2 : 3; }
 inline constexpr uint32_t role_col0(uint32_t r) { return 5 * (r >> 1) + ((r & 1) ? 3 : 0); }

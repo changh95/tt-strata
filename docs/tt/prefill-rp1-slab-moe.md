@@ -5,7 +5,7 @@ slab, as `ttnn.generic_op` kernels from tt-strata.
 - It is used first as a drop-in inside the demo's slab and later inside our own slab program (RP4).
 - The CPU half is done and is below: the oracle, a mirror of the kernel's work units, the schedule on real routing, the L1 plan, and the
   drop-in hook.
-- RP0's D3 gate passed. The device code, version 0, is in §9: written and checked on the CPU, waiting for its first device run.
+- RP0's D3 gate passed. The device code, version 0, is in §9. Its first device run and the fixes after it are in §11.
 
 Demo paths are relative to `strata-deps/tt-metal-p1/models/demos/blackhole/qwen38_flash_next/`.
 
@@ -219,3 +219,139 @@ own (tt-metal's circular-buffer waits block).
    the demo's (PCC >= 0.9999, rel <= 1e-2) and the oracle, the demo's stream repeated on the tapped inputs (bit-equal), and the traced time
    per layer, ours (untilize + A + B + C, each alone too) and the demo's stream (`_routed_partial_stream`), against 1.3 ms; then 4 row
    tiles of x in A for comparison.
+
+## 11. The first device run and the fixes (2026-12-04)
+
+**Run 1** (the lead's queue128, 2026-12-03 23:00 UTC; `strata-data/probes/p1/rp1-syn/`, `rp1-moe/`; AICLK 1350 MHz, 52-58 C):
+- `synthetic`: the kernels ran on all 4 chips, no hang. The partial against the exact mirror: rel 0.0107; against the fp32 oracle: rel
+  0.0104, PCC 0.99998. The same on every chip. Per layer 1.659 ms: X 0.059, A 1.090, B 0.367, C 0.148.
+- `moe`: refused on the host before any comparison: `GenericOpDeviceOperation: program cache miss occurred, but cache misses are
+  forbidden`.
+
+### 11.1 The cache-miss refusal
+
+- The serving chain forbids program-cache misses after its warm pass (demo `tools/qwen38_chat_session.py:3145-3146`). Only the chain's
+  close allows them again (`:3580-3582`). A miss then throws (`ttnn/api/ttnn/device_operation.hpp:422-424`).
+- `slab_check moe` runs after the engine's request, so its own programs were new.
+- Fix: `MissGuard` in `tt/tools/slab_check.py`, through `MeshDevice.set_program_cache_misses_allowed`
+  (`ttnn/core/distributed/distributed_nanobind.cpp:386-391`):
+  - misses are allowed while the tool compiles and warms its programs, and while it reruns the demo's stream;
+  - they are forbidden around every timed trace, as the engine runs its traces;
+  - at the end the engine's state is put back.
+- generic_op's cache key covers the kernels, their compile-time args and circular buffers, not the runtime-arg values
+  (`ttnn/cpp/ttnn/operations/generic/device/generic_op_device_operation.cpp:52-131`). So a compiled program is a hit with new tensor
+  addresses.
+- Serving does not change. The drop-in's programs compile in the demo's warm pass, before the guard closes.
+
+### 11.2 Where the error comes from, and the gate
+
+**The cause is LoFi, not the kernels.**
+- LoFi multiplies the FPU's SrcB operand with its hidden bit and its 6 top mantissa bits (tt-metal
+  `tech_reports/matrix_engine/matrix_engine.md:64-71`). SrcB is in0: x in phase A, a in phase B.
+- bf16 has 7 mantissa bits, so the last one is dropped, toward zero. The bf4 weights in SrcA are exact.
+- A CPU model of the kernels with this truncation reproduces the device (`moe_work.mirror(srcb_trunc=True)`):
+  - The model uses the device's BF4 values, made again from tt-metal's host bfp4 conversion
+    (`tt_metal/impl/data_format/blockfloat_common.cpp:28-48`, `:239-334`).
+  - Check of those values: the exact mirror against the oracle is 0.002873 in the model and 0.002869 in the device report.
+
+| Synthetic case, chip 0 | Device | Model: LoFi, the packer rounds to nearest | Model: the packer truncates |
+| --- | --- | --- | --- |
+| a scratch against the exact mirror (rel) | 0.00776 | 0.00775 | 0.0101 |
+| contributions against the exact mirror | 0.01075 | 0.01075 | 0.0157 |
+| partial against the oracle (rel, PCC) | 0.0104, 0.9999823 | 0.0106, 0.9999824 | 0.0178 |
+
+What the model shows:
+- The bf16 scratch costs 0.0029 against the oracle; LoFi's truncation is the rest.
+- HiFi2 adds only SrcA's low bits, and the weights have none, so it gains nothing.
+- HiFi3 adds SrcB's low bits: exact products, at three FPU passes instead of one.
+- Exact products in phase A only would give 0.0050; in phase B only, 0.0079.
+
+**A free fix: the score compensation.**
+- 70% of the LoFi error's square is a plain scale. The truncation lowers each product by 2^-8 / (2 ln 2) = 0.282% on average, for
+  log-uniform mantissas (measured: 0.2816% on x and 0.2819% on a).
+- Three such products meet in a contribution: G x through silu, U x, and the down projection.
+- So phase A multiplies the score by (1 - 0.00282)^-3 = 1.00851 on the SFPU: one `mul_unary_tile` per row tile and role
+  (`eltwise_unary/binop_with_scalar.h:61`). The constant is `moe_work.SCORE_COMP`; it is on by default at LoFi and HiFi2.
+- Model: rel 0.0106 -> 0.0059. The best possible plain scale gives 0.00594. PCC does not change: it cannot see a scale.
+
+**The demo's own error.**
+- `moe_compute` runs at its defaults: LoFi, and `fp32_dest_acc_en` False (`moe_compute_nanobind.cpp:123-124`, `:283-284`). The demo
+  passes neither (`ttnn/moe.py:919-940`).
+- So its matmul's running sum also sits in a bf16 DEST. Model: 0.020-0.026 from the oracle (the sum rounded every 32 or 16 K values).
+- Ours against the demo's would then be about 0.021 with PCC about 0.9998, even with ours the more accurate.
+- The plan's "against the demo's output PCC >= 0.9999, rel <= 1e-2" therefore cannot be met by a better kernel. `slab_check moe` now
+  reports the demo's partial against the oracle next to ours, so the device measures it.
+
+**Recommended RP1 accuracy gate** (`slab_check moe`, per chip, on the real slab):
+1. `verdict_accuracy`: ours no further from the fp32 oracle than the demo's partial (relative error and PCC), and PCC(ours, demo) >=
+   0.999. A wrong row, expert or slot falls far below 0.999.
+2. `verdict_vs_oracle`: the plan's numbers against the oracle instead of the demo: PCC >= 0.9999 and rel <= 1e-2. The model expects
+   0.006 with the compensation and 0.0104 without it.
+3. `verdict_model`: the kernels against the model of their own arithmetic, rel <= 4e-3 and PCC >= 0.99999 (the kernel check; bf16
+   rounding flips and the SFPU's silu are the rest).
+
+After that, as the plan says, Ref A' agreement, G7 and new start-up records decide.
+
+### 11.3 Speed
+
+Per phase, the design's estimate (`moe_work.summary`, chip 0's bytes at 400 GB/s) against run 1:
+
+| Phase | MB (chip 0) | Estimate, ms | Measured, ms | Achieved GB/s |
+| --- | --- | --- | --- | --- |
+| X | 21 | 0.052 | 0.059 | 356 |
+| A | 182 | 0.455 | 1.090 | 167 |
+| B | 89 | 0.223 | 0.367 | 243 |
+| C | 39 | 0.097 | 0.148 | 261 |
+
+**A cause found on the CPU: one DRAM bank at a time.**
+- Every expert keeps role r's weights in DRAM bank ring_order[r], and every core walked its roles from role_lo.
+- In a model where each core reads one strip per step, the busiest bank had 4.7x its fair share of readers in A and 2x in B on the
+  synthetic case.
+- On real routing (RP0 D4) it was 8x in A, where every unit is a full run: all 110 cores read one bank, step after step.
+- Fix, the role rotation: a core starts its run at role_lo + (slot + slot / 8) mod the run's length (`kernels/moe_common.hpp`
+  `unit_role`). The busiest bank then has 1.02-1.05x its share in A and 1.11-1.20x in B, on real and synthetic routing. It is free.
+- Plain `slot` would tie a run's start to the slot's parity: the longest-first assignment puts an expert block's role runs on
+  neighbouring slots. `tt/tests/test_slab_rp1_fixes.py` measures the spread.
+
+**Still to measure: is A or B then compute-bound?**
+- A's busiest core does 9,600 tile products (32 x 32 x 32). If it was compute-bound in run 1, that is 113 ns each, or 153 cycles at
+  1350 MHz; LoFi's peak is 16.
+- B's busiest core has 4,000: 92 ns each, if B was compute-bound.
+- `slab_check` therefore times probes of A and B (named compile-time arg `probe`): `nomath` (the data movement alone), `noreads` (the
+  compute alone) and `floor` (both off), and `rot0` (the rotation off).
+- It also rebuilds the schedule with the compute rates `noreads` measured (`calibrated`). The partial must stay equal bit for bit.
+- On real routing the default rates leave B's busiest core at 8,000 tile products against a mean of 3,500. With measured rates it gets
+  4,000-4,800, for 12-40 MB more reads. A's mean core has 7,000-8,000 products, so a schedule cannot take A below that.
+
+**Bytes on real routing** (the worst chip of each 2048-row window, RP0 D4; MB per layer, median / p90):
+
+| X | A | B | C | Total |
+| --- | --- | --- | --- | --- |
+| 21 | 319 / 349 | 163 / 180 | 43 / 47 | 544 / 586 |
+
+- A's weights are 265 MB: 197 for reading each used expert once, plus 68 for the hot experts' row blocks, each re-reading the weights.
+  x is 43 MB and the a scratch 11 MB.
+- At 400 GB/s that is 1.36 / 1.47 ms per layer; at 450 GB/s, 1.21 / 1.30.
+
+**Expected after the fixes** (real routing, worst chip):
+- If the phases reach 380-420 GB/s: X 0.05, A 0.76-0.84, B 0.39-0.43, C 0.10-0.11 ms, so 1.30-1.44 ms per layer. The 1.3 ms exit needs
+  about 420 GB/s, or fewer bytes.
+- If A is compute-bound at run 1's ~110 ns per tile product, A stays near 0.8-0.9 ms whatever its reads. The next lever is then A's
+  compute (larger matmul blocks per DEST), not its bytes.
+- The next levers in bytes:
+  - `mt_a` 4: -23 MB. It fits at KCB 40 with 11 KB to spare; `also_mt_a` measures it.
+  - Hot experts by role runs before row blocks: up to -68 MB.
+  - The combine fused into phase B: -86 MB.
+
+### 11.4 The next device runs
+
+`rp1-fix.sh`, after this change; the lead's guarded pattern (`rp1-common.sh`):
+1. `synthetic` (start below 53 C): `verdict_kernels` must pass (the go/no-go for step 3). Also reported: `verdict_model`, the oracle
+   error with the compensation, the timing, the probes, the rotation off, and the calibrated schedule.
+2. `synthetic --fidelity HiFi3 --variants ''`: the price of exact products, in error and in time.
+3. `moe` on layer 24 (start below 50 C): the miss guard (`engine_forbids` true), the demo's stream repeated bit-equal, then:
+   - the three verdicts of §11.2, and the partial without the compensation against the oracle;
+   - ours against the demo's stream per layer, the achieved GB/s, the probes and `bounds`;
+   - the calibrated schedule, and `mt_a` 4.
+
+   The go/no-go for 2a is `ms.ours.total` (or `calibrated.ms.total`) against 1.3 ms, with `verdict_accuracy`.

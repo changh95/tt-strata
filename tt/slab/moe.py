@@ -18,10 +18,19 @@ ttnn APIs used (pinned tree): generic_op with ProgramDescriptor / KernelDescript
 MeshProgramDescriptor / MeshCoordinateRange as the resident (tt/resident/qwen36_resident/common.py:250-254); untilize
 (ttnn/cpp/ttnn/operations/data_movement/untilize/untilize_nanobind.cpp:40-48); allocate_tensor_on_device and from_torch with
 ShardTensorToMesh (ttnn/ttnn/distributed/distributed.py:731) for uint32 tables as tt/resident/fn_moe.py:984-993 does.
+
+Knobs of phases A and B (named compile-time args, so each setting is its own cached program):
+- role_rot (default on): a core runs its unit's roles from role_lo + (slot + slot / 8) mod the run (kernels/moe_common.hpp unit_role).
+  Every expert keeps role r's weights in DRAM bank ring_order[r]; without the rotation all cores read the same bank at the same time.
+- score_comp: phase A multiplies the score by moe_work.SCORE_COMP, the mean LoFi truncation of three products (on by default at LoFi and
+  HiFi2, off at HiFi3 and HiFi4, whose products are exact).
+- probe (0 in every real run): kernels/moe_common.hpp kProbeNoMath / kProbeNoReads, so slab_check can time a phase without its math or
+  without its DRAM reads.
 """
 from __future__ import annotations
 
 import dataclasses
+import struct
 from pathlib import Path
 from typing import Sequence
 
@@ -63,7 +72,8 @@ class SlabMoe:
     qualify_live_bf4_ring, bf4.py:420-463)."""
 
     def __init__(self, mesh, rows: int, ring_order: Sequence[int], *, fidelity: str = "LoFi", mt_a: int = W.MT_A, mt_b: int = W.MT_B,
-                 cores: int | None = None, rates: W.Rates | None = None):
+                 cores: int | None = None, rates: W.Rates | None = None, role_rot: bool = True, score_comp: bool | None = None,
+                 probe: int = 0):
         import ttnn
         self.ttnn, self.mesh, self.rows = ttnn, mesh, rows
         if rows % TILE:
@@ -84,6 +94,8 @@ class SlabMoe:
         self.core_set = ttnn.CoreRangeSet(ranges)
         self.cores_padded = -(-n // 32) * 32
         self.fidelity, self.mt_a, self.mt_b = fidelity, mt_a, mt_b
+        self.role_rot, self.probe = role_rot, probe
+        self.score_comp = fidelity in W.TRUNCATING_FIDELITIES if score_comp is None else score_comp
         self.rates = rates or W.Rates()
         self.cb = CbPlan.of(mt_a, mt_b)
         self.tiles_max = W.tiles_bound(rows)
@@ -133,11 +145,15 @@ class SlabMoe:
         return ttnn.CBDescriptor(total_size=page * pages, core_ranges=self.core_set, format_descriptors=[fmt])
 
     def _kernels(self, name: str, named: list, common: dict, compute_named: list | None = None):
-        """reader (RISCV_1, NOC 1), writer (RISCV_0, NOC 0), compute: kernels/moe_<name>_{reader,writer,compute}.cpp."""
+        """reader (RISCV_1, NOC 1), writer (RISCV_0, NOC 0), compute: kernels/moe_<name>_{reader,writer,compute}.cpp. Each of the three
+        gets the core's slot as runtime arg 0 (the list page it reads, and the start of its role rotation)."""
         ttnn = self.ttnn
-        rt = ttnn.RuntimeArgs()
-        for slot, (x, y) in enumerate(self.cores):
-            rt[x][y] = [slot]
+
+        def slots():
+            rt = ttnn.RuntimeArgs()
+            for slot, (x, y) in enumerate(self.cores):
+                rt[x][y] = [slot]
+            return rt
         cc = ttnn.ComputeConfigDescriptor()
         cc.math_fidelity = getattr(ttnn.MathFidelity, self.fidelity)
         cc.fp32_dest_acc_en = True
@@ -149,13 +165,12 @@ class SlabMoe:
                 kernel_source=str(KDIR / f"moe_{name}_{role}.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                 core_ranges=self.core_set, named_compile_time_args=names, runtime_args=rt_args,
                 common_runtime_args=common_args, config=config)
-        empty = ttnn.RuntimeArgs()
         return [
             k("reader", ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default),
-              rt, common["reader"], named),
+              slots(), common["reader"], named),
             k("writer", ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default),
-              empty, common["writer"], named),
-            k("compute", cc, empty, [], compute_named if compute_named is not None else named),
+              slots(), common["writer"], named),
+            k("compute", cc, slots(), [], compute_named if compute_named is not None else named),
         ]
 
     def _mesh_program(self, kernels, cbs):
@@ -168,9 +183,16 @@ class SlabMoe:
     def _banks(self) -> list:
         return [(f"bank{i}", b) for i, b in enumerate(self.ring_order)]
 
+    def _knobs(self, phase: str) -> list:
+        """The role rotation, the probe and (phase A) the score compensation as named compile-time args."""
+        out = [("role_rot", int(self.role_rot)), ("probe", int(self.probe))]
+        if phase == "a":
+            out.append(("score_comp", score_comp_bits() if self.score_comp else 0))
+        return out
+
     def program_a(self, x_rm, w01):
         ttnn = self.ttnn
-        named = [("mt_max", self.mt_a), ("list_bytes", LIST_BYTES), *self._banks()]
+        named = [("mt_max", self.mt_a), ("list_bytes", LIST_BYTES), *self._banks(), *self._knobs("a")]
         common = {"reader": [self.tables["list_a"].buffer_address(), self.tables["rows"].buffer_address(), x_rm.buffer_address(),
                              w01.buffer_address()],
                   "writer": [self.a.buffer_address()]}
@@ -182,7 +204,7 @@ class SlabMoe:
 
     def program_b(self, w2):
         ttnn = self.ttnn
-        named = [("mt_max", self.mt_b), ("list_bytes", LIST_BYTES), *self._banks()]
+        named = [("mt_max", self.mt_b), ("list_bytes", LIST_BYTES), *self._banks(), *self._knobs("b")]
         common = {"reader": [self.tables["list_b"].buffer_address(), self.a.buffer_address(), w2.buffer_address()],
                   "writer": [self.tables["rows"].buffer_address(), self.contrib.buffer_address()]}
         cbs = [self._cb(0, ttnn.uint32, LIST_BYTES, 1), self._cb(1, ttnn.bfloat16, 2048, self.mt_b * 20),
@@ -231,6 +253,11 @@ class SlabMoe:
                 ttnn.deallocate(t)
         self.tables = {}
         self.x_rm = None
+
+
+def score_comp_bits() -> int:
+    """moe_work.SCORE_COMP as the fp32 bit pattern the kernel's mul_unary_tile takes."""
+    return struct.unpack("<I", struct.pack("<f", W.SCORE_COMP))[0]
 
 
 def routing_to_host(routing_scores, routing_indices):

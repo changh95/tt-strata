@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Device checks of the slab MoE (P1 RP1, docs/tt/prefill-rp1-slab-moe.md §7; tt/slab/moe.py and tt/slab/kernels/).
+"""Device checks of the slab MoE (P1 RP1, docs/tt/prefill-rp1-slab-moe.md §7 and §11; tt/slab/moe.py and tt/slab/kernels/).
 
-    slab_check.py synthetic --out OUT.json [--experts 16] [--rows 2048] [--hot 600] [--reps 10] [-- ENGINE OPTIONS]
+    slab_check.py synthetic --out OUT.json [--experts 16] [--rows 2048] [--hot 600] [--reps 10] [--fidelity LoFi] [-- ENGINE OPTIONS]
     slab_check.py moe       --out OUT.json [--layer 24] [--prompt-name code-review-4000-r0] [--reps 10] [--no-oracle] [-- ENGINE OPTIONS]
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
@@ -10,24 +10,34 @@ opens it. Hang safety: the first run goes phase by phase, each synchronized unde
 and so does every timing trace; a step past its budget is named in the log and the process exits with HANG_EXIT (4), before the
 script's KILL timeout. The kernels themselves have no bounded waits (the circular-buffer waits of tt-metal's kernel API block).
 
+Program-cache misses (MissGuard): the serving engine forbids them once its warm pass is done. slab_check allows them while it compiles and
+warms its own programs, and runs every timed trace in the forbidden state, as the engine runs its traces.
+
+Accuracy, per chip (§11): the partial against
+- the model: tt/slab/moe_work.mirror with the device's arithmetic (LoFi's SrcB truncation, the score compensation, bf16 scratch): the
+  kernels compute what we think (verdict_model);
+- the float32 oracle on the device's own BF4 values: ours, and in `moe` the demo's partial too (the demo's moe_compute runs LoFi with a
+  bf16 DEST). The recommended gate is verdict_accuracy: ours no further from the oracle than the demo's, and PCC(ours, demo) >= 0.999 (a
+  wrong row or expert falls far below). verdict_vs_demo is the plan's literal "PCC >= 0.9999, rel <= 1e-2 against the demo", reported.
+
+Timing: the whole layer and each phase, traced (`reps` calls in one trace, the second blocking replay timed); then, unless --variants is
+empty, phases A and B again with the role rotation off (rot0), without math (nomath: the data movement alone), without DRAM reads
+(noreads: the compute alone) and without both (floor), so a phase's bound is measured, not guessed; the achieved GB/s per phase; and the
+schedule rebuilt with the measured compute rates (calibrated: its partial equals the default schedule's bit for bit, and its time).
+
 **synthetic** (no model weights; a minute): the mesh as the engine opens it (the demo's open_partition_b_mesh, as tt/tools/prefill_probe.py),
 random experts for `--experts` local experts per chip packed by the demo's own packer (bf4.py ring_shard_maps; moe_compute_utils
 prepare_w0_w1/w2_tensor_for_moe_compute) and placed with the demo's memory config (ttnn.experimental.get_weight_mem_configs,
 moe_compute_nanobind.cpp:392-405; ShardTensor2dMesh dims (None, 2), bf4.py:1378-1386), a random 2048-row routing over them with one hot
-expert of `--hot` rows (row blocks in both phases). The expected values are tt/slab/moe_work.mirror on the device's own BF4 values (read
-back): per chip the a scratch, the contributions and the partial, and the partial against the float32 oracle. Isolates the kernels from the
-model; timing here is informative only.
+expert of `--hot` rows (row blocks in both phases). Isolates the kernels from the model; timing here is informative only.
 
 **moe** (the RP1 check): the engine opened in this process with the demo hook patch (tt/patches/p1-slab-moe/) set to the tap
 (QWEN38_SLAB_MOE=slab.moe_tap:routed_partial, SLAB_TAP_LAYER=L), one request of the prompt (1 token), so the tap holds the last 2048-row slab's
 layer-L x, routing and the demo's own partial; the layer's packed experts are the demo's tensors in place (checked against the BF4 owner,
-tt/engine/engine_resident.py routed_pairs). Then, eagerly on the idle engine:
-- the slab MoE on those inputs against the demo's partial, per chip: PCC (>= 0.9999) and relative error (<= 1e-2), the RP1 exit;
-- unless --no-oracle: the float32 oracle and the kernel mirror on the device's own BF4 values, against both (where an error comes from);
-- time per layer, traced (`reps` calls in one trace, the second blocking replay timed): the demo's stream (`_routed_partial_stream`: one
-  moe_compute call and the slab's weighted reduce at the serving config) and ours
-  (untilize + A + B + C; each phase alone too), against <= 1.3 ms;
-- then the same for each `--also-mt-a` (phase A's x row block; 4 needs about 1.32 MB of circular buffers, the margin at KCB 40).
+tt/engine/engine_resident.py routed_pairs). Then, eagerly on the idle engine: the demo's stream again on the tapped inputs (bit-equal), the
+slab MoE on those inputs with the accuracy above (unless --no-oracle: only against the demo), the score compensation's effect (the partial
+again without it, against the oracle), the timing above with the demo's stream (`_routed_partial_stream`) next to ours, against 1.3 ms;
+then each `--also-mt-a` (phase A's x row block; 4 needs about 1.32 MB of circular buffers, the margin at KCB 40).
 """
 from __future__ import annotations
 
@@ -50,8 +60,16 @@ sys.path.insert(0, str(ROOT / "tt"))
 PKG = "models.demos.blackhole.qwen38_flash_next"
 HIDDEN, INTER, TOP_K, PER_CHIP, CHIPS = 2560, 640, 10, 128, 4
 EXIT_PCC, EXIT_REL, EXIT_MS = 0.9999, 1e-2, 1.3
-HANG_EXIT = 4                       # the watchdog's exit code: a device step did not finish in its budget (reset the chips)
-STEP_BUDGET_S = 300                 # a first run (JIT compiles included) or one timing trace
+MODEL_PCC, MODEL_REL = 0.99999, 4e-3   # the kernels against the CPU model of their own arithmetic (bf16 rounding flips, the SFPU's silu)
+DEMO_PCC = 0.999                       # ours against the demo's partial: a wrong row, expert or slot falls far below
+HANG_EXIT = 4                          # the watchdog's exit code: a device step did not finish in its budget (reset the chips)
+STEP_BUDGET_S = 300                    # a first run (JIT compiles included) or one timing trace
+VARIANTS = {                           # name: SlabMoe attributes; phases A and B timed with them
+    "rot0": {"role_rot": False},
+    "nomath": {"probe": 1},
+    "noreads": {"probe": 2},
+    "floor": {"probe": 3},
+}
 
 
 @contextlib.contextmanager
@@ -72,11 +90,38 @@ def bounded(what: str, seconds: float, log):
         timer.cancel()
 
 
-def first_run(ttnn, mesh, moe, x, w01, w2, log) -> dict:
+class MissGuard:
+    """The serving chain forbids program-cache misses after its warm pass (the demo's tools/qwen38_chat_session.py:3145-3146,
+    set_misses_allowed(False); allowed again only by the chain's close, :3580-3582); a miss then throws in
+    ttnn/api/ttnn/device_operation.hpp:422-424. The switch is MeshDevice.set_program_cache_misses_allowed
+    (ttnn/core/distributed/distributed_nanobind.cpp:386-391). generic_op's cache key hashes the kernels, their compile-time args and
+    circular buffers but not runtime-arg values (ttnn/cpp/ttnn/operations/generic/device/generic_op_device_operation.cpp:52-131), so a
+    program compiled once is a hit with new tensor addresses.
+
+    Opening the guard allows misses (our programs compile and warm); `timed()` forbids them around a timed trace, as the engine runs its
+    traces; `restore()` puts the engine's state back. Serving behaviour does not change: only this tool's process toggles it."""
+
+    def __init__(self, mesh, engine_forbids: bool):
+        self.mesh, self.engine_forbids = mesh, bool(engine_forbids)
+        self.mesh.set_program_cache_misses_allowed(True)
+
+    @contextlib.contextmanager
+    def timed(self):
+        self.mesh.set_program_cache_misses_allowed(False)
+        try:
+            yield
+        finally:
+            self.mesh.set_program_cache_misses_allowed(True)
+
+    def restore(self) -> None:
+        self.mesh.set_program_cache_misses_allowed(not self.engine_forbids)
+
+
+def first_run(ttnn, mesh, moe, x, w01, w2, log, phases: str = "XABC") -> dict:
     """The first run phase by phase, each synchronized and bounded, so a hang names its phase; seconds per phase (JIT compiles
-    included)."""
+    included). Also the warm-up of a variant's programs (misses allowed)."""
     out = {}
-    for phase in ("X", "A", "B", "C"):
+    for phase in phases:
         t0 = time.perf_counter()
         with bounded(f"phase {phase} of the first run", STEP_BUDGET_S, log):
             moe.run(x, w01, w2, phases=phase)
@@ -98,6 +143,14 @@ def stats(got, want) -> dict:
             "max_abs": float(f"{float((g - w).abs().max()):.4g}"), "ref_rms": float(f"{float(w.pow(2).mean().sqrt()):.4g}")}
 
 
+def best_scale(got, want) -> dict:
+    """The scale c that brings `got` closest to `want`, and the relative error left after it: how much of an error is a plain bias."""
+    import torch
+    g, w = got.double().flatten(), want.double().flatten()
+    c = float((g @ w) / (g @ g + 1e-300))
+    return {"scale": round(c, 5), "rel_after": float(f"{float((c * g - w).norm() / (w.norm() + 1e-300)):.4g}")}
+
+
 def per_chip(ttnn, t) -> list:
     return [ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)]
 
@@ -107,10 +160,11 @@ def one_chip(ttnn, t, chip: int, dtype=None):
     return ttnn.to_torch(ttnn.get_device_tensors(t)[chip]).to(dtype or torch.float32)
 
 
-def time_trace(ttnn, mesh, call, reps: int, keep: list, log=print, what: str = "a timing trace") -> float:
+def time_trace(ttnn, mesh, call, reps: int, keep: list, log=print, what: str = "a timing trace", guard: MissGuard | None = None) -> float:
     """ms per call: one eager call, then `reps` calls captured in one trace, replayed blocking twice (the second timed). Tensors the calls
-    allocate go to `keep` (alive until the trace is released). Bounded by the hang watchdog."""
-    with bounded(what, STEP_BUDGET_S, log):
+    allocate go to `keep` (alive until the trace is released). Bounded by the hang watchdog; with misses forbidden when a guard is given
+    (the eager call comes first, so an uncompiled program fails before the capture)."""
+    with bounded(what, STEP_BUDGET_S, log), (guard.timed() if guard is not None else contextlib.nullcontext()):
         return _time_trace(ttnn, mesh, call, reps, keep)
 
 
@@ -129,45 +183,125 @@ def _time_trace(ttnn, mesh, call, reps: int, keep: list) -> float:
     return round(ms, 4)
 
 
-def time_ours(ttnn, mesh, moe, x, w01, w2, reps: int, log=print) -> dict:
+def time_ours(ttnn, mesh, moe, x, w01, w2, reps: int, log=print, guard: MissGuard | None = None, sets=("XABC", "X", "A", "B", "C")) -> dict:
     out = {}
-    for phases in ("XABC", "X", "A", "B", "C"):
+    for phases in sets:
         keep: list = []
 
         def call(phases=phases):
             moe.run(x, w01, w2, phases=phases)
             return moe.x_rm
-        out["total" if phases == "XABC" else phases] = time_trace(ttnn, mesh, call, reps, keep, log, f"the timing trace of {phases}")
+        out["total" if phases == "XABC" else phases] = time_trace(ttnn, mesh, call, reps, keep, log, f"the timing trace of {phases}", guard)
         del keep
     return out
 
 
-def chip_report(ttnn, moe, chip: int, experts: dict | None, x, partial_dev, demo=None) -> dict:
-    """One chip's comparisons. experts: local expert -> (gate_up, down) on the device's BF4 values, for the mirror and the oracle."""
+def time_variants(ttnn, mesh, moe, x, w01, w2, reps: int, names, log=print, guard: MissGuard | None = None) -> dict:
+    """Phases A and B with each variant's knobs (VARIANTS): warmed (compiled) with misses allowed, then timed. The knobs are put back
+    after each; a variant's error is reported, not raised. The probes leave garbage in the scratch and the partial: run them last."""
+    out = {}
+    for name in names:
+        knobs = VARIANTS[name]
+        saved = {k: getattr(moe, k) for k in knobs}
+        try:
+            for k, v in knobs.items():
+                setattr(moe, k, v)
+            first_run(ttnn, mesh, moe, x, w01, w2, log, phases="AB")
+            out[name] = time_ours(ttnn, mesh, moe, x, w01, w2, reps, log, guard, sets=("A", "B"))
+        except Exception as e:                                       # noqa: BLE001
+            out[name] = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
+        finally:
+            for k, v in saved.items():
+                setattr(moe, k, v)
+        log(json.dumps({"variant": name, **out[name]}))
+    return out
+
+
+def calibrate(ttnn, mesh, moe, x, w01, w2, reps: int, ref: list, variants: dict, log=print, guard: MissGuard | None = None) -> dict:
+    """The schedule rebuilt with phase A's and B's compute rates as measured (moe_work.calibrated from the noreads probe), then timed.
+    Its partial must equal the default schedule's bit for bit: a schedule only moves whole (row tile, role) pieces between cores, the
+    arithmetic of every element stays the same. The programs are the same (only the lists change), so nothing compiles."""
+    import torch
+    from slab import moe_work as W
+    nr = variants.get("noreads", {})
+    if "A" not in nr or "B" not in nr:
+        return {"skipped": "no noreads timing"}
+    try:
+        moe.rates = W.calibrated(moe.rates, moe.plans, nr)
+        moe.plan(moe.indices, moe.scores)
+        moe.upload()
+        first_run(ttnn, mesh, moe, x, w01, w2, log, phases="ABC")
+        got = per_chip(ttnn, moe.partial)
+        out = {"rates": dataclasses.asdict(moe.rates), "tile_matmuls": [W.tile_matmuls(p) for p in moe.plans],
+               "partial_equal_default": all(torch.equal(g, r) for g, r in zip(got, ref))}
+        out["ms"] = time_ours(ttnn, mesh, moe, x, w01, w2, reps, log, guard)
+    except Exception as e:                                           # noqa: BLE001
+        out = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
+    log(json.dumps({"calibrated": out}))
+    return out
+
+
+def phase_rates(chips: list[dict], ms: dict) -> dict:
+    """Achieved DRAM GB/s per phase: the busiest chip's bytes (moe_work.summary) over the measured time of the whole mesh."""
+    out = {}
+    for ph in ("X", "A", "B", "C"):
+        mb = max((c["plan"][ph]["mb"] for c in chips if "plan" in c), default=0.0)
+        if ms.get(ph):
+            out[ph] = {"mb": mb, "ms": ms[ph], "gbps": round(mb / ms[ph], 1)}
+    return out
+
+
+def bounds(ms: dict, variants: dict) -> dict:
+    """Per phase A and B: the measured time next to the data movement alone (nomath) and the compute alone (noreads)."""
+    out = {}
+    for ph in ("A", "B"):
+        row = {"full": ms.get(ph)}
+        for name in ("rot0", "nomath", "noreads", "floor"):
+            if ph in variants.get(name, {}):
+                row[name] = variants[name][ph]
+        out[ph] = row
+    return out
+
+
+def model_settings(moe) -> dict:
+    """The arithmetic the kernels run, for moe_work.mirror: LoFi / HiFi2 truncate SrcB; the score compensation when on."""
+    from slab import moe_work as W
+    return {"srcb_trunc": moe.fidelity in W.TRUNCATING_FIDELITIES, "score_scale": W.SCORE_COMP if moe.score_comp else 1.0}
+
+
+def chip_report(ttnn, moe, chip: int, experts: dict | None, x, partial_dev, demo=None) -> tuple[dict, object]:
+    """One chip's comparisons and its float32 oracle (None without experts). experts: local expert -> (gate_up, down) on the device's BF4
+    values, for the model, the mirror and the oracle."""
     import torch
     from slab import moe_plan as P
     from slab import moe_work as W
     plan = moe.plans[chip]
     rep: dict = {"plan": W.summary(plan, len(moe.cores), moe.rates)}
     got = partial_dev.reshape(moe.rows, HIDDEN)
-    if demo is not None:
-        rep["vs_demo"] = stats(got, demo.reshape(moe.rows, HIDDEN))
-    if experts is not None:
-        mirror = W.mirror(plan, x, experts)
-        rows = plan.tiles * 32
-        real = mirror["real"]
-        a_dev = one_chip(ttnn, moe.a, chip).reshape(-1, INTER)[:rows]
-        c_dev = one_chip(ttnn, moe.contrib, chip).reshape(-1, HIDDEN)[:rows]
-        rep["a_vs_mirror"] = stats(a_dev, mirror["a"])
-        rep["contrib_vs_mirror"] = stats(c_dev[real], mirror["contrib"][real])
-        rep["partial_vs_mirror"] = stats(got, mirror["partial"])
-        oracle = P.oracle_partial(x.float(), torch.as_tensor(moe.indices), torch.as_tensor(moe.scores).float(),
-                                  {e: experts[e] for e in experts}, chip)
-        rep["partial_vs_oracle"] = stats(got, oracle)
-        rep["mirror_vs_oracle"] = stats(mirror["partial"], oracle)
-        if demo is not None:
-            rep["demo_vs_oracle"] = stats(demo.reshape(moe.rows, HIDDEN), oracle)
-    return rep
+    dem = demo.reshape(moe.rows, HIDDEN) if demo is not None else None
+    if dem is not None:
+        rep["vs_demo"] = stats(got, dem)
+    if experts is None:
+        return rep, None
+    rows = plan.tiles * 32
+    model = W.mirror(plan, x, experts, **model_settings(moe))
+    exact = W.mirror(plan, x, experts)
+    real = model["real"]
+    a_dev = one_chip(ttnn, moe.a, chip).reshape(-1, INTER)[:rows]
+    c_dev = one_chip(ttnn, moe.contrib, chip).reshape(-1, HIDDEN)[:rows]
+    rep["a_vs_model"] = stats(a_dev, model["a"])
+    rep["contrib_vs_model"] = stats(c_dev[real], model["contrib"][real])
+    rep["partial_vs_model"] = stats(got, model["partial"])
+    rep["partial_vs_mirror"] = stats(got, exact["partial"])
+    oracle = P.oracle_partial(x.float(), torch.as_tensor(moe.indices), torch.as_tensor(moe.scores).float(), experts, chip)
+    rep["partial_vs_oracle"] = stats(got, oracle)
+    rep["model_vs_oracle"] = stats(model["partial"], oracle)
+    rep["mirror_vs_oracle"] = stats(exact["partial"], oracle)
+    rep["scale_to_oracle"] = {"ours": best_scale(got, oracle)}
+    if dem is not None:
+        rep["demo_vs_oracle"] = stats(dem, oracle)
+        rep["scale_to_oracle"]["demo"] = best_scale(dem, oracle)
+    return rep, oracle
 
 
 def device_experts(ttnn, w01, w2, chip: int, used) -> dict:
@@ -191,6 +325,22 @@ def verdict(chips: list[dict], key: str, pcc: float = EXIT_PCC, rel: float = EXI
         return {"pass": False, "why": f"{key}: missing or not finite"}
     worst_pcc, worst_rel = min(v["pcc"] for v in vals), max(v["rel"] for v in vals)
     return {"pass": worst_pcc >= pcc and worst_rel <= rel, "worst_pcc": worst_pcc, "worst_rel": worst_rel, "pcc_min": pcc, "rel_max": rel}
+
+
+def verdict_accuracy(chips: list[dict]) -> dict:
+    """The recommended RP1 accuracy gate (docs/tt/prefill-rp1-slab-moe.md §11), per chip: our partial no further from the float32 oracle
+    than the demo's (relative error and PCC), and PCC(ours, demo) >= DEMO_PCC."""
+    rows, ok = [], True
+    for c in chips:
+        need = ("partial_vs_oracle", "demo_vs_oracle", "vs_demo")
+        if not all(k in c and c[k].get("finite") for k in need):
+            return {"pass": False, "why": "missing or not finite: needs the oracle and the demo's partial"}
+        o, d, v = c["partial_vs_oracle"], c["demo_vs_oracle"], c["vs_demo"]
+        good = o["rel"] <= d["rel"] and o["pcc"] >= d["pcc"] and v["pcc"] >= DEMO_PCC
+        ok &= good
+        rows.append({"ours_rel": o["rel"], "demo_rel": d["rel"], "ours_pcc": o["pcc"], "demo_pcc": d["pcc"], "vs_demo_pcc": v["pcc"],
+                     "pass": good})
+    return {"pass": ok and bool(rows), "chips": rows, "vs_demo_pcc_min": DEMO_PCC}
 
 
 # ---- synthetic --------------------------------------------------------------------------------------------------------------------------
@@ -241,6 +391,14 @@ def upload_experts(ttnn, mesh, experts: list[dict], E: int):
     return w01, w2
 
 
+def variant_names(ns) -> list[str]:
+    names = [v for v in ns.variants.split(",") if v]
+    unknown = set(names) - set(VARIANTS)
+    if unknown:
+        raise SystemExit(f"unknown --variants {sorted(unknown)}; known: {sorted(VARIANTS)}")
+    return names
+
+
 def run_synthetic(ns, ens, log) -> dict:
     import paths
     import prefill_probe
@@ -248,8 +406,10 @@ def run_synthetic(ns, ens, log) -> dict:
         sys.path.insert(0, str(paths.TT_METAL))
     from slab.moe import SlabMoe
     ttnn, mesh = prefill_probe.open_mesh(ens, log)
-    report: dict = {"mode": "synthetic", "rows": ns.rows, "experts_per_chip": ns.experts, "hot_rows": ns.hot}
+    report: dict = {"mode": "synthetic", "rows": ns.rows, "experts_per_chip": ns.experts, "hot_rows": ns.hot, "fidelity": ns.fidelity}
+    guard = None
     try:
+        guard = MissGuard(mesh, engine_forbids=False)
         bf4 = importlib.import_module(f"{PKG}.ttnn.bf4")
         ring = bf4.qualify_live_bf4_ring(mesh)
         grid = mesh.compute_with_storage_grid_size()
@@ -261,6 +421,7 @@ def run_synthetic(ns, ens, log) -> dict:
                              memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         moe = SlabMoe(mesh, ns.rows, ring, fidelity=ns.fidelity, mt_a=ns.mt_a, cores=ns.cores)
         report["cb_bytes"] = dataclasses.asdict(moe.cb)
+        report["knobs"] = {"role_rot": moe.role_rot, "score_comp": moe.score_comp, **model_settings(moe)}
         moe.plan(ind, sc.float())
         moe.upload()
         report["first_run_s"] = first_run(ttnn, mesh, moe, xt, w01, w2, log)
@@ -268,17 +429,24 @@ def run_synthetic(ns, ens, log) -> dict:
         report["chips"] = []
         for c in range(CHIPS):
             exp = device_experts(ttnn, w01, w2, c, used_experts(moe, c))
-            report["chips"].append(chip_report(ttnn, moe, c, exp, x, dev[c]))
-            log(json.dumps({k: v for k, v in report["chips"][-1].items() if k != "plan"}))
-        # the gate for going on to the engine run: the kernels compute what their mirror does (a broken kernel is far off; the device's
-        # LoFi products against the mirror's exact ones are the rest), and the RP1 thresholds as information
+            rep, _oracle = chip_report(ttnn, moe, c, exp, x, dev[c])
+            report["chips"].append(rep)
+            log(json.dumps({k: v for k, v in rep.items() if k != "plan"}))
+        # the gate for going on to the engine run: the kernels compute what their exact mirror does (a broken kernel is far off; LoFi's
+        # truncation is about 1e-2 of it); the model (the device's own arithmetic) and the plan's thresholds against the oracle, reported
         report["verdict_kernels"] = verdict(report["chips"], "partial_vs_mirror", pcc=0.999, rel=0.05)
-        report["verdict_vs_mirror"] = verdict(report["chips"], "partial_vs_mirror")
+        report["verdict_model"] = verdict(report["chips"], "partial_vs_model", pcc=MODEL_PCC, rel=MODEL_REL)
         report["verdict_vs_oracle"] = verdict(report["chips"], "partial_vs_oracle")
-        report["ms"] = time_ours(ttnn, mesh, moe, xt, w01, w2, ns.reps, log)
-        log(json.dumps(report["ms"]))
+        report["ms"] = time_ours(ttnn, mesh, moe, xt, w01, w2, ns.reps, log, guard)
+        report["gbps"] = phase_rates(report["chips"], report["ms"])
+        log(json.dumps({"ms": report["ms"], "gbps": report["gbps"]}))
+        report["ms_variants"] = time_variants(ttnn, mesh, moe, xt, w01, w2, ns.reps, variant_names(ns), log, guard)
+        report["bounds"] = bounds(report["ms"], report["ms_variants"])
+        report["calibrated"] = calibrate(ttnn, mesh, moe, xt, w01, w2, ns.reps, dev, report["ms_variants"], log, guard)
         moe.close()
     finally:
+        if guard is not None:
+            guard.restore()
         report["close_errors"] = prefill_probe.close_mesh(ttnn, mesh)
     return report
 
@@ -297,7 +465,7 @@ def run_moe(ns, ens, log) -> dict:
     by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
     ids = by_name[ns.prompt_name]["ids"]
     report: dict = {"mode": "moe", "layer": ns.layer, "prompt": ns.prompt_name, "prompt_tokens": len(ids), "rows": ns.rows,
-                    "engine_args": ns.engine_argv}
+                    "fidelity": ns.fidelity, "engine_args": ns.engine_argv}
     backend = DemoBackend(ens)
     t_open = time.monotonic()
     try:
@@ -326,67 +494,97 @@ def run_moe(ns, ens, log) -> dict:
             return report
         chain = backend.session.chain
         mesh = chain.mesh
-        import engine_resident
-        pair = engine_resident.routed_pairs(chain.construction.builder.expert_streamer, [ns.layer])[0]
-        report["tap"]["layer_matches_bf4_owner"] = (pair[1].buffer_address() == tap["w01"].buffer_address()
-                                                    and pair[2].buffer_address() == tap["w2"].buffer_address())
-        bf4 = importlib.import_module(f"{PKG}.ttnn.bf4")
-        demo_moe = importlib.import_module(f"{PKG}.ttnn.moe")
-        ring = bf4.qualify_live_bf4_ring(mesh)
-        grid = mesh.compute_with_storage_grid_size()
-        report.update(ring_order=list(ring), grid=[grid.x, grid.y])
-        ind, sc = routing_to_host(tap["scores"], tap["indices"])
-        x = one_chip(ttnn, tap["x"], 0).reshape(ns.rows, HIDDEN)
-        demo = per_chip(ttnn, tap["demo"])
-        # the demo's stream again on the tapped inputs: the same partial (the tap's inputs are the slab's)
-        routing = demo_moe.Qwen38TTNNRouting(tap["scores"], tap["indices"], None)
-        with bounded("the demo's stream on the tapped inputs", STEP_BUDGET_S, log):
-            again = tap["moe"]._routed_partial_stream(tap["x"], routing, tap["w01"], tap["w2"])
-            ttnn.synchronize_device(mesh)
-        report["demo_repeat_equal"] = all(torch.equal(a, b) for a, b in zip(per_chip(ttnn, again), demo))
-        ttnn.deallocate(again)
-        moe = SlabMoe(mesh, ns.rows, ring, fidelity=ns.fidelity, mt_a=ns.mt_a, cores=ns.cores)
-        report["cb_bytes"] = dataclasses.asdict(moe.cb)
-        moe.plan(ind, sc)
-        moe.upload()
-        report["first_run_s"] = first_run(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], log)
-        dev = per_chip(ttnn, moe.partial)
-        report["chips"] = []
-        for c in range(CHIPS):
-            exp = None if ns.no_oracle else device_experts(ttnn, tap["w01"], tap["w2"], c, used_experts(moe, c))
-            report["chips"].append(chip_report(ttnn, moe, c, exp, x, dev[c], demo=demo[c]))
-            log(json.dumps({k: v for k, v in report["chips"][-1].items() if k != "plan"}))
-            del exp
-        report["verdict_vs_demo"] = verdict(report["chips"], "vs_demo")
-        report["ms"] = {"ours": time_ours(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, log)}
-        keep: list = []
-        report["ms"]["demo"] = time_trace(
-            ttnn, mesh, lambda: tap["moe"]._routed_partial_stream(tap["x"], routing, tap["w01"], tap["w2"]),
-            ns.reps, keep, log, "the demo stream's timing trace")
-        for t in keep:
-            ttnn.deallocate(t)
-        report["verdict_ms"] = {"pass": report["ms"]["ours"]["total"] <= EXIT_MS, "ms": report["ms"]["ours"]["total"], "limit": EXIT_MS}
-        log(json.dumps(report["ms"]))
-        moe.close()
-        # other x row-block sizes of phase A (fewer weight re-reads for hot experts, more L1): agreement with the demo and time
-        for mt in [int(v) for v in ns.also_mt_a.split(",") if v]:
-            other = SlabMoe(mesh, ns.rows, ring, fidelity=ns.fidelity, mt_a=mt, cores=ns.cores)
-            row: dict = {"cb_bytes": dataclasses.asdict(other.cb)}
-            try:
-                other.plan(ind, sc)
-                other.upload()
-                row["first_run_s"] = first_run(ttnn, mesh, other, tap["x"], tap["w01"], tap["w2"], log)
-                got = per_chip(ttnn, other.partial)
-                row["vs_demo"] = [stats(g.reshape(ns.rows, HIDDEN), d.reshape(ns.rows, HIDDEN)) for g, d in zip(got, demo)]
-                row["ms"] = time_ours(ttnn, mesh, other, tap["x"], tap["w01"], tap["w2"], ns.reps, log)
-            except Exception as e:                                   # noqa: BLE001  (e.g. the circular buffers do not fit: reported)
-                row["error"] = f"{type(e).__name__}: {str(e)[:400]}"
-            other.close()
-            report.setdefault("also_mt_a", {})[str(mt)] = row
-            log(json.dumps({"mt_a": mt, **{k: v for k, v in row.items() if k != "vs_demo"}}))
+        guard = MissGuard(mesh, getattr(chain, "misses_forbidden", False))
+        report["miss_guard"] = {"engine_forbids": guard.engine_forbids}
+        try:
+            check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe, routing_to_host, log)
+        finally:
+            guard.restore()
     finally:
         report["close_errors"] = backend.close()
     return report
+
+
+def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe, routing_to_host, log) -> None:
+    """Everything after the request, with misses allowed except in the timed traces (MissGuard)."""
+    import engine_resident
+    pair = engine_resident.routed_pairs(chain.construction.builder.expert_streamer, [ns.layer])[0]
+    report["tap"]["layer_matches_bf4_owner"] = (pair[1].buffer_address() == tap["w01"].buffer_address()
+                                                and pair[2].buffer_address() == tap["w2"].buffer_address())
+    bf4 = importlib.import_module(f"{PKG}.ttnn.bf4")
+    demo_moe = importlib.import_module(f"{PKG}.ttnn.moe")
+    ring = bf4.qualify_live_bf4_ring(mesh)
+    grid = mesh.compute_with_storage_grid_size()
+    report.update(ring_order=list(ring), grid=[grid.x, grid.y])
+    ind, sc = routing_to_host(tap["scores"], tap["indices"])
+    x = one_chip(ttnn, tap["x"], 0).reshape(ns.rows, HIDDEN)
+    demo = per_chip(ttnn, tap["demo"])
+    # the demo's stream again on the tapped inputs: the same partial (the tap's inputs are the slab's)
+    routing = demo_moe.Qwen38TTNNRouting(tap["scores"], tap["indices"], None)
+    with bounded("the demo's stream on the tapped inputs", STEP_BUDGET_S, log):
+        again = tap["moe"]._routed_partial_stream(tap["x"], routing, tap["w01"], tap["w2"])
+        ttnn.synchronize_device(mesh)
+    report["demo_repeat_equal"] = all(torch.equal(a, b) for a, b in zip(per_chip(ttnn, again), demo))
+    ttnn.deallocate(again)
+    moe = SlabMoe(mesh, ns.rows, ring, fidelity=ns.fidelity, mt_a=ns.mt_a, cores=ns.cores)
+    report["cb_bytes"] = dataclasses.asdict(moe.cb)
+    report["knobs"] = {"role_rot": moe.role_rot, "score_comp": moe.score_comp, **model_settings(moe)}
+    moe.plan(ind, sc)
+    moe.upload()
+    report["first_run_s"] = first_run(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], log)
+    dev = per_chip(ttnn, moe.partial)
+    report["chips"], oracles = [], []
+    for c in range(CHIPS):
+        exp = None if ns.no_oracle else device_experts(ttnn, tap["w01"], tap["w2"], c, used_experts(moe, c))
+        rep, oracle = chip_report(ttnn, moe, c, exp, x, dev[c], demo=demo[c])
+        report["chips"].append(rep)
+        oracles.append(oracle)
+        log(json.dumps({k: v for k, v in rep.items() if k != "plan"}))
+        del exp
+    report["verdict_vs_demo"] = verdict(report["chips"], "vs_demo")
+    if not ns.no_oracle:
+        report["verdict_model"] = verdict(report["chips"], "partial_vs_model", pcc=MODEL_PCC, rel=MODEL_REL)
+        report["verdict_vs_oracle"] = verdict(report["chips"], "partial_vs_oracle")
+        report["verdict_accuracy"] = verdict_accuracy(report["chips"])
+        # the score compensation's effect on the device: the partial again without it, against the oracle
+        if moe.score_comp:
+            moe.score_comp = False
+            first_run(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], log, phases="ABC")
+            raw = per_chip(ttnn, moe.partial)
+            report["without_score_comp"] = [stats(raw[c].reshape(ns.rows, HIDDEN), oracles[c]) for c in range(CHIPS)]
+            moe.score_comp = True
+            first_run(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], log, phases="ABC")
+    del oracles
+    report["ms"] = {"ours": time_ours(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, log, guard)}
+    keep: list = []
+    report["ms"]["demo"] = time_trace(
+        ttnn, mesh, lambda: tap["moe"]._routed_partial_stream(tap["x"], routing, tap["w01"], tap["w2"]),
+        ns.reps, keep, log, "the demo stream's timing trace", guard)
+    for t in keep:
+        ttnn.deallocate(t)
+    report["verdict_ms"] = {"pass": report["ms"]["ours"]["total"] <= EXIT_MS, "ms": report["ms"]["ours"]["total"], "limit": EXIT_MS}
+    report["gbps"] = phase_rates(report["chips"], report["ms"]["ours"])
+    log(json.dumps({"ms": report["ms"], "gbps": report["gbps"]}))
+    report["ms_variants"] = time_variants(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, variant_names(ns), log, guard)
+    report["bounds"] = bounds(report["ms"]["ours"], report["ms_variants"])
+    report["calibrated"] = calibrate(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, dev, report["ms_variants"], log, guard)
+    moe.close()
+    # other x row-block sizes of phase A (fewer weight re-reads for hot experts, more L1): agreement with the demo and time
+    for mt in [int(v) for v in ns.also_mt_a.split(",") if v]:
+        other = SlabMoe(mesh, ns.rows, ring, fidelity=ns.fidelity, mt_a=mt, cores=ns.cores)
+        row: dict = {"cb_bytes": dataclasses.asdict(other.cb)}
+        try:
+            other.plan(ind, sc)
+            other.upload()
+            row["first_run_s"] = first_run(ttnn, mesh, other, tap["x"], tap["w01"], tap["w2"], log)
+            got = per_chip(ttnn, other.partial)
+            row["vs_demo"] = [stats(g.reshape(ns.rows, HIDDEN), d.reshape(ns.rows, HIDDEN)) for g, d in zip(got, demo)]
+            row["ms"] = time_ours(ttnn, mesh, other, tap["x"], tap["w01"], tap["w2"], ns.reps, log, guard)
+        except Exception as e:                                   # noqa: BLE001  (e.g. the circular buffers do not fit: reported)
+            row["error"] = f"{type(e).__name__}: {str(e)[:400]}"
+        other.close()
+        report.setdefault("also_mt_a", {})[str(mt)] = row
+        log(json.dumps({"mt_a": mt, **{k: v for k, v in row.items() if k != "vs_demo"}}))
 
 
 def main(argv: list[str]) -> int:
@@ -405,10 +603,12 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--layer", type=int, default=24, help="moe: the backbone layer tapped")
     ap.add_argument("--prompt-ids", default=str(Path(os.environ.get("STRATA_DATA", ROOT.parent / "strata-data")) / "ref" / "speed-prompts-code-review.jsonl"))
     ap.add_argument("--prompt-name", default="code-review-4000-r0")
-    ap.add_argument("--no-oracle", action="store_true", help="moe: skip the float32 oracle and mirror (reads back the layer's experts)")
+    ap.add_argument("--no-oracle", action="store_true", help="moe: skip the float32 oracle and the model (reads back the layer's experts)")
     ap.add_argument("--also-mt-a", default="4", help="moe: other --mt-a values to check against the demo and time after the main check")
+    ap.add_argument("--variants", default=",".join(VARIANTS), help=f"phase A and B timing variants after the main timing ({', '.join(VARIANTS)}; empty: none)")
     ns = ap.parse_args(own)
     ns.engine_argv = engine_argv
+    variant_names(ns)
     import engine_main as M
     import host_profiles as H
     ens = M.build_parser().parse_args(["--serve", *engine_argv])
@@ -424,8 +624,9 @@ def main(argv: list[str]) -> int:
     else:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
-    summary = {k: report.get(k) for k in ("verdict_kernels", "verdict_vs_mirror", "verdict_vs_oracle", "verdict_vs_demo", "verdict_ms", "ms",
-                                          "tap", "error", "close_errors") if k in report}
+    summary = {k: report.get(k) for k in ("verdict_kernels", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
+                                          "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "error", "close_errors")
+               if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)
     ok = not report.get("error") and not report.get("close_errors")
     return 0 if ok else 1
