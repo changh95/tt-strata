@@ -63,3 +63,26 @@ barrier's kind on that NOC for the whole launch. Three kernels use it, and each 
 The streamer reader reads its weights over both NOCs and waits on NOC 1 per transaction id only (ids 1..3, the MoE's below 8, the router's 8).
 `tt/resident/noc_rules.py` checks every resident kernel source for these rules, per core role (`tt/tests/test_resident_noc_rules.py`); a new
 exception needs a review and an entry there.
+
+## MTP with two drafts (K = 2, a 3-row verify): an estimate (2026-12-04, not built)
+Inputs, device time per step after lever (1) (`docs/tt/evidence` lever1_hc_write_split; tpot, KCB 48): 1 row 7.39 / 8.02 ms, 2 rows
+10.16 / 11.34 ms at 1K / 32K, so the second row costs Δ2 = 2.77 / 3.33 ms; the 1-layer draft step D about 1.0 / 1.26 ms (R7.2); the serving
+loop's own time o about 0.6 ms (s17). Acceptance from `mtp_ref.py` (Ref A' backbone, the checkpoint's MTP, chained drafts, two code-review
+items): by depth 0.78 / 0.79 / 0.79 and 0.74 / 0.77 / 0.77 / 0.73, so the chained second draft keeps the first's rate; tokens per verify pass
+K = 1: 1.78 / 1.74, K = 2: 2.40 / 2.31.
+
+A K = 2 step is a 3-row main step (T2 + Δ3) plus two draft steps in sequence plus o. The third row's cost Δ3, part by part: the 2-row
+post-op stops at 2 rows (one O tile; at 3 rows two, and 6 T views instead of 4), about +0.4-0.6 ms; about 8-9 more experts in the union,
++0.5-0.6 ms, and the busiest chip's share +0.4; the mixers +0.45-0.77 ms (and the per-row selection at 32K). So Δ3 is about Δ2.
+
+| case | step (ms) | tokens / step | tok/s |
+| --- | --- | --- | --- |
+| 1K, K = 1 | 10.16 + 1.0 + 0.6 = 11.8 | 1.74-1.78 | 148-151 |
+| 1K, K = 2, Δ3 = 2.7 | 12.9 + 2.0 + 0.7 = 15.6 | 2.31-2.40 | 148-154 |
+| 1K, K = 2, Δ3 = 1.5 (a cheap third row) | 14.4 | 2.31-2.40 | 161-167 |
+| 32K, K = 1 | 13.2 | 1.74-1.78 | 132-135 |
+| 32K, K = 2, Δ3 = 3.3 | 17.9 | 2.31-2.40 | 129-135 |
+
+The rule: K = 2 wins when T2 + Δ3 + 2 D + o < (E2 / E1) (T2 + D + o), with E_K the tokens per pass (E2 / E1 = 1.33-1.35); at 1K that is
+Δ3 < 2.85-3.1 ms, today's Δ2. So K = 2 waits until the extra row gets cheaper (the 2-row post-op, the MoE balance); the same work speeds
+up K = 1 first. What K = 2 needs then: a 3-row HC post-op (O in two tiles), 3-row MoE records, a 3-row QSA verify, the draft chained.
