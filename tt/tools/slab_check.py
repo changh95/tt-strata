@@ -70,12 +70,12 @@ DEMO_PCC = 0.999                       # ours against the demo's partial: a wron
 HANG_EXIT = 4                          # the watchdog's exit code: a device step did not finish in its budget (reset the chips)
 STEP_BUDGET_S = 300                    # a first run (JIT compiles included) or one timing trace
 KNOBS = ("role_rot", "probe", "rd_mode", "rd_pkt", "wr_noc2")    # the SlabMoe attributes a variant may set (moe.py's knobs)
-DISPATCH_KNOBS = ("dsort", "dcost", "dpack")           # the dispatch's speed switches (moe_dispatch.cpp), for --dispatch-variants
+DISPATCH_KNOBS = ("dsort", "dcost", "dpack", "dlpt")   # the dispatch's speed switches (moe_dispatch.cpp), for --dispatch-variants
 DISPATCH_MARKS = {                                     # moe_dispatch.cpp's marks, in step order (AICLK ticks of the core's wall clock)
-    "leader": ("start", "reports", "bases_written", "bases_sent", "A_units", "A_sorted", "A_assigned", "A_pages", "B_units", "B_sorted",
-               "B_assigned", "B_pages", "C_units", "C_sorted", "C_assigned", "C_pages", "end"),
-    "worker": ("start", "routing", "counted", "reported", "bases", "placed", "written"),
+    "builder": ("start", "reports", "totals", "units", "sorted", "assigned", "pages", "end"),
+    "worker": ("start", "routing", "counted", "reported", "reports_in", "bases", "placed", "written"),
 }
+DISPATCH_BUILDERS = ("A", "B", "C")                    # marks pages 0-2; worker k's page is 3 + k
 TICKS_PER_US = 1350.0                                  # AICLK 1350 MHz, the clock of every T2 run so far (thermal logs)
 VARIANTS = {                           # name: SlabMoe attributes; phases A and B timed with them (or an inline "k=v:k=v" spec of KNOBS)
     "rot0": {"role_rot": False},
@@ -346,7 +346,7 @@ def dispatch_report(ttnn, moe) -> dict:
     u32 = lambda t, c: (one_chip(ttnn, t, c, torch.int64) & 0xFFFFFFFF)          # noqa: E731
     for c, plan in enumerate(moe.plans):
         st = u32(moe.tables["status"], c).reshape(-1)
-        out["status"].append([int(st[0]), int(st[1])])
+        out["status"].append([int(st[0]), int(st[1]), int(st[4]), int(st[8])])      # A's status and tiles, B's and C's status
         rows = u32(moe.tables["rows"], c).reshape(-1, W.ROW_ENTRY_WORDS)
         want = W.rows_image(plan, moe.tiles_max).reshape(-1, W.ROW_ENTRY_WORDS)
         real = torch.tensor([t != W.PAD for t in plan.row_token] + [False] * (rows.shape[0] - len(plan.row_token)))
@@ -359,7 +359,8 @@ def dispatch_report(ttnn, moe) -> dict:
                 n = 1 + (sum(len(u.words()) for u in per_core[i]) if per_core[i] else 0)
                 same &= bool(torch.equal(dev[i, :n], host[i, :n]))
         out["lists_equal"].append(same)
-    out["equal"] = all(out["rows_equal"]) and all(out["tok_equal"]) and all(out["lists_equal"]) and all(s[0] == 1 for s in out["status"])
+    out["equal"] = (all(out["rows_equal"]) and all(out["tok_equal"]) and all(out["lists_equal"])
+                    and all(s[0] == 1 and s[2] == 1 and s[3] == 1 for s in out["status"]))
     if "marks" in moe.tables:
         out["marks_us"] = dispatch_marks(ttnn, moe)
     return out
@@ -376,18 +377,19 @@ def step_us(row, names) -> dict:
 
 
 def dispatch_marks(ttnn, moe) -> list[dict]:
-    """Per chip: the leader's steps, and per step the slowest worker's (each core's own clock; the leader's `reports` step is its wait
-    for the slowest worker's report)."""
+    """Per chip: each builder's steps, and per step the slowest worker's (each core's own clock; a core's `reports` / `reports_in` step
+    is its wait for the slowest worker's report)."""
     import torch
     out = []
     workers = moe.rows // 128
+    nb = len(DISPATCH_BUILDERS)
     for c in range(moe.chips):
         m = (one_chip(ttnn, moe.tables["marks"], c, torch.int64) & 0xFFFFFFFF).reshape(-1, 32)
-        lead = step_us(m[0].tolist(), DISPATCH_MARKS["leader"])
-        ws = [step_us(m[1 + k].tolist(), DISPATCH_MARKS["worker"]) for k in range(workers)]
+        row = {f"builder_{b}": step_us(m[i].tolist(), DISPATCH_MARKS["builder"]) for i, b in enumerate(DISPATCH_BUILDERS)}
+        ws = [step_us(m[nb + k].tolist(), DISPATCH_MARKS["worker"]) for k in range(workers)]
         ws = [w for w in ws if w]
-        slow = {n: max(w[n] for w in ws) for n in (*DISPATCH_MARKS["worker"][1:], "total")} if ws else {}
-        out.append({"leader": lead, "worker_max": slow})
+        row["worker_max"] = {n: max(w[n] for w in ws) for n in (*DISPATCH_MARKS["worker"][1:], "total")} if ws else {}
+        out.append(row)
     return out
 
 

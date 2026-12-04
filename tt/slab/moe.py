@@ -51,8 +51,9 @@ DISPATCH_TOKENS = 128              # tokens per dispatch worker (moe_dispatch.cp
 DISPATCH_CAP = 3072                # units the dispatch leader can hold per phase (worst case at 2048 rows: 384 phase A blocks x 8 roles)
 DISPATCH_SCRATCH = 256 * 1024      # the dispatch cores' scratch circular buffer (moe_dispatch.cpp: the leader's layout, about 244 KB at cap)
 STATUS_WORDS = 16                  # the dispatch status page: [status, gathered row tiles, 0, ...]
-MARK_WORDS = 32                    # the dispatch's marks: page 0 the leader's steps, page 1 + k worker k's (moe_dispatch.cpp kMarkWords)
+MARK_WORDS = 32                    # the dispatch's marks: pages 0-2 the builders' steps (A, B, C), page 3 + k worker k's (kMarkWords)
 DISPATCH_WORKERS_MAX = 16
+DISPATCH_BUILDERS = 3              # moe_dispatch.cpp version 2: phases A, B and C's lists built in parallel on logical cores 0, 1, 2
 
 
 @dataclasses.dataclass(frozen=True)
@@ -85,7 +86,8 @@ class SlabMoe:
 
     def __init__(self, mesh, rows: int, ring_order: Sequence[int], *, fidelity: str = "LoFi", mt_a: int = W.MT_A, mt_b: int = W.MT_B,
                  cores: int | None = None, rates: W.Rates | None = None, role_rot: bool = True, score_comp: bool | None = None,
-                 probe: int = 0, rd_mode: int = 2, rd_pkt: int = 11520, wr_noc2: int = 0, dsort: int = 1, dcost: int = 1, dpack: int = 1):
+                 probe: int = 0, rd_mode: int = 2, rd_pkt: int = 11520, wr_noc2: int = 0, dsort: int = 1, dcost: int = 1, dpack: int = 1,
+                 dlpt: int = 1):
         import ttnn
         self.ttnn, self.mesh, self.rows = ttnn, mesh, rows
         if rows % TILE:
@@ -108,7 +110,7 @@ class SlabMoe:
         self.fidelity, self.mt_a, self.mt_b = fidelity, mt_a, mt_b
         self.role_rot, self.probe = role_rot, probe
         self.rd_mode, self.rd_pkt, self.wr_noc2 = rd_mode, rd_pkt, wr_noc2
-        self.dsort, self.dcost, self.dpack = dsort, dcost, dpack     # the dispatch's speed switches (moe_dispatch.cpp; 0 = version 1's way)
+        self.dsort, self.dcost, self.dpack, self.dlpt = dsort, dcost, dpack, dlpt   # the dispatch's speed switches (moe_dispatch.cpp)
         self.score_comp = fidelity in W.TRUNCATING_FIDELITIES if score_comp is None else score_comp
         self.rates = rates or W.Rates()
         self.cb = CbPlan.of(mt_a, mt_b)
@@ -166,7 +168,7 @@ class SlabMoe:
             "list_a": self._put(z(self.cores_padded, W.LIST_WORDS)), "list_b": self._put(z(self.cores_padded, W.LIST_WORDS)),
             "list_c": self._put(z(self.cores_padded, W.LIST_WORDS)), "rows": self._put(z(self.tiles_max, W.ROWS_WORDS)),
             "tok": self._put(z(self.rows // TILE, TILE * W.TOK_WORDS)), "status": self._put(z(1, STATUS_WORDS)),
-            "marks": self._put(z(1 + DISPATCH_WORKERS_MAX, MARK_WORDS)),
+            "marks": self._put(z(DISPATCH_BUILDERS + DISPATCH_WORKERS_MAX, MARK_WORDS)),
         }
 
     # ---- the programs -----------------------------------------------------------------------------------------------------------------
@@ -205,29 +207,30 @@ class SlabMoe:
         ]
 
     def program_dispatch(self, scores, indices):
-        """Phase 0: per chip a leader (logical core 0) and R / 128 workers (cores 1 ..), one data-movement kernel each (RISCV_0, NOC 0);
-        per-chip programs (the chip's index is a common runtime arg), as the resident builds them (tt/resident/qwen36_resident/model.py:
-        3391); NOC coordinates from mesh.worker_core_from_logical_core (model.py:1460)."""
+        """Phase 0: per chip three builders (logical cores 0, 1, 2: phases A, B, C's lists) and R / 128 workers (cores 3 ..), one
+        data-movement kernel each (RISCV_0, NOC 0); per-chip programs (the chip's index is a common runtime arg), as the resident builds
+        them (tt/resident/qwen36_resident/model.py:3391); NOC coordinates from mesh.worker_core_from_logical_core (model.py:1460): every
+        worker writes its report to every dispatch core."""
         ttnn = self.ttnn
         workers = self.rows // DISPATCH_TOKENS
         if self.rows % DISPATCH_TOKENS or not 1 <= workers <= DISPATCH_WORKERS_MAX:
             raise ValueError(f"the dispatch takes 128 to 2048 rows in steps of 128, got {self.rows}")
-        cores = self.cores[: 1 + workers]
+        cores = self.cores[: DISPATCH_BUILDERS + workers]
         core_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
         phys = [self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for x, y in cores]
         rt = ttnn.RuntimeArgs()
         for i, (x, y) in enumerate(cores):
-            rt[x][y] = [0, 0] if i == 0 else [1, i - 1]
+            rt[x][y] = [(0, 2, 3)[i], 0] if i < DISPATCH_BUILDERS else [1, i - DISPATCH_BUILDERS]
         named = [("cap", DISPATCH_CAP), ("mt_a", self.mt_a), ("mt_b", self.mt_b), ("list_bytes", LIST_BYTES), ("sem_reports", 0),
-                 ("sem_bases", 1), ("scratch_bytes", DISPATCH_SCRATCH), ("dsort", int(self.dsort)), ("dcost", int(self.dcost)),
-                 ("dpack", int(self.dpack))] + list(zip(("chip_bpns", "core_bpns", "a_tile_ns", "b_tile_ns", "unit_ns"), self.rates.words()))
+                 ("scratch_bytes", DISPATCH_SCRATCH), ("dsort", int(self.dsort)), ("dcost", int(self.dcost)), ("dpack", int(self.dpack)),
+                 ("dlpt", int(self.dlpt))] + list(zip(("chip_bpns", "core_bpns", "a_tile_ns", "b_tile_ns", "unit_ns"), self.rates.words()))
         t = self.tables
         pd = ttnn.MeshProgramDescriptor()
         for chip in range(self.chips):
-            common = [chip, self.rows, workers, phys[0].x, phys[0].y, indices.buffer_address(), scores.buffer_address(),
+            common = [chip, self.rows, workers, 0, 0, indices.buffer_address(), scores.buffer_address(),
                       t["rows"].buffer_address(), t["tok"].buffer_address(), t["list_a"].buffer_address(), t["list_b"].buffer_address(),
                       t["list_c"].buffer_address(), t["status"].buffer_address(), len(self.cores), t["marks"].buffer_address()]
-            for p in phys[1:]:
+            for p in phys:
                 common += [p.x, p.y]
             kernel = ttnn.KernelDescriptor(
                 kernel_source=str(KDIR / "moe_dispatch.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
@@ -235,7 +238,7 @@ class SlabMoe:
                 config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default))
             fmt = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=DISPATCH_SCRATCH)
             cbs = [ttnn.CBDescriptor(total_size=DISPATCH_SCRATCH, core_ranges=core_set, format_descriptors=[fmt])]
-            sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in (0, 1)]
+            sems = [ttnn.SemaphoreDescriptor(id=0, core_ranges=core_set, initial_value=0)]
             coord = ttnn.MeshCoordinate(0, chip)
             pd[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=sems, cbs=cbs)
         return pd

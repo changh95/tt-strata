@@ -501,3 +501,43 @@ gives the default's partial bit for bit.
   times it; `calibrated` now takes both the compute (noreads) and the DRAM (nomath) rates.
 - Not in this change: a contribution layout of (row tile, role) blocks, one 20 KB write per slot instead of 32 of 640 B. Phase C would
   then read by role (320 columns, 8 chunks instead of 5); the dispatch's C units change with it. It waits for this change's numbers.
+
+## 15. Phase D, version 2: three builders (2026-12-04)
+
+**The marks of version 1** (queue135, `strata-data/probes/p1/rp1d3-*/`; layer 24's real slab, chip 0, µs; the other chips within a few):
+- The lists equal the host's in every variant. D: 0.813 ms with every switch off, 0.655 with the new defaults; the radix sort is the whole
+  gain (about 0.15 ms), the cost table and the packed pages none.
+- The leader: 644 µs, spread over every step: reports 27, bases 74, then per phase units / sorted / assigned / pages: A 30 / 46 / 59 / 25,
+  B 27 / 43 / 53 / 23, C 6 / 68 / 127 / 35. The slowest worker: 152 µs, 80 of them waiting for its bases.
+- On the data-movement RISC-V every L1 access costs several cycles, so no single step is the cost: the leader's sequence is.
+
+**Version 2** (`kernels/moe_dispatch.cpp`):
+- Three builders, logical cores 0, 1, 2: phase A's lists, phase B's and phase C's, in parallel. Workers on cores 3 ...
+- Each worker writes its report into every dispatch core's L1 (the same offset on all) and increments each one's semaphore. Every core
+  sums the reports itself: the builders their totals and first tiles (C its row tiles' slot counts), each worker its own bases (the
+  first tiles and the earlier workers' counts). The leader's 74 µs bases step and the workers' 80 µs wait go.
+- `lpt_fast` (switch `dlpt`, default on): the same assignment as `lpt`. The first `cores` units go to cores 0, 1, ... directly (all
+  loads are 0 then); the rest through a heap of packed keys, load << 8 | core, one 64-bit compare instead of two loads through an index.
+- Phase C's units sorted by a counting sort over their 10 plane counts (with `dlpt`): their cost grows with the planes, so the order is
+  the radix sort's.
+- Status: builder A writes [status, row tiles] at word 0 of the status page, B its status at word 4, C at word 8. An overflow (which
+  the cap rules out at 2,048 rows) now empties only that phase's lists.
+- The CPU harness builds the host's lists word for word with every switch (and with fewer units than cores, and with measured rates).
+
+**Expected** (from version 1's marks): the slowest worker about 45 µs to report (routing 8, count 20, the report to 19 cores), then
+each builder: totals about 28, then A about 30 + 46 + 15 + 25, B about 27 + 43 + 15 + 23, C about 6 + 5 + 25 + 35. D about 0.19 ms
+against 0.65; the workers about 0.13 ms in parallel. Next after its marks: A's and B's sorts (46 and 43 µs: the radix sort's 256-entry
+passes dominate at 140 units; a counting sort by cost rank over the few distinct (row tiles, role run) costs would cut it).
+
+**Hiding D in our slab program (RP4).** D needs only the routing; the shared expert needs only x. So D could run beside the shared
+expert, on its own cores:
+- With sub-devices, as `deepseek_v3_d_p`'s `overlap_shared_expert_with_dispatch` and `minimax_m3/tt/moe/shared_overlap.py:1-25` do (a
+  dispatch strip of the grid's top rows, the shared expert on the rest). But ttnn forbids loading or clearing a sub-device manager inside
+  a trace capture, so the trace splits at every load and clear (`deepseek_v3_d_p/utils/sub_device_trace.py:7-14`): two splits per
+  layer, 96 trace segments per slab with host steps between them, and each load or clear drains the device. Not for us.
+- Better: one program holding both D's kernels (its 19 cores: two strip rows of 11 and 8) and our own shared-expert kernels (the other
+  91 cores). A program's circular buffers are per core range, so D's 256 KB scratch sits only on its cores. Then D costs nothing while
+  it is shorter than the shared expert on 91 cores, and the shared expert loses 17% of its cores. Today the demo's router and shared
+  expert take 0.6 ms per layer (`moe.router_shared`, 28.6 ms per slab, §1 of the plan); 2a's estimate is 0.2-0.3 ms per layer. D version
+  2 at about 0.19 ms would hide under it.
+- Until RP4, in the drop-in, D runs in series: about 0.19 ms per layer, 9 ms per slab.

@@ -29,8 +29,8 @@ def harness(tmp_path_factory):
     return exe
 
 
-def run(exe, ind, bits, chip, K, rates=W.Rates(), mt_a=W.MT_A, mt_b=W.MT_B, dsort=1, dcost=1):
-    lines = [" ".join(map(str, [len(ind), K, chip, CORES, mt_a, mt_b, *rates.words(), dsort, dcost]))]
+def run(exe, ind, bits, chip, K, rates=W.Rates(), mt_a=W.MT_A, mt_b=W.MT_B, dsort=1, dcost=1, dlpt=1):
+    lines = [" ".join(map(str, [len(ind), K, chip, CORES, mt_a, mt_b, *rates.words(), dsort, dcost, dlpt]))]
     lines += [" ".join(map(str, list(map(int, i)) + list(map(int, b)))) for i, b in zip(ind, bits)]
     out = subprocess.run([str(exe)], input="\n".join(lines) + "\n", capture_output=True, text=True, check=True).stdout
     res = {"rows": {}, "tok": {}, "lists": {"A": {}, "B": {}, "C": {}}}
@@ -51,9 +51,9 @@ def bf16_bits(sc):
     return (sc.bfloat16().view(torch.int16).to(torch.int64) & 0xFFFF)
 
 
-def check(exe, ind, sc, chip, K, rates=W.Rates(), dsort=1, dcost=1):
+def check(exe, ind, sc, chip, K, rates=W.Rates(), dsort=1, dcost=1, dlpt=1):
     plan = W.build(ind, sc.float(), chip, CORES, rates)
-    dev = run(exe, ind, bf16_bits(sc), chip, K, rates, dsort=dsort, dcost=dcost)
+    dev = run(exe, ind, bf16_bits(sc), chip, K, rates, dsort=dsort, dcost=dcost, dlpt=dlpt)
     assert dev["tiles"] == plan.tiles
     want_rows = {p: (t, b) for p, (t, b) in enumerate(zip(plan.row_token, plan.row_score_bits)) if t != W.PAD}
     assert dev["rows"] == want_rows
@@ -101,14 +101,20 @@ def test_the_dispatch_equals_the_host_builder_with_measured_rates(harness):
     W.check_cover(cal)
 
 
-@pytest.mark.parametrize("dsort,dcost", [(0, 0), (1, 0), (0, 1), (1, 1)])
-def test_every_dispatch_switch_gives_the_same_lists(harness, dsort, dcost):
-    """The radix sort and the cost table (moe_dispatch.cpp dsort, dcost) build the host builder's lists word for word, as the first
-    version's heapsort and direct costs do: a hot expert (row blocks, role splits) and many equal costs (ties in emission order)."""
+@pytest.mark.parametrize("dsort,dcost,dlpt", [(0, 0, 0), (1, 0, 0), (0, 1, 0), (1, 1, 0), (0, 0, 1), (1, 1, 1)])
+def test_every_dispatch_switch_gives_the_same_lists(harness, dsort, dcost, dlpt):
+    """The radix sort, the cost table and lpt_fast with C's counting sort (moe_dispatch.cpp dsort, dcost, dlpt) build the host builder's
+    lists word for word, as the first version's heapsort, direct costs and lpt do: a hot expert (row blocks, role splits), many equal
+    costs (ties in emission order), fewer units than cores (R 256), and measured rates."""
     ind, sc = synthetic(7, 2048, 0, hot_share=0.6)
-    check(harness, ind, sc, 0, 16, dsort=dsort, dcost=dcost)
+    check(harness, ind, sc, 0, 16, dsort=dsort, dcost=dcost, dlpt=dlpt)
     ind, sc = synthetic(8, 1024, 3, hot_share=0.0)
-    check(harness, ind, sc, 3, 8, dsort=dsort, dcost=dcost)
+    check(harness, ind, sc, 3, 8, dsort=dsort, dcost=dcost, dlpt=dlpt)
+    ind, sc = synthetic(9, 256, 1)
+    check(harness, ind, sc, 1, 2, dsort=dsort, dcost=dcost, dlpt=dlpt)
+    rates = W.Rates(chip_bpns=320, core_bpns=3, a_tile_ns=4143, b_tile_ns=6390)
+    ind, sc = synthetic(10, 2048, 2, hot_share=0.3)
+    check(harness, ind, sc, 2, 16, rates, dsort=dsort, dcost=dcost, dlpt=dlpt)
 
 
 def test_a_chip_with_no_pairs_gets_empty_lists(harness):

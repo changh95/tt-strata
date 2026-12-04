@@ -408,6 +408,75 @@ inline void lpt(const Unit* u, const uint32_t* order, uint32_t n, uint32_t cores
     }
 }
 
+// lpt's assignment, faster (the dispatch's marks: lpt was 53-127 us a phase on the DM RISC-V, where every L1 access costs several
+// cycles). The first `cores` units go to cores 0, 1, ... in order: every load is 0 then and every cost is above 0, so the least-loaded
+// core with the lowest index is the next one. Then a binary heap of packed keys, load << 8 | core: one 64-bit compare orders by load
+// and then by core, as lpt's `less` does, with no indirection through a load array. Needs cores <= 256. heap: cores words x 2.
+inline void lpt_fast(const Unit* u, const uint32_t* order, uint32_t n, uint32_t cores, uint32_t* core_of, uint32_t* per_core,
+                     uint64_t* heap) {
+    for (uint32_t c = 0; c < cores; c++) {
+        per_core[c] = 0;
+        heap[c] = c;                 // load 0
+    }
+    const uint32_t first = n < cores ? n : cores;
+    for (uint32_t i = 0; i < first; i++) {
+        core_of[i] = i;
+        per_core[i] = 1;
+        heap[i] = ((uint64_t)u[order[i]].cost << 8) | i;
+    }
+    if (first == n) {
+        return;
+    }
+    auto sift = [&](uint32_t j) {
+        const uint64_t key = heap[j];
+        while (true) {
+            const uint32_t l = 2 * j + 1;
+            if (l >= cores) {
+                break;
+            }
+            uint32_t m = l;
+            if (l + 1 < cores && heap[l + 1] < heap[l]) {
+                m = l + 1;
+            }
+            if (heap[m] >= key) {
+                break;
+            }
+            heap[j] = heap[m];
+            j = m;
+        }
+        heap[j] = key;
+    };
+    for (uint32_t j = cores / 2; j-- > 0;) {
+        sift(j);
+    }
+    for (uint32_t i = first; i < n; i++) {
+        const uint32_t c = (uint32_t)(heap[0] & 0xFF);
+        core_of[i] = c;
+        per_core[c]++;
+        heap[0] += (uint64_t)u[order[i]].cost << 8;
+        sift(0);
+    }
+}
+
+// combine_units' order for sort_units: by planes descending (a combine unit's cost grows with its planes), ties in emission order; a
+// counting sort over the 10 plane counts. count: 11 words.
+inline void sort_combine(const Unit* u, uint32_t n, uint32_t* order, uint32_t* count) {
+    for (uint32_t p = 0; p <= kTopK; p++) {
+        count[p] = 0;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        count[kTopK - u[i].w[2]]++;
+    }
+    for (uint32_t p = 0, at = 0; p <= kTopK; p++) {
+        const uint32_t c = count[p];
+        count[p] = at;
+        at += c;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        order[count[kTopK - u[i].w[2]]++] = i;
+    }
+}
+
 // The units grouped by core, each core's in assignment order: slot[start[c] .. start[c + 1]) are core c's positions in `order`.
 // start: cores + 1 words; slot: n + cores words (the last cores are scratch).
 inline void bucket(const uint32_t* core_of, uint32_t n, const uint32_t* per_core, uint32_t cores, uint32_t* start, uint32_t* slot) {
