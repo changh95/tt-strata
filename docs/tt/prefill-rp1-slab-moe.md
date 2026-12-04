@@ -541,3 +541,91 @@ expert, on its own cores:
   expert take 0.6 ms per layer (`moe.router_shared`, 28.6 ms per slab, §1 of the plan); 2a's estimate is 0.2-0.3 ms per layer. D version
   2 at about 0.19 ms would hide under it.
 - Until RP4, in the drop-in, D runs in series: about 0.19 ms per layer, 9 ms per slab.
+
+## 16. The writes: contribution blocks (2026-12-04)
+
+**The write sweep** (queue136, `strata-data/probes/p1/rp1b-{syn,moe}/`; layer 24's real slab, rd_mode 2 by default; every real variant
+bit-equal): 1.758 ms per layer (X 0.062, A 0.979, B 0.569, C 0.162; the demo 6.41).
+
+| Variant | A ms (GB/s) | B ms (GB/s) |
+| --- | --- | --- |
+| no writes (probe 16) | 0.849 (363) | 0.338 (472) |
+| reads only (probe 17) | 0.697 (442) | 0.310 (514) |
+| wr_noc2, real | 0.951 | 0.482 |
+| wr_noc2, nomath | 0.841 | 0.447 |
+
+- The reads reach 442-514 GB/s: the bank rate. The handshakes cost nothing (probe 19). What is left is the writes (A 0.13 ms, B 0.23,
+  0.09 with wr_noc2) and the compute's overlap. wr_noc2 is now the default (about 1.65 ms per layer).
+- The byte-balanced schedules (calibrated, core 3 / chip 330, core 4 / chip 360) gave 1.73-1.76 ms, and B's busiest core kept 40 slots.
+  Why: with the default rates the busiest core holds one unsplit unit, an expert block of 5 row tiles and all 8 roles (40 slots), whose
+  modelled cost (its compute) stays under the split target (the phase's DRAM floor). With byte costs the big units do split, into runs
+  of 4 roles (B's bytes 159 -> 164 MB, the re-read `a` tiles), but at about 360 µs each against a fair share of about 445 µs a core still
+  takes two of them (680 µs, 36-40 slots): the units are too large for the longest-first assignment to balance. Smaller units (a lower
+  target) would balance the slots for more `a` re-reads; with one write per slot (below) a slot costs little, so this waits.
+
+**The contribution blocks** (`kernels/moe_common.hpp` `contrib_page`):
+- The contribution buffer holds (row tile, role) blocks: block (g, role) is the 32 gathered rows of row tile g for the role's 320
+  output columns, row-major [32, 320] bf16, 20,480 B, one DRAM page: page g * 8 + (role + g) mod 8, so a role's blocks sit in all 8
+  banks.
+- Phase B writes a slot (a role's 10 output tiles of a row tile, already row-major from the packer) with one 20,480 B write instead of
+  32 writes of 640 B. An expert's padding rows are written too; phase C never reads them.
+- Phase C's units become one role each (`C_TILES` 10, `C_CHUNKS` 8: 512 units at 2,048 rows instead of 320): per token and plane one
+  640 B read at row q mod 32 of block (q / 32, role), then the sum of 10 tiles (passes of 4, 4 and 2 in DEST) and their tilize. Its
+  circular buffers shrink (the planes slot from 2 x 160 to 2 x 100 tiles).
+- Phase C's reader read over both NOCs (with rd_mode 2) and its writer wrote over both (with wr_noc2). The first device run hung in
+  phase C: §17 has the cause and the fix (C's two-NOC reads and writes are now their own switches, off by default).
+- The dispatch's combine units follow (`kChunks` 8, a plane 20,480 B); the harness checks them word for word. Every element's
+  arithmetic is unchanged, so the partial is the same bit for bit as with the row layout. `moe.contrib_rows` turns the device's blocks
+  back into rows for `slab_check`.
+- Expected: B's write cost (0.23 ms, 0.09 with wr_noc2) down to the 20 KB writes' share of the DRAM (43 MB in large writes, about 0.1 ms
+  under the reads); C about the same bytes in more, smaller reads.
+
+## 17. The phase C hang and the two-NOC waits (2026-12-04)
+
+**What happened** (queue138, `docs/incidents/2026-12-04.md`): the first run with the blocks finished phases X, A and B and hung in phase
+C. The watchdog named it and the chips were reset.
+
+**The cause** (found on the CPU, from the pinned tree):
+- C's reader waited for its two-NOC reads with the plain barrier on both NOCs: `noc_async_read_barrier(other NOC)`. That wait never
+  finishes on the other NOC.
+- A plain wait compares the NOC's status counter with the RISC-V's own count of its requests: `NIU_MST_RD_RESP_RECEIVED ==
+  noc_reads_num_issued[noc]` (`ncrisc_noc_reads_flushed`, `tt_metal/hw/inc/internal/tt-1xx/blackhole/noc_nonblocking_api.h:599-601`;
+  the writes: `:728-730`, `:750-752`).
+- The status counter is one per NOC and core. It counts the requests of both RISC-Vs since reset.
+- The firmware sets the RISC-V's count to the counter only for the kernel's own NOC: `noc_local_state_init(NOC_INDEX)` at kernel
+  start (`tt_metal/hw/firmware/src/tt-1xx/ncrisck.cc:60-62`, `brisck.cc:66-68`); BRISC's firmware also syncs only `noc_index`
+  (`brisc.cc:602-609`).
+- An NCRISC kernel keeps its own counts, zero at start (`ncrisck.cc:32-36`). C's reader runs on NCRISC (NOC 1). Its count on NOC 0
+  starts at zero, while NOC 0's counter holds every read of the core so far. They never match: the hang.
+- A and B never hit it: their two-NOC reads (rd_mode 2) wait per transaction id (`moe_read.hpp`, since §12).
+- The same flaw sits in the two-NOC writes (wr_noc2) of all three writers. They run on BRISC (NOC 0) and waited with the plain write
+  barriers on NOC 1. BRISC's count for NOC 1 carries what earlier kernels left. It matched in our runs because no kernel on those cores
+  wrote on NOC 1 from NCRISC since the last sync (our readers never write). After a demo op whose NCRISC writes on NOC 1, it would not
+  match, and phase A or B would hang. That would hit the drop-in in serving.
+- The circular buffer counts of C were checked too and agree: the reader pushes 100 tiles per unit and compute pops 100; compute packs
+  10 tiles in passes of 4, 4 and 2 and the writer waits for 10; CB 1 holds 2 x 100 tiles, CB 2 2,688 B, CB 3 10 tiles, CB 16 20.
+
+**The fix** (`kernels/moe_read.hpp` `RowReads`, `kernels/moe_write.hpp` `Writes`):
+- Two-NOC traffic is only ever waited for per transaction id. A transaction-id wait reads the NOC's outstanding count of that id
+  alone (`noc_nonblocking_api.h:603-605`, `:754-762`). It is zero when that id's requests are done, whatever happened before.
+- The ids are the core's own: the readers use 1 and 2, the writers 3. Reads and writes share the per-id counters
+  (`NIU_MST_REQS_OUTSTANDING_ID`, `noc/noc_parameters.h:107-108`). Each two-NOC path resets its id on both NOCs at start and puts id 0
+  back on the command buffers at the end (as the deepseek prefill combine's writer does, `writer_untilize.cpp:363`).
+- The two-NOC writes go as one-packet writes with the id (`noc_async_write_one_packet_with_trid`, `dataflow_api.h:2632`, at most 16 KB
+  per packet): B's 20 KB block is two packets. The waits are `noc_async_write_flushed_with_trid` (`:2782`) and
+  `noc_async_write_barrier_with_trid` (`:2752`).
+- One-NOC paths stay as in version 0: plain calls on the kernel's own NOC.
+- Phase C has its own switches: `c_rd2` (its reads over both NOCs) and `c_wr2` (its writes over both). Both are off by default until
+  measured. wr_noc2 is now A and B only.
+- A test (`test_no_plain_barrier_on_the_other_noc`) fails on any plain wait in our kernels that names a NOC other than `noc_index`.
+- `slab_check --knobs k=v:k=v` sets the knobs for a run; a variant of C's knobs is timed in phase C too; each variant's first run is
+  named in the log before it starts. With the device dispatch, the phases do not run when its lists differ from the host's.
+
+**The next device run** (`probes/p1/rp1/rp1-blocks2.sh`), each step phase by phase under the watchdog, stopping at the first failure:
+1. synthetic, host lists, every write on one NOC (`--knobs wr_noc2=0`), C on one NOC: the sanity check of the new build and of the
+   blocks.
+2. synthetic, host lists, the defaults (A and B write over both NOCs on transaction id 3); then the variants `wr_noc2=0`, `c_wr2=1`,
+   `c_rd2=1`, `c_rd2=1:c_wr2=1`, each bit-equal to the default.
+3. synthetic, the device dispatch: its blocks lists equal the host's, the total with D.
+4. layer 24's real slab with the oracle (below 50 C), the device dispatch: the gates again, the time per phase, the probes and the
+   C variants that passed step 2.

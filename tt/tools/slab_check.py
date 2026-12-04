@@ -2,7 +2,7 @@
 """Device checks of the slab MoE (P1 RP1, docs/tt/prefill-rp1-slab-moe.md §7 and §11; tt/slab/moe.py and tt/slab/kernels/).
 
     slab_check.py synthetic --out OUT.json [--experts 16] [--rows 2048] [--hot 600] [--reps 10] [--fidelity LoFi] [--dispatch device]
-                            [-- ENGINE OPTIONS]
+                            [--knobs k=v:k=v] [--variants ...] [-- ENGINE OPTIONS]
     slab_check.py moe       --out OUT.json [--layer 24] [--prompt-name code-review-4000-r0] [--reps 10] [--no-oracle] [--dispatch device]
                             [-- ENGINE OPTIONS]
 
@@ -13,7 +13,12 @@ and so does every timing trace; a step past its budget is named in the log and t
 script's KILL timeout. The kernels themselves have no bounded waits (the circular-buffer waits of tt-metal's kernel API block).
 
 The tables and lists (--dispatch): built on the device from the routing by phase D (kernels/moe_dispatch.cpp) and compared word for word
-with the host builder's (`dispatch` in the report), or uploaded from the host (`host`). With the device dispatch, the timing has D in it.
+with the host builder's (`dispatch` in the report; if they differ the phases do not run, the report says so), or uploaded from the host
+(`host`). With the device dispatch, the timing has D in it.
+
+The knobs (moe.py: role_rot, probe, rd_mode, rd_pkt, wr_noc2, c_rd2, c_wr2): --knobs k=v:k=v sets them for the run (the first run, the
+checks, the timing); the variants start from them. A variant of C's knobs is timed in phase C too. Each variant's first run is named in
+the log before it starts, so a hang in it is named.
 
 Program-cache misses (MissGuard): the serving engine forbids them once its warm pass is done. slab_check allows them while it compiles and
 warms its own programs, and runs every timed trace in the forbidden state, as the engine runs its traces.
@@ -69,7 +74,8 @@ MODEL_PCC, MODEL_REL = 0.99999, 4e-3   # the kernels against the CPU model of th
 DEMO_PCC = 0.999                       # ours against the demo's partial: a wrong row, expert or slot falls far below
 HANG_EXIT = 4                          # the watchdog's exit code: a device step did not finish in its budget (reset the chips)
 STEP_BUDGET_S = 300                    # a first run (JIT compiles included) or one timing trace
-KNOBS = ("role_rot", "probe", "rd_mode", "rd_pkt", "wr_noc2")    # the SlabMoe attributes a variant may set (moe.py's knobs)
+KNOBS = ("role_rot", "probe", "rd_mode", "rd_pkt", "wr_noc2", "c_rd2", "c_wr2")   # the SlabMoe attributes a variant may set (moe.py's knobs)
+C_KNOBS = ("c_rd2", "c_wr2")          # phase C's: a variant that sets one is timed in phase C too
 DISPATCH_KNOBS = ("dsort", "dcost", "dpack", "dlpt")   # the dispatch's speed switches (moe_dispatch.cpp), for --dispatch-variants
 DISPATCH_MARKS = {                                     # moe_dispatch.cpp's marks, in step order (AICLK ticks of the core's wall clock)
     "builder": ("start", "reports", "totals", "units", "sorted", "assigned", "pages", "end"),
@@ -225,9 +231,25 @@ def variant_knobs(name: str) -> dict:
     return knobs
 
 
+def run_knobs(spec: str) -> dict:
+    """--knobs: the run's settings, k=v:k=v over KNOBS (empty: moe.py's defaults); the main run uses them and the variants start from them."""
+    if not spec:
+        return {}
+    if spec in VARIANTS:
+        raise ValueError(f"--knobs {spec!r}: want k=v:k=v over {KNOBS}")
+    return variant_knobs(spec)
+
+
+def set_knobs(moe, knobs: dict) -> dict:
+    """The knobs on a SlabMoe; returns every knob's value after, for the report."""
+    for k, v in knobs.items():
+        setattr(moe, k, v)
+    return {k: int(getattr(moe, k)) for k in KNOBS}
+
+
 def time_variants(ttnn, mesh, moe, x, w01, w2, reps: int, names, log=print, guard: MissGuard | None = None, ref: list | None = None) -> dict:
-    """Phases A and B with each variant's knobs (variant_knobs): warmed (compiled) with misses allowed, then timed. The knobs are put back
-    after each; a variant's error is reported, not raised. The probes leave garbage in the scratch and the partial: run them last. A
+    """Phases A and B (and C, for a variant of C's knobs) with each variant's knobs (variant_knobs): warmed (compiled) with misses allowed,
+    then timed. The knobs are put back after each; a variant's error is reported, not raised. The probes leave garbage in the scratch and the partial: run them last. A
     variant without a probe (a read path, the rotation) computes the real partial: with `ref` (the default's partial per chip) its
     partial must be equal bit for bit (equal_default), since a read path or a role order changes no element's arithmetic."""
     import torch
@@ -236,14 +258,16 @@ def time_variants(ttnn, mesh, moe, x, w01, w2, reps: int, names, log=print, guar
         knobs = variant_knobs(name)
         saved = {k: getattr(moe, k) for k in knobs}
         real = not knobs.get("probe", 0)
+        sets = ("A", "B", "C") if any(k in C_KNOBS for k in knobs) else ("A", "B")
+        log(f"variant {name}: first run")                           # a hang in it is named right after this line
         try:
             for k, v in knobs.items():
                 setattr(moe, k, v)
-            first_run(ttnn, mesh, moe, x, w01, w2, log, phases="ABC" if real and ref is not None else "AB")
+            first_run(ttnn, mesh, moe, x, w01, w2, log, phases="ABC" if (real and ref is not None) or "C" in sets else "AB")
             equal = None
             if real and ref is not None:
                 equal = all(torch.equal(g, r) for g, r in zip(per_chip(ttnn, moe.partial), ref))
-            out[name] = time_ours(ttnn, mesh, moe, x, w01, w2, reps, log, guard, sets=("A", "B"))
+            out[name] = time_ours(ttnn, mesh, moe, x, w01, w2, reps, log, guard, sets=sets)
             if equal is not None:
                 out[name]["equal_default"] = equal
         except Exception as e:                                       # noqa: BLE001
@@ -334,7 +358,18 @@ def prepare(ttnn, mesh, moe, ind, sc, routing, mode: str, log) -> dict:
         ttnn.synchronize_device(mesh)
     rep = dispatch_report(ttnn, moe)
     log(json.dumps({"dispatch": rep}))
+    if not rep["equal"]:
+        raise ListsDiffer(rep)
     return rep
+
+
+class ListsDiffer(RuntimeError):
+    """The device dispatch's tables or lists differ from the host's: the phases must not run on them (a wrong list can send a reader to a
+    wrong address and hang it)."""
+
+    def __init__(self, rep: dict):
+        super().__init__("the device dispatch's tables or lists differ from the host's; the phases were not run")
+        self.rep = rep
 
 
 def dispatch_report(ttnn, moe) -> dict:
@@ -474,7 +509,8 @@ def chip_report(ttnn, moe, chip: int, experts: dict | None, x, partial_dev, demo
     exact = W.mirror(plan, x, experts)
     real = model["real"]
     a_dev = one_chip(ttnn, moe.a, chip).reshape(-1, INTER)[:rows]
-    c_dev = one_chip(ttnn, moe.contrib, chip).reshape(-1, HIDDEN)[:rows]
+    from slab.moe import contrib_rows
+    c_dev = contrib_rows(one_chip(ttnn, moe.contrib, chip), plan.tiles)
     rep["a_vs_model"] = stats(a_dev, model["a"])
     rep["contrib_vs_model"] = stats(c_dev[real], model["contrib"][real])
     rep["partial_vs_model"] = stats(got, model["partial"])
@@ -630,7 +666,7 @@ def run_synthetic(ns, ens, log) -> dict:
                              memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         moe = SlabMoe(mesh, ns.rows, ring, fidelity=ns.fidelity, mt_a=ns.mt_a, cores=ns.cores)
         report["cb_bytes"] = dataclasses.asdict(moe.cb)
-        report["knobs"] = {"role_rot": moe.role_rot, "score_comp": moe.score_comp, **model_settings(moe)}
+        report["knobs"] = {**set_knobs(moe, run_knobs(ns.knobs)), "score_comp": moe.score_comp, **model_settings(moe)}
         rep_rm = ttnn.ROW_MAJOR_LAYOUT
         # the routing as the demo hands it over: ROW_MAJOR [1, 1, R, 10], ids UINT16 (typecast on the device as ttnn/moe.py:876-879 does)
         it32 = ttnn.from_torch(ind.reshape(1, 1, ns.rows, 10).to(torch.int32), dtype=ttnn.uint32, layout=rep_rm, device=mesh,
@@ -641,7 +677,11 @@ def run_synthetic(ns, ens, log) -> dict:
                              memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
         routing = (st, it)
         dispatch_routing = routing if ns.dispatch == "device" else None
-        report["dispatch"] = prepare(ttnn, mesh, moe, ind, sc.float(), routing, ns.dispatch, log)
+        try:
+            report["dispatch"] = prepare(ttnn, mesh, moe, ind, sc.float(), routing, ns.dispatch, log)
+        except ListsDiffer as e:
+            report["dispatch"], report["error"] = e.rep, str(e)
+            return report
         report["first_run_s"] = first_run(ttnn, mesh, moe, xt, w01, w2, log)
         dev = per_chip(ttnn, moe.partial)
         report["chips"] = []
@@ -751,10 +791,14 @@ def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe
     ttnn.deallocate(again)
     moe = SlabMoe(mesh, ns.rows, ring, fidelity=ns.fidelity, mt_a=ns.mt_a, cores=ns.cores)
     report["cb_bytes"] = dataclasses.asdict(moe.cb)
-    report["knobs"] = {"role_rot": moe.role_rot, "score_comp": moe.score_comp, **model_settings(moe)}
+    report["knobs"] = {**set_knobs(moe, run_knobs(ns.knobs)), "score_comp": moe.score_comp, **model_settings(moe)}
     tap_routing = (tap["scores"], tap["indices"])
     dispatch_routing = tap_routing if ns.dispatch == "device" else None
-    report["dispatch"] = prepare(ttnn, mesh, moe, ind, sc, tap_routing, ns.dispatch, log)
+    try:
+        report["dispatch"] = prepare(ttnn, mesh, moe, ind, sc, tap_routing, ns.dispatch, log)
+    except ListsDiffer as e:
+        report["dispatch"], report["error"] = e.rep, str(e)
+        return
     report["first_run_s"] = first_run(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], log)
     dev = per_chip(ttnn, moe.partial)
     report["chips"], oracles = [], []
@@ -803,6 +847,7 @@ def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe
     # other x row-block sizes of phase A (fewer weight re-reads for hot experts, more L1): agreement with the demo and time
     for mt in [int(v) for v in ns.also_mt_a.split(",") if v]:
         other = SlabMoe(mesh, ns.rows, ring, fidelity=ns.fidelity, mt_a=mt, cores=ns.cores)
+        set_knobs(other, run_knobs(ns.knobs))
         row: dict = {"cb_bytes": dataclasses.asdict(other.cb)}
         try:
             row["dispatch"] = prepare(ttnn, mesh, other, ind, sc, tap_routing, ns.dispatch, log)
@@ -837,9 +882,11 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--also-mt-a", default="4", help="moe: other --mt-a values to check against the demo and time after the main check")
     ap.add_argument("--dispatch", default="device", choices=("device", "host"),
                     help="the tables and lists: built on the device from the routing (compared with the host's), or uploaded from the host")
+    ap.add_argument("--knobs", default="",
+                    help=f"the run's settings, k=v:k=v over {', '.join(KNOBS)} (empty: moe.py's defaults); the variants start from them")
     ap.add_argument("--variants", default=",".join(VARIANTS),
-                    help=f"phase A and B timing variants after the main timing: names ({', '.join(VARIANTS)}) or inline specs k=v:k=v over "
-                         f"{', '.join(KNOBS)}; empty: none")
+                    help=f"phase A and B timing variants after the main timing (C too for {', '.join(C_KNOBS)}): names "
+                         f"({', '.join(VARIANTS)}) or inline specs k=v:k=v over {', '.join(KNOBS)}; empty: none")
     ap.add_argument("--dispatch-variants", default="",
                     help=f"with --dispatch device: phase D again with switches k=v:k=v over {', '.join(DISPATCH_KNOBS)} (1 = the default), "
                          "each checked against the host's lists and timed")
@@ -848,6 +895,10 @@ def main(argv: list[str]) -> int:
                          "each bit-equal to the default and timed")
     ns = ap.parse_args(own)
     ns.engine_argv = engine_argv
+    try:
+        run_knobs(ns.knobs)
+    except ValueError as e:
+        raise SystemExit(f"--knobs: {e}") from None
     variant_names(ns)
     dispatch_variant_names(ns)
     rates_variant_names(ns)

@@ -11,7 +11,9 @@
 //              kernel on the core may issue NOC reads (incident 2026-12-03 (3): the barriers count per NOC and per core): the A and B
 //              writers issue none.
 // The transaction ids also keep our barriers apart from anything else: a trid barrier counts only its id's outstanding requests
-// (ncrisc_noc_read_with_transaction_id_flushed, tt_metal/hw/inc/internal/tt-1xx/blackhole/noc_nonblocking_api.h:603-605).
+// (ncrisc_noc_read_with_transaction_id_flushed, tt_metal/hw/inc/internal/tt-1xx/blackhole/noc_nonblocking_api.h:603-605). Reads on the
+// other NOC are only ever waited for that way: the plain barrier there never finishes (moe_write.hpp says why; incident 2026-12-04).
+// RowReads (below): phase C's row reads, one NOC or both.
 // APIs (tt-metal pinned tree, tt_metal/hw/inc/api/dataflow/dataflow_api.h): noc_async_read (src, dst, size, noc), :547;
 // noc_async_read_one_packet_set_state, :575-578; noc_async_read_one_packet_with_state_with_trid, :2534; noc_async_read_set_trid, :2558;
 // noc_async_read_barrier_with_trid, :2602; noc_async_read_barrier (noc), :1921; reset_noc_trid_barrier_counter, :2811;
@@ -122,6 +124,54 @@ struct Reads {
 
     // before plain reads (tables, lists) and at the reader's end
     static FORCE_INLINE void end() { tag(0); }
+};
+
+// Phase C's row reads. two = false: noc_async_read on the reader's NOC, waited for with the plain barrier (version 0's path). two = true:
+// read i on the other NOC when i is odd, all under transaction id kTridX, waited for with transaction-id barriers on both NOCs. Plain
+// reads in between (the token table) go on the reader's NOC with id 0 and the plain barrier.
+template <bool two>
+struct RowReads {
+    static FORCE_INLINE uint8_t other() { return noc_index == 0 ? 1 : 0; }
+
+    static FORCE_INLINE void tag(uint32_t trid) {
+        if constexpr (two) {
+            noc_async_read_set_trid(trid, noc_index);
+            noc_async_read_set_trid(trid, other());
+        }
+    }
+
+    // the reader's first call: no id on the read command buffers, and ours starts from zero outstanding on both NOCs
+    static FORCE_INLINE void begin() {
+        if constexpr (two) {
+            tag(0);
+            reset_noc_trid_barrier_counter(1u << kTridX, noc_index);
+            reset_noc_trid_barrier_counter(1u << kTridX, other());
+        }
+    }
+
+    // the NOC of read i
+    static FORCE_INLINE uint8_t noc(uint32_t i) {
+        if constexpr (two) {
+            return (i & 1) ? other() : noc_index;
+        } else {
+            return noc_index;
+        }
+    }
+
+    // a batch of reads: start, read (src made for NOC n) ..., wait
+    static FORCE_INLINE void start() { tag(kTridX); }
+
+    static FORCE_INLINE void read(uint64_t src, uint32_t dst, uint32_t bytes, uint8_t n) { noc_async_read(src, dst, bytes, n); }
+
+    static FORCE_INLINE void wait() {
+        if constexpr (two) {
+            noc_async_read_barrier_with_trid(kTridX, noc_index);
+            noc_async_read_barrier_with_trid(kTridX, other());
+            tag(0);
+        } else {
+            noc_async_read_barrier();
+        }
+    }
 };
 
 }  // namespace slab

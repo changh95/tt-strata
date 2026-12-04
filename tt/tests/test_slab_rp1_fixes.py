@@ -184,14 +184,17 @@ def test_the_programs_carry_the_knobs(monkeypatch):
     x = FakeTensor([1, 1, R, 2560], "bfloat16", "TILE_LAYOUT")
     w01, w2 = FakeTensor([8, 1, 128, 10, 320, 128], "bfloat4_b"), FakeTensor([8, 1, 128, 5, 320, 128], "bfloat4_b")
     comp = struct.unpack("<I", struct.pack("<f", W.SCORE_COMP))[0]
-    for fidelity, kw, want in (("LoFi", {}, (1, 0, comp, 2, 11520, 0)), ("HiFi3", {}, (1, 0, 0, 2, 11520, 0)),
-                               ("LoFi", {"role_rot": False, "probe": 3, "rd_mode": 0, "rd_pkt": 5760, "wr_noc2": 1}, (0, 3, comp, 0, 5760, 1))):
+    for fidelity, kw, want in (("LoFi", {}, (1, 0, comp, 2, 11520, 1)), ("HiFi3", {}, (1, 0, 0, 2, 11520, 1)),
+                               ("LoFi", {"role_rot": False, "probe": 3, "rd_mode": 0, "rd_pkt": 5760, "wr_noc2": 0}, (0, 3, comp, 0, 5760, 0))):
         t.calls.clear()
         moe = SM.SlabMoe(mesh, R, [4, 0, 2, 6, 7, 3, 5, 1], fidelity=fidelity, **kw)
         moe.plan(ind, sc)
         moe.upload()
         moe.run(x, w01, w2)
-        (pa,), (pb,) = t.calls[0][1].values(), t.calls[1][1].values()
+        (pa,), (pb,), (pc,) = t.calls[0][1].values(), t.calls[1][1].values(), t.calls[2][1].values()
+        for k in pc.kernels:                                        # phase C: its own two-NOC switches, off by default
+            named = dict(k.named_compile_time_args)
+            assert (named["c_rd2"], named["c_wr2"]) == (0, 0) and "rd_mode" not in named and "wr_noc2" not in named
         for program, phase in ((pa, "a"), (pb, "b")):
             for k in program.kernels:
                 named = dict(k.named_compile_time_args)
@@ -277,9 +280,9 @@ def test_a_real_variant_must_equal_the_default_partial():
 def test_the_a_and_b_writers_issue_no_noc_reads():
     """Two-NOC readers (rd_mode 2) own both NOCs' read counters: the writers on the same cores must issue no reads (incident
     2026-12-03 (3)); the read paths live in the readers' header only."""
-    for f in ("moe_a_writer.cpp", "moe_b_writer.cpp"):
-        src = (KDIR / f).read_text()
-        assert "noc_async_read" not in src and "moe_read.hpp" not in src, f
+    for f in ("moe_a_writer.cpp", "moe_b_writer.cpp", "moe_c_writer.cpp", "moe_write.hpp"):
+        src = code(KDIR / f)
+        assert "noc_async_read" not in src and '#include "moe_read.hpp"' not in src, f
     for f in ("moe_a_reader.cpp", "moe_b_reader.cpp"):
         src = (KDIR / f).read_text()
         assert '#include "moe_read.hpp"' in src and "R::begin();" in src and src.rstrip().endswith("R::end();\n}".rstrip()), f
@@ -294,15 +297,108 @@ def test_the_a_and_b_readers_issue_no_noc_writes():
     compares it with the writing RISC-V's own count, so no other kernel on the core may issue NOC writes, posted or not, inline or
     atomic. The readers (and the read-path header they include) issue none: they fill their circular buffers through local L1 pointers.
     The compute kernels issue no NOC traffic at all."""
-    for f in ("moe_a_reader.cpp", "moe_b_reader.cpp", "moe_read.hpp", "moe_common.hpp"):
+    for f in ("moe_a_reader.cpp", "moe_b_reader.cpp", "moe_c_reader.cpp", "moe_read.hpp", "moe_common.hpp"):
         src = (KDIR / f).read_text()
         assert not any(w in src for w in NOC_WRITES), f
-    for f in ("moe_a_compute.cpp", "moe_b_compute.cpp"):
+    for f in ("moe_a_compute.cpp", "moe_b_compute.cpp", "moe_c_compute.cpp"):
         src = (KDIR / f).read_text()
         assert "noc_async" not in src and "noc_semaphore" not in src, f
-    for f in ("moe_a_writer.cpp", "moe_b_writer.cpp"):                  # the writers own the writes
+    for f in ("moe_a_writer.cpp", "moe_b_writer.cpp", "moe_c_writer.cpp"):   # the writers own the writes, through moe_write.hpp
         src = (KDIR / f).read_text()
-        assert "noc_async_write(" in src and "write_barrier();" in src, f
+        assert '#include "moe_write.hpp"' in src and "Wr::begin();" in src and "Wr::write(" in src, f
+        assert src.rstrip().endswith("Wr::end();\n}".rstrip()) and "noc_async_write" not in src, f
+
+
+PLAIN_WAITS = ("noc_async_read_barrier", "noc_async_write_barrier", "noc_async_writes_flushed", "noc_async_posted_writes_flushed",
+               "noc_async_atomic_barrier", "noc_async_full_barrier")
+
+
+def code(path: Path) -> str:
+    return re.sub(r"//[^\n]*", "", path.read_text())
+
+
+def test_no_plain_barrier_on_the_other_noc():
+    """Incident 2026-12-04 (phase C hung): a plain wait compares the NOC's status counter (one per NOC and core, both RISC-Vs' requests)
+    with the RISC-V's own count, and the firmware syncs that count at launch only for the kernel's own NOC (brisck.cc:66-68,
+    ncrisck.cc:60-62). On the other NOC it never matches (NCRISC: its count starts at zero) or only by luck (BRISC: what earlier kernels
+    left). So every plain wait in our kernels is on the kernel's own NOC, and two-NOC traffic is waited for per transaction id
+    (moe_read.hpp, moe_write.hpp)."""
+    pat = re.compile(r"\b(" + "|".join(PLAIN_WAITS) + r")\s*\(([^)]*)\)")
+    seen = 0
+    for f in sorted(KDIR.glob("*.[ch]pp")):
+        for m in pat.finditer(code(f)):
+            seen += 1
+            assert m.group(2).strip() in ("", "noc_index"), (f.name, m.group(0))
+    assert seen >= 8
+    for f in ("moe_read.hpp", "moe_write.hpp"):                 # the other NOC is only ever named in the two-NOC helpers
+        assert "other()" in code(KDIR / f), f
+    for f in KDIR.glob("*.cpp"):
+        src = code(f)
+        assert "noc_index == 0 ? 1 : 0" not in src and "1 - noc_index" not in src, f.name
+
+
+def test_the_transaction_ids_are_the_cores_own():
+    """Reads and writes share a NOC's per-id outstanding counters (noc_parameters.h:107-108): the readers' ids (1, 2) and the writers' (3)
+    differ, the two-NOC paths start their ids from zero on both NOCs and end with id 0 on the command buffers."""
+    rd, wr = code(KDIR / "moe_read.hpp"), code(KDIR / "moe_write.hpp")
+    ids = {k: int(v) for k, v in re.findall(r"\b(kTridW|kTridX|kTridWr)\s*=\s*(\d+)", rd + wr)}
+    assert ids == {"kTridW": 1, "kTridX": 2, "kTridWr": 3}
+    assert "reset_noc_trid_barrier_counter(1u << kTridWr, noc_index);" in wr and "reset_noc_trid_barrier_counter(1u << kTridWr, other());" in wr
+    assert "noc_async_write_set_trid(0, noc_index);" in wr and "noc_async_write_set_trid(0, other());" in wr
+    assert "noc_async_write_one_packet_with_trid(" in wr and "NOC_MAX_BURST_SIZE" in wr        # 20 KB blocks go as packets
+    assert "reset_noc_trid_barrier_counter(1u << kTridX, other());" in rd
+    c = code(KDIR / "moe_c_reader.cpp")
+    assert 'get_named_compile_time_arg_val("c_rd2")' in c and "R::begin();" in c and "R::start();" in c and "R::wait();" in c
+    assert 'get_named_compile_time_arg_val("c_wr2")' in code(KDIR / "moe_c_writer.cpp")
+
+
+def test_the_run_knobs_and_c_variants():
+    assert S.run_knobs("") == {} and S.run_knobs("wr_noc2=0:c_rd2=1") == {"wr_noc2": 0, "c_rd2": 1}
+    for bad in ("nomath", "c_rd3=1"):
+        with pytest.raises(ValueError):
+            S.run_knobs(bad)
+
+    class M:
+        role_rot, probe, rd_mode, rd_pkt, wr_noc2, c_rd2, c_wr2 = True, 0, 2, 11520, 1, 0, 0
+    m = M()
+    assert S.set_knobs(m, {"c_wr2": 1}) == {"role_rot": 1, "probe": 0, "rd_mode": 2, "rd_pkt": 11520, "wr_noc2": 1, "c_rd2": 0, "c_wr2": 1}
+    mesh = FakeMesh()
+    guard = S.MissGuard(mesh, engine_forbids=False)
+    tt = types.SimpleNamespace(
+        synchronize_device=lambda m: None, begin_trace_capture=lambda m, cq_id: 7, end_trace_capture=lambda m, t, cq_id: None,
+        execute_trace=lambda m, t, cq_id, blocking: None, release_trace=lambda m, t: None)
+    runs, logs = [], []
+
+    class Moe(M):
+        x_rm = None
+
+        def run(self, x, w01, w2, phases, routing=None):
+            runs.append((phases, self.c_rd2, self.c_wr2))
+    moe = Moe()
+    out = S.time_variants(tt, mesh, moe, "x", "w01", "w2", 2, ["c_rd2=1:c_wr2=1", "wr_noc2=0"], logs.append, guard)
+    assert set(out["c_rd2=1:c_wr2=1"]) == {"A", "B", "C"} and set(out["wr_noc2=0"]) == {"A", "B"}
+    assert ("C", 1, 1) in runs and moe.c_rd2 == 0 and moe.c_wr2 == 0
+    assert logs[0] == "variant c_rd2=1:c_wr2=1: first run" and "first run, phase C" in logs[3]
+
+
+def test_the_phases_never_run_on_lists_that_differ(monkeypatch):
+    class Moe:
+        indices = scores = None
+
+        def plan(self, ind, sc):
+            pass
+
+        def ensure_tables(self):
+            pass
+
+        def dispatch(self, *routing):
+            pass
+    tt = types.SimpleNamespace(synchronize_device=lambda m: None)
+    monkeypatch.setattr(S, "dispatch_report", lambda ttnn, moe: {"equal": False})
+    with pytest.raises(S.ListsDiffer):
+        S.prepare(tt, None, Moe(), None, None, ("s", "i"), "device", lambda m: None)
+    monkeypatch.setattr(S, "dispatch_report", lambda ttnn, moe: {"equal": True})
+    assert S.prepare(tt, None, Moe(), None, None, ("s", "i"), "device", lambda m: None) == {"equal": True}
 
 
 def test_the_byte_calibration_and_rates_variants():
@@ -325,3 +421,26 @@ def test_the_byte_calibration_and_rates_variants():
     for f in ("moe_a_writer.cpp", "moe_b_writer.cpp"):
         src = (KDIR / f).read_text()
         assert 'get_named_compile_time_arg_val("wr_noc2")' in src and "kProbeNoWrites" in src, f
+
+
+def test_the_contribution_blocks_and_their_readback():
+    """Phase B writes each (row tile, role) block [32, 320] whole into page g * 8 + (role + g) mod 8 of the contribution buffer
+    (moe_common.hpp contrib_page); moe.contrib_rows turns the device's pages back into the logical rows; phase C reads a row's role piece
+    at row q % 32 of block (q / 32, role). The C units are one role each (8 chunks of 10 tiles), and the kernels' constants agree."""
+    from slab import moe as SM
+    src = (KDIR / "moe_common.hpp").read_text()
+    assert "return g * kRing + ((role + g) & (kRing - 1));" in src and "kCombineTiles = kW2RoleTiles;" in src
+    G = 5
+    logical = torch.arange(G * 32 * 2560, dtype=torch.float32).reshape(G * 32, 2560)
+    pages = torch.zeros(G * 8, 32 * 320)
+    for g in range(G):
+        for role in range(8):
+            pages[g * 8 + (role + g) % 8] = logical[g * 32:(g + 1) * 32, role * 320:(role + 1) * 320].reshape(-1)
+    assert torch.equal(SM.contrib_rows(pages), logical)
+    assert torch.equal(SM.contrib_rows(torch.cat([pages, torch.zeros(16, 32 * 320)]), G), logical)
+    q, role = 77, 5                                             # C's read of row q, role 5: block (2, 5), row 13
+    page = pages[(q // 32) * 8 + (role + q // 32) % 8].reshape(32, 320)
+    assert torch.equal(page[q % 32], logical[q, role * 320:(role + 1) * 320])
+    assert W.C_TILES == 10 and W.C_CHUNKS == 8
+    for f in ("moe_b_writer.cpp", "moe_c_reader.cpp"):
+        assert "contrib_page(" in (KDIR / f).read_text(), f
