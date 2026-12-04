@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-// tt-strata P1 RP1 slab MoE, phase C (combine), compute. Per unit: the P planes (row-major [32, 320] bf16 each, one role's columns, read
-// as 10 tiles of 1,024 contiguous values) summed element by element in fp32 DEST, plane after plane in slot order (copy_tile + add_binary_tile on the
+// tt-strata P1 RP1 slab MoE, phase C (combine), compute. Per unit: the P planes (row-major [32, 512] bf16 each, read as 16 tiles of
+// 1,024 contiguous values) summed element by element in fp32 DEST, plane after plane in slot order (copy_tile + add_binary_tile on the
 // SFPU; an element-wise sum does not care that the data is row-major, the unpack and the pack keep each value's position), packed to
-// cb_sum (bf16, still row-major), then tilized into cb_out: 10 TILE tiles of the partial.
-// DEST holds 8 fp32 tiles: passes of up to 4 accumulators (DEST 0, 2, 4, 6) and their operands (DEST 1, 3, 5, 7): 4, 4 and 2 tiles.
+// cb_sum (bf16, still row-major), then tilized into cb_out: 16 TILE tiles of the partial.
+// DEST holds 8 fp32 tiles: 4 passes of 4 accumulators (DEST 0, 2, 4, 6) and their operands (DEST 1, 3, 5, 7).
 // APIs (tt-metal pinned tree, tt_metal/hw/inc/api/compute/): compute_kernel_hw_startup, compute_kernel_hw_startup.h:59-60;
 // copy_init / copy_tile, tile_move_copy.h:47 / :126; add_binary_tile_init / add_binary_tile, eltwise_binary_sfpu.h:272 / :103;
 // pack_tile<out_of_order>, pack.h:86-87; tilize_init / tilize_block / tilize_uninit, tilize.h:51 / :163 / :235; tile_regs_*, reg_api.h;
@@ -36,10 +36,9 @@ void kernel_main() {
         cb_wait_front(cb_planes, kPlaneSlot);
         cb_reserve_back(cb_sum, kCombineTiles);
         for (uint32_t j0 = 0; j0 < kCombineTiles; j0 += kPass) {
-            const uint32_t np = kCombineTiles - j0 < kPass ? kCombineTiles - j0 : kPass;     // 10 tiles: passes of 4, 4, 2
             tile_regs_acquire();
             copy_init(cb_planes);
-            for (uint32_t j = 0; j < np; j++) {
+            for (uint32_t j = 0; j < kPass; j++) {
                 copy_tile(cb_planes, j0 + j, 2 * j);
             }
             for (uint32_t p = 1; p < planes; p++) {
@@ -48,17 +47,17 @@ void kernel_main() {
                 // thread until the SFPU is done, as tt-llk's reduce does (tt_llk_blackhole/llk_lib/llk_math_reduce.h:52)
                 MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
                 copy_init(cb_planes);
-                for (uint32_t j = 0; j < np; j++) {
+                for (uint32_t j = 0; j < kPass; j++) {
                     copy_tile(cb_planes, p * kCombineTiles + j0 + j, 2 * j + 1);
                 }
                 add_binary_tile_init();
-                for (uint32_t j = 0; j < np; j++) {
+                for (uint32_t j = 0; j < kPass; j++) {
                     add_binary_tile(2 * j, 2 * j + 1, 2 * j);
                 }
             }
             tile_regs_commit();
             tile_regs_wait();
-            for (uint32_t j = 0; j < np; j++) {
+            for (uint32_t j = 0; j < kPass; j++) {
                 pack_tile<true>(2 * j, cb_sum, j0 + j);
             }
             tile_regs_release();

@@ -12,9 +12,9 @@ Phases (one program each, every core of the grid; a core's units are one 2 KB pa
   tilizes x once, then per role and row tile a = s * silu(G x) * (U x) for the role's 2 or 3 intermediate tiles; the writer stores the a
   tiles in the TILE scratch [G * 32, 640] at (g, c).
 - **B, down** unit (expert, g0, mt, role_lo, role_hi, nvalid), mt <= MT_B: the a tiles [g0, g0 + mt) x 20 and the roles' down strips; y = a D^T for
-  the role's 10 output tiles, untilized; the writer stores each (row tile, role) block [32, 320] whole in the contribution buffer, one
-  20,480 B page per block (kernels/moe_common.hpp contrib_page).
-- **C, combine** unit (row tile, chunk, planes): the 32 tokens' contributions for one role's 320 columns (10 tiles) summed over their local slots in
+  the role's 10 output tiles, untilized; the writer stores each real row's 320 values in the ROW_MAJOR contribution buffer [G * 32, 2560]
+  at (p, 320 role).
+- **C, combine** unit (row tile, chunk, planes): the 32 tokens' contributions for 512 columns (16 tiles) summed over their local slots in
   slot order (planes = the largest count in the row tile, at least 1: missing slots are zero rows), tilized into the partial
   [R, 2560] TILE.
 
@@ -33,8 +33,8 @@ from .moe_plan import EXPERTS_PER_CHIP, HIDDEN, INTER, TILE, TOP_K, ExpertRows, 
 PAD = 0xFFFFFFFF
 MT_A = 3                       # row tiles of x resident per gate/up unit (L1: 3 x 80 bf16 tiles)
 MT_B = 8                       # row tiles of a resident per down unit (8 x 20 bf16 tiles)
-C_TILES = 10                   # output tiles per combine unit: one role's 320 columns (the contribution blocks, docs §16)
-C_CHUNKS = (HIDDEN // TILE) // C_TILES          # 8
+C_TILES = 16                   # output tiles per combine unit (512 columns)
+C_CHUNKS = (HIDDEN // TILE) // C_TILES          # 5
 LIST_WORDS = 512               # one 2 KB list page per core
 ROW_ENTRY_WORDS = 4            # rows table: per gathered row [token, score bf16 bits, 0, 0] (16 B, one aligned NOC write)
 ROWS_WORDS = TILE * ROW_ENTRY_WORDS             # one 512 B page per gathered row tile

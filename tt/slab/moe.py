@@ -29,8 +29,7 @@ Knobs of phases A and B (named compile-time args, so each setting is its own cac
   §12): the readers' DRAM read path (kernels/moe_read.hpp): 0 noc_async_read per contiguous run on the reader's NOC; 1 one-packet reads
   of rd_pkt bytes on transaction ids (the first strip in flight while the activations are read); 2 as 1, the packets alternating over both
   NOCs (both DRAM endpoints of a bank; the A and B writers issue no NOC reads, as two-NOC readers need).
-- wr_noc2 (default 1, from the write sweep: B 0.569 -> 0.482 ms on layer 24's real slab, bit-equal; docs §14): the A, B and C writers'
-  writes alternating over both NOCs. Phase C's reader reads over both NOCs with rd_mode 2.
+- wr_noc2 (default 0, being measured): the A and B writers' writes alternating over both NOCs.
 - probe (0 in every real run): kernels/moe_common.hpp kProbeNoMath / kProbeNoReads / kProbeNoXReads / kProbeNoWReads / kProbeNoWrites,
   so slab_check can time a phase without its math, without its reads, without one kind of read, or without its writes.
 """
@@ -70,8 +69,7 @@ class CbPlan:
         a = (LIST_BYTES + 2 * 20 * 2048 + mt_a * 80 * 2048 + 2 * L.W01_STRIP_TILES * L.TILE_BYTES + mt_a * 2048
              + mt_a * W.ROWS_WORDS * 4 + 1280 + 2 * 3 * 2048)
         b = LIST_BYTES + mt_b * 20 * 2048 + 2 * L.W2_STRIP_TILES * L.TILE_BYTES + 2 * 10 * 2048
-        ct = W.C_TILES
-        c = LIST_BYTES + 2 * 10 * ct * 2048 + 32 * W.TOK_WORDS * 4 + ct * 64 + ct * 2048 + 2 * ct * 2048
+        c = LIST_BYTES + 2 * 10 * 16 * 2048 + 32 * W.TOK_WORDS * 4 + 1024 + 16 * 2048 + 2 * 16 * 2048
         return CbPlan(a, b, c)
 
 
@@ -88,7 +86,7 @@ class SlabMoe:
 
     def __init__(self, mesh, rows: int, ring_order: Sequence[int], *, fidelity: str = "LoFi", mt_a: int = W.MT_A, mt_b: int = W.MT_B,
                  cores: int | None = None, rates: W.Rates | None = None, role_rot: bool = True, score_comp: bool | None = None,
-                 probe: int = 0, rd_mode: int = 2, rd_pkt: int = 11520, wr_noc2: int = 1, dsort: int = 1, dcost: int = 1, dpack: int = 1,
+                 probe: int = 0, rd_mode: int = 2, rd_pkt: int = 11520, wr_noc2: int = 0, dsort: int = 1, dcost: int = 1, dpack: int = 1,
                  dlpt: int = 1):
         import ttnn
         self.ttnn, self.mesh, self.rows = ttnn, mesh, rows
@@ -120,8 +118,7 @@ class SlabMoe:
         dram = ttnn.DRAM_MEMORY_CONFIG
         alloc = lambda shape, dtype, layout: ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, layout, mesh, dram)  # noqa: E731
         self.a = alloc([self.tiles_max * TILE, INTER], ttnn.bfloat16, ttnn.TILE_LAYOUT)
-        # the contributions in (row tile, role) blocks: one 20,480 B page per block [32, 320] (contrib_page; docs §16)
-        self.contrib = alloc([self.tiles_max * L.RING, TILE * L.W2_ROLE_TILES * TILE], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        self.contrib = alloc([self.tiles_max * TILE, HIDDEN], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         self.partial = alloc([1, 1, rows, HIDDEN], ttnn.bfloat16, ttnn.TILE_LAYOUT)
         self.tables: dict[str, object] = {}
         self.plans: list[W.ChipPlan] = []
@@ -294,13 +291,12 @@ class SlabMoe:
 
     def program_c(self, partial=None):
         ttnn = self.ttnn
-        named = [("list_bytes", LIST_BYTES), ("rd_mode", int(self.rd_mode)), ("wr_noc2", int(self.wr_noc2))]
+        named = [("list_bytes", LIST_BYTES)]
         common = {"reader": [self.tables["list_c"].buffer_address(), self.tables["tok"].buffer_address(), self.contrib.buffer_address()],
                   "writer": [(self.partial if partial is None else partial).buffer_address()]}
-        ct = W.C_TILES
-        cbs = [self._cb(0, ttnn.uint32, LIST_BYTES, 1), self._cb(1, ttnn.bfloat16, 2048, 2 * 10 * ct),
-               self._cb(2, ttnn.uint32, 32 * W.TOK_WORDS * 4 + ct * 64, 1), self._cb(3, ttnn.bfloat16, 2048, ct),
-               self._cb(16, ttnn.bfloat16, 2048, 2 * ct)]
+        cbs = [self._cb(0, ttnn.uint32, LIST_BYTES, 1), self._cb(1, ttnn.bfloat16, 2048, 2 * 10 * 16),
+               self._cb(2, ttnn.uint32, 32 * W.TOK_WORDS * 4 + 1024, 1), self._cb(3, ttnn.bfloat16, 2048, 16),
+               self._cb(16, ttnn.bfloat16, 2048, 2 * 16)]
         return self._mesh_program(self._kernels("c", named, common), cbs)
 
     # ---- running ----------------------------------------------------------------------------------------------------------------------
@@ -341,19 +337,6 @@ class SlabMoe:
                 ttnn.deallocate(t)
         self.tables = {}
         self.x_rm = None
-
-
-def contrib_rows(blocks, tiles: int | None = None):
-    """The contribution buffer as the device holds it ([G * 8, 10,240] bf16: page g * 8 + (role + g) mod 8 is the block (g, role), 32 rows x
-    320 columns; kernels/moe_common.hpp contrib_page) -> its logical rows [G * 32, 2560] (gathered row 32 g + r, columns 320 role ...)."""
-    import torch
-    t = blocks.reshape(-1, L.RING, TILE, L.W2_ROLE_TILES * TILE)
-    G = t.shape[0] if tiles is None else tiles
-    t = t[:G]
-    g = torch.arange(G)[:, None]
-    slot = (torch.arange(L.RING)[None, :] + g) % L.RING                         # role r's page slot in row tile g
-    by_role = torch.gather(t, 1, slot[:, :, None, None].expand(G, L.RING, TILE, L.W2_ROLE_TILES * TILE))
-    return by_role.permute(0, 2, 1, 3).reshape(G * TILE, HIDDEN)
 
 
 def score_comp_bits() -> int:
