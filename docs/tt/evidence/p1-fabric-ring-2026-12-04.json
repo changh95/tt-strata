@@ -422,5 +422,113 @@
  },
  "reading": "FABRIC_1D_RING does not wire the 3-0 links on T2 (the pin maps it to a plain mesh outside a UBB Galaxy, fabric_host_utils.cpp:51-62): ring_realized false, the collectives fall back to Linear, cost ~1% (ring-mode routers). FABRIC_2D_TORUS_X with a [LINE, RING] descriptor does wire them (chip 3's E neighbour is 0; the idle 3-0 links trained and carried traffic): prefill-sized collectives take 0.42-0.61x the line's time (SP <-> TP per 2048-row slab, bfp8: 29.2 -> 17.7 ms; 4096: 56.5 -> 23.9 ms). Decode-sized ttnn ops are latency-bound: the ring does not help them, and the 2D fabric adds ~14% (mesh2d, without the ring, costs the same). One hop on the line costs ~1.1 us at 5 KB (point_to_point 1 vs 3 hops): a 1D ring (farthest peer 2 hops instead of 3) could save up to ~0.31 ms of a decode step's ~288 hub rounds (an upper bound; the hub's own round was not measured).",
  "next": "(a) a 6-line tt-metal patch (mesh_graph.cpp: FABRIC_1D_RING takes the descriptor's RING axis off a Galaxy) + a libtt_metal.so rebuild on the p1 branch, then the probe again and the resident hub with RESIDENT_FABRIC_RING=1; (b) the 2D torus for serving: the hub ported to 2D headers (~150 lines), the demo validated on 2D. Owner decision.",
- "raw": "strata-data/probes/p1/ring/{ring-line,ring-ring,ring-torus2d,ring-mesh2d}/probe.json, compare.json, ring-probe.log"
+ "raw": "strata-data/probes/p1/ring/{ring-line,ring-ring,ring-torus2d,ring-mesh2d}/probe.json, compare.json, ring-probe.log",
+ "phase2a_patched_1d_ring": {
+  "what": "owner 2026-12-04 ('C++ \ud328\uce58 \uc801\uc6a9\ud574'): tt/patches/p1-fabric-ring/0001 on the tt-metal-p1 branch (7a6a2ed9711, mesh_graph.cpp: FABRIC_1D_RING keeps the descriptor's RING axis off a Galaxy), libtt_metal.so rebuilt (33 s); tt-strata ce3f609c (the resident fabric guard, STRATA_MESH_DESCRIPTOR); queue139",
+  "serving_default_unchanged": "smoke-ring-default (resident-mtp, FABRIC_1D) after the rebuild: records 13/13 identical",
+  "ring_realized": {
+   "fabric_config": "FabricConfig.FABRIC_1D_RING",
+   "ring_realized": true,
+   "wrap_edge": true,
+   "neighbours": {
+    "0": {
+     "E": [
+      1,
+      1
+     ],
+     "W": [
+      3,
+      3
+     ]
+    },
+    "1": {
+     "E": [
+      2,
+      2
+     ],
+     "W": [
+      0,
+      0
+     ]
+    },
+    "2": {
+     "E": [
+      3,
+      3
+     ],
+     "W": [
+      1,
+      1
+     ]
+    },
+    "3": {
+     "E": [
+      0,
+      0
+     ],
+     "W": [
+      2,
+      2
+     ]
+    }
+   }
+  },
+  "collectives_vs_line": {
+   "ring": {
+    "prefill": 0.525,
+    "small": 0.958,
+    "p2p": 1.02
+   },
+   "torus2d": {
+    "prefill": 0.533,
+    "small": 1.142,
+    "p2p": null
+   }
+  },
+  "slab_ccl_ms_ring": {
+   "2048/bfloat16": 20.903,
+   "2048/bfloat8_b": 17.542,
+   "4096/bfloat16": 38.563,
+   "4096/bfloat8_b": 23.324
+  },
+  "hub_tpot_ms_line_ring": {
+   "1K rows 1": [
+    7.877,
+    7.777
+   ],
+   "1K rows 2": [
+    11.413,
+    11.343
+   ],
+   "32K rows 1": [
+    8.51,
+    8.411
+   ],
+   "32K rows 2": [
+    12.577,
+    12.532
+   ]
+  },
+  "hub_device_ms_line_ring": {
+   "1K rows 1": [
+    7.523,
+    7.387
+   ],
+   "1K rows 2": [
+    10.88,
+    10.764
+   ],
+   "32K rows 1": [
+    8.158,
+    8.028
+   ],
+   "32K rows 2": [
+    12.065,
+    11.912
+   ]
+  },
+  "same_tokens": "line and ring agree exactly in every case (2-row argmax rows; 1-row agreement with the stream)",
+  "reading": "the patched FABRIC_1D_RING wires 3-0 with 1D headers: prefill-sized collectives 0.525x the line's (SP <-> TP per 2048-row slab bfp8 29.2 -> 17.5 ms; 4096: 56.5 -> 23.3 ms), decode-sized ttnn ops 0.958x (no 2D cost). The resident hub's ring mode (kRing) cuts each round's peer wait by ~0.5-0.7 us; a decode step gains 0.05-0.10 ms (device 0.12-0.15 ms), ~1%: the remaining wait is the chips' compute skew and the MoE imbalance (y_mlp ~19-20 us at 2 rows), not hops.",
+  "raw": "strata-data/probes/p1/ring2/{ring-line,ring-ring,compare.json,hub-compare.json,ring-phase2a.log,rebuild.log}, probes/p1/r0/fr2a-*"
+ }
 }
