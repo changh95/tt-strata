@@ -1283,5 +1283,93 @@
   "same_tokens": "2-row argmax rows identical; 1-row agreement with the stream identical",
   "reading": "the 2-row (MTP serving) step -0.75 ms at 1K and 32K (11.41 -> 10.66, 12.58 -> 11.83 ms), the 1-row -0.13 ms; the DJ round's local part halves at 2 rows",
   "raw": "strata-data/probes/p1/lev1/{compare.json,lev1-device.log}, probes/p1/r0/lev1-*; baseline fr2a-line-* (same build)"
+ },
+ "mtp_chained_acceptance": {
+  "what": "tt/resident/mtp_ref.py (R7.0b): the Ref A' backbone from the Q2_0 pack and the checkpoint's MTP layer in fp32, drafts chained over the code-review items; acceptance at each depth given the one before",
+  "s5_1000": {
+   "item": "s5-code-review-1000-r0",
+   "prompt_len": 1000,
+   "rows": 253,
+   "rows_on_greedy_path": 213,
+   "depth": 3,
+   "acceptance_by_depth": [
+    {
+     "depth": 1,
+     "accepted": 167,
+     "tried": 213,
+     "rate": 0.784
+    },
+    {
+     "depth": 2,
+     "accepted": 132,
+     "tried": 167,
+     "rate": 0.7904
+    },
+    {
+     "depth": 3,
+     "accepted": 104,
+     "tried": 132,
+     "rate": 0.7879
+    }
+   ],
+   "tokens_per_pass": {
+    "1": 1.784,
+    "2": 2.404,
+    "3": 2.892
+   },
+   "mean_accepted": 1.892,
+   "wall_s": 354.7,
+   "weights": {
+    "backbone": "pack Q2_0 (Ref A')",
+    "mtp": "checkpoint BF16 (float32 math)"
+   }
+  },
+  "s6_1000_d4": {
+   "item": "s6-code-review-1000-r0",
+   "prompt_len": 1000,
+   "rows": 252,
+   "rows_on_greedy_path": 218,
+   "depth": 4,
+   "acceptance_by_depth": [
+    {
+     "depth": 1,
+     "accepted": 162,
+     "tried": 218,
+     "rate": 0.7431
+    },
+    {
+     "depth": 2,
+     "accepted": 124,
+     "tried": 162,
+     "rate": 0.7654
+    },
+    {
+     "depth": 3,
+     "accepted": 95,
+     "tried": 124,
+     "rate": 0.7661
+    },
+    {
+     "depth": 4,
+     "accepted": 69,
+     "tried": 95,
+     "rate": 0.7263
+    }
+   ],
+   "tokens_per_pass": {
+    "1": 1.743,
+    "2": 2.312,
+    "3": 2.748,
+    "4": 3.064
+   },
+   "mean_accepted": 2.064,
+   "wall_s": 388.3,
+   "weights": {
+    "backbone": "pack Q2_0 (Ref A')",
+    "mtp": "checkpoint BF16 (float32 math)"
+   }
+  },
+  "reading": "the chained drafts keep their acceptance (0.784 / 0.790 / 0.788; 0.743 / 0.765 / 0.766 / 0.726): K=2 would give 2.31-2.40 tokens a pass against 1.74-1.78. With the 2-row step at 10.16 ms (lever 1) and a third row costing about the second (2.77 ms at 1K), K=2 only breaks even at 1K (148-154 against 148-152 tok/s) and loses at 32K; it pays once an extra row costs <= ~1.5 ms (about +10%). Shelved until then (decode2's estimate, 2026-12-04).",
+  "raw": "strata-data/probes/p1/r7-mtp-acc/ (copied from the r7 sub-agent's scratch)"
  }
 }
