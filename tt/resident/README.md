@@ -86,3 +86,31 @@ post-op stops at 2 rows (one O tile; at 3 rows two, and 6 T views instead of 4),
 The rule: K = 2 wins when T2 + Δ3 + 2 D + o < (E2 / E1) (T2 + D + o), with E_K the tokens per pass (E2 / E1 = 1.33-1.35); at 1K that is
 Δ3 < 2.85-3.1 ms, today's Δ2. So K = 2 waits until the extra row gets cheaper (the 2-row post-op, the MoE balance); the same work speeds
 up K = 1 first. What K = 2 needs then: a 3-row HC post-op (O in two tiles), 3-row MoE records, a 3-row QSA verify, the draft chained.
+
+## Balanced experts (L4): the moeload probe (2026-12-04, measured on a skeleton; no layout built)
+The question for the expert-layout review: what would a layout that gives every chip the same routed bytes (each chip a quarter of every
+expert's 640 intermediate columns: gate / up column slices and the matching down rows, the partials summed by the existing y_mlp round)
+save? Probe: `r2_check timing` (the 48-layer MoE skeleton: fixed records, the shared expert, random weights, 1 row, KCB 48, `--timeline`)
+with every layer's experts per chip fixed by `--loads` (rotated a chip a layer), `probes/p1/moeload/summary.json`:
+
+| experts per chip | busiest chip | step (ms) | y_mlp round (us) | its peers wait (us) |
+| --- | --- | --- | --- | --- |
+| default mix | 4-5 (mean 4.33) | 6.934 | 43.7 | 24.1 |
+| 4, 2, 2, 2 | 4 | 6.814 | 43.0 | 24.6 |
+| 3, 3, 2, 2 | 3 | 6.362 | 33.5 | 6.9 |
+| 2, 2, 2, 2 (8 experts, not 10) | 2 | 5.768 | 20.9 | 2.4 |
+
+The round grows about 10-13 us a layer per expert on the busiest chip. A split layout puts 2.5 experts' bytes on every chip: between the
+last two rows, about 27 us a round, so about -0.6 to -0.9 ms a 1-row step on this skeleton (its default mix is more skewed than real
+routing: busiest 4.33 against 4.19, and its peers wait 24 us against the real model's 11.5).
+
+For the real model the measured imbalance is the y_mlp peers wait above the other rounds' ~2.5 us (`r7_extra_row_breakdown`): 1 row
+11.5 us, 2 rows 20.1 us a layer, so balance would save about 9 / 17.6 us a layer, -0.43 ms a 1-row and -0.84 ms a 2-row step (with lever
+(1): 7.39 -> ~6.96 and 10.16 -> ~9.32 ms at 1K). On the resident-mtp loop (2-row main + draft) that is about +7% output at 1K (150 ->
+~160 tok/s), the draft's own MoE (512 experts, one layer) not counted.
+
+Not in the probe: the slices' own cost. A chip would run every expert of the step (10 at 1 row, the rows' union of ~19 at 2 rows) at a
+quarter each instead of ~2.5 or ~4.75 whole ones, and today's MoE pipeline (one MoE core per bank, a ring role's 2 or 3 of an expert's 20 column tiles, an
+activation exchange per expert: `docs/tt/resident-r3-moe.md`) does not map onto 5 columns per expert. The per-expert fixed costs of a
+redesigned pipeline decide how much of the -0.43 / -0.84 ms remains; they need their own probe once a design exists. One copy of the
+experts fits (17 GB a chip), so prefill must read the same layout (the slab MoE reads today's packed one, `tt/slab/bf4_layout.py`).
