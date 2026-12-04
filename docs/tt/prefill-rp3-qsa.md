@@ -203,3 +203,13 @@ the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994
   (no marking) splits the item's fixed cost between the union build and the rest. The CB walk now runs the three kernels on threads
   through ring CBs of the program's sizes with tt-metal's rules (a reserve or a wait never straddles the ring's end), and names a
   hang when every thread waits.
+- Step (c), the switch (drafted; after step (b)'s verdicts): the engine's `--prefill-qsa slab` sets `QWEN38_SLAB_QSA=
+  slab.qsa:attention_rows` for the demo's hook (refused without `--prefill-slab`, without the hook in the tree, or with another function
+  named), INFO `prefill_qsa`, `prefill_qsa_calls`, `prefill_qsa_forms`; `tt/serve/make_run_config.py --prefill-qsa slab` with its own
+  records `pack-<tier>[-<decode>][-slabmoe]-slabqsa-greedy-records.jsonl` (required when made; until then the slab MoE's records, only
+  reported), the default where they exist. The device steps as RP1's drop-in: the engine smoke (start, bitexact, stop, quit: the forms
+  512 / 1024 / 2048 and calls > 0), the speed table against today's serving config, the path's own records (`--repeat 2`, Ref A'), G7.
+  The first smoke (rp3x-smoke, queue158, 2026-12-04) stopped in the warm pass: in serving the demo hands the query over in L1
+  INTERLEAVED (slab_check's tap had cloned it to DRAM), which check_inputs refused. attention_rows now moves a query or index tensor
+  that is not in DRAM there first (ttnn.to_memory_config, as the demo does, demo ttnn/qsa.py:4034) and frees the L1 query before our
+  program runs (INFO prefill_qsa_moved counts the moves).

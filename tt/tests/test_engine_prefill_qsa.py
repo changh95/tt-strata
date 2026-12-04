@@ -1,0 +1,134 @@
+"""The engine's `--prefill-qsa slab` (P1 RP3a step (c), docs/tt/prefill-rp3-qsa.md): the switch, what it sets before ttnn is imported and
+what it refuses, its INFO pairs, and the run-config generator's records for it (with and without the slab MoE). Device-free."""
+import argparse
+import json
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tt" / "engine"))
+sys.path.insert(0, str(ROOT / "tt" / "tools"))
+sys.path.insert(0, str(ROOT / "tt" / "serve"))
+import engine_demo as D  # noqa: E402
+import engine_main as E  # noqa: E402
+import make_run_config as M  # noqa: E402
+
+
+def demo_tree(tmp_path, hook=True):
+    qsa_py = tmp_path / "tree" / E.DEMO_QSA_PY
+    qsa_py.parent.mkdir(parents=True)
+    qsa_py.write_text("def slab_qsa_hook(environ):\n    pass\n" if hook else "def other():\n    pass\n")
+    return tmp_path / "tree"
+
+
+def test_the_switch_and_its_default():
+    assert E.build_parser().parse_args(["--serve"]).prefill_qsa == "demo"
+    assert E.build_parser().parse_args(["--serve", "--prefill-qsa", "slab"]).prefill_qsa == "slab"
+    with pytest.raises(SystemExit):
+        E.build_parser().parse_args(["--serve", "--prefill-qsa", "fast"])
+
+
+def test_slab_sets_the_hook_and_puts_tt_last_on_the_path(tmp_path):
+    saved = list(sys.path)
+    try:
+        tt_dir = str(ROOT / "tt")
+        while tt_dir in sys.path:
+            sys.path.remove(tt_dir)
+        env = {}
+        E.apply_slab_qsa_env(env, argparse.Namespace(prefill_slab=(2048, 1024, 512)), demo_tree(tmp_path))
+        assert env == {"QWEN38_SLAB_QSA": "slab.qsa:attention_rows"} and sys.path[-1] == tt_dir
+        env = {"QWEN38_SLAB_QSA": "slab.qsa:attention_rows"}                        # the same value (a run-config's env): taken over
+        E.apply_slab_qsa_env(env, argparse.Namespace(prefill_slab=2048), tmp_path / "tree")
+    finally:
+        sys.path[:] = saved
+
+
+def test_slab_is_refused_without_slabs_without_the_hook_or_with_another_function(tmp_path):
+    tree = demo_tree(tmp_path)
+    with pytest.raises(SystemExit, match="--prefill-slab"):
+        E.apply_slab_qsa_env({}, argparse.Namespace(prefill_slab=None), tree)
+    with pytest.raises(SystemExit, match="p1-slab-qsa"):
+        E.apply_slab_qsa_env({}, argparse.Namespace(prefill_slab=2048), tmp_path / "nowhere")
+    with pytest.raises(SystemExit, match="p1-slab-qsa"):
+        E.apply_slab_qsa_env({}, argparse.Namespace(prefill_slab=2048), demo_tree(tmp_path / "old", hook=False))
+    with pytest.raises(SystemExit, match="already holds"):
+        E.apply_slab_qsa_env({"QWEN38_SLAB_QSA": "slab.qsa_tap:attention_rows"}, argparse.Namespace(prefill_slab=2048), tree)
+
+
+def test_the_demo_environment_applies_it_next_to_the_slab_moe(tmp_path, monkeypatch):
+    env, seen = {}, []
+    monkeypatch.setattr(E.os, "environ", env)
+    monkeypatch.delitem(sys.modules, "ttnn", raising=False)
+    monkeypatch.setattr(E, "apply_slab_qsa_env", lambda environ, ns, tree: seen.append(("qsa", environ is env, tree)))
+    monkeypatch.setattr(E, "apply_slab_moe_env", lambda environ, ns, tree: seen.append(("moe", environ is env, tree)))
+    saved = list(sys.path)
+    try:
+        base = dict(hardware_profile="tt-quietbox-2", cache_root=str(tmp_path), mesh_descriptor=None, decode="demo", prefill_slab=2048)
+        E.demo_environment(argparse.Namespace(**base, prefill_moe="slab", prefill_qsa="slab"))
+        tree = Path(env["TT_METAL_HOME"])
+        assert seen == [("moe", True, tree), ("qsa", True, tree)]
+        seen.clear()
+        E.demo_environment(argparse.Namespace(**base, prefill_moe="demo", prefill_qsa="demo"))
+        E.demo_environment(argparse.Namespace(**base))                         # (callers that build their own namespace)
+        assert seen == []
+    finally:
+        sys.path[:] = saved
+
+
+def test_the_info_pairs():
+    assert D.prefill_qsa_info({}, {}) == {"prefill_qsa": "demo"}
+    slab = types.SimpleNamespace(STATS={"calls": 156, "forms": [512, 1024, 2048], "moved_to_dram": 156})
+    assert D.prefill_qsa_info({"QWEN38_SLAB_QSA": "slab.qsa:attention_rows"}, {"slab.qsa": slab}) == {
+        "prefill_qsa": "slab.qsa:attention_rows", "prefill_qsa_calls": "156", "prefill_qsa_forms": "512/1024/2048",
+        "prefill_qsa_moved": "156"}
+    assert D.prefill_qsa_info({"QWEN38_SLAB_QSA": "slab.qsa_tap:attention_rows"}, {}) == {"prefill_qsa": "slab.qsa_tap:attention_rows"}
+
+
+def test_the_run_config_passes_it_through():
+    a = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048,1024,512", prefill_moe="slab", prefill_qsa="slab")["args"]
+    assert a[a.index("--prefill-qsa") + 1] == "slab" and a[a.index("--prefill-moe") + 1] == "slab"
+    assert "--prefill-qsa" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]
+    with pytest.raises(SystemExit):
+        M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab=None, prefill_qsa="slab")
+
+
+def test_the_run_config_uses_the_paths_own_records_or_only_reports(tmp_path, monkeypatch):
+    tree = tmp_path / "tt-metal-p1"
+    (tree / "ttnn" / "ttnn").mkdir(parents=True)
+    (tree / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (tree / "python_env").mkdir()
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", tree)
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    monkeypatch.setattr(M, "DATA", tmp_path)
+    (tmp_path / "ref").mkdir()
+    for name in ("pack-q2_0-resident-mtp-greedy-records.jsonl", "pack-q2_0-resident-mtp-slabmoe-greedy-records.jsonl"):
+        (tmp_path / "ref" / name).write_text("{}\n")
+    moe_rec = tmp_path / "ref" / "pack-q2_0-resident-mtp-slabmoe-greedy-records.jsonl"
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", str(pack), "--cache-root", str(tmp_path / "c"), "--log", str(tmp_path / "l" / "e.log"),
+            "--out", str(out), "--decode", "resident-mtp"]
+    args = lambda: json.loads(out.read_text())["args"]  # noqa: E731
+    M.main(base)                                                         # today's serving: the slab MoE with its records, the demo's QSA
+    a = args()
+    assert "--prefill-qsa" not in a and a[a.index("--prefill-moe") + 1] == "slab"
+    assert a[a.index("--replay-records") + 1] == str(moe_rec) and a[a.index("--replay-gate") + 1] == "require"
+    M.main([*base, "--prefill-qsa", "slab"])                             # no QSA records yet: the slab MoE's, only reported
+    a = args()
+    assert a[a.index("--prefill-qsa") + 1] == "slab" and a[a.index("--replay-records") + 1] == str(moe_rec)
+    assert a[a.index("--replay-gate") + 1] == "report"
+    qsa_rec = tmp_path / "ref" / "pack-q2_0-resident-mtp-slabmoe-slabqsa-greedy-records.jsonl"
+    qsa_rec.write_text("{}\n")
+    assert M.pack_records_default("Q2_0", tmp_path, decode="resident-mtp", prefill_moe="slab", prefill_qsa="slab") == qsa_rec
+    M.main(base)                                                         # its own records exist: the default, required
+    a = args()
+    assert a[a.index("--prefill-qsa") + 1] == "slab" and a[a.index("--replay-records") + 1] == str(qsa_rec)
+    assert a[a.index("--replay-gate") + 1] == "require"
+    M.main([*base, "--prefill-qsa", "demo"])                             # asked off: back to the slab MoE's records
+    a = args()
+    assert "--prefill-qsa" not in a and a[a.index("--replay-records") + 1] == str(moe_rec)
+    with pytest.raises(SystemExit):
+        M.main([*base, "--prefill-qsa", "slab", "--tt-metal", "pinned"])  # the pinned tree has no hook

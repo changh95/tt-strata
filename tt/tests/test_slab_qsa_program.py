@@ -37,7 +37,7 @@ def qsa(monkeypatch):
     monkeypatch.setitem(sys.modules, "ttnn", t)
     from slab import qsa as SQ
     monkeypatch.setattr(SQ, "_PROGRAMS", {})
-    monkeypatch.setattr(SQ, "STATS", {"calls": 0, "forms": []})
+    monkeypatch.setattr(SQ, "STATS", {"calls": 0, "forms": [], "moved_to_dram": 0})
     return t, mesh, SQ
 
 
@@ -125,7 +125,21 @@ def test_the_drop_in_refuses_what_the_kernels_cannot_read(qsa):
         return SQ.attention_rows(attention, q, idx, types.SimpleNamespace(packed_kv_cache=cache), types.SimpleNamespace(rows=rows))
     q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
     out = call(q=q)
-    assert out.shape == [1, 6, rows, 256] and ("free", q) in t.calls and SQ.STATS == {"calls": 1, "forms": [rows]}
+    assert out.shape == [1, 6, rows, 256] and ("free", q) in t.calls and SQ.STATS == {"calls": 1, "forms": [rows], "moved_to_dram": 0}
+    # serving hands the query over in L1 (rp3x-smoke): moved to DRAM, the L1 one freed before the program; an L1 index tensor too, ours
+    # freed after, the demo's kept
+    moves = []
+    t.to_memory_config = lambda x, mc: (moves.append((x, mc)), dram(FakeTensor(list(x.shape), x.dtype, x.layout)))[1]
+    ql1 = FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT")
+    ql1.memory_config = lambda: types.SimpleNamespace(buffer_type="L1", memory_layout="INTERLEAVED")
+    il1 = FakeTensor([1, 1, rows, 2080], "uint32", "ROW_MAJOR_LAYOUT")
+    il1.memory_config = lambda: types.SimpleNamespace(buffer_type="L1", memory_layout="INTERLEAVED")
+    n_calls = len(t.calls)
+    call(q=ql1, idx=il1)
+    io, _pd = [c for c in t.calls[n_calls:] if isinstance(c, tuple) and c[0] != "free"][-1]
+    assert [m[0] for m in moves] == [ql1, il1] and all(m[1] == "DRAM_MEMORY_CONFIG" for m in moves)
+    assert io[0] is not ql1 and io[1] is not il1 and ("free", ql1) in t.calls and ("free", il1) not in t.calls
+    assert ("free", io[0]) in t.calls and ("free", io[1]) in t.calls and SQ.STATS["moved_to_dram"] == 2
     with pytest.raises(RuntimeError, match="sparse_indices"):
         call(idx=dram(FakeTensor([1, 1, rows, 2048], "uint32", "ROW_MAJOR_LAYOUT")))
     with pytest.raises(RuntimeError, match="query"):

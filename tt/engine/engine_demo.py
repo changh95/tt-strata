@@ -94,6 +94,19 @@ def prefill_moe_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     return out
 
 
+def prefill_qsa_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
+    """INFO pairs of the prefill slabs' QSA attention: `prefill_qsa` = the QWEN38_SLAB_QSA function or "demo"; with tt-strata's union-tile
+    kernel also its calls so far (0 would mean the hook never ran) and the slab forms it built (tt/slab/qsa.py STATS)."""
+    entry = environ.get("QWEN38_SLAB_QSA") or "demo"
+    out = {"prefill_qsa": entry}
+    slab = modules.get("slab.qsa")
+    if entry != "demo" and slab is not None and hasattr(slab, "STATS"):
+        out["prefill_qsa_calls"] = str(slab.STATS["calls"])
+        out["prefill_qsa_forms"] = "/".join(str(r) for r in slab.STATS["forms"]) or "none"
+        out["prefill_qsa_moved"] = str(slab.STATS.get("moved_to_dram", 0))
+    return out
+
+
 def slab_moe(environ=os.environ, modules=sys.modules):
     """tt/slab/moe.py when the demo's slabs take their MoE from it (the engine's --prefill-moe slab) and it has been loaded, else None."""
     if not (environ.get("QWEN38_SLAB_MOE") or "").startswith("slab.moe:"):
@@ -390,7 +403,7 @@ class DeviceRuntime:
         summary = f"{sum(1 for p in replay['prompts'] if p.get('divergence_index') is None)}/{len(replay['prompts'])} records identical"
         replay = dict(replay, summary=summary)
         info = {"profile": ns.hardware_profile, "weights": source or "checkpoint", "tt_metal": paths.TT_METAL.name, "replay": "pass" if replay["gate_pass"] else "FAIL",
-                "replay_records": summary, **prefill_moe_info()}
+                "replay_records": summary, **prefill_moe_info(), **prefill_qsa_info()}
         if resident_cls is not None:
             info.update(engine_resident.info_pairs(getattr(ns, "resident_kcb_kb", None) or engine_resident.default_kcb_kb(mode), os.environ,
                                                    getattr(built["resident"], "info", None), decode=mode))

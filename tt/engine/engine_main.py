@@ -27,6 +27,11 @@ SLAB_ROWS = (512, 1024, 1536, 2048)  # the slab row counts the demo's MoE serves
 SLAB_MOE_ENV = "QWEN38_SLAB_MOE"
 SLAB_MOE_ENTRY = "slab.moe:routed_partial"
 DEMO_MOE_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/moe.py")
+# --prefill-qsa slab (P1 RP3a): every prefill slab's local QSA attention rows by tt-strata's union-tile kernel (tt/slab/qsa.py attention_rows)
+# through the demo's hook (tt/patches/p1-slab-qsa: ttnn/qsa.py slab_qsa_hook reads QWEN38_SLAB_QSA=module:function for a slab's rows)
+SLAB_QSA_ENV = "QWEN38_SLAB_QSA"
+SLAB_QSA_ENTRY = "slab.qsa:attention_rows"
+DEMO_QSA_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py")
 
 
 def prefill_slab_arg(text: str) -> int | tuple[int, ...]:
@@ -78,6 +83,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--prefill-moe", choices=("demo", "slab"), default="demo",
                    help="the routed experts of every prefill slab: the demo's moe_compute stream, or tt-strata's slab MoE (tt/slab/moe.py; P1 RP1, "
                         "docs/tt/prefill-rp1-slab-moe.md §18) through the demo's hook (needs tt/patches/p1-slab-moe and --prefill-slab)")
+    d.add_argument("--prefill-qsa", choices=("demo", "slab"), default="demo",
+                   help="the local sparse attention rows of every prefill slab's QSA layers: the demo's sparse_sdpa, or tt-strata's union-tile "
+                        "kernel (tt/slab/qsa.py; P1 RP3a, docs/tt/prefill-rp3-qsa.md) through the demo's hook (needs tt/patches/p1-slab-qsa and "
+                        "--prefill-slab)")
     d.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own, next to the demo's hardware_profiles.py)")
     d.add_argument("--score", help="instead of serving: teacher-force the items of this file (quality set or JSONL, see tt/ref/ref_a.py) and write the quality TSV")
     d.add_argument("--score-out", help="TSV path for --score (Ref A's format: tools/quant_quality.py compare reads it)")
@@ -180,6 +189,8 @@ def demo_environment(ns: argparse.Namespace) -> None:
     os.environ[demo_env.PIN_LIMIT_VAR] = e[demo_env.PIN_LIMIT_VAR]
     if getattr(ns, "prefill_moe", "demo") == "slab":
         apply_slab_moe_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
+    if getattr(ns, "prefill_qsa", "demo") == "slab":
+        apply_slab_qsa_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     # and --decode resident's variables from one N, plus RESIDENT_QSA_INPLACE=1 (tt/engine/engine_resident.py): read at import by the resident, at the mesh open by the demo
     if getattr(ns, "decode", "demo") in ("resident", "resident-idle", "resident-mtp"):
         import engine_resident
@@ -202,6 +213,23 @@ def apply_slab_moe_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
     if have not in (None, "", SLAB_MOE_ENTRY):
         raise SystemExit(f"strata-tt-engine: --prefill-moe slab sets {SLAB_MOE_ENV}={SLAB_MOE_ENTRY}; the environment already holds {have!r}")
     environ[SLAB_MOE_ENV] = SLAB_MOE_ENTRY
+    tt_dir = str(HERE.parent)
+    if tt_dir not in sys.path:
+        sys.path.append(tt_dir)
+
+
+def apply_slab_qsa_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
+    """--prefill-qsa slab: QWEN38_SLAB_QSA names tt/slab/qsa.py's attention_rows, and tt/ goes on sys.path (last), as apply_slab_moe_env.
+    Refused without slabs, without the hook in the demo tree, or when the environment already names another function."""
+    if not getattr(ns, "prefill_slab", None):
+        raise SystemExit("strata-tt-engine: --prefill-qsa slab replaces the QSA attention of prefill slabs: give --prefill-slab")
+    qsa_py = tt_metal / DEMO_QSA_PY
+    if "def slab_qsa_hook" not in (qsa_py.read_text() if qsa_py.is_file() else ""):
+        raise SystemExit(f"strata-tt-engine: --prefill-qsa slab needs the demo hook (tt/patches/p1-slab-qsa) in {tt_metal}")
+    have = environ.get(SLAB_QSA_ENV)
+    if have not in (None, "", SLAB_QSA_ENTRY):
+        raise SystemExit(f"strata-tt-engine: --prefill-qsa slab sets {SLAB_QSA_ENV}={SLAB_QSA_ENTRY}; the environment already holds {have!r}")
+    environ[SLAB_QSA_ENV] = SLAB_QSA_ENTRY
     tt_dir = str(HERE.parent)
     if tt_dir not in sys.path:
         sys.path.append(tt_dir)

@@ -192,24 +192,43 @@ def check_inputs(ttnn, query, sparse_indices, cache, rows: int) -> None:
 
 # ---- the drop-in (QWEN38_SLAB_QSA=slab.qsa:attention_rows; the demo hook of tt/patches/p1-slab-qsa) -------------------------------------
 _PROGRAMS: dict = {}               # (id(mesh), rows, allocated) -> SlabQsa
-STATS = {"calls": 0, "forms": []}
+STATS = {"calls": 0, "forms": [], "moved_to_dram": 0}
+
+
+def in_dram(ttnn, t) -> bool:
+    mc = t.memory_config()
+    return mc.buffer_type == ttnn.BufferType.DRAM and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
 
 
 def attention_rows(attention, query, sparse_indices, state, constants):
-    """A slab's ungated local attention rows from the union-tile kernel; releases `query` (the hook's contract)."""
+    """A slab's ungated local attention rows from the union-tile kernel; releases `query` (the hook's contract). In serving the demo
+    hands the query over in L1 (rp3x-smoke, 2026-12-04: L1 INTERLEAVED, refused by check_inputs): a query or index tensor not in DRAM is
+    copied there first, as the demo itself moves tensors (ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), demo ttnn/qsa.py:4034),
+    and the L1 query is freed before our program runs, so its circular buffers do not meet it."""
     import ttnn
     if ttnn.graph.is_graph_capture_active():
         raise RuntimeError("slab.qsa.attention_rows under a graph capture: its buffers would not be real")
     rows = int(constants.rows)
     cache = state.packed_kv_cache
-    check_inputs(ttnn, query, sparse_indices, cache, rows)
+    if not in_dram(ttnn, query):
+        moved = ttnn.to_memory_config(query, ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(query)
+        query = moved
+        STATS["moved_to_dram"] += 1
+    indices, own_indices = sparse_indices, False
+    if not in_dram(ttnn, sparse_indices):
+        indices, own_indices = ttnn.to_memory_config(sparse_indices, ttnn.DRAM_MEMORY_CONFIG), True
+        STATS["moved_to_dram"] += 1
+    check_inputs(ttnn, query, indices, cache, rows)
     mesh = attention.mesh_device
     key = (id(mesh), rows, int(cache.shape[-2]))
     qsa = _PROGRAMS.get(key)
     if qsa is None:
         qsa = _PROGRAMS[key] = SlabQsa(mesh, QsaShape(rows=rows, allocated=int(cache.shape[-2])))
         STATS["forms"] = sorted({r for (_, r, _) in _PROGRAMS})
-    out = qsa.run(query, sparse_indices, cache)
+    out = qsa.run(query, indices, cache)
     ttnn.deallocate(query)
+    if own_indices:
+        ttnn.deallocate(indices)
     STATS["calls"] += 1
     return out
