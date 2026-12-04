@@ -1530,8 +1530,8 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
     hc_mark(3);
     cb_reserve_back(cb_hc_out, 1);
     if (up) {
-        hc_mark(4);
-        // W_b = (g_b R16_b,j) Rs_b -> cb_hc_S pages 0..3 (DEST 0 Rs_b, 1 R16, 2 g)
+        // W_b = (g_b R16_b,j) Rs_b -> cb_hc_S pages 0..3 (DEST 0 Rs_b, 1 R16, 2 g). (P1 R7 probe: the timeline's mark 4 after this W pass,
+        // so hc_timeline's D_L segment is the W pass at NR > 1 and G_xin the G matmuls and x_in; timeline builds only, kTs)
         cb_wait_front(cb_hc_g, 4);
         cb_reserve_back(cb_hc_S, 4);
         const uint32_t stage = kHcProbe == 1 ? j % 6 : 0;  // (hc_probe 1: this streamer's stage, branch 0)
@@ -1594,6 +1594,7 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
         }
         cb_push_back(cb_hc_S, 4);
         cb_wait_front(cb_hc_S, 4);
+        hc_mark(4);
         cb_wait_front(cb_hc_Lf, 1);
         hc_mm_init<kHcLo>(cb_hc_L, Entry<kHcDJ>::cb);
         tile_regs_acquire();
