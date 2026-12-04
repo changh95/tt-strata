@@ -511,3 +511,29 @@ speed_table_s17_r7sel3), `docs/tt/evidence/p1-prefill-rp0-2026-12-04.json`, `doc
 - **Prefill RP0:** the gate passes (SP <-> TP switches 29.6 ms per slab in bfp8, projections 177 TFLOPS); one 2048-row slab at
   context 0 is 833 ms, of which the MoE is 368 ms (44%), layout ops 187 ms, collectives 142 ms, matmuls 57 ms. RP1 (the slab MoE,
   version 0) is written and queued for the device; the ring fabric measurement is approved (owner) and being written.
+
+## 2026-12-04: the slab MoE prefill serves by default (+23-33% prompt); the 1D ring patched in tt-metal; QSA attention tapped
+Evidence: `docs/tt/evidence/p1-prefill-rp1-2026-12-04.json` (dropin_serving), `docs/tt/evidence/p1-fabric-ring-2026-12-04.json`,
+`docs/tt/evidence/p1-r6-bringup-2026-12-03.json` (lever1_hc_write_split, d7_s_rows_by_pack_thread, d9_w_pass_timeline,
+mtp_chained_acceptance), `docs/tt/evidence/p1-prefill-rp3-2026-12-04.json`, `docs/incidents/2026-12-04.md` (incidents 1 and 2).
+- **Serving default** (make_run_config, c0d9a468): resident-mtp (KCB 40) with the RP1 slab MoE as the demo's prefill MoE
+  (`--prefill-moe slab`, `run-configs/t2-qwen-pack-resident-mtp-slabmoe.json`, its own records required). Prompt 1,616 / 2,065 /
+  2,255 -> 1,998 / 2,690 / 3,009 tok/s at 1K / 4K / 32K (+23% / +30% / +33%); output per step unchanged; records `--repeat 2`
+  identical, Ref A' 10 hard mismatches (11 before), G7 50/50. Against the stop line: prompt 1K passes, 4K 56%, 32K 53%; output
+  ~150 / 145 / 140 tok/s (88% / 85% / 82% of 170).
+- **Decode:** lever (1) returns within KCB 40 by a calibrated program-size check (2-row step -0.75 ms); D7 (the 2-row post-op's S
+  rows by the pack thread, bit-exact) -0.10 / -0.06 ms a 2-row step at 1K / 32K; D9 measured the 2-row W pass at 3.05 us a
+  half-layer, so D11 (fold it, -0.1 to -0.2 ms expected, new records and G7) is being prepared. MTP with two drafts (K = 2) is
+  shelved: chained acceptance 0.78-0.79, but an extra verify row costs ~2.8 ms. Balanced experts are estimated at -0.43 / -0.84
+  ms a 1- / 2-row step before the slices' own cost (input to the owner's later expert-layout review).
+- **Fabric ring** (owner approved the tt-metal C++ patch): FABRIC_1D_RING now wires the 3-0 link on T2 (tt/patches/p1-fabric-ring,
+  libtt_metal.so rebuilt); prefill-sized collectives 0.525x, decode hub -0.05 to -0.10 ms a step, same tokens. Serving keeps
+  FABRIC_1D until the owner decides on the ring in serving.
+- **Incidents** (both reset with `tt-smi -r`, reverted, fixed): the slab MoE's phase C hung on a plain wait on the other NOC (rule:
+  every two-NOC wait goes per transaction id, now checked by `noc_rules.py`); the sticky-overflow dispatch hung at cap 128 (C units
+  uncapped; fixed with a builder layout under ASan tests).
+- **RP3a (QSA attention):** the tap (four layers) shows the index contract holds and the demo's own error against the float64
+  oracle is rel 0.027-0.091. Near 30K a 32-row tile's union is 2.2-2.9K blocks (3-4x the plan's assumption), so a union tile is
+  compute-bound there. Our kernel's first device run (synthetic) is correct (PCC >= 0.9996, bit-equal repeats) but no faster than
+  the demo far out (10.8 against ~10.6 ms a layer; 3.2 against 6.7 near the start), and HiFi2 does not help: the per-chunk
+  bottleneck is being found before the per-layer runs.

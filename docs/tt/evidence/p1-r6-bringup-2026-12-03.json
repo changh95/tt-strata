@@ -1371,5 +1371,76 @@
   },
   "reading": "the chained drafts keep their acceptance (0.784 / 0.790 / 0.788; 0.743 / 0.765 / 0.766 / 0.726): K=2 would give 2.31-2.40 tokens a pass against 1.74-1.78. With the 2-row step at 10.16 ms (lever 1) and a third row costing about the second (2.77 ms at 1K), K=2 only breaks even at 1K (148-154 against 148-152 tok/s) and loses at 32K; it pays once an extra row costs <= ~1.5 ms (about +10%). Shelved until then (decode2's estimate, 2026-12-04).",
   "raw": "strata-data/probes/p1/r7-mtp-acc/ (copied from the r7 sub-agent's scratch)"
+ },
+ "d7_s_rows_by_pack_thread": {
+  "what": "decode2's D7 (643d33ac): the 2-row post-op's S rows written directly by the pack thread (the copies, row ops and fp32 pack replaced); bit-exact",
+  "gates": "lev2-device.sh: CPU tests 80 passed, size checks (fed KCB 40 margin 2,128 B; tpot KCB 48 9,152 B; R6 KCB 32 3,456 B), R6 replay 13/13, resident-mtp records 13/13; tpot pairs same tokens as lev1b",
+  "tpot_ms_lev1b_to_lev2": {
+   "1k-r1": {
+    "lev1b": 7.745,
+    "lev2": 7.784,
+    "device_lev1b": 7.382,
+    "device_lev2": 7.391
+   },
+   "1k-r2": {
+    "lev1b": 10.682,
+    "lev2": 10.586,
+    "device_lev1b": 10.178,
+    "device_lev2": 10.05
+   },
+   "32k-r1": {
+    "lev1b": 8.369,
+    "lev2": 8.404,
+    "device_lev1b": 8.017,
+    "device_lev2": 8.008
+   },
+   "32k-r2": {
+    "lev1b": 11.806,
+    "lev2": 11.746,
+    "device_lev1b": 11.33,
+    "device_lev2": 11.236
+   }
+  },
+  "reading": "2-row step -0.10 ms at 1K (10.682 -> 10.586) and -0.06 ms at 32K (11.806 -> 11.746); 1-row unchanged within noise",
+  "raw": "strata-data/probes/p1/{lev1/lev2-device.log, lev2/compare.json, r0/lev2-*.json}"
+ },
+ "d9_w_pass_timeline": {
+  "what": "decode2's D9 (15c81fcf): hc timeline mark 4 after the 2-row W pass (serving binaries byte-identical); one 2-row timing d9-hc-r2 against hc2",
+  "summary": {
+   "step_ms": {
+    "hc2_r2": 7.7996,
+    "d9_r2": 7.5884
+   },
+   "hc_steps_r2": {
+    "write_us": {
+     "hc2": 11.971,
+     "d9": 11.844
+    },
+    "dj_units_us": {
+     "hc2": 2.362,
+     "d9": 2.352
+    },
+    "dj_round_wait_us": {
+     "hc2": 7.005,
+     "d9": 7.004
+    },
+    "r_diag_J_us": {
+     "hc2": 8.342,
+     "d9": 6.19
+    },
+    "D_L_us": {
+     "hc2": 0.044,
+     "d9": 3.054
+    },
+    "G_xin_us": {
+     "hc2": 8.484,
+     "d9": 5.413
+    }
+   },
+   "reading": "d9: D_L_us is the W_b pass (mark 4 after it), G_xin_us the G matmuls and x_in; hc2 (pr5-hc-r2): D_L_us the gap between marks 3 and 4, G_xin_us both (D7 is in d9's tree too: r_diag_J_us moves with it)"
+  },
+  "reading": "the 2-row W pass is 3.054 us a half-layer (D_L); G matmuls + x_in 5.413 us; D11 (fold the W pass) goes ahead on its >= 3 us rule, expected -0.1 to -0.2 ms a 2-row step (at most 96 x 3.05 us = 0.29 ms)",
+  "note": "the first attempt (queue150) stopped at d9-device.sh's process guard before applying anything: its pgrep matched the lead's launcher shell for queue151 (whose command text named python and slab_check); re-run as queue152",
+  "raw": "strata-data/probes/p1/{lev1/d9-device.log, d9/summary.json, queue152.log}"
  }
 }

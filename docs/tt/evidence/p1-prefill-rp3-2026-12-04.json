@@ -1,0 +1,382 @@
+{
+ "date": "2026-12-04",
+ "stage": "P1 prefill redesign RP3a (QSA attention): step (a) tap, step (b) first device run",
+ "tap_queue151": {
+  "what": "slab_check qsa --tap-only (2d888ef7) on the serving config, prompt code-review-32000-r0: the demo's sparse attention inputs and rows on the 512-row first slab (P 512) and the last 2048-row slab (P 30,208), per layer",
+  "layers": {
+   "23": {
+    "p0": {
+     "P": 512,
+     "real_rows": 2047,
+     "contract": true,
+     "union32_blocks": {
+      "median": 384,
+      "p90": 582,
+      "max": 630
+     },
+     "demo_vs_oracle_pcc_rel": [
+      [
+       0.99913,
+       0.0419
+      ],
+      [
+       0.99922,
+       0.0397
+      ],
+      [
+       0.99833,
+       0.0578
+      ],
+      [
+       0.99904,
+       0.0437
+      ]
+     ]
+    },
+    "last": {
+     "P": 30208,
+     "real_rows": 1846,
+     "contract": true,
+     "union32_blocks": {
+      "median": 2702,
+      "p90": 3144,
+      "max": 3566
+     },
+     "demo_vs_oracle_pcc_rel": [
+      [
+       0.9996,
+       0.0284
+      ],
+      [
+       0.99963,
+       0.0271
+      ],
+      [
+       0.99743,
+       0.0717
+      ],
+      [
+       0.99843,
+       0.056
+      ]
+     ]
+    }
+   },
+   "mtp": {
+    "p0": {
+     "P": 512,
+     "real_rows": 2047,
+     "contract": true,
+     "union32_blocks": {
+      "median": 384,
+      "p90": 574,
+      "max": 626
+     },
+     "demo_vs_oracle_pcc_rel": [
+      [
+       0.99838,
+       0.057
+      ],
+      [
+       0.99819,
+       0.0601
+      ],
+      [
+       0.99685,
+       0.0793
+      ],
+      [
+       0.99663,
+       0.082
+      ]
+     ]
+    },
+    "last": {
+     "P": 30208,
+     "real_rows": 1846,
+     "contract": true,
+     "union32_blocks": {
+      "median": 2247,
+      "p90": 2627,
+      "max": 2879
+     },
+     "demo_vs_oracle_pcc_rel": [
+      [
+       0.99863,
+       0.0529
+      ],
+      [
+       0.99832,
+       0.058
+      ],
+      [
+       0.99676,
+       0.0806
+      ],
+      [
+       0.99729,
+       0.0735
+      ]
+     ]
+    }
+   },
+   "3": {
+    "p0": {
+     "P": 512,
+     "real_rows": 2047,
+     "contract": true,
+     "union32_blocks": {
+      "median": 384,
+      "p90": 581,
+      "max": 618
+     },
+     "demo_vs_oracle_pcc_rel": [
+      [
+       0.99916,
+       0.041
+      ],
+      [
+       0.9994,
+       0.0347
+      ],
+      [
+       0.99932,
+       0.037
+      ],
+      [
+       0.99673,
+       0.0809
+      ]
+     ]
+    },
+    "last": {
+     "P": 30208,
+     "real_rows": 1846,
+     "contract": true,
+     "union32_blocks": {
+      "median": 2853,
+      "p90": 3357,
+      "max": 3472
+     },
+     "demo_vs_oracle_pcc_rel": [
+      [
+       0.99642,
+       0.0849
+      ],
+      [
+       0.99611,
+       0.0885
+      ],
+      [
+       0.99652,
+       0.0836
+      ],
+      [
+       0.99584,
+       0.0913
+      ]
+     ]
+    }
+   },
+   "47": {
+    "p0": {
+     "P": 512,
+     "real_rows": 2047,
+     "contract": true,
+     "union32_blocks": {
+      "median": 384,
+      "p90": 573,
+      "max": 625
+     },
+     "demo_vs_oracle_pcc_rel": [
+      [
+       0.99916,
+       0.041
+      ],
+      [
+       0.99924,
+       0.0391
+      ],
+      [
+       0.99928,
+       0.0378
+      ],
+      [
+       0.9994,
+       0.0349
+      ]
+     ]
+    },
+    "last": {
+     "P": 30208,
+     "real_rows": 1846,
+     "contract": true,
+     "union32_blocks": {
+      "median": 2531,
+      "p90": 3020,
+      "max": 3450
+     },
+     "demo_vs_oracle_pcc_rel": [
+      [
+       0.99933,
+       0.0366
+      ],
+      [
+       0.9993,
+       0.0375
+      ],
+      [
+       0.99917,
+       0.041
+      ],
+      [
+       0.99934,
+       0.0366
+      ]
+     ]
+    }
+   }
+  },
+  "reading": "the index contract holds everywhere; near 30K a 32-row tile's union is 2,247-2,853 blocks median on every layer (the plan assumed ~735 from RP0 C1 at 2-4K): each row lists 512 blocks, the union is 4.4-5.6 rows' worth, so a union tile is compute-bound there; the demo's own rows against the float64 oracle: rel 0.027-0.091 (the bar for ours)",
+  "raw": "strata-data/probes/p1/{rp3/rp3a-tap2b.log, rp3t-*/qsa.json}"
+ },
+ "rp3s_queue153": {
+  "what": "prefill2's rp3b3 (699b8e5b, uncommitted: reversed by the queue) slab_check qsa-synthetic: our union-tile kernel alone on the mesh, p0 (P 0) and far (P 12,288, 512 random blocks a row)",
+  "cases": {
+   "p0": {
+    "P": 0,
+    "union32_blocks_median": 260,
+    "shapes": {
+     "6:4": {
+      "ms": 3.2205,
+      "cores": 64,
+      "items_per_core": 1,
+      "repeat_equal": true,
+      "worst_rel": 0.01994,
+      "worst_pcc": 0.9998128
+     },
+     "3:4": {
+      "ms": 3.7099,
+      "cores": 110,
+      "items_per_core": 2,
+      "repeat_equal": true,
+      "worst_rel": 0.01994,
+      "worst_pcc": 0.9998128
+     },
+     "6:2": {
+      "ms": 3.1064,
+      "cores": 64,
+      "items_per_core": 1,
+      "repeat_equal": true,
+      "worst_rel": 0.02013,
+      "worst_pcc": 0.9998098
+     },
+     "3:8": {
+      "ms": 3.6812,
+      "cores": 110,
+      "items_per_core": 2,
+      "repeat_equal": true,
+      "worst_rel": 0.0198,
+      "worst_pcc": 0.9998149
+     },
+     "6:4:HiFi2": {
+      "ms": 3.2077,
+      "cores": 64,
+      "items_per_core": 1,
+      "repeat_equal": true,
+      "worst_rel": 0.02374,
+      "worst_pcc": 0.9997763
+     },
+     "3:4:HiFi2": {
+      "ms": 3.7055,
+      "cores": 110,
+      "items_per_core": 2,
+      "repeat_equal": true,
+      "worst_rel": 0.02374,
+      "worst_pcc": 0.9997763
+     }
+    }
+   },
+   "far": {
+    "P": 12288,
+    "union32_blocks_median": 3308,
+    "shapes": {
+     "6:4": {
+      "ms": 10.7803,
+      "cores": 64,
+      "items_per_core": 1,
+      "repeat_equal": true,
+      "worst_rel": 0.02381,
+      "worst_pcc": 0.9997224
+     },
+     "3:4": {
+      "ms": 19.3596,
+      "cores": 110,
+      "items_per_core": 2,
+      "repeat_equal": true,
+      "worst_rel": 0.02381,
+      "worst_pcc": 0.9997224
+     },
+     "6:2": {
+      "ms": 10.0088,
+      "cores": 64,
+      "items_per_core": 1,
+      "repeat_equal": true,
+      "worst_rel": 0.02633,
+      "worst_pcc": 0.9996598
+     },
+     "3:8": {
+      "ms": 22.9856,
+      "cores": 110,
+      "items_per_core": 2,
+      "repeat_equal": true,
+      "worst_rel": 0.02223,
+      "worst_pcc": 0.9997579
+     },
+     "6:4:HiFi2": {
+      "ms": 11.8245,
+      "cores": 64,
+      "items_per_core": 1,
+      "repeat_equal": true,
+      "worst_rel": 0.0267,
+      "worst_pcc": 0.9996812
+     },
+     "3:4:HiFi2": {
+      "ms": 19.3391,
+      "cores": 110,
+      "items_per_core": 2,
+      "repeat_equal": true,
+      "worst_rel": 0.0267,
+      "worst_pcc": 0.9996812
+     }
+    }
+   }
+  },
+  "verdicts": {
+   "verdict_kernels": {
+    "pass": false,
+    "worst_pcc": 0.9996598,
+    "worst_rel": 0.02633,
+    "pcc_min": 0.999,
+    "rel_max": 0.02,
+    "every_shape_ran": true
+   },
+   "verdict_kernels_lowfi": {
+    "pass": false,
+    "worst_pcc": 0.9996812,
+    "worst_rel": 0.0267,
+    "pcc_min": 0.999,
+    "rel_max": 0.02
+   },
+   "verdict_repeat": {
+    "pass": true
+   },
+   "verdict_contract": {
+    "pass": true
+   }
+  },
+  "reading": "correct (PCC >= 0.99966, bit-equal repeats, contract) but the gate rel <= 0.02 was tighter than bf16 scores give (0.019-0.026 HiFi4), so step 2 did not run; speed: p0 6:4 3.22 ms (demo 6.7 at P 512), far 6:4 10.78 ms (demo ~10.6 near 30K): no gain far out; HiFi2 not faster (11.82 ms), so the chunk time (~105 us) is not the matmul passes; 2 items a core (3:x on 110 cores) doubles the time",
+  "next": "prefill2: find the per-chunk bottleneck (gather / tilize / exp / index reads), recalibrate the synthetic gate as a broken-kernel gate, then step 2 or the rows x heads packing",
+  "raw": "strata-data/probes/p1/{rp3/rp3b.log, rp3s/qsa.json, queue153.log}"
+ }
+}
