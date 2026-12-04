@@ -95,6 +95,27 @@ def union_sizes(idx, real_rows: int, tile_rows: int) -> dict:
             "per_row_gather_mb": round(float((idx[:len(sizes) * tile_rows] != MASKED).sum()) * 2 * HEAD_DIM * 2 / 1e6, 1)}
 
 
+def synthetic_indices(P: int, rows: int, real_rows: int, blocks: int, seed: int = 0, cap: int = 2080, stray: int | None = None):
+    """Index rows under the demo's contract for a slab at position P (slab_check qsa-synthetic): row j < real_rows (position P + j) lists
+    `blocks` random complete blocks before its own block (all of them when there are fewer: at P = 0 the causal prefix, as the top-k
+    gives it), in random order, then its own block's tokens up to itself, then sentinels. Rows past real_rows (a padded slab) hold only
+    sentinels, except that `stray` (an id past the cache) leads the first padding row: the kernel must pass it over."""
+    import torch
+    g = torch.Generator().manual_seed(seed)
+    idx = torch.full((rows, cap), MASKED, dtype=torch.int64)
+    for j in range(real_rows):
+        pos = P + j
+        own = pos // COMPRESS
+        picks = torch.randperm(own, generator=g)[:blocks]
+        row = torch.cat([(picks[:, None] * COMPRESS + torch.arange(COMPRESS)[None, :]).flatten(), torch.arange(own * COMPRESS, pos + 1)])
+        if row.numel() > cap:
+            raise ValueError(f"row {j}: {row.numel()} ids past the capacity {cap}")
+        idx[j, : row.numel()] = row
+    if stray is not None and real_rows < rows:
+        idx[real_rows, 0] = stray
+    return idx
+
+
 def oracle(q, idx, cache, real_rows: int, batch: int = 64):
     """The float64 attention of one device's local heads: q [H, rows, 256], idx [rows, CAP] (int64), cache [T, 512] ([V | K] rows);
     out [H, real_rows, 256] float64 over each row's valid ids only."""

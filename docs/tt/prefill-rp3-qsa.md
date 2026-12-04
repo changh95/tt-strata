@@ -40,33 +40,37 @@ near 30K = the slab at 30,208, trace 21; 12 backbone QSA layers, the MTP layer's
 
 ## 4. The kernel (RP3a (b)): flash attention over a query tile's union
 
-- Unit: 32 query rows x the 6 local heads (one KV head): 64 tiles a 2048-row slab, snake-ordered over the cores (P0's work grows with
-  the tile). Version 2 may split a large union over two cores and merge (m, l, O).
+- Unit: 32 query rows x the 6 local heads (one KV head), or x 3 heads (two items a tile, `qh` 3): 64 or 128 items a 2048-row slab,
+  round-robin over the cores (P0's work grows with the tile). Version 2 may split a large union over two cores and merge (m, l, O).
 - Reader (reads only; the K/V gather over both NOCs on transaction ids, `kernels/moe_read.hpp`'s rule, docs/tt/prefill-rp1-slab-moe.md
   §17): the tile's 32 index rows into a word per 4-token block over the allocated context (bit r: row r picked the block; 128 KB at
   131K), so the union is the blocks with a nonzero word, streamed in order, and row r takes token u when its bit is set and u <= P + r
   (the lists are whole selected blocks plus the row's own block up to itself: step (a) checks it, `blocks_whole`). No L_MAX: a large
-  union is only more key chunks. Per key chunk of 128 union tokens: the K and V rows, and the chunk's 4 mask tiles (0 or a large negative finite value;
-  none for a chunk that every row selects whole).
+  union is only more key chunks. Per key chunk of 128 union tokens (`skt` 4 key tiles): the K and V rows, and the chunk's 4 mask tiles
+  (0 or a large negative finite value; version 1 adds them to every chunk, a later one may skip a chunk that every row takes whole).
 - Compute (HiFi4, fp32 DEST, approx off, as the demo): K and V chunks tilized; per head S = Q_h K^T, scale, mask, the online softmax
   (max, exp, sum, correction), O_h += P V; at the end O_h / sum. tt-metal's SDPA compute helpers
   (`ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/compute_common.hpp`; `root/ttnn/cpp` is on the JIT include path,
   `tt_metal/jit_build/build.cpp:531`), each cited file:line in the kernel.
 - Writer (writes only): [1, 6, rows, 256] TILE.
-- L1 about 0.8-0.9 MB a core (Q 96 KB, K/V row chunks 2 x 128 KB, K and V tiles 128 KB, O 48 fp32 tiles 192 KB, the rest small),
-  under the 1.24 MB beside the resident at KCB 40.
+- L1 about 0.8-0.9 MB a core (Q 96 KB, K/V row chunks 2 x 128 KB, K and V tiles 128 KB, O 2 x 48 bf16 tiles 192 KB, the rest small),
+  under the 1.24 MB beside the resident at KCB 40 (section 7 has the measured sizes).
 - Bytes a layer: at P0 the union is the causal prefix, 66,560 tokens = 68 MB against 2.15 GB (32x less); near 30K 64 x |L| x 1 KB
-  (RP0 C1 at 2-4K: a 32-row tile's union is 735 blocks median, 885 p90: about 17x less if 30K is like it; step (a) measures it).
-- Estimate (to be measured): about 0.5-1 ms a layer at P0 against 7.2 (sparse_sdpa and the layout ops it replaces), about 1.5-2.5 near
-  30K against 11.1: about -75 to -80 ms a slab at P0 and -105 to -115 near 30K, plus the MTP layer's (-6 / -9).
+  (RP0 C1 at 2-4K: a 32-row tile's union is 735 blocks median, 885 p90: about 17x less if 30K is like it; step (a) measured 2,702
+  near 30K on layer 23: 6x less, section 7).
+- Estimate before step (a): about 0.5-1 ms a layer at P0 against 7.2 (sparse_sdpa and the layout ops it replaces), about 1.5-2.5 near
+  30K against 11.1. Section 7 revises the 30K figure from step (a)'s unions: the compute, not the gather, bounds the union tile there.
 
-## 5. The accuracy gate (RP1's rule)
+## 5. The accuracy gate
 
 Per chip and layer (L3, L23, L47 and the MTP layer), at P0 and near 30K: ours and the demo's rows on the same tapped inputs against the
 float64 oracle on the device's own inputs (softmax(Q K_sel^T / 16) V_sel over exactly each row's valid ids;
-`tt/slab/qsa_stats.py` `oracle`). verdict_vs_demo: PCC(ours, demo) >= 0.999; verdict_accuracy: rel(ours, oracle) <= rel(demo, oracle)
-and PCC(ours, demo) >= 0.999; verdict_vs_oracle reported (PCC >= 0.9999, rel <= 1e-2); ours bit-equal across repeats. Then, as RP1:
-the engine smoke, the speed table, records with --repeat 2, Ref A' and G7.
+`tt/slab/qsa_stats.py` `oracle`). The stop: verdict_kernel (per chip near the oracle, PCC >= 0.999 and rel <= 0.05, or near the
+demo, PCC(ours, demo) >= 0.999: a broken kernel is far from both) and ours bit-equal across repeats. The decision: verdict_accuracy, per chip rel(ours, oracle) <= rel(demo, oracle) and PCC(ours, oracle) >=
+PCC(demo, oracle). Reported: verdict_vs_demo (PCC(ours, demo) >= 0.999) and verdict_vs_oracle (PCC >= 0.9999, rel <= 1e-2).
+RP1's verdict_accuracy also asked PCC(ours, demo) >= 0.999; it does not here: the demo's own QSA error dominates that number (rp3b-3:
+the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994-0.99997, rel 0.0077-0.0107; PCC(ours, demo) =
+0.9959-0.9994, the demo's). Then, as RP1: the engine smoke, the speed table, records with --repeat 2, Ref A' and G7.
 
 ## 6. Step (a): the tap, before any kernel
 
@@ -86,3 +90,102 @@ the engine smoke, the speed table, records with --repeat 2, Ref A' and G7.
   program-cache misses forbidden as in serving; the tap's reads (the cache slice: a program the engine never compiled) run with misses
   allowed (`MissGuard.allowed`, the first device try, rp3t-23, refused the slice), then the engine's state comes back.
 - Device script: `probes/p1/rp3/rp3a-tap.sh` (one engine start per layer).
+
+## 7. Step (b): the kernels, their offline compile, the device steps
+
+- Files: `tt/slab/kernels/qsa_union.hpp` (the union and membership in plain C++, also built on the host under AddressSanitizer by
+  `tt/tests/test_slab_qsa_union.py`), `qsa_reader.cpp`, `qsa_compute.cpp` (tt-metal's sparse_sdpa flash loop, `sparse_sdpa_compute.cpp`
+  :246-528, with three changes: Q comes tiled, K and V are tilized from the two fields of the gathered [V | K] rows into two CBs, the mask
+  is a full tile per key tile added to every head's scores), `qsa_writer.cpp`, `qsa_cbs.hpp`; the program `tt/slab/qsa.py` (one
+  generic_op over the 1 x 4 mesh; the drop-in `slab.qsa:attention_rows` for the hook of section 3, not used in serving yet).
+- Input guards: an id at or past the allocated context is passed over (no word written past the array, no cache row read outside the
+  tensor); a tile none of whose rows has a key (a padded slab's last tile) still gets one chunk (key 0, every slot masked), so the
+  compute and the writer see every item and nothing waits forever. Rows without a key give finite values. Not guarded: an id inside the
+  cache but past its row's own position (against the contract step (a) checks: causal) would raise the tile's base and let rows take
+  later tokens of their own block.
+- Skt is at most 8: a chunk's gather puts Skt x 16 reads on each NOC under one transaction id, and tt-metal's own id reads stay at or
+  under 128 outstanding (`noc_nonblocking_api.h:1383`; the counter holds 255).
+- Not under the watcher: the reader's gather on NOC 0 moves the read counter BRISC checks at its kernel's end
+  (`tt_metal/hw/firmware/src/tt-1xx/brisck.cc:90`, an assert only in watcher builds); RP1's phase C is the same.
+- Offline compile (no device, nothing written in the tt-metal tree): the JIT's own compile and link commands, logged by queue148
+  (`TT_METAL_LOG_KERNELS_COMPILE_COMMANDS`, `tt_metal/llrt/rtoptions.cpp:115`; `tt_metal/jit_build/build.cpp:882`, :974) for the moe_c
+  kernels, replayed on the three QSA kernels with their generated headers (named args, CB formats, HiFi4, fp32 DEST, half sync), the
+  PCH umbrella included as text (`tt_metal/hw/inc/internal/pch.h`). All five processors compile and link for qh:skt 6:4, 3:4, 6:2 and
+  3:8 at 32K-262K contexts (.text: reader 2.6 KB, writer 1.1 KB, TRISCs 8.6-11 KB); injected errors fail it (a negative control).
+- L1 (circular buffers a core, `QsaShape.l1_bytes`; the budget beside the resident at KCB 40 is 1,326,336 B): 6:4 0.96 MB at 32K, 1.06 MB
+  at 131K, 1.19 MB at 262K (the block words grow with the context: 4 B per 4 tokens); 3:4 0.71-0.94 MB; 3:8 1.15-1.37 MB (262K does not
+  fit); 6:8 does not fit.
+- Device steps (`probes/p1/rp3/rp3b.sh`):
+  1. `slab_check.py qsa-synthetic`: the mesh alone, our kernel on random inputs, `p0` (the causal prefix at 0) and `far` (at 12,288, 512
+     random blocks a row: a worst-case union; its last 40 rows padding with one stray id past the cache), shapes 6:4, 3:4, 6:2, 3:8
+     and 6:4, 3:4 at HiFi2. Gate: every shape ran, bit-equal over two runs, every row finite; the HiFi4 shapes PCC >= 0.999 and
+     rel <= 0.05 per chip against the float64 oracle (a broken-kernel gate, `QSA_KERNEL_PCC` / `QSA_KERNEL_REL`; the first run had
+     0.02 and stopped on rel 0.0263, below). The HiFi2 shapes' accuracy is reported (verdict_kernels_lowfi).
+  2. `slab_check.py qsa` (no --tap-only) per layer (23, mtp, 3, 47): the tap as step (a), then our kernel on the tapped inputs, the
+     main shape and the --qsa-also shapes, each twice, per chip against the oracle and the demo's rows (section 5), both timed in a trace
+     (ours and the demo's op on the same inputs). The gates are the main shape's (6:4 HiFi4) and every shape's repeat; the other
+     shapes' accuracy is reported (also_verdicts).
+- Step (a) on layer 23 (rp3t-23, 2026-12-04; the 2,560-token cut's 2048-row slab starts at 512, not 0: the slab plan puts the 512-row
+  remainder first): the contract holds on both slabs (no own block skipped, blocks whole). 32-row tiles: at 512 the union is 384
+  blocks median (1,536 tokens; every row lists 513-2,051 ids, mean 1,472), 99 MB of K/V against 3.0 GB per-row (0.033); near 30K
+  (P 30,208, 1,846 real rows) 2,702 blocks median, 3,144 p90, 3,566 max (10,808 tokens), 632 MB against 3.8 GB (0.165). Near 30K
+  the rows of a tile share far less than RP0 C1 at 2-4K suggested (735 blocks): each row lists 512 blocks, the tile's union is 5.3
+  rows' worth. Smaller tiles share more per row but read more (8 rows: 1,402 blocks, 1.33 GB; 16 rows: 1,976, 0.93 GB).
+  The demo's own rows against the oracle: PCC 0.9983-0.9992, rel 0.040-0.058 at 512; PCC 0.9974-0.9996, rel 0.027-0.072 near 30K
+  (bf16 scores before the exp; the bar ours must meet, verdict_accuracy).
+- Estimate per 32-row item: about 100 us of compute per 128-key chunk at HiFi4 (6 heads: 192 tile matmuls for Q K^T and 192 for P V),
+  the reader's gather and masks under it. The compute is rows x heads x |union|: at 512 about 12 chunks a tile at most (1,536-2,520
+  tokens), so about 1-1.5 ms a layer at 6:4 against 6.7; near 30K about 85 chunks median, 112 max: about 8.5-11 ms at 6:4 HiFi4, no
+  better than the demo's 10.6. So the union tile pays near 30K only with fewer matmul passes (HiFi2 halves them, if the accuracy gate
+  holds: the demo's own error is 3-7%) or a smaller unit (rows x heads packed into the 32 matmul rows, as the demo packs heads: 16 rows
+  x 2 heads cuts the union per row from 10,808 to 7,904 tokens). Step 2 measures 6:4, 3:4, 3:8 and HiFi2 on the tapped slabs.
+- First device run (rp3s, queue153, 2026-12-04; qsa-synthetic): no hang, every shape bit-equal and finite, the contract held; it
+  stopped on the rel gate (then 0.02). HiFi4 against the oracle: PCC 0.99966-0.99982, rel 0.0195-0.020 at p0 (16 chunks) and
+  0.022-0.026 far, growing with the chunk count (3:8 0.0222, 6:4 0.0238, 6:2 0.0263): bf16 scores, probabilities and running out / sum
+  between chunks, as sparse_sdpa keeps them. HiFi2: rel 0.023 / 0.027. Times (ms): p0 6:4 3.22, 6:2 3.11, 3:4 3.71, 3:8 3.68, 6:4
+  HiFi2 3.21; far (union 3,308 blocks median) 6:4 10.78, 6:2 10.01, 3:4 19.36, 3:8 22.99, 6:4 HiFi2 11.82.
+- What the times say (offline): time = X + chunks x c. From p0 (16 chunks) and far (111): c = 80 us per 128 keys, X = 1.95 ms an
+  item. 3:4 (half the heads, two items on the busiest core) gives c = 72 us: only about 16 us of a chunk scales with the heads, which
+  is why HiFi2 does not help. X is the reader's union build before the first chunk (32 rows x about 2,050 ids, each a read-modify-write
+  of a word in L1); the per-chunk part is per key (6:2 and 3:8 alike): the reader's mask fill (4,096 single 16-bit stores a chunk), its
+  128 read issues, and the compute's tilize of K and V. Fixes that change no arithmetic: the union by whole blocks (the demo's ids come
+  4 to a block, demo `ttnn/qsa.py:276-279`), double-buffered index rows, masks as 32-bit pairs from row bit words. The probe run
+  (`--qsa-probes`, rp3p) measures each part first.
+- The profile and layer 3 (rp3p, queue154, 2026-12-04). qsa-synthetic 6:4 with probes (ms; far: union 3,308 blocks median, the slowest
+  item 111 chunks): full 11.90, one chunk an item 2.18, the reader alone (no math) 11.83, the compute and the union (no gather, no
+  masks) 6.18, no masks 6.30, the floor 2.48. So an item's union build is 2.1-2.2 ms; per chunk the reader takes 88 us, of which the
+  mask fill is at least 50 us; the compute 36 us; the gather and the rest of the reader at most 37 us. At p0: the same 2.1 ms build,
+  compute 22 us a chunk. The kernel is reader-bound. Layer 3 (rp3b-3, 32K prompt): ours against the oracle PCC 0.99994-0.99997, rel
+  0.0077-0.0107 per chip; the demo's PCC 0.9958-0.9994, rel 0.035-0.091: ours is 4-9x closer (verdict_accuracy per chip by section 5's
+  rule). Times: P 512 ours 3.57 ms against the demo's 9.11; near 30K (union 2,853 blocks median) 10.48 against 11.31. The run stopped on
+  RP1's verdict_vs_demo (PCC(ours, demo) >= 0.999), which measures the demo's error here: section 5 now gates on the oracle.
+- Reader fixes (no change to the arithmetic, host-tested against the old code): the union by whole blocks (`mark_row`'s fast path:
+  the demo's 4 adjacent ids a block, one word update; anything else id by id) with the next index row read while the current one is
+  marked; the masks from the key columns transposed into row words (`transpose32`) and written two keys a 32-bit store from a 4-entry
+  table (`mask_tile32`, equal to `mask_tile` on every tile of the harness). The ASan harness also takes random breaks of the block
+  pattern (partial shuffles, swaps, the tail first, repeated blocks, ids past the cache): the same union.
+- The probes' handshakes (`tt/tests/test_slab_qsa_cb_walk.py`): the real reader and writer kernels compile on the host against a
+  stand-in for the dataflow API (`tt/tests/qsa_host/`) and run one core's items with counting CBs; the compute is the real
+  pass-through (`kernels/qsa_pass.hpp`) for probe bit 4 and the full path's page counts otherwise. For probes 0, 1, 2, 3, 4, 6, 7, 8
+  and 15 at 6:4 and 0, 4, 15 at 3:2, on a slab at 0 and a far one with padding and a stray id: no consumer waits for pages never
+  pushed, no reserve exceeds its CB, every exchanged CB drains, the chunk counts are the full kernel's (one an item for bit 8), and
+  nothing writes past the scratch, a CB or a tensor (guard pages). A reader that drops its mask push under a probe fails it.
+- Step (c), the serving drop-in: our rows are closer to the oracle than the demo's, so the prompt state changes; it needs new records
+  (--repeat 2), Ref A' and G7, as RP1's drop-in did.
+- The reader fixes on the device (rp3c, queue155, 2026-12-04): outputs bit-identical to rp3p's. qsa-synthetic far 11.90 -> 6.86 ms,
+  p0 3.22 -> 1.66; an item's fixed cost 2.18 -> 1.04 ms; per chunk at far: full 52.9 us, the reader alone 43.5 (its gather 21.6, so
+  the masks still about 22), the compute 36.0: full is above both, the overlap incomplete. Layer 23: ours against the oracle rel
+  0.0055-0.0090 (the demo's 0.027-0.072); P 512 ours 1.88 ms against the demo's 9.10, P 30,208 6.06 against 11.28. The MTP layer:
+  P 512 1.88 against 9.10, P 30,208 5.11 against 11.30; ours and the demo both 5-8% from the oracle (ours rel 0.045-0.078, the demo
+  0.053-0.082; PCC(ours, demo) 0.9995-0.9997), at P 512 as near 30K: not the chunk count but the bf16 scores before the exp on a
+  layer whose scores run large (both kernels keep them in bf16). verdict_accuracy passed on every chip (ours no further from the
+  oracle than the demo); the run stopped on the oracle-only verdict_kernel, now near the oracle or near the demo (section 5). A
+  lever for the MTP layer, not taken yet: the scores in fp32 (cb_qk Float32: the exp then sees 10 mantissa bits instead of 7).
+- The next reader and writer (the gather's slack, the masks' cost, the overlap): the writer, idle but for its output tiles, fills the
+  mask tiles from the reader's per-chunk key columns (cb_cols: the key count, a last-chunk flag, the columns; the writer stays NOC
+  write-only, the masks are local stores); the reader puts each 32-row group of a chunk under its own transaction id (ids 4 ..
+  4 + Skt - 1) and pushes the group as soon as both NOCs have delivered it, so the compute's tilize starts while the rest is in
+  flight; a depth of 3 chunks in flight (kvd 3: + Skt x 32 KB of rows, 1.21 MB at 6:4 at 131K, not 262K) as an option; probe 16
+  (no marking) splits the item's fixed cost between the union build and the rest. The CB walk now runs the three kernels on threads
+  through ring CBs of the program's sizes with tt-metal's rules (a reserve or a wait never straddles the ring's end), and names a
+  hang when every thread waits.

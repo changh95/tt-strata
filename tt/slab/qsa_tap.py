@@ -48,7 +48,7 @@ def attention_rows(attention, query, sparse_indices, state, constants):
         if "out" not in TAP:
             TAP["out"] = ttnn.clone(out, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         ttnn.copy(out, TAP["out"])
-        TAP["state"] = state
+        TAP.update(state=state, attention=attention, constants=constants)      # (slab_check times the demo's own rows with them)
         TAP["caches"].add(int(state.packed_kv_cache.buffer_address()))
         TAP["calls"] += 1
     return out
@@ -61,4 +61,5 @@ def release() -> None:
         t = TAP.pop(name, None)
         if t is not None:
             ttnn.deallocate(t)
-    TAP.pop("state", None)
+    for name in ("state", "attention", "constants"):
+        TAP.pop(name, None)

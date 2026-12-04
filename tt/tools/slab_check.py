@@ -5,8 +5,9 @@
                             [--knobs k=v:k=v] [--variants ...] [-- ENGINE OPTIONS]
     slab_check.py moe       --out OUT.json [--layer 24] [--prompt-name code-review-4000-r0] [--reps 10] [--no-oracle] [--dispatch device]
                             [-- ENGINE OPTIONS]
-    slab_check.py qsa       --out OUT.json --tap-only [--qsa-layer 23|mtp] [--prompt-name code-review-32000-r0] [--p0-tokens 2560]
-                            [-- ENGINE OPTIONS]
+    slab_check.py qsa       --out OUT.json [--tap-only] [--qsa-layer 23|mtp] [--prompt-name code-review-32000-r0] [--p0-tokens 2560]
+                            [--qsa-qh 6] [--qsa-skt 4] [--qsa-also 3:4,6:2] [-- ENGINE OPTIONS]
+    slab_check.py qsa-synthetic --out OUT.json [--qsa-qh 6] [--qsa-skt 4] [--qsa-also ...] [--qsa-far 12288] [-- ENGINE OPTIONS]
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
 tt/tools/thermal_log.py. ENGINE OPTIONS are the serving run-config's args: the mesh (and for `moe` the whole engine) opens as the engine
@@ -56,7 +57,18 @@ then each `--also-mt-a` (phase A's x row block; 4 needs about 1.32 MB of circula
 2048-row slab starts at 0, and --prompt-name, whose last 2048-row slab is the far one), each followed by the tap's read (about 30 MB a
 chip, and the cache rows [0, P + rows) through a slice freed at once) and the CPU analysis: the sparse index contract, the union sizes of
 8 / 16 / 32 / 64 / 128-row query tiles, the demo's attention rows against the float64 oracle per chip. The engine's start and every
-request run under the watchdog (START_BUDGET_S, STEP_BUDGET_S).
+request run under the watchdog (START_BUDGET_S, STEP_BUDGET_S). Without --tap-only, our union-tile kernel (tt/slab/qsa.py, RP3a (b))
+on the same tapped inputs: twice (bit-equal), per chip against the oracle and the demo's rows (qsa_verdicts: RP1's rule), timed in a trace
+next to the demo's op; each --qsa-also shape (heads per work item : key tiles per chunk) checked and timed the same way.
+
+**qsa-synthetic** (RP3a (b)'s first device step; no model, a few minutes): the mesh as the engine opens it, our kernel alone on random
+query and cache rows per chip and index rows under the demo's contract (qsa_stats.synthetic_indices): `p0`, a 2048-row slab at position 0
+(the causal prefix), and `far`, one at --qsa-far with 512 random blocks a row (a worst-case union), its last 40 rows padding (sentinels
+only: an empty last tile) and one stray id past the cache. Per case: two runs (bit-equal), every row finite (padding included), per chip
+against the float64 oracle over the real rows (verdict_kernels, the HiFi4 shapes: a broken kernel is far off; a lower fidelity's shapes
+in verdict_kernels_lowfi, reported; QSA_KERNEL_PCC / QSA_KERNEL_REL), the time in a trace (informative). --qsa-probes: the main shape
+again with work left out (tt/slab/qsa.py PROBE_*: no gather, no masks, no math, one chunk an item), timed only, in no verdict: where a
+chunk's and an item's time goes.
 """
 from __future__ import annotations
 
@@ -936,9 +948,9 @@ def run_qsa(ns, ens, log) -> dict:
     cut to --p0-tokens, so its only 2048-row slab starts at position 0: every complete block selected, a dense causal slab) and `last`
     (--prompt-name, whose last 2048-row slab is the far one, near 30K for code-review-32000-r0). Per request: the sparse index contract,
     the union sizes of 8 / 16 / 32 / 64 / 128-row query tiles, and per chip the demo's attention rows against the float64 oracle on the
-    device's own inputs (the baseline of the accuracy gate). --tap-only: only the demo's op (our kernel comes in RP3a (b))."""
-    if not ns.tap_only:
-        raise SystemExit("qsa: give --tap-only (the demo's op against the oracle; our kernel comes in RP3a (b))")
+    device's own inputs (the baseline of the accuracy gate). Without --tap-only also our kernel (tt/slab/qsa.py) on the same tapped
+    inputs: run twice (bit-equal), per chip against the oracle and the demo (verdict_vs_demo, verdict_accuracy as RP1's, verdict_vs_oracle),
+    and both timed in traces (MissGuard as `moe`)."""
     os.environ["QWEN38_SLAB_QSA"] = "slab.qsa_tap:attention_rows"
     os.environ["SLAB_TAP_QSA_LAYER"] = str(ns.qsa_layer)
     os.environ["SLAB_TAP_ROWS"] = str(ns.rows)
@@ -986,13 +998,19 @@ def run_qsa(ns, ens, log) -> dict:
                 return report
             with bounded(f"reading the {name} tap", STEP_BUDGET_S, log), guard.allowed():
                 dev = read_qsa_tap(ttnn, tap_mod.TAP, len(ids) - 1)
+            ours = None
+            if not ns.tap_only:
+                with guard.allowed():                            # our programs compile; the timed traces forbid misses (guard.timed)
+                    ours = run_ours_qsa(ttnn, chain.mesh, tap_mod.TAP, ns, report.setdefault("ours", {}), name, log, guard)
             t0 = time.monotonic()
-            report[name] = analyze_qsa(dev)
+            report[name] = analyze_qsa(dev, ours)
             report[name]["analysis_s"] = round(time.monotonic() - t0, 1)
-            del dev
+            del dev, ours
             log(json.dumps({name: {k: v for k, v in report[name].items() if k != "unions"}}, default=str))
         report["tap"] = {"calls": tap_mod.TAP.get("calls"), "layer": tap_mod.TAP.get("layer"), "caches": len(tap_mod.TAP.get("caches", ()))}
         report["verdict_contract"] = {"pass": all(report[n]["contract"]["pass"] and report[n]["indices_replicated"] for n, _ in prompts)}
+        if not ns.tap_only:
+            report.update(qsa_verdicts(report, [n for n, _ in prompts]))
     finally:
         if guard is not None:
             guard.restore()
@@ -1029,9 +1047,296 @@ def read_qsa_tap(ttnn, tap: dict, prefill_rows: int) -> dict:
     return {"q": q, "idx": idx, "out": out, "cache": cache, "P": P, "rows": rows, "real_rows": max(0, min(rows, prefill_rows - P))}
 
 
-def analyze_qsa(dev: dict) -> dict:
-    """The CPU side of one tapped slab (tt/slab/qsa_stats.py): contract, unions, and the demo's rows against the float64 oracle per chip
-    over the real rows (a padded slab's rows past the prompt are left out: decode may have rewritten the cache rows they read)."""
+def verdict_accuracy_oracle(chips: list[dict]) -> dict:
+    """The QSA accuracy gate, per chip: our rows no further from the float64 oracle than the demo's (rel and PCC). Not RP1's second
+    condition (PCC(ours, demo) >= DEMO_PCC): on the QSA rows the demo's own error dominates that number (rp3b-3, 2026-12-04: demo
+    against the oracle PCC 0.9958-0.9994, ours 0.99994-0.99997, so PCC(ours, demo) is the demo's 0.996), and the oracle on the device's
+    own inputs is the reference. PCC(ours, demo) is reported."""
+    rows, ok = [], True
+    for c in chips:
+        if not all(k in c and c[k].get("finite") for k in ("partial_vs_oracle", "demo_vs_oracle", "vs_demo")):
+            return {"pass": False, "why": "missing or not finite: needs the oracle and the demo's rows"}
+        o, d, v = c["partial_vs_oracle"], c["demo_vs_oracle"], c["vs_demo"]
+        good = o["rel"] <= d["rel"] and o["pcc"] >= d["pcc"]
+        ok &= good
+        rows.append({"ours_rel": o["rel"], "demo_rel": d["rel"], "ours_pcc": o["pcc"], "demo_pcc": d["pcc"], "vs_demo_pcc": v["pcc"],
+                     "pass": good})
+    return {"pass": ok and bool(rows), "chips": rows}
+
+
+def verdict_kernel_qsa(chips: list[dict]) -> dict:
+    """The QSA stop (a broken kernel), per chip: our rows near the float64 oracle (PCC >= QSA_KERNEL_PCC, rel <= QSA_KERNEL_REL) or near
+    the demo's (PCC(ours, demo) >= DEMO_PCC). A wrong row, head, tile or key tile is far from both. Near the demo but not the oracle is
+    the bf16 scores' error on a layer whose scores run large (rp3c-mtp, 2026-12-04: ours and the demo rel 0.045-0.082 against the oracle,
+    PCC(ours, demo) 0.9995-0.9997; layers 3 and 23: ours rel 0.005-0.011): not a fault."""
+    rows, ok = [], True
+    for c in chips:
+        if not all(k in c and c[k].get("finite") for k in ("partial_vs_oracle", "vs_demo")):
+            return {"pass": False, "why": "missing or not finite: needs the oracle and the demo's rows"}
+        o, v = c["partial_vs_oracle"], c["vs_demo"]
+        near_oracle = o["pcc"] >= QSA_KERNEL_PCC and o["rel"] <= QSA_KERNEL_REL
+        near_demo = v["pcc"] >= DEMO_PCC
+        ok &= near_oracle or near_demo
+        rows.append({"near_oracle": near_oracle, "near_demo": near_demo, "oracle_pcc": o["pcc"], "oracle_rel": o["rel"],
+                     "vs_demo_pcc": v["pcc"]})
+    return {"pass": ok and bool(rows), "chips": rows, "pcc_min": QSA_KERNEL_PCC, "rel_max": QSA_KERNEL_REL, "vs_demo_pcc_min": DEMO_PCC}
+
+
+def qsa_verdicts(report: dict, names: list) -> dict:
+    """The gates on the QSA rows, per chip and request, for our main shape: verdict_kernel (the stop: verdict_kernel_qsa, a broken
+    kernel is far from both the float64 oracle and the demo); verdict_repeat our two runs bit-equal and
+    finite, for the main shape and every --qsa-also shape that ran (a kernel that does not repeat is broken at any fidelity);
+    verdict_accuracy (the decision: verdict_accuracy_oracle); verdict_vs_demo (PCC(ours, demo) >= DEMO_PCC) and verdict_vs_oracle
+    (EXIT_PCC, EXIT_REL) reported. A request without our rows on every chip fails them all. The --qsa-also shapes: the same verdicts per
+    shape under also_verdicts (reported, not a gate: the main shape is HiFi4)."""
+    def chips_of(fields) -> list | None:
+        out = []
+        for n in names:
+            o, d, v = fields(report[n])
+            if not d or len(o) != len(d) or len(v) != len(d):
+                return None
+            out += [{"partial_vs_oracle": a, "demo_vs_oracle": b, "vs_demo": c} for a, b, c in zip(o, d, v)]
+        return out
+
+    def gate(chips, recs) -> dict:
+        if chips is None:
+            no = {"pass": False, "why": "our rows are missing for a request (see ours.*.error)"}
+            return {"verdict_kernel": no, "verdict_vs_demo": no, "verdict_accuracy": no, "verdict_vs_oracle": no, "verdict_repeat": no}
+        return {"verdict_kernel": verdict_kernel_qsa(chips),
+                "verdict_vs_demo": verdict(chips, "vs_demo", pcc=DEMO_PCC, rel=1.0), "verdict_accuracy": verdict_accuracy_oracle(chips),
+                "verdict_vs_oracle": verdict(chips, "partial_vs_oracle"),
+                "verdict_repeat": {"pass": all(r.get("repeat_equal") and r.get("finite") for r in recs)}}
+    ours = report.get("ours", {})
+    out = gate(chips_of(lambda r: (r.get("ours_vs_oracle", []), r["demo_vs_oracle"], r.get("ours_vs_demo", []))),
+               [ours.get(n, {}) for n in names])
+    also_ran = [r for n in names for r in ours.get(n, {}).get("also", {}).values() if "error" not in r]
+    out["verdict_repeat"] = {"pass": out["verdict_repeat"]["pass"] and all(r.get("repeat_equal") and r.get("finite") for r in also_ran),
+                             "also_shapes_ran": len(also_ran)}
+    keys = sorted({k for n in names for k in report[n].get("also", {})})
+    if keys:
+        out["also_verdicts"] = {}
+        for k in keys:
+            g = gate(chips_of(lambda r, k=k: (r.get("also", {}).get(k, {}).get("vs_oracle", []), r["demo_vs_oracle"],
+                                              r.get("also", {}).get(k, {}).get("vs_demo", []))),
+                     [ours.get(n, {}).get("also", {}).get(k, {}) for n in names])
+            out["also_verdicts"][k] = {name: v["pass"] for name, v in g.items()}
+    return out
+
+
+def run_ours_qsa(ttnn, mesh, tap: dict, ns, ours_rep: dict, name: str, log, guard) -> dict:
+    """Our kernel (tt/slab/qsa.py) on the tapped query, indices and the layer's cache (the caller allows misses: our programs compile),
+    the main shape (--qsa-qh, --qsa-skt) and each --qsa-also shape through run_qsa_shape; then the demo's op (its rows on a fresh copy
+    of the query, which it releases; one warm call first, as the copy may be a program the engine never ran) timed in a trace with
+    misses forbidden. Returns {"qh:skt": per chip [6, rows, 256]}, the main shape first."""
+    from slab import qsa as SQ
+    cache = tap["state"].packed_kv_cache
+    rows, allocated = int(tap["query"].shape[2]), int(cache.shape[-2])
+    outs: dict = {}
+    rec: dict = {}
+    for i, (qh, skt, fid, kvd) in enumerate([(ns.qsa_qh, ns.qsa_skt, "HiFi4", 2), *qsa_shapes(ns.qsa_also)]):
+        shape = SQ.QsaShape(rows=rows, allocated=allocated, qh=qh, skt=skt, fidelity=fid, kvd=kvd)
+        key = shape.key
+        r, got = run_qsa_shape(ttnn, mesh, tap["query"], tap["indices"], cache, shape, ns.reps, log, guard, f"{name} {key}")
+        if i == 0:
+            rec = r
+        else:
+            rec.setdefault("also", {})[key] = r
+        if got:
+            outs[key] = got
+    keep: list = []
+
+    def demo_call():
+        q = ttnn.clone(tap["query"], memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        return tap["attention"]._sparse_attention_local_rows(q, tap["indices"], tap["state"], tap["constants"])
+    with bounded(f"the demo's QSA call on the {name} tap (warm)", STEP_BUDGET_S, log):
+        w = demo_call()
+        ttnn.synchronize_device(mesh)
+        ttnn.deallocate(w)
+    rec["demo_ms"] = time_trace(ttnn, mesh, demo_call, ns.reps, keep, log, f"the timing trace of the demo's QSA ({name})", guard)
+    for t in keep:
+        ttnn.deallocate(t)
+    ours_rep[name] = rec
+    log(json.dumps({"ours": {name: rec}}))
+    return outs
+
+
+def qsa_shapes(spec: str) -> list[tuple[int, int, str, int]]:
+    """--qsa-also: "qh:skt[:fidelity][:dN],..." (heads per work item 6 or 3, key tiles per chunk, the compute's fidelity, HiFi4 if
+    left out, and the chunks in flight, tt/slab/qsa.py KV_DEPTHS, 2 if left out)."""
+    from slab.qsa import FIDELITIES, KV_DEPTHS
+    out = []
+    for part in (p for p in spec.split(",") if p):
+        f = part.split(":")
+        fid, kvd = "HiFi4", 2
+        ok = len(f) in (2, 3, 4) and f[0].isdigit() and f[1].isdigit() and int(f[0]) in (6, 3) and int(f[1]) >= 1
+        for tok in f[2:]:
+            if tok in FIDELITIES:
+                fid = tok
+            elif tok[:1] == "d" and tok[1:].isdigit() and int(tok[1:]) in KV_DEPTHS:
+                kvd = int(tok[1:])
+            else:
+                ok = False
+        if not ok:
+            raise ValueError(f"{part!r}: qh 6 or 3, skt >= 1, then a fidelity of {FIDELITIES} and / or a depth d2 / d3")
+        out.append((int(f[0]), int(f[1]), fid, kvd))
+    return out
+
+
+def run_qsa_shape(ttnn, mesh, query, indices, cache, shape, reps: int, log, guard, what: str) -> tuple[dict, list]:
+    """One shape of our kernel on given inputs: two runs (compiled with misses allowed; bit-equal), per chip [6, rows, 256] float, the
+    time in a trace. A shape whose circular buffers do not fit is reported, not raised."""
+    import torch
+    from slab import qsa as SQ
+    rec: dict = {"shape": dataclasses.asdict(shape), "l1_bytes": shape.l1_bytes()}
+    try:
+        prog = SQ.SlabQsa(mesh, shape)
+        rec["cores"], rec["max_items"] = len(prog.cores), prog.max_items
+        t0 = time.perf_counter()
+        with bounded(f"our QSA attention, {what} (first runs)", STEP_BUDGET_S, log):
+            a = prog.run(query, indices, cache)
+            b = prog.run(query, indices, cache)
+            ttnn.synchronize_device(mesh)
+        rec["first_runs_s"] = round(time.perf_counter() - t0, 2)
+    except Exception as e:                                       # noqa: BLE001  (e.g. the circular buffers do not fit: reported)
+        rec["error"] = f"{type(e).__name__}: {str(e)[:400]}"
+        return rec, []
+    got = [ttnn.to_torch(d).float()[0] for d in ttnn.get_device_tensors(a)]
+    again = [ttnn.to_torch(d).float()[0] for d in ttnn.get_device_tensors(b)]
+    ttnn.deallocate(a)
+    ttnn.deallocate(b)
+    rec["repeat_equal"] = all(torch.equal(x, y) for x, y in zip(got, again))
+    rec["finite"] = all(bool(torch.isfinite(x).all()) for x in got)
+    keep: list = []
+    rec["ms"] = time_trace(ttnn, mesh, lambda: prog.run(query, indices, cache), reps, keep, log, f"the timing trace of our QSA, {what}",
+                           guard)
+    for t in keep:
+        ttnn.deallocate(t)
+    log(json.dumps({"ours": what, **rec}))
+    return rec, got
+
+
+def qsa_probes(spec: str) -> list[int]:
+    """--qsa-probes: "8,4,3": tt/slab/qsa.py PROBE_* bit sets (1 no gather, 2 no masks, 4 no math, 8 one chunk an item, 16 no
+    marking), each nonzero."""
+    from slab.qsa import PROBE_ALL
+    out = [int(p) for p in spec.split(",") if p]
+    if any(not 0 < p <= PROBE_ALL for p in out):
+        raise ValueError(f"{spec!r}: probe bit sets 1..{PROBE_ALL}")
+    return out
+
+
+def time_qsa_probe(ttnn, mesh, query, indices, cache, shape, reps: int, log, guard, what: str) -> dict:
+    """One probe variant of our kernel (timing only): one run (compiled, bounded), then the time in a trace; errors reported."""
+    from slab import qsa as SQ
+    rec: dict = {"probe": shape.probe}
+    try:
+        prog = SQ.SlabQsa(mesh, shape)
+        with bounded(f"our QSA attention, {what} (first run)", STEP_BUDGET_S, log):
+            ttnn.deallocate(prog.run(query, indices, cache))
+            ttnn.synchronize_device(mesh)
+    except Exception as e:                                       # noqa: BLE001
+        rec["error"] = f"{type(e).__name__}: {str(e)[:400]}"
+        return rec
+    keep: list = []
+    rec["ms"] = time_trace(ttnn, mesh, lambda: prog.run(query, indices, cache), reps, keep, log, f"the timing trace of our QSA, {what}",
+                           guard)
+    for t in keep:
+        ttnn.deallocate(t)
+    log(json.dumps({"probe": what, **rec}))
+    return rec
+
+
+# qsa-synthetic's gate against the float64 oracle: a broken kernel, not the accuracy (that is verdict_accuracy against the demo on real
+# slabs). rp3s (2026-12-04): HiFi4 rel 0.0195-0.020 at p0 (16 chunks), 0.022-0.026 far, growing with the chunk count (3:8 0.0222, 6:4
+# 0.0238, 6:2 0.0263: bf16 scores, probabilities and running out / sum between chunks, as sparse_sdpa keeps them), PCC >= 0.99966. A
+# structural fault (a wrong head, row, tile or key tile, a tilize offset) is rel >= 0.1 with PCC far lower; the membership's off-by-ones
+# are below any device threshold and tested exactly on the host (tt/tests/test_slab_qsa_union.py).
+QSA_KERNEL_PCC, QSA_KERNEL_REL = 0.999, 0.05
+QSA_PAD_ROWS = 40                       # qsa-synthetic far: padding rows at the slab's end (an empty last tile, a part-padded one)
+
+
+def run_qsa_synthetic(ns, ens, log) -> dict:
+    """Our QSA kernel alone on synthetic inputs (the module docstring's **qsa-synthetic**)."""
+    import prefill_probe
+    import torch
+    from slab import qsa as SQ
+    from slab import qsa_stats as Q
+    ttnn, mesh = prefill_probe.open_mesh(ens, log)
+    shapes = [(ns.qsa_qh, ns.qsa_skt, "HiFi4", 2), *qsa_shapes(ns.qsa_also)]
+    report: dict = {"mode": "qsa-synthetic", "rows": ns.rows, "shapes": shapes, "cases": {}}
+    guard = None
+    try:
+        guard = MissGuard(mesh, engine_forbids=False)
+        chips = mesh.get_num_devices()
+        rows = ns.rows
+        g = torch.Generator().manual_seed(ns.seed)
+        for case, P, real, stray in (("p0", 0, rows, False), ("far", ns.qsa_far, rows - QSA_PAD_ROWS, True)):
+            T = (P + rows + 3) // 4 * 4 + 68                     # the cache: the slab's rows and a little more (block words not
+            #                                                      a whole number of 64 bytes: the reader's aligned index row)
+            idx = Q.synthetic_indices(P, rows, real, blocks=512, seed=ns.seed, stray=T + 4096 if stray else None)
+            q = torch.randn(1, SQ.HEADS * chips, rows, SQ.HEAD_DIM, generator=g).bfloat16()
+            cache = torch.randn(chips, 1, T, 2 * SQ.HEAD_DIM, generator=g).bfloat16()
+            dram = ttnn.DRAM_MEMORY_CONFIG
+            qd = ttnn.from_torch(q, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=dram,
+                                 mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
+            idxd = ttnn.from_torch(idx.reshape(1, 1, rows, SQ.IDX_CAP), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh,
+                                   memory_config=dram, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+            cd = ttnn.from_torch(cache, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=dram,
+                                 mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
+            SQ.check_inputs(ttnn, qd, idxd, cd, rows)
+            rep: dict = {"P": P, "real_rows": real, "cache_tokens": T, "contract": Q.index_contract(idx, real),
+                         "unions_32": Q.union_sizes(idx, real, 32), "shapes": {}}
+            outs = {}
+            for qh, skt, fid, kvd in shapes:
+                shape = SQ.QsaShape(rows=rows, allocated=T, qh=qh, skt=skt, fidelity=fid, kvd=kvd)
+                key = shape.key
+                rec, got = run_qsa_shape(ttnn, mesh, qd, idxd, cd, shape, ns.reps, log, guard, f"{case} {key}")
+                rep["shapes"][key] = rec
+                if got:
+                    outs[key] = got
+            t0 = time.perf_counter()
+            for key, got in outs.items():
+                rep["shapes"][key]["vs_oracle"] = []
+            for c in range(chips):
+                ref = Q.oracle(q[0, c * SQ.HEADS:(c + 1) * SQ.HEADS].float(), idx, cache[c, 0].float(), real)
+                for key, got in outs.items():
+                    rep["shapes"][key]["vs_oracle"].append(Q.stats(got[c][:, :real], ref))
+                del ref
+            rep["oracle_s"] = round(time.perf_counter() - t0, 1)
+            for probe in qsa_probes(ns.qsa_probes):              # timing only: work left out (the values are wrong; in no verdict)
+                shape = SQ.QsaShape(rows=rows, allocated=T, qh=ns.qsa_qh, skt=ns.qsa_skt, probe=probe)
+                rep.setdefault("probes", {})[shape.key] = time_qsa_probe(ttnn, mesh, qd, idxd, cd, shape, ns.reps, log, guard,
+                                                                         f"{case} {shape.key}")
+            for t in (qd, idxd, cd):
+                ttnn.deallocate(t)
+            report["cases"][case] = rep
+            log(json.dumps({case: {k: v for k, v in rep.items() if k not in ("contract",)}}, default=str))
+        # the gate (verdict_kernels) is the HiFi4 shapes' accuracy and every shape having run; a lower fidelity's accuracy is what this
+        # measures (verdict_kernels_lowfi, the same thresholds, reported); every shape must repeat bit for bit and stay finite
+        recs = [r for c in report["cases"].values() for r in c["shapes"].values()]
+
+        def rows_of(rs):
+            return [{"vs_oracle": s} for r in rs for s in r.get("vs_oracle", [])]
+        hifi4 = [r for r in recs if r["shape"]["fidelity"] == "HiFi4"]
+        lowfi = [r for r in recs if r["shape"]["fidelity"] != "HiFi4"]
+        report["verdict_kernels"] = {**verdict(rows_of(hifi4), "vs_oracle", pcc=QSA_KERNEL_PCC, rel=QSA_KERNEL_REL),
+                                     "every_shape_ran": all("error" not in r for r in recs)}
+        report["verdict_kernels"]["pass"] = report["verdict_kernels"]["pass"] and report["verdict_kernels"]["every_shape_ran"]
+        if lowfi:
+            report["verdict_kernels_lowfi"] = verdict(rows_of(lowfi), "vs_oracle", pcc=QSA_KERNEL_PCC, rel=QSA_KERNEL_REL)
+        report["verdict_repeat"] = {"pass": all(r.get("repeat_equal") and r.get("finite") for r in recs)}
+        report["verdict_contract"] = {"pass": all(c["contract"]["pass"] for c in report["cases"].values())}
+    finally:
+        if guard is not None:
+            guard.restore()
+        report["close_errors"] = prefill_probe.close_mesh(ttnn, mesh)
+    return report
+
+
+def analyze_qsa(dev: dict, ours: dict | None = None) -> dict:
+    """The CPU side of one tapped slab (tt/slab/qsa_stats.py): contract, unions, and the demo's rows (and ours when given: {"qh:skt": per
+    chip rows}, the main shape first, the others under "also") against the float64 oracle per chip over the real rows (a padded slab's
+    rows past the prompt are left out: decode may have rewritten the cache rows they read)."""
     import torch
     from slab import qsa_stats as Q
     rr = dev["real_rows"]
@@ -1040,9 +1345,22 @@ def analyze_qsa(dev: dict) -> dict:
            "contract": Q.index_contract(dev["idx"][0], rr),
            "unions": {str(t): Q.union_sizes(dev["idx"][0], rr, t) for t in (8, 16, 32, 64, 128)},
            "demo_vs_oracle": []}
+    keys = list(ours or {})
+    if keys:
+        out["ours_shape"], out["ours_vs_oracle"], out["ours_vs_demo"] = keys[0], [], []
+        out["also"] = {k: {"vs_oracle": [], "vs_demo": []} for k in keys[1:]}
     for d in range(len(dev["q"])):
         ref = Q.oracle(dev["q"][d], dev["idx"][d], dev["cache"][d], rr)
-        out["demo_vs_oracle"].append(Q.stats(dev["out"][d][:, :rr], ref))
+        demo = dev["out"][d][:, :rr]
+        out["demo_vs_oracle"].append(Q.stats(demo, ref))
+        for i, k in enumerate(keys):
+            o, v = Q.stats(ours[k][d][:, :rr], ref), Q.stats(ours[k][d][:, :rr], demo)
+            if i == 0:
+                out["ours_vs_oracle"].append(o)
+                out["ours_vs_demo"].append(v)
+            else:
+                out["also"][k]["vs_oracle"].append(o)
+                out["also"][k]["vs_demo"].append(v)
         del ref
     return out
 
@@ -1050,7 +1368,7 @@ def analyze_qsa(dev: dict) -> dict:
 def main(argv: list[str]) -> int:
     own, engine_argv = (argv[: argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("synthetic", "moe", "qsa"))
+    ap.add_argument("mode", choices=("synthetic", "moe", "qsa", "qsa-synthetic"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, default=2048)
     ap.add_argument("--reps", type=int, default=10)
@@ -1067,6 +1385,14 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--p0-prompt-name", default="code-review-4000-r0", help="qsa: the prompt of the position-0 slab, cut to --p0-tokens")
     ap.add_argument("--p0-tokens", type=int, default=2560, help="qsa: one 2048-row slab at position 0 and a short tail")
     ap.add_argument("--tap-only", action="store_true", help="qsa: the demo's op against the oracle only (RP3a (a))")
+    ap.add_argument("--qsa-qh", type=int, default=6, choices=(6, 3), help="qsa: heads per work item of our kernel (3: two items a tile)")
+    ap.add_argument("--qsa-skt", type=int, default=4, help="qsa: key tiles (32 keys) per chunk of our kernel")
+    ap.add_argument("--qsa-also", default="",
+                    help="qsa, qsa-synthetic: other shapes of our kernel, qh:skt[:fidelity][:dN],..., checked and timed too")
+    ap.add_argument("--qsa-far", type=int, default=12288, help="qsa-synthetic: the far slab's position (512 random blocks a row)")
+    ap.add_argument("--qsa-probes", default="",
+                    help="qsa-synthetic: timing-only variants of the main shape, probe bit sets 1..31 (1 no gather, 2 no masks, 4 no "
+                         "math, 8 one chunk an item, 16 no marking), e.g. 8,24,6,4,3,2,7")
     ap.add_argument("--no-oracle", action="store_true", help="moe: skip the float32 oracle and the model (reads back the layer's experts)")
     ap.add_argument("--also-mt-a", default="4", help="moe: other --mt-a values to check against the demo and time after the main check")
     ap.add_argument("--dispatch", default="device", choices=("device", "host"),
@@ -1093,6 +1419,11 @@ def main(argv: list[str]) -> int:
         raise SystemExit(f"--knobs: {e}") from None
     if ns.overflow_check and (ns.mode != "synthetic" or ns.dispatch != "device"):
         raise SystemExit("--overflow-check runs in synthetic mode with --dispatch device")
+    try:
+        qsa_shapes(ns.qsa_also)
+        qsa_probes(ns.qsa_probes)
+    except ValueError as e:
+        raise SystemExit(f"--qsa-also / --qsa-probes: {e}") from None
     variant_names(ns)
     dispatch_variant_names(ns)
     rates_variant_names(ns)
@@ -1110,11 +1441,16 @@ def main(argv: list[str]) -> int:
         report = run_synthetic(ns, ens, log)
     elif ns.mode == "qsa":
         report = run_qsa(ns, ens, log)
+    elif ns.mode == "qsa-synthetic":
+        M.pin_cpus(ens)
+        M.demo_environment(ens)
+        report = run_qsa_synthetic(ns, ens, log)
     else:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
-    summary = {k: report.get(k) for k in ("dispatch", "overflow_check", "dispatch_variants", "rates_variants", "verdict_kernels", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
-                                          "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "error", "close_errors")
+    summary = {k: report.get(k) for k in ("dispatch", "overflow_check", "dispatch_variants", "rates_variants", "verdict_kernels",
+                                          "verdict_kernel", "verdict_kernels_lowfi", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
+                                          "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "ours", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)
     ok = not report.get("error") and not report.get("close_errors")

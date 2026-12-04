@@ -1,0 +1,265 @@
+"""tt/slab/qsa.py against tt/slab/kernels/qsa_*.cpp without a device (P1 RP3a (b), docs/tt/prefill-rp3-qsa.md §4): a fake ttnn records
+the program; every kernel's named compile-time args and runtime args are provided, the CB indices agree with kernels/qsa_cbs.hpp, the
+reader's scratch layout fits its CB, the work items cover the slab once, the circular buffers fit the L1 left at KCB 40, and the drop-in
+refuses what the kernels cannot read."""
+import re
+import sys
+import types
+from pathlib import Path
+
+import pytest
+
+torch = pytest.importorskip("torch")
+TT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(TT))
+sys.path.insert(0, str(TT / "tests"))
+from test_slab_moe_device_contract import L1_FREE_KCB40, FakeTensor, fake_ttnn  # noqa: E402
+
+KDIR = TT / "slab" / "kernels"
+
+
+def dram(t):
+    t.memory_config = lambda: types.SimpleNamespace(buffer_type="DRAM", memory_layout="INTERLEAVED")
+    return t
+
+
+@pytest.fixture
+def qsa(monkeypatch):
+    t, mesh = fake_ttnn()
+    t.uint16, t.uint32 = "uint16", "uint32"
+    t.MathFidelity.HiFi4 = "HiFi4"
+    t.BufferType = types.SimpleNamespace(DRAM="DRAM", L1="L1")
+    t.TensorMemoryLayout = types.SimpleNamespace(INTERLEAVED="INTERLEAVED")
+    t.graph = types.SimpleNamespace(is_graph_capture_active=lambda: False)
+    alloc = t.allocate_tensor_on_device
+    t.allocate_tensor_on_device = lambda shape, *a: dram(alloc(shape, *a))
+    t.deallocate = lambda x: t.calls.append(("free", x))
+    monkeypatch.setitem(sys.modules, "ttnn", t)
+    from slab import qsa as SQ
+    monkeypatch.setattr(SQ, "_PROGRAMS", {})
+    monkeypatch.setattr(SQ, "STATS", {"calls": 0, "forms": []})
+    return t, mesh, SQ
+
+
+def named_of(path: Path) -> set:
+    return set(re.findall(r'get_named_compile_time_arg_val\("(\w+)"\)', path.read_text()))
+
+
+def test_the_cb_indices_agree_with_the_kernels_header():
+    from slab import qsa as SQ
+    src = (KDIR / "qsa_cbs.hpp").read_text()
+    header = {}
+    for names, value in re.findall(r"constexpr uint32_t ([^;=]+?) = (\d+)", src):
+        header[names.strip()] = int(value)
+    for line in re.findall(r"constexpr uint32_t ([^;]+);", src):
+        for part in line.split(","):
+            name, _, value = part.partition("=")
+            header[name.strip()] = int(value.strip())
+    assert {f"cb_{k}": v for k, v in SQ.CB.items()} == {k: v for k, v in header.items() if k.startswith("cb_")}
+
+
+@pytest.mark.parametrize("qh,skt", [(6, 4), (3, 2)])
+def test_every_kernel_gets_what_it_reads_and_the_items_cover_the_slab(qsa, qh, skt):
+    t, mesh, SQ = qsa
+    rows, T = 2048, 131072
+    shape = SQ.QsaShape(rows=rows, allocated=T, qh=qh, skt=skt)
+    prog = SQ.SlabQsa(mesh, shape)
+    q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
+    idx = dram(FakeTensor([1, 1, rows, 2080], "uint32", "ROW_MAJOR_LAYOUT"))
+    cache = dram(FakeTensor([1, 1, T, 512], "bfloat16", "ROW_MAJOR_LAYOUT"))
+    out = prog.run(q, idx, cache)
+    assert out.shape == [1, 6, rows, 256]
+    io, pd = t.calls[-1]
+    assert io == [q, idx, cache, out]
+    (program,) = pd.values()
+    by_role = {Path(k.kernel_source).stem.split("_")[1]: k for k in program.kernels}
+    assert set(by_role) == {"reader", "writer", "compute"}
+    for role, k in by_role.items():
+        assert named_of(KDIR / f"qsa_{role}.cpp") <= {n for n, _ in k.named_compile_time_args}, role
+    assert by_role["reader"].common_runtime_args == [q.addr, idx.addr, cache.addr]
+    assert by_role["writer"].common_runtime_args == [out.addr]
+    named_c = dict(by_role["compute"].named_compile_time_args)
+    assert named_c["qsb"] == 3 and named_c["k_off_16b"] == 32 and named_c["scale_fp32"] == 0x3D800000      # 256^-0.5 = 1/16
+    assert by_role["compute"].config.math_fidelity == "HiFi4" and by_role["compute"].config.fp32_dest_acc_en
+    lo = SQ.SlabQsa(mesh, SQ.QsaShape(rows=rows, allocated=T, qh=qh, skt=skt, fidelity="HiFi2"))
+    lo.run(q, idx, cache)
+    (lo_prog,) = t.calls[-1][1].values()
+    assert [k.config.math_fidelity for k in lo_prog.kernels if hasattr(k.config, "math_fidelity")] == ["HiFi2"]
+    assert lo.shape.key == f"{qh}:{skt}:HiFi2" and shape.key == f"{qh}:{skt}"
+    with pytest.raises(ValueError, match="fidelity"):
+        SQ.SlabQsa(mesh, SQ.QsaShape(rows=rows, allocated=T, qh=qh, skt=skt, fidelity="HiFi9"))
+    # every item once, on the core whose runtime args list it
+    seen = []
+    for col in by_role["reader"].runtime_args.values():
+        for args in col.values():
+            n = args[0]
+            seen += args[1:1 + n]
+            assert len(args) == 1 + prog.max_items
+    assert sorted(seen) == list(range(shape.items))
+    # the reader's scratch layout (qsa_reader.cpp S_*) fits its CB
+    blocks, cap, chunk = T // 4, 2080, skt * 32
+    s_row = (blocks * 4 + 63) // 64 * 64
+    s_end = s_row + 2 * cap * 4 + 32 * 4 + chunk * 4 + chunk * 4
+    page, pages = shape.cb_pages()[SQ.CB["scratch"]]
+    assert s_end <= page * pages
+    with pytest.raises(ValueError, match="skt"):
+        SQ.SlabQsa(mesh, SQ.QsaShape(rows=rows, allocated=T, qh=qh, skt=16))   # 256 reads per NOC under one id: refused
+    for t_odd in (14396, 131076):                               # a context whose block words do not end on 64 bytes
+        sh = SQ.QsaShape(rows=rows, allocated=t_odd, qh=qh, skt=skt)
+        s_row = (t_odd // 4 * 4 + 63) // 64 * 64
+        assert s_row % 64 == 0 and (s_row + cap * 4) % 64 == 0                   # both index rows: DRAM read destinations
+        assert s_row + 2 * cap * 4 + 32 * 4 + 2 * chunk * 4 <= sh.cb_pages()[SQ.CB["scratch"]][0]
+    cb_sizes = {fmt.buffer_index: cb.total_size for cb in program.cbs for fmt in cb.format_descriptors}
+    assert sum(cb_sizes.values()) == shape.l1_bytes() <= L1_FREE_KCB40
+
+
+def test_the_drop_in_refuses_what_the_kernels_cannot_read(qsa):
+    t, mesh, SQ = qsa
+    rows, T = 2048, 131072
+    attention = types.SimpleNamespace(mesh_device=mesh)
+
+    def call(q=None, idx=None, cache=None):
+        q = q or dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
+        idx = idx or dram(FakeTensor([1, 1, rows, 2080], "uint32", "ROW_MAJOR_LAYOUT"))
+        cache = cache or dram(FakeTensor([1, 1, T, 512], "bfloat16", "ROW_MAJOR_LAYOUT"))
+        return SQ.attention_rows(attention, q, idx, types.SimpleNamespace(packed_kv_cache=cache), types.SimpleNamespace(rows=rows))
+    q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
+    out = call(q=q)
+    assert out.shape == [1, 6, rows, 256] and ("free", q) in t.calls and SQ.STATS == {"calls": 1, "forms": [rows]}
+    with pytest.raises(RuntimeError, match="sparse_indices"):
+        call(idx=dram(FakeTensor([1, 1, rows, 2048], "uint32", "ROW_MAJOR_LAYOUT")))
+    with pytest.raises(RuntimeError, match="query"):
+        call(q=dram(FakeTensor([1, 6, rows, 256], "bfloat8_b", "TILE_LAYOUT")))
+    l1 = FakeTensor([1, 1, T, 512], "bfloat16", "ROW_MAJOR_LAYOUT")
+    l1.memory_config = lambda: types.SimpleNamespace(buffer_type="L1", memory_layout="INTERLEAVED")
+    with pytest.raises(RuntimeError, match="packed_kv_cache"):
+        call(cache=l1)
+    t.graph.is_graph_capture_active = lambda: True
+    with pytest.raises(RuntimeError, match="graph capture"):
+        call()
+
+
+def test_the_kernels_keep_the_noc_rules():
+    """docs/tt/prefill-rp1-slab-moe.md §17: the reader reads only (the gather over both NOCs on transaction ids, each waited per id on
+    both NOCs, the ids back to 0 before plain reads), the writer writes only, the compute issues no NOC traffic."""
+    reader = re.sub(r"//[^\n]*", "", (KDIR / "qsa_reader.cpp").read_text())
+    writer = re.sub(r"//[^\n]*", "", (KDIR / "qsa_writer.cpp").read_text())
+    compute = re.sub(r"//[^\n]*", "", (KDIR / "qsa_compute.cpp").read_text())
+    gather = re.sub(r"//[^\n]*", "", (KDIR / "qsa_read.hpp").read_text())
+    assert "noc_async_write" not in reader + gather and "noc_semaphore" not in reader + gather
+    assert "noc_async_read_barrier_with_trid(kTrid0 + g, noc_index);" in gather
+    assert "noc_async_read_barrier_with_trid(kTrid0 + g, other());" in gather
+    assert "G::begin();" in reader and "G::issued();" in reader and "G::wait(grp);" in reader and "reset_noc_trid_barrier_counter" in gather
+    # the plain barrier only ever on the reader's own NOC (its default argument)
+    assert all(m == "()" for m in re.findall(r"noc_async_read_barrier(\([^)]*\))", reader))
+    assert "noc_async_read" not in writer and "Writes<false>" in writer and "Wr::end();" in writer
+    assert "noc_async" not in compute and "noc_semaphore" not in compute
+
+
+def test_the_synthetic_mode_checks_every_shape_on_both_cases(qsa, monkeypatch):
+    """slab_check qsa-synthetic's flow on a fake mesh whose 'kernel' is the oracle on the real rows and zeros on the padding: the cases'
+    inputs are sharded as the kernel reads them, every shape runs and is compared per chip, a shape that cannot be built is reported, the
+    guard is restored and the mesh closed."""
+    t, mesh, SQ = qsa
+    sys.path.insert(0, str(TT / "tools"))
+    import prefill_probe
+    import slab_check as S
+    from slab import qsa_stats as Q
+    t.ReplicateTensorToMesh = lambda m: ("replicate",)
+    t.ShardTensorToMesh = lambda m, dim: ("shard", dim)
+    t.from_torch = lambda host, dtype=None, layout=None, device=None, memory_config=None, mesh_mapper=None: dram(
+        FakeTensor(list(host.shape) if mesh_mapper[0] == "replicate" else
+                   [*host.shape[:mesh_mapper[1]], host.shape[mesh_mapper[1]] // 4, *host.shape[mesh_mapper[1] + 1:]], dtype, layout, host))
+    t.synchronize_device = lambda m: None
+    t.get_device_tensors = lambda x: x.data
+    t.to_torch = lambda d: d[None]
+    allowed = []
+    mesh.set_program_cache_misses_allowed = allowed.append
+    closed = []
+    monkeypatch.setattr(prefill_probe, "open_mesh", lambda ens, log: (t, mesh))
+    monkeypatch.setattr(prefill_probe, "close_mesh", lambda ttnn, m: closed.append(m) or [])
+    monkeypatch.setattr(S, "time_trace", lambda ttnn, m, call, reps, keep, log, what, guard: (keep.append(call()), 0.5)[1])
+    ran = []
+
+    def fake_run(self, query, indices, cache):
+        if self.shape.skt == 99:
+            raise RuntimeError("circular buffers do not fit")
+        ran.append(self.shape.key)
+        q, idx, c = query.data, indices.data.reshape(indices.data.shape[2], -1), cache.data
+        real = int(((idx != Q.MASKED) & (idx < c.shape[2])).any(1).sum())       # (the stray id past the cache: not a real row)
+        outs = []
+        for d in range(4):
+            o = torch.zeros(SQ.HEADS, self.shape.rows, SQ.HEAD_DIM)
+            o[:, :real] = Q.oracle(q[0, d * 6:(d + 1) * 6].float(), idx, c[d, 0].float(), real).float()
+            if self.shape.fidelity != "HiFi4":                    # a lower fidelity far off: reported, not the gate
+                o = -o
+            outs.append(o)
+        return FakeTensor([1, 6, self.shape.rows, 256], "bfloat16", "TILE_LAYOUT", outs)
+    monkeypatch.setattr(SQ.SlabQsa, "run", fake_run)
+    monkeypatch.setattr(S, "QSA_PAD_ROWS", 40)
+    ns = types.SimpleNamespace(rows=64, qsa_qh=6, qsa_skt=4, qsa_also="3:4,6:4:HiFi2", qsa_far=200, seed=3, reps=2, qsa_probes="8,4")
+    rep = S.run_qsa_synthetic(ns, None, lambda m: None)
+    assert set(rep["cases"]) == {"p0", "far"} and closed == [mesh] and allowed[-1] is True
+    assert rep["cases"]["far"]["real_rows"] == 24 and rep["cases"]["p0"]["contract"]["pass"] and rep["verdict_contract"]["pass"]
+    for case in rep["cases"].values():
+        assert set(case["shapes"]) == {"6:4", "3:4", "6:4:HiFi2"}, case["shapes"]
+        assert not any("error" in r for r in case["shapes"].values()), case["shapes"]
+        assert all(len(r["vs_oracle"]) == 4 and r["repeat_equal"] and r["finite"] for r in case["shapes"].values())
+    assert rep["verdict_kernels"]["pass"] and rep["verdict_repeat"]["pass"]
+    assert not rep["verdict_kernels_lowfi"]["pass"]                 # HiFi2 wrong here: its own verdict fails, the gate does not
+    for case in rep["cases"].values():                              # the probes: timed only, never in a verdict
+        assert set(case["probes"]) == {"6:4:p8", "6:4:p4"} and all(r["ms"] == 0.5 for r in case["probes"].values())
+        assert not any(k.endswith(("p8", "p4")) for k in case["shapes"])
+    assert rep["verdict_kernels"]["rel_max"] == 0.05 and rep["verdict_kernels"]["pcc_min"] == 0.999
+    assert sorted(set(ran)) == ["3:4", "6:4", "6:4:HiFi2", "6:4:p4", "6:4:p8"]
+    ns.qsa_also = "3:99"
+    rep = S.run_qsa_synthetic(ns, None, lambda m: None)
+    assert "error" in rep["cases"]["p0"]["shapes"]["3:99"] and not rep["verdict_kernels"]["pass"]
+    real_run = fake_run
+
+    def noisy_run(self, query, indices, cache):                # a lower fidelity that does not repeat: the repeat gate fails
+        out = real_run(self, query, indices, cache)
+        if self.shape.fidelity != "HiFi4":
+            out.data = [x + torch.rand(x.shape) for x in out.data]
+        return out
+    monkeypatch.setattr(SQ.SlabQsa, "run", noisy_run)
+    ns.qsa_also = "6:4:HiFi2"
+    rep = S.run_qsa_synthetic(ns, None, lambda m: None)
+    assert rep["verdict_kernels"]["pass"] and not rep["verdict_repeat"]["pass"]
+
+
+def test_the_probe_bits_reach_the_kernels_and_name_the_shape(qsa):
+    t, mesh, SQ = qsa
+    rows, T = 2048, 131072
+    prog = SQ.SlabQsa(mesh, SQ.QsaShape(rows=rows, allocated=T, probe=SQ.PROBE_NO_GATHER | SQ.PROBE_NO_MASKS))
+    q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
+    idx = dram(FakeTensor([1, 1, rows, 2080], "uint32", "ROW_MAJOR_LAYOUT"))
+    cache = dram(FakeTensor([1, 1, T, 512], "bfloat16", "ROW_MAJOR_LAYOUT"))
+    prog.run(q, idx, cache)
+    (program,) = t.calls[-1][1].values()
+    by_role = {Path(k.kernel_source).stem.split("_")[1]: dict(k.named_compile_time_args) for k in program.kernels}
+    assert by_role["reader"]["probe"] == 3 and by_role["compute"]["probe"] == 3 and prog.shape.key == "6:4:p3"
+    assert SQ.QsaShape(rows=rows, allocated=T).key == "6:4"                       # the drop-in's shape: no probe
+    with pytest.raises(ValueError, match="probe"):
+        SQ.SlabQsa(mesh, SQ.QsaShape(rows=rows, allocated=T, probe=32))
+    with pytest.raises(ValueError, match="kvd"):
+        SQ.SlabQsa(mesh, SQ.QsaShape(rows=rows, allocated=T, kvd=4))
+    d3 = SQ.QsaShape(rows=rows, allocated=T, kvd=3)
+    assert d3.key == "6:4:d3" and d3.cb_pages()[SQ.CB["kv_rm"]][1] == 3 * 4 * 32 and d3.cb_pages()[SQ.CB["cols"]][1] == 3
+    sys.path.insert(0, str(TT / "tools"))
+    import slab_check as S
+    assert S.qsa_probes("8,4,3") == [8, 4, 3] and S.qsa_probes("") == []
+    for bad in ("0", "32", "-1"):
+        with pytest.raises(ValueError):
+            S.qsa_probes(bad)
+
+
+def test_the_shape_list_parses_fidelity_and_refuses_the_rest():
+    sys.path.insert(0, str(TT / "tools"))
+    import slab_check as S
+    assert S.qsa_shapes("3:4,6:2:HiFi2,6:4:LoFi,6:4:d3,3:2:HiFi2:d3") == [(3, 4, "HiFi4", 2), (6, 2, "HiFi2", 2), (6, 4, "LoFi", 2),
+                                                                         (6, 4, "HiFi4", 3), (3, 2, "HiFi2", 3)]
+    assert S.qsa_shapes("") == []
+    for bad in ("4:4", "6", "6:4:HiFi9", "6:0", "6:4:HiFi2:x", "6:4:d4", "6:4:d"):
+        with pytest.raises(ValueError):
+            S.qsa_shapes(bad)

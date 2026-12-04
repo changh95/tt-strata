@@ -42,6 +42,19 @@ def sparse_indices(P, rows, seed=0, blocks=16):
     return idx
 
 
+def test_the_synthetic_indices_keep_the_contract_with_padding_and_a_stray_id():
+    """slab_check qsa-synthetic's inputs: the demo's contract on the real rows (dense at 0, sparse far), sentinel-only padding rows,
+    one stray id past the cache in the first padding row."""
+    dense = Q.synthetic_indices(0, 96, 96, blocks=512, seed=1)
+    assert torch.equal(torch.sort(dense[40][dense[40] != Q.MASKED]).values, torch.arange(41))      # every token up to itself
+    c = Q.index_contract(dense, 96)
+    assert c["pass"] and c["P"] == 0
+    far = Q.synthetic_indices(4000, 96, 80, blocks=64, seed=2, stray=10 ** 6)
+    c = Q.index_contract(far, 80)
+    assert c["pass"] and c["P"] == 4000 and c["valid_min"] >= 64 * 4 + 1 and c["blocks_whole"]
+    assert int(far[80, 0]) == 10 ** 6 and bool((far[80, 1:] == Q.MASKED).all()) and bool((far[81:] == Q.MASKED).all())
+
+
 def test_the_index_contract_holds_on_both_regimes_and_each_break_is_seen():
     for idx, P in ((dense_indices(0, 64), 0), (sparse_indices(1000, 64), 1000)):
         c = Q.index_contract(idx, 64)
@@ -182,12 +195,58 @@ def test_analyze_qsa_reports_the_contract_unions_and_the_demos_error():
     assert rep["indices_replicated"] and rep["contract"]["pass"] and rep["contract"]["P"] == P and rep["real_rows"] == rows - 4
     assert set(rep["unions"]) == {"8", "16", "32", "64", "128"} and rep["unions"]["32"]["tiles"] == 1 and rep["unions"]["128"]["tiles"] == 0
     assert len(rep["demo_vs_oracle"]) == 2 and all(s["rel"] < 4e-3 for s in rep["demo_vs_oracle"])
+    assert "ours_vs_oracle" not in rep
+    dev = {"q": q, "idx": [idx, idx.clone()], "out": out, "cache": cache, "P": P, "rows": rows, "real_rows": rows - 4}
+    ours = {"6:4": [e.float() for e in exact], "3:4": [-e.float() for e in exact]}              # the main shape right, the other wrong
+    rep = S.analyze_qsa(dev, ours)
+    assert rep["ours_shape"] == "6:4" and all(s["rel"] < 1e-6 for s in rep["ours_vs_oracle"]) and len(rep["ours_vs_demo"]) == 2
+    assert set(rep["also"]) == {"3:4"} and all(s["pcc"] < 0 for s in rep["also"]["3:4"]["vs_oracle"])
 
 
-def test_the_qsa_mode_needs_tap_only(monkeypatch):
+def test_the_qsa_verdicts_are_rp1s_rule():
     import slab_check as S
-    with pytest.raises(SystemExit, match="tap-only"):
-        S.run_qsa(types.SimpleNamespace(tap_only=False), None, print)
+    f = lambda pcc, rel: {"finite": True, "pcc": pcc, "rel": rel}       # noqa: E731
+    ok = {"repeat_equal": True, "finite": True}
+    rep = {"ours": {"p0": {**ok, "also": {"3:4": dict(ok)}}, "last": {**ok, "also": {"3:4": dict(ok)}}}}
+    for n in ("p0", "last"):
+        rep[n] = {"demo_vs_oracle": [f(0.99999, 0.004)] * 4, "ours_vs_oracle": [f(0.999995, 0.003)] * 4, "ours_vs_demo": [f(0.99998, 0.005)] * 4,
+                  "also": {"3:4": {"vs_oracle": [f(0.999995, 0.003)] * 4, "vs_demo": [f(0.99998, 0.005)] * 4}}}
+    v = S.qsa_verdicts(rep, ["p0", "last"])
+    assert v["verdict_accuracy"]["pass"] and v["verdict_vs_demo"]["pass"] and v["verdict_vs_oracle"]["pass"] and v["verdict_repeat"]["pass"]
+    assert v["verdict_kernel"]["pass"] and all(v["also_verdicts"]["3:4"].values())
+    # rp3b-3 (2026-12-04): the demo far from the oracle, ours close; PCC(ours, demo) is the demo's error: accuracy and kernel pass,
+    # vs_demo (reported) fails
+    real = {n: dict(rep[n]) for n in ("p0", "last")}
+    for n in ("p0", "last"):
+        rep[n] = {**rep[n], "demo_vs_oracle": [f(0.9958, 0.091)] * 4, "ours_vs_oracle": [f(0.99995, 0.0103)] * 4,
+                  "ours_vs_demo": [f(0.9959, 0.09)] * 4}
+    v = S.qsa_verdicts(rep, ["p0", "last"])
+    assert v["verdict_accuracy"]["pass"] and v["verdict_kernel"]["pass"] and not v["verdict_vs_demo"]["pass"]
+    rep["last"]["ours_vs_oracle"] = [f(0.95, 0.3)] * 4                                   # far from the oracle and the demo: the stop
+    rep["last"]["ours_vs_demo"] = [f(0.95, 0.3)] * 4
+    assert not S.qsa_verdicts(rep, ["p0", "last"])["verdict_kernel"]["pass"]
+    # rp3c-mtp (2026-12-04): ours and the demo both 5-8% from the oracle, PCC(ours, demo) 0.9995: not a fault
+    rep["last"]["ours_vs_oracle"] = [f(0.9969, 0.078)] * 4
+    rep["last"]["ours_vs_demo"] = [f(0.9995, 0.032)] * 4
+    rep["last"]["demo_vs_oracle"] = [f(0.9966, 0.082)] * 4
+    v = S.qsa_verdicts(rep, ["p0", "last"])
+    assert v["verdict_kernel"]["pass"] and v["verdict_accuracy"]["pass"]
+    rep.update(real)
+    rep["last"]["also"]["3:4"]["vs_demo"] = [f(0.99, 0.1)] * 4                              # the other shape wrong: only its verdicts
+    v = S.qsa_verdicts(rep, ["p0", "last"])
+    assert v["verdict_accuracy"]["pass"] and not v["also_verdicts"]["3:4"]["verdict_vs_demo"]
+    rep["last"]["ours_vs_oracle"] = [f(0.999995, 0.003)] * 3 + [f(0.99999, 0.0045)]      # one chip further from the oracle
+    assert not S.qsa_verdicts(rep, ["p0", "last"])["verdict_accuracy"]["pass"]
+    rep["ours"]["p0"]["repeat_equal"] = False
+    assert not S.qsa_verdicts(rep, ["p0", "last"])["verdict_repeat"]["pass"]
+    rep["ours"]["p0"]["repeat_equal"] = True
+    rep["ours"]["last"]["also"]["3:4"]["repeat_equal"] = False                       # another shape not bit-equal: broken too
+    assert not S.qsa_verdicts(rep, ["p0", "last"])["verdict_repeat"]["pass"]
+    rep["ours"]["last"]["also"]["3:4"] = {"error": "RuntimeError: the circular buffers do not fit"}   # one that could not run: not a repeat
+    assert S.qsa_verdicts(rep, ["p0", "last"])["verdict_repeat"]["pass"]
+    del rep["last"]["ours_vs_oracle"], rep["last"]["ours_vs_demo"]                        # our main shape failed on one request
+    v = S.qsa_verdicts(rep, ["p0", "last"])
+    assert not any(v[k]["pass"] for k in ("verdict_accuracy", "verdict_vs_demo", "verdict_vs_oracle", "verdict_repeat"))
 
 
 def test_the_tap_reads_run_with_misses_allowed_and_the_requests_in_the_engines_state():
