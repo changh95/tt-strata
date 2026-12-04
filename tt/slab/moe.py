@@ -25,11 +25,13 @@ Knobs of phases A and B (named compile-time args, so each setting is its own cac
   Every expert keeps role r's weights in DRAM bank ring_order[r]; without the rotation all cores read the same bank at the same time.
 - score_comp: phase A multiplies the score by moe_work.SCORE_COMP, the mean LoFi truncation of three products (on by default at LoFi and
   HiFi2, off at HiFi3 and HiFi4, whose products are exact).
-- rd_mode / rd_pkt (default 0 / 5,760): the readers' DRAM read path (kernels/moe_read.hpp): 0 noc_async_read per contiguous run on the
-  reader's NOC; 1 one-packet reads of rd_pkt bytes on transaction ids (the first strip in flight while the activations are read); 2 as 1,
-  the packets alternating over both NOCs (both DRAM endpoints of a bank; the A and B writers issue no NOC reads, as two-NOC readers need).
-- probe (0 in every real run): kernels/moe_common.hpp kProbeNoMath / kProbeNoReads / kProbeNoXReads / kProbeNoWReads, so slab_check can
-  time a phase without its math, without its reads, or without one kind of read.
+- rd_mode / rd_pkt (default 2 / 11,520, from the read sweep: A 1.476 -> 0.987 ms on layer 24's real slab, every variant bit-equal; docs
+  §12): the readers' DRAM read path (kernels/moe_read.hpp): 0 noc_async_read per contiguous run on the reader's NOC; 1 one-packet reads
+  of rd_pkt bytes on transaction ids (the first strip in flight while the activations are read); 2 as 1, the packets alternating over both
+  NOCs (both DRAM endpoints of a bank; the A and B writers issue no NOC reads, as two-NOC readers need).
+- wr_noc2 (default 0, being measured): the A and B writers' writes alternating over both NOCs.
+- probe (0 in every real run): kernels/moe_common.hpp kProbeNoMath / kProbeNoReads / kProbeNoXReads / kProbeNoWReads / kProbeNoWrites,
+  so slab_check can time a phase without its math, without its reads, without one kind of read, or without its writes.
 """
 from __future__ import annotations
 
@@ -83,7 +85,7 @@ class SlabMoe:
 
     def __init__(self, mesh, rows: int, ring_order: Sequence[int], *, fidelity: str = "LoFi", mt_a: int = W.MT_A, mt_b: int = W.MT_B,
                  cores: int | None = None, rates: W.Rates | None = None, role_rot: bool = True, score_comp: bool | None = None,
-                 probe: int = 0, rd_mode: int = 0, rd_pkt: int = 5760, dsort: int = 1, dcost: int = 1, dpack: int = 1):
+                 probe: int = 0, rd_mode: int = 2, rd_pkt: int = 11520, wr_noc2: int = 0, dsort: int = 1, dcost: int = 1, dpack: int = 1):
         import ttnn
         self.ttnn, self.mesh, self.rows = ttnn, mesh, rows
         if rows % TILE:
@@ -105,7 +107,7 @@ class SlabMoe:
         self.cores_padded = -(-n // 32) * 32
         self.fidelity, self.mt_a, self.mt_b = fidelity, mt_a, mt_b
         self.role_rot, self.probe = role_rot, probe
-        self.rd_mode, self.rd_pkt = rd_mode, rd_pkt
+        self.rd_mode, self.rd_pkt, self.wr_noc2 = rd_mode, rd_pkt, wr_noc2
         self.dsort, self.dcost, self.dpack = dsort, dcost, dpack     # the dispatch's speed switches (moe_dispatch.cpp; 0 = version 1's way)
         self.score_comp = fidelity in W.TRUNCATING_FIDELITIES if score_comp is None else score_comp
         self.rates = rates or W.Rates()
@@ -257,7 +259,8 @@ class SlabMoe:
 
     def _knobs(self, phase: str) -> list:
         """The role rotation, the probe, the read path and (phase A) the score compensation as named compile-time args."""
-        out = [("role_rot", int(self.role_rot)), ("probe", int(self.probe)), ("rd_mode", int(self.rd_mode)), ("rd_pkt", int(self.rd_pkt))]
+        out = [("role_rot", int(self.role_rot)), ("probe", int(self.probe)), ("rd_mode", int(self.rd_mode)), ("rd_pkt", int(self.rd_pkt)),
+               ("wr_noc2", int(self.wr_noc2))]
         if phase == "a":
             out.append(("score_comp", score_comp_bits() if self.score_comp else 0))
         return out

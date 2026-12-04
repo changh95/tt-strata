@@ -43,6 +43,8 @@ constexpr uint32_t kProbeNoMath = 1;
 constexpr uint32_t kProbeNoReads = 2;
 constexpr uint32_t kProbeNoXReads = 4;
 constexpr uint32_t kProbeNoWReads = 8;
+// kProbeNoWrites (phases A and B): the writer pops its slots without writing them (timing only).
+constexpr uint32_t kProbeNoWrites = 16;
 
 // The i-th role a unit's three kernels run, of its run [lo, hi), and the core's rotation. Role r's weights sit in DRAM bank ring_order[r]
 // for every expert, so if every core walked its roles from lo, all cores would read one bank at a time (on real routing every phase A

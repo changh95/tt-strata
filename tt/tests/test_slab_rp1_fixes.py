@@ -184,8 +184,8 @@ def test_the_programs_carry_the_knobs(monkeypatch):
     x = FakeTensor([1, 1, R, 2560], "bfloat16", "TILE_LAYOUT")
     w01, w2 = FakeTensor([8, 1, 128, 10, 320, 128], "bfloat4_b"), FakeTensor([8, 1, 128, 5, 320, 128], "bfloat4_b")
     comp = struct.unpack("<I", struct.pack("<f", W.SCORE_COMP))[0]
-    for fidelity, kw, want in (("LoFi", {}, (1, 0, comp, 0, 5760)), ("HiFi3", {}, (1, 0, 0, 0, 5760)),
-                               ("LoFi", {"role_rot": False, "probe": 3, "rd_mode": 2, "rd_pkt": 11520}, (0, 3, comp, 2, 11520))):
+    for fidelity, kw, want in (("LoFi", {}, (1, 0, comp, 2, 11520, 0)), ("HiFi3", {}, (1, 0, 0, 2, 11520, 0)),
+                               ("LoFi", {"role_rot": False, "probe": 3, "rd_mode": 0, "rd_pkt": 5760, "wr_noc2": 1}, (0, 3, comp, 0, 5760, 1))):
         t.calls.clear()
         moe = SM.SlabMoe(mesh, R, [4, 0, 2, 6, 7, 3, 5, 1], fidelity=fidelity, **kw)
         moe.plan(ind, sc)
@@ -195,7 +195,7 @@ def test_the_programs_carry_the_knobs(monkeypatch):
         for program, phase in ((pa, "a"), (pb, "b")):
             for k in program.kernels:
                 named = dict(k.named_compile_time_args)
-                assert (named["role_rot"], named["probe"], named["rd_mode"], named["rd_pkt"]) == want[:2] + want[3:]
+                assert (named["role_rot"], named["probe"], named["rd_mode"], named["rd_pkt"], named["wr_noc2"]) == want[:2] + want[3:]
                 if phase == "a":
                     assert named["score_comp"] == want[2]
                 per_core = sorted(v[0] for col in k.runtime_args.values() for v in col.values())
@@ -284,3 +284,44 @@ def test_the_a_and_b_writers_issue_no_noc_reads():
         src = (KDIR / f).read_text()
         assert '#include "moe_read.hpp"' in src and "R::begin();" in src and src.rstrip().endswith("R::end();\n}".rstrip()), f
     assert "noc_async_read" not in (KDIR / "moe_common.hpp").read_text()          # (included by the compute kernels)
+
+
+NOC_WRITES = ("noc_async_write", "noc_semaphore_inc", "noc_semaphore_set_remote", "noc_inline_dw_write", "noc_async_atomic")
+
+
+def test_the_a_and_b_readers_issue_no_noc_writes():
+    """Two-NOC writers (wr_noc2) write on both NOCs: in dedicated-NOC mode a NOC's write-ack counter (NIU) is per core and the barrier
+    compares it with the writing RISC-V's own count, so no other kernel on the core may issue NOC writes, posted or not, inline or
+    atomic. The readers (and the read-path header they include) issue none: they fill their circular buffers through local L1 pointers.
+    The compute kernels issue no NOC traffic at all."""
+    for f in ("moe_a_reader.cpp", "moe_b_reader.cpp", "moe_read.hpp", "moe_common.hpp"):
+        src = (KDIR / f).read_text()
+        assert not any(w in src for w in NOC_WRITES), f
+    for f in ("moe_a_compute.cpp", "moe_b_compute.cpp"):
+        src = (KDIR / f).read_text()
+        assert "noc_async" not in src and "noc_semaphore" not in src, f
+    for f in ("moe_a_writer.cpp", "moe_b_writer.cpp"):                  # the writers own the writes
+        src = (KDIR / f).read_text()
+        assert "noc_async_write(" in src and "write_barrier();" in src, f
+
+
+def test_the_byte_calibration_and_rates_variants():
+    """moe_work.calibrated_bytes: the slower phase's bytes over its nomath time give chip_bpns, over the cores core_bpns; with them the
+    phase B schedule splits its big units (the busiest core's (row tile, role) slots come down) and the partial is unchanged."""
+    x, ind, sc, experts = synthetic(seed=7, rows=2048, E=16, hot=600)
+    plan = W.build(ind, sc.float(), 1, CORES)
+    a_mb = sum(u.nbytes() for c in plan.a for u in c)
+    b_mb = sum(u.nbytes() for c in plan.b for u in c)
+    rates = W.calibrated_bytes(W.Rates(), [plan], {"A": a_mb / 340e6, "B": b_mb / 320e6}, CORES)   # 340 and 320 GB/s
+    assert rates.chip_bpns == 320 and rates.core_bpns == 3
+    cal = W.build(ind, sc.float(), 1, CORES, rates)
+    W.check_cover(cal)
+    slots = lambda p: max(sum(u.mt * (u.role_hi - u.role_lo) for u in units) for units in p.b)   # noqa: E731
+    assert slots(cal) <= slots(plan)
+    assert torch.equal(W.mirror(plan, x, experts)["partial"], W.mirror(cal, x, experts)["partial"])
+    assert S.rates_knobs("core_bpns=3:chip_bpns=330") == {"core_bpns": 3, "chip_bpns": 330}
+    with pytest.raises(ValueError):
+        S.rates_knobs("cores=3")
+    for f in ("moe_a_writer.cpp", "moe_b_writer.cpp"):
+        src = (KDIR / f).read_text()
+        assert 'get_named_compile_time_arg_val("wr_noc2")' in src and "kProbeNoWrites" in src, f

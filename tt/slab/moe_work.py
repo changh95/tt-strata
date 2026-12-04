@@ -391,6 +391,18 @@ def calibrated(rates: Rates, plans: Sequence[ChipPlan], compute_ms: dict) -> Rat
     return dataclasses.replace(rates, **out)
 
 
+def calibrated_bytes(rates: Rates, plans: Sequence[ChipPlan], dm_ms: dict, cores: int) -> Rates:
+    """The rates with the DRAM rates measured: `dm_ms` = phases A's and B's time without math (slab_check's nomath probe), set by the busiest
+    chip; chip_bpns = the slower phase's bytes over its time (B/ns = GB/s), core_bpns = that over the cores (each core's share while all
+    read). With these, a unit's cost is mostly its bytes, so the longest-first assignment balances the bytes the cores read and write."""
+    agg = []
+    for ph, units in (("A", lambda p: p.a), ("B", lambda p: p.b)):
+        nbytes = max(sum(u.nbytes() for c in units(p) for u in c) for p in plans)
+        agg.append(nbytes / (dm_ms[ph] * 1e6))
+    slow = min(agg)
+    return dataclasses.replace(rates, chip_bpns=max(1, round(slow)), core_bpns=max(1, round(slow / cores)))
+
+
 def tflops(tile_ns: int, per: int) -> float:
     """A per-tile cost of the rates (a_tile_ns with per = 160, b_tile_ns with 200) as TFLOPS per core."""
     return per * TILE_MATMUL_FLOPS / (tile_ns * 1e-9) / 1e12

@@ -460,3 +460,44 @@ layer with D against 2.25 without. The target is about 0.1 ms.
 
 **Next, after the marks:** the workers' 16 B row-table writes, one per pair (about 340 per worker), can go as one write per run of an
 expert's rows. Phases B and C's lists can be built on two more cores in parallel with A's.
+
+## 14. The read sweep and phase B's writes (2026-12-04)
+
+**The read sweep** (queue134, `strata-data/probes/p1/rp1r-{syn,moe}/`; layer 24's real slab, ms with the plan's GB/s). Every real variant
+gives the default's partial bit for bit.
+
+| Variant | A | B |
+| --- | --- | --- |
+| rd_mode 0 (run 2's path) | 1.476 (209) | 0.572 (279) |
+| nomath, rd_mode 0 | 1.343 | 0.565 |
+| nomath, rd_mode 1 | 1.360 | 0.579 |
+| nomath, rd_mode 2 | 0.926 (333) | 0.497 (321) |
+| nomath, rd_mode 2, 11,520 B packets | 0.904 (341) | 0.494 (323) |
+| nomath, rd_mode 2, weights only | 0.763 | 0.452 |
+| nomath, rd_mode 2, activations only | 0.115 | 0.205 |
+| nomath, rd_mode 2, rotation off | 1.026 | 0.635 |
+| real, rd_mode 2 | 0.998 | 0.594 |
+| real, rd_mode 2, 11,520 B packets | 0.987 | 0.579 |
+
+- Both NOCs fix A's reads: 1.476 -> 0.987 ms. The transaction ids alone (rd_mode 1) give nothing. `rd_mode` 2 with 11,520 B packets is
+  now the default: about 1.79 ms per layer instead of 2.24 (X 0.062, C 0.163).
+- A real sits 0.083 ms above its nomath: in a phase's tail, with fewer cores reading, a core's compute for a role (about 43 µs for 3 row
+  tiles) is longer than its next strip's read. Another strip slot would cost 276 KB of L1; inside the serving engine phase A has about
+  90 KB left (the `mt_a` 4 clash, §12). So A's next lever is its bytes: the 68 MB of hot experts' row-block re-reads (x multicast, §9).
+- B: its floor (no reads, no math) is 0.196-0.211 ms: the writes. A slot's 32 rows go as 32 writes of 640 B (the contribution rows), the
+  busiest core holds 40 slots (1,280 writes, about 150 ns each) against a mean of 17, and B real is 0.085 ms above its nomath.
+
+**This change:**
+- `wr_noc2` (A and B writers, default 0 until measured): the writes alternate between NOC 0 and NOC 1. A core's reader issues no writes,
+  and the two RISC-Vs use different command buffers of a NOC (reads the read buffer, writes the write buffer;
+  `tt_metal/hw/inc/internal/dataflow/dataflow_cmd_bufs.h:20-30`, `noc_nonblocking_api.h:64-70`), so the writer may write on the reader's
+  NOC.
+- Probe `kProbeNoWrites` (16): the writers pop their slots unwritten, so B's write cost inside a full run is measured (full - nowrites).
+- The balance of B: the default rates (25 GB/s per core) make a unit's cost its compute, so the longest-first assignment balances the
+  compute and leaves the busiest core 40 slots (2.25 MB) against a mean of 17 (1.4 MB). `moe_work.calibrated_bytes` sets the DRAM rates
+  from the nomath probe (each core's share, about 3 GB/s; the chip's, about 320): a unit's cost is then its bytes. On RP0 D4's real
+  routing that takes B's busiest core to 28-36 slots for 4-9% more bytes (the `a` tiles read once more per split).
+  `slab_check --rates-variants` builds the schedule with other rates (k=v over `moe_work.Rates`), checks the partial bit for bit and
+  times it; `calibrated` now takes both the compute (noreads) and the DRAM (nomath) rates.
+- Not in this change: a contribution layout of (row tile, role) blocks, one 20 KB write per slot instead of 32 of 640 B. Phase C would
+  then read by role (320 columns, 8 chunks instead of 5); the dispatch's C units change with it. It waits for this change's numbers.

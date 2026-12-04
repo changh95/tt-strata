@@ -69,7 +69,7 @@ MODEL_PCC, MODEL_REL = 0.99999, 4e-3   # the kernels against the CPU model of th
 DEMO_PCC = 0.999                       # ours against the demo's partial: a wrong row, expert or slot falls far below
 HANG_EXIT = 4                          # the watchdog's exit code: a device step did not finish in its budget (reset the chips)
 STEP_BUDGET_S = 300                    # a first run (JIT compiles included) or one timing trace
-KNOBS = ("role_rot", "probe", "rd_mode", "rd_pkt")    # the SlabMoe attributes a variant may set (moe.py's knobs)
+KNOBS = ("role_rot", "probe", "rd_mode", "rd_pkt", "wr_noc2")    # the SlabMoe attributes a variant may set (moe.py's knobs)
 DISPATCH_KNOBS = ("dsort", "dcost", "dpack")           # the dispatch's speed switches (moe_dispatch.cpp), for --dispatch-variants
 DISPATCH_MARKS = {                                     # moe_dispatch.cpp's marks, in step order (AICLK ticks of the core's wall clock)
     "leader": ("start", "reports", "bases_written", "bases_sent", "A_units", "A_sorted", "A_assigned", "A_pages", "B_units", "B_sorted",
@@ -255,30 +255,70 @@ def time_variants(ttnn, mesh, moe, x, w01, w2, reps: int, names, log=print, guar
     return out
 
 
-def calibrate(ttnn, mesh, moe, x, w01, w2, reps: int, ref: list, variants: dict, log=print, guard: MissGuard | None = None,
-              routing=None, mode: str = "host") -> dict:
-    """The schedule rebuilt with phase A's and B's compute costs as measured (moe_work.calibrated from the noreads probe), then timed.
-    Its partial must equal the default schedule's bit for bit: a schedule only moves whole (row tile, role) pieces between cores, the
-    arithmetic of every element stays the same. Phases A, B and C are the same programs (only the lists change); with the device
-    dispatch the rates are its compile-time args, so phase D compiles again (misses allowed) and is checked against the host's lists."""
+RATE_FIELDS = ("chip_bpns", "core_bpns", "a_tile_ns", "b_tile_ns", "unit_ns")   # moe_work.Rates, for --rates-variants
+
+
+def rates_knobs(name: str) -> dict:
+    knobs = {}
+    for item in name.split(":"):
+        k, eq, v = item.partition("=")
+        if not eq or k not in RATE_FIELDS:
+            raise ValueError(f"rates variant {name!r}: want k=v:k=v over {RATE_FIELDS}")
+        knobs[k] = int(v)
+    return knobs
+
+
+def time_rates(ttnn, mesh, moe, x, w01, w2, reps: int, ref: list, rates, log=print, guard: MissGuard | None = None, routing=None,
+               mode: str = "host") -> dict:
+    """The schedule rebuilt with `rates`, then timed. Its partial must equal the default schedule's bit for bit: a schedule only moves whole
+    (row tile, role) pieces between cores, the arithmetic of every element stays the same. Phases A, B and C are the same programs (only
+    the lists change); with the device dispatch the rates are its compile-time args, so phase D compiles again (misses allowed) and is
+    checked against the host's lists. The default rates and lists are put back after."""
     import torch
     from slab import moe_work as W
-    nr = variants.get("noreads", {})
-    if "A" not in nr or "B" not in nr:
-        return {"skipped": "no noreads timing"}
+    saved = moe.rates
     try:
-        moe.rates = W.calibrated(moe.rates, moe.plans, nr)
-        out = {"rates": dataclasses.asdict(moe.rates)}
+        moe.rates = rates
+        out = {"rates": dataclasses.asdict(rates)}
         out["dispatch"] = prepare(ttnn, mesh, moe, moe.indices, moe.scores, routing, mode, log)
         first_run(ttnn, mesh, moe, x, w01, w2, log, phases="ABC")
         got = per_chip(ttnn, moe.partial)
         out["tile_matmuls"] = [W.tile_matmuls(p) for p in moe.plans]
+        out["b_slots_max"] = max(max(sum(u.mt * (u.role_hi - u.role_lo) for u in units) for units in p.b) for p in moe.plans)
+        out["mb"] = {ph: max(round(sum(u.nbytes() for c in getattr(p, ph.lower()) for u in c) / 1e6, 1) for p in moe.plans) for ph in "AB"}
         out["partial_equal_default"] = all(torch.equal(g, r) for g, r in zip(got, ref))
         out["ms"] = time_ours(ttnn, mesh, moe, x, w01, w2, reps, log, guard, routing=routing if mode == "device" else None)
     except Exception as e:                                           # noqa: BLE001
         out = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
-    log(json.dumps({"calibrated": out}))
+    finally:
+        moe.rates = saved
+        try:
+            prepare(ttnn, mesh, moe, moe.indices, moe.scores, routing, mode, log)
+        except Exception as e:                                       # noqa: BLE001
+            out["restore_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    log(json.dumps({"rates": out.get("rates"), "ms": out.get("ms"), "equal": out.get("partial_equal_default"), "error": out.get("error")}))
     return out
+
+
+def calibrate(ttnn, mesh, moe, x, w01, w2, reps: int, ref: list, variants: dict, log=print, guard: MissGuard | None = None,
+              routing=None, mode: str = "host") -> dict:
+    """The schedule with the measured rates: phase A's and B's compute costs from the noreads probe (moe_work.calibrated) and, when the
+    nomath probe ran too, the DRAM rates from it (moe_work.calibrated_bytes), timed by time_rates."""
+    from slab import moe_work as W
+    nr, nm = variants.get("noreads", {}), variants.get("nomath", {})
+    if "A" not in nr or "B" not in nr:
+        return {"skipped": "no noreads timing"}
+    rates = W.calibrated(moe.rates, moe.plans, nr)
+    if "A" in nm and "B" in nm:
+        rates = W.calibrated_bytes(rates, moe.plans, nm, len(moe.cores))
+    return time_rates(ttnn, mesh, moe, x, w01, w2, reps, ref, rates, log, guard, routing, mode)
+
+
+def rates_variants(ttnn, mesh, moe, x, w01, w2, reps: int, ref: list, names, log=print, guard: MissGuard | None = None, routing=None,
+                   mode: str = "host") -> dict:
+    """--rates-variants: the schedule with other rates (k=v:k=v over RATE_FIELDS, the rest the default's), each timed by time_rates."""
+    return {name: time_rates(ttnn, mesh, moe, x, w01, w2, reps, ref, dataclasses.replace(moe.rates, **rates_knobs(name)), log, guard,
+                             routing, mode) for name in names}
 
 
 def prepare(ttnn, mesh, moe, ind, sc, routing, mode: str, log) -> dict:
@@ -535,6 +575,16 @@ def upload_experts(ttnn, mesh, experts: list[dict], E: int):
     return w01, w2
 
 
+def rates_variant_names(ns) -> list[str]:
+    names = [v for v in ns.rates_variants.split(",") if v]
+    for v in names:
+        try:
+            rates_knobs(v)
+        except ValueError as e:
+            raise SystemExit(f"--rates-variants: {e}") from None
+    return names
+
+
 def dispatch_variant_names(ns) -> list[str]:
     names = [v for v in ns.dispatch_variants.split(",") if v]
     for v in names:
@@ -612,6 +662,8 @@ def run_synthetic(ns, ens, log) -> dict:
         report["ms_variants"] = time_variants(ttnn, mesh, moe, xt, w01, w2, ns.reps, variant_names(ns), log, guard, dev)
         report["bounds"] = bounds(report["ms"], report["ms_variants"])
         report["calibrated"] = calibrate(ttnn, mesh, moe, xt, w01, w2, ns.reps, dev, report["ms_variants"], log, guard, routing, ns.dispatch)
+        report["rates_variants"] = rates_variants(ttnn, mesh, moe, xt, w01, w2, ns.reps, dev, rates_variant_names(ns), log, guard, routing,
+                                                  ns.dispatch)
         moe.close()
     finally:
         if guard is not None:
@@ -743,6 +795,8 @@ def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe
     report["bounds"] = bounds(report["ms"]["ours"], report["ms_variants"])
     report["calibrated"] = calibrate(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, dev, report["ms_variants"], log, guard,
                                      tap_routing, ns.dispatch)
+    report["rates_variants"] = rates_variants(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, dev, rates_variant_names(ns), log,
+                                              guard, tap_routing, ns.dispatch)
     moe.close()
     # other x row-block sizes of phase A (fewer weight re-reads for hot experts, more L1): agreement with the demo and time
     for mt in [int(v) for v in ns.also_mt_a.split(",") if v]:
@@ -787,10 +841,14 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--dispatch-variants", default="",
                     help=f"with --dispatch device: phase D again with switches k=v:k=v over {', '.join(DISPATCH_KNOBS)} (1 = the default), "
                          "each checked against the host's lists and timed")
+    ap.add_argument("--rates-variants", default="",
+                    help=f"after the timing variants: the schedule with other rates, k=v:k=v over {', '.join(RATE_FIELDS)} (moe_work.Rates), "
+                         "each bit-equal to the default and timed")
     ns = ap.parse_args(own)
     ns.engine_argv = engine_argv
     variant_names(ns)
     dispatch_variant_names(ns)
+    rates_variant_names(ns)
     import engine_main as M
     import host_profiles as H
     ens = M.build_parser().parse_args(["--serve", *engine_argv])
@@ -806,7 +864,7 @@ def main(argv: list[str]) -> int:
     else:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
-    summary = {k: report.get(k) for k in ("dispatch", "dispatch_variants", "verdict_kernels", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
+    summary = {k: report.get(k) for k in ("dispatch", "dispatch_variants", "rates_variants", "verdict_kernels", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)
