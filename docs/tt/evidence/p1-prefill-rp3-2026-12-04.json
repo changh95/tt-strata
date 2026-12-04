@@ -811,5 +811,67 @@
   "reading": "far 6.86 -> 5.07 ms (now compute-bound, 36 us a chunk; depth 3 no gain); fixed cost 1.04 ms an item, the union marking 0.73 of it. Per layer ours ~1.72 against the demo's ~9.1 ms at P 512 and 4.4-5.2 against ~11.3 near 30K: about -7.4 / -6.3 ms a layer, roughly -95 / -80 ms a 2048-row slab over 12 QSA layers + MTP. Accuracy: ours 4-9x closer to the oracle than the demo on the backbone layers; on MTP both share bf16-score rounding (ours slightly closer; passes via the demo branch).",
   "next": "compute profile (mask add / tilize / matmuls), fp32 scores as an option, step (c): the serving drop-in with new records, Ref A', G7",
   "raw": "strata-data/probes/p1/{rp3/rp3d.log, rp3d/qsa.json, rp3d-*/qsa.json, queue157.log}"
+ },
+ "dropin_serving_queue159": {
+  "what": "RP3a step (c) (88ec54de, rp3e2): --prefill-qsa slab (the union-tile QSA attention in every prefill slab, an L1 query copied to DRAM), on the serving config (resident-mtp, KCB 40, slab MoE, 131K)",
+  "smoke": "rp3x-smoke: start (READY 196 s; prefill_qsa_moved=468), bitexact, stop, quit ok; the slab-MoE records replay 12/13 (report: the prompt state changes)",
+  "speed_slabqsa": {
+   "code-review-1000-r0": {
+    "prompt_tok_s": 2043.7,
+    "output_tok_s": 151.91
+   },
+   "code-review-1000-r1": {
+    "prompt_tok_s": 2033.8,
+    "output_tok_s": 154.5
+   },
+   "code-review-4000-r0": {
+    "prompt_tok_s": 3100.5,
+    "output_tok_s": 137.4
+   },
+   "code-review-4000-r1": {
+    "prompt_tok_s": 3116.7,
+    "output_tok_s": 142.06
+   },
+   "code-review-32000-r0": {
+    "prompt_tok_s": 3461.4,
+    "output_tok_s": 133.65
+   },
+   "code-review-32000-r1": {
+    "prompt_tok_s": 3453.9,
+    "output_tok_s": 141.12
+   }
+  },
+  "speed_base_same_build": {
+   "code-review-1000-r0": {
+    "prompt_tok_s": 1981.8,
+    "output_tok_s": 149.23
+   },
+   "code-review-1000-r1": {
+    "prompt_tok_s": 1969.7,
+    "output_tok_s": 150.09
+   },
+   "code-review-4000-r0": {
+    "prompt_tok_s": 2691.8,
+    "output_tok_s": 131.89
+   },
+   "code-review-4000-r1": {
+    "prompt_tok_s": 2703.4,
+    "output_tok_s": 138.69
+   },
+   "code-review-32000-r0": {
+    "prompt_tok_s": 3006.0,
+    "output_tok_s": 138.33
+   },
+   "code-review-32000-r1": {
+    "prompt_tok_s": 3005.4,
+    "output_tok_s": 142.67
+   }
+  },
+  "speed_reading": "prompt 1,982 / 1,970 -> 2,044 / 2,034 (1K, +3%), 2,692 / 2,703 -> 3,101 / 3,117 (4K, +15%), 3,006 / 3,005 -> 3,461 / 3,454 (32K, +15%); output unchanged",
+  "records": "pack-q2_0-resident-mtp-slabmoe-slabqsa-greedy-records.jsonl: 13 streams, --repeat 2 identical; Ref A' pass, gate_exact, 10 hard mismatches (slab MoE: 10), 21 near ties (21)",
+  "G7": "GSM8K first 50 through the slab-QSA config: 50/50",
+  "decision": "make_run_config's default is --prefill-qsa slab where the path's own records exist (rp3e2's rule, c0d9a468's pattern); its default output equals run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa.json (args and env)",
+  "earlier_attempt": "queue158 (rp3e): the smoke failed at the serving warm-up: the demo hands the hook its query in L1 (always, for slabs <= 2048 rows); fixed in rp3e2",
+  "raw": "strata-data/probes/p1/{rp3/rp3-dropin.log, rp3x-smoke, rp3x-speed, rp3x-base, records-slabqsa-*.log, g7-slabqsa.*, queue159.log}"
  }
 }
