@@ -23,7 +23,7 @@ Device modes (R2 D1, the kernels' hc path; through tt/tools/resident_bench.py li
         custom_mm's LoFi). Per step: R after every half-layer (the writer's R dump) against both references, per chip and branch;
         plumbing (hub taps of the tap layer's rounds DJ_attn, x_in_attn, y_attn, DJ_mlp, x_in_mlp): each round recomputed from the
         device's own inputs (its R dump, its DJ tap) so a mismatch names the round, then against the references' own vectors; per unit
-        owner (streamer u % 32), ss streamer, up streamer (chip, j) errors. --preset identity: GR weights dj = 0, up = 0, gamma = 1 / 2
+        owner (streamer model.hc_unit_streamer(u)), ss streamer, up streamer (chip, j) errors. --preset identity: GR weights dj = 0, up = 0, gamma = 1 / 2
         (a = 1, x_in = rmsnorm(R), all branches equal): the device's R against the plain torch_step (hc=None) as well
     r2_check timing [--n-layers 48] [--gr-copies 4] [--time-steps 50] [--timeline] [--no-hc]
         the 48-layer skeleton of r3_check timing --shared (random weights, fixed records, bf8 shared expert) with the hyper-connections
@@ -435,9 +435,10 @@ def per_chip_branch(got, want) -> list:
 
 def round_checks(R_dev: list, taps: dict, gw_of, L: int, ple: bool = False) -> dict:
     """The tap layer's rounds from the device's own inputs: DJ(R after the previous write) against the DJ tap (per unit u, fn_hc.dj_units:
-    its slot tile, streamer u % 32; ss), x_in(R, the DJ tap) against the gather tap (per chip, per up streamer j), the write R_dev[h + 1]
-    against R_dev[h] + a(DJ tap) bf16(y tap)."""
+    its slot tile, streamer model.hc_unit_streamer(u); ss), x_in(R, the DJ tap) against the gather tap (per chip, per up streamer j), the
+    write R_dev[h + 1] against R_dev[h] + a(DJ tap) bf16(y tap)."""
     import fn_hc
+    import qwen36_resident.model as model_mod
     out = {}
     for half, block in enumerate(("attn", "mlp")):
         h = 2 * L + half
@@ -457,7 +458,8 @@ def round_checks(R_dev: list, taps: dict, gw_of, L: int, ple: bool = False) -> d
             res["DJ"] = dict(P_rel=_rel(P_dev, P_cpu), ss_rel=[_rel(ss_dev[b:b + 1], ss_cpu[b:b + 1]) for b in range(4)],
                              unit_err=[round(float(e), 3) for e in unit],
                              ss_rel_tf32=[_rel(ss_dev[b:b + 1], ss_t[b:b + 1]) for b in range(4)],
-                             worst_units=[dict(unit=u, slot=units[u][0], b=units[u][1], streamer=u % 32, err=unit[u]) for u in worst])
+                             worst_units=[dict(unit=u, slot=units[u][0], b=units[u][1], streamer=model_mod.hc_unit_streamer(u), err=unit[u])
+                                          for u in worst])
             if r0 + 1 in taps:
                 x_dev = taps[r0 + 1]
                 x_cpu, a_cpu, _, _ = fn_hc.post_device(R, P_dev, ss_dev, gw)

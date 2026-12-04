@@ -191,7 +191,7 @@ void kernel_main() {
     const uint32_t first_row = get_arg_val<uint32_t>(30);
     const uint32_t gdn_copies = get_arg_val<uint32_t>(31);
     const uint32_t tok_addr = get_arg_val<uint32_t>(32);
-    const uint32_t ts_addr = get_arg_val<uint32_t>(33);
+    const uint32_t ts_addr = kTs ? get_arg_val<uint32_t>(33) : 0;  // (kTs: streamer_common.hpp)
     const uint32_t conv_bytes = views_of(get_arg_val<uint32_t>(34)) * 2048;
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, 0);
     reset_noc_trid_barrier_counter(NOC_CLEAR_OUTSTANDING_REQ_MASK, 1);
@@ -783,4 +783,8 @@ void kernel_main() {
         }
         stream_entry<kHead>(bank_id, vc, slot, slots, 0);
     }
+    // (every stream above is retired; the read buffer's transaction id back to 0 on both NOCs, so the core's next kernels read untagged:
+    // docs/tt/prefill-rp1-slab-moe.md, the two-NOC wait principle; tt-metal checks it in dynamic-NOC mode, brisc.cc:700)
+    noc_async_read_set_trid(0, 0);
+    noc_async_read_set_trid(0, 1);
 }

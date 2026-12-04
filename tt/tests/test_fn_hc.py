@@ -252,3 +252,22 @@ def test_the_streamers_hc_weights_give_the_cpu_scheme():
                     acc = acc + (G * g[b]) * (R16[b, 640 * c + 32 * jj: 640 * c + 32 * jj + 32] * r[b])
                 want = xin[640 * c + 32 * jj: 640 * c + 32 * jj + 32]
                 assert torch.allclose(fn_hc.bf16(acc), want, rtol=2 ** -6, atol=1e-5)
+
+
+def test_each_streamers_dj_units_and_ss_read_one_branch():
+    """(P1 R7 speed) model.hc_unit_streamer: branch b's 12 DJ units on streamers 8 b .. 8 b + 7 (2, 2, 2, 2, 1, 1, 1, 1) and its ss on
+    8 b + 7 — so the write a streamer needs before its DJ pages is one branch (streamer_compute.cpp hc_read writes the rest after them);
+    every unit runs once and the DJ entry's columns follow (hc_core_cols)"""
+    M = _model()
+    units = M.hc_dj_units()
+    per = {}
+    for u in range(48):
+        per.setdefault(M.hc_unit_streamer(u), []).append(u)
+    assert sorted(per) == list(range(32)) and sorted(u for v in per.values() for u in v) == list(range(48))
+    for i, us in per.items():
+        assert {units[u][1] for u in us} == {i // 8} and len(us) == (2 if i % 8 < 4 else 1)
+    for b in range(4):
+        s = M.hc_ss_streamer(b)
+        assert s // 8 == b and len(per[s]) == 1
+    dj_cols, _ = M.hc_core_cols()
+    assert [[c for c in bk] for bk in dj_cols] == [[per[bk * M.PER_BANK + j] for j in range(M.PER_BANK)] for bk in range(8)]

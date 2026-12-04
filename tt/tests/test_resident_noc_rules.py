@@ -105,15 +105,17 @@ def test_the_worker_role_split_holds():
 
 
 def test_transaction_ids_and_their_reset():
-    """one kernel of a core uses transaction ids; the attention reader puts the ids back to 0 after its waits. The streamer reader
-    sets its id before every block and leaves the last one set (latent: no other kernel of the core waits on ids or reads on its
-    NOCs' read buffers; tt-metal checks clear tags only in dynamic-NOC mode, brisc.cc:700)"""
+    """one kernel of a core uses transaction ids, and it puts the ids back to 0 on both NOCs after its waits (the attention reader after
+    its sparse KV tiles, the streamer reader at its end): the core's next kernels read untagged (tt-metal checks clear tags in dynamic-NOC
+    mode, brisc.cc:700)"""
     calls = _calls()
     users = {k.src for ks in ROLES.values() for k in ks if any(N.API[c.name][2] in ("trid", "trid_wait") for c in calls[k.src])}
     assert users == {"streamer_reader.cpp", "attn_worker_reader.cpp"}, users
-    sets = [c for c in calls["attn_worker_reader.cpp"] if c.name == "noc_async_read_set_trid"]
-    assert {c.text for c in sets if c.text.startswith("noc_async_read_set_trid(0,")} == {
-        "noc_async_read_set_trid(0, noc_index)", "noc_async_read_set_trid(0, other_noc)"}
+    resets = lambda f: {c.text for c in calls[f] if c.name == "noc_async_read_set_trid" and c.text.startswith("noc_async_read_set_trid(0,")}  # noqa: E731
+    assert resets("attn_worker_reader.cpp") == {"noc_async_read_set_trid(0, noc_index)", "noc_async_read_set_trid(0, other_noc)"}
+    assert resets("streamer_reader.cpp") == {"noc_async_read_set_trid(0, 0)", "noc_async_read_set_trid(0, 1)"}
+    tail = N.strip_comments((KDIR / "streamer_reader.cpp").read_text()).rstrip()
+    assert tail.endswith("noc_async_read_set_trid(0, 0);\n    noc_async_read_set_trid(0, 1);\n}"), tail[-200:]
     for c in calls["streamer_reader.cpp"]:
         if c.name == "noc_async_read_barrier_with_trid":
             assert c.noc in ("0", "1"), c.text

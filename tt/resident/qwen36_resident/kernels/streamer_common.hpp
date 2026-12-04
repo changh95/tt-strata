@@ -137,6 +137,9 @@ constexpr uint32_t kTokX0 = 64;
 // record seen, 27 / 28 / 29 the router writer's tile seen / row or list sent / gather sent, 30 the router reader's ring 2 push, 31 a
 // column owner's partner rows in
 constexpr uint32_t kTsWords = 32;
+// (P1 R7, the kernel config buffer: the timeline is a build option, named arg ts = ResidentModel(timeline=); without it the streamer
+// kernels read no timeline address and carry no mark code — ~1 KB of the streamer core's text at the KCB 40 limit)
+constexpr bool kTs = get_named_compile_time_arg_val("ts") != 0;
 
 constexpr uint32_t layers = get_compile_time_arg_val(0);
 constexpr uint32_t attn_interval = get_compile_time_arg_val(1);
@@ -358,6 +361,10 @@ constexpr uint32_t kHcHalves = (6 + kHcPerFace - 1) / kHcPerFace;
 constexpr uint32_t kHcTViews = (4 * kHcHalves + 1) / 2;
 constexpr uint32_t kHcSs0 = kHcTViews * kHcTpv;
 constexpr uint32_t kHcOTiles = (11 * kNR + 31) / 32;
+// (P1 R7 speed) the last view's tiny tiles of the slice; when they lie in its faces 0, 1 (half the view: NR = 2 or 4), ops on that view
+// may run on faces 0, 1 only (hc_write)
+constexpr uint32_t kHcLastTiles = kHcSlice - (kHcRV - 1) * kHcTpv;
+constexpr bool kHcLastHalf = kHcRV > 1 && 2 * kHcLastTiles <= kHcTpv;
 // a DJ unit's branch from its slot tile (fn_hcb.unit_place; NR = 1: fn_hc.dj_units' 32 (b / 2) + 8 (2 (b % 2) + fl) + k)
 constexpr uint32_t hc_unit_branch(uint32_t slot) {
     return (2 * (slot / kHcTpv) + ((slot % kHcTpv) / kHcPerFace) / 2) / kHcHalves;

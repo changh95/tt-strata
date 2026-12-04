@@ -1075,7 +1075,7 @@ uint32_t hc_ts_row = 0;
 FORCE_INLINE void hc_mark(uint32_t w) {
     PACK(({
         R7_TRACE(5, 0, w);
-        if (hc_ts_row) {
+        if (kTs && hc_ts_row) {
             ckernel::tensix_sync();
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hc_ts_row)[26 + w] =
                 *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
@@ -1084,7 +1084,7 @@ FORCE_INLINE void hc_mark(uint32_t w) {
 }
 FORCE_INLINE void hc_mark_in(uint32_t w) {
     UNPACK(({
-        if (hc_ts_row) {
+        if (kTs && hc_ts_row) {
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(hc_ts_row)[26 + w] =
                 *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L);
         }
@@ -1092,10 +1092,14 @@ FORCE_INLINE void hc_mark_in(uint32_t w) {
 }
 
 // R_b += a_b y (the y view: the writer's copy of y's chip slice, cb_hc_tok); R fp32 and its bf16 copy (the DJ units' in0, ss). first
-// (the step start): R_b = y = x0's chip slice (the writer copied x0 into the y view), R not read
-__attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
-    cb_wait_front(cb_x, Ht);
-    cb_wait_front(cb_hc_tok, 1);
+// (the step start): R_b = y = x0's chip slice (the writer copied x0 into the y view), R not read. (P1 R7 speed) mask: the branches written —
+// hc_read writes this streamer's own branch (its DJ units' and ss) before its DJ pages and the other three after them, while the DJ round
+// runs (rest: the second part, which neither waits for y nor releases it: the y view stays until the next GR read's copy)
+__attribute__((noinline)) void hc_write(const uint32_t* a, bool first, uint32_t mask = 0xF, bool rest = false) {
+    if (!rest) {
+        cb_wait_front(cb_x, Ht);
+        cb_wait_front(cb_hc_tok, 1);
+    }
     if constexpr (kNR > 1) {
         // (R7.1(a)) per branch b: Av_b = sum_u a_u,b U_u (DEST 0: row R of the view a_{R % NR, b}; a[4 u + b]), then per view w of its
         // kHcRV: R_b,w += Av_b . Y_w (DEST 1 + w the product, 1 + kHcRV + w R), packed to both state views; first: R_b,w = Y_w.
@@ -1103,6 +1107,9 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
         // operations on every element in the same order as one view at a time)
         static_assert(kNR <= 8 && 1 + 2 * kHcRV <= 8, "DEST: Av_b's terms, then Av_b, the views' products and R");
         for (uint32_t b = 0; b < 4; b++) {
+            if (!((mask >> b) & 1)) {
+                continue;
+            }
             tile_regs_acquire();
             hc_copy_from(cb_hc_r16);
             if (!first) {
@@ -1123,9 +1130,15 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
                 copy_tile(cb_hc_r16, kHcYView + w, 1 + w);
             }
             if (!first) {
+                // (P1 R7 speed: the last view holds the slice's last kHcLastTiles tiny tiles — at NR = 2 / 4 within its faces 0, 1, its
+                // faces 2, 3 the zero tail: the ops there on faces 0, 1 only (hc_face_*), the tail packed from the copies, still zero)
                 mul_binary_tile_init();
                 for (uint32_t w = 0; w < kHcRV; w++) {
-                    mul_binary_tile(1 + w, 0, 1 + w);
+                    if (w + 1 < kHcRV || !kHcLastHalf) {
+                        mul_binary_tile(1 + w, 0, 1 + w);
+                    } else {
+                        hc_face_mul(1 + w, 0, 1 + w);
+                    }
                 }
                 hc_copy_from(cb_hc_r32);
                 for (uint32_t w = 0; w < kHcRV; w++) {
@@ -1133,7 +1146,11 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
                 }
                 add_binary_tile_init();
                 for (uint32_t w = 0; w < kHcRV; w++) {
-                    add_binary_tile(1 + kHcRV + w, 1 + w, 1 + w);
+                    if (w + 1 < kHcRV || !kHcLastHalf) {
+                        add_binary_tile(1 + kHcRV + w, 1 + w, 1 + w);
+                    } else {
+                        hc_face_add(1 + kHcRV + w, 1 + w, 1 + w);
+                    }
                 }
             }
             tile_regs_commit();
@@ -1150,30 +1167,42 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
             }
             tile_regs_release();
         }
-        cb_pop_front(cb_hc_tok, 1);
-        cb_pop_front(cb_x, Ht);
+        if (!rest) {
+            cb_pop_front(cb_hc_tok, 1);
+            cb_pop_front(cb_x, Ht);
+        }
         hc_sync();
-        hc_mark(0);
+        if (!rest) {
+            hc_mark(0);
+        }
         return;
     }
-    // (one acquire for the 4 branches: y in DEST 4..7, R_b in 0..3; their sums in 4..7)
+    // (one acquire for the branches of mask: y in DEST 4..7, R_b in 0..3; their sums in 4..7)
     tile_regs_acquire();
     hc_copy_from(cb_hc_r16);
     for (uint32_t b = 0; b < 4; b++) {
-        copy_tile(cb_hc_r16, kHcYView, 4 + b);
+        if ((mask >> b) & 1) {
+            copy_tile(cb_hc_r16, kHcYView, 4 + b);
+        }
     }
     if (!first) {
         binop_with_scalar_tile_init();
         for (uint32_t b = 0; b < 4; b++) {
-            mul_unary_tile(4 + b, a[b]);
+            if ((mask >> b) & 1) {
+                mul_unary_tile(4 + b, a[b]);
+            }
         }
         hc_copy_from(cb_hc_r32);
         for (uint32_t b = 0; b < 4; b++) {
-            copy_tile(cb_hc_r32, b, b);
+            if ((mask >> b) & 1) {
+                copy_tile(cb_hc_r32, b, b);
+            }
         }
         add_binary_tile_init();
         for (uint32_t b = 0; b < 4; b++) {
-            add_binary_tile(b, 4 + b, 4 + b);
+            if ((mask >> b) & 1) {
+                add_binary_tile(b, 4 + b, 4 + b);
+            }
         }
     }
     tile_regs_commit();
@@ -1181,18 +1210,26 @@ __attribute__((noinline)) void hc_write(const uint32_t* a, bool first) {
     pack_reconfig_data_format(cb_hc_r32);
     pack_init(cb_hc_r32);
     for (uint32_t b = 0; b < 4; b++) {
-        pack_tile<true>(4 + b, cb_hc_r32, b);
+        if ((mask >> b) & 1) {
+            pack_tile<true>(4 + b, cb_hc_r32, b);
+        }
     }
     pack_reconfig_data_format(cb_hc_r16);
     pack_init(cb_hc_r16);
     for (uint32_t b = 0; b < 4; b++) {
-        pack_tile<true>(4 + b, cb_hc_r16, b);
+        if ((mask >> b) & 1) {
+            pack_tile<true>(4 + b, cb_hc_r16, b);
+        }
     }
     tile_regs_release();
-    cb_pop_front(cb_hc_tok, 1);
-    cb_pop_front(cb_x, Ht);
+    if (!rest) {
+        cb_pop_front(cb_hc_tok, 1);
+        cb_pop_front(cb_x, Ht);
+    }
     hc_sync();
-    hc_mark(0);
+    if (!rest) {
+        hc_mark(0);
+    }
 }
 
 // (R7.2, kHcR0: the draft model) the step's first write: R_b = branch b of its starting residual (cb_hc_r0's pages b kHcRV ..), packed
@@ -1519,9 +1556,10 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
         cb_wait_front(cb_hc_g, 4);
         cb_reserve_back(cb_hc_S, 4);
         const uint32_t stage = kHcProbe == 1 ? j % 6 : 0;  // (hc_probe 1: this streamer's stage, branch 0)
-        // Rs_b = sum_u r_u,b U_u (32 x 32, row R: r_{R mod NR, b}) as hc_write builds Av_b, whole-tile ops (r71p: the row-op scaling of
-        // the e_u tiles left Rs_b = 1, x_in without r). R7.2 speed: two branches an acquire (DEST 4 k ..: Rs_b, R16 g, g), the copies and
-        // ops grouped by kind, the same operations in the same order per element
+        // Rs_b = sum_u r_u,b U_u (32 x 32, row R: r_{R mod NR, b}) as hc_write builds Av_b (r71p: the row-op scaling of the e_u tiles
+        // left Rs_b = 1, x_in without r: the U_u pages instead). R7.2 speed: two branches an acquire (DEST 4 k ..: Rs_b, R16 g, g), the
+        // copies and ops grouped by kind. P1 R7 speed: the ops on the rows only (hc_row_*: rows 0..3 of faces 0, 1) — W_b's consumer reads
+        // its tiny tile's NR rows (the G step's hc_row_mul): the same functions on those elements, bit for bit
         constexpr uint32_t kWPass = 2, kWD = 4;
         static_assert(kNR <= 2 && kWPass * kWD <= 8, "DEST: Rs_b's terms, R16 g, g per branch");
         for (uint32_t b0 = 0; b0 < 4; b0 += kWPass) {
@@ -1535,13 +1573,13 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
             binop_with_scalar_tile_init();
             for (uint32_t k = 0; k < kWPass; k++) {
                 for (uint32_t u = 0; u < kNR; u++) {
-                    mul_unary_tile(kWD * k + u, r[4 * u + b0 + k]);
+                    hc_row_mul_s(kWD * k + u, r[4 * u + b0 + k]);
                 }
             }
             add_binary_tile_init();
             for (uint32_t k = 0; k < kWPass; k++) {
                 for (uint32_t u = 1; u < kNR; u++) {
-                    add_binary_tile(kWD * k, kWD * k + u, kWD * k);
+                    hc_row_add(kWD * k, kWD * k + u, kWD * k);
                 }
             }
             hc_copy_from(cb_hc_r16t);
@@ -1554,9 +1592,9 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
             }
             mul_binary_tile_init();
             for (uint32_t k = 0; k < kWPass; k++) {
-                mul_binary_tile(kWD * k + 1, kWD * k + 2, kWD * k + 1);
+                hc_row_mul(kWD * k + 1, kWD * k + 2, kWD * k + 1);
                 if (!(stage == 2 && b0 + k == 0)) {
-                    mul_binary_tile(kWD * k + 1, kWD * k, kWD * k + 1);
+                    hc_row_mul(kWD * k + 1, kWD * k, kWD * k + 1);
                 }
             }
             tile_regs_commit();
@@ -2258,8 +2296,12 @@ __attribute__((noinline)) void hc_fuse_r0() {
 // post-op after it (a for the next write); h = x_in reaches the block through cb_h (the writer's copy of the gather round's vector).
 // (D3: the PLE between the write and the DJ round on layer kPleLayer's mixer read, ple_word its columns)
 FORCE_INLINE void hc_read(bool first, uint32_t* a, uint32_t units_word, uint32_t n_units, uint32_t ss_b1, bool up, uint32_t up_j,
-                          uint32_t ple_word = 0xFFFFFFFF) {
+                          uint32_t wmask, uint32_t ple_word = 0xFFFFFFFF) {
     uint32_t r[4 * kNR];
+    const bool ple = kPle && ple_word != 0xFFFFFFFF;
+    // (P1 R7 speed: the write of this streamer's own branches — wmask, its DJ units' and ss — before the DJ pages, the rest after them;
+    // the step start and the PLE's GR read, whose PLE reads every branch, write all at once)
+    const uint32_t own = first || ple ? 0xFu : wmask;
     if constexpr (kHcR0) {
         if (first) {
             if constexpr (kHcFuse) {
@@ -2268,17 +2310,19 @@ FORCE_INLINE void hc_read(bool first, uint32_t* a, uint32_t units_word, uint32_t
                 hc_start_r0();  // (R7.2: the draft model starts from its own residual per branch)
             }
         } else {
-            hc_write(a, first);
+            hc_write(a, first, own);
         }
     } else {
-        hc_write(a, first);
+        hc_write(a, first, own);
     }
-    const bool ple = kPle && ple_word != 0xFFFFFFFF;
     if (ple) {
         ple_partials(ple_word, up, ss_b1);
         ple_post();
     }
     hc_dj(units_word, n_units, ss_b1);
+    if (own != 0xFu) {
+        hc_write(a, false, 0xFu & ~own, true);  // (the other branches, during the DJ round; the post-op reads every branch)
+    }
     if (ple) {
         // (the conv rows' pages alias cb_hc_S, which hc_post packs: first the writer's release of them, after its ring store)
         cb_reserve_back(cb_ple_nc, 4 * kHcRV);
@@ -2299,7 +2343,7 @@ void kernel_main() {
     const uint32_t nq_attn = get_arg_val<uint32_t>(4);
     const uint32_t n_conv = get_arg_val<uint32_t>(5);
     const uint32_t nv = get_arg_val<uint32_t>(6);
-    const uint32_t ts_addr = get_arg_val<uint32_t>(7);
+    const uint32_t ts_addr = kTs ? get_arg_val<uint32_t>(7) : 0;  // (kTs: streamer_common.hpp)
     // tt-strata P1 R3 (kMoe): runtime args 8 MoE core (0 / 1), 9 its ring role, 10 its first output tile (10 role: also the residual's)
     bool moe_core = false;
     uint32_t moe_role = 0, moe_x_off = 0;
@@ -2361,12 +2405,22 @@ void kernel_main() {
     // streamer's hidden tile (0xFFFFFFFF: none))
     constexpr uint32_t hc_args = 8 + (kMoe ? (kMoeRouter ? 5 : 3) : 0);
     uint32_t hc_units = 0, hc_n_units = 0, hc_up_j = 0xFFFFFFFF, a_hc[4 * kNR] = {};
-    uint32_t hc_ss_b1 = 0, ple_word = 0xFFFFFFFF;
+    uint32_t hc_ss_b1 = 0, ple_word = 0xFFFFFFFF, hc_wmask = 0;
     if constexpr (kHc) {
         hc_units = get_arg_val<uint32_t>(hc_args);
         hc_n_units = get_arg_val<uint32_t>(hc_args + 1);
         hc_ss_b1 = get_arg_val<uint32_t>(hc_args + 2);
         hc_up_j = get_arg_val<uint32_t>(hc_args + 3);
+        // (P1 R7 speed: the branches this streamer's DJ units and ss read — hc_read writes them first; model.py hc_unit_streamer)
+        for (uint32_t k = 0; k < hc_n_units; k++) {
+            hc_wmask |= 1u << hc_unit_branch((hc_units >> (8 * k)) & 0xff);
+        }
+        if (hc_ss_b1) {
+            hc_wmask |= 1u << (hc_ss_b1 - 1);
+        }
+        if (hc_wmask == 0) {
+            hc_wmask = 0xF;
+        }
         if constexpr (kPle) {
             ple_word = get_arg_val<uint32_t>(hc_args + 4);  // (D3: this streamer's PLE K columns, ple_partials)
         }
@@ -2412,7 +2466,8 @@ void kernel_main() {
         mark(l, 0);
         if constexpr (kHc) {
             hc_ts_row = ts_addr && !kMoeRouter ? ts_addr + l * kTsWords * 4 : 0;  // (the mixer's GR read: words 26..31)
-            hc_read(l == 0, a_hc, hc_units, hc_n_units, hc_ss_b1, hc_up_j != 0xFFFFFFFF, hc_up_j, l == kPleLayer ? ple_word : 0xFFFFFFFF);
+            hc_read(l == 0, a_hc, hc_units, hc_n_units, hc_ss_b1, hc_up_j != 0xFFFFFFFF, hc_up_j, hc_wmask,
+                    l == kPleLayer ? ple_word : 0xFFFFFFFF);
             hc_ts_row = 0;
         } else {
             rmsnorm(nd, pout_off, kHInPlace && chip == 0 && !kHubRes);
@@ -2439,7 +2494,7 @@ void kernel_main() {
         // mlp half
         mark(l, 5);
         if constexpr (kHc) {
-            hc_read(false, a_hc, hc_units, hc_n_units, hc_ss_b1, hc_up_j != 0xFFFFFFFF, hc_up_j);
+            hc_read(false, a_hc, hc_units, hc_n_units, hc_ss_b1, hc_up_j != 0xFFFFFFFF, hc_up_j, hc_wmask);
         }
         if constexpr (kMoe) {
             // (tt-strata P1 R3: the routed experts on the MoE cores; the others only release x)
@@ -2514,7 +2569,7 @@ void kernel_main() {
     if constexpr (kHc) {
         if constexpr (lm_head) {
             // (R2 D2) the final mixer: a GR read (its write: the last block's y; no inject) whose x_in is the LM head's input, no norm
-            hc_read(false, a_hc, hc_units, hc_n_units, hc_ss_b1, hc_up_j != 0xFFFFFFFF, hc_up_j);
+            hc_read(false, a_hc, hc_units, hc_n_units, hc_ss_b1, hc_up_j != 0xFFFFFFFF, hc_up_j, hc_wmask);
         } else {
             // the last block's y into R (the step's final residual; the writer may dump it after this token page)
             hc_write(a_hc, false);

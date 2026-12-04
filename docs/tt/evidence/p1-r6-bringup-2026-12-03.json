@@ -1231,5 +1231,57 @@
   "thermal": "start 49.96 C, max 66.5 C, AICLK 1350 MHz under load",
   "stop_line": "output 170: 83% / 80% / 78% at 1K / 4K / 32K (means 141.0 / 136.2 / 131.9)",
   "raw": "strata-data/probes/p1/s17-mtp-131k.{json,out,thermal.jsonl}"
+ },
+ "lever1_hc_write_split": {
+  "what": "decode2's D3 64727371 (r7spl e36281f8 again + the streamer timeline as a build option + the streamer reader's ids reset): the HC write split by branch so the DJ round does not wait for the whole write; queue141 (lev1-device.sh)",
+  "size_kcb40": "calibrated check (kernel_size --program fed): main worst chip 2 109,888 B of 111,648 B (1,760 B spare); draft 86,768 B",
+  "gates": "lev1-res (t2-qwen-pack-resident.json) replay 13/13 identical; lev1-mtp (resident-mtp, KCB 40) records 13/13 identical",
+  "tpot_ms_before_after": {
+   "1k-r1": [
+    7.877,
+    7.743
+   ],
+   "1k-r2": [
+    11.413,
+    10.656
+   ],
+   "32k-r1": [
+    8.51,
+    8.378
+   ],
+   "32k-r2": [
+    12.577,
+    11.829
+   ]
+  },
+  "device_ms_before_after": {
+   "1k-r1": [
+    7.523,
+    7.392
+   ],
+   "1k-r2": [
+    10.88,
+    10.162
+   ],
+   "32k-r1": [
+    8.158,
+    8.016
+   ],
+   "32k-r2": [
+    12.065,
+    11.343
+   ]
+  },
+  "DJ_local_us_2row_1K": [
+   11.742,
+   5.94
+  ],
+  "x_in_local_us_2row_1K": [
+   17.524,
+   15.319
+  ],
+  "same_tokens": "2-row argmax rows identical; 1-row agreement with the stream identical",
+  "reading": "the 2-row (MTP serving) step -0.75 ms at 1K and 32K (11.41 -> 10.66, 12.58 -> 11.83 ms), the 1-row -0.13 ms; the DJ round's local part halves at 2 rows",
+  "raw": "strata-data/probes/p1/lev1/{compare.json,lev1-device.log}, probes/p1/r0/lev1-*; baseline fr2a-line-* (same build)"
  }
 }
