@@ -1,0 +1,426 @@
+{
+ "date": "2026-12-04",
+ "stage": "P1 fabric: line against ring (owner 2026-12-04: measure; serving decision after the numbers)",
+ "tool": "tt/tools/fabric_ring_probe.py (2d94b336), probes/p1/ring/ring-probe.sh (5b6cd881), queue131",
+ "method": "one process per variant, the demo's own open_partition_b_mesh with the fabric config swapped; ttnn collectives timed by traced replay (median of 5 replays; small and p2p cases: the slope of two trace lengths); prefill = RP0 D3's SP <-> TP cases; small = decode-sized all_gather / all_reduce in L1; p2p = point_to_point 1 hop and 3 hops (1D fabrics only)",
+ "variants": {
+  "line": {
+   "fabric_config": "FabricConfig.FABRIC_1D",
+   "ring_realized": false,
+   "wrap_edge": false,
+   "slab_ccl_ms": {
+    "2048/bfloat16": 40.464,
+    "2048/bfloat8_b": 29.224,
+    "4096/bfloat16": 76.224,
+    "4096/bfloat8_b": 56.487
+   },
+   "small_us": [
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      32,
+      32
+     ],
+     6.625
+    ],
+    [
+     "all_reduce",
+     [
+      1,
+      1,
+      32,
+      32
+     ],
+     10.104
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      32,
+      64
+     ],
+     6.66
+    ],
+    [
+     "all_reduce",
+     [
+      1,
+      1,
+      32,
+      64
+     ],
+     10.333
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      32
+     ],
+     6.473
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      512
+     ],
+     6.469
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      2048
+     ],
+     6.842
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      2560
+     ],
+     6.736
+    ]
+   ],
+   "open_s": 5.14,
+   "close_errors": []
+  },
+  "ring": {
+   "fabric_config": "FabricConfig.FABRIC_1D_RING",
+   "ring_realized": false,
+   "wrap_edge": false,
+   "slab_ccl_ms": {
+    "2048/bfloat16": 40.523,
+    "2048/bfloat8_b": 29.469,
+    "4096/bfloat16": 77.146,
+    "4096/bfloat8_b": 58.153
+   },
+   "small_us": [
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      32,
+      32
+     ],
+     6.726
+    ],
+    [
+     "all_reduce",
+     [
+      1,
+      1,
+      32,
+      32
+     ],
+     10.215
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      32,
+      64
+     ],
+     6.792
+    ],
+    [
+     "all_reduce",
+     [
+      1,
+      1,
+      32,
+      64
+     ],
+     10.713
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      32
+     ],
+     6.569
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      512
+     ],
+     6.626
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      2048
+     ],
+     6.321
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      2560
+     ],
+     6.926
+    ]
+   ],
+   "open_s": 10.04,
+   "close_errors": []
+  },
+  "torus2d": {
+   "fabric_config": "FabricConfig.FABRIC_2D_TORUS_X",
+   "ring_realized": true,
+   "wrap_edge": true,
+   "slab_ccl_ms": {
+    "2048/bfloat16": 20.992,
+    "2048/bfloat8_b": 17.728,
+    "4096/bfloat16": 39.033,
+    "4096/bfloat8_b": 23.892
+   },
+   "small_us": [
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      32,
+      32
+     ],
+     7.616
+    ],
+    [
+     "all_reduce",
+     [
+      1,
+      1,
+      32,
+      32
+     ],
+     11.821
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      32,
+      64
+     ],
+     7.617
+    ],
+    [
+     "all_reduce",
+     [
+      1,
+      1,
+      32,
+      64
+     ],
+     12.078
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      32
+     ],
+     7.628
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      512
+     ],
+     7.679
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      2048
+     ],
+     7.135
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      2560
+     ],
+     7.087
+    ]
+   ],
+   "open_s": 8.68,
+   "close_errors": []
+  },
+  "mesh2d": {
+   "fabric_config": "FabricConfig.FABRIC_2D",
+   "ring_realized": false,
+   "wrap_edge": false,
+   "slab_ccl_ms": {
+    "2048/bfloat16": 40.709,
+    "2048/bfloat8_b": 29.645,
+    "4096/bfloat16": 76.371,
+    "4096/bfloat8_b": 56.448
+   },
+   "small_us": [
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      32,
+      32
+     ],
+     7.652
+    ],
+    [
+     "all_reduce",
+     [
+      1,
+      1,
+      32,
+      32
+     ],
+     11.726
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      32,
+      64
+     ],
+     7.742
+    ],
+    [
+     "all_reduce",
+     [
+      1,
+      1,
+      32,
+      64
+     ],
+     11.957
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      32
+     ],
+     7.488
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      512
+     ],
+     7.567
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      2048
+     ],
+     7.433
+    ],
+    [
+     "all_gather",
+     [
+      1,
+      1,
+      1,
+      2560
+     ],
+     7.529
+    ]
+   ],
+   "open_s": 8.35,
+   "close_errors": []
+  }
+ },
+ "compare": {
+  "ring": {
+   "geomean_ratio": {
+    "prefill": 1.011,
+    "small": 1.009,
+    "p2p": 1.032
+   },
+   "slab_ratio": null
+  },
+  "torus2d": {
+   "geomean_ratio": {
+    "prefill": 0.533,
+    "small": 1.135,
+    "p2p": null
+   },
+   "slab_ratio": null
+  },
+  "mesh2d": {
+   "geomean_ratio": {
+    "prefill": 1.011,
+    "small": 1.145,
+    "p2p": null
+   },
+   "slab_ratio": null
+  }
+ },
+ "decode_estimate": {
+  "payload_bytes": 5120,
+  "per_hop_us": 1.09,
+  "hops_saved_per_round": 1,
+  "rounds_per_step": 288,
+  "saved_us_per_round": 1.09,
+  "saved_ms_per_step": 0.3139,
+  "basis": "point_to_point on the line (ttnn's op, not the resident hub's kernel); the hub round itself is ~5-6.5 us (docs/tt/evidence/p1-r2-d0-rounds-2026-12-02.json)"
+ },
+ "reading": "FABRIC_1D_RING does not wire the 3-0 links on T2 (the pin maps it to a plain mesh outside a UBB Galaxy, fabric_host_utils.cpp:51-62): ring_realized false, the collectives fall back to Linear, cost ~1% (ring-mode routers). FABRIC_2D_TORUS_X with a [LINE, RING] descriptor does wire them (chip 3's E neighbour is 0; the idle 3-0 links trained and carried traffic): prefill-sized collectives take 0.42-0.61x the line's time (SP <-> TP per 2048-row slab, bfp8: 29.2 -> 17.7 ms; 4096: 56.5 -> 23.9 ms). Decode-sized ttnn ops are latency-bound: the ring does not help them, and the 2D fabric adds ~14% (mesh2d, without the ring, costs the same). One hop on the line costs ~1.1 us at 5 KB (point_to_point 1 vs 3 hops): a 1D ring (farthest peer 2 hops instead of 3) could save up to ~0.31 ms of a decode step's ~288 hub rounds (an upper bound; the hub's own round was not measured).",
+ "next": "(a) a 6-line tt-metal patch (mesh_graph.cpp: FABRIC_1D_RING takes the descriptor's RING axis off a Galaxy) + a libtt_metal.so rebuild on the p1 branch, then the probe again and the resident hub with RESIDENT_FABRIC_RING=1; (b) the 2D torus for serving: the hub ported to 2D headers (~150 lines), the demo validated on 2D. Owner decision.",
+ "raw": "strata-data/probes/p1/ring/{ring-line,ring-ring,ring-torus2d,ring-mesh2d}/probe.json, compare.json, ring-probe.log"
+}
