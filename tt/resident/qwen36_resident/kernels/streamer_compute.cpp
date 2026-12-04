@@ -1397,7 +1397,7 @@ __attribute__((noinline)) void hc_dj(uint32_t units_word, uint32_t n_units, uint
 }
 
 // R7.1(a) (fn_hcb.post_rows; NR > 1 rows, one O tile: NR <= 2). r_u,b from the ss tiles' rows; S_i = E_i . bcast_row(rv_i) (rv_i: row 0
-// = r of each T view row's user and branch, built from the Ind tiles; cb_hc_m the scratch, Ea / Eb unused at NR > 1), O = sum_i S_i . T_i
+// = r of each T view row's user and branch, written by the pack thread; cb_hc_m its pages, Ea / Eb unused at NR > 1), O = sum_i S_i . T_i
 // (HiFi4), a_u,b = 2 sigmoid(J) from O row NR 10 + u; an up streamer: W_b = (g_b R16_b,j) Rs_b (Rs_b = sum_u r_u,b e_u: row u r_u,b) into
 // cb_hc_S, G_b = sigmoid(L chunks . up) (in0: L's NR-row chunks kHcIn0 in the up weights' K order), x_in = sum_b G_b W_b
 constexpr uint32_t hc_in0_chunk(uint32_t i) {
@@ -1439,60 +1439,34 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
         }
     }
     cb_pop_front(cb_hc_s, 1);
-    // S_i (rv_i through cb_hc_m). R7.2 speed: two views a pass — cb_hc_m holds two pages — each view's terms in DEST 4 k .. 4 k + 3
-    // (the Ind tiles' copies, then their scalings, then the sums into DEST 4 k, one init each), the same products and sums in the same
-    // order as one term at a time; then the pass's two S_i in one acquire
-    constexpr uint32_t kSPass = 2, kTerms = 2 * kNR;
-    static_assert(kHcTViews % kSPass == 0 && kSPass * kTerms <= 8, "DEST: a pass's views' terms");
+    // S_i = E_i . bcast_row(rv_i), two views a pass (cb_hc_m holds two pages). P1 R7 speed: rv_i written by the pack thread. The SFPU
+    // path it replaces (the Ind_{h,u} tiny tiles — 2 u + h: ones at row 0's columns R of half h with R mod NR = u, streamer_reader.cpp —
+    // scaled by r_u,b and summed, packed in fp32) left at row 0, column R of view i's page exactly r[4 (R mod NR) + b], b = (2 i + R / 16)
+    // / kHcHalves, and 0 past the half blocks: one indicator per column, and 1.0 x r, r + 0 are exact (r > 0). Only that row is read:
+    // mul_tiles_bcast_rows re-reads B's first row of faces 0, 1 (llk_unpack_AB.h:103-110). So the pack thread writes those 32 fp32 words
+    // a page into the reserved pages, and the unpacker sees the bits the packer wrote. (The pages are free: in the pack thread the previous
+    // pass's bcast product was waited for, tile_regs_wait, so the unpacker had read them.)
+    constexpr uint32_t kSPass = 2;
+    static_assert(kHcTViews % kSPass == 0, "a pass's views");
     cb_reserve_back(cb_hc_S, kHcTViews);
     for (uint32_t i0 = 0; i0 < kHcTViews; i0 += kSPass) {
         cb_reserve_back(cb_hc_m, kSPass);
-        tile_regs_acquire();
-        uint32_t n_t[kSPass];
-        hc_copy_from(cb_hc_r16t);
-        for (uint32_t k = 0; k < kSPass; k++) {
-            n_t[k] = 0;
-            for (uint32_t h = 0; h < 2; h++) {
-                if (2 * (i0 + k) + h >= 4 * kHcHalves) {
-                    continue;
-                }
-                for (uint32_t u = 0; u < kNR; u++) {
-                    copy_tile(cb_hc_r16t, kHcIndPage * kHcTpv + 2 * u + h, kTerms * k + n_t[k]++);
+        PACK(({
+            const auto& f = get_local_cb_interface(cb_hc_m);
+            for (uint32_t k = 0; k < kSPass; k++) {
+                uint32_t at = f.fifo_wr_ptr + k * f.fifo_page_size;
+                at = at >= f.fifo_limit ? at - f.fifo_size : at;
+                volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(at << 4);
+                for (uint32_t R = 0; R < 32; R++) {
+                    const uint32_t blk = 2 * (i0 + k) + R / 16;
+                    p[(R / 16) * 256 + R % 16] = blk < 4 * kHcHalves ? r[4 * (R % kNR) + blk / kHcHalves] : 0u;
                 }
             }
-        }
-        binop_with_scalar_tile_init();
-        for (uint32_t k = 0; k < kSPass; k++) {
-            uint32_t t = 0;
-            for (uint32_t h = 0; h < 2; h++) {
-                const uint32_t blk = 2 * (i0 + k) + h;
-                if (blk >= 4 * kHcHalves) {
-                    continue;
-                }
-                const uint32_t b = blk / kHcHalves;
-                for (uint32_t u = 0; u < kNR; u++) {
-                    hc_row_mul_s(kTerms * k + t++, r[4 * u + b]);
-                }
-            }
-        }
-        add_binary_tile_init();
-        for (uint32_t k = 0; k < kSPass; k++) {
-            for (uint32_t t = 1; t < n_t[k]; t++) {
-                hc_row_add(kTerms * k, kTerms * k + t, kTerms * k);
-            }
-        }
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_reconfig_data_format(cb_hc_m);
-        pack_init(cb_hc_m);
-        for (uint32_t k = 0; k < kSPass; k++) {
-            pack_tile(kTerms * k, cb_hc_m);
-        }
-        tile_regs_release();
+        }));
         cb_push_back(cb_hc_m, kSPass);
         cb_wait_front(cb_hc_m, kSPass);
-        // (the formats and the tile geometry: srcA was last the NR-row Ind tiles (cb_hc_r16t); the format-only reconfig_data_format
-        // left that face geometry, and E_i's faces 2, 3 were unpacked from 128 B in (face 0 rows 4 ..): S_i rows 16 .. wrong, so O's D_8,
+        // (the formats and the tile geometry: srcA's last operand may be a tile of other geometry — the format-only reconfig_data_format
+        // once left the NR-row tiles' face geometry, and E_i's faces 2, 3 were unpacked from 128 B in: S_i rows 16 .. wrong, so O's D_8,
         // D_9 and J (r71lo). reconfig_full_operand: reconfig_data_format.h:240)
         reconfig_full_operand(cb_hc_r16, cb_hc_m);
         mul_bcast_rows_init(cb_hc_r16, cb_hc_m);
