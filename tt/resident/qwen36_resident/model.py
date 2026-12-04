@@ -288,8 +288,8 @@ def ple_view_rows(v, nr):
     return out.reshape(rv, 1024)
 PLE_L1 = 96 * 64 + 4 * 64 + 4 * 64 + 3 * 64 + 5 * 64
 PLE_DEBUG = int(os.environ.get("RESIDENT_PLE_DEBUG", "0"))  # (triage: 1 = the PLE's R update and conv-row store not stored)
-# (R7.1 triage, NR > 1 builds only — the batch-1 code is unchanged: streamer_common.hpp kHcProbe) RESIDENT_HC_PROBE=1: the up streamers
-# send post-op stage j % 6 instead of x_in (r2_check verify2 --taps reads them)
+# (R7.1 triage, NR > 1 builds only: streamer_common.hpp kHcProbe) RESIDENT_HC_PROBE: 0 only since P1 R7 (b) (the kernel asserts it); mode
+# 1, the up streamers' post-op stage j % 6 instead of x_in, is in tt-strata cfb50b40
 HC_PROBE = int(os.environ.get("RESIDENT_HC_PROBE", "0"))
 SIZE_OS_KERNELS = ("streamer_reader.cpp", "streamer_writer.cpp", "streamer_compute.cpp")
 SIZE_OS_ENV = os.environ.get("RESIDENT_SIZE_OS")  # ("1": also without hc; "0": not even with hc)

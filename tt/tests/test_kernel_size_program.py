@@ -111,6 +111,23 @@ def test_the_tpot_variants():
         K.tpot_variants("3", "off")
 
 
+def test_the_timing_skeleton_is_r2_check_timings_own():
+    """--program timing builds r2_check timing's skeleton with its own constructor (timing_model, which r2_check timing calls) and gives
+    it every argument that timing_model reads for the r1 and MoE-skeleton MLPs (the router's pack arguments aside)"""
+    import re
+    root = Path(__file__).resolve().parents[1] / "resident"
+    rc = (root / "r2_check.py").read_text()
+    timing = rc.split("\ndef timing(ns)", 1)[1].split("\ndef ", 1)[0]
+    assert "timing_model(mesh, ns," in timing
+    tm = rc.split("\ndef timing_model(", 1)[1].split("\ndef ", 1)[0]
+    reads = set(re.findall(r"\bns\.(\w+)", tm)) | set(re.findall(r"getattr\(ns, \"(\w+)\"", tm))
+    ks = (root / "kernel_size.py").read_text()
+    fake = ks.split("\ndef timing_fake(", 1)[1].split("\ndef ", 1)[0]
+    assert "r2_check.timing_model(mesh, ns," in fake
+    given = set(re.findall(r"(\w+)=", fake.split("argparse.Namespace(", 1)[1].split(")", 1)[0]))
+    assert reads - {"pack", "tier", "pack_layers"} <= given, reads - given
+
+
 def test_the_engines_build_their_models_through_the_sizing_helpers():
     """kernel_size --program fed / r6 builds the engine's models with the engine's own constructors (r7_engine.fed_pair,
     r6_engine.r6_model): the engines must keep calling them"""

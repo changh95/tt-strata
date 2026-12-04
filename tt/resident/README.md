@@ -43,6 +43,15 @@ per step (a step without one crashes on the host).
 - R4 (QSA) is close to the 27B's gated attention (24 query heads, head 256, partial rotary 0.25, sigmoid output gate); the differences are 2 KV
   heads (one per chip pair) and the indexer that picks 2,048 of the past tokens beyond 2,048.
 
+## The 2-row HC post-op's x_in (P1 R7 (b), 2026-12-04)
+At 2 rows (the MTP verify) an up streamer computes x_in = sum_b (G_b g_b) (R16_b,j Rs_b) in one acquire (`streamer_compute.cpp`
+hc_post_rows), in the same order as at 1 row (hc_post) and as the CPU spec (`fn_hcb.post_rows`). Before (b), W_b = (R16_b,j g_b) Rs_b went
+through cb_hc_S, and copy_tile read its fp32 pages back as TF32 (that CB has no UnpackToDestFp32). On random inputs that rounding and the
+other product order changed about 11% of the x_in bf16 values by one last bit (`tt/tests/test_hc_post_rows_xin.py`), so the 2-row
+numerics changed with (b) (the MTP draft runs 2 rows too) and the MTP gate configs got new records. The 1-row compute binaries are
+byte-identical (R6 and the 1-row timing builds, all three TRISCs). The triage mode hc_probe 1 (each up streamer sends one post-op stage
+instead of x_in) went with the W pass; it is in tt-strata cfb50b40.
+
 ## Two-NOC waits in the resident kernels (2026-12-04)
 The principle (`docs/tt/prefill-rp1-slab-moe.md`): in dedicated-NOC mode the firmware syncs a RISC-V's NOC counts only for its kernel's own NOC
 (`ncrisck.cc:60-62`, `brisck.cc:66-68`), and a plain barrier compares the core's NOC counter with the RISC-V's own count

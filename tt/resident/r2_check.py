@@ -2091,7 +2091,7 @@ def hc_timeline(model, layers: int, tick_us: float, ple: bool = False) -> dict:
     out["compute_gr_read_mixer_us"], out["compute_gr_read_mlp_us"] = med(mix), med(mlp)
     # (the mixer GR read's HC words 26..31, streamer_compute.cpp hc_mark: write done, DJ pages done, DJ round in, a known, L done, x_in
     # done; the shared-expert build only: the router uses them): per step, medians over layers 1.. and the streamers that have the step.
-    # At NR > 1 mark 4 comes after the W_b pass (hc_post_rows): D_L_us is that pass, G_xin_us the G matmuls and x_in
+    # At NR > 1 the up post-op is one acquire, as at NR = 1 (hc_post_rows, P1 R7 (b)): G_xin_us is the G matmuls, the W terms and x_in
     names = ("write_us", "dj_units_us", "dj_round_wait_us", "r_diag_J_us", "D_L_us", "G_xin_us")
     seg = {k: [] for k in names}
     for c in range(model.d.n):

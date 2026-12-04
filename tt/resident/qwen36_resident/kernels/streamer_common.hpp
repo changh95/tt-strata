@@ -434,9 +434,10 @@ constexpr uint32_t cb_ple_c = 32, cb_ple_kv = 33, cb_ple_w = 34, cb_ple_p = 35, 
 constexpr uint32_t cb_ple_out = 38, kPleOutPages = 5;
 // (debug, named arg ple_debug: 1 = the PLE's R update computed but not stored, its conv rows not stored)
 constexpr bool kPleDebug = get_named_compile_time_arg_val("ple_debug") != 0;
-// (R7.1 triage, NR > 1 only; model.py HC_PROBE) named arg hc_probe: 1 = each up streamer sends, instead of its x_in tile, the post-op
-// stage j % 6 of branch 0 (0 x_in, 1 Rs_0, 2 g_0 R16_0,j, 3 W_0, 4 W_0 after cb_hc_S, 5 G_0). (Mode 2, the L / O / S_i dump from L1
-// that found r71lo's stale unpack geometry, is in tt-strata deb11602.)
+// (R7.1 triage, NR > 1 only; model.py HC_PROBE) named arg hc_probe: 0 only since P1 R7 (b), which computes the 2-row x_in in one
+// acquire (streamer_compute.cpp hc_post_rows asserts it). Mode 1, each up streamer's post-op stage j % 6 of branch 0 instead of its
+// x_in tile (0 x_in, 1 Rs_0, 2 g_0 R16_0,j, 3 W_0, 4 W_0 after cb_hc_S, 5 G_0), is in tt-strata cfb50b40; mode 2, the L / O / S_i dump
+// from L1 that found r71lo's stale unpack geometry, in deb11602.
 constexpr uint32_t kHcProbe = get_named_compile_time_arg_val("hc_probe");
 // (P1 R7.2, named arg hc_r0: the MTP draft model) the step starts from a residual of its own per branch — the MTP's input fusion —
 // instead of x0 on every branch: the token state holds R0 as 4 vectors (branch b at kTokX0 + b Ht tiles, x0's layout); the reader puts

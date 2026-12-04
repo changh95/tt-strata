@@ -8,6 +8,7 @@ program.cpp:555-592), and the loadable sections are summed per processor (tt-met
     TT_VISIBLE_DEVICES= RESIDENT_MODEL=flashnext python -m kernel_size [--configs d1-identity,timing-hc-48,router-hc-48,...]
     TT_VISIBLE_DEVICES= python -m kernel_size --program fed --kcb 40 [--groups all] [--alt-kernels DIR] [--out F.json]
     TT_VISIBLE_DEVICES= python -m kernel_size --program r6 --kcb 32 | --program tpot --kcb 48 --rows 1,2 --timeline both --context 33792
+    TT_VISIBLE_DEVICES= python -m kernel_size --program timing --kcb 48 --rows 2 --mlp r1 --timeline on
 
 --program fed (P1 R7, calibrated on the device's TT_FATAL): the engine's resident-mtp pair (r7_engine.fed_pair, the engine's environment,
 engine_resident.resident_env) on the fake mesh, and every chip's program sized as tt-metal sizes it before a launch (program.cpp:3794-3874):
@@ -445,9 +446,29 @@ def tpot_fake(mesh, variants: list, layers: int, pack: str, tier: str, max_pos: 
     return out
 
 
+def timing_fake(mesh, variants: list, layers: int, mlp: str) -> dict:
+    """r2_check timing's skeletons (timing_model: random weights, random GRs; --mlp r1 or the MoE skeleton "shared"; rows 2 the verify of
+    2 rows, which needs r1) on the fake mesh, one per (rows, timeline), with r2_check timing's defaults (--gr-copies 4, --E 8, --copies 2,
+    --max-pos 256): {"timing-r<rows>-<mlp>[-ts]": model}"""
+    import r2_check
+    out = {}
+    start = (mesh.dram_next, getattr(mesh, "l1_low", None))
+    for rows, timeline in variants:
+        assert rows == 1 or mlp == "r1", "timing --rows 2 needs --mlp r1 (r2_check timing)"
+        mesh.dram_next = start[0]
+        if start[1] is None:
+            mesh.__dict__.pop("l1_low", None)
+        else:
+            mesh.l1_low = start[1]
+        ns = argparse.Namespace(n_layers=layers, gr_copies=4, E=8, copies=2, timeline=timeline, start_pos=0, max_pos=256, loads="")
+        m, _, _ = r2_check.timing_model(mesh, ns, True, mlp, verify=2 if rows == 2 else 0)
+        out[f"timing-r{rows}-{mlp}" + ("-ts" if timeline else "")] = m
+    return out
+
+
 def program_main(ns) -> int:
-    """--program fed | r6 | tpot: every chip's program of the engine's resident-mtp pair, of its R6 model, or of r2_check tpot's model
-    (--rows, --timeline), against the kernel config buffer at --kcb"""
+    """--program fed | r6 | tpot | timing: every chip's program of the engine's resident-mtp pair, of its R6 model, of r2_check tpot's
+    model or of r2_check timing's skeleton (--rows, --timeline; timing: --mlp), against the kernel config buffer at --kcb"""
     import tempfile
     budget = KCB_BASE + ns.kcb * 1024
     work = Path(ns.keep or tempfile.mkdtemp(prefix="kernel-size-"))
@@ -459,9 +480,9 @@ def program_main(ns) -> int:
         import engine_resident
         if ns.program in ("fed", "r6"):  # (the engine's environment: --decode resident-mtp / resident)
             os.environ.update(engine_resident.resident_env(ns.kcb, {}, mode="resident-mtp" if ns.program == "fed" else "resident"))
-        else:  # (tpot: the environment of the lead's tpot runs, probes/p1/ring2/ring-phase2a.sh BASE)
+        else:  # (tpot, timing: the environment of the lead's tpot and timing runs, probes/p1/ring2/ring-phase2a.sh BASE)
             os.environ.update(RESIDENT_MODEL="flashnext", RESIDENT_QSA_INPLACE="1", RESIDENT_SIZE_OS="0", RESIDENT_GDN_TS="1",
-                              RESIDENT_QSA_DEBUG="0")
+                              RESIDENT_QSA_DEBUG="0", RESIDENT_FABRIC_RING="0")
         os.environ["RESIDENT_KCB_EXTRA_KB"] = str(ns.kcb)
         import r2_check
         import fake_mesh
@@ -474,9 +495,12 @@ def program_main(ns) -> int:
                 progs = {"main": desc(main_), "draft": desc(draft)}
             elif ns.program == "r6":
                 progs = {"main": desc(r6_fake(mesh, ns.context, ns.layers, ns.pack, ns.tier, log=log))}
-            else:
+            elif ns.program == "tpot":
                 variants = tpot_variants(ns.rows, ns.timeline)
                 progs = {k: desc(m) for k, m in tpot_fake(mesh, variants, ns.layers, ns.pack, ns.tier, ns.context).items()}
+            else:
+                variants = tpot_variants(ns.rows, ns.timeline)
+                progs = {k: desc(m) for k, m in timing_fake(mesh, variants, ns.layers, ns.mlp).items()}
         work.mkdir(parents=True, exist_ok=True)
         (work / "programs.json").write_text(json.dumps(progs))
         print(f"program-size: the programs described in {work / 'programs.json'} (--desc)", flush=True)
@@ -510,12 +534,14 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if "--program" in argv:
         ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-        ap.add_argument("--program", choices=("fed", "r6", "tpot"), required=True,
-                        help="fed: the resident-mtp pair (KCB 40 in serving); r6: the R6 model (KCB 32); tpot: r2_check tpot's model (KCB 48)")
+        ap.add_argument("--program", choices=("fed", "r6", "tpot", "timing"), required=True,
+                        help="fed: the resident-mtp pair (KCB 40 in serving); r6: the R6 model (KCB 32); tpot: r2_check tpot's model (KCB 48); "
+                             "timing: r2_check timing's skeleton (KCB 48)")
         ap.add_argument("--kcb", type=int, default=40, help="the extra kernel config buffer KB (the run-config's --resident-kcb-kb)")
         ap.add_argument("--context", type=int, default=131072, help="the allocated context (the demo's QSA caches' rows; tpot: its max_pos)")
-        ap.add_argument("--rows", default="1", help="tpot: the rows of its models, e.g. 1,2 (2: the verify step)")
-        ap.add_argument("--timeline", default="off", choices=("off", "on", "both"), help="tpot: the timeline build (named arg ts)")
+        ap.add_argument("--rows", default="1", help="tpot, timing: the rows of its models, e.g. 1,2 (2: the verify step)")
+        ap.add_argument("--timeline", default="off", choices=("off", "on", "both"), help="tpot, timing: the timeline build (named arg ts)")
+        ap.add_argument("--mlp", default="r1", choices=("r1", "shared"), help="timing: r2_check timing --mlp (2 rows: r1)")
         ap.add_argument("--layers", type=int, default=48)
         ap.add_argument("--pack", default="/home/ttuser/experiments/strata/strata-data/packs/ista-qwen3.8-flash-next-gsq-rco")
         ap.add_argument("--tier", default="Q2_0")
