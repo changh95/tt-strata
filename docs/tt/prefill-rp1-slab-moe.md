@@ -634,3 +634,62 @@ while no other kernel on the core issues the same kind of request (reads or writ
 3. synthetic, the device dispatch: its blocks lists equal the host's, the total with D.
 4. layer 24's real slab with the oracle (below 50 C), the device dispatch: the gates again, the time per phase, the probes and the
    C variants that passed step 2.
+
+## 18. Queue140, and the serving drop-in (2026-12-04)
+
+**Queue140** (`probes/p1/rp1/rp1-blocks2.sh`, raw `strata-data/probes/p1/rp1l-*/`, evidence
+`docs/tt/evidence/p1-prefill-rp1-2026-12-04.json` `blocks2_queue140`). f741aa9b on the rebuilt libtt_metal.so of the fabric ring work.
+No hang. Every first run went phase by phase.
+- Sanity on main's defaults, then synthetic with every write on one NOC, then the defaults with the C variants, then the device
+  dispatch: every verdict passes; every real variant equals the default bit for bit (c_rd2, c_wr2 and both); the device lists equal the
+  host's.
+- Layer 24's real slab (code-review-4000-r0, 2048 rows, the serving engine, 48.5-65.3 C, AICLK 1350 MHz under load):
+
+| | D | X | A | B | C | total | demo |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| queue137 (rows layout, wr_noc2 off) | 0.179 | - | 0.984 | 0.574 | 0.161 | 1.945 | 6.41 |
+| queue140 (blocks, wr_noc2 on) | 0.236 | 0.063 | 0.943 | 0.523 | 0.160 | 1.898 | 6.41 |
+| with c_rd2 = c_wr2 = 1 | | | 0.940 | 0.525 | 0.114 | about 1.85 | |
+
+- Accuracy: ours 0.0051-0.0052 from the oracle, the demo's 0.057-0.060 (verdict_accuracy passes).
+- The blocks did not lower B's write cost. B is 0.523 ms against 0.482 with the rows layout and wr_noc2 (queue136), and 0.618 against
+  0.569 on one NOC; full minus probe 16 is 0.168 ms (0.144 before). D grew by 0.057 ms: C's lists now hold 512 role units instead of
+  320. What helped is C over both NOCs (0.160 -> 0.114), which the rows layout could have had too. Left for the 1.3 ms work.
+- Decision (lead, 2026-12-04): at about 1.9 ms per layer against 6.4, the slab's MoE goes from about 300 ms (RP0 D1: moe_compute 164 and
+  the combine 131 of an 829 ms slab) to about 90 ms. That is worth serving now; the 1.3 ms work comes later.
+
+**The drop-in** (`tt/slab/moe.py` `routed_partial`; the engine's `--prefill-moe slab`):
+- The engine's `--prefill-moe slab` sets `QWEN38_SLAB_MOE=slab.moe:routed_partial` and puts `tt/` last on `sys.path`, before ttnn is
+  imported (`engine_main.apply_slab_moe_env`). It refuses without `--prefill-slab`, without the demo hook (tt/patches/p1-slab-moe) in
+  the tree, or when the environment names another function. `make_run_config.py --prefill-moe slab` passes it through. Default off.
+- The demo calls the hook for every slab's MoE (ttnn/moe.py `_routed_partial` -> `slab_moe_hook`): each form (2048, 1024, 512, padded
+  or not) and the MTP layer's slab pass (`QWEN38_MTP_SLAB_PASS=1`: its own `Qwen38TTNNMoE` with the form's rows, the same packed BF4
+  layout). It calls it eagerly in the warm pass of every form and bucket, before any capture (tools/qwen38_chat_session.py
+  `warm_slab`, :2941-2966, :3035-3046), then while it captures the 18 slab traces (:3273-3376). The demo's one graph capture
+  (`admit_slab_call`, ttnn/moe.py:948-1009) calls moe_compute directly, not the hook.
+- What the kernels read is checked at every call and anything else is refused: x BF16 TILE, scores BF16 and ids UINT16 ROW_MAJOR,
+  `[1, 1, rows, ...]`, all DRAM interleaved (the demo's: ttnn/moe.py:790-796, :898-904), rows a multiple of 128 up to 2048. Never
+  under a graph capture.
+- One DRAM scratch for every form, allocated at the first call (the warm pass) for 2048 rows: the a scratch (31.5 MB per chip) and
+  the contribution blocks (125.8 MB), about 157 MB per chip, and the tables (zeroed once, host writes). Every later call allocates only
+  its partial. The forms share it because the kernels touch only the current call's entries. Per-form scratch would have held about
+  310 MB per chip.
+- The partial is a new tensor per call: the demo frees it after its add (ttnn/moe.py:1955-1960). A persistent buffer would be freed
+  after the first layer and its range reused during the capture.
+- C reads and writes over both NOCs by default now (c_rd2 = c_wr2 = 1, queue140).
+- Program cache: A, B and C are the same programs for every form and layer (their keys hold no rows or addresses); D and the untilize
+  are one per form. All compile in the warm passes, before the session forbids misses.
+- L1: our largest circular buffers (phase A, 1,149,696 B per core at mt_a 3, `CbPlan`) fitted beside the resident at KCB 40 in rp1l-moe, where
+  the lowest L1 buffer sat at 1,392,512 B (about 90 KB to spare). At the hook's call the demo's slab tensors are all in DRAM. The
+  engine smoke checks it inside the captures; tt-metal refuses a clash when a program is enqueued, so a clash fails the start, it does
+  not corrupt.
+- INFO says `prefill_moe=slab.moe:routed_partial`, the calls so far and the forms built (`prefill_moe_calls`, `prefill_moe_forms`).
+- Records: the slab MoE changes the prompt state (another summation order, LoFi with the score compensation), so `make_run_config`
+  uses the slab path's own records (`pack-<tier>[-<decode>]-slabmoe-greedy-records.jsonl`, then required) when made, else the decode
+  path's records, only reported.
+- Expected (an estimate, not a measurement): a 2048-row slab from about 880 ms to about 680 ms; prompt tok/s at 4K and 32K up by up to
+  about 25%.
+
+**Device steps** (`probes/p1/rp1/rp1-dropin.sh`): the run-config made by make_run_config with `--prefill-moe slab`; the engine smoke
+(start, bitexact, stop, quit; replay reported) below 53 C; the speed table on that config below 50 C with s17's method and prompts
+(prompt 1,620 / 2,062 / 2,257 tok/s at 1K / 4K / 32K). Then, from the lead's queue: records with `--repeat 2`, Ref A' and G7.

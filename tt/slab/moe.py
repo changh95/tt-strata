@@ -31,9 +31,9 @@ Knobs of phases A, B and C (named compile-time args, so each setting is its own 
   NOCs (both DRAM endpoints of a bank; the A and B writers issue no NOC reads, as two-NOC readers need).
 - wr_noc2 (default 1, from the write sweep: B 0.569 -> 0.482 ms on layer 24's real slab, bit-equal; docs §14): the A and B writers'
   writes alternating over both NOCs, on a transaction id (kernels/moe_write.hpp; docs §17).
-- c_rd2 / c_wr2 (default 0 until measured; docs §17): phase C's reads / writes alternating over both NOCs, on transaction ids. Two-NOC
-  traffic is only ever waited for per transaction id: a plain barrier on the other NOC never finishes (phase C's hang, incident
-  2026-12-04).
+- c_rd2 / c_wr2 (default 1, from queue140: C 0.160 -> 0.114 ms on layer 24's real slab, bit-equal; docs §17-§18): phase C's reads /
+  writes alternating over both NOCs, on transaction ids. Two-NOC traffic is only ever waited for per transaction id: a plain barrier on
+  the other NOC never finishes (phase C's hang, incident 2026-12-04).
 - probe (0 in every real run): kernels/moe_common.hpp kProbeNoMath / kProbeNoReads / kProbeNoXReads / kProbeNoWReads / kProbeNoWrites,
   so slab_check can time a phase without its math, without its reads, without one kind of read, or without its writes.
 """
@@ -46,7 +46,7 @@ from typing import Sequence
 
 from . import bf4_layout as L
 from . import moe_work as W
-from .moe_plan import HIDDEN, INTER, TILE
+from .moe_plan import HIDDEN, INTER, TILE, TOP_K
 
 KDIR = Path(__file__).resolve().parent / "kernels"
 LIST_BYTES = W.LIST_WORDS * 4
@@ -87,12 +87,17 @@ def _u32(t):
 
 class SlabMoe:
     """One mesh's slab MoE programs and buffers for slabs of `rows` rows. `ring_order` is the DRAM bank of each packed shard (the demo's
-    qualify_live_bf4_ring, bf4.py:420-463)."""
+    qualify_live_bf4_ring, bf4.py:420-463).
+
+    The DRAM scratch (the a scratch, the contribution blocks, the tables) is sized for `rows`; with `scratch` (a SlabMoe of at least as
+    many rows on the same mesh and cores) this one allocates nothing and uses that one's: every slab form of the drop-in shares one set
+    (the kernels only touch the entries of the current call: the dispatch writes every rows entry, token page and list page the phases
+    read). `own_partial` False: no persistent partial either (run() then needs `out`)."""
 
     def __init__(self, mesh, rows: int, ring_order: Sequence[int], *, fidelity: str = "LoFi", mt_a: int = W.MT_A, mt_b: int = W.MT_B,
                  cores: int | None = None, rates: W.Rates | None = None, role_rot: bool = True, score_comp: bool | None = None,
-                 probe: int = 0, rd_mode: int = 2, rd_pkt: int = 11520, wr_noc2: int = 1, c_rd2: int = 0, c_wr2: int = 0, dsort: int = 1,
-                 dcost: int = 1, dpack: int = 1, dlpt: int = 1):
+                 probe: int = 0, rd_mode: int = 2, rd_pkt: int = 11520, wr_noc2: int = 1, c_rd2: int = 1, c_wr2: int = 1, dsort: int = 1,
+                 dcost: int = 1, dpack: int = 1, dlpt: int = 1, scratch: "SlabMoe | None" = None, own_partial: bool = True):
         import ttnn
         self.ttnn, self.mesh, self.rows = ttnn, mesh, rows
         if rows % TILE:
@@ -120,14 +125,23 @@ class SlabMoe:
         self.score_comp = fidelity in W.TRUNCATING_FIDELITIES if score_comp is None else score_comp
         self.rates = rates or W.Rates()
         self.cb = CbPlan.of(mt_a, mt_b)
-        self.tiles_max = W.tiles_bound(rows)
         dram = ttnn.DRAM_MEMORY_CONFIG
         alloc = lambda shape, dtype, layout: ttnn.allocate_tensor_on_device(ttnn.Shape(shape), dtype, layout, mesh, dram)  # noqa: E731
-        self.a = alloc([self.tiles_max * TILE, INTER], ttnn.bfloat16, ttnn.TILE_LAYOUT)
-        # the contributions in (row tile, role) blocks: one 20,480 B page per block [32, 320] (contrib_page; docs §16)
-        self.contrib = alloc([self.tiles_max * L.RING, TILE * L.W2_ROLE_TILES * TILE], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
-        self.partial = alloc([1, 1, rows, HIDDEN], ttnn.bfloat16, ttnn.TILE_LAYOUT)
-        self.tables: dict[str, object] = {}
+        self.shares = scratch is not None
+        if scratch is None:
+            self.rows_cap = rows                       # the token table's pages
+            self.tiles_max = W.tiles_bound(rows)
+            self.a = alloc([self.tiles_max * TILE, INTER], ttnn.bfloat16, ttnn.TILE_LAYOUT)
+            # the contributions in (row tile, role) blocks: one 20,480 B page per block [32, 320] (contrib_page; docs §16)
+            self.contrib = alloc([self.tiles_max * L.RING, TILE * L.W2_ROLE_TILES * TILE], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+            self.tables: dict[str, object] = {}
+        else:
+            if scratch.mesh is not mesh or scratch.rows_cap < rows or scratch.cores != self.cores:
+                raise ValueError(f"a {rows}-row slab cannot use the scratch of a {scratch.rows_cap}-row one on other cores or another mesh")
+            self.rows_cap, self.tiles_max = scratch.rows_cap, scratch.tiles_max
+            self.a, self.contrib = scratch.a, scratch.contrib
+            self.tables = scratch.tables               # the same dict: ensure_tables / upload on either fill both
+        self.partial = alloc([1, 1, rows, HIDDEN], ttnn.bfloat16, ttnn.TILE_LAYOUT) if own_partial else None
         self.plans: list[W.ChipPlan] = []
         self.indices = self.scores = None
         self.x_rm = None
@@ -155,13 +169,14 @@ class SlabMoe:
         plans = list(plans or self.plans)
         for t in self.tables.values():
             self.ttnn.deallocate(t)
-        self.tables = {
+        self.tables.clear()                             # (in place: a shared dict stays shared)
+        self.tables.update({
             "list_a": self._put([W.list_image(p.a, self.cores_padded) for p in plans]),
             "list_b": self._put([W.list_image(p.b, self.cores_padded) for p in plans]),
             "list_c": self._put([W.list_image(p.c, self.cores_padded) for p in plans]),
             "rows": self._put([W.rows_image(p, self.tiles_max) for p in plans]),
             "tok": self._put([W.tok_image(p) for p in plans]),
-        }
+        })
 
     def ensure_tables(self) -> None:
         """The tables the dispatch writes, allocated (zeroed) once, before any trace capture."""
@@ -171,12 +186,13 @@ class SlabMoe:
         for t in self.tables.values():
             self.ttnn.deallocate(t)
         z = lambda rows, words: [torch.zeros(rows, words, dtype=torch.int64) for _ in range(self.chips)]  # noqa: E731
-        self.tables = {
+        self.tables.clear()                             # (in place: a shared dict stays shared)
+        self.tables.update({
             "list_a": self._put(z(self.cores_padded, W.LIST_WORDS)), "list_b": self._put(z(self.cores_padded, W.LIST_WORDS)),
             "list_c": self._put(z(self.cores_padded, W.LIST_WORDS)), "rows": self._put(z(self.tiles_max, W.ROWS_WORDS)),
-            "tok": self._put(z(self.rows // TILE, TILE * W.TOK_WORDS)), "status": self._put(z(1, STATUS_WORDS)),
+            "tok": self._put(z(self.rows_cap // TILE, TILE * W.TOK_WORDS)), "status": self._put(z(1, STATUS_WORDS)),
             "marks": self._put(z(DISPATCH_BUILDERS + DISPATCH_WORKERS_MAX, MARK_WORDS)),
-        }
+        })
 
     # ---- the programs -----------------------------------------------------------------------------------------------------------------
     def _cb(self, index: int, dtype, page: int, pages: int):
@@ -334,17 +350,23 @@ class SlabMoe:
         if "B" in phases:
             ttnn.generic_op([self.a, w2, self.tables["list_b"], self.contrib], self.program_b(w2))
         partial = self.partial if out is None else out
+        if partial is None and "C" in phases:
+            raise RuntimeError("this SlabMoe has no partial of its own (own_partial=False): give run() an `out`")
         if "C" in phases:
             ttnn.generic_op([self.contrib, self.tables["tok"], self.tables["list_c"], partial], self.program_c(partial))
         return partial
 
     def close(self) -> None:
+        """Frees this one's buffers; one that shares another's scratch frees only its own (the partial, the last x)."""
         ttnn = self.ttnn
-        for t in [self.a, self.contrib, self.partial, self.x_rm, *self.tables.values()]:
+        owned = [self.partial, self.x_rm] + ([] if self.shares else [self.a, self.contrib, *self.tables.values()])
+        for t in owned:
             if t is not None:
                 ttnn.deallocate(t)
+        if not self.shares:
+            self.tables.clear()
         self.tables = {}
-        self.x_rm = None
+        self.a = self.contrib = self.partial = self.x_rm = None
 
 
 def contrib_rows(blocks, tiles: int | None = None):
@@ -375,24 +397,71 @@ def routing_to_host(routing_scores, routing_indices):
 
 
 # ---- the drop-in (QWEN38_SLAB_MOE=slab.moe:routed_partial; the demo hook of tt/patches/p1-slab-moe) ------------------------------------------
-_SLABS: dict = {}
+# The engine's `--prefill-moe slab` sets it (tt/engine/engine_main.py). The demo calls it for every slab's MoE (each slab form, padded or
+# not, and the MTP layer's slab pass), eagerly in its warm passes and while it captures the slab traces, so it only enqueues device work
+# after its first call (docs/tt/prefill-rp1-slab-moe.md §18).
+ROWS_MAX = 2048                    # the largest slab form (the demo's contracts; tt/engine/engine_main.py SLAB_ROWS)
+_SCRATCH: dict = {}                # id(mesh) -> the ROWS_MAX SlabMoe that owns the DRAM scratch every form shares
+_SLABS: dict = {}                  # (id(mesh), rows) -> the SlabMoe of that form (on the shared scratch)
+STATS = {"calls": 0, "forms": []}  # for the engine's INFO and the evidence: calls so far (warm passes and captures), forms built
+
+
+def check_inputs(ttnn, full_hidden, routing, rows: int) -> None:
+    """What the kernels read, as the demo hands it over (ttnn/moe.py: the all-gathered x, :790-796; the routing, :898-904): x BF16 TILE,
+    the routing ROW_MAJOR BF16 scores and UINT16 ids, [1, 1, rows, ...], DRAM interleaved (InterleavedAddrGen<true> in the kernels).
+    Anything else is refused: the kernels would read the wrong memory."""
+    want = (("full_hidden", full_hidden, ttnn.bfloat16, ttnn.TILE_LAYOUT, (1, 1, rows, HIDDEN)),
+            ("routing.scores", routing.scores, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (1, 1, rows, TOP_K)),
+            ("routing.indices", routing.indices, ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, (1, 1, rows, TOP_K)))
+    for name, t, dtype, layout, shape in want:
+        mc = t.memory_config()
+        got = (tuple(int(v) for v in t.shape), t.dtype, t.layout, mc.buffer_type, mc.memory_layout)
+        if got != (shape, dtype, layout, ttnn.BufferType.DRAM, ttnn.TensorMemoryLayout.INTERLEAVED):
+            raise RuntimeError(f"slab.moe.routed_partial: {name} is {got}, the kernels read {(shape, dtype, layout)} DRAM INTERLEAVED")
+    if rows % DISPATCH_TOKENS or not DISPATCH_TOKENS <= rows <= ROWS_MAX:
+        raise RuntimeError(f"slab.moe.routed_partial: a slab of {rows} rows; the dispatch takes {DISPATCH_TOKENS} to {ROWS_MAX} in steps of "
+                           f"{DISPATCH_TOKENS}")
+
+
+def slab_for(mesh, rows: int) -> SlabMoe:
+    """The SlabMoe of a slab form. The first call on a mesh allocates the shared DRAM scratch (sized for ROWS_MAX) and zeroes its tables
+    (host writes): the demo's eager warm pass, before any capture. Later forms allocate nothing on the device."""
+    import importlib
+    key = (id(mesh), rows)
+    slab = _SLABS.get(key)
+    if slab is not None:
+        return slab
+    owner = _SCRATCH.get(id(mesh))
+    if owner is None:
+        bf4 = importlib.import_module("models.demos.blackhole.qwen38_flash_next.ttnn.bf4")
+        owner = SlabMoe(mesh, ROWS_MAX, bf4.qualify_live_bf4_ring(mesh), own_partial=False)
+        owner.keep_x = False
+        owner.ensure_tables()
+        _SCRATCH[id(mesh)] = owner
+        _SLABS[(id(mesh), ROWS_MAX)] = owner
+    slab = _SLABS.get(key) or SlabMoe(mesh, rows, owner.ring_order, scratch=owner, own_partial=False)
+    slab.keep_x = False                # x is untilized per call and freed after phase A
+    _SLABS[key] = slab
+    STATS["forms"] = sorted({r for (_, r) in _SLABS})
+    return slab
+
+
+def scratch_bytes(slab: SlabMoe) -> int:
+    """DRAM per chip held by the shared scratch: the a scratch and the contribution blocks (the tables are a few hundred KB)."""
+    return slab.tiles_max * TILE * INTER * 2 + slab.tiles_max * L.RING * TILE * L.W2_ROLE_TILES * TILE * 2
 
 
 def routed_partial(moe, full_hidden, routing, packed_w0_w1, packed_w2):
-    """A demo slab's routed partial from the slab MoE: dispatch, untilize, gate/up, down, combine, all enqueued on the device (the demo calls
-    it in the warm pass and while capturing the slab trace). One SlabMoe per mesh and slab rows holds the persistent scratch and tables,
-    built at the first call (the eager warm pass); the partial is a new tensor per call, which the demo frees as it frees its own."""
-    import importlib
+    """A demo slab's routed partial from the slab MoE: dispatch, untilize, gate/up, down, combine, all enqueued on the device. The partial
+    is a new tensor per call: the demo frees it after its add (ttnn/moe.py:1955-1960), so it must not be a buffer that outlives the call."""
     import ttnn
+    if ttnn.graph.is_graph_capture_active():
+        raise RuntimeError("slab.moe.routed_partial under a graph capture: its buffers would not be real (the demo's own admission "
+                           "capture calls moe_compute directly, ttnn/moe.py:948-1009)")
     rows = int(full_hidden.shape[2])
-    key = (id(moe.mesh_device), rows)
-    slab = _SLABS.get(key)
-    if slab is None:
-        bf4 = importlib.import_module("models.demos.blackhole.qwen38_flash_next.ttnn.bf4")
-        slab = SlabMoe(moe.mesh_device, rows, bf4.qualify_live_bf4_ring(moe.mesh_device))
-        slab.keep_x = False
-        slab.ensure_tables()
-        _SLABS[key] = slab
+    check_inputs(ttnn, full_hidden, routing, rows)
+    slab = slab_for(moe.mesh_device, rows)
     out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, rows, HIDDEN]), ttnn.bfloat16, ttnn.TILE_LAYOUT, moe.mesh_device,
                                          ttnn.DRAM_MEMORY_CONFIG)
+    STATS["calls"] += 1
     return slab.run(full_hidden, packed_w0_w1, packed_w2, phases="DXABC", routing=(routing.scores, routing.indices), out=out)

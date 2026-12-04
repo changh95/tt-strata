@@ -1,0 +1,241 @@
+{
+ "date": "2026-12-04",
+ "stage": "P1 prefill redesign RP1 (docs/tt/prefill-rp1-slab-moe.md): the slab MoE on the device, against the demo's routed stream",
+ "blocks2_queue140": {
+  "what": "queue140 (2026-12-04 02:33-02:43 UTC): tt-strata f741aa9b (contribution blocks; every two-NOC wait on a transaction id) on the rebuilt libtt_metal.so of the fabric ring work (queue139); probes/p1/rp1/rp1-blocks2.sh, raw in strata-data/probes/p1/rp1l-*/",
+  "sanity_on_main": {
+   "verdicts": {
+    "verdict_kernels": true,
+    "verdict_model": true,
+    "verdict_vs_oracle": true
+   },
+   "ms": {
+    "total": 1.2191,
+    "X": 0.0589,
+    "A": 0.7011,
+    "B": 0.322,
+    "C": 0.1487
+   },
+   "thermal": {
+    "temp_c": [
+     51.1,
+     58.7
+    ],
+    "aiclk_mhz": [
+     800.0,
+     1350.0
+    ],
+    "therm_trips": 0
+   }
+  },
+  "syn1_one_noc_writes": {
+   "knobs": "wr_noc2=0:c_rd2=0:c_wr2=0",
+   "verdicts": {
+    "verdict_kernels": true,
+    "verdict_model": true,
+    "verdict_vs_oracle": true
+   },
+   "ms": {
+    "total": 1.235,
+    "X": 0.0589,
+    "A": 0.7105,
+    "B": 0.3319,
+    "C": 0.1481
+   },
+   "thermal": {
+    "temp_c": [
+     51.1,
+     58.9
+    ],
+    "aiclk_mhz": [
+     800.0,
+     1350.0
+    ],
+    "therm_trips": 0
+   }
+  },
+  "syn2_defaults_and_c_variants": {
+   "verdicts": {
+    "verdict_kernels": true,
+    "verdict_model": true,
+    "verdict_vs_oracle": true
+   },
+   "ms": {
+    "total": 1.176,
+    "X": 0.0592,
+    "A": 0.7083,
+    "B": 0.2813,
+    "C": 0.1482
+   },
+   "variants": {
+    "wr_noc2=0": {
+     "A": 0.6964,
+     "B": 0.3317,
+     "equal_default": true
+    },
+    "c_wr2=1": {
+     "A": 0.7029,
+     "B": 0.2784,
+     "C": 0.1498,
+     "equal_default": true
+    },
+    "c_rd2=1": {
+     "A": 0.7019,
+     "B": 0.2803,
+     "C": 0.1176,
+     "equal_default": true
+    },
+    "c_rd2=1:c_wr2=1": {
+     "A": 0.6903,
+     "B": 0.2772,
+     "C": 0.1088,
+     "equal_default": true
+    }
+   },
+   "thermal": {
+    "temp_c": [
+     51.2,
+     58.9
+    ],
+    "aiclk_mhz": [
+     800.0,
+     1350.0
+    ],
+    "therm_trips": 0
+   }
+  },
+  "dev_device_dispatch": {
+   "verdicts": {
+    "verdict_kernels": true,
+    "verdict_model": true,
+    "verdict_vs_oracle": true
+   },
+   "dispatch_lists_equal": true,
+   "ms": {
+    "total": 1.4225,
+    "D": 0.2364,
+    "X": 0.0596,
+    "A": 0.7012,
+    "B": 0.2783,
+    "C": 0.1487
+   },
+   "thermal": {
+    "temp_c": [
+     50.9,
+     59.3
+    ],
+    "aiclk_mhz": [
+     800.0,
+     1350.0
+    ],
+    "therm_trips": 0
+   }
+  },
+  "moe_layer24_real_slab": {
+   "prompt": "code-review-4000-r0, layer 24, 2048 rows, LoFi, device dispatch; engine with the serving config (resident-mtp, KCB 40)",
+   "verdicts": {
+    "verdict_model": true,
+    "verdict_vs_oracle": true,
+    "verdict_accuracy": true
+   },
+   "dispatch_lists_equal": true,
+   "rel_to_oracle": {
+    "ours": [
+     0.005123,
+     0.005194,
+     0.005067,
+     0.00522
+    ],
+    "demo": [
+     0.05773,
+     0.05915,
+     0.06013,
+     0.05732
+    ]
+   },
+   "ms": {
+    "total": 1.8984,
+    "D": 0.2355,
+    "X": 0.0625,
+    "A": 0.9432,
+    "B": 0.5229,
+    "C": 0.1598
+   },
+   "demo_ms": 6.4135,
+   "variants": {
+    "nomath": {
+     "A": 0.84,
+     "B": 0.4654
+    },
+    "noreads": {
+     "A": 0.2422,
+     "B": 0.22
+    },
+    "probe=16": {
+     "A": 0.8392,
+     "B": 0.3555
+    },
+    "probe=17": {
+     "A": 0.6938,
+     "B": 0.311
+    },
+    "floor": {
+     "A": 0.0394,
+     "B": 0.1581
+    },
+    "wr_noc2=0": {
+     "A": 0.9888,
+     "B": 0.6181,
+     "equal_default": true
+    },
+    "c_wr2=1": {
+     "A": 0.9416,
+     "B": 0.526,
+     "C": 0.1578,
+     "equal_default": true
+    },
+    "c_rd2=1": {
+     "A": 0.9437,
+     "B": 0.52,
+     "C": 0.1196,
+     "equal_default": true
+    },
+    "c_rd2=1:c_wr2=1": {
+     "A": 0.9398,
+     "B": 0.5252,
+     "C": 0.1136,
+     "equal_default": true
+    }
+   },
+   "calibrated": {
+    "partial_equal_default": true,
+    "ms": {
+     "total": 1.9024,
+     "D": 0.2343,
+     "X": 0.0625,
+     "A": 0.946,
+     "B": 0.5226,
+     "C": 0.1592
+    },
+    "b_slots_max": 40
+   },
+   "thermal": {
+    "temp_c": [
+     48.5,
+     65.3
+    ],
+    "aiclk_mhz": [
+     800.0,
+     1350.0
+    ],
+    "therm_trips": 0
+   }
+  },
+  "readings": [
+   "no hang; every first run phase by phase; every real variant bit-equal to the default, C's two-NOC reads and writes included",
+   "layer 24's real slab: 1.898 ms per layer with the device dispatch against the demo's 6.41; 1.85 with C over both NOCs (C 0.160 -> 0.114)",
+   "against queue137 (dispatch v2, rows layout, wr_noc2 off): D 0.179 -> 0.236 (C's lists: 512 role units instead of 320), A 0.984 -> 0.943, B 0.574 -> 0.523, C 0.161 -> 0.160",
+   "the blocks did not lower B's write cost: B 0.523 against 0.482 with the rows layout and wr_noc2 (queue136), and 0.618 against 0.569 with one NOC; full - probe 16 is 0.168 ms (0.144 before)"
+  ]
+ }
+}

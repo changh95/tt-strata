@@ -21,6 +21,9 @@ against 50-60 for the demo with MTP 4 (docs/tt/evidence/p1-r6-bringup-2026-12-03
 of its own, the demo decode with MTP 4 as before. Since 2026-12-03 (owner: serve with MTP on) the resident MTP decode (`--decode
 resident-mtp`, K = 1, KCB 40) is the default where its own records (`pack-<tier>-resident-mtp-greedy-records.jsonl`) are there too: output
 141 / 130 / 109 tok/s at 1K / 4K / 32K against 127 / 115 / 101 for the resident decode without MTP (prompt -4 to -6%).
+`--prefill-moe slab` (P1 RP1, off by default): the engine's switch for tt-strata's slab MoE in every prefill slab (docs/tt/prefill-rp1-slab-moe.md
+§18). It changes the prompt state (other summation order, LoFi with a compensation), so the replay uses the slab path's own records
+(`pack-<tier>[-<decode>]-slabmoe-greedy-records.jsonl`, then required) when they exist, else the decode path's records, only reported.
 """
 from __future__ import annotations
 
@@ -69,11 +72,11 @@ def patched_tree_default(tree: Path | None = None) -> Path | None:
     return tree if (tree / "ttnn" / "ttnn" / "_ttnn.so").exists() and (tree / "python_env").exists() else None
 
 
-def pack_records_default(tier: str, data: Path | None = None, decode: str = "demo") -> Path | None:
+def pack_records_default(tier: str, data: Path | None = None, decode: str = "demo", prefill_moe: str = "demo") -> Path | None:
     """`<data>/ref/pack-<tier>-greedy-records.jsonl`, the pack's start-up replay records, if made (G5 for a pack); with the resident decode
     `pack-<tier>-resident-greedy-records.jsonl`, the resident path's own (tt/tools/pack_records.py with `--decode resident`); with resident-mtp
     (P1 R7, ADR-018: MTP-on has records of its own) `pack-<tier>-resident-mtp-greedy-records.jsonl`."""
-    suffix = {"resident": "-resident", "resident-mtp": "-resident-mtp"}.get(decode, "")
+    suffix = {"resident": "-resident", "resident-mtp": "-resident-mtp"}.get(decode, "") + ("-slabmoe" if prefill_moe == "slab" else "")
     path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}{suffix}-greedy-records.jsonl"
     return path if path.is_file() else None
 
@@ -82,7 +85,7 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           allocated_context: int = 32768, log: str | None = None, ready_s: int = 3600, cpus: str | None = None,
           mtp: int | None = None, prefill_slab: int | str | None = 2048, prefill_event_rows: int | None = None, pack: str | None = None,
           pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None, tt_metal: str | None = None,
-          demo_env: dict[str, str] | None = None, decode: str = "demo", resident_kcb_kb: int | None = None) -> dict:
+          demo_env: dict[str, str] | None = None, decode: str = "demo", resident_kcb_kb: int | None = None, prefill_moe: str = "demo") -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -106,6 +109,10 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
                             ("--resident-kcb-kb", resident_kcb_kb if decode in ("resident", "resident-mtp") else None)):
             if value is not None:
                 args += [flag, str(value)]
+        if prefill_moe != "demo":
+            if not prefill_slab:
+                raise SystemExit("--prefill-moe slab replaces the MoE of prefill slabs: it needs --prefill-slab")
+            args += ["--prefill-moe", prefill_moe]
     return {
         "engine": "strata",
         "exe": str(REPO / "tt" / "engine" / "strata-tt-engine"),
@@ -151,6 +158,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--demo-levers", choices=("on", "off"), help="the demo's prefill switches (DEMO_LEVERS); default on with the patched tree, "
                                                                  "off with the pinned tree (it has none of them)")
     p.add_argument("--prefill-event-rows", type=int, help="prefill rows between host syncs (engine default 32; 0 = the demo's cadence)")
+    p.add_argument("--prefill-moe", choices=("demo", "slab"), default="demo",
+                   help="the routed experts of the prefill slabs: the demo's (default) or tt-strata's slab MoE (P1 RP1; needs the patched tree with "
+                        "tt/patches/p1-slab-moe); with slab the replay records are the slab path's own when made, else reported only")
     p.add_argument("--pack", default=str(DEFAULT_PACK) if DEFAULT_PACK.is_dir() else None,
                    help="directory of a Strata pack's GGUF shards (the weights; the checkpoint stays for MTP); default: Strata's recommended pack "
                         "(owner 2026-12-02) when it is on disk; 'none' = the original checkpoint")
@@ -178,6 +188,15 @@ def main(argv: list[str] | None = None) -> int:
             ns.decode = "resident" if ns.resident_kcb_kb is not None or (checked and ns.mtp is None) else "demo"
     if ns.decode == "resident-mtp" and ns.resident_kcb_kb is None:
         ns.resident_kcb_kb = RESIDENT_MTP_KCB_KB
+    if ns.prefill_moe == "slab":
+        if not ns.tt_metal:
+            p.error("--prefill-moe slab needs the patched tree (the demo hook of tt/patches/p1-slab-moe)")
+        if ns.pack and not ns.replay_records:                    # the slab path's own records, else the decode path's, only reported
+            own = pack_records_default(ns.pack_tier, decode=ns.decode, prefill_moe="slab")
+            if own is not None:
+                ns.replay_records, ns.replay_gate = str(own), ns.replay_gate or "require"
+            else:
+                ns.replay_gate = ns.replay_gate or "report"
     if ns.pack and not ns.replay_records:                        # a pack's own start-up records when they exist (tt/tools/pack_records.py)
         resident = pack_records_default(ns.pack_tier, decode=ns.decode) if ns.decode in ("resident", "resident-mtp") else None
         if resident is not None:                                  # the resident path's records: G5 requires them (determinism + quality)
@@ -208,7 +227,7 @@ def main(argv: list[str] | None = None) -> int:
                 absolute(ns.log) if ns.log else None, cpus=ns.cpus, mtp=ns.mtp or None, prefill_slab=ns.prefill_slab, prefill_event_rows=ns.prefill_event_rows,
                 pack=absolute(ns.pack) if ns.pack else None, pack_tier=ns.pack_tier, replay_gate=ns.replay_gate,
                 replay_records=absolute(ns.replay_records) if ns.replay_records else None, tt_metal=absolute(ns.tt_metal) if ns.tt_metal else None,
-                demo_env=dict(DEMO_LEVERS) if levers else None, decode=ns.decode, resident_kcb_kb=ns.resident_kcb_kb)
+                demo_env=dict(DEMO_LEVERS) if levers else None, decode=ns.decode, resident_kcb_kb=ns.resident_kcb_kb, prefill_moe=ns.prefill_moe)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

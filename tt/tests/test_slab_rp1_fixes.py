@@ -192,9 +192,9 @@ def test_the_programs_carry_the_knobs(monkeypatch):
         moe.upload()
         moe.run(x, w01, w2)
         (pa,), (pb,), (pc,) = t.calls[0][1].values(), t.calls[1][1].values(), t.calls[2][1].values()
-        for k in pc.kernels:                                        # phase C: its own two-NOC switches, off by default
+        for k in pc.kernels:                                        # phase C: its own two-NOC switches, on by default (queue140, §18)
             named = dict(k.named_compile_time_args)
-            assert (named["c_rd2"], named["c_wr2"]) == (0, 0) and "rd_mode" not in named and "wr_noc2" not in named
+            assert (named["c_rd2"], named["c_wr2"]) == (1, 1) and "rd_mode" not in named and "wr_noc2" not in named
         for program, phase in ((pa, "a"), (pb, "b")):
             for k in program.kernels:
                 named = dict(k.named_compile_time_args)

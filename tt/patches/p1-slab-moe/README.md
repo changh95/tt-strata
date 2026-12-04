@@ -20,7 +20,8 @@ Users of the switch:
 - `tt/tools/slab_check.py moe` sets `QWEN38_SLAB_MOE=slab.moe_tap:routed_partial`: the demo's own stream still runs; the tap copies one
   layer's inputs and partial for the check (`tt/slab/moe_tap.py`).
 - The serving drop-in is `slab.moe:routed_partial` (tt/slab/moe.py): the dispatch on the device, then the three phases, all enqueued,
-  so it runs inside the slab trace (docs/tt/prefill-rp1-slab-moe.md §10). Serve it only after `slab_check moe` passes.
+  so it runs inside the slab trace (docs/tt/prefill-rp1-slab-moe.md §10, §18). The engine's `--prefill-moe slab` sets it
+  (tt/engine/engine_main.py; `tt/serve/make_run_config.py --prefill-moe slab`); default off.
 
 No-device test: `tests/test_slab_moe_hook_no_device.py` (5 tests: the switch; both slab forms take it, a long chunk does not; the
 function can call the demo's stream; the contract on the returned partial and the marking), with the demo's `run_demo_tests.sh`. The demo's

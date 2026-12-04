@@ -81,6 +81,18 @@ def chain_options(ns) -> dict:
     }
 
 
+def prefill_moe_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
+    """INFO pairs of the prefill slabs' MoE: `prefill_moe` = the QWEN38_SLAB_MOE function or "demo"; with tt-strata's slab MoE also its calls
+    so far (the warm passes and the slab captures: 0 would mean the hook never ran) and the forms it built (tt/slab/moe.py STATS)."""
+    entry = environ.get("QWEN38_SLAB_MOE") or "demo"
+    out = {"prefill_moe": entry}
+    slab = modules.get("slab.moe")
+    if entry != "demo" and slab is not None and hasattr(slab, "STATS"):
+        out["prefill_moe_calls"] = str(slab.STATS["calls"])
+        out["prefill_moe_forms"] = "/".join(str(r) for r in slab.STATS["forms"]) or "none"
+    return out
+
+
 def decode_mode(ns) -> str:
     """`--decode`: "demo" (the demo's own decode traces), "resident" (the resident engine decodes, R6) or "resident-idle" (built, unused)."""
     mode = getattr(ns, "decode", None) or "demo"
@@ -334,7 +346,7 @@ class DeviceRuntime:
         summary = f"{sum(1 for p in replay['prompts'] if p.get('divergence_index') is None)}/{len(replay['prompts'])} records identical"
         replay = dict(replay, summary=summary)
         info = {"profile": ns.hardware_profile, "weights": source or "checkpoint", "tt_metal": paths.TT_METAL.name, "replay": "pass" if replay["gate_pass"] else "FAIL",
-                "replay_records": summary}
+                "replay_records": summary, **prefill_moe_info()}
         if resident_cls is not None:
             info.update(engine_resident.info_pairs(getattr(ns, "resident_kcb_kb", None) or engine_resident.default_kcb_kb(mode), os.environ,
                                                    getattr(built["resident"], "info", None), decode=mode))

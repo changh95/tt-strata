@@ -22,6 +22,11 @@ import paths  # noqa: E402
 
 
 SLAB_ROWS = (512, 1024, 1536, 2048)  # the slab row counts the demo's MoE serves (multiples of its 512-row reduce block)
+# --prefill-moe slab (P1 RP1): every prefill slab's routed experts by tt-strata's slab MoE (tt/slab/moe.py routed_partial) through the
+# demo's hook (tt/patches/p1-slab-moe: ttnn/moe.py slab_moe_hook reads QWEN38_SLAB_MOE=module:function at each slab's MoE call)
+SLAB_MOE_ENV = "QWEN38_SLAB_MOE"
+SLAB_MOE_ENTRY = "slab.moe:routed_partial"
+DEMO_MOE_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/moe.py")
 
 
 def prefill_slab_arg(text: str) -> int | tuple[int, ...]:
@@ -70,6 +75,9 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--resident-kcb-kb", type=int, default=None, metavar="N",
                    help="--decode resident(-idle): N KB more kernel config buffer for the resident (RESIDENT_KCB_EXTRA_KB) and N KB less worker L1 for the demo "
                         "(QWEN38_WORKER_L1_SIZE): one value for both engines; default 32, resident-mtp 48")
+    d.add_argument("--prefill-moe", choices=("demo", "slab"), default="demo",
+                   help="the routed experts of every prefill slab: the demo's moe_compute stream, or tt-strata's slab MoE (tt/slab/moe.py; P1 RP1, "
+                        "docs/tt/prefill-rp1-slab-moe.md §18) through the demo's hook (needs tt/patches/p1-slab-moe and --prefill-slab)")
     d.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own, next to the demo's hardware_profiles.py)")
     d.add_argument("--score", help="instead of serving: teacher-force the items of this file (quality set or JSONL, see tt/ref/ref_a.py) and write the quality TSV")
     d.add_argument("--score-out", help="TSV path for --score (Ref A's format: tools/quant_quality.py compare reads it)")
@@ -170,6 +178,8 @@ def demo_environment(ns: argparse.Namespace) -> None:
         sys.path.insert(0, entry)
     # and no pinned uploads: a pin of the checkpoint's file mapping can loop in the kernel where no signal but SIGKILL ends it (docs/incidents/2026-12-02.md)
     os.environ[demo_env.PIN_LIMIT_VAR] = e[demo_env.PIN_LIMIT_VAR]
+    if getattr(ns, "prefill_moe", "demo") == "slab":
+        apply_slab_moe_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     # and --decode resident's variables from one N, plus RESIDENT_QSA_INPLACE=1 (tt/engine/engine_resident.py): read at import by the resident, at the mesh open by the demo
     if getattr(ns, "decode", "demo") in ("resident", "resident-idle", "resident-mtp"):
         import engine_resident
@@ -177,6 +187,24 @@ def demo_environment(ns: argparse.Namespace) -> None:
             engine_resident.apply_resident_env(os.environ, ns.resident_kcb_kb, ns.decode)
         except engine_resident.ResidentConfigError as err:
             raise SystemExit(f"strata-tt-engine: {err}") from None
+
+
+def apply_slab_moe_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
+    """--prefill-moe slab: QWEN38_SLAB_MOE names tt/slab/moe.py's routed_partial, and tt/ goes on sys.path (last: nothing of the demo's is
+    shadowed) so the demo's hook imports it. Refused without slabs (the hook runs only for a slab), without the hook in the demo tree, or
+    when the environment already names another function."""
+    if not getattr(ns, "prefill_slab", None):
+        raise SystemExit("strata-tt-engine: --prefill-moe slab replaces the MoE of prefill slabs: give --prefill-slab")
+    moe_py = tt_metal / DEMO_MOE_PY
+    if "def slab_moe_hook" not in (moe_py.read_text() if moe_py.is_file() else ""):
+        raise SystemExit(f"strata-tt-engine: --prefill-moe slab needs the demo hook (tt/patches/p1-slab-moe) in {tt_metal}")
+    have = environ.get(SLAB_MOE_ENV)
+    if have not in (None, "", SLAB_MOE_ENTRY):
+        raise SystemExit(f"strata-tt-engine: --prefill-moe slab sets {SLAB_MOE_ENV}={SLAB_MOE_ENTRY}; the environment already holds {have!r}")
+    environ[SLAB_MOE_ENV] = SLAB_MOE_ENTRY
+    tt_dir = str(HERE.parent)
+    if tt_dir not in sys.path:
+        sys.path.append(tt_dir)
 
 
 def run_score(ns: argparse.Namespace, backend, log) -> int:
