@@ -222,6 +222,7 @@ def test_the_qsa_verdicts_are_rp1s_rule():
                   "ours_vs_demo": [f(0.9959, 0.09)] * 4}
     v = S.qsa_verdicts(rep, ["p0", "last"])
     assert v["verdict_accuracy"]["pass"] and v["verdict_kernel"]["pass"] and not v["verdict_vs_demo"]["pass"]
+    assert not v["verdict_kernel"]["via_demo"]                                          # near the oracle on every chip
     rep["last"]["ours_vs_oracle"] = [f(0.95, 0.3)] * 4                                   # far from the oracle and the demo: the stop
     rep["last"]["ours_vs_demo"] = [f(0.95, 0.3)] * 4
     assert not S.qsa_verdicts(rep, ["p0", "last"])["verdict_kernel"]["pass"]
@@ -230,7 +231,9 @@ def test_the_qsa_verdicts_are_rp1s_rule():
     rep["last"]["ours_vs_demo"] = [f(0.9995, 0.032)] * 4
     rep["last"]["demo_vs_oracle"] = [f(0.9966, 0.082)] * 4
     v = S.qsa_verdicts(rep, ["p0", "last"])
-    assert v["verdict_kernel"]["pass"] and v["verdict_accuracy"]["pass"]
+    assert v["verdict_kernel"]["pass"] and v["verdict_kernel"]["via_demo"] and v["verdict_accuracy"]["pass"]
+    rep["last"]["ours_vs_demo"] = [f(0.9995, 0.06)] * 4                                  # close in PCC but past the rel bar: the stop
+    assert not S.qsa_verdicts(rep, ["p0", "last"])["verdict_kernel"]["pass"]
     rep.update(real)
     rep["last"]["also"]["3:4"]["vs_demo"] = [f(0.99, 0.1)] * 4                              # the other shape wrong: only its verdicts
     v = S.qsa_verdicts(rep, ["p0", "last"])

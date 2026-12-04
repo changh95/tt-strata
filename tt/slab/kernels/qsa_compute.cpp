@@ -17,7 +17,9 @@
 // reconfig_full_operand reconfig_data_format.h:240; compute_kernel_lib::DEST_AUTO_LIMIT ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp.
 // Named compile-time args: QH (heads per item), DHt (Q/K head dim in tiles), vDHt, Skt (key tiles per chunk), qsb, scale_fp32 (the
 // softmax scale's fp32 bits, applied inside exp as sparse_sdpa does), k_off_16b (the K field's offset in a gathered row, 16 B units).
-// probe (timing only; 0 everywhere else): bit 4 passes every page through without math (the reader's bits are in qsa_reader.cpp).
+// probe (timing only; 0 everywhere else): bit 4 passes every page through without math; bit 32 no mask add, bit 64 no tilize (the K
+// and V pages pushed as they are), bit 128 no Q K^T and no P V matmuls: what each part of a chunk costs (the reader's and the writer's
+// bits are in qsa_reader.cpp and qsa_writer.cpp). The values are then wrong.
 // Runtime args: 0 the item count.
 #include <cstdint>
 
@@ -44,6 +46,7 @@ constexpr uint32_t qsb = get_named_compile_time_arg_val("qsb");
 constexpr uint32_t scale_fp32 = get_named_compile_time_arg_val("scale_fp32");
 constexpr uint32_t k_off_16b = get_named_compile_time_arg_val("k_off_16b");
 constexpr uint32_t probe = get_named_compile_time_arg_val("probe");
+constexpr bool kMaskAdd = (probe & 32) == 0, kTilize = (probe & 64) == 0, kMatmuls = (probe & 128) == 0;
 constexpr uint32_t row_ct = DHt + vDHt;          // a gathered row's width in tiles: [V | K]
 constexpr uint32_t Sqt = QH;                     // query tile-rows: one per head
 constexpr uint32_t q_groups = Sqt / qsb;
@@ -112,8 +115,15 @@ void kernel_main() {
             // K and V of the chunk's Skt x 32 gathered rows: [V(vDHt tiles) | K(DHt tiles)] per row
             for (uint32_t rt = 0; rt < Skt; ++rt) {
                 kv_cb.wait_front(tt::constants::TILE_HEIGHT);
-                tilize_field<cb_kv_rm, cb_k, row_ct, DHt, k_off_16b>();
-                tilize_field<cb_kv_rm, cb_v, row_ct, vDHt, 0>();
+                if constexpr (kTilize) {
+                    tilize_field<cb_kv_rm, cb_k, row_ct, DHt, k_off_16b>();
+                    tilize_field<cb_kv_rm, cb_v, row_ct, vDHt, 0>();
+                } else {
+                    k_in_cb.reserve_back(DHt);
+                    k_in_cb.push_back(DHt);
+                    v_in_cb.reserve_back(vDHt);
+                    v_in_cb.push_back(vDHt);
+                }
                 kv_cb.pop_front(tt::constants::TILE_HEIGHT);
             }
             reconfig_full_operand(cb_k, cb_q);
@@ -137,7 +147,7 @@ void kernel_main() {
                 // ===== scores = Q K^T (sparse_sdpa_compute.cpp:337-355) =====
                 mm_no_mop_init_short(cb_q, cb_k, /*transpose=*/true, 1, qsb, DHt);
                 configure_row_pack_width(cb_qk, 1);
-                for (uint32_t kt = 0; kt < Skt; ++kt) {
+                for (uint32_t kt = 0; kt < Skt && kMatmuls; ++kt) {
                     blocked_matmul_and_pack<true, /*in1_stride=*/1, /*out_num_cols=*/KT_stride>(
                         cb_q, cb_k, cb_qk, row_base * DHt, kt * DHt, qg, kt, 1, qsb, DHt, DHt, true);
                 }
@@ -146,20 +156,22 @@ void kernel_main() {
                 // ===== + mask (the row-dependent tile of each key tile, the same for every head) =====
                 reconfig_data_format(cb_qk, cb_mask);
                 qk_cb.wait_front((qg + 1) * qsb * KT_stride);
-                add_init(cb_qk, cb_mask);
-                configure_single_tile_pack(cb_qk);
-                for (uint32_t r = 0; r < qsb; ++r) {
-                    for (uint32_t t = 0; t < Skt; ++t) {
-                        const uint32_t s = (row_base + r) * KT_stride + t;
-                        tile_regs_acquire();
-                        add_tiles(cb_qk, cb_mask, s, t, 0);
-                        tile_regs_commit();
-                        tile_regs_wait();
-                        pack_tile<true>(0, cb_qk, s);
-                        tile_regs_release();
+                if constexpr (kMaskAdd) {
+                    add_init(cb_qk, cb_mask);
+                    configure_single_tile_pack(cb_qk);
+                    for (uint32_t r = 0; r < qsb; ++r) {
+                        for (uint32_t t = 0; t < Skt; ++t) {
+                            const uint32_t s = (row_base + r) * KT_stride + t;
+                            tile_regs_acquire();
+                            add_tiles(cb_qk, cb_mask, s, t, 0);
+                            tile_regs_commit();
+                            tile_regs_wait();
+                            pack_tile<true>(0, cb_qk, s);
+                            tile_regs_release();
+                        }
                     }
+                    pack_to_unpack_sync();
                 }
-                pack_to_unpack_sync();
                 reconfig_data_format(cb_qk, cb_scale);
 
                 // ===== running row max, exp, partial row sums (sparse_sdpa_compute.cpp:398-427) =====
@@ -178,7 +190,7 @@ void kernel_main() {
                 reconfig_data_format(cb_v, cb_qk);
                 mm_no_mop_init_short(cb_qk, cb_v, /*transpose=*/false, 1, qsb, Skt);
                 configure_row_pack_width(out_cur.get_cb_id(), 1);
-                for (uint32_t vd = 0; vd < vDHt; ++vd) {
+                for (uint32_t vd = 0; vd < vDHt && kMatmuls; ++vd) {
                     blocked_matmul_and_pack<false, /*in1_stride=*/vDHt, /*out_num_cols=*/vDHt>(
                         cb_qk, cb_v, out_cur.get_cb_id(), row_base * Skt, vd, qg, vd, 1, qsb, Skt, KT_stride, true);
                 }

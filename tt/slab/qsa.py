@@ -33,7 +33,8 @@ CTRL_PAGE = 64
 DST_TILES_FP32 = 4                 # DEST tiles with an fp32 DEST, half sync (sparse_sdpa_program_factory.cpp:296-306)
 FIDELITIES = ("LoFi", "HiFi2", "HiFi3", "HiFi4")
 PROBE_NO_GATHER, PROBE_NO_MASKS, PROBE_NO_MATH, PROBE_ONE_CHUNK, PROBE_NO_MARK = 1, 2, 4, 8, 16    # kernels/qsa_{reader,writer,compute}
-PROBE_ALL = 31
+PROBE_NO_MASK_ADD, PROBE_NO_TILIZE, PROBE_NO_MATMULS = 32, 64, 128                                  # kernels/qsa_compute.cpp
+PROBE_ALL = 255
 KV_DEPTHS = (2, 3)                 # chunks the gathered rows, the masks and the columns can hold ahead of the compute
 SKT_MAX = 8                        # a chunk's gather: skt * 16 reads per NOC under one transaction id, at most 128 (qsa_reader.cpp)
 

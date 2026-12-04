@@ -65,8 +65,9 @@ near 30K = the slab at 30,208, trace 21; 12 backbone QSA layers, the MTP layer's
 
 Per chip and layer (L3, L23, L47 and the MTP layer), at P0 and near 30K: ours and the demo's rows on the same tapped inputs against the
 float64 oracle on the device's own inputs (softmax(Q K_sel^T / 16) V_sel over exactly each row's valid ids;
-`tt/slab/qsa_stats.py` `oracle`). The stop: verdict_kernel (per chip near the oracle, PCC >= 0.999 and rel <= 0.05, or near the
-demo, PCC(ours, demo) >= 0.999: a broken kernel is far from both) and ours bit-equal across repeats. The decision: verdict_accuracy, per chip rel(ours, oracle) <= rel(demo, oracle) and PCC(ours, oracle) >=
+`tt/slab/qsa_stats.py` `oracle`). The stop: verdict_kernel (per chip within the broken-kernel bar, PCC >= 0.999 and rel <= 0.05,
+against the oracle or against the demo's rows: a broken kernel fails both; a pass through the demo only is flagged, `via_demo`) and
+ours bit-equal across repeats. The decision: verdict_accuracy, per chip rel(ours, oracle) <= rel(demo, oracle) and PCC(ours, oracle) >=
 PCC(demo, oracle). Reported: verdict_vs_demo (PCC(ours, demo) >= 0.999) and verdict_vs_oracle (PCC >= 0.9999, rel <= 1e-2).
 RP1's verdict_accuracy also asked PCC(ours, demo) >= 0.999; it does not here: the demo's own QSA error dominates that number (rp3b-3:
 the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994-0.99997, rel 0.0077-0.0107; PCC(ours, demo) =
@@ -178,9 +179,22 @@ the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994
   0.0055-0.0090 (the demo's 0.027-0.072); P 512 ours 1.88 ms against the demo's 9.10, P 30,208 6.06 against 11.28. The MTP layer:
   P 512 1.88 against 9.10, P 30,208 5.11 against 11.30; ours and the demo both 5-8% from the oracle (ours rel 0.045-0.078, the demo
   0.053-0.082; PCC(ours, demo) 0.9995-0.9997), at P 512 as near 30K: not the chunk count but the bf16 scores before the exp on a
-  layer whose scores run large (both kernels keep them in bf16). verdict_accuracy passed on every chip (ours no further from the
+  layer whose scores run large (both kernels keep them in bf16). Why the MTP layer's run large: the q and k norms are zero-centred (the
+  checkpoint stores weight - 1, the demo adds 1, demo `ttnn/qsa.py:740-748`), and the MTP layer's stored values average 2.68 (3.68
+  applied) where layer 3's are 0.28 / 0.27, layer 23's 0.49, layer 47's 0.44 / 0.43: its scores are about 3.68^2 / 1.49^2 = 6x layer
+  23's, and a bf16 score's rounding grows with its size (ulp 1 at 128-256: an exp((s - m) / 16) off by up to 3%), as the measured 6-8x
+  (layer 23 0.0055-0.009, MTP 0.045-0.078) does. The oracle is right: every layer takes the same sparse_sdpa call, scale 256^-0.5, no
+  sink (`ttnn/qsa.py:6059-6068`). verdict_accuracy passed on every chip (ours no further from the
   oracle than the demo); the run stopped on the oracle-only verdict_kernel, now near the oracle or near the demo (section 5). A
   lever for the MTP layer, not taken yet: the scores in fp32 (cb_qk Float32: the exp then sees 10 mantissa bits instead of 7).
+- The next paragraph's reader and writer on the device (rp3d, queue157, 2026-12-04; committed 0a2d8bd1): outputs bit-identical to
+  rp3c's. qsa-synthetic far 6.86 -> 5.07 ms, p0 1.66 -> 1.53; depth 3 the same (5.07: the compute bounds it now). Per chunk at far:
+  full 36.6 us, the compute alone 36.0, the reader and the writer alone 31.3 (the gather 22.5); an item's fixed cost 1.04 ms, the
+  marking 0.73 of it (probe 24). Per layer, ours / the demo's (ms), at P 512 and P 30,208; ours' largest rel against the oracle / the
+  demo's: MTP 1.72 / 9.09, 4.37 / 11.30, 0.079 / 0.082 (verdict_kernel through the demo branch); 47 1.71 / 9.10, 5.00 / 11.29, 0.016 /
+  0.041; 3 1.71 / 9.11, 5.02 / 11.31, 0.011 / 0.091; 23 1.72 / 9.12, 5.15 / 11.28, 0.009 / 0.072: about -7.4 ms a layer early and -6.3
+  near 30K, about -95 / -80 ms a slab over the 12 QSA layers and the MTP layer's. Next: the compute's 36 us a chunk (probes 32 no mask
+  add, 64 no tilize, 128 no matmuls split it) and the marking's 0.7 ms an item.
 - The next reader and writer (the gather's slack, the masks' cost, the overlap): the writer, idle but for its output tiles, fills the
   mask tiles from the reader's per-chunk key columns (cb_cols: the key count, a last-chunk flag, the columns; the writer stays NOC
   write-only, the masks are local stores); the reader puts each 32-row group of a chunk under its own transaction id (ids 4 ..

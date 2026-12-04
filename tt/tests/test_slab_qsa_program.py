@@ -241,7 +241,7 @@ def test_the_probe_bits_reach_the_kernels_and_name_the_shape(qsa):
     assert by_role["reader"]["probe"] == 3 and by_role["compute"]["probe"] == 3 and prog.shape.key == "6:4:p3"
     assert SQ.QsaShape(rows=rows, allocated=T).key == "6:4"                       # the drop-in's shape: no probe
     with pytest.raises(ValueError, match="probe"):
-        SQ.SlabQsa(mesh, SQ.QsaShape(rows=rows, allocated=T, probe=32))
+        SQ.SlabQsa(mesh, SQ.QsaShape(rows=rows, allocated=T, probe=256))
     with pytest.raises(ValueError, match="kvd"):
         SQ.SlabQsa(mesh, SQ.QsaShape(rows=rows, allocated=T, kvd=4))
     d3 = SQ.QsaShape(rows=rows, allocated=T, kvd=3)
@@ -249,7 +249,7 @@ def test_the_probe_bits_reach_the_kernels_and_name_the_shape(qsa):
     sys.path.insert(0, str(TT / "tools"))
     import slab_check as S
     assert S.qsa_probes("8,4,3") == [8, 4, 3] and S.qsa_probes("") == []
-    for bad in ("0", "32", "-1"):
+    for bad in ("0", "256", "-1"):
         with pytest.raises(ValueError):
             S.qsa_probes(bad)
 

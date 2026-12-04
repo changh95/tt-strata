@@ -1065,21 +1065,23 @@ def verdict_accuracy_oracle(chips: list[dict]) -> dict:
 
 
 def verdict_kernel_qsa(chips: list[dict]) -> dict:
-    """The QSA stop (a broken kernel), per chip: our rows near the float64 oracle (PCC >= QSA_KERNEL_PCC, rel <= QSA_KERNEL_REL) or near
-    the demo's (PCC(ours, demo) >= DEMO_PCC). A wrong row, head, tile or key tile is far from both. Near the demo but not the oracle is
-    the bf16 scores' error on a layer whose scores run large (rp3c-mtp, 2026-12-04: ours and the demo rel 0.045-0.082 against the oracle,
-    PCC(ours, demo) 0.9995-0.9997; layers 3 and 23: ours rel 0.005-0.011): not a fault."""
+    """The QSA stop (a broken kernel), per chip: our rows within the broken-kernel bar against the float64 oracle (PCC >= QSA_KERNEL_PCC,
+    rel <= QSA_KERNEL_REL), or the same bar against the demo's rows (PCC(ours, demo) >= DEMO_PCC, rel <= QSA_KERNEL_REL). A wrong row,
+    head, tile or key tile fails both. `via_demo` names a pass through the demo branch only: the bf16 scores' error on a layer whose
+    scores run large (rp3c-mtp, 2026-12-04: the MTP layer's zero-centred q / k norms are 2.7 above 1 where the backbone's are 0.3-0.5,
+    its scores about 6x larger; ours and the demo rel 0.045-0.082 against the oracle, 0.023-0.032 against each other), reported."""
     rows, ok = [], True
     for c in chips:
         if not all(k in c and c[k].get("finite") for k in ("partial_vs_oracle", "vs_demo")):
             return {"pass": False, "why": "missing or not finite: needs the oracle and the demo's rows"}
         o, v = c["partial_vs_oracle"], c["vs_demo"]
         near_oracle = o["pcc"] >= QSA_KERNEL_PCC and o["rel"] <= QSA_KERNEL_REL
-        near_demo = v["pcc"] >= DEMO_PCC
+        near_demo = v["pcc"] >= DEMO_PCC and v["rel"] <= QSA_KERNEL_REL
         ok &= near_oracle or near_demo
         rows.append({"near_oracle": near_oracle, "near_demo": near_demo, "oracle_pcc": o["pcc"], "oracle_rel": o["rel"],
-                     "vs_demo_pcc": v["pcc"]})
-    return {"pass": ok and bool(rows), "chips": rows, "pcc_min": QSA_KERNEL_PCC, "rel_max": QSA_KERNEL_REL, "vs_demo_pcc_min": DEMO_PCC}
+                     "vs_demo_pcc": v["pcc"], "vs_demo_rel": v["rel"]})
+    return {"pass": ok and bool(rows), "via_demo": bool(rows) and any(not r["near_oracle"] for r in rows), "chips": rows,
+            "pcc_min": QSA_KERNEL_PCC, "rel_max": QSA_KERNEL_REL, "vs_demo_pcc_min": DEMO_PCC}
 
 
 def qsa_verdicts(report: dict, names: list) -> dict:
@@ -1217,7 +1219,7 @@ def run_qsa_shape(ttnn, mesh, query, indices, cache, shape, reps: int, log, guar
 
 def qsa_probes(spec: str) -> list[int]:
     """--qsa-probes: "8,4,3": tt/slab/qsa.py PROBE_* bit sets (1 no gather, 2 no masks, 4 no math, 8 one chunk an item, 16 no
-    marking), each nonzero."""
+    marking, 32 no mask add, 64 no tilize, 128 no matmuls), each nonzero."""
     from slab.qsa import PROBE_ALL
     out = [int(p) for p in spec.split(",") if p]
     if any(not 0 < p <= PROBE_ALL for p in out):
@@ -1391,8 +1393,8 @@ def main(argv: list[str]) -> int:
                     help="qsa, qsa-synthetic: other shapes of our kernel, qh:skt[:fidelity][:dN],..., checked and timed too")
     ap.add_argument("--qsa-far", type=int, default=12288, help="qsa-synthetic: the far slab's position (512 random blocks a row)")
     ap.add_argument("--qsa-probes", default="",
-                    help="qsa-synthetic: timing-only variants of the main shape, probe bit sets 1..31 (1 no gather, 2 no masks, 4 no "
-                         "math, 8 one chunk an item, 16 no marking), e.g. 8,24,6,4,3,2,7")
+                    help="qsa-synthetic: timing-only variants of the main shape, probe bit sets 1..255 (1 no gather, 2 no masks, 4 no "
+                         "math, 8 one chunk an item, 16 no marking, 32 no mask add, 64 no tilize, 128 no matmuls), e.g. 8,24,6,4,3,32,64,128")
     ap.add_argument("--no-oracle", action="store_true", help="moe: skip the float32 oracle and the model (reads back the layer's experts)")
     ap.add_argument("--also-mt-a", default="4", help="moe: other --mt-a values to check against the demo and time after the main check")
     ap.add_argument("--dispatch", default="device", choices=("device", "host"),
