@@ -27,6 +27,15 @@ the time from the wait's return to the TAIL enqueue; if it is longer than HEAD, 
      for its peers.
    - The demo server and the engine refuse these variables. Only this tool may pass them, by setting `STRATA_ENGINE_PROFILE=1`
      (`tt/engine/engine_demo.py`); a run-config never sets it.
+   - Disk (2026-12-04, RP0 D1c: 342 GB in 27 minutes with a drain before every slab replay):
+     - Every read also appends one line per marker to the raw `<dir>/.logs/profile_log_device.csv` (M/tt_metal/impl/profiler/profiler.cpp:
+       1200-1222, written at every mid-run dump, :2518 and :2634-2647). That is gigabytes per 2048 slab per chip.
+     - The tool turns the raw log off with `TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES=1` (M/tt_metal/llrt/rtoptions.cpp:1364-1373, gate at
+       profiler.cpp:2637). The per-op report is written apart from it (profiler.cpp:2474-2475, profiler_analysis.cpp:483) and stays.
+       `--raw-log` keeps the raw log.
+     - Every read is bounded: past `--profiler-max-gb` (20) in the profiler directory, or under `--min-free-gb` (50) on its disk, the
+       tool stops the request and exits 5.
+     - `--drain-replays A-B` drains only around those replays of each request; the report's `profiler.replays` lists them all.
 
 ## Running it
 Demo python, cores 1-7 and 9-15, nothing else on the chips, under the thermal log:

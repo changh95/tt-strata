@@ -23,6 +23,20 @@ Run it with the demo's python, on cores 1-7 and 9-15, with nothing else on the c
   summary names the incomplete sessions and the ops no session holds (gaps in the call-count stride). `--from-csv` redoes the device
   analysis and the dump on DIR's saved CSV and report, without opening the chips.
 The engine refuses the profiler variables; this tool sets `STRATA_ENGINE_PROFILE=1`, the only way past that check (tt/engine/engine_demo.py).
+
+Disk (after RP0 D1c, 2026-12-04: tt-metal's raw device log grew to 342 GB in 27 minutes with a drain before every replay):
+- Every read appends the markers it took off the device, one CSV line per marker, to the raw `profile_log_device.csv` (profiler.cpp:1200-1222
+  opens it in append mode; :2518 and :2634-2647 write it at every mid-run dump; :2524 then clears the markers). A 2048 slab is about 12.8K
+  ops x 110 cores x 5 RISC-Vs of markers per chip: gigabytes per slab. The per-op report `cpp_device_perf_report.csv`, which this tool and
+  tt/tools/prefill_blocks.py read, is a separate, small file (one row per op per chip; profiler.cpp:2474-2475, profiler_analysis.cpp:483,
+  :664-667).
+- So the raw log is off by default: `TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES=1` (tt_metal/llrt/rtoptions.cpp:1364-1373; the only gate is in
+  writeDeviceResultsToFiles, profiler.cpp:2637; the report is not gated, as tt-metal's own tests/ttnn/profiling/test_get_perf_data.py:20-25
+  runs it). `--raw-log` turns it back on.
+- A hard bound (ProfilerGuard): after every read, the profiler directory's size and the file system's free space; past `--profiler-max-gb`
+  (20) or under `--min-free-gb` (50) the read raises, the request stops, and the report says why (exit 5).
+- `--drain-replays A-B` drains before only those prefill trace replays of each request (0-based); the report lists every replay
+  (`profiler.replays`: request, index, trace, drained), so a rerun can pick the window.
 """
 from __future__ import annotations
 
@@ -31,6 +45,7 @@ import csv
 import json
 import os
 import re
+import shutil
 import statistics
 import sys
 import time
@@ -45,23 +60,97 @@ CCL = ("AllGather", "ReduceScatter", "AllReduce", "AllToAll", "Fabric", "Ccl", "
 STEPS = ("read_token_row_nonblocking", "record_event", "execute_head", "event_synchronize", "pending_value", "refresh_ple_row", "execute_tail")
 
 
-def profiler_env(out: Path, programs: int) -> dict[str, str]:
-    return {"TT_METAL_DEVICE_PROFILER": "1", "TT_METAL_PROFILER_CPP_POST_PROCESS": "1", "TT_METAL_PROFILER_MID_RUN_DUMP": "1", "TTNN_OP_PROFILER": "1",
-            "TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT": str(programs), "TT_METAL_PROFILER_DISABLE_PUSH_TO_TRACY": "1",
-            "TT_METAL_PROFILER_DIR": str(out / "profiler"), "STRATA_ENGINE_PROFILE": "1"}
+def profiler_env(out: Path, programs: int, raw_log: bool = False) -> dict[str, str]:
+    env = {"TT_METAL_DEVICE_PROFILER": "1", "TT_METAL_PROFILER_CPP_POST_PROCESS": "1", "TT_METAL_PROFILER_MID_RUN_DUMP": "1", "TTNN_OP_PROFILER": "1",
+           "TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT": str(programs), "TT_METAL_PROFILER_DISABLE_PUSH_TO_TRACY": "1",
+           "TT_METAL_PROFILER_DIR": str(out / "profiler"), "STRATA_ENGINE_PROFILE": "1"}
+    if not raw_log:
+        env["TT_METAL_PROFILER_DISABLE_DUMP_TO_FILES"] = "1"     # no raw profile_log_device.csv; the per-op report stays (docstring)
+    return env
 
 
-def drain_before_replays(ttnn, driver_cls) -> None:
+class ProfilerOverflow(RuntimeError):
+    """The profiler directory grew past its bound, or the disk is nearly full: the run stops."""
+
+
+def dir_bytes(root: Path) -> int:
+    total = 0
+    for dirpath, _dirs, files in os.walk(root):
+        for f in files:
+            try:
+                total += os.stat(os.path.join(dirpath, f)).st_size
+            except OSError:
+                pass
+    return total
+
+
+class ProfilerGuard:
+    """Every read of the device profiler goes through `read`: it reads (ttnn.ReadDeviceProfiler), then checks the profiler directory's
+    size and the free space of its file system, and raises ProfilerOverflow past `max_gb` or under `min_free_gb`. The raw log, when on, is
+    written by a thread pool after the read returns (profiler.cpp:2518), so a check can see the previous read's growth: the bound holds to
+    one read's worth."""
+
+    def __init__(self, ttnn, root: Path, max_gb: float, min_free_gb: float, log=print):
+        self.ttnn, self.root, self.max_bytes, self.min_free = ttnn, root, max_gb * 1e9, min_free_gb * 1e9
+        self.log, self.reads, self.peak, self.stopped = log, 0, 0, None
+
+    def check(self, why: str) -> None:
+        size = dir_bytes(self.root) if self.root.exists() else 0
+        free = shutil.disk_usage(self.root if self.root.exists() else self.root.parent).free
+        self.peak = max(self.peak, size)
+        if size > self.max_bytes or free < self.min_free:
+            self.stopped = (f"after {why} (read {self.reads}): the profiler directory holds {size / 1e9:.1f} GB (bound {self.max_bytes / 1e9:.0f}), "
+                            f"{free / 1e9:.0f} GB free (bound {self.min_free / 1e9:.0f})")
+            self.log(f"PROFILER GUARD: {self.stopped}; stopping")
+            raise ProfilerOverflow(self.stopped)
+
+    def read(self, mesh, why: str) -> None:
+        if self.stopped:
+            raise ProfilerOverflow(self.stopped)
+        self.ttnn.ReadDeviceProfiler(mesh)
+        self.reads += 1
+        self.check(why)
+
+    def summary(self) -> dict:
+        return {"reads": self.reads, "peak_gb": round(self.peak / 1e9, 3), "max_gb": self.max_bytes / 1e9, "min_free_gb": self.min_free / 1e9,
+                "stopped": self.stopped}
+
+
+def parse_window(spec: str | None) -> tuple[int, int] | None:
+    """`A-B` -> (A, B), inclusive; None or `all` -> None (every replay)."""
+    if not spec or spec == "all":
+        return None
+    a, _, b = spec.partition("-")
+    lo, hi = int(a), int(b or a)
+    if lo < 0 or hi < lo:
+        raise ValueError(f"--drain-replays {spec!r}: want A-B with 0 <= A <= B")
+    return lo, hi
+
+
+def drain_before_replays(ttnn, driver_cls, guard: ProfilerGuard | None = None, window: tuple[int, int] | None = None,
+                         log: list | None = None, request=lambda: 0) -> None:
     """Make the prefill driver (the demo's Qwen38ChunkPrefill, tools/qwen38_prefill_driver.py:462 `_replay_trace`) synchronize and read
     the device profiler before every trace replay, so each slab's ops fit the profiler's buffers by themselves (a 2048 slab is about
     12.8K ops; without this the driver replays every slab of a long prompt before the next progress call drains, and the buffers keep
     only the first few slabs). It serializes the host's one-slab-ahead prepare with the device: kernel times are unchanged, wall times
-    are not."""
+    are not. With `window` (A, B) only the replays A..B of each request (0-based, counted per `request()`) are drained; the others fill the
+    buffers (and drop ops) as without the drain. `log` collects (request, index, trace, drained) per replay. Reads go through `guard`."""
     replay = driver_cls._replay_trace
+    count: dict = {}
 
     def drained(self, trace_id, *, blocking):
-        ttnn.synchronize_device(self.mesh)
-        ttnn.ReadDeviceProfiler(self.mesh)
+        req = request()
+        i = count.get(req, 0)
+        count[req] = i + 1
+        drain = window is None or window[0] <= i <= window[1]
+        if log is not None:
+            log.append((req, i, trace_id, drain))
+        if drain:
+            ttnn.synchronize_device(self.mesh)
+            if guard is not None:
+                guard.read(self.mesh, f"replay {i} of request {req}")
+            else:
+                ttnn.ReadDeviceProfiler(self.mesh)
         return replay(self, trace_id, blocking=blocking)
     drained.__wrapped__ = replay
     driver_cls._replay_trace = drained
@@ -308,7 +397,14 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--drain-each-replay", action="store_true",
                     help="with --device-profiler: synchronize and read the device profiler before every prefill trace replay (drain_before_replays), "
                          "so every slab of a long prompt is captured whole (kernel times unchanged, wall times not)")
+    ap.add_argument("--drain-replays", default="all",
+                    help="with --drain-each-replay: only before replays A-B of each request (0-based; the report's profiler.replays lists them)")
+    ap.add_argument("--raw-log", action="store_true",
+                    help="with --device-profiler: keep tt-metal's raw profile_log_device.csv (one line per marker: gigabytes per slab)")
+    ap.add_argument("--profiler-max-gb", type=float, default=20.0, help="stop when the profiler directory exceeds this (ProfilerGuard)")
+    ap.add_argument("--min-free-gb", type=float, default=50.0, help="stop when the profiler directory's file system has less free space")
     ns = ap.parse_args(own)
+    window = parse_window(ns.drain_replays)
     out = Path(ns.out)
     out.mkdir(parents=True, exist_ok=True)
     if ns.from_csv:
@@ -320,7 +416,7 @@ def main(argv: list[str]) -> int:
     ens.hardware_profile = ens.hardware_profile or H.detect().name
     ens.checkpoint = ens.checkpoint or str(M.paths.CHECKPOINT)
     if ns.device_profiler:
-        for k, v in profiler_env(out, ns.programs).items():
+        for k, v in profiler_env(out, ns.programs, ns.raw_log).items():
             os.environ[k] = v
     M.pin_cpus(ens)
     M.demo_environment(ens)
@@ -395,16 +491,22 @@ def main(argv: list[str]) -> int:
                                  "after_driver_ms": round(r.prefill_seconds * 1e3 - wall, 3) if wall is not None else None})
             return r
         flow.run = run
+    import ttnn
+    guard = ProfilerGuard(ttnn, out / "profiler", ns.profiler_max_gb, ns.min_free_gb) if ns.device_profiler else None
+    replays: list = []
+    current = {"request": 0}
     if ns.drain_each_replay and ns.device_profiler:                    # P1 RP0 D1: one complete slab near 30K (after the start's own replays)
         import importlib as _importlib
-        import ttnn as _ttnn
-        drain_before_replays(_ttnn, _importlib.import_module(f"{M.paths.DEMO_PKG}.tools.qwen38_prefill_driver").Qwen38ChunkPrefill)
+        drain_before_replays(ttnn, _importlib.import_module(f"{M.paths.DEMO_PKG}.tools.qwen38_prefill_driver").Qwen38ChunkPrefill,
+                             guard, window, replays, lambda: current["request"])
     report["head_trace_ids"] = list(getattr(chain, "head_trace_ids", []) or [])
     report["tail_trace_ids"] = list(getattr(chain, "tail_trace_ids", []) or [])
 
-    import ttnn
-    if ns.device_profiler:
-        ttnn.ReadDeviceProfiler(chain.mesh)                  # drain the start-up programs (the replay)
+    if guard is not None:
+        try:
+            guard.read(chain.mesh, "the start-up")           # drain the start-up programs (the replay)
+        except ProfilerOverflow:
+            pass                                             # the loop below sees guard.stopped and runs no request
 
     class Hk:
         def __init__(self):
@@ -414,8 +516,8 @@ def main(argv: list[str]) -> int:
 
         def on_progress(self, done, total):
             self.progress.append((round(time.monotonic() - self.t0, 4), done, total))
-            if ns.drain_each_progress and ns.device_profiler:
-                ttnn.ReadDeviceProfiler(chain.mesh)
+            if ns.drain_each_progress and guard is not None:
+                guard.read(chain.mesh, f"progress {done}/{total}")
 
         def on_token(self, t):
             self.times.append(time.monotonic())
@@ -423,10 +525,13 @@ def main(argv: list[str]) -> int:
         def should_stop(self):
             return None
     try:
+        if guard is not None and guard.stopped:
+            raise ProfilerOverflow(guard.stopped)
         for name in names:
             ids = prompts[name]
             target = report if len(names) == 1 else report.setdefault("by_prompt", {}).setdefault(name, {"prompt_tokens": len(ids)})
             for rep in range(2):                             # the first request warms; the second is measured
+                current["request"] = rep
                 if labeler is not None:
                     labeler.request = rep
                 calls.clear()
@@ -438,20 +543,25 @@ def main(argv: list[str]) -> int:
                                             "first_token_s": round(hk.times[0] - hk.t0, 4) if hk.times else None,
                                             **summarize_steps(calls, hk.times)}
                 backend.session.reset()
-        if ns.device_profiler:
-            ttnn.ReadDeviceProfiler(chain.mesh)
+        if guard is not None:
+            guard.read(chain.mesh, "the end")
             csv_path = out / "profiler" / ".logs" / "cpp_device_perf_report.csv"
             report["device"] = (analyze_device_csv(csv_path, report["head_trace_ids"], report["tail_trace_ids"], ops_dir=out / "prefill-ops")
                                 if csv_path.exists() else {"missing": str(csv_path)})
+    except ProfilerOverflow as e:
+        report["error"] = f"stopped by the profiler guard: {e}"
     finally:
+        if guard is not None:
+            report["profiler"] = {**guard.summary(), "raw_log": ns.raw_log, "drain_replays": ns.drain_replays, "replays": replays}
         report["close_errors"] = backend.close()
         (out / "decode-profile.json").write_text(json.dumps(report, indent=1, default=str) + "\n")
         if labeler is not None:
             (out / "block-labels.json").write_text(json.dumps(labeler.dump()) + "\n")
     r = report.get("request_1", {})
     print(json.dumps({"ms_per_token_median": r.get("ms_per_token_median"), "host_sync_to_tail_enqueue_ms_median": r.get("host_sync_to_tail_enqueue_ms_median"),
-                      "steps": r.get("steps_ms")}, indent=1))
-    return 0
+                      "steps": r.get("steps_ms"), "profiler": {k: v for k, v in report.get("profiler", {}).items() if k != "replays"},
+                      "error": report.get("error")}, indent=1))
+    return 5 if report.get("error") else 0
 
 
 if __name__ == "__main__":
