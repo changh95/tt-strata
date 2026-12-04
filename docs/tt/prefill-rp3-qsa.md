@@ -190,7 +190,8 @@ the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994
   bf16 at rel 0.022, so the size of the scores alone does not make the error; what does is their absolute size against their spread,
   a large common part (`qsa_stats.oracle(bf16_scores=True)`: scores that share a direction of size c lose 0.004 at c = 0, 0.023 at
   c = 14, 0.033 at 20, 0.066 at 30, `tt/tests/test_slab_qsa_tap.py`). slab_check qsa now reports that model on the tapped inputs
-  (`bf16_model_vs_oracle`, `ours_vs_bf16_model`): if it lands at 5-8% on the MTP layer and near ours, the hypothesis holds.
+  (`bf16_model_vs_oracle`, `ours_vs_bf16_model`): if it lands at 5-8% on the MTP layer and near ours, the hypothesis holds. It does
+  (rp3i2, below): the model lands at 0.076-0.079 on the MTP layer, as ours and the demo do. Confirmed.
 - The compute options on the device (rp3h, queue159, 2026-12-04; qsa-synthetic). Far, ms / rel: 6:4 5.08 / 0.024; o3 (one tilize init
   a chunk, the batched mask add) 4.99, bit-equal to 6:4; HiFi2:o3 4.59 / 0.027; o4 (fp32 scores) 5.33 / 0.030; HiFi2:o7 4.57 / 0.090.
   `big` (q and K x 3.68): 6:4 0.022, HiFi2:o3 0.026, o4 / o7 / HiFi2:o7 0.374 (PCC 0.929). o3 is now the only path (the same
@@ -206,6 +207,27 @@ the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994
   costs bf16 scores alone about what the MTP layer shows (0.045-0.078): the hypothesis holds on synthetic inputs; the layers' own
   model numbers wait for rp3i. The run stopped there: the gate took the case `common` in, whose error is the bf16 scores' by
   construction. It is now outside verdict_kernels; verdict_common reports each shape against the oracle and the model.
+- HiFi2 and the bf16 model on the layers (rp3i2, queue163, 2026-12-04; rp3j2 committed fc8ef6bb). Ours 6:4 / 6:4:HiFi2 in ms, then
+  the worst rel against the oracle over the chips, at P 512 and P 30,208; the demo and the bf16 model on the same inputs:
+
+  | Layer | P | 6:4 ms | HiFi2 ms | 6:4 rel | HiFi2 rel | demo rel | model rel |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 3 | 512 | 1.70 | 1.63 | 0.0103 | 0.0140 | 0.081 | 0.0055 |
+  | 3 | 30,208 | 4.92 | 4.54 | 0.0106 | 0.0136 | 0.091 | 0.0052 |
+  | 23 | 512 | 1.70 | 1.63 | 0.0069 | 0.0091 | 0.058 | 0.0037 |
+  | 23 | 30,208 | 5.06 | 4.66 | 0.0090 | 0.0111 | 0.072 | 0.0040 |
+  | MTP | 512 | 1.70 | 1.63 | 0.0785 | 0.0796 | 0.082 | 0.0789 |
+  | MTP | 30,208 | 4.30 | 3.97 | 0.0750 | 0.0763 | 0.081 | 0.0761 |
+
+  The MTP layer's hypothesis holds on its own data: bf16 scores alone cost what ours and the demo show there. The size, not the same
+  rows: ours is 0.035-0.048 from the model (two roundings of the same large scores, each about as far from the oracle). On the
+  backbone layers the model is at 0.004-0.0055, so ours carries about 0.005 more from the rest of its bf16 path (the probabilities,
+  the running output and sums in bf16). HiFi2 passes verdict_accuracy on all three layers (on the MTP layer it misses the oracle bar
+  by the bf16 limit both kernels share, as 6:4 does). It saves about 0.07 ms a layer at P 512 and 0.3-0.4 ms near 30K: about 1-5 ms
+  a slab over the 13 QSA layers, under 1% of the prompt. Not a records round on its own: an option, for the serving change that
+  brings the next compute change. At 32K the prompt runs 3,461 tok/s, about 580 ms a 2048-row slab; the QSA attention is about
+  13 x 5 = 65 ms of it near 30K, so the next step is a new per-block profile of the serving slab (docs/tt/prefill-redesign-plan.md
+  §1), not more QSA work.
 - The next paragraph's reader and writer on the device (rp3d, queue157, 2026-12-04; committed 0a2d8bd1): outputs bit-identical to
   rp3c's. qsa-synthetic far 6.86 -> 5.07 ms, p0 1.66 -> 1.53; depth 3 the same (5.07: the compute bounds it now). Per chunk at far:
   full 36.6 us, the compute alone 36.0, the reader and the writer alone 31.3 (the gather 22.5); an item's fixed cost 1.04 ms, the
