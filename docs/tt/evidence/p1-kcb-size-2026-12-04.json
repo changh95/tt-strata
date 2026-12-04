@@ -1,0 +1,323 @@
+{
+ "date": "2026-12-04",
+ "stage": "P1 R7, the kernel config buffer (KCB) of the resident-mtp programs: a size check calibrated on the device's own TT_FATAL",
+ "tool": "tt/resident/kernel_size.py --program fed --kcb 40 (CPU, the fake mesh): the engine's pair (r7_engine.fed_pair) in the engine's environment (engine_resident.resident_env), every chip's program sized as tt-metal sizes it before a launch (program.cpp:3794-3874, dispatch.cpp:155-360 and 613-675): per kernel group the runtime args (16 B aligned), the common runtime args, the CB configs; the semaphores; the kernel text = the group's binaries' loader sizes (tt_memory.cpp get_packed_size: the ELF's loadable segments), each 16 B aligned; the largest of each part, against 70,688 B + KCB x 1 KB. Kernels built as tt-metal's JIT builds them, against the serving build's firmware (tt-metal-p1 tt_metal/pre-compiled/7034883918963714035, RESIDENT_KS_BUILD_KEY) and that build's CB-format template of the closest variant.",
+ "calibration_d0c902db": {
+  "device": "smoke-r7spl-mtp (KCB 40): TT_FATAL program.cpp:3874, 111,792 B > 111,648 B; runtime args 1,696, semaphores 256, CBs 1,024, kernel text 108,816 (brisc 16,180, ncrisc 15,836, trisc0 27,288, trisc1 31,948, trisc2 17,528)",
+  "tool": "chip 2: 111,792 B, the same parts and the same five binary sizes; chips 0 / 1 / 3: 111,648 / 111,776 / 111,776 (the writer's text differs by chip: 16,040 / 16,168 / 16,180 / 16,176); the largest runtime-arg group is the streamer group (1,408 + 288)",
+  "rows": [
+   {
+    "model": "main",
+    "chip": 0,
+    "unique_rta": 1408,
+    "common_rta": 288,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 108672,
+    "total": 111648,
+    "margin": 0,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 15836,
+     "brisc:streamer_writer.cpp": 16040,
+     "trisc0:streamer_compute.cpp": 27288,
+     "trisc1:streamer_compute.cpp": 31948,
+     "trisc2:streamer_compute.cpp": 17528
+    }
+   },
+   {
+    "model": "main",
+    "chip": 1,
+    "unique_rta": 1408,
+    "common_rta": 288,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 108800,
+    "total": 111776,
+    "margin": -128,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 15836,
+     "brisc:streamer_writer.cpp": 16168,
+     "trisc0:streamer_compute.cpp": 27288,
+     "trisc1:streamer_compute.cpp": 31948,
+     "trisc2:streamer_compute.cpp": 17528
+    }
+   },
+   {
+    "model": "main",
+    "chip": 2,
+    "unique_rta": 1408,
+    "common_rta": 288,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 108816,
+    "total": 111792,
+    "margin": -144,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 15836,
+     "brisc:streamer_writer.cpp": 16180,
+     "trisc0:streamer_compute.cpp": 27288,
+     "trisc1:streamer_compute.cpp": 31948,
+     "trisc2:streamer_compute.cpp": 17528
+    }
+   },
+   {
+    "model": "main",
+    "chip": 3,
+    "unique_rta": 1408,
+    "common_rta": 288,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 108800,
+    "total": 111776,
+    "margin": -128,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 15836,
+     "brisc:streamer_writer.cpp": 16176,
+     "trisc0:streamer_compute.cpp": 27288,
+     "trisc1:streamer_compute.cpp": 31948,
+     "trisc2:streamer_compute.cpp": 17528
+    }
+   },
+   {
+    "model": "draft",
+    "chip": 0,
+    "unique_rta": 1008,
+    "common_rta": 32,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 86160,
+    "total": 88480,
+    "margin": 23168,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 13072,
+     "brisc:streamer_writer.cpp": 11672,
+     "trisc0:streamer_compute.cpp": 22900,
+     "trisc1:streamer_compute.cpp": 24216,
+     "trisc2:streamer_compute.cpp": 14272
+    }
+   },
+   {
+    "model": "draft",
+    "chip": 1,
+    "unique_rta": 1008,
+    "common_rta": 32,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 86240,
+    "total": 88560,
+    "margin": 23088,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 13076,
+     "brisc:streamer_writer.cpp": 11736,
+     "trisc0:streamer_compute.cpp": 22900,
+     "trisc1:streamer_compute.cpp": 24216,
+     "trisc2:streamer_compute.cpp": 14272
+    }
+   },
+   {
+    "model": "draft",
+    "chip": 2,
+    "unique_rta": 1008,
+    "common_rta": 32,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 86240,
+    "total": 88560,
+    "margin": 23088,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 13076,
+     "brisc:streamer_writer.cpp": 11744,
+     "trisc0:streamer_compute.cpp": 22900,
+     "trisc1:streamer_compute.cpp": 24216,
+     "trisc2:streamer_compute.cpp": 14272
+    }
+   },
+   {
+    "model": "draft",
+    "chip": 3,
+    "unique_rta": 1008,
+    "common_rta": 32,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 86240,
+    "total": 88560,
+    "margin": 23088,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 13080,
+     "brisc:streamer_writer.cpp": 11744,
+     "trisc0:streamer_compute.cpp": 22900,
+     "trisc1:streamer_compute.cpp": 24216,
+     "trisc2:streamer_compute.cpp": 14272
+    }
+   }
+  ]
+ },
+ "head_85cea817": {
+  "result": "worst chip 2: 110,768 B of 111,648 B at KCB 40, 880 B spare (chip 0: 1,024)",
+  "binaries": "every streamer binary the tool built for the main and the draft model, all four chips, is byte-identical (objcopy -O binary) to the one the serving engine compiled (jit-cache tt-metal-cache7034883918963714035, smoke-ring-default 2026-12-04)",
+  "rows": [
+   {
+    "model": "main",
+    "chip": 0,
+    "unique_rta": 1408,
+    "common_rta": 288,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 107648,
+    "total": 110624,
+    "margin": 1024,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 15836,
+     "brisc:streamer_writer.cpp": 16048,
+     "trisc0:streamer_compute.cpp": 26892,
+     "trisc1:streamer_compute.cpp": 31580,
+     "trisc2:streamer_compute.cpp": 17268
+    }
+   },
+   {
+    "model": "main",
+    "chip": 1,
+    "unique_rta": 1408,
+    "common_rta": 288,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 107776,
+    "total": 110752,
+    "margin": 896,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 15836,
+     "brisc:streamer_writer.cpp": 16176,
+     "trisc0:streamer_compute.cpp": 26892,
+     "trisc1:streamer_compute.cpp": 31580,
+     "trisc2:streamer_compute.cpp": 17268
+    }
+   },
+   {
+    "model": "main",
+    "chip": 2,
+    "unique_rta": 1408,
+    "common_rta": 288,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 107792,
+    "total": 110768,
+    "margin": 880,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 15836,
+     "brisc:streamer_writer.cpp": 16188,
+     "trisc0:streamer_compute.cpp": 26892,
+     "trisc1:streamer_compute.cpp": 31580,
+     "trisc2:streamer_compute.cpp": 17268
+    }
+   },
+   {
+    "model": "main",
+    "chip": 3,
+    "unique_rta": 1408,
+    "common_rta": 288,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 107792,
+    "total": 110768,
+    "margin": 880,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 15836,
+     "brisc:streamer_writer.cpp": 16184,
+     "trisc0:streamer_compute.cpp": 26892,
+     "trisc1:streamer_compute.cpp": 31580,
+     "trisc2:streamer_compute.cpp": 17268
+    }
+   },
+   {
+    "model": "draft",
+    "chip": 0,
+    "unique_rta": 1008,
+    "common_rta": 32,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 85408,
+    "total": 87728,
+    "margin": 23920,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 13072,
+     "brisc:streamer_writer.cpp": 11672,
+     "trisc0:streamer_compute.cpp": 22520,
+     "trisc1:streamer_compute.cpp": 24060,
+     "trisc2:streamer_compute.cpp": 14056
+    }
+   },
+   {
+    "model": "draft",
+    "chip": 1,
+    "unique_rta": 1008,
+    "common_rta": 32,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 85488,
+    "total": 87808,
+    "margin": 23840,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 13076,
+     "brisc:streamer_writer.cpp": 11744,
+     "trisc0:streamer_compute.cpp": 22520,
+     "trisc1:streamer_compute.cpp": 24060,
+     "trisc2:streamer_compute.cpp": 14056
+    }
+   },
+   {
+    "model": "draft",
+    "chip": 2,
+    "unique_rta": 1008,
+    "common_rta": 32,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 85504,
+    "total": 87824,
+    "margin": 23824,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 13076,
+     "brisc:streamer_writer.cpp": 11752,
+     "trisc0:streamer_compute.cpp": 22520,
+     "trisc1:streamer_compute.cpp": 24060,
+     "trisc2:streamer_compute.cpp": 14056
+    }
+   },
+   {
+    "model": "draft",
+    "chip": 3,
+    "unique_rta": 1008,
+    "common_rta": 32,
+    "semaphores": 256,
+    "circular_buffers": 1024,
+    "kernel_text": 85504,
+    "total": 87824,
+    "margin": 23824,
+    "text_sizes": {
+     "ncrisc:streamer_reader.cpp": 13080,
+     "brisc:streamer_writer.cpp": 11752,
+     "trisc0:streamer_compute.cpp": 22520,
+     "trisc1:streamer_compute.cpp": 24060,
+     "trisc2:streamer_compute.cpp": 14056
+    }
+   }
+  ]
+ },
+ "the_r2_tools_error": {
+  "claimed": "ks_fed (r3-moe, before d0c902db): 788 B spare at KCB 40; the device: 144 B over (932 B apart)",
+  "non_text": "768 B: it used the D1 era's 2,208 B of runtime args, semaphores and CBs; the fed main has 2,976 (runtime args 928 -> 1,696)",
+  "text_164_B": "+140 B: it sized chip 0's program; chip 2's writer is 140 B larger (16,180 vs 16,040). +36 B: each binary is 16 B aligned in the buffer (108,780 -> 108,816). -12 B: its main-model compute used the draft model's CB-format template (both agree on the named args it compared; trisc1 31,960 with it, 31,948 with the main's). Section sums equal the segments here; the firmware choice changes nothing (checked)."
+ },
+ "variants_kcb40_chip2": {
+  "how": "the same programs (HEAD's descriptors) with other kernel sources (--alt-kernels), the streamer group",
+  "head": 110768,
+  "head_plus_r7spl": 111792,
+  "head_plus_r7spl_timeline_off": 109856,
+  "head_timeline_off": 108752,
+  "timeline_marks_bytes": "the streamer kernels' timeline code in a build without the timeline: reader 184, writer 944, trisc0 24-28, trisc1 0, trisc2 780-880 (~1.9 KB of the streamer group)"
+ },
+ "lever1_delta_cpu": {
+  "what": "r7spl (the HC write split) + the streamer timeline as a build option (named arg ts) + the streamer reader's transaction ids put back to 0 at its end",
+  "result": "worst chip 2: 109,888 B of 111,648 B at KCB 40, 1,760 B spare (ncrisc 15,684, brisc 15,236, trisc0 27,260, trisc1 31,948, trisc2 16,748; runtime args 1,696, semaphores 256, CBs 1,024); the draft model 86,768 B (24,880 spare)"
+ },
+ "raw": "the decode2 sub-agent's scratch (ks_d0.json, ks_head.json, ks_alts.json, ks_lev2.json); to be rerun by the device script's step (2)"
+}

@@ -73,6 +73,29 @@ def tf_pairs(n: int) -> list:
     return out
 
 
+def fed_pair(mesh, d, src, loaded, moe, qsa_ext, mtp_qsa, C, te_q, emb_q, draft_moe, layers=LAYERS):
+    """the engine's two models (ResidentSpecDecode._build; tt/resident/kernel_size.py program builds the same pair on the fake mesh to
+    size its programs): the 48-layer 2-row verify main model fed by and feeding the 1-layer MTP draft. qsa_ext: per QSA layer the demo's
+    (KV rows, compressed keys, raw-key ring); mtp_qsa: the MTP layer's; C: the allocated context; te_q / emb_q: the T_E and embedding
+    quarter tables; draft_moe(mw): the draft's MoE from its weights (fn_mtp.mtp_moe_from; None: zeroed experts of the same layout).
+    Returns (main, its State, draft); the objects are made in the order the engine always made them."""
+    import fn_mtp
+    from qwen36_resident.model import ResidentModel, State
+    main_tok = ResidentModel.tok_tensor(mesh, d, 2, vectors=2)
+    draft_tok = ResidentModel.tok_tensor(mesh, d, 2, vectors=5)
+    st = State(d, len(loaded["w"]["gdn"]), len(loaded["w"]["attn"]), 0, C, zero=True, kv=False)
+    hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"])
+    m = ResidentModel(mesh, d, loaded["w"], st, layers, INTERVAL, moe=moe, lm_head=True, hc=hc, verify=True, qsa_ext=list(qsa_ext),
+                      embed=te_q, tok=main_tok, feed_peer=draft_tok, l1_pack=True)
+    mw = fn_mtp.mtp_weights(d)
+    dmoe = draft_moe(mw)
+    # (RESIDENT_MTP_VOCAB=N: the draft's LM head over the first N token ids, its own tensor — the R7 lever; 0: the main's head)
+    dd, dhead, hshare = fn_mtp.draft_head_args(src, d, int(os.environ.get("RESIDENT_MTP_VOCAB", "0")), m, loaded["w"]["head"])
+    draft = fn_mtp.mtp_model(mesh, dd, mw, dhead, C, moe=dmoe, fuse=True, st=State(dd, 0, 1, 0, C, zero=True, kv=False), embed=emb_q,
+                             tok=draft_tok, feed_peer=main_tok, feed_out=(m.out_t, 64), qsa_ext=[tuple(mtp_qsa)], l1_pack=True, **hshare)
+    return m, st, draft
+
+
 class ResidentSpecDecode:
     samples = False  # (greedy only: engine_resident.needs_demo_decode sends every sampled request to the demo's decode)
     check_records = True  # (each step's records against the host's commit; the fake mesh's test turns it off: its read-backs are zeros)
@@ -102,7 +125,7 @@ class ResidentSpecDecode:
         import ple_host
         import r6_handoff as H
         import qwen36_resident.model as RM
-        from qwen36_resident.model import Dims, ResidentModel, State
+        from qwen36_resident.model import Dims
         if os.environ.get("RESIDENT_MODEL") != "flashnext" or not RM.QSA_INPLACE:
             raise RuntimeError("R7: RESIDENT_MODEL=flashnext and RESIDENT_QSA_INPLACE=1 before the resident is imported")
         if getattr(view, "mtp", None) is None or getattr(view, "mtp_routed", None) is None:
@@ -135,22 +158,11 @@ class ResidentSpecDecode:
         te_q = fn_mtp.quarter_table(self.mesh, te)
         emb_q = fn_mtp.quarter_table(self.mesh, fn_mtp.embed_table(src))
         secs["tables"] = time.time() - t1
-        main_tok = ResidentModel.tok_tensor(self.mesh, d, 2, vectors=2)
-        draft_tok = ResidentModel.tok_tensor(self.mesh, d, 2, vectors=5)
-        st = State(d, len(loaded["w"]["gdn"]), len(loaded["w"]["attn"]), 0, C, zero=True, kv=False)
-        hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"])
         t1 = time.time()
-        self.model = m = ResidentModel(self.mesh, d, loaded["w"], st, layers, INTERVAL, moe=moe, lm_head=True, hc=hc, verify=True,
-                                       qsa_ext=[(q[1], q[2], q[3]) for q in self.qsa], embed=te_q, tok=main_tok, feed_peer=draft_tok, l1_pack=True)
-        self.state = st
-        mw = fn_mtp.mtp_weights(d)
-        dmoe = fn_mtp.mtp_moe_from(self.mesh, mw["lay"], view.mtp_routed[0], view.mtp_routed[1])
-        q = self.mtp_q
-        # (RESIDENT_MTP_VOCAB=N: the draft's LM head over the first N token ids, its own tensor — the R7 lever; 0: the main's head)
-        dd, dhead, hshare = fn_mtp.draft_head_args(src, d, int(os.environ.get("RESIDENT_MTP_VOCAB", "0")), m, loaded["w"]["head"])
-        self.draft = fn_mtp.mtp_model(self.mesh, dd, mw, dhead, C, moe=dmoe, fuse=True,
-                                      st=State(dd, 0, 1, 0, C, zero=True, kv=False), embed=emb_q, tok=draft_tok, feed_peer=main_tok,
-                                      feed_out=(m.out_t, 64), qsa_ext=[(q[1], q[2], q[3])], l1_pack=True, **hshare)
+        self.model, self.state, self.draft = fed_pair(
+            self.mesh, d, src, loaded, moe, [(q[1], q[2], q[3]) for q in self.qsa], (self.mtp_q[1], self.mtp_q[2], self.mtp_q[3]), C,
+            te_q, emb_q, lambda mw: fn_mtp.mtp_moe_from(self.mesh, mw["lay"], view.mtp_routed[0], view.mtp_routed[1]), layers)
+        m = self.model
         secs["model_build"] = time.time() - t1
         self.out_v = ttnn.get_device_tensors(m.out_t)[0]
         self.ple = ple_host.PLEHostLookup(view.pack, ngram_spec(), EOS)

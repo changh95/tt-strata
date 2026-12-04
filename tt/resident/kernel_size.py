@@ -6,6 +6,15 @@ per-processor defines, includes, link objects, linker scripts; the descriptor's 
 program.cpp:555-592), and the loadable sections are summed per processor (tt-metal's TT_FATAL counts the same text, program.cpp:3874).
 
     TT_VISIBLE_DEVICES= RESIDENT_MODEL=flashnext python -m kernel_size [--configs d1-identity,timing-hc-48,router-hc-48,...]
+    TT_VISIBLE_DEVICES= python -m kernel_size --program fed --kcb 40 [--groups all] [--alt-kernels DIR] [--out F.json]
+
+--program fed (P1 R7, calibrated on the device's TT_FATAL): the engine's resident-mtp pair (r7_engine.fed_pair, the engine's environment,
+engine_resident.resident_env) on the fake mesh, and every chip's program sized as tt-metal sizes it before a launch (program.cpp:3794-3874):
+the unique runtime args (the largest kernel group's sum of its kernels' largest per-core counts, 16 B aligned) + the common runtime args +
+the semaphores ((largest id + 1) x 16 B) + the CB configs (16 B a slot up to the largest CB index of a group) + the kernel text (the largest
+group's sum of its binaries' loader sizes, each 16 B aligned: dispatch.cpp:155-360, 613-675), against the kernel config buffer at --kcb
+(70,688 B + KCB KB). A binary's size is the loader's: the ELF's loadable segments rounded to words (tt_elffile.cpp:440-551,
+tt_memory.cpp:62-110), not a sum of sections. Reproduces smoke-r7spl-mtp's TT_FATAL (d0c902db: 111,792 B at KCB 40).
 
 Exact for a config whose generated chlkc_descriptors.h (the CBs' formats) a JIT-cache variant of the same kernel already has (the
 cache's newest variant of the kernel is the template; the HC CBs' formats only change code size when they change). The device defines
@@ -36,6 +45,8 @@ READELF = TM / "runtime/sfpi/compiler/bin/riscv-tt-elf-readelf"
 CONFIG_BUFFER = 70688                       # Blackhole: MEM_MAP_END 41888 (dev_mem_map.h) .. + 69 KB aligned (bh_hal_tensix.cpp:44,71)
 CONFIG_BUFFER += int(os.environ.get("RESIDENT_KCB_EXTRA_KB", "0")) * 1024  # (the mesh opened with N KB less worker L1: common.py)
 NON_TEXT = 928 + 256 + 1024                 # the D1 TT_FATAL's runtime args, semaphores, CB configs (the streamer cores, 2026-12-02)
+KCB_BASE = 70688                            # the kernel config buffer at KCB 0 (KCB 40: 111,648 B, smoke-r7spl-mtp's TT_FATAL)
+L1_ALIGN = 16                               # Blackhole's L1 alignment (bh_hal.cpp:384, noc_parameters.h:375-387)
 
 COMMON = ("-std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math "
           "-fno-finite-math-only -fsigned-zeros -fno-associative-math -fno-exceptions -fno-rtti -fno-use-cxa-atexit").split()
@@ -61,18 +72,40 @@ def includes(compute: bool) -> list:
     return out + [f"-I{TM}/{i}" for i in inc + ["tt_metal/hw/firmware/src/tt-1xx"]]
 
 
+def build_key() -> str | None:
+    """(P1 R7) the device build whose firmware and JIT cache the kernels belong to: RESIDENT_KS_BUILD_KEY, else the newest JIT cache
+    (jit-cache/tt-metal-cache<key>/kernels) whose firmware the tt-metal tree holds (tt_metal/pre-compiled/<key>: the firmware a kernel
+    links against, --just-symbols — its text end and globals; the R2 tool took the newest firmware of any build)"""
+    key = os.environ.get("RESIDENT_KS_BUILD_KEY")
+    if key:
+        return key
+    cands = [d for d in JIT.glob("tt-metal-cache*/kernels") if (TM / "tt_metal" / "pre-compiled" / d.parent.name[len("tt-metal-cache"):]).is_dir()]
+    return max(cands, key=lambda d: d.stat().st_mtime).parent.name[len("tt-metal-cache"):] if cands else None
+
+
+def firmware(proc: str) -> Path:
+    key = build_key()
+    fw = TM / "tt_metal" / "pre-compiled" / str(key) / proc / f"{proc}_weakened.elf"
+    return fw if key and fw.exists() else newest(f"*/firmware/{proc}/{proc}_weakened.elf")
+
+
 def newest(pattern: str, named: dict | None = None) -> Path:
-    """the JIT cache's newest file matching pattern; with named, preferably of a variant whose named args agree on MATCH_ARGS"""
-    cands = sorted(JIT.glob(pattern), key=lambda p: p.stat().st_mtime)
+    """the JIT cache's newest file matching pattern (the build_key's cache first); with named, of the variant whose named args agree with
+    them on the most names (the main and the draft model agree on MATCH_ARGS, and their CB formats differ: P1 R7, 12 B of the main's
+    math thread), newest first among equals; at least on MATCH_ARGS"""
+    key = build_key()
+    cands = sorted(JIT.glob(f"tt-metal-cache{key}/" + pattern.split("/", 1)[1]), key=lambda p: p.stat().st_mtime) if key else []
+    cands = cands or sorted(JIT.glob(pattern), key=lambda p: p.stat().st_mtime)
     if not cands:
         raise FileNotFoundError(f"nothing in the JIT cache matches {pattern} (run any device build of the kernel once)")
     if named:
-        want = {k: int(named[k]) for k in MATCH_ARGS if k in named}
-        for c in reversed(cands):
+        def args(c):
             f = c.parent / "named_args_generated.h"
-            got = dict(re.findall(r"constexpr uint32_t (\w+) = (\d+);", f.read_text())) if f.exists() else {}
-            if all(int(got.get(k, -1)) == v for k, v in want.items()):
-                return c
+            return {k: int(v) for k, v in re.findall(r"constexpr uint32_t (\w+) = (\d+);", f.read_text())} if f.exists() else {}
+        want = {k: int(v) for k, v in named.items()}
+        ok = [c for c in cands if all(args(c).get(k, -1) == want[k] for k in MATCH_ARGS if k in want)]
+        if ok:
+            return max(reversed(ok), key=lambda c: sum(args(c).get(k, -1) == v for k, v in want.items()))
     return cands[-1]
 
 
@@ -80,8 +113,35 @@ MATCH_ARGS = ("hc", "moe", "moe_shared", "moe_router", "groups", "rows_mode", "p
 
 
 def text_bytes(elf: Path) -> int:
+    """the sum of the loadable sections (the R2 measure; it misses the gaps between them: packed_bytes is the loader's size)"""
     out = subprocess.run([str(SIZE), "-A", str(elf)], capture_output=True, text=True, check=True).stdout
     return sum(int(f[1]) for f in (line.split() for line in out.splitlines()) if len(f) >= 2 and f[0] in SECTIONS)
+
+
+def packed_bytes(elf: Path) -> int:
+    """a kernel binary's size in the kernel config buffer, as tt-metal's loader packs it: every PT_LOAD segment's file bytes rounded up to
+    a word (tt_elffile.cpp:440-500), less the .segments section's trims (:356-400, 541-551), concatenated (tt_memory.cpp:62-110:
+    get_packed_size)"""
+    import struct
+    b = Path(elf).read_bytes()
+    assert b[:4] == b"\x7fELF" and b[4] == 1, f"{elf}: not an ELF32"
+    phoff, shoff = struct.unpack_from("<II", b, 28)
+    phentsize, phnum, shentsize, shnum, shstrndx = struct.unpack_from("<HHHHH", b, 42)
+    segs = []
+    for i in range(phnum):
+        p_type, _, vaddr, _, filesz, _, _, _ = struct.unpack_from("<8I", b, phoff + i * phentsize)
+        if p_type == 1:  # PT_LOAD
+            segs.append([vaddr, (filesz + 3) // 4])
+    shs = [struct.unpack_from("<10I", b, shoff + i * shentsize) for i in range(shnum)]
+    stro = shs[shstrndx][4]
+    name = lambda off: b[stro + off: b.index(b"\0", stro + off)].decode()  # noqa: E731
+    info = next((struct.unpack_from(f"<{s_[5] // 4}I", b, s_[4]) for s_ in shs if name(s_[0]) == ".segments"), ())
+    for ix in range(len(info) // 3 * 3 - 3, -1, -3):  # (vma, start, limit) triples, the last segment first
+        vma, start = info[ix], info[ix + 1]
+        seg = next(sg for sg in reversed(segs) if sg[0] == vma)
+        seg[1] -= (start - vma) // 4
+        seg[0] = start
+    return 4 * sum(w for _, w in segs)
 
 
 def write_generated(d: Path, named: list, defines: list, compute: bool):
@@ -128,7 +188,7 @@ def build(kernel: dict, work: Path) -> dict:
             objs = ([f"{TM}/runtime/hw/lib/blackhole/noc.o"] if brisc else []) + [f"{TM}/runtime/hw/lib/blackhole/substitutes.o"]
             ld = f"kernel_{proc}.ld"
         opt = f"-{kernel['opt']}"
-        fw = newest(f"*/firmware/{proc}/{proc}_weakened.elf")
+        fw = firmware(proc)
         cc = [str(GPP), opt, *COMMON, *flags, *CFLAGS, *[f"-D{x}" for x in defs], *cta, *includes(compute), "-c", "-o", f"{proc}k.o",
               f"{TM}/tt_metal/hw/firmware/src/tt-1xx/{srcf}"]
         r = subprocess.run(cc, cwd=pd, capture_output=True, text=True)
@@ -140,7 +200,7 @@ def build(kernel: dict, work: Path) -> dict:
         r = subprocess.run(lk, cwd=pd, capture_output=True, text=True)
         if r.returncode:
             raise RuntimeError(f"{name} {proc}: link failed:\n" + "\n".join(r.stderr.splitlines()[-15:]))
-        out[proc] = text_bytes(pd / f"{proc}.elf")
+        out[proc] = packed_bytes(pd / f"{proc}.elf")
         bad = reloc_unmatched(pd / f"{proc}.elf")
         if bad:
             raise RuntimeError(f"{name} {proc}: tt-metal's loader would reject it (tt_elffile.cpp:955), unmatched relocations {bad[:4]}")
@@ -221,7 +281,196 @@ def group_kernels(model, group: str) -> list:
     return out
 
 
+# ---- (P1 R7) the program's size as tt-metal checks it before a launch (program.cpp:3794-3874) ----
+def _align(n: int, a: int = L1_ALIGN) -> int:
+    return -(-n // a) * a
+
+
+def _cores(crs) -> list:
+    return [(x, y) for r in crs.ranges() for x in range(r.start.x, r.end.x + 1) for y in range(r.start.y, r.end.y + 1)]
+
+
+def _rta_count(kd, x: int, y: int) -> int:
+    """a kernel's runtime args on core (x, y); a core it has none for: 0 (the descriptor keeps (core, args) pairs)"""
+    try:
+        return len(kd.runtime_args[x][y])
+    except IndexError:
+        return 0
+
+
+def describe(pd) -> dict:
+    """what tt-metal sizes of one chip's ProgramDescriptor, as plain data (JSON): per kernel its build (program_kernel), cores, runtime
+    args per core and common runtime args; per CB its indices and cores; the TENSIX semaphore ids"""
+    ks = []
+    for kd in pd.kernels:
+        cores = _cores(kd.core_ranges)
+        ks.append(dict(program_kernel(kd), cores=cores, rta=[_rta_count(kd, x, y) for x, y in cores], crta=len(kd.common_runtime_args)))
+    cbs = [dict(indices=[f.buffer_index for f in cb.format_descriptors], cores=_cores(cb.core_ranges)) for cb in pd.cbs]
+    sems = [sm.id for sm in pd.semaphores if "WORKER" in str(sm.core_type).upper()]
+    return dict(kernels=ks, cbs=cbs, semaphores=sems)
+
+
+def kernel_groups(desc: dict) -> dict:
+    """tt-metal's kernel groups of a program: the cores that run the same kernels ({kernel indices: cores})"""
+    on = {}
+    for i, k in enumerate(desc["kernels"]):
+        for c in k["cores"]:
+            on.setdefault(tuple(c), []).append(i)
+    out = {}
+    for c, ks in on.items():
+        out.setdefault(tuple(sorted(ks)), []).append(c)
+    return out
+
+
+def program_size(desc: dict, text_of, text_groups=None) -> dict:
+    """one chip's program (describe()) as tt-metal sizes it: runtime args (each group: the sum of its kernels' largest per-core count,
+    16 B aligned; the largest group: configure_rta_offsets_for_kernel_groups, dispatch.cpp:155-212) + common runtime args (each group: its
+    kernels' counts, each 16 B aligned: :214-262) + semaphores ((largest TENSIX id + 1) x 16 B: :295-312) + CB configs (each group: 16 B
+    a slot up to its largest local CB index: :315-342) + kernel text (each group: its binaries' loader sizes, each 16 B aligned:
+    :613-675), the largest of each (program.cpp:3794-3874). text_of(kernel) -> {processor: bytes}; text_groups: the kernel sources whose
+    groups are compiled (None: all; the others' text left out, `text_partial`)."""
+    kernels = desc["kernels"]
+    rta = crta = cbs = text = 0
+    text_group = rta_group = None
+    for ks, cores in kernel_groups(desc).items():
+        cs = set(cores)
+        g_rta = _align(sum(4 * max((n for c, n in zip(kernels[k]["cores"], kernels[k]["rta"]) if tuple(c) in cs), default=0)
+                           for k in ks))
+        g_crta = sum(_align(4 * kernels[k]["crta"]) for k in ks)
+        idx = [i for cb in desc["cbs"] if cs & {tuple(c) for c in cb["cores"]} for i in cb["indices"]]
+        g_cbs = 16 * (max(idx) + 1) if idx else 0
+        names = [Path(kernels[k]["src"]).name for k in ks]
+        if g_rta > rta:
+            rta, rta_group = g_rta, names
+        crta, cbs = max(crta, g_crta), max(cbs, g_cbs)
+        if text_groups is None or any(n in text_groups for n in names):
+            sizes = {}
+            for k, n in zip(ks, names):
+                sizes.update({f"{p}:{n}": v for p, v in text_of(kernels[k]).items()})
+            g_text = sum(_align(v) for v in sizes.values())
+            if g_text > text:
+                text, text_group = g_text, dict(kernels=names, cores=len(cores), sizes=sizes)
+    sems = 16 * (max(desc["semaphores"]) + 1) if desc["semaphores"] else 0
+    total = rta + crta + sems + _align(cbs) + text
+    return dict(runtime_args=rta + crta, unique_rta=rta, common_rta=crta, rta_group=rta_group, semaphores=sems, circular_buffers=cbs,
+                kernel_text=text, total=total, text_group=text_group, groups=len(kernel_groups(desc)), text_partial=text_groups is not None)
+
+
+def build_cached(kernel: dict, work: Path, cache: Path) -> dict:
+    """build() once per (kernel, its sources, the tree, the build key): the result kept under cache"""
+    import hashlib
+    kernel = {k: kernel[k] for k in ("src", "ct", "named", "defines", "kind", "noc", "opt")}
+    h = hashlib.sha256(json.dumps([kernel, str(TM), build_key()], sort_keys=True, default=str).encode())
+    tmpl = newest(f"*/kernels/{Path(kernel['src']).stem}/*/chlkc_descriptors.h", dict(kernel["named"]))  # (build()'s template: its CB formats)
+    h.update(tmpl.read_bytes())
+    kdir = Path(kernel["src"]).parent
+    for f in [Path(kernel["src"])] + sorted(list(kdir.glob("*.hpp")) + list(kdir.glob("*.h"))):  # (the source and the headers)
+        h.update(f.name.encode() + f.read_bytes())
+    f = cache / f"{h.hexdigest()[:24]}.json"
+    if f.exists():
+        return json.loads(f.read_text())
+    out = build(kernel, work / h.hexdigest()[:12])
+    cache.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(out))
+    return out
+
+
+def fed_pair_fake(mesh, C: int, layers: int, pack: str, tier: str, log=print):
+    """the engine's resident-mtp pair (r7_engine.fed_pair, as ResidentSpecDecode._build calls it) on the fake mesh: the pack's weights,
+    the demo's tensors (routed experts, QSA caches of `C` rows) as zeroed fakes of their layouts, the T_E and embedding tables"""
+    import ttnn
+    import flashnext as F
+    import fn_moe as M
+    import fn_mtp
+    import r7_engine
+    from r3_check import router_inputs
+    from r6_engine import qsa_layers
+    from qwen36_resident.model import Dims
+    d = Dims(mesh.get_num_devices(), mesh.dram_grid_size().x, vocab=F.VOCAB)
+    src = F.PackSource(pack, tier)
+    loaded = F.load_model(src, d, layers=layers, vocab=F.VOCAB, log=log)
+    moe = router_inputs(mesh, loaded["lays"], M.live_ring_order(mesh), None)  # (the engine reads the demo's BF4 tensors: this layout)
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    qsa = lambda: (ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, C, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, dram),  # noqa: E731
+                   ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, C // 4 + 32, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, dram),
+                   ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, dram))
+    qsa_ext = [qsa() for _ in qsa_layers(layers)]
+    mtp_qsa = qsa()
+    fw = fn_mtp.fusion_weights(fn_mtp.MtpSource())
+    te_q = fn_mtp.quarter_table(mesh, fn_mtp.te_table(src, fw, tier, log=log))
+    emb_q = fn_mtp.quarter_table(mesh, fn_mtp.embed_table(src))
+    main, _, draft = r7_engine.fed_pair(mesh, d, src, loaded, moe, qsa_ext, mtp_qsa, C, te_q, emb_q, lambda mw: None, layers)
+    return main, draft
+
+
+def program_main(ns) -> int:
+    """--program fed: every chip's program of the engine's resident-mtp pair against the kernel config buffer at --kcb"""
+    import tempfile
+    budget = KCB_BASE + ns.kcb * 1024
+    work = Path(ns.keep or tempfile.mkdtemp(prefix="kernel-size-"))
+    cache = Path(ns.cache) if ns.cache else work / "cache"
+    if ns.desc:  # (the programs described by an earlier run: no model build)
+        progs = json.loads(Path(ns.desc).read_text())
+    else:
+        sys.path.insert(0, str(HERE.parent / "engine"))
+        import engine_resident
+        os.environ.update(engine_resident.resident_env(ns.kcb, {}, mode="resident-mtp"))
+        os.environ["RESIDENT_KCB_EXTRA_KB"] = str(ns.kcb)
+        import r2_check
+        import fake_mesh
+        r2_check.cpu_quantize_everywhere()
+        with fake_mesh.fake_ttnn(ns.grid_x) as mesh:
+            main_, draft = fed_pair_fake(mesh, ns.context, ns.layers, ns.pack, ns.tier, log=lambda m: print(m, flush=True))
+            progs = {name: [describe(p) for mpd in m.mesh_pds for p in mpd.programs] for name, m in (("main", main_), ("draft", draft))}
+        work.mkdir(parents=True, exist_ok=True)
+        (work / "programs.json").write_text(json.dumps(progs))
+        print(f"program-size: the programs described in {work / 'programs.json'} (--desc)", flush=True)
+    rows = []
+    text_groups = None if ns.groups == "all" else set(ns.groups.split(","))
+    for tree in [None] + [Path(a).resolve() for a in (ns.alt_kernels or [])]:
+        for name, descs in progs.items():
+            for chip, desc in enumerate(descs):
+                if (ns.models and name not in ns.models.split(",")) or (ns.chips and str(chip) not in ns.chips.split(",")):
+                    continue
+
+                def text_of(k, tree=tree):
+                    if tree is not None:  # (the same programs, another tree's kernel sources: a kernel-only variant)
+                        k = dict(k, src=str(tree / Path(k["src"]).name))
+                    return build_cached(k, work, cache)
+                r = program_size(desc, text_of, text_groups)
+                r.update(model=name, chip=chip, kernels=str(tree or Path(desc["kernels"][0]["src"]).parent), kcb=ns.kcb, budget=budget,
+                         margin=budget - r["total"])
+                rows.append(r)
+                print("program-size " + json.dumps({k: v for k, v in r.items() if k != "text_group"}), flush=True)
+                print("  text group " + json.dumps(r["text_group"]), flush=True)
+    worst = max(rows, key=lambda r: r["total"])
+    print(f"program-size worst: {worst['model']} chip {worst['chip']} {worst['total']} B of {budget} B (KCB {ns.kcb}), margin {worst['margin']} B",
+          flush=True)
+    if ns.out:
+        Path(ns.out).write_text(json.dumps(rows, indent=1) + "\n")
+    return 0 if all(r["margin"] >= 0 for r in rows) else 1
+
+
 def main(argv=None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if "--program" in argv:
+        ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+        ap.add_argument("--program", choices=("fed",), required=True)
+        ap.add_argument("--kcb", type=int, default=40, help="the extra kernel config buffer KB (the run-config's --resident-kcb-kb)")
+        ap.add_argument("--context", type=int, default=131072, help="the allocated context (the demo's QSA caches' rows)")
+        ap.add_argument("--layers", type=int, default=48)
+        ap.add_argument("--pack", default="/home/ttuser/experiments/strata/strata-data/packs/ista-qwen3.8-flash-next-gsq-rco")
+        ap.add_argument("--tier", default="Q2_0")
+        ap.add_argument("--grid-x", type=int, default=11)
+        ap.add_argument("--groups", default="all", help="all (exact), or the kernel sources whose groups are compiled (a partial text)")
+        ap.add_argument("--alt-kernels", action="append", help="also size the same programs with another tree's kernel sources")
+        ap.add_argument("--keep", help="build directory to keep")
+        ap.add_argument("--cache", help="the builds' cache directory (default: under the build directory)")
+        ap.add_argument("--desc", help="the programs.json of an earlier run (its model build skipped)")
+        ap.add_argument("--models", help="only these models (main, draft; default both)")
+        ap.add_argument("--chips", help="only these chips (default all)")
+        ap.add_argument("--out")
+        return program_main(ap.parse_args(argv))
     import r2_check
     import fake_mesh
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])

@@ -289,7 +289,22 @@ def fake_ttnn(gx: int = 11):
     patch(ttnn, "reset_global_semaphore_value", lambda *a, **kw: None)
     patch(ttnn, "get_device_tensors", lambda t: [t] * mesh.n)
     patch(ttnn, "get_forwarding_link_indices", lambda *a, **kw: [0, 1])
-    patch(ttnn, "setup_fabric_connection", lambda *a, **kw: [0] * 12)
+    def setup_fabric_connection(mesh_, src, dst, link, program, core, core_type=None):
+        # (a worker's connection as tt-fabric makes it for a ProgramDescriptor, fabric.cpp:179-207: two semaphores at the core's first
+        # free ids (find_available_semaphore_id, program_descriptors.cpp:24-42) appended to the program, and append_worker_to_fabric_
+        # edm_sender_rt_args' three args (erisc_datamover_builder.cpp:617-628) — the program's semaphores and the hub's runtime args
+        # as on the device: kernel_size.py --program sizes them)
+        ct = ttnn.CoreType.WORKER if core_type is None else core_type
+        sems, ids = list(program.semaphores), []
+        for _ in range(2):
+            used = {sm.id for sm in sems if sm.core_type == ct and sm.core_ranges.contains(core)}
+            ids.append(min(set(range(16)) - used))
+            sems.append(ttnn.SemaphoreDescriptor(id=ids[-1], core_type=ct, core_ranges=ttnn.CoreRangeSet([ttnn.CoreRange(core, core)]),
+                                                 initial_value=0))
+        program.semaphores = sems
+        return [0, ids[0], ids[1]]
+
+    patch(ttnn, "setup_fabric_connection", setup_fabric_connection)
     # (the hubs' fabric check, qwen36_resident/fabric_guard.py: the 1D fabric the device would open, its ring wired)
     patch(ttnn, "get_fabric_config", lambda: ttnn.FabricConfig.FABRIC_1D_RING if model_mod.FABRIC_RING else ttnn.FabricConfig.FABRIC_1D)
     patch(model_mod.fabric_guard, "wrap_wired", lambda *a, **kw: True)
