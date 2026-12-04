@@ -78,9 +78,10 @@ def test_the_demo_environment_applies_it(tmp_path, monkeypatch):
 
 def test_the_info_pairs():
     assert D.prefill_moe_info({}, {}) == {"prefill_moe": "demo"}
-    slab = types.SimpleNamespace(STATS={"calls": 1176, "forms": [512, 1024, 2048]})
+    slab = types.SimpleNamespace(STATS={"calls": 1176, "forms": [512, 1024, 2048], "overflows": 0})
     assert D.prefill_moe_info({"QWEN38_SLAB_MOE": "slab.moe:routed_partial"}, {"slab.moe": slab}) == {
-        "prefill_moe": "slab.moe:routed_partial", "prefill_moe_calls": "1176", "prefill_moe_forms": "512/1024/2048"}
+        "prefill_moe": "slab.moe:routed_partial", "prefill_moe_calls": "1176", "prefill_moe_forms": "512/1024/2048",
+        "prefill_moe_overflows": "0"}
     assert D.prefill_moe_info({"QWEN38_SLAB_MOE": "slab.moe_tap:routed_partial"}, {}) == {"prefill_moe": "slab.moe_tap:routed_partial"}
 
 
@@ -124,3 +125,75 @@ def test_the_run_config_uses_the_slab_paths_records_or_only_reports(tmp_path, mo
         M.main([*base, "--prefill-moe", "slab", "--tt-metal", "pinned"])             # the pinned tree has no hook
     with pytest.raises(SystemExit):
         M.main([*base, "--prefill-moe", "slab", "--prefill-slab", "0"])
+
+
+class SlabModule(types.ModuleType):
+    class SlabMoeOverflow(RuntimeError):
+        pass
+
+    def __init__(self):
+        super().__init__("slab.moe")
+        self.checks = []
+        self.STATS = {"calls": 3, "forms": [2048], "overflows": 0}
+
+    def check_overflows(self, raise_new=True):
+        self.checks.append(raise_new)
+
+
+def test_the_check_runs_only_with_the_slab_moe(monkeypatch):
+    slab = SlabModule()
+    D.check_prefill_moe(True, {"QWEN38_SLAB_MOE": "slab.moe:routed_partial"}, {"slab.moe": slab})
+    D.check_prefill_moe(False, {"QWEN38_SLAB_MOE": "slab.moe:routed_partial"}, {"slab.moe": slab})
+    D.check_prefill_moe(True, {}, {"slab.moe": slab})                                    # the demo's MoE: nothing to read
+    D.check_prefill_moe(True, {"QWEN38_SLAB_MOE": "slab.moe_tap:routed_partial"}, {"slab.moe": slab})   # slab_check's tap
+    D.check_prefill_moe(True, {"QWEN38_SLAB_MOE": "slab.moe:routed_partial"}, {})       # not loaded yet: nothing ran
+    assert slab.checks == [True, False]
+    assert D.prefill_moe_info({"QWEN38_SLAB_MOE": "slab.moe:routed_partial"}, {"slab.moe": slab})["prefill_moe_overflows"] == "0"
+    assert D.is_moe_overflow(slab.SlabMoeOverflow("x"), {"slab.moe": slab}) and not D.is_moe_overflow(RuntimeError("x"), {"slab.moe": slab})
+
+
+def test_the_engine_session_checks_after_every_prefill(monkeypatch):
+    calls = []
+
+    class Base:
+        committed = []
+
+        def _prefill_chunked(self, token_ids, following_token, should_stop, vision=None, *, between_chunks=None, event_rows=None, **kw):
+            calls.append("prefill")
+            return "result"
+    monkeypatch.setattr(D, "check_prefill_moe", lambda raise_new=True: calls.append(("check", raise_new)))
+    cls = D._engine_session_class(types.SimpleNamespace(Qwen38ChatSession=Base), types.SimpleNamespace(alignment_steps=lambda a, b: 0))
+    assert cls()._prefill_chunked([1, 2, 3], 4, lambda: None) == "result" and calls == ["prefill", ("check", True)]
+
+
+def test_an_overflow_fails_the_request_and_the_session_serves_the_next(monkeypatch):
+    sys.path.insert(0, str(ROOT / "tt" / "tests"))
+    from test_engine_demo import FakeSession, Hk, backend, req
+    slab = SlabModule()
+    monkeypatch.setitem(sys.modules, "slab.moe", slab)
+
+    class Session(FakeSession):
+        resets = 0
+
+        def complete(self, ids, *a, **k):
+            if self.fail is not None:
+                self.poisoned = True                                   # the demo marks the session on any error (qwen38_chat_session.py:1698-1700)
+                err, self.fail = self.fail, None
+                raise err
+            return super().complete(ids, *a, **k)
+
+        def reset(self):
+            self.resets += 1
+            self.committed = []
+
+    s = Session(script=[5, 6], fail=slab.SlabMoeOverflow("the slab MoE's dispatch overflowed 1 time(s) in this prefill"))
+    b, rt = backend(s)
+    logs = []
+    b.start(logs.append)
+    with pytest.raises(slab.SlabMoeOverflow):
+        b.generate(req(), Hk())
+    assert s.poisoned is False and s.resets == 1 and b._unclean is False and any("the session is reset" in m for m in logs)
+    hk = Hk()
+    assert b.generate(req(), hk).finish == "length" and hk.tokens == [5, 6]   # the next request is served
+    b.close()
+    assert rt.closed is False

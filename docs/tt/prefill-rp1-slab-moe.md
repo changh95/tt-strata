@@ -693,3 +693,33 @@ No hang. Every first run went phase by phase.
 **Device steps** (`probes/p1/rp1/rp1-dropin.sh`): the run-config made by make_run_config with `--prefill-moe slab`; the engine smoke
 (start, bitexact, stop, quit; replay reported) below 53 C; the speed table on that config below 50 C with s17's method and prompts
 (prompt 1,620 / 2,062 / 2,257 tok/s at 1K / 4K / 32K). Then, from the lead's queue: records with `--repeat 2`, Ref A' and G7.
+
+## 19. The dispatch's overflow in serving: a sticky count, checked once per prefill (2026-12-04)
+
+The dispatch can overflow: a phase's units beyond its buffer (`cap`, status 2) or a core's list beyond its page (status 3). Then every
+list page of that phase says 0 units: the phase does nothing, and the partial lacks that phase's work. slab_check reads the status page
+after its own runs. In serving nobody read it, so an overflow would have given a wrong prompt state, silently. The cap covers the
+2048-row worst case (384 phase A blocks x 8 roles) and no overflow has been seen; this turns one into an error anyway (lead, 2026-12-04).
+- **Device** (`kernels/moe_dispatch.cpp`): on status 2 or 3 the builder reads the errors page (one 64 B page per chip, a new table,
+  common runtime arg 3), adds 1 to its phase's count (word 4 x phase; word 4 x phase + 1 the last bad status) and writes back its own
+  16 B. No other core writes those 16 B and nothing on the device resets them: the counts are sticky over every call since the tables
+  were zeroed. It runs only on an overflow, so a normal dispatch does exactly what it did.
+- **Host** (`tt/slab/moe.py`): `SlabMoe.overflow_counts()` reads the page of each chip; `check_overflows()` sums the counts of every
+  scratch the drop-in serves and raises `SlabMoeOverflow` when the sum is above the last one it saw.
+- **Engine** (`tt/engine/engine_demo.py`): once after the warm passes and captures (`raise_new` False: their own count goes to INFO
+  as `prefill_moe_overflows`, never an error), then after every prefill (`EngineSession._prefill_chunked`), before any token of the
+  request is sent. An overflow fails that request. The demo marks its session poisoned on any error; the engine knows this one left the
+  device fine (every program ran to its end), so it clears the mark, resets the session to position 0 (and the resident flow's
+  `unclean`) and serves the next request. The cost is one 64 B read per chip per prefill.
+- **Check on the device** (`slab_check synthetic --dispatch device --overflow-check`): the dispatch at the smallest cap (128, `dcap`;
+  the radix sort needs cap + 128 cores >= 256) on the synthetic routing, whose phase A, B and C units exceed it per the host plan
+  (C has 8 per row tile, 512 at 2048 rows); the status of each chip and phase as the plan says, the counts up by exactly 1 where it
+  overflowed, A, B and C run to their end on the empty lists, `check_overflows` raises; the default cap again gives the host's lists
+  and leaves the counts.
+- **Incident 2 (2026-12-04)**: the first try hung in that forced dispatch. Builder C had no cap: at 128 its 512 units ran into the
+  next scratch regions and `sort_combine` stored to a wild address (reproduced on the host under AddressSanitizer with the kernel's
+  layout). The default dispatch with the errors page had run and matched the host. Fix: `combine_units` stops at the cap and the
+  kernel's overflow check covers phase C too; the builders' layout is one definition (`BuilderLayout<cap>` in moe_dispatch.hpp) that
+  the host harness runs in one buffer, with a check that the regions after the units stay unchanged, under AddressSanitizer at caps
+  128 and 512 (`test_a_small_cap_overflows_safely...`, which fails on the old code). The next device run takes the default dispatch
+  first, the forced overflow as a separate step after it.

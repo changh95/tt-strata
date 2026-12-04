@@ -264,12 +264,15 @@ inline uint32_t phase_units(
 }
 
 // Phase C's units: per row tile and chunk, the planes of the row tile (its largest local slot count, at least 1).
-inline uint32_t combine_units(const uint32_t* tile_max, uint32_t row_tiles, const Rates& r, Unit* out) {
+inline uint32_t combine_units(const uint32_t* tile_max, uint32_t row_tiles, const Rates& r, Unit* out, uint32_t cap) {
     uint32_t n = 0;
     for (uint32_t rt = 0; rt < row_tiles; rt++) {
         const uint32_t planes = tile_max[rt] ? tile_max[rt] : 1;
         const uint32_t cost = (planes + 1) * kCombinePlaneBytes / r.core_bpns + r.unit_ns;
         for (uint32_t ch = 0; ch < kChunks; ch++) {
+            if (n >= cap) {                     // as phase_units: more units than the buffer holds (incident 2026-12-04 (2))
+                return cap + 1;
+            }
             Unit& u = out[n++];
             u.w[0] = rt;
             u.w[1] = ch;
@@ -512,6 +515,34 @@ inline uint32_t encode_page(const Unit* u, const uint32_t* order, const uint32_t
     page[0] = start[c + 1] - start[c];
     return w;
 }
+
+// ---- the builders' scratch layout ----------------------------------------------------------------------------------------------------
+// Offsets in the dispatch's scratch circular buffer (moe_dispatch.cpp), one definition for the kernel and the host harness
+// (tt/tests/slab_dispatch_harness.cpp runs the builders in one buffer laid out like this, under AddressSanitizer in the tests): the
+// workers' reports first (the same offset on every dispatch core), then the builder's regions. units, order and core_of hold `cap`
+// entries, slot cap + kMaxCores (the bucket's fill counters after the slots, the radix sort's 256 counters). Every builder step stays
+// within them only because phase_units and combine_units stop at cap (incident 2026-12-04 (2): combine_units did not, and at a forced cap
+// of 128 phase C's 512 units ran into the next regions; docs/tt/prefill-rp1-slab-moe.md §19).
+constexpr uint32_t kMaxWorkers = 16;
+constexpr uint32_t kReportBytes = 576;          // 128 counts + 4 tile maxima, padded to 64 B
+constexpr uint32_t kMaxCores = 128;
+constexpr uint32_t kMarkWords = 32;             // a core's marks page: 128 B
+constexpr uint32_t kPackBytes = 80 * 1024;      // the packed pages of one phase: at most cores x 16 + cap x 24 + cores x 4 B
+constexpr uint32_t kReportsEnd = kMaxWorkers * kReportBytes;
+
+template <uint32_t cap>
+struct BuilderLayout {
+    static constexpr uint32_t total = kReportsEnd, first = total + 512, tile_max = first + 512, pages = tile_max + 512;
+    static constexpr uint32_t status = pages + 2 * 2048, errors = status + 64, units = errors + 64;
+    static constexpr uint32_t order = units + cap * sizeof(Unit), core_of = order + cap * 4, slot = core_of + cap * 4;
+    static constexpr uint32_t small = slot + (cap + kMaxCores) * 4;     // per_core, heap, load, start: kMaxCores + 1 words each
+    static constexpr uint32_t heap = (small + 4 * (kMaxCores + 1) * 4 + 7) / 8 * 8, table = heap + kMaxCores * 8;
+    static constexpr uint32_t pack = (table + sizeof(CostTable) + 63) / 64 * 64, marks = pack + kPackBytes, end = marks + kMarkWords * 4;
+    static_assert(sizeof(Unit) == 32, "a unit is 8 words");
+    static_assert(kReportsEnd % 64 == 0 && errors % 64 == 0, "the errors page is read from DRAM into a 64 B aligned slot");
+    static_assert(kMaxCores * 16 + cap * 24 + kMaxCores * 4 <= kPackBytes, "the packed region holds a phase's pages");
+    static_assert(cap + kMaxCores >= 256, "the radix sort's counters live in the slot region");
+};
 
 }  // namespace dispatch
 }  // namespace slab

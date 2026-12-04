@@ -396,6 +396,8 @@ def dispatch_report(ttnn, moe) -> dict:
         out["lists_equal"].append(same)
     out["equal"] = (all(out["rows_equal"]) and all(out["tok_equal"]) and all(out["lists_equal"])
                     and all(s[0] == 1 and s[2] == 1 and s[3] == 1 for s in out["status"]))
+    if "errors" in moe.tables:                       # the sticky overflow counts per chip, phases A B C (all 0 unless a dispatch overflowed)
+        out["overflow_counts"] = moe.overflow_counts()
     if "marks" in moe.tables:
         out["marks_us"] = dispatch_marks(ttnn, moe)
     return out
@@ -436,6 +438,50 @@ def dispatch_variant_knobs(name: str) -> dict:
             raise ValueError(f"dispatch variant {name!r}: want k=v:k=v over {DISPATCH_KNOBS}")
         knobs[k] = int(v)
     return knobs
+
+
+def overflow_check(ttnn, mesh, moe, x, w01, w2, routing, log=print) -> dict:
+    """The dispatch's overflow path on the device (docs §19): with the smallest cap every phase whose units exceed it (the host plan says
+    which: at 2048 rows phase C's 512 units do too) writes status 2, adds 1 to its sticky count in the errors page and leaves every list
+    page of that phase at 0 units; A, B and C then run to their end (bounded); the drop-in's check_overflows raises on the new count; the
+    default cap again gives the host's lists and leaves the counts as they are."""
+    from slab import moe as SM
+    out: dict = {}
+    want = [[2 if sum(len(u) for u in getattr(p, ph)) > SM.DISPATCH_CAP_MIN else 1 for ph in ("a", "b", "c")] for p in moe.plans]
+    key = ("slab_check", id(mesh))
+    saved_cap, saved_seen = moe.dcap, SM.STATS["overflows"]
+    SM._SCRATCH[key] = moe                                   # check_overflows reads every registered scratch: this one alone
+    try:
+        out["counts_before"] = moe.overflow_counts()
+        SM.STATS["overflows"] = sum(map(sum, out["counts_before"]))
+        moe.dcap = SM.DISPATCH_CAP_MIN
+        try:
+            rep = prepare(ttnn, mesh, moe, moe.indices, moe.scores, routing, "device", log)
+        except ListsDiffer as e:
+            rep = e.rep
+        out["status"], out["want_status_abc"] = rep["status"], want
+        first_run(ttnn, mesh, moe, x, w01, w2, log, phases="ABC")
+        out["counts_after"] = moe.overflow_counts()
+        try:
+            SM.check_overflows()
+            out["check_raised"] = False
+        except SM.SlabMoeOverflow as e:
+            out["check_raised"], out["check_message"] = True, str(e)[:300]
+    finally:
+        moe.dcap = saved_cap
+        SM._SCRATCH.pop(key, None)
+        SM.STATS["overflows"] = saved_seen
+    out["default_dispatch"] = {k: v for k, v in prepare(ttnn, mesh, moe, moe.indices, moe.scores, routing, "device", log).items()
+                               if k in ("equal", "status")}
+    out["counts_final"] = moe.overflow_counts()
+    b, a = out["counts_before"], out["counts_after"]
+    bumped = [[a[c][p] - b[c][p] for p in range(3)] for c in range(len(b))]
+    out["pass"] = (any(w == 2 for chip in want for w in chip)
+                   and all([out["status"][c][0], out["status"][c][2], out["status"][c][3]] == want[c] for c in range(len(want)))
+                   and bumped == [[int(w == 2) for w in chip] for chip in want]
+                   and out["check_raised"] and out["default_dispatch"]["equal"] and out["counts_final"] == a)
+    log(json.dumps({"overflow_check": out}))
+    return out
 
 
 def time_dispatch_variants(ttnn, mesh, moe, x, w01, w2, reps: int, names, routing, log=print, guard: MissGuard | None = None) -> dict:
@@ -706,6 +752,8 @@ def run_synthetic(ns, ens, log) -> dict:
         report["calibrated"] = calibrate(ttnn, mesh, moe, xt, w01, w2, ns.reps, dev, report["ms_variants"], log, guard, routing, ns.dispatch)
         report["rates_variants"] = rates_variants(ttnn, mesh, moe, xt, w01, w2, ns.reps, dev, rates_variant_names(ns), log, guard, routing,
                                                   ns.dispatch)
+        if ns.overflow_check:
+            report["overflow_check"] = overflow_check(ttnn, mesh, moe, xt, w01, w2, routing, log)
         moe.close()
     finally:
         if guard is not None:
@@ -890,6 +938,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--dispatch-variants", default="",
                     help=f"with --dispatch device: phase D again with switches k=v:k=v over {', '.join(DISPATCH_KNOBS)} (1 = the default), "
                          "each checked against the host's lists and timed")
+    ap.add_argument("--overflow-check", action="store_true",
+                    help="synthetic, with --dispatch device: the dispatch's overflow path at its smallest cap (status, sticky counts, empty "
+                         "lists, the drop-in's check), then the default again")
     ap.add_argument("--rates-variants", default="",
                     help=f"after the timing variants: the schedule with other rates, k=v:k=v over {', '.join(RATE_FIELDS)} (moe_work.Rates), "
                          "each bit-equal to the default and timed")
@@ -899,6 +950,8 @@ def main(argv: list[str]) -> int:
         run_knobs(ns.knobs)
     except ValueError as e:
         raise SystemExit(f"--knobs: {e}") from None
+    if ns.overflow_check and (ns.mode != "synthetic" or ns.dispatch != "device"):
+        raise SystemExit("--overflow-check runs in synthetic mode with --dispatch device")
     variant_names(ns)
     dispatch_variant_names(ns)
     rates_variant_names(ns)
@@ -917,7 +970,7 @@ def main(argv: list[str]) -> int:
     else:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
-    summary = {k: report.get(k) for k in ("dispatch", "dispatch_variants", "rates_variants", "verdict_kernels", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
+    summary = {k: report.get(k) for k in ("dispatch", "overflow_check", "dispatch_variants", "rates_variants", "verdict_kernels", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)

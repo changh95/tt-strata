@@ -39,7 +39,7 @@ def dropin(monkeypatch):
     from slab import moe as SM
     monkeypatch.setattr(SM, "_SCRATCH", {})
     monkeypatch.setattr(SM, "_SLABS", {})
-    monkeypatch.setattr(SM, "STATS", {"calls": 0, "forms": []})
+    monkeypatch.setattr(SM, "STATS", {"calls": 0, "forms": [], "overflows": 0})
     return t, mesh, SM, allocs, uploads
 
 
@@ -70,12 +70,12 @@ def test_every_slab_form_shares_one_scratch_allocated_at_the_first_call(dropin):
     assert len({id(o) for o in outs}) == len(outs)           # a fresh partial per call (the demo frees it after its add)
     tiles = SM.W.tiles_bound(SM.ROWS_MAX)
     assert allocs[:2] == [[tiles * 32, 640], [tiles * 8, 32 * 10 * 32]]     # the scratch, once, for 2048 rows (the first call was 512)
-    assert len(uploads) == 7 and [2048 // 32 * 4, 32 * SM.W.TOK_WORDS] in uploads       # the tables zeroed once; the token table for 2048
+    assert len(uploads) == 8 and [2048 // 32 * 4, 32 * SM.W.TOK_WORDS] in uploads       # the tables zeroed once (the errors page too); the token table for 2048
     owner = SM._SCRATCH[id(mesh)]
     assert owner.rows == SM.ROWS_MAX and owner.partial is None
     slabs = {r: SM._SLABS[(id(mesh), r)] for r in (512, 1024, 2048)}
     assert all(s.a is owner.a and s.contrib is owner.contrib and s.tables is owner.tables for s in slabs.values())
-    assert SM.STATS == {"calls": 5, "forms": [512, 1024, 2048]}
+    assert SM.STATS == {"calls": 5, "forms": [512, 1024, 2048], "overflows": 0}
     assert SM.scratch_bytes(owner) == tiles * 32 * 640 * 2 + tiles * 8 * 32 * 320 * 2          # about 157 MB per chip
     # every call: D (per chip), A, B, C on the shared buffers; C with both NOCs
     d, a, b, c = t.calls[-4:]
@@ -113,3 +113,58 @@ def test_a_slab_cannot_share_a_smaller_scratch(dropin):
     with pytest.raises(RuntimeError, match="out"):
         small.ensure_tables()
         small.run(FakeTensor([1, 1, 512, 2560], "bfloat16", "TILE_LAYOUT"), W01, W2, phases="XABC")
+
+
+def test_the_overflow_counts_are_sticky_and_a_new_one_fails_the_check(dropin):
+    t, mesh, SM, allocs, uploads = dropin
+    SM.routed_partial(types.SimpleNamespace(mesh_device=mesh), *inputs(2048), W01, W2)
+    owner = SM._SCRATCH[id(mesh)]
+    assert "errors" in owner.tables and owner.tables["errors"].shape == [4, SM.ERROR_WORDS]       # zeroed with the tables, one page a chip
+    (d,) = [c for c in t.calls if len(c[1]) == 4][-1:]                                             # the dispatch: one program per chip
+    for program in d[1].values():
+        (k,) = program.kernels
+        assert k.common_runtime_args[3] == owner.tables["errors"].addr and dict(k.named_compile_time_args)["cap"] == SM.DISPATCH_CAP
+    assert owner.tables["errors"] in d[0]
+    counts = {"now": [[0, 0, 0]] * 4}
+    owner.overflow_counts = lambda: counts["now"]
+    assert SM.check_overflows(raise_new=False) == 0 and SM.STATS["overflows"] == 0
+    counts["now"] = [[2, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]                                  # the warm passes overflowed twice:
+    assert SM.check_overflows(raise_new=False) == 2                                                # recorded, not an error
+    assert SM.check_overflows() == 2                                                               # nothing new since
+    counts["now"] = [[2, 1, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]]
+    with pytest.raises(SM.SlabMoeOverflow, match="1 time"):
+        SM.check_overflows()
+    assert SM.STATS["overflows"] == 3 and SM.check_overflows() == 3                               # reported once
+    owner.dcap = 64
+    with pytest.raises(ValueError, match="dcap"):
+        owner.program_dispatch(*inputs(2048)[1].__dict__.values())
+
+
+def test_slab_checks_overflow_check_passes_only_on_the_expected_counts(monkeypatch):
+    sys.path.insert(0, str(TT / "tools"))
+    import slab_check as S
+    from slab import moe as SM
+    monkeypatch.setattr(SM, "_SCRATCH", {})
+    monkeypatch.setattr(SM, "STATS", {"calls": 0, "forms": [], "overflows": 0})
+    plan = types.SimpleNamespace(a=[[0] * 100, [0] * 100], b=[[0] * 60, [0] * 40], c=[[0] * 300, [0] * 212])   # A and C overflow 128
+    state = {"counts": [[0, 0, 0]] * 4, "bump": [[1, 0, 1]] * 4}
+
+    class Moe:
+        dcap, plans, indices, scores = SM.DISPATCH_CAP, [plan] * 4, None, None
+
+        def overflow_counts(self):
+            return state["counts"]
+
+    def prepare(ttnn, mesh, moe, ind, sc, routing, mode, log):
+        if moe.dcap == SM.DISPATCH_CAP_MIN:
+            state["counts"] = [[c + b for c, b in zip(cs, bs)] for cs, bs in zip(state["counts"], state["bump"])]
+            raise S.ListsDiffer({"equal": False, "status": [[2, 160, 1, 2]] * 4})
+        return {"equal": True, "status": [[1, 160, 1, 1]] * 4}
+    monkeypatch.setattr(S, "prepare", prepare)
+    monkeypatch.setattr(S, "first_run", lambda *a, **k: {})
+    moe = Moe()
+    out = S.overflow_check(None, "mesh", moe, "x", "w01", "w2", ("s", "i"), lambda m: None)
+    assert out["pass"] and out["check_raised"] and out["want_status_abc"] == [[2, 1, 2]] * 4
+    assert moe.dcap == SM.DISPATCH_CAP and SM._SCRATCH == {} and SM.STATS["overflows"] == 0      # all put back
+    state["counts"], state["bump"] = [[0, 0, 0]] * 4, [[1, 1, 1]] * 4                          # B counted without overflowing: fail
+    assert not S.overflow_check(None, "mesh", moe, "x", "w01", "w2", ("s", "i"), lambda m: None)["pass"]

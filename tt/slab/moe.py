@@ -55,6 +55,8 @@ DISPATCH_TOKENS = 128              # tokens per dispatch worker (moe_dispatch.cp
 DISPATCH_CAP = 3072                # units the dispatch leader can hold per phase (worst case at 2048 rows: 384 phase A blocks x 8 roles)
 DISPATCH_SCRATCH = 256 * 1024      # the dispatch cores' scratch circular buffer (moe_dispatch.cpp: the leader's layout, about 244 KB at cap)
 STATUS_WORDS = 16                  # the dispatch status page: [status, gathered row tiles, 0, ...]
+ERROR_WORDS = 16                   # the dispatch's errors page: per phase p, word 4p its overflow count (sticky), 4p + 1 the last bad status
+DISPATCH_CAP_MIN = 128             # moe_dispatch.cpp: the radix sort's counters need cap + 128 cores >= 256
 MARK_WORDS = 32                    # the dispatch's marks: pages 0-2 the builders' steps (A, B, C), page 3 + k worker k's (kMarkWords)
 DISPATCH_WORKERS_MAX = 16
 DISPATCH_BUILDERS = 3              # moe_dispatch.cpp version 2: phases A, B and C's lists built in parallel on logical cores 0, 1, 2
@@ -97,7 +99,8 @@ class SlabMoe:
     def __init__(self, mesh, rows: int, ring_order: Sequence[int], *, fidelity: str = "LoFi", mt_a: int = W.MT_A, mt_b: int = W.MT_B,
                  cores: int | None = None, rates: W.Rates | None = None, role_rot: bool = True, score_comp: bool | None = None,
                  probe: int = 0, rd_mode: int = 2, rd_pkt: int = 11520, wr_noc2: int = 1, c_rd2: int = 1, c_wr2: int = 1, dsort: int = 1,
-                 dcost: int = 1, dpack: int = 1, dlpt: int = 1, scratch: "SlabMoe | None" = None, own_partial: bool = True):
+                 dcost: int = 1, dpack: int = 1, dlpt: int = 1, dcap: int = DISPATCH_CAP, scratch: "SlabMoe | None" = None,
+                 own_partial: bool = True):
         import ttnn
         self.ttnn, self.mesh, self.rows = ttnn, mesh, rows
         if rows % TILE:
@@ -122,6 +125,7 @@ class SlabMoe:
         self.rd_mode, self.rd_pkt, self.wr_noc2 = rd_mode, rd_pkt, wr_noc2
         self.c_rd2, self.c_wr2 = c_rd2, c_wr2                                       # phase C's two-NOC reads / writes
         self.dsort, self.dcost, self.dpack, self.dlpt = dsort, dcost, dpack, dlpt   # the dispatch's speed switches (moe_dispatch.cpp)
+        self.dcap = dcap                 # the dispatch's units per phase (a smaller one forces its overflow path: slab_check --overflow-check)
         self.score_comp = fidelity in W.TRUNCATING_FIDELITIES if score_comp is None else score_comp
         self.rates = rates or W.Rates()
         self.cb = CbPlan.of(mt_a, mt_b)
@@ -191,6 +195,7 @@ class SlabMoe:
             "list_a": self._put(z(self.cores_padded, W.LIST_WORDS)), "list_b": self._put(z(self.cores_padded, W.LIST_WORDS)),
             "list_c": self._put(z(self.cores_padded, W.LIST_WORDS)), "rows": self._put(z(self.tiles_max, W.ROWS_WORDS)),
             "tok": self._put(z(self.rows_cap // TILE, TILE * W.TOK_WORDS)), "status": self._put(z(1, STATUS_WORDS)),
+            "errors": self._put(z(1, ERROR_WORDS)),
             "marks": self._put(z(DISPATCH_BUILDERS + DISPATCH_WORKERS_MAX, MARK_WORDS)),
         })
 
@@ -244,13 +249,15 @@ class SlabMoe:
         rt = ttnn.RuntimeArgs()
         for i, (x, y) in enumerate(cores):
             rt[x][y] = [(0, 2, 3)[i], 0] if i < DISPATCH_BUILDERS else [1, i - DISPATCH_BUILDERS]
-        named = [("cap", DISPATCH_CAP), ("mt_a", self.mt_a), ("mt_b", self.mt_b), ("list_bytes", LIST_BYTES), ("sem_reports", 0),
+        if not DISPATCH_CAP_MIN <= self.dcap <= DISPATCH_CAP:
+            raise ValueError(f"dcap {self.dcap}: the dispatch takes {DISPATCH_CAP_MIN} to {DISPATCH_CAP} units per phase")
+        named = [("cap", int(self.dcap)), ("mt_a", self.mt_a), ("mt_b", self.mt_b), ("list_bytes", LIST_BYTES), ("sem_reports", 0),
                  ("scratch_bytes", DISPATCH_SCRATCH), ("dsort", int(self.dsort)), ("dcost", int(self.dcost)), ("dpack", int(self.dpack)),
                  ("dlpt", int(self.dlpt))] + list(zip(("chip_bpns", "core_bpns", "a_tile_ns", "b_tile_ns", "unit_ns"), self.rates.words()))
         t = self.tables
         pd = ttnn.MeshProgramDescriptor()
         for chip in range(self.chips):
-            common = [chip, self.rows, workers, 0, 0, indices.buffer_address(), scores.buffer_address(),
+            common = [chip, self.rows, workers, t["errors"].buffer_address(), 0, indices.buffer_address(), scores.buffer_address(),
                       t["rows"].buffer_address(), t["tok"].buffer_address(), t["list_a"].buffer_address(), t["list_b"].buffer_address(),
                       t["list_c"].buffer_address(), t["status"].buffer_address(), len(self.cores), t["marks"].buffer_address()]
             for p in phys:
@@ -270,8 +277,21 @@ class SlabMoe:
         """Enqueue phase 0 on the routing tensors ([1, 1, R, 10] ROW_MAJOR BF16 / UINT16 in DRAM, replicated)."""
         self.ensure_tables()
         t = self.tables
-        self.ttnn.generic_op([indices, scores, t["rows"], t["tok"], t["list_a"], t["list_b"], t["list_c"], t["marks"], t["status"]],
+        self.ttnn.generic_op([indices, scores, t["rows"], t["tok"], t["list_a"], t["list_b"], t["list_c"], t["marks"], t["errors"], t["status"]],
                              self.program_dispatch(scores, indices))
+
+    def overflow_counts(self) -> list[list[int]]:
+        """Per chip, the dispatch's overflow count of phases A, B and C since the tables were zeroed (a device read: never during a
+        capture)."""
+        import torch
+        ttnn = self.ttnn
+        if "errors" not in self.tables:
+            return [[0, 0, 0] for _ in range(self.chips)]
+        out = []
+        for d in ttnn.get_device_tensors(self.tables["errors"]):
+            w = ttnn.to_torch(d).to(torch.int64).reshape(-1) & 0xFFFFFFFF
+            out.append([int(w[4 * p]) for p in range(3)])
+        return out
 
     def _mesh_program(self, kernels, cbs):
         ttnn = self.ttnn
@@ -403,7 +423,12 @@ def routing_to_host(routing_scores, routing_indices):
 ROWS_MAX = 2048                    # the largest slab form (the demo's contracts; tt/engine/engine_main.py SLAB_ROWS)
 _SCRATCH: dict = {}                # id(mesh) -> the ROWS_MAX SlabMoe that owns the DRAM scratch every form shares
 _SLABS: dict = {}                  # (id(mesh), rows) -> the SlabMoe of that form (on the shared scratch)
-STATS = {"calls": 0, "forms": []}  # for the engine's INFO and the evidence: calls so far (warm passes and captures), forms built
+STATS = {"calls": 0, "forms": [], "overflows": 0}   # for the engine's INFO and the evidence: calls so far (warm passes and captures),
+                                                    # forms built, the dispatch overflows seen by check_overflows
+
+
+class SlabMoeOverflow(RuntimeError):
+    """The dispatch overflowed in a slab since the last check: that phase did nothing, so the prefill's state is wrong."""
 
 
 def check_inputs(ttnn, full_hidden, routing, rows: int) -> None:
@@ -444,6 +469,21 @@ def slab_for(mesh, rows: int) -> SlabMoe:
     _SLABS[key] = slab
     STATS["forms"] = sorted({r for (_, r) in _SLABS})
     return slab
+
+
+def check_overflows(raise_new: bool = True) -> int:
+    """The dispatch's sticky overflow counts on every mesh the drop-in serves (one small read per chip), summed. A count above the last
+    one seen raises SlabMoeOverflow (raise_new) after recording it, so a request whose prefill overflowed fails instead of decoding from
+    a wrong state. The engine calls it once after each prefill, and once after the warm passes with raise_new False (their own count,
+    for INFO). Outside any capture: it reads the device."""
+    counts = {key: owner.overflow_counts() for key, owner in _SCRATCH.items()}
+    total = sum(sum(chip) for per_chip in counts.values() for chip in per_chip)
+    seen = STATS["overflows"]
+    STATS["overflows"] = total
+    if raise_new and total > seen:
+        raise SlabMoeOverflow(f"the slab MoE's dispatch overflowed {total - seen} time(s) in this prefill (per chip, phases A B C: "
+                              f"{list(counts.values())}); that phase's lists were empty, so the prompt state is wrong")
+    return total
 
 
 def scratch_bytes(slab: SlabMoe) -> int:

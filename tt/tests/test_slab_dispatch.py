@@ -29,11 +29,26 @@ def harness(tmp_path_factory):
     return exe
 
 
-def run(exe, ind, bits, chip, K, rates=W.Rates(), mt_a=W.MT_A, mt_b=W.MT_B, dsort=1, dcost=1, dlpt=1):
-    lines = [" ".join(map(str, [len(ind), K, chip, CORES, mt_a, mt_b, *rates.words(), dsort, dcost, dlpt]))]
+@pytest.fixture(scope="module")
+def harness_asan(tmp_path_factory):
+    """The harness under AddressSanitizer and UBSan: a builder step that indexes past the scratch buffer stops it (incident
+    2026-12-04 (2): phase C's units ran past their region at a forced cap of 128 and the dispatch hung on the device)."""
+    gxx = shutil.which("g++")
+    if gxx is None:
+        pytest.skip("no g++ on this host")
+    exe = tmp_path_factory.mktemp("dispatch-asan") / "harness"
+    r = subprocess.run([gxx, "-std=c++17", "-O1", "-g", "-Wall", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+                        "-o", str(exe), str(TT / "tests" / "slab_dispatch_harness.cpp")], capture_output=True, text=True)
+    if r.returncode != 0:
+        pytest.skip(f"no sanitizer build here: {r.stderr[-300:]}")
+    return exe
+
+
+def run(exe, ind, bits, chip, K, rates=W.Rates(), mt_a=W.MT_A, mt_b=W.MT_B, dsort=1, dcost=1, dlpt=1, cap=None):
+    lines = [" ".join(map(str, [len(ind), K, chip, CORES, mt_a, mt_b, *rates.words(), dsort, dcost, dlpt])) + (f" cap {cap}" if cap else "")]
     lines += [" ".join(map(str, list(map(int, i)) + list(map(int, b)))) for i, b in zip(ind, bits)]
     out = subprocess.run([str(exe)], input="\n".join(lines) + "\n", capture_output=True, text=True, check=True).stdout
-    res = {"rows": {}, "tok": {}, "lists": {"A": {}, "B": {}, "C": {}}}
+    res = {"rows": {}, "tok": {}, "lists": {"A": {}, "B": {}, "C": {}}, "overflow": []}
     for line in out.splitlines():
         f = line.split()
         if f[0] == "tiles":
@@ -42,6 +57,8 @@ def run(exe, ind, bits, chip, K, rates=W.Rates(), mt_a=W.MT_A, mt_b=W.MT_B, dsor
             res["rows"][int(f[1])] = (int(f[2]), int(f[3]))
         elif f[0] == "tok":
             res["tok"][int(f[1])] = [int(v) for v in f[2:]]
+        elif f[0] == "overflow":
+            res["overflow"].append(f[1])
         elif f[0] == "list":
             res["lists"][f[1]][int(f[2])] = [int(v) for v in f[3:]]
     return res
@@ -135,3 +152,23 @@ def test_the_dispatch_equals_the_host_builder_on_real_windows(harness):
         for chip in range(4):
             check(harness, ind, sc, chip, 16)
     assert M.EXPERTS_PER_CHIP == 128
+
+
+@pytest.mark.parametrize("cap", [128, 512])
+def test_a_small_cap_overflows_safely_and_the_lists_of_a_phase_that_fits_are_the_hosts(harness_asan, cap):
+    """slab_check --overflow-check forces the dispatch's cap down to 128. Every phase whose units exceed it (phase C: 8 per row tile,
+    512 at 2048 rows) must stop at the cap and say so, with every list page of that phase at 0 units, and nothing may index past its
+    region of the scratch (the harness runs the kernel's layout under AddressSanitizer). A phase that fits keeps the host's lists."""
+    from slab import moe as SLAB
+    assert SLAB.DISPATCH_CAP == 3072 and SLAB.DISPATCH_CAP_MIN == 128 and SLAB.DISPATCH_SCRATCH == 256 * 1024
+    ind, sc = synthetic(2, 2048, 1)
+    plan = W.build(ind, sc.float(), 1, CORES)
+    dev = run(harness_asan, ind, bf16_bits(sc), 1, 16, cap=cap)
+    for name, per_core in (("A", plan.a), ("B", plan.b), ("C", plan.c)):
+        over = sum(len(units) for units in per_core) > cap
+        assert (name in dev["overflow"]) == over, (name, cap)
+        img = W.list_image(per_core, CORES)
+        for c in range(CORES):
+            words = dev["lists"][name][c]
+            assert words == ([0] if over else img[c, : len(words)].tolist()), (name, c)
+    assert "C" in dev["overflow"] if cap == 128 else "C" not in dev["overflow"]          # 512 C units: over 128, exactly 512 fit

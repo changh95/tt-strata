@@ -14,7 +14,9 @@
 //     (sort_combine), assigned and written. The three run in parallel; nothing waits for a leader.
 // Status: builder A writes [status, gathered row tiles] at word 0 of the status page, B its status at word 4, C at word 8: 1 done; 2 the
 // phase's units overflowed the builder's buffer; 3 a core's list overflowed its page. On 2 or 3 that phase's list pages all say 0 units
-// (its phase does nothing rather than read a wrong list).
+// (its phase does nothing rather than read a wrong list), and the builder adds 1 to its phase's count in the errors page (word 4 x phase;
+// word 4 x phase + 1 the last bad status). Only that builder writes those 16 B and nothing resets them on the device: the counts are sticky
+// over every call since the tables were zeroed, so the host can read them once per prefill (tt/slab/moe.py check_overflows; docs §19).
 // Speed switches (named compile-time args, 1 by default; 0 = the earlier way, for the variant matrix): dsort, A's and B's units by the
 // radix sort instead of heapsort; dcost, phase_units' costs through a table; dpack, a phase's list pages packed into one region and written
 // with one flush; dlpt, lpt_fast (packed heap keys, the first `cores` units placed directly) instead of lpt, and C's counting sort by planes
@@ -27,7 +29,7 @@
 // dataflow_api_addrgen.h:209; InterleavedAddrGen, :281; noc_async_read / noc_async_write and their barriers, dataflow_api.h:547 / :876 /
 // :1921 / :1951 / :1980; get_arg_val / get_common_arg_val, :148 / :168; get_write_ptr, :325.
 // Runtime args: 0 role (0, 2, 3 the builders A, B, C; 1 a worker), 1 the worker's index. Common runtime args (per chip): 0 chip, 1 R, 2 K,
-// 3 4 unused, 5 ids, 6 scores (ROW_MAJOR [1, 1, R, 10], one page per row), 7 rows table, 8 token table, 9 10 11 the lists A B C, 12 status,
+// 3 errors page, 4 unused, 5 ids, 6 scores (ROW_MAJOR [1, 1, R, 10], one page per row), 7 rows table, 8 token table, 9 10 11 the lists A B C, 12 status,
 // 13 cores (list pages), 14 marks, then 3 + K pairs (x, y): the NOC coordinates of every dispatch core, builders first.
 #include <stdint.h>
 
@@ -41,18 +43,13 @@ using namespace slab::dispatch;
 constexpr uint32_t cb_scratch = 0;
 constexpr uint32_t kS = 128;                                  // tokens per worker (4 row tiles)
 constexpr uint32_t kRouteRead = 32;                           // bytes read of a routing row (its 20 B in a 64 B-aligned page)
-constexpr uint32_t kReportBytes = 576;                        // 128 counts + kS / 32 tile maxima, padded to 64 B
-constexpr uint32_t kMaxWorkers = 16;
 constexpr uint32_t kBuilders = 3;
-constexpr uint32_t kMaxCores = 128;
 constexpr uint32_t kCap = get_named_compile_time_arg_val("cap");
 constexpr uint32_t kScratch = get_named_compile_time_arg_val("scratch_bytes");
 constexpr bool kRadix = get_named_compile_time_arg_val("dsort") != 0;
 constexpr bool kTable = get_named_compile_time_arg_val("dcost") != 0;
 constexpr bool kPack = get_named_compile_time_arg_val("dpack") != 0;
 constexpr bool kFastLpt = get_named_compile_time_arg_val("dlpt") != 0;
-constexpr uint32_t kMarkWords = 32;                           // a core's marks page: 128 B
-constexpr uint32_t kPackBytes = 80 * 1024;                    // the packed pages of one phase: at most cores x 16 + cap x 24 + cores x 4 B
 constexpr uint32_t mt_a = get_named_compile_time_arg_val("mt_a");
 constexpr uint32_t mt_b = get_named_compile_time_arg_val("mt_b");
 constexpr uint32_t list_bytes = get_named_compile_time_arg_val("list_bytes");
@@ -63,19 +60,15 @@ constexpr Rates kRates = {get_named_compile_time_arg_val("chip_bpns"), get_named
 
 // the scratch circular buffer (same address on every dispatch core): the reports at the same offset on every core, then the worker's
 // layout or the builder's
-constexpr uint32_t R_REPORTS = 0, R_END = kMaxWorkers * kReportBytes;
+constexpr uint32_t R_REPORTS = 0, R_END = kReportsEnd;           // (moe_dispatch.hpp: kMaxWorkers reports of kReportBytes)
 constexpr uint32_t W_IDX = R_END, W_SC = W_IDX + kS * 64, W_REPORT = W_SC + kS * 64, W_TOTAL = W_REPORT + kReportBytes;
 constexpr uint32_t W_FIRST = W_TOTAL + 512, W_BASES = W_FIRST + 512, W_TOK = W_BASES + 512, W_ENT = W_TOK + kS * 64;
 constexpr uint32_t W_ROWS = W_ENT + kS * kTopK * 16, W_MARKS = W_ROWS + kS * kTopK * 12, W_END = W_MARKS + kMarkWords * 4;
-constexpr uint32_t L_TOTAL = R_END, L_FIRST = L_TOTAL + 512, L_TILEMAX = L_FIRST + 512, L_PAGES = L_TILEMAX + 512;
-constexpr uint32_t L_STATUS = L_PAGES + 2 * 2048, L_UNITS = L_STATUS + 64, L_ORDER = L_UNITS + kCap * sizeof(Unit);
-constexpr uint32_t L_COREOF = L_ORDER + kCap * 4, L_SLOT = L_COREOF + kCap * 4, L_SMALL = L_SLOT + (kCap + kMaxCores) * 4;
-constexpr uint32_t L_HEAP = (L_SMALL + 4 * (kMaxCores + 1) * 4 + 7) / 8 * 8, L_TABLE = L_HEAP + kMaxCores * 8;
-constexpr uint32_t L_PACK = (L_TABLE + sizeof(CostTable) + 63) / 64 * 64, L_MARKS = L_PACK + kPackBytes, L_END = L_MARKS + kMarkWords * 4;
-static_assert(sizeof(Unit) == 32, "a unit is 8 words");
+using LY = BuilderLayout<kCap>;                                // the builder's regions (moe_dispatch.hpp, shared with the host harness)
+constexpr uint32_t L_TOTAL = LY::total, L_FIRST = LY::first, L_TILEMAX = LY::tile_max, L_PAGES = LY::pages, L_STATUS = LY::status;
+constexpr uint32_t L_ERRORS = LY::errors, L_UNITS = LY::units, L_ORDER = LY::order, L_COREOF = LY::core_of, L_SLOT = LY::slot;
+constexpr uint32_t L_SMALL = LY::small, L_HEAP = LY::heap, L_TABLE = LY::table, L_PACK = LY::pack, L_MARKS = LY::marks, L_END = LY::end;
 static_assert(L_END <= kScratch && W_END <= kScratch, "the scratch circular buffer is too small for the layouts");
-static_assert(kMaxCores * 16 + kCap * 24 + kMaxCores * 4 <= kPackBytes, "the packed region holds a phase's pages");
-static_assert(kCap + kMaxCores >= 256, "the radix sort's counters live in the slot region");
 static_assert(kMaxCores <= 256, "lpt_fast packs the core into a byte");
 
 // steps of the marks (slab_check.py DISPATCH_MARKS names them)
@@ -227,12 +220,12 @@ void kernel_main() {
     uint32_t n = 0;
     if (phase < 2) {
         n = phase_units(total, first, phase == 0 ? mt_a : mt_b, phase == 1, cores, kRates, units, kCap, table);
-        if (n > kCap) {
-            status = 2;
-            n = 0;
-        }
     } else {
-        n = combine_units(tile_max, R / 32, kRates, units);
+        n = combine_units(tile_max, R / 32, kRates, units, kCap);
+    }
+    if (n > kCap) {                                                     // the phase's units overflow the buffer: every list page says 0
+        status = 2;
+        n = 0;
     }
     mk[kBUnits] = clock_now();
     if (phase == 2 && kFastLpt) {
@@ -297,6 +290,18 @@ void kernel_main() {
     stores_before_noc();
     noc_async_write(base + L_STATUS, stat.get_noc_addr(0, phase * 16), 16);
     noc_async_write_barrier();
+    if (status != 1) {
+        // the sticky count: read the errors page, add 1 to this phase's count, write back this phase's 16 B (no other core writes them)
+        const InterleavedAddrGen<true> errs{.bank_base_address = get_common_arg_val<uint32_t>(3), .page_size = 64};
+        noc_async_read(errs.get_noc_addr(0), base + L_ERRORS, 64);
+        noc_async_read_barrier();
+        volatile tt_l1_ptr uint32_t* er = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + L_ERRORS);
+        er[4 * phase] = er[4 * phase] + 1;
+        er[4 * phase + 1] = status;
+        stores_before_noc();
+        noc_async_write(base + L_ERRORS + phase * 16, errs.get_noc_addr(0, phase * 16), 16);
+        noc_async_write_barrier();
+    }
     mk[kBEnd] = clock_now();
     stores_before_noc();
     noc_async_write(base + L_MARKS, marks.get_noc_addr(phase), kMarkWords * 4);

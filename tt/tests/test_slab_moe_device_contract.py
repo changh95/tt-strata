@@ -194,6 +194,7 @@ def test_the_dispatch_program_gets_what_its_kernel_reads(monkeypatch):
         assert k.common_runtime_args[0] == chip and len(k.common_runtime_args) == 15 + 2 * (3 + workers)
         assert k.common_runtime_args[5] == indices.addr and k.common_runtime_args[6] == scores.addr and k.common_runtime_args[13] == 110
         assert k.common_runtime_args[14] == moe.tables["marks"].addr
+        assert k.common_runtime_args[3] == moe.tables["errors"].addr and dict(k.named_compile_time_args)["cap"] == SM.DISPATCH_CAP
         assert facts["named"] <= {n for n, _ in k.named_compile_time_args} and facts["common"] < 15
         named = dict(k.named_compile_time_args)
         assert (named["dsort"], named["dcost"], named["dpack"], named["dlpt"]) == (1, 1, 1, 1) and named["scratch_bytes"] == SM.DISPATCH_SCRATCH
@@ -211,6 +212,6 @@ def dispatch_scratch_bytes(cap: int) -> int:
     s_tok, report, workers, cores = 128, 576, 16, 128
     marks, table, pack, reports = 32 * 4, 2 * 9 * 15 * 4, 80 * 1024, workers * report
     worker = reports + s_tok * 64 * 2 + report + 3 * 512 + s_tok * 64 + s_tok * 10 * 16 + s_tok * 10 * 12 + marks
-    builder = reports + 3 * 512 + 2 * 2048 + 64 + cap * 32 + cap * 4 * 2 + (cap + cores) * 4 + 4 * (cores + 1) * 4
+    builder = reports + 3 * 512 + 2 * 2048 + 64 + 64 + cap * 32 + cap * 4 * 2 + (cap + cores) * 4 + 4 * (cores + 1) * 4   # (status, errors)
     builder = -(-(-(-builder // 8) * 8 + cores * 8 + table) // 64) * 64 + pack + marks
     return max(worker, builder)

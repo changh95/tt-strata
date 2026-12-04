@@ -90,7 +90,28 @@ def prefill_moe_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     if entry != "demo" and slab is not None and hasattr(slab, "STATS"):
         out["prefill_moe_calls"] = str(slab.STATS["calls"])
         out["prefill_moe_forms"] = "/".join(str(r) for r in slab.STATS["forms"]) or "none"
+        out["prefill_moe_overflows"] = str(slab.STATS.get("overflows", 0))
     return out
+
+
+def slab_moe(environ=os.environ, modules=sys.modules):
+    """tt/slab/moe.py when the demo's slabs take their MoE from it (the engine's --prefill-moe slab) and it has been loaded, else None."""
+    if not (environ.get("QWEN38_SLAB_MOE") or "").startswith("slab.moe:"):
+        return None
+    return modules.get("slab.moe")
+
+
+def check_prefill_moe(raise_new: bool = True, environ=os.environ, modules=sys.modules) -> None:
+    """The slab MoE's sticky dispatch overflow counts (tt/slab/moe.py check_overflows): after each prefill, a new overflow raises
+    SlabMoeOverflow before any token of the request is sent; after the warm passes (raise_new False) the count is only recorded."""
+    slab = slab_moe(environ, modules)
+    if slab is not None and hasattr(slab, "check_overflows"):
+        slab.check_overflows(raise_new)
+
+
+def is_moe_overflow(error: BaseException, modules=sys.modules) -> bool:
+    slab = modules.get("slab.moe")
+    return slab is not None and isinstance(error, getattr(slab, "SlabMoeOverflow", ()))
 
 
 def decode_mode(ns) -> str:
@@ -184,8 +205,11 @@ class DemoBackend:
         try:
             c = s.complete(req.ids, req.max_new, stop_ids=EOS_IDS, on_token=hooks.on_token, should_stop=hooks.should_stop, sampling=sampling,
                            speculative=self.speculative)
-        except BaseException:
-            self._unclean = bool(getattr(s, "poisoned", True))
+        except BaseException as e:
+            if is_moe_overflow(e):
+                self._recover_from_overflow(e)
+            else:
+                self._unclean = bool(getattr(s, "poisoned", True))
             raise
         finally:
             s.progress = None
@@ -207,8 +231,11 @@ class DemoBackend:
         try:
             r = flow.run(req.ids, req.max_new, stop_ids=EOS_IDS, on_token=hooks.on_token, should_stop=hooks.should_stop,
                          sampling=engine_resident.resident_sampling(req.sampling), on_progress=hooks.on_progress)
-        except BaseException:
-            self._unclean = flow.unclean or bool(getattr(s, "poisoned", False))
+        except BaseException as e:
+            if is_moe_overflow(e):
+                self._recover_from_overflow(e)
+            else:
+                self._unclean = flow.unclean or bool(getattr(s, "poisoned", False))
             raise
         finally:
             s.progress = None
@@ -216,6 +243,22 @@ class DemoBackend:
         if r.finish == "stop":
             return GenResult("stop", stop_token=r.stop_token, **drafts)
         return GenResult(r.finish, **drafts)
+
+    def _recover_from_overflow(self, error: BaseException) -> None:
+        """A slab MoE dispatch overflow is found after the prefill, before any token: the device ran every program to its end, only this
+        prompt's state is wrong. The demo marked the session poisoned (any error does); it is reset to position 0 and serves the next
+        request, and this one fails. A reset that fails leaves the engine unclean."""
+        s = self.session
+        self._log(f"prefill_moe: {error}: the request fails, the session is reset")
+        try:
+            s.poisoned = False
+            s.reset()
+            if self.flow is not None:
+                self.flow.unclean = False
+        except BaseException:
+            s.poisoned = True
+            self._unclean = True
+            raise
 
     def close(self) -> list[str]:
         """Closes the mesh; returns the cleanup errors (the protocol layer turns them into a non-zero exit: a mesh that did not close cleanly is an incident)."""
@@ -316,6 +359,7 @@ class DeviceRuntime:
                                             log=log, built=built)
             if chain.allocated_context != ns.allocated_context:
                 raise DemoStartupError(f"the chain allocated {chain.allocated_context} tokens of context, {ns.allocated_context} were requested")
+            check_prefill_moe(raise_new=False)                                        # the warm passes' own overflow count (INFO), never an error
             session = _engine_session_class(sess_mod, m("tools.qwen38_prefill_driver"), event_rows=getattr(ns, "prefill_event_rows", 32))(
                 chain, template, prefill_mode="chunked")
             if session.prefill_mode != "chunked":
@@ -450,7 +494,9 @@ def _engine_session_class(sess_mod, driver_mod, event_rows: int = 32):
                     between_chunks(done, rows)
 
             rows = event_rows if event_rows is not None else EngineSession.engine_event_rows
-            return super()._prefill_chunked(token_ids, following_token, should_stop, vision, between_chunks=hook,
-                                            event_rows=rows or None, **driver_kw)     # 0 -> None: the driver's own cadence (qwen38_prefill_driver.py:36, 470-476)
+            result = super()._prefill_chunked(token_ids, following_token, should_stop, vision, between_chunks=hook,
+                                              event_rows=rows or None, **driver_kw)   # 0 -> None: the driver's own cadence (qwen38_prefill_driver.py:36, 470-476)
+            check_prefill_moe()                                                       # --prefill-moe slab: a dispatch overflow fails the request here
+            return result
 
     return EngineSession
