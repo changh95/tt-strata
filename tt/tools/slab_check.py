@@ -70,6 +70,13 @@ DEMO_PCC = 0.999                       # ours against the demo's partial: a wron
 HANG_EXIT = 4                          # the watchdog's exit code: a device step did not finish in its budget (reset the chips)
 STEP_BUDGET_S = 300                    # a first run (JIT compiles included) or one timing trace
 KNOBS = ("role_rot", "probe", "rd_mode", "rd_pkt")    # the SlabMoe attributes a variant may set (moe.py's knobs)
+DISPATCH_KNOBS = ("dsort", "dcost", "dpack")           # the dispatch's speed switches (moe_dispatch.cpp), for --dispatch-variants
+DISPATCH_MARKS = {                                     # moe_dispatch.cpp's marks, in step order (AICLK ticks of the core's wall clock)
+    "leader": ("start", "reports", "bases_written", "bases_sent", "A_units", "A_sorted", "A_assigned", "A_pages", "B_units", "B_sorted",
+               "B_assigned", "B_pages", "C_units", "C_sorted", "C_assigned", "C_pages", "end"),
+    "worker": ("start", "routing", "counted", "reported", "bases", "placed", "written"),
+}
+TICKS_PER_US = 1350.0                                  # AICLK 1350 MHz, the clock of every T2 run so far (thermal logs)
 VARIANTS = {                           # name: SlabMoe attributes; phases A and B timed with them (or an inline "k=v:k=v" spec of KNOBS)
     "rot0": {"role_rot": False},
     "nomath": {"probe": 1},
@@ -313,6 +320,68 @@ def dispatch_report(ttnn, moe) -> dict:
                 same &= bool(torch.equal(dev[i, :n], host[i, :n]))
         out["lists_equal"].append(same)
     out["equal"] = all(out["rows_equal"]) and all(out["tok_equal"]) and all(out["lists_equal"]) and all(s[0] == 1 for s in out["status"])
+    if "marks" in moe.tables:
+        out["marks_us"] = dispatch_marks(ttnn, moe)
+    return out
+
+
+def step_us(row, names) -> dict:
+    """One core's marks -> each step's duration in us (from the previous mark) and the total, at TICKS_PER_US."""
+    vals = [int(v) & 0xFFFFFFFF for v in row[: len(names)]]
+    if not vals or vals[0] == 0 or any(v == 0 for v in vals):
+        return {}
+    out = {names[i]: round(((vals[i] - vals[i - 1]) & 0xFFFFFFFF) / TICKS_PER_US, 1) for i in range(1, len(names))}
+    out["total"] = round(((vals[-1] - vals[0]) & 0xFFFFFFFF) / TICKS_PER_US, 1)
+    return out
+
+
+def dispatch_marks(ttnn, moe) -> list[dict]:
+    """Per chip: the leader's steps, and per step the slowest worker's (each core's own clock; the leader's `reports` step is its wait
+    for the slowest worker's report)."""
+    import torch
+    out = []
+    workers = moe.rows // 128
+    for c in range(moe.chips):
+        m = (one_chip(ttnn, moe.tables["marks"], c, torch.int64) & 0xFFFFFFFF).reshape(-1, 32)
+        lead = step_us(m[0].tolist(), DISPATCH_MARKS["leader"])
+        ws = [step_us(m[1 + k].tolist(), DISPATCH_MARKS["worker"]) for k in range(workers)]
+        ws = [w for w in ws if w]
+        slow = {n: max(w[n] for w in ws) for n in (*DISPATCH_MARKS["worker"][1:], "total")} if ws else {}
+        out.append({"leader": lead, "worker_max": slow})
+    return out
+
+
+def dispatch_variant_knobs(name: str) -> dict:
+    knobs = {}
+    for item in name.split(":"):
+        k, eq, v = item.partition("=")
+        if not eq or k not in DISPATCH_KNOBS:
+            raise ValueError(f"dispatch variant {name!r}: want k=v:k=v over {DISPATCH_KNOBS}")
+        knobs[k] = int(v)
+    return knobs
+
+
+def time_dispatch_variants(ttnn, mesh, moe, x, w01, w2, reps: int, names, routing, log=print, guard: MissGuard | None = None) -> dict:
+    """Phase D with each variant's switches: run once (compiled, misses allowed) and checked word for word against the host's lists
+    (dispatch_report, with its marks), then timed alone. The switches are put back and the default dispatch runs again at the end."""
+    out = {}
+    for name in names:
+        knobs = dispatch_variant_knobs(name)
+        saved = {k: getattr(moe, k) for k in knobs}
+        try:
+            for k, v in knobs.items():
+                setattr(moe, k, v)
+            rep = prepare(ttnn, mesh, moe, moe.indices, moe.scores, routing, "device", log)
+            out[name] = {"equal": rep.get("equal"), "marks_us": rep.get("marks_us"),
+                         "D": time_ours(ttnn, mesh, moe, x, w01, w2, reps, log, guard, sets=("D",), routing=routing)["D"]}
+        except Exception as e:                                       # noqa: BLE001
+            out[name] = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
+        finally:
+            for k, v in saved.items():
+                setattr(moe, k, v)
+        log(json.dumps({"dispatch_variant": name, **{k: v for k, v in out[name].items() if k != "marks_us"}}))
+    if names:
+        prepare(ttnn, mesh, moe, moe.indices, moe.scores, routing, "device", log)
     return out
 
 
@@ -466,6 +535,16 @@ def upload_experts(ttnn, mesh, experts: list[dict], E: int):
     return w01, w2
 
 
+def dispatch_variant_names(ns) -> list[str]:
+    names = [v for v in ns.dispatch_variants.split(",") if v]
+    for v in names:
+        try:
+            dispatch_variant_knobs(v)
+        except ValueError as e:
+            raise SystemExit(f"--dispatch-variants: {e}") from None
+    return names
+
+
 def variant_names(ns) -> list[str]:
     names = [v for v in ns.variants.split(",") if v]
     for v in names:
@@ -527,6 +606,9 @@ def run_synthetic(ns, ens, log) -> dict:
         report["ms"] = time_ours(ttnn, mesh, moe, xt, w01, w2, ns.reps, log, guard, routing=dispatch_routing)
         report["gbps"] = phase_rates(report["chips"], report["ms"])
         log(json.dumps({"ms": report["ms"], "gbps": report["gbps"]}))
+        if ns.dispatch == "device":
+            report["dispatch_variants"] = time_dispatch_variants(ttnn, mesh, moe, xt, w01, w2, ns.reps, dispatch_variant_names(ns), routing,
+                                                                 log, guard)
         report["ms_variants"] = time_variants(ttnn, mesh, moe, xt, w01, w2, ns.reps, variant_names(ns), log, guard, dev)
         report["bounds"] = bounds(report["ms"], report["ms_variants"])
         report["calibrated"] = calibrate(ttnn, mesh, moe, xt, w01, w2, ns.reps, dev, report["ms_variants"], log, guard, routing, ns.dispatch)
@@ -653,6 +735,9 @@ def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe
     report["verdict_ms"] = {"pass": report["ms"]["ours"]["total"] <= EXIT_MS, "ms": report["ms"]["ours"]["total"], "limit": EXIT_MS}
     report["gbps"] = phase_rates(report["chips"], report["ms"]["ours"])
     log(json.dumps({"ms": report["ms"], "gbps": report["gbps"]}))
+    if ns.dispatch == "device":
+        report["dispatch_variants"] = time_dispatch_variants(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps,
+                                                             dispatch_variant_names(ns), tap_routing, log, guard)
     report["ms_variants"] = time_variants(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, variant_names(ns), log, guard,
                                          dev)
     report["bounds"] = bounds(report["ms"]["ours"], report["ms_variants"])
@@ -699,9 +784,13 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--variants", default=",".join(VARIANTS),
                     help=f"phase A and B timing variants after the main timing: names ({', '.join(VARIANTS)}) or inline specs k=v:k=v over "
                          f"{', '.join(KNOBS)}; empty: none")
+    ap.add_argument("--dispatch-variants", default="",
+                    help=f"with --dispatch device: phase D again with switches k=v:k=v over {', '.join(DISPATCH_KNOBS)} (1 = the default), "
+                         "each checked against the host's lists and timed")
     ns = ap.parse_args(own)
     ns.engine_argv = engine_argv
     variant_names(ns)
+    dispatch_variant_names(ns)
     import engine_main as M
     import host_profiles as H
     ens = M.build_parser().parse_args(["--serve", *engine_argv])
@@ -717,7 +806,7 @@ def main(argv: list[str]) -> int:
     else:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
-    summary = {k: report.get(k) for k in ("dispatch", "verdict_kernels", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
+    summary = {k: report.get(k) for k in ("dispatch", "dispatch_variants", "verdict_kernels", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)

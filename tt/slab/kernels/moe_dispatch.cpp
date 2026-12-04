@@ -14,9 +14,16 @@
 // noc_semaphore_inc, :2437; noc_async_atomic_barrier, :2034; get_noc_addr(x, y, addr), tt_metal/hw/inc/internal/dataflow/
 // dataflow_api_addrgen.h:209; InterleavedAddrGen, :281; noc_async_read / noc_async_write and their barriers, dataflow_api.h:547 / :876 /
 // :1921 / :1951 / :1980; get_arg_val / get_common_arg_val, :148 / :168; get_write_ptr, :325.
+// Speed (docs/tt/prefill-rp1-slab-moe.md §13; named compile-time args, each 1 by default, 0 = the first version's way, for the variant
+// matrix): dsort, the units sorted by a linear radix sort (sort_units_radix) instead of heapsort; dcost, phase_units' unit costs through a
+// table filled on first use; dpack, every core's list page encoded into one packed region and written without a flush between pages
+// (one flush per phase, before the region is reused) instead of two alternating page buffers flushed before every page.
+// Marks: every core keeps the wall clock (RISCV_DEBUG_REG_WALL_CLOCK_L, tt_metal/hw/inc/internal/tt-1xx/blackhole/tensix.h:228; AICLK
+// ticks, as the resident's kernels read it) at its steps and writes them to its page of the marks tensor at its end: the leader page 0
+// (kLeaderMarks), worker k page 1 + k (kWorkerMarks); tt/tools/slab_check.py reports them per step.
 // Runtime args: 0 role (0 the leader, 1 a worker), 1 the worker's index. Common runtime args (per chip): 0 chip, 1 R, 2 K, 3 leader x,
 // 4 leader y (NOC coordinates), 5 ids, 6 scores (ROW_MAJOR [1, 1, R, 10], one page per row), 7 rows table, 8 token table, 9 10 11 the
-// lists A B C, 12 status, 13 cores (list pages), then K pairs (worker x, y).
+// lists A B C, 12 status, 13 cores (list pages), 14 marks, then K pairs (worker x, y).
 #include <stdint.h>
 
 #include "api/dataflow/dataflow_api.h"
@@ -33,6 +40,12 @@ constexpr uint32_t kReportBytes = 576;                        // 128 counts + kS
 constexpr uint32_t kMaxWorkers = 16;
 constexpr uint32_t kMaxCores = 128;
 constexpr uint32_t kCap = get_named_compile_time_arg_val("cap");
+constexpr uint32_t kScratch = get_named_compile_time_arg_val("scratch_bytes");
+constexpr bool kRadix = get_named_compile_time_arg_val("dsort") != 0;
+constexpr bool kTable = get_named_compile_time_arg_val("dcost") != 0;
+constexpr bool kPack = get_named_compile_time_arg_val("dpack") != 0;
+constexpr uint32_t kMarkWords = 32;                           // a core's marks page: 128 B
+constexpr uint32_t kPackBytes = 80 * 1024;                    // the packed pages of one phase: at most cores x 16 + cap x 24 + cores x 4 B
 constexpr uint32_t mt_a = get_named_compile_time_arg_val("mt_a");
 constexpr uint32_t mt_b = get_named_compile_time_arg_val("mt_b");
 constexpr uint32_t list_bytes = get_named_compile_time_arg_val("list_bytes");
@@ -48,8 +61,20 @@ constexpr uint32_t W_TOK = W_BASES + 512, W_ENT = W_TOK + kS * 64, W_ROWS = W_EN
 constexpr uint32_t L_REPORTS = 0, L_TOTAL = L_REPORTS + kMaxWorkers * kReportBytes, L_FIRST = L_TOTAL + 512, L_EARLIER = L_FIRST + 512;
 constexpr uint32_t L_TILEMAX = L_EARLIER + 512, L_BASES = L_TILEMAX + 512, L_PAGES = L_BASES + kMaxWorkers * 512;
 constexpr uint32_t L_UNITS = L_PAGES + 2 * 2048, L_ORDER = L_UNITS + kCap * sizeof(Unit), L_COREOF = L_ORDER + kCap * 4;
-constexpr uint32_t L_SLOT = L_COREOF + kCap * 4, L_SMALL = L_SLOT + (kCap + kMaxCores) * 4, L_END = L_SMALL + 4 * (kMaxCores + 1) * 4;
+constexpr uint32_t L_SLOT = L_COREOF + kCap * 4, L_SMALL = L_SLOT + (kCap + kMaxCores) * 4, L_TABLE = L_SMALL + 4 * (kMaxCores + 1) * 4;
+constexpr uint32_t L_PACK = (L_TABLE + sizeof(CostTable) + 63) / 64 * 64, L_MARKS = L_PACK + kPackBytes, L_END = L_MARKS + kMarkWords * 4;
+constexpr uint32_t W_MARKS = W_END, W_END2 = W_MARKS + kMarkWords * 4;
 static_assert(sizeof(Unit) == 32, "a unit is 8 words");
+static_assert(L_END <= kScratch && W_END2 <= kScratch, "the scratch circular buffer is too small for the layouts");
+static_assert(kMaxCores * 16 + kCap * 24 + kMaxCores * 4 <= kPackBytes, "the packed region holds a phase's pages");
+static_assert(kCap + kMaxCores >= 256, "the radix sort's counters live in the slot region");
+
+// steps of the marks (slab_check.py DISPATCH_MARKS names them)
+enum : uint32_t { kWStart, kWRouting, kWCounted, kWReported, kWBases, kWPlaced, kWWritten, kWorkerMarks };
+enum : uint32_t { kLStart, kLReports, kLBasesWritten, kLBasesSent, kLPhase0, kLEnd = kLPhase0 + 3 * 4, kLeaderMarks };
+static_assert(kWorkerMarks <= kMarkWords && kLeaderMarks <= kMarkWords, "a marks page holds the steps");
+
+inline uint32_t clock_now() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 
 // The tables are built in L1 through plain pointers; a NOC write then reads them from L1. A compiler memory barrier keeps those stores
 // before the NOC command (GCC's empty asm with a memory clobber; not a tt-metal API).
@@ -67,29 +92,40 @@ void kernel_main() {
     const uint32_t base = get_write_ptr(cb_scratch);
     volatile tt_l1_ptr uint32_t* sem_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_reports));
     volatile tt_l1_ptr uint32_t* sem_b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_bases));
+    const InterleavedAddrGen<true> marks{.bank_base_address = get_common_arg_val<uint32_t>(14), .page_size = kMarkWords * 4};
 
     if (role == 1) {
         // ---- worker k ----
+        volatile tt_l1_ptr uint32_t* mk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + W_MARKS);
+        for (uint32_t i = 0; i < kMarkWords; i++) {
+            mk[i] = 0;
+        }
+        mk[kWStart] = clock_now();
         const uint32_t t0 = k * kS;
         for (uint32_t t = 0; t < kS; t++) {
             noc_async_read(ids.get_noc_addr(t0 + t), base + W_IDX + t * 64, kRouteRead);
             noc_async_read(scs.get_noc_addr(t0 + t), base + W_SC + t * 64, kRouteRead);
         }
         noc_async_read_barrier();
+        mk[kWRouting] = clock_now();
         const uint16_t* idx = reinterpret_cast<const uint16_t*>(base + W_IDX);
         const uint16_t* sbits = reinterpret_cast<const uint16_t*>(base + W_SC);
         uint32_t* report = reinterpret_cast<uint32_t*>(base + W_REPORT);
         count_slice(idx, 32, kS, chip, report, report + kExperts);
+        mk[kWCounted] = clock_now();
         stores_before_noc();
         noc_async_write(base + W_REPORT, get_noc_addr(lx, ly, base + L_REPORTS + k * kReportBytes), kReportBytes);
         noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(lx, ly, get_semaphore(sem_reports)), 1);
         noc_async_atomic_barrier();
+        mk[kWReported] = clock_now();
 
         noc_semaphore_wait(sem_b, 1);
+        mk[kWBases] = clock_now();
         uint32_t* tok = reinterpret_cast<uint32_t*>(base + W_TOK);
         uint32_t* placed = reinterpret_cast<uint32_t*>(base + W_ROWS);
         const uint32_t n = place_slice(idx, sbits, 32, kS, t0, chip, reinterpret_cast<uint32_t*>(base + W_BASES), placed, tok);
+        mk[kWPlaced] = clock_now();
         stores_before_noc();
         for (uint32_t j = 0; j < kS / 32; j++) {
             noc_async_write(base + W_TOK + j * 2048, toks.get_noc_addr(t0 / 32 + j), 2048);
@@ -104,11 +140,21 @@ void kernel_main() {
             noc_async_write(base + W_ENT + i * 16, rows.get_noc_addr(p / 32, (p % 32) * 16), 16);
         }
         noc_async_write_barrier();
+        mk[kWWritten] = clock_now();
+        stores_before_noc();
+        noc_async_write(base + W_MARKS, marks.get_noc_addr(1 + k), kMarkWords * 4);
+        noc_async_write_barrier();
         return;
     }
 
     // ---- the leader ----
+    volatile tt_l1_ptr uint32_t* mk = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + L_MARKS);
+    for (uint32_t i = 0; i < kMarkWords; i++) {
+        mk[i] = 0;
+    }
+    mk[kLStart] = clock_now();
     noc_semaphore_wait(sem_r, K);
+    mk[kLReports] = clock_now();
     uint32_t* total = reinterpret_cast<uint32_t*>(base + L_TOTAL);
     uint32_t* first = reinterpret_cast<uint32_t*>(base + L_FIRST);
     uint32_t* earlier = reinterpret_cast<uint32_t*>(base + L_EARLIER);
@@ -134,16 +180,18 @@ void kernel_main() {
         for (uint32_t e = 0; e < kExperts; e++) {
             earlier[e] += rep[e];
         }
-        const uint32_t wx = get_common_arg_val<uint32_t>(14 + 2 * w), wy = get_common_arg_val<uint32_t>(15 + 2 * w);
+        const uint32_t wx = get_common_arg_val<uint32_t>(15 + 2 * w), wy = get_common_arg_val<uint32_t>(16 + 2 * w);
         stores_before_noc();
         noc_async_write(base + L_BASES + w * 512, get_noc_addr(wx, wy, base + W_BASES), 512);
     }
     noc_async_write_barrier();
+    mk[kLBasesWritten] = clock_now();
     for (uint32_t w = 0; w < K; w++) {
-        const uint32_t wx = get_common_arg_val<uint32_t>(14 + 2 * w), wy = get_common_arg_val<uint32_t>(15 + 2 * w);
+        const uint32_t wx = get_common_arg_val<uint32_t>(15 + 2 * w), wy = get_common_arg_val<uint32_t>(16 + 2 * w);
         noc_semaphore_inc(get_noc_addr(wx, wy, get_semaphore(sem_bases)), 1);
     }
     noc_async_atomic_barrier();
+    mk[kLBasesSent] = clock_now();
 
     Unit* units = reinterpret_cast<Unit*>(base + L_UNITS);
     uint32_t* order = reinterpret_cast<uint32_t*>(base + L_ORDER);
@@ -153,13 +201,14 @@ void kernel_main() {
     uint32_t* heap = per_core + (kMaxCores + 1);
     uint32_t* load = heap + (kMaxCores + 1);
     uint32_t* start = load + (kMaxCores + 1);
+    CostTable* table = kTable ? reinterpret_cast<CostTable*>(base + L_TABLE) : nullptr;
     uint32_t status = 1;
     for (uint32_t phase = 0; phase < 3; phase++) {
         const InterleavedAddrGen<true> lists{.bank_base_address = get_common_arg_val<uint32_t>(9 + phase), .page_size = list_bytes};
         uint32_t n = 0;
         if (status == 1) {
             if (phase < 2) {
-                n = phase_units(total, first, phase == 0 ? mt_a : mt_b, phase == 1, cores, kRates, units, kCap);
+                n = phase_units(total, first, phase == 0 ? mt_a : mt_b, phase == 1, cores, kRates, units, kCap, table);
                 if (n > kCap) {
                     status = 2;
                     n = 0;
@@ -168,12 +217,28 @@ void kernel_main() {
                 n = combine_units(tile_max, R / 32, kRates, units);
             }
         }
-        sort_units(units, n, order);
+        mk[kLPhase0 + 4 * phase] = clock_now();
+        if constexpr (kRadix) {
+            sort_units_radix(units, n, order, core_of, slot);          // (core_of and slot are free until lpt and bucket)
+        } else {
+            sort_units(units, n, order);
+        }
+        mk[kLPhase0 + 4 * phase + 1] = clock_now();
         lpt(units, order, n, cores, core_of, per_core, heap, load);
         bucket(core_of, n, per_core, cores, start, slot);
+        mk[kLPhase0 + 4 * phase + 2] = clock_now();
+        if constexpr (kPack) {
+            noc_async_writes_flushed();          // (the previous phase's pages have left the region)
+        }
+        uint32_t at = base + L_PACK;
         for (uint32_t c = 0; c < cores; c++) {
-            const uint32_t page_l1 = base + L_PAGES + (c & 1) * 2048;
-            noc_async_writes_flushed();          // (the page buffer of two cores ago may still be leaving)
+            uint32_t page_l1;
+            if constexpr (kPack) {
+                page_l1 = at;
+            } else {
+                page_l1 = base + L_PAGES + (c & 1) * 2048;
+                noc_async_writes_flushed();      // (the page buffer of two cores ago may still be leaving)
+            }
             uint32_t* page = reinterpret_cast<uint32_t*>(page_l1);
             uint32_t words = status == 1 ? encode_page(units, order, start, slot, c, page, list_bytes / 4) : 0;
             if (words == 0) {
@@ -183,9 +248,12 @@ void kernel_main() {
                 page[0] = 0;
                 words = 1;
             }
+            const uint32_t bytes = (words * 4 + 15) / 16 * 16;
             stores_before_noc();
-            noc_async_write(page_l1, lists.get_noc_addr(c), (words * 4 + 15) / 16 * 16);
+            noc_async_write(page_l1, lists.get_noc_addr(c), bytes);
+            at += bytes;
         }
+        mk[kLPhase0 + 4 * phase + 3] = clock_now();
     }
     noc_async_write_barrier();
     if (status != 1) {
@@ -210,5 +278,9 @@ void kernel_main() {
     st[2] = st[3] = 0;
     stores_before_noc();
     noc_async_write(base + L_PAGES + 2048, stat.get_noc_addr(0), 16);
+    noc_async_write_barrier();
+    mk[kLEnd] = clock_now();
+    stores_before_noc();
+    noc_async_write(base + L_MARKS, marks.get_noc_addr(0), kMarkWords * 4);
     noc_async_write_barrier();
 }

@@ -425,3 +425,38 @@ Per phase, the design's estimate (`moe_work.summary`, chip 0's bytes at 400 GB/s
 - `slab_check --variants` takes inline specs (`rd_mode=2:rd_pkt=11520:probe=1`). A variant without a probe computes the real partial,
   which must equal the default's bit for bit (`equal_default`).
 - `rp1-readpath.sh` measures them: nomath across the read paths, its split into weights and activations, and the real runs.
+
+**The 2a slab with this MoE** (plan §2 estimates at context 0; only the MoE is measured):
+- Non-MoE parts: 112-175 ms. The SP ↔ TP switches are measured since: 29.2 ms on the line, 17.7 on the 2D torus (the ring probe).
+- MoE: 2.25 ms × 48 + the MTP layer + the reduce-scatter (about 24 ms): about 134 ms. Slab: 246-309 ms.
+- Against the stop line (16 slabs × 1.09 × 1.05 at 32K; 2 slabs + 70 ms at 4K; 1 slab + 70 ms at 1K): 32K 5,790-7,280 tok/s (line 5,692),
+  4K 5,960-7,290 (4,825), 1K 2,690-3,240 (1,578). At the upper estimate 32K keeps only about 2%.
+- The MoE may take up to 2.4 ms per layer with the upper non-MoE estimate, 3.7 with the lower. At about 380 GB/s for A and B (about
+  1.47 ms per layer) the slab is 207-270 ms.
+
+## 13. Phase D's time (2026-12-04)
+
+**Run 3** (queue132, `strata-data/probes/p1/rp1d2-{syn,moe}/`): the dispatch's tables and lists equal the host's on every chip (default and
+calibrated rates), and the partials are unchanged. But phase D takes 0.78 ms (synthetic) and 0.82 ms (layer 24's real slab): 3.06 ms per
+layer with D against 2.25 without. The target is about 0.1 ms.
+
+**Where it goes, on paper.** The leader's serial part after the bases:
+- heapsort of each phase's units with six-word compares: about 140 (A), 125 (B) and 320 (C) units, some 10,000 compares in all;
+- `phase_units` re-evaluating the same unit costs about 3 times per block and once per unit;
+- 330 list pages written through two alternating buffers, with a flush before every page.
+
+**What changes** (named compile-time args of `moe_dispatch.cpp`, each 1 by default; 0 is the first version's way):
+- `dsort`: a stable LSD radix sort on the cost's bytes, descending (`sort_units_radix`). The ties keep the emission order, which is the
+  ascending word order heapsort's `before` gives, so the order is the same.
+- `dcost`: the unit costs through a table by (row tiles, role run), filled on first use (`CostTable`).
+- `dpack`: each phase's list pages encoded into one packed region (80 KB) and written with no flush between pages, one flush per phase.
+- Marks: every dispatch core keeps the wall clock (AICLK ticks) at its steps and writes them to its page of a marks tensor. The leader:
+  reports in, bases written and sent, and per phase units built, sorted, assigned, pages issued. A worker: routing read, counted,
+  reported, bases in, placed, written. `slab_check` reports each step in µs (`dispatch.marks_us`).
+- `slab_check --dispatch-variants` runs phase D with other switches (`dsort=0:dcost=0:dpack=0`, ...): each is checked word for word
+  against the host's lists and timed alone.
+- The CPU harness (`tt/tests/test_slab_dispatch.py`) builds the same lists word for word with every switch.
+- The scratch circular buffer grows from 160 to 256 KB on the 17 dispatch cores: D is its own program.
+
+**Next, after the marks:** the workers' 16 B row-table writes, one per pair (about 340 per worker), can go as one write per run of an
+expert's rows. Phases B and C's lists can be built on two more cores in parallel with A's.

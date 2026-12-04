@@ -191,9 +191,12 @@ def test_the_dispatch_program_gets_what_its_kernel_reads(monkeypatch):
     workers = R // SM.DISPATCH_TOKENS
     for chip, ((coord, _), program) in enumerate(sorted(pd.items())):
         (k,) = program.kernels
-        assert k.common_runtime_args[0] == chip and len(k.common_runtime_args) == 14 + 2 * workers
+        assert k.common_runtime_args[0] == chip and len(k.common_runtime_args) == 15 + 2 * workers
         assert k.common_runtime_args[5] == indices.addr and k.common_runtime_args[6] == scores.addr and k.common_runtime_args[13] == 110
-        assert facts["named"] <= {n for n, _ in k.named_compile_time_args} and facts["common"] < 14
+        assert k.common_runtime_args[14] == moe.tables["marks"].addr
+        assert facts["named"] <= {n for n, _ in k.named_compile_time_args} and facts["common"] < 15
+        named = dict(k.named_compile_time_args)
+        assert (named["dsort"], named["dcost"], named["dpack"]) == (1, 1, 1) and named["scratch_bytes"] == SM.DISPATCH_SCRATCH
         roles = [v for col in k.runtime_args.values() for v in col.values()]
         assert len(roles) == 1 + workers and sorted(r[0] for r in roles) == [0] + [1] * workers
         assert sorted(r[1] for r in roles if r[0] == 1) == list(range(workers))
@@ -206,6 +209,8 @@ def test_the_dispatch_program_gets_what_its_kernel_reads(monkeypatch):
 def dispatch_scratch_bytes(cap: int) -> int:
     """moe_dispatch.cpp's scratch layouts (the worker's and the leader's), the larger."""
     s_tok, report, workers, cores = 128, 576, 16, 128
-    worker = s_tok * 64 * 2 + report + 512 + s_tok * 64 + s_tok * 10 * 16 + s_tok * 10 * 12
+    marks, table, pack = 32 * 4, 2 * 9 * 15 * 4, 80 * 1024
+    worker = s_tok * 64 * 2 + report + 512 + s_tok * 64 + s_tok * 10 * 16 + s_tok * 10 * 12 + marks
     leader = workers * report + 4 * 512 + workers * 512 + 2 * 2048 + cap * 32 + cap * 4 * 2 + (cap + cores) * 4 + 4 * (cores + 1) * 4
+    leader = -(-(leader + table) // 64) * 64 + pack + marks
     return max(worker, leader)

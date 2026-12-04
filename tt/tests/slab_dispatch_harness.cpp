@@ -2,7 +2,8 @@
 // tt-strata P1 RP1: the device dispatch's algorithm (tt/slab/kernels/moe_dispatch.hpp) run on the host, in the order the kernel runs it
 // (K workers count, the leader takes first tiles and worker bases, the workers place, the leader builds the three lists), for
 // tt/tests/test_slab_dispatch.py to compare word for word with tt/slab/moe_work.py build.
-// stdin: "R K chip cores mt_a mt_b chip_bpns core_bpns a_tile_ns b_tile_ns unit_ns", then R lines of 10 expert ids and 10 score bits.
+// stdin: "R K chip cores mt_a mt_b chip_bpns core_bpns a_tile_ns b_tile_ns unit_ns dsort dcost" (the kernel's switches: the radix sort,
+// the cost table), then R lines of 10 expert ids and 10 score bits.
 // stdout: "tiles G", "row p token bits" per placed row, "tok t w0 .. w15" per token, "list X c w0 .. wn" per core (X = A, B, C).
 #include <cstdio>
 #include <vector>
@@ -12,12 +13,13 @@
 using namespace slab::dispatch;
 
 int main() {
-    unsigned R, K, chip, cores, mt_a, mt_b;
+    unsigned R, K, chip, cores, mt_a, mt_b, dsort, dcost;
     Rates r;
-    if (scanf("%u %u %u %u %u %u %u %u %u %u %u", &R, &K, &chip, &cores, &mt_a, &mt_b, &r.chip_bpns, &r.core_bpns, &r.a_tile_ns,
-              &r.b_tile_ns, &r.unit_ns) != 11) {
+    if (scanf("%u %u %u %u %u %u %u %u %u %u %u %u %u", &R, &K, &chip, &cores, &mt_a, &mt_b, &r.chip_bpns, &r.core_bpns, &r.a_tile_ns,
+              &r.b_tile_ns, &r.unit_ns, &dsort, &dcost) != 13) {
         return 2;
     }
+    CostTable table;
     const unsigned S = R / K, stride = 32;               // the device keeps a token's 10 ids at the start of a 64 B page
     std::vector<uint16_t> idx(R * stride), sb(R * stride);
     for (unsigned t = 0; t < R; t++) {
@@ -66,12 +68,17 @@ int main() {
     for (int phase = 0; phase < 3; phase++) {
         uint32_t n;
         if (phase < 2) {
-            n = phase_units(total.data(), first.data(), phase == 0 ? mt_a : mt_b, phase == 1, cores, r, units.data(), cap);
+            n = phase_units(total.data(), first.data(), phase == 0 ? mt_a : mt_b, phase == 1, cores, r, units.data(), cap,
+                            dcost ? &table : nullptr);
             if (n > cap) return 3;
         } else {
             n = combine_units(tile_max.data(), R / 32, r, units.data());
         }
-        sort_units(units.data(), n, order.data());
+        if (dsort) {
+            sort_units_radix(units.data(), n, order.data(), core_of.data(), slot.data());
+        } else {
+            sort_units(units.data(), n, order.data());
+        }
         lpt(units.data(), order.data(), n, cores, core_of.data(), per_core.data(), heap.data(), load.data());
         bucket(core_of.data(), n, per_core.data(), cores, start.data(), slot.data());
         for (unsigned c = 0; c < cores; c++) {

@@ -149,6 +149,39 @@ inline uint32_t unit_cost(bool down, uint32_t mt, uint32_t lo, uint32_t hi, cons
     return (read > work ? read : work) + r.unit_ns;
 }
 
+// The phase's unit costs by (row tiles, role run), filled on first use (phase_units evaluates the same few pairs many times: about
+// 3 per block plus 1 per unit). Run index: runs of length 8 / r, r in {1, 2, 4, 8}, the j-th at (r - 1) + j: 15 runs.
+constexpr uint32_t kMaxMt = 8;
+struct CostTable {
+    uint32_t cost[kMaxMt + 1][15];
+    uint32_t bytes[kMaxMt + 1][15];
+    void clear() {
+        for (uint32_t m = 0; m <= kMaxMt; m++) {
+            for (uint32_t i = 0; i < 15; i++) {
+                cost[m][i] = 0;
+            }
+        }
+    }
+};
+
+inline uint32_t run_index(uint32_t lo, uint32_t hi) {
+    const uint32_t len = hi - lo, r = kRoles / len;
+    return (r - 1) + lo / len;
+}
+
+// unit_cost through the table when there is one (a cost is never 0: it holds at least the bytes over the core's rate)
+inline uint32_t cost_of(bool down, uint32_t mt, uint32_t lo, uint32_t hi, const Rates& r, uint32_t& bytes, CostTable* tab) {
+    if (tab == nullptr || mt > kMaxMt) {
+        return unit_cost(down, mt, lo, hi, r, bytes);
+    }
+    const uint32_t i = run_index(lo, hi);
+    if (tab->cost[mt][i] == 0) {
+        tab->cost[mt][i] = unit_cost(down, mt, lo, hi, r, tab->bytes[mt][i]);
+    }
+    bytes = tab->bytes[mt][i];
+    return tab->cost[mt][i];
+}
+
 inline void make_unit(Unit& u, uint32_t e, uint32_t g0, uint32_t mt, uint32_t lo, uint32_t hi, uint32_t nvalid, uint32_t cost) {
     u.w[0] = e;
     u.w[1] = g0;
@@ -171,7 +204,11 @@ inline uint32_t phase_units(
     uint32_t cores,
     const Rates& r,
     Unit* out,
-    uint32_t cap) {
+    uint32_t cap,
+    CostTable* tab = nullptr) {
+    if (tab != nullptr) {
+        tab->clear();
+    }
     // the target: a core's fair share of the whole-block units' cost, or the floor of their bytes at the chip's rate
     uint32_t sum_cost = 0, sum_bytes = 0;
     for (uint32_t e = 0; e < kExperts; e++) {
@@ -182,7 +219,7 @@ inline uint32_t phase_units(
         for (uint32_t i = 0; i < parts; i++) {
             const uint32_t size = mt_e / parts + (i < mt_e % parts ? 1 : 0);
             uint32_t bytes;
-            sum_cost += unit_cost(down, size, 0, kRoles, r, bytes);
+            sum_cost += cost_of(down, size, 0, kRoles, r, bytes, tab);
             sum_bytes += bytes;
         }
     }
@@ -203,7 +240,7 @@ inline uint32_t phase_units(
                 uint32_t most = 0;
                 for (uint32_t lo = 0; lo < kRoles; lo += kRoles / runs) {
                     uint32_t bytes;
-                    const uint32_t c = unit_cost(down, size, lo, lo + kRoles / runs, r, bytes);
+                    const uint32_t c = cost_of(down, size, lo, lo + kRoles / runs, r, bytes, tab);
                     most = c > most ? c : most;
                 }
                 if (most <= target) {
@@ -215,7 +252,7 @@ inline uint32_t phase_units(
                     return cap + 1;
                 }
                 uint32_t bytes;
-                const uint32_t c = unit_cost(down, size, lo, lo + kRoles / runs, r, bytes);
+                const uint32_t c = cost_of(down, size, lo, lo + kRoles / runs, r, bytes, tab);
                 make_unit(out[n++], e, g0, size, lo, lo + kRoles / runs, nvalid, c);
             }
             g0 += size;
@@ -289,6 +326,49 @@ inline void sort_units(const Unit* u, uint32_t n, uint32_t* order) {
         order[0] = order[end - 1];
         order[end - 1] = t;
         sift(0, end - 1);
+    }
+}
+
+// The same order as sort_units, by a stable LSD radix sort on the cost's bytes, each pass keyed on 255 - byte (so costs descending): the
+// ties keep the emission order, which is ascending words (phase_units emits units by expert, row block and first role; combine_units by
+// row tile and chunk), the order sort_units' `before` gives them. A pass whose byte is the same for every unit is skipped. `tmp`: n
+// words; `count`: 256 words. Linear in n (heapsort with six-word compares was most of the dispatch's time).
+inline void sort_units_radix(const Unit* u, uint32_t n, uint32_t* order, uint32_t* tmp, uint32_t* count) {
+    for (uint32_t i = 0; i < n; i++) {
+        order[i] = i;
+    }
+    uint32_t* src = order;
+    uint32_t* dst = tmp;
+    for (uint32_t shift = 0; shift < 32; shift += 8) {
+        for (uint32_t b = 0; b < 256; b++) {
+            count[b] = 0;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            count[255 - ((u[src[i]].cost >> shift) & 255)]++;
+        }
+        bool trivial = false;
+        for (uint32_t b = 0; b < 256; b++) {
+            trivial |= count[b] == n;
+        }
+        if (trivial) {
+            continue;
+        }
+        for (uint32_t b = 0, at = 0; b < 256; b++) {
+            const uint32_t c = count[b];
+            count[b] = at;
+            at += c;
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            dst[count[255 - ((u[src[i]].cost >> shift) & 255)]++] = src[i];
+        }
+        uint32_t* t = src;
+        src = dst;
+        dst = t;
+    }
+    if (src != order) {
+        for (uint32_t i = 0; i < n; i++) {
+            order[i] = src[i];
+        }
     }
 }
 
