@@ -188,3 +188,29 @@ def test_the_qsa_mode_needs_tap_only(monkeypatch):
     import slab_check as S
     with pytest.raises(SystemExit, match="tap-only"):
         S.run_qsa(types.SimpleNamespace(tap_only=False), None, print)
+
+
+def test_the_tap_reads_run_with_misses_allowed_and_the_requests_in_the_engines_state():
+    """rp3t-23 (2026-12-04): the tap's cache slice was a program the engine never compiled, refused with misses forbidden. The reads go
+    under MissGuard.allowed(); the requests keep the engine's state."""
+    import slab_check as S
+
+    class Mesh:
+        def __init__(self):
+            self.allowed = []
+
+        def set_program_cache_misses_allowed(self, v):
+            self.allowed.append(v)
+    mesh = Mesh()
+    guard = S.MissGuard(mesh, engine_forbids=True)
+    guard.restore()
+    assert mesh.allowed == [True, False]
+    with guard.allowed():
+        assert mesh.allowed[-1] is True
+    assert mesh.allowed[-1] is False
+    with pytest.raises(RuntimeError):
+        with guard.allowed():
+            raise RuntimeError("a read failed")
+    assert mesh.allowed[-1] is False                              # forbidden again even after a failure
+    src = (TT / "tools" / "slab_check.py").read_text()
+    assert 'with bounded(f"reading the {name} tap", STEP_BUDGET_S, log), guard.allowed():' in src

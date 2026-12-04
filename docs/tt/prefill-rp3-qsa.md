@@ -82,5 +82,7 @@ the engine smoke, the speed table, records with --repeat 2, Ref A' and G7.
   skipped lacks its own token, which the demo allows: counted as own_block_skipped), the union sizes of 8 / 16 / 32 / 64 / 128-row tiles (tokens and
   blocks, median / p90 / max, the bytes against per-row gathers), and per chip the demo's rows against the oracle over the prompt's rows
   (a padded slab's rows past the prompt are left out: the decode may have rewritten the cache rows they read). The copies are freed at
-  the end (no slab trace replays after it). The engine's start and every request run under the watchdog (exit 4).
+  the end (no slab trace replays after it). The engine's start and every request run under the watchdog (exit 4). The requests run with
+  program-cache misses forbidden as in serving; the tap's reads (the cache slice: a program the engine never compiled) run with misses
+  allowed (`MissGuard.allowed`, the first device try, rp3t-23, refused the slice), then the engine's state comes back.
 - Device script: `probes/p1/rp3/rp3a-tap.sh` (one engine start per layer).

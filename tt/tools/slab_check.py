@@ -145,6 +145,15 @@ class MissGuard:
     def restore(self) -> None:
         self.mesh.set_program_cache_misses_allowed(not self.engine_forbids)
 
+    @contextlib.contextmanager
+    def allowed(self):
+        """Misses allowed inside (this tool's own reads and compiles), the engine's state after (its requests run as in serving)."""
+        self.mesh.set_program_cache_misses_allowed(True)
+        try:
+            yield
+        finally:
+            self.restore()
+
 
 def first_run(ttnn, mesh, moe, x, w01, w2, log, phases: str = "XABC") -> dict:
     """The first run phase by phase, each synchronized and bounded, so a hang names its phase; seconds per phase (JIT compiles
@@ -953,7 +962,7 @@ def run_qsa(ns, ens, log) -> dict:
         def should_stop(self):
             return None
     backend = DemoBackend(ens)
-    tap_mod = None
+    tap_mod = guard = None
     t_open = time.monotonic()
     try:
         with bounded("the engine start (load, warm passes, slab captures)", START_BUDGET_S, log):
@@ -961,6 +970,12 @@ def run_qsa(ns, ens, log) -> dict:
         report["start_s"] = round(time.monotonic() - t_open, 1)
         import ttnn
         from slab import qsa_tap as tap_mod
+        # The session forbids program-cache misses after its warm pass (MissGuard): the requests run in that state; the tap's reads (a
+        # slice of the cache, programs the engine never compiled) run with misses allowed, then the engine's state comes back.
+        chain = backend.session.chain
+        guard = MissGuard(chain.mesh, getattr(chain, "misses_forbidden", False))
+        guard.restore()
+        report["miss_guard"] = {"engine_forbids": guard.engine_forbids}
         for name, ids in prompts:
             with bounded(f"the {name} request ({len(ids)} tokens)", STEP_BUDGET_S, log):
                 res = backend.generate(GenRequest(max_new=1, ids=list(ids), sampling=None, keys={}), Hk())
@@ -969,7 +984,7 @@ def run_qsa(ns, ens, log) -> dict:
                 report["error"] = ("the tap never ran: the demo hook patch (tt/patches/p1-slab-qsa) is not applied, the layer "
                                    f"{ns.qsa_layer!r} is not a QSA layer, or the prompt had no {ns.rows}-row slab")
                 return report
-            with bounded(f"reading the {name} tap", STEP_BUDGET_S, log):
+            with bounded(f"reading the {name} tap", STEP_BUDGET_S, log), guard.allowed():
                 dev = read_qsa_tap(ttnn, tap_mod.TAP, len(ids) - 1)
             t0 = time.monotonic()
             report[name] = analyze_qsa(dev)
@@ -979,6 +994,8 @@ def run_qsa(ns, ens, log) -> dict:
         report["tap"] = {"calls": tap_mod.TAP.get("calls"), "layer": tap_mod.TAP.get("layer"), "caches": len(tap_mod.TAP.get("caches", ()))}
         report["verdict_contract"] = {"pass": all(report[n]["contract"]["pass"] and report[n]["indices_replicated"] for n, _ in prompts)}
     finally:
+        if guard is not None:
+            guard.restore()
         if tap_mod is not None:
             try:
                 tap_mod.release()                                # no slab trace replays after this
