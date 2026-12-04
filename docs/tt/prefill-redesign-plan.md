@@ -30,6 +30,34 @@ It is about 805 ms at context 0 after subtracting the measured lever gains:
 | Router and shared expert | ~31 | |
 | PLE in 16 passes of 128 rows (`layer.py:1320-1340`) | ~36 | 96 extra all-gathers |
 
+**Measured (RP0 D1, 2026-12-04;** `docs/tt/evidence/p1-prefill-rp0-2026-12-04.json` `d1_per_block_device_time`**).** The serving prefill (MTP 4,
+slab forms 2048/1024/512, 131K allocated) on code-review-32000-r0, the profiler drained before every slab replay (`decode_profile.py
+--drain-each-replay`; rp0-d1d, queue133). All 15 slabs of the measured request are complete (12,811 and 12,745 ops). Device
+kernel time per slab in ms, by the demo call that dispatched each op (labelled share 99.5%):
+
+| Block | P 0 | P 30208 (the last slab, padded form) | Change |
+| --- | --- | --- | --- |
+| moe.compute | 157.6 | 159.0 | +1.5 |
+| moe.combine | 131.4 | 131.5 | +0.1 |
+| moe.reduce | 49.8 | 43.6 | -6.2 |
+| moe.router_shared | 28.6 | 28.6 | 0.0 |
+| hc | 119.6 | 119.6 | -0.1 |
+| qsa.attention | 90.3 | 136.5 | +46.3 |
+| qsa.indexer | 72.3 | 72.4 | +0.1 |
+| qsa.proj | 20.4 | 20.4 | 0.0 |
+| qsa.cache_write | 1.4 | 1.4 | 0.0 |
+| gdn | 92.7 | 94.0 | +1.3 |
+| ple | 36.0 | 37.3 | +1.3 |
+| mtp | 29.5 | 33.9 | +4.4 |
+| outside | 4.6 | 4.5 | 0.0 |
+| **Slab** | **834.1** | **882.7** | **+48.7** |
+
+- Every slab from P 2048 to P 30208 takes 877-883 ms (mean over the 15: 877.5 ms).
+- The context adds about 49 ms per slab, nearly all in the sparse attention (qsa.attention +46 ms) and the MTP layer (+4); moe.reduce is
+  6 ms lower. Everything else stays within 1.5 ms.
+- QSA near 30K: attention + indexer + projections = 229 ms per slab, against RP3's target of 80 ms at 32K.
+- By op category near 30K: layout 186, moe_compute 162, attention 160, collective 138, reduce 83, eltwise 72, matmul 59, norm 16, generic 7 ms.
+
 **Floor estimate** (per chip, one 2048-row slab):
 - Routed experts:
   - Weight read: a chip's 128 experts are 354 MB per layer. At the resident's measured stream rate of about 48 GB/s per bank × 8 banks,

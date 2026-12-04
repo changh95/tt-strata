@@ -217,7 +217,220 @@
    "4k": "request 0's slab at P 0 is complete (828.7 ms, the table above); its second 2048-row slab (the padded form, trace 21) holds 11,921 of 12,745 ops; request 1 holds 1,363 of 12,811. The old summary took the last request, so it reported that partial slab.",
    "32k": "request 0's 15 slabs: complete at P 0 and 2048, partial at 4096 (12,645 ops), 6144 (11,341) and 8192 (7,681), the rest absent; request 1 absent. So no slab near 30K.",
    "request_index": "prefill_blocks.summary now takes the last request that has a complete slab and picks complete slabs only; every slab of that request is listed with its completeness (per_slab).",
-   "fix": "decode_profile.py --drain-each-replay: synchronize and read the profiler before every prefill trace replay (the driver's _replay_trace), so each slab (about 12.8K ops, within --programs) is captured whole; kernel times are unchanged, the host's one-slab-ahead overlap is lost (wall time only). Rerun: rp0-d1c.sh (the 32K request only)."
+   "fix": "decode_profile.py --drain-each-replay: synchronize and read the profiler before every prefill trace replay (the driver's _replay_trace), so each slab (about 12.8K ops, within --programs) is captured whole; kernel times are unchanged, the host's one-slab-ahead overlap is lost (wall time only). Rerun: rp0-d1c.sh (the 32K request only).",
+   "resolved": "rp0-d1c (queue131) drained before every replay but wrote tt-metal's raw device log, 342 GB in 27 minutes, and was stopped; rp0-d1d (queue133) ran the same with the raw log off and the profiler guard: all 15 slabs complete (slab_last)"
+  },
+  "slab_last": {
+   "status": "measured (queue133, rp0-d1d.sh, 2026-12-04, rc 0): the 32K request with the profiler drained before every prefill trace replay (decode_profile.py --drain-each-replay, --programs 40000, --block-labels), the raw device log off and the profiler guard on (42 reads, peak 0.455 GB of the 20 GB bound, no profile_log_device.csv, the profiler directory 434 MB at the end)",
+   "prompt": "code-review-32000-r0",
+   "request": 1,
+   "slabs": 15,
+   "complete_slabs": 15,
+   "mean_slab_ms": 877.456,
+   "slab_p0": {
+    "position": 0,
+    "trace": 18,
+    "kernel_ms": 834.063,
+    "ops": 12811,
+    "ops_captured": 12811,
+    "complete": true,
+    "labelled_share": 0.9953,
+    "blocks_ms": {
+     "moe.compute": 157.565,
+     "moe.combine": 131.352,
+     "moe.reduce": 49.775,
+     "moe.router_shared": 28.594,
+     "hc": 119.633,
+     "qsa.attention": 90.271,
+     "qsa.indexer": 72.254,
+     "qsa.proj": 20.381,
+     "qsa.cache_write": 1.439,
+     "gdn": 92.719,
+     "ple": 35.978,
+     "mtp": 29.544,
+     "outside": 4.558
+    },
+    "categories_ms": {
+     "layout": 186.8,
+     "moe_compute": 160.372,
+     "collective": 143.59,
+     "attention": 109.758,
+     "reduce": 83.045,
+     "eltwise": 69.731,
+     "matmul": 57.361,
+     "norm": 16.179,
+     "generic": 6.785,
+     "other": 0.442
+    }
+   },
+   "slab_last": {
+    "position": 30208,
+    "trace": 21,
+    "kernel_ms": 882.74,
+    "ops": 12745,
+    "ops_captured": 12745,
+    "complete": true,
+    "labelled_share": 0.9953,
+    "blocks_ms": {
+     "moe.compute": 159.042,
+     "moe.combine": 131.455,
+     "moe.reduce": 43.62,
+     "moe.router_shared": 28.611,
+     "hc": 119.557,
+     "qsa.attention": 136.532,
+     "qsa.indexer": 72.351,
+     "qsa.proj": 20.405,
+     "qsa.cache_write": 1.435,
+     "gdn": 93.972,
+     "ple": 37.306,
+     "mtp": 33.904,
+     "outside": 4.548
+    },
+    "categories_ms": {
+     "layout": 186.175,
+     "moe_compute": 161.752,
+     "attention": 159.996,
+     "collective": 137.836,
+     "reduce": 83.04,
+     "eltwise": 71.648,
+     "matmul": 58.855,
+     "norm": 16.195,
+     "generic": 6.802,
+     "other": 0.441
+    }
+   },
+   "per_slab": [
+    {
+     "position": 0,
+     "trace": 18,
+     "kernel_ms": 834.063,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 2048,
+     "trace": 18,
+     "kernel_ms": 882.747,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 4096,
+     "trace": 18,
+     "kernel_ms": 879.3,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 6144,
+     "trace": 18,
+     "kernel_ms": 877.109,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 8192,
+     "trace": 18,
+     "kernel_ms": 880.328,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 10240,
+     "trace": 18,
+     "kernel_ms": 878.296,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 12288,
+     "trace": 18,
+     "kernel_ms": 878.622,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 14336,
+     "trace": 18,
+     "kernel_ms": 876.689,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 16384,
+     "trace": 18,
+     "kernel_ms": 882.667,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 18432,
+     "trace": 18,
+     "kernel_ms": 883.394,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 20480,
+     "trace": 18,
+     "kernel_ms": 883.009,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 22528,
+     "trace": 18,
+     "kernel_ms": 882.616,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 24576,
+     "trace": 18,
+     "kernel_ms": 881.739,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 26624,
+     "trace": 18,
+     "kernel_ms": 878.517,
+     "ops": 12811,
+     "ops_captured": 12811,
+     "complete": true
+    },
+    {
+     "position": 30208,
+     "trace": 21,
+     "kernel_ms": 882.74,
+     "ops": 12745,
+     "ops_captured": 12745,
+     "complete": true
+    }
+   ],
+   "reading": [
+    "Every one of the 15 slabs is complete. P 0: 834.1 ms; every slab from P 2048 to P 30208: 877-883 ms.",
+    "Near 30K against P 0: qsa.attention 90.3 -> 136.5 ms, mtp 29.5 -> 33.9, moe.reduce 49.8 -> 43.6; every other block within 1.5 ms. The context adds about 49 ms per slab, nearly all of it the sparse attention.",
+    "QSA near 30K (attention + indexer + projections): 229 ms per slab, against RP3's target of 80 ms per slab at 32K.",
+    "By op category near 30K: layout 186, moe_compute 162, attention 160, collective 138, reduce 83, eltwise 72, matmul 59, norm 16, generic 7 ms."
+   ],
+   "raw": [
+    "strata-data/probes/p1/rp0-d1d-32k/blocks.json",
+    "strata-data/probes/p1/rp0-d1d-32k/decode-profile.json"
+   ]
   }
  },
  "d2_host_split": {
