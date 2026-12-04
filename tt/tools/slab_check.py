@@ -5,6 +5,8 @@
                             [--knobs k=v:k=v] [--variants ...] [-- ENGINE OPTIONS]
     slab_check.py moe       --out OUT.json [--layer 24] [--prompt-name code-review-4000-r0] [--reps 10] [--no-oracle] [--dispatch device]
                             [-- ENGINE OPTIONS]
+    slab_check.py qsa       --out OUT.json --tap-only [--qsa-layer 23|mtp] [--prompt-name code-review-32000-r0] [--p0-tokens 2560]
+                            [-- ENGINE OPTIONS]
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
 tt/tools/thermal_log.py. ENGINE OPTIONS are the serving run-config's args: the mesh (and for `moe` the whole engine) opens as the engine
@@ -48,6 +50,13 @@ tt/engine/engine_resident.py routed_pairs). Then, eagerly on the idle engine: th
 slab MoE on those inputs with the accuracy above (unless --no-oracle: only against the demo), the score compensation's effect (the partial
 again without it, against the oracle), the timing above with the demo's stream (`_routed_partial_stream`) next to ours, against 1.3 ms;
 then each `--also-mt-a` (phase A's x row block; 4 needs about 1.32 MB of circular buffers, the margin at KCB 40).
+
+**qsa** (P1 RP3a, docs/tt/prefill-rp3-qsa.md): the engine opened with the demo's QSA hook (tt/patches/p1-slab-qsa) set to the tap
+(QWEN38_SLAB_QSA=slab.qsa_tap:attention_rows, SLAB_TAP_QSA_LAYER=L), so the prefill is the demo's; two requests (a 2,560-token cut, whose
+2048-row slab starts at 0, and --prompt-name, whose last 2048-row slab is the far one), each followed by the tap's read (about 30 MB a
+chip, and the cache rows [0, P + rows) through a slice freed at once) and the CPU analysis: the sparse index contract, the union sizes of
+8 / 16 / 32 / 64 / 128-row query tiles, the demo's attention rows against the float64 oracle per chip. The engine's start and every
+request run under the watchdog (START_BUDGET_S, STEP_BUDGET_S).
 """
 from __future__ import annotations
 
@@ -74,6 +83,7 @@ MODEL_PCC, MODEL_REL = 0.99999, 4e-3   # the kernels against the CPU model of th
 DEMO_PCC = 0.999                       # ours against the demo's partial: a wrong row, expert or slot falls far below
 HANG_EXIT = 4                          # the watchdog's exit code: a device step did not finish in its budget (reset the chips)
 STEP_BUDGET_S = 300                    # a first run (JIT compiles included) or one timing trace
+START_BUDGET_S = 1800                  # qsa: the engine's start (load, warm passes and slab captures; about 390 s in serving)
 KNOBS = ("role_rot", "probe", "rd_mode", "rd_pkt", "wr_noc2", "c_rd2", "c_wr2")   # the SlabMoe attributes a variant may set (moe.py's knobs)
 C_KNOBS = ("c_rd2", "c_wr2")          # phase C's: a variant that sets one is timed in phase C too
 DISPATCH_KNOBS = ("dsort", "dcost", "dpack", "dlpt")   # the dispatch's speed switches (moe_dispatch.cpp), for --dispatch-variants
@@ -910,10 +920,120 @@ def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe
         log(json.dumps({"mt_a": mt, **{k: v for k, v in row.items() if k != "vs_demo"}}))
 
 
+# ---- the QSA slab attention (P1 RP3a, docs/tt/prefill-rp3-qsa.md) ------------------------------------------------------------------
+def run_qsa(ns, ens, log) -> dict:
+    """The engine opened in this process with the demo's QSA hook (tt/patches/p1-slab-qsa) set to the tap (tt/slab/qsa_tap.py) for one
+    layer; two requests, each followed by the tap's read and the CPU analysis (tt/slab/qsa_stats.py): `p0` (the --p0-prompt-name prompt
+    cut to --p0-tokens, so its only 2048-row slab starts at position 0: every complete block selected, a dense causal slab) and `last`
+    (--prompt-name, whose last 2048-row slab is the far one, near 30K for code-review-32000-r0). Per request: the sparse index contract,
+    the union sizes of 8 / 16 / 32 / 64 / 128-row query tiles, and per chip the demo's attention rows against the float64 oracle on the
+    device's own inputs (the baseline of the accuracy gate). --tap-only: only the demo's op (our kernel comes in RP3a (b))."""
+    if not ns.tap_only:
+        raise SystemExit("qsa: give --tap-only (the demo's op against the oracle; our kernel comes in RP3a (b))")
+    os.environ["QWEN38_SLAB_QSA"] = "slab.qsa_tap:attention_rows"
+    os.environ["SLAB_TAP_QSA_LAYER"] = str(ns.qsa_layer)
+    os.environ["SLAB_TAP_ROWS"] = str(ns.rows)
+    import engine_main as M
+    M.pin_cpus(ens)
+    M.demo_environment(ens)
+    from engine_backend import GenRequest
+    from engine_demo import DemoBackend
+    by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
+    prompts = [("p0", by_name[ns.p0_prompt_name]["ids"][: ns.p0_tokens]), ("last", by_name[ns.prompt_name]["ids"])]
+    report: dict = {"mode": "qsa", "layer": ns.qsa_layer, "rows": ns.rows, "engine_args": ns.engine_argv,
+                    "prompts": {name: {"tokens": len(ids)} for name, ids in prompts}}
+
+    class Hk:
+        def on_progress(self, done, total):
+            pass
+
+        def on_token(self, t):
+            pass
+
+        def should_stop(self):
+            return None
+    backend = DemoBackend(ens)
+    tap_mod = None
+    t_open = time.monotonic()
+    try:
+        with bounded("the engine start (load, warm passes, slab captures)", START_BUDGET_S, log):
+            report["info"] = backend.start(log)
+        report["start_s"] = round(time.monotonic() - t_open, 1)
+        import ttnn
+        from slab import qsa_tap as tap_mod
+        for name, ids in prompts:
+            with bounded(f"the {name} request ({len(ids)} tokens)", STEP_BUDGET_S, log):
+                res = backend.generate(GenRequest(max_new=1, ids=list(ids), sampling=None, keys={}), Hk())
+            report["prompts"][name]["finish"] = res.finish
+            if "query" not in tap_mod.TAP:
+                report["error"] = ("the tap never ran: the demo hook patch (tt/patches/p1-slab-qsa) is not applied, the layer "
+                                   f"{ns.qsa_layer!r} is not a QSA layer, or the prompt had no {ns.rows}-row slab")
+                return report
+            with bounded(f"reading the {name} tap", STEP_BUDGET_S, log):
+                dev = read_qsa_tap(ttnn, tap_mod.TAP, len(ids) - 1)
+            t0 = time.monotonic()
+            report[name] = analyze_qsa(dev)
+            report[name]["analysis_s"] = round(time.monotonic() - t0, 1)
+            del dev
+            log(json.dumps({name: {k: v for k, v in report[name].items() if k != "unions"}}, default=str))
+        report["tap"] = {"calls": tap_mod.TAP.get("calls"), "layer": tap_mod.TAP.get("layer"), "caches": len(tap_mod.TAP.get("caches", ()))}
+        report["verdict_contract"] = {"pass": all(report[n]["contract"]["pass"] and report[n]["indices_replicated"] for n, _ in prompts)}
+    finally:
+        if tap_mod is not None:
+            try:
+                tap_mod.release()                                # no slab trace replays after this
+            except Exception as e:                               # noqa: BLE001
+                report["release_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+        report["close_errors"] = backend.close()
+    return report
+
+
+def read_qsa_tap(ttnn, tap: dict, prefill_rows: int) -> dict:
+    """The tap's copies per chip (query [6, rows, 256], indices [rows, 2080] as int64, the demo's rows [6, rows, 256]) and the layer's
+    cache rows [0, P + rows) ([V | K]; P from the rows' own positions, qsa_stats.slab_position), read through a temporary slice freed at
+    once."""
+    import torch
+    from slab import qsa_stats as Q
+    q = [ttnn.to_torch(d).float()[0] for d in ttnn.get_device_tensors(tap["query"])]
+    idx = []
+    for d in ttnn.get_device_tensors(tap["indices"]):
+        t = ttnn.to_torch(d).to(torch.int64) & 0xFFFFFFFF
+        idx.append(t.reshape(-1, t.shape[-1]))
+    out = [ttnn.to_torch(d).float()[0] for d in ttnn.get_device_tensors(tap["out"])]
+    rows = int(idx[0].shape[0])
+    P = Q.slab_position(idx[0], rows)
+    cache_t = tap["state"].packed_kv_cache
+    end = min(P + rows, int(cache_t.shape[2]))
+    part = ttnn.slice(cache_t, (0, 0, 0, 0), (1, 1, end, 2 * Q.HEAD_DIM))
+    try:
+        cache = [ttnn.to_torch(d).float().reshape(end, 2 * Q.HEAD_DIM) for d in ttnn.get_device_tensors(part)]
+    finally:
+        ttnn.deallocate(part)
+    return {"q": q, "idx": idx, "out": out, "cache": cache, "P": P, "rows": rows, "real_rows": max(0, min(rows, prefill_rows - P))}
+
+
+def analyze_qsa(dev: dict) -> dict:
+    """The CPU side of one tapped slab (tt/slab/qsa_stats.py): contract, unions, and the demo's rows against the float64 oracle per chip
+    over the real rows (a padded slab's rows past the prompt are left out: decode may have rewritten the cache rows they read)."""
+    import torch
+    from slab import qsa_stats as Q
+    rr = dev["real_rows"]
+    out = {"P": dev["P"], "rows": dev["rows"], "real_rows": rr,
+           "indices_replicated": all(torch.equal(dev["idx"][0], x) for x in dev["idx"][1:]),
+           "contract": Q.index_contract(dev["idx"][0], rr),
+           "unions": {str(t): Q.union_sizes(dev["idx"][0], rr, t) for t in (8, 16, 32, 64, 128)},
+           "demo_vs_oracle": []}
+    for d in range(len(dev["q"])):
+        ref = Q.oracle(dev["q"][d], dev["idx"][d], dev["cache"][d], rr)
+        out["demo_vs_oracle"].append(Q.stats(dev["out"][d][:, :rr], ref))
+        del ref
+    return out
+
+
 def main(argv: list[str]) -> int:
     own, engine_argv = (argv[: argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("synthetic", "moe"))
+    ap.add_argument("mode", choices=("synthetic", "moe", "qsa"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, default=2048)
     ap.add_argument("--reps", type=int, default=10)
@@ -926,6 +1046,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--layer", type=int, default=24, help="moe: the backbone layer tapped")
     ap.add_argument("--prompt-ids", default=str(Path(os.environ.get("STRATA_DATA", ROOT.parent / "strata-data")) / "ref" / "speed-prompts-code-review.jsonl"))
     ap.add_argument("--prompt-name", default="code-review-4000-r0")
+    ap.add_argument("--qsa-layer", default="23", help="qsa: the QSA layer tapped (3, 7, .., 47, or mtp)")
+    ap.add_argument("--p0-prompt-name", default="code-review-4000-r0", help="qsa: the prompt of the position-0 slab, cut to --p0-tokens")
+    ap.add_argument("--p0-tokens", type=int, default=2560, help="qsa: one 2048-row slab at position 0 and a short tail")
+    ap.add_argument("--tap-only", action="store_true", help="qsa: the demo's op against the oracle only (RP3a (a))")
     ap.add_argument("--no-oracle", action="store_true", help="moe: skip the float32 oracle and the model (reads back the layer's experts)")
     ap.add_argument("--also-mt-a", default="4", help="moe: other --mt-a values to check against the demo and time after the main check")
     ap.add_argument("--dispatch", default="device", choices=("device", "host"),
@@ -967,11 +1091,13 @@ def main(argv: list[str]) -> int:
         M.pin_cpus(ens)
         M.demo_environment(ens)
         report = run_synthetic(ns, ens, log)
+    elif ns.mode == "qsa":
+        report = run_qsa(ns, ens, log)
     else:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
     summary = {k: report.get(k) for k in ("dispatch", "overflow_check", "dispatch_variants", "rates_variants", "verdict_kernels", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
-                                          "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "error", "close_errors")
+                                          "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)
     ok = not report.get("error") and not report.get("close_errors")

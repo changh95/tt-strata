@@ -1,0 +1,289 @@
+From 49996307cc36be47e2b8c5c913890ceab890a701 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 14:05:51 +0900
+Subject: [PATCH] qwen38 QSA: a slab's local sparse attention from an external
+ function (QWEN38_SLAB_QSA=module:function), opt-in
+
+The prefill redesign's RP3a (tt-strata docs/tt/prefill-rp3-qsa.md): sparse_sdpa gathers each query row's own K/V rows, about 4.3 GB a
+layer near 30K; a kernel over 32-row tiles reads each tile's union of selected tokens once. With the variable set, every slab form
+(256..2048 rows, padded or not, the MTP layer's slab pass too) takes its ungated [1, 6, rows, 256] attention rows from the named
+function, which is called with (attention, query, sparse_indices, state, constants) and checked (shape, BF16 TILE); the demo's gate and
+head flatten follow. The demo's own path moves unchanged into _sparse_sdpa_output_rows / _local_tiled_from_output / _gated_flat_rows
+(the same ops in the same order), and _sparse_attention_local_rows gives the function the demo's rows. The chunk, verify and fused forms
+never take it. Off by default: without the variable nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_slab_qsa_hook_no_device.py     | 129 ++++++++++++++++++
+ .../blackhole/qwen38_flash_next/ttnn/qsa.py   |  91 ++++++++++--
+ 2 files changed, 209 insertions(+), 11 deletions(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_slab_qsa_hook_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_slab_qsa_hook_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_qsa_hook_no_device.py
+new file mode 100644
+index 0000000..597d34d
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_qsa_hook_no_device.py
+@@ -0,0 +1,129 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The slab's local sparse-attention hook (``QWEN38_SLAB_QSA=module:function``) without a device: the switch, that only a
++slab's rows take it (not the chunk, verify or fused forms), the contract it checks on the returned rows, that the demo's
++gate follows, and that without it the demo's own ops run in their order."""
++
++from __future__ import annotations
++
++import sys
++import types
++from types import SimpleNamespace
++
++import ttnn
++
++from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
++
++HEADS, HEAD_DIM = qsa_module.QUERY_HEADS_PER_DEVICE, qsa_module.HEAD_DIM
++
++
++def _tensor(shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, name="t"):
++    return SimpleNamespace(shape=shape, padded_shape=shape, dtype=dtype, layout=layout, name=name)
++
++
++def _attention(calls):
++    """A QSA module with its three row stages recorded instead of run."""
++
++    attention = object.__new__(qsa_module.Qwen38TTNNQSA)
++    attention._post_attention_rows = None
++
++    def sdpa_output(query, sparse_indices, state, constants, sparse_query=None):
++        calls.append(("sdpa", query, sparse_query))
++        return _tensor((1, 32, constants.rows, HEAD_DIM), layout=ttnn.ROW_MAJOR_LAYOUT, name="sparse_output")
++
++    def local_tiled(sparse_output, rows):
++        calls.append(("local", sparse_output.name, rows))
++        return _tensor((1, HEADS, rows, HEAD_DIM), name="demo_local")
++
++    def gated(local, gate, state, rows):
++        calls.append(("gate", local.name, gate, rows))
++        return "flat"
++
++    attention._sparse_sdpa_output_rows = sdpa_output
++    attention._local_tiled_from_output = local_tiled
++    attention._gated_flat_rows = gated
++    attention._gate_from_qg = lambda qg_ws, rows, cache: "qg_gate"
++    return attention
++
++
++def _install(monkeypatch, fn, name="fake_slab_qsa"):
++    module = types.ModuleType(name)
++    module.attention_rows = fn
++    monkeypatch.setitem(sys.modules, name, module)
++    monkeypatch.setattr(qsa_module, "_SLAB_QSA_HOOKS", {})
++    monkeypatch.setenv(qsa_module.SLAB_QSA_ENV, f"{name}:attention_rows")
++
++
++def _run(attention, rows, **kw):
++    state = SimpleNamespace(packed_kv_cache="cache")
++    constants = SimpleNamespace(rows=rows)
++    return attention._sparse_value_attention_rows("query", "gate", "indices", state, constants, **kw)
++
++
++def test_the_switch(monkeypatch, expect_error) -> None:
++    monkeypatch.setattr(qsa_module, "_SLAB_QSA_HOOKS", {})
++    assert qsa_module.slab_qsa_hook({}) is None and qsa_module.slab_qsa_hook({"QWEN38_SLAB_QSA": ""}) is None
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        qsa_module.slab_qsa_hook({"QWEN38_SLAB_QSA": "no_colon"})
++    fn = lambda *a: None  # noqa: E731
++    _install(monkeypatch, fn)
++    assert qsa_module.slab_qsa_hook() is fn and qsa_module.slab_qsa_hook() is fn
++
++
++def test_every_slab_form_takes_the_hook_and_the_demos_gate_follows(monkeypatch) -> None:
++    for rows in (256, 512, 1024, 2048):
++        calls = []
++
++        def attention_rows(attention, query, sparse_indices, state, constants, calls=calls):
++            calls.append(("hook", query, sparse_indices, state.packed_kv_cache, constants.rows))
++            return _tensor((1, HEADS, constants.rows, HEAD_DIM), name="ours")
++
++        _install(monkeypatch, attention_rows)
++        assert _run(_attention(calls), rows) == "flat"
++        assert calls == [("hook", "query", "indices", "cache", rows), ("gate", "ours", "gate", rows)]
++
++
++def test_only_a_slab_takes_it(monkeypatch) -> None:
++    def attention_rows(*a):
++        raise AssertionError("the hook must not run")
++
++    _install(monkeypatch, attention_rows)
++    for rows, kw in ((32, {}), (128, {}), (2048, {"sparse_query": _tensor((1, 32, 2048, 512), layout=ttnn.ROW_MAJOR_LAYOUT)})):
++        calls = []
++        assert _run(_attention(calls), rows, **kw) == "flat"
++        assert [c[0] for c in calls] == ["sdpa", "local", "gate"]
++    calls = []                                                       # the verify form's qg shard: the demo's gate from it
++    assert _run(_attention(calls), 2048, qg_ws="qg") == "flat"
++    assert calls[-1] == ("gate", "demo_local", "qg_gate", 2048)
++
++
++def test_without_the_switch_the_demos_ops_run_in_order(monkeypatch) -> None:
++    monkeypatch.delenv(qsa_module.SLAB_QSA_ENV, raising=False)
++    calls = []
++    assert _run(_attention(calls), 2048) == "flat"
++    assert calls == [("sdpa", "query", None), ("local", "sparse_output", 2048), ("gate", "demo_local", "gate", 2048)]
++
++
++def test_the_hook_can_take_the_demos_own_rows(monkeypatch) -> None:
++    calls = []
++
++    def attention_rows(attention, query, sparse_indices, state, constants):
++        return attention._sparse_attention_local_rows(query, sparse_indices, state, constants)
++
++    _install(monkeypatch, attention_rows)
++    assert _run(_attention(calls), 2048) == "flat"
++    assert calls == [("sdpa", "query", None), ("local", "sparse_output", 2048), ("gate", "demo_local", "gate", 2048)]
++
++
++def test_a_wrong_result_is_refused(monkeypatch, expect_error) -> None:
++    for wrong, match in (((1, HEADS, 1024, HEAD_DIM), "shape"), ((1, 32, 2048, HEAD_DIM), "shape")):
++        _install(monkeypatch, lambda *a, shape=wrong: _tensor(shape))
++        with expect_error(RuntimeError, match=match):  # allow-pytest.raises: pure contract test
++            _run(_attention([]), 2048)
++    _install(monkeypatch, lambda *a: _tensor((1, HEADS, 2048, HEAD_DIM), dtype=ttnn.bfloat8_b))
++    with expect_error(RuntimeError, match="BF16 TILE"):  # allow-pytest.raises: pure contract test
++        _run(_attention([]), 2048)
++    _install(monkeypatch, lambda *a: _tensor((1, HEADS, 2048, HEAD_DIM), layout=ttnn.ROW_MAJOR_LAYOUT))
++    with expect_error(RuntimeError, match="BF16 TILE"):  # allow-pytest.raises: pure contract test
++        _run(_attention([]), 2048)
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+index 2b62d96..89aab86 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+@@ -16,6 +16,7 @@ callers that retain an input state must pass ``retain_input_state``.
+ from __future__ import annotations
+ 
+ import functools
++import importlib
+ import math
+ import os
+ from collections.abc import Mapping
+@@ -113,6 +114,31 @@ MIN_QSA_CACHE_CAPACITY = max(QSA_CACHE_CAPACITY_ALIGNMENT, BLOCK_TOPK * COMPRESS
+ MAX_SPECULATIVE_STEPS = 4
+ MASKED_INDEX = 0xFFFFFFFF
+ 
++# QWEN38_SLAB_QSA=module:function (opt-in): a slab's local sparse attention (the 2048/1024/512-row forms of
++# ``_sparse_value_attention_rows``) from an external function instead of the demo's ``sparse_sdpa`` path. The function is
++# called as ``fn(attention, query, sparse_indices, state, constants)`` in the warm passes and while the slab traces are
++# captured, so it may only enqueue device work. ``query`` is the RoPE'd [1, 6, rows, 256] BF16 TILE head-sharded query
++# (the function releases it), ``sparse_indices`` the [1, 1, rows, SPARSE_INDEX_CAPACITY] UINT32 row-major token ids
++# (MASKED_INDEX tail; the caller releases them), ``state.packed_kv_cache`` the [V | K] row-major cache with this slab's rows
++# written. It returns the ungated [1, 6, rows, 256] BF16 TILE attention rows in DRAM, a tensor of its own; the demo's gate
++# and head flatten follow. It may call ``attention._sparse_attention_local_rows(...)`` for the demo's own rows.
++SLAB_QSA_ENV = "QWEN38_SLAB_QSA"
++_SLAB_QSA_HOOKS: dict[str, Any] = {}
++
++
++def slab_qsa_hook(environ=os.environ):
++    """The function QWEN38_SLAB_QSA names (imported once), or None when it is unset or empty."""
++
++    spec = environ.get(SLAB_QSA_ENV, "")
++    if not spec:
++        return None
++    if spec not in _SLAB_QSA_HOOKS:
++        module, sep, name = spec.partition(":")
++        if not sep or not module or not name:
++            raise ValueError(f"{SLAB_QSA_ENV} must be module:function, got {spec!r}")
++        _SLAB_QSA_HOOKS[spec] = getattr(importlib.import_module(module), name)
++    return _SLAB_QSA_HOOKS[spec]
++
+ # Regular QSA needs TOKEN_BUDGET plus at most COMPRESS_RATIO-1 tail tokens.
+ # Reusing a frozen MTP selection can extend that tail by four draft positions.
+ MAX_REUSE_TAIL = COMPRESS_RATIO - 1 + MAX_SPECULATIVE_STEPS
+@@ -5959,6 +5985,50 @@ class Qwen38TTNNQSA:
+         sparse_query=None,
+         qg_ws=None,
+     ):
++        rows = constants.rows
++        if sparse_query is None and qg_ws is None and is_slab_rows(rows):
++            hook = slab_qsa_hook()
++            if hook is not None:
++                local_tiled = self._slab_qsa_hook_rows(hook, query, sparse_indices, state, constants)
++                return self._gated_flat_rows(local_tiled, gate, state, rows)
++        sparse_output = self._sparse_sdpa_output_rows(query, sparse_indices, state, constants, sparse_query)
++        if qg_ws is not None:
++            # the verify tile under program 5 (qsa_rows_post_attention): the qg shard came instead of the chain's
++            # gate.  The program serves the row-tile form it admits; any other form takes the chain's gate from it.
++            if self._post_attention_rows is not None and self._post_attention_rows_admits(sparse_output, qg_ws):
++                local_flat = self._post_attention_rows(sparse_output, qg_ws, memory_config=self.out_act_memory_config)
++                _deallocate(sparse_output, qg_ws)
++                _retag_tensor(local_flat, reference=state.packed_kv_cache, shard_dim=3)
++                self.mesh_contract.validate_tensor(local_flat, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
++                _require_shape(local_flat, (1, 1, rows, LOCAL_QUERY_WIDTH), "fused gated QSA attention rows")
++                return local_flat
++            gate = self._gate_from_qg(qg_ws, rows, state.packed_kv_cache)
++        local_tiled = self._local_tiled_from_output(sparse_output, rows)
++        return self._gated_flat_rows(local_tiled, gate, state, rows)
++
++    def _sparse_attention_local_rows(self, query, sparse_indices, state, constants: Qwen38TTNNQSAChunkConstants):
++        """The demo's own ungated local attention rows of a chunk or slab (what QWEN38_SLAB_QSA replaces for a slab):
++        ``sparse_sdpa`` on the padded query, its six local heads as [1, 6, rows, 256] BF16 TILE. Releases ``query``."""
++
++        sparse_output = self._sparse_sdpa_output_rows(query, sparse_indices, state, constants, None)
++        return self._local_tiled_from_output(sparse_output, constants.rows)
++
++    def _slab_qsa_hook_rows(self, hook, query, sparse_indices, state, constants: Qwen38TTNNQSAChunkConstants):
++        """A slab's ungated local attention rows from the QWEN38_SLAB_QSA function, checked as the demo's own."""
++
++        rows = constants.rows
++        local_tiled = hook(self, query, sparse_indices, state, constants)
++        _require_shape(local_tiled, (1, QUERY_HEADS_PER_DEVICE, rows, HEAD_DIM), f"{SLAB_QSA_ENV} attention rows")
++        if local_tiled.dtype != ttnn.bfloat16 or local_tiled.layout != ttnn.TILE_LAYOUT:
++            raise RuntimeError(f"{SLAB_QSA_ENV} must return BF16 TILE attention rows, got {tensor_metadata(local_tiled)}")
++        return local_tiled
++
++    def _sparse_sdpa_output_rows(
++        self, query, sparse_indices, state, constants: Qwen38TTNNQSAChunkConstants, sparse_query=None
++    ):
++        """``sparse_sdpa``'s [1, 32, rows, 256] ROW_MAJOR output for the rows (the padded query built from ``query``,
++        which is released, unless ``sparse_query`` came)."""
++
+         # q = [zeros(256) | Q(256)] per local head over the rows, untilized, 26 zero heads appended -- unless the fused
+         # main tail of the verify rows built it (``sparse_query``; ``query`` is None then).
+         rows = constants.rows
+@@ -5997,17 +6067,11 @@ class Qwen38TTNNQSA:
+             compute_kernel_config=self.compute_config,
+         )
+         _deallocate(sparse_query)
+-        if qg_ws is not None:
+-            # the verify tile under program 5 (qsa_rows_post_attention): the qg shard came instead of the chain's
+-            # gate.  The program serves the row-tile form it admits; any other form takes the chain's gate from it.
+-            if self._post_attention_rows is not None and self._post_attention_rows_admits(sparse_output, qg_ws):
+-                local_flat = self._post_attention_rows(sparse_output, qg_ws, memory_config=self.out_act_memory_config)
+-                _deallocate(sparse_output, qg_ws)
+-                _retag_tensor(local_flat, reference=state.packed_kv_cache, shard_dim=3)
+-                self.mesh_contract.validate_tensor(local_flat, placement=TensorPlacement.HEAD_SHARDED, shard_dim=3)
+-                _require_shape(local_flat, (1, 1, rows, LOCAL_QUERY_WIDTH), "fused gated QSA attention rows")
+-                return local_flat
+-            gate = self._gate_from_qg(qg_ws, rows, state.packed_kv_cache)
++        return sparse_output
++
++    def _local_tiled_from_output(self, sparse_output, rows: int):
++        """The six local heads of ``sparse_sdpa``'s output as [1, 6, rows, 256] BF16 TILE; releases the output."""
++
+         local = ttnn.slice(
+             sparse_output,
+             (0, 0, 0, 0),
+@@ -6017,6 +6081,11 @@ class Qwen38TTNNQSA:
+         _deallocate(sparse_output)
+         local_tiled = ttnn.to_layout(local, ttnn.TILE_LAYOUT, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+         _deallocate(local)
++        return local_tiled
++
++    def _gated_flat_rows(self, local_tiled, gate, state, rows: int):
++        """The gate on the ungated local attention rows, then the six heads flattened to [1, 1, rows, 1536]."""
++
+         _retag_tensor(local_tiled, reference=gate, shard_dim=1)
+         activated_gate = ttnn.sigmoid(gate, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+         gated = ttnn.mul(local_tiled, activated_gate, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+-- 
+2.43.0
+
