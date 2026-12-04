@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 4 Dec 2026 09:00:00 +0000
+Subject: [PATCH] fabric: FABRIC_1D_RING keeps the RING axes the mesh graph
+ descriptor declares off a UBB Galaxy
+
+get_fabric_type maps FABRIC_1D_RING to FabricType::MESH on every cluster
+but a UBB Galaxy, so the mesh graph of a ring-cabled box (QuietBox 2,
+2x p300c, chips 0-1-2-3-0) has no wrap edge, is_axis_wrap_wired is false
+and every Ring collective is demoted to Linear. With this change a
+FABRIC_1D_RING mesh off a Galaxy takes the fabric type its descriptor's
+dim_types declare. A LINE descriptor is still a mesh; Galaxies are
+unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+diff --git a/tt_metal/fabric/mesh_graph.cpp b/tt_metal/fabric/mesh_graph.cpp
+--- a/tt_metal/fabric/mesh_graph.cpp
++++ b/tt_metal/fabric/mesh_graph.cpp
+@@ -484,6 +484,12 @@
+                 "Mesh {}: per-mesh fabric config must be resolved before building the mesh graph, got MGD_DEFAULT",
+                 *mesh_id);
+             effective_fabric_type = get_fabric_type(mesh_fabric_config, is_ubb_galaxy);
++            // tt-strata (tt/patches/p1-fabric-ring): off a UBB Galaxy, get_fabric_type gives FABRIC_1D_RING a plain mesh, so the
++            // wrap edge a ring-cabled box has (QuietBox 2: 0-1-2-3-0) never enters the graph and every Ring request is demoted to
++            // Linear. Take the axes the descriptor declares RING instead: a LINE descriptor stays a mesh, as before.
++            if (mesh_fabric_config == FabricConfig::FABRIC_1D_RING && !is_ubb_galaxy) {
++                effective_fabric_type = mgd_fabric_type;
++            }
+             // Validate that FabricConfig doesn't try to create connections that don't exist
+             if (requires_more_connectivity(effective_fabric_type, mgd_fabric_type, mesh_shape)) {
+                 TT_THROW(
+-- 
+2.43.0

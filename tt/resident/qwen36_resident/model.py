@@ -29,6 +29,7 @@ from loguru import logger
 
 import ttnn
 from qwen36_resident import PKG_DIR
+from qwen36_resident import fabric_guard  # tt-strata: the hubs' fabric, checked before their programs
 from qwen36_resident.common import (
     BFP2,
     BFP2_FORMAT,
@@ -2075,6 +2076,8 @@ class ResidentModel:
         # (row groups: one page per group)
         self.x_t = dram_t(torch.zeros(n * groups, B * HIDDEN), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
         self.ccl_sems = [ttnn.create_global_semaphore(mesh, hub_grid, 0) for _ in range(self.hub_slots)]  # per slot
+        # tt-strata: the hubs build 1D packet headers; a 2D fabric routes none of them (fabric_guard.py), and the ring mode needs the wrap
+        fabric_guard.check_hub_fabric(ttnn.get_fabric_config(), n, FABRIC_RING, lambda: fabric_guard.wrap_wired(ttnn, mesh, n))
         # the hubs' all-reduce over RESIDENT_HUB_LINKS fabric links per neighbour where that many trained, else fewer
         # (a cabling or mesh descriptor with one link per neighbour takes the one-link path)
         self.hub_links = 1

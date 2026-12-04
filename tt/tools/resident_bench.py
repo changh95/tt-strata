@@ -5,6 +5,8 @@
 
 Sets what tt/serve/demo_env.py sets for every device run (the pinned tree, the profile's visible chips and mesh graph descriptor, the JIT cache,
 pinned uploads off, an operation timeout) plus `tt/resident` on PYTHONPATH, then replaces itself with the demo's python running the module.
+`STRATA_MESH_DESCRIPTOR=PATH` names another mesh graph descriptor than the profile's (e.g. tt/serve/ring-1x4-2links.textproto, with
+RESIDENT_FABRIC_RING=1 and tt/patches/p1-fabric-ring built); the profile's own otherwise.
 Run it under taskset -c 1-7,9-15, timeout -s KILL and tt/tools/thermal_log.py, with nothing else on the chips.
 """
 from __future__ import annotations
@@ -23,8 +25,11 @@ import host_profiles as H  # noqa: E402
 import paths  # noqa: E402
 
 
-def environment(run_dir: Path) -> dict[str, str]:
-    e = demo_env.env(paths.CACHE_ROOT, run_dir, H.detect())
+def environment(run_dir: Path, environ=os.environ) -> dict[str, str]:
+    override = environ.get("STRATA_MESH_DESCRIPTOR")
+    if override and not Path(override).is_file():
+        raise SystemExit(f"resident_bench: STRATA_MESH_DESCRIPTOR={override!r} is not a file")
+    e = demo_env.env(paths.CACHE_ROOT, run_dir, H.detect(), mesh_descriptor=Path(override).resolve() if override else None)
     e["PYTHONPATH"] = f"{REPO / 'tt' / 'resident'}:{e['PYTHONPATH']}"
     return e
 

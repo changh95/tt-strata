@@ -4,7 +4,8 @@ RuntimeArgs, MemoryConfig, CoreRangeSet, ...: their argument checks run); only w
 
   - tensors on the mesh (from_torch with a device, allocate_tensor_on_device, empty, to_device): FakeTensor with a bump allocator
     (DRAM bottom-up, L1 top-down per core) and the shapes / page counts the model reads; to_torch gives back the host data or zeros
-  - global semaphores, synchronize_device, generic_op, deallocate, fabric queries (setup_fabric_connection returns zeros)
+  - global semaphores, synchronize_device, generic_op, deallocate, fabric queries (setup_fabric_connection returns zeros; the fabric
+    config is FABRIC_1D, or FABRIC_1D_RING with its wrap under RESIDENT_FABRIC_RING=1)
   - cb_descriptor_from_sharded_tensor: a real CBDescriptor (no buffer) that cb_places skips, as it skips a tensor-backed CB
   - the mesh: grid, DRAM bank -> worker map (ring order [4, 0, 2, 6, 7, 3, 5, 1] as on this host, docs/tt/resident-r3-moe.md:80), the
     logical -> physical map (an approximation: placement asserts may differ from the real chip's)
@@ -289,6 +290,9 @@ def fake_ttnn(gx: int = 11):
     patch(ttnn, "get_device_tensors", lambda t: [t] * mesh.n)
     patch(ttnn, "get_forwarding_link_indices", lambda *a, **kw: [0, 1])
     patch(ttnn, "setup_fabric_connection", lambda *a, **kw: [0] * 12)
+    # (the hubs' fabric check, qwen36_resident/fabric_guard.py: the 1D fabric the device would open, its ring wired)
+    patch(ttnn, "get_fabric_config", lambda: ttnn.FabricConfig.FABRIC_1D_RING if model_mod.FABRIC_RING else ttnn.FabricConfig.FABRIC_1D)
+    patch(model_mod.fabric_guard, "wrap_wired", lambda *a, **kw: True)
     patch(ttnn, "cb_descriptor_from_sharded_tensor", cb_from_sharded)
     patch(ttnn, "ReplicateTensorToMesh", lambda m, **kw: Mapper("rep"))
     patch(ttnn, "ShardTensorToMesh", lambda m, dim=0, **kw: Mapper("shard", dim=dim))
