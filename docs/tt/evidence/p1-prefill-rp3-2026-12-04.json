@@ -378,5 +378,438 @@
   "reading": "correct (PCC >= 0.99966, bit-equal repeats, contract) but the gate rel <= 0.02 was tighter than bf16 scores give (0.019-0.026 HiFi4), so step 2 did not run; speed: p0 6:4 3.22 ms (demo 6.7 at P 512), far 6:4 10.78 ms (demo ~10.6 near 30K): no gain far out; HiFi2 not faster (11.82 ms), so the chunk time (~105 us) is not the matmul passes; 2 items a core (3:x on 110 cores) doubles the time",
   "next": "prefill2: find the per-chunk bottleneck (gather / tilize / exp / index reads), recalibrate the synthetic gate as a broken-kernel gate, then step 2 or the rows x heads packing",
   "raw": "strata-data/probes/p1/{rp3/rp3b.log, rp3s/qsa.json, queue153.log}"
+ },
+ "rp3p_queue154": {
+  "what": "rp3p 81890de0 (reversed): timing-only probe bits on the old reader; then rp3b-3 (layer 3, real slabs)",
+  "profile": {
+   "p0": {
+    "full_6:4_ms": 3.2191,
+    "probes_ms": {
+     "6:4:p8": 2.1129,
+     "6:4:p4": 3.3436,
+     "6:4:p3": 2.438,
+     "6:4:p2": 2.733,
+     "6:4:p7": 1.9104
+    }
+   },
+   "far": {
+    "full_6:4_ms": 11.8953,
+    "probes_ms": {
+     "6:4:p8": 2.1825,
+     "6:4:p4": 11.8289,
+     "6:4:p3": 6.1844,
+     "6:4:p2": 6.3013,
+     "6:4:p7": 2.4779
+    }
+   }
+  },
+  "reading": "the reader is the bottleneck: masks ~50 us a chunk, the union build ~2.1 ms an item, the gather hidden under compute (36 us a chunk far out)",
+  "rp3b_3": "ours vs oracle rel 0.0077-0.0107 (PCC >= 0.99994), the demo 0.035-0.091; stopped on PCC(ours, demo) >= 0.999, which only measured the demo's own error (gate fixed); P 512 ours 3.57 / demo 9.11 ms, P 30208 10.48 / 11.31"
+ },
+ "rp3c_queue155": {
+  "what": "rp3c 874e5bbe (reversed): block-granular union marking, double-buffered index rows, masks as 32-bit pairs; the stop against the oracle",
+  "profile": {
+   "p0": {
+    "full_6:4_ms": 1.6645,
+    "probes_ms": {
+     "6:4:p8": 0.9862,
+     "6:4:p6": 1.0706,
+     "6:4:p4": 1.6191,
+     "6:4:p3": 1.4927,
+     "6:4:p2": 1.5151,
+     "6:4:p7": 0.9669
+    }
+   },
+   "far": {
+    "full_6:4_ms": 6.8626,
+    "probes_ms": {
+     "6:4:p8": 1.0426,
+     "6:4:p6": 3.4185,
+     "6:4:p4": 5.8253,
+     "6:4:p3": 4.9989,
+     "6:4:p2": 5.0443,
+     "6:4:p7": 1.3188
+    }
+   }
+  },
+  "reading": "far 11.90 -> 6.86 ms, p0 3.22 -> 1.66 ms, outputs identical; layer 23 passed (P 512 1.88 / 9.10 ms, P 30208 6.06 / 11.28); the MTP layer stopped: ours and the demo both 5-8% from the oracle (bf16 scores of a layer whose q/k norms are ~3.7 against ~1.3-1.5, so scores ~6x larger), ours vs demo 0.023-0.032"
+ },
+ "rp3d_queue157": {
+  "what": "rp3d (committed 0a2d8bd1): the writer fills the masks from the reader's per-chunk column page; the gather pushed per 32-row group on its own transaction id; the stop per chip near the oracle or near the demo; the threaded host CB walk",
+  "profile": {
+   "p0": {
+    "full_6:4_ms": 1.5321,
+    "probes_ms": {
+     "6:4:p8": 0.9836,
+     "6:4:p24": 0.3035,
+     "6:4:p6": 1.1079,
+     "6:4:p4": 1.4329,
+     "6:4:p3": 1.4933,
+     "6:4:p2": 1.503,
+     "6:4:p7": 0.9873
+    }
+   },
+   "far": {
+    "full_6:4_ms": 5.0689,
+    "probes_ms": {
+     "6:4:p8": 1.0398,
+     "6:4:p24": 0.3096,
+     "6:4:p6": 3.5096,
+     "6:4:p4": 4.4846,
+     "6:4:p3": 5.0002,
+     "6:4:p2": 5.0392,
+     "6:4:p7": 1.4427
+    }
+   }
+  },
+  "layers": {
+   "mtp": {
+    "p0": {
+     "P": 512,
+     "ours_ms": 1.7162,
+     "demo_ms": 9.0901,
+     "ours_vs_oracle": [
+      [
+       0.99861,
+       0.0528
+      ],
+      [
+       0.99849,
+       0.055
+      ],
+      [
+       0.997056,
+       0.0767
+      ],
+      [
+       0.996919,
+       0.0785
+      ]
+     ],
+     "demo_vs_oracle": [
+      [
+       0.998385,
+       0.057
+      ],
+      [
+       0.998194,
+       0.0601
+      ],
+      [
+       0.996853,
+       0.0793
+      ],
+      [
+       0.996632,
+       0.082
+      ]
+     ]
+    },
+    "last": {
+     "P": 30208,
+     "ours_ms": 4.3736,
+     "demo_ms": 11.295,
+     "ours_vs_oracle": [
+      [
+       0.99898,
+       0.0452
+      ],
+      [
+       0.998801,
+       0.049
+      ],
+      [
+       0.997184,
+       0.075
+      ],
+      [
+       0.997583,
+       0.0695
+      ]
+     ],
+     "demo_vs_oracle": [
+      [
+       0.998633,
+       0.0529
+      ],
+      [
+       0.998324,
+       0.058
+      ],
+      [
+       0.996755,
+       0.0806
+      ],
+      [
+       0.997294,
+       0.0735
+      ]
+     ]
+    },
+    "verdict_kernel_pass": true,
+    "verdict_accuracy_pass": true
+   },
+   "47": {
+    "p0": {
+     "P": 512,
+     "ours_ms": 1.7149,
+     "demo_ms": 9.1,
+     "ours_vs_oracle": [
+      [
+       0.999988,
+       0.0049
+      ],
+      [
+       0.999986,
+       0.0053
+      ],
+      [
+       0.99998,
+       0.0065
+      ],
+      [
+       0.999975,
+       0.0071
+      ]
+     ],
+     "demo_vs_oracle": [
+      [
+       0.999162,
+       0.041
+      ],
+      [
+       0.999242,
+       0.0391
+      ],
+      [
+       0.999282,
+       0.0378
+      ],
+      [
+       0.999404,
+       0.0349
+      ]
+     ]
+    },
+    "last": {
+     "P": 30208,
+     "ours_ms": 4.9994,
+     "demo_ms": 11.288,
+     "ours_vs_oracle": [
+      [
+       0.999983,
+       0.0058
+      ],
+      [
+       0.999972,
+       0.0076
+      ],
+      [
+       0.999924,
+       0.0129
+      ],
+      [
+       0.999902,
+       0.0162
+      ]
+     ],
+     "demo_vs_oracle": [
+      [
+       0.999329,
+       0.0366
+      ],
+      [
+       0.999301,
+       0.0375
+      ],
+      [
+       0.99917,
+       0.041
+      ],
+      [
+       0.999336,
+       0.0366
+      ]
+     ]
+    },
+    "verdict_kernel_pass": true,
+    "verdict_accuracy_pass": true
+   },
+   "3": {
+    "p0": {
+     "P": 512,
+     "ours_ms": 1.7142,
+     "demo_ms": 9.1078,
+     "ours_vs_oracle": [
+      [
+       0.999969,
+       0.0079
+      ],
+      [
+       0.99997,
+       0.0077
+      ],
+      [
+       0.999954,
+       0.0096
+      ],
+      [
+       0.999948,
+       0.0103
+      ]
+     ],
+     "demo_vs_oracle": [
+      [
+       0.999162,
+       0.041
+      ],
+      [
+       0.999396,
+       0.0347
+      ],
+      [
+       0.999317,
+       0.037
+      ],
+      [
+       0.996726,
+       0.0809
+      ]
+     ]
+    },
+    "last": {
+     "P": 30208,
+     "ours_ms": 5.0246,
+     "demo_ms": 11.3081,
+     "ours_vs_oracle": [
+      [
+       0.999952,
+       0.0098
+      ],
+      [
+       0.999948,
+       0.0102
+      ],
+      [
+       0.999944,
+       0.0106
+      ],
+      [
+       0.999947,
+       0.0103
+      ]
+     ],
+     "demo_vs_oracle": [
+      [
+       0.996421,
+       0.0849
+      ],
+      [
+       0.996114,
+       0.0885
+      ],
+      [
+       0.996523,
+       0.0836
+      ],
+      [
+       0.99584,
+       0.0913
+      ]
+     ]
+    },
+    "verdict_kernel_pass": true,
+    "verdict_accuracy_pass": true
+   },
+   "23": {
+    "p0": {
+     "P": 512,
+     "ours_ms": 1.7166,
+     "demo_ms": 9.1169,
+     "ours_vs_oracle": [
+      [
+       0.999984,
+       0.0056
+      ],
+      [
+       0.999985,
+       0.0055
+      ],
+      [
+       0.999977,
+       0.0067
+      ],
+      [
+       0.999976,
+       0.0069
+      ]
+     ],
+     "demo_vs_oracle": [
+      [
+       0.99913,
+       0.0419
+      ],
+      [
+       0.999218,
+       0.0397
+      ],
+      [
+       0.99833,
+       0.0578
+      ],
+      [
+       0.999043,
+       0.0437
+      ]
+     ]
+    },
+    "last": {
+     "P": 30208,
+     "ours_ms": 5.1534,
+     "demo_ms": 11.2813,
+     "ours_vs_oracle": [
+      [
+       0.999968,
+       0.0082
+      ],
+      [
+       0.999968,
+       0.0082
+      ],
+      [
+       0.999963,
+       0.0087
+      ],
+      [
+       0.99996,
+       0.009
+      ]
+     ],
+     "demo_vs_oracle": [
+      [
+       0.999599,
+       0.0284
+      ],
+      [
+       0.999633,
+       0.0271
+      ],
+      [
+       0.997426,
+       0.0717
+      ],
+      [
+       0.998431,
+       0.056
+      ]
+     ]
+    },
+    "verdict_kernel_pass": true,
+    "verdict_accuracy_pass": true
+   }
+  },
+  "reading": "far 6.86 -> 5.07 ms (now compute-bound, 36 us a chunk; depth 3 no gain); fixed cost 1.04 ms an item, the union marking 0.73 of it. Per layer ours ~1.72 against the demo's ~9.1 ms at P 512 and 4.4-5.2 against ~11.3 near 30K: about -7.4 / -6.3 ms a layer, roughly -95 / -80 ms a 2048-row slab over 12 QSA layers + MTP. Accuracy: ours 4-9x closer to the oracle than the demo on the backbone layers; on MTP both share bf16-score rounding (ours slightly closer; passes via the demo branch).",
+  "next": "compute profile (mask add / tilize / matmuls), fp32 scores as an option, step (c): the serving drop-in with new records, Ref A', G7",
+  "raw": "strata-data/probes/p1/{rp3/rp3d.log, rp3d/qsa.json, rp3d-*/qsa.json, queue157.log}"
  }
 }
