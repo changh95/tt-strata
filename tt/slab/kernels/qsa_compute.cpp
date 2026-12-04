@@ -4,9 +4,9 @@
 // the reader's mask tiles (0 where the row takes the key, -1e9 otherwise). The loop is tt-metal's sparse_sdpa compute
 // (ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sparse_sdpa_compute.cpp:246-528, its unscaled-KV path) with three
 // changes: the query comes tiled (no Q tilize); K and V are tilized from the two fields of the gathered [V | K] row-major rows into two
-// CBs (its tilize_packed_field, :55-90, copied below); the mask is a full 32 x 32 tile per key tile (the rows differ), added
-// element-wise to every head's score tile (sparse_sdpa's is one row broadcast for one token's heads). The output stays tiled for the
-// writer (no untilize).
+// CBs (its tilize_packed_field, :55-90, inlined with one init a chunk); the mask is a full 32 x 32 tile per key tile (the rows
+// differ), added element-wise to every head's score tile (sparse_sdpa's is one row broadcast for one token's heads). The output stays
+// tiled for the writer (no untilize).
 // Its query tile-rows (Sqt) are our heads (the rows of a head are one tile-row), so qsb, the DEST groups and the SALAD combine are the
 // same. HiFi4, fp32 DEST, approx off (the demo's QSA compute config, demo ttnn/qsa.py:3218-3224; set by tt/slab/qsa.py).
 // tt-metal helpers (pinned tree; all under ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/): compute_streaming.hpp
@@ -68,27 +68,6 @@ ALWI void swap_cb(CircularBuffer& a, CircularBuffer& b) {
     b = t;
 }
 
-// sparse_sdpa_compute.cpp:55-90: tilize one field (field_ct tiles wide, at field_offset_16b) of 32 rows physical_ct tiles wide,
-// without copying the rows; the caller waits for and pops the 32 input rows.
-template <uint32_t input_cb, uint32_t output_cb, uint32_t physical_ct_dim, uint32_t field_ct_dim, uint32_t field_offset_16b>
-ALWI void tilize_field() {
-    CircularBuffer out(output_cb);
-    out.reserve_back(field_ct_dim);
-    reconfig_data_format_srca(input_cb);
-    pack_reconfig_data_format(output_cb);
-    tilize_init(input_cb, physical_ct_dim, output_cb);
-    uint32_t saved_rd_ptr = 0;
-    UNPACK({
-        auto& iface = get_local_cb_interface(input_cb);
-        saved_rd_ptr = iface.fifo_rd_ptr;
-        iface.fifo_rd_ptr = saved_rd_ptr + field_offset_16b;
-    });
-    tilize_block(input_cb, field_ct_dim, output_cb);
-    UNPACK(get_local_cb_interface(input_cb).fifo_rd_ptr = saved_rd_ptr;);
-    out.push_back(field_ct_dim);
-    tilize_uninit(input_cb, output_cb);
-}
-
 void kernel_main() {
     if constexpr ((probe & 4) != 0) {           // timing only: the same pages in and out, no math (qsa_pass.hpp)
         pass_through<CircularBuffer, QH, DHt, vDHt, Skt>(get_arg_val<uint32_t>(0),
@@ -116,8 +95,31 @@ void kernel_main() {
             for (uint32_t rt = 0; rt < Skt; ++rt) {
                 kv_cb.wait_front(tt::constants::TILE_HEIGHT);
                 if constexpr (kTilize) {
-                    tilize_field<cb_kv_rm, cb_k, row_ct, DHt, k_off_16b>();
-                    tilize_field<cb_kv_rm, cb_v, row_ct, vDHt, 0>();
+                    // sparse_sdpa_compute.cpp:55-90 tilize_packed_field, its init and uninit once a chunk (rp3h: the same outputs bit
+                    // for bit, 2% faster): the K field (field offset k_off_16b, read through a temporary read pointer) and the V field of
+                    // 32 rows row_ct tiles wide; cb_k and cb_v share the format and the tile, so the packer set up for cb_k packs cb_v's
+                    // tiles the same (tilize.h:163-185 packs at the given CB's write pointer)
+                    if (rt == 0) {
+                        reconfig_data_format_srca(cb_kv_rm);
+                        pack_reconfig_data_format(cb_k);
+                        tilize_init(cb_kv_rm, row_ct, cb_k);
+                    }
+                    uint32_t saved_rd_ptr = 0;
+                    k_in_cb.reserve_back(DHt);
+                    UNPACK({
+                        auto& iface = get_local_cb_interface(cb_kv_rm);
+                        saved_rd_ptr = iface.fifo_rd_ptr;
+                        iface.fifo_rd_ptr = saved_rd_ptr + k_off_16b;
+                    });
+                    tilize_block(cb_kv_rm, DHt, cb_k);
+                    UNPACK(get_local_cb_interface(cb_kv_rm).fifo_rd_ptr = saved_rd_ptr;);
+                    k_in_cb.push_back(DHt);
+                    v_in_cb.reserve_back(vDHt);
+                    tilize_block(cb_kv_rm, vDHt, cb_v);
+                    v_in_cb.push_back(vDHt);
+                    if (rt + 1 == Skt) {
+                        tilize_uninit(cb_kv_rm, cb_k);
+                    }
                 } else {
                     k_in_cb.reserve_back(DHt);
                     k_in_cb.push_back(DHt);
@@ -157,18 +159,23 @@ void kernel_main() {
                 reconfig_data_format(cb_qk, cb_mask);
                 qk_cb.wait_front((qg + 1) * qsb * KT_stride);
                 if constexpr (kMaskAdd) {
+                    // up to dst_size score tiles a DEST acquire, each packed back to its own place (pack_tile<true>; rp3h: bit-equal)
                     add_init(cb_qk, cb_mask);
                     configure_single_tile_pack(cb_qk);
-                    for (uint32_t r = 0; r < qsb; ++r) {
-                        for (uint32_t t = 0; t < Skt; ++t) {
-                            const uint32_t s = (row_base + r) * KT_stride + t;
-                            tile_regs_acquire();
-                            add_tiles(cb_qk, cb_mask, s, t, 0);
-                            tile_regs_commit();
-                            tile_regs_wait();
-                            pack_tile<true>(0, cb_qk, s);
-                            tile_regs_release();
+                    for (uint32_t i0 = 0; i0 < qsb * Skt; i0 += dst_size) {
+                        const uint32_t n = qsb * Skt - i0 < dst_size ? qsb * Skt - i0 : dst_size;
+                        tile_regs_acquire();
+                        for (uint32_t j = 0; j < n; ++j) {
+                            const uint32_t r = (i0 + j) / Skt, t = (i0 + j) % Skt;
+                            add_tiles(cb_qk, cb_mask, (row_base + r) * KT_stride + t, t, j);
                         }
+                        tile_regs_commit();
+                        tile_regs_wait();
+                        for (uint32_t j = 0; j < n; ++j) {
+                            const uint32_t r = (i0 + j) / Skt, t = (i0 + j) % Skt;
+                            pack_tile<true>(j, cb_qk, (row_base + r) * KT_stride + t);
+                        }
+                        tile_regs_release();
                     }
                     pack_to_unpack_sync();
                 }

@@ -116,9 +116,11 @@ def synthetic_indices(P: int, rows: int, real_rows: int, blocks: int, seed: int 
     return idx
 
 
-def oracle(q, idx, cache, real_rows: int, batch: int = 64):
+def oracle(q, idx, cache, real_rows: int, batch: int = 64, bf16_scores: bool = False):
     """The float64 attention of one device's local heads: q [H, rows, 256], idx [rows, CAP] (int64), cache [T, 512] ([V | K] rows);
-    out [H, real_rows, 256] float64 over each row's valid ids only."""
+    out [H, real_rows, 256] float64 over each row's valid ids only. bf16_scores: the scores rounded to bf16 before the exp and the
+    probabilities to bf16 before P V, as both kernels keep them (sparse_sdpa's cb_qk_im, ours cb_qk), everything else float64: what
+    the bf16 scores alone cost on these inputs (the MTP layer's hypothesis, docs/tt/prefill-rp3-qsa.md §7)."""
     import torch
     H = q.shape[0]
     out = torch.zeros(H, real_rows, HEAD_DIM, dtype=torch.float64)
@@ -131,10 +133,17 @@ def oracle(q, idx, cache, real_rows: int, batch: int = 64):
         ids = torch.where(valid, x, torch.zeros_like(x))
         k = k_all[ids]                                             # [b, CAP, 256]
         v = v_all[ids]
-        s = torch.einsum("hbd,bkd->hbk", q[:, r0:r1].double(), k) * SCALE
-        s = s.masked_fill(~valid.unsqueeze(0), -math.inf)
-        p = torch.softmax(s, dim=-1)
-        out[:, r0:r1] = torch.einsum("hbk,bkd->hbd", p, v)
+        s = torch.einsum("hbd,bkd->hbk", q[:, r0:r1].double(), k)
+        if bf16_scores:
+            s = s.float().bfloat16().double()
+        s = (s * SCALE).masked_fill(~valid.unsqueeze(0), -math.inf)       # (SCALE = 1/16: exact in any format)
+        if bf16_scores:
+            e = torch.exp(s - s.max(-1, keepdim=True).values)
+            pb = e.float().bfloat16().double()
+            out[:, r0:r1] = torch.einsum("hbk,bkd->hbd", pb, v) / e.sum(-1, keepdim=True)
+        else:
+            p = torch.softmax(s, dim=-1)
+            out[:, r0:r1] = torch.einsum("hbk,bkd->hbd", p, v)
     return out
 
 

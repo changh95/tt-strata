@@ -184,9 +184,28 @@ the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994
   applied) where layer 3's are 0.28 / 0.27, layer 23's 0.49, layer 47's 0.44 / 0.43: its scores are about 3.68^2 / 1.49^2 = 6x layer
   23's, and a bf16 score's rounding grows with its size (ulp 1 at 128-256: an exp((s - m) / 16) off by up to 3%), as the measured 6-8x
   (layer 23 0.0055-0.009, MTP 0.045-0.078) does. The oracle is right: every layer takes the same sparse_sdpa call, scale 256^-0.5, no
-  sink (`ttnn/qsa.py:6059-6068`). verdict_accuracy passed on every chip (ours no further from the
-  oracle than the demo); the run stopped on the oracle-only verdict_kernel, now near the oracle or near the demo (section 5). A
-  lever for the MTP layer, not taken yet: the scores in fp32 (cb_qk Float32: the exp then sees 10 mantissa bits instead of 7).
+  sink (`ttnn/qsa.py:6059-6068`). verdict_accuracy passed on every chip (ours no further from the oracle than the demo); the run
+  stopped on the oracle-only verdict_kernel, now near the oracle or near the demo (section 5). A lever for the MTP layer, not taken
+  yet: the scores in fp32 (cb_qk Float32: the exp then sees 10 mantissa bits instead of 7). This is a hypothesis until measured: scaling random q and K by 3.68 (rp3h's `big` case) left plain
+  bf16 at rel 0.022, so the size of the scores alone does not make the error; what does is their absolute size against their spread,
+  a large common part (`qsa_stats.oracle(bf16_scores=True)`: scores that share a direction of size c lose 0.004 at c = 0, 0.023 at
+  c = 14, 0.033 at 20, 0.066 at 30, `tt/tests/test_slab_qsa_tap.py`). slab_check qsa now reports that model on the tapped inputs
+  (`bf16_model_vs_oracle`, `ours_vs_bf16_model`): if it lands at 5-8% on the MTP layer and near ours, the hypothesis holds.
+- The compute options on the device (rp3h, queue159, 2026-12-04; qsa-synthetic). Far, ms / rel: 6:4 5.08 / 0.024; o3 (one tilize init
+  a chunk, the batched mask add) 4.99, bit-equal to 6:4; HiFi2:o3 4.59 / 0.027; o4 (fp32 scores) 5.33 / 0.030; HiFi2:o7 4.57 / 0.090.
+  `big` (q and K x 3.68): 6:4 0.022, HiFi2:o3 0.026, o4 / o7 / HiFi2:o7 0.374 (PCC 0.929). o3 is now the only path (the same
+  arithmetic, 2% faster). HiFi2 gives -10% (4.59 against 5.08), not half the matmuls' 20 us: what the matmuls cost is more than their
+  fidelity passes. o4 was broken, not imprecise: tt-metal's streaming row-max (`compute_streaming.hpp:549-551`) copies the previous
+  chunk's max into DEST with `llk_unpack_A_init` and no format reconfig, so with cb_qk in fp32 the bf16 max tiles were unpacked as fp32
+  (the non-streaming one reconfigures srcA around the copy, `compute_common.hpp:214-219`): a wrong running max on every chunk after the
+  first, an error that grows with the scores. Not on the device again until each format switch is checked.
+- The folded compute and the bf16 model on the device (rp3j, queue160, 2026-12-04; qsa-synthetic, stopped before the layers): 6:4's
+  oracle stats equal rp3g's (the fold is bit-equal); far 4.98 ms (rp3g 5.07), p0 1.52; HiFi2 far 4.59 / rel 0.027, p0 1.46 / 0.024.
+  The case `common` (q and K sharing a direction of size 20): the bf16 model alone lands at rel 0.042 (PCC 0.9991) against the
+  oracle; ours at 0.048 (PCC 0.9989), 0.030 from the model; HiFi2 0.051, 0.075 from the model. So a large common part of the scores
+  costs bf16 scores alone about what the MTP layer shows (0.045-0.078): the hypothesis holds on synthetic inputs; the layers' own
+  model numbers wait for rp3i. The run stopped there: the gate took the case `common` in, whose error is the bf16 scores' by
+  construction. It is now outside verdict_kernels; verdict_common reports each shape against the oracle and the model.
 - The next paragraph's reader and writer on the device (rp3d, queue157, 2026-12-04; committed 0a2d8bd1): outputs bit-identical to
   rp3c's. qsa-synthetic far 6.86 -> 5.07 ms, p0 1.66 -> 1.53; depth 3 the same (5.07: the compute bounds it now). Per chunk at far:
   full 36.6 us, the compute alone 36.0, the reader and the writer alone 31.3 (the gather 22.5); an item's fixed cost 1.04 ms, the

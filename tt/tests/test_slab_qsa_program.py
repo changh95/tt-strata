@@ -207,11 +207,14 @@ def test_the_synthetic_mode_checks_every_shape_on_both_cases(qsa, monkeypatch):
             o[:, :real] = Q.oracle(q[0, d * 6:(d + 1) * 6].float(), idx, c[d, 0].float(), real).float()
             if self.shape.fidelity != "HiFi4":                    # a lower fidelity far off: reported, not the gate
                 o = -o
+            if c[d, 0, :, SQ.HEAD_DIM:].float().mean(0).norm() > 5:  # the case `common` (K shares a direction): 20% off, not the gate
+                o = o * 1.2
             outs.append(o)
         return FakeTensor([1, 6, self.shape.rows, 256], "bfloat16", "TILE_LAYOUT", outs)
     monkeypatch.setattr(SQ.SlabQsa, "run", fake_run)
     monkeypatch.setattr(S, "QSA_PAD_ROWS", 40)
-    ns = types.SimpleNamespace(rows=64, qsa_qh=6, qsa_skt=4, qsa_also="3:4,6:4:HiFi2", qsa_far=200, seed=3, reps=2, qsa_probes="8,4")
+    ns = types.SimpleNamespace(rows=64, qsa_qh=6, qsa_skt=4, qsa_also="3:4,6:4:HiFi2", qsa_far=200, seed=3, reps=2, qsa_probes="8,4",
+                               qsa_common=0.0)
     rep = S.run_qsa_synthetic(ns, None, lambda m: None)
     assert set(rep["cases"]) == {"p0", "far"} and closed == [mesh] and allowed[-1] is True
     assert rep["cases"]["far"]["real_rows"] == 24 and rep["cases"]["p0"]["contract"]["pass"] and rep["verdict_contract"]["pass"]
@@ -226,6 +229,14 @@ def test_the_synthetic_mode_checks_every_shape_on_both_cases(qsa, monkeypatch):
         assert not any(k.endswith(("p8", "p4")) for k in case["shapes"])
     assert rep["verdict_kernels"]["rel_max"] == 0.05 and rep["verdict_kernels"]["pcc_min"] == 0.999
     assert sorted(set(ran)) == ["3:4", "6:4", "6:4:HiFi2", "6:4:p4", "6:4:p8"]
+    ns.qsa_common = 20.0
+    rep = S.run_qsa_synthetic(ns, None, lambda m: None)
+    assert set(rep["cases"]) == {"p0", "far", "common"} and rep["cases"]["common"]["common"] == 20.0 and rep["verdict_kernels"]["pass"]
+    vc = rep["verdict_common"]
+    assert vc["common"] == 20.0 and set(vc["shapes"]) == {"6:4", "3:4", "6:4:HiFi2"} and vc["shapes"]["6:4"]["vs_oracle"][1] > 0.1
+    assert len(vc["bf16_model_vs_oracle"]) == 2 and len(vc["shapes"]["6:4"]["vs_bf16_model"]) == 2
+    assert all(len(c["bf16_model_vs_oracle"]) == 4 for c in rep["cases"].values())
+    ns.qsa_common = 0.0
     ns.qsa_also = "3:99"
     rep = S.run_qsa_synthetic(ns, None, lambda m: None)
     assert "error" in rep["cases"]["p0"]["shapes"]["3:99"] and not rep["verdict_kernels"]["pass"]

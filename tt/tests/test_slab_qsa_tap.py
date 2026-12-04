@@ -55,6 +55,27 @@ def test_the_synthetic_indices_keep_the_contract_with_padding_and_a_stray_id():
     assert int(far[80, 0]) == 10 ** 6 and bool((far[80, 1:] == Q.MASKED).all()) and bool((far[81:] == Q.MASKED).all())
 
 
+def test_the_bf16_scores_model_costs_little_on_small_scores_and_much_on_a_large_common_part():
+    """qsa_stats.oracle(bf16_scores=True): the scores and the probabilities in bf16, the rest float64. Its error grows with the scores'
+    absolute size, not their spread: q and K sharing a large common direction (scores of a few hundred that differ by tens) lose most;
+    the same spread without the common part loses little (the MTP layer's hypothesis, docs/tt/prefill-rp3-qsa.md §7)."""
+    g = torch.Generator().manual_seed(9)
+    P, rows = 512, 64
+    idx = sparse_indices(P, rows, seed=4, blocks=40)
+    noise_q = torch.randn(6, rows, Q.HEAD_DIM, generator=g)
+    noise_k = torch.randn(P + rows, Q.HEAD_DIM, generator=g)
+    u = torch.randn(Q.HEAD_DIM, generator=g)
+    u = u / u.norm()
+
+    def err(common):
+        q = (noise_q + common * u).bfloat16().float()
+        cache = torch.cat([torch.randn(P + rows, Q.HEAD_DIM, generator=g), noise_k + common * u], dim=1).bfloat16().float()
+        ref = Q.oracle(q, idx, cache, rows)
+        return Q.stats(Q.oracle(q, idx, cache, rows, bf16_scores=True), ref)["rel"]
+    small, large = err(0.0), err(20.0)                           # scores of about +-16 against about 400 + -16
+    assert small < 0.01 and large > 3 * small
+
+
 def test_the_index_contract_holds_on_both_regimes_and_each_break_is_seen():
     for idx, P in ((dense_indices(0, 64), 0), (sparse_indices(1000, 64), 1000)):
         c = Q.index_contract(idx, 64)
@@ -195,11 +216,12 @@ def test_analyze_qsa_reports_the_contract_unions_and_the_demos_error():
     assert rep["indices_replicated"] and rep["contract"]["pass"] and rep["contract"]["P"] == P and rep["real_rows"] == rows - 4
     assert set(rep["unions"]) == {"8", "16", "32", "64", "128"} and rep["unions"]["32"]["tiles"] == 1 and rep["unions"]["128"]["tiles"] == 0
     assert len(rep["demo_vs_oracle"]) == 2 and all(s["rel"] < 4e-3 for s in rep["demo_vs_oracle"])
-    assert "ours_vs_oracle" not in rep
+    assert "ours_vs_oracle" not in rep and len(rep["bf16_model_vs_oracle"]) == 2 and all(s["finite"] for s in rep["bf16_model_vs_oracle"])
     dev = {"q": q, "idx": [idx, idx.clone()], "out": out, "cache": cache, "P": P, "rows": rows, "real_rows": rows - 4}
     ours = {"6:4": [e.float() for e in exact], "3:4": [-e.float() for e in exact]}              # the main shape right, the other wrong
     rep = S.analyze_qsa(dev, ours)
     assert rep["ours_shape"] == "6:4" and all(s["rel"] < 1e-6 for s in rep["ours_vs_oracle"]) and len(rep["ours_vs_demo"]) == 2
+    assert len(rep["ours_vs_bf16_model"]) == 2
     assert set(rep["also"]) == {"3:4"} and all(s["pcc"] < 0 for s in rep["also"]["3:4"]["vs_oracle"])
 
 

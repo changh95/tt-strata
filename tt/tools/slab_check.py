@@ -1272,12 +1272,21 @@ def run_qsa_synthetic(ns, ens, log) -> dict:
         chips = mesh.get_num_devices()
         rows = ns.rows
         g = torch.Generator().manual_seed(ns.seed)
-        for case, P, real, stray in (("p0", 0, rows, False), ("far", ns.qsa_far, rows - QSA_PAD_ROWS, True)):
+        cases = [("p0", 0, rows, False, 0.0), ("far", ns.qsa_far, rows - QSA_PAD_ROWS, True, 0.0)]
+        if ns.qsa_common:                                        # q and K sharing a direction: scores with a large common part
+            cases.append(("common", ns.qsa_far, rows, False, ns.qsa_common))
+        for case, P, real, stray, common in cases:
             T = (P + rows + 3) // 4 * 4 + 68                     # the cache: the slab's rows and a little more (block words not
             #                                                      a whole number of 64 bytes: the reader's aligned index row)
             idx = Q.synthetic_indices(P, rows, real, blocks=512, seed=ns.seed, stray=T + 4096 if stray else None)
-            q = torch.randn(1, SQ.HEADS * chips, rows, SQ.HEAD_DIM, generator=g).bfloat16()
-            cache = torch.randn(chips, 1, T, 2 * SQ.HEAD_DIM, generator=g).bfloat16()
+            q = torch.randn(1, SQ.HEADS * chips, rows, SQ.HEAD_DIM, generator=g)
+            cache = torch.randn(chips, 1, T, 2 * SQ.HEAD_DIM, generator=g)
+            if common:
+                u = torch.randn(SQ.HEAD_DIM, generator=g)
+                u = u / u.norm()
+                q += common * u
+                cache[..., SQ.HEAD_DIM:] += common * u            # the K half of a [V | K] row
+            q, cache = q.bfloat16(), cache.bfloat16()
             dram = ttnn.DRAM_MEMORY_CONFIG
             qd = ttnn.from_torch(q, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=dram,
                                  mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
@@ -1286,7 +1295,7 @@ def run_qsa_synthetic(ns, ens, log) -> dict:
             cd = ttnn.from_torch(cache, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=dram,
                                  mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0))
             SQ.check_inputs(ttnn, qd, idxd, cd, rows)
-            rep: dict = {"P": P, "real_rows": real, "cache_tokens": T, "contract": Q.index_contract(idx, real),
+            rep: dict = {"P": P, "real_rows": real, "cache_tokens": T, "common": common, "contract": Q.index_contract(idx, real),
                          "unions_32": Q.union_sizes(idx, real, 32), "shapes": {}}
             outs = {}
             for qh, skt, fid, kvd in shapes:
@@ -1299,11 +1308,16 @@ def run_qsa_synthetic(ns, ens, log) -> dict:
             t0 = time.perf_counter()
             for key, got in outs.items():
                 rep["shapes"][key]["vs_oracle"] = []
+            rep["bf16_model_vs_oracle"] = []
             for c in range(chips):
-                ref = Q.oracle(q[0, c * SQ.HEADS:(c + 1) * SQ.HEADS].float(), idx, cache[c, 0].float(), real)
+                qc, cc = q[0, c * SQ.HEADS:(c + 1) * SQ.HEADS].float(), cache[c, 0].float()
+                ref = Q.oracle(qc, idx, cc, real)
+                model = Q.oracle(qc, idx, cc, real, bf16_scores=True)      # what the bf16 scores alone cost here
+                rep["bf16_model_vs_oracle"].append(Q.stats(model, ref))
                 for key, got in outs.items():
                     rep["shapes"][key]["vs_oracle"].append(Q.stats(got[c][:, :real], ref))
-                del ref
+                    rep["shapes"][key].setdefault("vs_bf16_model", []).append(Q.stats(got[c][:, :real], model))
+                del ref, model
             rep["oracle_s"] = round(time.perf_counter() - t0, 1)
             for probe in qsa_probes(ns.qsa_probes):              # timing only: work left out (the values are wrong; in no verdict)
                 shape = SQ.QsaShape(rows=rows, allocated=T, qh=ns.qsa_qh, skt=ns.qsa_skt, probe=probe)
@@ -1313,14 +1327,17 @@ def run_qsa_synthetic(ns, ens, log) -> dict:
                 ttnn.deallocate(t)
             report["cases"][case] = rep
             log(json.dumps({case: {k: v for k, v in rep.items() if k not in ("contract",)}}, default=str))
-        # the gate (verdict_kernels) is the HiFi4 shapes' accuracy and every shape having run; a lower fidelity's accuracy is what this
-        # measures (verdict_kernels_lowfi, the same thresholds, reported); every shape must repeat bit for bit and stay finite
+        # the gate (verdict_kernels) is the HiFi4 shapes' accuracy on p0 and far and every shape having run; a lower fidelity's accuracy is
+        # what this measures (verdict_kernels_lowfi, the same thresholds, reported); every shape must repeat bit for bit and stay finite.
+        # The case `common` is outside the gate: its scores' large common part costs bf16 scores alone about rel 0.04 at 20 (rp3j, queue160:
+        # the bf16 model against the oracle PCC 0.9991, rel 0.042); verdict_common reports each shape against the oracle and that model.
         recs = [r for c in report["cases"].values() for r in c["shapes"].values()]
+        gated = [r for case, c in report["cases"].items() if case != "common" for r in c["shapes"].values()]
 
-        def rows_of(rs):
-            return [{"vs_oracle": s} for r in rs for s in r.get("vs_oracle", [])]
-        hifi4 = [r for r in recs if r["shape"]["fidelity"] == "HiFi4"]
-        lowfi = [r for r in recs if r["shape"]["fidelity"] != "HiFi4"]
+        def rows_of(rs, key="vs_oracle"):
+            return [{"vs_oracle": s} for r in rs for s in r.get(key, [])]
+        hifi4 = [r for r in gated if r["shape"]["fidelity"] == "HiFi4"]
+        lowfi = [r for r in gated if r["shape"]["fidelity"] != "HiFi4"]
         report["verdict_kernels"] = {**verdict(rows_of(hifi4), "vs_oracle", pcc=QSA_KERNEL_PCC, rel=QSA_KERNEL_REL),
                                      "every_shape_ran": all("error" not in r for r in recs)}
         report["verdict_kernels"]["pass"] = report["verdict_kernels"]["pass"] and report["verdict_kernels"]["every_shape_ran"]
@@ -1328,6 +1345,15 @@ def run_qsa_synthetic(ns, ens, log) -> dict:
             report["verdict_kernels_lowfi"] = verdict(rows_of(lowfi), "vs_oracle", pcc=QSA_KERNEL_PCC, rel=QSA_KERNEL_REL)
         report["verdict_repeat"] = {"pass": all(r.get("repeat_equal") and r.get("finite") for r in recs)}
         report["verdict_contract"] = {"pass": all(c["contract"]["pass"] for c in report["cases"].values())}
+        if "common" in report["cases"]:                          # reported: the MTP layer's hypothesis (docs/tt/prefill-rp3-qsa.md §7)
+            c = report["cases"]["common"]
+            m = verdict([{"vs_oracle": s} for s in c.get("bf16_model_vs_oracle", [])], "vs_oracle", pcc=QSA_KERNEL_PCC, rel=QSA_KERNEL_REL)
+            report["verdict_common"] = {"common": c["common"], "bf16_model_vs_oracle": [m.get("worst_pcc"), m.get("worst_rel")], "shapes": {}}
+            for key, r in c["shapes"].items():
+                o = verdict(rows_of([r]), "vs_oracle", pcc=QSA_KERNEL_PCC, rel=QSA_KERNEL_REL)
+                b = verdict(rows_of([r], "vs_bf16_model"), "vs_oracle", pcc=QSA_KERNEL_PCC, rel=QSA_KERNEL_REL)
+                report["verdict_common"]["shapes"][key] = {"vs_oracle": [o.get("worst_pcc"), o.get("worst_rel")],
+                                                           "vs_bf16_model": [b.get("worst_pcc"), b.get("worst_rel")]}
     finally:
         if guard is not None:
             guard.restore()
@@ -1346,7 +1372,7 @@ def analyze_qsa(dev: dict, ours: dict | None = None) -> dict:
            "indices_replicated": all(torch.equal(dev["idx"][0], x) for x in dev["idx"][1:]),
            "contract": Q.index_contract(dev["idx"][0], rr),
            "unions": {str(t): Q.union_sizes(dev["idx"][0], rr, t) for t in (8, 16, 32, 64, 128)},
-           "demo_vs_oracle": []}
+           "demo_vs_oracle": [], "bf16_model_vs_oracle": []}
     keys = list(ours or {})
     if keys:
         out["ours_shape"], out["ours_vs_oracle"], out["ours_vs_demo"] = keys[0], [], []
@@ -1355,6 +1381,11 @@ def analyze_qsa(dev: dict, ours: dict | None = None) -> dict:
         ref = Q.oracle(dev["q"][d], dev["idx"][d], dev["cache"][d], rr)
         demo = dev["out"][d][:, :rr]
         out["demo_vs_oracle"].append(Q.stats(demo, ref))
+        model = Q.oracle(dev["q"][d], dev["idx"][d], dev["cache"][d], rr, bf16_scores=True)    # what bf16 scores alone cost
+        out["bf16_model_vs_oracle"].append(Q.stats(model, ref))
+        if keys:
+            out.setdefault("ours_vs_bf16_model", []).append(Q.stats(ours[keys[0]][d][:, :rr], model))
+        del model
         for i, k in enumerate(keys):
             o, v = Q.stats(ours[k][d][:, :rr], ref), Q.stats(ours[k][d][:, :rr], demo)
             if i == 0:
@@ -1392,6 +1423,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--qsa-also", default="",
                     help="qsa, qsa-synthetic: other shapes of our kernel, qh:skt[:fidelity][:dN],..., checked and timed too")
     ap.add_argument("--qsa-far", type=int, default=12288, help="qsa-synthetic: the far slab's position (512 random blocks a row)")
+    ap.add_argument("--qsa-common", type=float, default=0.0,
+                    help="qsa-synthetic: also a case `common` at --qsa-far whose q and K share a direction of this size (scores with a "
+                         "large common part: about its square; the bf16 scores' error grows with it, docs/tt/prefill-rp3-qsa.md §7); 0 = none")
     ap.add_argument("--qsa-probes", default="",
                     help="qsa-synthetic: timing-only variants of the main shape, probe bit sets 1..255 (1 no gather, 2 no masks, 4 no "
                          "math, 8 one chunk an item, 16 no marking, 32 no mask add, 64 no tilize, 128 no matmuls), e.g. 8,24,6,4,3,32,64,128")
