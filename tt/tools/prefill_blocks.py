@@ -244,10 +244,12 @@ def install(import_module, ttnn, get_id=None) -> Labeler:
 class IntervalIndex:
     """The innermost recorded interval holding an id. Calls nest, so the intervals holding an id form a chain; scanning back from the last
     interval starting at or before the id, the first one that still holds it is the innermost (a parent sorts before a child that
-    starts at the same id). `reach[i]` (the furthest end among intervals 0..i) ends the scan when nothing earlier can hold the id."""
+    starts at the same id: by its later end, or, when both span the same ids, by its smaller call depth: a caller that dispatches
+    nothing but its callee's ops, as the demo's _routed_partial around the slab MoE hook). `reach[i]` (the furthest end among
+    intervals 0..i) ends the scan when nothing earlier can hold the id."""
 
     def __init__(self, intervals):
-        self.iv = sorted(intervals, key=lambda x: (x[0], -x[1]))
+        self.iv = sorted(intervals, key=lambda x: (x[0], -x[1], x[2]))
         self.starts = [x[0] for x in self.iv]
         self.reach, far = [], -1
         for x in self.iv:

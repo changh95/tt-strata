@@ -126,6 +126,12 @@ def test_the_labeler_records_nested_calls_roles_captures_and_replays():
     assert labels[7] == "L3:r2048/moe" and labels[8] == "L3:r2048/moe/moe.compute" and labels[13] == "L3:r2048"
     assert [B.block_of(l) for l in labels] == ["hc"] * 7 + ["moe.reduce", "moe.compute"] + ["moe.reduce"] * 4 + ["layer.other"] + ["hc"] * 3
     assert idx.label(99) is None and idx.label(ids.n) is None and B.block_of(None) == "outside"
+    # a caller that dispatches nothing but its callee's ops spans the same ids: the callee (deeper) is the innermost, in either record order
+    for rec in ([[5, 9, 3, "L0:r2048/moe/moe.routed/moe.slab"], [5, 9, 2, "L0:r2048/moe/moe.routed"], [1, 12, 1, "L0:r2048/moe"]],
+                [[1, 12, 1, "L0:r2048/moe"], [5, 9, 2, "L0:r2048/moe/moe.routed"], [5, 9, 3, "L0:r2048/moe/moe.routed/moe.slab"]]):
+        tie = B.IntervalIndex(rec)
+        assert [tie.label(i) for i in (4, 5, 8, 9)] == ["L0:r2048/moe", "L0:r2048/moe/moe.routed/moe.slab",
+                                                        "L0:r2048/moe/moe.routed/moe.slab", "L0:r2048/moe"]
     # the serving drop-ins' own calls (RP1 slab MoE, RP3a slab QSA) are blocks of their own; what their callers do around them stays
     assert B.block_of("L3:r2048/moe/moe.routed/moe.slab") == "moe.slab" and B.block_of("L3:r2048/moe/moe.routed") == "moe.combine"
     assert B.block_of("L3:r2048/qsa/qsa.attention/qsa.slab") == "qsa.slab" and B.block_of("L3:r2048/qsa/qsa.attention") == "qsa.attention"
