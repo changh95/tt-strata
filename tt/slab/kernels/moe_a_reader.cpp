@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // tt-strata P1 RP1 slab MoE, phase A (gate/up), reader. Per unit (expert e, row tiles [g0, g0 + mt), roles [role_lo, role_hi)), see
 // tt/slab/moe_work.py:
-//   1. the rows-table pages of the unit's row tiles (token ids, bf16 scores);
-//   2. x: for each row tile and quarter (640 columns), the 32 rows' 1,280 B from the ROW_MAJOR x [R, 2560] (one page per token row),
-//      a padding row from a zeroed L1 run; pushed as 20 tiles' worth of row-major data for the compute's tilize;
+//   1. the rows-table pages of the unit's row tiles (per row a 16 B entry: token id, bf16 score);
+//   2. x: for each row tile and quarter (640 columns), the 32 rows' 1,280 B from the ROW_MAJOR x [R, 2560] (one page per token row);
+//      the unit's rows past its first nvalid are padding, read from a zeroed L1 run; pushed as 20 tiles' worth of row-major data for the
+//      compute's tilize;
 //   3. the score tiles (one per row tile, bf16, row r = the row's score in all 32 columns), mt_max tiles pushed;
 //   4. per role, its gate/up strip: 12 (even role) or 8 (odd) blocks of 23,040 B, each one contiguous run in bank ring_order[shard]
 //      at w01 + e * 230,400 + block * 23,040 (tt/slab/bf4_layout.py), pushed as a 480-tile slot; the first role's strip is read
@@ -60,7 +61,7 @@ void kernel_main() {
     cb_reserve_back(cb_list, 1);
     const uint32_t list_l1 = get_write_ptr(cb_list);
     noc_async_read(lists.get_noc_addr(slot), list_l1, list_bytes);
-    // scratch: the unit's rows-table pages (mt_max x 256 B), then a zero x quarter row
+    // scratch: the unit's rows-table pages (mt_max x 512 B), then a zero x quarter row
     const uint32_t rows_l1 = get_write_ptr(cb_scratch);
     const uint32_t zero_l1 = rows_l1 + mt_max * kRowsWords * 4;
     volatile tt_l1_ptr uint32_t* zero = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(zero_l1);
@@ -75,7 +76,7 @@ void kernel_main() {
     const uint32_t n = list[0];
     for (uint32_t u = 0; u < n; u++) {
         volatile tt_l1_ptr uint32_t* w = list + 1 + kUnitWords * u;
-        const uint32_t e = w[0], g0 = w[1], mt = w[2], role_lo = w[3], role_hi = w[4];
+        const uint32_t e = w[0], g0 = w[1], mt = w[2], role_lo = w[3], role_hi = w[4], nvalid = w[5];
 
         for (uint32_t i = 0; i < mt; i++) {
             noc_async_read(rows.get_noc_addr(g0 + i), rows_l1 + i * kRowsWords * 4, kRowsWords * 4);
@@ -91,8 +92,9 @@ void kernel_main() {
                 const uint32_t dst = get_write_ptr(cb_stage);
                 if constexpr (kReads) {
                     for (uint32_t r = 0; r < 32; r++) {
-                        const uint32_t tok = tab[rt * kRowsWords + r];
-                        const uint64_t src = tok == kPad ? get_noc_addr(zero_l1) : xs.get_noc_addr(tok, q * kXQuarterBytes);
+                        const bool real = rt * 32 + r < nvalid;
+                        const uint64_t src = real ? xs.get_noc_addr(tab[rt * kRowsWords + r * kRowEntryWords], q * kXQuarterBytes)
+                                                  : get_noc_addr(zero_l1);
                         noc_async_read(src, dst + r * kXQuarterBytes, kXQuarterBytes);
                     }
                     noc_async_read_barrier();
@@ -106,7 +108,7 @@ void kernel_main() {
         for (uint32_t rt = 0; rt < mt; rt++) {
             volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_write_ptr(cb_score) + rt * kBf16Tile);
             for (uint32_t r = 0; r < 32; r++) {
-                const uint32_t v = tab[rt * kRowsWords + 32 + r] & 0xFFFF;
+                const uint32_t v = rt * 32 + r < nvalid ? tab[rt * kRowsWords + r * kRowEntryWords + 1] & 0xFFFF : 0;
                 const uint32_t word = v | (v << 16);
                 const uint32_t face = (r >> 4) * 2;
                 for (uint32_t f = face; f < face + 2; f++) {

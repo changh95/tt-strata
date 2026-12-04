@@ -188,7 +188,7 @@ The same kernel with other sizes as parameters: 384 experts top-6, hidden 5120, 
 - Phase B untilizes its output in the packer (`pack_untilize_dest`), so the writer scatters 640 B rows to the contribution buffer.
 - Phase C sums a token's slots in slot order in fp32 (row-major data, element-wise) and tilizes the sum.
 - The work lists are built on the host from the routing read back. That is enough for `slab_check`; the drop-in inside the demo's traced
-  slab needs them built on the device (phase 0, the dispatch kernel), which is the next step.
+  slab needs them built on the device: phase 0, §10.
 
 **L1** (circular buffers per core, `tt/slab/moe.py` CbPlan): A 1,148,928 B with 3 row tiles of x (1,315,072 B with 4), B 603,136 B,
 C 758,784 B, against about 1,326,336 B free at KCB 40 beside the resident (§5).
@@ -219,6 +219,47 @@ own (tt-metal's circular-buffer waits block).
    the demo's (PCC >= 0.9999, rel <= 1e-2) and the oracle, the demo's stream repeated on the tapped inputs (bit-equal), and the traced time
    per layer, ours (untilize + A + B + C, each alone too) and the demo's stream (`_routed_partial_stream`), against 1.3 ms; then 4 row
    tiles of x in A for comparison.
+
+## 10. Phase 0: the dispatch on the device (2026-12-04)
+
+The tables and lists of §9 built from the routing on the device, so that no host read sits between the router and the kernels: the drop-in
+can run inside the demo's slab trace.
+
+**The spec is `moe_work.build`, made integer.** The cost model is in nanoseconds with integer division (`Rates`: 400 and 25 B/ns, 6,990 ns
+per gate/up row tile and intermediate tile, 8,738 per down row tile and role, 2 µs per unit), the sums stay below 2^32 (asserted), the sort
+order is total (cost descending, then the unit's words), and longest-first assignment breaks ties by core index. A gate/up or down unit now
+carries `nvalid`, its real rows (only an expert's last row tile is partial), so padding rows need no table entries: phase A gathers zero rows
+past `nvalid`, and phase B's writer skips them without reading the rows table (it issues no NOC reads at all). A rows-table entry is
+16 B, [token, score bits, 0, 0]: one aligned NOC write per pair (Blackhole DRAM writes align to 16 B, noc_parameters.h:380).
+
+**The kernel** (`kernels/moe_dispatch.cpp`, the algorithm in `kernels/moe_dispatch.hpp`): one data-movement kernel (RISCV_0, NOC 0) on
+1 + R / 128 cores per chip, per-chip programs (the chip's index is an argument).
+- Worker k reads its 128 tokens' routing rows, counts its local pairs per expert and the largest local slot count of each row tile, writes
+  that 576 B report into the leader's L1 and increments the leader's semaphore.
+- The leader sums the reports, takes each used expert's first gathered row tile and every worker's bases (where its rows of each expert
+  start: the experts' earlier workers' counts), writes them into each worker's L1 and increments its semaphore.
+- Each worker places its pairs (16 B entries straight to DRAM) and writes its 4 token-table pages, while the leader builds phase A's, B's
+  and C's units (heapsort, a heap of cores for the longest-first assignment, a bucket pass per core) and writes every core's list page.
+- A status word: 1 done, 2 a phase's units overflowed the leader's buffer (3,072 units; the worst case at 2,048 rows is 384 phase A blocks
+  x 8 roles), 3 a list overflowed its page. On 2 or 3 every list says 0 units.
+- Hang safety in `slab_check`: the dispatch's first run is bounded like the phases'.
+
+**Checks on the CPU.** `tt/tests/test_slab_dispatch.py` compiles `moe_dispatch.hpp` with g++ in a harness that runs it in the kernel's
+order (workers count, the leader takes bases, the workers place, the leader builds the lists) and compares rows, token table and every
+list page word for word with `moe_work.build`: synthetic routings at 256, 512 and 2,048 rows, a chip with no pairs, and 2,048-row windows
+of three real layers on all four chips. The kernels are syntax-checked against stub headers of the API on the host (not a tt-metal build).
+
+**On the device** `slab_check --dispatch device` (the default) runs phase 0 on the routing tensors, compares its tables and lists with the
+host's word for word (`dispatch` in the report), then the phases on the device's tables; its time is phase `D` in the timing.
+
+**The drop-in** is `slab.moe:routed_partial` (`QWEN38_SLAB_MOE`, the hook of §6): per mesh and slab rows one `SlabMoe` with persistent
+scratch and tables, built at the first call (the eager warm pass); each call enqueues D, X, A, B, C and returns a new partial, which the demo
+frees as it frees its own; the untilized x is freed after phase A (an allocation inside the capture, as the demo's own temporaries).
+
+**Rebased on §11's fixes.** The units and lists are unchanged by them: the role rotation is the kernels' own (a function of the core's
+slot), the score compensation and the probes are compile-time args of phases A and B. The measured compute costs of `slab_check`'s
+calibrated schedule (§11.3) enter the dispatch as `a_tile_ns` and `b_tile_ns`, its compile-time args, so the calibrated dispatch is a
+second program, checked word for word like the first.
 
 ## 11. The first device run and the fixes (2026-12-04)
 

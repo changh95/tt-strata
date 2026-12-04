@@ -66,6 +66,7 @@ def fake_ttnn(grid=(11, 10), chips=4):
     t.RuntimeArgs = RuntimeArgs
     t.ProgramDescriptor = _Obj
     t.MeshProgramDescriptor = MeshProgramDescriptor
+    t.SemaphoreDescriptor = _Obj
     t.MeshCoordinate = lambda a, b: (a, b)
     t.MeshCoordinateRange = lambda a, b: (a, b)
     t.Shape = list
@@ -76,7 +77,8 @@ def fake_ttnn(grid=(11, 10), chips=4):
     t.deallocate = lambda x: None
     t.generic_op = lambda io, pd: t.calls.append((io, pd)) or io[-1]
     mesh = types.SimpleNamespace(get_num_devices=lambda: chips,
-                                 compute_with_storage_grid_size=lambda: types.SimpleNamespace(x=grid[0], y=grid[1]))
+                                 compute_with_storage_grid_size=lambda: types.SimpleNamespace(x=grid[0], y=grid[1]),
+                                 worker_core_from_logical_core=lambda c: types.SimpleNamespace(x=c.x + 1, y=c.y + 2))
     return t, mesh
 
 
@@ -152,8 +154,8 @@ def test_kernel_constants_equal_the_hosts():
     assert (const("kW01BankBytes"), const("kW2BankBytes")) == (L.W01_BANK_BYTES, L.W2_BANK_BYTES)
     assert (const("kW01StripTiles"), const("kW2StripTiles"), const("kW2RoleTiles")) == (L.W01_STRIP_TILES, L.W2_STRIP_TILES, L.W2_ROLE_TILES)
     assert const("kPad") == W.PAD
-    assert (const("kRowsWords"), const("kTokWords")) == (W.ROWS_WORDS, W.TOK_WORDS)
-    assert (const("kUnitWords"), const("kCombineWords")) == (W.UNIT_WORDS["A"], W.UNIT_WORDS["C"]) and W.UNIT_WORDS["B"] == 5
+    assert (const("kRowsWords"), const("kRowEntryWords"), const("kTokWords")) == (W.ROWS_WORDS, W.ROW_ENTRY_WORDS, W.TOK_WORDS)
+    assert (const("kUnitWords"), const("kCombineWords")) == (W.UNIT_WORDS["A"], W.UNIT_WORDS["C"]) and W.UNIT_WORDS["B"] == W.UNIT_WORDS["A"]
     assert (const("kCombineTiles"), const("kMaxPlanes")) == (W.C_TILES, 10)
     assert const("kXRowBytes") == W.X_ROW_BYTES
 
@@ -172,3 +174,38 @@ def test_the_lists_uploaded_are_the_plans(built):
         assert torch.equal(rows[c * moe.tiles_max:(c + 1) * moe.tiles_max], W.rows_image(plan, moe.tiles_max))
     tok = moe.tables["tok"].data.to(torch.int64) & 0xFFFFFFFF
     assert torch.equal(tok[: moe.rows // 32], W.tok_image(moe.plans[0]))
+
+
+def test_the_dispatch_program_gets_what_its_kernel_reads(monkeypatch):
+    t, mesh = fake_ttnn()
+    monkeypatch.setitem(sys.modules, "ttnn", t)
+    from slab import moe as SM
+    R = 2048
+    moe = SM.SlabMoe(mesh, R, [4, 0, 2, 6, 7, 3, 5, 1])
+    scores, indices = FakeTensor([1, 1, R, 10], "bfloat16"), FakeTensor([1, 1, R, 10], "uint16")
+    moe.run(FakeTensor([1, 1, R, 2560], "bfloat16", "TILE_LAYOUT"), FakeTensor([8]), FakeTensor([8]), phases="DXABC", routing=(scores, indices))
+    io, pd = t.calls[0]
+    assert io[0] is indices and io[1] is scores and io[-1] is moe.tables["status"]
+    assert len(pd) == 4 and len(t.calls) == 4                   # D (one program per chip), A, B, C; X is ttnn.untilize
+    facts = kernel_facts(SM.KDIR / "moe_dispatch.cpp")
+    workers = R // SM.DISPATCH_TOKENS
+    for chip, ((coord, _), program) in enumerate(sorted(pd.items())):
+        (k,) = program.kernels
+        assert k.common_runtime_args[0] == chip and len(k.common_runtime_args) == 14 + 2 * workers
+        assert k.common_runtime_args[5] == indices.addr and k.common_runtime_args[6] == scores.addr and k.common_runtime_args[13] == 110
+        assert facts["named"] <= {n for n, _ in k.named_compile_time_args} and facts["common"] < 14
+        roles = [v for col in k.runtime_args.values() for v in col.values()]
+        assert len(roles) == 1 + workers and sorted(r[0] for r in roles) == [0] + [1] * workers
+        assert sorted(r[1] for r in roles if r[0] == 1) == list(range(workers))
+        assert [sem.id for sem in program.semaphores] == [0, 1]
+        (cb,) = program.cbs
+        assert facts["cbs"] == {0} and cb.total_size >= dispatch_scratch_bytes(SM.DISPATCH_CAP)
+    assert moe.x_rm is not None
+
+
+def dispatch_scratch_bytes(cap: int) -> int:
+    """moe_dispatch.cpp's scratch layouts (the worker's and the leader's), the larger."""
+    s_tok, report, workers, cores = 128, 576, 16, 128
+    worker = s_tok * 64 * 2 + report + 512 + s_tok * 64 + s_tok * 10 * 16 + s_tok * 10 * 12
+    leader = workers * report + 4 * 512 + workers * 512 + 2 * 2048 + cap * 32 + cap * 4 * 2 + (cap + cores) * 4 + 4 * (cores + 1) * 4
+    return max(worker, leader)

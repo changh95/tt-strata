@@ -1,0 +1,367 @@
+// SPDX-License-Identifier: Apache-2.0
+// tt-strata P1 RP1 slab MoE, phase 0 (dispatch): the work lists and tables of tt/slab/moe_work.py `build`, built from the routing on the
+// device. Plain C++ on uint32 arrays (no tt-metal calls): moe_dispatch.cpp runs it on the data-movement RISC-Vs, and
+// tt/tests/test_slab_dispatch.py compiles it on the host and checks it word for word against moe_work.build.
+//
+// Split over cores (moe_dispatch.cpp): K workers own S = R / K tokens each (whole row tiles), one leader owns the lists.
+//   worker k: count_slice (its tokens' local pairs per expert, the largest local slot count per row tile) -> the leader;
+//   leader:   first_tiles (each used expert's first gathered row tile), worker_bases (where worker k's rows of expert e start) -> worker k;
+//   worker k: place_slice (its rows-table entries and its tokens' token-table words) -> DRAM;
+//   leader:   phase_units (A, B) / combine_units (C), lpt, encode -> the three list tensors.
+// Everything is integer: 32-bit sums (moe_work asserts they stay below 2^32) and integer division, so the device equals the host.
+#pragma once
+
+#include <stdint.h>
+
+namespace slab {
+namespace dispatch {
+
+constexpr uint32_t kExperts = 128;                // local experts per chip
+constexpr uint32_t kTopK = 10;
+constexpr uint32_t kRoles = 8;
+constexpr uint32_t kChunks = 5;                   // combine chunks of 16 output tiles
+constexpr uint32_t kMaxWords = 6;
+constexpr uint32_t kRoleTiles[kRoles] = {3, 2, 3, 2, 3, 2, 3, 2};
+constexpr uint32_t kStripBlocks[kRoles] = {12, 8, 12, 8, 12, 8, 12, 8};
+constexpr uint32_t kBlockBytes = 23040, kW2BankBytes = 115200, kXRowBytes = 5120, kTileBytes = 2048;
+
+struct Rates {
+    uint32_t chip_bpns, core_bpns, a_tile_ns, b_tile_ns, unit_ns;
+};
+
+struct Unit {
+    uint32_t w[kMaxWords];
+    uint32_t nw;
+    uint32_t cost;
+};
+
+inline uint32_t ceil_div(uint32_t a, uint32_t b) { return (a + b - 1) / b; }
+
+// ---- workers --------------------------------------------------------------------------------------------------------------------------
+// idx: S rows of 10 global expert ids, row t at idx[t * idx_stride + k]; counts[128] += this slice's local pairs per expert;
+// tile_max[S / 32] = the largest local slot count of the row tile's tokens.
+inline void count_slice(
+    const uint16_t* idx, uint32_t idx_stride, uint32_t S, uint32_t chip, uint32_t* counts, uint32_t* tile_max) {
+    const uint32_t base = chip * kExperts;
+    for (uint32_t e = 0; e < kExperts; e++) {
+        counts[e] = 0;
+    }
+    for (uint32_t rt = 0; rt < S / 32; rt++) {
+        uint32_t most = 0;
+        for (uint32_t t = rt * 32; t < rt * 32 + 32; t++) {
+            uint32_t local = 0;
+            for (uint32_t k = 0; k < kTopK; k++) {
+                const uint32_t e = (uint32_t)idx[t * idx_stride + k] - base;
+                if (e < kExperts) {
+                    counts[e]++;
+                    local++;
+                }
+            }
+            most = local > most ? local : most;
+        }
+        tile_max[rt] = most;
+    }
+}
+
+// The rows of worker k's tokens: the next gathered row of expert e for this slice. Its tokens follow every earlier worker's (tokens
+// ascending within an expert). Returns nothing; base[e] = 32 first_tile[e] + sum of counts_j[e] for j < k.
+inline void worker_base(const uint32_t* first_tile, const uint32_t* earlier_counts_sum, uint32_t* base) {
+    for (uint32_t e = 0; e < kExperts; e++) {
+        base[e] = first_tile[e] * 32 + earlier_counts_sum[e];
+    }
+}
+
+// Places worker k's tokens [t0, t0 + S): for each token in order and each of its slots in order, a local pair gets the next row of its
+// expert: entry (p, token, score bits) appended to rows_out (3 words each); the token's token-table words (16: count, then the rows in
+// slot order) in tok_out[(t - t0) * 16 ..]. Returns the number of entries.
+inline uint32_t place_slice(
+    const uint16_t* idx,
+    const uint16_t* sbits,
+    uint32_t stride,
+    uint32_t S,
+    uint32_t t0,
+    uint32_t chip,
+    uint32_t* base,
+    uint32_t* rows_out,
+    uint32_t* tok_out) {
+    const uint32_t lo = chip * kExperts;
+    uint32_t n = 0;
+    for (uint32_t t = 0; t < S; t++) {
+        uint32_t* tok = tok_out + t * 16;
+        uint32_t c = 0;
+        for (uint32_t k = 0; k < kTopK; k++) {
+            const uint32_t e = (uint32_t)idx[t * stride + k] - lo;
+            if (e < kExperts) {
+                const uint32_t p = base[e]++;
+                rows_out[3 * n] = p;
+                rows_out[3 * n + 1] = t0 + t;
+                rows_out[3 * n + 2] = sbits[t * stride + k];
+                n++;
+                tok[1 + c++] = p;
+            }
+        }
+        tok[0] = c;
+        for (uint32_t j = 1 + c; j < 16; j++) {
+            tok[j] = 0;
+        }
+    }
+    return n;
+}
+
+// ---- the leader ------------------------------------------------------------------------------------------------------------------------
+// Each used expert's first gathered row tile (experts ascending, each padded to whole tiles); returns the number of gathered row tiles.
+inline uint32_t first_tiles(const uint32_t* counts, uint32_t* first_tile) {
+    uint32_t g = 0;
+    for (uint32_t e = 0; e < kExperts; e++) {
+        first_tile[e] = counts[e] ? g : 0;
+        g += ceil_div(counts[e], 32);
+    }
+    return g;
+}
+
+inline uint32_t gate_up_bytes(uint32_t mt, uint32_t lo, uint32_t hi, uint32_t& cols) {
+    uint32_t blocks = 0;
+    cols = 0;
+    for (uint32_t r = lo; r < hi; r++) {
+        blocks += kStripBlocks[r];
+        cols += kRoleTiles[r];
+    }
+    return blocks * kBlockBytes + mt * 32 * kXRowBytes + mt * cols * kTileBytes;
+}
+
+inline uint32_t down_bytes(uint32_t mt, uint32_t lo, uint32_t hi) {
+    const uint32_t n = hi - lo;
+    return n * kW2BankBytes + mt * 20 * kTileBytes + n * mt * 32 * 640;
+}
+
+// one unit's bytes and cost (moe_work GateUpUnit / DownUnit)
+inline uint32_t unit_cost(bool down, uint32_t mt, uint32_t lo, uint32_t hi, const Rates& r, uint32_t& bytes) {
+    uint32_t work;
+    if (down) {
+        bytes = down_bytes(mt, lo, hi);
+        work = mt * (hi - lo) * r.b_tile_ns;
+    } else {
+        uint32_t cols;
+        bytes = gate_up_bytes(mt, lo, hi, cols);
+        work = mt * cols * r.a_tile_ns;
+    }
+    const uint32_t read = bytes / r.core_bpns;
+    return (read > work ? read : work) + r.unit_ns;
+}
+
+inline void make_unit(Unit& u, uint32_t e, uint32_t g0, uint32_t mt, uint32_t lo, uint32_t hi, uint32_t nvalid, uint32_t cost) {
+    u.w[0] = e;
+    u.w[1] = g0;
+    u.w[2] = mt;
+    u.w[3] = lo;
+    u.w[4] = hi;
+    u.w[5] = nvalid;
+    u.nw = 6;
+    u.cost = cost;
+}
+
+// Phase A (down = false, mt_max = MT_A) or B's units (moe_work.phase_units): each used expert's row tiles in near-equal blocks of at most
+// mt_max tiles, each block split into 1, 2, 4 or 8 role runs, the fewest whose units all cost at most the target (8 if none). Returns the
+// number of units, or cap + 1 if they do not fit `out`.
+inline uint32_t phase_units(
+    const uint32_t* counts,
+    const uint32_t* first_tile,
+    uint32_t mt_max,
+    bool down,
+    uint32_t cores,
+    const Rates& r,
+    Unit* out,
+    uint32_t cap) {
+    // the target: a core's fair share of the whole-block units' cost, or the floor of their bytes at the chip's rate
+    uint32_t sum_cost = 0, sum_bytes = 0;
+    for (uint32_t e = 0; e < kExperts; e++) {
+        if (!counts[e]) {
+            continue;
+        }
+        const uint32_t mt_e = ceil_div(counts[e], 32), parts = ceil_div(mt_e, mt_max);
+        for (uint32_t i = 0; i < parts; i++) {
+            const uint32_t size = mt_e / parts + (i < mt_e % parts ? 1 : 0);
+            uint32_t bytes;
+            sum_cost += unit_cost(down, size, 0, kRoles, r, bytes);
+            sum_bytes += bytes;
+        }
+    }
+    const uint32_t fair = sum_cost / cores, floor = sum_bytes / r.chip_bpns;
+    const uint32_t target = fair > floor ? fair : floor;
+    uint32_t n = 0;
+    for (uint32_t e = 0; e < kExperts; e++) {
+        if (!counts[e]) {
+            continue;
+        }
+        const uint32_t mt_e = ceil_div(counts[e], 32), parts = ceil_div(mt_e, mt_max);
+        uint32_t g0 = first_tile[e], row0 = 0;
+        for (uint32_t i = 0; i < parts; i++) {
+            const uint32_t size = mt_e / parts + (i < mt_e % parts ? 1 : 0);
+            const uint32_t left = counts[e] - row0, nvalid = size * 32 < left ? size * 32 : left;
+            uint32_t runs = 1;
+            for (; runs < kRoles; runs *= 2) {
+                uint32_t most = 0;
+                for (uint32_t lo = 0; lo < kRoles; lo += kRoles / runs) {
+                    uint32_t bytes;
+                    const uint32_t c = unit_cost(down, size, lo, lo + kRoles / runs, r, bytes);
+                    most = c > most ? c : most;
+                }
+                if (most <= target) {
+                    break;
+                }
+            }
+            for (uint32_t lo = 0; lo < kRoles; lo += kRoles / runs) {
+                if (n >= cap) {
+                    return cap + 1;
+                }
+                uint32_t bytes;
+                const uint32_t c = unit_cost(down, size, lo, lo + kRoles / runs, r, bytes);
+                make_unit(out[n++], e, g0, size, lo, lo + kRoles / runs, nvalid, c);
+            }
+            g0 += size;
+            row0 += size * 32;
+        }
+    }
+    return n;
+}
+
+// Phase C's units: per row tile and chunk, the planes of the row tile (its largest local slot count, at least 1).
+inline uint32_t combine_units(const uint32_t* tile_max, uint32_t row_tiles, const Rates& r, Unit* out) {
+    uint32_t n = 0;
+    for (uint32_t rt = 0; rt < row_tiles; rt++) {
+        const uint32_t planes = tile_max[rt] ? tile_max[rt] : 1;
+        const uint32_t cost = (planes + 1) * 32768 / r.core_bpns + r.unit_ns;
+        for (uint32_t ch = 0; ch < kChunks; ch++) {
+            Unit& u = out[n++];
+            u.w[0] = rt;
+            u.w[1] = ch;
+            u.w[2] = planes;
+            u.nw = 3;
+            u.cost = cost;
+        }
+    }
+    return n;
+}
+
+// a before b in moe_work.assign's order: cost descending, then words ascending
+inline bool before(const Unit& a, const Unit& b) {
+    if (a.cost != b.cost) {
+        return a.cost > b.cost;
+    }
+    for (uint32_t i = 0; i < a.nw; i++) {
+        if (a.w[i] != b.w[i]) {
+            return a.w[i] < b.w[i];
+        }
+    }
+    return false;
+}
+
+// order[0 .. n) = the units in that order (heapsort; the order is total, no two units share their words)
+inline void sort_units(const Unit* u, uint32_t n, uint32_t* order) {
+    for (uint32_t i = 0; i < n; i++) {
+        order[i] = i;
+    }
+    // a heap whose root is the unit that comes last
+    auto sift = [&](uint32_t i, uint32_t end) {
+        while (true) {
+            uint32_t big = i;
+            const uint32_t l = 2 * i + 1, rr = 2 * i + 2;
+            if (l < end && before(u[order[big]], u[order[l]])) {
+                big = l;
+            }
+            if (rr < end && before(u[order[big]], u[order[rr]])) {
+                big = rr;
+            }
+            if (big == i) {
+                return;
+            }
+            const uint32_t t = order[i];
+            order[i] = order[big];
+            order[big] = t;
+            i = big;
+        }
+    };
+    for (uint32_t i = n / 2; i-- > 0;) {
+        sift(i, n);
+    }
+    for (uint32_t end = n; end > 1; end--) {
+        const uint32_t t = order[0];
+        order[0] = order[end - 1];
+        order[end - 1] = t;
+        sift(0, end - 1);
+    }
+}
+
+// Longest processing time first (moe_work.assign): the units in `order`, each to the least-loaded core, ties to the lower core.
+// core_of[i] = the core of the i-th unit in order; per_core[c] = its unit count. heap and load: `cores` words each.
+inline void lpt(const Unit* u, const uint32_t* order, uint32_t n, uint32_t cores, uint32_t* core_of, uint32_t* per_core, uint32_t* heap,
+                uint32_t* load) {
+    for (uint32_t c = 0; c < cores; c++) {
+        heap[c] = c;            // equal loads: index order is already a heap
+        load[c] = 0;
+        per_core[c] = 0;
+    }
+    auto less = [&](uint32_t a, uint32_t b) { return load[a] != load[b] ? load[a] < load[b] : a < b; };
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t c = heap[0];
+        core_of[i] = c;
+        per_core[c]++;
+        load[c] += u[order[i]].cost;
+        uint32_t j = 0;          // the root's load grew: sift it down
+        while (true) {
+            uint32_t m = j;
+            const uint32_t l = 2 * j + 1, r = 2 * j + 2;
+            if (l < cores && less(heap[l], heap[m])) {
+                m = l;
+            }
+            if (r < cores && less(heap[r], heap[m])) {
+                m = r;
+            }
+            if (m == j) {
+                break;
+            }
+            const uint32_t t = heap[j];
+            heap[j] = heap[m];
+            heap[m] = t;
+            j = m;
+        }
+    }
+}
+
+// The units grouped by core, each core's in assignment order: slot[start[c] .. start[c + 1]) are core c's positions in `order`.
+// start: cores + 1 words; slot: n + cores words (the last cores are scratch).
+inline void bucket(const uint32_t* core_of, uint32_t n, const uint32_t* per_core, uint32_t cores, uint32_t* start, uint32_t* slot) {
+    start[0] = 0;
+    for (uint32_t c = 0; c < cores; c++) {
+        start[c + 1] = start[c] + per_core[c];
+    }
+    // a stable placement: walk the units in order and drop each into its core's next free slot
+    uint32_t* fill = slot + n;       // cores words of scratch after the n slots
+    for (uint32_t c = 0; c < cores; c++) {
+        fill[c] = start[c];
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        slot[fill[core_of[i]]++] = i;
+    }
+}
+
+// Core c's list page (moe_work.list_image): word 0 its unit count, then its units' words in assignment order. Returns the words
+// written, or 0 if the page cannot hold them.
+inline uint32_t encode_page(const Unit* u, const uint32_t* order, const uint32_t* start, const uint32_t* slot, uint32_t c, uint32_t* page,
+                            uint32_t max_words) {
+    uint32_t w = 1;
+    for (uint32_t i = start[c]; i < start[c + 1]; i++) {
+        const Unit& x = u[order[slot[i]]];
+        if (w + x.nw > max_words) {
+            return 0;
+        }
+        for (uint32_t j = 0; j < x.nw; j++) {
+            page[w++] = x.w[j];
+        }
+    }
+    page[0] = start[c + 1] - start[c];
+    return w;
+}
+
+}  // namespace dispatch
+}  // namespace slab

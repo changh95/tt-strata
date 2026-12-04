@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: Apache-2.0
+// tt-strata P1 RP1 slab MoE, phase 0 (dispatch): the tables and work lists of tt/slab/moe_work.py `build`, from the routing on the device
+// (the algorithm: moe_dispatch.hpp, checked on the host against moe_work.build by tt/tests/test_slab_dispatch.py). One data-movement
+// kernel (RISCV_0, NOC 0) on 1 + K cores of each chip, K = R / 128; the core's NOC 0 carries only this kernel's reads and writes.
+//   worker k (tokens [128 k, 128 k + 128)): reads its tokens' routing rows (ids, scores), counts its local pairs per expert and the largest
+//     local slot count per row tile, writes that report into the leader's L1 and increments the leader's semaphore; waits for its bases
+//     (where its rows of each expert start); places its pairs: a 16 B rows-table entry [token, score bits, 0, 0] per pair, written to
+//     DRAM at row p, and its 4 token-table pages.
+//   leader: waits for the K reports; totals, first tiles, every worker's bases (written into the worker's L1, semaphore incremented); then
+//     phase A's, B's and C's units, longest-first per core, and each core's list page; and a status word.
+// Status word (page 0 of the status tensor): 1 done; 2 a phase's units overflowed the leader's buffer; 3 a core's list overflowed its
+// page. On 2 or 3 every list page says 0 units, so the phases do nothing rather than read a wrong list.
+// APIs (tt-metal pinned tree): get_semaphore, tt_metal/hw/inc/api/dataflow/dataflow_api.h:1691; noc_semaphore_wait, :2114;
+// noc_semaphore_inc, :2437; noc_async_atomic_barrier, :2034; get_noc_addr(x, y, addr), tt_metal/hw/inc/internal/dataflow/
+// dataflow_api_addrgen.h:209; InterleavedAddrGen, :281; noc_async_read / noc_async_write and their barriers, dataflow_api.h:547 / :876 /
+// :1921 / :1951 / :1980; get_arg_val / get_common_arg_val, :148 / :168; get_write_ptr, :325.
+// Runtime args: 0 role (0 the leader, 1 a worker), 1 the worker's index. Common runtime args (per chip): 0 chip, 1 R, 2 K, 3 leader x,
+// 4 leader y (NOC coordinates), 5 ids, 6 scores (ROW_MAJOR [1, 1, R, 10], one page per row), 7 rows table, 8 token table, 9 10 11 the
+// lists A B C, 12 status, 13 cores (list pages), then K pairs (worker x, y).
+#include <stdint.h>
+
+#include "api/dataflow/dataflow_api.h"
+#include "moe_common.hpp"
+#include "moe_dispatch.hpp"
+
+using namespace slab;
+using namespace slab::dispatch;
+
+constexpr uint32_t cb_scratch = 0;
+constexpr uint32_t kS = 128;                                  // tokens per worker (4 row tiles)
+constexpr uint32_t kRouteRead = 32;                           // bytes read of a routing row (its 20 B in a 64 B-aligned page)
+constexpr uint32_t kReportBytes = 576;                        // 128 counts + kS / 32 tile maxima, padded to 64 B
+constexpr uint32_t kMaxWorkers = 16;
+constexpr uint32_t kMaxCores = 128;
+constexpr uint32_t kCap = get_named_compile_time_arg_val("cap");
+constexpr uint32_t mt_a = get_named_compile_time_arg_val("mt_a");
+constexpr uint32_t mt_b = get_named_compile_time_arg_val("mt_b");
+constexpr uint32_t list_bytes = get_named_compile_time_arg_val("list_bytes");
+constexpr uint32_t sem_reports = get_named_compile_time_arg_val("sem_reports");
+constexpr uint32_t sem_bases = get_named_compile_time_arg_val("sem_bases");
+constexpr Rates kRates = {get_named_compile_time_arg_val("chip_bpns"), get_named_compile_time_arg_val("core_bpns"),
+                          get_named_compile_time_arg_val("a_tile_ns"), get_named_compile_time_arg_val("b_tile_ns"),
+                          get_named_compile_time_arg_val("unit_ns")};
+
+// the scratch circular buffer (same address on every dispatch core): the worker's layout and the leader's
+constexpr uint32_t W_IDX = 0, W_SC = W_IDX + kS * 64, W_REPORT = W_SC + kS * 64, W_BASES = W_REPORT + kReportBytes;
+constexpr uint32_t W_TOK = W_BASES + 512, W_ENT = W_TOK + kS * 64, W_ROWS = W_ENT + kS * kTopK * 16, W_END = W_ROWS + kS * kTopK * 12;
+constexpr uint32_t L_REPORTS = 0, L_TOTAL = L_REPORTS + kMaxWorkers * kReportBytes, L_FIRST = L_TOTAL + 512, L_EARLIER = L_FIRST + 512;
+constexpr uint32_t L_TILEMAX = L_EARLIER + 512, L_BASES = L_TILEMAX + 512, L_PAGES = L_BASES + kMaxWorkers * 512;
+constexpr uint32_t L_UNITS = L_PAGES + 2 * 2048, L_ORDER = L_UNITS + kCap * sizeof(Unit), L_COREOF = L_ORDER + kCap * 4;
+constexpr uint32_t L_SLOT = L_COREOF + kCap * 4, L_SMALL = L_SLOT + (kCap + kMaxCores) * 4, L_END = L_SMALL + 4 * (kMaxCores + 1) * 4;
+static_assert(sizeof(Unit) == 32, "a unit is 8 words");
+
+// The tables are built in L1 through plain pointers; a NOC write then reads them from L1. A compiler memory barrier keeps those stores
+// before the NOC command (GCC's empty asm with a memory clobber; not a tt-metal API).
+inline void stores_before_noc() { asm volatile("" ::: "memory"); }
+
+void kernel_main() {
+    const uint32_t role = get_arg_val<uint32_t>(0), k = get_arg_val<uint32_t>(1);
+    const uint32_t chip = get_common_arg_val<uint32_t>(0), R = get_common_arg_val<uint32_t>(1), K = get_common_arg_val<uint32_t>(2);
+    const uint32_t lx = get_common_arg_val<uint32_t>(3), ly = get_common_arg_val<uint32_t>(4);
+    const InterleavedAddrGen<true> ids{.bank_base_address = get_common_arg_val<uint32_t>(5), .page_size = kTopK * 2};
+    const InterleavedAddrGen<true> scs{.bank_base_address = get_common_arg_val<uint32_t>(6), .page_size = kTopK * 2};
+    const InterleavedAddrGen<true> rows{.bank_base_address = get_common_arg_val<uint32_t>(7), .page_size = kRowsWords * 4};
+    const InterleavedAddrGen<true> toks{.bank_base_address = get_common_arg_val<uint32_t>(8), .page_size = 32 * kTokWords * 4};
+    const uint32_t cores = get_common_arg_val<uint32_t>(13);
+    const uint32_t base = get_write_ptr(cb_scratch);
+    volatile tt_l1_ptr uint32_t* sem_r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_reports));
+    volatile tt_l1_ptr uint32_t* sem_b = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_bases));
+
+    if (role == 1) {
+        // ---- worker k ----
+        const uint32_t t0 = k * kS;
+        for (uint32_t t = 0; t < kS; t++) {
+            noc_async_read(ids.get_noc_addr(t0 + t), base + W_IDX + t * 64, kRouteRead);
+            noc_async_read(scs.get_noc_addr(t0 + t), base + W_SC + t * 64, kRouteRead);
+        }
+        noc_async_read_barrier();
+        const uint16_t* idx = reinterpret_cast<const uint16_t*>(base + W_IDX);
+        const uint16_t* sbits = reinterpret_cast<const uint16_t*>(base + W_SC);
+        uint32_t* report = reinterpret_cast<uint32_t*>(base + W_REPORT);
+        count_slice(idx, 32, kS, chip, report, report + kExperts);
+        stores_before_noc();
+        noc_async_write(base + W_REPORT, get_noc_addr(lx, ly, base + L_REPORTS + k * kReportBytes), kReportBytes);
+        noc_async_write_barrier();
+        noc_semaphore_inc(get_noc_addr(lx, ly, get_semaphore(sem_reports)), 1);
+        noc_async_atomic_barrier();
+
+        noc_semaphore_wait(sem_b, 1);
+        uint32_t* tok = reinterpret_cast<uint32_t*>(base + W_TOK);
+        uint32_t* placed = reinterpret_cast<uint32_t*>(base + W_ROWS);
+        const uint32_t n = place_slice(idx, sbits, 32, kS, t0, chip, reinterpret_cast<uint32_t*>(base + W_BASES), placed, tok);
+        stores_before_noc();
+        for (uint32_t j = 0; j < kS / 32; j++) {
+            noc_async_write(base + W_TOK + j * 2048, toks.get_noc_addr(t0 / 32 + j), 2048);
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            const uint32_t p = placed[3 * i];
+            volatile tt_l1_ptr uint32_t* ent = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base + W_ENT + i * 16);
+            ent[0] = placed[3 * i + 1];
+            ent[1] = placed[3 * i + 2];
+            ent[2] = 0;
+            ent[3] = 0;
+            noc_async_write(base + W_ENT + i * 16, rows.get_noc_addr(p / 32, (p % 32) * 16), 16);
+        }
+        noc_async_write_barrier();
+        return;
+    }
+
+    // ---- the leader ----
+    noc_semaphore_wait(sem_r, K);
+    uint32_t* total = reinterpret_cast<uint32_t*>(base + L_TOTAL);
+    uint32_t* first = reinterpret_cast<uint32_t*>(base + L_FIRST);
+    uint32_t* earlier = reinterpret_cast<uint32_t*>(base + L_EARLIER);
+    uint32_t* tile_max = reinterpret_cast<uint32_t*>(base + L_TILEMAX);
+    for (uint32_t e = 0; e < kExperts; e++) {
+        total[e] = 0;
+        earlier[e] = 0;
+    }
+    for (uint32_t w = 0; w < K; w++) {
+        const uint32_t* rep = reinterpret_cast<const uint32_t*>(base + L_REPORTS + w * kReportBytes);
+        for (uint32_t e = 0; e < kExperts; e++) {
+            total[e] += rep[e];
+        }
+        for (uint32_t j = 0; j < kS / 32; j++) {
+            tile_max[w * (kS / 32) + j] = rep[kExperts + j];
+        }
+    }
+    first_tiles(total, first);
+    for (uint32_t w = 0; w < K; w++) {
+        const uint32_t* rep = reinterpret_cast<const uint32_t*>(base + L_REPORTS + w * kReportBytes);
+        uint32_t* b = reinterpret_cast<uint32_t*>(base + L_BASES + w * 512);
+        worker_base(first, earlier, b);
+        for (uint32_t e = 0; e < kExperts; e++) {
+            earlier[e] += rep[e];
+        }
+        const uint32_t wx = get_common_arg_val<uint32_t>(14 + 2 * w), wy = get_common_arg_val<uint32_t>(15 + 2 * w);
+        stores_before_noc();
+        noc_async_write(base + L_BASES + w * 512, get_noc_addr(wx, wy, base + W_BASES), 512);
+    }
+    noc_async_write_barrier();
+    for (uint32_t w = 0; w < K; w++) {
+        const uint32_t wx = get_common_arg_val<uint32_t>(14 + 2 * w), wy = get_common_arg_val<uint32_t>(15 + 2 * w);
+        noc_semaphore_inc(get_noc_addr(wx, wy, get_semaphore(sem_bases)), 1);
+    }
+    noc_async_atomic_barrier();
+
+    Unit* units = reinterpret_cast<Unit*>(base + L_UNITS);
+    uint32_t* order = reinterpret_cast<uint32_t*>(base + L_ORDER);
+    uint32_t* core_of = reinterpret_cast<uint32_t*>(base + L_COREOF);
+    uint32_t* slot = reinterpret_cast<uint32_t*>(base + L_SLOT);
+    uint32_t* per_core = reinterpret_cast<uint32_t*>(base + L_SMALL);
+    uint32_t* heap = per_core + (kMaxCores + 1);
+    uint32_t* load = heap + (kMaxCores + 1);
+    uint32_t* start = load + (kMaxCores + 1);
+    uint32_t status = 1;
+    for (uint32_t phase = 0; phase < 3; phase++) {
+        const InterleavedAddrGen<true> lists{.bank_base_address = get_common_arg_val<uint32_t>(9 + phase), .page_size = list_bytes};
+        uint32_t n = 0;
+        if (status == 1) {
+            if (phase < 2) {
+                n = phase_units(total, first, phase == 0 ? mt_a : mt_b, phase == 1, cores, kRates, units, kCap);
+                if (n > kCap) {
+                    status = 2;
+                    n = 0;
+                }
+            } else {
+                n = combine_units(tile_max, R / 32, kRates, units);
+            }
+        }
+        sort_units(units, n, order);
+        lpt(units, order, n, cores, core_of, per_core, heap, load);
+        bucket(core_of, n, per_core, cores, start, slot);
+        for (uint32_t c = 0; c < cores; c++) {
+            const uint32_t page_l1 = base + L_PAGES + (c & 1) * 2048;
+            noc_async_writes_flushed();          // (the page buffer of two cores ago may still be leaving)
+            uint32_t* page = reinterpret_cast<uint32_t*>(page_l1);
+            uint32_t words = status == 1 ? encode_page(units, order, start, slot, c, page, list_bytes / 4) : 0;
+            if (words == 0) {
+                if (status == 1) {
+                    status = 3;
+                }
+                page[0] = 0;
+                words = 1;
+            }
+            stores_before_noc();
+            noc_async_write(page_l1, lists.get_noc_addr(c), (words * 4 + 15) / 16 * 16);
+        }
+    }
+    noc_async_write_barrier();
+    if (status != 1) {
+        // a list may already hold units from before the overflow: every page of every phase says 0 units
+        uint32_t* zero = reinterpret_cast<uint32_t*>(base + L_PAGES);
+        for (uint32_t j = 0; j < 4; j++) {
+            zero[j] = 0;
+        }
+        stores_before_noc();
+        for (uint32_t phase = 0; phase < 3; phase++) {
+            const InterleavedAddrGen<true> lists{.bank_base_address = get_common_arg_val<uint32_t>(9 + phase), .page_size = list_bytes};
+            for (uint32_t c = 0; c < cores; c++) {
+                noc_async_write(base + L_PAGES, lists.get_noc_addr(c), 16);
+            }
+        }
+        noc_async_write_barrier();
+    }
+    const InterleavedAddrGen<true> stat{.bank_base_address = get_common_arg_val<uint32_t>(12), .page_size = 64};
+    uint32_t* st = reinterpret_cast<uint32_t*>(base + L_PAGES + 2048);
+    st[0] = status;
+    st[1] = first_tiles(total, first);
+    st[2] = st[3] = 0;
+    stores_before_noc();
+    noc_async_write(base + L_PAGES + 2048, stat.get_noc_addr(0), 16);
+    noc_async_write_barrier();
+}

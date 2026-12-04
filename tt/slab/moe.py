@@ -10,8 +10,9 @@ addresses (mesh allocations are lock-step):
     a scratch + packed w2                        -> B down     -> contributions, ROW_MAJOR bf16 [G * 32, 2560]
     contributions                                -> C combine  -> partial, TILE bf16 [1, 1, R, 2560]
 
-The work lists and tables come from tt/slab/moe_work.py. Version 0 builds them on the host from the routing read back from the device
-(slab_check); the drop-in inside the demo's traced slab needs them built on the device (the dispatch kernel, next).
+The work lists and tables come from tt/slab/moe_work.py's spec: built on the device from the routing by the dispatch program
+(kernels/moe_dispatch.cpp, phase "D"; no host read, so it can be captured in the demo's slab trace), or on the host (`plan` + `upload`,
+slab_check's reference).
 
 ttnn APIs used (pinned tree): generic_op with ProgramDescriptor / KernelDescriptor / CBDescriptor / CBFormatDescriptor
 (ttnn/cpp/ttnn-nanobind/program_descriptors.cpp:325, :702-790; usage tests/ttnn/unit_tests/operations/debug/test_generic_op.py:17-135);
@@ -41,6 +42,10 @@ from .moe_plan import HIDDEN, INTER, TILE
 KDIR = Path(__file__).resolve().parent / "kernels"
 LIST_BYTES = W.LIST_WORDS * 4
 CHIPS = 4
+DISPATCH_TOKENS = 128              # tokens per dispatch worker (moe_dispatch.cpp kS)
+DISPATCH_CAP = 3072                # units the dispatch leader can hold per phase (worst case at 2048 rows: 384 phase A blocks x 8 roles)
+DISPATCH_SCRATCH = 160 * 1024      # the dispatch cores' scratch circular buffer (moe_dispatch.cpp: the leader's layout, 161,296 B at cap)
+STATUS_WORDS = 16                  # the dispatch status page: [status, gathered row tiles, 0, ...]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -55,7 +60,7 @@ class CbPlan:
     def of(mt_a: int, mt_b: int) -> "CbPlan":
         a = (LIST_BYTES + 2 * 20 * 2048 + mt_a * 80 * 2048 + 2 * L.W01_STRIP_TILES * L.TILE_BYTES + mt_a * 2048
              + mt_a * W.ROWS_WORDS * 4 + 1280 + 2 * 3 * 2048)
-        b = LIST_BYTES + mt_b * 20 * 2048 + 2 * L.W2_STRIP_TILES * L.TILE_BYTES + mt_b * W.ROWS_WORDS * 4 + 2 * 10 * 2048
+        b = LIST_BYTES + mt_b * 20 * 2048 + 2 * L.W2_STRIP_TILES * L.TILE_BYTES + 2 * 10 * 2048
         c = LIST_BYTES + 2 * 10 * 16 * 2048 + 32 * W.TOK_WORDS * 4 + 1024 + 16 * 2048 + 2 * 16 * 2048
         return CbPlan(a, b, c)
 
@@ -108,6 +113,7 @@ class SlabMoe:
         self.plans: list[W.ChipPlan] = []
         self.indices = self.scores = None
         self.x_rm = None
+        self.keep_x = True               # keep the last untilized x (slab_check's traces read it); the drop-in frees it after phase A
 
     # ---- host side: the plans and their images --------------------------------------------------------------------------------------
     def plan(self, indices, scores) -> list[W.ChipPlan]:
@@ -118,24 +124,39 @@ class SlabMoe:
         self.plans = [W.build(indices, scores, c, len(self.cores), self.rates, self.mt_a, self.mt_b) for c in range(self.chips)]
         return self.plans
 
-    def upload(self, plans: Sequence[W.ChipPlan] | None = None) -> None:
-        """The per-chip tables and lists as DRAM tensors (chip c's slice on chip c)."""
+    def _put(self, per_chip):
+        """Per-chip uint32 images (int64 words) -> one DRAM tensor, chip c's slice on chip c."""
         import torch
         ttnn = self.ttnn
+        host = _u32(torch.cat(per_chip, dim=0))
+        return ttnn.from_torch(host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))
+
+    def upload(self, plans: Sequence[W.ChipPlan] | None = None) -> None:
+        """The host-built tables and lists as the DRAM tensors the phases read (replacing the dispatch's)."""
         plans = list(plans or self.plans)
         for t in self.tables.values():
-            ttnn.deallocate(t)
-
-        def put(per_chip):
-            host = _u32(torch.cat(per_chip, dim=0))
-            return ttnn.from_torch(host, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=self.mesh,
-                                   memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0))
+            self.ttnn.deallocate(t)
         self.tables = {
-            "list_a": put([W.list_image(p.a, self.cores_padded) for p in plans]),
-            "list_b": put([W.list_image(p.b, self.cores_padded) for p in plans]),
-            "list_c": put([W.list_image(p.c, self.cores_padded) for p in plans]),
-            "rows": put([W.rows_image(p, self.tiles_max) for p in plans]),
-            "tok": put([W.tok_image(p) for p in plans]),
+            "list_a": self._put([W.list_image(p.a, self.cores_padded) for p in plans]),
+            "list_b": self._put([W.list_image(p.b, self.cores_padded) for p in plans]),
+            "list_c": self._put([W.list_image(p.c, self.cores_padded) for p in plans]),
+            "rows": self._put([W.rows_image(p, self.tiles_max) for p in plans]),
+            "tok": self._put([W.tok_image(p) for p in plans]),
+        }
+
+    def ensure_tables(self) -> None:
+        """The tables the dispatch writes, allocated (zeroed) once, before any trace capture."""
+        import torch
+        if "status" in self.tables:
+            return
+        for t in self.tables.values():
+            self.ttnn.deallocate(t)
+        z = lambda rows, words: [torch.zeros(rows, words, dtype=torch.int64) for _ in range(self.chips)]  # noqa: E731
+        self.tables = {
+            "list_a": self._put(z(self.cores_padded, W.LIST_WORDS)), "list_b": self._put(z(self.cores_padded, W.LIST_WORDS)),
+            "list_c": self._put(z(self.cores_padded, W.LIST_WORDS)), "rows": self._put(z(self.tiles_max, W.ROWS_WORDS)),
+            "tok": self._put(z(self.rows // TILE, TILE * W.TOK_WORDS)), "status": self._put(z(1, STATUS_WORDS)),
         }
 
     # ---- the programs -----------------------------------------------------------------------------------------------------------------
@@ -173,6 +194,48 @@ class SlabMoe:
             k("compute", cc, slots(), [], compute_named if compute_named is not None else named),
         ]
 
+    def program_dispatch(self, scores, indices):
+        """Phase 0: per chip a leader (logical core 0) and R / 128 workers (cores 1 ..), one data-movement kernel each (RISCV_0, NOC 0);
+        per-chip programs (the chip's index is a common runtime arg), as the resident builds them (tt/resident/qwen36_resident/model.py:
+        3391); NOC coordinates from mesh.worker_core_from_logical_core (model.py:1460)."""
+        ttnn = self.ttnn
+        workers = self.rows // DISPATCH_TOKENS
+        if self.rows % DISPATCH_TOKENS or not 1 <= workers <= 16:
+            raise ValueError(f"the dispatch takes 128 to 2048 rows in steps of 128, got {self.rows}")
+        cores = self.cores[: 1 + workers]
+        core_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
+        phys = [self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for x, y in cores]
+        rt = ttnn.RuntimeArgs()
+        for i, (x, y) in enumerate(cores):
+            rt[x][y] = [0, 0] if i == 0 else [1, i - 1]
+        named = [("cap", DISPATCH_CAP), ("mt_a", self.mt_a), ("mt_b", self.mt_b), ("list_bytes", LIST_BYTES), ("sem_reports", 0),
+                 ("sem_bases", 1)] + list(zip(("chip_bpns", "core_bpns", "a_tile_ns", "b_tile_ns", "unit_ns"), self.rates.words()))
+        t = self.tables
+        pd = ttnn.MeshProgramDescriptor()
+        for chip in range(self.chips):
+            common = [chip, self.rows, workers, phys[0].x, phys[0].y, indices.buffer_address(), scores.buffer_address(),
+                      t["rows"].buffer_address(), t["tok"].buffer_address(), t["list_a"].buffer_address(), t["list_b"].buffer_address(),
+                      t["list_c"].buffer_address(), t["status"].buffer_address(), len(self.cores)]
+            for p in phys[1:]:
+                common += [p.x, p.y]
+            kernel = ttnn.KernelDescriptor(
+                kernel_source=str(KDIR / "moe_dispatch.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=core_set, named_compile_time_args=named, runtime_args=rt, common_runtime_args=common,
+                config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default))
+            fmt = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=DISPATCH_SCRATCH)
+            cbs = [ttnn.CBDescriptor(total_size=DISPATCH_SCRATCH, core_ranges=core_set, format_descriptors=[fmt])]
+            sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in (0, 1)]
+            coord = ttnn.MeshCoordinate(0, chip)
+            pd[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(kernels=[kernel], semaphores=sems, cbs=cbs)
+        return pd
+
+    def dispatch(self, scores, indices) -> None:
+        """Enqueue phase 0 on the routing tensors ([1, 1, R, 10] ROW_MAJOR BF16 / UINT16 in DRAM, replicated)."""
+        self.ensure_tables()
+        t = self.tables
+        self.ttnn.generic_op([indices, scores, t["rows"], t["tok"], t["list_a"], t["list_b"], t["list_c"], t["status"]],
+                             self.program_dispatch(scores, indices))
+
     def _mesh_program(self, kernels, cbs):
         ttnn = self.ttnn
         program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
@@ -206,17 +269,16 @@ class SlabMoe:
         ttnn = self.ttnn
         named = [("mt_max", self.mt_b), ("list_bytes", LIST_BYTES), *self._banks(), *self._knobs("b")]
         common = {"reader": [self.tables["list_b"].buffer_address(), self.a.buffer_address(), w2.buffer_address()],
-                  "writer": [self.tables["rows"].buffer_address(), self.contrib.buffer_address()]}
+                  "writer": [self.contrib.buffer_address()]}
         cbs = [self._cb(0, ttnn.uint32, LIST_BYTES, 1), self._cb(1, ttnn.bfloat16, 2048, self.mt_b * 20),
-               self._cb(2, ttnn.bfloat4_b, L.TILE_BYTES, 2 * L.W2_STRIP_TILES), self._cb(3, ttnn.uint32, self.mt_b * W.ROWS_WORDS * 4, 1),
-               self._cb(16, ttnn.bfloat16, 2048, 2 * 10)]
+               self._cb(2, ttnn.bfloat4_b, L.TILE_BYTES, 2 * L.W2_STRIP_TILES), self._cb(16, ttnn.bfloat16, 2048, 2 * 10)]
         return self._mesh_program(self._kernels("b", named, common), cbs)
 
-    def program_c(self):
+    def program_c(self, partial=None):
         ttnn = self.ttnn
         named = [("list_bytes", LIST_BYTES)]
         common = {"reader": [self.tables["list_c"].buffer_address(), self.tables["tok"].buffer_address(), self.contrib.buffer_address()],
-                  "writer": [self.partial.buffer_address()]}
+                  "writer": [(self.partial if partial is None else partial).buffer_address()]}
         cbs = [self._cb(0, ttnn.uint32, LIST_BYTES, 1), self._cb(1, ttnn.bfloat16, 2048, 2 * 10 * 16),
                self._cb(2, ttnn.uint32, 32 * W.TOK_WORDS * 4 + 1024, 1), self._cb(3, ttnn.bfloat16, 2048, 16),
                self._cb(16, ttnn.bfloat16, 2048, 2 * 16)]
@@ -230,21 +292,28 @@ class SlabMoe:
         self.x_rm = ttnn.untilize(full_hidden, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         return self.x_rm
 
-    def run(self, full_hidden, w01, w2, phases: str = "XABC"):
-        """Enqueue the phases (X = the untilize) for the uploaded plans; returns the partial [1, 1, R, 2560] BF16 TILE (a persistent
-        buffer: the next call overwrites it). Only enqueues device work."""
+    def run(self, full_hidden, w01, w2, phases: str = "XABC", routing=None, out=None):
+        """Enqueue the phases (D = the dispatch from `routing` = (scores, indices), X = the untilize) on the tables (the dispatch's, or the
+        uploaded plans'); returns the partial [1, 1, R, 2560] BF16 TILE: `out` if given, else a persistent buffer the next call overwrites.
+        Only enqueues device work."""
         ttnn = self.ttnn
+        if "D" in phases:
+            self.dispatch(*routing)
         if not self.tables:
-            raise RuntimeError("upload() the plans before run()")
+            raise RuntimeError("dispatch or upload() the plans before run()")
         if "X" in phases or self.x_rm is None:
             self.untilize(full_hidden)
         if "A" in phases:
             ttnn.generic_op([self.x_rm, w01, self.tables["rows"], self.tables["list_a"], self.a], self.program_a(self.x_rm, w01))
+            if not self.keep_x:
+                ttnn.deallocate(self.x_rm)
+                self.x_rm = None
         if "B" in phases:
-            ttnn.generic_op([self.a, w2, self.tables["rows"], self.tables["list_b"], self.contrib], self.program_b(w2))
+            ttnn.generic_op([self.a, w2, self.tables["list_b"], self.contrib], self.program_b(w2))
+        partial = self.partial if out is None else out
         if "C" in phases:
-            ttnn.generic_op([self.contrib, self.tables["tok"], self.tables["list_c"], self.partial], self.program_c())
-        return self.partial
+            ttnn.generic_op([self.contrib, self.tables["tok"], self.tables["list_c"], partial], self.program_c(partial))
+        return partial
 
     def close(self) -> None:
         ttnn = self.ttnn
@@ -267,3 +336,27 @@ def routing_to_host(routing_scores, routing_indices):
     ind = ttnn.to_torch(ttnn.get_device_tensors(routing_indices)[0]).to(torch.int64) & 0xFFFF
     sc = ttnn.to_torch(ttnn.get_device_tensors(routing_scores)[0]).float()
     return ind.reshape(-1, ind.shape[-1]), sc.reshape(-1, sc.shape[-1])
+
+
+# ---- the drop-in (QWEN38_SLAB_MOE=slab.moe:routed_partial; the demo hook of tt/patches/p1-slab-moe) ------------------------------------------
+_SLABS: dict = {}
+
+
+def routed_partial(moe, full_hidden, routing, packed_w0_w1, packed_w2):
+    """A demo slab's routed partial from the slab MoE: dispatch, untilize, gate/up, down, combine, all enqueued on the device (the demo calls
+    it in the warm pass and while capturing the slab trace). One SlabMoe per mesh and slab rows holds the persistent scratch and tables,
+    built at the first call (the eager warm pass); the partial is a new tensor per call, which the demo frees as it frees its own."""
+    import importlib
+    import ttnn
+    rows = int(full_hidden.shape[2])
+    key = (id(moe.mesh_device), rows)
+    slab = _SLABS.get(key)
+    if slab is None:
+        bf4 = importlib.import_module("models.demos.blackhole.qwen38_flash_next.ttnn.bf4")
+        slab = SlabMoe(moe.mesh_device, rows, bf4.qualify_live_bf4_ring(moe.mesh_device))
+        slab.keep_x = False
+        slab.ensure_tables()
+        _SLABS[key] = slab
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, rows, HIDDEN]), ttnn.bfloat16, ttnn.TILE_LAYOUT, moe.mesh_device,
+                                         ttnn.DRAM_MEMORY_CONFIG)
+    return slab.run(full_hidden, packed_w0_w1, packed_w2, phases="DXABC", routing=(routing.scores, routing.indices), out=out)

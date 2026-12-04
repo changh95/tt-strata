@@ -143,7 +143,7 @@ def test_the_variants_restore_the_knobs_and_report_errors():
     class Moe:
         role_rot, probe, x_rm = True, 0, None
 
-        def run(self, x, w01, w2, phases):
+        def run(self, x, w01, w2, phases, routing=None):
             if self.probe == 2:
                 raise RuntimeError("no")
             runs.append((phases, self.role_rot, self.probe, mesh.allowed[-1]))
@@ -210,7 +210,8 @@ def test_the_calibrated_schedule_keeps_every_element():
     assert tm["A"]["max"] >= tm["A"]["mean"] and tm["B"]["max"] >= tm["B"]["mean"]
     ms = {"A": tm["A"]["max"] * W.TILE_MATMUL_FLOPS / 0.6e12 * 1e3, "B": tm["B"]["max"] * W.TILE_MATMUL_FLOPS / 0.5e12 * 1e3}
     rates = W.calibrated(W.Rates(), [plan], ms)
-    assert rates.a_tflops == pytest.approx(0.6, abs=1e-3) and rates.b_tflops == pytest.approx(0.5, abs=1e-3)
+    assert W.tflops(rates.a_tile_ns, 160) == pytest.approx(0.6, rel=1e-3) and W.tflops(rates.b_tile_ns, 200) == pytest.approx(0.5, rel=1e-3)
+    assert all(isinstance(v, int) for v in rates.words())
     cal = W.build(ind, sc.float(), 1, CORES, rates)
     W.check_cover(cal)
     assert [[u.words() for u in c] for c in cal.a] != [[u.words() for u in c] for c in plan.a]

@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """Device checks of the slab MoE (P1 RP1, docs/tt/prefill-rp1-slab-moe.md §7 and §11; tt/slab/moe.py and tt/slab/kernels/).
 
-    slab_check.py synthetic --out OUT.json [--experts 16] [--rows 2048] [--hot 600] [--reps 10] [--fidelity LoFi] [-- ENGINE OPTIONS]
-    slab_check.py moe       --out OUT.json [--layer 24] [--prompt-name code-review-4000-r0] [--reps 10] [--no-oracle] [-- ENGINE OPTIONS]
+    slab_check.py synthetic --out OUT.json [--experts 16] [--rows 2048] [--hot 600] [--reps 10] [--fidelity LoFi] [--dispatch device]
+                            [-- ENGINE OPTIONS]
+    slab_check.py moe       --out OUT.json [--layer 24] [--prompt-name code-review-4000-r0] [--reps 10] [--no-oracle] [--dispatch device]
+                            [-- ENGINE OPTIONS]
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
 tt/tools/thermal_log.py. ENGINE OPTIONS are the serving run-config's args: the mesh (and for `moe` the whole engine) opens as the engine
 opens it. Hang safety: the first run goes phase by phase, each synchronized under a host watchdog (STEP_BUDGET_S, JIT compiles included),
 and so does every timing trace; a step past its budget is named in the log and the process exits with HANG_EXIT (4), before the
 script's KILL timeout. The kernels themselves have no bounded waits (the circular-buffer waits of tt-metal's kernel API block).
+
+The tables and lists (--dispatch): built on the device from the routing by phase D (kernels/moe_dispatch.cpp) and compared word for word
+with the host builder's (`dispatch` in the report), or uploaded from the host (`host`). With the device dispatch, the timing has D in it.
 
 Program-cache misses (MissGuard): the serving engine forbids them once its warm pass is done. slab_check allows them while it compiles and
 warms its own programs, and runs every timed trace in the forbidden state, as the engine runs its traces.
@@ -183,15 +188,18 @@ def _time_trace(ttnn, mesh, call, reps: int, keep: list) -> float:
     return round(ms, 4)
 
 
-def time_ours(ttnn, mesh, moe, x, w01, w2, reps: int, log=print, guard: MissGuard | None = None, sets=("XABC", "X", "A", "B", "C")) -> dict:
+def time_ours(ttnn, mesh, moe, x, w01, w2, reps: int, log=print, guard: MissGuard | None = None, sets=None, routing=None) -> dict:
+    """ms per layer: the whole (D + X + A + B + C with the device dispatch on `routing`, else X + A + B + C) and each phase alone, or
+    the phase sets given."""
     out = {}
-    for phases in sets:
+    whole = "DXABC" if routing is not None else "XABC"
+    for phases in sets or (whole, *whole):
         keep: list = []
 
         def call(phases=phases):
-            moe.run(x, w01, w2, phases=phases)
+            moe.run(x, w01, w2, phases=phases, routing=routing)
             return moe.x_rm
-        out["total" if phases == "XABC" else phases] = time_trace(ttnn, mesh, call, reps, keep, log, f"the timing trace of {phases}", guard)
+        out["total" if phases == whole else phases] = time_trace(ttnn, mesh, call, reps, keep, log, f"the timing trace of {phases}", guard)
         del keep
     return out
 
@@ -217,10 +225,12 @@ def time_variants(ttnn, mesh, moe, x, w01, w2, reps: int, names, log=print, guar
     return out
 
 
-def calibrate(ttnn, mesh, moe, x, w01, w2, reps: int, ref: list, variants: dict, log=print, guard: MissGuard | None = None) -> dict:
-    """The schedule rebuilt with phase A's and B's compute rates as measured (moe_work.calibrated from the noreads probe), then timed.
+def calibrate(ttnn, mesh, moe, x, w01, w2, reps: int, ref: list, variants: dict, log=print, guard: MissGuard | None = None,
+              routing=None, mode: str = "host") -> dict:
+    """The schedule rebuilt with phase A's and B's compute costs as measured (moe_work.calibrated from the noreads probe), then timed.
     Its partial must equal the default schedule's bit for bit: a schedule only moves whole (row tile, role) pieces between cores, the
-    arithmetic of every element stays the same. The programs are the same (only the lists change), so nothing compiles."""
+    arithmetic of every element stays the same. Phases A, B and C are the same programs (only the lists change); with the device
+    dispatch the rates are its compile-time args, so phase D compiles again (misses allowed) and is checked against the host's lists."""
     import torch
     from slab import moe_work as W
     nr = variants.get("noreads", {})
@@ -228,23 +238,65 @@ def calibrate(ttnn, mesh, moe, x, w01, w2, reps: int, ref: list, variants: dict,
         return {"skipped": "no noreads timing"}
     try:
         moe.rates = W.calibrated(moe.rates, moe.plans, nr)
-        moe.plan(moe.indices, moe.scores)
-        moe.upload()
+        out = {"rates": dataclasses.asdict(moe.rates)}
+        out["dispatch"] = prepare(ttnn, mesh, moe, moe.indices, moe.scores, routing, mode, log)
         first_run(ttnn, mesh, moe, x, w01, w2, log, phases="ABC")
         got = per_chip(ttnn, moe.partial)
-        out = {"rates": dataclasses.asdict(moe.rates), "tile_matmuls": [W.tile_matmuls(p) for p in moe.plans],
-               "partial_equal_default": all(torch.equal(g, r) for g, r in zip(got, ref))}
-        out["ms"] = time_ours(ttnn, mesh, moe, x, w01, w2, reps, log, guard)
+        out["tile_matmuls"] = [W.tile_matmuls(p) for p in moe.plans]
+        out["partial_equal_default"] = all(torch.equal(g, r) for g, r in zip(got, ref))
+        out["ms"] = time_ours(ttnn, mesh, moe, x, w01, w2, reps, log, guard, routing=routing if mode == "device" else None)
     except Exception as e:                                           # noqa: BLE001
         out = {"error": f"{type(e).__name__}: {str(e)[:300]}"}
     log(json.dumps({"calibrated": out}))
     return out
 
 
+def prepare(ttnn, mesh, moe, ind, sc, routing, mode: str, log) -> dict:
+    """The tables and lists for the phases: the host's (plan + upload), or the device dispatch's on `routing` (scores, indices tensors),
+    compared word for word with the host's (the host plan is built either way: the mirror reads it)."""
+    moe.plan(ind, sc)
+    if mode == "host":
+        moe.upload()
+        return {"mode": "host"}
+    moe.ensure_tables()
+    with bounded("the dispatch (phase D) of the first run", STEP_BUDGET_S, log):
+        moe.dispatch(*routing)
+        ttnn.synchronize_device(mesh)
+    rep = dispatch_report(ttnn, moe)
+    log(json.dumps({"dispatch": rep}))
+    return rep
+
+
+def dispatch_report(ttnn, moe) -> dict:
+    """Per chip: the dispatch's status word and whether its rows entries (real rows), token table and list pages (each page's count and
+    units) equal the host builder's."""
+    import torch
+    from slab import moe_work as W
+    out = {"mode": "device", "status": [], "rows_equal": [], "tok_equal": [], "lists_equal": []}
+    u32 = lambda t, c: (one_chip(ttnn, t, c, torch.int64) & 0xFFFFFFFF)          # noqa: E731
+    for c, plan in enumerate(moe.plans):
+        st = u32(moe.tables["status"], c).reshape(-1)
+        out["status"].append([int(st[0]), int(st[1])])
+        rows = u32(moe.tables["rows"], c).reshape(-1, W.ROW_ENTRY_WORDS)
+        want = W.rows_image(plan, moe.tiles_max).reshape(-1, W.ROW_ENTRY_WORDS)
+        real = torch.tensor([t != W.PAD for t in plan.row_token] + [False] * (rows.shape[0] - len(plan.row_token)))
+        out["rows_equal"].append(bool(torch.equal(rows[real][:, :2], want[real][:, :2])))
+        out["tok_equal"].append(bool(torch.equal(u32(moe.tables["tok"], c).reshape(-1), W.tok_image(plan).reshape(-1))))
+        same = True
+        for name, per_core in (("list_a", plan.a), ("list_b", plan.b), ("list_c", plan.c)):
+            dev, host = u32(moe.tables[name], c), W.list_image(per_core, moe.cores_padded)
+            for i in range(len(moe.cores)):
+                n = 1 + (sum(len(u.words()) for u in per_core[i]) if per_core[i] else 0)
+                same &= bool(torch.equal(dev[i, :n], host[i, :n]))
+        out["lists_equal"].append(same)
+    out["equal"] = all(out["rows_equal"]) and all(out["tok_equal"]) and all(out["lists_equal"]) and all(s[0] == 1 for s in out["status"])
+    return out
+
+
 def phase_rates(chips: list[dict], ms: dict) -> dict:
     """Achieved DRAM GB/s per phase: the busiest chip's bytes (moe_work.summary) over the measured time of the whole mesh."""
     out = {}
-    for ph in ("X", "A", "B", "C"):
+    for ph in ("X", "A", "B", "C"):                  # (phase D, the dispatch, moves a few MB: not rated)
         mb = max((c["plan"][ph]["mb"] for c in chips if "plan" in c), default=0.0)
         if ms.get(ph):
             out[ph] = {"mb": mb, "ms": ms[ph], "gbps": round(mb / ms[ph], 1)}
@@ -402,6 +454,7 @@ def variant_names(ns) -> list[str]:
 def run_synthetic(ns, ens, log) -> dict:
     import paths
     import prefill_probe
+    import torch
     if str(paths.TT_METAL) not in sys.path:
         sys.path.insert(0, str(paths.TT_METAL))
     from slab.moe import SlabMoe
@@ -422,8 +475,17 @@ def run_synthetic(ns, ens, log) -> dict:
         moe = SlabMoe(mesh, ns.rows, ring, fidelity=ns.fidelity, mt_a=ns.mt_a, cores=ns.cores)
         report["cb_bytes"] = dataclasses.asdict(moe.cb)
         report["knobs"] = {"role_rot": moe.role_rot, "score_comp": moe.score_comp, **model_settings(moe)}
-        moe.plan(ind, sc.float())
-        moe.upload()
+        rep_rm = ttnn.ROW_MAJOR_LAYOUT
+        # the routing as the demo hands it over: ROW_MAJOR [1, 1, R, 10], ids UINT16 (typecast on the device as ttnn/moe.py:876-879 does)
+        it32 = ttnn.from_torch(ind.reshape(1, 1, ns.rows, 10).to(torch.int32), dtype=ttnn.uint32, layout=rep_rm, device=mesh,
+                               memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        it = ttnn.typecast(it32, ttnn.uint16, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        ttnn.deallocate(it32)
+        st = ttnn.from_torch(sc.reshape(1, 1, ns.rows, 10), dtype=ttnn.bfloat16, layout=rep_rm, device=mesh,
+                             memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        routing = (st, it)
+        dispatch_routing = routing if ns.dispatch == "device" else None
+        report["dispatch"] = prepare(ttnn, mesh, moe, ind, sc.float(), routing, ns.dispatch, log)
         report["first_run_s"] = first_run(ttnn, mesh, moe, xt, w01, w2, log)
         dev = per_chip(ttnn, moe.partial)
         report["chips"] = []
@@ -437,12 +499,12 @@ def run_synthetic(ns, ens, log) -> dict:
         report["verdict_kernels"] = verdict(report["chips"], "partial_vs_mirror", pcc=0.999, rel=0.05)
         report["verdict_model"] = verdict(report["chips"], "partial_vs_model", pcc=MODEL_PCC, rel=MODEL_REL)
         report["verdict_vs_oracle"] = verdict(report["chips"], "partial_vs_oracle")
-        report["ms"] = time_ours(ttnn, mesh, moe, xt, w01, w2, ns.reps, log, guard)
+        report["ms"] = time_ours(ttnn, mesh, moe, xt, w01, w2, ns.reps, log, guard, routing=dispatch_routing)
         report["gbps"] = phase_rates(report["chips"], report["ms"])
         log(json.dumps({"ms": report["ms"], "gbps": report["gbps"]}))
         report["ms_variants"] = time_variants(ttnn, mesh, moe, xt, w01, w2, ns.reps, variant_names(ns), log, guard)
         report["bounds"] = bounds(report["ms"], report["ms_variants"])
-        report["calibrated"] = calibrate(ttnn, mesh, moe, xt, w01, w2, ns.reps, dev, report["ms_variants"], log, guard)
+        report["calibrated"] = calibrate(ttnn, mesh, moe, xt, w01, w2, ns.reps, dev, report["ms_variants"], log, guard, routing, ns.dispatch)
         moe.close()
     finally:
         if guard is not None:
@@ -529,8 +591,9 @@ def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe
     moe = SlabMoe(mesh, ns.rows, ring, fidelity=ns.fidelity, mt_a=ns.mt_a, cores=ns.cores)
     report["cb_bytes"] = dataclasses.asdict(moe.cb)
     report["knobs"] = {"role_rot": moe.role_rot, "score_comp": moe.score_comp, **model_settings(moe)}
-    moe.plan(ind, sc)
-    moe.upload()
+    tap_routing = (tap["scores"], tap["indices"])
+    dispatch_routing = tap_routing if ns.dispatch == "device" else None
+    report["dispatch"] = prepare(ttnn, mesh, moe, ind, sc, tap_routing, ns.dispatch, log)
     report["first_run_s"] = first_run(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], log)
     dev = per_chip(ttnn, moe.partial)
     report["chips"], oracles = [], []
@@ -555,7 +618,7 @@ def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe
             moe.score_comp = True
             first_run(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], log, phases="ABC")
     del oracles
-    report["ms"] = {"ours": time_ours(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, log, guard)}
+    report["ms"] = {"ours": time_ours(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, log, guard, routing=dispatch_routing)}
     keep: list = []
     report["ms"]["demo"] = time_trace(
         ttnn, mesh, lambda: tap["moe"]._routed_partial_stream(tap["x"], routing, tap["w01"], tap["w2"]),
@@ -567,19 +630,19 @@ def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe
     log(json.dumps({"ms": report["ms"], "gbps": report["gbps"]}))
     report["ms_variants"] = time_variants(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, variant_names(ns), log, guard)
     report["bounds"] = bounds(report["ms"]["ours"], report["ms_variants"])
-    report["calibrated"] = calibrate(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, dev, report["ms_variants"], log, guard)
+    report["calibrated"] = calibrate(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, dev, report["ms_variants"], log, guard,
+                                     tap_routing, ns.dispatch)
     moe.close()
     # other x row-block sizes of phase A (fewer weight re-reads for hot experts, more L1): agreement with the demo and time
     for mt in [int(v) for v in ns.also_mt_a.split(",") if v]:
         other = SlabMoe(mesh, ns.rows, ring, fidelity=ns.fidelity, mt_a=mt, cores=ns.cores)
         row: dict = {"cb_bytes": dataclasses.asdict(other.cb)}
         try:
-            other.plan(ind, sc)
-            other.upload()
+            row["dispatch"] = prepare(ttnn, mesh, other, ind, sc, tap_routing, ns.dispatch, log)
             row["first_run_s"] = first_run(ttnn, mesh, other, tap["x"], tap["w01"], tap["w2"], log)
             got = per_chip(ttnn, other.partial)
             row["vs_demo"] = [stats(g.reshape(ns.rows, HIDDEN), d.reshape(ns.rows, HIDDEN)) for g, d in zip(got, demo)]
-            row["ms"] = time_ours(ttnn, mesh, other, tap["x"], tap["w01"], tap["w2"], ns.reps, log, guard)
+            row["ms"] = time_ours(ttnn, mesh, other, tap["x"], tap["w01"], tap["w2"], ns.reps, log, guard, routing=dispatch_routing)
         except Exception as e:                                   # noqa: BLE001  (e.g. the circular buffers do not fit: reported)
             row["error"] = f"{type(e).__name__}: {str(e)[:400]}"
         other.close()
@@ -605,6 +668,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--prompt-name", default="code-review-4000-r0")
     ap.add_argument("--no-oracle", action="store_true", help="moe: skip the float32 oracle and the model (reads back the layer's experts)")
     ap.add_argument("--also-mt-a", default="4", help="moe: other --mt-a values to check against the demo and time after the main check")
+    ap.add_argument("--dispatch", default="device", choices=("device", "host"),
+                    help="the tables and lists: built on the device from the routing (compared with the host's), or uploaded from the host")
     ap.add_argument("--variants", default=",".join(VARIANTS), help=f"phase A and B timing variants after the main timing ({', '.join(VARIANTS)}; empty: none)")
     ns = ap.parse_args(own)
     ns.engine_argv = engine_argv
@@ -624,7 +689,7 @@ def main(argv: list[str]) -> int:
     else:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
-    summary = {k: report.get(k) for k in ("verdict_kernels", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
+    summary = {k: report.get(k) for k in ("dispatch", "verdict_kernels", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)

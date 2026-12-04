@@ -66,17 +66,19 @@ def test_images_hold_what_the_kernels_read():
     x, ind, sc, experts, chip = case(rows=128)
     plan = W.build(ind, sc.float(), chip, CORES)
     rows = W.rows_image(plan, W.tiles_bound(plan.rows))
-    assert rows.shape == (W.tiles_bound(128), 64)
-    for g in range(plan.tiles):
-        for r in range(32):
-            t = int(rows[g, r])
-            if t == W.PAD:
-                assert plan.row_token[g * 32 + r] == W.PAD and int(rows[g, 32 + r]) == 0
-            else:
-                e = next(e for e, g0 in plan.first_tile.items() if g0 <= g < g0 + -(-len(plan.experts[e].tokens) // 32))
-                k = [int(v) for v in ind[t]].index(chip * 128 + e)
-                assert int(rows[g, 32 + r]) == int(sc[t, k].view(torch.int16)) & 0xFFFF
-    assert (rows[plan.tiles:, :32] == W.PAD).all()
+    assert rows.shape == (W.tiles_bound(128), 128)
+    entries = rows.reshape(-1, 4)
+    for p in range(plan.tiles * 32):
+        t, bits = int(entries[p, 0]), int(entries[p, 1])
+        assert int(entries[p, 2]) == int(entries[p, 3]) == 0
+        if t == W.PAD:
+            assert plan.row_token[p] == W.PAD and bits == 0
+        else:
+            g = p // 32
+            e = next(e for e, g0 in plan.first_tile.items() if g0 <= g < g0 + -(-len(plan.experts[e].tokens) // 32))
+            k = [int(v) for v in ind[t]].index(chip * 128 + e)
+            assert bits == int(sc[t, k].view(torch.int16)) & 0xFFFF
+    assert (entries[plan.tiles * 32:, 0] == W.PAD).all()
     tok = W.tok_image(plan).reshape(128, 16)
     for t in range(128):
         n = int(tok[t, 0])
@@ -86,7 +88,7 @@ def test_images_hold_what_the_kernels_read():
     lst = W.list_image(plan.a, 112)
     for i, units in enumerate(plan.a):
         assert int(lst[i, 0]) == len(units)
-        assert lst[i, 1: 1 + 5 * len(units)].tolist() == [w for u in units for w in u.words()]
+        assert lst[i, 1: 1 + W.UNIT_WORDS["A"] * len(units)].tolist() == [w for u in units for w in u.words()]
     assert (lst[CORES:] == 0).all()
 
 
