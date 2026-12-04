@@ -621,6 +621,11 @@ C. The watchdog named it and the chips were reset.
 - `slab_check --knobs k=v:k=v` sets the knobs for a run; a variant of C's knobs is timed in phase C too; each variant's first run is
   named in the log before it starts. With the device dispatch, the phases do not run when its lists differ from the host's.
 
+**The principle** (for every kernel of ours, the resident engine's included, and for DeepSeek): in dedicated-NOC mode, a RISC-V's
+count is synced only for its kernel's own NOC. So any wait on traffic over the other NOC goes per transaction id, with an id no
+other kernel on the core uses, reset at start and put back to 0 at the end. A plain barrier is only for the kernel's own NOC, and only
+while no other kernel on the core issues the same kind of request (reads or writes) on that NOC.
+
 **The next device run** (`probes/p1/rp1/rp1-blocks2.sh`), each step phase by phase under the watchdog, stopping at the first failure:
 1. synthetic, host lists, every write on one NOC (`--knobs wr_noc2=0`), C on one NOC: the sanity check of the new build and of the
    blocks.
