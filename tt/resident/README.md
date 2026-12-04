@@ -42,3 +42,24 @@ per step (a step without one crashes on the host).
   layouts are about equal; pick the simpler one when R2's kernels are written.
 - R4 (QSA) is close to the 27B's gated attention (24 query heads, head 256, partial rotary 0.25, sigmoid output gate); the differences are 2 KV
   heads (one per chip pair) and the indexer that picks 2,048 of the past tokens beyond 2,048.
+
+## Two-NOC waits in the resident kernels (2026-12-04)
+The principle (`docs/tt/prefill-rp1-slab-moe.md`): in dedicated-NOC mode the firmware syncs a RISC-V's NOC counts only for its kernel's own NOC
+(`ncrisck.cc:60-62`, `brisck.cc:66-68`), and a plain barrier compares the core's NOC counter with the RISC-V's own count
+(`noc_nonblocking_api.h:599-600, 729-751`). So a wait on traffic over the other NOC goes per transaction id. A plain barrier on the own NOC is
+right only while no other kernel on the core issues that kind of request (reads, writes, atomics) there.
+
+The exception the principle allows: a plain barrier on the other NOC is safe when the kernel syncs that NOC's counts itself
+(`noc_local_state_init(that NOC)`) at its start, before its first request there, and the other kernel on the core issues no request of the
+barrier's kind on that NOC for the whole launch. Three kernels use it, and each was checked:
+- `attn_worker_reader.cpp` (NCRISC, NOC 1), the chunk workers' two-NOC KV reads: the sync at `:390-394`; the plain NOC 0 barriers only under
+  `if (dual)`; the sparse tiles on transaction ids 1..3, put back to 0 after. On a chunk worker the writer (BRISC, NOC 0) issues no reads; its
+  reads are the tail core's (`attn_worker_writer.cpp:107-116, 456-462`), whose reader is not dual.
+- `mlp_hub.cpp` (BRISC, NOC 0), half of x multicast over NOC 1: the sync at `:732-734`, the barrier at `:952-954`. No other data-movement kernel
+  runs on the hub core.
+- `attn_worker_writer.cpp`, the deferred write-back over NOC 1 (`kDeferWb`, attn_pipe): the sync at `:156-158`; the tail reader issues no
+  writes. Off in serving (attn_pipe 0).
+
+The streamer reader reads its weights over both NOCs and waits on NOC 1 per transaction id only (ids 1..3, the MoE's below 8, the router's 8).
+`tt/resident/noc_rules.py` checks every resident kernel source for these rules, per core role (`tt/tests/test_resident_noc_rules.py`); a new
+exception needs a review and an entry there.
