@@ -237,5 +237,90 @@
    "against queue137 (dispatch v2, rows layout, wr_noc2 off): D 0.179 -> 0.236 (C's lists: 512 role units instead of 320), A 0.984 -> 0.943, B 0.574 -> 0.523, C 0.161 -> 0.160",
    "the blocks did not lower B's write cost: B 0.523 against 0.482 with the rows layout and wr_noc2 (queue136), and 0.618 against 0.569 with one NOC; full - probe 16 is 0.168 ms (0.144 before)"
   ]
+ },
+ "dropin_serving": {
+  "what": "the slab MoE as the serving drop-in (ef9801ed, --prefill-moe slab) on the serving config (resident-mtp, KCB 40, 131K), HEAD with lever 1; queue142 (rp1-dropin.sh, BASELINE=1) and queue145 (records, Ref A', G7)",
+  "smoke": "rp1d-smoke: start (READY in 390 s; hook calls 1,764; forms 512 / 1024 / 2048), bitexact, stop, quit ok; the old records' replay 11/13 (report: the prompt state changes)",
+  "speed_slab": {
+   "code-review-1000-r0": [
+    1997.6,
+    149.11,
+    105,
+    150
+   ],
+   "code-review-1000-r1": [
+    1973.9,
+    148.41,
+    107,
+    149
+   ],
+   "code-review-4000-r0": [
+    2689.8,
+    132.79,
+    100,
+    155
+   ],
+   "code-review-4000-r1": [
+    2703.1,
+    138.09,
+    107,
+    148
+   ],
+   "code-review-32000-r0": [
+    3008.6,
+    137.32,
+    112,
+    144
+   ],
+   "code-review-32000-r1": [
+    3003.5,
+    141.58,
+    115,
+    140
+   ]
+  },
+  "speed_base_same_build": {
+   "code-review-1000-r0": [
+    1616.8,
+    151.23,
+    108,
+    147
+   ],
+   "code-review-1000-r1": [
+    1622.6,
+    148.78,
+    106,
+    149
+   ],
+   "code-review-4000-r0": [
+    2064.5,
+    140.93,
+    109,
+    146
+   ],
+   "code-review-4000-r1": [
+    2070.8,
+    148.61,
+    117,
+    138
+   ],
+   "code-review-32000-r0": [
+    2255.4,
+    134.89,
+    107,
+    148
+   ],
+   "code-review-32000-r1": [
+    2260.0,
+    144.39,
+    118,
+    137
+   ]
+  },
+  "speed_reading": "prompt 1,616 / 1,623 -> 1,998 / 1,974 (1K), 2,065 / 2,071 -> 2,690 / 2,703 (4K), 2,255 / 2,260 -> 3,009 / 3,004 (32K): +23% / +30% / +33%; output per step unchanged (decode untouched); the generated texts differ from the first tokens on (the prompt state changes), so the drafts accepted differ per stream (646 against 665 over the six streams)",
+  "records": "pack-q2_0-resident-mtp-slabmoe-greedy-records.jsonl: 13 streams, --repeat 2 identical; Ref A' pass, gate_exact, 10 hard mismatches (the demo-prefill resident-mtp records: 11), 21 near ties (27)",
+  "G7": "GSM8K first 50 through the slab config: 50/50",
+  "decision": "the lead (the owner delegated the drop-in's timing, 2026-12-04): make_run_config's default is --prefill-moe slab where the slab path's own records exist",
+  "raw": "strata-data/probes/p1/{rp1/rp1-dropin.log, rp1d-smoke, rp1d-speed, rp1d-base, records-slabmoe-cpu.log, g7-slabmoe.*}, strata-data/ref/pack-q2_0-resident-mtp-slabmoe-records/"
  }
 }

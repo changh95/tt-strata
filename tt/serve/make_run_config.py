@@ -158,9 +158,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--demo-levers", choices=("on", "off"), help="the demo's prefill switches (DEMO_LEVERS); default on with the patched tree, "
                                                                  "off with the pinned tree (it has none of them)")
     p.add_argument("--prefill-event-rows", type=int, help="prefill rows between host syncs (engine default 32; 0 = the demo's cadence)")
-    p.add_argument("--prefill-moe", choices=("demo", "slab"), default="demo",
-                   help="the routed experts of the prefill slabs: the demo's (default) or tt-strata's slab MoE (P1 RP1; needs the patched tree with "
-                        "tt/patches/p1-slab-moe); with slab the replay records are the slab path's own when made, else reported only")
+    p.add_argument("--prefill-moe", choices=("demo", "slab"), default=None,
+                   help="the routed experts of the prefill slabs: the demo's or tt-strata's slab MoE (P1 RP1; needs the patched tree with "
+                        "tt/patches/p1-slab-moe); with slab the replay records are the slab path's own when made, else reported only; "
+                        "default slab where the slab path's own records exist for the decode in use (2026-12-04: G7 50/50, Ref A' 10 hard "
+                        "misses against 11, prompt +23-33%), else demo")
     p.add_argument("--pack", default=str(DEFAULT_PACK) if DEFAULT_PACK.is_dir() else None,
                    help="directory of a Strata pack's GGUF shards (the weights; the checkpoint stays for MTP); default: Strata's recommended pack "
                         "(owner 2026-12-02) when it is on disk; 'none' = the original checkpoint")
@@ -188,6 +190,9 @@ def main(argv: list[str] | None = None) -> int:
             ns.decode = "resident" if ns.resident_kcb_kb is not None or (checked and ns.mtp is None) else "demo"
     if ns.decode == "resident-mtp" and ns.resident_kcb_kb is None:
         ns.resident_kcb_kb = RESIDENT_MTP_KCB_KB
+    if ns.prefill_moe is None:                # the slab MoE where it has been checked with its own records (the lead, 2026-12-04, delegated by the owner)
+        slab_checked = bool(ns.tt_metal and ns.pack) and pack_records_default(ns.pack_tier, decode=ns.decode, prefill_moe="slab") is not None
+        ns.prefill_moe = "slab" if slab_checked and not ns.replay_records else "demo"
     if ns.prefill_moe == "slab":
         if not ns.tt_metal:
             p.error("--prefill-moe slab needs the patched tree (the demo hook of tt/patches/p1-slab-moe)")
