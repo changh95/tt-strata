@@ -100,3 +100,22 @@ def test_the_template_prefers_the_same_named_args(tmp_path, monkeypatch, named, 
     monkeypatch.setenv("RESIDENT_KS_BUILD_KEY", "1")
     got = K.newest("*/kernels/k/*/chlkc_descriptors.h", named)
     assert got.read_text() == expect
+
+
+def test_the_tpot_variants():
+    """--program tpot --rows 1,2 --timeline both: the four models r2_check tpot builds (rows 1 / 2, with and without the timeline)"""
+    import kernel_size as K
+    assert K.tpot_variants("1,2", "both") == [(1, False), (1, True), (2, False), (2, True)]
+    assert K.tpot_variants("2", "on") == [(2, True)] and K.tpot_variants("1", "off") == [(1, False)]
+    with pytest.raises(AssertionError):
+        K.tpot_variants("3", "off")
+
+
+def test_the_engines_build_their_models_through_the_sizing_helpers():
+    """kernel_size --program fed / r6 builds the engine's models with the engine's own constructors (r7_engine.fed_pair,
+    r6_engine.r6_model): the engines must keep calling them"""
+    import re
+    root = Path(__file__).resolve().parents[1] / "resident"
+    build = lambda f: re.split(r"\n    def ", (root / f).read_text().split("    def _build", 1)[1], maxsplit=1)[0]  # noqa: E731 (its body)
+    assert "fed_pair(" in build("r7_engine.py") and "ResidentModel(" not in build("r7_engine.py")
+    assert "r6_model(" in build("r6_engine.py") and "ResidentModel(" not in build("r6_engine.py")

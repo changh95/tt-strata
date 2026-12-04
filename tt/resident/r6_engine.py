@@ -177,7 +177,7 @@ class ResidentDecode:
         import ple_host
         import r6_handoff as H
         import qwen36_resident.model as RM
-        from qwen36_resident.model import Dims, ResidentModel, State
+        from qwen36_resident.model import Dims
         if os.environ.get("RESIDENT_MODEL") != "flashnext" or not RM.QSA_INPLACE:
             raise RuntimeError("R6: RESIDENT_MODEL=flashnext and RESIDENT_QSA_INPLACE=1 before the resident is imported")
         t0 = time.time()
@@ -202,13 +202,10 @@ class ResidentDecode:
         # the QSA caches: the demo's, one (KV rows, compressed keys, raw-key ring) per QSA layer, in place
         self.qsa = _by_layer(view.qsa, self.qsa_l, "QSA caches")
         self.C = int(view.allocated_context)
-        st = State(d, len(loaded["w"]["gdn"]), len(loaded["w"]["attn"]), 0, self.C, zero=True, kv=False)
-        hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"])
         t1 = time.time()
-        self.model = m = ResidentModel(self.mesh, d, loaded["w"], st, layers, INTERVAL, moe=moe, lm_head=True, hc=hc,
-                                       qsa_ext=[(q[1], q[2], q[3]) for q in self.qsa], cand_lists=True, l1_pack=True)
+        self.model, self.state = r6_model(self.mesh, d, loaded, moe, [(q[1], q[2], q[3]) for q in self.qsa], self.C, layers)
+        m = self.model
         secs["model_build"] = time.time() - t1
-        self.state = st
         # the host feed: the exact fast PLE lookup (ple_host, R5.3), the embedding rows (memoized)
         self.ple = ple_host.PLEHostLookup(view.pack, ngram_spec(), EOS)
         if os.environ.get("RESIDENT_PLE_RAM", "1") == "1":  # (the n-gram table in this process's memory: no page-cache miss per token)
@@ -393,3 +390,16 @@ class ResidentDecode:
         return dict(state=torch.as_tensor(state).reshape(n, -1), hist=torch.as_tensor(img["hist"]).reshape(n, -1),
                     ple_ring=img["ple_ring"].reshape(n, -1),
                     token=ttnn.to_torch(ts, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh, dim=0)).reshape(n, -1)[0])
+
+
+def r6_model(mesh, d, loaded, moe, qsa_ext, C, layers=LAYERS):
+    """the engine's R6 model (ResidentDecode._build; tt/resident/kernel_size.py --program r6 builds the same on the fake mesh to size its
+    programs): the 48-layer 1-row model on the demo's QSA caches (qsa_ext, one (KV rows, compressed keys, raw-key ring) per QSA layer),
+    the MoE moe, the host sampler's candidate lists, the L1 arena. Returns (model, its State), made in the order the engine always made
+    them. (Below the class: test_r6_engine executes the helpers above the class on their own, without LAYERS.)"""
+    from qwen36_resident.model import ResidentModel, State
+    st = State(d, len(loaded["w"]["gdn"]), len(loaded["w"]["attn"]), 0, C, zero=True, kv=False)
+    hc = dict(grs=loaded["grs"], final=loaded["final"], ple=loaded["ple"])
+    m = ResidentModel(mesh, d, loaded["w"], st, layers, INTERVAL, moe=moe, lm_head=True, hc=hc, qsa_ext=list(qsa_ext), cand_lists=True,
+                      l1_pack=True)
+    return m, st

@@ -1057,6 +1057,11 @@ FORCE_INLINE void hc_row_add(uint32_t i0, uint32_t i1, uint32_t o) {
         VectorMode::R)));
 }
 
+// (P1 R7: an out-of-line hc_row_mul for hc_post_rows' W_b loop. Inlined there, GCC hoisted one of the functor address's lui's away from
+// its addi, which tt-metal's loader rejects — each LO12 pairs with the nearest earlier HI20 of its symbol, tt_elffile.cpp:900-955; seen
+// in r2_check timing's 2-row R1 build, trisc1. The same operations.)
+__attribute__((noinline)) void hc_row_mul_ool(uint32_t i0, uint32_t i1, uint32_t o) { hc_row_mul(i0, i1, o); }
+
 // the same over faces 0 and 1 whole (rows 0..15: the post-op's 32 x 32 S and O tiles use rows 0..10 of them)
 FORCE_INLINE void hc_face_add(uint32_t i0, uint32_t i1, uint32_t o) {
     MATH((SFPU_BINARY_CALL(
@@ -1592,9 +1597,9 @@ __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, ui
             }
             mul_binary_tile_init();
             for (uint32_t k = 0; k < kWPass; k++) {
-                hc_row_mul(kWD * k + 1, kWD * k + 2, kWD * k + 1);
+                hc_row_mul_ool(kWD * k + 1, kWD * k + 2, kWD * k + 1);
                 if (!(stage == 2 && b0 + k == 0)) {
-                    hc_row_mul(kWD * k + 1, kWD * k, kWD * k + 1);
+                    hc_row_mul_ool(kWD * k + 1, kWD * k, kWD * k + 1);
                 }
             }
             tile_regs_commit();

@@ -7,6 +7,7 @@ program.cpp:555-592), and the loadable sections are summed per processor (tt-met
 
     TT_VISIBLE_DEVICES= RESIDENT_MODEL=flashnext python -m kernel_size [--configs d1-identity,timing-hc-48,router-hc-48,...]
     TT_VISIBLE_DEVICES= python -m kernel_size --program fed --kcb 40 [--groups all] [--alt-kernels DIR] [--out F.json]
+    TT_VISIBLE_DEVICES= python -m kernel_size --program r6 --kcb 32 | --program tpot --kcb 48 --rows 1,2 --timeline both --context 33792
 
 --program fed (P1 R7, calibrated on the device's TT_FATAL): the engine's resident-mtp pair (r7_engine.fed_pair, the engine's environment,
 engine_resident.resident_env) on the fake mesh, and every chip's program sized as tt-metal sizes it before a launch (program.cpp:3794-3874):
@@ -375,14 +376,12 @@ def build_cached(kernel: dict, work: Path, cache: Path) -> dict:
     return out
 
 
-def fed_pair_fake(mesh, C: int, layers: int, pack: str, tier: str, log=print):
-    """the engine's resident-mtp pair (r7_engine.fed_pair, as ResidentSpecDecode._build calls it) on the fake mesh: the pack's weights,
-    the demo's tensors (routed experts, QSA caches of `C` rows) as zeroed fakes of their layouts, the T_E and embedding tables"""
+def _fake_inputs(mesh, C: int, layers: int, pack: str, tier: str, log=print):
+    """the engine models' inputs on the fake mesh: the pack's weights, the demo's tensors (routed experts, QSA caches of `C` rows: the
+    layer ones and the MTP layer's) as zeroed fakes of their layouts"""
     import ttnn
     import flashnext as F
     import fn_moe as M
-    import fn_mtp
-    import r7_engine
     from r3_check import router_inputs
     from r6_engine import qsa_layers
     from qwen36_resident.model import Dims
@@ -394,8 +393,15 @@ def fed_pair_fake(mesh, C: int, layers: int, pack: str, tier: str, log=print):
     qsa = lambda: (ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, C, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, dram),  # noqa: E731
                    ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, C // 4 + 32, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, dram),
                    ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, 32, 128]), ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, dram))
-    qsa_ext = [qsa() for _ in qsa_layers(layers)]
-    mtp_qsa = qsa()
+    return d, src, loaded, moe, [qsa() for _ in qsa_layers(layers)], qsa()
+
+
+def fed_pair_fake(mesh, C: int, layers: int, pack: str, tier: str, log=print):
+    """the engine's resident-mtp pair (r7_engine.fed_pair, as ResidentSpecDecode._build calls it) on the fake mesh, with the T_E and
+    embedding tables"""
+    import fn_mtp
+    import r7_engine
+    d, src, loaded, moe, qsa_ext, mtp_qsa = _fake_inputs(mesh, C, layers, pack, tier, log)
     fw = fn_mtp.fusion_weights(fn_mtp.MtpSource())
     te_q = fn_mtp.quarter_table(mesh, fn_mtp.te_table(src, fw, tier, log=log))
     emb_q = fn_mtp.quarter_table(mesh, fn_mtp.embed_table(src))
@@ -403,8 +409,45 @@ def fed_pair_fake(mesh, C: int, layers: int, pack: str, tier: str, log=print):
     return main, draft
 
 
+def r6_fake(mesh, C: int, layers: int, pack: str, tier: str, log=print):
+    """the engine's R6 model (r6_engine.r6_model, as ResidentDecode._build calls it) on the fake mesh"""
+    import r6_engine
+    d, _, loaded, moe, qsa_ext, _ = _fake_inputs(mesh, C, layers, pack, tier, log)
+    return r6_engine.r6_model(mesh, d, loaded, moe, qsa_ext, C, layers)[0]
+
+
+def tpot_variants(rows: str, timeline: str) -> list:
+    """--program tpot's models: [(rows, timeline)] for --rows "1,2" and --timeline off | on | both"""
+    ts = {"off": (False,), "on": (True,), "both": (False, True)}[timeline]
+    out = [(int(r), t) for r in str(rows).split(",") for t in ts]
+    assert out and all(r in (1, 2) for r, _ in out), f"--rows {rows}: 1 and / or 2"
+    return out
+
+
+def tpot_fake(mesh, variants: list, layers: int, pack: str, tier: str, max_pos: int) -> dict:
+    """r2_check tpot's models (r5_model: the pack's weights, the routed experts zeroed; rows 2 the verify of 2 rows) on the fake mesh, one
+    per (rows, timeline) of variants, the pack loaded once: {"tpot-r<rows>[-ts]": model}"""
+    import r2_check
+    import flashnext as F
+    out, loaded = {}, None
+    start = (mesh.dram_next, getattr(mesh, "l1_low", None))
+    for rows, timeline in variants:
+        # (each model as its own process builds it: the fake allocators from the start — four models' routed experts would pass 4 GB of
+        # a bank's addresses, which a 32-bit runtime arg cannot hold)
+        mesh.dram_next = start[0]
+        if start[1] is None:
+            mesh.__dict__.pop("l1_low", None)
+        else:
+            mesh.l1_low = start[1]
+        ns = argparse.Namespace(pack=pack, tier=tier, n_layers=layers, vocab=F.VOCAB, start_pos=0, max_pos=max_pos, timeline=timeline, fake=True)
+        m, _, loaded = r2_check.r5_model(mesh, ns, loaded=loaded, fake_routed=True, verify=rows == 2)
+        out[f"tpot-r{rows}" + ("-ts" if timeline else "")] = m
+    return out
+
+
 def program_main(ns) -> int:
-    """--program fed: every chip's program of the engine's resident-mtp pair against the kernel config buffer at --kcb"""
+    """--program fed | r6 | tpot: every chip's program of the engine's resident-mtp pair, of its R6 model, or of r2_check tpot's model
+    (--rows, --timeline), against the kernel config buffer at --kcb"""
     import tempfile
     budget = KCB_BASE + ns.kcb * 1024
     work = Path(ns.keep or tempfile.mkdtemp(prefix="kernel-size-"))
@@ -414,14 +457,26 @@ def program_main(ns) -> int:
     else:
         sys.path.insert(0, str(HERE.parent / "engine"))
         import engine_resident
-        os.environ.update(engine_resident.resident_env(ns.kcb, {}, mode="resident-mtp"))
+        if ns.program in ("fed", "r6"):  # (the engine's environment: --decode resident-mtp / resident)
+            os.environ.update(engine_resident.resident_env(ns.kcb, {}, mode="resident-mtp" if ns.program == "fed" else "resident"))
+        else:  # (tpot: the environment of the lead's tpot runs, probes/p1/ring2/ring-phase2a.sh BASE)
+            os.environ.update(RESIDENT_MODEL="flashnext", RESIDENT_QSA_INPLACE="1", RESIDENT_SIZE_OS="0", RESIDENT_GDN_TS="1",
+                              RESIDENT_QSA_DEBUG="0")
         os.environ["RESIDENT_KCB_EXTRA_KB"] = str(ns.kcb)
         import r2_check
         import fake_mesh
         r2_check.cpu_quantize_everywhere()
+        log = lambda m: print(m, flush=True)  # noqa: E731
+        desc = lambda m: [describe(p) for mpd in m.mesh_pds for p in mpd.programs]  # noqa: E731
         with fake_mesh.fake_ttnn(ns.grid_x) as mesh:
-            main_, draft = fed_pair_fake(mesh, ns.context, ns.layers, ns.pack, ns.tier, log=lambda m: print(m, flush=True))
-            progs = {name: [describe(p) for mpd in m.mesh_pds for p in mpd.programs] for name, m in (("main", main_), ("draft", draft))}
+            if ns.program == "fed":
+                main_, draft = fed_pair_fake(mesh, ns.context, ns.layers, ns.pack, ns.tier, log=log)
+                progs = {"main": desc(main_), "draft": desc(draft)}
+            elif ns.program == "r6":
+                progs = {"main": desc(r6_fake(mesh, ns.context, ns.layers, ns.pack, ns.tier, log=log))}
+            else:
+                variants = tpot_variants(ns.rows, ns.timeline)
+                progs = {k: desc(m) for k, m in tpot_fake(mesh, variants, ns.layers, ns.pack, ns.tier, ns.context).items()}
         work.mkdir(parents=True, exist_ok=True)
         (work / "programs.json").write_text(json.dumps(progs))
         print(f"program-size: the programs described in {work / 'programs.json'} (--desc)", flush=True)
@@ -455,9 +510,12 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if "--program" in argv:
         ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-        ap.add_argument("--program", choices=("fed",), required=True)
+        ap.add_argument("--program", choices=("fed", "r6", "tpot"), required=True,
+                        help="fed: the resident-mtp pair (KCB 40 in serving); r6: the R6 model (KCB 32); tpot: r2_check tpot's model (KCB 48)")
         ap.add_argument("--kcb", type=int, default=40, help="the extra kernel config buffer KB (the run-config's --resident-kcb-kb)")
-        ap.add_argument("--context", type=int, default=131072, help="the allocated context (the demo's QSA caches' rows)")
+        ap.add_argument("--context", type=int, default=131072, help="the allocated context (the demo's QSA caches' rows; tpot: its max_pos)")
+        ap.add_argument("--rows", default="1", help="tpot: the rows of its models, e.g. 1,2 (2: the verify step)")
+        ap.add_argument("--timeline", default="off", choices=("off", "on", "both"), help="tpot: the timeline build (named arg ts)")
         ap.add_argument("--layers", type=int, default=48)
         ap.add_argument("--pack", default="/home/ttuser/experiments/strata/strata-data/packs/ista-qwen3.8-flash-next-gsq-rco")
         ap.add_argument("--tier", default="Q2_0")
