@@ -116,7 +116,8 @@ def test_replay_items_follow_the_plans_order_with_their_positions():
 def test_time_handoff_splits_the_residents_start():
     events = []
     ttnn = types.SimpleNamespace(synchronize_device=lambda mesh: events.append("sync"),
-                                 copy_host_to_device_tensor=lambda host, dev: events.append(("upload", dev)))
+                                 copy_host_to_device_tensor=lambda host, dev: events.append(("upload", dev)),
+                                 from_torch=lambda host, **k: events.append(("from_torch", host)) or host)
 
     class Model:
         def _page_copy(self, copies):
@@ -141,19 +142,31 @@ def test_time_handoff_splits_the_residents_start():
         def _handoff(self, position):
             self.model._page_copy([])
             self.images_from_demo(self._demo_host(), position)
-            ttnn.copy_host_to_device_tensor("h", "a")
-            ttnn.copy_host_to_device_tensor("h", "b")
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch("h"), "a")
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch("r"), "b")
 
         def start(self, position, token, ple_context, from_demo=True):
             self._handoff(position)
             self._first_state(position)
-    r = Resident()
+
+    class Chain:
+        def reset_and_seed(self, token_id):
+            events.append(("reset", token_id))
+    r, chain, in_flow = Resident(), Chain(), {"on": False}
     sink: dict = {}
-    steps = D.time_handoff(ttnn, r, sink)
-    assert steps == ["start", "_handoff", "_demo_host", "images_from_demo", "_first_state", "model._page_copy", "uploads"]
-    ttnn.copy_host_to_device_tensor("h", "outside")                                     # not inside a start: not counted
+    steps = D.time_handoff(ttnn, r, sink, chain=chain, in_flow=in_flow)
+    assert steps == ["start", "_handoff", "_demo_host", "images_from_demo", "_first_state", "model._page_copy", "uploads", "from_torch",
+                     "demo_reset"]
+    ttnn.copy_host_to_device_tensor(ttnn.from_torch("x"), "outside")                 # not inside a start: not counted
+    chain.reset_and_seed(7)                                                           # the session's reset after a request: not counted
+    in_flow["on"] = True                                                              # the flow's request: its reset, then the start
+    chain.reset_and_seed(5)
     r.start(5, 1, None)
-    assert events == [("upload", "outside"), "page_copy", "sync", "demo_host", ("upload", "a"), ("upload", "b"), "first"]
-    assert sink["upload_calls"] == 2 and set(sink) == {"start", "_handoff", "_demo_host", "images_from_demo", "_first_state", "_page_copy",
-                                                       "uploads", "upload_calls"}
+    in_flow["on"] = False
+    assert events == [("from_torch", "x"), ("upload", "outside"), ("reset", 7), ("reset", 5), "page_copy", "sync", "demo_host",
+                      ("from_torch", "h"), ("upload", "a"), ("from_torch", "r"), ("upload", "b"), "first"]
+    assert sink["upload_calls"] == 2 and sink["from_torch_calls"] == 2 and sink["demo_reset_calls"] == 1
+    assert set(sink) == {"start", "_handoff", "_demo_host", "images_from_demo", "_first_state", "_page_copy", "uploads", "upload_calls",
+                         "from_torch", "from_torch_calls", "demo_reset", "demo_reset_calls"}
     assert all(v >= 0 for v in sink.values())
+    assert D.time_handoff(ttnn, Resident(), {})[-1] == "from_torch"                   # without a chain: no reset step

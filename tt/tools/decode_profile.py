@@ -45,8 +45,9 @@ The prefill's costs and the resident's hand-off (both off by default; host timin
   serving one; the items' times are what the plan's cost table (`PREFILL_COSTS_S`, :104) stands for.
 - `--time-handoff`: the resident's start after the driver (the R6/R7 hand-off, tt/resident/r7_engine.py:378-394, r6_engine.py:312-357)
   step by step into `resident_flow.start_ms`: the GDN page copies (model._page_copy, then a synchronize so their device time is theirs),
-  the host copies of the demo's state (_demo_host), the host images (images_from_demo), the uploads inside the start
-  (ttnn.copy_host_to_device_tensor: their count and ms), the first state (_first_state) and the whole start.
+  the host copies of the demo's state (_demo_host), the host images (images_from_demo), the uploads and the host conversions inside the
+  start (ttnn.copy_host_to_device_tensor, ttnn.from_torch: their count and ms), the first state (_first_state) and the whole start; and
+  the demo's reset before the driver (chain.reset_and_seed inside the flow's request: `demo_reset`, part of after_driver_ms).
 - A prompt name may carry a length, NAME:N (its first N tokens), so one engine start can run each slab form at a low position.
 """
 from __future__ import annotations
@@ -427,10 +428,13 @@ def replay_items(t: dict) -> list:
 HANDOFF_STEPS = ("_handoff", "_demo_host", "images_from_demo", "_first_state")
 
 
-def time_handoff(ttnn, resident, sink: dict) -> list:
+def time_handoff(ttnn, resident, sink: dict, chain=None, in_flow: dict | None = None) -> list:
     """--time-handoff: the resident's start step by step into `sink` (ms; the caller takes and clears it per request). model._page_copy
     is followed by a synchronize, so the GDN copies' device time is theirs and not the next host read's; ttnn.copy_host_to_device_tensor
-    is summed while the start runs. Returns the steps wrapped (a step the resident does not have is skipped)."""
+    and ttnn.from_torch are summed while the start runs (ms and calls). With `chain` and `in_flow` (a flag the caller holds on while the
+    resident flow runs a request): the demo's chain.reset_and_seed summed while the flow runs (`demo_reset`: prefill_external's reset
+    before the driver's clock, in after_driver_ms; not the session's own reset after a request). Returns the steps wrapped (a step the
+    resident or the chain does not have is skipped)."""
     active = {"on": False}
 
     def timed(obj, name, sync=False) -> bool:
@@ -465,6 +469,32 @@ def time_handoff(ttnn, resident, sink: dict) -> list:
             sink["uploads"] = round(sink.get("uploads", 0.0) + (time.monotonic() - t0) * 1e3, 3)
             sink["upload_calls"] = sink.get("upload_calls", 0) + 1
     ttnn.copy_host_to_device_tensor = upload_timed
+    convert = ttnn.from_torch
+
+    def from_torch_timed(*a, **k):
+        if not active["on"]:
+            return convert(*a, **k)
+        t0 = time.monotonic()
+        try:
+            return convert(*a, **k)
+        finally:
+            sink["from_torch"] = round(sink.get("from_torch", 0.0) + (time.monotonic() - t0) * 1e3, 3)
+            sink["from_torch_calls"] = sink.get("from_torch_calls", 0) + 1
+    ttnn.from_torch = from_torch_timed
+    extra = []
+    reset = getattr(chain, "reset_and_seed", None) if chain is not None and in_flow is not None else None
+    if reset is not None:
+        def reset_timed(*a, **k):
+            if not in_flow["on"]:
+                return reset(*a, **k)
+            t0 = time.monotonic()
+            try:
+                return reset(*a, **k)
+            finally:
+                sink["demo_reset"] = round(sink.get("demo_reset", 0.0) + (time.monotonic() - t0) * 1e3, 3)
+                sink["demo_reset_calls"] = sink.get("demo_reset_calls", 0) + 1
+        chain.reset_and_seed = reset_timed
+        extra.append("demo_reset")
     start = resident.start
 
     def start_timed(*a, **k):
@@ -476,7 +506,7 @@ def time_handoff(ttnn, resident, sink: dict) -> list:
             active["on"] = False
             sink["start"] = round((time.monotonic() - t0) * 1e3, 3)
     resident.start = start_timed
-    return ["start", *steps, "uploads"]
+    return ["start", *steps, "uploads", "from_torch", *extra]
 
 
 def main(argv: list[str]) -> int:
@@ -564,6 +594,7 @@ def main(argv: list[str]) -> int:
                     "prompt_tokens": len(ids), "tokens": ns.tokens, "device_profiler": ns.device_profiler}
     chain = backend.session.chain
     start_ms: dict = {}
+    in_flow = {"on": False}               # --time-handoff: on while the resident flow runs a request (the demo's reset inside it)
     if ns.time_items:
         import importlib as _il
         time_items(_il.import_module(f"{M.paths.DEMO_PKG}.tools.qwen38_prefill_driver").Qwen38ChunkPrefill)
@@ -572,7 +603,7 @@ def main(argv: list[str]) -> int:
         resident = getattr(getattr(backend, "flow", None), "resident", None)
         if resident is None:
             ap.error("--time-handoff needs --decode resident or resident-mtp (the resident's start is the hand-off)")
-        report["handoff_steps"] = time_handoff(_ttnn, resident, start_ms)
+        report["handoff_steps"] = time_handoff(_ttnn, resident, start_ms, chain=chain, in_flow=in_flow)
     calls: list[tuple[str, float, float]] = []
 
     def wrap(obj, name):
@@ -604,7 +635,11 @@ def main(argv: list[str]) -> int:
 
         def run(*a, **k):
             import dataclasses
-            r = flow_run(*a, **k)
+            in_flow["on"] = True
+            try:
+                r = flow_run(*a, **k)
+            finally:
+                in_flow["on"] = False
             timing = getattr(getattr(r, "prefill", None), "timing", None)
             wall = getattr(timing, "wall_ms", None)
             flow_results.append({"prefill_s": round(r.prefill_seconds, 4), "decode_s": round(r.decode_seconds, 4), "prefill_mode": r.prefill_mode,
