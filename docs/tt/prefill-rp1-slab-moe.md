@@ -1002,3 +1002,52 @@ The probe of §20.6 on the device, D counted as today's (the column-split dispat
 **Bounds** (the probes): A' takes 0.578 ms reading only, 0.619 without math, 0.218 without reads: bound by its reads. B' takes 0.248
 reading only, 0.701 without math, 0.499 without reads: bound by its writes, the 105 MB of contributions at about 230 GB/s marginal.
 B''s contribution round trip (with C's reads) is the column-split slab MoE's next lever, after the change serves (lead, 2026-12-05).
+
+### 20.9 D' on the device, and D'2 (queue193, 289e77ab, 2026-12-05)
+
+**D' is exact but slow.** On every chip its rows, token table and lists equal the host's. It takes 0.445 / 0.444 / 0.478 ms on the three
+windows against today's 0.233. With it G2's ratios are 1.192 / 1.182 / 1.110, over the limit of 1.10. The phases are as in §20.8.
+
+**Where D''s time goes** (prompt 0, layer 24; each step's µs from the marks):
+
+| Core | Wait for totals | Units | Sort | LPT (+ bucket) | Pages | Total |
+| --- | --- | --- | --- | --- | --- | --- |
+| builder A' | 96.5 | 43.7 | 110.2 | 104.3 | 66.3 | 421 |
+| builder B' | 96.5 | 74.6 | 106.4 | 99.1 | 63.7 | 441 |
+| builder C | 0 | 9.0 | 22.9 | 117.3 | 52.0 | 202 |
+
+- The prefix cores take 92 µs: slices in 21, prefix sums 42, the sends 29 (the workers' bases first, then the builders').
+- The slowest worker takes 167 µs. Neither is on the critical path.
+- The builders are. On real windows A' has about 450 units, B' about 435 and C 512, against about 150-250 per chip in today's dispatch.
+- Every step is bound by L1 latency: LPT costs about 230 ns a unit, about 400 cycles a heap sift of 7 levels.
+- The costs take few values, far apart: A' 7 distinct values, B' 15 at 2,048 rows.
+
+**D'2** (`kernels/moe_cs_dispatch.cpp`, `.hpp`; the plan's words change only in the order LPT takes a phase's units, mirrored by
+`moe_cs.lpt_order`):
+1. **The builders first.** A prefix core sends its totals and first tiles to builders A' and B', and signals them, before it computes
+   and sends the workers' bases. That is about -25 µs on the builders' wait.
+2. **The targets' sums from the ranges.** Each prefix core sums its 64 experts' whole A' units and whole-run B' blocks (cost and bytes,
+   `range_sums`). It sends them with its range's tiles (32 B). The builders add the 8 (integer: exact in any order) and run only the
+   unit pass (`gate_up_units_at`, `down_units_at`). That removes B''s first pass over the 512 experts.
+3. **One counting pass for the order.** `sort_units_qkey` sorts on the key (hi - cost) >> shift: 256 buckets over the phase's cost
+   range, ties in emission order. It replaces the three-pass radix sort on the exact cost. On RP0 D4's windows it gives the exact
+   order (the costs are far apart; `test_real_routing_windows` asserts it).
+4. **RISC-local arrays.** LPT's heap, the per-core counts, the pages' fill pointers and the prefix core's totals are static arrays,
+   2,308 B in all. A kernel's .data / .bss link into the data-movement core's 8 KB local memory (`tt_metal/hw/toolchain/main.ld`:
+   DATA_START MEM_LOCAL_BASE, the stack's minimum checked at link). ttnn's masked_bincount reader keeps its counts the same way
+   (`reader_masked_bincount.cpp:138`). The firmware's own data is 3.2 KB (brisc.elf `__fw_export_ldm_end` 0xC80).
+5. **Packed pages in two passes.** `pack_pages` sizes every core's page from the assignment, then fills them in assignment order. The
+   bucket pass and `encode_page`'s two indirections per unit are gone. Status 3 (a page over 2 KB) is as before.
+
+**Expected:** builder B' at about 52 + 40 + 15 + 30 + 45 µs, so D' at 0.20-0.28 ms and G2 at about 1.06-1.09. The uncertain part is
+item 4: if L1 latency is not what bounds LPT, LPT stays near 100 µs and D' lands near 0.31 ms. The check is the same: cs-g2d's
+equality and marks.
+
+**Next levers if needed:** the units built on the 8 prefix cores, each sending a sorted run for the builder to merge; 16 prefix cores
+(the prefix sums are 42 µs); the pages split with a helper core.
+
+**The check:** `tt/tests/test_slab_cs_dispatch.py` compares the harness word for word with build_cs:
+- the earlier cases;
+- a routing whose B' costs crowd the buckets, where the bucketed order differs from the exact one;
+- the harness's own check that the units from the ranges' sums equal the whole-slab reference;
+- a size bound on the RISC-local arrays.

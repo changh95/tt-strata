@@ -10,7 +10,7 @@
     slab_check.py qsa-synthetic --out OUT.json [--qsa-qh 6] [--qsa-skt 4] [--qsa-also ...] [--qsa-far 12288] [-- ENGINE OPTIONS]
     slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--gr-programs] [--gr-variant K=V,...] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
     slab_check.py ple       --out OUT.json [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [-- ENGINE OPTIONS]
-    slab_check.py cs-g2     --out OUT.json [--rows 2048] [--hot 600] [--reps 10] [-- ENGINE OPTIONS]   (tt/tools/slab_check_cs.py)
+    slab_check.py cs-g2     --out OUT.json [--rows 2048] [--hot 600] [--reps 10] [--no-cs-variants] [-- ENGINE OPTIONS]   (tt/tools/slab_check_cs.py)
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
 tt/tools/thermal_log.py. ENGINE OPTIONS are the serving run-config's args: the mesh (and for `moe` the whole engine) opens as the engine
@@ -144,7 +144,7 @@ DISPATCH_MARKS = {                                     # moe_dispatch.cpp's mark
 DISPATCH_BUILDERS = ("A", "B", "C")                    # marks pages 0-2; worker k's page is 3 + k
 CS_DISPATCH_MARKS = {                                  # moe_cs_dispatch.cpp's marks: builders pages 0-2, prefix p 3 + p, worker k 11 + k
     "builder": ("start", "totals_in", "units", "sorted", "assigned", "pages", "end"),
-    "prefix": ("start", "slices_in", "prefix", "tiles_in", "sent"),
+    "prefix": ("start", "slices_in", "prefix", "tiles_in", "builders", "sent"),
     "worker": ("start", "routing", "counted", "reported", "bases_in", "placed", "written")}
 TICKS_PER_US = 1350.0                                  # AICLK 1350 MHz, the clock of every T2 run so far (thermal logs)
 VARIANTS = {                           # name: SlabMoe attributes; phases A and B timed with them (or an inline "k=v:k=v" spec of KNOBS)
@@ -2221,6 +2221,8 @@ def main(argv: list[str]) -> int:
                          "math, 8 one chunk an item, 16 no marking, 32 no mask add, 64 no tilize, 128 no matmuls), e.g. 8,24,6,4,3,32,64,128")
     ap.add_argument("--no-oracle", action="store_true", help="moe: skip the float32 oracle and the model (reads back the layer's experts)")
     ap.add_argument("--also-mt-a", default="4", help="moe: other --mt-a values to check against the demo and time after the main check")
+    ap.add_argument("--no-cs-variants", action="store_true",
+                    help="cs-g2: skip step 3 (the variants and probes on the first window; for a D' change, which leaves A' / B' as they are)")
     ap.add_argument("--dispatch", default="device", choices=("device", "host"),
                     help="the tables and lists: built on the device from the routing (compared with the host's), or uploaded from the host")
     ap.add_argument("--knobs", default="",

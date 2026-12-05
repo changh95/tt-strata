@@ -158,3 +158,7 @@ def test_cs_g2_runs_end_to_end_on_stand_ins(monkeypatch, tmp_path):
     assert rep["cb_bytes"]["cs"]["x_shard"] == 163_840 and rep["close_errors"] == []
     import json
     json.dumps(rep, default=str)
+    ns.no_cs_variants = True                                     # a D'-only run: step 3 skipped
+    rep = G.run_cs_g2(ns, types.SimpleNamespace(), lines.append)
+    assert not rep.get("error") and set(rep["g2"]) == {w[0] for w in G.WINDOWS}
+    assert rep["variants"] == {} and rep["verdict_variants"] == {"pass": True, "skipped": True}

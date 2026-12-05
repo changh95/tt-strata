@@ -127,3 +127,44 @@ def test_real_routing_windows(harness):
         sc = d["scores"][prompt][layer][:2048].bfloat16()
         plan, dev = check(harness, ind, sc, 32)
         assert sum(len(u) for u in plan.a) > 400                     # the A' units the builders sort and assign
+        # D'2's one-pass sort key gives the exact cost order on real routing (the costs take a few values far apart)
+        counts = [len(r.tokens) for r in plan.experts]
+        ft = [plan.first_tile.get(e, 0) for e in range(512)]
+        rates = W.Rates()
+        for units in (CS.gate_up_units(counts, ft, CORES, rates, True, 2), CS.down_units(counts, ft, CORES, rates, 16, True, 2)):
+            assert CS.lpt_order(units, rates) == sorted(units, key=lambda u: (-u.cost(rates), u.words()))
+
+
+def test_the_sort_key_buckets_close_costs_in_emission_order(harness):
+    """lpt_order (sort_units_qkey's mirror): costs in one of the 256 buckets keep their given order, farther ones go by cost descending;
+    and on a routing whose costs crowd the buckets the device's lists still equal build_cs's."""
+    class U:
+        def __init__(self, name, c):
+            self.name, self.c = name, c
+
+        def cost(self, rates):
+            return self.c
+
+    units = [U("a", 10000), U("b", 10001), U("c", 1000), U("d", 5000)]   # range 9,001: shift 6, a and b share bucket 0
+    assert [u.name for u in CS.lpt_order(units, None)] == ["a", "b", "d", "c"]
+    assert [u.name for u in CS.lpt_order(units[:3], None)][:2] == ["a", "b"] and CS.lpt_order([], None) == []
+    ind, sc = synthetic(8, 256, hot=256, pool=64)                # one expert in every row: B' costs over a wide range, by the row
+    rates = W.Rates(chip_bpns=330, core_bpns=3, a_tile_ns=5000, b_tile_ns=9000, unit_ns=1500)
+    plan = CS.build_cs(ind, sc.float(), CORES, rates)
+    counts = [len(r.tokens) for r in plan.experts]
+    ft = [plan.first_tile.get(e, 0) for e in range(512)]
+    b = CS.down_units(counts, ft, CORES, rates, 16, True, 2)
+    assert CS.lpt_order(b, rates) != sorted(b, key=lambda u: (-u.cost(rates), u.words()))   # the buckets matter here
+    check(harness, ind, sc, 4, rates=rates)
+
+
+def test_the_risc_local_arrays_fit_the_local_memory():
+    """D'2's static arrays live in the data-movement core's 8 KB local memory beside the firmware's 3.2 KB: keep them at 2.5 KB or less
+    (kMaxCores 128, kRangeExperts 64)."""
+    import re
+    src = (TT / "slab" / "kernels" / "moe_cs_dispatch.cpp").read_text()
+    sizes = {"uint64_t": 8, "uint32_t": 4}
+    dims = {"kMaxCores": 128, "kMaxCores + 1": 129, "kRangeExperts": 64}
+    arrays = re.findall(r"^static (uint64_t|uint32_t) (\w+)\[([^\]]+)\];", src, re.M)
+    assert {name for _, name, _ in arrays} == {"local_heap", "local_per_core", "local_fill", "local_totals"}
+    assert sum(sizes[t] * dims[d] for t, _, d in arrays) <= 2560

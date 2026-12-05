@@ -9,13 +9,20 @@
 //     counts of experts [64 p, 64 p + 64) (256 B, at P_SLICES + k * 256 of its L1), incrementing its slice semaphore. When its 8 base
 //     slices are in (W_BASES, the base semaphore), it places its pairs (place_slice): the token-table pages, and the rows-table entries
 //     [token, score bits, 0, 0] as one write per run of one expert's consecutive rows (split at a rows-table page, 32 rows).
-//   prefix core p: when the K slices are in, prefix_range (its experts' totals, per worker the earlier workers' counts, its range's tiles);
-//     its range's tiles to every prefix core (P_TILES + p * 16, the tiles semaphore); when the 8 are in, its first tiles after the earlier
-//     ranges' (first_tiles_range); each worker k its bases 32 first + earlier (256 B at W_BASES + p * 256), the builders A' and B' its
-//     totals and first tiles (B_TOTAL / B_FIRST + p * 256, the totals semaphore).
-//   builder A' / B': when the 8 ranges are in, gate_up_units / down_units, the radix sort, lpt_fast and every core's list page (packed,
-//     one flush), status [status, gathered row tiles] at word 0 / 4 of the status page; builder C: combine units of 10 planes from R
-//     alone (no wait), the counting sort by planes, lpt_fast, the pages, status at word 8.
+//   prefix core p: when the K slices are in, prefix_range (its experts' totals, per worker the earlier workers' counts, its range's tiles)
+//     and range_sums (its share of the A' / B' targets' sums); its range's tiles to every prefix core (P_TILES + p * 16, the tiles
+//     semaphore); when the 8 are in, its first tiles after the earlier ranges' (first_tiles_range); first the builders A' and B' its
+//     totals, first tiles and [sums, tiles] (B_TOTAL / B_FIRST + p * 256, B_SUMS + p * 32, the totals semaphore), then each worker k its
+//     bases 32 first + earlier (256 B at W_BASES + p * 256, the bases semaphore).
+//   builder A' / B': when the 8 ranges are in, the target from their sums, gate_up_units_at / down_units_at, sort_units_qkey (one
+//     counting pass on a 256-bucket cost key), lpt_fast and pack_pages (every core's list page, packed, one flush), status [status,
+//     gathered row tiles] at word 0 / 4 of the status page; builder C: combine units of 10 planes from R alone (no wait), the counting
+//     sort by planes, lpt_fast, pack_pages, status at word 8.
+// D'2 (after G2's D' run, 0.44 ms against today's 0.23): the builders were the critical path, each step bound by L1 latency at about 450
+// units a phase. LPT's heap, the per-core counts, the pages' fill pointers and the prefix core's totals are RISC-local arrays (static:
+// the kernel's .bss links into the core's 8 KB local data memory, tt_metal/hw/toolchain/main.ld DATA_START MEM_LOCAL_BASE, with the
+// stack's minimum checked at link; as ttnn's masked_bincount reader keeps its counts, ttnn/cpp/ttnn/operations/experimental/
+// deepseek_prefill/masked_bincount/device/kernels/reader_masked_bincount.cpp:138; the firmware's own data is 3.2 KB of the 8).
 // Status and overflow as the packed dispatch (moe_dispatch.cpp): 1 done, 2 a phase's units overflowed the builder's buffer, 3 a list
 // overflowed its page; on 2 or 3 every page of the phase says 0 units and the sticky count of the errors page grows (word 4 x phase).
 // Marks (AICLK ticks of the core's wall clock) to the marks tensor at the end: builders pages 0 .. 2, prefix core p page 3 + p, worker k
@@ -37,14 +44,11 @@
 
 using namespace slab;
 using namespace slab::cs_dispatch;
-using dispatch::bucket;
 using dispatch::combine_units;
-using dispatch::encode_page;
 using dispatch::kMarkWords;
 using dispatch::kMaxCores;
 using dispatch::lpt_fast;
 using dispatch::sort_combine;
-using dispatch::sort_units_radix;
 
 constexpr uint32_t cb_scratch = 0;
 constexpr uint32_t kS = get_named_compile_time_arg_val("tokens");       // tokens a worker: 32 or 64 (whole row tiles)
@@ -72,14 +76,17 @@ constexpr uint32_t P_TILES = P_SLICES + kMaxWorkers * kSlice;          // prefix
 constexpr uint32_t W_BASES = P_TILES + kPrefix * 16;                   // worker: its 8 base slices (its 512 bases in order)
 constexpr uint32_t B_TOTAL = W_BASES + kPrefix * kSlice;               // builders A', B': the 512 totals
 constexpr uint32_t B_FIRST = B_TOTAL + kPrefix * kSlice;               //   and the 512 first tiles
-constexpr uint32_t OWN = B_FIRST + kPrefix * kSlice;
+constexpr uint32_t B_SUMS = B_FIRST + kPrefix * kSlice;                //   and the 8 ranges' [a cost, a bytes, b cost, b bytes, tiles], 32 B
+constexpr uint32_t kSumsBytes = 32;
+constexpr uint32_t OWN = B_SUMS + kPrefix * kSumsBytes;
 // worker
 constexpr uint32_t W_IDX = OWN, W_SC = W_IDX + kS * 64, W_COUNTS = W_SC + kS * 64, W_START = W_COUNTS + kExperts * 4;
 constexpr uint32_t W_TOK = W_START + kExperts * 4, W_ENT = W_TOK + kS * 64, W_ROWS = W_ENT + kS * kTopK * 16;
 constexpr uint32_t W_MARKS = W_ROWS + kS * kTopK * 12, W_END = W_MARKS + kMarkWords * 4;
 // prefix core
 constexpr uint32_t Q_TOTALS = OWN, Q_BEFORE = Q_TOTALS + kSlice, Q_FIRST = Q_BEFORE + kMaxWorkers * kSlice;
-constexpr uint32_t Q_OUT = Q_FIRST + kSlice, Q_TILE = Q_OUT + kMaxWorkers * kSlice, Q_MARKS = Q_TILE + 16, Q_END = Q_MARKS + kMarkWords * 4;
+constexpr uint32_t Q_OUT = Q_FIRST + kSlice, Q_TILE = Q_OUT + kMaxWorkers * kSlice, Q_SUMS = Q_TILE + 16, Q_MARKS = Q_SUMS + kSumsBytes;
+constexpr uint32_t Q_END = Q_MARKS + kMarkWords * 4;
 // builder
 constexpr uint32_t L_PAGES = OWN, L_STATUS = L_PAGES + 2048, L_ERRORS = L_STATUS + 64, L_UNITS = L_ERRORS + 64;
 constexpr uint32_t L_ORDER = L_UNITS + (kCap + 1) * sizeof(Unit), L_COREOF = L_ORDER + (kCap + kMaxCores + 256) * 4;
@@ -93,9 +100,15 @@ static_assert(kMaxCores * 16 + kCap * 24 + kMaxCores * 4 <= dispatch::kPackBytes
 
 // steps of the marks (slab_check.py CS_DISPATCH_MARKS names them)
 enum : uint32_t { kWStart, kWRouting, kWCounted, kWReported, kWBasesIn, kWPlaced, kWWritten, kWorkerMarks };
-enum : uint32_t { kQStart, kQSlicesIn, kQPrefix, kQTilesIn, kQSent, kPrefixMarks };
+enum : uint32_t { kQStart, kQSlicesIn, kQPrefix, kQTilesIn, kQBuilders, kQSent, kPrefixMarks };
 enum : uint32_t { kBStart, kBTotalsIn, kBUnits, kBSorted, kBAssigned, kBPages, kBEnd, kBuilderMarks };
 static_assert(kWorkerMarks <= kMarkWords && kPrefixMarks <= kMarkWords && kBuilderMarks <= kMarkWords, "a marks page holds the steps");
+
+// The RISC-local arrays (see the header comment): 1,024 + 516 + 512 + 256 B
+static uint64_t local_heap[kMaxCores];
+static uint32_t local_per_core[kMaxCores + 1];
+static uint32_t local_fill[kMaxCores];
+static uint32_t local_totals[kRangeExperts];
 
 // The tables are built in L1 through plain pointers; a NOC write then reads them from L1. A compiler memory barrier keeps those stores
 // before the NOC command (GCC's empty asm with a memory clobber; not a tt-metal API).
@@ -204,11 +217,22 @@ void prefix(uint32_t p, uint32_t K, uint32_t base, const InterleavedAddrGen<true
     mk[kQStart] = clock_now();
     noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_slices)), K);
     mk[kQSlicesIn] = clock_now();
-    uint32_t* totals = reinterpret_cast<uint32_t*>(base + Q_TOTALS);
     uint32_t* before = reinterpret_cast<uint32_t*>(base + Q_BEFORE);
     uint32_t* tile = reinterpret_cast<uint32_t*>(base + Q_TILE);
-    tile[0] = prefix_range(reinterpret_cast<const uint32_t*>(base + P_SLICES), K, totals, before);
+    tile[0] = prefix_range(reinterpret_cast<const uint32_t*>(base + P_SLICES), K, local_totals, before);
     tile[1] = tile[2] = tile[3] = 0;
+    const Sums sums = range_sums(local_totals, kRangeExperts, kRates, kXL1, kMtB, kWrValid);
+    uint32_t* sum_out = reinterpret_cast<uint32_t*>(base + Q_SUMS);
+    sum_out[0] = sums.a_cost;
+    sum_out[1] = sums.a_bytes;
+    sum_out[2] = sums.b_cost;
+    sum_out[3] = sums.b_bytes;
+    sum_out[4] = tile[0];
+    sum_out[5] = sum_out[6] = sum_out[7] = 0;
+    uint32_t* totals = reinterpret_cast<uint32_t*>(base + Q_TOTALS);
+    for (uint32_t i = 0; i < kRangeExperts; i++) {
+        totals[i] = local_totals[i];
+    }
     mk[kQPrefix] = clock_now();
     stores_before_noc();
     for (uint32_t q = 0; q < kPrefix; q++) {                            // its range's tiles to every prefix core, itself included
@@ -226,7 +250,18 @@ void prefix(uint32_t p, uint32_t K, uint32_t base, const InterleavedAddrGen<true
         offset += reinterpret_cast<const uint32_t*>(base + P_TILES + q * 16)[0];
     }
     uint32_t* first = reinterpret_cast<uint32_t*>(base + Q_FIRST);
-    first_tiles_range(totals, offset, first);
+    first_tiles_range(local_totals, offset, first);
+    stores_before_noc();
+    for (uint32_t b = 0; b < 2; b++) {                                  // first the builders A' (core 0) and B' (core 1)
+        noc_async_write(base + Q_TOTALS, core_addr(b, base + B_TOTAL + p * kSlice), kSlice);
+        noc_async_write(base + Q_FIRST, core_addr(b, base + B_FIRST + p * kSlice), kSlice);
+        noc_async_write(base + Q_SUMS, core_addr(b, base + B_SUMS + p * kSumsBytes), kSumsBytes);
+    }
+    noc_async_write_barrier();
+    signal(0, sem_totals);
+    signal(1, sem_totals);
+    noc_async_atomic_barrier();
+    mk[kQBuilders] = clock_now();
     uint32_t* out = reinterpret_cast<uint32_t*>(base + Q_OUT);
     for (uint32_t k = 0; k < K; k++) {
         for (uint32_t i = 0; i < kRangeExperts; i++) {
@@ -237,16 +272,10 @@ void prefix(uint32_t p, uint32_t K, uint32_t base, const InterleavedAddrGen<true
     for (uint32_t k = 0; k < K; k++) {
         noc_async_write(base + Q_OUT + k * kSlice, core_addr(kFirstWorker + k, base + W_BASES + p * kSlice), kSlice);
     }
-    for (uint32_t b = 0; b < 2; b++) {                                  // builders A' (core 0) and B' (core 1)
-        noc_async_write(base + Q_TOTALS, core_addr(b, base + B_TOTAL + p * kSlice), kSlice);
-        noc_async_write(base + Q_FIRST, core_addr(b, base + B_FIRST + p * kSlice), kSlice);
-    }
     noc_async_write_barrier();
     for (uint32_t k = 0; k < K; k++) {
         signal(kFirstWorker + k, sem_bases);
     }
-    signal(0, sem_totals);
-    signal(1, sem_totals);
     noc_async_atomic_barrier();
     mk[kQSent] = clock_now();
     write_marks(marks, base + Q_MARKS, kBuilders + p);
@@ -261,11 +290,14 @@ void builder(uint32_t phase, uint32_t R, uint32_t base, const InterleavedAddrGen
     mk[kBStart] = clock_now();
     const uint32_t* total = reinterpret_cast<const uint32_t*>(base + B_TOTAL);
     const uint32_t* first = reinterpret_cast<const uint32_t*>(base + B_FIRST);
-    uint32_t tiles = 0;
+    uint32_t tiles = 0, sum_cost = 0, sum_bytes = 0;
     if (phase < 2) {
         noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(sem_totals)), kPrefix);
-        for (uint32_t e = 0; e < kExperts; e++) {
-            tiles += ceil_div(total[e], 32);
+        for (uint32_t q = 0; q < kPrefix; q++) {                        // the 8 ranges' sums (integer: exact in any order)
+            const uint32_t* s = reinterpret_cast<const uint32_t*>(base + B_SUMS + q * kSumsBytes);
+            sum_cost += s[2 * phase];
+            sum_bytes += s[2 * phase + 1];
+            tiles += s[4];
         }
     }
     mk[kBTotalsIn] = clock_now();
@@ -273,15 +305,13 @@ void builder(uint32_t phase, uint32_t R, uint32_t base, const InterleavedAddrGen
     uint32_t* order = reinterpret_cast<uint32_t*>(base + L_ORDER);
     uint32_t* core_of = reinterpret_cast<uint32_t*>(base + L_COREOF);
     uint32_t* slot = reinterpret_cast<uint32_t*>(base + L_SLOT);
-    uint32_t* per_core = reinterpret_cast<uint32_t*>(base + L_SMALL);
-    uint32_t* start = per_core + (kMaxCores + 1);
-    uint64_t* heap64 = reinterpret_cast<uint64_t*>(base + L_HEAP);
+    uint32_t* at = reinterpret_cast<uint32_t*>(base + L_SMALL);
     uint32_t status = 1;
     uint32_t n;
     if (phase == 0) {
-        n = gate_up_units(total, first, cores, kRates, kXL1, kSplitDen, units, kCap);
+        n = gate_up_units_at(total, first, phase_target(sum_cost, sum_bytes, cores, kRates, kSplitDen), kRates, kXL1, units, kCap);
     } else if (phase == 1) {
-        n = down_units(total, first, cores, kRates, kMtB, kWrValid, kSplitDen, units, kCap);
+        n = down_units_at(total, first, phase_target(sum_cost, sum_bytes, cores, kRates, kSplitDen), kRates, kMtB, kWrValid, units, kCap);
     } else {
         uint32_t* tile_max = reinterpret_cast<uint32_t*>(base + L_TILEMAX);
         for (uint32_t rt = 0; rt < R / 32; rt++) {
@@ -297,31 +327,24 @@ void builder(uint32_t phase, uint32_t R, uint32_t base, const InterleavedAddrGen
     if (phase == 2) {
         sort_combine(units, n, order, slot);
     } else {
-        sort_units_radix(units, n, order, core_of, slot);
+        sort_units_qkey(units, n, order, slot);
     }
     mk[kBSorted] = clock_now();
-    lpt_fast(units, order, n, cores, core_of, per_core, heap64);
-    bucket(core_of, n, per_core, cores, start, slot);
+    lpt_fast(units, order, n, cores, core_of, local_per_core, local_heap);
     mk[kBAssigned] = clock_now();
 
     const InterleavedAddrGen<true> lists{.bank_base_address = get_common_arg_val<uint32_t>(7 + phase), .page_size = list_bytes};
-    uint32_t at = base + L_PACK;
-    for (uint32_t c = 0; c < cores; c++) {
-        uint32_t* page = reinterpret_cast<uint32_t*>(at);
-        uint32_t words = status == 1 ? encode_page(units, order, start, slot, c, page, list_bytes / 4) : 0;
-        if (words == 0) {
-            if (status == 1) {
-                status = 3;
-            }
-            page[0] = 0;
-            words = 1;
-        }
-        const uint32_t bytes = (words * 4 + 15) / 16 * 16;
-        stores_before_noc();
-        noc_async_write(at, lists.get_noc_addr(c), bytes);
-        at += bytes;
+    uint32_t* pack = reinterpret_cast<uint32_t*>(base + L_PACK);
+    if (status == 1 && !pack_pages(units, order, core_of, local_per_core, n, cores, list_bytes / 4, at, local_fill, pack)) {
+        status = 3;
     }
-    noc_async_write_barrier();
+    if (status == 1) {
+        stores_before_noc();
+        for (uint32_t c = 0; c < cores; c++) {
+            noc_async_write(base + L_PACK + at[c] * 4, lists.get_noc_addr(c), (at[c + 1] - at[c]) * 4);
+        }
+        noc_async_write_barrier();
+    }
     if (status != 1) {
         uint32_t* zero = reinterpret_cast<uint32_t*>(base + L_PAGES);
         for (uint32_t j = 0; j < 4; j++) {

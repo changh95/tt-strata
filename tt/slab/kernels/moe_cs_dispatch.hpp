@@ -7,12 +7,13 @@
 // Every pair is local (512 experts, no owner filter) and every chip builds the same lists. Split over cores (moe_cs_dispatch.cpp):
 //   worker k (tokens [S k, S k + S)): count_slice -> each prefix core its 64 experts' counts;
 //   prefix core p (experts [64 p, 64 p + 64)): prefix_range (the totals, the tiles of the range, per worker the earlier workers'
-//     counts) -> the other prefix cores its range's tiles; first_tiles_range (the range's first tiles after the earlier ranges' tiles)
-//     -> each worker its bases (32 first tile + earlier counts), the builders the totals and first tiles;
+//     counts) and range_sums (its share of the A' and B' targets' sums) -> the other prefix cores its range's tiles;
+//     first_tiles_range (the range's first tiles after the earlier ranges' tiles) -> the builders the totals, first tiles and sums,
+//     then each worker its bases (32 first tile + earlier counts);
 //   worker k: place_slice (its rows-table entries, grouped into runs of one expert's consecutive rows, and its tokens' token-table
 //     words) -> DRAM;
-//   builder A' / B': gate_up_units / down_units, the radix sort, lpt_fast, the pages; builder C: combine units of 10 planes (every
-//     token has its 10 slots), as the packed dispatch's.
+//   builder A' / B': the target from the 8 ranges' sums, gate_up_units_at / down_units_at, sort_units_qkey, lpt_fast, pack_pages;
+//     builder C: combine units of 10 planes (every token has its 10 slots), as the packed dispatch's, lpt_fast and pack_pages.
 // Everything is integer: 32-bit sums (moe_cs asserts they stay below 2^32) and integer division, so the device equals the host.
 #pragma once
 
@@ -128,21 +129,44 @@ inline uint32_t b_cost(uint32_t mt, uint32_t n_roles, uint32_t nvalid, bool wr_v
     return (read > work ? read : work) + r.unit_ns;
 }
 
-// moe_cs.gate_up_units: each used expert's row tiles in near-equal row blocks, the fewest whose (largest) block costs at most the
-// target = max(a core's fair share of the whole-expert units, their DRAM floor) / split_den. Returns the units, or cap + 1 if they do not
-// fit `out`.
-inline uint32_t gate_up_units(const uint32_t* counts, const uint32_t* first, uint32_t cores, const Rates& r, bool x_l1, uint32_t split_den,
-                              Unit* out, uint32_t cap) {
-    uint32_t sum_cost = 0, sum_bytes = 0;
-    for (uint32_t e = 0; e < kExperts; e++) {
-        if (counts[e]) {
-            const uint32_t mt = ceil_div(counts[e], 32);
-            sum_cost += a_cost(mt, x_l1, r);
-            sum_bytes += a_bytes(mt, x_l1);
+// A phase's target (moe_cs.gate_up_units / down_units): max(a core's fair share of the whole units' cost, their DRAM floor) / split_den
+inline uint32_t phase_target(uint32_t sum_cost, uint32_t sum_bytes, uint32_t cores, const Rates& r, uint32_t split_den) {
+    const uint32_t fair = sum_cost / cores, floor = sum_bytes / r.chip_bpns;
+    return (fair > floor ? fair : floor) / split_den;
+}
+
+// The sums behind the A' and B' targets over `n` experts' counts: the whole-expert A' units' cost and bytes, the whole-run B' blocks' cost
+// and bytes. A prefix core takes its range's (D'2), the builders add the 8 ranges' (integer sums: their order does not matter).
+struct Sums {
+    uint32_t a_cost, a_bytes, b_cost, b_bytes;
+};
+
+inline Sums range_sums(const uint32_t* counts, uint32_t n, const Rates& r, bool x_l1, uint32_t mt_b, bool wr_valid) {
+    Sums s = {0, 0, 0, 0};
+    for (uint32_t e = 0; e < n; e++) {
+        const uint32_t c = counts[e];
+        if (!c) {
+            continue;
+        }
+        const uint32_t mt_e = ceil_div(c, 32), parts = ceil_div(mt_e, mt_b);
+        s.a_cost += a_cost(mt_e, x_l1, r);
+        s.a_bytes += a_bytes(mt_e, x_l1);
+        uint32_t row0 = 0;
+        for (uint32_t i = 0; i < parts; i++) {
+            const uint32_t size = mt_e / parts + (i < mt_e % parts ? 1 : 0);
+            const uint32_t left = c - row0, nvalid = size * 32 < left ? size * 32 : left;
+            s.b_cost += b_cost(size, kRing, nvalid, wr_valid, r);
+            s.b_bytes += b_bytes(size, kRing, nvalid, wr_valid);
+            row0 += size * 32;
         }
     }
-    const uint32_t fair = sum_cost / cores, floor = sum_bytes / r.chip_bpns;
-    const uint32_t target = (fair > floor ? fair : floor) / split_den;
+    return s;
+}
+
+// moe_cs.gate_up_units with its target given (phase_target of the A' sums): each used expert's row tiles in near-equal row blocks, the
+// fewest whose (largest) block costs at most the target. Returns the units, or cap + 1 if they do not fit `out`.
+inline uint32_t gate_up_units_at(const uint32_t* counts, const uint32_t* first, uint32_t target, const Rates& r, bool x_l1, Unit* out,
+                                 uint32_t cap) {
     uint32_t n = 0;
     for (uint32_t e = 0; e < kExperts; e++) {
         if (!counts[e]) {
@@ -168,53 +192,116 @@ inline uint32_t gate_up_units(const uint32_t* counts, const uint32_t* first, uin
     return n;
 }
 
-// moe_cs.down_units: each used expert's row tiles in near-equal blocks of at most mt_b, each block split into 1, 2, 4 or 8 role runs, the
-// fewest whose units all cost at most the target (computed over the whole-run blocks, as gate_up_units'). Returns the units, or cap + 1.
-inline uint32_t down_units(const uint32_t* counts, const uint32_t* first, uint32_t cores, const Rates& r, uint32_t mt_b, bool wr_valid,
-                           uint32_t split_den, Unit* out, uint32_t cap) {
-    uint32_t sum_cost = 0, sum_bytes = 0;
-    for (uint32_t pass = 0; pass < 2; pass++) {
-        uint32_t target = 0;
-        if (pass == 1) {
-            const uint32_t fair = sum_cost / cores, floor = sum_bytes / r.chip_bpns;
-            target = (fair > floor ? fair : floor) / split_den;
+// moe_cs.down_units with its target given (phase_target of the B' sums, over the whole-run blocks): each used expert's row tiles in
+// near-equal blocks of at most mt_b, each block split into 1, 2, 4 or 8 role runs, the fewest whose units all cost at most the target.
+// Returns the units, or cap + 1.
+inline uint32_t down_units_at(const uint32_t* counts, const uint32_t* first, uint32_t target, const Rates& r, uint32_t mt_b, bool wr_valid,
+                              Unit* out, uint32_t cap) {
+    uint32_t n = 0;
+    for (uint32_t e = 0; e < kExperts; e++) {
+        if (!counts[e]) {
+            continue;
         }
-        uint32_t n = 0;
-        for (uint32_t e = 0; e < kExperts; e++) {
-            if (!counts[e]) {
-                continue;
-            }
-            const uint32_t mt_e = ceil_div(counts[e], 32), parts = ceil_div(mt_e, mt_b);
-            uint32_t g0 = first[e], row0 = 0;
-            for (uint32_t i = 0; i < parts; i++) {
-                const uint32_t size = mt_e / parts + (i < mt_e % parts ? 1 : 0);
-                const uint32_t left = counts[e] - row0, nvalid = size * 32 < left ? size * 32 : left;
-                if (pass == 0) {
-                    sum_cost += b_cost(size, kRing, nvalid, wr_valid, r);
-                    sum_bytes += b_bytes(size, kRing, nvalid, wr_valid);
-                } else {
-                    uint32_t runs = 1;
-                    for (; runs < kRing; runs *= 2) {
-                        if (b_cost(size, kRing / runs, nvalid, wr_valid, r) <= target) {
-                            break;
-                        }
-                    }
-                    for (uint32_t lo = 0; lo < kRing; lo += kRing / runs) {
-                        if (n >= cap) {
-                            return cap + 1;
-                        }
-                        dispatch::make_unit(out[n++], e, g0, size, lo, lo + kRing / runs, nvalid, b_cost(size, kRing / runs, nvalid, wr_valid, r));
-                    }
+        const uint32_t mt_e = ceil_div(counts[e], 32), parts = ceil_div(mt_e, mt_b);
+        uint32_t g0 = first[e], row0 = 0;
+        for (uint32_t i = 0; i < parts; i++) {
+            const uint32_t size = mt_e / parts + (i < mt_e % parts ? 1 : 0);
+            const uint32_t left = counts[e] - row0, nvalid = size * 32 < left ? size * 32 : left;
+            uint32_t runs = 1;
+            for (; runs < kRing; runs *= 2) {
+                if (b_cost(size, kRing / runs, nvalid, wr_valid, r) <= target) {
+                    break;
                 }
-                g0 += size;
-                row0 += size * 32;
             }
-        }
-        if (pass == 1) {
-            return n;
+            for (uint32_t lo = 0; lo < kRing; lo += kRing / runs) {
+                if (n >= cap) {
+                    return cap + 1;
+                }
+                dispatch::make_unit(out[n++], e, g0, size, lo, lo + kRing / runs, nvalid, b_cost(size, kRing / runs, nvalid, wr_valid, r));
+            }
+            g0 += size;
+            row0 += size * 32;
         }
     }
-    return 0;
+    return n;
+}
+
+// The whole-slab forms (the host reference): the sums over all 512 experts, the target, the units
+inline uint32_t gate_up_units(const uint32_t* counts, const uint32_t* first, uint32_t cores, const Rates& r, bool x_l1, uint32_t split_den,
+                              Unit* out, uint32_t cap) {
+    const Sums s = range_sums(counts, kExperts, r, x_l1, 1, true);
+    return gate_up_units_at(counts, first, phase_target(s.a_cost, s.a_bytes, cores, r, split_den), r, x_l1, out, cap);
+}
+
+inline uint32_t down_units(const uint32_t* counts, const uint32_t* first, uint32_t cores, const Rates& r, uint32_t mt_b, bool wr_valid,
+                           uint32_t split_den, Unit* out, uint32_t cap) {
+    const Sums s = range_sums(counts, kExperts, r, true, mt_b, wr_valid);
+    return down_units_at(counts, first, phase_target(s.b_cost, s.b_bytes, cores, r, split_den), r, mt_b, wr_valid, out, cap);
+}
+
+// The order LPT takes a phase's units in (moe_cs.lpt_order): a stable counting sort on the key (hi - cost) >> shift, hi and lo the
+// phase's largest and smallest cost and shift the fewest bits that bring hi - lo under 256, so costs descending in 256 buckets, ties in
+// emission order (ascending words, as gate_up_units_at / down_units_at emit them). One pass (the radix sort on the exact cost took
+// three, about 100 us of D''s 0.44 ms at 450 units). count: 256 words.
+inline void sort_units_qkey(const Unit* u, uint32_t n, uint32_t* order, uint32_t* count) {
+    uint32_t hi = 0, lo = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < n; i++) {
+        const uint32_t c = u[i].cost;
+        hi = c > hi ? c : hi;
+        lo = c < lo ? c : lo;
+    }
+    uint32_t shift = 0;
+    while (n && ((hi - lo) >> shift) > 255) {
+        shift++;
+    }
+    for (uint32_t b = 0; b < 256; b++) {
+        count[b] = 0;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        count[(hi - u[i].cost) >> shift]++;
+    }
+    for (uint32_t b = 0, at = 0; b < 256; b++) {
+        const uint32_t c = count[b];
+        count[b] = at;
+        at += c;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        order[count[(hi - u[i].cost) >> shift]++] = i;
+    }
+}
+
+// A phase's list pages, packed (moe_work.list_image): core c's page at pack + at[c] words (16 B aligned), its unit count then its units'
+// words in assignment order (core_of[i] is the core of the i-th unit in `order`, as lpt_fast leaves it; per_core its counts); at[cores]
+// = the packed words. Returns false if a page would hold more than max_words (status 3). Two passes in assignment order (bucket and
+// encode_page walked each core's units through two indirections). fill: cores words (the kernel's are RISC-local).
+inline bool pack_pages(const Unit* u, const uint32_t* order, const uint32_t* core_of, const uint32_t* per_core, uint32_t n, uint32_t cores,
+                       uint32_t max_words, uint32_t* at, uint32_t* fill, uint32_t* pack) {
+    for (uint32_t c = 0; c < cores; c++) {
+        fill[c] = 1;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        fill[core_of[i]] += u[order[i]].nw;
+    }
+    uint32_t w = 0;
+    for (uint32_t c = 0; c < cores; c++) {
+        if (fill[c] > max_words) {
+            return false;
+        }
+        at[c] = w;
+        pack[w] = per_core[c];
+        w += (fill[c] + 3) / 4 * 4;
+        fill[c] = at[c] + 1;
+    }
+    at[cores] = w;
+    for (uint32_t i = 0; i < n; i++) {
+        const Unit& x = u[order[i]];
+        uint32_t* dst = pack + fill[core_of[i]];
+        for (uint32_t j = 0; j < x.nw; j++) {
+            dst[j] = x.w[j];
+        }
+        fill[core_of[i]] += x.nw;
+    }
+    return true;
 }
 
 }  // namespace cs_dispatch

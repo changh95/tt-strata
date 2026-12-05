@@ -182,6 +182,33 @@ def down_units(counts: Sequence[int], first_tile: Sequence[int], cores: int, rat
     return out
 
 
+def lpt_order(units: Sequence, rates: W.Rates) -> list:
+    """The order LPT takes a phase's units in (D'2, moe_cs_dispatch.hpp sort_units_qkey): by the key (hi - cost) >> shift, hi and lo the
+    largest and smallest cost and shift the fewest bits that bring hi - lo under 256 (costs descending in 256 buckets), ties in the
+    given order (gate_up_units / down_units emit by ascending words). On real routing the costs take a few values far apart (A' 7, B' 15
+    at 2,048 rows), so this is the exact cost order there."""
+    costs = [u.cost(rates) for u in units]
+    if not units:
+        return []
+    hi, lo = max(costs), min(costs)
+    shift = 0
+    while (hi - lo) >> shift > 255:
+        shift += 1
+    return [u for _, _, u in sorted(((hi - c) >> shift, i, u) for i, (c, u) in enumerate(zip(costs, units)))]
+
+
+def assign_q(units: Sequence, cores: int, rates: W.Rates) -> list[list]:
+    """moe_work.assign (each unit to the least-loaded core, ties to the lower core) in lpt_order's order: the device dispatch's lists."""
+    loads = [0] * cores
+    plan: list[list] = [[] for _ in range(cores)]
+    for u in lpt_order(units, rates):
+        c = min(range(cores), key=lambda i: (loads[i], i))
+        plan[c].append(u)
+        loads[c] += u.cost(rates)
+        assert loads[c] < W.U32
+    return plan
+
+
 def snake(units: Sequence, cores: int, rates: W.Rates) -> list[list]:
     """The units in assign's order dealt to cores 0..n-1, then n-1..0, ...: no heap (a candidate for the device dispatch; §20.3 found
     it 5-25% worse than LPT on real routing)."""
@@ -221,7 +248,7 @@ def build_cs(indices, scores, cores: int, rates: W.Rates | None = None, mt_b: in
         g += mt
     tok_rows = [[where[(t, e)] for e in row] for t, row in enumerate(ind)]
     ft = [first_tile.get(e, 0) for e in range(EXPERTS)]
-    deal = W.assign if schedule == "lpt" else snake
+    deal = assign_q if schedule == "lpt" else snake
     a = deal(gate_up_units(counts, ft, cores, rates, x_l1, split_den), cores, rates)
     b = deal(down_units(counts, ft, cores, rates, mt_b, wr_valid, split_den), cores, rates)
     c_units = [W.CombineUnit(rt, ch, max(1, max(len(tok_rows[t]) for t in range(rt * TILE, rt * TILE + TILE))))

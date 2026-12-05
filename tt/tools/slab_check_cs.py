@@ -265,7 +265,8 @@ def run_cs_g2(ns, ens, log) -> dict:
         if cs.x_rm is not None:            # one x shard in L1 at a time, as in serving
             ttnn.deallocate(cs.x_rm)
             cs.x_rm = None
-        for vname, kw in VARIANTS.items():
+        skip = getattr(ns, "no_cs_variants", False)
+        for vname, kw in ({} if skip else VARIANTS).items():
             v = SlabMoeCs(mesh, ns.rows, ring, fidelity=ns.fidelity, cores=ns.cores, scratch=cs, **kw)
             v.plan(wind, wsc)
             v.upload()
@@ -278,13 +279,13 @@ def run_cs_g2(ns, ens, log) -> dict:
             v.close()
         cs.plan(wind, wsc)
         cs.upload()
-        for pname, bits in PROBES.items():
+        for pname, bits in ({} if skip else PROBES).items():
             cs.probe = bits
             log(f"probe {pname}: first run")
             S.first_run(ttnn, mesh, cs, wxt, cs01, cs2, log, phases="XAB")
             report["variants"][pname] = {"ms": S.time_ours(ttnn, mesh, cs, wxt, cs01, cs2, ns.reps, log, guard, sets=("A", "B"))}
         cs.probe = 0
-        report["verdict_variants"] = {"pass": all(v.get("equal_default", True) for v in report["variants"].values())}
+        report["verdict_variants"] = {"pass": all(v.get("equal_default", True) for v in report["variants"].values()), "skipped": skip}
         today.close()
         cs.close()
     finally:
