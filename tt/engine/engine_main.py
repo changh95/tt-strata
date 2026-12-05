@@ -31,6 +31,7 @@ SLAB_MOE_ENTRY = "slab.moe:routed_partial"
 # moe_compute: the column-split slab MoE takes every form of 32 rows or more (tt/patches/p1-slab-moe 0002: QWEN38_SLAB_MOE_CHUNKS=1 sends
 # the 32- and 128-row forms to the hook too)
 SLAB_MOE_CS_ENTRY = "slab.moe:routed_partial_cs"
+EXPERT_LAYOUTS = ("packed", "column")
 SLAB_MOE_CHUNKS_ENV = "QWEN38_SLAB_MOE_CHUNKS"
 DEMO_MOE_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/moe.py")
 # --prefill-qsa slab (P1 RP3a): every prefill slab's local QSA attention rows by tt-strata's union-tile kernel (tt/slab/qsa.py attention_rows)
@@ -110,6 +111,12 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the gated residual (hyper-connection read and write) of every prefill slab: the demo's chain, or tt-strata's kernels "
                         "(tt/slab/gr.py; P1 RP2a-1, docs/tt/prefill-rp2-gr.md §4) through the demo's hook (needs tt/patches/p1-slab-gr and "
                         "--prefill-slab)")
+    d.add_argument("--expert-layout", choices=EXPERT_LAYOUTS, default="packed",
+                   help="the routed experts' layout (docs/tt/moe-balance-plan.md): packed, the demo's 128 experts a chip; column, the column split "
+                        "(every chip a quarter of every expert's intermediate). Column: every prefill form of 32 rows or more takes tt-strata's "
+                        "column-split slab MoE (tt/slab/moe.py routed_partial_cs; needs --prefill-moe slab and tt/patches/p1-slab-moe 0002), and "
+                        "nothing may run the demo's moe_compute on the experts, so it needs --decode resident or resident-mtp. The prefill side "
+                        "only so far: the cache and the resident's kernels follow with the plan's item e")
     d.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own, next to the demo's hardware_profiles.py)")
     d.add_argument("--fabric", choices=engine_fabric.FABRICS, default="line",
                    help="line: FABRIC_1D over three of the four links (the demo's own open); ring: FABRIC_1D_RING with "
@@ -389,7 +396,27 @@ def entry(argv: list[str]) -> int:
     elif ns.decode != "demo":
         print(f"strata-tt-engine: --decode {ns.decode} needs the demo backend", file=sys.stderr)
         return 2
+    why = expert_layout_refusal(ns)
+    if why:
+        print(f"strata-tt-engine: --expert-layout column {why}", file=sys.stderr)
+        return 2
     return run_serve(ns)
+
+
+def expert_layout_refusal(ns: argparse.Namespace) -> str | None:
+    """Why the column-split layout cannot run with these options, or None. With it the demo's moe_compute must never run on the experts
+    (it would read the column split as the packed layout): its decode, verifier and lane forms (below 32 rows) keep moe_compute, so the
+    decode must be the resident's (resident or resident-mtp; resident-idle still decodes with the demo, --score teacher-forces on it),
+    and every prefill form of 32 rows or more takes the column-split slab MoE (--prefill-moe slab)."""
+    if getattr(ns, "expert_layout", "packed") != "column":
+        return None
+    bad = [why for why, cond in (("needs the demo backend", ns.backend != "demo"),
+                                 (f"needs --decode resident or resident-mtp, not {ns.decode} (the demo's decode runs moe_compute on the experts)",
+                                  ns.decode not in ("resident", "resident-mtp")),
+                                 ("needs --prefill-moe slab (every prefill form takes the column-split slab MoE)",
+                                  getattr(ns, "prefill_moe", "demo") != "slab"),
+                                 ("does not take --score (it teacher-forces on the demo's decode)", bool(getattr(ns, "score", None)))) if cond]
+    return "; ".join(bad) or None
 
 
 if __name__ == "__main__":

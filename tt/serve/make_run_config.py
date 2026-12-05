@@ -36,6 +36,11 @@ kernels, docs/tt/prefill-rp2-gr.md §4), each off by default: their records add 
 defaults are decided together, after the MoE's, the QSA's and the fabric's: the first of (both, PLE alone, GR alone) whose own records
 exist, else neither. With either on, the replay takes the combination's own records (required) when made, else the ring's, the QSA's or
 the MoE's path's, only reported.
+`--expert-layout column` (the MoE balance, docs/tt/moe-balance-plan.md; off by default): the column-split expert layout. So far its prefill
+side: every prefill form of 32 rows or more takes the column-split slab MoE (needs --prefill-moe slab, which it then defaults to, and the
+resident decode, since the demo's own decode would run moe_compute on the experts). Its records add `-cs` last
+(`pack-<tier>[-<decode>]...[-ring]-cs-greedy-records.jsonl`), required when made; without them every replay is only reported (the
+packed path's records do not hold for it).
 """
 from __future__ import annotations
 
@@ -86,13 +91,14 @@ def patched_tree_default(tree: Path | None = None) -> Path | None:
 
 
 def pack_records_default(tier: str, data: Path | None = None, decode: str = "demo", prefill_moe: str = "demo",
-                         prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo") -> Path | None:
+                         prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
+                         expert_layout: str = "packed") -> Path | None:
     """`<data>/ref/pack-<tier>-greedy-records.jsonl`, the pack's start-up replay records, if made (G5 for a pack); with the resident decode
     `pack-<tier>-resident-greedy-records.jsonl`, the resident path's own (tt/tools/pack_records.py with `--decode resident`); with resident-mtp
     (P1 R7, ADR-018: MTP-on has records of its own) `pack-<tier>-resident-mtp-greedy-records.jsonl`."""
     suffix = ({"resident": "-resident", "resident-mtp": "-resident-mtp"}.get(decode, "") + ("-slabmoe" if prefill_moe == "slab" else "")
               + ("-slabqsa" if prefill_qsa == "slab" else "") + ("-slabple" if prefill_ple == "slab" else "")
-              + ("-slabgr" if prefill_gr == "slab" else "") + ("-ring" if fabric == "ring" else ""))
+              + ("-slabgr" if prefill_gr == "slab" else "") + ("-ring" if fabric == "ring" else "") + ("-cs" if expert_layout == "column" else ""))
     path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}{suffix}-greedy-records.jsonl"
     return path if path.is_file() else None
 
@@ -102,7 +108,8 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           mtp: int | None = None, prefill_slab: int | str | None = 2048, prefill_event_rows: int | None = None, pack: str | None = None,
           pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None, tt_metal: str | None = None,
           demo_env: dict[str, str] | None = None, decode: str = "demo", resident_kcb_kb: int | None = None, prefill_moe: str = "demo",
-          prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo") -> dict:
+          prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
+          expert_layout: str = "packed") -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -143,6 +150,16 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
             raise SystemExit(f"--fabric is one of {engine_fabric.FABRICS}, got {fabric!r}")
         if fabric != "line":                                   # (the line is the engine's default: a line config names no fabric)
             args += ["--fabric", fabric]
+        if expert_layout != "packed":                          # (packed is the engine's default)
+            if expert_layout != "column":
+                raise SystemExit(f"--expert-layout is packed or column, got {expert_layout!r}")
+            if decode not in ("resident", "resident-mtp"):
+                raise SystemExit("--expert-layout column needs --decode resident or resident-mtp: the demo's decode runs moe_compute on the experts")
+            if prefill_moe != "slab":
+                raise SystemExit("--expert-layout column needs --prefill-moe slab: every prefill form takes the column-split slab MoE")
+            args += ["--expert-layout", expert_layout]
+    elif expert_layout != "packed":
+        raise SystemExit("--expert-layout column needs the demo backend")
     return {
         "engine": "strata",
         "exe": str(REPO / "tt" / "engine" / "strata-tt-engine"),
@@ -209,6 +226,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="line: FABRIC_1D over three of the four links; ring: FABRIC_1D_RING over all four (tt/engine/engine_fabric.py; needs the "
                         "patched tree with tt/patches/p1-fabric-ring built); with ring the replay records are the ring path's own when made, else "
                         "the line path's, reported only; default ring where the ring path's own records exist, else line")
+    p.add_argument("--expert-layout", choices=("packed", "column"), default="packed",
+                   help="the routed experts' layout: packed (the demo's) or column (the MoE balance's column split; so far the prefill side: "
+                        "needs the resident decode, sets --prefill-moe slab; its records are the path's with -cs, required when made, else "
+                        "every replay only reported)")
     p.add_argument("--pack", default=str(DEFAULT_PACK) if DEFAULT_PACK.is_dir() else None,
                    help="directory of a Strata pack's GGUF shards (the weights; the checkpoint stays for MTP); default: Strata's recommended pack "
                         "(owner 2026-12-02) when it is on disk; 'none' = the original checkpoint")
@@ -219,6 +240,7 @@ def main(argv: list[str] | None = None) -> int:
                                      "(strata-deps/tt-metal-p1, tt/patches/p1-packed-routing) when built, else the pinned tree; 'pinned' = the pinned tree")
     p.add_argument("--out", required=True)
     ns = p.parse_args(argv)
+    given_records, given_gate = ns.replay_records, ns.replay_gate
     if ns.pack == "none":
         ns.pack = None
     if ns.tt_metal is None:
@@ -236,6 +258,10 @@ def main(argv: list[str] | None = None) -> int:
             ns.decode = "resident" if ns.resident_kcb_kb is not None or (checked and ns.mtp is None) else "demo"
     if ns.decode == "resident-mtp" and ns.resident_kcb_kb is None:
         ns.resident_kcb_kb = RESIDENT_MTP_KCB_KB
+    if ns.expert_layout == "column":
+        if ns.prefill_moe not in (None, "slab"):
+            p.error("--expert-layout column needs --prefill-moe slab: every prefill form takes the column-split slab MoE")
+        ns.prefill_moe = "slab"
     if ns.prefill_moe is None:                # the slab MoE where it has been checked with its own records (the lead, 2026-12-04, delegated by the owner)
         slab_checked = bool(ns.tt_metal and ns.pack) and pack_records_default(ns.pack_tier, decode=ns.decode, prefill_moe="slab") is not None
         ns.prefill_moe = "slab" if slab_checked and not ns.replay_records else "demo"
@@ -306,7 +332,17 @@ def main(argv: list[str] | None = None) -> int:
             own = pack_records_default(ns.pack_tier)
             if own is not None:
                 ns.replay_records = str(own)
+    if ns.expert_layout == "column" and ns.pack and not given_records:   # the column path's own records, required; else all reported
+        own = pack_records_default(ns.pack_tier, decode=ns.decode, prefill_moe=ns.prefill_moe, prefill_qsa=ns.prefill_qsa, fabric=ns.fabric,
+                                   prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr, expert_layout="column")
+        if own is not None:
+            ns.replay_records, ns.replay_gate = str(own), given_gate or "require"
+        else:
+            ns.replay_gate = given_gate or "report"
     resident_decode = ns.decode in ("resident", "resident-mtp")
+    if ns.expert_layout == "column" and not resident_decode:
+        p.error(f"--expert-layout column needs --decode resident or resident-mtp, not {ns.decode}: the demo's decode runs moe_compute on the "
+                "experts")
     if ns.mtp is None:
         ns.mtp = 0 if resident_decode else 4
     if resident_decode and ns.mtp:
@@ -328,7 +364,8 @@ def main(argv: list[str] | None = None) -> int:
                 pack=absolute(ns.pack) if ns.pack else None, pack_tier=ns.pack_tier, replay_gate=ns.replay_gate,
                 replay_records=absolute(ns.replay_records) if ns.replay_records else None, tt_metal=absolute(ns.tt_metal) if ns.tt_metal else None,
                 demo_env=dict(DEMO_LEVERS) if levers else None, decode=ns.decode, resident_kcb_kb=ns.resident_kcb_kb, prefill_moe=ns.prefill_moe,
-                prefill_qsa=ns.prefill_qsa, fabric=ns.fabric, prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr)
+                prefill_qsa=ns.prefill_qsa, fabric=ns.fabric, prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr,
+                expert_layout=ns.expert_layout)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

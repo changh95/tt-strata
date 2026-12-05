@@ -87,6 +87,26 @@ def test_the_column_layout_takes_every_form_through_the_cs_entry(tmp_path):
         sys.path[:] = saved
 
 
+def test_the_expert_layout_flag_and_what_column_refuses():
+    """--expert-layout packed|column (default packed, the MoE balance's switch, plan §5 e): column refuses every option where the demo's
+    moe_compute would run on the experts (its decode, resident-idle, --score) and needs the slab MoE; the INFO names the chunk switch."""
+    ap = E.build_parser()
+    assert ap.parse_args(["--serve"]).expert_layout == "packed"
+    with pytest.raises(SystemExit):
+        ap.parse_args(["--serve", "--expert-layout", "columns"])
+    ok = ap.parse_args(["--serve", "--expert-layout", "column", "--decode", "resident-mtp", "--prefill-moe", "slab", "--prefill-slab", "2048"])
+    assert E.expert_layout_refusal(ok) is None
+    assert E.expert_layout_refusal(ap.parse_args(["--serve", "--decode", "demo"])) is None          # packed: nothing to refuse
+    for argv, why in ((["--decode", "demo", "--prefill-moe", "slab"], "resident or resident-mtp"),
+                      (["--decode", "resident-idle", "--prefill-moe", "slab"], "resident or resident-mtp"),
+                      (["--decode", "resident"], "--prefill-moe slab"),
+                      (["--decode", "resident", "--prefill-moe", "slab", "--score", "q.jsonl"], "--score"),
+                      (["--backend", "fake", "--decode", "resident", "--prefill-moe", "slab"], "demo backend")):
+        assert why in E.expert_layout_refusal(ap.parse_args(["--serve", "--expert-layout", "column", *argv]))
+    assert D.prefill_moe_info({"QWEN38_SLAB_MOE": "slab.moe:routed_partial_cs", "QWEN38_SLAB_MOE_CHUNKS": "1"}, {}) == {
+        "prefill_moe": "slab.moe:routed_partial_cs", "prefill_moe_chunks": "on"}
+
+
 def test_the_demo_environment_applies_it(tmp_path, monkeypatch):
     env, seen = {}, []
     monkeypatch.setattr(E.os, "environ", env)

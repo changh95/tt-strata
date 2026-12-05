@@ -60,6 +60,13 @@ def test_every_form_shares_one_scratch_allocated_at_the_first_call(cs):
             assert allocs[before:] == [[1, 1, rows, 2560]]                     # after the first call: only the call's own partial
         d, a, b, c = t.calls[calls:]                                           # D', A', B', C, one program each for the mesh
         assert d[0][0] is routing.indices and d[0][1] is routing.scores and c[0][-1] is out
+        (pa,) = a[1].values()                                                   # A''s reader: the same per-core arg count every form
+        lens = {len(args) for col in pa.kernels[0].runtime_args.values() for args in col.values()}
+        assert lens == ({1 + SM.CS_X_SHARD_SLOTS} if not sharded else {1}), (rows, lens)
+        if not sharded:
+            shard = list(pa.kernels[0].runtime_args.values())[0]
+            first = next(iter(shard.values()))
+            assert all(v != 0 for v in first[1:1 + rows // 32]) and all(v == 0 for v in first[1 + rows // 32:])
         assert untilized[-1] == ((rows, "DRAM", "INTERLEAVED") if sharded else (rows, "L1", "HEIGHT_SHARDED"))
     assert len({id(o) for o in outs}) == len(outs)
     owner = SM._CS_SCRATCH[id(mesh)]

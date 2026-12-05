@@ -87,6 +87,8 @@ def prefill_moe_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     so far (the warm passes and the slab captures: 0 would mean the hook never ran) and the forms it built (tt/slab/moe.py STATS)."""
     entry = environ.get("QWEN38_SLAB_MOE") or "demo"
     out = {"prefill_moe": entry}
+    if environ.get("QWEN38_SLAB_MOE_CHUNKS") == "1":           # the column-split layout: the 32- and 128-row forms take the hook too
+        out["prefill_moe_chunks"] = "on"
     slab = modules.get("slab.moe")
     if entry != "demo" and slab is not None and hasattr(slab, "STATS"):
         out["prefill_moe_calls"] = str(slab.STATS["calls"])

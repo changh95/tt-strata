@@ -886,10 +886,22 @@ same bytes as moe_compute's today: at 32 rows ~240 experts × 0.69 MB = 0.17 GB 
   must be DRAM interleaved. One SlabMoeCs per (rows, x_src) runs on one owner's scratch and tables. The owner is made at the first call;
   under a trace capture that is refused, since the demo's warm passes must come first. D', X', A', B' and C run every call, with a new
   partial per call. `check_overflows` and the engine's INFO cover it beside the packed drop-in.
-- **The engine:** `--prefill-moe slab` with `expert_layout` "column" (item e's switch, not built yet; until then the attribute is absent and
-  the layout is packed) sets both variables. It refuses a demo tree without 0002 or a contrary environment.
+- **The engine:** `--expert-layout packed|column` (default packed; the name agreed with decode2 for plan §5 e, which extends it to the
+  cache and the resident). With column and `--prefill-moe slab` the engine sets both variables; it refuses a demo tree without 0002 or
+  a contrary environment. Column refuses every option where the demo's moe_compute would run on the experts: the demo's decode,
+  resident-idle (the demo still decodes), --score (it teacher-forces on the demo), and any decode but resident / resident-mtp
+  (`engine_main.expert_layout_refusal`). `make_run_config --expert-layout column` writes it, sets --prefill-moe slab, and names the
+  records `-cs` (last); without them every replay is only reported. INFO adds `prefill_moe_chunks=on`.
 - **Not seen yet on the device:** the A' CBs (about 0.7 MB a core) beside the chunk forms' L1 tensors (the 32-row form's x, the shared
   partial). A clash raises at enqueue; it does not hang.
+- **The first device steps** (`probes/p1/cssmoke/cs-smoke.sh`, 0002 applied on tt-metal-p1 first):
+  - **cs-plumb:** engine_smoke start, stop and quit on the serving config plus `--expert-layout column`, on the packed cache. The values
+    are wrong by design (the CS kernels read the packed tensors), but every form warms, captures and replays: no program-cache miss after
+    the warm-up, no CB clash, the INFO's calls and forms, the resident's L1 report.
+  - **cs-real:** `slab_check moe-cs` on decode2's column-split cache (layer 0 and the MTP layer, loaded by path). The serving engine
+    (packed) runs one request with the MoE tap on both layers. Then routed_partial_cs runs on the tapped slab in three forms: 2,048 rows,
+    its first 128, and its first 32 with x width-sharded in L1. Checked per form: D' word for word, the four chips' sum against the demo's
+    packed partial, each chip's quarter and the sum against the float32 oracle on 32 tokens, and its time.
 
 ### 20.6 The G2 timing probe (one slab_check run, about 25 min)
 

@@ -11,6 +11,7 @@
     slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--gr-programs] [--gr-variant K=V,...] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
     slab_check.py ple       --out OUT.json [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [-- ENGINE OPTIONS]
     slab_check.py cs-g2     --out OUT.json [--rows 2048] [--hot 600] [--reps 10] [--no-cs-variants] [-- ENGINE OPTIONS]   (tt/tools/slab_check_cs.py)
+    slab_check.py moe-cs    --out OUT.json [--cs-layers 0,mtp] [--cs-root DIR] [--cs-oracle-tokens 32] [--reps 10] [-- ENGINE OPTIONS]
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
 tt/tools/thermal_log.py. ENGINE OPTIONS are the serving run-config's args: the mesh (and for `moe` the whole engine) opens as the engine
@@ -459,7 +460,8 @@ def dispatch_report(ttnn, moe) -> dict:
         want = W.rows_image(plan, moe.tiles_max).reshape(-1, W.ROW_ENTRY_WORDS)
         real = torch.tensor([t != W.PAD for t in plan.row_token] + [False] * (rows.shape[0] - len(plan.row_token)))
         out["rows_equal"].append(bool(torch.equal(rows[real][:, :2], want[real][:, :2])))
-        out["tok_equal"].append(bool(torch.equal(u32(moe.tables["tok"], c).reshape(-1), W.tok_image(plan).reshape(-1))))
+        tok = W.tok_image(plan).reshape(-1)                                         # (a form on a larger form's tables: its rows only)
+        out["tok_equal"].append(bool(torch.equal(u32(moe.tables["tok"], c).reshape(-1)[: tok.numel()], tok)))
         same = True
         for name, per_core in (("list_a", plan.a), ("list_b", plan.b), ("list_c", plan.c)):
             dev, host = u32(moe.tables[name], c), W.list_image(per_core, moe.cores_padded)
@@ -2180,7 +2182,7 @@ def analyze_qsa(dev: dict, ours: dict | None = None) -> dict:
 def main(argv: list[str]) -> int:
     own, engine_argv = (argv[: argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("synthetic", "moe", "qsa", "qsa-synthetic", "gr", "ple", "cs-g2"))
+    ap.add_argument("mode", choices=("synthetic", "moe", "qsa", "qsa-synthetic", "gr", "ple", "cs-g2", "moe-cs"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, default=2048)
     ap.add_argument("--reps", type=int, default=10)
@@ -2221,6 +2223,11 @@ def main(argv: list[str]) -> int:
                          "math, 8 one chunk an item, 16 no marking, 32 no mask add, 64 no tilize, 128 no matmuls), e.g. 8,24,6,4,3,32,64,128")
     ap.add_argument("--no-oracle", action="store_true", help="moe: skip the float32 oracle and the model (reads back the layer's experts)")
     ap.add_argument("--also-mt-a", default="4", help="moe: other --mt-a values to check against the demo and time after the main check")
+    ap.add_argument("--cs-layers", type=gr_layers, default=gr_layers("0,mtp"),
+                    help="moe-cs: the layers whose slab MoE the tap keeps and the column-split drop-in reruns on their column-split tensors "
+                         "(0..47, mtp)")
+    ap.add_argument("--cs-root", default=None, help="moe-cs: the column-split cache root (default decode2's of the Q2_0 pack)")
+    ap.add_argument("--cs-oracle-tokens", type=int, default=32, help="moe-cs: tokens the float32 oracle covers (from the first)")
     ap.add_argument("--no-cs-variants", action="store_true",
                     help="cs-g2: skip step 3 (the variants and probes on the first window; for a D' change, which leaves A' / B' as they are)")
     ap.add_argument("--dispatch", default="device", choices=("device", "host"),
@@ -2282,13 +2289,17 @@ def main(argv: list[str]) -> int:
         M.pin_cpus(ens)
         M.demo_environment(ens)
         report = slab_check_cs.run_cs_g2(ns, ens, log)
+    elif ns.mode == "moe-cs":
+        import slab_check_cs
+        ns.cs_root = ns.cs_root or str(slab_check_cs.CS_ROOT)
+        report = slab_check_cs.run_moe_cs(ns, ens, log)
     else:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
     summary = {k: report.get(k) for k in ("dispatch", "overflow_check", "dispatch_variants", "rates_variants", "verdict_kernels",
                                           "verdict_kernel", "verdict_kernels_lowfi", "verdict_l1_query", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr",
-                                          "verdict_layouts", "verdict_projections", "verdict_speed", "warmed", "ours", "summary", "verdict_g2", "verdict_variants",
+                                          "verdict_layouts", "verdict_projections", "verdict_speed", "warmed", "ours", "summary", "verdict_g2", "verdict_variants", "verdict_cs",
                                           "sums_vs_oracle", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)

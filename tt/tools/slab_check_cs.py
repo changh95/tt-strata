@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import slab_check as S
@@ -293,3 +294,222 @@ def run_cs_g2(ns, ens, log) -> dict:
             guard.restore()
         report["close_errors"] = prefill_probe.close_mesh(ttnn, mesh)
     return report
+
+
+# ---- moe-cs: the column-split drop-in on real weights (docs/tt/prefill-rp1-slab-moe.md §20.5) ------------------------------------------
+# decode2's column-split cache of the Q2_0 pack (the demo's own file names, headers, shapes and manifest schema; backbone/layer-XX and
+# mtp/layer-00). Loaded one file at a time by path (ttnn.load_tensor onto the mesh in the stored ring memory config), never through the
+# demo's whole-model loader (bf4.py:1362-1400 would convert any missing layer into the root it is given).
+CS_ROOT = S.ROOT.parent / "strata-data" / "tt-cache" / "caches" / "bf4-experts-cs-pack-Q2_0-99f2c6a2f433"
+MTP_TAP_INDEX = 48                    # moe_tap's first-call order: backbone layers 0..47, then the MTP layer's slab pass
+CS_FORMS = ((2048, "dram"), (128, "dram"), (32, "l1"))   # the slab; a 128-row chunk; a 32-row chunk (x width-sharded in L1, as handed over)
+CS_HARD_PCC, CS_HARD_REL = 0.9995, 0.02                  # broken by a wide margin (a hard stop); the oracle's own gate stays EXIT_*
+
+
+def cs_layer_dir(root: Path, layer) -> Path:
+    """The cache identity directory's layer directory: backbone/layer-XX, or mtp/layer-00 for "mtp"."""
+    dirs = [p for p in Path(root).iterdir() if (p / "manifest.json").exists()]
+    if len(dirs) != 1:
+        raise RuntimeError(f"want one column-split cache identity under {root}, found {dirs}")
+    return dirs[0] / ("mtp/layer-00" if layer == "mtp" else f"backbone/layer-{int(layer):02d}")
+
+
+def dram_view(ttnn, mesh) -> dict:
+    v = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
+    return {"free_per_bank": int(v.total_bytes_free_per_bank), "largest_free_per_bank": int(v.largest_contiguous_bytes_free_per_bank)}
+
+
+def oracle_quarters(ttnn, x, ind, sc, tokens: int, w01, w2) -> list:
+    """float32 per column-split chip c: its K quarter of the routed output on the first `tokens` tokens, [tokens, 2560] each; the experts
+    read back from the packed tensors (as moe mode's oracle), one packed chip's used experts at a time (host memory)."""
+    import torch
+    import torch.nn.functional as F
+    from slab import moe_cs as CS
+    out = [torch.zeros(tokens, S.HIDDEN) for _ in range(S.CHIPS)]
+    for p in range(S.CHIPS):
+        used = sorted({int(e) % S.PER_CHIP for t in range(tokens) for e in ind[t].tolist() if int(e) // S.PER_CHIP == p})
+        exp = S.device_experts(ttnn, w01, w2, p, used)
+        for t in range(tokens):
+            xt = x[t].float()
+            for e, s in zip(ind[t].tolist(), sc[t].float().tolist()):
+                if int(e) // S.PER_CHIP != p:
+                    continue
+                gate_up, down = exp[int(e) % S.PER_CHIP]
+                for c in range(S.CHIPS):
+                    sl = CS.cols(c)
+                    g = F.linear(xt, gate_up[:S.INTER].float()[sl])
+                    u = F.linear(xt, gate_up[S.INTER:].float()[sl])
+                    out[c][t] += s * F.linear(F.silu(g) * u, down.float()[:, sl])
+        del exp
+    return out
+
+
+def run_moe_cs(ns, ens, log) -> dict:
+    """slab_check.py moe-cs: the engine (the serving config, the packed cache) runs one request of the prompt with the MoE tap on
+    --cs-layers (a backbone layer and/or the MTP layer's slab pass); then, per layer, its column-split tensors from decode2's cache and
+    routed_partial_cs (the serving entry) on the tapped slab's inputs in three forms (CS_FORMS). Per form: D''s tables and lists word for
+    word against the host's (a hard stop), the four chips' sum against the demo's (the tapped packed partial's rows), each chip's
+    quarter and the sum against the float32 oracle on the first --cs-oracle-tokens tokens (and the demo's sum against it), and its time
+    (one call: D', X', A', B', C). Misses allowed except in the timed traces (MissGuard)."""
+    import torch
+    taps = [MTP_TAP_INDEX if layer == "mtp" else int(layer) for layer in ns.cs_layers]
+    os.environ["QWEN38_SLAB_MOE"] = "slab.moe_tap:routed_partial"
+    os.environ["SLAB_TAP_LAYER"] = ",".join(str(i) for i in taps)
+    os.environ["SLAB_TAP_ROWS"] = str(ns.rows)
+    ens.prefill_moe = "demo"           # the tap is the slabs' MoE hook here (the demo's stream), not the serving config's slab MoE
+    ens.expert_layout = "packed"
+    import engine_main as M
+    M.pin_cpus(ens)
+    M.demo_environment(ens)
+    from engine_backend import GenRequest
+    from engine_demo import DemoBackend
+    by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
+    ids = by_name[ns.prompt_name]["ids"]
+    root = Path(ns.cs_root)
+    report: dict = {"mode": "moe-cs", "layers": {}, "prompt": ns.prompt_name, "prompt_tokens": len(ids), "rows": ns.rows,
+                    "cs_root": str(root), "engine_args": ns.engine_argv}
+    for layer in ns.cs_layers:
+        d = cs_layer_dir(root, layer)
+        if not all((d / f"{n}_dtype_BFLOAT4_B_layout_TILE.tensorbin").is_file() for n in ("w0_w1", "w2")):
+            report["error"] = f"no column-split tensors for layer {layer} under {d}"
+            return report
+    backend = DemoBackend(ens)
+    try:
+        report["info"] = backend.start(log)
+
+        class Hk:
+            def on_progress(self, done, total):
+                pass
+
+            def on_token(self, t):
+                pass
+
+            def should_stop(self):
+                return None
+        res = backend.generate(GenRequest(max_new=1, ids=list(ids), sampling=None, keys={}), Hk())
+        report["request"] = {"finish": res.finish}
+        import ttnn
+        from slab import moe_tap
+        report["tap"] = {"instances": moe_tap.TAP.get("instances", 0), "layers": sorted(moe_tap.TAPS)}
+        missing = [i for i in taps if "x" not in moe_tap.TAPS.get(i, {})]
+        if missing:
+            report["error"] = f"the tap never kept the slab MoE of call-order index {missing} (no {ns.rows}-row slab, or no MTP slab pass)"
+            return report
+        chain = backend.session.chain
+        mesh = chain.mesh
+        guard = S.MissGuard(mesh, getattr(chain, "misses_forbidden", False))
+        try:
+            for layer, index in zip(ns.cs_layers, taps):
+                rep = report["layers"][str(layer)] = {}
+                try:
+                    check_cs_layer(ns, rep, ttnn, torch, mesh, chain, moe_tap.TAPS[index], layer, root, guard, log)
+                except S.ListsDiffer as e:
+                    rep["dispatch_error"] = e.rep
+                    report["error"] = f"layer {layer}: {e}"
+                    break
+                except Exception as e:                           # noqa: BLE001  (e.g. no DRAM room or a circular-buffer clash: reported)
+                    report["error"] = f"layer {layer}: {type(e).__name__}: {str(e)[:600]}"
+                    break
+        finally:
+            guard.restore()
+    finally:
+        report["close_errors"] = backend.close()
+    report["verdict_cs"] = verdict_cs(report)
+    return report
+
+
+def check_cs_layer(ns, rep, ttnn, torch, mesh, chain, tap, layer, root, guard, log) -> None:
+    import types
+
+    from slab import moe as SM
+    if layer != "mtp":
+        import engine_resident
+        pair = engine_resident.routed_pairs(chain.construction.builder.expert_streamer, [int(layer)])[0]
+        rep["tap_is_the_layer"] = (pair[1].buffer_address() == tap["w01"].buffer_address()
+                                   and pair[2].buffer_address() == tap["w2"].buffer_address())
+    rep["dram_before"] = dram_view(ttnn, mesh)
+    d = cs_layer_dir(root, layer)
+    cs01 = ttnn.load_tensor(str(d / "w0_w1_dtype_BFLOAT4_B_layout_TILE.tensorbin"), device=mesh)
+    cs2 = ttnn.load_tensor(str(d / "w2_dtype_BFLOAT4_B_layout_TILE.tensorbin"), device=mesh)
+    try:
+        rep["dram_loaded"] = dram_view(ttnn, mesh)
+        rep["same_as_packed"] = {name: [tuple(int(v) for v in a.shape) == tuple(int(v) for v in b.shape), a.dtype == b.dtype,
+                                        a.memory_config() == b.memory_config()] for name, a, b in (("w01", cs01, tap["w01"]),
+                                                                                                    ("w2", cs2, tap["w2"]))}
+        if not all(all(v) for v in rep["same_as_packed"].values()):
+            raise RuntimeError(f"the column-split tensors are not in the packed ones' shape, dtype and memory config: {rep['same_as_packed']}")
+        ind, sc = SM.routing_to_host(tap["scores"], tap["indices"])
+        x = S.one_chip(ttnn, tap["x"], 0).reshape(ns.rows, S.HIDDEN)
+        demo = torch.stack([p.reshape(ns.rows, S.HIDDEN) for p in S.per_chip(ttnn, tap["demo"])]).sum(0)
+        T = ns.cs_oracle_tokens
+        log(f"layer {layer}: the float32 oracle on {T} tokens")
+        quarters = oracle_quarters(ttnn, x, ind, sc, T, tap["w01"], tap["w2"])
+        full = sum(quarters)
+        rep["demo_vs_oracle"] = S.stats(demo[:T], full)
+        moe = types.SimpleNamespace(mesh_device=mesh)
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        rep["forms"] = {}
+        for rows, where in CS_FORMS:
+            f = rep["forms"][str(rows)] = {"x": where}
+            made = []
+            if rows == ns.rows:
+                xs, scores, indices = tap["x"], tap["scores"], tap["indices"]
+            else:
+                xs = ttnn.slice(tap["x"], (0, 0, 0, 0), (1, 1, rows, S.HIDDEN), memory_config=dram)
+                scores = ttnn.slice(tap["scores"], (0, 0, 0, 0), (1, 1, rows, S.TOP_K), memory_config=dram)
+                indices = ttnn.slice(tap["indices"], (0, 0, 0, 0), (1, 1, rows, S.TOP_K), memory_config=dram)
+                made += [xs, scores, indices]
+            if where == "l1":
+                xs = ttnn.to_memory_config(xs, tap["moe"].hidden_act_memory_config)
+                made.append(xs)
+            routing = types.SimpleNamespace(scores=scores, indices=indices)
+            x_src = SM.check_inputs_cs(ttnn, xs, routing, rows)
+            form = SM.cs_form(mesh, rows, x_src)
+            f["x_src"] = x_src
+            f["dispatch"] = S.prepare(ttnn, mesh, form, ind[:rows], sc[:rows], (scores, indices), "device", log)
+            t0 = time.perf_counter()
+            with S.bounded(f"layer {layer}: routed_partial_cs on {rows} rows, its first run", S.STEP_BUDGET_S, log):
+                out = SM.routed_partial_cs(moe, xs, routing, cs01, cs2)
+                ttnn.synchronize_device(mesh)
+            f["first_run_s"] = round(time.perf_counter() - t0, 2)
+            got = [p.reshape(rows, S.HIDDEN) for p in S.per_chip(ttnn, out)]
+            ttnn.deallocate(out)
+            total = torch.stack(got).sum(0)
+            t = min(T, rows)
+            f["sum_vs_demo"] = S.stats(total, demo[:rows])
+            f["sum_vs_oracle"] = S.stats(total[:t], full[:t])
+            f["chips_vs_oracle"] = [S.stats(got[c][:t], quarters[c][:t]) for c in range(S.CHIPS)]
+            keep: list = []
+            f["ms"] = S.time_trace(ttnn, mesh, lambda: SM.routed_partial_cs(moe, xs, routing, cs01, cs2), ns.reps, keep, log,
+                                   f"layer {layer}: the timing trace of routed_partial_cs on {rows} rows", guard)
+            for k in keep:
+                ttnn.deallocate(k)
+            for k in made:
+                ttnn.deallocate(k)
+            log(json.dumps({"layer": layer, "rows": rows, **{k: v for k, v in f.items() if k != "dispatch"}}))
+    finally:
+        ttnn.deallocate(cs01)
+        ttnn.deallocate(cs2)
+
+
+def verdict_cs(report: dict) -> dict:
+    """pass: every layer and form ran, D' equal, and every sum and chip within CS_HARD_* of the oracle (a wide-margin break); also
+    whether the sums meet the oracle gate (EXIT_*) and stay within 1.25 x the demo's own distance to the oracle (reported)."""
+    rows, ok, gate = [], not report.get("error"), True
+    for layer, rep in report.get("layers", {}).items():
+        forms = rep.get("forms", {})
+        if len(forms) != len(CS_FORMS):
+            ok = False
+        demo_rel = (rep.get("demo_vs_oracle") or {}).get("rel")
+        for rows_, f in forms.items():
+            checks = [f.get("sum_vs_oracle", {}), *f.get("chips_vs_oracle", [])]
+            hard = (f.get("dispatch", {}).get("equal") and all(c.get("finite") and c["pcc"] >= CS_HARD_PCC and c["rel"] <= CS_HARD_REL
+                                                                 for c in checks))
+            s = f.get("sum_vs_oracle", {})
+            meets = bool(s.get("finite") and s["pcc"] >= S.EXIT_PCC and s["rel"] <= S.EXIT_REL
+                         and (demo_rel is None or s["rel"] <= 1.25 * demo_rel + 1e-4))
+            ok &= bool(hard)
+            gate &= meets
+            rows.append({"layer": layer, "rows": int(rows_), "hard": bool(hard), "oracle_gate": meets, "sum_rel": s.get("rel"),
+                         "demo_rel": demo_rel, "ms": f.get("ms")})
+    return {"pass": bool(ok and rows), "oracle_gate": bool(gate and rows), "forms": rows}

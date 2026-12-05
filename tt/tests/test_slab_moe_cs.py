@@ -158,6 +158,7 @@ def built_cs(monkeypatch, **kw):
 @pytest.mark.parametrize("kw", [{}, {"x_src": 0, "w_slots": 2, "wr_valid": 0}])
 def test_every_cs_kernel_gets_what_it_reads(monkeypatch, kw):
     t, moe, untilized, C = built_cs(monkeypatch, **kw)
+    from slab import moe as SM
     assert len(t.calls) == 3
     cbs = moe.cb_bytes()
     for (io, pd), phase in zip(t.calls, "abc"):
@@ -178,7 +179,10 @@ def test_every_cs_kernel_gets_what_it_reads(monkeypatch, kw):
             per_core = [len(v) for col in k.runtime_args.values() for v in col.values()]
             assert facts["rt"] < min(per_core), path.name
             if path.name == "moe_cs_a_reader.cpp":
-                assert min(per_core) == 1 + (moe.rows // 32 if moe.x_src else 0)     # the slot, then the shard cores' coordinates
+                assert min(per_core) == max(per_core) == 1 + (SM.CS_X_SHARD_SLOTS if moe.x_src else 0)   # the slot, the shard cores
+                if moe.x_src:                                                    # (padded: one count for every form, one program)
+                    first = next(iter(next(iter(k.runtime_args.values())).values()))
+                    assert all(first[1:1 + moe.rows // 32]) and not any(first[1 + moe.rows // 32:])
         total = sum(size for _, _, size in cb_index.values())
         assert total == cbs[phase]
         assert total + (cbs["x_shard"] if phase == "a" else 0) <= L1_BELOW_LOWEST_BUFFER

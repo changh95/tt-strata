@@ -162,3 +162,61 @@ def test_cs_g2_runs_end_to_end_on_stand_ins(monkeypatch, tmp_path):
     rep = G.run_cs_g2(ns, types.SimpleNamespace(), lines.append)
     assert not rep.get("error") and set(rep["g2"]) == {w[0] for w in G.WINDOWS}
     assert rep["variants"] == {} and rep["verdict_variants"] == {"pass": True, "skipped": True}
+
+
+def test_moe_cs_finds_the_layers_files(tmp_path):
+    """moe-cs: backbone/layer-XX and mtp/layer-00 under the cache's one identity directory; anything else refused."""
+    import slab_check_cs as G
+    ident = tmp_path / "abc"
+    (ident / "backbone" / "layer-07").mkdir(parents=True)
+    (ident / "manifest.json").write_text("{}")
+    assert G.cs_layer_dir(tmp_path, 7) == ident / "backbone" / "layer-07"
+    assert G.cs_layer_dir(tmp_path, "mtp") == ident / "mtp" / "layer-00"
+    (tmp_path / "def").mkdir()
+    (tmp_path / "def" / "manifest.json").write_text("{}")
+    with pytest.raises(RuntimeError, match="one column-split cache identity"):
+        G.cs_layer_dir(tmp_path, 0)
+
+
+def test_moe_cs_oracle_quarters_sum_to_the_routed_output(monkeypatch):
+    """oracle_quarters (one packed chip's experts at a time) gives each column-split chip's K quarter, and the four add up to the routed
+    output: moe_cs.oracle on the same experts."""
+    import slab_check as S
+    import slab_check_cs as G
+    from slab import moe_cs as CS
+    g = torch.Generator().manual_seed(3)
+    experts = {e: (torch.randn(2 * S.INTER, S.HIDDEN, generator=g) * 0.02, torch.randn(S.HIDDEN, S.INTER, generator=g) * 0.02)
+               for e in range(512)}
+    asked = []
+
+    def device_experts(ttnn, w01, w2, chip, used):
+        asked.append((chip, list(used)))
+        return {e: experts[chip * 128 + e] for e in used}
+    monkeypatch.setattr(S, "device_experts", device_experts)
+    T = 4
+    x = torch.randn(8, S.HIDDEN, generator=g)
+    ind = torch.stack([torch.randperm(512, generator=g)[:10] for _ in range(8)])
+    sc = torch.rand(8, 10, generator=g)
+    q = G.oracle_quarters(None, x, ind, sc, T, "w01", "w2")
+    for c in range(4):
+        assert torch.allclose(q[c], CS.oracle(x, ind, sc, experts, chip=c, tokens=range(T)), atol=1e-5)
+    assert torch.allclose(sum(q), CS.oracle(x, ind, sc, experts, tokens=range(T)), atol=1e-4)
+    assert [c for c, _ in asked] == [0, 1, 2, 3] and all(max(u, default=0) < 128 for _, u in asked)
+    assert sorted(c * 128 + e for c, u in asked for e in u) == sorted({int(e) for t in range(T) for e in ind[t]})
+
+
+def test_moe_cs_verdict():
+    import slab_check_cs as G
+    good = {"finite": True, "pcc": 0.99998, "rel": 0.006}
+    form = {"dispatch": {"equal": True}, "sum_vs_oracle": good, "chips_vs_oracle": [good] * 4, "ms": 0.3}
+    rep = {"layers": {"0": {"demo_vs_oracle": good, "forms": {str(r): dict(form) for r, _ in G.CS_FORMS}}}}
+    v = G.verdict_cs(rep)
+    assert v["pass"] and v["oracle_gate"] and len(v["forms"]) == 3
+    rep["layers"]["0"]["forms"]["32"] = dict(form, chips_vs_oracle=[good, good, good, {"finite": True, "pcc": 0.999, "rel": 0.05}])
+    assert not G.verdict_cs(rep)["pass"]
+    rep["layers"]["0"]["forms"]["32"] = dict(form, sum_vs_oracle={"finite": True, "pcc": 0.99998, "rel": 0.009})   # 1.5 x the demo's
+    v = G.verdict_cs(rep)
+    assert v["pass"] and not v["oracle_gate"]
+    rep["layers"]["0"]["forms"]["32"] = dict(form, dispatch={"equal": False})
+    assert not G.verdict_cs(rep)["pass"]
+    assert not G.verdict_cs({"layers": {}})["pass"] and not G.verdict_cs({"error": "x", "layers": rep["layers"]})["pass"]

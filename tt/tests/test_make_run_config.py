@@ -247,3 +247,46 @@ def test_the_resident_decode_is_the_default_where_its_records_exist(tmp_path, mo
     assert a[a.index("--decode") + 1] == "resident" and a[a.index("--replay-records") + 1] == str(res_rec)
     M.main([*base, "--mtp", "4"])                                                         # and the demo decode with MTP 4
     assert "--decode" not in args() and args()[args().index("--mtp") + 1] == "4"
+
+
+def test_the_column_expert_layout(tmp_path, monkeypatch):
+    """--expert-layout column: the engine's switch with the slab MoE and the resident decode (refused otherwise); its records are the
+    path's with -cs, required when made, else every replay only reported."""
+    assert "--expert-layout" not in cfg()["args"]
+    a = cfg(decode="resident-mtp", prefill_moe="slab", expert_layout="column")["args"]
+    assert a[a.index("--expert-layout") + 1] == "column"
+    for kw in ({"decode": "demo", "prefill_moe": "slab"}, {"decode": "resident"}, {"backend": "fake"}):
+        with pytest.raises(SystemExit, match="column"):
+            cfg(expert_layout="column", **kw)
+    tree = tmp_path / "tt-metal-p1"
+    (tree / "ttnn" / "ttnn").mkdir(parents=True)
+    (tree / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (tree / "python_env").mkdir()
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", tree)
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    monkeypatch.setattr(M, "DATA", tmp_path)
+    (tmp_path / "ref").mkdir()
+    rec = tmp_path / "ref" / "pack-q2_0-resident-mtp-slabmoe-greedy-records.jsonl"     # the packed slab path's records: required there
+    rec.write_text("{}\n")
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", str(pack), "--cache-root", str(tmp_path / "c"), "--log",
+            str(tmp_path / "l" / "e.log"), "--out", str(out), "--decode", "resident-mtp", "--fabric", "line", "--prefill-qsa", "demo",
+            "--prefill-ple", "demo", "--prefill-gr", "demo"]
+    args = lambda: json.loads(out.read_text())["args"]  # noqa: E731
+    M.main(base)
+    assert args()[args().index("--replay-gate") + 1] == "require" and "--expert-layout" not in args()
+    M.main([*base, "--expert-layout", "column"])                                     # column: the slab MoE, every replay reported
+    a = args()
+    assert a[a.index("--expert-layout") + 1] == "column" and a[a.index("--prefill-moe") + 1] == "slab"
+    assert a[a.index("--replay-gate") + 1] == "report"
+    cs = tmp_path / "ref" / "pack-q2_0-resident-mtp-slabmoe-cs-greedy-records.jsonl"
+    cs.write_text("{}\n")
+    assert M.pack_records_default("Q2_0", tmp_path, decode="resident-mtp", prefill_moe="slab", expert_layout="column") == cs
+    M.main([*base, "--expert-layout", "column"])                                     # its own records: required
+    a = args()
+    assert a[a.index("--replay-records") + 1] == str(cs) and a[a.index("--replay-gate") + 1] == "require"
+    with pytest.raises(SystemExit):
+        M.main([*base, "--expert-layout", "column", "--prefill-moe", "demo"])
+    with pytest.raises(SystemExit):
+        M.main([*base[:-10], "--decode", "demo", "--expert-layout", "column"])

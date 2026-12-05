@@ -59,7 +59,8 @@ ERROR_WORDS = 16                   # the dispatch's errors page: per phase p, wo
 DISPATCH_CAP_MIN = 128             # moe_dispatch.cpp: the radix sort's counters need cap + 128 cores >= 256
 MARK_WORDS = 32                    # the dispatch's marks: pages 0-2 the builders' steps (A, B, C), page 3 + k worker k's (kMarkWords)
 DISPATCH_WORKERS_MAX = 16
-CS_DISPATCH_BUILDERS, CS_DISPATCH_PREFIX, CS_DISPATCH_WORKERS_MAX = 3, 8, 64   # kernels/moe_cs_dispatch.cpp: A' B' C, the 8 prefix cores
+CS_DISPATCH_BUILDERS, CS_DISPATCH_PREFIX, CS_DISPATCH_WORKERS_MAX = 3, 8, 64
+CS_X_SHARD_SLOTS = 2048 // TILE    # A''s reader: the x shard cores' coordinates, one slot per row tile of the largest form (ROWS_MAX)   # kernels/moe_cs_dispatch.cpp: A' B' C, the 8 prefix cores
 DISPATCH_BUILDERS = 3              # moe_dispatch.cpp version 2: phases A, B and C's lists built in parallel on logical cores 0, 1, 2
 
 
@@ -462,12 +463,20 @@ class SlabMoeCs(SlabMoe):
         return self.x_rm
 
     def _shard_coords(self) -> list[int]:
+        """The x shard cores' NOC coordinates (x | y << 16) for A''s reader, padded with zeros to CS_X_SHARD_SLOTS: every form's A'
+        program then has the same per-core runtime-arg count. generic_op's cache key hashes the kernels, their compile-time args and the
+        counts of common args and of per-core arg lists, not each core's arg count (ttnn/cpp/ttnn/operations/generic/device/
+        generic_op_device_operation.cpp:57-75), so the 1,024-row form hit the 2,048-row form's program and failed its override (65 against
+        33 args: queue195's plumbing smoke). The reader reads only the entries of its rows (kernels/moe_cs_a_reader.cpp)."""
         ttnn = self.ttnn
+        n = self.rows // TILE
+        if n > CS_X_SHARD_SLOTS:
+            raise ValueError(f"the x shard of {self.rows} rows needs {n} cores; A''s reader takes {CS_X_SHARD_SLOTS}")
         out = []
-        for x, y in self.cores[: self.rows // TILE]:
+        for x, y in self.cores[:n]:
             p = self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
             out.append(int(p.x) | int(p.y) << 16)
-        return out
+        return out + [0] * (CS_X_SHARD_SLOTS - n)
 
     def _cs_kernels(self, name: str, named: list, common: dict, reader_extra: list):
         """reader (RISCV_1, NOC 1), writer (RISCV_0, NOC 0), compute: kernels/moe_cs_<name>_*.cpp; runtime arg 0 the core's slot, the

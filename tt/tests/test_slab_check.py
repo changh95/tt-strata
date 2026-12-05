@@ -87,6 +87,36 @@ def test_the_tap_keeps_one_layers_inputs_and_the_demos_partial(monkeypatch):
     assert len(log) == n and tap["calls"] == 2
 
 
+def test_the_tap_keeps_several_layers(monkeypatch):
+    """SLAB_TAP_LAYER=0,2 (slab_check moe-cs: a backbone layer and the MTP layer's slab pass, by first-call order): TAPS holds each
+    listed layer's copies, TAP the first's."""
+    import types
+    fake = types.ModuleType("ttnn")
+    fake.DRAM_MEMORY_CONFIG = "dram"
+    fake.graph = types.SimpleNamespace(is_graph_capture_active=lambda: False)
+    fake.clone = lambda t, memory_config=None: ("buf", t)
+    fake.copy = lambda src, dst: None
+    monkeypatch.setitem(sys.modules, "ttnn", fake)
+    from slab import moe_tap
+    monkeypatch.setattr(moe_tap, "TAP", {})
+    monkeypatch.setattr(moe_tap, "TAPS", {})
+    monkeypatch.setattr(moe_tap, "_ORDER", {})
+    monkeypatch.setenv("SLAB_TAP_LAYER", "0,2")
+    monkeypatch.setenv("SLAB_TAP_ROWS", "2048")
+
+    class Moe:
+        def _routed_partial_stream(self, x, routing, w01, w2):
+            return "partial"
+    layers = [Moe() for _ in range(3)]
+    x = types.SimpleNamespace(shape=(1, 1, 2048, 2560))
+    for _ in range(2):
+        for i, m in enumerate(layers):
+            moe_tap.routed_partial(m, x, types.SimpleNamespace(scores="s", indices="i"), f"w01-{i}", "w2")
+    assert set(moe_tap.TAPS) == {0, 2} and moe_tap.TAPS[0] is moe_tap.TAP
+    assert moe_tap.TAP["layer"] == 0 and moe_tap.TAPS[2]["layer"] == 2 and moe_tap.TAPS[2]["moe"] is layers[2]
+    assert moe_tap.TAPS[2]["w01"] == "w01-2" and moe_tap.TAPS[2]["calls"] == 2 and moe_tap.TAP["instances"] == 3
+
+
 def test_the_hang_watchdog_names_the_step_and_exits(monkeypatch):
     import time
     import types
