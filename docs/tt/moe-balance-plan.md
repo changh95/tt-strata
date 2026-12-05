@@ -17,20 +17,23 @@ Sources: the probe (c8dc63e4; `tt/resident/README.md` "Balanced experts"; `strat
 - **Projected:** −0.55 to −0.80 ms per 2-row step: serving 1K 154.5 → 162-166 tok/s, 4K 143.5 → 150-154, 32K 141.5 → 148-151.
 - **The cost:** a new expert cache, new decode MoE kernels, the slab MoE re-addressed, and no `moe_compute` left at serving (§6).
 
-## 2. Acceptance criteria
+## 2. Acceptance
 
-1. Decode MoE bit-exact against the column-split mirror in `fn_moe` (fixed records and the router path, `r3_check`), and within today's
-   tolerance against the fp64 reference (`r3_check --zero-mixers`: today rel 0.55% for the MoE path).
-2. Records for every serving config (new: the reduction order changes, §7); Ref A' no worse than today's 15 hard misses; G7 ≥ 49/50 on the
-   serving config.
-3. The speed gate: 2-row tpot at 1K / 4K / 32K, no context slower; at 1K the step faster by 0.55-0.80 ms (the projection; below 0.4 ms
-   is G1's stop); the serving speed table at 1K / 4K / 32K with output tok/s.
-4. Size: the fed pair at KCB 40 through the size and pairing checks (today 2,032 B spare in the streamer group, which the MoE code is
-   in: §4.4).
-5. DRAM free after the captures not worse than today's by more than 0.5 GB per chip.
-6. The MTP draft layer's MoE (512 experts) on the new layout, in decode and in its slab pass.
-7. One copy of the experts on the device; the demo's packed cache stays on disk for the demo's own runs.
-8. Prefill: the slab MoE's time on the new layout within +10% of today's (gate G2, §6.2), every `moe_compute` call at serving gone.
+The change serves only when every line holds, on the serving config (the ring, PLE + GR, MTP K=1), with the switch on (§5 e) against
+the same tree with it off:
+
+| Gate | Criterion | How |
+| --- | --- | --- |
+| Decode correctness | bit-exact against `fn_moe`'s column-split mirror (fixed records and the router path); within today's tolerance against the fp64 reference (MoE path rel 0.55%) | `r3_check fixed`, `router`, `--zero-mixers` (§8 steps 4-5) |
+| Records | new records for every serving config (the reduction order changes, §7), each repeated: `--repeat 2` identical | the records round (§8 step 8) |
+| Ref A' | hard misses ≤ today's 15; near ties reported | the Ref A' run on the new records |
+| G7 | ≥ 49 / 50 | as for every numerics change |
+| Decode speed | 2-row tpot at 1K / 4K / 32K: no context slower (the speed gate, 0.03 ms), and the 2-row step faster by ≥ 0.4 ms (G1; projected 0.55-0.80) | `r2_check tpot --rows 2` before / after |
+| Serving speed | the speed table at 1K / 4K / 32K: output tok/s up at all three; prompt tok/s not lower than G2's +10% slab MoE allows: ~93 ms of slab MoE per 2048-row slab (49 layers × ~1.9 ms) → +9.3 ms a slab → 4K 3,701 → ≥ ~3,640 tok/s (−1.6%), 32K 4,181 → ≥ ~4,100 (−1.9%) | `engine_speed` |
+| Size | the fed pair at KCB 40 through the size and pairing checks (today 2,032 B spare in the streamer group, where the MoE code is: §4.4); tpot / timing at 48, R6 at 32 | `kernel_size --program fed / tpot / timing / r6` |
+| DRAM | free DRAM after the captures not worse than today's by more than 0.5 GB per chip | the engine's post-capture report |
+| MTP | the draft layer's 512-expert MoE on the new layout, in decode and in its slab pass, every form | the records and G7 run it |
+| One copy | one copy of the experts on the device; no `moe_compute` call left at serving (§6.3); the demo's packed cache stays on disk for the demo's own runs | the engine's INFO (`prefill_moe=`), DRAM report |
 
 ## 3. The layout (the spec prefill2 builds the slab MoE against)
 
@@ -76,21 +79,8 @@ Per expert per bank 3.75 blocks (today 15, on the owning chip only); compute per
 
 ### 4.2 Files
 
-| File | Change |
-| --- | --- |
-| `tt/resident/fn_moe.py` | the spec: `cs_layout` (the map of §3), `emulate_chip_cs` (bit-level mirror of 4.1 on one chip), `record_cs` (all experts, global ids), the four chips' sum against `routed_partial` |
-| `tt/resident/qwen36_resident/kernels/streamer_common.hpp` | named arg `expert_layout` (0 packed, 1 column) → kMoeCs; the piece constants (2.5 + 1.25 blocks, the read packets) |
-| `streamer_reader.cpp` | MoeStream: per expert the bank's 86,400 B piece (half blocks at the 2.5-block boundary) |
-| `streamer_compute.cpp` | moe_w01 (10 K × 10 tiles, ct 4 / 4 / 2, fp32 partials out), the owner's sum + silu · u · w, moe_w2 (kt 5) |
-| `streamer_writer.cpp` | the partials to the owners, the activations' multicast, the counts |
-| `mlp_hub.cpp` | the record with all experts (route_phase), the same on every chip |
-| `tt/resident/qwen36_resident/model.py` | `expert_layout` (env `RESIDENT_EXPERT_LAYOUT`), the address table of the new tensors, the activation CB (5 tiles an expert), the partial CBs |
-| `tt/resident/r6_engine.py`, `r7_engine.py`, `fn_mtp.py` | load the column-split cache (and the MTP layer's) instead of the demo's tensors |
-| `tt/engine/engine_resident.py`, `engine_main.py`, `tt/serve/make_run_config.py` | the serving switch (§5 e) |
-| `tt/tests/test_fn_moe.py`, `test_kernel_size_program.py` | the spec's checks; the switch's builds |
-
-The old path stays behind the switch until the change is served; then it is removed, so the serving build carries one MoE path (the
-streamer group has 2,032 B spare at KCB 40; §4.4).
+The decode part of §11. The old path stays behind the switch until the change is served; then it is removed, so the serving build
+carries one MoE path (the streamer group has 2,032 B spare at KCB 40; §4.4).
 
 ### 4.3 A host walk of the MoE dataflow
 
@@ -184,8 +174,10 @@ prefill side. G1 and G2 are the stop points.
 What carries over: the cache tool (a regrouping of whole quantized tiles, with a byte-level check), the decode pipeline's K-split with an
 owner sum (any expert width split over chips), the switch and the records round. What does not: its experts sit in a host tier and come
 over PCIe; a column split there makes every chip fetch a quarter of every selected expert — the same bytes, four times the transfers and
-the PCIe latency four times per expert — so its layout is its own decision, made against its host-tier measurements. Its top-6 of 384
-also spreads less unevenly per chip than Qwen's top-10 of 512.
+the PCIe latency four times per expert — so its layout is its own decision, made against its host-tier measurements. What decides it:
+whether the host-to-chip expert reads are bound by each chip's link bandwidth (then four quarter-reads over four links cost about one
+whole read, and the split's balance wins) or by the number of transfers and their latency (then each expert whole on one chip wins);
+measured on T2's PCIe links when DeepSeek starts.
 
 ## 10. Risks
 
@@ -197,3 +189,47 @@ also spreads less unevenly per chip than Qwen's top-10 of 512.
 - **Size at KCB 40** (§4.4).
 - **T1 (one p150):** a single chip holds all four quarters — the same bytes as today's single-chip layout — so T1 needs its own cache form;
   not in this plan.
+
+## 11. Files to touch
+
+**Converter (item a):**
+- `tt/tools/expert_cs_cache.py` (new): the converter, its byte-level check and checksums, the manifest.
+- `tt/slab/bf4_layout.py`: the column-split map next to the packed one, shared by the converter, the decode and the slab MoE.
+- `tt/tests/test_expert_cs_cache.py` (new): the map against the packer on tagged tensors (as `test_slab_bf4_layout.py` does), a small
+  conversion round trip.
+
+**Decode (items b, d):**
+- `tt/resident/fn_moe.py`: `cs_layout`, `emulate_chip_cs`, `record_cs`; the four chips' sum against `routed_partial`.
+- `tt/resident/qwen36_resident/kernels/streamer_common.hpp`: named arg `expert_layout` (kMoeCs), the piece constants.
+- `.../kernels/streamer_reader.cpp`: MoeStream on the 86,400 B piece.
+- `.../kernels/streamer_compute.cpp`: moe_w01 (10 K × 10 tiles, partials), the owner's sum + silu · u · w, moe_w2 (kt 5).
+- `.../kernels/streamer_writer.cpp`: the partials to the owners, the activations' multicast, the counts.
+- `.../kernels/mlp_hub.cpp`: the record of all experts, the same on every chip.
+- `tt/resident/qwen36_resident/model.py`: `expert_layout` from `RESIDENT_EXPERT_LAYOUT`, the address table, the activation and partial
+  CBs.
+- `tt/resident/r6_engine.py`, `r7_engine.py`, `fn_mtp.py`: load the column-split cache, the MTP layer's too.
+- `tt/resident/r3_check.py`, `r2_check.py`: `--expert-layout` for fixed / router / timing; `tt/resident/kernel_size.py`: the switch's
+  builds.
+- `tt/resident/README.md`: the layout and the pipeline.
+
+**Slab MoE (items c, d: prefill2):**
+- `tt/slab/moe.py`, `moe_plan.py`, `moe_work.py`: 512 experts per chip, units without role runs in A, the CB plan.
+- `tt/slab/kernels/moe_common.hpp`, `moe_read.hpp`, `moe_dispatch.hpp`, `moe_dispatch.cpp`, `moe_a_reader.cpp`, `moe_a_compute.cpp`,
+  `moe_a_writer.cpp`, `moe_b_reader.cpp`, `moe_b_compute.cpp`, `moe_b_writer.cpp` (phase C unchanged).
+- `tt/slab/moe_tap.py`, `tt/tools/slab_check.py`: the oracle on the new layout, no `moe_compute` reference.
+- The demo patches (`tt/patches/`): the slab hook for every form (128 / 32-row chunks, tails, the MTP twins), `admit_slab_call` and the
+  shape checks.
+- `docs/tt/prefill-rp1-slab-moe.md`.
+
+**Engine switch (item e):**
+- `tt/engine/engine_main.py`: `--expert-layout {packed,column}`.
+- `tt/engine/engine_resident.py`: `RESIDENT_EXPERT_LAYOUT` in `resident_env`, as the ring's.
+- `tt/engine/engine_demo.py`: the demo's prefill gets the new tensors and the slab hook only.
+- `tt/serve/make_run_config.py`: writes the switch, names the records `-cs`.
+
+**Tests:**
+- `tt/tests/test_fn_moe.py`, `test_kernel_size_program.py`, `test_engine_resident.py`, `test_make_run_config.py` (decode, switch);
+- `tt/tests/test_slab_bf4_layout.py`, `test_slab_moe_plan.py`, `test_slab_moe_work.py`, `test_slab_dispatch.py`
+  (+ `slab_dispatch_harness.cpp`), `test_slab_moe_device_contract.py`, `test_slab_rp1_fixes.py`, `test_slab_check.py`,
+  `test_slab_dropin.py` (slab);
+- `tt/tests/test_moe_slice_probe.py`: retired with the probe's switch.
