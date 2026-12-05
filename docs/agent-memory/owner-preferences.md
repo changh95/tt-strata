@@ -17,6 +17,10 @@
   (`docs/tt/qb2-regen-lessons.md`).
 - **Prefill redesign answers (owner, 2026-12-04):** a tolerance-level change of the prompt state is fine as long as the evals pass (Ref A',
   G7, records remade); the RP1 slab-MoE drop-in may go into serving early at the lead's judgment; the decode expert layout is reviewed later.
+- **Owner decisions, 2026-12-05:** the ring fabric serves (approved, done). The column-split expert layout ("MoE balance": chip c holds
+  intermediate tiles [5c, 5c+5) of every expert, one copy for decode and prefill) is approved: plan first (`docs/tt/moe-balance-plan.md`),
+  then the change. Demo deviations we find (e.g. the demo's prefill and decode PLE scale all four branches by branch 0's gamma,
+  `docs/tt/prefill-ple-onepass.md`) are recorded internally only: do NOT report them upstream or anywhere outside the private repo.
 - **Form of the engine (owner, 2026-12-04):** our engine is Python code, not one binary (unlike the bare-metal engine). Host code is Python
   driving ttnn / `ttnn.generic_op`; device kernels are C++ sources that tt-metal compiles at run time; no host binary or firmware of our own.
   A binary at run time only if ever needed. Follow Strata's engine rules as closely as possible: the server starts `[exe, "--serve", *args]`
