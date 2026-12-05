@@ -38,6 +38,7 @@ PKG = "models.demos.blackhole.qwen38_flash_next"
 WRAPS = [
     ("ttnn.layer", "Qwen38TTNNDecoderLayer", "forward_chunk_generic", "layer"),          # layer.py:1395
     ("ttnn.layer", "Qwen38TTNNDecoderLayer", "_inject_ple_slab", "ple"),                 # layer.py:1319
+    ("ttnn.layer", "Qwen38TTNNDecoderLayer", "_inject_ple_chunk_hook", "ple"),           # layer.py:1428 (p1-slab-ple 0002, --prefill-ple every)
     ("ttnn.ple", "Qwen38TTNNPLE", "inject_rows", "ple"),                                 # ple.py:1514
     ("ttnn.ple", "Qwen38TTNNPLE", "commit_rows", "ple"),                                 # ple.py:1541
     ("ttnn.ple", "Qwen38TTNNPLE", "commit_rows_full", "ple"),                            # ple.py:1723

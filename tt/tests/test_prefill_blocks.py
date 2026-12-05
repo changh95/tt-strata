@@ -138,6 +138,7 @@ def test_the_labeler_records_nested_calls_roles_captures_and_replays():
     assert B.BLOCK_ORDER.index("moe.slab") < B.BLOCK_ORDER.index("moe.compute") and "qsa.slab" in B.BLOCK_ORDER
     wrapped = {(c, m): lab for _mod, c, m, lab in B.WRAPS}
     assert wrapped[("Qwen38TTNNMoE", "_routed_partial_hook")] == "moe.slab" and wrapped[("Qwen38TTNNQSA", "_slab_qsa_hook_rows")] == "qsa.slab"
+    assert wrapped[("Qwen38TTNNDecoderLayer", "_inject_ple_chunk_hook")] == "ple"            # the PLE on the chunk forms (--prefill-ple every)
 
 
 def test_analyze_splits_each_session_by_block_and_finds_the_requests_and_positions():
