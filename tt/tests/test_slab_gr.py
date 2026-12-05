@@ -618,11 +618,9 @@ def fake_ttnn(alive, programs):
     return t
 
 
-def test_read_and_write_rows_on_a_stand_in(monkeypatch):
-    """gr.read_rows / write_rows with every ttnn call stood in for (the kernels by the float32 mirrors above, the projections and
-    the collectives in numpy): the wiring is our model (gr_stats.ours_read / ours_write), the read leaves only the block and the
-    injection [1, 1, rows, 32] fp32 alive (the state keeps the residual it was given), the write only its output, and each slab form
-    builds its programs once."""
+def stand_in_gr(monkeypatch):
+    """The stand-in ttnn (fake_ttnn), the demo modules gr.read_rows imports, a layer's module with random weights on 4 chips, and a
+    128-row residual: (t, module, mesh, residual, w, r_np, programs, alive, keep, rng)."""
     import types as _types
     rows, R = 128, 128
     alive: set = set()
@@ -672,6 +670,58 @@ def test_read_and_write_rows_on_a_stand_in(monkeypatch):
     rng = np.random.default_rng(82)
     r_np = [bf16(rng.standard_normal((1, B, R, HL)).astype(F32) * 3) for _ in range(4)]
     residual = FakeT(r_np, "bf16", keep)
+    return t, module, mesh, residual, w, r_np, programs, alive, keep, rng
+
+
+def test_slab_checks_gr_timing_runs_on_the_stand_in(monkeypatch):
+    """slab_check's GR timing paths on the stand-in (time_trace replaced by one call): time_gr's four sides (ours, the copying
+    projections, RP2a-1, the demo's), time_gr_programs' steps (both projections, both layouts' kernels, the probes, half and quarter
+    grids) and run_ours_gr / warm_ours_gr in every layout and projection; nothing is left allocated."""
+    import contextlib
+    import types as _types
+    import slab_check as S
+    t, module, mesh, residual, w, r_np, programs, alive, keep, rng = stand_in_gr(monkeypatch)
+    t.synchronize_device = lambda mesh: None
+    t.clone = lambda x, memory_config=None: FakeT([c.copy() for c in x.c()], x.dtype, alive)
+    t.get_device_tensors = lambda x: x.c()
+    t.to_torch = lambda d: torch.from_numpy(np.asarray(d))
+    y = FakeT([bf16(rng.standard_normal((1, 1, 128, HL)).astype(F32)) for _ in range(4)], "bf16", keep)
+    entry = {"module": module, "res_in": residual, "blk_in": y}
+    calls = []
+
+    def one_call(ttnn, mesh, call, reps, keep_list, log=print, what="", guard=None):
+        keep_list.append(call())
+        calls.append(what)
+        return 0.01
+    monkeypatch.setattr(S, "time_trace", one_call)
+    guard = _types.SimpleNamespace(allowed=contextlib.nullcontext)
+    demo = {"read_rows": lambda m, r: GR.read_rows(m, r, layout=0, projections="copy"),
+            "write_rows": lambda m, b, st: GR.write_rows(m, b, st, layout=0)}
+    ms = S.time_gr(t, mesh, entry, 2, lambda m: None, guard, demo, "stand-in")
+    assert set(ms) == {f"{side}_{op}" for side in ("ours", "copy", "old", "demo") for op in ("read", "write")}
+    assert S.speed_gr({**ms, "ours_read": 0.011})["faster"] is False             # (all 0.01 but a slower read: not faster)
+    assert S.speed_gr({**ms, "ours_read": 0.009})["faster"] is True
+    out = S.time_gr_programs(t, mesh, entry, 2, lambda m: None, guard, "stand-in")
+    assert out["layout"] == GR.LAYOUT and out["projections"] == GR.PROJECTION
+    assert {"mm_down", "mm_up", "mm_down_copy", "mm_up_copy", "norm", "mid", "gate", "write", "norm_l0", "mid_l0", "gate_l0", "write_l0",
+            "stats", "ag_stats", "ag_partial", "read_sum"} == set(out["ms"])
+    assert set(out["probes"]) == {p for p in GR.PROBES if p} and len(out["cores"]) == 2
+    for layout in GR.LAYOUTS:
+        for projections in GR.PROJECTIONS:
+            o = S.run_ours_gr(t, entry, layout=layout, projections=projections)
+            assert {k: len(v) for k, v in o.items()} == {"blk_out": 4, "inj": 4, "res_out": 4}
+    assert S.warm_ours_gr(t, entry, ("k", "attn")) == ("k", "attn")
+    assert alive == set(), len(alive)                                        # every copy, intermediate and output freed
+
+
+def test_read_and_write_rows_on_a_stand_in(monkeypatch):
+    """gr.read_rows / write_rows with every ttnn call stood in for (the kernels by the float32 mirrors above, the projections and
+    the collectives in numpy): the wiring is our model (gr_stats.ours_read / ours_write), the read leaves only the block and the
+    injection [1, 1, rows, 32] fp32 alive (the state keeps the residual it was given), the write only its output, and each slab form
+    builds its programs once."""
+    rows, R = 128, 128
+    t, module, mesh, residual, w, r_np, programs, alive, keep, rng = stand_in_gr(monkeypatch)
+    weights = module.weights
     block, state = GR.read_rows(module, residual)
     assert state.residual is residual and block.shape == [1, 1, R, HL] and block.topo == "topology"
     assert state.injection.shape == [1, 1, R, 32] and state.injection.dtype == "f32"

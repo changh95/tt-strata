@@ -1537,13 +1537,13 @@ def time_ple(ttnn, mesh, entry: dict, form: str, reps: int, log, guard, demo_inj
 
 
 def time_gr_programs(ttnn, mesh, entry: dict, reps: int, log, guard, what: str) -> dict:
-    """RP2a-1's speed breakdown on copies of one tapped read and write: every program of the read (the statistics, their all-gather,
+    """The GR speed breakdown on copies of one tapped read and write: every program of the read (the statistics, their all-gather,
     norm, the down projection, the partials' all-gather, mid, the up projection, gate) and the write, each timed alone in a trace
-    (time_trace) on inputs made once by an eager read; then our 4 kernels with work left out (gr.PROBES: 1 no DRAM reads, 2 no
-    arithmetic, 4 no DRAM writes, 7 the CB traffic alone) and on a half and a quarter of the grid. Each call warmed eagerly first
-    with misses allowed (the variants compile there); a call's extra outputs (norm's inv, mid's injection) stay alive with its main
-    output until the trace is released. Returns ms per call."""
-    from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import prefill_linear
+    (time_trace) on inputs made once by an eager read, in gr.LAYOUT with gr.PROJECTION; next to them the kernels in layout 0
+    (`norm_l0` ...) and the projections with the demo's weight copy (`mm_down_copy`, `mm_up_copy`); then our 4 kernels (gr.LAYOUT)
+    with work left out (gr.PROBES: 1 no DRAM reads, 2 no arithmetic, 4 no DRAM writes, 7 the CB traffic alone) and on a half and a
+    quarter of the grid. Each call warmed eagerly first with misses allowed (the variants compile there); a call's extra outputs
+    (norm's inv, mid's injection) stay alive with its main output until the trace is released. Returns ms per call."""
     from slab import gr as GR
     module = entry["module"]
     dram = ttnn.DRAM_MEMORY_CONFIG
@@ -1552,6 +1552,7 @@ def time_gr_programs(ttnn, mesh, entry: dict, reps: int, log, guard, what: str) 
     gamma = module.weights.norm_scale_rows
     cc = module.compute_config
     base = GR.programs(mesh, rows)
+    base0 = GR.programs(mesh, rows, 0)
     held: list = []
     extra: list = []
 
@@ -1559,32 +1560,34 @@ def time_gr_programs(ttnn, mesh, entry: dict, reps: int, log, guard, what: str) 
         extra.extend(outs[1:])
         return outs[0]
 
-    def down(n):
-        return prefill_linear(n, module.weights.down_inject, module.prefill_dense.program_config(rows, GR.B * GR.HL, GR.PW),
-                              compute_kernel_config=cc, dtype=ttnn.float32)
+    def down(n, projections=GR.PROJECTION):
+        return GR.project(ttnn, module, n, module.weights.down_inject, rows, GR.B * GR.HL, GR.PW, "down", projections, dtype=ttnn.float32)
 
-    def up_proj(low):
-        return prefill_linear(low, module.weights.up, module.prefill_dense.program_config(rows, GR.PW, GR.B * GR.HL),
-                              compute_kernel_config=cc)
-    out: dict = {"rows": rows, "grid": base.cores_max, "ms": {}, "probes": {}, "cores": {}}
+    def up_proj(low, projections=GR.PROJECTION):
+        return GR.project(ttnn, module, low, module.weights.up, rows, GR.PW, GR.B * GR.HL, "up", projections)
+    out: dict = {"rows": rows, "grid": base.cores_max, "layout": base.layout, "projections": GR.PROJECTION, "ms": {}, "probes": {},
+                 "cores": {}}
     try:
         with bounded(f"the GR intermediates on the {what} tap", STEP_BUDGET_S, log), guard.allowed():
             stats = ttnn.rms_norm_pre_all_gather(res, dtype=ttnn.float32, memory_config=dram, compute_kernel_config=cc)
             gathered = ttnn.all_gather(stats, dim=3, cluster_axis=1, memory_config=dram)
             n, inv = base.norm(res, gathered, gamma)
+            n0, inv0 = base0.norm(res, gathered, gamma)                  # (layout 0's 1 / rms tiles, for its gate)
             partial = down(n)
             parts = ttnn.all_gather(partial, dim=0, cluster_axis=1, memory_config=dram)
             low, inj = base.mid(parts)
             up = up_proj(low)
-            held.extend([stats, gathered, n, inv, partial, parts, low, inj, up])
+            held.extend([stats, gathered, n, inv, n0, inv0, partial, parts, low, inj, up])
 
-        def kernels(g):
+        def kernels(g, inv_g=inv):
             return {"norm": lambda: first(g.norm(res, gathered, gamma)), "mid": lambda: first(g.mid(parts)),
-                    "gate": lambda: g.gate(up, res, inv, gamma), "write": lambda: g.write(res, y, inj)}
+                    "gate": lambda: g.gate(up, res, inv_g, gamma), "write": lambda: g.write(res, y, inj)}
         steps = {"stats": lambda: ttnn.rms_norm_pre_all_gather(res, dtype=ttnn.float32, memory_config=dram, compute_kernel_config=cc),
                  "ag_stats": lambda: ttnn.all_gather(stats, dim=3, cluster_axis=1, memory_config=dram),
                  "mm_down": lambda: down(n), "ag_partial": lambda: ttnn.all_gather(partial, dim=0, cluster_axis=1, memory_config=dram),
-                 "mm_up": lambda: up_proj(low), **kernels(base)}
+                 "mm_up": lambda: up_proj(low), **kernels(base),
+                 "mm_down_copy": lambda: down(n, "copy"), "mm_up_copy": lambda: up_proj(low, "copy"),
+                 **{f"{k}_l0": call for k, call in kernels(base0, inv0).items()}}
 
         def timed(call, label):
             with bounded(f"the {label} warm call ({what})", STEP_BUDGET_S, log), guard.allowed():
