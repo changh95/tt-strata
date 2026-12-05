@@ -610,3 +610,12 @@ Evidence: `docs/tt/evidence/p1-prefill-round2-2026-12-05.json` (queue197-199).
   resident's L1 report is identical (no decode program changed). Against the stop line: prompt 1K passes, 4K 78%, 32K 75%; output
   89% / 85% / 80% of 170.
 - **Next:** a fresh device profile of the new serving slab, then the column-split slab MoE's in-place combine in B' with a G2 probe.
+
+## 2026-12-06: 2b (a sparse verify's stage 1 shared by its rows) parked: correct, faster at 4K, slower at 32K
+Evidence: `probes/p1/d17b` (queue203, d17b-device-v3.sh: speed-gate.json, verify2-bits-{off,short,on}.json); the timelines
+`probes/p1/r0/d17b-{base,cand}-*-r2.json`.
+- D17b (RESIDENT_QSA_JOINT, off by default; row 1's leader selection copy in CB 38, persistent L1 = main's) passed every correctness
+  step (smokes against records, verify2 per row bit for bit) and missed the speed gate: 2-row tpot -0.078 / -0.074 / +0.112 ms at 1K /
+  4K / 32K. The QSA layers' attention round is 8.7 us shorter a layer at 4K and 13.7 us longer at 32K: the joint iteration's second
+  scoring and doubled selection work outgrow the row-1 iteration they remove. Not committed; tt/resident/README.md (2b) has the
+  analysis and two variants (a position cap near 15K, small; the joint selection's cost, not small).

@@ -163,3 +163,21 @@ its list ready: about -0.25 to -0.4 ms a 2-row step at 4K and -0.35 to -0.5 ms a
   p, and a chunk worker may read that row before row 0's write-back. Today the order comes from the tail's round 3 for row 1 running after
   row 0's rest; with an early list it must be an explicit wait (row 0's sem_tail) on the chunk worker that holds that block.
 - Kernel size: the attention worker binaries are near the kernel config buffer; every step goes through the size and pairing checks.
+- **Parked (2026-12-06, d17b; `probes/p1/d17b`, its timelines `probes/p1/r0/d17b-{base,cand}-{4k,32k}-r2.json`).** Built as above (the
+  switch RESIDENT_QSA_JOINT, off by default; row 1's copy of the leader's selection buffer in CB 38, so the persistent L1 stayed main's)
+  and correct: every smoke against its records, verify2 per row bit for bit (sparse from 4089, dense, 32K). It missed the speed gate:
+  the 2-row tpot moved -0.078 / -0.074 / +0.112 ms at 1K / 4K / 32K (device -0.113 ms at 4K, +0.118 ms at 32K). All of it is the QSA
+  layers' y_attn round (both rows' attention): 170.6 -> 161.9 us a layer at 4K, 189.9 -> 203.6 us at 32K; the other rounds moved by
+  under 0.4 us. Row 1's iteration shrank as designed (its partial out 31 us after q instead of 73 us, at both contexts), but the
+  joint iteration grew by about 33 us at 4K and 56 us at 32K: each chunk worker scores its compressed rows twice (one row's scoring
+  is 4.1 us at 4K, 12.5 us at 32K, about 258 rows a worker), and the one set of rounds carries twice the work (the leader's adds and
+  scans, the workers' histograms, pieces and lists) — about a whole extra single-row selection, more at 32K. Sharing saves only the
+  second compressed-row read and one set of round latencies. CB 38 is not the cause (no fill or drain: L1 at another address); d17's
+  arena version runs the same protocol and would lose the same. The timeline keeps one set of words a layer (iteration 2 l + 1
+  overwrites 2 l), so which round grows is not measured.
+  - Variant (a), small: joint only below a position (`qsa_complete < kQsaJointMax`, one named arg the leader, workers and tail
+    compute alike). The per-layer deltas cross near 15K positions: a cap at about 3,500 complete blocks would give about -0.07 to
+    -0.11 ms a 2-row step between 2K and 14K (dense below 2,051: no joint), nothing at 32K. About 20 lines and the walk; on the device
+    the d17b script again (about 2 h).
+  - Variant (b): the joint selection's cost itself — a per-iteration timeline first (RESIDENT_QSA_SEL_TS and an iteration index,
+    about 30 min on the device), then the second row's selection off the leader's critical path. Not small.
