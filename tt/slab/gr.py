@@ -33,6 +33,7 @@ prefill_linear (demo ttnn/gr.py:782-787, :874-879, :905, :983-988); linear with 
 """
 from __future__ import annotations
 
+import os
 import struct
 from pathlib import Path
 
@@ -71,8 +72,13 @@ IN0_BLOCK_W = {"down": 16, "up": 12}
 # before a records round turns it on. PARTIALS: "gather" (the 4 chips' fp32 partials all-gathered, mid sums them in chip order) or
 # "allreduce" (ttnn.all_reduce sums them, mid reads the sum: another summation order and path; queue188: -6.6 to -7.8 ms a slab, block
 # rel 0.0019-0.0021 against the oracle). The approximate sigmoid was measured and dropped (§9).
+# The engine's --gr-partials sets PARTIALS through STRATA_GR_PARTIALS (read here, at the first import, after the engine's environment:
+# tt/engine/engine_main.py apply_slab_gr_env); make_run_config turns it on where its own records exist (`-grar`), as the other switches.
 SWITCHES = {"PARTIALS": ("gather", "allreduce")}
-PARTIALS = "gather"
+PARTIALS_ENV = "STRATA_GR_PARTIALS"
+PARTIALS = os.environ.get(PARTIALS_ENV) or "gather"
+if PARTIALS not in SWITCHES["PARTIALS"]:
+    raise ValueError(f"{PARTIALS_ENV}={PARTIALS!r}: one of {SWITCHES['PARTIALS']}")
 # timing-only variants (slab_check gr --gr-programs; serving is 0): bit 1 no DRAM reads, bit 2 no arithmetic, bit 4 no DRAM writes
 PROBES = (0, 1, 2, 4, 7)
 NUM_CBS = 64                    # NUM_CIRCULAR_BUFFERS on Blackhole (tt_metal/api/tt-metalium/circular_buffer_constants.h:31)

@@ -174,7 +174,8 @@ edge (about 21.8 KB). The MoE balance's decode buffers want that edge wider.
   gamma, §1).
 - **The switch:** the engine's `--prefill-ple every` sets both variables (it needs the patch's 0002 in the demo tree; `slab` refuses an
   environment that names a chunk function). INFO adds `prefill_ple_chunks`. `make_run_config --prefill-ple every` names its records
-  `-everyple`. It moves bits on the chunk forms, so it goes into a records round.
+  `-everyple`. It moves bits on the chunk forms, so it goes into a records round. make_run_config's default takes every before slab once
+  every's own records exist (with `--gr-partials allreduce`, the records round of 2026-12-05).
 - **Serving builds it where the demo builds its own:** the demo's warm passes run each chunk form before any capture
   (warm_long_chunk, warm_chunk_body), so every program of ours exists before the captures (incident 2026-12-05's rule).
 

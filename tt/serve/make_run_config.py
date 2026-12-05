@@ -36,7 +36,9 @@ kernels, docs/tt/prefill-rp2-gr.md §4), each off by default: their records add 
 defaults are decided together, after the MoE's, the QSA's and the fabric's: the first of (both, PLE alone, GR alone) whose own records
 exist, else neither. With either on, the replay takes the combination's own records (required) when made, else the ring's, the QSA's or
 the MoE's path's, only reported. `--prefill-ple every` (only when given): the one pass on the 32- and 128-row chunk forms too (the demo
-patch's 0002); its records add `-everyple` where slab's add `-slabple`.
+patch's 0002); its records add `-everyple` where slab's add `-slabple`, and the default takes every before slab where both have
+records. `--gr-partials allreduce` (with --prefill-gr slab; docs/tt/prefill-rp2-gr.md §9): the gate's partials all-reduced; its records
+add `-grar` after `-slabgr`, and the default takes it where its records exist.
 `--expert-layout column` (the MoE balance, docs/tt/moe-balance-plan.md; off by default): the column-split expert layout. So far its prefill
 side: every prefill form of 32 rows or more takes the column-split slab MoE (needs --prefill-moe slab, which it then defaults to, and the
 resident decode, since the demo's own decode would run moe_compute on the experts). Its records add `-cs` last
@@ -93,13 +95,14 @@ def patched_tree_default(tree: Path | None = None) -> Path | None:
 
 def pack_records_default(tier: str, data: Path | None = None, decode: str = "demo", prefill_moe: str = "demo",
                          prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
-                         expert_layout: str = "packed") -> Path | None:
+                         expert_layout: str = "packed", gr_partials: str = "gather") -> Path | None:
     """`<data>/ref/pack-<tier>-greedy-records.jsonl`, the pack's start-up replay records, if made (G5 for a pack); with the resident decode
     `pack-<tier>-resident-greedy-records.jsonl`, the resident path's own (tt/tools/pack_records.py with `--decode resident`); with resident-mtp
     (P1 R7, ADR-018: MTP-on has records of its own) `pack-<tier>-resident-mtp-greedy-records.jsonl`."""
     suffix = ({"resident": "-resident", "resident-mtp": "-resident-mtp"}.get(decode, "") + ("-slabmoe" if prefill_moe == "slab" else "")
               + ("-slabqsa" if prefill_qsa == "slab" else "") + {"slab": "-slabple", "every": "-everyple"}.get(prefill_ple, "")
-              + ("-slabgr" if prefill_gr == "slab" else "") + ("-ring" if fabric == "ring" else "") + ("-cs" if expert_layout == "column" else ""))
+              + ("-slabgr" if prefill_gr == "slab" else "") + ("-grar" if gr_partials == "allreduce" else "")
+              + ("-ring" if fabric == "ring" else "") + ("-cs" if expert_layout == "column" else ""))
     path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}{suffix}-greedy-records.jsonl"
     return path if path.is_file() else None
 
@@ -110,7 +113,7 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None, tt_metal: str | None = None,
           demo_env: dict[str, str] | None = None, decode: str = "demo", resident_kcb_kb: int | None = None, prefill_moe: str = "demo",
           prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
-          expert_layout: str = "packed") -> dict:
+          expert_layout: str = "packed", gr_partials: str = "gather") -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -147,6 +150,10 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
                 if not prefill_slab:
                     raise SystemExit(f"{flag} slab replaces {what} of prefill slabs: it needs --prefill-slab")
                 args += [flag, value]
+        if gr_partials != "gather":
+            if prefill_gr != "slab":
+                raise SystemExit("--gr-partials allreduce sums our gated residual's partials: it needs --prefill-gr slab")
+            args += ["--gr-partials", gr_partials]
         if fabric not in engine_fabric.FABRICS:
             raise SystemExit(f"--fabric is one of {engine_fabric.FABRICS}, got {fabric!r}")
         if fabric != "line":                                   # (the line is the engine's default: a line config names no fabric)
@@ -223,6 +230,9 @@ def main(argv: list[str] | None = None) -> int:
                    help="the gated residual of the prefill slabs: the demo's chain or tt-strata's kernels (P1 RP2a-1; needs the patched tree "
                         "with tt/patches/p1-slab-gr); with --prefill-ple, the defaults are the first of (both, PLE alone, GR alone) whose own "
                         "records exist, else demo")
+    p.add_argument("--gr-partials", choices=("gather", "allreduce"), default=None,
+                   help="--prefill-gr slab's partials' sum: gather or allreduce (-7 ms a slab, docs/tt/prefill-rp2-gr.md §9); default allreduce "
+                        "where that combination's own records (-grar) exist, else gather")
     p.add_argument("--fabric", choices=engine_fabric.FABRICS, default=None,
                    help="line: FABRIC_1D over three of the four links; ring: FABRIC_1D_RING over all four (tt/engine/engine_fabric.py; needs the "
                         "patched tree with tt/patches/p1-fabric-ring built); with ring the replay records are the ring path's own when made, else "
@@ -275,23 +285,29 @@ def main(argv: list[str] | None = None) -> int:
                         and pack_records_default(ns.pack_tier, decode=ns.decode, prefill_moe=ns.prefill_moe, prefill_qsa=ns.prefill_qsa,
                                                  fabric="ring") is not None)
         ns.fabric = "ring" if ring_checked and not ns.replay_records else "line"
-    if ns.prefill_ple is None or ns.prefill_gr is None:    # PLE and GR together: (both, PLE alone, GR alone), the first with its records
+    if ns.prefill_ple is None or ns.prefill_gr is None or ns.gr_partials is None:
+        # PLE and GR together: the first combination with its own records, the PLE on every form before slabs only, the GR's partials
+        # all-reduced before gathered, then (both, PLE alone, GR alone)
         pick = None
         if ns.tt_metal and ns.pack and not ns.replay_records:
-            for ple in ([ns.prefill_ple] if ns.prefill_ple else ["slab", "demo"]):
+            for ple in ([ns.prefill_ple] if ns.prefill_ple else ["every", "slab", "demo"]):
                 for gr in ([ns.prefill_gr] if ns.prefill_gr else ["slab", "demo"]):
-                    if (ple, gr) != ("demo", "demo") and pick is None and pack_records_default(
-                            ns.pack_tier, decode=ns.decode, prefill_moe=ns.prefill_moe, prefill_qsa=ns.prefill_qsa, fabric=ns.fabric,
-                            prefill_ple=ple, prefill_gr=gr) is not None:
-                        pick = (ple, gr)
+                    for partials in ([ns.gr_partials] if ns.gr_partials else ["allreduce", "gather"]) if gr == "slab" else ["gather"]:
+                        if (ple, gr) != ("demo", "demo") and pick is None and pack_records_default(
+                                ns.pack_tier, decode=ns.decode, prefill_moe=ns.prefill_moe, prefill_qsa=ns.prefill_qsa, fabric=ns.fabric,
+                                prefill_ple=ple, prefill_gr=gr, gr_partials=partials) is not None:
+                            pick = (ple, gr, partials)
         ns.prefill_ple = ns.prefill_ple or (pick[0] if pick else "demo")
         ns.prefill_gr = ns.prefill_gr or (pick[1] if pick else "demo")
+        ns.gr_partials = ns.gr_partials or (pick[2] if pick and pick[1] == ns.prefill_gr else "gather")
     for flag, value, patch in (("--prefill-ple", ns.prefill_ple, "p1-slab-ple"), ("--prefill-gr", ns.prefill_gr, "p1-slab-gr")):
         if value != "demo" and not ns.tt_metal:
             p.error(f"{flag} slab needs the patched tree (the demo hook of tt/patches/{patch})")
+    if ns.gr_partials != "gather" and ns.prefill_gr != "slab":
+        p.error("--gr-partials allreduce sums our gated residual's partials: it needs --prefill-gr slab")
     if (ns.prefill_ple, ns.prefill_gr) != ("demo", "demo") and ns.pack and not ns.replay_records:
         own = pack_records_default(ns.pack_tier, decode=ns.decode, prefill_moe=ns.prefill_moe, prefill_qsa=ns.prefill_qsa, fabric=ns.fabric,
-                                   prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr)
+                                   prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr, gr_partials=ns.gr_partials)
         if own is not None:                                       # the combination's own records, required
             ns.replay_records, ns.replay_gate = str(own), ns.replay_gate or "require"
         else:                                                     # else the ring's / the QSA's / the MoE's path's (below), only reported
@@ -335,7 +351,7 @@ def main(argv: list[str] | None = None) -> int:
                 ns.replay_records = str(own)
     if ns.expert_layout == "column" and ns.pack and not given_records:   # the column path's own records, required; else all reported
         own = pack_records_default(ns.pack_tier, decode=ns.decode, prefill_moe=ns.prefill_moe, prefill_qsa=ns.prefill_qsa, fabric=ns.fabric,
-                                   prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr, expert_layout="column")
+                                   prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr, gr_partials=ns.gr_partials, expert_layout="column")
         if own is not None:
             ns.replay_records, ns.replay_gate = str(own), given_gate or "require"
         else:
@@ -366,7 +382,7 @@ def main(argv: list[str] | None = None) -> int:
                 replay_records=absolute(ns.replay_records) if ns.replay_records else None, tt_metal=absolute(ns.tt_metal) if ns.tt_metal else None,
                 demo_env=dict(DEMO_LEVERS) if levers else None, decode=ns.decode, resident_kcb_kb=ns.resident_kcb_kb, prefill_moe=ns.prefill_moe,
                 prefill_qsa=ns.prefill_qsa, fabric=ns.fabric, prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr,
-                expert_layout=ns.expert_layout)
+                expert_layout=ns.expert_layout, gr_partials=ns.gr_partials)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

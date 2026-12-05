@@ -136,6 +136,7 @@ def prefill_gr_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
         out["prefill_gr_reads"] = str(slab.STATS["reads"])
         out["prefill_gr_writes"] = str(slab.STATS["writes"])
         out["prefill_gr_forms"] = "/".join(str(r) for r in slab.STATS["forms"]) or "none"
+        out["prefill_gr_partials"] = str(getattr(slab, "PARTIALS", "gather"))
     return out
 
 

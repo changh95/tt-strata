@@ -46,6 +46,7 @@ SLAB_PLE_ENTRY = "slab.ple:inject_slab"
 # --prefill-ple every: the 32- and 128-row chunk forms' PLE too, by tt/slab/ple.py inject_chunk through the demo's chunk hook
 # (tt/patches/p1-slab-ple 0002: ttnn/layer.py slab_ple_chunk_hook reads QWEN38_SLAB_PLE_CHUNK=module:function)
 SLAB_PLE_CHUNK_ENV = "QWEN38_SLAB_PLE_CHUNK"
+GR_PARTIALS_ENV = "STRATA_GR_PARTIALS"             # --gr-partials: tt/slab/gr.py PARTIALS
 SLAB_PLE_CHUNK_ENTRY = "slab.ple:inject_chunk"
 DEMO_LAYER_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/layer.py")
 # --prefill-gr slab (P1 RP2a-1): every prefill slab's gated-residual read and write by tt-strata's kernels (tt/slab/gr.py HOOK) through the
@@ -116,6 +117,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the gated residual (hyper-connection read and write) of every prefill slab: the demo's chain, or tt-strata's kernels "
                         "(tt/slab/gr.py; P1 RP2a-1, docs/tt/prefill-rp2-gr.md §4) through the demo's hook (needs tt/patches/p1-slab-gr and "
                         "--prefill-slab)")
+    d.add_argument("--gr-partials", choices=("gather", "allreduce"), default="gather",
+                   help="--prefill-gr slab: how the gate's 4 chips' fp32 partials are summed: gather (all-gathered, summed in chip order: "
+                        "the default) or allreduce (ttnn.all_reduce: another summation order, about -7 ms a 2,048-row slab; "
+                        "docs/tt/prefill-rp2-gr.md §9); tt/slab/gr.py reads it as STRATA_GR_PARTIALS")
     d.add_argument("--expert-layout", choices=EXPERT_LAYOUTS, default="packed",
                    help="the routed experts' layout (docs/tt/moe-balance-plan.md): packed, the demo's 128 experts a chip; column, the column split "
                         "(every chip a quarter of every expert's intermediate). Column: every prefill form of 32 rows or more takes tt-strata's "
@@ -335,9 +340,17 @@ def apply_slab_ple_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
 
 
 def apply_slab_gr_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
-    """--prefill-gr slab: QWEN38_SLAB_GR names tt/slab/gr.py's HOOK (the demo's gr.py hook, tt/patches/p1-slab-gr)."""
+    """--prefill-gr slab: QWEN38_SLAB_GR names tt/slab/gr.py's HOOK (the demo's gr.py hook, tt/patches/p1-slab-gr), and
+    STRATA_GR_PARTIALS its partials' sum (--gr-partials; refused against a contrary environment)."""
     _apply_slab_hook_env(environ, ns, tt_metal, flag="--prefill-gr", env=SLAB_GR_ENV, entry=SLAB_GR_ENTRY, demo_py=DEMO_GR_PY,
                          marker="def slab_gr_hook", patch="p1-slab-gr", what="the gated residual")
+    partials = getattr(ns, "gr_partials", "gather")
+    have = environ.get(GR_PARTIALS_ENV)
+    if have not in (None, "", partials):
+        raise SystemExit(f"strata-tt-engine: --gr-partials {partials} needs {GR_PARTIALS_ENV} unset or {partials}; the environment "
+                         f"holds {have!r}")
+    if partials != "gather":                                    # (gather is gr.py's default: a config without the switch sets nothing)
+        environ[GR_PARTIALS_ENV] = partials
 
 
 def run_score(ns: argparse.Namespace, backend, log) -> int:
@@ -412,6 +425,9 @@ def entry(argv: list[str]) -> int:
             return reexec_with(ns.python, list(argv))
     elif ns.decode != "demo":
         print(f"strata-tt-engine: --decode {ns.decode} needs the demo backend", file=sys.stderr)
+        return 2
+    if getattr(ns, "gr_partials", "gather") != "gather" and getattr(ns, "prefill_gr", "demo") != "slab":
+        print(f"strata-tt-engine: --gr-partials {ns.gr_partials} needs --prefill-gr slab (it sums our gate's partials)", file=sys.stderr)
         return 2
     why = expert_layout_refusal(ns)
     if why:

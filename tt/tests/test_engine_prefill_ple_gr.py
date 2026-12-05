@@ -137,7 +137,10 @@ def test_the_info_pairs():
         "prefill_ple": "slab.ple:inject_slab", "prefill_ple_calls": "6", "prefill_ple_forms": "512/1024/2048",
         "prefill_ple_gamma": "reference"}
     assert D.prefill_gr_info({"QWEN38_SLAB_GR": "slab.gr:HOOK"}, {"slab.gr": gr}) == {
-        "prefill_gr": "slab.gr:HOOK", "prefill_gr_reads": "600", "prefill_gr_writes": "600", "prefill_gr_forms": "512/1024/2048"}
+        "prefill_gr": "slab.gr:HOOK", "prefill_gr_reads": "600", "prefill_gr_writes": "600", "prefill_gr_forms": "512/1024/2048",
+        "prefill_gr_partials": "gather"}
+    gr.PARTIALS = "allreduce"
+    assert D.prefill_gr_info({"QWEN38_SLAB_GR": "slab.gr:HOOK"}, {"slab.gr": gr})["prefill_gr_partials"] == "allreduce"
     assert D.prefill_gr_info({"QWEN38_SLAB_GR": "slab.gr_other:HOOK"}, {}) == {"prefill_gr": "slab.gr_other:HOOK"}
 
 
@@ -221,3 +224,74 @@ def test_the_run_config_picks_them_by_their_own_records(tmp_path, monkeypatch):
         M.main([*base, "--prefill-gr", "slab", "--tt-metal", "pinned"])        # the pinned tree has no hook
     with pytest.raises(SystemExit):
         M.main([*base, "--prefill-ple", "slab", "--tt-metal", "pinned"])
+
+
+def test_gr_partials_is_a_switch_with_its_own_records(tmp_path, monkeypatch):
+    """--gr-partials allreduce (docs/tt/prefill-rp2-gr.md §9): the engine sets STRATA_GR_PARTIALS (gather, the default, sets nothing;
+    a contrary environment is refused), gr.py takes it at import, and make_run_config writes it, names its records -grar and takes it
+    (with the PLE on every form before slabs only) where those records exist."""
+    import importlib
+    assert E.build_parser().parse_args(["--serve"]).gr_partials == "gather"
+    tree = demo_tree(tmp_path, "gr")
+    saved = list(sys.path)
+    try:
+        env: dict = {}
+        E.apply_slab_gr_env(env, argparse.Namespace(prefill_slab=2048, gr_partials="allreduce"), tree)
+        assert env == {"QWEN38_SLAB_GR": "slab.gr:HOOK", "STRATA_GR_PARTIALS": "allreduce"}
+        env = {}
+        E.apply_slab_gr_env(env, argparse.Namespace(prefill_slab=2048, gr_partials="gather"), tree)
+        assert env == {"QWEN38_SLAB_GR": "slab.gr:HOOK"}
+        with pytest.raises(SystemExit, match="STRATA_GR_PARTIALS"):
+            E.apply_slab_gr_env({"STRATA_GR_PARTIALS": "allreduce"}, argparse.Namespace(prefill_slab=2048, gr_partials="gather"), tree)
+    finally:
+        sys.path[:] = saved
+    from slab import gr as GR
+    try:
+        monkeypatch.setenv("STRATA_GR_PARTIALS", "allreduce")
+        assert importlib.reload(GR).PARTIALS == "allreduce"
+        monkeypatch.setenv("STRATA_GR_PARTIALS", "sum")
+        with pytest.raises(ValueError, match="STRATA_GR_PARTIALS"):
+            importlib.reload(GR)
+    finally:
+        monkeypatch.delenv("STRATA_GR_PARTIALS", raising=False)
+        assert importlib.reload(GR).PARTIALS == "gather"
+    a = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048", prefill_gr="slab", gr_partials="allreduce")["args"]
+    assert a[a.index("--gr-partials") + 1] == "allreduce"
+    assert "--gr-partials" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048", prefill_gr="slab")["args"]
+    with pytest.raises(SystemExit, match="--prefill-gr slab"):
+        M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048", gr_partials="allreduce")
+    # the run-config's default: (every, slab, allreduce) once its records exist, else today's (slab, slab, gather)
+    t = tmp_path / "tt-metal-p1"
+    (t / "ttnn" / "ttnn").mkdir(parents=True)
+    (t / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (t / "python_env").mkdir()
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", t)
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    monkeypatch.setattr(M, "DATA", tmp_path)
+    (tmp_path / "ref").mkdir()
+    rec = lambda suffix: tmp_path / "ref" / f"pack-q2_0-resident-mtp-slabmoe-slabqsa{suffix}-greedy-records.jsonl"     # noqa: E731
+    for suffix in ("", "-slabple-slabgr"):
+        rec(suffix).write_text("{}\n")
+    (tmp_path / "ref" / "pack-q2_0-resident-mtp-slabmoe-greedy-records.jsonl").write_text("{}\n")
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", str(pack), "--cache-root", str(tmp_path / "c"), "--log",
+            str(tmp_path / "l" / "e.log"), "--out", str(out), "--decode", "resident-mtp", "--fabric", "line"]
+
+    def args(*extra):
+        M.main([*base, *extra])
+        a = json.loads(out.read_text())["args"]
+        get = lambda flag: a[a.index(flag) + 1] if flag in a else None                              # noqa: E731
+        return get("--prefill-ple"), get("--prefill-gr"), get("--gr-partials"), get("--replay-records"), get("--replay-gate")
+    today = str(rec("-slabple-slabgr"))
+    assert args() == ("slab", "slab", None, today, "require")
+    assert args("--prefill-ple", "every", "--prefill-gr", "slab", "--gr-partials", "allreduce")[:3] == ("every", "slab", "allreduce")
+    assert args("--prefill-ple", "every", "--prefill-gr", "slab", "--gr-partials", "allreduce")[4] == "report"   # no records of its own
+    new = rec("-everyple-slabgr-grar")
+    new.write_text("{}\n")
+    assert M.pack_records_default("Q2_0", tmp_path, decode="resident-mtp", prefill_moe="slab", prefill_qsa="slab", prefill_ple="every",
+                                  prefill_gr="slab", gr_partials="allreduce") == new
+    assert args() == ("every", "slab", "allreduce", str(new), "require")            # the round's records: the new default
+    assert args("--gr-partials", "gather") == ("slab", "slab", None, today, "require")
+    with pytest.raises(SystemExit):
+        M.main([*base, "--prefill-gr", "demo", "--gr-partials", "allreduce"])

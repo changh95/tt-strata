@@ -359,6 +359,11 @@ round. µs and ms a slab (96 reads and writes) are estimates from §8's numbers.
     - The injection's error against the oracle went from rel 0.0003-0.0006 to 0.0004-0.0009. The block's is unchanged. Both stay 4-8x
       better than the demo's.
     - That fits another fp32 summation order. The reduce kernel's own arithmetic was not traced, so no more is claimed.
+  - **The switch** (the records round, 2026-12-05): the engine's `--gr-partials allreduce` (with `--prefill-gr slab`) sets
+    `STRATA_GR_PARTIALS`, which `tt/slab/gr.py` takes at import; gather stays the default and sets nothing. make_run_config writes it,
+    names its records `-grar` after `-slabgr`, and turns it on by default where those records exist, as the other switches. A switch,
+    not a flipped default, so the round's base run keeps today's bits and today's records keep replaying until the new ones exist.
+    INFO `prefill_gr_partials` names the path that served.
 - **SIGMOID = "approx"** (gate's sigmoid in its fast, approximate mode, `sigmoid_tile_init<true>`, `sigmoid_tile<VectorMode::RC,
   true>`, compute_kernel_api.h:126-175): **measured and dropped** (queue188, rp2e-sigmoid). The block's error against the oracle was
   rel 0.041-0.066, 10-15x the demo's 0.0035-0.0046, for -0.8 to +1.4 ms a slab. RP2a-4c removes it; the kernels keep the exact
