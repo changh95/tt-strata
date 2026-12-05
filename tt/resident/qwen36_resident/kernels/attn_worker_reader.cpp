@@ -180,6 +180,11 @@ void kernel_main() {
     // when it holds complete blocks — for compute and the writer)
     uint32_t qsa_r0 = 0, qsa_n = 0, qsa_prev = 0;
     bool qsa_sp = false;
+    // (P1 2b step 1, a verify's tail: the pops of cb_ringout so far, the tail writer's — one per row, each after that row's ring and
+    // compressed tile row are written back (attn_worker_writer.cpp qsa_ring_comp). A stream register kept across launches: counted from
+    // its value now, before this kernel's first cb_ring push, so before any pop of this launch)
+    volatile uint32_t* const ring_acked = get_cb_tiles_acked_ptr(cb_ringout);
+    const uint32_t ring_acked0 = kQsa && verify ? *ring_acked : 0;
     if constexpr (kQsa) {
         // (R7.1(b2), a verify of 2 rows: the step's switch from its last row, p + 1; (ii) the tile rows' split from row 0's, p: the
         // chunk workers score the same rows for both, the tail row 0's tile row — row 1's, when it opens the next one, holds no complete
@@ -728,18 +733,9 @@ void kernel_main() {
         } else {
             // (kTails: only for the users this tail takes; the others run as a chunk worker without a chunk)
             const bool mine = takes[u];
-            // the user's tail of this copy was written back by its previous use (verify: by row u - 1, same tile)
-            if (!mine) {
-            } else if (verify && u > 0 && (kQsa || tps[u] == tps[u - 1])) {
-                // (R7.1(b2): with the indexer, row 1 also needs row 0's ring and compressed row in DRAM — in the next tile too)
-                noc_semaphore_wait_min(tail_sem, i);
-            } else if (l >= copies) {
-                noc_semaphore_wait_min(tail_sem, i - copies * n_act + 1);
-            }
-            if (mine && kQsa) {
-                // (R4.1b: the tail tile's rows below the position; its staging rows r .. 31 stay zero)
-                qsa_rows((l % copies) * copy_stride + ch.t0 * 32, tail_rs[u]);
-                // (R4.1b-2: the ring, the compressed tile row of block P / 4, the (1 + w_ik) tiles of the copy)
+            // (R4.1b-2: the ring, the compressed tile row of block P / 4, the (1 + w_ik) tiles of the copy — read; pushed below, after
+            // the barrier, or here for a verify's later row)
+            auto index_reads = [&]() {
                 const uint32_t c = l % copies, P = ch.t0 * 32 + tail_rs[u];
                 cb_reserve_back(cb_ring, kIt);
                 cb_reserve_back(cb_comp, kIt);
@@ -748,6 +744,50 @@ void kernel_main() {
                     noc_async_read_page(c * qsa_kc + j, qsa_ring, get_write_ptr(cb_ring) + j * kTile);
                     noc_async_read_page((c * qsa_Tc + (P / 4) / 32) * kIt + j, qsa_comp, get_write_ptr(cb_comp) + j * kTile);
                     noc_async_read_page(c * kIt + j, qsa_ikw, get_write_ptr(cb_ikw) + j * kTile);
+                }
+            };
+            auto index_push = [&]() {
+                cb_push_back(cb_ring, kIt);
+                cb_push_back(cb_comp, kIt);
+                cb_push_back(cb_ikw, kIt);
+                if constexpr (verify) {
+                    if ((qsa_prev >> u) & 1) {
+                        // (R7.1(b2)(ii): this row opens the next tile row — it scores row 0's, final in DRAM since row 0's
+                        // write-back, in a second cb_comp set after the upkeep's)
+                        cb_reserve_back(cb_comp, kIt);
+                        for (uint32_t j = 0; j < kIt; j++) {
+                            noc_async_read_page(((l % copies) * qsa_Tc + qsa_r0) * kIt + j, qsa_comp, get_write_ptr(cb_comp) + j * kTile);
+                        }
+                        noc_async_read_barrier();
+                        cb_push_back(cb_comp, kIt);
+                    }
+                }
+            };
+            bool index_early = false;
+            // the user's tail of this copy was written back by its previous use (verify: by row u - 1, same tile)
+            if (!mine) {
+            } else if (verify && u > 0 && (kQsa || tps[u] == tps[u - 1])) {
+                if constexpr (kQsa) {
+                    // (R7.1(b2): with the indexer, row u needs row u - 1's ring and compressed row in DRAM — in the next tile too. P1 2b
+                    // step 1: those first, once written back — qsa_ring_comp's barrier, then its pop of cb_ringout: i of them, kIt pages
+                    // each, before this row — while row u - 1's attention runs; the tail rows, with row u - 1's new row, below after its
+                    // whole write-back as before. The same DRAM bytes as reading them after it)
+                    while (static_cast<uint16_t>(*ring_acked - ring_acked0 - kIt * i) >= 0x8000) {
+                    }
+                    index_reads();
+                    noc_async_read_barrier();
+                    index_push();
+                    index_early = true;
+                }
+                noc_semaphore_wait_min(tail_sem, i);
+            } else if (l >= copies) {
+                noc_semaphore_wait_min(tail_sem, i - copies * n_act + 1);
+            }
+            if (mine && kQsa) {
+                // (R4.1b: the tail tile's rows below the position; its staging rows r .. 31 stay zero)
+                qsa_rows((l % copies) * copy_stride + ch.t0 * 32, tail_rs[u]);
+                if (!index_early) {
+                    index_reads();
                 }
             } else if (mine) {
                 cb_reserve_back(cb_tail8, Dt);
@@ -766,20 +806,8 @@ void kernel_main() {
             noc_async_read_barrier();
             if (mine && kQsa) {
                 qsa_push();
-                cb_push_back(cb_ring, kIt);
-                cb_push_back(cb_comp, kIt);
-                cb_push_back(cb_ikw, kIt);
-                if constexpr (verify) {
-                    if ((qsa_prev >> u) & 1) {
-                        // (R7.1(b2)(ii): this row opens the next tile row — it scores row 0's, final in DRAM since row 0's
-                        // write-back (the wait above), in a second cb_comp set after the upkeep's)
-                        cb_reserve_back(cb_comp, kIt);
-                        for (uint32_t j = 0; j < kIt; j++) {
-                            noc_async_read_page(((l % copies) * qsa_Tc + qsa_r0) * kIt + j, qsa_comp, get_write_ptr(cb_comp) + j * kTile);
-                        }
-                        noc_async_read_barrier();
-                        cb_push_back(cb_comp, kIt);
-                    }
+                if (!index_early) {
+                    index_push();
                 }
             } else if (mine) {
                 cb_push_back(cb_tail8, Dt);
