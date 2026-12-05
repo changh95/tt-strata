@@ -137,7 +137,7 @@ def bytes_and_model(today, cs_plan: dict, today_ms: dict, cs_ms: dict) -> dict:
     t_gbps = {ph: round(t_mb[ph] / today_ms[ph], 1) for ph in phases if today_ms.get(ph)}
     c_gbps = {ph: round(c_mb[ph] / cs_ms[ph], 1) for ph in phases if cs_ms.get(ph)}
     est = today_ms["D"] + sum(c_mb[ph] / t_gbps[ph] for ph in phases if ph in t_gbps)
-    measured = cs_ms["total"] + today_ms["D"]
+    measured = cs_ms["total"] + (0.0 if "D" in cs_ms else today_ms["D"])          # D' measured (device dispatch): in the total
     return {"mb": {"today_busiest_chip": {**t_mb, "total": round(sum(t_mb.values()), 1)},
                    "cs": {**c_mb, "total": round(sum(c_mb.values()), 1)}, "model_cs_median": MODEL_CS_MB_MEDIAN},
             "gbps": {"today": t_gbps, "cs": c_gbps},
@@ -181,8 +181,11 @@ def run_cs_g2(ns, ens, log) -> dict:
         routing = routing_tensors(ttnn, mesh, ind, sc.float(), ns.rows)
         report["today_dispatch"] = S.prepare(ttnn, mesh, today, ind, sc.float(), routing, "device", log)
         report["today_first_run_s"] = S.first_run(ttnn, mesh, today, xt, w01, w2, log)
-        cs.plan(ind, sc.float())
-        cs.upload()
+        try:                       # D' on the device (--dispatch device): its tables and lists word for word against build_cs's
+            report["cs_dispatch"] = S.prepare(ttnn, mesh, cs, ind, sc.float(), routing, ns.dispatch, log)
+        except S.ListsDiffer as e:
+            report["cs_dispatch"], report["error"] = e.rep, str(e)
+            return report
         report["cs_first_run_s"] = S.first_run(ttnn, mesh, cs, xt, cs01, cs2, log)
         dev = S.per_chip(ttnn, cs.partial)
         report["chips"] = []
@@ -215,8 +218,10 @@ def run_cs_g2(ns, ens, log) -> dict:
             rec: dict = {"prompt": prompt, "layer": layer}
             rec["today_dispatch_equal"] = S.prepare(ttnn, mesh, today, wind, wsc, wr, "device", log)["equal"]
             today.run(wxt, w01, w2, phases="XABC")
-            cs.plan(wind, wsc)
-            cs.upload()
+            disp = S.prepare(ttnn, mesh, cs, wind, wsc, wr, ns.dispatch, log)
+            rec["cs_dispatch_equal"] = disp.get("equal", True)
+            if ns.dispatch == "device":
+                rec["cs_dispatch_marks"] = disp.get("marks_us")
             rec["cs_plan"] = CS.summary(cs.cs_plan, len(cs.cores), cs.rates)
             with S.bounded(f"{name}: the column-split path", S.STEP_BUDGET_S, log):
                 cs.run(wxt, cs01, cs2)
@@ -230,11 +235,12 @@ def run_cs_g2(ns, ens, log) -> dict:
             rec["sums_vs_oracle"] = sums_vs_oracle(wx, wind, wsc, gexp, {"cs": sum(first_cs).reshape(-1, S.HIDDEN),
                                                                          "today": chip_sum(ttnn, today.partial)}, tokens)
             rec["today_ms"] = S.time_ours(ttnn, mesh, today, wxt, w01, w2, ns.reps, log, guard, routing=wr)
-            rec["cs_ms"] = S.time_ours(ttnn, mesh, cs, wxt, cs01, cs2, ns.reps, log, guard)
-            d_ms = rec["today_ms"]["D"]
+            device_d = ns.dispatch == "device"
+            rec["cs_ms"] = S.time_ours(ttnn, mesh, cs, wxt, cs01, cs2, ns.reps, log, guard, routing=wr if device_d else None)
+            d_ms = 0.0 if device_d else rec["today_ms"]["D"]                  # with D' measured it is in the total
             rec["ratio"] = round((rec["cs_ms"]["total"] + d_ms) / rec["today_ms"]["total"], 4)
             rec.update(bytes_and_model(today, rec["cs_plan"], rec["today_ms"], rec["cs_ms"]))
-            rec["pass"] = rec["ratio"] <= G2_LIMIT and rec["cs_repeat_equal"]
+            rec["pass"] = rec["ratio"] <= G2_LIMIT and rec["cs_repeat_equal"] and rec["cs_dispatch_equal"]
             log(json.dumps({"window": name, "today_ms": rec["today_ms"], "cs_ms": rec["cs_ms"], "ratio": rec["ratio"],
                             "sums_vs_oracle": rec["sums_vs_oracle"]}))
             report["g2"][name] = rec
@@ -244,7 +250,8 @@ def run_cs_g2(ns, ens, log) -> dict:
                 for t in (wxt, *wr):
                     ttnn.deallocate(t)
         report["verdict_g2"] = {"pass": all(r["pass"] for r in report["g2"].values()), "limit": G2_LIMIT,
-                                "ratios": {k: r["ratio"] for k, r in report["g2"].items()}, "d_counted_as": "today's D",
+                                "ratios": {k: r["ratio"] for k, r in report["g2"].items()},
+                                "d_counted_as": "D' measured" if ns.dispatch == "device" else "today's D",
                                 "cs_mb": {k: r["mb"]["cs"]["total"] for k, r in report["g2"].items()},
                                 "today_mb": {k: r["mb"]["today_busiest_chip"]["total"] for k, r in report["g2"].items()},
                                 "model_cs_median_mb": MODEL_CS_MB_MEDIAN,

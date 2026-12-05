@@ -122,7 +122,7 @@ def test_cs_g2_runs_end_to_end_on_stand_ins(monkeypatch, tmp_path):
         return self.partial
 
     def run_cs(self, full_hidden, w01, w2, phases="XABC", routing=None, out=None):
-        assert "D" not in phases
+        assert "D" not in phases or routing is not None
         if "X" in phases or self.x_rm is None:
             self.untilize(full_hidden)
         if "C" in phases:
@@ -138,7 +138,7 @@ def test_cs_g2_runs_end_to_end_on_stand_ins(monkeypatch, tmp_path):
         return self.partial
     monkeypatch.setattr(SM.SlabMoe, "run", run_today)
     monkeypatch.setattr(SM.SlabMoeCs, "run", run_cs)
-    ns = types.SimpleNamespace(rows=128, hot=40, seed=7, reps=2, fidelity="LoFi", cores=None)
+    ns = types.SimpleNamespace(rows=128, hot=40, seed=7, reps=2, fidelity="LoFi", cores=None, dispatch="device")
     lines: list = []
     rep = G.run_cs_g2(ns, types.SimpleNamespace(), lines.append)
     assert not rep.get("error"), rep.get("error")
@@ -146,7 +146,7 @@ def test_cs_g2_runs_end_to_end_on_stand_ins(monkeypatch, tmp_path):
     assert set(rep["g2"]) == {w[0] for w in G.WINDOWS}
     for w in rep["g2"].values():
         assert w["cs_repeat_equal"] and w["today_dispatch_equal"]
-        assert set(w["today_ms"]) == {"total", *"DXABC"} and set(w["cs_ms"]) == {"total", *"XABC"} and w["ratio"] > 0
+        assert set(w["today_ms"]) == {"total", *"DXABC"} and set(w["cs_ms"]) == {"total", *"DXABC"} and w["ratio"] > 0
         assert w["sums_vs_oracle"]["cs"]["pcc"] > 0.999 and w["sums_vs_oracle"]["today"]["pcc"] > 0.999
         assert w["cs_plan"]["pairs"] == 1280
         assert w["mb"]["cs"]["total"] == pytest.approx(sum(w["cs_plan"][ph]["mb"] for ph in "XABC"), abs=0.2)

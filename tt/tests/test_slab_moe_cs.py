@@ -220,3 +220,34 @@ def test_the_cs_kernels_keep_the_noc_rules():
     for name in ("moe_cs_a_reader.cpp", "moe_cs_b_reader.cpp", "moe_cs_a_writer.cpp", "moe_cs_b_writer.cpp"):
         src = (C.KDIR / name).read_text()
         assert not re.search(r"noc_async_(read|write)_barrier\(\s*\w", src), name
+
+
+def test_the_dispatch_program_gets_what_its_kernel_reads(monkeypatch):
+    """D' (kernels/moe_cs_dispatch.cpp): one program for the mesh on 3 + 8 + R / 64 cores with 4 semaphores and the scratch CB; every
+    named arg and common arg the kernel reads; the roles in logical order; the marks tensor holds a page per dispatch core."""
+    import test_slab_moe_device_contract as C
+    t, moe, untilized, _ = built_cs(monkeypatch)
+    from slab import moe as SM
+    R = 256
+    scores, indices = C.FakeTensor([1, 1, R, 10], "bfloat16"), C.FakeTensor([1, 1, R, 10], "uint16")
+    t.calls.clear()
+    moe.run(C.FakeTensor([1, 1, R, 2560], "bfloat16", "TILE_LAYOUT"), C.FakeTensor([8]), C.FakeTensor([8]), phases="DXABC",
+            routing=(scores, indices))
+    io, pd = t.calls[0]
+    assert io[0] is indices and io[1] is scores and io[-1] is moe.tables["status"] and len(t.calls) == 4
+    (program,) = pd.values()
+    (k,) = program.kernels
+    workers = R // 64
+    facts = C.kernel_facts(SM.KDIR / "moe_cs_dispatch.cpp")
+    assert facts["named"] <= {n for n, _ in k.named_compile_time_args}
+    named = dict(k.named_compile_time_args)
+    assert (named["tokens"], named["x_src"], named["wr_valid"], named["split_den"], named["mt_b"]) == (64, 1, 1, 2, 16)
+    assert len(k.common_runtime_args) == 13 + 2 * (11 + workers) and k.common_runtime_args[:2] == [R, workers]
+    assert k.common_runtime_args[3] == indices.addr and k.common_runtime_args[4] == scores.addr
+    assert k.common_runtime_args[12] == moe.tables["marks"].addr and k.common_runtime_args[11] == len(moe.cores)
+    roles = [v for col in k.runtime_args.values() for v in col.values()]
+    assert sorted(map(tuple, roles)) == sorted([(0, 0), (2, 0), (3, 0)] + [(4, p) for p in range(8)] + [(1, w) for w in range(workers)])
+    assert [s.kwargs["id"] for s in program.semaphores] == [0, 1, 2, 3]
+    assert moe.tables["marks"].shape[0] == 4 * moe.mark_pages() and moe.mark_pages() == 3 + 8 + 64
+    src = (SM.KDIR / "moe_cs_dispatch.cpp").read_text()
+    assert "sem_slices = 0, sem_tiles = 1, sem_bases = 2, sem_totals = 3" in src and "kMaxWorkers = 64" in src

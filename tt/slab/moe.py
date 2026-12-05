@@ -59,6 +59,7 @@ ERROR_WORDS = 16                   # the dispatch's errors page: per phase p, wo
 DISPATCH_CAP_MIN = 128             # moe_dispatch.cpp: the radix sort's counters need cap + 128 cores >= 256
 MARK_WORDS = 32                    # the dispatch's marks: pages 0-2 the builders' steps (A, B, C), page 3 + k worker k's (kMarkWords)
 DISPATCH_WORKERS_MAX = 16
+CS_DISPATCH_BUILDERS, CS_DISPATCH_PREFIX, CS_DISPATCH_WORKERS_MAX = 3, 8, 64   # kernels/moe_cs_dispatch.cpp: A' B' C, the 8 prefix cores
 DISPATCH_BUILDERS = 3              # moe_dispatch.cpp version 2: phases A, B and C's lists built in parallel on logical cores 0, 1, 2
 
 
@@ -203,8 +204,12 @@ class SlabMoe:
             "list_c": self._put(z(self.cores_padded, W.LIST_WORDS)), "rows": self._put(z(self.tiles_max, W.ROWS_WORDS)),
             "tok": self._put(z(self.rows_cap // TILE, TILE * W.TOK_WORDS)), "status": self._put(z(1, STATUS_WORDS)),
             "errors": self._put(z(1, ERROR_WORDS)),
-            "marks": self._put(z(DISPATCH_BUILDERS + DISPATCH_WORKERS_MAX, MARK_WORDS)),
+            "marks": self._put(z(self.mark_pages(), MARK_WORDS)),
         })
+
+    def mark_pages(self) -> int:
+        """The dispatch's marks tensor: one page per dispatch core (builders, then workers)."""
+        return DISPATCH_BUILDERS + DISPATCH_WORKERS_MAX
 
     # ---- the programs -----------------------------------------------------------------------------------------------------------------
     def _cb(self, index: int, dtype, page: int, pages: int):
@@ -300,9 +305,9 @@ class SlabMoe:
             out.append([int(w[4 * p]) for p in range(3)])
         return out
 
-    def _mesh_program(self, kernels, cbs):
+    def _mesh_program(self, kernels, cbs, semaphores=()):
         ttnn = self.ttnn
-        program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=[], cbs=cbs)
+        program = ttnn.ProgramDescriptor(kernels=kernels, semaphores=list(semaphores), cbs=cbs)
         pd = ttnn.MeshProgramDescriptor()
         pd[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(0, self.chips - 1))] = program
         return pd
@@ -515,11 +520,58 @@ class SlabMoeCs(SlabMoe):
         return self._mesh_program(self._cs_kernels("b", named, common, []), cbs)
 
     def run(self, full_hidden, w01, w2, phases: str = "XABC", routing=None, out=None):
-        """X', A', B', C on the uploaded plans (no device dispatch for this layout yet); w01 / w2 the column-split tensors in the demo's
-        shapes (moe_cs.py). As SlabMoe.run."""
-        if "D" in phases:
-            raise NotImplementedError("the column-split layout's dispatch comes after gate G2 (docs/tt/prefill-rp1-slab-moe.md §20.4)")
+        """D' (from `routing` = (scores, indices)), X', A', B', C; w01 / w2 the column-split tensors in the demo's shapes (moe_cs.py). As
+        SlabMoe.run."""
         return super().run(full_hidden, w01, w2, phases=phases, routing=routing, out=out)
+
+    # ---- D', the dispatch on the device (kernels/moe_cs_dispatch.cpp; docs/tt/prefill-rp1-slab-moe.md §20.4) ------------------------
+    def dispatch_tokens(self) -> int:
+        """Tokens a worker: 64, or 32 for a form of an odd number of row tiles."""
+        return 64 if self.rows % 64 == 0 else 32
+
+    def mark_pages(self) -> int:
+        return CS_DISPATCH_BUILDERS + CS_DISPATCH_PREFIX + CS_DISPATCH_WORKERS_MAX
+
+    def program_dispatch(self, scores, indices):
+        """D': builders A', B', C (logical cores 0, 1, 2), the 8 prefix cores (3 .. 10) and R / tokens workers (11 ..), one data-movement
+        kernel each (RISCV_0, NOC 0) with 4 semaphores; one program for the mesh (every chip builds the same lists; nothing is per chip).
+        NOC coordinates from mesh.worker_core_from_logical_core, as the packed dispatch's (tt/resident/qwen36_resident/model.py:1460)."""
+        ttnn = self.ttnn
+        tokens = self.dispatch_tokens()
+        workers = self.rows // tokens
+        if self.rows % 32 or not 1 <= workers <= CS_DISPATCH_WORKERS_MAX:
+            raise ValueError(f"the column-split dispatch takes 32 to {32 * CS_DISPATCH_WORKERS_MAX} rows in row tiles, got {self.rows}")
+        n_cores = CS_DISPATCH_BUILDERS + CS_DISPATCH_PREFIX + workers
+        if n_cores > len(self.cores):
+            raise ValueError(f"D' needs {n_cores} cores, the grid has {len(self.cores)}")
+        cores = self.cores[:n_cores]
+        core_set = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in cores])
+        phys = [self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y)) for x, y in cores]
+        rt = ttnn.RuntimeArgs()
+        for i, (x, y) in enumerate(cores):
+            if i < CS_DISPATCH_BUILDERS:
+                rt[x][y] = [(0, 2, 3)[i], 0]
+            elif i < CS_DISPATCH_BUILDERS + CS_DISPATCH_PREFIX:
+                rt[x][y] = [4, i - CS_DISPATCH_BUILDERS]
+            else:
+                rt[x][y] = [1, i - CS_DISPATCH_BUILDERS - CS_DISPATCH_PREFIX]
+        named = [("cap", int(self.dcap)), ("scratch_bytes", DISPATCH_SCRATCH), ("tokens", tokens), ("mt_b", self.mt_b),
+                 ("x_src", int(self.x_src)), ("wr_valid", int(self.wr_valid)), ("split_den", int(self.split_den)),
+                 ("list_bytes", LIST_BYTES)] + list(zip(("chip_bpns", "core_bpns", "a_tile_ns", "b_tile_ns", "unit_ns"), self.rates.words()))
+        t = self.tables
+        common = [self.rows, workers, t["errors"].buffer_address(), indices.buffer_address(), scores.buffer_address(),
+                  t["rows"].buffer_address(), t["tok"].buffer_address(), t["list_a"].buffer_address(), t["list_b"].buffer_address(),
+                  t["list_c"].buffer_address(), t["status"].buffer_address(), len(self.cores), t["marks"].buffer_address()]
+        for p in phys:
+            common += [p.x, p.y]
+        kernel = ttnn.KernelDescriptor(
+            kernel_source=str(KDIR / "moe_cs_dispatch.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+            core_ranges=core_set, named_compile_time_args=named, runtime_args=rt, common_runtime_args=common,
+            config=ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default))
+        fmt = ttnn.CBFormatDescriptor(buffer_index=0, data_format=ttnn.uint32, page_size=DISPATCH_SCRATCH)
+        cbs = [ttnn.CBDescriptor(total_size=DISPATCH_SCRATCH, core_ranges=core_set, format_descriptors=[fmt])]
+        sems = [ttnn.SemaphoreDescriptor(id=i, core_ranges=core_set, initial_value=0) for i in range(4)]
+        return self._mesh_program([kernel], cbs, sems)
 
     def cb_bytes(self) -> dict:
         """Per core, each phase's circular buffers (the L1 the programs need beside what is allocated), and the x shard."""

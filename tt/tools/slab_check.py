@@ -142,6 +142,10 @@ DISPATCH_MARKS = {                                     # moe_dispatch.cpp's mark
     "worker": ("start", "routing", "counted", "reported", "reports_in", "bases", "placed", "written"),
 }
 DISPATCH_BUILDERS = ("A", "B", "C")                    # marks pages 0-2; worker k's page is 3 + k
+CS_DISPATCH_MARKS = {                                  # moe_cs_dispatch.cpp's marks: builders pages 0-2, prefix p 3 + p, worker k 11 + k
+    "builder": ("start", "totals_in", "units", "sorted", "assigned", "pages", "end"),
+    "prefix": ("start", "slices_in", "prefix", "tiles_in", "sent"),
+    "worker": ("start", "routing", "counted", "reported", "bases_in", "placed", "written")}
 TICKS_PER_US = 1350.0                                  # AICLK 1350 MHz, the clock of every T2 run so far (thermal logs)
 VARIANTS = {                           # name: SlabMoe attributes; phases A and B timed with them (or an inline "k=v:k=v" spec of KNOBS)
     "rot0": {"role_rot": False},
@@ -484,8 +488,11 @@ def step_us(row, names) -> dict:
 
 def dispatch_marks(ttnn, moe) -> list[dict]:
     """Per chip: each builder's steps, and per step the slowest worker's (each core's own clock; a core's `reports` / `reports_in` step
-    is its wait for the slowest worker's report)."""
+    is its wait for the slowest worker's report). The column-split dispatch (D'): its builders', and per step the slowest prefix core's
+    and worker's."""
     import torch
+    if hasattr(moe, "cs_plan"):
+        return cs_dispatch_marks(ttnn, moe)
     out = []
     workers = moe.rows // 128
     nb = len(DISPATCH_BUILDERS)
@@ -495,6 +502,22 @@ def dispatch_marks(ttnn, moe) -> list[dict]:
         ws = [step_us(m[nb + k].tolist(), DISPATCH_MARKS["worker"]) for k in range(workers)]
         ws = [w for w in ws if w]
         row["worker_max"] = {n: max(w[n] for w in ws) for n in (*DISPATCH_MARKS["worker"][1:], "total")} if ws else {}
+        out.append(row)
+    return out
+
+
+def cs_dispatch_marks(ttnn, moe) -> list[dict]:
+    import torch
+    from slab.moe import CS_DISPATCH_BUILDERS, CS_DISPATCH_PREFIX
+    workers = moe.rows // moe.dispatch_tokens()
+    out = []
+    for c in range(moe.chips):
+        m = (one_chip(ttnn, moe.tables["marks"], c, torch.int64) & 0xFFFFFFFF).reshape(-1, 32)
+        row = {f"builder_{b}": step_us(m[i].tolist(), CS_DISPATCH_MARKS["builder"]) for i, b in enumerate(DISPATCH_BUILDERS)}
+        for role, first, n in (("prefix", CS_DISPATCH_BUILDERS, CS_DISPATCH_PREFIX), ("worker", CS_DISPATCH_BUILDERS + CS_DISPATCH_PREFIX,
+                                                                                       workers)):
+            rs = [r for r in (step_us(m[first + i].tolist(), CS_DISPATCH_MARKS[role]) for i in range(n)) if r]
+            row[f"{role}_max"] = {k: max(r[k] for r in rs) for k in (*CS_DISPATCH_MARKS[role][1:], "total")} if rs else {}
         out.append(row)
     return out
 

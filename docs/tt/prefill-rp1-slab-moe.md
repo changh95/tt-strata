@@ -832,13 +832,28 @@ C 348 GB/s; the model's layer 24 window of prompt 0). D is counted as today's 0.
   instead of 7,700 per worker.
 - **Placement.** A worker's rows of one expert are consecutive gathered rows. So it writes one run per (worker, expert), about 370 writes
   for 640 pairs, instead of one 16 B write per pair.
-- **Lists.** A' and B' unit costs take a few values (they depend on mt). So the order is a counting sort by cost class, then expert,
-  which is the order `assign` uses today: no radix sort. Then `lpt_fast` as today (21 µs for 140 units, so about 70 µs for 450) and
-  the packed pages. A snake order by rank would need no heap, but on real routing it is 5-25% worse than LPT (§20.3).
-- **C.** Its lists depend only on R: written once per form at its first call.
+- **Lists.** Today's radix sort (stable by cost, the ties in emission order: expert, row block, first role, which is the order
+  `assign` uses), `lpt_fast` and the packed pages. A counting sort by cost class would be cheaper, but B''s cost with valid-row writes
+  depends on nvalid too, so it is kept for a later step if the marks ask for it. A snake order by rank would need no heap, but on real
+  routing it is 5-25% worse than LPT (§20.3).
+- **C.** Every token has its 10 slots, so builder C's units (row tile, chunk, 10 planes) come from R alone: it does not wait.
 - **Estimate:** the workers' path about 0.10-0.15 ms (routing 5, count 10, prefix 30, placement 35-60 µs). The two builders run in
   parallel at about 0.15-0.2 ms (totals 10, units 30, sort 10, assign 70, pages 50 µs). So D' is about today's 0.24 ms. A
   straight port with today's worker bases and builders would take about 0.4-0.5 ms (+0.2 ms a layer, +10%).
+- **As built:**
+  - **The algorithm** is `kernels/moe_cs_dispatch.hpp`: count_slice, prefix_range, first_tiles_range, place_slice, gate_up_units and
+    down_units. It mirrors `moe_cs.build_cs`.
+  - **The kernel** is `kernels/moe_cs_dispatch.cpp`. It runs on 3 + 8 + R / 64 cores (R / 32 workers of 32 tokens for an odd number
+    of row tiles), with 4 semaphores: slices, tiles, bases, totals. It is one program for the mesh, since every chip builds the same
+    lists. The marks give each builder's steps and the slowest prefix core's and worker's.
+  - **The check:** `tt/tests/test_slab_cs_dispatch.py` compiles the header with g++ in a harness that runs it in the kernel's order.
+    It compares the rows, the token table and every list page word for word with build_cs:
+    - synthetic routings at 256, 512 and 2,048 rows, with 4 to 32 workers;
+    - a 24-expert pool under every knob and calibrated rates;
+    - an AddressSanitizer build;
+    - RP0 D4's three G2 windows.
+  - **On the device:** `slab_check cs-g2` runs D' by default (`--dispatch device`). It checks its tables and lists word for word
+    against the host's and counts the measured D' in verdict_g2's ratio, with `cs_dispatch_marks` per window.
 
 ### 20.5 Every moe_compute call at serving (plan §6.3)
 
@@ -947,3 +962,43 @@ The kernels themselves first compile and run on the device, in step 1.
 
 After G2: D' (§20.4), the drop-in for every form (§20.5), the MTP layer, and `slab_check moe` on the converter's real cache.
 
+### 20.8 G2's result (queue191, 1e906b6c, 2026-12-05)
+
+The probe of §20.6 on the device, D counted as today's (the column-split dispatch D' was not built yet).
+
+**Correctness** (synthetic routing):
+- Each chip's partial against the exact mirror: PCC ≥ 0.99998, rel ≤ 0.0066 (verdict_kernels; LoFi's truncation, as §11).
+- Against the device's arithmetic model: rel ≤ 0.0029 (verdict_model).
+- The four chips' sum against the fp32 oracle: PCC 0.99998, rel 0.0059, the same as today's path's 0.0059.
+- Repeats and every variant are bit-equal.
+
+**Time per layer, ms** (each phase traced alone and the whole; today's busiest chip sets its time):
+
+| Window | Path | D | X | A | B | C | Total | MB per chip | CS + D over today |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| prompt 0, layer 24 (queue140's slab) | today | 0.233 | 0.059 | 0.913 | 0.529 | 0.112 | 1.823 | 518.5 | |
+| | CS | (0.233) | 0.045 | 0.648 | 0.747 | 0.296 | 1.735 + 0.233 | 558.6 | **1.079** |
+| prompt 0, layer 10 (the median) | today | 0.232 | 0.059 | 0.911 | 0.517 | 0.110 | 1.816 | 507.9 | |
+| | CS | (0.232) | 0.045 | 0.671 | 0.712 | 0.297 | 1.721 + 0.232 | 554.5 | **1.076** |
+| prompt 1, layer 22 (the worst) | today | 0.235 | 0.059 | 1.065 | 0.604 | 0.120 | 2.104 | 589.8 | |
+| | CS | (0.235) | 0.045 | 0.735 | 0.758 | 0.296 | 1.840 + 0.235 | 588.2 | **0.986** |
+
+- **G2 passes:** 1.079, 1.076 and 0.986 against the limit of 1.10.
+- **The byte model holds.** §20.3's estimate, made with each phase's bytes at the rate today's same phase achieved in the same run,
+  gives measured over estimate 0.998, 0.986 and 1.000. The bytes are the model's: 558.6 / 554.5 / 588.2 MB against its median of 561.
+- **Where the +8% sits** (prompt 0, layer 24): A' saves 0.265 ms and X' 0.014. B' costs 0.218 ms more and C 0.184 more. The
+  contribution round trip is the whole difference: every chip writes and reads all 20,480 pairs' rows, 105 MB each way against
+  today's busiest chip's 43. On the worst window today's busiest chip is so loaded that the balance wins outright.
+
+**The mitigations** (prompt 0, layer 24; the column-split default is 1.735 ms):
+
+| Variant | Total | Its phase | Read |
+| --- | --- | --- | --- |
+| x from DRAM, not the L1 shard (M1 off) | 1.917 | A' 0.816 | M1 is worth 0.18 ms a layer (ratio about 1.18 without it) |
+| x from DRAM, the next unit's W01 prefetched | 1.925 | A' 0.836 | no gain: w_slots stays 1 |
+| whole-block writes (M2 off) | 1.879 | B' 0.893 | M2 is worth 0.14 ms a layer (ratio about 1.16 without it) |
+| snake lists, not LPT | 1.773 | A' 0.682, B' 0.758 | +0.04: LPT stays |
+
+**Bounds** (the probes): A' takes 0.578 ms reading only, 0.619 without math, 0.218 without reads: bound by its reads. B' takes 0.248
+reading only, 0.701 without math, 0.499 without reads: bound by its writes, the 105 MB of contributions at about 230 GB/s marginal.
+B''s contribution round trip (with C's reads) is the column-split slab MoE's next lever, after the change serves (lead, 2026-12-05).
