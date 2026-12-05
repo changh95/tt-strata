@@ -203,6 +203,13 @@ measured on T2's PCIe links when DeepSeek starts.
   program.cpp:2677-2684, "clash with L1 buffers"). So the column split's new decode buffers (the partials, the activations) are per-core
   CBs of the streamer programs, not arena slots; every step that changes the resident's L1 shows the resident L1 report before and
   after, and runs resident-mtp's demo-prefill startup and the slab forms before its records.
+- **The demo's own small forms on the column-split tensors** (prefill2, 2026-12-05): the demo's decode, verifier and lane MoE forms (below
+  32 rows) keep moe_compute under the slab hook's chunk switch (tt/patches/p1-slab-moe 0002). With the resident decode they serve
+  nothing, but they still run in the demo's warm passes and captures on the column-split tensors, with wrong values. So item e refuses
+  the column layout with the demo's own decode (docs/tt/prefill-rp1-slab-moe.md §20.5).
+- **A''s circular buffers in the chunk forms** (prefill2): about 0.73 MB a core on every core, plus at 128 rows the x shard (160 KB on 4
+  cores), beside whatever L1 the chunk forms hold at the MoE. Today's slab phase A holds about 1.15 MB of CBs and serves beside the
+  resident, so the slabs are fine; the chunk forms are first seen on the device with the drop-in. A clash raises at enqueue (no hang).
 - **T1 (one p150):** a single chip holds all four quarters — the same bytes as today's single-chip layout — so T1 needs its own cache form;
   not in this plan.
 

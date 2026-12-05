@@ -1091,6 +1091,8 @@ the sums match the oracle as before.
   step.
 - **Left over today's D:** +0.02 to +0.04 ms. The next levers, if wanted: 32-bit LPT keys (a load stays under 2^24 ns), the units built
   on the 8 prefix cores, 16 prefix cores.
+- **G2's margin is thin at prompt 0, layer 24 (1.089).** The first prefill lever after the change serves is the contribution round trip:
+  the combine inside B' (lead, 2026-12-05).
 
 **Next levers if needed:** the units built on the 8 prefix cores, each sending a sorted run for the builder to merge; 16 prefix cores
 (the prefix sums are 42 µs); the pages split with a helper core.
