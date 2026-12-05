@@ -376,3 +376,76 @@ def test_the_tp_router_of_two_rows_routes_each_row_alone():
                 g = o[22 + k]
                 assert recs[c][l2["w"][r] + gids.index(g)] == o[12 + k]   # (the same hub weight bits as that row alone)
             assert recs[c][l2["gate"][r]] == o[1]
+
+
+# ---- the column split (docs/tt/moe-balance-plan.md §3, §4.1) ---------------------------------------------------------------------
+
+def test_column_split_quarters_sum_to_the_reference(mcu, layer):
+    """Each chip's K quarter, computed as §4.1 plans from bf4_layout.cs_tensors' tensors, against routed_quarter; the four quarters
+    against the four owners' routed_partial"""
+    E = 4
+    w01, w2 = M.pack_routed(layer, E, m=mcu)
+    c01, c2 = M.BL.cs_tensors(w01, w2)
+    assert c01.shape == w01.shape and c2.shape == w2.shape
+    h = unit_h(9)
+    sel = [(0, 0, 0.3), (0, 3, 0.1), (1, 1, 0.15), (2, 2, 0.2), (3, 0, 0.15), (3, 3, 0.1)]       # (chip, local, weight)
+    r = M.fixed_routing([M.PER_CHIP * d + e for d, e, _ in sel], [w for *_, w in sel])
+    experts = [(E * d + e, w) for d, e, w in sel]                                                  # (cs_tensors' global order)
+    got, quarters = [], []
+    for c in range(M.CHIPS):
+        got.append(M.emulate_chip_cs(h, M.chip_slice(c01, c, E).float(), M.chip_slice(c2, c, E).float(), experts))
+        quarters.append(M.routed_quarter(h, layer, r, c))
+        assert rel(got[c], quarters[c]) < 2e-3 and pcc(got[c], quarters[c]) > 0.99999, (c, rel(got[c], quarters[c]))
+    owners = sum(M.routed_partial(h, layer, r, c) for c in range(M.CHIPS))
+    assert rel(sum(quarters), owners) < 1e-5, rel(sum(quarters), owners)
+    assert rel(sum(got), owners) < 2e-3 and pcc(sum(got), owners) > 0.99999, rel(sum(got), owners)
+
+
+def test_record_cs_lists_every_expert_globally():
+    r0 = M.fixed_routing([5, 130, 300, 511], [0.4, 0.3, 0.2, 0.1], gate=0.25)
+    w = M.record_rows_cs([r0])
+    assert len(w) == M.REC_WORDS and w[:2] == [4, M.f32_bits(0.25)]
+    assert w[2:6] == [5, 130, 300, 511] and w[22:26] == [5, 130, 300, 511]
+    assert w[12:16] == [M.f32_bits(x) for x in r0.weights.tolist()]
+    r1 = M.fixed_routing([130, 7], [0.6, 0.4], gate=0.5)
+    lay = M.rec_layout(2)
+    w = M.record_rows_cs([r0, r1])
+    assert w[0] == 5 and w[lay["gate"][1]] == M.f32_bits(0.5)
+    assert w[lay["ids"]: lay["ids"] + 5] == [5, 130, 300, 511, 7] == w[lay["gid"]: lay["gid"] + 5]
+    assert w[lay["w"][1]: lay["w"][1] + 5] == [0, M.f32_bits(0.6), 0, 0, M.f32_bits(0.4)]
+    # the union of the chips' own records (record_rows), by global id
+    own = [M.record_rows([r0, r1], c) for c in range(M.CHIPS)]
+    assert sorted(w[lay["gid"]: lay["gid"] + 5]) == sorted(g for o in own for g in o[lay["gid"]: lay["gid"] + o[0]])
+
+
+@pytest.mark.slow
+def test_pack_experts_are_the_demo_caches_bytes():
+    """PackMoe's routed experts are the BF4 values the demo's cache of the pack holds: layer 0's experts 0, 325 and 511 decoded from the
+    cache's tiles (tt/tools/bfp.py unpack_bfp4_tiles, bf4_layout.unpack_expert) equal PackMoe.layer(0).expert(e) bit for bit. The demo's
+    converter takes the pack's values as bf16; rounding the fp32 values straight to BF4 (PackMoe before 2026-12-05) differs on ~0.6%
+    of the weights by one BF4 step, which the last assertion shows on expert 325."""
+    import numpy as np
+    sys.path.insert(0, str(ROOT / "tt" / "tools"))
+    import bfp
+    cache = paths.data() / "tt-cache" / "caches" / "bf4-experts-pack-Q2_0-99f2c6a2f433"
+    pack = paths.data() / "packs" / "ista-qwen3.8-flash-next-gsq-rco"
+    ids = [p.parent for p in cache.glob("*/manifest.json")] if cache.exists() else []
+    if len(ids) != 1 or not pack.exists():
+        pytest.skip(f"no demo BF4 cache of the Q2_0 pack ({cache}) or no pack ({pack})")
+    files = {}
+    for name, blocks in (("w0_w1", M.W01_BLOCKS), ("w2", M.W2_BLOCKS)):
+        f = ids[0] / "backbone" / "layer-00" / f"{name}_dtype_BFLOAT4_B_layout_TILE.tensorbin"
+        with open(f, "rb") as fh:
+            hs = int.from_bytes(fh.read(8), "little")
+        files[name] = np.memmap(f, dtype=np.uint8, mode="r", offset=8 + hs).reshape(M.CHIPS, M.RING, M.PER_CHIP, blocks, 40, 576)
+    pm = M.PackMoe(str(pack), "Q2_0")
+    lay = pm.layer(0)
+    for g in (0, 325, 511):
+        d, e = divmod(g, M.PER_CHIP)
+        t01 = torch.from_numpy(bfp.unpack_bfp4_tiles(np.asarray(files["w0_w1"][d, :, e])))[:, None]       # [8, 1, 10, 40, 32, 32]
+        t2 = torch.from_numpy(bfp.unpack_bfp4_tiles(np.asarray(files["w2"][d, :, e])))[:, None]
+        gu_c, dn_c = M.BL.unpack_expert(t01, t2, 0)
+        gu, dn = lay.expert(g)
+        assert torch.equal(gu_c, gu.float()) and torch.equal(dn_c, dn.float()), g
+    raw = pm.get(f"{M.LM}layers.0.mlp.experts.gate_up_proj", (325, 326))[0]
+    assert not torch.equal(M.bf4(raw), lay.expert(325)[0])                       # (the fp32-direct rounding is not the cache's)

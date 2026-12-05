@@ -110,7 +110,7 @@ as it is (§10, the demo's prefill).
 
 | Item | Owner | Contents | Gate |
 | --- | --- | --- | --- |
-| **a. Column-split BF4 cache** | decode2 | `tt/tools/expert_cs_cache.py`: from the demo's packed cache (the manifest's 49 layers × 2 tensors × 4 chips), regroup whole tiles into §3's layout per chip, write per chip and layer with a manifest (layer, chip, bytes, sha256) next to the demo's (`strata-data/tt-cache/caches/bf4-experts-cs/<demo cache id>/`, ~68 GB; 1.8 TB free). Its own check: for every (layer, expert, chip) slice the bytes equal the demo's tiles at the packer's map (`tt/slab/bf4_layout.py` maps the packed side), a checksum per file, and a CPU decode of 3 random experts per layer against the demo's `unpack_expert`. A loader that builds the device tensors like today's (`model.py:2046-2051`). | bytes equal, checksums; it gates b and c |
+| **a. Column-split BF4 cache** | decode2 | `tt/tools/expert_cs_cache.py`: from the demo's packed cache (the manifest's 49 layers × 2 tensors × 4 chips), regroup whole tiles into §3's layout per chip, write a cache of the demo's own form next to the demo's (`strata-data/tt-cache/caches/bf4-experts-cs[-<store>]/<demo cache id>/`: the same file names, headers, byte counts and manifest schema with new sha256s; `column-split.json` holds the source hashes and the converter's; ~65 GiB; 1.8 TB free). Its own check: every tile of every layer against the packed map (`tt/slab/bf4_layout.py` maps the packed side), the headers, a checksum per file, the source unchanged since the conversion, and a CPU decode of 3 random experts per layer against the demo cache's `unpack_expert` (and the pack's BF4 values). The loader is today's: `flashnext.routed_from_cache(mesh, layers, root)` and the MTP's `mtp_moe_device`, with the column split's root. | bytes equal, checksums; it gates b and c |
 | **b. Decode MoE kernels** | decode2 | §4: spec, kernels, switch, size checks, the MoE walk if feasible | fixed records and router bit-exact against fn_moe; G1 (§6.2) |
 | **c. Slab MoE re-addressed** | prefill2 | §6.1 (from the RP1 code map); every `moe_compute` call at serving replaced (§6.3) | slab_check verdicts against the oracle; G2 |
 | **d. The MTP draft layer** | decode2 (decode), prefill2 (its slab pass) | the same kernels with the MTP layer's experts and address table; its slab pass (`QWEN38_MTP_SLAB_PASS`) on every form | as b and c |
@@ -203,6 +203,23 @@ measured on T2's PCIe links when DeepSeek starts.
   program.cpp:2677-2684, "clash with L1 buffers"). So the column split's new decode buffers (the partials, the activations) are per-core
   CBs of the streamer programs, not arena slots; every step that changes the resident's L1 shows the resident L1 report before and
   after, and runs resident-mtp's demo-prefill startup and the slab forms before its records.
+  - **The edge:** with main's arena (67,264 B a model, 16,816 words) that op's lowest buffer sits ~21.8 KB above the CB region (d17's
+    37,568 B more put it 15,808 B inside). That is all the persistent L1 a resident change may add while any served path reaches the
+    op. `tt/tests/test_resident_l1.py` (d17b) fails above +8 KB; `kernel_size --program fed | r6` prints the growth and what is left
+    (`persistent-L1` lines).
+  - **Which paths reach that op** (the demo's PLE gate, ple.py:1405-1446: three token-major fp32 tensors in L1 at :1417-1420, on 128
+    rows a block):
+    - `_inject_ple_slab`'s 16 blocks of 128 rows (layer.py:1342-1370) when the slab PLE hook is off: `--prefill-ple demo`, which is
+      resident-mtp's demo-prefill config (d17's failure) and the demo's own runs. `--prefill-ple slab` replaces it.
+    - The chunk forms: `forward_chunk_generic`'s non-slab rows (layer.py:1471) — the 128-row long chunks and the 32-row chunks and
+      padded tail that the prefill plan runs after the slabs (`prefill_plan`, the demo's qwen38_prefill_driver.py:117-175, with
+      long_chunks=True: engine_demo.py:80; 2-3 long chunks a prompt in the 4K / 32K profiles). `--prefill-ple every` (ac4c538c, opt-in)
+      sends them to `slab.ple:inject_chunk`, which keeps everything in DRAM.
+    - Not served: the demo's lanes, decode and MTP verify paths (layer.py:1724, ple.py:1841, mtp_v2.py:1095); the resident decodes.
+    Item (c) and the every-form drop-in replace the MoE of these forms, not their PLE. With `--prefill-ple every` no path of the
+    serving config reaches the op, and the edge moves to the next L1 user (today's slab MoE A at ~1.15 MB of CBs, A' at ~0.73 MB plus
+    the x shard, or the resident's own CB room: ~370 KB, ~330 KB with d17b's CB 38), measured with a persistent-L1 balloon (the
+    resident engines' RESIDENT_L1_BALLOON_KB, bisected on the device; pending). `--prefill-ple demo` keeps the 21.8 KB edge.
 - **The demo's own small forms on the column-split tensors** (prefill2, 2026-12-05): the demo's decode, verifier and lane MoE forms (below
   32 rows) keep moe_compute under the slab hook's chunk switch (tt/patches/p1-slab-moe 0002). With the resident decode they serve
   nothing, but they still run in the demo's warm passes and captures on the column-split tensors, with wrong values. So item e refuses
@@ -210,6 +227,9 @@ measured on T2's PCIe links when DeepSeek starts.
 - **A''s circular buffers in the chunk forms** (prefill2): about 0.73 MB a core on every core, plus at 128 rows the x shard (160 KB on 4
   cores), beside whatever L1 the chunk forms hold at the MoE. Today's slab phase A holds about 1.15 MB of CBs and serves beside the
   resident, so the slabs are fine; the chunk forms are first seen on the device with the drop-in. A clash raises at enqueue (no hang).
+- **The demo's loader converts a layer it does not find**, into the root it is given (bf4.py:1362-1400): pointed at the
+  column split's root with a layer missing, it would write a packed layer there. The converter writes all 49 layers and its check
+  covers them; item e refuses to start unless the column split's manifest has all 49; the files are read-only.
 - **T1 (one p150):** a single chip holds all four quarters — the same bytes as today's single-chip layout — so T1 needs its own cache form;
   not in this plan.
 
@@ -218,11 +238,13 @@ measured on T2's PCIe links when DeepSeek starts.
 **Converter (item a):**
 - `tt/tools/expert_cs_cache.py` (new): the converter, its byte-level check and checksums, the manifest.
 - `tt/slab/bf4_layout.py`: the column-split map next to the packed one, shared by the converter, the decode and the slab MoE.
-- `tt/tests/test_expert_cs_cache.py` (new): the map against the packer on tagged tensors (as `test_slab_bf4_layout.py` does), a small
-  conversion round trip.
+- `tt/tests/test_expert_cs_cache.py` (new): the BF4 tile decoder, a small conversion round trip and the check's negative cases (the
+  map against the packer on tagged tensors: `test_slab_bf4_layout.py`).
+- `tt/tools/bfp.py`: the BF4 tile decoder (the check's decode).
 
 **Decode (items b, d):**
-- `tt/resident/fn_moe.py`: `cs_layout`, `emulate_chip_cs`, `record_cs`; the four chips' sum against `routed_partial`.
+- `tt/resident/fn_moe.py`: `emulate_chip_cs`, `routed_quarter`, `record_rows_cs` (on `bf4_layout.cs_tensors` / `cs_pieces`); the four
+  chips' sum against `routed_partial` (P1, with item a).
 - `tt/resident/qwen36_resident/kernels/streamer_common.hpp`: named arg `expert_layout` (kMoeCs), the piece constants.
 - `.../kernels/streamer_reader.cpp`: MoeStream on the 57,600 B W01 and 28,800 B W2 pieces (two tensors a layer, as today).
 - `.../kernels/streamer_compute.cpp`: moe_w01 (10 K × 10 tiles, partials), the owner's sum + silu · u · w, moe_w2 (kt 5).

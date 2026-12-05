@@ -17,9 +17,9 @@ The MoE half of one decode row, h = bf16(rmsnorm(x)) over the 2560 real columns:
            (h Us_c^T) * g) Ds_c^T, g = sigmoid(bf16(h w_sg^T)), the same scalar on every chip (each chip has all of h, section 5.5).
   sum      out = sum_c (y_c + s_c); on the device chip 0 adds the residual x (the hub sums the chips' partials).
 Weights are rounded to what the device stores: routed experts on the BF4 grid (tt/quant/bf4_grid.round_rtn, which the packer maps to
-itself), the shared expert on the bf8 grid (bfp_round: measured 2026-12-02 on Q2_0 layers 0, 24, 47 x 4 rows against the demo oracle
-with the pack's shared expert unrounded, mean rel of the MoE output 0.131 all bf4, 0.103 gate|up bf4 + down bf8, 0.0083 all bf8:
-`r3_check shared-dtype`), the router and w_sg to bf16.
+itself; PackMoe's from their bf16 values, as the demo's cache), the shared expert on the bf8 grid (bfp_round: measured 2026-12-02 on
+Q2_0 layers 0, 24, 47 x 4 rows against the demo oracle with the pack's shared expert unrounded, mean rel of the MoE output 0.131 all
+bf4, 0.103 gate|up bf4 + down bf8, 0.0083 all bf8: `r3_check shared-dtype`), the router and w_sg to bf16.
 """
 from __future__ import annotations
 
@@ -37,8 +37,10 @@ import torch
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "quant"))
 sys.path.insert(0, str(HERE.parent / "tools"))
+sys.path.append(str(HERE.parent))                       # (last: tt/'s directories shadow nothing; slab only)
 import bf4_grid  # noqa: E402
 import paths  # noqa: E402
+from slab import bf4_layout as BL  # noqa: E402
 
 H, I, NE, TOPK, CHIPS = 2560, 640, 512, 10, 4
 PER_CHIP = NE // CHIPS                                   # experts per chip: chip c owns [128 c, 128 c + 128)
@@ -366,7 +368,12 @@ class PackMoe:
                       down=dn(self.get(p + "shared_expert.down_proj.weight")))
 
         def make(e: int):
-            return (bf4(self.get(p + "experts.gate_up_proj", (e, e + 1))[0]), bf4(self.get(p + "experts.down_proj", (e, e + 1))[0]))
+            # (bf16 first, as the demo's BF4 cache of the pack holds them: its converter takes the pack's values as bf16. Rounding the
+            # fp32 values straight to BF4 differs on ~0.6% of the weights by one BF4 step; measured 2026-12-05, layer 0 expert 325:
+            # the cache decoded equals bf4(bf16(x)) everywhere, bf4(x) on 20,701 of 3,276,800 gate|up and 10,486 of 1,638,400 down
+            # values, tt/tools/expert_cs_cache.py check --pack)
+            return (bf4(bf16(self.get(p + "experts.gate_up_proj", (e, e + 1))[0])),
+                    bf4(bf16(self.get(p + "experts.down_proj", (e, e + 1))[0])))
 
         return MoeLayer(bf16(self.get(p + "gate.weight")), bf16(self.get(p + "shared_expert_gate.weight").reshape(-1)), shared, make)
 
@@ -551,6 +558,77 @@ def pack_routed(layer: MoeLayer, E: int, fill: dict[int, list[int]] | None = Non
 
 def chip_slice(t: torch.Tensor, chip: int, E: int) -> torch.Tensor:
     return t[:, :, chip * E:(chip + 1) * E]
+
+
+# ---- the column split (P1 MoE balance, docs/tt/moe-balance-plan.md §3, §4.1; tt/slab/bf4_layout.py cs_*) ---------------------------
+# Chip c holds intermediate tiles [5 c, 5 c + 5) of every expert; ring position b holds K tiles [10 b, 10 b + 10) of W01 and outputs
+# [10 b, 10 b + 10) of W2. The tensors keep the packed shapes: BL.cs_tensors(*pack_routed(...)) uploads with upload_routed as the
+# demo's; BL.cs_pieces reads a chip's back as its banks hold them.
+
+def emulate_chip_cs(h: torch.Tensor, w01c: torch.Tensor, w2c: torch.Tensor, experts: list[tuple[int, float]]) -> torch.Tensor:
+    """Chip c's K-quarter of the routed output under the column split, as §4.1 plans it, from its tensors (BL.cs_tensors' chip_slice):
+      W01, bank b, per expert: [G, U] of the chip's 5 columns over K tiles [10 b, 10 b + 10), fp32 (10 row tiles, one DEST);
+      owner: the 8 banks' partials summed in fp32 in bank order; a = bf16(silu(g) u w) (5 tiles);
+      W2, bank b: outputs [10 b, 10 b + 10) = sum over the experts of a (5 K tiles) x the piece's W2 rows, one DEST.
+    experts: (global id, weight), every expert of the step (the same list on every chip). Returns [2560]."""
+    p01, p2 = BL.cs_pieces(w01c, w2c)
+    return emulate_pieces_cs(h, p01, p2, experts)
+
+
+def emulate_pieces_cs(h: torch.Tensor, p01: torch.Tensor, p2: torch.Tensor, experts: list[tuple[int, float]]) -> torch.Tensor:
+    """emulate_chip_cs on a chip's pieces (BL.cs_pieces' form, [8, n, 100 | 50, 32, 32]); experts: (index into n, weight)"""
+    hb = bf16(h[:H]).reshape(HT, 32)
+    kb, cs = BL.CS_W01_ROWS, BL.CS_COLS
+    acts = []
+    for g, w in experts:
+        s = None
+        for b in range(RING):
+            part = _mm(hb[kb * b: kb * b + kb], p01[b, g].reshape(kb, 2 * cs, 32, 32))   # [10, 32]: G c0, U c0, ..., G c4, U c4
+            s = part if s is None else s + part
+        acts.append(bf16(silu(s[0::2]) * s[1::2] * w))                                   # [5, 32]
+    y = torch.zeros(HT, 32, dtype=torch.float64)
+    for b in range(RING):
+        for (g, _), a in zip(experts, acts):
+            y[W2_OUT * b: W2_OUT * b + W2_OUT] += _mm(a, p2[b, g].reshape(cs, W2_OUT, 32, 32))
+    return y.reshape(-1).float()
+
+
+def routed_quarter(h: torch.Tensor, layer: MoeLayer, r: Routing, chip: int, lofi: bool = False) -> torch.Tensor:
+    """The reference of chip's K quarter: every expert of the step, its intermediate columns [160 chip, 160 chip + 160) only (the
+    activations are routed_partial's, sliced). The four quarters sum to the four chips' routed_partial."""
+    hb = bf16(h[:H])
+    cols = slice(SHARED_PER_CHIP * chip, SHARED_PER_CHIP * (chip + 1))
+    y = torch.zeros(H)
+    for e, w in zip(r.ids.tolist(), r.weights.tolist()):
+        gu, down = layer.expert(int(e))
+        a = bf16(silu(mv(gu[:I], hb, lofi)) * mv(gu[I:], hb, lofi) * w)
+        y += mv(down[:, cols], a[cols], lofi)
+    return y
+
+
+def record_rows_cs(rs: list) -> list[int]:
+    """The routing record under the column split (§4.1 step 1), the same on every chip: record_rows' layout (rec_layout) with every
+    expert of the step, the union of the rows (row 0's in its order, then each later row's new ones), the global id in both the index
+    and the debug slot (the column-split tensors index experts globally). One row: record()'s words [0] n, [1] gate, [2 + k] id,
+    [12 + k] weight, [22 + k] id."""
+    lay = rec_layout(len(rs))
+    w = [0] * lay["words"]
+    order, wts = [], {}
+    for r, rt in enumerate(rs):
+        for e, wt in zip(rt.ids.tolist(), rt.weights.tolist()):
+            if e not in wts:
+                order.append(e)
+                wts[e] = [0.0] * len(rs)
+            wts[e][r] = float(wt)
+    assert len(order) <= lay["max"], len(order)
+    w[0] = len(order)
+    for r, rt in enumerate(rs):
+        w[lay["gate"][r]] = f32_bits(rt.gate)
+    for k, e in enumerate(order):
+        w[lay["ids"] + k] = w[lay["gid"] + k] = int(e)
+        for r, wt in enumerate(wts[e]):
+            w[lay["w"][r] + k] = f32_bits(wt) if wt else 0
+    return w
 
 
 def router_matrix(layer: MoeLayer) -> torch.Tensor:

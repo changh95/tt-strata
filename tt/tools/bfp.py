@@ -49,3 +49,37 @@ def pack_bytes(x: np.ndarray, bits: int):
     for k in range(per_byte):
         out |= word[:, k::per_byte] << (k * (bits + 1))
     return shared.astype(np.uint8).reshape(-1), out.astype(np.uint8)
+
+
+BFP4_TILE_BYTES = 576
+
+
+def unpack_bfp4_tiles(raw: np.ndarray) -> np.ndarray:
+    """bfp4_b 32 x 32 tiles as the device and a tensorbin store them -> float32 [..., 32, 32]. A tile is 576 bytes: 64 exponent bytes,
+    one per face row (faces top-left, top-right, bottom-left, bottom-right, 16 rows each), then the faces' 16 rows of 16 4-bit codes in
+    the same order, 8 bytes a row, element 2 m in byte m's low nibble, the sign in a code's bit 3 (tt_metal/impl/data_format/bfloat4.cpp:
+    61-160 unpack_bfp4_tiles_into_float_vec; the value rule above: code * 2^(E - 129))."""
+    raw = np.ascontiguousarray(raw, dtype=np.uint8)
+    if raw.shape[-1] != BFP4_TILE_BYTES:
+        raise ValueError(f"the last axis must be one tile's {BFP4_TILE_BYTES} bytes, got {raw.shape}")
+    lead = raw.shape[:-1]
+    t = raw.reshape(-1, BFP4_TILE_BYTES)
+    n = t.shape[0]
+    exp = t[:, :64].reshape(n, 4, 16).astype(np.int32)                  # [tile, face, row]
+    data = t[:, 64:].reshape(n, 4, 16, 8)
+    nib = np.empty((n, 4, 16, 16), dtype=np.uint8)
+    nib[..., 0::2] = data & 15
+    nib[..., 1::2] = data >> 4
+    val = (nib & 7).astype(np.float32) * np.exp2((exp - 129).astype(np.float32))[..., None]
+    val = np.where(nib >> 3 == 1, -val, val)
+    return val.reshape(n, 2, 2, 16, 16).transpose(0, 1, 3, 2, 4).reshape(lead + (32, 32))
+
+
+def pack_bfp4_tiles(x: np.ndarray) -> np.ndarray:
+    """float [..., 32, 32] -> the tiles' bytes [..., 576] (unpack_bfp4_tiles' layout; each face row through pack_bytes)."""
+    x = np.ascontiguousarray(x, dtype=np.float32)
+    lead = x.shape[:-2]
+    f = x.reshape(-1, 2, 16, 2, 16).transpose(0, 1, 3, 2, 4).reshape(-1, 16)  # face rows in order
+    exps, codes_ = pack_bytes(f, 3)
+    n = f.shape[0] // 64
+    return np.concatenate([exps.reshape(n, 64), codes_.reshape(n, 512)], axis=1).reshape(lead + (BFP4_TILE_BYTES,))
