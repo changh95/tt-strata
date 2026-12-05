@@ -619,3 +619,24 @@ Evidence: `probes/p1/d17b` (queue203, d17b-device-v3.sh: speed-gate.json, verify
   4K / 32K. The QSA layers' attention round is 8.7 us shorter a layer at 4K and 13.7 us longer at 32K: the joint iteration's second
   scoring and doubled selection work outgrow the row-1 iteration they remove. Not committed; tt/resident/README.md (2b) has the
   analysis and two variants (a position cap near 15K, small; the joint selection's cost, not small).
+
+## 2026-12-06: the slab QSA selection by query rows across the chips serves by default (prompt +2.0 / +8.3 / +8.5%, bit-equal)
+Evidence: `docs/tt/evidence/p1-prefill-indexer-2026-12-06.json` (queue205: `probes/p1/rp3b/idx-a-{23,mtp,3,47}`; queue206:
+`probes/p1/rp3b/ix-{smoke,base,speed}`).
+- **What** (RP3b step (a), 03ebf286; docs/tt/prefill-rp3b-indexer.md): a slab's QSA block selection with each chip taking the rows
+  of one 512-row score block with all four index heads, instead of one head over every row with the heads' partial score rows
+  all-gathered (25 MB a chip per block at 8192 blocks). The demo's ops and arguments on the same bytes in the same order, ttnn ops
+  only, through the demo hook `tt/patches/p1-slab-indexer` 0001 (`777d56de66d` on the tt-metal-p1 branch, Python only).
+- **Bit-equal** (queue205, slab_check indexer on layers 23, mtp, 3 and 47, p0 and the 32K prompt's far slab, every slab form): the
+  serving form q512 (one score call a head) and q32 (the demo's 16 calls) give the demo's index rows bit for bit on every chip; q512:all
+  too; h4 (the heads summed inside the op) is not the demo's arithmetic and differs, as expected. The demo mask's valid-block bits are
+  +0.0 (0x0000), not the -0.0 step (b) had assumed: step (b) is corrected before its device run (rp3b-b2).
+- **Speed:** a 2048-row slab's selection (13 QSA layers, ring) 64.1-64.2 -> 25.1 ms (-39 ms). In serving (queue206, same build,
+  back to back): prompt 2,280 / 3,763 / 4,259 -> 2,325 / 4,075 / 4,620 tok/s at 1K / 4K / 32K (+2.0% / +8.3% / +8.5%); the 32K
+  first token 7.53 -> 6.94 s. The tokens are identical on every speed prompt, the smoke replays 13/13 records, the decode is the
+  same work (6.987 -> 6.978 ms a token, inside the base's 1.6% spread), the resident's L1 report is identical.
+- **Serving** (dd140a20): make_run_config adds `--prefill-indexer slab` where the demo has the hook:
+  `run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-everyple-slabgr-grar-slabidx-ring.json`, with the same records as the
+  previous serving config (`...-grar-ring.json`, kept on disk).
+- **Next:** step (b) (queue207: the merge's reads and mask and the expansion as kernels, q512:kern), then qsa.slab option 1 (queue211:
+  the selection handed to our QSA kernel as block ids, demo patch 0002) and option 2 (the QSA chunks spread over every core).

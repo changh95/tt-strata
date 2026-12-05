@@ -1,0 +1,833 @@
+{
+ "date": "2026-12-06",
+ "stage": "P1 prefill RP3b step (a): the slab's QSA block selection by query rows across the chips (tt/slab/indexer.py, ttnn ops only), bit-equal to the demo's, and its serving default",
+ "code": "03ebf286 (tt/slab/indexer.py, indexer_tap.py, indexer_stats.py, slab_check indexer, engine --prefill-indexer slab), dd140a20 (make_run_config: --prefill-indexer slab by default where the demo has the hook); the demo hook tt/patches/p1-slab-indexer 0001 on the tt-metal-p1 branch (777d56de66d), Python only; queue205 (probes/p1/rp3b/rp3b-a.sh), queue206 (probes/p1/rp3b/rp3b-serve.sh)",
+ "what": "The demo gives each chip one index head over all of a slab's rows and all-gathers the heads' partial score rows (25 MB received a chip per 512-row block at 8192 blocks), then every chip merges, masks, selects and expands every row. Ours gives each chip the rows of one score block (c mod nb) with all four heads (the index query all-gathered and partitioned), the demo's ops and arguments on the same bytes in the same order: the demo's index rows bit for bit. Docs: docs/tt/prefill-rp3b-indexer.md.",
+ "configs": {
+  "serving": "strata-data/run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-everyple-slabgr-grar-slabidx-ring.json (make_run_config's default from dd140a20: the previous serving config plus --prefill-indexer slab)",
+  "records_required": "strata-data/ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-everyple-slabgr-grar-ring-greedy-records.jsonl (unchanged: bit-equal, no records of its own)",
+  "previous": "strata-data/run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-everyple-slabgr-grar-ring.json (the demo's selection; kept, no longer the default)"
+ },
+ "queue205_step_a": {
+  "what": "slab_check indexer per layer (23, mtp, 3, 47): the engine with the demo's selection hook set to the tap, ours run next to the demo's on the same inputs in every warm pass and slab trace; p0 (a 2,560-token cut) and code-review-32000-r0's last slabs; every form against the demo's index rows bit for bit per chip and slab form; the 2048-row slab's index contract, the demo's selection against the float64 oracle, the ties at the top-k boundary, the demo mask's bits; our forms twice (repeat) and timed in traces against the demo's stages",
+  "result": "every layer passed: q512 (the serving form) and q32 bit-equal on every chip, slab form (512 / 1024 / 2048) and request; q512:all bit-equal; h4 (the heads summed in the op, not the demo's arithmetic) not bit-equal, as expected. The demo mask's valid-block bits 0x0000 (+0.0) and hidden 0xff7f on every layer (step (b)'s MASK_VALID_BITS, rp3b-b2).",
+  "selection_ms_a_2048_row_slab_x13_near_30k": {
+   "23": {
+    "demo": 64.13,
+    "ours_q512": 25.08
+   },
+   "mtp": {
+    "demo": 64.14,
+    "ours_q512": 25.08
+   },
+   "3": {
+    "demo": 64.23,
+    "ours_q512": 25.06
+   },
+   "47": {
+    "demo": 64.24,
+    "ours_q512": 25.11
+   }
+  },
+  "layers": {
+   "23": {
+    "verdicts": {
+     "contract": true,
+     "repeat": true,
+     "bitequal": true,
+     "serving_form": "q512"
+    },
+    "forms_bitequal": {
+     "h4": false,
+     "q32": true,
+     "q512": true,
+     "q512:all": true
+    },
+    "startup_replay": "13/13 records identical",
+    "warmed": [
+     "demo",
+     "demo:expand",
+     "demo:gather",
+     "demo:merge",
+     "demo:scores",
+     "demo:topk",
+     "ours:h4",
+     "ours:q32",
+     "ours:q512",
+     "ours:q512:all"
+    ],
+    "late": [],
+    "p0": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false
+      }
+     },
+     "P_2048": 512,
+     "real_rows_2048": 2047,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "oracle_demo": {
+      "rows": 508,
+      "overlap_median": 0.998,
+      "overlap_p10": 0.9961,
+      "overlap_min": 0.9922,
+      "rows_exact": 161,
+      "mass_median": 0.999996,
+      "mass_min": 0.999954
+     },
+     "ties_rows_tied_at_boundary": [
+      0,
+      0,
+      0,
+      307
+     ],
+     "ms_a_layer": {
+      "demo": 4.9388,
+      "ours:q512": 1.9311,
+      "ours:q32": 3.0272,
+      "ours:q512:all": 2.4539,
+      "ours:h4": 1.3558,
+      "demo:scores": 0.3985,
+      "demo:gather": 0.3092,
+      "demo:merge": 0.1313,
+      "demo:topk": 0.104,
+      "demo:expand": 1.0271,
+      "demo_split_sum_a_layer": 4.7991
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.2,
+      "ours:q512": 25.1,
+      "ours:q32": 39.35,
+      "ours:q512:all": 31.9,
+      "ours:h4": 17.63,
+      "demo_split_sum": 62.39
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true
+     }
+    },
+    "last": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false
+      }
+     },
+     "P_2048": 30208,
+     "real_rows_2048": 1846,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "oracle_demo": {
+      "rows": 1846,
+      "overlap_median": 0.9883,
+      "overlap_p10": 0.9824,
+      "overlap_min": 0.9727,
+      "rows_exact": 0,
+      "mass_median": 0.999955,
+      "mass_min": 0.999836
+     },
+     "ties_rows_tied_at_boundary": [
+      483,
+      486,
+      488,
+      287
+     ],
+     "ms_a_layer": {
+      "demo": 4.9333,
+      "ours:q512": 1.929,
+      "ours:q32": 3.0272,
+      "ours:q512:all": 2.4585,
+      "ours:h4": 1.3565,
+      "demo:scores": 0.3986,
+      "demo:gather": 0.3091,
+      "demo:merge": 0.132,
+      "demo:topk": 0.1047,
+      "demo:expand": 1.0293,
+      "demo_split_sum_a_layer": 4.8069
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.13,
+      "ours:q512": 25.08,
+      "ours:q32": 39.35,
+      "ours:q512:all": 31.96,
+      "ours:h4": 17.63,
+      "demo_split_sum": 62.49
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true
+     }
+    }
+   },
+   "mtp": {
+    "verdicts": {
+     "contract": true,
+     "repeat": true,
+     "bitequal": true,
+     "serving_form": "q512"
+    },
+    "forms_bitequal": {
+     "h4": false,
+     "q32": true,
+     "q512": true,
+     "q512:all": true
+    },
+    "startup_replay": "13/13 records identical",
+    "warmed": [
+     "demo",
+     "demo:expand",
+     "demo:gather",
+     "demo:merge",
+     "demo:scores",
+     "demo:topk",
+     "ours:h4",
+     "ours:q32",
+     "ours:q512",
+     "ours:q512:all"
+    ],
+    "late": [],
+    "p0": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false
+      }
+     },
+     "P_2048": 512,
+     "real_rows_2048": 2047,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "oracle_demo": {
+      "rows": 508,
+      "overlap_median": 0.998,
+      "overlap_p10": 0.9961,
+      "overlap_min": 0.9922,
+      "rows_exact": 162,
+      "mass_median": 0.999996,
+      "mass_min": 0.999959
+     },
+     "ties_rows_tied_at_boundary": [
+      0,
+      0,
+      0,
+      294
+     ],
+     "ms_a_layer": {
+      "demo": 4.9418,
+      "ours:q512": 1.9299,
+      "ours:q32": 3.0273,
+      "ours:q512:all": 2.461,
+      "ours:h4": 1.3557,
+      "demo:scores": 0.3963,
+      "demo:gather": 0.3097,
+      "demo:merge": 0.1317,
+      "demo:topk": 0.1045,
+      "demo:expand": 1.0355,
+      "demo_split_sum_a_layer": 4.8043
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.24,
+      "ours:q512": 25.09,
+      "ours:q32": 39.35,
+      "ours:q512:all": 31.99,
+      "ours:h4": 17.62,
+      "demo_split_sum": 62.46
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true
+     }
+    },
+    "last": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false
+      }
+     },
+     "P_2048": 30208,
+     "real_rows_2048": 1846,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "oracle_demo": {
+      "rows": 1846,
+      "overlap_median": 0.9844,
+      "overlap_p10": 0.9766,
+      "overlap_min": 0.9629,
+      "rows_exact": 0,
+      "mass_median": 0.999928,
+      "mass_min": 0.999803
+     },
+     "ties_rows_tied_at_boundary": [
+      494,
+      496,
+      499,
+      301
+     ],
+     "ms_a_layer": {
+      "demo": 4.9338,
+      "ours:q512": 1.9294,
+      "ours:q32": 3.0294,
+      "ours:q512:all": 2.4579,
+      "ours:h4": 1.3563,
+      "demo:scores": 0.3972,
+      "demo:gather": 0.31,
+      "demo:merge": 0.132,
+      "demo:topk": 0.1045,
+      "demo:expand": 1.032,
+      "demo_split_sum_a_layer": 4.8068
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.14,
+      "ours:q512": 25.08,
+      "ours:q32": 39.38,
+      "ours:q512:all": 31.95,
+      "ours:h4": 17.63,
+      "demo_split_sum": 62.49
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true
+     }
+    }
+   },
+   "3": {
+    "verdicts": {
+     "contract": true,
+     "repeat": true,
+     "bitequal": true,
+     "serving_form": "q512"
+    },
+    "forms_bitequal": {
+     "h4": false,
+     "q32": true,
+     "q512": true,
+     "q512:all": true
+    },
+    "startup_replay": "13/13 records identical",
+    "warmed": [
+     "demo",
+     "demo:expand",
+     "demo:gather",
+     "demo:merge",
+     "demo:scores",
+     "demo:topk",
+     "ours:h4",
+     "ours:q32",
+     "ours:q512",
+     "ours:q512:all"
+    ],
+    "late": [],
+    "p0": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false
+      }
+     },
+     "P_2048": 512,
+     "real_rows_2048": 2047,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "oracle_demo": {
+      "rows": 508,
+      "overlap_median": 1.0,
+      "overlap_p10": 0.9961,
+      "overlap_min": 0.9941,
+      "rows_exact": 258,
+      "mass_median": 1.0,
+      "mass_min": 0.999964
+     },
+     "ties_rows_tied_at_boundary": [
+      0,
+      0,
+      0,
+      219
+     ],
+     "ms_a_layer": {
+      "demo": 4.9355,
+      "ours:q512": 1.9311,
+      "ours:q32": 3.026,
+      "ours:q512:all": 2.4522,
+      "ours:h4": 1.3545,
+      "demo:scores": 0.3978,
+      "demo:gather": 0.3092,
+      "demo:merge": 0.1313,
+      "demo:topk": 0.1045,
+      "demo:expand": 1.0381,
+      "demo_split_sum_a_layer": 4.8093
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.16,
+      "ours:q512": 25.1,
+      "ours:q32": 39.34,
+      "ours:q512:all": 31.88,
+      "ours:h4": 17.61,
+      "demo_split_sum": 62.52
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true
+     }
+    },
+    "last": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false
+      }
+     },
+     "P_2048": 30208,
+     "real_rows_2048": 1846,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "oracle_demo": {
+      "rows": 1846,
+      "overlap_median": 0.9863,
+      "overlap_p10": 0.9824,
+      "overlap_min": 0.9688,
+      "rows_exact": 0,
+      "mass_median": 0.999942,
+      "mass_min": 0.999835
+     },
+     "ties_rows_tied_at_boundary": [
+      482,
+      482,
+      483,
+      297
+     ],
+     "ms_a_layer": {
+      "demo": 4.9406,
+      "ours:q512": 1.9279,
+      "ours:q32": 3.0323,
+      "ours:q512:all": 2.4559,
+      "ours:h4": 1.3575,
+      "demo:scores": 0.3987,
+      "demo:gather": 0.3095,
+      "demo:merge": 0.1316,
+      "demo:topk": 0.1045,
+      "demo:expand": 1.032,
+      "demo_split_sum_a_layer": 4.8092
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.23,
+      "ours:q512": 25.06,
+      "ours:q32": 39.42,
+      "ours:q512:all": 31.93,
+      "ours:h4": 17.65,
+      "demo_split_sum": 62.52
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true
+     }
+    }
+   },
+   "47": {
+    "verdicts": {
+     "contract": true,
+     "repeat": true,
+     "bitequal": true,
+     "serving_form": "q512"
+    },
+    "forms_bitequal": {
+     "h4": false,
+     "q32": true,
+     "q512": true,
+     "q512:all": true
+    },
+    "startup_replay": "13/13 records identical",
+    "warmed": [
+     "demo",
+     "demo:expand",
+     "demo:gather",
+     "demo:merge",
+     "demo:scores",
+     "demo:topk",
+     "ours:h4",
+     "ours:q32",
+     "ours:q512",
+     "ours:q512:all"
+    ],
+    "late": [],
+    "p0": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false
+      }
+     },
+     "P_2048": 512,
+     "real_rows_2048": 2047,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "oracle_demo": {
+      "rows": 508,
+      "overlap_median": 1.0,
+      "overlap_p10": 0.998,
+      "overlap_min": 0.9941,
+      "rows_exact": 259,
+      "mass_median": 1.0,
+      "mass_min": 0.999965
+     },
+     "ties_rows_tied_at_boundary": [
+      0,
+      0,
+      0,
+      209
+     ],
+     "ms_a_layer": {
+      "demo": 4.9332,
+      "ours:q512": 1.9276,
+      "ours:q32": 3.0291,
+      "ours:q512:all": 2.4577,
+      "ours:h4": 1.3555,
+      "demo:scores": 0.3989,
+      "demo:gather": 0.3093,
+      "demo:merge": 0.1308,
+      "demo:topk": 0.1043,
+      "demo:expand": 1.0358,
+      "demo_split_sum_a_layer": 4.809
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.13,
+      "ours:q512": 25.06,
+      "ours:q32": 39.38,
+      "ours:q512:all": 31.95,
+      "ours:h4": 17.62,
+      "demo_split_sum": 62.52
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true
+     }
+    },
+    "last": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false
+      }
+     },
+     "P_2048": 30208,
+     "real_rows_2048": 1846,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "oracle_demo": {
+      "rows": 1846,
+      "overlap_median": 0.9883,
+      "overlap_p10": 0.9824,
+      "overlap_min": 0.9746,
+      "rows_exact": 0,
+      "mass_median": 0.99995,
+      "mass_min": 0.999846
+     },
+     "ties_rows_tied_at_boundary": [
+      479,
+      490,
+      479,
+      292
+     ],
+     "ms_a_layer": {
+      "demo": 4.9412,
+      "ours:q512": 1.9312,
+      "ours:q32": 3.0272,
+      "ours:q512:all": 2.4574,
+      "ours:h4": 1.3569,
+      "demo:scores": 0.3988,
+      "demo:gather": 0.3094,
+      "demo:merge": 0.132,
+      "demo:topk": 0.1042,
+      "demo:expand": 1.0306,
+      "demo_split_sum_a_layer": 4.8082
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.24,
+      "ours:q512": 25.11,
+      "ours:q32": 39.35,
+      "ours:q512:all": 31.95,
+      "ours:h4": 17.64,
+      "demo_split_sum": 62.51
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true
+     }
+    }
+   }
+  }
+ },
+ "queue206_serving_round": {
+  "smoke": {
+   "phases": {
+    "bitexact": true,
+    "quit": true,
+    "start": true,
+    "stop": true
+   },
+   "startup_s": 247,
+   "replay_records": "13/13_records_identical",
+   "info": {
+    "prefill_indexer": "slab.indexer:sparse_indices",
+    "prefill_indexer_calls": "468",
+    "prefill_indexer_forms": "512/1024/2048",
+    "prefill_indexer_form": "q512",
+    "prefill_indexer_fallbacks": "0",
+    "fabric": "FABRIC_1D_RING"
+   }
+  },
+  "speed_method": "engine_speed --gen 256, code-review 1K / 4K / 32K, two runs each, the previous serving config (ix-base) then the new one (ix-speed), same build (03ebf286) back to back, each started below 50 C",
+  "speed_base": {
+   "code-review-1000-r0": {
+    "prompt_tok_s": 2291.5,
+    "output_tok_s": 149.79,
+    "first_token_s": 0.437
+   },
+   "code-review-1000-r1": {
+    "prompt_tok_s": 2268.1,
+    "output_tok_s": 152.2,
+    "first_token_s": 0.441
+   },
+   "code-review-4000-r0": {
+    "prompt_tok_s": 3748.1,
+    "output_tok_s": 143.31,
+    "first_token_s": 1.068
+   },
+   "code-review-4000-r1": {
+    "prompt_tok_s": 3777.1,
+    "output_tok_s": 142.55,
+    "first_token_s": 1.06
+   },
+   "code-review-32000-r0": {
+    "prompt_tok_s": 4262.2,
+    "output_tok_s": 134.52,
+    "first_token_s": 7.524
+   },
+   "code-review-32000-r1": {
+    "prompt_tok_s": 4254.7,
+    "output_tok_s": 137.95,
+    "first_token_s": 7.537
+   }
+  },
+  "speed_new": {
+   "code-review-1000-r0": {
+    "prompt_tok_s": 2339.7,
+    "output_tok_s": 149.38,
+    "first_token_s": 0.428
+   },
+   "code-review-1000-r1": {
+    "prompt_tok_s": 2310.0,
+    "output_tok_s": 152.26,
+    "first_token_s": 0.433
+   },
+   "code-review-4000-r0": {
+    "prompt_tok_s": 4072.5,
+    "output_tok_s": 143.38,
+    "first_token_s": 0.983
+   },
+   "code-review-4000-r1": {
+    "prompt_tok_s": 4078.3,
+    "output_tok_s": 143.76,
+    "first_token_s": 0.981
+   },
+   "code-review-32000-r0": {
+    "prompt_tok_s": 4624.3,
+    "output_tok_s": 134.58,
+    "first_token_s": 6.935
+   },
+   "code-review-32000-r1": {
+    "prompt_tok_s": 4614.8,
+    "output_tok_s": 138.01,
+    "first_token_s": 6.949
+   }
+  },
+  "summary": {
+   "tokens": "identical on every speed prompt (the prompt state did not move)",
+   "prompt_tok_s_mean": {
+    "1K": [
+     2279.8,
+     2324.8,
+     "+2.0%"
+    ],
+    "4K": [
+     3762.6,
+     4075.4,
+     "+8.3%"
+    ],
+    "32K": [
+     4258.5,
+     4619.6,
+     "+8.5%"
+    ]
+   },
+   "first_token_s": {
+    "1K": [
+     0.439,
+     0.43
+    ],
+    "4K": [
+     1.064,
+     0.982
+    ],
+    "32K": [
+     7.53,
+     6.94
+    ]
+   },
+   "decode_ms_per_token_mean": [
+    6.987,
+    6.978,
+    "within the base's own run-to-run spread (1.6%)"
+   ],
+   "resident_l1_report": "identical (9 lines)",
+   "verdict": "PASS"
+  }
+ }
+}
