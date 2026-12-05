@@ -37,7 +37,7 @@ def qsa(monkeypatch):
     monkeypatch.setitem(sys.modules, "ttnn", t)
     from slab import qsa as SQ
     monkeypatch.setattr(SQ, "_PROGRAMS", {})
-    monkeypatch.setattr(SQ, "STATS", {"calls": 0, "forms": [], "moved_to_dram": 0})
+    monkeypatch.setattr(SQ, "STATS", {"calls": 0, "forms": [], "l1_queries": 0})
     return t, mesh, SQ
 
 
@@ -125,21 +125,25 @@ def test_the_drop_in_refuses_what_the_kernels_cannot_read(qsa):
         return SQ.attention_rows(attention, q, idx, types.SimpleNamespace(packed_kv_cache=cache), types.SimpleNamespace(rows=rows))
     q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
     out = call(q=q)
-    assert out.shape == [1, 6, rows, 256] and ("free", q) in t.calls and SQ.STATS == {"calls": 1, "forms": [rows], "moved_to_dram": 0}
-    # serving hands the query over in L1 (rp3x-smoke): moved to DRAM, the L1 one freed before the program; an L1 index tensor too, ours
-    # freed after, the demo's kept
-    moves = []
-    t.to_memory_config = lambda x, mc: (moves.append((x, mc)), dram(FakeTensor(list(x.shape), x.dtype, x.layout)))[1]
+    assert out.shape == [1, 6, rows, 256] and ("free", q) in t.calls and SQ.STATS == {"calls": 1, "forms": [rows], "l1_queries": 0}
+    (program,) = t.calls[-2][1].values()
+    reader = next(k for k in program.kernels if "reader" in k.kernel_source)
+    assert dict(reader.named_compile_time_args)["q_dram"] == 1 and dict(reader.named_compile_time_args)["idx_dram"] == 1
+    # serving hands the query over in L1 (rp3x-smoke, 2026-12-04): read in place, q_dram 0 (its own program), then freed; no copy
+    t.to_memory_config = lambda *a: pytest.fail("no copy: the reader takes L1 in place")
     ql1 = FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT")
     ql1.memory_config = lambda: types.SimpleNamespace(buffer_type="L1", memory_layout="INTERLEAVED")
     il1 = FakeTensor([1, 1, rows, 2080], "uint32", "ROW_MAJOR_LAYOUT")
     il1.memory_config = lambda: types.SimpleNamespace(buffer_type="L1", memory_layout="INTERLEAVED")
-    n_calls = len(t.calls)
     call(q=ql1, idx=il1)
-    io, _pd = [c for c in t.calls[n_calls:] if isinstance(c, tuple) and c[0] != "free"][-1]
-    assert [m[0] for m in moves] == [ql1, il1] and all(m[1] == "DRAM_MEMORY_CONFIG" for m in moves)
-    assert io[0] is not ql1 and io[1] is not il1 and ("free", ql1) in t.calls and ("free", il1) not in t.calls
-    assert ("free", io[0]) in t.calls and ("free", io[1]) in t.calls and SQ.STATS["moved_to_dram"] == 2
+    (io, pd), free = t.calls[-2], t.calls[-1]
+    reader = next(k for k in pd[next(iter(pd))].kernels if "reader" in k.kernel_source)
+    assert io[0] is ql1 and io[1] is il1 and free == ("free", ql1) and SQ.STATS["l1_queries"] == 1
+    assert dict(reader.named_compile_time_args)["q_dram"] == 0 and dict(reader.named_compile_time_args)["idx_dram"] == 0
+    sharded = FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT")
+    sharded.memory_config = lambda: types.SimpleNamespace(buffer_type="L1", memory_layout="HEIGHT_SHARDED")
+    with pytest.raises(RuntimeError, match="query"):
+        call(q=sharded)
     with pytest.raises(RuntimeError, match="sparse_indices"):
         call(idx=dram(FakeTensor([1, 1, rows, 2048], "uint32", "ROW_MAJOR_LAYOUT")))
     with pytest.raises(RuntimeError, match="query"):
@@ -180,6 +184,15 @@ def test_the_synthetic_mode_checks_every_shape_on_both_cases(qsa, monkeypatch):
     import slab_check as S
     from slab import qsa_stats as Q
     t.ReplicateTensorToMesh = lambda m: ("replicate",)
+    t.L1_MEMORY_CONFIG = "L1_MEMORY_CONFIG"
+    copied = []
+
+    def to_memory_config(x, mc):                               # as the device: a program not compiled yet fails while misses are forbidden
+        if allowed and allowed[-1] is False and not copied:
+            raise RuntimeError("CopyDeviceOperation: program cache miss occurred, but cache misses are forbidden")
+        copied.append(mc)
+        return FakeTensor(list(x.shape), x.dtype, x.layout, x.data)
+    t.to_memory_config = to_memory_config
     t.ShardTensorToMesh = lambda m, dim: ("shard", dim)
     t.from_torch = lambda host, dtype=None, layout=None, device=None, memory_config=None, mesh_mapper=None: dram(
         FakeTensor(list(host.shape) if mesh_mapper[0] == "replicate" else
@@ -192,7 +205,11 @@ def test_the_synthetic_mode_checks_every_shape_on_both_cases(qsa, monkeypatch):
     closed = []
     monkeypatch.setattr(prefill_probe, "open_mesh", lambda ens, log: (t, mesh))
     monkeypatch.setattr(prefill_probe, "close_mesh", lambda ttnn, m: closed.append(m) or [])
-    monkeypatch.setattr(S, "time_trace", lambda ttnn, m, call, reps, keep, log, what, guard: (keep.append(call()), 0.5)[1])
+    def fake_time_trace(ttnn, m, call, reps, keep, log, what, guard):   # misses forbidden as the real one forbids them (MissGuard.timed)
+        with guard.timed():
+            keep.append(call())
+        return 0.5
+    monkeypatch.setattr(S, "time_trace", fake_time_trace)
     ran = []
 
     def fake_run(self, query, indices, cache):
@@ -214,7 +231,7 @@ def test_the_synthetic_mode_checks_every_shape_on_both_cases(qsa, monkeypatch):
     monkeypatch.setattr(SQ.SlabQsa, "run", fake_run)
     monkeypatch.setattr(S, "QSA_PAD_ROWS", 40)
     ns = types.SimpleNamespace(rows=64, qsa_qh=6, qsa_skt=4, qsa_also="3:4,6:4:HiFi2", qsa_far=200, seed=3, reps=2, qsa_probes="8,4",
-                               qsa_common=0.0)
+                               qsa_common=0.0, qsa_l1_query=True)
     rep = S.run_qsa_synthetic(ns, None, lambda m: None)
     assert set(rep["cases"]) == {"p0", "far"} and closed == [mesh] and allowed[-1] is True
     assert rep["cases"]["far"]["real_rows"] == 24 and rep["cases"]["p0"]["contract"]["pass"] and rep["verdict_contract"]["pass"]
@@ -228,6 +245,8 @@ def test_the_synthetic_mode_checks_every_shape_on_both_cases(qsa, monkeypatch):
         assert set(case["probes"]) == {"6:4:p8", "6:4:p4"} and all(r["ms"] == 0.5 for r in case["probes"].values())
         assert not any(k.endswith(("p8", "p4")) for k in case["shapes"])
     assert rep["verdict_kernels"]["rel_max"] == 0.05 and rep["verdict_kernels"]["pcc_min"] == 0.999
+    l1 = rep["verdict_l1_query"]                                   # (the fake kernel ignores placement; the fake copy's time 0.5)
+    assert l1["pass"] and l1["copy_to_dram_ms"] == 0.5 and l1["l1_query_ms"] == 0.5 and l1["dram_query_ms"] == 0.5
     assert sorted(set(ran)) == ["3:4", "6:4", "6:4:HiFi2", "6:4:p4", "6:4:p8"]
     ns.qsa_common = 20.0
     rep = S.run_qsa_synthetic(ns, None, lambda m: None)

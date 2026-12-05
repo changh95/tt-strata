@@ -17,7 +17,8 @@
 // the whole union build, bit 16 no marking (the index rows read, the union left empty: one masked chunk). The writer's bit 2 and the
 // compute's bit 4 are in qsa_writer.cpp and qsa_compute.cpp. The values are then wrong.
 // Named compile-time args: QH, DHt, groups (6 / QH), rows (the slab's), idx_cap (the index row's ids), blocks (the allocated context
-// / 4), Skt, probe. Common runtime args: 0 the query, 1 the indices, 2 the cache. Runtime args: 0 the item count, then the items
+// / 4), Skt, probe, q_dram and idx_dram (1: the query / the index rows are DRAM interleaved; 0: L1 interleaved, as the demo hands the
+// query over for slabs up to 2048 rows: models/demos/blackhole/qwen36/tt/attention/rope_tp.py:351-359, tp_common.py:46-51). Common runtime args: 0 the query, 1 the indices, 2 the cache. Runtime args: 0 the item count, then the items
 // (t * groups + g).
 #include "api/dataflow/dataflow_api.h"
 #include "qsa_cbs.hpp"
@@ -34,6 +35,8 @@ constexpr uint32_t idx_cap = get_named_compile_time_arg_val("idx_cap");
 constexpr uint32_t blocks = get_named_compile_time_arg_val("blocks");
 constexpr uint32_t Skt = get_named_compile_time_arg_val("Skt");
 constexpr uint32_t probe = get_named_compile_time_arg_val("probe");
+constexpr bool q_dram = get_named_compile_time_arg_val("q_dram") != 0;
+constexpr bool idx_dram = get_named_compile_time_arg_val("idx_dram") != 0;
 constexpr bool kGather = (probe & 1) == 0, kOneChunk = (probe & 8) != 0, kMark = (probe & 16) == 0;
 constexpr uint32_t kChunk = Skt * 32;
 constexpr uint32_t kRowBytes = 1024;                          // a cache row: [V(256) | K(256)] bf16
@@ -51,8 +54,9 @@ static_assert((idx_cap * 4) % kDramAlign == 0, "an index row is a whole number o
 using G = GroupReads<Skt>;
 
 void kernel_main() {
-    const InterleavedAddrGen<true> q{.bank_base_address = get_common_arg_val<uint32_t>(0), .page_size = kTileBytes};
-    const InterleavedAddrGen<true> idx{.bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = idx_cap * 4};
+    // DRAM or L1 interleaved pages (InterleavedAddrGen<DRAM>, tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:281-303)
+    const InterleavedAddrGen<q_dram> q{.bank_base_address = get_common_arg_val<uint32_t>(0), .page_size = kTileBytes};
+    const InterleavedAddrGen<idx_dram> idx{.bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = idx_cap * 4};
     const InterleavedAddrGen<true> kv{.bank_base_address = get_common_arg_val<uint32_t>(2), .page_size = kRowBytes};
     const uint32_t items = get_arg_val<uint32_t>(0);
 

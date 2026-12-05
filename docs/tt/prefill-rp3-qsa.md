@@ -250,7 +250,13 @@ the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994
   records `pack-<tier>[-<decode>][-slabmoe]-slabqsa-greedy-records.jsonl` (required when made; until then the slab MoE's records, only
   reported), the default where they exist. The device steps as RP1's drop-in: the engine smoke (start, bitexact, stop, quit: the forms
   512 / 1024 / 2048 and calls > 0), the speed table against today's serving config, the path's own records (`--repeat 2`, Ref A'), G7.
-  The first smoke (rp3x-smoke, queue158, 2026-12-04) stopped in the warm pass: in serving the demo hands the query over in L1
-  INTERLEAVED (slab_check's tap had cloned it to DRAM), which check_inputs refused. attention_rows now moves a query or index tensor
-  that is not in DRAM there first (ttnn.to_memory_config, as the demo does, demo ttnn/qsa.py:4034) and frees the L1 query before our
-  program runs (INFO prefill_qsa_moved counts the moves).
+  The first smoke (rp3x-smoke, queue158, 2026-12-04) stopped in the warm pass: in serving the query comes in L1 INTERLEAVED (slab_check's
+  tap had cloned it to DRAM), which check_inputs refused. Where the inputs live: the query always in L1 for a slab (the demo's partial
+  RoPE places a prefill activation of at most 2048 rows there, models/demos/blackhole/qwen36/tt/attention/rope_tp.py:351-359,
+  tp_common.py:46-51: 512, 1024, 2048 and the warm passes' qsa-{blocks} forms alike), the index rows in DRAM (demo
+  `ttnn/qsa.py:5719-5800`), the cache in DRAM (:3542). rp3e2 copied a non-DRAM query to DRAM first (ttnn.to_memory_config, as the demo
+  does, :4034; queue159: the drop-in passed, prompt +15% at 4K and 32K). The reader now takes the query and the index rows from DRAM or
+  L1 interleaved in place (named args q_dram, idx_dram: InterleavedAddrGen<DRAM>, a program each; check_inputs: DRAM or L1 interleaved
+  for those two, DRAM for the cache): no copy. qsa-synthetic `--qsa-l1-query` runs p0's main shape on the same query in L1 (its rows
+  must equal the DRAM query's bit for bit, verdict_l1_query) and times the copy rp3e2 makes; INFO prefill_qsa_l1_queries counts the L1
+  queries.

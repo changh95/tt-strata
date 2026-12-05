@@ -33,6 +33,16 @@ DEMO_MOE_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/moe.py")
 SLAB_QSA_ENV = "QWEN38_SLAB_QSA"
 SLAB_QSA_ENTRY = "slab.qsa:attention_rows"
 DEMO_QSA_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py")
+# --prefill-ple slab (P1 PLE one-pass): the PLE layer's slab injection in one branch-major pass by tt/slab/ple.py inject_slab through the
+# demo's hook (tt/patches/p1-slab-ple: ttnn/layer.py slab_ple_hook reads QWEN38_SLAB_PLE=module:function at each slab's PLE pass)
+SLAB_PLE_ENV = "QWEN38_SLAB_PLE"
+SLAB_PLE_ENTRY = "slab.ple:inject_slab"
+DEMO_LAYER_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/layer.py")
+# --prefill-gr slab (P1 RP2a-1): every prefill slab's gated-residual read and write by tt-strata's kernels (tt/slab/gr.py HOOK) through the
+# demo's hook (tt/patches/p1-slab-gr: ttnn/gr.py slab_gr_hook reads QWEN38_SLAB_GR=module:object for a slab's rows)
+SLAB_GR_ENV = "QWEN38_SLAB_GR"
+SLAB_GR_ENTRY = "slab.gr:HOOK"
+DEMO_GR_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/gr.py")
 
 
 def prefill_slab_arg(text: str) -> int | tuple[int, ...]:
@@ -87,6 +97,13 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--prefill-qsa", choices=("demo", "slab"), default="demo",
                    help="the local sparse attention rows of every prefill slab's QSA layers: the demo's sparse_sdpa, or tt-strata's union-tile "
                         "kernel (tt/slab/qsa.py; P1 RP3a, docs/tt/prefill-rp3-qsa.md) through the demo's hook (needs tt/patches/p1-slab-qsa and "
+                        "--prefill-slab)")
+    d.add_argument("--prefill-ple", choices=("demo", "slab"), default="demo",
+                   help="the PLE layer's injection in every prefill slab: the demo's 128-row passes, or tt-strata's one pass (tt/slab/ple.py; "
+                        "docs/tt/prefill-ple-onepass.md) through the demo's hook (needs tt/patches/p1-slab-ple and --prefill-slab)")
+    d.add_argument("--prefill-gr", choices=("demo", "slab"), default="demo",
+                   help="the gated residual (hyper-connection read and write) of every prefill slab: the demo's chain, or tt-strata's kernels "
+                        "(tt/slab/gr.py; P1 RP2a-1, docs/tt/prefill-rp2-gr.md §4) through the demo's hook (needs tt/patches/p1-slab-gr and "
                         "--prefill-slab)")
     d.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own, next to the demo's hardware_profiles.py)")
     d.add_argument("--fabric", choices=engine_fabric.FABRICS, default="line",
@@ -203,6 +220,10 @@ def demo_environment(ns: argparse.Namespace) -> None:
         apply_slab_moe_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_qsa", "demo") == "slab":
         apply_slab_qsa_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
+    if getattr(ns, "prefill_ple", "demo") == "slab":
+        apply_slab_ple_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
+    if getattr(ns, "prefill_gr", "demo") == "slab":
+        apply_slab_gr_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     # and --decode resident's variables from one N, plus RESIDENT_QSA_INPLACE=1 (tt/engine/engine_resident.py): read at import by the resident, at the mesh open by the demo
     if getattr(ns, "decode", "demo") in ("resident", "resident-idle", "resident-mtp"):
         import engine_resident
@@ -245,6 +266,36 @@ def apply_slab_qsa_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
     tt_dir = str(HERE.parent)
     if tt_dir not in sys.path:
         sys.path.append(tt_dir)
+
+
+def _apply_slab_hook_env(environ, ns: argparse.Namespace, tt_metal: Path, *, flag: str, env: str, entry: str, demo_py: Path, marker: str,
+                         patch: str, what: str) -> None:
+    """A slab drop-in's switch, as apply_slab_qsa_env: `env` names `entry`, and tt/ goes on sys.path (last). Refused without slabs,
+    without the hook (`marker` in the demo tree's `demo_py`), or when the environment already names another function."""
+    if not getattr(ns, "prefill_slab", None):
+        raise SystemExit(f"strata-tt-engine: {flag} slab replaces {what} of prefill slabs: give --prefill-slab")
+    py = tt_metal / demo_py
+    if marker not in (py.read_text() if py.is_file() else ""):
+        raise SystemExit(f"strata-tt-engine: {flag} slab needs the demo hook (tt/patches/{patch}) in {tt_metal}")
+    have = environ.get(env)
+    if have not in (None, "", entry):
+        raise SystemExit(f"strata-tt-engine: {flag} slab sets {env}={entry}; the environment already holds {have!r}")
+    environ[env] = entry
+    tt_dir = str(HERE.parent)
+    if tt_dir not in sys.path:
+        sys.path.append(tt_dir)
+
+
+def apply_slab_ple_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
+    """--prefill-ple slab: QWEN38_SLAB_PLE names tt/slab/ple.py's inject_slab (the demo's layer.py hook, tt/patches/p1-slab-ple)."""
+    _apply_slab_hook_env(environ, ns, tt_metal, flag="--prefill-ple", env=SLAB_PLE_ENV, entry=SLAB_PLE_ENTRY, demo_py=DEMO_LAYER_PY,
+                         marker="def slab_ple_hook", patch="p1-slab-ple", what="the PLE injection")
+
+
+def apply_slab_gr_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
+    """--prefill-gr slab: QWEN38_SLAB_GR names tt/slab/gr.py's HOOK (the demo's gr.py hook, tt/patches/p1-slab-gr)."""
+    _apply_slab_hook_env(environ, ns, tt_metal, flag="--prefill-gr", env=SLAB_GR_ENV, entry=SLAB_GR_ENTRY, demo_py=DEMO_GR_PY,
+                         marker="def slab_gr_hook", patch="p1-slab-gr", what="the gated residual")
 
 
 def run_score(ns: argparse.Namespace, backend, log) -> int:

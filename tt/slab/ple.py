@@ -50,6 +50,8 @@ EPS = 1e-6
 # the token-major [1, rows, 4, 640] rows a tile holds one token's 4 branches, so every branch gets branch 0's gamma.
 GAMMA = "reference"
 GAMMAS = ("reference", "demo")
+STATS = {"calls": 0, "forms": [], "gammas": []}   # for the engine's INFO (--prefill-ple slab): calls so far (warm passes and captures),
+                                                  # the slab rows seen, the gammas used
 
 
 def _weights_of(ple) -> tuple:
@@ -117,6 +119,9 @@ def inject_slab(layer, residual_rows, prepared, rows_state):
 def inject_slab_with(layer, residual_rows, prepared, rows_state, gamma: str):
     """inject_slab with the gammas named ("reference" or "demo": slab_check's control)."""
     import ttnn
+    graph = getattr(ttnn, "graph", None)
+    if graph is not None and graph.is_graph_capture_active():
+        raise RuntimeError("slab.ple.inject_slab under a graph capture: its buffers would not be real")
     from models.demos.blackhole.qwen38_flash_next.ttnn.slab_pad import active_pad
     if gamma not in GAMMAS:
         raise ValueError(f"slab.ple: gamma {gamma!r} is not one of {GAMMAS}")
@@ -229,4 +234,7 @@ def inject_slab_with(layer, residual_rows, prepared, rows_state, gamma: str):
         layer._commit_ple_padded_history(kept_tm, pad, rows_state)                                     # frees kept_tm
     free(normalized)
     free_weights(ttnn, ple, bm)
+    STATS["calls"] += 1
+    STATS["forms"] = sorted({*STATS["forms"], rows})
+    STATS["gammas"] = sorted({*STATS["gammas"], gamma})
     return injected

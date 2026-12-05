@@ -971,11 +971,15 @@ def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe
 
 
 # ---- the QSA slab attention (P1 RP3a, docs/tt/prefill-rp3-qsa.md) ------------------------------------------------------------------
-def gr_layers(spec: str) -> list[int]:
-    """--gr-layers: "0,23,47": backbone layer indices 0..47, at least one, no repeats."""
-    out = [int(x) for x in spec.split(",") if x.strip()]
-    if not out or len(set(out)) != len(out) or any(not 0 <= x <= 47 for x in out):
-        raise argparse.ArgumentTypeError(f"{spec!r}: backbone layers 0..47, comma-separated, each once")
+def gr_layers(spec: str) -> list:
+    """--gr-layers: "0,23,47" or "mtp" or both: backbone layer indices 0..47 and `mtp` (the MTP layer's one-pass slab rows), at least
+    one, no repeats."""
+    try:
+        out = [x.strip() if x.strip() == "mtp" else int(x) for x in spec.split(",") if x.strip()]
+    except ValueError:
+        out = []
+    if not out or len(set(out)) != len(out) or any(x != "mtp" and not 0 <= x <= 47 for x in out):
+        raise argparse.ArgumentTypeError(f"{spec!r}: backbone layers 0..47 and mtp, comma-separated, each once")
     return out
 
 
@@ -1935,6 +1939,24 @@ def run_qsa_synthetic(ns, ens, log) -> dict:
                     rep["shapes"][key].setdefault("vs_bf16_model", []).append(Q.stats(got[c][:, :real], model))
                 del ref, model
             rep["oracle_s"] = round(time.perf_counter() - t0, 1)
+            if ns.qsa_l1_query and case == "p0" and outs:              # the same query in L1 (as serving hands it over)
+                ql1 = ttnn.from_torch(q, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh, memory_config=ttnn.L1_MEMORY_CONFIG,
+                                      mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
+                main = SQ.QsaShape(rows=rows, allocated=T, qh=ns.qsa_qh, skt=ns.qsa_skt)
+                rec, got = run_qsa_shape(ttnn, mesh, ql1, idxd, cd, main, ns.reps, log, guard, f"{case} {main.key} L1 query")
+                rec["equal_to_dram_query"] = bool(got) and all(torch.equal(a, b) for a, b in zip(got, outs.get(main.key, [])))
+                rec["dram_query_ms"] = rep["shapes"].get(main.key, {}).get("ms")
+                keep: list = []                                  # rp3e2's way: the L1 query copied to DRAM first (the copy alone)
+                with bounded("the L1 query's copy to DRAM (first run, compiled)", STEP_BUDGET_S, log):
+                    ttnn.deallocate(ttnn.to_memory_config(ql1, ttnn.DRAM_MEMORY_CONFIG))     # its program compiled outside the timed trace
+                    ttnn.synchronize_device(mesh)
+                rec["copy_to_dram_ms"] = time_trace(ttnn, mesh, lambda: ttnn.to_memory_config(ql1, ttnn.DRAM_MEMORY_CONFIG), ns.reps, keep,
+                                                    log, "the timing trace of the L1 query's copy to DRAM", guard)
+                for x in keep:
+                    ttnn.deallocate(x)
+                ttnn.deallocate(ql1)
+                report["l1_query"] = rec
+                log(json.dumps({"l1_query": rec}))
             for probe in qsa_probes(ns.qsa_probes):              # timing only: work left out (the values are wrong; in no verdict)
                 shape = SQ.QsaShape(rows=rows, allocated=T, qh=ns.qsa_qh, skt=ns.qsa_skt, probe=probe)
                 rep.setdefault("probes", {})[shape.key] = time_qsa_probe(ttnn, mesh, qd, idxd, cd, shape, ns.reps, log, guard,
@@ -1960,6 +1982,10 @@ def run_qsa_synthetic(ns, ens, log) -> dict:
         if lowfi:
             report["verdict_kernels_lowfi"] = verdict(rows_of(lowfi), "vs_oracle", pcc=QSA_KERNEL_PCC, rel=QSA_KERNEL_REL)
         report["verdict_repeat"] = {"pass": all(r.get("repeat_equal") and r.get("finite") for r in recs)}
+        if ns.qsa_l1_query:                                      # the L1 query's rows bit for bit the DRAM query's (the same program but q_dram)
+            l1 = report.get("l1_query") or {}
+            report["verdict_l1_query"] = {"pass": bool(l1.get("equal_to_dram_query") and l1.get("repeat_equal")), "l1_query_ms": l1.get("ms"),
+                                          "dram_query_ms": l1.get("dram_query_ms"), "copy_to_dram_ms": l1.get("copy_to_dram_ms")}
         report["verdict_contract"] = {"pass": all(c["contract"]["pass"] for c in report["cases"].values())}
         if "common" in report["cases"]:                          # reported: the MTP layer's hypothesis (docs/tt/prefill-rp3-qsa.md §7)
             c = report["cases"]["common"]
@@ -2032,7 +2058,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--prompt-name", default="code-review-4000-r0")
     ap.add_argument("--qsa-layer", default="23", help="qsa: the QSA layer tapped (3, 7, .., 47, or mtp)")
     ap.add_argument("--gr-layers", type=gr_layers, default=gr_layers("0,23,47"),
-                    help="gr: the backbone layers whose gated residual (attn and mlp) the tap keeps, comma-separated (0..47)")
+                    help="gr: the layers whose gated residual (attn and mlp) the tap keeps, comma-separated (0..47, mtp)")
     ap.add_argument("--gr-ours", action="store_true", help="gr: also our kernels (tt/slab/gr.py) on the tapped inputs (RP2a-1 step (b))")
     ap.add_argument("--gr-programs", action="store_true",
                     help="gr: each program of one read and the write timed alone on the tapped inputs, our kernels with work left out and "
@@ -2045,6 +2071,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--qsa-also", default="",
                     help="qsa, qsa-synthetic: other shapes of our kernel, qh:skt[:fidelity][:dN],..., checked and timed too")
     ap.add_argument("--qsa-far", type=int, default=12288, help="qsa-synthetic: the far slab's position (512 random blocks a row)")
+    ap.add_argument("--qsa-l1-query", action="store_true",
+                    help="qsa-synthetic: also run the main shape on p0 with the query in L1 interleaved (as serving hands it over): its rows "
+                         "must equal the DRAM query's bit for bit (verdict_l1_query); and time the query's copy to DRAM (rp3e2's way)")
     ap.add_argument("--qsa-common", type=float, default=0.0,
                     help="qsa-synthetic: also a case `common` at --qsa-far whose q and K share a direction of this size (scores with a "
                          "large common part: about its square; the bf16 scores' error grows with it, docs/tt/prefill-rp3-qsa.md §7); 0 = none")
@@ -2111,7 +2140,7 @@ def main(argv: list[str]) -> int:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
     summary = {k: report.get(k) for k in ("dispatch", "overflow_check", "dispatch_variants", "rates_variants", "verdict_kernels",
-                                          "verdict_kernel", "verdict_kernels_lowfi", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
+                                          "verdict_kernel", "verdict_kernels_lowfi", "verdict_l1_query", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr", "ours", "summary", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)

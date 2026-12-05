@@ -80,10 +80,10 @@ def test_the_demo_environment_applies_it_next_to_the_slab_moe(tmp_path, monkeypa
 
 def test_the_info_pairs():
     assert D.prefill_qsa_info({}, {}) == {"prefill_qsa": "demo"}
-    slab = types.SimpleNamespace(STATS={"calls": 156, "forms": [512, 1024, 2048], "moved_to_dram": 156})
+    slab = types.SimpleNamespace(STATS={"calls": 156, "forms": [512, 1024, 2048], "l1_queries": 156})
     assert D.prefill_qsa_info({"QWEN38_SLAB_QSA": "slab.qsa:attention_rows"}, {"slab.qsa": slab}) == {
         "prefill_qsa": "slab.qsa:attention_rows", "prefill_qsa_calls": "156", "prefill_qsa_forms": "512/1024/2048",
-        "prefill_qsa_moved": "156"}
+        "prefill_qsa_l1_queries": "156"}
     assert D.prefill_qsa_info({"QWEN38_SLAB_QSA": "slab.qsa_tap:attention_rows"}, {}) == {"prefill_qsa": "slab.qsa_tap:attention_rows"}
 
 

@@ -279,7 +279,9 @@ def test_the_one_pass_op_sequence_is_the_oracle(monkeypatch, accepted, gamma):
     history = FT([h_full[:, :, c * HL:(c + 1) * HL][None] for c in range(4)])
     state = types.SimpleNamespace(history=history, slab_pad=pad_for(accepted, rows) if accepted else None)
     layer = make_layer(t, chips_w)
+    monkeypatch.setitem(P.STATS, "gammas", [])
     out = P.inject_slab(layer, residual, prepared, state) if gamma == P.GAMMA else P.inject_slab_with(layer, residual, prepared, state, gamma)
+    assert P.STATS["gammas"] == [gamma]                                                   # (the engine's INFO prefill_ple_gamma)
     o = PS.oracle(r_full, e_full, h_full, PS.full_weights(chips_w), accepted, gamma=gamma)
     got = torch.cat([c[0].permute(1, 0, 2) for c in out.c()], dim=2)
     assert PS.stats(got, o["out"])["rel"] < 1e-12 and out.topo == "topo"

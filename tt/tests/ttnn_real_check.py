@@ -36,11 +36,16 @@ class Mesh:
 
 
 class Buf:
-    def __init__(self, address: int):
+    """A tensor as a program builder sees it: an address and (for the QSA reader's q_dram / idx_dram) the real memory config."""
+    def __init__(self, address: int, memory=None):
         self.address = address
+        self.memory = memory
 
     def buffer_address(self):
         return self.address
+
+    def memory_config(self):
+        return self.memory
 
 
 def build_gr(ttnn) -> tuple[list, list]:
@@ -63,14 +68,16 @@ def build_gr(ttnn) -> tuple[list, list]:
 def build_qsa(ttnn) -> tuple[list, list]:
     from slab import qsa as SQ
     built, errors = [], []
+    dram, l1 = ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG
     for rows in (512, 1024, 2048):
-        try:
-            q = SQ.SlabQsa(Mesh(ttnn), SQ.QsaShape(rows=rows, allocated=131072))
-            pd = q.program(Buf(0x1000), Buf(0x2000), Buf(0x3000), Buf(0x4000))
-            assert type(pd).__name__ == "MeshProgramDescriptor"
-            built.append(f"qsa:{rows}")
-        except Exception:                                           # noqa: BLE001
-            errors.append(f"qsa:{rows}: {traceback.format_exc(limit=3)}")
+        for where, mc in (("dram", dram), ("l1", l1)):                # the query in DRAM, or in L1 as serving hands it over (rp3k4)
+            try:
+                q = SQ.SlabQsa(Mesh(ttnn), SQ.QsaShape(rows=rows, allocated=131072))
+                pd = q.program(Buf(0x1000, mc), Buf(0x2000, dram), Buf(0x3000, dram), Buf(0x4000, dram))
+                assert type(pd).__name__ == "MeshProgramDescriptor"
+                built.append(f"qsa:{rows}:{where}")
+            except Exception:                                       # noqa: BLE001
+                errors.append(f"qsa:{rows}:{where}: {traceback.format_exc(limit=3)}")
     return built, errors
 
 

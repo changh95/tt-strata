@@ -189,12 +189,20 @@ class SlabGr:
 
 
 _PROGRAMS: dict = {}
+STATS = {"reads": 0, "writes": 0, "forms": []}   # for the engine's INFO (--prefill-gr slab): calls so far, the slab forms built
+
+
+def _not_captured(ttnn, what: str) -> None:
+    graph = getattr(ttnn, "graph", None)
+    if graph is not None and graph.is_graph_capture_active():
+        raise RuntimeError(f"slab.gr.{what} under a graph capture: its buffers would not be real")
 
 
 def programs(mesh, rows: int) -> SlabGr:
     key = (id(mesh), rows)
     if key not in _PROGRAMS:
         _PROGRAMS[key] = SlabGr(mesh, rows)
+        STATS["forms"] = sorted({r for (_, r) in _PROGRAMS})
     return _PROGRAMS[key]
 
 
@@ -202,6 +210,7 @@ def read_rows(module, residual_rows):
     """The hook's read: (block [1, 1, rows, 640] BF16, state(residual, inj [1, 1, rows, 32] fp32)). The demo's projections and
     all-gathers are its own calls (demo ttnn/gr.py:782-787, :874-879, :905, :983-988)."""
     import ttnn
+    _not_captured(ttnn, "read_rows")
     from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import prefill_linear
     from models.demos.blackhole.qwen38_flash_next.ttnn.gr import Qwen38TTNNGatedResidualState
     dram = ttnn.DRAM_MEMORY_CONFIG
@@ -211,6 +220,8 @@ def read_rows(module, residual_rows):
     gathered = ttnn.all_gather(stats, dim=3, cluster_axis=1, memory_config=dram)
     ttnn.deallocate(stats)
     gamma = module.weights.norm_scale_rows
+    if gamma is None:
+        raise RuntimeError("slab.gr: the module's weights have no norm_scale_rows (gamma/4 over the 32 tile rows, demo gr.py:341-347)")
     n, inv = g.norm(residual_rows, gathered, gamma)
     ttnn.deallocate(gathered)
     partial = prefill_linear(n, module.weights.down_inject, module.prefill_dense.program_config(rows, B * HL, PW),
@@ -227,14 +238,18 @@ def read_rows(module, residual_rows):
     ttnn.deallocate(up)
     ttnn.deallocate(inv)
     block.update_tensor_topology(residual_rows.tensor_topology())
+    STATS["reads"] += 1
     return block, Qwen38TTNNGatedResidualState(residual=residual_rows, injection=inj)
 
 
 def write_rows(module, block_rows, state):
     """The hook's write: residual + inj * block -> [1, 4, rows, 640] BF16 (the state's inj is ours, from read_rows)."""
+    import ttnn
+    _not_captured(ttnn, "write_rows")
     rows = int(state.residual.shape[2])
     out = programs(module.mesh_device, rows).write(state.residual, block_rows, state.injection)
     out.update_tensor_topology(state.residual.tensor_topology())
+    STATS["writes"] += 1
     return out
 
 

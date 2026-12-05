@@ -23,7 +23,7 @@ constexpr uint32_t write_cmd_buf = 0;
 
 constexpr std::pair<std::string_view, uint32_t> kQsaNamedArgs[] = {
     {"QH", QSA_QH}, {"DHt", 8}, {"vDHt", 8}, {"groups", 6 / QSA_QH}, {"rows", QSA_ROWS}, {"idx_cap", 2080},
-    {"blocks", QSA_BLOCKS}, {"Skt", QSA_SKT}, {"probe", QSA_PROBE}};
+    {"blocks", QSA_BLOCKS}, {"Skt", QSA_SKT}, {"probe", QSA_PROBE}, {"q_dram", 1}, {"idx_dram", 1}};
 constexpr uint32_t get_named_compile_time_arg_val(std::string_view name) {
     for (const auto& kv : kQsaNamedArgs) {
         if (kv.first == name) {

@@ -181,7 +181,7 @@ def fake_demo():
 
 
 def test_the_tap_keeps_the_chosen_slab_reads_and_writes_and_nothing_else(monkeypatch):
-    monkeypatch.setenv("SLAB_TAP_GR_LAYERS", "0,23")
+    monkeypatch.setenv("SLAB_TAP_GR_LAYERS", "0,23,mtp")
     monkeypatch.setenv("SLAB_TAP_ROWS", "2048")
     tt = fake_ttnn()
     cls, imp = fake_demo()
@@ -193,17 +193,18 @@ def test_the_tap_keeps_the_chosen_slab_reads_and_writes_and_nothing_else(monkeyp
     assert T.install(imp, tt) is info                            # once
     try:
         for layer, block, ns_, rows in ((23, "attn", "backbone", 2048), (23, "mlp", "backbone", 2048), (5, "attn", "backbone", 2048),
-                                        (0, "attn", "mtp", 2048), (0, "attn", "backbone", 1024), (0, "mlp", "backbone", 32)):
+                                        (0, "attn", "mtp", 2048), (0, "attn", "mtp", 1024), (0, "attn", "backbone", 1024),
+                                        (0, "mlp", "backbone", 32)):
             m = cls(layer, block, ns_)
             res = FakeT([1, 4, rows, 640], "res")
             blk, state = m.read_rows(res)
             out = m.write_rows(blk, state)
             assert out == "fused" if rows <= 32 else out.tag == "out"
-        assert set(T.TAP) == {(23, "attn"), (23, "mlp")}
+        assert set(T.TAP) == {(23, "attn"), (23, "mlp"), ("mtp", "attn")}
         e = T.TAP[(23, "attn")]
         assert set(e) >= {"res_in", "blk_out", "inj", "blk_in", "res_out", "module"} and e["reads"] == 1 and e["writes"] == 1
         clones = [c for c in tt.calls if c[0] == "clone"]
-        assert len(clones) == 10                                  # 5 buffers x 2 blocks, once each
+        assert len(clones) == 15                                  # 5 buffers x 3 blocks, once each
         n = len(tt.calls)
         tt.capture[0] = True                                      # a NO_DISPATCH graph capture: nothing kept
         m = cls(23, "attn")
@@ -214,13 +215,13 @@ def test_the_tap_keeps_the_chosen_slab_reads_and_writes_and_nothing_else(monkeyp
         T.release()
         T.uninstall()
     assert not T.TAP and cls.read_rows is orig_read and not T.INSTALLED
-    assert len([c for c in tt.calls if c[0] == "free"]) == 10
+    assert len([c for c in tt.calls if c[0] == "free"]) == 15
 
 
 def test_slab_check_gr_helpers():
     import slab_check as S
-    assert S.gr_layers("0,23,47") == [0, 23, 47]
-    for bad in ("", "48", "-1", "3,3", "x"):
+    assert S.gr_layers("0,23,47") == [0, 23, 47] and S.gr_layers("mtp") == ["mtp"] and S.gr_layers("0,mtp") == [0, "mtp"]
+    for bad in ("", "48", "-1", "3,3", "x", "mtp,mtp"):
         with pytest.raises(Exception):
             S.gr_layers(bad)
     g = torch.Generator().manual_seed(11)

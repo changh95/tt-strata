@@ -104,7 +104,34 @@ def prefill_qsa_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     if entry != "demo" and slab is not None and hasattr(slab, "STATS"):
         out["prefill_qsa_calls"] = str(slab.STATS["calls"])
         out["prefill_qsa_forms"] = "/".join(str(r) for r in slab.STATS["forms"]) or "none"
-        out["prefill_qsa_moved"] = str(slab.STATS.get("moved_to_dram", 0))
+        out["prefill_qsa_l1_queries"] = str(slab.STATS.get("l1_queries", 0))
+    return out
+
+
+def prefill_ple_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
+    """INFO pairs of the PLE layer's slab pass: `prefill_ple` = the QWEN38_SLAB_PLE function or "demo"; with tt-strata's one pass also
+    its calls so far (0 would mean the hook never ran), the slab forms it saw and the gammas it used (tt/slab/ple.py STATS: "reference",
+    each branch its own gamma, is serving's; the demo's prefill gives all four branches branch 0's)."""
+    entry = environ.get("QWEN38_SLAB_PLE") or "demo"
+    out = {"prefill_ple": entry}
+    slab = modules.get("slab.ple")
+    if entry != "demo" and slab is not None and hasattr(slab, "STATS"):
+        out["prefill_ple_calls"] = str(slab.STATS["calls"])
+        out["prefill_ple_forms"] = "/".join(str(r) for r in slab.STATS["forms"]) or "none"
+        out["prefill_ple_gamma"] = "/".join(slab.STATS.get("gammas", [])) or "none"
+    return out
+
+
+def prefill_gr_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
+    """INFO pairs of the prefill slabs' gated residual: `prefill_gr` = the QWEN38_SLAB_GR object or "demo"; with tt-strata's kernels
+    also the reads and writes so far (0 would mean the hook never ran) and the slab forms it built (tt/slab/gr.py STATS)."""
+    entry = environ.get("QWEN38_SLAB_GR") or "demo"
+    out = {"prefill_gr": entry}
+    slab = modules.get("slab.gr")
+    if entry != "demo" and slab is not None and hasattr(slab, "STATS"):
+        out["prefill_gr_reads"] = str(slab.STATS["reads"])
+        out["prefill_gr_writes"] = str(slab.STATS["writes"])
+        out["prefill_gr_forms"] = "/".join(str(r) for r in slab.STATS["forms"]) or "none"
     return out
 
 
@@ -414,7 +441,8 @@ class DeviceRuntime:
         summary = f"{sum(1 for p in replay['prompts'] if p.get('divergence_index') is None)}/{len(replay['prompts'])} records identical"
         replay = dict(replay, summary=summary)
         info = {"profile": ns.hardware_profile, "weights": source or "checkpoint", "tt_metal": paths.TT_METAL.name, "replay": "pass" if replay["gate_pass"] else "FAIL",
-                "replay_records": summary, **prefill_moe_info(), **prefill_qsa_info(), **engine_fabric.info(ttnn, fabric, os.environ)}
+                "replay_records": summary, **prefill_moe_info(), **prefill_qsa_info(), **prefill_ple_info(), **prefill_gr_info(),
+                **engine_fabric.info(ttnn, fabric, os.environ)}
         if resident_cls is not None:
             info.update(engine_resident.info_pairs(getattr(ns, "resident_kcb_kb", None) or engine_resident.default_kcb_kb(mode), os.environ,
                                                    getattr(built["resident"], "info", None), decode=mode))

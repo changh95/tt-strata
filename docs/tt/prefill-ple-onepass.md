@@ -49,7 +49,15 @@ and decode forms keep the demo's.
 `tt/patches/p1-slab-ple/0001` adds `QWEN38_SLAB_PLE=module:function` to `_inject_ple_slab` (off by default; the demo's no-device test
 `tests/test_slab_ple_hook_no_device.py`, 6 tests). The function is `slab.ple:inject_slab(layer, residual_rows, prepared, rows_state)`;
 the hook checks its result (the residual rows' shape, BF16 TILE) and frees the residual rows as the demo's path does. The engine's
-switch (`--prefill-ple slab`) comes with the serving change it shares with RP2a-1 (one records round).
+`--prefill-ple slab` sets `QWEN38_SLAB_PLE=slab.ple:inject_slab` and puts `tt/` last on `sys.path` (`engine_main.apply_slab_ple_env`;
+refused without `--prefill-slab`, without the hook in the demo tree, or with another function named); INFO `prefill_ple`,
+`prefill_ple_calls`, `prefill_ple_forms`, `prefill_ple_gamma` (`tt/slab/ple.py` STATS; serving's is `reference`, §4; the pass refuses a
+graph capture). `make_run_config.py --prefill-ple
+slab` passes it; its records add `-slabple`; its default is decided with RP2a-1's `--prefill-gr` (the first of both, PLE alone, GR
+alone whose own records exist). One records round with RP2a-1 and rp3k4 (`docs/tt/prefill-rp2-gr.md` §4, Serving); if RP2a-1 is not
+ready, the same scripts with `GR=0` make the PLE's alone. Those records, their Ref A' and G7 are the first with the reference's
+per-branch gammas in the prompt's PLE (§4, the second device run): the smoke requires `prefill_ple_gamma=reference`, and the records
+script's Ref A' line names the change next to the serving config's own numbers.
 
 ## 4. The check on real slabs (`tt/tools/slab_check.py ple`)
 

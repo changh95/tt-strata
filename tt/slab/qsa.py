@@ -138,7 +138,9 @@ class SlabQsa:
         ttnn = self.ttnn
         s = self.shape
         common_r = [query.buffer_address(), indices.buffer_address(), cache.buffer_address()]
-        named_r = [("QH", s.qh), ("DHt", DHT), ("groups", s.groups), ("rows", s.rows), ("idx_cap", IDX_CAP),
+        # where the query and the index rows live (DRAM or L1 interleaved: check_inputs); part of the program's key
+        placement = [("q_dram", int(is_dram(ttnn, query))), ("idx_dram", int(is_dram(ttnn, indices)))]
+        named_r = [*placement, ("QH", s.qh), ("DHt", DHT), ("groups", s.groups), ("rows", s.rows), ("idx_cap", IDX_CAP),
                    ("blocks", s.allocated // 4), ("Skt", s.skt), ("probe", s.probe)]
         named_w = [("QH", s.qh), ("vDHt", DHT), ("groups", s.groups), ("rows", s.rows), ("Skt", s.skt), ("probe", s.probe)]
         named_c = [("QH", s.qh), ("DHt", DHT), ("vDHt", DHT), ("Skt", s.skt), ("qsb", qsb_of(s.qh)), ("scale_fp32", scale_bits()),
@@ -175,51 +177,48 @@ class SlabQsa:
         return out
 
 
+def is_dram(ttnn, t) -> bool:
+    return t.memory_config().buffer_type == ttnn.BufferType.DRAM
+
+
 def check_inputs(ttnn, query, sparse_indices, cache, rows: int) -> None:
-    """What the kernels read, as the demo's hook gives it (all DRAM interleaved); anything else is refused."""
+    """What the kernels read, as the demo's hook gives it; anything else is refused. The query and the index rows: DRAM or L1
+    interleaved (the reader's q_dram / idx_dram). In serving the query comes in L1: the demo's partial RoPE places a prefill activation
+    of at most 2048 rows there (models/demos/blackhole/qwen36/tt/attention/rope_tp.py:351-359, tp_common.py:46-51), every slab form
+    (512, 1024, 2048 and the warm passes' qsa-{blocks} forms) included; the index rows are built in DRAM (demo ttnn/qsa.py:5719-5800);
+    the cache is DRAM, its allocation (ttnn/qsa.py:3542)."""
     T = int(cache.shape[-2])
-    want = (("query", query, ttnn.bfloat16, ttnn.TILE_LAYOUT, (1, HEADS, rows, HEAD_DIM)),
-            ("sparse_indices", sparse_indices, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (1, 1, rows, IDX_CAP)),
-            ("packed_kv_cache", cache, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (1, 1, T, 2 * HEAD_DIM)))
-    for name, t, dtype, layout, shape in want:
+    both = (ttnn.BufferType.DRAM, ttnn.BufferType.L1)
+    want = (("query", query, ttnn.bfloat16, ttnn.TILE_LAYOUT, (1, HEADS, rows, HEAD_DIM), both),
+            ("sparse_indices", sparse_indices, ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, (1, 1, rows, IDX_CAP), both),
+            ("packed_kv_cache", cache, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (1, 1, T, 2 * HEAD_DIM), (ttnn.BufferType.DRAM,)))
+    for name, t, dtype, layout, shape, buffers in want:
         mc = t.memory_config()
         got = (tuple(int(v) for v in t.shape), t.dtype, t.layout, mc.buffer_type, mc.memory_layout)
-        if got != (shape, dtype, layout, ttnn.BufferType.DRAM, ttnn.TensorMemoryLayout.INTERLEAVED):
-            raise RuntimeError(f"slab.qsa: {name} is {got}, the kernels read {(shape, dtype, layout)} DRAM INTERLEAVED")
+        if got[:3] != (shape, dtype, layout) or mc.buffer_type not in buffers or mc.memory_layout != ttnn.TensorMemoryLayout.INTERLEAVED:
+            raise RuntimeError(f"slab.qsa: {name} is {got}, the kernels read {(shape, dtype, layout)} "
+                               f"{'/'.join(str(b) for b in buffers)} INTERLEAVED")
     if rows % 32 or T % 4:
         raise RuntimeError(f"slab.qsa: {rows} rows, a {T}-token cache: whole 32-row tiles and whole 4-token blocks")
 
 
 # ---- the drop-in (QWEN38_SLAB_QSA=slab.qsa:attention_rows; the demo hook of tt/patches/p1-slab-qsa) -------------------------------------
 _PROGRAMS: dict = {}               # (id(mesh), rows, allocated) -> SlabQsa
-STATS = {"calls": 0, "forms": [], "moved_to_dram": 0}
-
-
-def in_dram(ttnn, t) -> bool:
-    mc = t.memory_config()
-    return mc.buffer_type == ttnn.BufferType.DRAM and mc.memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+STATS = {"calls": 0, "forms": [], "l1_queries": 0}
 
 
 def attention_rows(attention, query, sparse_indices, state, constants):
     """A slab's ungated local attention rows from the union-tile kernel; releases `query` (the hook's contract). In serving the demo
-    hands the query over in L1 (rp3x-smoke, 2026-12-04: L1 INTERLEAVED, refused by check_inputs): a query or index tensor not in DRAM is
-    copied there first, as the demo itself moves tensors (ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG), demo ttnn/qsa.py:4034),
-    and the L1 query is freed before our program runs, so its circular buffers do not meet it."""
+    hands the query over in L1 (rp3x-smoke, 2026-12-04): the reader takes it, and the index rows, where they are (DRAM or L1
+    interleaved, check_inputs; rp3e2 copied the query to DRAM first)."""
     import ttnn
     if ttnn.graph.is_graph_capture_active():
         raise RuntimeError("slab.qsa.attention_rows under a graph capture: its buffers would not be real")
     rows = int(constants.rows)
     cache = state.packed_kv_cache
-    if not in_dram(ttnn, query):
-        moved = ttnn.to_memory_config(query, ttnn.DRAM_MEMORY_CONFIG)
-        ttnn.deallocate(query)
-        query = moved
-        STATS["moved_to_dram"] += 1
-    indices, own_indices = sparse_indices, False
-    if not in_dram(ttnn, sparse_indices):
-        indices, own_indices = ttnn.to_memory_config(sparse_indices, ttnn.DRAM_MEMORY_CONFIG), True
-        STATS["moved_to_dram"] += 1
+    indices = sparse_indices
     check_inputs(ttnn, query, indices, cache, rows)
+    STATS["l1_queries"] += int(not is_dram(ttnn, query))
     mesh = attention.mesh_device
     key = (id(mesh), rows, int(cache.shape[-2]))
     qsa = _PROGRAMS.get(key)
@@ -228,7 +227,5 @@ def attention_rows(attention, query, sparse_indices, state, constants):
         STATS["forms"] = sorted({r for (_, r, _) in _PROGRAMS})
     out = qsa.run(query, indices, cache)
     ttnn.deallocate(query)
-    if own_indices:
-        ttnn.deallocate(indices)
     STATS["calls"] += 1
     return out

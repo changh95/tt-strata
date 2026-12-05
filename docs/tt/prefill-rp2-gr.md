@@ -127,9 +127,12 @@ demo's to free. At most about 17 MB of these alive at once a chip at 2048 rows (
 slabs or layers (no DRAM growth after the captures).
 
 **Scope.** The demo patch `tt/patches/p1-slab-gr/0001` (`QWEN38_SLAB_GR=slab.gr:HOOK`, off by default) routes only `is_slab_rows`
-(multiples of 128 in 256..2048): the slab forms 512 / 1024 / 2048, padded or not. Decode (1..32 rows), the 128-row chunks and the MTP
-layer's GR (128 rows, `mtp_v2.py:1104-1164`) keep the demo's chain (its no-device test: 512 / 1024 / 2048 take the hook, 32 and 128
-do not).
+(multiples of 128 in 256..2048): the slab forms 512 / 1024 / 2048, padded or not. Decode (1..32 rows) and the 128-row chunks keep the
+demo's chain (its no-device test: 512 / 1024 / 2048 take the hook, 32 and 128 do not). The MTP layer's GR (`mtp_v2.py:1104-1164`)
+takes the hook too in serving: with the one-pass lever (`QWEN38_MTP_SLAB_PASS=1`, a DEMO_LEVERS switch) its slab rows run in one pass
+(`forward_slab_rows`, `mtp_v2.py:3144-3175`), so its read and write see the slab's rows, with the MTP layer's own GR weights (the same
+layout, `gr.py:290-347`); its 128-row slices (without the lever), verify and decode keep the demo's chain. Step (b) taps backbone
+layers; `--gr-layers mtp` taps the MTP layer's one-pass slab GR the same way (the serving round checks it first).
 
 **Programs and warm-up.** A program depends on the mode and the row tiles only (addresses are runtime args): 4 programs a form, 12
 for the 3 forms; P 0 and later slabs share them. In serving they compile in the demo's eager warm pass of every form, before any
@@ -165,8 +168,18 @@ oracle next to the demo's (verdict_gr: ours no further from the oracle than the 
 against the demo's and against our model; ours and the demo's read and write timed in traces on the same copies. The script stops on
 a broken kernel, a repeat or contract failure, a hang; the accuracy verdict is the lead's gate.
 
-**Then:** the engine switch (`--prefill-gr slab` setting `QWEN38_SLAB_GR=slab.gr:HOOK`, with `--prefill-ple slab`) and one serving
-records round with the PLE one-pass and rp3k4 (records, Ref A', G7, the speed table).
+**Serving** (the shared round with the PLE one-pass and rp3k4, the L1 query read in place): the engine's `--prefill-gr slab` sets
+`QWEN38_SLAB_GR=slab.gr:HOOK` and puts `tt/` last on `sys.path` (`engine_main.apply_slab_gr_env`; refused without `--prefill-slab`,
+without the hook in the demo tree, or with another object named); INFO `prefill_gr=slab.gr:HOOK`, `prefill_gr_reads`,
+`prefill_gr_writes`, `prefill_gr_forms` (`tt/slab/gr.py` STATS; our read and write refuse a graph capture). `make_run_config.py
+--prefill-gr slab` passes it; the records add `-slabgr` (with the PLE's `-slabple`, before the fabric's `-ring`); the default is decided
+with the PLE's, after the MoE's, the QSA's and the fabric's: the first of (both, PLE alone, GR alone) whose own records exist. The
+round (`probes/p1/serve-ple-gr.sh`, then `records-serve-ple-gr.sh` and G7) starts from make_run_config's default config (the line, or
+the ring once its own round has passed): rp3k4's L1-query check and its smoke on the serving config (its records must replay), the MTP
+layer's GR on its tapped slab, the smoke with the switches (INFO, bit-exact), the speed table with a same-build baseline, then the
+records twice with Ref A', and G7. With the PLE on, the records, Ref A' and G7 also carry the PLE's gamma change (the reference's
+per-branch gammas in place of the demo's branch 0 for all four branches, `docs/tt/prefill-ple-onepass.md` §4); the records script's
+Ref A' line names it.
 
 ## 5. Speed: step (b)'s numbers and the breakdown
 

@@ -2,7 +2,8 @@
 docs/tt/prefill-rp2-gr.md). Not a serving path, and no demo patch: `install` wraps the demo's class methods in this process, as
 tt/tools/prefill_blocks.py does for its labels, after the engine's environment check and before any trace capture.
 
-For the backbone layers in SLAB_TAP_GR_LAYERS (comma-separated layer indices) and the SLAB_TAP_ROWS-row slab (2048), both blocks (attn,
+For the backbone layers in SLAB_TAP_GR_LAYERS (comma-separated layer indices; `mtp`: the MTP layer, whose one-pass slab rows,
+QWEN38_MTP_SLAB_PASS=1, read and write its own GR with the slab's rows) and the SLAB_TAP_ROWS-row slab (2048), both blocks (attn,
 mlp), the tap keeps device copies of
     the read:  res_in [1, 4, rows, 640] BF16 (the residual), blk_out [1, 1, rows, 640] (the block input it returns), inj [1, 1, rows, 4]
     the write: blk_in [1, 1, rows, 640] (the block's output it is given), res_out [1, 4, rows, 640] (the residual it returns)
@@ -27,15 +28,18 @@ INSTALLED: dict = {}
 NAMES = {"read": ("res_in", "blk_out", "inj"), "write": ("blk_in", "res_out")}
 
 
-def wanted(module, rows: int) -> tuple[int, str] | None:
-    """(layer, block) when this call is one the tap keeps."""
+def wanted(module, rows: int) -> tuple | None:
+    """(layer, block) when this call is one the tap keeps: layer the backbone index, or "mtp" for the MTP layer."""
     w = getattr(module, "weights", None)
-    if w is None or getattr(w, "namespace", "backbone") != "backbone":
+    if w is None or rows != int(os.environ.get("SLAB_TAP_ROWS", "2048")):
         return None
-    layers = {int(x) for x in os.environ.get("SLAB_TAP_GR_LAYERS", "").split(",") if x.strip()}
-    if rows != int(os.environ.get("SLAB_TAP_ROWS", "2048")) or int(w.layer_index) not in layers:
-        return None
-    return int(w.layer_index), str(w.block)
+    layers = {x.strip() for x in os.environ.get("SLAB_TAP_GR_LAYERS", "").split(",") if x.strip()}
+    namespace = getattr(w, "namespace", "backbone")
+    if namespace == "backbone" and str(int(w.layer_index)) in layers:
+        return int(w.layer_index), str(w.block)
+    if namespace == "mtp" and "mtp" in layers:
+        return "mtp", str(w.block)
+    return None
 
 
 def _keep(ttnn, key, name: str, tensor) -> None:
