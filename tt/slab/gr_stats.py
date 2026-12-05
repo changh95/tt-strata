@@ -15,6 +15,11 @@ hidden) and rows 320..383 zero.
 
 The demo's slab chain (gr.py:779-1046, 1048-1069) rounds to bf16 at every op boundary; `ROUNDINGS` names each one, the models apply a
 subset (DEMO: all of them; FLOOR: the outputs only, which any bf16 kernel has).
+
+`ours_read` / `ours_write` model our kernels (tt/slab/gr.py, RP2a-1): float32 arithmetic in the kernels' order (the chips 0..3, the
+branches 0..3), BF16 where the kernels round: n into the down matmul, low into the up matmul, the up matmul's output, the block, the
+written residual. Not the device bit for bit (the SFPU's rsqrt, sigmoid and silu, the matmuls' accumulation order): its distance
+from the oracle is what the kernels should show.
 """
 from __future__ import annotations
 
@@ -106,6 +111,51 @@ def write(r_chips: list, y_chips: list, inj, roundings=frozenset()) -> list:
     return out
 
 
+def _rows_flat(y):
+    """[4, rows, 640] (branch-major) -> [rows, 2560] (branch, local hidden): the flat row the down matmul takes."""
+    return y.permute(1, 0, 2).reshape(y.shape[1], B * HL)
+
+
+def ours_read(r_chips: list, w_chips: list) -> dict:
+    """Our read (tt/slab/gr.py read_rows) in float32. Returns per chip the block [rows, 640] and the BF16 n [4, rows, 640], the
+    injection [rows, 4] (float32, as the kernel keeps it), the reduced partial [rows, 384] and 1 / rms [4, rows]."""
+    import torch
+    f32, bf = torch.float32, torch.bfloat16
+    r = [x.to(bf).to(f32) for x in r_chips]
+    ss = [(x.double() * x.double()).sum(-1).to(f32) for x in r]                 # each chip's sums of squares (rms_norm_pre_all_gather)
+    total = ((ss[0] + ss[1]) + ss[2]) + ss[3] if len(ss) == 4 else sum(ss)      # chip order
+    inv = 1.0 / torch.sqrt(total * torch.tensor(1.0 / H, dtype=f32) + torch.tensor(EPS, dtype=f32))
+    n32 = [(x * inv[:, :, None]) * w["s"].to(f32)[:, None, :] for x, w in zip(r, w_chips)]
+    n16 = [y.to(bf) for y in n32]
+    parts = [(_rows_flat(y.double()) @ w["down_inject"]).to(f32) for y, w in zip(n16, w_chips)]   # fp32 out of the matmul
+    p = parts[0]
+    for q in parts[1:]:
+        p = p + q                                                                # chip order
+    low = torch.zeros_like(p)
+    low[:, :RANK] = torch.nn.functional.silu(p[:, :RANK])
+    low = low.to(bf).double()
+    blocks = []
+    for y, w in zip(n32, w_chips):
+        up = (low @ w["up"]).to(bf).to(f32).reshape(-1, B, HL).permute(1, 0, 2)    # [4, rows, 640]
+        acc = torch.sigmoid(up[0]) * y[0]
+        for b in range(1, B):
+            acc = acc + torch.sigmoid(up[b]) * y[b]                              # branch order
+        blocks.append(acc.to(bf).double())
+    inj = 2.0 * torch.sigmoid(p[:, RANK:RANK + B])
+    return {"block": blocks, "inj": inj.double(), "n": [y.double() for y in n16], "partial": p.double(), "inv": inv.double()}
+
+
+def ours_write(r_chips: list, y_chips: list, inj) -> list:
+    """Our write (tt/slab/gr.py write_rows) in float32: r + y * inj[b], rounded once."""
+    import torch
+    f32 = torch.float32
+    out = []
+    for x, y in zip(r_chips, y_chips):
+        upd = y.to(f32)[None] * inj.to(f32).t()[:, :, None]
+        out.append((x.to(f32) + upd).to(torch.bfloat16).double())
+    return out
+
+
 def stats(got, want) -> dict:
     from slab.qsa_stats import stats as s
     return s(got, want)
@@ -131,6 +181,10 @@ def compare(dev: dict, w_chips: list, rows: int | None = None) -> dict:
                  # the write alone: the demo's own injection, float64 against the demo's (only the write's roundings differ)
                  "write_alone_vs_demo": per_chip(out, write(r, y, inj)),
                  "models": {}}
+    m = ours_read(r, w_chips)
+    rep["models"]["ours"] = {"block_vs_oracle": per_chip(m["block"], oracle["block"]), "inj_vs_oracle": stats(m["inj"], oracle["inj"]),
+                             "block_vs_demo": per_chip(m["block"], blk),
+                             "res_out_vs_oracle": per_chip(ours_write(r, y, m["inj"]), write(r, y, oracle["inj"]))}
     for name, rd in (("demo", DEMO), ("floor", FLOOR), *((f"only_{k}", frozenset({k, "out"})) for k in ROUNDINGS if k != "out")):
         m = read(r, w_chips, rd)
         rep["models"][name] = {"block_vs_oracle": per_chip(m["block"], oracle["block"]), "inj_vs_oracle": stats(m["inj"], oracle["inj"])}
@@ -146,3 +200,38 @@ def worst(chips: list) -> dict:
     if len(ok) != len(chips) or not ok:
         return {"finite": False}
     return {"finite": True, "pcc": min(c["pcc"] for c in ok), "rel": max(c["rel"] for c in ok)}
+
+
+def compare_ours(dev: dict, ours: dict, w_chips: list) -> dict:
+    """Step (b): our kernels' read and write on the tapped inputs (ours: blk_out, inj, res_out per chip, as dev's) next to the demo's
+    (dev), both against the float64 oracle; ours against the demo; ours against our model (ours_read / ours_write: the kernels compute
+    what we think)."""
+    r, y = dev["res_in"], dev["blk_in"]
+    oracle = read(r, w_chips)
+    want_out = write(r, y, oracle["inj"])
+    model = ours_read(r, w_chips)
+
+    def side(x):
+        return {"block": per_chip(x["blk_out"], oracle["block"]), "inj": [stats(i, oracle["inj"]) for i in x["inj"]],
+                "res_out": per_chip(x["res_out"], want_out)}
+    return {"ours": side(ours), "demo": side(dev),
+            "ours_vs_demo": {"block": per_chip(ours["blk_out"], dev["blk_out"]), "res_out": per_chip(ours["res_out"], dev["res_out"])},
+            "ours_vs_model": {"block": per_chip(ours["blk_out"], model["block"]), "inj": stats(ours["inj"][0], model["inj"]),
+                              "res_out": per_chip(ours["res_out"], ours_write(r, y, ours["inj"][0].double()))}}
+
+
+def verdict_ours(rep: dict, pcc: float = 0.999, rel: float = 0.05) -> dict:
+    """The gate (RP1's, RP3a's, PLE's), per chip and per output (the block, the injection, the written residual): ours no further from
+    the oracle than the demo (rel and PCC); the stop is a broken kernel only (PCC >= pcc and rel <= rel against the oracle)."""
+    rows, ok_acc, ok_kernel = [], True, True
+    for out in ("block", "inj", "res_out"):
+        for c, (o, d) in enumerate(zip(rep["ours"][out], rep["demo"][out])):
+            if not (o.get("finite") and d.get("finite")):
+                return {"pass": False, "accuracy": False, "kernel": False, "why": f"{out} chip {c}: not finite"}
+            acc = o["rel"] <= d["rel"] and o["pcc"] >= d["pcc"]
+            ker = o["pcc"] >= pcc and o["rel"] <= rel
+            ok_acc &= acc
+            ok_kernel &= ker
+            rows.append({"output": out, "chip": c, "ours": [o["pcc"], o["rel"]], "demo": [d["pcc"], d["rel"]], "accuracy": acc,
+                         "kernel": ker})
+    return {"pass": ok_acc and ok_kernel, "accuracy": ok_acc, "kernel": ok_kernel, "chips": rows}

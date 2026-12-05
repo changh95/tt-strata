@@ -8,7 +8,7 @@
     slab_check.py qsa       --out OUT.json [--tap-only] [--qsa-layer 23|mtp] [--prompt-name code-review-32000-r0] [--p0-tokens 2560]
                             [--qsa-qh 6] [--qsa-skt 4] [--qsa-also 3:4,6:2] [-- ENGINE OPTIONS]
     slab_check.py qsa-synthetic --out OUT.json [--qsa-qh 6] [--qsa-skt 4] [--qsa-also ...] [--qsa-far 12288] [-- ENGINE OPTIONS]
-    slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
+    slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
 tt/tools/thermal_log.py. ENGINE OPTIONS are the serving run-config's args: the mesh (and for `moe` the whole engine) opens as the engine
@@ -67,7 +67,11 @@ process (tt/slab/gr_tap.py, no demo patch) for the --gr-layers backbone layers, 
 by the tap's read (the residual in, the block out, the injection, the block written, the residual out, about 26 MB a chip and block,
 and once the layer's device GR weights) and the CPU analysis (tt/slab/gr_stats.py): per chip the demo's read and write against the
 float64 oracle on its own inputs and weights, and models of the demo's BF16 roundings (all of them, the outputs only, each alone) to
-see which one makes its error. Reporting only: no kernel of ours runs yet.
+see which one makes its error, and of ours (gr_stats.ours_read). With --gr-ours (RP2a-1 step (b)): our kernels (tt/slab/gr.py
+read_rows, write_rows) on copies of the same tapped inputs, with the layer's own module: twice (bit-equal), per chip the block, the
+injection and the written residual against the oracle next to the demo's (verdict_gr: RP1's rule, ours no further from the oracle than
+the demo and not broken, PCC >= 0.999, rel <= 0.05), against the demo's and against our model; then ours and the demo's read and write
+timed in traces on those copies (each warmed eagerly first, misses allowed; the traces with misses forbidden).
 
 **qsa-synthetic** (RP3a (b)'s first device step; no model, a few minutes): the mesh as the engine opens it, our kernel alone on random
 query and cache rows per chip and index rows under the demo's contract (qsa_stats.synthetic_indices): `p0`, a 2048-row slab at position 0
@@ -1030,10 +1034,20 @@ def run_gr(ns, ens, log) -> dict:
                 t0 = time.monotonic()
                 report[name][tag] = analyze_gr(dev, weights[key])
                 report[name][tag]["analysis_s"] = round(time.monotonic() - t0, 1)
+                if ns.gr_ours:
+                    report[name][tag]["ours"] = check_ours_gr(ttnn, chain.mesh, tap_mod.TAP[key], dev, weights[key], ns, log, guard,
+                                                              installed, f"{name} {tag}")
                 del dev
                 log(json.dumps({name: {tag: gr_summary(report[name][tag])}}))
         report["tap"] = {f"{k[0]}:{k[1]}": {"reads": v.get("reads"), "writes": v.get("writes")} for k, v in tap_mod.TAP.items()}
         report["verdict_contract"] = {"pass": all(report[n][t]["contract"]["pass"] for n, _ in prompts for t in report[n])}
+        if ns.gr_ours:
+            recs = [report[n][t]["ours"] for n, _ in prompts for t in report[n]]
+            report["verdict_repeat"] = {"pass": all(r["repeat_equal"] for r in recs)}
+            contract = all(r["contract"]["shapes"] and r["contract"]["inj_replicated"] for r in recs)
+            report["verdict_gr"] = {"pass": contract and all(r["verdict"]["pass"] for r in recs), "contract": contract,
+                                    "kernel": all(r["verdict"]["kernel"] for r in recs),
+                                    "accuracy": all(r["verdict"]["accuracy"] for r in recs)}
         report["summary"] = {n: {t: gr_summary(report[n][t]) for t in report[n]} for n, _ in prompts}
     finally:
         engine_demo.DeviceRuntime._check_env = check_env
@@ -1101,6 +1115,103 @@ def gr_summary(rep: dict) -> dict:
     for name, m in rep["models"].items():
         out[f"model_{name}_block"] = w(m["block_vs_oracle"])
     out["model_demo_vs_demo_block"] = w(rep["models"]["demo"]["block_vs_demo"])
+    if "ours" in rep:
+        o = rep["ours"]
+        out["ours"] = {"verdict": o["verdict"]["pass"], "repeat": o["repeat_equal"], "ms": o.get("ms"),
+                       **{f"{k}": w(o["ours"][k]) for k in ("block", "inj", "res_out")},
+                       **{f"demo_{k}": w(o["demo"][k]) for k in ("block", "inj", "res_out")},
+                       "vs_demo_block": w(o["ours_vs_demo"]["block"]), "vs_model_block": w(o["ours_vs_model"]["block"])}
+    return out
+
+
+def check_ours_gr(ttnn, mesh, entry: dict, dev: dict, w_chips: list, ns, log, guard, installed: dict, what: str) -> dict:
+    """RP2a-1 step (b) for one tapped (layer, block): our read and write (tt/slab/gr.py) on copies of the tapped residual and block
+    written, with the layer's module: twice (misses allowed: our programs compile here), the CPU comparison (gr_stats.compare_ours,
+    verdict_ours), then the timing (time_gr)."""
+    from slab import gr_stats as G
+    with bounded(f"our GR read and write on the {what} tap (first runs)", STEP_BUDGET_S, log), guard.allowed():
+        ours = run_ours_gr(ttnn, entry)
+        again = run_ours_gr(ttnn, entry)
+    rec = G.compare_ours(dev, ours, w_chips)
+    rec["repeat_equal"] = all(bool((a == b).all()) for k in ("blk_out", "inj", "res_out") for a, b in zip(ours[k], again[k]))
+    rec["verdict"] = G.verdict_ours(rec)
+    rec["contract"] = {"shapes": (all(tuple(x.shape) == tuple(y.shape) for k in ("blk_out", "res_out") for x, y in zip(ours[k], dev[k]))
+                                  and all(tuple(x.shape) == tuple(y.shape) for x, y in zip(ours["inj"], dev["inj"]))),
+                       "inj_replicated": all(bool((x == ours["inj"][0]).all()) for x in ours["inj"][1:])}
+    rec["ms"] = time_gr(ttnn, mesh, entry, ns.reps, log, guard, installed, what)
+    del ours, again
+    log(json.dumps({"ours": {what: {"verdict": rec["verdict"]["pass"], "repeat": rec["repeat_equal"], "ms": rec["ms"]}}}))
+    return rec
+
+
+def _gr_copies(ttnn, entry: dict):
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    return ttnn.clone(entry["res_in"], memory_config=dram), ttnn.clone(entry["blk_in"], memory_config=dram)
+
+
+def run_ours_gr(ttnn, entry: dict) -> dict:
+    """Our read then write on fresh copies of the tapped residual and block written; per chip blk_out [rows, 640], inj [rows, 4] (the
+    branches' coefficients, columns 0..3 of our [rows, 32]) and res_out [4, rows, 640], as float torch. Everything is freed."""
+    from slab import gr as GR
+    module = entry["module"]
+    res, y = _gr_copies(ttnn, entry)
+    block, state = GR.read_rows(module, res)
+    out = GR.write_rows(module, y, state)
+
+    def chips(t):
+        return [ttnn.to_torch(d).float()[0] for d in ttnn.get_device_tensors(t)]
+    try:
+        return {"blk_out": [x[0] for x in chips(block)], "inj": [x[0][:, :4] for x in chips(state.injection)], "res_out": chips(out)}
+    finally:
+        for t in (block, state.injection, out, res, y):
+            ttnn.deallocate(t)
+
+
+def time_gr(ttnn, mesh, entry: dict, reps: int, log, guard, installed: dict, what: str) -> dict:
+    """Our read, our write, the demo's read and the demo's write, each timed in a trace (time_trace) on copies of the tapped inputs with
+    the layer's module; every call warmed eagerly first with misses allowed (the demo's calls on a copy may be programs the engine
+    never ran). A write takes a state made by a read of the same side, outside the trace. Each read's injection is kept with its block
+    until the trace is released."""
+    from slab import gr as GR
+    module = entry["module"]
+    res, y = _gr_copies(ttnn, entry)
+    demo_read, demo_write = installed["read_rows"], installed["write_rows"]
+    sides = {"ours": (lambda r: GR.read_rows(module, r), lambda b, st: GR.write_rows(module, b, st)),
+             "demo": (lambda r: demo_read(module, r), lambda b, st: demo_write(module, b, st))}
+    out: dict = {}
+    extra: list = []
+    states: list = []
+    try:
+        for side, (read, write) in sides.items():
+            with bounded(f"the {side} GR read for the write's state ({what})", STEP_BUDGET_S, log), guard.allowed():
+                blk0, st0 = read(res)
+                ttnn.deallocate(blk0)
+                states.append(st0)
+
+            def read_call(read=read):
+                b, st = read(res)
+                extra.append(st.injection)
+                return b
+
+            def write_call(write=write, st0=st0):
+                return write(y, st0)
+            for op, call in (("read", read_call), ("write", write_call)):
+                with bounded(f"the {side} GR {op} warm call ({what})", STEP_BUDGET_S, log), guard.allowed():
+                    ttnn.deallocate(call())
+                    ttnn.synchronize_device(mesh)
+                keep: list = []
+                out[f"{side}_{op}"] = time_trace(ttnn, mesh, call, reps, keep, log, f"the timing trace of the {side} GR {op} ({what})",
+                                                 guard)
+                for t in keep:
+                    ttnn.deallocate(t)
+                for t in extra:
+                    ttnn.deallocate(t)
+                extra.clear()
+    finally:
+        for st in states:
+            ttnn.deallocate(st.injection)
+        for t in (res, y):
+            ttnn.deallocate(t)
     return out
 
 
@@ -1579,6 +1690,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--qsa-layer", default="23", help="qsa: the QSA layer tapped (3, 7, .., 47, or mtp)")
     ap.add_argument("--gr-layers", type=gr_layers, default=gr_layers("0,23,47"),
                     help="gr: the backbone layers whose gated residual (attn and mlp) the tap keeps, comma-separated (0..47)")
+    ap.add_argument("--gr-ours", action="store_true", help="gr: also our kernels (tt/slab/gr.py) on the tapped inputs (RP2a-1 step (b))")
     ap.add_argument("--p0-prompt-name", default="code-review-4000-r0", help="qsa: the prompt of the position-0 slab, cut to --p0-tokens")
     ap.add_argument("--p0-tokens", type=int, default=2560, help="qsa: one 2048-row slab at position 0 and a short tail")
     ap.add_argument("--tap-only", action="store_true", help="qsa: the demo's op against the oracle only (RP3a (a))")
@@ -1652,7 +1764,7 @@ def main(argv: list[str]) -> int:
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
     summary = {k: report.get(k) for k in ("dispatch", "overflow_check", "dispatch_variants", "rates_variants", "verdict_kernels",
                                           "verdict_kernel", "verdict_kernels_lowfi", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
-                                          "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "ours", "summary", "error", "close_errors")
+                                          "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_gr", "ours", "summary", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)
     ok = not report.get("error") and not report.get("close_errors")

@@ -68,3 +68,102 @@ followed by a local sum. The write is local.
   target), and each alone, to see which one makes the demo's error.
 - Reporting only (verdict_contract: shapes, finite, the injection the same on every chip; the replay passes). The numbers set the
   accuracy gate for step (b), our kernels on the same tapped inputs.
+
+**Readout** (queue166, 2026-12-04, `probes/p1/rp2a/rp2a-tap.log`; worst chip, rel against the oracle; layers 0, 23, 47, attn and mlp,
+both prompts; contract and replay pass):
+- The demo's block: 0.0035 to 0.0046. The outputs-only floor (what any BF16 kernel has): 0.00166 in every case.
+- Which of the demo's roundings make it (each alone, with the outputs): unit (0.0020-0.0024), norm (0.0019-0.0024), gated
+  (0.0019-0.0023) and gate (0.0018-0.0022); stats and partial about 0.0018; low and up add almost nothing (0.0017): the up
+  projection's BF16 output costs nothing, so ours keeps it.
+- The injection: worst at layer 0 attn of the far slab, 0.0067 (and the written residual there 0.0069; elsewhere 0.0017-0.0031).
+- The demo model is not the demo: 0.0039-0.0049 apart (the device's own roundings, the SFPU's transcendentals and the matmuls'
+  accumulation order). So step (b) reports ours against our model too, and judges ours against the oracle, not the model.
+- Plan from it: fp32 for the statistics, the unit, the norm, the gate and the gated sum; one BF16 rounding per output. Target: block
+  rel near 0.0017 against the demo's 0.004.
+
+## 4. RP2a-1: the kernels (step (b))
+
+`tt/slab/gr.py` (`read_rows`, `write_rows`, the hook object `HOOK`), `tt/slab/kernels/gr_reader.cpp`, `gr_compute.cpp`,
+`gr_writer.cpp`, `gr_cbs.hpp`. The TP layout, the demo's 2 all-gathers and 2 `prefill_linear` projections per read stay; the rest is
+4 programs of ours, one per mode (a named compile-time arg), all on the whole compute grid, each core a contiguous run of units:
+
+| Program | Unit | Reads | Computes (fp32 DEST, the SFPU) | Writes |
+|---|---|---|---|---|
+| `rms_norm_pre_all_gather` (ttnn, fp32 out) + `all_gather` dim 3 | | residual | each chip's sum of squares | stats [1, 4, rows, 128] fp32 |
+| norm | (branch, row tile) | stats (4 tiles), gamma rows (20, kept per branch), residual (20) | inv = rsqrt(sum over the chips / 2560 + 1e-6); n = (r * inv) * gamma | n [1, 1, rows, 2560] BF16 (the flat row), inv [1, 4, rows, 32] fp32 |
+| `prefill_linear` (n, down_inject), fp32 + `all_gather` dim 0 | | | | partials [4, 1, rows, 384] fp32 |
+| mid | row tile | partial tiles 0..10 of the 4 chips | the chips' sum; silu of tiles 0..9; 2 sigmoid of tile 10 | low [1, 1, rows, 384] BF16 (tiles 10, 11 zero), inj [1, 1, rows, 32] fp32 |
+| `prefill_linear` (low, up), BF16 | | | | up [1, 1, rows, 2560] BF16 |
+| gate | (group of 5 hidden tiles, row tile) | up and residual (4 branches a hidden tile), inv (4), gamma (20, kept per group) | n again as norm makes it; sum over the branches of sigmoid(up) * n | block [1, 1, rows, 640] BF16 |
+| write | (branch, row tile) | inj (its column b moved to column 0 in L1 by the reader), residual and block (20 each) | r + y * inj[b] | residual [1, 4, rows, 640] BF16 |
+
+18 programs a layer (the demo's slab chain: 58). The write could later also emit the next read's sums of squares (16 a layer).
+
+**Arithmetic.** The FPU only copies BF16 tiles into DEST (exact); every operation is an SFPU op on fp32 DEST; fp32 inputs (stats,
+gamma, inv, partials, inj, the gate's running sum) are unpacked straight to DEST (`UnpackToDestFp32`, per mode in `gr.py`), never
+through SrcA (which would cut them to TF32). The column broadcasts (inv over a row; inj over a row) are `sfpu_mul_bcast_col`
+(`sfpu_binary_bcast.h:107`): column 0 of the vector tile, masked bitwise, so the other columns never enter (they hold the
+statistics tile's other columns, or 2 sigmoid of the zero pad). One BF16 rounding per output: n (into the down projection only),
+low, the up projection's output (the demo's), the block, the written residual. The gate does not read the BF16 n: it makes n again
+from the residual, inv and gamma with the same instructions as norm, so its n is the fp32 value norm rounded (a CPU model: block rel
+0.00178 with it, 0.00243 with the BF16 n, floor 0.00166, demo model 0.0039). The injection stays fp32 (the demo's: BF16).
+Compute API calls are cited with file:line in `gr_compute.cpp`'s header.
+
+**Determinism.** Every fp32 sum runs in a fixed order on one core: the 4 chips' terms 0..3 (norm's statistics, mid's partials), the
+branches 0..3 (the gate, its running sum in a fp32 CB between branches). No sum is split over cores, so the result does not depend on
+the grid or the core count: the host harness gives the same bytes on 1, 3 and 5 cores; step (b) runs everything twice.
+
+**Pad columns.** The partial row is 384 columns: 320 rank, 4 injection, 60 zero. mid reads tiles 0..10 only (columns 0..351; tile 11
+never); silu sees tiles 0..9 (the 320 rank columns), and low's tiles 10 and 11 are the writer's zeros (the up weight's rows 320..383
+are zero too). Tile 10's columns 4..31 (partial columns 324..351) reach only the injection tile's columns 4..31, which the write's
+broadcast never reads. The host harness puts NaN in all of them and in the statistics' and inv's unused columns: the outputs are those
+of the clean inputs.
+
+**State between read and write.** The demo's `Qwen38TTNNGatedResidualState(residual, injection)`, the injection ours: [1, 1, rows, 32]
+fp32, 128 bytes a row (64 / 128 / 256 KB a chip for the 512 / 1024 / 2048-row forms), allocated by the read, freed by the demo's layer
+after the write (layer.py:1474-1478, :1491). Inside a read: stats (fp32, 1 MB gathered 4 MB at 2048 rows), n (10.5 MB), inv (1 MB),
+the partials (3 MB, gathered 12.6 MB), low (1.5 MB), up (10.5 MB): each freed in the read as soon as used; the block (2.6 MB) is the
+demo's to free. At most about 17 MB of these alive at once a chip at 2048 rows (the partials' gather), nothing held across
+slabs or layers (no DRAM growth after the captures).
+
+**Scope.** The demo patch `tt/patches/p1-slab-gr/0001` (`QWEN38_SLAB_GR=slab.gr:HOOK`, off by default) routes only `is_slab_rows`
+(multiples of 128 in 256..2048): the slab forms 512 / 1024 / 2048, padded or not. Decode (1..32 rows), the 128-row chunks and the MTP
+layer's GR (128 rows, `mtp_v2.py:1104-1164`) keep the demo's chain (its no-device test: 512 / 1024 / 2048 take the hook, 32 and 128
+do not).
+
+**Programs and warm-up.** A program depends on the mode and the row tiles only (addresses are runtime args): 4 programs a form, 12
+for the 3 forms; P 0 and later slabs share them. In serving they compile in the demo's eager warm pass of every form, before any
+capture and before the session forbids misses (as the slab MoE's and QSA's). In slab_check, the first runs and each timing call's warm
+call run with misses allowed, outside `guard.timed()`; the traces with misses forbidden.
+
+**L1.** Circular buffers per core: norm 140 KB, mid 50 KB, gate 160 KB (the group's 20 gamma tiles 80 KB), write 32 KB; within the
+room beside the resident at KCB 40 (about 1.39 MB).
+
+**Checks before the device** (`tt/tests/test_slab_gr.py`, device-free): the real reader, compute and writer kernels of each mode
+compiled on the host (`tt/tests/gr_host/`: the dataflow API and the compute API's float32 arithmetic, with the kernel's rules
+enforced: the DEST cycle and 4 tiles, every SFPU op after its own init, fp32 CBs only unpacked to DEST, no FPU copy onto a tile the
+SFPU touched in the same acquire, packs into reserved slots) and run on 3 threads through ring CBs of `gr.py`'s sizes
+(`slab_gr_harness.cpp`: no hang, no CB overrun, every CB drained, every output page written exactly once, AddressSanitizer). Each
+mode against a float32 mirror (norm and write bit for bit), the same bytes on 1, 3 and 5 cores; the pad columns above; the 4 modes
+chained with the projections against `gr_stats.ours_read`; `read_rows` / `write_rows` on a stand-in ttnn (the wiring, what stays
+alive, one program set per form). Offline: all 4 modes compile and link with the pinned tree's JIT flags at 512, 1024 and 2048 rows.
+
+**The first device run** (queue170, 2026-12-05, `probes/p1/rp2k/run.err`; reversed, no hang) stopped before any kernel ran:
+`ttnn.VectorUnpackToDestMode` does not exist at ttnn's top level (the bindings register the vector type,
+ttnn-nanobind/program_descriptors.cpp:629, but ttnn does not export it), and the CPU stand-in had it. `gr.py` now takes the vector
+type from a fresh descriptor's field, `type(ttnn.ComputeConfigDescriptor().unpack_to_dest_mode)`, with one entry per CB (64,
+circular_buffer_constants.h:31), as the resident does (tt/resident/qwen36_resident/model.py:2918). The guard against the next such miss,
+`tt/tests/test_ttnn_real.py` (device-free, the real ttnn imported in a child process with the tree's python): every `ttnn.X.Y` the
+drop-ins' sources use (gr, ple, qsa, moe) resolves on the real module; the GR programs (4 modes x 3 forms) and the QSA programs (3
+forms) are built with the real descriptor classes on a stand-in mesh; the tests' stand-in ttnn modules offer only names the real one
+has (the GR stand-in now has one class per descriptor and a ComputeConfigDescriptor whose unpack_to_dest_mode is a vector of its own).
+
+**Step (b) on the device** (`slab_check.py gr --gr-ours`, `probes/p1/rp2a/rp2a-k.sh`): step (a)'s run (serving config, layers 0, 23,
+47, attn and mlp, the P 0 and the far slab), then per tapped (layer, block) our read and write on copies of the tapped residual and
+block written with the layer's own module: twice (bit-equal); per chip the block, the injection and the written residual against the
+oracle next to the demo's (verdict_gr: ours no further from the oracle than the demo, and not broken: PCC >= 0.999, rel <= 0.05),
+against the demo's and against our model; ours and the demo's read and write timed in traces on the same copies. The script stops on
+a broken kernel, a repeat or contract failure, a hang; the accuracy verdict is the lead's gate.
+
+**Then:** the engine switch (`--prefill-gr slab` setting `QWEN38_SLAB_GR=slab.gr:HOOK`, with `--prefill-ple slab`) and one serving
+records round with the PLE one-pass and rp3k4 (records, Ref A', G7, the speed table).

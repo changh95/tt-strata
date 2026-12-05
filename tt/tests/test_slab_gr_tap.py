@@ -82,6 +82,49 @@ def test_the_rounding_models_bracket_the_oracle():
     assert G.WHERE.keys() == set(G.ROUNDINGS)
 
 
+def test_our_model_sits_near_the_floor():
+    """ours_read / ours_write (our kernels' float32 arithmetic, one BF16 rounding per output, n in fp32 for the gate): near the
+    outputs-only floor, well under the demo's rounding model."""
+    g = torch.Generator().manual_seed(11)
+    w = G.prepare(*random_weights(g))
+    r = [x.to(torch.bfloat16).double() for x in chips_of(torch.randn(64, G.B * G.H, generator=g, dtype=torch.float64) * 3)]
+    oracle = G.read(r, w)
+    ours = G.ours_read(r, w)
+    rel = lambda m: max(G.stats(a, b)["rel"] for a, b in zip(m["block"], oracle["block"]))      # noqa: E731
+    floor, demo = rel(G.read(r, w, G.FLOOR)), rel(G.read(r, w, G.DEMO))
+    assert floor <= rel(ours) < 1.2 * floor < demo
+    assert all(torch.equal(x, x.to(torch.bfloat16).double()) for x in ours["block"] + ours["n"])
+    # the injection: fp32, no rounding of its own (its logits come from the BF16 n through the down matmul, as the demo's do)
+    assert G.stats(ours["inj"], oracle["inj"])["rel"] < min(1e-3, G.stats(G.read(r, w, G.DEMO)["inj"], oracle["inj"])["rel"])
+    y = [torch.randn(64, G.HL, generator=g, dtype=torch.float64).to(torch.bfloat16).double() for _ in r]
+    want = G.write(r, y, oracle["inj"])
+    got = G.ours_write(r, y, ours["inj"])
+    demo = G.write(r, y, oracle["inj"], G.DEMO)
+    assert max(G.stats(a, b)["rel"] for a, b in zip(got, want)) <= max(G.stats(a, b)["rel"] for a, b in zip(demo, want))
+
+
+def test_compare_ours_and_its_verdict():
+    """compare_ours / verdict_ours (step (b)): our model's outputs as 'ours' next to the demo's rounding model as 'the demo' pass; a
+    broken kernel (a row tile swapped) fails on both the accuracy and the kernel rule."""
+    g = torch.Generator().manual_seed(13)
+    w = G.prepare(*random_weights(g))
+    r = [x.to(torch.bfloat16).double() for x in chips_of(torch.randn(64, G.B * G.H, generator=g, dtype=torch.float64) * 3)]
+    y = [torch.randn(64, G.HL, generator=g, dtype=torch.float64).to(torch.bfloat16).double() for _ in r]
+    demo = G.read(r, w, G.DEMO)
+    f = lambda xs: [x.float() for x in xs]                       # noqa: E731
+    dev = {"res_in": f(r), "blk_in": f(y), "blk_out": f(demo["block"]), "inj": [demo["inj"].float() for _ in r],
+           "res_out": f(G.write(r, y, demo["inj"], G.DEMO))}
+    m = G.ours_read(r, w)
+    ours = {"blk_out": f(m["block"]), "inj": [m["inj"].float() for _ in r], "res_out": f(G.ours_write(r, y, m["inj"]))}
+    rep = G.compare_ours(dev, ours, w)
+    v = G.verdict_ours(rep)
+    assert v["pass"] and v["accuracy"] and v["kernel"] and len(v["chips"]) == 12
+    assert G.worst(rep["ours_vs_model"]["block"])["rel"] < 1e-6
+    broken = dict(ours, blk_out=[torch.roll(x, 32, dims=0) for x in ours["blk_out"]])
+    v = G.verdict_ours(G.compare_ours(dev, broken, w))
+    assert not v["pass"] and not v["kernel"] and not v["accuracy"]
+
+
 def fake_dev(r, w, rows_cut=None):
     """What the device would have returned with exact math, as float32 (the tap's to_torch(...).float())."""
     o = G.read(r, w)
@@ -98,7 +141,7 @@ def test_compare_reports_the_demo_against_the_oracle_and_the_models():
     rep = G.compare(fake_dev(r, w), w)
     assert rep["rows"] == 32 and rep["inj_replicated"]
     assert all(c["pcc"] > 0.9999999 and c["rel"] < 1e-6 for c in rep["demo_vs_oracle"]["block"])     # float32 of the exact values
-    assert set(rep["models"]) == {"demo", "floor", *(f"only_{k}" for k in G.ROUNDINGS if k != "out")}
+    assert set(rep["models"]) == {"demo", "floor", "ours", *(f"only_{k}" for k in G.ROUNDINGS if k != "out")}
     assert G.worst(rep["models"]["demo"]["block_vs_oracle"])["rel"] > G.worst(rep["models"]["floor"]["block_vs_oracle"])["rel"]
     assert len(rep["models"]["demo"]["res_out_vs_oracle"]) == 4
     cut = G.compare(fake_dev(r, w), w, rows=16)
@@ -309,7 +352,7 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
     ids = tmp_path / "prompts.jsonl"
     ids.write_text('{"name": "a", "ids": [1, 2, 3, 4]}\n{"name": "b", "ids": [5, 6, 7]}\n')
     ns = types.SimpleNamespace(gr_layers=[0, 23], rows=rows, prompt_ids=str(ids), p0_prompt_name="a", p0_tokens=2560, prompt_name="b",
-                               engine_argv=[])
+                               engine_argv=[], gr_ours=False, reps=2)
     T.TAP.clear()
     T.INSTALLED.clear()
     rep = S.run_gr(ns, types.SimpleNamespace(), lambda m: None)
@@ -322,6 +365,17 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
             assert s["demo_block"][1] > s["model_floor_block"][1]
     assert rep["tap"]["0:attn"] == {"reads": 2, "writes": 2} and not T.TAP and not T.INSTALLED and rep["close_errors"] == []
     assert engine_demo.DeviceRuntime._check_env is not None and allowed[-1] is False          # the engine's own state back
+    # --gr-ours: the plumbing, with "ours" standing in as the demo's own outputs (equal to the demo: accurate, repeatable)
+    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry: {k: v for k, v in S.read_gr_tap(ttnn, entry).items()
+                                                               if k in ("blk_out", "inj", "res_out")})
+    monkeypatch.setattr(S, "time_gr", lambda *a, **k: {"ours_read": 1.0})
+    T.TAP.clear()
+    T.INSTALLED.clear()
+    rep = S.run_gr(types.SimpleNamespace(**{**vars(ns), "gr_ours": True}), types.SimpleNamespace(), lambda m: None)
+    assert "error" not in rep and rep["verdict_gr"]["pass"] and rep["verdict_repeat"]["pass"]
+    s = rep["summary"]["p0"]["0:attn"]["ours"]
+    assert s["verdict"] and s["repeat"] and s["ms"] == {"ours_read": 1.0} and s["vs_demo_block"][1] == 0
+    T.TAP.clear()
     ns.gr_layers = [0, 50]                                         # a layer the engine has not: the tap names it
     T.TAP.clear()
     with pytest.raises(Exception):

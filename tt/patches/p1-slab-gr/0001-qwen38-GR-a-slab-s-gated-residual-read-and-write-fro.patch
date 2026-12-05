@@ -1,0 +1,212 @@
+From 7576042293860ea5fe51cbcf10c403f17e948e87 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 07:34:23 +0900
+Subject: [PATCH] qwen38 GR: a slab's gated-residual read and write from an
+ external object (QWEN38_SLAB_GR=module:object), opt-in
+
+The prefill redesign's RP2a (tt-strata docs/tt/prefill-rp2-gr.md): the slab's gated-residual read is 26 ops and the write 3 (60 a layer,
+119 ms a 2048-row slab, the d1s profile). With the variable set, read_rows and write_rows of the slab forms (is_slab_rows) go to the named
+object's read_rows(module, residual_rows) -> (block rows, state) and write_rows(module, block_rows, state) -> residual rows, called in
+the warm passes and while the slab traces are captured; the block rows and the residual rows are checked (shape, BF16 TILE, the hidden
+sharding), and the state must keep the residual rows; its injection is the object's own (only its write reads it). The chunk, verify and
+decode forms keep the demo's chain. Off by default: without the variable nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_slab_gr_hook_no_device.py      | 112 ++++++++++++++++++
+ .../blackhole/qwen38_flash_next/ttnn/gr.py    |  39 ++++++
+ 2 files changed, 151 insertions(+)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_slab_gr_hook_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_slab_gr_hook_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_gr_hook_no_device.py
+new file mode 100644
+index 0000000..7d13da4
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_gr_hook_no_device.py
+@@ -0,0 +1,112 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The slab gated-residual hook (``QWEN38_SLAB_GR=module:object``) without a device: the switch, that only the slab forms take it
++(read and write), that its results are checked, that the state keeps the residual rows, and that the chunk forms keep the demo's
++chain."""
++
++from __future__ import annotations
++
++import sys
++import types
++from types import SimpleNamespace
++
++import pytest
++
++import ttnn
++
++from models.demos.blackhole.qwen38_flash_next.ttnn import gr as gr_module
++
++
++def _tensor(shape, name="t"):
++    return SimpleNamespace(shape=shape, padded_shape=shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, name=name)
++
++
++def _module(monkeypatch):
++    module = object.__new__(gr_module.Qwen38TTNNGatedResidual)
++
++    def validate(tensor, expected, *, label):
++        if tuple(tensor.shape) != tuple(expected):
++            raise ValueError(f"{label}: {tensor.shape} != {expected}")
++    module._validate_rows = validate
++    module.mesh_contract = SimpleNamespace(validate_tensor=lambda *a, **k: None)
++    module._read_fused = None
++    module.compute_config = None
++    return module
++
++
++def _install(monkeypatch, read=None, write=None, name="fake_slab_gr"):
++    calls = []
++
++    def read_rows(module, residual_rows):
++        calls.append(("read", residual_rows.name))
++        if read is not None:
++            return read(module, residual_rows)
++        rows = residual_rows.shape[2]
++        return _tensor((1, 1, rows, 640), "block"), gr_module.Qwen38TTNNGatedResidualState(residual=residual_rows, injection="ours")
++
++    def write_rows(module, block_rows, state):
++        calls.append(("write", block_rows.name, state.injection))
++        if write is not None:
++            return write(module, block_rows, state)
++        return _tensor(state.residual.shape, "out")
++    mod = types.ModuleType(name)
++    mod.HOOK = SimpleNamespace(read_rows=read_rows, write_rows=write_rows)
++    monkeypatch.setitem(sys.modules, name, mod)
++    monkeypatch.setenv(gr_module.SLAB_GR_ENV, f"{name}:HOOK")
++    monkeypatch.setattr(gr_module, "_SLAB_GR_HOOKS", {})
++    return calls
++
++
++def test_the_switch(monkeypatch):
++    monkeypatch.delenv(gr_module.SLAB_GR_ENV, raising=False)
++    monkeypatch.setattr(gr_module, "_SLAB_GR_HOOKS", {})
++    assert gr_module.slab_gr_hook() is None
++    monkeypatch.setenv(gr_module.SLAB_GR_ENV, "nocolon")
++    with pytest.raises(ValueError):
++        gr_module.slab_gr_hook()
++    _install(monkeypatch)
++    assert hasattr(gr_module.slab_gr_hook(), "read_rows")
++
++
++@pytest.mark.parametrize("rows", [512, 1024, 2048])
++def test_the_slab_forms_take_the_hook(monkeypatch, rows):
++    calls = _install(monkeypatch)
++    module = _module(monkeypatch)
++    residual = _tensor((1, 4, rows, 640), "residual")
++    block, state = module.read_rows(residual)
++    assert block.name == "block" and state.residual is residual and state.injection == "ours"
++    out = module.write_rows(_tensor((1, 1, rows, 640), "attn"), state)
++    assert out.name == "out" and calls == [("read", "residual"), ("write", "attn", "ours")]
++
++
++@pytest.mark.parametrize("rows", [32, 128])
++def test_the_chunk_forms_keep_the_demos_chain(monkeypatch, rows):
++    calls = _install(monkeypatch)
++    module = _module(monkeypatch)
++
++    def demo_path(*a, **k):
++        raise RuntimeError("the demo's chain")
++    monkeypatch.setattr(gr_module.ttnn, "rms_norm_pre_all_gather", demo_path)
++    monkeypatch.setattr(gr_module.ttnn, "permute", demo_path)
++    with pytest.raises(RuntimeError, match="the demo's chain"):
++        module.read_rows(_tensor((1, 4, rows, 640)))
++    state = gr_module.Qwen38TTNNGatedResidualState(residual=_tensor((1, 4, rows, 640)), injection=_tensor((1, 1, rows, 4)))
++    with pytest.raises(RuntimeError, match="the demo's chain"):
++        module.write_rows(_tensor((1, 1, rows, 640)), state)
++    assert calls == []
++
++
++def test_the_hooks_results_are_checked(monkeypatch):
++    module = _module(monkeypatch)
++    residual = _tensor((1, 4, 2048, 640), "residual")
++    _install(monkeypatch, read=lambda m, r: (_tensor((1, 1, 1024, 640)), gr_module.Qwen38TTNNGatedResidualState(r, "x")))
++    with pytest.raises(ValueError):
++        module.read_rows(residual)
++    _install(monkeypatch, read=lambda m, r: (_tensor((1, 1, 2048, 640)), gr_module.Qwen38TTNNGatedResidualState(_tensor((1, 4, 2048, 640)), "x")),
++             name="fake_slab_gr_other")
++    with pytest.raises(RuntimeError, match="keep the residual rows"):
++        module.read_rows(residual)
++    _install(monkeypatch, write=lambda m, b, s: _tensor((1, 1, 2048, 640)), name="fake_slab_gr_w")
++    with pytest.raises(ValueError):
++        module.write_rows(_tensor((1, 1, 2048, 640)), gr_module.Qwen38TTNNGatedResidualState(residual, "ours"))
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/gr.py b/models/demos/blackhole/qwen38_flash_next/ttnn/gr.py
+index 9a8f38f..9f74d60 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/gr.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/gr.py
+@@ -12,6 +12,8 @@ injection projections are row-parallel: their outputs are partial sums until the
+ from __future__ import annotations
+ 
+ import functools
++import importlib
++import os
+ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Any, Literal
+@@ -73,6 +75,29 @@ INJECTION_ROWS_SHAPE = (1, 1, CHUNK_ROWS, RESIDUAL_BRANCHES)
+ PARTIAL_REDUCTION_ROWS_SHAPE = (1, 1, CHUNK_ROWS, PARTIAL_WIDTH)
+ 
+ 
++# QWEN38_SLAB_GR=module:object (opt-in): a slab's gated-residual read and write from an external object instead of the composed slab
++# chain of read_rows / write_rows. Its `read_rows(module, residual_rows)` returns (block rows [1, 1, rows, 640] BF16 TILE, a
++# Qwen38TTNNGatedResidualState whose injection is its own: only its write_rows reads it); its `write_rows(module, block_rows, state)`
++# returns the residual rows [1, 4, rows, 640] BF16 TILE. Called in the warm passes and while the slab traces are captured, so they may
++# only enqueue device work. Only the slab forms (is_slab_rows) take it: the chunk, verify and decode forms keep the demo's.
++SLAB_GR_ENV = "QWEN38_SLAB_GR"
++_SLAB_GR_HOOKS: dict[str, Any] = {}
++
++
++def slab_gr_hook(environ=os.environ):
++    """The object QWEN38_SLAB_GR names (imported once), or None when it is unset or empty."""
++
++    spec = environ.get(SLAB_GR_ENV, "")
++    if not spec:
++        return None
++    if spec not in _SLAB_GR_HOOKS:
++        module, sep, name = spec.partition(":")
++        if not sep or not module or not name:
++            raise ValueError(f"{SLAB_GR_ENV} must be module:object, got {spec!r}")
++        _SLAB_GR_HOOKS[spec] = getattr(importlib.import_module(module), name)
++    return _SLAB_GR_HOOKS[spec]
++
++
+ def residual_rows_shape(rows: int) -> tuple[int, int, int, int]:
+     """Branch-major residual rows of a chunk form (32 or 128 rows), of a prefill slab, or of 1..32 batched lanes."""
+ 
+@@ -773,6 +798,14 @@ class Qwen38TTNNGatedResidual:
+ 
+         rows = _shape(residual_rows)[2]  # residual_rows_shape admits 1..32, 128 and the slab counts
+         self._validate_rows(residual_rows, residual_rows_shape(rows), label="GR residual rows")
++        if is_slab_rows(rows):
++            hook = slab_gr_hook()
++            if hook is not None:
++                block_rows, state = hook.read_rows(self, residual_rows)
++                self._validate_rows(block_rows, block_rows_shape(rows), label=f"{SLAB_GR_ENV} block rows")
++                if state.residual is not residual_rows:
++                    raise RuntimeError(f"{SLAB_GR_ENV} read_rows must keep the residual rows in its state")
++                return block_rows, state
+         if flat_views and getattr(self, "_read_fused", None) is not None:
+             return self._read_fused(self, residual_rows)
+         flat_rows_shape = (1, 1, rows, FLAT_LOCAL_WIDTH)
+@@ -1051,6 +1084,12 @@ class Qwen38TTNNGatedResidual:
+         rows = _shape(state.residual)[2]
+         self._validate_rows(block_rows, block_rows_shape(rows), label="GR block rows")
+         self._validate_rows(state.residual, residual_rows_shape(rows), label="GR residual rows")
++        if is_slab_rows(rows):
++            hook = slab_gr_hook()
++            if hook is not None:  # the state's injection is the hook's own (its read made it)
++                output = hook.write_rows(self, block_rows, state)
++                self._validate_rows(output, residual_rows_shape(rows), label=f"{SLAB_GR_ENV} residual rows")
++                return output
+         self.mesh_contract.validate_tensor(state.injection, placement=TensorPlacement.REPLICATED)
+         if _shape(state.injection) != injection_rows_shape(rows):
+             raise ValueError(
+-- 
+2.43.0
+
