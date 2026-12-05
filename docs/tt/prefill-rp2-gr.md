@@ -363,8 +363,17 @@ round. µs and ms a slab (96 reads and writes) are estimates from §8's numbers.
   true>`, compute_kernel_api.h:126-175): **measured and dropped** (queue188, rp2e-sigmoid). The block's error against the oracle was
   rel 0.041-0.066, 10-15x the demo's 0.0035-0.0046, for -0.8 to +1.4 ms a slab. RP2a-4c removes it; the kernels keep the exact
   sigmoid only.
-- **STATS = "fused"** (designed, not yet built): the write also emits each row's sum of squares over its 5-tile group (fp32, of the
-  BF16 values it writes); the next read, when its residual is the very tensor our write returned (the demo passes it straight on,
-  layer.py:1513-1521, :1530; layer 1's PLE in between gives a new tensor and falls back), skips rms_norm_pre_all_gather and its 10.5 MB
-  read, gathers the compact partials (about 32 KB a chip instead of 1 MB) and norm sums the groups, then the chips, in a fixed order.
-  Estimated about -65 µs a read, -6 to -7 ms a slab.
+- **NORM_STATS = "fused"** (RP2a-5, c8ced06a; built, measured, **dropped**). The write also summed the squares of the BF16 values it
+  wrote, per row and group of 5 hidden tiles. The next read of that very output took them in place of rms_norm_pre_all_gather and its
+  1 MB gather, with 128 KB gathered instead.
+  - **How:** the squares and an SFPU row sum in a full-sync acquire per branch, then a 128-byte page per (branch, row tile, group).
+    Norm summed the 4 chips' 4 groups by rows. An identity check let only the last write's own output take them.
+  - **queue192** (rp2g-stats, layers 0 / 23 / 47 on P 0 and the far slab, 12 blocks): the fused statistics were taken on every block
+    and repeated bit for bit. Against the separate read, the block's rel was 0.0006-0.0013 and the injection's 8.7e-5 to 1.6e-4: within
+    fp32 summation order, though 8 blocks were above the 1e-4 bound set for the injection.
+  - **It is slower on every block:** the write + read pair took 0.776-0.794 ms fused against 0.756-0.769 separate. That is +7 to +34
+    µs, or +0.7 to +3.2 ms a slab, against the -6 to -7 ms estimated.
+  - **Why:** the squaring and row sums added to the write (a second pack of every tile, a full-sync acquire per branch and unit, the
+    reduce) cost more than the statistics program and the gather they replace. The write is already close to its compute and DRAM
+    bounds (§8).
+  - The diff was reversed (lead, 2026-12-05). The next records round's GR item is PARTIALS alone.
