@@ -346,6 +346,19 @@ round. µs and ms a slab (96 reads and writes) are estimates from §8's numbers.
   **Measured** (queue188, rp2e-partials: layers 0 / 23 / 47 on P 0 and the far slab of code-review-32000-r0, 12 blocks): every verdict
   passes. The read takes 0.596-0.604 ms against 0.668-0.686 without the switch: -6.6 to -7.8 ms a slab. The block's error against the
   oracle is rel 0.0019-0.0021, against the demo's 0.0035-0.0046. The write is unchanged. It waits for the next records round.
+  - **The path all_reduce takes:** reduce-scatter + all-gather, not the composite all-gather + local sum.
+    - `ttnn.all_reduce` calls the experimental all_reduce_async with Sum (ttnn/cpp/ttnn/operations/ccl/all_reduce/
+      all_reduce.cpp:36-49).
+    - That falls back to all-gather + local sum only for a ROW_MAJOR tensor or one padded on the gather or scatter dim
+      (experimental/ccl/composite_common.cpp:33-62, :286-306; the choice at all_reduce_async/all_reduce_async.cpp:391-396).
+    - Our partial is [1, 1, 2048, 384] fp32 TILE, 64 x 12 tiles. Both tiled dims divide by the 4 chips in whole tiles, so it takes the
+      reduce-scatter + all-gather branch (:437 on).
+    - The timing agrees: the read fell by 70-80 µs, out of the about 128 + 59 µs the gather's collective and mid's chip sum took before
+      (§8). A composite all-gather of the same fp32 partials would have been no faster than ours.
+  - **Precision:** the binding says FLOAT32 "takes a dedicated reduction path" (all_reduce_nanobind.cpp:46).
+    - The injection's error against the oracle went from rel 0.0003-0.0006 to 0.0004-0.0009. The block's is unchanged. Both stay 4-8x
+      better than the demo's.
+    - That fits another fp32 summation order. The reduce kernel's own arithmetic was not traced, so no more is claimed.
 - **SIGMOID = "approx"** (gate's sigmoid in its fast, approximate mode, `sigmoid_tile_init<true>`, `sigmoid_tile<VectorMode::RC,
   true>`, compute_kernel_api.h:126-175): **measured and dropped** (queue188, rp2e-sigmoid). The block's error against the oracle was
   rel 0.041-0.066, 10-15x the demo's 0.0035-0.0046, for -0.8 to +1.4 ms a slab. RP2a-4c removes it; the kernels keep the exact
