@@ -1406,28 +1406,33 @@ constexpr uint32_t hc_in0_chunk(uint32_t i) {
 }
 // (an element's index in an fp32 32 x 32 tile: faces of 16 x 16)
 constexpr uint32_t hc_fidx(uint32_t row, uint32_t col) { return ((row / 16) * 2 + col / 16) * 256 + (row % 16) * 16 + col % 16; }
-// (hc_post_rows' x_in, branches b0, b0 + 1 in DEST 4 .. 7: Rs_b = sum_u r_u,b U_u at 4 + 2 k, R16_b,j at 5 + 2 k, their product into
-// G_b g_b at b0 + k. Out of line, P1 R7 (b): inlined in hc_post_rows' loop of two passes, GCC put the lui of add_binary_tile_init's
+// (hc_post_rows' x_in, branches b0, b0 + 1 in DEST 4 .. 7: Rs_b (row R: r_{R mod NR, b}) at 4 + 2 k, R16_b,j at 5 + 2 k, their product
+// into G_b g_b at b0 + k. P1 R7 lever 3: Rs_b's rows 0 .. 3 written by the pack thread as fp32 words into cb_hc_s, which is copied to
+// DEST in fp32 (UnpackToDestFp32, model.py; cb_hc_s is otherwise only packed and read by read_tile_value): the bits of r, as the
+// scaled U_u rows summed before (r 1.0 + r' 0 = r, r > 0), from 2 copies instead of 4 copies, 4 scalar muls and 2 adds a pass. Out of line, P1 R7 (b): inlined in hc_post_rows' loop of two passes, GCC put the lui of add_binary_tile_init's
 // address for the sum after the loop above the loop, before the loop's own lui of it; tt-metal's loader pairs each LO12 with the nearest
 // earlier HI20 of its symbol (tt_elffile.cpp:900-955) and rejected the first (r2_check timing's 2-row R1 build, trisc1, d11-hc-r2))
 __attribute__((noinline)) void hc_xin_pass(uint32_t b0, uint32_t j, const uint32_t* r) {
-    hc_copy_from(cb_hc_r16);
-    for (uint32_t k = 0; k < 2; k++) {
-        for (uint32_t u = 0; u < kNR; u++) {
-            copy_tile(cb_hc_r16, kHcUPage + u, 4 + 2 * k + u);
+    cb_reserve_back(cb_hc_s, 2);
+    PACK(({
+        const auto& f = get_local_cb_interface(cb_hc_s);
+        for (uint32_t k = 0; k < 2; k++) {
+            uint32_t at = f.fifo_wr_ptr + k * f.fifo_page_size;
+            at = at >= f.fifo_limit ? at - f.fifo_size : at;
+            volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(at << 4);
+            for (uint32_t R = 0; R < 4; R++) {
+                const uint32_t v = r[4 * (R % kNR) + b0 + k];
+                for (uint32_t c = 0; c < 32; c++) {
+                    p[hc_fidx(R, c)] = v;
+                }
+            }
         }
-    }
-    binop_with_scalar_tile_init();
+    }));
+    cb_push_back(cb_hc_s, 2);
+    cb_wait_front(cb_hc_s, 2);
+    hc_copy_from(cb_hc_s);
     for (uint32_t k = 0; k < 2; k++) {
-        for (uint32_t u = 0; u < kNR; u++) {
-            hc_row_mul_s(4 + 2 * k + u, r[4 * u + b0 + k]);
-        }
-    }
-    add_binary_tile_init();
-    for (uint32_t k = 0; k < 2; k++) {
-        for (uint32_t u = 1; u < kNR; u++) {
-            hc_row_add(4 + 2 * k, 4 + 2 * k + u, 4 + 2 * k);
-        }
+        copy_tile(cb_hc_s, k, 4 + 2 * k);
     }
     hc_copy_from(cb_hc_r16t);
     for (uint32_t k = 0; k < 2; k++) {
@@ -1438,6 +1443,7 @@ __attribute__((noinline)) void hc_xin_pass(uint32_t b0, uint32_t j, const uint32
         hc_row_mul_ool(5 + 2 * k, 4 + 2 * k, 5 + 2 * k);
         hc_row_mul_ool(b0 + k, 5 + 2 * k, b0 + k);
     }
+    cb_pop_front(cb_hc_s, 2);
 }
 __attribute__((noinline)) void hc_post_rows(bool up, uint32_t j, uint32_t* a, uint32_t* r) {
     static_assert(kHcOTiles == 1, "R7.1(a): NR <= 2 (one O tile)");

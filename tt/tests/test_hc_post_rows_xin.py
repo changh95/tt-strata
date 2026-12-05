@@ -6,7 +6,10 @@
   source), gives fn_hcb.post_rows' x_in bit for bit: (G_b g_b) (R16_b Rs_b), summed from branch 0. So no slot is overwritten while it is
   still needed.
 - The replaced path read W_b = (R16_b g_b) Rs_b back from cb_hc_S as TF32. That changed some x_in values, which is why the records
-  change."""
+  change.
+- P1 R7 lever 3: Rs_b comes from a page the pack thread writes (rows 0..3: r of row R mod NR, every column) and the unpacker copies to
+  DEST in fp32 (UnpackToDestFp32 on cb_hc_s, model.py, for NR > 1 only): the same bits as the U_u rows scaled by r and summed
+  (r 1.0 + r' 0 = r); cb_hc_s is not unpacked anywhere else, so the flag changes no other read."""
 import sys
 from pathlib import Path
 
@@ -67,9 +70,9 @@ KERNEL_LINES = (
     "hc_row_mul(b, 4 + b, b);",
     "hc_xin_pass(0, j, r);",
     "hc_xin_pass(2, j, r);",
-    "copy_tile(cb_hc_r16, kHcUPage + u, 4 + 2 * k + u);",
-    "hc_row_mul_s(4 + 2 * k + u, r[4 * u + b0 + k]);",
-    "hc_row_add(4 + 2 * k, 4 + 2 * k + u, 4 + 2 * k);",
+    "const uint32_t v = r[4 * (R % kNR) + b0 + k];",
+    "p[hc_fidx(R, c)] = v;",
+    "copy_tile(cb_hc_s, k, 4 + 2 * k);",
     "copy_tile(cb_hc_r16t, hc_r16_tiny(b0 + k, j), 5 + 2 * k);",
     "hc_row_mul_ool(5 + 2 * k, 4 + 2 * k, 5 + 2 * k);",
     "hc_row_mul_ool(b0 + k, 5 + 2 * k, b0 + k);",
@@ -106,9 +109,22 @@ def _bf16(x):
     return x.to(torch.bfloat16).float()
 
 
+def _rs_old(r, b, nr):
+    """D11b's Rs_b: the U_u rows (row R: 1 if R mod NR = u) scaled by r_u,b and summed from u = 0, in fp32"""
+    U = [torch.tensor([[1.0 if row % nr == u else 0.0] * 32 for row in range(nr)]) for u in range(nr)]
+    acc = U[0] * r[0, b]
+    for u in range(1, nr):
+        acc = acc + U[u] * r[u, b]
+    return acc
+
+
+def _rs_page(r, b, nr):
+    """lever 3's page: row R = r of row R mod NR (the fp32 bits), every column"""
+    return torch.stack([r[R % nr, b].expand(32) for R in range(nr)])
+
+
 def _kernel(G, gam, R16, r, nr):
     """the up section's DEST plan in fp32 (rows 0..NR-1 of each slot)"""
-    U = [torch.tensor([[1.0 if row % nr == u else 0.0] * 32 for row in range(nr)]) for u in range(nr)]
     D = [torch.zeros(nr, 32) for _ in range(8)]
     for b in range(4):
         D[b] = G[b].clone()
@@ -118,14 +134,7 @@ def _kernel(G, gam, R16, r, nr):
         D[b] = D[b] * D[4 + b]
     for b0 in (0, 2):
         for k in range(2):
-            for u in range(nr):
-                D[4 + 2 * k + u] = U[u].clone()
-        for k in range(2):
-            for u in range(nr):
-                D[4 + 2 * k + u] = D[4 + 2 * k + u] * r[u, b0 + k]
-        for k in range(2):
-            for u in range(1, nr):
-                D[4 + 2 * k] = D[4 + 2 * k] + D[4 + 2 * k + u]
+            D[4 + 2 * k] = _rs_page(r, b0 + k, nr).clone()
         for k in range(2):
             D[5 + 2 * k] = R16[b0 + k].clone()
         for k in range(2):
@@ -163,3 +172,20 @@ def test_replaced_path_differed():
     G, gam, R16, r = _inputs(2, 7)
     diff = (_replaced(G, gam, R16, r, 2) != _oracle(G, gam, R16, r)).float().mean()
     assert 0 < diff < 0.5
+
+
+@pytest.mark.parametrize("nr", [1, 2])
+def test_rs_page_is_the_old_rs_bit_for_bit(nr):
+    for seed in range(8):
+        _, _, _, r = _inputs(nr, seed)
+        for b in range(4):
+            assert torch.equal(_rs_page(r, b, nr), _rs_old(r, b, nr))
+
+
+def test_cb_hc_s_is_unpacked_only_for_rs_and_fp32_at_two_rows():
+    import re
+    src = SRC.read_text()
+    unpacks = [l for l in src.splitlines() if re.search(r"(?<!pack_)(copy_tile|hc_copy_from|copy_init|hc_mm\w*|reconfig\w*)\(cb_hc_s\b", l)]
+    assert unpacks == ["    hc_copy_from(cb_hc_s);", "        copy_tile(cb_hc_s, k, 4 + 2 * k);"], unpacks
+    model = (Path(__file__).resolve().parents[1] / "resident" / "qwen36_resident" / "model.py").read_text()
+    assert "if self.hc is not None and B > 1:" in model and "streamer_unpack[45] = ttnn.UnpackToDestMode.UnpackToDestFp32" in model

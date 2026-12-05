@@ -2920,6 +2920,8 @@ class ResidentModel:
                 streamer_unpack[CB_MOE_RPART] = ttnn.UnpackToDestMode.UnpackToDestFp32
             if self.hc is not None:  # (R2: R's fp32 views are copied to DEST in fp32, streamer_compute.cpp hc_write)
                 streamer_unpack[40] = ttnn.UnpackToDestMode.UnpackToDestFp32
+            if self.hc is not None and B > 1:  # (P1 R7 lever 3: the 2-row x_in's Rs_b pages, cb_hc_s 45, streamer_compute.cpp hc_xin_pass)
+                streamer_unpack[45] = ttnn.UnpackToDestMode.UnpackToDestFp32
             streamer_compute = compute_cfg(ttnn.MathFidelity.HiFi4, True, True, streamer_unpack)
             head_unpack = type(ttnn.ComputeConfigDescriptor().unpack_to_dest_mode)([ttnn.UnpackToDestMode.Default] * 64)
             for i in CHUNK_FP32_CBS if self.gdn_chunk else HEAD_FP32_CBS:
