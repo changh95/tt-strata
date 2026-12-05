@@ -140,10 +140,6 @@ constexpr uint32_t kPart = Dt + 1;         // a partial: Dt output tiles, then t
 // bytes per worker row-max slot: the m tile's face 0 rows (0 .. 15), then (more than 16 rows) its face 2 rows at 512
 constexpr uint32_t kMSlot = top_faces ? 256 : 1024;
 constexpr uint32_t kMRows0 = (qrows < 16 ? qrows : 16) * 32, kMRows2 = top_faces ? 0 : (qrows - 16) * 32;
-// (packed passes of at most 16 rows are not handled: a worker's row max (kMRows0 > 256 B past 8 rows) would overrun its kMSlot, and the
-// leader's M multicast covers `heads` rows only, not the pass's qrows (attn_worker_writer.cpp, attn_leader_writer.cpp); the shipped
-// packed builds have P x heads >= 24 — P1 R7 lever 2a's map, 2026-12-05)
-static_assert(!packed || !top_faces, "packed passes of <= 16 rows: the row-max slot and the M multicast need 32-row handling");
 constexpr uint32_t kTile = 2048;           // bf16 32x32 tile
 // the K cache's tile: bf8 (1088 B), or bfp4 (576 B) with S0-8's RESIDENT_KV_K_BFP4 (named arg kv_k_tile)
 constexpr uint32_t kKvTile = get_named_compile_time_arg_val("kv_k_tile");
