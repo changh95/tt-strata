@@ -57,6 +57,7 @@ constexpr uint32_t RT = get_named_compile_time_arg_val("RT");
 constexpr uint32_t inv_h = get_named_compile_time_arg_val("inv_h");
 constexpr uint32_t eps = get_named_compile_time_arg_val("eps");
 constexpr uint32_t probe = get_named_compile_time_arg_val("probe");
+constexpr bool kSummed = get_named_compile_time_arg_val("summed") == 1;     // mid: one summed partial tile, no chip sum (PARTIALS)
 constexpr uint32_t layout = get_named_compile_time_arg_val("layout");
 constexpr bool kMath = (probe & 2) == 0;
 constexpr uint32_t kTwo = 0x40000000;                       // fp32 2.0
@@ -161,9 +162,12 @@ void norm(uint32_t units) {
 
 // one partial tile t of a row tile: the 4 chips' tiles summed; silu (t < 10, BF16 low) or 2 sigmoid (t = 10, fp32 injection)
 void mid_tile(uint32_t t) {
-    cb_wait_front(cb_a, 4);
+    constexpr uint32_t kIn = kSummed ? 1 : 4;
+    cb_wait_front(cb_a, kIn);
     tile_regs_acquire();
-    if constexpr (kMath) {
+    if constexpr (kMath && kSummed) {
+        copy_from(cb_a, 0, 0);
+    } else if constexpr (kMath) {
         for (uint32_t c = 0; c < 4; ++c) {
             copy_from(cb_a, c, c);
         }
@@ -184,7 +188,7 @@ void mid_tile(uint32_t t) {
         }
         pack_one(0, cb_out2);
     }
-    cb_pop_front(cb_a, 4);
+    cb_pop_front(cb_a, kIn);
 }
 
 void mid(uint32_t units) {

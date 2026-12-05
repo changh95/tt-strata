@@ -331,3 +331,27 @@ writes the 4 branches' output tiles with one flush. Every output tile gets layou
 column broadcast multiply, the add): the same bits. The write's reads fall from about 21 to 13 MB; its time without reads (84 µs)
 bounds the gain: about -15 to -20 µs a write, -1.5 to -2 ms a slab. slab_check gr compares LAYOUT with REFERENCE_LAYOUT bit for bit and
 times both.
+
+## 9. RP2a-4b / 4c: switches that move bits (off by default)
+
+Each is measured alone first (`slab_check.py gr --gr-ours --gr-variant KEY=VALUE`: ours with the switch against the same layout
+without it, the accuracy against the float64 oracle next to the demo's, the read and write timed), and turned on only with a records
+round. µs and ms a slab (96 reads and writes) are estimates from §8's numbers.
+- **PARTIALS = "allreduce"** (`tt/slab/gr.py`): `ttnn.all_reduce(partial, cluster_axis=1)` (ttnn/cpp/ttnn/operations/ccl/all_reduce/
+  all_reduce_nanobind.cpp:55-65; a reduce-scatter and an all-gather where the shape allows, experimental/ccl/all_reduce_async/
+  all_reduce_async.cpp:272-310) sums the 4 chips' fp32 partials instead of the all-gather and mid's chip-order sum; mid (named arg
+  `summed`) then reads one tile a unit, 3 MB instead of 11.3. Estimated: the partials' collective 128 -> about 75 µs, mid 59 -> about
+  20: about -90 µs a read, about -8.5 ms a slab. The binding's documentation says FLOAT32 takes "a dedicated reduction path": the
+  measurement shows which path runs and the sum's precision (the injection's and the block's error against the oracle).
+  **Measured** (queue188, rp2e-partials: layers 0 / 23 / 47 on P 0 and the far slab of code-review-32000-r0, 12 blocks): every verdict
+  passes. The read takes 0.596-0.604 ms against 0.668-0.686 without the switch: -6.6 to -7.8 ms a slab. The block's error against the
+  oracle is rel 0.0019-0.0021, against the demo's 0.0035-0.0046. The write is unchanged. It waits for the next records round.
+- **SIGMOID = "approx"** (gate's sigmoid in its fast, approximate mode, `sigmoid_tile_init<true>`, `sigmoid_tile<VectorMode::RC,
+  true>`, compute_kernel_api.h:126-175): **measured and dropped** (queue188, rp2e-sigmoid). The block's error against the oracle was
+  rel 0.041-0.066, 10-15x the demo's 0.0035-0.0046, for -0.8 to +1.4 ms a slab. RP2a-4c removes it; the kernels keep the exact
+  sigmoid only.
+- **STATS = "fused"** (designed, not yet built): the write also emits each row's sum of squares over its 5-tile group (fp32, of the
+  BF16 values it writes); the next read, when its residual is the very tensor our write returned (the demo passes it straight on,
+  layer.py:1513-1521, :1530; layer 1's PLE in between gives a new tensor and falls back), skips rms_norm_pre_all_gather and its 10.5 MB
+  read, gathers the compact partials (about 32 KB a chip instead of 1 MB) and norm sums the groups, then the chips, in a fixed order.
+  Estimated about -65 µs a read, -6 to -7 ms a slab.

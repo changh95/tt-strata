@@ -8,7 +8,7 @@
     slab_check.py qsa       --out OUT.json [--tap-only] [--qsa-layer 23|mtp] [--prompt-name code-review-32000-r0] [--p0-tokens 2560]
                             [--qsa-qh 6] [--qsa-skt 4] [--qsa-also 3:4,6:2] [-- ENGINE OPTIONS]
     slab_check.py qsa-synthetic --out OUT.json [--qsa-qh 6] [--qsa-skt 4] [--qsa-also ...] [--qsa-far 12288] [-- ENGINE OPTIONS]
-    slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--gr-programs] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
+    slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--gr-programs] [--gr-variant K=V,...] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
     slab_check.py ple       --out OUT.json [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [-- ENGINE OPTIONS]
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
@@ -78,7 +78,9 @@ written residual bit for bit equal to ours'; both are timed, and verdict_speed n
 Ours also runs once with the demo's copying projections (RP2a-3: ours read the decode's width-sharded weights directly): verdict_projections
 needs its outputs bit for bit equal, and verdict_speed also needs ours' read faster than that one's. With
 --gr-ours or --gr-programs, ours is first built in the engine's warm passes (tt/slab/gr_tap.py WARM: read and write in every layout on
-copies of each block's first slab), before its trace captures, as in serving; a block not warmed is not run. With --gr-programs
+copies of each block's first slab), before its trace captures, as in serving; a block not warmed is not run. --gr-variant sets
+tt/slab/gr.py's switches that move bits (gr.SWITCHES) for the whole run: ours then differs from the reference layout's bits by design
+(verdict_layouts reports it), and verdict_gr's accuracy against the oracle and verdict_speed are what count. With --gr-programs
 (RP2a-1's speed breakdown): each program of one read and the write timed alone in a trace on the same copies (the statistics, their
 all-gather, norm, the down projection, the partials' all-gather, mid, the up projection, gate, write), then each of our 4 kernels again
 with work left out (tt/slab/gr.py PROBES: 1 no DRAM reads, 2 no arithmetic, 4 no DRAM writes, 7 the CB traffic alone) and on a half
@@ -989,6 +991,20 @@ def gr_layers(spec: str) -> list:
     return out
 
 
+def gr_variant(spec: str) -> dict:
+    """--gr-variant: "PARTIALS=allreduce": tt/slab/gr.py switches (gr.SWITCHES) set for the whole run, ours and its
+    warm included; "" none."""
+    from slab import gr as GR
+    out = {}
+    for item in (x.strip() for x in spec.split(",") if x.strip()):
+        key, _, value = item.partition("=")
+        key = key.strip().upper()
+        if key not in GR.SWITCHES or value.strip() not in GR.SWITCHES[key]:
+            raise argparse.ArgumentTypeError(f"{item!r}: one of {GR.SWITCHES}")
+        out[key] = value.strip()
+    return out
+
+
 def run_gr(ns, ens, log) -> dict:
     """The engine opened in this process with the gated residual's slab read and write wrapped by the tap (tt/slab/gr_tap.py) for the
     --gr-layers backbone layers (both blocks); the `qsa` mode's two requests (`p0`: a 2048-row slab from position 0; `last`: the far
@@ -996,6 +1012,10 @@ def run_gr(ns, ens, log) -> dict:
     The tap is installed after the engine's environment check (it refuses an earlier ttnn import) and before the warm passes, as
     tt/tools/decode_profile.py installs its labels."""
     os.environ["SLAB_TAP_GR_LAYERS"] = ",".join(str(x) for x in ns.gr_layers)
+    from slab import gr as _gr_mod
+    variant = dict(getattr(ns, "gr_variant", None) or {})
+    for key, value in variant.items():                       # (the switches that move bits: ours, its warm and its timing alike)
+        setattr(_gr_mod, key, value)
     os.environ["SLAB_TAP_ROWS"] = str(ns.rows)
     import importlib
     import engine_main as M
@@ -1022,7 +1042,7 @@ def run_gr(ns, ens, log) -> dict:
     engine_demo.DeviceRuntime._check_env = check_env_then_tap
     by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
     prompts = [("p0", by_name[ns.p0_prompt_name]["ids"][: ns.p0_tokens]), ("last", by_name[ns.prompt_name]["ids"])]
-    report: dict = {"mode": "gr", "layers": list(ns.gr_layers), "rows": ns.rows, "engine_args": ns.engine_argv,
+    report: dict = {"mode": "gr", "layers": list(ns.gr_layers), "rows": ns.rows, "engine_args": ns.engine_argv, "variant": variant,
                     "prompts": {name: {"tokens": len(ids)} for name, ids in prompts}}
 
     class Hk:
@@ -1203,7 +1223,7 @@ def check_ours_gr(ttnn, mesh, entry: dict, dev: dict, w_chips: list, ns, log, gu
     with bounded(f"our GR read and write on the {what} tap (first runs)", STEP_BUDGET_S, log), guard.allowed():
         ours = run_ours_gr(ttnn, entry)
         again = run_ours_gr(ttnn, entry)
-        old = run_ours_gr(ttnn, entry, layout=GR.REFERENCE_LAYOUT)
+        old = run_ours_gr(ttnn, entry, layout=gr_reference_layout(), **GR.defaults())
         copied = run_ours_gr(ttnn, entry, projections="copy")
     rec = G.compare_ours(dev, ours, w_chips)
     rec["repeat_equal"] = all(bool((a == b).all()) for k in ("blk_out", "inj", "res_out") for a, b in zip(ours[k], again[k]))
@@ -1234,10 +1254,11 @@ def warm_ours_gr(ttnn, entry: dict, key):
     semaphores), exist before the engine's trace captures, as in serving (incident 2026-12-05). Returns the key."""
     from slab import gr as GR
     module = entry["module"]
+    variant = any(getattr(GR, key) != values[0] for key, values in GR.SWITCHES.items())
     for layout in sorted({GR.LAYOUT, GR.REFERENCE_LAYOUT}):
-        for projections in GR.PROJECTIONS:
+        for projections, switches in ((p, s) for p in GR.PROJECTIONS for s in ([{}, GR.defaults()] if variant else [{}])):
             res, y = _gr_copies(ttnn, entry)
-            block, state = GR.read_rows(module, res, layout=layout, projections=projections)
+            block, state = GR.read_rows(module, res, layout=layout, projections=projections, **switches)
             out = GR.write_rows(module, y, state, layout=layout)
             for t in (block, state.injection, out, res, y):
                 ttnn.deallocate(t)
@@ -1249,14 +1270,22 @@ def _gr_copies(ttnn, entry: dict):
     return ttnn.clone(entry["res_in"], memory_config=dram), ttnn.clone(entry["blk_in"], memory_config=dram)
 
 
-def run_ours_gr(ttnn, entry: dict, layout: int | None = None, projections: str | None = None) -> dict:
+def gr_reference_layout() -> int:
+    """What ours is compared with: gr.REFERENCE_LAYOUT with the switches' bit-keeping values; with a --gr-variant on, gr.LAYOUT with
+    them, so the comparison isolates the switches."""
+    from slab import gr as GR
+    variant = any(getattr(GR, key) != values[0] for key, values in GR.SWITCHES.items())
+    return GR.LAYOUT if variant else GR.REFERENCE_LAYOUT
+
+
+def run_ours_gr(ttnn, entry: dict, layout: int | None = None, projections: str | None = None, **switches) -> dict:
     """Our read then write (gr.LAYOUT and gr.PROJECTION, or those named) on fresh copies of the tapped residual and block written; per chip
     blk_out [rows, 640], inj [rows, 4] (the branches' coefficients, columns 0..3 of our [rows, 32]) and res_out [4, rows, 640], as float
     torch. Everything is freed."""
     from slab import gr as GR
     module = entry["module"]
     res, y = _gr_copies(ttnn, entry)
-    block, state = GR.read_rows(module, res, layout=layout, projections=projections)
+    block, state = GR.read_rows(module, res, layout=layout, projections=projections, **switches)
     out = GR.write_rows(module, y, state, layout=layout)
 
     def chips(t):
@@ -1280,8 +1309,8 @@ def time_gr(ttnn, mesh, entry: dict, reps: int, log, guard, installed: dict, wha
     demo_read, demo_write = installed["read_rows"], installed["write_rows"]
     sides = {"ours": (lambda r: GR.read_rows(module, r), lambda b, st: GR.write_rows(module, b, st)),
              "copy": (lambda r: GR.read_rows(module, r, projections="copy"), lambda b, st: GR.write_rows(module, b, st)),
-             "old": (lambda r: GR.read_rows(module, r, layout=GR.REFERENCE_LAYOUT),
-                     lambda b, st: GR.write_rows(module, b, st, layout=GR.REFERENCE_LAYOUT)),
+             "old": (lambda r: GR.read_rows(module, r, layout=gr_reference_layout(), **GR.defaults()),
+                     lambda b, st: GR.write_rows(module, b, st, layout=gr_reference_layout())),
              "demo": (lambda r: demo_read(module, r), lambda b, st: demo_write(module, b, st))}
     out: dict = {}
     extra: list = []
@@ -2144,6 +2173,8 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--gr-layers", type=gr_layers, default=gr_layers("0,23,47"),
                     help="gr: the layers whose gated residual (attn and mlp) the tap keeps, comma-separated (0..47, mtp)")
     ap.add_argument("--gr-ours", action="store_true", help="gr: also our kernels (tt/slab/gr.py) on the tapped inputs (RP2a-1 step (b))")
+    ap.add_argument("--gr-variant", type=gr_variant, default={},
+                    help="gr: tt/slab/gr.py switches that move bits, for the whole run (PARTIALS=allreduce)")
     ap.add_argument("--gr-programs", action="store_true",
                     help="gr: each program of one read and the write timed alone on the tapped inputs, our kernels with work left out and "
                          "on fewer cores (RP2a-1's speed breakdown; timing only)")

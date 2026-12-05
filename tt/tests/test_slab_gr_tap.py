@@ -256,6 +256,15 @@ def test_the_tap_warms_ours_once_a_block_after_its_first_eager_write(monkeypatch
 
 def test_slab_check_gr_helpers():
     import slab_check as S
+    from slab import gr as GRM
+    assert S.gr_variant("") == {} and S.gr_variant(" partials=allreduce ") == {"PARTIALS": "allreduce"}
+    for bad in ("PARTIALS=other", "OTHER=1", "partials", "SIGMOID=approx"):
+        with pytest.raises(Exception):
+            S.gr_variant(bad)
+    assert S.gr_reference_layout() == GRM.REFERENCE_LAYOUT                       # no variant: the layout that served before
+    import unittest.mock as um
+    with um.patch.object(GRM, "PARTIALS", "allreduce"):
+        assert S.gr_reference_layout() == GRM.LAYOUT                             # a variant: the same layout without its switches
     assert S.gr_layers("0,23,47") == [0, 23, 47] and S.gr_layers("mtp") == ["mtp"] and S.gr_layers("0,mtp") == [0, "mtp"]
     for bad in ("", "48", "-1", "3,3", "x", "mtp,mtp"):
         with pytest.raises(Exception):
@@ -417,7 +426,7 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
     # --gr-ours: the plumbing, with "ours" (both layouts) standing in as the demo's own outputs (equal to the demo: accurate, repeatable)
     warms = []
     monkeypatch.setattr(S, "warm_ours_gr", lambda ttnn, entry, key: (warms.append(key), key)[1])
-    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None, projections=None: {
+    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None, projections=None, **_: {
         k: v for k, v in S.read_gr_tap(ttnn, entry).items() if k in ("blk_out", "inj", "res_out")})
     ms = {"ours_read": 0.8, "ours_write": 0.06, "copy_read": 0.84, "copy_write": 0.06, "old_read": 0.9, "old_write": 0.11,
           "demo_read": 1.1, "demo_write": 0.15}
@@ -433,7 +442,7 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
     s = rep["summary"]["p0"]["0:attn"]["ours"]
     assert s["verdict"] and s["repeat"] and s["layouts_equal"] and s["ms"] == ms and s["vs_demo_block"][1] == 0
     # a layout that moves a bit, or a slower one, fails its verdict
-    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None, projections=None: {
+    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None, projections=None, **_: {
         k: (v if layout is None or k != "res_out" else [x + 2.0 ** -6 for x in v])
         for k, v in S.read_gr_tap(ttnn, entry).items() if k in ("blk_out", "inj", "res_out")})
     monkeypatch.setattr(S, "time_gr", lambda *a, **k: {**ms, "ours_read": 0.95})
@@ -443,7 +452,7 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
     assert not rep["verdict_layouts"]["pass"] and not rep["verdict_speed"]["pass"] and rep["verdict_gr"]["pass"]
     assert rep["verdict_projections"]["pass"]                         # (only layout 0 moved a bit here)
     # projections that move a bit, or a read no faster than with the copying projections, fail theirs
-    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None, projections=None: {
+    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None, projections=None, **_: {
         k: (v if projections is None or layout == 0 or k != "blk_out" else [x + 2.0 ** -6 for x in v])
         for k, v in S.read_gr_tap(ttnn, entry).items() if k in ("blk_out", "inj", "res_out")})
     monkeypatch.setattr(S, "time_gr", lambda *a, **k: {**ms, "copy_read": 0.79})

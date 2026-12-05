@@ -26,7 +26,8 @@
 //         tile for b = 0..3; then per hidden tile ct = g * 5 + j the 4 branches' residual tiles (b, rt, ct) and the block tile (rt, ct),
 //         one barrier: the block tile is read once for the 4 branches.
 // Named compile-time args: mode, RT (row tiles), probe (timing only; 0 in serving; bit 1: no NOC reads, the CB pages are reserved and
-// pushed as they are), layout. Common runtime args: the input tensors' addresses (per mode: norm r, stats, gamma;
+// pushed as they are), layout, summed (mid, layouts 1 and 2: the partials' sum [1, 1, rows, 384], one tile a unit; gr.py PARTIALS).
+// Common runtime args: the input tensors' addresses (per mode: norm r, stats, gamma;
 // mid partial; gate up, r, 1 / rms, gamma; write r, block, injection). Runtime args: 0 the unit count, then the units.
 #include "api/dataflow/dataflow_api.h"
 #include "gr_cbs.hpp"
@@ -37,6 +38,7 @@ constexpr uint32_t mode = get_named_compile_time_arg_val("mode");
 constexpr uint32_t RT = get_named_compile_time_arg_val("RT");
 constexpr bool kReads = (get_named_compile_time_arg_val("probe") & 1) == 0;
 constexpr uint32_t layout = get_named_compile_time_arg_val("layout");
+constexpr bool kSummed = get_named_compile_time_arg_val("summed") == 1;     // mid: the chips' partials already summed (PARTIALS)
 
 FORCE_INLINE void read_tiles(uint32_t cb, const InterleavedAddrGen<true>& src, uint32_t first, uint32_t count, uint32_t step,
                              uint32_t tile_bytes) {
@@ -99,6 +101,8 @@ void kernel_main() {
                 for (uint32_t t = 0; t <= kInjT; ++t) {
                     read_tiles(cb_a, partial, u * kPw + t, 4, RT * kPw, kFp32Tile);     // chip c's tile: (c * RT + rt) * 12 + t
                 }
+            } else if constexpr (kSummed) {
+                read_tiles(cb_a, partial, (u / kMidT) * kPw + u % kMidT, 1, 1, kFp32Tile);   // the sum [1, 1, rows, 384]: tile (rt, t)
             } else {
                 read_tiles(cb_a, partial, (u / kMidT) * kPw + u % kMidT, 4, RT * kPw, kFp32Tile);
             }

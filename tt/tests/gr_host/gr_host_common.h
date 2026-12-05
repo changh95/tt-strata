@@ -23,9 +23,12 @@
 #ifndef GR_DEST_TILES
 #define GR_DEST_TILES 4
 #endif
+#ifndef GR_SUMMED
+#define GR_SUMMED 0
+#endif
 constexpr std::pair<std::string_view, uint32_t> kGrNamedArgs[] = {
     {"mode", GR_MODE}, {"RT", GR_RT}, {"inv_h", GR_INV_H}, {"eps", GR_EPS}, {"probe", GR_PROBE},
-    {"layout", GR_LAYOUT}};                                                   // GR_INV_H, GR_EPS: tt/slab/gr.py f32_bits
+    {"layout", GR_LAYOUT}, {"summed", GR_SUMMED}};                             // GR_INV_H, GR_EPS: tt/slab/gr.py f32_bits
 constexpr uint32_t get_named_compile_time_arg_val(std::string_view name) {
     for (const auto& kv : kGrNamedArgs) {
         if (kv.first == name) {

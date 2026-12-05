@@ -72,14 +72,14 @@ def harness(tmp_path_factory):
     root = tmp_path_factory.mktemp("gr_harness")
     built: dict = {}
 
-    def get(mode: str, rt: int, probe: int = 0, layout: int = 0) -> Path:
-        key = (mode, rt, probe, layout)
+    def get(mode: str, rt: int, probe: int = 0, layout: int = 0, summed: int = 0) -> Path:
+        key = (mode, rt, probe, layout, summed)
         if key not in built:
-            out = root / f"{mode}-{rt}-{probe}-{layout}"
+            out = root / f"{mode}-{rt}-{probe}-{layout}-{summed}"
             out.mkdir()
             defs = [f"-DGR_MODE={GR.MODES[mode]}", f"-DGR_RT={rt}", f"-DGR_INV_H={GR.f32_bits(1.0 / H)}u",
                     f"-DGR_EPS={GR.f32_bits(GR.EPS)}u", f"-DGR_PROBE={probe}", f"-DGR_LAYOUT={layout}",
-                    f"-DGR_DEST_TILES={8 if GR.full_sync(mode, layout) else 4}"]
+                    f"-DGR_DEST_TILES={8 if GR.full_sync(mode, layout) else 4}", f"-DGR_SUMMED={summed}"]
             objs = []
             for i, (src, extra) in enumerate([("slab_gr_harness.cpp", []), ("slab_gr_reader.cpp", ["-DGR_NOC_INDEX=1"]),
                                               ("slab_gr_writer.cpp", ["-DGR_NOC_INDEX=0"]), ("slab_gr_compute.cpp", [])]):
@@ -100,10 +100,10 @@ RUNS = [0]
 
 
 def run(harness, mode: str, rt: int, inputs: list, outputs: list, cores: int, cbs: dict | None = None, probe: int = 0,
-        layout: int = 0):
+        layout: int = 0, summed: int = 0):
     """inputs: (array, fp32) in the kernels' order, or ("raw", bytes) (layout 1's compact 1 / rms); outputs: (shape, fp32), or ("raw",
     bytes, page bytes). Returns (arrays; a raw output as bytes, stdout) or raises with the error line."""
-    exe = harness(mode, rt, probe, layout)
+    exe = harness(mode, rt, probe, layout, summed)
     RUNS[0] += 1
     d = harness.root / f"run{RUNS[0]}"
     d.mkdir()
@@ -319,6 +319,19 @@ def test_the_layouts_give_the_same_bits(harness, rt, pair):
     w0 = run(harness, "write", rt, [(rw, False), (y, False), (inj, True)], [((1, B, R, HL), False)], 3, layout=la)[0][0]
     w1 = run(harness, "write", rt, [(rw, False), (y, False), (inj, True)], [((1, B, R, HL), False)], 5, layout=lb)[0][0]
     assert w0.tobytes() == w1.tobytes()
+
+
+@pytest.mark.parametrize("layout", [1, 2])
+def test_the_switches(harness, layout):
+    """RP2a-4c's switch that moves bits, on the host (its arithmetic is checked on the device against the oracle): mid on the
+    partials' sum (PARTIALS "allreduce") gives the gather path's bytes when the sum is made in the same chip order."""
+    rng = np.random.default_rng(95 + layout)
+    rt, R = 3, 96
+    parts = mid_case(rng, R)
+    summed = (((parts[0] + parts[1]) + parts[2]) + parts[3])[None]                  # [1, 1, R, 384], chip order as sum4
+    gathered = run(harness, "mid", rt, [(parts, True)], [((1, 1, R, PW), False), ((1, 1, R, 32), True)], 3, layout=layout)[0]
+    direct = run(harness, "mid", rt, [(summed, True)], [((1, 1, R, PW), False), ((1, 1, R, 32), True)], 5, layout=layout, summed=1)[0]
+    assert all(a.tobytes() == b.tobytes() for a, b in zip(gathered, direct))
 
 
 def test_what_must_not_reach_an_output_does_not(harness):
@@ -582,6 +595,12 @@ def fake_ttnn(alive, programs):
     t.rms_norm_pre_all_gather = pre
     t.all_gather = lambda x, dim, cluster_axis=None, memory_config=None: FakeT([np.concatenate(x.c(), axis=dim)] * 4, x.dtype, alive)
 
+    def all_reduce(x, cluster_axis=None, memory_config=None):          # the 4 chips' sum, in chip order, on every chip
+        c = x.c()
+        programs.append(("all_reduce",))
+        return FakeT([((c[0] + c[1]) + c[2]) + c[3]] * 4, x.dtype, alive)
+    t.all_reduce = all_reduce
+
     def generic_op(tensors, pd):
         prog = next(iter(pd.items.values()))
         compute = prog.kernels[2]
@@ -601,7 +620,7 @@ def fake_ttnn(alive, programs):
                 n, inv, _ = norm_mirror(*a)
                 res = [n, np.repeat(inv[..., None], 32, axis=-1) if layout == 0 else inv.reshape(1, B, -1, 32)]
             elif mode == "mid":
-                res = list(mid_mirror(a[0]))
+                res = list(mid_mirror(a[0] if not named.get("summed") else np.concatenate([a[0], np.zeros_like(a[0])[[0] * 3]])))
             elif mode == "gate":
                 inv = a[2] if layout == 0 else np.repeat(a[2].reshape(1, B, -1, 1), 32, axis=-1)
                 res = [gate_mirror(a[0], a[1], inv, a[3])]
@@ -752,6 +771,18 @@ def test_read_and_write_rows_on_a_stand_in(monkeypatch):
                                                                              ("prefill_linear", 384, id(weights.up))]
     with pytest.raises(ValueError, match="projections"):
         GR.read_rows(module, residual, projections="other")
+    # the switch that moves bits (off by default): the same wiring, the partials summed by all_reduce
+    assert GR.defaults() == {"partials": "gather"} and GR.PARTIALS == "gather" and set(GR.SWITCHES) == {"PARTIALS"}
+    del programs[:]
+    block2, state2 = GR.read_rows(module, residual, partials="allreduce")
+    out2 = GR.write_rows(module, y, state2)
+    assert ("all_reduce",) in programs and not any(p == ("all_gather",) for p in programs)
+    assert all(np.array_equal(a, b) for x, z in ((block, block2), (state.injection, state2.injection), (out, out2))
+               for a, b in zip(x.c(), z.c()))                                # (the stand-in's all_reduce sums in chip order)
+    with pytest.raises(ValueError, match="partials"):
+        GR.read_rows(module, residual, partials="other")
+    with pytest.raises(ValueError, match="summed partial"):
+        GR.programs(mesh, rows, 0).mid(residual, summed=True)
     assert all(np.array_equal(a, b) for x, z in ((block, block0), (state.injection, state0.injection), (out, out0))
                for a, b in zip(x.c(), z.c()))
     assert len(GR._PROGRAMS) == 2 and {k[2] for k in GR._PROGRAMS} == {0, GR.LAYOUT}

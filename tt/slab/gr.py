@@ -67,6 +67,12 @@ REFERENCE_LAYOUT = 1
 PROJECTIONS = ("copy", "direct")
 PROJECTION = "direct"
 IN0_BLOCK_W = {"down": 16, "up": 12}
+# Switches that move bits (RP2a-4b/4c, docs/tt/prefill-rp2-gr.md §9), off by default; each measured alone (slab_check gr --gr-variant)
+# before a records round turns it on. PARTIALS: "gather" (the 4 chips' fp32 partials all-gathered, mid sums them in chip order) or
+# "allreduce" (ttnn.all_reduce sums them, mid reads the sum: another summation order and path; queue188: -6.6 to -7.8 ms a slab, block
+# rel 0.0019-0.0021 against the oracle). The approximate sigmoid was measured and dropped (§9).
+SWITCHES = {"PARTIALS": ("gather", "allreduce")}
+PARTIALS = "gather"
 # timing-only variants (slab_check gr --gr-programs; serving is 0): bit 1 no DRAM reads, bit 2 no arithmetic, bit 4 no DRAM writes
 PROBES = (0, 1, 2, 4, 7)
 NUM_CBS = 64                    # NUM_CIRCULAR_BUFFERS on Blackhole (tt_metal/api/tt-metalium/circular_buffer_constants.h:31)
@@ -173,7 +179,8 @@ class SlabGr:
             ranges.append(ttnn.CoreRange(ttnn.CoreCoord(0, full), ttnn.CoreCoord(rest - 1, full)))
         return coords, ttnn.CoreRangeSet(ranges)
 
-    def program(self, mode: str, inputs: list, outputs: list):
+    def program(self, mode: str, inputs: list, outputs: list, extra: tuple = ()):
+        """`extra`: more named compile-time args (mid's "summed")."""
         ttnn = self.ttnn
         runs = split(units_of(mode, self.rt, self.layout), self.cores_max)
         coords, core_set = self._cores(len(runs))
@@ -181,7 +188,8 @@ class SlabGr:
         rt_args = ttnn.RuntimeArgs()
         for (x, y), run in zip(coords, runs):
             rt_args[x][y] = [len(run), *run, *([0] * (width - len(run)))]
-        named = [("mode", MODES[mode]), ("RT", self.rt), ("probe", self.probe), ("layout", self.layout)]
+        switches = {"summed": 0, **dict(extra)}                                  # every kernel names it (0 where unused)
+        named = [("mode", MODES[mode]), ("RT", self.rt), ("probe", self.probe), ("layout", self.layout), *switches.items()]
         named_c = [*named, ("inv_h", f32_bits(1.0 / H)), ("eps", f32_bits(EPS))]
         cbs = []
         for index, (page, pages, fp32) in sorted(cb_pages(mode, self.layout).items()):
@@ -228,10 +236,14 @@ class SlabGr:
         ttnn.generic_op([residual, stats, gamma_rows, n, inv], self.program("norm", [residual, stats, gamma_rows], [n, inv]))
         return n, inv
 
-    def mid(self, gathered):
+    def mid(self, gathered, summed: bool = False):
+        """gathered: the 4 chips' fp32 partials [4, 1, rows, 384]; `summed`: their sum [1, 1, rows, 384] instead (PARTIALS
+        "allreduce"; layouts 1 and 2)."""
         ttnn = self.ttnn
+        if summed and self.layout == 0:
+            raise ValueError("slab.gr: a summed partial needs layout 1 or 2")
         low, inj = self._alloc((1, 1, self.rows, PW), ttnn.bfloat16), self._alloc((1, 1, self.rows, TILE), ttnn.float32)
-        ttnn.generic_op([gathered, low, inj], self.program("mid", [gathered], [low, inj]))
+        ttnn.generic_op([gathered, low, inj], self.program("mid", [gathered], [low, inj], (("summed", int(summed)),)))
         return low, inj
 
     def gate(self, up, residual, inv, gamma_rows):
@@ -294,7 +306,12 @@ def project(ttnn, module, x, weight, rows: int, k: int, n: int, which: str, proj
                        compute_kernel_config=module.compute_config, dtype=dtype)
 
 
-def read_rows(module, residual_rows, layout: int | None = None, projections: str | None = None):
+def defaults() -> dict:
+    """The switches' bit-keeping values (gr.SWITCHES' first): the reference a variant is measured against."""
+    return {key.lower(): values[0] for key, values in SWITCHES.items()}
+
+
+def read_rows(module, residual_rows, layout: int | None = None, projections: str | None = None, partials: str | None = None):
     """The hook's read: (block [1, 1, rows, 640] BF16, state(residual, inj [1, 1, rows, 32] fp32)). The demo's all-gathers are its
     own calls (demo ttnn/gr.py:782-787, :874-879, :905, :983-988); the projections per `projections` (PROJECTION unless named).
     `layout`: LAYOUT unless named (slab_check's comparisons)."""
@@ -302,8 +319,11 @@ def read_rows(module, residual_rows, layout: int | None = None, projections: str
     _not_captured(ttnn, "read_rows")
     layout = LAYOUT if layout is None else layout
     projections = PROJECTION if projections is None else projections
+    partials = PARTIALS if partials is None else partials
     if projections not in PROJECTIONS:
         raise ValueError(f"slab.gr: projections {projections!r} is not one of {PROJECTIONS}")
+    if partials not in SWITCHES["PARTIALS"]:
+        raise ValueError(f"slab.gr: partials {partials!r}: one of {SWITCHES}")
     from models.demos.blackhole.qwen38_flash_next.ttnn.gr import Qwen38TTNNGatedResidualState
     dram = ttnn.DRAM_MEMORY_CONFIG
     rows = int(residual_rows.shape[2])
@@ -318,9 +338,12 @@ def read_rows(module, residual_rows, layout: int | None = None, projections: str
     ttnn.deallocate(gathered)
     partial = project(ttnn, module, n, module.weights.down_inject, rows, B * HL, PW, "down", projections, dtype=ttnn.float32)
     ttnn.deallocate(n)
-    parts = ttnn.all_gather(partial, dim=0, cluster_axis=1, memory_config=dram)
+    if partials == "allreduce":
+        parts = ttnn.all_reduce(partial, cluster_axis=1, memory_config=dram)       # [1, 1, rows, 384] fp32, the same on every chip
+    else:
+        parts = ttnn.all_gather(partial, dim=0, cluster_axis=1, memory_config=dram)
     ttnn.deallocate(partial)
-    low, inj = g.mid(parts)
+    low, inj = g.mid(parts, summed=partials == "allreduce")
     ttnn.deallocate(parts)
     up = project(ttnn, module, low, module.weights.up, rows, PW, B * HL, "up", projections)
     ttnn.deallocate(low)
