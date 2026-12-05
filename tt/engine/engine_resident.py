@@ -33,6 +33,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+import engine_fabric  # (tt/engine: the fabric the engine opens, RESIDENT_FABRIC_RING)
+
 # demo: the demo's own decode; resident: the resident engine decodes (R6); resident-idle: the resident is built and captured as for `resident` but
 # unused (the replay and every request run on the demo's decode): the first bring-up step of docs/tt/resident-r6-handoff.md 8.7
 DECODE_MODES = ("demo", "resident", "resident-idle", "resident-mtp")
@@ -73,7 +75,7 @@ def default_kcb_kb(mode: str) -> int:
     return MTP_KCB_KB if mode == "resident-mtp" else DEFAULT_KCB_KB
 
 
-def resident_env(kcb_kb: int = DEFAULT_KCB_KB, environ=None, mode: str = "resident") -> dict[str, str]:
+def resident_env(kcb_kb: int = DEFAULT_KCB_KB, environ=None, mode: str = "resident", fabric: str = "line") -> dict[str, str]:
     """The variables of `--decode resident`, the sizes from one N: the resident reads RESIDENT_KCB_EXTRA_KB at import and checks the L1 allocator
     base against it (qwen36_resident/common.py, tests/e0_bringup.py:44-52); the demo opens the mesh with QWEN38_WORKER_L1_SIZE (patch 0011).
     RESIDENT_QSA_INPLACE=1: the resident's QSA layers read and write the demo's caches in place (qwen36_resident/model.py:158-161, read at
@@ -82,7 +84,8 @@ def resident_env(kcb_kb: int = DEFAULT_KCB_KB, environ=None, mode: str = "reside
     over the 4 chips past 8,192 complete blocks (32K positions; the same block lists, 0.74 / 1.41 ms a step less at 131K / 262K); the one
     switch a run may set itself: "0" in `environ` (default os.environ: a run-config's env) keeps it off, for the split-on / split-off A/B
     (tt/resident/r6_cs_ab.py). resident-mtp: the split off (the 2-row verify step has no chip-split yet: model.py refuses it past 8,192
-    blocks)."""
+    blocks). RESIDENT_FABRIC_RING: "1" exactly when the engine opens the ring (`--fabric ring`, tt/engine/engine_fabric.py): the hubs then route
+    over all four chips (mlp_hub.cpp kRing), "0" on the line."""
     if isinstance(kcb_kb, bool) or type(kcb_kb) is not int or not 0 <= kcb_kb <= MAX_KCB_KB:
         raise ResidentConfigError(f"the resident's extra kernel config KB must be an int in 0..{MAX_KCB_KB}, got {kcb_kb!r}")
     return {
@@ -95,13 +98,14 @@ def resident_env(kcb_kb: int = DEFAULT_KCB_KB, environ=None, mode: str = "reside
         "RESIDENT_QSA_DEBUG": "0",
         "RESIDENT_QSA_CHIPSPLIT": "0" if mode == "resident-mtp" or (os.environ if environ is None else environ).get("RESIDENT_QSA_CHIPSPLIT") == "0"
         else "1",
+        **engine_fabric.resident_ring_env(fabric),
     }
 
 
-def apply_resident_env(environ, kcb_kb: int = DEFAULT_KCB_KB, mode: str = "resident") -> dict[str, str]:
+def apply_resident_env(environ, kcb_kb: int = DEFAULT_KCB_KB, mode: str = "resident", fabric: str = "line") -> dict[str, str]:
     """Sets resident_env(kcb_kb) in `environ`. A value already there that differs (a run-config's env, a shell) is refused: the two engines must
     agree on one N, and a stale worker L1 would only show as a failed base check after minutes of loading."""
-    want = resident_env(kcb_kb, environ, mode)
+    want = resident_env(kcb_kb, environ, mode, fabric)
     clash = {k: environ[k] for k, v in want.items() if environ.get(k) not in (None, "", v)}
     if clash:
         raise ResidentConfigError(f"--decode {mode} sets {want}; the environment already holds {clash}")

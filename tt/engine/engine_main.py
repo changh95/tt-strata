@@ -17,6 +17,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent / "tools"))
 
+import engine_fabric  # noqa: E402
 import host_profiles as H  # noqa: E402
 import paths  # noqa: E402
 
@@ -88,6 +89,10 @@ def build_parser() -> argparse.ArgumentParser:
                         "kernel (tt/slab/qsa.py; P1 RP3a, docs/tt/prefill-rp3-qsa.md) through the demo's hook (needs tt/patches/p1-slab-qsa and "
                         "--prefill-slab)")
     d.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own, next to the demo's hardware_profiles.py)")
+    d.add_argument("--fabric", choices=engine_fabric.FABRICS, default="line",
+                   help="line: FABRIC_1D over three of the four links (the demo's own open); ring: FABRIC_1D_RING with "
+                        "tt/serve/ring-1x4-2links.textproto on a build with tt/patches/p1-fabric-ring, the demo's all-gathers and the resident's hubs "
+                        "over all four links (tt/engine/engine_fabric.py)")
     d.add_argument("--score", help="instead of serving: teacher-force the items of this file (quality set or JSONL, see tt/ref/ref_a.py) and write the quality TSV")
     d.add_argument("--score-out", help="TSV path for --score (Ref A's format: tools/quant_quality.py compare reads it)")
     d.add_argument("--score-max-tokens", type=int, help="cut every item to this many tokens")
@@ -165,7 +170,14 @@ def demo_environment(ns: argparse.Namespace) -> None:
     cache_root = Path(ns.cache_root or paths.CACHE_ROOT)
     ns.cache_root = str(cache_root)                           # the device runtime reads the same value
     run_dir = cache_root / "runs" / f"engine-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
-    e = demo_env.env(cache_root, run_dir, profile, mesh_descriptor=Path(ns.mesh_descriptor) if ns.mesh_descriptor else None)
+    fabric = engine_fabric.mode(ns)
+    try:
+        descriptor = engine_fabric.mesh_descriptor(fabric, getattr(ns, "mesh_descriptor", None))
+    except engine_fabric.FabricConfigError as err:
+        raise SystemExit(f"strata-tt-engine: {err}") from None
+    e = demo_env.env(cache_root, run_dir, profile, mesh_descriptor=Path(descriptor) if descriptor else None)
+    if fabric == "ring" and (why := engine_fabric.ring_built(Path(e["TT_METAL_HOME"]))):
+        raise SystemExit(f"strata-tt-engine: --fabric ring needs a tt-metal build with tt/patches/p1-fabric-ring: {why}")
     for k, v in e.items():
         if k != "PYTHONPATH":
             os.environ.setdefault(k, v)
@@ -195,7 +207,7 @@ def demo_environment(ns: argparse.Namespace) -> None:
     if getattr(ns, "decode", "demo") in ("resident", "resident-idle", "resident-mtp"):
         import engine_resident
         try:
-            engine_resident.apply_resident_env(os.environ, ns.resident_kcb_kb, ns.decode)
+            engine_resident.apply_resident_env(os.environ, ns.resident_kcb_kb, ns.decode, fabric=fabric)
         except engine_resident.ResidentConfigError as err:
             raise SystemExit(f"strata-tt-engine: {err}") from None
 

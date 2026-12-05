@@ -21,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 
+import engine_fabric
 import engine_resident
 from engine_backend import GenRequest, GenResult, Hooks, Sampling
 
@@ -323,7 +324,8 @@ class DeviceRuntime:
         resident_cls = None
         mode = decode_mode(ns)
         if engine_resident.builds_resident(mode):                                     # after the environment (engine_main.demo_environment): the resident reads it at import
-            want = engine_resident.resident_env(getattr(ns, "resident_kcb_kb", None) or engine_resident.default_kcb_kb(mode), mode=mode)
+            want = engine_resident.resident_env(getattr(ns, "resident_kcb_kb", None) or engine_resident.default_kcb_kb(mode), mode=mode,
+                                                fabric=engine_fabric.mode(ns))
             if any(os.environ.get(k) != v for k, v in want.items()):
                 raise DemoStartupError(f"--decode {mode} needs {want} in the environment before ttnn is imported (engine_main.demo_environment)")
             resident_cls = engine_resident.load_resident_class(mode=mode)
@@ -364,10 +366,19 @@ class DeviceRuntime:
 
         mesh = chain = session = flow = None
         fabric_enabled = False
+        fabric = engine_fabric.mode(ns)
         built: dict = {}                                                              # {"resident": r} once the warm hook built it (the error path closes it)
         try:
-            mesh, _topology = sess_mod.open_partition_b_mesh(marker, hp, command_queues=opts["command_queues"])
+            # --fabric ring: FABRIC_1D_RING set first and the demo's open swapped to it; its own route check then reads the ring's embedding
+            # against `hp` (tt/engine/engine_fabric.py). From here the close path disables the fabric
+            fabric_enabled = fabric == "ring"
+            saved_fabric = engine_fabric.preset(ttnn, sess_mod, fabric)
+            try:
+                mesh, _topology = sess_mod.open_partition_b_mesh(marker, hp, command_queues=opts["command_queues"])
+            finally:
+                engine_fabric.restore(sess_mod, saved_fabric)
             fabric_enabled = True
+            engine_fabric.require_wrap(ttnn, mesh, fabric)                                # (ring: the 3-0 wrap must be in the fabric's graph)
             chain = construct_with_resident(sess_mod, prepared, mesh, marker=marker, chain_opts=opts["chain"], resident_cls=resident_cls, pack=pack, mtp=mode == "resident-mtp",
                                             log=log, built=built)
             if chain.allocated_context != ns.allocated_context:
@@ -403,7 +414,7 @@ class DeviceRuntime:
         summary = f"{sum(1 for p in replay['prompts'] if p.get('divergence_index') is None)}/{len(replay['prompts'])} records identical"
         replay = dict(replay, summary=summary)
         info = {"profile": ns.hardware_profile, "weights": source or "checkpoint", "tt_metal": paths.TT_METAL.name, "replay": "pass" if replay["gate_pass"] else "FAIL",
-                "replay_records": summary, **prefill_moe_info(), **prefill_qsa_info()}
+                "replay_records": summary, **prefill_moe_info(), **prefill_qsa_info(), **engine_fabric.info(ttnn, fabric, os.environ)}
         if resident_cls is not None:
             info.update(engine_resident.info_pairs(getattr(ns, "resident_kcb_kb", None) or engine_resident.default_kcb_kb(mode), os.environ,
                                                    getattr(built["resident"], "info", None), decode=mode))

@@ -9,6 +9,8 @@ program.cpp:555-592), and the loadable sections are summed per processor (tt-met
     TT_VISIBLE_DEVICES= python -m kernel_size --program fed --kcb 40 [--groups all] [--alt-kernels DIR] [--out F.json]
     TT_VISIBLE_DEVICES= python -m kernel_size --program r6 --kcb 32 | --program tpot --kcb 48 --rows 1,2 --timeline both --context 33792
     TT_VISIBLE_DEVICES= python -m kernel_size --program timing --kcb 48 --rows 2 --mlp r1 --timeline on
+    ... [--fabric ring]   (the engine's --fabric ring: the hubs' ring mode, RESIDENT_FABRIC_RING=1, mlp_hub.cpp kRing, and their wrap
+                           connections; tt/engine/engine_fabric.py)
 
 --program fed (P1 R7, calibrated on the device's TT_FATAL): the engine's resident-mtp pair (r7_engine.fed_pair, the engine's environment,
 engine_resident.resident_env) on the fake mesh, and every chip's program sized as tt-metal sizes it before a launch (program.cpp:3794-3874):
@@ -466,6 +468,20 @@ def timing_fake(mesh, variants: list, layers: int, mlp: str) -> dict:
     return out
 
 
+def program_env(program: str, kcb: int, fabric: str = "line") -> dict:
+    """The environment a --program model is built in (before the resident is imported: model.py reads it at import). fed / r6: the engine's
+    (engine_resident.resident_env for --decode resident-mtp / resident with the engine's --fabric); tpot and timing: the lead's tpot and timing
+    runs' (probes/p1/ring2/ring-phase2a.sh BASE), their hubs on the ring with --fabric ring (RESIDENT_FABRIC_RING, as e0_bringup.open_mesh opens)"""
+    sys.path.insert(0, str(HERE.parent / "engine"))
+    import engine_resident
+    if program in ("fed", "r6"):
+        env = engine_resident.resident_env(kcb, {}, mode="resident-mtp" if program == "fed" else "resident", fabric=fabric)
+    else:
+        env = dict(RESIDENT_MODEL="flashnext", RESIDENT_QSA_INPLACE="1", RESIDENT_SIZE_OS="0", RESIDENT_GDN_TS="1", RESIDENT_QSA_DEBUG="0",
+                   RESIDENT_FABRIC_RING="1" if fabric == "ring" else "0")
+    return dict(env, RESIDENT_KCB_EXTRA_KB=str(kcb))
+
+
 def program_main(ns) -> int:
     """--program fed | r6 | tpot | timing: every chip's program of the engine's resident-mtp pair, of its R6 model, of r2_check tpot's
     model or of r2_check timing's skeleton (--rows, --timeline; timing: --mlp), against the kernel config buffer at --kcb"""
@@ -476,14 +492,7 @@ def program_main(ns) -> int:
     if ns.desc:  # (the programs described by an earlier run: no model build)
         progs = json.loads(Path(ns.desc).read_text())
     else:
-        sys.path.insert(0, str(HERE.parent / "engine"))
-        import engine_resident
-        if ns.program in ("fed", "r6"):  # (the engine's environment: --decode resident-mtp / resident)
-            os.environ.update(engine_resident.resident_env(ns.kcb, {}, mode="resident-mtp" if ns.program == "fed" else "resident"))
-        else:  # (tpot, timing: the environment of the lead's tpot and timing runs, probes/p1/ring2/ring-phase2a.sh BASE)
-            os.environ.update(RESIDENT_MODEL="flashnext", RESIDENT_QSA_INPLACE="1", RESIDENT_SIZE_OS="0", RESIDENT_GDN_TS="1",
-                              RESIDENT_QSA_DEBUG="0", RESIDENT_FABRIC_RING="0")
-        os.environ["RESIDENT_KCB_EXTRA_KB"] = str(ns.kcb)
+        os.environ.update(program_env(ns.program, ns.kcb, getattr(ns, "fabric", "line")))
         import r2_check
         import fake_mesh
         r2_check.cpu_quantize_everywhere()
@@ -518,7 +527,7 @@ def program_main(ns) -> int:
                     return build_cached(k, work, cache)
                 r = program_size(desc, text_of, text_groups)
                 r.update(model=name, chip=chip, kernels=str(tree or Path(desc["kernels"][0]["src"]).parent), kcb=ns.kcb, budget=budget,
-                         margin=budget - r["total"])
+                         margin=budget - r["total"], fabric=getattr(ns, "fabric", "line"))
                 rows.append(r)
                 print("program-size " + json.dumps({k: v for k, v in r.items() if k != "text_group"}), flush=True)
                 print("  text group " + json.dumps(r["text_group"]), flush=True)
@@ -553,6 +562,9 @@ def main(argv=None) -> int:
         ap.add_argument("--desc", help="the programs.json of an earlier run (its model build skipped)")
         ap.add_argument("--models", help="only these models (main, draft; default both)")
         ap.add_argument("--chips", help="only these chips (default all)")
+        ap.add_argument("--fabric", choices=("line", "ring"), default="line",
+                        help="the engine's --fabric (tt/engine/engine_fabric.py): ring builds the hubs' ring mode (RESIDENT_FABRIC_RING=1, "
+                             "mlp_hub.cpp kRing) and their wrap connections; with --desc the programs are the earlier run's")
         ap.add_argument("--out")
         return program_main(ap.parse_args(argv))
     import r2_check

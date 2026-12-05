@@ -143,8 +143,9 @@ def test_one_n_gives_the_kernel_config_buffer_and_the_worker_l1(monkeypatch):
     e = R.resident_env(48)
     assert e == {"QWEN38_PREFILL_HANDOFF": "external", "RESIDENT_MODEL": "flashnext", "RESIDENT_KCB_EXTRA_KB": "48",
                  "QWEN38_WORKER_L1_SIZE": str(1_460_288 - 48 * 1024), "RESIDENT_QSA_INPLACE": "1",
-                 "RESIDENT_SIZE_OS": "0", "RESIDENT_QSA_DEBUG": "0", "RESIDENT_QSA_CHIPSPLIT": "1"}
+                 "RESIDENT_SIZE_OS": "0", "RESIDENT_QSA_DEBUG": "0", "RESIDENT_QSA_CHIPSPLIT": "1", "RESIDENT_FABRIC_RING": "0"}
     assert e["QWEN38_WORKER_L1_SIZE"] == "1411136"
+    assert R.resident_env(48, fabric="ring") == dict(e, RESIDENT_FABRIC_RING="1")         # the hubs over the ring with --fabric ring
     assert R.resident_env(0)["QWEN38_WORKER_L1_SIZE"] == "1460288"
     assert all(int(R.resident_env(n)["QWEN38_WORKER_L1_SIZE"]) % 64 == 0 for n in range(0, 257, 8))    # the demo's switch wants a multiple of 64
     for bad in (-1, 257, 4.0, True, "48"):

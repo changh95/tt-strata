@@ -247,6 +247,73 @@ def test_a_wrong_environment_is_refused_before_the_resident_is_imported(monkeypa
         D.DemoBackend(_ns(tmp_path, "resident")).start(lambda m: None)
 
 
+# ---- --fabric ring (tt/engine/engine_fabric.py): the open's preset, the demo's open on the ring's config, the wrap check, INFO ---------------
+def _fake_ring(monkeypatch, tmp_path, wired=True):
+    """_fake_demo plus the ring: the fake ttnn sets configs by keyword, the fake session module holds the demo's FABRIC_CONFIG and its open
+    records the config it ran with; the wrap check answers `wired`."""
+    import engine_fabric as F
+    _fake_demo(monkeypatch, tmp_path)
+    ttnn = sys.modules["ttnn"]
+    ttnn.FabricConfig = SimpleNamespace(DISABLED=0, FABRIC_1D="FABRIC_1D", FABRIC_1D_RING="FABRIC_1D_RING")
+    ttnn.set_fabric_config = lambda config=None, **kw: EVENTS.append("fabric.off" if config == 0 else ("fabric.set", config, kw.get("reliability_mode")))
+    sess = D.importlib.import_module(D.PKG + ".tools.qwen38_chat_session")
+    demo_cfg = {"config": "FABRIC_1D", "reliability_mode": "STRICT_INIT", "fabric_tensix_config": "DISABLED"}
+    monkeypatch.setattr(sess, "FABRIC_CONFIG", demo_cfg, raising=False)
+    mesh = SimpleNamespace(disable_and_clear_program_cache=lambda: EVENTS.append("cache.clear"))
+    monkeypatch.setattr(sess, "open_partition_b_mesh",
+                        lambda marker, hp, command_queues: (EVENTS.append(("open", sess.FABRIC_CONFIG["config"])), (mesh, {}))[1])
+    monkeypatch.setattr(F, "wrap_wired", lambda ttnn_, mesh_, n=4: EVENTS.append("wrap.check") or wired)
+    for k, v in R.resident_env(48, fabric="ring").items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setenv("TT_MESH_GRAPH_DESC_PATH", str(F.RING_DESCRIPTOR))
+    return sess, demo_cfg
+
+
+def test_the_ring_opens_on_its_config_and_says_so(monkeypatch, tmp_path):
+    sess, demo_cfg = _fake_ring(monkeypatch, tmp_path)
+    ns = _ns(tmp_path, "resident")
+    ns.fabric = "ring"
+    h = _serve(ns, [f"GEN 4 {','.join(map(str, PROMPT))}"])
+    assert h.finish() == 0
+    info = next(l for l in h.lines() if l.startswith("INFO ") and " backend=" in l).split()
+    assert "fabric=FABRIC_1D_RING" in info and "mesh_descriptor=ring-1x4-2links.textproto" in info and "replay=pass" in info
+    first = EVENTS.index(("fabric.set", "FABRIC_1D_RING", "STRICT_INIT"))            # the ring set before the open, the demo's other keys kept
+    assert EVENTS[first + 1] == ("open", "FABRIC_1D_RING") and EVENTS[first + 2] == "wrap.check"
+    assert sess.FABRIC_CONFIG is demo_cfg                                            # the demo's own dict back after the open
+    assert EVENTS[-1] == "fabric.off" and "mesh.close" in EVENTS
+
+
+def test_a_ring_without_the_wrap_is_refused_and_closed(monkeypatch, tmp_path):
+    import engine_fabric as F
+    sess, demo_cfg = _fake_ring(monkeypatch, tmp_path, wired=False)
+    ns = _ns(tmp_path, "resident")
+    ns.fabric = "ring"
+    with pytest.raises(F.FabricConfigError, match="not neighbours"):
+        D.DemoBackend(ns).start(lambda m: None)
+    assert "demo.warm" not in EVENTS and EVENTS[-2:] == ["mesh.close", "fabric.off"] and sess.FABRIC_CONFIG is demo_cfg
+
+
+def test_the_line_sets_no_fabric_of_its_own(monkeypatch, tmp_path):
+    sess, demo_cfg = _fake_ring(monkeypatch, tmp_path)
+    for k, v in R.resident_env(48).items():                                          # (the line's RESIDENT_FABRIC_RING=0)
+        monkeypatch.setenv(k, v)
+    h = _serve(_ns(tmp_path, "resident"), [f"GEN 2 {','.join(map(str, PROMPT))}"])   # (no `fabric` in the namespace: the line)
+    assert h.finish() == 0
+    info = next(l for l in h.lines() if l.startswith("INFO ") and " backend=" in l).split()
+    assert "fabric=FABRIC_1D" in info and not any(isinstance(e, tuple) and e[0] == "fabric.set" for e in EVENTS)
+    assert ("open", "FABRIC_1D") in EVENTS and "wrap.check" not in EVENTS
+
+
+def test_the_ring_needs_the_residents_ring_variable(monkeypatch, tmp_path):
+    _fake_ring(monkeypatch, tmp_path)
+    monkeypatch.setenv("RESIDENT_FABRIC_RING", "0")
+    ns = _ns(tmp_path, "resident")
+    ns.fabric = "ring"
+    with pytest.raises(D.DemoStartupError, match="RESIDENT_FABRIC_RING"):
+        D.DemoBackend(ns).start(lambda m: None)
+    assert not any(isinstance(e, tuple) and e[0] == "fabric.set" for e in EVENTS)
+
+
 # ---- tt/tools/r6_check.py's hand-off check (check 2), on the fakes ----------------------------------------------------------------------------
 def test_r6_check_compares_images_bit_for_bit():
     torch = pytest.importorskip("torch")

@@ -136,3 +136,20 @@ def test_the_engines_build_their_models_through_the_sizing_helpers():
     build = lambda f: re.split(r"\n    def ", (root / f).read_text().split("    def _build", 1)[1], maxsplit=1)[0]  # noqa: E731 (its body)
     assert "fed_pair(" in build("r7_engine.py") and "ResidentModel(" not in build("r7_engine.py")
     assert "r6_model(" in build("r6_engine.py") and "ResidentModel(" not in build("r6_engine.py")
+
+
+def test_the_programs_environment_follows_the_engines_fabric():
+    """--program fed / r6 build in the engine's environment (engine_resident.resident_env) with its --fabric, tpot in the lead's tpot runs'
+    one; --fabric ring turns the hubs' ring mode on (RESIDENT_FABRIC_RING=1: mlp_hub.cpp kRing and the wrap connections, model.py)"""
+    import kernel_size as K
+    import engine_resident as R
+    fed = K.program_env("fed", 40)
+    assert fed == dict(R.resident_env(40, {}, mode="resident-mtp"), RESIDENT_KCB_EXTRA_KB="40") and fed["RESIDENT_FABRIC_RING"] == "0"
+    assert K.program_env("fed", 40, "ring") == dict(fed, RESIDENT_FABRIC_RING="1")
+    assert K.program_env("r6", 32, "ring")["RESIDENT_FABRIC_RING"] == "1" and K.program_env("r6", 32)["RESIDENT_KCB_EXTRA_KB"] == "32"
+    tpot = K.program_env("tpot", 48)
+    assert tpot["RESIDENT_FABRIC_RING"] == "0" and tpot["RESIDENT_GDN_TS"] == "1" and tpot["RESIDENT_KCB_EXTRA_KB"] == "48"
+    assert K.program_env("tpot", 48, "ring") == dict(tpot, RESIDENT_FABRIC_RING="1")
+    assert K.program_env("timing", 48) == tpot and K.program_env("timing", 48, "ring") == dict(tpot, RESIDENT_FABRIC_RING="1")
+    with pytest.raises(SystemExit):
+        K.main(["--program", "fed", "--fabric", "torus"])
