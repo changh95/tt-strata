@@ -50,6 +50,29 @@ CONFIG_BUFFER = 70688                       # Blackhole: MEM_MAP_END 41888 (dev_
 CONFIG_BUFFER += int(os.environ.get("RESIDENT_KCB_EXTRA_KB", "0")) * 1024  # (the mesh opened with N KB less worker L1: common.py)
 NON_TEXT = 928 + 256 + 1024                 # the D1 TT_FATAL's runtime args, semaphores, CB configs (the streamer cores, 2026-12-02)
 KCB_BASE = 70688                            # the kernel config buffer at KCB 0 (KCB 40: 111,648 B, smoke-r7spl-mtp's TT_FATAL)
+# The resident's persistent L1 against the prefill's programs (docs/tt/moe-balance-plan.md §10). Main's l1_pack arena is 67,264 B
+# (16,816 words) a model. Measured with a balloon of N KB more persistent L1 after the resident's build (probes/p1/l1edge-v4, queue209,
+# the d20 balloon): the serving config (--prefill-ple every) starts with 32 KB and clashes at 40 KB, 832 B short in our slab QSA hook's
+# program (tt/slab/qsa.py:176; the shortfall grows 1:1 with N up to 64 KB), so its edge is 40,128 B; the demo-PLE config (resident-mtp
+# with the demo's prefill) clashes at 40 KB 2,112 B short in the demo's PLE gate (ple.py:1422; d17's +37.6 KB arena failed there): 38,848
+# B. A change may add PERSISTENT_L1_BUDGET = the serving edge less max(8 KB, 20%); tt/tests/test_resident_l1.py fails past it, and
+# --program fed / r6 print each model's arena against it.
+ARENA_MAIN_BYTES = 67264
+L1_EDGE_EVERY, L1_EDGE_DEMO_PLE = 40128, 38848
+PERSISTENT_L1_BUDGET = L1_EDGE_EVERY - max(8192, L1_EDGE_EVERY // 5)   # 31,936
+
+
+def persistent_l1(model) -> int | None:
+    """a model's l1_pack arena, bytes a bank (None without the arena)"""
+    t = getattr(model, "arena_t", None)
+    return None if t is None else int(t.shape[-1]) * 4
+
+
+def persistent_l1_line(name: str, arena: int) -> str:
+    grow = arena - ARENA_MAIN_BYTES
+    over = " OVER the budget (tt/tests/test_resident_l1.py)" if grow > PERSISTENT_L1_BUDGET else ""
+    return (f"persistent-L1 {name}: arena {arena:,} B a bank, main's {ARENA_MAIN_BYTES:,} {grow:+,} B; budget {PERSISTENT_L1_BUDGET:,} B "
+            f"(the serving edge {L1_EDGE_EVERY:,} less max(8 KB, 20%); demo-PLE edge {L1_EDGE_DEMO_PLE:,}; moe-balance-plan.md §10){over}")
 L1_ALIGN = 16                               # Blackhole's L1 alignment (bh_hal.cpp:384, noc_parameters.h:375-387)
 
 COMMON = ("-std=c++17 -ftt-nttp -ftt-constinit -ftt-consteval -ftt-no-dyninit -flto=1 -flto-partition=one -ffast-math "
@@ -498,18 +521,25 @@ def program_main(ns) -> int:
         r2_check.cpu_quantize_everywhere()
         log = lambda m: print(m, flush=True)  # noqa: E731
         desc = lambda m: [describe(p) for mpd in m.mesh_pds for p in mpd.programs]  # noqa: E731
+        arenas = {}  # (fed, r6: each model's l1_pack arena, the persistent L1: persistent_l1_line)
         with fake_mesh.fake_ttnn(ns.grid_x) as mesh:
             if ns.program == "fed":
                 main_, draft = fed_pair_fake(mesh, ns.context, ns.layers, ns.pack, ns.tier, log=log)
                 progs = {"main": desc(main_), "draft": desc(draft)}
+                arenas = {"main": persistent_l1(main_), "draft": persistent_l1(draft)}
             elif ns.program == "r6":
-                progs = {"main": desc(r6_fake(mesh, ns.context, ns.layers, ns.pack, ns.tier, log=log))}
+                r6m = r6_fake(mesh, ns.context, ns.layers, ns.pack, ns.tier, log=log)
+                progs = {"main": desc(r6m)}
+                arenas = {"main": persistent_l1(r6m)}
             elif ns.program == "tpot":
                 variants = tpot_variants(ns.rows, ns.timeline)
                 progs = {k: desc(m) for k, m in tpot_fake(mesh, variants, ns.layers, ns.pack, ns.tier, ns.context).items()}
             else:
                 variants = tpot_variants(ns.rows, ns.timeline)
                 progs = {k: desc(m) for k, m in timing_fake(mesh, variants, ns.layers, ns.mlp).items()}
+        for name, arena in arenas.items():
+            if arena is not None:
+                print(persistent_l1_line(name, arena), flush=True)
         work.mkdir(parents=True, exist_ok=True)
         (work / "programs.json").write_text(json.dumps(progs))
         print(f"program-size: the programs described in {work / 'programs.json'} (--desc)", flush=True)

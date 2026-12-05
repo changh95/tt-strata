@@ -203,10 +203,18 @@ measured on T2's PCIe links when DeepSeek starts.
   program.cpp:2677-2684, "clash with L1 buffers"). So the column split's new decode buffers (the partials, the activations) are per-core
   CBs of the streamer programs, not arena slots; every step that changes the resident's L1 shows the resident L1 report before and
   after, and runs resident-mtp's demo-prefill startup and the slab forms before its records.
-  - **The edge:** with main's arena (67,264 B a model, 16,816 words) that op's lowest buffer sits ~21.8 KB above the CB region (d17's
-    37,568 B more put it 15,808 B inside). That is all the persistent L1 a resident change may add while any served path reaches the
-    op. `tt/tests/test_resident_l1.py` (d17b) fails above +8 KB; `kernel_size --program fed | r6` prints the growth and what is left
-    (`persistent-L1` lines).
+  - **The edge, measured** (probes/p1/l1edge-v4, queue209: N KB more persistent L1 after the resident's build — the d20 balloon,
+    which lowers the bottom of persistent L1 as a bigger arena does — bisected over engine starts, each clash named by program and
+    frames). The allocator places buffers top-down around holes, so the lowest buffer moves in steps, not 1:1 with N (an estimate of
+    21.8 KB from d17's shortfall was wrong):
+    - the serving config (`--prefill-ple every`): starts with 32 KB, clashes at 40 KB 832 B short — edge 40,128 B. The binding program
+      is our slab QSA hook (tt/slab/qsa.py:176, CB region to 1,223,360; short 9,024 B at 48 KB, 25,408 at 64); at 128 KB the slab MoE
+      (A) too. With `every` the demo's PLE gate no longer binds;
+    - the demo-PLE config (resident-mtp with the demo's prefill): starts with 36 KB, clashes at 40 KB 2,112 B short in the PLE gate
+      (ple.py:1422; 1420 at 64 KB) — edge 38,848 B; d17's +37.6 KB arena failed there, which validates the method.
+    - The budget for persistent L1 a change may add: the serving edge less max(8 KB, 20%) = 31,936 B. `tt/tests/test_resident_l1.py`
+      fails past it; `kernel_size --program fed | r6` prints each model's arena against it (`persistent-L1` lines). A new or bigger
+      prefill program brings its own margin: rerun the balloon bisection with its diff and switch on, and keep the edge at 8 KB or more.
   - **Which paths reach that op** (the demo's PLE gate, ple.py:1405-1446: three token-major fp32 tensors in L1 at :1417-1420, on 128
     rows a block):
     - `_inject_ple_slab`'s 16 blocks of 128 rows (layer.py:1342-1370) when the slab PLE hook is off: `--prefill-ple demo`, which is
@@ -216,10 +224,9 @@ measured on T2's PCIe links when DeepSeek starts.
       long_chunks=True: engine_demo.py:80; 2-3 long chunks a prompt in the 4K / 32K profiles). `--prefill-ple every` (ac4c538c, opt-in)
       sends them to `slab.ple:inject_chunk`, which keeps everything in DRAM.
     - Not served: the demo's lanes, decode and MTP verify paths (layer.py:1724, ple.py:1841, mtp_v2.py:1095); the resident decodes.
-    Item (c) and the every-form drop-in replace the MoE of these forms, not their PLE. With `--prefill-ple every` no path of the
-    serving config reaches the op, and the edge moves to the next L1 user (today's slab MoE A at ~1.15 MB of CBs, A' at ~0.73 MB plus
-    the x shard, or the resident's own CB room: ~370 KB, ~330 KB with d17b's CB 38), measured with a persistent-L1 balloon (the
-    resident engines' RESIDENT_L1_BALLOON_KB, bisected on the device; pending). `--prefill-ple demo` keeps the 21.8 KB edge.
+    Item (c) and the every-form drop-in replace the MoE of these forms, not their PLE. With `--prefill-ple every` (serving since round
+    2) no path of the serving config reaches the op; the edge above is then our slab QSA program's, and `--prefill-ple demo` keeps the
+    PLE gate's.
 - **The demo's own small forms on the column-split tensors** (prefill2, 2026-12-05): the demo's decode, verifier and lane MoE forms (below
   32 rows) keep moe_compute under the slab hook's chunk switch (tt/patches/p1-slab-moe 0002). With the resident decode they serve
   nothing, but they still run in the demo's warm passes and captures on the column-split tensors, with wrong values. So item e refuses
