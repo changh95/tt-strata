@@ -219,6 +219,8 @@ SEM_ROUTE_W, CB_MOE_RECW = 14, 59
 # R3: a MoE core's expert blocks in flight beyond the retiring one (streamer_common.hpp kMoeInFlight; the static stream keeps 2), and
 # slice 3's bank priority (kMoeBankPriority: the bank's other cores hold their prefetch while its MoE core streams the routed experts)
 MOE_INFLIGHT = int(os.environ.get("RESIDENT_MOE_INFLIGHT", "4"))
+# (P1 MoE-balance probe, timing only: each record entry an expert's quarter, streamer_common.hpp kMoeSlice; r2_check timing --loads slice:n)
+MOE_SLICE = os.environ.get("RESIDENT_MOE_SLICE", "0") == "1"
 # tt-strata P1 R2 (hc=, streamer_common.hpp kHc): the hyper-connections, layout A. Per chip: the DJ entry [20 K tiles, 48 unit columns:
 # the DJ round's rows layout, hc_dj_units], unit u on streamer hc_unit_streamer(u); the up entry [10 K tiles (rows in hc_up_k_order), 80
 # columns 4 j + b], hidden tile j on streamer HC_UP0 + j; the ss streamers (branch b on hc_ss_streamer(b)), the zero streamer (the gather
@@ -2872,6 +2874,7 @@ class ResidentModel:
                 ("sem_rpart", SEM_RPART),
                 ("sem_route_w", SEM_ROUTE_W),
                 ("moe_inflight", MOE_INFLIGHT),
+                ("moe_slice", int(MOE_SLICE)),
                 ("moe_bank_priority", int(MOE_BANK_PRIORITY)),
                 ("sem_moe", SEM_MOE),
             ]

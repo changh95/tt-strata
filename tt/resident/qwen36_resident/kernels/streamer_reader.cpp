@@ -742,6 +742,16 @@ void kernel_main() {
             }
             for (uint32_t k = 0; k < n; k++) {
                 const uint32_t base = w01 + moe_rec[l * kMoeRecWords + kRecIds + k] * kMoeW01Bytes;
+                if constexpr (kMoeSlice) {  // (the probe: an even role 3 blocks, the third from the odd bank on odd entries; odd 2)
+                    const bool even = !(moe_role & 1), far = even && (k & 1);
+                    for (uint32_t b = even ? 0 : 2; b < (even ? (far ? 2 : 3) : 4); b++) {
+                        moe.block(bank_id, base + b * kMoeBlock);
+                    }
+                    if (far) {
+                        moe.block(moe_next, base);
+                    }
+                    continue;
+                }
                 for (uint32_t b = (moe_role & 1) ? 2 : 0; b < 10; b++) {
                     moe.block(bank_id, base + b * kMoeBlock);
                 }
@@ -753,6 +763,12 @@ void kernel_main() {
             for (uint32_t it = 0; it < 3; it++) {
                 for (uint32_t k = 0; k < n; k++) {
                     const uint32_t base = w2 + moe_rec[l * kMoeRecWords + kRecIds + k] * kMoeW2Bytes;
+                    if constexpr (kMoeSlice) {  // (the probe: one W2 block an entry, in the first iteration)
+                        if (it == 0) {
+                            moe.block(bank_id, base);
+                        }
+                        continue;
+                    }
                     for (uint32_t b = 2 * it; b < (it < 2 ? 2 * it + 2 : 5); b++) {
                         moe.block(bank_id, base + b * kMoeBlock);
                     }

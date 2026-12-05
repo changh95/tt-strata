@@ -836,16 +836,25 @@ __attribute__((noinline)) void moe_w01(uint32_t l, uint32_t n, bool even) {
         pack_reconfig_data_format<true>(cb_moe_aslice);
         pack_block_contiguous_init(cb_moe_aslice);
         tile_regs_acquire();
-        for (uint32_t kb = 0; kb + 1 < 8; kb++) {
-            with_moe_block([&] { custom_mm_block<L, false>(cb_h, cbw, 10 * kb, 0, 0, 10, 4); });
-        }
-        with_moe_block([&] { custom_mm_block<L, true>(cb_h, cbw, 70, 0, 0, 10, 4); });
-        if (even) {
-            custom_mm_block_init_short<false, L>(cb_h, cbw, cb_moe_aslice, 2);
-            for (uint32_t q = 0; q + 1 < 4; q++) {
-                with_moe_block([&] { custom_mm_block<L, false>(cb_h, cbw, 20 * q, 0, 4, 20, 2); });
+        if constexpr (kMoeSlice) {  // (the probe, streamer_common.hpp kMoeSlice: 2 pair blocks, an even role's half block)
+            with_moe_block([&] { custom_mm_block<L, false>(cb_h, cbw, 0, 0, 0, 10, 4); });
+            with_moe_block([&] { custom_mm_block<L, true>(cb_h, cbw, 10, 0, 0, 10, 4); });
+            if (even) {
+                custom_mm_block_init_short<false, L>(cb_h, cbw, cb_moe_aslice, 2);
+                with_moe_block([&] { custom_mm_block<L, true>(cb_h, cbw, 0, 0, 4, 20, 2); });
             }
-            with_moe_block([&] { custom_mm_block<L, true>(cb_h, cbw, 60, 0, 4, 20, 2); });
+        } else {
+            for (uint32_t kb = 0; kb + 1 < 8; kb++) {
+                with_moe_block([&] { custom_mm_block<L, false>(cb_h, cbw, 10 * kb, 0, 0, 10, 4); });
+            }
+            with_moe_block([&] { custom_mm_block<L, true>(cb_h, cbw, 70, 0, 0, 10, 4); });
+            if (even) {
+                custom_mm_block_init_short<false, L>(cb_h, cbw, cb_moe_aslice, 2);
+                for (uint32_t q = 0; q + 1 < 4; q++) {
+                    with_moe_block([&] { custom_mm_block<L, false>(cb_h, cbw, 20 * q, 0, 4, 20, 2); });
+                }
+                with_moe_block([&] { custom_mm_block<L, true>(cb_h, cbw, 60, 0, 4, 20, 2); });
+            }
         }
         silu_tile_init();
         for (uint32_t c = 0; c < cols; c++) {
@@ -906,6 +915,16 @@ __attribute__((noinline)) void moe_w2(uint32_t n, uint32_t out_cb) {
         tile_regs_acquire();
         for (uint32_t k = 0; k < n; k++) {
             const uint32_t a = k * kMoeK;
+            if constexpr (kMoeSlice) {  // (the probe: one block an entry, in the first iteration)
+                if (it == 0) {
+                    if (k + 1 == n && routed_last) {
+                        with_moe_block([&] { custom_mm_block<L, true>(cb_moe_act, cbw, a, 0, 0, 10, 4); });
+                    } else {
+                        with_moe_block([&] { custom_mm_block<L, false>(cb_moe_act, cbw, a, 0, 0, 10, 4); });
+                    }
+                }
+                continue;
+            }
             if (width == 4) {
                 with_moe_block([&] { custom_mm_block<L, false>(cb_moe_act, cbw, a, 0, 0, 10, 4); });
                 if (k + 1 == n && routed_last) {

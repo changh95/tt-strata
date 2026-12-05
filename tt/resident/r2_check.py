@@ -2198,9 +2198,14 @@ def timing_model(mesh, ns, hc_on: bool, kind: str = "shared", lm: int = 0, ple: 
 
 def parse_loads(spec, layers: int):
     """--loads "a,b,c,d": every layer's experts per chip (at most 10 in all), the pattern rotated by one chip a layer (each chip as
-    often the busiest); None / "": fixed_routes' default mix"""
+    often the busiest); None / "": fixed_routes' default mix. P1 MoE-balance probe: "slice:n" — every chip n record entries (n <= 10, the
+    column-split layout's quarters of the step's experts: 10 a row), run with RESIDENT_MOE_SLICE=1 (streamer_common.hpp kMoeSlice)"""
     if not spec:
         return None
+    if spec.startswith("slice:"):
+        n = int(spec.split(":", 1)[1])
+        assert 0 <= n <= 10, f"--loads slice:n, n <= 10 (a chip's record): {spec}"
+        return [[n] * 4 for _ in range(layers)]
     pat = [int(v) for v in spec.split(",")]
     assert len(pat) == 4 and sum(pat) <= 10 and min(pat) >= 0, f"--loads: 4 counts, at most 10 in all: {spec}"
     return [pat[l % 4:] + pat[:l % 4] for l in range(layers)]

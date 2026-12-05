@@ -409,7 +409,8 @@ def fixed_routes(layers: int, E: int, seed: int, loads=None) -> list:
     out = []
     for l in range(layers):
         load = loads[l] if loads is not None else pats[l % len(pats)][l % 4:] + pats[l % len(pats)][:l % 4]
-        assert sum(load) <= M.TOPK and max(load) <= E
+        # (P1 MoE-balance probe, r2_check --loads slice:n: every chip n entries, the step's slices — more than 10 in all)
+        assert (sum(load) <= M.TOPK or len(set(load)) == 1) and max(load) <= min(E, M.MOE_MAX)
         ids = []
         for c, k in enumerate(load):
             ids += [M.PER_CHIP * c + int(e) for e in torch.randperm(E, generator=g)[:k]]

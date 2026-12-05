@@ -290,6 +290,12 @@ constexpr uint32_t kRouteSlotWords = kRouteListWords * kMoeRows, kRouteCnt = kMo
 // (named arg moe_inflight, RESIDENT_MOE_INFLIGHT) expert blocks a MoE core's reader keeps in flight beyond the one it retires (the
 // static stream keeps 2): the expert stream starts only once the record is in, so its latency is not hidden by prefetch
 constexpr uint32_t kMoeInFlight = get_named_compile_time_arg_val("moe_inflight");
+// (P1 MoE-balance probe, timing only; named arg moe_slice, RESIDENT_MOE_SLICE, default 0) each record entry is one chip's quarter of an
+// expert (5 of its 20 intermediate tiles, the column-split layout): a bank streams 2.5 W0/W1 blocks on average (an even role 3 and an
+// odd role 2, the even role's third from the odd bank every other entry: the banks alike) and 1 W2 block an entry, through the same
+// stages as a whole expert (record, W0/W1, the activation exchange, W2 in DEST). Zero weights: the values mean nothing; the times are
+// the slices' cost (r2_check timing --loads slice:n)
+constexpr bool kMoeSlice = get_named_compile_time_arg_val("moe_slice") != 0;
 static_assert(kMoeInFlight >= 1 && kMoeInFlight + 1 < kRouterTrid, "the expert stream's transaction ids below the router's");
 // (named arg moe_bank_priority, RESIDENT_MOE_BANK_PRIORITY; slice 3) bank priority for the routed experts: from the record of layer
 // l - 1 until the bank's MoE core has issued that layer's expert blocks (it counts on the other three cores' sem_moe, unused there),
