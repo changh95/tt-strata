@@ -123,3 +123,43 @@ quarter each instead of ~2.5 or ~4.75 whole ones, and today's MoE pipeline (one 
 activation exchange per expert: `docs/tt/resident-r3-moe.md`) does not map onto 5 columns per expert. The per-expert fixed costs of a
 redesigned pipeline decide how much of the -0.43 / -0.84 ms remains; they need their own probe once a design exists. One copy of the
 experts fits (17 GB a chip), so prefill must read the same layout (the slab MoE reads today's packed one, `tt/slab/bf4_layout.py`).
+
+The probe of those costs (2026-12-05, `RESIDENT_MOE_SLICE=1`, `r2_check timing --loads slice:n`, c8dc63e4; timing only, default off,
+the serving binaries byte-identical): every chip n record entries of a quarter expert each (3.5 blocks a bank), the same skeleton.
+The y_mlp round is 10.90 + 1.745 n us a layer (n = 2 .. 10, RMS residual 0.31 us), the step 5.304 + 0.0861 n ms; a slice's bank time
+at the measured 48.5 GB/s is 1.66 us, so a slice costs about 0.1-0.2 us beyond its bytes. The slices carry more fixed cost a layer than
+whole experts (slice 8, 28 blocks a bank: 25.4 us; whole 2,2,2,2, 30 blocks: 20.8 us), partly the probe's own: each slice exchanges a
+whole expert's 20 activation tiles where a real one needs 5. Projected on the real model's streams (busiest chip 4.26 / 6.60 experts at
+1 / 2 rows): -0.35 to -0.57 ms a 1-row step and -0.55 to -0.8 ms a 2-row step (the 2-row figure extrapolated past n = 10).
+
+## Lessons from the 2-row post-op levers (2026-12-05)
+- D11b (81ce1ac0): x_in in one acquire, the products in the CPU spec's order, no fp32 round trip through cb_hc_S (it was read back as
+  TF32): bf16 x_in against an fp64 reference 8.4% -> 0.0025% mismatched (real residuals, `probes/p1/d11/xin_acc.json`), -0.44 us a
+  post-op. The W pass's 3 us was mostly its own work (copies, row ops), not the round trip.
+- Lever 3 (D12, reverted 2f5e4ad3): Rs_b as fp32 pages written by the pack thread and copied to DEST with UnpackToDestFp32: bit-exact,
+  but +1.7 us a post-op (2-row tpot +0.15 ms). The pack thread's writes (128 words a page) sat on the critical path in the second pass
+  (2 pages of CB: written only after the first pass's pop), and the fp32 unpack-to-DEST copies switched the unpacker's mode twice a
+  pass. Pack-thread page writes pay when small or written well ahead of their consumer (D7: 32 words a page, bcast-unpacked); fp32
+  unpack-to-DEST copies inside a hot acquire need measuring first. Every decode delta now passes a speed gate: the 2-row tpot at 1K /
+  32K no slower than main's in the same session by more than 0.03 ms.
+
+## Sharing a sparse verify's stage 1 between its two rows (2b; design, 2026-12-05)
+A sparse verify runs each row's QSA pass in turn: scores of the compressed index keys, the top-512 selection's rounds, then the KV
+reads and attention. The second row adds 33 / 71 / 80 us a QSA layer at 1K / 4K / 32K (`probes/p1/split1/summary.json`). Sharing
+stage 1 (one read of each worker's compressed tile rows, both rows' selections in one set of rounds) lets row 1's attention start with
+its list ready: about -0.25 to -0.4 ms a 2-row step at 4K and -0.35 to -0.5 ms at 32K, 0 at 1K. Each row's math stays its own
+(bit-exact by construction; checked by `r2_check verify2 --taps` R dumps against main, per row and step).
+- Step 1 (D14): the tail reads row 1's ring, compressed tile row and (1 + w_ik) tiles once row 0's are written back (the tail writer's
+  pop of cb_ringout after qsa_ring_comp's barrier, counted on the stream register), not after row 0's whole iteration.
+- Step 2: the tail runs both rows' index upkeep and scoring before row 0's q; row 1's upkeep reads row 0's updated ring and tile row
+  (from DRAM after step 1's signal, or from L1). Today the tail scores row 1 only after sem_tail >= i (attn_worker_reader.cpp), which
+  needs row 0's M: a joint round 1 would deadlock without this.
+- Step 3: both rows' q' (two 4-tile sets: REDUCE_COL sums all 32 rows of a score tile, so the rows cannot share one) and one set of
+  selection rounds carrying both rows' histograms, counts and lists. Round 2's slot area overflows (264 + 256 + 16 words > 512), the
+  leader's tot / list / message regions double (+3.6 KB), a worker gets a second list (+2 KB) and per-row histogram state; the
+  selection's semaphore targets move from per iteration to per layer together (the absolute selw values); q'(1) needs its own signal:
+  attention semaphore id 12 is the only one free.
+- Step 4, the stale-row hazard: when row 1 opens a new KV tile (p + 1 a multiple of 32), its list can include the block that holds row
+  p, and a chunk worker may read that row before row 0's write-back. Today the order comes from the tail's round 3 for row 1 running after
+  row 0's rest; with an early list it must be an explicit wait (row 0's sem_tail) on the chunk worker that holds that block.
+- Kernel size: the attention worker binaries are near the kernel config buffer; every step goes through the size and pairing checks.
