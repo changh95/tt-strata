@@ -631,3 +631,33 @@ def test_the_run_config_writes_the_switch_and_keeps_the_records(tmp_path):
     assert on["args"] == off["args"] + ["--prefill-indexer", "slab"]
     with pytest.raises(SystemExit, match="--prefill-slab"):
         M.build(**dict(base, prefill_slab=None), prefill_indexer="slab")
+
+
+def test_the_run_config_default_takes_the_selection_where_the_tree_has_its_hook(tmp_path, monkeypatch):
+    """After its serving round (bit-equal: no records of its own) make_run_config's default is --prefill-indexer slab wherever the
+    patched tree carries the demo hook and slabs are on; an explicit demo, slabs off or the pinned tree leave it out."""
+    import json
+    sys.path.insert(0, str(TT / "serve"))
+    M = importlib.import_module("make_run_config")
+    tree = tmp_path / "tt-metal-p1"
+    (tree / "ttnn" / "ttnn").mkdir(parents=True)
+    (tree / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (tree / "python_env").mkdir()
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", tree)
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", "none", "--cache-root", str(tmp_path / "c"),
+            "--log", str(tmp_path / "l" / "e.log"), "--out", str(out)]
+
+    def args(extra=()):
+        M.main([*base, *extra])
+        return json.loads(out.read_text())["args"]
+    assert "--prefill-indexer" not in args()                             # the tree has no hook yet
+    qsa = tree / M.DEMO_QSA_REL
+    qsa.parent.mkdir(parents=True)
+    qsa.write_text("def slab_indexer_hook(environ=None):\n    pass\n")
+    a = args()
+    assert a[a.index("--prefill-indexer") + 1] == "slab" and a[a.index("--prefill-slab") + 1] == "2048,1024,512"
+    for extra in (["--prefill-indexer", "demo"], ["--prefill-slab", "0"], ["--tt-metal", "pinned"]):
+        assert "--prefill-indexer" not in args(extra), extra
+    with pytest.raises(SystemExit):
+        args(["--prefill-indexer", "slab", "--tt-metal", "pinned"])

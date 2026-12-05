@@ -40,8 +40,8 @@ blocks, so every top-k call keeps the demo's [512, blocks] shape) with all four 
 
 The hook: `QWEN38_SLAB_INDEXER=module:function` (tt/patches/p1-slab-indexer) at `_sparse_indices_slab`; the demo's body moves unchanged
 into `_sparse_indices_slab_demo`. The engine's `--prefill-indexer slab` sets it (`slab.indexer:sparse_indices`, form `indexer.FORM`);
-`make_run_config --prefill-indexer slab` writes it and keeps the records of the rest of the combination (default demo until the device
-check and the smoke pass).
+`make_run_config --prefill-indexer slab` writes it and keeps the records of the rest of the combination; after the serving round (§9) it
+is the default wherever the tree has the hook and slabs are on.
 
 ## 3. Numerics: the demo's index rows bit for bit
 
@@ -114,3 +114,19 @@ The structure: rows by chip, all index heads local, one gather of the top-512 li
 there all heads go in one call. `mesh_partition`, the top-k's `valid_length_tensor` and an in-kernel causal mask carry as they are.
 Not carried: the 4-head merge order (bit-equality with this demo), the 4-token expansion (V4.1 selects compressed rows), and the index
 query gather (64 heads: 16 KB a row; there it is produced row-split).
+
+## 9. The serving round (`probes/p1/rp3b/rp3b-serve.sh`, after step (a) passed)
+
+Bit-equal, so no records of its own: the serving config's records must replay with the switch on.
+1. The form: the one bit-equal on every tapped layer in step (a) (q512 first, else q32) must be `tt/slab/indexer.py` FORM.
+2. The run-config: make_run_config's default with `--prefill-indexer demo` must equal today's serving config (args and env); the new
+   one is the same plus `--prefill-indexer slab` and nothing else (the records and the replay gate unchanged: required).
+3. ix-smoke (below 53 C): engine_smoke start, bitexact, stop, quit on it: READY with the records replayed (one record is a 2,228-token
+   prompt: slabs), INFO prefill_indexer=slab.indexer:sparse_indices with calls > 0, forms 512/1024/2048, the form, no fallbacks.
+4. ix-base, ix-speed (below 50 C, back to back on the same build): engine_speed on today's config, then on the new one (1K / 4K / 32K,
+   two runs each, 256 tokens).
+5. The gate: every speed prompt's 256 tokens identical on both (the prompt state did not move); the 32K prompt faster on both runs
+   (min new > max old); the decode the same work (identical tokens and drafts), so its mean ms per token over the six runs may not
+   exceed today's by more than today's own run-to-run spread (records-round2.sh's rule; two runs of one config spread about 3.8%), and
+   the resident's L1 report is identical. 1K and 4K prompt tok/s are reported. On a pass the make_run_config default flips (this diff)
+   and the serving config is written again from it.

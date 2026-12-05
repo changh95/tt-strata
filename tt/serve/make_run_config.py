@@ -44,9 +44,11 @@ side: every prefill form of 32 rows or more takes the column-split slab MoE (nee
 resident decode, since the demo's own decode would run moe_compute on the experts). Its records add `-cs` last
 (`pack-<tier>[-<decode>]...[-ring]-cs-greedy-records.jsonl`), required when made; without them every replay is only reported (the
 packed path's records do not hold for it).
-`--prefill-indexer slab` (P1 RP3b, docs/tt/prefill-rp3b-indexer.md; off by default until its device check and smoke): tt-strata's QSA
-block selection by query rows across the chips in every prefill slab. It computes the demo's index rows bit for bit (slab_check
-indexer's verdict_bitequal), so the prompt state does not change: the run-config keeps the records of the rest of its combination.
+`--prefill-indexer slab` (P1 RP3b, docs/tt/prefill-rp3b-indexer.md): tt-strata's QSA block selection by query rows across the chips in
+every prefill slab. It computes the demo's index rows bit for bit (slab_check indexer's verdict_bitequal, queue205), so the prompt state
+does not change: the run-config keeps the records of the rest of its combination. The default where the tree has its demo hook
+(tt/patches/p1-slab-indexer) and slabs are on (after its serving round: the records replay, the speed prompts' tokens identical, the
+32K prompt faster, the decode unchanged), else demo.
 """
 from __future__ import annotations
 
@@ -66,6 +68,7 @@ DATA = paths.DATA
 
 
 DEFAULT_PACK = DATA / "packs" / "ista-qwen3.8-flash-next-gsq-rco"     # ISTA-DASLab GSQ-RCO GGUF (docs/tt/weights.md)
+DEMO_QSA_REL = Path("models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py")     # the demo file the selection hook lives in
 PATCHED_TT_METAL = paths.TT_METAL.parent / "tt-metal-p1"                 # the pin + tt/patches/p1-packed-routing, built (PINS.md)
 # the demo's opt-in prefill switches, all on the patched tree only (tt/patches/p1-prefill-levers): the padded last slab, the
 # QSA slab score merge, the MTP layer's slab rows in one pass, the traced seed and hand-off, and QSA scoring of the reachable blocks only
@@ -94,6 +97,14 @@ def patched_tree_default(tree: Path | None = None) -> Path | None:
     """The packed-routing build of the pin when it is on disk and built (its _ttnn.so exists); else None (the pinned tree)."""
     tree = tree or PATCHED_TT_METAL
     return tree if (tree / "ttnn" / "ttnn" / "_ttnn.so").exists() and (tree / "python_env").exists() else None
+
+
+def indexer_hook_in(tree) -> bool:
+    """The tree's demo has the slab selection hook (tt/patches/p1-slab-indexer: ttnn/qsa.py slab_indexer_hook)."""
+    if not tree:
+        return False
+    qsa = Path(tree) / DEMO_QSA_REL
+    return qsa.is_file() and "def slab_indexer_hook" in qsa.read_text()
 
 
 def pack_records_default(tier: str, data: Path | None = None, decode: str = "demo", prefill_moe: str = "demo",
@@ -237,10 +248,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--gr-partials", choices=("gather", "allreduce"), default=None,
                    help="--prefill-gr slab's partials' sum: gather or allreduce (-7 ms a slab, docs/tt/prefill-rp2-gr.md §9); default allreduce "
                         "where that combination's own records (-grar) exist, else gather")
-    p.add_argument("--prefill-indexer", choices=("demo", "slab"), default="demo",
+    p.add_argument("--prefill-indexer", choices=("demo", "slab"), default=None,
                    help="the QSA block selection of the prefill slabs: the demo's or tt-strata's by query rows across the chips (P1 RP3b; "
                         "needs the patched tree with tt/patches/p1-slab-indexer); the same index rows bit for bit, so the records stay "
-                        "those of the rest of the combination; default demo")
+                        "those of the rest of the combination; default slab where the tree has the hook and slabs are on, else demo")
     p.add_argument("--fabric", choices=engine_fabric.FABRICS, default=None,
                    help="line: FABRIC_1D over three of the four links; ring: FABRIC_1D_RING over all four (tt/engine/engine_fabric.py; needs the "
                         "patched tree with tt/patches/p1-fabric-ring built); with ring the replay records are the ring path's own when made, else "
@@ -308,6 +319,9 @@ def main(argv: list[str] | None = None) -> int:
         ns.prefill_ple = ns.prefill_ple or (pick[0] if pick else "demo")
         ns.prefill_gr = ns.prefill_gr or (pick[1] if pick else "demo")
         ns.gr_partials = ns.gr_partials or (pick[2] if pick and pick[1] == ns.prefill_gr else "gather")
+    if ns.prefill_indexer is None:            # bit-equal to the demo's selection: the default wherever it can run, no records of its own
+        slabs_on = getattr(ns, "prefill_slab", "default") is not None
+        ns.prefill_indexer = "slab" if slabs_on and indexer_hook_in(ns.tt_metal) else "demo"
     for flag, value, patch in (("--prefill-ple", ns.prefill_ple, "p1-slab-ple"), ("--prefill-gr", ns.prefill_gr, "p1-slab-gr"),
                                ("--prefill-indexer", ns.prefill_indexer, "p1-slab-indexer")):
         if value != "demo" and not ns.tt_metal:
