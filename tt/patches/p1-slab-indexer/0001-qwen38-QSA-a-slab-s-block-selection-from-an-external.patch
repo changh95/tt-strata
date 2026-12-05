@@ -1,0 +1,225 @@
+From 1dcd0b4089a7fb98448b6ef37d6d4b2b6bf323c8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 19:33:25 +0900
+Subject: [PATCH] qwen38 QSA: a slab's block selection from an external
+ function (QWEN38_SLAB_INDEXER=module:function), opt-in
+
+The prefill redesign's RP3b (tt-strata docs/tt/prefill-rp3b-indexer.md): the slab's selection gives each chip one index head over
+every row and all-gathers the heads' partial score rows (25 MB received a chip per 512-row block at 8192 blocks); split by query rows
+across the chips, the collective moves the index query and the selected rows instead. With the variable set, every slab form takes
+its [1, 1, rows, 2080] UINT32 index rows from the named function, called with (attention, index_query, state, chunk, constants) and
+checked (shape, UINT32 ROW_MAJOR; the replicated placement stamped and validated). The demo's own selection moves unchanged into
+_sparse_indices_slab_demo (the same ops in the same order), which the function may call. The chunk, verify and lane forms never take
+it. Off by default: without the variable nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_slab_indexer_hook_no_device.py | 113 ++++++++++++++++++
+ .../blackhole/qwen38_flash_next/ttnn/qsa.py   |  64 ++++++++++
+ 2 files changed, 177 insertions(+)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_slab_indexer_hook_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_slab_indexer_hook_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_indexer_hook_no_device.py
+new file mode 100644
+index 0000000..0888e0a
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_indexer_hook_no_device.py
+@@ -0,0 +1,113 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The slab's block-selection hook (``QWEN38_SLAB_INDEXER=module:function``) without a device: the switch, that the slab path
++takes it with the caller's arguments, the contract it checks on the returned index rows, the replicated placement it stamps,
++and that without it the demo's own selection runs."""
++
++from __future__ import annotations
++
++import sys
++import types
++from types import SimpleNamespace
++
++import ttnn
++
++from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as qsa_module
++
++CAP = qsa_module.SPARSE_INDEX_CAPACITY
++
++
++def _tensor(shape, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, name="t"):
++    return SimpleNamespace(shape=shape, padded_shape=shape, dtype=dtype, layout=layout, name=name)
++
++
++def _attention(calls):
++    """A QSA module whose demo selection, placement stamp and contract check are recorded instead of run."""
++
++    attention = object.__new__(qsa_module.Qwen38TTNNQSA)
++
++    def demo(index_query, state, chunk, constants):
++        calls.append(("demo", index_query, state, chunk, constants.rows))
++        return _tensor((1, 1, constants.rows, CAP), name="demo_indices")
++
++    attention._sparse_indices_slab_demo = demo
++    attention.mesh_contract = SimpleNamespace(
++        validate_tensor=lambda tensor, placement, **kw: calls.append(("validate", tensor.name, placement))
++    )
++    return attention
++
++
++def _install(monkeypatch, fn, name="fake_slab_indexer"):
++    module = types.ModuleType(name)
++    module.sparse_indices = fn
++    monkeypatch.setitem(sys.modules, name, module)
++    monkeypatch.setattr(qsa_module, "_SLAB_INDEXER_HOOKS", {})
++    monkeypatch.setenv(qsa_module.SLAB_INDEXER_ENV, f"{name}:sparse_indices")
++    retagged = []
++    monkeypatch.setattr(
++        qsa_module, "_retag_tensor", lambda tensor, *, reference, shard_dim: retagged.append((tensor.name, reference, shard_dim))
++    )
++    return retagged
++
++
++def _run(attention, rows):
++    constants = SimpleNamespace(rows=rows, arange_blocks_row="arange_blocks_row")
++    return attention._sparse_indices_slab("index_query", "state", "chunk", constants)
++
++
++def test_the_switch(monkeypatch, expect_error) -> None:
++    monkeypatch.setattr(qsa_module, "_SLAB_INDEXER_HOOKS", {})
++    assert qsa_module.slab_indexer_hook({}) is None and qsa_module.slab_indexer_hook({"QWEN38_SLAB_INDEXER": ""}) is None
++    with expect_error(ValueError):  # allow-pytest.raises: pure contract test
++        qsa_module.slab_indexer_hook({"QWEN38_SLAB_INDEXER": "no_colon"})
++    fn = lambda *a: None  # noqa: E731
++    _install(monkeypatch, fn)
++    assert qsa_module.slab_indexer_hook() is fn and qsa_module.slab_indexer_hook() is fn
++
++
++def test_every_slab_form_takes_the_hook(monkeypatch) -> None:
++    for rows in (512, 1024, 2048):
++        calls = []
++
++        def sparse_indices(attention, index_query, state, chunk, constants, calls=calls):
++            calls.append(("hook", index_query, state, chunk, constants.rows))
++            return _tensor((1, 1, constants.rows, CAP), name="ours")
++
++        retagged = _install(monkeypatch, sparse_indices)
++        out = _run(_attention(calls), rows)
++        assert out.name == "ours"
++        assert calls == [
++            ("hook", "index_query", "state", "chunk", rows),
++            ("validate", "ours", qsa_module.TensorPlacement.REPLICATED),
++        ]
++        assert retagged == [("ours", "arange_blocks_row", None)]
++
++
++def test_without_the_switch_the_demos_selection_runs(monkeypatch) -> None:
++    monkeypatch.delenv(qsa_module.SLAB_INDEXER_ENV, raising=False)
++    calls = []
++    assert _run(_attention(calls), 2048).name == "demo_indices"
++    assert calls == [("demo", "index_query", "state", "chunk", 2048)]
++
++
++def test_the_hook_can_take_the_demos_own_rows(monkeypatch) -> None:
++    calls = []
++
++    def sparse_indices(attention, index_query, state, chunk, constants):
++        return attention._sparse_indices_slab_demo(index_query, state, chunk, constants)
++
++    _install(monkeypatch, sparse_indices)
++    assert _run(_attention(calls), 1024).name == "demo_indices"
++    assert calls[0] == ("demo", "index_query", "state", "chunk", 1024)
++
++
++def test_a_wrong_result_is_refused(monkeypatch, expect_error) -> None:
++    for wrong in ((1, 1, 1024, CAP), (1, 1, 2048, 2048), (1, 4, 2048, CAP)):
++        _install(monkeypatch, lambda *a, shape=wrong: _tensor(shape))
++        with expect_error(RuntimeError, match="shape"):  # allow-pytest.raises: pure contract test
++            _run(_attention([]), 2048)
++    for dtype, layout in ((ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT), (ttnn.uint32, ttnn.TILE_LAYOUT)):
++        _install(monkeypatch, lambda *a, dtype=dtype, layout=layout: _tensor((1, 1, 2048, CAP), dtype=dtype, layout=layout))
++        with expect_error(RuntimeError, match="UINT32 ROW_MAJOR"):  # allow-pytest.raises: pure contract test
++            _run(_attention([]), 2048)
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+index 89aab86..cd4caf1 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+@@ -139,6 +139,32 @@ def slab_qsa_hook(environ=os.environ):
+         _SLAB_QSA_HOOKS[spec] = getattr(importlib.import_module(module), name)
+     return _SLAB_QSA_HOOKS[spec]
+ 
++
++# QWEN38_SLAB_INDEXER=module:function (opt-in): a slab's block selection (``_sparse_indices_slab``: the indexer scores, their
++# merge over TP, the causal block mask, the top-k and the expansion to token ids) from an external function instead of the
++# demo's ops. The function is called as ``fn(attention, index_query, state, chunk, constants)`` in the warm passes and while
++# the slab traces are captured, so it may only enqueue device work. ``index_query`` is the RoPE'd [1, 1, rows, 128] BF16 TILE
++# index query, head-sharded (device d holds index head d; the caller releases it), ``state.compressed_index_cache`` the
++# replicated compressed keys with this slab's blocks written, ``chunk`` the slab's position-derived inputs, ``constants`` the
++# slab form's. It returns the [1, 1, rows, SPARSE_INDEX_CAPACITY] UINT32 ROW_MAJOR token ids every device uses (the same
++# contract as the demo's), a tensor of its own. It may call ``attention._sparse_indices_slab_demo(...)`` for the demo's own.
++SLAB_INDEXER_ENV = "QWEN38_SLAB_INDEXER"
++_SLAB_INDEXER_HOOKS: dict[str, Any] = {}
++
++
++def slab_indexer_hook(environ=os.environ):
++    """The function QWEN38_SLAB_INDEXER names (imported once), or None when it is unset or empty."""
++
++    spec = environ.get(SLAB_INDEXER_ENV, "")
++    if not spec:
++        return None
++    if spec not in _SLAB_INDEXER_HOOKS:
++        module, sep, name = spec.partition(":")
++        if not sep or not module or not name:
++            raise ValueError(f"{SLAB_INDEXER_ENV} must be module:function, got {spec!r}")
++        _SLAB_INDEXER_HOOKS[spec] = getattr(importlib.import_module(module), name)
++    return _SLAB_INDEXER_HOOKS[spec]
++
+ # Regular QSA needs TOKEN_BUDGET plus at most COMPRESS_RATIO-1 tail tokens.
+ # Reusing a frozen MTP selection can extend that tail by four draft positions.
+ MAX_REUSE_TAIL = COMPRESS_RATIO - 1 + MAX_SPECULATIVE_STEPS
+@@ -5722,6 +5748,44 @@ class Qwen38TTNNQSA:
+         state: Qwen38TTNNQSAGenericState,
+         chunk: Qwen38TTNNQSAChunkInputs,
+         constants: Qwen38TTNNQSAChunkConstants,
++    ):
++        """The slab's sparse index rows: from the QWEN38_SLAB_INDEXER function when it is set, else the demo's own
++        (:meth:`_sparse_indices_slab_demo`). ``index_query`` stays the caller's."""
++
++        hook = slab_indexer_hook()
++        if hook is not None:
++            return self._slab_indexer_hook_rows(hook, index_query, state, chunk, constants)
++        return self._sparse_indices_slab_demo(index_query, state, chunk, constants)
++
++    def _slab_indexer_hook_rows(
++        self,
++        hook,
++        index_query,
++        state: Qwen38TTNNQSAGenericState,
++        chunk: Qwen38TTNNQSAChunkInputs,
++        constants: Qwen38TTNNQSAChunkConstants,
++    ):
++        """A slab's sparse index rows from the QWEN38_SLAB_INDEXER function, checked as the demo's own."""
++
++        rows = constants.rows
++        sparse_indices = hook(self, index_query, state, chunk, constants)
++        _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), f"{SLAB_INDEXER_ENV} sparse indices")
++        if sparse_indices.dtype != ttnn.uint32 or sparse_indices.layout != ttnn.ROW_MAJOR_LAYOUT:
++            raise RuntimeError(
++                f"{SLAB_INDEXER_ENV} must return UINT32 ROW_MAJOR sparse indices, got {tensor_metadata(sparse_indices)}"
++            )
++        # the function's collectives and its own programs leave their topology: stamp the replicated placement the
++        # demo's chain gives its result (every device holds every row)
++        _retag_tensor(sparse_indices, reference=constants.arange_blocks_row, shard_dim=None)
++        self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
++        return sparse_indices
++
++    def _sparse_indices_slab_demo(
++        self,
++        index_query,
++        state: Qwen38TTNNQSAGenericState,
++        chunk: Qwen38TTNNQSAChunkInputs,
++        constants: Qwen38TTNNQSAChunkConstants,
+     ):
+         """The slab's block selection in ``SLAB_SCORE_BLOCK_ROWS``-row blocks: per block the query tiles scored
+         (Sq = 32 calls), the score all-reduce, the causal block mask from the complete-block column by a broadcast
+-- 
+2.43.0
+

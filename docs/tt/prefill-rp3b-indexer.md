@@ -1,0 +1,116 @@
+# P1 prefill RP3b: the slab's QSA block selection by query rows (2026-12-05)
+
+Part of the prefill redesign (`docs/tt/prefill-redesign-plan.md`, RP3: "indexer by query rows across chips"). Step (a) is ttnn ops
+only and is meant to be bit-equal to the demo, so it can serve with today's records. Step (b) replaces the layout glue with two small
+kernels.
+
+## 1. What the demo does per slab
+
+Demo `ttnn/qsa.py`, the slab path of `forward_chunk_generic` (:6228) -> `_sparse_indices_slab` (:5719-5817). Per-op times from the
+RP0 d1s profile on the line fabric (`strata-data/probes/p1/d1s-dev-32k/prefill-ops/dev0-trace{18,21}.csv`, layer 7; every backbone
+layer and the MTP layer the same: 222 ops, 5.95 ms at P 0 and at P 30,208):
+
+| Step | Ops a layer | ms a layer | Bytes a chip |
+| --- | --- | --- | --- |
+| Index query: one index head a chip (qsa.py:81-82) for all 2048 rows; keys: the replicated compressed cache cut to the bucket (8192 blocks up to 32K tokens, :176-224, `_indexer_keys_of` :235) | 1 slice | 0.006 | 2.1 MB copied |
+| Per 512-row block (4 a slab): 16 x (q tile slice, `indexer_score_dsa` Sq 32 Hi 1, score slice), concat, reshape to 2 KB pages | 4 x 35 | 1.67 | keys read 64 x 2.1 MB |
+| all_gather of the head's partial score rows (:5701) | 4 | 2.31 (0.577 each) | 8.4 MB out, 25 MB in, each |
+| Fused merge (`fused/qsa_block` score_merge_rows: the 4 heads in device order, moreh's 16-bit-dest add_tiles, then the mask by the SFPU's NearestEven add) | 4 | 0.52 | 50 MB each |
+| `topk_large_indices` [512, 8192], k 512 | 4 | 0.41 | 8.4 MB each |
+| Expansion of all 2048 rows on every chip: concat, shift, repeat_interleave (0.47), add, concat, and, or | 9 | 1.03 | about 200 MB |
+| **Total** | **222** | **5.95** | **~800 MB DRAM, 100 MB received** |
+
+Times 13 layers (12 + MTP): 77.4 ms a 2048-row slab. The profile ran on the line; serving runs the ring since 2026-12-05 (c4b3820b),
+where prefill-sized all_gathers took 0.525x (`docs/tt/evidence/p1-fabric-ring-2026-12-04.json`, phase2a): about 4.85 ms a layer, 63 ms a
+slab (an estimate; step (a) times the demo's selection and its stages on the ring).
+
+## 2. The design (`tt/slab/indexer.py`)
+
+Chip c takes the rows of score block c (block c mod nb for a slab of nb = rows / 512 blocks: the 1024- and 512-row slabs repeat
+blocks, so every top-k call keeps the demo's [512, blocks] shape) with all four heads:
+
+1. `all_gather` of the index query ([1, 1, rows, 128] a chip -> [1, 4, rows, 128]); `mesh_partition` gives chip c its rows.
+2. Each head's scores with the demo's op and arguments (Hi 1, the 128^-0.5 gate, chunk_start = the scored blocks): `q512` one call of
+   512 rows a head, or `q32` the demo's 16 calls of 32 rows.
+3. The demo's merge program on the four heads' rows laid out as its gathered pages (head h where device h's rows land), with the mask
+   from the demo's `slab_block_mask` on chip c's rows of the complete-block column.
+4. `topk_large_indices` on [512, blocks].
+5. `chip` (default): the demo's expansion on chip c's 512 rows, then one `all_gather` of the [512, 2080] index rows. `all`: gather the
+   [512, 512] block ids, then the demo's expansion on every row.
+
+The hook: `QWEN38_SLAB_INDEXER=module:function` (tt/patches/p1-slab-indexer) at `_sparse_indices_slab`; the demo's body moves unchanged
+into `_sparse_indices_slab_demo`. The engine's `--prefill-indexer slab` sets it (`slab.indexer:sparse_indices`, form `indexer.FORM`);
+`make_run_config --prefill-indexer slab` writes it and keeps the records of the rest of the combination (default demo until the device
+check and the smoke pass).
+
+## 3. Numerics: the demo's index rows bit for bit
+
+- Per-head scores: the same op on the same bytes (the gather moves the query; the keys and the gate are replicated), so chip c gets the
+  bytes chip h made. `q512` changes the op's work split (Sq 512): the tap checks it; `q32` is the demo's own call form.
+- The merge: the demo's program, the same four values in the same order; the mask: the demo's function on the same column rows.
+- The top-k: the same op on the same bytes and shape, so the same rows, ties included. The shape matters: with 256 or 128 rows a call
+  halves leftover rows across core pairs (`topk_large_indices_program_factory.hpp:71-74`), a different tie order is possible.
+- The expansion: integer ops; `tt/slab/indexer_stats.py` models the demo's chain and the closed form step (b)'s kernel computes; they
+  agree at every position of a 262,144-token context (`tt/tests/test_slab_indexer.py`) and with the demo's own host form
+  (`emulate_sparse_row`, `tt/tests/test_ttnn_real.py`).
+- So the prompt state does not change and today's records must replay unchanged. The slab QSA kernel reads a row's ids as a set; the
+  gate is the stronger bit-equality.
+- `h4` (one call with Hi 4: the op sums the heads in its 16-bit DEST) is not the demo's arithmetic. The tap reports its selection
+  against the demo's and the float64 oracle: data for a later, records-changing step.
+
+## 4. Programs that own device memory, and where they are built
+
+| Program | Owns | Built |
+| --- | --- | --- |
+| `all_gather` (the query, the index rows or ids) | global semaphores in L1_SMALL (`all_gather_unicast_factory.cpp:640-643`, `ccl_common.cpp:160-163`) | the engine's eager warm passes: the demo calls the hook for every slab form and bucket before its captures |
+| `mesh_partition` | none in this pin (a per-device slice, `mesh_partition_program_factory.cpp:13-32`) | the same warm passes |
+| The gate tensors [1, 1, 512, 1] and [1, 1, 512, 4] (BF16, 32 KB) | their buffers (`ttnn.from_torch`, kept for the process) | the first eager call; under a capture `indexer.gate` refuses (`GateUnderCapture`) |
+| Everything else (slice, concat, reshape, score, merge, top-k, the integer ops) | no memory of their own | the warm passes |
+
+The check tool follows the same rule: `tt/slab/indexer_tap.py` runs, at the tapped layer's first eager 2048-row call, every call
+slab_check repeats or times after a request (WARM), in the tapped bucket, so they are all built before the captures; slab_check runs
+them later with program-cache misses forbidden and reads the tap with `to_torch` only.
+
+## 5. Step (a) on the device (`slab_check.py indexer`, `probes/p1/rp3b/rp3b-a.sh`)
+
+- The engine with the serving config and the tap (`QWEN38_SLAB_INDEXER=slab.indexer_tap:sparse_indices`, one layer: 3, 23, 47, mtp;
+  bucket 8192); the `qsa` mode's two requests (the 2,560-token cut: its 2048-row slab at P 512; code-review-32000-r0: its last
+  2048-row slab near 30K). The prefill stays the demo's; ours runs next to it on the same inputs in every warm pass and slab trace.
+- Copies per tapped slab form (2048, 1024, 512): the demo's rows, ours per form, the index query; on 2048 also q512's masked scores and
+  the chunk's inputs. About 170 MB a chip.
+- verdict_contract (the stop): the 2048-row form read in both requests, every tap call warmed, no form first met in a capture, the
+  startup replay passed, the demo's rows equal on the 4 chips and the index contract on the real rows, both gated forms ran.
+- verdict_repeat (the stop): each gated form twice on the copies, equal.
+- verdict_bitequal (the stop, the ship criterion): ours equal to the demo's rows on every chip, slab form and request; `serving_form` the
+  first of q512, q32 that holds.
+- Reported: per form the rows and sets that differ; the float64 oracle (exact sum_h relu(q_h . k), the exact top-512 per row with more
+  than 512 complete blocks: overlap and score mass of the demo's set, and of h4's); the masked scores' ties at the 512th value; the demo
+  mask's bit patterns (step (b)'s in-kernel mask writes the same); ms in traces: the demo's selection, each form, the demo's stages
+  (scores, gather, merge, top-k on one block; the expansion), and a slab's (x 13).
+
+## 6. Expected time (2048-row slab, 8192 blocks, from the measured rates)
+
+| Step | Today (line, measured) | Step (a), q512 (estimate) | Step (b) (estimate) |
+| --- | --- | --- | --- |
+| Scores | 1.67 | 0.16-0.32 + 0.4 layout (slices, head concat, page reshape) | 0.16-0.32 |
+| Collectives | 2.31 (ring ~1.2) | query 0.03-0.05 + rows 0.15-0.3 | query 0.03-0.05 + ids 0.05-0.08 |
+| Mask | in the merge | 0.2 (4 ops on [512, 8192]) | in the merge |
+| Merge + top-k | 0.93 | 0.13 + 0.10 | 0.11 + 0.10 |
+| Expansion | 1.03 | 0.26 (512 rows) | 0.05-0.10 |
+| **A layer / a slab (x 13)** | **5.95 / 77 (ring ~63)** | **~1.5-2 / 20-26** | **0.55-0.75 / 7-10** |
+
+## 7. Step (b)
+
+`idx_merge` (a reader of the four heads' score outputs at their row stride with the mask written in-kernel from P, the demo's
+score_merge_compute.cpp unchanged, a writer) and `idx_expand` (data movement only: the closed form from the gathered block ids and P);
+per-chip row offsets by a per-coordinate MeshProgramDescriptor (as `tt/slab/moe.py`'s dispatch). CPU: host CB walks, idx_expand
+compiled on the host against `tests/qsa_host`, the real descriptors in `test_ttnn_real.py`. The same device verdicts.
+
+## 8. What carries to DeepSeek V4.1-Flash
+
+The structure: rows by chip, all index heads local, one gather of the top-512 lists (rows x 512 x 4 B) instead of score rows
+(rows x blocks x 2 B; at 1M context score rows are out of reach). The pinned tree's DeepSeek-V4 indexer gathers top-k ids the same way
+(`models/demos/deepseek_v3_d_p/tt/mla/indexer.py:525-549`). `indexer_score_dsa` is the DSA op (per-token, per-head gates [B, 1, Sq, Hi]);
+there all heads go in one call. `mesh_partition`, the top-k's `valid_length_tensor` and an in-kernel causal mask carry as they are.
+Not carried: the 4-head merge order (bit-equality with this demo), the 4-token expansion (V4.1 selects compressed rows), and the index
+query gather (64 heads: 16 KB a row; there it is produced row-split).

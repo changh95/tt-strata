@@ -54,6 +54,11 @@ DEMO_LAYER_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/layer.py")
 SLAB_GR_ENV = "QWEN38_SLAB_GR"
 SLAB_GR_ENTRY = "slab.gr:HOOK"
 DEMO_GR_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/gr.py")
+# --prefill-indexer slab (P1 RP3b): every prefill slab's QSA block selection by query rows across the chips (tt/slab/indexer.py
+# sparse_indices: the demo's arithmetic op for op, its index rows bit for bit) through the demo's hook (tt/patches/p1-slab-indexer:
+# ttnn/qsa.py slab_indexer_hook reads QWEN38_SLAB_INDEXER=module:function for a slab's selection)
+SLAB_INDEXER_ENV = "QWEN38_SLAB_INDEXER"
+SLAB_INDEXER_ENTRY = "slab.indexer:sparse_indices"
 
 
 def prefill_slab_arg(text: str) -> int | tuple[int, ...]:
@@ -127,6 +132,11 @@ def build_parser() -> argparse.ArgumentParser:
                         "column-split slab MoE (tt/slab/moe.py routed_partial_cs; needs --prefill-moe slab and tt/patches/p1-slab-moe 0002), and "
                         "nothing may run the demo's moe_compute on the experts, so it needs --decode resident or resident-mtp. The prefill side "
                         "only so far: the cache and the resident's kernels follow with the plan's item e")
+    d.add_argument("--prefill-indexer", choices=("demo", "slab"), default="demo",
+                   help="the QSA block selection of every prefill slab: the demo's (each chip one index head over every row, the score rows "
+                        "all-gathered), or tt-strata's by query rows across the chips (tt/slab/indexer.py; P1 RP3b, "
+                        "docs/tt/prefill-rp3b-indexer.md: the same index rows bit for bit) through the demo's hook (needs "
+                        "tt/patches/p1-slab-indexer and --prefill-slab)")
     d.add_argument("--mesh-descriptor", help="mesh graph descriptor (default: the profile's own, next to the demo's hardware_profiles.py)")
     d.add_argument("--fabric", choices=engine_fabric.FABRICS, default="line",
                    help="line: FABRIC_1D over three of the four links (the demo's own open); ring: FABRIC_1D_RING with "
@@ -246,6 +256,8 @@ def demo_environment(ns: argparse.Namespace) -> None:
         apply_slab_ple_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_gr", "demo") == "slab":
         apply_slab_gr_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
+    if getattr(ns, "prefill_indexer", "demo") == "slab":
+        apply_slab_indexer_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     # and --decode resident's variables from one N, plus RESIDENT_QSA_INPLACE=1 (tt/engine/engine_resident.py): read at import by the resident, at the mesh open by the demo
     if getattr(ns, "decode", "demo") in ("resident", "resident-idle", "resident-mtp"):
         import engine_resident
@@ -337,6 +349,12 @@ def apply_slab_ple_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
         if "def slab_ple_chunk_hook" not in (py.read_text() if py.is_file() else ""):
             raise SystemExit(f"strata-tt-engine: --prefill-ple every needs the demo's chunk hook (tt/patches/p1-slab-ple 0002) in {tt_metal}")
         environ[SLAB_PLE_CHUNK_ENV] = SLAB_PLE_CHUNK_ENTRY
+
+
+def apply_slab_indexer_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
+    """--prefill-indexer slab: QWEN38_SLAB_INDEXER names tt/slab/indexer.py's sparse_indices (the demo's qsa.py hook, tt/patches/p1-slab-indexer)."""
+    _apply_slab_hook_env(environ, ns, tt_metal, flag="--prefill-indexer", env=SLAB_INDEXER_ENV, entry=SLAB_INDEXER_ENTRY, demo_py=DEMO_QSA_PY,
+                         marker="def slab_indexer_hook", patch="p1-slab-indexer", what="the QSA block selection")
 
 
 def apply_slab_gr_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:

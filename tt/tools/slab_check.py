@@ -2277,6 +2277,262 @@ def run_qsa_synthetic(ns, ens, log) -> dict:
     return report
 
 
+INDEXER_GATED = ("q512", "q32")        # tt/slab/indexer.py BIT_EQUAL: the forms that serve when bit-equal to the demo (first wins)
+QSA_LAYERS_A_SLAB = 13                 # 12 backbone QSA layers + the MTP layer's, each a selection per slab
+
+
+def run_indexer(ns, ens, log) -> dict:
+    """P1 RP3b step (a) (docs/tt/prefill-rp3b-indexer.md): the engine opened with the demo's selection hook (tt/patches/p1-slab-indexer)
+    set to the tap (tt/slab/indexer_tap.py) for one layer, so the prefill is the demo's and our selection (tt/slab/indexer.py) runs next
+    to it on the same inputs in every warm pass and slab trace; the `qsa` mode's two requests, each followed by the tap's read (no device
+    program that owns memory: to_torch of the copies and of the layer's compressed keys) and the CPU analysis
+    (tt/slab/indexer_stats.py): per tapped slab form (2048, 1024, 512 rows) ours against the demo's index rows bit for bit, per form;
+    on the 2048-row slab the index contract, the demo's selection against the float64 oracle and the ties at the top-k's boundary in the
+    masked scores. Then, on the tap's copies with misses forbidden (every program was built in the warm pass, tt/slab/indexer_tap.py
+    WARM): our forms twice (repeat) and against the replayed rows, and the demo's selection, ours and the demo's stages timed in traces."""
+    os.environ["QWEN38_SLAB_INDEXER"] = "slab.indexer_tap:sparse_indices"
+    os.environ["SLAB_TAP_INDEXER_LAYER"] = str(ns.qsa_layer)
+    if ns.indexer_forms:
+        os.environ["SLAB_TAP_INDEXER_FORMS"] = ns.indexer_forms
+    import engine_main as M
+    M.pin_cpus(ens)
+    M.demo_environment(ens)
+    from engine_backend import GenRequest
+    from engine_demo import DemoBackend
+    by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
+    prompts = [("p0", by_name[ns.p0_prompt_name]["ids"][: ns.p0_tokens]), ("last", by_name[ns.prompt_name]["ids"])]
+    report: dict = {"mode": "indexer", "layer": ns.qsa_layer, "engine_args": ns.engine_argv,
+                    "prompts": {name: {"tokens": len(ids)} for name, ids in prompts}}
+
+    class Hk:
+        def on_progress(self, done, total):
+            pass
+
+        def on_token(self, t):
+            pass
+
+        def should_stop(self):
+            return None
+    backend = DemoBackend(ens)
+    tap_mod = guard = None
+    t_open = time.monotonic()
+    try:
+        with bounded("the engine start (load, warm passes, slab captures)", START_BUDGET_S, log):
+            report["info"] = backend.start(log)
+        report["start_s"] = round(time.monotonic() - t_open, 1)
+        import ttnn
+        from slab import indexer_tap as tap_mod
+        chain = backend.session.chain
+        guard = MissGuard(chain.mesh, getattr(chain, "misses_forbidden", False))
+        guard.restore()
+        report["miss_guard"] = {"engine_forbids": guard.engine_forbids}
+        full = tap_mod.TAP.get(tap_mod.FULL, {})
+        report["warmed"] = list(full.get("warmed", []))
+        report["late"] = list(tap_mod.LATE)
+        report["form_errors"] = {str(r): dict(e.get("errors", {})) for r, e in tap_mod.TAP.items()}
+        for name, ids in prompts:
+            with bounded(f"the {name} request ({len(ids)} tokens)", STEP_BUDGET_S, log):
+                res = backend.generate(GenRequest(max_new=1, ids=list(ids), sampling=None, keys={}), Hk())
+            report["prompts"][name]["finish"] = res.finish
+            if not tap_mod.TAP.get(tap_mod.FULL, {}).get("calls"):
+                report["error"] = ("the tap never ran on a 2048-row slab: the demo hook patch (tt/patches/p1-slab-indexer) is not applied, "
+                                   f"the layer {ns.qsa_layer!r} is not a QSA layer, or the fused slab score merge is off")
+                return report
+            with bounded(f"reading the {name} tap", STEP_BUDGET_S, log), guard.allowed():     # (to_torch only: no program owns memory)
+                dev = read_indexer_tap(ttnn, tap_mod.TAP, len(ids) - 1)
+            t0 = time.monotonic()
+            rec = analyze_indexer(dev)
+            rec["analysis_s"] = round(time.monotonic() - t0, 1)
+            with bounded(f"our selection again on the {name} tap (repeat)", STEP_BUDGET_S, log), guard.timed():
+                rec["repeat"] = repeat_indexer(ttnn, tap_mod, dev[tap_mod.FULL])
+            rec["ms"] = time_indexer(ttnn, chain.mesh, tap_mod, ns.reps, log, guard, name)
+            report[name] = rec
+            del dev
+            log(json.dumps({name: indexer_summary(rec)}, default=str))
+        report.update(indexer_verdicts(report, [n for n, _ in prompts]))
+    finally:
+        if guard is not None:
+            guard.restore()
+        if tap_mod is not None:
+            try:
+                tap_mod.release()                                # no slab trace replays after this
+            except Exception as e:                               # noqa: BLE001
+                report["release_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+        report["close_errors"] = backend.close()
+    return report
+
+
+def _u32_rows(ttnn, t) -> list:
+    import torch
+    out = []
+    for d in ttnn.get_device_tensors(t):
+        x = ttnn.to_torch(d).to(torch.int64) & 0xFFFFFFFF
+        out.append(x.reshape(-1, x.shape[-1]))
+    return out
+
+
+def read_indexer_tap(ttnn, tap: dict, prefill_rows: int) -> dict:
+    """The tap's copies per slab form and chip (index rows as int64 words; on the 2048-row form also the index queries [rows, 128], the
+    masked scores [512, blocks], the first hoisted block mask as raw bf16, and the layer's compressed keys, every row of the cache, of
+    each chip: chip h scores head h on its own copy in the demo), through to_torch only."""
+    import torch
+    from slab import qsa_stats as QS
+    out = {}
+    for rows, e in tap.items():
+        d = {"rows": rows, "calls": e.get("calls"), "errors": dict(e.get("errors", {})), "demo": _u32_rows(ttnn, e["demo"]),
+             "ours": {f: _u32_rows(ttnn, t) for f, t in e.get("ours", {}).items()}}
+        d["P"] = QS.slab_position(d["demo"][0], rows)
+        d["real_rows"] = max(0, min(rows, prefill_rows - d["P"]))
+        if "masked" in e:
+            d["iq"] = [ttnn.to_torch(x).float().reshape(rows, -1) for x in ttnn.get_device_tensors(e["iq"])]
+            d["masked"] = [ttnn.to_torch(x).float().reshape(-1, x.shape[-1]) for x in ttnn.get_device_tensors(e["masked"])]
+            keys = [ttnn.to_torch(k).float().reshape(-1, k.shape[-1]) for k in ttnn.get_device_tensors(e["state"].compressed_index_cache)]
+            d["keys"], d["keys_chips"] = keys[0], keys
+            if e.get("masks"):
+                d["mask0"] = ttnn.to_torch(ttnn.get_device_tensors(e["masks"][0])[0]).to(torch.bfloat16).reshape(-1, e["masks"][0].shape[-1])
+        out[rows] = d
+    return out
+
+
+def mask_bits(mask0, P: int) -> dict:
+    """The bit patterns of the demo's first hoisted block mask (rows 0..511 of the slab): the values its hidden blocks and its valid blocks
+    hold, as bf16 words (step (b)'s in-kernel mask must write the same ones)."""
+    import torch
+    bits = mask0.view(torch.int16).to(torch.int64) & 0xFFFF
+    blocks = torch.arange(bits.shape[1])[None, :]
+    complete = ((torch.arange(bits.shape[0]) + P + 1) >> 2)[:, None]
+    hidden = blocks >= complete
+    return {"hidden": sorted({f"0x{int(v):04x}" for v in torch.unique(bits[hidden])}),
+            "valid": sorted({f"0x{int(v):04x}" for v in torch.unique(bits[~hidden])})}
+
+
+def analyze_indexer(dev: dict) -> dict:
+    """Per slab form: ours against the demo bit for bit (indexer_stats.bitequal; every form that ran, h4 included: it is not meant to
+    match), the demo's rows the same on every chip, a fingerprint (whether the form's copies changed since the last read); on the
+    2048-row form the index contract on the real rows, the demo's (and h4's) selection against the float64 oracle, the boundary ties of
+    the masked bf16 scores per chip, and the demo mask's bit patterns."""
+    import torch
+    from slab import indexer_stats as XS
+    from slab import qsa_stats as QS
+    out = {"slabs": {}}
+    for rows, d in sorted(dev.items()):
+        rr = d["real_rows"]
+        rec = {"P": d["P"], "rows": rows, "real_rows": rr, "calls": d["calls"], "errors": d["errors"],
+               "demo_replicated": all(torch.equal(d["demo"][0], x) for x in d["demo"][1:]),
+               "fingerprint": int(sum(int(x[x != XS.MASKED].sum()) for x in d["demo"][:1])),
+               "bitequal": {f: XS.bitequal(o, d["demo"], rr) for f, o in d["ours"].items()}}
+        if "keys" in d:
+            rec["contract"] = QS.index_contract(d["demo"][0], rr)
+            q = torch.stack(d["iq"])                                    # [4 heads, rows, 128]: chip h holds index head h
+            blocks = int(d["masked"][0].shape[1])
+            rec["blocks"] = blocks
+            seen = (d["P"] + rr) >> 2                                   # the blocks the real rows can select (the decode writes later ones)
+            rec["keys_replicated"] = all(torch.equal(d["keys"][:seen], k[:seen]) for k in d.get("keys_chips", [])[1:])
+            rec["oracle"] = {"demo": XS.oracle(q, d["keys"], d["demo"][0], d["P"], rr, blocks)}
+            if "h4" in d["ours"]:
+                rec["oracle"]["h4"] = XS.oracle(q, d["keys"], d["ours"]["h4"][0], d["P"], rr, blocks)
+            rec["ties"] = [XS.boundary_ties(m, d["P"], 512 * c, rr) for c, m in enumerate(d["masked"])]
+            if "mask0" in d:
+                rec["mask_bits"] = mask_bits(d["mask0"], d["P"])
+        out["slabs"][str(rows)] = rec
+    return out
+
+
+def repeat_indexer(ttnn, tap_mod, full: dict) -> dict:
+    """On the tap's copies (the last replay's inputs), eagerly: each form of ours twice (the two must be equal: verdict_repeat) and
+    against the rows the replay made (reported: the cache rows the replay read past the slab may have moved since), and the demo's
+    selection against its replayed rows (reported)."""
+    import torch
+    entry = tap_mod.TAP[tap_mod.FULL]
+    fns, made = tap_mod.calls(ttnn, entry)
+    rec: dict = {}
+    try:
+        for form in list(entry["ours"]):
+            a = fns[f"ours:{form}"]()
+            b = fns[f"ours:{form}"]()
+            A, B = _u32_rows(ttnn, a), _u32_rows(ttnn, b)
+            ttnn.deallocate(a)
+            ttnn.deallocate(b)
+            rec[form] = {"equal": all(torch.equal(x, y) for x, y in zip(A, B)),
+                         "vs_replayed": all(torch.equal(x, y) for x, y in zip(A, full["ours"][form]))}
+        dm = fns["demo"]()
+        rec["demo"] = {"vs_replayed": all(torch.equal(x, y) for x, y in zip(_u32_rows(ttnn, dm), full["demo"]))}
+        ttnn.deallocate(dm)
+    finally:
+        tap_mod.release_stages(ttnn, made)
+    return rec
+
+
+def time_indexer(ttnn, mesh, tap_mod, reps: int, log, guard, name: str) -> dict:
+    """ms per call in a trace (time_trace, misses forbidden) of every tap call: the demo's selection, each form of ours, the demo's stages
+    (one 512-row block each but expand); then per 2048-row slab (x 13 QSA layers) the demo's and each form's, and the demo's split."""
+    entry = tap_mod.TAP[tap_mod.FULL]
+    fns, made = tap_mod.calls(ttnn, entry)
+    ms: dict = {}
+    try:
+        for key, fn in fns.items():
+            keep: list = []
+            try:
+                ms[key] = time_trace(ttnn, mesh, fn, reps, keep, log, f"the timing trace of {key} ({name})", guard)
+            except Exception as e:                                   # noqa: BLE001
+                ms[key] = None
+                ms.setdefault("errors", {})[key] = f"{type(e).__name__}: {str(e)[:300]}"
+            for t in keep:
+                for x in (t if isinstance(t, (list, tuple)) else [t]):
+                    ttnn.deallocate(x)
+    finally:
+        tap_mod.release_stages(ttnn, made)
+    blocks4 = {k: (ms.get(f"demo:{k}") or 0.0) * (4 if k != "expand" else 1) for k in tap_mod.STAGES}
+    ms["demo_split_a_layer"] = {k: round(v, 4) for k, v in blocks4.items()}
+    ms["demo_split_sum_a_layer"] = round(sum(blocks4.values()), 4)
+    ms["a_slab"] = {k: round(v * QSA_LAYERS_A_SLAB, 2) for k, v in ms.items()
+                    if isinstance(v, float) and (k == "demo" or k.startswith("ours:"))}
+    ms["a_slab"]["demo_split_sum"] = round(ms["demo_split_sum_a_layer"] * QSA_LAYERS_A_SLAB, 2)
+    return ms
+
+
+def indexer_summary(rec: dict) -> dict:
+    out = {}
+    for rows, s in rec["slabs"].items():
+        out[rows] = {"P": s["P"], "real_rows": s["real_rows"], "replicated": s["demo_replicated"],
+                     "bitequal": {f: v["pass"] for f, v in s["bitequal"].items()},
+                     **({"contract": s["contract"]["pass"], "oracle": s.get("oracle"), "ties": s.get("ties"), "mask_bits": s.get("mask_bits")}
+                        if "contract" in s else {})}
+    out["repeat"] = rec.get("repeat")
+    out["ms"] = {k: v for k, v in (rec.get("ms") or {}).items() if k in ("demo", "a_slab", "demo_split_a_layer") or k.startswith("ours:")}
+    return out
+
+
+def indexer_verdicts(report: dict, names: list) -> dict:
+    """verdict_contract: the 2048-row form tapped and read in every request, every tap call warmed before the captures, no form first
+    met in a capture, the startup replay passed (the tap returns the demo's rows), the demo's rows the same on every chip and the index
+    contract on the real rows, and both gated forms ran on every tapped slab. verdict_repeat: each gated form's two eager runs equal.
+    verdict_bitequal: per form, ours equal to the demo's rows on every chip, every tapped slab form and request; `serving_form` the first
+    of INDEXER_GATED that holds (none: fail). verdict_speed: reported (a slab's ms, the demo's and ours)."""
+    recs = [report.get(n) for n in names]
+    if not all(recs):
+        no = {"pass": False, "why": "a request has no record"}
+        return {"verdict_contract": no, "verdict_repeat": no, "verdict_bitequal": no}
+    slabs = [s for r in recs for s in r["slabs"].values()]
+    fulls = [r["slabs"].get("2048") for r in recs]
+    warmed = set(report.get("warmed", []))
+    need = {"demo", *(f"ours:{f}" for f in INDEXER_GATED)}
+    contract = (all(fulls) and all(f.get("contract", {}).get("pass") for f in fulls) and all(s["demo_replicated"] for s in slabs)
+                and need <= warmed and not report.get("late") and (report.get("info") or {}).get("replay") == "pass"
+                and all(set(INDEXER_GATED) <= set(s["bitequal"]) for s in slabs))
+    repeat = all(r.get("repeat", {}).get(f, {}).get("equal") for r in recs for f in INDEXER_GATED)
+    forms = sorted({f for s in slabs for f in s["bitequal"]})
+    per_form = {f: all(s["bitequal"].get(f, {}).get("pass", False) for s in slabs if f in s["bitequal"]) for f in forms}
+    serving = next((f for f in INDEXER_GATED if per_form.get(f)), None)
+    speed = {n: {k: v for k, v in (report[n].get("ms") or {}).get("a_slab", {}).items()} for n in names}
+    return {"verdict_contract": {"pass": bool(contract), "warmed": sorted(warmed), "late": report.get("late"),
+                                 "replay": (report.get("info") or {}).get("replay")},
+            "verdict_repeat": {"pass": bool(repeat)},
+            "verdict_bitequal": {"pass": serving is not None, "serving_form": serving, "forms": per_form,
+                                 "slab_forms": sorted({s["rows"] for s in slabs})},
+            "verdict_speed": {"reported": True, "a_slab_ms": speed}}
+
+
 def analyze_qsa(dev: dict, ours: dict | None = None) -> dict:
     """The CPU side of one tapped slab (tt/slab/qsa_stats.py): contract, unions, and the demo's rows (and ours when given: {"qh:skt": per
     chip rows}, the main shape first, the others under "also") against the float64 oracle per chip over the real rows (a padded slab's
@@ -2317,7 +2573,7 @@ def analyze_qsa(dev: dict, ours: dict | None = None) -> dict:
 def main(argv: list[str]) -> int:
     own, engine_argv = (argv[: argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("synthetic", "moe", "qsa", "qsa-synthetic", "gr", "ple", "cs-g2", "moe-cs"))
+    ap.add_argument("mode", choices=("synthetic", "moe", "qsa", "qsa-synthetic", "gr", "ple", "cs-g2", "moe-cs", "indexer"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, default=2048)
     ap.add_argument("--reps", type=int, default=10)
@@ -2330,7 +2586,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--layer", type=int, default=24, help="moe: the backbone layer tapped")
     ap.add_argument("--prompt-ids", default=str(Path(os.environ.get("STRATA_DATA", ROOT.parent / "strata-data")) / "ref" / "speed-prompts-code-review.jsonl"))
     ap.add_argument("--prompt-name", default="code-review-4000-r0")
-    ap.add_argument("--qsa-layer", default="23", help="qsa: the QSA layer tapped (3, 7, .., 47, or mtp)")
+    ap.add_argument("--qsa-layer", default="23", help="qsa, indexer: the QSA layer tapped (3, 7, .., 47, or mtp)")
+    ap.add_argument("--indexer-forms", default="",
+                    help="indexer: the forms of tt/slab/indexer.py run on the 2048-row slab (default tt/slab/indexer_tap.py FORMS: "
+                         "q512,q32,q512:all,h4)")
     ap.add_argument("--gr-layers", type=gr_layers, default=gr_layers("0,23,47"),
                     help="gr: the layers whose gated residual (attn and mlp) the tap keeps, comma-separated (0..47, mtp)")
     ap.add_argument("--gr-ours", action="store_true", help="gr: also our kernels (tt/slab/gr.py) on the tapped inputs (RP2a-1 step (b))")
@@ -2431,6 +2690,8 @@ def main(argv: list[str]) -> int:
         import slab_check_cs
         ns.cs_root = ns.cs_root or str(slab_check_cs.CS_ROOT)
         report = slab_check_cs.run_moe_cs(ns, ens, log)
+    elif ns.mode == "indexer":
+        report = run_indexer(ns, ens, log)
     else:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
@@ -2438,7 +2699,7 @@ def main(argv: list[str]) -> int:
                                           "verdict_kernel", "verdict_kernels_lowfi", "verdict_l1_query", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr",
                                           "verdict_layouts", "verdict_projections", "verdict_speed", "warmed", "ours", "summary", "verdict_g2", "verdict_variants", "verdict_cs",
-                                          "verdict_ple_chunks",
+                                          "verdict_ple_chunks", "verdict_bitequal", "late", "form_errors",
                                           "sums_vs_oracle", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)

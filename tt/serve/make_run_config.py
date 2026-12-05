@@ -44,6 +44,9 @@ side: every prefill form of 32 rows or more takes the column-split slab MoE (nee
 resident decode, since the demo's own decode would run moe_compute on the experts). Its records add `-cs` last
 (`pack-<tier>[-<decode>]...[-ring]-cs-greedy-records.jsonl`), required when made; without them every replay is only reported (the
 packed path's records do not hold for it).
+`--prefill-indexer slab` (P1 RP3b, docs/tt/prefill-rp3b-indexer.md; off by default until its device check and smoke): tt-strata's QSA
+block selection by query rows across the chips in every prefill slab. It computes the demo's index rows bit for bit (slab_check
+indexer's verdict_bitequal), so the prompt state does not change: the run-config keeps the records of the rest of its combination.
 """
 from __future__ import annotations
 
@@ -113,7 +116,7 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None, tt_metal: str | None = None,
           demo_env: dict[str, str] | None = None, decode: str = "demo", resident_kcb_kb: int | None = None, prefill_moe: str = "demo",
           prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
-          expert_layout: str = "packed", gr_partials: str = "gather") -> dict:
+          expert_layout: str = "packed", gr_partials: str = "gather", prefill_indexer: str = "demo") -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -145,7 +148,8 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
             if not prefill_slab:
                 raise SystemExit("--prefill-qsa slab replaces the QSA attention of prefill slabs: it needs --prefill-slab")
             args += ["--prefill-qsa", prefill_qsa]
-        for flag, value, what in (("--prefill-ple", prefill_ple, "the PLE injection"), ("--prefill-gr", prefill_gr, "the gated residual")):
+        for flag, value, what in (("--prefill-ple", prefill_ple, "the PLE injection"), ("--prefill-gr", prefill_gr, "the gated residual"),
+                                  ("--prefill-indexer", prefill_indexer, "the QSA block selection")):
             if value != "demo":
                 if not prefill_slab:
                     raise SystemExit(f"{flag} slab replaces {what} of prefill slabs: it needs --prefill-slab")
@@ -233,6 +237,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--gr-partials", choices=("gather", "allreduce"), default=None,
                    help="--prefill-gr slab's partials' sum: gather or allreduce (-7 ms a slab, docs/tt/prefill-rp2-gr.md §9); default allreduce "
                         "where that combination's own records (-grar) exist, else gather")
+    p.add_argument("--prefill-indexer", choices=("demo", "slab"), default="demo",
+                   help="the QSA block selection of the prefill slabs: the demo's or tt-strata's by query rows across the chips (P1 RP3b; "
+                        "needs the patched tree with tt/patches/p1-slab-indexer); the same index rows bit for bit, so the records stay "
+                        "those of the rest of the combination; default demo")
     p.add_argument("--fabric", choices=engine_fabric.FABRICS, default=None,
                    help="line: FABRIC_1D over three of the four links; ring: FABRIC_1D_RING over all four (tt/engine/engine_fabric.py; needs the "
                         "patched tree with tt/patches/p1-fabric-ring built); with ring the replay records are the ring path's own when made, else "
@@ -300,7 +308,8 @@ def main(argv: list[str] | None = None) -> int:
         ns.prefill_ple = ns.prefill_ple or (pick[0] if pick else "demo")
         ns.prefill_gr = ns.prefill_gr or (pick[1] if pick else "demo")
         ns.gr_partials = ns.gr_partials or (pick[2] if pick and pick[1] == ns.prefill_gr else "gather")
-    for flag, value, patch in (("--prefill-ple", ns.prefill_ple, "p1-slab-ple"), ("--prefill-gr", ns.prefill_gr, "p1-slab-gr")):
+    for flag, value, patch in (("--prefill-ple", ns.prefill_ple, "p1-slab-ple"), ("--prefill-gr", ns.prefill_gr, "p1-slab-gr"),
+                               ("--prefill-indexer", ns.prefill_indexer, "p1-slab-indexer")):
         if value != "demo" and not ns.tt_metal:
             p.error(f"{flag} slab needs the patched tree (the demo hook of tt/patches/{patch})")
     if ns.gr_partials != "gather" and ns.prefill_gr != "slab":
@@ -382,7 +391,7 @@ def main(argv: list[str] | None = None) -> int:
                 replay_records=absolute(ns.replay_records) if ns.replay_records else None, tt_metal=absolute(ns.tt_metal) if ns.tt_metal else None,
                 demo_env=dict(DEMO_LEVERS) if levers else None, decode=ns.decode, resident_kcb_kb=ns.resident_kcb_kb, prefill_moe=ns.prefill_moe,
                 prefill_qsa=ns.prefill_qsa, fabric=ns.fabric, prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr,
-                expert_layout=ns.expert_layout, gr_partials=ns.gr_partials)
+                expert_layout=ns.expert_layout, gr_partials=ns.gr_partials, prefill_indexer=ns.prefill_indexer)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

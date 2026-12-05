@@ -53,6 +53,8 @@ WRAPS = [
     ("ttnn.qsa", "Qwen38TTNNQSA", "_index_projection_rows", "qsa.index_proj"),
     ("ttnn.qsa", "Qwen38TTNNQSA", "_write_compressed_index_chunk", "qsa.cache_write"),
     ("ttnn.qsa", "Qwen38TTNNQSA", "_sparse_indices_slab", "qsa.indexer"),
+    ("ttnn.qsa", "Qwen38TTNNQSA", "_sparse_indices_slab_demo", "qsa.indexer"),             # tt/patches/p1-slab-indexer (RP3b): the demo's own
+    ("ttnn.qsa", "Qwen38TTNNQSA", "_slab_indexer_hook_rows", "qsa.indexer"),               # tt/patches/p1-slab-indexer (RP3b): the hook's
     ("ttnn.qsa", "Qwen38TTNNQSA", "_score_blocks_chunk", "qsa.indexer"),
     ("ttnn.qsa", "Qwen38TTNNQSA", "_materialize_rows_chunk", "qsa.indexer"),
     ("ttnn.qsa", "Qwen38TTNNQSA", "_main_projection_rows", "qsa.proj"),

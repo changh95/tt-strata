@@ -3,6 +3,9 @@ tt/tests/ttnn_real.py. Reads one JSON request on stdin, writes one JSON answer o
     {"chains": ["multiply", "experimental.fast_reduce_nc", ...]}   -> {"missing": [the chains that do not resolve on the real ttnn]}
     {"build": "gr" | "qsa"}                                          -> {"built": [...], "errors": [...]}: the drop-in's program
         descriptors constructed with the real ttnn classes for each slab form, on a stand-in mesh and tensors (only addresses are read)
+    {"kwargs": {"all_gather": ["dim", "cluster_axis"], ...}}         -> {"kwargs_missing": {op: [names its documentation lacks]}}
+    {"expansion": {"positions": [...], "seed": 0}}                   -> {"expansion": {"ids", "rows"}}: the demo's host form of a
+        selection row (ttnn/qsa.py emulate_sparse_row) for random block ids at each position
 """
 from __future__ import annotations
 
@@ -81,6 +84,42 @@ def build_qsa(ttnn) -> tuple[list, list]:
     return built, errors
 
 
+def kwargs_missing(ttnn, wanted: dict) -> dict:
+    """{op chain: [keyword names]} -> {op chain: [the names its binding's documentation never mentions]} (an op that does not resolve
+    lists every name). The nanobind docstrings list each argument by name (e.g. all_gather_nanobind.cpp's "dim (int)", "cluster_axis")."""
+    import re
+    out = {}
+    for chain, names in wanted.items():
+        obj = ttnn
+        for part in chain.split("."):
+            obj = getattr(obj, part, None)
+        doc = "" if obj is None else (getattr(obj, "__doc__", None) or "")
+        gone = [n for n in names if obj is None or not re.search(rf"\b{re.escape(n)}\b", doc)]
+        if gone:
+            out[chain] = gone
+    return out
+
+
+def expansion_rows(positions: list, seed: int) -> dict:
+    """The demo's own host form of a selection row (ttnn/qsa.py emulate_block_expansion and emulate_sparse_row, the chunk forms'
+    reference for what the device writes) for random top-k block ids at each absolute position: {"ids": [[512]...], "rows": [[2080]...]}."""
+    import torch
+    from models.demos.blackhole.qwen38_flash_next.ttnn import qsa as Q
+    g = torch.Generator().manual_seed(seed)
+    ids_out, rows_out = [], []
+    for p in positions:
+        ids = torch.randint(0, 1 << 16, (Q.BLOCK_TOPK,), generator=g, dtype=torch.int64)
+        context = p + 1
+        complete = context // Q.COMPRESS_RATIO
+        selected = min(complete, Q.BLOCK_TOPK)
+        expanded = Q.emulate_block_expansion(ids * Q.COMPRESS_RATIO)
+        row = Q.emulate_sparse_row(expanded, complete_token_count=selected * Q.COMPRESS_RATIO, tail_start=complete * Q.COMPRESS_RATIO,
+                                   context_length=context)
+        ids_out.append(ids.tolist())
+        rows_out.append((row & 0xFFFFFFFF).tolist())
+    return {"ids": ids_out, "rows": rows_out}
+
+
 def main() -> int:
     request = json.loads(sys.stdin.read())
     sys.path.insert(0, str(TT))
@@ -88,6 +127,10 @@ def main() -> int:
     answer: dict = {"ttnn": str(Path(ttnn.__file__).resolve())}
     if "chains" in request:
         answer["missing"] = sorted(c for c in request["chains"] if not resolve(ttnn, c))
+    if "kwargs" in request:
+        answer["kwargs_missing"] = kwargs_missing(ttnn, request["kwargs"])
+    if "expansion" in request:
+        answer["expansion"] = expansion_rows(request["expansion"]["positions"], int(request["expansion"].get("seed", 0)))
     if "build" in request:
         built, errors = {"gr": build_gr, "qsa": build_qsa}[request["build"]](ttnn)
         answer.update(built=built, errors=errors)

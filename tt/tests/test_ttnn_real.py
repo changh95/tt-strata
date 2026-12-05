@@ -15,7 +15,19 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ttnn_real as R  # noqa: E402
 
 SLAB = Path(__file__).resolve().parents[1] / "slab"
-DROP_INS = sorted(p for p in SLAB.glob("*.py") if p.name in ("gr.py", "ple.py", "qsa.py", "moe.py"))
+DROP_INS = sorted(p for p in SLAB.glob("*.py") if p.name in ("gr.py", "ple.py", "qsa.py", "moe.py", "indexer.py", "indexer_tap.py"))
+# the keyword arguments tt/slab/indexer.py and indexer_tap.py pass to each ttnn op (P1 RP3b step (a): ttnn ops only, no descriptor of ours)
+INDEXER_KWARGS = {
+    "all_gather": ["dim", "cluster_axis", "memory_config"],
+    "mesh_partition": ["dim", "cluster_axis", "memory_config"],
+    "experimental.indexer_score_dsa": ["chunk_start_idx", "compute_kernel_config", "seq_shard_axes", "weights"],
+    "experimental.topk_large_indices": ["k"],
+    "concat": ["dim", "memory_config"],
+    "slice": ["memory_config"],
+    "repeat_interleave": ["repeats", "dim", "memory_config"],
+    "add": ["memory_config", "fast_and_approximate_mode"],
+    "clone": ["memory_config"],
+}
 
 
 @pytest.fixture(scope="module")
@@ -67,3 +79,30 @@ def test_the_stand_ins_offer_only_real_ttnn_names(real, name):
 def test_the_programs_build_with_the_real_descriptors(real, drop_in, count):
     answer = R.ask({"build": drop_in})
     assert answer["errors"] == [] and len(answer["built"]) == count, answer
+
+
+def test_the_indexer_passes_only_keywords_the_real_ops_document(real):
+    """tt/slab/indexer.py (RP3b step (a)) is ttnn ops only: every keyword it passes is a documented argument of the real op (the
+    bindings' docstrings name each one), so a misspelt or retired keyword fails here, not on the device."""
+    assert R.ask({"kwargs": INDEXER_KWARGS})["kwargs_missing"] == {}
+
+
+def test_the_kwarg_scan_sees_a_wrong_keyword(real):
+    assert R.ask({"kwargs": {"all_gather": ["dim", "clustr_axis"], "no_such_op": ["x"]}})["kwargs_missing"] == {
+        "all_gather": ["clustr_axis"], "no_such_op": ["x"]}
+
+
+def test_the_expansion_model_is_the_demos_own_host_form(real):
+    """tt/slab/indexer_stats.py's model of the demo's expansion chain (and the closed form step (b)'s kernel computes) against the demo's
+    own host form of a selection row (ttnn/qsa.py emulate_block_expansion / emulate_sparse_row), at positions across the context: the
+    first blocks (the causal prefix: complete < 512), the 512-block turn, and deep rows, each position's 4 phases."""
+    import torch
+    sys.path.insert(0, str(SLAB.parent))
+    from slab import indexer_stats as XS
+    positions = sorted({*range(0, 12), *range(2040, 2056), *range(4093, 4101), 30208, 30209, 30210, 30211, 131071, 262143})
+    got = R.ask({"expansion": {"positions": positions, "seed": 5}})["expansion"]
+    ids = torch.tensor(got["ids"], dtype=torch.int64)
+    demo = torch.tensor(got["rows"], dtype=torch.int64)
+    pos = torch.tensor(positions, dtype=torch.int64)
+    assert torch.equal(XS.chain_model(ids, pos), demo)
+    assert torch.equal(XS.closed_form(ids, pos), demo)

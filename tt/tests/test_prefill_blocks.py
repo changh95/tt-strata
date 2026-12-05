@@ -139,6 +139,8 @@ def test_the_labeler_records_nested_calls_roles_captures_and_replays():
     wrapped = {(c, m): lab for _mod, c, m, lab in B.WRAPS}
     assert wrapped[("Qwen38TTNNMoE", "_routed_partial_hook")] == "moe.slab" and wrapped[("Qwen38TTNNQSA", "_slab_qsa_hook_rows")] == "qsa.slab"
     assert wrapped[("Qwen38TTNNDecoderLayer", "_inject_ple_chunk_hook")] == "ple"            # the PLE on the chunk forms (--prefill-ple every)
+    # the slab indexer hook (RP3b) and the demo's own selection behind it stay the indexer's block
+    assert wrapped[("Qwen38TTNNQSA", "_slab_indexer_hook_rows")] == "qsa.indexer" == wrapped[("Qwen38TTNNQSA", "_sparse_indices_slab_demo")]
 
 
 def test_analyze_splits_each_session_by_block_and_finds_the_requests_and_positions():
@@ -226,6 +228,9 @@ def test_every_wrapped_method_is_a_method_of_the_demo(forget_demo_oracles):
             bad.append(f"{mod}.{cls}.{meth}")
     if bad and any(m.endswith("forward_chunk_rows") or m.endswith("forward_slab_rows") for m in bad) and len(bad) <= 2:
         pytest.skip(f"{paths.TT_METAL} lacks the MTP slab pass (tt/patches/p1-prefill-levers): {bad}")
+    indexer_hook = {"ttnn.qsa.Qwen38TTNNQSA._sparse_indices_slab_demo", "ttnn.qsa.Qwen38TTNNQSA._slab_indexer_hook_rows"}
+    if bad and set(bad) <= indexer_hook:
+        pytest.skip(f"{paths.TT_METAL} lacks the slab indexer hook (tt/patches/p1-slab-indexer): {bad}")
     assert bad == []
 
 

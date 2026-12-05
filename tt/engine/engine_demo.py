@@ -140,6 +140,21 @@ def prefill_gr_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     return out
 
 
+def prefill_indexer_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
+    """INFO pairs of the prefill slabs' QSA block selection: `prefill_indexer` = the QWEN38_SLAB_INDEXER function or "demo"; with
+    tt-strata's also the calls so far (0 would mean the hook never ran), the slab forms it took, its form (tt/slab/indexer.py FORM) and
+    the slabs it left to the demo's own selection (tt/slab/indexer.py STATS)."""
+    entry = environ.get("QWEN38_SLAB_INDEXER") or "demo"
+    out = {"prefill_indexer": entry}
+    slab = modules.get("slab.indexer")
+    if entry != "demo" and slab is not None and hasattr(slab, "STATS"):
+        out["prefill_indexer_calls"] = str(slab.STATS["calls"])
+        out["prefill_indexer_forms"] = "/".join(str(r) for r in slab.STATS["forms"]) or "none"
+        out["prefill_indexer_form"] = str(slab.STATS.get("form", ""))
+        out["prefill_indexer_fallbacks"] = str(slab.STATS.get("fallbacks", 0))
+    return out
+
+
 def slab_moe(environ=os.environ, modules=sys.modules):
     """tt/slab/moe.py when the demo's slabs take their MoE from it (the engine's --prefill-moe slab) and it has been loaded, else None."""
     if not (environ.get("QWEN38_SLAB_MOE") or "").startswith("slab.moe:"):
@@ -447,6 +462,7 @@ class DeviceRuntime:
         replay = dict(replay, summary=summary)
         info = {"profile": ns.hardware_profile, "weights": source or "checkpoint", "tt_metal": paths.TT_METAL.name, "replay": "pass" if replay["gate_pass"] else "FAIL",
                 "replay_records": summary, **prefill_moe_info(), **prefill_qsa_info(), **prefill_ple_info(), **prefill_gr_info(),
+                **prefill_indexer_info(),
                 **engine_fabric.info(ttnn, fabric, os.environ)}
         if resident_cls is not None:
             info.update(engine_resident.info_pairs(getattr(ns, "resident_kcb_kb", None) or engine_resident.default_kcb_kb(mode), os.environ,
