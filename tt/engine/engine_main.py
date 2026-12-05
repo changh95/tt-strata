@@ -27,6 +27,11 @@ SLAB_ROWS = (512, 1024, 1536, 2048)  # the slab row counts the demo's MoE serves
 # demo's hook (tt/patches/p1-slab-moe: ttnn/moe.py slab_moe_hook reads QWEN38_SLAB_MOE=module:function at each slab's MoE call)
 SLAB_MOE_ENV = "QWEN38_SLAB_MOE"
 SLAB_MOE_ENTRY = "slab.moe:routed_partial"
+# with the column-split expert layout (docs/tt/moe-balance-plan.md; `expert_layout` "column", the switch of its item e) no form may run
+# moe_compute: the column-split slab MoE takes every form of 32 rows or more (tt/patches/p1-slab-moe 0002: QWEN38_SLAB_MOE_CHUNKS=1 sends
+# the 32- and 128-row forms to the hook too)
+SLAB_MOE_CS_ENTRY = "slab.moe:routed_partial_cs"
+SLAB_MOE_CHUNKS_ENV = "QWEN38_SLAB_MOE_CHUNKS"
 DEMO_MOE_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/moe.py")
 # --prefill-qsa slab (P1 RP3a): every prefill slab's local QSA attention rows by tt-strata's union-tile kernel (tt/slab/qsa.py attention_rows)
 # through the demo's hook (tt/patches/p1-slab-qsa: ttnn/qsa.py slab_qsa_hook reads QWEN38_SLAB_QSA=module:function for a slab's rows)
@@ -236,16 +241,29 @@ def demo_environment(ns: argparse.Namespace) -> None:
 def apply_slab_moe_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
     """--prefill-moe slab: QWEN38_SLAB_MOE names tt/slab/moe.py's routed_partial, and tt/ goes on sys.path (last: nothing of the demo's is
     shadowed) so the demo's hook imports it. Refused without slabs (the hook runs only for a slab), without the hook in the demo tree, or
-    when the environment already names another function."""
+    when the environment already names another function. With the column-split expert layout (ns.expert_layout "column"): routed_partial_cs
+    and QWEN38_SLAB_MOE_CHUNKS=1 (every form of 32 rows or more; the demo's patch 0002 must be in the tree)."""
     if not getattr(ns, "prefill_slab", None):
         raise SystemExit("strata-tt-engine: --prefill-moe slab replaces the MoE of prefill slabs: give --prefill-slab")
     moe_py = tt_metal / DEMO_MOE_PY
-    if "def slab_moe_hook" not in (moe_py.read_text() if moe_py.is_file() else ""):
+    text = moe_py.read_text() if moe_py.is_file() else ""
+    if "def slab_moe_hook" not in text:
         raise SystemExit(f"strata-tt-engine: --prefill-moe slab needs the demo hook (tt/patches/p1-slab-moe) in {tt_metal}")
+    column = getattr(ns, "expert_layout", "packed") == "column"
+    if column and "def slab_moe_chunks" not in text:
+        raise SystemExit(f"strata-tt-engine: the column-split layout needs the demo's chunk forms on the hook (tt/patches/p1-slab-moe 0002) "
+                         f"in {tt_metal}")
+    entry = SLAB_MOE_CS_ENTRY if column else SLAB_MOE_ENTRY
     have = environ.get(SLAB_MOE_ENV)
-    if have not in (None, "", SLAB_MOE_ENTRY):
-        raise SystemExit(f"strata-tt-engine: --prefill-moe slab sets {SLAB_MOE_ENV}={SLAB_MOE_ENTRY}; the environment already holds {have!r}")
-    environ[SLAB_MOE_ENV] = SLAB_MOE_ENTRY
+    if have not in (None, "", entry):
+        raise SystemExit(f"strata-tt-engine: --prefill-moe slab sets {SLAB_MOE_ENV}={entry}; the environment already holds {have!r}")
+    chunks = environ.get(SLAB_MOE_CHUNKS_ENV)
+    if chunks not in (None, "", "1" if column else "0"):
+        raise SystemExit(f"strata-tt-engine: {SLAB_MOE_CHUNKS_ENV}={chunks!r} does not match the expert layout "
+                         f"({'column' if column else 'packed'})")
+    environ[SLAB_MOE_ENV] = entry
+    if column:
+        environ[SLAB_MOE_CHUNKS_ENV] = "1"
     tt_dir = str(HERE.parent)
     if tt_dir not in sys.path:
         sys.path.append(tt_dir)

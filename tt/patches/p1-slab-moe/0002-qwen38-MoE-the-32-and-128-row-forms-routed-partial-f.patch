@@ -1,0 +1,240 @@
+From e674b386515fc14859f359bacf1c0acb290c0175 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 21:26:25 +0900
+Subject: [PATCH] qwen38 MoE: the 32- and 128-row forms' routed partial from
+ the slab function too (QWEN38_SLAB_MOE_CHUNKS=1), opt-in
+
+With QWEN38_SLAB_MOE set, QWEN38_SLAB_MOE_CHUNKS=1 sends the 32- and 128-row forms (the chunked prefill's chunks and padded tail, the
+MTP layer's 32 / 128-row twins) to the same function a slab calls, with the same contract and marking. A 32-row form so built runs the
+composed post (moe_post off: the function returns a partial, not moe_compute's combine; the gated shared partial is added as under
+QWEN38_FUSED_OFF=moe_post). Forms below 32 rows (decode, the verifier, lanes) keep moe_compute. A form built with the switch fails if
+the function is unset at its call. Off by default: without the variable nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_slab_moe_chunks_no_device.py   | 130 ++++++++++++++++++
+ .../blackhole/qwen38_flash_next/ttnn/moe.py   |  40 +++++-
+ 2 files changed, 167 insertions(+), 3 deletions(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_slab_moe_chunks_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_slab_moe_chunks_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_moe_chunks_no_device.py
+new file mode 100644
+index 0000000..866c01e
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_moe_chunks_no_device.py
+@@ -0,0 +1,130 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The chunk forms' routed-partial hook (``QWEN38_SLAB_MOE_CHUNKS=1`` with ``QWEN38_SLAB_MOE=module:function``) without a device: the
++switch and the forms it selects (32 and 128 rows; never decode, the verifier or a slab), that a selected form calls the function and
++marks its partial, that it fails when the function is gone, that the others keep the demo's own path, and that a selected 32-row form is
++built with the composed post (moe_post off)."""
++
++from __future__ import annotations
++
++import sys
++import types
++from types import SimpleNamespace
++
++import ttnn
++
++from models.demos.blackhole.qwen38_flash_next.ttnn import moe as moe_module
++
++HOOK = "fake_slab_moe_chunks:routed_partial"
++
++
++def _tensor(shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT):
++    return SimpleNamespace(shape=shape, dtype=dtype, layout=layout)
++
++
++def _moe(calls, *, rows, hook_chunks, routed_calls=1):
++    moe = object.__new__(moe_module.Qwen38TTNNMoE)
++    moe.row_contract = SimpleNamespace(full_hidden=(1, 1, rows, moe_module.HIDDEN_SIZE), routing=(1, 1, rows, moe_module.TOP_K))
++    moe.mesh_contract = SimpleNamespace(validate_tensor=lambda *a, **k: None,
++                                        mark_local_partial=lambda t, **k: calls.append(("mark", t, k["expected_shape"])))
++    moe.rows = rows
++    moe.routed_calls = routed_calls
++    moe.hook_chunks = hook_chunks
++    moe._routed_partial_stream = lambda *a, **k: calls.append(("stream",)) or "stream"
++    return moe
++
++
++def _args(rows):
++    weights = _tensor((8, 1, moe_module.EXPERTS_PER_DEVICE, 10, 320, 128), ttnn.bfloat4_b)
++    routing = moe_module.Qwen38TTNNRouting(_tensor((1, 1, rows, 10)), _tensor((1, 1, rows, 10)))
++    return _tensor((1, 1, rows, moe_module.HIDDEN_SIZE)), routing, weights, weights
++
++
++def _install(monkeypatch, fn):
++    name, _, attr = HOOK.partition(":")
++    module = types.ModuleType(name)
++    setattr(module, attr, fn)
++    monkeypatch.setitem(sys.modules, name, module)
++    monkeypatch.setattr(moe_module, "_SLAB_MOE_HOOKS", {})
++    monkeypatch.setenv(moe_module.SLAB_MOE_ENV, HOOK)
++
++
++def test_the_switch_selects_the_32_and_128_row_forms(expect_error) -> None:
++    on = {moe_module.SLAB_MOE_CHUNKS_ENV: "1", moe_module.SLAB_MOE_ENV: HOOK}
++    assert [moe_module.slab_moe_chunks(rows, on) for rows in (1, 5, 31, 32, 64, 128, 512, 2048)] == [
++        False, False, False, True, False, True, False, False]
++    for off in ({}, {moe_module.SLAB_MOE_CHUNKS_ENV: ""}, {moe_module.SLAB_MOE_CHUNKS_ENV: "0", moe_module.SLAB_MOE_ENV: HOOK}):
++        assert not moe_module.slab_moe_chunks(32, off) and not moe_module.slab_moe_chunks(128, off)
++    with expect_error(ValueError, match="needs"):  # allow-pytest.raises: pure contract test
++        moe_module.slab_moe_chunks(32, {moe_module.SLAB_MOE_CHUNKS_ENV: "1"})
++    with expect_error(ValueError, match="0 or 1"):  # allow-pytest.raises: pure contract test
++        moe_module.slab_moe_chunks(32, {moe_module.SLAB_MOE_CHUNKS_ENV: "yes", moe_module.SLAB_MOE_ENV: HOOK})
++
++
++def test_a_selected_form_takes_the_hook_and_marks_its_partial(monkeypatch) -> None:
++    for rows, routed_calls in ((32, 1), (128, 1), (128, 4)):    # the 32-row chunk; the 128-row chunk in one call or four
++        calls = []
++        partial = _tensor((1, 1, rows, moe_module.HIDDEN_SIZE))
++
++        def routed_partial(moe, full_hidden, routing, w01, w2, calls=calls, partial=partial):
++            calls.append(("hook", moe, full_hidden.shape, routing.indices.shape))
++            return partial
++
++        _install(monkeypatch, routed_partial)
++        moe = _moe(calls, rows=rows, hook_chunks=True, routed_calls=routed_calls)
++        assert not moe.slab
++        assert moe._routed_partial(*_args(rows)) is partial
++        assert [c[0] for c in calls] == ["hook", "mark"]
++        assert calls[0][1] is moe and calls[0][2] == (1, 1, rows, moe_module.HIDDEN_SIZE)
++        assert calls[1][1] is partial and calls[1][2] == moe.row_contract.full_hidden
++
++
++def test_an_unselected_form_keeps_the_demos_path(monkeypatch) -> None:
++    _install(monkeypatch, lambda *a: (_ for _ in ()).throw(AssertionError("the hook must not run")))
++    for rows in (32, 128):
++        calls = []
++        assert _moe(calls, rows=rows, hook_chunks=False)._routed_partial(*_args(rows)) == "stream"
++        assert calls == [("stream",)]
++
++
++def test_a_selected_form_without_the_function_fails(monkeypatch, expect_error) -> None:
++    monkeypatch.delenv(moe_module.SLAB_MOE_ENV, raising=False)
++    with expect_error(RuntimeError, match="no function"):  # allow-pytest.raises: pure contract test
++        _moe([], rows=32, hook_chunks=True)._routed_partial(*_args(32))
++
++
++class _Built(Exception):
++    """Raised by the stand-in mesh's arch(): the constructor has set the one-tile flags by then."""
++
++
++def _flags(monkeypatch, rows: int) -> moe_module.Qwen38TTNNMoE:
++    """The constructor up to its compute config (the first device call after the one-tile flags), on stand-ins: the fused forms of
++    moe_post and shared_expert on, the router tail composed (so the dense composite stays off and needs no placement)."""
++    fused = moe_module.fused
++    on = {name: fused.kernel(name).fused for name in ("moe_post", "shared_expert", "moe_dense")}
++    monkeypatch.setattr(fused, "resolve", lambda name, *a, **k: on.get(name, object()))
++    monkeypatch.setattr(moe_module.Qwen38TTNNPrefillDense, "resolve", classmethod(lambda cls, given, mesh: None))
++    mesh = SimpleNamespace(arch=lambda: (_ for _ in ()).throw(_Built()))
++    moe = object.__new__(moe_module.Qwen38TTNNMoE)
++    try:
++        moe_module.Qwen38TTNNMoE.__init__(
++            moe, mesh, SimpleNamespace(validate_mesh=lambda m: None), SimpleNamespace(shared_gate_up_scalar=object()),
++            tt_ccl=None, rows=rows)
++    except _Built:
++        return moe
++    raise AssertionError("the constructor did not reach its compute config")
++
++
++def test_a_selected_32_row_form_is_built_with_the_composed_post(monkeypatch) -> None:
++    monkeypatch.delenv(moe_module.SLAB_MOE_CHUNKS_ENV, raising=False)
++    plain = _flags(monkeypatch, 32)
++    assert plain.moe_post_fused and not plain.hook_chunks
++    monkeypatch.setenv(moe_module.SLAB_MOE_ENV, HOOK)
++    monkeypatch.setenv(moe_module.SLAB_MOE_CHUNKS_ENV, "1")
++    chunk = _flags(monkeypatch, 32)
++    assert chunk.hook_chunks and not chunk.moe_post_fused and not chunk.routing_in_l1 and chunk.shared_expert_fused
++    decode = _flags(monkeypatch, 1)                             # below 32 rows: moe_compute and its fused post, as today
++    assert decode.moe_post_fused and not decode.hook_chunks
++    long_chunk = _flags(monkeypatch, 128)
++    assert long_chunk.hook_chunks and not long_chunk.moe_post_fused
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py b/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py
+index baa5980..effad0b 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/moe.py
+@@ -175,6 +175,27 @@ def slab_moe_hook(environ=os.environ):
+     return _SLAB_MOE_HOOKS[spec]
+ 
+ 
++# QWEN38_SLAB_MOE_CHUNKS=1 (opt-in, with QWEN38_SLAB_MOE set): the 32- and 128-row forms (the chunked prefill's chunks and its padded
++# tail, the MTP layer's 32 / 128-row twins) take their routed partial from the same function, called as for a slab. Such a 32-row form
++# runs the composed post (the routed partial plus the gated shared partial, as under QWEN38_FUSED_OFF=moe_post): the function returns a
++# partial, not moe_compute's combine. Forms below 32 rows (decode, the verifier, lanes) keep moe_compute.
++SLAB_MOE_CHUNKS_ENV = "QWEN38_SLAB_MOE_CHUNKS"
++
++
++def slab_moe_chunks(rows: int, environ=os.environ) -> bool:
++    """Whether a ``rows``-row instance takes its routed partial from the QWEN38_SLAB_MOE function as a chunk form: QWEN38_SLAB_MOE_CHUNKS
++    is ``1`` and ``rows`` is 32 or 128. Unset or ``0``: never. ``1`` without QWEN38_SLAB_MOE, or any other value, is refused."""
++
++    value = environ.get(SLAB_MOE_CHUNKS_ENV, "")
++    if value in ("", "0"):
++        return False
++    if value != "1":
++        raise ValueError(f"{SLAB_MOE_CHUNKS_ENV} must be 0 or 1, got {value!r}")
++    if not environ.get(SLAB_MOE_ENV, ""):
++        raise ValueError(f"{SLAB_MOE_CHUNKS_ENV}=1 needs {SLAB_MOE_ENV}, the function the chunk forms call")
++    return rows in (PREFILL_CHUNK_ROWS, LONG_PREFILL_CHUNK_ROWS)
++
++
+ def _tensor_key(tensor) -> tuple[str, int]:
+     return (str(tensor.device()), int(tensor.tensor_id))
+ 
+@@ -478,6 +499,8 @@ class Qwen38TTNNMoE:
+     """One exact fixed-row MoE layer with streamed BF4_B routed weights."""
+ 
+     moe_post_fused = False
++    # QWEN38_SLAB_MOE_CHUNKS=1: a 32 / 128-row form takes its routed partial from the QWEN38_SLAB_MOE function
++    hook_chunks = False
+     shared_expert_fused = False
+     moe_dense_fused = False
+     routing_in_l1 = False
+@@ -560,7 +583,12 @@ class Qwen38TTNNMoE:
+         # as one program) and the fused shared expert (ttnn/fused/shared_expert: one concatenated linear, one eltwise
+         # program, the down linear); with the fused tail the routing rows land in moe_compute's drain-core shards.
+         one_tile = self.row_contract.row_tiles == 1
+-        self.moe_post_fused = one_tile and fused.resolve("moe_post") is fused.kernel("moe_post").fused
++        # QWEN38_SLAB_MOE_CHUNKS=1: the 32 / 128-row forms' routed partial comes from the QWEN38_SLAB_MOE function, so a 32-row form
++        # takes the composed post (moe_post adds moe_compute's combine, which the function does not produce)
++        self.hook_chunks = slab_moe_chunks(self.rows)
++        self.moe_post_fused = (
++            one_tile and not self.hook_chunks and fused.resolve("moe_post") is fused.kernel("moe_post").fused
++        )
+         self.shared_expert_fused = one_tile and fused.resolve("shared_expert") is fused.kernel("shared_expert").fused
+         self.routing_in_l1 = self.moe_post_fused and self._route_tail is fused.kernel("router_tail").fused
+         if self.shared_expert_fused and weights.shared_gate_up_scalar is None:
+@@ -1041,10 +1069,15 @@ class Qwen38TTNNMoE:
+         if packed_w0_w1.dtype != ttnn.bfloat4_b or packed_w2.dtype != ttnn.bfloat4_b:
+             raise RuntimeError("routed expert tensors must be BFLOAT4_B")
+ 
+-        if self.slab:
++        if self.slab or self.hook_chunks:
+             hook = slab_moe_hook()
+             if hook is not None:
+                 return self._routed_partial_hook(hook, full_hidden, routing, packed_w0_w1, packed_w2, phase_observer)
++            if self.hook_chunks:
++                raise RuntimeError(
++                    f"this {self.rows}-row form was built with {SLAB_MOE_CHUNKS_ENV}=1 and {SLAB_MOE_ENV} is now unset: "
++                    "its routed partial has no function"
++                )
+         return self._routed_partial_stream(full_hidden, routing, packed_w0_w1, packed_w2, phase_observer=phase_observer)
+ 
+     def _routed_partial_stream(self, full_hidden, routing: Qwen38TTNNRouting, packed_w0_w1, packed_w2, *, phase_observer=None):
+@@ -1510,7 +1543,8 @@ class Qwen38TTNNMoE:
+         return configs[key]
+ 
+     def _routed_partial_hook(self, hook, full_hidden, routing: Qwen38TTNNRouting, packed_w0_w1, packed_w2, phase_observer):
+-        """A slab's routed partial from the QWEN38_SLAB_MOE function; its result is checked and marked as the stream's is."""
++        """A slab's routed partial (or, with QWEN38_SLAB_MOE_CHUNKS=1, a 32 / 128-row form's) from the QWEN38_SLAB_MOE function; its
++        result is checked and marked as the stream's is."""
+ 
+         phase_observer("before-routed-dispatch")
+         partial = hook(self, full_hidden, routing, packed_w0_w1, packed_w2)
+-- 
+2.43.0
+

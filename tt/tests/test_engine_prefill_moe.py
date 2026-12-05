@@ -58,6 +58,35 @@ def test_slab_is_refused_without_slabs_without_the_hook_or_with_another_function
         E.apply_slab_moe_env({"QWEN38_SLAB_MOE": "slab.moe_tap:routed_partial"}, argparse.Namespace(prefill_slab=2048), tree)
 
 
+def test_the_column_layout_takes_every_form_through_the_cs_entry(tmp_path):
+    """With the column-split expert layout (expert_layout "column", the MoE balance's switch) the entry is routed_partial_cs and
+    QWEN38_SLAB_MOE_CHUNKS=1; refused without the demo's patch 0002 or against a contrary environment. The packed layout (or no such
+    attribute) is today's."""
+    tree = demo_tree(tmp_path)
+    moe_py = tree / E.DEMO_MOE_PY
+    column = argparse.Namespace(prefill_slab=2048, expert_layout="column")
+    with pytest.raises(SystemExit, match="0002"):
+        E.apply_slab_moe_env({}, column, tree)
+    moe_py.write_text(moe_py.read_text() + "def slab_moe_chunks(rows, environ):\n    pass\n")
+    saved = list(sys.path)
+    try:
+        env = {}
+        E.apply_slab_moe_env(env, column, tree)
+        assert env == {"QWEN38_SLAB_MOE": "slab.moe:routed_partial_cs", "QWEN38_SLAB_MOE_CHUNKS": "1"}
+        E.apply_slab_moe_env(env, column, tree)                                     # the same values: taken over
+        env = {}
+        E.apply_slab_moe_env(env, argparse.Namespace(prefill_slab=2048, expert_layout="packed"), tree)
+        assert env == {"QWEN38_SLAB_MOE": "slab.moe:routed_partial"}
+        with pytest.raises(SystemExit, match="already holds"):
+            E.apply_slab_moe_env({"QWEN38_SLAB_MOE": "slab.moe:routed_partial"}, column, tree)
+        with pytest.raises(SystemExit, match="does not match"):
+            E.apply_slab_moe_env({"QWEN38_SLAB_MOE_CHUNKS": "1"}, argparse.Namespace(prefill_slab=2048), tree)
+        with pytest.raises(SystemExit, match="does not match"):
+            E.apply_slab_moe_env({"QWEN38_SLAB_MOE_CHUNKS": "0"}, column, tree)
+    finally:
+        sys.path[:] = saved
+
+
 def test_the_demo_environment_applies_it(tmp_path, monkeypatch):
     env, seen = {}, []
     monkeypatch.setattr(E.os, "environ", env)

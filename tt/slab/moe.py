@@ -616,6 +616,8 @@ def routing_to_host(routing_scores, routing_indices):
 ROWS_MAX = 2048                    # the largest slab form (the demo's contracts; tt/engine/engine_main.py SLAB_ROWS)
 _SCRATCH: dict = {}                # id(mesh) -> the ROWS_MAX SlabMoe that owns the DRAM scratch every form shares
 _SLABS: dict = {}                  # (id(mesh), rows) -> the SlabMoe of that form (on the shared scratch)
+_CS_SCRATCH: dict = {}             # the column-split drop-in's (routed_partial_cs): id(mesh) -> the ROWS_MAX SlabMoeCs owning the scratch
+_CS_FORMS: dict = {}               #   (id(mesh), rows, x_src) -> the SlabMoeCs of that form (on the shared scratch)
 STATS = {"calls": 0, "forms": [], "overflows": 0}   # for the engine's INFO and the evidence: calls so far (warm passes and captures),
                                                     # forms built, the dispatch overflows seen by check_overflows
 
@@ -660,8 +662,12 @@ def slab_for(mesh, rows: int) -> SlabMoe:
     slab = _SLABS.get(key) or SlabMoe(mesh, rows, owner.ring_order, scratch=owner, own_partial=False)
     slab.keep_x = False                # x is untilized per call and freed after phase A
     _SLABS[key] = slab
-    STATS["forms"] = sorted({r for (_, r) in _SLABS})
+    _note_forms()
     return slab
+
+
+def _note_forms() -> None:
+    STATS["forms"] = sorted({r for (_, r) in _SLABS} | {r for (_, r, _) in _CS_FORMS})
 
 
 def check_overflows(raise_new: bool = True) -> int:
@@ -669,7 +675,7 @@ def check_overflows(raise_new: bool = True) -> int:
     one seen raises SlabMoeOverflow (raise_new) after recording it, so a request whose prefill overflowed fails instead of decoding from
     a wrong state. The engine calls it once after each prefill, and once after the warm passes with raise_new False (their own count,
     for INFO). Outside any capture: it reads the device."""
-    counts = {key: owner.overflow_counts() for key, owner in _SCRATCH.items()}
+    counts = {key: owner.overflow_counts() for key, owner in [*_SCRATCH.items(), *(((k, "cs"), o) for k, o in _CS_SCRATCH.items())]}
     total = sum(sum(chip) for per_chip in counts.values() for chip in per_chip)
     seen = STATS["overflows"]
     STATS["overflows"] = total
@@ -698,3 +704,84 @@ def routed_partial(moe, full_hidden, routing, packed_w0_w1, packed_w2):
                                          ttnn.DRAM_MEMORY_CONFIG)
     STATS["calls"] += 1
     return slab.run(full_hidden, packed_w0_w1, packed_w2, phases="DXABC", routing=(routing.scores, routing.indices), out=out)
+
+
+# ---- the column-split drop-in (QWEN38_SLAB_MOE=slab.moe:routed_partial_cs with QWEN38_SLAB_MOE_CHUNKS=1; tt/patches/p1-slab-moe 0002) --
+# docs/tt/prefill-rp1-slab-moe.md §20.5. With the column-split expert layout (docs/tt/moe-balance-plan.md; decode2's converter stores it
+# in the demo's two tensors, with their shapes) no form may run moe_compute: every serving form of a multiple of 32 rows up to 2,048
+# takes its partial here (the slabs, the 128- and 32-row chunks and the padded tail, the MTP layer's slab pass and twins, each with its
+# layer's tensors). The engine's --prefill-moe slab with the column layout sets both variables (tt/engine/engine_main.py).
+def cs_x_src(ttnn, full_hidden) -> int:
+    """Where X' puts x: 1 an L1 shard (from a DRAM interleaved x: the slabs' and the 128-row chunk's), 0 DRAM rows (from the 32-row
+    forms' gathered x, width-sharded in L1 on the dense linears' cores, ttnn/moe.py hidden_gather_memory_config; the demo untilizes that
+    same tensor to DRAM, ttnn/moe.py:1283)."""
+    mc = full_hidden.memory_config()
+    return 1 if (mc.buffer_type, mc.memory_layout) == (ttnn.BufferType.DRAM, ttnn.TensorMemoryLayout.INTERLEAVED) else 0
+
+
+def check_inputs_cs(ttnn, full_hidden, routing, rows: int) -> int:
+    """check_inputs for the column-split drop-in: any multiple of 32 rows from 32 to ROWS_MAX, and x either DRAM interleaved or (a
+    32-row form) sharded in L1. Returns the form's x_src."""
+    if rows % TILE or not TILE <= rows <= ROWS_MAX:
+        raise RuntimeError(f"slab.moe.routed_partial_cs: {rows} rows; it takes {TILE} to {ROWS_MAX} in steps of {TILE}")
+    x_src = cs_x_src(ttnn, full_hidden)
+    want = [("full_hidden", full_hidden, ttnn.bfloat16, ttnn.TILE_LAYOUT, (1, 1, rows, HIDDEN), x_src == 0),
+            ("routing.scores", routing.scores, ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, (1, 1, rows, TOP_K), False),
+            ("routing.indices", routing.indices, ttnn.uint16, ttnn.ROW_MAJOR_LAYOUT, (1, 1, rows, TOP_K), False)]
+    for name, t, dtype, layout, shape, sharded in want:
+        mc = t.memory_config()
+        got = (tuple(int(v) for v in t.shape), t.dtype, t.layout)
+        where = (mc.buffer_type, mc.memory_layout)
+        if got != (shape, dtype, layout):
+            raise RuntimeError(f"slab.moe.routed_partial_cs: {name} is {got}, the kernels read {(shape, dtype, layout)}")
+        if sharded:
+            if rows != TILE or mc.buffer_type != ttnn.BufferType.L1:
+                raise RuntimeError(f"slab.moe.routed_partial_cs: {name} is {where} at {rows} rows; x is DRAM interleaved, or L1 sharded at "
+                                   f"{TILE} rows")
+        elif where != (ttnn.BufferType.DRAM, ttnn.TensorMemoryLayout.INTERLEAVED):
+            raise RuntimeError(f"slab.moe.routed_partial_cs: {name} is {where}, D' reads it DRAM INTERLEAVED")
+    return x_src
+
+
+def cs_form(mesh, rows: int, x_src: int) -> "SlabMoeCs":
+    """The SlabMoeCs of a form. The first call on a mesh allocates the shared DRAM scratch (sized for ROWS_MAX) and zeroes its tables
+    (host writes): it must come in the demo's eager warm passes, so it is refused under a trace capture. Later forms allocate nothing on
+    the device."""
+    import importlib
+
+    import ttnn
+    key = (id(mesh), rows, x_src)
+    form = _CS_FORMS.get(key)
+    if form is not None:
+        return form
+    owner = _CS_SCRATCH.get(id(mesh))
+    if owner is None:
+        if ttnn.is_trace_capture_active(mesh):
+            raise RuntimeError("slab.moe.routed_partial_cs: the first call under a trace capture; the demo's warm passes must reach it "
+                               "first (its scratch and tables are allocated and zeroed then)")
+        bf4 = importlib.import_module("models.demos.blackhole.qwen38_flash_next.ttnn.bf4")
+        owner = SlabMoeCs(mesh, ROWS_MAX, bf4.qualify_live_bf4_ring(mesh), own_partial=False)
+        owner.keep_x = False
+        owner.ensure_tables()
+        _CS_SCRATCH[id(mesh)] = owner
+        _CS_FORMS[(id(mesh), ROWS_MAX, 1)] = owner
+    form = _CS_FORMS.get(key) or SlabMoeCs(mesh, rows, owner.ring_order, x_src=x_src, scratch=owner, own_partial=False)
+    form.keep_x = False                # the x shard (or rows) is made per call and freed after A'
+    _CS_FORMS[key] = form
+    _note_forms()
+    return form
+
+
+def routed_partial_cs(moe, full_hidden, routing, packed_w0_w1, packed_w2):
+    """A demo form's routed partial from the column-split slab MoE (D', X', A', B', C, all enqueued), with the layer's column-split
+    tensors as the demo passes them. A new partial per call, as routed_partial's."""
+    import ttnn
+    if ttnn.graph.is_graph_capture_active():
+        raise RuntimeError("slab.moe.routed_partial_cs under a graph capture: its buffers would not be real")
+    rows = int(full_hidden.shape[2])
+    x_src = check_inputs_cs(ttnn, full_hidden, routing, rows)
+    form = cs_form(moe.mesh_device, rows, x_src)
+    out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, 1, rows, HIDDEN]), ttnn.bfloat16, ttnn.TILE_LAYOUT, moe.mesh_device,
+                                         ttnn.DRAM_MEMORY_CONFIG)
+    STATS["calls"] += 1
+    return form.run(full_hidden, packed_w0_w1, packed_w2, phases="DXABC", routing=(routing.scores, routing.indices), out=out)

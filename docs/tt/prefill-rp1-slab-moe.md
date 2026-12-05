@@ -864,9 +864,32 @@ The slab MoE takes any R that is a multiple of 32, up to 2,048. The scratch is s
 - the 32-row chunks and the padded tails (`_routed_local_sum`): with the hook set, `moe_post_fused` is off for them, so the hook's
   partial and the shared partial go through the unfused add (ttnn/moe.py:1955-1960);
 - the MTP layer's slab pass and its 32 / 128-row twins (`mtp_v2.py:2943-2945, 3188`), with the MTP layer's tensor.
-It also skips `admit_slab_call` (moe_compute under NO_DISPATCH) when the hook is set, and accepts the column-split tensor in the
-128-expert shape checks (ttnn/moe.py:1029-1042). The small forms are weights-bound, at the same bytes as moe_compute's today: at 32 rows
-~240 experts × 0.69 MB = 0.17 GB per chip, against moe_compute's ~60 local experts × 2.76 MB.
+The plan had it also skip `admit_slab_call` (moe_compute under NO_DISPATCH) when the hook is set, and accept the column-split tensor in
+the 128-expert shape checks (ttnn/moe.py:1029-1042); as built, neither is needed (below). The small forms are weights-bound, at the
+same bytes as moe_compute's today: at 32 rows ~240 experts × 0.69 MB = 0.17 GB per chip, against moe_compute's ~60 local experts × 2.76 MB.
+
+**As built (2026-12-05):**
+- **The demo patch** is `tt/patches/p1-slab-moe/0002`. `QWEN38_SLAB_MOE_CHUNKS=1`, with `QWEN38_SLAB_MOE` set, sends the 32- and 128-row
+  forms to the same function as the slabs (`slab_moe_chunks(rows)`, `hook_chunks`). Every chunk form, MTP twins included, is a
+  `Qwen38TTNNMoE` built by `_chunk_moe` (layer.py:1266), so one flag in the constructor covers them all.
+- **A 32-row form so built** runs the composed post: `moe_post_fused` off, so `routing_in_l1` and the moe_dense composite are off too.
+  The routing then lands in DRAM (the router tail's default, ttnn/fused/router_tail/__init__.py:221), and the fused shared partial is
+  gated before the add (ttnn/moe.py:1944-1960 of the pinned tree before 0002, as under QWEN38_FUSED_OFF=moe_post). The composite's
+  saving on these forms is lost: a cost to measure.
+- **Forms below 32 rows** (the demo's decode, verifier and lanes) keep moe_compute. With the external decode they serve nothing. They still
+  run in the demo's warm passes and captures, on the column-split tensors, with wrong values that nothing reads. So the column layout
+  must be refused with the demo's own decode (item e).
+- **Kept:** `admit_slab_call` runs moe_compute under NO_DISPATCH, so it only validates; it never reads the weights. The column-split
+  tensors have the demo's shapes and placement, so the 128-expert checks pass unchanged.
+- **The function** is `slab.moe:routed_partial_cs`. It takes any multiple of 32 rows from 32 to 2,048, x DRAM interleaved (X' to an L1
+  shard) or, at 32 rows, x width-sharded in L1 (X' to DRAM rows, as the demo's own untilize of that tensor, ttnn/moe.py:1283). The routing
+  must be DRAM interleaved. One SlabMoeCs per (rows, x_src) runs on one owner's scratch and tables. The owner is made at the first call;
+  under a trace capture that is refused, since the demo's warm passes must come first. D', X', A', B' and C run every call, with a new
+  partial per call. `check_overflows` and the engine's INFO cover it beside the packed drop-in.
+- **The engine:** `--prefill-moe slab` with `expert_layout` "column" (item e's switch, not built yet; until then the attribute is absent and
+  the layout is packed) sets both variables. It refuses a demo tree without 0002 or a contrary environment.
+- **Not seen yet on the device:** the A' CBs (about 0.7 MB a core) beside the chunk forms' L1 tensors (the 32-row form's x, the shared
+  partial). A clash raises at enqueue; it does not hang.
 
 ### 20.6 The G2 timing probe (one slab_check run, about 25 min)
 
@@ -1042,6 +1065,32 @@ windows against today's 0.233. With it G2's ratios are 1.192 / 1.182 / 1.110, ov
 **Expected:** builder B' at about 52 + 40 + 15 + 30 + 45 µs, so D' at 0.20-0.28 ms and G2 at about 1.06-1.09. The uncertain part is
 item 4: if L1 latency is not what bounds LPT, LPT stays near 100 µs and D' lands near 0.31 ms. The check is the same: cs-g2d's
 equality and marks.
+
+**Measured (queue194, 5894c91a; `probes/p1/cs-g2d2`):** D'2 equals the host on every chip and window, the repeats are bit-equal, and
+the sums match the oracle as before.
+
+| Window | D' before | D'2 | Today's D | G2 ratio |
+| --- | --- | --- | --- | --- |
+| prompt 0, layer 24 | 0.445 | 0.256 | 0.233 | **1.089** |
+| prompt 0, layer 10 | 0.444 | 0.254 | 0.232 | **1.077** |
+| prompt 1, layer 22 | 0.478 | 0.275 | 0.234 | **1.015** |
+
+**G2 passes with D' measured.** The steps (prompt 0, layer 24, µs, before → after):
+
+| Core | Wait | Units | Sort | LPT | Pages | Total |
+| --- | --- | --- | --- | --- | --- | --- |
+| builder A' | 96.5 → 52.2 | 43.7 → 37.3 | 110.2 → 26.2 | 104.3 → 61.1 (with the bucket before) | 66.3 → 75.4 | 421 → 252 |
+| builder B' | 96.5 → 52.2 | 74.6 → 42.5 | 106.4 → 25.2 | 99.1 → 57.9 | 63.7 → 72.5 | 441 → 251 |
+| builder C | 0 | 9.0 → 9.4 | 22.9 | 117.3 → 68.4 | 52.0 → 60.6 | 202 → 162 |
+
+- **The prefix cores** take 80 µs, down from 92: their prefix sums drop from 41.6 to 29.3 µs with the totals RISC-local, and the builders
+  are signalled 1.2 µs after the tile exchange.
+- **The RISC-local heap** made LPT about 40% faster (C's LPT alone: 117 → 68 µs). It still costs about 130 ns a unit: the 64-bit keys
+  on a 32-bit core, and each unit's cost read from L1.
+- **The pages** take about 9 µs more than bucket + encode_page did: the bucket's time moved into them, and they remain the largest
+  step.
+- **Left over today's D:** +0.02 to +0.04 ms. The next levers, if wanted: 32-bit LPT keys (a load stays under 2^24 ns), the units built
+  on the 8 prefix cores, 16 prefix cores.
 
 **Next levers if needed:** the units built on the 8 prefix cores, each sending a sorted run for the builder to merge; 16 prefix cores
 (the prefix sums are 42 µs); the pages split with a helper core.
