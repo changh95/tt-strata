@@ -537,3 +537,22 @@ mtp_chained_acceptance), `docs/tt/evidence/p1-prefill-rp3-2026-12-04.json`, `doc
   compute-bound there. Our kernel's first device run (synthetic) is correct (PCC >= 0.9996, bit-equal repeats) but no faster than
   the demo far out (10.8 against ~10.6 ms a layer; 3.2 against 6.7 near the start), and HiFi2 does not help: the per-chunk
   bottleneck is being found before the per-layer runs.
+
+## 2026-12-05: the ring fabric serves by default (prompt +3 / +7 / +7%)
+Evidence: `docs/tt/evidence/p1-fabric-ring-serving-2026-12-05.json` (queue171).
+- **Serving** (owner 2026-12-05, 9cce934f): the engine opens T2's four chips as a ring (`--fabric ring`: FABRIC_1D_RING with
+  `tt/serve/ring-1x4-2links.textproto` on the tt-metal-p1 build with `tt/patches/p1-fabric-ring`), so the 3-0 links carry traffic
+  too. The demo's all-gathers follow the fabric and run as a ring; the resident's hubs route over it (`RESIDENT_FABRIC_RING=1`).
+  make_run_config's default is the ring where its records exist: `run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-ring.json`,
+  records required. `--fabric line` gives the earlier config, whose records still replay 13/13.
+- **Same tokens:** the ring's records (`--repeat 2`) are byte-identical to the line's; Ref A' 14 hard mismatches and 30 near ties
+  (as the line); G7 49/50; every speed prompt's 256 tokens equal on both.
+- **Speed** (same build, back to back, start below 50 C, max 66.5 C, AICLK 1350 MHz): prompt 2,039 / 3,115 / 3,464 ->
+  2,109 / 3,320 / 3,720 tok/s at 1K / 4K / 32K (+3.4% / +6.6% / +7.4%); the 32K first token 9.26 -> 8.62 s, ~41 ms a 2,048-row
+  slab (estimated -40 from the all-gathers). Output 154.5 / 143.5 / 141.5 tok/s (+0.5-1.1%, within the spread). Against the stop line:
+  prompt 1K passes, 4K 69%, 32K 65%; output 91% / 84% / 83% of 170.
+- **Left on the line:** the demo's reduce-scatters (the MoE output's and the GDN / QSA o_proj's), ~28 ms a 2,048-row slab near
+  30K. Moving them needs the demo's collective topology set to Ring (several modules accept only Linear; the topology is part of
+  the component cache identity): a demo patch and a cache rebuild for ~12-18 ms a slab, a candidate for later.
+- **Checks on the CPU:** the resident-mtp programs at KCB 40 are byte-identical on the ring and the line (margin 2,032 B, D11b);
+  only the hub's code changes, and it is far below the streamers' (kernel_size --fabric).

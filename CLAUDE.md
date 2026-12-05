@@ -12,7 +12,7 @@ CORRECT engine; speed after that. Goal = the engine runs correctly on the device
 Target hardware (owner, 2026-11-19 and 2026-12-01; `docs/phases.md`). The Galaxy of M0/M1 was only a fast development machine.
 | Target | Hardware | Must run |
 | --- | --- | --- |
-| **T2** | **QuietBox 2**: 2x p300c = 4 Blackhole chips in one ring; demo profile `tt-quietbox-2` (this host) | Qwen3.8-Flash-Next (all experts resident, 1x4 line) and DeepSeek V4.1-Flash (host tier) |
+| **T2** | **QuietBox 2**: 2x p300c = 4 Blackhole chips in one ring; demo profile `tt-quietbox-2` (this host) | Qwen3.8-Flash-Next (all experts resident, 1x4; the FABRIC_1D_RING fabric in serving from 2026-12-05) and DeepSeek V4.1-Flash (host tier) |
 | **T1** | one **p150a** (PCIe Gen5 x16) in a desktop with an RTX 5090 | Qwen3.8-Flash-Next (single chip, tiered experts) |
 
 - Priorities, in order: correct output > works in BOTH single-chip and multi-chip mode > 262,144-token context >

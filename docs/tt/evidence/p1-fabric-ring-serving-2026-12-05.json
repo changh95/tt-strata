@@ -1,0 +1,62 @@
+{
+ "date": "2026-12-05",
+ "stage": "P1: the ring fabric in serving (owner 2026-12-05: 'ring 서빙에 적용하는걸로 결정')",
+ "code": "9cce934f (engine --fabric ring, tt/engine/engine_fabric.py; make_run_config --fabric; kernel_size --fabric), on tt-metal-p1 with tt/patches/p1-fabric-ring built (7a6a2ed9711); queue171, strata-data/probes/p1/ring3/ring-serving.sh (132bbbc1)",
+ "what": "--fabric ring: the engine opens T2's four chips with FABRIC_1D_RING and tt/serve/ring-1x4-2links.textproto ([LINE, RING]), so the 3-0 links carry traffic too. The demo's ttnn.all_gather calls run as a ring (their topology argument is ignored, the op follows the fabric: all_gather.cpp:143-160, all_gather_device_operation.cpp:308-322); the resident decode's hubs route over the ring (RESIDENT_FABRIC_RING=1, mlp_hub.cpp kRing). The demo's reduce_scatter / all_reduce calls name collective_topology = Linear (tools/qwen38_chat_session.py:3678) and stay on the line. No demo change.",
+ "configs": {
+  "ring": "run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-ring.json: the serving config (resident-mtp, KCB 40, --prefill-moe slab, --prefill-qsa slab, 131,072) + --fabric ring, its own records required (ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-ring-greedy-records.jsonl)",
+  "line": "run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa.json (D11b's serving config, records md5 4872f7d7), unchanged",
+  "args_that_differ": "before the ring records: --fabric (None, ring), --replay-gate (require, report); after: --fabric, --replay-records; env equal",
+  "make_run_config --fabric line": "reproduces the line config's args and env exactly (the line config names no fabric: the engine's default)"
+ },
+ "size_check_cpu": {
+  "tool": "tt/resident/kernel_size.py --program fed --kcb 40 / --program tpot --kcb 48 --rows 1,2 --timeline on, --fabric line and ring, on 81ce1ac0's kernels",
+  "fed_kcb40": "line and ring byte-identical on every chip of main and draft; worst main chip 2: 109,616 B of 111,648 B, margin 2,032 B",
+  "tpot_kcb48": "line and ring byte-identical; worst tpot-r2-ts chip 1: 110,768 B of 119,840 B, margin 9,072 B",
+  "why": "only the hub changes (fabric_ring 0 -> 1; the end chips take both directions' sends and wrap connections, like the middle chips): its largest brisc binary 16,548 -> 16,568 B, far below the streamer group (106.5-108.6 KB) that sets every part of the program size"
+ },
+ "smoke_ring_line_records": {
+  "phases": "start, bitexact, stop, quit: ok",
+  "info": "fabric=FABRIC_1D_RING mesh_descriptor=ring-1x4-2links.textproto decode=resident-mtp prefill_moe=slab.moe:routed_partial prefill_qsa=slab.qsa:attention_rows replay=pass replay_records=13/13_records_identical (the line's records, gate report)",
+  "startup_s": 505,
+  "note": "the first start on the ring config: the ring's fabric router kernels and the kRing hub kernels compiled into the JIT cache; later starts 184-202 s, as the line's 184-186 s"
+ },
+ "records": {
+  "device": "pack_records.py device --repeat 2 through the ring config: two passes identical (deterministic), decode resident-mtp",
+  "cmp_with_line_records": "byte-identical to the line's records (ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-greedy-records.jsonl): the all-gathers only move bytes, the sums keep their line order, the hubs add their slots in slot order",
+  "ref_a_prime": "check pass, gate_exact, 14 hard mismatches and 30 near ties: equal to the line's check.json (D11b: 14 / 30)",
+  "written": "ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-ring-greedy-records.jsonl (through a .tmp moved under a lock that excludes the script's cancel)"
+ },
+ "G7": "GSM8K first 50 through the ring config: 49/50 (the line after D11b: 49/50)",
+ "smoke_ring_own_records": "start, bitexact, stop, quit ok; replay=pass replay_records=13/13_records_identical (its own records, required); startup_s 202",
+ "smoke_line_after": "start, quit ok on the unchanged line config: fabric=FABRIC_1D, replay=pass, 13/13 identical (records required): the line path did not move",
+ "speed": {
+  "method": "tt/tools/engine_speed.py run, ref/speed-prompts-code-review.jsonl, --gen 256, two runs a length; the ring config then the line config back to back, each started below 50 C",
+  "ring": {
+   "code-review-1000-r0": {"prompt_tok_s": 2114.6, "output_tok_s": 153.41, "first_token_s": 0.473},
+   "code-review-1000-r1": {"prompt_tok_s": 2103.5, "output_tok_s": 155.68, "first_token_s": 0.476},
+   "code-review-4000-r0": {"prompt_tok_s": 3319.8, "output_tok_s": 146.58, "first_token_s": 1.206},
+   "code-review-4000-r1": {"prompt_tok_s": 3319.2, "output_tok_s": 140.43, "first_token_s": 1.206},
+   "code-review-32000-r0": {"prompt_tok_s": 3722.9, "output_tok_s": 135.47, "first_token_s": 8.613},
+   "code-review-32000-r1": {"prompt_tok_s": 3717.3, "output_tok_s": 147.62, "first_token_s": 8.627}
+  },
+  "line_same_build": {
+   "code-review-1000-r0": {"prompt_tok_s": 2047.5, "output_tok_s": 152.75, "first_token_s": 0.489},
+   "code-review-1000-r1": {"prompt_tok_s": 2030.0, "output_tok_s": 154.7, "first_token_s": 0.493},
+   "code-review-4000-r0": {"prompt_tok_s": 3110.2, "output_tok_s": 144.87, "first_token_s": 1.287},
+   "code-review-4000-r1": {"prompt_tok_s": 3119.9, "output_tok_s": 138.92, "first_token_s": 1.283},
+   "code-review-32000-r0": {"prompt_tok_s": 3467.7, "output_tok_s": 135.44, "first_token_s": 9.247},
+   "code-review-32000-r1": {"prompt_tok_s": 3459.4, "output_tok_s": 145.94, "first_token_s": 9.269}
+  },
+  "same_tokens": "the 256 generated tokens of every speed prompt are identical on the ring and the line",
+  "thermal": {
+   "ring": "01:57:40-02:01:20Z, start 49.96 C, max 62.5 / 66.5 / 62.8 / 66.2 C (chips 0-3), AICLK median 1350 MHz on every chip (800 at idle), no thermal trip",
+   "line": "02:07:31-02:11:11Z, start 49.96 C, max 62.4 / 66.5 / 62.8 / 65.8 C, AICLK median 1350 MHz, no thermal trip"
+  },
+  "reading": "prompt, mean of r0 / r1: 2,039 -> 2,109 tok/s at 1K (+3.4%), 3,115 -> 3,320 at 4K (+6.6%), 3,464 -> 3,720 at 32K (+7.4%); output 153.7 -> 154.5, 141.9 -> 143.5, 140.7 -> 141.5 (+0.5-1.1%, within run spread; phase 2a measured the hub ring at -0.05 to -0.10 ms a step). 32K first token 9.258 -> 8.620 s (-0.638 s over ~15.65 slabs of 2,048 rows: ~41 ms a slab), 4K 1.285 -> 1.206 s (-79 ms, 2 slabs), 1K 0.491 -> 0.474 s (-17 ms, one 1,024-row slab). The estimate was -40 ms a 2,048-row slab from the all-gathers alone (93 ms a slab near 30K at ~0.55x, probes/p1/d1s-dev-32k trace 21).",
+  "against_the_stop_line": "prompt 1,578 / 4,825 / 5,692 tok/s (docs/tt/speed-bar.md): 1K passes, 4K 69%, 32K 65%; output ~154 / 143 / 142 against 170 (91% / 84% / 83%)"
+ },
+ "remaining_on_the_line": "the reduce-scatters: the MoE output's (ReduceScatterMinimalAsync, 49 a slab) and the GDN / QSA o_proj's (ReduceScatter, 51 a slab), ~28 ms a 2,048-row slab near 30K (13.6-15.6 + 12.8-14.4 ms per chip). Ring reduce-scatters ran at 0.33-0.60x the line in the probe, so ~12-18 ms a slab is left. Moving them needs collective_topology = Ring in the demo, which several modules refuse (gr.py:526, embedding.py:208) and which is part of the component cache identity (builder.py:786, 814): a demo patch and a cache rebuild, a candidate for later.",
+ "decision": "make_run_config's default is --fabric ring where the ring path's own records exist on a tree with the patch built (the --prefill-qsa pattern); its default output now equals the ring config (args and env). The line config keeps its records and still replays bit-exact.",
+ "raw": "strata-data/probes/p1/{ring3/ring-serving.log, ring3/smoke-ring, ring3/records-device, ring3/g7-ring, ring3/smoke-ring-own, ring3/smoke-line, ring3/speed-ring, ring3/speed-line, ring3/*.json, queue171.log}, strata-data/ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-ring-records/"
+}
