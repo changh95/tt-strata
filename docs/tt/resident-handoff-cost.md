@@ -1,0 +1,137 @@
+# The resident start after the prefill: where 76-81 ms go, and how to cut them (2026-12-06)
+
+Status: analysis only. It uses queue210's cost run and the code at main 0bece427, plus a CPU timing of the host steps. No device time
+was used. The demo paths below (`demo:`) are relative to `strata-deps/tt-metal-p1/models/demos/blackhole/qwen38_flash_next/`.
+
+## 1. What queue210 measured
+
+`tt/tools/decode_profile.py --time-handoff` ran on the serving config (resident-mtp, so R7), with 6 prompts
+(probes/p1/costrun/cost-run.log). "After the driver" is the flow's prefill time less the driver's wall time
+(engine_resident.py:287-322). The table lists the min-max over the 6 prompts (200 to 32,055 tokens), in ms:
+
+| Step | ms | What it is |
+| --- | --- | --- |
+| After the driver | 75.4-80.7 | `prefill_external` beyond the driver's wall time, plus `r.start` |
+| `r.start` | 60.2-61.9 | `_handoff`, then `_first_state` |
+| `_handoff` | 59.3-61.1 | r7_engine.py:378-394 |
+| `model._page_copy` | 1.3-1.5 | the GDN states, device to device, then a synchronize |
+| `_demo_host` | 7.1-8.0 | host reads of the demo's state |
+| `images_from_demo` | 16.1-16.8 | the host images |
+| uploads | 2.8-3.1 | 16 `copy_host_to_device_tensor` calls (15 in `_handoff`, 1 in `_first_state`) |
+| `_first_state` | 0.9 | the first step's PLE rows and token state |
+| Untimed in `_handoff` | about 32 | (`_handoff` less the four timed parts) |
+| Outside `r.start` | 15.1-19.3 | (after the driver less `r.start`) |
+
+None of these grow with the prompt, except about 4 ms outside `r.start` at 32K (§2.4).
+
+## 2. Where the time goes, from the code
+
+### 2.1 The untimed 32 ms: one float32 conversion of a 75 MB image
+
+- `_handoff` passes the conv-history image to `ttnn.from_torch(img["hist"], dtype=ttnn.bfloat16, mesh_mapper=per_chip)`
+  (r7_engine.py:382). The image is float32 [4,608, 4,096], or 75.5 MB: `_hist_host` makes it with `torch.zeros`, which is float32
+  (model.py:4231).
+- `from_torch` turns it into bf16 on the host and splits it over the 4 chips. That is 37.7 MB, all of `hist_t` ([1,152, 4,096] a chip).
+- Only 1,843,200 of its 18.9 M elements are real history (9.8%). The rest is zeros: the 4th pair slot, and the padding of each
+  row's column blocks.
+- **CPU timing** (probes/p1/hof: the verify model built on the fake mesh, the p1 tree's ttnn, nice 19, no mapper, so a lower
+  bound): `from_torch` of this image takes 32-43 ms. That matches the 32 ms.
+- The other untimed steps are small: the PLE ring's conversion takes 0.35 ms; the 13 raw-key rings' take 0.17 ms in all (timed
+  row-major: tilizing needs a device); then `demo_mapper` and `topology_of`.
+
+### 2.2 `images_from_demo`, 16 ms: almost all of it is the same image
+
+The CPU timing splits it as follows:
+- `_hist_host`: 12.9-15.7 ms. This includes 5-5.7 ms for the 75.5 MB `torch.zeros`, plus 36 x 5 fancy-index writes.
+- The 144 history rows into the State: 0.2 ms.
+- The PLE ring: 0.05-0.1 ms.
+- The 13 ring selects: 0.05 ms.
+
+### 2.3 `_demo_host`, 7-8 ms: 50 blocking reads, 91% of the bytes unused
+
+r7_engine.py:347-360 makes three groups of reads:
+- 36 reads of the GDN conv histories. Each is [1,1,32,2560] bf16 TILE a chip, and it is read whole: 23.6 MB over the 4 chips for 3
+  useful rows a tile.
+- The PLE history.
+- 13 kept raw keys. These are replicated, so each is read from all 4 chips, and only chip 0's copy is used.
+
+Each read is a blocking `to_torch`: a device read, a host untilize, then a concat.
+
+### 2.4 Outside `r.start`, 15-20 ms: the demo's reset before the prefill
+
+The time outside `r.start` is 15.1, 15.1, 15.2, 15.7, 15.7 and 19.3 ms, from 200 to 32,055 tokens. That fits 15.0 ms fixed plus
+0.13 us a token.
+
+- **The fixed 15 ms is `prefill_external`'s `self.reset()`** (demo:tools/qwen38_chat_session.py:1424). It calls
+  `chain.reset_and_seed` (:2269-2283), which runs before the driver starts its clock (demo:tools/qwen38_prefill_driver.py:556).
+  It issues one eager op per buffer:
+  - for the 36 GDN layers, a `ttnn.copy` of zeros into the recurrent state and each of the 4 conv slots: 180 ops
+    (demo:ttnn/gdn.py:702-708);
+  - for the 12 QSA layers and the MTP layer, a `ttnn.fill` of the staging tile and of the raw-key ring: 26 ops
+    (demo:ttnn/qsa.py:3709-3722);
+  - for the PLE layer, 9 copies (demo:ttnn/ple.py:331-334).
+
+  Then come the position and token-row writes, a synchronize, and two blocking reads (the position, and the token-row check).
+  That is 215 eager ops, so about 65-70 us an op. The device work is small (about 28 MB of zero copies a chip, about 1 ms or
+  less). So this is mostly host dispatch.
+  - The figure of 65-70 us an op is inferred from the totals, not timed one op at a time.
+  - It is 3-5 times the per-op cost that the R6 design assumed ("1-2 ms for about 110 eager ops", resident-r6-handoff.md §4.1).
+    A device-side hand-off should be one generic_op program, not eager ops.
+- **The 0.13 us a token** is the Python passes over the prompt:
+  - the vocabulary check and the image-lane scan (demo:tools/qwen38_chat_session.py:1385-1387);
+  - `ahead` (:966);
+  - the driver's `int()` list before its clock starts (demo:qwen38_prefill_driver.py:545);
+  - `committed.extend`.
+
+  At 32K this is about 4 ms against a 7.5 s prefill. Leave it.
+
+## 3. Options, with estimates
+
+Savings are per request, and every request pays them. For scale, after the driver is 6-8% of TTFT at 1K-4K.
+
+| | Change | Saves (ms) | Cost | Device check |
+| --- | --- | --- | --- | --- |
+| A1 | Host only, r7_engine.py: build the conv image as one precomputed scatter into a reused bf16 buffer, and pass bf16 to `from_torch` | about 35-45: `images_from_demo` 16 -> 2, the conversion 32 -> 2-12 | small; one file | bit-identical `hist_t` (the CPU test below), then a serving speed run |
+| A2 | A1, plus the conv history as the compact pages that `prefill/kernels/hist_scatter.cpp` scatters on the device (no kernel edit) | A1 + about 5-15 (estimate): no 37.7 MB image, conversion or upload | medium | the same, plus one `hist_t` byte compare against the A1 path |
+| B | The R6 plan (§4.1) as one generic_op program: a gather kernel reads the demo's chunk-state tiles (3 history rows, 9 PLE rows, the kept raw rows) into `hist_t`, the PLE ring and the raw rings; the GDN page copy joins it | about 56: `r.start` 60 -> 3-4 | a new kernel file, a CPU mirror, tests | the bytes of all three targets against the host path, then speed |
+| C1 | Trace the demo's reset: capture the 215 copies and fills once, with the demo's other captures; the position and token-row writes stay host writes | about 13 (15 -> 1.5-2) | a demo patch | the reset state compared after the replay |
+| C2 | Reset after the request instead of before the prefill: the flow resets the session when the resident is done, and `prefill_external` gets a flag to skip its own reset | 15 from TTFT; the work moves between requests | a smaller demo patch, and a "clean" bit in the flow | the same first token and records |
+
+Notes:
+- **A1 is measured on the CPU.**
+  - A scatter map built from `_hist_host` by a probe gives the same `hist_t` bits as the current path at P = 199, 3,999 and
+    32,054 (`fast_equal`; P mod 4 = 3 and 2). It takes 1.6-1.9 ms.
+  - The map depends on P mod 4 (the pair slots' ring). So build four maps at the resident's build, or build one map and shift its
+    slot blocks. Each map is 1.84 M int32 pairs.
+  - `from_torch` of a bf16 image takes 1.8-12.5 ms on the CPU. This number is noisy: the timing shared the CPU with G1's
+    kernel_size builds. Time it again in the next cost run.
+- **A2's kernel already has the form R7 needs.**
+  - `hist_scatter.cpp` writes rows x 32 chunks at `tile * 32 * rows` in pair slots: compile-time args `rows 2, slots 4,
+    slot_elems 1024`, as the owner's verify prefill uses it (pp_prefill.py:2258-2360).
+  - R7's ring starts at P, not at 0. So write all 4 slots (`written = 4`), with zeros in the unused one: 1.47 MB a chip.
+  - The bytes it does not write must already be zero. They are, because the flow resets the resident after every request and
+    the build's warm ends with a reset.
+  - Allocate the compact tensor once at build, and upload into it.
+- **B also removes the 7-8 ms of reads.** It can be queued right behind the last replay, with no host sync in between (R6 §2,
+  point 3). The raw rings come out the same as the host's 0/1 matmul, except that -0.0 stays -0.0: compare values, not bits.
+- **Neither "keep the state in the resident's layout" nor "build the images during the last slab" pays off.**
+  - The three inputs (the conv rows, the PLE rows and the kept raw keys) are outputs of the last chunk, so nothing can be read
+    before the drain. What depends only on P is under 1 ms after A1.
+  - Making the demo's chunk programs write the resident's layout would change 36 layers' captured slab traces. That is more work
+    than B, for about 1 ms more.
+- **Outside TTFT:** the resident's own `reset()` after each request rebuilds the zero images of `state_t` and `hist_t` on the host
+  (model.py:4680-4685, `_initial_of`). This is not measured. It adds to each request's wall time, not to TTFT. The same fixes
+  apply: a device zero fill, as `clear_slot` does (model.py:3631-3738).
+
+## 4. Recommended order
+
+1. **A1** first. It is one file, the CPU proves it bit for bit, and it saves 35-45 ms. Check: a CPU test that compares the fast
+   image with `_hist_host` at every P mod 4. On the device, the serving smoke's records, then the cost run.
+2. **C2**, or C1 if requests arrive back to back. It saves 13-15 ms.
+3. **A2**, then **B** when the hand-off is next opened. Together they bring `r.start` to about 3-4 ms.
+
+With A1 and C2, after the driver goes from 76-81 ms to about 16-31 ms. With B and C1, it goes to about 5-6 ms.
+
+Before any of these, the next cost run should also time the reset, using `decode_profile --time-handoff` wrappers on
+`chain.reset_and_seed` and on `ttnn.from_torch` during the start. Then the 15 ms and the 32 ms are measured directly, not
+inferred.
