@@ -9,6 +9,7 @@
                             [--qsa-qh 6] [--qsa-skt 4] [--qsa-also 3:4,6:2] [-- ENGINE OPTIONS]
     slab_check.py qsa-synthetic --out OUT.json [--qsa-qh 6] [--qsa-skt 4] [--qsa-also ...] [--qsa-far 12288] [-- ENGINE OPTIONS]
     slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--gr-programs] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
+    slab_check.py ple       --out OUT.json [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [-- ENGINE OPTIONS]
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
 tt/tools/thermal_log.py. ENGINE OPTIONS are the serving run-config's args: the mesh (and for `moe` the whole engine) opens as the engine
@@ -76,6 +77,18 @@ timed in traces on those copies (each warmed eagerly first, misses allowed; the 
 all-gather, norm, the down projection, the partials' all-gather, mid, the up projection, gate, write), then each of our 4 kernels again
 with work left out (tt/slab/gr.py PROBES: 1 no DRAM reads, 2 no arithmetic, 4 no DRAM writes, 7 the CB traffic alone) and on a half
 and a quarter of the grid: where each kernel's time goes. Timing only, in no verdict.
+
+**ple** (P1 PLE one-pass, docs/tt/prefill-ple-onepass.md): the engine opened with the PLE layer's slab pass wrapped in this process
+(tt/slab/ple_tap.py, no demo patch); the `qsa` mode's two requests, each followed by the tap's read (per slab form, full and padded:
+the residual in and out, the n-gram rows, the conv history before and after) and our one-pass (tt/slab/ple.py) on copies of the same
+inputs (a scratch history; the padded form with the demo's slab_pad engaged): twice (bit-equal), once more with the demo's gamma (the
+control), then both ours and the demo's pass timed in traces on those copies. Per chip, the delta (out - in) and the next history
+against the float64 oracle (tt/slab/ple_stats.py) on the device's own inputs and weights: the demo's own prefill output against the
+oracle with the demo's gamma (branch 0's for every branch; oracle_is_demo), ours against the oracle with the reference's per-branch
+gammas (ours' default, tt/slab/ple.py GAMMA), the control against the demo's. verdict_ple: all three within PCC >= 0.999, rel <= 0.05
+(RP1's broken-kernel bound), and our history holding exactly the 9 rows ending at the last committed row, in the token-major layout
+(each row matched by position against the reference oracle's: ple_stats.history_positions; the decode hand-off reads it); reported:
+ours' rounding against the demo's, ours against the demo (they differ by the gamma's effect).
 
 **qsa-synthetic** (RP3a (b)'s first device step; no model, a few minutes): the mesh as the engine opens it, our kernel alone on random
 query and cache rows per chip and index rows under the demo's contract (qsa_stats.synthetic_indices): `p0`, a 2048-row slab at position 0
@@ -1223,6 +1236,222 @@ def time_gr(ttnn, mesh, entry: dict, reps: int, log, guard, installed: dict, wha
     return out
 
 
+def run_ple(ns, ens, log) -> dict:
+    """The engine opened in this process with the PLE layer's slab pass wrapped by the tap (tt/slab/ple_tap.py); the `qsa` mode's two
+    requests, each followed per slab form (full, padded) by the tap's read, our one-pass (tt/slab/ple.py) on copies of the same inputs
+    (twice, then timed next to the demo's own pass on the same copies) and the CPU analysis (tt/slab/ple_stats.py). The tap goes in
+    after the engine's environment check, as in `gr`."""
+    os.environ["SLAB_TAP_ROWS"] = str(ns.rows)
+    import importlib
+    import engine_main as M
+    M.pin_cpus(ens)
+    M.demo_environment(ens)
+    from engine_backend import GenRequest
+    import engine_demo
+    from engine_demo import DemoBackend
+    from slab import ple_stats as PS
+    from slab import ple_tap as tap_mod
+    installed: dict = {}
+    check_env = engine_demo.DeviceRuntime._check_env
+
+    warmed: list = []
+
+    def check_env_then_tap(self):
+        check_env(self)
+        import ttnn as _ttnn_mod
+        installed.update(tap_mod.install(importlib.import_module, _ttnn_mod))
+        tap_mod.WARM.append(lambda layer, form, entry: warmed.append(warm_ours_ple(_ttnn_mod, entry, form)))
+    engine_demo.DeviceRuntime._check_env = check_env_then_tap
+    by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
+    prompts = [("p0", by_name[ns.p0_prompt_name]["ids"][: ns.p0_tokens]), ("last", by_name[ns.prompt_name]["ids"])]
+    report: dict = {"mode": "ple", "rows": ns.rows, "engine_args": ns.engine_argv,
+                    "prompts": {name: {"tokens": len(ids)} for name, ids in prompts}}
+
+    class Hk:
+        def on_progress(self, done, total):
+            pass
+
+        def on_token(self, t):
+            pass
+
+        def should_stop(self):
+            return None
+    backend = DemoBackend(ens)
+    guard = None
+    t_open = time.monotonic()
+    try:
+        with bounded("the engine start (load, warm passes, slab captures)", START_BUDGET_S, log):
+            report["info"] = backend.start(log)
+        report["start_s"] = round(time.monotonic() - t_open, 1)
+        report["installed"] = installed.get("installed", [])
+        report["warmed"] = sorted(warmed)                            # the forms whose programs of ours were built before the captures
+        import ttnn
+        chain = backend.session.chain
+        guard = MissGuard(chain.mesh, getattr(chain, "misses_forbidden", False))
+        guard.restore()
+        report["miss_guard"] = {"engine_forbids": guard.engine_forbids}
+        w = None
+        for name, ids in prompts:
+            with bounded(f"the {name} request ({len(ids)} tokens)", STEP_BUDGET_S, log):
+                res = backend.generate(GenRequest(max_new=1, ids=list(ids), sampling=None, keys={}), Hk())
+            report["prompts"][name]["finish"] = res.finish
+            report[name] = {}
+            for form in ("full", "padded"):
+                entry = tap_mod.TAP.get(form, {})
+                if not all(n in entry for n in tap_mod.NAMES):
+                    report[name][form] = {"missing": True}
+                    continue
+                if form not in warmed:                               # ours built after the captures could read corrupt owned memory
+                    report[name][form] = {"missing": True, "not_warmed": True}
+                    continue
+                with bounded(f"reading the {name} {form} PLE tap", STEP_BUDGET_S, log), guard.allowed():
+                    dev = read_ple_tap(ttnn, entry, form)
+                    if w is None:
+                        w = PS.full_weights(read_ple_weights(ttnn, entry["layer"].ple))
+                with bounded(f"our PLE one-pass on the {name} {form} slab (first runs)", STEP_BUDGET_S, log), guard.allowed():
+                    ours = run_ours_ple(ttnn, entry, form)
+                    again = run_ours_ple(ttnn, entry, form)
+                    control = run_ours_ple(ttnn, entry, form, gamma="demo")
+                rec = PS.compare(dev, ours, w, control)
+                rec["repeat_equal"] = all(bool((a == b).all()) for k in ("res_out", "hist_out") for a, b in zip(ours[k], again[k]))
+                rec["fingerprint"] = round(float(sum(x.double().abs().sum() for x in dev["res_in"])), 3)
+                rec["verdict"] = PS.verdict(rec)
+                rec["contract"] = {"pass": ple_contract(dev, ours, ns.rows)}
+                with guard.allowed():
+                    rec["ms"] = time_ple(ttnn, chain.mesh, entry, form, ns.reps, log, guard, installed["inject"], f"{name} {form}")
+                report[name][form] = rec
+                del dev, ours, again, control
+                log(json.dumps({name: {form: ple_summary(rec)}}))
+        report["tap"] = {f: {"calls": v.get("calls")} for f, v in tap_mod.TAP.items()}
+        recs = [report[n][f] for n, _ in prompts for f in ("full", "padded") if not report[n][f].get("missing")]
+        forms = {f for n, _ in prompts for f in ("full", "padded") if not report[n][f].get("missing")}
+        report["verdict_contract"] = {"pass": (bool(recs) and all(r["contract"]["pass"] for r in recs)
+                                               and set(warmed) == {"full", "padded"}),
+                                      "forms": sorted(forms), "warmed": sorted(warmed)}
+        report["verdict_repeat"] = {"pass": bool(recs) and all(r["repeat_equal"] for r in recs)}
+        report["verdict_ple"] = {"pass": bool(recs) and all(r["verdict"]["pass"] for r in recs) and forms == {"full", "padded"},
+                                 "forms": sorted(forms)}
+        report["summary"] = {n: {f: ple_summary(report[n][f]) for f in report[n]} for n, _ in prompts}
+    finally:
+        engine_demo.DeviceRuntime._check_env = check_env
+        if guard is not None:
+            guard.restore()
+        try:
+            tap_mod.release()                                    # no slab trace replays after this
+        except Exception as e:                                   # noqa: BLE001
+            report["release_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+        tap_mod.uninstall()
+        report["close_errors"] = backend.close()
+    return report
+
+
+def read_ple_tap(ttnn, entry: dict, form: str) -> dict:
+    """One form's tapped copies per chip as float torch: res_in / res_out [4, rows, 640], emb [rows, 640], hist_in / hist_out [9, 4,
+    640]; accepted (the padded form's committed rows, its slab_pad's host bookkeeping: the last padded replay's), else None."""
+    def chips(t):
+        return [ttnn.to_torch(d).float()[0] for d in ttnn.get_device_tensors(t)]
+    pad = getattr(entry["rows_state"], "slab_pad", None)
+    return {"res_in": chips(entry["res_in"]), "res_out": chips(entry["res_out"]), "emb": [x[0] for x in chips(entry["emb"])],
+            "hist_in": chips(entry["hist_in"]), "hist_out": chips(entry["hist_out"]),
+            "accepted": int(pad.accepted) if form == "padded" and pad is not None and pad.accepted is not None else None}
+
+
+def read_ple_weights(ttnn, ple) -> list:
+    """The PLE's device weights per chip (DRAM interleaved TILE, demo ttnn/ple.py:177-217): key [2560, 2560], value [2560, 640], the
+    gammas and the 4 conv taps [4, 640]."""
+    w = ple.weights
+
+    def chips(t):
+        return [ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)]
+    key, value = chips(w.key), chips(w.value)
+    g = {n: chips(getattr(w, n)) for n in ("norm_key", "norm_query", "norm_conv")}
+    taps = [chips(t) for t in w.conv_taps]
+    return [{"key": key[c], "value": value[c], **{n: g[n][c] for n in g}, "taps": [taps[k][c] for k in range(len(taps))]}
+            for c in range(len(key))]
+
+
+def _ple_scratch(ttnn, entry: dict):
+    """Copies of a tapped form's inputs: the residual rows, the prepared rows (an object with embedding_rows), a rows state with its own
+    history and the demo's slab_pad (only engaged by the caller, for the padded form)."""
+    import types
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    res = ttnn.clone(entry["res_in"], memory_config=dram)
+    prep = types.SimpleNamespace(embedding_rows=ttnn.clone(entry["emb"], memory_config=dram))
+    state = types.SimpleNamespace(history=ttnn.clone(entry["hist_in"], memory_config=dram),
+                                  slab_pad=getattr(entry["rows_state"], "slab_pad", None), rows=getattr(entry["rows_state"], "rows", None))
+    return res, prep, state
+
+
+def warm_ours_ple(ttnn, entry: dict, form: str) -> str:
+    """Our one pass with each gamma on copies of a form's first tapped inputs, inside the engine's eager warm pass (ple_tap.WARM; the
+    demo's slab pad still engaged for the padded form), everything it makes freed: its programs, and the device memory some of them own
+    (the tiled reshape's mapping table, an all-gather's semaphores), exist before the engine's trace captures, as in serving. Returns
+    the form."""
+    from slab import ple as P
+    for gamma in P.GAMMAS:
+        res, prep, state = _ple_scratch(ttnn, entry)
+        out = P.inject_slab_with(entry["layer"], res, prep, state, gamma)
+        for t in (out, res, prep.embedding_rows, state.history):
+            ttnn.deallocate(t)
+    return form
+
+
+def run_ours_ple(ttnn, entry: dict, form: str, gamma: str | None = None) -> dict:
+    """tt/slab/ple.py inject_slab on copies of the tapped inputs (the padded form with the demo's slab_pad engaged), with ple.GAMMA's
+    gammas or the named ones ("demo": the control); per chip res_out and the advanced history, as float torch. The copies are freed."""
+    import contextlib
+    from slab import ple as P
+    res, prep, state = _ple_scratch(ttnn, entry)
+    ctx = state.slab_pad.engaged() if form == "padded" else contextlib.nullcontext()
+    with ctx:
+        out = P.inject_slab_with(entry["layer"], res, prep, state, gamma or P.GAMMA)
+    try:
+        return {"res_out": [ttnn.to_torch(d).float()[0] for d in ttnn.get_device_tensors(out)],
+                "hist_out": [ttnn.to_torch(d).float()[0] for d in ttnn.get_device_tensors(state.history)]}
+    finally:
+        for t in (out, res, prep.embedding_rows, state.history):
+            ttnn.deallocate(t)
+
+
+def time_ple(ttnn, mesh, entry: dict, form: str, reps: int, log, guard, demo_inject, what: str) -> dict:
+    """Ours and the demo's slab pass timed in traces (time_trace) on copies of the tapped inputs; each call clones the residual rows
+    (the demo's pass frees them) and the copy is in both times. The demo's pass runs on a fresh 128-row rows state (its own history,
+    the demo's slab_pad), warmed once first."""
+    import contextlib
+    from slab import ple as P
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    res, prep, state = _ple_scratch(ttnn, entry)
+    layer = entry["layer"]
+    demo_state = layer.ple.allocate_rows_state(int(entry["rows_state"].rows))
+    demo_state.slab_pad = state.slab_pad
+    ttnn.copy(entry["hist_in"], demo_state.history)
+    out: dict = {}
+    try:
+        ctx = state.slab_pad.engaged() if form == "padded" else contextlib.nullcontext()
+        with ctx:
+            def ours():
+                r = ttnn.clone(res, memory_config=dram)
+                o = P.inject_slab(layer, r, prep, state)
+                ttnn.deallocate(r)
+                return o
+
+            def demo():
+                return demo_inject(layer, ttnn.clone(res, memory_config=dram), prep, demo_state)
+            for name, call in (("ours", ours), ("demo", demo)):
+                with guard.allowed():
+                    ttnn.deallocate(call())                      # warm (the clone, and anything not yet compiled)
+                    ttnn.synchronize_device(mesh)
+                keep: list = []
+                out[name] = time_trace(ttnn, mesh, call, reps, keep, log, f"the timing trace of the {name} PLE pass ({what})", guard)
+                for t in keep:
+                    ttnn.deallocate(t)
+    finally:
+        demo_state.deallocate()
+        for t in (res, prep.embedding_rows, state.history):
+            ttnn.deallocate(t)
+    return out
+
+
 def time_gr_programs(ttnn, mesh, entry: dict, reps: int, log, guard, what: str) -> dict:
     """RP2a-1's speed breakdown on copies of one tapped read and write: every program of the read (the statistics, their all-gather,
     norm, the down projection, the partials' all-gather, mid, the up projection, gate) and the write, each timed alone in a trace
@@ -1298,6 +1527,35 @@ def time_gr_programs(ttnn, mesh, entry: dict, reps: int, log, guard, what: str) 
         for t in held + extra + [res, y]:
             ttnn.deallocate(t)
     return out
+
+
+def ple_contract(dev: dict, ours: dict, rows: int) -> bool:
+    shapes = (all(tuple(x.shape) == (4, rows, 640) for x in dev["res_in"] + dev["res_out"] + ours["res_out"])
+              and all(tuple(x.shape) == (9, 4, 640) for x in dev["hist_in"] + dev["hist_out"] + ours["hist_out"])
+              and all(tuple(x.shape) == (rows, 640) for x in dev["emb"]))
+    finite = all(bool(x.isfinite().all()) for v in (*dev.values(), *ours.values()) if isinstance(v, list) for x in v)
+    return bool(shapes and finite)
+
+
+def ple_summary(rec: dict) -> dict:
+    """Worst chip (PCC, rel) of each comparison, the times, the verdicts."""
+    if rec.get("missing"):
+        return {"missing": True, **({"not_warmed": True} if rec.get("not_warmed") else {})}
+
+    def w(chips):
+        ok = [c for c in chips if c.get("finite")]
+        return (min(c["pcc"] for c in ok), max(c["rel"] for c in ok)) if ok and len(ok) == len(chips) else None
+    return {"accepted": rec.get("accepted"), "ms": rec.get("ms"), "repeat": rec.get("repeat_equal"), "contract": rec["contract"]["pass"],
+            "verdict": rec["verdict"]["pass"], "oracle_is_demo": rec["verdict"].get("oracle_is_demo"),
+            "control": rec["verdict"].get("control"), "rounding": rec["verdict"].get("rounding"), "inputs": rec.get("inputs"),
+            "demo_vs_reference": w(rec["demo"]["delta_vs_reference"]), "ours_vs_demo_oracle": w(rec["ours"]["delta_vs_demo"]),
+            "control_delta": w(rec["control"]["delta_vs_oracle"]) if "control" in rec else None,
+            "ours_delta": w(rec["ours"]["delta_vs_oracle"]), "demo_delta": w(rec["demo"]["delta_vs_oracle"]),
+            "ours_history": w(rec["ours"]["history_vs_oracle"]), "demo_history": w(rec["demo"]["history_vs_oracle"]),
+            "ours_vs_demo": {k: w(rec["ours_vs_demo"][k]) for k in ("delta", "history", "res_out")}, "fingerprint": rec.get("fingerprint"),
+            "history_rows": {side: {"pass": rec[side]["history_positions"]["pass"], "worst_rel": rec[side]["history_positions"]["worst_rel"],
+                                    "closest_distinct_rel": rec[side]["history_positions"]["closest_distinct_rel"]}
+                             for side in ("ours", "demo")}}
 
 
 def run_qsa(ns, ens, log) -> dict:
@@ -1759,7 +2017,7 @@ def analyze_qsa(dev: dict, ours: dict | None = None) -> dict:
 def main(argv: list[str]) -> int:
     own, engine_argv = (argv[: argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("synthetic", "moe", "qsa", "qsa-synthetic", "gr"))
+    ap.add_argument("mode", choices=("synthetic", "moe", "qsa", "qsa-synthetic", "gr", "ple"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, default=2048)
     ap.add_argument("--reps", type=int, default=10)
@@ -1847,12 +2105,14 @@ def main(argv: list[str]) -> int:
         report = run_qsa_synthetic(ns, ens, log)
     elif ns.mode == "gr":
         report = run_gr(ns, ens, log)
+    elif ns.mode == "ple":
+        report = run_ple(ns, ens, log)
     else:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
     summary = {k: report.get(k) for k in ("dispatch", "overflow_check", "dispatch_variants", "rates_variants", "verdict_kernels",
                                           "verdict_kernel", "verdict_kernels_lowfi", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
-                                          "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_gr", "ours", "summary", "error", "close_errors")
+                                          "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr", "ours", "summary", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)
     ok = not report.get("error") and not report.get("close_errors")

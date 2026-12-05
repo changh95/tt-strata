@@ -1,0 +1,203 @@
+From 79596ed5b59d2af2d4f5a582ac9a898f4e76a48a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 06:51:16 +0900
+Subject: [PATCH] qwen38 PLE: a slab's PLE injection from an external function
+ (QWEN38_SLAB_PLE=module:function), opt-in
+
+The prefill redesign's PLE one-pass (tt-strata docs/tt/prefill-ple-onepass.md): the slab's PLE runs the 128-row chunk pass 16 times a
+2048-row slab, because the rows path's gate keeps token-major [rows, 4, 2560] fp32 tensors whose branch dim pads to a tile (671 MB at
+2048 rows). With the variable set, _inject_ple_slab hands the slab to the named function, called with (layer, residual_rows, prepared,
+rows_state) in the warm passes and while the slab traces are captured; its result is checked (the residual rows' shape, BF16 TILE) and
+the residual rows are freed as the demo's path frees them. The function advances rows_state.history (a padded slab's through
+rows_state.slab_pad and _commit_ple_padded_history). Only the slab forms take it (_inject_ple_slab is the slab path's PLE). Off by
+default: without the variable nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_slab_ple_hook_no_device.py     | 101 ++++++++++++++++++
+ .../blackhole/qwen38_flash_next/ttnn/layer.py |  40 +++++++
+ 2 files changed, 141 insertions(+)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_slab_ple_hook_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_slab_ple_hook_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_ple_hook_no_device.py
+new file mode 100644
+index 0000000..8dad908
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_ple_hook_no_device.py
+@@ -0,0 +1,101 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The slab's PLE hook (``QWEN38_SLAB_PLE=module:function``) without a device: the switch, that the slab's PLE pass takes it with
++the layer, residual rows, prepared rows and rows state, the contract it checks on the returned rows, that the residual rows are freed
++(unless returned), and that without it the demo's 128-row passes run."""
++
++from __future__ import annotations
++
++import sys
++import types
++from types import SimpleNamespace
++
++import pytest
++
++import ttnn
++
++from models.demos.blackhole.qwen38_flash_next.ttnn import layer as layer_module
++
++RESIDUAL_SHAPE = (1, layer_module.RESIDUAL_BRANCHES, 2048, layer_module.LOCAL_HIDDEN_SIZE)
++
++
++def _tensor(shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, name="t"):
++    return SimpleNamespace(shape=shape, padded_shape=shape, dtype=dtype, layout=layout, name=name,
++                           tensor_topology=lambda: "topology", update_tensor_topology=lambda t: None)
++
++
++def _install(monkeypatch, fn, name="fake_slab_ple"):
++    module = types.ModuleType(name)
++    module.inject_slab = fn
++    monkeypatch.setitem(sys.modules, name, module)
++    monkeypatch.setenv(layer_module.SLAB_PLE_ENV, f"{name}:inject_slab")
++    monkeypatch.setattr(layer_module, "_SLAB_PLE_HOOKS", {})
++
++
++def _layer(calls):
++    layer = object.__new__(layer_module.Qwen38TTNNDecoderLayer)
++
++    def inject_rows(residual_block, prepared, rows_state):
++        calls.append(("inject_rows", tuple(residual_block.shape)))
++        return _tensor((1, 4, 128, 640), name="block")
++
++    layer.ple = SimpleNamespace(inject_rows=inject_rows, commit_rows_full=lambda rows_state: calls.append(("commit",)))
++    return layer
++
++
++def test_the_switch(monkeypatch):
++    monkeypatch.delenv(layer_module.SLAB_PLE_ENV, raising=False)
++    monkeypatch.setattr(layer_module, "_SLAB_PLE_HOOKS", {})
++    assert layer_module.slab_ple_hook() is None
++    monkeypatch.setenv(layer_module.SLAB_PLE_ENV, "no_colon")
++    with pytest.raises(ValueError):
++        layer_module.slab_ple_hook()
++    _install(monkeypatch, lambda *a: None)
++    assert callable(layer_module.slab_ple_hook())
++
++
++def test_the_slab_pass_takes_the_hook_and_frees_the_residual(monkeypatch):
++    calls, freed = [], []
++    residual = _tensor(RESIDUAL_SHAPE, name="residual")
++    out = _tensor(RESIDUAL_SHAPE, name="injected")
++
++    def fn(layer, residual_rows, prepared, rows_state):
++        calls.append(("hook", layer, residual_rows.name, prepared, rows_state))
++        return out
++    _install(monkeypatch, fn)
++    monkeypatch.setattr(layer_module, "_deallocate_unique", lambda *ts: freed.extend(t.name for t in ts if t is not None))
++    layer = _layer(calls)
++    got = layer._inject_ple_slab(residual, "prepared", "rows_state")
++    assert got is out and calls == [("hook", layer, "residual", "prepared", "rows_state")] and freed == ["residual"]
++    # returned as is: not freed
++    freed.clear()
++    _install(monkeypatch, lambda layer, r, p, s: r, name="fake_slab_ple_same")
++    assert layer._inject_ple_slab(residual, "prepared", "rows_state") is residual and freed == []
++
++
++@pytest.mark.parametrize("bad", [_tensor((1, 4, 1024, 640)), _tensor(RESIDUAL_SHAPE, dtype=ttnn.float32),
++                                 _tensor(RESIDUAL_SHAPE, layout=ttnn.ROW_MAJOR_LAYOUT)])
++def test_the_returned_rows_are_checked(monkeypatch, bad):
++    _install(monkeypatch, lambda layer, r, p, s: bad)
++    monkeypatch.setattr(layer_module, "_deallocate_unique", lambda *ts: None)
++    with pytest.raises(RuntimeError, match=layer_module.SLAB_PLE_ENV):
++        _layer([])._inject_ple_slab(_tensor(RESIDUAL_SHAPE), "prepared", "rows_state")
++
++
++def test_without_the_switch_the_demos_128_row_passes_run(monkeypatch):
++    monkeypatch.delenv(layer_module.SLAB_PLE_ENV, raising=False)
++    monkeypatch.setattr(layer_module, "_SLAB_PLE_HOOKS", {})
++    calls = []
++    monkeypatch.setattr(layer_module.ttnn, "slice", lambda t, start, end, memory_config=None: _tensor(
++        tuple(e - s for s, e in zip(start, end)), name="slice"))
++    monkeypatch.setattr(layer_module.ttnn, "concat", lambda ts, dim, memory_config=None: _tensor(RESIDUAL_SHAPE, name="cat"))
++    monkeypatch.setattr(layer_module, "_deallocate_unique", lambda *ts: None)
++    monkeypatch.setattr(layer_module, "active_pad", lambda rows_state: None)
++    prepared = SimpleNamespace(embedding_rows=_tensor((1, 1, 2048, 640), layout=ttnn.ROW_MAJOR_LAYOUT))
++    monkeypatch.setattr(layer_module, "Qwen38TTNNPLERowsPreparedInput",
++                        lambda rows, tokens, contexts: SimpleNamespace(release=lambda: None))
++    got = _layer(calls)._inject_ple_slab(_tensor(RESIDUAL_SHAPE), prepared, "rows_state")
++    assert got.name == "cat"
++    assert [c for c in calls if c[0] == "inject_rows"] == [("inject_rows", (1, 4, 128, 640))] * 16
++    assert len([c for c in calls if c[0] == "commit"]) == 16
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py b/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py
+index 1cce1b7..a9b93ab 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py
+@@ -17,6 +17,8 @@ preallocated snapshot; QSA caches are append-only and the QSA module supplies ``
+ from __future__ import annotations
+ 
+ import functools
++import importlib
++import os
+ from collections.abc import Callable
+ from dataclasses import dataclass
+ from enum import Enum
+@@ -80,6 +82,27 @@ BLOCK_LOCAL_SHAPE = (1, 1, 1, LOCAL_HIDDEN_SIZE)
+ RESIDUAL_ROWS_LOCAL_SHAPE = (1, RESIDUAL_BRANCHES, CHUNK_ROWS, LOCAL_HIDDEN_SIZE)
+ BLOCK_ROWS_LOCAL_SHAPE = (1, 1, CHUNK_ROWS, LOCAL_HIDDEN_SIZE)
+ PLE_CHECKPOINT_LAYER = 1  # zero based; the official documentation calls this layer 2
++# QWEN38_SLAB_PLE=module:function (opt-in): a slab's PLE injection (the PLE layer's slab rows) from an external function instead of
++# the 128-row chunk passes of _inject_ple_slab. The function is called as `fn(layer, residual_rows, prepared, rows_state)` in the warm
++# passes and while the slab traces are captured, so it may only enqueue device work. It returns residual + PLE delta, [1, 4, rows, 640]
++# BF16 TILE (the residual rows' shape), and leaves rows_state.history (token-major [1, 9, 4, 640]) holding the nine conv input rows
++# ending at the slab's last committed row (a padded slab's through rows_state.slab_pad, as _commit_ple_padded_history does).
++SLAB_PLE_ENV = "QWEN38_SLAB_PLE"
++_SLAB_PLE_HOOKS: dict[str, Any] = {}
++
++
++def slab_ple_hook(environ=os.environ):
++    """The function QWEN38_SLAB_PLE names (imported once), or None when it is unset or empty."""
++
++    spec = environ.get(SLAB_PLE_ENV, "")
++    if not spec:
++        return None
++    if spec not in _SLAB_PLE_HOOKS:
++        module, sep, name = spec.partition(":")
++        if not sep or not module or not name:
++            raise ValueError(f"{SLAB_PLE_ENV} must be module:function, got {spec!r}")
++        _SLAB_PLE_HOOKS[spec] = getattr(importlib.import_module(module), name)
++    return _SLAB_PLE_HOOKS[spec]
+ VOCAB_SIZE = 248320
+ 
+ 
+@@ -1321,6 +1344,9 @@ class Qwen38TTNNDecoderLayer:
+         the residual rows and the prepared rows, the injected blocks concatenated.  The PLE's gate keeps token-major
+         ``[rows, 4, 2560]`` fp32 intermediates whose branch dim pads to a tile: at 2048 rows they would be 670 MB."""
+ 
++        hook = slab_ple_hook()
++        if hook is not None:
++            return self._inject_ple_slab_hook(hook, residual_rows, prepared, rows_state)
+         dram = ttnn.DRAM_MEMORY_CONFIG
+         rows = _shape(residual_rows)[2]
+         pad = active_pad(rows_state)
+@@ -1362,6 +1388,20 @@ class Qwen38TTNNDecoderLayer:
+         _deallocate_unique(*blocks)
+         return residual
+ 
++    def _inject_ple_slab_hook(self, hook, residual_rows, prepared, rows_state):
++        """A slab's PLE injection from the QWEN38_SLAB_PLE function: its result checked (the residual rows' shape, BF16 TILE), the
++        residual rows freed as the demo's path frees them (unless the function returned them)."""
++
++        expected = _shape(residual_rows)
++        injected = hook(self, residual_rows, prepared, rows_state)
++        if _shape(injected) != expected or injected.dtype != ttnn.bfloat16 or injected.layout != ttnn.TILE_LAYOUT:
++            raise RuntimeError(
++                f"{SLAB_PLE_ENV} returned {injected.layout} {injected.dtype} {_shape(injected)}, expected BF16 TILE {expected}"
++            )
++        if _tensor_key(injected) != _tensor_key(residual_rows):
++            _deallocate_unique(residual_rows)
++        return injected
++
+     def _commit_ple_padded_history(self, kept, pad, rows_state) -> None:
+         """A padded slab's PLE history: the nine conv input rows ending at its last committed row, which ends its
+         block at one of the 32-aligned offsets; the offset's slice picked by the host-written one-hot scalars (exact),
+-- 
+2.43.0
+
