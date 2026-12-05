@@ -28,11 +28,13 @@ namespace slab {
 
 constexpr uint32_t kTridW = 1, kTridX = 2;
 
-template <uint32_t mode, uint32_t pkt>
+// unit: the size every weights() run is a multiple of (the packed layout's 23,040 B block; the column-split layout's 57,600 B W01 piece
+// or 28,800 B W2 piece, moe_common.hpp kCs*): one-packet reads cover a run exactly, never past it.
+template <uint32_t mode, uint32_t pkt, uint32_t unit = kBlockBytes>
 struct Reads {
     static_assert(mode <= 2, "rd_mode is 0, 1 or 2");
-    static_assert(mode == 0 || (pkt > 0 && pkt <= NOC_MAX_BURST_SIZE && kBlockBytes % pkt == 0),
-                  "rd_pkt: one NOC packet at most, and a divisor of a 23,040 B block");
+    static_assert(mode == 0 || (pkt > 0 && pkt <= NOC_MAX_BURST_SIZE && unit % pkt == 0),
+                  "rd_pkt: one NOC packet at most, and a divisor of the weights' run (unit)");
 
     static FORCE_INLINE uint8_t other() { return noc_index == 0 ? 1 : 0; }
 

@@ -134,10 +134,7 @@ class SlabMoe:
         self.shares = scratch is not None
         if scratch is None:
             self.rows_cap = rows                       # the token table's pages
-            self.tiles_max = W.tiles_bound(rows)
-            self.a = alloc([self.tiles_max * TILE, INTER], ttnn.bfloat16, ttnn.TILE_LAYOUT)
-            # the contributions in (row tile, role) blocks: one 20,480 B page per block [32, 320] (contrib_page; docs §16)
-            self.contrib = alloc([self.tiles_max * L.RING, TILE * L.W2_ROLE_TILES * TILE], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+            self._scratch(rows)
             self.tables: dict[str, object] = {}
         else:
             if scratch.mesh is not mesh or scratch.rows_cap < rows or scratch.cores != self.cores:
@@ -150,6 +147,16 @@ class SlabMoe:
         self.indices = self.scores = None
         self.x_rm = None
         self.keep_x = True               # keep the last untilized x (slab_check's traces read it); the drop-in frees it after phase A
+
+    def _scratch(self, rows: int):
+        """The a scratch and the contribution blocks, sized for the bound of gathered row tiles."""
+        ttnn = self.ttnn
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        self.tiles_max = W.tiles_bound(rows)
+        self.a = ttnn.allocate_tensor_on_device(ttnn.Shape([self.tiles_max * TILE, INTER]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh, dram)
+        # the contributions in (row tile, role) blocks: one 20,480 B page per block [32, 320] (contrib_page; docs §16)
+        self.contrib = ttnn.allocate_tensor_on_device(ttnn.Shape([self.tiles_max * L.RING, TILE * L.W2_ROLE_TILES * TILE]),
+                                                      ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, dram)
 
     # ---- host side: the plans and their images --------------------------------------------------------------------------------------
     def plan(self, indices, scores) -> list[W.ChipPlan]:
@@ -387,6 +394,140 @@ class SlabMoe:
             self.tables.clear()
         self.tables = {}
         self.a = self.contrib = self.partial = self.x_rm = None
+
+
+class SlabMoeCs(SlabMoe):
+    """The slab MoE on the column-split expert layout (docs/tt/prefill-rp1-slab-moe.md §20; tt/slab/moe_cs.py): every chip runs every pair
+    at a quarter width with the same lists. Phases X' (x untilized to DRAM rows, or to an L1 shard: x_src 1), A' and B'
+    (kernels/moe_cs_{a,b}_*.cpp) and today's C. The lists and tables are host-built (plan / upload): the device dispatch for this layout
+    comes after gate G2. `w_slots`: A''s W01 slots (2 prefetches the next unit's, only with x_src 0); `wr_valid`: B' writes only a
+    block's valid rows; `split_den`: hot experts' row blocks are cut while over 1 / split_den of a core's fair share."""
+
+    def __init__(self, mesh, rows: int, ring_order: Sequence[int], *, x_src: int = 1, w_slots: int = 1, wr_valid: int = 1,
+                 mt_b: int = 16, split_den: int = 2, schedule: str = "lpt", rd_pkt: int = 14400, **kw):
+        from . import moe_cs as CS
+        self.CS = CS
+        if w_slots not in (1, 2) or (w_slots == 2 and x_src):
+            raise ValueError("w_slots 2 (the next unit's W01 prefetched) fits only with x_src 0 (no x shard in L1)")
+        if CS.W01_PIECE_BYTES % rd_pkt or CS.W2_PIECE_BYTES % rd_pkt:
+            raise ValueError(f"rd_pkt {rd_pkt} must divide the 57,600 B and 28,800 B pieces")
+        self.x_src, self.w_slots, self.wr_valid, self.split_den, self.schedule = x_src, w_slots, wr_valid, split_den, schedule
+        super().__init__(mesh, rows, ring_order, mt_b=mt_b, rd_pkt=rd_pkt, **kw)
+        self.cs_plan = None
+
+    def _scratch(self, rows: int):
+        """The a scratch [G * 32, 160] and the contribution blocks for this layout's bound of gathered row tiles."""
+        ttnn = self.ttnn
+        dram = ttnn.DRAM_MEMORY_CONFIG
+        self.tiles_max = self.CS.tiles_bound(rows)
+        self.a = ttnn.allocate_tensor_on_device(ttnn.Shape([self.tiles_max * TILE, self.CS.CS_COLS * TILE]), ttnn.bfloat16,
+                                                ttnn.TILE_LAYOUT, self.mesh, dram)
+        self.contrib = ttnn.allocate_tensor_on_device(ttnn.Shape([self.tiles_max * L.RING, TILE * L.W2_ROLE_TILES * TILE]),
+                                                      ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, dram)
+
+    def plan(self, indices, scores):
+        if len(indices) != self.rows:
+            raise ValueError(f"routing has {len(indices)} rows, the programs are built for {self.rows}")
+        self.indices, self.scores = indices, scores
+        self.cs_plan = self.CS.build_cs(indices, scores, len(self.cores), self.rates, mt_b=self.mt_b, x_l1=bool(self.x_src),
+                                        wr_valid=bool(self.wr_valid), split_den=self.split_den, schedule=self.schedule)
+        self.plans = [self.cs_plan] * self.chips          # the same lists and tables on every chip
+        return self.plans
+
+    def mt_max_a(self) -> int:
+        return max((u.mt for units in self.cs_plan.a for u in units), default=1)
+
+    def untilize(self, full_hidden):
+        """x_src 0: ROW_MAJOR rows in DRAM (as SlabMoe). x_src 1: an L1 HEIGHT_SHARDED ROW_MAJOR tensor, row tile j on core j of the grid
+        (one [32, 2560] shard, 163,840 B, per core; the untilize's multi-core factory writes the shards, ttnn/cpp/ttnn/operations/
+        data_movement/untilize/device/untilize_device_operation.cpp:161-189, :373-385)."""
+        ttnn = self.ttnn
+        if not self.x_src:
+            return super().untilize(full_hidden)
+        n = self.rows // TILE
+        if n > len(self.cores):
+            raise ValueError(f"the x shard needs {n} cores, the grid has {len(self.cores)}")
+        if self.x_rm is not None:          # one shard in L1 at a time: a timing trace's calls reuse its address (they run in order)
+            ttnn.deallocate(self.x_rm)
+            self.x_rm = None
+        ranges = [ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y)) for x, y in self.cores[:n]]
+        spec = ttnn.ShardSpec(ttnn.CoreRangeSet(ranges), [TILE, HIDDEN], ttnn.ShardOrientation.ROW_MAJOR)
+        mc = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+        self.x_rm = ttnn.untilize(full_hidden, memory_config=mc)
+        return self.x_rm
+
+    def _shard_coords(self) -> list[int]:
+        ttnn = self.ttnn
+        out = []
+        for x, y in self.cores[: self.rows // TILE]:
+            p = self.mesh.worker_core_from_logical_core(ttnn.CoreCoord(x, y))
+            out.append(int(p.x) | int(p.y) << 16)
+        return out
+
+    def _cs_kernels(self, name: str, named: list, common: dict, reader_extra: list):
+        """reader (RISCV_1, NOC 1), writer (RISCV_0, NOC 0), compute: kernels/moe_cs_<name>_*.cpp; runtime arg 0 the core's slot, the
+        reader's then `reader_extra`."""
+        ttnn = self.ttnn
+
+        def slots(extra):
+            rt = ttnn.RuntimeArgs()
+            for slot, (x, y) in enumerate(self.cores):
+                rt[x][y] = [slot, *extra]
+            return rt
+        cc = ttnn.ComputeConfigDescriptor()
+        cc.math_fidelity = getattr(ttnn.MathFidelity, self.fidelity)
+        cc.fp32_dest_acc_en = True
+        cc.dst_full_sync_en = True
+        cc.math_approx_mode = False
+
+        def k(role, config, rt_args, common_args):
+            return ttnn.KernelDescriptor(
+                kernel_source=str(KDIR / f"moe_cs_{name}_{role}.cpp"), source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
+                core_ranges=self.core_set, named_compile_time_args=named, runtime_args=rt_args, common_runtime_args=common_args,
+                config=config)
+        return [
+            k("reader", ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_1, noc=ttnn.NOC.RISCV_1_default),
+              slots(reader_extra), common["reader"]),
+            k("writer", ttnn.DataMovementConfigDescriptor(processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default),
+              slots([]), common["writer"]),
+            k("compute", cc, slots([]), []),
+        ]
+
+    def program_a(self, x_rm, w01):
+        ttnn, CS = self.ttnn, self.CS
+        named = [("list_bytes", LIST_BYTES), ("x_src", int(self.x_src)), *self._banks(), *self._knobs("a")]
+        common = {"reader": [self.tables["list_a"].buffer_address(), self.tables["rows"].buffer_address(), x_rm.buffer_address(),
+                             w01.buffer_address()],
+                  "writer": [self.a.buffer_address()]}
+        cbs = [self._cb(0, ttnn.uint32, LIST_BYTES, 1), self._cb(1, ttnn.bfloat16, 2048, 2 * 20), self._cb(2, ttnn.bfloat16, 2048, 80),
+               self._cb(3, ttnn.bfloat4_b, L.TILE_BYTES, self.w_slots * CS.RING * CS.W01_PIECE_TILES),
+               self._cb(4, ttnn.bfloat16, 2048, 2), self._cb(5, ttnn.uint32, W.ROWS_WORDS * 4 + 1280, 1),
+               self._cb(16, ttnn.bfloat16, 2048, 2 * CS.CS_COLS)]
+        return self._mesh_program(self._cs_kernels("a", named, common, self._shard_coords() if self.x_src else []), cbs)
+
+    def program_b(self, w2):
+        ttnn, CS = self.ttnn, self.CS
+        named = [("mt_max", self.mt_b), ("list_bytes", LIST_BYTES), ("wr_valid", int(self.wr_valid)), *self._banks(), *self._knobs("b")]
+        common = {"reader": [self.tables["list_b"].buffer_address(), self.a.buffer_address(), w2.buffer_address()],
+                  "writer": [self.contrib.buffer_address()]}
+        cbs = [self._cb(0, ttnn.uint32, LIST_BYTES, 1), self._cb(1, ttnn.bfloat16, 2048, self.mt_b * CS.CS_COLS),
+               self._cb(2, ttnn.bfloat4_b, L.TILE_BYTES, 2 * CS.W2_PIECE_TILES), self._cb(16, ttnn.bfloat16, 2048, 2 * 10)]
+        return self._mesh_program(self._cs_kernels("b", named, common, []), cbs)
+
+    def run(self, full_hidden, w01, w2, phases: str = "XABC", routing=None, out=None):
+        """X', A', B', C on the uploaded plans (no device dispatch for this layout yet); w01 / w2 the column-split tensors in the demo's
+        shapes (moe_cs.py). As SlabMoe.run."""
+        if "D" in phases:
+            raise NotImplementedError("the column-split layout's dispatch comes after gate G2 (docs/tt/prefill-rp1-slab-moe.md §20.4)")
+        return super().run(full_hidden, w01, w2, phases=phases, routing=routing, out=out)
+
+    def cb_bytes(self) -> dict:
+        """Per core, each phase's circular buffers (the L1 the programs need beside what is allocated), and the x shard."""
+        CS = self.CS
+        a = (LIST_BYTES + 2 * 20 * 2048 + 80 * 2048 + self.w_slots * CS.RING * CS.W01_PIECE_BYTES + 2 * 2048 + W.ROWS_WORDS * 4 + 1280
+             + 2 * CS.CS_COLS * 2048)
+        b = LIST_BYTES + self.mt_b * CS.CS_COLS * 2048 + 2 * CS.W2_PIECE_BYTES + 2 * 10 * 2048
+        return {"a": a, "b": b, "c": self.cb.c, "x_shard": CS.X_SHARD_BYTES if self.x_src else 0}
 
 
 def contrib_rows(blocks, tiles: int | None = None):

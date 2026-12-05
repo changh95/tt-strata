@@ -10,6 +10,7 @@
     slab_check.py qsa-synthetic --out OUT.json [--qsa-qh 6] [--qsa-skt 4] [--qsa-also ...] [--qsa-far 12288] [-- ENGINE OPTIONS]
     slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--gr-programs] [--gr-variant K=V,...] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
     slab_check.py ple       --out OUT.json [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [-- ENGINE OPTIONS]
+    slab_check.py cs-g2     --out OUT.json [--rows 2048] [--hot 600] [--reps 10] [-- ENGINE OPTIONS]   (tt/tools/slab_check_cs.py)
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
 tt/tools/thermal_log.py. ENGINE OPTIONS are the serving run-config's args: the mesh (and for `moe` the whole engine) opens as the engine
@@ -2156,7 +2157,7 @@ def analyze_qsa(dev: dict, ours: dict | None = None) -> dict:
 def main(argv: list[str]) -> int:
     own, engine_argv = (argv[: argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("synthetic", "moe", "qsa", "qsa-synthetic", "gr", "ple"))
+    ap.add_argument("mode", choices=("synthetic", "moe", "qsa", "qsa-synthetic", "gr", "ple", "cs-g2"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, default=2048)
     ap.add_argument("--reps", type=int, default=10)
@@ -2251,13 +2252,19 @@ def main(argv: list[str]) -> int:
         report = run_gr(ns, ens, log)
     elif ns.mode == "ple":
         report = run_ple(ns, ens, log)
+    elif ns.mode == "cs-g2":
+        import slab_check_cs
+        M.pin_cpus(ens)
+        M.demo_environment(ens)
+        report = slab_check_cs.run_cs_g2(ns, ens, log)
     else:
         report = run_moe(ns, ens, log)
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
     summary = {k: report.get(k) for k in ("dispatch", "overflow_check", "dispatch_variants", "rates_variants", "verdict_kernels",
                                           "verdict_kernel", "verdict_kernels_lowfi", "verdict_l1_query", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr",
-                                          "verdict_layouts", "verdict_projections", "verdict_speed", "warmed", "ours", "summary", "error", "close_errors")
+                                          "verdict_layouts", "verdict_projections", "verdict_speed", "warmed", "ours", "summary", "verdict_g2", "verdict_variants",
+                                          "sums_vs_oracle", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)
     ok = not report.get("error") and not report.get("close_errors")

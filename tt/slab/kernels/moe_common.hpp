@@ -50,6 +50,18 @@ constexpr uint32_t kProbeNoWReads = 8;
 // kProbeNoWrites (phases A and B): the writer pops its slots without writing them (timing only).
 constexpr uint32_t kProbeNoWrites = 16;
 
+// The column-split expert layout (tt/slab/moe_cs.py; docs/tt/moe-balance-plan.md §3), stored as the demo stores today's (two tensors per
+// layer and chip, the demo's shapes, HEIGHT_SHARDED over the 8 banks in ring order): per expert and bank position b one contiguous W01
+// piece at w01 + e * 57,600 (10 K rows x [G c0, U c0, ..., G c4, U c4], 100 tiles) and one W2 piece at w2 + e * 28,800 (5 rows, the
+// chip's intermediate tiles, x the output tiles 10 b .. 10 b + 9, 50 tiles).
+constexpr uint32_t kCsCols = 5;                                   // intermediate tiles per chip
+constexpr uint32_t kCsW01RowTiles = 2 * kCsCols;                  // 10
+constexpr uint32_t kCsW01PieceTiles = (kHt / kRing) * kCsW01RowTiles;   // 100
+constexpr uint32_t kCsW2PieceTiles = kCsCols * kW2RoleTiles;      // 50
+constexpr uint32_t kCsW01PieceBytes = kCsW01PieceTiles * kBf4Tile;      // 57,600
+constexpr uint32_t kCsW2PieceBytes = kCsW2PieceTiles * kBf4Tile;  // 28,800
+constexpr uint32_t kCsW01Tiles = kRing * kCsW01PieceTiles;        // 800: an expert's W01 on one chip, tile (k, j) at 10 k + j
+
 // The i-th role a unit's three kernels run, of its run [lo, hi), and the core's rotation. Role r's weights sit in DRAM bank ring_order[r]
 // for every expert, so if every core walked its roles from lo, all cores would read one bank at a time (on real routing every phase A
 // unit is the full run [0, 8): all 110 cores on one bank, step after step). With the rotation on (named compile-time arg "role_rot") a

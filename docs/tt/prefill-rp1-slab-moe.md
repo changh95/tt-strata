@@ -734,7 +734,9 @@ is built yet.
 
 Unchanged in kind: replicated x [1, 1, R, 2560] BF16 TILE and routing (scores BF16, ids UINT16, ROW_MAJOR [1, 1, R, 10]) in, one
 [1, 1, R, 2560] BF16 TILE partial per chip out, summed by the demo's reduce-scatter as today. The weights are the layer's column-split
-tensor (plan §3: per chip HEIGHT_SHARDED over the 8 banks in ring order, 512 × 86,400 B per bank). What a chip computes changes:
+tensors, stored as the demo stores today's (decode2's converter): two per chip, W01 and W2, with the demo's shapes and memory configs,
+HEIGHT_SHARDED over the 8 banks in ring order. Per bank an expert's W01 piece sits at e × 57,600 and its W2 piece at e × 28,800, with
+plan §3's tile order inside a piece. What a chip computes changes:
 
     partial_c[t] = sum over k of  s_tk * D_e[:, I_c] (silu(G_e[I_c] x_t) * U_e[I_c] x_t),   e = e_tk,  I_c = intermediate tiles [5c, 5c + 5)
 
@@ -756,8 +758,9 @@ of from DRAM. Every pair reads its token's 5,120 B row, so this removes 105 MB o
 as the fallback and the comparison.
 
 **A' (gate/up).** A unit is (e, g0, mt, nvalid), with no roles: the expert's 5 columns need all 80 K tiles, which sit in all 8 banks.
-- The expert's 8 bank pieces (8 × 57,600 B, one contiguous read each) are held in L1: 800 tiles, tile (k, j) at 10 k + j. The bank order
-  of the reads starts at e mod 8, which spreads the cores over the banks without tying the bits to the schedule.
+- The expert's 8 W01 bank pieces (8 × 57,600 B, one contiguous read each at w0_w1 base + e × 57,600 in bank ring_order[b]) are held
+  in L1: 800 tiles, tile (k, j) at 10 k + j. The bank order of the reads starts at e mod 8, which spreads the cores over the banks
+  without tying the bits to the schedule.
 - x streams per row tile (1,280 B quarter rows, tilized as today).
 - Each row tile runs two passes in fp32 DEST over K = 0..79 in order:
   - pass 1: ct 4 at 10 k and ct 2 at 10 k + 4 (G / U of columns 0-2), plus the score: 3 a tiles;
@@ -770,7 +773,7 @@ as the fallback and the comparison.
 - Variant `w_slots=2` (the next unit's W prefetched, 1.18 MB) fits only with `x_src=dram`.
 
 **B' (down).** Today's B with K = 5. A unit is (e, g0, mt, role_lo, role_hi, nvalid).
-- Role r's piece is 50 tiles (28,800 B) in bank ring_order[r], at e × 86,400 + 57,600, tile (j, t) at 10 j + t.
+- Role r's piece is 50 tiles (28,800 B) in bank ring_order[r], at w2 + e × 28,800, tile (j, t) at 10 j + t.
 - For each row tile and role there are two passes: ct 5 at 10 j, then ct 5 at 10 j + 5. Each pass is packed with
   `pack_untilize_dest<5, 10>` into one half of the [32, 320] block, as today.
 - The roles rotate per core as today; the K order is fixed.
@@ -780,7 +783,7 @@ as the fallback and the comparison.
 
 ### 20.3 Bytes and time per layer (CPU model, RP0 D4's real routing, 2048-row windows)
 
-The model (prefill2's scratch script; it becomes `moe_work.summary_cs` with the probe) counts per chip the DRAM bytes of each phase:
+The model (prefill2's scratch script; `tt/slab/moe_cs.py` `summary` with the probe, §20.7) counts per chip the DRAM bytes of each phase:
 - today's path through `moe_work.build`, the worst chip;
 - the CS path as §20.2 lays it out.
 It covers both prompts of RP0 D4, all 48 layers, window [0, 2048): 96 windows. CS units are split into row blocks while they cost more
@@ -874,13 +877,73 @@ Steps (the guarded pattern of `probes/p1/rp1/rp1-common.sh`):
 
 What the probe gives that the model cannot: A''s rate with the x gather from L1, B''s rate with 105 MB of writes, and C at 10 planes.
 
-The probe's build (a diff, about 2-3 days):
-- `tt/slab/cs_layout.py`: the §3 map and the regroup from packed tiles, with a tagged-tile test. This overlaps item a's map: one map
-  should serve both.
-- `tt/slab/moe_work.py`: `build_cs` (A', B', C units and tables; LPT and snake), the mirror.
-- kernels `moe_cs_a_{reader,compute,writer}.cpp`, `moe_cs_b_{reader,compute}.cpp` (B's writer gets `wr_valid`), `moe_cs_x.cpp`.
-  Today's kernels are untouched.
-- `tt/slab/moe.py`: `SlabMoeCs`.
-- `slab_check cs-g2`.
-- CPU tests: cover, mirror against the oracle, the device contract, the two-NOC rule, L1.
+The probe as built: §20.7.
+
+### 20.7 The probe as built (2026-12-05)
+
+**The map** is decode2's: `tt/slab/bf4_layout.py` `cs_*` (item a; one map, one owner). §20.6's planned `cs_layout.py` is that.
+- `cs_w01_byte(e, t) = e × 57,600 + t × 576` in the w0_w1 tensor and `cs_w2_byte(e, t) = e × 28,800 + (t − 100) × 576` in the w2
+  tensor, in bank ring_order[b], are the readers' offsets.
+- `cs_w01_slot` / `cs_w2_slot` give the in1 indices the computes use (10 k + 2 j + up for A', 10 j + t for B').
+- `cs_tensors` regroups the demo's packed host tensors into the column split in the same shapes, uploaded with the demo's configs.
+- `tests/test_slab_moe_cs.py` cross-checks it against plan §3 and against what the kernels read, exhaustively. The kernels'
+  constants equal its `CS_*`.
+
+**Host side: `tt/slab/moe_cs.py`** (device-free):
+- **`build_cs`:** the tables and the A', B' and C units in moe_work's 6-word format, so the list pages, the rows table and the token
+  table keep their images. The schedule is LPT, or the snake for comparison.
+- **`mirror`:** the kernels' arithmetic.
+- **`oracle`:** the routed output, or one chip's K quarter.
+- **`summary`:** the §20.3 byte model.
+
+**Kernels:**
+- **`moe_cs_a_{reader,compute,writer}.cpp`:** as §20.2. The compute is today's even-role / odd-role passes with this layout's in1
+  indices.
+- **`moe_cs_b_{reader,compute,writer}.cpp`:** K = 5, two ct-5 passes. The writer's `wr_valid` writes only the valid rows.
+- **`moe_common.hpp`:** the layout's constants (`kCs*`).
+- **`moe_read.hpp`:** `Reads<mode, pkt, unit>`. A one-packet read covers a run exactly. The default unit is today's 23,040 B block,
+  so today's kernels compile to the same code. The column-split readers use 14,400 B packets, which divide the 57,600 B W01 piece
+  and the 28,800 B W2 piece. 11,520 B would run past a W2 piece.
+- **Phase C:** today's kernels, unchanged.
+
+**X':** no kernel of ours.
+- `ttnn.untilize` writes an L1 HEIGHT_SHARDED output, one [32, 2560] shard a core (untilize_device_operation.cpp:161-189). Its
+  multi-core factory writes the shards through a tensor accessor (untilize_multi_core_program_factory.cpp:178-215) and creates no
+  buffer of its own, so it is within the incident rule.
+- One shard is alive at a time: `SlabMoeCs.untilize` frees the last one first, so a timing trace's calls reuse its address.
+- A' reads a token's quarter rows from shard core t / 32 at (t mod 32) × 5,120 + q × 1,280. The core's NOC coordinates are runtime
+  args, and `get_noc_addr(x, y, addr, noc)` is per NOC (dataflow_api_addrgen.h:209, noc_address_backend_xy.h:23-25).
+
+**`tt/slab/moe.py` `SlabMoeCs`:** a SlabMoe on host lists, with the knobs `x_src`, `w_slots`, `wr_valid`, `split_den`, `schedule`
+and `rd_pkt`. SlabMoe gets a `_scratch` hook so that the subclass sizes its own scratch:
+- the a scratch: 1,152 × 5 tiles, 11.8 MB per chip;
+- the blocks: 188.7 MB per chip.
+That is +43 MB per chip against today's 157 MB.
+
+**`tt/tools/slab_check_cs.py`** (`slab_check.py cs-g2`): §20.6's three steps. Per window it also reports:
+- both paths' DRAM bytes per chip and phase, next to §20.3's median of 561 MB;
+- the GB/s each phase achieved;
+- §20.3's estimate made with this run's rates (each column-split phase's bytes at today's same phase's rate, plus D) against the
+  measured time, which tells how good the model is.
+
+The column-split tensors are `cs_tensors` of the packed host tensors the probe uploads for today's path: the same tiles regrouped,
+so both layouts hold the same BF4 values. Both are uploaded with the demo's memory configs (`get_weight_mem_configs`,
+moe_compute_utils.cpp:453-520, the DRAM banks in ring order at :406-447) and its expert-dim mesh placement. Device script:
+`probes/p1/csg2/cs-g2.sh`.
+
+**What the CPU checks** (`tt/tests/test_slab_moe_cs.py`, `test_slab_check_cs.py`):
+- decode2's map gives what the kernels read, and plan §3 (every gate, up and down tile; the byte offsets);
+- the units cover every row tile and role once;
+- each chip's exact mirror equals its oracle quarter, and the four quarters sum to the oracle (rel < 1e-4);
+- the lists and tables fit their images;
+- the build is deterministic;
+- on layer 24's real window, §20.3's bytes;
+- every kernel gets the circular buffers, named args and runtime args it reads, and each phase's buffers fit below the lowest L1
+  buffer at KCB 40 with the x shard;
+- the kernels' constants equal the host's;
+- the NOC rules;
+- the whole cs-g2 tool on stand-ins (a fake ttnn, the mirrors in place of the kernels).
+The kernels themselves first compile and run on the device, in step 1.
+
 After G2: D' (§20.4), the drop-in for every form (§20.5), the MTP layer, and `slab_check moe` on the converter's real cache.
+
