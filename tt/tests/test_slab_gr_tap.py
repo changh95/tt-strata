@@ -352,7 +352,7 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
     ids = tmp_path / "prompts.jsonl"
     ids.write_text('{"name": "a", "ids": [1, 2, 3, 4]}\n{"name": "b", "ids": [5, 6, 7]}\n')
     ns = types.SimpleNamespace(gr_layers=[0, 23], rows=rows, prompt_ids=str(ids), p0_prompt_name="a", p0_tokens=2560, prompt_name="b",
-                               engine_argv=[], gr_ours=False, reps=2)
+                               engine_argv=[], gr_ours=False, gr_programs=False, reps=2)
     T.TAP.clear()
     T.INSTALLED.clear()
     rep = S.run_gr(ns, types.SimpleNamespace(), lambda m: None)
@@ -375,6 +375,12 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
     assert "error" not in rep and rep["verdict_gr"]["pass"] and rep["verdict_repeat"]["pass"]
     s = rep["summary"]["p0"]["0:attn"]["ours"]
     assert s["verdict"] and s["repeat"] and s["ms"] == {"ours_read": 1.0} and s["vs_demo_block"][1] == 0
+    # --gr-programs: the breakdown lands next to each tapped read
+    monkeypatch.setattr(S, "time_gr_programs", lambda ttnn, mesh, entry, reps, log, guard, what: {"ms": {"gate": 0.2}, "what": what})
+    T.TAP.clear()
+    T.INSTALLED.clear()
+    rep = S.run_gr(types.SimpleNamespace(**{**vars(ns), "gr_programs": True}), types.SimpleNamespace(), lambda m: None)
+    assert "error" not in rep and rep["p0"]["0:attn"]["programs"] == {"ms": {"gate": 0.2}, "what": "p0 0:attn"}
     T.TAP.clear()
     ns.gr_layers = [0, 50]                                         # a layer the engine has not: the tap names it
     T.TAP.clear()

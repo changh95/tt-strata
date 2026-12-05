@@ -24,8 +24,9 @@
 // sigmoid_tile / silu_tile (+ _init) compute_kernel_api.h:127-209; reconfig_data_format_srca reconfig_data_format.h:195,
 // pack_reconfig_data_format :472; pack_tile pack.h:87; compute_kernel_hw_startup compute_kernel_hw_startup.h:60; the CB, DEST and
 // argument calls through common.h (cb_api.h, reg_api.h, get_arg_val :88).
-// Named compile-time args: mode, RT, inv_h (fp32 bits of 1/2560), eps (fp32 bits of 1e-6). Runtime args: 0 the unit count, then the
-// units.
+// Named compile-time args: mode, RT, inv_h (fp32 bits of 1/2560), eps (fp32 bits of 1e-6), probe (timing only, slab_check gr
+// --gr-programs; 0 in serving: then every `if constexpr (kMath)` below is taken and the kernel is the one without the arg; bit 2: no
+// arithmetic, the CB traffic, DEST cycles and packs stay). Runtime args: 0 the unit count, then the units.
 #include <cstdint>
 
 #include "api/compute/common.h"
@@ -45,6 +46,8 @@ constexpr uint32_t mode = get_named_compile_time_arg_val("mode");
 constexpr uint32_t RT = get_named_compile_time_arg_val("RT");
 constexpr uint32_t inv_h = get_named_compile_time_arg_val("inv_h");
 constexpr uint32_t eps = get_named_compile_time_arg_val("eps");
+constexpr uint32_t probe = get_named_compile_time_arg_val("probe");
+constexpr bool kMath = (probe & 2) == 0;
 constexpr uint32_t kTwo = 0x40000000;                       // fp32 2.0
 
 ALWI void copy_from(uint32_t cb, uint32_t tile, uint32_t dst) {
@@ -93,15 +96,17 @@ void norm(uint32_t units) {
         }
         cb_wait_front(cb_b, 4);
         tile_regs_acquire();
-        for (uint32_t c = 0; c < 4; ++c) {
-            copy_from(cb_b, c, c);
+        if constexpr (kMath) {
+            for (uint32_t c = 0; c < 4; ++c) {
+                copy_from(cb_b, c, c);
+            }
+            sum4();
+            binop_with_scalar_tile_init();
+            mul_unary_tile(0, inv_h);
+            add_unary_tile(0, eps);
+            rsqrt_tile_init();
+            rsqrt_tile(0);
         }
-        sum4();
-        binop_with_scalar_tile_init();
-        mul_unary_tile(0, inv_h);
-        add_unary_tile(0, eps);
-        rsqrt_tile_init();
-        rsqrt_tile(0);
         cb_reserve_back(cb_tmp, 1);
         cb_reserve_back(cb_out2, 1);
         tile_regs_commit();
@@ -118,13 +123,15 @@ void norm(uint32_t units) {
             cb_wait_front(cb_a, 2);
             cb_reserve_back(cb_out, 2);
             tile_regs_acquire();
-            copy_from(cb_a, 0, 0);                              // r (BF16, the FPU) first
-            copy_tile(cb_a, 1, 1);
-            copy_from(cb_tmp, 0, 2);                            // 1 / rms
-            copy_from(cb_c, ct, 3);                             // gamma
-            scale(0, 2, 3);
-            copy_from(cb_c, ct + 1, 3);
-            scale(1, 2, 3);
+            if constexpr (kMath) {
+                copy_from(cb_a, 0, 0);                          // r (BF16, the FPU) first
+                copy_tile(cb_a, 1, 1);
+                copy_from(cb_tmp, 0, 2);                        // 1 / rms
+                copy_from(cb_c, ct, 3);                         // gamma
+                scale(0, 2, 3);
+                copy_from(cb_c, ct + 1, 3);
+                scale(1, 2, 3);
+            }
             tile_regs_commit();
             tile_regs_wait();
             pack_reconfig_data_format(cb_out);
@@ -146,19 +153,25 @@ void mid(uint32_t units) {
         for (uint32_t t = 0; t <= kInjT; ++t) {
             cb_wait_front(cb_a, 4);
             tile_regs_acquire();
-            for (uint32_t c = 0; c < 4; ++c) {
-                copy_from(cb_a, c, c);
+            if constexpr (kMath) {
+                for (uint32_t c = 0; c < 4; ++c) {
+                    copy_from(cb_a, c, c);
+                }
+                sum4();
             }
-            sum4();
             if (t < kRankT) {
-                silu_tile_init();
-                silu_tile(0);
+                if constexpr (kMath) {
+                    silu_tile_init();
+                    silu_tile(0);
+                }
                 pack_one(0, cb_out);
             } else {
-                sigmoid_tile_init();
-                sigmoid_tile(0);
-                binop_with_scalar_tile_init();
-                mul_unary_tile(0, kTwo);
+                if constexpr (kMath) {
+                    sigmoid_tile_init();
+                    sigmoid_tile(0);
+                    binop_with_scalar_tile_init();
+                    mul_unary_tile(0, kTwo);
+                }
                 pack_one(0, cb_out2);
             }
             cb_pop_front(cb_a, 4);
@@ -183,20 +196,24 @@ void gate(uint32_t units) {
             cb_wait_front(cb_b, kB);
             for (uint32_t b = 0; b < kB; ++b) {
                 tile_regs_acquire();
-                copy_from(cb_a, b, 0);                          // up_b, r_b (BF16, the FPU) first
-                copy_from(cb_b, b, 1);
-                copy_from(cb_d, b, 2);                          // 1 / rms (b, rt)
-                copy_from(cb_c, b * kGroupT + j, 3);            // gamma (b, ct)
-                scale(1, 2, 3);                                 // n_b
-                sigmoid_tile_init();
-                sigmoid_tile(0);
-                mul_binary_tile_init();
-                mul_binary_tile(0, 1, 0);                       // sigmoid(up_b) * n_b
+                if constexpr (kMath) {
+                    copy_from(cb_a, b, 0);                      // up_b, r_b (BF16, the FPU) first
+                    copy_from(cb_b, b, 1);
+                    copy_from(cb_d, b, 2);                      // 1 / rms (b, rt)
+                    copy_from(cb_c, b * kGroupT + j, 3);        // gamma (b, ct)
+                    scale(1, 2, 3);                             // n_b
+                    sigmoid_tile_init();
+                    sigmoid_tile(0);
+                    mul_binary_tile_init();
+                    mul_binary_tile(0, 1, 0);                   // sigmoid(up_b) * n_b
+                }
                 if (b > 0) {
                     cb_wait_front(cb_acc, 1);
-                    copy_from(cb_acc, 0, 2);
-                    add_binary_tile_init();
-                    add_binary_tile(2, 0, 0);                   // the sum of branches 0..b-1, plus branch b
+                    if constexpr (kMath) {
+                        copy_from(cb_acc, 0, 2);
+                        add_binary_tile_init();
+                        add_binary_tile(2, 0, 0);               // the sum of branches 0..b-1, plus branch b
+                    }
                     cb_pop_front(cb_acc, 1);
                 }
                 pack_one(0, b + 1 < kB ? cb_acc : cb_out);
@@ -218,13 +235,15 @@ void write(uint32_t units) {
             cb_wait_front(cb_a, 1);
             cb_wait_front(cb_b, 1);
             tile_regs_acquire();
-            copy_from(cb_a, 0, 0);                              // r, y (BF16, the FPU) first
-            copy_from(cb_b, 0, 1);
-            copy_from(cb_c, 0, 2);                              // the injection, column 0 the branch's
-            sfpu_bcast_col_init();
-            sfpu_mul_bcast_col(1, 2);
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
+            if constexpr (kMath) {
+                copy_from(cb_a, 0, 0);                          // r, y (BF16, the FPU) first
+                copy_from(cb_b, 0, 1);
+                copy_from(cb_c, 0, 2);                          // the injection, column 0 the branch's
+                sfpu_bcast_col_init();
+                sfpu_mul_bcast_col(1, 2);
+                add_binary_tile_init();
+                add_binary_tile(0, 1, 0);
+            }
             pack_one(0, cb_out);
             cb_pop_front(cb_a, 1);
             cb_pop_front(cb_b, 1);

@@ -9,7 +9,8 @@
 //         branches' coefficients: the state the write takes).
 //   gate  (unit g * RT + rt): the block tiles (rt, g * 5 + j), j = 0..4, of [1, 1, rows, 640] BF16.
 //   write (unit b * RT + rt): 20 tiles (b, rt, ct) of the written residual [1, 4, rows, 640] BF16.
-// Named compile-time args: mode, RT. Common runtime args: the outputs' addresses (norm n, 1 / rms; mid low, injection; gate block;
+// Named compile-time args: mode, RT, probe (timing only; 0 in serving; bit 4: no NOC writes, the CB pages are popped as they come).
+// Common runtime args: the outputs' addresses (norm n, 1 / rms; mid low, injection; gate block;
 // write the residual). Runtime args: 0 the unit count, then the units.
 #include "api/dataflow/dataflow_api.h"
 #include "gr_cbs.hpp"
@@ -19,12 +20,15 @@ using namespace slab::gr;
 
 constexpr uint32_t mode = get_named_compile_time_arg_val("mode");
 constexpr uint32_t RT = get_named_compile_time_arg_val("RT");
+constexpr bool kWrites = (get_named_compile_time_arg_val("probe") & 4) == 0;
 using Wr = slab::Writes<false>;
 
 FORCE_INLINE void write_tile(uint32_t cb, const InterleavedAddrGen<true>& dst, uint32_t index, uint32_t bytes) {
     cb_wait_front(cb, 1);
-    Wr::write(get_read_ptr(cb), dst.get_noc_addr(index), bytes, noc_index);
-    Wr::flushed();
+    if constexpr (kWrites) {
+        Wr::write(get_read_ptr(cb), dst.get_noc_addr(index), bytes, noc_index);
+        Wr::flushed();
+    }
     cb_pop_front(cb, 1);
 }
 
@@ -56,10 +60,12 @@ void kernel_main() {
             for (uint32_t t = 0; t < kRankT; ++t) {
                 write_tile(cb_out, low, rt * kPw + t, kBf16Tile);
             }
-            for (uint32_t t = kRankT; t < kPw; ++t) {
+            for (uint32_t t = kRankT; t < kPw && kWrites; ++t) {
                 Wr::write(zero, low.get_noc_addr(rt * kPw + t), kBf16Tile, noc_index);
             }
-            Wr::flushed();
+            if constexpr (kWrites) {
+                Wr::flushed();
+            }
             write_tile(cb_out2, inj, rt, kFp32Tile);
         }
     } else if constexpr (mode == kGate) {

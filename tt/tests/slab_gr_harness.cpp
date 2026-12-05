@@ -370,7 +370,7 @@ int main(int argc, char** argv) {
         }
     }
     for (size_t i = 0; i < g_out.size(); i++) {
-        for (size_t p = 0; p < g_out[i].writes.size(); p++) {
+        for (size_t p = 0; p < g_out[i].writes.size() && (GR_PROBE & 4) == 0; p++) {    // (probe bit 4: no writes at all)
             if (g_out[i].writes[p] != 1) {
                 fail("an output page not written exactly once", uint32_t(i), uint32_t(p), g_out[i].writes[p]);
             }

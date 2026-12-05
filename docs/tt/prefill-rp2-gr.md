@@ -167,3 +167,51 @@ a broken kernel, a repeat or contract failure, a hang; the accuracy verdict is t
 
 **Then:** the engine switch (`--prefill-gr slab` setting `QWEN38_SLAB_GR=slab.gr:HOOK`, with `--prefill-ple slab`) and one serving
 records round with the PLE one-pass and rp3k4 (records, Ref A', G7, the speed table).
+
+## 5. Speed: step (b)'s numbers and the breakdown
+
+**Step (b)** (queue172, 2026-12-05, `probes/p1/rp2k/gr.json`; serving config, P 0 and the far slab, layers 0, 23, 47, attn and mlp;
+committed 6709a450): accuracy as planned (block rel 0.0017-0.0021 against the demo's 0.0035-0.0046, floor 0.00166; the injection
+0.0003-0.0006 against 0.0016-0.0067; the written residual at the floor). Speed, ms a call (10 calls a trace), the same in every case:
+
+| | read | write | a slab (96 reads and writes) |
+|---|---|---|---|
+| ours | 0.91-0.93 | 0.109 | about 98 ms |
+| demo | 1.09-1.10 | 0.152 | about 119 ms |
+
+-22 ms a slab, half the estimate (§2: -42 to -52). Without the read's two all-gathers (about 0.28 ms, the d1s profile's 27.2 ms a slab
+/ 96) and two projections (about 0.155 ms), our three read kernels and the statistics take about 0.47 ms a read; the write's one
+kernel 0.109 ms. §2's DRAM bytes give about 0.24 ms for read and write together.
+
+**The breakdown** (`slab_check.py gr --gr-programs`, `probes/p1/rp2a/rp2a-p.sh`; one engine start, layer 23, both blocks, both
+prompts): each program of a read alone in a trace on copies of the tapped inputs (the statistics, their all-gather, norm, the down
+projection, the partials' all-gather, mid, the up projection, gate) and the write; our 4 kernels again with work left out
+(`gr.PROBES`, named compile-time arg `probe`: 1 no DRAM reads, 2 no arithmetic, 4 no DRAM writes, 7 the CB traffic alone; each an
+`if constexpr`, so probe 0 is the serving kernel: the host harness gives the same bytes) and on a half and a quarter of the grid. A
+kernel whose time barely moves without its arithmetic is bound by its data movement; one that scales with the cores is bound by its
+per-core work; probe 7 is the floor of the CB handshakes and the program's launch.
+
+What the kernels do per core at 2048 rows, on the whole grid (the units are contiguous runs: norm, gate, write 256 units, 2 to 3 a
+core; mid 64 units, one a core on 64 cores; 16 on 16 cores at 512 rows):
+- **write:** 60 output tiles; its reader reads the residual and the block one tile at a time, each read followed by its own barrier
+  (`read_tiles(..., 1, ...)`): 120 DRAM round trips in series. At about 0.7 µs a round trip that alone is about 85 µs of the 109.
+  The first suspect.
+- **norm:** 60 output tiles, 33 read batches (stats 4 tiles, the residual 2 at a time); per tile 2 copies, a column broadcast, a
+  multiply, 2 fp32 unpacks.
+- **gate:** 60 branch tiles (5 hidden tiles x 4 branches x 3 units), 33 read batches; per branch tile 2 BF16 copies, 3 fp32 unpacks,
+  the broadcast, 2 multiplies, a sigmoid, an add, and an fp32 pack and unpack of the running sum (3 of 4 branches). Likely bound by
+  its SFPU work.
+- **mid:** one unit a core on 64 of the cores, 11 batches of 4 fp32 tiles; per tile 4 fp32 unpacks, 3 adds, a silu or a sigmoid.
+
+**Changes that keep the bits** (the same fp32 operations in the same order for every output element; only where and when they run):
+the readers' batches (a unit's tiles with one barrier, double-buffered CBs, so reads overlap the compute), the writers flushing per
+batch instead of per tile, finer units where the grid is not full (mid by (row tile, partial tile): 11 x RT units; gate by (row tile,
+hidden tile) with the unit's 1 / rms kept and all 80 gamma tiles resident), the gate's running sum kept in DEST for three branches
+(full-sync DEST, 8 fp32 tiles) instead of a pack and unpack per branch, and one column broadcast per unit materialized as a full tile
+(then plain SFPU multiplies; bit-equal if the SFPU's multiply is the broadcast's own, to check on the device). None needs new records:
+slab_check's repeat and a bit-equality against today's outputs gate each.
+
+**Changes that move bits** (new records with the serving change they ride on): the write also summing the next read's squares (16
+programs a layer, the statistics program and one residual read less; another summation order than rms_norm_pre_all_gather's), the
+projections' program configs (RP0 D3b: tuned configs reach 177 TFLOPS against about 52 now; another accumulation order), a 352-column
+down projection and partial gather (tile 11 is never read; the same columns, another matmul config), approximate sigmoid / silu.

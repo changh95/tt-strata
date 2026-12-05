@@ -42,6 +42,8 @@ MODES = {"norm": 0, "mid": 1, "gate": 2, "write": 3}
 CB = {"a": 0, "b": 1, "c": 2, "d": 3, "tmp": 4, "zero": 5, "acc": 6, "out": 16, "out2": 17}      # kernels/gr_cbs.hpp
 GROUPS, GROUP_T = 4, 5                                       # gate: the 20 hidden tiles in 4 groups of 5
 BF16_TILE, FP32_TILE = 2048, 4096
+# timing-only variants (slab_check gr --gr-programs; serving is 0): bit 1 no DRAM reads, bit 2 no arithmetic, bit 4 no DRAM writes
+PROBES = (0, 1, 2, 4, 7)
 NUM_CBS = 64                    # NUM_CIRCULAR_BUFFERS on Blackhole (tt_metal/api/tt-metalium/circular_buffer_constants.h:31)
 
 
@@ -96,7 +98,7 @@ class SlabGr:
     """The four programs of one slab form (rows) on one mesh; built per call (generic_op's cache keys the kernels, their compile-time
     args and CBs, not the addresses)."""
 
-    def __init__(self, mesh, rows: int, cores: int | None = None):
+    def __init__(self, mesh, rows: int, cores: int | None = None, probe: int = 0):
         import ttnn
         if rows % TILE:
             raise ValueError(f"slab.gr: {rows} rows is not whole tiles")
@@ -104,6 +106,9 @@ class SlabGr:
         self.chips = mesh.get_num_devices()
         grid = mesh.compute_with_storage_grid_size()
         self.grid_x, self.cores_max = grid.x, grid.x * grid.y if cores is None else min(cores, grid.x * grid.y)
+        if probe not in PROBES:
+            raise ValueError(f"slab.gr: probe {probe} is not one of {PROBES}")
+        self.probe = probe
 
     def _cores(self, n: int):
         ttnn = self.ttnn
@@ -124,7 +129,7 @@ class SlabGr:
         rt_args = ttnn.RuntimeArgs()
         for (x, y), run in zip(coords, runs):
             rt_args[x][y] = [len(run), *run, *([0] * (width - len(run)))]
-        named = [("mode", MODES[mode]), ("RT", self.rt)]
+        named = [("mode", MODES[mode]), ("RT", self.rt), ("probe", self.probe)]
         named_c = [*named, ("inv_h", f32_bits(1.0 / H)), ("eps", f32_bits(EPS))]
         cbs = []
         for index, (page, pages, fp32) in sorted(cb_pages(mode).items()):

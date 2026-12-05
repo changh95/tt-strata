@@ -72,13 +72,13 @@ def harness(tmp_path_factory):
     root = tmp_path_factory.mktemp("gr_harness")
     built: dict = {}
 
-    def get(mode: str, rt: int) -> Path:
-        key = (mode, rt)
+    def get(mode: str, rt: int, probe: int = 0) -> Path:
+        key = (mode, rt, probe)
         if key not in built:
-            out = root / f"{mode}-{rt}"
+            out = root / f"{mode}-{rt}-{probe}"
             out.mkdir()
             defs = [f"-DGR_MODE={GR.MODES[mode]}", f"-DGR_RT={rt}", f"-DGR_INV_H={GR.f32_bits(1.0 / H)}u",
-                    f"-DGR_EPS={GR.f32_bits(GR.EPS)}u"]
+                    f"-DGR_EPS={GR.f32_bits(GR.EPS)}u", f"-DGR_PROBE={probe}"]
             objs = []
             for i, (src, extra) in enumerate([("slab_gr_harness.cpp", []), ("slab_gr_reader.cpp", ["-DGR_NOC_INDEX=1"]),
                                               ("slab_gr_writer.cpp", ["-DGR_NOC_INDEX=0"]), ("slab_gr_compute.cpp", [])]):
@@ -98,9 +98,9 @@ def harness(tmp_path_factory):
 RUNS = [0]
 
 
-def run(harness, mode: str, rt: int, inputs: list, outputs: list, cores: int, cbs: dict | None = None):
+def run(harness, mode: str, rt: int, inputs: list, outputs: list, cores: int, cbs: dict | None = None, probe: int = 0):
     """inputs: (array, fp32) in the kernels' order; outputs: (shape, fp32). Returns (arrays, stdout) or raises with the error line."""
-    exe = harness(mode, rt)
+    exe = harness(mode, rt, probe)
     RUNS[0] += 1
     d = harness.root / f"run{RUNS[0]}"
     d.mkdir()
@@ -340,6 +340,24 @@ def test_the_chain_is_our_model(harness):
         close_bf16(blk[0, 0], model["block"][c].numpy().astype(F32), frac=0.99, rel=1e-3)
         (out,), _ = run(harness, "write", rt, [(r[c], False), (y[c], False), (inj, True)], [((1, B, R, HL), False)], 3)
         close_bf16(out[0], want_out[c].numpy().astype(F32), frac=0.999, rel=1e-4)
+
+
+@pytest.mark.parametrize("probe", [p for p in GR.PROBES if p])
+def test_the_timing_probes_keep_the_cb_traffic(harness, probe):
+    """The timing-only variants (slab_check gr --gr-programs; probe bits 1 no reads, 2 no arithmetic, 4 no writes) walk the same CB
+    traffic as the serving kernels: no hang, no overrun, every CB drained, nothing past a buffer (their outputs are not checked; with
+    bit 4 nothing is written)."""
+    rng = np.random.default_rng(80 + probe)
+    rt, R = 2, 64
+    up, r, inv, gamma = gate_case(rng, R)
+    rw, y, inj = write_case(rng, R)
+    cases = {"norm": ([norm_case(rng, R)[0], *norm_case(rng, R)[1:]], [False, True, True], [((1, 1, R, H), False), ((1, B, R, 32), True)]),
+             "mid": ([mid_case(rng, R)], [True], [((1, 1, R, PW), False), ((1, 1, R, 32), True)]),
+             "gate": ([up, r, inv, gamma], [False, False, True, True], [((1, 1, R, HL), False)]),
+             "write": ([rw, y, inj], [False, False, True], [((1, B, R, HL), False)])}
+    for mode, (xs, fp32, outs) in cases.items():
+        _, log = run(harness, mode, rt, list(zip(xs, fp32)), outs, 3, probe=probe)
+        assert log.strip().endswith("ok")
 
 
 def test_a_cb_too_small_is_caught(harness):

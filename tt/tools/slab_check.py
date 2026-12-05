@@ -8,7 +8,7 @@
     slab_check.py qsa       --out OUT.json [--tap-only] [--qsa-layer 23|mtp] [--prompt-name code-review-32000-r0] [--p0-tokens 2560]
                             [--qsa-qh 6] [--qsa-skt 4] [--qsa-also 3:4,6:2] [-- ENGINE OPTIONS]
     slab_check.py qsa-synthetic --out OUT.json [--qsa-qh 6] [--qsa-skt 4] [--qsa-also ...] [--qsa-far 12288] [-- ENGINE OPTIONS]
-    slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
+    slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--gr-programs] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
 tt/tools/thermal_log.py. ENGINE OPTIONS are the serving run-config's args: the mesh (and for `moe` the whole engine) opens as the engine
@@ -71,7 +71,11 @@ see which one makes its error, and of ours (gr_stats.ours_read). With --gr-ours 
 read_rows, write_rows) on copies of the same tapped inputs, with the layer's own module: twice (bit-equal), per chip the block, the
 injection and the written residual against the oracle next to the demo's (verdict_gr: RP1's rule, ours no further from the oracle than
 the demo and not broken, PCC >= 0.999, rel <= 0.05), against the demo's and against our model; then ours and the demo's read and write
-timed in traces on those copies (each warmed eagerly first, misses allowed; the traces with misses forbidden).
+timed in traces on those copies (each warmed eagerly first, misses allowed; the traces with misses forbidden). With --gr-programs
+(RP2a-1's speed breakdown): each program of one read and the write timed alone in a trace on the same copies (the statistics, their
+all-gather, norm, the down projection, the partials' all-gather, mid, the up projection, gate, write), then each of our 4 kernels again
+with work left out (tt/slab/gr.py PROBES: 1 no DRAM reads, 2 no arithmetic, 4 no DRAM writes, 7 the CB traffic alone) and on a half
+and a quarter of the grid: where each kernel's time goes. Timing only, in no verdict.
 
 **qsa-synthetic** (RP3a (b)'s first device step; no model, a few minutes): the mesh as the engine opens it, our kernel alone on random
 query and cache rows per chip and index rows under the demo's contract (qsa_stats.synthetic_indices): `p0`, a 2048-row slab at position 0
@@ -1037,6 +1041,10 @@ def run_gr(ns, ens, log) -> dict:
                 if ns.gr_ours:
                     report[name][tag]["ours"] = check_ours_gr(ttnn, chain.mesh, tap_mod.TAP[key], dev, weights[key], ns, log, guard,
                                                               installed, f"{name} {tag}")
+                if ns.gr_programs:
+                    report[name][tag]["programs"] = time_gr_programs(ttnn, chain.mesh, tap_mod.TAP[key], ns.reps, log, guard,
+                                                                     f"{name} {tag}")
+                    log(json.dumps({"programs": {name: {tag: report[name][tag]["programs"]}}}))
                 del dev
                 log(json.dumps({name: {tag: gr_summary(report[name][tag])}}))
         report["tap"] = {f"{k[0]}:{k[1]}": {"reads": v.get("reads"), "writes": v.get("writes")} for k, v in tap_mod.TAP.items()}
@@ -1211,6 +1219,83 @@ def time_gr(ttnn, mesh, entry: dict, reps: int, log, guard, installed: dict, wha
         for st in states:
             ttnn.deallocate(st.injection)
         for t in (res, y):
+            ttnn.deallocate(t)
+    return out
+
+
+def time_gr_programs(ttnn, mesh, entry: dict, reps: int, log, guard, what: str) -> dict:
+    """RP2a-1's speed breakdown on copies of one tapped read and write: every program of the read (the statistics, their all-gather,
+    norm, the down projection, the partials' all-gather, mid, the up projection, gate) and the write, each timed alone in a trace
+    (time_trace) on inputs made once by an eager read; then our 4 kernels with work left out (gr.PROBES: 1 no DRAM reads, 2 no
+    arithmetic, 4 no DRAM writes, 7 the CB traffic alone) and on a half and a quarter of the grid. Each call warmed eagerly first
+    with misses allowed (the variants compile there); a call's extra outputs (norm's inv, mid's injection) stay alive with its main
+    output until the trace is released. Returns ms per call."""
+    from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import prefill_linear
+    from slab import gr as GR
+    module = entry["module"]
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    res, y = _gr_copies(ttnn, entry)
+    rows = int(res.shape[2])
+    gamma = module.weights.norm_scale_rows
+    cc = module.compute_config
+    base = GR.programs(mesh, rows)
+    held: list = []
+    extra: list = []
+
+    def first(outs):
+        extra.extend(outs[1:])
+        return outs[0]
+
+    def down(n):
+        return prefill_linear(n, module.weights.down_inject, module.prefill_dense.program_config(rows, GR.B * GR.HL, GR.PW),
+                              compute_kernel_config=cc, dtype=ttnn.float32)
+
+    def up_proj(low):
+        return prefill_linear(low, module.weights.up, module.prefill_dense.program_config(rows, GR.PW, GR.B * GR.HL),
+                              compute_kernel_config=cc)
+    out: dict = {"rows": rows, "grid": base.cores_max, "ms": {}, "probes": {}, "cores": {}}
+    try:
+        with bounded(f"the GR intermediates on the {what} tap", STEP_BUDGET_S, log), guard.allowed():
+            stats = ttnn.rms_norm_pre_all_gather(res, dtype=ttnn.float32, memory_config=dram, compute_kernel_config=cc)
+            gathered = ttnn.all_gather(stats, dim=3, cluster_axis=1, memory_config=dram)
+            n, inv = base.norm(res, gathered, gamma)
+            partial = down(n)
+            parts = ttnn.all_gather(partial, dim=0, cluster_axis=1, memory_config=dram)
+            low, inj = base.mid(parts)
+            up = up_proj(low)
+            held.extend([stats, gathered, n, inv, partial, parts, low, inj, up])
+
+        def kernels(g):
+            return {"norm": lambda: first(g.norm(res, gathered, gamma)), "mid": lambda: first(g.mid(parts)),
+                    "gate": lambda: g.gate(up, res, inv, gamma), "write": lambda: g.write(res, y, inj)}
+        steps = {"stats": lambda: ttnn.rms_norm_pre_all_gather(res, dtype=ttnn.float32, memory_config=dram, compute_kernel_config=cc),
+                 "ag_stats": lambda: ttnn.all_gather(stats, dim=3, cluster_axis=1, memory_config=dram),
+                 "mm_down": lambda: down(n), "ag_partial": lambda: ttnn.all_gather(partial, dim=0, cluster_axis=1, memory_config=dram),
+                 "mm_up": lambda: up_proj(low), **kernels(base)}
+
+        def timed(call, label):
+            with bounded(f"the {label} warm call ({what})", STEP_BUDGET_S, log), guard.allowed():
+                ttnn.deallocate(call())
+                ttnn.synchronize_device(mesh)
+            keep: list = []
+            try:
+                return time_trace(ttnn, mesh, call, reps, keep, log, f"the timing trace of {label} ({what})", guard)
+            finally:
+                for t in keep + extra:
+                    ttnn.deallocate(t)
+                extra.clear()
+        for label, call in steps.items():
+            out["ms"][label] = timed(call, label)
+        out["ms"]["read_sum"] = round(sum(out["ms"][k] for k in ("stats", "ag_stats", "norm", "mm_down", "ag_partial", "mid", "mm_up",
+                                                                  "gate")), 4)
+        for probe in [p for p in GR.PROBES if p]:
+            g = GR.SlabGr(mesh, rows, probe=probe)
+            out["probes"][probe] = {k: timed(call, f"{k} probe {probe}") for k, call in kernels(g).items()}
+        for cores in (base.cores_max // 2, base.cores_max // 4):
+            g = GR.SlabGr(mesh, rows, cores=cores)
+            out["cores"][cores] = {k: timed(call, f"{k} on {cores} cores") for k, call in kernels(g).items()}
+    finally:
+        for t in held + extra + [res, y]:
             ttnn.deallocate(t)
     return out
 
@@ -1691,6 +1776,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--gr-layers", type=gr_layers, default=gr_layers("0,23,47"),
                     help="gr: the backbone layers whose gated residual (attn and mlp) the tap keeps, comma-separated (0..47)")
     ap.add_argument("--gr-ours", action="store_true", help="gr: also our kernels (tt/slab/gr.py) on the tapped inputs (RP2a-1 step (b))")
+    ap.add_argument("--gr-programs", action="store_true",
+                    help="gr: each program of one read and the write timed alone on the tapped inputs, our kernels with work left out and "
+                         "on fewer cores (RP2a-1's speed breakdown; timing only)")
     ap.add_argument("--p0-prompt-name", default="code-review-4000-r0", help="qsa: the prompt of the position-0 slab, cut to --p0-tokens")
     ap.add_argument("--p0-tokens", type=int, default=2560, help="qsa: one 2048-row slab at position 0 and a short tail")
     ap.add_argument("--tap-only", action="store_true", help="qsa: the demo's op against the oracle only (RP3a (a))")

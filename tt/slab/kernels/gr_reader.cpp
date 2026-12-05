@@ -14,7 +14,8 @@
 //   write (unit b * RT + rt): mid's injection tile rt of [1, 1, rows, 32] fp32 (column b the branch's coefficient), with column b
 //         copied into column 0 in L1 (the compute broadcasts column 0); then per ct the residual tile (b, rt, ct) and the block tile
 //         (rt, ct).
-// Named compile-time args: mode, RT (row tiles). Common runtime args: the input tensors' addresses (per mode: norm r, stats, gamma;
+// Named compile-time args: mode, RT (row tiles), probe (timing only; 0 in serving; bit 1: no NOC reads, the CB pages are reserved and
+// pushed as they are). Common runtime args: the input tensors' addresses (per mode: norm r, stats, gamma;
 // mid partial; gate up, r, 1 / rms, gamma; write r, block, injection). Runtime args: 0 the unit count, then the units.
 #include "api/dataflow/dataflow_api.h"
 #include "gr_cbs.hpp"
@@ -23,16 +24,19 @@ using namespace slab::gr;
 
 constexpr uint32_t mode = get_named_compile_time_arg_val("mode");
 constexpr uint32_t RT = get_named_compile_time_arg_val("RT");
+constexpr bool kReads = (get_named_compile_time_arg_val("probe") & 1) == 0;
 
 FORCE_INLINE void read_tiles(uint32_t cb, const InterleavedAddrGen<true>& src, uint32_t first, uint32_t count, uint32_t step,
                              uint32_t tile_bytes) {
     cb_reserve_back(cb, count);
-    uint32_t dst = get_write_ptr(cb);
-    for (uint32_t i = 0; i < count; ++i) {
-        noc_async_read(src.get_noc_addr(first + i * step), dst, tile_bytes);
-        dst += tile_bytes;
+    if constexpr (kReads) {
+        uint32_t dst = get_write_ptr(cb);
+        for (uint32_t i = 0; i < count; ++i) {
+            noc_async_read(src.get_noc_addr(first + i * step), dst, tile_bytes);
+            dst += tile_bytes;
+        }
+        noc_async_read_barrier();
     }
-    noc_async_read_barrier();
     cb_push_back(cb, count);
 }
 
@@ -41,8 +45,10 @@ FORCE_INLINE void read_tiles(uint32_t cb, const InterleavedAddrGen<true>& src, u
 FORCE_INLINE void read_injection(const InterleavedAddrGen<true>& src, uint32_t rt, uint32_t b) {
     cb_reserve_back(cb_c, 1);
     const uint32_t dst = get_write_ptr(cb_c);
-    noc_async_read(src.get_noc_addr(rt), dst, kFp32Tile);
-    noc_async_read_barrier();
+    if constexpr (kReads) {
+        noc_async_read(src.get_noc_addr(rt), dst, kFp32Tile);
+        noc_async_read_barrier();
+    }
     if (b != 0) {
         volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst);
         for (uint32_t face = 0; face < 4; face += 2) {
@@ -93,13 +99,15 @@ void kernel_main() {
             if (g != last_g) {
                 cb_reserve_back(cb_c, kB * kGroupT);
                 uint32_t dst = get_write_ptr(cb_c);
-                for (uint32_t b = 0; b < kB; ++b) {                                     // (b, g * 5 + j) at b * 20 + g * 5 + j
+                for (uint32_t b = 0; b < kB && kReads; ++b) {                           // (b, g * 5 + j) at b * 20 + g * 5 + j
                     for (uint32_t j = 0; j < kGroupT; ++j) {
                         noc_async_read(gamma.get_noc_addr(b * kHL + g * kGroupT + j), dst, kFp32Tile);
                         dst += kFp32Tile;
                     }
                 }
-                noc_async_read_barrier();
+                if constexpr (kReads) {
+                    noc_async_read_barrier();
+                }
                 cb_push_back(cb_c, kB * kGroupT);
                 last_g = g;
             }
