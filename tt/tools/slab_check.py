@@ -72,7 +72,11 @@ see which one makes its error, and of ours (gr_stats.ours_read). With --gr-ours 
 read_rows, write_rows) on copies of the same tapped inputs, with the layer's own module: twice (bit-equal), per chip the block, the
 injection and the written residual against the oracle next to the demo's (verdict_gr: RP1's rule, ours no further from the oracle than
 the demo and not broken, PCC >= 0.999, rel <= 0.05), against the demo's and against our model; then ours and the demo's read and write
-timed in traces on those copies (each warmed eagerly first, misses allowed; the traces with misses forbidden). With --gr-programs
+timed in traces on those copies (each warmed eagerly first, misses allowed; the traces with misses forbidden). RP2a-2: ours also once
+in RP2a-1's layout 0 (tt/slab/gr.py LAYOUTS): verdict_layouts needs its block, injection and written residual bit for bit equal to
+ours'; both layouts are timed, and verdict_speed needs ours' read + write faster than layout 0's on every tapped block. With
+--gr-ours or --gr-programs, ours is first built in the engine's warm passes (tt/slab/gr_tap.py WARM: read and write in every layout on
+copies of each block's first slab), before its trace captures, as in serving; a block not warmed is not run. With --gr-programs
 (RP2a-1's speed breakdown): each program of one read and the write timed alone in a trace on the same copies (the statistics, their
 all-gather, norm, the down projection, the partials' all-gather, mid, the up projection, gate, write), then each of our 4 kernels again
 with work left out (tt/slab/gr.py PROBES: 1 no DRAM reads, 2 no arithmetic, 4 no DRAM writes, 7 the CB traffic alone) and on a half
@@ -1001,11 +1005,18 @@ def run_gr(ns, ens, log) -> dict:
     from slab import gr_tap as tap_mod
     installed: dict = {}
     check_env = engine_demo.DeviceRuntime._check_env
+    ours_runs = bool(ns.gr_ours or ns.gr_programs)
+    warmed: list = []
+    late: list = []                                              # a block first seen after the engine's start: never warmed
+    started = [False]
 
     def check_env_then_tap(self):
         check_env(self)
         import ttnn as _ttnn_mod
         installed.update(tap_mod.install(importlib.import_module, _ttnn_mod))
+        if ours_runs:                                            # ours built in the engine's warm passes (incident 2026-12-05)
+            tap_mod.WARM.append(lambda module, key, entry: late.append(key) if started[0]
+                                else warmed.append(warm_ours_gr(_ttnn_mod, entry, key)))
     engine_demo.DeviceRuntime._check_env = check_env_then_tap
     by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
     prompts = [("p0", by_name[ns.p0_prompt_name]["ids"][: ns.p0_tokens]), ("last", by_name[ns.prompt_name]["ids"])]
@@ -1029,6 +1040,9 @@ def run_gr(ns, ens, log) -> dict:
             report["info"] = backend.start(log)
         report["start_s"] = round(time.monotonic() - t_open, 1)
         report["installed"] = installed.get("installed", [])
+        started[0] = True
+        if ours_runs:
+            report["warmed"] = sorted(f"{k[0]}:{k[1]}" for k in warmed)
         import ttnn
         chain = backend.session.chain
         guard = MissGuard(chain.mesh, getattr(chain, "misses_forbidden", False))
@@ -1055,10 +1069,12 @@ def run_gr(ns, ens, log) -> dict:
                 t0 = time.monotonic()
                 report[name][tag] = analyze_gr(dev, weights[key])
                 report[name][tag]["analysis_s"] = round(time.monotonic() - t0, 1)
-                if ns.gr_ours:
+                if ours_runs and key not in warmed:                  # never built before the captures: not run (owned memory)
+                    report[name][tag]["not_warmed"] = True
+                elif ns.gr_ours:
                     report[name][tag]["ours"] = check_ours_gr(ttnn, chain.mesh, tap_mod.TAP[key], dev, weights[key], ns, log, guard,
                                                               installed, f"{name} {tag}")
-                if ns.gr_programs:
+                if ns.gr_programs and key in warmed:
                     report[name][tag]["programs"] = time_gr_programs(ttnn, chain.mesh, tap_mod.TAP[key], ns.reps, log, guard,
                                                                      f"{name} {tag}")
                     log(json.dumps({"programs": {name: {tag: report[name][tag]["programs"]}}}))
@@ -1066,11 +1082,18 @@ def run_gr(ns, ens, log) -> dict:
                 log(json.dumps({name: {tag: gr_summary(report[name][tag])}}))
         report["tap"] = {f"{k[0]}:{k[1]}": {"reads": v.get("reads"), "writes": v.get("writes")} for k, v in tap_mod.TAP.items()}
         report["verdict_contract"] = {"pass": all(report[n][t]["contract"]["pass"] for n, _ in prompts for t in report[n])}
+        if late:
+            report["late"] = sorted(f"{k[0]}:{k[1]}" for k in late)
         if ns.gr_ours:
-            recs = [report[n][t]["ours"] for n, _ in prompts for t in report[n]]
-            report["verdict_repeat"] = {"pass": all(r["repeat_equal"] for r in recs)}
+            recs = [report[n][t]["ours"] for n, _ in prompts for t in report[n] if "ours" in report[n][t]]
+            complete = bool(recs) and len(recs) == sum(len(report[n]) for n, _ in prompts)
+            report["verdict_repeat"] = {"pass": complete and all(r["repeat_equal"] for r in recs)}
+            report["verdict_layouts"] = {"pass": complete and all(r["layouts_equal"] for r in recs)}
+            speed = {f"{n} {t}": speed_gr(report[n][t]["ours"].get("ms") or {}) for n, _ in prompts for t in report[n]
+                     if "ours" in report[n][t]}
+            report["verdict_speed"] = {"pass": complete and all(v["faster"] for v in speed.values()), "cases": speed}
             contract = all(r["contract"]["shapes"] and r["contract"]["inj_replicated"] for r in recs)
-            report["verdict_gr"] = {"pass": contract and all(r["verdict"]["pass"] for r in recs), "contract": contract,
+            report["verdict_gr"] = {"pass": complete and contract and all(r["verdict"]["pass"] for r in recs), "contract": contract,
                                     "kernel": all(r["verdict"]["kernel"] for r in recs),
                                     "accuracy": all(r["verdict"]["accuracy"] for r in recs)}
         report["summary"] = {n: {t: gr_summary(report[n][t]) for t in report[n]} for n, _ in prompts}
@@ -1140,33 +1163,70 @@ def gr_summary(rep: dict) -> dict:
     for name, m in rep["models"].items():
         out[f"model_{name}_block"] = w(m["block_vs_oracle"])
     out["model_demo_vs_demo_block"] = w(rep["models"]["demo"]["block_vs_demo"])
+    if rep.get("not_warmed"):
+        out["not_warmed"] = True
     if "ours" in rep:
         o = rep["ours"]
-        out["ours"] = {"verdict": o["verdict"]["pass"], "repeat": o["repeat_equal"], "ms": o.get("ms"),
+        out["ours"] = {"verdict": o["verdict"]["pass"], "repeat": o["repeat_equal"], "layouts_equal": o.get("layouts_equal"),
+                       "ms": o.get("ms"), "speed": speed_gr(o.get("ms") or {}),
                        **{f"{k}": w(o["ours"][k]) for k in ("block", "inj", "res_out")},
                        **{f"demo_{k}": w(o["demo"][k]) for k in ("block", "inj", "res_out")},
                        "vs_demo_block": w(o["ours_vs_demo"]["block"]), "vs_model_block": w(o["ours_vs_model"]["block"])}
     return out
 
 
+def speed_gr(ms: dict) -> dict:
+    """RP2a-2's speed verdict for one tapped (layer, block): our read + write (gr.LAYOUT) against RP2a-1's (layout 0), ms a call."""
+    try:
+        new, old = ms["ours_read"] + ms["ours_write"], ms["old_read"] + ms["old_write"]
+    except (KeyError, TypeError):
+        return {"faster": False, "missing": True}
+    return {"faster": new < old, "ours": round(new, 4), "old": round(old, 4), "saved_ms_a_slab": round((old - new) * 96, 2)}
+
+
 def check_ours_gr(ttnn, mesh, entry: dict, dev: dict, w_chips: list, ns, log, guard, installed: dict, what: str) -> dict:
-    """RP2a-1 step (b) for one tapped (layer, block): our read and write (tt/slab/gr.py) on copies of the tapped residual and block
-    written, with the layer's module: twice (misses allowed: our programs compile here), the CPU comparison (gr_stats.compare_ours,
-    verdict_ours), then the timing (time_gr)."""
+    """RP2a-1 step (b) and RP2a-2 for one tapped (layer, block): our read and write (tt/slab/gr.py) on copies of the tapped residual
+    and block written, with the layer's module: twice in gr.LAYOUT and once in RP2a-1's layout 0 (their outputs must be the same bits),
+    the CPU comparison (gr_stats.compare_ours, verdict_ours), then the timing of both layouts and the demo's (time_gr)."""
     from slab import gr_stats as G
     with bounded(f"our GR read and write on the {what} tap (first runs)", STEP_BUDGET_S, log), guard.allowed():
         ours = run_ours_gr(ttnn, entry)
         again = run_ours_gr(ttnn, entry)
+        old = run_ours_gr(ttnn, entry, layout=0)
     rec = G.compare_ours(dev, ours, w_chips)
     rec["repeat_equal"] = all(bool((a == b).all()) for k in ("blk_out", "inj", "res_out") for a, b in zip(ours[k], again[k]))
+    rec["layouts_equal"] = all(a.shape == b.shape and bool(torch_equal(a, b)) for k in ("blk_out", "inj", "res_out")
+                               for a, b in zip(ours[k], old[k]))
     rec["verdict"] = G.verdict_ours(rec)
     rec["contract"] = {"shapes": (all(tuple(x.shape) == tuple(y.shape) for k in ("blk_out", "res_out") for x, y in zip(ours[k], dev[k]))
                                   and all(tuple(x.shape) == tuple(y.shape) for x, y in zip(ours["inj"], dev["inj"]))),
                        "inj_replicated": all(bool((x == ours["inj"][0]).all()) for x in ours["inj"][1:])}
     rec["ms"] = time_gr(ttnn, mesh, entry, ns.reps, log, guard, installed, what)
-    del ours, again
-    log(json.dumps({"ours": {what: {"verdict": rec["verdict"]["pass"], "repeat": rec["repeat_equal"], "ms": rec["ms"]}}}))
+    del ours, again, old
+    log(json.dumps({"ours": {what: {"verdict": rec["verdict"]["pass"], "repeat": rec["repeat_equal"],
+                                    "layouts_equal": rec["layouts_equal"], "ms": rec["ms"]}}}))
     return rec
+
+
+def torch_equal(a, b) -> bool:
+    """Bit for bit (the values as float: BF16 and fp32 convert exactly; NaN equal to NaN in the same place)."""
+    import torch
+    return bool(torch.equal(torch.nan_to_num(a, nan=7.0), torch.nan_to_num(b, nan=7.0)) and torch.equal(a.isnan(), b.isnan()))
+
+
+def warm_ours_gr(ttnn, entry: dict, key):
+    """Our read and write in every layout on copies of a (layer, block)'s first tapped slab, inside the engine's eager warm pass
+    (gr_tap.WARM), everything they make freed: their programs, and the device memory some own (our fp32 statistics' all-gather and its
+    semaphores), exist before the engine's trace captures, as in serving (incident 2026-12-05). Returns the key."""
+    from slab import gr as GR
+    module = entry["module"]
+    for layout in GR.LAYOUTS:
+        res, y = _gr_copies(ttnn, entry)
+        block, state = GR.read_rows(module, res, layout=layout)
+        out = GR.write_rows(module, y, state, layout=layout)
+        for t in (block, state.injection, out, res, y):
+            ttnn.deallocate(t)
+    return key
 
 
 def _gr_copies(ttnn, entry: dict):
@@ -1174,14 +1234,15 @@ def _gr_copies(ttnn, entry: dict):
     return ttnn.clone(entry["res_in"], memory_config=dram), ttnn.clone(entry["blk_in"], memory_config=dram)
 
 
-def run_ours_gr(ttnn, entry: dict) -> dict:
-    """Our read then write on fresh copies of the tapped residual and block written; per chip blk_out [rows, 640], inj [rows, 4] (the
-    branches' coefficients, columns 0..3 of our [rows, 32]) and res_out [4, rows, 640], as float torch. Everything is freed."""
+def run_ours_gr(ttnn, entry: dict, layout: int | None = None) -> dict:
+    """Our read then write (gr.LAYOUT, or the layout named) on fresh copies of the tapped residual and block written; per chip
+    blk_out [rows, 640], inj [rows, 4] (the branches' coefficients, columns 0..3 of our [rows, 32]) and res_out [4, rows, 640], as float
+    torch. Everything is freed."""
     from slab import gr as GR
     module = entry["module"]
     res, y = _gr_copies(ttnn, entry)
-    block, state = GR.read_rows(module, res)
-    out = GR.write_rows(module, y, state)
+    block, state = GR.read_rows(module, res, layout=layout)
+    out = GR.write_rows(module, y, state, layout=layout)
 
     def chips(t):
         return [ttnn.to_torch(d).float()[0] for d in ttnn.get_device_tensors(t)]
@@ -1193,15 +1254,16 @@ def run_ours_gr(ttnn, entry: dict) -> dict:
 
 
 def time_gr(ttnn, mesh, entry: dict, reps: int, log, guard, installed: dict, what: str) -> dict:
-    """Our read, our write, the demo's read and the demo's write, each timed in a trace (time_trace) on copies of the tapped inputs with
-    the layer's module; every call warmed eagerly first with misses allowed (the demo's calls on a copy may be programs the engine
-    never ran). A write takes a state made by a read of the same side, outside the trace. Each read's injection is kept with its block
-    until the trace is released."""
+    """Our read and write (gr.LAYOUT: `ours`; RP2a-1's layout 0: `old`), the demo's read and the demo's write, each timed in a trace
+    (time_trace) on copies of the tapped inputs with the layer's module; every call warmed eagerly first with misses allowed (the
+    demo's calls on a copy may be programs the engine never ran). A write takes a state made by a read of the same side, outside the
+    trace. Each read's injection is kept with its block until the trace is released."""
     from slab import gr as GR
     module = entry["module"]
     res, y = _gr_copies(ttnn, entry)
     demo_read, demo_write = installed["read_rows"], installed["write_rows"]
     sides = {"ours": (lambda r: GR.read_rows(module, r), lambda b, st: GR.write_rows(module, b, st)),
+             "old": (lambda r: GR.read_rows(module, r, layout=0), lambda b, st: GR.write_rows(module, b, st, layout=0)),
              "demo": (lambda r: demo_read(module, r), lambda b, st: demo_write(module, b, st))}
     out: dict = {}
     extra: list = []
@@ -2141,7 +2203,8 @@ def main(argv: list[str]) -> int:
     Path(ns.out).write_text(json.dumps(report, indent=1, default=str) + "\n")
     summary = {k: report.get(k) for k in ("dispatch", "overflow_check", "dispatch_variants", "rates_variants", "verdict_kernels",
                                           "verdict_kernel", "verdict_kernels_lowfi", "verdict_l1_query", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
-                                          "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr", "ours", "summary", "error", "close_errors")
+                                          "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr",
+                                          "verdict_layouts", "verdict_speed", "warmed", "ours", "summary", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)
     ok = not report.get("error") and not report.get("close_errors")

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // tt-strata P1 RP2a: a host stand-in for the tt-metal compute API calls kernels/gr_compute.cpp makes, so the real compute kernel runs on
-// the host next to the real reader and writer (tt/tests/slab_gr_harness.cpp). DEST is 4 fp32 tiles (fp32 DEST, half sync), row-major
+// the host next to the real reader and writer (tt/tests/slab_gr_harness.cpp). DEST is 4 fp32 tiles (fp32 DEST, half sync; 8 for a
+// full-sync program, GR_DEST_TILES), row-major
 // 32 x 32 once unpacked; a CB page is a TILE-layout tile (4 faces of 16 x 16), BF16 or fp32. The arithmetic is float32 as the API
 // documents it (an SFPU op on fp32 DEST; the transcendentals from <math.h>, not the SFPU's own). The stand-in also enforces the
 // kernel's rules, and fails the run (host_fail) when one breaks:
-//   - the DEST cycle: acquire, then copies and SFPU ops, commit, wait, packs, release; tile indices 0..3;
+//   - the DEST cycle: acquire, then copies and SFPU ops, commit, wait, packs, release; tile indices below GR_DEST_TILES;
 //   - a copy reads a tile within the pages at its CB's front, after copy_init and the SrcA format of that CB;
 //   - an fp32 CB is copied only when the mode unpacks it straight to DEST (else SrcA would cut it to TF32);
 //   - a BF16 copy (the FPU) never lands on a DEST tile an SFPU op touched in the same acquire;
@@ -21,8 +22,8 @@
 enum class HostSfpu { none, add, mul, bcast_col, scalar, rsqrt, sigmoid, silu };
 
 struct HostDest {
-    float t[4][1024];
-    bool sfpu[4];
+    float t[GR_DEST_TILES][1024];
+    bool sfpu[GR_DEST_TILES];
     int phase = 0;                          // 0 released, 1 acquired, 2 committed, 3 waited
     HostSfpu sfpu_init = HostSfpu::none;
     uint32_t copy_cb = 0xFFFF, srca_cb = 0xFFFF, pack_cb = 0xFFFF;
@@ -56,7 +57,7 @@ inline void host_need(bool ok, const char* what, uint32_t a = 0, uint32_t b = 0)
 }
 inline void host_math(uint32_t d) {
     host_need(g_dest.phase == 1, "a DEST op outside acquire / commit", d);
-    host_need(d < 4, "a DEST tile past 4 (fp32, half sync)", d);
+    host_need(d < GR_DEST_TILES, "a DEST tile past the program's DEST (4 fp32 half sync, 8 full sync)", d);
 }
 inline void host_sfpu(HostSfpu kind, uint32_t a, uint32_t b = 0, uint32_t o = 0) {
     host_need(g_dest.sfpu_init == kind, "an SFPU op without its init", uint32_t(kind), uint32_t(g_dest.sfpu_init));
@@ -122,7 +123,7 @@ ALWI void copy_tile(uint32_t cb, uint32_t tile, uint32_t d) {
 ALWI void pack_tile(uint32_t d, uint32_t cb, uint32_t out_index = 0) {
     host_need(out_index == 0, "an out-of-order pack");
     host_need(g_dest.phase == 3, "a pack outside wait / release", d);
-    host_need(d < 4, "a pack of a DEST tile past 4", d);
+    host_need(d < GR_DEST_TILES, "a pack of a DEST tile past the program's DEST", d);
     host_need(g_dest.pack_cb == cb || host_cb_fp32(g_dest.pack_cb) == host_cb_fp32(cb), "a pack with another CB's format", cb);
     const uint32_t page = host_pack_slot(cb);
     if (host_cb_fp32(cb)) {

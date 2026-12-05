@@ -13,10 +13,14 @@ about 26 MB per chip and block at 2048 rows. The prefill stays the demo's: the c
 - Later calls (the other warm passes and the slab traces' captures) record ttnn.copy into those buffers, so every replay refreshes
   them: after a prompt's prefill they hold its last SLAB_TAP_ROWS-row slab's.
 - The module itself is kept (its weights: norm_scale, down_inject, up, read back by slab_check for the oracle).
+- WARM: callables run once per (layer, block), right after its first write (an eager warm pass, never under a trace capture):
+  warm(module, key, entry). slab_check runs our read and write there, so every program of ours is built before the engine's trace
+  captures, as in serving (incident 2026-12-05: a program first built after them can own device memory a capture's replays write
+  over; here our fp32 statistics' all-gather and its two global semaphores).
 The read and write are the demo's class methods (demo ttnn/gr.py:766 read_rows, :1048 write_rows). gr_write's per-instance write_rows
 hands a slab back to the class method (ttnn/fused/gr_write/__init__.py:139-147), so the class-level wrap sees every slab write.
-`release()` frees the copies once no slab trace will replay any more. ttnn: clone (ttnn/cpp/ttnn/operations/data_movement/clone/
-clone_nanobind.cpp:36), copy (copy/copy_nanobind.cpp:49-58).
+`release()` frees the copies once no slab trace will replay any more. ttnn: is_trace_capture_active (ttnn/cpp/ttnn-nanobind/
+device.cpp:739-748), clone (ttnn/cpp/ttnn/operations/data_movement/clone/clone_nanobind.cpp:36), copy (copy/copy_nanobind.cpp:49-58).
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ import os
 PKG = "models.demos.blackhole.qwen38_flash_next"
 TAP: dict = {}
 INSTALLED: dict = {}
+WARM: list = []                 # warm(module, key, entry), once per (layer, block) after its first eager write; cleared by uninstall()
 NAMES = {"read": ("res_in", "blk_out", "inj"), "write": ("blk_in", "res_out")}
 
 
@@ -60,6 +65,9 @@ def install(import_module, ttnn) -> dict:
         g = getattr(ttnn, "graph", None)
         return bool(g is not None and g.is_graph_capture_active())          # a NO_DISPATCH graph capture makes no real buffers
 
+    def tracing(t) -> bool:                                                 # a metal trace capture on t's mesh (ttnn/device.py:77)
+        return bool(ttnn.is_trace_capture_active(t.device()))
+
     def read_rows(self, residual_rows, *args, **kwargs):
         key = wanted(self, int(residual_rows.shape[2]))
         if key is not None and not capturing():
@@ -79,7 +87,11 @@ def install(import_module, ttnn) -> dict:
         out = write0(self, block_rows, state)
         if key is not None and not capturing():
             _keep(ttnn, key, "res_out", out)
+            first = "writes" not in TAP[key]
             TAP[key]["writes"] = TAP[key].get("writes", 0) + 1
+            if first and WARM and "module" in TAP[key] and not tracing(out):
+                for warm in WARM:
+                    warm(self, key, TAP[key])
         return out
 
     read_rows.__wrapped__, write_rows.__wrapped__ = read0, write0
@@ -93,6 +105,7 @@ def uninstall() -> None:
         cls = INSTALLED["cls"]
         cls.read_rows, cls.write_rows = INSTALLED["read_rows"], INSTALLED["write_rows"]
         INSTALLED.clear()
+    WARM.clear()
 
 
 def release() -> None:

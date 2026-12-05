@@ -216,6 +216,24 @@ core; mid 64 units, one a core on 64 cores; 16 on 16 cores at 512 rows):
   its SFPU work.
 - **mid:** one unit a core on 64 of the cores, 11 batches of 4 fp32 tiles; per tile 4 fp32 unpacks, 3 adds, a silu or a sigmoid.
 
+**The breakdown's numbers** (queue179, 2026-12-05, `probes/p1/rp2a/rp2a-p.log`; committed 8bffc71e; layer 23, 2048 rows, 110 cores;
+P 0 and the far slab, attn and mlp alike within 1-2 µs). A read's programs alone: the statistics 40 µs, their all-gather 48, norm 131,
+the down projection 102, the partials' all-gather 127, mid 63, the up projection 85, gate 211: 807 µs (the chained read is 0.91 ms:
+about 0.1 ms of gaps between its 8 programs). The write 109. Our kernels, µs a call:
+
+| kernel | serving | no reads (1) | no math (2) | no writes (4) | CB only (7) | 55 cores | 27 cores |
+|---|---|---|---|---|---|---|---|
+| norm | 131 | 91 | 112 | 120 | 8 | 127 | 157 |
+| mid | 63 | 27 | 59 | 64 | 6 | 84 | 95 |
+| gate | 211 | 133 | 158 | 209 | 13 | 256 | 454 |
+| write | 109 | 83 | 109 | 108 | 11 | 147 | 192 |
+
+The write waits on its reads (without them 83; without its math or its writes unchanged), a core at a time (slower on fewer cores):
+the one-tile reads in series. Mid waits on its reads (64 cores, 11 batches each). Gate is bound by both its reads (-78) and its
+arithmetic (-53) and by the cores (twice as slow on a quarter of the grid); of its about 37 MB of DRAM reads 8.8 MB are gamma read
+again by every core (80 KB each) and 4.2 MB 1 / rms tiles of which only column 0 is used. Norm does not speed up on more cores: its
+about 35 MB of DRAM traffic (about 270 GB/s) bounds it.
+
 **Changes that keep the bits** (the same fp32 operations in the same order for every output element; only where and when they run):
 the readers' batches (a unit's tiles with one barrier, double-buffered CBs, so reads overlap the compute), the writers flushing per
 batch instead of per tile, finer units where the grid is not full (mid by (row tile, partial tile): 11 x RT units; gate by (row tile,
@@ -228,3 +246,30 @@ slab_check's repeat and a bit-equality against today's outputs gate each.
 programs a layer, the statistics program and one residual read less; another summation order than rms_norm_pre_all_gather's), the
 projections' program configs (RP0 D3b: tuned configs reach 177 TFLOPS against about 52 now; another accumulation order), a 352-column
 down projection and partial gather (tile 11 is never read; the same columns, another matmul config), approximate sigmoid / silu.
+
+## 6. RP2a-2: the same bits, faster (layout 1)
+
+The changes of §5 that keep the bits, as `tt/slab/gr.py` LAYOUT 1 (named compile-time arg `layout`; LAYOUTS keeps RP2a-1's layout 0
+next to it for one round, so the device check can compare the two):
+- **gate** by (hidden tile, row tile): 1280 units at 2048 rows instead of 256, in contiguous runs, so a core covers a run of row tiles
+  of one or two hidden tiles and reads their 4 branches' gamma tiles once (16 KB, against 80 KB a core: about 1.8 MB against 8.8).
+  1 / rms comes compact (below): the reader reads the 4 branches' 128-byte pages of a row tile and copies each into column 0 of its
+  own CB tile (the compute's column broadcast reads only column 0). The branch sum stays in DEST: full-sync DEST (8 fp32 tiles), two
+  branches an acquire (the BF16 copies of up and r for both first, then 1 / rms and gamma unpacked per branch), the running sum packed
+  and unpacked in fp32 once an output tile instead of three times. Every output element: n_b = (r_b * 1 / rms_b) * gamma_b,
+  t_b = sigmoid(up_b) * n_b, ((t_0 + t_1) + t_2) + t_3 with the running sum the first operand of each addition, as layout 0.
+- **norm** writes 1 / rms compact: [1, 4, rows / 32, 32] fp32 row-major, one 128-byte page per (branch, row tile) (32 KB a 2048-row
+  slab against 1 MB), the inv tile's column 0 gathered by the writer; n's tiles two a flush.
+- **mid** by (row tile, partial tile): 704 units on the whole grid instead of 64, each one batch of the 4 chips' tiles.
+- **write** reads the residual and the block 4 tiles a barrier (double-buffered CBs of 8) instead of one, writes 4 tiles a flush, and
+  copies both BF16 tiles under one SrcA format.
+
+On the host harness (`tt/tests/test_slab_gr.py`) both layouts give the same bytes for every output (the CPU stand-in's float32), and
+each matches its float32 mirror as before; the stand-in enforces 8 DEST tiles for the full-sync gate. The device check
+(`probes/p1/rp2a2/rp2a-2.sh`): `slab_check.py gr --gr-ours` on layers 0, 23, 47 runs ours twice in layout 1 and once in layout 0 on
+copies of each tapped block; verdict_layouts needs the block, the injection and the written residual bit for bit equal; both layouts
+and the demo's read and write are timed, and verdict_speed needs layout 1's read + write faster on every block. Ours is first built in
+the engine's warm passes (`tt/slab/gr_tap.py` WARM, both layouts), so our fp32 statistics' all-gather and its semaphores exist before
+the captures (incident 2026-12-05's rule). Then, where the serving round's PLE + GR config and its records exist, an engine smoke on
+it with layout 1 serving: the startup replay of records made with layout 0 is the end-to-end check. Estimated (§5): gate 211 to about
+130-150 µs, write 109 to 55-65, mid 63 to about 20, norm about 5 µs less: about -15 to -19 ms a slab.

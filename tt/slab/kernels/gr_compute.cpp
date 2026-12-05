@@ -14,6 +14,14 @@
 //         for the down matmul); the running sum is held fp32 in cb_acc between the branches; packed BF16 after branch 3.
 //   write (unit b * RT + rt): per hidden tile r + y * inj_b, inj_b column 0 of the injection tile (the reader moved column b there)
 //         broadcast over the columns; packed BF16.
+// Layout 1 (named arg "layout"; tt/slab/gr.py LAYOUTS): every output element gets the same fp32 operations in the same order as in
+// layout 0; only the units and the DEST use change:
+//   mid   (unit rt * 11 + t): layout 0's work for the one partial tile t.
+//   gate  (unit ct * RT + rt, full-sync DEST: 8 fp32 tiles): branches 0 and 1 in one acquire (BF16 copies of up_0, r_0, up_1, r_1 into
+//         DEST 0..3 first; 1 / rms and gamma unpacked into 4, 5 per branch; t_b = sigmoid(up_b) * n_b; t_0 + t_1), packed fp32 to
+//         cb_acc; branches 2 and 3 in the next, the sum unpacked into DEST 6 and t_2, then t_3, added to it: ((t_0 + t_1) + t_2) + t_3,
+//         each addition with the running sum as its first operand, as layout 0's per-branch acquires do; packed BF16.
+//   write the residual and the block copied under one SrcA format (both BF16).
 // Within one tile_regs_acquire the BF16 copies (the FPU's MOVA2D) come first, into DEST tiles the SFPU has not touched in it; fp32
 // inputs are unpacked straight into DEST (UnpackToDestFp32, per mode in tt/slab/gr.py), which waits for the SFPU
 // (cmath_common.h:246-253).
@@ -47,6 +55,7 @@ constexpr uint32_t RT = get_named_compile_time_arg_val("RT");
 constexpr uint32_t inv_h = get_named_compile_time_arg_val("inv_h");
 constexpr uint32_t eps = get_named_compile_time_arg_val("eps");
 constexpr uint32_t probe = get_named_compile_time_arg_val("probe");
+constexpr uint32_t layout = get_named_compile_time_arg_val("layout");
 constexpr bool kMath = (probe & 2) == 0;
 constexpr uint32_t kTwo = 0x40000000;                       // fp32 2.0
 
@@ -148,33 +157,42 @@ void norm(uint32_t units) {
     }
 }
 
+// one partial tile t of a row tile: the 4 chips' tiles summed; silu (t < 10, BF16 low) or 2 sigmoid (t = 10, fp32 injection)
+void mid_tile(uint32_t t) {
+    cb_wait_front(cb_a, 4);
+    tile_regs_acquire();
+    if constexpr (kMath) {
+        for (uint32_t c = 0; c < 4; ++c) {
+            copy_from(cb_a, c, c);
+        }
+        sum4();
+    }
+    if (t < kRankT) {
+        if constexpr (kMath) {
+            silu_tile_init();
+            silu_tile(0);
+        }
+        pack_one(0, cb_out);
+    } else {
+        if constexpr (kMath) {
+            sigmoid_tile_init();
+            sigmoid_tile(0);
+            binop_with_scalar_tile_init();
+            mul_unary_tile(0, kTwo);
+        }
+        pack_one(0, cb_out2);
+    }
+    cb_pop_front(cb_a, 4);
+}
+
 void mid(uint32_t units) {
     for (uint32_t i = 0; i < units; ++i) {
-        for (uint32_t t = 0; t <= kInjT; ++t) {
-            cb_wait_front(cb_a, 4);
-            tile_regs_acquire();
-            if constexpr (kMath) {
-                for (uint32_t c = 0; c < 4; ++c) {
-                    copy_from(cb_a, c, c);
-                }
-                sum4();
+        if constexpr (layout == 0) {
+            for (uint32_t t = 0; t <= kInjT; ++t) {
+                mid_tile(t);
             }
-            if (t < kRankT) {
-                if constexpr (kMath) {
-                    silu_tile_init();
-                    silu_tile(0);
-                }
-                pack_one(0, cb_out);
-            } else {
-                if constexpr (kMath) {
-                    sigmoid_tile_init();
-                    sigmoid_tile(0);
-                    binop_with_scalar_tile_init();
-                    mul_unary_tile(0, kTwo);
-                }
-                pack_one(0, cb_out2);
-            }
-            cb_pop_front(cb_a, 4);
+        } else {
+            mid_tile(get_arg_val<uint32_t>(1 + i) % kMidT);
         }
     }
 }
@@ -228,6 +246,80 @@ void gate(uint32_t units) {
     }
 }
 
+// layout 1: term t_b = sigmoid(up_b) * ((r_b * 1 / rms_b) * gamma_b) into DEST su, from up_b in su and r_b in sr (BF16 copies made
+// at the acquire's start), 1 / rms_b and gamma_b unpacked into DEST 4 and 5 (fp32): layout 0's instructions in its order
+ALWI void gate_term(uint32_t b, uint32_t su, uint32_t sr) {
+    copy_from(cb_d, b, 4);                                  // 1 / rms (b, rt)
+    copy_from(cb_c, b, 5);                                  // gamma (b, ct)
+    scale(sr, 4, 5);                                        // n_b
+    sigmoid_tile_init();
+    sigmoid_tile(su);
+    mul_binary_tile_init();
+    mul_binary_tile(su, sr, su);                            // sigmoid(up_b) * n_b
+}
+
+// layout 1: branches b0, b0 + 1 in one acquire (full-sync DEST): up_b0 -> 0, r_b0 -> 1, up_b1 -> 2, r_b1 -> 3, all BF16 copies first;
+// with the sum of the earlier branches (cb_acc, fp32) into DEST 6. Leaves the sum in DEST 0 (b0 = 0) or 6.
+ALWI void gate_pair(uint32_t b0, bool with_sum) {
+    reconfig_data_format_srca(cb_a);
+    copy_init(cb_a);
+    copy_tile(cb_a, b0, 0);
+    copy_tile(cb_a, b0 + 1, 2);
+    copy_init(cb_b);                                        // the same BF16 SrcA format
+    copy_tile(cb_b, b0, 1);
+    copy_tile(cb_b, b0 + 1, 3);
+    if (with_sum) {
+        copy_from(cb_acc, 0, 6);
+    }
+    gate_term(b0, 0, 1);
+    if (with_sum) {
+        add_binary_tile_init();
+        add_binary_tile(6, 0, 6);                           // (t_0 + t_1) + t_2
+    }
+    gate_term(b0 + 1, 2, 3);
+    add_binary_tile_init();
+    if (with_sum) {
+        add_binary_tile(6, 2, 6);                           // ((t_0 + t_1) + t_2) + t_3
+    } else {
+        add_binary_tile(0, 2, 0);                           // t_0 + t_1
+    }
+}
+
+void gate1(uint32_t units) {
+    uint32_t last_ct = kHL;
+    for (uint32_t i = 0; i < units; ++i) {
+        const uint32_t ct = get_arg_val<uint32_t>(1 + i) / RT;
+        if (ct != last_ct) {                                    // the 4 branches' gamma tiles of ct: kept while ct stays
+            if (last_ct != kHL) {
+                cb_pop_front(cb_c, kB);
+            }
+            cb_wait_front(cb_c, kB);
+            last_ct = ct;
+        }
+        cb_wait_front(cb_d, kB);
+        cb_wait_front(cb_a, kB);
+        cb_wait_front(cb_b, kB);
+        tile_regs_acquire();
+        if constexpr (kMath) {
+            gate_pair(0, false);
+        }
+        pack_one(0, cb_acc);
+        cb_wait_front(cb_acc, 1);
+        tile_regs_acquire();
+        if constexpr (kMath) {
+            gate_pair(2, true);
+        }
+        pack_one(6, cb_out);
+        cb_pop_front(cb_acc, 1);
+        cb_pop_front(cb_d, kB);
+        cb_pop_front(cb_a, kB);
+        cb_pop_front(cb_b, kB);
+    }
+    if (last_ct != kHL) {
+        cb_pop_front(cb_c, kB);
+    }
+}
+
 void write(uint32_t units) {
     for (uint32_t i = 0; i < units; ++i) {
         cb_wait_front(cb_c, 1);
@@ -237,7 +329,12 @@ void write(uint32_t units) {
             tile_regs_acquire();
             if constexpr (kMath) {
                 copy_from(cb_a, 0, 0);                          // r, y (BF16, the FPU) first
-                copy_from(cb_b, 0, 1);
+                if constexpr (layout == 0) {
+                    copy_from(cb_b, 0, 1);
+                } else {
+                    copy_init(cb_b);                            // the same BF16 SrcA format
+                    copy_tile(cb_b, 0, 1);
+                }
                 copy_from(cb_c, 0, 2);                          // the injection, column 0 the branch's
                 sfpu_bcast_col_init();
                 sfpu_mul_bcast_col(1, 2);
@@ -262,7 +359,11 @@ void kernel_main() {
         mid(units);
     } else if constexpr (mode == kGate) {
         compute_kernel_hw_startup(cb_a, cb_b, cb_out);
-        gate(units);
+        if constexpr (layout == 0) {
+            gate(units);
+        } else {
+            gate1(units);
+        }
     } else {
         compute_kernel_hw_startup(cb_a, cb_b, cb_out);
         write(units);

@@ -152,10 +152,14 @@ class FakeT:
     def __init__(self, shape, tag):
         self.shape, self.tag = list(shape), tag
 
+    def device(self):
+        return "mesh"
+
 
 def fake_ttnn():
     calls = []
-    t = types.SimpleNamespace(DRAM_MEMORY_CONFIG="DRAM", calls=calls, capture=[False])
+    t = types.SimpleNamespace(DRAM_MEMORY_CONFIG="DRAM", calls=calls, capture=[False], tracing=[False])
+    t.is_trace_capture_active = lambda mesh: mesh == "mesh" and t.tracing[0]
     t.clone = lambda x, memory_config=None: (calls.append(("clone", x.tag)), FakeT(x.shape, "copy-of-" + x.tag))[1]
     t.copy = lambda src, dst: calls.append(("copy", src.tag, dst.tag))
     t.deallocate = lambda x: calls.append(("free", x.tag))
@@ -216,6 +220,38 @@ def test_the_tap_keeps_the_chosen_slab_reads_and_writes_and_nothing_else(monkeyp
         T.uninstall()
     assert not T.TAP and cls.read_rows is orig_read and not T.INSTALLED
     assert len([c for c in tt.calls if c[0] == "free"]) == 15
+
+
+def test_the_tap_warms_ours_once_a_block_after_its_first_eager_write(monkeypatch):
+    """WARM runs once per (layer, block), after its first write, with the module and the kept copies, never under a trace capture
+    (incident 2026-12-05: ours must be built before the engine's captures, as in serving)."""
+    monkeypatch.setenv("SLAB_TAP_GR_LAYERS", "23")
+    monkeypatch.setenv("SLAB_TAP_ROWS", "2048")
+    tt = fake_ttnn()
+    cls, imp = fake_demo()
+    seen = []
+    T.TAP.clear()
+    T.INSTALLED.clear()
+    T.install(imp, tt)
+    T.WARM.append(lambda module, key, entry: seen.append((key, module.weights.block, sorted(n for n in entry if n in
+                                                                                         (*T.NAMES["read"], *T.NAMES["write"])))))
+    try:
+        attn, mlp = cls(23, "attn"), cls(23, "mlp")
+        for m in (attn, attn):                                     # the first write warms; the second does not
+            blk, state = m.read_rows(FakeT([1, 4, 2048, 640], "res"))
+            m.write_rows(blk, state)
+        tt.tracing[0] = True                                      # mlp's first write under a trace capture: no warm
+        blk, state = mlp.read_rows(FakeT([1, 4, 2048, 640], "res"))
+        mlp.write_rows(blk, state)
+        tt.tracing[0] = False
+        blk, state = mlp.read_rows(FakeT([1, 4, 2048, 640], "res"))
+        mlp.write_rows(blk, state)                                # nor later: only a block's first write may warm
+        assert seen == [((23, "attn"), "attn", sorted((*T.NAMES["read"], *T.NAMES["write"])))]
+    finally:
+        monkeypatch.setitem(sys.modules, "ttnn", tt)
+        T.release()
+        T.uninstall()
+    assert not T.WARM and not T.INSTALLED
 
 
 def test_slab_check_gr_helpers():
@@ -287,8 +323,12 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
 
         def buffer_address(self):
             return id(self)
+
+        def device(self):
+            return "mesh"
     calls = []
     t = types.ModuleType("ttnn")
+    t.is_trace_capture_active = lambda mesh: False
     t.DRAM_MEMORY_CONFIG = "DRAM"
     t.TensorMemoryLayout = types.SimpleNamespace(INTERLEAVED="I", WIDTH_SHARDED="W")
     t.clone = lambda x, memory_config=None: Dev([c.clone() for c in x.chips])
@@ -324,6 +364,7 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "ttnn", t)
     monkeypatch.setitem(sys.modules, "models.demos.blackhole.qwen38_flash_next.ttnn.gr", demo_gr)
     allowed = []
+    warm_pass = [False]
     mesh = types.SimpleNamespace(set_program_cache_misses_allowed=allowed.append)
     modules = [GR(layer, block) for layer in range(48) for block in ("attn", "mlp")]
 
@@ -334,13 +375,18 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
 
         def start(self, log):
             engine_demo.DeviceRuntime._check_env(object())           # the engine's environment check, then the tap
+            if warm_pass[0]:
+                self.slab()                                          # the warm pass: every layer's slab, eagerly
             return {"replay": "pass"}
 
-        def generate(self, req, hooks):
+        def slab(self):
             res = Dev([torch.randn(1, 4, rows, 640, generator=g).to(torch.bfloat16).float() for _ in range(4)])
             for m in modules:                                        # every layer's slab read and write, attn then mlp
                 blk, state = m.read_rows(res)
                 res = m.write_rows(Dev([torch.randn(1, 1, rows, 640, generator=g).to(torch.bfloat16).float() for _ in range(4)]), state)
+
+        def generate(self, req, hooks):
+            self.slab()
             return types.SimpleNamespace(finish="length")
 
         def close(self):
@@ -365,17 +411,49 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
             assert a["rows"] == rows and s["model_demo_vs_demo_block"][1] < 1e-6       # the fake demo is the demo model
             assert s["demo_block"][1] > s["model_floor_block"][1]
     assert rep["tap"]["0:attn"] == {"reads": 2, "writes": 2} and not T.TAP and not T.INSTALLED and rep["close_errors"] == []
+    warm_pass[0] = True                                            # from here the engine's start runs a warm pass, as the real one
     assert engine_demo.DeviceRuntime._check_env is not None and allowed[-1] is False          # the engine's own state back
-    # --gr-ours: the plumbing, with "ours" standing in as the demo's own outputs (equal to the demo: accurate, repeatable)
-    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry: {k: v for k, v in S.read_gr_tap(ttnn, entry).items()
-                                                               if k in ("blk_out", "inj", "res_out")})
-    monkeypatch.setattr(S, "time_gr", lambda *a, **k: {"ours_read": 1.0})
+    assert "warmed" not in rep                                    # the tap alone: ours neither warmed nor run
+    # --gr-ours: the plumbing, with "ours" (both layouts) standing in as the demo's own outputs (equal to the demo: accurate, repeatable)
+    warms = []
+    monkeypatch.setattr(S, "warm_ours_gr", lambda ttnn, entry, key: (warms.append(key), key)[1])
+    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None: {k: v for k, v in S.read_gr_tap(ttnn, entry).items()
+                                                                            if k in ("blk_out", "inj", "res_out")})
+    ms = {"ours_read": 0.8, "ours_write": 0.06, "old_read": 0.9, "old_write": 0.11, "demo_read": 1.1, "demo_write": 0.15}
+    monkeypatch.setattr(S, "time_gr", lambda *a, **k: dict(ms))
     T.TAP.clear()
     T.INSTALLED.clear()
     rep = S.run_gr(types.SimpleNamespace(**{**vars(ns), "gr_ours": True}), types.SimpleNamespace(), lambda m: None)
-    assert "error" not in rep and rep["verdict_gr"]["pass"] and rep["verdict_repeat"]["pass"]
+    assert "error" not in rep and rep["verdict_gr"]["pass"] and rep["verdict_repeat"]["pass"] and rep["verdict_layouts"]["pass"]
+    assert rep["warmed"] == ["0:attn", "0:mlp", "23:attn", "23:mlp"] and len(warms) == 4      # in the engine's warm, once a block
+    assert rep["verdict_speed"]["pass"] and rep["verdict_speed"]["cases"]["p0 0:attn"]["saved_ms_a_slab"] == pytest.approx(14.4)
     s = rep["summary"]["p0"]["0:attn"]["ours"]
-    assert s["verdict"] and s["repeat"] and s["ms"] == {"ours_read": 1.0} and s["vs_demo_block"][1] == 0
+    assert s["verdict"] and s["repeat"] and s["layouts_equal"] and s["ms"] == ms and s["vs_demo_block"][1] == 0
+    # a layout that moves a bit, or a slower one, fails its verdict
+    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None: {k: (v if layout is None or k != "res_out" else
+                                                                                [x + 2.0 ** -6 for x in v])
+                                                                            for k, v in S.read_gr_tap(ttnn, entry).items()
+                                                                            if k in ("blk_out", "inj", "res_out")})
+    monkeypatch.setattr(S, "time_gr", lambda *a, **k: {**ms, "ours_read": 0.95})
+    T.TAP.clear()
+    T.INSTALLED.clear()
+    rep = S.run_gr(types.SimpleNamespace(**{**vars(ns), "gr_ours": True}), types.SimpleNamespace(), lambda m: None)
+    assert not rep["verdict_layouts"]["pass"] and not rep["verdict_speed"]["pass"] and rep["verdict_gr"]["pass"]
+    # a block never warmed (its first write under a trace capture) is not run, and fails the verdicts
+    monkeypatch.setattr(t, "is_trace_capture_active", lambda mesh: True)
+    T.TAP.clear()
+    T.INSTALLED.clear()
+    rep = S.run_gr(types.SimpleNamespace(**{**vars(ns), "gr_ours": True}), types.SimpleNamespace(), lambda m: None)
+    assert rep["warmed"] == [] and rep["p0"]["0:attn"]["not_warmed"] and "ours" not in rep["p0"]["0:attn"]
+    assert not rep["verdict_gr"]["pass"] and not rep["verdict_layouts"]["pass"] and not rep["verdict_speed"]["pass"]
+    monkeypatch.setattr(t, "is_trace_capture_active", lambda mesh: False)
+    # nor one first seen after the engine's start (a request's slab, after the captures): it is named, not warmed
+    warm_pass[0] = False
+    T.TAP.clear()
+    T.INSTALLED.clear()
+    rep = S.run_gr(types.SimpleNamespace(**{**vars(ns), "gr_ours": True}), types.SimpleNamespace(), lambda m: None)
+    assert rep["warmed"] == [] and rep["late"] == ["0:attn", "0:mlp", "23:attn", "23:mlp"] and not rep["verdict_layouts"]["pass"]
+    warm_pass[0] = True
     # --gr-programs: the breakdown lands next to each tapped read
     monkeypatch.setattr(S, "time_gr_programs", lambda ttnn, mesh, entry, reps, log, guard, what: {"ms": {"gate": 0.2}, "what": what})
     T.TAP.clear()

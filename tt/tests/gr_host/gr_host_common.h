@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // tt-strata P1 RP2a: what the GR host stand-ins share (tt/tests/slab_gr_harness.cpp runs the real reader, writer and compute kernels
-// on the host): the named compile-time args (-D GR_MODE, GR_RT, GR_INV_H, GR_EPS, GR_PROBE default 0), the CB calls and argument
-// getters the harness implements.
+// on the host): the named compile-time args (-D GR_MODE, GR_RT, GR_INV_H, GR_EPS, GR_PROBE and GR_LAYOUT default 0), the CB calls and
+// argument getters the harness implements; GR_DEST_TILES (default 4): DEST's fp32 tiles, 8 for a full-sync program (gr.py full_sync).
 #pragma once
 
 #include <stdint.h>
@@ -17,8 +17,15 @@
 #ifndef GR_PROBE
 #define GR_PROBE 0
 #endif
+#ifndef GR_LAYOUT
+#define GR_LAYOUT 0
+#endif
+#ifndef GR_DEST_TILES
+#define GR_DEST_TILES 4
+#endif
 constexpr std::pair<std::string_view, uint32_t> kGrNamedArgs[] = {
-    {"mode", GR_MODE}, {"RT", GR_RT}, {"inv_h", GR_INV_H}, {"eps", GR_EPS}, {"probe", GR_PROBE}};      // GR_INV_H, GR_EPS: tt/slab/gr.py f32_bits
+    {"mode", GR_MODE}, {"RT", GR_RT}, {"inv_h", GR_INV_H}, {"eps", GR_EPS}, {"probe", GR_PROBE},
+    {"layout", GR_LAYOUT}};                                                   // GR_INV_H, GR_EPS: tt/slab/gr.py f32_bits
 constexpr uint32_t get_named_compile_time_arg_val(std::string_view name) {
     for (const auto& kv : kGrNamedArgs) {
         if (kv.first == name) {

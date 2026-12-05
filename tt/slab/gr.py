@@ -5,7 +5,8 @@ projections per read.
 
 A read (residual [1, 4, rows, 640] BF16 TILE, branch-major):
     stats  = rms_norm_pre_all_gather(residual, fp32)  -> all_gather (the 4 chips' sums of squares, [1, 4, rows, 128])  (ttnn)
-    n, inv = kernel `norm`: inv = rsqrt(sum over the chips / 2560 + 1e-6) -> [1, 4, rows, 32] fp32 (column 0);
+    n, inv = kernel `norm`: inv = rsqrt(sum over the chips / 2560 + 1e-6) -> [1, 4, rows, 32] fp32 (column 0; layout 1: compact
+             [1, 4, rows / 32, 32] fp32 row-major);
              n = residual * inv * gamma/4 -> the flat [1, 1, rows, 2560] BF16 row (the down matmul's input)
     p      = prefill_linear(n, down_inject) fp32 [1, 1, rows, 384] -> all_gather on dim 0 [4, 1, rows, 384]       (ttnn, the demo's)
     low, inj = kernel `mid`: the 4 chips' partials summed (chip order 0..3); silu of the 320 rank columns -> low [1, 1, rows, 384] BF16
@@ -39,9 +40,19 @@ B, HL, H, RANK, PW = 4, 640, 2560, 320, 384
 TILE = 32
 EPS = 1e-6
 MODES = {"norm": 0, "mid": 1, "gate": 2, "write": 3}
-CB = {"a": 0, "b": 1, "c": 2, "d": 3, "tmp": 4, "zero": 5, "acc": 6, "out": 16, "out2": 17}      # kernels/gr_cbs.hpp
-GROUPS, GROUP_T = 4, 5                                       # gate: the 20 hidden tiles in 4 groups of 5
+CB = {"a": 0, "b": 1, "c": 2, "d": 3, "tmp": 4, "zero": 5, "stage": 5, "acc": 6, "out": 16, "out2": 17}   # kernels/gr_cbs.hpp
+GROUPS, GROUP_T = 4, 5                                       # gate (layout 0): the 20 hidden tiles in 4 groups of 5
 BF16_TILE, FP32_TILE = 2048, 4096
+MID_T = 11                                                   # mid: the partial tiles read per row tile (10 rank, the injection's)
+WRITE_BATCH = 4                                              # write (layout 1): residual and block tiles per read barrier
+INV_PAGE = TILE * 4                                          # layout 1: compact 1 / rms, one 128-byte row-major page per (branch, row tile)
+# The kernels' layout (named compile-time arg "layout"; RP2a-2, docs/tt/prefill-rp2-gr.md §6). 0: RP2a-1's (6709a450). 1: the same
+# fp32 operations in the same order for every output element, other units and batches: mid by (row tile, partial tile), gate by
+# (hidden tile, row tile) with the fp32 branch sum held in DEST two branches an acquire (full-sync DEST), 1 / rms compact
+# [1, 4, rows / 32, 32] fp32 row-major (norm writes it, gate expands it into column 0), write's reads and writes in batches. Kept
+# side by side for one round: slab_check gr compares the two bit for bit.
+LAYOUTS = (0, 1)
+LAYOUT = 1
 # timing-only variants (slab_check gr --gr-programs; serving is 0): bit 1 no DRAM reads, bit 2 no arithmetic, bit 4 no DRAM writes
 PROBES = (0, 1, 2, 4, 7)
 NUM_CBS = 64                    # NUM_CIRCULAR_BUFFERS on Blackhole (tt_metal/api/tt-metalium/circular_buffer_constants.h:31)
@@ -51,14 +62,16 @@ def f32_bits(x: float) -> int:
     return struct.unpack("<I", struct.pack("<f", x))[0]
 
 
-def units_of(mode: str, rt: int) -> list[int]:
-    """A mode's work units, in the order the kernels decode them (kernels/gr_reader.cpp): norm and write b * RT + rt, mid rt, gate
-    g * RT + rt."""
+def units_of(mode: str, rt: int, layout: int = LAYOUT) -> list[int]:
+    """A mode's work units, in the order the kernels decode them (kernels/gr_reader.cpp): norm and write b * RT + rt; mid rt (layout 0)
+    or rt * 11 + t (layout 1); gate g * RT + rt (layout 0) or ct * RT + rt (layout 1, ct the hidden tile 0..19)."""
     if mode in ("norm", "write"):
         return [b * rt + r for b in range(B) for r in range(rt)]
     if mode == "mid":
-        return list(range(rt))
-    return [g * rt + r for g in range(GROUPS) for r in range(rt)]
+        return list(range(rt)) if layout == 0 else list(range(rt * MID_T))
+    if layout == 0:
+        return [g * rt + r for g in range(GROUPS) for r in range(rt)]
+    return list(range(HL // TILE * rt))
 
 
 def split(units: list[int], cores: int) -> list[list[int]]:
@@ -74,19 +87,33 @@ def split(units: list[int], cores: int) -> list[list[int]]:
     return out
 
 
-def cb_pages(mode: str) -> dict:
-    """CB index -> (page bytes, pages, fp32?) of a mode's program (kernels/gr_cbs.hpp; the kernels' waits and reserves fit them)."""
+def cb_pages(mode: str, layout: int = LAYOUT) -> dict:
+    """CB index -> (page bytes, pages, fp32?) of a mode's program (kernels/gr_cbs.hpp; the kernels' waits and reserves fit them). The
+    stage CB (layout 1, norm and gate) is a dataflow kernel's scratch page for compact 1 / rms, reserved once and never pushed."""
     if mode == "norm":
-        return {CB["a"]: (BF16_TILE, 4, False), CB["b"]: (FP32_TILE, 8, True), CB["c"]: (FP32_TILE, HL // TILE, True),
-                CB["tmp"]: (FP32_TILE, 1, True), CB["out"]: (BF16_TILE, 4, False), CB["out2"]: (FP32_TILE, 2, True)}
+        pages = {CB["a"]: (BF16_TILE, 4, False), CB["b"]: (FP32_TILE, 8, True), CB["c"]: (FP32_TILE, HL // TILE, True),
+                 CB["tmp"]: (FP32_TILE, 1, True), CB["out"]: (BF16_TILE, 4, False), CB["out2"]: (FP32_TILE, 2, True)}
+        return pages if layout == 0 else {**pages, CB["stage"]: (INV_PAGE, 1, True)}
     if mode == "mid":
         return {CB["a"]: (FP32_TILE, 8, True), CB["zero"]: (BF16_TILE, 1, False), CB["out"]: (BF16_TILE, 4, False),
                 CB["out2"]: (FP32_TILE, 2, True)}
     if mode == "gate":
-        return {CB["a"]: (BF16_TILE, 2 * B, False), CB["b"]: (BF16_TILE, 2 * B, False), CB["c"]: (FP32_TILE, B * GROUP_T, True),
-                CB["d"]: (FP32_TILE, 2 * B, True), CB["acc"]: (FP32_TILE, 2, True), CB["out"]: (BF16_TILE, 4, False)}
-    return {CB["a"]: (BF16_TILE, 4, False), CB["b"]: (BF16_TILE, 4, False), CB["c"]: (FP32_TILE, 2, True),
-            CB["out"]: (BF16_TILE, 4, False)}
+        if layout == 0:
+            return {CB["a"]: (BF16_TILE, 2 * B, False), CB["b"]: (BF16_TILE, 2 * B, False), CB["c"]: (FP32_TILE, B * GROUP_T, True),
+                    CB["d"]: (FP32_TILE, 2 * B, True), CB["acc"]: (FP32_TILE, 2, True), CB["out"]: (BF16_TILE, 4, False)}
+        return {CB["a"]: (BF16_TILE, 2 * B, False), CB["b"]: (BF16_TILE, 2 * B, False), CB["c"]: (FP32_TILE, 2 * B, True),
+                CB["d"]: (FP32_TILE, 2 * B, True), CB["acc"]: (FP32_TILE, 2, True), CB["out"]: (BF16_TILE, 4, False),
+                CB["stage"]: (B * INV_PAGE, 1, True)}
+    if layout == 0:
+        return {CB["a"]: (BF16_TILE, 4, False), CB["b"]: (BF16_TILE, 4, False), CB["c"]: (FP32_TILE, 2, True),
+                CB["out"]: (BF16_TILE, 4, False)}
+    return {CB["a"]: (BF16_TILE, 2 * WRITE_BATCH, False), CB["b"]: (BF16_TILE, 2 * WRITE_BATCH, False), CB["c"]: (FP32_TILE, 2, True),
+            CB["out"]: (BF16_TILE, 2 * WRITE_BATCH, False)}
+
+
+def full_sync(mode: str, layout: int = LAYOUT) -> bool:
+    """Full-sync DEST (8 fp32 tiles, packs not overlapped with the math): gate in layout 1 holds its branch sum there."""
+    return mode == "gate" and layout == 1
 
 
 # the fp32 CBs a mode's compute copies into DEST (copy_tile, unpacked straight to DEST: their fp32 kept; none feeds the FPU)
@@ -98,7 +125,7 @@ class SlabGr:
     """The four programs of one slab form (rows) on one mesh; built per call (generic_op's cache keys the kernels, their compile-time
     args and CBs, not the addresses)."""
 
-    def __init__(self, mesh, rows: int, cores: int | None = None, probe: int = 0):
+    def __init__(self, mesh, rows: int, cores: int | None = None, probe: int = 0, layout: int = LAYOUT):
         import ttnn
         if rows % TILE:
             raise ValueError(f"slab.gr: {rows} rows is not whole tiles")
@@ -109,6 +136,9 @@ class SlabGr:
         if probe not in PROBES:
             raise ValueError(f"slab.gr: probe {probe} is not one of {PROBES}")
         self.probe = probe
+        if layout not in LAYOUTS:
+            raise ValueError(f"slab.gr: layout {layout} is not one of {LAYOUTS}")
+        self.layout = layout
 
     def _cores(self, n: int):
         ttnn = self.ttnn
@@ -123,22 +153,22 @@ class SlabGr:
 
     def program(self, mode: str, inputs: list, outputs: list):
         ttnn = self.ttnn
-        runs = split(units_of(mode, self.rt), self.cores_max)
+        runs = split(units_of(mode, self.rt, self.layout), self.cores_max)
         coords, core_set = self._cores(len(runs))
         width = max(len(r) for r in runs)
         rt_args = ttnn.RuntimeArgs()
         for (x, y), run in zip(coords, runs):
             rt_args[x][y] = [len(run), *run, *([0] * (width - len(run)))]
-        named = [("mode", MODES[mode]), ("RT", self.rt), ("probe", self.probe)]
+        named = [("mode", MODES[mode]), ("RT", self.rt), ("probe", self.probe), ("layout", self.layout)]
         named_c = [*named, ("inv_h", f32_bits(1.0 / H)), ("eps", f32_bits(EPS))]
         cbs = []
-        for index, (page, pages, fp32) in sorted(cb_pages(mode).items()):
+        for index, (page, pages, fp32) in sorted(cb_pages(mode, self.layout).items()):
             fmt = ttnn.CBFormatDescriptor(buffer_index=index, data_format=ttnn.float32 if fp32 else ttnn.bfloat16, page_size=page)
             cbs.append(ttnn.CBDescriptor(total_size=page * pages, core_ranges=core_set, format_descriptors=[fmt]))
         cc = ttnn.ComputeConfigDescriptor()
         cc.math_fidelity = ttnn.MathFidelity.HiFi4
         cc.fp32_dest_acc_en = True
-        cc.dst_full_sync_en = False
+        cc.dst_full_sync_en = full_sync(mode, self.layout)
         cc.math_approx_mode = False
         modes = type(ttnn.ComputeConfigDescriptor().unpack_to_dest_mode)([ttnn.UnpackToDestMode.Default] * NUM_CBS)
         for i in UNPACK_TO_DEST[mode]:
@@ -161,13 +191,18 @@ class SlabGr:
         pd[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(0, self.chips - 1))] = program
         return pd
 
-    def _alloc(self, shape, dtype):
+    def _alloc(self, shape, dtype, row_major: bool = False):
         ttnn = self.ttnn
-        return ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, ttnn.TILE_LAYOUT, self.mesh, ttnn.DRAM_MEMORY_CONFIG)
+        return ttnn.allocate_tensor_on_device(ttnn.Shape(list(shape)), dtype, ttnn.ROW_MAJOR_LAYOUT if row_major else ttnn.TILE_LAYOUT,
+                                              self.mesh, ttnn.DRAM_MEMORY_CONFIG)
 
     def norm(self, residual, stats, gamma_rows):
+        """(n [1, 1, rows, 2560] BF16, 1 / rms): layout 0 [1, 4, rows, 32] fp32 TILE (column 0), layout 1 [1, 4, rows / 32, 32] fp32
+        row-major (page b * RT + rt holds the 32 rows' values)."""
         ttnn = self.ttnn
-        n, inv = self._alloc((1, 1, self.rows, H), ttnn.bfloat16), self._alloc((1, B, self.rows, TILE), ttnn.float32)
+        n = self._alloc((1, 1, self.rows, H), ttnn.bfloat16)
+        inv = (self._alloc((1, B, self.rows, TILE), ttnn.float32) if self.layout == 0
+               else self._alloc((1, B, self.rt, TILE), ttnn.float32, row_major=True))
         ttnn.generic_op([residual, stats, gamma_rows, n, inv], self.program("norm", [residual, stats, gamma_rows], [n, inv]))
         return n, inv
 
@@ -198,24 +233,26 @@ def _not_captured(ttnn, what: str) -> None:
         raise RuntimeError(f"slab.gr.{what} under a graph capture: its buffers would not be real")
 
 
-def programs(mesh, rows: int) -> SlabGr:
-    key = (id(mesh), rows)
+def programs(mesh, rows: int, layout: int = LAYOUT) -> SlabGr:
+    key = (id(mesh), rows, layout)
     if key not in _PROGRAMS:
-        _PROGRAMS[key] = SlabGr(mesh, rows)
-        STATS["forms"] = sorted({r for (_, r) in _PROGRAMS})
+        _PROGRAMS[key] = SlabGr(mesh, rows, layout=layout)
+        STATS["forms"] = sorted({r for (_, r, _) in _PROGRAMS})
     return _PROGRAMS[key]
 
 
-def read_rows(module, residual_rows):
+def read_rows(module, residual_rows, layout: int | None = None):
     """The hook's read: (block [1, 1, rows, 640] BF16, state(residual, inj [1, 1, rows, 32] fp32)). The demo's projections and
-    all-gathers are its own calls (demo ttnn/gr.py:782-787, :874-879, :905, :983-988)."""
+    all-gathers are its own calls (demo ttnn/gr.py:782-787, :874-879, :905, :983-988). `layout`: LAYOUT unless named (slab_check's
+    layout comparison)."""
     import ttnn
     _not_captured(ttnn, "read_rows")
+    layout = LAYOUT if layout is None else layout
     from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import prefill_linear
     from models.demos.blackhole.qwen38_flash_next.ttnn.gr import Qwen38TTNNGatedResidualState
     dram = ttnn.DRAM_MEMORY_CONFIG
     rows = int(residual_rows.shape[2])
-    g = programs(module.mesh_device, rows)
+    g = programs(module.mesh_device, rows, layout)
     stats = ttnn.rms_norm_pre_all_gather(residual_rows, dtype=ttnn.float32, memory_config=dram, compute_kernel_config=module.compute_config)
     gathered = ttnn.all_gather(stats, dim=3, cluster_axis=1, memory_config=dram)
     ttnn.deallocate(stats)
@@ -242,12 +279,13 @@ def read_rows(module, residual_rows):
     return block, Qwen38TTNNGatedResidualState(residual=residual_rows, injection=inj)
 
 
-def write_rows(module, block_rows, state):
-    """The hook's write: residual + inj * block -> [1, 4, rows, 640] BF16 (the state's inj is ours, from read_rows)."""
+def write_rows(module, block_rows, state, layout: int | None = None):
+    """The hook's write: residual + inj * block -> [1, 4, rows, 640] BF16 (the state's inj is ours, from read_rows; both layouts make
+    the same inj)."""
     import ttnn
     _not_captured(ttnn, "write_rows")
     rows = int(state.residual.shape[2])
-    out = programs(module.mesh_device, rows).write(state.residual, block_rows, state.injection)
+    out = programs(module.mesh_device, rows, LAYOUT if layout is None else layout).write(state.residual, block_rows, state.injection)
     out.update_tensor_topology(state.residual.tensor_topology())
     STATS["writes"] += 1
     return out

@@ -42,7 +42,7 @@ def test_the_name_scan_sees_what_failed_on_the_device(real, tmp_path):
 
 # the tests' stand-in ttnn modules: (the module, how to build its stand-in, the names that are test state, not ttnn)
 STAND_INS = {"test_slab_gr": (lambda m: m.fake_ttnn(set(), []), set()),
-             "test_slab_gr_tap": (lambda m: m.fake_ttnn(), {"calls", "capture"}),
+             "test_slab_gr_tap": (lambda m: m.fake_ttnn(), {"calls", "capture", "tracing"}),
              "test_slab_qsa_tap": (lambda m: m.fake_ttnn([]), set()),
              "test_slab_ple": (lambda m: m.fake_ttnn([]), set()),
              "test_prefill_blocks": (lambda m: m.fake_ttnn([]), set())}
@@ -63,7 +63,7 @@ def test_the_stand_ins_offer_only_real_ttnn_names(real, name):
     assert chains and R.missing(chains) == [], f"{name}'s stand-in offers ttnn names the real module lacks"
 
 
-@pytest.mark.parametrize("drop_in, count", [("gr", 12), ("qsa", 6)])
+@pytest.mark.parametrize("drop_in, count", [("gr", 24), ("qsa", 6)])
 def test_the_programs_build_with_the_real_descriptors(real, drop_in, count):
     answer = R.ask({"build": drop_in})
     assert answer["errors"] == [] and len(answer["built"]) == count, answer

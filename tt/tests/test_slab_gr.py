@@ -72,13 +72,14 @@ def harness(tmp_path_factory):
     root = tmp_path_factory.mktemp("gr_harness")
     built: dict = {}
 
-    def get(mode: str, rt: int, probe: int = 0) -> Path:
-        key = (mode, rt, probe)
+    def get(mode: str, rt: int, probe: int = 0, layout: int = 0) -> Path:
+        key = (mode, rt, probe, layout)
         if key not in built:
-            out = root / f"{mode}-{rt}-{probe}"
+            out = root / f"{mode}-{rt}-{probe}-{layout}"
             out.mkdir()
             defs = [f"-DGR_MODE={GR.MODES[mode]}", f"-DGR_RT={rt}", f"-DGR_INV_H={GR.f32_bits(1.0 / H)}u",
-                    f"-DGR_EPS={GR.f32_bits(GR.EPS)}u", f"-DGR_PROBE={probe}"]
+                    f"-DGR_EPS={GR.f32_bits(GR.EPS)}u", f"-DGR_PROBE={probe}", f"-DGR_LAYOUT={layout}",
+                    f"-DGR_DEST_TILES={8 if GR.full_sync(mode, layout) else 4}"]
             objs = []
             for i, (src, extra) in enumerate([("slab_gr_harness.cpp", []), ("slab_gr_reader.cpp", ["-DGR_NOC_INDEX=1"]),
                                               ("slab_gr_writer.cpp", ["-DGR_NOC_INDEX=0"]), ("slab_gr_compute.cpp", [])]):
@@ -98,33 +99,58 @@ def harness(tmp_path_factory):
 RUNS = [0]
 
 
-def run(harness, mode: str, rt: int, inputs: list, outputs: list, cores: int, cbs: dict | None = None, probe: int = 0):
-    """inputs: (array, fp32) in the kernels' order; outputs: (shape, fp32). Returns (arrays, stdout) or raises with the error line."""
-    exe = harness(mode, rt, probe)
+def run(harness, mode: str, rt: int, inputs: list, outputs: list, cores: int, cbs: dict | None = None, probe: int = 0,
+        layout: int = 0):
+    """inputs: (array, fp32) in the kernels' order, or ("raw", bytes) (layout 1's compact 1 / rms); outputs: (shape, fp32), or ("raw",
+    bytes, page bytes). Returns (arrays; a raw output as bytes, stdout) or raises with the error line."""
+    exe = harness(mode, rt, probe, layout)
     RUNS[0] += 1
     d = harness.root / f"run{RUNS[0]}"
     d.mkdir()
-    cbs = cbs or GR.cb_pages(mode)
+    cbs = cbs or GR.cb_pages(mode, layout)
     lines = [f"cbs {len(cbs)}"]
     for i, (page, pages, fp32) in sorted(cbs.items()):
         lines.append(f"{i} {page} {pages} {int(fp32)} {int(i in GR.UNPACK_TO_DEST[mode])}")
     lines.append(f"inputs {len(inputs)}")
     for k, (x, fp32) in enumerate(inputs):
-        data = tilize(x, fp32)
+        data = fp32 if isinstance(x, str) else tilize(x, fp32)
         (d / f"in{k}.bin").write_bytes(data)
         lines.append(str(len(data)))
     lines.append(f"outputs {len(outputs)}")
-    for shape, fp32 in outputs:
-        lines.append(f"{int(np.prod(shape)) * (4 if fp32 else 2)} {4096 if fp32 else 2048}")
-    runs = GR.split(GR.units_of(mode, rt), cores)
+    for o in outputs:
+        lines.append(f"{o[1]} {o[2]}" if isinstance(o[0], str) else f"{int(np.prod(o[0])) * (4 if o[1] else 2)} {4096 if o[1] else 2048}")
+    runs = GR.split(GR.units_of(mode, rt, layout), cores)
     lines.append(f"cores {len(runs)}")
     lines += [" ".join(str(v) for v in [len(r), *r]) for r in runs]
     (d / "spec.txt").write_text("\n".join(lines) + "\n")
     p = subprocess.run([str(exe), str(d)], capture_output=True, text=True, timeout=300)
     if p.returncode != 0 or not p.stdout.strip().endswith("ok"):
         raise RuntimeError((p.stdout + p.stderr)[-2000:])
-    outs = [untilize((d / f"out{k}.bin").read_bytes(), shape, fp32) for k, (shape, fp32) in enumerate(outputs)]
+    outs = [(d / f"out{k}.bin").read_bytes() if isinstance(o[0], str) else untilize((d / f"out{k}.bin").read_bytes(), o[0], o[1])
+            for k, o in enumerate(outputs)]
     return outs, p.stdout
+
+
+def compact_inv(inv) -> bytes:
+    """[1, 4, R, 32] 1 / rms tiles (column 0) -> layout 1's compact [1, 4, R / 32, 32] fp32 row-major bytes."""
+    return np.ascontiguousarray(np.asarray(inv, np.float32)[0, :, :, 0]).tobytes()
+
+
+def from_compact(data: bytes, R: int):
+    """Layout 1's compact 1 / rms bytes -> [1, 4, R] fp32."""
+    return np.frombuffer(data, dtype=np.float32).reshape(1, B, R)
+
+
+def norm_outputs(R: int, layout: int) -> list:
+    return [((1, 1, R, H), False), ((1, B, R, 32), True) if layout == 0 else ("raw", B * R * 4, GR.INV_PAGE)]
+
+
+def gate_inputs(up, r, inv, gamma, layout: int) -> list:
+    return [(up, False), (r, False), (inv, True) if layout == 0 else ("raw", compact_inv(inv)), (gamma, True)]
+
+
+def inv_col0(out, R: int, layout: int):
+    return out[..., 0] if layout == 0 else from_compact(out, R)
 
 
 # ---- per-mode inputs and float32 mirrors ------------------------------------------------------------------------------------------
@@ -211,28 +237,30 @@ def close_bf16(got, want, frac=0.999, rel=None):
         assert np.linalg.norm((got - want).ravel()) <= rel * np.linalg.norm(want.ravel())
 
 
+@pytest.mark.parametrize("layout", GR.LAYOUTS)
 @pytest.mark.parametrize("rt", [2, 3])
-def test_norm(harness, rt):
+def test_norm(harness, rt, layout):
     rng = np.random.default_rng(10 + rt)
     R = rt * 32
     r, stats, gamma = norm_case(rng, R)
     outs = {}
     for cores in (1, 3, 5):
-        (n, inv), log = run(harness, "norm", rt, [(r, False), (stats, True), (gamma, True)],
-                            [((1, 1, R, H), False), ((1, B, R, 32), True)], cores)
-        outs[cores] = (n, inv)
+        (n, inv), log = run(harness, "norm", rt, [(r, False), (stats, True), (gamma, True)], norm_outputs(R, layout), cores, layout=layout)
+        outs[cores] = (n, inv_col0(inv, R, layout))
     want_n, want_inv, _ = norm_mirror(r, stats, gamma)
     n, inv = outs[1]
-    assert np.array_equal(n, want_n) and np.array_equal(inv[..., 0], want_inv)
-    assert all(np.array_equal(a, outs[1][0]) and np.array_equal(b[..., 0], outs[1][1][..., 0]) for a, b in outs.values())
+    assert np.array_equal(n, want_n) and np.array_equal(inv, want_inv)
+    assert all(np.array_equal(a, outs[1][0]) and np.array_equal(b, outs[1][1]) for a, b in outs.values())
 
 
+@pytest.mark.parametrize("layout", GR.LAYOUTS)
 @pytest.mark.parametrize("rt", [2, 3])
-def test_mid(harness, rt):
+def test_mid(harness, rt, layout):
     rng = np.random.default_rng(20 + rt)
     R = rt * 32
     parts = mid_case(rng, R)
-    outs = {c: run(harness, "mid", rt, [(parts, True)], [((1, 1, R, PW), False), ((1, 1, R, 32), True)], c)[0] for c in (1, 3, 5)}
+    outs = {c: run(harness, "mid", rt, [(parts, True)], [((1, 1, R, PW), False), ((1, 1, R, 32), True)], c, layout=layout)[0]
+            for c in (1, 3, 5)}
     low, inj = outs[1]
     want_low, want_inj = mid_mirror(parts)
     close_bf16(low, want_low)
@@ -241,25 +269,53 @@ def test_mid(harness, rt):
     assert all(np.array_equal(a, low) and np.array_equal(b, inj) for a, b in outs.values())
 
 
+@pytest.mark.parametrize("layout", GR.LAYOUTS)
 @pytest.mark.parametrize("rt", [2, 3])
-def test_gate(harness, rt):
+def test_gate(harness, rt, layout):
     rng = np.random.default_rng(30 + rt)
     R = rt * 32
     up, r, inv, gamma = gate_case(rng, R)
-    outs = {c: run(harness, "gate", rt, [(up, False), (r, False), (inv, True), (gamma, True)], [((1, 1, R, HL), False)], c)[0][0]
+    outs = {c: run(harness, "gate", rt, gate_inputs(up, r, inv, gamma, layout), [((1, 1, R, HL), False)], c, layout=layout)[0][0]
             for c in (1, 3, 5)}
     close_bf16(outs[1], gate_mirror(up, r, inv, gamma))
     assert all(np.array_equal(a, outs[1]) for a in outs.values())
 
 
+@pytest.mark.parametrize("layout", GR.LAYOUTS)
 @pytest.mark.parametrize("rt", [2, 3])
-def test_write(harness, rt):
+def test_write(harness, rt, layout):
     rng = np.random.default_rng(40 + rt)
     R = rt * 32
     r, y, inj = write_case(rng, R)
-    outs = {c: run(harness, "write", rt, [(r, False), (y, False), (inj, True)], [((1, B, R, HL), False)], c)[0][0] for c in (1, 3, 5)}
+    outs = {c: run(harness, "write", rt, [(r, False), (y, False), (inj, True)], [((1, B, R, HL), False)], c, layout=layout)[0][0]
+            for c in (1, 3, 5)}
     assert np.array_equal(outs[1], write_mirror(r, y, inj))
     assert all(np.array_equal(a, outs[1]) for a in outs.values())
+
+
+@pytest.mark.parametrize("rt", [2, 3])
+def test_the_layouts_give_the_same_bits(harness, rt):
+    """RP2a-2 (layout 1) against RP2a-1 (layout 0) on the same inputs, every output bit for bit: n and 1 / rms (column 0 of layout 0's
+    tiles, layout 1's compact pages), low and the whole injection tile, the block, the written residual. The two run other units,
+    batches and DEST tiles, the same float32 operations in the same order for every element."""
+    rng = np.random.default_rng(90 + rt)
+    R = rt * 32
+    r, stats, gamma = norm_case(rng, R)
+    (n0, inv0), _ = run(harness, "norm", rt, [(r, False), (stats, True), (gamma, True)], norm_outputs(R, 0), 3, layout=0)
+    (n1, inv1), _ = run(harness, "norm", rt, [(r, False), (stats, True), (gamma, True)], norm_outputs(R, 1), 5, layout=1)
+    assert np.array_equal(n0, n1) and np.array_equal(inv_col0(inv0, R, 0), inv_col0(inv1, R, 1))
+    parts = mid_case(rng, R)
+    m0 = run(harness, "mid", rt, [(parts, True)], [((1, 1, R, PW), False), ((1, 1, R, 32), True)], 3, layout=0)[0]
+    m1 = run(harness, "mid", rt, [(parts, True)], [((1, 1, R, PW), False), ((1, 1, R, 32), True)], 5, layout=1)[0]
+    assert all(a.tobytes() == b.tobytes() for a, b in zip(m0, m1))
+    up, rg, inv, gamma = gate_case(rng, R)
+    g0 = run(harness, "gate", rt, gate_inputs(up, rg, inv, gamma, 0), [((1, 1, R, HL), False)], 3, layout=0)[0][0]
+    g1 = run(harness, "gate", rt, gate_inputs(up, rg, inv, gamma, 1), [((1, 1, R, HL), False)], 5, layout=1)[0][0]
+    assert g0.tobytes() == g1.tobytes()
+    rw, y, inj = write_case(rng, R)
+    w0 = run(harness, "write", rt, [(rw, False), (y, False), (inj, True)], [((1, B, R, HL), False)], 3, layout=0)[0][0]
+    w1 = run(harness, "write", rt, [(rw, False), (y, False), (inj, True)], [((1, B, R, HL), False)], 5, layout=1)[0][0]
+    assert w0.tobytes() == w1.tobytes()
 
 
 def test_what_must_not_reach_an_output_does_not(harness):
@@ -342,8 +398,9 @@ def test_the_chain_is_our_model(harness):
         close_bf16(out[0], want_out[c].numpy().astype(F32), frac=0.999, rel=1e-4)
 
 
+@pytest.mark.parametrize("layout", GR.LAYOUTS)
 @pytest.mark.parametrize("probe", [p for p in GR.PROBES if p])
-def test_the_timing_probes_keep_the_cb_traffic(harness, probe):
+def test_the_timing_probes_keep_the_cb_traffic(harness, probe, layout):
     """The timing-only variants (slab_check gr --gr-programs; probe bits 1 no reads, 2 no arithmetic, 4 no writes) walk the same CB
     traffic as the serving kernels: no hang, no overrun, every CB drained, nothing past a buffer (their outputs are not checked; with
     bit 4 nothing is written)."""
@@ -351,24 +408,25 @@ def test_the_timing_probes_keep_the_cb_traffic(harness, probe):
     rt, R = 2, 64
     up, r, inv, gamma = gate_case(rng, R)
     rw, y, inj = write_case(rng, R)
-    cases = {"norm": ([norm_case(rng, R)[0], *norm_case(rng, R)[1:]], [False, True, True], [((1, 1, R, H), False), ((1, B, R, 32), True)]),
-             "mid": ([mid_case(rng, R)], [True], [((1, 1, R, PW), False), ((1, 1, R, 32), True)]),
-             "gate": ([up, r, inv, gamma], [False, False, True, True], [((1, 1, R, HL), False)]),
-             "write": ([rw, y, inj], [False, False, True], [((1, B, R, HL), False)])}
-    for mode, (xs, fp32, outs) in cases.items():
-        _, log = run(harness, mode, rt, list(zip(xs, fp32)), outs, 3, probe=probe)
+    nc = norm_case(rng, R)
+    cases = {"norm": ([(nc[0], False), (nc[1], True), (nc[2], True)], norm_outputs(R, layout)),
+             "mid": ([(mid_case(rng, R), True)], [((1, 1, R, PW), False), ((1, 1, R, 32), True)]),
+             "gate": (gate_inputs(up, r, inv, gamma, layout), [((1, 1, R, HL), False)]),
+             "write": ([(rw, False), (y, False), (inj, True)], [((1, B, R, HL), False)])}
+    for mode, (ins, outs) in cases.items():
+        _, log = run(harness, mode, rt, ins, outs, 3, probe=probe, layout=layout)
         assert log.strip().endswith("ok")
 
 
 def test_a_cb_too_small_is_caught(harness):
     rng = np.random.default_rng(70)
     up, r, inv, gamma = gate_case(rng, 64)
-    cbs = dict(GR.cb_pages("gate"))
+    cbs = dict(GR.cb_pages("gate", 0))
     page, pages, fp32 = cbs[GR.CB["c"]]
     cbs[GR.CB["c"]] = (page, 10, fp32)
     with pytest.raises(RuntimeError, match="(reserve|wait) larger than the cb"):
         run(harness, "gate", 2, [(up, False), (r, False), (inv, True), (gamma, True)], [((1, 1, 64, HL), False)], 1, cbs)
-    cbs = dict(GR.cb_pages("mid"))
+    cbs = dict(GR.cb_pages("mid", 0))
     page, pages, fp32 = cbs[GR.CB["a"]]
     cbs[GR.CB["a"]] = (page, 6, fp32)
     with pytest.raises(RuntimeError, match="straddles"):
@@ -384,19 +442,27 @@ def test_the_header_and_gr_py_agree():
     assert (consts["kGroups"], consts["kGroupT"]) == (GR.GROUPS, GR.GROUP_T) and GR.GROUPS * GR.GROUP_T == HL // 32
     assert consts["kB"] == B and consts["kHL"] * 32 == HL and consts["kPw"] * 32 == PW and consts["kRankT"] * 32 == 320
     assert consts["kInjT"] * 32 == 320 and "kBf16Tile = 2048, kFp32Tile = 4096" in src
+    assert consts["kMidT"] == GR.MID_T and consts["kBatch"] == GR.WRITE_BATCH and consts["kInvPage"] == GR.INV_PAGE
     for mode in GR.MODES:
-        pages = GR.cb_pages(mode)
-        assert set(GR.UNPACK_TO_DEST[mode]) <= {i for i, (_, _, fp32) in pages.items() if fp32}
-        assert all(page == (4096 if fp32 else 2048) for page, _, fp32 in pages.values())
-        assert sum(page * n for page, n, _ in pages.values()) <= 200 * 1024                 # L1 beside the resident (KCB 40)
+        for layout in GR.LAYOUTS:
+            pages = GR.cb_pages(mode, layout)
+            assert set(GR.UNPACK_TO_DEST[mode]) <= {i for i, (_, _, fp32) in pages.items() if fp32}
+            stage = {GR.CB["stage"]} if mode in ("norm", "gate") and layout == 1 else set()    # the dataflow scratch page
+            assert all(page == (4096 if fp32 else 2048) for i, (page, _, fp32) in pages.items() if i not in stage)
+            assert all(pages[i][1] == 1 and pages[i][0] % GR.INV_PAGE == 0 for i in stage)
+            assert sum(page * n for page, n, _ in pages.values()) <= 200 * 1024             # L1 beside the resident (KCB 40)
+    assert [GR.full_sync(m, lay) for m in GR.MODES for lay in GR.LAYOUTS] == [m == "gate" and lay == 1 for m in GR.MODES
+                                                                              for lay in GR.LAYOUTS]
 
 
+@pytest.mark.parametrize("layout", GR.LAYOUTS)
 @pytest.mark.parametrize("rows", [512, 1024, 2048])
-def test_units_cover_the_slab_once(rows):
+def test_units_cover_the_slab_once(rows, layout):
     rt = rows // 32
-    want = {"norm": B * rt, "mid": rt, "gate": GR.GROUPS * rt, "write": B * rt}
+    want = {"norm": B * rt, "mid": rt if layout == 0 else rt * GR.MID_T, "gate": (GR.GROUPS if layout == 0 else HL // 32) * rt,
+            "write": B * rt}
     for mode, count in want.items():
-        units = GR.units_of(mode, rt)
+        units = GR.units_of(mode, rt, layout)
         assert sorted(units) == list(range(count))
         for cores in (1, 7, 110, 130, 1000):
             runs = GR.split(units, cores)
@@ -447,7 +513,7 @@ class Rec:
 def fake_ttnn(alive, programs):
     import types as _types
     t = _types.ModuleType("ttnn")
-    t.DRAM_MEMORY_CONFIG, t.TILE_LAYOUT, t.float32, t.bfloat16 = "DRAM", "TILE", "f32", "bf16"
+    t.DRAM_MEMORY_CONFIG, t.TILE_LAYOUT, t.ROW_MAJOR_LAYOUT, t.float32, t.bfloat16 = "DRAM", "TILE", "RM", "f32", "bf16"
     for name in ("CBFormatDescriptor", "CBDescriptor", "KernelDescriptor", "ProgramDescriptor", "MeshProgramDescriptor",
                  "DataMovementConfigDescriptor", "CoreRange", "CoreCoord", "CoreRangeSet", "MeshCoordinateRange", "MeshCoordinate",
                  "RuntimeArgs", "Shape"):
@@ -465,7 +531,8 @@ def fake_ttnn(alive, programs):
     t.UnpackToDestMode = _types.SimpleNamespace(Default=0, UnpackToDestFp32=1)
 
     def alloc(shape, dtype, layout, mesh, mem):
-        assert layout == "TILE" and mem == "DRAM"
+        assert layout in ("TILE", "RM") and mem == "DRAM"
+        assert layout == "TILE" or dtype == "f32"                  # (layout 1's compact 1 / rms: the only row-major tensor)
         return FakeT([np.full(list(shape.a[0]), np.nan, np.float32) for _ in range(4)], dtype, alive)
     t.allocate_tensor_on_device = alloc
 
@@ -491,6 +558,7 @@ def fake_ttnn(alive, programs):
         compute = prog.kernels[2]
         named = dict(compute.named_compile_time_args)
         mode = {v: k for k, v in GR.MODES.items()}[named["mode"]]
+        layout = named["layout"]
         n_in = len(prog.kernels[0].common_runtime_args)
         ins, outs = tensors[:n_in], tensors[n_in:]
         assert [x.buffer_address() for x in ins] == list(prog.kernels[0].common_runtime_args)
@@ -502,11 +570,12 @@ def fake_ttnn(alive, programs):
             a = [x.c()[chip] for x in ins]
             if mode == "norm":
                 n, inv, _ = norm_mirror(*a)
-                res = [n, np.repeat(inv[..., None], 32, axis=-1)]
+                res = [n, np.repeat(inv[..., None], 32, axis=-1) if layout == 0 else inv.reshape(1, B, -1, 32)]
             elif mode == "mid":
                 res = list(mid_mirror(a[0]))
             elif mode == "gate":
-                res = [gate_mirror(*a)]
+                inv = a[2] if layout == 0 else np.repeat(a[2].reshape(1, B, -1, 1), 32, axis=-1)
+                res = [gate_mirror(a[0], a[1], inv, a[3])]
             else:
                 res = [write_mirror(*a)]
             for o, v in zip(outs, res):
@@ -583,3 +652,8 @@ def test_read_and_write_rows_on_a_stand_in(monkeypatch):
         close_bf16(out.c()[c][0], want[c].numpy().astype(F32), frac=0.999, rel=1e-4)
     assert programs == [("norm", 4), ("mid", 4), ("gate", 4), ("write", 4)]
     assert GR.programs(mesh, rows) is GR.programs(mesh, rows) and len(GR._PROGRAMS) == 1
+    block0, state0 = GR.read_rows(module, residual, layout=0)                  # RP2a-1's layout: its own programs, the same results
+    out0 = GR.write_rows(module, y, state0, layout=0)
+    assert all(np.array_equal(a, b) for x, z in ((block, block0), (state.injection, state0.injection), (out, out0))
+               for a, b in zip(x.c(), z.c()))
+    assert len(GR._PROGRAMS) == 2 and {k[2] for k in GR._PROGRAMS} == {0, 1}

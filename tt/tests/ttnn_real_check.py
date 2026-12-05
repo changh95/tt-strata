@@ -51,17 +51,17 @@ class Buf:
 def build_gr(ttnn) -> tuple[list, list]:
     from slab import gr as GR
     built, errors = [], []
-    for rows in (512, 1024, 2048):
-        g = GR.SlabGr(Mesh(ttnn), rows)
+    for rows, layout in ((r, lay) for r in (512, 1024, 2048) for lay in GR.LAYOUTS):
+        g = GR.SlabGr(Mesh(ttnn), rows, layout=layout)
         ins = {"norm": 3, "mid": 1, "gate": 4, "write": 3}
         outs = {"norm": 2, "mid": 2, "gate": 1, "write": 1}
         for mode in GR.MODES:
             try:
                 pd = g.program(mode, [Buf(0x1000 * (i + 1)) for i in range(ins[mode])], [Buf(0x100000 * (i + 1)) for i in range(outs[mode])])
                 assert type(pd).__name__ == "MeshProgramDescriptor"
-                built.append(f"{mode}:{rows}")
+                built.append(f"{mode}:{rows}:{layout}")
             except Exception:                                       # noqa: BLE001
-                errors.append(f"{mode}:{rows}: {traceback.format_exc(limit=3)}")
+                errors.append(f"{mode}:{rows}:{layout}: {traceback.format_exc(limit=3)}")
     return built, errors
 
 
