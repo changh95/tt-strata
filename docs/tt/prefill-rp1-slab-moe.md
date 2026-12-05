@@ -723,3 +723,164 @@ after its own runs. In serving nobody read it, so an overflow would have given a
   the host harness runs in one buffer, with a check that the regions after the units stay unchanged, under AddressSanitizer at caps
   128 and 512 (`test_a_small_cap_overflows_safely...`, which fails on the old code). The next device run takes the default dispatch
   first, the forced overflow as a separate step after it.
+
+## 20. The column-split layout: the slab MoE re-addressed (design and the G2 probe, 2026-12-05)
+
+The MoE balance (`docs/tt/moe-balance-plan.md`, owner-approved 2026-12-05) puts intermediate tiles [5c, 5c + 5) of every expert on chip
+c, one copy for decode and prefill. This section is item c's design (the plan's §6) and the plan of gate G2's timing probe. Nothing in it
+is built yet.
+
+### 20.1 Contract
+
+Unchanged in kind: replicated x [1, 1, R, 2560] BF16 TILE and routing (scores BF16, ids UINT16, ROW_MAJOR [1, 1, R, 10]) in, one
+[1, 1, R, 2560] BF16 TILE partial per chip out, summed by the demo's reduce-scatter as today. The weights are the layer's column-split
+tensor (plan §3: per chip HEIGHT_SHARDED over the 8 banks in ring order, 512 × 86,400 B per bank). What a chip computes changes:
+
+    partial_c[t] = sum over k of  s_tk * D_e[:, I_c] (silu(G_e[I_c] x_t) * U_e[I_c] x_t),   e = e_tk,  I_c = intermediate tiles [5c, 5c + 5)
+
+Every pair is local on every chip (20,480 at 2,048 rows), at a quarter width. All four chips build the same tables and lists.
+
+### 20.2 The phases
+
+**D' (dispatch).** The counting sort covers 512 experts with no owner filter. Every token has exactly 10 local slots, so phase C's
+units (row tile, chunk, planes 10) depend only on R. Two parts of today's dispatch do not scale to 4x the pairs (version 2's marks,
+rp1d4-moe: worker bases 27 µs for 15 × 128 adds, the rows-table placement 31 µs for ~340 entries, each builder ~0.87 µs per unit):
+- the worker bases: K × 512 adds on every worker;
+- the builders: 440-490 units each for A' and B' (§20.3), against 125-140 today.
+The redesign (§20.4) aims to keep D' at today's 0.24 ms. G2 measures the phases with host-built lists and counts D' as today's D. D' is
+built after G2.
+
+**X' (mitigation M1: x in L1).** x is untilized into an L1 shard, row tile j on core j (163,840 B on R / 32 cores). It is a ttnn L1
+HEIGHT_SHARDED tensor, allocated per call and freed after A', like today's untilized x. A' gathers token rows from it over the NOC instead
+of from DRAM. Every pair reads its token's 5,120 B row, so this removes 105 MB of DRAM reads per layer. `x_src=dram` (today's X) stays
+as the fallback and the comparison.
+
+**A' (gate/up).** A unit is (e, g0, mt, nvalid), with no roles: the expert's 5 columns need all 80 K tiles, which sit in all 8 banks.
+- The expert's 8 bank pieces (8 × 57,600 B, one contiguous read each) are held in L1: 800 tiles, tile (k, j) at 10 k + j. The bank order
+  of the reads starts at e mod 8, which spreads the cores over the banks without tying the bits to the schedule.
+- x streams per row tile (1,280 B quarter rows, tilized as today).
+- Each row tile runs two passes in fp32 DEST over K = 0..79 in order:
+  - pass 1: ct 4 at 10 k and ct 2 at 10 k + 4 (G / U of columns 0-2), plus the score: 3 a tiles;
+  - pass 2: ct 4 at 10 k + 6 (columns 3, 4): 2 a tiles.
+  This is today's even-role / odd-role arithmetic, score compensation included.
+- The a scratch is TILE [G × 32, 160] (page g × 5 + c).
+- Since x streams, a block is cut into row blocks only when it is over the schedule's target, and each extra block re-reads its 460,800 B.
+- L1: W 460,800 + stage 81,920 + x 163,840 + small ≈ 0.72 MB, plus the x shard (163,840) on its cores: 0.88 MB, against today's A at
+  1.15 MB and the ~1.24 MB that is free below the lowest L1 buffer at KCB 40 (§12, §18).
+- Variant `w_slots=2` (the next unit's W prefetched, 1.18 MB) fits only with `x_src=dram`.
+
+**B' (down).** Today's B with K = 5. A unit is (e, g0, mt, role_lo, role_hi, nvalid).
+- Role r's piece is 50 tiles (28,800 B) in bank ring_order[r], at e × 86,400 + 57,600, tile (j, t) at 10 j + t.
+- For each row tile and role there are two passes: ct 5 at 10 j, then ct 5 at 10 j + 5. Each pass is packed with
+  `pack_untilize_dest<5, 10>` into one half of the [32, 320] block, as today.
+- The roles rotate per core as today; the K order is fixed.
+- Mitigation M2: the writer writes only a block's valid rows, one write of nv × 640 B instead of 20,480 B.
+
+**C (combine).** The kernels are unchanged. Planes are 10 everywhere.
+
+### 20.3 Bytes and time per layer (CPU model, RP0 D4's real routing, 2048-row windows)
+
+The model (prefill2's scratch script; it becomes `moe_work.summary_cs` with the probe) counts per chip the DRAM bytes of each phase:
+- today's path through `moe_work.build`, the worst chip;
+- the CS path as §20.2 lays it out.
+It covers both prompts of RP0 D4, all 48 layers, window [0, 2048): 96 windows. CS units are split into row blocks while they cost more
+than half a core's fair share. The cost of a unit is the larger of:
+- its bytes at the chip's 440 GB/s over 110 cores (queue140's reads-only A, probe 17);
+- its compute: 25 µs per A' row tile (800 tile products at queue140's noreads ~25 ns) and 18 µs per B' row tile.
+
+| MB per chip and layer, median / p90 / max | X | A | B | C | Total |
+| --- | --- | --- | --- | --- | --- |
+| Today, the worst chip | 21 | 314 / 338 / 414 | 161 / 171 / 198 | 41 / 47 / 59 | 538 / 576 / 692 |
+| CS, x from DRAM, whole blocks | 21 | 327 / 340 / 348 | 264 / 275 / 283 | 115 | 726 / 751 / 767 |
+| CS with M1 (x in L1) and M2 (valid rows) | 10.5 | 210 / 227 / 236 | 225 / 233 / 238 | 115 | 561 / 585 / 596 |
+
+- **CS in detail** (median): 423 of 512 experts used, 901 gathered row tiles, the hottest expert 864 rows (up to 1,669).
+  - A': the used experts' W01 (195 MB, plus the hot experts' row blocks) and 9 MB of a; x adds 105 MB unless it is in L1.
+  - B': W2 ~100 MB and a 9 MB; the writes are 105 MB (valid rows) or 148 MB (whole blocks).
+  - C: 105 MB of reads.
+- **Why CS reads less weight than today's worst chip:** a chip reads a quarter of every used expert. That is the mean of today's four
+  chips, not their maximum.
+- **What it adds:** x (+62 MB without M1) and the contributions (+64 MB written, +64 read), because every chip now carries every pair.
+
+**Time.** Each phase's bytes are taken at the rate today's same phase achieved on layer 24's slab (queue140: X 333, A 319, B 301,
+C 348 GB/s; the model's layer 24 window of prompt 0). D is counted as today's 0.236 ms.
+
+| Estimate, CS / today | median | p90 | max | 48-layer slab, prompts 0 / 1 |
+| --- | --- | --- | --- | --- |
+| CS with M1 + M2 | 1.04 | 1.08 | 1.12 | 96.8 / 96.1 ms against 92.9 / 94.3 (+4.1% / +1.9%) |
+| CS, x from DRAM, whole blocks | 1.32 | 1.36 | 1.39 | 122.0 / 121.9 ms (+31% / +29%) |
+
+- **Layer 24, CS with M1 + M2:** D 0.236 + X 0.032 + A' 0.668 + B' 0.751 + C 0.331 = 2.02 ms, against today's measured 1.88.
+- **On paper, G2 passes only with both mitigations,** and by a small margin.
+- **What the model cannot know:**
+  - B''s rate when writes are 47% of its bytes (today 27%);
+  - C at 10 planes;
+  - A''s x gather from L1 sharing the NOC with the weight reads;
+  - D'.
+- **Balance:** LPT over these units leaves the busiest A' core at 586 µs (median), against a floor of 477. The per-core-share model is
+  pessimistic in a phase's tail, where fewer cores share the DRAM.
+- **The snake order** (§20.4's first idea) is worse: 731 µs at p90 for A', and 5-25% over LPT in general. D' keeps LPT.
+
+### 20.4 D' at today's time (after G2)
+
+- **Bases.** 8 prefix cores, each owning 64 experts. Each worker writes its 64-count slice to each of them. A prefix core takes the
+  exclusive prefix over the workers for its experts (K × 64 adds) and the first tiles: its range's tile total is exchanged with the
+  other 7. It then writes each worker's bases for its range. Workers of 64 tokens (K = R / 64): about 2,000 adds per prefix core
+  instead of 7,700 per worker.
+- **Placement.** A worker's rows of one expert are consecutive gathered rows. So it writes one run per (worker, expert), about 370 writes
+  for 640 pairs, instead of one 16 B write per pair.
+- **Lists.** A' and B' unit costs take a few values (they depend on mt). So the order is a counting sort by cost class, then expert,
+  which is the order `assign` uses today: no radix sort. Then `lpt_fast` as today (21 µs for 140 units, so about 70 µs for 450) and
+  the packed pages. A snake order by rank would need no heap, but on real routing it is 5-25% worse than LPT (§20.3).
+- **C.** Its lists depend only on R: written once per form at its first call.
+- **Estimate:** the workers' path about 0.10-0.15 ms (routing 5, count 10, prefix 30, placement 35-60 µs). The two builders run in
+  parallel at about 0.15-0.2 ms (totals 10, units 30, sort 10, assign 70, pages 50 µs). So D' is about today's 0.24 ms. A
+  straight port with today's worker bases and builders would take about 0.4-0.5 ms (+0.2 ms a layer, +10%).
+
+### 20.5 Every moe_compute call at serving (plan §6.3)
+
+The slab MoE takes any R that is a multiple of 32, up to 2,048. The scratch is shared and sized at 2,048 rows. The demo patch
+(`tt/patches/p1-slab-moe`, next version) sends every form to the hook:
+- the 2048 / 1024 / 512 slabs (as today);
+- the 128-row chunks (`_routed_partial_stream`, which today is taken when `self.slab` is false);
+- the 32-row chunks and the padded tails (`_routed_local_sum`): with the hook set, `moe_post_fused` is off for them, so the hook's
+  partial and the shared partial go through the unfused add (ttnn/moe.py:1955-1960);
+- the MTP layer's slab pass and its 32 / 128-row twins (`mtp_v2.py:2943-2945, 3188`), with the MTP layer's tensor.
+It also skips `admit_slab_call` (moe_compute under NO_DISPATCH) when the hook is set, and accepts the column-split tensor in the
+128-expert shape checks (ttnn/moe.py:1029-1042). The small forms are weights-bound, at the same bytes as moe_compute's today: at 32 rows
+~240 experts × 0.69 MB = 0.17 GB per chip, against moe_compute's ~60 local experts × 2.76 MB.
+
+### 20.6 The G2 timing probe (one slab_check run, about 25 min)
+
+`slab_check cs-g2` runs standalone: the mesh opened as the engine opens it, no engine, one layer.
+- **Weights:** 64 random experts in the demo's packing (today's synthetic generator), copied byte for byte into all 512 expert slots
+  (slot e holds expert e mod 64). The column-split tensors are those tiles regrouped (plan §3). Both layouts are on every chip:
+  2 × 354 MB per chip.
+- **Routing:** the synthetic routing (64 experts, a 600-row hot expert) for correctness. For timing, RP0 D4's windows: prompt 0
+  layer 24 (queue140's slab), prompt 0 layer 10 (the median by CS bytes) and prompt 1 layer 22 (the worst).
+- **x:** random.
+
+Steps (the guarded pattern of `probes/p1/rp1/rp1-common.sh`):
+1. **Correctness** (below 53 C; host lists; every first run phase by phase under the watchdog). Per chip, the a scratch, the
+   contributions and the partial against the CS mirror (verdict_model). The four chips' sum against the fp32 oracle (verdict_vs_oracle:
+   PCC ≥ 0.9999, rel ≤ 1e-2) and against today's path's sum. Stop on any failure.
+2. **G2** (below 50 C), on each real window:
+   - today's path: D, X, A, B, C at the serving defaults, D on the device;
+   - the CS path: X', A', B', C with host lists, x from L1, valid-row writes.
+   Each is traced and timed per phase. Both sums are checked against the oracle on 256 sampled tokens, and repeats must be bit-equal.
+   `verdict_g2`: (CS + D') ≤ 1.10 × today's, with D' taken first as today's D, then as §20.4's estimate.
+3. **Variants** on layer 24's window: x_src=dram, x_src=dram:w_slots=2, whole-block writes, snake against LPT lists, and the probes
+   (nomath, noreads, reads only) for A' and B'. Every variant that computes must be bit-equal to the CS default.
+
+What the probe gives that the model cannot: A''s rate with the x gather from L1, B''s rate with 105 MB of writes, and C at 10 planes.
+
+The probe's build (a diff, about 2-3 days):
+- `tt/slab/cs_layout.py`: the §3 map and the regroup from packed tiles, with a tagged-tile test. This overlaps item a's map: one map
+  should serve both.
+- `tt/slab/moe_work.py`: `build_cs` (A', B', C units and tables; LPT and snake), the mirror.
+- kernels `moe_cs_a_{reader,compute,writer}.cpp`, `moe_cs_b_{reader,compute}.cpp` (B's writer gets `wr_valid`), `moe_cs_x.cpp`.
+  Today's kernels are untouched.
+- `tt/slab/moe.py`: `SlabMoeCs`.
+- `slab_check cs-g2`.
+- CPU tests: cover, mirror against the oracle, the device contract, the two-NOC rule, L1.
+After G2: D' (§20.4), the drop-in for every form (§20.5), the MTP layer, and `slab_check moe` on the converter's real cache.
