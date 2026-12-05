@@ -299,6 +299,41 @@ def test_the_one_pass_op_sequence_is_the_oracle(monkeypatch, accepted, gamma):
     assert len(programs) <= 74 + (3 * rows // 128 + 14 if accepted else 0), len(programs)      # the demo: 939 a slab (d1s)
 
 
+@pytest.mark.parametrize("rows, gamma", [(128, "reference"), (32, "reference"), (32, "demo")])
+def test_the_chunk_forms_pass_is_the_oracle_and_leaves_the_commit_to_the_demo(monkeypatch, rows, gamma):
+    """inject_chunk (the 32- and 128-row chunk forms, demo patch p1-slab-ple 0002): residual + delta as the oracle; rows_state.normalized
+    the oracle's conv input rows, token-major [1, rows, 4, 640] (the chunk's own commit reads them); the history untouched; the residual
+    rows consumed, the prepared rows the caller's; the same binary_ng broadcasts as the slab pass."""
+    log = []
+    t = fake_ttnn(log)
+    fake_demo_modules(monkeypatch, t)
+    g = torch.Generator().manual_seed(23)
+    chips_w = device_chips(checkpoint_weights(g))
+    r_full = torch.randn(rows, B, H, generator=g, dtype=torch.float64)
+    e_full = torch.randn(rows, H, generator=g, dtype=torch.float64)
+    h_full = torch.randn(9, B, H, generator=g, dtype=torch.float64)
+    residual = FT([x[None] for x in PS.to_chips(r_full)])
+    prepared = types.SimpleNamespace(embedding_rows=FT([e_full[:, c * HL:(c + 1) * HL][None, None] for c in range(4)], "RM"))
+    history = FT([h_full[:, :, c * HL:(c + 1) * HL][None] for c in range(4)])
+    normalized = FT([torch.zeros(1, rows, B, HL, dtype=torch.float64) for _ in range(4)])
+    state = types.SimpleNamespace(history=history, normalized=normalized, slab_pad=None)
+    layer = make_layer(t, chips_w)
+    monkeypatch.setitem(P.STATS, "gammas", [])
+    monkeypatch.setitem(P.STATS, "forms", [])
+    out = P.inject_chunk(layer, residual, prepared, state) if gamma == P.GAMMA else P.inject_chunk_with(layer, residual, prepared, state,
+                                                                                                         gamma)
+    assert P.STATS["gammas"] == [gamma] and P.STATS["forms"] == [rows]
+    o = PS.oracle(r_full, e_full, h_full, PS.full_weights(chips_w), None, gamma=gamma)
+    got = torch.cat([c[0].permute(1, 0, 2) for c in out.c()], dim=2)
+    assert PS.stats(got, o["out"])["rel"] < 1e-12 and out.topo == "topo"
+    assert state.normalized is normalized and tuple(normalized.c()[0].shape) == (1, rows, B, HL)
+    assert torch.allclose(torch.cat([c[0] for c in normalized.c()], dim=2), o["n"], rtol=1e-12, atol=1e-12)
+    assert torch.equal(torch.cat([c[0] for c in history.c()], dim=2), h_full) and not history.freed     # the commit stays the demo's
+    assert residual.freed and not prepared.embedding_rows.freed
+    kinds = {x.split(":")[1] for x in log if x.startswith("broadcast:")}
+    assert {"NONE", "ROW_B", "COL_B"} <= kinds <= {"NONE", "ROW_B", "COL_B"}
+
+
 def test_the_stand_in_refuses_what_binary_ng_refuses():
     """The broadcast rule (binary_ng_device_operation.cpp:217-246) on the shapes inject_slab meets, and the device failure of
     queue168 (ple1, 2026-12-05: "Invalid subtile broadcast type" at the coefficient's multiply): fast_reduce_nc reports its input's
@@ -502,3 +537,28 @@ def test_history_positions_tolerate_repeated_rows_and_catch_a_shift():
     assert PS.history_positions([swap[:, :, c * HL:(c + 1) * HL] for c in range(4)], n, 40)["pass"]
     late = n[30:39]                                                  # one row early everywhere: caught
     assert not PS.history_positions([late[:, :, c * HL:(c + 1) * HL] for c in range(4)], n, 40)["pass"]
+
+
+def test_compare_chunk_and_its_verdict():
+    """ple_stats.compare_chunk / verdict_chunk: the demo's chunk pass against the demo-gamma oracle, ours against the reference's, the
+    conv input rows (token-major, as rows_state.normalized holds them) in place of the history; a wrong row of ours fails the kernel."""
+    g = torch.Generator().manual_seed(5)
+    cw = checkpoint_weights(g)
+    w = PS.full_weights(device_chips(cw))
+    rows = 32
+    r = torch.randn(rows, B, H, generator=g, dtype=torch.float64)
+    e = torch.randn(rows, H, generator=g, dtype=torch.float64)
+    h = torch.randn(9, B, H, generator=g, dtype=torch.float64)
+
+    def run(gamma):
+        o = PS.oracle(r, e, h, w, None, gamma=gamma)
+        return {"res_out": PS.to_chips(o["out"]), "norm": [o["n"][:, :, c * HL:(c + 1) * HL] for c in range(4)]}
+    dev = {"res_in": PS.to_chips(r), "emb": [e[:, c * HL:(c + 1) * HL] for c in range(4)], "hist_in": [h[:, :, c * HL:(c + 1) * HL]
+                                                                                                    for c in range(4)], **run("demo")}
+    ours, control = run("reference"), run("demo")
+    rep = PS.compare_chunk(dev, ours, w, control)
+    v = PS.verdict_chunk(rep)
+    assert v["pass"] and v["oracle_is_demo"] and v["kernel"] and v["control"] and rep["rows"] == rows
+    bad = {"res_out": ours["res_out"], "norm": [x.clone() for x in ours["norm"]]}
+    bad["norm"][2][5] = bad["norm"][2][6]
+    assert not PS.verdict_chunk(PS.compare_chunk(dev, bad, w, control))["kernel"]

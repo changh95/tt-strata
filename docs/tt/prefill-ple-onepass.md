@@ -153,3 +153,47 @@ whole pass, the same 67 programs as P 0's first run, and waited on its output.
   slab_check's (`warm_ours_ple`) runs our pass with both gammas on copies there and frees what it made, so the check builds ours where
   serving does. slab_check runs ours on a form only if it was warmed (`warmed` in the report; verdict_contract needs both forms).
   Our GR and QSA kernels are generic_op programs, which own no device memory.
+
+## 5. The chunk forms (`--prefill-ple every`, 2026-12-05)
+
+**Why.** With the one pass on the slabs, only the 32- and 128-row chunks (the prefill's chunks and padded tail) still run the demo's
+chunk pass, `ple.inject_rows`. Its gate (demo ttnn/ple.py:1417-1420) keeps key, query and their product in L1 interleaved, all three
+alive at once, as token-major `[1, rows, 4, 2560]` fp32 tensors whose branch dim pads to a tile. At 128 rows that is 3 x 41.9 MB, about
+1.1 MB per L1 bank over 110 banks; at 32 rows about 0.29 MB. decode2 measured that this 128-row multiply sets resident-mtp's persistent-L1
+edge (about 21.8 KB). The MoE balance's decode buffers want that edge wider.
+
+**What.**
+- **The demo patch** `tt/patches/p1-slab-ple/0002`: `QWEN38_SLAB_PLE_CHUNK=module:function` sends the PLE layer's 32- and 128-row chunk
+  injection (demo ttnn/layer.py forward_chunk_generic) to the function in place of `ple.inject_rows`. The function consumes the
+  residual rows, returns residual + delta and writes `rows_state.normalized`, as inject_rows does. The chunk's own history commit follows
+  unchanged: `commit_rows` with the selectors at 32 rows (the padded tail's committed count), `commit_rows_full` at 128. Slabs keep their
+  path.
+- **The function** is `slab.ple:inject_chunk`: the slab's one pass (`_one_pass`, branch-major, every intermediate in DRAM), then its
+  normalized rows permuted to token-major and copied into `rows_state.normalized`. The history is left alone. The gammas are the
+  reference's (GAMMA), as on the slabs, so a prompt's slab and chunk rows now agree (the demo's chunk pass gives every branch branch 0's
+  gamma, §1).
+- **The switch:** the engine's `--prefill-ple every` sets both variables (it needs the patch's 0002 in the demo tree; `slab` refuses an
+  environment that names a chunk function). INFO adds `prefill_ple_chunks`. `make_run_config --prefill-ple every` names its records
+  `-everyple`. It moves bits on the chunk forms, so it goes into a records round.
+- **Serving builds it where the demo builds its own:** the demo's warm passes run each chunk form before any capture
+  (warm_long_chunk, warm_chunk_body), so every program of ours exists before the captures (incident 2026-12-05's rule).
+
+**The check:** `slab_check.py ple --ple-chunks`. After the requests (no slab trace replays after it), it takes the last full slab's
+tapped inputs and runs the first 128 and the first 32 rows on fresh rows states of those sizes, with the slab's incoming history copied
+in:
+- the demo's chunk pass (inject_rows);
+- ours twice (`repeat_equal`);
+- the control (ours with the demo's gamma).
+Per chip, the output's delta and `rows_state.normalized` are compared against the float64 oracle (`ple_stats.compare_chunk` /
+`verdict_chunk`: oracle_is_demo, kernel, control, at the slab check's bounds; rounding reported). Both passes are timed per form
+(`verdict_ple_chunks`). The commit is the demo's own code reading the conv input rows, so the rows' check covers the history it writes.
+After the change lands, decode2 re-measures the L1 edge.
+
+**A tap reads the demo's pass, never ours (queue197).** The serving config now turns the PLE one pass on (`--prefill-ple slab`), so
+slab_check ple's tap, which wraps the demo's `_inject_ple_slab`, wrapped the method that hands the slab to our hook: its "demo" was ours
+(3.706 against 3.706 ms; 0.0069 from the reference oracle, 0.516 from the demo's), and oracle_is_demo failed by construction. Every
+engine mode of slab_check now puts its own component back on the demo's path before the engine starts (`slab_check.tap_engine`: moe and
+moe-cs `--prefill-moe demo` and the packed layout, qsa `--prefill-qsa demo`, gr `--prefill-gr demo`, ple `--prefill-ple demo`, and
+none of that component's drop-in variables); the other drop-ins stay as served. `test_no_tap_wraps_our_own_drop_in` runs each mode's
+environment through `engine_main.demo_environment` on the serving switches (the PLE on slab and on every).
+The chunk forms passed every verdict in that run: 128 rows ours 0.569 ms against the demo's 1.907, 32 rows 0.389 against 0.729.

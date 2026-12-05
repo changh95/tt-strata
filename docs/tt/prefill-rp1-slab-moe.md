@@ -894,6 +894,15 @@ same bytes as moe_compute's today: at 32 rows ~240 experts × 0.69 MB = 0.17 GB 
   records `-cs` (last); without them every replay is only reported. INFO adds `prefill_moe_chunks=on`.
 - **Not seen yet on the device:** the A' CBs (about 0.7 MB a core) beside the chunk forms' L1 tensors (the 32-row form's x, the shared
   partial). A clash raises at enqueue; it does not hang.
+- **One program per key, one per-core layout per program (queue195).** generic_op caches a program under a key made of each kernel's
+  source, core ranges, compile-time and named args, defines, its common-arg count and its count of per-core arg lists (RuntimeArgs'
+  outer size), its config, and the CBs and semaphores (ttnn/cpp/ttnn/operations/generic/device/generic_op_device_operation.cpp:52-131).
+  Each core's arg count is not in the key. Two forms whose programs share a key share one cached program, and the second's override
+  fails if a core's count differs ("Runtime args size mismatch", tt_metal/impl/experimental/blaze/named_kernel_args.cpp:243). A''s reader
+  took one arg per x-shard core (rows / 32), so the 1,024-row form hit the 2,048-row form's program (65 against 33 args) in queue195's
+  plumbing smoke. The fix pads those args to CS_X_SHARD_SLOTS = 64 for every form. The rule for any per-form kernel: per-core arg counts
+  fixed, or the count (the form) in the named args. `tt/tests/test_generic_op_keys.py` models the key and checks every serving form of
+  both drop-ins: no key with two per-core layouts. It catches queue195's case.
 - **The first device steps** (`probes/p1/cssmoke/cs-smoke.sh`, 0002 applied on tt-metal-p1 first):
   - **cs-plumb:** engine_smoke start, stop and quit on the serving config plus `--expert-layout column`, on the packed cache. The values
     are wrong by design (the CS kernels read the packed tensors), but every form warms, captures and replays: no program-cache miss after
@@ -902,6 +911,20 @@ same bytes as moe_compute's today: at 32 rows ~240 experts × 0.69 MB = 0.17 GB 
     (packed) runs one request with the MoE tap on both layers. Then routed_partial_cs runs on the tapped slab in three forms: 2,048 rows,
     its first 128, and its first 32 with x width-sharded in L1. Checked per form: D' word for word, the four chips' sum against the demo's
     packed partial, each chip's quarter and the sum against the float32 oracle on 32 tokens, and its time.
+- **Measured (queue196, a713776c; `probes/p1/cs-plumb`, `probes/p1/cs-real`):**
+  - **cs-plumb:** start, stop and quit ok. `prefill_moe=slab.moe:routed_partial_cs`, chunks on, 2,352 calls over the forms 32 / 128 /
+    512 / 1024 / 2048, 0 overflows, no clash, miss or fatal line. The replay fails, as it must: packed weights read through the CS path.
+  - **cs-real:** every form passes, D' equal and the oracle gate met. Layer 0: the four chips' sum 0.0027 from the oracle; mtp: 0.0047.
+  - **The demo's partial is 0.0605 from the same oracle** (RP1's run 2 measured 0.057-0.060 at layer 24, §12). It is the demo's
+    arithmetic, not the oracle's: ours, on the same tapped inputs and against the same oracle, is at 0.0027. moe_compute runs at its
+    defaults (§11.2): LoFi without a score compensation (about 0.010) and `fp32_dest_acc_en` False, so its running sums sit in a bf16
+    DEST. §11.2's model of those two gives 0.020-0.026; the rest of the measured 0.06 is not modelled (the demo's bf16 combine and
+    weighted reduce are the next suspects).
+  - **Time per layer (layer 0), D' to C:** 2,048 rows 2.09 ms, 128 rows 0.83 ms, 32 rows 0.48 ms. The demo's moe_compute alone takes
+    about 0.73 ms a call at 128 rows (the 2026-12-02 profile: 48 calls, 34.9 ms; `docs/tt/evidence/p1-prefill-profile-2026-12-02.json`),
+    plus its tilize and weighted reduce. At 32 rows it touches about a quarter of a chip's experts' bytes (about 60 of 128), an
+    estimated 0.4 ms at that rate. So the chunk forms stay near today's: about +0.1 ms a layer at 128 rows and +0.05-0.1 at 32,
+    within the margin of these rough numbers. A timed comparison would run the chain's own chunk instances' stream on the same rows.
 
 ### 20.6 The G2 timing probe (one slab_check run, about 25 min)
 

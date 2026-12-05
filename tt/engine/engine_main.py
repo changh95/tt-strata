@@ -43,6 +43,10 @@ DEMO_QSA_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py")
 # demo's hook (tt/patches/p1-slab-ple: ttnn/layer.py slab_ple_hook reads QWEN38_SLAB_PLE=module:function at each slab's PLE pass)
 SLAB_PLE_ENV = "QWEN38_SLAB_PLE"
 SLAB_PLE_ENTRY = "slab.ple:inject_slab"
+# --prefill-ple every: the 32- and 128-row chunk forms' PLE too, by tt/slab/ple.py inject_chunk through the demo's chunk hook
+# (tt/patches/p1-slab-ple 0002: ttnn/layer.py slab_ple_chunk_hook reads QWEN38_SLAB_PLE_CHUNK=module:function)
+SLAB_PLE_CHUNK_ENV = "QWEN38_SLAB_PLE_CHUNK"
+SLAB_PLE_CHUNK_ENTRY = "slab.ple:inject_chunk"
 DEMO_LAYER_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/layer.py")
 # --prefill-gr slab (P1 RP2a-1): every prefill slab's gated-residual read and write by tt-strata's kernels (tt/slab/gr.py HOOK) through the
 # demo's hook (tt/patches/p1-slab-gr: ttnn/gr.py slab_gr_hook reads QWEN38_SLAB_GR=module:object for a slab's rows)
@@ -104,9 +108,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the local sparse attention rows of every prefill slab's QSA layers: the demo's sparse_sdpa, or tt-strata's union-tile "
                         "kernel (tt/slab/qsa.py; P1 RP3a, docs/tt/prefill-rp3-qsa.md) through the demo's hook (needs tt/patches/p1-slab-qsa and "
                         "--prefill-slab)")
-    d.add_argument("--prefill-ple", choices=("demo", "slab"), default="demo",
+    d.add_argument("--prefill-ple", choices=("demo", "slab", "every"), default="demo",
                    help="the PLE layer's injection in every prefill slab: the demo's 128-row passes, or tt-strata's one pass (tt/slab/ple.py; "
-                        "docs/tt/prefill-ple-onepass.md) through the demo's hook (needs tt/patches/p1-slab-ple and --prefill-slab)")
+                        "docs/tt/prefill-ple-onepass.md) through the demo's hook (needs tt/patches/p1-slab-ple and --prefill-slab); every: "
+                        "the 32- and 128-row chunk forms too (its 0002), so no form keeps the demo's chunk gate and its L1 fp32 tensors")
     d.add_argument("--prefill-gr", choices=("demo", "slab"), default="demo",
                    help="the gated residual (hyper-connection read and write) of every prefill slab: the demo's chain, or tt-strata's kernels "
                         "(tt/slab/gr.py; P1 RP2a-1, docs/tt/prefill-rp2-gr.md §4) through the demo's hook (needs tt/patches/p1-slab-gr and "
@@ -232,7 +237,7 @@ def demo_environment(ns: argparse.Namespace) -> None:
         apply_slab_moe_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_qsa", "demo") == "slab":
         apply_slab_qsa_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
-    if getattr(ns, "prefill_ple", "demo") == "slab":
+    if getattr(ns, "prefill_ple", "demo") in ("slab", "every"):
         apply_slab_ple_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_gr", "demo") == "slab":
         apply_slab_gr_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
@@ -312,9 +317,21 @@ def _apply_slab_hook_env(environ, ns: argparse.Namespace, tt_metal: Path, *, fla
 
 
 def apply_slab_ple_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
-    """--prefill-ple slab: QWEN38_SLAB_PLE names tt/slab/ple.py's inject_slab (the demo's layer.py hook, tt/patches/p1-slab-ple)."""
+    """--prefill-ple slab: QWEN38_SLAB_PLE names tt/slab/ple.py's inject_slab (the demo's layer.py hook, tt/patches/p1-slab-ple). every:
+    also QWEN38_SLAB_PLE_CHUNK = its inject_chunk for the 32- and 128-row chunk forms (the patch's 0002 must be in the demo tree); slab
+    refuses an environment that names a chunk function."""
     _apply_slab_hook_env(environ, ns, tt_metal, flag="--prefill-ple", env=SLAB_PLE_ENV, entry=SLAB_PLE_ENTRY, demo_py=DEMO_LAYER_PY,
                          marker="def slab_ple_hook", patch="p1-slab-ple", what="the PLE injection")
+    every = getattr(ns, "prefill_ple", "slab") == "every"
+    have = environ.get(SLAB_PLE_CHUNK_ENV)
+    if have not in (None, "", SLAB_PLE_CHUNK_ENTRY if every else ""):
+        raise SystemExit(f"strata-tt-engine: --prefill-ple {ns.prefill_ple} {'sets' if every else 'leaves unset'} {SLAB_PLE_CHUNK_ENV}; "
+                         f"the environment holds {have!r}")
+    if every:
+        py = tt_metal / DEMO_LAYER_PY
+        if "def slab_ple_chunk_hook" not in (py.read_text() if py.is_file() else ""):
+            raise SystemExit(f"strata-tt-engine: --prefill-ple every needs the demo's chunk hook (tt/patches/p1-slab-ple 0002) in {tt_metal}")
+        environ[SLAB_PLE_CHUNK_ENV] = SLAB_PLE_CHUNK_ENTRY
 
 
 def apply_slab_gr_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:

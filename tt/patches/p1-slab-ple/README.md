@@ -15,12 +15,18 @@ Python only: no rebuild. Off by default.
 | Patch | What | Switch | Default |
 |---|---|---|---|
 | 0001 | The PLE layer's slab pass from an external function `fn(layer, residual_rows, prepared, rows_state)` (every slab form, padded or not), called in the warm passes and in the slab traces' captures (it may only enqueue device work); its result is checked (the residual rows' shape, BF16 TILE) and the residual rows are freed as the demo's path frees them. The function leaves `rows_state.history` holding the nine conv input rows ending at the slab's last committed row (a padded slab's through `rows_state.slab_pad` and `_commit_ple_padded_history`). The chunk, verify and decode forms never take it | `QWEN38_SLAB_PLE=module:function` | off (the demo's 128-row passes) |
+| 0002 | The PLE layer's 32- and 128-row chunk forms (the prefill's chunks and padded tail) from an external function `fn(layer, residual_rows, prepared, rows_state)`, in place of `ple.inject_rows`: it consumes the residual rows, returns residual + delta (checked: the residual rows' shape, BF16 TILE) and writes rows_state.normalized; the chunk's own history commit follows unchanged. Slabs keep their path | `QWEN38_SLAB_PLE_CHUNK=module:function` | off (the demo's chunk pass) |
 
 Users of the switch:
 - The serving drop-in, with its engine switch (`--prefill-ple slab` sets `QWEN38_SLAB_PLE=slab.ple:inject_slab`): with the serving
   change it shares with RP2a-1 (one records round).
 - `tt/tools/slab_check.py ple` does not need it: it wraps the demo's method in its own process and calls `slab.ple.inject_slab` on
   copies of the tapped inputs.
+
+0002 applies on the pinned tree as it is now (`git am <this dir>/0002-*.patch`; Python only, independent of p1-slab-moe's 0002). The
+engine's `--prefill-ple every` sets it to `slab.ple:inject_chunk` (docs/tt/prefill-ple-onepass.md §5). Its no-device test:
+`tests/test_slab_ple_chunk_hook_no_device.py` (6 tests: the switch; both chunk forms take it and then commit as before; without it
+inject_rows runs; a slab keeps its path; the returned rows are checked).
 
 No-device test: `tests/test_slab_ple_hook_no_device.py` (6 tests: the switch; the slab pass takes the hook with the layer, residual rows,
 prepared rows and rows state, and frees the residual rows unless they are returned; the returned rows' shape, dtype and layout are

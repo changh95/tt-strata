@@ -220,3 +220,39 @@ def test_moe_cs_verdict():
     rep["layers"]["0"]["forms"]["32"] = dict(form, dispatch={"equal": False})
     assert not G.verdict_cs(rep)["pass"]
     assert not G.verdict_cs({"layers": {}})["pass"] and not G.verdict_cs({"error": "x", "layers": rep["layers"]})["pass"]
+
+
+def test_moe_cs_engine_environment_passes_the_engines_checks(tmp_path, monkeypatch):
+    """moe-cs's engine (moe_cs_environment, then engine_main.demo_environment) on the serving config's switches: the tap stays the slabs'
+    only MoE hook and nothing refuses it; without moe_cs_environment's adjustment the engine refuses the tap (queue195's cs-real)."""
+    import argparse
+    import engine_main as E
+    import slab_check_cs as G
+    tree = os.environ.get("STRATA_TT_METAL")
+    if not tree:
+        pytest.skip("STRATA_TT_METAL names no patched tree (the demo hooks are read from it)")
+    serving = ["--serve", "--hardware-profile", "tt-quietbox-2", "--cache-root", str(tmp_path), "--decode", "resident-mtp",
+               "--prefill-slab", "2048,1024,512", "--prefill-moe", "slab", "--prefill-qsa", "slab", "--prefill-ple", "slab",
+               "--prefill-gr", "slab"]
+
+    def engine_ns():
+        ens = E.build_parser().parse_args(serving)
+        ens.resident_kcb_kb = 48                                  # (entry()'s default for resident-mtp)
+        return ens
+    monkeypatch.delitem(sys.modules, "ttnn", raising=False)
+    saved = list(sys.path)
+    try:
+        env = {"STRATA_TT_METAL": tree}
+        monkeypatch.setattr(E.os, "environ", env)
+        ens = engine_ns()
+        taps = G.moe_cs_environment(argparse.Namespace(cs_layers=[0, "mtp"], rows=2048), ens, env)
+        assert taps == [0, G.MTP_TAP_INDEX] and env["SLAB_TAP_LAYER"] == "0,48" and ens.prefill_moe == "demo"
+        E.demo_environment(ens)
+        assert env["QWEN38_SLAB_MOE"] == "slab.moe_tap:routed_partial" and "QWEN38_SLAB_MOE_CHUNKS" not in env
+        assert env["QWEN38_SLAB_QSA"] and env["QWEN38_SLAB_PLE"] and env["QWEN38_SLAB_GR"]   # the other drop-ins as served
+        env = {"STRATA_TT_METAL": tree, "QWEN38_SLAB_MOE": "slab.moe_tap:routed_partial"}
+        monkeypatch.setattr(E.os, "environ", env)
+        with pytest.raises(SystemExit, match="already holds"):
+            E.demo_environment(engine_ns())
+    finally:
+        sys.path[:] = saved

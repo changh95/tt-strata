@@ -116,13 +116,86 @@ def inject_slab(layer, residual_rows, prepared, rows_state):
     return inject_slab_with(layer, residual_rows, prepared, rows_state, GAMMA)
 
 
+def inject_chunk(layer, residual_rows, prepared, rows_state):
+    """The demo hook's function for the PLE layer's 32- and 128-row chunk forms (tt/patches/p1-slab-ple 0002,
+    `QWEN38_SLAB_PLE_CHUNK=slab.ple:inject_chunk`): the same one pass, branch-major, with the gammas per GAMMA. It consumes residual_rows
+    (as the demo's inject_rows does), returns residual + PLE delta and writes rows_state.normalized (token-major [1, rows, 4, 640], the
+    conv input rows); the history stays: the chunk's own commit (the demo's commit_rows_full at 128 rows, commit_rows with the selectors
+    at 32, demo ttnn/layer.py forward_chunk_generic) reads it after. Its gate never holds the token-major fp32 tensors the demo's chunk
+    gate keeps in L1 (demo ttnn/ple.py:1417-1420: three [1, rows, 4 -> 32, 2560] fp32 tensors, about 1.1 MB a bank at 128 rows)."""
+    return inject_chunk_with(layer, residual_rows, prepared, rows_state, GAMMA)
+
+
+def inject_chunk_with(layer, residual_rows, prepared, rows_state, gamma: str):
+    """inject_chunk with the gammas named ("demo": slab_check's control)."""
+    import ttnn
+    injected, normalized, bm = _one_pass(ttnn, layer, residual_rows, prepared, rows_state, gamma, "inject_chunk")
+    rows = int(residual_rows.shape[2])
+    token_major = ttnn.permute(normalized, (0, 2, 1, 3), memory_config=ttnn.DRAM_MEMORY_CONFIG)        # [1, rows, 4, 640]
+    ttnn.deallocate(normalized)
+    ttnn.copy(token_major, rows_state.normalized)
+    ttnn.deallocate(token_major)
+    ttnn.deallocate(residual_rows)
+    free_weights(ttnn, layer.ple, bm)
+    _note(rows, gamma)
+    return injected
+
+
+def _note(rows: int, gamma: str) -> None:
+    STATS["calls"] += 1
+    STATS["forms"] = sorted({*STATS["forms"], rows})
+    STATS["gammas"] = sorted({*STATS["gammas"], gamma})
+
+
 def inject_slab_with(layer, residual_rows, prepared, rows_state, gamma: str):
     """inject_slab with the gammas named ("reference" or "demo": slab_check's control)."""
     import ttnn
+    injected, normalized, bm = _one_pass(ttnn, layer, residual_rows, prepared, rows_state, gamma, "inject_slab")
+    from models.demos.blackhole.qwen38_flash_next.ttnn.slab_pad import active_pad
+    rows = int(residual_rows.shape[2])
+    dram = ttnn.DRAM_MEMORY_CONFIG
+
+    def free(*ts):
+        for t in ts:
+            if t is not None:
+                ttnn.deallocate(t)
+    # the commit: the 9 normalized rows ending at the last committed row, into the demo's token-major history
+    pad = active_pad(rows_state)
+    if pad is None:
+        tail = ttnn.slice(normalized, (0, 0, rows - 32, 0), (1, B, rows, HL), memory_config=dram)       # the last tile row
+        tail_tm = ttnn.permute(tail, (0, 2, 1, 3), memory_config=dram)                                    # [1, 32, 4, 640]
+        free(tail)
+        last = ttnn.slice(tail_tm, (0, 32 - HISTORY, 0, 0), (1, 32, B, HL), memory_config=dram)
+        free(tail_tm)
+        ttnn.copy(last, rows_state.history)
+        free(last)
+    else:
+        kept = None
+        for i, pick in enumerate(pad.ple_block_pick):
+            block = ttnn.slice(normalized, (0, 0, i * BLOCK, 0), (1, B, (i + 1) * BLOCK, HL), memory_config=dram)
+            term = ttnn.multiply(block, pick, memory_config=dram)
+            free(block)
+            if kept is None:
+                kept = term
+            else:
+                summed = ttnn.add(kept, term, memory_config=dram)
+                free(kept, term)
+                kept = summed
+        kept_tm = ttnn.permute(kept, (0, 2, 1, 3), memory_config=dram)                                  # [1, 128, 4, 640]
+        free(kept)
+        layer._commit_ple_padded_history(kept_tm, pad, rows_state)                                     # frees kept_tm
+    free(normalized)
+    free_weights(ttnn, layer.ple, bm)
+    _note(rows, gamma)
+    return injected
+
+
+def _one_pass(ttnn, layer, residual_rows, prepared, rows_state, gamma: str, name: str):
+    """The pass up to the injection: returns (residual + delta, the normalized conv input rows [1, 4, rows, 640] BF16 branch-major, the
+    branch-major weights to free). residual_rows and rows_state.history are only read."""
     graph = getattr(ttnn, "graph", None)
     if graph is not None and graph.is_graph_capture_active():
-        raise RuntimeError("slab.ple.inject_slab under a graph capture: its buffers would not be real")
-    from models.demos.blackhole.qwen38_flash_next.ttnn.slab_pad import active_pad
+        raise RuntimeError(f"slab.ple.{name} under a graph capture: its buffers would not be real")
     if gamma not in GAMMAS:
         raise ValueError(f"slab.ple: gamma {gamma!r} is not one of {GAMMAS}")
     ple = layer.ple
@@ -207,34 +280,4 @@ def inject_slab_with(layer, residual_rows, prepared, rows_state, gamma: str):
     injected = ttnn.add(residual_rows, delta, memory_config=dram)
     free(delta)
     injected.update_tensor_topology(residual_rows.tensor_topology())
-    # the commit: the 9 normalized rows ending at the last committed row, into the demo's token-major history
-    pad = active_pad(rows_state)
-    if pad is None:
-        tail = ttnn.slice(normalized, (0, 0, rows - 32, 0), (1, B, rows, HL), memory_config=dram)       # the last tile row
-        tail_tm = ttnn.permute(tail, (0, 2, 1, 3), memory_config=dram)                                    # [1, 32, 4, 640]
-        free(tail)
-        last = ttnn.slice(tail_tm, (0, 32 - HISTORY, 0, 0), (1, 32, B, HL), memory_config=dram)
-        free(tail_tm)
-        ttnn.copy(last, rows_state.history)
-        free(last)
-    else:
-        kept = None
-        for i, pick in enumerate(pad.ple_block_pick):
-            block = ttnn.slice(normalized, (0, 0, i * BLOCK, 0), (1, B, (i + 1) * BLOCK, HL), memory_config=dram)
-            term = ttnn.multiply(block, pick, memory_config=dram)
-            free(block)
-            if kept is None:
-                kept = term
-            else:
-                summed = ttnn.add(kept, term, memory_config=dram)
-                free(kept, term)
-                kept = summed
-        kept_tm = ttnn.permute(kept, (0, 2, 1, 3), memory_config=dram)                                  # [1, 128, 4, 640]
-        free(kept)
-        layer._commit_ple_padded_history(kept_tm, pad, rows_state)                                     # frees kept_tm
-    free(normalized)
-    free_weights(ttnn, ple, bm)
-    STATS["calls"] += 1
-    STATS["forms"] = sorted({*STATS["forms"], rows})
-    STATS["gammas"] = sorted({*STATS["gammas"], gamma})
-    return injected
+    return injected, normalized, bm

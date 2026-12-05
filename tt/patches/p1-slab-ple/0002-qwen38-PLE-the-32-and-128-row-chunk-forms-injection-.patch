@@ -1,0 +1,207 @@
+From 1ea52d6bc377794937074142733276d97763a13e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 5 Dec 2026 22:17:29 +0900
+Subject: [PATCH] qwen38 PLE: the 32- and 128-row chunk forms' injection from
+ an external function (QWEN38_SLAB_PLE_CHUNK=module:function), opt-in
+
+The PLE one pass on the chunk forms (tt-strata docs/tt/prefill-ple-onepass.md): with the variable set, the PLE layer's 32- and 128-row
+chunks (the prefill's chunks and padded tail) take their injection from the named function instead of ple.inject_rows, whose gate keeps
+three token-major [rows, 4 -> 32, 2560] fp32 tensors in L1. The function consumes the residual rows, returns residual + delta (checked:
+[1, 4, rows, 640] BF16 TILE) and writes rows_state.normalized as inject_rows does; the chunk's own history commit (the selectors' at 32
+rows, the full one at 128) follows unchanged. Slabs keep their own path (QWEN38_SLAB_PLE or the demo's 128-row passes). Off by default:
+without the variable nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../test_slab_ple_chunk_hook_no_device.py     | 112 ++++++++++++++++++
+ .../blackhole/qwen38_flash_next/ttnn/layer.py |  41 ++++++-
+ 2 files changed, 152 insertions(+), 1 deletion(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_slab_ple_chunk_hook_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_slab_ple_chunk_hook_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_ple_chunk_hook_no_device.py
+new file mode 100644
+index 0000000..899c999
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_ple_chunk_hook_no_device.py
+@@ -0,0 +1,112 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The PLE chunk forms' hook (``QWEN38_SLAB_PLE_CHUNK=module:function``) without a device: the switch; that a 32- and a 128-row chunk
++of the PLE layer take it with the layer, residual rows, prepared rows and rows state, and then run their own history commit unchanged
++(the selectors' at 32 rows, the full one at 128); the contract it checks on the returned rows; that without it inject_rows runs; and
++that a slab still takes the slab path."""
++
++from __future__ import annotations
++
++import sys
++import types
++from types import SimpleNamespace
++
++import pytest
++
++import ttnn
++
++from models.demos.blackhole.qwen38_flash_next.ttnn import layer as layer_module
++
++HOOK = "fake_slab_ple_chunk:inject_chunk"
++
++
++class _Stop(Exception):
++    """Raised by the attention GR read: the chunk's PLE step is done by then."""
++
++
++def _tensor(shape, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, name="t"):
++    return SimpleNamespace(shape=shape, padded_shape=shape, dtype=dtype, layout=layout, name=name)
++
++
++def _install(monkeypatch, fn):
++    name, _, attr = HOOK.partition(":")
++    module = types.ModuleType(name)
++    setattr(module, attr, fn)
++    monkeypatch.setitem(sys.modules, name, module)
++    monkeypatch.setenv(layer_module.SLAB_PLE_CHUNK_ENV, HOOK)
++    monkeypatch.setattr(layer_module, "_SLAB_PLE_HOOKS", {})
++
++
++def _layer(calls):
++    layer = object.__new__(layer_module.Qwen38TTNNDecoderLayer)
++    layer.ple = SimpleNamespace(
++        inject_rows=lambda r, p, s: calls.append(("inject_rows", r.name)) or _tensor(r.shape, name="demo-injected"),
++        commit_rows_full=lambda s: calls.append(("commit_full", s)),
++        commit_rows=lambda s, sel: calls.append(("commit", s, sel)),
++    )
++    layer._validate_residual_rows = lambda *a, **k: None
++    layer._validate_generic_state = lambda *a, **k: None
++    layer._validate_chunk_state = lambda *a, **k: None
++    layer._inject_ple_slab = lambda r, p, s: calls.append(("slab", r.name)) or r
++
++    def read_rows(residual):
++        calls.append(("read_rows", residual.name))
++        raise _Stop
++    layer.attention_gr = SimpleNamespace(read_rows=read_rows)
++    return layer
++
++
++def _chunk(layer, rows, selectors):
++    generic = SimpleNamespace(ple=SimpleNamespace(token_context=(1, 2)))
++    chunk_state = SimpleNamespace(rows=rows, ple="rows_state")
++    with pytest.raises(_Stop):
++        layer.forward_chunk_generic(_tensor((1, 4, rows, 640), name="residual"), generic, chunk_state, prepared_ple_rows="prepared",
++                                    rope_rows=None, qsa_chunk=None, qsa_chunk_constants=None, selectors=selectors)
++    assert generic.ple.token_context is None
++
++
++def test_the_switch(monkeypatch):
++    monkeypatch.delenv(layer_module.SLAB_PLE_CHUNK_ENV, raising=False)
++    monkeypatch.setattr(layer_module, "_SLAB_PLE_HOOKS", {})
++    assert layer_module.slab_ple_chunk_hook() is None
++    monkeypatch.setenv(layer_module.SLAB_PLE_CHUNK_ENV, "no_colon")
++    with pytest.raises(ValueError, match=layer_module.SLAB_PLE_CHUNK_ENV):
++        layer_module.slab_ple_chunk_hook()
++    fn = lambda *a: None  # noqa: E731
++    _install(monkeypatch, fn)
++    assert layer_module.slab_ple_chunk_hook() is fn and layer_module.slab_ple_hook({}) is None
++
++
++def test_both_chunk_forms_take_the_hook_then_commit_as_before(monkeypatch):
++    calls = []
++
++    def fn(layer, residual_rows, prepared, rows_state):
++        calls.append(("hook", residual_rows.name, prepared, rows_state))
++        return _tensor(residual_rows.shape, name="injected")
++    _install(monkeypatch, fn)
++    layer = _layer(calls)
++    _chunk(layer, 32, "selectors")
++    assert calls == [("hook", "residual", "prepared", "rows_state"), ("commit", "rows_state", "selectors"), ("read_rows", "injected")]
++    calls.clear()
++    _chunk(layer, 128, None)
++    assert calls == [("hook", "residual", "prepared", "rows_state"), ("commit_full", "rows_state"), ("read_rows", "injected")]
++    calls.clear()
++    _chunk(layer, 2048, None)                                     # a slab: its own path (QWEN38_SLAB_PLE or the demo's passes)
++    assert calls == [("slab", "residual"), ("read_rows", "residual")]
++
++
++def test_without_the_switch_inject_rows_runs(monkeypatch):
++    monkeypatch.delenv(layer_module.SLAB_PLE_CHUNK_ENV, raising=False)
++    monkeypatch.setattr(layer_module, "_SLAB_PLE_HOOKS", {})
++    calls = []
++    _chunk(_layer(calls), 32, "selectors")
++    assert calls == [("inject_rows", "residual"), ("commit", "rows_state", "selectors"), ("read_rows", "demo-injected")]
++
++
++@pytest.mark.parametrize("bad", [_tensor((1, 4, 64, 640)), _tensor((1, 4, 32, 640), dtype=ttnn.float32),
++                                 _tensor((1, 4, 32, 640), layout=ttnn.ROW_MAJOR_LAYOUT)])
++def test_the_returned_rows_are_checked(monkeypatch, bad):
++    _install(monkeypatch, lambda layer, r, p, s: bad)
++    with pytest.raises(RuntimeError, match=layer_module.SLAB_PLE_CHUNK_ENV):
++        _chunk(_layer([]), 32, "selectors")
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py b/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py
+index a9b93ab..009894f 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/layer.py
+@@ -103,6 +103,29 @@ def slab_ple_hook(environ=os.environ):
+             raise ValueError(f"{SLAB_PLE_ENV} must be module:function, got {spec!r}")
+         _SLAB_PLE_HOOKS[spec] = getattr(importlib.import_module(module), name)
+     return _SLAB_PLE_HOOKS[spec]
++
++
++# QWEN38_SLAB_PLE_CHUNK=module:function (opt-in): the PLE layer's 32- and 128-row chunk forms (the prefill's chunks and padded tail) take
++# their injection from an external function instead of ple.inject_rows. The function is called as `fn(layer, residual_rows, prepared,
++# rows_state)` in the warm passes and while the chunk traces are captured, so it may only enqueue device work. It consumes residual_rows
++# (as inject_rows does), returns residual + PLE delta, [1, 4, rows, 640] BF16 TILE, and writes rows_state.normalized (the pass's conv
++# input rows, token-major [1, rows, 4, 640]) as inject_rows does; it leaves rows_state.history alone: the chunk's own history commit
++# (commit_rows_full at 128 rows, commit_rows with the selectors at 32) follows unchanged.
++SLAB_PLE_CHUNK_ENV = "QWEN38_SLAB_PLE_CHUNK"
++
++
++def slab_ple_chunk_hook(environ=os.environ):
++    """The function QWEN38_SLAB_PLE_CHUNK names (imported once), or None when it is unset or empty."""
++
++    spec = environ.get(SLAB_PLE_CHUNK_ENV, "")
++    if not spec:
++        return None
++    if spec not in _SLAB_PLE_HOOKS:
++        module, sep, name = spec.partition(":")
++        if not sep or not module or not name:
++            raise ValueError(f"{SLAB_PLE_CHUNK_ENV} must be module:function, got {spec!r}")
++        _SLAB_PLE_HOOKS[spec] = getattr(importlib.import_module(module), name)
++    return _SLAB_PLE_HOOKS[spec]
+ VOCAB_SIZE = 248320
+ 
+ 
+@@ -1402,6 +1425,18 @@ class Qwen38TTNNDecoderLayer:
+             _deallocate_unique(residual_rows)
+         return injected
+ 
++    def _inject_ple_chunk_hook(self, hook, residual_rows, prepared, rows_state):
++        """A chunk form's PLE injection from the QWEN38_SLAB_PLE_CHUNK function: its result checked (the residual rows' shape, BF16
++        TILE); the function consumed the residual rows, as inject_rows does."""
++
++        expected = _shape(residual_rows)
++        injected = hook(self, residual_rows, prepared, rows_state)
++        if _shape(injected) != expected or injected.dtype != ttnn.bfloat16 or injected.layout != ttnn.TILE_LAYOUT:
++            raise RuntimeError(
++                f"{SLAB_PLE_CHUNK_ENV} returned {injected.layout} {injected.dtype} {_shape(injected)}, expected BF16 TILE {expected}"
++            )
++        return injected
++
+     def _commit_ple_padded_history(self, kept, pad, rows_state) -> None:
+         """A padded slab's PLE history: the nine conv input rows ending at its last committed row, which ends its
+         block at one of the 32-aligned offsets; the offset's slice picked by the host-written one-hot scalars (exact),
+@@ -1468,7 +1503,11 @@ class Qwen38TTNNDecoderLayer:
+             if is_slab_rows(rows):
+                 residual = self._inject_ple_slab(residual_rows, prepared_ple_rows, chunk_state.ple)
+             else:
+-                residual = self.ple.inject_rows(residual_rows, prepared_ple_rows, chunk_state.ple)
++                chunk_hook = slab_ple_chunk_hook()
++                if chunk_hook is not None:
++                    residual = self._inject_ple_chunk_hook(chunk_hook, residual_rows, prepared_ple_rows, chunk_state.ple)
++                else:
++                    residual = self.ple.inject_rows(residual_rows, prepared_ple_rows, chunk_state.ple)
+                 if selectors is None:
+                     self.ple.commit_rows_full(chunk_state.ple)
+                 else:
+-- 
+2.43.0
+

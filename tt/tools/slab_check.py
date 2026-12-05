@@ -9,7 +9,7 @@
                             [--qsa-qh 6] [--qsa-skt 4] [--qsa-also 3:4,6:2] [-- ENGINE OPTIONS]
     slab_check.py qsa-synthetic --out OUT.json [--qsa-qh 6] [--qsa-skt 4] [--qsa-also ...] [--qsa-far 12288] [-- ENGINE OPTIONS]
     slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--gr-programs] [--gr-variant K=V,...] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
-    slab_check.py ple       --out OUT.json [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [-- ENGINE OPTIONS]
+    slab_check.py ple       --out OUT.json [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [--ple-chunks] [-- ENGINE OPTIONS]
     slab_check.py cs-g2     --out OUT.json [--rows 2048] [--hot 600] [--reps 10] [--no-cs-variants] [-- ENGINE OPTIONS]   (tt/tools/slab_check_cs.py)
     slab_check.py moe-cs    --out OUT.json [--cs-layers 0,mtp] [--cs-root DIR] [--cs-oracle-tokens 32] [--reps 10] [-- ENGINE OPTIONS]
 
@@ -857,11 +857,48 @@ def run_synthetic(ns, ens, log) -> dict:
 
 
 # ---- the real layer through the engine ------------------------------------------------------------------------------------------------
+# What each engine mode taps, as (the engine's switch, the variables of our drop-in it must not set). A tap reads the demo's own pass:
+# with the serving config's switch on, the tapped pass would be ours (queue197: ple's "demo" was our inject_slab; queue195: moe-cs's tap
+# was refused against --prefill-moe slab). So each mode puts its own component back on the demo's path; the others stay as served.
+TAPPED = {"moe": ("prefill_moe", ("QWEN38_SLAB_MOE_CHUNKS",)), "moe-cs": ("prefill_moe", ("QWEN38_SLAB_MOE_CHUNKS",)),
+          "qsa": ("prefill_qsa", ()), "gr": ("prefill_gr", ("QWEN38_SLAB_GR",)),
+          "ple": ("prefill_ple", ("QWEN38_SLAB_PLE", "QWEN38_SLAB_PLE_CHUNK"))}
+
+
+def tap_engine(mode: str, ens, environ=os.environ) -> dict:
+    """The engine namespace for a mode that taps: its component's switch "demo" (the MoE also back on the packed layout), and none of
+    our drop-in's variables for it in the environment. Returns what it changed, for the report."""
+    switch, variables = TAPPED[mode]
+    changed = {switch: getattr(ens, switch, "demo")}
+    setattr(ens, switch, "demo")
+    if switch == "prefill_moe":
+        changed["expert_layout"] = getattr(ens, "expert_layout", "packed")
+        ens.expert_layout = "packed"
+    for v in variables:
+        if environ.pop(v, None) is not None:
+            changed[v] = "unset"
+    return changed
+
+
+def tap_environment(mode: str, ns, ens, environ=os.environ) -> dict:
+    """Each engine mode's environment for its tap, before engine_main.demo_environment: the tap's variables and tap_engine."""
+    if mode == "moe":
+        environ["QWEN38_SLAB_MOE"] = "slab.moe_tap:routed_partial"
+        environ["SLAB_TAP_LAYER"] = str(ns.layer)
+    elif mode == "qsa":
+        environ["QWEN38_SLAB_QSA"] = "slab.qsa_tap:attention_rows"
+        environ["SLAB_TAP_QSA_LAYER"] = str(ns.qsa_layer)
+    elif mode == "gr":
+        environ["SLAB_TAP_GR_LAYERS"] = ",".join(str(x) for x in ns.gr_layers)
+    elif mode != "ple":
+        raise ValueError(f"no tap for mode {mode!r}")
+    environ["SLAB_TAP_ROWS"] = str(ns.rows)
+    return tap_engine(mode, ens, environ)
+
+
 def run_moe(ns, ens, log) -> dict:
     import torch
-    os.environ["QWEN38_SLAB_MOE"] = "slab.moe_tap:routed_partial"
-    os.environ["SLAB_TAP_LAYER"] = str(ns.layer)
-    os.environ["SLAB_TAP_ROWS"] = str(ns.rows)
+    served = tap_environment("moe", ns, ens)
     import engine_main as M
     M.pin_cpus(ens)
     M.demo_environment(ens)
@@ -870,7 +907,7 @@ def run_moe(ns, ens, log) -> dict:
     by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
     ids = by_name[ns.prompt_name]["ids"]
     report: dict = {"mode": "moe", "layer": ns.layer, "prompt": ns.prompt_name, "prompt_tokens": len(ids), "rows": ns.rows,
-                    "fidelity": ns.fidelity, "engine_args": ns.engine_argv}
+                    "fidelity": ns.fidelity, "engine_args": ns.engine_argv, "tap_engine": served}
     backend = DemoBackend(ens)
     t_open = time.monotonic()
     try:
@@ -1037,12 +1074,11 @@ def run_gr(ns, ens, log) -> dict:
     slab of --prompt-name), each followed by the tap's read and the CPU analysis against the float64 oracle (tt/slab/gr_stats.py).
     The tap is installed after the engine's environment check (it refuses an earlier ttnn import) and before the warm passes, as
     tt/tools/decode_profile.py installs its labels."""
-    os.environ["SLAB_TAP_GR_LAYERS"] = ",".join(str(x) for x in ns.gr_layers)
+    served = tap_environment("gr", ns, ens)
     from slab import gr as _gr_mod
     variant = dict(getattr(ns, "gr_variant", None) or {})
     for key, value in variant.items():                       # (the switches that move bits: ours, its warm and its timing alike)
         setattr(_gr_mod, key, value)
-    os.environ["SLAB_TAP_ROWS"] = str(ns.rows)
     import importlib
     import engine_main as M
     M.pin_cpus(ens)
@@ -1069,6 +1105,7 @@ def run_gr(ns, ens, log) -> dict:
     by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
     prompts = [("p0", by_name[ns.p0_prompt_name]["ids"][: ns.p0_tokens]), ("last", by_name[ns.prompt_name]["ids"])]
     report: dict = {"mode": "gr", "layers": list(ns.gr_layers), "rows": ns.rows, "engine_args": ns.engine_argv, "variant": variant,
+                    "tap_engine": served,
                     "prompts": {name: {"tokens": len(ids)} for name, ids in prompts}}
 
     class Hk:
@@ -1380,7 +1417,7 @@ def run_ple(ns, ens, log) -> dict:
     requests, each followed per slab form (full, padded) by the tap's read, our one-pass (tt/slab/ple.py) on copies of the same inputs
     (twice, then timed next to the demo's own pass on the same copies) and the CPU analysis (tt/slab/ple_stats.py). The tap goes in
     after the engine's environment check, as in `gr`."""
-    os.environ["SLAB_TAP_ROWS"] = str(ns.rows)
+    served = tap_environment("ple", ns, ens)
     import importlib
     import engine_main as M
     M.pin_cpus(ens)
@@ -1403,7 +1440,7 @@ def run_ple(ns, ens, log) -> dict:
     engine_demo.DeviceRuntime._check_env = check_env_then_tap
     by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
     prompts = [("p0", by_name[ns.p0_prompt_name]["ids"][: ns.p0_tokens]), ("last", by_name[ns.prompt_name]["ids"])]
-    report: dict = {"mode": "ple", "rows": ns.rows, "engine_args": ns.engine_argv,
+    report: dict = {"mode": "ple", "rows": ns.rows, "engine_args": ns.engine_argv, "tap_engine": served,
                     "prompts": {name: {"tokens": len(ids)} for name, ids in prompts}}
 
     class Hk:
@@ -1461,6 +1498,20 @@ def run_ple(ns, ens, log) -> dict:
                 report[name][form] = rec
                 del dev, ours, again, control
                 log(json.dumps({name: {form: ple_summary(rec)}}))
+        if ns.ple_chunks:                                        # after the last request: no slab trace replays after these builds
+            entry = tap_mod.TAP.get("full", {})
+            if not all(n in entry for n in tap_mod.NAMES):
+                report["chunks"] = {"missing": True}
+            else:
+                with guard.allowed():
+                    if w is None:
+                        w = PS.full_weights(read_ple_weights(ttnn, entry["layer"].ple))
+                    report["chunks"] = check_ple_chunks(ttnn, chain.mesh, entry, w, ns.reps, log, guard)
+            chunk_recs = {k: v for k, v in report["chunks"].items() if isinstance(v, dict) and "verdict" in v}
+            report["verdict_ple_chunks"] = {"pass": set(chunk_recs) == {str(r) for r in PLE_CHUNK_ROWS}
+                                            and all(v["verdict"]["pass"] and v["repeat_equal"] for v in chunk_recs.values()),
+                                            "forms": sorted(chunk_recs)}
+            log(json.dumps({"chunks": {k: ple_chunk_summary(v) for k, v in chunk_recs.items()}}))
         report["tap"] = {f: {"calls": v.get("calls")} for f, v in tap_mod.TAP.items()}
         recs = [report[n][f] for n, _ in prompts for f in ("full", "padded") if not report[n][f].get("missing")]
         forms = {f for n, _ in prompts for f in ("full", "padded") if not report[n][f].get("missing")}
@@ -1482,6 +1533,92 @@ def run_ple(ns, ens, log) -> dict:
         tap_mod.uninstall()
         report["close_errors"] = backend.close()
     return report
+
+
+PLE_CHUNK_ROWS = (128, 32)            # the PLE layer's chunk forms (tt/slab/ple.py inject_chunk, --prefill-ple every)
+
+
+def check_ple_chunks(ttnn, mesh, entry: dict, w: dict, reps: int, log, guard) -> dict:
+    """The chunk forms on real inputs: the first 128 and 32 rows of a tapped full slab (its residual rows, prepared rows and incoming
+    history). Per form, each on fresh rows states of the form's rows (the history copied in): the demo's chunk pass (ple.inject_rows),
+    ours (tt/slab/ple.py inject_chunk_with, the reference's gammas; twice: repeat_equal) and the control (ours with the demo's gamma);
+    per chip the output and rows_state.normalized (the conv input rows the chunk's own commit reads) against the float64 oracle
+    (ple_stats.compare_chunk / verdict_chunk); both passes timed (ms, each call on a clone of the residual rows, which both consume)."""
+    import types
+    from slab import ple as P
+    from slab import ple_stats as PS
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    layer = entry["layer"]
+    Prepared = importlib.import_module(f"{PKG}.ttnn.ple").Qwen38TTNNPLERowsPreparedInput
+
+    def chips(t, first=True):
+        return [ttnn.to_torch(d).float()[0] if first else ttnn.to_torch(d).float() for d in ttnn.get_device_tensors(t)]
+    out: dict = {}
+    for rows in PLE_CHUNK_ROWS:
+        res = ttnn.slice(entry["res_in"], (0, 0, 0, 0), (1, 4, rows, 640), memory_config=dram)
+        res.update_tensor_topology(entry["res_in"].tensor_topology())
+        emb = ttnn.slice(entry["emb"], (0, 0, 0, 0), (1, 1, rows, 640), memory_config=dram)
+        emb.update_tensor_topology(entry["emb"].tensor_topology())
+        made: list = []
+        prep = None
+
+        def state():
+            s = layer.ple.allocate_rows_state(rows)
+            ttnn.copy(entry["hist_in"], s.history)
+            made.append(s)
+            return s
+
+        def clone(t):
+            c = ttnn.clone(t, memory_config=dram)
+            c.update_tensor_topology(t.tensor_topology())
+            return c
+        try:
+            prep = Prepared(clone(emb), (), ())
+            ours_prep = types.SimpleNamespace(embedding_rows=prep.embedding_rows)
+            runs = {}
+            for name, call in (("demo", lambda s: layer.ple.inject_rows(clone(res), prep, s)),
+                               ("ours", lambda s: P.inject_chunk_with(layer, clone(res), ours_prep, s, P.GAMMA)),
+                               ("again", lambda s: P.inject_chunk_with(layer, clone(res), ours_prep, s, P.GAMMA)),
+                               ("control", lambda s: P.inject_chunk_with(layer, clone(res), ours_prep, s, "demo"))):
+                s = state()
+                with bounded(f"the {name} PLE chunk pass on {rows} rows (first run)", STEP_BUDGET_S, log):
+                    o = call(s)
+                    ttnn.synchronize_device(mesh)
+                runs[name] = {"res_out": chips(o), "norm": chips(s.normalized)}
+                ttnn.deallocate(o)
+            dev = {"res_in": [x[:, :rows] for x in chips(entry["res_in"])], "emb": [x[0][:rows] for x in chips(entry["emb"])],
+                   "hist_in": chips(entry["hist_in"]), **runs["demo"]}
+            rec = PS.compare_chunk(dev, runs["ours"], w, runs["control"])
+            rec["verdict"] = PS.verdict_chunk(rec)
+            rec["repeat_equal"] = all(bool((a == b).all()) for k in ("res_out", "norm") for a, b in zip(runs["ours"][k], runs["again"][k]))
+            rec["ms"] = {}
+            for name, call in (("ours", lambda s: P.inject_chunk(layer, clone(res), ours_prep, s)),
+                               ("demo", lambda s: layer.ple.inject_rows(clone(res), prep, s))):
+                s = state()
+                keep: list = []
+                rec["ms"][name] = time_trace(ttnn, mesh, lambda s=s, call=call: call(s), reps, keep, log,
+                                             f"the {name} PLE chunk pass on {rows} rows, timed", guard)
+                for t in keep:
+                    ttnn.deallocate(t)
+            out[str(rows)] = rec
+        finally:
+            for s in made:
+                s.deallocate()
+            ttnn.deallocate(res)
+            ttnn.deallocate(emb)
+            if prep is not None and prep.active:
+                prep.release()
+    return out
+
+
+def ple_chunk_summary(rec: dict) -> dict:
+    def w(chips):
+        ok = [c for c in chips if c.get("finite")]
+        return (min(c["pcc"] for c in ok), max(c["rel"] for c in ok)) if ok and len(ok) == len(chips) else None
+    return {"verdict": rec["verdict"], "repeat": rec.get("repeat_equal"), "ms": rec.get("ms"),
+            "ours_delta": w(rec["ours"]["delta_vs_oracle"]), "ours_norm": w(rec["ours"]["norm_vs_oracle"]),
+            "demo_delta": w(rec["demo"]["delta_vs_oracle"]), "demo_norm": w(rec["demo"]["norm_vs_oracle"]),
+            "control_delta": w(rec["control"]["delta_vs_oracle"]) if "control" in rec else None}
 
 
 def read_ple_tap(ttnn, entry: dict, form: str) -> dict:
@@ -1710,9 +1847,7 @@ def run_qsa(ns, ens, log) -> dict:
     device's own inputs (the baseline of the accuracy gate). Without --tap-only also our kernel (tt/slab/qsa.py) on the same tapped
     inputs: run twice (bit-equal), per chip against the oracle and the demo (verdict_vs_demo, verdict_accuracy as RP1's, verdict_vs_oracle),
     and both timed in traces (MissGuard as `moe`)."""
-    os.environ["QWEN38_SLAB_QSA"] = "slab.qsa_tap:attention_rows"
-    os.environ["SLAB_TAP_QSA_LAYER"] = str(ns.qsa_layer)
-    os.environ["SLAB_TAP_ROWS"] = str(ns.rows)
+    served = tap_environment("qsa", ns, ens)
     import engine_main as M
     M.pin_cpus(ens)
     M.demo_environment(ens)
@@ -1720,7 +1855,7 @@ def run_qsa(ns, ens, log) -> dict:
     from engine_demo import DemoBackend
     by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
     prompts = [("p0", by_name[ns.p0_prompt_name]["ids"][: ns.p0_tokens]), ("last", by_name[ns.prompt_name]["ids"])]
-    report: dict = {"mode": "qsa", "layer": ns.qsa_layer, "rows": ns.rows, "engine_args": ns.engine_argv,
+    report: dict = {"mode": "qsa", "layer": ns.qsa_layer, "rows": ns.rows, "engine_args": ns.engine_argv, "tap_engine": served,
                     "prompts": {name: {"tokens": len(ids)} for name, ids in prompts}}
 
     class Hk:
@@ -2223,6 +2358,9 @@ def main(argv: list[str]) -> int:
                          "math, 8 one chunk an item, 16 no marking, 32 no mask add, 64 no tilize, 128 no matmuls), e.g. 8,24,6,4,3,32,64,128")
     ap.add_argument("--no-oracle", action="store_true", help="moe: skip the float32 oracle and the model (reads back the layer's experts)")
     ap.add_argument("--also-mt-a", default="4", help="moe: other --mt-a values to check against the demo and time after the main check")
+    ap.add_argument("--ple-chunks", action="store_true",
+                    help="ple: after the requests, the chunk forms (128 and 32 rows) of the PLE one pass on the last full slab's first rows: "
+                         "ours (inject_chunk), the demo's chunk pass and the control against the oracle, and both timed")
     ap.add_argument("--cs-layers", type=gr_layers, default=gr_layers("0,mtp"),
                     help="moe-cs: the layers whose slab MoE the tap keeps and the column-split drop-in reruns on their column-split tensors "
                          "(0..47, mtp)")
@@ -2300,6 +2438,7 @@ def main(argv: list[str]) -> int:
                                           "verdict_kernel", "verdict_kernels_lowfi", "verdict_l1_query", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr",
                                           "verdict_layouts", "verdict_projections", "verdict_speed", "warmed", "ours", "summary", "verdict_g2", "verdict_variants", "verdict_cs",
+                                          "verdict_ple_chunks",
                                           "sums_vs_oracle", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)

@@ -35,7 +35,8 @@ with the patch, else the line (`--fabric line` writes no switch: the engine's de
 kernels, docs/tt/prefill-rp2-gr.md §4), each off by default: their records add `-slabple` / `-slabgr` before the fabric's `-ring`. Their
 defaults are decided together, after the MoE's, the QSA's and the fabric's: the first of (both, PLE alone, GR alone) whose own records
 exist, else neither. With either on, the replay takes the combination's own records (required) when made, else the ring's, the QSA's or
-the MoE's path's, only reported.
+the MoE's path's, only reported. `--prefill-ple every` (only when given): the one pass on the 32- and 128-row chunk forms too (the demo
+patch's 0002); its records add `-everyple` where slab's add `-slabple`.
 `--expert-layout column` (the MoE balance, docs/tt/moe-balance-plan.md; off by default): the column-split expert layout. So far its prefill
 side: every prefill form of 32 rows or more takes the column-split slab MoE (needs --prefill-moe slab, which it then defaults to, and the
 resident decode, since the demo's own decode would run moe_compute on the experts). Its records add `-cs` last
@@ -97,7 +98,7 @@ def pack_records_default(tier: str, data: Path | None = None, decode: str = "dem
     `pack-<tier>-resident-greedy-records.jsonl`, the resident path's own (tt/tools/pack_records.py with `--decode resident`); with resident-mtp
     (P1 R7, ADR-018: MTP-on has records of its own) `pack-<tier>-resident-mtp-greedy-records.jsonl`."""
     suffix = ({"resident": "-resident", "resident-mtp": "-resident-mtp"}.get(decode, "") + ("-slabmoe" if prefill_moe == "slab" else "")
-              + ("-slabqsa" if prefill_qsa == "slab" else "") + ("-slabple" if prefill_ple == "slab" else "")
+              + ("-slabqsa" if prefill_qsa == "slab" else "") + {"slab": "-slabple", "every": "-everyple"}.get(prefill_ple, "")
               + ("-slabgr" if prefill_gr == "slab" else "") + ("-ring" if fabric == "ring" else "") + ("-cs" if expert_layout == "column" else ""))
     path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}{suffix}-greedy-records.jsonl"
     return path if path.is_file() else None
@@ -214,7 +215,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="the local QSA attention rows of the prefill slabs: the demo's sparse_sdpa or tt-strata's union-tile kernel (P1 RP3a; "
                         "needs the patched tree with tt/patches/p1-slab-qsa); with slab the replay records are the path's own when made, else "
                         "reported only; default slab where that path's own records exist, else demo")
-    p.add_argument("--prefill-ple", choices=("demo", "slab"), default=None,
+    p.add_argument("--prefill-ple", choices=("demo", "slab", "every"), default=None,
                    help="the PLE layer's injection in the prefill slabs: the demo's 128-row passes or tt-strata's one pass (needs the patched "
                         "tree with tt/patches/p1-slab-ple); default slab where that path's own records exist (decided with --prefill-gr), "
                         "else demo")
@@ -286,9 +287,9 @@ def main(argv: list[str] | None = None) -> int:
         ns.prefill_ple = ns.prefill_ple or (pick[0] if pick else "demo")
         ns.prefill_gr = ns.prefill_gr or (pick[1] if pick else "demo")
     for flag, value, patch in (("--prefill-ple", ns.prefill_ple, "p1-slab-ple"), ("--prefill-gr", ns.prefill_gr, "p1-slab-gr")):
-        if value == "slab" and not ns.tt_metal:
+        if value != "demo" and not ns.tt_metal:
             p.error(f"{flag} slab needs the patched tree (the demo hook of tt/patches/{patch})")
-    if "slab" in (ns.prefill_ple, ns.prefill_gr) and ns.pack and not ns.replay_records:
+    if (ns.prefill_ple, ns.prefill_gr) != ("demo", "demo") and ns.pack and not ns.replay_records:
         own = pack_records_default(ns.pack_tier, decode=ns.decode, prefill_moe=ns.prefill_moe, prefill_qsa=ns.prefill_qsa, fabric=ns.fabric,
                                    prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr)
         if own is not None:                                       # the combination's own records, required

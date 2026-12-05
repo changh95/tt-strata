@@ -116,6 +116,8 @@ def prefill_ple_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     each branch its own gamma, is serving's; the demo's prefill gives all four branches branch 0's)."""
     entry = environ.get("QWEN38_SLAB_PLE") or "demo"
     out = {"prefill_ple": entry}
+    if environ.get("QWEN38_SLAB_PLE_CHUNK"):                      # --prefill-ple every: the chunk forms' PLE too
+        out["prefill_ple_chunks"] = environ["QWEN38_SLAB_PLE_CHUNK"]
     slab = modules.get("slab.ple")
     if entry != "demo" and slab is not None and hasattr(slab, "STATS"):
         out["prefill_ple_calls"] = str(slab.STATS["calls"])

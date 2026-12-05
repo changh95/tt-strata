@@ -73,6 +73,39 @@ def test_slab_is_refused_without_slabs_without_the_hook_or_with_another_function
         apply({var: "slab.some_tap:fn"}, argparse.Namespace(prefill_slab=2048), tree)
 
 
+def test_every_sets_the_chunk_hook_too(tmp_path):
+    """--prefill-ple every: QWEN38_SLAB_PLE_CHUNK = slab.ple:inject_chunk beside the slab's (needs the demo patch's 0002); slab refuses
+    an environment that names a chunk function."""
+    assert E.build_parser().parse_args(["--serve", "--prefill-ple", "every"]).prefill_ple == "every"
+    tree = demo_tree(tmp_path, "ple")
+    saved = list(sys.path)
+    try:
+        with pytest.raises(SystemExit, match="0002"):
+            E.apply_slab_ple_env({}, argparse.Namespace(prefill_slab=2048, prefill_ple="every"), tree)
+        py = tree / E.DEMO_LAYER_PY
+        py.write_text(py.read_text() + "def slab_ple_chunk_hook(environ):\n    pass\n")
+        env: dict = {}
+        E.apply_slab_ple_env(env, argparse.Namespace(prefill_slab=2048, prefill_ple="every"), tree)
+        assert env == {"QWEN38_SLAB_PLE": "slab.ple:inject_slab", "QWEN38_SLAB_PLE_CHUNK": "slab.ple:inject_chunk"}
+        E.apply_slab_ple_env(env, argparse.Namespace(prefill_slab=2048, prefill_ple="every"), tree)        # the same values: taken over
+        with pytest.raises(SystemExit, match="QWEN38_SLAB_PLE_CHUNK"):
+            E.apply_slab_ple_env(dict(env), argparse.Namespace(prefill_slab=2048, prefill_ple="slab"), tree)
+        with pytest.raises(SystemExit, match="QWEN38_SLAB_PLE_CHUNK"):
+            E.apply_slab_ple_env({"QWEN38_SLAB_PLE_CHUNK": "slab.other:fn"}, argparse.Namespace(prefill_slab=2048, prefill_ple="every"),
+                                 tree)
+    finally:
+        sys.path[:] = saved
+    assert D.prefill_ple_info({"QWEN38_SLAB_PLE": "slab.ple:inject_slab", "QWEN38_SLAB_PLE_CHUNK": "slab.ple:inject_chunk"}, {}) == {
+        "prefill_ple": "slab.ple:inject_slab", "prefill_ple_chunks": "slab.ple:inject_chunk"}
+    a = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048", prefill_ple="every")["args"]
+    assert a[a.index("--prefill-ple") + 1] == "every"
+    assert M.pack_records_default("Q2_0", tmp_path, prefill_ple="every") is None
+    (tmp_path / "ref").mkdir()
+    rec = tmp_path / "ref" / "pack-q2_0-everyple-greedy-records.jsonl"
+    rec.write_text("{}\n")
+    assert M.pack_records_default("Q2_0", tmp_path, prefill_ple="every") == rec
+
+
 def test_the_demo_environment_applies_them_after_the_moe_and_the_qsa(tmp_path, monkeypatch):
     env, seen = {}, []
     monkeypatch.setattr(E.os, "environ", env)
@@ -123,6 +156,8 @@ def test_the_drop_ins_count_and_refuse_a_graph_capture(monkeypatch):
         GR.write_rows(types.SimpleNamespace(), None, types.SimpleNamespace(residual=types.SimpleNamespace(shape=[1, 4, 512, 640])))
     with pytest.raises(RuntimeError, match="graph capture"):
         PLE.inject_slab(types.SimpleNamespace(), None, None, None)
+    with pytest.raises(RuntimeError, match="graph capture"):
+        PLE.inject_chunk(types.SimpleNamespace(), None, None, None)
 
 
 def test_the_run_config_passes_them_through():

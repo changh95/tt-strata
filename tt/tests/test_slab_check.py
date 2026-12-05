@@ -132,3 +132,65 @@ def test_the_hang_watchdog_names_the_step_and_exits(monkeypatch):
     moe = types.SimpleNamespace(run=lambda x, w01, w2, phases: runs.append(phases))
     out = S.first_run(tt, "mesh", moe, "x", "w01", "w2", logs.append)
     assert runs == ["X", "sync", "A", "sync", "B", "sync", "C", "sync"] and list(out) == ["X", "A", "B", "C"]
+
+
+SERVED_ENV = {"QWEN38_SLAB_MOE": "slab.moe:routed_partial", "QWEN38_SLAB_QSA": "slab.qsa:attention_rows",
+              "QWEN38_SLAB_PLE": "slab.ple:inject_slab", "QWEN38_SLAB_GR": "slab.gr:HOOK"}
+TAPPED_ENV = {"moe": ("QWEN38_SLAB_MOE", "slab.moe_tap:routed_partial"), "moe-cs": ("QWEN38_SLAB_MOE", "slab.moe_tap:routed_partial"),
+              "qsa": ("QWEN38_SLAB_QSA", "slab.qsa_tap:attention_rows"), "gr": ("QWEN38_SLAB_GR", None),
+              "ple": ("QWEN38_SLAB_PLE", None)}
+
+
+@pytest.mark.parametrize("ple", ["slab", "every"])
+@pytest.mark.parametrize("mode", sorted(TAPPED_ENV))
+def test_no_tap_wraps_our_own_drop_in(tmp_path, monkeypatch, mode, ple):
+    """Every engine mode on the serving switches (all four drop-ins on; the PLE also on the chunk forms): the engine's checks pass, the
+    tapped component runs the demo's own pass (its variable the tap's, or unset where the tap wraps the demo's methods: gr, ple), and the
+    other drop-ins stay as served. queue197: ple's tap wrapped our inject_slab; queue195: moe-cs's tap was refused."""
+    import argparse
+    import os
+    import engine_main as E
+    tree = os.environ.get("STRATA_TT_METAL")
+    if not tree:
+        pytest.skip("STRATA_TT_METAL names no patched tree (the demo hooks are read from it)")
+    layer_py = Path(tree) / E.DEMO_LAYER_PY
+    if ple == "every" and "def slab_ple_chunk_hook" not in layer_py.read_text():
+        pytest.skip("the tree has no p1-slab-ple 0002")
+    ens = E.build_parser().parse_args(["--serve", "--hardware-profile", "tt-quietbox-2", "--cache-root", str(tmp_path), "--decode",
+                                       "resident-mtp", "--prefill-slab", "2048,1024,512", "--prefill-moe", "slab", "--prefill-qsa", "slab",
+                                       "--prefill-ple", ple, "--prefill-gr", "slab"])
+    ens.resident_kcb_kb = 48
+    ns = argparse.Namespace(rows=2048, layer=24, qsa_layer="23", gr_layers=[0, 23], cs_layers=[0, "mtp"])
+    env = {"STRATA_TT_METAL": tree}
+    monkeypatch.setattr(E.os, "environ", env)
+    monkeypatch.delitem(sys.modules, "ttnn", raising=False)
+    saved = list(sys.path)
+    try:
+        if mode == "moe-cs":
+            import slab_check_cs as G
+            G.moe_cs_environment(ns, ens, env)
+        else:
+            S.tap_environment(mode, ns, ens, env)
+        E.demo_environment(ens)
+    finally:
+        sys.path[:] = saved
+    var, tap = TAPPED_ENV[mode]
+    assert env.get(var) == tap and "QWEN38_SLAB_MOE_CHUNKS" not in env
+    for other, entry in SERVED_ENV.items():
+        if other != var:
+            assert env[other] == entry, (mode, other)
+    if mode != "ple":
+        assert ("QWEN38_SLAB_PLE_CHUNK" in env) == (ple == "every")
+    else:
+        assert "QWEN38_SLAB_PLE_CHUNK" not in env
+
+
+def test_tap_engine_reports_what_it_changed():
+    import argparse
+    ens = argparse.Namespace(prefill_moe="slab", prefill_ple="every", expert_layout="column")
+    env = {"QWEN38_SLAB_MOE_CHUNKS": "1", "QWEN38_SLAB_PLE_CHUNK": "slab.ple:inject_chunk"}
+    assert S.tap_engine("moe", ens, env) == {"prefill_moe": "slab", "expert_layout": "column", "QWEN38_SLAB_MOE_CHUNKS": "unset"}
+    assert (ens.prefill_moe, ens.expert_layout) == ("demo", "packed")
+    assert S.tap_engine("ple", ens, env) == {"prefill_ple": "every", "QWEN38_SLAB_PLE_CHUNK": "unset"} and env == {}
+    with pytest.raises(ValueError):
+        S.tap_environment("synthetic", argparse.Namespace(rows=2048), ens, env)

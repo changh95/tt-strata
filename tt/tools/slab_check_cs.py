@@ -344,6 +344,19 @@ def oracle_quarters(ttnn, x, ind, sc, tokens: int, w01, w2) -> list:
     return out
 
 
+def moe_cs_environment(ns, ens, environ=os.environ) -> list:
+    """moe-cs's engine: the serving config's args with the tap as the slabs' only MoE hook (QWEN38_SLAB_MOE=slab.moe_tap, the demo's own
+    stream underneath) on the call-order indices of --cs-layers (returned), so ens takes prefill_moe "demo" and the packed layout:
+    apply_slab_moe_env would refuse the tap's value against --prefill-moe slab's (queue195's cs-real). engine_main.demo_environment then
+    runs on ens as is."""
+    taps = [MTP_TAP_INDEX if layer == "mtp" else int(layer) for layer in ns.cs_layers]
+    environ["QWEN38_SLAB_MOE"] = "slab.moe_tap:routed_partial"
+    environ["SLAB_TAP_LAYER"] = ",".join(str(i) for i in taps)
+    environ["SLAB_TAP_ROWS"] = str(ns.rows)
+    S.tap_engine("moe-cs", ens, environ)
+    return taps
+
+
 def run_moe_cs(ns, ens, log) -> dict:
     """slab_check.py moe-cs: the engine (the serving config, the packed cache) runs one request of the prompt with the MoE tap on
     --cs-layers (a backbone layer and/or the MTP layer's slab pass); then, per layer, its column-split tensors from decode2's cache and
@@ -352,12 +365,7 @@ def run_moe_cs(ns, ens, log) -> dict:
     quarter and the sum against the float32 oracle on the first --cs-oracle-tokens tokens (and the demo's sum against it), and its time
     (one call: D', X', A', B', C). Misses allowed except in the timed traces (MissGuard)."""
     import torch
-    taps = [MTP_TAP_INDEX if layer == "mtp" else int(layer) for layer in ns.cs_layers]
-    os.environ["QWEN38_SLAB_MOE"] = "slab.moe_tap:routed_partial"
-    os.environ["SLAB_TAP_LAYER"] = ",".join(str(i) for i in taps)
-    os.environ["SLAB_TAP_ROWS"] = str(ns.rows)
-    ens.prefill_moe = "demo"           # the tap is the slabs' MoE hook here (the demo's stream), not the serving config's slab MoE
-    ens.expert_layout = "packed"
+    taps = moe_cs_environment(ns, ens)
     import engine_main as M
     M.pin_cpus(ens)
     M.demo_environment(ens)

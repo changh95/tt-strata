@@ -171,3 +171,41 @@ def verdict(rep: dict, pcc: float = 0.999, rel: float = 0.05) -> dict:
     return {"pass": bool(demo_ok and kernel and positions and control is not False), "oracle_is_demo": demo_ok, "kernel": kernel,
             "control": control, "history_positions": positions, "rounding": rounding,
             "demo_history_positions": bool(rep["demo"]["history_positions"]["pass"]), "chips": rows}
+
+
+def compare_chunk(dev: dict, ours: dict, w: dict, control: dict | None = None) -> dict:
+    """One chunk form (32 or 128 rows; the demo's chunk pass, ple.inject_rows, against ours, tt/slab/ple.py inject_chunk): dev / ours /
+    control per chip {res_out [4, rows, 640], norm [rows, 4, 640] (rows_state.normalized: the conv input rows, token-major, which the
+    chunk's own commit reads)}, dev also res_in, emb and hist_in. As compare, with the conv input rows in place of the next history:
+    demo against oracle(gamma="demo"), ours against oracle(gamma="reference"), control (ours with the demo's gamma) against the demo's."""
+    full = to_full(dev["res_in"], dev["emb"], dev["hist_in"])
+    oracles = {g: oracle(full["r"], full["e"], full["h"], w, None, gamma=g) for g in ("reference", "demo")}
+    rep: dict = {"rows": int(full["r"].shape[0])}
+
+    def side(x, main: str, other: str) -> dict:
+        o, q = oracles[main], oracles[other]
+        delta = [ro.double() - ri.double() for ro, ri in zip(x["res_out"], dev["res_in"])]
+        return {"oracle": main,
+                "delta_vs_oracle": [stats(d, od) for d, od in zip(delta, to_chips(o["delta"]))],
+                "norm_vs_oracle": [stats(n.double(), o["n"][:, :, k * HL:(k + 1) * HL]) for k, n in enumerate(x["norm"])],
+                f"delta_vs_{other}": [stats(d, od) for d, od in zip(delta, to_chips(q["delta"]))]}
+    rep["demo"] = side(dev, "demo", "reference")
+    rep["ours"] = side(ours, "reference", "demo")
+    if control is not None:
+        rep["control"] = side(control, "demo", "reference")
+    return rep
+
+
+def verdict_chunk(rep: dict, pcc: float = 0.999, rel: float = 0.05) -> dict:
+    """verdict's gate for a chunk form, on the delta and the conv input rows: oracle_is_demo, kernel (ours, the reference's gammas),
+    control (ours with the demo's gamma); rounding reported."""
+    def within(chips):
+        return all(c.get("finite") and c["pcc"] >= pcc and c["rel"] <= rel for c in chips)
+    outs = ("delta_vs_oracle", "norm_vs_oracle")
+    demo_ok = all(within(rep["demo"][o]) for o in outs)
+    kernel = all(within(rep["ours"][o]) for o in outs)
+    control = all(within(rep["control"][o]) for o in outs) if "control" in rep else None
+    rounding = all(o.get("finite") and d.get("finite") and o["rel"] <= d["rel"] and o["pcc"] >= d["pcc"]
+                   for out in outs for o, d in zip(rep["ours"][out], rep["demo"][out]))
+    return {"pass": bool(demo_ok and kernel and control is not False), "oracle_is_demo": demo_ok, "kernel": kernel, "control": control,
+            "rounding": bool(rounding)}
