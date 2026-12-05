@@ -37,6 +37,17 @@ Disk (after RP0 D1c, 2026-12-04: tt-metal's raw device log grew to 342 GB in 27 
   (20) or under `--min-free-gb` (50) the read raises, the request stops, and the report says why (exit 5).
 - `--drain-replays A-B` drains before only those prefill trace replays of each request (0-based); the report lists every replay
   (`profiler.replays`: request, index, trace, drained), so a rerun can pick the window.
+
+The prefill's costs and the resident's hand-off (both off by default; host timing, no profiler):
+- `--time-items`: every prefill replay blocking and timed, the driver's own `time_each_chunk` (qwen38_prefill_driver.py:742-753; installed
+  after the engine's start, so its start-up replay is as in serving). Each request's `resident_flow.items` lists every replay in order:
+  kind, form rows, rows accepted, start position, ms. The host's preparation is no longer under the replays, so the wall time is not the
+  serving one; the items' times are what the plan's cost table (`PREFILL_COSTS_S`, :104) stands for.
+- `--time-handoff`: the resident's start after the driver (the R6/R7 hand-off, tt/resident/r7_engine.py:378-394, r6_engine.py:312-357)
+  step by step into `resident_flow.start_ms`: the GDN page copies (model._page_copy, then a synchronize so their device time is theirs),
+  the host copies of the demo's state (_demo_host), the host images (images_from_demo), the uploads inside the start
+  (ttnn.copy_host_to_device_tensor: their count and ms), the first state (_first_state) and the whole start.
+- A prompt name may carry a length, NAME:N (its first N tokens), so one engine start can run each slab form at a low position.
 """
 from __future__ import annotations
 
@@ -373,6 +384,101 @@ def reanalyze(out: Path) -> int:
     return 0
 
 
+def prompt_ids(by_name: dict, name: str, cut: int | None) -> list:
+    """A prompt's ids: NAME (cut to --prompt-tokens if given) or NAME:N, its first N tokens."""
+    base, _, n = name.partition(":")
+    ids = by_name[base]["ids"]
+    if n:
+        if not n.isdigit() or not 0 < int(n) <= len(ids):
+            raise SystemExit(f"--prompt-name {name}: N must be 1 .. {len(ids)}")
+        return ids[: int(n)]
+    return ids[:cut] if cut else ids
+
+
+def time_items(cls) -> None:
+    """--time-items: Qwen38ChunkPrefill.run with time_each_chunk=True (blocking replays, each timed; qwen38_prefill_driver.py:529,
+    :742-753)."""
+    run = cls.run
+
+    def run_timed(self, *a, **k):
+        k["time_each_chunk"] = True
+        return run(self, *a, **k)
+    cls.run = run_timed
+
+
+def replay_items(t: dict) -> list:
+    """The prefill's replays in order from the driver's timing with time_each_chunk: slabs (their forms and accepted rows), then the
+    128-row chunks, then the 32-row chunks (prefill_plan's order, qwen38_prefill_driver.py:186-193): kind, rows, accepted, start, ms."""
+    out, pos = [], int(t.get("alignment_steps") or 0)
+    for rows, acc, ms in zip(t.get("slab_sizes") or [], t.get("slab_accepts") or [], t.get("slab_replay_ms") or []):
+        out.append({"kind": "slab", "rows": int(rows), "accepted": int(acc), "start": pos, "ms": round(ms, 3)})
+        pos += int(acc)
+    for ms in t.get("long_chunk_replay_ms") or []:
+        out.append({"kind": "long", "rows": 128, "accepted": 128, "start": pos, "ms": round(ms, 3)})
+        pos += 128
+    short = t.get("chunk_replay_ms") or []
+    for i, ms in enumerate(short):
+        acc = int(t.get("tail_rows") or 32) if i == len(short) - 1 and t.get("tail_rows") else 32
+        out.append({"kind": "short", "rows": 32, "accepted": acc, "start": pos, "ms": round(ms, 3)})
+        pos += acc
+    return out
+
+
+HANDOFF_STEPS = ("_handoff", "_demo_host", "images_from_demo", "_first_state")
+
+
+def time_handoff(ttnn, resident, sink: dict) -> list:
+    """--time-handoff: the resident's start step by step into `sink` (ms; the caller takes and clears it per request). model._page_copy
+    is followed by a synchronize, so the GDN copies' device time is theirs and not the next host read's; ttnn.copy_host_to_device_tensor
+    is summed while the start runs. Returns the steps wrapped (a step the resident does not have is skipped)."""
+    active = {"on": False}
+
+    def timed(obj, name, sync=False) -> bool:
+        fn = getattr(obj, name, None)
+        if fn is None:
+            return False
+
+        def run(*a, **k):
+            t0 = time.monotonic()
+            try:
+                out = fn(*a, **k)
+                if sync:
+                    ttnn.synchronize_device(resident.mesh)
+                return out
+            finally:
+                sink[name] = round(sink.get(name, 0.0) + (time.monotonic() - t0) * 1e3, 3)
+        setattr(obj, name, run)
+        return True
+    steps = [n for n in HANDOFF_STEPS if timed(resident, n)]
+    model = getattr(resident, "model", None)
+    if model is not None and timed(model, "_page_copy", sync=True):
+        steps.append("model._page_copy")
+    upload = ttnn.copy_host_to_device_tensor
+
+    def upload_timed(*a, **k):
+        if not active["on"]:
+            return upload(*a, **k)
+        t0 = time.monotonic()
+        try:
+            return upload(*a, **k)
+        finally:
+            sink["uploads"] = round(sink.get("uploads", 0.0) + (time.monotonic() - t0) * 1e3, 3)
+            sink["upload_calls"] = sink.get("upload_calls", 0) + 1
+    ttnn.copy_host_to_device_tensor = upload_timed
+    start = resident.start
+
+    def start_timed(*a, **k):
+        active["on"] = True
+        t0 = time.monotonic()
+        try:
+            return start(*a, **k)
+        finally:
+            active["on"] = False
+            sink["start"] = round((time.monotonic() - t0) * 1e3, 3)
+    resident.start = start_timed
+    return ["start", *steps, "uploads"]
+
+
 def main(argv: list[str]) -> int:
     if "--" in argv:
         i = argv.index("--")
@@ -403,7 +509,13 @@ def main(argv: list[str]) -> int:
                     help="with --device-profiler: keep tt-metal's raw profile_log_device.csv (one line per marker: gigabytes per slab)")
     ap.add_argument("--profiler-max-gb", type=float, default=20.0, help="stop when the profiler directory exceeds this (ProfilerGuard)")
     ap.add_argument("--min-free-gb", type=float, default=50.0, help="stop when the profiler directory's file system has less free space")
+    ap.add_argument("--time-items", action="store_true",
+                    help="every prefill replay blocking and timed (the driver's time_each_chunk): resident_flow.items per request")
+    ap.add_argument("--time-handoff", action="store_true",
+                    help="the resident's start (the hand-off from the demo's state) step by step: resident_flow.start_ms per request")
     ns = ap.parse_args(own)
+    if (ns.time_items or ns.time_handoff) and ns.device_profiler:
+        ap.error("--time-items / --time-handoff are host timing: not with --device-profiler")
     window = parse_window(ns.drain_replays)
     out = Path(ns.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -425,7 +537,7 @@ def main(argv: list[str]) -> int:
     names = [n for n in ns.prompt_name.split(",") if n]                  # several names (P1 RP0 D2): two requests each, in one engine start
     if ns.device_profiler and len(names) > 1:
         ap.error("--device-profiler takes one prompt")
-    prompts = {n: (by_name[n]["ids"][: ns.prompt_tokens] if ns.prompt_tokens else by_name[n]["ids"]) for n in names}
+    prompts = {n: prompt_ids(by_name, n, ns.prompt_tokens) for n in names}
     ids = prompts[names[0]]
 
     from engine_backend import GenRequest
@@ -451,6 +563,16 @@ def main(argv: list[str]) -> int:
     report: dict = {"engine_args": engine_argv, "info": info, "start_s": round(time.monotonic() - t_open, 1), "prompt": ns.prompt_name,
                     "prompt_tokens": len(ids), "tokens": ns.tokens, "device_profiler": ns.device_profiler}
     chain = backend.session.chain
+    start_ms: dict = {}
+    if ns.time_items:
+        import importlib as _il
+        time_items(_il.import_module(f"{M.paths.DEMO_PKG}.tools.qwen38_prefill_driver").Qwen38ChunkPrefill)
+    if ns.time_handoff:
+        import ttnn as _ttnn
+        resident = getattr(getattr(backend, "flow", None), "resident", None)
+        if resident is None:
+            ap.error("--time-handoff needs --decode resident or resident-mtp (the resident's start is the hand-off)")
+        report["handoff_steps"] = time_handoff(_ttnn, resident, start_ms)
     calls: list[tuple[str, float, float]] = []
 
     def wrap(obj, name):
@@ -489,6 +611,11 @@ def main(argv: list[str]) -> int:
                                  "driver_timing": dataclasses.asdict(timing) if dataclasses.is_dataclass(timing) else None,
                                  # the resident's start (the R6/R7 hand-off) and what else prefill_external does beyond the driver's wall time
                                  "after_driver_ms": round(r.prefill_seconds * 1e3 - wall, 3) if wall is not None else None})
+            if ns.time_items and dataclasses.is_dataclass(timing):
+                flow_results[-1]["items"] = replay_items(dataclasses.asdict(timing))
+            if ns.time_handoff:
+                flow_results[-1]["start_ms"] = dict(start_ms)
+                start_ms.clear()
             return r
         flow.run = run
     import ttnn

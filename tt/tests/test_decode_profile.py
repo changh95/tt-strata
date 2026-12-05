@@ -73,3 +73,87 @@ def test_the_profiler_guard_stops_past_its_bound(tmp_path):
     free = D.ProfilerGuard(tt, root, max_gb=100.0, min_free_gb=1e9, log=lambda m: None)    # the disk "nearly full"
     with pytest.raises(D.ProfilerOverflow):
         free.read("mesh", "x")
+
+
+def test_a_prompt_name_may_carry_its_length():
+    by_name = {"p": {"ids": list(range(100))}}
+    assert D.prompt_ids(by_name, "p", None) == list(range(100)) and D.prompt_ids(by_name, "p", 7) == list(range(7))
+    assert D.prompt_ids(by_name, "p:40", 7) == list(range(40))                         # NAME:N wins over --prompt-tokens
+    for bad in ("p:0", "p:101", "p:x"):
+        try:
+            D.prompt_ids(by_name, bad, None)
+        except SystemExit as e:
+            assert "N must be" in str(e)
+        else:
+            raise AssertionError(bad)
+
+
+def test_time_items_forces_the_drivers_blocking_timed_replays():
+    seen = []
+
+    class Driver:
+        def run(self, tokens, *, start_position, ple_context, time_each_chunk=False):
+            seen.append(time_each_chunk)
+            return "result"
+    D.time_items(Driver)
+    assert Driver().run([1], start_position=0, ple_context=None) == "result"
+    assert Driver().run([1], start_position=0, ple_context=None, time_each_chunk=False) == "result"
+    assert seen == [True, True]
+
+
+def test_replay_items_follow_the_plans_order_with_their_positions():
+    t = {"alignment_steps": 0, "slab_sizes": [2048, 1024, 2048], "slab_accepts": [2048, 1024, 1824], "slab_replay_ms": [470.1, 285.2, 485.3],
+         "long_chunk_replay_ms": [80.0], "chunk_replay_ms": [45.0, 44.0], "tail_rows": 22}
+    items = D.replay_items(t)
+    assert [(i["kind"], i["rows"], i["accepted"], i["start"]) for i in items] == [
+        ("slab", 2048, 2048, 0), ("slab", 1024, 1024, 2048), ("slab", 2048, 1824, 3072), ("long", 128, 128, 4896),
+        ("short", 32, 32, 5024), ("short", 32, 22, 5056)]
+    assert [i["ms"] for i in items] == [470.1, 285.2, 485.3, 80.0, 45.0, 44.0]
+    assert D.replay_items({"slab_sizes": [512], "slab_accepts": [512], "slab_replay_ms": [250.0], "chunk_replay_ms": [40.0],
+                           "tail_rows": 0})[-1] == {"kind": "short", "rows": 32, "accepted": 32, "start": 512, "ms": 40.0}
+
+
+def test_time_handoff_splits_the_residents_start():
+    events = []
+    ttnn = types.SimpleNamespace(synchronize_device=lambda mesh: events.append("sync"),
+                                 copy_host_to_device_tensor=lambda host, dev: events.append(("upload", dev)))
+
+    class Model:
+        def _page_copy(self, copies):
+            events.append("page_copy")
+
+    class Resident:
+        mesh = "mesh"
+
+        def __init__(self):
+            self.model = Model()
+
+        def _demo_host(self):
+            events.append("demo_host")
+            return {}
+
+        def images_from_demo(self, demo, position):
+            return {}
+
+        def _first_state(self, position):
+            events.append("first")
+
+        def _handoff(self, position):
+            self.model._page_copy([])
+            self.images_from_demo(self._demo_host(), position)
+            ttnn.copy_host_to_device_tensor("h", "a")
+            ttnn.copy_host_to_device_tensor("h", "b")
+
+        def start(self, position, token, ple_context, from_demo=True):
+            self._handoff(position)
+            self._first_state(position)
+    r = Resident()
+    sink: dict = {}
+    steps = D.time_handoff(ttnn, r, sink)
+    assert steps == ["start", "_handoff", "_demo_host", "images_from_demo", "_first_state", "model._page_copy", "uploads"]
+    ttnn.copy_host_to_device_tensor("h", "outside")                                     # not inside a start: not counted
+    r.start(5, 1, None)
+    assert events == [("upload", "outside"), "page_copy", "sync", "demo_host", ("upload", "a"), ("upload", "b"), "first"]
+    assert sink["upload_calls"] == 2 and set(sink) == {"start", "_handoff", "_demo_host", "images_from_demo", "_first_state", "_page_copy",
+                                                       "uploads", "upload_calls"}
+    assert all(v >= 0 for v in sink.values())
