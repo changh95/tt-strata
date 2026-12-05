@@ -8,10 +8,10 @@ A read (residual [1, 4, rows, 640] BF16 TILE, branch-major):
     n, inv = kernel `norm`: inv = rsqrt(sum over the chips / 2560 + 1e-6) -> [1, 4, rows, 32] fp32 (column 0; layout 1: compact
              [1, 4, rows / 32, 32] fp32 row-major);
              n = residual * inv * gamma/4 -> the flat [1, 1, rows, 2560] BF16 row (the down matmul's input)
-    p      = prefill_linear(n, down_inject) fp32 [1, 1, rows, 384] -> all_gather on dim 0 [4, 1, rows, 384]       (ttnn, the demo's)
+    p      = n @ down_inject fp32 [1, 1, rows, 384] (PROJECTIONS) -> all_gather on dim 0 [4, 1, rows, 384]          (ttnn, the demo's)
     low, inj = kernel `mid`: the 4 chips' partials summed (chip order 0..3); silu of the 320 rank columns -> low [1, 1, rows, 384] BF16
              (its 64 other columns zero); 2 sigmoid of the injection tile -> inj [1, 1, rows, 32] fp32 (columns 0..3 the branches')
-    up     = prefill_linear(low, up) BF16 [1, 1, rows, 2560]                                                   (ttnn, the demo's)
+    up     = low @ up BF16 [1, 1, rows, 2560] (PROJECTIONS)                                                     (ttnn)
     block  = kernel `gate`: sum over the branches of sigmoid(up) * n, n made again in fp32 from the residual, inv and gamma (the BF16
              n only feeds the down matmul) -> [1, 1, rows, 640] BF16
 A write: kernel `write`: residual + inj * block -> [1, 4, rows, 640] BF16.
@@ -28,7 +28,8 @@ ttnn APIs (pinned tree): generic_op with MeshProgramDescriptor / ProgramDescript
 UnpackToDestMode, :624-629, tt_metal/api/tt-metalium/base_types.hpp:40; the vector type is not exported at ttnn's top level, so it is
 taken from a fresh descriptor's field, as tt/resident/qwen36_resident/model.py:2918 does; one entry per CB,
 tt_metal/api/tt-metalium/circular_buffer_constants.h:31), as tt/slab/qsa.py uses them; rms_norm_pre_all_gather / all_gather / the demo's
-prefill_linear (demo ttnn/gr.py:782-787, :874-879, :905, :983-988).
+prefill_linear (demo ttnn/gr.py:782-787, :874-879, :905, :983-988); linear with MatmulMultiCoreReuseMultiCastProgramConfig
+(ttnn/cpp/ttnn/operations/matmul/matmul_nanobind.cpp:148-200), as tt/tools/gr_mm_probe.py runs it.
 """
 from __future__ import annotations
 
@@ -53,6 +54,16 @@ INV_PAGE = TILE * 4                                          # layout 1: compact
 # side by side for one round: slab_check gr compares the two bit for bit.
 LAYOUTS = (0, 1)
 LAYOUT = 1
+# The two projections (RP2a-3, docs/tt/prefill-rp2-gr.md §7). "copy": the demo's prefill_linear, which copies the decode's DRAM
+# width-sharded weight to an interleaved tensor every call (demo decode_matmul.py:359-375) and runs the demo's prefill config.
+# "direct": ttnn.linear on the width-sharded weight itself (the 2D multicast program's DRAM width-sharded in1 path,
+# matmul_multicore_reuse_mcast_2d_program_factory.cpp:585-596, :686-694, :1021-1027), the demo's config with a wider K block. The C1
+# probe (tt/tools/gr_mm_probe.py, e3b17254) found every config bit-equal at 2048 rows, the direct reads included, and these the
+# fastest with no extra DRAM: down 0.082 against 0.103 ms (in0_block_w 16), up 0.0665 against 0.085 ms (in0_block_w 12). No copy,
+# no extra DRAM, the same bits; slab_check gr compares the two bit for bit.
+PROJECTIONS = ("copy", "direct")
+PROJECTION = "direct"
+IN0_BLOCK_W = {"down": 16, "up": 12}
 # timing-only variants (slab_check gr --gr-programs; serving is 0): bit 1 no DRAM reads, bit 2 no arithmetic, bit 4 no DRAM writes
 PROBES = (0, 1, 2, 4, 7)
 NUM_CBS = 64                    # NUM_CIRCULAR_BUFFERS on Blackhole (tt_metal/api/tt-metalium/circular_buffer_constants.h:31)
@@ -241,14 +252,47 @@ def programs(mesh, rows: int, layout: int = LAYOUT) -> SlabGr:
     return _PROGRAMS[key]
 
 
-def read_rows(module, residual_rows, layout: int | None = None):
-    """The hook's read: (block [1, 1, rows, 640] BF16, state(residual, inj [1, 1, rows, 32] fp32)). The demo's projections and
-    all-gathers are its own calls (demo ttnn/gr.py:782-787, :874-879, :905, :983-988). `layout`: LAYOUT unless named (slab_check's
-    layout comparison)."""
+_CONFIGS: dict = {}
+
+
+def direct_config(ttnn, module, rows: int, k: int, n: int, which: str):
+    """The demo's prefill config for [rows, k] x [k, n] (prefill_dense.py:144-180, through module.prefill_dense) with in0_block_w
+    IN0_BLOCK_W[which]: the same grid, per-core blocks and output subblock."""
+    key = (id(module.prefill_dense), rows, k, n, which)
+    if key not in _CONFIGS:
+        base = module.prefill_dense.program_config(rows, k, n)
+        bw = IN0_BLOCK_W[which]
+        if (k // TILE) % bw:
+            raise ValueError(f"slab.gr: in0_block_w {bw} does not divide K = {k // TILE} tiles")
+        grid = base.compute_with_storage_grid_size
+        _CONFIGS[key] = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            compute_with_storage_grid_size=(int(grid.x), int(grid.y)), in0_block_w=bw, out_subblock_h=int(base.out_subblock_h),
+            out_subblock_w=int(base.out_subblock_w), per_core_M=int(base.per_core_M), per_core_N=int(base.per_core_N),
+            transpose_mcast=False, fused_activation=None, fuse_batch=False)
+    return _CONFIGS[key]
+
+
+def project(ttnn, module, x, weight, rows: int, k: int, n: int, which: str, projections: str, dtype=None):
+    """One of the read's projections: "copy" the demo's prefill_linear (an interleaved copy of the weight a call), "direct" the
+    linear on the width-sharded weight itself."""
+    if projections == "copy":
+        from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import prefill_linear
+        return prefill_linear(x, weight, module.prefill_dense.program_config(rows, k, n), compute_kernel_config=module.compute_config,
+                              dtype=dtype)
+    return ttnn.linear(x, weight, memory_config=ttnn.DRAM_MEMORY_CONFIG, program_config=direct_config(ttnn, module, rows, k, n, which),
+                       compute_kernel_config=module.compute_config, dtype=dtype)
+
+
+def read_rows(module, residual_rows, layout: int | None = None, projections: str | None = None):
+    """The hook's read: (block [1, 1, rows, 640] BF16, state(residual, inj [1, 1, rows, 32] fp32)). The demo's all-gathers are its
+    own calls (demo ttnn/gr.py:782-787, :874-879, :905, :983-988); the projections per `projections` (PROJECTION unless named).
+    `layout`: LAYOUT unless named (slab_check's comparisons)."""
     import ttnn
     _not_captured(ttnn, "read_rows")
     layout = LAYOUT if layout is None else layout
-    from models.demos.blackhole.qwen38_flash_next.ttnn.decode_matmul import prefill_linear
+    projections = PROJECTION if projections is None else projections
+    if projections not in PROJECTIONS:
+        raise ValueError(f"slab.gr: projections {projections!r} is not one of {PROJECTIONS}")
     from models.demos.blackhole.qwen38_flash_next.ttnn.gr import Qwen38TTNNGatedResidualState
     dram = ttnn.DRAM_MEMORY_CONFIG
     rows = int(residual_rows.shape[2])
@@ -261,15 +305,13 @@ def read_rows(module, residual_rows, layout: int | None = None):
         raise RuntimeError("slab.gr: the module's weights have no norm_scale_rows (gamma/4 over the 32 tile rows, demo gr.py:341-347)")
     n, inv = g.norm(residual_rows, gathered, gamma)
     ttnn.deallocate(gathered)
-    partial = prefill_linear(n, module.weights.down_inject, module.prefill_dense.program_config(rows, B * HL, PW),
-                             compute_kernel_config=module.compute_config, dtype=ttnn.float32)
+    partial = project(ttnn, module, n, module.weights.down_inject, rows, B * HL, PW, "down", projections, dtype=ttnn.float32)
     ttnn.deallocate(n)
     parts = ttnn.all_gather(partial, dim=0, cluster_axis=1, memory_config=dram)
     ttnn.deallocate(partial)
     low, inj = g.mid(parts)
     ttnn.deallocate(parts)
-    up = prefill_linear(low, module.weights.up, module.prefill_dense.program_config(rows, PW, B * HL),
-                        compute_kernel_config=module.compute_config)
+    up = project(ttnn, module, low, module.weights.up, rows, PW, B * HL, "up", projections)
     ttnn.deallocate(low)
     block = g.gate(up, residual_rows, inv, gamma)
     ttnn.deallocate(up)

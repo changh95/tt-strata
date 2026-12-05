@@ -470,6 +470,30 @@ def test_units_cover_the_slab_once(rows, layout):
             assert max(map(len, runs)) - min(map(len, runs)) <= 1
 
 
+def test_the_direct_projection_configs(monkeypatch):
+    """RP2a-3: the demo's prefill config for each projection with C1's K block (down 16, up 12 tiles): the same grid, per-core blocks
+    and subblock, built once a (rows, K, N); a K block that does not divide K is refused."""
+    import types as _types
+    t = _types.SimpleNamespace(MatmulMultiCoreReuseMultiCastProgramConfig=lambda **k: _types.SimpleNamespace(**k))
+    seen = []
+
+    def base(m, k, n):
+        seen.append((m, k, n))
+        return _types.SimpleNamespace(compute_with_storage_grid_size=_types.SimpleNamespace(x=6, y=10), in0_block_w=8, out_subblock_h=1,
+                                      out_subblock_w=2, per_core_M=7, per_core_N=2)
+    module = _types.SimpleNamespace(prefill_dense=_types.SimpleNamespace(program_config=base))
+    monkeypatch.setattr(GR, "_CONFIGS", {})
+    c = GR.direct_config(t, module, 2048, B * HL, PW, "down")
+    assert (c.compute_with_storage_grid_size, c.in0_block_w, c.out_subblock_h, c.out_subblock_w, c.per_core_M, c.per_core_N) == \
+        ((6, 10), 16, 1, 2, 7, 2) and not c.transpose_mcast and not c.fuse_batch
+    assert GR.direct_config(t, module, 2048, B * HL, PW, "down") is c and seen == [(2048, B * HL, PW)]
+    assert GR.direct_config(t, module, 2048, PW, B * HL, "up").in0_block_w == 12
+    assert (B * HL // 32) % GR.IN0_BLOCK_W["down"] == 0 and (PW // 32) % GR.IN0_BLOCK_W["up"] == 0
+    monkeypatch.setitem(GR.IN0_BLOCK_W, "up", 7)
+    with pytest.raises(ValueError, match="does not divide"):
+        GR.direct_config(t, module, 1024, PW, B * HL, "up")
+
+
 def test_f32_bits():
     assert GR.f32_bits(1.0) == 0x3F800000 and struct.unpack("<f", struct.pack("<I", GR.f32_bits(1.0 / H)))[0] == np.float32(1.0 / H)
 
@@ -516,7 +540,7 @@ def fake_ttnn(alive, programs):
     t.DRAM_MEMORY_CONFIG, t.TILE_LAYOUT, t.ROW_MAJOR_LAYOUT, t.float32, t.bfloat16 = "DRAM", "TILE", "RM", "f32", "bf16"
     for name in ("CBFormatDescriptor", "CBDescriptor", "KernelDescriptor", "ProgramDescriptor", "MeshProgramDescriptor",
                  "DataMovementConfigDescriptor", "CoreRange", "CoreCoord", "CoreRangeSet", "MeshCoordinateRange", "MeshCoordinate",
-                 "RuntimeArgs", "Shape"):
+                 "RuntimeArgs", "Shape", "MatmulMultiCoreReuseMultiCastProgramConfig"):
         setattr(t, name, type(name, (Rec,), {}))                  # one class each (a member set on one stays on it)
 
     class ComputeConfigDescriptor(Rec):                            # its unpack_to_dest_mode: a vector type of its own (a list here)
@@ -583,6 +607,14 @@ def fake_ttnn(alive, programs):
                 o.chips[chip] = v.astype(np.float32)
         return outs[0]
     t.generic_op = generic_op
+
+    def linear(x, w, memory_config=None, program_config=None, compute_kernel_config=None, dtype=None):     # the direct projections
+        assert memory_config == "DRAM" and isinstance(program_config, t.MatmulMultiCoreReuseMultiCastProgramConfig)
+        programs.append(("linear", program_config.in0_block_w, id(w)))
+        out = [(torch.from_numpy(a[0, 0]).double() @ torch.from_numpy(b[0, 0]).double()).float().numpy()[None, None]
+               for a, b in zip(x.c(), w.c())]
+        return FakeT(out if dtype == "f32" else [bf16(o) for o in out], dtype or "bf16", alive)
+    t.linear = linear
     return t
 
 
@@ -601,6 +633,7 @@ def test_read_and_write_rows_on_a_stand_in(monkeypatch):
     dm = _types.ModuleType(pkg + ".decode_matmul")
 
     def prefill_linear(x, w, cfg, compute_kernel_config=None, dtype=None):
+        programs.append(("prefill_linear", cfg.k, id(w)))
         out = [(torch.from_numpy(a[0, 0]).double() @ torch.from_numpy(b[0, 0]).double()).float().numpy()[None, None]
                for a, b in zip(x.c(), w.c())]
         return FakeT(out if dtype == "f32" else [bf16(o) for o in out], dtype or "bf16", alive)
@@ -614,6 +647,7 @@ def test_read_and_write_rows_on_a_stand_in(monkeypatch):
     for name, mod in ((pkg + ".decode_matmul", dm), (pkg + ".gr", grm)):
         monkeypatch.setitem(sys.modules, name, mod)
     monkeypatch.setattr(GR, "_PROGRAMS", {})
+    monkeypatch.setattr(GR, "_CONFIGS", {})
 
     g = torch.Generator().manual_seed(81)
     w = G.prepare(torch.randn(B * H, generator=g, dtype=torch.float64) * 0.1,
@@ -630,8 +664,11 @@ def test_read_and_write_rows_on_a_stand_in(monkeypatch):
         down_inject=FakeT([c["down_inject"].numpy().astype(F32)[None, None] for c in w], "bf16", keep),
         up=FakeT([c["up"].numpy().astype(F32)[None, None] for c in w], "bf16", keep))
     mesh = _types.SimpleNamespace(get_num_devices=lambda: 4, compute_with_storage_grid_size=lambda: _types.SimpleNamespace(x=11, y=10))
+    def prefill_config(m, k, n):                                     # the demo's wide prefill config's fields (prefill_dense.py:170-180)
+        return _types.SimpleNamespace(compute_with_storage_grid_size=_types.SimpleNamespace(x=6, y=10), in0_block_w=8, out_subblock_h=1,
+                                      out_subblock_w=2, per_core_M=7, per_core_N=2, k=k)
     module = _types.SimpleNamespace(mesh_device=mesh, weights=weights, compute_config="cc",
-                                    prefill_dense=_types.SimpleNamespace(program_config=lambda m, k, n: (m, k, n)))
+                                    prefill_dense=_types.SimpleNamespace(program_config=prefill_config))
     rng = np.random.default_rng(82)
     r_np = [bf16(rng.standard_normal((1, B, R, HL)).astype(F32) * 3) for _ in range(4)]
     residual = FakeT(r_np, "bf16", keep)
@@ -650,10 +687,16 @@ def test_read_and_write_rows_on_a_stand_in(monkeypatch):
                         torch.from_numpy(state.injection.c()[0][0, 0, :, :4]).double())
     for c in range(4):
         close_bf16(out.c()[c][0], want[c].numpy().astype(F32), frac=0.999, rel=1e-4)
-    assert programs == [("norm", 4), ("mid", 4), ("gate", 4), ("write", 4)]
+    assert programs == [("norm", 4), ("linear", 16, id(weights.down_inject)), ("mid", 4), ("linear", 12, id(weights.up)), ("gate", 4),
+                        ("write", 4)]                                   # the direct projections on the module's own weights
     assert GR.programs(mesh, rows) is GR.programs(mesh, rows) and len(GR._PROGRAMS) == 1
-    block0, state0 = GR.read_rows(module, residual, layout=0)                  # RP2a-1's layout: its own programs, the same results
+    del programs[:]
+    block0, state0 = GR.read_rows(module, residual, layout=0, projections="copy")  # RP2a-1 as it served: the same results
     out0 = GR.write_rows(module, y, state0, layout=0)
+    assert [p for p in programs if p[0] in ("linear", "prefill_linear")] == [("prefill_linear", 2560, id(weights.down_inject)),
+                                                                             ("prefill_linear", 384, id(weights.up))]
+    with pytest.raises(ValueError, match="projections"):
+        GR.read_rows(module, residual, projections="other")
     assert all(np.array_equal(a, b) for x, z in ((block, block0), (state.injection, state0.injection), (out, out0))
                for a, b in zip(x.c(), z.c()))
     assert len(GR._PROGRAMS) == 2 and {k[2] for k in GR._PROGRAMS} == {0, 1}

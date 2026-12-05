@@ -273,3 +273,32 @@ the engine's warm passes (`tt/slab/gr_tap.py` WARM, both layouts), so our fp32 s
 the captures (incident 2026-12-05's rule). Then, where the serving round's PLE + GR config and its records exist, an engine smoke on
 it with layout 1 serving: the startup replay of records made with layout 0 is the end-to-end check. Estimated (§5): gate 211 to about
 130-150 µs, write 109 to 55-65, mid 63 to about 20, norm about 5 µs less: about -15 to -19 ms a slab.
+
+## 7. RP2a-3: the projections without the weight copy
+
+**C1** (queue182, 2026-12-05, `tt/tools/gr_mm_probe.py`, e3b17254; `probes/p1/c1-grmm/grmm.json`; 2048 rows, the GR's compute config:
+HiFi4, fp32 accumulation; random operands on all four chips). The demo's prefill call (`prefill_linear`, demo decode_matmul.py:359-375)
+copies the decode's DRAM width-sharded weight to an interleaved tensor before every linear, with the note that the 2D multicast
+program "admits a sharded in1 but reads it wrong". Every case the probe ran gave today's bits, the direct reads of the width-sharded
+weight included: for down (per_core_N 2 on 2-tile bank shards) and for up (per_core_N 8 on 10-tile bank shards: a core's columns
+cross a bank boundary), with today's configs and with the swept ones. The demo's warning does not show for these shapes and configs;
+the bitwise gate stays. ms a call:
+
+| | served (copy + linear) | the copy alone | resident, today's config | direct, today's config | direct, best |
+|---|---|---|---|---|---|
+| down 2560 -> 384 | 0.103 | 0.014 | 0.091 | 0.093 | 0.082 (in0_block_w 16) |
+| up 384 -> 2560 | 0.085 | 0.014 | 0.075 | 0.073 | 0.0665 (in0_block_w 12) |
+
+The best direct configs keep the demo's grid and blocks (down 6 x 10 cores, 7 x 2 tiles a core, subblock 1 x 2; up 10 x 10, 7 x 8,
+1 x 4) and widen the K block. In0_block_w changes the K blocks' count, not the order of the fp32 sums: every swept K block gave the
+same bits. Their circular buffers, as the probe estimates them: 704 KB (down) and 1.08 MB (up) a core, against today's 410 and 713 KB.
+The engine's L1 allocator reports about 1.24 MB a bank free at startup (the resident's buffers and the demo's); whether up's buffers
+fit beside the engine's L1 during a slab is what the serving smoke checks: tt-metal checks every launch's circular buffers against
+the lowest occupied L1 address and throws on a clash (tt_metal/impl/program/program.cpp:2575-2679, :3525-3539), so a clash fails the
+engine's warm pass instead of hanging.
+
+**RP2a-3** (`tt/slab/gr.py` PROJECTIONS, PROJECTION = "direct"): the read's two projections are `ttnn.linear` on the module's
+width-sharded weights with those configs (`direct_config`: the demo's config for the slab form with IN0_BLOCK_W's K block) instead of
+`prefill_linear`. No copy, no extra DRAM (a resident interleaved copy would have cost about 385 MB a chip), the same bits. Expected
+about -40 µs a read, -4 ms a slab. slab_check gr runs ours once more with the copying projections in the same layout:
+verdict_projections needs the same bits, and verdict_speed also needs our read faster than that one.

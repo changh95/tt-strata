@@ -417,28 +417,40 @@ def test_the_gr_mode_end_to_end_on_a_fake_engine(monkeypatch, tmp_path):
     # --gr-ours: the plumbing, with "ours" (both layouts) standing in as the demo's own outputs (equal to the demo: accurate, repeatable)
     warms = []
     monkeypatch.setattr(S, "warm_ours_gr", lambda ttnn, entry, key: (warms.append(key), key)[1])
-    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None: {k: v for k, v in S.read_gr_tap(ttnn, entry).items()
-                                                                            if k in ("blk_out", "inj", "res_out")})
-    ms = {"ours_read": 0.8, "ours_write": 0.06, "old_read": 0.9, "old_write": 0.11, "demo_read": 1.1, "demo_write": 0.15}
+    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None, projections=None: {
+        k: v for k, v in S.read_gr_tap(ttnn, entry).items() if k in ("blk_out", "inj", "res_out")})
+    ms = {"ours_read": 0.8, "ours_write": 0.06, "copy_read": 0.84, "copy_write": 0.06, "old_read": 0.9, "old_write": 0.11,
+          "demo_read": 1.1, "demo_write": 0.15}
     monkeypatch.setattr(S, "time_gr", lambda *a, **k: dict(ms))
     T.TAP.clear()
     T.INSTALLED.clear()
     rep = S.run_gr(types.SimpleNamespace(**{**vars(ns), "gr_ours": True}), types.SimpleNamespace(), lambda m: None)
     assert "error" not in rep and rep["verdict_gr"]["pass"] and rep["verdict_repeat"]["pass"] and rep["verdict_layouts"]["pass"]
+    assert rep["verdict_projections"]["pass"]
     assert rep["warmed"] == ["0:attn", "0:mlp", "23:attn", "23:mlp"] and len(warms) == 4      # in the engine's warm, once a block
     assert rep["verdict_speed"]["pass"] and rep["verdict_speed"]["cases"]["p0 0:attn"]["saved_ms_a_slab"] == pytest.approx(14.4)
+    assert rep["verdict_speed"]["cases"]["p0 0:attn"]["projections_saved_ms_a_slab"] == pytest.approx(3.84)
     s = rep["summary"]["p0"]["0:attn"]["ours"]
     assert s["verdict"] and s["repeat"] and s["layouts_equal"] and s["ms"] == ms and s["vs_demo_block"][1] == 0
     # a layout that moves a bit, or a slower one, fails its verdict
-    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None: {k: (v if layout is None or k != "res_out" else
-                                                                                [x + 2.0 ** -6 for x in v])
-                                                                            for k, v in S.read_gr_tap(ttnn, entry).items()
-                                                                            if k in ("blk_out", "inj", "res_out")})
+    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None, projections=None: {
+        k: (v if layout is None or k != "res_out" else [x + 2.0 ** -6 for x in v])
+        for k, v in S.read_gr_tap(ttnn, entry).items() if k in ("blk_out", "inj", "res_out")})
     monkeypatch.setattr(S, "time_gr", lambda *a, **k: {**ms, "ours_read": 0.95})
     T.TAP.clear()
     T.INSTALLED.clear()
     rep = S.run_gr(types.SimpleNamespace(**{**vars(ns), "gr_ours": True}), types.SimpleNamespace(), lambda m: None)
     assert not rep["verdict_layouts"]["pass"] and not rep["verdict_speed"]["pass"] and rep["verdict_gr"]["pass"]
+    assert rep["verdict_projections"]["pass"]                         # (only layout 0 moved a bit here)
+    # projections that move a bit, or a read no faster than with the copying projections, fail theirs
+    monkeypatch.setattr(S, "run_ours_gr", lambda ttnn, entry, layout=None, projections=None: {
+        k: (v if projections is None or layout == 0 or k != "blk_out" else [x + 2.0 ** -6 for x in v])
+        for k, v in S.read_gr_tap(ttnn, entry).items() if k in ("blk_out", "inj", "res_out")})
+    monkeypatch.setattr(S, "time_gr", lambda *a, **k: {**ms, "copy_read": 0.79})
+    T.TAP.clear()
+    T.INSTALLED.clear()
+    rep = S.run_gr(types.SimpleNamespace(**{**vars(ns), "gr_ours": True}), types.SimpleNamespace(), lambda m: None)
+    assert not rep["verdict_projections"]["pass"] and rep["verdict_layouts"]["pass"] and not rep["verdict_speed"]["pass"]
     # a block never warmed (its first write under a trace capture) is not run, and fails the verdicts
     monkeypatch.setattr(t, "is_trace_capture_active", lambda mesh: True)
     T.TAP.clear()
