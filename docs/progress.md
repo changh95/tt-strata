@@ -584,3 +584,29 @@ Evidence: `docs/tt/evidence/p1-prefill-ple-gr-serving-2026-12-05.json` (queue181
   the engine's warm passes); the rule for every check tool: no program that owns device memory is first built after the captures.
 - **Next:** RP2a-2 (the same bits, the GR kernels' units and batches, estimated -15 to -19 ms a slab) and a probe of the GR
   projections' configs and per-call weight copy are queued; bit-changing levers wait for the next records round.
+
+## 2026-12-05: records round 2: the GR partials all-reduced and the PLE one pass on every form serve by default (prompt +1 / +2 / +1.5%)
+Evidence: `docs/tt/evidence/p1-prefill-round2-2026-12-05.json` (queue197-199).
+- **Serving** (cc63c067): make_run_config's default is now
+  `run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-everyple-slabgr-grar-ring.json` (`--prefill-ple every --gr-partials allreduce`
+  on the previous serving config). It requires its own records,
+  `ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-everyple-slabgr-grar-ring-greedy-records.jsonl`. The previous serving config
+  (`...-slabple-slabgr-ring`) and its records are superseded, kept on disk: they still replay, since gather is the engine's default.
+- **The GR partials** (`--gr-partials allreduce`, a records-gated switch): ttnn.all_reduce sums the gate's 4 chips' fp32 partials
+  instead of an all-gather and a chip-order sum. Read 0.60 against 0.67 ms, about -7 ms a 2,048-row slab. The MTP layer's one-pass
+  GR checked in this round: block rel 0.0019-0.0023 against the float64 oracle, the demo's 0.0038-0.0046.
+- **The PLE on every form** (ac4c538c; demo hook p1-slab-ple 0002): the one pass also on the 32- and 128-row chunks: 0.39 against the
+  demo's 0.73 ms at 32 rows, 0.57 against 1.91 ms at 128. The chunk forms take the reference's per-branch gammas, as the slabs do,
+  and the demo's chunk gate (three token-major fp32 L1 tensors, about 1.1 MB a bank at 128 rows) no longer serves. decode2
+  re-measures the persistent-L1 edge on it (`probes/p1/l1edge`).
+- **The checks' taps** (ac4c538c): every engine mode of slab_check now puts its own drop-in back on the demo's path
+  (`slab_check.tap_engine`). With the serving config's switches on, the PLE tap had wrapped our own pass (queue197).
+- **Gates:** the smoke (start, bitexact, stop, quit; startup 226 s); records `--repeat 2` 13/13 identical; Ref A' 13 hard
+  mismatches / 25 near ties, exact 1,072 of 1,110 (the previous serving config: 15 / 28, 1,047 of 1,090); G7 49/50.
+- **Speed** (same build, back to back, start below 50 C, max 66.5 C, AICLK 1350 MHz): prompt 2,272 / 3,715 / 4,197 -> 2,292 / 3,775
+  / 4,260 tok/s at 1K / 4K / 32K (+0.9% / +1.6% / +1.5%); the 32K prompt 7.64 -> 7.52 s (-113 ms). Output 151 / 144 / 137 against 155 /
+  141 / 143 tok/s: the generated text differs from the first tokens on (the prompt state moved), so MTP's acceptance differs; the
+  per-token time moves by -2.5% to +4.9% by prompt, +1.5% on the mean, inside the previous config's own spread (3.8%), and the
+  resident's L1 report is identical (no decode program changed). Against the stop line: prompt 1K passes, 4K 78%, 32K 75%; output
+  89% / 85% / 80% of 170.
+- **Next:** a fresh device profile of the new serving slab, then the column-split slab MoE's in-place combine in B' with a G2 probe.

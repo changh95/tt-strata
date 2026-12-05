@@ -1,0 +1,162 @@
+{
+ "date": "2026-12-05",
+ "stage": "P1 prefill: records round 2, the GR partials all-reduced and the PLE one pass on every form (the 32- and 128-row chunks too) in serving",
+ "code": "ac4c538c (the PLE one pass on the chunk forms: tt/slab/ple.py inject_chunk, --prefill-ple every, slab_check ple --ple-chunks, slab_check.tap_engine), cc63c067 (--gr-partials gather|allreduce: tt/slab/gr.py STRATA_GR_PARTIALS, INFO prefill_gr_partials, make_run_config's -grar records and the every-before-slab default order); the demo hooks tt/patches/p1-slab-ple 0002 (d98dbd5621d) and p1-slab-moe 0002 (9a1fdc2abf8, opt-in, the column layout's) on the tt-metal-p1 branch, Python only; queue197-199, strata-data/probes/p1/plechunks/ple-chunks.sh (08272660), round2/records-round2.sh (899825dd)",
+ "what": {
+  "gr_partials": "the GR gate's 4 chips' fp32 partials summed by ttnn.all_reduce (reduce-scatter + all-gather for the fp32 [1, 1, 2048, 384] TILE partial) instead of all-gathered and summed in chip order: queue188 on backbone layers 0 / 23 / 47, read 0.596-0.604 against 0.668-0.686 ms, -6.6 to -7.8 ms a 2,048-row slab, block rel 0.0019-0.0021 against the float64 oracle (the demo's 0.0035-0.0046); this round the MTP layer's one-pass GR, below",
+  "ple_every": "the PLE one pass on the 32- and 128-row chunk forms (the prefill's chunks and padded tail) through the demo's chunk hook (QWEN38_SLAB_PLE_CHUNK): queue198, every verdict against the float64 oracle passed; 128 rows 0.571 against the demo's 1.907 ms, 32 rows 0.392 against 0.731 ms; the chunk forms take the reference's per-branch gammas as the slabs do; the demo's chunk gate and its three token-major fp32 L1 tensors (about 1.1 MB a bank at 128 rows) are gone from serving (decode2 re-measures the persistent-L1 edge: probes/p1/l1edge)"
+ },
+ "configs": {
+  "serving": "strata-data/run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-everyple-slabgr-grar-ring.json (make_run_config's default from this round)",
+  "records_required": "strata-data/ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-everyple-slabgr-grar-ring-greedy-records.jsonl",
+  "superseded": "strata-data/run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-slabple-slabgr-ring.json and its records strata-data/ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-slabple-slabgr-ring-greedy-records.jsonl: kept on disk, still consistent (--gr-partials gather is the engine's default), no longer the default"
+ },
+ "steps": {
+  "rd_mtp_gr": {
+   "what": "slab_check gr --gr-ours --gr-layers mtp --gr-variant PARTIALS=allreduce, the tap on the demo's GR (tap_engine)",
+   "verdicts": {
+    "contract": true,
+    "repeat": true,
+    "kernel": true,
+    "accuracy": true
+   },
+   "block_rel_vs_oracle_ours_demo": {
+    "p0 attn": [
+     0.002281,
+     0.004604
+    ],
+    "p0 mlp": [
+     0.001894,
+     0.003857
+    ],
+    "far attn": [
+     0.002241,
+     0.00461
+    ],
+    "far mlp": [
+     0.001879,
+     0.003819
+    ]
+   },
+   "ms_read_ours_old": [
+    0.5985,
+    0.6731
+   ]
+  },
+  "rd_smoke": {
+   "phases": {
+    "start": true,
+    "bitexact": true,
+    "stop": true,
+    "quit": true
+   },
+   "startup_s": 226,
+   "info": {
+    "prefill_ple_chunks": "slab.ple:inject_chunk",
+    "prefill_ple_forms": "32/128/512/1024/2048",
+    "prefill_ple_gamma": "reference",
+    "prefill_gr_partials": "allreduce",
+    "prefill_gr_reads": 3528,
+    "prefill_gr_writes": 3528,
+    "prefill_moe_calls": 1764
+   }
+  },
+  "records": {
+   "repeat": "13/13 streams identical",
+   "decode": "resident-mtp deterministic",
+   "startup_replay_gate": "pass"
+  },
+  "ref_a_prime": {
+   "new": {
+    "hard": 13,
+    "near": 25,
+    "exact": 1072,
+    "compared": 1110
+   },
+   "previous_serving": {
+    "hard": 15,
+    "near": 28,
+    "exact": 1047,
+    "compared": 1090
+   }
+  },
+  "g7": "49/50 (gsm8k50)"
+ },
+ "speed": {
+  "method": "engine_speed --gen 256, code-review 1K / 4K / 32K, two runs each, the new config then the previous serving config, same build back to back, start below 50 C, max 66.5 C, AICLK up to 1350 MHz, no thermal trips",
+  "prompt_tok_s": {
+   "1K": [
+    2291.5,
+    2272.2
+   ],
+   "4K": [
+    3774.7,
+    3715.0
+   ],
+   "32K": [
+    4260.1,
+    4197.3
+   ],
+   "_columns": [
+    "new",
+    "previous"
+   ]
+  },
+  "prompt_ms": {
+   "1K": [
+    436.4,
+    440.1
+   ],
+   "4K": [
+    1059.7,
+    1076.8
+   ],
+   "32K": [
+    7524.7,
+    7637.3
+   ]
+  },
+  "output_tok_s": {
+   "1K": [
+    151.0,
+    154.6
+   ],
+   "4K": [
+    144.1,
+    140.5
+   ],
+   "32K": [
+    136.7,
+    143.4
+   ]
+  },
+  "decode_ms_per_token_mean": [
+   6.959,
+   6.855
+  ],
+  "gates": {
+   "32K prompt <= previous": true,
+   "decode mean within the previous config's run-to-run spread (3.79%)": true,
+   "resident L1 report identical (9 lines)": true
+  },
+  "decode_reading": "the generated text differs from the previous config's from token 1-44 on every prompt (the prompt state moved), so MTP's acceptance differs: per prompt the new config's ms per token is -2.5% (4K), +2.3% (1K), +4.9% (32K), the mean +1.5%, inside the previous config's own spread; the round changed no decode program (the resident's L1 report identical); the DONE line has no draft counts, so acceptance is not separated further",
+  "stop_line": "prompt >= 1,578 / 4,825 / 5,692 tok/s, output >= 170: 1K passes, 4K 78%, 32K 75%; output 89% / 85% / 80%"
+ },
+ "next": [
+  "a fresh device profile of the new serving slab (all four drop-ins, the ring, PARTIALS, the PLE on every form): rank what is left",
+  "the column-split slab MoE's in-place combine in B' (G2's margin 1.089) with a G2 probe",
+  "decode2's L1 edge with --prefill-ple every (probes/p1/l1edge)"
+ ],
+ "raw": [
+  "strata-data/probes/p1/queue197.log",
+  "strata-data/probes/p1/queue198.log",
+  "strata-data/probes/p1/queue199.log",
+  "strata-data/probes/p1/round2/records-round2.log",
+  "strata-data/probes/p1/rd-mtp-gr/gr.json",
+  "strata-data/probes/p1/rd-smoke/smoke.json",
+  "strata-data/probes/p1/rd-speed/speed.json",
+  "strata-data/probes/p1/rd-base/speed.json",
+  "strata-data/ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-everyple-slabgr-grar-ring-records/check.json",
+  "strata-data/probes/p1/ple-chk/ple.json"
+ ]
+}
