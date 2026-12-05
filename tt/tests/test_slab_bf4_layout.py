@@ -126,3 +126,97 @@ def test_unpack_expert_inverts_the_packer(mcu):
         gate_up, down = B.unpack_expert(t01, t2, e)
         assert torch.equal(gate_up, torch.cat([w0[0, e].T, w1[0, e].T]))
         assert torch.equal(down, w2[0, e].T)
+
+
+# ---- the column split (P1 MoE balance, docs/tt/moe-balance-plan.md §3) -------------------------------------------------------------
+
+def tagged_global(rows, cols, base, g0):
+    """tagged() for chip experts g0 .. g0 + E - 1: tile (a, b) of global expert g = base + g * 1e6 + a * 1000 + b"""
+    return tagged(rows, cols, base + g0 * 1_000_000)
+
+
+def packed_chips(m, make):
+    """The four chips' packed tensors, concatenated on dim 2 as the demo splits them (w01 [8, 1, 4 E, 10, 320, 128], w2 [.., 5, ..]),
+    and their tiles [4, 8, E, blocks, 40, 32, 32]; make(chip) -> (w0, w1, w2) of the chip's E experts"""
+    p = [pack(m, *make(c)) for c in range(B.CHIPS)]
+    cat01, cat2 = torch.cat([x[0] for x in p], dim=2), torch.cat([x[1] for x in p], dim=2)
+    return cat01, cat2, torch.stack([B.as_tiles(x[0]) for x in p]), torch.stack([B.as_tiles(x[1]) for x in p])
+
+
+def test_cs_map_is_a_bijection_on_the_packed_tiles():
+    src = B.cs_sources()                                                       # (asserts every slot is filled once)
+    used = sorted(v for chip in src for b in chip for v in b)
+    want = sorted([(0, s, blk, t) for s in range(B.RING) for blk in range(B.W01_BLOCKS) for t in range(B.BLOCK_TILES)]
+                  + [(1, s, blk, t) for s in range(B.RING) for blk in range(B.W2_BLOCKS) for t in range(B.BLOCK_TILES)])
+    assert used == want
+    assert B.CHIPS * B.RING * B.CS_W01_TILES == B.RING * B.W01_BLOCKS * B.BLOCK_TILES                     # 3,200
+    assert B.CHIPS * B.RING * (B.CS_PIECE_TILES - B.CS_W01_TILES) == B.RING * B.W2_BLOCKS * B.BLOCK_TILES  # 1,600
+    assert B.CS_W01_BYTES * B.CHIPS == B.W01_BANK_BYTES and B.CS_W2_BYTES * B.CHIPS == B.W2_BANK_BYTES
+
+
+def test_cs_piece_rows_are_the_specs():
+    """§3: W01 row i = K tile 10 b + i, [G c0, U c0, ..., G c4, U c4]; W2 row j = K tile 5 c + j, outputs 10 b .. 10 b + 9"""
+    for c in range(B.NT):
+        for k in range(B.HT):
+            for up in (0, 1):
+                chip, b, t = B.cs_w01_slot(c, k, up)
+                assert chip == c // 5 and b == k // 10 and divmod(t, B.CS_ROW) == (k - 10 * b, 2 * (c - 5 * chip) + up)
+                assert B.cs_w01_byte(7, t) == 7 * 57_600 + t * 576
+    for n in range(B.NT):
+        for h in range(B.HT):
+            chip, b, t = B.cs_w2_slot(n, h)
+            assert chip == n // 5 and b == h // 10 and divmod(t - B.CS_W01_TILES, B.CS_ROW) == (n - 5 * chip, h - 10 * b)
+            assert B.cs_w2_byte(7, t) == 7 * 28_800 + (t - 100) * 576
+
+
+def test_every_gate_up_and_down_tile_lands_where_the_column_split_says(mcu):
+    _, _, t01, t2 = packed_chips(mcu, lambda c: (tagged_global(H, N, 1, E * c), tagged_global(H, N, 500_000, E * c),
+                                                 tagged_global(N, H, 7, E * c)))
+    c01, c2 = B.cs_regroup(t01, t2)
+    assert tuple(c01.shape[:4]) == (B.CHIPS, B.RING, B.CHIPS * E, B.CS_W01_TILES)
+    for g in range(B.CHIPS * E):
+        for k in range(B.HT):
+            for c in range(B.NT):
+                for up, base in ((0, 1), (1, 500_000)):
+                    chip, b, t = B.cs_w01_slot(c, k, up)
+                    tile = c01[chip, b, g, t]
+                    assert int(tile.min()) == int(tile.max()) == base + g * 1_000_000 + k * 1000 + c, (g, k, c, up)
+        for n in range(B.NT):
+            for h in range(B.HT):
+                chip, b, t = B.cs_w2_slot(n, h)
+                tile = c2[chip, b, g, t - B.CS_W01_TILES]
+                assert int(tile.min()) == int(tile.max()) == 7 + g * 1_000_000 + n * 1000 + h, (g, n, h)
+
+
+def test_cs_regroup_alike_on_numpy_and_torch():
+    import numpy as np
+    rng = np.random.default_rng(2)
+    w01 = rng.integers(0, 255, (B.CHIPS, B.RING, E, B.W01_BLOCKS, B.BLOCK_TILES, 5), dtype=np.uint8)
+    w2 = rng.integers(0, 255, (B.CHIPS, B.RING, E, B.W2_BLOCKS, B.BLOCK_TILES, 5), dtype=np.uint8)
+    a = B.cs_regroup(w01, w2)
+    b = B.cs_regroup(torch.from_numpy(w01), torch.from_numpy(w2))
+    assert all(np.array_equal(x, y.numpy()) for x, y in zip(a, b))
+
+
+def test_cs_tensors_hold_every_expert_whole_where_the_bytes_say(mcu):
+    """cs_tensors keeps the demo's shapes; a chip's banks (cs_pieces) give every expert's quarter back (cs_unpack_expert), and a bank's
+    tiles in order sit at cs_w01_byte / cs_w2_byte"""
+    g = torch.Generator().manual_seed(4)
+    ws = {c: (torch.randn(1, E, H, N, generator=g), torch.randn(1, E, H, N, generator=g), torch.randn(1, E, N, H, generator=g))
+          for c in range(B.CHIPS)}
+    w01, w2, _, _ = packed_chips(mcu, lambda c: ws[c])
+    c01, c2 = B.cs_tensors(w01, w2)
+    assert c01.shape == w01.shape and c2.shape == w2.shape
+    pieces = [B.cs_pieces(c01[:, :, c * E:(c + 1) * E], c2[:, :, c * E:(c + 1) * E]) for c in range(B.CHIPS)]
+    p01, p2 = torch.stack([p[0] for p in pieces]), torch.stack([p[1] for p in pieces])           # [4, 8, 4 E, 100 | 50, 32, 32]
+    for gid in range(B.CHIPS * E):
+        w0, w1, wd = (x[0, gid % E] for x in ws[gid // E])
+        gate_up, down = B.cs_unpack_expert(p01, p2, gid)
+        assert torch.equal(gate_up, torch.cat([w0.T, w1.T])) and torch.equal(down, wd.T), gid
+    # a bank's tiles in the order the tensor holds them (as_tiles' flat order) are at the byte helpers' offsets
+    flat01 = B.as_tiles(c01[:, :, :E]).reshape(B.RING, -1, 32, 32)                              # chip 0, [8, 4 E x 100, 32, 32]
+    flat2 = B.as_tiles(c2[:, :, :E]).reshape(B.RING, -1, 32, 32)
+    for gid, t in ((0, 0), (3, 57), (B.CHIPS * E - 1, 99)):
+        assert torch.equal(flat01[2, B.cs_w01_byte(gid, t) // B.TILE_BYTES], p01[0, 2, gid, t])
+    for gid, t in ((1, 100), (5, 149)):
+        assert torch.equal(flat2[6, B.cs_w2_byte(gid, t) // B.TILE_BYTES], p2[0, 6, gid, t - B.CS_W01_TILES])

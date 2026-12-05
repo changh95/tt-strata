@@ -48,17 +48,26 @@ as today. Chip c's columns are today's ring roles 2c (columns 5c..5c+2) and 2c +
 **Within a chip: K split over the 8 banks.** Bank position b (the chip's ring order, `ring_order[b]`, as today) holds per expert:
 - W01 piece: K tiles [10b, 10b + 10) × the chip's 5 columns × (gate, up) = 100 tiles, 57,600 B (2.5 blocks of 23,040 B);
 - W2 piece: the chip's 5 K tiles × output tiles [10b, 10b + 10) = 50 tiles, 28,800 B (1.25 blocks).
-86,400 B per expert per bank, contiguous (W01 then W2); 44.24 MB per bank per layer, as today. Why not columns to banks: 5 columns over
-8 banks leaves banks without W01 (5.25 blocks an expert on five banks, 1.25 on three), and the decode MoE is bank-bound.
+86,400 B per expert per bank (the W01 piece in the layer's w0_w1 tensor, the W2 piece in its w2 tensor: Address, below); 44.24 MB
+per bank per layer, as today. Why not columns to banks: 5 columns over 8 banks leaves banks without W01 (5.25 blocks an expert on five
+banks, 1.25 on three), and the decode MoE is bank-bound.
 
 **Tile order in a bank piece:**
 - W01: 10 rows (k = 10b + i, i = 0..9), each [G c0, U c0, G c1, U c1, G c2, U c2, G c3, U c3, G c4, U c4] (c_j = 5c + j): a ct-4 / ct-4 /
   ct-2 split per row reads the first 4, next 4 and last 2 tiles of a row (the decode's DEST passes; the slab MoE's two passes).
 - W2: 5 rows (K tile 5c + j, j = 0..4), each the 10 output tiles 10b .. 10b + 9.
 
-**Address.** Per layer one tensor per chip, HEIGHT_SHARDED in DRAM over the 8 banks in ring order, 512 × 86,400 B per bank:
-`byte(bank ring_order[b]) = base[l] + e × 86,400 + (W01: (10 i + t) × 576 | W2: 57,600 + (10 j + t) × 576)`; base[l] from an address
-table (the 49 tensors' strides are not guaranteed, as today's 98).
+**Address.** Per layer the demo's two tensors, with the demo's shapes, memory configs and mesh split ([8, 1, 512, 10 | 5, 320, 128]
+bfloat4_b, HEIGHT_SHARDED over the 8 banks in ring order, dim 2 split 128 a chip). A bank holds as many tiles as before (w0_w1:
+512 × 100 = 128 × 10 × 40; w2: 512 × 50 = 128 × 5 × 40); only the tiles' meaning changes. For global expert e (0..511):
+- `w0_w1: byte(bank ring_order[b]) = base01[l] + e × 57,600 + (10 i + t) × 576`;
+- `w2: byte(bank ring_order[b]) = base2[l] + e × 28,800 + (10 j + t) × 576`;
+- the bases from the address table, as today's 98 (the tensors' strides are not guaranteed).
+
+Why the demo's two tensors and not one 86,400 B piece: the cache keeps the demo's file form (headers, byte counts, manifest schema), so
+the demo's loader and `flashnext.routed_from_cache` load it unchanged, with no new memory config; the decode reads two tensors a layer
+today. One piece would save one DRAM read per expert and bank, and would need a new tensor form for the files, the loaders and the
+memory configs.
 
 ## 4. Decode (work items b and d: decode2)
 
@@ -94,7 +103,8 @@ targeted walk of the partial / owner / multicast counts only).
 The column-split path replaces code rather than adding it: W01's loop is simpler (no pair / half split, no cross-bank half blocks),
 W2's is shorter (kt 5). The partial send and the owner's sum are new. Every build goes through `kernel_size --program fed / tpot /
 timing / r6` with the switch on and off; if the streamer group goes past KCB 40's budget, the old path is compiled out of the serving
-build first (the switch's off state then is the packed cache's builds only).
+build first (the switch's off state then is the packed cache's builds only). KCB is not the only L1 limit: the persistent L1 must stay
+as it is (§10, the demo's prefill).
 
 ## 5. The work split
 
@@ -187,6 +197,12 @@ measured on T2's PCIe links when DeepSeek starts.
 - **The fixed cost per layer** the probe saw (fit intercept 10.9 µs against today's): partly the probe's 20-tile exchange; the real one
   moves 5 tiles. G1 measures it.
 - **Size at KCB 40** (§4.4).
+- **Persistent L1 against the demo's prefill** (learned from d17, 2026-12-05): the resident's persistent L1 (the l1_pack arena and any
+  buffer kept across steps) is L1 the demo's prefill cannot use for its intermediates. d17's +37.6 KB arena passed KCB and the size
+  checks, then a demo PLE op's L1 output in resident-mtp's startup prefill landed in another program's static CB region (tt-metal
+  program.cpp:2677-2684, "clash with L1 buffers"). So the column split's new decode buffers (the partials, the activations) are per-core
+  CBs of the streamer programs, not arena slots; every step that changes the resident's L1 shows the resident L1 report before and
+  after, and runs resident-mtp's demo-prefill startup and the slab forms before its records.
 - **T1 (one p150):** a single chip holds all four quarters — the same bytes as today's single-chip layout — so T1 needs its own cache form;
   not in this plan.
 
@@ -201,7 +217,7 @@ measured on T2's PCIe links when DeepSeek starts.
 **Decode (items b, d):**
 - `tt/resident/fn_moe.py`: `cs_layout`, `emulate_chip_cs`, `record_cs`; the four chips' sum against `routed_partial`.
 - `tt/resident/qwen36_resident/kernels/streamer_common.hpp`: named arg `expert_layout` (kMoeCs), the piece constants.
-- `.../kernels/streamer_reader.cpp`: MoeStream on the 86,400 B piece.
+- `.../kernels/streamer_reader.cpp`: MoeStream on the 57,600 B W01 and 28,800 B W2 pieces (two tensors a layer, as today).
 - `.../kernels/streamer_compute.cpp`: moe_w01 (10 K × 10 tiles, partials), the owner's sum + silu · u · w, moe_w2 (kt 5).
 - `.../kernels/streamer_writer.cpp`: the partials to the owners, the activations' multicast, the counts.
 - `.../kernels/mlp_hub.cpp`: the record of all experts, the same on every chip.
