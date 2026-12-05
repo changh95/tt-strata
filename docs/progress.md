@@ -556,3 +556,31 @@ Evidence: `docs/tt/evidence/p1-fabric-ring-serving-2026-12-05.json` (queue171).
   the component cache identity): a demo patch and a cache rebuild for ~12-18 ms a slab, a candidate for later.
 - **Checks on the CPU:** the resident-mtp programs at KCB 40 are byte-identical on the ring and the line (margin 2,032 B, D11b);
   only the hub's code changes, and it is far below the streamers' (kernel_size --fabric).
+
+## 2026-12-05: the PLE one pass and the fused gated residual serve by default (prompt +4 / +9 / +9%)
+Evidence: `docs/tt/evidence/p1-prefill-ple-gr-serving-2026-12-05.json` (queue181); incident `docs/incidents/2026-12-05.md`.
+- **Serving** (e156ceba): make_run_config's default adds `--prefill-ple slab` and `--prefill-gr slab` to the ring serving config:
+  `run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-slabple-slabgr-ring.json`, its own records required. The demo hooks
+  `tt/patches/p1-slab-ple` and `p1-slab-gr` (Python only) are on the tt-metal-p1 branch. rp3k4 rides along: the slab QSA reader
+  takes the query in L1 where the demo leaves it (the same bits; the ring config's records still replay 13/13).
+- **PLE one pass** (21d6eb5d): layer 1's per-layer embedding over a whole slab in one branch-major pass instead of 16 passes of
+  128 rows: 3.7 / 4.1 ms against 30.7 / 32.0 ms a slab (full / padded), about -27 ms a slab.
+- **The demo's PLE deviation:** its prefill (and its own decode) PLE gives all four branches branch 0's gamma
+  (rms_norm_post_all_gather broadcasts the gamma tile's row 0 over token-major rows). Ours applies each branch's own gamma, as the
+  reference, the resident decode (fn_hc.py) and Ref A' do, so the prefill and the decode now agree. The prompt state changes:
+  the new records, Ref A' and G7 carry it.
+- **RP2a-1** (6709a450): the hyper-connection read and write as our kernels with fp32 statistics and one BF16 rounding per
+  output: read 0.91 against 1.09 ms, write 0.109 against 0.152 ms, about -22 ms a slab, and half the demo's error against the
+  float64 oracle (block rel 0.0017-0.0023 against 0.0035-0.0047; the MTP layer's checked too).
+- **Gates:** records `--repeat 2` deterministic; Ref A' 15 hard mismatches / 28 near ties, exact 1,047 of 1,090 (the ring config:
+  14 / 30, 1,046); G7 49/50 (gsm8k-012 hits the 1,024-token limit, as before).
+- **Speed** (same build, back to back, start below 50 C, max 66.5 C, AICLK 1350 MHz): prompt 2,114 / 3,326 / 3,723 ->
+  2,201 / 3,621 / 4,072 tok/s at 1K / 4K / 32K (+4.1% / +8.9% / +9.4%); the 32K first token 8.61 -> 7.88 s, ~47 ms a 2,048-row
+  slab (PLE ~27 + GR ~22 expected). Output unchanged within the spread (154 / 141 / 142 tok/s). Against the stop line: prompt 1K
+  passes, 4K 75%, 32K 72%; output 91% / 83% / 84% of 170.
+- **Incident (the PLE's first device check):** our pass hung on the 32K prompt's far slab in slab_check; the chips were reset.
+  The tiled reshape's program keeps a DRAM page table; slab_check built it after the engine's trace captures, and the next
+  request's replays wrote over it. Serving builds ours in the warm passes, before the captures. Fixed in the check (ours warmed in
+  the engine's warm passes); the rule for every check tool: no program that owns device memory is first built after the captures.
+- **Next:** RP2a-2 (the same bits, the GR kernels' units and batches, estimated -15 to -19 ms a slab) and a probe of the GR
+  projections' configs and per-call weight copy are queued; bit-changing levers wait for the next records round.

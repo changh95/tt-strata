@@ -1,0 +1,58 @@
+{
+ "date": "2026-12-05",
+ "stage": "P1 prefill redesign: the PLE one pass, RP2a-1's fused gated residual and rp3k4 in serving (one records round)",
+ "code": "21d6eb5d (PLE one pass, tt/slab/ple.py, v5-v7), 6709a450 (RP2a-1, tt/slab/gr.py and kernels/gr_*), 8bffc71e (the GR timing probes), e156ceba (engine --prefill-ple slab / --prefill-gr slab, make_run_config defaults by the combination's own records, rp3k4: the QSA reader takes the L1 query in place); the demo hooks tt/patches/p1-slab-ple (f57594c105e) and p1-slab-gr (d59f047c016) on the tt-metal-p1 branch, Python only; queue181, strata-data/probes/p1/serve-ple-gr.sh (c906470f) and records-serve-ple-gr.sh (9c3b1b1f)",
+ "what": {
+  "ple": "layer 1's per-layer embedding over a whole 2,048-row slab in one branch-major pass of ttnn ops (the demo runs 16 passes of 128 rows): 3.70 / 4.07 ms against the demo's 30.7 / 32.0 ms (full / padded slab), about -27 ms a slab",
+  "gr": "the hyper-connection read and write (norm, mid, gate, write) as 4 of our kernels with fp32 statistics and one BF16 rounding per output, the demo's two projections and two all-gathers kept: read 0.91 against 1.09 ms, write 0.109 against 0.152 ms, about -22 ms a slab; block rel 0.0017-0.0021 against the float64 oracle where the demo's is 0.0035-0.0046",
+  "rp3k4": "the slab QSA reader takes the query where the demo leaves it (L1 interleaved) instead of copying it to DRAM: the same bits, the copy (0.027 ms a layer call) gone"
+ },
+ "ple_gamma_change": {
+  "finding": "the demo's prefill PLE gives all four branches branch 0's gamma: its rows path passes each [1, 1, 4, 640] gamma (1 + w per branch, demo ttnn/ple.py:194-210) to rms_norm_post_all_gather (ple.py:1336-1361), which multiplies by the gamma tile's row 0 broadcast down the rows (rmsnorm_post_allgather.cpp:118-133; reader_unary_interleaved_ln_rm_gb_post_allgather.cpp:143-161); on the token-major rows a tile holds one token's 4 branches. The per-branch gammas differ from branch 0's by 7-21 %. The demo's own decode-time PLE has the same deviation (ple.py:989-1016).",
+  "decision": "ours implements the reference (per-branch gammas, tt/slab/ple.py GAMMA = \"reference\"; the lead under the owner's rule that numerics may change when the evals pass): the resident decode already applies them per branch (tt/resident/fn_hc.py:314-315, :328, :334) and so does Ref A' (the demo's CPU tt/ple.py:216-227), so the prefill, the decode and the CPU reference now agree",
+  "check": "slab_check ple (queue180, 21d6eb5d): the demo's prefill output against oracle(demo gamma) PCC 0.99998-0.99999 rel 0.0050-0.0056 (oracle_is_demo), ours against oracle(reference) rel 0.0056-0.0068, the control (ours with the demo's gamma) against oracle(demo) rel 0.0054-0.0059, history rows at their positions, repeat bit-equal; ours against the demo rel 0.39-0.52 on the delta (the gamma's effect); P 0 and the 32K prompt's far slab, full and padded",
+  "serving": "INFO prefill_ple_gamma=reference in the smoke; the records, Ref A' and G7 below carry the change"
+ },
+ "incident": "2026-12-05 (docs/incidents/2026-12-05.md): ple-onepass6's first device check hung on the far slab and the chips were reset. Cause: the tiled reshape's program owns a DRAM page-mapping table (ttnn reshape_tiled_program_factory.hpp:14-17, .cpp:300-320); slab_check first built it after the engine's trace captures, and the far request's slab replays wrote over it. Serving builds ours in the warm passes, before the captures. Fix (v7, check side only): ple_tap.WARM builds ours in the engine's warm passes. The rule for every check tool: no program that owns device memory is first built after the captures.",
+ "configs": {
+  "serving_before": "run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-ring.json (resident-mtp KCB 40, slab MoE, slab QSA, --fabric ring; its records required)",
+  "serving_now": "run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-slabple-slabgr-ring.json: the same plus --prefill-ple slab --prefill-gr slab, its own records required (ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-slabple-slabgr-ring-greedy-records.jsonl, md5 9f696627); make_run_config's default output equals it (args and env)",
+  "args_that_differ": "--prefill-ple (None, slab), --prefill-gr (None, slab), and --replay-records (the combination's own); env equal"
+ },
+ "steps": {
+  "pg_rp3k": "slab_check qsa-synthetic --qsa-l1-query: verdict_l1_query pass (the L1 query's rows equal the DRAM query's bit for bit; 1.5222 against 1.5191 ms, the copy to DRAM 0.0269 ms), verdict_kernels pass (worst PCC 0.99972, rel 0.0238), repeat and contract pass",
+  "pg_rp3k_smoke": "engine_smoke start, bitexact, stop, quit on the ring serving config with rp3k4: ok; replay=pass 13/13 records identical (its records required: rp3k4 changes no arithmetic); prefill_qsa_l1_queries=468; startup 202 s",
+  "pg_mtp_gr": "slab_check gr --gr-ours --gr-layers mtp (the MTP layer's one-pass slab GR, both blocks, P 0 and the far slab): verdict_contract, verdict_repeat, verdict_gr pass (kernel and accuracy true); block rel 0.0019-0.0023 against the demo's 0.0038-0.0047, injection 0.0004 against 0.0014-0.0019, written residual 0.0017 against 0.0023-0.0025; read 0.795-0.805 against the demo's 0.966-0.970 ms, write 0.109 against 0.151-0.152 ms",
+  "pg_smoke": "engine_smoke on the new config (records of the ring config, gate report): start, bitexact (json and chat runs identical, a fresh prefill each time), stop, quit ok; INFO prefill_ple=slab.ple:inject_slab calls 36 forms 512/1024/2048 gamma reference, prefill_gr=slab.gr:HOOK reads 3,528 = writes 3,528 forms 512/1024/2048, prefill_qsa_l1_queries 468, slab MoE and QSA on; the ring config's records replay 12/13 identical (the prompt state moved, as expected); startup 211 s",
+  "records": "pack_records device --repeat 2 through the new config: startup replay gate_pass, 13/13 streams identical in the repeat round (deterministic), decode resident-mtp, no close errors",
+  "ref_a_prime": "Ref A' resident-mtp-slabmoe-slabqsa-slabple-slabgr-ring, with the PLE's gamma change: check pass, gate_exact, 15 hard mismatches / 28 near ties, exact 1,047 of 1,090; the ring serving config: 14 / 30, exact 1,046 of 1,090",
+  "G7": "GSM8K first 50 through the new config: 49/50 (gsm8k-012 hits the 1,024-token limit, as with the ring config: 49/50)"
+ },
+ "speed": {
+  "method": "tt/tools/engine_speed.py run, ref/speed-prompts-code-review.jsonl, --gen 256, two runs a length; the new config then the ring config (pg-base) back to back on the same build, each started below 50 C",
+  "ple_gr": {
+   "code-review-1000-r0": {"prompt_tok_s": 2212.4, "output_tok_s": 156.39, "first_token_s": 0.452},
+   "code-review-1000-r1": {"prompt_tok_s": 2188.7, "output_tok_s": 152.05, "first_token_s": 0.457},
+   "code-review-4000-r0": {"prompt_tok_s": 3614.0, "output_tok_s": 142.33, "first_token_s": 1.107},
+   "code-review-4000-r1": {"prompt_tok_s": 3627.1, "output_tok_s": 139.91, "first_token_s": 1.104},
+   "code-review-32000-r0": {"prompt_tok_s": 4076.5, "output_tok_s": 140.49, "first_token_s": 7.866},
+   "code-review-32000-r1": {"prompt_tok_s": 4066.7, "output_tok_s": 144.45, "first_token_s": 7.886}
+  },
+  "ring_same_build": {
+   "code-review-1000-r0": {"prompt_tok_s": 2120.0, "output_tok_s": 153.98, "first_token_s": 0.472},
+   "code-review-1000-r1": {"prompt_tok_s": 2108.8, "output_tok_s": 156.03, "first_token_s": 0.475},
+   "code-review-4000-r0": {"prompt_tok_s": 3306.3, "output_tok_s": 145.79, "first_token_s": 1.210},
+   "code-review-4000-r1": {"prompt_tok_s": 3346.2, "output_tok_s": 139.52, "first_token_s": 1.196},
+   "code-review-32000-r0": {"prompt_tok_s": 3725.9, "output_tok_s": 136.29, "first_token_s": 8.607},
+   "code-review-32000-r1": {"prompt_tok_s": 3719.4, "output_tok_s": 146.85, "first_token_s": 8.622}
+  },
+  "thermal": {
+   "ple_gr": "05:26:12-05:29:47Z, start 49.96 C, max 62.4 / 66.2 / 62.1 / 65.8 C (chips 0-3), AICLK median 1350 MHz under load, no thermal trip",
+   "ring": "05:35:03-05:38:42Z, start 49.96 C, max 62.4 / 66.5 / 62.6 / 66.0 C, AICLK median 1350 MHz under load, no thermal trip"
+  },
+  "reading": "prompt, mean of r0 / r1: 2,114 -> 2,201 tok/s at 1K (+4.1%), 3,326 -> 3,621 at 4K (+8.9%), 3,723 -> 4,072 at 32K (+9.4%). 32K first token 8.614 -> 7.876 s (-0.738 s over ~15.65 slabs of 2,048 rows: ~47 ms a slab, PLE ~27 + GR ~22 expected); 4K 1.203 -> 1.106 s (-97 ms, 2 slabs); 1K 0.473 -> 0.455 s (-18 ms, one 1,024-row slab). Output 155.0 -> 154.2, 142.7 -> 141.1, 141.6 -> 142.5 tok/s (within the run spread: the decode did not change).",
+  "against_the_stop_line": "prompt 1,578 / 4,825 / 5,692 tok/s (docs/tt/speed-bar.md): 1K passes (139%), 4K 75%, 32K 72%; output ~154 / 141 / 142 against 170 (91% / 83% / 84%)"
+ },
+ "next": "RP2a-2 (the same bits: gate by hidden tile with the branch sum in DEST, compact 1 / rms, mid by partial tile, batched write; estimated -15 to -19 ms a slab) and the C1 probe of the GR projections' configs and weight copy are queued (queue182, queue183); bit-changing levers (projection configs, a reduce-scatter all-reduce of the partials, statistics merged into the previous write, approximate sigmoid) wait for the next records round.",
+ "raw": "strata-data/probes/p1/{serve-ple-gr.log, pg-rp3k, pg-rp3k-smoke, pg-mtp-gr, pg-smoke, pg-speed, pg-base, records-serve-ple-gr-device.log, records-serve-ple-gr-cpu.log, g7-pg.*, queue181.log; ple/ple-onepass.log and ple1 (queue180); rp2a/rp2a-p.log (queue179)}, strata-data/ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-slabple-slabgr-ring-records/"
+}
