@@ -293,28 +293,31 @@ def test_write(harness, rt, layout):
     assert all(np.array_equal(a, outs[1]) for a in outs.values())
 
 
+@pytest.mark.parametrize("pair", [(0, 1), (1, 2)])
 @pytest.mark.parametrize("rt", [2, 3])
-def test_the_layouts_give_the_same_bits(harness, rt):
-    """RP2a-2 (layout 1) against RP2a-1 (layout 0) on the same inputs, every output bit for bit: n and 1 / rms (column 0 of layout 0's
-    tiles, layout 1's compact pages), low and the whole injection tile, the block, the written residual. The two run other units,
-    batches and DEST tiles, the same float32 operations in the same order for every element."""
+def test_the_layouts_give_the_same_bits(harness, rt, pair):
+    """Each layout against the one before it on the same inputs (RP2a-2's layout 1 against RP2a-1's 0; RP2a-4's 2, the write by row
+    tile and hidden group, against 1), every output bit for bit: n and 1 / rms (column 0 of layout 0's tiles, the compact pages), low
+    and the whole injection tile, the block, the written residual. They run other units, batches and DEST tiles, the same float32
+    operations in the same order for every element."""
+    la, lb = pair
     rng = np.random.default_rng(90 + rt)
     R = rt * 32
     r, stats, gamma = norm_case(rng, R)
-    (n0, inv0), _ = run(harness, "norm", rt, [(r, False), (stats, True), (gamma, True)], norm_outputs(R, 0), 3, layout=0)
-    (n1, inv1), _ = run(harness, "norm", rt, [(r, False), (stats, True), (gamma, True)], norm_outputs(R, 1), 5, layout=1)
-    assert np.array_equal(n0, n1) and np.array_equal(inv_col0(inv0, R, 0), inv_col0(inv1, R, 1))
+    (n0, inv0), _ = run(harness, "norm", rt, [(r, False), (stats, True), (gamma, True)], norm_outputs(R, la), 3, layout=la)
+    (n1, inv1), _ = run(harness, "norm", rt, [(r, False), (stats, True), (gamma, True)], norm_outputs(R, lb), 5, layout=lb)
+    assert np.array_equal(n0, n1) and np.array_equal(inv_col0(inv0, R, la), inv_col0(inv1, R, lb))
     parts = mid_case(rng, R)
-    m0 = run(harness, "mid", rt, [(parts, True)], [((1, 1, R, PW), False), ((1, 1, R, 32), True)], 3, layout=0)[0]
-    m1 = run(harness, "mid", rt, [(parts, True)], [((1, 1, R, PW), False), ((1, 1, R, 32), True)], 5, layout=1)[0]
+    m0 = run(harness, "mid", rt, [(parts, True)], [((1, 1, R, PW), False), ((1, 1, R, 32), True)], 3, layout=la)[0]
+    m1 = run(harness, "mid", rt, [(parts, True)], [((1, 1, R, PW), False), ((1, 1, R, 32), True)], 5, layout=lb)[0]
     assert all(a.tobytes() == b.tobytes() for a, b in zip(m0, m1))
     up, rg, inv, gamma = gate_case(rng, R)
-    g0 = run(harness, "gate", rt, gate_inputs(up, rg, inv, gamma, 0), [((1, 1, R, HL), False)], 3, layout=0)[0][0]
-    g1 = run(harness, "gate", rt, gate_inputs(up, rg, inv, gamma, 1), [((1, 1, R, HL), False)], 5, layout=1)[0][0]
+    g0 = run(harness, "gate", rt, gate_inputs(up, rg, inv, gamma, la), [((1, 1, R, HL), False)], 3, layout=la)[0][0]
+    g1 = run(harness, "gate", rt, gate_inputs(up, rg, inv, gamma, lb), [((1, 1, R, HL), False)], 5, layout=lb)[0][0]
     assert g0.tobytes() == g1.tobytes()
     rw, y, inj = write_case(rng, R)
-    w0 = run(harness, "write", rt, [(rw, False), (y, False), (inj, True)], [((1, B, R, HL), False)], 3, layout=0)[0][0]
-    w1 = run(harness, "write", rt, [(rw, False), (y, False), (inj, True)], [((1, B, R, HL), False)], 5, layout=1)[0][0]
+    w0 = run(harness, "write", rt, [(rw, False), (y, False), (inj, True)], [((1, B, R, HL), False)], 3, layout=la)[0][0]
+    w1 = run(harness, "write", rt, [(rw, False), (y, False), (inj, True)], [((1, B, R, HL), False)], 5, layout=lb)[0][0]
     assert w0.tobytes() == w1.tobytes()
 
 
@@ -447,12 +450,14 @@ def test_the_header_and_gr_py_agree():
         for layout in GR.LAYOUTS:
             pages = GR.cb_pages(mode, layout)
             assert set(GR.UNPACK_TO_DEST[mode]) <= {i for i, (_, _, fp32) in pages.items() if fp32}
-            stage = {GR.CB["stage"]} if mode in ("norm", "gate") and layout == 1 else set()    # the dataflow scratch page
+            stage = ({GR.CB["stage"]} if (mode in ("norm", "gate") and layout >= 1) or (mode == "write" and layout == 2)
+                     else set())                                                        # the dataflow scratch page
             assert all(page == (4096 if fp32 else 2048) for i, (page, _, fp32) in pages.items() if i not in stage)
             assert all(pages[i][1] == 1 and pages[i][0] % GR.INV_PAGE == 0 for i in stage)
             assert sum(page * n for page, n, _ in pages.values()) <= 200 * 1024             # L1 beside the resident (KCB 40)
-    assert [GR.full_sync(m, lay) for m in GR.MODES for lay in GR.LAYOUTS] == [m == "gate" and lay == 1 for m in GR.MODES
+    assert [GR.full_sync(m, lay) for m in GR.MODES for lay in GR.LAYOUTS] == [m == "gate" and lay >= 1 for m in GR.MODES
                                                                               for lay in GR.LAYOUTS]
+    assert GR.LAYOUT in GR.LAYOUTS and GR.REFERENCE_LAYOUT in GR.LAYOUTS and GR.REFERENCE_LAYOUT != GR.LAYOUT
 
 
 @pytest.mark.parametrize("layout", GR.LAYOUTS)
@@ -703,7 +708,7 @@ def test_slab_checks_gr_timing_runs_on_the_stand_in(monkeypatch):
     assert S.speed_gr({**ms, "ours_read": 0.009})["faster"] is True
     out = S.time_gr_programs(t, mesh, entry, 2, lambda m: None, guard, "stand-in")
     assert out["layout"] == GR.LAYOUT and out["projections"] == GR.PROJECTION
-    assert {"mm_down", "mm_up", "mm_down_copy", "mm_up_copy", "norm", "mid", "gate", "write", "norm_l0", "mid_l0", "gate_l0", "write_l0",
+    assert {"mm_down", "mm_up", "mm_down_copy", "mm_up_copy", "norm", "mid", "gate", "write", "norm_ref", "mid_ref", "gate_ref", "write_ref",
             "stats", "ag_stats", "ag_partial", "read_sum"} == set(out["ms"])
     assert set(out["probes"]) == {p for p in GR.PROBES if p} and len(out["cores"]) == 2
     for layout in GR.LAYOUTS:
@@ -749,4 +754,4 @@ def test_read_and_write_rows_on_a_stand_in(monkeypatch):
         GR.read_rows(module, residual, projections="other")
     assert all(np.array_equal(a, b) for x, z in ((block, block0), (state.injection, state0.injection), (out, out0))
                for a, b in zip(x.c(), z.c()))
-    assert len(GR._PROGRAMS) == 2 and {k[2] for k in GR._PROGRAMS} == {0, 1}
+    assert len(GR._PROGRAMS) == 2 and {k[2] for k in GR._PROGRAMS} == {0, GR.LAYOUT}

@@ -21,6 +21,10 @@
 //         each 1 / rms page is then copied into column 0 of its own CB tile (the compute broadcasts column 0; the other columns are
 //         never read).
 //   write (unit b * RT + rt): the injection as in layout 0, then the residual and block tiles kBatch at a time, one barrier each.
+// Layout 2 (as layout 1 but the write):
+//   write (unit rt * 4 + g): when rt changes the injection tile rt, staged once, column b copied into column 0 of the branch's own CB
+//         tile for b = 0..3; then per hidden tile ct = g * 5 + j the 4 branches' residual tiles (b, rt, ct) and the block tile (rt, ct),
+//         one barrier: the block tile is read once for the 4 branches.
 // Named compile-time args: mode, RT (row tiles), probe (timing only; 0 in serving; bit 1: no NOC reads, the CB pages are reserved and
 // pushed as they are), layout. Common runtime args: the input tensors' addresses (per mode: norm r, stats, gamma;
 // mid partial; gate up, r, 1 / rms, gamma; write r, block, injection). Runtime args: 0 the unit count, then the units.
@@ -99,7 +103,7 @@ void kernel_main() {
                 read_tiles(cb_a, partial, (u / kMidT) * kPw + u % kMidT, 4, RT * kPw, kFp32Tile);
             }
         }
-    } else if constexpr (mode == kGate && layout == 1) {
+    } else if constexpr (mode == kGate && layout >= 1) {
         const InterleavedAddrGen<true> up{.bank_base_address = get_common_arg_val<uint32_t>(0), .page_size = kBf16Tile};
         const InterleavedAddrGen<true> r{.bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = kBf16Tile};
         const InterleavedAddrGen<true> inv{.bank_base_address = get_common_arg_val<uint32_t>(2), .page_size = kInvPage};
@@ -166,6 +170,49 @@ void kernel_main() {
                 const uint32_t ct = g * kGroupT + j;
                 read_tiles(cb_a, up, rt * kFlat + ct, kB, kHL, kBf16Tile);          // (rt, b * 20 + ct), b = 0..3
                 read_tiles(cb_b, r, rt * kHL + ct, kB, RT * kHL, kBf16Tile);        // (b, rt, ct) at (b * RT + rt) * 20 + ct
+            }
+        }
+    } else if constexpr (layout == 2) {
+        const InterleavedAddrGen<true> r{.bank_base_address = get_common_arg_val<uint32_t>(0), .page_size = kBf16Tile};
+        const InterleavedAddrGen<true> y{.bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = kBf16Tile};
+        const InterleavedAddrGen<true> inj{.bank_base_address = get_common_arg_val<uint32_t>(2), .page_size = kFp32Tile};
+        cb_reserve_back(cb_stage, 1);                                                   // the reader's own: never pushed
+        const uint32_t stage = get_write_ptr(cb_stage);
+        uint32_t last_rt = RT;
+        for (uint32_t i = 0; i < units; ++i) {
+            const uint32_t u = get_arg_val<uint32_t>(1 + i);
+            const uint32_t rt = u / kGroups, g = u % kGroups;
+            if (rt != last_rt) {                                                        // the 4 branches' injection tiles of rt
+                if constexpr (kReads) {
+                    noc_async_read(inj.get_noc_addr(rt), stage, kFp32Tile);
+                    noc_async_read_barrier();
+                }
+                cb_reserve_back(cb_c, kB);
+                const uint32_t c = get_write_ptr(cb_c);
+                volatile tt_l1_ptr uint32_t* s = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage);
+                for (uint32_t b = 0; b < kB; ++b) {                                     // column b (b < 16: faces 0 and 2) into column 0
+                    volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(c + b * kFp32Tile);
+                    for (uint32_t row = 0; row < 32; ++row) {
+                        w[col0_word(row)] = s[col0_word(row) + b];
+                    }
+                }
+                cb_push_back(cb_c, kB);
+                last_rt = rt;
+            }
+            for (uint32_t j = 0; j < kGroupT; ++j) {
+                const uint32_t ct = g * kGroupT + j;
+                cb_reserve_back(cb_a, kB);
+                cb_reserve_back(cb_b, 1);
+                const uint32_t a = get_write_ptr(cb_a), yb = get_write_ptr(cb_b);
+                if constexpr (kReads) {
+                    for (uint32_t b = 0; b < kB; ++b) {
+                        noc_async_read(r.get_noc_addr((b * RT + rt) * kHL + ct), a + b * kBf16Tile, kBf16Tile);
+                    }
+                    noc_async_read(y.get_noc_addr(rt * kHL + ct), yb, kBf16Tile);
+                    noc_async_read_barrier();
+                }
+                cb_push_back(cb_a, kB);
+                cb_push_back(cb_b, 1);
             }
         }
     } else {

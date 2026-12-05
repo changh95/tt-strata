@@ -72,10 +72,10 @@ see which one makes its error, and of ours (gr_stats.ours_read). With --gr-ours 
 read_rows, write_rows) on copies of the same tapped inputs, with the layer's own module: twice (bit-equal), per chip the block, the
 injection and the written residual against the oracle next to the demo's (verdict_gr: RP1's rule, ours no further from the oracle than
 the demo and not broken, PCC >= 0.999, rel <= 0.05), against the demo's and against our model; then ours and the demo's read and write
-timed in traces on those copies (each warmed eagerly first, misses allowed; the traces with misses forbidden). RP2a-2: ours also once
-in RP2a-1's layout 0 (tt/slab/gr.py LAYOUTS): verdict_layouts needs its block, injection and written residual bit for bit equal to
-ours'; both layouts are timed, and verdict_speed needs ours' read + write faster than layout 0's on every tapped block. RP2a-3: ours' projections read the decode's width-sharded weights
-directly (tt/slab/gr.py PROJECTIONS); ours also runs once with the demo's copying projections in the same layout: verdict_projections
+timed in traces on those copies (each warmed eagerly first, misses allowed; the traces with misses forbidden). Ours (gr.LAYOUT,
+gr.PROJECTION) also runs once in gr.REFERENCE_LAYOUT, the layout that served before it: verdict_layouts needs its block, injection and
+written residual bit for bit equal to ours'; both are timed, and verdict_speed needs ours' read + write faster on every tapped block.
+Ours also runs once with the demo's copying projections (RP2a-3: ours read the decode's width-sharded weights directly): verdict_projections
 needs its outputs bit for bit equal, and verdict_speed also needs ours' read faster than that one's. With
 --gr-ours or --gr-programs, ours is first built in the engine's warm passes (tt/slab/gr_tap.py WARM: read and write in every layout on
 copies of each block's first slab), before its trace captures, as in serving; a block not warmed is not run. With --gr-programs
@@ -1180,9 +1180,8 @@ def gr_summary(rep: dict) -> dict:
 
 
 def speed_gr(ms: dict) -> dict:
-    """The speed verdict for one tapped (layer, block), ms a call: our read + write (gr.LAYOUT, gr.PROJECTION) faster than RP2a-1's
-    (layout 0, the demo's copying projections), and, where timed, our read faster than the same layout's with the copying
-    projections (RP2a-3's part)."""
+    """The speed verdict for one tapped (layer, block), ms a call: our read + write (gr.LAYOUT, gr.PROJECTION) faster than the
+    reference layout's (`old`, gr.REFERENCE_LAYOUT), and, where timed, our read faster than ours with the copying projections."""
     try:
         new, old = ms["ours_read"] + ms["ours_write"], ms["old_read"] + ms["old_write"]
     except (KeyError, TypeError):
@@ -1197,13 +1196,14 @@ def speed_gr(ms: dict) -> dict:
 
 def check_ours_gr(ttnn, mesh, entry: dict, dev: dict, w_chips: list, ns, log, guard, installed: dict, what: str) -> dict:
     """RP2a-1 step (b) and RP2a-2 for one tapped (layer, block): our read and write (tt/slab/gr.py) on copies of the tapped residual
-    and block written, with the layer's module: twice in gr.LAYOUT and once in RP2a-1's layout 0 (their outputs must be the same bits),
+    and block written, with the layer's module: twice in gr.LAYOUT and once in gr.REFERENCE_LAYOUT (their outputs must be the same bits),
     the CPU comparison (gr_stats.compare_ours, verdict_ours), then the timing of both layouts and the demo's (time_gr)."""
+    from slab import gr as GR
     from slab import gr_stats as G
     with bounded(f"our GR read and write on the {what} tap (first runs)", STEP_BUDGET_S, log), guard.allowed():
         ours = run_ours_gr(ttnn, entry)
         again = run_ours_gr(ttnn, entry)
-        old = run_ours_gr(ttnn, entry, layout=0, projections="copy")
+        old = run_ours_gr(ttnn, entry, layout=GR.REFERENCE_LAYOUT)
         copied = run_ours_gr(ttnn, entry, projections="copy")
     rec = G.compare_ours(dev, ours, w_chips)
     rec["repeat_equal"] = all(bool((a == b).all()) for k in ("blk_out", "inj", "res_out") for a, b in zip(ours[k], again[k]))
@@ -1234,7 +1234,7 @@ def warm_ours_gr(ttnn, entry: dict, key):
     semaphores), exist before the engine's trace captures, as in serving (incident 2026-12-05). Returns the key."""
     from slab import gr as GR
     module = entry["module"]
-    for layout in GR.LAYOUTS:
+    for layout in sorted({GR.LAYOUT, GR.REFERENCE_LAYOUT}):
         for projections in GR.PROJECTIONS:
             res, y = _gr_copies(ttnn, entry)
             block, state = GR.read_rows(module, res, layout=layout, projections=projections)
@@ -1270,7 +1270,7 @@ def run_ours_gr(ttnn, entry: dict, layout: int | None = None, projections: str |
 
 def time_gr(ttnn, mesh, entry: dict, reps: int, log, guard, installed: dict, what: str) -> dict:
     """Our read and write (gr.LAYOUT and gr.PROJECTION: `ours`; the same layout with the demo's copying projections: `copy`; RP2a-1's
-    layout 0 with them: `old`), the demo's read and the demo's write, each timed in a trace
+    gr.REFERENCE_LAYOUT: `old`), the demo's read and the demo's write, each timed in a trace
     (time_trace) on copies of the tapped inputs with the layer's module; every call warmed eagerly first with misses allowed (the
     demo's calls on a copy may be programs the engine never ran). A write takes a state made by a read of the same side, outside the
     trace. Each read's injection is kept with its block until the trace is released."""
@@ -1280,8 +1280,8 @@ def time_gr(ttnn, mesh, entry: dict, reps: int, log, guard, installed: dict, wha
     demo_read, demo_write = installed["read_rows"], installed["write_rows"]
     sides = {"ours": (lambda r: GR.read_rows(module, r), lambda b, st: GR.write_rows(module, b, st)),
              "copy": (lambda r: GR.read_rows(module, r, projections="copy"), lambda b, st: GR.write_rows(module, b, st)),
-             "old": (lambda r: GR.read_rows(module, r, layout=0, projections="copy"),
-                     lambda b, st: GR.write_rows(module, b, st, layout=0)),
+             "old": (lambda r: GR.read_rows(module, r, layout=GR.REFERENCE_LAYOUT),
+                     lambda b, st: GR.write_rows(module, b, st, layout=GR.REFERENCE_LAYOUT)),
              "demo": (lambda r: demo_read(module, r), lambda b, st: demo_write(module, b, st))}
     out: dict = {}
     extra: list = []
@@ -1539,8 +1539,9 @@ def time_ple(ttnn, mesh, entry: dict, form: str, reps: int, log, guard, demo_inj
 def time_gr_programs(ttnn, mesh, entry: dict, reps: int, log, guard, what: str) -> dict:
     """The GR speed breakdown on copies of one tapped read and write: every program of the read (the statistics, their all-gather,
     norm, the down projection, the partials' all-gather, mid, the up projection, gate) and the write, each timed alone in a trace
-    (time_trace) on inputs made once by an eager read, in gr.LAYOUT with gr.PROJECTION; next to them the kernels in layout 0
-    (`norm_l0` ...) and the projections with the demo's weight copy (`mm_down_copy`, `mm_up_copy`); then our 4 kernels (gr.LAYOUT)
+    (time_trace) on inputs made once by an eager read, in gr.LAYOUT with gr.PROJECTION; next to them the kernels in
+    gr.REFERENCE_LAYOUT (`norm_ref` ...) and the projections with the demo's weight copy (`mm_down_copy`, `mm_up_copy`); then our 4
+    kernels (gr.LAYOUT)
     with work left out (gr.PROBES: 1 no DRAM reads, 2 no arithmetic, 4 no DRAM writes, 7 the CB traffic alone) and on a half and a
     quarter of the grid. Each call warmed eagerly first with misses allowed (the variants compile there); a call's extra outputs
     (norm's inv, mid's injection) stay alive with its main output until the trace is released. Returns ms per call."""
@@ -1552,7 +1553,7 @@ def time_gr_programs(ttnn, mesh, entry: dict, reps: int, log, guard, what: str) 
     gamma = module.weights.norm_scale_rows
     cc = module.compute_config
     base = GR.programs(mesh, rows)
-    base0 = GR.programs(mesh, rows, 0)
+    base0 = GR.programs(mesh, rows, GR.REFERENCE_LAYOUT)
     held: list = []
     extra: list = []
 
@@ -1572,7 +1573,7 @@ def time_gr_programs(ttnn, mesh, entry: dict, reps: int, log, guard, what: str) 
             stats = ttnn.rms_norm_pre_all_gather(res, dtype=ttnn.float32, memory_config=dram, compute_kernel_config=cc)
             gathered = ttnn.all_gather(stats, dim=3, cluster_axis=1, memory_config=dram)
             n, inv = base.norm(res, gathered, gamma)
-            n0, inv0 = base0.norm(res, gathered, gamma)                  # (layout 0's 1 / rms tiles, for its gate)
+            n0, inv0 = base0.norm(res, gathered, gamma)                  # (the reference layout's 1 / rms, for its gate)
             partial = down(n)
             parts = ttnn.all_gather(partial, dim=0, cluster_axis=1, memory_config=dram)
             low, inj = base.mid(parts)
@@ -1587,7 +1588,7 @@ def time_gr_programs(ttnn, mesh, entry: dict, reps: int, log, guard, what: str) 
                  "mm_down": lambda: down(n), "ag_partial": lambda: ttnn.all_gather(partial, dim=0, cluster_axis=1, memory_config=dram),
                  "mm_up": lambda: up_proj(low), **kernels(base),
                  "mm_down_copy": lambda: down(n, "copy"), "mm_up_copy": lambda: up_proj(low, "copy"),
-                 **{f"{k}_l0": call for k, call in kernels(base0, inv0).items()}}
+                 **{f"{k}_ref": call for k, call in kernels(base0, inv0).items()}}
 
         def timed(call, label):
             with bounded(f"the {label} warm call ({what})", STEP_BUDGET_S, log), guard.allowed():

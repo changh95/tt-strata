@@ -302,3 +302,32 @@ width-sharded weights with those configs (`direct_config`: the demo's config for
 `prefill_linear`. No copy, no extra DRAM (a resident interleaved copy would have cost about 385 MB a chip), the same bits. Expected
 about -40 µs a read, -4 ms a slab. slab_check gr runs ours once more with the copying projections in the same layout:
 verdict_projections needs the same bits, and verdict_speed also needs our read faster than that one.
+
+## 8. RP2a-4: the write by row tile and hidden group (layout 2)
+
+**The layout-1 breakdown** (queue186, 86408120; layer 23, P 0 and the far slab, attn and mlp alike within about 1 µs), µs a call, the
+reference layout 0 against layout 1, then layout 1 with work left out and on fewer cores:
+
+| kernel | layout 0 | layout 1 | no reads | no math | no writes | CB only | 55 cores | 27 cores |
+|---|---|---|---|---|---|---|---|---|
+| norm | 131.8 | 130.2 | 85 | 111 | 119 | 8 | 128 | 157 |
+| mid | 63.2 | 59.0 | 18 | 54 | 59 | 6 | 66 | 77 |
+| gate | 210.5 | 133.6 | 109 | 108 | 133 | 27 | 221 | 421 |
+| write | 109.0 | 105.2 | 84 | 98 | 106 | 11 | 138 | 154 |
+
+The projections: down 101.9 -> 81.8, up 84.6 -> 65.7 (RP2a-3). The statistics 40, their all-gather 48 and the partials' all-gather 128
+did not change. A read's programs alone: 807 -> 686 µs.
+- **Gate** (B1) delivered: -77 µs. It is now bound per core (twice as slow on half the grid); its reads and its arithmetic each take
+  about 108 µs alone.
+- **Mid** (B3) and **the write** (B2) did not: -4 µs each against about -43 and -50 estimated. Both wait on DRAM reads shared by all the
+  cores, not on a core's round trips: mid reads the 4 chips' fp32 partials (11.3 MB), the write the residual and the block (21 MB, the
+  block read again by each of the 4 branch units). More units and batches move the same bytes.
+- **Norm** (B4) as expected: its about 34 MB of traffic did not change.
+
+**Layout 2** (`tt/slab/gr.py` LAYOUT = 2, REFERENCE_LAYOUT = 1): norm, mid and gate as layout 1; the write by (row tile, group of 5
+hidden tiles), 256 units at 2048 rows. A unit reads the row tile's injection tile once (kept while the row tile stays: the reader copies
+column b into column 0 of branch b's own CB tile), then per hidden tile the 4 branches' residual tiles and the block tile once, and
+writes the 4 branches' output tiles with one flush. Every output tile gets layout 1's instructions (r, y and the injection copied, the
+column broadcast multiply, the add): the same bits. The write's reads fall from about 21 to 13 MB; its time without reads (84 µs)
+bounds the gain: about -15 to -20 µs a write, -1.5 to -2 ms a slab. slab_check gr compares LAYOUT with REFERENCE_LAYOUT bit for bit and
+times both.

@@ -22,6 +22,8 @@
 //         cb_acc; branches 2 and 3 in the next, the sum unpacked into DEST 6 and t_2, then t_3, added to it: ((t_0 + t_1) + t_2) + t_3,
 //         each addition with the running sum as its first operand, as layout 0's per-branch acquires do; packed BF16.
 //   write the residual and the block copied under one SrcA format (both BF16).
+// Layout 2 (as layout 1 but the write): write (unit rt * 4 + g): per hidden tile the 4 branches' outputs from the 4 residual tiles, the
+//   one block tile and the branch's injection tile (kept while rt stays): the same instructions per output tile as layout 1.
 // Within one tile_regs_acquire the BF16 copies (the FPU's MOVA2D) come first, into DEST tiles the SFPU has not touched in it; fp32
 // inputs are unpacked straight into DEST (UnpackToDestFp32, per mode in tt/slab/gr.py), which waits for the SFPU
 // (cmath_common.h:246-253).
@@ -349,6 +351,43 @@ void write(uint32_t units) {
     }
 }
 
+void write2(uint32_t units) {
+    uint32_t last_rt = RT;
+    for (uint32_t i = 0; i < units; ++i) {
+        const uint32_t rt = get_arg_val<uint32_t>(1 + i) / kGroups;
+        if (rt != last_rt) {                                    // the 4 branches' injection tiles of rt: kept while rt stays
+            if (last_rt != RT) {
+                cb_pop_front(cb_c, kB);
+            }
+            cb_wait_front(cb_c, kB);
+            last_rt = rt;
+        }
+        for (uint32_t j = 0; j < kGroupT; ++j) {
+            cb_wait_front(cb_a, kB);
+            cb_wait_front(cb_b, 1);
+            for (uint32_t b = 0; b < kB; ++b) {
+                tile_regs_acquire();
+                if constexpr (kMath) {
+                    copy_from(cb_a, b, 0);                      // r_b, y (BF16, the FPU) first
+                    copy_init(cb_b);                            // the same BF16 SrcA format
+                    copy_tile(cb_b, 0, 1);
+                    copy_from(cb_c, b, 2);                      // the injection, column 0 branch b's
+                    sfpu_bcast_col_init();
+                    sfpu_mul_bcast_col(1, 2);
+                    add_binary_tile_init();
+                    add_binary_tile(0, 1, 0);
+                }
+                pack_one(0, cb_out);
+            }
+            cb_pop_front(cb_a, kB);
+            cb_pop_front(cb_b, 1);
+        }
+    }
+    if (last_rt != RT) {
+        cb_pop_front(cb_c, kB);
+    }
+}
+
 void kernel_main() {
     const uint32_t units = get_arg_val<uint32_t>(0);
     if constexpr (mode == kNorm) {
@@ -366,6 +405,10 @@ void kernel_main() {
         }
     } else {
         compute_kernel_hw_startup(cb_a, cb_b, cb_out);
-        write(units);
+        if constexpr (layout == 2) {
+            write2(units);
+        } else {
+            write(units);
+        }
     }
 }

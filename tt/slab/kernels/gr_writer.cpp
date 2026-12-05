@@ -15,6 +15,8 @@
 //   mid   (unit rt * 11 + t): low's tile t (t < 10); for t = 10 low's zero tiles 10 and 11 and the injection tile rt.
 //   gate  (unit ct * RT + rt): the block tile (rt, ct).
 //   write kBatch tiles a flush.
+// Layout 2 (as layout 1 but the write):
+//   write (unit rt * 4 + g): per hidden tile ct = g * 5 + j the 4 branches' tiles (b, rt, ct), one flush.
 // Named compile-time args: mode, RT, probe (timing only; 0 in serving; bit 4: no NOC writes, the CB pages are popped as they come),
 // layout.
 // Common runtime args: the outputs' addresses (norm n, 1 / rms; mid low, injection; gate block;
@@ -56,7 +58,7 @@ FORCE_INLINE void write_tiles(uint32_t cb, const InterleavedAddrGen<true>& dst, 
 void kernel_main() {
     const uint32_t units = get_arg_val<uint32_t>(0);
     Wr::begin();
-    if constexpr (mode == kNorm && layout == 1) {
+    if constexpr (mode == kNorm && layout >= 1) {
         const InterleavedAddrGen<true> n{.bank_base_address = get_common_arg_val<uint32_t>(0), .page_size = kBf16Tile};
         const InterleavedAddrGen<true> inv{.bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = kInvPage};
         cb_reserve_back(cb_stage, 1);                                     // the writer's own: never pushed
@@ -133,7 +135,21 @@ void kernel_main() {
         const InterleavedAddrGen<true> out{.bank_base_address = get_common_arg_val<uint32_t>(0), .page_size = kBf16Tile};
         for (uint32_t i = 0; i < units; ++i) {
             const uint32_t u = get_arg_val<uint32_t>(1 + i);
-            if constexpr (layout == 0) {
+            if constexpr (layout == 2) {
+                const uint32_t rt = u / kGroups, g = u % kGroups;
+                for (uint32_t j = 0; j < kGroupT; ++j) {
+                    const uint32_t ct = g * kGroupT + j;
+                    cb_wait_front(cb_out, kB);
+                    if constexpr (kWrites) {
+                        const uint32_t src = get_read_ptr(cb_out);
+                        for (uint32_t b = 0; b < kB; ++b) {
+                            Wr::write(src + b * kBf16Tile, out.get_noc_addr((b * RT + rt) * kHL + ct), kBf16Tile, noc_index);
+                        }
+                        Wr::flushed();
+                    }
+                    cb_pop_front(cb_out, kB);
+                }
+            } else if constexpr (layout == 0) {
                 for (uint32_t ct = 0; ct < kHL; ++ct) {
                     write_tile(cb_out, out, u * kHL + ct, kBf16Tile);
                 }

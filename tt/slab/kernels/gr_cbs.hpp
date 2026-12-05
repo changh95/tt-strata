@@ -16,7 +16,8 @@ constexpr uint32_t kMid = 1;      // unit (row tile) / layout 1 (row tile, parti
                                   // [rows, 384]; 2 sigmoid -> injection
 constexpr uint32_t kGate = 2;     // unit (hidden group, row tile) / layout 1 (hidden tile, row tile): the branch sum of sigmoid(up) * n,
                                   // n made again in fp32 -> the block
-constexpr uint32_t kWrite = 3;    // unit (branch, row tile): residual + injection * block -> the written residual [4, rows, 640]
+constexpr uint32_t kWrite = 3;    // unit (branch, row tile) / layout 2 (row tile, hidden group): residual + injection * block -> the written
+                                  // residual [4, rows, 640]
 
 constexpr uint32_t cb_a = 0;      // reader -> compute: the residual (norm, write), the partials (mid), up (gate)
 constexpr uint32_t cb_b = 1;      // reader -> compute: the RMS statistics (norm), the residual (gate), the block (write)
@@ -24,8 +25,9 @@ constexpr uint32_t cb_c = 2;      // reader -> compute: gamma rows (norm: a bran
 constexpr uint32_t cb_d = 3;      // reader -> compute (gate): the unit's 4 1 / rms tiles (b, rt)
 constexpr uint32_t cb_tmp = 4;    // compute -> compute (norm): 1 / rms of the unit
 constexpr uint32_t cb_zero = 5;   // writer: a zero tile (mid: low's tiles 10, 11)
-constexpr uint32_t cb_stage = 5;  // layout 1, a dataflow kernel's scratch (never pushed): norm's writer gathers a 1 / rms tile's column 0
-                                  // into its compact page; gate's reader reads the 4 branches' compact pages before expanding them
+constexpr uint32_t cb_stage = 5;  // layouts 1, 2, a dataflow kernel's scratch (never pushed): norm's writer gathers a 1 / rms tile's
+                                  // column 0 into its compact page; gate's reader reads the 4 branches' compact pages before expanding
+                                  // them; layout 2's write reader stages the injection tile
 constexpr uint32_t cb_acc = 6;    // compute -> compute (gate): the branch sum so far, fp32
 constexpr uint32_t cb_out = 16;   // compute -> writer: the BF16 outputs (n / low / block / residual)
 constexpr uint32_t cb_out2 = 17;  // compute -> writer: the fp32 outputs (norm 1 / rms, mid injection)

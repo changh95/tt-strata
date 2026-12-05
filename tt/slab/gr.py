@@ -50,10 +50,13 @@ INV_PAGE = TILE * 4                                          # layout 1: compact
 # The kernels' layout (named compile-time arg "layout"; RP2a-2, docs/tt/prefill-rp2-gr.md §6). 0: RP2a-1's (6709a450). 1: the same
 # fp32 operations in the same order for every output element, other units and batches: mid by (row tile, partial tile), gate by
 # (hidden tile, row tile) with the fp32 branch sum held in DEST two branches an acquire (full-sync DEST), 1 / rms compact
-# [1, 4, rows / 32, 32] fp32 row-major (norm writes it, gate expands it into column 0), write's reads and writes in batches. Kept
-# side by side for one round: slab_check gr compares the two bit for bit.
-LAYOUTS = (0, 1)
-LAYOUT = 1
+# [1, 4, rows / 32, 32] fp32 row-major (norm writes it, gate expands it into column 0), write's reads and writes in batches. 2: layout 1
+# with the write by (row tile, hidden group): the 4 branches of 5 hidden tiles a unit, so the block tile is read once for the 4 branches
+# (RP2a-4, docs/tt/prefill-rp2-gr.md §8). slab_check gr compares LAYOUT bit for bit with REFERENCE_LAYOUT, the layout that served
+# before it.
+LAYOUTS = (0, 1, 2)
+LAYOUT = 2
+REFERENCE_LAYOUT = 1
 # The two projections (RP2a-3, docs/tt/prefill-rp2-gr.md §7). "copy": the demo's prefill_linear, which copies the decode's DRAM
 # width-sharded weight to an interleaved tensor every call (demo decode_matmul.py:359-375) and runs the demo's prefill config.
 # "direct": ttnn.linear on the width-sharded weight itself (the 2D multicast program's DRAM width-sharded in1 path,
@@ -74,8 +77,11 @@ def f32_bits(x: float) -> int:
 
 
 def units_of(mode: str, rt: int, layout: int = LAYOUT) -> list[int]:
-    """A mode's work units, in the order the kernels decode them (kernels/gr_reader.cpp): norm and write b * RT + rt; mid rt (layout 0)
-    or rt * 11 + t (layout 1); gate g * RT + rt (layout 0) or ct * RT + rt (layout 1, ct the hidden tile 0..19)."""
+    """A mode's work units, in the order the kernels decode them (kernels/gr_reader.cpp): norm b * RT + rt; write b * RT + rt (layouts
+    0, 1) or rt * 4 + g (layout 2, g the group of 5 hidden tiles); mid rt (layout 0) or rt * 11 + t (layouts 1, 2); gate g * RT + rt
+    (layout 0) or ct * RT + rt (layouts 1, 2, ct the hidden tile 0..19)."""
+    if mode == "write" and layout == 2:
+        return list(range(rt * GROUPS))
     if mode in ("norm", "write"):
         return [b * rt + r for b in range(B) for r in range(rt)]
     if mode == "mid":
@@ -118,13 +124,18 @@ def cb_pages(mode: str, layout: int = LAYOUT) -> dict:
     if layout == 0:
         return {CB["a"]: (BF16_TILE, 4, False), CB["b"]: (BF16_TILE, 4, False), CB["c"]: (FP32_TILE, 2, True),
                 CB["out"]: (BF16_TILE, 4, False)}
-    return {CB["a"]: (BF16_TILE, 2 * WRITE_BATCH, False), CB["b"]: (BF16_TILE, 2 * WRITE_BATCH, False), CB["c"]: (FP32_TILE, 2, True),
-            CB["out"]: (BF16_TILE, 2 * WRITE_BATCH, False)}
+    if layout == 1:
+        return {CB["a"]: (BF16_TILE, 2 * WRITE_BATCH, False), CB["b"]: (BF16_TILE, 2 * WRITE_BATCH, False),
+                CB["c"]: (FP32_TILE, 2, True), CB["out"]: (BF16_TILE, 2 * WRITE_BATCH, False)}
+    # layout 2: a hidden tile's 4 branches' residual tiles and its block tile a batch, the 4 branches' injection tiles (column 0 the
+    # branch's coefficient) per row tile, the injection tile staged once
+    return {CB["a"]: (BF16_TILE, 2 * B, False), CB["b"]: (BF16_TILE, 2, False), CB["c"]: (FP32_TILE, 2 * B, True),
+            CB["out"]: (BF16_TILE, 2 * B, False), CB["stage"]: (FP32_TILE, 1, True)}
 
 
 def full_sync(mode: str, layout: int = LAYOUT) -> bool:
     """Full-sync DEST (8 fp32 tiles, packs not overlapped with the math): gate in layout 1 holds its branch sum there."""
-    return mode == "gate" and layout == 1
+    return mode == "gate" and layout >= 1
 
 
 # the fp32 CBs a mode's compute copies into DEST (copy_tile, unpacked straight to DEST: their fp32 kept; none feeds the FPU)
