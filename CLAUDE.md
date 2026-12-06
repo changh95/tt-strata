@@ -27,9 +27,16 @@ Target hardware (owner, 2026-11-19 and 2026-12-01; `docs/phases.md`). The Galaxy
   use it if the measurements say it is the better route, not because it was suggested.
   Changes to the pinned demo are allowed as patch files in `tt/patches/`, applied on a branch of `strata-deps/tt-metal` (never `~/tt-metal`).
   **DeepSeek V4.1-Flash on T2 comes later and stays in scope:** no choice may block it (host tier, pins, fabric, DRAM and host RAM budget).
-- Batch 1. Every model op runs on Blackhole. The host runs the server and tokenizer, gathers embedding and n-gram rows,
-  and may be a memory tier (pinned RAM read by device kernels over PCIe). No CPU expert compute.
-- Out of scope: batch > 1, vision, YaRN beyond 262,144, X280/L2CPU, models other than these two.
+- **P1 closed (owner, 2026-12-06):** Qwen speed work on this stack stops. Prompt passed the stop line at 1K/4K/32K (the LOO round's
+  full config serves); output stayed ~150 tok/s (`docs/tt/decode-output-parked.md`). **Next (owner, 2026-12-06):** an engine on the
+  tt-lab base (apbernalTT's bare-metal engine; the owner's teammate, permission given) with Strata's system techniques (expert
+  offloading across device / host / CPU / SSD, multi-tier KV, prefix reuse, batching), for Qwen3.8-Flash-Next first, then DeepSeek
+  V4.1-Flash, after an evaluation of tt-lab on T2. Models are Strata's packs (incl. the expert-pruned Coders), not the original.
+  Results are published in our own repo; a new GitHub / HF repo for the new engine is the owner's later call.
+- Every model op runs on Blackhole, except that **CPU expert compute is allowed (owner, 2026-12-06)** where measurements choose it (the
+  DeepSeek cold-expert CPU lane). The host runs the server and tokenizer, gathers embedding and n-gram rows, and may be a memory tier
+  (pinned RAM read by device kernels over PCIe). **Batch > 1 is in scope (owner, 2026-12-06):** several users, batching, multi-tier KV.
+- Out of scope: vision, YaRN beyond 262,144, X280/L2CPU, models other than these two.
 
 ## Language and style
 - Talk to the owner in Korean (technical terms in English). Code, docs, ADRs and commit messages are English.

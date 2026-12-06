@@ -27,3 +27,15 @@
   from the run-config, the stdin/stdout line protocol, one process, start-up records (ADR-002, ADR-015).
 - **Ring fabric (owner, 2026-12-04):** measuring the T2 chips as a ring (FABRIC_1D_RING, the idle 3-0 links) against today's line is
   approved; whether serving switches to a ring is decided later from the numbers (the owner expects the ring to be faster).
+- **Owner decisions, 2026-12-06:**
+  - P1 Qwen speed work on our tt-metal stack stops ("여기서 멈추고 DeepSeek v4.1-Flash 로 넘어가자"), after G1 (MoE column split)
+    missed and output 170 needed weeks of modelled levers; the running records round finished and its full config serves.
+  - Results are published in our own GitHub repo (this private repo), nothing upstream.
+  - Next: an engine on the tt-lab base (apbernalTT is the owner's teammate; permission given; no separate license attribution
+    needed) with Strata's system techniques (expert offloading, multi-tier KV and the like), Qwen3.8-Flash-Next first ("Qwen이
+    빠를테니 그거부터"), then DeepSeek V4.1-Flash. tt-lab is run on T2 to evaluate it first (PCIe peer-to-peer allowed). This
+    supersedes the 2026-12-03 "lessons only, never run" rule and, for the new engine, the 2026-12-04 "engine is Python" form.
+  - Models are Strata-provided packs (including the expert-pruned Coders), not the original checkpoint.
+  - Batch > 1 is in scope and CPU expert compute is allowed (CLAUDE.md "Goal" amended).
+  - If tt-lab + Strata techniques work, Qwen moves to it too, and the result may go to a new GitHub or HF repo (the owner decides
+    visibility and scope later; curated, without internal notes).
