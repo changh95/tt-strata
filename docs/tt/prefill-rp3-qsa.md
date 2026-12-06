@@ -325,7 +325,7 @@ the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994
   -0.55 to -0.65 ms an item from the 0.73, so about -0.6 ms a layer and -7 to -8 ms a slab at every position (12 layers and the MTP
   layer's), plus the expansion (0.05 to 0.1 ms a layer with step (b)'s kernel, more with the ttnn chain).
 
-## 9. Option 2: the split, a layer's chunks over every core (`--qsa-split on`; built, not on the device yet)
+## 9. Option 2: the split, a layer's chunks over every core (`--qsa-split on`, default off; on the device: queue217, queue235b)
 - **Why.** A layer's 64 items (32-row query tiles, all 6 heads) run in one wave on 110 cores, and the layer waits for its heaviest tile:
   near 30K about 111 chunks of 128 keys against a median of 84, while 46 cores idle. Which tiles are heavy depends on the data, so a
   static split (46 fixed tiles on two cores each) still waits for the heaviest of the other 18 (about 100 chunks: -0.4 ms a layer). The
@@ -414,3 +414,29 @@ the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994
 - **Expected** (per layer after option 1; estimates): 30K about 4.35 -> 2.2-2.4 ms; 16K about 2.9 -> 1.6 ms; 2K unchanged. Per slab (12
   layers and the MTP layer's): about 0 / -16 / -25 ms at 2K / 16K / 30K. The mark program adds a short wave (the marking, about 0.3 ms,
   and the list writes) before the attend, the merge a short one after (a few split tiles a core).
+- **Parked (2026-12-06, the owner: Qwen speed work stops for DeepSeek V4.1-Flash).** queue217 measured the split at +0.07..+0.14 ms a
+  layer on p0 slabs and -0.26..-0.58 ms near 30K, against about -2 ms estimated. A follow-up was built and not run:
+  - What it does: the whole-tile bound SPLIT_MIN (tt/slab/qsa_split.py, kernels/qsa_split.hpp `spread`). When no tile of a layer
+    holds more than SPLIT_MIN chunks, every tile is held whole by core t mod N, with no partials and no merge. Also the knob
+    `slab_check --qsa-split-min` and STRATA_QSA_SPLIT_MIN, a Python mirror of the partition (`partition`, `partition_stats`), and
+    `slab_check --qsa-split-parts`, which times the mark, the attend, the attend without its K/V gather (reader probe bit 1) and the
+    merge, each alone.
+  - Its default is SPLIT_MIN 0: every layer spreads (each tile has at least one chunk), so the rows are this section's split (8adf8f64)
+    bit for bit by code, and the -qsasplit records stay valid. A nonzero bound changes rows: a tile held whole computes as the
+    one-program kernel does, not as a merge of segments, and which layers it holds whole depends on the data. A bound therefore needs
+    its own records round.
+  - The parts probe's purpose: explain the gap to the estimate. The hypothesis is that the mark runs on index rows at 0.73 ms, and that
+    the attend is bound by the K/V gather (about 630 MB a layer near 30K would need about 300 GB/s across the chip, where the one
+    program drew about 130). The probe also maps the gain against the longest tile at five far positions, spread (0) against a bound
+    of 40, and prints the bound to set.
+  - State: 277 guarded host tests passed on 8adf8f64 with the diff. The three programs' 14 kernel builds (among them the attend reader
+    at split_min 0 and 40, probe 0 and 1, the query in DRAM and in L1) build and link offline, with no software divide. Nothing ran on
+    the device.
+  - Files in strata-data/probes/p1/parked/prefill3/:
+    - `qsa-split-followup0-282496ad.diff` (md5 282496ad9f01bc8c5df6ee6b767a773b): the follow-up, applies on 8adf8f64;
+    - `qsa-split-fu-smoke.sh` (md5 4eb97474c785c67228cc2ba9d6534556): its queue step, the CPU tests and an engine_smoke on the
+      installed full configuration with its -qsasplit records required (the device proof of the bit-identity);
+    - `qsa-split-parts.sh` (md5 44b5f064dd84aa64079351bc0cb2ca2f): the parts probe (`BOUND`, default 40);
+    - `qsa-split-short.sh` (md5 1a0da754406f82002f8fde3b78f92bc7): the short-slab gate of the partition fix with the tap gate
+      corrected (queue235b ran its earlier e3f727ca; the MTP layer's bf16-scores gap is reported there, not gated). After the follow-up
+      it needs `--qsa-split-min 0` to exercise the spread partition on short slabs.
