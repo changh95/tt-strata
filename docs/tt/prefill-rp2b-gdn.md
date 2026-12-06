@@ -185,3 +185,151 @@ twice, then timed. The gate for step 4: bit-equal on every case, both forms; the
 reports the exception's head and, for a JIT build failure, the compiler's error lines (file and line).
 With prefill2's tail fold on (`--prefill-tail fold`), the same run on code-review-32000-r0 checks a padded slab that accepts 1,847 rows:
 the tail-rows GDN gate of the fold's records round.
+
+## 5. A demo deviation found on the way (internal: not reported outside, owner 2026-12-05)
+
+**The demo's fused GDN kernels compute softplus with an older polynomial than the tree's ttnn.softplus.** Step 1 (queue221) and step 3
+(queue222) found g, the log decay, the one tensor not bit-equal: about 1e-4 relative, every chip, from element [0, 0] (e.g. -0.181686
+against -0.181706); everything else (q, k, v, beta, the z sigmoid, gated, the history) was bit-equal.
+- The slab chain's g is `ttnn.add(a, dt_bias)`, `ttnn.softplus(beta = 1, threshold = 20)` (`softplus_gate`, demo ttnn/gdn.py:234-241),
+  `ttnn.multiply(neg_exp_A, softplus)` (:2733-2734), all fp32. ttnn.softplus compiles to `softplus_tile_init(); softplus_tile(0,
+  0x3f800000, 0x3f800000, 0x41a00000)` (ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp:547-557, APPROX off:
+  unary_program_factory.cpp:532), the tree's ckernel_sfpu_softplus.h INP_FLOAT32 path: u = exp(-|t|), f = u (1 + u h(u)) with a
+  degree-8 h, which replaced "the old degree-8 fit in a [that] was thousands of ULP on [0, 5]" (its own header).
+- The demo's fused kernels call `qwen38_softplus_tile` from their local ttnn/fused/kernels/source_softplus.h ("the source model's
+  softplus, kept local": the old degree-8 polynomial in a on [0, 5]): gdn_pre_rows/kernels/compute_gates.cpp:72-73,
+  gdn_rows_scan/kernels/compute.cpp:255-256, gdn_step/kernels/compute.cpp:229-230. So the demo's fused GDN paths compute g about
+  1e-4 relative away from its own chains (the slab chain, the 128-row chunk chain); by step 1's measurement the demo's device test of
+  gdn_pre_rows against its chain (tests/test_gdn_rows_device.py) would not pass on g with this tree.
+- Ours (tt/slab/kernels/gdn_pre_compute_gates.cpp) calls the tree's softplus_tile, as the chain and the resident's kernels do
+  (tt/resident/qwen36_resident/kernels/gdn_head_compute.cpp:234, gdn_chunk_compute.cpp:285, prefill/kernels/gates_compute.cpp:60).
+
+**Where the old softplus still runs in what we serve** (resident-mtp decode, the serving config's prefill):
+- The demo's 32-row prefill chunk: its GDN rows state (constants.rows 32, tile rows 32) is not the verify fold's (gdn_rows_scan admits
+  1..8 rows, gdn_rows_scan/__init__.py:455-464), so the fold's fallback runs the wrap (:584-589), whose pre is gdn_pre_rows
+  (gdn_rows_wrap.py:89-100, :184-229; both default-on, fused/registry.py:30-32). Every prompt's 32-row chunks take it: the
+  alignment head chunk and the tail (qwen38_prefill_driver.py:76, :186-193). With prefill2's tail fold the tail moves into the padded
+  slab (the chain or ours: the tree's softplus); prompts without a padded slab still end in a 32-row chunk.
+- Not in our decode: the resident runs its own kernels with the tree's softplus. The demo's 1-row step (gdn_step) and its MTP verify
+  fold (gdn_rows_scan) run only with the demo's decode (`--decode demo`), which nothing we serve uses.
+- Not in the slab: its chain (and RP2b's pre) use the tree's softplus; the 128-row chunk form runs the chain (the wrap admits 32 rows
+  only).
+- Effect: the 32-row chunks' recurrent state and outputs carry g about 1e-4 relative off the chain's; the records already include it
+  (they were made with this path), and Ref A' (CPU, torch softplus) is the reference both are measured against.
+- **The fix, opt-in** (a11f69e4, queue231): `tt/patches/p1-gdn-softplus` 0001 makes the demo's three kernels call the tree's
+  softplus_tile when QWEN38_GDN_TREE_SOFTPLUS=1 (`ttnn/fused/program.py` gdn_softplus_defines); engine `--gdn-softplus tree` sets it,
+  INFO reports `gdn_softplus`, make_run_config passes it only when given (records suffix -tsp after -grar). The device check
+  (`probes/p1/rp2b/rp2b-tsp.sh`, `slab_check.py gdn --gdn-chunk32`, layers 0, 22, 46, the 2,560-token cut and code-review-32000-r0):
+  with the switch, every tapped 32-row tail chunk's g bit-equal to the chain's ops on the same projection; without it, today's records
+  replay and g differs by up to 3.9e-5 relative. It moves the 32-row chunks' bits, so it serves only with its own records (the
+  leave-one-out records round).
+
+## 6. Parked (2026-12-06): the tuning plan, not run
+
+The owner stopped the Qwen speed work on 2026-12-06 to move to DeepSeek V4.1-Flash. What stays on main: steps 1-5 (`--prefill-gdn
+slab` serves by default, bit-equal to the chain), the softplus switch (§5, explicit) and the checks. The tuning below was planned and
+approved (order: R1 = T0 and A3's probe; R2 = T2 + T1 + A3 as one change; R3 = the serving speed table; T3-T5 only if T0 or their own
+exhaustive tests justify them). R1 was written and CPU-tested, but not run on the device.
+
+**The fold check (queue232, `probes/p1/rp2b/rp2b-fold.sh`, before the records round).** On the tail fold's padded 2048-row slabs,
+which commit 1,921 (a 1-row tail, code-review-4000-r0 cut to 3,970 tokens) and 1,951 rows (a 31-row tail, the whole 4,000), on layers
+0, 22 and 46, every case passed:
+- the demo's chain against the float64 oracle: the contract held (the history exactly rows A - 3 .. A - 1, the committed state the
+  final state). The final state's relative error was 0.027-0.050 on the padded slabs and 0.021-0.050 on the full ones of the same
+  layers.
+- ours bit for bit against the chain: q, k, v, beta, g, the z sigmoid, gated and the history.
+
+**Where the time was** (one GDN layer at 2,048 rows, µs; ours from step 3, the demo's ops from prefill2's per-op profile at P 30,208):
+all-gather 107, in-projection weight copy 61, in-projection matmul 306, **pre 323**, ChunkGdn 212, post_cast 45, post_norm 69 (115-135
+padded), out-projection weight copy 22, out-projection matmul 135, reduce-scatter 209, output copy 15. About 1.5 ms a layer, 54 ms a
+slab. Pre has two groups on disjoint cores: group A (the conv) on 8 of the 11 x 10 grid's columns, group B (beta / g and the z sigmoid)
+on 3 (`tt/slab/gdn.py:41`). A cycle count of group A (64 column tiles a core, about 5 µs each) matches the 323 µs, so A is likely the
+critical group. T0 was to measure this first.
+
+**The steps** (estimates are cycle counts, not measurements; x 36 GDN layers a slab):
+
+| step | what | estimate | why the bits stay the same |
+|---|---|---|---|
+| T0 | timing variants of pre on the tapped real slabs: group A alone, group B alone, A without its math, A without its DRAM reads, B on 2 / 4 columns; post_norm without the history and with 64-byte probes | measurement | variants are timed only; probe64's gated rows and history are compared with ours bit for bit |
+| T1 | group B's column count (or a partial column: `split_units` takes a core count) | 0 to -40 µs a layer | units only move between cores; each unit's arithmetic is unchanged |
+| T2 | the conv chain in DEST: one tile_regs_acquire a column tile instead of 8 (the taps' selection matmuls into dst0..2, the current row and each weight copied once, mul, 3 mac, silu and v's row mask on DEST, one pack) | group A -25 to -35%: -60 to -110 µs a layer, -2.2 to -4 ms a slab | every op keeps its engine (table below); only the pack -> CB -> copy_tile moves between ops go |
+| T3 | the selection matmuls' fidelity, HiFi4 to LoFi or HiFi2 | -20 to -50 µs a layer after T2 | only if an exhaustive device test (every bf16 value as the selected one, each of the 9 selection tiles, the other rows at both signs) matches HiFi4 bit for bit |
+| T4 | the reader carries the previous tile row (a local L1 copy) instead of re-reading it from DRAM for every unit (`gdn_pre_reader_qkv.cpp:146-172`) | 0 to -30 µs a layer (10.5 MB less DRAM a layer and chip) | data movement only |
+| T5 | padded post_norm's search with 64-byte probes | most of the padded excess (46-66 µs a layer), on the last slab of a request: -1.5 to -2.3 ms a request | the same count, so the same rows |
+| A3 | the two projections read the decode's width-sharded weights directly, no per-slab copy | -83 µs a layer from the copies (61.4 + 22.3), -3.0 ms a slab; up to about 10% of the two matmuls more with a wider K block (GR's result): -3 to -4.6 ms a slab | the same matmul program and config on the same bytes; the probe compares the bits |
+
+All together about -5.6 to -9 ms a slab: about -0.09 to -0.15 s of the 32K prompt's 6.04 s. That was a quarter to a third of the
+0.41 s then missing to the 5,692 tok/s stop line.
+
+**T2's engines** (`tt/slab/kernels/gdn_pre_compute_qkv.cpp`; the lead accepted this table as the proof's basis):
+
+| op | today | after T2 |
+|---|---|---|
+| shifted taps (2 selection matmuls a tap, accumulated in DEST) | FPU matmul_tiles (:71-90), packed to cb_shift | FPU matmul_tiles, the same calls, into dst0..2, not packed |
+| conv tap0 x w0 | SFPU mul_binary_tile on DEST (:97-106); tap0 and w0 by copy_tile (unpack + FPU datacopy) | SFPU mul_binary_tile; tap0 already in DEST, w0 by copy_tile |
+| conv mac x 3 | SFPU mac_tile (:130-131); tap, w and conv by copy_tile | SFPU mac_tile (DEST indices, `api/compute/eltwise_unary/mac.h:38`); taps 1-2 in DEST, tap 3 (the current row) and w by copy_tile, conv in DEST |
+| silu | SFPU silu_tile (:147-148) after a copy_tile of conv | SFPU silu_tile on conv in DEST |
+| v row mask | SFPU mul_binary_tile (:189-190); silu out and the mask by copy_tile | SFPU mul_binary_tile; silu out in DEST, the mask by copy_tile |
+| tap and mask broadcasts | FPU unary_bcast datacopy, packed | unchanged |
+
+- The proof. In 16-bit DEST mode a datum is 16 bits. If pack(copy_tile(b)) == b for every bf16 pattern b, then unpack is a
+  bijection, so unpack(pack(d)) == d for every DEST state d. Every op then reads the same bits whether its input went through L1 or
+  stayed in DEST.
+- The LLK facts it rests on (tt-llk/tt_llk_blackhole/llk_lib):
+  - each SFPU op starts with STALLWAIT(STALL_SFPU, MATH), so the FPU's writes land first (`llk_math_eltwise_sfpu_common.h:18-21`);
+  - each release clears the DEST half (`llk_pack_common.h:65-80`, clear_dest defaults to true), so the taps' accumulating matmuls
+    start from zero.
+- The gates for R2:
+  - the round trip on all 65,536 bf16 patterns in pre's exact config (HiFi4, fp32_dest False, approx False), the identity on every
+    non-NaN pattern (NaN payloads reported; the tap's contract already requires finite tensors);
+  - today's kernel against T2 bitwise on synthetic slabs whose operand positions cycle through every pattern;
+  - `slab_check.py gdn --gdn-ours` bit-equal on both forms, twice;
+  - the serving smoke with replay-gate require on today's records.
+
+**T5's cause, corrected.** post_norm's `history` argument is one flag for the whole program, not a per-core one. So every core's reader
+and writer search (`gdn_post_reader_norm.cpp:54`, `:67`; `gdn_post_writer_norm.cpp:75`, `:85`): about 220 searches at once, each
+about 7 dependent reads of the same 4 KB mask pages, likely one DRAM bank's hot spot. `gdn_history.hpp` under GDN_PROBE64 (in the R1
+diff) reads one 64-byte line a probe and counts the last tile's rows by a binary search on their column-0 words (each starts a
+64-byte line). `tt/tests/test_slab_gdn.py` mirrors both searches on host tiles for every committed count it covers.
+
+**A3's risk.** The 2D multicast program reads a width-sharded in1 as ceil(N / banks) tiles a bank
+(`ttnn/cpp/ttnn/operations/matmul/device/factory/matmul_multicore_reuse_mcast_2d_program_factory.cpp:589-592`), and the op's
+validation does not check the shard width (`matmul_device_operation.cpp:1914-1935`).
+- The out-projection's weight has the one-reader layout: 80 / 8 = 10 tiles a bank (demo `ttnn/gdn.py:496-503`). Expected to read
+  right.
+- The in-projection's weight runs two readers a bank (demo `decode_matmul.py:32` DEFAULT_WORKERS_PER_DRAM_BANK = 2, `:244-251`;
+  `ttnn/gdn.py:461-478`), with wider bank shards (18 tiles against ceil(130 / 8) = 17). Likely the demo's "reads it wrong"
+  (`decode_matmul.py:359-362`), but only R1's bit compare decides.
+- If the in-projection fails, the options are a resident interleaved copy or our own in1 reader:
+  - the copy costs about 11.3 MB a layer at bf8, about 407 MB a chip; the demo keeps none for the GDN (`ttnn/prefill_dense.py`
+    resident_plan), and DRAM is tight at long contexts;
+  - our own in1 reader needs no extra DRAM.
+
+**Not proposed.** Fusing post_cast into post_norm, or moving the z sigmoid into post_norm. post_cast and group B run with fp32 DEST
+(plus unpack-to-dest fp32 for the cast); post_norm runs with 16-bit DEST (`tt/slab/gdn.py:187`). The DEST mode is fixed at compile
+time per kernel, so neither fusion keeps the bits.
+
+**The tail rows on their own.** For a padded slab whose committed count A is not a multiple of 32 (the tail fold), the R1 diff adds
+the oracle's o and gated on rows A & ~31 .. A - 1 (`gdn_stats.compare_chip`: o_tail, gated_tail). queue232's figures cover them only
+inside all the committed rows.
+
+**R1, parked** (`strata-data/probes/p1/parked/gdn/`):
+- `rp2b-r1.diff`, md5 8a088280bcc6f0303851c9558c9a9f13: a diff against main 8adf8f64 (14 files, +724/-30).
+  - `slab_check.py gdn --gdn-t0` (implies --gdn-ours): pre's timing variants (`tt/slab/gdn.py` T0_PRE, kernel defines
+    GDN_T0_IDLE, GDN_T0_NO_MATH, GDN_T0_NO_READS) and post_norm's (`history=False`; `probe64`, GDN_PROBE64), each built in the warm
+    pass and timed in a trace; probe64's gated rows and history compared with ours; `t0_summary` per form.
+  - `slab_check.py gdn --gdn-proj`: the tap also keeps the in-projection's input (SLAB_TAP_GDN_HIDDEN=1); on the full form, served
+    (the copy + the linear), the copy alone, and ttnn.linear on the width-sharded weight (today's config and K blocks 10 / 12 / 16
+    within PROJ_L1_BUDGET = 1,100,000 B a core), each against served bit for bit and timed; `verdict_proj`.
+  - The tail-row oracle figures (above).
+  - CPU tests for all of it: test_slab_gdn, test_slab_gdn_tap, test_ttnn_real and test_slab_check, 86 passed on 8adf8f64 at parking.
+- `rp2b-r1.sh`, md5 7c929ae99f4975cd5bbb3d4825a3f488: one engine start below 50 C, about 25-40 min.
+  - It waits for other device tools (busy() on tool paths) and runs under guarded.
+  - It stops on: ours not bit-equal, probe64 not bit-equal, or an incomplete T0 / A3 table.
+  - It prints the T0 and A3 tables and "R1 VERDICT". No speed verdict: it only measures.
+- To resume:
+  - apply the diff on main (rebase it if main moved; it touches `tt/tools/slab_check.py`'s flags and summary keys, the likeliest
+    conflicts);
+  - run tests test_slab_gdn, test_slab_gdn_tap, test_ttnn_real and test_slab_check;
+  - queue the script;
+  - then write R2 from its numbers.
