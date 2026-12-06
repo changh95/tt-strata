@@ -118,6 +118,12 @@ them later with program-cache misses forbidden and reads the tap with `to_torch`
   pages); the descriptors are built with the real classes on the demo's helper module (`tt/tests/test_ttnn_real.py`); the kernels
   compile and link offline with the device toolchain (`tt/resident/kernel_size.build`). On the device: `probes/p1/rp3b/rp3b-b.sh`,
   the tap with every form, q512:kern bit-equal to the demo's rows and repeating, and its time against the demo's and step (a)'s.
+- **Serving** (`probes/p1/rp3b/rp3b-kern-serve.sh`, after rp3b-b.sh passed): the hook serves `FORM = "q512:kern"`;
+  `STRATA_INDEXER_FORM` (a run-config's env) picks another of the forms checked bit-equal (`SERVING_FORMS`: q512, q32, q512:kern,
+  q32:kern) for the round's base or as a fallback, anything else is refused. The round: the serving config with
+  `STRATA_INDEXER_FORM=q512` (step (a)'s form, the base) against the serving config as it is (kern); the smoke on kern (13/13 records,
+  INFO prefill_indexer_form=q512:kern), the speed prompts' tokens identical, the 32K prompt faster, the decode the same work, the
+  resident's L1 report identical. The same records (bit-equal).
 
 ## 8. What carries to DeepSeek V4.1-Flash
 

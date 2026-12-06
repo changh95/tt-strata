@@ -379,7 +379,7 @@ def test_forms_and_block_maps():
     assert [IX.blocks_of_slab(r) for r in (512, 1024, 1536, 2048, 256)] == [1, 2, None, 4, None]
     assert IX.chip_blocks(2048) == [0, 1, 2, 3] and IX.chip_blocks(1024) == [0, 1, 0, 1] and IX.chip_blocks(512) == [0, 0, 0, 0]
     assert XS.chip_block_rows(1024) == [(0, 512), (512, 1024), (0, 512), (512, 1024)]
-    assert IX.FORM in IX.BIT_EQUAL
+    assert IX.FORM in IX.SERVING_FORMS and IX.parse_form(IX.FORM)[0] in IX.BIT_EQUAL
 
 
 # ------------------------------------------------------------------------------------------------ the expansion at every position
@@ -718,3 +718,23 @@ def test_the_run_config_default_takes_the_selection_where_the_tree_has_its_hook(
         assert "--prefill-indexer" not in args(extra), extra
     with pytest.raises(SystemExit):
         args(["--prefill-indexer", "slab", "--tt-metal", "pinned"])
+
+
+def test_the_served_form_is_kern_unless_the_variable_names_another_checked_form():
+    """q512:kern serves (step (b), bit-equal on the device); STRATA_INDEXER_FORM picks another of the checked forms (the serving round's
+    base, a fallback) and nothing else."""
+    assert IX.FORM == "q512:kern" and IX.serving_form({}) == "q512:kern" and IX.STATS["form"] == "q512:kern"
+    assert IX.serving_form({IX.FORM_ENV: "q512"}) == "q512" and IX.STATS["form"] == "q512"
+    assert IX.serving_form({IX.FORM_ENV: ""}) == "q512:kern"
+    for bad in ("h4", "q512:all", "q64", "q512:chip:x"):
+        with pytest.raises(ValueError, match="STRATA_INDEXER_FORM"):
+            IX.serving_form({IX.FORM_ENV: bad})
+    assert all(IX.parse_form(f)[0] in IX.BIT_EQUAL for f in IX.SERVING_FORMS)
+
+
+def test_the_hook_serves_the_kern_form_on_the_stand_in_mesh(mesh, monkeypatch):
+    monkeypatch.delenv(IX.FORM_ENV, raising=False)
+    case = slab_case(1024, 1536, blocks=1024, seed=21)
+    out = IX.sparse_indices(case.attention, case.iq, case.state, case.chunk, case.constants)
+    assert all(torch.equal(out.chip(c)[0, 0], demo_rows(case)) for c in range(CHIPS)) and IX.STATS["form"] == "q512:kern"
+    assert mesh.slices_wide == 0                                     # (kern's uncut q512 rows: no score cut)

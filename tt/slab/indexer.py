@@ -57,7 +57,9 @@ KDIR = Path(__file__).resolve().parent / "kernels"
 MASK_VALID_BITS = 0x0000
 MASK_HIDDEN_BITS = 0xFF7F                        # bf16(INDEXER_MASK_VALUE = -3.3895313892515355e38), the most negative finite bf16
 BIT_EQUAL = ("q512", "q32")      # the forms meant to equal the demo bit for bit
-FORM = "q512"                    # what the hook serves: one score call a head (the tap checks it against the demo; q32 is the fallback)
+FORM = "q512:kern"               # what the hook serves: one score call a head, the merge's reads and the expansion as kernels (step (b))
+FORM_ENV = "STRATA_INDEXER_FORM"  # an A/B's base, or a fallback: the hook serves this form instead (one of SERVING_FORMS)
+SERVING_FORMS = ("q512", "q32", "q512:kern", "q32:kern")   # the forms checked bit-equal to the demo's index rows (queue205, queue207)
 STATS = {"calls": 0, "forms": [], "fallbacks": 0, "form": FORM}
 _GATES: dict = {}                # (mesh id, rows, heads) -> (mesh, gate tensor): uploaded once, in an eager warm pass
 
@@ -95,10 +97,21 @@ def chip_blocks(rows: int) -> list[int]:
     return [c % nb for c in range(CHIPS)]
 
 
+def serving_form(environ=None) -> str:
+    """The form the hooks serve: FORM, or STRATA_INDEXER_FORM when set (the serving round's base, a fallback); refused unless one of
+    SERVING_FORMS (bit-equal to the demo's on the device)."""
+    import os
+    form = (environ if environ is not None else os.environ).get(FORM_ENV, "") or FORM
+    if form not in SERVING_FORMS:
+        raise ValueError(f"{FORM_ENV}={form!r}: the hooks serve one of {SERVING_FORMS} (checked bit-equal to the demo's index rows)")
+    STATS["form"] = form
+    return form
+
+
 def sparse_indices(attention, index_query, state, chunk, constants):
-    """The hook (QWEN38_SLAB_INDEXER=slab.indexer:sparse_indices): the slab's [1, 1, rows, 2080] UINT32 index rows in FORM.
-    `index_query` stays the caller's."""
-    return run(attention, index_query, state, chunk, constants, form=FORM)
+    """The hook (QWEN38_SLAB_INDEXER=slab.indexer:sparse_indices): the slab's [1, 1, rows, 2080] UINT32 index rows in serving_form()
+    (FORM unless STRATA_INDEXER_FORM names another of SERVING_FORMS). `index_query` stays the caller's."""
+    return run(attention, index_query, state, chunk, constants, form=serving_form())
 
 
 def unsupported(attention, rows: int) -> str | None:
