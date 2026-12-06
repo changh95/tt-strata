@@ -273,7 +273,7 @@ def test_the_tap_keeps_each_form_stamps_and_warms_once(monkeypatch):
                 m.commit_rows_full(state, rs, r.final_state)
         assert set(T.TAP) == {(0, "full"), (0, "padded")}
         e = T.TAP[(0, "full")]
-        assert set(T.NAMES) - {"mask"} <= set(e) and "mask" not in e and "mask" in T.TAP[(0, "padded")]
+        assert set(T.NAMES) - {"mask", "g_c"} <= set(e) and "mask" not in e and "g_c" not in e and "mask" in T.TAP[(0, "padded")]
         assert e["forwards"] == 2 and e["commits"] == 2 and warmed == [(0, "full"), (0, "padded")]
         assert e["l1"]["lowest_block"] == 1459776 and e["l1"]["base"] == 153536
         assert float(e["stamp"].chips[0][0, 0, 0, 0]) == 1.0
@@ -480,3 +480,70 @@ def test_check_ours_compares_every_row_of_both_forms(monkeypatch):
     rec = SG.check_ours(t, "mesh", {"projected": None}, {"rows": rows}, dev, accepted, ns, lambda m: None, guard, "last 0:padded")
     assert not rec["bitequal"]["pass"] and [k for k, v in rec["equal"].items() if not v] == ["history"]
     SG.OURS.clear()
+
+
+def test_the_tap_keeps_the_32_row_chunk_and_check_chunk32_compares_its_g(monkeypatch):
+    """SLAB_TAP_GDN_CHUNK32=1: a tapped layer's 32-row chunk (the verify-rows wrap's state) keeps its projection and the wrap's g_c, WARM32
+    runs once at its first eager call, the slab keys are untouched; check_chunk32 relays g_c head-major against the chain's g token-major,
+    bit for bit."""
+    import contextlib
+    import slab_check_gdn as SG
+    calls = []
+    t = fake_ttnn(calls)
+    rows = 32
+    mod = types.ModuleType(f"{PKG}.ttnn.gdn")
+    mod.active_pad = lambda constants: None
+    mod.prefill_linear = lambda *a, **k: None
+    g = torch.Generator().manual_seed(11)
+    head_major = torch.randn(G.HEADS, 1, rows, 1, generator=g)
+
+    class GDN:
+        def __init__(self):
+            self.weights = types.SimpleNamespace(layer_index=0)
+            self.mesh_device = "mesh"
+
+        def _project_rows_linear(self, full_hidden, rows_state):
+            return Dev([torch.randn(1, 1, rows, 4160, generator=g).to(torch.bfloat16) for _ in range(4)], "projected")
+
+        def _chunk_rows(self, rows_state, *a, **k):
+            raise AssertionError("the wrap's chunk is not tapped")
+
+        def forward_rows(self, hidden_rows, state, rows_state, *, full_tile=False):
+            self._project_rows_linear(None, rows_state)
+            for c in range(4):
+                rows_state.wrap_buffers.g_c.chips[c].copy_(head_major)
+            return types.SimpleNamespace(hidden_rows=None, final_state=None)
+
+        def commit_rows_full(self, state, rows_state, final_state):
+            raise AssertionError("a 32-row chunk commits through commit_rows")
+    mod.Qwen38TTNNGDN = GDN
+    monkeypatch.setenv("SLAB_TAP_GDN_LAYERS", "0")
+    monkeypatch.setenv("SLAB_TAP_GDN_CHUNK32", "1")
+    T.TAP.clear()
+    T.INSTALLED.clear()
+    T.install(lambda name: mod, t)
+    warmed = []
+    T.WARM32.append(lambda gdn, key, entry: warmed.append(key))
+    try:
+        rs = types.SimpleNamespace(constants=types.SimpleNamespace(rows=rows, tile_rows=rows),
+                                   wrap_buffers=types.SimpleNamespace(g_c=Dev([torch.zeros(G.HEADS, 1, rows, 1) for _ in range(4)], "g_c")))
+        state = types.SimpleNamespace(recurrent=Dev([torch.zeros(1, 12, 128, 128) for _ in range(4)], "rec"))
+        for _ in range(2):
+            GDN().forward_rows(None, state, rs)
+        assert set(T.TAP) == {(0, "chunk32")} and warmed == [(0, "chunk32")]
+        entry = T.TAP[(0, "chunk32")]
+        assert {"projected", "g_c", "stamp"} <= set(entry) and entry["forwards"] == 2 and "q" not in entry
+        token_major = head_major.reshape(G.HEADS, rows).t().contiguous()
+        monkeypatch.setitem(sys.modules, "ttnn", t)
+        monkeypatch.setattr(SG, "chain_g", lambda ttnn, projected, weights: Dev([token_major.reshape(1, 1, rows, G.HEADS).clone() for _ in range(4)]))
+        guard = types.SimpleNamespace(allowed=contextlib.nullcontext)
+        rec = SG.check_chunk32(t, "mesh", entry, lambda m: None, guard, "last 0:chunk32")
+        assert rec["equal"] and rec["rel_max"] == 0.0
+        off = token_major.clone()
+        off[3, 5] = off[3, 5] * (1 + 1e-4)
+        monkeypatch.setattr(SG, "chain_g", lambda ttnn, projected, weights: Dev([off.reshape(1, 1, rows, G.HEADS).clone() for _ in range(4)]))
+        rec = SG.check_chunk32(t, "mesh", entry, lambda m: None, guard, "last 0:chunk32")
+        assert not rec["equal"] and rec["chips"][0]["bits"]["first"] == [3, 5]
+    finally:
+        T.release()
+        T.uninstall()

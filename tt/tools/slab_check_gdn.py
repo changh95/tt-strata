@@ -413,6 +413,53 @@ def time_ours(ttnn, mesh, entry: dict, f: dict, rows: int, reps: int, log, guard
     return out
 
 
+# ------------------------------------------------------------------------------------- the 32-row chunk form's g (--gdn-chunk32)
+
+def chain_g(ttnn, projected, weights):
+    """The chain's log decay on a tapped 32-row projection, op for op (demo gdn.py:2721-2733 without the row mask: softplus_gate's
+    add and ttnn.softplus(beta = 1, threshold = 20), gdn.py:234-241, then ttnn.multiply(neg_exp_A, softplus)), fp32 [1, 1, 32, 12]
+    in DRAM. The intermediates are freed."""
+    from slab import gdn_stats as G
+    rows = int(projected.shape[-2])
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    a = ttnn.slice(projected, (0, 0, 0, G.A_COLUMN), (1, 1, rows, G.A_COLUMN + G.HEADS), memory_config=dram)
+    a32 = ttnn.typecast(a, ttnn.float32, memory_config=dram)
+    shifted = ttnn.add(a32, weights.dt_bias, memory_config=dram)
+    sp = ttnn.softplus(shifted, beta=1.0, threshold=20.0, memory_config=dram)
+    g = ttnn.multiply(weights.neg_exp_A, sp, memory_config=dram)
+    for t in (a, a32, shifted, sp):
+        ttnn.deallocate(t)
+    return g
+
+
+def warm_chunk32(ttnn, gdn, key, entry: dict, log) -> dict:
+    """gdn_tap.WARM32, once per (layer, "chunk32"): the chain's g ops once on its first tapped projection (built before the captures)."""
+    out: dict = {}
+    try:
+        with S.bounded(f"the chain's g ops' warm run ({key[0]}:chunk32)", S.STEP_BUDGET_S, log):
+            ttnn.deallocate(chain_g(ttnn, entry["projected"], gdn.weights))
+            ttnn.synchronize_device(gdn.mesh_device)
+    except Exception as e:                                       # noqa: BLE001
+        out["error"] = describe_error(e)
+        log(f"gdn chunk32 warm {key[0]}: {type(e).__name__}: {e}")
+    return out
+
+
+def check_chunk32(ttnn, mesh, entry: dict, log, guard, what: str) -> dict:
+    """The 32-row chunk's log decay as the verify-rows wrap's gdn_pre_rows wrote it (g_c, head-major) against the chain's ops on the same
+    projection, bit for bit on all 32 rows (the wrap computes every row; the commit masks later). With the fused kernels' softplus switch
+    (QWEN38_GDN_TREE_SOFTPLUS=1, tt/patches/p1-gdn-softplus) they should be equal; without it about 1e-4 relative apart."""
+    from slab import gdn_stats as G
+    with S.bounded(f"the chain's g on the {what} tap", S.STEP_BUDGET_S, log), guard.allowed():
+        g = chain_g(ttnn, entry["projected"], entry["gdn"].weights)
+        ttnn.synchronize_device(mesh)
+        chain = _chips(ttnn, g, (32, G.HEADS))
+        ttnn.deallocate(g)
+        wrap = [x.transpose(0, 1).contiguous() for x in _chips(ttnn, entry["g_c"], (G.HEADS, 32))]
+    chips = [{"bits": G.bitequal(w, c), "stats": G.stats(w, c)} for w, c in zip(wrap, chain)]
+    return {"equal": all(c["bits"]["equal"] for c in chips), "rel_max": max(c["stats"].get("rel", 0.0) for c in chips), "chips": chips}
+
+
 def gdn_summary(rec: dict) -> dict:
     out = {k: rec.get(k) for k in ("fresh", "rows", "accepted", "not_warmed", "error") if k in rec}
     if "oracle" in rec:
@@ -424,6 +471,8 @@ def gdn_summary(rec: dict) -> dict:
     if "ours" in rec:
         f = rec["ours"]
         out["ours"] = {k: f.get(k) for k in ("bitequal", "equal", "repeat", "ms", "error")}
+    if "g" in rec:
+        out["g_equal"], out["g_rel_max"] = rec["g"]["equal"], rec["g"]["rel_max"]
     return out
 
 
@@ -444,7 +493,9 @@ def run_gdn(ns, ens, log) -> dict:
     check_env = engine_demo.DeviceRuntime._check_env
     warmed: dict = {}
     warmed_ours: dict = {}
+    warmed_32: dict = {}
     ours_on = bool(getattr(ns, "gdn_ours", False))
+    chunk32_on = bool(getattr(ns, "gdn_chunk32", False))
     late: list = []                                              # a (layer, form) first seen after the engine's start: never warmed
     started = [False]
 
@@ -455,6 +506,9 @@ def run_gdn(ns, ens, log) -> dict:
         if ns.gdn_fused:
             tap_mod.WARM.append(lambda gdn, key, entry: late.append(key) if started[0]
                                 else warmed.__setitem__(key, warm_fused(_ttnn_mod, gdn, key, entry, log)))
+        if chunk32_on:
+            tap_mod.WARM32.append(lambda gdn, key, entry: late.append(key) if started[0]
+                                  else warmed_32.__setitem__(key, warm_chunk32(_ttnn_mod, gdn, key, entry, log)))
         if ours_on:
             tap_mod.WARM.append(lambda gdn, key, entry: late.append(key) if started[0]
                                 else warmed_ours.__setitem__(key, warm_ours(_ttnn_mod, gdn, key, entry, log,
@@ -512,6 +566,26 @@ def run_gdn(ns, ens, log) -> dict:
             for key in sorted(tap_mod.TAP):
                 entry = tap_mod.TAP[key]
                 tag = f"{key[0]}:{key[1]}"
+                if key[1] == "chunk32":
+                    if not all(n in entry for n in ("projected", "g_c")):
+                        report[name][tag] = {"missing": True}
+                        continue
+                    with S.bounded(f"reading the {name} GDN tap of {tag}", S.STEP_BUDGET_S, log), guard.allowed():
+                        stamp = stamp_of(ttnn, entry)
+                    if stamp != 1.0:
+                        report[name][tag] = {"fresh": False, "stamp": stamp}
+                        continue
+                    w32 = warmed_32.get(key)
+                    if w32 is None or "error" in w32:
+                        report[name][tag] = {"fresh": True, "chunk32": True, "not_warmed": True if w32 is None else w32["error"]}
+                        continue
+                    try:
+                        report[name][tag] = {"fresh": True, "chunk32": True, "g": check_chunk32(ttnn, chain.mesh, entry, log, guard, f"{name} {tag}")}
+                    except Exception as e:                       # noqa: BLE001
+                        report[name][tag] = {"fresh": True, "chunk32": True, "error": describe_error(e)}
+                    log(json.dumps({name: {tag: {k: v for k, v in report[name][tag].items() if k != "g"} | (
+                        {"g_equal": report[name][tag]["g"]["equal"], "g_rel_max": report[name][tag]["g"]["rel_max"]} if "g" in report[name][tag] else {})}}))
+                    continue
                 if not all(n in entry for n in tap_mod.FORWARD_NAMES + tap_mod.COMMIT_NAMES):
                     report[name][tag] = {"missing": sorted(set(tap_mod.FORWARD_NAMES + tap_mod.COMMIT_NAMES) - set(entry))}
                     continue
@@ -553,7 +627,14 @@ def run_gdn(ns, ens, log) -> dict:
         report["tap"] = {f"{k[0]}:{k[1]}": {"forwards": v.get("forwards"), "commits": v.get("commits")} for k, v in tap_mod.TAP.items()}
         if late:
             report["late"] = sorted(f"{k[0]}:{k[1]}" for k in late)
-        recs = [r for n, _ in prompts for r in report[n].values() if r.get("fresh")]
+        recs = [r for n, _ in prompts for r in report[n].values() if r.get("fresh") and not r.get("chunk32")]
+        if chunk32_on:
+            c32 = {f"{n} {t}": r for n, _ in prompts for t, r in report[n].items() if r.get("chunk32")}
+            ok = bool(c32) and all("g" in r for r in c32.values())
+            report["verdict_chunk32_g"] = {"pass": ok and all(r["g"]["equal"] for r in c32.values()), "complete": ok,
+                                           "gdn_softplus": (report.get("info") or {}).get("gdn_softplus"),
+                                           "cases": {k: (r.get("g") or {}).get("equal") for k, r in c32.items()},
+                                           "rel_max": max(((r.get("g") or {}).get("rel_max") or 0.0) for r in c32.values()) if c32 else None}
         seen_full = {int(t.split(":")[0]) for n, _ in prompts for t, r in report[n].items() if r.get("fresh") and t.endswith(":full")}
         report["verdict_contract"] = {"pass": (bool(recs) and all(r["contract"]["pass"] for r in recs)
                                                and seen_full == set(ns.gdn_layers)

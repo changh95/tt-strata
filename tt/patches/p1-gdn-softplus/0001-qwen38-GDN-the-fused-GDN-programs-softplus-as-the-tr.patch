@@ -1,0 +1,194 @@
+From 47fe3fc1d70a1ef88d4010ea20afe126d5e1978d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 14:13:28 +0900
+Subject: [PATCH] qwen38 GDN: the fused GDN programs' softplus as the tree's
+ softplus_tile (QWEN38_GDN_TREE_SOFTPLUS=1), opt-in
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The fused GDN programs gdn_pre_rows (compute_gates.cpp), gdn_rows_scan and gdn_step compute the log decay g with qwen38_softplus_tile,
+a local copy of an older softplus polynomial (fused/kernels/source_softplus.h), while ttnn.softplus, which the slab and 128-row
+chains run, compiles to the tree's softplus_tile (ckernel_sfpu_softplus.h: a different fit). The two differ by about 1e-4 relative
+on g (tt-strata docs/tt/prefill-rp2b-gdn.md §5: measured on 2048-row slabs against the chain). With the variable set, the builders add
+the define QWEN38_GDN_TREE_SOFTPLUS to their kernels and qwen38_softplus_tile calls the tree's softplus_tile with the same arguments,
+so the fused programs compute g as the chains do (the callers already run the tree's softplus_tile_init). It moves the bits of
+every path that runs these programs (the 32-row prefill chunk through the verify-rows wrap, the MTP verify fold, the 1-row decode
+step), so it is a records change. Off by default: without the variable nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_gdn_tree_softplus_no_device.py | 45 +++++++++++++++++++
+ .../ttnn/fused/gdn_pre_rows/__init__.py       |  2 +-
+ .../ttnn/fused/gdn_rows_scan/__init__.py      |  4 +-
+ .../ttnn/fused/gdn_step/__init__.py           |  2 +-
+ .../ttnn/fused/kernels/source_softplus.h      |  9 ++++
+ .../qwen38_flash_next/ttnn/fused/program.py   | 17 +++++++
+ 6 files changed, 75 insertions(+), 4 deletions(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_gdn_tree_softplus_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_gdn_tree_softplus_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_gdn_tree_softplus_no_device.py
+new file mode 100644
+index 0000000..95527c8
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_gdn_tree_softplus_no_device.py
+@@ -0,0 +1,45 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The fused GDN programs' softplus switch (``QWEN38_GDN_TREE_SOFTPLUS``) without a device: its values, the define every fused GDN
++builder passes to its compute kernel, and the kernel header's branch to the tree's softplus_tile."""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++import pytest
++
++from models.demos.blackhole.qwen38_flash_next.ttnn.fused import program as fp
++
++FUSED = Path(fp.__file__).resolve().parent
++
++
++def test_the_switch():
++    assert fp.gdn_softplus_defines({}) == []
++    assert fp.gdn_softplus_defines({fp.GDN_TREE_SOFTPLUS_ENV: "0"}) == []
++    assert fp.gdn_softplus_defines({fp.GDN_TREE_SOFTPLUS_ENV: "1"}) == [("QWEN38_GDN_TREE_SOFTPLUS", "1")]
++    with pytest.raises(ValueError):
++        fp.gdn_softplus_defines({fp.GDN_TREE_SOFTPLUS_ENV: "yes"})
++
++
++@pytest.mark.parametrize("builder, sites", [("gdn_pre_rows", 1), ("gdn_rows_scan", 2), ("gdn_step", 1)])
++def test_every_fused_gdn_builder_passes_the_define(builder, sites):
++    source = (FUSED / builder / "__init__.py").read_text()
++    assert source.count('("INP_FLOAT32", "1"), *fp.gdn_softplus_defines()') == sites
++
++
++@pytest.mark.parametrize("kernel", ["gdn_pre_rows/kernels/compute_gates.cpp", "gdn_rows_scan/kernels/compute.cpp", "gdn_step/kernels/compute.cpp"])
++def test_the_kernels_call_the_switched_softplus_after_the_trees_init(kernel):
++    source = (FUSED / kernel).read_text()
++    assert '#include "../../kernels/source_softplus.h"' in source
++    init, call = source.index("softplus_tile_init();"), source.index("qwen38_softplus_tile(")
++    assert init < call
++
++
++def test_the_header_branches_to_the_trees_softplus():
++    header = (FUSED / "kernels" / "source_softplus.h").read_text()
++    body = header[header.index("ALWI void qwen38_softplus_tile("):]
++    tree, local = body.index("#ifdef QWEN38_GDN_TREE_SOFTPLUS"), body.index("#else")
++    assert "softplus_tile<is_fp32_dest_acc_en>(idst, beta, beta_reciprocal, threshold);" in body[tree:local]
++    assert "qwen38_calculate_softplus" in body[local:body.index("#endif")]
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_pre_rows/__init__.py b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_pre_rows/__init__.py
+index 559da15..eeeff9c 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_pre_rows/__init__.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_pre_rows/__init__.py
+@@ -648,7 +648,7 @@ def run(
+             split.b_cores,
+             [],
+             [(w.core, [w.count, *pairs(split.b_units, w)]) for w in split.b_work],
+-            defines=[("INP_FLOAT32", "1")],
++            defines=[("INP_FLOAT32", "1"), *fp.gdn_softplus_defines()],
+             fidelity=ttnn.MathFidelity.HiFi4,
+             fp32_dest=True,
+             approx=False,
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_rows_scan/__init__.py b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_rows_scan/__init__.py
+index b28ca8b..55f61c8 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_rows_scan/__init__.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_rows_scan/__init__.py
+@@ -186,7 +186,7 @@ def run(projected, history, taps, constants, norm, recurrent, prefix, out, *, sp
+     ]
+     writer_cta = [rows, vbt, *fp.accessor_args(prefix), *fp.accessor_args(out)]
+     writer_addrs = [prefix.buffer_address(), out.buffer_address()]
+-    defines = [("INP_FLOAT32", "1")]
++    defines = [("INP_FLOAT32", "1"), *fp.gdn_softplus_defines()]
+     cbs = [
+         fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores)
+         for index, dtype, pages in cb_table(rows, vbt)
+@@ -342,7 +342,7 @@ def run_lanes(projected, history, taps, constants, norm, recurrent, prefix, out,
+     ]
+     writer_cta = [rows, vbt, lanes, *fp.accessor_args(prefix), *fp.accessor_args(out)]
+     writer_addrs = [prefix.buffer_address(), out.buffer_address()]
+-    defines = [("INP_FLOAT32", "1")]
++    defines = [("INP_FLOAT32", "1"), *fp.gdn_softplus_defines()]
+     cbs = [
+         fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores)
+         for index, dtype, pages in cb_table(rows, vbt)
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_step/__init__.py b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_step/__init__.py
+index d70b6e2..7d008dc 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_step/__init__.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/gdn_step/__init__.py
+@@ -143,7 +143,7 @@ def run(projected, older, newest, taps, constants, norm, recurrent, out):
+     ]
+     writer_cta = [rows, *fp.accessor_args(recurrent), *fp.accessor_args(out)]
+     writer_addrs = [recurrent.buffer_address(), out.buffer_address()]
+-    defines = [("INP_FLOAT32", "1")]
++    defines = [("INP_FLOAT32", "1"), *fp.gdn_softplus_defines()]
+     cbs = [fp.cb_descriptor(index, dtype, fp.TILE_BYTES[dtype], pages, cores) for index, dtype, pages in CBS]
+     # the new state is read back by the compute (CB_SNEW) and drained by the writer (CB_OUTS): one allocation
+     cbs.append(
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/kernels/source_softplus.h b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/kernels/source_softplus.h
+index a11255a..bb358e1 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/kernels/source_softplus.h
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/kernels/source_softplus.h
+@@ -179,8 +179,16 @@ inline void qwen38_calculate_softplus(std::uint32_t param0, std::uint32_t param1
+ #endif
+ 
+ namespace ckernel {
++// QWEN38_GDN_TREE_SOFTPLUS (defined by the fused GDN programs' builders when the variable QWEN38_GDN_TREE_SOFTPLUS=1, opt-in): the
++// tree's softplus_tile instead of the local polynomial, i.e. the call ttnn.softplus(beta, threshold) compiles
++// (ttnn/cpp/ttnn/operations/eltwise/unary/common/unary_op_utils.cpp: softplus_tile with beta, 1 / beta, threshold), so the fused
++// GDN programs (gdn_pre_rows, gdn_rows_scan, gdn_step) compute the log decay g as the slab and 128-row chains do. The local polynomial
++// differs from it by about 1e-4 relative. The callers already run softplus_tile_init (the tree's), which this path needs.
+ template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ ALWI void qwen38_softplus_tile(uint32_t idst, uint32_t beta, uint32_t beta_reciprocal, uint32_t threshold) {
++#ifdef QWEN38_GDN_TREE_SOFTPLUS
++    softplus_tile<is_fp32_dest_acc_en>(idst, beta, beta_reciprocal, threshold);
++#else
+     MATH(SFPU_UNARY_CALL(
+         DST_SYNC_MODE,
+         is_fp32_dest_acc_en,
+@@ -191,5 +199,6 @@ ALWI void qwen38_softplus_tile(uint32_t idst, uint32_t beta, uint32_t beta_recip
+         beta,
+         beta_reciprocal,
+         threshold));
++#endif
+ }
+ }  // namespace ckernel
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/program.py b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/program.py
+index fa5b760..03c491c 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/fused/program.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/fused/program.py
+@@ -16,6 +16,7 @@ with ``program_meta`` and ``run_program`` stamps them after the launch.
+ 
+ from __future__ import annotations
+ 
++import os
+ from dataclasses import dataclass
+ from pathlib import Path
+ from typing import Iterable, Sequence
+@@ -42,6 +43,22 @@ TILE_BYTES = {
+ }
+ 
+ 
++# QWEN38_GDN_TREE_SOFTPLUS=1 (opt-in): the fused GDN programs (gdn_pre_rows, gdn_rows_scan, gdn_step) compile their softplus as the
++# tree's softplus_tile (kernels/source_softplus.h), as ttnn.softplus does in the chains, instead of the local polynomial (about 1e-4
++# relative apart on g). Unset or 0: the local polynomial, as before. Read when a program is described, so it is part of the program's
++# defines and its cache key.
++GDN_TREE_SOFTPLUS_ENV = "QWEN38_GDN_TREE_SOFTPLUS"
++
++
++def gdn_softplus_defines(environ=os.environ) -> list[tuple[str, str]]:
++    """The compute defines of a fused GDN program's softplus: [] (the local polynomial) or the tree's switch."""
++
++    value = environ.get(GDN_TREE_SOFTPLUS_ENV, "").strip()
++    if value not in ("", "0", "1"):
++        raise ValueError(f"{GDN_TREE_SOFTPLUS_ENV} must be 0 or 1, got {value!r}")
++    return [("QWEN38_GDN_TREE_SOFTPLUS", "1")] if value == "1" else []
++
++
+ def kernel_source(name: str, file: str) -> str:
+     """``ttnn/fused/<name>/kernels/<file>`` relative to the repository root; the file must exist."""
+ 
+-- 
+2.43.0
+

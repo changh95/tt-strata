@@ -28,6 +28,11 @@ about 52 MB a chip, layer and form. The prefill stays the demo's: the copies onl
   warm(gdn, key, entry). slab_check runs the demo's fused gdn_pre_rows / gdn_post_rows and its other programs there, so each is built
   before the engine's trace captures, as in serving (incident 2026-12-05: a program first built after them can own device memory a
   capture's replays write over).
+- With SLAB_TAP_GDN_CHUNK32=1, also the 32-row chunk form of the same layers (key (layer, "chunk32"): the prefill's alignment head
+  and tail chunks, whose GDN runs the demo's verify-rows wrap, gdn_pre_rows: fused/gdn_rows_wrap.py:184-229): the projection and the
+  wrap's head-major log decay g_c [12, 1, 32, 1] fp32 (rows_state.wrap_buffers.g_c) after forward_rows, plus the stamp; WARM32
+  callables run once at its first eager forward_rows: warm(gdn, key, entry). slab_check gdn --gdn-chunk32 compares g_c with the chain's
+  own ops on the same projection (the fused kernels' softplus switch, tt/patches/p1-gdn-softplus).
 `release()` frees the copies once no slab trace will replay any more. ttnn: is_trace_capture_active (ttnn/cpp/ttnn-nanobind/
 device.cpp:739-748), clone (ttnn/cpp/ttnn/operations/data_movement/clone/clone_nanobind.cpp:36), copy (copy/copy_nanobind.cpp:49-58),
 get_memory_view / get_allocator_base_address (ttnn/ttnn/device.py:232-243).
@@ -40,8 +45,9 @@ PKG = "models.demos.blackhole.qwen38_flash_next"
 TAP: dict = {}
 INSTALLED: dict = {}
 WARM: list = []                 # warm(gdn, key, entry), once per (layer, form) after its first eager commit; cleared by uninstall()
+WARM32: list = []               # warm(gdn, key, entry), once per (layer, "chunk32") after its first eager forward_rows
 LATE: list = []                 # (layer, form) whose first call came under a trace capture: nothing kept
-NAMES = ("hist_in", "rec_in", "mask", "projected", "q", "k", "v", "beta", "g", "o", "fin", "gated", "out", "hist_out", "rec_out")
+NAMES = ("hist_in", "rec_in", "mask", "projected", "q", "k", "v", "beta", "g", "o", "fin", "gated", "out", "hist_out", "rec_out", "g_c")
 FORWARD_NAMES = ("hist_in", "rec_in", "projected", "q", "k", "v", "beta", "g", "o", "fin", "gated", "out")
 COMMIT_NAMES = ("hist_out", "rec_out")
 VALUE_WIDTH = 1536              # the gated rows' width a chip (12 value heads x 128): the out-projection's activation
@@ -66,6 +72,18 @@ def wanted(gdn, rows_state, gdn_mod) -> tuple | None:
     if int(constants.tile_rows) != int(constants.rows) or int(w.layer_index) not in layers():
         return None
     return int(w.layer_index), form_of(gdn_mod, rows_state)
+
+
+def wanted_chunk32(gdn, rows_state) -> tuple | None:
+    """(layer, "chunk32") for the 32-row chunk form of a tapped layer when SLAB_TAP_GDN_CHUNK32=1 and the rows state runs the verify-rows
+    wrap (its buffers attached: fused/gdn_rows_wrap.py:103-133)."""
+    w = getattr(gdn, "weights", None)
+    constants = getattr(rows_state, "constants", None)
+    if os.environ.get("SLAB_TAP_GDN_CHUNK32") != "1" or w is None or constants is None:
+        return None
+    if int(constants.rows) != 32 or int(constants.tile_rows) != 32 or int(w.layer_index) not in layers():
+        return None
+    return (int(w.layer_index), "chunk32") if getattr(rows_state, "wrap_buffers", None) is not None else None
 
 
 def l1_view(ttnn, mesh) -> dict:
@@ -119,7 +137,7 @@ def install(import_module, ttnn) -> dict:
         ttnn.copy(_TILES["one"], entry["stamp"])
 
     def forward_rows(self, hidden_rows, state, rows_state, *args, **kwargs):
-        key = None if capturing() else wanted(self, rows_state, gdn_mod)
+        key = None if capturing() else (wanted(self, rows_state, gdn_mod) or wanted_chunk32(self, rows_state))
         if key is not None and key not in TAP:
             if tracing(state.recurrent):                                     # first met under a capture: keep nothing
                 if key not in LATE:
@@ -130,6 +148,17 @@ def install(import_module, ttnn) -> dict:
         previous = CURRENT[0]
         CURRENT[0] = key
         try:
+            if key is not None and key[1] == "chunk32":
+                stamp(key, state.recurrent)
+                result = fwd0(self, hidden_rows, state, rows_state, *args, **kwargs)
+                keep(key, "g_c", rows_state.wrap_buffers.g_c)
+                entry = TAP[key]
+                first = "forwards" not in entry
+                entry.update(gdn=self, rows_state=rows_state, forwards=entry.get("forwards", 0) + 1)
+                if first and WARM32 and not tracing(state.recurrent):
+                    for warm in WARM32:
+                        warm(self, key, entry)
+                return result
             if key is not None:
                 keep(key, "hist_in", rows_state.history)
                 keep(key, "rec_in", state.recurrent)
@@ -152,7 +181,7 @@ def install(import_module, ttnn) -> dict:
         return projected
 
     def _chunk_rows(self, rows_state, *args, **kwargs):
-        key = CURRENT[0]
+        key = CURRENT[0] if CURRENT[0] is None or CURRENT[0][1] != "chunk32" else None
         if key is not None:
             for name in ("q", "k", "v", "beta", "g"):
                 keep(key, name, getattr(rows_state, name))
@@ -163,7 +192,7 @@ def install(import_module, ttnn) -> dict:
         return output, final_state
 
     def prefill_linear(activation, weight, *args, **kwargs):
-        key = CURRENT[0]
+        key = CURRENT[0] if CURRENT[0] is None or CURRENT[0][1] != "chunk32" else None
         if key is not None and int(activation.shape[-1]) == VALUE_WIDTH:
             keep(key, "gated", activation)
         return linear0(activation, weight, *args, **kwargs)
@@ -215,6 +244,7 @@ def uninstall() -> None:
         mod.prefill_linear = INSTALLED["prefill_linear"]
         INSTALLED.clear()
     WARM.clear()
+    WARM32.clear()
     CURRENT[0] = None
 
 

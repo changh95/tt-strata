@@ -194,10 +194,11 @@ def test_the_engine_switch_and_its_info(tmp_path, monkeypatch):
     assert "--prefill-gdn" not in MR.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]
     with pytest.raises(SystemExit):
         MR.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab=None, prefill_gdn="slab")
-    assert ED.prefill_gdn_info({}, {}) == {"prefill_gdn": "demo"}
+    assert ED.prefill_gdn_info({}, {}) == {"prefill_gdn": "demo", "gdn_softplus": "demo"}
     stats = types.SimpleNamespace(STATS={"calls": 72, "padded_calls": 36, "forms": {2048, 512}})
     assert ED.prefill_gdn_info({"QWEN38_SLAB_GDN": "slab.gdn:HOOK"}, {"slab.gdn": stats}) == {
-        "prefill_gdn": "slab.gdn:HOOK", "prefill_gdn_calls": "72", "prefill_gdn_padded_calls": "36", "prefill_gdn_forms": "512/2048"}
+        "prefill_gdn": "slab.gdn:HOOK", "gdn_softplus": "demo", "prefill_gdn_calls": "72", "prefill_gdn_padded_calls": "36",
+        "prefill_gdn_forms": "512/2048"}
 
 
 def _tile(x):
@@ -383,3 +384,118 @@ def test_the_run_config_default_takes_our_gdn_where_the_tree_has_its_hook(tmp_pa
         assert "--prefill-gdn" not in args(extra), extra
     with pytest.raises(SystemExit):
         args(["--prefill-gdn", "slab", "--tt-metal", "pinned"])
+
+
+def test_the_gdn_softplus_switch(tmp_path):
+    """--gdn-softplus tree sets QWEN38_GDN_TREE_SOFTPLUS=1 only with the demo switch in the tree (tt/patches/p1-gdn-softplus); demo
+    refuses a stray 1; make_run_config passes it only when given and names its records -tsp; INFO reports it."""
+    import argparse
+    sys.path.insert(0, str(TT / "engine"))
+    sys.path.insert(0, str(TT / "serve"))
+    import engine_main as E
+    import engine_demo as ED
+    import make_run_config as MR
+    tree = tmp_path / "tree"
+    py = tree / E.DEMO_FUSED_PROGRAM_PY
+    py.parent.mkdir(parents=True)
+    py.write_text('GDN_TREE_SOFTPLUS_ENV = "QWEN38_GDN_TREE_SOFTPLUS"\n')
+    env = {}
+    E.apply_gdn_softplus_env(env, argparse.Namespace(gdn_softplus="tree"), tree)
+    assert env == {"QWEN38_GDN_TREE_SOFTPLUS": "1"}
+    env = {}
+    E.apply_gdn_softplus_env(env, argparse.Namespace(gdn_softplus="demo"), tree)
+    assert env == {}
+    with pytest.raises(SystemExit):
+        E.apply_gdn_softplus_env({"QWEN38_GDN_TREE_SOFTPLUS": "1"}, argparse.Namespace(gdn_softplus="demo"), tree)
+    with pytest.raises(SystemExit):
+        E.apply_gdn_softplus_env({}, argparse.Namespace(gdn_softplus="tree"), tmp_path / "unpatched")
+    assert E.build_parser().parse_args(["--serve"]).gdn_softplus == "demo"
+    a = MR.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", gdn_softplus="tree")["args"]
+    assert a[a.index("--gdn-softplus") + 1] == "tree" and "--gdn-softplus" not in MR.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]
+    (tmp_path / "ref").mkdir()
+    want = tmp_path / "ref" / "pack-q2_0-resident-mtp-slabgr-grar-tsp-ring-greedy-records.jsonl"
+    want.write_text("")
+    assert MR.pack_records_default("Q2_0", data=tmp_path, decode="resident-mtp", prefill_gr="slab", gr_partials="allreduce",
+                                   gdn_softplus="tree", fabric="ring") == want
+    assert ED.prefill_gdn_info({"QWEN38_GDN_TREE_SOFTPLUS": "1"}, {})["gdn_softplus"] == "tree"
+    assert ED.prefill_gdn_info({}, {})["gdn_softplus"] == "demo"
+
+
+def test_the_softplus_records_join_the_plan_lookup(tmp_path, monkeypatch):
+    """--gdn-softplus tree takes its records through the prefill plan's lookup (the last one, with --prefill-costs and --prefill-tail):
+    -tsp after -grar, before -ring / -costs / -tail; required when made, else every replay only reported; the pinned tree refused."""
+    import json
+    sys.path.insert(0, str(TT / "serve"))
+    import make_run_config as M
+    t = tmp_path / "tt-metal-p1"
+    (t / "ttnn" / "ttnn").mkdir(parents=True)
+    (t / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (t / "python_env").mkdir()
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", t)
+    monkeypatch.setattr(M, "DATA", tmp_path)
+    (tmp_path / "ref").mkdir()
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", str(pack), "--cache-root", str(tmp_path / "c"),
+            "--log", str(tmp_path / "l" / "e.log"), "--out", str(out), "--decode", "resident-mtp", "--fabric", "line",
+            "--prefill-moe", "demo", "--prefill-qsa", "demo", "--prefill-ple", "demo", "--prefill-gr", "demo", "--prefill-indexer", "demo"]
+
+    def run(*extra):
+        M.main([*base, *extra])
+        return json.loads(out.read_text())["args"]
+    a = run("--gdn-softplus", "tree")
+    assert a[a.index("--gdn-softplus") + 1] == "tree" and a[a.index("--replay-gate") + 1] == "report"     # no -tsp records yet
+    tsp = tmp_path / "ref" / "pack-q2_0-resident-mtp-tsp-greedy-records.jsonl"
+    tsp.write_text("{}\n")
+    a = run("--gdn-softplus", "tree")
+    assert a[a.index("--replay-records") + 1] == str(tsp) and a[a.index("--replay-gate") + 1] == "require"
+    both = tmp_path / "ref" / "pack-q2_0-resident-mtp-tsp-costs-tail-greedy-records.jsonl"
+    a = run("--gdn-softplus", "tree", "--prefill-costs", "measured", "--prefill-tail", "fold")
+    assert a[a.index("--replay-gate") + 1] == "report"                                                    # not -tsp's: their own
+    both.write_text("{}\n")
+    a = run("--gdn-softplus", "tree", "--prefill-costs", "measured", "--prefill-tail", "fold")
+    assert a[a.index("--replay-records") + 1] == str(both) and a[a.index("--replay-gate") + 1] == "require"
+    assert M.pack_records_default("Q2_0", tmp_path, decode="resident-mtp", prefill_gr="slab", gr_partials="allreduce", fabric="ring",
+                                  prefill_costs="measured", prefill_tail="fold", gdn_softplus="tree") is None
+    named = tmp_path / "ref" / "pack-q2_0-resident-mtp-slabgr-grar-tsp-ring-costs-tail-greedy-records.jsonl"
+    named.write_text("{}\n")
+    assert M.pack_records_default("Q2_0", tmp_path, decode="resident-mtp", prefill_gr="slab", gr_partials="allreduce", fabric="ring",
+                                  prefill_costs="measured", prefill_tail="fold", gdn_softplus="tree") == named
+    with pytest.raises(SystemExit):
+        run("--gdn-softplus", "tree", "--tt-metal", "pinned")
+
+
+def test_the_four_record_switches_find_their_own_records_only_together(tmp_path, monkeypatch):
+    """prefill2's merge check: --prefill-costs measured --prefill-tail fold --qsa-split on --gdn-softplus tree on the serving combination
+    take ...-slabqsa-qsasplit-everyple-slabgr-grar-tsp-ring-costs-tail records, required; without any one of the four, report."""
+    import json
+    sys.path.insert(0, str(TT / "serve"))
+    import make_run_config as M
+    t = tmp_path / "tt-metal-p1"
+    (t / "ttnn" / "ttnn").mkdir(parents=True)
+    (t / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (t / "python_env").mkdir()
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", t)
+    monkeypatch.setattr(M, "DATA", tmp_path)
+    monkeypatch.setattr(M.engine_fabric, "ring_built", lambda tree: None)
+    (tmp_path / "ref").mkdir()
+    own = tmp_path / "ref" / "pack-q2_0-resident-mtp-slabmoe-slabqsa-qsasplit-everyple-slabgr-grar-tsp-ring-costs-tail-greedy-records.jsonl"
+    own.write_text("{}\n")
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", str(pack), "--cache-root", str(tmp_path / "c"),
+            "--log", str(tmp_path / "l" / "e.log"), "--out", str(out), "--decode", "resident-mtp", "--fabric", "ring",
+            "--prefill-moe", "slab", "--prefill-qsa", "slab", "--prefill-ple", "every", "--prefill-gr", "slab", "--gr-partials", "allreduce",
+            "--prefill-indexer", "slab"]
+    four = {"costs": ["--prefill-costs", "measured"], "tail": ["--prefill-tail", "fold"], "split": ["--qsa-split", "on"],
+            "tsp": ["--gdn-softplus", "tree"]}
+
+    def gate(*leave_out):
+        M.main([*base, *(a for k, v in four.items() if k not in leave_out for a in v)])
+        a = json.loads(out.read_text())["args"]
+        return a[a.index("--replay-gate") + 1], (a[a.index("--replay-records") + 1] if "--replay-records" in a else None)
+    assert gate() == ("require", str(own))
+    for k in four:
+        assert gate(k)[0] == "report", k

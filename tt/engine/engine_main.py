@@ -74,6 +74,11 @@ DEMO_GR_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/gr.py")
 SLAB_GDN_ENV = "QWEN38_SLAB_GDN"
 SLAB_GDN_ENTRY = "slab.gdn:HOOK"
 DEMO_GDN_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py")
+# --gdn-softplus tree (records change): the demo's fused GDN programs (gdn_pre_rows through the 32-row prefill chunk's wrap, gdn_rows_scan,
+# gdn_step) compute g with the tree's softplus_tile, as the chains do, instead of their local polynomial (about 1e-4 relative apart;
+# docs/tt/prefill-rp2b-gdn.md §5), through tt/patches/p1-gdn-softplus (ttnn/fused/program.py reads QWEN38_GDN_TREE_SOFTPLUS)
+GDN_TREE_SOFTPLUS_ENV = "QWEN38_GDN_TREE_SOFTPLUS"
+DEMO_FUSED_PROGRAM_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/fused/program.py")
 # --prefill-indexer slab (P1 RP3b): every prefill slab's QSA block selection by query rows across the chips (tt/slab/indexer.py
 # sparse_indices: the demo's arithmetic op for op, its index rows bit for bit) through the demo's hook (tt/patches/p1-slab-indexer:
 # ttnn/qsa.py slab_indexer_hook reads QWEN38_SLAB_INDEXER=module:function for a slab's selection)
@@ -155,6 +160,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the GDN body of every prefill slab's GDN layers between the projections: the demo's chain, or tt-strata's pre / "
                         "post_norm programs around the demo's chunk kernel (tt/slab/gdn.py; P1 RP2b, docs/tt/prefill-rp2b-gdn.md; the chain's "
                         "bits) through the demo's hook (needs tt/patches/p1-slab-gdn and --prefill-slab)")
+    d.add_argument("--gdn-softplus", choices=("demo", "tree"), default="demo",
+                   help="the demo's fused GDN programs' softplus (the 32-row prefill chunk's gdn_pre_rows, the verify fold, the 1-row step): "
+                        "their local polynomial (demo) or the tree's softplus_tile as the chains run it (tree; needs tt/patches/p1-gdn-softplus; "
+                        "moves those paths' bits: records of its own, -tsp; docs/tt/prefill-rp2b-gdn.md §5)")
     d.add_argument("--gr-partials", choices=("gather", "allreduce"), default="gather",
                    help="--prefill-gr slab: how the gate's 4 chips' fp32 partials are summed: gather (all-gathered, summed in chip order: "
                         "the default) or allreduce (ttnn.all_reduce: another summation order, about -7 ms a 2,048-row slab; "
@@ -305,6 +314,7 @@ def demo_environment(ns: argparse.Namespace) -> None:
         apply_slab_gr_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_gdn", "demo") == "slab":
         apply_slab_gdn_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
+    apply_gdn_softplus_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_indexer", "demo") in ("slab", "blocks"):
         apply_slab_indexer_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_costs", "demo") != "demo" or getattr(ns, "prefill_tail", "chunk") != "chunk":
@@ -443,6 +453,20 @@ def apply_slab_indexer_env(environ, ns: argparse.Namespace, tt_metal: Path) -> N
     _apply_slab_hook_env(environ, ns, tt_metal, flag="--prefill-indexer", env=SLAB_INDEXER_ENV,
                          entry=SLAB_INDEXER_BLOCKS_ENTRY if blocks else SLAB_INDEXER_ENTRY, demo_py=DEMO_QSA_PY,
                          marker="def slab_indexer_hook", patch="p1-slab-indexer", what="the QSA block selection")
+
+
+def apply_gdn_softplus_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
+    """--gdn-softplus tree: QWEN38_GDN_TREE_SOFTPLUS=1 (refused without tt/patches/p1-gdn-softplus in the tree, or against a contrary
+    environment); demo: the variable must not be 1 (refused, so a config without the switch never runs the tree's by accident)."""
+    want = "1" if getattr(ns, "gdn_softplus", "demo") == "tree" else ""
+    have = (environ.get(GDN_TREE_SOFTPLUS_ENV) or "").strip()
+    if have not in ("", "0", want):
+        raise SystemExit(f"strata-tt-engine: --gdn-softplus {ns.gdn_softplus} but the environment holds {GDN_TREE_SOFTPLUS_ENV}={have!r}")
+    if want:
+        py = tt_metal / DEMO_FUSED_PROGRAM_PY
+        if "GDN_TREE_SOFTPLUS_ENV" not in (py.read_text() if py.is_file() else ""):
+            raise SystemExit(f"strata-tt-engine: --gdn-softplus tree needs the demo switch (tt/patches/p1-gdn-softplus) in {tt_metal}")
+        environ[GDN_TREE_SOFTPLUS_ENV] = want
 
 
 def apply_slab_gdn_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:

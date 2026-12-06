@@ -154,9 +154,10 @@ def prefill_gr_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
 
 def prefill_gdn_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     """INFO pairs of the prefill slabs' GDN body: `prefill_gdn` = the QWEN38_SLAB_GDN object or "demo"; with tt-strata's programs also
-    the slab bodies so far (0 would mean the hook never ran), the padded ones among them and the slab forms (tt/slab/gdn.py STATS)."""
+    the slab bodies so far (0 would mean the hook never ran), the padded ones among them and the slab forms (tt/slab/gdn.py STATS);
+    `gdn_softplus` = tree when the demo's fused GDN programs run the tree's softplus (QWEN38_GDN_TREE_SOFTPLUS=1), else demo."""
     entry = environ.get("QWEN38_SLAB_GDN") or "demo"
-    out = {"prefill_gdn": entry}
+    out = {"prefill_gdn": entry, "gdn_softplus": "tree" if (environ.get("QWEN38_GDN_TREE_SOFTPLUS") or "").strip() == "1" else "demo"}
     slab = modules.get("slab.gdn")
     if entry != "demo" and slab is not None and hasattr(slab, "STATS"):
         out["prefill_gdn_calls"] = str(slab.STATS["calls"])

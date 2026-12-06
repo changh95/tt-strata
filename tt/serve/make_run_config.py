@@ -148,7 +148,7 @@ def compact_in(tree) -> bool:
 def pack_records_default(tier: str, data: Path | None = None, decode: str = "demo", prefill_moe: str = "demo",
                          prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
                          expert_layout: str = "packed", gr_partials: str = "gather", qsa_split: str = "off", prefill_costs: str = "demo",
-                         prefill_tail: str = "chunk") -> Path | None:
+                         prefill_tail: str = "chunk", gdn_softplus: str = "demo") -> Path | None:
     """`<data>/ref/pack-<tier>-greedy-records.jsonl`, the pack's start-up replay records, if made (G5 for a pack); with the resident decode
     `pack-<tier>-resident-greedy-records.jsonl`, the resident path's own (tt/tools/pack_records.py with `--decode resident`); with resident-mtp
     (P1 R7, ADR-018: MTP-on has records of its own) `pack-<tier>-resident-mtp-greedy-records.jsonl`."""
@@ -156,6 +156,7 @@ def pack_records_default(tier: str, data: Path | None = None, decode: str = "dem
               + ("-slabqsa" if prefill_qsa == "slab" else "") + ("-qsasplit" if qsa_split == "on" else "")
               + {"slab": "-slabple", "every": "-everyple"}.get(prefill_ple, "")
               + ("-slabgr" if prefill_gr == "slab" else "") + ("-grar" if gr_partials == "allreduce" else "")
+              + ("-tsp" if gdn_softplus == "tree" else "")
               + ("-ring" if fabric == "ring" else "") + ("-costs" if prefill_costs == "measured" else "")
               + ("-tail" if prefill_tail == "fold" else "") + ("-cs" if expert_layout == "column" else ""))
     path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}{suffix}-greedy-records.jsonl"
@@ -169,7 +170,8 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           demo_env: dict[str, str] | None = None, decode: str = "demo", resident_kcb_kb: int | None = None, prefill_moe: str = "demo",
           prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
           expert_layout: str = "packed", gr_partials: str = "gather", prefill_indexer: str = "demo", qsa_split: str = "off",
-          prefill_gdn: str = "demo", prefill_moe_store: int = 0, prefill_costs: str = "demo", prefill_tail: str = "chunk") -> dict:
+          prefill_gdn: str = "demo", prefill_moe_store: int = 0, prefill_costs: str = "demo", prefill_tail: str = "chunk",
+          gdn_softplus: str = "demo") -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -212,6 +214,8 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
                 if not prefill_slab:
                     raise SystemExit(f"{flag} slab replaces {what} of prefill slabs: it needs --prefill-slab")
                 args += [flag, value]
+        if gdn_softplus != "demo":
+            args += ["--gdn-softplus", gdn_softplus]
         if qsa_split == "on":
             if prefill_qsa != "slab":
                 raise SystemExit("--qsa-split on spreads tt-strata's QSA kernel over the grid: it needs --prefill-qsa slab")
@@ -332,6 +336,10 @@ def main(argv: list[str] | None = None) -> int:
                         "around the demo's chunk kernel (P1 RP2b, docs/tt/prefill-rp2b-gdn.md; needs the patched tree with "
                         "tt/patches/p1-slab-gdn); the chain's bits, so the records stay those of the rest of the combination; default slab "
                         "where the tree has the hook and slabs are on, else demo")
+    p.add_argument("--gdn-softplus", choices=("demo", "tree"), default="demo",
+                   help="the demo's fused GDN programs' softplus: their local polynomial (demo) or the tree's softplus_tile as the chains "
+                        "run it (tree; needs tt/patches/p1-gdn-softplus; docs/tt/prefill-rp2b-gdn.md §5). It moves the 32-row prefill "
+                        "chunks' bits: its records add -tsp after -grar, required when made; explicit only, for the records round")
     p.add_argument("--fabric", choices=engine_fabric.FABRICS, default=None,
                    help="line: FABRIC_1D over three of the four links; ring: FABRIC_1D_RING over all four (tt/engine/engine_fabric.py; needs the "
                         "patched tree with tt/patches/p1-fabric-ring built); with ring the replay records are the ring path's own when made, else "
@@ -424,6 +432,8 @@ def main(argv: list[str] | None = None) -> int:
                 ns.replay_records, ns.replay_gate = str(own), ns.replay_gate or "require"
             else:
                 ns.replay_gate = ns.replay_gate or "report"
+    if ns.gdn_softplus == "tree" and not ns.tt_metal:          # (its records: the plan's block below, -tsp)
+        p.error("--gdn-softplus tree needs the patched tree (the demo switch of tt/patches/p1-gdn-softplus)")
     for flag, value, patch in (("--prefill-ple", ns.prefill_ple, "p1-slab-ple"), ("--prefill-gr", ns.prefill_gr, "p1-slab-gr"),
                                ("--prefill-indexer", ns.prefill_indexer, "p1-slab-indexer"),
                                ("--prefill-gdn", ns.prefill_gdn, "p1-slab-gdn")):
@@ -482,14 +492,14 @@ def main(argv: list[str] | None = None) -> int:
             ns.replay_records, ns.replay_gate = str(own), given_gate or "require"
         else:
             ns.replay_gate = given_gate or "report"
-    if (ns.prefill_costs, ns.prefill_tail) != ("demo", "chunk"):
-        if not ns.tt_metal:
+    if (ns.prefill_costs, ns.prefill_tail, ns.gdn_softplus) != ("demo", "chunk", "demo"):
+        if (ns.prefill_costs, ns.prefill_tail) != ("demo", "chunk") and not ns.tt_metal:
             p.error("--prefill-costs / --prefill-tail need the patched tree (tt/patches/p1-prefill-tail)")
-        if ns.pack and not given_records:         # the plan moves the bits: the combination's own records, required; else all reported
+        if ns.pack and not given_records:         # the plan or the softplus moves the bits: the combination's own records, required; else
             own = pack_records_default(ns.pack_tier, decode=ns.decode, prefill_moe=ns.prefill_moe, prefill_qsa=ns.prefill_qsa, fabric=ns.fabric,
-                                       prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr, gr_partials=ns.gr_partials,
+                                       prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr, gr_partials=ns.gr_partials,   # all reported
                                        expert_layout=ns.expert_layout, qsa_split=ns.qsa_split, prefill_costs=ns.prefill_costs,
-                                       prefill_tail=ns.prefill_tail)
+                                       prefill_tail=ns.prefill_tail, gdn_softplus=ns.gdn_softplus)
             if own is not None:
                 ns.replay_records, ns.replay_gate = str(own), given_gate or "require"
             else:
@@ -522,7 +532,7 @@ def main(argv: list[str] | None = None) -> int:
                 prefill_qsa=ns.prefill_qsa, fabric=ns.fabric, prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr,
                 expert_layout=ns.expert_layout, gr_partials=ns.gr_partials, prefill_indexer=ns.prefill_indexer, qsa_split=ns.qsa_split,
                 prefill_gdn=ns.prefill_gdn, prefill_moe_store=ns.prefill_moe_store, prefill_costs=ns.prefill_costs,
-                prefill_tail=ns.prefill_tail)
+                prefill_tail=ns.prefill_tail, gdn_softplus=ns.gdn_softplus)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

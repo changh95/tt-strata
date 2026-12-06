@@ -952,6 +952,8 @@ def tap_environment(mode: str, ns, ens, environ=os.environ) -> dict:
         environ["SLAB_TAP_GR_LAYERS"] = ",".join(str(x) for x in ns.gr_layers)
     elif mode == "gdn":
         environ["SLAB_TAP_GDN_LAYERS"] = ",".join(str(x) for x in ns.gdn_layers)
+        if getattr(ns, "gdn_chunk32", False):
+            environ["SLAB_TAP_GDN_CHUNK32"] = "1"
     elif mode != "ple":
         raise ValueError(f"no tap for mode {mode!r}")
     else:
@@ -2852,6 +2854,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--gdn-ours", action="store_true",
                     help="gdn: also our pre / post_norm (tt/slab/gdn.py) on the tapped tensors, bit for bit against the chain and timed")
     ap.add_argument("--gdn-b-columns", type=int, default=None, help="gdn --gdn-ours: grid columns of our pre's group B (default gdn.GROUP_B_COLUMNS)")
+    ap.add_argument("--gdn-chunk32", action="store_true",
+                    help="gdn: also the 32-row chunk form's log decay (the demo's verify-rows wrap) against the chain's ops on the same rows, "
+                         "bit for bit: the fused kernels' softplus switch (--gdn-softplus tree in the engine args)")
     ap.add_argument("--gdn-fused", action="store_true",
                     help="gdn: also the demo's fused gdn_pre_rows / gdn_post_rows at the slab's NC on the tapped tensors, bit for bit and timed")
     ap.add_argument("--p0-prompt-name", default="code-review-4000-r0", help="qsa: the prompt of the position-0 slab, cut to --p0-tokens")
@@ -2975,7 +2980,7 @@ def main(argv: list[str]) -> int:
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr",
                                           "verdict_layouts", "verdict_projections", "verdict_speed", "warmed", "ours", "summary", "verdict_g2", "verdict_variants", "verdict_cs",
                                           "verdict_ple_chunks", "verdict_bitequal", "late", "form_errors", "verdict_blocks", "verdict_split", "verdict_tail",
-                                          "verdict_fused_bitequal", "fused_ms_a_slab", "l1", "cb_regions", "verdict_ours_bitequal", "ours_ms_a_slab",
+                                          "verdict_fused_bitequal", "fused_ms_a_slab", "l1", "cb_regions", "verdict_ours_bitequal", "ours_ms_a_slab", "verdict_chunk32_g",
                                           "sums_vs_oracle", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)
