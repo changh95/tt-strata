@@ -1,0 +1,307 @@
+# SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+def rules(ctx):
+    compile_opts = [
+        '-O3', '-std=gnu++20', '-I_out',
+        '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow', '-Werror', '-Wno-unused-parameter',
+    ]
+    if ctx.host.arch == 'x86_64':
+        compile_opts += ['-march=x86-64-v3']
+
+    sfpi_path = ctx.env.get('SFPI_PATH', ctx.path.expanduser('~/sfpi-7.76.0'))
+    sfpi_gxx = f'{sfpi_path}/compiler/bin/riscv-tt-elf-g++'
+    sfpi_objcopy = f'{sfpi_path}/compiler/bin/riscv-tt-elf-objcopy'
+
+    cpp_files = ['main.cpp', 'gguf.cpp', 'tokenizer.cpp', 'tensor.cpp', 'requant.cpp', 'qwen38_ref.cpp',
+                 'qwen38_check.cpp', 'qwen38_check_p2.cpp', 'qwen38_check_p3.cpp', 'qwen38_dev.cpp',
+                 'qwen38_dec_check.cpp', 'qwen38_dec_dev.cpp', 'qwen38_bm_check.cpp', 'qwen38_bm_dev.cpp',
+                 'qwen38_pf_check.cpp', 'qwen38_pf_dev.cpp', 'qwen38_sample_check.cpp', 'qwen38_grammar_check.cpp',
+                 'qwen38_t5_check.cpp', 'qwen38_vision.cpp', 'qwen38_serve.cpp', 'tt_backend.cpp', 'unicode.cpp']
+    # Host libraries that tests link and model repositories build on, outside the tt-lab binary.
+    library_files = ['chat.cpp', 'json.cpp', 'sampling.cpp', 'serve.cpp', 'session.cpp']
+    for file in library_files:
+        o_file = f'_out/{file.replace(".cpp", ".o")}'
+        ctx.rule(o_file, f'src/{file}', cmd=['g++', *compile_opts, '-MMD', '-c', f'src/{file}', '-o', o_file],
+                 depfile=o_file.replace('.o', '.d'))
+    o_files = ['_out/json.o']
+    for file in cpp_files:
+        src_file = f'src/{file}'
+        o_file = f'_out/{file.replace(".cpp", ".o")}'
+        d_file = o_file.replace('.o', '.d')
+        inputs = [src_file]
+        extra_opts = []
+        if file == 'tt_backend.cpp':
+            inputs += ['_out/brisc.inc', '_out/erisc_qb2.inc', '_out/brisc_mm.inc', '_out/trisc0_mm.inc',
+                       '_out/trisc1_mm.inc', '_out/trisc2_mm.inc']
+        if file == 'qwen38_check.cpp' or file == 'qwen38_dev.cpp':
+            inputs += ['_out/brisc_qwen38.inc']
+        if file == 'qwen38_dec_check.cpp':
+            inputs += ['_out/brisc_qwen38_decode.inc']
+            extra_opts = ['-ffp-contract=off']
+        if file == 'qwen38_bm_check.cpp':
+            inputs += ['_out/brisc_qwen38_batch_mtp.inc']
+            extra_opts = ['-ffp-contract=off']
+        if file == 'qwen38_pf_check.cpp':
+            inputs += ['_out/brisc_qwen38_prefill.inc', '_out/trisc0_pf.inc', '_out/trisc1_pf.inc', '_out/trisc2_pf.inc']
+            extra_opts = ['-ffp-contract=off']
+        if file == 'qwen38_sample_check.cpp' or file == 'qwen38_grammar_check.cpp':
+            inputs += ['_out/brisc_qwen38_decode.inc', '_out/brisc_qwen38_batch_mtp.inc']
+            extra_opts = ['-ffp-contract=off']
+        if file == 'qwen38_pf_dev.cpp' or file == 'qwen38_t5_check.cpp' or file == 'qwen38_serve.cpp':
+            inputs += ['_out/brisc_qwen38_prefill.inc', '_out/trisc0_pf.inc', '_out/trisc1_pf.inc', '_out/trisc2_pf.inc',
+                       '_out/brisc_qwen38_decode.inc', '_out/brisc_qwen38_batch_mtp.inc', '_out/brisc_switch_stub.inc']
+            extra_opts = ['-ffp-contract=off']
+        if file.startswith('qwen38_check'):
+            extra_opts = ['-ffp-contract=off']
+        cmd = ['g++', *compile_opts, *extra_opts, '-MMD', '-c', src_file, '-o', o_file]
+        ctx.rule(o_file, inputs, cmd=cmd, depfile=d_file)
+        o_files += [o_file]
+
+    matvec_objects = []
+    for isa in ('v3', 'v4'):
+        obj = f'_out/tt_matvec_{isa}.o'
+        ctx.rule(obj, 'src/tt_matvec.cpp',
+                 cmd=['g++', *compile_opts, f'-march=x86-64-{isa}', '-Wno-psabi', '-MMD',
+                      '-c', 'src/tt_matvec.cpp', '-o', obj], depfile=obj.replace('.o', '.d'))
+        matvec_objects.append(obj)
+    o_files += matvec_objects
+
+    target = '_out/tt-lab'
+    ctx.rule(target, o_files, cmd=['g++', *compile_opts, *o_files, '-o', target, '-ldl'])
+
+    test_o_files = ['_out/tests.o', '_out/tensor.o', '_out/gguf.o', '_out/requant.o', '_out/qwen38_ref.o', '_out/json.o', '_out/sampling.o',
+                    '_out/session.o', '_out/unicode.o']
+    ctx.rule('_out/tests.o', 'src/tests.cpp',
+             cmd=['g++', *compile_opts, '-MMD', '-c', 'src/tests.cpp', '-o', '_out/tests.o'],
+             depfile='_out/tests.d')
+
+    target = '_out/test-core'
+    ctx.rule(target, test_o_files, cmd=['g++', *compile_opts, *test_o_files, '-o', target])
+
+    ctx.rule('_out/serve_test.o', 'tests/serve.cpp',
+             cmd=['g++', *compile_opts, '-Isrc', '-MMD', '-c', 'tests/serve.cpp', '-o', '_out/serve_test.o'],
+             depfile='_out/serve_test.d')
+    serve_objects = ['_out/serve_test.o', '_out/serve.o', '_out/chat.o', '_out/json.o', '_out/sampling.o',
+                     '_out/tokenizer.o', '_out/unicode.o', '_out/gguf.o', '_out/tensor.o']
+    ctx.rule('_out/test-serve', serve_objects, cmd=['g++', *compile_opts, *serve_objects, '-o', '_out/test-serve'])
+
+    ctx.rule('_out/host_dispatch.o', 'tests/host_dispatch.cpp',
+             cmd=['g++', *compile_opts, '-Isrc', '-MMD', '-c', 'tests/host_dispatch.cpp',
+                  '-o', '_out/host_dispatch.o'], depfile='_out/host_dispatch.d')
+    dispatch_objects = ['_out/host_dispatch.o', '_out/tensor.o', *matvec_objects]
+    ctx.rule('_out/test-host-dispatch', dispatch_objects,
+             cmd=['g++', *compile_opts, *dispatch_objects, '-o', '_out/test-host-dispatch'])
+
+    sfpi_opts = [
+        '-O2', '-std=gnu++20', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+        '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics',
+        '-ffreestanding', '-fno-builtin', '-ffp-contract=fast',
+        '-mcpu=tt-bh', '-march=rv32imf_zba_zbb_zicsr_zifencei', '-mabi=ilp32f',
+    ]
+    ctx.rule('_out/kernels_sfpu.inc', ['src/kernels.sfpu', 'tools/sfpu.py'],
+             cmd=['python3', 'tools/sfpu.py', 'src/kernels.sfpu', '-o', '_out/kernels_sfpu.inc'])
+    ctx.rule('_out/kernels_sfpu.effects', ['src/kernels.sfpu', 'tools/sfpu.py'],
+             cmd=['python3', 'tools/sfpu.py', 'src/kernels.sfpu', '--effects', '-o', '_out/kernels_sfpu.effects'])
+    ctx.rule('_out/brisc.elf', ['src/brisc_entry.S', 'src/brisc.cpp', 'src/brisc.ld', '_out/kernels_sfpu.inc'],
+             cmd=[sfpi_gxx, *sfpi_opts, '-I_out', '-MMD', '-MF', '_out/brisc.d', '-nostdlib',
+                  '-Wl,-T,src/brisc.ld', '-Wl,--no-warn-rwx-segments',
+                  '-o', '_out/brisc.elf', 'src/brisc_entry.S', 'src/brisc.cpp'],
+             depfile='_out/brisc.d')
+    ctx.rule('_out/brisc.bin', '_out/brisc.elf',
+             cmd=[sfpi_objcopy, '-O', 'binary', '_out/brisc.elf', '_out/brisc.bin'])
+    ctx.rule('_out/brisc.inc', '_out/brisc.bin',
+             cmd=['/bin/sh', '-c',
+                  "od -An -v -t x1 _out/brisc.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc.inc"])
+
+    erisc_opts = [
+        '-O2', '-std=gnu++20', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+        '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics',
+        '-ffreestanding', '-fno-builtin',
+        '-march=rv32im_zicsr', '-mabi=ilp32',
+    ]
+    ctx.rule('_out/erisc_qb2.elf', ['src/erisc_entry.S', 'src/erisc_qb2.cpp', 'src/erisc.ld', 'src/erisc.h',
+                                    'src/qb2_eth.h'],
+             cmd=[sfpi_gxx, *erisc_opts, '-I_out', '-MMD', '-MF', '_out/erisc_qb2.d', '-nostdlib',
+                  '-Wl,-T,src/erisc.ld', '-Wl,--no-warn-rwx-segments',
+                  '-o', '_out/erisc_qb2.elf', 'src/erisc_entry.S', 'src/erisc_qb2.cpp'],
+             depfile='_out/erisc_qb2.d')
+    ctx.rule('_out/erisc_qb2.bin', '_out/erisc_qb2.elf',
+             cmd=[sfpi_objcopy, '-O', 'binary', '_out/erisc_qb2.elf', '_out/erisc_qb2.bin'])
+    ctx.rule('_out/erisc_qb2.inc', '_out/erisc_qb2.bin',
+             cmd=['/bin/sh', '-c',
+                  "od -An -v -t x1 _out/erisc_qb2.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/erisc_qb2.inc"])
+
+    ctx.rule('_out/brisc_mm.elf', ['src/brisc_entry.S', 'src/brisc_mm.cpp', 'src/brisc.ld', 'src/mm_bench.h',
+                                   'src/fw.h', 'src/ckernel_ops.h'],
+             cmd=[sfpi_gxx, *sfpi_opts, '-I_out', '-MMD', '-MF', '_out/brisc_mm.d', '-nostdlib',
+                  '-Wl,-T,src/brisc.ld', '-Wl,--no-warn-rwx-segments',
+                  '-o', '_out/brisc_mm.elf', 'src/brisc_entry.S', 'src/brisc_mm.cpp'],
+             depfile='_out/brisc_mm.d')
+    ctx.rule('_out/brisc_mm.bin', '_out/brisc_mm.elf',
+             cmd=[sfpi_objcopy, '-O', 'binary', '_out/brisc_mm.elf', '_out/brisc_mm.bin'])
+    ctx.rule('_out/brisc_mm.inc', '_out/brisc_mm.bin',
+             cmd=['/bin/sh', '-c',
+                  "od -An -v -t x1 _out/brisc_mm.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_mm.inc"])
+
+    q38_fw_opts = [
+        '-O2', '-std=gnu++20', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+        '-Wstack-usage=4608',
+        '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics',
+        '-ffreestanding', '-fno-builtin', '-ffp-contract=off',
+        '-mcpu=tt-bh', '-march=rv32imf_zba_zbb_zicsr_zifencei', '-mabi=ilp32f',
+    ]
+    ctx.rule('_out/brisc_qwen38.elf',
+             ['src/brisc_entry.S', 'src/brisc_qwen38.cpp', 'src/brisc.ld', 'src/fw.h', 'src/ckernel_ops.h',
+              'src/qb2_eth.h', 'src/qwen38_fw.h', 'src/qwen38_math.h', 'src/qwen38_brisc_noc.h',
+              'src/qwen38_brisc_mvmul.h', 'src/qwen38_brisc_sfpu_ops.h', 'src/qwen38_brisc_gr_ple.h',
+              'src/qwen38_brisc_gdn_sfpu.h', 'src/qwen38_brisc_gdn.h', 'src/qwen38_brisc_qsa_helpers.h',
+              'src/qwen38_brisc_qsa_fpu.h', 'src/qwen38_brisc_qsa.h', 'src/qwen38_brisc_moe.h',
+              'src/qwen38_brisc_head.h', 'src/qwen38_brisc_mtp.h'],
+             cmd=[sfpi_gxx, *q38_fw_opts, '-I_out', '-MMD', '-MF', '_out/brisc_qwen38.d', '-nostdlib',
+                  '-Wl,-T,src/brisc.ld', '-Wl,--no-warn-rwx-segments',
+                  '-o', '_out/brisc_qwen38.elf', 'src/brisc_entry.S', 'src/brisc_qwen38.cpp'],
+             depfile='_out/brisc_qwen38.d')
+    ctx.rule('_out/brisc_qwen38.bin', '_out/brisc_qwen38.elf',
+             cmd=['/bin/sh', '-c',
+                  f"! {sfpi_path}/compiler/bin/riscv-tt-elf-objdump -d _out/brisc_qwen38.elf | grep -qE 'fdiv|fsqrt|fcvt\\.w\\.s.*rtz' && {sfpi_objcopy} -O binary _out/brisc_qwen38.elf _out/brisc_qwen38.bin"])
+    ctx.rule('_out/brisc_qwen38.inc', '_out/brisc_qwen38.bin',
+             cmd=['/bin/sh', '-c',
+                  "od -An -v -t x1 _out/brisc_qwen38.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_qwen38.inc"])
+
+    ctx.rule('_out/brisc_switch_stub.elf',
+             ['src/brisc_switch_stub.cpp', 'src/switch_stub.ld', 'src/fw.h', 'src/qwen38_switch_fw.h'],
+             cmd=[sfpi_gxx, '-Os', '-std=gnu++20', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',
+                  '-fno-exceptions', '-fno-rtti', '-ffreestanding', '-fno-builtin',
+                  '-march=rv32im_zicsr', '-mabi=ilp32', '-I_out', '-MMD', '-MF', '_out/brisc_switch_stub.d',
+                  '-nostdlib', '-Wl,-T,src/switch_stub.ld', '-Wl,--no-warn-rwx-segments',
+                  '-o', '_out/brisc_switch_stub.elf', 'src/brisc_switch_stub.cpp'],
+             depfile='_out/brisc_switch_stub.d')
+    ctx.rule('_out/brisc_switch_stub.bin', '_out/brisc_switch_stub.elf',
+             cmd=['/bin/sh', '-c',
+                  f"! {sfpi_path}/compiler/bin/riscv-tt-elf-objdump -d _out/brisc_switch_stub.elf | grep -qE 'fdiv|fsqrt|fcvt\\.w\\.s.*rtz' && {sfpi_path}/compiler/bin/riscv-tt-elf-size _out/brisc_switch_stub.elf | awk 'NR==2{{exit ($1+$2+$3 > 2048)}}' && {sfpi_objcopy} -O binary _out/brisc_switch_stub.elf _out/brisc_switch_stub.bin"])
+    ctx.rule('_out/brisc_switch_stub.inc', '_out/brisc_switch_stub.bin',
+             cmd=['/bin/sh', '-c',
+                  "od -An -v -t x1 _out/brisc_switch_stub.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_switch_stub.inc"])
+
+    ctx.rule('_out/brisc_qwen38_decode.elf',
+             ['src/brisc_entry.S', 'src/brisc_qwen38_decode.cpp', 'src/brisc.ld', 'src/fw.h', 'src/ckernel_ops.h',
+              'src/qwen38_fw.h', 'src/qwen38_math.h', 'src/qwen38_dec_fw.h', 'src/qwen38_dec_noc.h',
+              'src/qwen38_dec_mvmul.h', 'src/qwen38_dec_sfpu.h', 'src/qwen38_dec_gr.h', 'src/qwen38_dec_gdn.h',
+              'src/qwen38_dec_qsa_sfpu.h', 'src/qwen38_dec_qsa_idx.h', 'src/qwen38_dec_qsa.h', 'src/qwen38_dec_qsa_step.h',
+              'src/qwen38_dec_moe.h', 'src/qwen38_dec_ple_sfpu.h', 'src/qwen38_dec_head.h', 'src/qwen38_cache_fw.h',
+              'src/qwen38_dec_cache.h', 'src/qwen38_switch_fw.h'],
+             cmd=[sfpi_gxx, *q38_fw_opts, '-I_out', '-MMD', '-MF', '_out/brisc_qwen38_decode.d', '-nostdlib',
+                  '-Wl,-T,src/brisc.ld', '-Wl,--no-warn-rwx-segments',
+                  '-o', '_out/brisc_qwen38_decode.elf', 'src/brisc_entry.S', 'src/brisc_qwen38_decode.cpp'],
+             depfile='_out/brisc_qwen38_decode.d')
+    ctx.rule('_out/brisc_qwen38_decode.bin', '_out/brisc_qwen38_decode.elf',
+             cmd=['/bin/sh', '-c',
+                  f"! {sfpi_path}/compiler/bin/riscv-tt-elf-objdump -d _out/brisc_qwen38_decode.elf | grep -qE 'fdiv|fsqrt|fcvt\\.w\\.s.*rtz' && {sfpi_path}/compiler/bin/riscv-tt-elf-size _out/brisc_qwen38_decode.elf | awk 'NR==2{{exit ($1+$2+$3 > 163840 || $3 > 2048)}}' && {sfpi_objcopy} -O binary _out/brisc_qwen38_decode.elf _out/brisc_qwen38_decode.bin"])
+    ctx.rule('_out/brisc_qwen38_decode.inc', '_out/brisc_qwen38_decode.bin',
+             cmd=['/bin/sh', '-c',
+                  "od -An -v -t x1 _out/brisc_qwen38_decode.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_qwen38_decode.inc"])
+
+    bm_fw_deps = ['src/brisc_entry.S', 'src/brisc_save_restore.S', 'src/brisc_qwen38_batch_mtp.cpp', 'src/brisc.ld',
+                  'src/fw.h', 'src/ckernel_ops.h', 'src/qb2_eth.h', 'src/qwen38_fw.h', 'src/qwen38_math.h',
+                  'src/qwen38_bm_fw.h', 'src/qwen38_bm_noc.h', 'src/qwen38_bm_eth.h', 'src/qwen38_bm_mvmul.h',
+                  'src/qwen38_bm_mvmul_run.h', 'src/qwen38_bm_sfpu.h', 'src/qwen38_bm_gr_sfpu.h',
+                  'src/qwen38_bm_gr_mix.h', 'src/qwen38_bm_gr.h', 'src/qwen38_bm_qsa_sfpu.h',
+                  'src/qwen38_bm_gdn_sfpu.h', 'src/qwen38_bm_gdn.h', 'src/qwen38_bm_qsa_idx.h',
+                  'src/qwen38_bm_qsa_tail.h', 'src/qwen38_bm_qsa_attn.h', 'src/qwen38_bm_qsa_mm32.h',
+                  'src/qwen38_bm_qsa_par_idx.h', 'src/qwen38_bm_qsa_par.h', 'src/qwen38_bm_qsa.h',
+                  'src/qwen38_bm_moe_rtr.h', 'src/qwen38_bm_moe.h', 'src/qwen38_bm_ple.h',
+                  'src/qwen38_bm_head_pen.h', 'src/qwen38_bm_head.h', 'src/qwen38_bm_mtp.h',
+                  'src/qwen38_bm_mtp_ops.h', 'src/qwen38_cache_fw.h', 'src/qwen38_bm_cache.h', 'src/qwen38_switch_fw.h']
+    ctx.rule('_out/brisc_qwen38_batch_mtp.elf', bm_fw_deps,
+             cmd=[sfpi_gxx, *q38_fw_opts, '-ffunction-sections', '-fdata-sections', '-fno-align-functions',
+                  '-fno-align-loops', '-fno-align-jumps', '-msave-restore', '-I_out', '-MMD', '-MF',
+                  '_out/brisc_qwen38_batch_mtp.d', '-nostdlib', '-Wl,--gc-sections', '-Wl,-T,src/brisc.ld',
+                  '-Wl,--no-warn-rwx-segments', '-o', '_out/brisc_qwen38_batch_mtp.elf', 'src/brisc_entry.S',
+                  'src/brisc_save_restore.S', 'src/brisc_qwen38_batch_mtp.cpp'],
+             depfile='_out/brisc_qwen38_batch_mtp.d')
+    ctx.rule('_out/brisc_qwen38_batch_mtp.bin', '_out/brisc_qwen38_batch_mtp.elf',
+             cmd=['/bin/sh', '-c',
+                  f"! {sfpi_path}/compiler/bin/riscv-tt-elf-objdump -d _out/brisc_qwen38_batch_mtp.elf | grep -qE 'fdiv|fsqrt|fcvt\\.w\\.s.*rtz' && {sfpi_path}/compiler/bin/riscv-tt-elf-size _out/brisc_qwen38_batch_mtp.elf | awk 'NR==2{{exit ($1+$2+1024 > 163840 || $1+$2+$3 > 163840 || $3 > 2048)}}' && {sfpi_objcopy} -O binary _out/brisc_qwen38_batch_mtp.elf _out/brisc_qwen38_batch_mtp.bin"])
+    ctx.rule('_out/brisc_qwen38_batch_mtp.inc', '_out/brisc_qwen38_batch_mtp.bin',
+             cmd=['/bin/sh', '-c',
+                  "od -An -v -t x1 _out/brisc_qwen38_batch_mtp.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_qwen38_batch_mtp.inc"])
+
+    for ti, base in ((0, '0x8000'), (1, '0xC000'), (2, '0x10000')):
+        elf = f'_out/trisc{ti}_mm.elf'
+        bin_f = f'_out/trisc{ti}_mm.bin'
+        inc = f'_out/trisc{ti}_mm.inc'
+        dep = f'_out/trisc{ti}_mm.d'
+        ctx.rule(elf, ['src/trisc_entry.S', 'src/trisc_mm.cpp', 'src/trisc.ld', 'src/mm_bench.h',
+                       'src/fw.h', 'src/ckernel_ops.h'],
+                 cmd=[sfpi_gxx, *sfpi_opts, f'-DTT_TRISC_INDEX={ti}', '-I_out', '-MMD', '-MF', dep, '-nostdlib',
+                      f'-Wl,--defsym,trisc_base={base}', '-Wl,--defsym,trisc_bytes=0x4000',
+                      '-Wl,-T,src/trisc.ld', '-Wl,--no-warn-rwx-segments',
+                      '-o', elf, 'src/trisc_entry.S', 'src/trisc_mm.cpp'],
+                 depfile=dep)
+        ctx.rule(bin_f, elf, cmd=[sfpi_objcopy, '-O', 'binary', elf, bin_f])
+        ctx.rule(inc, bin_f,
+                 cmd=['/bin/sh', '-c', f"od -An -v -t x1 {bin_f} | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > {inc}"])
+
+    ctx.rule('_out/brisc_qwen38_prefill.elf',
+             ['src/brisc_entry.S', 'src/brisc_save_restore.S', 'src/brisc_qwen38_prefill.cpp', 'src/brisc.ld',
+              'src/fw.h', 'src/ckernel_ops.h',
+              'src/mm_bench.h', 'src/qb2_eth.h', 'src/qwen38_fw.h', 'src/qwen38_math.h', 'src/qwen38_pf_fw.h',
+              'src/qwen38_pf_noc.h', 'src/qwen38_pf_mm.h', 'src/qwen38_pf_sfpu.h', 'src/qwen38_pf_vec.h',
+              'src/qwen38_pf_moe_rtr.h', 'src/qwen38_pf_moe.h', 'src/qwen38_pf_gr_p1.h', 'src/qwen38_pf_gr_fused.h',
+              'src/qwen38_pf_gr.h', 'src/qwen38_pf_gdn_wy.h', 'src/qwen38_pf_gdn_rec.h', 'src/qwen38_pf_gdn.h',
+              'src/qwen38_pf_qsa_prep.h', 'src/qwen38_pf_qsa_idx.h', 'src/qwen38_pf_qsa_flash.h', 'src/qwen38_pf_qsa.h',
+              'src/qwen38_pf_moe_full.h', 'src/qwen38_pf_ple.h', 'src/qwen38_pf_mtp.h', 'src/qwen38_switch_fw.h'],
+             cmd=[sfpi_gxx, *q38_fw_opts, '-DTT_MM_Q27_LAYOUT=1', '-ffunction-sections', '-fdata-sections',
+                  '-fno-align-functions', '-fno-align-loops', '-fno-align-jumps', '-msave-restore', '-I_out', '-MMD',
+                  '-MF', '_out/brisc_qwen38_prefill.d', '-nostdlib', '-Wl,--gc-sections', '-Wl,-T,src/brisc.ld',
+                  '-Wl,--no-warn-rwx-segments', '-o', '_out/brisc_qwen38_prefill.elf', 'src/brisc_entry.S',
+                  'src/brisc_save_restore.S', 'src/brisc_qwen38_prefill.cpp'],
+             depfile='_out/brisc_qwen38_prefill.d')
+    ctx.rule('_out/brisc_qwen38_prefill.bin', '_out/brisc_qwen38_prefill.elf',
+             cmd=['/bin/sh', '-c',
+                  f"! {sfpi_path}/compiler/bin/riscv-tt-elf-objdump -d _out/brisc_qwen38_prefill.elf | grep -qE 'fdiv|fsqrt|fcvt\\.w\\.s.*rtz' && {sfpi_path}/compiler/bin/riscv-tt-elf-size _out/brisc_qwen38_prefill.elf | awk 'NR==2{{exit ($1+$2+$3 > 163840 || $3 > 2048)}}' && {sfpi_objcopy} -O binary _out/brisc_qwen38_prefill.elf _out/brisc_qwen38_prefill.bin"])
+    ctx.rule('_out/brisc_qwen38_prefill.inc', '_out/brisc_qwen38_prefill.bin',
+             cmd=['/bin/sh', '-c',
+                  "od -An -v -t x1 _out/brisc_qwen38_prefill.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_qwen38_prefill.inc"])
+
+    for ti, base in ((0, '0x170000'), (1, '0x174000'), (2, '0x178000')):
+        elf = f'_out/trisc{ti}_pf.elf'
+        bin_f = f'_out/trisc{ti}_pf.bin'
+        inc = f'_out/trisc{ti}_pf.inc'
+        dep = f'_out/trisc{ti}_pf.d'
+        ctx.rule(elf, ['src/trisc_entry.S', 'src/trisc_mm.cpp', 'src/trisc.ld', 'src/mm_bench.h',
+                       'src/fw.h', 'src/ckernel_ops.h', 'src/trisc_moe.h', 'src/trisc_qsa.h',
+                       'src/trisc_gr.h', 'src/trisc_gdn.h'],
+                 cmd=[sfpi_gxx, *sfpi_opts, '-Wstack-usage=2048', '-ffp-contract=off',
+                      f'-DTT_TRISC_INDEX={ti}', '-DTT_MM_Q27_LAYOUT=1', '-I_out', '-MMD', '-MF',
+                      dep, '-nostdlib', f'-Wl,--defsym,trisc_base={base}', '-Wl,--defsym,trisc_bytes=0x4000',
+                      '-Wl,-T,src/trisc.ld', '-Wl,--no-warn-rwx-segments',
+                      '-o', elf, 'src/trisc_entry.S', 'src/trisc_mm.cpp'],
+                 depfile=dep)
+        ctx.rule(bin_f, elf,
+                 cmd=['/bin/sh', '-c',
+                      f"! {sfpi_path}/compiler/bin/riscv-tt-elf-objdump -d {elf} | grep -qE 'fdiv|fsqrt|fcvt\\.w\\.s.*rtz' && {sfpi_objcopy} -O binary {elf} {bin_f}"])
+        ctx.rule(inc, bin_f,
+                 cmd=['/bin/sh', '-c', f"od -An -v -t x1 {bin_f} | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > {inc}"])
+
+    ctx.rule(':build', ['_out/tt-lab', '_out/test-core', '_out/test-serve', '_out/kernels_sfpu.effects'])
+
+    ctx.rule('_out/core-test.stamp', '_out/test-core',
+             cmd=['/bin/sh', '-c', '_out/test-core && touch _out/core-test.stamp'], allow_output=True)
+    ctx.rule('_out/sfpu-test.stamp', ['tools/sfpu.py', 'src/kernels.sfpu', 'src/ckernel_ops.h'],
+             cmd=['/bin/sh', '-c', 'python3 tools/sfpu.py --self-test && touch _out/sfpu-test.stamp'],
+             allow_output=True)
+    ctx.rule('_out/ab-test.stamp', 'tools/ab.py',
+             cmd=['/bin/sh', '-c', 'python3 tools/ab.py --self-test && touch _out/ab-test.stamp'],
+             allow_output=True)
+    ctx.rule('_out/collectives-test.stamp', ['tools/collectives.py', 'src/constants.h', 'src/tt_backend.cpp'],
+             cmd=['/bin/sh', '-c', 'python3 tools/collectives.py --self-test && touch _out/collectives-test.stamp'],
+             allow_output=True)
+    ctx.rule('_out/host-dispatch-test.stamp', '_out/test-host-dispatch',
+             cmd=['/bin/sh', '-c', '_out/test-host-dispatch && touch _out/host-dispatch-test.stamp'],
+             allow_output=True)
+    ctx.rule('_out/serve-test.stamp', '_out/test-serve',
+             cmd=['/bin/sh', '-c', '_out/test-serve && touch _out/serve-test.stamp'], allow_output=True)
+    ctx.rule(':test', ['_out/core-test.stamp', '_out/sfpu-test.stamp', '_out/ab-test.stamp',
+                       '_out/collectives-test.stamp', '_out/host-dispatch-test.stamp', '_out/serve-test.stamp'])

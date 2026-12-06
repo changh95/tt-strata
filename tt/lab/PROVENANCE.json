@@ -1,0 +1,29 @@
+{
+  "schema_version": "6",
+  "engine": "tt-lab (bare-metal C++20 + embedded Blackhole BRISC/TRISC/ERISC1 firmware, Track 7 + 1150 MHz P300c prefill DVFS)",
+  "engine_commit": "8669a268",
+  "extra_code_dir": "extra_code/qwen38_flash_next_regen",
+  "weights": {
+    "repo_id": "apbernalTT/Qwen3.8-Flash-Next-QB2-ttq",
+    "revision": "f7b1d598cbb84882743c3de3515fe68afbd413d4",
+    "base_model": "Qwen/Qwen3.8-Flash-Next",
+    "base_model_revision": "de4b8e4d43b917e7706784d8bb445c9af86a3540",
+    "files_sha256": {
+      "config.json": "889658f2508e8c61d409b02e70e0d78d8d4452ec65aaafbe129805d213d2e74b",
+      "tokenizer.json": "0997f410c57a1f4e53b09e4be8f4a172d90edd9564368fb0847030937229b9f3",
+      "vision-bfp8.ttq": "79f5b0e4221828b17612585196c5c32e6cfffbdfa9a8efcb9da9d98d00ce9606",
+      "ple-table.bin": "8b6a61a1f52f94122090320f8ecf97f82369caf63459a25d06a4560d38f1743f",
+      "model-bfp4e-bfp8d-mtp.ttq": "dec81d801854e25fce5a1d1079a4bf3d1a36d8a2c03903c6170268a19a347800"
+    }
+  },
+  "binaries_sha256": {
+    "bin/tt-lab": "623fb9f45b00c63ed88a041960791067b66f353f83f47442458b62ef348df1ef",
+    "runtime/ld-linux-x86-64.so.2": "5fc0940888e9d2e1a00e66d6b1a559c36364ee867683652e1074fa576952cc3f",
+    "runtime/libc.so.6": "755a371e86cc9f564ab54f66140747700fb0a103f698f659f2060f707897e09a",
+    "runtime/libgcc_s.so.1": "9c08cedd322f564a362444b58135cf0356a1113ceebb702c7e634e481fe1c8bb",
+    "runtime/libm.so.6": "5dcc4d25466e29ca390ed6fabb371c69b65dff6fa4e91c34561057a020d6994a",
+    "runtime/libstdc++.so.6": "c3d5641b6d085d5b2e8d955cc709ab16a2616cf23cff91517a7e44733de39eb6"
+  },
+  "hardware": "Tenstorrent Blackhole QuietBox 2 (4x p300c, KMD >= 2.11.0)",
+  "created_at": "2026-12-04T16:18:03+00:00"
+}

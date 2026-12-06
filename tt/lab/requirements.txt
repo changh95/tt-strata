@@ -1,0 +1,4 @@
+# Bare-metal C++20 inference engine (tt-lab) with embedded Blackhole RISC-V firmware
+# and bundled glibc/libstdc++ runtime loader (bin/tt-lab + runtime/*).
+# Zero Python, PyTorch, TT-Metal, SFPI, or vLLM runtime dependencies are required.
+# Full C++20/firmware source is inspectable in extra_code/qwen38_flash_next_regen/.

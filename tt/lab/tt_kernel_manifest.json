@@ -1,0 +1,67 @@
+{
+  "schema_version": "6",
+  "name": "qwen3.8-flash-next-qb2-regen",
+  "tt_metal_version": "regen-bare-metal-8669a268",
+  "arch": "blackhole",
+  "device_count": 4,
+  "producer": {
+    "tt_kernel_version": "0.1.0",
+    "created_at": "2026-12-04T16:18:03+00:00",
+    "hostname": null
+  },
+  "weights": {
+    "repo_id": "apbernalTT/Qwen3.8-Flash-Next-QB2-ttq",
+    "revision": "f7b1d598cbb84882743c3de3515fe68afbd413d4",
+    "allow_patterns": null,
+    "ignore_patterns": null,
+    "repo_type": "model"
+  },
+  "auxiliary_weights": [],
+  "mesh": {
+    "devices": 4,
+    "topology": "P300x2",
+    "fabric": null
+  },
+  "entrypoint": null,
+  "resources": {
+    "max_model_len": 262144,
+    "max_num_seqs": 4,
+    "block_size": 128,
+    "trace_region_bytes": null,
+    "tt_additional_config": {},
+    "extra_args": [
+      "--users",
+      "4",
+      "--context",
+      "262144",
+      "--mtp",
+      "3",
+      "--vision"
+    ],
+    "command_override": {}
+  },
+  "capabilities": {
+    "tool_parser": "qwen3_coder",
+    "reasoning_parser": "qwen3"
+  },
+  "env": {
+    "TT_QWEN_WEIGHTS_REPO": "apbernalTT/Qwen3.8-Flash-Next-QB2-ttq",
+    "TT_MODEL_WEIGHTS_REVISION": "f7b1d598cbb84882743c3de3515fe68afbd413d4"
+  },
+  "bundled": null,
+  "deps": {
+    "python": null,
+    "requirements": "requirements.txt",
+    "wheels": [],
+    "wheels_dir": null,
+    "models_wheels": [],
+    "custom_ops": [],
+    "vllm": null,
+    "model_dir": ".",
+    "extra_code_dir": "extra_code",
+    "verify": [],
+    "kind": "vllm",
+    "app": null
+  },
+  "container": null
+}

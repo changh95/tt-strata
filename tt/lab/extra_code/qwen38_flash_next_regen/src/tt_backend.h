@@ -1,0 +1,39 @@
+// SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+enum class TtFirmwareBackend {
+    sim,
+    silicon,
+};
+
+struct TtMeshConfig {
+    static constexpr size_t max_chips = 4;
+    static constexpr size_t tiles_per_chip = 8;
+    size_t shard_count = 1;
+
+    constexpr bool valid() const {
+        return shard_count == 1 || shard_count == tiles_per_chip || shard_count == max_chips * tiles_per_chip;
+    }
+    constexpr size_t chip_count() const {
+        return shard_count == max_chips * tiles_per_chip ? max_chips : 1;
+    }
+    constexpr size_t local_shard_count() const {
+        return shard_count / chip_count();
+    }
+};
+
+// Runs the firmware primitive checks (all, or the one named `only`) `repeat` times on fresh inputs.
+// Prints one line per check and returns whether all matched the host proxy bit for bit.
+bool run_tt_checks(TtFirmwareBackend backend, const char *sim_path, TtMeshConfig mesh, const char *only, size_t repeat);
+
+// Benchmarks and bit-verifies the 4-chip QB2 2-link bidirectional ERISC1 ring collectives
+// (L1 decode/MTP sizes and 8-channel striped DRAM AG/RS prefill sizes).
+bool run_qb2_eth_bench(TtFirmwareBackend backend, const char *sim_path, size_t repeat);
+
+// Benchmarks and verifies the 480-core 3-TRISC + BRISC 2D-multicast 64x64 matmul (BF16/BFP8/BFP4, LoFi/HiFi2).
+bool run_qb2_mm_bench(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t repeat);

@@ -95,3 +95,6 @@ node_modules/
 /build-spark/
 /build-vision-spark/
 /.venv-build/
+
+# tt-lab build outputs (tt/lab/VENDOR.md)
+tt/lab/extra_code/qwen38_flash_next_regen/_out/
