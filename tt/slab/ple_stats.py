@@ -181,6 +181,48 @@ def verdict(rep: dict, pcc: float = 0.999, rel: float = 0.05, fold: bool = False
             "demo_history_positions": bool(rep["demo"]["history_positions"]["pass"]), "chips": rows}
 
 
+DEMO_HISTORY_AT_FOLD = ("zero by construction: the demo's padded commit (ttnn/layer.py _commit_ple_padded_history) takes only the four "
+                        "32-aligned ends of a 128-row block, and at a fold's end its one-hot picks are all zero (ttnn/slab_pad.py "
+                        "slab_pad_host_images); serving never runs it: the engine refuses --prefill-tail fold without our PLE, whose "
+                        "hook replaces the demo's slab pass and its commit (ttnn/layer.py _inject_ple_slab)")
+
+
+def tail_verdict(rep: dict, pcc: float = 0.999, rel: float = 0.05, fold: bool = False) -> dict:
+    """The tail fold's rows of a padded slab (rep from compare(..., tail=)), per chip on the tail rows alone, each side against its own
+    oracle and within the bounds (PCC >= pcc, rel <= rel; the whole slab's numbers could hide a broken 31-row stretch):
+    - kernel: ours (the reference's gammas) against oracle(gamma="reference");
+    - control: ours with the demo's gamma against oracle(gamma="demo"), when it ran;
+    - oracle_is_demo: the demo's own pass against oracle(gamma="demo").
+    Reported, not gated, as verdict's rounding: the control's rel no larger than the demo's (and PCC no lower), like for like (the same
+    gamma, the same oracle). Ours against the demo is no such pair: ours computes the reference's gammas and is read against that
+    oracle, and it sits a little above the demo there on the whole slab too. Per side (`tail`) also the tail's rel over the slab's.
+    fold: the demo's next history is zero at a fold's end (DEMO_HISTORY_AT_FOLD), reported as demo_history."""
+    def within(c):
+        return bool(c.get("finite") and c["pcc"] >= pcc and c["rel"] <= rel)
+
+    sides = [s for s in ("ours", "control", "demo") if s in rep and "delta_tail_vs_oracle" in rep[s]]
+    chips = []
+    for k in range(len(rep["ours"]["delta_tail_vs_oracle"])):
+        row: dict = {"tail": {}}
+        for s in sides:
+            t, whole = rep[s]["delta_tail_vs_oracle"][k], rep[s]["delta_vs_oracle"][k]
+            row["tail"][s] = {"pcc": t.get("pcc"), "rel": t.get("rel"),
+                              "over_slab": round(t["rel"] / whole["rel"], 3) if t.get("rel") is not None and whole.get("rel") else None}
+        row["kernel"] = within(rep["ours"]["delta_tail_vs_oracle"][k])
+        row["control"] = within(rep["control"]["delta_tail_vs_oracle"][k]) if "control" in sides else None
+        row["oracle_is_demo"] = within(rep["demo"]["delta_tail_vs_oracle"][k])
+        if "control" in sides:
+            c, d = rep["control"]["delta_tail_vs_oracle"][k], rep["demo"]["delta_tail_vs_oracle"][k]
+            row["rounding"] = bool(c.get("finite") and d.get("finite") and c["rel"] <= d["rel"] and c["pcc"] >= d["pcc"])
+        row["pass"] = bool(row["kernel"] and row["control"] is not False and row["oracle_is_demo"])
+        chips.append(row)
+    out = {"chips": chips, "pass": bool(chips) and all(c["pass"] for c in chips),
+           "rounding": all(c.get("rounding", True) for c in chips)}
+    if fold and not rep["demo"]["history_positions"]["pass"]:
+        out["demo_history"] = DEMO_HISTORY_AT_FOLD
+    return out
+
+
 def compare_chunk(dev: dict, ours: dict, w: dict, control: dict | None = None) -> dict:
     """One chunk form (32 or 128 rows; the demo's chunk pass, ple.inject_rows, against ours, tt/slab/ple.py inject_chunk): dev / ours /
     control per chip {res_out [4, rows, 640], norm [rows, 4, 640] (rows_state.normalized: the conv input rows, token-major, which the

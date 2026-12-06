@@ -80,6 +80,36 @@ def test_the_ple_tail_split_and_the_folds_reading_of_the_demo(monkeypatch):
     v_fold, v_plain = PS.verdict(rep, fold=True), PS.verdict(rep)
     assert not v_plain["oracle_is_demo"]                                  # the demo's history (and here its delta) are off
     assert v_fold["kernel"] and v_fold["history_positions"]
+    t = PS.tail_verdict(rep, fold=True)                                   # the demo off on its tail rows: the oracle's reading fails
+    assert all(c["kernel"] and c["control"] and not c["oracle_is_demo"] for c in t["chips"]) and not t["pass"]
+    assert t["demo_history"] == PS.DEMO_HISTORY_AT_FOLD and "demo_history" not in PS.tail_verdict(rep)
+
+
+def test_the_ple_tail_verdict_reads_each_side_against_its_own_oracle():
+    """queue230's tail-slab-ple (2026-12-06, chips 0 and 1): ours (the reference's gammas) sits above the demo on the tail rows as it
+    does on the whole slab; the control (ours with the demo's gamma, the demo's oracle) is the like-for-like pair. Each side within the
+    bounds passes; ours above the demo is reported (rounding), not gated; a side out of the bounds fails."""
+    from slab import ple_stats as PS
+    st = lambda pcc, rel: {"finite": True, "pcc": pcc, "rel": rel}       # noqa: E731
+    def side(slab, tail, history=True):
+        return {"delta_vs_oracle": [st(*x) for x in slab], "delta_tail_vs_oracle": [st(*x) for x in tail],
+                "history_positions": {"pass": history}}
+    rep = {"ours": side([(0.9999881, 0.004922), (0.9999825, 0.005968)], [(0.9999898, 0.004521), (0.9999641, 0.008645)]),
+           "control": side([(0.9999883, 0.004952), (0.999985, 0.0056)], [(0.9999884, 0.004862), (0.9999819, 0.006009)]),
+           "demo": side([(0.9999898, 0.004575), (0.9999865, 0.005246)], [(0.9999888, 0.004739), (0.9999834, 0.005767)], history=False)}
+    t = PS.tail_verdict(rep, fold=True)
+    assert t["pass"] and [c["pass"] for c in t["chips"]] == [True, True]
+    assert [c["rounding"] for c in t["chips"]] == [False, False] and t["rounding"] is False
+    assert t["chips"][1]["tail"]["ours"]["over_slab"] == round(0.008645 / 0.005968, 3) and t["chips"][1]["control"] is True
+    assert t["demo_history"] == PS.DEMO_HISTORY_AT_FOLD
+    rep["ours"]["delta_tail_vs_oracle"][1] = st(0.9999, 0.06)             # ours out of the bounds on the tail rows
+    assert not PS.tail_verdict(rep, fold=True)["pass"]
+    rep["ours"]["delta_tail_vs_oracle"][1] = st(0.9999641, 0.008645)
+    rep["control"]["delta_tail_vs_oracle"][0] = {"finite": False}         # the control not finite
+    assert not PS.tail_verdict(rep)["pass"]
+    del rep["control"]                                                    # no control run: read on ours and the demo
+    t = PS.tail_verdict(rep)
+    assert t["pass"] and all(c["control"] is None and "rounding" not in c for c in t["chips"]) and t["rounding"] is True
 
 
 def test_tail_check_finds_the_open_block_and_compares_word_for_word():

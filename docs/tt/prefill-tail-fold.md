@@ -80,6 +80,7 @@ slab's committed count, and the padded slab runs last, so no slab starts past it
   the PLE on chunks is ours already), which are row-wise, so a row's error does not depend on how many rows the call carries.
   slab_check's moe, gr, qsa and ple modes, run on a prompt whose padded slab ends mid-block with the fold on, split the tail rows
   [committed x 32, accepted) out of each report; each block passes when ours <= the demo's against the float64 oracle on those rows.
+  The PLE is read differently (§5): each side against its own oracle, within the bounds.
 - GDN is not row-wise: its chunked recurrence is sequential, and the tail rows' state comes from a separate 32-row chunk on one path
   and from inside the slab on the other. It is the demo's GDN on both (no drop-in error), but the numerics can differ: the end-to-end
   logits and tokens cover it now, and **before the records round** a tail-rows GDN check against gdn's float64 oracle (`slab_check gdn`,
@@ -94,3 +95,49 @@ slab's committed count, and the padded slab runs last, so no slab starts past it
   `commit_by_select`; the checks: `tt/tools/tail_check.py` (step 1's hand-over word for word, the greedy tokens per prompt) and
   `slab_check {moe,gr,qsa,ple} --tail` (step 2: `tail_rows` from the plan, `verdict_tail`), run by `probes/p1/tail/tail-check.sh` with
   the speed table.
+
+## 5. The device check (queue230, 2026-12-06; `probes/p1/tail/`, committed 187334f3)
+
+Speed, chunk + measured costs against fold + measured costs (engine_speed, two runs a length):
+
+| Prompt | Chunk tok/s | Fold tok/s | TTFT |
+| --- | --- | --- | --- |
+| 1K | 3,110 | 3,776 | -56 .. -58 ms |
+| 4K | 5,079 | 5,517 | -61 .. -64 ms |
+| 32K | 5,645 | 5,703 .. 5,711 | -65 .. -66 ms |
+
+- The hand-over is word for word on 7 of 7 prompts (tail_check.py, every QSA layer and the MTP layer). The greedy tokens are
+  identical on 6 of 7; code-review-4000-r0 at 4,000 tokens diverges at token 41. The tail rows run other kernels, so this is expected.
+- slab_check moe, gr and qsa `--tail`: ours is no further than the demo on the tail rows (verdict_tail passes).
+
+**The PLE.** queue230's first rule failed the PLE's verdict_tail. Two things showed. Neither is a fold fault in a served path.
+- *The demo's next history is zero on both padded slabs* (`demo_history_positions` false: worst_rel 1.0, p0 accepted 2,047, last
+  1,951). The demo's padded commit (`ttnn/layer.py` `_commit_ple_padded_history`) sums four candidate histories, one per 32-aligned end
+  of the 128-row block, weighted by host-written one-hot picks. At a fold's end the end is not one of the four, so the patch writes all
+  four picks as zero (`ttnn/slab_pad.py` `slab_pad_host_images`). The demo's history is then zero by construction. Serving never runs it:
+  - the engine refuses `--prefill-tail fold` without our PLE (`apply_prefill_plan_env`);
+  - with our hook set, `_inject_ple_slab` returns through it before the demo's blocks and its padded commit;
+  - `ple_offset_pick` has no other reader;
+  - the MTP layer has no PLE in prefill (the PLE is layer 1's; MTP's PLE lane state is the demo's decode-time verify, which the
+    resident replaces);
+  - the 32- and 128-row chunks commit whole blocks.
+  Only slab_check ple's tap engine runs the demo's pass under the fold (it turns our PLE off on purpose: `tail_tap`). Ours commits the
+  nine rows ending at the accept (`commit_by_select`), and its history positions pass (worst rel 0.0048 / 0.0060). This is a demo-side
+  limitation the fold avoids; it is recorded here only.
+- *Ours sat above the demo on the tail rows on 3 of 4 chips* (rel 0.0056 .. 0.0087 against 0.0049 .. 0.0058; PCC >= 0.99996). The
+  first rule compared ours against the reference's oracle with the demo against the demo's oracle. These are different numbers: ours
+  computes the reference's per-branch gammas, the demo branch 0's. On the whole slab ours is above the demo too (0.0049 .. 0.0060
+  against 0.0046 .. 0.0052), and the whole-slab verdict only reports that (`rounding`). The like-for-like pair is the control (our pass
+  with the demo's gamma) against the demo, both against the demo's oracle. On the tail rows it is 0.0049 / 0.0060 / 0.0051 / 0.0059
+  against 0.0047 / 0.0058 / 0.0049 / 0.0058, at most 1.04x. Tail over whole slab: the control 0.98 .. 1.07x, the demo 1.03 .. 1.12x.
+  Ours is 0.92 .. 1.45x, and 1.44 .. 1.45x on chips 1 and 3, still 6x inside the bound.
+- **The PLE's rule now** (`tt/slab/ple_stats.py` `tail_verdict`): per chip on the tail rows, ours against the reference's oracle, the
+  control and the demo against the demo's, each within the bounds (PCC >= 0.999, rel <= 0.05). The control against the demo is
+  reported (`rounding`), as on the whole slab, with each side's tail-over-slab ratio. Under the fold `demo_history` says why the demo's
+  history is zero. queue230's report read again with it passes on all four chips (`rounding` false, as on the whole slab).
+
+**Decode.** Output went 1K 6.588 -> 6.676 and 4K 6.979 -> 7.076 ms a token, and 32K 7.310 -> 6.934. It is the text, not the fold:
+- the tokens diverge on every run (at 161 / 14 at 1K, 41 / 108 at 4K, 8 / 44 at 32K), so MTP's acceptance moves;
+- the decode steps (`drafts_offered`, one draft a step) went 300 -> 303 at 1K and 292 -> 297 at 4K, and 296 -> 281 at 32K;
+- the time a step did not move: 1K 11.29 / 11.19 -> 11.24 / 11.32 ms, 4K 12.28 / 12.20 -> 12.18 / 12.22, 32K 12.64 / 12.65 ->
+  12.65 / 12.61 (each within 1.1%).

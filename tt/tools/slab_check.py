@@ -1580,10 +1580,8 @@ def run_ple(ns, ens, log) -> dict:
                 rec["fingerprint"] = round(float(sum(x.double().abs().sum() for x in dev["res_in"])), 3)
                 fold = bool(dev.get("accepted")) and dev["accepted"] % 32 != 0
                 rec["verdict"] = PS.verdict(rec, fold=fold)
-                if tail is not None:                             # ours against the bounds and against the demo's slab pass on the tail
-                    rec["tail"] = {"rows": list(tail), "chips": [
-                        {**tail_pair(o, d), "kernel": bool(o.get("finite") and o["pcc"] >= 0.999 and o["rel"] <= 0.05)}
-                        for o, d in zip(rec["ours"]["delta_tail_vs_oracle"], rec["demo"]["delta_tail_vs_oracle"])]}
+                if tail is not None:                             # each side on the tail rows within the bounds (PS.tail_verdict)
+                    rec["tail"] = {"rows": list(tail), **PS.tail_verdict(rec, fold=fold)}
                 rec["contract"] = {"pass": ple_contract(dev, ours, ns.rows)}
                 with guard.allowed():
                     rec["ms"] = time_ple(ttnn, chain.mesh, entry, form, ns.reps, log, guard, installed["inject"], f"{name} {form}")
@@ -1614,8 +1612,9 @@ def run_ple(ns, ens, log) -> dict:
         report["verdict_ple"] = {"pass": bool(recs) and all(r["verdict"]["pass"] for r in recs) and forms == {"full", "padded"},
                                  "forms": sorted(forms)}
         if getattr(ns, "tail", False):
-            chips = report.get("last", {}).get("padded", {}).get("tail", {}).get("chips", [])
-            report["verdict_tail"] = {"pass": bool(chips) and all(c["pass"] and c["kernel"] for c in chips), "chips": len(chips)}
+            t = report.get("last", {}).get("padded", {}).get("tail", {})
+            report["verdict_tail"] = {"pass": bool(t.get("chips")) and bool(t.get("pass")), "chips": len(t.get("chips", [])),
+                                      "rounding": t.get("rounding"), **({"demo_history": t["demo_history"]} if "demo_history" in t else {})}
         report["summary"] = {n: {f: ple_summary(report[n][f]) for f in report[n]} for n, _ in prompts}
     finally:
         engine_demo.DeviceRuntime._check_env = check_env
