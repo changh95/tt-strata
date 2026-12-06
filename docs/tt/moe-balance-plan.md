@@ -1,7 +1,11 @@
 # The MoE balance: the column-split expert layout (plan, 2026-12-05)
 
 The owner approved the change on 2026-12-05 (`docs/agent-memory/owner-preferences.md`): chip c holds intermediate tiles [5c, 5c + 5) of
-every expert, one copy for decode and prefill; plan first, then the change. This is the plan. Nothing in it is built yet.
+every expert, one copy for decode and prefill; plan first, then the change. This is the plan.
+
+**Status (2026-12-06): G1 missed, and the layout stops here** (§6.2.1). The column split's MoE is correct on the device, but the 2-row
+step (the serving MTP verify) is only 0.004 / 0.022 ms faster at 1K / 32K, against the 0.4 ms the gate needs. The decode kernels (item b,
+d24d) stay uncommitted: `strata-data/probes/p1/d24d-moe-cs-decode-a0061d4b.diff`. Nothing of the layout serves.
 
 Sources: the probe (c8dc63e4; `tt/resident/README.md` "Balanced experts"; `strata-data/probes/p1/moeprobe/`), the decode MoE
 (`docs/tt/resident-r3-moe.md`), the slab MoE (`docs/tt/prefill-rp1-slab-moe.md`), the prefill plan (`docs/tt/prefill-redesign-plan.md`
@@ -15,6 +19,7 @@ Sources: the probe (c8dc63e4; `tt/resident/README.md` "Balanced experts"; `strat
 - **Column split:** every chip computes a quarter of every expert of the step, so its bytes are equal by construction. The probe
   measured the marginal cost of a quarter-expert slice at o = 0.07-0.22 µs on top of its bytes (bar 0.5 µs).
 - **Projected:** −0.55 to −0.80 ms per 2-row step: serving 1K 154.5 → 162-166 tok/s, 4K 143.5 → 150-154, 32K 141.5 → 148-151.
+  **Measured by G1:** −0.004 / −0.022 ms at 1K / 32K. The projection left out the partial exchange (§6.2.1).
 - **The cost:** a new expert cache, new decode MoE kernels, the slab MoE re-addressed, and no `moe_compute` left at serving (§6).
 
 ## 2. Acceptance
@@ -143,6 +148,47 @@ as it is (§10, the demo's prefill).
 - **G2 (prefill, before item c's full change):** a slab MoE timing probe on the new layout (synthetic slab, phases A / B / C with the
   mitigations): go if within +10% of today's slab MoE time. Otherwise the decode gain is weighed against the prefill loss by the owner.
 
+### 6.2.1 G1's result (queue228, 2026-12-06): missed
+
+d24d (`strata-data/probes/p1/d24d-moe-cs-decode-a0061d4b.diff`) on main a2f7fd83, in r2_check timing's skeleton (random weights, fixed
+records, the bf8 shared expert, 48 layers, 50 traced steps, start below 50 C), packed against column. Evidence:
+`strata-data/probes/p1/g1v3/summary.json`, `probes/p1/lev1/g1-device-v3.log`, `probes/p1/r0/g1v3-*`.
+
+| | packed | column | column − packed |
+| --- | --- | --- | --- |
+| MoE accuracy: worst moe_rel over 4 steps (r3_check fixed, 4 layers, 1 row) | 0.0448 | 0.0437 | |
+| 2-row step at 1K (ms) | 9.290 | 9.286 | −0.004 |
+| 2-row step at 32K (ms) | 10.758 | 10.736 | −0.022 |
+| 1-row step at 1K (ms) | 7.000 | 6.675 | −0.325 |
+
+The gate needs −0.4 ms at 1K and at 32K with 2 rows, the serving step (the MTP verify). The timelines, medians a layer (µs):
+
+| | 2 rows, 32K: packed | column | 1 row, 1K: packed | column |
+| --- | --- | --- | --- | --- |
+| y_mlp round | 58.8 | 55.6 | 43.6 | 39.4 |
+| its local wait (this chip's MoE cores) | 38.6 | 50.4 | 16.6 | 34.2 |
+| its peers wait (the other chips) | 17.0 | 2.8 | 23.8 | 3.0 |
+| W01, the slowest MoE core | 49.1 | 32.4 | 29.1 | 19.6 |
+| W2, the slowest MoE core | 34.5 | 7.0 | 21.4 | 4.6 |
+| the partial exchange (partials to the owner, its sum, the activation multicast) | — | 27.9 | — | 20.6 |
+| the MLP half on a MoE core | 80.8 | 99.1 | 51.5 | 67.5 |
+
+- **The balance works.** The peers wait falls by 14.2 µs a layer at 2 rows and by 20.8 µs at 1 row. The slowest core's W01 and W2 come
+  down to about the median.
+- **The exchange costs about as much.** It sits between W01 and W2 on every MoE core, and the local wait grows by 11.8 µs (2 rows) and
+  17.6 µs (1 row). The y_mlp round nets −3.2 µs (2 rows) and −4.2 µs (1 row) a layer. Summed over the six rounds, the medians move by
+  −2.6 µs a layer at 2 rows (−0.13 ms a step); the timed 2-row step moved by −0.02 ms.
+- **Why the projection missed.** §1's −0.55 to −0.80 ms was the peers wait removed (the probe's balanced experts: −0.84 ms a 2-row step)
+  less the quarter slices' own cost (o = 0.07-0.22 µs a slice). It left out the exchange (§4.1 step 3): each expert's 8 fp32 partials
+  to its owner, the owner's sum, and the activation multicast, all on the critical path between W01 and W2. §10 allowed about 1 µs an
+  expert; G1 measured 27.9 µs a layer for the 16.8 experts of a 2-row step and 20.6 µs for the 10 of a 1-row step, about 1.7-2.1 µs an
+  expert. The term the projection needed is the exchange plus the local growth it causes: +11.8 µs a layer at 2 rows, which takes most
+  of the −14.2 µs of peers wait.
+- **Decision:** G1 is a stop point (§8). The layout does not go on as specified, and d24d is not committed. A redesign (the exchange
+  overlapped with W01, fewer or bf16 partials) is weighed against the other decode levers before any more work on it. Its ceiling is the
+  peers wait at 2 rows: 14.2 µs a layer here, 18-19.5 µs with the router's real routing (the serving tpot timelines), so −0.68 to
+  −0.80 ms a 2-row step if the exchange cost nothing.
+
 ### 6.3 Every `moe_compute` call at serving must go (a second copy of the experts does not fit)
 
 | Path | Where | Plan |
@@ -193,7 +239,7 @@ measured on T2's PCIe links when DeepSeek starts.
 
 - **Prefill cost** (§6.2): the largest; G2 decides.
 - **The extra decode hop** (§4.1 step 3): if it costs more than ~1 µs an expert, pair the owners per bank (4) or reduce the partials in a
-  tree; G1 measures it.
+  tree; G1 measures it. **Measured (§6.2.1):** about 1.7-2.1 µs an expert, on the critical path; it is why G1 missed.
 - **The fixed cost per layer** the probe saw (fit intercept 10.9 µs against today's): partly the probe's 20-tile exchange; the real one
   moves 5 tiles. G1 measures it.
 - **Size at KCB 40** (§4.4).
@@ -239,6 +285,27 @@ measured on T2's PCIe links when DeepSeek starts.
   covers them; item e refuses to start unless the column split's manifest has all 49; the files are read-only.
 - **T1 (one p150):** a single chip holds all four quarters — the same bytes as today's single-chip layout — so T1 needs its own cache form;
   not in this plan.
+
+**Kernel lessons from G1 v1-v3** (queues 213, 219, 228). The code is not committed (d24d), but these hold for any new kernel, DeepSeek's
+included:
+- **custom_mm's Compact DEST layout and the packer strides** (G1 v1): after a custom_mm Compact init, never call
+  `pack_reconfig_data_format`, `pack_init` or another pack init before the pack. custom_mm's pack init sets the Compact strides
+  (llk_pack_custom_mm.h: output tiles 16 rows apart, face 1 at row 8); a pack format reconfig or pack init re-derives the Default ones
+  (`set_packer_strides`, cpack_common.h:589 and :331-345: tiles 64 rows apart, face 1 at row 16), and the pack then reads the wrong DEST
+  rows. Configure the pack's format and block MOP first and custom_mm last; restore with custom_mm's uninit. The column split was the
+  first Compact user; its MoE came out unrelated to the reference (moe_rel 1.09 against packed's 0.04).
+- **The unpack geometry of B x 32 tiles after a matmul** (G1 v2): after a custom_mm or matmul, srcA holds the weights' 32 x 32 face
+  geometry (SrcOrder::Reverse puts in1 on srcA). Before copy_tile of a B x 32 tile, reconfigure srcA with `reconfig_full_operand_srca`
+  (format and geometry, reconfig_data_format.h:270), not `reconfig_data_format_srca` (format only): otherwise the tile is unpacked as a
+  32 x 32 one. The owner's fp32 partials came out at moe_rel 0.65-0.78 that way.
+- **One semaphore counting several producers' items** (G1 v2's review): the owner counted all its experts' partials on one semaphore, 8
+  an expert, so a fast bank's partial of a later expert could stand in for a slow bank's of an earlier one. d24d waits for all of them
+  before the first; one semaphore per owned slot is the cleaner form (decode2's d24e, not run).
+- **CB indices on the streamer cores** (G1 v1): the streamer group's 64 CB indices are nearly all taken (the serving fed main has none
+  free), and two CBs at one index on a core fail only when tt-metal builds the Program (program.cpp:1405-1420). d24d picks the lowest
+  free indices per build and checks every streamer index once a core in model.py, so the CPU size builds fail on a clash too. Two
+  indices could be freed in the fed main: 54 (cb_moe_tmp, unused with HC: streamer_compute.cpp reads it only when chip == 0 && !kHc) and
+  35 (cb_ple_p, compute-only, could share cb_ple_kv's FIFO).
 
 ## 11. Files to touch
 
