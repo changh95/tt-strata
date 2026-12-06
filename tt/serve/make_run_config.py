@@ -44,6 +44,11 @@ side: every prefill form of 32 rows or more takes the column-split slab MoE (nee
 resident decode, since the demo's own decode would run moe_compute on the experts). Its records add `-cs` last
 (`pack-<tier>[-<decode>]...[-ring]-cs-greedy-records.jsonl`), required when made; without them every replay is only reported (the
 packed path's records do not hold for it).
+`--prefill-moe-store KB` (B'1, docs/tt/prefill-rp1-slab-moe.md §21): the slab MoE's L1 contribution store, KB a bank. It moves where
+phase B writes and phase C reads the contributions, not their bytes or C's summation order, so the run-config keeps the records of the
+rest of its combination. The default is STORE_KB_DEFAULT (§21.1: under the room at phase B's entry that decode2's l1edge measured) with
+`--prefill-moe slab` on the packed layout (after its serving round: the records replay, the speed prompts' tokens identical, the 32K
+prompt faster, the decode unchanged), else 0 (off; the column layout's bound is smaller and takes its own start-up check).
 `--prefill-indexer slab` (P1 RP3b, docs/tt/prefill-rp3b-indexer.md): tt-strata's QSA block selection by query rows across the chips in
 every prefill slab. It computes the demo's index rows bit for bit (slab_check indexer's verdict_bitequal, queue205), so the prompt state
 does not change: the run-config keeps the records of the rest of its combination. The default where the tree has its demo hook
@@ -80,6 +85,9 @@ DATA = paths.DATA
 
 
 DEFAULT_PACK = DATA / "packs" / "ista-qwen3.8-flash-next-gsq-rco"     # ISTA-DASLab GSQ-RCO GGUF (docs/tt/weights.md)
+# B'1's L1 contribution store, KB a bank (docs/tt/prefill-rp1-slab-moe.md §21.1: 24 pages, 22.9% under the room at phase B's entry that
+# decode2's l1edge v4 measured on the serving config; the packed layout's: the column layout's bound is smaller)
+STORE_KB_DEFAULT = 480
 DEMO_QSA_REL = Path("models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py")     # the demo file the selection hook lives in
 DEMO_GDN_REL = Path("models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py")     # the demo file the slab GDN hook lives in
 PATCHED_TT_METAL = paths.TT_METAL.parent / "tt-metal-p1"                 # the pin + tt/patches/p1-packed-routing, built (PINS.md)
@@ -159,7 +167,7 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           demo_env: dict[str, str] | None = None, decode: str = "demo", resident_kcb_kb: int | None = None, prefill_moe: str = "demo",
           prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
           expert_layout: str = "packed", gr_partials: str = "gather", prefill_indexer: str = "demo", qsa_split: str = "off",
-          prefill_gdn: str = "demo") -> dict:
+          prefill_gdn: str = "demo", prefill_moe_store: int = 0) -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -187,6 +195,10 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
             if not prefill_slab:
                 raise SystemExit("--prefill-moe slab replaces the MoE of prefill slabs: it needs --prefill-slab")
             args += ["--prefill-moe", prefill_moe]
+        if prefill_moe_store:
+            if prefill_moe != "slab" or prefill_moe_store < 0:
+                raise SystemExit("--prefill-moe-store is the slab MoE's L1 store: a whole number of KB with --prefill-moe slab")
+            args += ["--prefill-moe-store", str(prefill_moe_store)]
         if prefill_qsa != "demo":
             if not prefill_slab:
                 raise SystemExit("--prefill-qsa slab replaces the QSA attention of prefill slabs: it needs --prefill-slab")
@@ -290,6 +302,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--qsa-split", choices=("off", "on"), default=None,
                    help="--prefill-qsa slab's union chunks spread over the whole grid (qsa.slab option 2, docs/tt/prefill-rp3-qsa.md §9; not "
                         "bit-equal): its records add -qsasplit after -slabqsa; default on where that combination's own records exist, else off")
+    p.add_argument("--prefill-moe-store", type=int, default=None, metavar="KB",
+                   help="the slab MoE's L1 contribution store, KB a bank (B'1, docs/tt/prefill-rp1-slab-moe.md §21; bit-equal, so the records "
+                        f"stay those of the rest of the combination); default {STORE_KB_DEFAULT} with --prefill-moe slab on the packed layout, "
+                        "else 0 (off)")
     p.add_argument("--prefill-indexer", choices=("demo", "slab", "blocks"), default=None,
                    help="the QSA block selection of the prefill slabs: the demo's or tt-strata's by query rows across the chips (P1 RP3b; "
                         "needs the patched tree with tt/patches/p1-slab-indexer); the same index rows bit for bit, so the records stay "
@@ -368,6 +384,8 @@ def main(argv: list[str] | None = None) -> int:
         ns.prefill_ple = ns.prefill_ple or (pick[0] if pick else "demo")
         ns.prefill_gr = ns.prefill_gr or (pick[1] if pick else "demo")
         ns.gr_partials = ns.gr_partials or (pick[2] if pick and pick[1] == ns.prefill_gr else "gather")
+    if ns.prefill_moe_store is None:          # bit-equal: the default wherever the packed slab MoE runs, no records of its own
+        ns.prefill_moe_store = STORE_KB_DEFAULT if ns.prefill_moe == "slab" and ns.expert_layout == "packed" else 0
     if ns.prefill_indexer is None:            # bit-equal to the demo's selection: the default wherever it can run, no records of its own
         slabs_on = getattr(ns, "prefill_slab", "default") is not None
         hooked = slabs_on and indexer_hook_in(ns.tt_metal)
@@ -476,7 +494,7 @@ def main(argv: list[str] | None = None) -> int:
                 demo_env=dict(DEMO_LEVERS) if levers else None, decode=ns.decode, resident_kcb_kb=ns.resident_kcb_kb, prefill_moe=ns.prefill_moe,
                 prefill_qsa=ns.prefill_qsa, fabric=ns.fabric, prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr,
                 expert_layout=ns.expert_layout, gr_partials=ns.gr_partials, prefill_indexer=ns.prefill_indexer, qsa_split=ns.qsa_split,
-                prefill_gdn=ns.prefill_gdn)
+                prefill_gdn=ns.prefill_gdn, prefill_moe_store=ns.prefill_moe_store)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

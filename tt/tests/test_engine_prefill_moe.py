@@ -104,7 +104,7 @@ def test_the_expert_layout_flag_and_what_column_refuses():
                       (["--backend", "fake", "--decode", "resident", "--prefill-moe", "slab"], "demo backend")):
         assert why in E.expert_layout_refusal(ap.parse_args(["--serve", "--expert-layout", "column", *argv]))
     assert D.prefill_moe_info({"QWEN38_SLAB_MOE": "slab.moe:routed_partial_cs", "QWEN38_SLAB_MOE_CHUNKS": "1"}, {}) == {
-        "prefill_moe": "slab.moe:routed_partial_cs", "prefill_moe_chunks": "on"}
+        "prefill_moe": "slab.moe:routed_partial_cs", "prefill_moe_chunks": "on", "prefill_moe_store": "off"}
 
 
 def test_the_demo_environment_applies_it(tmp_path, monkeypatch):
@@ -130,8 +130,45 @@ def test_the_info_pairs():
     slab = types.SimpleNamespace(STATS={"calls": 1176, "forms": [512, 1024, 2048], "overflows": 0})
     assert D.prefill_moe_info({"QWEN38_SLAB_MOE": "slab.moe:routed_partial"}, {"slab.moe": slab}) == {
         "prefill_moe": "slab.moe:routed_partial", "prefill_moe_calls": "1176", "prefill_moe_forms": "512/1024/2048",
-        "prefill_moe_overflows": "0"}
-    assert D.prefill_moe_info({"QWEN38_SLAB_MOE": "slab.moe_tap:routed_partial"}, {}) == {"prefill_moe": "slab.moe_tap:routed_partial"}
+        "prefill_moe_overflows": "0", "prefill_moe_store": "off"}
+    assert D.prefill_moe_info({"QWEN38_SLAB_MOE": "slab.moe_tap:routed_partial"}, {}) == {"prefill_moe": "slab.moe_tap:routed_partial",
+                                                                                          "prefill_moe_store": "off"}
+
+
+def test_the_store_switch_reaches_the_drop_in_and_its_info(tmp_path):
+    """--prefill-moe-store KB (B'1, docs/tt/prefill-rp1-slab-moe.md §21): STRATA_SLAB_MOE_STORE_KB for tt/slab/moe.py's forms (the same
+    name), refused against a contrary environment and without the slab MoE; INFO the KB a bank and each form's row tiles in L1."""
+    sys.path.insert(0, str(ROOT / "tt"))
+    from slab import moe as SM
+    assert E.SLAB_MOE_STORE_ENV == SM.STORE_ENV
+    assert E.build_parser().parse_args(["--serve"]).prefill_moe_store == 0
+    assert E.build_parser().parse_args(["--serve", "--prefill-moe-store", "480"]).prefill_moe_store == 480
+    tree = demo_tree(tmp_path)
+    env = {}
+    E.apply_slab_moe_env(env, argparse.Namespace(prefill_slab=2048, prefill_moe_store=480), tree)
+    assert env == {"QWEN38_SLAB_MOE": "slab.moe:routed_partial", "STRATA_SLAB_MOE_STORE_KB": "480"}
+    env = {"STRATA_SLAB_MOE_STORE_KB": "480"}                                          # the same value: taken over
+    E.apply_slab_moe_env(env, argparse.Namespace(prefill_slab=2048, prefill_moe_store=480), tree)
+    with pytest.raises(SystemExit, match="already holds"):
+        E.apply_slab_moe_env({"STRATA_SLAB_MOE_STORE_KB": "300"}, argparse.Namespace(prefill_slab=2048, prefill_moe_store=480), tree)
+    env = {"STRATA_SLAB_MOE_STORE_KB": "300"}                                          # without the flag the environment's stays (probes)
+    E.apply_slab_moe_env(env, argparse.Namespace(prefill_slab=2048), tree)
+    assert env["STRATA_SLAB_MOE_STORE_KB"] == "300"
+    assert E.entry(["--serve", "--backend", "fake", "--prefill-moe-store", "480"]) == 2      # no --prefill-moe slab (the fake backend: no re-exec)
+    assert E.entry(["--serve", "--backend", "fake", "--prefill-moe", "slab", "--prefill-moe-store", "-1"]) == 2
+    slab = types.SimpleNamespace(STATS={"calls": 3, "forms": [512, 2048], "overflows": 0},
+                                 STORE_VIEWS=[{"rows": 2048, "n": 330}, {"rows": 512, "n": 168}])
+    info = D.prefill_moe_info({"QWEN38_SLAB_MOE": "slab.moe:routed_partial", "STRATA_SLAB_MOE_STORE_KB": "480"}, {"slab.moe": slab})
+    assert info["prefill_moe_store"] == "480" and info["prefill_moe_store_n"] == "512:168/2048:330"
+
+
+def test_the_run_config_takes_the_store_by_default_on_the_packed_slab_moe():
+    a = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048,1024,512", prefill_moe="slab", prefill_moe_store=480)["args"]
+    assert a[a.index("--prefill-moe-store") + 1] == "480"
+    assert "--prefill-moe-store" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048", prefill_moe="slab")["args"]
+    with pytest.raises(SystemExit, match="--prefill-moe slab"):
+        M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048", prefill_moe_store=480)
+    assert M.STORE_KB_DEFAULT == 480
 
 
 def test_the_run_config_passes_it_through():
@@ -170,6 +207,13 @@ def test_the_run_config_uses_the_slab_paths_records_or_only_reports(tmp_path, mo
     M.main([*base, "--prefill-moe", "slab"])                                         # the slab path's own records: required
     a = args()
     assert a[a.index("--replay-records") + 1] == str(slab_rec) and a[a.index("--replay-gate") + 1] == "require"
+    assert a[a.index("--prefill-moe-store") + 1] == str(M.STORE_KB_DEFAULT)         # B'1's store: the default on the packed slab MoE
+    M.main([*base, "--prefill-moe", "slab", "--prefill-moe-store", "0"])
+    assert "--prefill-moe-store" not in args()
+    M.main([*base, "--prefill-moe", "slab", "--prefill-moe-store", "300"])
+    assert args()[args().index("--prefill-moe-store") + 1] == "300"
+    M.main([*base, "--prefill-moe", "slab", "--expert-layout", "column"])            # the column layout's bound is smaller: off by default
+    assert "--prefill-moe-store" not in args()
     with pytest.raises(SystemExit):
         M.main([*base, "--prefill-moe", "slab", "--tt-metal", "pinned"])             # the pinned tree has no hook
     with pytest.raises(SystemExit):

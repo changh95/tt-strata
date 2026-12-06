@@ -1237,5 +1237,13 @@ On the first window it also times B's probes (no math, no reads, reads only) at 
 with B reading only shows what the L1 writes cost the W2 reads on the NOC. verdict_store: every partial bit-equal (report only for
 the times).
 
+**Serving** (the switch round, after queue212's probe): the engine's `--prefill-moe-store KB` sets STRATA_SLAB_MOE_STORE_KB for the
+drop-ins (refused against a contrary environment and without `--prefill-moe slab`); INFO says `prefill_moe_store` (KB a bank or off)
+and `prefill_moe_store_n` (each form's row tiles in L1, from STORE_VIEWS). make_run_config's default is 480 with the packed slab MoE,
+0 with the column layout; the records stay those of the rest of the combination. The round (`probes/p1/bserve/store-serve.sh`, as
+rp3b-serve): the config differs from the serving one by the flag alone; the smoke replays the serving records; engine_speed on both,
+back to back: every speed prompt's tokens identical, the 32K prompt faster on both runs, the decode within the base's spread, the
+resident's L1 report identical.
+
 **Order.** The packed path is probed and landed first: it serves today. The drop-in then needs a speed check before any commit (the
 queue's speed gate), and the column-split side follows the column layout.

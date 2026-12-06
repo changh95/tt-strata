@@ -33,6 +33,9 @@ SLAB_MOE_ENTRY = "slab.moe:routed_partial"
 SLAB_MOE_CS_ENTRY = "slab.moe:routed_partial_cs"
 EXPERT_LAYOUTS = ("packed", "column")
 SLAB_MOE_CHUNKS_ENV = "QWEN38_SLAB_MOE_CHUNKS"
+# --prefill-moe-store KB (B'1, docs/tt/prefill-rp1-slab-moe.md §21): the slab MoE's L1 contribution store, KB a bank (tt/slab/moe.py
+# STORE_ENV; read when the drop-in builds its forms). The same bytes and summation order: the partials are bit-equal, the records hold.
+SLAB_MOE_STORE_ENV = "STRATA_SLAB_MOE_STORE_KB"
 DEMO_MOE_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/moe.py")
 # --prefill-qsa slab (P1 RP3a): every prefill slab's local QSA attention rows by tt-strata's union-tile kernel (tt/slab/qsa.py attention_rows)
 # through the demo's hook (tt/patches/p1-slab-qsa: ttnn/qsa.py slab_qsa_hook reads QWEN38_SLAB_QSA=module:function for a slab's rows)
@@ -124,6 +127,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--prefill-moe", choices=("demo", "slab"), default="demo",
                    help="the routed experts of every prefill slab: the demo's moe_compute stream, or tt-strata's slab MoE (tt/slab/moe.py; P1 RP1, "
                         "docs/tt/prefill-rp1-slab-moe.md §18) through the demo's hook (needs tt/patches/p1-slab-moe and --prefill-slab)")
+    d.add_argument("--prefill-moe-store", type=int, default=0, metavar="KB",
+                   help="with --prefill-moe slab: the slab MoE's L1 contribution store, KB a bank (B'1, docs/tt/prefill-rp1-slab-moe.md §21: "
+                        "the blocks of the first gathered row tiles in L1 between phases B and C, the rest in DRAM; bit-equal, so the records "
+                        "hold); 0 off (the default)")
     d.add_argument("--prefill-qsa", choices=("demo", "slab"), default="demo",
                    help="the local sparse attention rows of every prefill slab's QSA layers: the demo's sparse_sdpa, or tt-strata's union-tile "
                         "kernel (tt/slab/qsa.py; P1 RP3a, docs/tt/prefill-rp3-qsa.md) through the demo's hook (needs tt/patches/p1-slab-qsa and "
@@ -317,9 +324,16 @@ def apply_slab_moe_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
     if chunks not in (None, "", "1" if column else "0"):
         raise SystemExit(f"strata-tt-engine: {SLAB_MOE_CHUNKS_ENV}={chunks!r} does not match the expert layout "
                          f"({'column' if column else 'packed'})")
+    store = int(getattr(ns, "prefill_moe_store", 0) or 0)
+    have_store = environ.get(SLAB_MOE_STORE_ENV)
+    if store > 0 and have_store not in (None, "", str(store)):
+        raise SystemExit(f"strata-tt-engine: --prefill-moe-store {store} sets {SLAB_MOE_STORE_ENV}={store}; the environment already holds "
+                         f"{have_store!r}")
     environ[SLAB_MOE_ENV] = entry
     if column:
         environ[SLAB_MOE_CHUNKS_ENV] = "1"
+    if store > 0:
+        environ[SLAB_MOE_STORE_ENV] = str(store)
     tt_dir = str(HERE.parent)
     if tt_dir not in sys.path:
         sys.path.append(tt_dir)
@@ -509,6 +523,10 @@ def entry(argv: list[str]) -> int:
         return 2
     if getattr(ns, "gr_partials", "gather") != "gather" and getattr(ns, "prefill_gr", "demo") != "slab":
         print(f"strata-tt-engine: --gr-partials {ns.gr_partials} needs --prefill-gr slab (it sums our gate's partials)", file=sys.stderr)
+        return 2
+    store = getattr(ns, "prefill_moe_store", 0) or 0
+    if store < 0 or (store and getattr(ns, "prefill_moe", "demo") != "slab"):
+        print(f"strata-tt-engine: --prefill-moe-store {store} is the slab MoE's store: a whole number of KB with --prefill-moe slab", file=sys.stderr)
         return 2
     why = expert_layout_refusal(ns)
     if why:

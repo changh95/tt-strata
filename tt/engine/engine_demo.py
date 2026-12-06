@@ -94,6 +94,13 @@ def prefill_moe_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
         out["prefill_moe_calls"] = str(slab.STATS["calls"])
         out["prefill_moe_forms"] = "/".join(str(r) for r in slab.STATS["forms"]) or "none"
         out["prefill_moe_overflows"] = str(slab.STATS.get("overflows", 0))
+    if entry != "demo":
+        # B'1's L1 contribution store (--prefill-moe-store): its KB a bank, and each form's row tiles in L1 (tt/slab/moe.py STORE_VIEWS,
+        # one per form at its first store: the warm passes fill it before READY)
+        out["prefill_moe_store"] = environ.get("STRATA_SLAB_MOE_STORE_KB") or "off"
+        views = getattr(slab, "STORE_VIEWS", None) if slab is not None else None
+        if views:
+            out["prefill_moe_store_n"] = "/".join(f"{v['rows']}:{v['n']}" for v in sorted(views, key=lambda v: v["rows"]))
     return out
 
 
