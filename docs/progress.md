@@ -662,3 +662,27 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
   checked form for an A/B or as a fallback).
 - **Next:** qsa.slab option 1 (queue216: the selection handed to our QSA kernel as block ids, demo patch 0002) and option 2 (queue217:
   the QSA chunks spread over every core).
+
+## 2026-12-07: tt-lab evaluated on T2 and adopted with a gate; milestone Q-L starts
+
+- **Evaluation** (`docs/tt/ttlab-eval.md`, a6c78d1a; queue237 p3a, queue238 p3c; logs in `probes/p1/ttlab/` of the data directory):
+  - tt-lab 719936ff, built from source, on its own bfp4/bfp8 RTN weights (not a Strata pack), at 1,350 MHz, B=1, greedy.
+  - Prompt 8,338 / 14,567 tok/s on our 1K / 4K ids and about 10,570 HF tok/s on a 26.7K-token code prompt; ours at the P1 close is
+    3,774 / 5,542 / 5,800.
+  - Output 209 / 190 / 185 tok/s without drafting and 231 / 233 / 250 with MTP-4; ours is 156 / 141 / 136.
+  - Hottest chip 61.2 C. No AER at any step. `tt-smi -r` was clean in both directions, and our engine replayed 13/13 records right
+    after.
+- **Owner decisions** (plan Q-L; CLAUDE.md "Goal", d1f6c71a):
+  - Adopt tt-lab as the engine base, with gate A3: the converted Q2_0 pack on tt-lab reaches G7 >= 49/50, Ref A' hard <= 15, the
+    stop line and within 5% of tt-lab's own weights, or we stop and report.
+  - Its source lives in `tt/lab/` (f1a37679).
+  - The expert tier comes before multi-user work.
+- **Phase A:**
+  - A0: the in-tree build and a device check.
+  - A1: a Strata pack to `.ttq` converter.
+  - A2: a C API and `--backend lab` behind our Python engine shell, records replay, and a Ref A' streams harness.
+  - A3: the gate.
+  - A4: serving through Strata's server.
+- **Phase B:** device pulls of pinned host RAM, expert slot tables, a host tier with Strata's policies, the CPU expert lane, and the
+  Coder pack.
+- **Unchanged:** our tt-metal stack serves (`pg-config.txt`) until A4 passes.
