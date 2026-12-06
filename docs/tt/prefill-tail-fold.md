@@ -141,3 +141,19 @@ Speed, chunk + measured costs against fold + measured costs (engine_speed, two r
 - the decode steps (`drafts_offered`, one draft a step) went 300 -> 303 at 1K and 292 -> 297 at 4K, and 296 -> 281 at 32K;
 - the time a step did not move: 1K 11.29 / 11.19 -> 11.24 / 11.32 ms, 4K 12.28 / 12.20 -> 12.18 / 12.22, 32K 12.64 / 12.65 ->
   12.65 / 12.61 (each within 1.1%).
+
+## 6. The records round's first run (queue233, queue234; `probes/p1/loo/`, `probes/p1/loo-det/`)
+
+- The leave-one-out round (`probes/p1/loo/records-loo.sh`) passed its smoke and its speed gate. It stopped at full's records:
+  `--repeat 2` gave 9/13 streams identical. chat, document, refactor and summary differed. These are the four prompts whose plan
+  runs a 512-row slab at P 0 with a real tile of two or more union chunks.
+- loo-det.sh, `--repeat 3` on each config: no-qsasplit 13/13 on both passes; no-tail, no-tsp and full 9/13 then 10/13 on the same
+  four. The first divergences are at tokens 3 .. 75, not 0, and they vary from pass to pass. So the QSA split is the only cause; the
+  fold and tsp are cleared.
+- The defect (prefill3): with fewer union chunks than cores (T < 110: 256- and 512-row slabs at a low P), a tile's merge reads the
+  partial slot of every core in its first .. last range. Idle cores with empty ranges sit inside that range, and their slots are never
+  written. json (/84) and math (/98) repeat because their real tiles hold one chunk each and are never merged.
+- no-costs repeated 13/13, although refactor (s512/433) and summary (s512/220) run the same slab form at P 0 under the demo's table.
+  There the unwritten slots held the same leftovers on every pass: repeatable, not correct. A repeat check does not prove that no
+  never-written memory is read; the fix (prefill3's split v2, with its short-slab check) does.
+- Next: the round again on the fixed split (records-loo.sh as before; a new HEAD means a full rerun).
