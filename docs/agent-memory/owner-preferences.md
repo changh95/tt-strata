@@ -39,3 +39,9 @@
   - Batch > 1 is in scope and CPU expert compute is allowed (CLAUDE.md "Goal" amended).
   - If tt-lab + Strata techniques work, Qwen moves to it too, and the result may go to a new GitHub or HF repo (the owner decides
     visibility and scope later; curated, without internal notes).
+- **Owner decisions, 2026-12-07** (after the tt-lab evaluation, `docs/tt/ttlab-eval.md`; plan Q-L approved):
+  - tt-lab is adopted as the base, with a gate: the converted Strata Q2_0 pack on tt-lab must pass G7, Ref A' and the speed bars
+    (gate A3), or we stop and report ("관문 두고 채택").
+  - Its code lives in this tree (`tt/lab/`) while we develop; a separate repo comes at publish time ("tt-strata 안에").
+  - After the base, the expert tier comes before multi-user work ("expert 계층화 먼저"): it is the DeepSeek and T1 foundation, checked
+    on Qwen against the all-resident result.

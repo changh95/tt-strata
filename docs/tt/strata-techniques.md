@@ -53,7 +53,7 @@ H = high, M = medium, L = low, n/a = does not apply. The section number points t
 | Prompt-path expert streaming (2.8) | n/a | **H** | M-H | prefill touches nearly every expert a chunk |
 | n-gram / Engram host rows, early issue, row cache (3) | M (done today) | M-H | **H** | correctness; host RAM on T1 is unknown |
 | RAM store, copy-in, never a private file pin (2.6) | L | M-H | **H** | where the cold experts live |
-| CPU lane with a cost-model split (2.3, 2.5) | n/a | M (rule) | M-H (rule) | our rules forbid CPU expert compute today |
+| CPU lane with a cost-model split (2.3, 2.5) | n/a | M | M-H | allowed since 2026-12-06 (owner) where measurements choose it |
 | KVA: state-only last layers on cold long prompts (4.3) | M | M | n/a | prompt +12-28%, decode -11% |
 | DSpark drafter (5.2) | n/a | n/a | L (M with the Coder) | verify rows multiply cold reads while most experts are on the host |
 | "Faster" mode, top 5 of 6 (2.9) | n/a | n/a | M | a quality change the owner decides |
@@ -118,7 +118,7 @@ lifts the rule; (4) the RAM store; (5) Engram rows; (6) its KV formats, restore 
 - **Models:** both (it is how Strata runs DeepSeek on one or four consumer cards).
 - **Engine needs:** a device that waits mid-step on flags in memory the host writes, publishes routing to host memory every layer, and
   reads partial sums (~window x 5120 x 4 B a layer).
-- **T2:** **conflicts with our rule "no CPU expert compute"** (`CLAUDE.md:30-31`); the owner decides. The numbers (estimates, settled with
+- **T2:** CPU expert compute is allowed where measurements choose it (owner, 2026-12-06; `CLAUDE.md` "Goal"). The numbers (estimates, settled with
   gdn): at one token Strata's IQ rows are compute-bound, about 2.75-3.3 GB/s of weights a core (Zen 5 Strix Halo, 16 threads: IQ2_XXS 44,
   IQ1_M 36 GB/s; Zen 4, 6 threads: IQ2_XXS 19.7; `src/dsv41/ds4_gg_cpu.cpp:189-192`), so the 9700X's 7-8 cores give ~19-26 GB/s, below
   the ~40 GB/s its DDR5 delivers. A 2.00-set expert averages 8.60 MB: ~0.39 ms on the CPU (IQ1 types slower). With 5,300-5,800 bfp4
@@ -328,7 +328,7 @@ a 2-bit on-device decode beside bfp4 streaming).
 11. **The Engram upload** before layers 1 and 14 (3).
 12. **DeepSeek's KV formats** (FP8 window rings, FP4 compressed rows and index keys) or an exact emulation (4.1).
 13. **The ds4 protocol:** GEN keys `marks= tail= shared= rid=`, DONE's 11 fields (`docs/recon/2026-11-11-models.md:73-75`).
-14. **A runtime expert top-k** (2.9). If the owner allows CPU expert compute: the CPU-lane mailbox with partial sums written back (2.3).
+14. **A runtime expert top-k** (2.9). The CPU-lane mailbox (CPU expert compute allowed, owner 2026-12-06) with partial sums written back (2.3).
 
 ## 8. Strata's model variants, and how they change the techniques
 
@@ -365,7 +365,7 @@ How the variants move the ranking:
 (Coder) resident set from routing traces (CPU).
 **DeepSeek on T2:** (6) four chips reading host memory at once: do the x4 links add up to ~29 GB/s; (7) how much pinned host memory the
 chips can map (pins tried only to 1 GiB; IOMMU addresses below 4 GiB so far); (8) the hit rate of a 35% (full) or 70% (Coder) resident
-set; (9) Strata's CPU lane per expert on this host (only if CPU expert compute is allowed; DDR5 measured ~40 GB/s, so the dot rate
+set; (9) Strata's CPU lane per expert on this host (allowed since 2026-12-06; DDR5 measured ~40 GB/s, so the dot rate
 limits); (10) NVMe
 random reads for Engram rows (Strata warns under 15K rows/s); (11) whether a 2-bit host form can be decoded on Blackhole fast enough
 to halve the link bytes.

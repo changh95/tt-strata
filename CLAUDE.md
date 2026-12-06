@@ -33,6 +33,13 @@ Target hardware (owner, 2026-11-19 and 2026-12-01; `docs/phases.md`). The Galaxy
   offloading across device / host / CPU / SSD, multi-tier KV, prefix reuse, batching), for Qwen3.8-Flash-Next first, then DeepSeek
   V4.1-Flash, after an evaluation of tt-lab on T2. Models are Strata's packs (incl. the expert-pruned Coders), not the original.
   Results are published in our own repo; a new GitHub / HF repo for the new engine is the owner's later call.
+- **tt-lab adopted, with a gate (owner, 2026-12-07; `docs/tt/ttlab-eval.md`):** milestone Q-L builds the new engine in this tree.
+  tt-lab's source is vendored in `tt/lab/` (from 719936ff; our changes are ordinary commits on top), wrapped by a C API and driven by our
+  Python engine shell as `--backend lab` (the process stays `strata-tt-engine`). Phase A: a Strata-pack converter, the shell, and gate A3:
+  the converted Q2_0 pack on tt-lab must reach G7 >= 49/50, Ref A' hard <= 15, the stop line and within 5% of tt-lab's own weights,
+  or we stop and report. Phase B (owner: before multi-user) is the expert tier: device pulls of pinned host RAM, expert slot tables,
+  host fills with Strata's policies, the CPU expert lane, then the Coder pack (256 experts). Phase C (batching, multi-tier KV, prefix
+  reuse) and DeepSeek get their own plans. Our tt-metal stack keeps serving (`pg-config.txt`) until A4 passes.
 - Every model op runs on Blackhole, except that **CPU expert compute is allowed (owner, 2026-12-06)** where measurements choose it (the
   DeepSeek cold-expert CPU lane). The host runs the server and tokenizer, gathers embedding and n-gram rows, and may be a memory tier
   (pinned RAM read by device kernels over PCIe). **Batch > 1 is in scope (owner, 2026-12-06):** several users, batching, multi-tier KV.
@@ -71,6 +78,10 @@ detects it from sysfs. Facts of this host: `PINS.md` ("Host stack, T2").
   The hooks in `.claude/hooks/` block these (best effort; they read command lines, not scripts). Start Claude Code in this repository's
   root so that the hooks load.
 - Large pinned-memory tests (Stage E) go in steps (R3).
+- **tt-lab on the device (owner, 2026-12-06/07):** allowed are its runtime L1 firmware (incl. its ERISC1 firmware), the KMD ioctls it
+  calls (`docs/tt/ttlab-eval.md` §5), MAP_PEER_BAR PCIe peer-to-peer, ARC messages 0x23 (clock ceiling) and 0x34 (clock read), and
+  its DRAM endpoint setting. Run `tt-smi -r` whenever the chips pass between tt-lab and tt-metal, in either direction (queue scripts do
+  it, as `probes/p1/ttlab/ttlab-p3c-runs.sh`). Pins for device pulls use anonymous memory only. The "Never run" list below still holds.
 - **T2 has a broken fan (owner, 2026-12-02):** heat can lower speed. Every device run that measures speed runs under
   `tt/tools/thermal_log.py` (sysfs only): start below 50 C, log temperature, power and AICLK each second, SIGTERM our engine at 85 C or
   on a thermal trip. Report every speed number with its temperature and clock window.

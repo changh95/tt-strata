@@ -109,8 +109,10 @@ Paths:
   - Write: 5.68 GB/s a chip alone, 21.5 GB/s over four chips at once (5.4 a chip).
   - Read: 1.81 GB/s a chip alone, 6.5 over four.
   - A 4-byte MMIO read takes 0.67 µs and a posted write 0.135 µs.
-  - Compare our own measurement of device pulls from pinned host memory: 7.2 GB/s a chip and 17-18.5 GB/s over four links
-    ([host-t2.md](host-t2.md), [host-read.md](host-read.md)). tt-lab has no such path (§6).
+  - Compare our own measurement of device pulls from pinned host memory: 7.2 GB/s from one chip ([host-t2.md](host-t2.md)). Four
+    chips at once were never measured: 28.8 GB/s if the four x4 links add up, 7.2 if they share a limit (host-t2.md:33-34). tt-lab
+    has no such path (§6). Its CPU writes do reach 21.5 GB/s over the four chips at once (above), so the root ports carry at least
+    that much host-to-device traffic together.
 - **Afterwards:**
   - Both `tt-smi -r` came back clean (heartbeat, AICLK 800).
   - No AER line and no counter change at any step.
@@ -239,8 +241,9 @@ place; **firmware** = changes across the three images and the layout.
 
 - **Host data path today:** CPU MMIO only, to and from DRAM through 4 GB write-combining windows (src/tt_backend.cpp:257, :349,
   :625-634, :1167-1186). That gives 5.4-5.7 GB/s a chip in writes and 1.6-1.8 in reads (measured, §2).
-  - For a host expert tier the device pull is the missing piece. We measured 17-18.5 GB/s over four links against 6.5 GB/s of CPU
-    reads and 21.5 GB/s of CPU writes. CPU writes are close to the link rate but cost a host core per stream.
+  - For a host expert tier the device pull is the missing piece. We measured 7.2 GB/s from one chip (four at once: not measured;
+    28.8 GB/s if the links add up) against 6.5 GB/s of CPU reads and 21.5 GB/s of CPU writes over four chips. CPU writes are close
+    to the link rate but cost a host core per stream.
 - **T1 (one p150):** tt-lab is built for four chips. The Qwen engine is tensor-parallel over the four, with collectives on the ERISC1
   ring. A one-chip Qwen with a host expert tier is new layout and firmware work, not a configuration.
 
@@ -360,6 +363,6 @@ Estimates in weeks of the current team, for Qwen on T2; ranges, not commitments.
 - The tokenizer's quality effect (§4) and a converted pack's Ref A' and G7 on tt-lab (§8).
 - Served decode (its server, B=1) at 1,350 MHz on our prompts. §3 says it should match the no-ceiling rows; not measured.
 - The slowdown under the ceiling beyond the clock ratio (§3), if the ceiling is kept.
-- A device pull of pinned anonymous host memory from tt-lab firmware: the rate against our 17-18.5 GB/s, and whether it is safe
-  alongside its P2P traffic.
+- A device pull of pinned anonymous host memory from tt-lab firmware, from one chip and from four at once (the four-link rate has
+  never been measured; one chip pulled 7.2 GB/s through tt-metal), and whether it is safe alongside its P2P traffic.
 - Batch throughput on our prompts (B=2-8) against the README's claims.
