@@ -48,10 +48,11 @@ packed path's records do not hold for it).
 every prefill slab. It computes the demo's index rows bit for bit (slab_check indexer's verdict_bitequal, queue205), so the prompt state
 does not change: the run-config keeps the records of the rest of its combination. The default where the tree has its demo hook
 (tt/patches/p1-slab-indexer) and slabs are on (after its serving round: the records replay, the speed prompts' tokens identical, the
-32K prompt faster, the decode unchanged), else demo. `--prefill-indexer blocks` (docs/tt/prefill-rp3-qsa.md §8; explicit only, until its
-serving round): the same selection in the demo's compact form (block ids, tt/patches/p1-slab-indexer 0002) for tt-strata's QSA kernel,
-without the expansion; the same attention rows bit for bit, so the records too stay the rest of the combination's. It needs
---prefill-qsa slab (refused otherwise, as the engine refuses it).
+32K prompt faster, the decode unchanged), else demo. `--prefill-indexer blocks` (docs/tt/prefill-rp3-qsa.md §8): the
+same selection in the demo's compact form (block ids, tt/patches/p1-slab-indexer 0002) for tt-strata's QSA kernel, without the
+expansion; the same attention rows bit for bit, so the records too stay the rest of the combination's. It needs --prefill-qsa slab
+(refused otherwise, as the engine refuses it). The default instead of slab wherever --prefill-qsa slab is on and the tree has 0002
+(after its device round, queue216: verdict_blocks, the records 13/13, the speed prompts' tokens identical, the 32K prompt faster).
 `--prefill-gdn slab` (P1 RP2b, docs/tt/prefill-rp2b-gdn.md): tt-strata's pre / post_norm programs around the demo's chunk kernel in every
 prefill slab's GDN layers (tt/patches/p1-slab-gdn). They compute the chain's tensors bit for bit (slab_check gdn's verdict_ours_bitequal),
 so the run-config keeps the records of the rest of its combination. The default where the tree has its demo hook and slabs are on
@@ -125,6 +126,15 @@ def indexer_hook_in(tree) -> bool:
         return False
     qsa = Path(tree) / DEMO_QSA_REL
     return qsa.is_file() and "def slab_indexer_hook" in qsa.read_text()
+
+
+def compact_in(tree) -> bool:
+    """The tree's demo has the compact selection (tt/patches/p1-slab-indexer 0002: ttnn/qsa.py SlabSparseBlocks), which
+    --prefill-indexer blocks needs (the engine refuses it otherwise)."""
+    if not tree:
+        return False
+    qsa = Path(tree) / DEMO_QSA_REL
+    return qsa.is_file() and "class SlabSparseBlocks" in qsa.read_text()
 
 
 def pack_records_default(tier: str, data: Path | None = None, decode: str = "demo", prefill_moe: str = "demo",
@@ -283,8 +293,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--prefill-indexer", choices=("demo", "slab", "blocks"), default=None,
                    help="the QSA block selection of the prefill slabs: the demo's or tt-strata's by query rows across the chips (P1 RP3b; "
                         "needs the patched tree with tt/patches/p1-slab-indexer); the same index rows bit for bit, so the records stay "
-                        "those of the rest of the combination; default slab where the tree has the hook and slabs are on, else demo. "
-                        "blocks: tt-strata's in the demo's compact form, block ids for tt-strata's QSA kernel (needs --prefill-qsa slab)")
+                        "those of the rest of the combination. blocks: tt-strata's in the demo's compact form, block ids for tt-strata's QSA kernel "
+                        "(needs --prefill-qsa slab). Default: blocks where the tree has the hook and its 0002, slabs are on and "
+                        "--prefill-qsa is slab; else slab where the tree has the hook and slabs are on; else demo")
     p.add_argument("--prefill-gdn", choices=("demo", "slab"), default=None,
                    help="the GDN body of the prefill slabs between the projections: the demo's chain or tt-strata's pre / post_norm programs "
                         "around the demo's chunk kernel (P1 RP2b, docs/tt/prefill-rp2b-gdn.md; needs the patched tree with "
@@ -359,7 +370,10 @@ def main(argv: list[str] | None = None) -> int:
         ns.gr_partials = ns.gr_partials or (pick[2] if pick and pick[1] == ns.prefill_gr else "gather")
     if ns.prefill_indexer is None:            # bit-equal to the demo's selection: the default wherever it can run, no records of its own
         slabs_on = getattr(ns, "prefill_slab", "default") is not None
-        ns.prefill_indexer = "slab" if slabs_on and indexer_hook_in(ns.tt_metal) else "demo"
+        hooked = slabs_on and indexer_hook_in(ns.tt_metal)
+        # with our QSA kernel and the tree's compact form the selection reaches it as block ids (queue216: bit-equal, the same records)
+        blocks = hooked and ns.prefill_qsa == "slab" and compact_in(ns.tt_metal)
+        ns.prefill_indexer = "blocks" if blocks else "slab" if hooked else "demo"
     if ns.prefill_gdn is None:                # bit-equal to the demo's chain: the default wherever it can run, no records of its own
         slabs_on = getattr(ns, "prefill_slab", "default") is not None
         ns.prefill_gdn = "slab" if slabs_on and gdn_hook_in(ns.tt_metal) else "demo"

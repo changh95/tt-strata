@@ -264,3 +264,39 @@ def test_the_run_config_takes_the_split_with_its_own_records_only(tmp_path, monk
         M.main([*base, "--qsa-split", "on", "--prefill-qsa", "demo"])
     with pytest.raises(SystemExit, match="--prefill-qsa slab"):
         M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048", qsa_split="on")
+
+
+def test_the_run_config_defaults_to_block_ids_with_our_qsa_and_the_compact_form(tmp_path, monkeypatch):
+    """--prefill-indexer's default (queue216): blocks where our QSA serves and the tree has p1-slab-indexer 0002; slab where only the
+    hook is there or the QSA is the demo's; an explicit choice is kept; the records stay the combination's (bit-equal)."""
+    tree = tmp_path / "tt-metal-p1"
+    (tree / "ttnn" / "ttnn").mkdir(parents=True)
+    (tree / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (tree / "python_env").mkdir()
+    qsa_py = tree / M.DEMO_QSA_REL
+    qsa_py.parent.mkdir(parents=True)
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", tree)
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    monkeypatch.setattr(M, "DATA", tmp_path)
+    (tmp_path / "ref").mkdir()
+    qsa_rec = tmp_path / "ref" / "pack-q2_0-resident-mtp-slabmoe-slabqsa-greedy-records.jsonl"
+    for name in ("pack-q2_0-resident-mtp-slabmoe-greedy-records.jsonl", qsa_rec.name):
+        (tmp_path / "ref" / name).write_text("{}\n")
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", str(pack), "--cache-root", str(tmp_path / "c"),
+            "--log", str(tmp_path / "l" / "e.log"), "--out", str(out), "--decode", "resident-mtp", "--fabric", "line"]
+
+    def args(extra=()):
+        M.main([*base, *extra])
+        a = json.loads(out.read_text())["args"]
+        return (a[a.index("--prefill-indexer") + 1] if "--prefill-indexer" in a else None), a
+    qsa_py.write_text("def slab_qsa_hook(environ):\n    pass\n\n\ndef slab_indexer_hook(environ):\n    pass\n")
+    assert args()[0] == "slab"                                           # the hook without 0002: index rows
+    qsa_py.write_text(qsa_py.read_text() + "\n\nclass SlabSparseBlocks:\n    pass\n")
+    sel, a = args()
+    assert sel == "blocks" and a[a.index("--prefill-qsa") + 1] == "slab" and a[a.index("--replay-records") + 1] == str(qsa_rec)
+    assert a[a.index("--replay-gate") + 1] == "require"                  # the same records as with index rows: bit-equal
+    assert args(["--prefill-indexer", "slab"])[0] == "slab" and args(["--prefill-indexer", "demo"])[0] is None
+    assert args(["--prefill-qsa", "demo"])[0] == "slab"                  # the demo's QSA reads index rows
+    assert M.compact_in(tree) and not M.compact_in(None) and not M.compact_in(tmp_path / "nowhere")
