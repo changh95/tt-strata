@@ -143,3 +143,54 @@ With A1 and C2, after the driver goes from 76-81 ms to about 21-31 ms. With B an
 Before any of these, the next cost run should also time the reset, using `decode_profile --time-handoff` wrappers on
 `chain.reset_and_seed` and on `ttnn.from_torch` during the start. Then the 15 ms and the 32 ms are measured directly, not
 inferred.
+
+## 5. A1 measured; C2's failure semantics
+
+**A1 on the device** (queue218, committed 30f14b47; decode_profile --time-handoff, the median over 6 prompts):
+- `r.start`: 62.3 -> 17.2 ms;
+- `from_torch` (18 calls): about 28 -> 1.2 ms;
+- `images_from_demo`: 17-18 -> 3-4 ms;
+- after the driver: 77-82 -> 33-38 ms;
+- the demo's reset before the driver (`demo_reset`, measured now): about 15 ms, unchanged.
+
+engine_speed: the prompt at 1K went from 2,417 to 2,714 tok/s (TTFT 0.414 -> 0.369 s), at 4K +5.2%. The tokens were identical, the decode
+within its spread, and the L1 report identical.
+
+**C2: the demo session's reset after the request** (`RESIDENT_RESET=after`, the default with demo patch p1-prefill-levers 0017; `before`
+keeps today's order; a tree without 0017 runs before, and the INFO pair `resident_reset` says which runs).
+- **The state a prefill must start from:**
+  - position 0 and the seed token row;
+  - every GDN, conv and PLE buffer zero;
+  - the QSA staging tile and raw-key rings zero.
+  Everything that ran since a reset breaks it: the prefill (its commits), the resident (it writes the demo's QSA raw-key rings and KV rows
+  in place), and the demo's own decode.
+- **The flag (patch 0017):** `Qwen38ChatSession.at_reset` turns True when `reset()` finishes; a reset that raises leaves it False. It turns
+  False as soon as a request entry (`prefill_external`, `complete`, `teacher_force`) runs anything. `prefill_external(reuse_reset=True)`
+  skips its reset only while it holds and the device position reads 0. The position check is a backstop for chain work that advances it
+  outside those entries.
+- **The flow (engine_resident.ResidentFlow):** every request that returns leaves the session's reset pending, after the resident's stop
+  and reset. The protocol layer runs it after the request's DONE line (engine_protocol `_after_request` -> the backend's `after_request`
+  -> `finish_request`), so no request's end-to-end time includes it. A run that still finds it pending (no DONE in between: the
+  start-up replay, an in-process tool) runs it before its own clock starts, unless the session was reset since. A request that raises
+  leaves nothing pending; a pending reset that raises is fatal (the engine ends: the device state is unknown).
+
+| the request | the session after it | the next prefill_external |
+|---|---|---|
+| finished (stop, length) | reset | skips its reset |
+| cancelled at a prefill event | reset (the partial prompt dropped) | skips |
+| cancelled in the teacher forcing (a short prompt) | reset | skips |
+| cancelled in the decode | reset | skips |
+| raised (the prefill, the hand-off, a step) | as it failed, `at_reset` False; `unclean`: the backend closes without the release work | resets itself, if the session serves again (the MoE-overflow recovery resets it) |
+| its pending reset raised (after its DONE) | `at_reset` False; `unclean`, the engine ends | resets itself, in a new engine |
+| a sampled request on the demo's own decode in between | `complete` cleared `at_reset` | resets itself |
+| the start-up replay (no DONE) | the next record's run resets first; engine_demo resets after the last | the first served request skips |
+
+- **What the rule asks of other code:** device work on the chain outside the session's request entries must reset the session again, or
+  clear `session.at_reset`, before the next flow request. That covers a tool's own replays into the demo's state, and the resident's
+  steps outside the flow. The resident's build warm-up runs before the start-up replay, and the replay's resets come first.
+- **The cost moves, it does not go:** the reset (about 15 ms: 215 eager ops, §2.4) runs after the request's DONE. Neither the response's
+  end nor the next request's TTFT waits for it; a request that arrives while it runs waits for the rest.
+- **Tests:**
+  - tests/test_engine_resident_reset.py checks each row of the table on fakes that model patch 0017;
+  - the demo's tests/test_prefill_external_reuse_reset_no_device.py checks the flag and the skip;
+  - c2-device.sh checks the device: the serving records, then decode_profile and engine_speed with `before` against `after`.

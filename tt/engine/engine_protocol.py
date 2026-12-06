@@ -336,6 +336,20 @@ class Engine:
         decode_ms = (t_last - t_first) * 1000.0
         # DONE <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>  (9 tokens: the server reads all of them)
         self.writer.send(f"DONE {act.tokens} {len(req.ids)} {prompt_ms:.1f} {decode_ms:.1f} {finish} {int(result.drafts_accepted)} {int(result.drafts_offered)} {result.reused or reused}")
+        self._after_request()
+
+    def _after_request(self) -> None:
+        """the work a request leaves for after its DONE (the backend's after_request, if it has one: the resident flow's reset of the demo
+        session, C2), so no request's end-to-end time includes it. A failure there leaves the device state unknown: fatal."""
+        after = getattr(self.backend, "after_request", None)
+        if after is None:
+            return
+        try:
+            after()
+        except BaseException as e:                                # noqa: BLE001 - the device state is unknown
+            traceback.print_exc(file=sys.stderr)
+            self.log(f"after the request: {type(e).__name__}: {str(e)[:200]}")
+            raise _Fatal() from e
 
     # ---- commands between requests that this engine does not support
     def _control(self, line: str) -> None:

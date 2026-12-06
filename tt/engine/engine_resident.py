@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import inspect
 import os
 import sys
 import time
@@ -267,15 +268,60 @@ class FlowResult:
     drafts: tuple[int, int] | None = None   # resident-mtp: (accepted, offered) drafts
 
 
+RESET_MODES = ("after", "before")
+
+
+def reset_mode(environ=os.environ) -> str:
+    """RESIDENT_RESET (docs/tt/resident-handoff-cost.md C2): "after" (the default) resets the demo's session at the end of each resident request
+    and lets the next prefill_external skip its own reset; "before" keeps the reset inside prefill_external (the A/B's base)"""
+    mode = environ.get("RESIDENT_RESET", "after")
+    if mode not in RESET_MODES:
+        raise ValueError(f"RESIDENT_RESET={mode}: after or before")
+    return mode
+
+
 class ResidentFlow:
     """prefill_external -> the resident's start (the R6 hand-off) -> its decode loop -> stop and reset (docs/tt/resident-r6-handoff.md 8.4).
 
     `unclean` turns True when the device state is unknown (any failure after the device was touched): the backend then closes without the
-    release work, as after a poisoned session."""
+    release work, as after a poisoned session.
 
-    def __init__(self, session, resident, *, vocab: int, log: Callable[[str], None] = lambda m: None, clock=time.monotonic):
+    The demo session's reset (C2, docs/tt/resident-handoff-cost.md §5): with RESIDENT_RESET=after and a session whose prefill_external takes
+    `reuse_reset` (demo patch p1-prefill-levers 0017), every request that returns leaves the session's reset pending — after the resident's
+    stop and reset, also when it was cancelled in the prefill, in the teacher forcing or in the decode — and `finish_request` runs it once
+    the request's DONE is out (the protocol layer calls the backend's after_request, engine_protocol.py), so no request's end-to-end time
+    includes it. A run that finds it still pending (no DONE in between: the start-up replay, an in-process tool) runs it before its own
+    clock starts, unless the session was reset since (`at_reset`). Then prefill_external(reuse_reset=True) skips its reset while the session
+    is still where that one left it. A request that raises leaves nothing pending (the device state is unknown: `unclean`); a reset that
+    raises is fatal. `reset_mode` says which order runs."""
+
+    def __init__(self, session, resident, *, vocab: int, log: Callable[[str], None] = lambda m: None, clock=time.monotonic,
+                 reset: str | None = None):
         self.session, self.resident, self.vocab, self.log, self.clock = session, resident, vocab, log, clock
         self.unclean = False
+        want = reset_mode() if reset is None else reset
+        if want not in RESET_MODES:
+            raise ValueError(f"reset={want}: after or before")
+        try:
+            takes = "reuse_reset" in inspect.signature(session.prefill_external).parameters
+        except (TypeError, ValueError):
+            takes = False
+        self.reset_after = want == "after" and takes
+        self.reset_mode = "after" if self.reset_after else ("before" if takes or want == "before" else "before (demo patch 0017 missing)")
+        self.reset_pending = False
+
+    def finish_request(self) -> None:
+        """after the request's DONE (the backend's after_request): the session's reset a request left pending (RESIDENT_RESET=after). A reset
+        that raises leaves the device state unknown: `unclean`, and the error goes on (the protocol layer ends the engine)."""
+        if not self.reset_pending:
+            return
+        self.reset_pending = False
+        try:
+            if not getattr(self.session, "at_reset", False):        # (reset since by someone else: nothing ran after it)
+                self.session.reset()
+        except BaseException:
+            self.unclean = True
+            raise
 
     def run(self, ids: Sequence[int], max_new: int, *, stop_ids: Sequence[int], on_token: Callable[[int], None],
             should_stop: Callable[[], str | None], sampling=None, on_progress: Callable[[int, int], None] | None = None) -> FlowResult:
@@ -284,6 +330,7 @@ class ResidentFlow:
             raise ValueError("the prompt needs at least one token")
         max_new = self.session.require_budget(len(ids), max_new)      # a ValueError before any device work: the request is refused
         stops = frozenset(int(t) for t in stop_ids)
+        self.finish_request()                                          # (a reset still pending: no DONE came in between)
         t0 = self.clock()
         try:
             return self._run(ids, max_new, stops, on_token, should_stop, sampling, on_progress, t0)
@@ -295,10 +342,11 @@ class ResidentFlow:
 
     def _run(self, ids, max_new, stops, on_token, should_stop, sampling, on_progress, t0) -> FlowResult:
         s, r = self.session, self.resident
-        prefill = s.prefill_external(ids, should_stop)
+        prefill = s.prefill_external(ids, should_stop, reuse_reset=True) if self.reset_after else s.prefill_external(ids, should_stop)
         forced = 0
         if prefill is not None and prefill.stopped:
             t1 = self.clock()
+            self._reset_session()
             return FlowResult([], "cancel", None, int(prefill.position), "chunked", 0, t1 - t0, 0.0, prefill)
         if prefill is not None:
             P = int(prefill.position)
@@ -313,6 +361,7 @@ class ResidentFlow:
                     r.stop()
                     r.reset()
                     t1 = self.clock()
+                    self._reset_session()
                     return FlowResult([], "cancel", None, i - 1, "teacher_forced", forced, t1 - t0, 0.0)
                 r.step(force=t)
                 forced += 1
@@ -344,7 +393,14 @@ class ResidentFlow:
         t2 = self.clock()
         drafts = tuple(r.spec_counts()) if hasattr(r, "spec_counts") else None
         r.reset()
+        self._reset_session()
         return FlowResult(out, finish, stop_token, P, mode, forced, t1 - t0, t2 - t1, prefill, drafts)
+
+    def _reset_session(self) -> None:
+        """RESIDENT_RESET=after: the demo session's reset becomes pending, last in every request that returns (the resident may have written the
+        demo's QSA rings in place, and the prefill left its state at the prompt's end); finish_request runs it after the DONE"""
+        if self.reset_after:
+            self.reset_pending = True
 
 
 def completion(fr: FlowResult, prompt_tokens: int):

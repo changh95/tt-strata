@@ -313,6 +313,17 @@ class DemoBackend:
             return GenResult("stop", stop_token=r.stop_token, **drafts)
         return GenResult(r.finish, **drafts)
 
+    def after_request(self) -> None:
+        """the work a request leaves for after its DONE (engine_protocol calls it): the resident flow's reset of the demo session (C2,
+        RESIDENT_RESET=after). A failure leaves the engine unclean and goes on (fatal there)."""
+        if self.flow is None:
+            return
+        try:
+            self.flow.finish_request()
+        except BaseException:
+            self._unclean = True
+            raise
+
     def _recover_from_overflow(self, error: BaseException) -> None:
         """A slab MoE dispatch overflow is found after the prefill, before any token: the device ran every program to its end, only this
         prompt's state is wrong. The demo marked the session poisoned (any error does); it is reset to position 0 and serves the next
@@ -475,6 +486,9 @@ class DeviceRuntime:
         if resident_cls is not None:
             info.update(engine_resident.info_pairs(getattr(ns, "resident_kcb_kb", None) or engine_resident.default_kcb_kb(mode), os.environ,
                                                    getattr(built["resident"], "info", None), decode=mode))
+            if flow is not None:  # (C2: where the demo session's reset runs, RESIDENT_RESET)
+                info["resident_reset"] = flow.reset_mode
+                log(f"resident: the demo session's reset runs {flow.reset_mode} the request (RESIDENT_RESET; docs/tt/resident-handoff-cost.md C2)")
         return _Opened(session, close, info, replay, flow=flow, resident=built.get("resident"))
 
     @staticmethod

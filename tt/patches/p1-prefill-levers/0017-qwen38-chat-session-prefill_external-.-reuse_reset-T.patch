@@ -1,0 +1,222 @@
+From 8d1c5dab84a799aae04ca8a4c1cfea31fd5064ef Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 12:05:31 +0900
+Subject: [PATCH] qwen38 chat session: prefill_external(..., reuse_reset=True)
+ skips a reset nothing ran after, opt-in
+
+An external decode (the resident, tt-strata docs/tt/resident-handoff-cost.md C2) can reset the session at the end of
+each request, in its idle time; prefill_external(token_ids, reuse_reset=True) then skips its own reset (about 15 ms on
+T2: one eager op per state buffer) while the session is still where that reset left it. Qwen38ChatSession.at_reset
+turns True when reset() finishes (a failed reset leaves it False) and False when a request entry (prefill_external,
+complete, teacher_force) runs anything; the skip also needs the device position to read 0. Work run on the chain
+outside those entries must reset again or clear at_reset. The default (reuse_reset=False) resets as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../qwen38_flash_next/docs/PREFILL.md         |  7 ++
+ ..._prefill_external_reuse_reset_no_device.py | 90 +++++++++++++++++++
+ .../tools/qwen38_chat_session.py              | 21 ++++-
+ 3 files changed, 116 insertions(+), 2 deletions(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_reuse_reset_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+index 7e36105..ac41c07 100644
+--- a/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
++++ b/models/demos/blackhole/qwen38_flash_next/docs/PREFILL.md
+@@ -101,6 +101,13 @@ written in place. Nothing is reset; B must be a multiple of 32 with at least 16
+ one (shorter extensions stay on the external decode), and the chunks seed their carry from the generic state as after
+ any decode, then prefill `token_ids[B:-1]` and end at the drain as above.
+ 
++`prefill_external(token_ids, reuse_reset=True)` (a new prompt) skips the reset when the session is still where its last
++`reset()` left it: `at_reset` turns True when a reset finishes and False when a request entry (`prefill_external`,
++`complete`, `teacher_force`) runs anything, and the device position must read 0. An external decode that resets the
++session at the end of each request, in its idle time, thereby takes the reset (about 15 ms on T2: one eager op per state
++buffer) out of the next request's time to first token. Work run on the chain outside those entries must reset the session
++again (or clear `at_reset`) before such a call. The default (`reuse_reset=False`) resets as before.
++
+ ## Scored-block buckets (long allocated contexts)
+ 
+ The QSA indexer scores every allocated compressed block: a prompt of any length on a 262,144-token build pays for
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_reuse_reset_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_reuse_reset_no_device.py
+new file mode 100644
+index 0000000..9047581
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_prefill_external_reuse_reset_no_device.py
+@@ -0,0 +1,90 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""``prefill_external(..., reuse_reset=True)`` without a device: it skips the reset only while the session is still where its
++last ``reset()`` left it (``at_reset``, the device position 0), and every request entry clears that."""
++
++from __future__ import annotations
++
++from types import SimpleNamespace
++
++import pytest
++
++from models.demos.blackhole.qwen38_flash_next.tools import qwen38_chat_session as session_module
++
++
++def _session(monkeypatch, log, position=0, fail_reset=False):
++    monkeypatch.setenv("QWEN38_PREFILL_HANDOFF", "external")
++    chain = SimpleNamespace(external_handoff=None, position=lambda: log.append("position") or position)
++
++    def reset_and_seed(token):
++        log.append("reset_and_seed")
++        if fail_reset:
++            raise RuntimeError("device")
++
++    chain.reset_and_seed = reset_and_seed
++    session = object.__new__(session_module.Qwen38ChatSession)
++    session.chain = chain
++    session.poisoned = False
++    session.at_reset = False
++    session.context_limit = 32704
++    session.chunk_prefill_rows = lambda count: count
++
++    def chunked(token_ids, following, should_stop, vision=None, *, handoff="demo", **kwargs):
++        log.append("chunked")
++        return SimpleNamespace(position=len(token_ids))
++
++    session._prefill_chunked = chunked
++    return session
++
++
++def test_a_reset_sets_at_reset_and_a_failed_one_leaves_it_clear(monkeypatch) -> None:
++    log = []
++    session = _session(monkeypatch, log)
++    session.reset()
++    assert session.at_reset and log == ["reset_and_seed"]
++    failing = _session(monkeypatch, [], fail_reset=True)
++    failing.at_reset = True
++    with pytest.raises(RuntimeError):  # allow-pytest.raises: pure contract test
++        failing.reset()
++    assert not failing.at_reset
++
++
++def test_reuse_reset_skips_only_a_reset_nothing_ran_after(monkeypatch) -> None:
++    log = []
++    session = _session(monkeypatch, log)
++    tokens = list(range(500, 600))
++    session.reset()
++    log.clear()
++    session.prefill_external(tokens, reuse_reset=True)  # at the reset state: no second reset
++    assert log == ["position", "chunked"] and not session.at_reset
++    log.clear()
++    session.prefill_external(tokens, reuse_reset=True)  # the last request ran: it resets
++    assert log == ["reset_and_seed", "chunked"] and not session.at_reset
++    log.clear()
++    session.reset()
++    log.clear()
++    session.prefill_external(tokens)  # the default resets whatever at_reset says
++    assert log == ["reset_and_seed", "chunked"]
++
++
++def test_reuse_reset_resets_when_the_device_position_moved(monkeypatch) -> None:
++    log = []
++    session = _session(monkeypatch, log, position=32)  # work ran on the chain outside the session's entries
++    session.reset()
++    log.clear()
++    session.prefill_external(list(range(500, 600)), reuse_reset=True)
++    assert log == ["position", "reset_and_seed", "chunked"]
++
++
++def test_a_short_prompt_and_an_extension_clear_at_reset(monkeypatch) -> None:
++    log = []
++    session = _session(monkeypatch, log)
++    session.reset()
++    assert session.prefill_external(list(range(10)), reuse_reset=True) is None  # too short: the external decode forces it
++    assert not session.at_reset
++    session.reset()
++    session.committed, session.snapshot = [], None
++    with pytest.raises(session_module.Qwen38ChatRequestError):  # allow-pytest.raises: pure contract test
++        session.prefill_external(list(range(100)), extend_from=33)  # refused before the device: at_reset stays
++    assert session.at_reset
+diff --git a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+index eee4711..cf40fcd 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
++++ b/models/demos/blackhole/qwen38_flash_next/tools/qwen38_chat_session.py
+@@ -832,6 +832,9 @@ class Qwen38ChatSession:
+         self.device_accept_records: list[dict[str, Any]] = []
+         self.last_tokens_per_second: float | None = None
+         self.poisoned = False
++        # True from a reset() that finished until the next request entry (prefill_external, complete, teacher_force) runs
++        # anything: prefill_external(reuse_reset=True) then need not reset again
++        self.at_reset = False
+         self._mtp_run: Qwen38MTPPassRun | None = None  # the pass loop's last pass until complete() settles it
+ 
+     # -- request rendering -------------------------------------------------------------------
+@@ -1341,6 +1344,7 @@ class Qwen38ChatSession:
+         """Position 0 and position-zero state at the captured addresses. The snapshot record is dropped too: the next
+         prefill rewrites the caches below its position, which the snapshot does not copy."""
+ 
++        self.at_reset = False  # (a reset that fails leaves it False)
+         self.chain.reset_and_seed(SEED_TOKEN_ID)
+         self.committed = []
+         self.snapshot = None
+@@ -1349,6 +1353,7 @@ class Qwen38ChatSession:
+         self.row_unconsumed = False
+         self.row_token = None
+         self.committed_vision = ()
++        self.at_reset = True
+ 
+     def prefill_external(
+         self,
+@@ -1357,6 +1362,7 @@ class Qwen38ChatSession:
+         *,
+         extend_from: int | None = None,
+         ple_context: tuple[int, int] | None = None,
++        reuse_reset: bool = False,
+     ) -> Qwen38PrefillResult | None:
+         """R6 (``QWEN38_PREFILL_HANDOFF=external``): chunk-prefill all but the last prompt token and end at the drain
+         without the demo's hand-off, for an external decode (the resident engine) to take the state over.
+@@ -1377,7 +1383,13 @@ class Qwen38ChatSession:
+         decode) and below the prompt's last token; ``ple_context`` is the n-gram context after the B tokens. Nothing is
+         reset: the chunks seed their carry from the generic state as after any decode (``reset_chunk_state_inplace`` or
+         the traced seed), and prefill ``token_ids[B:-1]``. An extension too short for the chunked prefill is refused:
+-        the external decode teacher-forces it instead, with no state handed back."""
++        the external decode teacher-forces it instead, with no state handed back.
++
++        ``reuse_reset`` (a new prompt only): skip the reset when the session is still at the state its last ``reset()``
++        left (``at_reset``: set when a reset finishes, cleared when any request entry runs) and the device position reads 0,
++        so an external decode that resets the session after each request (in its idle time) takes the reset out of the next
++        request's time to first token. Anything that runs device work on the chain outside the session's request entries
++        must reset the session again (or clear ``at_reset``) before such a call."""
+ 
+         if prefill_handoff_mode() != "external":
+             raise Qwen38ChatRequestError("prefill_external needs QWEN38_PREFILL_HANDOFF=external")
+@@ -1421,10 +1433,13 @@ class Qwen38ChatSession:
+             raise Qwen38ChatChainError("session is poisoned by an earlier device failure")
+         try:
+             if extend_from is None:
+-                self.reset()
++                if not (reuse_reset and self.at_reset and self.chain.position() == 0):
++                    self.reset()
++                self.at_reset = False
+                 if self.chunk_prefill_rows(len(token_ids) - 1) < CHUNK_PREFILL_MIN_ROWS:
+                     return None
+             else:
++                self.at_reset = False
+                 # The caller put the decode state back at B (the docstring): the chain may run a chunk on it again.
+                 position = self.chain.position()
+                 if position != extend_from:
+@@ -1577,6 +1592,7 @@ class Qwen38ChatSession:
+                 self._restore_prompt_snapshot()
+             elif reuse == "reset":
+                 self.reset()  # drops the snapshot record too: the caches below its position are rewritten from row 0
++            self.at_reset = False
+             # The snapshot stays valid until a prefill reaching its last token replaces it or a reset drops it, so a
+             # stopped extension leaves the earlier one restorable.
+             suffix = token_ids[common:]
+@@ -1782,6 +1798,7 @@ class Qwen38ChatSession:
+             )  # the device sampler under the greedy flag: TAIL's token row is the argmax
+         try:
+             self.reset()
++            self.at_reset = False
+             next_wanted = 0  # wanted[next_wanted] is the first wanted position at or after the committed length
+             while len(self.committed) < len(token_ids):
+                 index = len(self.committed)
+-- 
+2.43.0
+
