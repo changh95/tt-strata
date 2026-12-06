@@ -4,8 +4,8 @@ any kernel of ours.
 The engine opens in this process with the serving config's args and the GDN slab methods wrapped by the tap (tt/slab/gdn_tap.py, no
 demo patch) for the --gdn-layers backbone GDN layers. Two requests, as `gr` and `qsa`: `p0`, a --p0-tokens cut of --p0-prompt-name (one
 full-form 2048-row slab, P 0 or 512 by the driver's plan) and `last`, --prompt-name (the far slab; in serving a padded one). Before each
-request the tap's stamps are zeroed; after it, each (layer, form) whose stamp says this request refreshed it is read (about 52 MB a chip) and analyzed on the
-CPU (tt/slab/gdn_stats.py), per chip: the demo's q, k, v, beta, g (the chunk kernel's inputs), o and the final state (its outputs) and
+request the tap's stamps are zeroed; after it, each (layer, form) whose stamp says this request refreshed it is read (about 52 MB a
+chip) and analyzed on the CPU (tt/slab/gdn_stats.py), per chip: the demo's q, k, v, beta, g (the chunk kernel's inputs), o and the final state (its outputs) and
 the gated rows against the float64 oracle on the demo's own projection, history, state and weights; the next history against its
 exact rows (A - 3 .. A - 1 of q | k | v, A the committed rows); the committed state equal to the chunk kernel's final state.
 
@@ -18,6 +18,9 @@ by their contract, device-tested at 32 and 128 rows only, tests/test_gdn_rows_de
 - post_cast + post_norm on the tapped chunk output o, with the chain's z sigmoid and with pre's: the gated rows against the demo's,
   the history tile against the demo's (the full form: post takes the last tile row; the padded one is expected to differ);
 - every output twice (the second run bit-equal to the first), then pre, post_cast and post_norm each timed in a trace (`reps` calls).
+With --gdn-ours (step 3): our programs (tt/slab/gdn.py: pre, the demo's post_cast, post_norm) on the same tensors, bit for bit
+against the chain on every row of both forms (q, k, v, beta, g, the z sigmoid against the chain's own ops, gated, the next history),
+twice, then timed (--gdn-b-columns: pre's group B columns).
 All of it is built first in the engine's warm passes (gdn_tap.WARM, before the captures; incident 2026-12-05): a (layer, form) not
 warmed is not run. Every device step is bounded by the watchdog (slab_check.bounded: exit 4 naming the step).
 """
@@ -32,6 +35,14 @@ import slab_check as S
 PKG = S.PKG
 FUSED: dict = {}                # rows -> the fused programs' shared output buffers (allocated in the first warm, freed at the end)
 SLAB_GDN_LAYERS = 36            # a slab's GDN layers (12 x 3)
+
+
+def describe_error(e: Exception) -> dict:
+    """An exception for the report: its type and head, and, for a JIT build failure (tt_metal/jit_build/build.cpp:139-157: "<target>
+    build failed. Log: <the compiler's log>"), the compiler's error lines, which name the kernel file and line."""
+    text = str(e)
+    errors = [line.strip() for line in text.splitlines() if "error" in line.lower() or "note:" in line][:40]
+    return {"type": type(e).__name__, "head": text[:600], **({"compiler_errors": errors} if errors else {})}
 
 
 def gdn_layers(spec: str) -> list:
@@ -182,9 +193,9 @@ def warm_fused(ttnn, gdn, key, entry: dict, log) -> dict:
                 call()
                 ttnn.synchronize_device(mesh)
                 out[f"{name}_first_s"] = round(time.monotonic() - t0, 2)
-    except Exception as e:                                       # noqa: BLE001  (e.g. a CB clash: reported, the engine starts)
-        out["error"] = f"{type(e).__name__}: {str(e)[:400]}"
-        log(f"gdn fused warm {tag}: {out['error']}")
+    except Exception as e:                                       # noqa: BLE001  (a compile error or a CB clash: reported, the engine starts)
+        out["error"] = describe_error(e)
+        log(f"gdn fused warm {tag}: {type(e).__name__}: {e}")      # (the whole text: a build failure carries the compiler's log)
     return out
 
 
@@ -271,6 +282,137 @@ def time_fused(ttnn, mesh, entry: dict, f: dict, rows: int, reps: int, log, guar
     return out
 
 
+# ------------------------------------------------------------------------------------------------ ours (tt/slab/gdn.py, RP2b step 3)
+
+OURS: dict = {}                 # rows -> our programs' output buffers (allocated in the first warm, freed at the end)
+
+
+def _ours_buffers(ttnn, mesh, rows: int) -> dict:
+    """Our programs' outputs for `rows` rows in the rows state's shapes (shared by every layer and form; allocated in the first warm)."""
+    if rows not in OURS:
+        from slab import gdn as GD
+        fp = GD._mods()[0]
+        bf16, fp32, tile = ttnn.bfloat16, ttnn.float32, ttnn.TILE_LAYOUT
+        OURS[rows] = {"q": fp.allocate((1, 1, rows, GD.QK_WIDTH), bf16, tile, mesh), "k": fp.allocate((1, 1, rows, GD.QK_WIDTH), bf16, tile, mesh),
+                      "v": fp.allocate((1, 1, rows, GD.VALUE_WIDTH), bf16, tile, mesh),
+                      "beta": fp.allocate((1, 1, rows, GD.HEADS), fp32, tile, mesh), "g": fp.allocate((1, 1, rows, GD.HEADS), fp32, tile, mesh),
+                      "sig": fp.allocate((1, 1, rows, GD.VALUE_WIDTH), bf16, tile, mesh),
+                      "o16": fp.allocate((GD.HEADS, rows, GD.HEAD_DIM), bf16, tile, mesh),
+                      "gated": fp.allocate((1, 1, rows, GD.VALUE_WIDTH), bf16, tile, mesh),
+                      "hist": fp.allocate((1, 1, GD.TILE, GD.QKV_WIDTH), bf16, tile, mesh),
+                      "post_scalars": GD._mods()[2].scalar_tensor(mesh)}
+    return OURS[rows]
+
+
+def run_ours_pre(entry: dict, f: dict, rows: int):
+    from slab import gdn as GD
+    b = OURS[rows]
+    return GD.run_pre(entry["projected"], entry["hist_in"], entry["gdn"].weights.conv_taps, *f["constants"], b["q"], b["k"], b["v"],
+                      b["beta"], b["g"], b["sig"], entry.get("mask"), group_b_columns=f.get("b_columns"))
+
+
+def run_ours_post(entry: dict, rows: int, sig):
+    """The demo's post_cast (unchanged) and our post_norm on the tapped chunk output o, with `sig`."""
+    from slab import gdn as GD
+    b = OURS[rows]
+    GD._mods()[2].post_cast(entry["o"], b["o16"])
+    return GD.run_post_norm(b["o16"], sig, entry["gdn"].weights.norm, b["post_scalars"], entry["projected"], b["gated"], b["hist"],
+                            entry.get("mask"))
+
+
+def warm_ours(ttnn, gdn, key, entry: dict, log, b_columns=None) -> dict:
+    """gdn_tap.WARM for --gdn-ours, once per (layer, form): the layer's constants (tt/slab/gdn.upload_constants), our buffers, and
+    our pre, the chain's z sigmoid, post_cast and our post_norm once on the first tapped slab, each synchronized and bounded."""
+    from slab import gdn as GD
+    mesh = gdn.mesh_device
+    rows = int(entry["projected"].shape[-2])
+    tag = f"{key[0]}:{key[1]}"
+    out: dict = {"rows": rows, "b_columns": b_columns}
+    try:
+        with S.bounded(f"our GDN programs' warm run ({tag})", S.STEP_BUDGET_S, log):
+            out["constants"] = GD.upload_constants(mesh, gdn.weights.dt_bias, gdn.weights.neg_exp_A)
+            _ours_buffers(ttnn, mesh, rows)
+            steps = (("pre", lambda: run_ours_pre(entry, out, rows)),
+                     ("chain sigmoid", lambda: ttnn.deallocate(chain_sigmoid(ttnn, entry["projected"]))),
+                     ("post", lambda: run_ours_post(entry, rows, OURS[rows]["sig"])))
+            for name, call in steps:
+                t0 = time.monotonic()
+                call()
+                ttnn.synchronize_device(mesh)
+                out[f"{name}_first_s"] = round(time.monotonic() - t0, 2)
+    except Exception as e:                                       # noqa: BLE001  (a compile error or a CB clash: reported, the engine starts)
+        out["error"] = describe_error(e)
+        log(f"gdn ours warm {tag}: {type(e).__name__}: {e}")      # (the whole text: a build failure carries the compiler's log)
+    return out
+
+
+def check_ours(ttnn, mesh, entry: dict, f: dict, dev: list, accepted: int, ns, log, guard, what: str) -> dict:
+    """Our programs (tt/slab/gdn.py) on one tapped (layer, form) against the demo's chain tensors bit for bit, every row of both forms:
+    q, k, v, beta, g (the chunk kernel's inputs), the z sigmoid (against the chain's own ops), gated and the next history; twice; then
+    pre, post_cast and post_norm timed in traces."""
+    from slab import gdn_stats as G
+    rows = f["rows"]
+    b = OURS[rows]
+    shapes = {"q": (rows, G.QK_WIDTH), "k": (rows, G.QK_WIDTH), "v": (rows, G.VALUE_WIDTH), "beta": (rows, G.HEADS), "g": (rows, G.HEADS),
+              "sig": (rows, G.VALUE_WIDTH), "gated": (rows, G.VALUE_WIDTH), "hist": (G.TILE, G.QKV_WIDTH)}
+    with S.bounded(f"our GDN programs on the {what} tap (first runs)", S.STEP_BUDGET_S, log), guard.allowed():
+        run_ours_pre(entry, f, rows)
+        chain_sig = chain_sigmoid(ttnn, entry["projected"])
+        run_ours_post(entry, rows, b["sig"])
+        ttnn.synchronize_device(mesh)
+        first = {name: _chips(ttnn, b[name], shape) for name, shape in shapes.items()}
+        first["chain_sig"] = _chips(ttnn, chain_sig, (rows, G.VALUE_WIDTH))
+        ttnn.deallocate(chain_sig)
+        run_ours_pre(entry, f, rows)
+        run_ours_post(entry, rows, b["sig"])
+        ttnn.synchronize_device(mesh)
+        again = {name: _chips(ttnn, b[name], shape) for name, shape in shapes.items()}
+    chips = []
+    for c, d in enumerate(dev):
+        x = {name: G.bitequal(first[name][c], d[name]) for name in ("q", "k", "v", "beta", "g", "gated")}
+        x["sig_vs_chain"] = G.bitequal(first["sig"][c], first["chain_sig"][c])
+        x["history"] = G.bitequal(first["hist"][c], d["hist_out"])
+        x["repeat"] = all(bool((G.bits(first[k][c]) == G.bits(again[k][c])).all()) for k in again)
+        if accepted < rows:
+            x["padded_beta_zero_signs"] = {"chain": G.zero_signs(d["beta"][accepted:]), "ours": G.zero_signs(first["beta"][c][accepted:])}
+            x["padded_g_zero_signs"] = {"chain": G.zero_signs(d["g"][accepted:]), "ours": G.zero_signs(first["g"][c][accepted:])}
+        chips.append(x)
+    names = [k for k in chips[0] if isinstance(chips[0][k], dict) and "equal" in chips[0][k]]
+    rec = {"equal": {k: all(c[k]["equal"] for c in chips) for k in names}, "repeat": all(c["repeat"] for c in chips), "chips": chips}
+    rec["bitequal"] = {"pass": all(rec["equal"].values()) and rec["repeat"], "gated_on": names}
+    rec["ms"] = time_ours(ttnn, mesh, entry, f, rows, ns.reps, log, guard, what)
+    log(json.dumps({"ours": {what: {"bitequal": rec["bitequal"]["pass"], "equal": rec["equal"], "repeat": rec["repeat"], "ms": rec["ms"]}}}))
+    return rec
+
+
+def time_ours(ttnn, mesh, entry: dict, f: dict, rows: int, reps: int, log, guard, what: str) -> dict:
+    """Our pre, the demo's post_cast and our post_norm each timed in a trace, ms a call; a layer's and a slab's (x 36)."""
+    from slab import gdn as GD
+    b = OURS[rows]
+
+    def pre_call():
+        run_ours_pre(entry, f, rows)
+
+    def cast_call():
+        GD._mods()[2].post_cast(entry["o"], b["o16"])
+
+    def norm_call():
+        GD.run_post_norm(b["o16"], b["sig"], entry["gdn"].weights.norm, b["post_scalars"], entry["projected"], b["gated"], b["hist"],
+                         entry.get("mask"))
+    calls = {"pre": pre_call, "post_cast": cast_call, "post_norm": norm_call}
+    out: dict = {}
+    for name, call in calls.items():
+        keep: list = []
+        try:
+            out[name] = S.time_trace(ttnn, mesh, call, reps, keep, log, f"the timing trace of our {name} ({what})", guard)
+        except Exception as e:                                   # noqa: BLE001  (timing is reported, never a stop)
+            out[f"{name}_error"] = f"{type(e).__name__}: {str(e)[:200]}"
+    if all(isinstance(out.get(k), float) for k in calls):
+        out["a_layer"] = round(sum(out[k] for k in calls), 4)
+        out["a_slab"] = round(out["a_layer"] * SLAB_GDN_LAYERS, 2)
+    return out
+
+
 def gdn_summary(rec: dict) -> dict:
     out = {k: rec.get(k) for k in ("fresh", "rows", "accepted", "not_warmed", "error") if k in rec}
     if "oracle" in rec:
@@ -279,6 +421,9 @@ def gdn_summary(rec: dict) -> dict:
     if "fused" in rec:
         f = rec["fused"]
         out["fused"] = {k: f.get(k) for k in ("bitequal", "equal", "repeat", "ms", "error")}
+    if "ours" in rec:
+        f = rec["ours"]
+        out["ours"] = {k: f.get(k) for k in ("bitequal", "equal", "repeat", "ms", "error")}
     return out
 
 
@@ -298,6 +443,8 @@ def run_gdn(ns, ens, log) -> dict:
     installed: dict = {}
     check_env = engine_demo.DeviceRuntime._check_env
     warmed: dict = {}
+    warmed_ours: dict = {}
+    ours_on = bool(getattr(ns, "gdn_ours", False))
     late: list = []                                              # a (layer, form) first seen after the engine's start: never warmed
     started = [False]
 
@@ -308,10 +455,14 @@ def run_gdn(ns, ens, log) -> dict:
         if ns.gdn_fused:
             tap_mod.WARM.append(lambda gdn, key, entry: late.append(key) if started[0]
                                 else warmed.__setitem__(key, warm_fused(_ttnn_mod, gdn, key, entry, log)))
+        if ours_on:
+            tap_mod.WARM.append(lambda gdn, key, entry: late.append(key) if started[0]
+                                else warmed_ours.__setitem__(key, warm_ours(_ttnn_mod, gdn, key, entry, log,
+                                                                            getattr(ns, "gdn_b_columns", None))))
     engine_demo.DeviceRuntime._check_env = check_env_then_tap
     by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
     prompts = [("p0", by_name[ns.p0_prompt_name]["ids"][: ns.p0_tokens]), ("last", by_name[ns.prompt_name]["ids"])]
-    report: dict = {"mode": "gdn", "layers": list(ns.gdn_layers), "rows": ns.rows, "fused": bool(ns.gdn_fused),
+    report: dict = {"mode": "gdn", "layers": list(ns.gdn_layers), "rows": ns.rows, "fused": bool(ns.gdn_fused), "ours": ours_on,
                     "engine_args": ns.engine_argv, "tap_engine": served, "prompts": {name: {"tokens": len(ids)} for name, ids in prompts}}
 
     class Hk:
@@ -340,6 +491,10 @@ def run_gdn(ns, ens, log) -> dict:
                 report["cb_regions"] = cb_regions()
             except Exception as e:                               # noqa: BLE001
                 report["cb_regions"] = {"error": f"{type(e).__name__}: {e}"}
+        if ours_on:
+            from slab import gdn as GD
+            report["warmed_ours"] = {f"{k[0]}:{k[1]}": {x: y for x, y in v.items() if x != "constants"} for k, v in sorted(warmed_ours.items())}
+            report["cb_regions_ours"] = {"pre_a": GD.cb_region("A"), "pre_b": GD.cb_region("B"), "post_norm": GD.cb_region("post")}
         import ttnn
         chain = backend.session.chain
         guard = S.MissGuard(chain.mesh, getattr(chain, "misses_forbidden", False))
@@ -383,6 +538,15 @@ def run_gdn(ns, ens, log) -> dict:
                                                        f"{name} {tag}")
                         except Exception as e:                   # noqa: BLE001  (an exception, not a hang: reported per case)
                             rec["fused"] = {"error": f"{type(e).__name__}: {str(e)[:400]}"}
+                if ours_on:
+                    f = warmed_ours.get(key)
+                    if f is None or "error" in f:
+                        rec["ours_not_warmed"] = True if f is None else f["error"]
+                    else:
+                        try:
+                            rec["ours"] = check_ours(ttnn, chain.mesh, entry, f, dev, rec["accepted"], ns, log, guard, f"{name} {tag}")
+                        except Exception as e:                   # noqa: BLE001
+                            rec["ours"] = {"error": f"{type(e).__name__}: {str(e)[:400]}"}
                 report[name][tag] = rec
                 del dev
                 log(json.dumps({name: {tag: gdn_summary(rec)}}))
@@ -406,17 +570,28 @@ def run_gdn(ns, ens, log) -> dict:
             report["verdict_repeat"] = {"pass": complete and all(x["repeat"] for x in fused)}
             slabs = [x["ms"].get("a_slab") for x in fused if isinstance((x.get("ms") or {}).get("a_slab"), float)]
             report["fused_ms_a_slab"] = {"min": min(slabs) if slabs else None, "max": max(slabs) if slabs else None}
+        if ours_on:
+            ours = [r["ours"] for r in recs if "ours" in r]
+            complete = bool(ours) and len(ours) == len(recs) and all("error" not in x for x in ours)
+            report["verdict_ours_bitequal"] = {"pass": complete and all(x["bitequal"]["pass"] for x in ours), "complete": complete,
+                                               "forms": sorted({t.split(":")[1] for n, _ in prompts for t, r in report[n].items()
+                                                                if "ours" in r and "error" not in r["ours"]}),
+                                               "cases": {f"{n} {t}": (r.get("ours") or {}).get("bitequal", {}).get("pass")
+                                                         for n, _ in prompts for t, r in report[n].items() if r.get("fresh")}}
+            slabs = [x["ms"].get("a_slab") for x in ours if isinstance((x.get("ms") or {}).get("a_slab"), float)]
+            report["ours_ms_a_slab"] = {"min": min(slabs) if slabs else None, "max": max(slabs) if slabs else None}
         report["summary"] = {n: {t: gdn_summary(r) for t, r in report[n].items()} for n, _ in prompts}
     finally:
         engine_demo.DeviceRuntime._check_env = check_env
         if guard is not None:
             guard.restore()
         try:
-            for bufs in FUSED.values():
+            for bufs in (*FUSED.values(), *OURS.values()):
                 for t in bufs.values():
                     ttnn_dealloc(t)
             FUSED.clear()
-            for f in warmed.values():
+            OURS.clear()
+            for f in (*warmed.values(), *warmed_ours.values()):
                 for t in f.get("constants", ()):
                     ttnn_dealloc(t)
             tap_mod.release()                                    # no slab trace replays after this

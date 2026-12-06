@@ -131,3 +131,44 @@ final-state copy and collectives stay:
   post_cast and post_norm each timed in a trace. Outcome: NC 64 on the device, the rms_norm kernel question at serving size, the L1 room
   at the GDN block, and a first time for pre / post at slab size.
 - Device script `probes/p1/rp2b/rp2b-tap.sh` (one engine start, below 50 C, about 15-25 minutes).
+
+### Step 2: our programs (`tt/slab/gdn.py`, `tt/slab/kernels/gdn_*`), as built
+
+- **Kernels:** copies of the demo's gdn_pre_rows and gdn_post_rows kernels (pinned tree d98dbd5621d, Apache-2.0, each file's header
+  names its source) with these changes, nothing else:
+  - `gdn_pre_compute_qkv.cpp`: q / k groups send silu's tiles straight to the writer (no rms_norm mirror, no scales); v keeps silu
+    and the row-mask multiply. `gdn_pre_reader_qkv.cpp`: the norm's scalar tiles are no longer read.
+  - `gdn_pre_writer_qkv.cpp`: q / k token-major flat, page c * 16 + 4 kh + d of `rows_state.q` / `k` [1, 1, T, 512] (no GQA copy,
+    no head-major layout); v unchanged.
+  - `gdn_pre_reader_gates.cpp` / `gdn_pre_compute_gates.cpp` (named arg `padded`): the padded form reads tile c of `pad.mask_fp32`,
+    broadcasts its column 0 across the tile in L1, and multiplies beta and g by it with `mul_binary_tile` in the fp32 DEST (the chain's
+    binary_ng fp32 multiply, `gdn.py:2717`, `:2734`); the full form runs the demo's sequence unchanged.
+  - `gdn_pre_writer_gates.cpp`: beta and g tiles written as they are, page c of `rows_state.beta` / `g` [1, 1, T, 12] fp32 (the flat
+    path's token-major gates) instead of the head-major column transposes.
+  - `gdn_post_reader_norm.cpp` / `gdn_post_writer_norm.cpp` (named arg `padded`): the history is rows A - 3 .. A - 1 with A the
+    committed rows (`gdn_history.hpp`): T for a full slab; for a padded one the mask's count of ones, found by a binary search on the
+    first word of each mask tile and the last committed tile's column 0 counted (about log2 NC + 1 dependent reads, once a kernel). Any
+    A from 3 works, so the tail fold's accepted counts (any count in [33, rows), `docs/tt/prefill-tail-fold.md` §3) are covered: the
+    three rows come from one tile row or straddle two (the history units read both blocks of their eight column tiles, a fixed
+    16-page push). `tt/tests/test_slab_gdn.py` mirrors the search and the copy on host tiles for A in {33, 34, 64, 65, 66, 1000,
+    1847, 2047, T}.
+  - post_cast is the demo's own program, unchanged (`gdn_post_rows.post_cast`).
+- **Builders:** `run_pre` and `run_post_norm` through the demo's `ttnn/fused/program.py` helpers and gdn_pre_rows' host helpers
+  (selection tiles, constant tiles, the weighted work split; group B takes `GROUP_B_COLUMNS` = 3 grid columns at first, tuned in step 3).
+  Every per-core runtime-arg count is fixed by the form; `padded` is a named compile-time arg, so the full and padded programs have
+  their own cache entries.
+- **Hook** (`HOOK.rows_body`, `HOOK.commit_history`): the demo's projection, our pre, the demo's chunk kernel, post_cast, our
+  post_norm, then the demo's slab out-projection / reduce-scatter / landing call for call; the layer's constants and each form's
+  history scratch are made at its first eager call (a first call under a trace capture refuses), the rest per call like the chain's.
+- **CPU checks:** `tt/tests/test_slab_gdn.py` (every kernel's runtime-arg layout and CB indices against the builder, the named arg,
+  the io order, the CB regions), `test_slab_gdn_tap.py` (check_ours on stand-ins), `test_ttnn_real.py` (every ttnn name gdn.py uses).
+  The kernels themselves are first compiled on the device, in the engine's warm pass, where an error is caught and reported.
+
+### Step 3: ours on real slabs (`slab_check.py gdn --gdn-ours`, `probes/p1/rp2b/rp2b-ours.sh`)
+
+On the step-1 tap: our pre, the demo's post_cast and our post_norm on each tapped (layer, form), built in the warm pass, bit for bit
+against the chain on every row of both forms (q, k, v, beta, g, the z sigmoid against the chain's own ops, gated, the next history),
+twice, then timed. The gate for step 4: bit-equal on every case, both forms; the speed against about 52 ms a slab. A warm failure
+reports the exception's head and, for a JIT build failure, the compiler's error lines (file and line).
+With prefill2's tail fold on (`--prefill-tail fold`), the same run on code-review-32000-r0 checks a padded slab that accepts 1,847 rows:
+the tail-rows GDN gate of the fold's records round.

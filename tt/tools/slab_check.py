@@ -2764,6 +2764,9 @@ def main(argv: list[str]) -> int:
     import slab_check_gdn
     ap.add_argument("--gdn-layers", type=slab_check_gdn.gdn_layers, default=slab_check_gdn.gdn_layers("0,22,46"),
                     help="gdn: the backbone GDN layers tapped (0..47, not 3 mod 4)")
+    ap.add_argument("--gdn-ours", action="store_true",
+                    help="gdn: also our pre / post_norm (tt/slab/gdn.py) on the tapped tensors, bit for bit against the chain and timed")
+    ap.add_argument("--gdn-b-columns", type=int, default=None, help="gdn --gdn-ours: grid columns of our pre's group B (default gdn.GROUP_B_COLUMNS)")
     ap.add_argument("--gdn-fused", action="store_true",
                     help="gdn: also the demo's fused gdn_pre_rows / gdn_post_rows at the slab's NC on the tapped tensors, bit for bit and timed")
     ap.add_argument("--p0-prompt-name", default="code-review-4000-r0", help="qsa: the prompt of the position-0 slab, cut to --p0-tokens")
@@ -2877,7 +2880,7 @@ def main(argv: list[str]) -> int:
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr",
                                           "verdict_layouts", "verdict_projections", "verdict_speed", "warmed", "ours", "summary", "verdict_g2", "verdict_variants", "verdict_cs",
                                           "verdict_ple_chunks", "verdict_bitequal", "late", "form_errors", "verdict_blocks", "verdict_split",
-                                          "verdict_fused_bitequal", "fused_ms_a_slab", "l1", "cb_regions",
+                                          "verdict_fused_bitequal", "fused_ms_a_slab", "l1", "cb_regions", "verdict_ours_bitequal", "ours_ms_a_slab",
                                           "sums_vs_oracle", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)

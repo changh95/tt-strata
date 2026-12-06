@@ -29,8 +29,8 @@ INDEXER_KWARGS = {
     "add": ["memory_config", "fast_and_approximate_mode"],
     "clone": ["memory_config"],
 }
-# the check tools' sources that run on the device: the GDN tap and slab_check gdn (P1 RP2b step 1)
-CHECKS = [SLAB / "gdn_tap.py", SLAB.parent / "tools" / "slab_check_gdn.py"]
+# sources outside DROP_INS that run on the device: the GDN drop-in (P1 RP2b), its tap and slab_check gdn
+CHECKS = [SLAB / "gdn.py", SLAB / "gdn_tap.py", SLAB.parent / "tools" / "slab_check_gdn.py"]
 
 
 @pytest.fixture(scope="module")

@@ -429,3 +429,54 @@ def test_check_fused_compares_bits_in_each_layout(monkeypatch):
     assert not rec["bitequal"]["pass"] and rec["chips"][2]["v"]["zero_sign_only"] == 1
     SG.FUSED.clear()
 
+
+
+def test_check_ours_compares_every_row_of_both_forms(monkeypatch):
+    """check_ours on fake programs that write the chain's own tensors (the padded form's masked beta / g included) passes bit for bit;
+    a history taken from the last tile row instead of the last committed one fails on `history` alone."""
+    import contextlib
+    import slab_check_gdn as SG
+    rows, accepted = 64, 32
+    g = torch.Generator().manual_seed(9)
+    dev = []
+    for _ in range(4):
+        p, hist, state, w, _raw = random_chip(g, rows, 0.5)
+        orc = G.oracle(p, hist, state, w, accepted)
+        dev.append({"projected": p, "q": orc["q"].to(torch.bfloat16), "k": orc["k"].to(torch.bfloat16), "v": orc["v"].to(torch.bfloat16),
+                    "beta": orc["beta"].float(), "g": orc["g"].float(), "gated": orc["gated"].to(torch.bfloat16),
+                    "hist_out": G.history(p, accepted)})
+    sig = [torch.sigmoid(d["projected"][:, 2560:4096].float()).to(torch.bfloat16) for d in dev]
+    t = fake_ttnn([])
+    monkeypatch.setitem(sys.modules, "ttnn", t)
+    shapes = {"q": (rows, 512), "k": (rows, 512), "v": (rows, 1536), "beta": (rows, 12), "g": (rows, 12), "sig": (rows, 1536),
+              "gated": (rows, 1536), "hist": (32, 2560)}
+    SG.OURS[rows] = {n: Dev([torch.zeros(*s, dtype=torch.float32 if n in ("beta", "g") else torch.bfloat16) for _ in range(4)])
+                     for n, s in shapes.items()}
+    last_row = [False]
+
+    def fake_pre(entry, f, rows_):
+        b = SG.OURS[rows_]
+        for c, d in enumerate(dev):
+            for n in ("q", "k", "v", "beta", "g"):
+                b[n].chips[c].copy_(d[n])
+            b["sig"].chips[c].copy_(sig[c])
+
+    def fake_post(entry, rows_, s):
+        b = SG.OURS[rows_]
+        for c, d in enumerate(dev):
+            b["gated"].chips[c].copy_(d["gated"])
+            b["hist"].chips[c].copy_(G.history(d["projected"], rows_ if last_row[0] else accepted))
+    monkeypatch.setattr(SG, "run_ours_pre", fake_pre)
+    monkeypatch.setattr(SG, "run_ours_post", fake_post)
+    monkeypatch.setattr(SG, "chain_sigmoid", lambda ttnn, projected: Dev([s.clone() for s in sig]))
+    monkeypatch.setattr(SG, "time_ours", lambda *a, **k: {"a_slab": 5.0})
+    guard = types.SimpleNamespace(allowed=contextlib.nullcontext, timed=contextlib.nullcontext)
+    ns = types.SimpleNamespace(reps=2)
+    rec = SG.check_ours(t, "mesh", {"projected": None}, {"rows": rows}, dev, accepted, ns, lambda m: None, guard, "last 0:padded")
+    assert rec["bitequal"]["pass"], rec["equal"]
+    assert set(rec["bitequal"]["gated_on"]) == {"q", "k", "v", "beta", "g", "gated", "sig_vs_chain", "history"}
+    assert rec["chips"][0]["padded_g_zero_signs"]["ours"] == rec["chips"][0]["padded_g_zero_signs"]["chain"]
+    last_row[0] = True
+    rec = SG.check_ours(t, "mesh", {"projected": None}, {"rows": rows}, dev, accepted, ns, lambda m: None, guard, "last 0:padded")
+    assert not rec["bitequal"]["pass"] and [k for k, v in rec["equal"].items() if not v] == ["history"]
+    SG.OURS.clear()
