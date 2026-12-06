@@ -59,6 +59,18 @@ def test_device_holders_reads_the_fd_links_of_proc(tmp_path):
     assert engine_smoke.device_holders(dev_dir="/dev/other", proc=tmp_path) == []
 
 
+def test_chips_free_ignores_holders_from_before_the_engine(monkeypatch):
+    """A fake-engine smoke beside a device job (a queue's script holds /dev/tenstorrent): the job's hold is not the engine's to release, so
+    the quit / sigterm phases' "chips free" check counts only new holders. With none before (a device run's case), any holder fails it."""
+    sys.path.insert(0, str(ROOT / "tt" / "tools"))
+    import engine_smoke
+    held = [[4242], [4242], [4242, 77]]
+    monkeypatch.setattr(engine_smoke, "device_holders", lambda: held.pop(0))
+    assert engine_smoke.chips_free(frozenset([4242])) is True
+    assert engine_smoke.chips_free() is False
+    assert engine_smoke.chips_free(frozenset([4242])) is False             # a new holder: the engine's (or its child's) hold
+
+
 @pytest.mark.slow                                             # a whole smoke run against the fake engine
 def test_bitexact_phase_checks_fresh_prefills_against_each_other(tmp_path):
     """With the fake engine (deterministic, no prefix reuse of its own) the runs are identical to each other but are not the CPU record: the two checks that do not need the record pass."""

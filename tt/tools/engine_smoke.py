@@ -137,8 +137,10 @@ def device_holders(dev_dir: str = "/dev/tenstorrent", proc: Path = Path("/proc")
     return holders
 
 
-def chips_free() -> bool:
-    return not device_holders()
+def chips_free(before: frozenset = frozenset()) -> bool:
+    """no process holds a node that did not hold one before the engine started (`before`: device_holders() then). A device run starts on free
+    chips (its script checks), so there it means no holder at all; a fake-engine run beside a device job is not failed by that job."""
+    return not set(device_holders()) - set(before)
 
 
 def main(argv: list[str]) -> int:
@@ -157,7 +159,8 @@ def main(argv: list[str]) -> int:
     phases = [p for p in ns.phases.split(",") if p]
     if ns.long_tokens and "long" not in phases:
         phases.insert(phases.index("quit") if "quit" in phases else len(phases), "long")
-    report: dict = {"config": ns.config, "phases": {}, "ok": True}
+    held_before = frozenset(device_holders())                 # (other processes' holds: not the engine's to release)
+    report: dict = {"config": ns.config, "phases": {}, "ok": True, "device_holders_before": sorted(held_before)}
     stderr_path = Path(ns.out).with_suffix(".engine.err")
     t_launch = time.monotonic()
     eng = Engine(cfg["exe"], cfg["args"], cfg.get("cwd") or ".", stderr_path, cfg.get("env"))
@@ -275,7 +278,7 @@ def main(argv: list[str]) -> int:
             t_exit = time.monotonic()
             free_after = None
             for _ in range(120):
-                if chips_free():
+                if chips_free(held_before):
                     free_after = round(time.monotonic() - t_exit, 1)
                     break
                 time.sleep(0.5)
@@ -290,7 +293,7 @@ def main(argv: list[str]) -> int:
             t_exit = time.monotonic()
             free_after = None
             for _ in range(120):                                  # the chips must be free again soon after the exit: poll, and say how soon
-                if chips_free():
+                if chips_free(held_before):
                     free_after = round(time.monotonic() - t_exit, 1)
                     break
                 time.sleep(0.5)

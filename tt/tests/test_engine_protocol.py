@@ -482,6 +482,7 @@ def test_the_engine_forces_no_pinned_uploads_whatever_the_parent_set(tmp_path, m
     import engine_main as M
     env = {"TT_METAL_PINNED_MEMORY_CACHE_LIMIT_BYTES": "4294967296"}
     monkeypatch.setattr(os, "environ", env)
+    monkeypatch.delitem(sys.modules, "ttnn", raising=False)    # a test file before this one may have imported it (demo_environment refuses)
     ns = argparse.Namespace(hardware_profile="tt-quietbox-2", cache_root=str(tmp_path), mesh_descriptor=None)
     saved = list(sys.path)
     try:
