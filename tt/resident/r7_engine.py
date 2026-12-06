@@ -40,6 +40,7 @@ for p in (HERE, HERE.parent / "quant", HERE.parent / "tools"):
 from r6_engine import EOS, INTERVAL, LAYERS, _by_layer, _check_routed, _row, demo_mapper, gdn_layers, ngram_spec, qsa_layers, topology_of  # noqa: E402
 
 PLE_RING_VERIFY = 16  # (the verify model's PLE ring: position mod 16; model.py PLE_RING_VERIFY)
+HIST_PHASES = 4  # (the verify model's conv-history pair ring: _hist_host's image depends on the position only through position % 4)
 FORCED, FORCED_E0, FORCED_E1 = 11, 12, 13  # (the main model's head words of a teacher-forced pair, mlp_hub.cpp feed_hc kind 1)
 
 
@@ -56,6 +57,37 @@ def ctx_of(seq, ctx0=None):
     if not seq:
         return None if ctx0 is None else torch.tensor([[c0, c1]], dtype=torch.long)
     return torch.tensor([[c1, int(seq[-1])]], dtype=torch.long)
+
+
+def hist_scatter_maps(model, state, copies: int, n: int):
+    """the hand-off's conv-history image as index maps (docs/tt/resident-handoff-cost.md A1): per ring phase p (position % 4), (dst, src) with
+    image.view(-1)[dst] = rows.view(-1)[src] equal to model._hist_host([state] * 2, ring=p) of the same rows, every other element zero.
+    rows: [copies, n chips, 3, conv_ch], the demo's history rows. Made by a probe: each row element set to its own index + 1 (exact in
+    float32) and _hist_host run once a phase. Returns (maps, the image's shape). _hist_host builds a float32 image of 75.5 MB (most of it
+    zero) that ttnn.from_torch then converts: 45-60 ms a hand-off on the CPU (probes/p1/hof); the maps take 1.6-1.9 ms."""
+    if not (model.verify and model.R == 2 and model.launch_rows == 2 and model.groups == 1 and not model.vrows):
+        raise ValueError("the scatter maps mirror _hist_host's 2-row verify form (one row group)")
+    if len(state.hist) != copies or any(len(row) != n for row in state.hist):
+        raise ValueError(f"the State holds {len(state.hist)} GDN copies, the hand-off {copies}: every copy must be probed")
+    saved = [list(row) for row in state.hist]
+    W = int(saved[0][0].shape[-1])
+    per = 3 * W
+    if copies * n * per >= 1 << 24:
+        raise ValueError("the probe's indices must be exact in float32")
+    try:
+        for g in range(copies):
+            for c in range(n):
+                state.hist[g][c] = (torch.arange(per, dtype=torch.float32) + float((g * n + c) * per + 1)).reshape(3, W)
+        maps = []
+        for p in range(HIST_PHASES):
+            probe = model._hist_host([state] * model.launch_rows, ring=p)
+            flat = probe.reshape(-1)
+            dst = torch.nonzero(flat).reshape(-1)
+            maps.append((dst, flat[dst].long() - 1))   # (int64, 2 x 14.7 MB a phase: int32 indexing costs 0.4 ms more a hand-off)
+        return maps, tuple(probe.shape)
+    finally:
+        for g, row in enumerate(saved):
+            state.hist[g] = row
 
 
 def commit(accept: int, a0: int, a1: int, d: int) -> list:
@@ -175,6 +207,10 @@ class ResidentSpecDecode:
         self.gdn_src = [t for _, t in _by_layer(view.gdn_recurrent, self.gdn_l, "GDN recurrent states")]
         self.gdn_copies = H.gdn_state_copies(self.gdn_src, m.state_t, users=2, slot=0, layers=self.gdn_l)
         self.gdn_hist = [t for _, t in _by_layer(view.gdn_history, self.gdn_l, "GDN conv histories")]
+        t1 = time.time()
+        self.hist_image_init(len(self.gdn_hist))
+        secs["hist_maps"] = time.time() - t1
+        log(f"resident (R7): the hand-off's conv-history image: {self.hist_image} (RESIDENT_HIST_IMAGE; docs/tt/resident-handoff-cost.md A1)")
         # every program once (no program-cache miss after the demo's warm hook): the page copy; a teacher-forced pair and a fed step
         t1 = time.time()
         m._page_copy(self.gdn_copies)
@@ -191,7 +227,8 @@ class ResidentSpecDecode:
         for line in m.l1_report_lines():
             log(line)
         self.info = {"resident": "R7 (MTP K=1)", "resident_build_s": f"{secs['total']:.0f}", "resident_context": str(C), "resident_sampler": "greedy",
-                     "resident_trace": "off", "resident_ple": "ram" if self.ple.ram is not None else "page cache"}
+                     "resident_trace": "off", "resident_ple": "ram" if self.ple.ram is not None else "page cache",
+                     "resident_hist_image": self.hist_image}
         log(f"resident (R7): built in {secs['total']:.0f} s ({ {k: round(v, 1) for k, v in secs.items()} })")
 
     def capture(self):
@@ -359,16 +396,45 @@ class ResidentSpecDecode:
         kept = [ttnn.to_torch(q[4], mesh_composer=cat).reshape(n, 32, -1)[0].to(torch.bfloat16) for q in self.qsa + [self.mtp_q]]
         return dict(history=hist, ple_history=ple, kept_raw=kept)
 
+    def hist_image_init(self, copies: int):
+        """the hand-off's conv-history image (RESIDENT_HIST_IMAGE): "scatter" (the default) keeps hist_scatter_maps' four maps (118 MB) and
+        a bf16 buffer per phase (37.7 MB each), refilled each hand-off; "full" builds the float32 image
+        with _hist_host each time, as before (an A/B's base)"""
+        self.hist_image = os.environ.get("RESIDENT_HIST_IMAGE", "scatter")
+        if self.hist_image not in ("scatter", "full"):
+            raise ValueError(f"RESIDENT_HIST_IMAGE={self.hist_image}: scatter or full")
+        self._hist_maps, self._hist_bufs = None, [None] * HIST_PHASES
+        if self.hist_image == "scatter":
+            self._hist_maps, self._hist_shape = hist_scatter_maps(self.model, self.state, copies, self.d.n)
+            self._hist_bufs = [torch.zeros(self._hist_shape, dtype=torch.bfloat16) for _ in range(HIST_PHASES)]
+
+    def _hist_scatter(self, history, position: int):
+        """the conv-history image of `history` (history[chip][copy]: the demo's [3, conv_ch] bf16 rows) at the hand-off position: the phase's
+        bf16 buffer with the phase's map applied; every other element stays zero (a buffer only ever takes its own phase's map). Bit for bit
+        _hist_host's image (the values are bf16 already; tests/test_r7_hist_image.py). A buffer is refilled at a later hand-off only, after
+        this request's steps have synchronized, so the upload has read it by then."""
+        n, copies = self.d.n, len(history[0])
+        phase = position % HIST_PHASES
+        dst, src = self._hist_maps[phase]
+        buf = self._hist_bufs[phase].view(-1)
+        rows = torch.stack([torch.stack([history[c][g] for c in range(n)]) for g in range(copies)]).reshape(-1)
+        buf[dst] = rows[src].to(torch.bfloat16)
+        return self._hist_bufs[phase]
+
     def images_from_demo(self, demo: dict, position: int) -> dict:
-        """the verify model's host images at the hand-off: hist (the conv history's pair ring at ring = position), ple_ring (16 slots,
-        position mod 16), raw_ring (the 12 QSA layers' open-block raw keys, then the MTP layer's)"""
+        """the verify model's host images at the hand-off: hist (the conv history's pair ring at ring = position: bf16 by the scatter maps,
+        or float32 by _hist_host under RESIDENT_HIST_IMAGE=full; the same values), ple_ring (16 slots, position mod 16), raw_ring (the 12 QSA
+        layers' open-block raw keys, then the MTP layer's)"""
         import r6_handoff as H
         n, st = self.d.n, self.state
-        st.pos = position
-        for c in range(n):
-            for g in range(len(self.gdn_hist)):
-                st.hist[g][c] = demo["history"][c][g].float()
-        hist = self.model._hist_host([st] * self.model.launch_rows, ring=position)  # (the verify model's rows: its tiles' width; smoke-mtp-a)
+        if self.hist_image == "scatter":
+            hist = self._hist_scatter(demo["history"], position)
+        else:
+            st.pos = position
+            for c in range(n):
+                for g in range(len(self.gdn_hist)):
+                    st.hist[g][c] = demo["history"][c][g].float()
+            hist = self.model._hist_host([st] * self.model.launch_rows, ring=position)  # (the verify model's rows: its tiles' width; smoke-mtp-a)
         ple = np.asarray(demo["ple_history"].float().numpy())
         ring = H.ple_ring_device_image(H.ple_ring_start([ple[c] for c in range(n)], position, slots=PLE_RING_VERIFY))
         sel = torch.from_numpy(H.ring_select_rows(position))

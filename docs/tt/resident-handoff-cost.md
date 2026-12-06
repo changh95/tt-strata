@@ -91,20 +91,28 @@ Savings are per request, and every request pays them. For scale, after the drive
 
 | | Change | Saves (ms) | Cost | Device check |
 | --- | --- | --- | --- | --- |
-| A1 | Host only, r7_engine.py: build the conv image as one precomputed scatter into a reused bf16 buffer, and pass bf16 to `from_torch` | about 35-45: `images_from_demo` 16 -> 2, the conversion 32 -> 2-12 | small; one file | bit-identical `hist_t` (the CPU test below), then a serving speed run |
+| A1 | Host only, r7_engine.py: build the conv image as one precomputed scatter into a reused bf16 buffer, and pass bf16 to `from_torch` | about 35-40: `images_from_demo` 16 -> 3-6, the conversion 32 -> about 8 | small; one file | bit-identical `hist_t` (the CPU test below), then a serving speed run |
 | A2 | A1, plus the conv history as the compact pages that `prefill/kernels/hist_scatter.cpp` scatters on the device (no kernel edit) | A1 + about 5-15 (estimate): no 37.7 MB image, conversion or upload | medium | the same, plus one `hist_t` byte compare against the A1 path |
 | B | The R6 plan (§4.1) as one generic_op program: a gather kernel reads the demo's chunk-state tiles (3 history rows, 9 PLE rows, the kept raw rows) into `hist_t`, the PLE ring and the raw rings; the GDN page copy joins it | about 56: `r.start` 60 -> 3-4 | a new kernel file, a CPU mirror, tests | the bytes of all three targets against the host path, then speed |
 | C1 | Trace the demo's reset: capture the 215 copies and fills once, with the demo's other captures; the position and token-row writes stay host writes | about 13 (15 -> 1.5-2) | a demo patch | the reset state compared after the replay |
 | C2 | Reset after the request instead of before the prefill: the flow resets the session when the resident is done, and `prefill_external` gets a flag to skip its own reset | 15 from TTFT; the work moves between requests | a smaller demo patch, and a "clean" bit in the flow | the same first token and records |
 
 Notes:
-- **A1 is measured on the CPU.**
-  - A scatter map built from `_hist_host` by a probe gives the same `hist_t` bits as the current path at P = 199, 3,999 and
-    32,054 (`fast_equal`; P mod 4 = 3 and 2). It takes 1.6-1.9 ms.
-  - The map depends on P mod 4 (the pair slots' ring). So build four maps at the resident's build, or build one map and shift its
-    slot blocks. Each map is 1.84 M int32 pairs.
-  - `from_torch` of a bf16 image takes 1.8-12.5 ms on the CPU. This number is noisy: the timing shared the CPU with G1's
-    kernel_size builds. Time it again in the next cost run.
+- **A1 is built** (r7_engine.py `hist_scatter_maps`, `RESIDENT_HIST_IMAGE=scatter` by default, `full` the old path for an A/B;
+  tests/test_r7_hist_image.py). Measured on the CPU, on the verify model's attributes:
+  - Four maps, one per P mod 4 (the pair slots' ring), made by a probe of `_hist_host` at build (0.2 s). Each is 1.84 M int64 pairs
+    (int32 indexing costs 0.4 ms more). One bf16 buffer per phase, so a buffer only ever takes its own map and needs no clearing:
+    151 MB of buffers and 118 MB of maps.
+  - The image is `_hist_host`'s bit for bit at every phase, signed zeros included. It takes 1.9 ms when the phase repeats and about
+    3 ms when it changes (the other buffer is out of cache); `images_from_demo` goes from 17-24 to 5-6 ms.
+  - `from_torch` of the bf16 image takes about 8 ms, against about 48 ms for the float32 one (no mapper; the device run times it
+    with the mapper).
+- **prefill2's two ways for the untimed 32 ms** (prefill2's pointer, 2026-12-06):
+  - Prebuild the host images and refill them in place: that is A1 for the conv image, where the time is. The PLE ring (0.35 ms to
+    convert) and the 13 raw rings (0.17 ms row-major, a little more with the host tilize of 13 x 8 KB) leave little to gain.
+  - Do the layout on the device (upload row-major, tilize there): the conv image and the PLE ring are row-major on the device
+    already, so this applies only to the 13 raw rings. 13 eager tilize ops at about 65-70 us each (§2.4) cost more than the host
+    tilize they replace. Not worth it; B removes those uploads instead.
 - **A2's kernel already has the form R7 needs.**
   - `hist_scatter.cpp` writes rows x 32 chunks at `tile * 32 * rows` in pair slots: compile-time args `rows 2, slots 4,
     slot_elems 1024`, as the owner's verify prefill uses it (pp_prefill.py:2258-2360).
@@ -125,12 +133,12 @@ Notes:
 
 ## 4. Recommended order
 
-1. **A1** first. It is one file, the CPU proves it bit for bit, and it saves 35-45 ms. Check: a CPU test that compares the fast
+1. **A1** first. It is one file, the CPU proves it bit for bit, and it saves 35-40 ms. Check: a CPU test that compares the fast
    image with `_hist_host` at every P mod 4. On the device, the serving smoke's records, then the cost run.
 2. **C2**, or C1 if requests arrive back to back. It saves 13-15 ms.
 3. **A2**, then **B** when the hand-off is next opened. Together they bring `r.start` to about 3-4 ms.
 
-With A1 and C2, after the driver goes from 76-81 ms to about 16-31 ms. With B and C1, it goes to about 5-6 ms.
+With A1 and C2, after the driver goes from 76-81 ms to about 21-31 ms. With B and C1, it goes to about 5-6 ms.
 
 Before any of these, the next cost run should also time the reset, using `decode_profile --time-handoff` wrappers on
 `chain.reset_and_seed` and on `ttnn.from_torch` during the start. Then the 15 ms and the 32 ms are measured directly, not
