@@ -263,7 +263,14 @@ def rows_body(gdn, full_hidden, rows_state, state):
     run_post_norm(o16, sig, gdn.weights.norm, _SCALARS["post"], projected, gated, history_next, mask)
     for t in (o16, sig, projected):
         ttnn.deallocate(t)
+    # A device op stamps its output (generic_op: the last io tensor; ttnn.copy: the target) with the first sharded placement among its
+    # tensors (ttnn/api/ttnn/mesh_device_operation_utils.hpp:125-156, ttnn/core/device_operation_detail.cpp:46-100): post_norm's
+    # history scratch would take o16's (head-major, dim 0, from post_cast's input, the chunk kernel's output: demo gdn.py:2821) and
+    # the commit's copy would hand it to rows_state.history, whose contract is head-sharded on dim 3 (gdn.py:1210-1233; queue224's
+    # smoke failed so in reset_chunk_state_inplace). So our outputs get the chain's placements: gated and the history head-sharded on
+    # dim 3 (the hidden columns), as the chain's slices and copies leave them.
     fp.stamp_topology(gated, rows_state.v, shard_dim=3)
+    fp.stamp_topology(history_next, rows_state.history, shard_dim=3)
     # the demo's slab out-projection, reduce-scatter and landing, call for call (demo ttnn/gdn.py:2895-2918)
     partial = gdn_mod.prefill_linear(gated, gdn.weights.out, gdn.prefill_dense.program_config(rows, VALUE_WIDTH, 2560),
                                      compute_kernel_config=gdn.projection_compute_config)
@@ -276,6 +283,7 @@ def rows_body(gdn, full_hidden, rows_state, state):
     gdn_mod._copy_inplace(output, rows_state.output, label="GDN slab output")
     ttnn.deallocate(output)
     ttnn.deallocate(full_hidden)
+    rows_state.validate()                    # the rows state's contract (shapes, dtypes, placements: demo gdn.py:1210-1233) as the chain leaves it
     STATS["calls"] += 1
     STATS["forms"].add(rows)
     STATS["padded_calls"] += int(mask is not None)
@@ -292,7 +300,10 @@ def commit_history(gdn, rows_state) -> None:
     key = (rows, gdn_mod.active_pad(rows_state.constants) is not None)
     if key not in _HISTORY:
         raise RuntimeError(f"slab.gdn: a commit of the {rows}-row form ({'padded' if key[1] else 'full'}) before its rows body")
+    fp = _mods()[0]
     ttnn.copy(_HISTORY[key], rows_state.history)
+    fp.stamp_topology(rows_state.history, rows_state.history, shard_dim=3)   # (the copy stamps its target from its tensors: keep the contract's)
+    rows_state.validate()
 
 
 class _Hook:

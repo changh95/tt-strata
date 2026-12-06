@@ -165,6 +165,41 @@ def test_the_cb_regions_fit_the_room_a_slab_leaves():
     assert max(GD.cb_region("A"), GD.cb_region("B")) < 200 * 1024 < 1306240
 
 
+def test_the_engine_switch_and_its_info(tmp_path, monkeypatch):
+    """--prefill-gdn slab names slab.gdn:HOOK when the tree has the demo hook (tt/patches/p1-slab-gdn) and slabs are on; refused without
+    either or against another object; make_run_config passes it only when given; INFO reports the hook's calls."""
+    import argparse
+    sys.path.insert(0, str(TT / "engine"))
+    sys.path.insert(0, str(TT / "serve"))
+    import engine_main as E
+    import engine_demo as ED
+    import make_run_config as MR
+    tree = tmp_path / "tree"
+    py = tree / E.DEMO_GDN_PY
+    py.parent.mkdir(parents=True)
+    py.write_text("def slab_gdn_hook(environ):\n    pass\n")
+    ns = argparse.Namespace(prefill_slab=2048, prefill_gdn="slab")
+    env = {}
+    E.apply_slab_gdn_env(env, ns, tree)
+    assert env == {"QWEN38_SLAB_GDN": "slab.gdn:HOOK"}
+    with pytest.raises(SystemExit):
+        E.apply_slab_gdn_env({}, argparse.Namespace(prefill_slab=None, prefill_gdn="slab"), tree)
+    with pytest.raises(SystemExit):
+        E.apply_slab_gdn_env({"QWEN38_SLAB_GDN": "other:HOOK"}, ns, tree)
+    with pytest.raises(SystemExit):
+        E.apply_slab_gdn_env({}, ns, tmp_path / "unpatched")
+    assert E.build_parser().parse_args(["--serve"]).prefill_gdn == "demo"
+    a = MR.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048,1024,512", prefill_gdn="slab")["args"]
+    assert a[a.index("--prefill-gdn") + 1] == "slab"
+    assert "--prefill-gdn" not in MR.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]
+    with pytest.raises(SystemExit):
+        MR.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab=None, prefill_gdn="slab")
+    assert ED.prefill_gdn_info({}, {}) == {"prefill_gdn": "demo"}
+    stats = types.SimpleNamespace(STATS={"calls": 72, "padded_calls": 36, "forms": {2048, 512}})
+    assert ED.prefill_gdn_info({"QWEN38_SLAB_GDN": "slab.gdn:HOOK"}, {"slab.gdn": stats}) == {
+        "prefill_gdn": "slab.gdn:HOOK", "prefill_gdn_calls": "72", "prefill_gdn_padded_calls": "36", "prefill_gdn_forms": "512/2048"}
+
+
 def _tile(x):
     """A [32, 32] block in tile (face) order: faces (0, 0), (0, 1), (1, 0), (1, 1), each 16 rows of 16."""
     import torch
@@ -229,3 +264,89 @@ def test_the_history_kernels_logic_on_the_host(rows, accepted):
                     src = ((source >> 4) * 2 + seg) * 256 + (source & 15) * 16
                     hist[dst:dst + 16] = blocks[block][j][src:src + 16]
             assert torch.equal(_untile(hist), want[:, 32 * (8 * head + j):32 * (8 * head + j) + 32])
+
+
+class _Topo:
+    """A device tensor as far as placements go: ("shard", dim) or ("rep",), stamped by every device op on its output from the first
+    sharded tensor among the op's tensors (ttnn/core/device_operation_detail.cpp:46-100 through mesh_device_operation_utils.hpp:125-156:
+    generic_op's output is its last io tensor, ttnn.copy's is its target)."""
+
+    def __init__(self, topo=("rep",), shape=(1,)):
+        self.topo, self.shape = topo, shape
+
+    def device(self):
+        return "mesh"
+
+
+def _propagate(out, tensors):
+    sharded = [t.topo for t in tensors if t is not None and t.topo[0] == "shard"]
+    out.topo = sharded[0] if sharded else ("rep",)
+    return out
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_the_hook_keeps_the_rows_state_contract(monkeypatch, padded):
+    """rows_body then commit_history on stand-ins that stamp placements as the device ops do: every rows-state tensor keeps the demo's
+    contract (head-sharded on dim 3; the rows state's validate passes, as reset_chunk_state_inplace's sync needs), the history included.
+    Without the hook's re-stamps the commit hands the history o16's dim 0 (queue224's smoke) and validate fails."""
+    ttnn = types.ModuleType("ttnn")
+    ttnn.DRAM_MEMORY_CONFIG, ttnn.bfloat16, ttnn.TILE_LAYOUT = "DRAM", "bf16", "TILE"
+    ttnn.deallocate = lambda t: None
+    ttnn.is_trace_capture_active = lambda mesh: False
+    ttnn.graph = types.SimpleNamespace(is_graph_capture_active=lambda: False)
+    ttnn.copy = lambda src, dst: _propagate(dst, [src, dst])
+    ttnn.reduce_scatter = lambda partial, **kw: _propagate(_Topo(), [partial])
+    monkeypatch.setitem(sys.modules, "ttnn", ttnn)
+    fp = types.SimpleNamespace(allocate=lambda *a, **k: _Topo(),
+                               stamp_topology=lambda t, ref, shard_dim=None: setattr(t, "topo", ("shard", shard_dim) if shard_dim is not None else ("rep",)),
+                               run_program=lambda io, desc: _propagate(io[-1], io))
+    post = types.SimpleNamespace(post_cast=lambda o, o16: fp.run_program([o, o16], None), scalar_tensor=lambda mesh: _Topo())
+    monkeypatch.setattr(GD, "_mods", lambda: (fp, None, post))
+    monkeypatch.setattr(GD, "_CONSTANTS", {})
+    monkeypatch.setattr(GD, "_HISTORY", {})
+    monkeypatch.setattr(GD, "_SCALARS", {})
+    monkeypatch.setattr(GD, "upload_constants", lambda mesh, dt, na: (_Topo(), _Topo()))
+    monkeypatch.setattr(GD, "run_pre", lambda projected, history, taps, constants, selects, q, k, v, beta, g, sig, mask=None, **kw:
+                        fp.run_program([projected, history, *taps, constants, selects, *([mask] if mask else []), q, k, v, beta, g, sig], None))
+    monkeypatch.setattr(GD, "run_post_norm", lambda o16, sig, norm, scalars, projected, gated, history_next, mask=None:
+                        fp.run_program([o16, sig, norm, scalars, projected, *([mask] if mask else []), gated, history_next], None))
+    pad = types.SimpleNamespace(mask_fp32=_Topo(("shard", 3))) if padded else None
+    demo = types.ModuleType(f"{GD.PKG}.ttnn.gdn")
+    demo.active_pad = lambda constants: pad
+    demo.TP_AXIS = 1
+    demo.prefill_linear = lambda x, w, cfg, compute_kernel_config=None: _propagate(_Topo(), [x, w])
+    demo._copy_inplace = lambda src, dst, label: ttnn.copy(src, dst)
+    monkeypatch.setitem(sys.modules, f"{GD.PKG}.ttnn.gdn", demo)
+    shard3 = lambda: _Topo(("shard", 3))                                                    # noqa: E731
+
+    class RowsState:
+        def __init__(self):
+            self.constants = types.SimpleNamespace(rows=2048, tile_rows=2048)
+            self.flat_qk = True
+            self.history, self.q, self.k, self.v, self.beta, self.g, self.output = (shard3() for _ in range(7))
+
+        def validate(self):                         # the demo's contract (gdn.py:1210-1233): every rows tensor head-sharded on dim 3
+            for name in ("history", "q", "k", "v", "beta", "g", "output"):
+                if getattr(self, name).topo != ("shard", 3):
+                    raise RuntimeError(f"head_sharded tensor {name} shards {getattr(self, name).topo}, expected dim 3")
+    contract = types.SimpleNamespace(mark_local_partial=lambda t, **k: setattr(t, "topo", ("rep",)),
+                                     mark_collective_shard=lambda t, shard_dim, **k: setattr(t, "topo", ("shard", shard_dim)))
+    gdn = types.SimpleNamespace(
+        mesh_device="mesh", mesh_contract=contract, collective_topology="Linear", projection_compute_config=None,
+        prefill_dense=types.SimpleNamespace(program_config=lambda *a: None),
+        weights=types.SimpleNamespace(layer_index=0, dt_bias=_Topo(), neg_exp_A=_Topo(), conv_taps=(shard3(),) * 4, norm=_Topo(), out=shard3()),
+        _project_rows_linear=lambda full_hidden, rows_state: shard3(),
+        _chunk_rows=lambda rows_state, initial_state: (_Topo(("shard", 0)), _Topo(("shard", 1))))   # gdn.py:2821 retags o on dim 0
+    rs = RowsState()
+    output, final = GD.rows_body(gdn, shard3(), rs, types.SimpleNamespace(recurrent=_Topo(("shard", 1))))
+    assert output is rs.output and final.topo == ("shard", 1)
+    GD.commit_history(gdn, rs)
+    assert rs.history.topo == ("shard", 3)
+    rs.validate()
+    # the control: without the re-stamps, the history takes o16's dim 0 through post_norm and the commit's copy
+    monkeypatch.setattr(GD, "_HISTORY", {})
+    fp.stamp_topology = lambda t, ref, shard_dim=None: None
+    rs = RowsState()
+    with pytest.raises(RuntimeError, match="history"):
+        GD.rows_body(gdn, shard3(), rs, types.SimpleNamespace(recurrent=_Topo(("shard", 1))))
+        GD.commit_history(gdn, rs)

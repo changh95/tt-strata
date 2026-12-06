@@ -52,6 +52,9 @@ does not change: the run-config keeps the records of the rest of its combination
 serving round): the same selection in the demo's compact form (block ids, tt/patches/p1-slab-indexer 0002) for tt-strata's QSA kernel,
 without the expansion; the same attention rows bit for bit, so the records too stay the rest of the combination's. It needs
 --prefill-qsa slab (refused otherwise, as the engine refuses it).
+`--prefill-gdn slab` (P1 RP2b, docs/tt/prefill-rp2b-gdn.md): tt-strata's pre / post_norm programs around the demo's chunk kernel in every
+prefill slab's GDN layers (tt/patches/p1-slab-gdn). They compute the chain's tensors bit for bit (slab_check gdn's verdict_ours_bitequal),
+so the run-config keeps the records of the rest of its combination. Explicit only, until its serving round.
 `--qsa-split on` (qsa.slab option 2, docs/tt/prefill-rp3-qsa.md §9; with --prefill-qsa slab): every layer's union chunks spread over the whole
 grid. Not bit-equal: its records add `-qsasplit` after `-slabqsa`, required when made; the default where they exist, else off (without them
 an explicit on only reports every replay).
@@ -134,7 +137,8 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None, tt_metal: str | None = None,
           demo_env: dict[str, str] | None = None, decode: str = "demo", resident_kcb_kb: int | None = None, prefill_moe: str = "demo",
           prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
-          expert_layout: str = "packed", gr_partials: str = "gather", prefill_indexer: str = "demo", qsa_split: str = "off") -> dict:
+          expert_layout: str = "packed", gr_partials: str = "gather", prefill_indexer: str = "demo", qsa_split: str = "off",
+          prefill_gdn: str = "demo") -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -167,7 +171,8 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
                 raise SystemExit("--prefill-qsa slab replaces the QSA attention of prefill slabs: it needs --prefill-slab")
             args += ["--prefill-qsa", prefill_qsa]
         for flag, value, what in (("--prefill-ple", prefill_ple, "the PLE injection"), ("--prefill-gr", prefill_gr, "the gated residual"),
-                                  ("--prefill-indexer", prefill_indexer, "the QSA block selection")):
+                                  ("--prefill-indexer", prefill_indexer, "the QSA block selection"),
+                                  ("--prefill-gdn", prefill_gdn, "the GDN body")):
             if value != "demo":
                 if not prefill_slab:
                     raise SystemExit(f"{flag} slab replaces {what} of prefill slabs: it needs --prefill-slab")
@@ -269,6 +274,11 @@ def main(argv: list[str] | None = None) -> int:
                         "needs the patched tree with tt/patches/p1-slab-indexer); the same index rows bit for bit, so the records stay "
                         "those of the rest of the combination; default slab where the tree has the hook and slabs are on, else demo. "
                         "blocks: tt-strata's in the demo's compact form, block ids for tt-strata's QSA kernel (needs --prefill-qsa slab)")
+    p.add_argument("--prefill-gdn", choices=("demo", "slab"), default="demo",
+                   help="the GDN body of the prefill slabs between the projections: the demo's chain or tt-strata's pre / post_norm programs "
+                        "around the demo's chunk kernel (P1 RP2b, docs/tt/prefill-rp2b-gdn.md; needs the patched tree with "
+                        "tt/patches/p1-slab-gdn); the chain's bits, so the records stay those of the rest of the combination; explicit only "
+                        "until its serving round")
     p.add_argument("--fabric", choices=engine_fabric.FABRICS, default=None,
                    help="line: FABRIC_1D over three of the four links; ring: FABRIC_1D_RING over all four (tt/engine/engine_fabric.py; needs the "
                         "patched tree with tt/patches/p1-fabric-ring built); with ring the replay records are the ring path's own when made, else "
@@ -354,7 +364,8 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 ns.replay_gate = ns.replay_gate or "report"
     for flag, value, patch in (("--prefill-ple", ns.prefill_ple, "p1-slab-ple"), ("--prefill-gr", ns.prefill_gr, "p1-slab-gr"),
-                               ("--prefill-indexer", ns.prefill_indexer, "p1-slab-indexer")):
+                               ("--prefill-indexer", ns.prefill_indexer, "p1-slab-indexer"),
+                               ("--prefill-gdn", ns.prefill_gdn, "p1-slab-gdn")):
         if value != "demo" and not ns.tt_metal:
             p.error(f"{flag} slab needs the patched tree (the demo hook of tt/patches/{patch})")
     if ns.gr_partials != "gather" and ns.prefill_gr != "slab":
@@ -436,7 +447,8 @@ def main(argv: list[str] | None = None) -> int:
                 replay_records=absolute(ns.replay_records) if ns.replay_records else None, tt_metal=absolute(ns.tt_metal) if ns.tt_metal else None,
                 demo_env=dict(DEMO_LEVERS) if levers else None, decode=ns.decode, resident_kcb_kb=ns.resident_kcb_kb, prefill_moe=ns.prefill_moe,
                 prefill_qsa=ns.prefill_qsa, fabric=ns.fabric, prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr,
-                expert_layout=ns.expert_layout, gr_partials=ns.gr_partials, prefill_indexer=ns.prefill_indexer, qsa_split=ns.qsa_split)
+                expert_layout=ns.expert_layout, gr_partials=ns.gr_partials, prefill_indexer=ns.prefill_indexer, qsa_split=ns.qsa_split,
+                prefill_gdn=ns.prefill_gdn)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

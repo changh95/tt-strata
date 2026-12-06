@@ -57,6 +57,12 @@ DEMO_LAYER_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/layer.py")
 SLAB_GR_ENV = "QWEN38_SLAB_GR"
 SLAB_GR_ENTRY = "slab.gr:HOOK"
 DEMO_GR_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/gr.py")
+# --prefill-gdn slab (P1 RP2b): every prefill slab's GDN body between the projections by tt-strata's pre / post_norm programs around the
+# demo's chunk kernel (tt/slab/gdn.py HOOK; the chain's bits) through the demo's hook (tt/patches/p1-slab-gdn: ttnn/gdn.py slab_gdn_hook
+# reads QWEN38_SLAB_GDN=module:object for a slab rows state)
+SLAB_GDN_ENV = "QWEN38_SLAB_GDN"
+SLAB_GDN_ENTRY = "slab.gdn:HOOK"
+DEMO_GDN_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py")
 # --prefill-indexer slab (P1 RP3b): every prefill slab's QSA block selection by query rows across the chips (tt/slab/indexer.py
 # sparse_indices: the demo's arithmetic op for op, its index rows bit for bit) through the demo's hook (tt/patches/p1-slab-indexer:
 # ttnn/qsa.py slab_indexer_hook reads QWEN38_SLAB_INDEXER=module:function for a slab's selection)
@@ -130,6 +136,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="the gated residual (hyper-connection read and write) of every prefill slab: the demo's chain, or tt-strata's kernels "
                         "(tt/slab/gr.py; P1 RP2a-1, docs/tt/prefill-rp2-gr.md §4) through the demo's hook (needs tt/patches/p1-slab-gr and "
                         "--prefill-slab)")
+    d.add_argument("--prefill-gdn", choices=("demo", "slab"), default="demo",
+                   help="the GDN body of every prefill slab's GDN layers between the projections: the demo's chain, or tt-strata's pre / "
+                        "post_norm programs around the demo's chunk kernel (tt/slab/gdn.py; P1 RP2b, docs/tt/prefill-rp2b-gdn.md; the chain's "
+                        "bits) through the demo's hook (needs tt/patches/p1-slab-gdn and --prefill-slab)")
     d.add_argument("--gr-partials", choices=("gather", "allreduce"), default="gather",
                    help="--prefill-gr slab: how the gate's 4 chips' fp32 partials are summed: gather (all-gathered, summed in chip order: "
                         "the default) or allreduce (ttnn.all_reduce: another summation order, about -7 ms a 2,048-row slab; "
@@ -271,6 +281,8 @@ def demo_environment(ns: argparse.Namespace) -> None:
         apply_slab_ple_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_gr", "demo") == "slab":
         apply_slab_gr_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
+    if getattr(ns, "prefill_gdn", "demo") == "slab":
+        apply_slab_gdn_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_indexer", "demo") in ("slab", "blocks"):
         apply_slab_indexer_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     # and --decode resident's variables from one N, plus RESIDENT_QSA_INPLACE=1 (tt/engine/engine_resident.py): read at import by the resident, at the mesh open by the demo
@@ -400,6 +412,12 @@ def apply_slab_indexer_env(environ, ns: argparse.Namespace, tt_metal: Path) -> N
     _apply_slab_hook_env(environ, ns, tt_metal, flag="--prefill-indexer", env=SLAB_INDEXER_ENV,
                          entry=SLAB_INDEXER_BLOCKS_ENTRY if blocks else SLAB_INDEXER_ENTRY, demo_py=DEMO_QSA_PY,
                          marker="def slab_indexer_hook", patch="p1-slab-indexer", what="the QSA block selection")
+
+
+def apply_slab_gdn_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
+    """--prefill-gdn slab: QWEN38_SLAB_GDN names tt/slab/gdn.py's HOOK (the demo's gdn.py hook, tt/patches/p1-slab-gdn)."""
+    _apply_slab_hook_env(environ, ns, tt_metal, flag="--prefill-gdn", env=SLAB_GDN_ENV, entry=SLAB_GDN_ENTRY, demo_py=DEMO_GDN_PY,
+                         marker="def slab_gdn_hook", patch="p1-slab-gdn", what="the GDN body")
 
 
 def apply_slab_gr_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:

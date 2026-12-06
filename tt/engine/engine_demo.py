@@ -145,6 +145,19 @@ def prefill_gr_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     return out
 
 
+def prefill_gdn_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
+    """INFO pairs of the prefill slabs' GDN body: `prefill_gdn` = the QWEN38_SLAB_GDN object or "demo"; with tt-strata's programs also
+    the slab bodies so far (0 would mean the hook never ran), the padded ones among them and the slab forms (tt/slab/gdn.py STATS)."""
+    entry = environ.get("QWEN38_SLAB_GDN") or "demo"
+    out = {"prefill_gdn": entry}
+    slab = modules.get("slab.gdn")
+    if entry != "demo" and slab is not None and hasattr(slab, "STATS"):
+        out["prefill_gdn_calls"] = str(slab.STATS["calls"])
+        out["prefill_gdn_padded_calls"] = str(slab.STATS["padded_calls"])
+        out["prefill_gdn_forms"] = "/".join(str(r) for r in sorted(slab.STATS["forms"])) or "none"
+    return out
+
+
 def prefill_indexer_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     """INFO pairs of the prefill slabs' QSA block selection: `prefill_indexer` = the QWEN38_SLAB_INDEXER function or "demo"; with
     tt-strata's also the calls so far (0 would mean the hook never ran), the slab forms it took, its form (tt/slab/indexer.py FORM),
@@ -480,7 +493,7 @@ class DeviceRuntime:
         summary = f"{sum(1 for p in replay['prompts'] if p.get('divergence_index') is None)}/{len(replay['prompts'])} records identical"
         replay = dict(replay, summary=summary)
         info = {"profile": ns.hardware_profile, "weights": source or "checkpoint", "tt_metal": paths.TT_METAL.name, "replay": "pass" if replay["gate_pass"] else "FAIL",
-                "replay_records": summary, **prefill_moe_info(), **prefill_qsa_info(), **prefill_ple_info(), **prefill_gr_info(),
+                "replay_records": summary, **prefill_moe_info(), **prefill_qsa_info(), **prefill_ple_info(), **prefill_gr_info(), **prefill_gdn_info(),
                 **prefill_indexer_info(),
                 **engine_fabric.info(ttnn, fabric, os.environ)}
         if resident_cls is not None:

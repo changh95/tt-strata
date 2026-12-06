@@ -1,0 +1,217 @@
+From 74e464c2404c48b7b418bd3bee9ab0ab31334435 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 12:57:39 +0900
+Subject: [PATCH] qwen38 GDN: a slab's GDN body from an external object
+ (QWEN38_SLAB_GDN=module:object), opt-in
+
+The prefill redesign's RP2b (tt-strata docs/tt/prefill-rp2b-gdn.md): a slab's GDN layer runs about 58 ops between its in-projection and
+its out-projection (the conv window by row-major slices, concats and tilizes, the conv, the gates, the fold, the commit's history),
+about 1.45 ms of its 2.55. With the variable set, forward_rows of a slab rows state (is_slab_rows) hands the gathered hidden rows to the
+named object's rows_body(gdn, full_hidden, rows_state, state), which returns (rows_state.output, the fp32 final state) as the demo's body
+does (checked), and commit_rows_full of a slab rows state lands the next FIR history through its commit_history(gdn, rows_state) in
+place of the slab and padded-slab history branches; the final state's copy stays the demo's. Called in the warm passes and while the
+slab traces are captured. The 32- and 128-row forms, verify and decode keep the demo's chain. Off by default: without the variable
+nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_slab_gdn_hook_no_device.py     | 116 ++++++++++++++++++
+ .../blackhole/qwen38_flash_next/ttnn/gdn.py   |  38 +++++-
+ 2 files changed, 153 insertions(+), 1 deletion(-)
+ create mode 100644 models/demos/blackhole/qwen38_flash_next/tests/test_slab_gdn_hook_no_device.py
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_slab_gdn_hook_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_gdn_hook_no_device.py
+new file mode 100644
+index 0000000..ae59022
+--- /dev/null
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_gdn_hook_no_device.py
+@@ -0,0 +1,116 @@
++# SPDX-FileCopyrightText: Copyright (c) 2026 Tenstorrent AI ULC
++# SPDX-License-Identifier: Apache-2.0
++
++"""The slab GDN hook (``QWEN38_SLAB_GDN=module:object``) without a device: the switch, that only slab rows states take it (the body and
++the commit's history), that its results are checked, that the commit still copies the final state, and that the 32- and 128-row forms
++keep the demo's chain."""
++
++from __future__ import annotations
++
++import sys
++import types
++from types import SimpleNamespace
++
++import pytest
++
++import ttnn
++
++from models.demos.blackhole.qwen38_flash_next.ttnn import gdn as gdn_module
++
++
++class _T:
++    def __init__(self, shape, dtype=ttnn.bfloat16, name="t"):
++        self.shape, self.dtype, self.name = tuple(shape), dtype, name
++
++
++def _rows_state(rows):
++    constants = SimpleNamespace(rows=rows, tile_rows=gdn_module.rows_tile_count(rows), slab_pad=None)
++    return SimpleNamespace(constants=constants, output=_T((1, 1, rows, 640), name="output"), history=_T((1, 1, 32, 2560), name="history"))
++
++
++def _gdn(monkeypatch, calls):
++    gdn = object.__new__(gdn_module.Qwen38TTNNGDN)
++    gdn._validate_state = lambda state: calls.append("validate_state")
++    gdn._validate_rows_state = lambda rows_state: rows_state.constants.rows
++    gdn._all_gather_rows = lambda hidden_rows, rows: _T((1, 1, rows, 2560), name="full_hidden")
++
++    def demo_body():
++        def body(self, full_hidden, rows_state, state, *, full_tile=False):
++            calls.append("demo_body")
++            return rows_state.output, _T((1, 12, 128, 128), ttnn.float32, "demo_final")
++        return body
++    gdn._rows_body = demo_body
++    gdn._validate_chunk_rows = lambda *a, **k: None
++    return gdn
++
++
++def _install(monkeypatch, rows_body=None, name="fake_slab_gdn"):
++    calls = []
++
++    def body(gdn, full_hidden, rows_state, state):
++        calls.append(("rows_body", full_hidden.name))
++        if rows_body is not None:
++            return rows_body(gdn, full_hidden, rows_state, state)
++        return rows_state.output, _T((1, 12, 128, 128), ttnn.float32, "final")
++
++    def commit_history(gdn, rows_state):
++        calls.append(("commit_history", rows_state.history.name))
++    mod = types.ModuleType(name)
++    mod.HOOK = SimpleNamespace(rows_body=body, commit_history=commit_history)
++    monkeypatch.setitem(sys.modules, name, mod)
++    monkeypatch.setenv(gdn_module.SLAB_GDN_ENV, f"{name}:HOOK")
++    monkeypatch.setattr(gdn_module, "_SLAB_GDN_HOOKS", {})
++    return calls
++
++
++def test_the_switch(monkeypatch):
++    monkeypatch.delenv(gdn_module.SLAB_GDN_ENV, raising=False)
++    monkeypatch.setattr(gdn_module, "_SLAB_GDN_HOOKS", {})
++    assert gdn_module.slab_gdn_hook() is None
++    monkeypatch.setenv(gdn_module.SLAB_GDN_ENV, "nocolon")
++    with pytest.raises(ValueError):
++        gdn_module.slab_gdn_hook()
++    _install(monkeypatch)
++    assert hasattr(gdn_module.slab_gdn_hook(), "rows_body")
++
++
++@pytest.mark.parametrize("rows", [512, 1024, 2048])
++def test_the_slab_forms_take_the_hook(monkeypatch, rows):
++    calls = _install(monkeypatch)
++    own = []
++    gdn = _gdn(monkeypatch, own)
++    rows_state, state = _rows_state(rows), SimpleNamespace(recurrent="recurrent")
++    result = gdn.forward_rows(_T((1, 1, rows, 640)), state, rows_state)
++    assert result.hidden_rows is rows_state.output and result.final_state.name == "final" and result.rows_state is rows_state
++    assert calls == [("rows_body", "full_hidden")] and "demo_body" not in own
++    copies = []
++    monkeypatch.setattr(gdn_module, "_copy_inplace", lambda source, target, *, label: copies.append((source.name, target)))
++    monkeypatch.setattr(gdn_module, "_deallocate", lambda *t: None)
++    state.validate = lambda: None
++    gdn.commit_rows_full(state, rows_state, result.final_state)
++    assert copies == [("final", "recurrent")] and calls[-1] == ("commit_history", "history")
++
++
++@pytest.mark.parametrize("rows", [32, 128])
++def test_the_chunk_forms_keep_the_demos_chain(monkeypatch, rows):
++    calls = _install(monkeypatch)
++    own = []
++    gdn = _gdn(monkeypatch, own)
++    rows_state, state = _rows_state(rows), SimpleNamespace(recurrent="recurrent")
++    result = gdn.forward_rows(_T((1, 1, rows, 640)), state, rows_state)
++    assert result.final_state.name == "demo_final" and "demo_body" in own and calls == []
++
++
++def test_the_hooks_results_are_checked(monkeypatch):
++    own = []
++    gdn = _gdn(monkeypatch, own)
++    rows_state, state = _rows_state(2048), SimpleNamespace(recurrent="recurrent")
++    _install(monkeypatch, rows_body=lambda g, h, r, s: (_T((1, 1, 2048, 640)), _T((1, 12, 128, 128), ttnn.float32)))
++    with pytest.raises(RuntimeError, match="rows_state.output"):
++        gdn.forward_rows(_T((1, 1, 2048, 640)), state, rows_state)
++    _install(monkeypatch, rows_body=lambda g, h, r, s: (r.output, _T((1, 12, 128, 64), ttnn.float32)), name="fake_slab_gdn_shape")
++    with pytest.raises(RuntimeError, match="final state"):
++        gdn.forward_rows(_T((1, 1, 2048, 640)), state, rows_state)
++    _install(monkeypatch, rows_body=lambda g, h, r, s: (r.output, _T((1, 12, 128, 128), ttnn.bfloat16)), name="fake_slab_gdn_dtype")
++    with pytest.raises(RuntimeError, match="FP32"):
++        gdn.forward_rows(_T((1, 1, 2048, 640)), state, rows_state)
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py b/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py
+index 41e58b0..4736356 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py
+@@ -11,6 +11,7 @@ gate is ``sigmoid(z)`` (Qwen3.6 uses ``silu(z)``); the row-parallel output is re
+ from __future__ import annotations
+ 
+ import functools
++import importlib
+ import os
+ from dataclasses import dataclass
+ from pathlib import Path
+@@ -82,6 +83,28 @@ QK_L2_NORM_EPS = 1.0e-6
+ # are tolerance class (the norm in fp32 in the kernel vs two BF16 roundings); the chunk forms always run ``heads``.
+ SLAB_QK_ENV = "QWEN38_GDN_SLAB_QK"
+ SLAB_QK_FORMS = ("flat", "heads")
++# QWEN38_SLAB_GDN=module:object (opt-in): a slab's GDN body from an external object instead of the composed slab chain between the
++# gathered hidden rows and rows_state.output. Its `rows_body(gdn, full_hidden, rows_state, state)` returns (rows_state.output, the fp32
++# final state [1, 12, 128, 128] after all rows: what the chain's body returns) and leaves the next FIR history where its
++# `commit_history(gdn, rows_state)` lands it in rows_state.history (rows 0..2, the rest zero, as the chain's commit does). Called in
++# the warm passes and while the slab traces are captured, so they may only enqueue device work. Only slab rows states (is_slab_rows)
++# take it: the 32- and 128-row forms, verify and decode keep the demo's. commit_rows_full still copies the final state itself.
++SLAB_GDN_ENV = "QWEN38_SLAB_GDN"
++_SLAB_GDN_HOOKS: dict[str, Any] = {}
++
++
++def slab_gdn_hook(environ=os.environ):
++    """The object QWEN38_SLAB_GDN names (imported once), or None when it is unset or empty."""
++
++    spec = environ.get(SLAB_GDN_ENV, "")
++    if not spec:
++        return None
++    if spec not in _SLAB_GDN_HOOKS:
++        module, sep, name = spec.partition(":")
++        if not sep or not module or not name:
++            raise ValueError(f"{SLAB_GDN_ENV} must be module:object, got {spec!r}")
++        _SLAB_GDN_HOOKS[spec] = getattr(importlib.import_module(module), name)
++    return _SLAB_GDN_HOOKS[spec]
+ 
+ # Multi-row (MTP verify) path: the chunk kernel is handed exactly one full chunk of
+ # CHUNK_SIZE rows; the rows past the real ones are zeroed on device.  The FIR
+@@ -3017,6 +3040,15 @@ class Qwen38TTNNGDN:
+         self._validate_state(state)
+         rows = self._validate_rows_state(rows_state)
+         full_hidden = self._all_gather_rows(hidden_rows, rows)
++        hook = slab_gdn_hook() if is_slab_rows(rows_state.constants.tile_rows) and not full_tile else None
++        if hook is not None:
++            output, final_state = hook.rows_body(self, full_hidden, rows_state, state)
++            if _tensor_key(output) != _tensor_key(rows_state.output):
++                raise RuntimeError(f"{SLAB_GDN_ENV} rows_body must return rows_state.output")
++            _require_shape(final_state, (1, VALUE_HEADS_PER_DEVICE, HEAD_DIM, HEAD_DIM), label=f"{SLAB_GDN_ENV} final state")
++            if final_state.dtype != ttnn.float32:
++                raise RuntimeError(f"{SLAB_GDN_ENV} final state must be FP32, got {final_state.dtype}")
++            return Qwen38TTNNGDNRowsResult(output, final_state, state, rows_state)
+         # The body between the gather and the result: the chain (``rows_body_composed``) or, on a rows state the
+         # verify-rows wrap owns, its two programs around the public recurrence.
+         body = self._rows_body()
+@@ -3231,7 +3263,11 @@ class Qwen38TTNNGDN:
+             _copy_inplace(final_state, state.recurrent, label="GDN rows committed state")
+             _deallocate(final_state)
+         pad = active_pad(rows_state.constants)
+-        if pad is not None:
++        hook = slab_gdn_hook() if is_slab_rows(rows_state.constants.tile_rows) else None
++        if hook is not None:
++            # QWEN38_SLAB_GDN: the hook's rows body left the next history (the padded slab's too); its commit lands it.
++            hook.commit_history(self, rows_state)
++        elif pad is not None:
+             # A padded slab: the three rows before the first uncommitted one, by the host-written exact 0/1 select.
+             self._select_rows(
+                 pad.gdn_history_select,
+-- 
+2.43.0
+
