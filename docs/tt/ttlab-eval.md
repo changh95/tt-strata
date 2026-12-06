@@ -22,6 +22,8 @@ Paths:
   - output 209 / 190 / 185 tok/s without drafting, and 231 / 233 / 250 tok/s with MTP-4.
   - Ours at the close of P1: prompt 3,774 / 5,542 / 5,800 and output (MTP) 156 / 141 / 136.
   - That is 2.2-2.6x our prompt rate. Its decode without drafting already beats our MTP decode, by 1.3-1.4x; with MTP-4, by 1.5-1.8x.
+  - These output rates need its 26.8 GiB host PLE table in RAM. The first decode of a text whose PLE rows are not in the page cache
+    runs about 1.4x slower: 151 against 209 tok/s at 1K (§3).
 - **Safety:** no forbidden operation, in the source or in the runs.
   - Its firmware is loaded into L1 at runtime.
   - It sends two ARC messages (a clock ceiling, and a clock read).
@@ -76,22 +78,31 @@ Paths:
 
 ## 2. Measured results
 
-| Prompt | Clock | Prompt tok/s (median of 3) | Output tok/s, t1 (no drafting) | Output tok/s, MTP-4 | MTP-4 acceptance |
-| --- | --- | --- | --- | --- | --- |
-| 1K (our ids, 1,000) | 1,350 MHz | 8,338 | 208.6 | 231.2 | 42.8%, 2.71 tok a round |
-| 4K (our ids, 4,000) | 1,350 MHz | 14,567 | 189.9 | 233.2 | 46.2%, 2.85 |
-| 32K text (32,012 its tokens = 26,697 HF) | 1,350 MHz | 12,679 its tokens/s = 10,573 HF tokens/s | 185.4 | 249.8 | 52.7%, 3.11 |
-| 1K | 1,150 MHz prefill ceiling | 7,488 | 147.6 | 164.9 | 42.8% |
-| 4K | 1,150 MHz ceiling | 12,973 | 140.9 | 160.7 | 46.2% |
-| 32K text | 1,150 MHz ceiling | 11,233 its = 9,368 HF tokens/s | 139.0 | 164.4 | 52.7% |
-| **Ours, P1 close** ([qwen-t2-results.md](qwen-t2-results.md)) | 1,350 MHz | 3,747-3,774 / 5,542-5,561 / 5,758-5,800 | | MTP, one draft: 156-157 / 141-154 / 136-141 | |
+| Prompt | Clock | PLE rows in the decode | Prompt tok/s (median of 3) | Output tok/s, t1 (no drafting) | Output tok/s, MTP-4 | MTP-4 acceptance |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1K (our ids, 1,000) | 1,350 MHz | warm | 8,338 | 208.6 | 231.2 | 42.8%, 2.71 tok a round |
+| 4K (our ids, 4,000) | 1,350 MHz | warm | 14,567 | 189.9 | 233.2 | 46.2%, 2.85 |
+| 32K text (32,012 its tokens = 26,697 HF) | 1,350 MHz | warm | 12,679 its tokens/s = 10,573 HF tokens/s | 185.4 | 249.8 | 52.7%, 3.11 |
+| 1K | 1,150 MHz prefill ceiling | cold | 7,488 | 147.6 | 164.9 | 42.8% |
+| 4K | 1,150 MHz ceiling | cold | 12,973 | 140.9 | 160.7 | 46.2% |
+| 32K text | 1,150 MHz ceiling | cold | 11,233 its = 9,368 HF tokens/s | 139.0 | 164.4 | 52.7% |
+| 1K / 4K / 32K text, A0 rerun (queue239, tt/lab build) | 1,350 MHz | cold | 8,330 / 14,540 / 12,674 | 151.3 / 147.1 / 145.6 | 171.1 / 166.5 / 170.2 | same as above |
+| 1K, A/B (queue240): table evicted first | 1,350 MHz | cold | 3,860 (one run, cold) | 151.3 | | |
+| 1K, A/B (queue240): whole table read first | 1,350 MHz | warm (100% resident) | 8,150 (one run) | 208.6 | 228.7 | 42.8% |
+| **Ours, P1 close** ([qwen-t2-results.md](qwen-t2-results.md)) | 1,350 MHz | | 3,747-3,774 / 5,542-5,561 / 5,758-5,800 | | MTP, one draft: 156-157 / 141-154 / 136-141 | |
+
+- **PLE rows:** whether the rows of its host PLE table that this decode reads were in the page cache (§3).
+  - p3c ran the 1,150 MHz runs first. Each of them was the first decode of its text, so its rows were cold.
+  - The 1,350 MHz runs came next and decoded the same greedy text, so their rows were warm.
+  - A0 (queue239) ran after the page cache had been emptied (its first weight load took 260 s, not 31 s), so every decode was cold.
+  - The A/B (queue240, `probes/p1/ql/a0b/`) evicted the table, or read all of it, and checked residency with mincore.
 
 - **Prompt rate:**
   - It is the prompt's tokens over the median wall time of its prefill commands. This excludes tokenizing and HTTP, as our DONE
     `prompt_ms` does.
-  - The first run of each prompt is cold: the host's first touch of the mmap'd PLE table costs 145-437 ms (`ple_host_ovl`), and 1K ran
-    3,597 tok/s. Runs 2 and 3 are warm, and the median is warm.
-- **Output rate:** its hand-off decode over 256 greedy tokens.
+  - The first run of each prompt is cold: the host's first touch of the mmap'd PLE table costs 145-437 ms (`ple_host_ovl`; 142-567 ms
+    in A0), and 1K ran 3,597 tok/s. Runs 2 and 3 are warm, and the median is warm.
+- **Output rate:** its hand-off decode over 256 greedy tokens. It runs once, so a cold table shows in full (§3).
 - **Text:** the first token matches ours (1919) at 1K and 4K. The text agrees for about the first 10 characters, then the two outputs
   diverge (different weights: its RTN bfp4/bfp8 conversion against our Q2_0 pack in BF4), and both are coherent reviews of the code.
 - **Thermal and power** (1 Hz samples, all four chips; we did not reach the power limits the README claims):
@@ -125,24 +136,52 @@ Against its claims (README, single user, MTP-4, through its server with thinking
   benchmark prompts.
 - Its "Track1 B=1 213 t/s" comment (src/qwen38_engine_decode.h:5) matches our measured t1 at 1K (208.6).
 
-## 3. Why decode is about 30% slower under the default prefill ceiling
+## 3. Why the default-ceiling runs decode about 30% slower: cold PLE rows
 
-With the 1,150 MHz ceiling, t1 decode drops from 208.6 to 147.6 tok/s (and similarly at 4K and 32K). The README says decode runs at
-1,350 MHz (README:28, :158). This is a harness effect of `qwen38-pf-run`, not of its server:
-- The prefill runtime sets the ceiling for every prefill chunk of 129 rows or more (`Qwen38PfRuntime::start_cmd`,
-  src/qwen38_pf_rt.h:341-345; `prefill_aiclk_mhz_` defaults to 1,150 on p300c, :79-80). It clears the ceiling only at shutdown
-  (:300).
-- The CLI's decode hand-off (src/qwen38_pf_dev.cpp:507-513, src/qwen38_pf_handoff_run.h:28 and :81) never calls `apply_dvfs(0)`. Our
-  1 Hz clock log shows 1,150 MHz through the decode in every default run, and 1,350 in the no-ceiling runs.
-- Its server does restore the clock:
-  - `switch_image` clears the ceiling on every switch to a decode image (src/qwen38_unified_rt.h:314-316);
+The 1,150 MHz runs decode 147.6 tok/s at 1K against 208.6 without the ceiling, and similarly at 4K and 32K. The cause is the page
+cache of its host PLE table, not mainly the clock.
+
+**How the decode uses the table.**
+- Its B=1 decode is a host loop: one command a token. For each token the host looks up the token's PLE vector and writes it to the
+  device (src/qwen38_pf_handoff_run.h:62-66, and :126 for MTP).
+- A lookup reads 16 rows of 90 B (`kPleHeads`, src/qwen38_ref.h:52) at hashed, random places in `ple-table.bin`
+  (src/qwen38_weights.h:185-189).
+- The table is 28.8 GB (26.8 GiB), mapped from the file with `MADV_RANDOM` (src/qwen38_weights.h:147, :154).
+- A row that is not in the page cache costs a random disk read, and the loop waits for it.
+
+**Measured.**
+- Cold against warm, both at 1,350 MHz on 1K t1: 151.3 against 208.6 tok/s, that is 6.61 against 4.79 ms a token. The extra 1.8 ms
+  fits 16 random disk reads of about 110 µs each (an estimate; we did not trace the reads).
+- The A/B (queue240) shows the table state alone moves decode from the cold rate to the warm one:
+  - table evicted: 151.3;
+  - whole table read first: 208.6, and 228.7 with MTP-4, within 1.1% of p3c's no-ceiling runs.
+- A0 (queue239) ran cold throughout. Its 1,350 MHz decode rates match the 1,150 MHz runs of p3c within 2.5-4.7% (§2).
+- The MTP path looks up rows once a round (src/qwen38_pf_handoff_run.h:126), and each lookup advances the table's n-gram history
+  (src/qwen38_weights.h:192-195). So on the same text it reads other rows than t1 does. A t2-mtp4 run right after the t1 run of the
+  same prompt is still cold: 165 / 161 / 164 in p3c and 171 / 167 / 170 in A0, against 231 / 233 / 250 warm.
+
+**What the clock does to decode alone: not measured.**
+- The CLI's hand-off does leave the ceiling on:
+  - The prefill runtime sets 1,150 MHz for every prefill chunk of 129 rows or more (`Qwen38PfRuntime::start_cmd`,
+    src/qwen38_pf_rt.h:341-345; `prefill_aiclk_mhz_` defaults to 1,150 on p300c, :79-80), and clears it only at shutdown (:300).
+  - The decode hand-off (src/qwen38_pf_dev.cpp:507-513, src/qwen38_pf_handoff_run.h:28 and :81) never calls `apply_dvfs(0)`.
+  - Our 1 Hz log shows 1,150 MHz through the decode in every default run.
+- No run compares warm decode at 1,150 MHz with warm decode at 1,350 MHz.
+- Cold against cold (p3c default against A0), the ceiling's runs are 2.5-4.7% slower. Cold runs depend on the disk, so this is not
+  a measurement of the clock either.
+- An earlier version of this section put the whole slowdown on the ceiling: 1.41x the time a token against 1,350/1,150 = 1.17x.
+  That compared cold with warm.
+- Its server clears the ceiling for decode:
+  - `switch_image` clears it on every switch to a decode image (src/qwen38_unified_rt.h:314-316);
   - the last prefill chunk clears it before the head (src/qwen38_engine_ops.h:163-166).
-  - So served decode runs at 1,350 MHz as the README says.
-- The slowdown is more than the clock alone:
-  - 1.41x the time a token, against 1,350/1,150 = 1.17x.
-  - Our 1 Hz samples cannot say where the rest goes: arbiter dips between samples, or clock-bound polling in its round collectives.
-  - With `TT_Q38_PREFILL_AICLK=0` there is no ARC message at all, and decode is at full speed.
-- Not fixed by us: we change nothing in its tree.
+
+**Host RAM.**
+- The warm rates above need the whole 26.8 GiB table in RAM.
+- Today that is the page cache, which anything that reads large files can evict. Before A0, something emptied it.
+- Its batched path prefetches each batch's rows with `MADV_WILLNEED` (src/qwen38_bm_dev_util.h:110, :194). That overlaps the reads of
+  one batch, but cold rows still come from disk.
+- An engine on this base has to hold the table resident: read it once at open, into anonymous RAM. That is 26.8 GiB of the host's
+  249 GB, in every Strata memory plan for this model.
 
 ## 4. Its tokenizer is not Hugging Face's
 
@@ -230,7 +269,7 @@ place; **firmware** = changes across the three images and the layout.
 | 4 Paged KV | live QSA KV is a fixed region per batch slot (`[max_batch][blks_ch][blk_bytes]`, src/qwen38_bm_fw.h:169-171); only the prefix cache is paged | firmware |
 | 5 KV over a host copy | none. A RAM and SSD session store exists as a host library (src/session.cpp, O_DIRECT SSD records), tested but not wired to serving | host side additive; device-side fills need the device pull (below) |
 | 6 Batching | 8 slots (`TT_BM_MAX_BATCH`, src/qwen38_bm_fw.h:20), mixed positions, MTP-3/4 with batching, `--users`, parallel multi-user QSA (claims: B=8 457 tok/s aggregate end to end) | exists; Strata's batch dialect (BGEN …) is protocol work |
-| 7 PLE rows on the host | yes: host lookup, double-buffered uploads on 4 threads (src/qwen38_engine_ops.h:22-90) | exists |
+| 7 PLE rows on the host | yes: host lookup, double-buffered uploads on 4 threads (src/qwen38_engine_ops.h:22-90); the table must stay resident in RAM (§3) | exists |
 | 8 Expert slot tables, async fills, device pulls, expert ring | experts are addressed base + e x stride in every image (src/qwen38_dec_moe.h:419, :601; src/qwen38_bm_moe.h:150, :431, :626; src/qwen38_pf_moe.h:174, :695). The device never reads host memory | slot tables: firmware (an expert-to-slot table in the three images plus a swap protocol). Fills: CPU MMIO writes exist (5.4 GB/s a chip). Device pulls: additive host side (PIN_PAGES), firmware side small (its P2P code already sends NoC requests to the PCIe tile, src/qwen38_bm_eth.h:144-170, through the window src/tt_backend.cpp:1385-1391 describes) |
 | 9 Elastic memory | one fixed layout per image, a bump allocator at start-up (src/qwen38_pf_rt.h:303-322) | firmware/layout |
 | 10 Pinned arena | none | additive (anonymous memory only; pinning a private file mapping livelocked here) |
@@ -365,8 +404,9 @@ Estimates in weeks of the current team, for Qwen on T2; ranges, not commitments.
 ## 11. Open questions to measure next
 
 - The tokenizer's quality effect (§4) and a converted pack's Ref A' and G7 on tt-lab (§8).
-- Served decode (its server, B=1) at 1,350 MHz on our prompts. §3 says it should match the no-ceiling rows; not measured.
-- The slowdown under the ceiling beyond the clock ratio (§3), if the ceiling is kept.
+- Served decode (its server, B=1) at 1,350 MHz on our prompts, with the PLE table resident. §3 says it should match the warm rows; not
+  measured.
+- Decode at 1,150 MHz against 1,350 MHz with the PLE table warm: the clock's own effect on decode (§3), if the ceiling is kept.
 - A device pull of pinned anonymous host memory from tt-lab firmware, from one chip and from four at once (the four-link rate has
   never been measured; one chip pulled 7.2 GB/s through tt-metal), and whether it is safe alongside its P2P traffic.
 - Batch throughput on our prompts (B=2-8) against the README's claims.
