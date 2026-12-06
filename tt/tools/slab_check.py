@@ -12,6 +12,7 @@
     slab_check.py ple       --out OUT.json [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [--ple-chunks] [-- ENGINE OPTIONS]
     slab_check.py cs-g2     --out OUT.json [--rows 2048] [--hot 600] [--reps 10] [--no-cs-variants] [-- ENGINE OPTIONS]   (tt/tools/slab_check_cs.py)
     slab_check.py moe-cs    --out OUT.json [--cs-layers 0,mtp] [--cs-root DIR] [--cs-oracle-tokens 32] [--reps 10] [-- ENGINE OPTIONS]
+    slab_check.py gdn       --out OUT.json [--gdn-layers 0,22,46] [--gdn-fused] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [-- ENGINE OPTIONS]   (tt/tools/slab_check_gdn.py)
 
 Run with the demo's python, on cores 1-7 and 9-15, with nothing else on the chips (one device process at a time), under
 tt/tools/thermal_log.py. ENGINE OPTIONS are the serving run-config's args: the mesh (and for `moe` the whole engine) opens as the engine
@@ -868,7 +869,7 @@ def run_synthetic(ns, ens, log) -> dict:
 # was refused against --prefill-moe slab). So each mode puts its own component back on the demo's path; the others stay as served.
 TAPPED = {"moe": ("prefill_moe", ("QWEN38_SLAB_MOE_CHUNKS",)), "moe-cs": ("prefill_moe", ("QWEN38_SLAB_MOE_CHUNKS",)),
           "qsa": ("prefill_qsa", ()), "gr": ("prefill_gr", ("QWEN38_SLAB_GR",)),
-          "ple": ("prefill_ple", ("QWEN38_SLAB_PLE", "QWEN38_SLAB_PLE_CHUNK"))}
+          "ple": ("prefill_ple", ("QWEN38_SLAB_PLE", "QWEN38_SLAB_PLE_CHUNK")), "gdn": ("prefill_gdn", ("QWEN38_SLAB_GDN",))}
 
 
 def tap_engine(mode: str, ens, environ=os.environ) -> dict:
@@ -902,6 +903,8 @@ def tap_environment(mode: str, ns, ens, environ=os.environ) -> dict:
         environ["SLAB_TAP_QSA_LAYER"] = str(ns.qsa_layer)
     elif mode == "gr":
         environ["SLAB_TAP_GR_LAYERS"] = ",".join(str(x) for x in ns.gr_layers)
+    elif mode == "gdn":
+        environ["SLAB_TAP_GDN_LAYERS"] = ",".join(str(x) for x in ns.gdn_layers)
     elif mode != "ple":
         raise ValueError(f"no tap for mode {mode!r}")
     environ["SLAB_TAP_ROWS"] = str(ns.rows)
@@ -2733,7 +2736,7 @@ def analyze_qsa(dev: dict, ours: dict | None = None) -> dict:
 def main(argv: list[str]) -> int:
     own, engine_argv = (argv[: argv.index("--")], argv[argv.index("--") + 1:]) if "--" in argv else (argv, [])
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("mode", choices=("synthetic", "moe", "qsa", "qsa-synthetic", "gr", "ple", "cs-g2", "moe-cs", "indexer"))
+    ap.add_argument("mode", choices=("synthetic", "moe", "qsa", "qsa-synthetic", "gr", "ple", "cs-g2", "moe-cs", "indexer", "gdn"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--rows", type=int, default=2048)
     ap.add_argument("--reps", type=int, default=10)
@@ -2758,6 +2761,11 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--gr-programs", action="store_true",
                     help="gr: each program of one read and the write timed alone on the tapped inputs, our kernels with work left out and "
                          "on fewer cores (RP2a-1's speed breakdown; timing only)")
+    import slab_check_gdn
+    ap.add_argument("--gdn-layers", type=slab_check_gdn.gdn_layers, default=slab_check_gdn.gdn_layers("0,22,46"),
+                    help="gdn: the backbone GDN layers tapped (0..47, not 3 mod 4)")
+    ap.add_argument("--gdn-fused", action="store_true",
+                    help="gdn: also the demo's fused gdn_pre_rows / gdn_post_rows at the slab's NC on the tapped tensors, bit for bit and timed")
     ap.add_argument("--p0-prompt-name", default="code-review-4000-r0", help="qsa: the prompt of the position-0 slab, cut to --p0-tokens")
     ap.add_argument("--p0-tokens", type=int, default=2560, help="qsa: one 2048-row slab at position 0 and a short tail")
     ap.add_argument("--tap-only", action="store_true", help="qsa: the demo's op against the oracle only (RP3a (a))")
@@ -2853,6 +2861,8 @@ def main(argv: list[str]) -> int:
         M.pin_cpus(ens)
         M.demo_environment(ens)
         report = slab_check_cs.run_cs_g2(ns, ens, log)
+    elif ns.mode == "gdn":
+        report = slab_check_gdn.run_gdn(ns, ens, log)
     elif ns.mode == "moe-cs":
         import slab_check_cs
         ns.cs_root = ns.cs_root or str(slab_check_cs.CS_ROOT)
@@ -2867,6 +2877,7 @@ def main(argv: list[str]) -> int:
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr",
                                           "verdict_layouts", "verdict_projections", "verdict_speed", "warmed", "ours", "summary", "verdict_g2", "verdict_variants", "verdict_cs",
                                           "verdict_ple_chunks", "verdict_bitequal", "late", "form_errors", "verdict_blocks", "verdict_split",
+                                          "verdict_fused_bitequal", "fused_ms_a_slab", "l1", "cb_regions",
                                           "sums_vs_oracle", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)

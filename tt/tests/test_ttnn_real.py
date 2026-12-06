@@ -29,6 +29,8 @@ INDEXER_KWARGS = {
     "add": ["memory_config", "fast_and_approximate_mode"],
     "clone": ["memory_config"],
 }
+# the check tools' sources that run on the device: the GDN tap and slab_check gdn (P1 RP2b step 1)
+CHECKS = [SLAB / "gdn_tap.py", SLAB.parent / "tools" / "slab_check_gdn.py"]
 
 
 @pytest.fixture(scope="module")
@@ -40,6 +42,13 @@ def real():
 
 @pytest.mark.parametrize("path", DROP_INS, ids=[p.name for p in DROP_INS])
 def test_every_ttnn_name_a_drop_in_uses_exists(real, path):
+    chains = R.ttnn_chains(path)
+    assert chains, path
+    assert R.missing(chains) == [], f"{path.name} uses ttnn names the real module lacks"
+
+
+@pytest.mark.parametrize("path", CHECKS, ids=[p.name for p in CHECKS])
+def test_every_ttnn_name_a_check_tool_uses_exists(real, path):
     chains = R.ttnn_chains(path)
     assert chains, path
     assert R.missing(chains) == [], f"{path.name} uses ttnn names the real module lacks"
@@ -58,7 +67,8 @@ STAND_INS = {"test_slab_gr": (lambda m: m.fake_ttnn(set(), []), set()),
              "test_slab_gr_tap": (lambda m: m.fake_ttnn(), {"calls", "capture", "tracing"}),
              "test_slab_qsa_tap": (lambda m: m.fake_ttnn([]), set()),
              "test_slab_ple": (lambda m: m.fake_ttnn([]), set()),
-             "test_prefill_blocks": (lambda m: m.fake_ttnn([]), set())}
+             "test_prefill_blocks": (lambda m: m.fake_ttnn([]), set()),
+             "test_slab_gdn_tap": (lambda m: m.fake_ttnn([]), {"tracing", "capture"})}
 
 
 @pytest.mark.parametrize("name", sorted(STAND_INS))
