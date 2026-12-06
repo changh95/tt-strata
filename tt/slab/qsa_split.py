@@ -251,14 +251,31 @@ class SlabQsaSplit:
         part_ml = alloc([1, 1, s.slots * 2 * s.qh * 32, 32], ttnn.bfloat16, ttnn.TILE_LAYOUT)
         return lst, counts, part_o, part_ml
 
-    def run(self, query, indices, cache, pos=None):
+    def poison(self, part_o, part_ml) -> None:
+        """Checks only (slab_check --qsa-split-poison; serving never calls it): NaN in every slot of the partial outputs and statistics
+        before the attend, so a merge that read a slot no attend core wrote gives NaN rows instead of whatever the buffer held (zeros in
+        a fresh process, which cancel in the combine and would hide it). A host write per chip (ttnn.copy_host_to_device_tensor,
+        ttnn/cpp/ttnn-nanobind/operations/core.cpp:328-345, as tt/resident/r7_engine.py uses it), no program: eager calls only, never in
+        a trace."""
+        import torch
+        ttnn = self.ttnn
+        chips = self.mesh.get_num_devices()
+        for t in (part_o, part_ml):
+            shape = [int(x) for x in t.shape]
+            host = torch.full([chips * shape[0], *shape[1:]], float("nan"), dtype=torch.bfloat16)
+            ttnn.copy_host_to_device_tensor(ttnn.from_torch(host, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT,
+                                                            mesh_mapper=ttnn.ShardTensorToMesh(self.mesh, dim=0)), t)
+
+    def run(self, query, indices, cache, pos=None, poison: bool = False):
         """Enqueue the three programs; returns a new [1, 6, rows, 256] BF16 TILE output in DRAM. The blocks select: `indices` the block
-        ids, `pos` the position."""
+        ids, `pos` the position. `poison` (checks only): the partial buffers NaN before the attend (poison())."""
         ttnn = self.ttnn
         lst, counts, part_o, part_ml = self.buffers()
         out = ttnn.allocate_tensor_on_device(ttnn.Shape([1, HEADS, self.shape.rows, HEAD_DIM]), ttnn.bfloat16, ttnn.TILE_LAYOUT, self.mesh,
                                              ttnn.DRAM_MEMORY_CONFIG)
         try:
+            if poison:
+                self.poison(part_o, part_ml)
             ttnn.generic_op([indices, *([pos] if pos is not None else []), counts, lst], self.mark_program(indices, lst, counts, pos))
             ttnn.generic_op([query, lst, counts, cache, part_o, part_ml, out],
                             self.attend_program(query, lst, counts, cache, out, part_o, part_ml))

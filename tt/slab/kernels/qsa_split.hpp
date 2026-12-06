@@ -6,11 +6,14 @@
 // that it covers every chunk of every tile exactly once.
 //
 // The layer's chunks in tile order are positions 0 .. T - 1 (tile t's chunks n_t = chunk_count(K_t) at P_t .. P_t + n_t - 1, P the
-// prefix sums). Core k of N takes the positions [k T / N, (k + 1) T / N) (64-bit products, floor), so the cores' ranges tile [0, T)
-// with sizes differing by at most one. A core's segments are its range cut at the tile boundaries: (tile t, chunks c0 .. c1 - 1 of the
-// tile). A tile whose chunks one core holds whole is finished by that core; any other tile's segments leave partial (m, l, O) states,
-// each in slot k + t (k and t never both stay the same from one segment to the next along the positions, so k + t is unique), merged by
-// the merge program's core for that tile. Integer arithmetic only, the same on every RISC-V and on the host.
+// prefix sums). With U = min(N, T) cores taking positions, core k < U takes [k T / U, (k + 1) T / U) (64-bit products, floor) and the
+// cores from U on take none, so the used cores' ranges tile [0, T) with sizes differing by at most one and none of them empty. (With
+// N over T cores some ranges would be empty, and an idle core could sit between two cores of one tile: the merge, which reads the slots
+// of the tile's cores first .. last, would read the idle core's slot, which no one wrote.) A core's segments are its range cut at the
+// tile boundaries: (tile t, chunks c0 .. c1 - 1 of the tile). A tile whose chunks one core holds whole is finished by that core; any
+// other tile's segments leave partial (m, l, O) states, each in slot k + t (k and t never both stay the same from one segment to the
+// next along the positions, so k + t is unique), merged by the merge program's core for that tile. Integer arithmetic only, the same on
+// every RISC-V and on the host.
 #pragma once
 
 #include <stdint.h>
@@ -36,10 +39,18 @@ inline uint32_t tile_chunks(const uint32_t* K, uint32_t tiles, uint32_t chunk, u
     return total;
 }
 
-// Core k's position range [lo, hi) of T over N cores.
+// Core k's position range [lo, hi) of T over the U = min(N, T) used cores: every core when the layer has at least as many chunks, else
+// one chunk a core and the rest idle (an empty range); a used core's range is never empty. T >= N: the division by N as before (the
+// kernels pass N as a compile-time constant, so 1024- and 2048-row slabs run the same instructions); T < N: core k < T takes position
+// k, no division.
 inline void core_range(uint32_t total, uint32_t cores, uint32_t k, uint32_t& lo, uint32_t& hi) {
-    lo = static_cast<uint32_t>(static_cast<uint64_t>(k) * total / cores);
-    hi = static_cast<uint32_t>(static_cast<uint64_t>(k + 1) * total / cores);
+    if (total >= cores) {
+        lo = static_cast<uint32_t>(static_cast<uint64_t>(k) * total / cores);
+        hi = static_cast<uint32_t>(static_cast<uint64_t>(k + 1) * total / cores);
+        return;
+    }
+    lo = k < total ? k : total;
+    hi = k < total ? k + 1 : total;
 }
 
 // Core k's segments, in position order, into out[0 .. returned) (at most `tiles` of them).
@@ -63,7 +74,8 @@ inline uint32_t core_segments(const uint32_t* n, const uint32_t* P, uint32_t til
     return m;
 }
 
-// The cores whose ranges meet tile t, k_first .. k_last (its segments' slots are k + t for those k): one core, the tile is whole.
+// The cores whose ranges meet tile t, k_first .. k_last (its segments' slots are k + t for those k; every core between them holds one
+// of its segments, as no used core's range is empty): one core, the tile is whole.
 inline void tile_cores(const uint32_t* n, const uint32_t* P, uint32_t total, uint32_t cores, uint32_t t, uint32_t& k_first,
                        uint32_t& k_last) {
     const uint32_t a = P[t], b = P[t] + n[t];

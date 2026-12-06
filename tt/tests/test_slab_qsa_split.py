@@ -2,7 +2,8 @@
 (tt/tests/slab_qsa_split_harness.cpp, under AddressSanitizer): every core computes its segments on its own from the tiles' key counts;
 together they must cover every chunk of every tile exactly once, in order, the ranges balanced to one chunk, each tile's cores
 (tile_cores, what the merge program reads) exactly the cores that hold its segments, a tile held whole by one core never merged, and
-the partial slots unique and inside the partial buffers. A mismatch would drop or double a chunk without an error. Device-free."""
+the partial slots unique and inside the partial buffers. A mismatch would drop or double a chunk without an error, or (an idle core
+between two cores of a tile) have the merge read a slot no core wrote, run-to-run garbage in the rows. Device-free."""
 import random
 import shutil
 import subprocess
@@ -55,6 +56,11 @@ def check(res, K, cores):
     assert res["total"] == sum(n)
     sizes = [hi - lo for lo, hi in res["ranges"].values()]
     assert sorted(res["ranges"]) == list(range(cores)) and max(sizes) - min(sizes) <= 1 and sum(sizes) == sum(n)
+    used = min(cores, sum(n))                                # the cores that take chunks, never an empty range among them
+    assert all((hi > lo) == (k < used) for k, (lo, hi) in res["ranges"].items())
+    idle = {k for k, (lo, hi) in res["ranges"].items() if hi == lo}
+    for t, (first, last) in res["tiles"].items():            # no idle core inside any tile's range (what the merge reads)
+        assert not [k for k in idle if first <= k <= last], (t, first, last, sorted(idle)[:8])
     covered = {t: [] for t in range(tiles)}
     for s in res["segs"]:
         assert 0 <= s["c0"] < s["c1"] <= n[s["tile"]]
@@ -64,6 +70,7 @@ def check(res, K, cores):
         assert [c for c0, c1, _ in spans for c in range(c0, c1)] == list(range(n[t])), (t, spans)
         assert [k for *_, k in spans] == sorted(k for *_, k in spans)
         cores_t = [k for *_, k in spans]
+        # the merge reads slot k + t of every core k in tile_cores' first .. last: each of them wrote it (no idle core between)
         assert res["tiles"][t] == (cores_t[0], cores_t[-1]) and cores_t == list(range(cores_t[0], cores_t[-1] + 1))
         whole = [s["whole"] for s in res["segs"] if s["tile"] == t]
         assert whole == ([1] if len(spans) == 1 else [0] * len(spans))
@@ -106,6 +113,46 @@ def test_the_serving_shape_near_30k_balances_the_chunks(harness):
     assert max(sizes) <= -(-sum(chunks_of(k) for k in K) // 110) and max(len(v) for v in covered.values()) <= 4
 
 
+def p0_counts(rows: int, P: int = 0) -> list:
+    """A slab's tile key counts where every row takes every token up to its own (unions below 2,048 tokens): 32 (t + 1) + P."""
+    return [P + 32 * (t + 1) for t in range(rows // 32)]
+
+
+@pytest.mark.parametrize("rows, P", [(256, 0), (512, 0), (768, 0), (1024, 0), (2048, 0), (512, 512), (256, 1536)])
+def test_short_slabs_over_the_serving_grid_merge_only_slots_their_cores_wrote(harness, rows, P):
+    """The serving grid's 110 cores on every slab form at P 0 and two short ones higher. Where a slab has fewer chunks than cores (the
+    256- and 512-row forms at low positions: 12 to 108 chunks) each used core takes one chunk and the rest idle, so every tile's cores
+    are consecutive and hold its segments. Before the fix an idle core sat between a tile's cores and the merge read its slot unwritten
+    (512 rows at P 0: 40 such slots)."""
+    K = p0_counts(rows, P)
+    res = run(harness, K, 110)
+    check(res, K, 110)
+    assert any(first < last for first, last in res["tiles"].values())     # the case has merged tiles
+
+
+def test_few_chunks_over_many_cores(harness):
+    """Random layers with fewer chunks than cores: 4 to 24 tiles of 1 to 6 chunks, 1 to 100 cores more than chunks."""
+    rng = random.Random(11)
+    for _ in range(80):
+        tiles = rng.choice([4, 8, 16, 24])
+        K = [rng.randint(0, 6 * 128) for _ in range(tiles)]
+        total = sum(chunks_of(k) for k in K)
+        cores = rng.randint(total + 1, total + 100)
+        check(run(harness, K, cores), K, cores)
+
+
+@pytest.mark.parametrize("cores", [24, 110])
+def test_every_total_below_the_core_count(harness, cores):
+    """Every layer size T = 1 .. N - 1 chunks (tiles of random lengths, at most 64 tiles): no idle core inside any tile's range."""
+    rng = random.Random(cores)
+    for total in range(1, cores):
+        tiles = rng.randint(1, min(64, total))
+        cuts = sorted(rng.sample(range(1, total), tiles - 1)) if tiles > 1 else []
+        n = [b - a for a, b in zip([0] + cuts, cuts + [total])]
+        K = [x * CHUNK - rng.randint(0, CHUNK - 1) for x in n]
+        check(run(harness, K, cores), K, cores)
+
+
 def test_a_wrong_partition_would_be_caught():
     """Negative control: the checker refuses a partition that drops or doubles a chunk."""
     K = [300, 300]
@@ -116,6 +163,11 @@ def test_a_wrong_partition_would_be_caught():
         bad = dict(good, segs=[bad_seg] + good["segs"][1:] + ([good["segs"][0]] if bad_seg["c1"] == 3 else []))
         with pytest.raises(AssertionError):
             check(bad, K, 2)
+    # an idle core between a tile's two cores (the old partition of 2 chunks over 3 cores): the merge would read core 1's slot unwritten
+    gap = {"total": 2, "ranges": {0: (0, 1), 1: (1, 1), 2: (1, 2)}, "tiles": {0: (0, 2)},
+           "segs": [dict(core=0, tile=0, c0=0, c1=1, slot=0, whole=0), dict(core=2, tile=0, c0=1, c1=2, slot=2, whole=0)]}
+    with pytest.raises(AssertionError):
+        check(gap, [200], 3)
 
 
 # ---- the three programs' kernels walked on the host (tt/tests/slab_qsa_split_walk.cpp) ---------------------------------------------------
@@ -194,7 +246,10 @@ def one_program_chunks(tmp: Path, idx, P: int, blocks: bool):
     return {(int(f[1]), int(f[2]), f[3], f[4]) for f in (line.split() for line in res["out"].splitlines()) if f and f[0] == "chunk"}
 
 
-CASES = {"p0": (0, False), "far-rows": (4032, False), "far-blocks": (4032, True), "mid-blocks": (1000, True)}
+CASES = {"p0": (0, False), "far-rows": (4032, False), "far-blocks": (4032, True), "mid-blocks": (1000, True), "short": (300, False)}
+# (case, cores) walked: every case on 3, 5 and 9 cores; "short" (tiles of 3 and 4 chunks, 14 chunks) also on 24 cores, more cores than
+# chunks, where the old partition left idle cores between a tile's cores
+WALKS = [(case, cores) for case in CASES for cores in (3, 5, 9)] + [("short", 24)]
 
 
 def inputs(case):
@@ -210,13 +265,11 @@ def inputs(case):
 @pytest.fixture(scope="module")
 def walks(tmp_path_factory):
     root = tmp_path_factory.mktemp("qsa-split-walk")
-    jobs = [(case, cores) for case in CASES for cores in (3, 5, 9)]
+    builds = sorted({(cores, CASES[case][1]) for case, cores in WALKS})
     with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-        exes = dict(zip([(c, b) for b in (False, True) for c in (3, 5, 9)],
-                        pool.map(lambda cb: build_walk(root / f"w{cb[0]}-{int(cb[1])}", *cb),
-                                 [(c, b) for b in (False, True) for c in (3, 5, 9)])))
+        exes = dict(zip(builds, pool.map(lambda cb: build_walk(root / f"w{cb[0]}-{int(cb[1])}", *cb), builds)))
     out = {}
-    for case, cores in jobs:
+    for case, cores in WALKS:
         P, ids, _ = inputs(case)
         blocks = CASES[case][1]
         out[(case, cores)] = walk(exes[(cores, blocks)], P, ids, cores, blocks)
@@ -224,8 +277,7 @@ def walks(tmp_path_factory):
     return out
 
 
-@pytest.mark.parametrize("cores", [3, 5, 9])
-@pytest.mark.parametrize("case", list(CASES))
+@pytest.mark.parametrize("case, cores", WALKS)
 def test_the_split_programs_read_every_chunk_once_and_write_every_tile_once(walks, case, cores):
     res = walks[(case, cores)]
     assert res["ok"], res["out"][-800:] + res["err"]
@@ -301,3 +353,32 @@ def test_the_merge_keeps_the_kernels_accuracy(case, kw):
             fp32 = Q.stats(Q.flash_split_model(q, k, v, take, bounds, merge_bf16=False), want)["rel"]
             assert split <= one * 1.05, (case, n_chunks, parts, split, one)
             assert abs(split - fp32) <= 0.002, (case, n_chunks, parts, split, fp32)
+
+
+def test_poison_fills_every_partial_slot_before_the_attend_and_serving_never_poisons():
+    """--qsa-split-poison (checks only): SlabQsaSplit.run(poison=True) writes NaN into the partial outputs and statistics, every chip, the
+    buffers' own shapes, before the mark, attend and merge programs; run() without it (serving: tt/slab/qsa.py attention_rows) writes
+    nothing."""
+    import types
+    log = []
+    fake = types.SimpleNamespace(
+        DRAM_MEMORY_CONFIG="dram", TILE_LAYOUT="tile", bfloat16="bf16", Shape=list,
+        ShardTensorToMesh=lambda mesh, dim: ("shard", dim),
+        from_torch=lambda t, dtype, layout, mesh_mapper: ("host", tuple(t.shape), bool(torch.isnan(t.float()).all()), layout, mesh_mapper),
+        copy_host_to_device_tensor=lambda host, dev: log.append(("copy", host, dev)),
+        allocate_tensor_on_device=lambda shape, dtype, layout, mesh, mem: ("out", tuple(shape)),
+        generic_op=lambda tensors, program: log.append(("op", program)),
+        deallocate=lambda t: log.append(("free", t)))
+    part_o = types.SimpleNamespace(shape=(1, 1, 174 * 6 * 32, 256), name="part_o")
+    part_ml = types.SimpleNamespace(shape=(1, 1, 174 * 12 * 32, 32), name="part_ml")
+    me = types.SimpleNamespace(ttnn=fake, mesh=types.SimpleNamespace(get_num_devices=lambda: 4), shape=types.SimpleNamespace(rows=512),
+                               buffers=lambda: ("lst", "counts", part_o, part_ml),
+                               mark_program=lambda *a: "mark", attend_program=lambda *a: "attend", merge_program=lambda *a: "merge")
+    me.poison = lambda o, ml: SS.SlabQsaSplit.poison(me, o, ml)
+    SS.SlabQsaSplit.run(me, "q", "idx", "cache", poison=True)
+    assert [e[0] for e in log[:2]] == ["copy", "copy"] and [e[1] for e in log if e[0] == "op"] == ["mark", "attend", "merge"]
+    for (_, host, dev), want in zip(log[:2], (part_o, part_ml)):
+        assert dev is want and host == ("host", (4, *want.shape[1:]), True, "tile", ("shard", 0))
+    log.clear()
+    SS.SlabQsaSplit.run(me, "q", "idx", "cache")
+    assert not [e for e in log if e[0] == "copy"] and [e[1] for e in log if e[0] == "op"] == ["mark", "attend", "merge"]

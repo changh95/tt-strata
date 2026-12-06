@@ -2145,7 +2145,8 @@ def run_ours_qsa(ttnn, mesh, tap: dict, ns, ours_rep: dict, name: str, log, guar
         if i == 0 and getattr(ns, "qsa_blocks", False) and dev is not None:
             rec["blocks"] = run_blocks_select(ttnn, mesh, tap["query"], cache, dev, shape, got, ns.reps, log, guard, f"{name} {key}")
         if i == 0 and getattr(ns, "qsa_split", False):
-            r_split, got_split = run_split_qsa(ttnn, mesh, tap["query"], tap["indices"], cache, shape, ns.reps, log, guard, f"{name} split")
+            r_split, got_split = run_split_qsa(ttnn, mesh, tap["query"], tap["indices"], cache, shape, ns.reps, log, guard, f"{name} split",
+                                               poison=getattr(ns, "qsa_split_poison", False))
             rec.setdefault("also", {})["split"] = r_split
             if got_split:
                 outs["split"] = got_split
@@ -2230,20 +2231,23 @@ def run_blocks_select(ttnn, mesh, query, cache, dev: dict, rows_shape, rows_got:
     return rec
 
 
-def run_split_qsa(ttnn, mesh, query, indices, cache, rows_shape, reps: int, log, guard, what: str) -> tuple[dict, list]:
+def run_split_qsa(ttnn, mesh, query, indices, cache, rows_shape, reps: int, log, guard, what: str,
+                  poison: bool = False) -> tuple[dict, list]:
     """The split (tt/slab/qsa_split.py: mark, attend over the whole grid, merge) on the same inputs as `rows_shape`: twice (bit-equal) and
-    timed as run_qsa_shape; per chip [6, rows, 256] float. Errors reported, not raised."""
+    timed as run_qsa_shape; per chip [6, rows, 256] float. `poison`: both checked runs with NaN in every partial slot first
+    (SlabQsaSplit.poison: a slot read unwritten makes NaN rows, caught by `finite` and the oracle; the timing trace runs unpoisoned).
+    Errors reported, not raised."""
     import torch
     from slab import qsa_split as SS
     grid = mesh.compute_with_storage_grid_size()
     shape = SS.SplitShape(rows=rows_shape.rows, allocated=rows_shape.allocated, cores=grid.x * grid.y, skt=rows_shape.skt)
-    rec: dict = {"shape": dataclasses.asdict(shape), "l1_bytes": shape.l1_bytes(), "cores": shape.cores}
+    rec: dict = {"shape": dataclasses.asdict(shape), "l1_bytes": shape.l1_bytes(), "cores": shape.cores, "poisoned": bool(poison)}
     try:
         prog = SS.SlabQsaSplit(mesh, shape)
         t0 = time.perf_counter()
         with bounded(f"our QSA split, {what} (first runs)", STEP_BUDGET_S, log):
-            a = prog.run(query, indices, cache)
-            b = prog.run(query, indices, cache)
+            a = prog.run(query, indices, cache, poison=poison)
+            b = prog.run(query, indices, cache, poison=poison)
             ttnn.synchronize_device(mesh)
         rec["first_runs_s"] = round(time.perf_counter() - t0, 2)
     except Exception as e:                                       # noqa: BLE001
@@ -2457,7 +2461,8 @@ def run_qsa_synthetic(ns, ens, log) -> dict:
                 log(json.dumps({"l1_query": rec}))
             if getattr(ns, "qsa_split", False):                  # the split on the same inputs (tt/slab/qsa_split.py)
                 main = SQ.QsaShape(rows=rows, allocated=T, qh=ns.qsa_qh, skt=ns.qsa_skt)
-                rec, got = run_split_qsa(ttnn, mesh, qd, idxd, cd, main, ns.reps, log, guard, f"{case} split")
+                rec, got = run_split_qsa(ttnn, mesh, qd, idxd, cd, main, ns.reps, log, guard, f"{case} split",
+                                         poison=getattr(ns, "qsa_split_poison", False))
                 rec["vs_oracle"] = []
                 for c in range(chips) if got else ():
                     ref = Q.oracle(q[0, c * SQ.HEADS:(c + 1) * SQ.HEADS].float(), idx, cache[c, 0].float(), real)
@@ -2870,6 +2875,9 @@ def main(argv: list[str]) -> int:
                     help="qsa: also the split (tt/slab/qsa_split.py, docs/tt/prefill-rp3-qsa.md §9) on the tapped inputs: repeat, kernel, "
                          "accuracy against the oracle and the demo with the margins per chip, its time (verdict_split); qsa-synthetic: on "
                          "p0 and far against the oracle (the broken-kernel bar), repeat, its time")
+    ap.add_argument("--qsa-split-poison", action="store_true",
+                    help="qsa, qsa-synthetic with --qsa-split: the split's two checked runs with NaN in every partial slot first "
+                         "(SlabQsaSplit.poison), so a merge that read a slot no core wrote fails `finite` and the oracle")
     ap.add_argument("--qsa-blocks", action="store_true",
                     help="qsa: also the main shape's blocks select (block ids from the tapped rows and the position; docs/tt/prefill-rp3-qsa.md "
                          "§8): bit-equal to the index rows' run, timed (verdict_blocks)")

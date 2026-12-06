@@ -353,6 +353,28 @@ the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994
   chunk; each tile's cores as the merge reads them are exactly the cores holding its segments; a tile held whole is never merged; the
   slots are unique and inside cores + tiles - 1; for tiles of 16, 32, 64, 1 to 140 cores, padding-only tiles, one giant tile, random
   counts. A negative control shows the checker refuses a partition that drops or doubles a chunk.
+- **Fewer chunks than cores (fixed 2026-12-06).** As first built, core k took [k T / N, (k + 1) T / N) of all N = 110 cores even when
+  the layer had fewer chunks T than cores. Some ranges were then empty, and an idle core could sit between two cores of one tile. The
+  merge reads slot k + t of every core from the tile's first to its last (qsa_merge_reader.cpp), so it read the idle cores' slots, which
+  no core wrote. The partial buffers are allocated per call and not zeroed, so inside a trace a stale max entered the combine: wrong
+  rows that change from run to run. It happens on 512-row slabs at low positions (dense unions: T = 40 at P 0, about 104 at P 512),
+  and on 256 and 768 rows at P 0 (T = 12 and 84) where those forms run; never on 1024 or 2048 rows (T >= 144 and >= 544). The measured
+  cost table with the tail fold puts short prompts on one padded 512-row slab at P 0 (chat 177 and summary 221 tokens), and the
+  leave-one-out records round's full configuration gave different streams in chat, summary, document and refactor across two passes;
+  this defect accounts for chat and summary. queue217 checked only 2048-row slabs, and the host tests had no layer with fewer chunks than
+  cores and tiles of more than one chunk.
+- **The fix.** The partition takes U = min(N, T) cores (qsa_split.hpp core_range): with T >= N the division by the compile-time N as
+  before, so 1024- and 2048-row slabs run the same instructions and the same segments; with T < N core k < T takes position k, no
+  division, and the rest idle. No used core's range is empty, so a tile's cores are consecutive and each wrote its slot. Host checks
+  (test_slab_qsa_split.py): every slab form at P 0 and two short ones higher over 110 cores; every T from 1 to N - 1 over 24 and 110
+  cores; 80 random layers with fewer chunks than cores; no idle core inside any tile's range in every case; a negative control with an
+  idle core between a tile's cores; the three programs' walk on a 14-chunk layer over 24 cores. With the old header they fail (the walk:
+  "a segment's pages from different writes"). Zeroing the partial slots at serving would cost a DRAM write of every slot a layer (174
+  slots x 60 tiles, about 21 MB a chip), so serving does not; a check can instead fill them with NaN before the attend (`slab_check
+  --qsa-split-poison`, SlabQsaSplit.poison, a host write, eager runs only): a slot read unwritten then gives NaN rows, which fail
+  `finite` and the oracle (in a fresh process the stale slots are likely zero, which cancel in the combine and hide the fault). Device
+  gate: probes/p1/rp3/qsa-split-short.sh (qsa-synthetic poisoned at 256, 512 and 768 rows and the 2048 control against the float64
+  oracle, twice bit-equal; the tap on two short requests under the full configuration).
 - **The three programs' data movement on the host** (tt/tests/slab_qsa_split_walk.cpp): the real mark kernel per tile, the real split
   reader and writer per attend core next to the attend compute's page traffic, the real merge reader and writer per tile next to the
   merge compute's, through ring CBs of qsa_split.py's sizes with tt-metal's rules and every buffer below a PROT_NONE page. For the
