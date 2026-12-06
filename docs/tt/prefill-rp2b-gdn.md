@@ -113,6 +113,19 @@ final-state copy and collectives stay:
 | 5 | make_run_config's default if steps 3-4 are bit-exact and faster (the lead decides); else a records round | - |
 | 6 | A3; bits-preserving tuning from step 3's numbers | CPU 1-2 d, 1-2 runs |
 
+**Results (2026-12-06).**
+- Step 1 (queue221, 5dce3007): the demo's fused programs at NC 64 bit-equal to the chain but for g (the softplus, §5); 15.3-15.4 ms
+  a slab against about 52 ms of chain ops.
+- Step 2 v2 + step 3 (queue223, b1aa15db; v1, queue222, differed only in g): ours bit-equal to the chain on every tensor of both forms
+  (q, k, v, beta, g, the z sigmoid, gated, the history; the padded rows' zero signs too); a layer 0.437-0.511 ms (pre 0.323, post_cast
+  0.045, post_norm 0.069 full / 0.115-0.135 padded): 15.7-18.4 ms a slab.
+- Step 4 (queue226, 099ef3da; queue224 stopped on the rows state's placement contract, fixed in 4a v3: the hook's outputs keep the
+  chain's placements, a CPU test models the device ops' stamping): the smoke replayed 13/13 records; the speed table, the serving
+  config against the same plus `--prefill-gdn slab`, back to back: prompt 1K 2,828 -> 3,004 tok/s (+6.2%), 4K 4,494 -> 4,884 (+8.7%,
+  over the 4,825 stop line), 32K 4,845-4,856 -> 5,309-5,322 (+9.6%); TTFT 0.362 -> 0.341 / 0.906 -> 0.836 / 6.62 -> 6.04 s; the
+  tokens identical, the decode 6.966 against 6.963 ms a token, the L1 report identical.
+- Step 5: make_run_config's default is `--prefill-gdn slab` where the tree has the hook and slabs are on (no records of its own).
+
 ### Step 1: the tap (`slab_check.py gdn`, `tt/tools/slab_check_gdn.py`, `tt/slab/gdn_tap.py`, `tt/slab/gdn_stats.py`)
 
 - **The tap** wraps the demo's `Qwen38TTNNGDN.forward_rows`, `_project_rows_linear`, `_chunk_rows`, `commit_rows_full` and the gdn

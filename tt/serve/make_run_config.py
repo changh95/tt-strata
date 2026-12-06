@@ -54,7 +54,9 @@ without the expansion; the same attention rows bit for bit, so the records too s
 --prefill-qsa slab (refused otherwise, as the engine refuses it).
 `--prefill-gdn slab` (P1 RP2b, docs/tt/prefill-rp2b-gdn.md): tt-strata's pre / post_norm programs around the demo's chunk kernel in every
 prefill slab's GDN layers (tt/patches/p1-slab-gdn). They compute the chain's tensors bit for bit (slab_check gdn's verdict_ours_bitequal),
-so the run-config keeps the records of the rest of its combination. Explicit only, until its serving round.
+so the run-config keeps the records of the rest of its combination. The default where the tree has its demo hook and slabs are on
+(after its serving round, queue226: the records replay, the speed prompts' tokens identical, prompt +6 / +9 / +10% at 1K / 4K / 32K,
+the decode and the L1 report unchanged), else demo.
 `--qsa-split on` (qsa.slab option 2, docs/tt/prefill-rp3-qsa.md §9; with --prefill-qsa slab): every layer's union chunks spread over the whole
 grid. Not bit-equal: its records add `-qsasplit` after `-slabqsa`, required when made; the default where they exist, else off (without them
 an explicit on only reports every replay).
@@ -78,6 +80,7 @@ DATA = paths.DATA
 
 DEFAULT_PACK = DATA / "packs" / "ista-qwen3.8-flash-next-gsq-rco"     # ISTA-DASLab GSQ-RCO GGUF (docs/tt/weights.md)
 DEMO_QSA_REL = Path("models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py")     # the demo file the selection hook lives in
+DEMO_GDN_REL = Path("models/demos/blackhole/qwen38_flash_next/ttnn/gdn.py")     # the demo file the slab GDN hook lives in
 PATCHED_TT_METAL = paths.TT_METAL.parent / "tt-metal-p1"                 # the pin + tt/patches/p1-packed-routing, built (PINS.md)
 # the demo's opt-in prefill switches, all on the patched tree only (tt/patches/p1-prefill-levers): the padded last slab, the
 # QSA slab score merge, the MTP layer's slab rows in one pass, the traced seed and hand-off, and QSA scoring of the reachable blocks only
@@ -106,6 +109,14 @@ def patched_tree_default(tree: Path | None = None) -> Path | None:
     """The packed-routing build of the pin when it is on disk and built (its _ttnn.so exists); else None (the pinned tree)."""
     tree = tree or PATCHED_TT_METAL
     return tree if (tree / "ttnn" / "ttnn" / "_ttnn.so").exists() and (tree / "python_env").exists() else None
+
+
+def gdn_hook_in(tree) -> bool:
+    """The tree's demo has the slab GDN hook (tt/patches/p1-slab-gdn: ttnn/gdn.py slab_gdn_hook)."""
+    if not tree:
+        return False
+    gdn = Path(tree) / DEMO_GDN_REL
+    return gdn.is_file() and "def slab_gdn_hook" in gdn.read_text()
 
 
 def indexer_hook_in(tree) -> bool:
@@ -274,11 +285,11 @@ def main(argv: list[str] | None = None) -> int:
                         "needs the patched tree with tt/patches/p1-slab-indexer); the same index rows bit for bit, so the records stay "
                         "those of the rest of the combination; default slab where the tree has the hook and slabs are on, else demo. "
                         "blocks: tt-strata's in the demo's compact form, block ids for tt-strata's QSA kernel (needs --prefill-qsa slab)")
-    p.add_argument("--prefill-gdn", choices=("demo", "slab"), default="demo",
+    p.add_argument("--prefill-gdn", choices=("demo", "slab"), default=None,
                    help="the GDN body of the prefill slabs between the projections: the demo's chain or tt-strata's pre / post_norm programs "
                         "around the demo's chunk kernel (P1 RP2b, docs/tt/prefill-rp2b-gdn.md; needs the patched tree with "
-                        "tt/patches/p1-slab-gdn); the chain's bits, so the records stay those of the rest of the combination; explicit only "
-                        "until its serving round")
+                        "tt/patches/p1-slab-gdn); the chain's bits, so the records stay those of the rest of the combination; default slab "
+                        "where the tree has the hook and slabs are on, else demo")
     p.add_argument("--fabric", choices=engine_fabric.FABRICS, default=None,
                    help="line: FABRIC_1D over three of the four links; ring: FABRIC_1D_RING over all four (tt/engine/engine_fabric.py; needs the "
                         "patched tree with tt/patches/p1-fabric-ring built); with ring the replay records are the ring path's own when made, else "
@@ -349,6 +360,9 @@ def main(argv: list[str] | None = None) -> int:
     if ns.prefill_indexer is None:            # bit-equal to the demo's selection: the default wherever it can run, no records of its own
         slabs_on = getattr(ns, "prefill_slab", "default") is not None
         ns.prefill_indexer = "slab" if slabs_on and indexer_hook_in(ns.tt_metal) else "demo"
+    if ns.prefill_gdn is None:                # bit-equal to the demo's chain: the default wherever it can run, no records of its own
+        slabs_on = getattr(ns, "prefill_slab", "default") is not None
+        ns.prefill_gdn = "slab" if slabs_on and gdn_hook_in(ns.tt_metal) else "demo"
     if ns.qsa_split is None:                  # the split where the whole combination has records of its own (not bit-equal)
         ns.qsa_split = "on" if (ns.prefill_qsa == "slab" and ns.tt_metal and ns.pack and not ns.replay_records and pack_records_default(
             ns.pack_tier, decode=ns.decode, prefill_moe=ns.prefill_moe, prefill_qsa="slab", fabric=ns.fabric, prefill_ple=ns.prefill_ple,

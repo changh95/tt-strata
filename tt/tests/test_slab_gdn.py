@@ -350,3 +350,36 @@ def test_the_hook_keeps_the_rows_state_contract(monkeypatch, padded):
     with pytest.raises(RuntimeError, match="history"):
         GD.rows_body(gdn, shard3(), rs, types.SimpleNamespace(recurrent=_Topo(("shard", 1))))
         GD.commit_history(gdn, rs)
+
+
+def test_the_run_config_default_takes_our_gdn_where_the_tree_has_its_hook(tmp_path, monkeypatch):
+    """After its serving round (queue226; bit-equal: no records of its own) make_run_config's default is --prefill-gdn slab wherever the
+    patched tree carries the demo hook (tt/patches/p1-slab-gdn) and slabs are on; an explicit demo, slabs off or the pinned tree leave it
+    out, and the switch is the only difference to the config without it."""
+    import json
+    sys.path.insert(0, str(TT / "serve"))
+    import make_run_config as M
+    tree = tmp_path / "tt-metal-p1"
+    (tree / "ttnn" / "ttnn").mkdir(parents=True)
+    (tree / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (tree / "python_env").mkdir()
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", tree)
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", "none", "--cache-root", str(tmp_path / "c"),
+            "--log", str(tmp_path / "l" / "e.log"), "--out", str(out)]
+
+    def args(extra=()):
+        M.main([*base, *extra])
+        return json.loads(out.read_text())["args"]
+    assert "--prefill-gdn" not in args() and not M.gdn_hook_in(tree)          # the tree has no hook yet
+    gdn = tree / M.DEMO_GDN_REL
+    gdn.parent.mkdir(parents=True)
+    gdn.write_text("def slab_gdn_hook(environ=os.environ):\n    pass\n")
+    on = args()
+    assert M.gdn_hook_in(tree) and on[on.index("--prefill-gdn") + 1] == "slab" and on[on.index("--prefill-slab") + 1] == "2048,1024,512"
+    off = args(["--prefill-gdn", "demo"])
+    assert "--prefill-gdn" not in off and on == off + ["--prefill-gdn", "slab"]
+    for extra in (["--prefill-slab", "0"], ["--tt-metal", "pinned"]):
+        assert "--prefill-gdn" not in args(extra), extra
+    with pytest.raises(SystemExit):
+        args(["--prefill-gdn", "slab", "--tt-metal", "pinned"])
