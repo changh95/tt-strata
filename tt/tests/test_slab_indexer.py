@@ -93,6 +93,7 @@ class FakeTTNN(types.ModuleType):
         self.tracing = False
         self.topk_rows: list = []
         self.score_calls: list = []
+        self.slices_wide = 0
         self.experimental = SimpleNamespace(indexer_score_dsa=self._score, topk_large_indices=self._topk)
 
     def is_trace_capture_active(self, mesh):
@@ -118,6 +119,8 @@ class FakeTTNN(types.ModuleType):
         return MT([torch.cat([t.chip(c) for t in ts], dim) for c in range(CHIPS)], ts[0].dtype, ts[0].layout)
 
     def slice(self, t, start, end, memory_config=None):
+        if t.dtype == "bf16" and t.layout == "rm" and len(t.shape) == 4 and t.shape[-1] > 1024:      # a score row cut
+            self.slices_wide += 1
         sl = tuple(slice(s, e) for s, e in zip(start, end))
         return MT([t.chip(c)[sl] for c in range(CHIPS)], t.dtype, t.layout)
 
@@ -218,10 +221,33 @@ def merge_fake(paged, mask):
     return MT(out, "bf16")
 
 
+def merge_rows_standin(tt, heads, col, blocks, mesh):
+    """IX.merge_rows on the stand-in mesh: what its reader hands the demo's merge (heads' first `blocks` columns, the mask from the
+    column with the valid bits as bf16 -0.0) through the merge stand-in."""
+    out = []
+    for c in range(CHIPS):
+        complete = col.chip(c)[0, 0, :, 0]
+        hidden = torch.arange(blocks)[None, :] >= complete[:, None]
+        mask = torch.where(hidden, torch.tensor(MASK_VALUE), torch.tensor(-0.0)).bfloat16()
+        out.append(merge_standin([h.chip(c)[0, 0, :, :blocks] for h in heads], mask)[None, None])
+    return MT(out, "bf16")
+
+
+def expand_rows_standin(tt, ids, pos, rows, mesh):
+    """IX.expand_rows on the stand-in mesh: the closed form of rows [0, rows) of the ids at P = pos."""
+    out = []
+    for c in range(CHIPS):
+        P = int(pos.chip(c).reshape(-1)[0])
+        out.append(XS.closed_form(ids.chip(c)[0, 0, :rows], XS.positions(P, rows))[None, None])
+    return MT(out, "u32")
+
+
 @pytest.fixture
 def mesh(monkeypatch):
     tt = FakeTTNN()
     monkeypatch.setitem(sys.modules, "ttnn", tt)
+    monkeypatch.setattr(IX, "merge_rows", merge_rows_standin)
+    monkeypatch.setattr(IX, "expand_rows", expand_rows_standin)
     Q = fake_demo_qsa()
     monkeypatch.setattr(IX, "demo_qsa", lambda: Q)
     contracts = types.ModuleType(f"{IX.PKG}.ttnn.contracts")
@@ -252,7 +278,8 @@ def slab_case(rows, P, blocks, seed=0):
     keep, fill = XS.chain_inputs(pos)
     iq = MT([h[None, None] for h in heads], "bf16", "tile")
     chunk = Chunk(complete_blocks_col=rep(((pos + 1) >> 2).reshape(1, 1, rows, 1), "u32", "tile"),
-                  row_keep_bits=rep(keep[None, None], "u32"), row_fill=rep(fill[None, None], "u32"), block_masks=())
+                  row_keep_bits=rep(keep[None, None], "u32"), row_fill=rep(fill[None, None], "u32"), block_masks=(),
+                  kv_block_start=rep(torch.tensor([P], dtype=torch.int64).reshape(1, 1, 1, 1), "u32"))
     constants = SimpleNamespace(rows=rows, arange_blocks_row=rep(torch.arange(blocks).reshape(1, 1, 1, blocks), "u32", "tile"),
                                 block_offsets_rows=rep(torch.arange(4).repeat(512).expand(1, 1, rows, 2048).clone(), "u32"),
                                 sentinel_pad_rows=rep(torch.full((1, 1, rows, 32), U32, dtype=torch.int64), "u32"))
@@ -286,7 +313,7 @@ def demo_rows(case):
 # ------------------------------------------------------------------------------------------------ the chain on the stand-in mesh
 
 @pytest.mark.parametrize("rows, P", [(2048, 512), (1024, 1536), (512, 2048)])
-@pytest.mark.parametrize("form", ["q512", "q32", "q512:all"])
+@pytest.mark.parametrize("form", ["q512", "q32", "q512:all", "q512:kern", "q32:kern"])
 def test_the_chain_gives_the_demos_rows_on_every_chip(mesh, rows, P, form):
     """Chip c takes block c mod nb with all four heads (the 1024- and 512-row slabs repeat blocks), the heads' rows land in the demo's
     page order, every top-k call has 512 rows, every chip ends with every row: equal to the demo's flow, tie order included."""
@@ -298,6 +325,8 @@ def test_the_chain_gives_the_demos_rows_on_every_chip(mesh, rows, P, form):
     for c in range(CHIPS):
         assert torch.equal(out.chip(c)[0, 0], want), f"chip {c}"
     assert set(mesh.topk_rows) == {512}
+    if form.endswith(":kern"):                                            # the uncut q512 rows go to the merge as they are
+        assert mesh.slices_wide == (0 if form.startswith("q512") else CHIPS * 16)
     sq = 512 if form.startswith("q512") else 32
     assert {s for s, _ in mesh.score_calls} == {sq} and {h for _, h in mesh.score_calls} == {1}
     assert len(mesh.score_calls) == CHIPS * (1 if sq == 512 else 16)
@@ -343,7 +372,8 @@ def test_the_gate_is_uploaded_once_and_never_under_a_capture(mesh):
 
 def test_forms_and_block_maps():
     assert IX.parse_form("q512") == ("q512", "chip") and IX.parse_form("q32:all") == ("q32", "all")
-    for bad in ("q64", "q512:none"):
+    assert IX.parse_form("q512:kern") == ("q512", "kern")
+    for bad in ("q64", "q512:none", "h4:kern"):
         with pytest.raises(ValueError):
             IX.parse_form(bad)
     assert [IX.blocks_of_slab(r) for r in (512, 1024, 1536, 2048, 256)] == [1, 2, None, 4, None]
@@ -551,7 +581,7 @@ def test_a_form_that_fails_first_is_skipped_and_a_later_failure_is_not_swallowed
     monkeypatch.setattr(IX, "run", flaky)
     tap.sparse_indices(case.attention, case.iq, case.state, case.chunk, case.constants)
     e = tap.TAP[1024]
-    assert set(e["ours"]) == {"q512"} and "refused" in e["errors"]["q32"] and "warmed" not in e      # (1024 rows: no WARM)
+    assert set(e["ours"]) == {"q512", "q512:kern"} and "refused" in e["errors"]["q32"] and "warmed" not in e   # (1024: no WARM)
     tap.sparse_indices(case.attention, case.iq, case.state, case.chunk, case.constants)            # q32 skipped from then on
     monkeypatch.setattr(IX, "run", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("later")))
     with pytest.raises(RuntimeError, match="later"):
@@ -575,6 +605,33 @@ def test_slab_check_reads_repeats_and_times_the_tap(tap, mesh):
     ms = S.time_indexer(mesh, MESH, tap, 2, lambda m: None, None, "p0")
     assert "errors" not in ms and set(ms["a_slab"]) == {"demo", "ours:q512", "ours:q32", "ours:h4", "demo_split_sum"}
     assert set(ms["demo_split_a_layer"]) == set(tap.STAGES)
+
+
+def test_the_taps_calls_after_the_request_read_only_the_taps_copies(tap, mesh, monkeypatch):
+    """After the request the chunk's own tensors (the forward's: the complete column, keep, fill, kv_block_start, the hoisted masks) are
+    freed; slab_check's repeat and timing calls run every form on the tap's copies, kern's expansion kernel (which reads kv_block_start's
+    buffer) included. queue207 failed here: the tap kept no copy of kv_block_start, and kern read the freed tensor."""
+    import slab_check as S
+    monkeypatch.setenv(tap.FORMS_ENV, "q512,q32,q512:kern")
+    case = slab_case(2048, 512, blocks=1024, seed=8)
+    tap_attention(case)
+    case.state.compressed_index_cache = case.state.keys
+    tap.sparse_indices(case.attention, case.iq, case.state, case.chunk, case.constants)
+    e = tap.TAP[2048]
+    assert set(e["ours"]) == {"q512", "q32", "q512:kern"} and e["errors"] == {}
+    for t in (case.chunk.complete_blocks_col, case.chunk.row_keep_bits, case.chunk.row_fill, case.chunk.kv_block_start):
+        mesh.deallocate(t)                                       # the end of the forward: the demo's chunk inputs are gone
+    fns, made = tap.calls(mesh, e)
+    for form in ("q512", "q32", "q512:kern"):
+        out = fns[f"ours:{form}"]()
+        assert torch.equal(out.chip(1)[0, 0], demo_rows(case)), form
+    tap.release_stages(mesh, made)
+    assert e["pos"].alive and e["pos"] is not case.chunk.kv_block_start
+    dev = S.read_indexer_tap(mesh, tap.TAP, prefill_rows=2512)
+    rep_ = S.repeat_indexer(mesh, tap, dev[2048])
+    assert rep_["q512:kern"]["equal"] and rep_["q512:kern"]["vs_replayed"]
+    tap.release()
+    assert not e.get("pos")
 
 
 def test_the_tap_releases_its_copies(tap, mesh):

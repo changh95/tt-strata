@@ -1,7 +1,7 @@
 """Runs in a child process with the tt-metal tree's python and its real ttnn imported (no device opened: TT_VISIBLE_DEVICES empty), for
 tt/tests/ttnn_real.py. Reads one JSON request on stdin, writes one JSON answer on stdout:
     {"chains": ["multiply", "experimental.fast_reduce_nc", ...]}   -> {"missing": [the chains that do not resolve on the real ttnn]}
-    {"build": "gr" | "qsa"}                                          -> {"built": [...], "errors": [...]}: the drop-in's program
+    {"build": "gr" | "qsa" | "indexer"}                              -> {"built": [...], "errors": [...]}: the drop-in's program
         descriptors constructed with the real ttnn classes for each slab form, on a stand-in mesh and tensors (only addresses are read)
     {"kwargs": {"all_gather": ["dim", "cluster_axis"], ...}}         -> {"kwargs_missing": {op: [names its documentation lacks]}}
     {"expansion": {"positions": [...], "seed": 0}}                   -> {"expansion": {"ids", "rows"}}: the demo's host form of a
@@ -84,6 +84,32 @@ def build_qsa(ttnn) -> tuple[list, list]:
     return built, errors
 
 
+def build_indexer(ttnn) -> tuple[list, list]:
+    """tt/slab/indexer.py's step (b) programs (merge_program, expand_program) on the demo's real helper module and the real descriptor
+    classes, a stand-in mesh, for every slab form and both score widths (only addresses and shapes are read)."""
+    import importlib
+    from slab import indexer as IX
+    fp = importlib.import_module(f"{IX.PKG}.ttnn.fused.program")
+    qb = importlib.import_module(f"{IX.PKG}.ttnn.fused.qsa_block")
+    built, errors = [], []
+    for blocks in (8192, 16384, 32768):
+        for width in (blocks, blocks + 32):
+            try:
+                pd = IX.merge_program(ttnn, fp, qb, [0x1000, 0x2000, 0x3000, 0x4000], 0x5000, 0x6000, width, blocks, Mesh(ttnn))
+                assert type(pd).__name__ == "ProgramDescriptor"
+                built.append(f"merge:{blocks}:{width}")
+            except Exception:                                       # noqa: BLE001
+                errors.append(f"merge:{blocks}:{width}: {traceback.format_exc(limit=3)}")
+    for rows in (512, 1024, 2048):
+        try:
+            pd = IX.expand_program(ttnn, fp, 0x1000, 0x2000, 0x3000, rows, Mesh(ttnn))
+            assert type(pd).__name__ == "ProgramDescriptor"
+            built.append(f"expand:{rows}")
+        except Exception:                                           # noqa: BLE001
+            errors.append(f"expand:{rows}: {traceback.format_exc(limit=3)}")
+    return built, errors
+
+
 def kwargs_missing(ttnn, wanted: dict) -> dict:
     """{op chain: [keyword names]} -> {op chain: [the names its binding's documentation never mentions]} (an op that does not resolve
     lists every name). The nanobind docstrings list each argument by name (e.g. all_gather_nanobind.cpp's "dim (int)", "cluster_axis")."""
@@ -132,7 +158,7 @@ def main() -> int:
     if "expansion" in request:
         answer["expansion"] = expansion_rows(request["expansion"]["positions"], int(request["expansion"].get("seed", 0)))
     if "build" in request:
-        built, errors = {"gr": build_gr, "qsa": build_qsa}[request["build"]](ttnn)
+        built, errors = {"gr": build_gr, "qsa": build_qsa, "indexer": build_indexer}[request["build"]](ttnn)
         answer.update(built=built, errors=errors)
     sys.stdout.write("\n@@ANSWER@@" + json.dumps(answer) + "\n")
     sys.stdout.flush()

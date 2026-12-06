@@ -99,12 +99,25 @@ them later with program-cache misses forbidden and reads the tap with `to_torch`
 | Expansion | 1.03 | 0.26 (512 rows) | 0.05-0.10 |
 | **A layer / a slab (x 13)** | **5.95 / 77 (ring ~63)** | **~1.5-2 / 20-26** | **0.55-0.75 / 7-10** |
 
-## 7. Step (b)
+## 7. Step (b): the merge reads and the expansion as kernels (form `q512:kern`, `tt/slab/indexer.py` merge_rows / expand_rows)
 
-`idx_merge` (a reader of the four heads' score outputs at their row stride with the mask written in-kernel from P, the demo's
-score_merge_compute.cpp unchanged, a writer) and `idx_expand` (data movement only: the closed form from the gathered block ids and P);
-per-chip row offsets by a per-coordinate MeshProgramDescriptor (as `tt/slab/moe.py`'s dispatch). CPU: host CB walks, idx_expand
-compiled on the host against `tests/qsa_host`, the real descriptors in `test_ttnn_real.py`. The same device verdicts.
+- **The merge** (one generic_op a chip, on the whole grid, a (row, chunk of 1024 blocks) unit a step): our reader
+  (`kernels/idx_merge_reader.cpp`) reads the four heads' score rows in place (q512's [512, blocks + 32] op outputs, uncut; q32's cut
+  rows) into the CB pages in head order, and writes the chunk's mask itself from this chip's rows of the complete-block column (hidden
+  0xFF7F; valid `MASK_VALID_BITS`, which must be the demo mask's own bits: step (a)'s `mask_bits` read 0x0000, +0.0, queue205); the
+  compute is the demo's
+  `score_merge_compute.cpp` by its path, configured as the demo's `score_merge_rows` configures it (HiFi4, 16-bit DEST, approx off), so
+  the arithmetic is the demo's; our writer (`kernels/idx_merge_writer.cpp`) writes the rows. Gone against step (a): the four score cuts,
+  the head concat, the page reshape and the mask's four ops.
+- **The expansion** (`kernels/idx_expand.cpp`, data movement only, both RISCs of every core on their own row ranges): the gathered
+  [>= rows, 512] block ids (one all_gather of 1 MB a chip; a two-block slab reads the first 1024 of [b0, b1, b0, b1]) and P from the
+  slab's `kv_block_start` give the [rows, 2080] rows by `indexer_stats.closed_form`. Gone against step (a): the per-chip chain, the two
+  keep / fill partitions, the offset and sentinel slices and the 12.8 MB gather of expanded rows.
+- **Checks:** the kernels compile on the host and run against the closed form at the context's start, across the 512-block turn and at
+  its end, and against the demo's mask, for both score widths (`tt/tests/test_slab_indexer_kernels.py`, AddressSanitizer and guard
+  pages); the descriptors are built with the real classes on the demo's helper module (`tt/tests/test_ttnn_real.py`); the kernels
+  compile and link offline with the device toolchain (`tt/resident/kernel_size.build`). On the device: `probes/p1/rp3b/rp3b-b.sh`,
+  the tap with every form, q512:kern bit-equal to the demo's rows and repeating, and its time against the demo's and step (a)'s.
 
 ## 8. What carries to DeepSeek V4.1-Flash
 

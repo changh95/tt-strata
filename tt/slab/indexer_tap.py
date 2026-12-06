@@ -11,8 +11,10 @@ a prompt up to 32K tokens; QWEN38_QSA_BLOCK_BUCKETS serves, demo qsa.py:176-224)
 (FORMS on the 2048-row slab, SMALL_FORMS on the others) on the same inputs, inside the same warm pass or trace, and keeps device copies:
     every form:  "demo" (the demo's rows), "ours" (each form's rows), "iq" (the head-sharded index query: the oracle's queries);
     2048 rows:   "masked" (q512's masked block scores of the chip's rows: the bf16 values the top-k ranks), and the selection's inputs
-                 from the chunk, "col" (complete-block column), "keep", "fill" and "masks" (the hoisted block masks, if any): the timing
-                 and the repeat run on them after the request.
+                 from the chunk, "col" (complete-block column), "keep", "fill", "pos" (kv_block_start, the slab's position: kern's
+                 expansion kernel reads its buffer) and "masks" (the hoisted block masks, if any): the timing and the repeat run on them
+                 after the request, when the chunk's own tensors (the forward's) are gone (queue207: kern's expansion read the freed
+                 kv_block_start, "Tensor is not allocated").
 - The first call of a form (an eager warm pass, before any capture) clones them into DRAM (ttnn.clone) and copies once more (ttnn.copy),
   so both programs are compiled before the session forbids program-cache misses; later calls (the other warm passes, the captures)
   record ttnn.copy into those buffers, so each replay refreshes them: after a request they hold one replay's tensors (the last replay
@@ -40,8 +42,9 @@ BLOCKS_ENV = "SLAB_TAP_INDEXER_BLOCKS"
 BLOCKS = 8192                                  # the scored-block bucket tapped: every slab of a prompt up to 32K tokens (demo qsa.py:176-224)
 FORMS_ENV = "SLAB_TAP_INDEXER_FORMS"
 WARM_ENV = "SLAB_TAP_INDEXER_WARM"
-FORMS = ("q512", "q32", "q512:all", "h4")      # the 2048-row slab: the bit-gated forms, the gather-then-expand variant, h4 (v2 data)
-SMALL_FORMS = ("q512", "q32")                  # the 1024- and 512-row slabs
+FORMS = ("q512", "q32", "q512:all", "h4", "q512:kern")   # the 2048-row slab: the bit-gated forms, the gather-then-expand variant,
+                                                         # h4 (v2 data), step (b)'s kernels
+SMALL_FORMS = ("q512", "q32", "q512:kern")               # the 1024- and 512-row slabs
 CHUNK_INPUTS = ("col", "keep", "fill")         # (chunk field, copy name): the selection's inputs from the chunk
 TAP: dict = {}                                 # rows -> entry
 LATE: list = []                                # slab forms first met inside a capture (no copies made: a failed contract)
@@ -99,8 +102,10 @@ def sparse_indices(attention, index_query, state, chunk, constants):
         _keep(ttnn, entry["ours"], form, out)
         ttnn.deallocate(out)
     if rows == FULL:
-        for name, t in (("col", chunk.complete_blocks_col), ("keep", chunk.row_keep_bits), ("fill", chunk.row_fill)):
-            _keep(ttnn, entry, name, t)
+        for name, t in (("col", chunk.complete_blocks_col), ("keep", chunk.row_keep_bits), ("fill", chunk.row_fill),
+                        ("pos", getattr(chunk, "kv_block_start", None))):
+            if t is not None:
+                _keep(ttnn, entry, name, t)
         masks = tuple(chunk.block_masks or ())
         while len(entry["masks"]) < len(masks):
             entry["masks"].append(ttnn.clone(masks[len(entry["masks"])], memory_config=ttnn.DRAM_MEMORY_CONFIG))
@@ -115,9 +120,11 @@ def sparse_indices(attention, index_query, state, chunk, constants):
 
 
 def chunk_copy(entry: dict):
-    """The tapped chunk with the selection's inputs swapped for the tap's copies (the other fields are not read by the selection)."""
+    """The tapped chunk with the selection's inputs swapped for the tap's copies (the other fields are not read by the selection; the
+    chunk's own tensors are the forward's, freed after the request)."""
+    extra = {"kv_block_start": entry["pos"]} if "pos" in entry else {}
     return dataclasses.replace(entry["chunk"], complete_blocks_col=entry["col"], row_keep_bits=entry["keep"], row_fill=entry["fill"],
-                               block_masks=tuple(entry["masks"]))
+                               block_masks=tuple(entry["masks"]), **extra)
 
 
 def in_bucket(attention, blocks: int, fn):
@@ -229,7 +236,7 @@ def release() -> None:
     """Frees the tap's device copies. Only when no slab trace that copies into them will replay again (the end of slab_check)."""
     import ttnn
     for entry in TAP.values():
-        for name in ("demo", "iq", "masked", "col", "keep", "fill"):
+        for name in ("demo", "iq", "masked", "col", "keep", "fill", "pos"):
             t = entry.pop(name, None)
             if t is not None:
                 ttnn.deallocate(t)
