@@ -127,43 +127,17 @@ class HostPleTable {
 
     void open_table(const std::string &path) {
         spec_ = qwen38::build_ple_hash_spec();
-        fd_ = ::open(path.c_str(), O_RDONLY);
-        if (fd_ < 0) {
-            throw std::runtime_error("cannot open PLE table: " + path);
-        }
-        struct stat st{};
-        if (fstat(fd_, &st) != 0) {
-            ::close(fd_);
-            fd_ = -1;
-            throw std::runtime_error("fstat failed on PLE table: " + path);
-        }
-        size_ = size_t(st.st_size);
-        const size_t min_bytes = size_t(spec_.total_rows) * 90u;
-        if (size_ < min_bytes) {
-            ::close(fd_);
-            fd_ = -1;
-            throw std::runtime_error("PLE table truncated");
-        }
-        void *p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-        if (p == MAP_FAILED) {
-            ::close(fd_);
-            fd_ = -1;
-            throw std::runtime_error("mmap failed on PLE table");
-        }
-        data_ = (const uint8_t *)p;
-        madvise(p, size_, MADV_RANDOM);
+        mem_.load(path, size_t(spec_.total_rows) * 90u);           // tt-strata: the whole table in anonymous memory (requant.h)
+        data_ = mem_.data();
+        size_ = mem_.size();
+        format_ = mem_.format();
         reset_history();
     }
 
     void close_table() {
-        if (data_) {
-            munmap((void *)data_, size_);
-            data_ = nullptr;
-        }
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
+        mem_.release();
+        data_ = nullptr;
+        size_ = 0u;
     }
 
     void reset_history() {
@@ -186,7 +160,7 @@ class HostPleTable {
         uint32_t rows[qwen38::kPleHeads];
         qwen38::ple_hash_token(spec_, token_id, prev, rows);
         for (uint32_t h = 0u; h < qwen38::kPleHeads; ++h) {
-            unpack_ple_bfp4_row160(data_ + size_t(rows[h]) * 90u, out_2560 + h * 160u);
+            unpack_ple_row160(format_, data_ + size_t(rows[h]) * 90u, out_2560 + h * 160u);
         }
     }
 
@@ -196,7 +170,8 @@ class HostPleTable {
     }
 
   private:
-    int fd_ = -1;
+    PleTableMemory mem_;
+    PleRowFormat format_ = PleRowFormat::bfp4;
     size_t size_ = 0u;
     const uint8_t *data_ = nullptr;
     qwen38::PleHashSpec spec_{};

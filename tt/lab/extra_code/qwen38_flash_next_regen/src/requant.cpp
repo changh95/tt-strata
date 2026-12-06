@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <fstream>
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -433,6 +434,131 @@ void unpack_ple_bfp4_row160(const uint8_t *in90, uint16_t *bf16_row) {
                 const float v = (nib & 8u) ? -scale * float(mag) : scale * float(mag);
                 bf16_row[s * 16 + i] = fp32_to_bf16(v);
             }
+        }
+    }
+}
+
+namespace {
+
+// ggml's IQ4_NL values (ggml-common.h kvalues_iq4nl).
+constexpr int8_t kvalues_iq4nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+
+// IEEE binary16 -> binary32, exact (subnormals and specials included), as ggml's GGML_FP16_TO_FP32.
+float fp16_bits_to_fp32(uint16_t h) {
+    const uint32_t sign = uint32_t(h & 0x8000u) << 16;
+    const uint32_t exponent = (h >> 10) & 0x1Fu;
+    uint32_t mantissa = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exponent == 0u) {
+        if (mantissa == 0u) {
+            bits = sign;
+        } else {
+            uint32_t e = 113u;                                   // 127 - 15 + 1
+            while ((mantissa & 0x400u) == 0u) {
+                mantissa <<= 1;
+                --e;
+            }
+            bits = sign | (e << 23) | ((mantissa & 0x3FFu) << 13);
+        }
+    } else if (exponent == 31u) {
+        bits = sign | 0x7F800000u | (mantissa << 13);
+    } else {
+        bits = sign | ((exponent + 112u) << 23) | (mantissa << 13);
+    }
+    return std::bit_cast<float>(bits);
+}
+
+} // namespace
+
+PleRowFormat ple_row_format_for(const std::string &table_path) {
+    const size_t slash = table_path.find_last_of('/');
+    const std::string dir = slash == std::string::npos ? std::string(".") : table_path.substr(0, slash);
+    std::ifstream in(dir + "/ple-table.format");
+    if (!in) {
+        return PleRowFormat::bfp4;
+    }
+    std::string word;
+    in >> word;
+    if (word == "iq4_nl") {
+        return PleRowFormat::iq4_nl;
+    }
+    if (word == "bfp4") {
+        return PleRowFormat::bfp4;
+    }
+    throw std::runtime_error("unknown PLE row format '" + word + "' in " + dir + "/ple-table.format");
+}
+
+void PleTableMemory::load(const std::string &path, size_t min_bytes) {
+    release();
+    const PleRowFormat format = ple_row_format_for(path);
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        throw std::runtime_error("cannot open PLE table " + path + ": " + std::strerror(errno));
+    }
+    struct stat st{};
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        throw std::runtime_error("fstat failed on PLE table " + path);
+    }
+    const size_t bytes = size_t(st.st_size);
+    if (bytes < min_bytes) {
+        close(fd);
+        throw std::runtime_error("PLE table truncated: " + path);
+    }
+    constexpr size_t huge = size_t(2) << 20;
+    const size_t mapped = std::max(huge, (bytes + huge - 1) & ~(huge - 1));
+    void *p = mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        close(fd);
+        throw std::runtime_error("cannot allocate " + std::to_string(mapped) + " bytes for the PLE table");
+    }
+    (void)madvise(p, mapped, MADV_HUGEPAGE);                      // a hint: refused on hosts without transparent huge pages
+    auto *dst = (uint8_t *)p;
+    size_t done = 0;
+    while (done < bytes) {
+        const size_t want = std::min(size_t(64) << 20, bytes - done);
+        const ssize_t n = pread(fd, dst + done, want, off_t(done));
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n <= 0) {
+            const std::string why = n < 0 ? std::strerror(errno) : "end of file";
+            munmap(p, mapped);
+            close(fd);
+            throw std::runtime_error("reading the PLE table " + path + " failed at byte " + std::to_string(done) + ": " + why);
+        }
+        done += size_t(n);
+    }
+    (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);          // the table is in our memory now: no second copy in the page cache
+    close(fd);
+    if (mprotect(p, mapped, PROT_READ) != 0) {
+        munmap(p, mapped);
+        throw std::runtime_error("mprotect failed on the PLE table memory");
+    }
+    data_ = dst;
+    size_ = bytes;
+    mapped_ = mapped;
+    format_ = format;
+}
+
+void PleTableMemory::release() {
+    if (data_ != nullptr) {
+        munmap(data_, mapped_);
+        data_ = nullptr;
+        size_ = 0;
+        mapped_ = 0;
+    }
+}
+
+void unpack_ple_iq4nl_row160(const uint8_t *in90, uint16_t *bf16_row) {
+    for (size_t b = 0; b < 5; ++b) {
+        const uint8_t *block = in90 + b * 18u;
+        const float d = fp16_bits_to_fp32(uint16_t(block[0] | (uint16_t(block[1]) << 8)));
+        const uint8_t *qs = block + 2;
+        uint16_t *out = bf16_row + b * 32u;
+        for (size_t j = 0; j < 16; ++j) {
+            out[j] = fp32_to_bf16(d * float(kvalues_iq4nl[qs[j] & 0x0Fu]));
+            out[j + 16] = fp32_to_bf16(d * float(kvalues_iq4nl[qs[j] >> 4]));
         }
     }
 }

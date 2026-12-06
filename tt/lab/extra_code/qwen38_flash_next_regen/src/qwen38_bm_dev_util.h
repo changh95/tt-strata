@@ -107,8 +107,8 @@ inline std::vector<std::vector<int32_t>> build_distinct_prompts(const std::strin
     return out;
 }
 
-// 8-thread parallel PLE table lookup with MADV_WILLNEED batch prefetch so 32 x 16 = 512 random
-// 90-byte lookups into the 27 GB mmap'd ple-table.bin run at high NVMe queue depth instead of QD=1!
+// 8-thread parallel PLE table lookup. tt-strata: the table is read whole into anonymous memory at open (PleTableMemory, requant.h),
+// so the 32 x 16 = 512 random 90-byte lookups are RAM reads (tt-lab had an mmap with MADV_WILLNEED batch prefetch).
 class BmFastPleTable {
   public:
     BmFastPleTable() = default;
@@ -120,29 +120,10 @@ class BmFastPleTable {
 
     void open_table(const std::string &path, size_t n_threads = 8u) {
         spec_ = qwen38::build_ple_hash_spec();
-        fd_ = ::open(path.c_str(), O_RDONLY);
-        if (fd_ < 0)
-            throw std::runtime_error("cannot open PLE table: " + path);
-        struct stat st{};
-        if (fstat(fd_, &st) != 0) {
-            ::close(fd_);
-            fd_ = -1;
-            throw std::runtime_error("fstat failed on PLE table: " + path);
-        }
-        size_ = size_t(st.st_size);
-        if (size_ < size_t(spec_.total_rows) * 90u) {
-            ::close(fd_);
-            fd_ = -1;
-            throw std::runtime_error("PLE table truncated");
-        }
-        void *p = mmap(nullptr, size_, PROT_READ, MAP_PRIVATE, fd_, 0);
-        if (p == MAP_FAILED) {
-            ::close(fd_);
-            fd_ = -1;
-            throw std::runtime_error("mmap failed on PLE table");
-        }
-        data_ = (const uint8_t *)p;
-        madvise(p, size_, MADV_RANDOM);
+        mem_.load(path, size_t(spec_.total_rows) * 90u);           // tt-strata: the whole table in anonymous memory (requant.h)
+        data_ = mem_.data();
+        size_ = mem_.size();
+        format_ = mem_.format();
         stop_ = false;
         gen_ = 0u;
         workers_.reserve(n_threads);
@@ -164,17 +145,12 @@ class BmFastPleTable {
                     t.join();
             workers_.clear();
         }
-        if (data_) {
-            munmap((void *)data_, size_);
-            data_ = nullptr;
-        }
-        if (fd_ >= 0) {
-            ::close(fd_);
-            fd_ = -1;
-        }
+        mem_.release();
+        data_ = nullptr;
+        size_ = 0u;
     }
 
-    // Advance n-gram history without touching mmap pages!
+    // Advance n-gram history without touching the table!
     void advance_history(uint64_t token_id, uint64_t prev[2]) const {
         uint32_t dummy[qwen38::kPleHeads];
         qwen38::ple_hash_token(spec_, token_id, prev, dummy);
@@ -185,20 +161,11 @@ class BmFastPleTable {
         seq_rows_.resize(total);
         for (uint32_t r = 0u; r < n_toks; ++r)
             qwen38::ple_hash_token(spec_, uint64_t(toks[r]), prev, seq_rows_.data() + size_t(r) * qwen38::kPleHeads);
-        if (total <= 256u) {
-            for (uint32_t idx = 0u; idx < total; ++idx) {
-                const size_t byte_off = size_t(seq_rows_[idx]) * 90u;
-                const size_t page_off = byte_off & ~size_t(4095u);
-                const size_t len = ((byte_off + 90u + 4095u) & ~size_t(4095u)) - page_off;
-                if (page_off + len <= size_)
-                    madvise((void *)(data_ + page_off), len, MADV_WILLNEED);
-            }
-        }
         if (workers_.empty() || total <= 16u) {
             for (uint32_t idx = 0u; idx < total; ++idx) {
                 const uint32_t r = idx / qwen38::kPleHeads, h = idx % qwen38::kPleHeads;
-                unpack_ple_bfp4_row160(data_ + size_t(seq_rows_[idx]) * 90u,
-                                       flat_out + size_t(r) * TT_Q38_DIM + h * 160u);
+                unpack_ple_row160(format_, data_ + size_t(seq_rows_[idx]) * 90u,
+                                  flat_out + size_t(r) * TT_Q38_DIM + h * 160u);
             }
             return;
         }
@@ -226,7 +193,7 @@ class BmFastPleTable {
         auto scatter_one = [&](uint32_t idx) {
             const uint32_t t = idx / qwen38::kPleHeads, h = idx - t * qwen38::kPleHeads;
             uint16_t tmp[160];
-            unpack_ple_bfp4_row160(data_ + size_t(seq_rows_[idx]) * 90u, tmp);
+            unpack_ple_row160(format_, data_ + size_t(seq_rows_[idx]) * 90u, tmp);
             const uint32_t c = t / t_loc, lt = t - c * t_loc;
             const uint32_t mb = lt >> 6, r = lt & 63u, ch = mb & 7u, cb_i = mb >> 3;
             uint8_t *cb = cbs[c][ch];
@@ -286,7 +253,7 @@ class BmFastPleTable {
             for (uint32_t idx = 0u; idx < total; ++idx) {
                 const uint32_t t = idx / qwen38::kPleHeads, h = idx - t * qwen38::kPleHeads;
                 uint16_t tmp[160];
-                unpack_ple_bfp4_row160(data_ + size_t(seq_rows_[idx]) * 90u, tmp);
+                unpack_ple_row160(format_, data_ + size_t(seq_rows_[idx]) * 90u, tmp);
                 const uint32_t c = t / t_loc, lt = t - c * t_loc;
                 const uint32_t mb = lt >> 6, r = lt & 63u, ch = mb & 7u, cb_i = mb >> 3;
                 uint8_t *cb = cbs[c][ch];
@@ -334,8 +301,8 @@ class BmFastPleTable {
         if (workers_.empty() || total <= 16u) {
             for (uint32_t idx = 0u; idx < total; ++idx) {
                 const uint32_t r = idx / qwen38::kPleHeads, h = idx % qwen38::kPleHeads;
-                unpack_ple_bfp4_row160(data_ + size_t(job_rows_[idx]) * 90u,
-                                       flat_out + size_t(r) * TT_Q38_DIM + h * 160u);
+                unpack_ple_row160(format_, data_ + size_t(job_rows_[idx]) * 90u,
+                                  flat_out + size_t(r) * TT_Q38_DIM + h * 160u);
             }
             return;
         }
@@ -411,6 +378,15 @@ class BmFastPleTable {
                     const uint32_t mb = lt >> 6, r = lt & 63u, ch = mb & 7u, cb_i = mb >> 3;
                     uint8_t *cb = cbs[c][ch] + size_t(cb_i) * 40u * 8192u;
                     const uint8_t *src90 = data_ + size_t(rows_p[idx]) * 90u;
+                    if (format_ == PleRowFormat::iq4_nl) {      // tt-strata: a Strata pack's IQ4_NL rows (requant.h)
+                        uint16_t row160[160];
+                        unpack_ple_iq4nl_row160(src90, row160);
+                        for (uint32_t j = 0u; j < 10u; ++j) {
+                            const uint32_t s = h * 10u + j, kn = s >> 2, fc = s & 3u;
+                            std::memcpy(cb + size_t(kn) * 8192u + (fc * 64u + r) * 32u, row160 + j * 16u, 32u);
+                        }
+                        continue;
+                    }
                     for (uint32_t j = 0u; j < 10u; ++j) {
                         const uint32_t s = h * 10u + j, kn = s >> 2, fc = s & 3u;
                         auto *dst16 = (uint16_t *)(cb + size_t(kn) * 8192u + (fc * 64u + r) * 32u);
@@ -431,7 +407,7 @@ class BmFastPleTable {
             } else {
                 for (uint32_t idx = uint32_t(tid); idx < total; idx += uint32_t(nt)) {
                     const uint32_t r = idx / qwen38::kPleHeads, h = idx % qwen38::kPleHeads;
-                    unpack_ple_bfp4_row160(data_ + size_t(rows_p[idx]) * 90u, out + size_t(r) * TT_Q38_DIM + h * 160u);
+                    unpack_ple_row160(format_, data_ + size_t(rows_p[idx]) * 90u, out + size_t(r) * TT_Q38_DIM + h * 160u);
                 }
             }
             {
@@ -442,7 +418,8 @@ class BmFastPleTable {
         }
     }
 
-    int fd_ = -1;
+    PleTableMemory mem_;
+    PleRowFormat format_ = PleRowFormat::bfp4;
     size_t size_ = 0u;
     const uint8_t *data_ = nullptr;
     qwen38::PleHashSpec spec_{};

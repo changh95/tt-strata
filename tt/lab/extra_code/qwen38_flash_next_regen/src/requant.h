@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -106,6 +107,52 @@ void pack_bfp8_qstrip(const float *rows, size_t columns, uint8_t *strip);
 // Pack one 160-element PLE row as 10 BFP4 sections: 10 exponent bytes + 80 nibble bytes = 90 bytes.
 void pack_ple_bfp4_row160(const uint16_t *bf16_row, uint8_t *out90);
 void unpack_ple_bfp4_row160(const uint8_t *in90, uint16_t *bf16_row);
+// tt-strata (Q-L A1): the PLE table's row format. A row is 90 bytes either way: tt-lab's 10 BFP4 sections, or a Strata pack's IQ4_NL row
+// (its `per_layer_token_embd` bytes: 5 ggml blocks of {fp16 d, 16 nibble bytes}, element j = d * kvalues_iq4nl[low nibble of qs[j]],
+// element j + 16 = d * kvalues_iq4nl[high nibble]), each value rounded to nearest-even BF16 as tt-lab's fp32_to_bf16 does. The file
+// `ple-table.format` beside the table names the format ("iq4_nl" or "bfp4"); without it the table is BFP4, as tt-lab writes it.
+enum class PleRowFormat : uint8_t { bfp4, iq4_nl };
+PleRowFormat ple_row_format_for(const std::string &table_path);
+void unpack_ple_iq4nl_row160(const uint8_t *in90, uint16_t *bf16_row);
+inline void unpack_ple_row160(PleRowFormat format, const uint8_t *in90, uint16_t *bf16_row) {
+    if (format == PleRowFormat::iq4_nl) {
+        unpack_ple_iq4nl_row160(in90, bf16_row);
+    } else {
+        unpack_ple_bfp4_row160(in90, bf16_row);
+    }
+}
+
+// tt-strata (Q-L A1): the PLE table in anonymous memory. `load` reads the whole file with pread in 64 MiB blocks into one anonymous
+// private mapping (MADV_HUGEPAGE asked), makes it read-only, drops the file's pages from the page cache and closes the file, so lookups
+// never touch the file or the page cache: a cold row of a file mapping cost about 1.8 ms a token (queue240's A/B). No file mapping, no
+// mlock, no pin. The row format comes from `ple-table.format` beside the table (ple_row_format_for).
+class PleTableMemory {
+  public:
+    PleTableMemory() = default;
+    ~PleTableMemory() {
+        release();
+    }
+    PleTableMemory(const PleTableMemory &) = delete;
+    PleTableMemory &operator=(const PleTableMemory &) = delete;
+
+    void load(const std::string &path, size_t min_bytes);
+    void release();
+    const uint8_t *data() const {
+        return data_;
+    }
+    size_t size() const {
+        return size_;
+    }
+    PleRowFormat format() const {
+        return format_;
+    }
+
+  private:
+    uint8_t *data_ = nullptr;
+    size_t size_ = 0;
+    size_t mapped_ = 0;
+    PleRowFormat format_ = PleRowFormat::bfp4;
+};
 
 // Streaming shard-by-shard HF safetensors -> TTQ + PLE table conversion for Qwen3.8-Flash-Next.
 void convert_qwen38_safetensors_shard(const char *shard_path, const char *out_dir);
