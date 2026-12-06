@@ -1,0 +1,593 @@
+{
+ "date": "2026-12-06",
+ "stage": "P1 prefill RP3b step (b): the slab selection's score merge (our reader and writer around the demo's score_merge_compute) and its block expansion as kernels (form q512:kern), bit-equal to the demo's index rows, and q512:kern serving",
+ "code": "3f6762bf (step (b): tt/slab/indexer.py merge_rows / expand_rows, tt/slab/kernels/idx_merge_reader.cpp, idx_merge_writer.cpp, idx_expand.cpp; MASK_VALID_BITS 0x0000, the demo mask's +0.0 as queue205 read it; the tap keeps kv_block_start), 606b6c57 (FORM = q512:kern; STRATA_INDEXER_FORM picks another checked form); queue214 (probes/p1/rp3b/rp3b-b.sh 17d75f4d), queue215 (probes/p1/rp3b/rp3b-kern-serve.sh d45ab5e7)",
+ "history": "queue207 (rp3b-b2) stopped in slab_check's tap after the request: kern's expansion kernel read the forward's freed chunk.kv_block_start ('Tensor is not allocated'); the tap now keeps a copy (rp3b-b3); serving was never affected (the hook runs inside the forward). rp3b-b (5582aed9) had assumed the demo mask's valid bits -0.0 (0x8000); queue205 read +0.0 (0x0000) on every layer (rp3b-b2).",
+ "configs": {
+  "serving": "strata-data/run-configs/t2-qwen-pack-resident-mtp-slabmoe-slabqsa-everyple-slabgr-grar-slabidx-ring.json (unchanged: the form is the code's)",
+  "records_required": "strata-data/ref/pack-q2_0-resident-mtp-slabmoe-slabqsa-everyple-slabgr-grar-ring-greedy-records.jsonl (unchanged: bit-equal)",
+  "base_of_the_round": "probes/p1/rp3b/kx-base.json: the serving config with STRATA_INDEXER_FORM=q512 (step (a)'s form)"
+ },
+ "queue214_step_b": {
+  "what": "slab_check indexer per layer (23, mtp, 3, 47) as step (a), every form incl. q512:kern; the demo's mask bits checked against MASK_VALID_BITS first",
+  "result": "every layer passed: q512:kern bit-equal to the demo's index rows on every chip, slab form and request, and repeating; q512, q32, q512:all as in step (a)",
+  "selection_ms_a_2048_row_slab_x13_near_30k": {
+   "23": {
+    "demo": 64.09,
+    "ours:q512": 25.07,
+    "ours:q512:kern": 9.0
+   },
+   "mtp": {
+    "demo": 64.24,
+    "ours:q512": 25.11,
+    "ours:q512:kern": 9.0
+   },
+   "3": {
+    "demo": 64.2,
+    "ours:q512": 25.04,
+    "ours:q512:kern": 8.99
+   },
+   "47": {
+    "demo": 64.27,
+    "ours:q512": 25.06,
+    "ours:q512:kern": 9.0
+   }
+  },
+  "layers": {
+   "23": {
+    "verdicts": {
+     "contract": true,
+     "repeat": true,
+     "bitequal": true
+    },
+    "forms_bitequal": {
+     "h4": false,
+     "q32": true,
+     "q512": true,
+     "q512:all": true,
+     "q512:kern": true
+    },
+    "startup_replay": "13/13 records identical",
+    "p0": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false,
+       "q512:kern": true
+      }
+     },
+     "P_2048": 512,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true,
+      "q512:kern": true
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.27,
+      "ours:q512": 25.06,
+      "ours:q32": 39.32,
+      "ours:q512:all": 31.96,
+      "ours:h4": 17.65,
+      "ours:q512:kern": 9.3,
+      "demo_split_sum": 62.49
+     }
+    },
+    "last": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false,
+       "q512:kern": true
+      }
+     },
+     "P_2048": 30208,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true,
+      "q512:kern": true
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.09,
+      "ours:q512": 25.07,
+      "ours:q32": 39.33,
+      "ours:q512:all": 31.99,
+      "ours:h4": 17.65,
+      "ours:q512:kern": 9.0,
+      "demo_split_sum": 62.5
+     }
+    }
+   },
+   "mtp": {
+    "verdicts": {
+     "contract": true,
+     "repeat": true,
+     "bitequal": true
+    },
+    "forms_bitequal": {
+     "h4": false,
+     "q32": true,
+     "q512": true,
+     "q512:all": true,
+     "q512:kern": true
+    },
+    "startup_replay": "13/13 records identical",
+    "p0": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false,
+       "q512:kern": true
+      }
+     },
+     "P_2048": 512,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true,
+      "q512:kern": true
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.3,
+      "ours:q512": 25.06,
+      "ours:q32": 39.37,
+      "ours:q512:all": 31.91,
+      "ours:h4": 17.63,
+      "ours:q512:kern": 9.32,
+      "demo_split_sum": 62.64
+     }
+    },
+    "last": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false,
+       "q512:kern": true
+      }
+     },
+     "P_2048": 30208,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true,
+      "q512:kern": true
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.24,
+      "ours:q512": 25.11,
+      "ours:q32": 39.36,
+      "ours:q512:all": 31.9,
+      "ours:h4": 17.64,
+      "ours:q512:kern": 9.0,
+      "demo_split_sum": 62.32
+     }
+    }
+   },
+   "3": {
+    "verdicts": {
+     "contract": true,
+     "repeat": true,
+     "bitequal": true
+    },
+    "forms_bitequal": {
+     "h4": false,
+     "q32": true,
+     "q512": true,
+     "q512:all": true,
+     "q512:kern": true
+    },
+    "startup_replay": "13/13 records identical",
+    "p0": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false,
+       "q512:kern": true
+      }
+     },
+     "P_2048": 512,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true,
+      "q512:kern": true
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.22,
+      "ours:q512": 25.04,
+      "ours:q32": 39.36,
+      "ours:q512:all": 31.95,
+      "ours:h4": 17.61,
+      "ours:q512:kern": 9.29,
+      "demo_split_sum": 62.57
+     }
+    },
+    "last": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false,
+       "q512:kern": true
+      }
+     },
+     "P_2048": 30208,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true,
+      "q512:kern": true
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.2,
+      "ours:q512": 25.04,
+      "ours:q32": 39.28,
+      "ours:q512:all": 31.99,
+      "ours:h4": 17.64,
+      "ours:q512:kern": 8.99,
+      "demo_split_sum": 62.44
+     }
+    }
+   },
+   "47": {
+    "verdicts": {
+     "contract": true,
+     "repeat": true,
+     "bitequal": true
+    },
+    "forms_bitequal": {
+     "h4": false,
+     "q32": true,
+     "q512": true,
+     "q512:all": true,
+     "q512:kern": true
+    },
+    "startup_replay": "13/13 records identical",
+    "p0": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false,
+       "q512:kern": true
+      }
+     },
+     "P_2048": 512,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true,
+      "q512:kern": true
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.14,
+      "ours:q512": 25.1,
+      "ours:q32": 39.36,
+      "ours:q512:all": 31.95,
+      "ours:h4": 17.64,
+      "ours:q512:kern": 9.32,
+      "demo_split_sum": 62.66
+     }
+    },
+    "last": {
+     "slab_forms_bitequal": {
+      "512": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "1024": {
+       "q512": true,
+       "q32": true,
+       "q512:kern": true
+      },
+      "2048": {
+       "q512": true,
+       "q32": true,
+       "q512:all": true,
+       "h4": false,
+       "q512:kern": true
+      }
+     },
+     "P_2048": 30208,
+     "mask_bits": {
+      "hidden": [
+       "0xff7f"
+      ],
+      "valid": [
+       "0x0000"
+      ]
+     },
+     "repeat": {
+      "q512": true,
+      "q32": true,
+      "q512:all": true,
+      "h4": true,
+      "q512:kern": true
+     },
+     "ms_a_slab_x13": {
+      "demo": 64.27,
+      "ours:q512": 25.06,
+      "ours:q32": 39.34,
+      "ours:q512:all": 31.99,
+      "ours:h4": 17.62,
+      "ours:q512:kern": 9.0,
+      "demo_split_sum": 62.55
+     }
+    }
+   }
+  }
+ },
+ "queue215_serving_round": {
+  "smoke": {
+   "phases": {
+    "bitexact": true,
+    "quit": true,
+    "start": true,
+    "stop": true
+   },
+   "startup_s": 305,
+   "replay_records": "13/13_records_identical",
+   "info": {
+    "prefill_indexer": "slab.indexer:sparse_indices",
+    "prefill_indexer_calls": "468",
+    "prefill_indexer_forms": "512/1024/2048",
+    "prefill_indexer_form": "q512:kern",
+    "prefill_indexer_fallbacks": "0"
+   }
+  },
+  "startup_note": "the smoke's 305 s against queue206's 247 s is a first start on the new code: the weights' load 24.8 against 16.0 s (the page cache), the resident build 117 against 105 s (decode side, untouched), two merge reader / writer variants compiled once (the JIT cache: 1024- and 512-row forms; the 2048-row form's were built by queue214's tap) and the replay window. Later starts on the same build: kx-base (q512) 181.8 s, kx-speed (q512:kern) 179.7 s; queue206's ix-base (the demo's selection) 182.6 s, ix-speed (q512) 177.4 s: kern adds no start-up time.",
+  "speed_method": "engine_speed --gen 256, code-review 1K / 4K / 32K, two runs each, kx-base (STRATA_INDEXER_FORM=q512) then kx-speed (q512:kern), same build (3f6762bf) back to back, each started below 50 C",
+  "speed_base": {
+   "code-review-1000-r0": {
+    "prompt_tok_s": 2338.6,
+    "output_tok_s": 149.37,
+    "first_token_s": 0.428
+   },
+   "code-review-1000-r1": {
+    "prompt_tok_s": 2315.4,
+    "output_tok_s": 151.85,
+    "first_token_s": 0.432
+   },
+   "code-review-4000-r0": {
+    "prompt_tok_s": 4065.0,
+    "output_tok_s": 143.44,
+    "first_token_s": 0.985
+   },
+   "code-review-4000-r1": {
+    "prompt_tok_s": 4074.1,
+    "output_tok_s": 142.94,
+    "first_token_s": 0.983
+   },
+   "code-review-32000-r0": {
+    "prompt_tok_s": 4624.8,
+    "output_tok_s": 135.41,
+    "first_token_s": 6.934
+   },
+   "code-review-32000-r1": {
+    "prompt_tok_s": 4615.2,
+    "output_tok_s": 138.37,
+    "first_token_s": 6.949
+   }
+  },
+  "speed_new": {
+   "code-review-1000-r0": {
+    "prompt_tok_s": 2428.4,
+    "output_tok_s": 149.97,
+    "first_token_s": 0.412
+   },
+   "code-review-1000-r1": {
+    "prompt_tok_s": 2402.1,
+    "output_tok_s": 152.74,
+    "first_token_s": 0.417
+   },
+   "code-review-4000-r0": {
+    "prompt_tok_s": 4207.0,
+    "output_tok_s": 144.12,
+    "first_token_s": 0.951
+   },
+   "code-review-4000-r1": {
+    "prompt_tok_s": 4185.9,
+    "output_tok_s": 143.84,
+    "first_token_s": 0.956
+   },
+   "code-review-32000-r0": {
+    "prompt_tok_s": 4809.6,
+    "output_tok_s": 135.9,
+    "first_token_s": 6.668
+   },
+   "code-review-32000-r1": {
+    "prompt_tok_s": 4801.0,
+    "output_tok_s": 138.7,
+    "first_token_s": 6.68
+   }
+  },
+  "summary": {
+   "tokens": "identical on every speed prompt",
+   "prompt_tok_s_mean": {
+    "1K": [
+     2327.0,
+     2415.2,
+     "+3.8%"
+    ],
+    "4K": [
+     4069.6,
+     4196.4,
+     "+3.1%"
+    ],
+    "32K": [
+     4620.0,
+     4805.3,
+     "+4.0%"
+    ]
+   },
+   "first_token_s": {
+    "1K": [
+     0.43,
+     0.414
+    ],
+    "4K": [
+     0.984,
+     0.954
+    ],
+    "32K": [
+     6.94,
+     6.67
+    ]
+   },
+   "decode_ms_per_token_mean": [
+    6.977,
+    6.946,
+    "within the base's own run-to-run spread (1.65%)"
+   ],
+   "resident_l1_report": "identical (9 lines)",
+   "verdict": "PASS"
+  }
+ }
+}

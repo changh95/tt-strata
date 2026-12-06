@@ -640,3 +640,25 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-2026-12-06.json` (queue205: `prob
   previous serving config (`...-grar-ring.json`, kept on disk).
 - **Next:** step (b) (queue207: the merge's reads and mask and the expansion as kernels, q512:kern), then qsa.slab option 1 (queue211:
   the selection handed to our QSA kernel as block ids, demo patch 0002) and option 2 (the QSA chunks spread over every core).
+
+## 2026-12-06: the slab selection's merge and expansion as kernels serve (q512:kern: 25 -> 9 ms a slab; prompt +3.8 / +3.1 / +4.0%)
+Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: `probes/p1/rp3b/idx-b-{23,mtp,3,47}`; queue215:
+`probes/p1/rp3b/kx-{smoke,base,speed}`).
+- **What** (RP3b step (b), 3f6762bf; docs/tt/prefill-rp3b-indexer.md §7): the score merge's reads and mask as our reader and writer
+  around the demo's own merge compute (no head concat, page reshape or mask ops), and the block expansion as one data-movement
+  kernel (the demo's chain in closed form). Bit-equal: q512:kern gives the demo's index rows on every chip, slab form and request of
+  layers 23, mtp, 3 and 47, and repeats.
+- **Two fixes before it ran:** the demo mask's valid-block bits are +0.0 (queue205 read 0x0000; the kernel had assumed -0.0); and
+  queue207 stopped in slab_check's tap after the request, where kern's expansion read the forward's freed kv_block_start ("Tensor is
+  not allocated"): the tap now keeps a copy, with a test that fails the same way without it. Serving was never affected.
+- **Speed:** a 2048-row slab's selection (13 QSA layers, ring, near 30K) 64.1-64.3 (the demo) -> 25.0-25.1 (step (a)) -> 9.0 ms. In
+  serving (queue215, 606b6c57, same build back to back, the base with `STRATA_INDEXER_FORM=q512`): prompt 2,327 / 4,070 / 4,620 ->
+  2,415 / 4,196 / 4,805 tok/s at 1K / 4K / 32K (+3.8% / +3.1% / +4.0%); the 32K first token 6.94 -> 6.67 s. Tokens identical on every
+  speed prompt, the smoke replays 13/13 records, the decode is the same work (6.977 -> 6.946 ms a token, inside the base's 1.65%
+  spread), the resident's L1 report is identical.
+- **Start-up:** the smoke took 305 s against queue206's 247 s, a first start on new code (the weights' load and the resident build
+  slower, two merge kernel variants compiled once). The four later starts on the same builds are 177-183 s with or without kern.
+- **Serving:** the configs and records do not change (the form is the code's: `FORM = "q512:kern"`; `STRATA_INDEXER_FORM` picks another
+  checked form for an A/B or as a fallback).
+- **Next:** qsa.slab option 1 (queue216: the selection handed to our QSA kernel as block ids, demo patch 0002) and option 2 (queue217:
+  the QSA chunks spread over every core).
