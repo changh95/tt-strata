@@ -1137,3 +1137,105 @@ the sums match the oracle as before.
 - a routing whose B' costs crowd the buckets, where the bucketed order differs from the exact one;
 - the harness's own check that the units from the ranges' sums equal the whole-slab reference;
 - a size bound on the RISC-local arrays.
+
+## 21. B'1: the contribution store in L1 (2026-12-06; lead-approved, packed path first)
+
+**Why.** Phase B writes every pair's contribution rows to DRAM and phase C reads them back. On the column-split layout that round trip
+is 105 MB each way per chip and layer, and it is the whole of §20.8's +8%: B' is bound by its writes (0.248 ms reading only, 0.499
+without reads, 0.701 without math, 0.747 in all) and C takes 0.296. Today's path writes and reads about 43 MB on its busiest chip
+(§16: B's writes cost about 0.14 ms of its 0.48; C 0.11).
+
+**What does not work.**
+- A true in-place combine: a token's 10 pairs run on up to 10 cores (the units are expert-major), and the NOC has no float atomic add.
+  Summing in B would need an owner per token and an inbox for its pairs.
+- All contributions in L1 at 2,048 rows: the store is allocated by row tile (the CS median is 901 row tiles, 148 MB), against about
+  84 MB of L1 free during B and C.
+- bfp8 contributions: half the bytes, but C reads one token's 640 B row at a time, which a tiled format does not give; and new numerics.
+- All in L1 only at 1,024 rows or fewer: about 96% of a 32K prompt's rows run in 2,048-row slabs (32,055 tokens: 15 of 17 slabs).
+
+**The store (as built).**
+- `SlabMoe(store_kb=K)`, and for the drop-ins `STRATA_SLAB_MOE_STORE_KB` (unset: off). N = the row tiles whose blocks fit in K KB a
+  bank: floor(K x 1024 / 20,480) pages a bank, times the L1 banks, over 8, at most the form's bound of gathered row tiles
+  (`moe.store_tiles`).
+- The store is an L1 interleaved buffer [8 N, 10,240] bf16, one 20,480 B page per block, as the DRAM scratch. Block (g, role) is page
+  g x 8 + (role + g) mod 8 in both, which lies in [8 g, 8 g + 8): the pages below 8 N are exactly the row tiles below N
+  (`kernels/moe_store.hpp`). Phase B's writers (`moe_b_writer.cpp`, `moe_cs_b_writer.cpp`) and phase C's reader (`moe_c_reader.cpp`)
+  take every contribution address from it: L1 below 8 N, the DRAM scratch at the same page above.
+- The bytes and C's summation order are unchanged, so the partial is bit-equal to the DRAM-only one. No records change.
+- generic_op's key: B's writer has 3 common args and C's reader 5 in every call (the store's address and pages are 0 without one), so
+  N = 0 and N > 0 run the same cached programs.
+
+**Lifetime (the incident rule's L1 side, docs/incidents/2026-12-05.md).** The store is allocated in `run()` just before phase B is
+enqueued and freed just after phase C is, so a slab trace that captures the call holds it only between B and C, never past the call
+(`run()` asserts it). Phase A's circular buffers, the dispatch's and the column-split x shard need that L1, so a store left by a call
+of phase B alone (slab_check's phase-by-phase runs) is freed before any call with D, X or A. `tt/tests/test_slab_store.py` pins it on
+the fake mesh, for both drop-ins with and without a capture active: D, A, the store, B, C, the store freed, in that order, every call.
+
+**The budget.** B's and C's circular buffers must end below the store: tt-metal refuses a clash when the program is enqueued
+(`tt_metal/impl/program/program.cpp:2677-2684`, a throw, not a hang), so a misfit fails the start and never corrupts. A start failure
+in serving is still an outage.
+- The store is alive only from B's enqueue to C's, with nothing enqueued between them, so B and C are the only programs that ever
+  launch beside it: no program of the demo's or the resident's sees the lower floor.
+- The margin that binds is the room at B's entry: the lowest buffer there less B's or C's circular buffers. Phase A runs in the same
+  call on the same floor (today's x is in DRAM) with the largest circular buffers (1,149,696 B a core against B's 601,088 and C's
+  475,776; `CbPlan`), so the store's room is A's own margin plus 548 KB, and A's margin is at least the flow's edge E (decode2's
+  l1edge: the smallest margin over every program the start-up runs).
+- Each form's first store reports the allocator's view at B's entry (`moe.store_view`: N, pages a bank, the store's address, the
+  lowest buffer and the largest free block just before it, B's and C's circular buffers) to the engine's log and `moe.STORE_VIEWS`.
+- The check is on the device: the serving engine started with the store (every form's warm pass and capture enqueues B and C beside
+  it), stepped down on a clash. §21.1 has K, its margin and the start.
+
+### 21.1 The store's L1: lifetime, room and K
+
+**Lifetime.** `run()` allocates the store just before it enqueues phase B and frees it just after it enqueues phase C, and enqueues,
+allocates and frees nothing in between (`tt/tests/test_slab_store.py` pins exactly that event order for both drop-ins, in the warm
+passes and as the captures make it). The device runs a queue's programs in order, so B and C are the only programs that launch while
+the store holds its L1. Every other program of the flow, the demo's and the resident's included, launches with the floor it has
+today. The same holds inside a slab trace: the capture records B and C against the store's address, and the free returns the range
+before the next op is enqueued.
+
+**Room.** So the margin that binds the store is not the flow's edge E (decode2's l1edge: the smallest margin, over every program the
+start-up runs, between a program's circular-buffer region and the lowest L1 buffer alive at its launch). It is the room at B's
+entry: the lowest buffer there less the larger of B's and C's circular-buffer regions. Phase A runs in the same call on the same floor
+(today's x is in DRAM; nothing is allocated between A and B) with 548 KB a core more circular buffers than B (1,149,696 B against
+601,088; C 475,776), so room at B's entry = E_A + 548 KB, where E_A, A's own margin, is at least E.
+
+**K.** The serving engine starts today, so phase A fits at every call: E_A >= 0 at each call site (every slab form, the MTP layer's
+slab pass, the chunk forms of the column-split drop-in). The room at B's entry is therefore at least A's region less B's, 548,608 B
+(535.75 KB) a core, whatever the flow's edge is. decode2's l1edge v4 (queue209, `probes/p1/l1edge-v4/summary.json`) measures it:
+- The flow's edge on the serving config (`every`) is 32-40 KB (40 KB fails 832 B short), binding in our slab QSA hook (program 2146,
+  cores 0-0 to 10-4); queue204 found the demo's MTP verify chain binding further up. Neither runs between B and C.
+- Phase A (program 1848, cores 0-0 to 10-9) binds at a 128 KB balloon: its region ends at 1,303,232 and the lowest buffer sat at
+  1,261,440 + 131,072 = 1,392,512 without the balloon, so E_A = 89,280 B (87.2 KB), the region starts at 153,536, B's ends at 754,624
+  and the room at B's entry is 637,888 B (622.9 KB) a core.
+- K0 = 480 KB a bank (24 pages of 20,480 B, 491,520 B): the largest whole number of pages with at least 20% under that room (146,368 B,
+  22.9%). N = 24 x banks / 8: 330 row tiles at 110 banks (54 MB a chip), against today's busiest chip's 254 at the median and 366 at
+  most (§21's sizing: N = 336 holds at least 95% of every window's rows).
+- The start-up check (store-probe.sh step 0) starts the serving engine with the store at K0, so every form's warm pass and capture
+  enqueues B and C beside it, and steps K down by the overshoot plus a page on a clash (either clash text: program.cpp:2677-2684,
+  dataflow_buffer.cpp:3081-3088; a throw, not a hang).
+- At 33 pages (660 KB) every window of today's path would fit whole; that is past the room less any margin, so it waits for a smaller
+  B (its 2 x 200-tile W2 strip is 230,400 B of the 601,088).
+- The column-split layout's bound is smaller: A' has 734,976 B of circular buffers and its x shard (163,840 B, freed after A'), and C
+  (475,776 B) binds rather than B' (264,448 B), so its room at C's entry is at least 423,040 B (413 KB). K0 = 420 KB is not safe by
+  construction there: when the column layout serves, its K comes from its own start-up check (about 330 KB with the same margin).
+
+**The start-up check on the device (queue212, 2026-12-06).** The serving engine (-slabidx-ring) started with the store at 480 KB a bank on
+the first try, its records required and replayed. The store at B's entry, per form: 2048 and 1024 rows N = 330 (24 pages a bank) at
+900,992; 512 rows N = 288 (21 pages) at 962,432; the lowest buffer before it 153,536 + 1,238,976 = 1,392,512 (the block table's addresses
+are offsets from the allocator's base), as l1edge measured. The probe after it stopped in its own harness: in cs-g2's second window
+today's phase A met an L1 block at 1,220,608, 163,840 B (a column-split x shard) below the harness's top. Its cause: a call of phase B
+alone untilized x when none was kept (`run()` made x whenever `x_rm` was None), and with keep_x off nothing freed it; step 4's B timings
+on the column-split objects left such shards. Fixed: only a call with X or A makes x; step 4 frees every object's x after its timings and
+the column-split shard before today's phase A in every window; the L1 blocks alive are logged at each window's start, and a block the
+store step leaves alive stops the probe and names it.
+
+**The probe** (`slab_check cs-g2 --store-kb K`, step 4): on each of the three windows and for both layouts, the path with the store
+against step 2's run without it, after the DRAM scratch is filled with NaN (a block read from the wrong place fails the check):
+the partial bit-equal; D, X, A, B, C and the whole timed; the store's share of the window's contribution rows (`moe.store_share`).
+On the first window it also times B's probes (no math, no reads, reads only) at N = 0 and N = K. Comparing B without math at N = K
+with B reading only shows what the L1 writes cost the W2 reads on the NOC. verdict_store: every partial bit-equal (report only for
+the times).
+
+**Order.** The packed path is probed and landed first: it serves today. The drop-in then needs a speed check before any commit (the
+queue's speed gate), and the column-split side follows the column layout.

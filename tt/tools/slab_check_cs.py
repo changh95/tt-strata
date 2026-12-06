@@ -18,6 +18,10 @@ Steps (each first run phase by phase under the watchdog; every timing trace boun
    D' counted as today's D. Per window also both paths' bytes per chip and phase (next to §20.3's median of 561 MB), the GB/s each
    phase achieved, and §20.3's estimate made with this run's rates against the measured time.
 3. variants on the first window (each real one bit-equal to the column-split default) and the probes of A' and B' (timing only).
+4. with --store-kb K (docs/tt/prefill-rp1-slab-moe.md §21), on every window of step 2 and for both layouts: the path with the L1
+   contribution store of K KB a bank against step 2's run without it (N = 0): the partial bit-equal, D / X / A / B / C and the whole
+   timed, the store's share of the window's contribution rows; on the first window B's probes (no math, no reads, reads only) at N = 0
+   and N = K, so the W2 reads' time beside the L1 writes is seen. verdict_store: every partial bit-equal.
 """
 from __future__ import annotations
 
@@ -33,6 +37,7 @@ WINDOWS = (("p0-l24", 0, 24), ("p0-l10", 0, 10), ("p1-l22", 1, 22))     # §20.3
 VARIANTS = {"x_dram": {"x_src": 0}, "x_dram_w2": {"x_src": 0, "w_slots": 2}, "whole_blocks": {"wr_valid": 0},
             "snake": {"schedule": "snake"}}
 PROBES = {"nomath": 1, "noreads": 2, "reads_only": 17}                  # moe_common.hpp probe bits; timing only
+STORE_PROBES = PROBES                                                   # step 4's probes of phase B at N = 0 and N = K
 ORACLE_TOKENS = 256
 LOCAL = 16                            # synthetic experts per chip
 
@@ -149,6 +154,100 @@ def chip_sum(ttnn, partial):
     return sum(S.per_chip(ttnn, partial)).reshape(-1, S.HIDDEN)
 
 
+def store_window(ttnn, mesh, ns, objs, weights, wxt, wr, wind, wsc, rec, refs, log, guard, probes: bool) -> dict:
+    """Step 4 on one window: each layout again with the L1 contribution store of ns.store_kb KB a bank (a SlabMoe / SlabMoeCs on the
+    same scratch, the dispatch as step 2's), its partial against step 2's (refs, N = 0) and its phases timed next to step 2's; with
+    `probes`, B's probes at N = 0 (step 2's objects) and N = K. Every store is freed before the next object runs (phase A's circular
+    buffers need that L1), and x is freed after phase A as in serving (keep_x off: the column-split x shard is not in L1 beside the
+    store)."""
+    from slab.moe import SlabMoe, SlabMoeCs, store_share
+    today, cs = objs
+    w01, w2, cs01, cs2 = weights
+    out: dict = {"kb": ns.store_kb}
+    for name, base, cls, wa, wb, mode in (("today", today, SlabMoe, w01, w2, "device"), ("cs", cs, SlabMoeCs, cs01, cs2, ns.dispatch)):
+        obj = cls(mesh, ns.rows, base.ring_order, fidelity=ns.fidelity, cores=ns.cores, scratch=base, store_kb=ns.store_kb)
+        obj.keep_x, keep_base = False, base.keep_x
+        base.keep_x = False
+        if base.x_rm is not None:
+            ttnn.deallocate(base.x_rm)
+            base.x_rm = None
+        r: dict = {"n": obj.store_n, "banks": obj.l1_banks}
+        try:
+            r["dispatch_equal"] = S.prepare(ttnn, mesh, obj, wind, wsc, wr, mode, log).get("equal", True)
+            plans = obj.plans if name == "today" else [obj.cs_plan]
+            shares = [store_share(p, obj.store_n) for p in plans]
+            r["share"] = min(shares, key=lambda x: x["rows_share"])         # today: the chip with the least in L1 (the busiest)
+            # step 2's run left the right contributions in the DRAM scratch: NaN there, so a block that B does not write to its place,
+            # or that C reads from the wrong one, fails the bit-equality instead of reading the old value
+            poison(ttnn, mesh, base.contrib)
+            log(f"store {name}: N {obj.store_n} on {obj.l1_banks} banks; first run")
+            r["first_run_s"] = S.first_run(ttnn, mesh, obj, wxt, wa, wb, log)
+            r["equal"] = all(torch_equal(a, b) for a, b in zip(refs[name], S.per_chip(ttnn, obj.partial)))
+            routing = wr if (name == "today" or mode == "device") else None
+            r["ms"] = S.time_ours(ttnn, mesh, obj, wxt, wa, wb, ns.reps, log, guard, routing=routing)
+            base_ms = rec["today_ms" if name == "today" else "cs_ms"]
+            r["saved_ms"] = {k: round(base_ms[k] - r["ms"][k], 4) for k in ("B", "C", "total") if k in base_ms and k in r["ms"]}
+            if probes:
+                r["probes"] = {}
+                for pname, bits in STORE_PROBES.items():
+                    for label, o in (("n0", base), ("nk", obj)):
+                        o.probe = bits
+                        S.first_run(ttnn, mesh, o, wxt, wa, wb, log, phases="XAB")
+                        r["probes"][f"{pname}_{label}"] = S.time_ours(ttnn, mesh, o, wxt, wa, wb, ns.reps, log, guard, sets=("B",))["B"]
+                        o.probe = 0
+                        o._store_close()
+                        drop_x(ttnn, o)
+        finally:
+            obj.close()
+            drop_x(ttnn, base)
+            base.keep_x = keep_base
+        out[name] = r
+        log(json.dumps({"store": name, **r}))
+    return out
+
+
+def drop_x(ttnn, moe) -> None:
+    """Free an object's kept x (the column-split shard sits in L1, where another object's phase A needs room)."""
+    if moe.x_rm is not None:
+        ttnn.deallocate(moe.x_rm)
+        moe.x_rm = None
+
+
+def l1_blocks(ttnn, mesh) -> list:
+    """The L1 allocator's allocated blocks (block-table addresses, offsets from the allocator's base, and sizes a bank), lowest first: what
+    is alive where a program's circular buffers must fit. A report only."""
+    try:
+        mv = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+        return sorted((int(b["address"]), int(b["size"])) for b in mv.block_table if b["allocated"] == "yes")
+    except Exception as e:                    # noqa: BLE001
+        return [f"{type(e).__name__}: {e}"]
+
+
+def poison(ttnn, mesh, t) -> None:
+    """NaN into a DRAM ROW_MAJOR bf16 buffer (an upload, then ttnn.copy in place; copy_nanobind.cpp:49-54)."""
+    import torch
+    nan = ttnn.from_torch(torch.full([int(v) for v in t.shape], float("nan"), dtype=torch.bfloat16), dtype=ttnn.bfloat16,
+                          layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                          mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+    ttnn.copy(nan, t)
+    ttnn.synchronize_device(mesh)
+    ttnn.deallocate(nan)
+
+
+def torch_equal(a, b) -> bool:
+    import torch
+    return bool(torch.equal(a, b))
+
+
+def verdict_store(g2: dict, kb: int) -> dict:
+    """Step 4: every window's partials with the store bit-equal to step 2's, and the time saved per layout and window (report only)."""
+    rows = {w: rec["store"] for w, rec in g2.items() if "store" in rec}
+    return {"pass": bool(rows) and all(r[k].get("equal") and r[k].get("dispatch_equal", True) for r in rows.values() for k in ("today", "cs")),
+            "kb": kb, "n": {k: rows[next(iter(rows))][k]["n"] for k in ("today", "cs")} if rows else {},
+            "saved_ms": {w: {k: r[k].get("saved_ms") for k in ("today", "cs")} for w, r in rows.items()},
+            "share": {w: {k: r[k].get("share") for k in ("today", "cs")} for w, r in rows.items()}}
+
+
 def run_cs_g2(ns, ens, log) -> dict:
     import sys
 
@@ -217,7 +316,11 @@ def run_cs_g2(ns, ens, log) -> dict:
                                   memory_config=ttnn.DRAM_MEMORY_CONFIG, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
             wr = routing_tensors(ttnn, mesh, wind, wsc, ns.rows)
             rec: dict = {"prompt": prompt, "layer": layer}
+            if getattr(ns, "store_kb", 0):
+                rec["l1_at_start"] = l1_blocks(ttnn, mesh)
+                log(json.dumps({"window": name, "l1_at_start": rec["l1_at_start"]}))
             rec["today_dispatch_equal"] = S.prepare(ttnn, mesh, today, wind, wsc, wr, "device", log)["equal"]
+            drop_x(ttnn, cs)                   # today's phase A never runs beside the column-split x shard (queue212; cs makes it again)
             today.run(wxt, w01, w2, phases="XABC")
             disp = S.prepare(ttnn, mesh, cs, wind, wsc, wr, ns.dispatch, log)
             rec["cs_dispatch_equal"] = disp.get("equal", True)
@@ -235,11 +338,25 @@ def run_cs_g2(ns, ens, log) -> dict:
             tokens = list(range(0, ns.rows, max(1, ns.rows // ORACLE_TOKENS)))
             rec["sums_vs_oracle"] = sums_vs_oracle(wx, wind, wsc, gexp, {"cs": sum(first_cs).reshape(-1, S.HIDDEN),
                                                                          "today": chip_sum(ttnn, today.partial)}, tokens)
+            drop_x(ttnn, cs)
             rec["today_ms"] = S.time_ours(ttnn, mesh, today, wxt, w01, w2, ns.reps, log, guard, routing=wr)
             device_d = ns.dispatch == "device"
             rec["cs_ms"] = S.time_ours(ttnn, mesh, cs, wxt, cs01, cs2, ns.reps, log, guard, routing=wr if device_d else None)
             d_ms = 0.0 if device_d else rec["today_ms"]["D"]                  # with D' measured it is in the total
             rec["ratio"] = round((rec["cs_ms"]["total"] + d_ms) / rec["today_ms"]["total"], 4)
+            if getattr(ns, "store_kb", 0):
+                refs = {"today": S.per_chip(ttnn, today.partial), "cs": first_cs}
+                drop_x(ttnn, cs)                                  # (step 2's kept shard: the store step starts with none alive)
+                before = l1_blocks(ttnn, mesh)
+                rec["store"] = store_window(ttnn, mesh, ns, (today, cs), (w01, w2, cs01, cs2), wxt, wr, wind, wsc, rec, refs, log, guard,
+                                            probes=first is None)
+                after = l1_blocks(ttnn, mesh)
+                rec["store"]["l1_left"] = [b for b in after if b not in before]
+                log(json.dumps({"window": name, "l1_before_store": before, "l1_left_by_store": rec["store"]["l1_left"]}))
+                if rec["store"]["l1_left"]:
+                    report["error"] = f"{name}: the store step left L1 blocks alive: {rec['store']['l1_left']}"
+                    report["g2"][name] = rec
+                    return report
             rec.update(bytes_and_model(today, rec["cs_plan"], rec["today_ms"], rec["cs_ms"]))
             rec["pass"] = rec["ratio"] <= G2_LIMIT and rec["cs_repeat_equal"] and rec["cs_dispatch_equal"]
             log(json.dumps({"window": name, "today_ms": rec["today_ms"], "cs_ms": rec["cs_ms"], "ratio": rec["ratio"],
@@ -250,6 +367,9 @@ def run_cs_g2(ns, ens, log) -> dict:
             else:
                 for t in (wxt, *wr):
                     ttnn.deallocate(t)
+        if getattr(ns, "store_kb", 0):
+            report["verdict_store"] = verdict_store(report["g2"], ns.store_kb)
+            log(json.dumps({"verdict_store": report["verdict_store"]}))
         report["verdict_g2"] = {"pass": all(r["pass"] for r in report["g2"].values()), "limit": G2_LIMIT,
                                 "ratios": {k: r["ratio"] for k, r in report["g2"].items()},
                                 "d_counted_as": "D' measured" if ns.dispatch == "device" else "today's D",

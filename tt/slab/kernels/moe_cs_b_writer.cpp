@@ -6,9 +6,12 @@
 // padding rows). It issues no NOC reads (the core's reads are the reader's). The roles come in the unit's order (moe_common.hpp
 // unit_role; the core's slot is runtime arg 0). probe: kProbeNoWrites pops the slots unwritten (timing only). wr_noc2: the writes over
 // both NOCs on a transaction id (moe_write.hpp).
-// APIs: as moe_b_writer.cpp. Runtime args: 0 the core's list slot. Common runtime args: 0 the contribution buffer.
+// The store as moe_b_writer.cpp's (moe_store.hpp).
+// APIs: as moe_b_writer.cpp. Runtime args: 0 the core's list slot. Common runtime args: 0 the contribution buffer (DRAM), 1 the L1
+// store, 2 its pages (8 N).
 #include "api/dataflow/dataflow_api.h"
 #include "moe_common.hpp"
+#include "moe_store.hpp"
 #include "moe_write.hpp"
 
 using namespace slab;
@@ -21,7 +24,8 @@ constexpr bool kValid = get_named_compile_time_arg_val("wr_valid") != 0;
 using Wr = Writes<get_named_compile_time_arg_val("wr_noc2") != 0>;
 
 void kernel_main() {
-    const InterleavedAddrGen<true> contrib{.bank_base_address = get_common_arg_val<uint32_t>(0), .page_size = kContribBlockBytes};
+    const ContribStore contrib =
+        contrib_store(get_common_arg_val<uint32_t>(0), get_common_arg_val<uint32_t>(1), get_common_arg_val<uint32_t>(2));
     uint32_t k = 0;
     const uint32_t rot = role_rot ? role_rotation(get_arg_val<uint32_t>(0)) : 0;
     Wr::begin();

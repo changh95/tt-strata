@@ -36,6 +36,12 @@ Knobs of phases A, B and C (named compile-time args, so each setting is its own 
   the other NOC never finishes (phase C's hang, incident 2026-12-04).
 - probe (0 in every real run): kernels/moe_common.hpp kProbeNoMath / kProbeNoReads / kProbeNoXReads / kProbeNoWReads / kProbeNoWrites,
   so slab_check can time a phase without its math, without its reads, without one kind of read, or without its writes.
+
+The contribution store (`store_kb`, default 0 = off; docs §21): the blocks of gathered row tiles below N sit in an L1 interleaved buffer
+of at most `store_kb` KB a bank, the rest in the DRAM scratch at the same page (kernels/moe_store.hpp). Phase B writes and phase C reads
+the same bytes in the same order, so the partial is bit-equal to the DRAM-only one. The buffer exists only between phase B's enqueue and
+phase C's, inside the call (inside the slab's trace): phase A's circular buffers and the dispatch's need that L1, and nothing allocated
+after the engine's captures may outlive a replay (docs/incidents/2026-12-05.md, the rule's L1 side).
 """
 from __future__ import annotations
 
@@ -57,6 +63,8 @@ DISPATCH_SCRATCH = 256 * 1024      # the dispatch cores' scratch circular buffer
 STATUS_WORDS = 16                  # the dispatch status page: [status, gathered row tiles, 0, ...]
 ERROR_WORDS = 16                   # the dispatch's errors page: per phase p, word 4p its overflow count (sticky), 4p + 1 the last bad status
 DISPATCH_CAP_MIN = 128             # moe_dispatch.cpp: the radix sort's counters need cap + 128 cores >= 256
+STORE_ENV = "STRATA_SLAB_MOE_STORE_KB"   # the drop-ins' contribution store, KB a bank (unset or 0: off; docs §21)
+CONTRIB_PAGE = TILE * L.W2_ROLE_TILES * TILE * 2   # a contribution block, one page of the DRAM scratch and of the L1 store: 20,480 B
 MARK_WORDS = 32                    # the dispatch's marks: pages 0-2 the builders' steps (A, B, C), page 3 + k worker k's (kMarkWords)
 DISPATCH_WORKERS_MAX = 16
 CS_DISPATCH_BUILDERS, CS_DISPATCH_PREFIX, CS_DISPATCH_WORKERS_MAX = 3, 8, 64
@@ -82,6 +90,77 @@ class CbPlan:
         return CbPlan(a, b, c)
 
 
+def store_tiles(store_kb: int, banks: int, bound: int) -> int:
+    """N, the gathered row tiles whose contribution blocks the L1 store holds: its 8 N pages spread over `banks` L1 banks take at most
+    store_kb KB a bank (ceil(8 N / banks) pages of CONTRIB_PAGE), and never more than the form's bound of gathered row tiles."""
+    if store_kb <= 0:
+        return 0
+    per_bank = store_kb * 1024 // CONTRIB_PAGE
+    return min(per_bank * banks // L.RING, bound)
+
+
+def store_share(plan, n: int) -> dict:
+    """The L1 store's part of a plan (moe_work.ChipPlan or moe_cs.CsPlan) with n row tiles in L1: the plan's gathered row tiles, those
+    in L1, and the share of its valid contribution rows (what B writes with valid-row writes and C reads) in them."""
+    inside = total = 0
+    for r in plan.experts:
+        if not r.tokens:
+            continue
+        g0, cnt = plan.first_tile[r.expert], len(r.tokens)
+        for i in range(-(-cnt // TILE)):
+            v = min(TILE, cnt - TILE * i)
+            total += v
+            inside += v if g0 + i < n else 0
+    return {"tiles": plan.tiles, "in_l1": min(n, plan.tiles), "rows_share": round(inside / total, 4) if total else 1.0}
+
+
+STORE_VIEWS: list = []             # the allocator's view at B's entry, at each form's first store (docs §21; the engine's log too)
+
+
+def l1_view(ttnn, mesh) -> dict:
+    """The L1 allocator's view (ttnn.get_memory_view, ttnn-nanobind/device.cpp:201-210): the lowest allocated block (block-table
+    addresses, as tt/resident/qwen36_resident/model.py:388-394 reads them), the largest free block a bank, the allocator's base. A report
+    only: a view the runtime cannot give is None."""
+    try:
+        mv = ttnn.get_memory_view(mesh, ttnn.BufferType.L1)
+        used = [int(b["address"]) for b in mv.block_table if b["allocated"] == "yes"]
+        out = {"lowest": min(used) if used else None, "largest_free": int(mv.largest_contiguous_bytes_free_per_bank),
+               "free": int(mv.total_bytes_free_per_bank), "banks": int(mv.num_banks)}
+        base = getattr(ttnn, "get_allocator_base_address", None)
+        out["base"] = int(base(mesh, ttnn.BufferType.L1)) if base is not None else None
+        return out
+    except Exception as e:                    # noqa: BLE001  (a report, never a failure)
+        return {"error": f"{type(e).__name__}: {e}"}
+
+
+def store_view(slab: "SlabMoe", before: dict | None) -> dict:
+    """One form's first store: N, its pages a bank and address, the allocator's view just before it (the lowest buffer B and C would
+    have met without it) and B's and C's circular buffers a core. Appended to STORE_VIEWS and written to stderr (the engine's log; its
+    stdout is the line protocol)."""
+    import json
+    import sys
+    cb = slab.cb_bytes() if hasattr(slab, "cb_bytes") else {"b": slab.cb.b, "c": slab.cb.c}
+    rec = {"rows": slab.rows, "layout": type(slab).__name__, "n": slab.store_n, "banks": slab.l1_banks,
+           "pages_a_bank": -(-slab.store_n * L.RING // max(1, slab.l1_banks)), "store_addr": slab.store.buffer_address(),
+           "before": before, "cb_b": cb["b"], "cb_c": cb["c"]}
+    STORE_VIEWS.append(rec)
+    print("slab-moe store " + json.dumps(rec), file=sys.stderr, flush=True)
+    return rec
+
+
+def store_kb_env(environ=None) -> int:
+    """STRATA_SLAB_MOE_STORE_KB for the drop-ins (unset: 0, off); anything but a whole number >= 0 is refused."""
+    import os
+    raw = (os.environ if environ is None else environ).get(STORE_ENV, "") or "0"
+    try:
+        kb = int(raw)
+    except ValueError:
+        kb = -1
+    if kb < 0:
+        raise ValueError(f"{STORE_ENV}={raw!r}: want the L1 store's KB a bank, a whole number (0 or unset: off)")
+    return kb
+
+
 def _u32(t):
     """int64 words -> int32 with the same 32 bits (ttnn.from_torch to uint32, as tt/resident/fn_moe.py:987-989)."""
     import torch
@@ -102,7 +181,7 @@ class SlabMoe:
                  cores: int | None = None, rates: W.Rates | None = None, role_rot: bool = True, score_comp: bool | None = None,
                  probe: int = 0, rd_mode: int = 2, rd_pkt: int = 11520, wr_noc2: int = 1, c_rd2: int = 1, c_wr2: int = 1, dsort: int = 1,
                  dcost: int = 1, dpack: int = 1, dlpt: int = 1, dcap: int = DISPATCH_CAP, scratch: "SlabMoe | None" = None,
-                 own_partial: bool = True):
+                 own_partial: bool = True, store_kb: int = 0):
         import ttnn
         self.ttnn, self.mesh, self.rows = ttnn, mesh, rows
         if rows % TILE:
@@ -149,6 +228,12 @@ class SlabMoe:
         self.indices = self.scores = None
         self.x_rm = None
         self.keep_x = True               # keep the last untilized x (slab_check's traces read it); the drop-in frees it after phase A
+        # the contribution store (docs §21): N row tiles' blocks in L1, allocated for phase B and freed after phase C
+        self.store_kb, self.store, self.store_seen = store_kb, None, False
+        self.l1_banks = int(ttnn.get_memory_view(mesh, ttnn.BufferType.L1).num_banks) if store_kb > 0 else 0
+        self.store_n = store_tiles(store_kb, self.l1_banks, self.form_tiles_bound())
+        if self.store_n > self.tiles_max:
+            raise ValueError(f"the L1 store's {self.store_n} row tiles exceed the scratch's {self.tiles_max}")
 
     def _scratch(self, rows: int):
         """The a scratch and the contribution blocks, sized for the bound of gathered row tiles."""
@@ -159,6 +244,37 @@ class SlabMoe:
         # the contributions in (row tile, role) blocks: one 20,480 B page per block [32, 320] (contrib_page; docs §16)
         self.contrib = ttnn.allocate_tensor_on_device(ttnn.Shape([self.tiles_max * L.RING, TILE * L.W2_ROLE_TILES * TILE]),
                                                       ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, dram)
+
+    def form_tiles_bound(self) -> int:
+        """Gathered row tiles this form's slab can need (the L1 store never holds more)."""
+        return W.tiles_bound(self.rows)
+
+    def _store_open(self) -> None:
+        """The L1 store for phase B's writes and phase C's reads: [8 N, 10,240] bf16 ROW_MAJOR, L1 interleaved (one 20,480 B page per
+        block, as the DRAM scratch). Allocated here, inside the call, so a trace that captures the call holds it only between B and C.
+        The first allocation of each form reports the allocator's view at B's entry (store_view)."""
+        if self.store is None and self.store_n:
+            ttnn = self.ttnn
+            before = None if self.store_seen else l1_view(ttnn, self.mesh)
+            self.store = ttnn.allocate_tensor_on_device(ttnn.Shape([self.store_n * L.RING, TILE * L.W2_ROLE_TILES * TILE]),
+                                                        ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, self.mesh, ttnn.L1_MEMORY_CONFIG)
+            if not self.store_seen:
+                self.store_seen = True
+                store_view(self, before)
+
+    def _store_close(self) -> None:
+        if self.store is not None:
+            self.ttnn.deallocate(self.store)
+            self.store = None
+
+    def _store_args(self) -> list:
+        """Phase B's writer's and phase C's reader's store args: the L1 buffer (0 without one) and its pages (8 N)."""
+        if self.store is None:
+            return [0, 0]
+        return [self.store.buffer_address(), self.store_n * L.RING]
+
+    def _store_io(self) -> list:
+        return [] if self.store is None else [self.store]
 
     # ---- host side: the plans and their images --------------------------------------------------------------------------------------
     def plan(self, indices, scores) -> list[W.ChipPlan]:
@@ -340,7 +456,7 @@ class SlabMoe:
         ttnn = self.ttnn
         named = [("mt_max", self.mt_b), ("list_bytes", LIST_BYTES), *self._banks(), *self._knobs("b")]
         common = {"reader": [self.tables["list_b"].buffer_address(), self.a.buffer_address(), w2.buffer_address()],
-                  "writer": [self.contrib.buffer_address()]}
+                  "writer": [self.contrib.buffer_address(), *self._store_args()]}
         cbs = [self._cb(0, ttnn.uint32, LIST_BYTES, 1), self._cb(1, ttnn.bfloat16, 2048, self.mt_b * 20),
                self._cb(2, ttnn.bfloat4_b, L.TILE_BYTES, 2 * L.W2_STRIP_TILES), self._cb(16, ttnn.bfloat16, 2048, 2 * 10)]
         return self._mesh_program(self._kernels("b", named, common), cbs)
@@ -348,7 +464,8 @@ class SlabMoe:
     def program_c(self, partial=None):
         ttnn = self.ttnn
         named = [("list_bytes", LIST_BYTES), ("c_rd2", int(self.c_rd2)), ("c_wr2", int(self.c_wr2))]
-        common = {"reader": [self.tables["list_c"].buffer_address(), self.tables["tok"].buffer_address(), self.contrib.buffer_address()],
+        common = {"reader": [self.tables["list_c"].buffer_address(), self.tables["tok"].buffer_address(), self.contrib.buffer_address(),
+                             *self._store_args()],
                   "writer": [(self.partial if partial is None else partial).buffer_address()]}
         ct = W.C_TILES
         cbs = [self._cb(0, ttnn.uint32, LIST_BYTES, 1), self._cb(1, ttnn.bfloat16, 2048, 2 * 10 * ct),
@@ -369,29 +486,38 @@ class SlabMoe:
         uploaded plans'); returns the partial [1, 1, R, 2560] BF16 TILE: `out` if given, else a persistent buffer the next call overwrites.
         Only enqueues device work."""
         ttnn = self.ttnn
+        if set(phases) - set("BC"):
+            self._store_close()          # a store left by a call of phase B alone: never alive under D, X or A (their L1)
         if "D" in phases:
             self.dispatch(*routing)
         if not self.tables:
             raise RuntimeError("dispatch or upload() the plans before run()")
-        if "X" in phases or self.x_rm is None:
+        if "X" in phases or ("A" in phases and self.x_rm is None):
+            # (only A reads x: a call of B or C alone untilizes nothing, so it leaves no x behind, in L1 for the column-split shard)
             self.untilize(full_hidden)
         if "A" in phases:
             ttnn.generic_op([self.x_rm, w01, self.tables["rows"], self.tables["list_a"], self.a], self.program_a(self.x_rm, w01))
             if not self.keep_x:
                 ttnn.deallocate(self.x_rm)
                 self.x_rm = None
-        if "B" in phases:
-            ttnn.generic_op([self.a, w2, self.tables["list_b"], self.contrib], self.program_b(w2))
         partial = self.partial if out is None else out
         if partial is None and "C" in phases:
             raise RuntimeError("this SlabMoe has no partial of its own (own_partial=False): give run() an `out`")
+        if "B" in phases:
+            self._store_open()
+            ttnn.generic_op([self.a, w2, self.tables["list_b"], *self._store_io(), self.contrib], self.program_b(w2))
         if "C" in phases:
-            ttnn.generic_op([self.contrib, self.tables["tok"], self.tables["list_c"], partial], self.program_c(partial))
+            self._store_open()           # (phase C alone, a timing trace: a store to read)
+            ttnn.generic_op([self.contrib, *self._store_io(), self.tables["tok"], self.tables["list_c"], partial], self.program_c(partial))
+            self._store_close()
+            # the store never outlives the call that reads it: a slab trace holds it only between B and C (docs §21)
+            assert self.store is None
         return partial
 
     def close(self) -> None:
         """Frees this one's buffers; one that shares another's scratch frees only its own (the partial, the last x)."""
         ttnn = self.ttnn
+        self._store_close()
         owned = [self.partial, self.x_rm] + ([] if self.shares else [self.a, self.contrib, *self.tables.values()])
         for t in owned:
             if t is not None:
@@ -439,6 +565,9 @@ class SlabMoeCs(SlabMoe):
                                         wr_valid=bool(self.wr_valid), split_den=self.split_den, schedule=self.schedule)
         self.plans = [self.cs_plan] * self.chips          # the same lists and tables on every chip
         return self.plans
+
+    def form_tiles_bound(self) -> int:
+        return self.CS.tiles_bound(self.rows)
 
     def mt_max_a(self) -> int:
         return max((u.mt for units in self.cs_plan.a for u in units), default=1)
@@ -523,7 +652,7 @@ class SlabMoeCs(SlabMoe):
         ttnn, CS = self.ttnn, self.CS
         named = [("mt_max", self.mt_b), ("list_bytes", LIST_BYTES), ("wr_valid", int(self.wr_valid)), *self._banks(), *self._knobs("b")]
         common = {"reader": [self.tables["list_b"].buffer_address(), self.a.buffer_address(), w2.buffer_address()],
-                  "writer": [self.contrib.buffer_address()]}
+                  "writer": [self.contrib.buffer_address(), *self._store_args()]}
         cbs = [self._cb(0, ttnn.uint32, LIST_BYTES, 1), self._cb(1, ttnn.bfloat16, 2048, self.mt_b * CS.CS_COLS),
                self._cb(2, ttnn.bfloat4_b, L.TILE_BYTES, 2 * CS.W2_PIECE_TILES), self._cb(16, ttnn.bfloat16, 2048, 2 * 10)]
         return self._mesh_program(self._cs_kernels("b", named, common, []), cbs)
@@ -654,21 +783,23 @@ def check_inputs(ttnn, full_hidden, routing, rows: int) -> None:
 
 def slab_for(mesh, rows: int) -> SlabMoe:
     """The SlabMoe of a slab form. The first call on a mesh allocates the shared DRAM scratch (sized for ROWS_MAX) and zeroes its tables
-    (host writes): the demo's eager warm pass, before any capture. Later forms allocate nothing on the device."""
+    (host writes): the demo's eager warm pass, before any capture. Later forms allocate nothing on the device but their L1 contribution
+    store, inside each call (STRATA_SLAB_MOE_STORE_KB; off unless set, docs §21)."""
     import importlib
     key = (id(mesh), rows)
     slab = _SLABS.get(key)
     if slab is not None:
         return slab
+    store_kb = store_kb_env()
     owner = _SCRATCH.get(id(mesh))
     if owner is None:
         bf4 = importlib.import_module("models.demos.blackhole.qwen38_flash_next.ttnn.bf4")
-        owner = SlabMoe(mesh, ROWS_MAX, bf4.qualify_live_bf4_ring(mesh), own_partial=False)
+        owner = SlabMoe(mesh, ROWS_MAX, bf4.qualify_live_bf4_ring(mesh), own_partial=False, store_kb=store_kb)
         owner.keep_x = False
         owner.ensure_tables()
         _SCRATCH[id(mesh)] = owner
         _SLABS[(id(mesh), ROWS_MAX)] = owner
-    slab = _SLABS.get(key) or SlabMoe(mesh, rows, owner.ring_order, scratch=owner, own_partial=False)
+    slab = _SLABS.get(key) or SlabMoe(mesh, rows, owner.ring_order, scratch=owner, own_partial=False, store_kb=store_kb)
     slab.keep_x = False                # x is untilized per call and freed after phase A
     _SLABS[key] = slab
     _note_forms()
@@ -763,18 +894,20 @@ def cs_form(mesh, rows: int, x_src: int) -> "SlabMoeCs":
     form = _CS_FORMS.get(key)
     if form is not None:
         return form
+    store_kb = store_kb_env()
     owner = _CS_SCRATCH.get(id(mesh))
     if owner is None:
         if ttnn.is_trace_capture_active(mesh):
             raise RuntimeError("slab.moe.routed_partial_cs: the first call under a trace capture; the demo's warm passes must reach it "
                                "first (its scratch and tables are allocated and zeroed then)")
         bf4 = importlib.import_module("models.demos.blackhole.qwen38_flash_next.ttnn.bf4")
-        owner = SlabMoeCs(mesh, ROWS_MAX, bf4.qualify_live_bf4_ring(mesh), own_partial=False)
+        owner = SlabMoeCs(mesh, ROWS_MAX, bf4.qualify_live_bf4_ring(mesh), own_partial=False, store_kb=store_kb)
         owner.keep_x = False
         owner.ensure_tables()
         _CS_SCRATCH[id(mesh)] = owner
         _CS_FORMS[(id(mesh), ROWS_MAX, 1)] = owner
-    form = _CS_FORMS.get(key) or SlabMoeCs(mesh, rows, owner.ring_order, x_src=x_src, scratch=owner, own_partial=False)
+    form = _CS_FORMS.get(key) or SlabMoeCs(mesh, rows, owner.ring_order, x_src=x_src, scratch=owner, own_partial=False,
+                                           store_kb=store_kb)
     form.keep_x = False                # the x shard (or rows) is made per call and freed after A'
     _CS_FORMS[key] = form
     _note_forms()

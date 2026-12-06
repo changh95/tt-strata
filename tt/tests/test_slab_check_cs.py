@@ -162,6 +162,32 @@ def test_cs_g2_runs_end_to_end_on_stand_ins(monkeypatch, tmp_path):
     rep = G.run_cs_g2(ns, types.SimpleNamespace(), lines.append)
     assert not rep.get("error") and set(rep["g2"]) == {w[0] for w in G.WINDOWS}
     assert rep["variants"] == {} and rep["verdict_variants"] == {"pass": True, "skipped": True}
+    assert "verdict_store" not in rep and all("store" not in w for w in rep["g2"].values())
+    # step 4 (--store-kb): both layouts again with the L1 store on every window, the DRAM scratch poisoned first, B's probes on the first
+    poisoned: list = []
+    monkeypatch.setattr(G, "poison", lambda ttnn, mesh, t: poisoned.append(t))
+    dropped: list = []
+    real_drop = G.drop_x
+    monkeypatch.setattr(G, "drop_x", lambda ttnn, moe: dropped.append(type(moe).__name__) or real_drop(ttnn, moe))
+    t.get_memory_view = lambda mesh, buffer_type: types.SimpleNamespace(num_banks=110)
+    t.L1_MEMORY_CONFIG = "L1_MEMORY_CONFIG"
+    ns.store_kb = 600
+    rep = G.run_cs_g2(ns, types.SimpleNamespace(), lines.append)
+    assert not rep.get("error") and rep["verdict_store"]["pass"] and rep["verdict_store"]["kb"] == 600
+    assert rep["verdict_store"]["n"] == {"today": SM.store_tiles(600, 110, W.tiles_bound(128)), "cs": SM.store_tiles(600, 110, CS.tiles_bound(128))}
+    first = G.WINDOWS[0][0]
+    for name, w in rep["g2"].items():
+        st = w["store"]
+        assert st["kb"] == 600 and st["today"]["equal"] and st["cs"]["equal"]
+        assert set(st["today"]["ms"]) == {"total", *"DXABC"} and set(st["cs"]["saved_ms"]) == {"B", "C", "total"}
+        assert 0 < st["today"]["share"]["rows_share"] <= 1 and st["cs"]["share"]["in_l1"] <= st["cs"]["n"]
+        assert ("probes" in st["today"]) == ("probes" in st["cs"]) == (name == first)
+    assert set(rep["g2"][first]["store"]["cs"]["probes"]) == {f"{p}_{n}" for p in G.STORE_PROBES for n in ("n0", "nk")}
+    assert len(poisoned) == 2 * len(G.WINDOWS)                     # each layout's DRAM scratch, before each window's store run
+    # every x kept by a probe or a layout's base is freed before the next object's phase A (queue212's clash): the column-split base
+    # before each store step, each probe object after its timing, each base after its store step
+    assert dropped.count("SlabMoeCs") >= len(G.WINDOWS) * 2 + len(G.STORE_PROBES) * 2 and "SlabMoe" in dropped
+    assert all(w["store"]["l1_left"] == [] for w in rep["g2"].values())
 
 
 def test_moe_cs_finds_the_layers_files(tmp_path):

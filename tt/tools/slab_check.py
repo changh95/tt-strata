@@ -10,7 +10,8 @@
     slab_check.py qsa-synthetic --out OUT.json [--qsa-qh 6] [--qsa-skt 4] [--qsa-also ...] [--qsa-far 12288] [-- ENGINE OPTIONS]
     slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--gr-programs] [--gr-variant K=V,...] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
     slab_check.py ple       --out OUT.json [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [--ple-chunks] [-- ENGINE OPTIONS]
-    slab_check.py cs-g2     --out OUT.json [--rows 2048] [--hot 600] [--reps 10] [--no-cs-variants] [-- ENGINE OPTIONS]   (tt/tools/slab_check_cs.py)
+    slab_check.py cs-g2     --out OUT.json [--rows 2048] [--hot 600] [--reps 10] [--no-cs-variants] [--store-kb K] [-- ENGINE OPTIONS]
+                            (tt/tools/slab_check_cs.py)
     slab_check.py moe-cs    --out OUT.json [--cs-layers 0,mtp] [--cs-root DIR] [--cs-oracle-tokens 32] [--reps 10] [-- ENGINE OPTIONS]
     slab_check.py gdn       --out OUT.json [--gdn-layers 0,22,46] [--gdn-fused] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [-- ENGINE OPTIONS]   (tt/tools/slab_check_gdn.py)
 
@@ -2805,6 +2806,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--cs-oracle-tokens", type=int, default=32, help="moe-cs: tokens the float32 oracle covers (from the first)")
     ap.add_argument("--no-cs-variants", action="store_true",
                     help="cs-g2: skip step 3 (the variants and probes on the first window; for a D' change, which leaves A' / B' as they are)")
+    ap.add_argument("--store-kb", type=int, default=0,
+                    help="cs-g2: step 4, both layouts with the L1 contribution store of this many KB a bank (docs/tt/prefill-rp1-slab-moe.md "
+                         "§21) against step 2's runs without it on every window: bit-equal partials, B / C / total timed; B's probes on the "
+                         "first window at N = 0 and N = budget (0: no step 4)")
     ap.add_argument("--dispatch", default="device", choices=("device", "host"),
                     help="the tables and lists: built on the device from the routing (compared with the host's), or uploaded from the host")
     ap.add_argument("--knobs", default="",
@@ -2827,6 +2832,8 @@ def main(argv: list[str]) -> int:
         run_knobs(ns.knobs)
     except ValueError as e:
         raise SystemExit(f"--knobs: {e}") from None
+    if ns.store_kb < 0 or (ns.store_kb and ns.mode != "cs-g2"):
+        raise SystemExit("--store-kb takes a whole number of KB a bank, in cs-g2 mode")
     if ns.overflow_check and (ns.mode != "synthetic" or ns.dispatch != "device"):
         raise SystemExit("--overflow-check runs in synthetic mode with --dispatch device")
     try:
