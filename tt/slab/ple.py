@@ -20,7 +20,9 @@ Here every [4, rows, 640] tensor is branch-major (the residual's own layout, 10.
 - the conv on a ROW_MAJOR window [history | n] along the rows (the history stays the demo's token-major [1, 9, 4, 640] state: permuted
   in and out), 4 row-offset slices tilized, multiply and add with the taps as [1, 4, 1, 640];
 - the commit: a full slab's last 9 rows; a padded slab (QWEN38_SLAB_PAD) the demo's own one-hot picks: the 128-row block holding row
-  accepted - 1 blended from the 16 blocks with `ple_block_pick`, then the demo's `_commit_ple_padded_history` (layer.py:1365-1393).
+  accepted - 1 blended from the 16 blocks with `ple_block_pick`, then the demo's `_commit_ple_padded_history` (layer.py:1365-1393);
+  with the tail fold (QWEN38_SLAB_TAIL=fold: any accept, docs/tt/prefill-tail-fold.md) the pad's `ple_history_select` instead
+  (`commit_by_select`: exact 0/1 matmuls, the same bf16 rows).
 Not bit-equal to the demo (the gate's sum runs in a different order, the norms round once instead of twice); the check is
 tt/tools/slab_check.py ple against the float64 oracle (tt/slab/ple_stats.py). Every op is a deterministic ttnn program with a fixed
 reduction order (the chips 0..3 in fast_reduce_nc, the columns within a chip in the op's own order), independent of the grid.
@@ -161,7 +163,9 @@ def inject_slab_with(layer, residual_rows, prepared, rows_state, gamma: str):
                 ttnn.deallocate(t)
     # the commit: the 9 normalized rows ending at the last committed row, into the demo's token-major history
     pad = active_pad(rows_state)
-    if pad is None:
+    if pad is not None and tail_fold():
+        commit_by_select(ttnn, layer, normalized, pad.ple_history_select, rows_state)
+    elif pad is None:
         tail = ttnn.slice(normalized, (0, 0, rows - 32, 0), (1, B, rows, HL), memory_config=dram)       # the last tile row
         tail_tm = ttnn.permute(tail, (0, 2, 1, 3), memory_config=dram)                                    # [1, 32, 4, 640]
         free(tail)
@@ -188,6 +192,40 @@ def inject_slab_with(layer, residual_rows, prepared, rows_state, gamma: str):
     free_weights(ttnn, layer.ple, bm)
     _note(rows, gamma)
     return injected
+
+
+TAIL_ENV = "QWEN38_SLAB_TAIL"     # the tail fold (docs/tt/prefill-tail-fold.md): a padded slab commits any count, so the history
+                                  # ends at any row; tt/patches/p1-prefill-tail's ple_history_select picks it
+
+
+def tail_fold(environ=None) -> bool:
+    import os
+    return (os.environ if environ is None else environ).get(TAIL_ENV, "").strip() == "fold"
+
+
+def commit_by_select(ttnn, layer, normalized, select, rows_state) -> None:
+    """A padded slab's history under the tail fold: the nine normalized rows ending at row accepted - 1, any accept, by the pad's
+    host-written 0/1 select (`ple_history_select` [1, 1, 32, rows]: rows 0..8 pick rows accepted - 9 .. accepted - 1). One matmul per
+    branch (HiFi4, fp32 accumulation: one 1.0 per row, so the bf16 rows themselves), the four stacked, rows 0..8 kept and made
+    token-major into the demo's history [1, 9, 4, 640]."""
+    if select is None:
+        raise RuntimeError("the tail fold needs the padded slab's ple_history_select (tt/patches/p1-prefill-tail)")
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    rows = int(normalized.shape[2])
+    picked = []
+    for b in range(B):
+        branch = ttnn.slice(normalized, (0, b, 0, 0), (1, b + 1, rows, HL), memory_config=dram)
+        picked.append(ttnn.matmul(select, branch, memory_config=dram, compute_kernel_config=layer.ple.compute_config))
+        ttnn.deallocate(branch)
+    stacked = ttnn.concat(picked, dim=1, memory_config=dram)                                            # [1, 4, 32, 640]
+    for t in picked:
+        ttnn.deallocate(t)
+    nine = ttnn.slice(stacked, (0, 0, 0, 0), (1, B, HISTORY, HL), memory_config=dram)
+    ttnn.deallocate(stacked)
+    history = ttnn.permute(nine, (0, 2, 1, 3), memory_config=dram)                                      # [1, 9, 4, 640]
+    ttnn.deallocate(nine)
+    ttnn.copy(history, rows_state.history)
+    ttnn.deallocate(history)
 
 
 def _one_pass(ttnn, layer, residual_rows, prepared, rows_state, gamma: str, name: str):

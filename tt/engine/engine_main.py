@@ -55,6 +55,14 @@ SLAB_PLE_CHUNK_ENV = "QWEN38_SLAB_PLE_CHUNK"
 GR_PARTIALS_ENV = "STRATA_GR_PARTIALS"             # --gr-partials: tt/slab/gr.py PARTIALS
 SLAB_PLE_CHUNK_ENTRY = "slab.ple:inject_chunk"
 DEMO_LAYER_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/layer.py")
+# --prefill-costs / --prefill-tail (docs/tt/prefill-tail-fold.md; tt/patches/p1-prefill-tail): the plan's cost table and the tail fold.
+# Both move rows between forms whose kernels differ, so the prompt state moves: their records name them (-costs, -tail).
+PREFILL_COSTS_ENV = "QWEN38_PREFILL_COSTS"
+# queue210's replays that start below 4,096 (probes/p1/costrun/cost-run.log, cost1): the remainders the plan weighs sit at a prompt's end
+MEASURED_COSTS = "2048=0.38431,1024=0.25592,512=0.19027,128=0.1486,32=0.06647"
+SLAB_TAIL_ENV = "QWEN38_SLAB_TAIL"
+DEMO_DRIVER_PY = Path("models/demos/blackhole/qwen38_flash_next/tools/qwen38_prefill_driver.py")
+DEMO_MODEL_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/model.py")
 # --prefill-gr slab (P1 RP2a-1): every prefill slab's gated-residual read and write by tt-strata's kernels (tt/slab/gr.py HOOK) through the
 # demo's hook (tt/patches/p1-slab-gr: ttnn/gr.py slab_gr_hook reads QWEN38_SLAB_GR=module:object for a slab's rows)
 SLAB_GR_ENV = "QWEN38_SLAB_GR"
@@ -161,6 +169,13 @@ def build_parser() -> argparse.ArgumentParser:
                         "column-split slab MoE (tt/slab/moe.py routed_partial_cs; needs --prefill-moe slab and tt/patches/p1-slab-moe 0002), and "
                         "nothing may run the demo's moe_compute on the experts, so it needs --decode resident or resident-mtp. The prefill side "
                         "only so far: the cache and the resident's kernels follow with the plan's item e")
+    d.add_argument("--prefill-costs", choices=("demo", "measured"), default="demo",
+                   help="the prefill plan's cost table: the demo's (PREFILL_COSTS_S) or today's measured replays (queue210; needs "
+                        "tt/patches/p1-prefill-tail); it moves rows between forms, so it has records of its own (-costs)")
+    d.add_argument("--prefill-tail", choices=("chunk", "fold"), default="chunk",
+                   help="the prompt's last rows (fewer than 32): their own 32-row chunk (about 66 ms), or folded into the plan's padded "
+                        "slab (docs/tt/prefill-tail-fold.md; needs tt/patches/p1-prefill-tail, the padded slabs, our PLE and, with MTP, "
+                        "its one-pass slab rows); records of its own (-tail)")
     d.add_argument("--prefill-indexer", choices=("demo", "slab", "blocks"), default="demo",
                    help="the QSA block selection of every prefill slab: the demo's (each chip one index head over every row, the score rows "
                         "all-gathered), or tt-strata's by query rows across the chips (tt/slab/indexer.py; P1 RP3b, "
@@ -292,6 +307,8 @@ def demo_environment(ns: argparse.Namespace) -> None:
         apply_slab_gdn_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_indexer", "demo") in ("slab", "blocks"):
         apply_slab_indexer_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
+    if getattr(ns, "prefill_costs", "demo") != "demo" or getattr(ns, "prefill_tail", "chunk") != "chunk":
+        apply_prefill_plan_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     # and --decode resident's variables from one N, plus RESIDENT_QSA_INPLACE=1 (tt/engine/engine_resident.py): read at import by the resident, at the mesh open by the demo
     if getattr(ns, "decode", "demo") in ("resident", "resident-idle", "resident-mtp"):
         import engine_resident
@@ -432,6 +449,37 @@ def apply_slab_gdn_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
     """--prefill-gdn slab: QWEN38_SLAB_GDN names tt/slab/gdn.py's HOOK (the demo's gdn.py hook, tt/patches/p1-slab-gdn)."""
     _apply_slab_hook_env(environ, ns, tt_metal, flag="--prefill-gdn", env=SLAB_GDN_ENV, entry=SLAB_GDN_ENTRY, demo_py=DEMO_GDN_PY,
                          marker="def slab_gdn_hook", patch="p1-slab-gdn", what="the GDN body")
+
+
+def apply_prefill_plan_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
+    """--prefill-costs measured: QWEN38_PREFILL_COSTS = MEASURED_COSTS; --prefill-tail fold: QWEN38_SLAB_TAIL=fold. Both need the demo's
+    tt/patches/p1-prefill-tail. The fold also needs what it rests on: the padded slabs (QWEN38_SLAB_PAD=1), our PLE on the slabs (its
+    commit picks the history at any row; the demo's names only the 32-aligned ends), and with MTP the one-pass slab rows
+    (QWEN38_MTP_SLAB_PASS=1: the open block's MTP keys). A contrary environment is refused."""
+    driver = tt_metal / DEMO_DRIVER_PY
+    model = tt_metal / DEMO_MODEL_PY
+    if "def plan_costs" not in (driver.read_text() if driver.is_file() else "") or \
+            "def hand_over_open_block" not in (model.read_text() if model.is_file() else ""):
+        raise SystemExit(f"strata-tt-engine: --prefill-costs / --prefill-tail need the demo's tt/patches/p1-prefill-tail in {tt_metal}")
+    want = {}
+    if getattr(ns, "prefill_costs", "demo") == "measured":
+        want[PREFILL_COSTS_ENV] = MEASURED_COSTS
+    if getattr(ns, "prefill_tail", "chunk") == "fold":
+        if not getattr(ns, "prefill_slab", None):
+            raise SystemExit("strata-tt-engine: --prefill-tail fold folds the tail into a padded slab: give --prefill-slab")
+        if environ.get("QWEN38_SLAB_PAD") != "1":
+            raise SystemExit("strata-tt-engine: --prefill-tail fold needs the padded slabs (QWEN38_SLAB_PAD=1 in the run-config's env)")
+        if getattr(ns, "prefill_ple", "demo") not in ("slab", "every") and not getattr(ns, "tail_tap", False):
+            # (tail_tap: slab_check ple's tap runs the demo's pass to compare ours on its copies; its own history is not used)
+            raise SystemExit("strata-tt-engine: --prefill-tail fold needs --prefill-ple slab or every (our PLE commits the history at any row)")
+        if getattr(ns, "decode", "demo") == "resident-mtp" and environ.get("QWEN38_MTP_SLAB_PASS") != "1":
+            raise SystemExit("strata-tt-engine: --prefill-tail fold with MTP needs QWEN38_MTP_SLAB_PASS=1 (the slab's one-pass MTP rows)")
+        want[SLAB_TAIL_ENV] = "fold"
+    for key, value in want.items():
+        have = environ.get(key)
+        if have not in (None, "", value):
+            raise SystemExit(f"strata-tt-engine: {key} would be {value!r}; the environment already holds {have!r}")
+        environ[key] = value
 
 
 def apply_slab_gr_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:

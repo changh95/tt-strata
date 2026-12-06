@@ -213,6 +213,7 @@ def fake_ttnn(log):
     op("clamp", lambda x, min=None, memory_config=None: each(x, lambda c: c.clamp_min(min)))
     op("repeat", lambda x, reps, memory_config=None: each(x, lambda c: c.repeat(*reps)))
     op("permute", lambda x, order, memory_config=None: each(x, lambda c: c.permute(*order).contiguous()))
+    op("matmul", lambda a, b, memory_config=None, compute_kernel_config=None: FT([x @ y for x, y in zip(a.c(), b.c())]))
 
     def copy(src, dst):
         dst.c()
@@ -297,6 +298,43 @@ def test_the_one_pass_op_sequence_is_the_oracle(monkeypatch, accepted, gamma):
     programs = [x for x in log if x != "deallocate" and not x.startswith("broadcast:")]   # (the 7 weight reshapes: once per module)
     # (the 10 weight programs a pass: 3 x (slice, repeat) for the gammas, 4 reshapes for the taps)
     assert len(programs) <= 74 + (3 * rows // 128 + 14 if accepted else 0), len(programs)      # the demo: 939 a slab (d1s)
+
+
+@pytest.mark.parametrize("accepted, rows", [(1847, 2048), (33, 256), (100, 256), (2047, 2048), (1824, 2048)])
+def test_the_tail_folds_commit_takes_the_nine_rows_ending_at_any_accept(monkeypatch, accepted, rows):
+    """QWEN38_SLAB_TAIL=fold (docs/tt/prefill-tail-fold.md): a padded slab commits any count, so the history is the nine rows ending at
+    row accepted - 1 wherever that falls in its 128-row block; the pad's ple_history_select (tt/patches/p1-prefill-tail) picks them by
+    exact 0/1 matmuls, the demo's offset picks are not read. A 32-aligned accept gives the same rows as the demo's picks."""
+    log = []
+    t = fake_ttnn(log)
+    fake_demo_modules(monkeypatch, t)
+    monkeypatch.setenv(P.TAIL_ENV, "fold")
+    g = torch.Generator().manual_seed(23)
+    chips_w = device_chips(checkpoint_weights(g))
+    r_full = torch.randn(rows, B, H, generator=g, dtype=torch.float64)
+    e_full = torch.randn(rows, H, generator=g, dtype=torch.float64)
+    h_full = torch.randn(9, B, H, generator=g, dtype=torch.float64)
+    residual = FT([x[None] for x in PS.to_chips(r_full)])
+    prepared = types.SimpleNamespace(embedding_rows=FT([e_full[:, c * HL:(c + 1) * HL][None, None] for c in range(4)], "RM"))
+    history = FT([h_full[:, :, c * HL:(c + 1) * HL][None] for c in range(4)])
+    select = torch.zeros(1, 1, 32, rows, dtype=torch.float64)
+    for j in range(9):
+        select[0, 0, j, accepted - 9 + j] = 1.0
+    pad = types.SimpleNamespace(active=True, accepted=accepted, ple_history_select=FT([select] * 4), ple_block_pick=None, ple_offset_pick=None)
+    state = types.SimpleNamespace(history=history, slab_pad=pad)
+    layer = make_layer(t, chips_w)
+    layer._commit_ple_padded_history = lambda *a: (_ for _ in ()).throw(AssertionError("the demo's offset picks under the fold"))
+    out = P.inject_slab(layer, residual, prepared, state)
+    o = PS.oracle(r_full, e_full, h_full, PS.full_weights(chips_w), accepted)
+    got = torch.cat([c[0].permute(1, 0, 2) for c in out.c()], dim=2)
+    assert PS.stats(got, o["out"])["rel"] < 1e-12
+    hist = torch.cat([c[0] for c in state.history.c()], dim=2)
+    assert torch.allclose(hist, o["history"], rtol=1e-12, atol=1e-12)
+    pos = PS.history_positions([c[0] for c in state.history.c()], o["n"], accepted)
+    assert pos["pass"] and [r["expected"] for r in pos["rows"]] == list(range(accepted - 9, accepted))
+    assert log.count("matmul") == 4                                                    # one select a branch
+    with pytest.raises(RuntimeError, match="ple_history_select"):
+        P.commit_by_select(t, layer, FT([torch.zeros(1, 4, rows, HL)] * 4), None, state)
 
 
 @pytest.mark.parametrize("rows, gamma", [(128, "reference"), (32, "reference"), (32, "demo")])

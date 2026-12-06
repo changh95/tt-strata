@@ -873,6 +873,52 @@ TAPPED = {"moe": ("prefill_moe", ("QWEN38_SLAB_MOE_CHUNKS",)), "moe-cs": ("prefi
           "ple": ("prefill_ple", ("QWEN38_SLAB_PLE", "QWEN38_SLAB_PLE_CHUNK")), "gdn": ("prefill_gdn", ("QWEN38_SLAB_GDN",))}
 
 
+# ---- the tail fold's check (docs/tt/prefill-tail-fold.md §4: the step-2 gate) -------------------------------------------------------
+def prefill_items(prompt_tokens: int, forms=(2048, 1024, 512)) -> list[dict]:
+    """The demo's plan of a fresh prompt's prefill as the engine runs it (tools/qwen38_prefill_driver.prefill_plan over the slab forms,
+    the 128-row chunk and the padded forms, with QWEN38_PREFILL_COSTS / QWEN38_SLAB_TAIL as set): kind, rows, accepted, start."""
+    D = importlib.import_module(f"{PKG}.tools.qwen38_prefill_driver")
+    kw = dict(slab_rows=tuple(forms), long_chunks=True, padded_rows=tuple(forms), room=None)
+    if hasattr(D, "plan_costs"):                                             # (tt/patches/p1-prefill-tail)
+        kw.update(costs=D.plan_costs(), fold_tail=D.slab_tail_mode() == "fold")
+    items, start = [], 0
+    for it in D.prefill_plan(prompt_tokens - 1, **kw):
+        items.append({"kind": it.kind, "rows": it.rows, "accepted": it.accepted, "start": start})
+        start += it.accepted
+    return items
+
+
+def tail_rows(prompt_tokens: int, rows: int, start: int | None = None, forms=(2048, 1024, 512)) -> tuple[int, int] | None:
+    """The prompt's last (prefilled % 32) rows as row indices of the plan's `rows`-row slab at `start` (default its last slab of that
+    form), when that slab holds them (the tail fold's padded slab); else None."""
+    slabs = [i for i in prefill_items(prompt_tokens, forms) if i["kind"] == "slab" and i["rows"] == rows
+             and (start is None or i["start"] == start)]
+    prefilled = prompt_tokens - 1
+    tail = prefilled % 32
+    if not slabs or not tail:
+        return None
+    it = slabs[-1]
+    a, b = prefilled - tail - it["start"], prefilled - it["start"]
+    return (a, b) if 0 <= a and b <= it["accepted"] else None
+
+
+def tail_pair(o: dict, d: dict) -> dict:
+    """Ours and the demo's stats against the oracle on the tail rows: pass when ours is no further (rel no larger, PCC no lower)."""
+    return {"ours": o, "demo": d, "pass": bool(o.get("finite") and d.get("finite") and o["rel"] <= d["rel"] and o["pcc"] >= d["pcc"])}
+
+
+def tail_split(got, demo, oracle) -> dict:
+    """The tail rows: ours and the demo against the oracle (tail_pair)."""
+    return tail_pair(stats(got, oracle), stats(demo, oracle))
+
+
+def gr_rows(d: dict, a: int, b: int) -> dict:
+    """A GR tap's (or our run's) tensors on rows a .. b - 1: res_in / res_out [4, rows, 640], blk_out / blk_in [rows, 640], inj
+    [rows, 4] per chip (the keys present)."""
+    axis = {"res_in": 1, "res_out": 1, "blk_out": 0, "blk_in": 0, "inj": 0}
+    return {k: [x.narrow(axis[k], a, b - a) for x in v] for k, v in d.items() if k in axis}
+
+
 def tap_engine(mode: str, ens, environ=os.environ) -> dict:
     """The engine namespace for a mode that taps: its component's switch "demo" (the MoE also back on the packed layout), and none of
     our drop-in's variables for it in the environment. Returns what it changed, for the report."""
@@ -908,6 +954,8 @@ def tap_environment(mode: str, ns, ens, environ=os.environ) -> dict:
         environ["SLAB_TAP_GDN_LAYERS"] = ",".join(str(x) for x in ns.gdn_layers)
     elif mode != "ple":
         raise ValueError(f"no tap for mode {mode!r}")
+    else:
+        ens.tail_tap = True          # (the tail fold with the demo's PLE pass tapped: ours runs on its copies; engine_main's refusal)
     environ["SLAB_TAP_ROWS"] = str(ns.rows)
     return tap_engine(mode, ens, environ)
 
@@ -1017,6 +1065,16 @@ def check_tapped_layer(ns, report, ttnn, torch, mesh, chain, tap, guard, SlabMoe
             report["without_score_comp"] = [stats(raw[c].reshape(ns.rows, HIDDEN), oracles[c]) for c in range(CHIPS)]
             moe.score_comp = True
             first_run(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], log, phases="ABC")
+        if getattr(ns, "tail", False):
+            tr = tail_rows(report["prompt_tokens"], ns.rows)
+            if tr is None:
+                report["tail"] = {"error": f"no tail rows in the prompt's last {ns.rows}-row slab"}
+            else:
+                a, b = tr
+                report["tail"] = {"rows": [a, b], "chips": [tail_split(dev[c].reshape(ns.rows, HIDDEN)[a:b],
+                                                                       demo[c].reshape(ns.rows, HIDDEN)[a:b], oracles[c][a:b])
+                                                            for c in range(CHIPS)]}
+            report["verdict_tail"] = {"pass": "chips" in report["tail"] and all(c["pass"] for c in report["tail"]["chips"])}
     del oracles
     report["ms"] = {"ours": time_ours(ttnn, mesh, moe, tap["x"], tap["w01"], tap["w2"], ns.reps, log, guard, routing=dispatch_routing)}
     keep: list = []
@@ -1173,8 +1231,9 @@ def run_gr(ns, ens, log) -> dict:
                 if ours_runs and key not in warmed:                  # never built before the captures: not run (owned memory)
                     report[name][tag]["not_warmed"] = True
                 elif ns.gr_ours:
+                    tail = tail_rows(len(ids), ns.rows) if getattr(ns, "tail", False) and name == "last" else None
                     report[name][tag]["ours"] = check_ours_gr(ttnn, chain.mesh, tap_mod.TAP[key], dev, weights[key], ns, log, guard,
-                                                              installed, f"{name} {tag}")
+                                                              installed, f"{name} {tag}", tail=tail)
                 if ns.gr_programs and key in warmed:
                     report[name][tag]["programs"] = time_gr_programs(ttnn, chain.mesh, tap_mod.TAP[key], ns.reps, log, guard,
                                                                      f"{name} {tag}")
@@ -1195,6 +1254,10 @@ def run_gr(ns, ens, log) -> dict:
                      if "ours" in report[n][t]}
             report["verdict_speed"] = {"pass": complete and all(v["faster"] for v in speed.values()), "cases": speed}
             contract = all(r["contract"]["shapes"] and r["contract"]["inj_replicated"] for r in recs)
+            if getattr(ns, "tail", False):
+                tails = [report["last"][t]["ours"].get("tail") for t in report.get("last", {}) if "ours" in report["last"][t]]
+                report["verdict_tail"] = {"pass": bool(tails) and all(x is not None and x["verdict"]["accuracy"] for x in tails),
+                                          "tapped": len(tails)}
             report["verdict_gr"] = {"pass": complete and contract and all(r["verdict"]["pass"] for r in recs), "contract": contract,
                                     "kernel": all(r["verdict"]["kernel"] for r in recs),
                                     "accuracy": all(r["verdict"]["accuracy"] for r in recs)}
@@ -1293,7 +1356,8 @@ def speed_gr(ms: dict) -> dict:
     return out
 
 
-def check_ours_gr(ttnn, mesh, entry: dict, dev: dict, w_chips: list, ns, log, guard, installed: dict, what: str) -> dict:
+def check_ours_gr(ttnn, mesh, entry: dict, dev: dict, w_chips: list, ns, log, guard, installed: dict, what: str,
+                  tail: tuple[int, int] | None = None) -> dict:
     """RP2a-1 step (b) and RP2a-2 for one tapped (layer, block): our read and write (tt/slab/gr.py) on copies of the tapped residual
     and block written, with the layer's module: twice in gr.LAYOUT and once in gr.REFERENCE_LAYOUT (their outputs must be the same bits),
     the CPU comparison (gr_stats.compare_ours, verdict_ours), then the timing of both layouts and the demo's (time_gr)."""
@@ -1311,6 +1375,10 @@ def check_ours_gr(ttnn, mesh, entry: dict, dev: dict, w_chips: list, ns, log, gu
     rec["projections_equal"] = all(a.shape == b.shape and bool(torch_equal(a, b)) for k in ("blk_out", "inj", "res_out")
                                    for a, b in zip(ours[k], copied[k]))
     rec["verdict"] = G.verdict_ours(rec)
+    if tail is not None:                                     # the tail fold's rows of the slab (docs/tt/prefill-tail-fold.md §4)
+        rec["tail"] = G.compare_ours(gr_rows(dev, *tail), gr_rows(ours, *tail), w_chips)
+        rec["tail"]["rows"] = list(tail)
+        rec["tail"]["verdict"] = G.verdict_ours(rec["tail"])
     rec["contract"] = {"shapes": (all(tuple(x.shape) == tuple(y.shape) for k in ("blk_out", "res_out") for x, y in zip(ours[k], dev[k]))
                                   and all(tuple(x.shape) == tuple(y.shape) for x, y in zip(ours["inj"], dev["inj"]))),
                        "inj_replicated": all(bool((x == ours["inj"][0]).all()) for x in ours["inj"][1:])}
@@ -1504,10 +1572,16 @@ def run_ple(ns, ens, log) -> dict:
                     ours = run_ours_ple(ttnn, entry, form)
                     again = run_ours_ple(ttnn, entry, form)
                     control = run_ours_ple(ttnn, entry, form, gamma="demo")
-                rec = PS.compare(dev, ours, w, control)
+                tail = tail_rows(len(ids), ns.rows) if getattr(ns, "tail", False) and name == "last" and form == "padded" else None
+                rec = PS.compare(dev, ours, w, control, tail=tail)
                 rec["repeat_equal"] = all(bool((a == b).all()) for k in ("res_out", "hist_out") for a, b in zip(ours[k], again[k]))
                 rec["fingerprint"] = round(float(sum(x.double().abs().sum() for x in dev["res_in"])), 3)
-                rec["verdict"] = PS.verdict(rec)
+                fold = bool(dev.get("accepted")) and dev["accepted"] % 32 != 0
+                rec["verdict"] = PS.verdict(rec, fold=fold)
+                if tail is not None:                             # ours against the bounds and against the demo's slab pass on the tail
+                    rec["tail"] = {"rows": list(tail), "chips": [
+                        {**tail_pair(o, d), "kernel": bool(o.get("finite") and o["pcc"] >= 0.999 and o["rel"] <= 0.05)}
+                        for o, d in zip(rec["ours"]["delta_tail_vs_oracle"], rec["demo"]["delta_tail_vs_oracle"])]}
                 rec["contract"] = {"pass": ple_contract(dev, ours, ns.rows)}
                 with guard.allowed():
                     rec["ms"] = time_ple(ttnn, chain.mesh, entry, form, ns.reps, log, guard, installed["inject"], f"{name} {form}")
@@ -1537,6 +1611,9 @@ def run_ple(ns, ens, log) -> dict:
         report["verdict_repeat"] = {"pass": bool(recs) and all(r["repeat_equal"] for r in recs)}
         report["verdict_ple"] = {"pass": bool(recs) and all(r["verdict"]["pass"] for r in recs) and forms == {"full", "padded"},
                                  "forms": sorted(forms)}
+        if getattr(ns, "tail", False):
+            chips = report.get("last", {}).get("padded", {}).get("tail", {}).get("chips", [])
+            report["verdict_tail"] = {"pass": bool(chips) and all(c["pass"] and c["kernel"] for c in chips), "chips": len(chips)}
         report["summary"] = {n: {f: ple_summary(report[n][f]) for f in report[n]} for n, _ in prompts}
     finally:
         engine_demo.DeviceRuntime._check_env = check_env
@@ -1913,7 +1990,8 @@ def run_qsa(ns, ens, log) -> dict:
                 with guard.allowed():                            # our programs compile; the timed traces forbid misses (guard.timed)
                     ours = run_ours_qsa(ttnn, chain.mesh, tap_mod.TAP, ns, report.setdefault("ours", {}), name, log, guard, dev)
             t0 = time.monotonic()
-            report[name] = analyze_qsa(dev, ours)
+            tail = tail_rows(len(ids), ns.rows, start=dev["P"]) if getattr(ns, "tail", False) and name == "last" else None
+            report[name] = analyze_qsa(dev, ours, tail=tail)
             report[name]["analysis_s"] = round(time.monotonic() - t0, 1)
             del dev, ours
             log(json.dumps({name: {k: v for k, v in report[name].items() if k != "unions"}}, default=str))
@@ -1925,6 +2003,9 @@ def run_qsa(ns, ens, log) -> dict:
                 report["verdict_blocks"] = verdict_blocks({n: report["ours"].get(n, {}).get("blocks") for n, _ in prompts})
             if getattr(ns, "qsa_split", False):
                 report["verdict_split"] = verdict_split(report, [n for n, _ in prompts])
+            if getattr(ns, "tail", False):
+                rows = report.get("last", {}).get("tail", [])
+                report["verdict_tail"] = {"pass": bool(rows) and all(r["pass"] for r in rows), "chips": len(rows)}
     finally:
         if guard is not None:
             guard.restore()
@@ -2697,7 +2778,7 @@ def indexer_verdicts(report: dict, names: list) -> dict:
             "verdict_speed": {"reported": True, "a_slab_ms": speed}}
 
 
-def analyze_qsa(dev: dict, ours: dict | None = None) -> dict:
+def analyze_qsa(dev: dict, ours: dict | None = None, tail: tuple[int, int] | None = None) -> dict:
     """The CPU side of one tapped slab (tt/slab/qsa_stats.py): contract, unions, and the demo's rows (and ours when given: {"qh:skt": per
     chip rows}, the main shape first, the others under "also") against the float64 oracle per chip over the real rows (a padded slab's
     rows past the prompt are left out: decode may have rewritten the cache rows they read)."""
@@ -2722,6 +2803,9 @@ def analyze_qsa(dev: dict, ours: dict | None = None) -> dict:
         if keys:
             out.setdefault("ours_vs_bf16_model", []).append(Q.stats(ours[keys[0]][d][:, :rr], model))
         del model
+        if keys and tail is not None:                       # the tail fold's rows (docs/tt/prefill-tail-fold.md §4)
+            a, b = tail
+            out.setdefault("tail", []).append(tail_pair(Q.stats(ours[keys[0]][d][:, a:b], ref[:, a:b]), Q.stats(demo[:, a:b], ref[:, a:b])))
         for i, k in enumerate(keys):
             o, v = Q.stats(ours[k][d][:, :rr], ref), Q.stats(ours[k][d][:, :rr], demo)
             if i == 0:
@@ -2810,6 +2894,10 @@ def main(argv: list[str]) -> int:
                     help="cs-g2: step 4, both layouts with the L1 contribution store of this many KB a bank (docs/tt/prefill-rp1-slab-moe.md "
                          "§21) against step 2's runs without it on every window: bit-equal partials, B / C / total timed; B's probes on the "
                          "first window at N = 0 and N = budget (0: no step 4)")
+    ap.add_argument("--tail", action="store_true",
+                    help="moe, gr (with --gr-ours), qsa, ple: the tail fold's check (docs/tt/prefill-tail-fold.md §4): the prompt's last "
+                         "(prefilled %% 32) rows split out of the tapped slab that holds them (with --prefill-tail fold, the plan's padded "
+                         "slab, last): ours and the demo against the oracle on those rows, verdict_tail (ours no further)")
     ap.add_argument("--dispatch", default="device", choices=("device", "host"),
                     help="the tables and lists: built on the device from the routing (compared with the host's), or uploaded from the host")
     ap.add_argument("--knobs", default="",
@@ -2886,7 +2974,7 @@ def main(argv: list[str]) -> int:
                                           "verdict_kernel", "verdict_kernels_lowfi", "verdict_l1_query", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr",
                                           "verdict_layouts", "verdict_projections", "verdict_speed", "warmed", "ours", "summary", "verdict_g2", "verdict_variants", "verdict_cs",
-                                          "verdict_ple_chunks", "verdict_bitequal", "late", "form_errors", "verdict_blocks", "verdict_split",
+                                          "verdict_ple_chunks", "verdict_bitequal", "late", "form_errors", "verdict_blocks", "verdict_split", "verdict_tail",
                                           "verdict_fused_bitequal", "fused_ms_a_slab", "l1", "cb_regions", "verdict_ours_bitequal", "ours_ms_a_slab",
                                           "sums_vs_oracle", "error", "close_errors")
                if k in report}

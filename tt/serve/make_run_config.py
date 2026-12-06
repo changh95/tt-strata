@@ -147,7 +147,8 @@ def compact_in(tree) -> bool:
 
 def pack_records_default(tier: str, data: Path | None = None, decode: str = "demo", prefill_moe: str = "demo",
                          prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
-                         expert_layout: str = "packed", gr_partials: str = "gather", qsa_split: str = "off") -> Path | None:
+                         expert_layout: str = "packed", gr_partials: str = "gather", qsa_split: str = "off", prefill_costs: str = "demo",
+                         prefill_tail: str = "chunk") -> Path | None:
     """`<data>/ref/pack-<tier>-greedy-records.jsonl`, the pack's start-up replay records, if made (G5 for a pack); with the resident decode
     `pack-<tier>-resident-greedy-records.jsonl`, the resident path's own (tt/tools/pack_records.py with `--decode resident`); with resident-mtp
     (P1 R7, ADR-018: MTP-on has records of its own) `pack-<tier>-resident-mtp-greedy-records.jsonl`."""
@@ -155,7 +156,8 @@ def pack_records_default(tier: str, data: Path | None = None, decode: str = "dem
               + ("-slabqsa" if prefill_qsa == "slab" else "") + ("-qsasplit" if qsa_split == "on" else "")
               + {"slab": "-slabple", "every": "-everyple"}.get(prefill_ple, "")
               + ("-slabgr" if prefill_gr == "slab" else "") + ("-grar" if gr_partials == "allreduce" else "")
-              + ("-ring" if fabric == "ring" else "") + ("-cs" if expert_layout == "column" else ""))
+              + ("-ring" if fabric == "ring" else "") + ("-costs" if prefill_costs == "measured" else "")
+              + ("-tail" if prefill_tail == "fold" else "") + ("-cs" if expert_layout == "column" else ""))
     path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}{suffix}-greedy-records.jsonl"
     return path if path.is_file() else None
 
@@ -167,7 +169,7 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           demo_env: dict[str, str] | None = None, decode: str = "demo", resident_kcb_kb: int | None = None, prefill_moe: str = "demo",
           prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
           expert_layout: str = "packed", gr_partials: str = "gather", prefill_indexer: str = "demo", qsa_split: str = "off",
-          prefill_gdn: str = "demo", prefill_moe_store: int = 0) -> dict:
+          prefill_gdn: str = "demo", prefill_moe_store: int = 0, prefill_costs: str = "demo", prefill_tail: str = "chunk") -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -216,6 +218,12 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
             args += ["--qsa-split", "on"]
         if prefill_indexer == "blocks" and prefill_qsa != "slab":
             raise SystemExit("--prefill-indexer blocks gives the selection as block ids for tt-strata's QSA kernel: it needs --prefill-qsa slab")
+        if prefill_costs != "demo":
+            args += ["--prefill-costs", prefill_costs]
+        if prefill_tail != "chunk":
+            if not prefill_slab:
+                raise SystemExit("--prefill-tail fold folds the tail into a padded slab: it needs --prefill-slab")
+            args += ["--prefill-tail", prefill_tail]
         if gr_partials != "gather":
             if prefill_gr != "slab":
                 raise SystemExit("--gr-partials allreduce sums our gated residual's partials: it needs --prefill-gr slab")
@@ -299,6 +307,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--gr-partials", choices=("gather", "allreduce"), default=None,
                    help="--prefill-gr slab's partials' sum: gather or allreduce (-7 ms a slab, docs/tt/prefill-rp2-gr.md §9); default allreduce "
                         "where that combination's own records (-grar) exist, else gather")
+    p.add_argument("--prefill-costs", choices=("demo", "measured"), default="demo",
+                   help="the prefill plan's cost table (docs/tt/prefill-tail-fold.md; needs the patched tree with tt/patches/p1-prefill-tail): "
+                        "it moves rows between forms, so its records add -costs (required when made, else every replay only reported); "
+                        "default demo")
+    p.add_argument("--prefill-tail", choices=("chunk", "fold"), default="chunk",
+                   help="the prompt's last rows (fewer than 32): their own chunk, or folded into the plan's padded slab (the same tree "
+                        "and record rule: -tail); default chunk")
     p.add_argument("--qsa-split", choices=("off", "on"), default=None,
                    help="--prefill-qsa slab's union chunks spread over the whole grid (qsa.slab option 2, docs/tt/prefill-rp3-qsa.md §9; not "
                         "bit-equal): its records add -qsasplit after -slabqsa; default on where that combination's own records exist, else off")
@@ -467,6 +482,18 @@ def main(argv: list[str] | None = None) -> int:
             ns.replay_records, ns.replay_gate = str(own), given_gate or "require"
         else:
             ns.replay_gate = given_gate or "report"
+    if (ns.prefill_costs, ns.prefill_tail) != ("demo", "chunk"):
+        if not ns.tt_metal:
+            p.error("--prefill-costs / --prefill-tail need the patched tree (tt/patches/p1-prefill-tail)")
+        if ns.pack and not given_records:         # the plan moves the bits: the combination's own records, required; else all reported
+            own = pack_records_default(ns.pack_tier, decode=ns.decode, prefill_moe=ns.prefill_moe, prefill_qsa=ns.prefill_qsa, fabric=ns.fabric,
+                                       prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr, gr_partials=ns.gr_partials,
+                                       expert_layout=ns.expert_layout, qsa_split=ns.qsa_split, prefill_costs=ns.prefill_costs,
+                                       prefill_tail=ns.prefill_tail)
+            if own is not None:
+                ns.replay_records, ns.replay_gate = str(own), given_gate or "require"
+            else:
+                ns.replay_gate = given_gate or "report"
     resident_decode = ns.decode in ("resident", "resident-mtp")
     if ns.expert_layout == "column" and not resident_decode:
         p.error(f"--expert-layout column needs --decode resident or resident-mtp, not {ns.decode}: the demo's decode runs moe_compute on the "
@@ -494,7 +521,8 @@ def main(argv: list[str] | None = None) -> int:
                 demo_env=dict(DEMO_LEVERS) if levers else None, decode=ns.decode, resident_kcb_kb=ns.resident_kcb_kb, prefill_moe=ns.prefill_moe,
                 prefill_qsa=ns.prefill_qsa, fabric=ns.fabric, prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr,
                 expert_layout=ns.expert_layout, gr_partials=ns.gr_partials, prefill_indexer=ns.prefill_indexer, qsa_split=ns.qsa_split,
-                prefill_gdn=ns.prefill_gdn, prefill_moe_store=ns.prefill_moe_store)
+                prefill_gdn=ns.prefill_gdn, prefill_moe_store=ns.prefill_moe_store, prefill_costs=ns.prefill_costs,
+                prefill_tail=ns.prefill_tail)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

@@ -44,7 +44,7 @@ padded 32-row tail chunk, which owns the open QSA block and the hand-off's kept 
 | QSA open block | each form's chunk state keeps its own `[v|k]` and raw index keys (`ttnn/qsa.py:2558-2569`, written whole by every chunk: `_write_compressed_index_chunk` :5564, `_write_packed_kv_chunk` :6019); the hand-off reads the 32-row state's (`handoff_chunk_state` :6312-6346, "a prompt ending inside a block always ends in a 32-row chunk"; its ring select `chunk_handoff_ring_select_rows` :1790), and so does the resident (`tt/engine/engine_resident.py:180-181`, `rows[L].attention.kept_raw` of `chain.chunk_state`) | after a padded slab, per QSA layer: the open 32-row block of the slab's kept `[v|k]` and raw keys copied into the 32-row chunk state's by one exact 0/1 select matmul each (host-written per accept: rows (accepted & ~31) .. +31 of the slab). Every reader (the demo's hand-off, its traced form, the resident's `_demo_host`) stays as it is |
 | The open block's compressed rows | rows past the prompt are never gathered, and the open block's compressed row is rewritten from the ring before it is scored (`ttnn/qsa.py:6319-6322`) | unchanged; the rows below accepted are row-causal (`ttnn/slab_pad.py:22-24`) |
 | MTP | the slab pass (`ttnn/mtp_v2.py:2918-2926`, QWEN38_MTP_SLAB_PASS) has its own chunk state; the 32-row extension (:2929-2945) owns the hand-off; the resident reads its kept raw keys (`tt/engine/engine_resident.py:202-208`) | the same open-block copy from the slab pass's state into the 32-row extension's; the tokens ahead are already padded per row (`qwen38_prefill_driver.py:718-740`) |
-| The indexer (prefill3's) | selects for the slab's rows from complete blocks | prefill3 to confirm: the open block's rows read no compressed row of their own block |
+| The indexer (prefill3's) | selects for the slab's rows from complete blocks | unchanged (prefill3, 2026-12-06, below) |
 | The position | the driver writes P + accepted after a padded replay (:760-763) | unchanged (any count) |
 
 **Where the copies run.** The open-block select inputs and the PLE select are host-written per accept with the padded slab's own inputs:
@@ -52,6 +52,19 @@ padded 32-row tail chunk, which owns the open QSA block and the hand-off's kept 
 tensor), so our code registers its selects and the driver's one `write_slab_accept` writes them all. The QSA and MTP copies are one
 model method (`hand_over_open_block`) the driver calls right after a padded replay when the fold is on: 2 x (12 + 1) small matmuls
 with `optional_output_tensor` (no allocation), warmed in the warm passes (no program built after the captures, incident 2026-12-05).
+
+**The indexer and the open block** (prefill3, 2026-12-06). tt/slab/indexer.py is the demo's selection, bit-equal (queue205), so its
+mask is the demo's: a row at position p scores every 4-token block but hides each block j >= (p + 1) >> 2 (`slab_block_mask` from
+`chunk.complete_blocks_col`; the kernel form writes the same from the same column, `kernels/idx_merge_reader.cpp`). A row selects only
+blocks whose four tokens are all at or before p; its own incomplete 4-token block never comes from the compressed cache (the expansion
+adds the raw tokens 4 complete .. p directly, `indexer_stats.closed_form`). So no committed row selects a compressed row that holds a
+position past it: neither the open block's rows nor the padding's. Nothing depends on the accepted count (it runs over the form's rows,
+each by its own position; the padding rows get selections nobody reads). The slab QSA kernel (slab.qsa) marks each row's own ids and
+has no such assumption. One shared caveat: hidden blocks are still scored and then pushed down by adding the mask value, so a
+non-finite compressed row past p would stay NaN through the add; that needs NaN in the padding's keys, which the fold does not make.
+**The condition:** a slab's start stays 32-aligned (step (b)'s expansion kernel and option 1's block select read `chunk.kv_block_start`
+as the slab's start P with row j at P + j; the demo sets it to position & ~31, `ttnn/qsa.py:1604`). The fold changes only the padded
+slab's committed count, and the padded slab runs last, so no slab starts past it.
 
 ## 4. Switches, records, checks
 
@@ -63,8 +76,21 @@ with `optional_output_tensor` (no allocation), warmed in the warm passes (no pro
   form's ops to the slab form's (our slab MoE, GR, QSA, PLE against the demo's moe_compute, hc, ...), so they are not bit-equal to
   today's. The hand-over copies are exact (0/1 selects, fp32 accumulation).
 - CPU: the planner's plans (both levers, every length, the fold's accepted counts), the selects' host images, the switches.
+- The step-2 gate (the lead, 2026-12-06): the chunk path's tail rows run the demo's chunk-form ops (moe_compute, its hc, sparse_sdpa;
+  the PLE on chunks is ours already), which are row-wise, so a row's error does not depend on how many rows the call carries.
+  slab_check's moe, gr, qsa and ple modes, run on a prompt whose padded slab ends mid-block with the fold on, split the tail rows
+  [committed x 32, accepted) out of each report; each block passes when ours <= the demo's against the float64 oracle on those rows.
+- GDN is not row-wise: its chunked recurrence is sequential, and the tail rows' state comes from a separate 32-row chunk on one path
+  and from inside the slab on the other. It is the demo's GDN on both (no drop-in error), but the numerics can differ: the end-to-end
+  logits and tokens cover it now, and **before the records round** a tail-rows GDN check against gdn's float64 oracle (`slab_check gdn`,
+  gdn's step 1, when it lands) is added.
 - Device, before the records round: (1) the hand-over: after a padded slab the 32-row state's kept rows equal the slab's open block
   word for word, every QSA layer and the MTP layer; (2) the fold against the chunk path on prompts with tails (lengths with each of the
   four 128-row offsets and a 1- and a 31-row tail): the first decode step's logits close (PCC) and the greedy tokens compared; (3) a
   speed A/B at 1K / 4K / 32K (TTFT -66 ms at 1K and 4K expected). Then the records round: records, Ref A', G7.
 - Size: the demo patch about 1.5 days, ours about 1 day, the device checks 1-2 days; the records round in the lead's queue.
+- As built: the demo patch `tt/patches/p1-prefill-tail/0001`; the engine's `--prefill-costs` / `--prefill-tail`
+  (`apply_prefill_plan_env`), INFO `prefill_costs` / `prefill_tail`, make_run_config's `-costs` / `-tail` records; our PLE's
+  `commit_by_select`; the checks: `tt/tools/tail_check.py` (step 1's hand-over word for word, the greedy tokens per prompt) and
+  `slab_check {moe,gr,qsa,ple} --tail` (step 2: `tail_rows` from the plan, `verdict_tail`), run by `probes/p1/tail/tail-check.sh` with
+  the speed table.

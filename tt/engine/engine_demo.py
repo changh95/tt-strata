@@ -165,6 +165,13 @@ def prefill_gdn_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     return out
 
 
+def prefill_plan_info(environ=os.environ) -> dict[str, str]:
+    """INFO pairs of the prefill plan (docs/tt/prefill-tail-fold.md): `prefill_costs` = "demo" or the measured table it was given,
+    `prefill_tail` = chunk or fold."""
+    return {"prefill_costs": "measured" if environ.get("QWEN38_PREFILL_COSTS") else "demo",
+            "prefill_tail": environ.get("QWEN38_SLAB_TAIL") or "chunk"}
+
+
 def prefill_indexer_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     """INFO pairs of the prefill slabs' QSA block selection: `prefill_indexer` = the QWEN38_SLAB_INDEXER function or "demo"; with
     tt-strata's also the calls so far (0 would mean the hook never ran), the slab forms it took, its form (tt/slab/indexer.py FORM),
@@ -501,7 +508,7 @@ class DeviceRuntime:
         replay = dict(replay, summary=summary)
         info = {"profile": ns.hardware_profile, "weights": source or "checkpoint", "tt_metal": paths.TT_METAL.name, "replay": "pass" if replay["gate_pass"] else "FAIL",
                 "replay_records": summary, **prefill_moe_info(), **prefill_qsa_info(), **prefill_ple_info(), **prefill_gr_info(), **prefill_gdn_info(),
-                **prefill_indexer_info(),
+                **prefill_indexer_info(), **prefill_plan_info(),
                 **engine_fabric.info(ttnn, fabric, os.environ)}
         if resident_cls is not None:
             info.update(engine_resident.info_pairs(getattr(ns, "resident_kcb_kb", None) or engine_resident.default_kcb_kb(mode), os.environ,

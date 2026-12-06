@@ -104,7 +104,7 @@ def history_positions(hist_chips: list, n, end: int, reach: int = 16) -> dict:
             "closest_distinct_rel": min(near) if near else None, "rows": rows}
 
 
-def compare(dev: dict, ours: dict | None, w: dict, control: dict | None = None) -> dict:
+def compare(dev: dict, ours: dict | None, w: dict, control: dict | None = None, tail: tuple[int, int] | None = None) -> dict:
     """One tapped slab: dev / ours / control each per chip {res_out [4, rows, 640], hist_out [9, 4, 640]}, dev also res_in, emb,
     hist_in and accepted (None: a full slab). dev is the demo's own pass in the real prefill (the tap's copies of its inputs and
     outputs), not a rerun; ours is our pass (the reference's gammas, tt/slab/ple.py GAMMA); control our pass with the demo's gamma.
@@ -112,7 +112,9 @@ def compare(dev: dict, ours: dict | None, w: dict, control: dict | None = None) 
         demo    against oracle(gamma="demo"): the reading of the demo (oracle_is_demo); against the reference, reported;
         ours    against oracle(gamma="reference"): what ours computes; against oracle(gamma="demo"), reported;
         control against oracle(gamma="demo"): the rest of ours checked on the demo's own semantics;
-    ours against the demo (they differ by the gamma's effect); the inputs' sanity (finite, largest magnitude)."""
+    ours against the demo (they differ by the gamma's effect); the inputs' sanity (finite, largest magnitude).
+    tail (a, b): the tail fold's rows of the slab (docs/tt/prefill-tail-fold.md): each side's delta on rows a .. b - 1 against its oracle
+    as well (`delta_tail_vs_oracle`)."""
     import torch
     full = to_full(dev["res_in"], dev["emb"], dev["hist_in"])
     acc = dev.get("accepted")
@@ -123,12 +125,16 @@ def compare(dev: dict, ours: dict | None, w: dict, control: dict | None = None) 
     def side(x, main: str, other: str) -> dict:
         o, q = oracles[main], oracles[other]
         delta = [ro.double() - ri.double() for ro, ri in zip(x["res_out"], dev["res_in"])]
-        return {"oracle": main,
+        out = {"oracle": main,
                 "delta_vs_oracle": [stats(d, od) for d, od in zip(delta, to_chips(o["delta"]))],
                 "history_vs_oracle": [stats(h.double(), o["history"][:, :, k * HL:(k + 1) * HL]) for k, h in enumerate(x["hist_out"])],
                 "out_vs_oracle": [stats(r.double(), oc) for r, oc in zip(x["res_out"], to_chips(o["out"]))],
                 "history_positions": history_positions(x["hist_out"], o["n"], end),
                 f"delta_vs_{other}": [stats(d, od) for d, od in zip(delta, to_chips(q["delta"]))]}
+        if tail is not None:
+            a, b = tail
+            out["delta_tail_vs_oracle"] = [stats(d[:, a:b], od[:, a:b]) for d, od in zip(delta, to_chips(o["delta"]))]
+        return out
     rep["demo"] = side(dev, "demo", "reference")
     if ours is not None:
         rep["ours"] = side(ours, "reference", "demo")
@@ -144,7 +150,7 @@ def compare(dev: dict, ours: dict | None, w: dict, control: dict | None = None) 
     return rep
 
 
-def verdict(rep: dict, pcc: float = 0.999, rel: float = 0.05) -> dict:
+def verdict(rep: dict, pcc: float = 0.999, rel: float = 0.05, fold: bool = False) -> dict:
     """The gate, per chip, on the delta and the next history (bounds: PCC >= pcc and rel <= rel, RP1's broken-kernel rule):
     - oracle_is_demo: the demo's own prefill output within the bounds of oracle(gamma="demo"), or the oracle does not compute what the
       demo does and no comparison with it means anything;
@@ -153,11 +159,13 @@ def verdict(rep: dict, pcc: float = 0.999, rel: float = 0.05) -> dict:
     - history_positions: ours' history holding exactly the 9 rows ending at the last committed row, token-major, by position against
       the reference oracle's rows (the decode hand-off reads them).
     Reported, not gated: rounding, per chip ours' rel against its oracle no larger than the demo's against its own (and PCC no lower):
-    ours rounds no more than the demo does."""
+    ours rounds no more than the demo does.
+    fold (the tail fold's padded slab, accepted not 32-aligned): the demo's own history commit names only the 32-aligned ends
+    (ttnn/slab_pad.py PLE_BLOCK_OFFSETS), so the demo is read on its delta alone."""
     def within(chips):
         return all(c.get("finite") and c["pcc"] >= pcc and c["rel"] <= rel for c in chips)
     outs = ("delta_vs_oracle", "history_vs_oracle")
-    demo_ok = all(within(rep["demo"][o]) for o in outs)
+    demo_ok = all(within(rep["demo"][o]) for o in (outs[:1] if fold else outs))
     kernel = all(within(rep["ours"][o]) for o in outs)
     control = all(within(rep["control"][o]) for o in outs) if "control" in rep else None
     rows, rounding = [], True
