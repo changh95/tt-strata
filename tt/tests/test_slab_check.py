@@ -192,5 +192,11 @@ def test_tap_engine_reports_what_it_changed():
     assert S.tap_engine("moe", ens, env) == {"prefill_moe": "slab", "expert_layout": "column", "QWEN38_SLAB_MOE_CHUNKS": "unset"}
     assert (ens.prefill_moe, ens.expert_layout) == ("demo", "packed")
     assert S.tap_engine("ple", ens, env) == {"prefill_ple": "every", "QWEN38_SLAB_PLE_CHUNK": "unset"} and env == {}
+    # the qsa tap reads index rows: the blocks hand-off (our QSA hook only) goes back to the selection's index rows
+    ens = argparse.Namespace(prefill_qsa="slab", prefill_indexer="blocks")
+    assert S.tap_engine("qsa", ens, {}) == {"prefill_qsa": "slab", "prefill_indexer": "blocks"}
+    assert (ens.prefill_qsa, ens.prefill_indexer) == ("demo", "slab")
+    ens = argparse.Namespace(prefill_qsa="slab", prefill_indexer="slab")
+    assert S.tap_engine("qsa", ens, {}) == {"prefill_qsa": "slab"} and ens.prefill_indexer == "slab"
     with pytest.raises(ValueError):
         S.tap_environment("synthetic", argparse.Namespace(rows=2048), ens, env)

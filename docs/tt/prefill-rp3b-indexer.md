@@ -149,3 +149,12 @@ Bit-equal, so no records of its own: the serving config's records must replay wi
    exceed today's by more than today's own run-to-run spread (records-round2.sh's rule; two runs of one config spread about 3.8%), and
    the resident's L1 report is identical. 1K and 4K prompt tok/s are reported. On a pass the make_run_config default flips (this diff)
    and the serving config is written again from it.
+
+## 10. The block ids to our QSA kernel (`--prefill-indexer blocks`, `sparse_blocks`, demo patch 0002)
+With our QSA kernel serving (`--prefill-qsa slab`) the expansion is not needed: `sparse_blocks` runs FORM's selection, gathers the
+chips' top-k block ids as kern does and returns them in the demo's compact form (`SlabSparseBlocks`, tt/patches/p1-slab-indexer 0002:
+the ids, the slab's kv_block_start, the rows), which the demo checks, passes to tt/slab/qsa.py unchanged and releases after the
+attention; the QSA kernel marks each row from its block ids (the same union as from the expanded row, bit for bit). Wherever our QSA
+kernel is not the demo's QSA hook, sparse_blocks returns the index rows as sparse_indices does; the engine refuses the switch without
+--prefill-qsa slab or without 0002. The design, the checks and the device steps are in docs/tt/prefill-rp3-qsa.md §8. The taps' checks
+above stay on index rows: slab_check's `indexer` and `qsa` taps run the demo's or `slab` selection.

@@ -65,6 +65,40 @@ inline uint32_t mark_row(const P* ids, uint32_t cap, uint32_t limit, uint32_t r,
     return n;
 }
 
+// The same row from its top-k block ids instead of its expanded list (the `blocks` select, docs/tt/prefill-rp3-qsa.md §8): row r at
+// position p. The demo expands a row's ids as tt/slab/indexer_stats.py closed_form (the selection's chain, qsa.py:1626-1655 and
+// :5800-5811; tt/slab/kernels/idx_expand.cpp computes it): the first min(complete, topk) ids' whole blocks, complete = (p + 1) / 4,
+// then the row's own incomplete block's tokens 4 complete .. p when (p + 1) % 4 != 0, then sentinels. mark_row on that list sets
+// exactly these words, this range and this top: a whole block b when 4 b < limit (its 4 ids then all are), the own block when its
+// first token is (then p, its last, is too: limit is whole blocks), the top the largest id kept. So the union, the masks and the
+// chunks are the expanded rows' bit for bit (tt/tests/test_slab_qsa_union.py checks both markers on the same rows). The ids are
+// top-k indices into the scored blocks (< 2^30: 4 b does not wrap, as it would in the demo's shift).
+template <typename P>
+inline void mark_blocks(const P* ids, uint32_t topk, uint32_t p, uint32_t limit, uint32_t r, uint32_t* words, Range& rg,
+                        uint32_t& top) {
+    const uint32_t bit = 1u << r;
+    const uint32_t nblocks = limit / kCompress;
+    const uint32_t complete = (p + 1) / kCompress;
+    const uint32_t n = complete < topk ? complete : topk;
+    top = 0;
+    for (uint32_t k = 0; k < n; k++) {
+        const uint32_t b = ids[k];
+        if (b >= nblocks) {
+            continue;
+        }
+        words[b] |= bit;
+        top = b * kCompress + 3 > top ? b * kCompress + 3 : top;
+        rg.lo = b < rg.lo ? b : rg.lo;
+        rg.hi = b + 1 > rg.hi ? b + 1 : rg.hi;
+    }
+    if (((p + 1) & (kCompress - 1)) != 0 && complete < nblocks) {
+        words[complete] |= bit;
+        top = p > top ? p : top;
+        rg.lo = complete < rg.lo ? complete : rg.lo;
+        rg.hi = complete + 1 > rg.hi ? complete + 1 : rg.hi;
+    }
+}
+
 // The tile's base position (its row 0's position P + 32 t): max over the rows of (largest id - r). A row whose own token is in its list
 // gives it exactly (3 rows of 4: the causal tail); one whose complete own block the top-k skipped gives less.
 inline uint32_t tile_base(const uint32_t* tops, uint32_t rows) {

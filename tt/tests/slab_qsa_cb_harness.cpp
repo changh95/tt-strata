@@ -7,8 +7,12 @@
 // ring's end (the producer writes, the consumer reads, contiguous pages), and the data goes through the real pages (the chunk counts
 // in cb_ctrl, the key columns in cb_cols). The run fails when every live thread waits (a hang), on a reserve or wait larger than its
 // CB or straddling its end, on pages left over, or on a write past a CB, the scratch or a tensor (each sits below a PROT_NONE page).
-// stdin: "T P rows", then `rows` lines of 2080 ids, then "cbs N" and N lines "index page_bytes pages" (tt/slab/qsa.py cb_pages).
-// stdout: "ctrl n0 n1 ..." (the chunk counts the compute read), "cb i pushed popped" per CB, then "ok", or "error ..." and exit 3.
+// -D QSA_IDX_BLOCKS=1: the reader's blocks select (block-id rows and the position P, a 64-byte DRAM unit, common runtime arg 3).
+// stdin: "T P rows", then `rows` lines of 2080 ids (512 block ids for QSA_IDX_BLOCKS), then "cbs N" and N lines "index page_bytes pages"
+// (tt/slab/qsa.py cb_pages).
+// stdout: "ctrl n0 n1 ..." (the chunk counts the compute read), "cb i pushed popped" per CB, "hash kv K mask M" (the full compute only:
+// FNV-1a over every gathered row's tag, cache row i holding i in its first word, and over every mask tile the compute took, in order:
+// two reads of the same keys and masks hash the same), then "ok", or "error ..." and exit 3.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +72,13 @@ std::condition_variable g_cv;
 int g_live = 0, g_waiting = 0;
 uint64_t g_progress = 0;                               // every push and pop
 std::vector<uint32_t> g_ctrl;                          // the chunk counts the compute read
+uint64_t g_hash_kv = 1469598103934665603ull, g_hash_mask = 1469598103934665603ull;   // FNV-1a offset basis
+
+void fnv(uint64_t& h, uint32_t v) {
+    for (int i = 0; i < 4; i++) {
+        h = (h ^ ((v >> (8 * i)) & 0xFFu)) * 1099511628211ull;
+    }
+}
 thread_local std::vector<uint32_t> t_rt, t_common;
 
 Cb& cb_of(uint32_t cb) {
@@ -199,10 +210,18 @@ void compute_full(uint32_t items) {
         for (uint32_t c = 0; c < chunks; ++c) {
             for (uint32_t rt = 0; rt < QSA_SKT; ++rt) {
                 cb_wait_front(cb_kv_rm, 32);
+                const uint32_t kv = get_read_ptr(cb_kv_rm);
+                for (uint32_t k = 0; k < 32; ++k) {                  // each gathered row's tag: the key it holds
+                    fnv(g_hash_kv, reinterpret_cast<const uint32_t*>(uintptr_t(kv + k * 1024))[0]);
+                }
                 cb_pop_front(cb_kv_rm, 32);
             }
             cb_wait_front(cb_q, QSA_QH * kDHt);
             cb_wait_front(cb_mask, QSA_SKT);
+            const uint32_t mask = get_read_ptr(cb_mask);
+            for (uint32_t w = 0; w < QSA_SKT * kTile / 4; ++w) {
+                fnv(g_hash_mask, reinterpret_cast<const uint32_t*>(uintptr_t(mask))[w]);
+            }
             cb_pop_front(cb_mask, QSA_SKT);
             if (c + 1 == chunks) {
                 if (!identity) {
@@ -228,8 +247,12 @@ int main() {
     if (scanf("%u %u %u", &T, &P, &rows) != 3 || rows != QSA_ROWS || T / 4 != QSA_BLOCKS) {
         fail("header");
     }
-    const uint32_t idx = alloc_guarded(size_t(rows) * 2080 * 4);
-    for (unsigned i = 0; i < rows * 2080u; i++) {
+#ifndef QSA_IDX_BLOCKS
+#define QSA_IDX_BLOCKS 0
+#endif
+    constexpr uint32_t kRowIds = QSA_IDX_BLOCKS ? 512 : 2080;
+    const uint32_t idx = alloc_guarded(size_t(rows) * kRowIds * 4);
+    for (unsigned i = 0; i < rows * kRowIds; i++) {
         unsigned v;
         if (scanf("%u", &v) != 1) {
             fail("ids");
@@ -253,6 +276,11 @@ int main() {
     const uint32_t tiles = rows / 32 * 6 * kDHt;
     const uint32_t q = alloc_guarded(size_t(tiles) * kTile), out = alloc_guarded(size_t(tiles) * kTile);
     const uint32_t cache = alloc_guarded(size_t(T) * 1024);
+    for (uint32_t i = 0; i < T; i++) {                 // row i's tag (the hash of the gathered rows)
+        reinterpret_cast<uint32_t*>(uintptr_t(cache + i * 1024))[0] = i;
+    }
+    const uint32_t pos = alloc_guarded(64);            // the slab's position (kv_block_start's DRAM unit), read by the blocks select
+    reinterpret_cast<uint32_t*>(uintptr_t(pos))[0] = P;
     const uint32_t groups = 6 / QSA_QH, items = rows / 32 * groups;
 
     std::vector<uint32_t> rt(1, items);
@@ -269,6 +297,9 @@ int main() {
     std::thread reader([&] {
         t_rt = rt;
         t_common = {q, idx, cache};
+        if (QSA_IDX_BLOCKS) {
+            t_common.push_back(pos);
+        }
         qsa_reader_main();
         done();
     });
@@ -296,6 +327,7 @@ int main() {
         printf(" %u", v);
     }
     printf("\n");
+    printf("hash kv %016llx mask %016llx\n", (unsigned long long)g_hash_kv, (unsigned long long)g_hash_mask);
     for (uint32_t i = 0; i < 32; i++) {
         if (g_cb[i].used) {
             printf("cb %u %llu %llu\n", i, (unsigned long long)g_cb[i].pushed, (unsigned long long)g_cb[i].popped);

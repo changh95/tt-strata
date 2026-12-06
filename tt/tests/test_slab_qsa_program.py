@@ -37,7 +37,7 @@ def qsa(monkeypatch):
     monkeypatch.setitem(sys.modules, "ttnn", t)
     from slab import qsa as SQ
     monkeypatch.setattr(SQ, "_PROGRAMS", {})
-    monkeypatch.setattr(SQ, "STATS", {"calls": 0, "forms": [], "l1_queries": 0})
+    monkeypatch.setattr(SQ, "STATS", {"calls": 0, "forms": [], "l1_queries": 0, "blocks": 0})
     return t, mesh, SQ
 
 
@@ -125,7 +125,8 @@ def test_the_drop_in_refuses_what_the_kernels_cannot_read(qsa):
         return SQ.attention_rows(attention, q, idx, types.SimpleNamespace(packed_kv_cache=cache), types.SimpleNamespace(rows=rows))
     q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
     out = call(q=q)
-    assert out.shape == [1, 6, rows, 256] and ("free", q) in t.calls and SQ.STATS == {"calls": 1, "forms": [rows], "l1_queries": 0}
+    assert out.shape == [1, 6, rows, 256] and ("free", q) in t.calls
+    assert SQ.STATS == {"calls": 1, "forms": [rows], "l1_queries": 0, "blocks": 0}
     (program,) = t.calls[-2][1].values()
     reader = next(k for k in program.kernels if "reader" in k.kernel_source)
     assert dict(reader.named_compile_time_args)["q_dram"] == 1 and dict(reader.named_compile_time_args)["idx_dram"] == 1
@@ -212,7 +213,7 @@ def test_the_synthetic_mode_checks_every_shape_on_both_cases(qsa, monkeypatch):
     monkeypatch.setattr(S, "time_trace", fake_time_trace)
     ran = []
 
-    def fake_run(self, query, indices, cache):
+    def fake_run(self, query, indices, cache, pos=None):
         if self.shape.skt == 99:
             raise RuntimeError("circular buffers do not fit")
         ran.append(self.shape.key)
@@ -261,7 +262,7 @@ def test_the_synthetic_mode_checks_every_shape_on_both_cases(qsa, monkeypatch):
     assert "error" in rep["cases"]["p0"]["shapes"]["3:99"] and not rep["verdict_kernels"]["pass"]
     real_run = fake_run
 
-    def noisy_run(self, query, indices, cache):                # a lower fidelity that does not repeat: the repeat gate fails
+    def noisy_run(self, query, indices, cache, pos=None):      # a lower fidelity that does not repeat: the repeat gate fails
         out = real_run(self, query, indices, cache)
         if self.shape.fidelity != "HiFi4":
             out.data = [x + torch.rand(x.shape) for x in out.data]
@@ -307,3 +308,122 @@ def test_the_shape_list_parses_fidelity_and_refuses_the_rest():
     for bad in ("4:4", "6", "6:4:HiFi9", "6:0", "6:4:HiFi2:x", "6:4:d4", "6:4:d"):
         with pytest.raises(ValueError):
             S.qsa_shapes(bad)
+
+
+# ---- the blocks select (docs/tt/prefill-rp3-qsa.md §8) ----------------------------------------------------------------------------------
+def blocks_inputs(rows, extra=0):
+    ids = dram(FakeTensor([1, 1, rows + extra, SQ_TOPK], "uint32", "ROW_MAJOR_LAYOUT"))
+    pos = dram(FakeTensor([1, 1, 1, 1], "uint32", "ROW_MAJOR_LAYOUT"))
+    return ids, pos
+
+
+SQ_TOPK = 512
+
+
+def test_the_blocks_select_reads_the_ids_and_the_position(qsa):
+    t, mesh, SQ = qsa
+    rows, T = 2048, 131072
+    assert SQ.TOPK == SQ_TOPK and SQ.SELECTS == ("rows", "blocks")
+    shape = SQ.QsaShape(rows=rows, allocated=T, select="blocks")
+    assert shape.key == "6:4:blocks" and shape.row_ids == 512
+    prog = SQ.SlabQsa(mesh, shape)
+    q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
+    cache = dram(FakeTensor([1, 1, T, 512], "bfloat16", "ROW_MAJOR_LAYOUT"))
+    ids, pos = blocks_inputs(rows)
+    out = prog.run(q, ids, cache, pos)
+    io, pd = t.calls[-1]
+    assert io == [q, ids, cache, out, pos]
+    (program,) = pd.values()
+    reader = next(k for k in program.kernels if "reader" in k.kernel_source)
+    named = dict(reader.named_compile_time_args)
+    assert named["idx_blocks"] == 1 and named["idx_cap"] == 2080 and named["idx_dram"] == 1
+    assert reader.common_runtime_args == [q.addr, ids.addr, cache.addr, pos.addr]
+    assert named_of(KDIR / "qsa_reader.cpp") <= set(named)
+    # the reader's scratch layout for blocks (qsa_reader.cpp S_*: two 2 KB id rows, the position's 64 bytes) fits its CB
+    blocks, chunk = T // 4, 4 * 32
+    s_end = (blocks * 4 + 63) // 64 * 64 + 2 * 512 * 4 + 64 + 32 * 4 + 2 * chunk * 4
+    page, pages = shape.cb_pages()[SQ.CB["scratch"]]
+    assert s_end <= page * pages and shape.l1_bytes() < SQ.QsaShape(rows=rows, allocated=T).l1_bytes()
+    # the rows select: no position, idx_blocks 0; either without its own input is refused
+    rows_prog = SQ.SlabQsa(mesh, SQ.QsaShape(rows=rows, allocated=T))
+    idx = dram(FakeTensor([1, 1, rows, 2080], "uint32", "ROW_MAJOR_LAYOUT"))
+    rows_prog.run(q, idx, cache)
+    (program,) = t.calls[-1][1].values()
+    reader = next(k for k in program.kernels if "reader" in k.kernel_source)
+    assert dict(reader.named_compile_time_args)["idx_blocks"] == 0 and len(reader.common_runtime_args) == 3
+    with pytest.raises(ValueError, match="position"):
+        rows_prog.run(q, idx, cache, pos)
+    with pytest.raises(ValueError, match="position"):
+        prog.run(q, ids, cache)
+    with pytest.raises(ValueError, match="select"):
+        SQ.SlabQsa(mesh, SQ.QsaShape(rows=rows, allocated=T, select="ids"))
+
+
+def compact(rows, extra=0, start=None):
+    """The demo's SlabSparseBlocks as the drop-in sees it (tt/patches/p1-slab-indexer 0002)."""
+    ids, pos = blocks_inputs(rows, extra)
+    return types.SimpleNamespace(ids=ids, kv_block_start=start or pos, rows=rows)
+
+
+def test_the_drop_in_reads_a_compact_selection_and_leaves_its_ids_to_the_demo(qsa):
+    t, mesh, SQ = qsa
+    rows, T = 1024, 131072
+    attention = types.SimpleNamespace(mesh_device=mesh)
+    cache = dram(FakeTensor([1, 1, T, 512], "bfloat16", "ROW_MAJOR_LAYOUT"))
+    state, constants = types.SimpleNamespace(packed_kv_cache=cache), types.SimpleNamespace(rows=rows)
+    sel = compact(rows, extra=1024)                              # the gathered [2048, 512] of a 1024-row slab: rows [0, 1024) read
+    q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
+    out = SQ.attention_rows(attention, q, sel, state, constants)
+    (io, pd), free_q = t.calls[-2:]
+    assert io == [q, sel.ids, cache, out, sel.kv_block_start] and free_q == ("free", q)
+    assert ("free", sel.ids) not in t.calls and ("free", sel.kv_block_start) not in t.calls      # the demo releases the ids
+    reader = next(k for k in pd[next(iter(pd))].kernels if "reader" in k.kernel_source)
+    assert dict(reader.named_compile_time_args)["idx_blocks"] == 1
+    assert reader.common_runtime_args == [q.addr, sel.ids.addr, cache.addr, sel.kv_block_start.addr]
+    assert SQ.STATS["blocks"] == 1 and SQ.STATS["calls"] == 1 and SQ.STATS["forms"] == [rows]
+    # token ids next: their own program (the select is in the key)
+    q2 = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
+    idx = dram(FakeTensor([1, 1, rows, 2080], "uint32", "ROW_MAJOR_LAYOUT"))
+    SQ.attention_rows(attention, q2, idx, state, constants)
+    io, pd = t.calls[-2]
+    assert io[1] is idx and len(io) == 4 and SQ.STATS["blocks"] == 1 and len(SQ._PROGRAMS) == 2
+
+
+def test_the_drop_in_refuses_a_compact_selection_it_cannot_read(qsa):
+    t, mesh, SQ = qsa
+    rows, T = 2048, 131072
+    attention = types.SimpleNamespace(mesh_device=mesh)
+    cache = dram(FakeTensor([1, 1, T, 512], "bfloat16", "ROW_MAJOR_LAYOUT"))
+    state, constants = types.SimpleNamespace(packed_kv_cache=cache), types.SimpleNamespace(rows=rows)
+
+    def call(sel):
+        q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
+        return SQ.attention_rows(attention, q, sel, state, constants)
+    with pytest.raises(RuntimeError, match="compact selection of 1024 rows"):
+        call(compact(1024, extra=1024))
+    l1_pos = FakeTensor([1, 1, 1, 1], "uint32", "ROW_MAJOR_LAYOUT")
+    l1_pos.memory_config = lambda: types.SimpleNamespace(buffer_type="L1", memory_layout="INTERLEAVED")
+    for sel, what in (
+            (types.SimpleNamespace(ids=dram(FakeTensor([1, 1, rows - 32, 512], "uint32", "ROW_MAJOR_LAYOUT")),
+                                   kv_block_start=blocks_inputs(rows)[1], rows=rows), "block ids"),
+            (types.SimpleNamespace(ids=dram(FakeTensor([1, 1, rows, 2080], "uint32", "ROW_MAJOR_LAYOUT")),
+                                   kv_block_start=blocks_inputs(rows)[1], rows=rows), "block ids"),
+            (types.SimpleNamespace(ids=dram(FakeTensor([1, 1, rows, 512], "uint32", "TILE_LAYOUT")),
+                                   kv_block_start=blocks_inputs(rows)[1], rows=rows), "block ids"),
+            (compact(rows, start=dram(FakeTensor([1, 1, 1, 32], "uint32", "ROW_MAJOR_LAYOUT"))), "position"),
+            (compact(rows, start=l1_pos), "position")):                  # the reader reads the position from DRAM
+        with pytest.raises(RuntimeError, match=what):
+            call(sel)
+    assert not any(isinstance(c, tuple) and len(c) == 2 and isinstance(c[0], list) for c in t.calls)   # no program ran
+
+
+def test_serves_blocks_needs_the_compact_form_and_this_modules_attention_rows(qsa):
+    _, _, SQ = qsa
+    form = object
+    assert SQ.serves_blocks(types.SimpleNamespace(SlabSparseBlocks=form, slab_qsa_hook=lambda: SQ.attention_rows))
+    assert not SQ.serves_blocks(types.SimpleNamespace(slab_qsa_hook=lambda: SQ.attention_rows))      # a tree without 0002
+    assert not SQ.serves_blocks(types.SimpleNamespace(SlabSparseBlocks=form, slab_qsa_hook=lambda: None))
+    assert not SQ.serves_blocks(types.SimpleNamespace(SlabSparseBlocks=form, slab_qsa_hook=lambda: (lambda *a: None)))
+    assert not SQ.serves_blocks(types.SimpleNamespace(SlabSparseBlocks=form))                         # no QSA hook at all
+    assert SQ.compact_of(types.SimpleNamespace(ids=1, kv_block_start=2, rows=512)) == (1, 2, 512)
+    assert SQ.compact_of(dram(FakeTensor([1, 1, 512, 2080], "uint32", "ROW_MAJOR_LAYOUT"))) is None

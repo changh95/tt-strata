@@ -260,3 +260,67 @@ the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994
   for those two, DRAM for the cache): no copy. qsa-synthetic `--qsa-l1-query` runs p0's main shape on the same query in L1 (its rows
   must equal the DRAM query's bit for bit, verdict_l1_query) and times the copy rp3e2 makes; INFO prefill_qsa_l1_queries counts the L1
   queries.
+
+## 8. Growth with position; option 1, the union from block ids (`--prefill-indexer blocks`)
+- **The growth.** Our slab QSA (the 12 backbone layers of a slab; ring; d2-dev-32k's per-block profile, the MTP layer's QSA in its own
+  block) takes 18.4 ms at P 0 and 57.6 near 30K (2K 25.0, 8K 35.9, 16K 44.8, 24K 60.9): 39 of the slab's 44 ms growth. An item (a 32-row
+  query tile, all 6 heads) costs a fixed ~1.04 ms plus ~36 us per 128-key chunk (rp3d, queue157's probes); the 64 items of a 2048-row
+  slab run in one wave on 110 cores, so a layer takes its slowest item: near 30K the union of a tile is 2,702 blocks at the median and
+  3,566 at most (layer 23, rp3t-23), about 110 chunks. The fixed part is mostly the marking: per item 32 index rows of 2,080 ids (8 KB
+  each) read and marked, 0.73 of the 1.04 ms (probe 24). The options: 1 (this section) the marking from the block ids; 2 the heaviest
+  items' union split over the 46 idle cores with a flash merge (not bit-equal: the next records round, behind a switch); 3 the chunk's
+  cost (queue208's probes first); 4 parked.
+- **What changes.** The selection's rows are the expansion of its top-k block ids (tt/slab/indexer_stats.py closed_form: the first
+  min(complete, 512) ids' whole blocks, then the row's own incomplete block up to the row, then sentinels; the demo's chain op for op,
+  equal to it at every position, tt/tests/test_slab_indexer.py, and to the demo's emulate_sparse_row, tt/tests/test_ttnn_real.py). So
+  the reader can mark a row from its 512 block ids (2 KB) and its position instead of its 2,080 ids: `mark_blocks`
+  (kernels/qsa_union.hpp) sets the same block words, the same range and the same largest id as `mark_row` on the expanded row (a whole
+  block when 4 b is inside the cache, the own block when its first token is, the top the largest id kept), so the union, the tile's
+  base, the masks, the chunks and the compute are unchanged: the output is bit for bit the index rows'. The reader's `idx_blocks` select
+  reads the position once (chunk.kv_block_start, the demo's [1, 1, 1, 1] UINT32 in DRAM, ttnn/qsa.py:1604) and the id rows as 2 KB
+  pages; its scratch is 12 KB smaller (QsaShape.select "blocks", key suffix ":blocks"). The expansion (step (b)'s idx_expand, or the
+  ttnn chain) is not run at all.
+- **The compact selection (demo patch 0002).** The demo carries the selection from its selection hook to its QSA hook (ttnn/qsa.py
+  forward_chunk_generic: `_sparse_indices_slab` :6292, then `_sparse_value_attention_rows` :6303 -> `_slab_qsa_hook_rows` :6056; the
+  only caller, nothing between reads it; the demo releases it after the attention). tt/patches/p1-slab-indexer 0002 lets the selection
+  hook return it in compact form, the demo's `SlabSparseBlocks`: the top-k block ids [1, 1, >= rows, 512] UINT32 ROW_MAJOR, the slab's
+  own chunk.kv_block_start and the rows. The demo's wrapper checks that form in place of the token ids' (a QWEN38_SLAB_QSA function set,
+  the rows, the ids' shape, dtype and layout, the kv_block_start the chunk's own; the replicated placement stamped and validated),
+  passes it to the QSA hook unchanged, refuses it on every path that would give it to its own attention (no QSA function, the verify
+  form), and releases its ids after the attention (`_selection_tensor`), as it releases the token ids. `slab.indexer:sparse_blocks` (the
+  hook of `--prefill-indexer blocks`) runs FORM's selection and gathers the chips' block ids as kern does (rows [0, rows) the slab's);
+  it returns the compact form when the demo's QSA hook is our attention_rows and the tree has the form (`qsa.serves_blocks`), and FORM's
+  index rows otherwise, exactly as sparse_indices. Our attention_rows reads a compact selection with the blocks select and leaves its
+  ids to the demo. Lifetime: the ids are an intermediate of the same forward_chunk_generic (created by the selection, read by the
+  attention, released before the output projection), in the warm pass or in the slab trace's capture; the position is the chunk's own
+  tensor (rewritten by each replay); nothing new owns device memory (the demo test
+  forward_chunk_generic_releases_the_selection_after_the_attention pins the release, tt/tests/test_slab_qsa_program.py that our hook
+  releases nothing but the query).
+- **Guards.** The engine refuses `--prefill-indexer blocks` at start-up without `--prefill-qsa slab`, when QWEN38_SLAB_QSA names another
+  function, or on a tree without 0002 (apply_slab_indexer_env; demo_environment applies the QSA switch first;
+  tt/tests/test_engine_prefill_qsa.py), and so does make_run_config without --prefill-qsa slab. At run time sparse_blocks gives index
+  rows wherever our QSA hook is not the demo's (slab_check's tap, an unset QWEN38_SLAB_QSA); the demo refuses a compact form that
+  reaches anything but a QSA function; attention_rows refuses ids or a position it cannot read (check_blocks) and a row count other than
+  the slab's. A slab the chain leaves to the demo's selection gets index rows. slab_check: the `qsa` tap reads index rows, so tap_engine
+  turns blocks into slab there; the `indexer` tap sets the demo's selection (its own hook variable; a served --prefill-indexer slab
+  would have refused it).
+- **The trace rule.** New programs: the blocks select's QSA program (generic_op, owns nothing) and, for 1024- and 2048-row slabs, the
+  all_gather of the [512, 512] ids (global semaphores; kern's own). Both are built where the hooks first run, the engine's eager warm
+  passes, before any capture. The compact form allocates nothing.
+- **Checks without a device.** tt/tests/test_slab_qsa_union.py: mark_blocks against mark_row on the expanded rows (the host harness
+  slab_qsa_blocks_harness.cpp under AddressSanitizer): words, range, tops and tile base, for P at every residue mod 4 and 32, complete
+  below and above 512, a cache that cuts selected blocks and one that cuts the own blocks, and arbitrary ids (repeats, the own block
+  picked, ids past the cache). tt/tests/test_slab_qsa_cb_walk.py: the real reader on block ids gives the compute the same chunk counts,
+  the same gathered rows and the same mask tiles (a hash of both streams) as on the expanded rows, at P 0, 1000 and 4032, 6:4 and 3:2;
+  its scratch layout against qsa.py's (64 bytes short faults); a changed block changes the hash. tt/tests/test_slab_indexer.py: the
+  compact ids' expansion is the demo's rows on every chip (q512, q512:kern, q32; 512-, 1024- and 2048-row slabs), the kv_block_start the
+  chunk's, nothing leaks but the ids; without our QSA hook or the form, the index rows. tt/tests/test_slab_qsa_program.py: the program's
+  arguments, the ids left to the demo, the refusals. The demo's own no-device tests on a copied tree with 0001 and 0002 (the patch's
+  README).
+- **Device steps** (probes/p1/rp3/qsa-blocks.sh): slab_check qsa `--qsa-blocks` on the p0 and far slabs of layer 23 (the tapped rows
+  must be their block ids' expansion; the blocks select's rows bit for bit the index rows' and repeat: verdict_blocks; both timed), then
+  the serving A/B against the current config with `--prefill-indexer blocks`: the records replay as the base's, the speed prompts'
+  tokens identical, the prompt time per slab, the decode unchanged.
+- **Expected.** Per item the marking reads 32 x 2 KB instead of 32 x 8 KB and walks min(complete, 512) ids instead of up to 2,051: about
+  -0.55 to -0.65 ms an item from the 0.73, so about -0.6 ms a layer and -7 to -8 ms a slab at every position (12 layers and the MTP
+  layer's), plus the expansion (0.05 to 0.1 ms a layer with step (b)'s kernel, more with the ttnn chain).

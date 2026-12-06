@@ -5,7 +5,9 @@ otherwise), through ring CBs of tt/slab/qsa.py's sizes with tt-metal's rules (sl
 on a slab at 0 and a far one with padding rows and a stray id: nothing hangs (no state where every thread waits), no reserve or wait
 exceeds its CB or straddles its end, every exchanged CB drains, the chunk counts are the full kernel's (one per item for bit 8; the
 union left empty for bit 16), and nothing writes past the scratch, a CB or a tensor (each sits below a PROT_NONE page; AddressSanitizer
-on). A writer that drops a page under a probe, and a ring that is not whole chunks, are caught (negative controls). Device-free."""
+on). A writer that drops a page under a probe, and a ring that is not whole chunks, are caught (negative controls). The blocks select
+(docs/tt/prefill-rp3-qsa.md §8): the reader on block ids and the position gives the compute the same chunk counts, gathered rows and
+mask tiles as on the ids' expanded rows, in its own scratch layout. Device-free."""
 import concurrent.futures
 import shutil
 import subprocess
@@ -17,6 +19,7 @@ import pytest
 torch = pytest.importorskip("torch")
 TT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TT))
+from slab import indexer_stats as S  # noqa: E402
 from slab import qsa as SQ  # noqa: E402
 from slab import qsa_stats as Q  # noqa: E402
 
@@ -29,12 +32,13 @@ FLAGS = ["-std=c++17", "-O0", "-g", "-Wall", "-Werror", "-Wno-unused-variable", 
          "-fsanitize=address,undefined", "-fno-sanitize-recover=all", f"-I{TESTS / 'qsa_host'}"]
 
 
-def build(out: Path, qh: int, skt: int, probe: int, writer_src: Path | None = None) -> Path:
+def build(out: Path, qh: int, skt: int, probe: int, writer_src: Path | None = None, blocks: bool = False) -> Path:
     gxx = shutil.which("g++")
     if gxx is None:
         pytest.skip("no g++ on this host")
     out.mkdir(parents=True, exist_ok=True)
-    defs = [f"-DQSA_QH={qh}", f"-DQSA_SKT={skt}", f"-DQSA_ROWS={ROWS}", f"-DQSA_BLOCKS={T // 4}", f"-DQSA_PROBE={probe}"]
+    defs = [f"-DQSA_QH={qh}", f"-DQSA_SKT={skt}", f"-DQSA_ROWS={ROWS}", f"-DQSA_BLOCKS={T // 4}", f"-DQSA_PROBE={probe}",
+            f"-DQSA_IDX_BLOCKS={int(blocks)}"]
     units = [(TESTS / "slab_qsa_cb_harness.cpp", []), (TESTS / "slab_qsa_cb_reader.cpp", ["-DQSA_NOC_INDEX=1"]),
              (writer_src or TESTS / "slab_qsa_cb_writer.cpp", ["-DQSA_NOC_INDEX=0"])]
     objs = []
@@ -54,7 +58,12 @@ def build(out: Path, qh: int, skt: int, probe: int, writer_src: Path | None = No
 def walk(exe: Path, qh: int, skt: int, case: str, kvd: int = 2, scratch_short: int = 0, kv_extra: int = 0):
     P, real, blocks, stray = CASES[case]
     idx = Q.synthetic_indices(P, ROWS, real, blocks=blocks, seed=1, stray=stray)
-    cbs = SQ.QsaShape(rows=ROWS, allocated=T, qh=qh, skt=skt, kvd=kvd).cb_pages()
+    return walk_rows(exe, qh, skt, P, idx, kvd=kvd, scratch_short=scratch_short, kv_extra=kv_extra)
+
+
+def walk_rows(exe: Path, qh: int, skt: int, P: int, idx, kvd: int = 2, scratch_short: int = 0, kv_extra: int = 0, select: str = "rows"):
+    """One walk on given rows: index rows [ROWS, 2080], or block ids [ROWS, 512] for the blocks select (the exe built with blocks)."""
+    cbs = SQ.QsaShape(rows=ROWS, allocated=T, qh=qh, skt=skt, kvd=kvd, select=select).cb_pages()
     page, pages = cbs[SQ.CB["scratch"]]
     cbs[SQ.CB["scratch"]] = (page - scratch_short, pages)
     page, pages = cbs[SQ.CB["kv_rm"]]
@@ -69,6 +78,8 @@ def walk(exe: Path, qh: int, skt: int, case: str, kvd: int = 2, scratch_short: i
             res["ctrl"] = [int(v) for v in f[1:]]
         elif f and f[0] == "cb":
             res["cb"][int(f[1])] = (int(f[2]), int(f[3]))
+        elif f and f[0] == "hash":
+            res["hash"] = (f[2], f[4])
     res["ok"] = r.returncode == 0 and r.stdout.strip().endswith("ok")
     return res
 
@@ -132,3 +143,79 @@ def test_a_ring_that_is_not_whole_chunks_is_caught(tmp_path):
     exe = build(tmp_path / "ring", 6, 4, 0)
     bad = walk(exe, 6, 4, "far", kv_extra=32)
     assert bad["ok"] is False and "straddles" in bad["out"]
+
+
+# ---- the blocks select (docs/tt/prefill-rp3-qsa.md §8) ----------------------------------------------------------------------------------
+def block_ids(P: int, seed: int, stray: bool):
+    """Top-k-like block ids [ROWS, 512] for a slab at P: row j's first min(complete, 512) ids distinct complete blocks in random order
+    (all of them below 512), the rest junk the reader must not read (ids past the cache); `stray` puts ids past the cache among the
+    read ones of a few rows (the reader passes them over, as mark_row passes over their expanded ids)."""
+    g = torch.Generator().manual_seed(seed)
+    ids = torch.randint(T // 4, 1 << 20, (ROWS, S.TOPK), generator=g)
+    for j in range(ROWS):
+        complete = (P + j + 1) >> 2
+        n = min(complete, S.TOPK)
+        ids[j, :n] = torch.randperm(complete, generator=g)[:n]
+        if stray and j % 37 == 5 and n > 3:
+            ids[j, 2] = T // 4 + 3
+    return ids
+
+
+BLOCK_CASES = {"p0": (0, False), "mid": (1000, True), "far": (4096 - ROWS + 64, True)}   # far: complete >= 512 from row 0 on
+BLOCK_CONFIGS = [(6, 4), (3, 2)]
+
+
+@pytest.fixture(scope="module")
+def block_walks(tmp_path_factory):
+    root = tmp_path_factory.mktemp("qsa-cb-blocks")
+    jobs = [(qh, skt, blocks) for qh, skt in BLOCK_CONFIGS for blocks in (False, True)]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        exes = dict(zip(jobs, pool.map(lambda j: build(root / f"{j[0]}-{j[1]}-{int(j[2])}", j[0], j[1], 0, blocks=j[2]), jobs)))
+    out = {}
+    for case, (P, stray) in BLOCK_CASES.items():
+        ids = block_ids(P, seed=3, stray=stray)
+        rows = S.closed_form(ids, S.positions(P, ROWS))
+        for qh, skt in BLOCK_CONFIGS:
+            out[(qh, skt, case)] = (walk_rows(exes[(qh, skt, False)], qh, skt, P, rows),
+                                    walk_rows(exes[(qh, skt, True)], qh, skt, P, ids, select="blocks"))
+    return out
+
+
+@pytest.mark.parametrize("config", BLOCK_CONFIGS, ids=[f"{q}:{s}" for q, s in BLOCK_CONFIGS])
+@pytest.mark.parametrize("case", list(BLOCK_CASES))
+def test_the_blocks_select_feeds_the_compute_what_the_index_rows_do(block_walks, config, case):
+    rows, blocks = block_walks[(*config, case)]
+    assert rows["ok"], rows["out"][-500:] + rows["err"]
+    assert blocks["ok"], blocks["out"][-500:] + blocks["err"]
+    assert blocks["ctrl"] == rows["ctrl"] and blocks["cb"] == rows["cb"]
+    assert blocks["hash"] == rows["hash"]                 # the same gathered rows and mask tiles, in the same order
+    if case != "p0":                                      # real unions: more than one chunk an item (p0's 128 rows fit one 6:4 chunk)
+        assert sum(rows["ctrl"]) > len(rows["ctrl"])
+
+
+def test_the_blocks_select_scratch_is_its_own_layout(tmp_path):
+    """The blocks select's scratch (two 2 KB id rows and the position's 64 bytes) against tt/slab/qsa.py: 64 bytes less and the reader
+    writes into the guard page; the rows layout's size would not do either way (it is larger: no test needed)."""
+    exe = build(tmp_path / "b", 6, 4, 0, blocks=True)
+    P = 1000
+    ids = block_ids(P, seed=5, stray=False)
+    assert walk_rows(exe, 6, 4, P, ids, select="blocks")["ok"]
+    assert not walk_rows(exe, 6, 4, P, ids, select="blocks", scratch_short=64)["ok"]
+    sizes = {sel: SQ.QsaShape(rows=ROWS, allocated=T, select=sel).cb_pages()[SQ.CB["scratch"]][0] for sel in SQ.SELECTS}
+    assert sizes["rows"] - sizes["blocks"] == 2 * (SQ.IDX_CAP - SQ.TOPK) * 4 - SQ.POS_BYTES
+
+
+def test_the_walks_hash_sees_one_block_changed(tmp_path):
+    """Negative control: one row's one block id changed to a complete block no row of its tile picks (the tile's base unchanged: the
+    block is below every row's position) adds that block's keys: the gathered rows' hash changes."""
+    exe = build(tmp_path / "h", 6, 4, 0, blocks=True)
+    P = BLOCK_CASES["far"][0]                                              # 512 of about 1,010 complete blocks a row
+    ids = block_ids(P, seed=5, stray=False)
+    g = torch.Generator().manual_seed(9)
+    for j in range(32):                                                    # tile 0's rows: block 77 picked by none
+        perm = torch.randperm((P + j + 1) >> 2, generator=g)
+        ids[j] = perm[perm != 77][:S.TOPK]
+    base = walk_rows(exe, 6, 4, P, ids, select="blocks")
+    ids[5, 0] = 77
+    changed = walk_rows(exe, 6, 4, P, ids, select="blocks")
+    assert base["ok"] and changed["ok"] and changed["hash"][0] != base["hash"][0]

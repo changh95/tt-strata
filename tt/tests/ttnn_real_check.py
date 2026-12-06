@@ -81,6 +81,13 @@ def build_qsa(ttnn) -> tuple[list, list]:
                 built.append(f"qsa:{rows}:{where}")
             except Exception:                                       # noqa: BLE001
                 errors.append(f"qsa:{rows}:{where}: {traceback.format_exc(limit=3)}")
+        try:                                                        # the blocks select: the block ids and the position (DRAM)
+            q = SQ.SlabQsa(Mesh(ttnn), SQ.QsaShape(rows=rows, allocated=131072, select="blocks"))
+            pd = q.program(Buf(0x1000, l1), Buf(0x2000, dram), Buf(0x3000, dram), Buf(0x4000, dram), Buf(0x5000, dram))
+            assert type(pd).__name__ == "MeshProgramDescriptor"
+            built.append(f"qsa:{rows}:blocks")
+        except Exception:                                           # noqa: BLE001
+            errors.append(f"qsa:{rows}:blocks: {traceback.format_exc(limit=3)}")
     return built, errors
 
 

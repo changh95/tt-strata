@@ -18,7 +18,10 @@ shape) with all four heads:
   5. `chip` (default): the demo's expansion (shift, repeat_interleave, offsets, sentinel, keep, fill) on chip c's 512 rows, then one
      all_gather of the [512, 2080] index rows; `all`: one all_gather of the [512, 512] block ids, then the demo's expansion on every row.
 Every value is the demo's: the same op on the same bytes, so the index rows are the demo's bit for bit (the tap checks it,
-tt/slab/indexer_tap.py and slab_check indexer). The ops the demo runs per layer drop from 222 to about 30; the score all-gathers
+tt/slab/indexer_tap.py and slab_check indexer). With --prefill-indexer blocks (sparse_blocks, docs/tt/prefill-rp3-qsa.md §8) the
+selection is returned in the demo's compact form (SlabSparseBlocks, tt/patches/p1-slab-indexer 0002: the gathered block ids and the
+slab's kv_block_start, unexpanded), which the demo checks and passes to tt-strata's QSA kernel (tt/slab/qsa.py: it marks each row from
+them as from its expanded row); wherever that kernel is not the demo's QSA hook, the index rows as above. The ops the demo runs per layer drop from 222 to about 30; the score all-gathers
 (4 x 25 MB received a chip a layer) become two gathers of 1.5 and 12.8 MB.
 
 Programs that own device memory: the two all_gathers (global semaphores in L1_SMALL, ttnn/cpp/ttnn/operations/ccl/all_gather/device/
@@ -60,7 +63,7 @@ BIT_EQUAL = ("q512", "q32")      # the forms meant to equal the demo bit for bit
 FORM = "q512:kern"               # what the hook serves: one score call a head, the merge's reads and the expansion as kernels (step (b))
 FORM_ENV = "STRATA_INDEXER_FORM"  # an A/B's base, or a fallback: the hook serves this form instead (one of SERVING_FORMS)
 SERVING_FORMS = ("q512", "q32", "q512:kern", "q32:kern")   # the forms checked bit-equal to the demo's index rows (queue205, queue207)
-STATS = {"calls": 0, "forms": [], "fallbacks": 0, "form": FORM}
+STATS = {"calls": 0, "forms": [], "fallbacks": 0, "form": FORM, "compact": 0}
 _GATES: dict = {}                # (mesh id, rows, heads) -> (mesh, gate tensor): uploaded once, in an eager warm pass
 
 
@@ -114,6 +117,15 @@ def sparse_indices(attention, index_query, state, chunk, constants):
     return run(attention, index_query, state, chunk, constants, form=serving_form())
 
 
+def sparse_blocks(attention, index_query, state, chunk, constants):
+    """The hook of --prefill-indexer blocks (QWEN38_SLAB_INDEXER=slab.indexer:sparse_blocks): serving_form()'s selection in the demo's
+    compact form (SlabSparseBlocks: the gathered block ids, the slab's kv_block_start and rows; the demo checks it, passes it to its QSA
+    hook unchanged and releases the ids after the attention) when the demo's QSA hook is tt/slab/qsa.py's attention_rows, which reads
+    block ids (qsa.serves_blocks: and the tree has the form, tt/patches/p1-slab-indexer 0002); otherwise that form's index rows, exactly
+    as sparse_indices. A slab the chain leaves to the demo's selection (unsupported) gets the demo's index rows either way."""
+    return run(attention, index_query, state, chunk, constants, form=serving_form(), compact=True)
+
+
 def unsupported(attention, rows: int) -> str | None:
     """Why the demo's own selection must run instead (None: this chain takes the slab)."""
     if blocks_of_slab(rows) is None:
@@ -123,14 +135,19 @@ def unsupported(attention, rows: int) -> str | None:
     return None
 
 
-def run(attention, index_query, state, chunk, constants, form: str = FORM, keep=None):
+def run(attention, index_query, state, chunk, constants, form: str = FORM, keep=None, compact: bool = False):
     """The slab's index rows by query rows across the chips (module docstring). `keep(name, tensor)`, when given, sees the chip's masked
-    scores ("masked", [1, 1, 512, blocks] bf16) before they are freed (tt/slab/indexer_tap.py copies them)."""
+    scores ("masked", [1, 1, 512, blocks] bf16) before they are freed (tt/slab/indexer_tap.py copies them). `compact`: the demo's
+    compact selection instead of the form's expansion where tt-strata's QSA kernel reads it (sparse_blocks; the form's score and merge
+    as given), the index rows elsewhere."""
     import ttnn
     Q = demo_qsa()
     if ttnn.graph.is_graph_capture_active():
         raise RuntimeError("slab.indexer under a graph capture: its gate tensors would not be real")
     score, expand = parse_form(form)
+    if compact:
+        from slab import qsa as SQ
+        compact = SQ.serves_blocks(Q)
     rows = int(constants.rows)
     if unsupported(attention, rows):
         STATS["fallbacks"] += 1
@@ -173,7 +190,9 @@ def run(attention, index_query, state, chunk, constants, form: str = FORM, keep=
         keep("masked", masked)
     ids = ttnn.experimental.topk_large_indices(masked, k=TOPK)                                  # [1, 1, 512, 512] UINT32 ROW_MAJOR
     ttnn.deallocate(masked)
-    if expand == "chip":
+    if compact:
+        out = compact_ids(ttnn, Q, ids, chunk, nb, rows, dram)
+    elif expand == "chip":
         out = expand_chip(ttnn, ids, chunk, constants, nb, rows, dram)
     elif expand == "all":
         out = expand_all(ttnn, ids, chunk, constants, nb, rows, dram)
@@ -189,6 +208,17 @@ def run(attention, index_query, state, chunk, constants, form: str = FORM, keep=
     if rows not in STATS["forms"]:
         STATS["forms"] = sorted({*STATS["forms"], rows})
     return out
+
+
+def compact_ids(ttnn, Q, ids, chunk, nb: int, rows: int, dram):
+    """The compact selection (the demo's SlabSparseBlocks, tt/patches/p1-slab-indexer 0002): the chips' top-k block ids gathered as kern
+    gathers them ([1, 1, >= rows, 512], rows [0, rows) the slab's), the slab's kv_block_start (the chunk's own tensor) and rows. The
+    ids are this call's; the demo releases them after the attention (forward_chunk_generic), as it releases the index rows."""
+    ids_all = ids if nb == 1 else ttnn.all_gather(ids, dim=2, cluster_axis=TP_AXIS, memory_config=dram)   # [b(0), b(1 mod nb) ..]
+    if ids_all is not ids:
+        ttnn.deallocate(ids)
+    STATS["compact"] += 1
+    return Q.SlabSparseBlocks(ids=ids_all, kv_block_start=chunk.kv_block_start, rows=rows)
 
 
 def chip_rows(ttnn, t, nb: int, dram):

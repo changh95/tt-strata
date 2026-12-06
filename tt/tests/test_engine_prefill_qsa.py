@@ -1,5 +1,6 @@
 """The engine's `--prefill-qsa slab` (P1 RP3a step (c), docs/tt/prefill-rp3-qsa.md): the switch, what it sets before ttnn is imported and
-what it refuses, its INFO pairs, and the run-config generator's records for it (with and without the slab MoE). Device-free."""
+what it refuses, its INFO pairs, and the run-config generator's records for it (with and without the slab MoE); and the refusal of
+`--prefill-indexer blocks` (docs/tt/prefill-rp3-qsa.md §8) wherever the QSA hook is not ours. Device-free."""
 import argparse
 import json
 import sys
@@ -78,6 +79,74 @@ def test_the_demo_environment_applies_it_next_to_the_slab_moe(tmp_path, monkeypa
         sys.path[:] = saved
 
 
+def both_hooks_tree(tmp_path, compact=True, name="both"):
+    """A demo tree with both hooks (tt/patches/p1-slab-qsa, p1-slab-indexer 0001) and, with `compact`, the compact selection (0002)."""
+    qsa_py = tmp_path / name / E.DEMO_QSA_PY
+    qsa_py.parent.mkdir(parents=True)
+    qsa_py.write_text("def slab_qsa_hook(environ):\n    pass\n\n\ndef slab_indexer_hook(environ):\n    pass\n"
+                      + ("\n\nclass SlabSparseBlocks:\n    pass\n" if compact else ""))
+    return tmp_path / name
+
+
+def test_the_blocks_selection_is_refused_unless_the_qsa_hook_is_ours(tmp_path):
+    """--prefill-indexer blocks gives the selection as block ids (the demo's compact form, tt/patches/p1-slab-indexer 0002), which only
+    tt-strata's QSA kernel reads: the engine refuses it at start-up with any other QSA path (the demo's sparse_sdpa, slab_check's tap,
+    another function) and on a tree without the compact form."""
+    tree = both_hooks_tree(tmp_path)
+
+    def ns(qsa):
+        return argparse.Namespace(prefill_slab=2048, prefill_qsa=qsa, prefill_indexer="blocks")
+    ours = {"QWEN38_SLAB_QSA": "slab.qsa:attention_rows"}
+    with pytest.raises(SystemExit, match="--prefill-qsa slab"):                      # the demo's QSA
+        E.apply_slab_indexer_env({}, ns("demo"), tree)
+    with pytest.raises(SystemExit, match="--prefill-qsa slab"):                      # ours asked, the environment names the tap
+        E.apply_slab_indexer_env({"QWEN38_SLAB_QSA": "slab.qsa_tap:attention_rows"}, ns("slab"), tree)
+    with pytest.raises(SystemExit, match="--prefill-qsa slab"):                      # ours asked but not applied
+        E.apply_slab_indexer_env({}, ns("slab"), tree)
+    with pytest.raises(SystemExit, match="--prefill-qsa slab"):                      # the variable set by hand, the switch off
+        E.apply_slab_indexer_env(dict(ours), ns("demo"), tree)
+    env = dict(ours)
+    E.apply_slab_indexer_env(env, ns("slab"), tree)
+    assert env == {**ours, "QWEN38_SLAB_INDEXER": "slab.indexer:sparse_blocks"}
+    with pytest.raises(SystemExit, match="already holds"):                           # an environment naming the index rows' hook
+        E.apply_slab_indexer_env({**ours, "QWEN38_SLAB_INDEXER": "slab.indexer:sparse_indices"}, ns("slab"), tree)
+    with pytest.raises(SystemExit, match="0002"):                                    # the hooks, but no compact form in the tree
+        E.apply_slab_indexer_env(dict(ours), ns("slab"), both_hooks_tree(tmp_path, compact=False, name="no0002"))
+    env = dict(ours)                                                                  # slab (index rows) needs no QSA of ours
+    E.apply_slab_indexer_env(env, argparse.Namespace(prefill_slab=2048, prefill_qsa="demo", prefill_indexer="slab"), tree)
+    assert env["QWEN38_SLAB_INDEXER"] == "slab.indexer:sparse_indices"
+
+
+def test_the_demo_environment_applies_our_qsa_before_the_blocks_selection(tmp_path, monkeypatch):
+    """demo_environment applies --prefill-qsa first, so the selection's check sees the QSA hook it set; without it the engine stops."""
+    tree = both_hooks_tree(tmp_path)
+    env: dict = {}
+    monkeypatch.setattr(E.os, "environ", env)
+    monkeypatch.delitem(sys.modules, "ttnn", raising=False)
+    real_qsa, real_indexer = E.apply_slab_qsa_env, E.apply_slab_indexer_env
+    monkeypatch.setattr(E, "apply_slab_qsa_env", lambda environ, ns, t: real_qsa(environ, ns, tree))
+    monkeypatch.setattr(E, "apply_slab_indexer_env", lambda environ, ns, t: real_indexer(environ, ns, tree))
+    saved = list(sys.path)
+    try:
+        base = dict(hardware_profile="tt-quietbox-2", cache_root=str(tmp_path), mesh_descriptor=None, decode="demo", prefill_slab=2048)
+        E.demo_environment(argparse.Namespace(**base, prefill_qsa="slab", prefill_indexer="blocks"))
+        assert env["QWEN38_SLAB_QSA"] == "slab.qsa:attention_rows" and env["QWEN38_SLAB_INDEXER"] == "slab.indexer:sparse_blocks"
+        env.clear()
+        with pytest.raises(SystemExit, match="--prefill-qsa slab"):
+            E.demo_environment(argparse.Namespace(**base, prefill_qsa="demo", prefill_indexer="blocks"))
+        assert "QWEN38_SLAB_INDEXER" not in env
+    finally:
+        sys.path[:] = saved
+
+
+def test_the_run_config_refuses_the_blocks_selection_without_our_qsa():
+    a = M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048,1024,512", prefill_qsa="slab", prefill_indexer="blocks")["args"]
+    assert a[a.index("--prefill-indexer") + 1] == "blocks" and a[a.index("--prefill-qsa") + 1] == "slab"
+    with pytest.raises(SystemExit, match="--prefill-qsa slab"):
+        M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048,1024,512", prefill_indexer="blocks")
+    assert "--prefill-indexer" not in M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache")["args"]
+
+
 def test_the_info_pairs():
     assert D.prefill_qsa_info({}, {}) == {"prefill_qsa": "demo"}
     slab = types.SimpleNamespace(STATS={"calls": 156, "forms": [512, 1024, 2048], "l1_queries": 156})
@@ -85,6 +154,8 @@ def test_the_info_pairs():
         "prefill_qsa": "slab.qsa:attention_rows", "prefill_qsa_calls": "156", "prefill_qsa_forms": "512/1024/2048",
         "prefill_qsa_l1_queries": "156"}
     assert D.prefill_qsa_info({"QWEN38_SLAB_QSA": "slab.qsa_tap:attention_rows"}, {}) == {"prefill_qsa": "slab.qsa_tap:attention_rows"}
+    slab.STATS["blocks"] = 156                                                        # --prefill-indexer blocks: the calls on block ids
+    assert D.prefill_qsa_info({"QWEN38_SLAB_QSA": "slab.qsa:attention_rows"}, {"slab.qsa": slab})["prefill_qsa_blocks"] == "156"
 
 
 def test_the_run_config_passes_it_through():

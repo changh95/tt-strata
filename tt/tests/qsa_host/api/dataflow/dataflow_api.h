@@ -21,9 +21,12 @@
 constexpr uint8_t noc_index = QSA_NOC_INDEX;
 constexpr uint32_t write_cmd_buf = 0;
 
+#ifndef QSA_IDX_BLOCKS
+#define QSA_IDX_BLOCKS 0                               // the reader's select: 0 index rows, 1 block ids and the position
+#endif
 constexpr std::pair<std::string_view, uint32_t> kQsaNamedArgs[] = {
     {"QH", QSA_QH}, {"DHt", 8}, {"vDHt", 8}, {"groups", 6 / QSA_QH}, {"rows", QSA_ROWS}, {"idx_cap", 2080},
-    {"blocks", QSA_BLOCKS}, {"Skt", QSA_SKT}, {"probe", QSA_PROBE}, {"q_dram", 1}, {"idx_dram", 1}};
+    {"idx_blocks", QSA_IDX_BLOCKS}, {"blocks", QSA_BLOCKS}, {"Skt", QSA_SKT}, {"probe", QSA_PROBE}, {"q_dram", 1}, {"idx_dram", 1}};
 constexpr uint32_t get_named_compile_time_arg_val(std::string_view name) {
     for (const auto& kv : kQsaNamedArgs) {
         if (kv.first == name) {

@@ -237,3 +237,83 @@ def test_the_union_tile_flash_equals_the_per_row_oracle(dtype):
         assert bool(torch.isfinite(got).all())
         tol = 1e-12 if dtype == torch.float64 else 2e-5
         assert float((got - want).abs().max()) < tol
+
+
+# ---- the blocks select's marker (docs/tt/prefill-rp3-qsa.md §8) ----------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def blocks_harness(tmp_path_factory):
+    gxx = shutil.which("g++")
+    if gxx is None:
+        pytest.skip("no g++ on this host")
+    exe = tmp_path_factory.mktemp("qsa-blocks") / "harness"
+    for flags in (["-O1", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"], ["-O2"]):
+        r = subprocess.run([gxx, "-std=c++17", "-Wall", "-Werror", *flags, "-o", str(exe), str(TT / "tests" / "slab_qsa_blocks_harness.cpp")],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            return exe
+    raise RuntimeError(r.stderr)
+
+
+def run_blocks(exe, ids, P: int, limit: int):
+    from slab import indexer_stats as S
+    rows = ids.shape[0]
+    expanded = S.closed_form(ids, S.positions(P, rows))
+    lines = [f"{rows} {limit} {P}"] + [" ".join(map(str, row.tolist())) for row in ids] + [" ".join(map(str, row.tolist())) for row in expanded]
+    out = subprocess.run([str(exe)], input="\n".join(lines) + "\n", capture_output=True, text=True, check=True).stdout
+    tops, tiles, clear = [], [], None
+    for line in out.splitlines():
+        f = line.split()
+        if f[0] == "top":
+            tops.append((int(f[2]), int(f[3])))
+        elif f[0] == "tile":
+            same, nset, la, ha, lb, hb, ba, bb = (int(v) for v in f[3:])
+            tiles.append({"same": same == 1, "set": nset, "range": ((la, ha), (lb, hb)), "base": (ba, bb)})
+        elif f[0] == "clear":
+            clear = f[1] == "ok"
+    return tops, tiles, clear
+
+
+def topk_like(P: int, rows: int, seed: int, junk_hi: int = 1 << 24):
+    """Block ids as the top-k leaves them: row j's first min(complete, 512) distinct complete blocks in score order (random), the rest
+    whatever the masked blocks were (junk here: never read)."""
+    from slab import indexer_stats as S
+    g = torch.Generator().manual_seed(seed)
+    ids = torch.randint(0, junk_hi, (rows, S.TOPK), generator=g)
+    for j in range(rows):
+        complete = (P + j + 1) >> 2
+        n = min(complete, S.TOPK)
+        ids[j, :n] = torch.randperm(max(complete, 1), generator=g)[:n]
+    return ids
+
+
+# P: every residue mod 4 and mod 32 at small positions, complete crossing 512 (p 2047), and far; the limit: everything inside, the own
+# blocks inside but some selected blocks past it, and the own blocks of the last rows past it (a cache shorter than the slab)
+@pytest.mark.parametrize("P", [0, 1, 2, 3, 5, 31, 2016, 2045, 4093, 30000])
+@pytest.mark.parametrize("cut", ["inside", "selected_past", "own_past"])
+def test_mark_blocks_equals_mark_row_on_the_expanded_rows(blocks_harness, P, cut):
+    rows = 64
+    ids = topk_like(P, rows, seed=P + len(cut))
+    end = P + rows                                                       # tokens 0 .. P + 63
+    limit = {"inside": (end + 3) // 4 * 4 + 64, "selected_past": max(4, (P // 2) // 4 * 4), "own_past": (P + 40) // 4 * 4}[cut]
+    tops, tiles, clear = run_blocks(blocks_harness, ids, P, limit)
+    assert clear and len(tops) == rows and len(tiles) == rows // 32
+    assert all(a == b for a, b in tops), [(j, a, b) for j, (a, b) in enumerate(tops) if a != b][:4]
+    for t in tiles:
+        assert t["same"] and t["range"][0] == t["range"][1] and t["base"][0] == t["base"][1], t
+    if cut == "inside":
+        assert all(t["set"] > 0 for t in tiles)
+        assert [t["base"][0] for t in tiles] == [P, P + 32]               # every row's own token in its list: the tile's base exact
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_mark_blocks_equals_mark_row_on_any_ids(blocks_harness, seed):
+    """Not only top-k-like ids: repeats, the own block itself among the picks, ids past the cache, zeros. The two markers still agree
+    (the ids stay below 2^30, as the top-k's indices into the scored blocks do: 4 b does not wrap)."""
+    g = torch.Generator().manual_seed(200 + seed)
+    P, rows = int(torch.randint(0, 9000, (1,), generator=g)), 96
+    limit = int(torch.randint(1, (P + rows) // 4 + 40, (1,), generator=g)) * 4
+    ids = torch.randint(0, (P + rows) // 4 + 80, (rows, 512), generator=g)
+    ids[::7, :8] = ((P + torch.arange(0, rows, 7)) >> 2)[:, None]         # the own block picked, repeated
+    tops, tiles, clear = run_blocks(blocks_harness, ids, P, limit)
+    assert clear and all(a == b for a, b in tops)
+    assert all(t["same"] and t["range"][0] == t["range"][1] and t["base"][0] == t["base"][1] for t in tiles)

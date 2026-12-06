@@ -16,10 +16,15 @@
 // probe (timing only, slab_check qsa-synthetic --qsa-probes; 0 everywhere else): bit 1 no K/V gather, bit 8 one chunk per item after
 // the whole union build, bit 16 no marking (the index rows read, the union left empty: one masked chunk). The writer's bit 2 and the
 // compute's bit 4 are in qsa_writer.cpp and qsa_compute.cpp. The values are then wrong.
-// Named compile-time args: QH, DHt, groups (6 / QH), rows (the slab's), idx_cap (the index row's ids), blocks (the allocated context
-// / 4), Skt, probe, q_dram and idx_dram (1: the query / the index rows are DRAM interleaved; 0: L1 interleaved, as the demo hands the
-// query over for slabs up to 2048 rows: models/demos/blackhole/qwen36/tt/attention/rope_tp.py:351-359, tp_common.py:46-51). Common runtime args: 0 the query, 1 the indices, 2 the cache. Runtime args: 0 the item count, then the items
-// (t * groups + g).
+// idx_blocks 1 (the `blocks` select, docs/tt/prefill-rp3-qsa.md §8): the rows come as the selection's top-k block ids ([>= rows, 512]
+// UINT32, a 2 KB page a row; tt/slab/indexer.py hands them over unexpanded) with the slab's position P (chunk.kv_block_start, UINT32
+// [1, 1, 1, 1] in DRAM, read once): row r of tile t, at position P + 32 t + r, is marked by mark_blocks, the same words and tops
+// mark_row takes from the row's expanded 2,080 ids, so everything after the marking is unchanged.
+// Named compile-time args: QH, DHt, groups (6 / QH), rows (the slab's), idx_cap (the index row's ids), idx_blocks (0: index rows; 1:
+// block ids and the position), blocks (the allocated context / 4), Skt, probe, q_dram and idx_dram (1: the query / the index rows are
+// DRAM interleaved; 0: L1 interleaved, as the demo hands the query over for slabs up to 2048 rows:
+// models/demos/blackhole/qwen36/tt/attention/rope_tp.py:351-359, tp_common.py:46-51). Common runtime args: 0 the query, 1 the indices
+// (or the block ids), 2 the cache, 3 (idx_blocks only) the position. Runtime args: 0 the item count, then the items (t * groups + g).
 #include "api/dataflow/dataflow_api.h"
 #include "qsa_cbs.hpp"
 #include "qsa_read.hpp"
@@ -37,38 +42,50 @@ constexpr uint32_t Skt = get_named_compile_time_arg_val("Skt");
 constexpr uint32_t probe = get_named_compile_time_arg_val("probe");
 constexpr bool q_dram = get_named_compile_time_arg_val("q_dram") != 0;
 constexpr bool idx_dram = get_named_compile_time_arg_val("idx_dram") != 0;
+constexpr bool kBlocks = get_named_compile_time_arg_val("idx_blocks") != 0;
 constexpr bool kGather = (probe & 1) == 0, kOneChunk = (probe & 8) != 0, kMark = (probe & 16) == 0;
 constexpr uint32_t kChunk = Skt * 32;
 constexpr uint32_t kRowBytes = 1024;                          // a cache row: [V(256) | K(256)] bf16
 constexpr uint32_t kTileBytes = 2048;
 constexpr uint32_t row_tiles = rows / 32;
-// the scratch CB: the block words, two index rows (the next one is read while the current one is marked), the tile rows' largest ids,
-// the chunk's keys and columns. The index rows are DRAM reads' destinations: 64-byte aligned
+constexpr uint32_t kTopk = 512;                               // a block-id row's ids (tt/slab/indexer.py TOPK, the demo's BLOCK_TOPK)
+constexpr uint32_t row_ids = kBlocks ? kTopk : idx_cap;       // the ids of one row as read: block ids or index rows
+// the scratch CB: the block words, two index rows (the next one is read while the current one is marked; block-id rows for
+// idx_blocks), the position's 64-byte DRAM unit (idx_blocks only), the tile rows' largest ids, the chunk's keys and columns. The index
+// rows and the position are DRAM reads' destinations: 64-byte aligned
 // (NOC_DRAM_READ_ALIGNMENT_BYTES, tt_metal/hw/inc/internal/tt-1xx/blackhole/noc/noc_parameters.h:379; the CB itself is,
 // tt_metal/impl/program/program.cpp:2471-2477 allocating CBs at the DRAM alignment). tt/slab/qsa.py sizes it the same.
 constexpr uint32_t kDramAlign = 64;
+constexpr uint32_t kPosBytes = kBlocks ? kDramAlign : 0;      // a [1, 1, 1, 1] page is read whole at the DRAM grain (idx_expand.cpp)
 constexpr uint32_t S_WORDS = 0, S_ROW = (S_WORDS + blocks * 4 + kDramAlign - 1) / kDramAlign * kDramAlign,
-                   S_TOPS = S_ROW + 2 * idx_cap * 4, S_KEYS = S_TOPS + 32 * 4, S_COLS = S_KEYS + kChunk * 4,
-                   S_END = S_COLS + kChunk * 4;
-static_assert((idx_cap * 4) % kDramAlign == 0, "an index row is a whole number of 64-byte units (its DRAM page)");
+                   S_POS = S_ROW + 2 * row_ids * 4, S_TOPS = S_POS + kPosBytes, S_KEYS = S_TOPS + 32 * 4,
+                   S_COLS = S_KEYS + kChunk * 4, S_END = S_COLS + kChunk * 4;
+static_assert((row_ids * 4) % kDramAlign == 0, "an index row is a whole number of 64-byte units (its DRAM page)");
 using G = GroupReads<Skt>;
 
 void kernel_main() {
     // DRAM or L1 interleaved pages (InterleavedAddrGen<DRAM>, tt_metal/hw/inc/internal/dataflow/dataflow_api_addrgen.h:281-303)
     const InterleavedAddrGen<q_dram> q{.bank_base_address = get_common_arg_val<uint32_t>(0), .page_size = kTileBytes};
-    const InterleavedAddrGen<idx_dram> idx{.bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = idx_cap * 4};
+    const InterleavedAddrGen<idx_dram> idx{.bank_base_address = get_common_arg_val<uint32_t>(1), .page_size = row_ids * 4};
     const InterleavedAddrGen<true> kv{.bank_base_address = get_common_arg_val<uint32_t>(2), .page_size = kRowBytes};
     const uint32_t items = get_arg_val<uint32_t>(0);
 
     cb_reserve_back(cb_scratch, 1);
     const uint32_t base_l1 = get_write_ptr(cb_scratch);
     uint32_t* words = reinterpret_cast<uint32_t*>(base_l1 + S_WORDS);
-    const uint32_t row_l1[2] = {base_l1 + S_ROW, base_l1 + S_ROW + idx_cap * 4};
+    const uint32_t row_l1[2] = {base_l1 + S_ROW, base_l1 + S_ROW + row_ids * 4};
     uint32_t* tops = reinterpret_cast<uint32_t*>(base_l1 + S_TOPS);
     uint32_t* keys = reinterpret_cast<uint32_t*>(base_l1 + S_KEYS);
     uint32_t* cols = reinterpret_cast<uint32_t*>(base_l1 + S_COLS);
     for (uint32_t b = 0; b < blocks; b++) {
         words[b] = 0;
+    }
+    uint32_t P = 0;                                           // the slab's position (idx_blocks): row j is at P + j
+    if constexpr (kBlocks) {
+        const InterleavedAddrGen<true> pos{.bank_base_address = get_common_arg_val<uint32_t>(3), .page_size = kDramAlign};
+        noc_async_read(pos.get_noc_addr(0), base_l1 + S_POS, kDramAlign);
+        noc_async_read_barrier();
+        P = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base_l1 + S_POS)[0];
     }
     G::begin();
 
@@ -79,13 +96,16 @@ void kernel_main() {
         // the union: the tile's rows into the block words, row r + 1 in flight while row r is marked (one read outstanding: the
         // plain barrier on the reader's own NOC, which also refreshes the RISC-V's view of L1, dataflow_api.h:1921-1932)
         Range rg{0xFFFFFFFFu, 0};
-        noc_async_read(idx.get_noc_addr(t * 32), row_l1[0], idx_cap * 4);
+        noc_async_read(idx.get_noc_addr(t * 32), row_l1[0], row_ids * 4);
         noc_async_read_barrier();
         for (uint32_t r = 0; r < 32; r++) {
             if (r + 1 < 32) {
-                noc_async_read(idx.get_noc_addr(t * 32 + r + 1), row_l1[(r + 1) & 1], idx_cap * 4);
+                noc_async_read(idx.get_noc_addr(t * 32 + r + 1), row_l1[(r + 1) & 1], row_ids * 4);
             }
-            if constexpr (kMark) {
+            if constexpr (kMark && kBlocks) {
+                mark_blocks(reinterpret_cast<const uint32_t*>(row_l1[r & 1]), kTopk, P + t * 32 + r, blocks * kCompress, r, words, rg,
+                            tops[r]);
+            } else if constexpr (kMark) {
                 mark_row(reinterpret_cast<const uint32_t*>(row_l1[r & 1]), idx_cap, blocks * kCompress, r, words, rg, tops[r]);
             } else {
                 tops[r] = 0;

@@ -99,7 +99,8 @@ def prefill_moe_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
 
 def prefill_qsa_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     """INFO pairs of the prefill slabs' QSA attention: `prefill_qsa` = the QWEN38_SLAB_QSA function or "demo"; with tt-strata's union-tile
-    kernel also its calls so far (0 would mean the hook never ran) and the slab forms it built (tt/slab/qsa.py STATS)."""
+    kernel also its calls so far (0 would mean the hook never ran), the slab forms it built, and the calls that read block ids (the
+    blocks select, --prefill-indexer blocks; tt/slab/qsa.py STATS)."""
     entry = environ.get("QWEN38_SLAB_QSA") or "demo"
     out = {"prefill_qsa": entry}
     slab = modules.get("slab.qsa")
@@ -107,6 +108,8 @@ def prefill_qsa_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
         out["prefill_qsa_calls"] = str(slab.STATS["calls"])
         out["prefill_qsa_forms"] = "/".join(str(r) for r in slab.STATS["forms"]) or "none"
         out["prefill_qsa_l1_queries"] = str(slab.STATS.get("l1_queries", 0))
+        if "blocks" in slab.STATS:
+            out["prefill_qsa_blocks"] = str(slab.STATS["blocks"])
     return out
 
 
@@ -142,8 +145,9 @@ def prefill_gr_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
 
 def prefill_indexer_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
     """INFO pairs of the prefill slabs' QSA block selection: `prefill_indexer` = the QWEN38_SLAB_INDEXER function or "demo"; with
-    tt-strata's also the calls so far (0 would mean the hook never ran), the slab forms it took, its form (tt/slab/indexer.py FORM) and
-    the slabs it left to the demo's own selection (tt/slab/indexer.py STATS)."""
+    tt-strata's also the calls so far (0 would mean the hook never ran), the slab forms it took, its form (tt/slab/indexer.py FORM),
+    the slabs it left to the demo's own selection, and the selections returned in the compact form (block ids, sparse_blocks;
+    tt/slab/indexer.py STATS)."""
     entry = environ.get("QWEN38_SLAB_INDEXER") or "demo"
     out = {"prefill_indexer": entry}
     slab = modules.get("slab.indexer")
@@ -152,6 +156,8 @@ def prefill_indexer_info(environ=os.environ, modules=sys.modules) -> dict[str, s
         out["prefill_indexer_forms"] = "/".join(str(r) for r in slab.STATS["forms"]) or "none"
         out["prefill_indexer_form"] = str(slab.STATS.get("form", ""))
         out["prefill_indexer_fallbacks"] = str(slab.STATS.get("fallbacks", 0))
+        if "compact" in slab.STATS:
+            out["prefill_indexer_compact"] = str(slab.STATS["compact"])
     return out
 
 

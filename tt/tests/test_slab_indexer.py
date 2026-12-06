@@ -343,6 +343,71 @@ def test_a_split_by_256_rows_would_change_the_tie_order(mesh):
     assert not torch.equal(a, b[:4])
 
 
+@dataclasses.dataclass(frozen=True)
+class SlabSparseBlocks:
+    """The demo's compact selection (ttnn/qsa.py, tt/patches/p1-slab-indexer 0002)."""
+    ids: object
+    kv_block_start: object
+    rows: int
+
+
+@pytest.fixture
+def blocks(mesh, monkeypatch):
+    """The compact selection on the stand-in mesh: the demo's tree has the form and its QSA hook is tt/slab/qsa.py's attention_rows."""
+    from slab import qsa as SQ
+    monkeypatch.setattr(IX, "STATS", {**IX.STATS, "compact": 0, "calls": 0, "forms": []})
+    Q = IX.demo_qsa()
+    Q.SlabSparseBlocks = SlabSparseBlocks
+    Q.slab_qsa_hook = lambda: SQ.attention_rows
+    return SimpleNamespace(SQ=SQ, Q=Q)
+
+
+@pytest.mark.parametrize("rows, P", [(2048, 512), (1024, 1536), (512, 2048)])
+@pytest.mark.parametrize("form", ["q512", "q512:kern", "q32"])
+def test_the_compact_selection_holds_ids_whose_expansion_is_the_demos_rows(mesh, blocks, rows, P, form, monkeypatch):
+    """sparse_blocks with our QSA hook: the demo's compact form, its gathered block ids (rows [0, rows) the slab's: their closed form
+    is the demo's rows on every chip) and the slab's own kv_block_start; no expansion; nothing left alive but the ids, which the demo
+    releases after the attention."""
+    monkeypatch.setattr(IX, "FORM", form)
+    case = slab_case(rows, P, blocks=1024, seed=rows + P + 7)
+    want = demo_rows(case)
+    made_before = set(map(id, MT.made))
+    out = IX.sparse_blocks(case.attention, case.iq, case.state, case.chunk, case.constants)
+    assert isinstance(out, SlabSparseBlocks) and out.rows == rows and out.kv_block_start is case.chunk.kv_block_start
+    assert out.ids.shape[:2] == (1, 1) and out.ids.shape[2] >= rows and out.ids.shape[3] == 512 and out.ids.dtype == "u32"
+    for c in range(CHIPS):
+        assert torch.equal(XS.closed_form(out.ids.chip(c)[0, 0, :rows], XS.positions(P, rows)), want), f"chip {c}"
+    assert IX.STATS["compact"] == 1 and IX.STATS["calls"] == 1 and set(mesh.topk_rows) == {512}
+    leaked = [t for t in MT.made if id(t) not in made_before and t.alive and t is not out.ids
+              and not any(t is v for _, v in IX._GATES.values())]
+    assert leaked == [], f"{len(leaked)} intermediate tensors not freed"
+
+
+def test_without_our_qsa_hook_the_blocks_switch_gives_the_index_rows(mesh, blocks):
+    """Any other QSA path (the demo's sparse_sdpa, slab_check's tap, a tree without the compact form) reads token ids: sparse_blocks
+    then returns FORM's index rows, exactly as sparse_indices."""
+    case = slab_case(2048, 512, blocks=1024, seed=1)
+    want = demo_rows(case)
+    for hook, form in ((lambda: None, SlabSparseBlocks), (lambda: (lambda *a: None), SlabSparseBlocks),
+                       (lambda: blocks.SQ.attention_rows, None)):
+        blocks.Q.slab_qsa_hook = hook
+        if form is None:
+            del blocks.Q.SlabSparseBlocks
+        out = IX.sparse_blocks(case.attention, case.iq, case.state, case.chunk, case.constants)
+        assert not isinstance(out, SlabSparseBlocks) and out.shape == (1, 1, 2048, 2080)
+        assert all(torch.equal(out.chip(c)[0, 0], want) for c in range(CHIPS))
+    del blocks.Q.slab_qsa_hook                                           # a demo tree without the QSA hook
+    assert IX.sparse_blocks(case.attention, case.iq, case.state, case.chunk, case.constants).shape == (1, 1, 2048, 2080)
+    assert IX.STATS["compact"] == 0
+
+
+def test_a_slab_the_chain_does_not_take_gets_the_demos_rows_either_way(mesh, blocks):
+    case = slab_case(1536, 0, blocks=1024)
+    case.attention._sparse_indices_slab_demo = lambda *a: "demo rows"
+    assert IX.sparse_blocks(case.attention, case.iq, case.state, case.chunk, case.constants) == "demo rows"
+    assert IX.STATS["compact"] == 0
+
+
 def test_the_h4_form_sums_the_heads_in_one_call(mesh):
     case = slab_case(2048, 512, blocks=1024, seed=3)
     out = IX.run(case.attention, case.iq, case.state, case.chunk, case.constants, form="h4")
@@ -665,6 +730,12 @@ def test_the_engine_switch_sets_the_hook_and_refuses_what_it_must(tmp_path):
     with pytest.raises(SystemExit, match="already holds"):
         E.apply_slab_indexer_env({"QWEN38_SLAB_INDEXER": "slab.indexer_tap:sparse_indices"}, argparse.Namespace(prefill_slab=2048),
                                  tmp_path / "tree")
+    # blocks: sparse_blocks, with our QSA hook and the compact form only (tt/tests/test_engine_prefill_qsa.py checks the refusals)
+    assert E.build_parser().parse_args(["--serve", "--prefill-indexer", "blocks"]).prefill_indexer == "blocks"
+    py.write_text("def slab_indexer_hook(environ):\n    pass\n\n\nclass SlabSparseBlocks:\n    pass\n")
+    env = {"QWEN38_SLAB_QSA": "slab.qsa:attention_rows"}
+    E.apply_slab_indexer_env(env, argparse.Namespace(prefill_slab=2048, prefill_qsa="slab", prefill_indexer="blocks"), tmp_path / "tree")
+    assert env["QWEN38_SLAB_INDEXER"] == "slab.indexer:sparse_blocks"
 
 
 def test_the_engine_reports_the_selection():
@@ -675,6 +746,9 @@ def test_the_engine_reports_the_selection():
     got = D.prefill_indexer_info({"QWEN38_SLAB_INDEXER": "slab.indexer:sparse_indices"}, {"slab.indexer": stats})
     assert got == {"prefill_indexer": "slab.indexer:sparse_indices", "prefill_indexer_calls": "39", "prefill_indexer_forms": "512/1024/2048",
                    "prefill_indexer_form": "q512", "prefill_indexer_fallbacks": "0"}
+    stats.STATS["compact"] = 39
+    got = D.prefill_indexer_info({"QWEN38_SLAB_INDEXER": "slab.indexer:sparse_blocks"}, {"slab.indexer": stats})
+    assert got["prefill_indexer"] == "slab.indexer:sparse_blocks" and got["prefill_indexer_compact"] == "39"
 
 
 def test_the_run_config_writes_the_switch_and_keeps_the_records(tmp_path):
@@ -688,6 +762,11 @@ def test_the_run_config_writes_the_switch_and_keeps_the_records(tmp_path):
     assert on["args"] == off["args"] + ["--prefill-indexer", "slab"]
     with pytest.raises(SystemExit, match="--prefill-slab"):
         M.build(**dict(base, prefill_slab=None), prefill_indexer="slab")
+    # blocks: written as given, with our QSA only (the engine would refuse it otherwise)
+    blk = M.build(**base, prefill_qsa="slab", prefill_indexer="blocks")
+    assert blk["args"][-2:] == ["--prefill-indexer", "blocks"] and blk["args"][blk["args"].index("--prefill-qsa") + 1] == "slab"
+    with pytest.raises(SystemExit, match="--prefill-qsa slab"):
+        M.build(**base, prefill_indexer="blocks")
 
 
 def test_the_run_config_default_takes_the_selection_where_the_tree_has_its_hook(tmp_path, monkeypatch):

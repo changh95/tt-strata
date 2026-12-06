@@ -48,7 +48,10 @@ packed path's records do not hold for it).
 every prefill slab. It computes the demo's index rows bit for bit (slab_check indexer's verdict_bitequal, queue205), so the prompt state
 does not change: the run-config keeps the records of the rest of its combination. The default where the tree has its demo hook
 (tt/patches/p1-slab-indexer) and slabs are on (after its serving round: the records replay, the speed prompts' tokens identical, the
-32K prompt faster, the decode unchanged), else demo.
+32K prompt faster, the decode unchanged), else demo. `--prefill-indexer blocks` (docs/tt/prefill-rp3-qsa.md §8; explicit only, until its
+serving round): the same selection in the demo's compact form (block ids, tt/patches/p1-slab-indexer 0002) for tt-strata's QSA kernel,
+without the expansion; the same attention rows bit for bit, so the records too stay the rest of the combination's. It needs
+--prefill-qsa slab (refused otherwise, as the engine refuses it).
 """
 from __future__ import annotations
 
@@ -165,6 +168,8 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
                 if not prefill_slab:
                     raise SystemExit(f"{flag} slab replaces {what} of prefill slabs: it needs --prefill-slab")
                 args += [flag, value]
+        if prefill_indexer == "blocks" and prefill_qsa != "slab":
+            raise SystemExit("--prefill-indexer blocks gives the selection as block ids for tt-strata's QSA kernel: it needs --prefill-qsa slab")
         if gr_partials != "gather":
             if prefill_gr != "slab":
                 raise SystemExit("--gr-partials allreduce sums our gated residual's partials: it needs --prefill-gr slab")
@@ -248,10 +253,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--gr-partials", choices=("gather", "allreduce"), default=None,
                    help="--prefill-gr slab's partials' sum: gather or allreduce (-7 ms a slab, docs/tt/prefill-rp2-gr.md §9); default allreduce "
                         "where that combination's own records (-grar) exist, else gather")
-    p.add_argument("--prefill-indexer", choices=("demo", "slab"), default=None,
+    p.add_argument("--prefill-indexer", choices=("demo", "slab", "blocks"), default=None,
                    help="the QSA block selection of the prefill slabs: the demo's or tt-strata's by query rows across the chips (P1 RP3b; "
                         "needs the patched tree with tt/patches/p1-slab-indexer); the same index rows bit for bit, so the records stay "
-                        "those of the rest of the combination; default slab where the tree has the hook and slabs are on, else demo")
+                        "those of the rest of the combination; default slab where the tree has the hook and slabs are on, else demo. "
+                        "blocks: tt-strata's in the demo's compact form, block ids for tt-strata's QSA kernel (needs --prefill-qsa slab)")
     p.add_argument("--fabric", choices=engine_fabric.FABRICS, default=None,
                    help="line: FABRIC_1D over three of the four links; ring: FABRIC_1D_RING over all four (tt/engine/engine_fabric.py; needs the "
                         "patched tree with tt/patches/p1-fabric-ring built); with ring the replay records are the ring path's own when made, else "

@@ -1,0 +1,311 @@
+From 46b9abfc35994906c2adfa045829dc5c8db40c1c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 6 Dec 2026 05:08:05 +0900
+Subject: [PATCH] qwen38 QSA: a slab's selection in compact form (block ids)
+ for the QWEN38_SLAB_QSA function, opt-in
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The prefill redesign's RP3b / qsa.slab option 1 (tt-strata docs/tt/prefill-rp3-qsa.md §8): an external QSA function that reads the
+selection's top-k block ids does not need their expansion to [rows, 2080] token ids. The QWEN38_SLAB_INDEXER function may now return
+a SlabSparseBlocks (the ids [1, 1, >= rows, BLOCK_TOPK] UINT32 ROW_MAJOR, the slab's own chunk.kv_block_start, the rows) instead of
+the token ids. The wrapper checks that form in place of the token ids' (a QWEN38_SLAB_QSA function set, the rows, the ids' shape,
+dtype and layout, the kv_block_start; the replicated placement stamped and validated) and _sparse_value_attention_rows passes it to the
+QWEN38_SLAB_QSA function unchanged; any path that would give it to the demo's own attention refuses it. forward_chunk_generic releases
+the compact selection's ids after the attention, as it releases the token ids. Without a function returning it nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../tests/test_slab_indexer_hook_no_device.py | 156 +++++++++++++++++-
+ .../blackhole/qwen38_flash_next/ttnn/qsa.py   |  68 +++++++-
+ 2 files changed, 220 insertions(+), 4 deletions(-)
+
+diff --git a/models/demos/blackhole/qwen38_flash_next/tests/test_slab_indexer_hook_no_device.py b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_indexer_hook_no_device.py
+index 0888e0a..e26235e 100644
+--- a/models/demos/blackhole/qwen38_flash_next/tests/test_slab_indexer_hook_no_device.py
++++ b/models/demos/blackhole/qwen38_flash_next/tests/test_slab_indexer_hook_no_device.py
+@@ -3,7 +3,9 @@
+ 
+ """The slab's block-selection hook (``QWEN38_SLAB_INDEXER=module:function``) without a device: the switch, that the slab path
+ takes it with the caller's arguments, the contract it checks on the returned index rows, the replicated placement it stamps,
+-and that without it the demo's own selection runs."""
++and that without it the demo's own selection runs. The compact selection (:class:`SlabSparseBlocks`): checked in place of the
++token ids, passed to the QWEN38_SLAB_QSA function unchanged, refused where the demo's own attention would read it, and its
++block ids released by forward_chunk_generic after the attention."""
+ 
+ from __future__ import annotations
+ 
+@@ -111,3 +113,155 @@ def test_a_wrong_result_is_refused(monkeypatch, expect_error) -> None:
+         _install(monkeypatch, lambda *a, dtype=dtype, layout=layout: _tensor((1, 1, 2048, CAP), dtype=dtype, layout=layout))
+         with expect_error(RuntimeError, match="UINT32 ROW_MAJOR"):  # allow-pytest.raises: pure contract test
+             _run(_attention([]), 2048)
++
++
++# ---- the compact selection (SlabSparseBlocks) ------------------------------------------------------------------------------------
++TOPK = qsa_module.BLOCK_TOPK
++HEADS, HEAD_DIM = qsa_module.QUERY_HEADS_PER_DEVICE, qsa_module.HEAD_DIM
++
++
++def _install_qsa(monkeypatch, fn, name="fake_slab_qsa_reader"):
++    module = types.ModuleType(name)
++    module.attention_rows = fn
++    monkeypatch.setitem(sys.modules, name, module)
++    monkeypatch.setattr(qsa_module, "_SLAB_QSA_HOOKS", {})
++    monkeypatch.setenv(qsa_module.SLAB_QSA_ENV, f"{name}:attention_rows")
++
++
++def _chunk():
++    return SimpleNamespace(kv_block_start=_tensor((1, 1, 1, 1), name="kv_block_start"))
++
++
++def _run_compact(attention, rows, chunk):
++    constants = SimpleNamespace(rows=rows, arange_blocks_row="arange_blocks_row")
++    return attention._sparse_indices_slab("index_query", "state", chunk, constants)
++
++
++def test_a_compact_selection_is_checked_and_passed_on(monkeypatch) -> None:
++    _install_qsa(monkeypatch, lambda *a: None)
++    for rows, ids_rows in ((512, 512), (1024, 2048), (2048, 2048)):  # (the gathered ids may hold more rows than the slab)
++        calls, chunk = [], _chunk()
++        blocks = qsa_module.SlabSparseBlocks(
++            ids=_tensor((1, 1, ids_rows, TOPK), name="ids"), kv_block_start=chunk.kv_block_start, rows=rows
++        )
++        retagged = _install(monkeypatch, lambda *a, blocks=blocks: blocks)
++        assert _run_compact(_attention(calls), rows, chunk) is blocks
++        assert calls == [("validate", "ids", qsa_module.TensorPlacement.REPLICATED)]
++        assert retagged == [("ids", "arange_blocks_row", None)]
++
++
++def test_a_wrong_compact_selection_is_refused(monkeypatch, expect_error) -> None:
++    chunk = _chunk()
++
++    def compact(ids_shape=(1, 1, 2048, TOPK), rows=2048, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, start=None):
++        ids = _tensor(ids_shape, dtype=dtype, layout=layout, name="ids")
++        return qsa_module.SlabSparseBlocks(ids=ids, kv_block_start=start or chunk.kv_block_start, rows=rows)
++
++    monkeypatch.delenv(qsa_module.SLAB_QSA_ENV, raising=False)  # nothing would read block ids
++    monkeypatch.setattr(qsa_module, "_SLAB_QSA_HOOKS", {})
++    _install(monkeypatch, lambda *a: compact())
++    with expect_error(RuntimeError, match="is unset"):  # allow-pytest.raises: pure contract test
++        _run_compact(_attention([]), 2048, chunk)
++    _install_qsa(monkeypatch, lambda *a: None)
++    for wrong, match in (
++        (compact(rows=1024), "rows"),
++        (compact(ids_shape=(1, 1, 1024, TOPK)), "shape"),
++        (compact(ids_shape=(1, 1, 2048, CAP)), "shape"),
++        (compact(ids_shape=(1, 2048, TOPK)), "shape"),
++        (compact(dtype=ttnn.bfloat16), "UINT32 ROW_MAJOR"),
++        (compact(layout=ttnn.TILE_LAYOUT), "UINT32 ROW_MAJOR"),
++        (compact(start=_tensor((1, 1, 1, 1), name="another_start")), "kv_block_start"),
++    ):
++        _install(monkeypatch, lambda *a, wrong=wrong: wrong)
++        with expect_error(RuntimeError, match=match):  # allow-pytest.raises: pure contract test
++            _run_compact(_attention([]), 2048, chunk)
++
++
++def _attention_rows_stub(calls):
++    attention = object.__new__(qsa_module.Qwen38TTNNQSA)
++    attention._post_attention_rows = None
++    attention._sparse_sdpa_output_rows = lambda *a, **kw: calls.append("sdpa") or pytest_fail("the demo's attention ran")
++    attention._gated_flat_rows = lambda local, gate, state, rows: calls.append(("gate", local.name)) or "flat"
++    return attention
++
++
++def pytest_fail(message):
++    raise AssertionError(message)
++
++
++def test_the_compact_selection_reaches_the_qsa_function_unchanged_and_nothing_else(monkeypatch, expect_error) -> None:
++    calls, chunk = [], _chunk()
++    blocks = qsa_module.SlabSparseBlocks(ids=_tensor((1, 1, 2048, TOPK), name="ids"), kv_block_start=chunk.kv_block_start, rows=2048)
++
++    def attention_rows(attention, query, sparse_indices, state, constants):
++        calls.append(("qsa", sparse_indices))
++        return _tensor((1, HEADS, constants.rows, HEAD_DIM), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, name="ours")
++
++    _install_qsa(monkeypatch, attention_rows)
++    attention = _attention_rows_stub(calls)
++    state, constants = SimpleNamespace(packed_kv_cache="cache"), SimpleNamespace(rows=2048)
++    assert attention._sparse_value_attention_rows("query", "gate", blocks, state, constants) == "flat"
++    assert calls == [("qsa", blocks), ("gate", "ours")] and calls[0][1] is blocks
++    # the verify tile's form (a sparse query) never calls the function: a compact selection there is refused
++    with expect_error(RuntimeError, match="compact slab selection"):  # allow-pytest.raises: pure contract test
++        attention._sparse_value_attention_rows("query", "gate", blocks, state, constants, sparse_query="sq")
++    monkeypatch.delenv(qsa_module.SLAB_QSA_ENV)
++    with expect_error(RuntimeError, match="compact slab selection"):  # allow-pytest.raises: pure contract test
++        attention._sparse_value_attention_rows("query", "gate", blocks, state, constants)
++    assert "sdpa" not in calls
++
++
++def _forward_stub(events, selection):
++    """A QSA module whose forward_chunk_generic stages are recorded; the selection and the attention go through the real
++    wrappers (the hooks are the test's)."""
++
++    attention = object.__new__(qsa_module.Qwen38TTNNQSA)
++    for name in ("_validate_generic_state", "_validate_chunk_state", "_validate_rope_rows", "_validate_chunk_inputs"):
++        setattr(attention, name, lambda *a, **kw: None)
++    attention.mesh_contract = SimpleNamespace(validate_tensor=lambda *a, **kw: None)
++    attention._post_attention_rows = None
++    attention._all_gather_hidden_rows = lambda hidden, constants: _tensor((1, 1, constants.rows, 2560), name="full_hidden")
++    attention._hidden_row_tiles = lambda full, constants: None
++    attention._index_projection_rows = lambda full, tiles, cos, sin, constants: (_tensor((1, 1, 1, 1), name="index_query"), "raw")
++    attention._write_compressed_index_chunk = lambda *a: events.append("index_cache")
++    attention._main_projection_rows = lambda *a: ("query", "gate", "key", "value")
++    attention._write_packed_kv_chunk = lambda *a: events.append("kv_cache")
++    attention._sparse_sdpa_output_rows = lambda *a, **kw: pytest_fail("the demo's attention ran")
++    attention._gated_flat_rows = lambda local, gate, state, rows: events.append("gate") or "flat"
++    attention._project_output_rows = lambda local, full, constants: events.append("project") or "output"
++    return attention
++
++
++def test_forward_chunk_generic_releases_the_selection_after_the_attention(monkeypatch) -> None:
++    """The compact selection's block ids live from the selection to the attention of the same forward_chunk_generic, and are
++    released right after it (its kv_block_start, the chunk's, is not); the token ids' path releases the token ids the same way."""
++
++    rows = 2048
++    for compact in (True, False):
++        events, chunk = [], SimpleNamespace(rows=rows, kv_block_start=_tensor((1, 1, 1, 1), name="kv_block_start"))
++        ids = _tensor((1, 1, rows, TOPK), name="ids") if compact else _tensor((1, 1, rows, CAP), name="token_ids")
++        selection = qsa_module.SlabSparseBlocks(ids=ids, kv_block_start=chunk.kv_block_start, rows=rows) if compact else ids
++
++        def sparse_indices(attention, index_query, state, chunk, constants, selection=selection):
++            events.append("select")
++            return selection
++
++        def attention_rows(attention, query, sparse_indices, state, constants, selection=selection):
++            assert sparse_indices is selection
++            events.append("attend")
++            return _tensor((1, HEADS, constants.rows, HEAD_DIM), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, name="ours")
++
++        _install(monkeypatch, sparse_indices)
++        _install_qsa(monkeypatch, attention_rows)
++        monkeypatch.setattr(qsa_module, "_deallocate", lambda *ts: events.extend(("free", getattr(t, "name", t)) for t in ts))
++        monkeypatch.setattr(qsa_module, "_scored_blocks_of", lambda attention: 8192)
++        constants = SimpleNamespace(rows=rows, block_tiles=16, allocated_compressed_blocks=8192, arange_blocks_row="arange")
++        attention = _forward_stub(events, selection)
++        out = attention.forward_chunk_generic(
++            "hidden", "state", SimpleNamespace(rows=rows), cos="cos", sin="sin", block_start_cos="bcos", block_start_sin="bsin",
++            chunk=chunk, constants=constants,
++        )
++        assert out == "output"
++        freed = ("free", ids.name)
++        assert events.count(freed) == 1 and ("free", "kv_block_start") not in events
++        assert events.index("select") < events.index("attend") < events.index(freed) < events.index("project")
+diff --git a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+index cd4caf1..8f59265 100644
+--- a/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
++++ b/models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py
+@@ -119,8 +119,9 @@ MASKED_INDEX = 0xFFFFFFFF
+ # called as ``fn(attention, query, sparse_indices, state, constants)`` in the warm passes and while the slab traces are
+ # captured, so it may only enqueue device work. ``query`` is the RoPE'd [1, 6, rows, 256] BF16 TILE head-sharded query
+ # (the function releases it), ``sparse_indices`` the [1, 1, rows, SPARSE_INDEX_CAPACITY] UINT32 row-major token ids
+-# (MASKED_INDEX tail; the caller releases them), ``state.packed_kv_cache`` the [V | K] row-major cache with this slab's rows
+-# written. It returns the ungated [1, 6, rows, 256] BF16 TILE attention rows in DRAM, a tensor of its own; the demo's gate
++# (MASKED_INDEX tail; the caller releases them), or the compact selection a QWEN38_SLAB_INDEXER function returned
++# (:class:`SlabSparseBlocks`, passed unchanged; the caller releases its ids), ``state.packed_kv_cache`` the [V | K] row-major
++# cache with this slab's rows written. It returns the ungated [1, 6, rows, 256] BF16 TILE attention rows in DRAM, a tensor of its own; the demo's gate
+ # and head flatten follow. It may call ``attention._sparse_attention_local_rows(...)`` for the demo's own rows.
+ SLAB_QSA_ENV = "QWEN38_SLAB_QSA"
+ _SLAB_QSA_HOOKS: dict[str, Any] = {}
+@@ -165,6 +166,27 @@ def slab_indexer_hook(environ=os.environ):
+         _SLAB_INDEXER_HOOKS[spec] = getattr(importlib.import_module(module), name)
+     return _SLAB_INDEXER_HOOKS[spec]
+ 
++
++@dataclass(frozen=True)
++class SlabSparseBlocks:
++    """A slab's selection in compact form (opt-in): what a QWEN38_SLAB_INDEXER function may return instead of the token ids, for a
++    QWEN38_SLAB_QSA function that reads block ids. ``ids`` is [1, 1, >= rows, BLOCK_TOPK] UINT32 ROW_MAJOR, every device's (rows
++    [0, rows) the slab's, in slab order: row j's first min((P + j + 1) // COMPRESS_RATIO, BLOCK_TOPK) ids are the complete blocks it
++    selected, in the order the expansion takes them), a tensor of the function's that the caller releases after the attention;
++    ``kv_block_start`` is the slab's own ``chunk.kv_block_start`` (P); ``rows`` the slab's. The expansion to token ids
++    (``_sparse_indices_slab_demo``'s tail) is then the attention's to apply. The demo's own attention reads token ids: the form is
++    refused without a QWEN38_SLAB_QSA function, and on any path that does not call it."""
++
++    ids: Any
++    kv_block_start: Any
++    rows: int
++
++
++def _selection_tensor(sparse_indices):
++    """The device tensor a slab's selection holds: the token ids, or a compact selection's block ids."""
++
++    return sparse_indices.ids if isinstance(sparse_indices, SlabSparseBlocks) else sparse_indices
++
+ # Regular QSA needs TOKEN_BUDGET plus at most COMPRESS_RATIO-1 tail tokens.
+ # Reusing a frozen MTP selection can extend that tail by four draft positions.
+ MAX_REUSE_TAIL = COMPRESS_RATIO - 1 + MAX_SPECULATIVE_STEPS
+@@ -5769,6 +5791,8 @@ class Qwen38TTNNQSA:
+ 
+         rows = constants.rows
+         sparse_indices = hook(self, index_query, state, chunk, constants)
++        if isinstance(sparse_indices, SlabSparseBlocks):
++            return self._slab_sparse_blocks_checked(sparse_indices, chunk, constants)
+         _require_shape(sparse_indices, (1, 1, rows, SPARSE_INDEX_CAPACITY), f"{SLAB_INDEXER_ENV} sparse indices")
+         if sparse_indices.dtype != ttnn.uint32 or sparse_indices.layout != ttnn.ROW_MAJOR_LAYOUT:
+             raise RuntimeError(
+@@ -5780,6 +5804,39 @@ class Qwen38TTNNQSA:
+         self.mesh_contract.validate_tensor(sparse_indices, placement=TensorPlacement.REPLICATED)
+         return sparse_indices
+ 
++    def _slab_sparse_blocks_checked(
++        self,
++        blocks: SlabSparseBlocks,
++        chunk: Qwen38TTNNQSAChunkInputs,
++        constants: Qwen38TTNNQSAChunkConstants,
++    ) -> SlabSparseBlocks:
++        """A compact selection from the QWEN38_SLAB_INDEXER function, checked: a QWEN38_SLAB_QSA function to read it, the slab's
++        rows, [1, 1, >= rows, BLOCK_TOPK] UINT32 ROW_MAJOR ids (the replicated placement stamped and validated), and this slab's
++        own kv_block_start."""
++
++        rows = constants.rows
++        if slab_qsa_hook() is None:
++            raise RuntimeError(
++                f"{SLAB_INDEXER_ENV} returned a compact selection (block ids): only a {SLAB_QSA_ENV} function reads it, and "
++                f"{SLAB_QSA_ENV} is unset"
++            )
++        if blocks.rows != rows:
++            raise RuntimeError(f"{SLAB_INDEXER_ENV} compact selection is for {blocks.rows} rows, the slab has {rows}")
++        ids = blocks.ids
++        shape = _shape(ids)
++        if len(shape) != 4 or shape[:2] != (1, 1) or shape[2] < rows or shape[3] != BLOCK_TOPK:
++            raise RuntimeError(
++                f"{SLAB_INDEXER_ENV} compact block ids shape must be [1, 1, >= {rows}, {BLOCK_TOPK}], got {tensor_metadata(ids)}"
++            )
++        if ids.dtype != ttnn.uint32 or ids.layout != ttnn.ROW_MAJOR_LAYOUT:
++            raise RuntimeError(f"{SLAB_INDEXER_ENV} compact block ids must be UINT32 ROW_MAJOR, got {tensor_metadata(ids)}")
++        if blocks.kv_block_start is not chunk.kv_block_start:
++            raise RuntimeError(f"{SLAB_INDEXER_ENV} compact selection must carry the slab's own chunk.kv_block_start")
++        # the function's collectives leave their topology: stamp the replicated placement (every device holds every row)
++        _retag_tensor(ids, reference=constants.arange_blocks_row, shard_dim=None)
++        self.mesh_contract.validate_tensor(ids, placement=TensorPlacement.REPLICATED)
++        return blocks
++
+     def _sparse_indices_slab_demo(
+         self,
+         index_query,
+@@ -6055,6 +6112,11 @@ class Qwen38TTNNQSA:
+             if hook is not None:
+                 local_tiled = self._slab_qsa_hook_rows(hook, query, sparse_indices, state, constants)
+                 return self._gated_flat_rows(local_tiled, gate, state, rows)
++        if isinstance(sparse_indices, SlabSparseBlocks):
++            raise RuntimeError(
++                f"a compact slab selection (block ids) reached the demo's own attention, which reads token ids: it needs the "
++                f"{SLAB_QSA_ENV} function"
++            )
+         sparse_output = self._sparse_sdpa_output_rows(query, sparse_indices, state, constants, sparse_query)
+         if qg_ws is not None:
+             # the verify tile under program 5 (qsa_rows_post_attention): the qg shard came instead of the chain's
+@@ -6301,7 +6363,7 @@ class Qwen38TTNNQSA:
+             _deallocate(*hidden_tiles)
+         self._write_packed_kv_chunk(state, chunk_state, key, value, chunk)
+         local_attention = self._sparse_value_attention_rows(query, gate, sparse_indices, state, constants)
+-        _deallocate(sparse_indices)
++        _deallocate(_selection_tensor(sparse_indices))  # (a compact selection's block ids; its kv_block_start is the chunk's)
+         output = self._project_output_rows(local_attention, full_hidden, constants)
+         _deallocate(full_hidden)
+         return output
+-- 
+2.43.0
+

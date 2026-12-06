@@ -6,7 +6,7 @@
     slab_check.py moe       --out OUT.json [--layer 24] [--prompt-name code-review-4000-r0] [--reps 10] [--no-oracle] [--dispatch device]
                             [-- ENGINE OPTIONS]
     slab_check.py qsa       --out OUT.json [--tap-only] [--qsa-layer 23|mtp] [--prompt-name code-review-32000-r0] [--p0-tokens 2560]
-                            [--qsa-qh 6] [--qsa-skt 4] [--qsa-also 3:4,6:2] [-- ENGINE OPTIONS]
+                            [--qsa-qh 6] [--qsa-skt 4] [--qsa-also 3:4,6:2] [--qsa-blocks] [-- ENGINE OPTIONS]
     slab_check.py qsa-synthetic --out OUT.json [--qsa-qh 6] [--qsa-skt 4] [--qsa-also ...] [--qsa-far 12288] [-- ENGINE OPTIONS]
     slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--gr-programs] [--gr-variant K=V,...] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
     slab_check.py ple       --out OUT.json [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [--ple-chunks] [-- ENGINE OPTIONS]
@@ -63,7 +63,10 @@ chip, and the cache rows [0, P + rows) through a slice freed at once) and the CP
 8 / 16 / 32 / 64 / 128-row query tiles, the demo's attention rows against the float64 oracle per chip. The engine's start and every
 request run under the watchdog (START_BUDGET_S, STEP_BUDGET_S). Without --tap-only, our union-tile kernel (tt/slab/qsa.py, RP3a (b))
 on the same tapped inputs: twice (bit-equal), per chip against the oracle and the demo's rows (qsa_verdicts: RP1's rule), timed in a trace
-next to the demo's op; each --qsa-also shape (heads per work item : key tiles per chunk) checked and timed the same way.
+next to the demo's op; each --qsa-also shape (heads per work item : key tiles per chunk) checked and timed the same way. --qsa-blocks:
+also the main shape's blocks select (docs/tt/prefill-rp3-qsa.md §8) on each row's block ids taken from the tapped rows and the slab's
+position: the tapped rows must be those ids' expansion (indexer_stats.closed_form), its rows bit for bit the index rows' (and repeat), and
+both timed (verdict_blocks). With the served config's --prefill-indexer blocks the tap needs index rows: tap_engine runs `slab` instead.
 
 **gr** (P1 RP2a step (a), docs/tt/prefill-rp2-gr.md): the engine opened with the gated residual's slab read and write wrapped in this
 process (tt/slab/gr_tap.py, no demo patch) for the --gr-layers backbone layers, both blocks; the same two requests as `qsa`, each followed
@@ -871,6 +874,9 @@ def tap_engine(mode: str, ens, environ=os.environ) -> dict:
     switch, variables = TAPPED[mode]
     changed = {switch: getattr(ens, switch, "demo")}
     setattr(ens, switch, "demo")
+    if switch == "prefill_qsa" and getattr(ens, "prefill_indexer", "demo") == "blocks":
+        changed["prefill_indexer"] = "blocks"                    # blocks needs our QSA hook (refused otherwise): the tap reads index rows
+        ens.prefill_indexer = "slab"
     if switch == "prefill_moe":
         changed["expert_layout"] = getattr(ens, "expert_layout", "packed")
         ens.expert_layout = "packed"
@@ -1895,7 +1901,7 @@ def run_qsa(ns, ens, log) -> dict:
             ours = None
             if not ns.tap_only:
                 with guard.allowed():                            # our programs compile; the timed traces forbid misses (guard.timed)
-                    ours = run_ours_qsa(ttnn, chain.mesh, tap_mod.TAP, ns, report.setdefault("ours", {}), name, log, guard)
+                    ours = run_ours_qsa(ttnn, chain.mesh, tap_mod.TAP, ns, report.setdefault("ours", {}), name, log, guard, dev)
             t0 = time.monotonic()
             report[name] = analyze_qsa(dev, ours)
             report[name]["analysis_s"] = round(time.monotonic() - t0, 1)
@@ -1905,6 +1911,8 @@ def run_qsa(ns, ens, log) -> dict:
         report["verdict_contract"] = {"pass": all(report[n]["contract"]["pass"] and report[n]["indices_replicated"] for n, _ in prompts)}
         if not ns.tap_only:
             report.update(qsa_verdicts(report, [n for n, _ in prompts]))
+            if getattr(ns, "qsa_blocks", False):
+                report["verdict_blocks"] = verdict_blocks({n: report["ours"].get(n, {}).get("blocks") for n, _ in prompts})
     finally:
         if guard is not None:
             guard.restore()
@@ -2019,9 +2027,10 @@ def qsa_verdicts(report: dict, names: list) -> dict:
     return out
 
 
-def run_ours_qsa(ttnn, mesh, tap: dict, ns, ours_rep: dict, name: str, log, guard) -> dict:
+def run_ours_qsa(ttnn, mesh, tap: dict, ns, ours_rep: dict, name: str, log, guard, dev: dict | None = None) -> dict:
     """Our kernel (tt/slab/qsa.py) on the tapped query, indices and the layer's cache (the caller allows misses: our programs compile),
-    the main shape (--qsa-qh, --qsa-skt) and each --qsa-also shape through run_qsa_shape; then the demo's op (its rows on a fresh copy
+    the main shape (--qsa-qh, --qsa-skt) and each --qsa-also shape through run_qsa_shape; with --qsa-blocks the main shape's blocks
+    select on block ids from the tapped rows (`dev`, read_qsa_tap; run_blocks_select); then the demo's op (its rows on a fresh copy
     of the query, which it releases; one warm call first, as the copy may be a program the engine never ran) timed in a trace with
     misses forbidden. Returns {"qh:skt": per chip [6, rows, 256]}, the main shape first."""
     from slab import qsa as SQ
@@ -2039,6 +2048,8 @@ def run_ours_qsa(ttnn, mesh, tap: dict, ns, ours_rep: dict, name: str, log, guar
             rec.setdefault("also", {})[key] = r
         if got:
             outs[key] = got
+        if i == 0 and getattr(ns, "qsa_blocks", False) and dev is not None:
+            rec["blocks"] = run_blocks_select(ttnn, mesh, tap["query"], cache, dev, shape, got, ns.reps, log, guard, f"{name} {key}")
     keep: list = []
 
     def demo_call():
@@ -2078,9 +2089,67 @@ def qsa_shapes(spec: str) -> list[tuple[int, int, str, int]]:
     return out
 
 
-def run_qsa_shape(ttnn, mesh, query, indices, cache, shape, reps: int, log, guard, what: str) -> tuple[dict, list]:
+def blocks_inputs(idx, P: int):
+    """The blocks select's inputs from index rows [rows, 2080] (int64 of uint32 words) of a slab at P: each row's block ids [rows, 512]
+    (slot 4 k's id / 4 for its first min(complete, 512) slots; the rest 0, which the reader never reads) and whether the rows are those
+    ids' expansion (indexer_stats.closed_form: the demo's chain, what the blocks select assumes)."""
+    import torch
+    from slab import indexer_stats as S
+    rows = int(idx.shape[0])
+    pos = S.positions(P, rows)
+    n = torch.clamp((pos + 1) >> 2, max=S.TOPK)
+    ids = (idx[:, : S.BUDGET: S.RATIO] & S.U32) >> 2
+    ids = torch.where(torch.arange(S.TOPK)[None, :] < n[:, None], ids, torch.zeros_like(ids))
+    return ids, bool(torch.equal(S.closed_form(ids, pos), idx & S.U32))
+
+
+def run_blocks_select(ttnn, mesh, query, cache, dev: dict, rows_shape, rows_got: list, reps: int, log, guard, what: str) -> dict:
+    """The blocks select of `rows_shape` on the same query and cache, its block ids from the tapped rows (blocks_inputs) and the slab's
+    position uploaded (replicated, DRAM; used at once, no replay between): twice and timed as run_qsa_shape, against the index rows' run
+    (`rows_got`) bit for bit per chip."""
+    import torch
+    from slab import qsa as SQ
+    ids, closed = blocks_inputs(dev["idx"][0], dev["P"])
+    rows = int(ids.shape[0])
+    rec: dict = {"P": dev["P"], "closed_form": closed,
+                 "replicated": all(torch.equal(dev["idx"][0], x) for x in dev["idx"][1:])}
+    dram = ttnn.DRAM_MEMORY_CONFIG
+    rep_rm = dict(dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh, memory_config=dram,
+                  mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+    idsd = ttnn.from_torch(ids.reshape(1, 1, rows, SQ.TOPK).to(torch.int32), **rep_rm)
+    posd = ttnn.from_torch(torch.full((1, 1, 1, 1), int(dev["P"]), dtype=torch.int32), **rep_rm)
+    try:
+        SQ.check_blocks(ttnn, idsd, posd, rows)
+        shape = dataclasses.replace(rows_shape, select="blocks")
+        r, got = run_qsa_shape(ttnn, mesh, query, idsd, cache, shape, reps, log, guard, f"{what} blocks", pos=posd)
+    finally:
+        ttnn.deallocate(idsd)
+        ttnn.deallocate(posd)
+    rec.update(r)
+    rec["equal_to_rows"] = bool(got) and len(got) == len(rows_got) and all(torch.equal(a, b) for a, b in zip(got, rows_got))
+    log(json.dumps({"blocks": what, **{k: v for k, v in rec.items() if k != "shape"}}))
+    return rec
+
+
+def verdict_blocks(recs: dict) -> dict:
+    """--qsa-blocks: per request the tapped rows are their block ids' expansion, and the blocks select's rows equal the index rows' bit
+    for bit and repeat; its time against the index rows' (the main shape's ms), reported."""
+    out, ok = {}, bool(recs)
+    for name, r in recs.items():
+        if not r:
+            out[name], ok = {"pass": False, "why": "not run"}, False
+            continue
+        good = bool(r.get("closed_form") and r.get("replicated") and r.get("equal_to_rows") and r.get("repeat_equal") and r.get("finite"))
+        ok &= good
+        out[name] = {"pass": good, "closed_form": r.get("closed_form"), "equal_to_rows": r.get("equal_to_rows"),
+                     "repeat_equal": r.get("repeat_equal"), "ms": r.get("ms"), "error": r.get("error")}
+    return {"pass": ok, "requests": out}
+
+
+def run_qsa_shape(ttnn, mesh, query, indices, cache, shape, reps: int, log, guard, what: str, pos=None) -> tuple[dict, list]:
     """One shape of our kernel on given inputs: two runs (compiled with misses allowed; bit-equal), per chip [6, rows, 256] float, the
-    time in a trace. A shape whose circular buffers do not fit is reported, not raised."""
+    time in a trace. A shape whose circular buffers do not fit is reported, not raised. The blocks select: `indices` the block ids,
+    `pos` the position."""
     import torch
     from slab import qsa as SQ
     rec: dict = {"shape": dataclasses.asdict(shape), "l1_bytes": shape.l1_bytes()}
@@ -2089,8 +2158,8 @@ def run_qsa_shape(ttnn, mesh, query, indices, cache, shape, reps: int, log, guar
         rec["cores"], rec["max_items"] = len(prog.cores), prog.max_items
         t0 = time.perf_counter()
         with bounded(f"our QSA attention, {what} (first runs)", STEP_BUDGET_S, log):
-            a = prog.run(query, indices, cache)
-            b = prog.run(query, indices, cache)
+            a = prog.run(query, indices, cache, pos)
+            b = prog.run(query, indices, cache, pos)
             ttnn.synchronize_device(mesh)
         rec["first_runs_s"] = round(time.perf_counter() - t0, 2)
     except Exception as e:                                       # noqa: BLE001  (e.g. the circular buffers do not fit: reported)
@@ -2103,8 +2172,8 @@ def run_qsa_shape(ttnn, mesh, query, indices, cache, shape, reps: int, log, guar
     rec["repeat_equal"] = all(torch.equal(x, y) for x, y in zip(got, again))
     rec["finite"] = all(bool(torch.isfinite(x).all()) for x in got)
     keep: list = []
-    rec["ms"] = time_trace(ttnn, mesh, lambda: prog.run(query, indices, cache), reps, keep, log, f"the timing trace of our QSA, {what}",
-                           guard)
+    rec["ms"] = time_trace(ttnn, mesh, lambda: prog.run(query, indices, cache, pos), reps, keep, log,
+                           f"the timing trace of our QSA, {what}", guard)
     for t in keep:
         ttnn.deallocate(t)
     log(json.dumps({"ours": what, **rec}))
@@ -2294,6 +2363,10 @@ def run_indexer(ns, ens, log) -> dict:
     os.environ["SLAB_TAP_INDEXER_LAYER"] = str(ns.qsa_layer)
     if ns.indexer_forms:
         os.environ["SLAB_TAP_INDEXER_FORMS"] = ns.indexer_forms
+    # the tap is the selection hook: a served config's own (--prefill-indexer slab / blocks) would refuse its variable, and the tapped
+    # pass must be the demo's selection (TAPPED's rule); the compact form has no index rows to compare
+    served = {"prefill_indexer": getattr(ens, "prefill_indexer", "demo")}
+    ens.prefill_indexer = "demo"
     import engine_main as M
     M.pin_cpus(ens)
     M.demo_environment(ens)
@@ -2301,7 +2374,7 @@ def run_indexer(ns, ens, log) -> dict:
     from engine_demo import DemoBackend
     by_name = {json.loads(l)["name"]: json.loads(l) for l in Path(ns.prompt_ids).read_text().splitlines() if l.strip()}
     prompts = [("p0", by_name[ns.p0_prompt_name]["ids"][: ns.p0_tokens]), ("last", by_name[ns.prompt_name]["ids"])]
-    report: dict = {"mode": "indexer", "layer": ns.qsa_layer, "engine_args": ns.engine_argv,
+    report: dict = {"mode": "indexer", "layer": ns.qsa_layer, "engine_args": ns.engine_argv, "tap_engine": served,
                     "prompts": {name: {"tokens": len(ids)} for name, ids in prompts}}
 
     class Hk:
@@ -2606,6 +2679,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--qsa-also", default="",
                     help="qsa, qsa-synthetic: other shapes of our kernel, qh:skt[:fidelity][:dN],..., checked and timed too")
     ap.add_argument("--qsa-far", type=int, default=12288, help="qsa-synthetic: the far slab's position (512 random blocks a row)")
+    ap.add_argument("--qsa-blocks", action="store_true",
+                    help="qsa: also the main shape's blocks select (block ids from the tapped rows and the position; docs/tt/prefill-rp3-qsa.md "
+                         "§8): bit-equal to the index rows' run, timed (verdict_blocks)")
     ap.add_argument("--qsa-l1-query", action="store_true",
                     help="qsa-synthetic: also run the main shape on p0 with the query in L1 interleaved (as serving hands it over): its rows "
                          "must equal the DRAM query's bit for bit (verdict_l1_query); and time the query's copy to DRAM (rp3e2's way)")

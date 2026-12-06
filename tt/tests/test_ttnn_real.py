@@ -75,7 +75,7 @@ def test_the_stand_ins_offer_only_real_ttnn_names(real, name):
     assert chains and R.missing(chains) == [], f"{name}'s stand-in offers ttnn names the real module lacks"
 
 
-@pytest.mark.parametrize("drop_in, count", [("gr", 36), ("qsa", 6), ("indexer", 9)])
+@pytest.mark.parametrize("drop_in, count", [("gr", 36), ("qsa", 9), ("indexer", 9)])
 def test_the_programs_build_with_the_real_descriptors(real, drop_in, count):
     answer = R.ask({"build": drop_in})
     assert answer["errors"] == [] and len(answer["built"]) == count, answer
