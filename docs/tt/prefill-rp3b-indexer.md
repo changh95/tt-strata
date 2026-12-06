@@ -42,6 +42,13 @@ The hook: `QWEN38_SLAB_INDEXER=module:function` (tt/patches/p1-slab-indexer) at 
 into `_sparse_indices_slab_demo`. The engine's `--prefill-indexer slab` sets it (`slab.indexer:sparse_indices`, form `indexer.FORM`);
 `make_run_config --prefill-indexer slab` writes it and keeps the records of the rest of the combination; after the serving round (§9) it
 is the default wherever the tree has the hook and slabs are on.
+Moving the body broke one demo test: `test_qsa_slab_selection_never_frees_its_block_ids_before_use`
+(`tests/test_ttnn_prefill_slab_no_device.py`, all 6 parametrizations; found by prefill2 on `777d56de66d`), whose fake owner calls
+`_sparse_indices_slab` without the new method. The patch's 0003 (test only) binds `_sparse_indices_slab_demo` on the fake and unsets
+the variable. With 0001-0003 the demo's whole no-device suite (`tests/*_no_device.py`, a copied package) passes as it did at
+`d98dbd5621d`, before 0001, and at the worktree's `405006abed1` + 0003 (1,557 passed, 105 skipped). One test fails at every point, so
+before our patches: `test_embedding_device_token_no_device.py::test_embedding_output_shape_rule_matches_the_cpp_wrapper` (the demo's
+own; recorded here only).
 
 ## 3. Numerics: the demo's index rows bit for bit
 

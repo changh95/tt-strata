@@ -8,7 +8,10 @@ patches only add the switches. They touch only `models/demos/blackhole/qwen38_fl
 
 Base: the worktree `strata-deps/tt-metal-p1` at `d98dbd5621d` (after `../p1-slab-ple/0002`). Apply in order:
 
-    cd strata-deps/tt-metal-p1 && git am <this dir>/0001-*.patch <this dir>/0002-*.patch
+    cd strata-deps/tt-metal-p1 && git am <this dir>/0001-*.patch <this dir>/0002-*.patch <this dir>/0003-*.patch
+
+The worktree took 0003 later, on top of `405006abed1` (after `../p1-slab-gdn/0001`). It touches only one test file, which nothing after
+0002 changes, so it applies at either place.
 
 Python only: no rebuild. Off by default.
 
@@ -16,6 +19,7 @@ Python only: no rebuild. Off by default.
 |---|---|---|---|
 | 0001 | A slab's selection (`_sparse_indices_slab`: the scores, their merge over TP, the causal block mask, the top-k and the expansion) from an external function `fn(attention, index_query, state, chunk, constants)`, every slab form, in the warm passes and the slab traces' captures (it may only enqueue device work); its `[1, 1, rows, 2080]` UINT32 ROW_MAJOR token ids are checked and stamped replicated. The demo's own selection moves unchanged into `_sparse_indices_slab_demo`, which the function may call. The chunk, verify and lane forms never take it | `QWEN38_SLAB_INDEXER=module:function` | off (the demo's selection) |
 | 0002 | The compact form: the function may return a `SlabSparseBlocks` (the top-k block ids `[1, 1, >= rows, 512]` UINT32 ROW_MAJOR, the slab's own `chunk.kv_block_start`, the rows) instead of the token ids. The wrapper checks it (a `QWEN38_SLAB_QSA` function set, the rows, the ids' shape, dtype and layout, the kv_block_start; the replicated placement stamped and validated); `_sparse_value_attention_rows` passes it to the `QWEN38_SLAB_QSA` function unchanged and refuses it on every path that would give it to the demo's own attention; `forward_chunk_generic` releases its ids after the attention, as it releases the token ids | a function returning it | off |
+| 0003 | Test only: `tests/test_ttnn_prefill_slab_no_device.py`'s `test_qsa_slab_selection_never_frees_its_block_ids_before_use` calls `_sparse_indices_slab` on a SimpleNamespace owner; since 0001 that method runs the demo's selection through `_sparse_indices_slab_demo`, which the fake lacked (AttributeError in all 6 parametrizations, prefill2 on 777d56de66d). The fake binds it, as it binds `_slab_score_merge`, and the test unsets QWEN38_SLAB_INDEXER. Independent of 0002 | none | |
 
 Users of the switches:
 - `--prefill-indexer slab` sets `QWEN38_SLAB_INDEXER=slab.indexer:sparse_indices` (the token ids; 0001 only).
@@ -30,3 +34,7 @@ result is refused. 0002: the compact form checked and passed on (including ids g
 refused (no QSA function, the rows, the shape, the dtype, the layout, another kv_block_start); it reaches the QSA function unchanged and
 nothing else (the verify form and the demo's attention refuse it); forward_chunk_generic releases the compact ids, and the token ids, once,
 after the attention and before the output projection, never the chunk's kv_block_start).
+
+The demo's whole no-device suite (`tests/*_no_device.py`) on a copied package: at `d98dbd5621d` (before 0001) and with 0001 + 0002 + 0003 the
+same tests pass, and at `405006abed1` + 0003 every test passes (1,557 passed, 105 skipped) but one. That one fails at all three points
+and predates these patches: `test_embedding_device_token_no_device.py::test_embedding_output_shape_rule_matches_the_cpp_wrapper`.
