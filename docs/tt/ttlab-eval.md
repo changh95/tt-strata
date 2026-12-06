@@ -277,10 +277,14 @@ place; **firmware** = changes across the three images and the layout.
   - Unpacking 2-bit forms on the device would halve the bytes a host tier moves. tt-lab's own SFPU assembler and BRISC-driven kernels
     make that easier to try than in tt-metal, but it is new firmware.
 - **Quality:**
-  - Our stack turns Q2_0 experts into bfp4_b the same way (relative error 7.5% on average against the pack's own values,
+  - Our stack turns Q2_0 experts into bfp4_b too (relative error 7.5% on average against the pack's own values,
     [requant-error.md](requant-error.md)). It passes Ref A' (11 hard misses, 22 near ties on the records) and G7 50/50
     ([qwen-t2-results.md](qwen-t2-results.md) §3).
-  - So expert weights converted for tt-lab would match ours. Its other numerics do not: bfp8 dense weights at LoFi in decode
+  - Expert weights converted for tt-lab are equally far from the pack, but they do not equal ours: tt-lab 7.80%, ours 8.85%
+    (||v - x|| / ||x|| against the pack's fp32, layer 0, 16 experts), with about 85% of the values equal
+    ([lab-convert.md](lab-convert.md), "The experts' values"). tt-lab's bfp4 shares an exponent over 16 input columns of a row and
+    picks it by squared error; our bfp4_b tiles share one over 16 output rows with the max exponent. Its other numerics differ too:
+    bfp8 dense weights at LoFi in decode
     (src/qwen38_dec_mvmul.h:5), FP8-E4M3 MoE activations in prefill (src/brisc_qwen38_prefill.cpp:398; src/qwen38_pf_sfpu.h:319), BF16
     activations in the prefill matmuls (src/qwen38_pf_mm.h:8).
   - A converted pack on tt-lab must pass our gates itself (§8); this cannot be assumed.
