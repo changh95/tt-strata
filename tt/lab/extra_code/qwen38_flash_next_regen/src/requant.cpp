@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -488,9 +489,25 @@ PleRowFormat ple_row_format_for(const std::string &table_path) {
     throw std::runtime_error("unknown PLE row format '" + word + "' in " + dir + "/ple-table.format");
 }
 
-void PleTableMemory::load(const std::string &path, size_t min_bytes) {
+namespace {
+
+// /proc/meminfo's MemAvailable in bytes, or SIZE_MAX when it cannot be read (then the allocator decides).
+size_t mem_available_bytes() {
+    std::ifstream in("/proc/meminfo");
+    for (std::string line; std::getline(in, line);) {
+        if (line.rfind("MemAvailable:", 0) == 0) {
+            return size_t(std::stoull(line.substr(13))) * 1024u;      // "MemAvailable:   123456 kB"
+        }
+    }
+    return SIZE_MAX;
+}
+
+} // namespace
+
+void PleTableMemory::load(const std::string &path, size_t min_bytes, size_t margin_bytes) {
     release();
     const PleRowFormat format = ple_row_format_for(path);
+    const auto t0 = std::chrono::steady_clock::now();
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
         throw std::runtime_error("cannot open PLE table " + path + ": " + std::strerror(errno));
@@ -504,6 +521,12 @@ void PleTableMemory::load(const std::string &path, size_t min_bytes) {
     if (bytes < min_bytes) {
         close(fd);
         throw std::runtime_error("PLE table truncated: " + path);
+    }
+    const size_t available = mem_available_bytes();
+    if (available != SIZE_MAX && available < bytes + margin_bytes) {
+        close(fd);
+        throw std::runtime_error("PLE table: needs " + std::to_string(bytes) + " bytes of RAM plus a margin of " +
+                                 std::to_string(margin_bytes) + ", MemAvailable is " + std::to_string(available));
     }
     constexpr size_t huge = size_t(2) << 20;
     const size_t mapped = std::max(huge, (bytes + huge - 1) & ~(huge - 1));
@@ -531,6 +554,7 @@ void PleTableMemory::load(const std::string &path, size_t min_bytes) {
     }
     (void)posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);          // the table is in our memory now: no second copy in the page cache
     close(fd);
+    const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (mprotect(p, mapped, PROT_READ) != 0) {
         munmap(p, mapped);
         throw std::runtime_error("mprotect failed on the PLE table memory");
@@ -538,6 +562,7 @@ void PleTableMemory::load(const std::string &path, size_t min_bytes) {
     data_ = dst;
     size_ = bytes;
     mapped_ = mapped;
+    load_seconds_ = seconds;
     format_ = format;
 }
 
@@ -547,6 +572,7 @@ void PleTableMemory::release() {
         data_ = nullptr;
         size_ = 0;
         mapped_ = 0;
+        load_seconds_ = 0.0;
     }
 }
 

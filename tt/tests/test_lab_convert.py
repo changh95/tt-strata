@@ -370,7 +370,7 @@ def test_the_ple_table_lives_in_anonymous_memory(tmp_path):
     out = tmp_path / "rows.bf16"
     p = subprocess.Popen([str(exe), "ple-mem-check", str(table), str(out)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     line = p.stdout.readline().split()
-    assert line[:3] == ["loaded", "maps=0", "fds=0"] and line[3] == f"rows={rows}"
+    assert line[:3] == ["loaded", "maps=0", "fds=0"] and line[3] == f"rows={rows}" and float(line[4].split("=")[1]) > 0
     with open(table, "r+b") as f:                         # the same file, its bytes all changed: any later file read would see them
         f.write(bytes(len(raw)))
     p.stdin.write("go\n")
@@ -391,3 +391,18 @@ def test_the_ple_readers_use_the_memory_copy_only():
         assert "mem_.load(path" in body and "PleTableMemory mem_;" in body, name
         for banned in ("mmap(", "madvise(", "::open(", "MADV_"):
             assert banned not in body, (name, banned)
+    assert "const PleTableMemory &memory() const" in fast                       # prefill2's C API reports its size, load time and format
+
+
+@pytest.mark.slow
+def test_the_ple_load_refuses_a_host_without_the_room(tmp_path):
+    """PleTableMemory throws before allocating when MemAvailable is below the table plus the margin (here a margin of 1 EiB)."""
+    if shutil.which("g++") is None:
+        pytest.skip("no g++")
+    exe = tmp_path / "lab-convert"
+    subprocess.run([str(TT / "lab" / "convert" / "build_lab_convert.sh"), str(exe)], check=True)
+    table = tmp_path / "ple-table.bin"
+    table.write_bytes(bytes(90 * 4))
+    r = subprocess.run([str(exe), "ple-mem-check", str(table), str(tmp_path / "o.bf16"), str(1 << 60)], capture_output=True, text=True,
+                       input="go\n", timeout=60)
+    assert r.returncode == 1 and "PLE table: needs 360 bytes of RAM" in r.stderr and "MemAvailable is" in r.stderr

@@ -125,7 +125,8 @@ inline void unpack_ple_row160(PleRowFormat format, const uint8_t *in90, uint16_t
 // tt-strata (Q-L A1): the PLE table in anonymous memory. `load` reads the whole file with pread in 64 MiB blocks into one anonymous
 // private mapping (MADV_HUGEPAGE asked), makes it read-only, drops the file's pages from the page cache and closes the file, so lookups
 // never touch the file or the page cache: a cold row of a file mapping cost about 1.8 ms a token (queue240's A/B). No file mapping, no
-// mlock, no pin. The row format comes from `ple-table.format` beside the table (ple_row_format_for).
+// mlock, no pin. The row format comes from `ple-table.format` beside the table (ple_row_format_for). `load` first refuses (throws) when
+// /proc/meminfo's MemAvailable is below the file's size plus `margin_bytes`, so a short host fails before anything is allocated.
 class PleTableMemory {
   public:
     PleTableMemory() = default;
@@ -135,8 +136,13 @@ class PleTableMemory {
     PleTableMemory(const PleTableMemory &) = delete;
     PleTableMemory &operator=(const PleTableMemory &) = delete;
 
-    void load(const std::string &path, size_t min_bytes);
+    static constexpr size_t default_margin_bytes = size_t(4) << 30;
+    void load(const std::string &path, size_t min_bytes, size_t margin_bytes = default_margin_bytes);
     void release();
+    // The pread loop's time, from the open of the file to its close (seconds).
+    double load_seconds() const {
+        return load_seconds_;
+    }
     const uint8_t *data() const {
         return data_;
     }
@@ -151,6 +157,7 @@ class PleTableMemory {
     uint8_t *data_ = nullptr;
     size_t size_ = 0;
     size_t mapped_ = 0;
+    double load_seconds_ = 0.0;
     PleRowFormat format_ = PleRowFormat::bfp4;
 };
 

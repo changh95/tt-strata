@@ -51,12 +51,12 @@ int main(int argc, char **argv) {
             o.write(reinterpret_cast<const char *>(out.data()), std::streamsize(out.size()));
             return o ? 0 : 1;
         }
-        if (cmd == "ple-mem-check" && argc == 4) {
+        if (cmd == "ple-mem-check" && (argc == 4 || argc == 5)) {   // [margin bytes] for the MemAvailable refusal (test)
             // The table through PleTableMemory (the readers' one source): after load, count this process's mappings of the table file
             // and its fds that point at it, say so on stdout, wait for a line on stdin (the caller rewrites the file meanwhile), then
             // write every row decoded from memory.
             PleTableMemory mem;
-            mem.load(argv[2], 0u);
+            mem.load(argv[2], 0u, argc == 5 ? size_t(std::stoull(argv[4])) : PleTableMemory::default_margin_bytes);
             const std::string target = std::filesystem::canonical(argv[2]).string();
             size_t maps = 0, fds = 0;
             std::ifstream m("/proc/self/maps");
@@ -68,7 +68,8 @@ int main(int argc, char **argv) {
                 const auto to = std::filesystem::read_symlink(e.path(), ec);
                 fds += !ec && to.string() == target ? 1u : 0u;
             }
-            std::cout << "loaded maps=" << maps << " fds=" << fds << " rows=" << mem.size() / 90u << std::endl;
+            std::cout << "loaded maps=" << maps << " fds=" << fds << " rows=" << mem.size() / 90u << " seconds=" << mem.load_seconds()
+                      << std::endl;
             std::string go;
             std::getline(std::cin, go);
             const size_t rows = mem.size() / 90u;
@@ -106,6 +107,6 @@ int main(int argc, char **argv) {
     }
     std::fprintf(stderr, "usage: %s convert-shard <shard.safetensors> <out_dir> | finalize-ttq <out_dir> | "
                          "ple-decode <rows90.bin> <out.bf16> <iq4_nl|bfp4> | pack-strips <in.f32> <rows> <cols> <bfp4|bfp8q> <out> | "
-                         "ple-mem-check <ple-table.bin> <out.bf16>\n", argv[0]);
+                         "ple-mem-check <ple-table.bin> <out.bf16> [margin]\n", argv[0]);
     return 2;
 }

@@ -33,6 +33,10 @@ Design note: approved 2026-12-07. Code is cited as `L/` = `tt/lab/extra_code/qwe
        kvalues_iq4nl, rounded to nearest-even BF16.
      - `PleTableMemory` reads the whole table at open into one anonymous mapping, with pread in 64 MiB blocks and MADV_HUGEPAGE asked.
        It makes the mapping read-only, drops the file's page cache and closes the file.
+       - It refuses first (throws, before any allocation) when MemAvailable is below the table plus 4 GiB.
+       - It records the load time (`load_seconds`). `BmFastPleTable::memory()` exposes the size, load time and row format for an
+         engine's INFO (prefill2's C API, Q-L A2).
+       - The memory holds the file's bytes as they are: 90-byte IQ4_NL rows, 28.8 GB.
      - `HostPleTable` and `BmFastPleTable` (`L/qwen38_weights.h`, `L/qwen38_bm_dev_util.h`) take their rows only from it. Their file
        mmap, MADV_RANDOM and the per-lookup MADV_WILLNEED are gone.
    - Why memory: with the table cold in the page cache, tt-lab's 1K decode ran 151.3 tok/s, against 208.6 resident (queue240,

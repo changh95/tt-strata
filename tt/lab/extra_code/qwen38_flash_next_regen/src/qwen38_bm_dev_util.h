@@ -132,6 +132,11 @@ class BmFastPleTable {
         }
     }
 
+    // tt-strata: the table's memory copy (its size, load time and row format), for an engine's INFO.
+    const PleTableMemory &memory() const {
+        return mem_;
+    }
+
     void close_table() {
         if (!workers_.empty()) {
             {
