@@ -24,9 +24,22 @@ constexpr uint32_t write_cmd_buf = 0;
 #ifndef QSA_IDX_BLOCKS
 #define QSA_IDX_BLOCKS 0                               // the reader's select: 0 index rows, 1 block ids and the position
 #endif
+#ifndef QSA_PROBE
+#define QSA_PROBE 0
+#endif
+#ifndef QSA_CMAX                                       // the split (tt/slab/qsa_split.py): list pages a tile, tiles, attend cores
+#define QSA_CMAX 520
+#endif
+#ifndef QSA_TILES
+#define QSA_TILES (QSA_ROWS / 32)
+#endif
+#ifndef QSA_CORES
+#define QSA_CORES 1
+#endif
 constexpr std::pair<std::string_view, uint32_t> kQsaNamedArgs[] = {
     {"QH", QSA_QH}, {"DHt", 8}, {"vDHt", 8}, {"groups", 6 / QSA_QH}, {"rows", QSA_ROWS}, {"idx_cap", 2080},
-    {"idx_blocks", QSA_IDX_BLOCKS}, {"blocks", QSA_BLOCKS}, {"Skt", QSA_SKT}, {"probe", QSA_PROBE}, {"q_dram", 1}, {"idx_dram", 1}};
+    {"idx_blocks", QSA_IDX_BLOCKS}, {"blocks", QSA_BLOCKS}, {"Skt", QSA_SKT}, {"probe", QSA_PROBE}, {"q_dram", 1}, {"idx_dram", 1},
+    {"cmax", QSA_CMAX}, {"tiles", QSA_TILES}, {"cores", QSA_CORES}};
 constexpr uint32_t get_named_compile_time_arg_val(std::string_view name) {
     for (const auto& kv : kQsaNamedArgs) {
         if (kv.first == name) {

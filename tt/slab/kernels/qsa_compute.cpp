@@ -20,7 +20,11 @@
 // probe (timing only; 0 everywhere else): bit 4 passes every page through without math; bit 32 no mask add, bit 64 no tilize (the K
 // and V pages pushed as they are), bit 128 no Q K^T and no P V matmuls: what each part of a chunk costs (the reader's and the writer's
 // bits are in qsa_reader.cpp and qsa_writer.cpp). The values are then wrong.
-// Runtime args: 0 the item count.
+// split 1 (qsa.slab option 2's attend program, docs/tt/prefill-rp3-qsa.md §9; qsa_split_reader.cpp): the item count comes in the first
+// control page (the core's segment count) and each item's control page says, in word 1, whether the segment is partial: then the
+// unnormalized output goes to cb_out and the running max and sum to cb_ml (the writer stores them for the merge program) instead of
+// the normalized rows. The loop is the same.
+// Runtime args: 0 the item count (split 0).
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"
@@ -46,6 +50,7 @@ constexpr uint32_t qsb = get_named_compile_time_arg_val("qsb");
 constexpr uint32_t scale_fp32 = get_named_compile_time_arg_val("scale_fp32");
 constexpr uint32_t k_off_16b = get_named_compile_time_arg_val("k_off_16b");
 constexpr uint32_t probe = get_named_compile_time_arg_val("probe");
+constexpr bool kSplit = get_named_compile_time_arg_val("split") != 0;
 constexpr bool kMaskAdd = (probe & 32) == 0, kTilize = (probe & 64) == 0, kMatmuls = (probe & 128) == 0;
 constexpr uint32_t row_ct = DHt + vDHt;          // a gathered row's width in tiles: [V | K]
 constexpr uint32_t Sqt = QH;                     // query tile-rows: one per head
@@ -76,14 +81,20 @@ void kernel_main() {
     }
     CircularBuffer q_in_cb(cb_q), kv_cb(cb_kv_rm), k_in_cb(cb_k), v_in_cb(cb_v), mask_cb(cb_mask), qk_cb(cb_qk), scale_cb(cb_scale),
         ctrl_cb(cb_ctrl), corr_cb(cb_corr);
-    const uint32_t items = get_arg_val<uint32_t>(0);
+    uint32_t items = get_arg_val<uint32_t>(0);
 
     compute_kernel_hw_startup(cb_kv_rm, cb_k);       // the first operation: the K field's tilize
     scale_cb.wait_front(1);                          // the writer's persistent reduce scaler
+    if constexpr (kSplit) {                          // the core's segment count (qsa_split_reader.cpp)
+        ctrl_cb.wait_front(1);
+        items = ckernel::read_tile_value(cb_ctrl, 0, 0);
+        ctrl_cb.pop_front(1);
+    }
 
     for (uint32_t item = 0; item < items; ++item) {
         ctrl_cb.wait_front(1);
         const uint32_t num_chunks = ckernel::read_tile_value(cb_ctrl, 0, 0);
+        const bool partial = kSplit && ckernel::read_tile_value(cb_ctrl, 0, 1) != 0;
         ctrl_cb.pop_front(1);
 
         CircularBuffer max_prev(cb_max_a), max_cur(cb_max_b);
@@ -227,7 +238,18 @@ void kernel_main() {
             }
             sum_cur.push_back(Sqt);
             out_cur.push_back(Sqt * vDHt);
-            if (is_last) {
+            if (is_last && partial) {
+                // the split's partial segment: its unnormalized output, then its running max and sum, as they are, to the writer
+                // (compute_common.hpp move_block: copy_tile and pack_tile, the input popped)
+                reconfig_data_format_srca(out_cur.get_cb_id());
+                pack_reconfig_data_format(cb_out);
+                configure_single_tile_pack(cb_out);
+                move_block<true>(out_cur.get_cb_id(), cb_out, Sqt * vDHt);
+                pack_reconfig_data_format(cb_ml);
+                configure_single_tile_pack(cb_ml);
+                move_block<true>(max_cur.get_cb_id(), cb_ml, Sqt);
+                move_block<true>(sum_cur.get_cb_id(), cb_ml, Sqt);
+            } else if (is_last) {
                 // out / sum -> cb_out_im (sparse_sdpa_compute.cpp:499-512), the writer's tiles
                 normalize_row_streaming<false, vDHt, dst_size, cb_col_identity, cb_recip, cb_out, scale_fp32>(
                     sum_cur.get_cb_id(), out_cur.get_cb_id(), Sqt, max_cur.get_cb_id());

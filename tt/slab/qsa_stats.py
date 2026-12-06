@@ -155,3 +155,42 @@ def stats(got, want) -> dict:
     gc, wc = g - g.mean(), w - w.mean()
     return {"finite": True, "pcc": round(float((gc @ wc) / (gc.norm() * wc.norm() + 1e-300)), 7),
             "rel": float(f"{float((g - w).norm() / (w.norm() + 1e-300)):.4g}"), "max_abs": float(f"{float((g - w).abs().max()):.4g}")}
+
+
+def flash_split_model(q, k, v, take, bounds, chunk: int = 128, merge_bf16: bool = True):
+    """One 32-row query tile's union-tile flash attention as the device keeps its state (qsa.slab option 2's numerics, docs/tt/
+    prefill-rp3-qsa.md §9): scores, probabilities, the running max, sum and output rounded to bf16 between key chunks (the kernel's CBs),
+    P V and the corrections in fp32 within a chunk; the chunks [bounds[i], bounds[i + 1]) are separate segments (one: the one-program
+    kernel), each keeping its own state, merged against the overall max (each corrected once; accumulated in bf16 as the merge compute's
+    packer accumulates, or in fp32) and normalized, the result rounded to bf16. q [H, 32, D], k and v [n, D] (n a multiple of chunk),
+    take [32, n] bool (the rows' keys). Returns [H, 32, D] float."""
+    import torch
+    bf = lambda x: x.float().bfloat16().float()                  # noqa: E731
+    H, R, D = q.shape
+    segs = []
+    for c0, c1 in zip(bounds, bounds[1:]):
+        m = torch.full((H, R), -1e30)
+        s_sum = torch.zeros(H, R)
+        o = torch.zeros(H, R, D)
+        for c in range(c0, c1):
+            ks = slice(c * chunk, (c + 1) * chunk)
+            s = bf(torch.einsum("hrd,kd->hrk", q, k[ks]))
+            s = bf(s + torch.where(take[:, ks], 0.0, -998244352.0)[None])
+            m_new = bf(torch.maximum(m, s.max(-1).values))
+            p = bf(torch.exp((s - m_new[..., None]) * SCALE))
+            corr = bf(torch.exp((m - m_new) * SCALE))
+            s_sum = bf(s_sum * corr + p.sum(-1))
+            o = bf(o * corr[..., None] + torch.einsum("hrk,kd->hrd", p, v[ks]))
+            m = m_new
+        segs.append((m, s_sum, o))
+    if len(segs) == 1:
+        m, s_sum, o = segs[0]
+        return bf(o / s_sum[..., None])
+    acc = bf if merge_bf16 else (lambda x: x)
+    m = torch.stack([s[0] for s in segs]).max(0).values
+    s_sum, o = torch.zeros(H, R), torch.zeros(H, R, D)
+    for ms, ls, os_ in segs:
+        c = bf(torch.exp((ms - m) * SCALE))
+        s_sum = acc(s_sum + ls * c)
+        o = acc(o + os_ * c[..., None])
+    return bf(o / s_sum[..., None])

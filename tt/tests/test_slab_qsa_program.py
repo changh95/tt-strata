@@ -37,7 +37,7 @@ def qsa(monkeypatch):
     monkeypatch.setitem(sys.modules, "ttnn", t)
     from slab import qsa as SQ
     monkeypatch.setattr(SQ, "_PROGRAMS", {})
-    monkeypatch.setattr(SQ, "STATS", {"calls": 0, "forms": [], "l1_queries": 0, "blocks": 0})
+    monkeypatch.setattr(SQ, "STATS", {"calls": 0, "forms": [], "l1_queries": 0, "blocks": 0, "split": 0})
     return t, mesh, SQ
 
 
@@ -126,7 +126,7 @@ def test_the_drop_in_refuses_what_the_kernels_cannot_read(qsa):
     q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
     out = call(q=q)
     assert out.shape == [1, 6, rows, 256] and ("free", q) in t.calls
-    assert SQ.STATS == {"calls": 1, "forms": [rows], "l1_queries": 0, "blocks": 0}
+    assert SQ.STATS == {"calls": 1, "forms": [rows], "l1_queries": 0, "blocks": 0, "split": 0}
     (program,) = t.calls[-2][1].values()
     reader = next(k for k in program.kernels if "reader" in k.kernel_source)
     assert dict(reader.named_compile_time_args)["q_dram"] == 1 and dict(reader.named_compile_time_args)["idx_dram"] == 1
@@ -427,3 +427,77 @@ def test_serves_blocks_needs_the_compact_form_and_this_modules_attention_rows(qs
     assert not SQ.serves_blocks(types.SimpleNamespace(SlabSparseBlocks=form))                         # no QSA hook at all
     assert SQ.compact_of(types.SimpleNamespace(ids=1, kv_block_start=2, rows=512)) == (1, 2, 512)
     assert SQ.compact_of(dram(FakeTensor([1, 1, 512, 2080], "uint32", "ROW_MAJOR_LAYOUT"))) is None
+
+
+# ---- the split (qsa.slab option 2, tt/slab/qsa_split.py, docs/tt/prefill-rp3-qsa.md §9) -----------------------------------------------
+@pytest.mark.parametrize("rows, select", [(2048, "rows"), (1024, "blocks"), (512, "rows")])
+def test_the_split_programs_give_every_kernel_what_it_reads(qsa, rows, select):
+    t, mesh, SQ = qsa
+    from slab import qsa_split as SS
+    T = 131072
+    shape = SS.SplitShape(rows=rows, allocated=T, cores=110, select=select)
+    prog = SS.SlabQsaSplit(mesh, shape)
+    q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
+    cache = dram(FakeTensor([1, 1, T, 512], "bfloat16", "ROW_MAJOR_LAYOUT"))
+    if select == "blocks":
+        idx, pos = blocks_inputs(rows)
+    else:
+        idx, pos = dram(FakeTensor([1, 1, rows, 2080], "uint32", "ROW_MAJOR_LAYOUT")), None
+    t.calls.clear()
+    out = prog.run(q, idx, cache, pos)
+    ops = [c for c in t.calls if isinstance(c[0], list)]
+    frees = [c[1] for c in t.calls if c[0] == "free"]
+    assert len(ops) == 3 and len(frees) == 4 and out.shape == [1, 6, rows, 256]
+    (mark_io, mark_pd), (attend_io, attend_pd), (merge_io, merge_pd) = ops
+    lst, counts = mark_io[-1], mark_io[-2]
+    assert lst.shape == [1, 1, shape.tiles * shape.cmax, 256] and counts.shape == [1, 1, shape.tiles, 16]
+    part_o, part_ml = attend_io[4], attend_io[5]
+    assert part_o.shape == [1, 1, shape.slots * 6 * 32, 256] and part_ml.shape == [1, 1, shape.slots * 12 * 32, 32]
+    assert attend_io[-1] is out and merge_io[-1] is out and {id(x) for x in frees} == {id(lst), id(counts), id(part_o), id(part_ml)}
+    progs = {name: next(iter(pd.values())) for name, pd in (("mark", mark_pd), ("attend", attend_pd), ("merge", merge_pd))}
+    for name, program in progs.items():
+        for k in program.kernels:
+            src = Path(k.kernel_source)
+            assert named_of(src) <= {n for n, _ in k.named_compile_time_args}, (name, src.name)
+        cbs = {fmt.buffer_index: cb.total_size for cb in program.cbs for fmt in cb.format_descriptors}
+        assert sum(cbs.values()) == shape.l1_bytes()[name] <= L1_FREE_KCB40, name
+    mark = progs["mark"].kernels[0]
+    assert dict(mark.named_compile_time_args)["idx_blocks"] == int(select == "blocks")
+    assert mark.common_runtime_args == [idx.addr, lst.addr, counts.addr, *([pos.addr] if pos is not None else [])]
+    reader, writer, compute = progs["attend"].kernels
+    assert Path(reader.kernel_source).name == "qsa_split_reader.cpp" and Path(compute.kernel_source).name == "qsa_compute.cpp"
+    assert dict(compute.named_compile_time_args)["split"] == 1 and dict(reader.named_compile_time_args)["cores"] == 110
+    assert reader.common_runtime_args == [q.addr, lst.addr, counts.addr, cache.addr]
+    assert writer.common_runtime_args == [out.addr, part_o.addr, part_ml.addr]
+    seen = sorted(args[0] for col in reader.runtime_args.values() for args in col.values())
+    assert seen == list(range(110))                                                  # every attend core its own index
+    tiles = sorted(args[1] for col in mark.runtime_args.values() for args in col.values())
+    assert tiles == list(range(shape.tiles))
+    mreader = progs["merge"].kernels[0]
+    assert sorted(args[0] for col in mreader.runtime_args.values() for args in col.values()) == list(range(shape.tiles))
+    assert mreader.common_runtime_args == [counts.addr, part_o.addr, part_ml.addr]
+    # the scratch layouts as the kernels lay them out (their S_END), and the merge's in-place max CB exactly QH tiles
+    blocks_words = (T // 4 * 4 + 63) // 64 * 64
+    ids = 512 if select == "blocks" else 2080
+    assert shape.mark_scratch() == blocks_words + 2 * ids * 4 + (64 if select == "blocks" else 0) + 128 + 2 * 1024 + 64
+    assert shape.merge_cb_pages()[SQ.CB["m_acc"]] == (2048, 6)
+
+
+def test_the_drop_in_takes_the_split_when_its_switch_is_on(qsa, monkeypatch):
+    t, mesh, SQ = qsa
+    from slab import qsa_split as SS
+    rows, T = 2048, 131072
+    attention = types.SimpleNamespace(mesh_device=mesh)
+    cache = dram(FakeTensor([1, 1, T, 512], "bfloat16", "ROW_MAJOR_LAYOUT"))
+    state, constants = types.SimpleNamespace(packed_kv_cache=cache), types.SimpleNamespace(rows=rows)
+    monkeypatch.setenv(SS.SPLIT_ENV, "1")
+    q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
+    SQ.attention_rows(attention, q, dram(FakeTensor([1, 1, rows, 2080], "uint32", "ROW_MAJOR_LAYOUT")), state, constants)
+    assert SQ.STATS["split"] == 1 and isinstance(next(iter(SQ._PROGRAMS.values())), SS.SlabQsaSplit)
+    assert sum(isinstance(c[0], list) for c in t.calls) == 3
+    monkeypatch.setenv(SS.SPLIT_ENV, "0")                                        # off again: the one program (its own cache entry)
+    q = dram(FakeTensor([1, 6, rows, 256], "bfloat16", "TILE_LAYOUT"))
+    SQ.attention_rows(attention, q, dram(FakeTensor([1, 1, rows, 2080], "uint32", "ROW_MAJOR_LAYOUT")), state, constants)
+    assert SQ.STATS["split"] == 1 and len(SQ._PROGRAMS) == 2
+    with pytest.raises(ValueError, match="cores"):
+        SS.SlabQsaSplit(mesh, SS.SplitShape(rows=rows, allocated=T, cores=111))

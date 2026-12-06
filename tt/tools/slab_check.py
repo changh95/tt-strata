@@ -6,7 +6,7 @@
     slab_check.py moe       --out OUT.json [--layer 24] [--prompt-name code-review-4000-r0] [--reps 10] [--no-oracle] [--dispatch device]
                             [-- ENGINE OPTIONS]
     slab_check.py qsa       --out OUT.json [--tap-only] [--qsa-layer 23|mtp] [--prompt-name code-review-32000-r0] [--p0-tokens 2560]
-                            [--qsa-qh 6] [--qsa-skt 4] [--qsa-also 3:4,6:2] [--qsa-blocks] [-- ENGINE OPTIONS]
+                            [--qsa-qh 6] [--qsa-skt 4] [--qsa-also 3:4,6:2] [--qsa-blocks] [--qsa-split] [-- ENGINE OPTIONS]
     slab_check.py qsa-synthetic --out OUT.json [--qsa-qh 6] [--qsa-skt 4] [--qsa-also ...] [--qsa-far 12288] [-- ENGINE OPTIONS]
     slab_check.py gr        --out OUT.json [--gr-layers 0,23,47] [--gr-ours] [--gr-programs] [--gr-variant K=V,...] [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [-- ENGINE OPTIONS]
     slab_check.py ple       --out OUT.json [--prompt-name code-review-32000-r0] [--p0-tokens 2560] [--reps 10] [--ple-chunks] [-- ENGINE OPTIONS]
@@ -67,6 +67,9 @@ next to the demo's op; each --qsa-also shape (heads per work item : key tiles pe
 also the main shape's blocks select (docs/tt/prefill-rp3-qsa.md §8) on each row's block ids taken from the tapped rows and the slab's
 position: the tapped rows must be those ids' expansion (indexer_stats.closed_form), its rows bit for bit the index rows' (and repeat), and
 both timed (verdict_blocks). With the served config's --prefill-indexer blocks the tap needs index rows: tap_engine runs `slab` instead.
+--qsa-split: also the split (tt/slab/qsa_split.py, docs/tt/prefill-rp3-qsa.md §9; not bit-equal) on the same tapped inputs, as the shape
+"split" of --qsa-also (repeat, kernel, accuracy against the oracle and the demo), with its margins against the demo per chip and its time
+(verdict_split).
 
 **gr** (P1 RP2a step (a), docs/tt/prefill-rp2-gr.md): the engine opened with the gated residual's slab read and write wrapped in this
 process (tt/slab/gr_tap.py, no demo patch) for the --gr-layers backbone layers, both blocks; the same two requests as `qsa`, each followed
@@ -877,6 +880,9 @@ def tap_engine(mode: str, ens, environ=os.environ) -> dict:
     if switch == "prefill_qsa" and getattr(ens, "prefill_indexer", "demo") == "blocks":
         changed["prefill_indexer"] = "blocks"                    # blocks needs our QSA hook (refused otherwise): the tap reads index rows
         ens.prefill_indexer = "slab"
+    if switch == "prefill_qsa" and getattr(ens, "qsa_split", "off") == "on":
+        changed["qsa_split"] = "on"                              # the split is our QSA hook's (refused without it); --qsa-split runs it here
+        ens.qsa_split = "off"
     if switch == "prefill_moe":
         changed["expert_layout"] = getattr(ens, "expert_layout", "packed")
         ens.expert_layout = "packed"
@@ -1913,6 +1919,8 @@ def run_qsa(ns, ens, log) -> dict:
             report.update(qsa_verdicts(report, [n for n, _ in prompts]))
             if getattr(ns, "qsa_blocks", False):
                 report["verdict_blocks"] = verdict_blocks({n: report["ours"].get(n, {}).get("blocks") for n, _ in prompts})
+            if getattr(ns, "qsa_split", False):
+                report["verdict_split"] = verdict_split(report, [n for n, _ in prompts])
     finally:
         if guard is not None:
             guard.restore()
@@ -2050,6 +2058,11 @@ def run_ours_qsa(ttnn, mesh, tap: dict, ns, ours_rep: dict, name: str, log, guar
             outs[key] = got
         if i == 0 and getattr(ns, "qsa_blocks", False) and dev is not None:
             rec["blocks"] = run_blocks_select(ttnn, mesh, tap["query"], cache, dev, shape, got, ns.reps, log, guard, f"{name} {key}")
+        if i == 0 and getattr(ns, "qsa_split", False):
+            r_split, got_split = run_split_qsa(ttnn, mesh, tap["query"], tap["indices"], cache, shape, ns.reps, log, guard, f"{name} split")
+            rec.setdefault("also", {})["split"] = r_split
+            if got_split:
+                outs["split"] = got_split
     keep: list = []
 
     def demo_call():
@@ -2129,6 +2142,62 @@ def run_blocks_select(ttnn, mesh, query, cache, dev: dict, rows_shape, rows_got:
     rec["equal_to_rows"] = bool(got) and len(got) == len(rows_got) and all(torch.equal(a, b) for a, b in zip(got, rows_got))
     log(json.dumps({"blocks": what, **{k: v for k, v in rec.items() if k != "shape"}}))
     return rec
+
+
+def run_split_qsa(ttnn, mesh, query, indices, cache, rows_shape, reps: int, log, guard, what: str) -> tuple[dict, list]:
+    """The split (tt/slab/qsa_split.py: mark, attend over the whole grid, merge) on the same inputs as `rows_shape`: twice (bit-equal) and
+    timed as run_qsa_shape; per chip [6, rows, 256] float. Errors reported, not raised."""
+    import torch
+    from slab import qsa_split as SS
+    grid = mesh.compute_with_storage_grid_size()
+    shape = SS.SplitShape(rows=rows_shape.rows, allocated=rows_shape.allocated, cores=grid.x * grid.y, skt=rows_shape.skt)
+    rec: dict = {"shape": dataclasses.asdict(shape), "l1_bytes": shape.l1_bytes(), "cores": shape.cores}
+    try:
+        prog = SS.SlabQsaSplit(mesh, shape)
+        t0 = time.perf_counter()
+        with bounded(f"our QSA split, {what} (first runs)", STEP_BUDGET_S, log):
+            a = prog.run(query, indices, cache)
+            b = prog.run(query, indices, cache)
+            ttnn.synchronize_device(mesh)
+        rec["first_runs_s"] = round(time.perf_counter() - t0, 2)
+    except Exception as e:                                       # noqa: BLE001
+        rec["error"] = f"{type(e).__name__}: {str(e)[:400]}"
+        return rec, []
+    got = [ttnn.to_torch(d).float()[0] for d in ttnn.get_device_tensors(a)]
+    again = [ttnn.to_torch(d).float()[0] for d in ttnn.get_device_tensors(b)]
+    ttnn.deallocate(a)
+    ttnn.deallocate(b)
+    rec["repeat_equal"] = all(torch.equal(x, y) for x, y in zip(got, again))
+    rec["finite"] = all(bool(torch.isfinite(x).all()) for x in got)
+    keep: list = []
+    rec["ms"] = time_trace(ttnn, mesh, lambda: prog.run(query, indices, cache), reps, keep, log, f"the timing trace of our QSA split, {what}",
+                           guard)
+    for t in keep:
+        ttnn.deallocate(t)
+    log(json.dumps({"ours": what, **{k: v for k, v in rec.items() if k != "shape"}}))
+    return rec, got
+
+
+def verdict_split(report: dict, names: list) -> dict:
+    """--qsa-split: the split's gates (its --qsa-also verdicts: kernel, accuracy against the demo per chip, repeat; qsa_verdicts) and, per
+    request and chip, its rel and PCC against the float64 oracle next to ours unsplit and the demo's, with the margin to the demo (the
+    accuracy rule: split rel <= demo rel, split PCC >= demo PCC); its time a layer against ours unsplit."""
+    av = (report.get("also_verdicts") or {}).get("split")
+    if not av:
+        return {"pass": False, "why": "the split did not run (see ours.*.also.split.error)"}
+    chips = []
+    for n in names:
+        a = report[n].get("also", {}).get("split", {})
+        for d, o in enumerate(a.get("vs_oracle", [])):
+            demo, ours = report[n]["demo_vs_oracle"][d], report[n]["ours_vs_oracle"][d]
+            chips.append({"request": n, "chip": d, "split_rel": o["rel"], "ours_rel": ours["rel"], "demo_rel": demo["rel"],
+                          "margin_rel": round(demo["rel"] - o["rel"], 6), "split_pcc": o["pcc"], "demo_pcc": demo["pcc"],
+                          "margin_pcc": round(o["pcc"] - demo["pcc"], 7)})
+    ms = {n: {"ours": (report.get("ours", {}).get(n) or {}).get("ms"),
+              "split": ((report.get("ours", {}).get(n) or {}).get("also", {}).get("split") or {}).get("ms")} for n in names}
+    ok = bool(chips) and all(av.get(v) for v in ("verdict_kernel", "verdict_accuracy", "verdict_repeat"))
+    return {"pass": ok, "gates": av, "min_margin_rel": min((c["margin_rel"] for c in chips), default=None),
+            "min_margin_pcc": min((c["margin_pcc"] for c in chips), default=None), "chips": chips, "ms": ms}
 
 
 def verdict_blocks(recs: dict) -> dict:
@@ -2300,6 +2369,17 @@ def run_qsa_synthetic(ns, ens, log) -> dict:
                 ttnn.deallocate(ql1)
                 report["l1_query"] = rec
                 log(json.dumps({"l1_query": rec}))
+            if getattr(ns, "qsa_split", False):                  # the split on the same inputs (tt/slab/qsa_split.py)
+                main = SQ.QsaShape(rows=rows, allocated=T, qh=ns.qsa_qh, skt=ns.qsa_skt)
+                rec, got = run_split_qsa(ttnn, mesh, qd, idxd, cd, main, ns.reps, log, guard, f"{case} split")
+                rec["vs_oracle"] = []
+                for c in range(chips) if got else ():
+                    ref = Q.oracle(q[0, c * SQ.HEADS:(c + 1) * SQ.HEADS].float(), idx, cache[c, 0].float(), real)
+                    rec["vs_oracle"].append(Q.stats(got[c][:, :real], ref))
+                    del ref
+                rec["main_ms"] = rep["shapes"].get(main.key, {}).get("ms")
+                rep["split"] = rec
+                log(json.dumps({"split": case, **{k: v for k, v in rec.items() if k != "shape"}}, default=str))
             for probe in qsa_probes(ns.qsa_probes):              # timing only: work left out (the values are wrong; in no verdict)
                 shape = SQ.QsaShape(rows=rows, allocated=T, qh=ns.qsa_qh, skt=ns.qsa_skt, probe=probe)
                 rep.setdefault("probes", {})[shape.key] = time_qsa_probe(ttnn, mesh, qd, idxd, cd, shape, ns.reps, log, guard,
@@ -2330,6 +2410,13 @@ def run_qsa_synthetic(ns, ens, log) -> dict:
             report["verdict_l1_query"] = {"pass": bool(l1.get("equal_to_dram_query") and l1.get("repeat_equal")), "l1_query_ms": l1.get("ms"),
                                           "dram_query_ms": l1.get("dram_query_ms"), "copy_to_dram_ms": l1.get("copy_to_dram_ms")}
         report["verdict_contract"] = {"pass": all(c["contract"]["pass"] for c in report["cases"].values())}
+        if getattr(ns, "qsa_split", False):                      # the split: the broken-kernel bar against the oracle, repeat, its time
+            sp = {case: c.get("split") or {} for case, c in report["cases"].items() if case != "common"}
+            k = verdict([{"vs_oracle": x} for r in sp.values() for x in r.get("vs_oracle", [])], "vs_oracle", pcc=QSA_KERNEL_PCC,
+                        rel=QSA_KERNEL_REL)
+            report["verdict_split"] = {"pass": bool(k["pass"] and sp and all(r.get("repeat_equal") and r.get("finite") for r in sp.values())),
+                                       "kernel": k, "ms": {case: (r.get("main_ms"), r.get("ms")) for case, r in sp.items()},
+                                       "errors": {case: r["error"] for case, r in sp.items() if "error" in r}}
         if "common" in report["cases"]:                          # reported: the MTP layer's hypothesis (docs/tt/prefill-rp3-qsa.md §7)
             c = report["cases"]["common"]
             m = verdict([{"vs_oracle": s} for s in c.get("bf16_model_vs_oracle", [])], "vs_oracle", pcc=QSA_KERNEL_PCC, rel=QSA_KERNEL_REL)
@@ -2679,6 +2766,10 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--qsa-also", default="",
                     help="qsa, qsa-synthetic: other shapes of our kernel, qh:skt[:fidelity][:dN],..., checked and timed too")
     ap.add_argument("--qsa-far", type=int, default=12288, help="qsa-synthetic: the far slab's position (512 random blocks a row)")
+    ap.add_argument("--qsa-split", action="store_true",
+                    help="qsa: also the split (tt/slab/qsa_split.py, docs/tt/prefill-rp3-qsa.md §9) on the tapped inputs: repeat, kernel, "
+                         "accuracy against the oracle and the demo with the margins per chip, its time (verdict_split); qsa-synthetic: on "
+                         "p0 and far against the oracle (the broken-kernel bar), repeat, its time")
     ap.add_argument("--qsa-blocks", action="store_true",
                     help="qsa: also the main shape's blocks select (block ids from the tapped rows and the position; docs/tt/prefill-rp3-qsa.md "
                          "§8): bit-equal to the index rows' run, timed (verdict_blocks)")
@@ -2775,7 +2866,7 @@ def main(argv: list[str]) -> int:
                                           "verdict_kernel", "verdict_kernels_lowfi", "verdict_l1_query", "also_verdicts", "verdict_model", "verdict_vs_oracle", "verdict_vs_demo", "verdict_accuracy",
                                           "verdict_ms", "ms", "gbps", "bounds", "calibrated", "tap", "miss_guard", "verdict_contract", "verdict_repeat", "verdict_ple", "verdict_gr",
                                           "verdict_layouts", "verdict_projections", "verdict_speed", "warmed", "ours", "summary", "verdict_g2", "verdict_variants", "verdict_cs",
-                                          "verdict_ple_chunks", "verdict_bitequal", "late", "form_errors",
+                                          "verdict_ple_chunks", "verdict_bitequal", "late", "form_errors", "verdict_blocks", "verdict_split",
                                           "sums_vs_oracle", "error", "close_errors")
                if k in report}
     print(json.dumps(summary, indent=1, default=str), flush=True)

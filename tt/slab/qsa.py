@@ -36,7 +36,8 @@ ROW_BYTES = 2 * HEAD_DIM * 2       # a cache row [V | K] bf16
 TILE_BYTES = 2048
 CB = {"ctrl": 0, "q": 1, "kv_rm": 2, "k": 3, "v": 4, "mask": 5, "scale": 6, "col_identity": 7, "recip": 8, "qk": 9, "max_a": 10,
       "max_b": 11, "sum_a": 12, "sum_b": 13, "out_a": 14, "out_b": 15, "corr": 16, "out": 17, "scratch": 18, "cols": 19,
-      "wscratch": 20}                # kernels/qsa_cbs.hpp
+      "wscratch": 20, "ml": 21, "m_in": 22, "l_in": 23, "o_in": 24, "m_acc": 25, "sum_acc": 26, "out_acc": 27,
+      "wctrl": 28}                   # kernels/qsa_cbs.hpp (21 .. 28: the split, tt/slab/qsa_split.py)
 COLS_HEAD = 16                     # a cb_cols page's header words (kernels/qsa_cbs.hpp)
 CTRL_PAGE = 64
 DST_TILES_FP32 = 4                 # DEST tiles with an fp32 DEST, half sync (sparse_sdpa_program_factory.cpp:296-306)
@@ -168,7 +169,7 @@ class SlabQsa:
                    ("idx_blocks", int(blocks)), ("blocks", s.allocated // 4), ("Skt", s.skt), ("probe", s.probe)]
         named_w = [("QH", s.qh), ("vDHt", DHT), ("groups", s.groups), ("rows", s.rows), ("Skt", s.skt), ("probe", s.probe)]
         named_c = [("QH", s.qh), ("DHt", DHT), ("vDHt", DHT), ("Skt", s.skt), ("qsb", qsb_of(s.qh)), ("scale_fp32", scale_bits()),
-                   ("k_off_16b", HEAD_DIM * 2 // 16), ("probe", s.probe)]
+                   ("k_off_16b", HEAD_DIM * 2 // 16), ("probe", s.probe), ("split", 0)]
         cc = ttnn.ComputeConfigDescriptor()
         cc.math_fidelity = getattr(ttnn.MathFidelity, s.fidelity)
         cc.fp32_dest_acc_en = True
@@ -245,8 +246,8 @@ def check_blocks(ttnn, ids, pos, rows: int) -> None:
 
 
 # ---- the drop-in (QWEN38_SLAB_QSA=slab.qsa:attention_rows; the demo hook of tt/patches/p1-slab-qsa) -------------------------------------
-_PROGRAMS: dict = {}               # (id(mesh), rows, allocated, select) -> SlabQsa
-STATS = {"calls": 0, "forms": [], "l1_queries": 0, "blocks": 0}
+_PROGRAMS: dict = {}               # (id(mesh), rows, allocated, select, split) -> SlabQsa or tt/slab/qsa_split.py SlabQsaSplit
+STATS = {"calls": 0, "forms": [], "l1_queries": 0, "blocks": 0, "split": 0}
 
 
 def serves_blocks(demo_qsa) -> bool:
@@ -288,13 +289,22 @@ def attention_rows(attention, query, sparse_indices, state, constants):
     select = "rows" if compact is None else "blocks"
     STATS["l1_queries"] += int(not is_dram(ttnn, query))
     mesh = attention.mesh_device
-    key = (id(mesh), rows, int(cache.shape[-2]), select)
+    import os
+    from slab import qsa_split as SS
+    split = SS.split_on(os.environ)
+    key = (id(mesh), rows, int(cache.shape[-2]), select, split)
     qsa = _PROGRAMS.get(key)
     if qsa is None:
-        qsa = _PROGRAMS[key] = SlabQsa(mesh, QsaShape(rows=rows, allocated=int(cache.shape[-2]), select=select))
-        STATS["forms"] = sorted({r for (_, r, _, _) in _PROGRAMS})
+        if split:
+            grid = mesh.compute_with_storage_grid_size()
+            qsa = SS.SlabQsaSplit(mesh, SS.SplitShape(rows=rows, allocated=int(cache.shape[-2]), cores=grid.x * grid.y, select=select))
+        else:
+            qsa = SlabQsa(mesh, QsaShape(rows=rows, allocated=int(cache.shape[-2]), select=select))
+        _PROGRAMS[key] = qsa
+        STATS["forms"] = sorted({r for (_, r, *_) in _PROGRAMS})
     out = qsa.run(query, indices, cache, pos)
     ttnn.deallocate(query)
     STATS["calls"] += 1
     STATS["blocks"] += int(compact is not None)
+    STATS["split"] += int(split)
     return out

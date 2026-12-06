@@ -203,3 +203,64 @@ def test_the_run_config_uses_the_paths_own_records_or_only_reports(tmp_path, mon
     assert "--prefill-qsa" not in a and a[a.index("--replay-records") + 1] == str(moe_rec)
     with pytest.raises(SystemExit):
         M.main([*base, "--prefill-qsa", "slab", "--tt-metal", "pinned"])  # the pinned tree has no hook
+
+
+def test_the_split_switch_sets_its_variable_and_refuses_what_it_must():
+    """--qsa-split on (qsa.slab option 2): STRATA_QSA_SPLIT=1 for tt/slab/qsa.py, only with --prefill-qsa slab; off refuses an environment
+    that would turn it on behind the switch's back."""
+    assert E.build_parser().parse_args(["--serve"]).qsa_split == "off"
+    assert E.build_parser().parse_args(["--serve", "--qsa-split", "on"]).qsa_split == "on"
+    env: dict = {}
+    E.apply_qsa_split_env(env, argparse.Namespace(qsa_split="on", prefill_qsa="slab"))
+    assert env == {"STRATA_QSA_SPLIT": "1"}
+    E.apply_qsa_split_env({"STRATA_QSA_SPLIT": "1"}, argparse.Namespace(qsa_split="on", prefill_qsa="slab"))
+    with pytest.raises(SystemExit, match="--prefill-qsa slab"):
+        E.apply_qsa_split_env({}, argparse.Namespace(qsa_split="on", prefill_qsa="demo"))
+    with pytest.raises(SystemExit, match="holds"):
+        E.apply_qsa_split_env({"STRATA_QSA_SPLIT": "yes"}, argparse.Namespace(qsa_split="on", prefill_qsa="slab"))
+    with pytest.raises(SystemExit, match="off"):
+        E.apply_qsa_split_env({"STRATA_QSA_SPLIT": "1"}, argparse.Namespace(qsa_split="off", prefill_qsa="slab"))
+    env = {}
+    E.apply_qsa_split_env(env, argparse.Namespace())                     # (callers that build their own namespace: off)
+    assert env == {}
+    stats = types.SimpleNamespace(STATS={"calls": 3, "forms": [2048], "l1_queries": 3, "blocks": 0, "split": 3})
+    assert D.prefill_qsa_info({"QWEN38_SLAB_QSA": "slab.qsa:attention_rows"}, {"slab.qsa": stats})["prefill_qsa_split"] == "3"
+
+
+def test_the_run_config_takes_the_split_with_its_own_records_only(tmp_path, monkeypatch):
+    tree = tmp_path / "tt-metal-p1"
+    (tree / "ttnn" / "ttnn").mkdir(parents=True)
+    (tree / "ttnn" / "ttnn" / "_ttnn.so").write_bytes(b"")
+    (tree / "python_env").mkdir()
+    monkeypatch.setattr(M, "PATCHED_TT_METAL", tree)
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    monkeypatch.setattr(M, "DATA", tmp_path)
+    (tmp_path / "ref").mkdir()
+    qsa_rec = tmp_path / "ref" / "pack-q2_0-resident-mtp-slabmoe-slabqsa-greedy-records.jsonl"
+    for name in ("pack-q2_0-resident-mtp-slabmoe-greedy-records.jsonl", qsa_rec.name):
+        (tmp_path / "ref" / name).write_text("{}\n")
+    out = tmp_path / "cfg.json"
+    base = ["--tokenizer", "/t", "--profile", "tt-quietbox-2", "--pack", str(pack), "--cache-root", str(tmp_path / "c"),
+            "--log", str(tmp_path / "l" / "e.log"), "--out", str(out), "--decode", "resident-mtp", "--fabric", "line"]
+    args = lambda: json.loads(out.read_text())["args"]  # noqa: E731
+    M.main(base)                                                         # no split records: off
+    a = args()
+    assert "--qsa-split" not in a and a[a.index("--replay-records") + 1] == str(qsa_rec)
+    M.main([*base, "--qsa-split", "on"])                                 # asked on without its records: every replay only reported
+    a = args()
+    assert a[a.index("--qsa-split") + 1] == "on" and a[a.index("--replay-gate") + 1] == "report"
+    split_rec = tmp_path / "ref" / "pack-q2_0-resident-mtp-slabmoe-slabqsa-qsasplit-greedy-records.jsonl"
+    split_rec.write_text("{}\n")
+    assert M.pack_records_default("Q2_0", tmp_path, decode="resident-mtp", prefill_moe="slab", prefill_qsa="slab", qsa_split="on") == split_rec
+    M.main(base)                                                         # its records exist: the default, required
+    a = args()
+    assert a[a.index("--qsa-split") + 1] == "on" and a[a.index("--replay-records") + 1] == str(split_rec)
+    assert a[a.index("--replay-gate") + 1] == "require"
+    M.main([*base, "--qsa-split", "off"])                                # asked off: the slab QSA's records
+    a = args()
+    assert "--qsa-split" not in a and a[a.index("--replay-records") + 1] == str(qsa_rec)
+    with pytest.raises(SystemExit):
+        M.main([*base, "--qsa-split", "on", "--prefill-qsa", "demo"])
+    with pytest.raises(SystemExit, match="--prefill-qsa slab"):
+        M.build("tt-quietbox-2", "/tok", "/ckpt", "/cache", prefill_slab="2048", qsa_split="on")

@@ -198,5 +198,22 @@ def test_tap_engine_reports_what_it_changed():
     assert (ens.prefill_qsa, ens.prefill_indexer) == ("demo", "slab")
     ens = argparse.Namespace(prefill_qsa="slab", prefill_indexer="slab")
     assert S.tap_engine("qsa", ens, {}) == {"prefill_qsa": "slab"} and ens.prefill_indexer == "slab"
+    ens = argparse.Namespace(prefill_qsa="slab", qsa_split="on")                  # the split needs our QSA hook: --qsa-split runs it there
+    assert S.tap_engine("qsa", ens, {}) == {"prefill_qsa": "slab", "qsa_split": "on"} and ens.qsa_split == "off"
     with pytest.raises(ValueError):
         S.tap_environment("synthetic", argparse.Namespace(rows=2048), ens, env)
+
+
+def test_verdict_split_reports_the_margins_and_gates_on_the_split_verdicts():
+    chip = lambda rel, pcc: {"rel": rel, "pcc": pcc, "finite": True}  # noqa: E731
+    rep = {"also_verdicts": {"split": {"verdict_kernel": True, "verdict_accuracy": True, "verdict_repeat": True, "verdict_vs_demo": True}},
+           "ours": {"p0": {"ms": 1.7, "also": {"split": {"ms": 1.6}}}, "last": {"ms": 4.4, "also": {"split": {"ms": 2.3}}}}}
+    for n, demo_rel in (("p0", 0.08), ("last", 0.082)):
+        rep[n] = {"demo_vs_oracle": [chip(demo_rel, 0.996)] * 2, "ours_vs_oracle": [chip(0.079, 0.997)] * 2,
+                  "also": {"split": {"vs_oracle": [chip(0.0775, 0.9971), chip(0.078, 0.997)]}}}
+    v = S.verdict_split(rep, ["p0", "last"])
+    assert v["pass"] and v["min_margin_rel"] == pytest.approx(0.002) and v["min_margin_pcc"] == pytest.approx(0.001)
+    assert len(v["chips"]) == 4 and v["ms"]["last"] == {"ours": 4.4, "split": 2.3}
+    rep["also_verdicts"]["split"]["verdict_accuracy"] = False
+    assert not S.verdict_split(rep, ["p0", "last"])["pass"]
+    assert not S.verdict_split({"also_verdicts": {}}, ["p0"])["pass"]

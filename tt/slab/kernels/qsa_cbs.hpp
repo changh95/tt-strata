@@ -25,6 +25,11 @@ constexpr uint32_t cb_out = 17;          // compute -> writer: the normalized ou
 constexpr uint32_t cb_scratch = 18;      // reader: the block words, the index rows, the tile rows' largest ids, the chunk's keys
 constexpr uint32_t cb_cols = 19;         // reader -> writer: per chunk its key count, a last-chunk flag and its keys' columns (COLS_*)
 constexpr uint32_t cb_wscratch = 20;     // writer: a key tile's row words
+// qsa.slab option 2, the split (qsa_split_*.cpp, qsa_mark.cpp, qsa_merge_*.cpp; docs/tt/prefill-rp3-qsa.md §9)
+constexpr uint32_t cb_ml = 21;           // attend, compute -> writer: a partial segment's running max then sum [2 QH]
+constexpr uint32_t cb_m_in = 22, cb_l_in = 23, cb_o_in = 24;      // merge, reader -> compute: a segment's max [QH], sum [QH], out [QH x vDHt]
+constexpr uint32_t cb_m_acc = 25, cb_sum_acc = 26, cb_out_acc = 27;  // merge, compute: the tile's max [QH], the merged sum [QH] and out
+constexpr uint32_t cb_wctrl = 28;        // merge, reader -> writer: one page, word 0 the tile's segment count
 
 // a cb_cols page: word 0 the chunk's key count, word 1 1 on the item's last chunk, words COLS_HEAD .. COLS_HEAD + Skt x 32 the columns
 // (bit r: row r takes the key)

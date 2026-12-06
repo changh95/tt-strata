@@ -324,3 +324,71 @@ the demo against the oracle PCC 0.9958-0.9994, rel 0.035-0.091; ours PCC 0.99994
 - **Expected.** Per item the marking reads 32 x 2 KB instead of 32 x 8 KB and walks min(complete, 512) ids instead of up to 2,051: about
   -0.55 to -0.65 ms an item from the 0.73, so about -0.6 ms a layer and -7 to -8 ms a slab at every position (12 layers and the MTP
   layer's), plus the expansion (0.05 to 0.1 ms a layer with step (b)'s kernel, more with the ttnn chain).
+
+## 9. Option 2: the split, a layer's chunks over every core (`--qsa-split on`; built, not on the device yet)
+- **Why.** A layer's 64 items (32-row query tiles, all 6 heads) run in one wave on 110 cores, and the layer waits for its heaviest tile:
+  near 30K about 111 chunks of 128 keys against a median of 84, while 46 cores idle. Which tiles are heavy depends on the data, so a
+  static split (46 fixed tiles on two cores each) still waits for the heaviest of the other 18 (about 100 chunks: -0.4 ms a layer). The
+  split instead spreads the layer's chunks evenly over every core: about 64 x 84 / 110 = 49 chunks a core.
+- **Three programs a layer** (tt/slab/qsa_split.py; all generic_op: they own nothing). **Mark** (kernels/qsa_mark.cpp, a core a tile):
+  the tile's union from its index rows or, with --prefill-indexer blocks, its block ids (the slab reader's marking, §8), written chunk
+  by chunk as a key list (page t x cmax + c: the chunk's keys, then their row columns; cmax = 32 x 2,080 / 128 = 520 pages bound any
+  tile) and its key count (word 0 of a 64-byte counts page). **Attend** (kernels/qsa_split_reader.cpp, qsa_compute.cpp with split 1,
+  qsa_split_writer.cpp, every core): each core reads the 64 counts and takes the positions [k T / N, (k + 1) T / N) of the layer's T
+  chunks in tile order (kernels/qsa_split.hpp): 1 to a few segments (tile t, chunks c0 .. c1 - 1), each run through the slab kernel's
+  flash loop unchanged (the reader takes the keys and columns from the list page instead of marking). A tile one core holds whole is
+  normalized and written to the output as now; any other segment hands its unnormalized output, running max and running sum, as the
+  compute keeps them, to the writer, which stores them in slot k + t (unique: along the positions k and t never both stay the same).
+  **Merge** (kernels/qsa_merge_*.cpp, a core a tile): for a tile in 2 or more segments (tile_cores: the cores whose ranges meet it), m =
+  max m_s, c_s = exp((m_s - m) x scale), l = sum l_s c_s, O = sum O_s c_s, out = O / rowsum(l): the flash combine the attend compute
+  applies between chunks (sub_exp_first_col_blocks, salad_correct_fused with the packer's L1 accumulation from the second segment,
+  normalize_row_streaming), every segment corrected once against the tile's overall max. Intermediates per call (freed once the merge is
+  enqueued): the key lists (33 MB a chip at 2048 rows, only the used pages written), the counts, the partial outputs and statistics (173
+  slots, 20 MB).
+- **The partition is the same on every core.** Every kernel that needs it (the attend reader and the merge reader; the attend writer and
+  compute get the segment count from the reader's first pages) computes it from the same 64 counts with integer arithmetic only
+  (qsa_split.hpp tile_chunks, core_range, core_segments, tile_cores); the counts are the mark program's output, read after it ended
+  (programs run in order). Host check (tt/tests/test_slab_qsa_split.py, the header compiled under AddressSanitizer): every core computes
+  its segments on its own; together they cover every chunk of every tile exactly once, in core order; the ranges differ by at most one
+  chunk; each tile's cores as the merge reads them are exactly the cores holding its segments; a tile held whole is never merged; the
+  slots are unique and inside cores + tiles - 1; for tiles of 16, 32, 64, 1 to 140 cores, padding-only tiles, one giant tile, random
+  counts. A negative control shows the checker refuses a partition that drops or doubles a chunk.
+- **The three programs' data movement on the host** (tt/tests/slab_qsa_split_walk.cpp): the real mark kernel per tile, the real split
+  reader and writer per attend core next to the attend compute's page traffic, the real merge reader and writer per tile next to the
+  merge compute's, through ring CBs of qsa_split.py's sizes with tt-metal's rules and every buffer below a PROT_NONE page. For the
+  index-row and block-id selects at P 0, 1000 and 4032 (padding rows and ids past the cache included) and 3, 5 and 9 attend cores: the
+  attend cores together read exactly the one-program kernel's chunks (the same gathered rows and mask tiles, hashed per tile and chunk,
+  against tt/tests/slab_qsa_cb_harness.cpp on the same rows), each once; every tile's output is written once, by the core that held it
+  whole or by the merge; each merged tile reads every segment's statistics and output from slot k + t, written by core k; nothing hangs
+  and every CB drains.
+- **Numerics** (not bit-equal: the split tiles' accumulation changes). A model of the kernel's arithmetic (tt/slab/qsa_stats.py
+  flash_split_model: scores, probabilities, the running max, sum and output in bf16 between chunks; the merge's corrections in bf16 and
+  its accumulation as the packer's, in bf16) against the float64 oracle, 6 heads, max over 3 seeds, unsplit / 2 / 3 / 4 segments:
+  synthetic (q and K bf16 randn) 16 chunks 0.0078 / 0.0065 / 0.0064 / 0.0064, 56 chunks 0.0128 / 0.0091 / 0.0082 / 0.0078, 110 chunks
+  0.0171 / 0.0115 / 0.0098 / 0.0092; small scores (q x 0.3, the backbone's) 110 chunks 0.0163 / 0.0108 / 0.0092 / 0.0082; a common
+  direction of 20 in q and K (the MTP layer's large scores, dominated by the bf16 scores) 16 chunks 0.0395 / 0.0398 / 0.0392 / 0.0396,
+  110 chunks 0.0494 / 0.0469 / 0.0470 / 0.0468. Each segment accumulates fewer bf16 corrections, so the split is no further from the
+  oracle than the one-program kernel, and closer on long unions (tt/tests/test_slab_qsa_split.py holds it to within 5% of the unsplit
+  rel). The device gate in GR's and PLE's terms: per chip and layer (23, 3, 47 and mtp), p0 and far, the split's rel and PCC against the
+  float64 oracle on the tapped slab no worse than the demo's (verdict_accuracy), with the margin reported; today the backbone has ours
+  0.009-0.016 against the demo's 0.041-0.091, and MTP ours 0.079 against the demo's 0.082 (the bf16 scores: the tight case, run on two
+  far requests).
+- **The switch and its records.** The engine's `--qsa-split off|on` (default off; only with --prefill-qsa slab, refused otherwise and
+  against a contrary STRATA_QSA_SPLIT) sets STRATA_QSA_SPLIT=1, which tt/slab/qsa.py's attention_rows reads (INFO prefill_qsa_split: the
+  calls that took it). make_run_config's `--qsa-split`: records `...-slabqsa-qsasplit-...`, required when made, the default where they
+  exist; an explicit on without them reports every replay. slab_check qsa `--qsa-split` runs it on the tapped inputs next to the
+  one-program kernel (verdict_split: kernel, accuracy and repeat gates, the margins per chip, both times); the tap turns the switch off
+  for the engine it opens.
+- **Device steps** (probes/p1/rp3/qsa-split.sh; nothing serves it): first slab_check qsa-synthetic --qsa-split (no engine: the new
+  programs' first run, under the watchdog; the broken-kernel bar against the oracle on p0 and far, repeat, the time); then slab_check
+  qsa --qsa-split on the tapped slabs of mtp (two far requests: code-review-32000-r0 and -r1), 23 and 3 (verdict_split: the gates and,
+  per chip, the split's rel and PCC next to ours and the demo's with the margin; SPEED lines); then the serving speed with --qsa-split
+  on, the replay only reported (no records yet). Exit 6 when the kernels are right but an accuracy gate fails or the 32K prompt is not
+  faster.
+- **Offline device compile** (tt/resident/kernel_size.build, the JIT's flags, includes and link): the mark kernel (index rows and block
+  ids), the split reader (the query in L1 and DRAM), the split writer, the merge reader and writer, qsa_compute with split 1 and 0, and
+  the merge compute all build and link at 2048 rows, 131,072 tokens and 110 cores (text 0.96-2.9 KB a data-movement RISC; the merge
+  compute 4.6 / 4.1 / 7.4 KB, qsa_compute split 1 10.9 / 10.1 / 11.4 KB against 9.3 / 8.8 / 10.6).
+- **Expected** (per layer after option 1; estimates): 30K about 4.35 -> 2.2-2.4 ms; 16K about 2.9 -> 1.6 ms; 2K unchanged. Per slab (12
+  layers and the MTP layer's): about 0 / -16 / -25 ms at 2K / 16K / 30K. The mark program adds a short wave (the marking, about 0.3 ms,
+  and the list writes) before the attend, the merge a short one after (a few split tiles a core).

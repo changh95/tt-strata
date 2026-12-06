@@ -110,6 +110,8 @@ def prefill_qsa_info(environ=os.environ, modules=sys.modules) -> dict[str, str]:
         out["prefill_qsa_l1_queries"] = str(slab.STATS.get("l1_queries", 0))
         if "blocks" in slab.STATS:
             out["prefill_qsa_blocks"] = str(slab.STATS["blocks"])
+        if "split" in slab.STATS:                    # --qsa-split: the calls that took the split (tt/slab/qsa_split.py)
+            out["prefill_qsa_split"] = str(slab.STATS["split"])
     return out
 
 

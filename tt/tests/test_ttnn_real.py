@@ -15,7 +15,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ttnn_real as R  # noqa: E402
 
 SLAB = Path(__file__).resolve().parents[1] / "slab"
-DROP_INS = sorted(p for p in SLAB.glob("*.py") if p.name in ("gr.py", "ple.py", "qsa.py", "moe.py", "indexer.py", "indexer_tap.py"))
+DROP_INS = sorted(p for p in SLAB.glob("*.py") if p.name in ("gr.py", "ple.py", "qsa.py", "qsa_split.py", "moe.py", "indexer.py",
+                                                                "indexer_tap.py"))
 # the keyword arguments tt/slab/indexer.py and indexer_tap.py pass to each ttnn op (P1 RP3b step (a): ttnn ops only, no descriptor of ours)
 INDEXER_KWARGS = {
     "all_gather": ["dim", "cluster_axis", "memory_config"],
@@ -75,7 +76,7 @@ def test_the_stand_ins_offer_only_real_ttnn_names(real, name):
     assert chains and R.missing(chains) == [], f"{name}'s stand-in offers ttnn names the real module lacks"
 
 
-@pytest.mark.parametrize("drop_in, count", [("gr", 36), ("qsa", 9), ("indexer", 9)])
+@pytest.mark.parametrize("drop_in, count", [("gr", 36), ("qsa", 12), ("indexer", 9)])
 def test_the_programs_build_with_the_real_descriptors(real, drop_in, count):
     answer = R.ask({"build": drop_in})
     assert answer["errors"] == [] and len(answer["built"]) == count, answer

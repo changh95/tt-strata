@@ -12,7 +12,8 @@
 // (tt/slab/qsa.py cb_pages).
 // stdout: "ctrl n0 n1 ..." (the chunk counts the compute read), "cb i pushed popped" per CB, "hash kv K mask M" (the full compute only:
 // FNV-1a over every gathered row's tag, cache row i holding i in its first word, and over every mask tile the compute took, in order:
-// two reads of the same keys and masks hash the same), then "ok", or "error ..." and exit 3.
+// two reads of the same keys and masks hash the same), "chunk item c KV MASK" (the same per item and chunk), then "ok", or "error ..."
+// and exit 3.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -73,6 +74,11 @@ int g_live = 0, g_waiting = 0;
 uint64_t g_progress = 0;                               // every push and pop
 std::vector<uint32_t> g_ctrl;                          // the chunk counts the compute read
 uint64_t g_hash_kv = 1469598103934665603ull, g_hash_mask = 1469598103934665603ull;   // FNV-1a offset basis
+struct ChunkRec {
+    uint32_t item, chunk;
+    uint64_t kv, mask;
+};
+std::vector<ChunkRec> g_chunks;                        // per item and chunk, its own hashes (tt/tests/test_slab_qsa_split.py compares them)
 
 void fnv(uint64_t& h, uint32_t v) {
     for (int i = 0; i < 4; i++) {
@@ -208,11 +214,13 @@ void compute_full(uint32_t items) {
         const uint32_t chunks = read_ctrl();
         cb_pop_front(cb_ctrl, 1);
         for (uint32_t c = 0; c < chunks; ++c) {
+            ChunkRec rec{item, c, 1469598103934665603ull, 1469598103934665603ull};
             for (uint32_t rt = 0; rt < QSA_SKT; ++rt) {
                 cb_wait_front(cb_kv_rm, 32);
                 const uint32_t kv = get_read_ptr(cb_kv_rm);
                 for (uint32_t k = 0; k < 32; ++k) {                  // each gathered row's tag: the key it holds
                     fnv(g_hash_kv, reinterpret_cast<const uint32_t*>(uintptr_t(kv + k * 1024))[0]);
+                    fnv(rec.kv, reinterpret_cast<const uint32_t*>(uintptr_t(kv + k * 1024))[0]);
                 }
                 cb_pop_front(cb_kv_rm, 32);
             }
@@ -221,7 +229,9 @@ void compute_full(uint32_t items) {
             const uint32_t mask = get_read_ptr(cb_mask);
             for (uint32_t w = 0; w < QSA_SKT * kTile / 4; ++w) {
                 fnv(g_hash_mask, reinterpret_cast<const uint32_t*>(uintptr_t(mask))[w]);
+                fnv(rec.mask, reinterpret_cast<const uint32_t*>(uintptr_t(mask))[w]);
             }
+            g_chunks.push_back(rec);
             cb_pop_front(cb_mask, QSA_SKT);
             if (c + 1 == chunks) {
                 if (!identity) {
@@ -328,6 +338,9 @@ int main() {
     }
     printf("\n");
     printf("hash kv %016llx mask %016llx\n", (unsigned long long)g_hash_kv, (unsigned long long)g_hash_mask);
+    for (const auto& r : g_chunks) {
+        printf("chunk %u %u %016llx %016llx\n", r.item, r.chunk, (unsigned long long)r.kv, (unsigned long long)r.mask);
+    }
     for (uint32_t i = 0; i < 32; i++) {
         if (g_cb[i].used) {
             printf("cb %u %llu %llu\n", i, (unsigned long long)g_cb[i].pushed, (unsigned long long)g_cb[i].popped);

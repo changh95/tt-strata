@@ -88,6 +88,16 @@ def build_qsa(ttnn) -> tuple[list, list]:
             built.append(f"qsa:{rows}:blocks")
         except Exception:                                           # noqa: BLE001
             errors.append(f"qsa:{rows}:blocks: {traceback.format_exc(limit=3)}")
+        try:                                                        # the split's three programs (tt/slab/qsa_split.py)
+            from slab import qsa_split as SS
+            sp = SS.SlabQsaSplit(Mesh(ttnn), SS.SplitShape(rows=rows, allocated=131072, cores=110))
+            b = [Buf(0x1000 * (i + 1), dram) for i in range(8)]
+            pds = [sp.mark_program(b[0], b[1], b[2]), sp.attend_program(Buf(0x9000, l1), b[1], b[2], b[3], b[4], b[5], b[6]),
+                   sp.merge_program(b[2], b[5], b[6], b[4])]
+            assert all(type(pd).__name__ == "MeshProgramDescriptor" for pd in pds)
+            built.append(f"qsa:{rows}:split")
+        except Exception:                                           # noqa: BLE001
+            errors.append(f"qsa:{rows}:split: {traceback.format_exc(limit=3)}")
     return built, errors
 
 

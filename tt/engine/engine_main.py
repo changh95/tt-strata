@@ -38,6 +38,9 @@ DEMO_MOE_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/moe.py")
 # through the demo's hook (tt/patches/p1-slab-qsa: ttnn/qsa.py slab_qsa_hook reads QWEN38_SLAB_QSA=module:function for a slab's rows)
 SLAB_QSA_ENV = "QWEN38_SLAB_QSA"
 SLAB_QSA_ENTRY = "slab.qsa:attention_rows"
+# --qsa-split on (qsa.slab option 2, docs/tt/prefill-rp3-qsa.md §9): that kernel's chunks spread over the whole grid (tt/slab/qsa_split.py, read as
+# STRATA_QSA_SPLIT=1); not bit-equal: served with its own records only (make_run_config's -qsasplit)
+QSA_SPLIT_ENV = "STRATA_QSA_SPLIT"
 DEMO_QSA_PY = Path("models/demos/blackhole/qwen38_flash_next/ttnn/qsa.py")
 # --prefill-ple slab (P1 PLE one-pass): the PLE layer's slab injection in one branch-major pass by tt/slab/ple.py inject_slab through the
 # demo's hook (tt/patches/p1-slab-ple: ttnn/layer.py slab_ple_hook reads QWEN38_SLAB_PLE=module:function at each slab's PLE pass)
@@ -131,6 +134,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="--prefill-gr slab: how the gate's 4 chips' fp32 partials are summed: gather (all-gathered, summed in chip order: "
                         "the default) or allreduce (ttnn.all_reduce: another summation order, about -7 ms a 2,048-row slab; "
                         "docs/tt/prefill-rp2-gr.md §9); tt/slab/gr.py reads it as STRATA_GR_PARTIALS")
+    d.add_argument("--qsa-split", choices=("off", "on"), default="off",
+                   help="--prefill-qsa slab: on spreads every layer's union chunks over the whole compute grid (three programs: mark, attend, "
+                        "merge; tt/slab/qsa_split.py, docs/tt/prefill-rp3-qsa.md §9), not bit-equal to off (the split tiles' flash states "
+                        "merged); tt/slab/qsa.py reads it as STRATA_QSA_SPLIT=1; default off")
     d.add_argument("--expert-layout", choices=EXPERT_LAYOUTS, default="packed",
                    help="the routed experts' layout (docs/tt/moe-balance-plan.md): packed, the demo's 128 experts a chip; column, the column split "
                         "(every chip a quarter of every expert's intermediate). Column: every prefill form of 32 rows or more takes tt-strata's "
@@ -259,6 +266,7 @@ def demo_environment(ns: argparse.Namespace) -> None:
         apply_slab_moe_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_qsa", "demo") == "slab":
         apply_slab_qsa_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
+    apply_qsa_split_env(os.environ, ns)
     if getattr(ns, "prefill_ple", "demo") in ("slab", "every"):
         apply_slab_ple_env(os.environ, ns, Path(e["TT_METAL_HOME"]))
     if getattr(ns, "prefill_gr", "demo") == "slab":
@@ -320,6 +328,21 @@ def apply_slab_qsa_env(environ, ns: argparse.Namespace, tt_metal: Path) -> None:
     tt_dir = str(HERE.parent)
     if tt_dir not in sys.path:
         sys.path.append(tt_dir)
+
+
+def apply_qsa_split_env(environ, ns: argparse.Namespace) -> None:
+    """--qsa-split: STRATA_QSA_SPLIT=1 for on (tt/slab/qsa.py's split, tt/slab/qsa_split.py); refused without --prefill-qsa slab, and against
+    a contrary environment (off with STRATA_QSA_SPLIT set to anything but empty or 0)."""
+    split = getattr(ns, "qsa_split", "off")
+    have = environ.get(QSA_SPLIT_ENV, "")
+    if split == "on":
+        if getattr(ns, "prefill_qsa", "demo") != "slab":
+            raise SystemExit("strata-tt-engine: --qsa-split on spreads tt-strata's QSA kernel over the grid: give --prefill-qsa slab")
+        if have not in ("", "1"):
+            raise SystemExit(f"strata-tt-engine: --qsa-split on sets {QSA_SPLIT_ENV}=1; the environment holds {have!r}")
+        environ[QSA_SPLIT_ENV] = "1"
+    elif have not in ("", "0"):
+        raise SystemExit(f"strata-tt-engine: --qsa-split off, but the environment holds {QSA_SPLIT_ENV}={have!r}")
 
 
 def _apply_slab_hook_env(environ, ns: argparse.Namespace, tt_metal: Path, *, flag: str, env: str, entry: str, demo_py: Path, marker: str,
