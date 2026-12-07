@@ -516,7 +516,13 @@ bool run_qwen38_pf_device(const Qwen38PfRunOpts &opts) {
                     hr.decode_ms, hr.tok_s, hr.gen_toks.size());
         if (use_mtp4)
             std::printf(", accept=%.1f%%, %.2f tok/rnd", hr.mtp_accept_pct, hr.mtp_tok_per_round);
-        std::printf(")\nOUTPUT: %s\n", out_text.c_str());
+        std::printf(")\n");
+        if (use_t2) { // tt-strata Q-L B3-0: the hand-off commands' device status
+            q38pf_ho::print_handoff_diag(ho.c_str(), use_mtp4 ? "verify" : "forward", hr.diag.forward, hr.diag.layers);
+            q38pf_ho::print_handoff_diag(ho.c_str(), "draft", hr.diag.draft, 4u); // per draft step (K = 4)
+            q38pf_ho::print_handoff_diag(ho.c_str(), "rollback+mtp_prefill", hr.diag.other, 1u);
+        }
+        std::printf("OUTPUT: %s\n", out_text.c_str());
         if (opts.needle_test) {
             static const char *kCodes[5] = {"7492", "3185", "9041", "6273", "5841"};
             int found = 0;

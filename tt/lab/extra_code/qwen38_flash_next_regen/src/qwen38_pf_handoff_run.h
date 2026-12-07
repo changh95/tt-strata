@@ -5,16 +5,95 @@
 // on the SAME live `TtQb2Session` (ZERO weight/state re-upload!) and decodes `max_tokens` tokens!
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "qwen38_bm_dev_util.h"
 #include "qwen38_pf_handoff_t2.h"
 
 namespace q38pf_ho {
+
+// tt-strata Q-L B3-0: what each Track 2 hand-off command reported (BmStatus, read back after every command), kept per command kind
+// for the HANDOFF-DIAG lines of qwen38-pf-run. This header is part of the tt-lab binary only (qwen38_pf_dev.cpp), not of
+// libstrata_lab.so. With TT_LAB_B3_DIAG_CSV=<file> every command is also one CSV line there.
+struct HandoffCmdDiag {
+    std::vector<uint32_t> total_cycles;            // BmStatus.total_cycles (chip 0 root, AICLK cycles)
+    std::vector<uint32_t> moe_cycles;              // stage_cycles[3]
+    std::vector<uint32_t> unique_experts;          // moe_unique_experts, summed over the command's layers
+    std::vector<double> host_us;                   // host: command posted to status read
+    std::array<uint64_t, 8> stage_sum{};           // stage_cycles[0..7] summed over the commands
+};
+
+struct HandoffDiag {
+    uint32_t layers = 0;                           // layers a full forward runs (layer_end)
+    HandoffCmdDiag forward;                        // FORWARD_FULL: rows 1 (t2) or the R = K + 1 verify (t2-mtp4)
+    HandoffCmdDiag draft;                          // MTP_DRAFT (t2-mtp4)
+    HandoffCmdDiag other;                          // ROLLBACK_CKPT and MTP_PREFILL (t2-mtp4)
+    std::FILE *csv = nullptr;
+
+    void open_csv() {
+        if (const char *path = std::getenv("TT_LAB_B3_DIAG_CSV")) {
+            csv = std::fopen(path, "w");
+            if (csv != nullptr)
+                std::fprintf(csv, "kind,rows,total_cycles,gr,gdn,qsa,moe,ple,eth,head,mtp,unique_experts,host_us\n");
+        }
+    }
+    void close_csv() {
+        if (csv != nullptr) {
+            std::fclose(csv);
+            csv = nullptr;
+        }
+    }
+    void add(HandoffCmdDiag &d, const char *kind, uint32_t rows, const BmStatus &st, double host_us) {
+        d.total_cycles.push_back(st.total_cycles);
+        d.moe_cycles.push_back(st.stage_cycles[3]);
+        d.unique_experts.push_back(st.moe_unique_experts);
+        d.host_us.push_back(host_us);
+        for (size_t i = 0; i < 8u; ++i)
+            d.stage_sum[i] += st.stage_cycles[i];
+        if (csv != nullptr) {
+            std::fprintf(csv, "%s,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%u,%.1f\n", kind, rows, st.total_cycles, st.stage_cycles[0],
+                         st.stage_cycles[1], st.stage_cycles[2], st.stage_cycles[3], st.stage_cycles[4], st.stage_cycles[5],
+                         st.stage_cycles[6], st.stage_cycles[7], st.moe_unique_experts, host_us);
+        }
+    }
+};
+
+template <typename T> inline double handoff_pct(std::vector<T> v, double p) {
+    if (v.empty())
+        return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t i = size_t(p * double(v.size() - 1u) + 0.5);
+    return double(v[i]);
+}
+
+// One HANDOFF-DIAG line per command kind (the first command of each kind, which loads state, is left out of the statistics).
+inline void print_handoff_diag(const char *mode, const char *label, const HandoffCmdDiag &d, uint32_t layers) {
+    const size_t n = d.total_cycles.size();
+    if (n < 2u)
+        return;
+    auto tail = [](const auto &v) { return std::vector<typename std::decay_t<decltype(v)>::value_type>(v.begin() + 1, v.end()); };
+    const auto tot = tail(d.total_cycles), moe = tail(d.moe_cycles), uni = tail(d.unique_experts);
+    const auto host = tail(d.host_us);
+    const double l = (layers > 0u) ? double(layers) : 1.0;
+    std::printf("HANDOFF-DIAG(%s) %s: cmds=%zu dev1350_ms(p50)=%.3f host_ms(p50)=%.3f moe_ms(p10/p50/p90)=%.3f/%.3f/%.3f "
+                "moe_us_per_layer(p50)=%.2f uniq_per_layer(p10/p50/p90)=%.2f/%.2f/%.2f stage_ms_mean=[gr=%.3f gdn=%.3f qsa=%.3f "
+                "moe=%.3f ple=%.3f eth=%.3f head=%.3f mtp=%.3f]\n",
+                mode, label, n - 1u, handoff_pct(tot, 0.5) / 1350e3, handoff_pct(host, 0.5) / 1000.0,
+                handoff_pct(moe, 0.1) / 1350e3, handoff_pct(moe, 0.5) / 1350e3, handoff_pct(moe, 0.9) / 1350e3,
+                handoff_pct(moe, 0.5) / 1350.0 / l, handoff_pct(uni, 0.1) / l, handoff_pct(uni, 0.5) / l, handoff_pct(uni, 0.9) / l,
+                double(d.stage_sum[0]) / double(n) / 1350e3, double(d.stage_sum[1]) / double(n) / 1350e3,
+                double(d.stage_sum[2]) / double(n) / 1350e3, double(d.stage_sum[3]) / double(n) / 1350e3,
+                double(d.stage_sum[4]) / double(n) / 1350e3, double(d.stage_sum[5]) / double(n) / 1350e3,
+                double(d.stage_sum[6]) / double(n) / 1350e3, double(d.stage_sum[7]) / double(n) / 1350e3);
+}
 
 struct HandoffResult {
     std::vector<int32_t> gen_toks;
@@ -23,6 +102,7 @@ struct HandoffResult {
     double tok_s = 0.0;
     double mtp_accept_pct = 0.0;
     double mtp_tok_per_round = 0.0;
+    HandoffDiag diag; // tt-strata Q-L B3-0 (Track 2 hand-offs only)
 };
 
 inline HandoffResult run_handoff_t1(q38pf_rt::Qwen38PfRuntime &pf_rt, const uint8_t *dec_fw, size_t dec_fw_len,
@@ -92,6 +172,8 @@ inline HandoffResult run_handoff_t2(q38pf_rt::Qwen38PfRuntime &pf_rt, const uint
     for (size_t c = 0; c < bm_rt.num_chips(); ++c)
         bm_rt.write_descriptors(c, bm_layers.data(), bm_gd, bm_ple);
     res.switch_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+    res.diag.layers = max_layers;
+    res.diag.open_csv();
 
     const bool use_l1_gdn = bm_rt.session().is_silicon();
     const uint32_t l1_flag = use_l1_gdn ? TT_BM_FLAG_L1_GDN : 0u;
@@ -118,6 +200,7 @@ inline HandoffResult run_handoff_t2(q38pf_rt::Qwen38PfRuntime &pf_rt, const uint
                         TT_BM_FLAG_COMPUTE_HEAD;
             first = false;
             BmStatus st{};
+            const auto th0 = std::chrono::steady_clock::now();
             bm_rt.run_cmd_fast(
                 cmd, st,
                 [&](uint32_t seq) {
@@ -129,6 +212,8 @@ inline HandoffResult run_handoff_t2(q38pf_rt::Qwen38PfRuntime &pf_rt, const uint
                     }
                 },
                 30.0);
+            res.diag.add(res.diag.forward, "forward", 1u, st,
+                         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - th0).count());
             cur_tok = st.top1_tok[0];
             res.gen_toks.push_back(cur_tok);
         }
@@ -136,6 +221,7 @@ inline HandoffResult run_handoff_t2(q38pf_rt::Qwen38PfRuntime &pf_rt, const uint
         res.tok_s = (res.gen_toks.size() > 1u && res.decode_ms > 0.0)
                         ? (double(res.gen_toks.size() - 1u) * 1000.0 / res.decode_ms)
                         : 0.0;
+        res.diag.close_csv();
         bm_rt.detach(pf_rt.session());
         return res;
     }
@@ -164,7 +250,10 @@ inline HandoffResult run_handoff_t2(q38pf_rt::Qwen38PfRuntime &pf_rt, const uint
         dcmd.token_ids[0] = cur_tok;
         first = false;
         BmStatus dst{};
+        const auto tdr0 = std::chrono::steady_clock::now();
         bm_rt.run_cmd_fast(dcmd, dst, [](uint32_t) {}, 30.0);
+        res.diag.add(res.diag.draft, "draft", 1u, dst,
+                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tdr0).count());
 
         int32_t vtoks[R_u];
         vtoks[0] = cur_tok;
@@ -185,6 +274,7 @@ inline HandoffResult run_handoff_t2(q38pf_rt::Qwen38PfRuntime &pf_rt, const uint
         vcmd.flags = (bm_ple.enabled ? (TT_BM_FLAG_RUN_PLE | TT_BM_FLAG_PLE_ASYNC) : 0u) | l1_flag |
                      TT_BM_FLAG_COMPUTE_HEAD | TT_BM_FLAG_SAVE_CKPT;
         BmStatus vst{};
+        const auto tv0 = std::chrono::steady_clock::now();
         bm_rt.run_cmd_fast(
             vcmd, vst,
             [&](uint32_t seq) {
@@ -201,6 +291,8 @@ inline HandoffResult run_handoff_t2(q38pf_rt::Qwen38PfRuntime &pf_rt, const uint
                 }
             },
             30.0);
+        res.diag.add(res.diag.forward, "verify", R_u, vst,
+                     std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tv0).count());
 
         uint32_t m = 0u;
         while (m < K && vst.top1_tok[m] == vtoks[1u + m])
@@ -238,7 +330,10 @@ inline HandoffResult run_handoff_t2(q38pf_rt::Qwen38PfRuntime &pf_rt, const uint
             rcmd.user_slot[0] = 0u;
             rcmd.user_rb_slot[0] = m;
             BmStatus rst{};
+            const auto tr0 = std::chrono::steady_clock::now();
             bm_rt.run_cmd_fast(rcmd, rst, [](uint32_t) {}, 30.0);
+            res.diag.add(res.diag.other, "rollback", 1u, rst,
+                         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tr0).count());
         } else {
             BmCmd mpc{};
             mpc.op = TT_BM_OP_MTP_PREFILL;
@@ -253,7 +348,10 @@ inline HandoffResult run_handoff_t2(q38pf_rt::Qwen38PfRuntime &pf_rt, const uint
             mpc.user_rb_slot[0] = K - 1u;
             mpc.token_ids[0] = vtoks[K];
             BmStatus mst{};
+            const auto tm0 = std::chrono::steady_clock::now();
             bm_rt.run_cmd_fast(mpc, mst, [](uint32_t) {}, 30.0);
+            res.diag.add(res.diag.other, "mtp_prefill", 1u, mst,
+                         std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tm0).count());
             prev_rows = 1u;
             h_row = 0u;
         }
@@ -262,6 +360,7 @@ inline HandoffResult run_handoff_t2(q38pf_rt::Qwen38PfRuntime &pf_rt, const uint
     res.tok_s = (emitted > 0u && res.decode_ms > 0.0) ? (double(emitted) * 1000.0 / res.decode_ms) : 0.0;
     res.mtp_accept_pct = (drafted > 0u) ? (100.0 * double(accepted) / double(drafted)) : 0.0;
     res.mtp_tok_per_round = (rounds > 0u) ? (double(emitted) / double(rounds)) : 0.0;
+    res.diag.close_csv();
     bm_rt.detach(pf_rt.session());
     return res;
 }
