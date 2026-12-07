@@ -228,6 +228,15 @@ def sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def clear_scratch(scratch: Path, group_names, remove_dir: bool) -> None:
+    """After every group is converted: delete the group shards a stopped run left, and the scratch dir itself when it is the default
+    OUT/scratch and nothing else is in it."""
+    for g in group_names:
+        (scratch / f"{g}.safetensors").unlink(missing_ok=True)
+    if remove_dir and scratch.is_dir() and not any(scratch.iterdir()):
+        scratch.rmdir()
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--pack-dir", required=True)
@@ -278,6 +287,7 @@ def main(argv=None) -> int:
             f"built {t1 - t0:.0f} s, converted {t2 - t1:.0f} s")
     if ns.groups is not None:
         return 0
+    clear_scratch(scratch, groups_all, remove_dir=ns.scratch is None)
     if not state.get("finalized"):                       # (a rerun after the finalizer skips it: the record list is gone by then)
         finalize(ns.lab_convert, out)
         state["finalized"] = True

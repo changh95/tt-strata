@@ -206,6 +206,24 @@ def test_finalize_makes_and_removes_the_vision_placeholder(cp, tmp_path):
     assert not (out / ttq_io.MODEL_DIR_FILE).exists()
 
 
+def test_the_scratch_dir_is_cleared_at_the_end(cp, tmp_path):
+    """A stopped run's group shards are deleted; the default OUT/scratch goes when empty; a --scratch dir of the user's stays, and so
+    does anything in it that is not a group shard of ours."""
+    s = tmp_path / "scratch"
+    s.mkdir()
+    (s / "layer-03.safetensors").write_bytes(b"x")
+    cp.clear_scratch(s, ["global", "layer-03", "mtp"], remove_dir=True)
+    assert not s.exists()
+    cp.clear_scratch(s, ["global"], remove_dir=True)                    # a rerun after it is gone
+    s.mkdir()
+    (s / "global.safetensors").write_bytes(b"x")
+    cp.clear_scratch(s, ["global"], remove_dir=False)
+    assert s.is_dir() and not any(s.iterdir())
+    (s / "notes.txt").write_text("keep")
+    cp.clear_scratch(s, ["global"], remove_dir=True)
+    assert (s / "notes.txt").read_text() == "keep"
+
+
 def test_the_ple_copy_is_the_packs_bytes(cp, tmp_path, monkeypatch):
     monkeypatch.setattr(cp.PS, "PLE_PARTS", 2)
     monkeypatch.setattr(cp.PS, "PLE_PART_ROWS", 3)
@@ -406,3 +424,17 @@ def test_the_ple_load_refuses_a_host_without_the_room(tmp_path):
     r = subprocess.run([str(exe), "ple-mem-check", str(table), str(tmp_path / "o.bf16"), str(1 << 60)], capture_output=True, text=True,
                        input="go\n", timeout=60)
     assert r.returncode == 1 and "PLE table: needs 360 bytes of RAM" in r.stderr and "MemAvailable is" in r.stderr
+
+
+def test_the_loader_literal_audit(tmp_path):
+    """check_lab_dir: the names tt-lab's text loaders ask TtqFile::require for, as literals or prefix + literal, vision files left out;
+    a literal is matched when some .ttq name contains it."""
+    import check_lab_dir as CL
+    (tmp_path / "a_weights.h").write_text('ttq.require(prefix + "linear_attn.A_log"); ttq.require("lm_head.weight"); ttq.require(name);')
+    (tmp_path / "b_vision.h").write_text('ttq.require("model.visual.merger.weight");')
+    lits = CL.require_literals(tmp_path)
+    assert set(lits) == {"linear_attn.A_log", "lm_head.weight"}
+    names = ["lm_head.weight", LM + "layers.0.linear_attn.A_log"]
+    assert CL.unmatched(lits, names) == [] and CL.unmatched(lits, names[:1]) == ["linear_attn.A_log"]
+    real = CL.require_literals()
+    assert len(real) >= 40 and "mlp.experts.gate_up_proj" in real and not any("visual" in k for k in real)

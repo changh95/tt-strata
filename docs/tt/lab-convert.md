@@ -24,6 +24,7 @@ Design note: approved 2026-12-07. Code is cited as `L/` = `tt/lab/extra_code/qwe
    - `lab_convert` is built by `build_lab_convert.sh` from the vendored `requant.cpp`, `json.cpp` and `unicode.cpp` with tt-lab's own
      options, without firmware. Its output is tt-lab's.
    - Finished groups are kept in `convert-state.json`, so a run stopped by the CPU guard resumes.
+   - When every group is done, shards left by a stopped run are deleted, and so is the default `OUT/scratch` once empty.
    - Then `finalize-ttq`, with an empty vision placeholder that it needs and that is removed afterwards.
 3. **PLE.**
    - The pack's IQ4_NL `per_layer_token_embd` bytes are copied as they are (28.8 GB, 90 B a row, row = part x 2,500,012 + r, the order
@@ -58,6 +59,17 @@ Design note: approved 2026-12-07. Code is cited as `L/` = `tt/lab/extra_code/qwe
   - The memory copy: after load, the process has no mapping of and no fd to the table file. Rows decoded after the file was overwritten
     are still the original rows (`test_the_ple_table_lives_in_anonymous_memory`).
 - **tt-lab's own host tests** (`test-core`) pass with the patch, and every host source compiles with `-Werror`.
+- **tt-lab's loaders on the output** (`check_lab_dir.py`, CPU only, no chips). It passes when all three of these hold:
+  - The .ttq's records are exactly the planned text names: none missing, none extra.
+  - Every string literal that tt-lab's text loaders pass to `require(...)` (alone or after a layer prefix) is contained in some .ttq
+    name. The vision files are left out.
+  - `lab_check` passes. It is `lab_check.cpp`, built by `build_lab_check.sh` from the vendored host sources with tt-lab's options:
+    - tt-lab's `TtqFile` opens the .ttq and finds every planned name;
+    - `HostPleTable` and `BmFastPleTable` load `ple-table.bin` into memory, and their rows for the same 8 tokens are equal and finite;
+    - tt-lab's tokenizer loads `tokenizer.json`.
+  - Result on `q2_0-99f2c6a2f433` (2026-12-07): **pass**.
+    - 1,197 of 1,197 names; 43 literals, all matched.
+    - Each table load took 7.1 s, 28.8 GB, `iq4_nl`; the fast table's rows equal the host table's.
 
 ## The experts' values (`check_values.py`)
 
