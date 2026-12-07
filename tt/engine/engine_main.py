@@ -105,10 +105,17 @@ def prefill_slab_arg(text: str) -> int | tuple[int, ...]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="strata-tt-engine", description="Strata engine for Qwen3.8-Flash-Next on Tenstorrent Blackhole")
     p.add_argument("--serve", action="store_true", help="the flag Strata's server always passes")
-    p.add_argument("--backend", choices=("fake", "demo"), default="demo")
+    p.add_argument("--backend", choices=("fake", "demo", "lab"), default="demo",
+                   help="demo: the tt-metal demo with tt-strata's programs; lab: tt-lab's engine through tt/lab/capi (milestone Q-L); fake: tests")
     p.add_argument("--context", type=int, default=None, help="tokens per request (prompt + new); default: the backend's")
     p.add_argument("--cpus", help="CPUs the engine pins itself to, e.g. 1-7,9-15 (default: all but core 0 and its SMT siblings)")
     p.add_argument("--python", default=os.environ.get("STRATA_TT_PYTHON", str(paths.DEMO_PYTHON)), help="interpreter for the demo backend (it must import ttnn)")
+    lab = p.add_argument_group("lab backend (tt/engine/engine_lab.py; docs/tt/ttlab-eval.md §9)")
+    lab.add_argument("--lab-lib", help="libstrata_lab.so (default: $STRATA_LAB_LIB, else tt/lab's build output)")
+    lab.add_argument("--lab-model", help="tt-lab's weights directory (model-bfp4e-bfp8d-mtp.ttq, ple-table.bin, tokenizer.json); "
+                                         "default: the data dir's external/tt-lab/Qwen3.8-Flash-Next-QB2-ttq-f7b1d598")
+    lab.add_argument("--lab-mtp", type=int, choices=range(0, 5), default=None, metavar="K",
+                     help="MTP drafts a round: 4 (default, tt-lab's B=1 MTP-4 on its batch_mtp image) .. 1; 0 = its Track 1 decode")
     d = p.add_argument_group("demo backend")
     d.add_argument("--hardware-profile", help=f"the demo's hardware profile, one of {', '.join(sorted(H.PROFILES))} (tt/engine/host_profiles.py)")
     d.add_argument("--checkpoint", help="directory of the 131 shards at the demo's pinned revision")
@@ -229,6 +236,9 @@ def make_backend(ns: argparse.Namespace):
                            fail_at=ns.fake_fail_at, hang_after_chunks=ns.fake_hang_after_chunks, hang_s=ns.fake_hang_s,
                            noise=ns.fake_noise, start_s=ns.fake_start_s, eos=ns.fake_eos_id, ascii_tokens=ns.fake_ascii, close_error=ns.fake_close_error,
                            close_hang_s=ns.fake_close_hang_s, start_cleanup_s=ns.fake_start_cleanup_s, plan_fail=ns.fake_plan_fail, **kw)
+    if ns.backend == "lab":
+        from engine_lab import LabBackend                   # ctypes only; the library loads in start()
+        return LabBackend(ns)
     from engine_demo import DemoBackend                     # imports ttnn only when the device runtime opens
     return DemoBackend(ns)
 
@@ -550,9 +560,12 @@ def run_serve(ns: argparse.Namespace) -> int:
     def log(msg: str) -> None:
         print(f"[tt-engine {time.monotonic() - t0:8.1f}s] {msg}", file=sys.stderr, flush=True)
 
-    if ns.backend == "demo":
+    if ns.backend in ("demo", "lab"):
         log(f"pinned to CPUs {pin_cpus(ns)}")
+    if ns.backend == "demo":
         demo_environment(ns)
+    if ns.backend == "lab":
+        os.environ.setdefault("TT_Q38_PREFILL_AICLK", "0")  # tt-lab's prefill clock ceiling off (1,150 MHz on p300c otherwise): our clock
     backend = make_backend(ns)
     import engine_lifeline as lifeline
     deadline = lifeline.Deadline(float(os.environ.get("TT_ENGINE_TERM_GRACE_S", lifeline.DEFAULT_GRACE_S)), log)
@@ -593,6 +606,11 @@ def entry(argv: list[str]) -> int:
     elif ns.decode != "demo":
         print(f"strata-tt-engine: --decode {ns.decode} needs the demo backend", file=sys.stderr)
         return 2
+    if ns.backend == "lab":
+        bad = [flag for flag, cond in (("--score", bool(ns.score)), ("--mtp (use --lab-mtp)", ns.mtp is not None)) if cond]
+        if bad:
+            print(f"strata-tt-engine: the lab backend does not take {', '.join(bad)}", file=sys.stderr)
+            return 2
     if getattr(ns, "gr_partials", "gather") != "gather" and getattr(ns, "prefill_gr", "demo") != "slab":
         print(f"strata-tt-engine: --gr-partials {ns.gr_partials} needs --prefill-gr slab (it sums our gate's partials)", file=sys.stderr)
         return 2

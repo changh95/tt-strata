@@ -76,6 +76,37 @@ def rules(ctx):
              cmd=['g++', *compile_opts, '-MMD', '-c', 'src/tests.cpp', '-o', '_out/tests.o'],
              depfile='_out/tests.d')
 
+    # Strata's engine shell (tt/engine/engine_lab.py, `--backend lab`): the C API in tt/lab/capi over UnifiedEngine, as a shared
+    # library that exports only the strata_lab_* calls. Its objects are built again with -fPIC into _out/pic/ (tt-lab's own objects
+    # stay as they are), each with the flags tt-lab's binary gives it; the C API with the serving firmware images and
+    # -ffp-contract=off, as src/qwen38_serve.cpp has them.
+    capi_dir = '../../capi'
+    serve_incs = ['_out/brisc_qwen38_prefill.inc', '_out/trisc0_pf.inc', '_out/trisc1_pf.inc', '_out/trisc2_pf.inc',
+                  '_out/brisc_qwen38_decode.inc', '_out/brisc_qwen38_batch_mtp.inc', '_out/brisc_switch_stub.inc']
+    backend_incs = ['_out/brisc.inc', '_out/erisc_qb2.inc', '_out/brisc_mm.inc', '_out/trisc0_mm.inc',
+                    '_out/trisc1_mm.inc', '_out/trisc2_mm.inc']
+    pic_objects = []
+    for file in ['tt_backend.cpp', 'json.cpp', 'unicode.cpp', 'requant.cpp', 'tensor.cpp', 'gguf.cpp', 'qwen38_ref.cpp']:
+        o_file = f'_out/pic/{file.replace(".cpp", ".o")}'
+        inputs = [f'src/{file}'] + (backend_incs if file == 'tt_backend.cpp' else [])
+        ctx.rule(o_file, inputs, cmd=['g++', *compile_opts, '-fPIC', '-fvisibility=hidden', '-MMD', '-c', f'src/{file}',
+                                      '-o', o_file], depfile=o_file.replace('.o', '.d'))
+        pic_objects.append(o_file)
+    for isa in ('v3', 'v4'):
+        o_file = f'_out/pic/tt_matvec_{isa}.o'
+        ctx.rule(o_file, 'src/tt_matvec.cpp',
+                 cmd=['g++', *compile_opts, '-fPIC', '-fvisibility=hidden', f'-march=x86-64-{isa}', '-Wno-psabi', '-MMD', '-c',
+                      'src/tt_matvec.cpp',
+                      '-o', o_file], depfile=o_file.replace('.o', '.d'))
+        pic_objects.append(o_file)
+    ctx.rule('_out/pic/strata_lab.o', [f'{capi_dir}/strata_lab.cpp', f'{capi_dir}/strata_lab.h', *serve_incs],
+             cmd=['g++', *compile_opts, '-ffp-contract=off', '-fPIC', '-fvisibility=hidden', '-Isrc', f'-I{capi_dir}', '-MMD', '-c',
+                  f'{capi_dir}/strata_lab.cpp', '-o', '_out/pic/strata_lab.o'], depfile='_out/pic/strata_lab.d')
+    pic_objects.append('_out/pic/strata_lab.o')
+    ctx.rule('_out/libstrata_lab.so', pic_objects,
+             cmd=['g++', *compile_opts, '-shared', '-fPIC', '-Wl,--no-undefined', '-Wl,-soname,libstrata_lab.so',
+                  *pic_objects, '-o', '_out/libstrata_lab.so', '-ldl', '-lpthread'])
+
     target = '_out/test-core'
     ctx.rule(target, test_o_files, cmd=['g++', *compile_opts, *test_o_files, '-o', target])
 

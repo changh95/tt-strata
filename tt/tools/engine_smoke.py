@@ -37,10 +37,17 @@ def ready_context(line: str | None) -> int | None:
     return int(parts[1]) if len(parts) == 3 and parts[0] == "READY" and parts[1].isdigit() and parts[2] == "stop" else None
 
 
+LAB_DEFAULT_CONTEXT = 131072          # tt/engine/engine_lab.py DEFAULT_CONTEXT
+
+
 def expected_ready_context(args: list[str]) -> int:
-    """What READY must announce for these engine args: the demo's allocated context less its 64-token reserve (32,768 -> 32,704),
-    the fake backend's 32,704 otherwise (tt/engine/engine_fake.py)."""
-    if "--allocated-context" in args and "--backend" in args and args[args.index("--backend") + 1] == "demo":
+    """What READY must announce for these engine args: the demo's allocated context less its 64-token reserve (32,768 -> 32,704);
+    the lab backend's --context (tt-lab's max_seq_len, all of it: no reserve), default 131,072; the fake backend's 32,704 otherwise
+    (tt/engine/engine_fake.py)."""
+    backend = args[args.index("--backend") + 1] if "--backend" in args[:-1] else None
+    if backend == "lab":
+        return int(args[args.index("--context") + 1]) if "--context" in args[:-1] else LAB_DEFAULT_CONTEXT
+    if "--allocated-context" in args and backend == "demo":
         return int(args[args.index("--allocated-context") + 1]) - 64
     return 32704
 
