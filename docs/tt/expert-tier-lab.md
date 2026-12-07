@@ -126,8 +126,9 @@ What follows for B2:
   compute, not from the pulls themselves:
   - router lookahead issues the pull a layer ahead (Strata `expert_source.hpp:307-374`);
   - swaps happen between steps.
-  - The link is otherwise idle in a B=1 decode (t1 sends only commands and the 5 KB PLE vector). So each chip can move up to
-    4.79 ms x 7.16 GB/s = 34 MB a token, about **49 quarter-experts a token**, without slowing the step.
+  - **The per-chip pull budget of a decode step.** The link is otherwise idle in a B=1 decode (t1 sends only commands and the 5 KB PLE
+    vector). So each chip can move up to 4.79 ms x 7.16 GB/s = 34 MB in one step. That is about **49 quarter-experts a token** (Qwen) or
+    about 7 DeepSeek quarters, without slowing the step, as long as the pulls do not stall it.
   - The batched MTP path also uses the PCIe links for its P2P all-gather (`qwen38_bm_eth.h`:134-170). Pulls beside it were not measured.
 - **One mover core a chip.** One core with 2 or more reads in flight saturates the link. The pull needs one data-mover RISC a chip,
   not a grid of cores. Any read size from 2 KiB up works, so a slot can be filled in pieces of any size.
@@ -142,7 +143,24 @@ What follows for B2:
   - Path A stays link-bound: about 0.70 ms a missed expert over the four links.
 
 ### 1.6 Not measured
+- **Pulls beside P2P.** The plan's B0 criterion "no trouble running beside P2P" was not tested.
+  - **Why it matters:** tt-lab's batched-MTP decode sends its all-gathers of up to 4 KB a chip as PCIe P2P writes (`bm_p2p_use`,
+    `qwen38_bm_eth.h`:135-142; `TT_BM_P2P_MAX_STRIDE` 4096, `qwen38_bm_fw.h`:90). These writes arrive on each chip's downstream link,
+    the direction that pull completions also use. The risk is the latency of these small P2P rounds under a 7 GB/s pull stream, not the
+    bandwidth.
+  - **Constraint:** tt-lab locks each device to one process (`tt_backend.cpp`:1168), so the test has to run inside one process.
+  - **Smallest test, folded into B2's first device run.** Run the batched-MTP decode with its P2P path on, twice: without pulls, and with
+    a mover core a chip pulling at full rate (or with B2's real misses). Compare four things:
+    - tok/s;
+    - the all-gather time in tt-lab's SUB breakdown;
+    - the tokens, which must be identical;
+    - AER and IOMMU lines.
+  - **Standalone alternative, about a day:** a `--p2p` case for `bench-hostread`.
+    - One core a chip runs a loop of 4 KB P2P all-gather rounds, in the pattern of `bm_p2p_ag_root` (`qwen38_bm_eth.h`:144-170).
+    - It uses the peer windows the runtime maps at open (`tt_backend.cpp`:1546).
+    - It reports the round time with and without pulls on the other cores, and verifies the delivered data.
+    - It needs a firmware mode and a receive region in each peer's L1.
 - Reads into DRAM slots: B0 read into L1 only. A slot fill writes the data on to DRAM over the NoC.
-- Pulls beside a running decode, including the batched path's PCIe P2P traffic.
+- Pulls beside a running decode in general (the t1 path has no P2P, but shares the NoC).
 - The latency of a single quarter-expert fetch: estimated above from the measured rate.
 - Pins over 1 GiB.
