@@ -418,6 +418,8 @@ inline void UnifiedEngine::step_bm_batch(const uint32_t *aslots, uint32_t B) {
         auto &s = slots_[aslots[i]];
         const uint32_t m = matched[i], acc = m + 1u;
         ++s.decode_rounds;
+        s.drafts_offered += K;
+        s.drafts_accepted += m;
         if (s.grammar.active()) {
             s.grammar = std::move(verify_g[i * R_u + m]);
             gram_.advance(s.grammar, fin_tok[i]);

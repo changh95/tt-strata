@@ -63,6 +63,8 @@ struct ActiveSlot {
     std::chrono::steady_clock::time_point first_tok_time{};
     bool has_first_tok = false;
     uint32_t decode_rounds = 0u;
+    uint32_t drafts_offered = 0u;  // Strata (tt/lab/capi): MTP draft tokens offered (K a speculative round)
+    uint32_t drafts_accepted = 0u; // Strata: of them, the verify's matched drafts
     q38gram::GrammarState grammar;
 };
 
