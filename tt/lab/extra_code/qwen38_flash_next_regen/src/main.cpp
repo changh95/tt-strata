@@ -37,6 +37,7 @@ void usage(const char *program) {
         << "       " << program << " bench-eth (--sim LIBTTSIM | --device) [--repeat N]\n"
         << "       " << program << " bench-mm (--sim LIBTTSIM | --device) [--chips 1|4] [--repeat N]\n"
         << "       " << program << " bench-hostread --device [--chips 1|4] [--mib 64..1024] [--iatu] [--small-pages] [--repeat N]\n"
+        << "       " << program << " bench-hostread --device [--chips 1|4] --pin-mib 1024..16384 [--chunk-mib 0|1024] [--repeat N]\n"
         << "       " << program << " qwen38-check (--sim LIBTTSIM | --device) [--chips 1|4] [--only NAME]\n"
         << "       " << program
         << " qwen38-run (--sim LIBTTSIM | --device) --model-dir DIR [--tokens CSV] [--max-tokens N] [--max-layers N]\n"
@@ -44,7 +45,8 @@ void usage(const char *program) {
         << "       " << program << " tokenize -m MODEL -p PROMPT\n"
         << "check: run every firmware primitive check, bit-exact against the host proxy.\n"
         << "--tiles 1|8|32: 32 selects four chips.\n"
-        << "bench-hostread: Tensix cores read pinned anonymous host memory over PCIe (--mib a chip, default 256).\n";
+        << "bench-hostread: Tensix cores read pinned anonymous host memory over PCIe (--mib a chip, default 256).\n"
+        << "  --pin-mib: the large-pin probe (MiB a chip, even; needs MemAvailable > pins + 64 GiB; exit 5 = pin refused).\n";
 }
 
 void print_value(const GgufFile &file, std::string_view key, const GgufValue &value) {
@@ -197,6 +199,8 @@ int main(int argc, char **argv) {
     size_t hostread_mib = 256;
     bool hostread_iatu = false;
     bool hostread_small_pages = false;
+    size_t hostpin_mib = 0;
+    size_t hostpin_chunk_mib = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool has_value = i + 1 < argc;
@@ -367,6 +371,12 @@ int main(int argc, char **argv) {
             hostread_iatu = true;
         } else if (command == "bench-hostread" && arg == "--small-pages") {
             hostread_small_pages = true;
+        } else if (command == "bench-hostread" && arg == "--pin-mib" && has_value && parse_size(argv[i + 1], &hostpin_mib) &&
+                   hostpin_mib) {
+            ++i;
+        } else if (command == "bench-hostread" && arg == "--chunk-mib" && has_value &&
+                   parse_size(argv[i + 1], &hostpin_chunk_mib)) {
+            ++i;
         } else {
             std::cerr << "invalid argument for " << command << ": " << arg << '\n';
             usage(argv[0]);
@@ -391,6 +401,17 @@ int main(int argc, char **argv) {
             }
             if (command == "bench-eth") {
                 return run_qb2_eth_bench(backend, sim_path, repeat) ? 0 : 1;
+            }
+            if (command == "bench-hostread" && hostpin_mib) {
+                if (hostread_mib != 256 || hostread_iatu || hostread_small_pages) {
+                    std::cerr << "bench-hostread: --pin-mib takes no --mib, --iatu or --small-pages\n";
+                    return 2;
+                }
+                return run_qb2_hostpin_probe(backend, sim_path, chips, hostpin_mib, hostpin_chunk_mib, repeat);
+            }
+            if (command == "bench-hostread" && hostpin_chunk_mib) {
+                std::cerr << "bench-hostread: --chunk-mib needs --pin-mib\n";
+                return 2;
             }
             if (command == "bench-hostread") {
                 return run_qb2_hostread_bench(backend, sim_path, chips, hostread_mib, repeat, hostread_iatu, hostread_small_pages) ? 0 : 1;

@@ -45,3 +45,11 @@ bool run_qb2_mm_bench(TtFirmwareBackend backend, const char *sim_path, size_t ch
 // HOSTREAD lines; returns whether every verified word matched. Defined in the tt-lab binary only (hostread_bench.h, TT_LAB_HOSTREAD_BENCH).
 bool run_qb2_hostread_bench(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t arena_mib, size_t repeat,
                             bool iatu, bool small_pages);
+
+// tt-strata Q-L B2, the large-pin probe (`bench-hostread --pin-mib N`): pins `pin_mib` MiB (1024..16384, even) of anonymous
+// MADV_HUGEPAGE memory a chip as one pin, or with `chunk_mib` 1024 as 1 GiB pins; prints each pin's IOVA range; verifies every word
+// from the device; times a stream over the whole pin and expert / TP4-quarter fetches at its start, middle, end and across a 4 GiB
+// IOVA multiple; unpins. Refuses to start unless MemAvailable exceeds the pins + 64 GiB. Returns 0 pass, 1 a verified word differed,
+// 5 a PIN_PAGES refusal (everything released, nothing read). Defined in the tt-lab binary only (hostread_bench.h).
+int run_qb2_hostpin_probe(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t pin_mib, size_t chunk_mib,
+                          size_t repeat);

@@ -434,3 +434,494 @@ bool run_qb2_hostread_bench(TtFirmwareBackend backend, const char *sim_path, siz
     std::printf("HOSTREAD %s\n", all_passed ? "PASS: every verified word matched" : "FAIL: a verified word differed");
     return all_passed;
 }
+
+// ============================================================================
+// tt-strata Q-L B2 large-pin probe (`bench-hostread --pin-mib N [--chunk-mib 1024]`): pins up to 16 GiB of anonymous memory a
+// chip (the owner's steps, CLAUDE.md: 1 -> 4 -> 17 GB a chip; 17 GB = --pin-mib 16214), as one pin or as 1 GiB pins, records each pin's IOVA range, verifies every word from the device, times a stream over the
+// whole pin and expert-sized fetches at its start, middle, end and across any 4 GiB IOVA boundary, then unpins.
+// ============================================================================
+
+namespace {
+
+constexpr size_t hostpin_max_bytes = 16ull << 30;     // 16 GiB a chip: Qwen's experts in bfp4 are 16.99 GB a chip (TP4 quarters)
+constexpr size_t hostpin_headroom_bytes = 64ull << 30; // MemAvailable must exceed all pins by this before anything is mapped
+constexpr size_t hostpin_piece_bytes = 1ull << 30;     // the device reads a pin in pieces of at most 1 GiB
+constexpr int hostpin_exit_refused = 5;                // a PIN_PAGES refusal: everything was released, nothing was read
+
+struct HostPinChunk {
+    size_t off = 0; // in the arena
+    size_t bytes = 0;
+    uint64_t iova = 0;
+    bool pinned = false;
+    double pin_ms = 0.0;
+    double unpin_ms = 0.0;
+};
+
+struct HostPinArena {
+    HostReadArena mem; // va, bytes, salt (hostread_alloc); never pinned through mem itself
+    std::vector<HostPinChunk> chunks;
+};
+
+struct HostPinRefused : std::runtime_error {
+    HostPinRefused(const std::string &what, int err) : std::runtime_error(what), error(err) {}
+    int error;
+};
+
+uint64_t hostpin_meminfo_kib(const char *key) {
+    std::FILE *f = std::fopen("/proc/meminfo", "r");
+    if (!f) {
+        throw std::runtime_error("bench-hostread: cannot read /proc/meminfo");
+    }
+    char line[256];
+    uint64_t kib = 0;
+    bool found = false;
+    const size_t n = std::strlen(key);
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, key, n) == 0 && line[n] == ':') {
+            kib = std::strtoull(line + n + 1, nullptr, 10);
+            found = true;
+            break;
+        }
+    }
+    std::fclose(f);
+    if (!found) {
+        throw std::runtime_error(std::string("bench-hostread: no ") + key + " in /proc/meminfo");
+    }
+    return kib;
+}
+
+void hostpin_pin(HostPinArena &a, HostPinChunk &c) {
+    SiliconDevice *device = silicon_device(a.mem.chip);
+    if (!device || device->legacy_kmd) {
+        throw std::runtime_error("bench-hostread: chip " + std::to_string(a.mem.chip) + " is not a silicon device on KMD >= 2.11.0");
+    }
+    struct {
+        tenstorrent_pin_pages_in in;
+        tenstorrent_pin_pages_out_extended out;
+    } pin{};
+    pin.in.output_size_bytes = sizeof(pin.out);
+    pin.in.flags = TENSTORRENT_PIN_PAGES_READ_ONLY; // the low window; read-only, so the IOMMU refuses device writes
+    pin.in.virtual_address = uint64_t(uintptr_t(a.mem.va + c.off));
+    pin.in.size = c.bytes;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (ioctl(device->fd, TENSTORRENT_IOCTL_PIN_PAGES, &pin) != 0) {
+        const int err = errno;
+        throw HostPinRefused("PIN_PAGES of " + std::to_string(c.bytes >> 20) + " MiB at arena offset " + std::to_string(c.off >> 20) +
+                                 " MiB on chip " + std::to_string(a.mem.chip) + " refused: " + std::strerror(err),
+                             err);
+    }
+    c.pin_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    c.pinned = true;
+    c.iova = pin.out.physical_address;
+    // The KMD's streaming DMA mask is 58 bits (enumerate.c:330-342), the low window's limit; checked, not assumed.
+    require_direct_dma_range(c.iova, c.bytes);
+}
+
+void hostpin_release(HostPinArena &a) {
+    SiliconDevice *device = silicon_device(a.mem.chip);
+    for (HostPinChunk &c : a.chunks) {
+        if (!c.pinned) {
+            continue;
+        }
+        if (device) {
+            tenstorrent_unpin_pages unpin{};
+            unpin.in.virtual_address = uint64_t(uintptr_t(a.mem.va + c.off));
+            unpin.in.size = c.bytes;
+            const auto t0 = std::chrono::steady_clock::now();
+            if (ioctl(device->fd, TENSTORRENT_IOCTL_UNPIN_PAGES, &unpin) != 0) {
+                std::fprintf(stderr, "bench-hostread: UNPIN_PAGES on chip %zu at %zu MiB failed: %s\n", a.mem.chip, c.off >> 20,
+                             std::strerror(errno));
+            }
+            c.unpin_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        }
+        c.pinned = false;
+    }
+    hostread_release(a.mem); // munmap (mem.pinned is never set)
+}
+
+// The chunk that holds [off, off + bytes), or nullptr if the range crosses a pin boundary.
+const HostPinChunk *hostpin_chunk(const HostPinArena &a, uint64_t off, uint64_t bytes) {
+    for (const HostPinChunk &c : a.chunks) {
+        if (off >= c.off && off + bytes <= c.off + c.bytes) {
+            return &c;
+        }
+    }
+    return nullptr;
+}
+
+} // namespace
+
+int run_qb2_hostpin_probe(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t pin_mib, size_t chunk_mib,
+                          size_t repeat) {
+    if (backend != TtFirmwareBackend::silicon) {
+        throw std::runtime_error("bench-hostread --pin-mib runs on silicon only: it pins host memory");
+    }
+    if (chips != 1u && chips != 4u) {
+        throw std::runtime_error("bench-hostread: --chips 1 or 4");
+    }
+    const size_t pin_bytes = pin_mib << 20, chunk_bytes = chunk_mib << 20;
+    if (pin_mib < 1024u || pin_bytes > hostpin_max_bytes || pin_mib % 2u != 0u) {
+        throw std::runtime_error("bench-hostread: --pin-mib 1024 .. 16384 a chip, even (2 MiB pages)");
+    }
+    if (chunk_mib != 0u && chunk_mib != 1024u) {
+        throw std::runtime_error("bench-hostread: --chunk-mib 0 (one pin a chip) or 1024 (1 GiB pins)");
+    }
+    const uint64_t need_kib = (uint64_t(chips) * pin_bytes + hostpin_headroom_bytes) >> 10;
+    const uint64_t avail0_kib = hostpin_meminfo_kib("MemAvailable");
+    std::printf("HOSTPIN memory before: MemAvailable %.1f GiB, need %.1f GiB (pins %zu x %zu MiB = %.2f GB, + 64 GiB)\n",
+                double(avail0_kib) / 1048576.0, double(need_kib) / 1048576.0, chips, pin_mib, double(chips * pin_bytes) / 1e9);
+    std::fflush(stdout);
+    if (avail0_kib < need_kib) {
+        throw std::runtime_error("bench-hostread: MemAvailable is below the pins + 64 GiB: nothing mapped");
+    }
+    constexpr size_t ncores = 8u;
+    const TtMeshConfig mesh{chips == 4u ? TtMeshConfig::max_chips * TtMeshConfig::tiles_per_chip : TtMeshConfig::tiles_per_chip};
+    TtFirmwareRuntime runtime;
+    open_tt_firmware_runtime(runtime, backend, sim_path, mesh);
+    std::vector<HostPinArena> arenas(chips);
+    std::vector<std::vector<uint32_t>> cores(chips);
+    const auto halt_cores = [&]() {
+        for (size_t chip = 0; chip < chips; ++chip) {
+            for (uint32_t coord : cores[chip]) {
+                mm_open_reg(runtime.api, chip, coord);
+                write_u32(runtime.api, qb2_scratch_reg_addr(chip, soft_reset_addr), all_riscv_reset_bits);
+            }
+        }
+    };
+    const auto release_all = [&]() {
+        for (HostPinArena &a : arenas) {
+            hostpin_release(a);
+        }
+    };
+    bool all_passed = true;
+    try {
+        for (size_t chip = 0; chip < chips; ++chip) {
+            const auto cols = discover_active_tensix_cols(runtime.api, chip);
+            for (uint32_t y : {2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u}) {
+                for (uint32_t x : cols) {
+                    if (cores[chip].size() < ncores) {
+                        cores[chip].push_back(x | (y << 6));
+                    }
+                }
+            }
+            if (cores[chip].size() < ncores) {
+                throw std::runtime_error("bench-hostread: chip " + std::to_string(chip) + " has fewer than 8 Tensix cores");
+            }
+        }
+        // Map and write every arena, one thread a chip (a 16 GiB pattern takes seconds).
+        {
+            std::vector<std::thread> fill;
+            std::vector<std::string> failures(chips);
+            const auto t0 = std::chrono::steady_clock::now();
+            for (size_t chip = 0; chip < chips; ++chip) {
+                arenas[chip].mem.chip = chip;
+                arenas[chip].mem.bytes = pin_bytes;
+                arenas[chip].mem.salt = 0x5A5A0000u + uint32_t(chip) * 0x1111u;
+                fill.emplace_back([&, chip]() {
+                    try {
+                        hostread_alloc(arenas[chip].mem, HostReadMode{false, false});
+                    } catch (const std::exception &e) {
+                        failures[chip] = e.what();
+                    }
+                });
+            }
+            for (auto &t : fill) {
+                t.join();
+            }
+            for (size_t chip = 0; chip < chips; ++chip) {
+                if (!failures[chip].empty()) {
+                    throw std::runtime_error(failures[chip]);
+                }
+            }
+            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+            for (size_t chip = 0; chip < chips; ++chip) {
+                std::printf("HOSTPIN arena chip %zu: %zu MiB (%.2f GB) anonymous, MADV_HUGEPAGE, AnonHugePages %ld KiB "
+                            "(written in %.1f s, all chips)\n",
+                            chip, pin_mib, double(pin_bytes) / 1e9, hostread_thp_kib(arenas[chip].mem.va), s);
+            }
+        }
+        // Pin: one pin a chip, or 1 GiB pins.
+        for (size_t chip = 0; chip < chips; ++chip) {
+            HostPinArena &a = arenas[chip];
+            const size_t step = chunk_bytes ? chunk_bytes : pin_bytes;
+            for (size_t off = 0; off < pin_bytes; off += step) {
+                a.chunks.push_back(HostPinChunk{off, std::min(step, pin_bytes - off)});
+            }
+            for (HostPinChunk &c : a.chunks) {
+                hostpin_pin(a, c);
+                const uint64_t end = c.iova + c.bytes;
+                const bool crosses = (c.iova >> 32) != ((end - 1u) >> 32);
+                std::printf("HOSTPIN pin chip %zu at %6zu MiB: %6zu MiB, IOVA 0x%llx .. 0x%llx (%s%s), pinned in %.2f ms\n", chip,
+                            c.off >> 20, c.bytes >> 20, (unsigned long long)c.iova, (unsigned long long)end,
+                            end <= (1ull << 32) ? "below 4 GiB" : (c.iova >= (1ull << 32) ? "above 4 GiB" : "crosses 4 GiB"),
+                            crosses ? ", crosses a 4 GiB multiple" : "", c.pin_ms);
+            }
+        }
+        std::printf("HOSTPIN memory pinned: MemAvailable %.1f GiB\n", double(hostpin_meminfo_kib("MemAvailable")) / 1048576.0);
+        std::fflush(stdout);
+
+        halt_cores();
+        const TtHostReadCfg zero_cfg{};
+        const TtHostReadResult zero_res{};
+        for (size_t chip = 0; chip < chips; ++chip) {
+            for (uint32_t coord : cores[chip]) {
+                mm_open_l1(runtime.api, chip, coord);
+                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, 0u), brisc_hostread_program, sizeof(brisc_hostread_program));
+                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR), &zero_cfg, sizeof(zero_cfg));
+                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_RESULT_ADDR), &zero_res, sizeof(zero_res));
+                read_u32(runtime.api, qb2_scratch_l1_addr(chip, TT_HR_RESULT_ADDR));
+                mm_open_reg(runtime.api, chip, coord);
+                write_u32(runtime.api, qb2_scratch_reg_addr(chip, soft_reset_addr), all_riscv_reset_bits & ~brisc_soft_reset_bit);
+            }
+        }
+        usleep(2000);
+
+        // A round: on every chip, core k reads [off, off + bytes) of its arena (one region a core, inside one pin). Each chip runs its
+        // rounds in its own thread; the threads start together. Returns per-chip device time, host wall and errors.
+        struct Region {
+            size_t core;
+            uint64_t off;
+            uint64_t bytes;
+        };
+        uint32_t seq = 0u;
+        struct ChipResult {
+            double device_us = 0.0;
+            double wall_ms = 0.0;
+            uint64_t bytes = 0u;
+            uint64_t errors = 0u;
+            uint32_t first_bad = 0xFFFFFFFFu;
+            std::string failure;
+        };
+        const auto run_rounds = [&](const std::vector<std::vector<std::vector<Region>>> &rounds, bool verify) {
+            // rounds[chip][r] = the regions of round r on that chip
+            std::vector<ChipResult> res(chips);
+            std::vector<std::thread> threads;
+            std::atomic<size_t> ready{0u};
+            const uint32_t base_seq = seq;
+            size_t max_rounds = 0;
+            for (const auto &r : rounds) {
+                max_rounds = std::max(max_rounds, r.size());
+            }
+            seq += uint32_t(max_rounds) + 1u;
+            for (size_t chip = 0; chip < chips; ++chip) {
+                threads.emplace_back([&, chip]() {
+                    ready.fetch_add(1u);
+                    while (ready.load() < chips) {
+                    }
+                    ChipResult &out = res[chip];
+                    try {
+                        const uint32_t mhz = hostread_aiclk_mhz(runtime, chip);
+                        const auto t0 = std::chrono::steady_clock::now();
+                        uint32_t s = base_seq;
+                        for (const std::vector<Region> &round : rounds[chip]) {
+                            if (++s == 0u) {
+                                ++s;
+                            }
+                            for (const Region &g : round) {
+                                const HostPinChunk *c = hostpin_chunk(arenas[chip], g.off, g.bytes);
+                                if (!c || g.bytes % 64u != 0u || g.bytes > hostpin_piece_bytes) {
+                                    throw std::runtime_error("a region crosses a pin or is malformed");
+                                }
+                                TtHostReadCfg cfg{};
+                                cfg.pcie_coord = pcie_tile_coord;
+                                const uint64_t noc = c->iova + (g.off - c->off);
+                                cfg.addr_lo = uint32_t(noc);
+                                cfg.addr_hi = uint32_t(noc >> 32);
+                                cfg.bytes = uint32_t(g.bytes);
+                                cfg.read_bytes = 16384u;
+                                cfg.slots = 8u;
+                                cfg.verify = verify ? 1u : 0u;
+                                cfg.word0 = uint32_t(g.off / 4u); // < 2^32: arenas are at most 16 GiB
+                                cfg.salt = arenas[chip].mem.salt;
+                                cfg.lo_lo = uint32_t(c->iova);
+                                cfg.lo_hi = uint32_t(c->iova >> 32);
+                                cfg.hi_lo = uint32_t(c->iova + c->bytes);
+                                cfg.hi_hi = uint32_t((c->iova + c->bytes) >> 32);
+                                constexpr uint32_t body = uint32_t(offsetof(TtHostReadCfg, pcie_coord));
+                                mm_open_l1(runtime.api, chip, cores[chip][g.core]);
+                                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR + body),
+                                                             (const uint8_t *)&cfg + body, sizeof(cfg) - body);
+                                read_u32(runtime.api, qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR + body));
+                            }
+                            for (const Region &g : round) {
+                                mm_open_l1(runtime.api, chip, cores[chip][g.core]);
+                                write_u32(runtime.api, qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR + offsetof(TtHostReadCfg, go)), s);
+                            }
+                            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                            uint64_t round_cycles = 0u;
+                            for (const Region &g : round) {
+                                TtHostReadResult r{};
+                                for (;;) {
+                                    mm_open_l1(runtime.api, chip, cores[chip][g.core]);
+                                    runtime.api.pci_mem_rd_bytes(qb2_scratch_l1_addr(chip, TT_HR_RESULT_ADDR), &r, sizeof(r));
+                                    if (r.done == s) {
+                                        break;
+                                    }
+                                    if (std::chrono::steady_clock::now() > deadline) {
+                                        throw std::runtime_error("core " + std::to_string(g.core) + " did not finish in 30 s");
+                                    }
+                                }
+                                round_cycles = std::max(round_cycles, (uint64_t(r.cycles_hi) << 32) | r.cycles_lo);
+                                out.bytes += g.bytes;
+                                if (r.errors) {
+                                    out.errors += r.errors;
+                                    if (out.first_bad == 0xFFFFFFFFu) {
+                                        out.first_bad = r.first_bad;
+                                    }
+                                }
+                            }
+                            out.device_us += mhz ? double(round_cycles) / double(mhz) : 0.0;
+                        }
+                        out.wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                    } catch (const std::exception &e) {
+                        out.failure = e.what();
+                    }
+                });
+            }
+            for (auto &t : threads) {
+                t.join();
+            }
+            for (size_t chip = 0; chip < chips; ++chip) {
+                if (!res[chip].failure.empty()) {
+                    throw std::runtime_error("bench-hostread chip " + std::to_string(chip) + ": " + res[chip].failure);
+                }
+            }
+            return res;
+        };
+        const auto report = [&](const std::string &name, const std::vector<ChipResult> &res, bool verify) {
+            double wall = 0.0, dev = 0.0;
+            uint64_t bytes = 0u, errors = 0u;
+            for (size_t chip = 0; chip < chips; ++chip) {
+                wall = std::max(wall, res[chip].wall_ms);
+                dev = std::max(dev, res[chip].device_us);
+                bytes += res[chip].bytes;
+                errors += res[chip].errors;
+                std::printf("HOSTPIN %-26s chip %zu: %14llu B, device %11.1f us = %6.2f GB/s, host wall %10.3f ms; %s errors %llu%s\n",
+                            name.c_str(), chip, (unsigned long long)res[chip].bytes, res[chip].device_us,
+                            res[chip].device_us > 0.0 ? double(res[chip].bytes) / res[chip].device_us / 1e3 : 0.0, res[chip].wall_ms,
+                            verify ? "verified," : "timed,", (unsigned long long)res[chip].errors,
+                            res[chip].errors ? (" (first word " + std::to_string(res[chip].first_bad) + ")").c_str() : "");
+            }
+            std::printf("HOSTPIN %-26s all %zu chip(s): %llu B in %.3f ms host wall = %.2f GB/s; errors %llu\n", name.c_str(), chips,
+                        (unsigned long long)bytes, wall, wall > 0.0 ? double(bytes) / wall / 1e6 : 0.0, (unsigned long long)errors);
+            std::fflush(stdout);
+            all_passed = all_passed && errors == 0u;
+        };
+        // 1. Every word of every arena, 8 cores, 1 GiB pieces (each inside one pin).
+        // 2. A stream over the whole arena, 4 cores, the same pieces (the IOMMU's translation over 16 GiB).
+        const auto pieces = [&](size_t n) {
+            std::vector<std::vector<std::vector<Region>>> rounds(chips);
+            for (size_t chip = 0; chip < chips; ++chip) {
+                for (const HostPinChunk &c : arenas[chip].chunks) {
+                    for (size_t p = 0; p < c.bytes; p += hostpin_piece_bytes) {
+                        const size_t piece = std::min(hostpin_piece_bytes, c.bytes - p);
+                        const size_t per = (piece / n) / 64u * 64u;
+                        std::vector<Region> round;
+                        for (size_t k = 0; k < n; ++k) {
+                            round.push_back(Region{k, c.off + p + k * per, k + 1u == n ? piece - k * per : per});
+                        }
+                        rounds[chip].push_back(round);
+                    }
+                }
+            }
+            return rounds;
+        };
+        report("verify-all", run_rounds(pieces(ncores), true), true);
+        for (size_t rep = 0; rep < repeat; ++rep) {
+            report("stream-all", run_rounds(pieces(4u), false), false);
+        }
+        // 3. Expert-sized fetches, one core a chip, every chip at once: a Qwen expert and a Qwen TP4 quarter at the arena's start,
+        // middle and end, and straddling the first 4 GiB IOVA multiple inside a pin (if one is there). Verified, then timed.
+        constexpr uint64_t qwen_expert = 2764800u, qwen_quarter = 691200u;
+        for (uint64_t size : {qwen_expert, qwen_quarter}) {
+            struct Spot {
+                const char *name;
+                std::vector<uint64_t> off; // per chip; ~0 = none
+            };
+            std::vector<Spot> spots{{"start", {}}, {"middle", {}}, {"end", {}}, {"iova-4g", {}}};
+            for (size_t chip = 0; chip < chips; ++chip) {
+                const HostPinArena &a = arenas[chip];
+                spots[0].off.push_back(4096u + 64u);
+                spots[1].off.push_back(pin_bytes / 2u + 4096u + 64u);
+                spots[2].off.push_back((pin_bytes - size - 64u) / 64u * 64u);
+                uint64_t cross = ~0ull;
+                for (const HostPinChunk &c : a.chunks) {
+                    const uint64_t next = ((c.iova >> 32) + 1u) << 32; // the first 4 GiB multiple above the pin's start
+                    if (next - c.iova >= size / 2u + 64u && next - c.iova + size / 2u <= c.bytes) {
+                        cross = c.off + ((next - c.iova - size / 2u) / 64u * 64u);
+                        break;
+                    }
+                }
+                spots[3].off.push_back(cross);
+            }
+            for (const Spot &sp : spots) {
+                bool any = false;
+                std::vector<std::vector<std::vector<Region>>> rounds(chips);
+                for (size_t chip = 0; chip < chips; ++chip) {
+                    if (sp.off[chip] != ~0ull) {
+                        rounds[chip].push_back({Region{0u, sp.off[chip], size}});
+                        any = true;
+                    }
+                }
+                if (!any) {
+                    std::printf("HOSTPIN %s-%s: no pin crosses a 4 GiB IOVA multiple\n", size == qwen_expert ? "expert" : "quarter",
+                                sp.name);
+                    continue;
+                }
+                const std::string name = std::string(size == qwen_expert ? "expert-" : "quarter-") + sp.name;
+                report(name + " verify", run_rounds(rounds, true), true);
+                for (size_t rep = 0; rep < repeat; ++rep) {
+                    report(name, run_rounds(rounds, false), false);
+                }
+            }
+        }
+        halt_cores();
+        usleep(10000); // a read still in flight lands before its pin goes
+        release_all();
+        for (size_t chip = 0; chip < chips; ++chip) {
+            for (const HostPinChunk &c : arenas[chip].chunks) {
+                std::printf("HOSTPIN unpin chip %zu at %6zu MiB: %.2f ms\n", chip, c.off >> 20, c.unpin_ms);
+            }
+        }
+        close_tt_firmware_runtime(runtime);
+    } catch (const HostPinRefused &e) {
+        try {
+            halt_cores();
+        } catch (...) {
+        }
+        usleep(10000);
+        for (HostPinArena &a : arenas) {
+            try {
+                hostpin_release(a);
+            } catch (...) {
+            }
+        }
+        try {
+            close_tt_firmware_runtime(runtime); // a host-side refusal: the chips are as the open left them
+        } catch (...) {
+            abort_tt_firmware_runtime(runtime, mesh);
+        }
+        std::printf("HOSTPIN REFUSED: %s (errno %d); every pin released, nothing read\n", e.what(), e.error);
+        std::printf("HOSTPIN memory after: MemAvailable %.1f GiB\n", double(hostpin_meminfo_kib("MemAvailable")) / 1048576.0);
+        std::fflush(stdout);
+        return hostpin_exit_refused;
+    } catch (...) {
+        try {
+            halt_cores();
+        } catch (...) {
+        }
+        usleep(10000);
+        for (HostPinArena &a : arenas) {
+            try {
+                hostpin_release(a);
+            } catch (...) {
+            }
+        }
+        abort_tt_firmware_runtime(runtime, mesh);
+        throw;
+    }
+    std::printf("HOSTPIN memory after: MemAvailable %.1f GiB (before %.1f)\n", double(hostpin_meminfo_kib("MemAvailable")) / 1048576.0,
+                double(avail0_kib) / 1048576.0);
+    std::printf("HOSTPIN %s\n", all_passed ? "PASS: every verified word matched" : "FAIL: a verified word differed");
+    return all_passed ? 0 : 1;
+}
