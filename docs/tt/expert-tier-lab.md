@@ -162,8 +162,28 @@ What follows for B2:
     - It needs a firmware mode and a receive region in each peer's L1.
 - Reads into DRAM slots: B0 read into L1 only. A slot fill writes the data on to DRAM over the NoC.
 - Pulls beside a running decode in general (the t1 path has no P2P, but shares the NoC).
-- The latency of a single quarter-expert fetch: estimated above from the measured rate.
-- Pins over 1 GiB.
+- The latency of a single quarter-expert fetch: estimated above from the measured rate (measured since: §1.7).
+- Pins over 1 GiB (measured since: §1.7).
+
+### 1.7 Large pins (measured, queue248, 2026-12-07)
+
+Pins over 1 GiB a chip were approved by the owner for B2's host copy after a stepwise probe (CLAUDE.md). The probe
+(`tt-lab bench-hostread --pin-mib N`, 95891b74; `probes/p1/ql/b2pin/`) pinned anonymous MADV_HUGEPAGE memory
+read-only as one pin a chip: 1 GiB, 4 GiB and 16 GiB on one chip, then 16 GiB on each of the four chips at once (64 GiB pinned).
+
+| step | IOVA | pin time | every word | stream over the pin | MemAvailable after |
+| --- | --- | ---: | --- | ---: | --- |
+| 1 GiB, 1 chip | 0x40000000, below 4 GiB | 0.47 ms | matched | 7.16 GB/s | back (228.2 of 228.3 GiB) |
+| 4 GiB, 1 chip | above 4 GiB | 1.88 ms | matched | 7.16 GB/s | back |
+| 16 GiB, 1 chip | above 4 GiB, across a 4 GiB multiple | 7.58 ms | matched | 7.16 GB/s | back |
+| 16 GiB x 4 chips | above 4 GiB, across 4 GiB multiples | 106-108 ms each | matched | **28.64 GB/s** | back (228.0 of 228.2) |
+
+- No AER, IOMMU, soft-lockup, hung-task or KMD error line in any step; unpinning 64 GiB returned the memory; our engine smoke passed
+  after it. No pin was refused, so B2 can hold a Qwen host copy (16.99 GB of TP4 quarters a chip) as one pin a chip.
+- Pins above 4 GiB (the first non-zero high NoC address bits) read at the same rate, also across a 4 GiB IOVA multiple.
+- **A quarter-expert fetch, measured:** 691,200 B a chip, all four chips at once, 108-109 us by host wall (25.4-25.7 GB/s in all);
+  one chip alone 109-113 us. That is §1.5's 97 us estimate plus the host's post-and-poll (about 12 us). A whole Qwen expert a chip:
+  0.40 ms (6.9 GB/s), 27.1-27.8 GB/s over four chips.
 
 ## 4. The CPU expert lane's inputs (B3-0)
 
