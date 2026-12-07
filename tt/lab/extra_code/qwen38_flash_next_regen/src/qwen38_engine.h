@@ -28,6 +28,7 @@
 #include "qwen38_unified_load.h"
 #include "qwen38_unified_rt.h"
 #include "qwen38_unified_vis.h"
+#include "strata_ttq_readahead.h"
 
 namespace q38srv {
 
@@ -75,6 +76,8 @@ class UnifiedEngine {
 
     void load(const ServeOpts &opts, const q38uni::FirmwareBlobs &blobs) {
         opts_ = opts;
+        // tt-strata: the .ttq into the page cache ahead of the uploads, alongside the PLE table's copy (strata_ttq_readahead.h)
+        q38uni::TtqReadAhead ttq_ahead(opts.model_dir + "/model-bfp4e-bfp8d-mtp.ttq", &q38uni::g_load_abort);
         tokenizer.load(opts.model_dir + "/tokenizer.json");
         fast_ple_.open_table(opts.model_dir + "/ple-table.bin", 16u);
         TtqFile ttq((opts.model_dir + "/model-bfp4e-bfp8d-mtp.ttq").c_str());
@@ -104,6 +107,7 @@ class UnifiedEngine {
         cfg.reserve_vision_mb = want_vis ? 140u : 0u;
 
         q38uni::load_unified_model(rt_, ttq, cfg, md_);
+        ttq_ahead_s_ = ttq_ahead.finished() ? ttq_ahead.seconds() : -1.0;
         if (want_vis) {
             vis_.load(rt_, vis_path);
             md_.budget.vision_mb = vis_.dram_mb;
@@ -167,6 +171,7 @@ class UnifiedEngine {
     // the PLE table in anonymous memory (gdn's PleTableMemory, read whole at load): its size, load time and row format
     size_t ple_table_bytes() const { return fast_ple_.memory().size(); }
     double ple_load_s() const { return fast_ple_.memory().load_seconds(); }
+    double ttq_ahead_s() const { return ttq_ahead_s_; } // the .ttq's read-ahead time; -1: the uploads finished first
     bool ple_table_iq4_nl() const { return fast_ple_.memory().format() == PleRowFormat::iq4_nl; }
 
     // Flush all live L1 GDN / CONV_B8 / MTP H_res state to DRAM before switching images or running Vision!
@@ -292,6 +297,7 @@ class UnifiedEngine {
     uint8_t b8_conv_live_ = 0u;
     uint32_t bm_prev_rows_ = 0u;
     uint64_t total_waves_ = 0u;
+    double ttq_ahead_s_ = -1.0;
 };
 
 } // namespace q38srv
