@@ -34,11 +34,14 @@ Milestone Q-L, item A2 (lead, 2026-12-07; CLAUDE.md "Goal"; [ttlab-eval.md](ttla
   token (queue240: 151 against 208.6 tok/s at 1K, t1). Since Q-L A1 (757f4c02) tt-lab reads the whole file into anonymous memory at
   open (`PleTableMemory`) and serves from it. open reports it: INFO `ple_resident=anon`, `ple_format` (bfp4 for tt-lab's own table,
   iq4_nl for a Strata pack's), `ple_table_gib`, `ple_load_s`. A failed allocation or read ends the open before the chips are touched.
-- **The .ttq read ahead:** tt-lab uploads the weights through a mapping of the 75 GB `.ttq`. On a cold page cache those uploads' page
-  faults alone read it at about 77 MB/s: queue241's first load took 982 s, the later ones 48-52 s. Since our fifth tt/lab patch a
-  thread reads the file into the page cache sequentially in 64 MiB blocks from the start of the load, alongside the PLE table's copy
-  (`TtqReadAhead`, `src/strata_ttq_readahead.h`). INFO `lab_ttq_ahead_s` is its time (-1 when the uploads finished first) and `lab_load_s`
-  the whole open's. The run-config's `engine_ready_s` still allows a cold start.
+- **The .ttq read ahead:** tt-lab uploads the weights through a mapping of the 75 GB `.ttq`. queue241's first load after the page cache
+  was emptied took 982 s (tt-lab's `qwen38-pf-run`), the later ones 48-52 s. Our fifth tt/lab patch reads the file into the page cache
+  from the start of the load, alongside the PLE table's copy (`TtqReadAhead`, `src/strata_ttq_readahead.h`). Its first version used
+  readahead(2), which the kernel caps at the disk's read-ahead window (1 MiB here): in queue242 it covered about 1.6% of the file in
+  0.9 s. It now reads with pread into one 64 MiB block, and a CPU check reads the pages' residency afterwards (mincore).
+  queue242's cold open through our backend (both files evicted first): 78.3 s to READY, tt-lab's load 69.7 s, of it the PLE copy 7.0 s.
+  INFO `lab_ttq_ahead_s` is the read-ahead's time (-1 when the uploads finished first), `lab_load_s` the whole open's. The
+  run-config's `engine_ready_s` allows a cold start.
 - **No prefix cache:** `prefix_cache_slots` is 0. Every request starts at position 0, `plan()` is 0 and no `RESUME` is sent.
   Prefix reuse is phase C.
 - **Vision off; KV in BF16** (Track 3 needs it).

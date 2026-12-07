@@ -90,8 +90,13 @@ def test_the_ttq_read_ahead_reads_the_whole_file_and_stops_on_abort(tmp_path):
     subprocess.run([cxx, "-std=gnu++20", "-O1", "-Wall", "-Wextra", "-Wconversion", "-Wshadow", "-Werror", f"-I{src}", "-pthread",
                     str(ROOT / "tt" / "tests" / "strata_lab_readahead_check.cpp"), "-o", str(exe)], check=True)
     f = tmp_path / "weights.ttq"
-    with open(f, "wb") as out:                                  # three 64 MiB blocks and a partial one, sparse
-        out.truncate(3 * (64 << 20) + 12345)
+    with open(f, "wb") as out:                                  # three 64 MiB blocks and a partial one, real bytes, synced
+        block = os.urandom(1 << 20)
+        for _ in range(3 * 64):
+            out.write(block)
+        out.write(block[:12345])
+        out.flush()
+        os.fsync(out.fileno())
     r = subprocess.run([str(exe), str(f)], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0 and "PASS strata_ttq_readahead" in r.stdout, r.stdout
 

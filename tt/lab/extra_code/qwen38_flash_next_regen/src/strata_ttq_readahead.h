@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-// tt-strata (tt/lab/capi): reads a weights file into the page cache ahead of the per-layer uploads, sequentially, in 64 MiB blocks
-// (readahead(2), no copy; pread into a scratch block where readahead is refused). tt-lab uploads the .ttq through its mapping, and on a
-// cold page cache the uploads' page faults alone filled it at about 77 MB/s (queue241: a first load of 982 s). Best effort: a file
-// that cannot be opened is skipped, and the uploads read it as before. `abort` (optional) ends it early; the destructor stops it and
-// waits. Plain C++ and POSIX, no tt-lab header: tt/tests/test_engine_lab.py builds and runs it on its own.
+// tt-strata (tt/lab/capi): reads a weights file into the page cache ahead of the per-layer uploads, sequentially, with pread into one
+// 64 MiB scratch block. readahead(2) is not enough: the kernel caps each call at the disk's read-ahead window (1 MiB on this host's
+// NVMe), so queue242's first version read about 1.6% of the .ttq and called it done in 0.9 s. tt-lab uploads the .ttq through its
+// mapping; on a cold page cache queue241's first load took 982 s. Best effort: a file that cannot be opened is skipped, and the
+// uploads read it as before. `abort` (optional) ends it early; the destructor stops it and waits. Plain C++ and POSIX, no tt-lab
+// header: tt/tests/test_engine_lab.py builds and runs it on its own and checks the pages are in the page cache afterwards.
 #pragma once
 
 #include <atomic>
@@ -42,19 +43,14 @@ class TtqReadAhead {
         constexpr size_t kBlock = size_t(64) << 20;
         const auto t0 = std::chrono::steady_clock::now();
         const off_t size = ::lseek(fd_, 0, SEEK_END);
-        std::vector<char> scratch;
+        (void)::posix_fadvise(fd_, 0, 0, POSIX_FADV_SEQUENTIAL);   // a hint: a larger read-ahead window for this file's reads
+        std::vector<char> scratch(kBlock);
         off_t off = 0;
         while (off < size && !stop_.load() && !(abort_ != nullptr && abort_->load(std::memory_order_relaxed))) {
             const size_t want = size_t(size - off) < kBlock ? size_t(size - off) : kBlock;
-            char last = 0;
-            if (::readahead(fd_, off, want) == 0 && ::pread(fd_, &last, 1, off + off_t(want) - 1) == 1) {
-                off += off_t(want);                          // (the block's last byte read: its read-ahead has landed)
-            } else {
-                if (scratch.empty()) scratch.resize(kBlock);
-                const ssize_t n = ::pread(fd_, scratch.data(), want, off);
-                if (n <= 0) break;
-                off += off_t(n);
-            }
+            const ssize_t n = ::pread(fd_, scratch.data(), want, off);
+            if (n <= 0) break;
+            off += off_t(n);
             bytes_.store(uint64_t(off));
         }
         seconds_.store(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
