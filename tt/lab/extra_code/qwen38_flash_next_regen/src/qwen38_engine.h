@@ -164,6 +164,10 @@ class UnifiedEngine {
     uint32_t dram_total_mb() const { return md_.budget.total_mb; }
     uint32_t prefill_aiclk_mhz() const { return rt_.prefill_aiclk_mhz(); }
     bool decode_on_batch_mtp() const { return !(opts_.max_users == 1u && opts_.mtp_k == 0u); }
+    // the PLE table in anonymous memory (gdn's PleTableMemory, read whole at load): its size, load time and row format
+    size_t ple_table_bytes() const { return fast_ple_.memory().size(); }
+    double ple_load_s() const { return fast_ple_.memory().load_seconds(); }
+    bool ple_table_iq4_nl() const { return fast_ple_.memory().format() == PleRowFormat::iq4_nl; }
 
     // Flush all live L1 GDN / CONV_B8 / MTP H_res state to DRAM before switching images or running Vision!
     void flush_all_l1_to_dram(bool flush_mtp_hres) {
