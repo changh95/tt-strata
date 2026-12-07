@@ -26,6 +26,10 @@ path's bit for bit, so the demo path's records are only reported against it. `wr
 generator looks for `<data>/ref/pack-<tier>-resident-greedy-records.jsonl` and then requires them (tt/serve/make_run_config.py).
 `--repeat N` runs the prompts N times in the one process; a round with other tokens fails the step and `write` refuses those streams, since the
 records are a bit-for-bit gate at every start (a repeat in a new process is that start).
+
+The lab backend (`--backend lab`, Q-L) makes its streams through the protocol (tt/tools/lab_streams.py, decode "lab"); its records'
+name holds `-lab-` (pack-<tier>-lab-bm-mtp4-greedy-records.jsonl: tt-lab's numerics and its decode path), and the run-config names them
+with --replay-records.
 """
 from __future__ import annotations
 
@@ -213,10 +217,12 @@ def main(argv: list[str]) -> int:
         return 1
     decode = streams_decode(doc)
     name = Path(ns.out).name                           # the records' path names their decode (tt/serve/make_run_config.py pack_records_default)
-    name_decode = "resident-mtp" if "-resident-mtp-" in name else "resident" if "-resident-" in name else "demo"
+    name_decode = ("lab" if "-lab-" in name else "resident-mtp" if "-resident-mtp-" in name else "resident" if "-resident-" in name
+                   else "demo")
     if decode != name_decode:
         print(f"pack_records: the streams come from the {decode} decode, the name {name} says {name_decode} "
-              f"(pack-<tier>-resident-greedy-records.jsonl for the resident path, pack-<tier>-resident-mtp-greedy-records.jsonl with MTP)",
+              f"(pack-<tier>-resident-greedy-records.jsonl for the resident path, pack-<tier>-resident-mtp-greedy-records.jsonl with MTP, "
+              f"pack-<tier>-lab-...-greedy-records.jsonl for the lab backend's, tt/tools/lab_streams.py)",
               file=sys.stderr)
         return 1
     Path(ns.out).write_text("\n".join(record_line(s) for s in streams) + "\n")
