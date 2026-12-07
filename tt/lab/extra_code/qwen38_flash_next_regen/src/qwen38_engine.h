@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -156,6 +157,13 @@ class UnifiedEngine {
     uint32_t max_users() const { return opts_.max_users; }
     uint64_t total_waves() const { return total_waves_; }
     const PagedPrefixCache &prefix_cache() const { return pcache_; }
+
+    // Strata (tt/lab/capi): called after each Track 3 prefill chunk with the prompt rows read so far (it may throw to end the
+    // request: the chunk's command has finished, so the device is idle), and a few read-only accessors.
+    std::function<void(uint32_t)> on_prefill_chunk;
+    uint32_t dram_total_mb() const { return md_.budget.total_mb; }
+    uint32_t prefill_aiclk_mhz() const { return rt_.prefill_aiclk_mhz(); }
+    bool decode_on_batch_mtp() const { return !(opts_.max_users == 1u && opts_.mtp_k == 0u); }
 
     // Flush all live L1 GDN / CONV_B8 / MTP H_res state to DRAM before switching images or running Vision!
     void flush_all_l1_to_dram(bool flush_mtp_hres) {

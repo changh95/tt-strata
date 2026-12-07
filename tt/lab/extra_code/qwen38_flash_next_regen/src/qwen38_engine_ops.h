@@ -165,6 +165,7 @@ inline void UnifiedEngine::run_prefill_track3(ActiveSlot &s, uint32_t start_pos,
             rt_.session().apply_dvfs(0u, false);
         }
         p0 += vlen;
+        if (on_prefill_chunk) on_prefill_chunk(p0);
     }
     s.pos = end_pos;
     s.has_handoff_hres = true;
