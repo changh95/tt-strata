@@ -164,3 +164,80 @@ What follows for B2:
 - Pulls beside a running decode in general (the t1 path has no P2P, but shares the NoC).
 - The latency of a single quarter-expert fetch: estimated above from the measured rate.
 - Pins over 1 GiB.
+
+## 4. The CPU expert lane's inputs (B3-0)
+
+**Question:** what does a routed expert cost tt-lab's device in a real decode, how much time does the MoE stage give a CPU lane to
+hide in, and how much do the CPU lane and device pulls slow each other on the host's shared DDR5? The lane's design (routing to the
+host in time, the host partial added at the FP32 sum, the pull-or-CPU choice) is in gdn's B3 design note; these are its measured
+inputs.
+
+### 4.1 What was run
+- **Run:** queue245 (2026-12-07 13:41-13:59Z; `probes/p1/ql/b30/` in the data directory), script `ql-b30.sh`. No AER or IOMMU line;
+  `tt-smi -r` around it; our engine smoke passed after it. (A first attempt was cut off at its fourth step when the session that ran
+  it ended; its three bm-check runs agree with the rerun's within 1%.)
+- **Binaries:** tt-lab from main 3f27fb11, whose `qwen38-pf-run` prints each Track 2 hand-off command's device status
+  (HANDOFF-DIAG: stage cycles, `moe_unique_experts`, host time; tool only, libstrata_lab.so unchanged); B0b's tt-lab for the pulls;
+  `bench_q2_lane`, Strata's ExpertPool on random Q2_0 experts read cold from DRAM (7 workers on cores 1-7, n = 10 experts, 2 tokens).
+- **Weights:** the converted Strata Q2_0 pack (`lab-weights/q2_0-99f2c6a2f433`), TT_Q38_PREFILL_AICLK=0, 1,350 MHz.
+
+### 4.2 The MoE stage on the device (measured)
+
+tt-lab's own MoE check (`qwen38-bm-check --only moe`, synthetic routes, three runs within 1%):
+
+| rows R | unique experts | MoE step |
+| ---: | ---: | ---: |
+| 1 | 10 | 37.1 µs |
+| 4 | 32 | 72.6 µs |
+| 8 | 46 | 97.5 µs |
+| 20 | 60 | 158.7 µs |
+| 32 | 63 | 191.9 µs |
+
+Real decode on the converted pack (`qwen38-pf-run`, 256 tokens, the hand-off commands the lab backend also issues):
+
+| run | tok/s | MTP accept | tokens a round | verify (device) | MoE a layer | unique experts a layer (p10-p90) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4K, t2 (R = 1, no MTP) | 155.9 | | | 6.34 ms a token | 34.2 µs | 10 |
+| 1K, t2-mtp4 (R = 5) | 224.4 | 41.0% | 2.64 | 9.24 ms | 71.0 µs | 31.3 (27.8-35.8) |
+| 4K, t2-mtp4 | 244.4 | 49.4% | 2.98 | 9.60 ms | 70.5 µs | 30.8 (26.9-35.3) |
+| 32K, t2-mtp4 | 254.7 | 54.3% | 3.17 | 9.83 ms | 70.9 µs | 31.3 (28.5-36.0) |
+
+- **A resident expert costs the device about 1.24 µs.** Across the verify commands, the MoE time a layer fits 32 µs + 1.24 µs x U
+  (U = unique experts in the layer). The design note's estimate was 1.8 µs. The bm-check fit, 2.76 µs an expert, is an upper bound:
+  its rows grow with its experts.
+- **The MoE stage is the window.** At R = 5 it is about 71 µs a layer, 3.4 ms of the 9.2-9.8 ms verify (36%). The lane's work for a
+  layer is free while it fits inside the part of that window after the union is known; the design note assumed 60 µs.
+- **A round** is a verify (9.2-9.8 ms), a draft (2.2-2.3 ms) and a rollback or MTP prefill (0.14 ms). Draft commands run no MoE.
+- The three MTP-4 rates equal the A3 preview's on the same weights within 0.01 tok/s (queue241: 224.35 / 244.35 / 254.74), with
+  the same acceptance: the logging does not slow the decode. (The script's speed line compared 4K with 233.39, which is the
+  preview's rate on tt-lab's own weights, not on the pack.)
+
+### 4.3 The CPU lane and device pulls on one memory bus (measured)
+
+| case | CPU lane (GB/s of expert bytes) | device pulls |
+| --- | ---: | ---: |
+| CPU alone | 32.3 | |
+| pulls alone, 1 chip | | 7.16 GB/s |
+| pulls alone, 4 chips | | 28.65 GB/s |
+| both, 1-chip pulls | 31.2-31.7 | 7.17 GB/s |
+| both, 4-chip streams | **21.8** (-33%) | **25.4-26.7 GB/s** (-7 to -11%) |
+| both, 4-chip expert fetches | | 27.2-27.4 GB/s (-5%) |
+
+- One chip's pulls and the CPU lane do not slow each other.
+- Four chips pulling at full rate and the CPU lane together reach about 48 GB/s of the host's DDR5. The CPU lane loses a third of
+  its rate; the pulls lose up to a tenth. So the cost model's `d` is not zero: a CPU expert costs about 1.5x as long while four
+  chips pull at full rate.
+
+### 4.4 What it means for B2 and B3
+- **A device miss costs about 78x a resident expert:** a quarter-expert pull is about 97 µs (§1.5) against 1.24 µs on the device.
+  B2 must hide its pulls (lookahead, swaps between steps); one in-step miss a layer costs about as much as the whole MoE stage.
+- **The CPU lane fits about one expert a layer in the window.** A CPU expert takes 36-66 µs at 1-5 tokens (design note §4, cold
+  DRAM), against a window of at most about 71 µs at R = 5. A second CPU expert in the same layer extends the step, and while the
+  chips pull at full rate each CPU expert is about 1.5x slower.
+- **Unique experts a layer:** 10 at R = 1 and about 31 at R = 5 (p90 36). With an expert budget below 100%, that is how many slots a
+  layer's verify touches.
+
+### 4.5 Not measured
+- The lane's own overhead a layer (`oc`: the routing record to the host and the partial back). It needs firmware changes (the design
+  note's F1-F5) and a device-to-host write probe.
+- The part of the MoE window after the union is known (the device's stage cycles give the whole MoE stage only).
