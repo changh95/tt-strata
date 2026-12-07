@@ -7,7 +7,17 @@
 
 #include "qwen38_unified_wt2.h"
 
+#include <atomic>
+#include <stdexcept>
+
 namespace q38uni {
+
+// Strata (tt/lab/capi): set from any thread to end load_unified_model at its next backbone layer.
+inline std::atomic<bool> g_load_abort{false};
+
+struct LoadAborted : std::runtime_error {
+    LoadAborted() : std::runtime_error("model load aborted") {}
+};
 
 inline void bind_pf_slot(Qwen38UnifiedRuntime &rt, UnifiedModelDesc &md, uint32_t uslot) {
     if (md.bound_pf_slot == uslot) return;
@@ -278,6 +288,7 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
     // 3. 48 Backbone Layers (SINGLE COPY across Track 1, Track 2/4, and Track 3!)
     uint32_t gi = 0u, qi = 0u;
     for (uint32_t l = 0u; l < cfg.max_layers; ++l) {
+        if (g_load_abort.load(std::memory_order_relaxed)) throw LoadAborted();
         const std::string pfx = "model.language_model.layers." + std::to_string(l) + ".";
         BmLayerDesc &bl = md.bm_layers[l];
         PfLayerDesc &pl = md.pf_layers[l];
