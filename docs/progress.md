@@ -686,3 +686,29 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
 - **Phase B:** device pulls of pinned host RAM, expert slot tables, a host tier with Strata's policies, the CPU expert lane, and the
   Coder pack.
 - **Unchanged:** our tt-metal stack serves (`pg-config.txt`) until A4 passes.
+
+## 2026-12-07: gate A3 fails on Ref A' and on the 5% output bar; diagnosis and a retry (owner)
+
+- **The run** (queue246, `probes/p1/ql/a3/` in the data directory): the converted Q2_0 pack (`lab-weights/q2_0-99f2c6a2f433`) on
+  `--backend lab` (A2, f45f071c; A3 patches 953a65e9, 055bf2c7), MTP-4, context 131,072, 1,350 MHz. No AER.
+- **Passed:**
+  - determinism 13/13 (every stream the same twice in one engine);
+  - G7 50/50;
+  - the stop line: prompt 8,078 / 14,263 / 12,418 tok/s at 1K / 4K / 32K, output 248 / 236 / 242.
+- **Missed:**
+  - **Ref A': 23 hard mismatches (gate <= 15), and the json record fails at index 0.** The lab backend starts json with 71093
+    ("```json") where the pack's CPU reference puts 90 ("{") 1.71 nats ahead; refactor also differs at index 0 (0.33 nats). Our
+    tt-metal stack on the same pack and tt-lab on its own weights (queue242) both start json with "{". So the converted pack's path is
+    the outlier: the conversion's values or tt-lab's prefill-image numerics on them. Not diagnosed yet.
+  - **Within 5% of tt-lab's own weights: 4K output -8.2%** (1K +1.9%, 32K -4.2%; prompt within 0.5%). Each MTP round costs the same
+    on both weights (11.1 / 11.6 / 11.8 ms at 1K / 4K / 32K); the gap is the drafts' acceptance, 44.3% on the pack against 47.2%
+    (the MTP head comes from the BF16 checkpoint, ADR-013).
+- **Owner decisions:**
+  - Diagnose and fix, then run A3 again (the plan's precision step).
+  - The 5% bar stays on tok/s as written: the retry has to close the acceptance gap too, not only the per-round cost.
+- **Next:**
+  - D1 (queue249): tt-lab's `qwen38-run` prefills the same ids through its decode image (8 rows, 1 row, LoFi) on both weights, to
+    tell the prefill image's numerics from the converted values.
+  - Then a CPU reference on the converted values if needed, and the fix.
+- **Meanwhile, phase B on the device:** B0 (`docs/tt/expert-tier-lab.md` §1: four chips pull 28.65 GB/s), B3-0 (§4), B1 (queue247)
+  and the large-pin probe (queue248, after D1). Nothing from phase B is committed to tt/lab's serving path before A3 passes.
