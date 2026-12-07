@@ -36,13 +36,15 @@ void usage(const char *program) {
         << "[--repeat N]\n"
         << "       " << program << " bench-eth (--sim LIBTTSIM | --device) [--repeat N]\n"
         << "       " << program << " bench-mm (--sim LIBTTSIM | --device) [--chips 1|4] [--repeat N]\n"
+        << "       " << program << " bench-hostread --device [--chips 1|4] [--mib 64..1024] [--iatu] [--small-pages] [--repeat N]\n"
         << "       " << program << " qwen38-check (--sim LIBTTSIM | --device) [--chips 1|4] [--only NAME]\n"
         << "       " << program
         << " qwen38-run (--sim LIBTTSIM | --device) --model-dir DIR [--tokens CSV] [--max-tokens N] [--max-layers N]\n"
         << "       " << program << " inspect -m MODEL\n"
         << "       " << program << " tokenize -m MODEL -p PROMPT\n"
         << "check: run every firmware primitive check, bit-exact against the host proxy.\n"
-        << "--tiles 1|8|32: 32 selects four chips.\n";
+        << "--tiles 1|8|32: 32 selects four chips.\n"
+        << "bench-hostread: Tensix cores read pinned anonymous host memory over PCIe (--mib a chip, default 256).\n";
 }
 
 void print_value(const GgufFile &file, std::string_view key, const GgufValue &value) {
@@ -121,7 +123,8 @@ int main(int argc, char **argv) {
         usage(argv[0]);
         return 0;
     }
-    if (command != "check" && command != "bench-eth" && command != "bench-mm" && command != "qwen38-check" &&
+    if (command != "check" && command != "bench-eth" && command != "bench-mm" && command != "bench-hostread" &&
+        command != "qwen38-check" &&
         command != "qwen38-dec-check" && command != "qwen38-dec-run" && command != "qwen38-bm-check" &&
         command != "qwen38-bm-run" && command != "qwen38-pf-check" && command != "qwen38-pf-run" &&
         command != "qwen38-sample-check" && command != "qwen38-grammar-check" && command != "qwen38-t5-check" &&
@@ -191,10 +194,14 @@ int main(int argc, char **argv) {
     q38::SamplerParams run_sampler{};
     Qwen38PfRunOpts pf_opts{};
     bool pf_max_seq_set = false;
+    size_t hostread_mib = 256;
+    bool hostread_iatu = false;
+    bool hostread_small_pages = false;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool has_value = i + 1 < argc;
         const bool is_dev_cmd = command == "check" || command == "bench-eth" || command == "bench-mm" ||
+                                command == "bench-hostread" ||
                                 command == "qwen38-check" || command == "qwen38-dec-check" ||
                                 command == "qwen38-dec-run" || command == "qwen38-bm-check" ||
                                 command == "qwen38-bm-run" || command == "qwen38-pf-check" ||
@@ -347,13 +354,19 @@ int main(int argc, char **argv) {
             only = argv[++i];
         } else if (command == "check" && arg == "--tiles" && has_value && parse_size(argv[i + 1], &shard_count)) {
             ++i;
-        } else if ((command == "bench-mm" || command == "qwen38-check" || command == "qwen38-dec-check" ||
-                    command == "qwen38-bm-check" || command == "qwen38-pf-check" || command == "qwen38-sample-check" ||
+        } else if ((command == "bench-mm" || command == "bench-hostread" || command == "qwen38-check" ||
+                    command == "qwen38-dec-check" || command == "qwen38-bm-check" || command == "qwen38-pf-check" || command == "qwen38-sample-check" ||
                     command == "qwen38-grammar-check" || command == "qwen38-t5-check") &&
                    arg == "--chips" && has_value && parse_size(argv[i + 1], &chips) && (chips == 1 || chips == 4)) {
             ++i;
         } else if (is_dev_cmd && arg == "--repeat" && has_value && parse_size(argv[i + 1], &repeat) && repeat) {
             ++i;
+        } else if (command == "bench-hostread" && arg == "--mib" && has_value && parse_size(argv[i + 1], &hostread_mib)) {
+            ++i;
+        } else if (command == "bench-hostread" && arg == "--iatu") {
+            hostread_iatu = true;
+        } else if (command == "bench-hostread" && arg == "--small-pages") {
+            hostread_small_pages = true;
         } else {
             std::cerr << "invalid argument for " << command << ": " << arg << '\n';
             usage(argv[0]);
@@ -362,8 +375,8 @@ int main(int argc, char **argv) {
     }
 
     try {
-        if (command == "check" || command == "bench-eth" || command == "bench-mm" || command == "qwen38-check" ||
-            command == "qwen38-dec-check" || command == "qwen38-dec-run" || command == "qwen38-bm-check" ||
+        if (command == "check" || command == "bench-eth" || command == "bench-mm" || command == "bench-hostread" ||
+            command == "qwen38-check" || command == "qwen38-dec-check" || command == "qwen38-dec-run" || command == "qwen38-bm-check" ||
             command == "qwen38-bm-run" || command == "qwen38-pf-check" || command == "qwen38-pf-run" ||
             command == "qwen38-sample-check" || command == "qwen38-grammar-check" || command == "qwen38-t5-check" || command == "qwen38-run" ||
             command == "qwen38-vision-check" || command == "serve") {
@@ -378,6 +391,9 @@ int main(int argc, char **argv) {
             }
             if (command == "bench-eth") {
                 return run_qb2_eth_bench(backend, sim_path, repeat) ? 0 : 1;
+            }
+            if (command == "bench-hostread") {
+                return run_qb2_hostread_bench(backend, sim_path, chips, hostread_mib, repeat, hostread_iatu, hostread_small_pages) ? 0 : 1;
             }
             if (command == "qwen38-check") {
                 return run_qwen38_check(backend, sim_path, chips, only) ? 0 : 1;

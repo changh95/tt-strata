@@ -1,0 +1,173 @@
+// SPDX-FileCopyrightText: 2026 the tt-strata authors
+// SPDX-License-Identifier: Apache-2.0
+
+// tt-strata Q-L B0, the device-pull probe's BRISC firmware (layout: hostread.h). On the host's `go` it reads its region of pinned host
+// memory into L1 with NoC reads to the PCIe tile, `slots` reads in flight (slot s under transaction id s + 1), and records the AICLK
+// cycles from the first read issued to the last one completed. With `verify` it compares every word with the host's pattern before a
+// slot is reused. It only reads: no NoC write leaves the core, and the host pins its memory read-only.
+// The NoC read is the one brisc.cpp uses for its PCIe fence read (brisc.cpp:780-784: the address's high word in NOC_TARG_ADDR_MID,
+// the PCIe tile in NOC_TARG_ADDR_HI); the init is the Qwen firmware's (qwen38_brisc_mvmul.h:129-150: L1 D$ off, so L1 the NoC wrote
+// is read as written; NIU command FIFOs off, so NOC_CMD_CTRL backpressures; the request counters cleared). The wall clock is the
+// Blackhole RISC-V debug register pair (tt-metal tensix.h:228-229: reading the low word latches the high word).
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "ckernel_ops.h" // fw.h needs its INSTRUCTION_WORD, as in brisc_mm.cpp
+#include "fw.h"
+#include "hostread.h"
+
+extern "C" void *memset(void *dst, int v, size_t n) {
+    auto *p = (uint8_t *)dst;
+    for (size_t i = 0; i < n; ++i) {
+        p[i] = uint8_t(v);
+    }
+    return dst;
+}
+
+namespace {
+
+constexpr uint32_t NIU_CFG_0 = 0x100u;
+constexpr uint32_t NOC_COUNTER_CLEAR = 0x060u;
+constexpr uint32_t NOC_COUNTER_BASE = 0x200u;
+constexpr uint32_t NOC_MST_REQS_OUTSTANDING_ID0 = 16u;
+constexpr uint32_t NOC_CTRL_RD_NONPOSTED = 0x10u;
+constexpr uint32_t NOC_READ_CMD_BUF = 0u;
+constexpr uint32_t WALL_CLOCK_L = 0xFFB121F0u;
+constexpr uint32_t WALL_CLOCK_H = 0xFFB121F8u;
+
+inline void noc_wr(uint32_t offset, uint32_t value) {
+    PHYS_WR32(NOC0_BASE + offset, value);
+}
+
+inline uint32_t noc_rd(uint32_t offset) {
+    return PHYS_RD32(NOC0_BASE + offset);
+}
+
+inline uint32_t rd_cmd(uint32_t reg) {
+    return NOC_READ_CMD_BUF * NOC_CMD_BUF_OFFSET + reg;
+}
+
+inline uint64_t wall_clock() {
+    const uint32_t lo = PHYS_RD32(WALL_CLOCK_L);
+    const uint32_t hi = PHYS_RD32(WALL_CLOCK_H);
+    return (uint64_t(hi) << 32) | lo;
+}
+
+inline uint32_t outstanding(uint32_t id) {
+    return noc_rd(NOC_COUNTER_BASE + (NOC_MST_REQS_OUTSTANDING_ID0 + id) * sizeof(uint32_t)) & 0xFFu;
+}
+
+void hw_init() {
+    __asm__ volatile("fence\n"
+                     "li t1, 0x8\n"
+                     "csrrs zero, 0x7c0, t1\n"
+                     "li t1, 0x2\n"
+                     "csrrs zero, 0x7c0, t1\n"
+                     "li t1, 0x1\n"
+                     "slli t1, t1, 18\n"
+                     "fence\n"
+                     "csrrs zero, 0x7c0, t1\n"
+                     "li t1, 0x2\n"
+                     "csrrc zero, 0x7c0, t1\n"
+                     "fence\n" ::
+                         : "t1", "memory");
+    noc_wr(NIU_CFG_0, noc_rd(NIU_CFG_0) & ~(1u << 16));
+    noc_wr(NOC_COUNTER_CLEAR, 0xFFFFu);
+    while (noc_rd(rd_cmd(NOC_CMD_CTRL))) {
+    }
+    const uint32_t me = noc_rd(NOC_ID_LOGICAL) & 0xFFFu;
+    noc_wr(rd_cmd(NOC_RET_ADDR_MID), 0u);
+    noc_wr(rd_cmd(NOC_RET_ADDR_HI), me);
+    noc_wr(rd_cmd(NOC_CTRL), NOC_CTRL_RD_NONPOSTED);
+}
+
+void read_async(uint32_t id, uint32_t pcie_coord, uint64_t addr, uint32_t dst, uint32_t size) {
+    noc_wr(rd_cmd(NOC_TARG_ADDR_LO), uint32_t(addr));
+    noc_wr(rd_cmd(NOC_TARG_ADDR_MID), uint32_t(addr >> 32));
+    noc_wr(rd_cmd(NOC_TARG_ADDR_HI), pcie_coord);
+    noc_wr(rd_cmd(NOC_RET_ADDR_LO), dst);
+    noc_wr(rd_cmd(NOC_PACKET_TAG), id << 10);
+    noc_wr(rd_cmd(NOC_AT_LEN_BE), size);
+    noc_wr(rd_cmd(NOC_CMD_CTRL), 1u);
+    while (noc_rd(rd_cmd(NOC_CMD_CTRL))) {
+    }
+}
+
+// Words of one completed read against the host's pattern: word w of the region holds (word0 + w) ^ salt.
+uint32_t check(uint32_t l1, uint32_t bytes, uint32_t region_word, uint32_t word0, uint32_t salt, uint32_t &first_bad) {
+    const volatile uint32_t *w = (const volatile uint32_t *)l1;
+    uint32_t errors = 0u;
+    for (uint32_t i = 0u; i < bytes / 4u; ++i) {
+        if (w[i] != ((word0 + region_word + i) ^ salt)) {
+            if (errors == 0u && first_bad == 0xFFFFFFFFu) {
+                first_bad = region_word + i;
+            }
+            ++errors;
+        }
+    }
+    return errors;
+}
+
+} // namespace
+
+extern "C" void brisc_main() {
+    hw_init();
+    volatile TtHostReadCfg &cfg = *(volatile TtHostReadCfg *)TT_HR_CFG_ADDR;
+    volatile TtHostReadResult &res = *(volatile TtHostReadResult *)TT_HR_RESULT_ADDR;
+    uint32_t last = 0u; // the host zeroes the config before it releases the core, and its first go is 1: no start race
+    for (;;) {
+        uint32_t go;
+        while ((go = cfg.go) == last) {
+            FENCE();
+        }
+        last = go;
+        FENCE();
+        const uint64_t base = (uint64_t(cfg.addr_hi) << 32) | cfg.addr_lo;
+        const uint32_t bytes = cfg.bytes, read_bytes = cfg.read_bytes, slots = cfg.slots, verify = cfg.verify;
+        const uint32_t word0 = cfg.word0, salt = cfg.salt, pcie_coord = cfg.pcie_coord;
+        uint32_t errors = 0u, first_bad = 0xFFFFFFFFu, reads = 0u;
+        const bool valid = bytes % 64u == 0u && read_bytes % 64u == 0u && read_bytes && read_bytes <= TT_HR_MAX_READ_BYTES &&
+                           slots >= 1u && slots <= TT_HR_MAX_SLOTS && slots * read_bytes <= TT_HR_RING_BYTES;
+        uint64_t t0 = 0u, t1 = 0u;
+        if (valid) {
+            uint32_t slot_off[TT_HR_MAX_SLOTS];
+            uint32_t slot_len[TT_HR_MAX_SLOTS];
+            const uint32_t n = (bytes + read_bytes - 1u) / read_bytes;
+            t0 = wall_clock();
+            // Step i retires read i - slots (its slot is reused next) and issues read i.
+            for (uint32_t i = 0u; i < n + slots; ++i) {
+                if (i >= slots && i - slots < n) {
+                    const uint32_t s = (i - slots) % slots;
+                    while (outstanding(s + 1u)) {
+                    }
+                    if (verify) {
+                        errors += check(TT_HR_RING_ADDR + s * read_bytes, slot_len[s], slot_off[s] / 4u, word0, salt, first_bad);
+                    }
+                }
+                if (i < n) {
+                    const uint32_t s = i % slots;
+                    const uint32_t off = i * read_bytes;
+                    const uint32_t len = bytes - off < read_bytes ? bytes - off : read_bytes;
+                    slot_off[s] = off;
+                    slot_len[s] = len;
+                    read_async(s + 1u, pcie_coord, base + off, TT_HR_RING_ADDR + s * read_bytes, len);
+                    ++reads;
+                }
+            }
+            t1 = wall_clock();
+        } else {
+            errors = 0xFFFFFFFFu; // a bad config: the host reports it, nothing was read
+        }
+        res.cycles_lo = uint32_t(t1 - t0);
+        res.cycles_hi = uint32_t((t1 - t0) >> 32);
+        res.errors = errors;
+        res.first_bad = first_bad;
+        res.reads = reads;
+        res.start_lo = uint32_t(t0);
+        res.start_hi = uint32_t(t0 >> 32);
+        FENCE();
+        res.done = go;
+        FENCE();
+    }
+}

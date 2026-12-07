@@ -37,3 +37,11 @@ bool run_qb2_eth_bench(TtFirmwareBackend backend, const char *sim_path, size_t r
 
 // Benchmarks and verifies the 480-core 3-TRISC + BRISC 2D-multicast 64x64 matmul (BF16/BFP8/BFP4, LoFi/HiFi2).
 bool run_qb2_mm_bench(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t repeat);
+
+// tt-strata Q-L B0, the device-pull probe: pins `arena_mib` MiB of anonymous host memory a chip (read-only, KMD PIN_PAGES; 2 MiB
+// transparent pages, or 4 KiB with `small_pages`), then up to 8 Tensix cores a chip read it over PCIe with NoC reads (brisc_hostread.cpp)
+// at the IOVA through the PCIe tile's low window, or with `iatu` through a KMD outbound iATU region: every word verified first, then
+// streaming, read-size, in-flight and expert-sized fetch timings, one chip and, with `chips` 4, four at once. Silicon only; prints
+// HOSTREAD lines; returns whether every verified word matched. Defined in the tt-lab binary only (hostread_bench.h, TT_LAB_HOSTREAD_BENCH).
+bool run_qb2_hostread_bench(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t arena_mib, size_t repeat,
+                            bool iatu, bool small_pages);

@@ -33,7 +33,10 @@ def rules(ctx):
         extra_opts = []
         if file == 'tt_backend.cpp':
             inputs += ['_out/brisc.inc', '_out/erisc_qb2.inc', '_out/brisc_mm.inc', '_out/trisc0_mm.inc',
-                       '_out/trisc1_mm.inc', '_out/trisc2_mm.inc']
+                       '_out/trisc1_mm.inc', '_out/trisc2_mm.inc', '_out/brisc_hostread.inc']
+            # tt-strata Q-L B0: the device-pull probe (src/hostread_bench.h) is built into the tt-lab binary only, not into
+            # libstrata_lab.so's tt_backend.o below.
+            extra_opts = ['-DTT_LAB_HOSTREAD_BENCH']
         if file == 'qwen38_check.cpp' or file == 'qwen38_dev.cpp':
             inputs += ['_out/brisc_qwen38.inc']
         if file == 'qwen38_dec_check.cpp':
@@ -174,6 +177,19 @@ def rules(ctx):
     ctx.rule('_out/brisc_mm.inc', '_out/brisc_mm.bin',
              cmd=['/bin/sh', '-c',
                   "od -An -v -t x1 _out/brisc_mm.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_mm.inc"])
+
+    # tt-strata Q-L B0: the device-pull probe's BRISC firmware (bench-hostread).
+    ctx.rule('_out/brisc_hostread.elf', ['src/brisc_entry.S', 'src/brisc_hostread.cpp', 'src/brisc.ld', 'src/hostread.h',
+                                         'src/fw.h', 'src/ckernel_ops.h'],
+             cmd=[sfpi_gxx, *sfpi_opts, '-I_out', '-MMD', '-MF', '_out/brisc_hostread.d', '-nostdlib',
+                  '-Wl,-T,src/brisc.ld', '-Wl,--no-warn-rwx-segments',
+                  '-o', '_out/brisc_hostread.elf', 'src/brisc_entry.S', 'src/brisc_hostread.cpp'],
+             depfile='_out/brisc_hostread.d')
+    ctx.rule('_out/brisc_hostread.bin', '_out/brisc_hostread.elf',
+             cmd=[sfpi_objcopy, '-O', 'binary', '_out/brisc_hostread.elf', '_out/brisc_hostread.bin'])
+    ctx.rule('_out/brisc_hostread.inc', '_out/brisc_hostread.bin',
+             cmd=['/bin/sh', '-c',
+                  "od -An -v -t x1 _out/brisc_hostread.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_hostread.inc"])
 
     q38_fw_opts = [
         '-O2', '-std=gnu++20', '-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter',

@@ -4236,3 +4236,9 @@ uint32_t TtQb2Session::dram_noc1_coord(uint32_t ch) {
 std::string TtQb2Session::hwmon_summary() {
     return read_bh_hwmon_summary();
 }
+
+#ifdef TT_LAB_HOSTREAD_BENCH
+// tt-strata Q-L B0, the device-pull probe (`tt-lab bench-hostread`): the tt-lab binary only (rules.py defines the macro for its
+// tt_backend.o), so libstrata_lab.so's objects stay as they were.
+#include "hostread_bench.h"
+#endif
