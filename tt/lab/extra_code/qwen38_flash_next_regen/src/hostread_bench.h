@@ -248,7 +248,9 @@ bool run_qb2_hostread_bench(TtFirmwareBackend backend, const char *sim_path, siz
             uint64_t errors = 0u; // 64-bit: a refused config reports 0xFFFFFFFF errors, which must not wrap to 0
             uint32_t first_bad = 0xFFFFFFFFu, mhz_lo = ~0u, mhz_hi = 0u;
             for (size_t rep = 0; rep < repeat; ++rep) {
-                ++seq;
+                if (++seq == 0u) {
+                    ++seq; // the firmware never starts on go 0
+                }
                 for (size_t chip = 0; chip < c.nchips; ++chip) {
                     for (size_t k = 0; k < c.ncores; ++k) {
                         const uint64_t off = c.first + k * c.per_core;
@@ -262,9 +264,22 @@ bool run_qb2_hostread_bench(TtFirmwareBackend backend, const char *sim_path, siz
                         cfg.verify = c.verify ? 1u : 0u;
                         cfg.word0 = uint32_t(off / 4u);
                         cfg.salt = arenas[chip].salt;
+                        const uint64_t arena_end = arenas[chip].noc + arenas[chip].bytes;
+                        cfg.lo_lo = uint32_t(arenas[chip].noc);
+                        cfg.lo_hi = uint32_t(arenas[chip].noc >> 32);
+                        cfg.hi_lo = uint32_t(arena_end);
+                        cfg.hi_hi = uint32_t(arena_end >> 32);
+                        if (off + c.per_core > arenas[chip].bytes) {
+                            throw std::runtime_error("bench-hostread " + c.name + ": a region outside the arena");
+                        }
+                        // Everything but `go`: the firmware starts a run whenever `go` changes, so writing the whole block (go = 0)
+                        // would start one with a half-written config. The read-back makes the block land before `go` is posted.
+                        constexpr uint32_t body = uint32_t(offsetof(TtHostReadCfg, pcie_coord));
+                        static_assert(offsetof(TtHostReadCfg, go) == 0u && body == 4u, "go is the block's first word");
                         mm_open_l1(runtime.api, chip, cores[chip][k]);
-                        runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR), &cfg, sizeof(cfg));
-                        read_u32(runtime.api, qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR));
+                        runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR + body), (const uint8_t *)&cfg + body,
+                                                     sizeof(cfg) - body);
+                        read_u32(runtime.api, qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR + body));
                     }
                 }
                 // One host thread a chip (each touches only its own chip's window, as run_chips_parallel does): the threads meet at

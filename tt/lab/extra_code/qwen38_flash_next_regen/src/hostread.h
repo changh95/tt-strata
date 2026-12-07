@@ -4,7 +4,8 @@
 // tt-strata Q-L B0, the device-pull probe: the layout shared by its BRISC firmware (brisc_hostread.cpp) and its host side
 // (run_qb2_hostread_bench, hostread_bench.h). A core reads one region of pinned host memory over PCIe with NoC reads to the PCIe tile,
 // times it and, when asked, compares every word with the host's pattern. The host pins anonymous memory with the KMD's PIN_PAGES,
-// writes one TtHostReadCfg a core, bumps its `go` and reads back its TtHostReadResult.
+// writes one TtHostReadCfg a core *without its `go` word* (a write of `go` starts a run), reads it back, then bumps `go` and reads back
+// its TtHostReadResult.
 #pragma once
 
 #include <stdint.h>
@@ -17,7 +18,7 @@
 #define TT_HR_MAX_READ_BYTES 16384u // one NoC read, as tt-strata's host_read_bench (16 KiB)
 
 struct TtHostReadCfg {
-    uint32_t go;         // a new nonzero sequence, written last, starts the read
+    uint32_t go;         // a new nonzero sequence starts the read: written alone, after the rest of the block (never with it)
     uint32_t pcie_coord; // NoC coordinate of the PCIe tile
     uint32_t addr_lo;    // NoC address of this core's region: the pin's NoC address plus the region's offset
     uint32_t addr_hi;
@@ -27,7 +28,11 @@ struct TtHostReadCfg {
     uint32_t verify;     // 1: compare every word with (word0 + index) ^ salt
     uint32_t word0;      // the region's first word, counted in the arena
     uint32_t salt;
-    uint32_t pad[6];
+    uint32_t lo_lo;      // the arena's NoC bounds [lo, hi): the firmware refuses a region outside them, so no read leaves the pin
+    uint32_t lo_hi;
+    uint32_t hi_lo;
+    uint32_t hi_hi;
+    uint32_t pad[2];
 };
 
 struct TtHostReadResult {

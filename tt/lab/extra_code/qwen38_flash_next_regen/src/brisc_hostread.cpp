@@ -118,17 +118,20 @@ extern "C" void brisc_main() {
     uint32_t last = 0u; // the host zeroes the config before it releases the core, and its first go is 1: no start race
     for (;;) {
         uint32_t go;
-        while ((go = cfg.go) == last) {
+        // go 0 never starts a run: the host posts 1, 2, ... (skipping 0), so a config block written with go = 0 cannot start one.
+        while ((go = cfg.go) == last || go == 0u) {
             FENCE();
         }
         last = go;
         FENCE();
         const uint64_t base = (uint64_t(cfg.addr_hi) << 32) | cfg.addr_lo;
+        const uint64_t lo = (uint64_t(cfg.lo_hi) << 32) | cfg.lo_lo, hi = (uint64_t(cfg.hi_hi) << 32) | cfg.hi_lo;
         const uint32_t bytes = cfg.bytes, read_bytes = cfg.read_bytes, slots = cfg.slots, verify = cfg.verify;
         const uint32_t word0 = cfg.word0, salt = cfg.salt, pcie_coord = cfg.pcie_coord;
         uint32_t errors = 0u, first_bad = 0xFFFFFFFFu, reads = 0u;
         const bool valid = bytes % 64u == 0u && read_bytes % 64u == 0u && read_bytes && read_bytes <= TT_HR_MAX_READ_BYTES &&
-                           slots >= 1u && slots <= TT_HR_MAX_SLOTS && slots * read_bytes <= TT_HR_RING_BYTES;
+                           slots >= 1u && slots <= TT_HR_MAX_SLOTS && slots * read_bytes <= TT_HR_RING_BYTES && lo < hi &&
+                           base >= lo && base <= hi && bytes <= hi - base;
         uint64_t t0 = 0u, t1 = 0u;
         if (valid) {
             uint32_t slot_off[TT_HR_MAX_SLOTS];
