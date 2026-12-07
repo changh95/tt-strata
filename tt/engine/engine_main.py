@@ -116,6 +116,12 @@ def build_parser() -> argparse.ArgumentParser:
                                          "default: the data dir's external/tt-lab/Qwen3.8-Flash-Next-QB2-ttq-f7b1d598")
     lab.add_argument("--lab-mtp", type=int, choices=range(0, 5), default=None, metavar="K",
                      help="MTP drafts a round: 4 (default, tt-lab's B=1 MTP-4 on its batch_mtp image) .. 1; 0 = its Track 1 decode")
+    lab.add_argument("--lab-router-fmt", choices=("bfp8", "bf16"), default="bfp8",
+                     help="the MoE router's (and shared-expert gate's) device format: bfp8 (default, tt-lab's serving default; LoFi) or bf16 "
+                          "(the .ttq's own values; HiFi2), in prefill and decode (C API router_fmt)")
+    lab.add_argument("--lab-shexp-fmt", choices=("bfp4", "bfp8"), default="bfp4",
+                     help="the shared expert's device format: bfp4 (default, tt-lab's serving default, repacked from the .ttq's bfp8) or "
+                          "bfp8 (the .ttq's own values) (C API shexp_fmt)")
     d = p.add_argument_group("demo backend")
     d.add_argument("--hardware-profile", help=f"the demo's hardware profile, one of {', '.join(sorted(H.PROFILES))} (tt/engine/host_profiles.py)")
     d.add_argument("--checkpoint", help="directory of the 131 shards at the demo's pinned revision")

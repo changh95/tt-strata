@@ -203,6 +203,35 @@ def test_a_callback_exception_ends_the_request_and_is_raised_again(fake_lib, tmp
     b.close()
 
 
+def test_router_and_shared_expert_formats_reach_the_open_and_info(tmp_path):
+    seen = []
+
+    class Api:                                                  # records what LabBackend hands to CApi.open
+        version = "stub"
+
+        def __init__(self, path):
+            pass
+
+        def open(self, model_dir, context, mtp_k, router_fmt=0, shexp_fmt=0):
+            seen.append((router_fmt, shexp_fmt))
+            return 1
+
+        def info(self, h):
+            return {"context": 8192, "vocab": L.VOCAB, "mtp_k": 4, "users": 1, "dram_mib_per_chip": 1, "prefill_aiclk_mhz": 0,
+                    "load_s": 0.1, "decode_image": "batch_mtp", "weights": "w 1", "build": "stub", "ple_load_s": 0.1,
+                    "ple_table_gib": 1.0, "ple_resident": "anon", "ple_format": "bfp4", "ttq_ahead_s": 0.0}
+
+        def abort(self):
+            pass
+
+    for kw, fmts, names in (({}, (0, 0), ("bfp8", "bfp4")),
+                            (dict(lab_router_fmt="bfp8", lab_shexp_fmt="bfp4"), (0, 0), ("bfp8", "bfp4")),
+                            (dict(lab_router_fmt="bf16", lab_shexp_fmt="bfp8"), (1, 1), ("bf16", "bfp8")),
+                            (dict(lab_router_fmt="bf16"), (1, 0), ("bf16", "bfp4"))):
+        info = L.LabBackend(ns_for("unused.so", tmp_path, **kw), api=Api).start(lambda m: None)
+        assert seen[-1] == fmts and (info["lab_router_fmt"], info["lab_shexp_fmt"]) == names
+
+
 def test_open_failures_and_close_errors_surface(fake_lib, tmp_path, clean_env):
     clean_env.setenv("FAKE_LAB_OPEN_FAIL", "1")
     with pytest.raises(L.LabError, match="fake device failure"):

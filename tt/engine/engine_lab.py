@@ -236,6 +236,8 @@ class LabBackend:
         self.context = int(getattr(ns, "context", None) or DEFAULT_CONTEXT)
         self.vocab = VOCAB
         self.mtp_k = int(getattr(ns, "lab_mtp", None) if getattr(ns, "lab_mtp", None) is not None else DEFAULT_MTP)
+        self.router_fmt = 1 if getattr(ns, "lab_router_fmt", None) == "bf16" else 0      # C API router_fmt: 0 bfp8, 1 bf16
+        self.shexp_fmt = 1 if getattr(ns, "lab_shexp_fmt", None) == "bfp8" else 0      # C API shexp_fmt: 0 bfp4, 1 bfp8
         self.lib_path = Path(getattr(ns, "lab_lib", None) or os.environ.get(LIB_ENV) or LIB_DEFAULT)
         model = getattr(ns, "lab_model", None)
         if not model:
@@ -251,12 +253,13 @@ class LabBackend:
     # ---- start: open in a worker thread, so a signal during the load still interrupts the main thread (engine_protocol during_start)
     def start(self, log: Callable[[str], None]) -> dict[str, str]:
         self.api = self._make_api(self.lib_path)
-        log(f"lab: {self.api.version} from {self.lib_path}; opening {self.model_dir} (context {self.context}, MTP-{self.mtp_k})")
+        log(f"lab: {self.api.version} from {self.lib_path}; opening {self.model_dir} (context {self.context}, MTP-{self.mtp_k}, router "
+            f"{'bf16' if self.router_fmt else 'bfp8'}, shared expert {'bfp8' if self.shexp_fmt else 'bfp4'})")
         box: dict = {}
 
         def run():
             try:
-                box["h"] = self.api.open(str(self.model_dir), self.context, self.mtp_k)
+                box["h"] = self.api.open(str(self.model_dir), self.context, self.mtp_k, self.router_fmt, self.shexp_fmt)
             except BaseException as e:                    # noqa: BLE001
                 box["error"] = e
 
@@ -290,7 +293,8 @@ class LabBackend:
                  "lab_decode_image": info["decode_image"], "lab_dram_mib_per_chip": str(info["dram_mib_per_chip"]),
                  "lab_prefill_aiclk": str(info["prefill_aiclk_mhz"] or "uncapped"), "lab_load_s": str(info["load_s"]),
                  "ple_resident": info["ple_resident"], "ple_format": info["ple_format"], "ple_table_gib": str(info["ple_table_gib"]),
-                 "ple_load_s": str(info["ple_load_s"]), "lab_ttq_ahead_s": str(info["ttq_ahead_s"]), "prefix_cache": "off"}
+                 "ple_load_s": str(info["ple_load_s"]), "lab_ttq_ahead_s": str(info["ttq_ahead_s"]), "prefix_cache": "off",
+                 "lab_router_fmt": "bf16" if self.router_fmt else "bfp8", "lab_shexp_fmt": "bfp8" if self.shexp_fmt else "bfp4"}
         pairs.update(self._replay(log))
         return pairs
 
