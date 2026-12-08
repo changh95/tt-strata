@@ -727,3 +727,19 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
 - **Owner decision:** fix the MTP-4 path and run A3 again with MTP-4 (not MTP-0). Next: the verify path's own-block BFP8 read and
   hardware KV packing, and HiFi2 for the shared numerics (prec3, queue255; then a bm-image knob run).
 - D1's earlier reading ("Track 3's numerics") was wrong: `qwen38-run` is tt-lab's older full-forward image with other formats.
+
+## 2026-12-08: the MTP-4 verify path's own knobs do not help; owner: keep working on MTP-4 precision
+
+- **prec3** (queue255, the decode image teacher-forced along A3's streams): serving formats 22 hard; router BF16 alone 25; shared
+  expert BFP8 alone 11; HiFi2 18; router BF16 + shared expert BFP8 8, with HiFi2 11. The shared expert's format is the one lever;
+  router BF16 and HiFi2 move the count within noise (about +-3). Track 3's knobs (FP8 SwiGLU, BF16 activations and partials, HiFi2):
+  3-5 hard per 89 positions under every setting.
+- **prec5** (queue256, tool-only knobs in the batch-MTP image, teacher-forced verify along prec2's streams, formats on): no knob 19
+  hard (verify 8.93 ms); software KV packing 19 (+1.15 ms); the completing token's own block from the FP32 tail 19; HiFi2 16
+  (+0.03 ms); all three 15. The verify path's two differences from the decode image do not move the count; HiFi2 is cheap but
+  noise-sized (json's first token flips with it).
+- **Where it stands:** with the formats, tt-lab's MTP-4 path lands at 15-19 hard depending on the run and path, MTP-0 at 12 (our
+  tt-metal stack 11; tt-lab's own weights against BF16 19). The remaining misses are near ties shared by both images.
+- **Owner decision:** keep working on MTP-4 precision before the retry; A4 and phase-B commits wait. Next: a CPU emulation of
+  tt-lab's decode roundings in our reference (BFP8 KV, BF16 residual, BFP8 inject, LoFi weights, BFP4 experts), one at a time, to
+  choose between an FP32 residual (small firmware change) and BF16 KV (large).
