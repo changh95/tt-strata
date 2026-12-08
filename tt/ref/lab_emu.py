@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""tt-lab's decode roundings on the CPU reference (Q-L A3 precision study, item 0). CPU only.
+"""tt-lab's decode roundings on the CPU reference (Q-L A3 precision study, items 0 and 0b). CPU only.
 
     lab_emu.py run   --checkpoint DIR --pack DIR [--pack-tier Q2_0] --ttq FILE.ttq --items ITEMS.jsonl --out EMU.tsv --work WORKDIR
                      --emu SPEC [--kv-mode decode|bm|all] [--router-fmt bf16|bfp8] [--shexp-fmt bfp8|bfp4] [--ref-tsv REF.tsv]
+                     [--experts-bfp8 LAYERS] [--experts-bfp8-hot FRAC --hot-counts HOT.json] [--expert-fidelity auto|lofi|hifi2]
                      [--stop-after-layer L]
-    lab_emu.py score --emu-tsv EMU.tsv --ref-tsv REF.tsv --streams STREAMS.json [--device LABEL=GLOB ...] [--json OUT]
+    lab_emu.py score --emu-tsv EMU.tsv --ref-tsv REF.tsv --streams STREAMS.json [--device LABEL=GLOB ...] [--base-tsv BASE.tsv]
+                     [--all-exclude NAMES] [--json OUT]
+    lab_emu.py hot   --routing TRACE.pt [--routing TRACE.pt ...] --out HOT.json
+    lab_emu.py structure --pack DIR --ttq FILE.ttq [--layers L,...] [--experts E,...] [--json OUT]
 
 `run` is Ref A' (tt/ref/ref_a.py with --pack: the demo's CPU oracle in float32 on the pack's weights, teacher-forced, layer-major) with
 tt-lab's decode-image roundings switched on one by one. SPEC is a comma list of switches; `decode` stands for every rounding the decode
@@ -45,7 +49,15 @@ indexer's BF16 pooled keys (they matter only beyond 2,048 positions: document's 
 emulation's log-probabilities of Ref A''s top-64 tokens, for the KL in `score`. `score` judges the emulation's argmax against Ref A' at the
 rows of the streams' generated tokens (the rule of tt/tools/pack_records.py check: a mismatch within 0.25 nats is a near tie, else hard), and
 compares it with device runs given as score JSON files (`positions` with `index`, `dev`, `dev_judge`, as the precision study's score_tf.py
-writes them). Run under `taskset -c 1-7,9-15` with TT_VISIBLE_DEVICES empty, with the demo's interpreter.
+writes them). With --base-tsv (another emulation of the same items) it adds the paired KL change, with a 95% interval from a bootstrap
+over the records, on the generated rows and on every position of the items (--all-exclude leaves records out of the latter).
+
+Item 0b, the routed-expert format: `--experts-bfp8` holds the experts of some layers in BFP8 (`expert_bfp8`: tt-lab's packer on the pack's
+values in BF16, as the converter writes dense BFP8; LoFi with `lofi` unless --expert-fidelity), `--experts-bfp8-hot` the most selected
+fraction of every layer's experts by the counts of `hot` (ref_a.py --routing traces of other text). `structure` measures, on a sample,
+where the BFP4 loss comes from: the pack's Q2_0 blocks (64 inputs, one FP16 d) against the .ttq's BFP4 sections (16 inputs of a row).
+
+Run under `taskset -c 1-7,9-15` with TT_VISIBLE_DEVICES empty, with the demo's interpreter.
 """
 from __future__ import annotations
 
@@ -73,7 +85,8 @@ KV_MODES = ("decode", "bm", "all")
 EOS = (248046, 248044)
 COMPARED = 96
 LM = "model.language_model."
-EXPERT_RE = re.compile(r"^model\.language_model\.layers\.\d+\.mlp\.experts\.(gate_up_proj|down_proj)$")
+EXPERT_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.mlp\.experts\.(gate_up_proj|down_proj)$")
+N_LAYERS, N_EXPERTS = 48, 512
 FORMAT_BF16, FORMAT_BFP4, FORMAT_F32, FORMAT_BFP8, FORMAT_I64 = 1, 3, 7, 8, 9
 
 
@@ -84,9 +97,15 @@ class Emu:
     kv_mode: str = "decode"
     router_fmt: str = "bf16"
     shexp_fmt: str = "bfp8"
+    expert8_layers: frozenset = field(default_factory=frozenset)
+    expert8_hot: float = 0.0
+    hot_counts: str | None = None
+    hot_id: str = ""
+    expert_fidelity: str = "auto"
 
     @classmethod
-    def parse(cls, spec: str, kv_mode: str = "decode", router_fmt: str = "bf16", shexp_fmt: str = "bfp8") -> "Emu":
+    def parse(cls, spec: str, kv_mode: str = "decode", router_fmt: str = "bf16", shexp_fmt: str = "bfp8", expert8_layers: str = "",
+              expert8_hot: float = 0.0, hot_counts: str | None = None, expert_fidelity: str = "auto") -> "Emu":
         on: set[str] = set()
         for tok in (t.strip() for t in spec.split(",")):
             if not tok or tok == "none":
@@ -106,14 +125,72 @@ class Emu:
             raise ValueError(f"--kv-mode: {kv_mode!r}")
         if router_fmt not in ("bf16", "bfp8") or shexp_fmt not in ("bfp8", "bfp4"):
             raise ValueError(f"formats: router {router_fmt!r}, shared expert {shexp_fmt!r}")
-        return cls(frozenset(on), kv_mode, router_fmt, shexp_fmt)
+        layers = parse_layers(expert8_layers)
+        if not 0.0 <= expert8_hot < 1.0:
+            raise ValueError(f"--experts-bfp8-hot: a fraction in [0, 1), got {expert8_hot}")
+        if (layers or expert8_hot) and "experts" not in on:
+            raise ValueError("BFP8 experts replace the .ttq's BFP4 ones: they need the experts switch")
+        hot_id = ""
+        if expert8_hot:
+            if not hot_counts:
+                raise ValueError("--experts-bfp8-hot needs --hot-counts")
+            hot_id = hashlib.sha256(Path(hot_counts).read_bytes()).hexdigest()[:12]
+        if expert_fidelity not in ("auto", "lofi", "hifi2"):
+            raise ValueError(f"--expert-fidelity: auto, lofi or hifi2, got {expert_fidelity!r}")
+        return cls(frozenset(on), kv_mode, router_fmt, shexp_fmt, frozenset(layers), float(expert8_hot), hot_counts, hot_id, expert_fidelity)
 
     def label(self) -> str:
         sw = ",".join(s for s in SWITCHES if s in self.on) or "none"
-        return f"{sw};kv={self.kv_mode};rtr={self.router_fmt};sh={self.shexp_fmt}"
+        out = f"{sw};kv={self.kv_mode};rtr={self.router_fmt};sh={self.shexp_fmt}"
+        if self.expert8_layers:
+            out += f";e8={format_layers(self.expert8_layers)}"
+        if self.expert8_hot:
+            out += f";e8hot={self.expert8_hot:g}@{self.hot_id}"
+        if self.expert_fidelity != "auto":
+            out += f";ef={self.expert_fidelity}"
+        return out
+
+    def expert8_sets(self) -> dict[int, frozenset]:
+        """{layer: experts held in BFP8}: every expert of --experts-bfp8's layers, and per layer the top --experts-bfp8-hot of the experts by
+        the routing count in --hot-counts (ties to the lower index)."""
+        out: dict[int, frozenset] = {L: frozenset(range(N_EXPERTS)) for L in self.expert8_layers}
+        if self.expert8_hot:
+            counts = json.loads(Path(self.hot_counts).read_text())["counts"]
+            n = int(round(self.expert8_hot * N_EXPERTS))
+            for L in range(N_LAYERS):
+                c = counts[str(L)]
+                top = sorted(range(N_EXPERTS), key=lambda e: (-c[e], e))[:n]
+                out[L] = out.get(L, frozenset()) | frozenset(top)
+        return out
 
     def needs_ttq(self) -> bool:
         return bool(self.on & {"dense", "experts", "lofi"})
+
+
+def parse_layers(spec: str) -> set[int]:
+    """"0-7,16-23" -> {0..7, 16..23}."""
+    out: set[int] = set()
+    for part in (p.strip() for p in (spec or "").split(",")):
+        if not part:
+            continue
+        lo, _, hi = part.partition("-")
+        a, b = int(lo), int(hi or lo)
+        if not 0 <= a <= b < N_LAYERS:
+            raise ValueError(f"layer range {part!r} is outside 0-{N_LAYERS - 1}")
+        out |= set(range(a, b + 1))
+    return out
+
+
+def format_layers(layers) -> str:
+    s = sorted(layers)
+    runs, start = [], None
+    for i, x in enumerate(s):
+        if start is None:
+            start = x
+        if i + 1 == len(s) or s[i + 1] != x + 1:
+            runs.append(f"{start}-{x}" if x != start else f"{x}")
+            start = None
+    return ",".join(runs)
 
 
 # ------------------------------------------------------------------------------------------------ number formats (torch)
@@ -169,31 +246,26 @@ def bfp8_kv(x):
 def lab_bfp_round(x, magnitude_bits: int):
     """tt-lab's packer on the last dim in sections of 16 (`pack_bfp8_qstrip` / `pack_bfp4_strip` rows; `choose_bfp_exponent` and
     `pack_bfp_value`, requant.cpp:36-83): the exponent is the section's largest, or one less where that gives a smaller squared error;
-    magnitude = floor(|v| / scale + 0.5) in FP32, clamped to 2^bits - 1; returns the values the packed section holds."""
+    magnitude = floor(|v| / scale + 0.5) in FP32, clamped to 2^bits - 1; returns the values the packed section holds. (|v| / (scale / 2)
+    is 2 (|v| / scale) exactly, so both candidates come from one division; the errors are summed in FP64, as the C code.)"""
     import torch
     shape = x.shape
     if shape[-1] % 16:
         raise ValueError("lab_bfp_round: the last dim must be a multiple of 16")
     g = x.to(torch.float32).contiguous().reshape(-1, 16)
-    u = g.view(torch.int32).to(torch.int64) & 0xFFFFFFFF
-    raw_e = (u >> 23) & 0xFF
+    raw_e = (g.view(torch.int32) >> 23) & 0xFF
     max_e = torch.where(g != 0, raw_e, torch.zeros_like(raw_e)).amax(dim=-1, keepdim=True)
-    max_mag = float((1 << magnitude_bits) - 1)
+    top = float((1 << magnitude_bits) - 1)
+    scale = _pow2_f64((max_e.to(torch.int64) - 127 - (magnitude_bits - 1)).clamp(min=-1022)).to(torch.float32)
     a = g.abs()
-
-    def quant(exp):
-        scale = _pow2_f64((exp - 127 - (magnitude_bits - 1)).clamp(min=-1022)).to(torch.float32)
-        mag = torch.floor(a / scale + 0.5).clamp(max=max_mag)
-        mag = torch.where(torch.isfinite(mag), mag, torch.zeros_like(mag))
-        val = scale * mag
-        return torch.where(torch.signbit(g), -val, val)
-
-    v_max = quant(max_e)
-    v_sm = quant(max_e - 1)
-    err_max = ((v_max.double() - g.double()) ** 2).sum(dim=-1, keepdim=True)
-    err_sm = ((v_sm.double() - g.double()) ** 2).sum(dim=-1, keepdim=True)
-    use_sm = (max_e > 1) & (err_sm < err_max)
-    return torch.where(use_sm, v_sm, v_max).reshape(shape)
+    r = a / scale
+    v1 = torch.floor(r + 0.5).clamp_(max=top).mul_(scale)
+    v2 = torch.floor(r.mul_(2.0).add_(0.5)).clamp_(max=top).mul_(scale * 0.5)
+    ad = a.double()
+    e1 = (v1.double() - ad).square_().sum(dim=-1, keepdim=True)
+    e2 = (v2.double() - ad).square_().sum(dim=-1, keepdim=True)
+    mag = torch.where((max_e > 1) & (e2 < e1), v2, v1)
+    return torch.where(torch.signbit(g), -mag, mag).reshape(shape)
 
 
 _LUTS: dict = {}
@@ -346,10 +418,21 @@ def weight_transform(name: str, x, emu: Emu, ttq_fmt: int | None):
     return x.to(torch.float32)
 
 
-def install_weights(checkpoint_class, ttq: Ttq | None, emu: Emu):
+def expert_bfp8(x, emu: Emu):
+    """A routed expert as the converter would write it in BFP8 (tt-lab's packer on the pack's values in BF16, as the dense BFP8 records,
+    requant.cpp:397-406), and as the FPU would read it: LoFi (5 bits) with `lofi`, unless --expert-fidelity says otherwise (the fused
+    expert kernels of all three images are LoFi only today, so `hifi2` there is a kernel change, not a knob)."""
+    x = lab_bfp_round(bf16_rne(x), 7)
+    lofi = emu.expert_fidelity == "lofi" or (emu.expert_fidelity == "auto" and "lofi" in emu.on)
+    return lofi5(x) if lofi else x
+
+
+def install_weights(checkpoint_class, ttq: Ttq | None, emu: Emu, expert8: dict | None = None):
     """Serve the emulated weights through `checkpoint_class` (`tensor`, `tensor_slice`, `tensor_rows`), on top of the pack's (pack_source.install
-    first). Backbone names only; the MTP layer and the n-gram rows stay as they were."""
+    first). Backbone names only; the MTP layer and the n-gram rows stay as they were. `expert8` {layer: experts}: those routed experts in BFP8
+    (`expert_bfp8`) instead of the .ttq's BFP4."""
     import torch
+    expert8 = expert8 or {}
     orig = {k: getattr(checkpoint_class, k) for k in ("tensor", "tensor_slice", "tensor_rows")}
     cache: dict[str, object] = {}
     use_dense, use_experts = "dense" in emu.on, "experts" in emu.on
@@ -378,12 +461,18 @@ def install_weights(checkpoint_class, ttq: Ttq | None, emu: Emu):
             return orig["tensor"](self, name)
         return full(self, name).clone()
 
+    def one_expert(self, name, layer, e):
+        if e in expert8.get(layer, ()):
+            return expert_bfp8(orig["tensor_slice"](self, name, (slice(e, e + 1), slice(None), slice(None)))[0], emu)
+        return ttq.expert(name, e)
+
     def tensor_slice(self, name, selection):
-        if EXPERT_RE.match(name):
+        m = EXPERT_RE.match(name)
+        if m:
             if use_experts and isinstance(selection, tuple) and len(selection) == 3 and isinstance(selection[0], slice) \
                     and selection[1] == slice(None) and selection[2] == slice(None) and selection[0].step in (None, 1):
-                a, b, _ = selection[0].indices(512)
-                return torch.stack([ttq.expert(name, e) for e in range(a, b)], dim=0)
+                a, b, _ = selection[0].indices(N_EXPERTS)
+                return torch.stack([one_expert(self, name, int(m.group(1)), e) for e in range(a, b)], dim=0)
             if use_experts:
                 raise ValueError(f"lab_emu: unexpected expert selection {selection!r} for {name}")
             return orig["tensor_slice"](self, name, selection)
@@ -564,7 +653,7 @@ def run(checkpoint: str, items, out_tsv: str, work: str, emu: Emu, pack: tuple[s
 
     def patch(ck):
         pack_source.install(ck.Qwen38Checkpoint, None, the_pack, torch.float32)
-        install_weights(ck.Qwen38Checkpoint, ttq, emu)
+        install_weights(ck.Qwen38Checkpoint, ttq, emu, emu.expert8_sets())
         install_hooks(emu, ref_oracle.PKG)
 
     saved = list(ref_oracle.PATCHES)
@@ -635,7 +724,8 @@ def run(checkpoint: str, items, out_tsv: str, work: str, emu: Emu, pack: tuple[s
     meta = {"tool": "tt/ref/lab_emu.py", "emu": emu.label(), "switches": sorted(emu.on), "checkpoint": str(Path(checkpoint).resolve()),
             "weights": pack_id, "ttq": None if ttq is None else {"path": ttq.path, "identity": ttq.identity()}, "items_sha256": key,
             "positions": counts, "torch": torch.__version__, "threads": torch.get_num_threads(), "layer_s": layer_s,
-            "wall_s": round(time.monotonic() - t_start, 1), "patches_sha256": hashlib.sha256(json.dumps(ref_oracle.PATCHES + extra).encode()).hexdigest()}
+            "wall_s": round(time.monotonic() - t_start, 1), "patches_sha256": hashlib.sha256(json.dumps(ref_oracle.PATCHES + extra).encode()).hexdigest(),
+            "bfp8_experts_per_layer": {str(L): len(s) for L, s in sorted(emu.expert8_sets().items())}, "hot_counts": emu.hot_counts}
     Path(out_tsv + ".meta.json").write_text(json.dumps(meta, indent=1))
     return meta
 
@@ -657,7 +747,7 @@ def cut_at_eos(ids):
     return ids
 
 
-def score(emu_tsv: str, ref_tsv: str, streams: str, devices: list[tuple[str, str]], max_margin: float = 0.25) -> dict:
+def score(emu_tsv: str, ref_tsv: str, streams: str, devices: list[tuple[str, str]], max_margin: float = 0.25, all_exclude=()) -> dict:
     """The emulation's argmax at each generated row of the streams, judged against Ref A'; KL(ref || emu) on Ref A''s top-64; and per
     device run (LABEL, GLOB of score JSONs): argmax agreement and the overlap of hard positions."""
     import math
@@ -675,7 +765,7 @@ def score(emu_tsv: str, ref_tsv: str, streams: str, devices: list[tuple[str, str
         dev_rows[label] = d
     out = {"emu_tsv": emu_tsv, "ref_tsv": ref_tsv, "streams": streams, "max_margin": max_margin, "records": {}}
     tot = {"exact": 0, "near": 0, "hard": 0}
-    kls, hard_all = [], []
+    kls, hard_all, row_kl = [], [], []
     cmp = {label: {"rows": 0, "argmax_equal": 0, "hard_both": 0, "hard_emu_only": 0, "hard_dev_only": 0, "dev_hard": 0, "dev_kl": []}
            for label in dev_rows}
     for s in json.loads(Path(streams).read_text())["streams"]:
@@ -701,6 +791,7 @@ def score(emu_tsv: str, ref_tsv: str, streams: str, devices: list[tuple[str, str
                 kl = sum(math.exp(lp) * (lp - le) for (_, lp), le in zip(top, sp))
                 rec["kl"].append(kl)
                 kls.append(kl)
+                row_kl.append((name, r, kl))
             for label, d in dev_rows.items():
                 dv = d.get(name, {}).get(r)
                 if dv is None:
@@ -728,7 +819,203 @@ def score(emu_tsv: str, ref_tsv: str, streams: str, devices: list[tuple[str, str
         c["dev_mean_kl_top64"] = round(sum(c["dev_kl"]) / len(c["dev_kl"]), 5) if c["dev_kl"] else None
         del c["dev_kl"]
     out["devices"] = cmp
+    out["row_kl"] = row_kl
+    row_all = []                                              # every position of the items (prompts too: all are teacher-forced)
+    for name, rows in support.items():
+        if name in all_exclude:
+            continue
+        for q, sp in rows.items():
+            top = ref.get(name, {}).get(int(q))
+            if top is not None:
+                row_all.append((name, int(q), sum(math.exp(lp) * (lp - le) for (_, lp), le in zip(top[1], sp))))
+    out["row_kl_all"] = row_all
+    out["all_positions_exclude"] = list(all_exclude)
+    out["mean_kl_top64_all_positions"] = round(sum(k for *_, k in row_all) / len(row_all), 5) if row_all else None
     return out
+
+
+def _paired_kl(rows, base_rows, boots: int, seed: int):
+    import random
+    bk = {(n, r): k for n, r, k in base_rows}
+    per: dict[str, list[float]] = {}
+    for n, r, k in rows:
+        if (n, r) in bk:
+            v = per.setdefault(n, [0.0, 0.0])
+            v[0] += k
+            v[1] += bk[(n, r)]
+    names = sorted(per)
+    if not names:
+        raise ValueError("no common rows with KL: was --ref-tsv given to both runs?")
+    rel = sum(per[n][0] for n in names) / sum(per[n][1] for n in names) - 1.0
+    rng = random.Random(seed)
+    samples = []
+    for _ in range(boots):
+        pick = [rng.choice(names) for _ in names]
+        samples.append(sum(per[n][0] for n in pick) / sum(per[n][1] for n in pick) - 1.0)
+    samples.sort()
+    return round(rel, 4), [round(samples[int(0.025 * boots)], 4), round(samples[int(0.975 * boots) - 1], 4)]
+
+
+def paired(out: dict, base: dict, boots: int = 4000, seed: int = 0) -> dict:
+    """KL of `out` against `base` (two scores of the same streams) on their common rows: the relative change of the summed KL, a 95%
+    interval from a bootstrap over the records (rows of one record move together), on the generated rows and on every position of the
+    items; and the hard rows fixed and new."""
+    rel, ci = _paired_kl(out["row_kl"], base["row_kl"], boots, seed)
+    res = {"base": base["emu_tsv"], "kl_rel": rel, "kl_rel_ci95": ci}
+    if out.get("row_kl_all") and base.get("row_kl_all"):
+        res["kl_rel_all_positions"], res["kl_rel_all_positions_ci95"] = _paired_kl(out["row_kl_all"], base["row_kl_all"], boots, seed)
+    hv, hb = {tuple(x) for x in out["hard_positions"]}, {tuple(x) for x in base["hard_positions"]}
+    res.update(hard_fixed=sorted(hb - hv), hard_new=sorted(hv - hb))
+    return res
+
+
+# ------------------------------------------------------------------------------------------------ routed-expert studies
+def hot_counts(routing: list[str], out: str) -> dict:
+    """Per layer, how often each routed expert is selected (top-10 of every token) in ref_a.py --routing traces, summed over the traces;
+    and how much of the selections the top 5 / 10 / 25% of the experts hold, in the traces themselves and across traces (ranked on one,
+    counted on the other)."""
+    import torch
+    per = []
+    sources = []
+    for p in routing:
+        r = torch.load(p, weights_only=False)
+        c = torch.zeros((N_LAYERS, N_EXPERTS), dtype=torch.long)
+        tokens = 0
+        for item in r["indices"]:
+            for L, ix in enumerate(item):
+                c[L] += torch.bincount(ix.long().reshape(-1), minlength=N_EXPERTS)
+            tokens += int(item[0].shape[0])
+        per.append(c)
+        sources.append({"path": str(Path(p).resolve()), "sha256": hashlib.sha256(Path(p).read_bytes()).hexdigest()[:12], "items": list(r["items"]),
+                        "tokens": tokens})
+    total = sum(per)
+
+    def share(rank_by, count_on, frac):
+        n = int(round(frac * N_EXPERTS))
+        top = torch.argsort(-rank_by.double() + torch.arange(N_EXPERTS).double() * 1e-9, dim=1)[:, :n]
+        return float((count_on.gather(1, top).sum(1).double() / count_on.sum(1).double()).mean())
+
+    cover = {}
+    for frac in (0.05, 0.10, 0.25):
+        row = {"in_sample": round(share(total, total, frac), 4)}
+        if len(per) == 2:
+            row["rank_0_count_1"] = round(share(per[0], per[1], frac), 4)
+            row["rank_1_count_0"] = round(share(per[1], per[0], frac), 4)
+        cover[f"{frac:g}"] = row
+    doc = {"tool": "tt/ref/lab_emu.py hot", "sources": sources, "counts": {str(L): total[L].tolist() for L in range(N_LAYERS)},
+           "share_of_selections_by_top_fraction": cover}
+    Path(out).write_text(json.dumps(doc))
+    return {k: v for k, v in doc.items() if k != "counts"}
+
+
+def q2_0_expert(pack, gguf_name: str, e: int):
+    """(q [R, K] int8 in {-1, 0, 1, 2}, d [R, K / 64] float32) of expert e of a Q2_0 GGUF expert tensor, from its raw blocks
+    (block_q2_0: an FP16 d, then 64 2-bit codes, code - 1 = q; dequantize_row_q2_0, ggml-quants.c:439-456). d may be negative (the
+    block's levels are then {1, 0, -1, -2} x |d|)."""
+    import numpy as np
+    ent = pack.entries[gguf_name]
+    if ent.tensor["type_name"] != "Q2_0":
+        raise ValueError(f"{gguf_name} is {ent.tensor['type_name']}, not Q2_0")
+    k, r, _e = ent.tensor["ne"]
+    nblk = r * k // 64
+    with open(ent.path, "rb") as f:
+        f.seek(ent.header["data_offset"] + ent.tensor["offset"] + e * nblk * 18)
+        raw = np.fromfile(f, dtype=np.uint8, count=nblk * 18).reshape(nblk, 18)
+    d = raw[:, :2].copy().view(np.float16).astype(np.float32).reshape(r, k // 64)
+    q = np.stack([(raw[:, 2:] >> (2 * i)) & 3 for i in range(4)], axis=-1).reshape(r, k).astype(np.int8) - 1
+    return q, d
+
+
+def structure(pack_dir: str, tier: str, ttq_path: str, layers: list[int], experts: list[int]) -> dict:
+    """Where the BFP4 loss of the routed experts comes from (item 0b step 0), on a sample: the pack's Q2_0 codes and scales against the
+    .ttq's BFP4 values, per BFP4 section (16 consecutive inputs of one output row, requant.cpp:383-393), with two other BFP4 roundings of
+    the same values: the best exponent of every section over all exponents, and levels kept in proportion (|q| x round(d / s))."""
+    import numpy as np
+    import torch
+    import pack_source
+    pack = pack_source.Pack.from_dir(pack_dir, tier)
+    ttq = Ttq(ttq_path)
+    acc: dict[str, list[float]] = {}
+
+    def add(key, err2, ref2):
+        a = acc.setdefault(key, [0.0, 0.0])
+        a[0] += float(err2)
+        a[1] += float(ref2)
+
+    counts = {"values": 0, "changed": 0, "nonzero": 0, "nonzero_to_zero": 0, "sections": 0, "sections_with_2": 0, "sections_one_d": 0,
+              "sections_pure_scale": 0, "negative_d": 0, "blocks": 0}
+    for L in layers:
+        for which, parts in (("gate_up", ("ffn_gate_exps", "ffn_up_exps")), ("down", ("ffn_down_exps",))):
+            name = f"{LM}layers.{L}.mlp.experts.{which}_proj"
+            for e in experts:
+                qs, ds = zip(*(q2_0_expert(pack, f"blk.{L}.{p}.weight", e) for p in parts))
+                q, d = np.concatenate(qs, axis=0), np.concatenate(ds, axis=0)
+                rows, cols = q.shape
+                dv = np.repeat(d, 64, axis=1)
+                counts["negative_d"] += int((d < 0).sum())
+                counts["blocks"] += d.size
+                x = q.astype(np.float32) * dv
+                built = pack_source.build(pack, name, (e, e + 1))[0]
+                if not np.array_equal(built, x):
+                    raise ValueError(f"{name} expert {e}: the raw Q2_0 blocks do not give pack_source's values")
+                lab = ttq.expert(name, e).numpy()
+                sec = lambda a: a.reshape(rows, cols // 16, 16)                      # noqa: E731
+                xs, ls, qsec, dsec = sec(x), sec(lab), sec(q), sec(dv)
+                counts["values"] += x.size
+                counts["changed"] += int((lab != x).sum())
+                nz = x != 0
+                counts["nonzero"] += int(nz.sum())
+                counts["nonzero_to_zero"] += int((nz & (lab == 0)).sum())
+                counts["sections"] += xs.shape[0] * xs.shape[1]
+                has2 = (qsec == 2).any(-1)
+                counts["sections_with_2"] += int(has2.sum())
+                counts["sections_one_d"] += int((dsec.max(-1) == dsec.min(-1)).sum())
+                ratio = np.where(xs != 0, ls / np.where(xs != 0, xs, 1), np.nan)
+                with np.errstate(all="ignore"):
+                    pure = np.nanmax(ratio, -1) == np.nanmin(ratio, -1)
+                counts["sections_pure_scale"] += int(pure.sum())
+                err2, ref2 = ((ls - xs) ** 2).sum(-1), (xs ** 2).sum(-1)
+                add("all", err2.sum(), ref2.sum())
+                add(f"{which}", err2.sum(), ref2.sum())
+                add("sections_with_a_2", err2[has2].sum(), ref2[has2].sum())
+                add("sections_without_2", err2[~has2].sum(), ref2[~has2].sum())
+                # the d / max d split asked for (one d per section in this layout: every section reads 1.0)
+                ad = np.abs(dsec)
+                rmax = ad / np.maximum(ad.max(-1, keepdims=True), 1e-30)
+                for lo, hi, key in ((0.999, 2.0, "|d|/max|d|=1"), (0.5, 0.999, "|d|/max|d|=[0.5,1)"), (0.0, 0.5, "|d|/max|d|<0.5")):
+                    m = (rmax >= lo) & (rmax < hi)
+                    add(key, ((ls - xs) ** 2)[m].sum(), (xs ** 2)[m].sum())
+                # alternatives on the same values (FP32 arithmetic as tt-lab's packer)
+                xt = torch.from_numpy(xs.reshape(-1, 16))
+                add("alt_lab_port_fp32", ((lab_bfp_round(xt, 3) - xt) ** 2).sum().item(), (xt ** 2).sum().item())
+                add("alt_lab_port_bf16", ((lab_bfp_round(bf16_rne(xt), 3) - xt) ** 2).sum().item(), (xt ** 2).sum().item())
+                a = xt.abs()
+                u = a.view(torch.int32).to(torch.int64)
+                max_e = torch.where(a != 0, (u >> 23) & 0xFF, torch.zeros_like(u)).amax(-1, keepdim=True)
+                best = None
+                prop = None
+                qt = torch.from_numpy(qsec.reshape(-1, 16).astype(np.float32))
+                dt = torch.from_numpy(np.abs(dsec).reshape(-1, 16)[:, :1].copy())
+                live = a.amax(-1, keepdim=True) > 0
+                for off in range(-3, 3):
+                    scale = _pow2_f64((max_e + off - 129).clamp(min=-1022)).to(torch.float32)
+                    v = torch.sign(xt) * torch.floor(a / scale + 0.5).clamp(max=7.0) * scale
+                    e2 = ((v - xt) ** 2).sum(-1, keepdim=True)
+                    best = e2 if best is None else torch.minimum(best, e2)
+                    md = torch.where(live, torch.floor(dt / scale + 0.5), torch.zeros_like(dt))
+                    pv = torch.sign(xt) * (qt.abs() * md).clamp(max=7.0) * scale
+                    p2 = ((pv - xt) ** 2).sum(-1, keepdim=True)
+                    prop = p2 if prop is None else torch.minimum(prop, p2)
+                add("alt_best_exponent", best.sum().item(), (xt ** 2).sum().item())
+                add("alt_proportional_levels", prop.sum().item(), (xt ** 2).sum().item())
+                add("alt_bfp8_lab", ((lab_bfp_round(bf16_rne(xt), 7) - xt) ** 2).sum().item(), (xt ** 2).sum().item())
+                add("alt_bfp8_lab_lofi", ((lofi5(lab_bfp_round(bf16_rne(xt), 7)) - xt) ** 2).sum().item(), (xt ** 2).sum().item())
+    rel = {k: round((v[0] / v[1]) ** 0.5, 5) if v[1] else None for k, v in acc.items()}
+    frac = {"changed": counts["changed"] / counts["values"], "nonzero_to_zero": counts["nonzero_to_zero"] / max(1, counts["nonzero"]),
+            "sections_with_a_2": counts["sections_with_2"] / counts["sections"], "sections_with_one_d": counts["sections_one_d"] / counts["sections"],
+            "sections_pure_scale_error": counts["sections_pure_scale"] / counts["sections"], "blocks_negative_d": counts["negative_d"] / counts["blocks"]}
+    return {"layers": layers, "experts": experts, "counts": counts, "fractions": {k: round(v, 5) for k, v in frac.items()},
+            "relative_error": rel}
 
 
 # ------------------------------------------------------------------------------------------------ CLI
@@ -752,17 +1039,46 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--max-tokens", type=int)
     r.add_argument("--save-every", type=int, default=4)
     r.add_argument("--stop-after-layer", type=int, help="end after this layer (a timing and smoke check: no TSV)")
+    r.add_argument("--experts-bfp8", default="", help="layers (e.g. 0-7,16-23) whose routed experts are BFP8 (expert_bfp8), not the .ttq's BFP4")
+    r.add_argument("--experts-bfp8-hot", type=float, default=0.0, help="per layer, this fraction of the experts (most selected in --hot-counts) in BFP8")
+    r.add_argument("--hot-counts", help="JSON from `lab_emu.py hot`")
+    r.add_argument("--expert-fidelity", default="auto", choices=("auto", "lofi", "hifi2"),
+                   help="BFP8 experts at LoFi or HiFi2 regardless of the lofi switch (auto: follow it)")
     s = sub.add_parser("score")
     s.add_argument("--emu-tsv", required=True)
     s.add_argument("--ref-tsv", required=True)
     s.add_argument("--streams", required=True)
     s.add_argument("--device", action="append", default=[], help="LABEL=GLOB of device score JSONs (repeatable)")
     s.add_argument("--max-margin", type=float, default=0.25)
+    s.add_argument("--base-tsv", help="another emulation TSV of the same items (with its support file): KL change against it, paired")
+    s.add_argument("--all-exclude", default="", help="records left out of the all-position KL (comma list), e.g. document: its prompt "
+                   "holds a few positions with KL of 3-8 nats that move with any rounding")
     s.add_argument("--json")
+    h = sub.add_parser("hot")
+    h.add_argument("--routing", action="append", required=True, help="a ref_a.py --routing trace (repeatable; counts are summed)")
+    h.add_argument("--out", required=True)
+    st = sub.add_parser("structure")
+    st.add_argument("--pack", required=True)
+    st.add_argument("--pack-tier", default="Q2_0")
+    st.add_argument("--ttq", required=True)
+    st.add_argument("--layers", default="0,11,23,35,47")
+    st.add_argument("--experts", default="0,1,63,127,128,191,255,256,300,383,384,400,447,448,500,511")
+    st.add_argument("--json")
     ns = ap.parse_args(argv)
+    if ns.cmd == "hot":
+        print(json.dumps(hot_counts(ns.routing, ns.out), indent=1))
+        return 0
+    if ns.cmd == "structure":
+        import torch
+        torch.set_num_threads(len(os.sched_getaffinity(0)))
+        rep_ = structure(ns.pack, ns.pack_tier, ns.ttq, [int(x) for x in ns.layers.split(",")], [int(x) for x in ns.experts.split(",")])
+        print(json.dumps(rep_, indent=1))
+        if ns.json:
+            Path(ns.json).write_text(json.dumps(rep_, indent=1))
+        return 0
     if ns.cmd == "run":
         import ref_a
-        emu = Emu.parse(ns.emu, ns.kv_mode, ns.router_fmt, ns.shexp_fmt)
+        emu = Emu.parse(ns.emu, ns.kv_mode, ns.router_fmt, ns.shexp_fmt, ns.experts_bfp8, ns.experts_bfp8_hot, ns.hot_counts, ns.expert_fidelity)
         items = ref_a.load_items(ns.items, ns.limit, ns.max_tokens)
         print(f"{len(items)} items, {sum(len(i.ids) for i in items)} tokens; emulation {emu.label()}", file=sys.stderr)
         meta = run(ns.checkpoint, items, ns.out, ns.work, emu, (ns.pack, ns.pack_tier), ns.ttq, ns.ref_tsv, ns.save_every, ns.stop_after_layer)
@@ -774,15 +1090,25 @@ def main(argv: list[str] | None = None) -> int:
         if not pattern:
             ap.error(f"--device wants LABEL=GLOB, got {d!r}")
         devices.append((label, pattern))
-    out = score(ns.emu_tsv, ns.ref_tsv, ns.streams, devices, ns.max_margin)
+    excl = tuple(x for x in ns.all_exclude.split(",") if x)
+    out = score(ns.emu_tsv, ns.ref_tsv, ns.streams, devices, ns.max_margin, excl)
+    if ns.base_tsv:
+        out["paired"] = paired(out, score(ns.base_tsv, ns.ref_tsv, ns.streams, [], ns.max_margin, excl))
     c = out["counts"]
-    print(f"{Path(ns.emu_tsv).name}: exact {c['exact']} near {c['near']} hard {c['hard']}; mean KL(top64) {out['mean_kl_top64']}")
+    print(f"{Path(ns.emu_tsv).name}: exact {c['exact']} near {c['near']} hard {c['hard']}; mean KL(top64) {out['mean_kl_top64']}; all positions"
+          f"{' but ' + ','.join(excl) if excl else ''} {out['mean_kl_top64_all_positions']}")
     for name, rec in out["records"].items():
         if rec["hard"]:
             print(f"  {name}: hard {[(h[0], h[1], h[2], h[3]) for h in rec['hard']]}")
     for label, cc in out["devices"].items():
         print(f"  vs {label} (device hard {cc['dev_hard']}, mean KL {cc['dev_mean_kl_top64']}): argmax equal on {cc['argmax_equal']}/{cc['rows']} "
               f"rows; hard on both {cc['hard_both']}, emulation only {cc['hard_emu_only']}, device only {cc['hard_dev_only']}")
+    if "paired" in out:
+        pp = out["paired"]
+        allp = (f"; all positions {pp['kl_rel_all_positions']:+.1%} (95% {pp['kl_rel_all_positions_ci95'][0]:+.1%} .. "
+                f"{pp['kl_rel_all_positions_ci95'][1]:+.1%})") if "kl_rel_all_positions" in pp else ""
+        print(f"  vs {Path(pp['base']).name}: KL {pp['kl_rel']:+.1%} (95% {pp['kl_rel_ci95'][0]:+.1%} .. {pp['kl_rel_ci95'][1]:+.1%}, records "
+              f"resampled){allp}; hard fixed {len(pp['hard_fixed'])}, new {len(pp['hard_new'])}")
     if ns.json:
         Path(ns.json).write_text(json.dumps(out, indent=1))
     return 0

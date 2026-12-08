@@ -239,3 +239,83 @@ def test_lab_packer_port_reproduces_the_converted_weights():
         want = ttq.dense(name, tuple(x.shape))
         got = lab_emu.lab_bfp_round(lab_emu.bf16_rne(x), 7)
         assert torch.equal(got, want), (name, float((got != want).float().mean()))
+
+
+def test_layer_ranges():
+    assert lab_emu.parse_layers("0-7, 16-23,47") == set(range(8)) | set(range(16, 24)) | {47}
+    assert lab_emu.format_layers({0, 1, 2, 5, 7, 8}) == "0-2,5,7-8"
+    with pytest.raises(ValueError):
+        lab_emu.parse_layers("40-48")
+
+
+def test_bfp8_expert_sets(tmp_path):
+    counts = {str(L): [0] * 512 for L in range(48)}
+    counts["3"][7], counts["3"][9], counts["3"][2] = 50, 50, 40           # ties go to the lower index
+    hot = tmp_path / "hot.json"
+    hot.write_text(__import__("json").dumps({"counts": counts}))
+    e = lab_emu.Emu.parse("decode", expert8_layers="8-9", expert8_hot=3 / 512, hot_counts=str(hot))
+    sets = e.expert8_sets()
+    assert sets[8] == frozenset(range(512)) and sets[9] == frozenset(range(512))
+    assert sets[3] == frozenset({7, 9, 2})
+    assert sets[0] == frozenset({0, 1, 2})                                # all counts 0: the lowest indices
+    assert "e8=8-9" in e.label() and "e8hot=0.00585938@" in e.label()
+    with pytest.raises(ValueError):
+        lab_emu.Emu.parse("decode,-experts", expert8_layers="0")         # BFP8 experts replace the .ttq's: experts must be on
+    with pytest.raises(ValueError):
+        lab_emu.Emu.parse("decode", expert8_hot=0.1)                       # no counts
+
+
+def test_expert_bfp8_is_the_lab_packer_then_lofi():
+    x = torch.from_numpy(np.random.default_rng(11).standard_normal((32, 64)).astype(F32))
+    want = lab_emu.lab_bfp_round(lab_emu.bf16_rne(x), 7)
+    assert torch.equal(lab_emu.expert_bfp8(x, lab_emu.Emu.parse("decode,-lofi")), want)
+    assert torch.equal(lab_emu.expert_bfp8(x, lab_emu.Emu.parse("decode")), lab_emu.lofi5(want))
+    assert torch.equal(lab_emu.expert_bfp8(x, lab_emu.Emu.parse("decode,-lofi", expert_fidelity="lofi")), lab_emu.lofi5(want))
+    assert torch.equal(lab_emu.expert_bfp8(x, lab_emu.Emu.parse("decode", expert_fidelity="hifi2")), want)
+    assert lab_emu.Emu.parse("decode,-lofi", expert_fidelity="lofi").label().endswith(";ef=lofi")
+
+
+def test_paired_kl_and_hard_rows():
+    base = {"emu_tsv": "b.tsv", "row_kl": [("a", 0, 1.0), ("a", 1, 1.0), ("b", 0, 2.0)], "hard_positions": [("a", 0), ("b", 0)]}
+    out = {"emu_tsv": "o.tsv", "row_kl": [("a", 0, 0.5), ("a", 1, 0.5), ("b", 0, 1.0)], "hard_positions": [("b", 0), ("a", 1)]}
+    p = lab_emu.paired(out, base, boots=200)
+    assert p["kl_rel"] == pytest.approx(-0.5)
+    assert p["kl_rel_ci95"] == [pytest.approx(-0.5), pytest.approx(-0.5)]
+    assert p["hard_fixed"] == [("a", 0)] and p["hard_new"] == [("a", 1)]
+
+
+def test_hot_counts(tmp_path):
+    ix = [[torch.tensor([[1, 2], [1, 3]], dtype=torch.int16)] * 48]
+    for i, name in enumerate(("r0.pt", "r1.pt")):
+        torch.save({"items": [f"x{i}"], "indices": ix, "scores": None}, tmp_path / name)
+    doc = lab_emu.hot_counts([str(tmp_path / "r0.pt"), str(tmp_path / "r1.pt")], str(tmp_path / "hot.json"))
+    got = __import__("json").loads((tmp_path / "hot.json").read_text())
+    assert got["counts"]["0"][1] == 4 and got["counts"]["47"][3] == 2 and sum(got["counts"]["5"]) == 8
+    assert [s["tokens"] for s in doc["sources"]] == [2, 2]
+    assert doc["share_of_selections_by_top_fraction"]["0.05"]["in_sample"] == pytest.approx(1.0)   # 26 experts hold all 3 used
+
+
+def test_q2_0_expert_reads_raw_blocks(tmp_path):
+    """A one-expert Q2_0 tensor [E=2, R=2, K=64] in a file: codes and scales back as written (block: FP16 d, 16 bytes of 2-bit codes)."""
+    rng = np.random.default_rng(3)
+    codes = rng.integers(0, 4, size=(2, 2, 64))
+    d = np.array([[0.5, -0.25], [1.5, -2.0]], dtype=np.float16)
+    blob = bytearray()
+    for e in range(2):
+        for r in range(2):
+            qs = np.zeros(16, dtype=np.uint8)
+            for j in range(64):
+                qs[j // 4] |= np.uint8(codes[e, r, j] << (2 * (j % 4)))
+            blob += d[e, r].tobytes() + qs.tobytes()
+    path = tmp_path / "t.bin"
+    path.write_bytes(b"\0" * 32 + bytes(blob))
+
+    class Ent:
+        pass
+    ent = Ent()
+    ent.path, ent.header, ent.tensor = str(path), {"data_offset": 16}, {"type_name": "Q2_0", "ne": [64, 2, 2], "offset": 16}
+
+    class Pack:
+        entries = {"w": ent}
+    q, dd = lab_emu.q2_0_expert(Pack, "w", 1)
+    assert np.array_equal(q, codes[1] - 1) and np.array_equal(dd, d[1].astype(np.float32).reshape(2, 1))
