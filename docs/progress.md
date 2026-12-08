@@ -712,3 +712,18 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
   - Then a CPU reference on the converted values if needed, and the fix.
 - **Meanwhile, phase B on the device:** B0 (`docs/tt/expert-tier-lab.md` §1: four chips pull 28.65 GB/s), B3-0 (§4), B1 (queue247)
   and the large-pin probe (queue248, after D1). Nothing from phase B is committed to tt/lab's serving path before A3 passes.
+
+## 2026-12-08: A3 diagnosis: tt-lab's serving formats cause most of it; MTP-4's verify adds near-ties; owner: fix MTP-4, then retry
+
+- **Serving formats** (prec1, queue251): tt-lab's serving defaults repack the router to BFP8 (LoFi) and the shared expert to BFP4;
+  the `.ttq` keeps BF16 / BFP8. Teacher-forced on the decode image along A3's streams: 22 hard (serving formats) against 8 (the
+  `.ttq`'s). The shared expert's format alone decides json's first token. Engine flags `--lab-router-fmt` / `--lab-shexp-fmt`
+  (bc7dca6b) pass the C API's existing switches.
+- **On the serving path** with router BF16 + shared expert BFP8 (prec2, queue252): Ref A' hard 17 on MTP-4, json 96/96; per MTP
+  round +0.15 ms (about 1.5%), prompt within 1%; acceptance 47.1% (pack) against 43.4% (tt-lab's own weights, same flags).
+  On MTP-0 (D3, queue253): hard 12.
+- **Where the 17 come from** (prec4, queue254, the decode image teacher-forced along the same streams): 13 hard on both images
+  (shared numerics), 4 only on the batch-MTP verify (all near-ties on the decode side), 2 only on the decode image.
+- **Owner decision:** fix the MTP-4 path and run A3 again with MTP-4 (not MTP-0). Next: the verify path's own-block BFP8 read and
+  hardware KV packing, and HiFi2 for the shared numerics (prec3, queue255; then a bm-image knob run).
+- D1's earlier reading ("Track 3's numerics") was wrong: `qwen38-run` is tt-lab's older full-forward image with other formats.
