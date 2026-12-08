@@ -773,3 +773,35 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
   - the best of these with HiFi2.
 
   Then the firmware change it needs, and the A3 retry with MTP-4.
+
+## 2026-12-09: routed-expert format options on the CPU; owner: retry A3 with the free fixes first, then BFP8 experts in 8 layers
+
+- **Tool** (`tt/ref/lab_emu.py` v2, 362ec223): prec2's streams, router BF16 + shared expert BFP8. The base with every rounding on is
+  18 hard, KL 0.0093; the device gave 15, so the emulation reads about 3 high. KL is the paired change with a 95% interval
+  bootstrapped over the 13 records.
+- **Structure:** every BFP4 section of 16 lies inside one Q2_0 block. The loss is BFP4's 3-bit copy of each block's d (7.55% weight
+  error), not a shared exponent. The best exponent of all six only brings it to 7.17%. A Q2_0-aware requant is therefore not
+  worth doing.
+- **Options:**
+
+  | Variant | Hard | KL vs all on | Cost a chip | Cost a round (estimate) |
+  | --- | --- | --- | --- | --- |
+  | Dense HiFi2 only | 17 | -8% [-24, +14] | 0 | +0.03 ms (prec5) |
+  | BFP8 experts, one 8-layer group (six runs) | 14-18 | -4.6 .. -11.7% (sum -47%) | +2.5 GB | +0.5 ms |
+  | BFP8 experts, 16 layers | 15 / 17 | about -16% | +5.0 GB | +1.0 ms |
+  | BFP8 experts, 16 layers + dense HiFi2 | 11 | -27% [-43, -7] | +5.0 GB | +1.0 ms |
+  | BFP8 experts, all 48 layers (bound) | 12 | -44% [-53, -33] | +15.1 GB, does not fit | +3.0 ms |
+  | BFP8 for the hottest 5 / 10 / 25% | 17 / 18 / 16 | -1 / -2 / -9% | 0.8 / 1.5 / 3.8 GB | up to +3 ms (imbalance) |
+
+  - BFP8 at LoFi already recovers the whole expert gain.
+  - No layer group stands out.
+  - Hotness does not carry over between texts.
+  - The round cost assumes the MoE is bound by DRAM bytes: +63 µs per BFP8 layer, not measured.
+- **Firmware** (read-only study):
+  - A per-layer expert format needs changes in all three images: decode about 60-80 lines, batch-MTP 100-130, and prefill 150-200.
+    Prefill's L1 staging needs about +113 KB against about 94 KB free, so its arena must be re-planned.
+  - The fused expert kernels are LoFi only.
+- **Speed room:** with the format flags the pack is 3-8% faster than tt-lab's own weights in output (prec2, same flags), because of
+  its higher MTP acceptance. So the round may grow by about 8% at 4K and still stay within the 5% bar. 8 BFP8 layers fit; 16 do not.
+- **Owner decision:** retry A3 first with the free fixes: the format flags plus dense HiFi2, in serving form, as an opt-in C API bit.
+  If Ref A' still misses, add BFP8 experts in 8 layers with HiFi2 and retry.
