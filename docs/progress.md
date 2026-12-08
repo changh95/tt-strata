@@ -743,3 +743,33 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
 - **Owner decision:** keep working on MTP-4 precision before the retry; A4 and phase-B commits wait. Next: a CPU emulation of
   tt-lab's decode roundings in our reference (BFP8 KV, BF16 residual, BFP8 inject, LoFi weights, BFP4 experts), one at a time, to
   choose between an FP32 residual (small firmware change) and BF16 KV (large).
+
+## 2026-12-08: CPU emulation of tt-lab's decode roundings: the routed experts' BFP4 values own the misses
+
+- **Tool** (`tt/ref/lab_emu.py`, 824d6e6d): Ref A' on the pack with tt-lab's decode-image roundings as switches. It matches the
+  device on teacher-forced streams: 18 hard against prec4's 15; 24 against 22 with the serving formats; 9 against 8 with the
+  `.ttq` formats. Argmax is equal on 1,102-1,114 rows of 1,114-1,127. With every switch off it is Ref A' exactly.
+- **Each rounding off in turn** (prec2's streams, router BF16 + shared expert BFP8; 1,127 rows, all on 18 hard, KL 0.0093).
+  The noise band is +-2 hard and +-4% KL.
+
+  | Rounding off | Hard | KL change |
+  | --- | --- | --- |
+  | BFP8 KV | 20 | +1% |
+  | BF16 residual | 16 | +4% |
+  | BFP8 inject | 18 | -1% |
+  | BFP8 dense values | 17 | -1% |
+  | Activation rounding | 15 | -3% |
+  | LoFi | 17 | -8% |
+  | **Routed experts' BFP4 values** | **8** | **-42%** (11 of the 18 hard rows fixed) |
+
+- **Decision:** neither an FP32 residual nor BF16 KV is built for A3; no evidence for either.
+- **The lever is the routed-expert format.** BFP4 does not hold the pack's Q2_0 values: {-1, 0, 1, 2} x d with an FP16 d per
+  block, against BFP4's 3-bit magnitudes and power-of-two shared exponents.
+- **Next** (CPU only, same tool), each option with its memory and speed cost:
+  - a Q2_0-aware requant in the current layout;
+  - sections along the Q2_0 block axis;
+  - BFP8 experts in selected layers;
+  - BFP8 for the hottest experts;
+  - the best of these with HiFi2.
+
+  Then the firmware change it needs, and the A3 retry with MTP-4.
