@@ -3,7 +3,11 @@
 2026-12-07. prefill3, for the lead. tt-lab is a bare-metal C++20 engine for Qwen3.8-Flash-Next on a QuietBox 2, with its own Blackhole
 firmware and no tt-metal. Its author is a teammate of the owner, who allowed this evaluation (owner, 2026-12-06). We built it from its
 source, ran it on T2 through our queue, and read its code against the requirements in [strata-techniques.md](strata-techniques.md) §7.
-Nothing from it is in this tree. It lives in `strata-deps/tt-lab-eval/`, and nothing was sent anywhere.
+Nothing from it was in this tree at evaluation time; it lived in `strata-deps/tt-lab-eval/`, and nothing was sent anywhere.
+
+*Update (2026-12-09):* Following this evaluation, tt-lab was adopted and vendored in `tt/lab/` for milestone Q-L (owner, 2026-12-07).
+The original evaluation measurements stay unchanged below; follow-up Q-L measurements and landed items (A1 `PleTableMemory`, A2
+`--backend lab`, A3 PASS, B0 28.65 GB/s four-chip pull, §1.7 4x16 GiB pins, B1 slot tables) are noted inline.
 
 Labels used below:
 - **Measured:** our runs on T2.
@@ -120,10 +124,11 @@ Paths:
   - Write: 5.68 GB/s a chip alone, 21.5 GB/s over four chips at once (5.4 a chip).
   - Read: 1.81 GB/s a chip alone, 6.5 over four.
   - A 4-byte MMIO read takes 0.67 µs and a posted write 0.135 µs.
-  - Compare our own measurement of device pulls from pinned host memory: 7.2 GB/s from one chip ([host-t2.md](host-t2.md)). Four
-    chips at once were never measured: 28.8 GB/s if the four x4 links add up, 7.2 if they share a limit (host-t2.md:33-34). tt-lab
-    has no such path (§6). Its CPU writes do reach 21.5 GB/s over the four chips at once (above), so the root ports carry at least
-    that much host-to-device traffic together.
+  - Compare device pulls from pinned host memory: 7.2 GB/s from one chip through tt-metal ([host-t2.md](host-t2.md)). Four chips at
+    once were unmeasured at evaluation time and have since been measured in Q-L B0 using tt-lab BRISC firmware (`tt-lab bench-hostread`,
+    queue244; [expert-tier-lab.md](expert-tier-lab.md) §1): **7.16 GB/s** on one chip and **28.65 GB/s** across all four chips at once
+    (91% of each Gen4 x4 link; 1 core saturates a chip; 2 MiB THP low window, 0 AER). Q-L §1.7 (queue248) verified single read-only
+    anonymous pins up to **4 x 16 GiB (64 GiB total)** above 4 GiB IOVA at **28.64 GB/s** (0 AER).
 - **Afterwards:**
   - Both `tt-smi -r` came back clean (heartbeat, AICLK 800).
   - No AER line and no counter change at any step.
@@ -177,11 +182,12 @@ cache of its host PLE table, not mainly the clock.
 
 **Host RAM.**
 - The warm rates above need the whole 26.8 GiB table in RAM.
-- Today that is the page cache, which anything that reads large files can evict. Before A0, something emptied it.
-- Its batched path prefetches each batch's rows with `MADV_WILLNEED` (src/qwen38_bm_dev_util.h:110, :194). That overlaps the reads of
-  one batch, but cold rows still come from disk.
-- An engine on this base has to hold the table resident: read it once at open, into anonymous RAM. That is 26.8 GiB of the host's
-  249 GB, in every Strata memory plan for this model.
+- At evaluation time that relied on the page cache, which anything reading large files could evict (before A0, something emptied it);
+  its batched path prefetched rows with `MADV_WILLNEED` (src/qwen38_bm_dev_util.h:110, :194), which still stalled on disk when cold.
+- An engine on this base has to hold the table resident: read it once at open, into anonymous RAM (26.8 GiB of the host's 249 GB).
+- *Landed in Q-L A1 (`757f4c02`, [lab-convert.md](lab-convert.md)):* `PleTableMemory` reads the 28.8 GB (26.82 GiB) table once at open
+  with 64 MiB `pread` into one read-only `MADV_HUGEPAGE` anonymous mapping (refusing if `MemAvailable < table + 4 GiB`), drops the file's
+  page cache and closes the fd, serving IQ4_NL or BFP4 rows directly from anonymous RAM.
 
 ## 4. Its tokenizer is not Hugging Face's
 
@@ -269,20 +275,21 @@ place; **firmware** = changes across the three images and the layout.
 | 4 Paged KV | live QSA KV is a fixed region per batch slot (`[max_batch][blks_ch][blk_bytes]`, src/qwen38_bm_fw.h:169-171); only the prefix cache is paged | firmware |
 | 5 KV over a host copy | none. A RAM and SSD session store exists as a host library (src/session.cpp, O_DIRECT SSD records), tested but not wired to serving | host side additive; device-side fills need the device pull (below) |
 | 6 Batching | 8 slots (`TT_BM_MAX_BATCH`, src/qwen38_bm_fw.h:20), mixed positions, MTP-3/4 with batching, `--users`, parallel multi-user QSA (claims: B=8 457 tok/s aggregate end to end) | exists; Strata's batch dialect (BGEN …) is protocol work |
-| 7 PLE rows on the host | yes: host lookup, double-buffered uploads on 4 threads (src/qwen38_engine_ops.h:22-90); the table must stay resident in RAM (§3) | exists |
-| 8 Expert slot tables, async fills, device pulls, expert ring | experts are addressed base + e x stride in every image (src/qwen38_dec_moe.h:419, :601; src/qwen38_bm_moe.h:150, :431, :626; src/qwen38_pf_moe.h:174, :695). The device never reads host memory | slot tables: firmware (an expert-to-slot table in the three images plus a swap protocol). Fills: CPU MMIO writes exist (5.4 GB/s a chip). Device pulls: additive host side (PIN_PAGES), firmware side small (its P2P code already sends NoC requests to the PCIe tile, src/qwen38_bm_eth.h:144-170, through the window src/tt_backend.cpp:1385-1391 describes) |
+| 7 PLE rows on the host | yes: host lookup, double-buffered uploads on 4 threads (src/qwen38_engine_ops.h:22-90); *Q-L A1 (`757f4c02`)* holds the 26.82 GiB IQ4_NL table in resident anonymous RAM (`PleTableMemory`, [lab-convert.md](lab-convert.md)) | exists (resident anon RAM landed in A1) |
+| 8 Expert slot tables, async fills, device pulls, expert ring | at evaluation: base + e x stride, no device pull. *Q-L updates:* B0 measured **28.65 GB/s** 4-chip pulls (`bench-hostread`, [expert-tier-lab.md](expert-tier-lab.md) §1); B1 (`a1972ae7`) landed per-layer two-generation `uint16_t[512]` slot tables across decode, batch-MTP and prefill | slot tables landed (B1); pulls verified (B0); B2 async fills and expert ring remain |
 | 9 Elastic memory | one fixed layout per image, a bump allocator at start-up (src/qwen38_pf_rt.h:303-322) | firmware/layout |
-| 10 Pinned arena | none | additive (anonymous memory only; pinning a private file mapping livelocked here) |
+| 10 Pinned arena | none at evaluation; *Q-L §1.7 (queue248)* verified read-only anonymous `MADV_HUGEPAGE` pins up to **4 x 16 GiB (64 GiB total)** above 4 GiB IOVA at **28.64 GB/s**, 0 AER ([expert-tier-lab.md](expert-tier-lab.md) §1.7) | verified to 64 GiB (anonymous memory only; private file pins still forbidden) |
 | 11 Engram upload | n/a (Qwen) | DeepSeek: new |
 | 12 DeepSeek KV formats | n/a | DeepSeek: new firmware |
 | 13 The ds4 protocol | none | protocol work |
-| 14 Runtime expert top-k, CPU-lane mailbox | top-k 10 is a compile-time constant (src/qwen38_fw.h:54). A CPU lane can hook in: decode commands take a layer range (`DecCmd.layer_start/layer_end`, src/qwen38_dec_fw.h:207-221) and return the routing; the MoE then has to add a host-written partial | top-k: firmware; CPU lane: firmware plus host (the batch-MTP image too) |
+| 14 Runtime expert top-k, CPU-lane mailbox | top-k 10 is a compile-time constant (src/qwen38_fw.h:54). A CPU lane can hook in: decode commands take a layer range (`DecCmd.layer_start/layer_end`, src/qwen38_dec_fw.h:207-221) and return the routing; the MoE then has to add a host-written partial | top-k: firmware; CPU lane: firmware plus host (the batch-MTP image too; DDR5 contention measured in B3-0) |
 
-- **Host data path today:** CPU MMIO only, to and from DRAM through 4 GB write-combining windows (src/tt_backend.cpp:257, :349,
-  :625-634, :1167-1186). That gives 5.4-5.7 GB/s a chip in writes and 1.6-1.8 in reads (measured, §2).
-  - For a host expert tier the device pull is the missing piece. We measured 7.2 GB/s from one chip (four at once: not measured;
-    28.8 GB/s if the links add up) against 6.5 GB/s of CPU reads and 21.5 GB/s of CPU writes over four chips. CPU writes are close
-    to the link rate but cost a host core per stream.
+- **Host data path:** tt-lab's original path was CPU MMIO only through 4 GB write-combining windows (src/tt_backend.cpp:257, :349,
+  :625-634, :1167-1186), giving 5.4-5.7 GB/s a chip in writes and 1.6-1.8 in reads (measured, §2).
+  - *Q-L B0 & §1.7 ([expert-tier-lab.md](expert-tier-lab.md) §1, §1.7):* tt-lab BRISC firmware (`bench-hostread`) pulls pinned
+    anonymous host RAM at **7.16 GB/s** on one chip and **28.65 GB/s** across all four chips at once (28.64 GB/s over 4 x 16 GiB pins
+    above 4 GiB IOVA; quarter-expert fetch 108-109 us host wall over four chips), against 6.5 GB/s of CPU reads and 21.5 GB/s of CPU
+    writes over four chips.
 - **T1 (one p150):** tt-lab is built for four chips. The Qwen engine is tensor-parallel over the four, with collectives on the ERISC1
   ring. A one-chip Qwen with a host expert tier is new layout and firmware work, not a configuration.
 
@@ -395,18 +402,23 @@ Estimates in weeks of the current team, for Qwen on T2; ranges, not commitments.
   four-chip firmware. About 8-12 weeks on tt-lab, 6-10 on ours.
 - **DeepSeek V4.1-Flash on T2:** on tt-lab, a new model's firmware equivalent of the 71K lines. It reuses the device layer, the
   collectives, the primitives, the MoE patterns and serving, and needs MLA-style attention, its MoE (384 experts, a host tier of about
-  two thirds), Engram, mHC and its MTP. Roughly 12-20 weeks before the host-tier techniques. On our stack, the demo branch (if usable)
-  and our resident engine work: not estimated here.
+  two thirds), Engram, mHC and its **DSpark** drafter (3 blocks of 128 experts top-3, block size 5, window attention only; not MTP;
+  [deepseek-t2-fit.md](deepseek-t2-fit.md) §1). Roughly 12-20 weeks before the host-tier techniques. On our stack, the demo branch (if
+  usable) and our resident engine work: not estimated here.
 - **What decides it:** on tt-lab the same features cost about the same, start from 2-2.6x the prompt rate and 1.3-1.8x the output rate
   measured here, and carry firmware we own end to end. The price is no tt-metal (profiler, traces, collectives, upstream fixes), a
   `tt-smi -r` between it and tt-metal, and PCIe peer-to-peer on this host's root ports.
 
-## 11. Open questions to measure next
+## 11. Open questions (status as of 2026-12-09)
 
-- The tokenizer's quality effect (§4) and a converted pack's Ref A' and G7 on tt-lab (§8).
-- Served decode (its server, B=1) at 1,350 MHz on our prompts, with the PLE table resident. §3 says it should match the warm rows; not
-  measured.
-- Decode at 1,150 MHz against 1,350 MHz with the PLE table warm: the clock's own effect on decode (§3), if the ceiling is kept.
-- A device pull of pinned anonymous host memory from tt-lab firmware, from one chip and from four at once (the four-link rate has
-  never been measured; one chip pulled 7.2 GB/s through tt-metal), and whether it is safe alongside its P2P traffic.
-- Batch throughput on our prompts (B=2-8) against the README's claims.
+- **Converted pack Ref A' and G7 (§8) — measured (Q-L A3 PASS, queue257; [qwen-lab-precision.md](qwen-lab-precision.md)):** with
+  `--lab-mtp 4 --lab-router-fmt bf16 --lab-shexp-fmt bfp8 --lab-decode-hifi2` at 1,350 MHz, Ref A' **11 hard** (<= 15), 20 near ties,
+  `json` 96/96, G7 **49/50**. The tokenizer's quality effect (§4) remains open only for tt-lab's own server (Strata's server sends HF ids).
+- **Served decode with resident PLE (§3) — measured (Q-L A2/A3, queue257):** through `--backend lab` with `PleTableMemory` resident in
+  anonymous RAM (26.82 GiB IQ4_NL), MTP-4 greedy output is **233.2 / 268.8 / 228.9 tok/s** and prompt **8,035 / 14,139 / 12,387 tok/s**
+  at 1K / 4K / 32K (2 runs each, 256 tokens, 1,350 MHz).
+- **Four-chip device pulls & large pins — measured (Q-L B0 & §1.7; [expert-tier-lab.md](expert-tier-lab.md)):** **7.16 GB/s** on 1 chip
+  and **28.65 GB/s** on 4 chips at once; **4 x 16 GiB (64 GiB)** read-only anonymous pins verified above 4 GiB IOVA at **28.64 GB/s**,
+  0 AER. **Still open:** pulls running concurrently alongside `batch_mtp` PCIe P2P traffic ([expert-tier-lab.md](expert-tier-lab.md) §1.6).
+- **Open:** warm decode at 1,150 MHz vs 1,350 MHz (§3), if the ceiling is ever kept.
+- **Open:** batch throughput on our prompts (B=2-8) against the README's claims.

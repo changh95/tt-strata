@@ -37,28 +37,32 @@ Sources:
   | Coder (192 experts a layer) | 5,810 of 7,680 (76%) | 7,680 (100%), about 50 GB spare |
   | UD-Q8 (508 GB, MXFP4 experts) | as A, a lossy conversion | not possible (no MXFP4 on Blackhole) |
 
-- **Decode bounds** (batch 1, 6 experts, no drafter):
-  - A on any official set: **18.5 tok/s** if the four x4 links add up (4 x 7.2 GB/s, not measured), 4.6 tok/s if not. Limit: PCIe.
+- **Decode bounds** (batch 1, 6 experts, no drafter; Q-L B0 measured **28.65 GB/s** across all four links at once, [expert-tier-lab.md](expert-tier-lab.md) §1, so the 4-link figures apply and the 1-link fallback 4.6 / 51 / 27 tok/s does not):
+  - A on any official set: **18.5 tok/s** at 28.65 GB/s (4 x 7.16 GB/s, measured in B0). Limit: PCIe.
   - B 1.75, 2.00 and the Coder: **about 140 tok/s**. Limit: the dense weights' DRAM stream (2.2 GB per chip a token).
-  - B 2.25: about 140 tok/s with four links, 51 with one.
-  - The Coder on A: 110 / 27.
+  - B 2.25: **about 140 tok/s** with four links.
+  - The Coder on A: **110 tok/s** with four links.
   - For scale, Strata on 4 x R9700: 48 tok/s on 2.00, 80 on 2.25, 59 on the Coder (DS41:64-65, :88-89).
 - **The Strata way** (the CPU computes the cold experts from RAM in 2-bit form, §3.1) on the same 5,810-expert placement: about
   **30-34 ms of cold work a token, a 29-33 tok/s ceiling**.
   - Rate: Strata's IQ2_XXS rows scale to about 19-26 GB/s of weights on the 9700X. They are compute-bound, below the measured ~40 GB/s
     of DDR5. That is about 0.39 ms an expert.
-  - On the numbers it is T2's fastest cold path: about 1.8x four aggregated links, about 7x one.
+  - On the numbers it is T2's fastest cold path: about 1.8x four aggregated links.
   - It reads 0.67 GB a token from RAM and needs 193 GB, which fits.
-  - It breaks the owner's "No CPU expert compute" rule, so it needs a decision.
-  - Agreed with decode2's catalog (`strata-data/drafts/decode2/strata-techniques.md` §2.3).
+  - **Allowed (owner, 2026-12-06):** CPU expert compute is allowed where measurements choose it (`CLAUDE.md` "Goal"). B3-0
+    ([expert-tier-lab.md](expert-tier-lab.md) §4.3) later measured concurrent DDR5 contention on Qwen Q2_0 experts: 4-chip pulls + CPU
+    lane reach ~48 GB/s total, cutting the CPU lane by 33% and pulls by 7-11%.
+  - Agreed with [strata-techniques.md](strata-techniques.md) §2.3.
 - **Prompt bounds:** about 1,000-2,200 tok/s compute-bound (a scaling of Qwen's present T2 prefill efficiency), wherever the host tier
-  holds few experts. A is PCIe-bound below about 8K tokens: about 620 tok/s at 4K with four links, 155 with one.
-- **The unknowns that decide the plan:**
-  - whether the four PCIe links add up;
-  - whether 16-190 GB of host memory can be pinned (pins over 1 GiB were never tried);
-  - the speed of a codebook-decode kernel on Tensix (path B);
-  - the profiles' hit rates on real traffic (the numbers here are in-sample);
-  - the quality of re-quantizing to bfp4_b (path A).
+  holds few experts. A is PCIe-bound below about 8K tokens: about 620 tok/s at 4K with four links.
+- **Resolved and open unknowns:**
+  - *Resolved (Q-L B0):* the four PCIe links add up to **28.65 GB/s** (7.16 GB/s a chip, [expert-tier-lab.md](expert-tier-lab.md) §1).
+  - *Partly resolved (Q-L §1.7):* read-only anonymous `MADV_HUGEPAGE` pins worked up to **4 x 16 GiB (64 GiB total)** above 4 GiB IOVA
+    at **28.64 GB/s**, 0 AER ([expert-tier-lab.md](expert-tier-lab.md) §1.7), covering Path B (16-33 GB) and Coder Path A (37 GB);
+    full Path A's 190 GB remains unmeasured.
+  - *Open:* the speed of a codebook-decode kernel on Tensix (path B);
+  - *Open:* the profiles' hit rates on real traffic (the numbers here are in-sample);
+  - *Open:* the quality of re-quantizing to bfp4_b (path A).
 
 ## 1. The architecture, per layer
 
@@ -86,8 +90,9 @@ Sources:
   - about 384 GB/s a chip, measured by our resident decode (48 GB/s a bank, `docs/tt/prefill-rp1-slab-moe.md:90`);
   - 511.6 GB/s measured by Tenstorrent's roofline test (`R:tests/prefill_roofline_v2.py:5`).
   - The bounds below use 384.
-- **Host link: 7.2 GB/s a chip, measured.** Tensix cores read pinned host memory over each chip's PCIe Gen4 x4 (`host-t2:23-32`). All four
-  at once was **not measured** (`host-t2:33-34`): 28.8 GB/s if they add up.
+- **Host link: 7.16-7.2 GB/s a chip, 28.65 GB/s over four chips at once, measured.** Tensix cores read pinned anonymous host memory over
+  each chip's PCIe Gen4 x4 (`host-t2:23-32`; Q-L B0, queue244, [expert-tier-lab.md](expert-tier-lab.md) §1: 7.16 GB/s on 1 chip and
+  **28.65 GB/s** across all four chips simultaneously, 1 core saturating each chip, 2 MiB THP low window, 0 AER).
 - **Host RAM:** 249 GB (Ryzen 7 9700X, 8 cores) (`host-t2:3-4`).
 - **NVMe:** one WD Blue SN5000 4 TB on Gen4 x4, 1.7 TB free (sysfs and df on 2026-12-06). Its read speed was not measured here.
 
@@ -178,9 +183,10 @@ These rates are **in-sample**: the counts and the hits come from the same calibr
 
 ## 3. Per-token host traffic in decode
 
-A decoded token makes 40 x 6 = 240 routed picks (200 with `--experts 5`, `ds4_experts_rule.hpp:3-6`). Each miss on the device is a whole
-expert read from host RAM. Strata computes misses on the CPU, but T2 does not: "No CPU expert compute" (CLAUDE.md). So every miss crosses
-PCIe.
+A decoded token makes 40 x 6 = 240 routed picks (200 with `--experts 5`, `ds4_experts_rule.hpp:3-6`). The table below bounds the
+pure-PCIe path where every miss crosses PCIe; §3.1 gives the CPU-lane path (allowed by the owner on 2026-12-06 where measurements
+choose it, `CLAUDE.md` "Goal"). Q-L B0 measured **28.65 GB/s** across all four links at once ([expert-tier-lab.md](expert-tier-lab.md)
+§1), so the 4-link column applies and the 7.2 GB/s single-link column is kept only as a historical comparison.
 
 | set, path | misses a token (in-sample) | bytes from host a token | at 4 x 7.2 GB/s | at 7.2 GB/s |
 |---|---|---|---|---|
@@ -201,17 +207,19 @@ the driver (`docs/incidents/2026-12-02.md`). Because of that:
 - The host tier cannot use tt-metal's pinned upload path. It has to be anonymous memory that the process wrote, pinned explicitly and
   read by device kernels, which is the path E1/E2 measured (`host-t2:7-21, 23-34`). Pin it from that memory, never from a view of the
   pack file.
-- Pins of 2 MiB to 1 GiB worked. Larger pins and a total of 16-190 GB were never tried. All IOMMU addresses seen so far are below 4 GiB
-  (`host-t2:17-18`).
-- Path A needs about 190 GB pinned; B 2.00 needs 16 GB; B 2.25 needs 33 GB. This is the first host-tier fact to check.
+- **Measured up to 64 GiB (Q-L §1.7, queue248; [expert-tier-lab.md](expert-tier-lab.md) §1.7):** read-only anonymous `MADV_HUGEPAGE`
+  pins worked stepwise at 1, 4, and 16 GiB on one chip and **4 x 16 GiB (64 GiB total)** on all four chips at once, with IOVAs above
+  4 GiB and across 4 GiB multiples, every word verified at **28.64 GB/s**, 0 AER.
+- That covers B 2.00 (16 GB), B 2.25 (33 GB) and Coder A (37 GB). Path A's 190 GB remains unmeasured.
 - Splitting each expert over the four chips (2304 = 4 x 576) spreads a miss over all four links (5.0 MB a chip of a 19.9 MB expert, qb2
-  lessons L4). Only that layout uses the links' sum.
+  lessons L4; B0 measured 2.79 ms for a full 19.9 MB DeepSeek expert on one chip, giving ~0.70 ms split over all four). Only that layout
+  uses the links' sum.
 
 ### 3.1 The Strata way: the CPU computes the cold experts
 
 Strata does not move cold experts to the accelerator. Its CPU computes them from RAM, in the pack's own 2-bit form (DS41:11-17;
-`ds4_model.cu:1223, 7969-7973`). On T2 this goes against the owner's rule, "No CPU expert compute" (CLAUDE.md:31). The estimate below is
-for comparison only; adopting the CPU path would need the owner's decision.
+`ds4_model.cu:1223, 7969-7973`). **Allowed on T2 (owner, 2026-12-06):** CPU expert compute is permitted where measurements choose it
+(`CLAUDE.md` "Goal"; lifted after this study's first draft).
 
 **The host's memory (measured 2026-12-06).**
 - 4 x 64 GB DDR5-5600 DIMMs (Crucial CT64G56C46U5), run at 3,600 MT/s (two per channel; udev's DMI records). Two channels at 3,600 MT/s
@@ -272,7 +280,9 @@ The PCIe columns use 19.91 MB a miss.
 - **The CPU lane beats four aggregated PCIe links** wherever its expert time is under about 0.7 ms (54 ms / 78). At about 0.39 ms it is
   about 1.8x faster, and about 7x faster than one link.
 - **Both lanes together** are capped by the DDR5, not by their sum. The CPU at about 22 GB/s plus PCIe pulls of bfp4 at about 18 GB/s
-  fill the ~40 GB/s. That is about 3,450 cold experts a second, 22.5 ms a token, about 44 tok/s, and only if the four links add up.
+  fill the ~40 GB/s (about 3,450 cold experts a second, 22.5 ms a token, about 44 tok/s; four links measured at 28.65 GB/s in B0).
+  B3-0 ([expert-tier-lab.md](expert-tier-lab.md) §4.3, queue245) confirmed this contention on Qwen Q2_0 experts: 4-chip pulls + CPU lane
+  reached ~48 GB/s total DDR5 bandwidth, cutting the CPU lane by 33% (32.3 -> 21.8 GB/s) and pulls by 7-11% (28.65 -> 25.4-26.7 GB/s).
   Strata splits the picks between its lanes by measured cost (`ds4_pcie.hpp:1-60`).
 - **Path B** (native codes on the device, §2.2) makes both questions small: 2.00 leaves 5.8 misses a token, 2.25 leaves 14.4.
 
@@ -304,12 +314,12 @@ The PCIe columns use 19.91 MB a miss.
 | slots and checkpoints | a conversation's state is set aside and restored (about 17 MB per 6.5K tokens) | `ds4_model.hpp:5-13, 237-266`; DS41:132-135 | for agents; the engine protocol has no state commands yet (`recon:73-75`) |
 | plan before download | the fit says where things go and how fast, before anything is fetched | `fit:341-396` | a T2 plan with these tables |
 
-What does not transfer under the current rules:
-- The CPU expert lane and its mailbox (`ds4_model.cu:1223, 1304-1323`). The owner's rule is that T2 runs every model op on Blackhole
-  (CLAUDE.md:31). On the numbers, it is T2's fastest cold path (§3.1). The mailbox pattern carries over either way: a device that waits
-  on host flags and publishes its routing to host memory.
-- The multi-GPU layer split with host hand-offs (`ds4_model.cu:641-648, 2945-2994`): T2 has a ring fabric and runs tensor parallel, as
-  Qwen does.
+What transfers and what does not:
+- **Transfers (allowed since 2026-12-06):** the CPU expert lane and its mailbox (`ds4_model.cu:1223, 1304-1323`), where measurements
+  choose it (`CLAUDE.md` "Goal"). On the numbers, it is T2's fastest cold path (§3.1), and its mailbox pattern (a device that waits on
+  host flags and publishes routing to host memory) is reusable.
+- **Does not transfer:** the multi-GPU layer split with host hand-offs (`ds4_model.cu:641-648, 2945-2994`), because T2 has a ring
+  fabric and runs tensor parallel, as Qwen does.
 
 Tenstorrent's own DeepSeek code targets a 32-chip Galaxy only, with all experts resident as bfp8 at 12 a chip (`R:tt/moe_place.py:5-7,
 24`; `R:GETTING_STARTED.md:3`). Its notes reject expert offloading for that system (`S:2026-10-03-dsv41-dram-overlap-research.md:60`).
@@ -361,19 +371,21 @@ Nothing there runs on fewer chips. Its kernels and layouts can be a source, but 
   of the expert room.
 - The indexer's work grows with the square of the prompt length (DS41:116-117). It is a few percent at 32K (derived) and dominant near 1M.
 
-## 6. What to measure first (no code is needed to start some of these)
+## 6. What to measure first (status as of 2026-12-09)
 
-1. **The four links at once:** one process, four devices, each reading pinned host memory. It decides between 28.8 and 7.2 GB/s for every
-   host-tier number here (`host-t2:33-34`).
-2. **Big pins:** 1, 8, 32 and 64 GiB pins of anonymous, written memory, and their IOMMU addresses. Path A needs about 190 GB pinned, B
-   16-33 GB.
+1. **The four links at once — DONE (Q-L B0, queue244; [expert-tier-lab.md](expert-tier-lab.md) §1):** measured **28.65 GB/s** across
+   all four chips simultaneously (7.16 GB/s a chip, 0 AER); the 7.2 GB/s shared-limit case is ruled out.
+2. **Big pins — DONE to 64 GiB (Q-L §1.7, queue248; [expert-tier-lab.md](expert-tier-lab.md) §1.7):** 1, 4, and 16 GiB on one chip and
+   **4 x 16 GiB (64 GiB total)** on all four chips verified above 4 GiB IOVA at **28.64 GB/s**, 0 AER. Covers Path B (16-33 GB) and
+   Coder Path A (37 GB); 190 GB for full Path A remains open if ever pursued.
 3. **A codebook kernel's rate on Tensix:** decode IQ2_XXS / IQ2_XS / IQ1_M groups into bf16 tiles in L1 at a decode step's rate (about
-   0.5 GB of codes a chip a token at 140 tok/s). Path B rests on it. If it is too slow, path A with the Coder (110 / 27 tok/s) is the near
+   0.5 GB of codes a chip a token at 140 tok/s). Path B rests on it. If it is too slow, path A with the Coder (110 tok/s) is the near
    one.
 4. **Quality of bfp4_b experts** from the 2.25 codes and from the original MXFP4, against Ref A', as Qwen's packs were measured (KL,
    top-1).
 5. **Real hit rates:** route real prompts (Strata's `vram_hit`, `ds4_main.cpp:975`, on a GPU box, or our own CPU reference) against the
    placements in §2.5.
-6. **Strata's CPU lane on this host** (if the owner wants the CPU path considered): its time an expert for IQ2_XXS / IQ2_XS on the
-   9700X: the 0.39 ms estimate in §3.1, which sets the 29-33 tok/s ceiling.
+6. **Strata's CPU lane on this host** (allowed since 2026-12-06): measure its time per expert for IQ2_XXS / IQ2_XS on the 9700X (the
+   0.39 ms estimate in §3.1, setting the 29-33 tok/s ceiling). Qwen Q2_0 CPU-lane throughput (32.3 GB/s alone, 21.8 GB/s alongside
+   4-chip pulls) was measured in B3-0 ([expert-tier-lab.md](expert-tier-lab.md) §4.3).
 7. **The NVMe's random 4 KiB read rate** for the Engram on path A (48 rows a token; at 20 tok/s about 1,000 reads a second).

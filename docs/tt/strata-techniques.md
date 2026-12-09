@@ -14,17 +14,21 @@ engine (`src/core`, `src/program`, `src/prefill`); the two share ideas, not code
 ## 0. The targets and the models, the facts used
 
 - **T2** (QuietBox 2): 4 Blackhole chips (2 p300c cards), 32 GB DRAM each (128 GB), an Ethernet ring between them. Each chip on PCIe Gen4
-  x4: a chip's Tensix cores read pinned host memory at **7.2 GB/s** (91% of the link; one chip measured; all four at once **not
-  measured**, `docs/tt/host-t2.md` E2). Host: Ryzen 7 9700X (8 cores, Zen 5), **249 GB RAM** as 4 x 64 GB DDR5 at 3,600 MT/s, two DIMMs a channel: 57.6 GB/s peak, ~40 GB/s
-  read with 14 processes (gdn's test, `strata-data/drafts/gdn/membw.*`, a lower bound); NVMe not measured. IOMMU translating (DMA-FQ):
-  pins of anonymous memory work (tried up to 1 GiB; the returned IOMMU addresses all below 4 GiB so far); a pin of a private file mapping
-  livelocked the kernel (`docs/incidents/2026-12-02.md`), so a host tier must be anonymous (or shared) memory the process wrote;
-  tt-metal's pinned-upload cache stays off in serving. Core 0 is the OS's and the server's: 7 cores (+ siblings) for the engine.
+  x4: a chip's Tensix cores read pinned anonymous host memory at **7.16-7.2 GB/s** (91% of the link), and all four chips at once reach
+  **28.65 GB/s** (measured in Q-L B0, `docs/tt/expert-tier-lab.md` §1; 1 core saturates each chip). Host: Ryzen 7 9700X (8 cores, Zen 5),
+  **249 GB RAM** as 4 x 64 GB DDR5 at 3,600 MT/s, two DIMMs a channel: 57.6 GB/s peak, ~40 GB/s read with 14 processes (lower bound) and
+  ~48 GB/s aggregate under concurrent 4-chip device pulls + Qwen Q2_0 CPU lane (B3-0, `docs/tt/expert-tier-lab.md` §4.3); NVMe not
+  measured. IOMMU translating (DMA-FQ): read-only pins of anonymous `MADV_HUGEPAGE` memory work up to **16 GiB a chip** and
+  **4 x 16 GiB (64 GiB total)** at once, including IOVAs above 4 GiB and across 4 GiB multiples, verified at **28.64 GB/s** with 0 AER
+  (Q-L §1.7, `docs/tt/expert-tier-lab.md` §1.7); a pin of a private file mapping livelocked the kernel (`docs/incidents/2026-12-02.md`),
+  so a host tier must be anonymous (or shared) memory the process wrote; tt-metal's pinned-upload cache stays off in serving. Core 0 is the
+  OS's and the server's: 7 cores (+ siblings) for the engine.
 - **T1:** one p150a, 32 GB DRAM, PCIe Gen5 x16 in a desktop with an RTX 5090 (`docs/phases.md`). Not brought up: its host read rate is
   predicted at ~57 GB/s from the two links measured so far (`docs/tt/host-t2.md`, "For T1"; a prediction), its RAM is not known.
 - **Qwen3.8-Flash-Next** (`CLAUDE.md` model facts): 48 layers (36 GDN, 12 QSA), 512 experts top-10 + shared, MTP layer. One expert is
   2,764,800 B in bfp4_b whatever the pack (the device re-encodes it): all experts 67.95 GB (69.36 GB with MTP). tt-lab's set is 70 GiB on
-  the device plus a 26.8 GiB n-gram (PLE) table in host RAM (lead, 2026-12-06). KV: 13 attention layers (12 + MTP) x 2,048 B a token in
+  the device plus a 26.82 GiB (28.8 GB) IQ4_NL n-gram (PLE) table loaded into resident anonymous RAM at open by Q-L A1 (`PleTableMemory`,
+  `docs/tt/lab-convert.md`). KV: 13 attention layers (12 + MTP) x 2,048 B a token in
   bf16 = 26.6 KB a token (7.0 GB a user at 262K); Strata's int8 KV is 13 x 1,056 B = 13.7 KB a token (3.6 GB at 262K). GDN state 113 MB a
   user (fp32).
 - **DeepSeek V4.1-Flash** (`docs/recon/2026-11-11-models.md:47-75`): 40 layers, hidden 5120, 384 experts top-6 + shared, intermediate
@@ -70,10 +74,11 @@ with prompt / suffix lookup under a cost-model controller (its worth depends on 
 (2) KV streaming and int8 KV, sharing the 32 GB with expert slots (elastic KV); (3) prompt-path expert streaming; (4) prefix reuse;
 (5) the n-gram rows (host RAM unknown); (6) MTP drafting. The Coder (§8) halves the expert tier.
 
-**DeepSeek on T2, ranked:** (1) profile, placement and swaps; (2) device pulls from pinned host memory; (3) the CPU lane, if the owner
-lifts the rule; (4) the RAM store; (5) Engram rows; (6) its KV formats, restore points and slots; (7) prompt-path expert streaming;
-(8) the faster mode; then lookahead, DSpark and the multi-device items. At a 70% hit rate a token reads ~72 cold experts, 1.4 GB in bfp4:
-~50 ms over four x4 links even if they add up (estimate), against ~10-15 ms of device work; so the cold path sets the speed.
+**DeepSeek on T2, ranked:** (1) profile, placement and swaps; (2) device pulls from pinned host memory; (3) the CPU lane (allowed since
+2026-12-06 where measurements choose it); (4) the RAM store; (5) Engram rows; (6) its KV formats, restore points and slots; (7) prompt-path
+expert streaming; (8) the faster mode; then lookahead, DSpark and the multi-device items. At a 70% hit rate a token reads ~72 cold experts,
+1.4 GB in bfp4: ~50 ms over four x4 links (28.65 GB/s measured in B0, `docs/tt/expert-tier-lab.md` §1; estimate), against ~10-15 ms of
+device work; so the cold path sets the speed.
 
 ## 2. Expert tiering
 
@@ -123,10 +128,12 @@ lifts the rule; (4) the RAM store; (5) Engram rows; (6) its KV formats, restore 
   IQ1_M 36 GB/s; Zen 4, 6 threads: IQ2_XXS 19.7; `src/dsv41/ds4_gg_cpu.cpp:189-192`), so the 9700X's 7-8 cores give ~19-26 GB/s, below
   the ~40 GB/s its DDR5 delivers. A 2.00-set expert averages 8.60 MB: ~0.39 ms on the CPU (IQ1 types slower). With 5,300-5,800 bfp4
   experts resident the shipped profile's in-sample hit rate is 0.64-0.675 (`strata-data/drafts/gdn/profile_hits.json`): 78-86 cold picks
-  a token, ~30-34 ms of CPU work (a ~29-33 tok/s ceiling), against 1.55-1.71 GB of bfp4 over PCIe, 54-59 ms if the four links add up and
-  216-238 ms on one. Per cold expert the CPU lane is ~1.8x four aggregated links and ~7x one. Both lanes together are capped by DDR5:
-  ~44 tok/s. Real hit rates will be lower than in-sample; the ceilings leave out the device step and the per-layer hand-offs. The mailbox
-  pattern itself (the device waits on a host flag, the host reads the routing) carries over either way.
+  a token, ~30-34 ms of CPU work (a ~29-33 tok/s ceiling), against 1.55-1.71 GB of bfp4 over PCIe, 54-60 ms across four links (28.65 GB/s
+  measured in B0, `docs/tt/expert-tier-lab.md` §1). Per cold expert the CPU lane is ~1.8x four aggregated links. Both lanes together are
+  capped by DDR5 (~44 tok/s estimate; confirmed in B3-0, `docs/tt/expert-tier-lab.md` §4.3: 4-chip pulls + Qwen Q2_0 CPU lane reached
+  ~48 GB/s total, cutting the CPU lane by 33% and pulls by 7-11%). Real hit rates will be lower than in-sample; the ceilings leave out the
+  device step and the per-layer hand-offs. The mailbox pattern itself (the device waits on a host flag, the host reads the routing) carries
+  over either way.
 
 ### 2.4 The PCIe stream lane (the device pulls)
 - **What:** some cold picks are read into pinned memory; a device fetch kernel polls host flags and pulls them into up to 16 staging
@@ -140,11 +147,12 @@ lifts the rule; (4) the RAM store; (5) Engram rows; (6) its KV formats, restore 
   with the IOMMU translating against 12.3 with `iommu=pt` (`DETAILS.md:1549`).
 - **Models:** both. **Engine needs:** device kernels that read pinned host memory without host involvement; staging slots (16 x blob);
   flags; per-expert cost timing.
-- **T2:** the native cold path. Tensix cores read pinned host memory at 7.2 GB/s a chip (measured, `host-t2.md`), in >= 4 KiB reads with
-  >= 2 cores (`docs/tt/host-read.md:35`). With the column split each cold expert's four quarters come over four links at once
-  (`docs/tt/moe-balance-plan.md` §9; the parked decode kernels, `docs/tt/decode-output-parked.md`). Open: how much host memory the chips
-  can map at once (pins tried to 1 GiB; IOMMU addresses below 4 GiB so far) — if small, a pinned staging ring that the host fills from the
-  RAM store (costing host memory bandwidth twice).
+- **T2:** the native cold path. Tensix cores read pinned anonymous host memory at **7.16 GB/s a chip and 28.65 GB/s across all four chips
+  at once** (measured in Q-L B0, `docs/tt/expert-tier-lab.md` §1; 1 core with >= 2 in-flight reads of >= 2 KiB saturates T2's Gen4 x4 link).
+  With tt-lab's TP4 expert split each cold expert's four quarters come over four links at once (measured quarter-expert fetch: 108-109 us
+  host wall across 4 chips, `docs/tt/expert-tier-lab.md` §1.7). Read-only anonymous `MADV_HUGEPAGE` pins were verified up to **4 x 16 GiB
+  (64 GiB total)** above 4 GiB IOVA at **28.64 GB/s** with 0 AER (§1.7), holding Qwen's full 68 GB host copy or DeepSeek Path B (16-33 GB)
+  without a staging ring; only full DeepSeek Path A (~190 GB) remains unmeasured.
 
 ### 2.5 The lane split by cost
 Covered in 2.3-2.4: per request, the cold picks are divided between the CPU, the PCIe stream and the disk by measured costs
@@ -178,7 +186,8 @@ a 2-bit on-device decode beside bfp4 streaming).
   under 1K tokens give some experts to the CPU (prompt -28 to -34% at 512 tokens, `:1049, 1514`).
 - **Numbers:** a V100 at 64 tokens wasted 7 GB of 84 read; a Radeon 8065S gained 9-12% (`ds4_model.cu:4675-4679`).
 - **T2:** a long chunk uses nearly every expert, so the cold set (~200 GB bfp4 or 88 GB 2-bit) crosses the links once a chunk: ~7 s or
-  ~3 s at 28.8 GB/s (estimate, if the four links add up). Big chunks amortize it; this caps prompt speed.
+  ~3 s at 28.65 GB/s (measured across four links in B0, `docs/tt/expert-tier-lab.md` §1; estimate). Big chunks amortize it; this caps
+  prompt speed.
 
 ### 2.9 "Faster" mode: top 5 of 6 experts
 - **What:** keep the router's top 5 and renormalise; the default at <= 16 GiB of device memory, integrated GPUs and RDNA4
@@ -197,8 +206,9 @@ a 2-bit on-device decode beside bfp4 streaming).
   cache serves ~82% (`src/ngram/ple_reader.cpp:33-40`); an SSD keep-alive stops 50-150 ms idle stalls (`include/strata/ngram/ple_reader.hpp:66-73`).
 - **Numbers:** ~255K rows/s through the Windows page cache (`ds4_model.cu:3425`); a warning under 15K rows/s (`DETAILS.md:1060`).
 - **Models:** both. **Engine needs:** host gather + a small upload a token; a device wait before the consuming layer.
-- **T2:** our PLE path already does this for Qwen (host gather, the token state's e row); Engram is 48 rows a token into two layers.
-  111 GB IQ4_NL fits RAM only if the cold experts use the 2-bit form; otherwise the SSD with Strata's row cache.
+- **T2:** our PLE path already does this for Qwen (host gather; in Q-L A1, `PleTableMemory` loads the 26.82 GiB IQ4_NL table into
+  resident anonymous RAM at open so cold page-cache reads cannot occur, `docs/tt/lab-convert.md`); Engram is 48 rows a token into two
+  layers. 111 GB IQ4_NL fits RAM only if the cold experts use the 2-bit form; otherwise the SSD with Strata's row cache.
 
 ## 4. KV and conversation state
 
@@ -269,8 +279,10 @@ a 2-bit on-device decode beside bfp4 streaming).
   plain decode. DFlash2 (a 5-layer block drafter, opt-in): +5-14% on greedy code and JSON (`docs/SPLIT_ENGINE.md:85`).
 - **Engine needs:** verify windows of 2-16 rows with one compiled program per size; the recurrent (GDN) state committed over the
   accepted rows only; per-size timing for the controller.
-- **Qwen on T2:** MTP K = 1 serves today. Deeper or lookup windows pay only where an extra row is cheap: ours costs 2.7-3.2 ms a row
-  (`docs/tt/decode-output-parked.md` §2), so lookup drafts pay only on long accepted runs (file rewrites); tt-lab's row cost decides.
+- **Qwen on T2:** the frozen tt-metal stack served MTP K = 1 (2.7-3.2 ms per extra row, `docs/tt/decode-output-parked.md` §2). Q-L
+  (`--backend lab`) passed gate A3 with **MTP-4** (233.2 / 268.8 / 228.9 tok/s at 1K / 4K / 32K, 11.40 / 11.83 / 12.10 ms per R = 5
+  round with dense HiFi2; `docs/tt/qwen-lab-precision.md`), and B3-0 measured tt-lab's verify at 9.24-9.83 ms for R = 5 against 6.34 ms
+  for R = 1 (`docs/tt/expert-tier-lab.md` §4.2, ~0.8 ms per extra verify row).
 - **DeepSeek on T2:** Strata's rule counts the pack's bytes (the 2.00 set's experts against ~110 GB: ~1.2x, so a GPU would load it), but
   on T2 the bytes that cross the links are bfp4 (305.8 GB, ~2.8x the room), so verify rows would read mostly cold experts. Low until
   the hit rate is high (the Coder, §8).
@@ -316,7 +328,8 @@ a 2-bit on-device decode beside bfp4 streaming).
 5. **KV over a host copy:** a device window of pages, on-device miss / CLOCK eviction, fills from pinned host memory, writers keeping the
    host copy current; async prefix staging in prefill (4.3).
 6. **Batching:** per-user state and KV pages, rows with mixed positions in one window (6.3).
-7. **The n-gram (PLE) rows** gathered on the host into the step's input (3; our engine and tt-lab do this today).
+7. **The n-gram (PLE) rows** gathered on the host into the step's input (3; Q-L A1 holds the 26.82 GiB IQ4_NL table in resident anonymous
+   RAM via `PleTableMemory`, `docs/tt/lab-convert.md`).
 
 **Qwen on T1, also:** 4-7, and
 8. **Expert slot tables** rewritable between steps; **async fills** of a 2.76 MB expert blob beside decode; **device pulls** of cold
@@ -363,9 +376,11 @@ How the variants move the ranking:
 ~118 MB state snapshot and restore over the 4 links; (3) KV page gather speed for the QSA selection with int8 pages.
 **Qwen on T1:** (4) T1's host read rate (Gen5 x16, predicted ~57 GB/s) and its RAM; (5) the hit rate of a 33% (full pack) or 65-70%
 (Coder) resident set from routing traces (CPU).
-**DeepSeek on T2:** (6) four chips reading host memory at once: do the x4 links add up to ~29 GB/s; (7) how much pinned host memory the
-chips can map (pins tried only to 1 GiB; IOMMU addresses below 4 GiB so far); (8) the hit rate of a 35% (full) or 70% (Coder) resident
-set; (9) Strata's CPU lane per expert on this host (allowed since 2026-12-06; DDR5 measured ~40 GB/s, so the dot rate
-limits); (10) NVMe
+**DeepSeek on T2:** (6) *measured in Q-L B0 (`docs/tt/expert-tier-lab.md` §1):* all four x4 links add up to **28.65 GB/s** (7.16 GB/s a
+chip); (7) *measured to 64 GiB in Q-L §1.7 (`docs/tt/expert-tier-lab.md` §1.7):* **4 x 16 GiB** read-only anonymous pins verified above
+4 GiB IOVA at **28.64 GB/s**, 0 AER (190 GB for full Path A still open); (8) the hit rate of a 35% (full) or 70% (Coder) resident set;
+(9) Strata's CPU lane per expert on this host (allowed since 2026-12-06; B3-0 measured Qwen Q2_0 CPU lane at 32.3 GB/s alone and
+21.8 GB/s alongside 4-chip pulls at ~48 GB/s aggregate DDR5, `docs/tt/expert-tier-lab.md` §4.3; DeepSeek IQ2_XXS/IQ2_XS rate still
+open); (10) NVMe
 random reads for Engram rows (Strata warns under 15K rows/s); (11) whether a 2-bit host form can be decoded on Blackhole fast enough
 to halve the link bytes.

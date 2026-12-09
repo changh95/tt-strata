@@ -830,3 +830,22 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
     - Stop line (1,578 / 4,825 / 5,692 prompt, 170 output): passed at every length. Within 5% of own weights: passed at every length.
   - **tt-metal back (`pg-config.txt`):** `engine_smoke start,bitexact,quit` ok after `tt-smi -r`, 13/13 replay.
 - **Next (Stage 1):** commit B1 (`b1-slot-tables.diff` rebased on HEAD), land Stage 1 fixes (`arm_shard0_reset_on_close`, IQ2_XS/IQ3_XXS/IQ3_S dequant, protocol `top_k` & lab penalty parity, `make_run_config.py --backend lab`), and run A4 (`queue258`) to switch `pg-config.txt` to `--backend lab`.
+
+## 2026-12-09: Q-L B1 committed, gate A4 PASSES (`queue258`), and `pg-config.txt` switched to `--backend lab`
+
+- **Landed on `main` (Stage 1):**
+  - `a1972ae7`: Q-L B1 per-layer expert slot tables across `decode`, `batch_mtp`, and `prefill` (`batch_mtp` serving `161,048 / 162,816 B`, 1,768 B free; `core-test` `expert slots: pass`).
+  - `de6de903`: `arm_shard0_reset_on_close()` on silicon in `TtQb2Session::open()` + `IQ2_XS`, `IQ3_XXS`, `IQ3_S` in `tt/tools/dequant.py` (16/16 pass).
+  - `c04fde68`: move `TOP_K_MAX = 32` clamp from `engine_protocol.py` into `engine_demo.py`; forward non-neutral penalties in `engine_lab.py` (unblocking `qwen4exp` instruct defaults `presence_penalty=1.5` and Gate G9); 6 unmodified `serve/server.py` + `fake_strata_lab.so` E2E tests (114/114 pass).
+  - `f5d0d0f7`, `4632d4cb`: `tt/serve/make_run_config.py --backend lab` (19/19 pass).
+- **Gate A4 (`queue258`, `probes/p1/ql/a4/`, library `build/qla4-lab` `3baf9d48`, `VERDICT A4: PASS`, 0 AER, peak 63.2 C, 0 trips):**
+  - **Full `engine_smoke` (131K):** all 10 phases (`start` 52.1 s, `READY 131072 stop`, 13/13 replay, `greedy`/`repeat`/`records`/`bitexact` 96/96, `sampled`, `stop` 0.10 s, `errors`, 32K `long` 12,641 tok/s + cancel 0.33 s, `quit` chips free 0.0 s) + B1 slot read-back **4,704 / 4,704**; separate `sigterm` exit 0 in 0.51 s.
+  - **Gate G9 (`server_e2e`):** `serve` (greedy + SSE + `qwen4exp` default `presence_penalty=1.5` HTTP 200 "Paris"), `kill -9` (0.6 s graceful close, no deadline fire), `idle` (`--idle-unload 20`, unload + 45.2 s reload) all PASS.
+  - **Speed (131K config, 1,350 MHz, 2 runs each, 256 greedy tokens; `< 0.2%` delta from B1):**
+    - 1K: **8,026** prompt / **232.8** output tok/s (41.2% acc, 11.41 ms/rnd);
+    - 4K: **14,114** prompt / **268.4** output tok/s (53.9% acc, 11.85 ms/rnd);
+    - 32K: **12,364** prompt / **228.5** output tok/s (44.7% acc, 12.11 ms/rnd);
+    - 128K: **10,773** prompt / **227.7** output tok/s (47.7% acc, 12.79 ms/rnd, 11.8–12.0 s TTFT).
+  - **262K smoke:** `READY 262144 stop` in 44.9 s (24,193 MiB/chip <= 31.0 GiB), 13/13 replay, 3/3 bitexact, 16K prefill 13,467 tok/s + cancel 0.33 s, quit ok.
+- **Serving switched:** `probes/p1/pg-config.txt` flipped atomically to `run-configs/t2-qwen-pack-lab-bm-mtp4-bf16rtr-bfp8sh-hifi2.json` (backup at `pg-config.txt.pre-lab`). Results published in `docs/tt/qwen-lab-results.md` and precision study folded into `docs/tt/qwen-lab-precision.md`.
+- **Next (Stage 2 / Phase B):** B1b runtime `E`/`K`, B2 host expert tier + device pulls + Strata policies (incl. P2P+pull check), B3 CPU expert lane, B4 Coder 256-expert pack.

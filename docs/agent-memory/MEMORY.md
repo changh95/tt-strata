@@ -1,5 +1,5 @@
-- [Owner preferences](owner-preferences.md) — Korean chat, English artifacts; targets QB2 + p150; goal = engine runs (not model quality); push policy (private repo only)
-- [Project state](project-state.md) — M1 done on the Galaxy and (2026-12-02) on T2 QuietBox 2; Stage E done; pinned uploads must stay off; focus now = Qwen speed on T2 (beat one RTX card), DeepSeek later
-- [Model scope and weights](model-scope.md) — Qwen3.8-Flash-Next now, DeepSeek V4.1-Flash later; packs vs original checkpoint
+- [Owner preferences](owner-preferences.md) — Korean chat, English artifacts; targets QB2 + p150; goal = engine runs (not model quality); tt-lab base adopted (2026-12-07), CPU expert compute & batch > 1 allowed (2026-12-06); push policy (private repo only)
+- [Project state](project-state.md) — M1 & P1 closed on T2; milestone Q-L on tt-lab base: Phase A (A0-A4) PASS & `--backend lab` now serving (MTP-4 + dense HiFi2 + B1 slot tables: Ref A' 11 hard, G7 49/50, 8.0-14.1K prompt / 228-268 tok/s output at 1K-128K, 262K smoke & G9 E2E PASS), B0 28.65 GB/s 4-chip pull, 4x16 GiB pins; Phase B/C and DeepSeek next
+- [Model scope and weights](model-scope.md) — Qwen3.8-Flash-Next now, DeepSeek V4.1-Flash later; Strata packs (incl. expert-pruned Coders) vs original checkpoint
 - [Recon facts](recon-facts.md) — how Strata launches an engine, upstream demo location, IOMMU / pinning, speed baseline
-- [Hosts](hosts.md) — Galaxy over; T2 single-tenant (no lease, agent may `tt-smi -r`, core 0 kept free); T1 not yet brought up
+- [Hosts](hosts.md) — Galaxy over; T2 single-tenant (no lease, agent may `tt-smi -r` and must reset between tt-lab and tt-metal, core 0 kept free); T1 not yet brought up
