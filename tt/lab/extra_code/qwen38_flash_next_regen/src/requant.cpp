@@ -325,6 +325,39 @@ const TtqRecord &TtqFile::require(std::string_view name) const {
     return *rec;
 }
 
+void TtqFile::drop_cache() const {
+    if (bytes_ && size_ > 0u) {
+        (void)madvise(const_cast<std::byte *>(bytes_), size_, MADV_DONTNEED);
+    }
+    if (fd_ >= 0) {
+        (void)posix_fadvise(fd_, 0, 0, POSIX_FADV_DONTNEED);
+    }
+}
+
+void TtqFile::drop_record_cache(const TtqRecord &record) const {
+    if (!bytes_ || fd_ < 0 || record.size == 0u || record.offset >= size_) {
+        return;
+    }
+    constexpr uint64_t kPage = 4096u;
+    const uint64_t lo = record.offset & ~(kPage - 1u);
+    const uint64_t end = std::min<uint64_t>(uint64_t(size_), record.offset + record.size);
+    const uint64_t hi = end & ~(kPage - 1u); // floor to page boundary so adjacent tensors stay intact
+    if (hi <= lo) {
+        return;
+    }
+    const size_t len = size_t(hi - lo);
+    (void)madvise(const_cast<std::byte *>(bytes_ + lo), len, MADV_DONTNEED);
+    (void)posix_fadvise(fd_, off_t(lo), off_t(len), POSIX_FADV_DONTNEED);
+}
+
+void TtqFile::willneed_record(const TtqRecord &record) const {
+    if (fd_ < 0 || record.size == 0u || record.offset >= size_) {
+        return;
+    }
+    const size_t len = size_t(std::min<uint64_t>(record.size, uint64_t(size_) - record.offset));
+    (void)posix_fadvise(fd_, off_t(record.offset), off_t(len), POSIX_FADV_WILLNEED);
+}
+
 uint16_t fp32_to_bf16(float value) {
     uint32_t bits = std::bit_cast<uint32_t>(value);
     const uint32_t lsb = (bits >> 16) & 1;

@@ -4297,7 +4297,44 @@ long qb2_smaps_thp_kib(const void *va) {
     return kib;
 }
 
-uint8_t *qb2_alloc_aligned_2m(size_t mapped_bytes) {
+// Free >= 2 MiB (order 9 + order 10) contiguous buddy blocks in Normal zone from /proc/buddyinfo.
+// Under defrag=[madvise], requesting MADV_HUGEPAGE beyond available order-9/10 blocks triggers synchronous
+// direct compaction across threads and can trip systemd-oomd (>50% PSI for >20s); fall back to 4 KiB pages
+// when contiguous huge-page supply is below the arena's need + headroom (identical 7.16 GB/s streaming in B0).
+uint64_t qb2_buddy_huge_bytes() {
+    std::FILE *f = std::fopen("/proc/buddyinfo", "r");
+    if (!f) {
+        return 0u;
+    }
+    char line[512];
+    uint64_t total_2m = 0u;
+    while (std::fgets(line, sizeof(line), f)) {
+        const char *p = std::strstr(line, "Normal");
+        if (!p) {
+            continue;
+        }
+        p += 6;
+        unsigned long ord[11]{};
+        int n = 0;
+        while (n < 11) {
+            while (*p == ' ' || *p == '\t') ++p;
+            if (*p < '0' || *p > '9') break;
+            char *end = nullptr;
+            ord[n++] = std::strtoul(p, &end, 10);
+            p = end;
+        }
+        if (n >= 10) {
+            total_2m += uint64_t(ord[9]);
+        }
+        if (n >= 11) {
+            total_2m += uint64_t(ord[10]) * 2u;
+        }
+    }
+    std::fclose(f);
+    return total_2m << 21; // * 2 MiB
+}
+
+uint8_t *qb2_alloc_aligned_2m(size_t mapped_bytes, uint64_t reserve_bytes) {
     const size_t raw_bytes = mapped_bytes + qb2_host_pin_align;
     void *raw = mmap(nullptr, raw_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (raw == MAP_FAILED) {
@@ -4313,7 +4350,13 @@ uint8_t *qb2_alloc_aligned_2m(size_t mapped_bytes) {
         munmap((void *)(base + mapped_bytes), lo + raw_bytes - base - mapped_bytes);
     }
     auto *va = (uint8_t *)base;
-    (void)madvise(va, mapped_bytes, MADV_HUGEPAGE);
+    const uint64_t huge_avail = qb2_buddy_huge_bytes();
+    const uint64_t need_huge = std::max<uint64_t>(uint64_t(mapped_bytes), reserve_bytes) + (8ull << 30);
+    if (huge_avail >= need_huge) {
+        (void)madvise(va, mapped_bytes, MADV_HUGEPAGE);
+    } else {
+        (void)madvise(va, mapped_bytes, MADV_NOHUGEPAGE);
+    }
     if (madvise(va, mapped_bytes, MADV_DONTFORK) != 0) {
         const int err = errno;
         munmap(va, mapped_bytes);
@@ -4350,7 +4393,7 @@ PinnedHostArena TtQb2Session::alloc_host_arena(size_t r, size_t bytes, size_t to
     arena.chip_r = r;
     arena.requested_bytes = bytes;
     arena.mapped_bytes = mapped_bytes;
-    arena.va = qb2_alloc_aligned_2m(mapped_bytes);
+    arena.va = qb2_alloc_aligned_2m(mapped_bytes, reserve_bytes);
     {
         std::lock_guard<std::mutex> lk(impl_->pin_mu);
         impl_->active_pins.push_back({chip_id, arena.va, arena.mapped_bytes, false});

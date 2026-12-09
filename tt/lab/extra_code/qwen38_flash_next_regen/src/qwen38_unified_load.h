@@ -362,8 +362,16 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
         pl.state_slot_stride = bl.state_slot_stride;
         pl.aux_slot_stride = bl.aux_slot_stride;
         UniMoeSlots us = moe_slots(l);
+        if (bp.host_tier && l + 1u < cfg.max_layers) {
+            const std::string npfx = "model.language_model.layers." + std::to_string(l + 1u) + ".";
+            if (const TtqRecord *r1 = ttq.find(npfx + "mlp.experts.gate_up_proj")) ttq.willneed_record(*r1);
+            if (const TtqRecord *r2 = ttq.find(npfx + "mlp.experts.down_proj")) ttq.willneed_record(*r2);
+        }
         upload_uni_moe(rt, ttq, pfx, cfg.router_wfmt, cfg.sh_wfmt, true, bl, pl, us);
         moe_verified(us);
+    }
+    if (bp.host_tier) {
+        ttq.drop_cache();
     }
 
     // 4. Layer 48 MTP (shared single copy between Track 2/4 draft AND Track 3 MTP prefill!)

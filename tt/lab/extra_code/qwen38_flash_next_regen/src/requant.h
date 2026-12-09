@@ -81,6 +81,10 @@ class TtqFile {
     const std::byte *data(const TtqRecord &record) const {
         return bytes_ + record.offset;
     }
+    // Q-L B2: bounded page-cache control so 63.28 GiB MADV_HUGEPAGE host arena loads with ~0 compaction / PSI.
+    void drop_cache() const;
+    void drop_record_cache(const TtqRecord &record) const;
+    void willneed_record(const TtqRecord &record) const;
 
   private:
     int fd_ = -1;

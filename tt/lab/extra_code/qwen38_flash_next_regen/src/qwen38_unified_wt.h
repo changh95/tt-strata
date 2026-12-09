@@ -247,8 +247,10 @@ inline void upload_uni_moe(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, const s
     const auto *rsg = (const uint8_t *)ttq.data(ttq.require(pfx + "mlp.shared_expert.gate_proj.weight"));
     const auto *rsu = (const uint8_t *)ttq.data(ttq.require(pfx + "mlp.shared_expert.up_proj.weight"));
     const auto *rsd = (const uint8_t *)ttq.data(ttq.require(pfx + "mlp.shared_expert.down_proj.weight"));
-    const auto *egu = (const uint8_t *)ttq.data(ttq.require(pfx + "mlp.experts.gate_up_proj"));
-    const auto *edn = (const uint8_t *)ttq.data(ttq.require(pfx + "mlp.experts.down_proj"));
+    const TtqRecord &egu_rec = ttq.require(pfx + "mlp.experts.gate_up_proj");
+    const TtqRecord &edn_rec = ttq.require(pfx + "mlp.experts.down_proj");
+    const auto *egu = (const uint8_t *)ttq.data(egu_rec);
+    const auto *edn = (const uint8_t *)ttq.data(edn_rec);
 
     // 1. Router (bfp8 default or bf16)
     if (router_wfmt != TT_Q38_WFMT_BFP8 && router_wfmt != TT_Q38_WFMT_BF16) {
@@ -384,6 +386,10 @@ inline void upload_uni_moe(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, const s
             q38slots::fill_host_expert_quarter(slots.host_lay, TT_Q38_NUM_EXPERTS, egu, edn, uint32_t(nc), 0u, dn_raw,
                                                slots.host_arena_layer[0]);
         }
+        // Evict this layer's ~1.35 GiB .ttq expert tensors from page cache immediately so cgroup memory stays
+        // bounded (~95 GiB vs 249 GiB) and avoids synchronous THP compaction / systemd-oomd PSI stalls.
+        ttq.drop_record_cache(egu_rec);
+        ttq.drop_record_cache(edn_rec);
     }
 
     // Choose up to 3 distinct resident experts for sampled read-back verification (skipping MISS entries).

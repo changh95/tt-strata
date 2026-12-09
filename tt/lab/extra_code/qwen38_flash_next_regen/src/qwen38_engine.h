@@ -15,6 +15,7 @@
 #include <cstring>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -76,11 +77,29 @@ class UnifiedEngine {
 
     void load(const ServeOpts &opts, const q38uni::FirmwareBlobs &blobs) {
         opts_ = opts;
-        // tt-strata: the .ttq into the page cache ahead of the uploads, alongside the PLE table's copy (strata_ttq_readahead.h)
-        q38uni::TtqReadAhead ttq_ahead(opts.model_dir + "/model-bfp4e-bfp8d-mtp.ttq", &q38uni::g_load_abort);
+        q38slots::HostTierOpts hto = q38slots::host_tier_opts_from_env();
+        if (opts.expert_budget_pct > 0u) hto.budget_pct = opts.expert_budget_pct;
+        if (opts.expert_spares > 0u) hto.spares = opts.expert_spares;
+        if (opts.adapt_every == 0xFFFFFFFFu) hto.adapt_every = 0u;
+        else if (opts.adapt_every > 0u) hto.adapt_every = opts.adapt_every;
+        if (opts.adapt_swaps > 0u) hto.adapt_swaps = opts.adapt_swaps;
+        if (!opts.expert_profile_path.empty()) hto.profile_path = opts.expert_profile_path;
+        if (hto.p2p_pull_stress) opts_.bm_flags |= TT_BM_FLAG_P2P_PULL_STRESS;
+
+        // tt-strata: for 100%-resident loads, stream the whole .ttq into page cache ahead of uploads. For budgeted
+        // host-tier loads (which allocate 63.28 GiB MADV_HUGEPAGE anon RAM), drop any stale .ttq page cache upfront
+        // and use bounded 1-layer sliding WILLNEED + per-layer DONTNEED to prevent THP compaction / systemd-oomd PSI.
+        std::unique_ptr<q38uni::TtqReadAhead> ttq_ahead;
+        const std::string ttq_path = opts.model_dir + "/model-bfp4e-bfp8d-mtp.ttq";
+        if (!hto.enabled()) {
+            ttq_ahead = std::make_unique<q38uni::TtqReadAhead>(ttq_path, &q38uni::g_load_abort);
+        }
+        TtqFile ttq(ttq_path.c_str());
+        if (hto.enabled()) {
+            ttq.drop_cache();
+        }
         tokenizer.load(opts.model_dir + "/tokenizer.json");
         fast_ple_.open_table(opts.model_dir + "/ple-table.bin", 16u);
-        TtqFile ttq((opts.model_dir + "/model-bfp4e-bfp8d-mtp.ttq").c_str());
 
         const std::string vis_path = opts.model_dir + "/vision-bfp8.ttq";
         const bool vis_exists = std::filesystem::exists(vis_path);
@@ -93,15 +112,6 @@ class UnifiedEngine {
         }
 
         const auto t0 = std::chrono::steady_clock::now();
-        q38slots::HostTierOpts hto = q38slots::host_tier_opts_from_env();
-        if (opts.expert_budget_pct > 0u) hto.budget_pct = opts.expert_budget_pct;
-        if (opts.expert_spares > 0u) hto.spares = opts.expert_spares;
-        if (opts.adapt_every == 0xFFFFFFFFu) hto.adapt_every = 0u;
-        else if (opts.adapt_every > 0u) hto.adapt_every = opts.adapt_every;
-        if (opts.adapt_swaps > 0u) hto.adapt_swaps = opts.adapt_swaps;
-        if (!opts.expert_profile_path.empty()) hto.profile_path = opts.expert_profile_path;
-        if (hto.p2p_pull_stress) opts_.bm_flags |= TT_BM_FLAG_P2P_PULL_STRESS;
-
         rt_.open(opts.backend, opts.sim_path, 4u, blobs);
         rt_.set_extra_flags(opts_.bm_flags, opts_.dec_flags);
 
@@ -126,7 +136,7 @@ class UnifiedEngine {
             rlog_buf_.assign(TT_Q38_RLOG_TOTAL_BYTES, 0u);
             pf_hist_buf_.assign(size_t(TT_Q38_RLOG_LAYERS) * TT_Q38_SLOT_ROW_ENTRIES, 0u);
         }
-        ttq_ahead_s_ = ttq_ahead.finished() ? ttq_ahead.seconds() : -1.0;
+        ttq_ahead_s_ = (ttq_ahead && ttq_ahead->finished()) ? ttq_ahead->seconds() : -1.0;
         if (want_vis) {
             vis_.load(rt_, vis_path);
             md_.budget.vision_mb = vis_.dram_mb;
