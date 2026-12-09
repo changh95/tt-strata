@@ -849,3 +849,20 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
   - **262K smoke:** `READY 262144 stop` in 44.9 s (24,193 MiB/chip <= 31.0 GiB), 13/13 replay, 3/3 bitexact, 16K prefill 13,467 tok/s + cancel 0.33 s, quit ok.
 - **Serving switched:** `probes/p1/pg-config.txt` flipped atomically to `run-configs/t2-qwen-pack-lab-bm-mtp4-bf16rtr-bfp8sh-hifi2.json` (backup at `pg-config.txt.pre-lab`). Results published in `docs/tt/qwen-lab-results.md` and precision study folded into `docs/tt/qwen-lab-precision.md`.
 - **Next (Stage 2 / Phase B):** B1b runtime `E`/`K`, B2 host expert tier + device pulls + Strata policies (incl. P2P+pull check), B3 CPU expert lane, B4 Coder 256-expert pack.
+
+## 2026-12-09: Q-L B2 PASSES (`queue260`) — pinned host expert tier, direct-to-L1 device pulls, STRP + LFU-decay swaps, and B0 P2P+pull verification
+
+- **Landed on `main` (`ff19b610`, `6a2b297c`, `dce47536`, `80070286`):**
+  - `TtQb2Session` anonymous 2 MiB-aligned `MADV_DONTFORK` read-only host arena pinning (`16,200 MiB/chip`, `63.28 GiB` total for 48 backbone layers; MTP L48 stays 100% resident in GDDR6; `MemAvailable >= total + 64 GiB` guard; `hold_all_brisc()` + 10 ms PCIe drain + `UNPIN_PAGES` before fd close).
+  - Direct-to-L1 (`W_STAGE` / `W_PREFETCH` / `w_ring`) 64-bit PCIe pulls (`noc_read_pcie_async`, 4 GiB IOVA crossing safe, `NOC_TARG_ADDR_MID = 0` restore) across `decode`, `batch_mtp`, and `prefill` using `(TT_Q38_SLOT_MISS | e)` encoding (0 extra DRAM staging, 0 extra barriers; `batch_mtp.elf` `162,456 / 162,816 B`, `batch_mtp_test.elf` `162,332 / 162,816 B`).
+  - Chip 0 compact routing log (`dec`/`bm`) + prefill histogram (`pf`), Strata `STRP v1` reader + LFU-decay 2-generation swap engine (`HostExpertTier`, per-generation `dram_dirty_[2]` ping-pong sync, 4-chip parallel BAR4 WC writes at `~0.135 ms/swap`), C API (`strata_lab_get_tier_stats`), CLI flags (`--lab-expert-budget`, `--lab-expert-profile`, `--lab-expert-spares`, `--lab-adapt-every`, `--lab-adapt-swaps`), and bounded `.ttq` page-cache streaming + `/proc/buddyinfo` THP guard fixing `queue259`'s `systemd-oomd` compaction PSI stall.
+- **Gate `queue260` (`probes/p1/ql/b2-r2/`, `HEAD 80070286`, `VERDICT B2: PASS`, peak 61.7 C, 0 trips, 0 AER, 0 IOMMU faults, `PSI avg10=0.00`, `MemAvailable` reclaimed after every step):**
+  - **B0 P2P+pull check (4K x 2, 256 greedy tokens):** `P2P-0` (`247.3 / 288.4 tok/s`, P2P `0.198 ms/rnd`) == `P2P-1` (nonstop 7.16 GB/s/chip pull stress on helper 55, `205.8 / 239.8 tok/s`, P2P `0.263 ms/rnd`) == `P2P-2` (38% real misses, `90.1 / 99.0 tok/s`, P2P `0.210 ms/rnd`) — **256/256 bit-identical**, 0 AER.
+  - **13-record bit-equality:** `100%`, `75%`, `50%`, and `38%` (with `TT_Q38_VERIFY_SWAPS=1`: **1,445,856** full slot-piece read-backs, 0 mismatches) all **13/13** bit-identical to A4; Track 1 (`--lab-mtp 0`) `50% == 100%` **13/13**.
+  - **Speed & hit-rate curve (`1K / 4K / 32K`, 256 greedy tokens, all 6/6 bit-identical, `ple_resident=anon`):**
+    - `100%` (`22,949 MiB/chip`): `8,029 / 232.2`, `14,142 / 267.8`, `12,387 / 228.1` (`< 0.2%` vs A4);
+    - `75%` (`19,026 MiB/chip`, **-15.3 GiB** cluster GDDR6): `2,948 / 192.6`, `6,143 / 220.5`, `5,700 / 166.4` (**97.13%** pick hit rate);
+    - `50%` (`14,976 MiB/chip`, **-31.1 GiB** cluster GDDR6): `1,348 / 127.0`, `3,210 / 137.9`, `3,116 / 96.9` (**85.09%** pick hit rate);
+    - `38%` LFU (`13,046 MiB/chip`, **-38.7 GiB** cluster GDDR6): `1,007 / 88.9`, `2,429 / 99.0`, `2,408 / 73.1` (**71.08%** pick hit rate) vs `38%` static 4K `2,278 / 79.0` (61.22% hit rate -> **+25.3%** output lift from LFU-decay!).
+  - Serving smoke on `pg-config.txt` after `tt-smi -r`: PASS. Results recorded in `docs/tt/expert-tier-lab.md` §1.8 and §2.
+- **Next (Stage 2 continued):** B1b runtime `E`/`K` (`64..512` mult. of 64, `K = 1..10`) -> B3 Zen 5 AVX-512 CPU expert lane -> B4 Coder 256-expert pack / IQ3_S.

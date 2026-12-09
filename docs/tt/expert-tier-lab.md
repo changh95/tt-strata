@@ -185,6 +185,88 @@ read-only as one pin a chip: 1 GiB, 4 GiB and 16 GiB on one chip, then 16 GiB on
   one chip alone 109-113 us. That is §1.5's 97 us estimate plus the host's post-and-poll (about 12 us). A whole Qwen expert a chip:
   0.40 ms (6.9 GB/s), 27.1-27.8 GB/s over four chips.
 
+### 1.8 Pulls beside `batch_mtp` PCIe P2P all-gathers (measured, queue260, 2026-12-09)
+
+Closed §1.6's deferred B0 check inside the serving `batch_mtp` image (`6a2b297c`, `dce47536`, `80070286`; `probes/p1/ql/b2-r2/`).
+`BmStatus.stage_cycles[5]` records cumulative cycles spent in `bm_p2p_ag_root` and `bm_p2p_gr_ctrl_ng1`, and opt-in
+`TT_BM_FLAG_P2P_PULL_STRESS` (bit 18, enabled by `TT_Q38_P2P_PULL_STRESS=1`) has helper 55 (non-GR32 owner, unused trace L1) hold
+4 x 16 KiB PCIe NoC reads continuously in flight during every `wait_round()`, saturating the downstream Gen4 x4 link on all 4 chips
+concurrently with every P2P round.
+
+Measured on 4K code-review prompts (2 reps, 256 greedy tokens, MTP-4, A4 format/HiFi2 flags, 1,350 MHz):
+
+| case | output tok/s (rep 0 / rep 1) | avg P2P AG (`stage_cycles[5]`) | tokens vs control | AER / IOMMU |
+| --- | ---: | ---: | :---: | :---: |
+| `P2P-0` (100% resident control, no pulls) | 247.25 / 288.39 | 0.198 ms/rnd | ref | 0 / 0 |
+| `P2P-1` (100% + nonstop 7.16 GB/s/chip pull stress) | 205.80 / 239.77 | 0.263 ms/rnd (`+0.065 ms`) | **256/256 bit-identical (2/2)** | 0 / 0 |
+| `P2P-2` (38% budget, real Direct-to-L1 misses + swaps) | 90.14 / 99.04 | 0.210 ms/rnd (`+0.012 ms`) | **256/256 bit-identical (2/2)** | 0 / 0 |
+
+- Pulls beside PCIe P2P all-gathers produce bit-identical tokens with 0 AER and 0 IOMMU faults. Even worst-case 28.6 GB/s continuous
+  pull saturation adds only `+0.065 ms/round` to P2P all-gathers; under real 38% B2 misses P2P overhead is `+0.012 ms/round`.
+
+## 2. Host expert tier: direct-to-L1 pulls and Strata policies (B2; measured, queue260, 2026-12-09)
+
+### 2.1 Architecture (`ff19b610`, `6a2b297c`, `dce47536`, `80070286`)
+
+- **Host arena (`TtQb2Session::alloc_host_arena` / `pin_host_arena_ro` / `seal_host_ro`):**
+  - 48 backbone layers stored expert-major per chip (`691,200 B` per TP4 expert quarter = `16,200 MiB = 15.82 GiB/chip`, `63.28 GiB`
+    across 4 chips, strictly inside §1.7's `4 x 16 GiB` envelope). MTP Layer 48 stays 100% resident in GDDR6 (`337.5 MiB/chip`).
+  - Anonymous 2 MiB-aligned `MAP_PRIVATE | MAP_ANONYMOUS` + `MADV_DONTFORK`, pre-dirtied before `TENSTORRENT_PIN_PAGES_READ_ONLY`
+    into the 58-bit direct PCIe window (0 iATU used), `mprotect(PROT_READ)` after fill, `MemAvailable >= total + 64 GiB` guard,
+    and `hold_all_brisc()` + 10 ms PCIe drain + `UNPIN_PAGES` before fd close in `TtQb2Session::close()`.
+  - Bounded `.ttq` page cache (`TtqFile::drop_cache` upfront, 1-layer sliding `WILLNEED` + per-layer `drop_record_cache`) plus a
+    `/proc/buddyinfo` order-9/10 guard on `MADV_HUGEPAGE` keep memory PSI at `0.00%` (avoiding `systemd-oomd` compaction stalls
+    observed in `queue259` when 136 GiB of active `.ttq` page cache collided with 63.28 GiB of synchronous THP allocation).
+- **Direct-to-L1 device pulls (zero DRAM staging):**
+  - `q38_slot_of(row, e)` preserves `(TT_Q38_SLOT_MISS | e)` in the existing `uint16_t` / `uint32_t` slot fields across `decode`,
+    `batch_mtp`, and `prefill` (0 struct growth, 0 extra GDDR6 staging capacity, 0 extra barriers).
+  - On a miss, `noc_read_pcie_async` pulls directly into `W_STAGE` / `W_PREFETCH` / `w_ring` in `<= 16 KiB` chunks with per-chunk
+    `NOC_TARG_ADDR_MID` update for 4 GiB IOVA crossings and mandatory `NOC_TARG_ADDR_MID = 0` restore after `NOC_CMD_CTRL == 0`.
+  - Serving `batch_mtp.elf` sits at `162,456 / 162,816 B` (360 B free, bss 700 B); `batch_mtp_test.elf` compiles out host pulls
+    under `TT_BM_WITH_TEST_OPS` (`162,332 / 162,816 B`, 484 B free).
+- **Strata STRP v1 + LFU-decay 2-generation swaps (`qwen38_host_tier.h`):**
+  - Initial hot placement reads Strata's binary `STRP v1` profile (`data/expert-profile.bin`, 48 x 512).
+  - Chip 0 Root exports a compact per-layer routing log (`(cnt << 10) | (was_miss << 9) | eid`, 6 KB at `R <= 5`) to DRAM ch 0 during
+    `r_swi` (`dec`/`bm`), and exports `tot_cnt[512]` (48 KB) in `pf` for one post-prefill settle pass.
+  - Between steps, `HostExpertTier` runs Strata's LFU-decay rule (`adapt_every = 4`, `decay = 0.7`, `u >= 2.0`, `gain >= 1.5`, up to
+    `adapt_swaps = 96`, bounded by `4` spares/layer), writes swapped experts across 4 chips in parallel via BAR4 WC (`~0.135 ms/swap`),
+    maintains per-generation DRAM dirty tracking (`dram_dirty_[2]`) so ping-pong generations never serve stale rows, fences with
+    read-backs (or full byte-for-byte read-back under `TT_Q38_VERIFY_SWAPS=1`), and flips `expert_gen` cleanly across image switches.
+- **C API & CLI:** extended `strata_lab_opts` (backward-compatible with 20 B / 24 B callers), added `strata_lab_get_tier_stats`,
+  and exposed `--lab-expert-budget`, `--lab-expert-profile`, `--lab-expert-spares`, `--lab-adapt-every`, `--lab-adapt-swaps`.
+
+### 2.2 Gate `queue260` results (measured, `HEAD 80070286`, `probes/p1/ql/b2-r2/`)
+
+All 15 device steps passed (`VERDICT B2: PASS`): peak chip temperature **61.7 C** (`< 85 C`), 0 thermal trips, **0 AER**,
+**0 IOMMU faults**, `PSI avg10 = 0.00`, `MemAvailable` cleanly reclaimed after every step, `ple_resident = anon` on every run.
+Once `.ttq` page cache cleared, all 4 chips pinned 100% 2 MiB THPs (`thp_min = 16,200 MiB`, `pin_max = 7.4–22.8 ms`).
+
+**13-record bit-equality sweep (greedy acceptance prompts, 96/97 tokens):**
+- MTP-4: `100%` (`22,949 MiB/chip`), `75%` (`19,026 MiB/chip`), `50%` (`14,976 MiB/chip`), and `38%` (`13,046 MiB/chip`, with
+  `TT_Q38_VERIFY_SWAPS=1`: **1,445,856** full slot-piece read-backs, 0 mismatches, 15,061 swaps) all matched A4 checked records
+  **13/13 bit-identical**.
+- Track 1 (`--lab-mtp 0`): `50%` (`14,392 MiB/chip`, 16,245 swaps) matched `100%` (`22,365 MiB/chip`) **13/13 bit-identical**.
+
+**Speed and hit-rate curve (`speed-prompts-code-review.jsonl`, 2 reps/length, 256 greedy tokens, MTP-4, 1,350 MHz):**
+
+| budget | resident / L | GDDR6 / chip | cluster GDDR6 saved | tokens vs 100% | 1K (prompt / out) | 4K (prompt / out) | 32K (prompt / out) | hit rate (picks / unique) | swaps (`swap_ms`) |
+| ---: | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: |
+| **100%** | 512 | 22,949 MiB (22.41 GiB) | 0.0 GiB | ref (256/256) | **8,029 / 232.2** | **14,142 / 267.8** | **12,387 / 228.1** | 100% | 0 |
+| **75%** | 384+4 | 19,026 MiB (18.58 GiB) | **15.3 GiB** | **6/6 bit-exact** | **2,948 / 192.6** | **6,143 / 220.5** | **5,700 / 166.4** | **97.13% / 92.44%** | 6,181 (841 ms) |
+| **50%** | 256+4 | 14,976 MiB (14.63 GiB) | **31.1 GiB** | **6/6 bit-exact** | **1,348 / 127.0** | **3,210 / 137.9** | **3,116 / 96.9** | **85.09% / 79.58%** | 12,131 (1,645 ms) |
+| **38%** (LFU) | 195+4 | 13,046 MiB (12.74 GiB) | **38.7 GiB** | **6/6 bit-exact** | **1,007 / 88.9** | **2,429 / 99.0** | **2,408 / 73.1** | **71.08% / 70.91%** | 13,494 (1,819 ms) |
+| **38%** static | 195+4 | 13,046 MiB (12.74 GiB) | 38.7 GiB | **2/2 bit-exact** | — | 2,278 / 79.0 | — | 61.22% / 73.55% | 0 |
+
+- **Zero 100% regression:** 100% matches A4 (`8,026 / 232.8`, `14,114 / 268.4`, `12,364 / 228.5`) within `0.2%`.
+- **Strata LFU-decay lift:** at 38% budget (4K), adaptive swaps lift output throughput by **+25.3%** (`79.0 -> 99.0 tok/s`) and
+  pick hit rate by **+9.9 pp** (`61.22% -> 71.08%`), at `~0.135 ms/swap` amortized across 4 chips.
+- **75% sweet spot:** frees **15.3 GiB** of cluster GDDR6 while holding **97.13%** pick hit rate and **82–83%** of all-resident
+  output throughput (`220.5 tok/s` at 4K, `192.6 tok/s` at 1K).
+- **Prefill link bound:** at `T = 4096`, nearly every cold expert receives `>= 1` token per layer, so prefill scales with
+  `(1 - budget) * 48 * 512 * 691 KB / 7.16 GB/s` (matching the 6,143 / 3,210 / 2,429 tok/s curve). Decode at 50% and 38% will
+  gain further headroom once B3's Zen 5 AVX-512 CPU expert lane handles low-route misses in parallel with PCIe pulls.
+- Final `tt-smi -r` + `engine_smoke start,bitexact,quit` on `pg-config.txt` passed (0 AER).
+
 ## 4. The CPU expert lane's inputs (B3-0)
 
 **Question:** what does a routed expert cost tt-lab's device in a real decode, how much time does the MoE stage give a CPU lane to
