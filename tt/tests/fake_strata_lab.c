@@ -23,7 +23,7 @@ static volatile int g_abort = 0;
 
 struct strata_lab {
     strata_lab_info info;
-    int eos_after, fail_at, round_ms;
+    int eos_after, fail_at, round_ms, ascii;
     const char *close_err;
     int active, prefilled;
     uint32_t max_new;
@@ -32,6 +32,7 @@ struct strata_lab {
     uint32_t n_gen;
     int32_t first;
     uint32_t seed;
+    uint32_t samp_mix;
     int sampled;
 };
 
@@ -50,8 +51,9 @@ static int fail(int rc, char *err, size_t n, const char *msg) {
 static int32_t next_token(struct strata_lab *e) {
     uint32_t h = 7u;
     for (uint32_t i = 0; i < e->n_hist; ++i) h = h * 31u + (uint32_t)e->hist[i];
-    int32_t t = (int32_t)(1000u + (h % 5000u));
-    if (e->sampled) t += (int32_t)(e->seed % 7u) + 1;
+    if (e->sampled) h = h * 31u + e->samp_mix;
+    int32_t t = e->ascii ? (int32_t)(97u + (h % 26u)) : (int32_t)(1000u + (h % 5000u));
+    if (!e->ascii && e->sampled) t += (int32_t)(e->seed % 7u) + 1;
     if (e->eos_after >= 0 && e->n_gen == (uint32_t)e->eos_after) t = EOS;
     return t;
 }
@@ -107,6 +109,7 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     e->eos_after = env_int("FAKE_LAB_EOS_AFTER", -1);
     e->fail_at = env_int("FAKE_LAB_FAIL_AT", -1);
     e->round_ms = env_int("FAKE_LAB_ROUND_MS", 0);
+    e->ascii = env_int("FAKE_LAB_ASCII", 0);
     e->close_err = getenv("FAKE_LAB_CLOSE_ERR");
     *out = e;
     return STRATA_LAB_OK;
@@ -148,6 +151,13 @@ int strata_lab_prefill(strata_lab *e, const int32_t *ids, uint32_t n_ids, uint32
     strata_lab_reset(e, NULL, 0);
     e->sampled = s && s->temperature > 0.0f;
     e->seed = s ? (uint32_t)s->seed : 0u;
+    e->samp_mix = s ? (e->seed ^ ((uint32_t)s->top_k * 2654435761u) ^ (uint32_t)(s->presence_penalty * 100.0f)) : 0u;
+    if (s) {
+        fprintf(stderr, "fake_lab: temp=%.3f top_k=%d top_p=%.3f min_p=%.3f rep=%.3f pres=%.3f freq=%.3f seed=%llu\n",
+                s->temperature, s->top_k, s->top_p, s->min_p, s->repetition_penalty, s->presence_penalty,
+                s->frequency_penalty, (unsigned long long)s->seed);
+        fflush(stderr);
+    }
     e->max_new = max_new;
     for (uint32_t done = 0; done < n_ids;) {
         uint32_t step = n_ids - done < 4096u ? n_ids - done : 4096u;

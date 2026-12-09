@@ -32,7 +32,6 @@ _HB_POLL_S = 0.05 if HEARTBEAT_S < 2 else 1.0
 IGNORED_KEYS = {"pcie_frac", "spec_min_p", "pipe", "aux_cpus", "img_keys", "marks", "tail", "shared", "ckpt", "pin", "cvec", "prefill",
                 "rid", "pen_from", "seed_mode"}
 SAMPLING_KEYS = {"temperature", "top_p", "min_p", "top_k", "penalty_repeat", "penalty_freq", "penalty_present", "penalty_last_n", "seed"}
-TOP_K_MAX = 32                     # the demo's device sampler (ttnn/sampling.py:37)
 
 
 class ProtocolError(ValueError):
@@ -134,9 +133,8 @@ def parse_sampling(keys: dict[str, str]) -> tuple[Sampling | None, list[str]]:
         raise ProtocolError("top_p must be in (0, 1]")
     if not 0.0 <= min_p <= 1.0:
         raise ProtocolError("min_p must be in [0, 1]")
-    if top_k < 0 or top_k > TOP_K_MAX or top_k == 0:
-        notes.append(f"top_k={top_k} clamped to {TOP_K_MAX} (the device sampler's limit)")
-        top_k = TOP_K_MAX
+    if top_k < 0:
+        raise ProtocolError("top_k must not be negative (0 = full vocabulary)")
     if seed is not None and not 0 < seed < 2**63:
         raise ProtocolError("seed must be in 1..2^63-1")
     return Sampling(temperature=temperature, top_p=top_p, min_p=min_p, top_k=top_k, penalty_repeat=rep, penalty_freq=freq,

@@ -234,12 +234,20 @@ def draft_counts(completion, depth: int | None) -> tuple[int, int]:
     return int(m.get("accepted_drafts") or 0), int(m.get("passes") or 0) * int(depth)
 
 
-def to_demo_sampling(s: Sampling | None, modules) -> object | None:
+TOP_K_MAX = 32                     # the demo's device sampler (ttnn/sampling.py:37)
+
+
+def to_demo_sampling(s: Sampling | None, modules, log: Callable[[str], None] | None = None) -> object | None:
     """Our Sampling -> the demo's Qwen38SamplingRequest (None = greedy). `penalty_last_n` has no counterpart: the demo penalizes over its own history."""
     if s is None:
         return None
+    top_k = s.top_k
+    if top_k <= 0 or top_k > TOP_K_MAX:
+        if log is not None:
+            log(f"top_k={top_k} clamped to {TOP_K_MAX} (the demo device sampler's limit)")
+        top_k = TOP_K_MAX
     seed = s.seed if s.seed is not None else int.from_bytes(os.urandom(8), "big") % modules.MAX_SEED
-    params = modules.Parameters(temperature=s.temperature, top_p=s.top_p, top_k=s.top_k, presence_penalty=s.penalty_present, seed=seed,
+    params = modules.Parameters(temperature=s.temperature, top_p=s.top_p, top_k=top_k, presence_penalty=s.penalty_present, seed=seed,
                                 min_p=s.min_p, frequency_penalty=s.penalty_freq, repetition_penalty=s.penalty_repeat)
     return modules.Request(params)
 
@@ -296,7 +304,7 @@ class DemoBackend:
             self.fallbacks += 1
             self._log(f"decode={self.decode}: a sampled request the resident does not draw: it decodes on the demo's own traces (resident_fallbacks={self.fallbacks})")
             self.session.reset()                            # no reuse (plan() announced none) and the demo's own hand-off
-        sampling = to_demo_sampling(req.sampling, self.runtime.sampling_modules())
+        sampling = to_demo_sampling(req.sampling, self.runtime.sampling_modules(), log=self._log)
         s = self.session
         s.progress = hooks.on_progress                      # called after every prefill chunk by the EngineSession override
         try:

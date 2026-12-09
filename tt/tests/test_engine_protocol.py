@@ -255,6 +255,7 @@ def test_quit_during_a_request_cancels_it_and_exits(engines):
     ("GEN 5 logit_bias=7:2.0 1,2,3", "logit_bias"),
     ("GEN 5 penalty_present=1.5 1,2,3", "need temperature"),
     ("GEN 5 temperature=0.7 top_p=0 1,2,3", "top_p"),
+    ("GEN 5 temperature=0.7 top_k=-1 1,2,3", "top_k"),
     ("GEN 5 temperature=abc 1,2,3", "bad value for temperature"),
 ])
 def test_bad_requests_get_one_err_and_the_engine_stays_up(engines, line, why):
@@ -280,14 +281,15 @@ def test_logprobs_zero_and_ignored_keys_are_accepted(engines):
 
 
 # ----------------------------------------------------------------------------------------------- sampling keys
-def test_sampling_keys_reach_the_backend_and_top_k_is_clamped(engines):
+def test_sampling_keys_reach_the_backend_unclamped(engines):
     e = engines()
     e.gen("GEN 2 temperature=0.7 top_p=0.8 top_k=64 penalty_present=1.5 penalty_last_n=64 seed=5 1,2,3")
+    e.gen("GEN 2 temperature=0.7 top_k=0 seed=6 1,2,3")
     e.gen("GEN 2 1,2,3")
     e.gen("GEN 2 temperature=1.0 1,2,3")
     err = e.stderr()
-    assert "Sampling(temperature=0.7, top_p=0.8, min_p=0.0, top_k=32, penalty_repeat=1.0, penalty_freq=0.0, penalty_present=1.5, penalty_last_n=64, seed=5)" in err
-    assert "top_k=64 clamped to 32" in err
+    assert "Sampling(temperature=0.7, top_p=0.8, min_p=0.0, top_k=64, penalty_repeat=1.0, penalty_freq=0.0, penalty_present=1.5, penalty_last_n=64, seed=5)" in err
+    assert "Sampling(temperature=0.7, top_p=1.0, min_p=0.0, top_k=0, penalty_repeat=1.0, penalty_freq=0.0, penalty_present=0.0, penalty_last_n=64, seed=6)" in err
     assert "fake: sampling=None" in err                                 # a request without temperature is greedy
     assert "temperature=1.0, top_p=1.0, min_p=0.0, top_k=20" in err      # the reference engine's default top_k
 

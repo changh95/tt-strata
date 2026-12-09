@@ -218,6 +218,19 @@ def test_sampling_is_mapped_field_by_field_and_a_missing_seed_is_filled():
     assert 0 <= seed < 1 << 63 and seed != s.calls[2]["sampling"].parameters.seed
 
 
+def test_to_demo_sampling_clamps_top_k_zero_and_above_32():
+    s = FakeSession(script=[1])
+    b, _ = backend(s)
+    notes = []
+    b.start(notes.append)
+    b.generate(req(sampling=Sampling(temperature=0.7, top_k=64, seed=1)), Hk())
+    b.generate(req(sampling=Sampling(temperature=0.7, top_k=0, seed=2)), Hk())
+    b.generate(req(sampling=Sampling(temperature=0.7, top_k=32, seed=3)), Hk())
+    assert [c["sampling"].parameters.top_k for c in s.calls] == [32, 32, 32]
+    assert any("top_k=64 clamped to 32" in m for m in notes)
+    assert any("top_k=0 clamped to 32" in m for m in notes)
+
+
 def test_max_new_zero_is_an_invalid_request():
     b, _ = backend(FakeSession())
     b.start(lambda m: None)

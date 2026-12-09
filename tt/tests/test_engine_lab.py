@@ -22,7 +22,8 @@ import records_replay as RR  # noqa: E402
 from engine_backend import GenRequest, Sampling  # noqa: E402
 
 ENGINE = ROOT / "tt" / "engine" / "strata-tt-engine"
-FAKE_ENV = ("FAKE_LAB_OPEN_MS", "FAKE_LAB_OPEN_FAIL", "FAKE_LAB_EOS_AFTER", "FAKE_LAB_FAIL_AT", "FAKE_LAB_ROUND_MS", "FAKE_LAB_CLOSE_ERR")
+FAKE_ENV = ("FAKE_LAB_OPEN_MS", "FAKE_LAB_OPEN_FAIL", "FAKE_LAB_EOS_AFTER", "FAKE_LAB_FAIL_AT", "FAKE_LAB_ROUND_MS",
+            "FAKE_LAB_CLOSE_ERR", "FAKE_LAB_ASCII")
 
 
 @pytest.fixture(scope="session")
@@ -161,8 +162,10 @@ def test_bad_requests_are_value_errors_and_the_engine_stays_usable(fake_lib, tmp
     for ids, max_new in (([], 4), ([248320], 4), ([-1], 4), ([1] * 8190, 4), ([1], 0)):
         with pytest.raises(ValueError):
             b.generate(GenRequest(max_new=max_new, ids=ids, sampling=None, keys={}), Hooks())
-    with pytest.raises(ValueError, match="penalties"):
-        b.generate(GenRequest(max_new=2, ids=[1], sampling=Sampling(temperature=0.7, penalty_repeat=1.1), keys={}), Hooks())
+    with pytest.raises(ValueError, match="positive"):
+        b.generate(GenRequest(max_new=2, ids=[1], sampling=Sampling(temperature=0.7, penalty_repeat=0.0), keys={}), Hooks())
+    penalized = Sampling(temperature=0.7, penalty_repeat=1.1, penalty_freq=0.2, penalty_present=1.5, penalty_last_n=64)
+    assert b.generate(GenRequest(max_new=2, ids=[1], sampling=penalized, keys={}), Hooks()).finish == "length"
     neutral = Sampling(temperature=0.7, penalty_repeat=1.0, penalty_freq=0.0, penalty_present=0.0, penalty_last_n=64)
     assert b.generate(GenRequest(max_new=2, ids=[1], sampling=neutral, keys={}), Hooks()).finish == "length"   # the server's defaults
     assert b.generate(GenRequest(max_new=2, ids=[1], sampling=None, keys={}), Hooks()).finish == "length"
@@ -428,8 +431,15 @@ def test_the_engine_serves_the_lab_backend_through_the_protocol(fake_lib, tmp_pa
         assert read_until(p, ("DONE", "ERR"))[-1].startswith("ERR")
         p.stdin.write("GEN 3 4,5\n"); p.stdin.flush()
         assert read_until(p, ("DONE", "ERR"))[-1].startswith("DONE 3 2")
+        p.stdin.write("GEN 3 temperature=0.8 top_k=0 seed=7 1,2,3\n"); p.stdin.flush()
+        assert read_until(p, ("DONE", "ERR"))[-1].startswith("DONE 3 3")
+        p.stdin.write("GEN 3 temperature=0.8 top_k=64 penalty_present=1.5 penalty_repeat=1.1 penalty_freq=0.2 seed=9 1,2,3\n"); p.stdin.flush()
+        assert read_until(p, ("DONE", "ERR"))[-1].startswith("DONE 3 3")
         p.stdin.write("QUIT\n"); p.stdin.flush()
         assert p.wait(timeout=20) == 0
+        err = p.stderr.read()
+        assert "fake_lab: temp=0.800 top_k=0 " in err
+        assert "fake_lab: temp=0.800 top_k=64 top_p=1.000 min_p=0.000 rep=1.100 pres=1.500 freq=0.200 seed=9" in err
     finally:
         if p.poll() is None:
             p.kill()

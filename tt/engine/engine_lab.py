@@ -4,9 +4,9 @@ Strata's protocol, through the C API of tt/lab/capi (libstrata_lab.so) over ctyp
 - One user slot. Every request starts at position 0 (tt-lab's prefix cache is off: plan() is always 0, no RESUME).
 - Decode: tt-lab's batch_mtp image at B = 1 with MTP-4 (its `--handoff t2-mtp4` track); prefill: Track 3 for 64 prompt tokens or
   more, in-band steps below.
-- Greedy and sampled requests (temperature, top_k, top_p, min_p, seed). Neutral penalties pass (the server sends a penalty key only
-  when it is not neutral: serve/server.py sampling_keys); others are refused for now: tt-lab counts them over the whole prompt and
-  output, without our last_n window.
+- Greedy and sampled requests (temperature, top_k, top_p, min_p, repetition/presence/frequency penalties, seed). `penalty_last_n`
+  has no counterpart in tt-lab (as in `engine_demo.to_demo_sampling`): tt-lab applies presence and frequency penalties over the
+  generated tokens and repetition penalty over the prompt and generated tokens, across the full vocabulary.
 - The stop tokens are <|im_end|> and <|endoftext|>, as the demo backend's (engine_demo.EOS_IDS); the library returns the one produced.
 - The start-up replay (G5, tt/engine/records_replay.py) runs when the run-config names records (`--replay-records`).
 - The PLE table is read whole into anonymous memory at open (tt-lab's PleTableMemory; INFO ple_resident=anon, ple_load_s).
@@ -221,18 +221,23 @@ def decode_path(image: str, mtp_k: int) -> str:
 
 
 def sampler_of(s: Sampling | None) -> Sampler | None:
-    """Our Sampling as tt-lab's (src/qwen38_sampler.h SamplerParams); None for a greedy request. ValueError for what it cannot do."""
+    """Our Sampling as tt-lab's (src/qwen38_sampler.h SamplerParams); None for a greedy request. ValueError for invalid values.
+    `penalty_last_n` has no counterpart (as in engine_demo.to_demo_sampling): tt-lab applies presence and frequency penalties
+    over generated tokens and repetition penalty over prompt + generated tokens."""
     if s is None:
         return None
-    if s.penalty_repeat != 1.0 or s.penalty_freq != 0.0 or s.penalty_present != 0.0:
-        raise ValueError("the lab backend does not take repetition, frequency or presence penalties yet (tt-lab counts them over the whole "
-                         "prompt and output, without a last_n window)")
-    if not math.isfinite(s.temperature):
-        raise ValueError("sampler temperature is not finite")
+    for name, val in (("temperature", s.temperature), ("top_p", s.top_p), ("min_p", s.min_p),
+                      ("penalty_repeat", s.penalty_repeat), ("penalty_present", s.penalty_present),
+                      ("penalty_freq", s.penalty_freq)):
+        if not math.isfinite(val):
+            raise ValueError(f"sampler {name} is not finite")
     if s.temperature <= 0.0:
         return None
+    if s.penalty_repeat <= 0.0:
+        raise ValueError("sampler penalty_repeat must be positive")
     seed = 42 if s.seed is None else int(s.seed) & 0xFFFFFFFFFFFFFFFF
-    return Sampler(float(s.temperature), int(s.top_k), float(s.top_p), float(s.min_p), 1.0, 0.0, 0.0, seed)
+    return Sampler(float(s.temperature), int(s.top_k), float(s.top_p), float(s.min_p),
+                   float(s.penalty_repeat), float(s.penalty_present), float(s.penalty_freq), seed)
 
 
 class LabBackend:

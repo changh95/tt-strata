@@ -71,11 +71,11 @@ Milestone Q-L, item A2 (lead, 2026-12-07; CLAUDE.md "Goal"; [ttlab-eval.md](ttla
 - The model load takes about 35 s. `LabBackend.start` runs it on a worker thread, so a SIGTERM during the start still interrupts the
   main thread (engine_protocol's `during_start`). It then calls `strata_lab_abort()`, which ends the load at its next layer.
 - tt-lab prints log lines to stdout. The protocol layer has moved fd 1 to stderr before the backend loads (`claim_stdout`).
-- **A gap: penalties.** Neutral values pass (repetition 1, presence 0, frequency 0; the server sends a penalty key only when it is not
-  neutral, `serve/server.py` `sampling_keys`, and our run-configs set no sampling defaults). Other values are refused for now
-  (`ValueError`, an `ERR` line): tt-lab counts repetition over the whole prompt and output, and presence and frequency over the
-  output, without our `last_n` window. One server path sends one: its reasoning-loop recovery retries a request with presence 1.5
-  (`serve/server.py`, issue #879), which this backend refuses. Temperature, top_k, top_p, min_p and the seed map directly.
+- **Penalties & `top_k`.** Temperature, `top_k` (unclamped: `0` or `> 32` uses tt-lab's full-vocab device LSE), `top_p`, `min_p`,
+  repetition/presence/frequency penalties and seed map directly to tt-lab's sampler. As in `engine_demo.to_demo_sampling`,
+  `penalty_last_n` is ignored: tt-lab applies presence and frequency penalties over the generated tokens and repetition penalty over
+  the prompt and generated tokens across the full vocabulary, so Qwen's instruct defaults (`presence_penalty=1.5`, Gate G9) and
+  Strata's reasoning-loop recovery work directly.
 
 ## 5. Tests and the first device step
 
