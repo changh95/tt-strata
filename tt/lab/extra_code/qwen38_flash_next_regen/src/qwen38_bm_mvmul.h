@@ -12,6 +12,15 @@
 
 namespace q38bm {
 
+#ifdef TT_BM_WITH_TEST_OPS
+// The test image (qwen38-bm-check, qwen38-sample-check, qwen38-grammar-check) keeps all component-test ops under the
+// 160 KB cap and does not use serving's TT_BM_FLAG_HIFI2.
+inline constexpr bool g_bm_hifi2 = false;
+#else
+// tt-strata Q-L A3 (TT_BM_FLAG_HIFI2): opt-in BFP8 dense matvecs at HiFi2, set per command in dispatch_cmd (default off).
+inline bool g_bm_hifi2 = false;
+#endif
+
 struct LiveMvmulCfg {
     uint32_t wfmt = 0u;
     uint32_t fp32_out = 2u;

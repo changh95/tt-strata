@@ -52,7 +52,14 @@ typedef struct strata_lab_opts {
     uint32_t mtp_k;             // 0 .. 4; 4 = MTP-4 on the batch_mtp image, 0 = Track 1 (the decode image, no drafting)
     uint32_t router_fmt;        // 0 = tt-lab's default (bfp8); 1 = bf16
     uint32_t shexp_fmt;         // 0 = tt-lab's default (bfp4); 1 = bfp8
+    uint32_t decode_precision;  // opt-in decode / batch-MTP precision bit mask; 0 = tt-lab's default. An older 20-byte struct
+                                // (without this field) is accepted and reads as 0.
+                                //   STRATA_LAB_DEC_HIFI2 (4): BFP8 dense matvecs at HiFi2 (two fidelity phases) in batch_mtp
+                                //   and Track 1 decode (projections, GDN/QSA out_proj, GR down/up, BFP8 shared expert, PLE,
+                                //   LM head, MTP fc).
 } strata_lab_opts;
+
+#define STRATA_LAB_DEC_HIFI2 4u
 
 typedef struct strata_lab_info {
     uint32_t context;

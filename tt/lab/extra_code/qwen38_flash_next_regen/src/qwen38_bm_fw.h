@@ -59,6 +59,7 @@
 #define TT_BM_FLAG_NEED_LSE (1u << 14)
 #define TT_BM_FLAG_BENCH_HIFI2 (1u << 15) // HiFi2 BFP8 mode for TT_BM_OP_BENCH_MVMUL (Unified Vision Tower)
 #define TT_BM_FLAG_GRAMMAR_MASK (1u << 16) // Per-row ShardedStripMask allow-mask applied BEFORE top-32 & LSE!
+#define TT_BM_FLAG_HIFI2 (1u << 17)        // tt-strata Q-L A3: opt-in BFP8 dense matvecs at HiFi2 (mvmul_strip_lofi -> hifi2)
 
 // L1 Memory Map (all aligned, strictly <= 0x180000 = 1536 KB).
 #define TT_BM_L1_CODE_END_ADDR 0x028000u   // 160 KB: BRISC code + rodata + bss

@@ -28,6 +28,8 @@ struct ServeOpts {
     int32_t prefix_cache_slots = -1;   // -1 = auto, 0 = disabled (--no-prefix-cache), >0 = fixed N
     VisionMode vision_mode = VisionMode::auto_load; // auto if vision-bfp8.ttq present, --vision, --no-vision
     bool kv_bfp4 = false;
+    uint32_t bm_flags = 0u;            // tt-strata Q-L A3: extra batch_mtp compute flags (TT_BM_FLAG_HIFI2); 0 = tt-lab's default
+    uint32_t dec_flags = 0u;           // tt-strata Q-L A3: extra decode compute flags (TT_DEC_FLAG_HIFI2); 0 = tt-lab's default
 };
 
 bool run_qwen38_serve(const ServeOpts &opts);

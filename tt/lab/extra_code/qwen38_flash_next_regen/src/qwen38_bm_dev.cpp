@@ -25,6 +25,13 @@
 #include "qwen38_weights.h"
 #include "requant.h"
 
+namespace {
+// Run the serving batch_mtp image (without component-test ops) in qwen38-bm-run.
+const uint8_t kBmServeProgram[] = {
+#include "brisc_qwen38_batch_mtp.inc"
+};
+} // namespace
+
 bool run_qwen38_bm_device(TtFirmwareBackend backend, const char *sim_path, const char *model_dir, const char *prompt,
                           size_t max_tokens, size_t batch_size, size_t mtp_k, bool distinct_prompts, bool kv_bfp4,
                           uint32_t max_seq_len, uint32_t max_layers, uint32_t router_wfmt, uint32_t sh_wfmt,
@@ -69,8 +76,7 @@ bool run_qwen38_bm_device(TtFirmwareBackend backend, const char *sim_path, const
     ple_table.open_table(dir + "/ple-table.bin");
 
     q38bm_rt::Qwen38BmRuntime rt;
-    rt.open(backend, sim_path, 4u, q38bm_host::brisc_qwen38_batch_mtp_program,
-            q38bm_host::brisc_qwen38_batch_mtp_program_size);
+    rt.open(backend, sim_path, 4u, kBmServeProgram, sizeof(kBmServeProgram));
 
     std::vector<BmLayerDesc> layers(TT_Q38_TOTAL_LAYERS);
     std::memset(layers.data(), 0, layers.size() * sizeof(BmLayerDesc));

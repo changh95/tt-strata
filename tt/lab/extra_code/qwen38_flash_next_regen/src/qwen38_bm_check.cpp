@@ -22,7 +22,7 @@
 
 namespace q38bm_host {
 const uint8_t brisc_qwen38_batch_mtp_program[] = {
-#include "brisc_qwen38_batch_mtp.inc"
+#include "brisc_qwen38_batch_mtp_test.inc"
 };
 const size_t brisc_qwen38_batch_mtp_program_size = sizeof(brisc_qwen38_batch_mtp_program);
 } // namespace q38bm_host

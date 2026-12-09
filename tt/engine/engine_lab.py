@@ -16,6 +16,7 @@ The library prints its own log lines to stdout; the protocol layer has moved fd 
 from __future__ import annotations
 
 import ctypes
+import math
 import os
 import threading
 from pathlib import Path
@@ -49,7 +50,10 @@ class LabAborted(RuntimeError):
 
 class Opts(ctypes.Structure):
     _fields_ = [("struct_size", ctypes.c_uint32), ("context", ctypes.c_uint32), ("mtp_k", ctypes.c_uint32),
-                ("router_fmt", ctypes.c_uint32), ("shexp_fmt", ctypes.c_uint32)]
+                ("router_fmt", ctypes.c_uint32), ("shexp_fmt", ctypes.c_uint32), ("decode_precision", ctypes.c_uint32)]
+
+
+DEC_HIFI2 = 4                         # strata_lab.h STRATA_LAB_DEC_HIFI2
 
 
 class Info(ctypes.Structure):
@@ -157,8 +161,9 @@ class CApi:
         self.lib = lib
         self.version = lib.strata_lab_version().decode("utf-8", "replace")
 
-    def open(self, model_dir: str, context: int, mtp_k: int, router_fmt: int = 0, shexp_fmt: int = 0) -> int:
-        opts = Opts(ctypes.sizeof(Opts), context, mtp_k, router_fmt, shexp_fmt)
+    def open(self, model_dir: str, context: int, mtp_k: int, router_fmt: int = 0, shexp_fmt: int = 0,
+             decode_precision: int = 0) -> int:
+        opts = Opts(ctypes.sizeof(Opts), context, mtp_k, router_fmt, shexp_fmt, decode_precision)
         h = ctypes.c_void_p()
         err = ctypes.create_string_buffer(ERR_LEN)
         raise_for(self.lib.strata_lab_open(model_dir.encode(), ctypes.byref(opts), ctypes.byref(h), err, ERR_LEN), err, "open")
@@ -222,6 +227,8 @@ def sampler_of(s: Sampling | None) -> Sampler | None:
     if s.penalty_repeat != 1.0 or s.penalty_freq != 0.0 or s.penalty_present != 0.0:
         raise ValueError("the lab backend does not take repetition, frequency or presence penalties yet (tt-lab counts them over the whole "
                          "prompt and output, without a last_n window)")
+    if not math.isfinite(s.temperature):
+        raise ValueError("sampler temperature is not finite")
     if s.temperature <= 0.0:
         return None
     seed = 42 if s.seed is None else int(s.seed) & 0xFFFFFFFFFFFFFFFF
@@ -238,6 +245,7 @@ class LabBackend:
         self.mtp_k = int(getattr(ns, "lab_mtp", None) if getattr(ns, "lab_mtp", None) is not None else DEFAULT_MTP)
         self.router_fmt = 1 if getattr(ns, "lab_router_fmt", None) == "bf16" else 0      # C API router_fmt: 0 bfp8, 1 bf16
         self.shexp_fmt = 1 if getattr(ns, "lab_shexp_fmt", None) == "bfp8" else 0      # C API shexp_fmt: 0 bfp4, 1 bfp8
+        self.decode_precision = DEC_HIFI2 if getattr(ns, "lab_decode_hifi2", False) else 0  # C API STRATA_LAB_DEC_HIFI2
         self.lib_path = Path(getattr(ns, "lab_lib", None) or os.environ.get(LIB_ENV) or LIB_DEFAULT)
         model = getattr(ns, "lab_model", None)
         if not model:
@@ -254,12 +262,17 @@ class LabBackend:
     def start(self, log: Callable[[str], None]) -> dict[str, str]:
         self.api = self._make_api(self.lib_path)
         log(f"lab: {self.api.version} from {self.lib_path}; opening {self.model_dir} (context {self.context}, MTP-{self.mtp_k}, router "
-            f"{'bf16' if self.router_fmt else 'bfp8'}, shared expert {'bfp8' if self.shexp_fmt else 'bfp4'})")
+            f"{'bf16' if self.router_fmt else 'bfp8'}, shared expert {'bfp8' if self.shexp_fmt else 'bfp4'}, decode "
+            f"{'hifi2' if self.decode_precision & DEC_HIFI2 else 'lofi'})")
         box: dict = {}
+        aborted = threading.Event()
 
         def run():
+            if aborted.is_set():
+                return
             try:
-                box["h"] = self.api.open(str(self.model_dir), self.context, self.mtp_k, self.router_fmt, self.shexp_fmt)
+                box["h"] = self.api.open(str(self.model_dir), self.context, self.mtp_k, self.router_fmt, self.shexp_fmt,
+                                         self.decode_precision)
             except BaseException as e:                    # noqa: BLE001
                 box["error"] = e
 
@@ -269,10 +282,12 @@ class LabBackend:
             while t.is_alive():
                 t.join(0.2)
         except BaseException:
-            self.api.abort()                              # the load ends at its next layer; then nothing is held
-            t.join()
-            if "h" in box:
-                self.h = box["h"]
+            aborted.set()
+            while t.is_alive():                           # re-assert in case open cleared g_load_abort after our first signal
+                self.api.abort()
+                t.join(0.05)
+            if "h" in box:                                # open() finished just before abort landed: close cleanly before re-raising
+                self.api.close(box["h"])
             raise
         if "error" in box:
             raise box["error"]
@@ -294,7 +309,8 @@ class LabBackend:
                  "lab_prefill_aiclk": str(info["prefill_aiclk_mhz"] or "uncapped"), "lab_load_s": str(info["load_s"]),
                  "ple_resident": info["ple_resident"], "ple_format": info["ple_format"], "ple_table_gib": str(info["ple_table_gib"]),
                  "ple_load_s": str(info["ple_load_s"]), "lab_ttq_ahead_s": str(info["ttq_ahead_s"]), "prefix_cache": "off",
-                 "lab_router_fmt": "bf16" if self.router_fmt else "bfp8", "lab_shexp_fmt": "bfp8" if self.shexp_fmt else "bfp4"}
+                 "lab_router_fmt": "bf16" if self.router_fmt else "bfp8", "lab_shexp_fmt": "bfp8" if self.shexp_fmt else "bfp4",
+                 "lab_decode_fidelity": "hifi2" if self.decode_precision & DEC_HIFI2 else "lofi"}
         pairs.update(self._replay(log))
         return pairs
 

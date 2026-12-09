@@ -226,10 +226,22 @@ static inline void mvmul_setup_row1(uint32_t wfmt, uint32_t k_tiles, uint32_t x_
     }
 }
 
+// tt-strata Q-L A3 (TT_DEC_FLAG_HIFI2): opt-in Row1 BFP8 matvecs at HiFi2, set per command in dispatch_cmd (default off).
+inline bool g_dec_hifi2 = false;
+[[gnu::noinline]] static void dec_strip_hifi2(uint32_t stage_addr, uint32_t out_addr, uint32_t k_tiles, uint32_t wfmt,
+                                              uint32_t next_coord, uint32_t next_dram, uint32_t next_bytes,
+                                              uint32_t next_slot, bool two_seg);
+
 template<bool HiFi2>
 static inline void mvmul_strip_row1(uint32_t stage_addr, uint32_t out_addr, uint32_t k_tiles, uint32_t wfmt,
                                     uint32_t next_coord = 0u, uint32_t next_dram = 0u, uint32_t next_bytes = 0u,
                                     uint32_t next_slot = 0u, bool two_seg = false) {
+    if constexpr (!HiFi2) {
+        if (g_dec_hifi2 && wfmt == TT_Q38_WFMT_BFP8) {
+            dec_strip_hifi2(stage_addr, out_addr, k_tiles, wfmt, next_coord, next_dram, next_bytes, next_slot, two_seg);
+            return;
+        }
+    }
     const uint32_t tile_bytes = (wfmt == TT_Q38_WFMT_BFP4) ? 144u : (wfmt == TT_Q38_WFMT_BFP8 ? 272u : 512u);
     set_base_cfg(L1Base::Pack, out_addr);
     (void)PHYS_RD32(TENSIX_CFG_BASE + uint32_t(L1Base::Pack) * 4u);
@@ -318,11 +330,42 @@ static inline void mvmul_strip_row1(uint32_t stage_addr, uint32_t out_addr, uint
     wait_tensix(WAIT_PACK);
 }
 
-// LoFi Row1 MVMUL with direct in-Dst weighted accumulation into Dst[16]: Dst[16] = first ? wt*y : Dst[16] + wt*y!
-// Eliminates per-expert PACR, WAIT_PACK, and 16 uncached L1 reads in MoE down_proj (-130 us across 48L)!
+// tt-strata Q-L A3 (TT_DEC_FLAG_HIFI2): two-phase HiFi2 path for BFP8 strips, re-recording REPLAY slots 8..18 whenever
+// QSA / GDN SFPU code clobbered them since (hifi2_dirty), as mvmul_setup_row1 does for BF16.
+[[gnu::noinline]] static void dec_ensure_hifi2_replay() {
+    if (!g_mvmul_cfg.hifi2_dirty)
+        return;
+    wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU);
+    TTI_REPLAY(8u, 11u, 0u, 1u);
+    TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+    TTI_INCADCZW(1u, 0u, 0u, 0u, 4u);
+    TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+    TTI_MVMUL(0u, 1u, 2u, 0u);
+    TTI_MVMUL(0u, 1u, 2u, 8u);
+    TTI_MVMUL(0u, 1u, 2u, 0u);
+    TTI_MVMUL(0u, 1u, 4u, 8u);
+    TTI_MVMUL(0u, 1u, 2u, 0u);
+    TTI_MVMUL(0u, 1u, 2u, 8u);
+    TTI_MVMUL(0u, 1u, 2u, 0u);
+    TTI_MVMUL(3u, 1u, 7u, 8u);
+    g_mvmul_cfg.hifi2_dirty = false;
+}
+
+[[gnu::noinline]] static void dec_strip_hifi2(uint32_t stage_addr, uint32_t out_addr, uint32_t k_tiles, uint32_t wfmt,
+                                              uint32_t next_coord, uint32_t next_dram, uint32_t next_bytes,
+                                              uint32_t next_slot, bool two_seg) {
+    dec_ensure_hifi2_replay();
+    mvmul_strip_row1<true>(stage_addr, out_addr, k_tiles, wfmt, next_coord, next_dram, next_bytes, next_slot, two_seg);
+}
+
+// LoFi Row1 MVMUL (or HiFi2 for BFP8 under TT_DEC_FLAG_HIFI2) with direct in-Dst weighted accumulation into Dst[16]:
+// Dst[16] = first ? wt*y : Dst[16] + wt*y! Eliminates per-expert PACR, WAIT_PACK, and 16 uncached L1 reads in MoE down_proj.
 static inline void mvmul_strip_row1_acc_dst16(uint32_t stage_addr, uint32_t k_tiles, uint32_t wfmt, float wt,
                                               bool first_acc, uint32_t next_coord = 0u, uint32_t next_dram = 0u,
                                               uint32_t next_bytes = 0u, uint32_t next_slot = 0u) {
+    const bool hifi2 = g_dec_hifi2 && (wfmt == TT_Q38_WFMT_BFP8);
+    if (hifi2)
+        dec_ensure_hifi2_replay();
     const uint32_t tile_bytes = (wfmt == TT_Q38_WFMT_BFP4) ? 144u : 272u;
     TTI_STALLWAIT(STALL_MATH, WAIT_SFPU);
     TTI_ZEROACC(1u, 0u, 0u, 0u, 0u);
@@ -347,10 +390,17 @@ static inline void mvmul_strip_row1_acc_dst16(uint32_t stage_addr, uint32_t k_ti
             TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
             TTI_INCADCZW(1u, 0u, 0u, 0u, 4u);
             TTI_UNPACR(1u, 4u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
-            for (uint32_t k = 4u; k < full4; k += 4u) {
-                TTI_REPLAY(0u, 7u, 0u, 0u);
+            if (hifi2) {
+                for (uint32_t k = 4u; k < full4; k += 4u) {
+                    TTI_REPLAY(8u, 11u, 0u, 0u);
+                }
+                TTI_REPLAY(11u, 8u, 0u, 0u);
+            } else {
+                for (uint32_t k = 4u; k < full4; k += 4u) {
+                    TTI_REPLAY(0u, 7u, 0u, 0u);
+                }
+                TTI_REPLAY(3u, 4u, 0u, 0u);
             }
-            TTI_REPLAY(3u, 4u, 0u, 0u);
         }
         const uint32_t tail = ct & 3u;
         if (tail >= 2u) {
@@ -360,6 +410,10 @@ static inline void mvmul_strip_row1_acc_dst16(uint32_t stage_addr, uint32_t k_ti
             TTI_INCADCZW(1u, 0u, 0u, 0u, 2u);
             TTI_UNPACR(1u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
             TTI_MVMUL(0u, 1u, 2u, 0u);
+            if (hifi2) {
+                TTI_MVMUL(0u, 1u, 4u, 8u);
+                TTI_MVMUL(0u, 1u, 2u, 0u);
+            }
             TTI_MVMUL(3u, 1u, 7u, 8u);
         }
         if (tail & 1u) {
@@ -371,6 +425,8 @@ static inline void mvmul_strip_row1_acc_dst16(uint32_t stage_addr, uint32_t k_ti
             }
             TTI_UNPACR(0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
             TTI_UNPACR(1u, 0u, 0u, 0u, 0u, 1u, 1u, 0u, 0u, 0u, 0u, 0u, 1u);
+            if (hifi2)
+                TTI_MVMUL(0u, 1u, 4u, 0u);
             TTI_MVMUL(3u, 1u, 7u, 0u);
         }
         if (tail != 0u) {

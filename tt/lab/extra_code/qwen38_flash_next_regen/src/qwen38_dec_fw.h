@@ -47,6 +47,7 @@
 #define TT_DEC_FLAG_PEN_REPETITION (1u << 12)
 #define TT_DEC_FLAG_NEED_LSE (1u << 13)
 #define TT_DEC_FLAG_GRAMMAR_MASK (1u << 14)
+#define TT_DEC_FLAG_HIFI2 (1u << 15) // tt-strata Q-L A3: opt-in Row1 BFP8 matvecs at HiFi2 (MTP-0 parity)
 
 // L1 Memory Map (all 4 KB aligned, strictly < 0x180000).
 #define TT_DEC_L1_CODE_END_ADDR 0x028000u    // 160 KB: BRISC code + rodata + bss

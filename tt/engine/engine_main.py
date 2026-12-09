@@ -122,6 +122,9 @@ def build_parser() -> argparse.ArgumentParser:
     lab.add_argument("--lab-shexp-fmt", choices=("bfp4", "bfp8"), default="bfp4",
                      help="the shared expert's device format: bfp4 (default, tt-lab's serving default, repacked from the .ttq's bfp8) or "
                           "bfp8 (the .ttq's own values) (C API shexp_fmt)")
+    lab.add_argument("--lab-decode-hifi2", action="store_true",
+                     help="BFP8 dense matvecs at HiFi2 (two fidelity phases) in batch_mtp and Track 1 decode instead of LoFi "
+                          "(C API decode_precision STRATA_LAB_DEC_HIFI2 = 4; default off = tt-lab's LoFi)")
     d = p.add_argument_group("demo backend")
     d.add_argument("--hardware-profile", help=f"the demo's hardware profile, one of {', '.join(sorted(H.PROFILES))} (tt/engine/host_profiles.py)")
     d.add_argument("--checkpoint", help="directory of the 131 shards at the demo's pinned revision")

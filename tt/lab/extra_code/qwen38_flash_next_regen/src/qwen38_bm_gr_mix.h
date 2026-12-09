@@ -32,6 +32,12 @@ namespace q38bm {
             tensix_instruction(TT_OP_MVMUL(0u, bcast, 2u, d0));
             tensix_instruction(TT_OP_MVMUL(0u, bcast, 2u, d8));
             tensix_instruction(TT_OP_MVMUL(0u, bcast, 2u, d0));
+            if (g_bm_hifi2) {
+                tensix_instruction(TT_OP_MVMUL(0u, bcast, 4u, d8));
+                tensix_instruction(TT_OP_MVMUL(0u, bcast, 2u, d0));
+                tensix_instruction(TT_OP_MVMUL(0u, bcast, 2u, d8));
+                tensix_instruction(TT_OP_MVMUL(0u, bcast, 2u, d0));
+            }
             tensix_instruction(TT_OP_MVMUL(3u, bcast, 7u, d8));
         }
     }

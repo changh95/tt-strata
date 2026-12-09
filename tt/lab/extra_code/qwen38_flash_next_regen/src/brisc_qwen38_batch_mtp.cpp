@@ -400,7 +400,19 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
     bm_cache_barrier();
 }
 
+#ifdef TT_BM_WITH_TEST_OPS
+// tt-strata Q-L A3: bench/component-test ops are built into brisc_qwen38_batch_mtp_test.inc (used by qwen38-bm-check,
+// qwen38-sample-check, qwen38-grammar-check) and dead-stripped from the serving image so it has room for HiFi2 and B1.
+// TT_BM_OP_BENCH_MVMUL stays in both images because Unified Vision Tower (qwen38_unified_vis.h) uses it.
+#define BM_TEST_OP(x) (x)
+#else
+#define BM_TEST_OP(x) (false && (x))
+#endif
+
 [[gnu::optimize("Os")]] static void dispatch_cmd(const BmCmd &cmd, volatile BmStatus &st) {
+#ifndef TT_BM_WITH_TEST_OPS
+    g_bm_hifi2 = (cmd.flags & TT_BM_FLAG_HIFI2) != 0u;
+#endif
     g_trace_on = (cmd.flags & TT_BM_FLAG_TRACE) != 0u;
     if (g_trace_on) {
         bm_trace_reset();
@@ -417,7 +429,7 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
             st.stage_cycles[i] = 0u;
         }
     }
-    if (cmd.op == TT_BM_OP_PING) {
+    if (BM_TEST_OP(cmd.op == TT_BM_OP_PING)) {
         ++g_round;
         if (!g_cfg.is_lead) {
             round_contribute(0u, 0u, 0u, g_cfg.helper_idx, g_round);
@@ -428,13 +440,13 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
         } else {
             wait_round(g_round);
         }
-    } else if (cmd.op == TT_BM_OP_BENCH_ETH) {
+    } else if (BM_TEST_OP(cmd.op == TT_BM_OP_BENCH_ETH)) {
         run_bench_eth(cmd, st);
     } else if (cmd.op == TT_BM_OP_BENCH_MVMUL) {
         run_bench_mvmul(cmd, st);
-    } else if (cmd.op == TT_BM_OP_GR_TEST) {
+    } else if (BM_TEST_OP(cmd.op == TT_BM_OP_GR_TEST)) {
         run_op_gr_test(cmd, st);
-    } else if (cmd.op == TT_BM_OP_GDN_TEST) {
+    } else if (BM_TEST_OP(cmd.op == TT_BM_OP_GDN_TEST)) {
         if (cmd.flags & TT_BM_FLAG_RESET_STATE) {
             gdn_reset_l1_state();
         }
@@ -457,7 +469,7 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
         if (g_cfg.core_idx == 0u) {
             st.total_cycles = wall_clock_lo() - t0;
         }
-    } else if (cmd.op == TT_BM_OP_QSA_TEST) {
+    } else if (BM_TEST_OP(cmd.op == TT_BM_OP_QSA_TEST)) {
         const bool row1 = (cmd.rows == 1u);
         const uint32_t ng = row1 ? 1u : ((cmd.rows + 7u) >> 3);
         const uint32_t xb = row1 ? (TT_Q38_DIM * 2u) : (ng * TT_BM_X_GROUP_STRIDE);
@@ -476,7 +488,7 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
             st.total_cycles = wall_clock_lo() - t0;
             st.qsa_selected_blocks = sel;
         }
-    } else if (cmd.op == TT_BM_OP_MOE_TEST) {
+    } else if (BM_TEST_OP(cmd.op == TT_BM_OP_MOE_TEST)) {
         const bool row1 = (cmd.rows == 1u);
         const uint32_t ng = row1 ? 1u : ((cmd.rows + 7u) >> 3);
         const uint32_t xb = row1 ? (TT_Q38_DIM * 2u) : (ng * TT_BM_X_GROUP_STRIDE);
@@ -494,9 +506,9 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
             st.total_cycles = wall_clock_lo() - t0;
             st.moe_unique_experts = nu;
         }
-    } else if (cmd.op == TT_BM_OP_PLE_TEST) {
+    } else if (BM_TEST_OP(cmd.op == TT_BM_OP_PLE_TEST)) {
         run_op_ple_test(cmd, st);
-    } else if (cmd.op == TT_BM_OP_HEAD_TEST) {
+    } else if (BM_TEST_OP(cmd.op == TT_BM_OP_HEAD_TEST)) {
         run_op_head_test(cmd, st);
     } else if (cmd.op == TT_BM_OP_MTP_PREFILL) {
         const auto *layers = (const BmLayerDesc *)TT_BM_L1_LAYERS_ADDR;

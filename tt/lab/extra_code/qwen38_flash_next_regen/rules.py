@@ -43,13 +43,17 @@ def rules(ctx):
             inputs += ['_out/brisc_qwen38_decode.inc']
             extra_opts = ['-ffp-contract=off']
         if file == 'qwen38_bm_check.cpp':
+            # tt-strata Q-L A3: bench/component-test ops live in brisc_qwen38_batch_mtp_test.inc so the serving image has room.
+            inputs += ['_out/brisc_qwen38_batch_mtp_test.inc']
+            extra_opts = ['-ffp-contract=off']
+        if file == 'qwen38_bm_dev.cpp':
             inputs += ['_out/brisc_qwen38_batch_mtp.inc']
             extra_opts = ['-ffp-contract=off']
         if file == 'qwen38_pf_check.cpp':
             inputs += ['_out/brisc_qwen38_prefill.inc', '_out/trisc0_pf.inc', '_out/trisc1_pf.inc', '_out/trisc2_pf.inc']
             extra_opts = ['-ffp-contract=off']
         if file == 'qwen38_sample_check.cpp' or file == 'qwen38_grammar_check.cpp':
-            inputs += ['_out/brisc_qwen38_decode.inc', '_out/brisc_qwen38_batch_mtp.inc']
+            inputs += ['_out/brisc_qwen38_decode.inc']
             extra_opts = ['-ffp-contract=off']
         if file == 'qwen38_pf_dev.cpp' or file == 'qwen38_t5_check.cpp' or file == 'qwen38_serve.cpp':
             inputs += ['_out/brisc_qwen38_prefill.inc', '_out/trisc0_pf.inc', '_out/trisc1_pf.inc', '_out/trisc2_pf.inc',
@@ -273,6 +277,22 @@ def rules(ctx):
     ctx.rule('_out/brisc_qwen38_batch_mtp.inc', '_out/brisc_qwen38_batch_mtp.bin',
              cmd=['/bin/sh', '-c',
                   "od -An -v -t x1 _out/brisc_qwen38_batch_mtp.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_qwen38_batch_mtp.inc"])
+
+    # tt-strata Q-L A3: batch-MTP image with bench/component-test ops (TT_BM_WITH_TEST_OPS=1), used by qwen38-bm-check,
+    # qwen38-sample-check, and qwen38-grammar-check via qwen38_bm_check.cpp; serving images and qwen38-bm-run use the lean build above.
+    ctx.rule('_out/brisc_qwen38_batch_mtp_test.elf', bm_fw_deps,
+             cmd=[sfpi_gxx, *q38_fw_opts, '-DTT_BM_WITH_TEST_OPS=1', '-ffunction-sections', '-fdata-sections',
+                  '-fno-align-functions', '-fno-align-loops', '-fno-align-jumps', '-msave-restore', '-I_out', '-MMD', '-MF',
+                  '_out/brisc_qwen38_batch_mtp_test.d', '-nostdlib', '-Wl,--gc-sections', '-Wl,-T,src/brisc.ld',
+                  '-Wl,--no-warn-rwx-segments', '-o', '_out/brisc_qwen38_batch_mtp_test.elf', 'src/brisc_entry.S',
+                  'src/brisc_save_restore.S', 'src/brisc_qwen38_batch_mtp.cpp'],
+             depfile='_out/brisc_qwen38_batch_mtp_test.d')
+    ctx.rule('_out/brisc_qwen38_batch_mtp_test.bin', '_out/brisc_qwen38_batch_mtp_test.elf',
+             cmd=['/bin/sh', '-c',
+                  f"! {sfpi_path}/compiler/bin/riscv-tt-elf-objdump -d _out/brisc_qwen38_batch_mtp_test.elf | grep -qE 'fdiv|fsqrt|fcvt\\.w\\.s.*rtz' && {sfpi_path}/compiler/bin/riscv-tt-elf-size _out/brisc_qwen38_batch_mtp_test.elf | awk 'NR==2{{exit ($1+$2+1024 > 163840 || $1+$2+$3 > 163840 || $3 > 2048)}}' && {sfpi_objcopy} -O binary _out/brisc_qwen38_batch_mtp_test.elf _out/brisc_qwen38_batch_mtp_test.bin"])
+    ctx.rule('_out/brisc_qwen38_batch_mtp_test.inc', '_out/brisc_qwen38_batch_mtp_test.bin',
+             cmd=['/bin/sh', '-c',
+                  "od -An -v -t x1 _out/brisc_qwen38_batch_mtp_test.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_qwen38_batch_mtp_test.inc"])
 
     for ti, base in ((0, '0x8000'), (1, '0xC000'), (2, '0x10000')):
         elf = f'_out/trisc{ti}_mm.elf'

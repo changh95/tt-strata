@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -110,8 +112,13 @@ void strata_lab_abort(void) { q38uni::g_load_abort.store(true); }
 int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_lab **out, char *err, size_t err_len) {
     if (out == nullptr) return fail(STRATA_LAB_EINVAL, err, err_len, "out is NULL");
     *out = nullptr;
-    if (model_dir == nullptr || opts == nullptr || opts->struct_size < sizeof(strata_lab_opts))
+    // decode_precision was added after the 20-byte layout: an older struct ending before it is accepted and reads as 0.
+    if (model_dir == nullptr || opts == nullptr || opts->struct_size < offsetof(strata_lab_opts, decode_precision))
         return fail(STRATA_LAB_EINVAL, err, err_len, "model_dir or opts missing, or opts.struct_size too small");
+    const uint32_t dec_prec =
+        (opts->struct_size >= offsetof(strata_lab_opts, decode_precision) + sizeof(uint32_t)) ? opts->decode_precision : 0u;
+    if ((dec_prec & ~STRATA_LAB_DEC_HIFI2) != 0u)
+        return fail(STRATA_LAB_EINVAL, err, err_len, "decode_precision has unknown bits");
     if (opts->context < 8192u || opts->context > 262144u)
         return fail(STRATA_LAB_EINVAL, err, err_len, "context must be in [8192, 262144]");
     if (opts->mtp_k > TT_BM_MAX_MTP_K) return fail(STRATA_LAB_EINVAL, err, err_len, "mtp_k must be in [0, 4]");
@@ -140,9 +147,13 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
     so.mtp_k = opts->mtp_k;
     so.router_wfmt = (opts->router_fmt == 1u) ? TT_Q38_WFMT_BF16 : TT_Q38_WFMT_BFP8;
     so.sh_wfmt = (opts->shexp_fmt == 1u) ? TT_Q38_WFMT_BFP8 : TT_Q38_WFMT_BFP4;
+    if ((dec_prec & STRATA_LAB_DEC_HIFI2) != 0u) {
+        so.bm_flags |= TT_BM_FLAG_HIFI2;
+        so.dec_flags |= TT_DEC_FLAG_HIFI2;
+    }
     so.prefix_cache_slots = 0;                      // no prefix reuse (phase C): every request starts at position 0
     so.vision_mode = q38srv::VisionMode::off;
-    so.kv_bfp4 = false;                             // Track 3 prefill needs the BF16 KV
+    so.kv_bfp4 = false;                             // Track 3 prefill needs BFP8 KV (Track 3 rejects kv_bfp4)
 
     q38uni::g_load_abort.store(false);
     const auto t0 = Clock::now();
@@ -220,18 +231,25 @@ int strata_lab_prefill(strata_lab *e, const int32_t *ids, uint32_t n_ids, uint32
                         "token id " + std::to_string(ids[i]) + " at " + std::to_string(i) + " is outside the vocabulary");
     }
     q38::SamplerParams sp{};
-    if (sampler != nullptr && sampler->temperature > 0.0f) {
-        if (!(sampler->top_p > 0.0f && sampler->top_p <= 1.0f) || sampler->min_p < 0.0f || sampler->min_p > 1.0f ||
-            sampler->repetition_penalty <= 0.0f)
-            return fail(STRATA_LAB_EINVAL, err, err_len, "sampler values out of range");
-        sp.temperature = sampler->temperature;
-        sp.top_k = sampler->top_k;
-        sp.top_p = sampler->top_p;
-        sp.min_p = sampler->min_p;
-        sp.repetition_penalty = sampler->repetition_penalty;
-        sp.presence_penalty = sampler->presence_penalty;
-        sp.frequency_penalty = sampler->frequency_penalty;
-        sp.seed = sampler->seed;
+    if (sampler != nullptr) {
+        if (!std::isfinite(sampler->temperature))
+            return fail(STRATA_LAB_EINVAL, err, err_len, "sampler temperature is not finite");
+        if (sampler->temperature > 0.0f) {
+            if (!std::isfinite(1.0f / sampler->temperature) || !(sampler->top_p > 0.0f && sampler->top_p <= 1.0f) ||
+                !(sampler->min_p >= 0.0f && sampler->min_p <= 1.0f) ||
+                !(sampler->repetition_penalty > 0.0f && std::isfinite(sampler->repetition_penalty) &&
+                  std::isfinite(1.0f / sampler->repetition_penalty)) ||
+                !std::isfinite(sampler->presence_penalty) || !std::isfinite(sampler->frequency_penalty))
+                return fail(STRATA_LAB_EINVAL, err, err_len, "sampler values out of range");
+            sp.temperature = sampler->temperature;
+            sp.top_k = sampler->top_k;
+            sp.top_p = sampler->top_p;
+            sp.min_p = sampler->min_p;
+            sp.repetition_penalty = sampler->repetition_penalty;
+            sp.presence_penalty = sampler->presence_penalty;
+            sp.frequency_penalty = sampler->frequency_penalty;
+            sp.seed = sampler->seed;
+        }
     }
 
     try {

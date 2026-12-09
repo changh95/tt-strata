@@ -497,6 +497,7 @@ class Qwen38UnifiedRuntime {
     template<typename Fn>
     void run_dec_cmd_fast(DecCmd cmd, DecStatus &st0, const Fn &while_running, double timeout_s = 60.0) {
         session_.apply_dvfs(0u, false);
+        if (extra_dec_flags_ != 0u && cmd.op == TT_DEC_OP_FORWARD_FULL) cmd.flags |= extra_dec_flags_;
         if (dec_need_reload_) { cmd.flags |= TT_DEC_FLAG_RELOAD_DESC; dec_need_reload_ = false; }
         do { ++cmd_seq_; } while (cmd_seq_ == 0u || cmd_seq_ == 0xB007DEC1u || cmd_seq_ == TT_DEC_OP_STOP);
         cmd.seq = cmd_seq_;
@@ -526,6 +527,10 @@ class Qwen38UnifiedRuntime {
     template<typename Fn>
     void run_bm_cmd_fast(BmCmd cmd, BmStatus &st0, const Fn &while_running, double timeout_s = 60.0) {
         session_.apply_dvfs(0u, false);
+        if (extra_bm_flags_ != 0u &&
+            (cmd.op == TT_BM_OP_FORWARD_FULL || cmd.op == TT_BM_OP_MTP_DRAFT || cmd.op == TT_BM_OP_MTP_PREFILL)) {
+            cmd.flags |= extra_bm_flags_;
+        }
         if ((cmd.flags & TT_BM_FLAG_TRACE) != 0u) pf_triscs_loaded_ = false;
         if (bm_need_reload_) { cmd.flags |= TT_BM_FLAG_RELOAD_DESC; bm_need_reload_ = false; }
         do { ++cmd_seq_; } while (cmd_seq_ == 0u || cmd_seq_ == 0xB007B472u || cmd_seq_ == TT_BM_OP_STOP);
@@ -643,6 +648,10 @@ class Qwen38UnifiedRuntime {
     uint32_t prefill_aiclk_mhz() const { return prefill_aiclk_mhz_; }
     uint32_t pf_num_cores() const { return pf_cfgs_.num_cores; }
     uint32_t bm_num_leads() const { return bm_cfgs_.num_leads; }
+    void set_extra_flags(uint32_t bm_flags, uint32_t dec_flags) {
+        extra_bm_flags_ = bm_flags;
+        extra_dec_flags_ = dec_flags;
+    }
 
   private:
     FirmwareBlobs blobs_{};
@@ -651,6 +660,8 @@ class Qwen38UnifiedRuntime {
     bool is_silicon_ = false;
     uint32_t prefill_aiclk_mhz_ = 0u;
     uint32_t dvfs_min_toks_ = 129u;
+    uint32_t extra_bm_flags_ = 0u;
+    uint32_t extra_dec_flags_ = 0u;
     ActiveImage active_ = ActiveImage::none;
     uint32_t cmd_seq_ = 0u;
     uint32_t dram_cursor_all_ = 0u;

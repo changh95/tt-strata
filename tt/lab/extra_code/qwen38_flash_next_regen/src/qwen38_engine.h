@@ -94,6 +94,7 @@ class UnifiedEngine {
 
         const auto t0 = std::chrono::steady_clock::now();
         rt_.open(opts.backend, opts.sim_path, 4u, blobs);
+        rt_.set_extra_flags(opts.bm_flags, opts.dec_flags);
 
         q38uni::UnifiedLoadConfig cfg{};
         cfg.max_users = opts.max_users;

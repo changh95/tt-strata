@@ -381,6 +381,7 @@ static inline void load_descriptors_from_dram() {
 }
 
 static void dispatch_cmd(const DecCmd &cmd, volatile DecStatus &st) {
+    g_dec_hifi2 = (cmd.flags & TT_DEC_FLAG_HIFI2) != 0u;
     g_trace_on = (cmd.flags & TT_DEC_FLAG_TRACE) != 0u;
     if (g_trace_on) {
         dec_trace_reset();

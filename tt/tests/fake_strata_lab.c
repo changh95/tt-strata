@@ -10,6 +10,8 @@
 #define _POSIX_C_SOURCE 200809L
 #include "strata_lab.h"
 
+#include <math.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -72,7 +74,11 @@ void strata_lab_abort(void) { g_abort = 1; }
 int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab **out, char *err, size_t n) {
     if (!out) return fail(STRATA_LAB_EINVAL, err, n, "out is NULL");
     *out = NULL;
-    if (!model_dir || !o || o->struct_size < sizeof(strata_lab_opts)) return fail(STRATA_LAB_EINVAL, err, n, "bad opts");
+    if (!model_dir || !o || o->struct_size < offsetof(strata_lab_opts, decode_precision))
+        return fail(STRATA_LAB_EINVAL, err, n, "bad opts");
+    uint32_t dec_prec =
+        (o->struct_size >= offsetof(strata_lab_opts, decode_precision) + sizeof(uint32_t)) ? o->decode_precision : 0u;
+    if ((dec_prec & ~STRATA_LAB_DEC_HIFI2) != 0u) return fail(STRATA_LAB_EINVAL, err, n, "decode_precision has unknown bits");
     if (o->context < 8192u || o->context > 262144u) return fail(STRATA_LAB_EINVAL, err, n, "context must be in [8192, 262144]");
     if (o->mtp_k > 4u) return fail(STRATA_LAB_EINVAL, err, n, "mtp_k must be in [0, 4]");
     g_abort = 0;
@@ -130,6 +136,15 @@ int strata_lab_prefill(strata_lab *e, const int32_t *ids, uint32_t n_ids, uint32
     if ((uint64_t)n_ids + max_new > e->info.context) return fail(STRATA_LAB_EINVAL, err, n, "prompt + max_new exceeds the context");
     for (uint32_t i = 0; i < n_ids; ++i)
         if (ids[i] < 0 || ids[i] >= 248320) return fail(STRATA_LAB_EINVAL, err, n, "token id outside the vocabulary");
+    if (s) {
+        if (!isfinite(s->temperature)) return fail(STRATA_LAB_EINVAL, err, n, "sampler temperature is not finite");
+        if (s->temperature > 0.0f &&
+            (!isfinite(1.0f / s->temperature) || !(s->top_p > 0.0f && s->top_p <= 1.0f) ||
+             !(s->min_p >= 0.0f && s->min_p <= 1.0f) ||
+             !(s->repetition_penalty > 0.0f && isfinite(s->repetition_penalty) && isfinite(1.0f / s->repetition_penalty)) ||
+             !isfinite(s->presence_penalty) || !isfinite(s->frequency_penalty)))
+            return fail(STRATA_LAB_EINVAL, err, n, "sampler values out of range");
+    }
     strata_lab_reset(e, NULL, 0);
     e->sampled = s && s->temperature > 0.0f;
     e->seed = s ? (uint32_t)s->seed : 0u;

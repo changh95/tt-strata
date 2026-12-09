@@ -212,7 +212,7 @@ def test_router_and_shared_expert_formats_reach_the_open_and_info(tmp_path):
         def __init__(self, path):
             pass
 
-        def open(self, model_dir, context, mtp_k, router_fmt=0, shexp_fmt=0):
+        def open(self, model_dir, context, mtp_k, router_fmt=0, shexp_fmt=0, decode_precision=0):
             seen.append((router_fmt, shexp_fmt))
             return 1
 
@@ -230,6 +230,76 @@ def test_router_and_shared_expert_formats_reach_the_open_and_info(tmp_path):
                             (dict(lab_router_fmt="bf16"), (1, 0), ("bf16", "bfp4"))):
         info = L.LabBackend(ns_for("unused.so", tmp_path, **kw), api=Api).start(lambda m: None)
         assert seen[-1] == fmts and (info["lab_router_fmt"], info["lab_shexp_fmt"]) == names
+
+
+def test_decode_hifi2_reaches_the_open_and_info_and_old_opts_still_open(fake_lib, tmp_path, clean_env):
+    import ctypes
+    seen = []
+
+    class Api:
+        version = "stub"
+
+        def __init__(self, path):
+            pass
+
+        def open(self, model_dir, context, mtp_k, router_fmt=0, shexp_fmt=0, decode_precision=0):
+            seen.append(decode_precision)
+            return 1
+
+        def info(self, h):
+            return {"context": 8192, "vocab": L.VOCAB, "mtp_k": 4, "users": 1, "dram_mib_per_chip": 1, "prefill_aiclk_mhz": 0,
+                    "load_s": 0.1, "decode_image": "batch_mtp", "weights": "w 1", "build": "stub", "ple_load_s": 0.1,
+                    "ple_table_gib": 1.0, "ple_resident": "anon", "ple_format": "bfp4", "ttq_ahead_s": 0.0}
+
+        def abort(self):
+            pass
+
+    for kw, bits, name in (({}, 0, "lofi"), (dict(lab_decode_hifi2=False), 0, "lofi"),
+                           (dict(lab_decode_hifi2=True), L.DEC_HIFI2, "hifi2")):
+        info = L.LabBackend(ns_for("unused.so", tmp_path, **kw), api=Api).start(lambda m: None)
+        assert seen[-1] == bits and info["lab_decode_fidelity"] == name
+    assert L.DEC_HIFI2 == 4                                      # strata_lab.h STRATA_LAB_DEC_HIFI2
+
+    api = L.CApi(fake_lib)
+    h = api.open(str(tmp_path), 8192, 4, 1, 1, L.DEC_HIFI2)
+    assert api.close(h) is None
+    with pytest.raises(ValueError, match="decode_precision"):
+        api.open(str(tmp_path), 8192, 4, 0, 0, 1)                # unknown bit rejected
+
+    class OldOpts(ctypes.Structure):                             # 20-byte struct before decode_precision was added
+        _fields_ = [("struct_size", ctypes.c_uint32), ("context", ctypes.c_uint32), ("mtp_k", ctypes.c_uint32),
+                    ("router_fmt", ctypes.c_uint32), ("shexp_fmt", ctypes.c_uint32)]
+
+    old = OldOpts(ctypes.sizeof(OldOpts), 8192, 4, 0, 0)
+    assert ctypes.sizeof(OldOpts) == 20
+    hv = ctypes.c_void_p()
+    err = ctypes.create_string_buffer(L.ERR_LEN)
+    rc = api.lib.strata_lab_open(str(tmp_path).encode(), ctypes.cast(ctypes.byref(old), ctypes.POINTER(L.Opts)),
+                                 ctypes.byref(hv), err, L.ERR_LEN)
+    assert rc == L.OK and hv.value
+    assert api.close(hv.value) is None
+
+    too_small = OldOpts(16, 8192, 4, 0, 0)                       # struct_size < 20 rejected
+    hv2 = ctypes.c_void_p()
+    rc2 = api.lib.strata_lab_open(str(tmp_path).encode(), ctypes.cast(ctypes.byref(too_small), ctypes.POINTER(L.Opts)),
+                                  ctypes.byref(hv2), err, L.ERR_LEN)
+    assert rc2 == L.EINVAL and not hv2.value
+
+
+def test_nan_and_inf_sampler_values_are_rejected(fake_lib, tmp_path, clean_env):
+    b, _ = started(fake_lib, tmp_path)
+    with pytest.raises(ValueError, match="finite"):
+        L.sampler_of(Sampling(temperature=float("-inf")))
+    with pytest.raises(ValueError, match="finite"):
+        L.sampler_of(Sampling(temperature=float("nan")))
+    for args in ((float("nan"), 20, 1.0, 0.0, 1.0, 0.0, 0.0, 1), (float("-inf"), 20, 1.0, 0.0, 1.0, 0.0, 0.0, 1),
+                 (float("inf"), 20, 1.0, 0.0, 1.0, 0.0, 0.0, 1), (1e-40, 20, 1.0, 0.0, 1.0, 0.0, 0.0, 1),
+                 (0.7, 20, float("nan"), 0.0, 1.0, 0.0, 0.0, 1), (0.7, 20, 1.0, float("nan"), 1.0, 0.0, 0.0, 1),
+                 (0.7, 20, 1.0, 0.0, float("inf"), 0.0, 0.0, 1), (0.7, 20, 1.0, 0.0, 1.0, float("nan"), 0.0, 1),
+                 (0.7, 20, 1.0, 0.0, 1.0, 0.0, float("inf"), 1)):
+        with pytest.raises(ValueError):
+            b.api.prefill(b.h, [1, 2], 4, L.Sampler(*args))
+    b.close()
 
 
 def test_open_failures_and_close_errors_surface(fake_lib, tmp_path, clean_env):

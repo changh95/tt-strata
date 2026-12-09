@@ -67,6 +67,12 @@ static inline void gr_up_proj_and_mix_16(uint32_t stage_up, uint32_t norm4_l1, u
             tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, d0));
             tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, d8));
             tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, d0));
+            if (g_dec_hifi2) {
+                tensix_instruction(TT_OP_MVMUL(0u, 1u, 4u, d8));
+                tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, d0));
+                tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, d8));
+                tensix_instruction(TT_OP_MVMUL(0u, 1u, 2u, d0));
+            }
             tensix_instruction(TT_OP_MVMUL(3u, 1u, 7u, d8));
         }
     }
