@@ -110,7 +110,7 @@ def test_the_binding_reads_the_library_and_has_the_headers_struct_sizes(fake_lib
     sizeof = ctypes.CDLL(str(fake_lib)).fake_lab_sizeof
     sizeof.restype = ctypes.c_size_t
     sizeof.argtypes = [ctypes.c_int]
-    assert [sizeof(i) for i in range(4)] == [ctypes.sizeof(c) for c in (L.Opts, L.Info, L.Sampler, L.Result)]
+    assert [sizeof(i) for i in range(5)] == [ctypes.sizeof(c) for c in (L.Opts, L.Info, L.Sampler, L.Result, L.TierStats)]
 
 
 def test_start_opens_and_reports_the_engine_in_info(fake_lib, tmp_path, clean_env):
@@ -287,6 +287,45 @@ def test_decode_hifi2_reaches_the_open_and_info_and_old_opts_still_open(fake_lib
     rc2 = api.lib.strata_lab_open(str(tmp_path).encode(), ctypes.cast(ctypes.byref(too_small), ctypes.POINTER(L.Opts)),
                                   ctypes.byref(hv2), err, L.ERR_LEN)
     assert rc2 == L.EINVAL and not hv2.value
+
+
+def test_b2_expert_tier_opts_and_tier_stats(fake_lib, tmp_path, clean_env):
+    import ctypes
+    b, info = started(fake_lib, tmp_path, lab_expert_budget=38, lab_expert_spares=4,
+                      lab_expert_profile="data/expert-profile.bin", lab_adapt_every=0, lab_adapt_swaps=96)
+    assert info["lab_expert_budget_pct"] == "38"
+    assert info["lab_resident_slots"] == "195"
+    assert float(info["lab_host_arena_gib"]) == pytest.approx(63.28, abs=0.05)
+    ts = b.api.tier_stats(b.h)
+    assert ts is not None and ts["budget_pct"] == 38 and ts["resident_slots"] == 195 and ts["spares"] == 4
+    assert b.close() is None
+
+    api = L.CApi(fake_lib)
+    with pytest.raises(ValueError, match="expert_budget_pct"):
+        api.open(str(tmp_path), 8192, 4, expert_budget_pct=101)
+    with pytest.raises(ValueError, match="expert_spares"):
+        api.open(str(tmp_path), 8192, 4, expert_spares=65)
+    with pytest.raises(ValueError, match="adapt_every"):
+        api.open(str(tmp_path), 8192, 4, adapt_every=2000)
+    with pytest.raises(ValueError, match="adapt_swaps"):
+        api.open(str(tmp_path), 8192, 4, adapt_swaps=513)
+    with pytest.raises(ValueError, match="lab-expert-budget"):
+        L.LabBackend(ns_for(fake_lib, tmp_path, lab_expert_budget=0))
+    b_zero = L.LabBackend(ns_for(fake_lib, tmp_path, lab_expert_budget=50, lab_adapt_swaps=0))
+    assert b_zero.adapt_every == L.ADAPT_OFF and b_zero.adapt_swaps == 0
+
+    # 24-byte struct (with decode_precision, before B2 fields) is still accepted.
+    class PreB2Opts(ctypes.Structure):
+        _fields_ = [("struct_size", ctypes.c_uint32), ("context", ctypes.c_uint32), ("mtp_k", ctypes.c_uint32),
+                    ("router_fmt", ctypes.c_uint32), ("shexp_fmt", ctypes.c_uint32), ("decode_precision", ctypes.c_uint32)]
+    old24 = PreB2Opts(ctypes.sizeof(PreB2Opts), 8192, 4, 0, 0, L.DEC_HIFI2)
+    assert ctypes.sizeof(PreB2Opts) == 24
+    hv = ctypes.c_void_p()
+    err = ctypes.create_string_buffer(L.ERR_LEN)
+    rc = api.lib.strata_lab_open(str(tmp_path).encode(), ctypes.cast(ctypes.byref(old24), ctypes.POINTER(L.Opts)),
+                                 ctypes.byref(hv), err, L.ERR_LEN)
+    assert rc == L.OK and hv.value
+    assert api.close(hv.value) is None
 
 
 def test_nan_and_inf_sampler_values_are_rejected(fake_lib, tmp_path, clean_env):

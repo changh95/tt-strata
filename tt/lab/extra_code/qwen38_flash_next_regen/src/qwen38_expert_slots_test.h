@@ -680,6 +680,48 @@ inline void test_b2_host_tier_and_miss_encoding() {
         }
         slots.on_done(42u);
         need(slots.free_slots(0u) == 2u, "on_done reclaimed old slot 3");
+
+        // Multi-cycle cross-layer 2-gen ping-pong regression test (Critical #1):
+        // Cycle 1 modified Layer 0 in DRAM[gen 1] (leaving DRAM[gen 0] Layer 0 stale!).
+        // Cycle 2 modifies ONLY Layer 1 and flips back to DRAM[gen 0]: DRAM[gen 0] MUST receive BOTH Layer 0's
+        // Cycle-1 update AND Layer 1's Cycle-2 update!
+        std::fill(rlog.begin(), rlog.end(), 0u);
+        auto *l1 = (uint16_t *)(rlog.data() + TT_Q38_RLOG_STRIDE_SMALL);
+        l1[0] = 1u;
+        l1[1] = 1u;
+        l1[2] = q38_rlog_pack(6u, 1u, 10u); // hot miss e=6 on layer 1 -> replaces e=3 into spare slot 4
+        tier.record_route_log(rlog.data(), TT_Q38_RLOG_STRIDE_SMALL);
+        const uint32_t nsw2 = tier.run_adapt_cycle(sess, slots, hlay, arenas, laddrs, slot_tab_addr, slot_gen_stride,
+                                                   43u, new_gen);
+        need(nsw2 == 1u && new_gen == 0u && slots.active_gen() == 0u, "cycle 2 flips back to gen 0");
+        for (size_t c = 0u; c < 4u; ++c) {
+            const auto *gen0_row0 = (const uint16_t *)(sess.dram[c][0].data() + slot_tab_addr);
+            const auto *gen0_row1 =
+                (const uint16_t *)(sess.dram[c][0].data() + slot_tab_addr + TT_Q38_SLOT_ROW_BYTES);
+            need(gen0_row0[5] == 4u && gen0_row0[3] == TT_Q38_SLOT_MISS,
+                 "DRAM gen 0 Layer 0 synced with Cycle 1 update!");
+            need(gen0_row1[6] == 4u && gen0_row1[3] == TT_Q38_SLOT_MISS,
+                 "DRAM gen 0 Layer 1 synced with Cycle 2 update!");
+        }
+        slots.on_done(43u);
+
+        // Cycle 3: swap e=7 into Layer 0 (reusing reclaimed slot 3!) flipping to DRAM[gen 1] -> MUST also sync Layer 1!
+        std::fill(rlog.begin(), rlog.end(), 0u);
+        l0[0] = 1u;
+        l0[1] = 1u;
+        l0[2] = q38_rlog_pack(7u, 1u, 12u);
+        tier.record_route_log(rlog.data(), TT_Q38_RLOG_STRIDE_SMALL);
+        const uint32_t nsw3 = tier.run_adapt_cycle(sess, slots, hlay, arenas, laddrs, slot_tab_addr, slot_gen_stride,
+                                                   44u, new_gen);
+        need(nsw3 == 1u && new_gen == 1u && slots.active_gen() == 1u, "cycle 3 flips to gen 1");
+        for (size_t c = 0u; c < 4u; ++c) {
+            const auto *gen1_row0 = (const uint16_t *)(sess.dram[c][0].data() + slot_tab_addr + slot_gen_stride);
+            const auto *gen1_row1 = (const uint16_t *)(sess.dram[c][0].data() + slot_tab_addr + slot_gen_stride +
+                                                       TT_Q38_SLOT_ROW_BYTES);
+            need(gen1_row0[7] == 3u && gen1_row0[5] == 4u, "DRAM gen 1 Layer 0 reused freed slot 3");
+            need(gen1_row1[6] == 4u && gen1_row1[3] == TT_Q38_SLOT_MISS,
+                 "DRAM gen 1 Layer 1 synced with Cycle 2 update!");
+        }
         tier.stop_workers();
     }
 }

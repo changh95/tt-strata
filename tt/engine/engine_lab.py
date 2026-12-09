@@ -50,10 +50,22 @@ class LabAborted(RuntimeError):
 
 class Opts(ctypes.Structure):
     _fields_ = [("struct_size", ctypes.c_uint32), ("context", ctypes.c_uint32), ("mtp_k", ctypes.c_uint32),
-                ("router_fmt", ctypes.c_uint32), ("shexp_fmt", ctypes.c_uint32), ("decode_precision", ctypes.c_uint32)]
+                ("router_fmt", ctypes.c_uint32), ("shexp_fmt", ctypes.c_uint32), ("decode_precision", ctypes.c_uint32),
+                ("expert_budget_pct", ctypes.c_uint32), ("expert_spares", ctypes.c_uint32),
+                ("adapt_every", ctypes.c_uint32), ("adapt_swaps", ctypes.c_uint32),
+                ("expert_profile_path", ctypes.c_char_p)]
 
 
 DEC_HIFI2 = 4                         # strata_lab.h STRATA_LAB_DEC_HIFI2
+ADAPT_OFF = 0xFFFFFFFF                # strata_lab.h STRATA_LAB_ADAPT_OFF
+
+
+class TierStats(ctypes.Structure):
+    _fields_ = [("struct_size", ctypes.c_uint32), ("budget_pct", ctypes.c_uint32), ("resident_slots", ctypes.c_uint32),
+                ("spares", ctypes.c_uint32), ("host_arena_bytes", ctypes.c_uint64), ("picks_hit", ctypes.c_uint64),
+                ("picks_miss", ctypes.c_uint64), ("unique_hit", ctypes.c_uint64), ("unique_miss", ctypes.c_uint64),
+                ("swaps_total", ctypes.c_uint64), ("adapt_cycles", ctypes.c_uint64),
+                ("swap_ms_total", ctypes.c_double), ("p2p_ms_avg", ctypes.c_double)]
 
 
 class Info(ctypes.Structure):
@@ -145,6 +157,10 @@ class CApi:
         lib.strata_lab_abort.restype = None
         lib.strata_lab_abort.argtypes = []
         lib.strata_lab_get_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(Info)]
+        self._has_tier_stats = hasattr(lib, "strata_lab_get_tier_stats")
+        if self._has_tier_stats:
+            lib.strata_lab_get_tier_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(TierStats)]
+            lib.strata_lab_get_tier_stats.restype = ctypes.c_int
         lib.strata_lab_reset.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_size_t]
         lib.strata_lab_prefill.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_uint32, ctypes.c_uint32,
                                            ctypes.POINTER(Sampler), PROGRESS_FN, STOP_FN, ctypes.c_void_p, ctypes.POINTER(Result),
@@ -162,8 +178,11 @@ class CApi:
         self.version = lib.strata_lab_version().decode("utf-8", "replace")
 
     def open(self, model_dir: str, context: int, mtp_k: int, router_fmt: int = 0, shexp_fmt: int = 0,
-             decode_precision: int = 0) -> int:
-        opts = Opts(ctypes.sizeof(Opts), context, mtp_k, router_fmt, shexp_fmt, decode_precision)
+             decode_precision: int = 0, expert_budget_pct: int = 0, expert_spares: int = 0,
+             adapt_every: int = 0, adapt_swaps: int = 0, expert_profile_path: str | None = None) -> int:
+        prof = expert_profile_path.encode() if expert_profile_path else None
+        opts = Opts(ctypes.sizeof(Opts), context, mtp_k, router_fmt, shexp_fmt, decode_precision,
+                    expert_budget_pct, expert_spares, adapt_every, adapt_swaps, prof)
         h = ctypes.c_void_p()
         err = ctypes.create_string_buffer(ERR_LEN)
         raise_for(self.lib.strata_lab_open(model_dir.encode(), ctypes.byref(opts), ctypes.byref(h), err, ERR_LEN), err, "open")
@@ -173,6 +192,21 @@ class CApi:
 
     def abort(self) -> None:
         self.lib.strata_lab_abort()
+
+    def tier_stats(self, h: int) -> dict | None:
+        if not self._has_tier_stats:
+            return None
+        out = TierStats()
+        out.struct_size = ctypes.sizeof(TierStats)
+        raise_for(self.lib.strata_lab_get_tier_stats(h, ctypes.byref(out)), None, "tier_stats")
+        tot = out.picks_hit + out.picks_miss
+        return {"budget_pct": int(out.budget_pct), "resident_slots": int(out.resident_slots), "spares": int(out.spares),
+                "host_arena_gib": round(out.host_arena_bytes / float(1 << 30), 2),
+                "picks_hit": int(out.picks_hit), "picks_miss": int(out.picks_miss),
+                "hit_rate": round(out.picks_hit / tot, 4) if tot else 1.0,
+                "unique_hit": int(out.unique_hit), "unique_miss": int(out.unique_miss),
+                "swaps_total": int(out.swaps_total), "adapt_cycles": int(out.adapt_cycles),
+                "swap_ms_total": round(out.swap_ms_total, 2), "p2p_ms_avg": round(out.p2p_ms_avg, 3)}
 
     def info(self, h: int) -> dict:
         out = Info()
@@ -251,6 +285,22 @@ class LabBackend:
         self.router_fmt = 1 if getattr(ns, "lab_router_fmt", None) == "bf16" else 0      # C API router_fmt: 0 bfp8, 1 bf16
         self.shexp_fmt = 1 if getattr(ns, "lab_shexp_fmt", None) == "bfp8" else 0      # C API shexp_fmt: 0 bfp4, 1 bfp8
         self.decode_precision = DEC_HIFI2 if getattr(ns, "lab_decode_hifi2", False) else 0  # C API STRATA_LAB_DEC_HIFI2
+        b = getattr(ns, "lab_expert_budget", None)
+        if b is not None and not (1 <= int(b) <= 100):
+            raise ValueError(f"--lab-expert-budget must be in 1..100, got {b}")
+        self.expert_budget_pct = 0 if b is None else int(b)
+        sp = getattr(ns, "lab_expert_spares", None)
+        self.expert_spares = 0 if sp is None else int(sp)
+        ae = getattr(ns, "lab_adapt_every", None)
+        self.adapt_every = 0 if ae is None else (ADAPT_OFF if int(ae) == 0 else int(ae))
+        asw = getattr(ns, "lab_adapt_swaps", None)
+        if asw is not None and int(asw) == 0:
+            self.adapt_every = ADAPT_OFF
+            self.adapt_swaps = 0
+        else:
+            self.adapt_swaps = 0 if asw is None else int(asw)
+        self.expert_profile_path = getattr(ns, "lab_expert_profile", None)
+        self._has_tier_opts = any(x is not None for x in (b, sp, ae, asw, self.expert_profile_path))
         self.lib_path = Path(getattr(ns, "lab_lib", None) or os.environ.get(LIB_ENV) or LIB_DEFAULT)
         model = getattr(ns, "lab_model", None)
         if not model:
@@ -276,8 +326,13 @@ class LabBackend:
             if aborted.is_set():
                 return
             try:
-                box["h"] = self.api.open(str(self.model_dir), self.context, self.mtp_k, self.router_fmt, self.shexp_fmt,
-                                         self.decode_precision)
+                if self._has_tier_opts:
+                    box["h"] = self.api.open(str(self.model_dir), self.context, self.mtp_k, self.router_fmt, self.shexp_fmt,
+                                             self.decode_precision, self.expert_budget_pct, self.expert_spares,
+                                             self.adapt_every, self.adapt_swaps, self.expert_profile_path)
+                else:
+                    box["h"] = self.api.open(str(self.model_dir), self.context, self.mtp_k, self.router_fmt, self.shexp_fmt,
+                                             self.decode_precision)
             except BaseException as e:                    # noqa: BLE001
                 box["error"] = e
 
@@ -316,6 +371,12 @@ class LabBackend:
                  "ple_load_s": str(info["ple_load_s"]), "lab_ttq_ahead_s": str(info["ttq_ahead_s"]), "prefix_cache": "off",
                  "lab_router_fmt": "bf16" if self.router_fmt else "bfp8", "lab_shexp_fmt": "bfp8" if self.shexp_fmt else "bfp4",
                  "lab_decode_fidelity": "hifi2" if self.decode_precision & DEC_HIFI2 else "lofi"}
+        ts_fn = getattr(self.api, "tier_stats", None)
+        ts = ts_fn(self.h) if ts_fn is not None else None
+        if ts is not None:
+            pairs["lab_expert_budget_pct"] = str(ts["budget_pct"])
+            pairs["lab_resident_slots"] = str(ts["resident_slots"])
+            pairs["lab_host_arena_gib"] = str(ts["host_arena_gib"])
         pairs.update(self._replay(log))
         return pairs
 

@@ -23,6 +23,7 @@ static volatile int g_abort = 0;
 
 struct strata_lab {
     strata_lab_info info;
+    strata_lab_tier_stats tier;
     int eos_after, fail_at, round_ms, ascii;
     const char *close_err;
     int active, prefilled;
@@ -65,6 +66,7 @@ size_t fake_lab_sizeof(int which) {
     case 1: return sizeof(strata_lab_info);
     case 2: return sizeof(strata_lab_sampler);
     case 3: return sizeof(strata_lab_result);
+    case 4: return sizeof(strata_lab_tier_stats);
     default: return 0;
     }
 }
@@ -81,6 +83,19 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     uint32_t dec_prec =
         (o->struct_size >= offsetof(strata_lab_opts, decode_precision) + sizeof(uint32_t)) ? o->decode_precision : 0u;
     if ((dec_prec & ~STRATA_LAB_DEC_HIFI2) != 0u) return fail(STRATA_LAB_EINVAL, err, n, "decode_precision has unknown bits");
+    uint32_t exp_budget =
+        (o->struct_size >= offsetof(strata_lab_opts, expert_budget_pct) + sizeof(uint32_t)) ? o->expert_budget_pct : 0u;
+    uint32_t exp_spares =
+        (o->struct_size >= offsetof(strata_lab_opts, expert_spares) + sizeof(uint32_t)) ? o->expert_spares : 0u;
+    uint32_t adapt_every =
+        (o->struct_size >= offsetof(strata_lab_opts, adapt_every) + sizeof(uint32_t)) ? o->adapt_every : 0u;
+    uint32_t adapt_swaps =
+        (o->struct_size >= offsetof(strata_lab_opts, adapt_swaps) + sizeof(uint32_t)) ? o->adapt_swaps : 0u;
+    if (exp_budget > 100u) return fail(STRATA_LAB_EINVAL, err, n, "expert_budget_pct must be in [0, 100]");
+    if (exp_spares > 64u) return fail(STRATA_LAB_EINVAL, err, n, "expert_spares must be in [0, 64]");
+    if (adapt_every != STRATA_LAB_ADAPT_OFF && adapt_every > 1024u)
+        return fail(STRATA_LAB_EINVAL, err, n, "adapt_every must be in [0, 1024] or STRATA_LAB_ADAPT_OFF");
+    if (adapt_swaps > 512u) return fail(STRATA_LAB_EINVAL, err, n, "adapt_swaps must be in [0, 512]");
     if (o->context < 8192u || o->context > 262144u) return fail(STRATA_LAB_EINVAL, err, n, "context must be in [8192, 262144]");
     if (o->mtp_k > 4u) return fail(STRATA_LAB_EINVAL, err, n, "mtp_k must be in [0, 4]");
     g_abort = 0;
@@ -106,6 +121,11 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     snprintf(e->info.ple_resident, sizeof e->info.ple_resident, "anon");
     snprintf(e->info.ple_format, sizeof e->info.ple_format, "bfp4");
     e->info.ttq_ahead_s = 12.5;
+    e->tier.struct_size = sizeof(strata_lab_tier_stats);
+    e->tier.budget_pct = (exp_budget == 0u) ? 100u : exp_budget;
+    e->tier.resident_slots = (e->tier.budget_pct == 100u) ? 512u : (uint32_t)((512u * e->tier.budget_pct + 50u) / 100u);
+    e->tier.spares = (e->tier.budget_pct == 100u) ? 0u : (exp_spares ? exp_spares : 4u);
+    e->tier.host_arena_bytes = (e->tier.budget_pct == 100u) ? 0ull : (4ull * 16200ull * 1024ull * 1024ull);
     e->eos_after = env_int("FAKE_LAB_EOS_AFTER", -1);
     e->fail_at = env_int("FAKE_LAB_FAIL_AT", -1);
     e->round_ms = env_int("FAKE_LAB_ROUND_MS", 0);
@@ -118,6 +138,12 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
 int strata_lab_get_info(const strata_lab *e, strata_lab_info *out) {
     if (!e || !out) return STRATA_LAB_EINVAL;
     *out = e->info;
+    return STRATA_LAB_OK;
+}
+
+int strata_lab_get_tier_stats(const strata_lab *e, strata_lab_tier_stats *out) {
+    if (!e || !out || out->struct_size < sizeof(strata_lab_tier_stats)) return STRATA_LAB_EINVAL;
+    *out = e->tier;
     return STRATA_LAB_OK;
 }
 

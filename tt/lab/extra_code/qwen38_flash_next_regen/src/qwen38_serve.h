@@ -7,6 +7,7 @@
 #include <string>
 
 #include "qwen38_fw.h"
+#include "qwen38_host_tier.h"
 #include "tt_backend.h"
 
 namespace q38srv {
@@ -30,6 +31,12 @@ struct ServeOpts {
     bool kv_bfp4 = false;
     uint32_t bm_flags = 0u;            // tt-strata Q-L A3: extra batch_mtp compute flags (TT_BM_FLAG_HIFI2); 0 = tt-lab's default
     uint32_t dec_flags = 0u;           // tt-strata Q-L A3: extra decode compute flags (TT_DEC_FLAG_HIFI2); 0 = tt-lab's default
+    // tt-strata Q-L B2: budgeted GDDR6 + pinned host-RAM expert tier (0 = use env/defaults).
+    uint32_t expert_budget_pct = 0u;   // 0 = env (default 100); 1..100 = explicit budget %
+    uint32_t expert_spares = 0u;       // 0 = env/auto (4 when budgeted); 1..64 = explicit spares/layer
+    uint32_t adapt_every = 0u;         // 0 = env (default 4); 0xFFFFFFFFu = off (static); 1..1024 = explicit interval
+    uint32_t adapt_swaps = 0u;         // 0 = env (default 96); 1..512 = explicit max swaps/cycle
+    std::string expert_profile_path;   // empty = env; "none" = disable STRP profile
 };
 
 bool run_qwen38_serve(const ServeOpts &opts);

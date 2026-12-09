@@ -62,6 +62,7 @@ inline void UnifiedEngine::step_track1_decode(ActiveSlot &s) {
         }
     }, 30.0);
     l1_gdn_slot_ = 0;
+    on_decode_step_done(1u);
     ++s.pos;
     s.has_handoff_hres = false;
     if (!do_head) return;
@@ -278,6 +279,7 @@ inline void UnifiedEngine::step_bm_batch(const uint32_t *aslots, uint32_t B) {
                 if (s.finished) finalize_slot_output(s);
             }
         }
+        on_decode_step_done(B);
         return;
     }
 
@@ -469,6 +471,7 @@ inline void UnifiedEngine::step_bm_batch(const uint32_t *aslots, uint32_t B) {
         bm_prev_rows_ = B;
         for (uint32_t i = 0u; i < B; ++i) slots_[aslots[i]].h_row = i;
     }
+    on_decode_step_done(rows);
     for (uint32_t i = 0u; i < B; ++i)
         if (slots_[aslots[i]].finished) finalize_slot_output(slots_[aslots[i]]);
 }

@@ -93,8 +93,17 @@ class UnifiedEngine {
         }
 
         const auto t0 = std::chrono::steady_clock::now();
+        q38slots::HostTierOpts hto = q38slots::host_tier_opts_from_env();
+        if (opts.expert_budget_pct > 0u) hto.budget_pct = opts.expert_budget_pct;
+        if (opts.expert_spares > 0u) hto.spares = opts.expert_spares;
+        if (opts.adapt_every == 0xFFFFFFFFu) hto.adapt_every = 0u;
+        else if (opts.adapt_every > 0u) hto.adapt_every = opts.adapt_every;
+        if (opts.adapt_swaps > 0u) hto.adapt_swaps = opts.adapt_swaps;
+        if (!opts.expert_profile_path.empty()) hto.profile_path = opts.expert_profile_path;
+        if (hto.p2p_pull_stress) opts_.bm_flags |= TT_BM_FLAG_P2P_PULL_STRESS;
+
         rt_.open(opts.backend, opts.sim_path, 4u, blobs);
-        rt_.set_extra_flags(opts.bm_flags, opts.dec_flags);
+        rt_.set_extra_flags(opts_.bm_flags, opts_.dec_flags);
 
         q38uni::UnifiedLoadConfig cfg{};
         cfg.max_users = opts.max_users;
@@ -107,8 +116,16 @@ class UnifiedEngine {
         cfg.prefix_cache_slots = opts.prefix_cache_slots;
         cfg.reserve_vision_mb = want_vis ? 140u : 0u;
         cfg.expert_slots = q38slots::slot_layout_from_env(); // TT_Q38_EXPERT_LAYOUT, TT_Q38_EXPERT_SPARES
+        cfg.host_tier = hto;
 
         q38uni::load_unified_model(rt_, ttq, cfg, md_);
+        host_tier_.init(md_.host_tier_opts, TT_Q38_LAYERS, TT_Q38_NUM_EXPERTS, md_.resident_slots, md_.backbone_spares,
+                        md_.host_arena_bytes_total);
+        if (md_.host_tier_opts.enabled()) {
+            host_tier_.start_workers(rt_.num_chips());
+            rlog_buf_.assign(TT_Q38_RLOG_TOTAL_BYTES, 0u);
+            pf_hist_buf_.assign(size_t(TT_Q38_RLOG_LAYERS) * TT_Q38_SLOT_ROW_ENTRIES, 0u);
+        }
         ttq_ahead_s_ = ttq_ahead.finished() ? ttq_ahead.seconds() : -1.0;
         if (want_vis) {
             vis_.load(rt_, vis_path);
@@ -145,7 +162,27 @@ class UnifiedEngine {
         std::fflush(stdout);
     }
 
-    void shutdown() { rt_.shutdown(); }
+    void shutdown() {
+        host_tier_.stop_workers();
+        if (md_.host_tier_opts.enabled()) {
+            const auto &st = host_tier_.stats();
+            std::printf("[serve] Host tier summary: budget=%u%% hit_rate=%.2f%% (picks %llu/%llu, unique %.2f%%) "
+                        "swaps=%llu cycles=%llu swap_ms=%.1f verify=%llu\n",
+                        st.budget_pct, 100.0 * st.hit_rate(), (unsigned long long)st.picks_hit,
+                        (unsigned long long)(st.picks_hit + st.picks_miss), 100.0 * st.unique_hit_rate(),
+                        (unsigned long long)st.swaps_total, (unsigned long long)st.adapt_cycles, st.swap_ms_total,
+                        (unsigned long long)st.verify_checks);
+            std::fflush(stdout);
+        }
+        if (rt_.p2p_cmds() > 0u) {
+            const double p2p_ms = (double(rt_.p2p_cycles_sum()) / double(rt_.p2p_cmds())) / 1350000.0;
+            std::printf("[serve] B0 P2P timing: cmds=%llu avg_p2p_ms=%.3f stress=%d\n",
+                        (unsigned long long)rt_.p2p_cmds(), p2p_ms, int(md_.host_tier_opts.p2p_pull_stress));
+            std::fflush(stdout);
+        }
+        rt_.shutdown();
+        md_.host_arenas.clear();
+    }
 
     const ServeOpts &opts() const { return opts_; }
     bool vision_loaded() const { return vis_.loaded; }
@@ -175,6 +212,10 @@ class UnifiedEngine {
     double ple_load_s() const { return fast_ple_.memory().load_seconds(); }
     double ttq_ahead_s() const { return ttq_ahead_s_; } // the .ttq's read-ahead time; -1: the uploads finished first
     bool ple_table_iq4_nl() const { return fast_ple_.memory().format() == PleRowFormat::iq4_nl; }
+    const q38slots::HostTierStats &host_tier_stats() const { return host_tier_.stats(); }
+    double p2p_avg_ms() const {
+        return rt_.p2p_cmds() ? ((double(rt_.p2p_cycles_sum()) / double(rt_.p2p_cmds())) / 1350000.0) : 0.0;
+    }
 
     // Flush all live L1 GDN / CONV_B8 / MTP H_res state to DRAM before switching images or running Vision!
     void flush_all_l1_to_dram(bool flush_mtp_hres) {
@@ -283,10 +324,43 @@ class UnifiedEngine {
     void run_suffix_bm(ActiveSlot &s, uint32_t start_pos, uint32_t end_pos, bool compute_head, int32_t &out_tok);
     void step_track1_decode(ActiveSlot &s);
     void step_bm_batch(const uint32_t *aslots, uint32_t B);
+    void on_decode_step_done(uint32_t rows) {
+        if (!md_.host_tier_opts.enabled() || md_.route_log_dram_addr == 0u) return;
+        md_.slots.on_done(rt_.last_cmd_epoch());
+        const uint32_t rstride = (rows <= 5u) ? TT_Q38_RLOG_STRIDE_SMALL : TT_Q38_RLOG_STRIDE_LARGE;
+        rt_.session().read_dram(0u, 0u, md_.route_log_dram_addr, rlog_buf_.data(),
+                                size_t(TT_Q38_RLOG_LAYERS) * rstride);
+        host_tier_.record_route_log(rlog_buf_.data(), rstride);
+        if (host_tier_.step_adapt_due()) {
+            uint32_t new_gen = rt_.expert_gen();
+            if (host_tier_.run_adapt_cycle(rt_.session(), md_.slots, md_.host_lay, md_.host_arenas,
+                                           md_.moe_layer_addrs, md_.slot_tab_addr, md_.slot_gen_stride,
+                                           rt_.next_cmd_epoch(), new_gen) > 0u) {
+                rt_.set_expert_gen(new_gen);
+            }
+        }
+    }
+    void on_prefill_chunk_done(bool settle_now) {
+        if (!md_.host_tier_opts.enabled() || md_.pf_hist_dram_addr == 0u) return;
+        md_.slots.on_done(rt_.last_cmd_epoch());
+        rt_.session().read_dram(0u, 0u, md_.pf_hist_dram_addr, pf_hist_buf_.data(), TT_Q38_PF_HIST_BYTES);
+        host_tier_.record_pf_hist(pf_hist_buf_.data(), &md_.slots, 64u);
+        if (settle_now && host_tier_.opts().adapt_every > 0u && host_tier_.opts().adapt_swaps > 0u) {
+            uint32_t new_gen = rt_.expert_gen();
+            if (host_tier_.run_adapt_cycle(rt_.session(), md_.slots, md_.host_lay, md_.host_arenas,
+                                           md_.moe_layer_addrs, md_.slot_tab_addr, md_.slot_gen_stride,
+                                           rt_.next_cmd_epoch(), new_gen) > 0u) {
+                rt_.set_expert_gen(new_gen);
+            }
+        }
+    }
 
     ServeOpts opts_{};
     q38uni::Qwen38UnifiedRuntime rt_;
     q38uni::UnifiedModelDesc md_;
+    q38slots::HostExpertTier host_tier_;
+    std::vector<uint8_t> rlog_buf_;
+    std::vector<uint16_t> pf_hist_buf_;
     q38uni::UnifiedVisionTower vis_;
     PagedPrefixCache pcache_;
     q38bm_dev::BmFastPleTable fast_ple_;

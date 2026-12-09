@@ -57,9 +57,32 @@ typedef struct strata_lab_opts {
                                 //   STRATA_LAB_DEC_HIFI2 (4): BFP8 dense matvecs at HiFi2 (two fidelity phases) in batch_mtp
                                 //   and Track 1 decode (projections, GDN/QSA out_proj, GR down/up, BFP8 shared expert, PLE,
                                 //   LM head, MTP fc).
+    // Q-L B2 budgeted GDDR6 + pinned host-RAM expert tier (appended after 24-byte layout; older 20/24-byte structs accepted):
+    uint32_t expert_budget_pct; // 0 = env/default (100 = all resident); 1..100 = % of backbone experts resident in GDDR6
+    uint32_t expert_spares;     // 0 = env/auto (4 when budgeted); 1..64 = spare slots per backbone layer
+    uint32_t adapt_every;       // 0 = env/default (4); 0xFFFFFFFFu = off (static); 1..1024 = rounds between LFU-decay swaps
+    uint32_t adapt_swaps;       // 0 = env/default (96); 1..512 = max swaps per adapt cycle across all backbone layers
+    const char *expert_profile_path; // NULL or "" = env/none; path to STRP v1 profile; "none" = disable profile
 } strata_lab_opts;
 
 #define STRATA_LAB_DEC_HIFI2 4u
+#define STRATA_LAB_ADAPT_OFF 0xFFFFFFFFu
+
+typedef struct strata_lab_tier_stats {
+    uint32_t struct_size;       // caller sets sizeof(strata_lab_tier_stats)
+    uint32_t budget_pct;        // active budget % (1..100)
+    uint32_t resident_slots;    // resident backbone expert slots per layer
+    uint32_t spares;            // spare slots per backbone layer
+    uint64_t host_arena_bytes;  // total pinned host-RAM expert arena bytes across all chips
+    uint64_t picks_hit;         // cumulative expert route picks served from GDDR6
+    uint64_t picks_miss;        // cumulative expert route picks pulled from pinned host RAM
+    uint64_t unique_hit;        // cumulative unique expert hits
+    uint64_t unique_miss;       // cumulative unique expert misses
+    uint64_t swaps_total;       // cumulative LFU-decay expert swaps published
+    uint64_t adapt_cycles;      // cumulative LFU-decay adapt cycles executed
+    double swap_ms_total;       // cumulative host BAR4 WC swap time (ms)
+    double p2p_ms_avg;          // average PCIe P2P all-gather time per batch_mtp forward (ms)
+} strata_lab_tier_stats;
 
 typedef struct strata_lab_info {
     uint32_t context;
@@ -117,6 +140,7 @@ STRATA_LAB_EXPORT int strata_lab_open(const char *model_dir, const strata_lab_op
 STRATA_LAB_EXPORT void strata_lab_abort(void);
 
 STRATA_LAB_EXPORT int strata_lab_get_info(const strata_lab *e, strata_lab_info *out);
+STRATA_LAB_EXPORT int strata_lab_get_tier_stats(const strata_lab *e, strata_lab_tier_stats *out);
 
 // Drops the request in progress, if any (the slot is released; no prefix is saved). Cheap; prefill calls it first.
 STRATA_LAB_EXPORT int strata_lab_reset(strata_lab *e, char *err, size_t err_len);

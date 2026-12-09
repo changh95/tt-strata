@@ -119,6 +119,26 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
         (opts->struct_size >= offsetof(strata_lab_opts, decode_precision) + sizeof(uint32_t)) ? opts->decode_precision : 0u;
     if ((dec_prec & ~STRATA_LAB_DEC_HIFI2) != 0u)
         return fail(STRATA_LAB_EINVAL, err, err_len, "decode_precision has unknown bits");
+    const uint32_t exp_budget =
+        (opts->struct_size >= offsetof(strata_lab_opts, expert_budget_pct) + sizeof(uint32_t)) ? opts->expert_budget_pct : 0u;
+    const uint32_t exp_spares =
+        (opts->struct_size >= offsetof(strata_lab_opts, expert_spares) + sizeof(uint32_t)) ? opts->expert_spares : 0u;
+    const uint32_t adapt_every =
+        (opts->struct_size >= offsetof(strata_lab_opts, adapt_every) + sizeof(uint32_t)) ? opts->adapt_every : 0u;
+    const uint32_t adapt_swaps =
+        (opts->struct_size >= offsetof(strata_lab_opts, adapt_swaps) + sizeof(uint32_t)) ? opts->adapt_swaps : 0u;
+    const char *exp_profile =
+        (opts->struct_size >= offsetof(strata_lab_opts, expert_profile_path) + sizeof(const char *))
+            ? opts->expert_profile_path
+            : nullptr;
+    if (exp_budget > 100u)
+        return fail(STRATA_LAB_EINVAL, err, err_len, "expert_budget_pct must be in [0, 100]");
+    if (exp_spares > 64u)
+        return fail(STRATA_LAB_EINVAL, err, err_len, "expert_spares must be in [0, 64]");
+    if (adapt_every != STRATA_LAB_ADAPT_OFF && adapt_every > 1024u)
+        return fail(STRATA_LAB_EINVAL, err, err_len, "adapt_every must be in [0, 1024] or STRATA_LAB_ADAPT_OFF");
+    if (adapt_swaps > 512u)
+        return fail(STRATA_LAB_EINVAL, err, err_len, "adapt_swaps must be in [0, 512]");
     if (opts->context < 8192u || opts->context > 262144u)
         return fail(STRATA_LAB_EINVAL, err, err_len, "context must be in [8192, 262144]");
     if (opts->mtp_k > TT_BM_MAX_MTP_K) return fail(STRATA_LAB_EINVAL, err, err_len, "mtp_k must be in [0, 4]");
@@ -151,6 +171,11 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
         so.bm_flags |= TT_BM_FLAG_HIFI2;
         so.dec_flags |= TT_DEC_FLAG_HIFI2;
     }
+    so.expert_budget_pct = exp_budget;
+    so.expert_spares = exp_spares;
+    so.adapt_every = adapt_every;
+    so.adapt_swaps = adapt_swaps;
+    if (exp_profile != nullptr && *exp_profile != '\0') so.expert_profile_path = exp_profile;
     so.prefix_cache_slots = 0;                      // no prefix reuse (phase C): every request starts at position 0
     so.vision_mode = q38srv::VisionMode::off;
     so.kv_bfp4 = false;                             // Track 3 prefill needs BFP8 KV (Track 3 rejects kv_bfp4)
@@ -196,6 +221,27 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
 int strata_lab_get_info(const strata_lab *e, strata_lab_info *out) {
     if (e == nullptr || out == nullptr) return STRATA_LAB_EINVAL;
     *out = e->info;
+    return STRATA_LAB_OK;
+}
+
+int strata_lab_get_tier_stats(const strata_lab *e, strata_lab_tier_stats *out) {
+    if (e == nullptr || out == nullptr || out->struct_size < sizeof(strata_lab_tier_stats)) return STRATA_LAB_EINVAL;
+    const auto &st = e->eng.host_tier_stats();
+    strata_lab_tier_stats res{};
+    res.struct_size = sizeof(strata_lab_tier_stats);
+    res.budget_pct = st.budget_pct;
+    res.resident_slots = st.resident_slots;
+    res.spares = st.spares;
+    res.host_arena_bytes = st.host_arena_bytes_total;
+    res.picks_hit = st.picks_hit;
+    res.picks_miss = st.picks_miss;
+    res.unique_hit = st.unique_hit;
+    res.unique_miss = st.unique_miss;
+    res.swaps_total = st.swaps_total;
+    res.adapt_cycles = st.adapt_cycles;
+    res.swap_ms_total = st.swap_ms_total;
+    res.p2p_ms_avg = e->eng.p2p_avg_ms();
+    *out = res;
     return STRATA_LAB_OK;
 }
 

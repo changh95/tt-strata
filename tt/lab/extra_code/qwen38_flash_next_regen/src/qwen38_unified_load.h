@@ -144,21 +144,56 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
     md.dec_layers.assign(TT_Q38_TOTAL_LAYERS, DecLayerDesc{});
     md.bm_layers.assign(TT_Q38_TOTAL_LAYERS, BmLayerDesc{});
 
-    // Expert slot tables: every layer's placement and table from the layout (qwen38_expert_slots_host.h).
+    // Expert slot tables & Q-L B2 budgeted host-RAM expert tier (backbone 0..max_layers-1 budgeted; MTP L48 resident).
     md.slot_opts = cfg.expert_slots;
-    const uint32_t n_slots = TT_Q38_NUM_EXPERTS + md.slot_opts.spares;
-    md.slots.init(TT_Q38_TOTAL_LAYERS, TT_Q38_NUM_EXPERTS, n_slots);
-    std::vector<q38slots::LayerSlots> slot_plan(TT_Q38_TOTAL_LAYERS);
+    md.host_tier_opts = cfg.host_tier;
+    const uint32_t h_blks = 160u / uint32_t(nc), h_bpc = (h_blks + 7u) / 8u;
+    const uint32_t dn_k = uint32_t(nc) * TT_Q38_MOE_INTER_CHIP, dn_sb = u_align64(dn_k * 9u);
+    md.host_lay = q38slots::HostExpertLayout{h_bpc, dn_sb};
+    const uint64_t host_layer_bytes = md.host_lay.layer_bytes(TT_Q38_NUM_EXPERTS);
+
+    const q38slots::BudgetedPlan bp = q38slots::build_budgeted_plan(
+        md.host_tier_opts, md.slot_opts, TT_Q38_TOTAL_LAYERS, cfg.max_layers, TT_Q38_NUM_EXPERTS);
+    md.resident_slots = bp.resident_slots;
+    md.backbone_spares = bp.spares;
+    md.slots.init_per_layer(TT_Q38_TOTAL_LAYERS, TT_Q38_NUM_EXPERTS, bp.n_slots);
     for (uint32_t l = 0u; l < TT_Q38_TOTAL_LAYERS; ++l) {
-        slot_plan[l] = q38slots::layer_slots(md.slot_opts, l, TT_Q38_NUM_EXPERTS);
-        md.slots.set_layer(l, slot_plan[l].table);
+        md.slots.set_layer(l, bp.layers[l].table);
     }
+    for (size_t c = 0u; c < 4u; ++c) rt.set_host_arena_iova(c, 0u);
+
+    if ((bp.host_tier || md.host_tier_opts.p2p_pull_stress) && !rt.is_silicon()) {
+        throw std::runtime_error("load_unified_model: pinned host expert tier / P2P pull stress requires silicon");
+    }
+
+    if (bp.host_tier) {
+        const size_t arena_bytes = size_t(uint64_t(cfg.max_layers) * host_layer_bytes);
+        constexpr size_t kAlign2M = 2ull << 20;
+        const size_t mapped_bytes = (arena_bytes + kAlign2M - 1u) & ~(kAlign2M - 1u);
+        md.host_arenas.resize(nc);
+        try {
+            for (size_t c = 0u; c < nc; ++c) {
+                md.host_arenas[c] = rt.session().alloc_host_arena(c, arena_bytes, (nc - c) * mapped_bytes);
+            }
+        } catch (...) {
+            rt.session().unpin_host_ro(md.host_arenas);
+            throw;
+        }
+        md.host_arena_bytes_total = uint64_t(nc) * uint64_t(md.host_arenas[0].mapped_bytes);
+    }
+
     auto moe_slots = [&](uint32_t l) {
         UniMoeSlots u{};
         u.layer = l;
-        u.n_slots = n_slots;
-        u.placement = slot_plan[l].placement.data();
-        u.table = slot_plan[l].table.data();
+        u.n_slots = bp.n_slots[l];
+        u.placement = bp.layers[l].placement.data();
+        u.table = bp.layers[l].table.data();
+        u.host_lay = md.host_lay;
+        if (bp.host_tier && l < cfg.max_layers) {
+            for (size_t c = 0u; c < nc; ++c) {
+                u.host_arena_layer[c] = md.host_arenas[c].va + uint64_t(l) * host_layer_bytes;
+            }
+        }
         return u;
     };
     auto moe_verified = [&](const UniMoeSlots &u) {
@@ -378,8 +413,55 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
         moe_verified(us);
     }
 
-    // 4b. Expert slot tables: both generations in DRAM ch 0 of every chip, read back whole; every layer's descriptors name
-    //     generation 0's row (the commands carry the generation, rt.expert_gen()).
+    // 4b. Pin populated host-RAM expert arenas (Q-L B2) + allocate Chip 0 route log / prefill histogram + upload slot tables.
+    if (bp.host_tier) {
+        double pin_ms_max = 0.0;
+        long thp_min = -1;
+        for (size_t c = 0u; c < nc; ++c) {
+            rt.session().pin_host_arena_ro(md.host_arenas[c], false);
+            rt.session().seal_host_ro(md.host_arenas[c]);
+            rt.set_host_arena_iova(c, md.host_arenas[c].iova);
+            if (rt.is_silicon() && md.host_arenas[c].iova == 0u) {
+                throw std::runtime_error("load_unified_model: chip " + std::to_string(c) + " pinned host arena IOVA is 0");
+            }
+            pin_ms_max = std::max(pin_ms_max, md.host_arenas[c].pin_ms);
+            thp_min = (c == 0u) ? md.host_arenas[c].thp_kib : std::min(thp_min, md.host_arenas[c].thp_kib);
+        }
+        md.route_log_dram_addr = rt.alloc_dram_ch0(TT_Q38_RLOG_TOTAL_BYTES);
+        md.pf_hist_dram_addr = rt.alloc_dram_ch0(TT_Q38_PF_HIST_BYTES);
+        std::vector<uint8_t> zrl(std::max<uint32_t>(TT_Q38_RLOG_TOTAL_BYTES, TT_Q38_PF_HIST_BYTES), 0u);
+        rt.session().write_dram(0u, 0u, md.route_log_dram_addr, zrl.data(), TT_Q38_RLOG_TOTAL_BYTES);
+        rt.session().write_dram(0u, 0u, md.pf_hist_dram_addr, zrl.data(), TT_Q38_PF_HIST_BYTES);
+        std::printf("[serve] Host tier: budget=%u%% resident=%u+%u spares/L profile=%s adapt_every=%u adapt_swaps=%u "
+                    "arena=%zu x %.2f GiB (%.2f GiB total, pin_max=%.1f ms, thp_min=%ld MiB)\n",
+                    bp.budget_pct, bp.resident_slots, bp.spares, bp.used_profile ? "strp" : "none",
+                    md.host_tier_opts.adapt_every, md.host_tier_opts.adapt_swaps, nc,
+                    double(md.host_arenas[0].mapped_bytes) / double(1ull << 30),
+                    double(md.host_arena_bytes_total) / double(1ull << 30), pin_ms_max,
+                    thp_min >= 0 ? (thp_min >> 10) : -1L);
+        std::fflush(stdout);
+    } else if (md.host_tier_opts.p2p_pull_stress) {
+        // B0 P2P+pull worst-case stress at budget=100%: pin 256 MiB/chip read-only so helper 55 saturates PCIe Gen4 x4.
+        md.host_arenas = rt.session().pin_host_ro(256ull << 20);
+        for (size_t c = 0u; c < nc; ++c) {
+            rt.session().seal_host_ro(md.host_arenas[c]);
+            rt.set_host_arena_iova(c, md.host_arenas[c].iova);
+        }
+        md.host_arena_bytes_total = uint64_t(nc) * uint64_t(md.host_arenas[0].mapped_bytes);
+        std::printf("[serve] B0 P2P+pull stress arena pinned: %zu x 256 MiB (TT_BM_FLAG_P2P_PULL_STRESS active)\n", nc);
+        std::fflush(stdout);
+    }
+
+    md.bm_gd.host_exp_stride = md.pf_gd.host_exp_stride = md.dec_gd.host_exp_stride = md.host_lay.exp_stride();
+    md.bm_gd.route_log_dram_addr = md.dec_gd.route_log_dram_addr = md.route_log_dram_addr;
+    md.pf_gd.pf_hist_dram_addr = md.pf_hist_dram_addr;
+
+    md.moe_layer_addrs.resize(cfg.max_layers);
+    for (uint32_t l = 0u; l < cfg.max_layers; ++l) {
+        md.moe_layer_addrs[l] = {md.bm_layers[l].moe_gu_dram_addr, md.bm_layers[l].moe_gu_half_addr,
+                                 md.bm_layers[l].moe_dn_dram_addr};
+    }
+
     if (md.slot_opts.mode != q38slots::SlotMode::off) {
         md.slot_gen_stride = uint32_t(md.slots.gen_size_bytes());
         md.slot_tab_addr = rt.alloc_dram_ch0(2u * md.slot_gen_stride);
@@ -394,14 +476,16 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
         bl.moe_slot_tab_addr = pl.moe_slot_tab_addr = md.slot_tab_addr ? (md.slot_tab_addr + l * TT_Q38_SLOT_ROW_BYTES) : 0u;
         bl.moe_slot_gen_stride = pl.moe_slot_gen_stride = md.slot_gen_stride;
         bl.moe_ek = pl.moe_ek = TT_Q38_NUM_EXPERTS | (TT_Q38_TOP_K << 16);
-        bl.moe_n_slots = pl.moe_n_slots = n_slots;
+        bl.moe_n_slots = pl.moe_n_slots = bp.n_slots[l];
+        bl.host_layer_off64 = pl.host_layer_off64 =
+            (bp.host_tier && l < cfg.max_layers) ? uint32_t((uint64_t(l) * host_layer_bytes) >> 6) : 0xFFFFFFFFu;
     }
     rt.set_expert_gen(md.slots.active_gen());
-    std::printf("[serve] Expert slots: layout=%s seed=%llu spares=%u slots/layer=%u table=%s | read-back: %u of %u sampled slots "
+    std::printf("[serve] Expert slots: layout=%s seed=%llu spares=%u slots/layer=%u(mtp=%u) table=%s | read-back: %u of %u sampled slots "
                 "hold the expert their table names\n",
-                q38slots::slot_mode_name(md.slot_opts.mode), (unsigned long long)md.slot_opts.seed, md.slot_opts.spares,
-                n_slots, md.slot_tab_addr ? "DRAM ch0" : "none", md.slot_verify_checked - md.slot_verify_bad,
-                md.slot_verify_checked);
+                q38slots::slot_mode_name(md.slot_opts.mode), (unsigned long long)md.slot_opts.seed, bp.spares,
+                bp.n_slots[0], bp.n_slots[TT_Q38_TOTAL_LAYERS - 1u], md.slot_tab_addr ? "DRAM ch0" : "none",
+                md.slot_verify_checked - md.slot_verify_bad, md.slot_verify_checked);
     std::fflush(stdout);
 
     md.budget.weights_and_slots_mb = rt.dram_used_mb();
@@ -466,6 +550,7 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
         dl.moe_slot_gen_stride = bl.moe_slot_gen_stride;
         dl.moe_ek = bl.moe_ek;
         dl.moe_n_slots = bl.moe_n_slots;
+        dl.host_layer_off64 = bl.host_layer_off64;
     }
 
     // 7. Auto-sized CoW Paged Prefix Cache Pool strictly under 31.0 GiB/chip!

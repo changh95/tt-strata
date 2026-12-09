@@ -182,6 +182,9 @@ static inline uint32_t pf_moe_gu_addr_t1(const PfLayerDesc &ld, uint32_t e, uint
 [[gnu::noinline, gnu::optimize("Os")]] static uint64_t pf_host_exp_base(const PfLayerDesc &ld, uint32_t enc_e) {
     const auto &gd = *(const PfGlobalDesc *)(TT_PF_L1_LAYERS_ADDR + kPfGlobalOff);
     const uint64_t arena = (uint64_t(gd.host_arena_hi) << 32) | gd.host_arena_lo;
+    if (arena == 0u || ld.host_layer_off64 == 0xFFFFFFFFu) {
+        return 0ull;
+    }
     return arena + (uint64_t(ld.host_layer_off64) << 6) + uint64_t(q38_slot_index(enc_e)) * gd.host_exp_stride;
 }
 
@@ -192,6 +195,7 @@ static inline void pf_moe_fetch_gu_pair(const PfLayerDesc &ld, uint32_t e, uint3
     constexpr uint32_t kGuSb = TT_Q38_DIM * 9u, kPairBytes = 2u * kGuSb, kHalf = kGuSb / 2u;
     if (__builtin_expect(q38_slot_is_miss(e), 0)) {
         const uint64_t eb = pf_host_exp_base(ld, e);
+        if (eb == 0ull) return;
         if (s >= 8u) {
             const uint32_t ch0 = (s - 8u) * 4u;
             for (uint32_t side = 0u; side < 2u; ++side) {
@@ -236,8 +240,10 @@ static inline void pf_moe_fetch_gu_pair(const PfLayerDesc &ld, uint32_t e, uint3
                                                                        uint32_t dst_l1, uint32_t id, uint32_t vc) {
     const uint32_t ch = blk & 7u, b_ch = blk >> 3;
     if (__builtin_expect(q38_slot_is_miss(e), 0)) {
-        noc_read_pcie_async(pf_host_exp_base(ld, e) + 460800u + uint64_t(ch * blk_per_ch + b_ch) * dn_sb, dst_l1, dn_sb,
-                            id, vc);
+        const uint64_t eb = pf_host_exp_base(ld, e);
+        if (eb != 0ull) {
+            noc_read_pcie_async(eb + 460800u + uint64_t(ch * blk_per_ch + b_ch) * dn_sb, dst_l1, dn_sb, id, vc);
+        }
     } else {
         noc_read_async(g_cfg.dram_noc0[ch], ld.moe_dn_dram_addr + (e * blk_per_ch + b_ch) * dn_sb, dst_l1, dn_sb, id,
                        vc);

@@ -125,6 +125,18 @@ def build_parser() -> argparse.ArgumentParser:
     lab.add_argument("--lab-decode-hifi2", action="store_true",
                      help="BFP8 dense matvecs at HiFi2 (two fidelity phases) in batch_mtp and Track 1 decode instead of LoFi "
                           "(C API decode_precision STRATA_LAB_DEC_HIFI2 = 4; default off = tt-lab's LoFi)")
+    lab.add_argument("--lab-expert-budget", type=int, default=None, metavar="PCT",
+                     help="Q-L B2: percentage (1..100, default 100 = all resident) of backbone experts held in GDDR6; "
+                          "< 100 pins the 48-layer backbone in anonymous host RAM and pulls misses directly to L1")
+    lab.add_argument("--lab-expert-profile", default=None, metavar="PATH",
+                     help="Q-L B2: STRP v1 ranked expert profile (.bin, e.g. data/expert-profile.bin) for initial hot placement "
+                          "('none' disables)")
+    lab.add_argument("--lab-expert-spares", type=int, default=None, metavar="N",
+                     help="Q-L B2: spare GDDR6 slots per backbone layer for zero-race LFU-decay swaps (default 4 when budgeted)")
+    lab.add_argument("--lab-adapt-every", type=int, default=None, metavar="N",
+                     help="Q-L B2: rounds between LFU-decay swap cycles (default 4; 0 = static residency, swaps off)")
+    lab.add_argument("--lab-adapt-swaps", type=int, default=None, metavar="N",
+                     help="Q-L B2: maximum swaps per LFU-decay adapt cycle across all backbone layers (default 96)")
     d = p.add_argument_group("demo backend")
     d.add_argument("--hardware-profile", help=f"the demo's hardware profile, one of {', '.join(sorted(H.PROFILES))} (tt/engine/host_profiles.py)")
     d.add_argument("--checkpoint", help="directory of the 131 shards at the demo's pinned revision")

@@ -211,7 +211,7 @@ static inline void noc_read_async(uint32_t src_coord, uint32_t src_addr, uint32_
 // 64-bit PCIe NoC read from pinned host-RAM expert arena (Q-L B2): handles 4 GiB IOVA crossings and restores MID=0.
 [[gnu::noinline, gnu::optimize("Os")]] static void noc_read_pcie_async(uint64_t src_addr, uint32_t dst_l1,
                                                                        uint32_t bytes, uint32_t id) {
-    if (bytes == 0u) {
+    if (bytes == 0u || src_addr == 0ull) {
         return;
     }
     auto *b = (volatile uint32_t *)(NOC0_BASE + NOC_READ_BUF * NOC_CMD_BUF_OFFSET);

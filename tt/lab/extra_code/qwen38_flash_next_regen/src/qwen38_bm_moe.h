@@ -15,14 +15,19 @@ namespace q38bm {
 [[gnu::noinline, gnu::optimize("Os")]] static uint64_t bm_host_exp_base(const BmLayerDesc &ld, uint32_t enc_e) {
     const auto &gd = *(const BmGlobalDesc *)(TT_BM_L1_LAYERS_ADDR + kBmGlobalOff);
     const uint64_t arena = (uint64_t(gd.host_arena_hi) << 32) | gd.host_arena_lo;
+    if (arena == 0u || ld.host_layer_off64 == 0xFFFFFFFFu) {
+        return 0ull;
+    }
     return arena + (uint64_t(ld.host_layer_off64) << 6) + uint64_t(q38_slot_index(enc_e)) * gd.host_exp_stride;
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static void bm_moe_read_dn_miss(const BmLayerDesc &ld, uint32_t enc_e,
                                                                        uint32_t ch, uint32_t b_ch, uint32_t blk_per_ch,
                                                                        uint32_t dn_sb, uint32_t dst_l1, uint32_t id) {
-    noc_read_pcie_async(bm_host_exp_base(ld, enc_e) + 460800u + uint64_t(ch * blk_per_ch + b_ch) * dn_sb, dst_l1,
-                        dn_sb, id);
+    const uint64_t eb = bm_host_exp_base(ld, enc_e);
+    if (eb != 0ull) {
+        noc_read_pcie_async(eb + 460800u + uint64_t(ch * blk_per_ch + b_ch) * dn_sb, dst_l1, dn_sb, id);
+    }
 }
 #endif
 
@@ -36,8 +41,11 @@ namespace q38bm {
     const uint32_t len = is_half ? kGuHalfSb : kPairBytes;
 #if TT_BM_ENABLE_HOST_PULL
     if (__builtin_expect(q38_slot_is_miss(enc_e), 0)) {
-        const uint64_t off = is_half ? (368640u + uint64_t(ch) * kGuHalfSb) : (uint64_t(ch) * kPairBytes);
-        noc_read_pcie_async(bm_host_exp_base(ld, enc_e) + off, dst_l1, len, id);
+        const uint64_t eb = bm_host_exp_base(ld, enc_e);
+        if (eb != 0ull) {
+            const uint64_t off = is_half ? (368640u + uint64_t(ch) * kGuHalfSb) : (uint64_t(ch) * kPairBytes);
+            noc_read_pcie_async(eb + off, dst_l1, len, id);
+        }
         return;
     }
 #endif

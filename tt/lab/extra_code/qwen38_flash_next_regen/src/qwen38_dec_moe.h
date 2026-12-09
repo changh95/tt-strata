@@ -28,6 +28,9 @@ constexpr uint32_t ID_SLOT_ROW = 15u;
 [[gnu::noinline, gnu::optimize("Os")]] static uint64_t dec_host_exp_base(const DecLayerDesc &ld, uint32_t enc_e) {
     const auto &gd = *(const DecGlobalDesc *)(TT_DEC_L1_LAYERS_ADDR + kDecGlobalOff);
     const uint64_t arena = (uint64_t(gd.host_arena_hi) << 32) | gd.host_arena_lo;
+    if (arena == 0u || ld.host_layer_off64 == 0xFFFFFFFFu) {
+        return 0ull;
+    }
     return arena + (uint64_t(ld.host_layer_off64) << 6) + uint64_t(q38_slot_index(enc_e)) * gd.host_exp_stride;
 }
 
@@ -35,7 +38,8 @@ constexpr uint32_t ID_SLOT_ROW = 15u;
                                                                         uint32_t ch, uint32_t dst_l1, uint32_t id) {
     constexpr uint32_t kGuHalfSb = (TT_Q38_DIM * 9u) / 2u;
     if (__builtin_expect(q38_slot_is_miss(enc_e), 0)) {
-        noc_read_pcie_async(dec_host_exp_base(ld, enc_e) + 368640u + uint64_t(ch) * kGuHalfSb, dst_l1, kGuHalfSb, id);
+        const uint64_t eb = dec_host_exp_base(ld, enc_e);
+        if (eb != 0ull) noc_read_pcie_async(eb + 368640u + uint64_t(ch) * kGuHalfSb, dst_l1, kGuHalfSb, id);
     } else {
         noc_read_async(g_cfg.dram_coord[ch], ld.moe_gu_half_addr + enc_e * kGuHalfSb, dst_l1, kGuHalfSb, id);
     }
@@ -46,7 +50,8 @@ constexpr uint32_t ID_SLOT_ROW = 15u;
                                                                         uint32_t len, uint32_t dst_l1, uint32_t id) {
     constexpr uint32_t kPairBytes = 2u * TT_Q38_DIM * 9u;
     if (__builtin_expect(q38_slot_is_miss(enc_e), 0)) {
-        noc_read_pcie_async(dec_host_exp_base(ld, enc_e) + uint64_t(ch) * kPairBytes + off, dst_l1, len, id);
+        const uint64_t eb = dec_host_exp_base(ld, enc_e);
+        if (eb != 0ull) noc_read_pcie_async(eb + uint64_t(ch) * kPairBytes + off, dst_l1, len, id);
     } else {
         noc_read_async(g_cfg.dram_coord[ch], dram_addr + off, dst_l1, len, id);
     }
@@ -56,8 +61,10 @@ constexpr uint32_t ID_SLOT_ROW = 15u;
                                                                    uint32_t b_ch, uint32_t blk_per_ch, uint32_t dn_sb,
                                                                    uint32_t dst_l1, uint32_t id) {
     if (__builtin_expect(q38_slot_is_miss(enc_e), 0)) {
-        noc_read_pcie_async(dec_host_exp_base(ld, enc_e) + 460800u + uint64_t(ch * blk_per_ch + b_ch) * dn_sb, dst_l1,
-                            dn_sb, id);
+        const uint64_t eb = dec_host_exp_base(ld, enc_e);
+        if (eb != 0ull) {
+            noc_read_pcie_async(eb + 460800u + uint64_t(ch * blk_per_ch + b_ch) * dn_sb, dst_l1, dn_sb, id);
+        }
     } else {
         noc_read_async(g_cfg.dram_coord[ch], ld.moe_dn_dram_addr + (enc_e * blk_per_ch + b_ch) * dn_sb, dst_l1, dn_sb,
                        id);
@@ -853,6 +860,9 @@ struct DecRouterCand {
                     mvmul_strip_row1_acc_dst16(stg, dn_k_tiles, j_wfmt, wt, j == 0u, g_cfg.dram_coord[ch], na, nb,
                                                slot);
                     if (__builtin_expect(next_miss, 0)) {
+                        // CRITICAL: mvmul_strip_row1_acc_dst16 skips WAIT_UNPACK0 when nb == 0; drain Unpack0 before
+                        // overwriting stg via PCIe DMA!
+                        wait_tensix(WAIT_UNPACK0);
                         dec_moe_read_dn(ld, next_e, ch, blk >> 3, blk_per_ch, dn_bfp4_sb, stg, slot);
                     }
                 }

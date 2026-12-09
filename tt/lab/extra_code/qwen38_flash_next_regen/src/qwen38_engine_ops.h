@@ -164,6 +164,7 @@ inline void UnifiedEngine::run_prefill_track3(ActiveSlot &s, uint32_t start_pos,
             out_top1 = st[0].top1_tok;
             rt_.session().apply_dvfs(0u, false);
         }
+        on_prefill_chunk_done(is_last);
         p0 += vlen;
         if (on_prefill_chunk) on_prefill_chunk(p0);
     }
@@ -285,6 +286,7 @@ inline void UnifiedEngine::run_prefill_track3_packed(ActiveSlot *segs[4], uint32
             for (size_t c = 0; c < nc; ++c) if (up_exc[c]) std::rethrow_exception(up_exc[c]);
         }
         rt_.wait_pf_cmd(seq, cmd.op, st, 60.0);
+        on_prefill_chunk_done(true);
     } catch (...) {
         if (ple_th.joinable()) ple_th.join();
         rt_.reset_after_fault();
@@ -424,6 +426,7 @@ inline void UnifiedEngine::run_suffix_bm(ActiveSlot &s, uint32_t start_pos, uint
             if (s.grammar.active()) gram_.advance(s.grammar, tok0);
             out_tok = tok0;
         }
+        on_decode_step_done(R_u);
         p += R_u;
     }
     s.ple_prev[0] = sp[0][0];

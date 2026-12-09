@@ -233,8 +233,11 @@ class Qwen38UnifiedRuntime {
     void write_pf_descriptors(const PfLayerDesc *layers, const PfGlobalDesc &gd, const PfPleDesc &ple,
                               const PfScratchDesc &sc) {
         for (size_t c = 0; c < num_chips_; ++c) {
+            PfGlobalDesc gd_c = gd;
+            gd_c.host_arena_lo = uint32_t(host_arena_iova_[c]);
+            gd_c.host_arena_hi = uint32_t(host_arena_iova_[c] >> 32);
             session_.write_dram(c, 0u, pf_layers_dram_, layers, TT_Q38_TOTAL_LAYERS * sizeof(PfLayerDesc));
-            session_.write_dram(c, 0u, pf_gd_dram_, &gd, sizeof(gd));
+            session_.write_dram(c, 0u, pf_gd_dram_, &gd_c, sizeof(gd_c));
             session_.write_dram(c, 0u, pf_ple_dram_, &ple, sizeof(ple));
             session_.write_dram(c, 0u, pf_sc_dram_, &sc, sizeof(sc));
             flush_bar4_wc(c, pf_sc_dram_ + uint32_t(sizeof(sc)) - 4u);
@@ -244,8 +247,11 @@ class Qwen38UnifiedRuntime {
 
     void write_dec_descriptors(const DecLayerDesc *layers, const DecGlobalDesc &gd, const DecPleDesc &ple) {
         for (size_t c = 0; c < num_chips_; ++c) {
+            DecGlobalDesc gd_c = gd;
+            gd_c.host_arena_lo = uint32_t(host_arena_iova_[c]);
+            gd_c.host_arena_hi = uint32_t(host_arena_iova_[c] >> 32);
             session_.write_dram(c, 0u, dec_layers_dram_, layers, TT_Q38_TOTAL_LAYERS * sizeof(DecLayerDesc));
-            session_.write_dram(c, 0u, dec_gd_dram_, &gd, sizeof(gd));
+            session_.write_dram(c, 0u, dec_gd_dram_, &gd_c, sizeof(gd_c));
             session_.write_dram(c, 0u, dec_ple_dram_, &ple, sizeof(ple));
             flush_bar4_wc(c, dec_ple_dram_ + uint32_t(sizeof(ple)) - 4u);
         }
@@ -254,8 +260,11 @@ class Qwen38UnifiedRuntime {
 
     void write_bm_descriptors(const BmLayerDesc *layers, const BmGlobalDesc &gd, const BmPleDesc &ple) {
         for (size_t c = 0; c < num_chips_; ++c) {
+            BmGlobalDesc gd_c = gd;
+            gd_c.host_arena_lo = uint32_t(host_arena_iova_[c]);
+            gd_c.host_arena_hi = uint32_t(host_arena_iova_[c] >> 32);
             session_.write_dram(c, 0u, bm_layers_dram_, layers, TT_Q38_TOTAL_LAYERS * sizeof(BmLayerDesc));
-            session_.write_dram(c, 0u, bm_gd_dram_, &gd, sizeof(gd));
+            session_.write_dram(c, 0u, bm_gd_dram_, &gd_c, sizeof(gd_c));
             session_.write_dram(c, 0u, bm_ple_dram_, &ple, sizeof(ple));
             flush_bar4_wc(c, bm_ple_dram_ + uint32_t(sizeof(ple)) - 4u);
         }
@@ -498,6 +507,7 @@ class Qwen38UnifiedRuntime {
         statuses.resize(num_chips_);
         for (size_t c = 0; c < num_chips_; ++c)
             session_.read_root_l1(c, TT_PF_L1_STATUS_ADDR, &statuses[c], sizeof(PfStatus));
+        ++host_cmd_epoch_;
     }
 
     template<typename Fn>
@@ -529,6 +539,7 @@ class Qwen38UnifiedRuntime {
         const size_t rb =
             ((cmd.flags & TT_DEC_FLAG_NEED_TOP32) != 0u) ? sizeof(DecStatus) : offsetof(DecStatus, qsa_selected_blocks);
         session_.read_root_l1(0u, TT_DEC_L1_STATUS_ADDR, &st0, rb);
+        ++host_cmd_epoch_;
         if (route_check_ && cmd.op == TT_DEC_OP_FORWARD_FULL) {
             check_routes(TT_DEC_L1_STATUS_ADDR + uint32_t(offsetof(DecStatus, moe_top_experts)), 4u * TT_Q38_TOP_K, cmd.seq);
         }
@@ -541,7 +552,7 @@ class Qwen38UnifiedRuntime {
             (cmd.op == TT_BM_OP_FORWARD_FULL || cmd.op == TT_BM_OP_MTP_DRAFT || cmd.op == TT_BM_OP_MTP_PREFILL)) {
             cmd.flags |= extra_bm_flags_;
         }
-        if ((cmd.flags & TT_BM_FLAG_TRACE) != 0u) pf_triscs_loaded_ = false;
+        if ((cmd.flags & (TT_BM_FLAG_TRACE | TT_BM_FLAG_P2P_PULL_STRESS)) != 0u) pf_triscs_loaded_ = false;
         if (bm_need_reload_) { cmd.flags |= TT_BM_FLAG_RELOAD_DESC; bm_need_reload_ = false; }
         do { ++cmd_seq_; } while (cmd_seq_ == 0u || cmd_seq_ == 0xB007B472u || cmd_seq_ == TT_BM_OP_STOP);
         cmd.seq = cmd_seq_;
@@ -585,6 +596,11 @@ class Qwen38UnifiedRuntime {
         const size_t st_rd =
             ((cmd.flags & TT_BM_FLAG_NEED_TOP32) != 0u) ? offsetof(BmStatus, top1_tok) : sizeof(BmStatus);
         session_.read_root_l1(0u, TT_BM_L1_STATUS_ADDR, &st0, st_rd);
+        ++host_cmd_epoch_;
+        if (cmd.op == TT_BM_OP_FORWARD_FULL && st0.stage_cycles[5] > 0u) {
+            p2p_cycles_sum_ += st0.stage_cycles[5];
+            ++p2p_cmds_;
+        }
         if (route_check_ && (cmd.op == TT_BM_OP_FORWARD_FULL || cmd.op == TT_BM_OP_MTP_DRAFT)) {
             check_routes(TT_BM_L1_STATUS_ADDR + uint32_t(offsetof(BmStatus, moe_unique_experts)), 4u, cmd.seq);
         }
@@ -687,6 +703,16 @@ class Qwen38UnifiedRuntime {
     // The expert slot table generation every command from here on carries (qwen38_expert_slots_host.h ExpertSlotTable).
     void set_expert_gen(uint32_t gen) { expert_gen_ = gen & 1u; }
     uint32_t expert_gen() const { return expert_gen_; }
+    // Monotonic completed-command epoch (never reset by switch_image) for ExpertSlotTable::publish / on_done.
+    uint32_t last_cmd_epoch() const { return host_cmd_epoch_; }
+    uint32_t next_cmd_epoch() const { return host_cmd_epoch_ + 1u; }
+    // Per-chip 58-bit pinned host-RAM arena IOVA (Q-L B2), patched per chip in write_*_descriptors.
+    void set_host_arena_iova(size_t c, uint64_t iova) {
+        if (c < 4u) host_arena_iova_[c] = iova;
+    }
+    uint64_t host_arena_iova(size_t c) const { return (c < 4u) ? host_arena_iova_[c] : 0ull; }
+    uint64_t p2p_cycles_sum() const { return p2p_cycles_sum_; }
+    uint64_t p2p_cmds() const { return p2p_cmds_; }
 
   private:
     FirmwareBlobs blobs_{};
@@ -699,7 +725,11 @@ class Qwen38UnifiedRuntime {
     uint32_t extra_dec_flags_ = 0u;
     ActiveImage active_ = ActiveImage::none;
     uint32_t cmd_seq_ = 0u;
+    uint32_t host_cmd_epoch_ = 0u;
     uint32_t expert_gen_ = 0u;
+    uint64_t host_arena_iova_[4]{};
+    uint64_t p2p_cycles_sum_ = 0u;
+    uint64_t p2p_cmds_ = 0u;
     bool route_check_ = [] {
         const char *v = std::getenv("TT_Q38_CHECK_ROUTES");
         return v != nullptr && std::strcmp(v, "1") == 0;

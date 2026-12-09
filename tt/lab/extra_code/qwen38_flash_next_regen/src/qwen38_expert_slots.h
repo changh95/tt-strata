@@ -28,7 +28,7 @@
 //     bits 10..15: route count in [1..32] (decode always 1)
 #define TT_Q38_RLOG_LAYERS 48u
 #define TT_Q38_RLOG_STRIDE_SMALL 128u // rows <= 5: 4 + 50*2 = 104 B <= 128 B (6,144 B total)
-#define TT_Q38_RLOG_STRIDE_LARGE 640u // rows <= 32: 4 + 318*2 = 640 B (30,720 B total)
+#define TT_Q38_RLOG_STRIDE_LARGE 704u // rows <= 32: 4 + 320*2 = 644 B <= 704 B (33,792 B total, 64 B aligned)
 #define TT_Q38_RLOG_TOTAL_BYTES (TT_Q38_RLOG_LAYERS * TT_Q38_RLOG_STRIDE_LARGE)
 #define TT_Q38_PF_HIST_BYTES (TT_Q38_RLOG_LAYERS * 1024u)
 

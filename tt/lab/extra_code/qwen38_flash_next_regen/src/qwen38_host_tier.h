@@ -141,9 +141,9 @@ inline bool read_strp_v1(const std::string &path, uint32_t n_layers, uint32_t n_
               std::to_string(n_layers) + "x" + std::to_string(n_experts);
         return false;
     }
-    if (n_ranked > want) {
+    if (want > uint64_t(n_layers) * uint64_t(n_experts) || n_ranked > want) {
         std::fclose(f);
-        err = "read_strp_v1: header claims more ranked pairs than slots";
+        err = "read_strp_v1: header slots/n_ranked out of range";
         return false;
     }
     std::vector<uint16_t> raw(size_t(n_ranked) * 2u);
@@ -330,6 +330,8 @@ public:
         E_ = n_experts;
         usage_.assign(size_t(L_) * E_, 0.0f);
         heat_.assign(size_t(L_) * E_, 0.0);
+        dram_dirty_[0].assign(L_, 0u);
+        dram_dirty_[1].assign(L_, 0u);
         round_ctr_ = 0u;
         stats_ = HostTierStats{};
         stats_.budget_pct = opts_.budget_pct;
@@ -524,7 +526,18 @@ public:
             }
             if (!applied.empty()) {
                 const std::vector<uint32_t> dirty = slots.staged_dirty_layers();
-                const uint32_t next_gen = slots.active_gen() ^ 1u;
+                const uint32_t prev_active = slots.active_gen();
+                const uint32_t next_gen = prev_active ^ 1u;
+                // CRITICAL 2-generation ping-pong sync: DRAM[next_gen] still lacks any rows modified in the PREVIOUS
+                // cycle (which only updated DRAM[prev_active]). Upload the union of `dirty` and `dram_dirty_[next_gen]`!
+                std::vector<uint32_t> to_upload;
+                to_upload.reserve(L_);
+                for (uint32_t l : dirty) {
+                    if (l < L_) dram_dirty_[next_gen][l] = 1u;
+                }
+                for (uint32_t l = 0u; l < L_; ++l) {
+                    if (dram_dirty_[next_gen][l] != 0u) to_upload.push_back(l);
+                }
                 const size_t nc = sess.num_chips();
                 const uint64_t layer_stride = hlay.layer_bytes(E_);
                 const uint64_t exp_stride = hlay.exp_stride();
@@ -589,14 +602,14 @@ public:
                             }
                         }
                     }
-                    // 2) Upload dirty slot-table rows into the inactive generation on DRAM ch 0 and read back tail.
+                    // 2) Upload all stale + newly dirty slot-table rows into DRAM[next_gen] on ch 0 and fence tail.
                     const uint64_t gen_base = uint64_t(slot_tab_addr) + uint64_t(next_gen) * slot_gen_stride;
-                    for (uint32_t l : dirty) {
+                    for (uint32_t l : to_upload) {
                         sess.write_dram(c, 0u, gen_base + uint64_t(l) * TT_Q38_SLOT_ROW_BYTES, slots.row(next_gen, l),
                                         TT_Q38_SLOT_ROW_BYTES);
                     }
-                    if (!dirty.empty()) {
-                        const uint32_t last_l = dirty.back();
+                    if (!to_upload.empty()) {
+                        const uint32_t last_l = to_upload.back();
                         uint32_t tail = 0u;
                         const uint32_t want_tail =
                             *(const uint32_t *)((const uint8_t *)slots.row(next_gen, last_l) +
@@ -615,12 +628,17 @@ public:
                 run_parallel_chips(nc, chip_job);
                 v_checks = verify_full ? uint64_t(applied.size()) * nc * 8u * 3u : uint64_t(nc) * 8u;
                 new_gen_out = slots.publish(first_seq);
+                // DRAM[next_gen] is now 100% synced; DRAM[prev_active] lags on this cycle's `dirty` layers.
+                for (uint32_t l : to_upload) dram_dirty_[next_gen][l] = 0u;
+                for (uint32_t l : dirty) {
+                    if (l < L_) dram_dirty_[prev_active][l] = 1u;
+                }
                 published_swaps = uint32_t(applied.size());
                 stats_.swaps_total += published_swaps;
                 stats_.verify_checks += v_checks;
             } else {
-                // Nothing applied: close staged change set without flipping anything visible.
-                new_gen_out = slots.publish(first_seq);
+                // Nothing applied: abort staged change set WITHOUT flipping active_gen!
+                slots.discard_stage();
             }
         }
 
@@ -682,6 +700,7 @@ private:
     uint32_t L_ = 0u, E_ = 0u;
     std::vector<float> usage_;
     std::vector<double> heat_;
+    std::vector<uint8_t> dram_dirty_[2];
     uint32_t round_ctr_ = 0u;
     HostTierStats stats_{};
 

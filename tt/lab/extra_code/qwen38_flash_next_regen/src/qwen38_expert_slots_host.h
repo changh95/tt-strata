@@ -355,6 +355,16 @@ public:
         staged_ = true;
     }
 
+    // Abort an empty staged change set without flipping active_ (keeps host active_gen in lockstep with device).
+    void discard_stage() {
+        need_staged("discard_stage");
+        if (!releases_.empty() || !staged_dirty_layers().empty()) {
+            throw std::runtime_error("ExpertSlotTable::discard_stage: cannot discard non-empty change set");
+        }
+        releases_.clear();
+        staged_ = false;
+    }
+
     // Strata's admit: a free slot for a missing expert, or -1 (it never evicts).
     int32_t admit(uint32_t layer, uint32_t e) {
         need_staged("admit");

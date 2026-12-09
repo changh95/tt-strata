@@ -5,6 +5,7 @@
 // and Dynamic Prefill-Slot Descriptor Binder for `Qwen38UnifiedRuntime`.
 #pragma once
 
+#include "qwen38_host_tier.h"
 #include "qwen38_unified_wt.h"
 
 namespace q38uni {
@@ -21,6 +22,7 @@ struct UnifiedLoadConfig {
     int prefix_cache_slots = -1; // -1 = auto, 0 = disabled, >0 = explicit
     uint32_t reserve_vision_mb = 0u; // ~450 MiB if VisionTower will be loaded next
     q38slots::SlotLayoutOpts expert_slots{}; // expert slot tables (default: an identity table; q38slots::slot_layout_from_env)
+    q38slots::HostTierOpts host_tier{};      // Q-L B2: budgeted GDDR6 + pinned host-RAM expert tier & LFU-decay swaps
 };
 
 struct DramBudgetBreakdown {
@@ -58,6 +60,17 @@ struct UnifiedModelDesc {
     uint32_t slot_tab_addr = 0u;   // generation 0's rows (0 = no table)
     uint32_t slot_gen_stride = 0u; // generation 1's rows = slot_tab_addr + slot_gen_stride
     uint32_t slot_verify_checked = 0u, slot_verify_bad = 0u;
+
+    // Q-L B2: pinned anonymous host-RAM expert tier (48 backbone layers, expert-major HostExpertLayout) + route logs.
+    q38slots::HostTierOpts host_tier_opts{};
+    q38slots::HostExpertLayout host_lay{};
+    std::vector<PinnedHostArena> host_arenas;
+    std::vector<q38slots::LayerDramAddrs> moe_layer_addrs; // [0..47] GDDR6 addresses for between-step BAR4 WC swaps
+    uint32_t route_log_dram_addr = 0u;                     // DRAM ch 0 (Chip 0): 48 x (128 or 640 B)
+    uint32_t pf_hist_dram_addr = 0u;                       // DRAM ch 0 (Chip 0): 48 x 1,024 B
+    uint32_t resident_slots = TT_Q38_NUM_EXPERTS;
+    uint32_t backbone_spares = 0u;
+    uint64_t host_arena_bytes_total = 0u;
 };
 
 // Write one generation of the expert slot rows to every chip and read it back whole.

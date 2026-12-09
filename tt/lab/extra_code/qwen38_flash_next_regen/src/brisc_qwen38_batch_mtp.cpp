@@ -415,8 +415,9 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
 #endif
     g_trace_on = (cmd.flags & TT_BM_FLAG_TRACE) != 0u;
 #if TT_BM_ENABLE_HOST_PULL
-    g_p2p_pull_stress =
-        ((cmd.flags & TT_BM_FLAG_P2P_PULL_STRESS) != 0u) && !g_trace_on && !g_cfg.is_lead && (g_cfg.helper_idx == 55u);
+    g_p2p_pull_stress = ((cmd.flags & TT_BM_FLAG_P2P_PULL_STRESS) != 0u) && !g_trace_on && !g_cfg.is_lead &&
+                        (g_cfg.helper_idx == 55u) &&
+                        (cmd.op == TT_BM_OP_FORWARD_FULL || cmd.op == TT_BM_OP_MTP_DRAFT);
 #endif
     if (g_trace_on) {
         bm_trace_reset();
@@ -561,6 +562,9 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
     if (g_trace_on) {
         bm_trace_flush();
     }
+#if TT_BM_ENABLE_HOST_PULL
+    g_p2p_pull_stress = false;
+#endif
 }
 
 } // namespace q38bm
@@ -580,6 +584,11 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
     g_trace_on = false;
     g_trace_idx = 0u;
     g_gr32_use_low = false;
+#if TT_BM_ENABLE_HOST_PULL
+    g_p2p_cycles = 0u;
+    g_p2p_pull_stress = false;
+    g_stress_off = 0u;
+#endif
 
     bm_hw_init();
 
