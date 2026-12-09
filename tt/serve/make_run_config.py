@@ -163,15 +163,43 @@ def pack_records_default(tier: str, data: Path | None = None, decode: str = "dem
     return path if path.is_file() else None
 
 
+LAB_READY_S = 1800          # cold load of 28.8 GB PLE + 75 GB .ttq read-ahead (~78 s in queue242; 1,800 s margin)
+LAB_CONTEXT_MIN = 8192      # tt/lab/capi/strata_lab.cpp
+LAB_CONTEXT_MAX = 262144
+
+
+def lab_model_default(tier: str = "Q2_0", data: Path | None = None) -> Path | None:
+    """`<data>/lab-weights/<tier>-*/` holding `model-bfp4e-bfp8d-mtp.ttq` (Q-L A1 converted pack), if present."""
+    root = Path(data or DATA) / "lab-weights"
+    if not root.is_dir():
+        return None
+    matches = sorted(p for p in root.glob(f"{tier.lower()}-*") if (p / "model-bfp4e-bfp8d-mtp.ttq").is_file())
+    return matches[-1] if matches else None
+
+
+def lab_records_default(tier: str = "Q2_0", data: Path | None = None, *, lab_mtp: int = 4,
+                        lab_router_fmt: str = "bfp8", lab_shexp_fmt: str = "bfp4",
+                        lab_decode_hifi2: bool = False) -> Path | None:
+    """`<data>/ref/pack-<tier>-lab-<decode>[-bf16rtr][-bfp8sh][-hifi2]-greedy-records.jsonl`, if made (Q-L A3/A4)."""
+    dec = f"bm-mtp{lab_mtp}" if lab_mtp > 0 else "t1"
+    suffix = (f"-lab-{dec}"
+              + ("-bf16rtr" if lab_router_fmt == "bf16" else "")
+              + ("-bfp8sh" if lab_shexp_fmt == "bfp8" else "")
+              + ("-hifi2" if lab_decode_hifi2 else ""))
+    path = Path(data or DATA) / "ref" / f"pack-{tier.lower()}{suffix}-greedy-records.jsonl"
+    return path if path.is_file() else None
+
+
 def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backend: str = "demo", port: int = 8080,
-          allocated_context: int = 32768, log: str | None = None, ready_s: int = 3600, cpus: str | None = None,
+          allocated_context: int = 32768, log: str | None = None, ready_s: int | None = None, cpus: str | None = None,
           mtp: int | None = None, prefill_slab: int | str | None = 2048, prefill_event_rows: int | None = None, pack: str | None = None,
           pack_tier: str = "Q2_0", replay_gate: str | None = None, replay_records: str | None = None, tt_metal: str | None = None,
           demo_env: dict[str, str] | None = None, decode: str = "demo", resident_kcb_kb: int | None = None, prefill_moe: str = "demo",
           prefill_qsa: str = "demo", fabric: str = "line", prefill_ple: str = "demo", prefill_gr: str = "demo",
           expert_layout: str = "packed", gr_partials: str = "gather", prefill_indexer: str = "demo", qsa_split: str = "off",
           prefill_gdn: str = "demo", prefill_moe_store: int = 0, prefill_costs: str = "demo", prefill_tail: str = "chunk",
-          gdn_softplus: str = "demo") -> dict:
+          gdn_softplus: str = "demo", *, lab_lib: str | None = None, lab_model: str | None = None, lab_mtp: int = 4,
+          lab_router_fmt: str = "bfp8", lab_shexp_fmt: str = "bfp4", lab_decode_hifi2: bool = False) -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -244,21 +272,48 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
             if prefill_moe != "slab":
                 raise SystemExit("--expert-layout column needs --prefill-moe slab: every prefill form takes the column-split slab MoE")
             args += ["--expert-layout", expert_layout]
+    elif backend == "lab":
+        if not LAB_CONTEXT_MIN <= allocated_context <= LAB_CONTEXT_MAX:
+            raise SystemExit(f"--backend lab: context must be in {LAB_CONTEXT_MIN}..{LAB_CONTEXT_MAX}, got {allocated_context}")
+        if not 0 <= lab_mtp <= 4:
+            raise SystemExit(f"--backend lab: --lab-mtp must be in 0..4, got {lab_mtp}")
+        if lab_router_fmt not in ("bfp8", "bf16"):
+            raise SystemExit(f"--lab-router-fmt is bfp8 or bf16, got {lab_router_fmt!r}")
+        if lab_shexp_fmt not in ("bfp4", "bfp8"):
+            raise SystemExit(f"--lab-shexp-fmt is bfp4 or bfp8, got {lab_shexp_fmt!r}")
+        if expert_layout != "packed":
+            raise SystemExit("--expert-layout column needs the demo backend")
+        if lab_lib:
+            args += ["--lab-lib", lab_lib]
+        if lab_model:
+            args += ["--lab-model", lab_model]
+        args += ["--context", str(allocated_context), "--lab-mtp", str(lab_mtp)]
+        if lab_router_fmt != "bfp8":
+            args += ["--lab-router-fmt", lab_router_fmt]
+        if lab_shexp_fmt != "bfp4":
+            args += ["--lab-shexp-fmt", lab_shexp_fmt]
+        if lab_decode_hifi2:
+            args += ["--lab-decode-hifi2"]
+        for flag, value in (("--replay-records", replay_records), ("--replay-gate", replay_gate)):
+            if value is not None:
+                args += [flag, str(value)]
     elif expert_layout != "packed":
         raise SystemExit("--expert-layout column needs the demo backend")
+    env = ({"STRATA_ENGINE_NICE": "0", "TT_Q38_PREFILL_AICLK": "0"} if backend == "lab"
+           else {"STRATA_ENGINE_NICE": "0", **({"STRATA_TT_METAL": tt_metal} if tt_metal else {}), **(demo_env or {})})
     return {
         "engine": "strata",
         "exe": str(REPO / "tt" / "engine" / "strata-tt-engine"),
         "args": args,
         "cwd": str(DATA / "run-cwd"),
-        "log": log or str(DATA / "logs" / "engine-tt.log"),
+        "log": log or str(DATA / "logs" / ("engine-lab.log" if backend == "lab" else "engine-tt.log")),
         "tokenizer": tokenizer,
-        "env": {"STRATA_ENGINE_NICE": "0", **({"STRATA_TT_METAL": tt_metal} if tt_metal else {}), **(demo_env or {})},
+        "env": env,
         "model_name": "qwen3.8-flash-next",
         "arch": "qwen4exp",
         "drafting": "off",
         "mtp": False,
-        "engine_ready_s": ready_s,
+        "engine_ready_s": (LAB_READY_S if backend == "lab" else 3600) if ready_s is None else ready_s,
         "engine_silence_s": 300,
         "host": "127.0.0.1",
         "port": port,
@@ -272,11 +327,22 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--checkpoint", default=str(paths.CHECKPOINT))
     p.add_argument("--cache-root", default=str(paths.CACHE_ROOT))
     p.add_argument("--cpus", help="CPUs the engine pins itself to (default: the engine's, all but core 0)")
-    p.add_argument("--backend", choices=("demo", "fake"), default="demo")
+    p.add_argument("--backend", choices=("demo", "fake", "lab"), default="demo")
     p.add_argument("--port", type=int, default=8080)
-    p.add_argument("--allocated-context", type=int, default=131072,
-                   help="KV tokens the demo allocates; default 131,072 (owner 2026-12-03: like the RTX 5090 bar run); 262144 also runs")
+    p.add_argument("--allocated-context", "--context", dest="allocated_context", type=int, default=131072,
+                   help="KV tokens allocated / max context; default 131,072 (owner 2026-12-03: like the RTX 5090 bar run); 262144 also runs")
+    p.add_argument("--ready-s", type=int, default=None, help="engine_ready_s override (default: 1800 for lab, 3600 for demo/fake)")
     p.add_argument("--log")
+    lab = p.add_argument_group("lab backend (--backend lab; Q-L A4)")
+    lab.add_argument("--lab-lib", help="libstrata_lab.so path (omitted if unset: engine falls back to $STRATA_LAB_LIB / build default)")
+    lab.add_argument("--lab-model", help="converted .ttq model directory (default: <data>/lab-weights/<tier>-*/ when present)")
+    lab.add_argument("--lab-mtp", type=int, choices=range(0, 5), default=4, metavar="K", help="MTP drafts per round (0..4; default 4)")
+    lab.add_argument("--lab-router-fmt", choices=("bfp8", "bf16"), default=None,
+                     help="MoE router format (default: auto-selected from checked A3 records, else bfp8)")
+    lab.add_argument("--lab-shexp-fmt", choices=("bfp4", "bfp8"), default=None,
+                     help="shared expert format (default: auto-selected from checked A3 records, else bfp4)")
+    lab.add_argument("--lab-decode-hifi2", choices=("on", "off"), default=None,
+                     help="dense BFP8 HiFi2 on batch_mtp and Track 1 decode (default: auto-selected from checked A3 records, else off)")
     p.add_argument("--mtp", type=int, choices=(0, 3, 4, 5), default=None,
                    help="the engine drafts with the MTP layer, K drafts per pass (ADR-018); default 4 (owner 2026-12-02, after G7 and the server end to end "
                         "passed with the Q2_0 pack), off with --decode resident; 0 = off")
@@ -358,6 +424,54 @@ def main(argv: list[str] | None = None) -> int:
                                      "(strata-deps/tt-metal-p1, tt/patches/p1-packed-routing) when built, else the pinned tree; 'pinned' = the pinned tree")
     p.add_argument("--out", required=True)
     ns = p.parse_args(argv)
+    if ns.backend == "lab":
+        if ns.mtp is not None:
+            p.error("--backend lab uses --lab-mtp, not --mtp")
+        for flag, bad in (("--decode", ns.decode is not None), ("--expert-layout column", ns.expert_layout != "packed"),
+                          ("--prefill-moe", ns.prefill_moe is not None), ("--prefill-qsa", ns.prefill_qsa is not None),
+                          ("--prefill-ple", ns.prefill_ple is not None), ("--prefill-gr", ns.prefill_gr is not None),
+                          ("--prefill-indexer", ns.prefill_indexer is not None), ("--prefill-gdn", ns.prefill_gdn is not None),
+                          ("--fabric", ns.fabric is not None), ("--qsa-split", ns.qsa_split is not None),
+                          ("--demo-levers", ns.demo_levers is not None), ("--resident-kcb-kb", ns.resident_kcb_kb is not None)):
+            if bad:
+                p.error(f"{flag} needs the demo backend")
+        if ns.lab_model is None and ns.pack != "none":
+            dm = lab_model_default(ns.pack_tier)
+            ns.lab_model = str(dm) if dm is not None else None
+        rtr, shx = ns.lab_router_fmt, ns.lab_shexp_fmt
+        hifi2 = None if ns.lab_decode_hifi2 is None else (ns.lab_decode_hifi2 == "on")
+        if ns.replay_records is None and (rtr is None or shx is None or hifi2 is None):
+            for c_rtr, c_shx, c_hi in (("bf16", "bfp8", True), ("bf16", "bfp8", False), ("bfp8", "bfp4", False)):
+                if (rtr is not None and rtr != c_rtr) or (shx is not None and shx != c_shx) or (hifi2 is not None and hifi2 != c_hi):
+                    continue
+                if lab_records_default(ns.pack_tier, lab_mtp=ns.lab_mtp, lab_router_fmt=c_rtr, lab_shexp_fmt=c_shx,
+                                       lab_decode_hifi2=c_hi) is not None:
+                    rtr, shx, hifi2 = c_rtr, c_shx, c_hi
+                    break
+        rtr = rtr or "bfp8"
+        shx = shx or "bfp4"
+        hifi2 = bool(hifi2)
+        if ns.replay_records == "none":
+            ns.replay_records = None
+        elif ns.replay_records is None:
+            own = lab_records_default(ns.pack_tier, lab_mtp=ns.lab_mtp, lab_router_fmt=rtr, lab_shexp_fmt=shx, lab_decode_hifi2=hifi2)
+            if own is not None:
+                ns.replay_records, ns.replay_gate = str(own), ns.replay_gate or "require"
+        else:
+            ns.replay_gate = ns.replay_gate or "require"
+        profile = ns.profile or H.detect().name
+        absolute = lambda s: str(Path(s).expanduser().resolve())  # noqa: E731
+        cfg = build(profile, absolute(ns.tokenizer), "", "", "lab", ns.port, ns.allocated_context,
+                    absolute(ns.log) if ns.log else None, ready_s=ns.ready_s, cpus=ns.cpus,
+                    replay_gate=ns.replay_gate, replay_records=absolute(ns.replay_records) if ns.replay_records else None,
+                    lab_lib=absolute(ns.lab_lib) if ns.lab_lib else None,
+                    lab_model=absolute(ns.lab_model) if ns.lab_model else None, lab_mtp=ns.lab_mtp,
+                    lab_router_fmt=rtr, lab_shexp_fmt=shx, lab_decode_hifi2=hifi2)
+        for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):
+            d.mkdir(parents=True, exist_ok=True)
+        Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")
+        print(f"wrote {ns.out}")
+        return 0
     given_records, given_gate = ns.replay_records, ns.replay_gate
     if ns.pack == "none":
         ns.pack = None
@@ -525,7 +639,7 @@ def main(argv: list[str] | None = None) -> int:
     # absolute paths: the server opens `tokenizer` relative to its own cwd (serve/server.py:10182-10188), the engine runs in `cwd`
     absolute = lambda s: str(Path(s).expanduser().resolve())  # noqa: E731
     cfg = build(profile, absolute(ns.tokenizer), absolute(ns.checkpoint), absolute(ns.cache_root), ns.backend, ns.port, ns.allocated_context,
-                absolute(ns.log) if ns.log else None, cpus=ns.cpus, mtp=ns.mtp or None, prefill_slab=ns.prefill_slab, prefill_event_rows=ns.prefill_event_rows,
+                absolute(ns.log) if ns.log else None, ready_s=ns.ready_s, cpus=ns.cpus, mtp=ns.mtp or None, prefill_slab=ns.prefill_slab, prefill_event_rows=ns.prefill_event_rows,
                 pack=absolute(ns.pack) if ns.pack else None, pack_tier=ns.pack_tier, replay_gate=ns.replay_gate,
                 replay_records=absolute(ns.replay_records) if ns.replay_records else None, tt_metal=absolute(ns.tt_metal) if ns.tt_metal else None,
                 demo_env=dict(DEMO_LEVERS) if levers else None, decode=ns.decode, resident_kcb_kb=ns.resident_kcb_kb, prefill_moe=ns.prefill_moe,

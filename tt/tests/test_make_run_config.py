@@ -290,3 +290,83 @@ def test_the_column_expert_layout(tmp_path, monkeypatch):
         M.main([*base, "--expert-layout", "column", "--prefill-moe", "demo"])
     with pytest.raises(SystemExit):
         M.main([*base[:-10], "--decode", "demo", "--expert-layout", "column"])
+
+
+def test_lab_build_schema_args_and_env():
+    c = M.build("tt-quietbox-2", "/tok", "", "", backend="lab", allocated_context=131072,
+                lab_lib="/b/libstrata_lab.so", lab_model="/m/q2_0", lab_mtp=4,
+                lab_router_fmt="bf16", lab_shexp_fmt="bfp8", lab_decode_hifi2=True,
+                replay_records="/r/rec.jsonl", replay_gate="require")
+    a = c["args"]
+    assert a[a.index("--backend") + 1] == "lab"
+    assert a[a.index("--lab-lib") + 1] == "/b/libstrata_lab.so"
+    assert a[a.index("--lab-model") + 1] == "/m/q2_0"
+    assert a[a.index("--context") + 1] == "131072"
+    assert a[a.index("--lab-mtp") + 1] == "4"
+    assert a[a.index("--lab-router-fmt") + 1] == "bf16"
+    assert a[a.index("--lab-shexp-fmt") + 1] == "bfp8"
+    assert "--lab-decode-hifi2" in a
+    assert a[a.index("--replay-records") + 1] == "/r/rec.jsonl" and a[a.index("--replay-gate") + 1] == "require"
+    for forbidden in ("--hardware-profile", "--checkpoint", "--cache-root", "--allocated-context", "--prefill-slab"):
+        assert forbidden not in a
+    assert c["env"] == {"STRATA_ENGINE_NICE": "0", "TT_Q38_PREFILL_AICLK": "0"}
+    assert c["drafting"] == "off" and c["mtp"] is False and c["engine_ready_s"] == 1800
+    assert c["log"].endswith("engine-lab.log")
+
+    d = M.build("tt-quietbox-2", "/tok", "", "", backend="lab", allocated_context=262144)
+    assert "--lab-router-fmt" not in d["args"] and "--lab-shexp-fmt" not in d["args"] and "--lab-decode-hifi2" not in d["args"]
+    assert d["args"][d["args"].index("--context") + 1] == "262144"
+    for kw in ({"allocated_context": 4096}, {"allocated_context": 524288}, {"lab_mtp": 5}, {"expert_layout": "column"}):
+        with pytest.raises(SystemExit):
+            M.build("tt-quietbox-2", "/tok", "", "", backend="lab", **kw)
+
+
+def test_lab_records_default_matches_a3_and_t1_names(tmp_path):
+    (tmp_path / "ref").mkdir()
+    assert M.lab_records_default("Q2_0", tmp_path, lab_mtp=4, lab_router_fmt="bf16", lab_shexp_fmt="bfp8", lab_decode_hifi2=True) is None
+    r_hifi = tmp_path / "ref" / "pack-q2_0-lab-bm-mtp4-bf16rtr-bfp8sh-hifi2-greedy-records.jsonl"
+    r_base = tmp_path / "ref" / "pack-q2_0-lab-bm-mtp4-greedy-records.jsonl"
+    r_t1 = tmp_path / "ref" / "pack-q2_0-lab-t1-bf16rtr-bfp8sh-hifi2-greedy-records.jsonl"
+    for p in (r_hifi, r_base, r_t1):
+        p.write_text("{}\n")
+    assert M.lab_records_default("Q2_0", tmp_path, lab_mtp=4, lab_router_fmt="bf16", lab_shexp_fmt="bfp8", lab_decode_hifi2=True) == r_hifi
+    assert M.lab_records_default("Q2_0", tmp_path, lab_mtp=4) == r_base
+    assert M.lab_records_default("Q2_0", tmp_path, lab_mtp=0, lab_router_fmt="bf16", lab_shexp_fmt="bfp8", lab_decode_hifi2=True) == r_t1
+
+
+def test_cli_lab_auto_picks_checked_records_resolves_paths_and_server_parses_it(tmp_path, monkeypatch):
+    monkeypatch.setattr(M, "DATA", tmp_path)
+    model = tmp_path / "lab-weights" / "q2_0-99f2c6a2f433"
+    model.mkdir(parents=True)
+    (model / "model-bfp4e-bfp8d-mtp.ttq").write_bytes(b"")
+    (tmp_path / "ref").mkdir()
+    rec = tmp_path / "ref" / "pack-q2_0-lab-bm-mtp4-bf16rtr-bfp8sh-hifi2-greedy-records.jsonl"
+    rec.write_text("{}\n")
+    out = tmp_path / "lab.json"
+    monkeypatch.chdir(tmp_path)
+    M.main(["--backend", "lab", "--profile", "tt-quietbox-2", "--tokenizer", "tok", "--lab-lib", "lib.so", "--out", str(out)])
+    doc = json.loads(out.read_text())
+    a = doc["args"]
+    assert doc["tokenizer"] == str(tmp_path / "tok")
+    assert a[a.index("--lab-lib") + 1] == str(tmp_path / "lib.so")
+    assert a[a.index("--lab-model") + 1] == str(model)
+    assert a[a.index("--lab-router-fmt") + 1] == "bf16" and a[a.index("--lab-shexp-fmt") + 1] == "bfp8" and "--lab-decode-hifi2" in a
+    assert a[a.index("--replay-records") + 1] == str(rec) and a[a.index("--replay-gate") + 1] == "require"
+    assert doc["env"] == {"STRATA_ENGINE_NICE": "0", "TT_Q38_PREFILL_AICLK": "0"}
+
+    # --replay-records none opts out of auto-bound pack records
+    out2 = tmp_path / "lab-norec.json"
+    M.main(["--backend", "lab", "--profile", "tt-quietbox-2", "--tokenizer", "tok", "--replay-records", "none", "--out", str(out2)])
+    a2 = json.loads(out2.read_text())["args"]
+    assert "--replay-records" not in a2 and "--replay-gate" not in a2
+
+    for bad in (["--mtp", "4"], ["--decode", "resident"], ["--expert-layout", "column"]):
+        with pytest.raises(SystemExit):
+            M.main(["--backend", "lab", "--profile", "tt-quietbox-2", "--tokenizer", "tok", "--out", str(out), *bad])
+
+    sys.path.insert(0, str(ROOT))
+    server = pytest.importorskip("serve.server")
+    parsed = server.parse_config_text(out.read_text(), str(out))
+    server.split_joined_args(parsed)
+    assert parsed["exe"] == doc["exe"] and parsed["args"] == a
+    assert server.engine_nice(server.child_env(parsed)) == 0
