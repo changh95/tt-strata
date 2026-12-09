@@ -68,9 +68,9 @@ extern "C" [[gnu::optimize("Os")]] void *memcpy(void *dst, const void *src, size
 
 namespace q38bm {
 
-static constexpr uint32_t kLayersBytes = TT_Q38_TOTAL_LAYERS * sizeof(BmLayerDesc);
-static constexpr uint32_t kGlobalOff = (kLayersBytes + 63u) & ~63u;
-static constexpr uint32_t kPleOff = (kGlobalOff + sizeof(BmGlobalDesc) + 63u) & ~63u;
+static constexpr uint32_t kLayersBytes = kBmLayersBytes;
+static constexpr uint32_t kGlobalOff = kBmGlobalOff;
+static constexpr uint32_t kPleOff = kBmPleOff;
 static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
 
 [[gnu::noinline, gnu::optimize("Os")]] static void preload_gr_hc_norms() {
@@ -414,6 +414,10 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
     g_bm_hifi2 = (cmd.flags & TT_BM_FLAG_HIFI2) != 0u;
 #endif
     g_trace_on = (cmd.flags & TT_BM_FLAG_TRACE) != 0u;
+#if TT_BM_ENABLE_HOST_PULL
+    g_p2p_pull_stress =
+        ((cmd.flags & TT_BM_FLAG_P2P_PULL_STRESS) != 0u) && !g_trace_on && !g_cfg.is_lead && (g_cfg.helper_idx == 55u);
+#endif
     if (g_trace_on) {
         bm_trace_reset();
     }

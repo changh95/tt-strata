@@ -178,11 +178,38 @@ static inline uint32_t pf_moe_gu_addr_t1(const PfLayerDesc &ld, uint32_t e, uint
     return ld.moe_gu_dram_addr + (base_slot + ((s < 8u) ? r : s)) * kPairBytes;
 }
 
+// Q-L B2: compute 64-bit host PCIe base address of missed expert `enc_e` (bits 0..13 = raw expert id).
+[[gnu::noinline, gnu::optimize("Os")]] static uint64_t pf_host_exp_base(const PfLayerDesc &ld, uint32_t enc_e) {
+    const auto &gd = *(const PfGlobalDesc *)(TT_PF_L1_LAYERS_ADDR + kPfGlobalOff);
+    const uint64_t arena = (uint64_t(gd.host_arena_hi) << 32) | gd.host_arena_lo;
+    return arena + (uint64_t(ld.host_layer_off64) << 6) + uint64_t(q38_slot_index(enc_e)) * gd.host_exp_stride;
+}
+
 // Direct 12-slice NoC DMA fetch for Track 2 half-K `s = 8, 9` (`moe_gu_half_addr`) straight into final `w_stg` layout!
-// ZERO scalar `cp32` copies, ZERO `w_half_tmp` 45 KB L1 buffer!
+// ZERO scalar `cp32` copies, ZERO `w_half_tmp` 45 KB L1 buffer! Supports Q-L B2 direct-to-L1 host pulls on miss.
 static inline void pf_moe_fetch_gu_pair(const PfLayerDesc &ld, uint32_t e, uint32_t s, uint32_t dst_l1, uint32_t id,
                                         uint32_t vc) {
     constexpr uint32_t kGuSb = TT_Q38_DIM * 9u, kPairBytes = 2u * kGuSb, kHalf = kGuSb / 2u;
+    if (__builtin_expect(q38_slot_is_miss(e), 0)) {
+        const uint64_t eb = pf_host_exp_base(ld, e);
+        if (s >= 8u) {
+            const uint32_t ch0 = (s - 8u) * 4u;
+            for (uint32_t side = 0u; side < 2u; ++side) {
+                const uint64_t h0 = eb + 368640u + uint64_t(ch0 + side * 2u) * kHalf;
+                const uint64_t h1 = h0 + kHalf;
+                const uint32_t d = dst_l1 + side * kGuSb;
+                noc_read_pcie_async(h0 + 0u, d + 0u, 1280u, id, (vc + side) & 3u);
+                noc_read_pcie_async(h1 + 0u, d + 1280u, 768u, id, (vc + side + 1u) & 3u);
+                noc_read_pcie_async(h0 + 1280u, d + 2048u, 10240u, id, (vc + side) & 3u);
+                noc_read_pcie_async(h1 + 1280u, d + 12288u, 6144u, id, (vc + side + 1u) & 3u);
+                noc_read_pcie_async(h1 + 768u, d + 18432u, 512u, id, (vc + side + 2u) & 3u);
+                noc_read_pcie_async(h1 + 7424u, d + 18944u, 4096u, id, (vc + side + 3u) & 3u);
+            }
+        } else {
+            noc_read_pcie_async(eb + uint64_t(s) * kPairBytes, dst_l1, kPairBytes, id, vc);
+        }
+        return;
+    }
     if (ld.moe_gu_half_addr != 0u && s >= 8u) {
         const uint32_t ch0 = (s - 8u) * 4u;
         const uint32_t h_addr = ld.moe_gu_half_addr + e * kHalf;
@@ -201,6 +228,19 @@ static inline void pf_moe_fetch_gu_pair(const PfLayerDesc &ld, uint32_t e, uint3
         uint32_t ch = 0u;
         const uint32_t a = pf_moe_gu_addr_t1(ld, e, s, ch);
         noc_read_chunked(g_cfg.dram_noc0[ch], a, dst_l1, kPairBytes, id, vc);
+    }
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void pf_moe_fetch_dn_blk(const PfLayerDesc &ld, uint32_t e, uint32_t blk,
+                                                                       uint32_t blk_per_ch, uint32_t dn_sb,
+                                                                       uint32_t dst_l1, uint32_t id, uint32_t vc) {
+    const uint32_t ch = blk & 7u, b_ch = blk >> 3;
+    if (__builtin_expect(q38_slot_is_miss(e), 0)) {
+        noc_read_pcie_async(pf_host_exp_base(ld, e) + 460800u + uint64_t(ch * blk_per_ch + b_ch) * dn_sb, dst_l1, dn_sb,
+                            id, vc);
+    } else {
+        noc_read_async(g_cfg.dram_noc0[ch], ld.moe_dn_dram_addr + (e * blk_per_ch + b_ch) * dn_sb, dst_l1, dn_sb, id,
+                       vc);
     }
 }
 
@@ -692,8 +732,7 @@ inline PfMoeDiag g_moe_diag{};
 
         const uint32_t td0 = wall_clock_lo();
         for (uint32_t j = 0u; j < 4u && j < blocks; ++j) {
-            noc_read_async(g_cfg.dram_noc0[j & 7u], ld.moe_dn_dram_addr + (e * blk_per_ch + (j >> 3)) * dn_sb,
-                           w_ring + j * kDnSlot, dn_sb, j, w & 3u);
+            pf_moe_fetch_dn_blk(ld, e, j, blk_per_ch, dn_sb, w_ring + j * kDnSlot, j, w & 3u);
         }
         noc_wait_id(NOC0_BASE, x_sl ? ID_AUX1 : ID_AUX0);
         if (ci + 1u < n_ck) issue_sw_chunk(chunks[ci + 1u], x_slot_rd[x_sl ^ 1u], x_sl ? ID_AUX0 : ID_AUX1);
@@ -728,9 +767,7 @@ inline PfMoeDiag g_moe_diag{};
             if (blk + 4u < blocks) {
                 const uint32_t nb = blk + 4u;
                 while (blk >= 4u && sync.w_free[0].value < blk - 3u) FENCE();
-                noc_read_async(g_cfg.dram_noc0[nb & 7u],
-                               ld.moe_dn_dram_addr + (e * blk_per_ch + (nb >> 3)) * dn_sb,
-                               w_ring + (nb & 7u) * kDnSlot, dn_sb, id, (w + nb) & 3u);
+                pf_moe_fetch_dn_blk(ld, e, nb, blk_per_ch, dn_sb, w_ring + (nb & 7u) * kDnSlot, id, (w + nb) & 3u);
             }
             if (p_done < p_nt) {
                 const uint32_t nxt = (p_done + p_step < p_nt) ? (p_done + p_step) : p_nt;

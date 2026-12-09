@@ -139,6 +139,43 @@ static inline void noc_read_sync(uint32_t coord, uint32_t src_addr, uint32_t dst
     noc_wait_id(NOC0_BASE, ID_SYNC);
 }
 
+// 64-bit PCIe NoC read from pinned host-RAM expert arena (Q-L B2): handles 4 GiB IOVA crossings and restores MID=0.
+[[gnu::noinline, gnu::optimize("Os")]] static void noc_read_pcie_async(uint64_t src_addr, uint32_t dst_l1,
+                                                                       uint32_t bytes, uint32_t id, uint32_t vc = 0u) {
+    if (bytes == 0u) {
+        return;
+    }
+    auto *b = (volatile uint32_t *)(NOC0_BASE + NOC_READ_BUF * NOC_CMD_BUF_OFFSET);
+    const uint32_t tag = id << 10;
+    const uint32_t ctrl = 0x10u | 0x80u | (vc << 13);
+    uint32_t infl = 0u;
+    while (bytes != 0u) {
+        if (infl == 8u) {
+            noc_wait_id(NOC0_BASE, id);
+            infl = 0u;
+        }
+        const uint32_t len = (bytes < 16384u) ? bytes : 16384u;
+        noc_wait_cmd(NOC0_BASE);
+        b[NOC_TARG_ADDR_LO >> 2] = uint32_t(src_addr);
+        b[NOC_TARG_ADDR_MID >> 2] = uint32_t(src_addr >> 32);
+        b[NOC_TARG_ADDR_HI >> 2] = TT_PF_PCIE_COORD;
+        b[NOC_RET_ADDR_LO >> 2] = dst_l1;
+        b[NOC_RET_ADDR_MID >> 2] = 0u;
+        b[NOC_RET_ADDR_HI >> 2] = g_my_noc0;
+        b[NOC_PACKET_TAG >> 2] = tag;
+        b[NOC_CTRL >> 2] = ctrl;
+        b[NOC_AT_LEN_BE >> 2] = len;
+        b[NOC_CMD_CTRL >> 2] = 1u;
+        while (b[NOC_CMD_CTRL >> 2]) {
+        }
+        src_addr += len;
+        dst_l1 += len;
+        bytes -= len;
+        ++infl;
+    }
+    b[NOC_TARG_ADDR_MID >> 2] = 0u;
+}
+
 static inline void noc_write_async_on(uint32_t noc, uint32_t dst_coord, uint32_t dst_addr, uint32_t src_l1,
                                       uint32_t bytes, uint32_t id, bool nonposted = true, uint32_t vc = 0u) {
     const uint32_t base = noc + NOC_WRITE_BUF * NOC_CMD_BUF_OFFSET;

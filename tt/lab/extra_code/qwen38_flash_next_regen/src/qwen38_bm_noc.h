@@ -12,6 +12,12 @@
 #include "qwen38_bm_fw.h"
 #include "qwen38_math.h"
 
+#ifdef TT_BM_WITH_TEST_OPS
+#define TT_BM_ENABLE_HOST_PULL 0
+#else
+#define TT_BM_ENABLE_HOST_PULL 1
+#endif
+
 namespace q38bm {
 
 constexpr uint32_t NOC1_BASE = 0xFFB30000u;
@@ -47,6 +53,11 @@ inline bool g_trace_on = false;
 inline uint32_t g_trace_idx = 0u;
 inline uint32_t g_mcast_ctrl[2]{};
 inline uint32_t g_mcast_ctrl_noself[2]{};
+#if TT_BM_ENABLE_HOST_PULL
+inline uint32_t g_p2p_cycles = 0u;
+inline bool g_p2p_pull_stress = false;
+inline uint32_t g_stress_off = 0u;
+#endif
 
 static inline uint32_t wall_clock_lo() {
     return PHYS_RD32(0xFFB121F0u);
@@ -196,6 +207,36 @@ static inline void noc_read_async(uint32_t src_coord, uint32_t src_addr, uint32_
     noc_read_async_on(NOC0_BASE, src_coord, src_addr, dst_l1, bytes, id);
 }
 
+#if TT_BM_ENABLE_HOST_PULL
+// 64-bit PCIe NoC read from pinned host-RAM expert arena (Q-L B2): handles 4 GiB IOVA crossings and restores MID=0.
+[[gnu::noinline, gnu::optimize("Os")]] static void noc_read_pcie_async(uint64_t src_addr, uint32_t dst_l1,
+                                                                       uint32_t bytes, uint32_t id) {
+    if (bytes == 0u) {
+        return;
+    }
+    auto *b = (volatile uint32_t *)(NOC0_BASE + NOC_READ_BUF * NOC_CMD_BUF_OFFSET);
+    const uint32_t tag = id << 10;
+    while (bytes != 0u) {
+        const uint32_t len = (bytes < 16384u) ? bytes : 16384u;
+        while (b[NOC_CMD_CTRL >> 2]) {
+        }
+        b[NOC_TARG_ADDR_LO >> 2] = uint32_t(src_addr);
+        b[NOC_TARG_ADDR_MID >> 2] = uint32_t(src_addr >> 32);
+        b[NOC_TARG_ADDR_HI >> 2] = TT_BM_PCIE_COORD;
+        b[NOC_RET_ADDR_LO >> 2] = dst_l1;
+        b[NOC_PACKET_TAG >> 2] = tag;
+        b[NOC_AT_LEN_BE >> 2] = len;
+        b[NOC_CMD_CTRL >> 2] = 1u;
+        while (b[NOC_CMD_CTRL >> 2]) {
+        }
+        src_addr += len;
+        dst_l1 += len;
+        bytes -= len;
+    }
+    b[NOC_TARG_ADDR_MID >> 2] = 0u;
+}
+#endif
+
 [[gnu::noinline, gnu::optimize("Os")]] inline void noc_read_sync(uint32_t src_coord, uint32_t src_addr, uint32_t dst_l1,
                                                                  uint32_t bytes) {
     if (bytes == 0u) {
@@ -338,7 +379,65 @@ static inline void wait_exact(uint32_t addr, uint32_t seq) {
     FENCE();
 }
 
-static inline void wait_round(uint32_t seq) {
+#if TT_BM_ENABLE_HOST_PULL
+// Opt-in B0 P2P+pull concurrency stress on helper 55 (non-GR32 owner, unused L1_TRACE when !g_trace_on):
+// saturates PCIe Gen4 x4 downstream link with 4 x 16 KiB pulls while Root executes PCIe P2P rounds.
+[[gnu::noinline, gnu::optimize("Os")]] static void bm_wait_round_pull_stress(uint32_t seq) {
+    const auto &gd = *(const BmGlobalDesc *)(TT_BM_L1_LAYERS_ADDR + kBmGlobalOff);
+    const uint64_t arena = (uint64_t(gd.host_arena_hi) << 32) | gd.host_arena_lo;
+    if (arena == 0u) {
+        while (seq_lt(PHYS_RD32(TT_BM_L1_ROUND_FLAG_ADDR), seq)) {
+            FENCE();
+        }
+        FENCE();
+        return;
+    }
+    auto *b = (volatile uint32_t *)(NOC0_BASE + NOC_READ_BUF * NOC_CMD_BUF_OFFSET);
+    uint32_t off = g_stress_off;
+    uint32_t used_mask = 0u;
+    while (seq_lt(PHYS_RD32(TT_BM_L1_ROUND_FLAG_ADDR), seq)) {
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint32_t id = 6u + s;
+            if ((PHYS_RD32(NOC0_BASE + NOC_OUTSTANDING_ID_BASE + id * 4u) & 0xFFu) == 0u) {
+                const uint64_t addr = arena + (off & 0x03FFC000u);
+                off += 16384u;
+                while (b[NOC_CMD_CTRL >> 2]) {
+                }
+                b[NOC_TARG_ADDR_LO >> 2] = uint32_t(addr);
+                b[NOC_TARG_ADDR_MID >> 2] = uint32_t(addr >> 32);
+                b[NOC_TARG_ADDR_HI >> 2] = TT_BM_PCIE_COORD;
+                b[NOC_RET_ADDR_LO >> 2] = TT_BM_L1_TRACE_ADDR + s * 16384u;
+                b[NOC_PACKET_TAG >> 2] = id << 10;
+                b[NOC_AT_LEN_BE >> 2] = 16384u;
+                b[NOC_CMD_CTRL >> 2] = 1u;
+                while (b[NOC_CMD_CTRL >> 2]) {
+                }
+                used_mask |= (1u << s);
+                if (!seq_lt(PHYS_RD32(TT_BM_L1_ROUND_FLAG_ADDR), seq)) {
+                    break;
+                }
+            }
+        }
+        FENCE();
+    }
+    g_stress_off = off;
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        if (used_mask & (1u << s)) {
+            noc_wait_id(NOC0_BASE, 6u + s);
+        }
+    }
+    b[NOC_TARG_ADDR_MID >> 2] = 0u;
+    FENCE();
+}
+#endif
+
+[[gnu::noinline, gnu::optimize("Os")]] static void wait_round(uint32_t seq) {
+#if TT_BM_ENABLE_HOST_PULL
+    if (__builtin_expect(g_p2p_pull_stress, 0)) {
+        bm_wait_round_pull_stress(seq);
+        return;
+    }
+#endif
     while (seq_lt(PHYS_RD32(TT_BM_L1_ROUND_FLAG_ADDR), seq)) {
         FENCE();
     }

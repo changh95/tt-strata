@@ -38,7 +38,10 @@ static_assert(sizeof(BmMoeUnion) <= 0x1000u);
 constexpr uint32_t kMoeRowRouteOff = 0x70000u; // inside SUB_BUF [0x70000..0x70A00) (untouched by PLE_EMB!)
 constexpr uint32_t kMoeSlotRowOff = 0x70C00u;  // inside SUB_BUF [0x70C00..0x71000): Root's expert slot row (1 KB)
 constexpr uint32_t kMoeUnionOff = 0x71000u;    // inside SUB_BUF [0x71000..0x72000), strictly above 451 KB SwiGLU!
-static_assert(kMoeRowRouteOff + TT_BM_MAX_ROWS * 80u <= kMoeSlotRowOff && kMoeSlotRowOff + TT_Q38_SLOT_ROW_BYTES <= kMoeUnionOff);
+constexpr uint32_t kMoeRouteLogOff = 0x72000u; // inside SUB_BUF [0x72000..0x72280): Chip 0 compact route log (640 B)
+static_assert(kMoeRowRouteOff + TT_BM_MAX_ROWS * 80u <= kMoeSlotRowOff && kMoeSlotRowOff + TT_Q38_SLOT_ROW_BYTES <= kMoeUnionOff &&
+              kMoeUnionOff + sizeof(BmMoeUnion) <= kMoeRouteLogOff &&
+              kMoeRouteLogOff + TT_Q38_RLOG_STRIDE_LARGE <= TT_BM_L1_LEAD_HRES_ADDR - TT_BM_L1_SUB_BUF_ADDR);
 
 // Expert slot tables (qwen38_expert_slots.h): the command's table generation, and the NoC ID of the Root's row read.
 inline uint32_t g_expert_gen = 0u;
@@ -121,7 +124,8 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
 // order, `row_off`, `route_row` and `exp_gmask` stay by expert id.
 [[gnu::noinline]] static void moe_root_collect_and_build_union(const BmRowRoute *routes, uint32_t rows, uint32_t r_rtr,
                                                                BmMoeUnion &uni, uint16_t rk_dst[kMoeMaxRoutes],
-                                                               const uint16_t *slot_row) {
+                                                               const uint16_t *slot_row,
+                                                               uint16_t *rlog_out = nullptr) {
     uint32_t emask[TT_Q38_NUM_EXPERTS / 32u]{};
     uint16_t e_info[TT_Q38_NUM_EXPERTS]; // (gmask << 8) | cnt during collect, then exp_to_u[e] in-place!
     uint16_t rk_e[kMoeMaxRoutes];
@@ -151,6 +155,11 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
     uint16_t cur[kMoeMaxRoutes];
     uint32_t nu = 0u;
     uint16_t off = 0u;
+#if TT_BM_ENABLE_HOST_PULL
+    uint32_t rlog_miss = 0u;
+#else
+    (void)rlog_out;
+#endif
     for (uint32_t w = 0u; w < TT_Q38_NUM_EXPERTS / 32u; ++w) {
         uint32_t m = emask[w];
         while (m != 0u) {
@@ -159,7 +168,15 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
             const uint32_t e = (w << 5) | bit;
             const uint16_t info = e_info[e];
             e_info[e] = uint16_t(nu);
-            uni.exp_id[nu] = uint16_t(slot_row ? q38_slot_of(slot_row, e) : e);
+            const uint32_t enc = slot_row ? q38_slot_of(slot_row, e) : e;
+            uni.exp_id[nu] = uint16_t(enc);
+#if TT_BM_ENABLE_HOST_PULL
+            if (rlog_out != nullptr) {
+                const uint32_t is_m = q38_slot_is_miss(enc) ? 1u : 0u;
+                rlog_miss += is_m;
+                rlog_out[2u + nu] = q38_rlog_pack(e, is_m, info & 0xFFu);
+            }
+#endif
             uni.exp_gmask[nu] = uint8_t(info >> 8);
             uni.row_off[nu] = off;
             cur[nu] = off;
@@ -167,6 +184,12 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
             ++nu;
         }
     }
+#if TT_BM_ENABLE_HOST_PULL
+    if (rlog_out != nullptr) {
+        rlog_out[0] = uint16_t(nu);
+        rlog_out[1] = uint16_t(rlog_miss);
+    }
+#endif
     uni.row_off[nu] = off;
     const uint32_t nr = rows * TT_Q38_TOP_K;
     for (uint32_t r = 0u; r < rows; ++r) {

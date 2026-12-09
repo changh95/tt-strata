@@ -21,6 +21,7 @@
 #define TT_PF_MAX_CORES 120u
 #define TT_PF_DRAM_CHANNELS 8u
 #define TT_PF_MAX_TOKENS 4096u
+#define TT_PF_PCIE_COORD (19u | (24u << 6))
 
 // Opcodes for PfCmd::op.
 #define TT_PF_OP_PING 1u
@@ -114,6 +115,7 @@ struct PfLayerDesc {
     uint32_t moe_slot_gen_stride; // bytes from generation 0's row to generation 1's
     uint32_t moe_ek;              // expert count | top-k << 16 (read from B1b on; the constants rule today)
     uint32_t moe_n_slots;         // slots in this layer's expert region
+    uint32_t host_layer_off64;    // Q-L B2: (byte offset from host_arena_base) >> 6; 0xFFFFFFFFu = no host backing
 };
 static_assert(sizeof(PfLayerDesc) <= 160u);
 
@@ -142,7 +144,11 @@ struct PfGlobalDesc {
     uint32_t logits_dram_addr; // Optional full logits dump
     uint32_t handoff_hres_addr;// DRAM ch 0..3: final token FP32 H_res[4][2560] (10240 B/ch) for Track 2 MTP!
     uint32_t max_seq_len;
-    uint32_t pad[3];
+    // Q-L B2: per-chip pinned host-RAM expert arena (58-bit direct PCIe IOVA) + Chip 0 prefill histogram export.
+    uint32_t host_arena_lo;
+    uint32_t host_arena_hi;
+    uint32_t host_exp_stride;   // bytes per expert quarter in host arena (691,200 B on TP4)
+    uint32_t pf_hist_dram_addr; // DRAM ch 0 (Chip 0): 48 x 1,024 B tot_cnt[512] histogram (0 = off)
 };
 
 // Reusable GDDR6 activation scratch arena (all 8 channels, ~300 MB total for T <= 4096!).
@@ -165,9 +171,11 @@ struct PfScratchDesc {
     uint32_t pad[2];
 };
 
-static_assert(TT_Q38_TOTAL_LAYERS * sizeof(PfLayerDesc) + sizeof(PfGlobalDesc) + sizeof(PfPleDesc) +
-                  sizeof(PfScratchDesc) <=
-              0xC000u);
+constexpr uint32_t kPfLayersBytes = TT_Q38_TOTAL_LAYERS * sizeof(PfLayerDesc);
+constexpr uint32_t kPfGlobalOff = (kPfLayersBytes + 63u) & ~63u;
+constexpr uint32_t kPfPleOff = (kPfGlobalOff + sizeof(PfGlobalDesc) + 63u) & ~63u;
+constexpr uint32_t kPfScratchOff = (kPfPleOff + sizeof(PfPleDesc) + 63u) & ~63u;
+static_assert(kPfScratchOff + sizeof(PfScratchDesc) <= 0xC000u);
 
 // Boot-time configuration written to TT_PF_L1_CONFIG_ADDR on every core.
 struct PfConfig {

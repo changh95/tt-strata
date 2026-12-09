@@ -60,6 +60,7 @@
 #define TT_BM_FLAG_BENCH_HIFI2 (1u << 15) // HiFi2 BFP8 mode for TT_BM_OP_BENCH_MVMUL (Unified Vision Tower)
 #define TT_BM_FLAG_GRAMMAR_MASK (1u << 16) // Per-row ShardedStripMask allow-mask applied BEFORE top-32 & LSE!
 #define TT_BM_FLAG_HIFI2 (1u << 17)        // tt-strata Q-L A3: opt-in BFP8 dense matvecs at HiFi2 (mvmul_strip_lofi -> hifi2)
+#define TT_BM_FLAG_P2P_PULL_STRESS (1u << 18) // tt-strata Q-L B0/B2: opt-in concurrent PCIe pull stress on helper 55 during P2P
 
 // L1 Memory Map (all aligned, strictly <= 0x180000 = 1536 KB).
 #define TT_BM_L1_CODE_END_ADDR 0x028000u   // 160 KB: BRISC code + rodata + bss
@@ -193,6 +194,7 @@ struct BmLayerDesc {
     uint32_t moe_slot_gen_stride; // bytes from generation 0's row to generation 1's
     uint32_t moe_ek;              // expert count | top-k << 16 (read from B1b on; the constants rule today)
     uint32_t moe_n_slots;         // slots in this layer's expert region
+    uint32_t host_layer_off64;    // Q-L B2: (byte offset from host_arena_base) >> 6; 0xFFFFFFFFu = no host backing
 };
 static_assert(sizeof(BmLayerDesc) <= 160u);
 
@@ -231,8 +233,16 @@ struct BmGlobalDesc {
     uint32_t ctx_mask_dram_addr; // all 8 chs: [max_batch][1024 B] sharded seen-ctx bitmask (8 KB/chip/user!)
     uint32_t top32_dram_addr;    // ch 0: fast BAR4 WC (VMOVNTDQA) top-32 + LSE readback staging (16 KB!)
     uint32_t grammar_mask_dram_addr; // all 8 chs: [TT_BM_MAX_ROWS][1024 B] sharded grammar allow-mask (256 KB/chip!)
+    // Q-L B2: per-chip pinned host-RAM expert arena (58-bit direct PCIe IOVA) + Chip 0 compact routing log.
+    uint32_t host_arena_lo;
+    uint32_t host_arena_hi;
+    uint32_t host_exp_stride;     // bytes per expert quarter in host arena (691,200 B on TP4)
+    uint32_t route_log_dram_addr; // DRAM ch 0 (Chip 0): 48 x (128 or 640 B) packed routing log (0 = off)
 };
-static_assert(TT_Q38_TOTAL_LAYERS * sizeof(BmLayerDesc) + sizeof(BmGlobalDesc) + sizeof(BmPleDesc) <= 0x6000u);
+constexpr uint32_t kBmLayersBytes = TT_Q38_TOTAL_LAYERS * sizeof(BmLayerDesc);
+constexpr uint32_t kBmGlobalOff = (kBmLayersBytes + 63u) & ~63u;
+constexpr uint32_t kBmPleOff = (kBmGlobalOff + sizeof(BmGlobalDesc) + 63u) & ~63u;
+static_assert(kBmPleOff + sizeof(BmPleDesc) <= 0x6000u);
 
 struct BmConfig {
     uint32_t chip_idx;

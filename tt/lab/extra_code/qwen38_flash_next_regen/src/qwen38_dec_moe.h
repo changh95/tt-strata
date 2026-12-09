@@ -24,15 +24,74 @@ static_assert(sizeof(DecMoeRoutes) == 96u);
 inline uint32_t g_expert_gen = 0u;
 constexpr uint32_t ID_SLOT_ROW = 15u;
 
-// Root: the routes' expert ids become weight slots before the multicast; DecStatus keeps the ids (`out_top`).
-static inline void moe_root_map_slots(uint32_t slot_row, uint32_t routes_addr) {
-    if (slot_row == 0u) {
-        return;
+// Q-L B2: compute 64-bit host PCIe base address of missed expert `enc_e` (bits 0..13 = raw expert id).
+[[gnu::noinline, gnu::optimize("Os")]] static uint64_t dec_host_exp_base(const DecLayerDesc &ld, uint32_t enc_e) {
+    const auto &gd = *(const DecGlobalDesc *)(TT_DEC_L1_LAYERS_ADDR + kDecGlobalOff);
+    const uint64_t arena = (uint64_t(gd.host_arena_hi) << 32) | gd.host_arena_lo;
+    return arena + (uint64_t(ld.host_layer_off64) << 6) + uint64_t(q38_slot_index(enc_e)) * gd.host_exp_stride;
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void dec_moe_read_gu_half(const DecLayerDesc &ld, uint32_t enc_e,
+                                                                        uint32_t ch, uint32_t dst_l1, uint32_t id) {
+    constexpr uint32_t kGuHalfSb = (TT_Q38_DIM * 9u) / 2u;
+    if (__builtin_expect(q38_slot_is_miss(enc_e), 0)) {
+        noc_read_pcie_async(dec_host_exp_base(ld, enc_e) + 368640u + uint64_t(ch) * kGuHalfSb, dst_l1, kGuHalfSb, id);
+    } else {
+        noc_read_async(g_cfg.dram_coord[ch], ld.moe_gu_half_addr + enc_e * kGuHalfSb, dst_l1, kGuHalfSb, id);
     }
-    noc_wait_id(NOC0_BASE, ID_SLOT_ROW);
-    FENCE();
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void dec_moe_read_gu_pair(const DecLayerDesc &ld, uint32_t enc_e,
+                                                                        uint32_t ch, uint32_t dram_addr, uint32_t off,
+                                                                        uint32_t len, uint32_t dst_l1, uint32_t id) {
+    constexpr uint32_t kPairBytes = 2u * TT_Q38_DIM * 9u;
+    if (__builtin_expect(q38_slot_is_miss(enc_e), 0)) {
+        noc_read_pcie_async(dec_host_exp_base(ld, enc_e) + uint64_t(ch) * kPairBytes + off, dst_l1, len, id);
+    } else {
+        noc_read_async(g_cfg.dram_coord[ch], dram_addr + off, dst_l1, len, id);
+    }
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void dec_moe_read_dn(const DecLayerDesc &ld, uint32_t enc_e, uint32_t ch,
+                                                                   uint32_t b_ch, uint32_t blk_per_ch, uint32_t dn_sb,
+                                                                   uint32_t dst_l1, uint32_t id) {
+    if (__builtin_expect(q38_slot_is_miss(enc_e), 0)) {
+        noc_read_pcie_async(dec_host_exp_base(ld, enc_e) + 460800u + uint64_t(ch * blk_per_ch + b_ch) * dn_sb, dst_l1,
+                            dn_sb, id);
+    } else {
+        noc_read_async(g_cfg.dram_coord[ch], ld.moe_dn_dram_addr + (enc_e * blk_per_ch + b_ch) * dn_sb, dst_l1, dn_sb,
+                       id);
+    }
+}
+
+// Root: pack optional Chip 0 routing log into TT_DEC_L1_SLOT_ROW_ADDR + 1024 BEFORE mapping top_experts in place.
+// Returns true iff Chip 0 packed a route log to be flushed asynchronously during r_swi.
+static inline bool moe_root_map_slots(uint32_t slot_row, uint32_t routes_addr, uint32_t layer_idx) {
+    if (slot_row != 0u) {
+        noc_wait_id(NOC0_BASE, ID_SLOT_ROW);
+        FENCE();
+    }
     auto *ri = (DecMoeRoutes *)routes_addr;
-    q38_map_slots(ri->top_experts, TT_Q38_TOP_K, (const uint16_t *)TT_DEC_L1_SLOT_ROW_ADDR);
+    const auto *srow = (const uint16_t *)TT_DEC_L1_SLOT_ROW_ADDR;
+    const auto &gd = *(const DecGlobalDesc *)(TT_DEC_L1_LAYERS_ADDR + kDecGlobalOff);
+    const bool log_it = (g_cfg.chip_idx == 0u && gd.route_log_dram_addr != 0u && layer_idx < TT_Q38_RLOG_LAYERS);
+    if (log_it) {
+        auto *rl = (uint16_t *)(TT_DEC_L1_SLOT_ROW_ADDR + TT_Q38_SLOT_ROW_BYTES);
+        uint32_t n_miss = 0u;
+        for (uint32_t k = 0u; k < TT_Q38_TOP_K; ++k) {
+            const uint32_t eid = ri->top_experts[k];
+            const uint32_t is_m = (slot_row != 0u && (srow[eid] & TT_Q38_SLOT_MISS)) ? 1u : 0u;
+            n_miss += is_m;
+            rl[2u + k] = q38_rlog_pack(eid, is_m, 1u);
+        }
+        rl[0] = uint16_t(TT_Q38_TOP_K);
+        rl[1] = uint16_t(n_miss);
+        FENCE();
+    }
+    if (slot_row != 0u) {
+        q38_map_slots(ri->top_experts, TT_Q38_TOP_K, srow);
+    }
+    return log_it;
 }
 
 // Delete unused round_exchange_moe_swiglu (replaced by 4-mcast round_gather_equal + local helper NoC self-DMA!).
@@ -194,6 +253,8 @@ struct DecRouterCand {
                 noc_read_async(g_cfg.dram_coord[0], slot_row, TT_DEC_L1_SLOT_ROW_ADDR, TT_Q38_SLOT_ROW_BYTES,
                                ID_SLOT_ROW);
             }
+            const uint32_t layer_idx = uint32_t(&ld - (const DecLayerDesc *)TT_DEC_L1_LAYERS_ADDR);
+            bool wrote_rlog = false;
             if (par_top10) {
                 round_collect(9u, r_rtr);
                 float tv[TT_Q38_TOP_K];
@@ -201,7 +262,7 @@ struct DecRouterCand {
                 float sg_logit = 0.0f;
                 moe_root_pick_top80_ids(TT_DEC_L1_ROUND_STAGE_ADDR, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, tv, ti,
                                         sg_logit, out_top);
-                moe_root_map_slots(slot_row, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff);
+                const bool log_it = moe_root_map_slots(slot_row, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, layer_idx);
                 // Release top_experts[10] IMMEDIATELY so all 100 helpers start routed gate_up right away!
                 mcast_all_src_dst(TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, 48u);
                 round_release(r_rtr);
@@ -210,13 +271,27 @@ struct DecRouterCand {
                 mcast_all_src_dst(TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff,
                                   sizeof(DecMoeRoutes));
                 round_release(r_wts);
+                if (log_it) {
+                    const auto &gd = *(const DecGlobalDesc *)(TT_DEC_L1_LAYERS_ADDR + kDecGlobalOff);
+                    noc_write_async(g_cfg.dram_coord[0],
+                                    gd.route_log_dram_addr + layer_idx * TT_Q38_RLOG_STRIDE_SMALL,
+                                    TT_DEC_L1_SLOT_ROW_ADDR + TT_Q38_SLOT_ROW_BYTES, 64u, ID_SLOT_ROW);
+                    wrote_rlog = true;
+                }
             } else {
                 round_collect(33u, r_rtr);
                 moe_root_select_top10(TT_DEC_L1_ROUND_STAGE_ADDR, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, out_top);
-                moe_root_map_slots(slot_row, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff);
+                const bool log_it = moe_root_map_slots(slot_row, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, layer_idx);
                 mcast_all_src_dst(TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff,
                                   sizeof(DecMoeRoutes));
                 round_release(r_wts);
+                if (log_it) {
+                    const auto &gd = *(const DecGlobalDesc *)(TT_DEC_L1_LAYERS_ADDR + kDecGlobalOff);
+                    noc_write_async(g_cfg.dram_coord[0],
+                                    gd.route_log_dram_addr + layer_idx * TT_Q38_RLOG_STRIDE_SMALL,
+                                    TT_DEC_L1_SLOT_ROW_ADDR + TT_Q38_SLOT_ROW_BYTES, 64u, ID_SLOT_ROW);
+                    wrote_rlog = true;
+                }
             }
 
             // Global Round 7: 110 SwiGLU pieces (3520 B/chip -> 4 single multicasts vs 44!)
@@ -226,6 +301,9 @@ struct DecRouterCand {
             // Global Round 8: 40 down blocks x 32 B = 1280 B/chip -> 5120 B at X_ACT!
             round_gather_equal(blocks, TT_DEC_L1_X_ACT_ADDR, blocks * 32u, r_dn);
             wait_round(r_dn);
+            if (wrote_rlog) {
+                noc_wait_id(NOC0_BASE, ID_SLOT_ROW);
+            }
         } else {
             wait_round(r_dn);
         }
@@ -414,7 +492,7 @@ struct DecRouterCand {
     constexpr uint32_t kGuHalfSb = kGuSb / 2u;  // 11,520 B (80 K-tiles)
     constexpr uint32_t kPairBytes = 2u * kGuSb; // 46,080 B
     const bool use_half_gu = (ld.moe_gu_half_addr != 0u);
-    uint32_t my_p[32], my_ch[32], my_dram[32], my_cnt = 0u;
+    uint32_t my_p[32], my_ch[32], my_dram[32], my_e[32], my_cnt = 0u;
     uint32_t my_hk[TT_Q38_TOP_K], my_hcnt = 0u;
     const bool fast_half_gu = (use_half_gu && by_ch && sub_cnt >= 14u);
     if (fast_half_gu) {
@@ -423,7 +501,8 @@ struct DecRouterCand {
         if (sub < TT_Q38_TOP_K) {
             my_p[0] = sub * 10u + ch;
             my_ch[0] = ch;
-            my_dram[0] = ld.moe_gu_dram_addr + ri->top_experts[sub] * kPairBytes;
+            my_e[0] = ri->top_experts[sub];
+            my_dram[0] = ld.moe_gu_dram_addr + my_e[0] * kPairBytes;
             my_cnt = 1u;
         } else {
             const uint32_t hs = sub - TT_Q38_TOP_K;
@@ -439,6 +518,7 @@ struct DecRouterCand {
                 if (((k * 10u + s) % nh) == h) {
                     my_p[my_cnt] = k * 10u + s;
                     my_ch[my_cnt] = s;
+                    my_e[my_cnt] = e;
                     my_dram[my_cnt] = ld.moe_gu_dram_addr + e * kPairBytes;
                     ++my_cnt;
                 }
@@ -456,6 +536,7 @@ struct DecRouterCand {
             if ((seen++ % sub_cnt) == sub) {
                 my_p[my_cnt] = k * 10u + s0;
                 my_ch[my_cnt] = ch;
+                my_e[my_cnt] = e;
                 my_dram[my_cnt] = ld.moe_gu_dram_addr + (base_slot + r) * kPairBytes;
                 ++my_cnt;
             }
@@ -463,6 +544,7 @@ struct DecRouterCand {
                 if ((seen++ % sub_cnt) == sub) {
                     my_p[my_cnt] = k * 10u + 8u;
                     my_ch[my_cnt] = ch;
+                    my_e[my_cnt] = e;
                     my_dram[my_cnt] = ld.moe_gu_dram_addr + (base_slot + 8u) * kPairBytes;
                     ++my_cnt;
                 }
@@ -470,6 +552,7 @@ struct DecRouterCand {
                 if ((seen++ % sub_cnt) == sub) {
                     my_p[my_cnt] = k * 10u + 9u;
                     my_ch[my_cnt] = ch;
+                    my_e[my_cnt] = e;
                     my_dram[my_cnt] = ld.moe_gu_dram_addr + (base_slot + 9u) * kPairBytes;
                     ++my_cnt;
                 }
@@ -484,27 +567,27 @@ struct DecRouterCand {
                 if (((k * 10u + s) % nh) == h) {
                     my_p[my_cnt] = k * 10u + s;
                     my_ch[my_cnt] = (r * 3u + s) & 7u;
+                    my_e[my_cnt] = e;
                     my_dram[my_cnt] = ld.moe_gu_dram_addr + (base_slot + ((s < 8u) ? r : s)) * kPairBytes;
                     ++my_cnt;
                 }
             }
         }
     }
-    // Kick off routed gate_up DRAM reads FIRST (before sh_gu wait_round(r_wts) so DRAM is 100% overlapped)!
+    // Kick off routed gate_up reads FIRST (before sh_gu wait_round(r_wts) so DRAM/PCIe is 100% overlapped)!
     if (my_hcnt > 0u) {
         const uint32_t ch = h & 7u;
         for (uint32_t i = 0u; i < my_hcnt; ++i) {
-            noc_read_async(g_cfg.dram_coord[ch], ld.moe_gu_half_addr + ri->top_experts[my_hk[i]] * kGuHalfSb,
-                           TT_DEC_L1_W_STAGE_ADDR + i * kGuHalfSb, kGuHalfSb, 6u + i);
+            dec_moe_read_gu_half(ld, ri->top_experts[my_hk[i]], ch, TT_DEC_L1_W_STAGE_ADDR + i * kGuHalfSb, 6u + i);
         }
     } else if (my_cnt == 1u) {
-        noc_read_async(g_cfg.dram_coord[my_ch[0]], my_dram[0], TT_DEC_L1_W_STAGE_ADDR, kGuSb, 0u);
-        noc_read_async(g_cfg.dram_coord[my_ch[0]], my_dram[0] + kGuSb, TT_DEC_L1_W_STAGE_ADDR + TT_DEC_W_SLOT_STRIDE,
-                       kGuSb, 1u);
+        dec_moe_read_gu_pair(ld, my_e[0], my_ch[0], my_dram[0], 0u, kGuSb, TT_DEC_L1_W_STAGE_ADDR, 0u);
+        dec_moe_read_gu_pair(ld, my_e[0], my_ch[0], my_dram[0], kGuSb, kGuSb,
+                             TT_DEC_L1_W_STAGE_ADDR + TT_DEC_W_SLOT_STRIDE, 1u);
     } else if (my_cnt > 1u) {
         for (uint32_t i = 0u; i < 2u; ++i) {
-            noc_read_async(g_cfg.dram_coord[my_ch[i]], my_dram[i],
-                           TT_DEC_L1_W_STAGE_ADDR + (i & 1u) * TT_DEC_W_SLOT_STRIDE, kPairBytes, i & 1u);
+            dec_moe_read_gu_pair(ld, my_e[i], my_ch[i], my_dram[i], 0u, kPairBytes,
+                                 TT_DEC_L1_W_STAGE_ADDR + (i & 1u) * TT_DEC_W_SLOT_STRIDE, i & 1u);
         }
     }
     // Shared expert SFPU SwiGLU runs on helpers sh_base..sh_base+9 WHILE routed gate_up DRAM reads are in flight!
@@ -602,7 +685,7 @@ struct DecRouterCand {
                 mvmul_strip_row1<false>(stg, g_out, TT_Q38_DIM / 16u, TT_Q38_WFMT_BFP4);
                 mvmul_strip_row1<false>(stg + kGuSb, u_out, TT_Q38_DIM / 16u, TT_Q38_WFMT_BFP4);
                 if (i + 2u < my_cnt) {
-                    noc_read_async(g_cfg.dram_coord[my_ch[i + 2u]], my_dram[i + 2u], stg, kPairBytes, slot);
+                    dec_moe_read_gu_pair(ld, my_e[i + 2u], my_ch[i + 2u], my_dram[i + 2u], 0u, kPairBytes, stg, slot);
                 }
                 const uint32_t sw_out = TT_DEC_L1_SCRATCH_ADDR + 0x1000u + i * 32u;
                 sfpu_silu_mul_16_bf16(g_out, u_out, 1.0f, sw_out);
@@ -621,8 +704,7 @@ struct DecRouterCand {
                 if (((k * 10u + s) % nh) != h) continue;
                 const uint32_t base_ch = (s - 8u) * 4u;
                 for (uint32_t r_i = 0u; r_i < 4u; ++r_i) {
-                    noc_read_async(g_cfg.dram_coord[base_ch + r_i], ld.moe_gu_half_addr + e * kGuHalfSb,
-                                   TT_DEC_L1_W_STAGE_ADDR + r_i * kGuHalfSb, kGuHalfSb, 6u + r_i);
+                    dec_moe_read_gu_half(ld, e, base_ch + r_i, TT_DEC_L1_W_STAGE_ADDR + r_i * kGuHalfSb, 6u + r_i);
                 }
                 for (uint32_t r_i = 0u; r_i < 4u; ++r_i) {
                     noc_wait_id(NOC0_BASE, 6u + r_i);
@@ -656,16 +738,12 @@ struct DecRouterCand {
         const uint32_t q = (h - half * 40u) >> 3;
         const uint32_t ch = h & 7u;
         const uint32_t k0 = (half == 0u) ? 0u : 6u;
-        noc_read_async(g_cfg.dram_coord[ch],
-                       ld.moe_dn_dram_addr + (ri->top_experts[k0 + 0u] * blk_per_ch + q) * dn_bfp4_sb,
-                       TT_DEC_L1_W_STAGE_ADDR, dn_bfp4_sb, 0u);
-        noc_read_async(g_cfg.dram_coord[ch],
-                       ld.moe_dn_dram_addr + (ri->top_experts[k0 + 1u] * blk_per_ch + q) * dn_bfp4_sb,
-                       TT_DEC_L1_W_STAGE_ADDR + TT_DEC_W_SLOT_STRIDE, dn_bfp4_sb, 1u);
+        dec_moe_read_dn(ld, ri->top_experts[k0 + 0u], ch, q, blk_per_ch, dn_bfp4_sb, TT_DEC_L1_W_STAGE_ADDR, 0u);
+        dec_moe_read_dn(ld, ri->top_experts[k0 + 1u], ch, q, blk_per_ch, dn_bfp4_sb,
+                        TT_DEC_L1_W_STAGE_ADDR + TT_DEC_W_SLOT_STRIDE, 1u);
         if (half == 0u) {
-            noc_read_async(g_cfg.dram_coord[ch],
-                           ld.moe_dn_dram_addr + (ri->top_experts[k0 + 2u] * blk_per_ch + q) * dn_bfp4_sb,
-                           TT_DEC_L1_W_PREFETCH_ADDR, dn_bfp4_sb, ID_PREFETCH);
+            dec_moe_read_dn(ld, ri->top_experts[k0 + 2u], ch, q, blk_per_ch, dn_bfp4_sb, TT_DEC_L1_W_PREFETCH_ADDR,
+                            ID_PREFETCH);
         }
     }
     wait_round(r_swi);
@@ -717,10 +795,14 @@ struct DecRouterCand {
                 };
                 if (!prefetched_dn) {
                     for (uint32_t j = 0u; j < 2u && j < nr; ++j) {
-                        uint32_t jb = 0u;
-                        const uint32_t ja = job_dram(j, jb);
-                        noc_read_async(g_cfg.dram_coord[ch], ja,
-                                       TT_DEC_L1_W_STAGE_ADDR + (j & 1u) * TT_DEC_W_SLOT_STRIDE, jb, j & 1u);
+                        const uint32_t dst_j = TT_DEC_L1_W_STAGE_ADDR + (j & 1u) * TT_DEC_W_SLOT_STRIDE;
+                        if (half == 1u && j == 4u) {
+                            noc_read_async(g_cfg.dram_coord[ch], ld.sh_dn_dram_addr + (blk >> 3) * ld.sh_dn_strip_bytes,
+                                           dst_j, ld.sh_dn_strip_bytes, j & 1u);
+                        } else {
+                            dec_moe_read_dn(ld, ri->top_experts[k0 + j], ch, blk >> 3, blk_per_ch, dn_bfp4_sb, dst_j,
+                                            j & 1u);
+                        }
                     }
                 }
                 const bool has_pf2 = (prefetched_dn && half == 0u);
@@ -743,21 +825,36 @@ struct DecRouterCand {
                     } else {
                         noc_wait_id(NOC0_BASE, slot);
                     }
-                    uint32_t na = 0u, nb = 0u;
+                    uint32_t next_idx = 0xFFFFFFFFu;
                     if (has_pf2) {
                         if (j == 0u) {
-                            na = job_dram(3u, nb);
+                            next_idx = 3u;
                         } else if (j == 1u) {
-                            na = job_dram(4u, nb);
+                            next_idx = 4u;
                         } else if (j == 3u) {
-                            na = job_dram(5u, nb);
+                            next_idx = 5u;
                         }
                     } else if (j + 2u < nr) {
-                        na = job_dram(j + 2u, nb);
+                        next_idx = j + 2u;
+                    }
+                    uint32_t na = 0u, nb = 0u;
+                    bool next_miss = false;
+                    uint32_t next_e = 0u;
+                    if (next_idx != 0xFFFFFFFFu) {
+                        const bool next_is_sh = (half == 1u && next_idx == 4u);
+                        next_e = next_is_sh ? 0u : ri->top_experts[k0 + next_idx];
+                        if (!next_is_sh && __builtin_expect(q38_slot_is_miss(next_e), 0)) {
+                            next_miss = true;
+                        } else {
+                            na = job_dram(next_idx, nb);
+                        }
                     }
                     const float wt = is_sh ? 1.0f : ri->top_weights[k0 + j];
                     mvmul_strip_row1_acc_dst16(stg, dn_k_tiles, j_wfmt, wt, j == 0u, g_cfg.dram_coord[ch], na, nb,
                                                slot);
+                    if (__builtin_expect(next_miss, 0)) {
+                        dec_moe_read_dn(ld, next_e, ch, blk >> 3, blk_per_ch, dn_bfp4_sb, stg, slot);
+                    }
                 }
                 // Pack accumulated weighted sum ONCE straight from Dst[16] to destination (0 intermediate L1 reads!)
                 const uint32_t owner_h = by_ch ? ((blk >> 3) * 8u + ch) : ((blk * 2u) % nh);

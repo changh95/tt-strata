@@ -148,6 +148,9 @@ inline bool bm_p2p_use(uint32_t stride_bytes) {
 // - When `do_mcast == false`: self-DMAs each arrived peer into `buf_base + c * stride_bytes`!
 [[gnu::noinline, gnu::optimize("Os")]] inline void bm_p2p_ag_root(uint32_t buf_base, uint32_t stride_bytes,
                                                                   bool do_mcast) {
+#if TT_BM_ENABLE_HOST_PULL
+    const uint32_t tp0 = wall_clock_lo();
+#endif
     const uint32_t chips = g_cfg.num_chips;
     const uint32_t self = g_cfg.chip_idx;
     if (++g_pcie_round == 0u)
@@ -220,6 +223,9 @@ inline bool bm_p2p_use(uint32_t stride_bytes) {
     }
     noc_wait_wr_sent(NOC0_BASE, ID_PCIE);
     FENCE();
+#if TT_BM_ENABLE_HOST_PULL
+    g_p2p_cycles += wall_clock_lo() - tp0;
+#endif
     bm_trace(6u, seq);
 }
 
@@ -227,6 +233,9 @@ inline bool bm_p2p_use(uint32_t stride_bytes) {
 [[gnu::noinline, gnu::optimize("Os")]] static void bm_p2p_gr_ctrl_ng1(uint32_t buf_base, uint32_t ctrl_stride,
                                                                       uint32_t total_s, uint32_t ctrl_st_b,
                                                                       uint32_t ctrl_out_base, uint32_t rows) {
+#if TT_BM_ENABLE_HOST_PULL
+    const uint32_t tp0 = wall_clock_lo();
+#endif
     const uint32_t chips = g_cfg.num_chips, self = g_cfg.chip_idx;
     if (++g_pcie_round == 0u)
         g_pcie_round = 1u;
@@ -295,6 +304,9 @@ inline bool bm_p2p_use(uint32_t stride_bytes) {
     }
     noc_wait_wr_sent(NOC0_BASE, ID_PCIE);
     FENCE();
+#if TT_BM_ENABLE_HOST_PULL
+    g_p2p_cycles += wall_clock_lo() - tp0;
+#endif
     bm_trace(6u, seq);
 }
 

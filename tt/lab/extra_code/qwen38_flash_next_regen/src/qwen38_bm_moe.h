@@ -11,6 +11,40 @@
 
 namespace q38bm {
 
+#if TT_BM_ENABLE_HOST_PULL
+[[gnu::noinline, gnu::optimize("Os")]] static uint64_t bm_host_exp_base(const BmLayerDesc &ld, uint32_t enc_e) {
+    const auto &gd = *(const BmGlobalDesc *)(TT_BM_L1_LAYERS_ADDR + kBmGlobalOff);
+    const uint64_t arena = (uint64_t(gd.host_arena_hi) << 32) | gd.host_arena_lo;
+    return arena + (uint64_t(ld.host_layer_off64) << 6) + uint64_t(q38_slot_index(enc_e)) * gd.host_exp_stride;
+}
+
+[[gnu::noinline, gnu::optimize("Os")]] static void bm_moe_read_dn_miss(const BmLayerDesc &ld, uint32_t enc_e,
+                                                                       uint32_t ch, uint32_t b_ch, uint32_t blk_per_ch,
+                                                                       uint32_t dn_sb, uint32_t dst_l1, uint32_t id) {
+    noc_read_pcie_async(bm_host_exp_base(ld, enc_e) + 460800u + uint64_t(ch * blk_per_ch + b_ch) * dn_sb, dst_l1,
+                        dn_sb, id);
+}
+#endif
+
+// Deduplicated gate_up pair / half-K reader (Q-L B2): pulls from host arena on miss when TT_BM_ENABLE_HOST_PULL == 1,
+// and saves ~80 B in TT_BM_WITH_TEST_OPS builds by collapsing 9 inline call sites.
+[[gnu::noinline, gnu::optimize("Os")]] static void bm_moe_read_gu(const BmLayerDesc &ld, uint32_t enc_e, uint32_t ch,
+                                                                  bool is_half, uint32_t dst_l1, uint32_t id) {
+    constexpr uint32_t kGuSb = TT_Q38_DIM * 9u;
+    constexpr uint32_t kGuHalfSb = kGuSb / 2u;
+    constexpr uint32_t kPairBytes = 2u * kGuSb;
+    const uint32_t len = is_half ? kGuHalfSb : kPairBytes;
+#if TT_BM_ENABLE_HOST_PULL
+    if (__builtin_expect(q38_slot_is_miss(enc_e), 0)) {
+        const uint64_t off = is_half ? (368640u + uint64_t(ch) * kGuHalfSb) : (uint64_t(ch) * kPairBytes);
+        noc_read_pcie_async(bm_host_exp_base(ld, enc_e) + off, dst_l1, len, id);
+        return;
+    }
+#endif
+    const uint32_t base = is_half ? ld.moe_gu_half_addr : ld.moe_gu_dram_addr;
+    noc_read_async_on(NOC0_BASE, g_cfg.dram_coord[ch], base + enc_e * len, dst_l1, len, id);
+}
+
 // Fused in-Dst Gate+Up BFP4-LoFi MVMUL + SwiGLU (`SiLU(gate) * up -> BF16`)!
 // Unified row1/row8 (-650 B code dedup, 0 speed loss!) with pipelined WRCFG!
 [[gnu::noinline]] static void mvmul_pair_swiglu_bf16(uint32_t stg_g, uint32_t stg_u, uint32_t x_addr, uint32_t out_bf16,
@@ -137,7 +171,7 @@ moe_helper_gate_up_fallback(const BmLayerDesc &ld, const BmMoeUnion &uni, uint32
                             uint32_t out_gstride, uint32_t root_swi_base, uint32_t sw_noc, uint32_t sw_ring,
                             uint32_t &sw_slot) {
     const uint32_t h = g_cfg.helper_idx, nh = g_cfg.num_helpers, nu = uni.n_unique;
-    constexpr uint32_t kGuSb = TT_Q38_DIM * 9u, kGuHalfSb = kGuSb / 2u, kPairBytes = 2u * kGuSb;
+    constexpr uint32_t kGuSb = TT_Q38_DIM * 9u;
     for (uint32_t u = 0u; u < nu; ++u) {
         const uint32_t e = uni.exp_id[u];
         const uint32_t ro0 = uni.row_off[u], ro1 = uni.row_off[u + 1u];
@@ -147,7 +181,9 @@ moe_helper_gate_up_fallback(const BmLayerDesc &ld, const BmMoeUnion &uni, uint32
                 continue;
             const uint32_t stg = TT_BM_L1_W_STAGE_ADDR;
             if (s < 8u) {
-                noc_read_sync(g_cfg.dram_coord[s], ld.moe_gu_dram_addr + e * kPairBytes, stg, kPairBytes);
+                bm_moe_read_gu(ld, e, s, false, stg, ID_SYNC);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+                FENCE();
                 mvmul_setup(TT_Q38_WFMT_BFP4, TT_Q38_DIM / 16u, TT_BM_L1_X_ACT_ADDR, false, row1);
                 for (uint32_t g = 0u; g < ng; ++g) {
                     if (!(gmask & (1u << g)))
@@ -173,7 +209,9 @@ moe_helper_gate_up_fallback(const BmLayerDesc &ld, const BmMoeUnion &uni, uint32
                 const uint32_t pbuf = TT_BM_L1_SCRATCH_ADDR + 0x05000u;
                 const uint32_t pb = ng * out_gstride;
                 for (uint32_t k = 0u; k < 4u; ++k) {
-                    noc_read_sync(g_cfg.dram_coord[c0 + k], ld.moe_gu_half_addr + e * kGuHalfSb, stg, kGuHalfSb);
+                    bm_moe_read_gu(ld, e, c0 + k, true, stg, ID_SYNC);
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                    FENCE();
                     const uint32_t xo = (k & 1u) * (row1 ? 2560u : 20480u);
                     mvmul_setup(TT_Q38_WFMT_BFP4, 80u, TT_BM_L1_X_ACT_ADDR + xo, true, row1);
                     for (uint32_t g = 0u; g < ng; ++g) {
@@ -263,7 +301,6 @@ moe_shared_swiglu_os(const BmMoeUnion &uni, uint32_t h, uint32_t nh, uint32_t ro
     const uint32_t nu = uni.n_unique;
     constexpr uint32_t kGuSb = TT_Q38_DIM * 9u;
     constexpr uint32_t kGuHalfSb = kGuSb / 2u;
-    constexpr uint32_t kPairBytes = 2u * kGuSb;
     const uint32_t root_swi_base = TT_BM_L1_SUB_BUF_ADDR + g_cfg.chip_idx * swi_stride;
     const uint32_t sw_noc = (g_cfg.is_silicon && (h & 1u)) ? NOC1_BASE : NOC0_BASE;
 
@@ -284,23 +321,15 @@ moe_shared_swiglu_os(const BmMoeUnion &uni, uint32_t h, uint32_t nh, uint32_t ro
     bool pair0_issued = false;
     if (by_ch) {
         if (half_cnt > 0u) {
-            noc_read_async_on(rd_noc, g_cfg.dram_coord[ch],
-                              ld.moe_gu_half_addr + uint32_t(uni.exp_id[half_sub]) * kGuHalfSb, TT_BM_L1_W_STAGE_ADDR,
-                              kGuHalfSb, 0u);
+            bm_moe_read_gu(ld, uni.exp_id[half_sub], ch, true, TT_BM_L1_W_STAGE_ADDR, 0u);
             if (half_cnt > 1u) {
-                noc_read_async_on(rd_noc, g_cfg.dram_coord[ch],
-                                  ld.moe_gu_half_addr + uint32_t(uni.exp_id[half_sub + half_step]) * kGuHalfSb,
-                                  TT_BM_L1_W_STAGE_ADDR + kGuHalfSb, kGuHalfSb, 1u);
+                bm_moe_read_gu(ld, uni.exp_id[half_sub + half_step], ch, true, TT_BM_L1_W_STAGE_ADDR + kGuHalfSb, 1u);
             } else if (full_cnt > 0u) {
-                noc_read_async_on(rd_noc, g_cfg.dram_coord[ch],
-                                  ld.moe_gu_dram_addr + uint32_t(uni.exp_id[sub]) * kPairBytes,
-                                  TT_BM_L1_W_STAGE_ADDR + TT_BM_W_SLOT_STRIDE, kPairBytes, 3u);
+                bm_moe_read_gu(ld, uni.exp_id[sub], ch, false, TT_BM_L1_W_STAGE_ADDR + TT_BM_W_SLOT_STRIDE, 3u);
                 pair0_issued = true;
             }
         } else if (full_cnt > 0u) {
-            noc_read_async_on(rd_noc, g_cfg.dram_coord[ch],
-                              ld.moe_gu_dram_addr + uint32_t(uni.exp_id[sub]) * kPairBytes,
-                              TT_BM_L1_W_STAGE_ADDR + TT_BM_W_SLOT_STRIDE, kPairBytes, 3u);
+            bm_moe_read_gu(ld, uni.exp_id[sub], ch, false, TT_BM_L1_W_STAGE_ADDR + TT_BM_W_SLOT_STRIDE, 3u);
             pair0_issued = true;
         }
     }
@@ -336,12 +365,10 @@ moe_shared_swiglu_os(const BmMoeUnion &uni, uint32_t h, uint32_t nh, uint32_t ro
                 if (i + 2u < half_cnt) {
                     const uint32_t nslot = (i + 2u) % 3u;
                     const uint32_t ne = uni.exp_id[u + 2u * half_step];
-                    noc_read_async_on(rd_noc, g_cfg.dram_coord[ch], ld.moe_gu_half_addr + ne * kGuHalfSb,
-                                      TT_BM_L1_W_STAGE_ADDR + nslot * kGuHalfSb, kGuHalfSb, nslot);
+                    bm_moe_read_gu(ld, ne, ch, true, TT_BM_L1_W_STAGE_ADDR + nslot * kGuHalfSb, nslot);
                 } else if (!pair0_issued && full_cnt > 0u) {
                     const uint32_t e0 = uni.exp_id[sub];
-                    noc_read_async_on(rd_noc, g_cfg.dram_coord[ch], ld.moe_gu_dram_addr + e0 * kPairBytes,
-                                      TT_BM_L1_W_STAGE_ADDR + TT_BM_W_SLOT_STRIDE, kPairBytes, 3u);
+                    bm_moe_read_gu(ld, e0, ch, false, TT_BM_L1_W_STAGE_ADDR + TT_BM_W_SLOT_STRIDE, 3u);
                     pair0_issued = true;
                 }
                 const uint32_t stg = TT_BM_L1_W_STAGE_ADDR + hslot * kGuHalfSb;
@@ -428,8 +455,7 @@ moe_shared_swiglu_os(const BmMoeUnion &uni, uint32_t h, uint32_t nh, uint32_t ro
                 if (i + 1u < full_cnt) {
                     const uint32_t nslot = slot ^ 1u;
                     const uint32_t ne = uni.exp_id[u + sub_cnt];
-                    noc_read_async_on(rd_noc, g_cfg.dram_coord[ch], ld.moe_gu_dram_addr + ne * kPairBytes,
-                                      TT_BM_L1_W_STAGE_ADDR + nslot * TT_BM_W_SLOT_STRIDE, kPairBytes, nslot);
+                    bm_moe_read_gu(ld, ne, ch, false, TT_BM_L1_W_STAGE_ADDR + nslot * TT_BM_W_SLOT_STRIDE, nslot);
                 }
                 const uint32_t stg = TT_BM_L1_W_STAGE_ADDR + slot * TT_BM_W_SLOT_STRIDE;
                 const uint32_t ro0 = uni.row_off[u], ro1 = uni.row_off[u + 1u];
@@ -622,9 +648,16 @@ moe_down_slice_o2(const BmLayerDesc &ld, const BmMoeUnion &uni, uint32_t rows, u
         constexpr uint32_t kDnSlotStride = 6144u;
         for (uint32_t j = pf; j < 4u && j < n_u; ++j) {
             const uint32_t e = uni.exp_id[u0 + j];
-            noc_read_1_on(NOC0_BASE, g_cfg.dram_coord[ch],
-                          ld.moe_dn_dram_addr + (e * blk_per_ch + b_ch) * dn_bfp4_sb,
-                          TT_BM_L1_W_STAGE_ADDR + (j & 7u) * kDnSlotStride, dn_bfp4_sb, j & 3u);
+            const uint32_t dst_j = TT_BM_L1_W_STAGE_ADDR + (j & 7u) * kDnSlotStride;
+#if TT_BM_ENABLE_HOST_PULL
+            if (__builtin_expect(q38_slot_is_miss(e), 0)) {
+                bm_moe_read_dn_miss(ld, e, ch, b_ch, blk_per_ch, dn_bfp4_sb, dst_j, j & 3u);
+            } else
+#endif
+            {
+                noc_read_1_on(NOC0_BASE, g_cfg.dram_coord[ch],
+                              ld.moe_dn_dram_addr + (e * blk_per_ch + b_ch) * dn_bfp4_sb, dst_j, dn_bfp4_sb, j & 3u);
+            }
         }
         mvmul_setup(TT_Q38_WFMT_BFP4, dn_k_tiles, local_x0, true, true);
         cfg(65u, (dn_k_tiles << 16) | 16u);
@@ -648,9 +681,17 @@ moe_down_slice_o2(const BmLayerDesc &ld, const BmMoeUnion &uni, uint32_t rows, u
             }
             if (j + 4u < n_u && j + 4u >= pf) {
                 const uint32_t ne = uni.exp_id[u0 + j + 4u];
-                noc_read_1_on(NOC0_BASE, g_cfg.dram_coord[ch],
-                              ld.moe_dn_dram_addr + (ne * blk_per_ch + b_ch) * dn_bfp4_sb,
-                              TT_BM_L1_W_STAGE_ADDR + ((j + 4u) & 7u) * kDnSlotStride, dn_bfp4_sb, (j + 4u) & 3u);
+                const uint32_t dst_n = TT_BM_L1_W_STAGE_ADDR + ((j + 4u) & 7u) * kDnSlotStride;
+#if TT_BM_ENABLE_HOST_PULL
+                if (__builtin_expect(q38_slot_is_miss(ne), 0)) {
+                    bm_moe_read_dn_miss(ld, ne, ch, b_ch, blk_per_ch, dn_bfp4_sb, dst_n, (j + 4u) & 3u);
+                } else
+#endif
+                {
+                    noc_read_1_on(NOC0_BASE, g_cfg.dram_coord[ch],
+                                  ld.moe_dn_dram_addr + (ne * blk_per_ch + b_ch) * dn_bfp4_sb, dst_n, dn_bfp4_sb,
+                                  (j + 4u) & 3u);
+                }
             }
             for (uint32_t ri = ro0; ri < ro1; ++ri) {
                 const uint32_t p = p_step & 15u;
@@ -895,9 +936,18 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
                 noc_read_async(g_cfg.dram_coord[0], slot_row, TT_BM_L1_SUB_BUF_ADDR + kMoeSlotRowOff,
                                TT_Q38_SLOT_ROW_BYTES, ID_SLOT_ROW);
             }
+#if TT_BM_ENABLE_HOST_PULL
+            const auto &gd = *(const BmGlobalDesc *)(TT_BM_L1_LAYERS_ADDR + kBmGlobalOff);
+            const uint32_t layer_idx = uint32_t(&ld - (const BmLayerDesc *)TT_BM_L1_LAYERS_ADDR);
+            const bool log_it =
+                (g_cfg.chip_idx == 0u && gd.route_log_dram_addr != 0u && layer_idx < TT_Q38_RLOG_LAYERS);
+            uint16_t *rlog_buf = log_it ? (uint16_t *)(TT_BM_L1_SUB_BUF_ADDR + kMoeRouteLogOff) : nullptr;
+#else
+            uint16_t *rlog_buf = nullptr;
+#endif
             moe_root_collect_and_build_union(
                 routes, rows, r_rtr, uni, rk_dst,
-                slot_row ? (const uint16_t *)(TT_BM_L1_SUB_BUF_ADDR + kMoeSlotRowOff) : nullptr);
+                slot_row ? (const uint16_t *)(TT_BM_L1_SUB_BUF_ADDR + kMoeSlotRowOff) : nullptr, rlog_buf);
             nu_diag = uni.n_unique;
             // Release r_rtr IMMEDIATELY without route_wt (38% smaller mcast, 0 softmax on critical path!)
             constexpr uint32_t kRouteWtOff = uint32_t(offsetof(BmMoeUnion, route_wt));
@@ -908,6 +958,16 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
             moe_root_finish_route_wt(routes, rows, rk_dst, uni);
             mcast_all_src_dst(TT_BM_L1_SUB_BUF_ADDR + kMoeUnionOff + kRouteWtOff,
                               TT_BM_L1_SUB_BUF_ADDR + kMoeUnionOff + kRouteWtOff, rows * TT_Q38_TOP_K * 4u);
+#if TT_BM_ENABLE_HOST_PULL
+            if (log_it) {
+                const uint32_t rstride = (rows <= 5u) ? TT_Q38_RLOG_STRIDE_SMALL : TT_Q38_RLOG_STRIDE_LARGE;
+                const uint32_t rbytes = (4u + nu_diag * 2u + 63u) & ~63u;
+                FENCE();
+                noc_write_async(g_cfg.dram_coord[0], gd.route_log_dram_addr + layer_idx * rstride,
+                                TT_BM_L1_SUB_BUF_ADDR + kMoeRouteLogOff, (rbytes < rstride) ? rbytes : rstride,
+                                ID_SLOT_ROW);
+            }
+#endif
             round_gather_eth(g_cfg.num_helpers, TT_BM_L1_SUB_BUF_ADDR, swi_stride, r_swi);
 
             bm_ring_ag_prime((ng == 1u) ? TT_BM_L1_X_ACT_ADDR : TT_BM_L1_SUB_BUF_ADDR, out_stride);
@@ -919,6 +979,11 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
             }
             round_release(r_dn);
             wait_round(r_dn);
+#if TT_BM_ENABLE_HOST_PULL
+            if (log_it) {
+                noc_wait_id(NOC0_BASE, ID_SLOT_ROW);
+            }
+#endif
         } else {
             wait_round(r_dn);
         }
@@ -976,8 +1041,16 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
             for (uint32_t j = 0u; j < max_pf && u0 + j < u1; ++j) {
                 const uint32_t e = uni.exp_id[u0 + j];
                 const uint32_t rid = (j == 0u) ? 10u : ((j == 1u) ? 11u : ID_PREFETCH);
-                noc_read_async(g_cfg.dram_coord[ch], ld.moe_dn_dram_addr + (e * 5u + q) * dn_bfp4_sb,
-                               TT_BM_L1_W_PREFETCH_ADDR + j * dn_bfp4_sb, dn_bfp4_sb, rid);
+                const uint32_t dst_pf = TT_BM_L1_W_PREFETCH_ADDR + j * dn_bfp4_sb;
+#if TT_BM_ENABLE_HOST_PULL
+                if (__builtin_expect(q38_slot_is_miss(e), 0)) {
+                    bm_moe_read_dn_miss(ld, e, ch, q, 5u, dn_bfp4_sb, dst_pf, rid);
+                } else
+#endif
+                {
+                    noc_read_async(g_cfg.dram_coord[ch], ld.moe_dn_dram_addr + (e * 5u + q) * dn_bfp4_sb, dst_pf,
+                                   dn_bfp4_sb, rid);
+                }
                 ++n_pf_dn;
             }
         } else {

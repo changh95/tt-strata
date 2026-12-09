@@ -159,6 +159,7 @@ struct DecLayerDesc {
     uint32_t moe_slot_gen_stride; // bytes from generation 0's row to generation 1's
     uint32_t moe_ek;              // expert count | top-k << 16 (read from B1b on; the constants rule today)
     uint32_t moe_n_slots;         // slots in this layer's expert region
+    uint32_t host_layer_off64;    // Q-L B2: (byte offset from host_arena_base) >> 6; 0xFFFFFFFFu = no host backing
 };
 static_assert(sizeof(DecLayerDesc) <= 160u);
 
@@ -184,8 +185,16 @@ struct DecGlobalDesc {
     uint32_t gen_mask_dram_addr; // all 8 chs: sharded 248K seen-gen bitmask (1,024 B/ch on 4ch = 8 KB/chip!)
     uint32_t ctx_mask_dram_addr; // all 8 chs: sharded 248K seen-ctx bitmask (1,024 B/ch on 4ch = 8 KB/chip!)
     uint32_t grammar_mask_dram_addr; // all 8 chs: sharded 248K grammar allow-mask (1,024 B/ch on 4ch = 8 KB/chip!)
+    // Q-L B2: per-chip pinned host-RAM expert arena (58-bit direct PCIe IOVA) + Chip 0 compact routing log.
+    uint32_t host_arena_lo;
+    uint32_t host_arena_hi;
+    uint32_t host_exp_stride;     // bytes per expert quarter in host arena (691,200 B on TP4)
+    uint32_t route_log_dram_addr; // DRAM ch 0 (Chip 0): 48 x 128 B packed routing log (0 = off)
 };
-static_assert(TT_Q38_TOTAL_LAYERS * sizeof(DecLayerDesc) + sizeof(DecGlobalDesc) + sizeof(DecPleDesc) <= 0x6000u);
+constexpr uint32_t kDecLayersBytes = TT_Q38_TOTAL_LAYERS * sizeof(DecLayerDesc);
+constexpr uint32_t kDecGlobalOff = (kDecLayersBytes + 63u) & ~63u;
+constexpr uint32_t kDecPleOff = (kDecGlobalOff + sizeof(DecGlobalDesc) + 63u) & ~63u;
+static_assert(kDecPleOff + sizeof(DecPleDesc) <= 0x6000u);
 
 // Boot-time configuration written by host to TT_DEC_L1_CONFIG_ADDR on every core.
 struct DecConfig {

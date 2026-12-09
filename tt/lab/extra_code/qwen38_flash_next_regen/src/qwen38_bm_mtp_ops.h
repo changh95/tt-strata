@@ -226,6 +226,9 @@ namespace q38bm {
     }
     const uint32_t rows = cmd.rows;
     const uint32_t t_all0 = wall_clock_lo();
+#if TT_BM_ENABLE_HOST_PULL
+    g_p2p_cycles = 0u;
+#endif
     bm_trace(1u, 0xFFFFu);
     bm_load_embed_to_hres(gd, cmd.token_ids, rows, (cmd.flags & TT_BM_FLAG_HOST_EMBED) != 0u);
 
@@ -318,8 +321,12 @@ namespace q38bm {
             wait_round(g_round);
         }
     }
-    if (g_cfg.core_idx == 0u)
+    if (g_cfg.core_idx == 0u) {
         st.total_cycles = wall_clock_lo() - t_all0;
+#if TT_BM_ENABLE_HOST_PULL
+        st.stage_cycles[5] = g_p2p_cycles;
+#endif
+    }
 }
 
 } // namespace q38bm

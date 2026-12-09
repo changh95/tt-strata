@@ -27,10 +27,10 @@ extern "C" void *memcpy(void *dst, const void *src, size_t n) {
 
 namespace q38pf {
 
-static constexpr uint32_t kLayersBytes = TT_Q38_TOTAL_LAYERS * sizeof(PfLayerDesc);
-static constexpr uint32_t kGlobalOff = (kLayersBytes + 63u) & ~63u;
-static constexpr uint32_t kPleOff = (kGlobalOff + sizeof(PfGlobalDesc) + 63u) & ~63u;
-static constexpr uint32_t kScratchOff = (kPleOff + sizeof(PfPleDesc) + 63u) & ~63u;
+static constexpr uint32_t kLayersBytes = kPfLayersBytes;
+static constexpr uint32_t kGlobalOff = kPfGlobalOff;
+static constexpr uint32_t kPleOff = kPfPleOff;
+static constexpr uint32_t kScratchOff = kPfScratchOff;
 static_assert(kScratchOff + sizeof(PfScratchDesc) <= 0xC000u);
 
 static inline void pf_load_descriptors() {

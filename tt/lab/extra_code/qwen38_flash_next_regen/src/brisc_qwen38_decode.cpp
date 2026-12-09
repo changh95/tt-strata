@@ -67,9 +67,9 @@ extern "C" void *memcpy(void *dst, const void *src, size_t n) {
 
 namespace q38dec {
 
-static constexpr uint32_t kLayersBytes = TT_Q38_TOTAL_LAYERS * sizeof(DecLayerDesc);
-static constexpr uint32_t kGlobalOff = (kLayersBytes + 63u) & ~63u;
-static constexpr uint32_t kPleOff = (kGlobalOff + sizeof(DecGlobalDesc) + 63u) & ~63u;
+static constexpr uint32_t kLayersBytes = kDecLayersBytes;
+static constexpr uint32_t kGlobalOff = kDecGlobalOff;
+static constexpr uint32_t kPleOff = kDecPleOff;
 static_assert(kPleOff + sizeof(DecPleDesc) <= 0x6000u);
 
 static inline void preload_gr_hc_norms() {

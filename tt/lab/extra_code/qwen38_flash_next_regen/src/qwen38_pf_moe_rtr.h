@@ -75,7 +75,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
 // with it; the plan itself stays by expert id.
 [[gnu::noinline, gnu::optimize("O2")]] static void pf_moe_root_snake_lpt(uint32_t n_grp, uint32_t nw,
                                                                          uint32_t root_gh_l1, uint32_t slot_row,
-                                                                         bool swi_fp8) {
+                                                                         bool swi_fp8, uint32_t hist_dram_addr = 0u) {
     auto *meta = (PfMoeMeta *)TT_PF_L1_SHARED_ADDR;
     if (slot_row != 0u) {
         noc_read_async(g_cfg.dram_noc0[0], slot_row, TT_PF_L1_SHARED_ADDR + uint32_t(offsetof(PfMoeMeta, slot)),
@@ -180,8 +180,17 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
         if (ch_g8[ch] > max_g8) max_g8 = ch_g8[ch];
     meta->wave_n_rows[0] = max_g8 * (swi_fp8 ? 1280u : 2560u); // Exact per-channel stride in bytes!
     meta->wave_n_rows[1] = 0u;
+    if (hist_dram_addr != 0u) {
+        auto *hd = (uint32_t *)(TT_PF_L1_ARENA_ADDR + 0x045800u);
+        const auto *hs = (const uint32_t *)tot_cnt;
+        for (uint32_t i = 0u; i < 256u; ++i) hd[i] = hs[i];
+        FENCE();
+        noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[0], hist_dram_addr, TT_PF_L1_ARENA_ADDR + 0x045800u, 1024u,
+                           ID_OUT_WR, true, 0u);
+    }
     if (slot_row != 0u) noc_wait_id(NOC0_BASE, ID_SYNC);
     mcast_all(TT_PF_L1_SHARED_ADDR, TT_PF_L1_SHARED_ADDR, sizeof(PfMoeMeta));
+    if (hist_dram_addr != 0u) noc_wait_id(NOC1_BASE, ID_OUT_WR);
 }
 
 // 4-Chip Sharded Parallel Top-10 (`4x` less router compute!) -> async `DRAM8-AG` hidden behind `sh_gu` -> LPT!
@@ -190,7 +199,8 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
                                                                               bool swi_fp8 = false,
                                                                               bool defer_ag = false,
                                                                               uint32_t prev_eth_seq = 0u,
-                                                                              bool wait_prev_eth = false) {
+                                                                              bool wait_prev_eth = false,
+                                                                              uint32_t hist_dram_addr = 0u) {
     const uint32_t nc = g_cfg.num_chips, w = g_cfg.core_idx, nw = g_cfg.num_cores;
     const uint32_t rtr_dram = aux_base + kMoeRtrOutOff;
     const uint32_t tok_rts_l1 = TT_PF_L1_ARENA_ADDR + kMoeL1TokRtsOff;
@@ -402,7 +412,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
             }
             noc_wait_id(NOC0_BASE, ID_AUX0);
             mcast_all_async(tok_rts_l1, tok_rts_l1, valid_len * sizeof(PfTokRouteLite));
-            pf_moe_root_snake_lpt(4u, nw, root_gh_l1, slot_row, swi_fp8);
+            pf_moe_root_snake_lpt(4u, nw, root_gh_l1, slot_row, swi_fp8, hist_dram_addr);
         }
         pf_sync_chip();
         (void)seq_len;
@@ -453,7 +463,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
     pf_sync_chip();
 
     if (g_cfg.is_root) {
-        pf_moe_root_snake_lpt(n_grp, nw, root_gh_l1, slot_row, swi_fp8);
+        pf_moe_root_snake_lpt(n_grp, nw, root_gh_l1, slot_row, swi_fp8, hist_dram_addr);
     }
     pf_sync_chip();
     (void)seq_len;
@@ -463,7 +473,8 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
 // Phase 2 of sharded router (runs AFTER `sh_gu` hid the async `rtr_ag`!): reads all 4 chips' routes+hists & LPTs!
 [[gnu::noinline, gnu::optimize("O2")]] static void pf_moe_route_finish(uint32_t seq_len, uint32_t valid_len,
                                                                        uint32_t aux_base, uint32_t slot_row,
-                                                                       uint32_t rtr_ag_seq, bool swi_fp8 = false) {
+                                                                       uint32_t rtr_ag_seq, bool swi_fp8 = false,
+                                                                       uint32_t hist_dram_addr = 0u) {
     if (rtr_ag_seq != 0u) pf_eth_dram8_wait(rtr_ag_seq);
     pf_sync_chip();
     if (g_cfg.is_root) {
@@ -485,7 +496,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
             }
             noc_wait_id(NOC0_BASE, ID_AUX1);
         }
-        pf_moe_root_snake_lpt(4u, g_cfg.num_cores, root_gh_l1, slot_row, swi_fp8);
+        pf_moe_root_snake_lpt(4u, g_cfg.num_cores, root_gh_l1, slot_row, swi_fp8, hist_dram_addr);
         for (uint32_t c = 0u; c < 4u; ++c)
             if (c != g_cfg.chip_idx) noc_wait_id(NOC0_BASE, c);
         mcast_all(tok_rts_l1, tok_rts_l1, valid_len * sizeof(PfTokRouteLite));
