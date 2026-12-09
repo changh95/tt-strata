@@ -805,3 +805,28 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
   its higher MTP acceptance. So the round may grow by about 8% at 4K and still stay within the 5% bar. 8 BFP8 layers fit; 16 do not.
 - **Owner decision:** retry A3 first with the free fixes: the format flags plus dense HiFi2, in serving form, as an opt-in C API bit.
   If Ref A' still misses, add BFP8 experts in 8 layers with HiFi2 and retry.
+
+## 2026-12-09: gate A3 PASSES with MTP-4 and the free fixes (Ref A' 11 hard, G7 49/50, 229-269 tok/s)
+
+- **Serving HiFi2** (4af0df5d, c5cacb7d): opt-in `STRATA_LAB_DEC_HIFI2` (`--lab-decode-hifi2`, default off) covering every dense
+  BFP8 matvec on both `batch_mtp` and Track 1 `decode` (projections, 2-segment GDN/QSA `out_proj`, GR `down` and `up_proj`, BFP8
+  shared expert `gate_up` and `down_proj`, PLE, LM head, MTP `fc`; routed BFP4 experts stay LoFi). Pure component-test ops split
+  into `brisc_qwen38_batch_mtp_test.inc` (`BENCH_MVMUL` kept for Vision), leaving 1,912 B free in the serving `batch_mtp` image
+  (160,904 / 162,816 B).
+- **The run** (queue257, `probes/p1/ql/a3-hifi2/` in the data directory; library `build/qla3-hifi2`, `ded26308`): converted Q2_0
+  pack (`lab-weights/q2_0-99f2c6a2f433`) with `--lab-mtp 4 --lab-router-fmt bf16 --lab-shexp-fmt bfp8 --lab-decode-hifi2`,
+  context 131,072, 1,350 MHz. No AER at any step; max chip temperature 62.1 C (tt-lab) / 64.7 C (tt-metal back), 0 thermal trips.
+- **Passed every gate:**
+  - **Bit-off parity:** new library without `--lab-decode-hifi2` equals prec2's streams (old A3 library `050d85fd`) **13/13 bit-identical**.
+  - **Determinism:** **13/13** identical on `--repeat 2`; `decode=bm-mtp4`, `ple_resident=anon`, `ple_format=iq4_nl`, `lab_decode_fidelity=hifi2`.
+  - **Ref A': 11 hard mismatches** (`<= 15`), 20 near ties, 1,079/1,110 exact, **`json` 96/96 passes** — matching our P1 tt-metal
+    stack's final 11 hard without needing 8-layer BFP8 routed experts. Records written to
+    `ref/pack-q2_0-lab-bm-mtp4-bf16rtr-bfp8sh-hifi2-greedy-records.jsonl` and verified 13/13 on start-up replay in a fresh process.
+  - **G7 (GSM8K-50):** **49/50** (`>= 49/50`).
+  - **Speed & 5% bar** (2 runs each, 256 greedy tokens, same flags on both weights; per-round cost `+0.10-0.12 ms` over prec2):
+    - 1K: pack prompt **8,035** / output **233.2** tok/s (acc 41.2%, 11.40 ms/rnd) vs own 8,013 / 232.8 (**+0.3% / +0.2%**);
+    - 4K: pack prompt **14,139** / output **268.8** tok/s (acc 53.9%, 11.83 ms/rnd) vs own 14,167 / 244.7 (**-0.2% / +9.9%**);
+    - 32K: pack prompt **12,387** / output **228.9** tok/s (acc 44.7%, 12.10 ms/rnd) vs own 12,415 / 238.6 (**-0.2% / -4.1%**).
+    - Stop line (1,578 / 4,825 / 5,692 prompt, 170 output): passed at every length. Within 5% of own weights: passed at every length.
+  - **tt-metal back (`pg-config.txt`):** `engine_smoke start,bitexact,quit` ok after `tt-smi -r`, 13/13 replay.
+- **Next (Stage 1):** commit B1 (`b1-slot-tables.diff` rebased on HEAD), land Stage 1 fixes (`arm_shard0_reset_on_close`, IQ2_XS/IQ3_XXS/IQ3_S dequant, protocol `top_k` & lab penalty parity, `make_run_config.py --backend lab`), and run A4 (`queue258`) to switch `pg-config.txt` to `--backend lab`.
