@@ -20,6 +20,21 @@ struct DecMoeRoutes {
 };
 static_assert(sizeof(DecMoeRoutes) == 96u);
 
+// Expert slot tables (qwen38_expert_slots.h): the command's table generation, and the NoC ID of the Root's row read.
+inline uint32_t g_expert_gen = 0u;
+constexpr uint32_t ID_SLOT_ROW = 15u;
+
+// Root: the routes' expert ids become weight slots before the multicast; DecStatus keeps the ids (`out_top`).
+static inline void moe_root_map_slots(uint32_t slot_row, uint32_t routes_addr) {
+    if (slot_row == 0u) {
+        return;
+    }
+    noc_wait_id(NOC0_BASE, ID_SLOT_ROW);
+    FENCE();
+    auto *ri = (DecMoeRoutes *)routes_addr;
+    q38_map_slots(ri->top_experts, TT_Q38_TOP_K, (const uint16_t *)TT_DEC_L1_SLOT_ROW_ADDR);
+}
+
 // Delete unused round_exchange_moe_swiglu (replaced by 4-mcast round_gather_equal + local helper NoC self-DMA!).
 
 static inline void moe_prefetch_first(const DecLayerDesc &ld) {
@@ -173,6 +188,12 @@ struct DecRouterCand {
 
     if (g_cfg.is_lead) {
         if (g_cfg.core_idx == 0u) {
+            // This layer's expert slot row, read behind the router (the top-10 maps through it).
+            const uint32_t slot_row = q38_slot_row_addr(ld.moe_slot_tab_addr, ld.moe_slot_gen_stride, g_expert_gen);
+            if (slot_row != 0u) {
+                noc_read_async(g_cfg.dram_coord[0], slot_row, TT_DEC_L1_SLOT_ROW_ADDR, TT_Q38_SLOT_ROW_BYTES,
+                               ID_SLOT_ROW);
+            }
             if (par_top10) {
                 round_collect(9u, r_rtr);
                 float tv[TT_Q38_TOP_K];
@@ -180,6 +201,7 @@ struct DecRouterCand {
                 float sg_logit = 0.0f;
                 moe_root_pick_top80_ids(TT_DEC_L1_ROUND_STAGE_ADDR, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, tv, ti,
                                         sg_logit, out_top);
+                moe_root_map_slots(slot_row, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff);
                 // Release top_experts[10] IMMEDIATELY so all 100 helpers start routed gate_up right away!
                 mcast_all_src_dst(TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, 48u);
                 round_release(r_rtr);
@@ -191,6 +213,7 @@ struct DecRouterCand {
             } else {
                 round_collect(33u, r_rtr);
                 moe_root_select_top10(TT_DEC_L1_ROUND_STAGE_ADDR, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, out_top);
+                moe_root_map_slots(slot_row, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff);
                 mcast_all_src_dst(TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff, TT_DEC_L1_SUB_BUF_ADDR + kRoutesOff,
                                   sizeof(DecMoeRoutes));
                 round_release(r_wts);

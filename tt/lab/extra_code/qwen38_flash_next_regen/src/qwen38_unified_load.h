@@ -144,6 +144,32 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
     md.dec_layers.assign(TT_Q38_TOTAL_LAYERS, DecLayerDesc{});
     md.bm_layers.assign(TT_Q38_TOTAL_LAYERS, BmLayerDesc{});
 
+    // Expert slot tables: every layer's placement and table from the layout (qwen38_expert_slots_host.h).
+    md.slot_opts = cfg.expert_slots;
+    const uint32_t n_slots = TT_Q38_NUM_EXPERTS + md.slot_opts.spares;
+    md.slots.init(TT_Q38_TOTAL_LAYERS, TT_Q38_NUM_EXPERTS, n_slots);
+    std::vector<q38slots::LayerSlots> slot_plan(TT_Q38_TOTAL_LAYERS);
+    for (uint32_t l = 0u; l < TT_Q38_TOTAL_LAYERS; ++l) {
+        slot_plan[l] = q38slots::layer_slots(md.slot_opts, l, TT_Q38_NUM_EXPERTS);
+        md.slots.set_layer(l, slot_plan[l].table);
+    }
+    auto moe_slots = [&](uint32_t l) {
+        UniMoeSlots u{};
+        u.layer = l;
+        u.n_slots = n_slots;
+        u.placement = slot_plan[l].placement.data();
+        u.table = slot_plan[l].table.data();
+        return u;
+    };
+    auto moe_verified = [&](const UniMoeSlots &u) {
+        md.slot_verify_checked += u.verify_checked;
+        md.slot_verify_bad += u.verify_bad;
+        if (u.verify_bad != 0u && md.slot_opts.mode != q38slots::SlotMode::table_only)
+            throw std::runtime_error("expert slots: layer " + std::to_string(u.layer) + ": " + std::to_string(u.verify_bad) +
+                                     " of " + std::to_string(u.verify_checked) +
+                                     " read-backs did not find the expert in the slot its table names");
+    };
+
     // 1. Shared Global: embeddings, RoPE, LM head, ShardedStripMask, top32, handoff_hres[max_users], term_gr!
     md.bm_gd.max_seq_len = md.pf_gd.max_seq_len = md.dec_gd.max_seq_len = cfg.max_seq_len;
     md.bm_gd.max_batch = cfg.max_users;
@@ -300,7 +326,9 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
                                  true, bl, pl);
         pl.state_slot_stride = bl.state_slot_stride;
         pl.aux_slot_stride = bl.aux_slot_stride;
-        upload_uni_moe(rt, ttq, pfx, cfg.router_wfmt, cfg.sh_wfmt, true, bl, pl);
+        UniMoeSlots us = moe_slots(l);
+        upload_uni_moe(rt, ttq, pfx, cfg.router_wfmt, cfg.sh_wfmt, true, bl, pl, us);
+        moe_verified(us);
     }
 
     // 4. Layer 48 MTP (shared single copy between Track 2/4 draft AND Track 3 MTP prefill!)
@@ -345,8 +373,36 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
                                  true, ml, pml, true);
         pml.state_slot_stride = ml.state_slot_stride;
         pml.aux_slot_stride = ml.aux_slot_stride;
-        upload_uni_moe(rt, ttq, "mtp.layers.0.", cfg.router_wfmt, cfg.sh_wfmt, false, ml, pml);
+        UniMoeSlots us = moe_slots(48u);
+        upload_uni_moe(rt, ttq, "mtp.layers.0.", cfg.router_wfmt, cfg.sh_wfmt, false, ml, pml, us);
+        moe_verified(us);
     }
+
+    // 4b. Expert slot tables: both generations in DRAM ch 0 of every chip, read back whole; every layer's descriptors name
+    //     generation 0's row (the commands carry the generation, rt.expert_gen()).
+    if (md.slot_opts.mode != q38slots::SlotMode::off) {
+        md.slot_gen_stride = uint32_t(md.slots.gen_size_bytes());
+        md.slot_tab_addr = rt.alloc_dram_ch0(2u * md.slot_gen_stride);
+        md.slots.validate(0u);
+        md.slots.validate(1u);
+        write_slot_generation(rt, md, 0u);
+        write_slot_generation(rt, md, 1u);
+    }
+    for (uint32_t l = 0u; l < TT_Q38_TOTAL_LAYERS; ++l) {
+        BmLayerDesc &bl = md.bm_layers[l];
+        PfLayerDesc &pl = md.pf_layers[l];
+        bl.moe_slot_tab_addr = pl.moe_slot_tab_addr = md.slot_tab_addr ? (md.slot_tab_addr + l * TT_Q38_SLOT_ROW_BYTES) : 0u;
+        bl.moe_slot_gen_stride = pl.moe_slot_gen_stride = md.slot_gen_stride;
+        bl.moe_ek = pl.moe_ek = TT_Q38_NUM_EXPERTS | (TT_Q38_TOP_K << 16);
+        bl.moe_n_slots = pl.moe_n_slots = n_slots;
+    }
+    rt.set_expert_gen(md.slots.active_gen());
+    std::printf("[serve] Expert slots: layout=%s seed=%llu spares=%u slots/layer=%u table=%s | read-back: %u of %u sampled slots "
+                "hold the expert their table names\n",
+                q38slots::slot_mode_name(md.slot_opts.mode), (unsigned long long)md.slot_opts.seed, md.slot_opts.spares,
+                n_slots, md.slot_tab_addr ? "DRAM ch0" : "none", md.slot_verify_checked - md.slot_verify_bad,
+                md.slot_verify_checked);
+    std::fflush(stdout);
 
     md.budget.weights_and_slots_mb = rt.dram_used_mb();
 
@@ -406,6 +462,10 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
         dl.moe_dn_dram_addr = bl.moe_dn_dram_addr;
         dl.moe_gu_half_addr = bl.moe_gu_half_addr;
         dl.out_is_2seg = (nc == 4u) ? 1u : 0u;
+        dl.moe_slot_tab_addr = bl.moe_slot_tab_addr;
+        dl.moe_slot_gen_stride = bl.moe_slot_gen_stride;
+        dl.moe_ek = bl.moe_ek;
+        dl.moe_n_slots = bl.moe_n_slots;
     }
 
     // 7. Auto-sized CoW Paged Prefix Cache Pool strictly under 31.0 GiB/chip!

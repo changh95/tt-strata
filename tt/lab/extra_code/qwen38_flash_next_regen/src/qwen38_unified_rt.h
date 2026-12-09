@@ -453,6 +453,11 @@ class Qwen38UnifiedRuntime {
     }
 
     void shutdown() {
+        if (route_check_) {
+            std::printf("[serve] Route check: %llu forward commands; %llu had a chip whose routes differ from chip 0's\n",
+                        (unsigned long long)route_checks_, (unsigned long long)route_diffs_);
+            std::fflush(stdout);
+        }
         try { session_.apply_dvfs(0u, false); } catch (...) {}
         park_active(false);
         session_.hold_all_brisc();
@@ -469,6 +474,7 @@ class Qwen38UnifiedRuntime {
         if (pf_need_reload_) { cmd.flags |= TT_PF_FLAG_RELOAD_DESC; pf_need_reload_ = false; }
         do { ++cmd_seq_; } while (cmd_seq_ == 0u || cmd_seq_ == 0xB0079F01u || cmd_seq_ == TT_PF_OP_STOP);
         cmd.seq = cmd_seq_;
+        cmd.expert_gen = expert_gen_;
         for (size_t c = 0; c < num_chips_; ++c)
             session_.write_root_l1(c, TT_PF_L1_CMD_ADDR + 4u, ((const uint8_t *)&cmd) + 4u, sizeof(cmd) - 4u);
         for (size_t c = 0; c < num_chips_; ++c) session_.write_root_l1_u32(c, TT_PF_L1_CMD_ADDR, cmd.seq);
@@ -501,6 +507,7 @@ class Qwen38UnifiedRuntime {
         if (dec_need_reload_) { cmd.flags |= TT_DEC_FLAG_RELOAD_DESC; dec_need_reload_ = false; }
         do { ++cmd_seq_; } while (cmd_seq_ == 0u || cmd_seq_ == 0xB007DEC1u || cmd_seq_ == TT_DEC_OP_STOP);
         cmd.seq = cmd_seq_;
+        cmd.expert_gen = expert_gen_;
         for (size_t c = 0; c < num_chips_; ++c)
             session_.write_root_l1(c, TT_DEC_L1_CMD_ADDR + 4u, ((const uint8_t *)&cmd) + 4u, sizeof(cmd) - 4u);
         for (size_t c = 0; c < num_chips_; ++c) session_.write_root_l1_u32(c, TT_DEC_L1_CMD_ADDR, cmd.seq);
@@ -522,6 +529,9 @@ class Qwen38UnifiedRuntime {
         const size_t rb =
             ((cmd.flags & TT_DEC_FLAG_NEED_TOP32) != 0u) ? sizeof(DecStatus) : offsetof(DecStatus, qsa_selected_blocks);
         session_.read_root_l1(0u, TT_DEC_L1_STATUS_ADDR, &st0, rb);
+        if (route_check_ && cmd.op == TT_DEC_OP_FORWARD_FULL) {
+            check_routes(TT_DEC_L1_STATUS_ADDR + uint32_t(offsetof(DecStatus, moe_top_experts)), 4u * TT_Q38_TOP_K, cmd.seq);
+        }
     }
 
     template<typename Fn>
@@ -535,6 +545,7 @@ class Qwen38UnifiedRuntime {
         if (bm_need_reload_) { cmd.flags |= TT_BM_FLAG_RELOAD_DESC; bm_need_reload_ = false; }
         do { ++cmd_seq_; } while (cmd_seq_ == 0u || cmd_seq_ == 0xB007B472u || cmd_seq_ == TT_BM_OP_STOP);
         cmd.seq = cmd_seq_;
+        cmd.expert_gen = expert_gen_;
         const size_t cmd_wr =
             (cmd.op == TT_BM_OP_FORWARD_FULL || cmd.op == TT_BM_OP_MTP_DRAFT || cmd.op == TT_BM_OP_HEAD_TEST) &&
                     ((cmd.flags & (TT_BM_FLAG_PEN_PRESENCE | TT_BM_FLAG_PEN_REPETITION | TT_BM_FLAG_NEED_LSE |
@@ -574,6 +585,27 @@ class Qwen38UnifiedRuntime {
         const size_t st_rd =
             ((cmd.flags & TT_BM_FLAG_NEED_TOP32) != 0u) ? offsetof(BmStatus, top1_tok) : sizeof(BmStatus);
         session_.read_root_l1(0u, TT_BM_L1_STATUS_ADDR, &st0, st_rd);
+        if (route_check_ && (cmd.op == TT_BM_OP_FORWARD_FULL || cmd.op == TT_BM_OP_MTP_DRAFT)) {
+            check_routes(TT_BM_L1_STATUS_ADDR + uint32_t(offsetof(BmStatus, moe_unique_experts)), 4u, cmd.seq);
+        }
+    }
+
+    // Optional check (TT_Q38_CHECK_ROUTES=1; the expert slot tables' routing log keeps chip 0's routes only): after a forward, every
+    // chip's root saw the same routes as chip 0's. Decode image: the last MoE layer's top-10 expert ids (DecStatus.moe_top_experts);
+    // batch image: the expert union sizes summed over the layers (BmStatus.moe_unique_experts).
+    void check_routes(uint32_t l1_addr, uint32_t bytes, uint32_t seq) {
+        uint32_t ref[TT_Q38_TOP_K]{}, got[TT_Q38_TOP_K]{};
+        session_.read_root_l1(0u, l1_addr, ref, bytes);
+        bool same = true;
+        for (size_t c = 1u; c < num_chips_; ++c) {
+            session_.read_root_l1(c, l1_addr, got, bytes);
+            same = same && std::memcmp(ref, got, bytes) == 0;
+        }
+        ++route_checks_;
+        if (!same && ++route_diffs_ <= 3u) {
+            std::printf("[serve] Route check: command %u: a chip's routes differ from chip 0's\n", seq);
+            std::fflush(stdout);
+        }
     }
 
     void read_bm_top32_rows(uint32_t rows, Qwen38Top32 *out_top32, float *out_lse_m, float *out_lse_s,
@@ -652,6 +684,9 @@ class Qwen38UnifiedRuntime {
         extra_bm_flags_ = bm_flags;
         extra_dec_flags_ = dec_flags;
     }
+    // The expert slot table generation every command from here on carries (qwen38_expert_slots_host.h ExpertSlotTable).
+    void set_expert_gen(uint32_t gen) { expert_gen_ = gen & 1u; }
+    uint32_t expert_gen() const { return expert_gen_; }
 
   private:
     FirmwareBlobs blobs_{};
@@ -664,6 +699,12 @@ class Qwen38UnifiedRuntime {
     uint32_t extra_dec_flags_ = 0u;
     ActiveImage active_ = ActiveImage::none;
     uint32_t cmd_seq_ = 0u;
+    uint32_t expert_gen_ = 0u;
+    bool route_check_ = [] {
+        const char *v = std::getenv("TT_Q38_CHECK_ROUTES");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    uint64_t route_checks_ = 0u, route_diffs_ = 0u;
     uint32_t dram_cursor_all_ = 0u;
     uint32_t dram_cursor_ch0_ = 0u;
     std::vector<uint32_t> root_coords_;

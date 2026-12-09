@@ -55,6 +55,8 @@
 #define TT_Q38_MOE_INTER_CHIP 160u
 #define TT_Q38_MOE_GU_STRIPS 20u    // 320 / 16 (fused gate[160] + up[160])
 #define TT_Q38_MOE_DOWN_STRIPS 160u // 2560 / 16
+#include "qwen38_expert_slots.h"    // expert -> weight slot tables (Strata Q-L B1)
+static_assert(TT_Q38_SLOT_ROW_ENTRIES == TT_Q38_NUM_EXPERTS && TT_Q38_SLOT_ROW_BYTES == 2u * TT_Q38_NUM_EXPERTS);
 
 // PLE at checkpoint layer 1 (stream-sharded: chip c owns stream c [2560]).
 #define TT_Q38_PLE_LAYER 1u

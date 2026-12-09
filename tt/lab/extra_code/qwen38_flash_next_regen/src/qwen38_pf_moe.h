@@ -367,7 +367,7 @@ static inline void pf_moe_fetch_gu_pair(const PfLayerDesc &ld, uint32_t e, uint3
 
 struct PfMoeChunk {
     const PfRouteEntry *rts;
-    uint32_t e;
+    uint32_t e;        // the expert's weight slot (PfMoeMeta::slot); exp_off and the routes stay by expert id
     uint32_t wv_off64; // 64B-aligned byte offset >> 6 in swiglu_wave_dram on ch = ch
     uint32_t gl_ro;
     uint32_t nt;
@@ -426,7 +426,7 @@ inline PfMoeDiag g_moe_diag{};
         const uint32_t ti = idx0 + m, pk = meta.tasks[ti], wvp = uint32_t(meta.task_wv_ro[ti]);
         const uint32_t e = pk >> 16, sub0 = ((pk >> 8) & 0xFFu) << sub_sh, nt = pk & 0xFFu;
         const auto *e_rts = (const PfRouteEntry *)(rts_l1 + loc_off[m] * sizeof(PfRouteEntry));
-        chunks[n_ck++] = {e_rts, e, wvp & 0x1FFFu, meta.exp_off[e] + sub0, nt, wvp >> 13};
+        chunks[n_ck++] = {e_rts, q38_slot_of(meta.slot, e), wvp & 0x1FFFu, meta.exp_off[e] + sub0, nt, wvp >> 13};
     }
     if (n_ck == 0u)
         return;
@@ -618,7 +618,7 @@ inline PfMoeDiag g_moe_diag{};
         const uint32_t ti = idx0 + m, pk = meta.tasks[ti], wvp = uint32_t(meta.task_wv_ro[ti]);
         const uint32_t e = pk >> 16, sub0 = ((pk >> 8) & 0xFFu) << sub_sh, nt = pk & 0xFFu;
         const auto *e_rts = (const PfRouteEntry *)(rts_l1 + loc_off[m] * sizeof(PfRouteEntry));
-        chunks[n_ck++] = {e_rts, e, wvp & 0x1FFFu, meta.exp_off[e] + sub0, nt, wvp >> 13};
+        chunks[n_ck++] = {e_rts, q38_slot_of(meta.slot, e), wvp & 0x1FFFu, meta.exp_off[e] + sub0, nt, wvp >> 13};
     }
     if (n_ck == 0u)
         return;

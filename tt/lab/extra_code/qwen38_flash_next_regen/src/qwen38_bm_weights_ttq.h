@@ -6,6 +6,7 @@
 #pragma once
 
 #include "qwen38_bm_weights_moe.h"
+#include "qwen38_expert_slots_host.h"
 
 namespace q38bm_wt {
 
@@ -111,6 +112,7 @@ inline void upload_bm_qsa(q38bm_rt::Qwen38BmRuntime &rt, const TtqFile &ttq, con
 
 inline void upload_bm_moe(q38bm_rt::Qwen38BmRuntime &rt, const TtqFile &ttq, const std::string &prefix,
                           uint32_t router_wfmt, uint32_t sh_wfmt, BmLayerDesc &ld) {
+    q38slots::require_identity_experts("upload_bm_moe", ld.moe_slot_tab_addr);
     const auto *gw = (const uint16_t *)ttq.data(ttq.require(prefix + "mlp.gate.weight"));
     const auto *sgw = (const uint16_t *)ttq.data(ttq.require(prefix + "mlp.shared_expert_gate.weight"));
     const auto *rsg = (const uint8_t *)ttq.data(ttq.require(prefix + "mlp.shared_expert.gate_proj.weight"));

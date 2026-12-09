@@ -80,6 +80,7 @@
 #define TT_DEC_L1_GDN_STATE_ADDR 0x0BC000u  // 256 KB: L1-resident FP32 GDN state (31 x 8 KB = 248 KB)
 #define TT_DEC_L1_GDN_PARAMS_ADDR 0x0FC000u // 16 KB: helper GDN params staging
 #define TT_DEC_L1_EXTRA_ADDR 0x100000u      // 256 KB: extra scratch / bench payload
+#define TT_DEC_L1_SLOT_ROW_ADDR 0x130000u   // 1 KB on the Root: the MoE layer's expert slot row (above the 12 QSA tails' end)
 #define TT_DEC_L1_PLE_EMB_ADDR 0x138000u    // 8 KB on Chip 0 Root: host-uploaded PLE emb (untouched by Layer 0!)
 #define TT_DEC_L1_PLE_SEQ_ADDR 0x139400u    // +5120 B: host-written cmd.seq signaling async PLE upload complete!
 #define TT_DEC_L1_TRACE_ADDR 0x140000u      // 128 KB: per-core TT_LAB_TRACE event ring
@@ -92,6 +93,9 @@ static_assert(TT_DEC_L1_W_STAGE_ADDR + 2u * TT_DEC_W_SLOT_STRIDE == TT_DEC_L1_SC
 static_assert(TT_DEC_L1_GDN_STATE_ADDR + 31u * 8192u <= TT_DEC_L1_GDN_PARAMS_ADDR);
 static_assert(97u * 2560u <= TT_DEC_L1_EXTRA_ADDR - TT_DEC_L1_GDN_CONV_ADDR); // Leads cache 97 BF16 hc_norm halves!
 static_assert(TT_DEC_L1_TRACE_ADDR + TT_DEC_L1_TRACE_BYTES <= 0x180000u);
+static_assert(TT_DEC_L1_EXTRA_ADDR + 0x10000u + 12u * 10240u <= TT_DEC_L1_SLOT_ROW_ADDR &&
+              TT_DEC_L1_EXTRA_ADDR + 4u * 46080u <= TT_DEC_L1_SLOT_ROW_ADDR &&
+              TT_DEC_L1_SLOT_ROW_ADDR + TT_Q38_SLOT_ROW_BYTES <= TT_DEC_L1_PLE_EMB_ADDR); // QSA tails, PLE conv history
 
 struct DecTraceEvent {
     uint32_t tag;
@@ -149,7 +153,12 @@ struct DecLayerDesc {
     uint32_t moe_dn_dram_addr; // 512 experts x 40 blocks/chip (K=640 BFP4 = 5760 B, ch = blk % 8)
     uint32_t moe_gu_half_addr; // Optional Track 2 single-copy half-K s=8,9 region (0 = Track 1 bijective pairs)
     uint32_t out_is_2seg;      // Optional Track 2 2-segment (96+96 K-tile) out_proj layout (0 = 128+64)
-    uint32_t pad0;
+
+    // Expert slot table (qwen38_expert_slots.h): the routed-expert addresses above take slot = row[expert id].
+    uint32_t moe_slot_tab_addr;   // DRAM ch 0: generation 0's row of this layer (0 = no table: slot = expert id)
+    uint32_t moe_slot_gen_stride; // bytes from generation 0's row to generation 1's
+    uint32_t moe_ek;              // expert count | top-k << 16 (read from B1b on; the constants rule today)
+    uint32_t moe_n_slots;         // slots in this layer's expert region
 };
 static_assert(sizeof(DecLayerDesc) <= 160u);
 
@@ -219,6 +228,7 @@ struct DecCmd {
     uint32_t arg2;
     uint32_t arg3;
     uint32_t arg4;
+    uint32_t expert_gen; // expert slot table generation (0 or 1) for the whole command
 };
 static_assert(sizeof(DecCmd) <= 0x400u);
 

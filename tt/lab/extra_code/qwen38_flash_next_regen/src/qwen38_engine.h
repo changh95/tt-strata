@@ -106,6 +106,7 @@ class UnifiedEngine {
         cfg.kv_bfp4 = opts.kv_bfp4;
         cfg.prefix_cache_slots = opts.prefix_cache_slots;
         cfg.reserve_vision_mb = want_vis ? 140u : 0u;
+        cfg.expert_slots = q38slots::slot_layout_from_env(); // TT_Q38_EXPERT_LAYOUT, TT_Q38_EXPERT_SPARES
 
         q38uni::load_unified_model(rt_, ttq, cfg, md_);
         ttq_ahead_s_ = ttq_ahead.finished() ? ttq_ahead.seconds() : -1.0;

@@ -20,6 +20,7 @@ struct UnifiedLoadConfig {
     bool kv_bfp4 = false;
     int prefix_cache_slots = -1; // -1 = auto, 0 = disabled, >0 = explicit
     uint32_t reserve_vision_mb = 0u; // ~450 MiB if VisionTower will be loaded next
+    q38slots::SlotLayoutOpts expert_slots{}; // expert slot tables (default: an identity table; q38slots::slot_layout_from_env)
 };
 
 struct DramBudgetBreakdown {
@@ -50,7 +51,28 @@ struct UnifiedModelDesc {
     PrefixPoolAddrs pool{};
     DramBudgetBreakdown budget{};
     uint32_t bound_pf_slot = 0xFFFFFFFFu;
+
+    // Expert slot tables (qwen38_expert_slots.h): both generations of every layer's row in DRAM ch 0 of every chip.
+    q38slots::SlotLayoutOpts slot_opts{};
+    q38slots::ExpertSlotTable slots;
+    uint32_t slot_tab_addr = 0u;   // generation 0's rows (0 = no table)
+    uint32_t slot_gen_stride = 0u; // generation 1's rows = slot_tab_addr + slot_gen_stride
+    uint32_t slot_verify_checked = 0u, slot_verify_bad = 0u;
 };
+
+// Write one generation of the expert slot rows to every chip and read it back whole.
+inline void write_slot_generation(Qwen38UnifiedRuntime &rt, const UnifiedModelDesc &md, uint32_t gen) {
+    const uint32_t addr = md.slot_tab_addr + (gen & 1u) * md.slot_gen_stride;
+    const size_t n = md.slots.gen_size_bytes();
+    std::vector<uint8_t> rb(n);
+    for (size_t c = 0; c < rt.num_chips(); ++c) rt.session().write_dram(c, 0u, addr, md.slots.gen_bytes(gen), n);
+    for (size_t c = 0; c < rt.num_chips(); ++c) {
+        rt.session().read_dram(c, 0u, addr, rb.data(), n);
+        if (std::memcmp(rb.data(), md.slots.gen_bytes(gen), n) != 0)
+            throw std::runtime_error("expert slot table: chip " + std::to_string(c) + " generation " + std::to_string(gen) +
+                                     " read back differs");
+    }
+}
 
 inline void upload_uni_gdn_qsa_layer(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, const std::string &pfx, bool is_qsa,
                                      uint32_t max_seq, uint32_t max_batch, bool kv_bfp4, bool alloc_ckpt,

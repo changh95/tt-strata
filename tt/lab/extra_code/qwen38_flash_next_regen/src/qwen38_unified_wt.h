@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "qwen38_dec_weights.h"
+#include "qwen38_expert_slots_host.h"
 #include "qwen38_math.h"
 #include "qwen38_unified_rt.h"
 #include "qwen38_weights.h"
@@ -220,9 +221,24 @@ inline void upload_uni_out_proj(Qwen38UnifiedRuntime &rt, const uint8_t *o_b, ui
     }
 }
 
+// One layer's expert slots for upload_uni_moe (qwen38_expert_slots_host.h).
+struct UniMoeSlots {
+    uint32_t layer = 0u;
+    uint32_t n_slots = TT_Q38_NUM_EXPERTS;   // slots in the layer's expert region (the expert count plus spares)
+    const uint16_t *placement = nullptr;     // [TT_Q38_NUM_EXPERTS]: the slot that gets expert e's bytes (nullptr: e)
+    const uint16_t *table = nullptr;         // [TT_Q38_NUM_EXPERTS]: the slot the device's table names (nullptr: e)
+    uint32_t verify_checked = 0u;            // out: sampled (expert, chip, channel) read-backs
+    uint32_t verify_bad = 0u;                // out: of them, the slot the table names did not hold the expert's bytes
+};
+
+// The experts upload_uni_moe reads back (Strata's verify_slot): three a layer, spread over the ids.
+inline uint32_t uni_moe_verify_expert(uint32_t layer, uint32_t i) {
+    return (layer * 131u + i * 197u + (i == 2u ? 511u : 0u)) % TT_Q38_NUM_EXPERTS;
+}
+
 // Upload single-copy MoE (48L or L48 MTP): Track 2 0%-skew BFP4 routed experts + Track 1/2 & Track 3 router/shexp!
 inline void upload_uni_moe(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, const std::string &pfx, uint32_t router_wfmt,
-                           uint32_t sh_wfmt, bool upload_pf, BmLayerDesc &bl, PfLayerDesc &pl) {
+                           uint32_t sh_wfmt, bool upload_pf, BmLayerDesc &bl, PfLayerDesc &pl, UniMoeSlots &slots) {
     const size_t nc = rt.num_chips();
     const auto *gw = (const uint16_t *)ttq.data(ttq.require(pfx + "mlp.gate.weight"));
     const auto *sgw = (const uint16_t *)ttq.data(ttq.require(pfx + "mlp.shared_expert_gate.weight"));
@@ -331,44 +347,47 @@ inline void upload_uni_moe(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, const s
     }
 
     // 3. SINGLE-COPY BFP4 routed experts (shared verbatim by Track 1, Track 2/4, AND Track 3!)
+    //    Expert e's bytes go to slot placement[e] of a region of n_slots slots (qwen38_expert_slots_host.h SlotLayout).
     constexpr uint32_t kGuSb = TT_Q38_DIM * 9u, kGuHalf = kGuSb / 2u, kPairB = 2u * kGuSb;
-    const uint32_t gu_full_b = TT_Q38_NUM_EXPERTS * kPairB, gu_ch_b = gu_full_b + TT_Q38_NUM_EXPERTS * kGuHalf;
     const uint32_t dn_raw = dn_k * 9u, dn_sb = u_align64(dn_raw);
+    if (slots.n_slots < TT_Q38_NUM_EXPERTS || slots.n_slots > TT_Q38_SLOT_MASK + 1u)
+        throw std::runtime_error("upload_uni_moe: bad slot count");
+    const q38slots::SlotLayout lay{slots.n_slots, bpc, dn_sb};
+    static_assert(q38slots::SlotLayout::kPairBytes == kPairB && q38slots::SlotLayout::kHalfBytes == kGuHalf);
+    const uint32_t gu_full_b = uint32_t(lay.half_off(0u)), gu_ch_b = uint32_t(lay.gu_region_bytes());
+    const uint32_t dn_ch_b = uint32_t(lay.dn_region_bytes());
+    auto place = [&](uint32_t e) { return slots.placement ? uint32_t(slots.placement[e]) : e; };
     bl.moe_gu_dram_addr = rt.alloc_dram_all_ch(gu_ch_b);
     bl.moe_gu_half_addr = bl.moe_gu_dram_addr + gu_full_b;
-    bl.moe_dn_dram_addr = rt.alloc_dram_all_ch(TT_Q38_NUM_EXPERTS * bpc * dn_sb);
+    bl.moe_dn_dram_addr = rt.alloc_dram_all_ch(dn_ch_b);
     pl.moe_gu_dram_addr = bl.moe_gu_dram_addr;
     pl.moe_gu_half_addr = bl.moe_gu_half_addr;
     pl.moe_dn_dram_addr = bl.moe_dn_dram_addr;
-    const uint32_t src_es = uint32_t(nc) * 20u, src_h = uint32_t(nc) * 10u;
-    std::vector<uint8_t> guc(gu_ch_b, 0u), dnc(TT_Q38_NUM_EXPERTS * bpc * dn_sb, 0u);
+    std::vector<uint8_t> guc(gu_ch_b, 0u), dnc(dn_ch_b, 0u), rb;
     for (size_t c = 0; c < nc; ++c)
         for (uint32_t ch = 0u; ch < 8u; ++ch) {
-            std::fill(guc.begin(), guc.end(), 0u);
-            const uint32_t s_h = 8u + (ch >> 2), up_o = (ch & 2u) ? src_h : 0u;
-            for (uint32_t e = 0u; e < TT_Q38_NUM_EXPERTS; ++e) {
-                uint8_t *dst = guc.data() + size_t(e) * kPairB;
-                std::memcpy(dst, egu + (size_t(e) * src_es + c * 10u + ch) * kGuSb, kGuSb);
-                std::memcpy(dst + kGuSb, egu + (size_t(e) * src_es + src_h + c * 10u + ch) * kGuSb, kGuSb);
-                const uint8_t *hs = egu + (size_t(e) * src_es + up_o + c * 10u + s_h) * kGuSb;
-                uint8_t *hd = guc.data() + gu_full_b + size_t(e) * kGuHalf;
-                if ((ch & 1u) == 0u) {
-                    std::memcpy(hd, hs, 1280u);
-                    std::memcpy(hd + 1280u, hs + 2048u, 10240u);
-                } else {
-                    std::memcpy(hd, hs + 1280u, 768u);
-                    std::memcpy(hd + 768u, hs + 18432u, 512u);
-                    std::memcpy(hd + 1280u, hs + 12288u, 6144u);
-                    std::memcpy(hd + 7424u, hs + 18944u, 4096u);
-                }
-            }
+            q38slots::fill_expert_channel(lay, TT_Q38_NUM_EXPERTS, slots.placement, egu, edn, uint32_t(nc), uint32_t(c), ch,
+                                          dn_raw, guc, dnc);
             rt.session().write_dram(c, ch, bl.moe_gu_dram_addr, guc.data(), guc.size());
-            std::fill(dnc.begin(), dnc.end(), 0u);
-            for (uint32_t e = 0u; e < TT_Q38_NUM_EXPERTS; ++e)
-                for (uint32_t b = ch; b < blks; b += 8u)
-                    std::memcpy(dnc.data() + (size_t(e) * bpc + (b >> 3)) * dn_sb,
-                                edn + (size_t(e) * 160u + c * blks + b) * dn_raw, dn_raw);
             rt.session().write_dram(c, ch, bl.moe_dn_dram_addr, dnc.data(), dnc.size());
+            // Read back the slot the table names for a few experts (pair, half-K piece, this channel's down blocks) and
+            // compare with the expert's bytes as written (Strata's verify_slot).
+            for (uint32_t i = 0u; i < 3u; ++i) {
+                const uint32_t e = uni_moe_verify_expert(slots.layer, i);
+                const uint32_t ts = slots.table ? uint32_t(slots.table[e]) : e, ps = place(e);
+                if (ts >= slots.n_slots) throw std::runtime_error("upload_uni_moe: the table names a slot out of range");
+                bool same = true;
+                auto check = [&](uint32_t dram_addr, uint64_t dev_off, const uint8_t *want, size_t n) {
+                    rb.resize(n);
+                    rt.session().read_dram(c, ch, dram_addr + dev_off, rb.data(), n);
+                    same = same && std::memcmp(rb.data(), want, n) == 0;
+                };
+                check(bl.moe_gu_dram_addr, lay.pair_off(ts), guc.data() + lay.pair_off(ps), kPairB);
+                check(bl.moe_gu_dram_addr, lay.half_off(ts), guc.data() + lay.half_off(ps), kGuHalf);
+                check(bl.moe_dn_dram_addr, lay.dn_off(ts, ch), dnc.data() + lay.dn_off(ps, ch), size_t(bpc) * dn_sb);
+                ++slots.verify_checked;
+                slots.verify_bad += same ? 0u : 1u;
+            }
         }
 }
 

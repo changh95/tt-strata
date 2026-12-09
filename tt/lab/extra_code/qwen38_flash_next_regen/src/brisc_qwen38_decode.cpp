@@ -714,6 +714,7 @@ extern "C" void brisc_main() {
             cd[i] = cs[i];
         }
         seen_seq = cmd.seq;
+        g_expert_gen = cmd.expert_gen;
 
         if (cmd.op == TT_DEC_OP_STOP) {
             if (g_cfg.core_idx == 0u) {

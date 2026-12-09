@@ -187,7 +187,12 @@ struct BmLayerDesc {
     uint32_t moe_gu_dram_addr;
     uint32_t moe_dn_dram_addr;
     uint32_t moe_gu_half_addr; // 8-ch perfect-balance half-K region for s=8,9 (num_experts x 11,520 B/ch!)
-    uint32_t pad[2];
+
+    // Expert slot table (qwen38_expert_slots.h): the routed-expert addresses above take slot = row[expert id].
+    uint32_t moe_slot_tab_addr;   // DRAM ch 0: generation 0's row of this layer (0 = no table: slot = expert id)
+    uint32_t moe_slot_gen_stride; // bytes from generation 0's row to generation 1's
+    uint32_t moe_ek;              // expert count | top-k << 16 (read from B1b on; the constants rule today)
+    uint32_t moe_n_slots;         // slots in this layer's expert region
 };
 static_assert(sizeof(BmLayerDesc) <= 160u);
 
@@ -270,6 +275,7 @@ struct BmCmd {
     uint32_t arg2;
     uint32_t arg3;
     uint32_t arg4;
+    uint32_t expert_gen; // expert slot table generation (0 or 1); before presence_penalty, so the short command write has it
     uint32_t user_slot[TT_BM_MAX_BATCH];    // DRAM slot index per user u (0..max_batch-1)
     uint32_t user_pos[TT_BM_MAX_BATCH];     // Starting sequence pos for user u
     uint32_t user_rb_slot[TT_BM_MAX_BATCH]; // Rollback checkpoint slot per user (0..3, or 0xFFFFFFFF = skip!)

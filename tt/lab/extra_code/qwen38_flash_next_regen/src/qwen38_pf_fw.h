@@ -108,7 +108,12 @@ struct PfLayerDesc {
     uint32_t moe_dn_dram_addr; // Single-copy Track 1/2 BFP4 routed down_proj (14.75 MB/ch, 40 blk/chip, K=640!)
     uint32_t state_slot_stride;// Per-user slot stride in `state_addr` (for packed multi-user T=4096 waves!)
     uint32_t aux_slot_stride;  // Per-user slot stride in `aux_state_addr` (GDN) / `idx_k_addr` (QSA)
-    uint32_t pad0;
+
+    // Expert slot table (qwen38_expert_slots.h): the routed-expert addresses above take slot = row[expert id].
+    uint32_t moe_slot_tab_addr;   // DRAM ch 0: generation 0's row of this layer (0 = no table: slot = expert id)
+    uint32_t moe_slot_gen_stride; // bytes from generation 0's row to generation 1's
+    uint32_t moe_ek;              // expert count | top-k << 16 (read from B1b on; the constants rule today)
+    uint32_t moe_n_slots;         // slots in this layer's expert region
 };
 static_assert(sizeof(PfLayerDesc) <= 160u);
 
@@ -217,6 +222,7 @@ struct PfCmd {
     uint32_t n_segs;          // 0 or 1 = solo; 2 = 2x2048 packed; 4 = 4x1024 packed (pos0==0, full seg_len!)
     uint32_t seg_uslot[4];    // Target user slot ID (0..7) for each packed segment
     uint32_t seg_next_tok[4]; // Next prompt token after segment end for Layer-48 MTP prefill
+    uint32_t expert_gen;      // expert slot table generation (0 or 1) for the whole chunk
 };
 static_assert(sizeof(PfCmd) <= 0x400u);
 

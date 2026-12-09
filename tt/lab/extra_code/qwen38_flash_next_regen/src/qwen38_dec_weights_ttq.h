@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "qwen38_dec_weights_moe.h"
+#include "qwen38_expert_slots_host.h"
 
 namespace q38dec_wt {
 
@@ -191,6 +192,7 @@ inline void upload_dec_qsa(q38dec_rt::Qwen38DecRuntime &rt, const TtqFile &ttq, 
 
 inline void upload_dec_moe(q38dec_rt::Qwen38DecRuntime &rt, const TtqFile &ttq, const std::string &prefix,
                            uint32_t router_wfmt, uint32_t sh_wfmt, DecLayerDesc &ld) {
+    q38slots::require_identity_experts("upload_dec_moe (Track 1)", ld.moe_slot_tab_addr);
     const auto *gw = (const uint16_t *)ttq.data(ttq.require(prefix + "mlp.gate.weight"));
     const auto *sgw = (const uint16_t *)ttq.data(ttq.require(prefix + "mlp.shared_expert_gate.weight"));
     const auto *rsg = (const uint8_t *)ttq.data(ttq.require(prefix + "mlp.shared_expert.gate_proj.weight"));

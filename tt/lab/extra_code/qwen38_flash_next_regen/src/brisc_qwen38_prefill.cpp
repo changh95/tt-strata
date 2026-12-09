@@ -127,7 +127,8 @@ static inline void pf_load_descriptors() {
     // 2. Parallel X_act -> X_tok + Parallel Top-10 + Parallel Histogram + LPT + Route Scatter!
     pf_xact_to_xtok(seq_len, valid_len, sc.x_act_addr, sc.x_tok_addr);
     const uint32_t tr_xt = wall_clock_lo();
-    pf_moe_route_and_group(seq_len, valid_len, sc.aux_work_addr);
+    pf_moe_route_and_group(seq_len, valid_len, sc.aux_work_addr,
+                           q38_slot_row_addr(ld.moe_slot_tab_addr, ld.moe_slot_gen_stride, g_expert_gen));
     const uint32_t tr1 = wall_clock_lo();
 
     g_moe_diag = {};
@@ -566,6 +567,7 @@ extern "C" void brisc_main() {
             cd[i] = cs[i];
         }
         seen_seq = cmd.seq;
+        g_expert_gen = cmd.expert_gen;
 
         if (cmd.op == TT_PF_OP_STOP) {
             // Cleanly park TRISC0/1/2 and idle Tensix BEFORE exiting so firmware switch to Track 1/2 is 100% clean!

@@ -237,7 +237,7 @@ def rules(ctx):
 
     ctx.rule('_out/brisc_qwen38_decode.elf',
              ['src/brisc_entry.S', 'src/brisc_qwen38_decode.cpp', 'src/brisc.ld', 'src/fw.h', 'src/ckernel_ops.h',
-              'src/qwen38_fw.h', 'src/qwen38_math.h', 'src/qwen38_dec_fw.h', 'src/qwen38_dec_noc.h',
+              'src/qwen38_fw.h', 'src/qwen38_expert_slots.h', 'src/qwen38_math.h', 'src/qwen38_dec_fw.h', 'src/qwen38_dec_noc.h',
               'src/qwen38_dec_mvmul.h', 'src/qwen38_dec_sfpu.h', 'src/qwen38_dec_gr.h', 'src/qwen38_dec_gdn.h',
               'src/qwen38_dec_qsa_sfpu.h', 'src/qwen38_dec_qsa_idx.h', 'src/qwen38_dec_qsa.h', 'src/qwen38_dec_qsa_step.h',
               'src/qwen38_dec_moe.h', 'src/qwen38_dec_ple_sfpu.h', 'src/qwen38_dec_head.h', 'src/qwen38_cache_fw.h',
@@ -254,7 +254,7 @@ def rules(ctx):
                   "od -An -v -t x1 _out/brisc_qwen38_decode.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_qwen38_decode.inc"])
 
     bm_fw_deps = ['src/brisc_entry.S', 'src/brisc_save_restore.S', 'src/brisc_qwen38_batch_mtp.cpp', 'src/brisc.ld',
-                  'src/fw.h', 'src/ckernel_ops.h', 'src/qb2_eth.h', 'src/qwen38_fw.h', 'src/qwen38_math.h',
+                  'src/fw.h', 'src/ckernel_ops.h', 'src/qb2_eth.h', 'src/qwen38_fw.h', 'src/qwen38_expert_slots.h', 'src/qwen38_math.h',
                   'src/qwen38_bm_fw.h', 'src/qwen38_bm_noc.h', 'src/qwen38_bm_eth.h', 'src/qwen38_bm_mvmul.h',
                   'src/qwen38_bm_mvmul_run.h', 'src/qwen38_bm_sfpu.h', 'src/qwen38_bm_gr_sfpu.h',
                   'src/qwen38_bm_gr_mix.h', 'src/qwen38_bm_gr.h', 'src/qwen38_bm_qsa_sfpu.h',
@@ -313,7 +313,7 @@ def rules(ctx):
     ctx.rule('_out/brisc_qwen38_prefill.elf',
              ['src/brisc_entry.S', 'src/brisc_save_restore.S', 'src/brisc_qwen38_prefill.cpp', 'src/brisc.ld',
               'src/fw.h', 'src/ckernel_ops.h',
-              'src/mm_bench.h', 'src/qb2_eth.h', 'src/qwen38_fw.h', 'src/qwen38_math.h', 'src/qwen38_pf_fw.h',
+              'src/mm_bench.h', 'src/qb2_eth.h', 'src/qwen38_fw.h', 'src/qwen38_expert_slots.h', 'src/qwen38_math.h', 'src/qwen38_pf_fw.h',
               'src/qwen38_pf_noc.h', 'src/qwen38_pf_mm.h', 'src/qwen38_pf_sfpu.h', 'src/qwen38_pf_vec.h',
               'src/qwen38_pf_moe_rtr.h', 'src/qwen38_pf_moe.h', 'src/qwen38_pf_gr_p1.h', 'src/qwen38_pf_gr_fused.h',
               'src/qwen38_pf_gr.h', 'src/qwen38_pf_gdn_wy.h', 'src/qwen38_pf_gdn_rec.h', 'src/qwen38_pf_gdn.h',

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "constants.h"
+#include "qwen38_expert_slots_test.h"
 #include "qwen38_prefix_cache.h"
 #include "qwen38_grammar_test.h"
 #include "qwen38_ref.h"
@@ -1086,6 +1087,7 @@ int main() {
         test_qsa_topk_cert_logic();
         test_paged_prefix_cache();
         q38gram_test::run_all_grammar_tests();
+        q38slots_test::run_all();
     } catch (const std::exception &error) {
         std::cerr << "test failure: " << error.what() << '\n';
         return 1;

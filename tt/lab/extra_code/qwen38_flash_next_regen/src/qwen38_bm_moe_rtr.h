@@ -36,7 +36,13 @@ struct BmMoeUnion {
 static_assert(sizeof(BmMoeUnion) <= 0x1000u);
 
 constexpr uint32_t kMoeRowRouteOff = 0x70000u; // inside SUB_BUF [0x70000..0x70A00) (untouched by PLE_EMB!)
+constexpr uint32_t kMoeSlotRowOff = 0x70C00u;  // inside SUB_BUF [0x70C00..0x71000): Root's expert slot row (1 KB)
 constexpr uint32_t kMoeUnionOff = 0x71000u;    // inside SUB_BUF [0x71000..0x72000), strictly above 451 KB SwiGLU!
+static_assert(kMoeRowRouteOff + TT_BM_MAX_ROWS * 80u <= kMoeSlotRowOff && kMoeSlotRowOff + TT_Q38_SLOT_ROW_BYTES <= kMoeUnionOff);
+
+// Expert slot tables (qwen38_expert_slots.h): the command's table generation, and the NoC ID of the Root's row read.
+inline uint32_t g_expert_gen = 0u;
+constexpr uint32_t ID_SLOT_ROW = 15u;
 
 static inline void moe_prefetch_first(const BmLayerDesc &ld) {
     if (g_cfg.is_lead)
@@ -111,8 +117,11 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
 // Incremental CSR `BmMoeUnion` builder on Root: collects each row r as it arrives, assigns `u = 0..nu-1`
 // in STRICTLY ASCENDING expert ID order, and outputs `rk_dst[r*10+k]` so `route_wt` softmax & mcast run
 // 100% overlapped with `moe_helper_gate_up` (`r_swi`, 45-171 us) AFTER releasing `r_rtr`!
+// With an expert slot row (`slot_row` != nullptr, read under ID_SLOT_ROW), `exp_id[u]` holds the expert's weight slot; the
+// order, `row_off`, `route_row` and `exp_gmask` stay by expert id.
 [[gnu::noinline]] static void moe_root_collect_and_build_union(const BmRowRoute *routes, uint32_t rows, uint32_t r_rtr,
-                                                               BmMoeUnion &uni, uint16_t rk_dst[kMoeMaxRoutes]) {
+                                                               BmMoeUnion &uni, uint16_t rk_dst[kMoeMaxRoutes],
+                                                               const uint16_t *slot_row) {
     uint32_t emask[TT_Q38_NUM_EXPERTS / 32u]{};
     uint16_t e_info[TT_Q38_NUM_EXPERTS]; // (gmask << 8) | cnt during collect, then exp_to_u[e] in-place!
     uint16_t rk_e[kMoeMaxRoutes];
@@ -135,6 +144,10 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
         }
     }
     bm_trace(5u, r_rtr);
+    if (slot_row != nullptr) {
+        noc_wait_id(NOC0_BASE, ID_SLOT_ROW);
+        FENCE();
+    }
     uint16_t cur[kMoeMaxRoutes];
     uint32_t nu = 0u;
     uint16_t off = 0u;
@@ -146,7 +159,7 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
             const uint32_t e = (w << 5) | bit;
             const uint16_t info = e_info[e];
             e_info[e] = uint16_t(nu);
-            uni.exp_id[nu] = uint16_t(e);
+            uni.exp_id[nu] = uint16_t(slot_row ? q38_slot_of(slot_row, e) : e);
             uni.exp_gmask[nu] = uint8_t(info >> 8);
             uni.row_off[nu] = off;
             cur[nu] = off;

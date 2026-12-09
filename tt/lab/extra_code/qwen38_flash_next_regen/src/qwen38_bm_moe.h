@@ -889,7 +889,15 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
             const auto *routes = (const BmRowRoute *)(TT_BM_L1_SUB_BUF_ADDR + kMoeRowRouteOff);
             auto &uni = *(BmMoeUnion *)(TT_BM_L1_SUB_BUF_ADDR + kMoeUnionOff);
             uint16_t rk_dst[kMoeMaxRoutes];
-            moe_root_collect_and_build_union(routes, rows, r_rtr, uni, rk_dst);
+            // This layer's expert slot row, read behind the router; the union's exp_id takes the slots.
+            const uint32_t slot_row = q38_slot_row_addr(ld.moe_slot_tab_addr, ld.moe_slot_gen_stride, g_expert_gen);
+            if (slot_row != 0u) {
+                noc_read_async(g_cfg.dram_coord[0], slot_row, TT_BM_L1_SUB_BUF_ADDR + kMoeSlotRowOff,
+                               TT_Q38_SLOT_ROW_BYTES, ID_SLOT_ROW);
+            }
+            moe_root_collect_and_build_union(
+                routes, rows, r_rtr, uni, rk_dst,
+                slot_row ? (const uint16_t *)(TT_BM_L1_SUB_BUF_ADDR + kMoeSlotRowOff) : nullptr);
             nu_diag = uni.n_unique;
             // Release r_rtr IMMEDIATELY without route_wt (38% smaller mcast, 0 softmax on critical path!)
             constexpr uint32_t kRouteWtOff = uint32_t(offsetof(BmMoeUnion, route_wt));

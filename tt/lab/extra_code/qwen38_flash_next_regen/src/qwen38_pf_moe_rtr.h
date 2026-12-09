@@ -15,6 +15,8 @@ namespace q38pf {
 constexpr uint32_t kPfMoeMaxTasks = 1536u;
 
 struct PfMoeMeta {
+    uint16_t slot[TT_Q38_NUM_EXPERTS];             // 1024 B: the layer's expert slot row (identity without a table); first, so
+                                                   // the Root's DRAM read lands 64 B aligned
     uint32_t exp_off[TT_Q38_NUM_EXPERTS + 1u];     // 2052 B: global row offset per expert
     uint32_t wave_n_rows[2];                       // 8 B: exact 50/50 token-balanced wave row counts!
     uint16_t w_task_off[2][TT_PF_MAX_CORES + 1u];  // 484 B: start/end task index in `tasks[]` per wave & worker
@@ -23,7 +25,12 @@ struct PfMoeMeta {
     uint32_t pad[4];
 };
 static_assert((sizeof(PfMoeMeta) & 15u) == 0u);
-static_assert(sizeof(PfMoeMeta) <= 0x3000u); // 10.2 KB << 36 KB TT_PF_L1_SHARED_ADDR!
+static_assert(sizeof(PfMoeMeta) <= 0x4000u); // 12.5 KB (11.5 KB before the slot row) << 36 KB TT_PF_L1_SHARED_ADDR!
+static_assert(TT_PF_L1_SHARED_ADDR + sizeof(PfMoeMeta) <= TT_PF_L1_ARENA_ADDR);
+static_assert(offsetof(PfMoeMeta, slot) == 0u && sizeof(PfMoeMeta::slot) == TT_Q38_SLOT_ROW_BYTES);
+
+// Expert slot tables (qwen38_expert_slots.h): the command's table generation (the Root reads the row into PfMoeMeta::slot).
+inline uint32_t g_expert_gen = 0u;
 
 // Compact 48-byte per-token route record broadcast to all 120 cores (`T * 48 B <= 192 KB` at T=4096!).
 // Stored at TT_PF_L1_ARENA_ADDR + 0x100000 (top 192 KB of 1216 KB arena -> strictly above 1024 KB work!).
@@ -64,9 +71,18 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
 
 // Chunk-level (<=64 tok) 65-bucket sort + 50/50 token-balanced Wave split + greedy min-load LPT across all 120 cores!
 // Completely eliminates hot-expert stragglers even if 100% of tokens hit a single expert!
+// `slot_row`: the layer's expert slot row in DRAM ch 0 (0 = no table), read into meta->slot behind the planning and multicast
+// with it; the plan itself stays by expert id.
 [[gnu::noinline, gnu::optimize("O2")]] static void pf_moe_root_snake_lpt(uint32_t n_grp, uint32_t nw,
-                                                                         uint32_t root_gh_l1, bool swi_fp8 = false) {
+                                                                         uint32_t root_gh_l1, uint32_t slot_row,
+                                                                         bool swi_fp8) {
     auto *meta = (PfMoeMeta *)TT_PF_L1_SHARED_ADDR;
+    if (slot_row != 0u) {
+        noc_read_async(g_cfg.dram_noc0[0], slot_row, TT_PF_L1_SHARED_ADDR + uint32_t(offsetof(PfMoeMeta, slot)),
+                       TT_Q38_SLOT_ROW_BYTES, ID_SYNC);
+    } else {
+        q38_slot_row_identity(meta->slot);
+    }
     uint16_t tot_cnt[TT_Q38_NUM_EXPERTS]{};
     for (uint32_t g = 0u; g < n_grp; ++g) {
         const auto *sp = (const uint32_t *)(root_gh_l1 + g * 1024u);
@@ -164,12 +180,14 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
         if (ch_g8[ch] > max_g8) max_g8 = ch_g8[ch];
     meta->wave_n_rows[0] = max_g8 * (swi_fp8 ? 1280u : 2560u); // Exact per-channel stride in bytes!
     meta->wave_n_rows[1] = 0u;
+    if (slot_row != 0u) noc_wait_id(NOC0_BASE, ID_SYNC);
     mcast_all(TT_PF_L1_SHARED_ADDR, TT_PF_L1_SHARED_ADDR, sizeof(PfMoeMeta));
 }
 
 // 4-Chip Sharded Parallel Top-10 (`4x` less router compute!) -> async `DRAM8-AG` hidden behind `sh_gu` -> LPT!
 [[gnu::noinline, gnu::optimize("O2")]] static uint32_t pf_moe_route_and_group(uint32_t seq_len, uint32_t valid_len,
-                                                                              uint32_t aux_base, bool swi_fp8 = false,
+                                                                              uint32_t aux_base, uint32_t slot_row,
+                                                                              bool swi_fp8 = false,
                                                                               bool defer_ag = false,
                                                                               uint32_t prev_eth_seq = 0u,
                                                                               bool wait_prev_eth = false) {
@@ -384,7 +402,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
             }
             noc_wait_id(NOC0_BASE, ID_AUX0);
             mcast_all_async(tok_rts_l1, tok_rts_l1, valid_len * sizeof(PfTokRouteLite));
-            pf_moe_root_snake_lpt(4u, nw, root_gh_l1, swi_fp8);
+            pf_moe_root_snake_lpt(4u, nw, root_gh_l1, slot_row, swi_fp8);
         }
         pf_sync_chip();
         (void)seq_len;
@@ -435,7 +453,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
     pf_sync_chip();
 
     if (g_cfg.is_root) {
-        pf_moe_root_snake_lpt(n_grp, nw, root_gh_l1, swi_fp8);
+        pf_moe_root_snake_lpt(n_grp, nw, root_gh_l1, slot_row, swi_fp8);
     }
     pf_sync_chip();
     (void)seq_len;
@@ -444,8 +462,8 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
 
 // Phase 2 of sharded router (runs AFTER `sh_gu` hid the async `rtr_ag`!): reads all 4 chips' routes+hists & LPTs!
 [[gnu::noinline, gnu::optimize("O2")]] static void pf_moe_route_finish(uint32_t seq_len, uint32_t valid_len,
-                                                                       uint32_t aux_base, uint32_t rtr_ag_seq,
-                                                                       bool swi_fp8 = false) {
+                                                                       uint32_t aux_base, uint32_t slot_row,
+                                                                       uint32_t rtr_ag_seq, bool swi_fp8 = false) {
     if (rtr_ag_seq != 0u) pf_eth_dram8_wait(rtr_ag_seq);
     pf_sync_chip();
     if (g_cfg.is_root) {
@@ -467,7 +485,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
             }
             noc_wait_id(NOC0_BASE, ID_AUX1);
         }
-        pf_moe_root_snake_lpt(4u, g_cfg.num_cores, root_gh_l1, swi_fp8);
+        pf_moe_root_snake_lpt(4u, g_cfg.num_cores, root_gh_l1, slot_row, swi_fp8);
         for (uint32_t c = 0u; c < 4u; ++c)
             if (c != g_cfg.chip_idx) noc_wait_id(NOC0_BASE, c);
         mcast_all(tok_rts_l1, tok_rts_l1, valid_len * sizeof(PfTokRouteLite));

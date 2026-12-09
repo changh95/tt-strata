@@ -395,12 +395,13 @@ inline uint32_t g_moe_sub[11]{}; // [0]=rtr [1]=xt [2]=grp [3]=sh_gu [4]=sh_sf_a
     //  1) `rtr_ag` (48 KB) hidden behind `sh_gu` (3.5 ms)!
     //  2) `sh_ag` (1.3 MB) hidden behind pure-L1 `ext` + `xt` (11.1 ms)!
     //  3) `sh_dn` (0.4 MB) hidden inside `gu_ag` (15.5 ms)!
-    const uint32_t rtr_ag_seq = pf_moe_route_and_group(seq_len, valid_len, sc.aux_work_addr, swi_fp8, shard_rtr,
+    const uint32_t slot_row = q38_slot_row_addr(ld.moe_slot_tab_addr, ld.moe_slot_gen_stride, g_expert_gen);
+    const uint32_t rtr_ag_seq = pf_moe_route_and_group(seq_len, valid_len, sc.aux_work_addr, slot_row, swi_fp8, shard_rtr,
                                                        prev_eth_seq, wait_prev_eth);
     const uint32_t tm3 = wall_clock_lo();
     pf_moe_run_shared_gu_mm(ld, sc, seq_len, a_bfp8);
     const uint32_t tm4 = wall_clock_lo();
-    if (shard_rtr) pf_moe_route_finish(seq_len, valid_len, sc.aux_work_addr, rtr_ag_seq, swi_fp8);
+    if (shard_rtr) pf_moe_route_finish(seq_len, valid_len, sc.aux_work_addr, slot_row, rtr_ag_seq, swi_fp8);
     const uint32_t tm5 = wall_clock_lo();
     if (g_cfg.is_root) {
         g_moe_sub[0] += tm1 - tm0;

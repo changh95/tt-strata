@@ -16,6 +16,9 @@ namespace q38pf_wt {
 inline void upload_pf_moe(q38pf_rt::Qwen38PfRuntime &rt, const TtqFile &ttq, const std::string &prefix,
                           uint32_t router_wfmt, uint32_t sh_wfmt, PfLayerDesc &ld, bool alloc_routed = true,
                           bool use_t2_moe_layout = false) {
+    q38slots::require_identity_experts(use_t2_moe_layout ? "upload_pf_moe (the pf-run tool's Track 2 copy)"
+                                                         : "upload_pf_moe (Track 1)",
+                                       ld.moe_slot_tab_addr);
     const size_t nc = rt.num_chips();
     const auto *gw = (const uint16_t *)ttq.data(ttq.require(prefix + "mlp.gate.weight"));
     const auto *sgw = (const uint16_t *)ttq.data(ttq.require(prefix + "mlp.shared_expert_gate.weight"));
