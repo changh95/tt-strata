@@ -120,7 +120,12 @@ def main(argv: list[str] | None = None) -> int:
             if rc != 0:
                 errors.append(f"engine exit code {rc}")
         except Exception as e:                        # noqa: BLE001
-            eng.p.kill()
+            try:
+                eng.p.terminate()
+                eng.p.wait(timeout=60)
+            except Exception:                         # noqa: BLE001
+                eng.p.kill()
+                eng.p.wait()
             errors.append(f"QUIT: {type(e).__name__}: {e}")
         backend = cfg.get("args", [])
         decode = backend[backend.index("--backend") + 1] if "--backend" in backend[:-1] else "demo"

@@ -28,7 +28,7 @@ from pathlib import Path
 
 HWMON = Path("/sys/class/hwmon")
 TT_CLASS = Path("/sys/class/tenstorrent")
-ENGINE_MARKERS = ("strata-tt-engine", "engine_main.py")        # our engine's command line (tt/engine/); nothing else is ever signalled
+ENGINE_MARKERS = ("strata-tt-engine", "engine_main.py", "/tt-lab ")  # our engine / tt-lab tool command lines; nothing else is ever signalled
 
 
 def _read(path: Path) -> str | None:

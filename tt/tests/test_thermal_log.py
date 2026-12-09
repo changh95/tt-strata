@@ -76,3 +76,4 @@ def test_only_our_engine_is_ever_signalled(monkeypatch):
     monkeypatch.setattr(T.subprocess, "run", lambda *a, **k: R())
     monkeypatch.setattr(T.Path, "glob", lambda self, pat: [Path("/dev/tenstorrent/0")] if str(self) == "/dev/tenstorrent" else [])
     assert T.our_engine_pids() == []                    # this pytest process is ours but not the engine; pid 1 is not ours
+    assert any(m in "/data/build/tt-lab qwen38-bm-run --device" for m in T.ENGINE_MARKERS)
