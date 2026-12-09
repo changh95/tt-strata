@@ -3661,6 +3661,9 @@ void TtQb2Session::open(TtFirmwareBackend backend, const char *sim_path, size_t 
                                                : TtMeshConfig::tiles_per_chip};
     open_tt_firmware_runtime(impl_->runtime, backend, sim_path, impl_->mesh);
     impl_->opened = true;
+    if (impl_->is_silicon) {
+        arm_shard0_reset_on_close();
+    }
     impl_->dvfs_mhz = 0u;
     impl_->host_fmax_supported = true;
     impl_->is_p300_card = false;

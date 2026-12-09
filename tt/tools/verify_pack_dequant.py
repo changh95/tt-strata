@@ -26,7 +26,8 @@ def oracle(type_name: str, raw: bytes, n: int):
         return (((blocks[:, 2:][:, j // 4] >> (2 * (j % 4))) & 3).astype(np.int32) - 1) * d
     from gguf import GGMLQuantizationType as Q
     from gguf import quants as gq
-    qt = {"Q4_0": Q.Q4_0, "Q5_0": Q.Q5_0, "Q8_0": Q.Q8_0, "Q3_K": Q.Q3_K, "Q4_K": Q.Q4_K, "Q5_K": Q.Q5_K, "Q6_K": Q.Q6_K, "IQ4_NL": Q.IQ4_NL, "IQ4_XS": Q.IQ4_XS}.get(type_name)
+    qt = {"Q4_0": Q.Q4_0, "Q5_0": Q.Q5_0, "Q8_0": Q.Q8_0, "Q3_K": Q.Q3_K, "Q4_K": Q.Q4_K, "Q5_K": Q.Q5_K, "Q6_K": Q.Q6_K,
+          "IQ2_XS": Q.IQ2_XS, "IQ3_XXS": Q.IQ3_XXS, "IQ3_S": Q.IQ3_S, "IQ4_NL": Q.IQ4_NL, "IQ4_XS": Q.IQ4_XS}.get(type_name)
     if qt is None:
         return None
     tsize = next(t[2] for t in gh.TYPES.values() if t[0] == type_name)
@@ -51,6 +52,9 @@ def main(argv=None) -> int:
             n = SAMPLE_ELEMENTS - SAMPLE_ELEMENTS % blck
             ours = dequant.read_range(path, h, t, 0, n) if tname in dequant.FUNCS or tname in ("F32", "F16", "BF16") else None
             if ours is None:
+                bad += 1
+                results.append({"file": h["path"], "tensor": t["name"], "type": tname, "error": "unsupported quant type"})
+                print(f"{tname:<7} {t['name']:<36} UNSUPPORTED quant type")
                 continue
             tsize = gh.TYPES[t["type"]][2]
             with open(path, "rb") as f:

@@ -33,6 +33,7 @@ size_t ggml_type_size(int type) { (void) type; return 0; }
 """
 FUNCS = {"Q2_0": "dequantize_row_q2_0", "Q4_0": "dequantize_row_q4_0", "Q5_0": "dequantize_row_q5_0", "Q8_0": "dequantize_row_q8_0",
          "Q3_K": "dequantize_row_q3_K", "Q4_K": "dequantize_row_q4_K", "Q5_K": "dequantize_row_q5_K", "Q6_K": "dequantize_row_q6_K",
+         "IQ2_XS": "dequantize_row_iq2_xs", "IQ3_XXS": "dequantize_row_iq3_xxs", "IQ3_S": "dequantize_row_iq3_s",
          "IQ4_NL": "dequantize_row_iq4_nl", "IQ4_XS": "dequantize_row_iq4_xs"}
 _lib = None
 

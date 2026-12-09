@@ -53,7 +53,7 @@ def test_q2_0_known_values():
 
 
 TYPE_TO_GGUF = {"Q4_0": Q.Q4_0, "Q5_0": Q.Q5_0, "Q8_0": Q.Q8_0, "Q3_K": Q.Q3_K, "Q4_K": Q.Q4_K, "Q5_K": Q.Q5_K, "Q6_K": Q.Q6_K,
-                "IQ4_NL": Q.IQ4_NL, "IQ4_XS": Q.IQ4_XS}
+                "IQ2_XS": Q.IQ2_XS, "IQ3_XXS": Q.IQ3_XXS, "IQ3_S": Q.IQ3_S, "IQ4_NL": Q.IQ4_NL, "IQ4_XS": Q.IQ4_XS}
 
 
 @pytest.mark.parametrize("name", sorted(TYPE_TO_GGUF))
@@ -83,4 +83,4 @@ def test_errors():
     with pytest.raises(ValueError, match="multiple"):
         dequant.dequantize("Q2_0", b"\0" * 18, 60)
     with pytest.raises(ValueError, match="no dequantizer"):
-        dequant.dequantize("IQ2_XS", b"\0" * 74, 256)
+        dequant.dequantize("IQ1_S", b"\0" * 50, 256)
