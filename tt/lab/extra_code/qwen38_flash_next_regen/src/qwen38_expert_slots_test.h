@@ -15,11 +15,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
 
-#include "qwen38_expert_slots_host.h"
+#include "qwen38_host_tier.h"
 
 namespace q38slots_test {
 
@@ -381,6 +382,308 @@ inline void test_dev_tools_refuse() {
     }
 }
 
+inline void test_b2_host_tier_and_miss_encoding() {
+    // 1. q38_slot_of miss preservation (TT_Q38_SLOT_MISS | e) & route log packing
+    {
+        std::vector<uint16_t> row(TT_Q38_SLOT_ROW_ENTRIES, uint16_t(TT_Q38_SLOT_MISS));
+        row[7] = 13u;
+        row[511] = 0u;
+        const uint32_t hit7 = q38_slot_of(row.data(), 7u);
+        const uint32_t miss42 = q38_slot_of(row.data(), 42u);
+        const uint32_t miss510 = q38_slot_of(row.data(), 510u);
+        need(!q38_slot_is_miss(hit7) && q38_slot_index(hit7) == 13u, "resident q38_slot_of");
+        need(q38_slot_is_miss(miss42) && q38_slot_index(miss42) == 42u, "missed q38_slot_of preserves e=42");
+        need(q38_slot_is_miss(miss510) && q38_slot_index(miss510) == 510u, "missed q38_slot_of preserves e=510");
+
+        uint16_t bm_ids[3] = {7u, 42u, 511u};
+        q38_map_slots(bm_ids, 3u, row.data());
+        need(bm_ids[0] == 13u && bm_ids[1] == (TT_Q38_SLOT_MISS | 42u) && bm_ids[2] == 0u,
+             "q38_map_slots preserves miss+eid in uint16_t");
+
+        const uint16_t rl_hit = q38_rlog_pack(511u, 0u, 32u);
+        const uint16_t rl_miss = q38_rlog_pack(123u, 1u, 1u);
+        need(q38_rlog_eid(rl_hit) == 511u && !q38_rlog_miss(rl_hit) && q38_rlog_cnt(rl_hit) == 32u, "rlog hit unpack");
+        need(q38_rlog_eid(rl_miss) == 123u && q38_rlog_miss(rl_miss) && q38_rlog_cnt(rl_miss) == 1u, "rlog miss unpack");
+    }
+
+    // 2. HostExpertLayout + fill_host_expert_quarter byte-exact parity against fill_expert_channel (TP4 & 1-chip)
+    for (uint32_t nc : {4u, 1u}) {
+        const uint32_t E = 8u, blks = 160u / nc, bpc = (blks + 7u) / 8u;
+        const uint32_t dn_raw = (nc == 4u) ? (640u * 9u) : (160u * 9u);
+        const uint32_t dn_sb = (dn_raw + 63u) & ~63u;
+        const SlotLayout lay{E, bpc, dn_sb};
+        const HostExpertLayout hlay{bpc, dn_sb};
+        if (nc == 4u) {
+            need(hlay.exp_stride() == 691200u, "TP4 host_exp_stride == 691,200 B");
+            need(48ull * hlay.layer_bytes(512u) == 16200ull * 1024ull * 1024ull,
+                 "48 backbone layers == exact 16,200 MiB/chip");
+        } else {
+            need(hlay.exp_stride() == 696320u, "1-chip host_exp_stride == 696,320 B");
+        }
+        std::vector<uint8_t> egu(size_t(E) * nc * 20u * SlotLayout::kGuSb);
+        std::vector<uint8_t> edn(size_t(E) * 160u * dn_raw);
+        uint64_t x = 987654321ull + nc;
+        for (auto &b : egu) b = uint8_t(splitmix64(x));
+        for (auto &b : edn) b = uint8_t(splitmix64(x));
+
+        std::vector<uint8_t> hbuf(size_t(hlay.layer_bytes(E)), 0xAAu);
+        std::vector<uint8_t> guc, dnc;
+        for (uint32_t c = 0u; c < nc; ++c) {
+            fill_host_expert_quarter(hlay, E, egu.data(), edn.data(), nc, c, dn_raw, hbuf.data());
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                fill_expert_channel(lay, E, nullptr, egu.data(), edn.data(), nc, c, ch, dn_raw, guc, dnc);
+                for (uint32_t e = 0u; e < E; ++e) {
+                    const uint8_t *eb = hbuf.data() + uint64_t(e) * hlay.exp_stride();
+                    need(std::memcmp(eb + hlay.pair_off(ch), guc.data() + lay.pair_off(e), SlotLayout::kPairBytes) == 0,
+                         "host quarter pair parity");
+                    need(std::memcmp(eb + hlay.half_off(ch), guc.data() + lay.half_off(e), SlotLayout::kHalfBytes) == 0,
+                         "host quarter half parity");
+                    for (uint32_t b_ch = 0u; b_ch < bpc; ++b_ch) {
+                        const uint32_t blk = ch + b_ch * 8u;
+                        need(std::memcmp(eb + hlay.dn_blk_off(ch, b_ch), dnc.data() + lay.dn_off(e, blk), dn_sb) == 0,
+                             "host quarter dn blk parity");
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. ExpertSlotTable::init_per_layer (48 budgeted + layer 48 full 512)
+    {
+        std::vector<uint32_t> per_l(49u, 199u);
+        per_l[48] = 512u;
+        ExpertSlotTable t;
+        t.init_per_layer(49u, 512u, per_l);
+        need(t.n_slots(0u) == 199u && t.n_slots(48u) == 512u && t.n_slots() == 512u, "per-layer n_slots");
+        std::vector<uint16_t> id512(512u);
+        for (uint32_t e = 0u; e < 512u; ++e) id512[e] = uint16_t(e);
+        t.set_layer(48u, id512);
+        need(throws([&] { t.set_layer(0u, id512); }), "layer 0 refuses slot >= 199");
+        std::vector<uint16_t> b0(512u, uint16_t(TT_Q38_SLOT_MISS));
+        for (uint32_t e = 0u; e < 195u; ++e) b0[e] = uint16_t(e);
+        t.set_layer(0u, b0);
+        need(t.free_slots(0u) == 4u && t.free_slots(48u) == 0u, "per-layer free slots");
+        t.validate(0u);
+    }
+
+    // 4. STRP v1 reader + validation + build_budgeted_plan
+    {
+        const std::string p = "_out/test_b2_profile.bin";
+        auto write_strp = [&](const char *magic, uint32_t ver, uint32_t nl, uint32_t ne, uint32_t slots,
+                              const std::vector<std::pair<uint16_t, uint16_t>> &pairs) {
+            std::FILE *f = std::fopen(p.c_str(), "wb");
+            need(f != nullptr, "open temp STRP");
+            const uint32_t hdr[5] = {ver, nl, ne, slots, uint32_t(pairs.size())};
+            std::fwrite(magic, 1, 4, f);
+            std::fwrite(hdr, 4, 5, f);
+            for (const auto &[l, e] : pairs) {
+                uint16_t pair[2] = {l, e};
+                std::fwrite(pair, 2, 2, f);
+            }
+            std::fclose(f);
+        };
+        write_strp("STRP", 1u, 4u, 16u, 64u, {{0u, 15u}, {0u, 14u}, {1u, 10u}, {2u, 3u}, {0u, 15u}});
+        std::vector<std::pair<uint32_t, uint32_t>> ranked;
+        uint32_t pslots = 0u;
+        std::string err;
+        need(read_strp_v1(p, 4u, 16u, ranked, pslots, err) && ranked.size() == 5u && pslots == 64u, "valid STRP v1");
+        HostTierOpts hopts{};
+        hopts.budget_pct = 50u;
+        hopts.spares = 4u;
+        hopts.profile_path = p;
+        const BudgetedPlan bp = build_budgeted_plan(hopts, SlotLayoutOpts{}, 5u, 4u, 16u);
+        need(bp.host_tier && bp.resident_slots == 8u && bp.spares == 4u && bp.used_profile, "budgeted plan 50%");
+        need(bp.n_slots[0] == 12u && bp.n_slots[4] == 16u, "backbone 12 slots, MTP layer 4 full 16");
+        need(bp.layers[0].table[15] == 0u && bp.layers[0].table[14] == 1u && bp.layers[0].table[0] == 2u,
+             "STRP hot experts placed first without duplicate slot");
+        need(bp.layers[4].table[15] == 15u, "MTP layer 100% resident identity");
+
+        // Error cases
+        write_strp("BAD!", 1u, 4u, 16u, 64u, {});
+        need(!read_strp_v1(p, 4u, 16u, ranked, pslots, err), "bad magic refused");
+        write_strp("STRP", 2u, 4u, 16u, 64u, {});
+        need(!read_strp_v1(p, 4u, 16u, ranked, pslots, err), "version != 1 refused");
+        write_strp("STRP", 1u, 48u, 512u, 24576u, {});
+        need(!read_strp_v1(p, 4u, 16u, ranked, pslots, err), "dim mismatch refused");
+        write_strp("STRP", 1u, 4u, 16u, 64u, {{4u, 0u}});
+        need(!read_strp_v1(p, 4u, 16u, ranked, pslots, err), "out-of-range layer refused");
+        std::remove(p.c_str());
+    }
+
+    // 5. Strata LFU-decay policy (adapt_decay_checked, route log, swap selection, free-slot bound, decay, pf hist)
+    {
+        need(adapt_decay_checked(0.7) == 0.7f && adapt_decay_checked(0.0) == 0.0f && adapt_decay_checked(1.0) == 1.0f,
+             "valid adapt_decay kept");
+        need(adapt_decay_checked(-0.1) == 0.7f && adapt_decay_checked(1.1) == 0.7f &&
+                 adapt_decay_checked(std::numeric_limits<double>::quiet_NaN()) == 0.7f,
+             "invalid adapt_decay falls back to 0.7");
+
+        ExpertSlotTable slots;
+        slots.init(2u, 8u, 6u); // 4 resident + 2 spares per layer
+        const uint16_t M = uint16_t(TT_Q38_SLOT_MISS);
+        slots.set_layer(0u, {0, 1, 2, 3, M, M, M, M});
+        slots.set_layer(1u, {0, 1, 2, 3, M, M, M, M});
+
+        HostTierOpts hopts{};
+        hopts.budget_pct = 50u;
+        hopts.spares = 2u;
+        hopts.adapt_every = 4u;
+        hopts.adapt_swaps = 96u;
+        HostExpertTier tier;
+        tier.init(hopts, 2u, 8u, 4u, 2u, 1024u);
+
+        // Build a synthetic 2-layer compact route log: layer 0 misses on experts 4(cnt=5), 5(cnt=3), 6(cnt=1<2.0),
+        // hits on expert 0(cnt=4) and 1(cnt=1), while experts 2 and 3 have 0 usage!
+        std::vector<uint8_t> rlog(2u * TT_Q38_RLOG_STRIDE_SMALL, 0u);
+        auto *l0 = (uint16_t *)rlog.data();
+        l0[0] = 5u; // n_unique
+        l0[1] = 3u; // n_misses
+        l0[2] = q38_rlog_pack(0u, 0u, 4u);
+        l0[3] = q38_rlog_pack(1u, 0u, 1u);
+        l0[4] = q38_rlog_pack(4u, 1u, 5u);
+        l0[5] = q38_rlog_pack(5u, 1u, 3u);
+        l0[6] = q38_rlog_pack(6u, 1u, 1u); // below adapt_min_cand=2.0 -> ignored!
+        auto *l1 = (uint16_t *)(rlog.data() + TT_Q38_RLOG_STRIDE_SMALL);
+        l1[0] = 1u;
+        l1[1] = 1u;
+        l1[2] = q38_rlog_pack(7u, 1u, 4u);
+
+        tier.record_route_log(rlog.data(), TT_Q38_RLOG_STRIDE_SMALL);
+        need(tier.stats().picks_hit == 5u && tier.stats().picks_miss == 13u &&
+                 tier.stats().unique_hit == 2u && tier.stats().unique_miss == 4u,
+             "route log telemetry exact");
+
+        const auto swaps = tier.select_swaps(slots);
+        // Layer 0: 4->3 (gain 5.0), 5->2 (gain 3.0); Layer 1: 7->3 (gain 4.0). Sorted by gain desc: 5.0, 4.0, 3.0!
+        need(swaps.size() == 3u, "expected 3 swaps");
+        need(swaps[0].layer == 0u && swaps[0].in_e == 4u && swaps[0].out_e == 3u && swaps[0].gain == 5.0f, "swap 0");
+        need(swaps[1].layer == 1u && swaps[1].in_e == 7u && swaps[1].out_e == 3u && swaps[1].gain == 4.0f, "swap 1");
+        need(swaps[2].layer == 0u && swaps[2].in_e == 5u && swaps[2].out_e == 2u && swaps[2].gain == 3.0f, "swap 2");
+
+        // Apply swaps through ExpertSlotTable 2-gen publish and confirm spare exhaustion + on_done reclamation.
+        slots.stage();
+        for (const auto &sw : swaps) need(slots.replace(sw.layer, sw.out_e, sw.in_e) >= 0, "replace succeeds");
+        need(slots.free_slots(0u) == 0u && slots.free_slots(1u) == 1u, "spares consumed");
+        slots.publish(10u);
+        need(tier.select_swaps(slots).size() <= 1u, "layer 0 with 0 free slots skipped until on_done");
+        slots.on_done(10u);
+        need(slots.free_slots(0u) == 2u && slots.free_slots(1u) == 2u, "on_done frees old slots");
+
+        // Verify adapt_every cadence and decay.
+        need(!tier.step_adapt_due() && !tier.step_adapt_due() && !tier.step_adapt_due() && tier.step_adapt_due(),
+             "adapt_every == 4 fires on round 4");
+        tier.decay_usage();
+        need(std::fabs(tier.usage()[4] - 3.5f) < 1e-5f && std::fabs(tier.heat()[4] - 5.0) < 1e-5,
+             "decay multiplies usage by 0.7 and accumulates heat");
+
+        // Verify prefill histogram ingestion caps per expert at 64.
+        std::vector<uint16_t> pf_hist(2u * TT_Q38_SLOT_ROW_ENTRIES, 0u);
+        pf_hist[6] = 200u;
+        tier.record_pf_hist(pf_hist.data(), &slots, 64u);
+        need(std::fabs(tier.usage()[6] - (0.7f + 64.0f)) < 1e-4f, "pf_hist capped at 64");
+    }
+
+    // 6. Full 4-chip parallel run_adapt_cycle() simulation (BAR4 writes, verify_swaps, dirty slot rows, gen flip)
+    {
+        struct MockSession {
+            size_t nc = 4u;
+            std::vector<std::vector<std::vector<uint8_t>>> dram; // [c][ch][bytes]
+            size_t num_chips() const { return nc; }
+            void write_dram(size_t r, uint32_t ch, uint64_t offset, const void *data, size_t bytes) {
+                auto &buf = dram.at(r).at(ch);
+                if (offset + bytes > buf.size()) throw std::runtime_error("mock write_dram OOB");
+                std::memcpy(buf.data() + offset, data, bytes);
+            }
+            void read_dram(size_t r, uint32_t ch, uint64_t offset, void *data, size_t bytes) {
+                const auto &buf = dram.at(r).at(ch);
+                if (offset + bytes > buf.size()) throw std::runtime_error("mock read_dram OOB");
+                std::memcpy(data, buf.data() + offset, bytes);
+            }
+        };
+
+        constexpr uint32_t L = 2u, E = 8u, S = 6u;
+        const HostExpertLayout hlay{5u, 5760u};
+        const uint32_t slot_tab_addr = 0x00100000u;
+        const uint32_t slot_gen_stride = L * TT_Q38_SLOT_ROW_BYTES;
+        const uint32_t layer_dram_bytes = S * (SlotLayout::kPairBytes + SlotLayout::kHalfBytes + hlay.dn_ch_bytes());
+
+        MockSession sess;
+        sess.dram.assign(4u, std::vector<std::vector<uint8_t>>(8u, std::vector<uint8_t>(0x00300000u, 0u)));
+        std::vector<LayerDramAddrs> laddrs(L);
+        for (uint32_t l = 0u; l < L; ++l) {
+            const uint32_t base = 0x00110000u + l * layer_dram_bytes;
+            laddrs[l] = {base, base + S * SlotLayout::kPairBytes,
+                         base + S * (SlotLayout::kPairBytes + SlotLayout::kHalfBytes)};
+        }
+
+        // Fill deterministic distinct host arenas for 4 chips.
+        std::vector<std::vector<uint8_t>> arena_mem(4u, std::vector<uint8_t>(size_t(L * hlay.layer_bytes(E))));
+        std::vector<PinnedHostArena> arenas(4u);
+        uint64_t rng = 0xBEEF1234ull;
+        for (size_t c = 0u; c < 4u; ++c) {
+            for (size_t i = 0u; i < arena_mem[c].size(); i += 64u) {
+                const uint64_t v = splitmix64(rng);
+                std::memcpy(arena_mem[c].data() + i, &v, 8u);
+            }
+            arenas[c].chip_r = c;
+            arenas[c].va = arena_mem[c].data();
+            arenas[c].requested_bytes = arena_mem[c].size();
+            arenas[c].mapped_bytes = arena_mem[c].size();
+        }
+
+        ExpertSlotTable slots;
+        slots.init(L, E, S);
+        const uint16_t M = uint16_t(TT_Q38_SLOT_MISS);
+        slots.set_layer(0u, {0, 1, 2, 3, M, M, M, M});
+        slots.set_layer(1u, {0, 1, 2, 3, M, M, M, M});
+
+        HostTierOpts hopts{};
+        hopts.budget_pct = 50u;
+        hopts.spares = 2u;
+        hopts.adapt_every = 1u;
+        hopts.adapt_swaps = 8u;
+        hopts.verify_swaps = true;
+        HostExpertTier tier;
+        tier.init(hopts, L, E, 4u, 2u, 4ull * arena_mem[0].size());
+        tier.start_workers(4u);
+
+        std::vector<uint8_t> rlog(L * TT_Q38_RLOG_STRIDE_SMALL, 0u);
+        auto *l0 = (uint16_t *)rlog.data();
+        l0[0] = 1u;
+        l0[1] = 1u;
+        l0[2] = q38_rlog_pack(5u, 1u, 6u); // hot miss e=5 on layer 0 -> replaces e=3 into spare slot 4
+        tier.record_route_log(rlog.data(), TT_Q38_RLOG_STRIDE_SMALL);
+
+        uint32_t new_gen = 0u;
+        const uint32_t nsw = tier.run_adapt_cycle(sess, slots, hlay, arenas, laddrs, slot_tab_addr, slot_gen_stride,
+                                                  42u, new_gen);
+        need(nsw == 1u && new_gen == 1u && slots.active_gen() == 1u, "run_adapt_cycle published 1 swap on gen 1");
+        need(slots.slot_of(0u, 5u) == 4 && slots.slot_of(0u, 3u) == -1, "slot table updated");
+        need(tier.stats().swaps_total == 1u && tier.stats().verify_checks == 1u * 4u * 8u * 3u, "verify_swaps counted");
+        // Verify DRAM bytes on all 4 chips x 8 channels match arena expert 5 and DRAM ch 0 gen 1 slot row matches!
+        for (size_t c = 0u; c < 4u; ++c) {
+            const uint8_t *eb = arenas[c].va + uint64_t(5u) * hlay.exp_stride();
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                need(std::memcmp(sess.dram[c][ch].data() + laddrs[0].gu_addr + 4ull * SlotLayout::kPairBytes,
+                                 eb + hlay.pair_off(ch), SlotLayout::kPairBytes) == 0,
+                     "mock swapped pair bytes");
+                need(std::memcmp(sess.dram[c][ch].data() + laddrs[0].half_addr + 4ull * SlotLayout::kHalfBytes,
+                                 eb + hlay.half_off(ch), SlotLayout::kHalfBytes) == 0,
+                     "mock swapped half bytes");
+                need(std::memcmp(sess.dram[c][ch].data() + laddrs[0].dn_addr + 4ull * hlay.dn_ch_bytes(),
+                                 eb + hlay.dn_ch_off(ch), hlay.dn_ch_bytes()) == 0,
+                     "mock swapped dn bytes");
+            }
+            const auto *gen1_row0 =
+                (const uint16_t *)(sess.dram[c][0].data() + slot_tab_addr + slot_gen_stride);
+            need(gen1_row0[5] == 4u && gen1_row0[3] == TT_Q38_SLOT_MISS, "mock DRAM gen 1 slot row");
+        }
+        slots.on_done(42u);
+        need(slots.free_slots(0u) == 2u, "on_done reclaimed old slot 3");
+        tier.stop_workers();
+    }
+}
+
 inline void run_all() {
     test_layout_parse_and_maps();
     test_table_manager();
@@ -388,7 +691,8 @@ inline void run_all() {
     test_simulated_permuted_upload();
     test_lookups();
     test_dev_tools_refuse();
-    std::printf("expert slots: layout, table manager, offsets, permuted upload, lookups, dev-tool refusal: pass\n");
+    test_b2_host_tier_and_miss_encoding();
+    std::printf("expert slots: layout, table manager, offsets, permuted upload, lookups, dev-tool refusal, b2 host tier: pass\n");
 }
 
 } // namespace q38slots_test

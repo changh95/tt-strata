@@ -1,10 +1,10 @@
 // SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-// Expert slot tables (Strata milestone Q-L B1): every routed-expert weight address uses the expert's slot, not its id.
+// Expert slot tables (Strata milestone Q-L B1/B2): every routed-expert weight address uses the expert's slot, not its id.
 // - One row per model layer (49, the MTP layer included) and per generation (2): a uint16 per expert id, TT_Q38_SLOT_ROW_BYTES a row.
-// - Entry: bits 0-13 the slot in the layer's expert region; TT_Q38_SLOT_MISS: the expert is not resident (B2 serves misses;
-//   B1 never writes one); TT_Q38_SLOT_STAGED: reserved for B2.
+// - Entry: bits 0-13 the slot in the layer's expert region; TT_Q38_SLOT_MISS: the expert is not resident in GDDR6 and is pulled
+//   directly from the chip's pinned host-RAM arena (Q-L B2); TT_Q38_SLOT_STAGED: reserved.
 // - The rows live in DRAM channel 0, the same bytes on every chip. A layer descriptor holds generation 0's row
 //   (`moe_slot_tab_addr`, 0 = no table: slot = expert id) and the distance to generation 1's (`moe_slot_gen_stride`); each command
 //   names the generation (`expert_gen`), so one command reads one consistent table.
@@ -20,17 +20,50 @@
 #define TT_Q38_SLOT_STAGED 0x4000u
 #define TT_Q38_SLOT_MISS 0x8000u
 
+// Per-layer compact routing log exported by Chip 0 Root to DRAM ch 0 for LFU-decay host tier updates (Q-L B2):
+//   Header (4 B): uint16_t n_unique, uint16_t n_misses
+//   Entries ([n_unique] uint16_t): (cnt << 10) | (was_miss << 9) | orig_eid
+//     bits 0..8  : orig_eid in [0..511]
+//     bit  9     : was_miss (1 if slot_row[orig_eid] & TT_Q38_SLOT_MISS)
+//     bits 10..15: route count in [1..32] (decode always 1)
+#define TT_Q38_RLOG_LAYERS 48u
+#define TT_Q38_RLOG_STRIDE_SMALL 128u // rows <= 5: 4 + 50*2 = 104 B <= 128 B (6,144 B total)
+#define TT_Q38_RLOG_STRIDE_LARGE 640u // rows <= 32: 4 + 318*2 = 640 B (30,720 B total)
+#define TT_Q38_RLOG_TOTAL_BYTES (TT_Q38_RLOG_LAYERS * TT_Q38_RLOG_STRIDE_LARGE)
+#define TT_Q38_PF_HIST_BYTES (TT_Q38_RLOG_LAYERS * 1024u)
+
+static inline uint16_t q38_rlog_pack(uint32_t eid, uint32_t was_miss, uint32_t cnt) {
+    const uint32_t c = (cnt > 63u) ? 63u : cnt;
+    return uint16_t((c << 10) | ((was_miss & 1u) << 9) | (eid & 0x1FFu));
+}
+
+static inline uint32_t q38_rlog_eid(uint16_t entry) { return uint32_t(entry) & 0x1FFu; }
+static inline bool q38_rlog_miss(uint16_t entry) { return (uint32_t(entry) & 0x200u) != 0u; }
+static inline uint32_t q38_rlog_cnt(uint16_t entry) { return uint32_t(entry) >> 10; }
+
 // DRAM address of the row a command reads (0 when the layer has no table).
 static inline uint32_t q38_slot_row_addr(uint32_t tab_addr, uint32_t gen_stride, uint32_t gen) {
     return (tab_addr == 0u) ? 0u : (tab_addr + (gen & 1u) * gen_stride);
 }
 
-// The weight slot of expert `e` (B1: every expert is resident, so the miss bit is never set).
+// Encoded weight slot of expert `e`:
+// - Resident (row[e] bit 15 == 0): bits 0..13 = DRAM slot.
+// - Missed (row[e] & TT_Q38_SLOT_MISS): returns (TT_Q38_SLOT_MISS | e) so every firmware consumer
+//   recovers both miss status (bit 15) and raw expert id `e` (bits 0..13) with 0 extra bytes.
 static inline uint32_t q38_slot_of(const uint16_t *row, uint32_t e) {
-    return uint32_t(row[e]) & TT_Q38_SLOT_MASK;
+    const uint32_t v = uint32_t(row[e]);
+    return (v & TT_Q38_SLOT_MISS) ? (TT_Q38_SLOT_MISS | e) : (v & TT_Q38_SLOT_MASK);
 }
 
-// Map n expert ids to their slots in place (decode routes: uint32_t; batch union: uint16_t).
+static inline bool q38_slot_is_miss(uint32_t encoded) {
+    return (encoded & TT_Q38_SLOT_MISS) != 0u;
+}
+
+static inline uint32_t q38_slot_index(uint32_t encoded) {
+    return encoded & TT_Q38_SLOT_MASK;
+}
+
+// Map n expert ids to their encoded slots in place (decode routes: uint32_t; batch union: uint16_t).
 template <typename T> static inline void q38_map_slots(T *ids, uint32_t n, const uint16_t *row) {
     for (uint32_t i = 0u; i < n; ++i) {
         ids[i] = T(q38_slot_of(row, uint32_t(ids[i])));

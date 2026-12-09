@@ -22,6 +22,20 @@ struct TtQb2ChipGrid {
     uint32_t eth_coords[4]{};     // 4 local ERISC1 coords (CW0, CW1, CCW0, CCW1) when num_chips == 4
 };
 
+// One chip's 2 MiB-aligned anonymous host-RAM arena pinned read-only for Blackhole PCIe device pulls (Q-L B2).
+// Never backed by a file mapping (docs/incidents/2026-12-02.md).
+struct PinnedHostArena {
+    size_t chip_r = 0;           // Ring-ordered chip index in [0 .. num_chips-1]
+    uint8_t *va = nullptr;       // 2 MiB-aligned anonymous mapping
+    size_t requested_bytes = 0;  // Caller-requested size
+    size_t mapped_bytes = 0;     // 2 MiB-aligned size passed to mmap / PIN_PAGES / UNPIN_PAGES / munmap
+    uint64_t iova = 0;           // Direct 58-bit PCIe NoC address (low window; 0 on sim or before pin)
+    long thp_kib = -1;           // Diagnostic AnonHugePages from /proc/self/smaps at pin time
+    double pin_ms = 0.0;         // TENSTORRENT_IOCTL_PIN_PAGES wall time
+    bool pinned = false;
+    bool sealed_ro = false;      // True after seal_host_ro() applies mprotect(PROT_READ)
+};
+
 class TtQb2Session {
   public:
     TtQb2Session();
@@ -85,6 +99,18 @@ class TtQb2Session {
 
     void write_dram(size_t r, uint32_t ch, uint64_t offset, const void *data, size_t bytes);
     void read_dram(size_t r, uint32_t ch, uint64_t offset, void *data, size_t bytes);
+
+    // Pinned host-RAM expert tier API (Q-L B2): anonymous 2 MiB-aligned MADV_HUGEPAGE + MADV_DONTFORK memory,
+    // pinned read-only into the 58-bit direct PCIe window with MemAvailable >= total + 64 GiB guard.
+    // Two-step load flow: alloc_host_arena() -> populate weights -> pin_host_arena_ro() -> optional seal_host_ro().
+    // One-step convenience flow: pin_host_ro(bytes) allocates, pre-dirties, and pins all chips atomically.
+    PinnedHostArena alloc_host_arena(size_t r, size_t bytes, size_t total_reserve_bytes = 0u);
+    void pin_host_arena_ro(PinnedHostArena &arena, bool zero_fill = false);
+    std::vector<PinnedHostArena> pin_host_ro(size_t bytes);
+    void seal_host_ro(PinnedHostArena &arena);
+    void unpin_host_ro(PinnedHostArena &arena);
+    void unpin_host_ro(std::vector<PinnedHostArena> &arenas);
+    static uint64_t mem_available_kib();
 
     // Advance simulator clock (no-op on silicon).
     void sim_clock(uint32_t cycles);

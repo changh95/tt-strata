@@ -41,8 +41,75 @@ struct SlotLayout {
     uint64_t dn_off(uint32_t s, uint32_t b) const { return (uint64_t(s) * bpc + (b >> 3)) * dn_sb; }
 };
 
+// Pack one expert `e`'s pieces for chip `c`, DRAM channel `ch` directly into caller buffers:
+//   dst_pair: 46,080 B (gate strip c*10+ch || up strip c*10+ch)
+//   dst_half: 11,520 B (half-K piece of strip 8+(ch>>2), gate/up by ch&2, lo/hi by ch&1)
+//   dst_dn  : bpc * dn_sb bytes (down blocks b = ch, ch+8, ..., ch+(bpc-1)*8, padded to dn_sb if dn_sb > dn_raw)
+inline void pack_expert_channel_piece(const SlotLayout &lay, const uint8_t *egu, const uint8_t *edn, uint32_t nc,
+                                      uint32_t c, uint32_t ch, uint32_t dn_raw, uint32_t e, uint8_t *dst_pair,
+                                      uint8_t *dst_half, uint8_t *dst_dn) {
+    constexpr uint32_t kGuSb = SlotLayout::kGuSb;
+    const uint32_t src_es = nc * 20u, src_h = nc * 10u, blks = 160u / nc;
+    const uint32_t s_h = 8u + (ch >> 2), up_o = (ch & 2u) ? src_h : 0u;
+    std::memcpy(dst_pair, egu + (size_t(e) * src_es + c * 10u + ch) * kGuSb, kGuSb);
+    std::memcpy(dst_pair + kGuSb, egu + (size_t(e) * src_es + src_h + c * 10u + ch) * kGuSb, kGuSb);
+    const uint8_t *hs = egu + (size_t(e) * src_es + up_o + c * 10u + s_h) * kGuSb;
+    if ((ch & 1u) == 0u) {
+        std::memcpy(dst_half, hs, 1280u);
+        std::memcpy(dst_half + 1280u, hs + 2048u, 10240u);
+    } else {
+        std::memcpy(dst_half, hs + 1280u, 768u);
+        std::memcpy(dst_half + 768u, hs + 18432u, 512u);
+        std::memcpy(dst_half + 1280u, hs + 12288u, 6144u);
+        std::memcpy(dst_half + 7424u, hs + 18944u, 4096u);
+    }
+    if (lay.dn_sb > dn_raw) {
+        std::memset(dst_dn, 0, size_t(lay.bpc) * lay.dn_sb);
+    }
+    for (uint32_t b = ch; b < blks; b += 8u) {
+        std::memcpy(dst_dn + size_t(b >> 3) * lay.dn_sb, edn + (size_t(e) * 160u + c * blks + b) * dn_raw, dn_raw);
+    }
+}
+
+// Expert-major pinned host-RAM layout for one chip's expert quarter (Q-L B2):
+//   [e_base + 0       .. +368,639]: gu_pair[ch = 0..7] (46,080 B each)
+//   [e_base + 368,640 .. +460,799]: gu_half[ch = 0..7] (11,520 B each)
+//   [e_base + 460,800 .. +stride ): dn_blk[ch = 0..7][b_ch = 0..bpc-1] (dn_sb each)
+// Exact 64 B alignment on every region: TP4 stride = 691,200 B (10,800 x 64 B); 1-chip stride = 696,320 B.
+struct HostExpertLayout {
+    static constexpr uint32_t kGuPairOff = 0u;
+    static constexpr uint32_t kGuHalfOff = 8u * SlotLayout::kPairBytes;                        // 368,640 B
+    static constexpr uint32_t kDnOff = kGuHalfOff + 8u * SlotLayout::kHalfBytes;               // 460,800 B
+    uint32_t bpc = 5u;
+    uint32_t dn_sb = 5760u;
+
+    uint32_t dn_ch_bytes() const { return bpc * dn_sb; }
+    uint32_t exp_stride() const { return kDnOff + 8u * dn_ch_bytes(); }
+    uint64_t layer_bytes(uint32_t n_experts) const { return uint64_t(n_experts) * exp_stride(); }
+    uint64_t pair_off(uint32_t ch) const { return kGuPairOff + uint64_t(ch) * SlotLayout::kPairBytes; }
+    uint64_t half_off(uint32_t ch) const { return kGuHalfOff + uint64_t(ch) * SlotLayout::kHalfBytes; }
+    uint64_t dn_ch_off(uint32_t ch) const { return kDnOff + uint64_t(ch) * dn_ch_bytes(); }
+    uint64_t dn_blk_off(uint32_t ch, uint32_t b_ch) const {
+        return kDnOff + (uint64_t(ch) * bpc + b_ch) * dn_sb;
+    }
+};
+
+// Fill one layer's expert-major host arena slice for chip `c` (`dst_layer` has `hlay.layer_bytes(n_experts)` bytes).
+inline void fill_host_expert_quarter(const HostExpertLayout &hlay, uint32_t n_experts, const uint8_t *egu,
+                                     const uint8_t *edn, uint32_t nc, uint32_t c, uint32_t dn_raw, uint8_t *dst_layer) {
+    const SlotLayout lay{n_experts, hlay.bpc, hlay.dn_sb};
+    const uint64_t stride = hlay.exp_stride();
+    for (uint32_t e = 0u; e < n_experts; ++e) {
+        uint8_t *eb = dst_layer + uint64_t(e) * stride;
+        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+            pack_expert_channel_piece(lay, egu, edn, nc, c, ch, dn_raw, e, eb + hlay.pair_off(ch),
+                                      eb + hlay.half_off(ch), eb + hlay.dn_ch_off(ch));
+        }
+    }
+}
+
 // One chip's and one DRAM channel's expert region as the serving upload writes it (upload_uni_moe): expert e's pieces at slot
-// placement[e] (nullptr: e); slots no expert uses stay zero. Sources, tt-lab's .ttq BFP4 tensors:
+// placement[e] (nullptr: e; TT_Q38_SLOT_MISS: skipped); slots no expert uses stay zero. Sources, tt-lab's .ttq BFP4 tensors:
 //   egu [E][2][nc x 10 strips of kGuSb]: gate then up, chip c's ten K=2560 strips at c x 10
 //   edn [E][160 blocks of dn_raw bytes]: chip c's blocks at c x (160 / nc)
 // Channel ch gets: the pair (gate strip c x 10 + ch, up strip c x 10 + ch) for ch < 8; the half-K piece of strip 8 + (ch >> 2) of
@@ -50,30 +117,15 @@ struct SlotLayout {
 inline void fill_expert_channel(const SlotLayout &lay, uint32_t n_experts, const uint16_t *placement, const uint8_t *egu,
                                 const uint8_t *edn, uint32_t nc, uint32_t c, uint32_t ch, uint32_t dn_raw,
                                 std::vector<uint8_t> &guc, std::vector<uint8_t> &dnc) {
-    constexpr uint32_t kGuSb = SlotLayout::kGuSb;
-    const uint32_t src_es = nc * 20u, src_h = nc * 10u, blks = 160u / nc;
-    const uint32_t s_h = 8u + (ch >> 2), up_o = (ch & 2u) ? src_h : 0u;
     guc.assign(size_t(lay.gu_region_bytes()), 0u);
     dnc.assign(size_t(lay.dn_region_bytes()), 0u);
     for (uint32_t e = 0u; e < n_experts; ++e) {
-        const uint32_t s = placement ? uint32_t(placement[e]) : e;
+        const uint32_t raw = placement ? uint32_t(placement[e]) : e;
+        if (raw & TT_Q38_SLOT_MISS) continue;
+        const uint32_t s = raw & TT_Q38_SLOT_MASK;
         if (s >= lay.n_slots) throw std::runtime_error("fill_expert_channel: slot out of range");
-        uint8_t *dst = guc.data() + lay.pair_off(s);
-        std::memcpy(dst, egu + (size_t(e) * src_es + c * 10u + ch) * kGuSb, kGuSb);
-        std::memcpy(dst + kGuSb, egu + (size_t(e) * src_es + src_h + c * 10u + ch) * kGuSb, kGuSb);
-        const uint8_t *hs = egu + (size_t(e) * src_es + up_o + c * 10u + s_h) * kGuSb;
-        uint8_t *hd = guc.data() + lay.half_off(s);
-        if ((ch & 1u) == 0u) {
-            std::memcpy(hd, hs, 1280u);
-            std::memcpy(hd + 1280u, hs + 2048u, 10240u);
-        } else {
-            std::memcpy(hd, hs + 1280u, 768u);
-            std::memcpy(hd + 768u, hs + 18432u, 512u);
-            std::memcpy(hd + 1280u, hs + 12288u, 6144u);
-            std::memcpy(hd + 7424u, hs + 18944u, 4096u);
-        }
-        for (uint32_t b = ch; b < blks; b += 8u)
-            std::memcpy(dnc.data() + lay.dn_off(s, b), edn + (size_t(e) * 160u + c * blks + b) * dn_raw, dn_raw);
+        pack_expert_channel_piece(lay, egu, edn, nc, c, ch, dn_raw, e, guc.data() + lay.pair_off(s),
+                                  guc.data() + lay.half_off(s), dnc.data() + lay.dn_off(s, ch));
     }
 }
 
@@ -219,12 +271,27 @@ inline void require_identity_experts(const char *who, uint32_t moe_slot_tab_addr
 class ExpertSlotTable {
 public:
     void init(uint32_t n_layers, uint32_t n_experts, uint32_t n_slots) {
-        if (n_experts == 0u || n_experts > TT_Q38_SLOT_ROW_ENTRIES || n_slots == 0u || n_slots > TT_Q38_SLOT_MASK + 1u) {
+        std::vector<uint32_t> per_layer(n_layers, n_slots);
+        init_per_layer(n_layers, n_experts, per_layer);
+    }
+
+    // Per-layer slot counts (Q-L B2: e.g. 48 backbone layers with resident+spares slots, MTP layer 48 with 512 slots).
+    void init_per_layer(uint32_t n_layers, uint32_t n_experts, const std::vector<uint32_t> &n_slots_per_layer) {
+        if (n_layers == 0u || n_slots_per_layer.size() != n_layers || n_experts == 0u ||
+            n_experts > TT_Q38_SLOT_ROW_ENTRIES) {
             throw std::runtime_error("ExpertSlotTable: bad sizes");
+        }
+        uint32_t max_s = 0u;
+        for (uint32_t s : n_slots_per_layer) {
+            if (s == 0u || s > TT_Q38_SLOT_MASK + 1u) {
+                throw std::runtime_error("ExpertSlotTable: bad sizes");
+            }
+            max_s = std::max(max_s, s);
         }
         L_ = n_layers;
         E_ = n_experts;
-        S_ = n_slots;
+        S_ = max_s;
+        layer_slots_ = n_slots_per_layer;
         active_ = 0u;
         staged_ = false;
         for (auto &g : rows_) g.assign(size_t(L_) * TT_Q38_SLOT_ROW_ENTRIES, uint16_t(TT_Q38_SLOT_MISS));
@@ -236,6 +303,7 @@ public:
     uint32_t n_layers() const { return L_; }
     uint32_t n_experts() const { return E_; }
     uint32_t n_slots() const { return S_; }
+    uint32_t n_slots(uint32_t layer) const { return layer_slots_.at(layer); }
     uint32_t active_gen() const { return active_; }
     bool staged() const { return staged_; }
 
@@ -250,21 +318,25 @@ public:
         return (v & TT_Q38_SLOT_MISS) ? -1 : int32_t(v & TT_Q38_SLOT_MASK);
     }
     uint32_t free_slots(uint32_t layer) const {
+        const uint32_t lim = layer_slots_[layer];
         uint32_t n = 0u;
-        for (uint32_t s = 0u; s < S_; ++s) n += (state_[size_t(layer) * S_ + s] == kFree) ? 1u : 0u;
+        for (uint32_t s = 0u; s < lim; ++s) n += (state_[size_t(layer) * S_ + s] == kFree) ? 1u : 0u;
         return n;
     }
-    bool slot_is_free(uint32_t layer, uint32_t s) const { return state_[size_t(layer) * S_ + s] == kFree; }
+    bool slot_is_free(uint32_t layer, uint32_t s) const {
+        return s < layer_slots_[layer] && state_[size_t(layer) * S_ + s] == kFree;
+    }
 
     // A load-time layout: both generations name slot table[e] for every expert of the layer (TT_Q38_SLOT_MISS: not resident).
     // Throws on a repeated or out-of-range slot.
     void set_layer(uint32_t layer, const std::vector<uint16_t> &table) {
         if (layer >= L_ || table.size() != E_ || staged_) throw std::runtime_error("ExpertSlotTable::set_layer: bad call");
+        const uint32_t lim = layer_slots_[layer];
         for (uint32_t s = 0u; s < S_; ++s) state_[size_t(layer) * S_ + s] = kFree;
         for (uint32_t e = 0u; e < E_; ++e) {
             if (table[e] == TT_Q38_SLOT_MISS) continue;
             const uint32_t s = table[e];
-            if (s >= S_ || state_[size_t(layer) * S_ + s] != kFree) {
+            if (s >= lim || state_[size_t(layer) * S_ + s] != kFree) {
                 throw std::runtime_error("ExpertSlotTable::set_layer: layer " + std::to_string(layer) + " names slot " +
                                          std::to_string(s) + " twice or out of range");
             }
@@ -352,16 +424,17 @@ public:
     }
     size_t pending_frees() const { return pending_.size(); }
 
-    // Every resident entry names a slot below n_slots, at most once a row; entries past the expert count are misses.
+    // Every resident entry names a slot below layer_slots_[l], at most once a row; entries past the expert count are misses.
     void validate(uint32_t gen) const {
         std::vector<uint8_t> seen(S_);
         for (uint32_t l = 0u; l < L_; ++l) {
-            std::fill(seen.begin(), seen.end(), 0u);
+            const uint32_t lim = layer_slots_[l];
+            std::fill(seen.begin(), seen.begin() + ptrdiff_t(lim), 0u);
             const uint16_t *r = row(gen, l);
             for (uint32_t e = 0u; e < TT_Q38_SLOT_ROW_ENTRIES; ++e) {
                 if (r[e] & TT_Q38_SLOT_MISS) continue;
                 const uint32_t s = r[e] & TT_Q38_SLOT_MASK;
-                if (e >= E_ || (r[e] & TT_Q38_SLOT_STAGED) || s >= S_ || seen[s]) {
+                if (e >= E_ || (r[e] & TT_Q38_SLOT_STAGED) || s >= lim || seen[s]) {
                     throw std::runtime_error("ExpertSlotTable: generation " + std::to_string(gen) + " layer " +
                                              std::to_string(l) + " expert " + std::to_string(e) + " has a bad entry");
                 }
@@ -382,7 +455,8 @@ private:
         if (!staged_) throw std::runtime_error(std::string("ExpertSlotTable::") + what + ": call stage() first");
     }
     int32_t take_free(uint32_t layer) {
-        for (uint32_t s = 0u; s < S_; ++s) {
+        const uint32_t lim = layer_slots_[layer];
+        for (uint32_t s = 0u; s < lim; ++s) {
             uint8_t &st = state_[size_t(layer) * S_ + s];
             if (st == kFree) {
                 st = kUsed;
@@ -394,6 +468,7 @@ private:
 
     uint32_t L_ = 0u, E_ = 0u, S_ = 0u, active_ = 0u;
     bool staged_ = false;
+    std::vector<uint32_t> layer_slots_;
     std::vector<uint16_t> rows_[2];
     std::vector<uint8_t> state_;
     std::vector<Release> pending_, releases_;

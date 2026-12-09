@@ -34,6 +34,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -3626,6 +3627,13 @@ bool run_qb2_mm_bench(TtFirmwareBackend backend, const char *sim_path, size_t ch
 // ============================================================================
 
 struct TtQb2Session::Impl {
+    struct ActiveHostPin {
+        uint32_t chip_id = 0u;
+        uint8_t *va = nullptr;
+        size_t mapped_bytes = 0u;
+        bool pinned = false;
+    };
+
     bool opened = false;
     bool is_silicon = false;
     bool erisc_running = false;
@@ -3638,6 +3646,8 @@ struct TtQb2Session::Impl {
     TtFirmwareRuntime runtime{};
     Qb2EthRing ring{};
     std::vector<TtQb2ChipGrid> grids;
+    std::mutex pin_mu;
+    std::vector<ActiveHostPin> active_pins;
 };
 
 TtQb2Session::TtQb2Session() : impl_(std::make_unique<Impl>()) {}
@@ -3739,6 +3749,39 @@ void TtQb2Session::close() {
     try {
         hold_all_brisc();
     } catch (...) {
+    }
+    // Unpin any remaining host arenas AFTER holding all BRISC cores + 10 ms PCIe read drain, BEFORE closing fds.
+    {
+        std::vector<Impl::ActiveHostPin> pins;
+        {
+            std::lock_guard<std::mutex> lk(impl_->pin_mu);
+            pins.swap(impl_->active_pins);
+        }
+        bool any_pinned = false;
+        for (const auto &p : pins) {
+            if (p.pinned) {
+                any_pinned = true;
+                break;
+            }
+        }
+        if (any_pinned) {
+            usleep(10000);
+        }
+        for (const auto &p : pins) {
+            if (p.pinned && impl_->is_silicon && p.chip_id < impl_->runtime.chip_count &&
+                impl_->runtime.devices[p.chip_id].fd >= 0) {
+                tenstorrent_unpin_pages unpin{};
+                unpin.in.virtual_address = uint64_t(uintptr_t(p.va));
+                unpin.in.size = p.mapped_bytes;
+                if (ioctl(impl_->runtime.devices[p.chip_id].fd, TENSTORRENT_IOCTL_UNPIN_PAGES, &unpin) != 0) {
+                    std::fprintf(stderr, "TtQb2Session::close: UNPIN_PAGES chip %u failed: %s\n", p.chip_id,
+                                 std::strerror(errno));
+                }
+            }
+            if (p.va && p.mapped_bytes > 0u) {
+                munmap(p.va, p.mapped_bytes);
+            }
+        }
     }
     try {
         close_tt_firmware_runtime(impl_->runtime);
@@ -4203,6 +4246,291 @@ void TtQb2Session::read_dram(size_t r, uint32_t ch, uint64_t offset, void *data,
         impl_->runtime.api.pci_mem_rd_bytes(dram_addr(channel, offset + copied), (std::byte *)data + copied, chunk);
         copied += chunk;
     }
+}
+
+namespace {
+
+constexpr size_t qb2_host_pin_align = 2ull << 20;
+constexpr uint64_t qb2_host_pin_headroom_bytes = 64ull << 30;
+
+uint64_t qb2_meminfo_kib(const char *key) {
+    std::FILE *f = std::fopen("/proc/meminfo", "r");
+    if (!f) {
+        throw std::runtime_error("TtQb2Session: cannot read /proc/meminfo");
+    }
+    char line[256];
+    uint64_t kib = 0u;
+    bool found = false;
+    const size_t n = std::strlen(key);
+    while (std::fgets(line, sizeof(line), f)) {
+        if (std::strncmp(line, key, n) == 0 && line[n] == ':') {
+            kib = std::strtoull(line + n + 1, nullptr, 10);
+            found = true;
+            break;
+        }
+    }
+    std::fclose(f);
+    if (!found) {
+        throw std::runtime_error(std::string("TtQb2Session: no ") + key + " in /proc/meminfo");
+    }
+    return kib;
+}
+
+long qb2_smaps_thp_kib(const void *va) {
+    std::FILE *f = std::fopen("/proc/self/smaps", "r");
+    if (!f) {
+        return -1;
+    }
+    char line[512];
+    bool inside = false;
+    long kib = -1;
+    while (std::fgets(line, sizeof(line), f)) {
+        unsigned long lo = 0, hi = 0;
+        if (std::sscanf(line, "%lx-%lx ", &lo, &hi) == 2) {
+            inside = uintptr_t(va) >= lo && uintptr_t(va) < hi;
+        } else if (inside && std::strncmp(line, "AnonHugePages:", 14) == 0) {
+            kib = std::atol(line + 14);
+            break;
+        }
+    }
+    std::fclose(f);
+    return kib;
+}
+
+uint8_t *qb2_alloc_aligned_2m(size_t mapped_bytes) {
+    const size_t raw_bytes = mapped_bytes + qb2_host_pin_align;
+    void *raw = mmap(nullptr, raw_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        throw std::runtime_error("TtQb2Session: mmap(" + std::to_string(mapped_bytes >> 20) +
+                                 " MiB) failed: " + std::strerror(errno));
+    }
+    const uintptr_t lo = uintptr_t(raw);
+    const uintptr_t base = (lo + qb2_host_pin_align - 1u) & ~uintptr_t(qb2_host_pin_align - 1u);
+    if (base > lo) {
+        munmap(raw, base - lo);
+    }
+    if (base + mapped_bytes < lo + raw_bytes) {
+        munmap((void *)(base + mapped_bytes), lo + raw_bytes - base - mapped_bytes);
+    }
+    auto *va = (uint8_t *)base;
+    (void)madvise(va, mapped_bytes, MADV_HUGEPAGE);
+    if (madvise(va, mapped_bytes, MADV_DONTFORK) != 0) {
+        const int err = errno;
+        munmap(va, mapped_bytes);
+        throw std::runtime_error("TtQb2Session: madvise(MADV_DONTFORK) failed: " + std::string(std::strerror(err)));
+    }
+    return va;
+}
+
+} // namespace
+
+uint64_t TtQb2Session::mem_available_kib() {
+    return qb2_meminfo_kib("MemAvailable");
+}
+
+PinnedHostArena TtQb2Session::alloc_host_arena(size_t r, size_t bytes, size_t total_reserve_bytes) {
+    if (!impl_ || !impl_->opened) {
+        throw std::runtime_error("TtQb2Session::alloc_host_arena: session is not open");
+    }
+    if (bytes == 0u) {
+        throw std::runtime_error("TtQb2Session::alloc_host_arena: bytes must be non-zero");
+    }
+    const uint32_t chip_id = impl_->grids.at(r).chip_id;
+    const size_t mapped_bytes = (bytes + qb2_host_pin_align - 1u) & ~(qb2_host_pin_align - 1u);
+    const uint64_t reserve_bytes = std::max<uint64_t>(uint64_t(mapped_bytes), uint64_t(total_reserve_bytes));
+    if (impl_->is_silicon) {
+        const uint64_t avail_bytes = qb2_meminfo_kib("MemAvailable") << 10;
+        if (avail_bytes < reserve_bytes + qb2_host_pin_headroom_bytes) {
+            throw std::runtime_error("TtQb2Session::alloc_host_arena: MemAvailable (" +
+                                     std::to_string(avail_bytes >> 30) + " GiB) below need + 64 GiB (" +
+                                     std::to_string((reserve_bytes + qb2_host_pin_headroom_bytes) >> 30) + " GiB)");
+        }
+    }
+    PinnedHostArena arena{};
+    arena.chip_r = r;
+    arena.requested_bytes = bytes;
+    arena.mapped_bytes = mapped_bytes;
+    arena.va = qb2_alloc_aligned_2m(mapped_bytes);
+    {
+        std::lock_guard<std::mutex> lk(impl_->pin_mu);
+        impl_->active_pins.push_back({chip_id, arena.va, arena.mapped_bytes, false});
+    }
+    return arena;
+}
+
+void TtQb2Session::pin_host_arena_ro(PinnedHostArena &arena, bool zero_fill) {
+    if (!impl_ || !impl_->opened) {
+        throw std::runtime_error("TtQb2Session::pin_host_arena_ro: session is not open");
+    }
+    if (!arena.va || arena.mapped_bytes == 0u) {
+        throw std::runtime_error("TtQb2Session::pin_host_arena_ro: unallocated arena");
+    }
+    if (arena.pinned) {
+        return;
+    }
+    if (!impl_->is_silicon) {
+        arena.iova = 0u;
+        arena.thp_kib = qb2_smaps_thp_kib(arena.va);
+        return;
+    }
+    const uint32_t chip_id = impl_->grids.at(arena.chip_r).chip_id;
+    if (chip_id >= impl_->runtime.chip_count) {
+        throw std::runtime_error("TtQb2Session::pin_host_arena_ro: chip id out of range");
+    }
+    SiliconDevice &dev = impl_->runtime.devices[chip_id];
+    if (dev.fd < 0 || dev.legacy_kmd) {
+        throw std::runtime_error("TtQb2Session::pin_host_arena_ro: chip " + std::to_string(chip_id) +
+                                 " requires KMD >= 2.11.0");
+    }
+    // Guarantee every 4 KiB page is backed by a private physical page (never Linux's shared ZERO_PAGE)
+    // BEFORE TENSTORRENT_PIN_PAGES_READ_ONLY (which omits FOLL_WRITE).
+    if (zero_fill) {
+        for (size_t off = 0u; off < arena.mapped_bytes; off += 4096u) {
+            arena.va[off] = 0u;
+        }
+    } else {
+        for (size_t off = 0u; off < arena.mapped_bytes; off += 4096u) {
+            volatile uint8_t *p = arena.va + off;
+            *p = *p;
+        }
+    }
+    struct {
+        tenstorrent_pin_pages_in in;
+        tenstorrent_pin_pages_out_extended out;
+    } pin{};
+    pin.in.output_size_bytes = sizeof(pin.out);
+    pin.in.flags = TENSTORRENT_PIN_PAGES_READ_ONLY; // low 58-bit direct PCIe window; 0 iATU consumed
+    pin.in.virtual_address = uint64_t(uintptr_t(arena.va));
+    pin.in.size = arena.mapped_bytes;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (ioctl(dev.fd, TENSTORRENT_IOCTL_PIN_PAGES, &pin) != 0) {
+        const int err = errno;
+        throw std::runtime_error("TtQb2Session::pin_host_arena_ro: PIN_PAGES of " +
+                                 std::to_string(arena.mapped_bytes >> 20) + " MiB on ring chip " +
+                                 std::to_string(arena.chip_r) + " (dev " + std::to_string(chip_id) +
+                                 ") failed: " + std::strerror(err));
+    }
+    arena.pin_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    arena.iova = pin.out.physical_address;
+    try {
+        require_direct_dma_range(arena.iova, arena.mapped_bytes);
+    } catch (...) {
+        tenstorrent_unpin_pages unpin{};
+        unpin.in.virtual_address = uint64_t(uintptr_t(arena.va));
+        unpin.in.size = arena.mapped_bytes;
+        (void)ioctl(dev.fd, TENSTORRENT_IOCTL_UNPIN_PAGES, &unpin);
+        arena.iova = 0u;
+        throw;
+    }
+    arena.pinned = true;
+    arena.thp_kib = qb2_smaps_thp_kib(arena.va);
+    {
+        std::lock_guard<std::mutex> lk(impl_->pin_mu);
+        for (auto &p : impl_->active_pins) {
+            if (p.va == arena.va) {
+                p.pinned = true;
+                break;
+            }
+        }
+    }
+}
+
+std::vector<PinnedHostArena> TtQb2Session::pin_host_ro(size_t bytes) {
+    if (!impl_ || !impl_->opened) {
+        throw std::runtime_error("TtQb2Session::pin_host_ro: session is not open");
+    }
+    if (bytes == 0u) {
+        throw std::runtime_error("TtQb2Session::pin_host_ro: bytes must be non-zero");
+    }
+    const size_t nc = impl_->num_chips;
+    const size_t mapped_bytes = (bytes + qb2_host_pin_align - 1u) & ~(qb2_host_pin_align - 1u);
+    const size_t total_reserve = nc * mapped_bytes;
+    std::vector<PinnedHostArena> arenas(nc);
+    try {
+        for (size_t r = 0u; r < nc; ++r) {
+            arenas[r] = alloc_host_arena(r, bytes, r == 0u ? total_reserve : (nc - r) * mapped_bytes);
+        }
+        // Pre-dirty all chips in parallel before pinning.
+        std::vector<std::thread> ths;
+        ths.reserve(nc);
+        for (size_t r = 0u; r < nc; ++r) {
+            ths.emplace_back([&, r]() {
+                uint8_t *va = arenas[r].va;
+                const size_t mb = arenas[r].mapped_bytes;
+                for (size_t off = 0u; off < mb; off += 4096u) {
+                    va[off] = 0u;
+                }
+            });
+        }
+        for (auto &t : ths) {
+            t.join();
+        }
+        for (size_t r = 0u; r < nc; ++r) {
+            pin_host_arena_ro(arenas[r], false);
+        }
+    } catch (...) {
+        unpin_host_ro(arenas);
+        throw;
+    }
+    return arenas;
+}
+
+void TtQb2Session::seal_host_ro(PinnedHostArena &arena) {
+    if (!arena.va || arena.mapped_bytes == 0u || arena.sealed_ro) {
+        return;
+    }
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (mprotect(arena.va, arena.mapped_bytes, PROT_READ) != 0) {
+        throw std::runtime_error("TtQb2Session::seal_host_ro: mprotect(PROT_READ) failed: " +
+                                 std::string(std::strerror(errno)));
+    }
+    arena.sealed_ro = true;
+}
+
+void TtQb2Session::unpin_host_ro(PinnedHostArena &arena) {
+    if (!arena.va) {
+        arena.pinned = false;
+        arena.sealed_ro = false;
+        arena.iova = 0u;
+        return;
+    }
+    if (arena.pinned && impl_ && impl_->opened && impl_->is_silicon && arena.chip_r < impl_->grids.size()) {
+        const uint32_t chip_id = impl_->grids[arena.chip_r].chip_id;
+        if (chip_id < impl_->runtime.chip_count && impl_->runtime.devices[chip_id].fd >= 0) {
+            tenstorrent_unpin_pages unpin{};
+            unpin.in.virtual_address = uint64_t(uintptr_t(arena.va));
+            unpin.in.size = arena.mapped_bytes;
+            if (ioctl(impl_->runtime.devices[chip_id].fd, TENSTORRENT_IOCTL_UNPIN_PAGES, &unpin) != 0) {
+                std::fprintf(stderr, "TtQb2Session::unpin_host_ro: UNPIN_PAGES chip %u failed: %s\n", chip_id,
+                             std::strerror(errno));
+            }
+        }
+    }
+    if (impl_) {
+        std::lock_guard<std::mutex> lk(impl_->pin_mu);
+        for (size_t i = 0u; i < impl_->active_pins.size(); ++i) {
+            if (impl_->active_pins[i].va == arena.va) {
+                impl_->active_pins.erase(impl_->active_pins.begin() + ptrdiff_t(i));
+                break;
+            }
+        }
+    }
+    munmap(arena.va, arena.mapped_bytes);
+    arena.va = nullptr;
+    arena.requested_bytes = 0u;
+    arena.mapped_bytes = 0u;
+    arena.iova = 0u;
+    arena.thp_kib = -1;
+    arena.pin_ms = 0.0;
+    arena.pinned = false;
+    arena.sealed_ro = false;
+}
+
+void TtQb2Session::unpin_host_ro(std::vector<PinnedHostArena> &arenas) {
+    for (auto &a : arenas) {
+        unpin_host_ro(a);
+    }
+    arenas.clear();
 }
 
 void TtQb2Session::sim_clock(uint32_t cycles) {
