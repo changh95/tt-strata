@@ -151,7 +151,7 @@ int strata_lab_prefill(strata_lab *e, const int32_t *ids, uint32_t n_ids, uint32
     strata_lab_reset(e, NULL, 0);
     e->sampled = s && s->temperature > 0.0f;
     e->seed = s ? (uint32_t)s->seed : 0u;
-    e->samp_mix = s ? (e->seed ^ ((uint32_t)s->top_k * 2654435761u) ^ (uint32_t)(s->presence_penalty * 100.0f)) : 0u;
+    e->samp_mix = s ? (e->seed ^ ((uint32_t)s->top_k * 2654435761u) ^ (uint32_t)(int32_t)(s->presence_penalty * 100.0f)) : 0u;
     if (s) {
         fprintf(stderr, "fake_lab: temp=%.3f top_k=%d top_p=%.3f min_p=%.3f rep=%.3f pres=%.3f freq=%.3f seed=%llu\n",
                 s->temperature, s->top_k, s->top_p, s->min_p, s->repetition_penalty, s->presence_penalty,

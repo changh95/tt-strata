@@ -354,13 +354,18 @@ def test_cli_lab_auto_picks_checked_records_resolves_paths_and_server_parses_it(
     assert a[a.index("--replay-records") + 1] == str(rec) and a[a.index("--replay-gate") + 1] == "require"
     assert doc["env"] == {"STRATA_ENGINE_NICE": "0", "TT_Q38_PREFILL_AICLK": "0"}
 
-    # --replay-records none opts out of auto-bound pack records
+    # --replay-records none opts out of auto-bound pack records; --pack none opts out of pack model and pack records
     out2 = tmp_path / "lab-norec.json"
     M.main(["--backend", "lab", "--profile", "tt-quietbox-2", "--tokenizer", "tok", "--replay-records", "none", "--out", str(out2)])
     a2 = json.loads(out2.read_text())["args"]
     assert "--replay-records" not in a2 and "--replay-gate" not in a2
 
-    for bad in (["--mtp", "4"], ["--decode", "resident"], ["--expert-layout", "column"]):
+    out3 = tmp_path / "lab-nopack.json"
+    M.main(["--backend", "lab", "--profile", "tt-quietbox-2", "--tokenizer", "tok", "--pack", "none", "--out", str(out3)])
+    a3 = json.loads(out3.read_text())["args"]
+    assert "--lab-model" not in a3 and "--replay-records" not in a3 and "--replay-gate" not in a3 and "--lab-decode-hifi2" not in a3
+
+    for bad in (["--mtp", "4"], ["--decode", "resident"], ["--expert-layout", "column"], ["--prefill-slab", "2048"], ["--tt-metal", "pinned"]):
         with pytest.raises(SystemExit):
             M.main(["--backend", "lab", "--profile", "tt-quietbox-2", "--tokenizer", "tok", "--out", str(out), *bad])
 

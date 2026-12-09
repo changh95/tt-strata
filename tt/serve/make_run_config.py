@@ -431,6 +431,10 @@ def main(argv: list[str] | None = None) -> int:
                           ("--prefill-moe", ns.prefill_moe is not None), ("--prefill-qsa", ns.prefill_qsa is not None),
                           ("--prefill-ple", ns.prefill_ple is not None), ("--prefill-gr", ns.prefill_gr is not None),
                           ("--prefill-indexer", ns.prefill_indexer is not None), ("--prefill-gdn", ns.prefill_gdn is not None),
+                          ("--prefill-slab", hasattr(ns, "prefill_slab")), ("--prefill-event-rows", ns.prefill_event_rows is not None),
+                          ("--prefill-moe-store", ns.prefill_moe_store is not None), ("--gr-partials", ns.gr_partials is not None),
+                          ("--prefill-costs", ns.prefill_costs != "demo"), ("--prefill-tail", ns.prefill_tail != "chunk"),
+                          ("--gdn-softplus", ns.gdn_softplus != "demo"), ("--tt-metal", ns.tt_metal is not None),
                           ("--fabric", ns.fabric is not None), ("--qsa-split", ns.qsa_split is not None),
                           ("--demo-levers", ns.demo_levers is not None), ("--resident-kcb-kb", ns.resident_kcb_kb is not None)):
             if bad:
@@ -438,9 +442,10 @@ def main(argv: list[str] | None = None) -> int:
         if ns.lab_model is None and ns.pack != "none":
             dm = lab_model_default(ns.pack_tier)
             ns.lab_model = str(dm) if dm is not None else None
+        use_pack_records = ns.pack != "none" and ns.lab_model is not None
         rtr, shx = ns.lab_router_fmt, ns.lab_shexp_fmt
         hifi2 = None if ns.lab_decode_hifi2 is None else (ns.lab_decode_hifi2 == "on")
-        if ns.replay_records is None and (rtr is None or shx is None or hifi2 is None):
+        if use_pack_records and ns.replay_records is None and (rtr is None or shx is None or hifi2 is None):
             for c_rtr, c_shx, c_hi in (("bf16", "bfp8", True), ("bf16", "bfp8", False), ("bfp8", "bfp4", False)):
                 if (rtr is not None and rtr != c_rtr) or (shx is not None and shx != c_shx) or (hifi2 is not None and hifi2 != c_hi):
                     continue
@@ -454,9 +459,10 @@ def main(argv: list[str] | None = None) -> int:
         if ns.replay_records == "none":
             ns.replay_records = None
         elif ns.replay_records is None:
-            own = lab_records_default(ns.pack_tier, lab_mtp=ns.lab_mtp, lab_router_fmt=rtr, lab_shexp_fmt=shx, lab_decode_hifi2=hifi2)
-            if own is not None:
-                ns.replay_records, ns.replay_gate = str(own), ns.replay_gate or "require"
+            if use_pack_records:
+                own = lab_records_default(ns.pack_tier, lab_mtp=ns.lab_mtp, lab_router_fmt=rtr, lab_shexp_fmt=shx, lab_decode_hifi2=hifi2)
+                if own is not None:
+                    ns.replay_records, ns.replay_gate = str(own), ns.replay_gate or "require"
         else:
             ns.replay_gate = ns.replay_gate or "require"
         profile = ns.profile or H.detect().name
