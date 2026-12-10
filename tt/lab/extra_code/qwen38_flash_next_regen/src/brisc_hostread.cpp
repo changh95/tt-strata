@@ -4,7 +4,11 @@
 // tt-strata Q-L B0, the device-pull probe's BRISC firmware (layout: hostread.h). On the host's `go` it reads its region of pinned host
 // memory into L1 with NoC reads to the PCIe tile, `slots` reads in flight (slot s under transaction id s + 1), and records the AICLK
 // cycles from the first read issued to the last one completed. With `verify` it compares every word with the host's pattern before a
-// slot is reused. It only reads: no NoC write leaves the core, and the host pins its memory read-only.
+// slot is reused. In mode 0 it only reads: no NoC write leaves the core, and the host pins its memory read-only.
+// tt-strata Q-L B3 step 1: modes 1 and 2 (hostread.h) write a record into a host buffer pinned device-writable (the host pins it
+// without READ_ONLY: FOLL_WRITE, DMA_BIDIRECTIONAL) with non-posted NoC writes to the PCIe tile, the address's high word in
+// NOC_RET_ADDR_MID, as brisc.cpp's exchange_across_chips writes a peer's BAR (brisc.cpp:760-790: the writes acked, then a non-posted
+// read of the same PCIe target fences them before the sequence word). Every write stays inside the cfg's [lo, hi).
 // The NoC read is the one brisc.cpp uses for its PCIe fence read (brisc.cpp:780-784: the address's high word in NOC_TARG_ADDR_MID,
 // the PCIe tile in NOC_TARG_ADDR_HI); the init is the Qwen firmware's (qwen38_brisc_mvmul.h:129-150: L1 D$ off, so L1 the NoC wrote
 // is read as written; NIU command FIFOs off, so NOC_CMD_CTRL backpressures; the request counters cleared). The wall clock is the
@@ -32,7 +36,12 @@ constexpr uint32_t NOC_COUNTER_CLEAR = 0x060u;
 constexpr uint32_t NOC_COUNTER_BASE = 0x200u;
 constexpr uint32_t NOC_MST_REQS_OUTSTANDING_ID0 = 16u;
 constexpr uint32_t NOC_CTRL_RD_NONPOSTED = 0x10u;
+constexpr uint32_t NOC_CTRL_WR_NONPOSTED = 0x12u;
 constexpr uint32_t NOC_READ_CMD_BUF = 0u;
+constexpr uint32_t NOC_WRITE_CMD_BUF = 1u;
+constexpr uint32_t ID_WRITE = 1u;  // write mode: record writes
+constexpr uint32_t ID_FENCE = 2u;  // write mode: the fence read
+constexpr uint32_t FENCE_L1 = TT_HR_RING_ADDR + TT_HR_RING_BYTES - 64u; // the fence read's landing word (beyond any record)
 constexpr uint32_t WALL_CLOCK_L = 0xFFB121F0u;
 constexpr uint32_t WALL_CLOCK_H = 0xFFB121F8u;
 
@@ -46,6 +55,10 @@ inline uint32_t noc_rd(uint32_t offset) {
 
 inline uint32_t rd_cmd(uint32_t reg) {
     return NOC_READ_CMD_BUF * NOC_CMD_BUF_OFFSET + reg;
+}
+
+inline uint32_t wr_cmd(uint32_t reg) {
+    return NOC_WRITE_CMD_BUF * NOC_CMD_BUF_OFFSET + reg;
 }
 
 inline uint64_t wall_clock() {
@@ -80,6 +93,25 @@ void hw_init() {
     noc_wr(rd_cmd(NOC_RET_ADDR_MID), 0u);
     noc_wr(rd_cmd(NOC_RET_ADDR_HI), me);
     noc_wr(rd_cmd(NOC_CTRL), NOC_CTRL_RD_NONPOSTED);
+    while (noc_rd(wr_cmd(NOC_CMD_CTRL))) {
+    }
+    noc_wr(wr_cmd(NOC_TARG_ADDR_MID), 0u);
+    noc_wr(wr_cmd(NOC_TARG_ADDR_HI), me);
+    noc_wr(wr_cmd(NOC_RET_ADDR_MID), 0u);
+    noc_wr(wr_cmd(NOC_CTRL), NOC_CTRL_WR_NONPOSTED);
+}
+
+// One non-posted NoC write of `size` bytes of L1 at `src` to `addr` behind the PCIe tile (the high word in NOC_RET_ADDR_MID).
+void write_async(uint32_t id, uint32_t pcie_coord, uint64_t addr, uint32_t src, uint32_t size) {
+    noc_wr(wr_cmd(NOC_TARG_ADDR_LO), src);
+    noc_wr(wr_cmd(NOC_RET_ADDR_LO), uint32_t(addr));
+    noc_wr(wr_cmd(NOC_RET_ADDR_MID), uint32_t(addr >> 32));
+    noc_wr(wr_cmd(NOC_RET_ADDR_HI), pcie_coord);
+    noc_wr(wr_cmd(NOC_PACKET_TAG), id << 10);
+    noc_wr(wr_cmd(NOC_AT_LEN_BE), size);
+    noc_wr(wr_cmd(NOC_CMD_CTRL), 1u);
+    while (noc_rd(wr_cmd(NOC_CMD_CTRL))) {
+    }
 }
 
 void read_async(uint32_t id, uint32_t pcie_coord, uint64_t addr, uint32_t dst, uint32_t size) {
@@ -109,6 +141,88 @@ uint32_t check(uint32_t l1, uint32_t bytes, uint32_t region_word, uint32_t word0
     return errors;
 }
 
+// Modes 1 and 2: the record [pattern of `bytes`][64-byte trailer] to the host, then (mode 2) the host's partial.
+void run_write(volatile TtHostReadCfg &cfg, volatile TtHostReadResult &res, uint32_t go) {
+    volatile TtHostWriteResult &wres = *(volatile TtHostWriteResult *)TT_HW_RESULT_ADDR;
+    const uint64_t base = (uint64_t(cfg.addr_hi) << 32) | cfg.addr_lo;
+    const uint64_t lo = (uint64_t(cfg.lo_hi) << 32) | cfg.lo_lo, hi = (uint64_t(cfg.hi_hi) << 32) | cfg.hi_lo;
+    const uint32_t bytes = cfg.bytes, chunk = cfg.read_bytes, word0 = cfg.word0, salt = cfg.salt, pcie_coord = cfg.pcie_coord;
+    const uint32_t mode = cfg.mode, in_bytes = cfg.in_bytes;
+    const bool valid = bytes % 64u == 0u && bytes != 0u && bytes + TT_HW_TRAILER_BYTES <= TT_HR_RING_BYTES - 64u &&
+                       chunk % 64u == 0u && chunk != 0u && chunk <= TT_HR_MAX_READ_BYTES && lo < hi && base >= lo && base < hi &&
+                       uint64_t(bytes) + TT_HW_TRAILER_BYTES <= hi - base &&
+                       (mode == 1u || (in_bytes % 64u == 0u && in_bytes != 0u && in_bytes <= TT_HW_INBOX_BYTES));
+    uint32_t writes = 0u, in_errors = 0u, in_first_bad = 0xFFFFFFFFu;
+    uint64_t t0 = 0u, t_fence = 0u, t1 = 0u, t2 = 0u;
+    if (valid) {
+        volatile uint32_t *src = (volatile uint32_t *)TT_HR_RING_ADDR;
+        for (uint32_t i = 0u; i < bytes / 4u; ++i) {
+            src[i] = (word0 + i) ^ salt;
+        }
+        volatile uint32_t *tr = src + bytes / 4u;
+        tr[0] = go;
+        tr[1] = ~go;
+        tr[2] = bytes;
+        tr[3] = salt;
+        for (uint32_t i = 4u; i < TT_HW_TRAILER_BYTES / 4u; ++i) {
+            tr[i] = 0u;
+        }
+        FENCE();
+        t0 = wall_clock();
+        for (uint32_t off = 0u; off < bytes; off += chunk) {
+            const uint32_t len = bytes - off < chunk ? bytes - off : chunk;
+            write_async(ID_WRITE, pcie_coord, base + off, TT_HR_RING_ADDR + off, len);
+            ++writes;
+        }
+        while (outstanding(ID_WRITE)) {
+        }
+        read_async(ID_FENCE, pcie_coord, base, FENCE_L1, 64u); // PCIe: a read does not pass the posted writes before it
+        while (outstanding(ID_FENCE)) {
+        }
+        t_fence = wall_clock();
+        write_async(ID_WRITE, pcie_coord, base + bytes, TT_HR_RING_ADDR + bytes, TT_HW_TRAILER_BYTES);
+        ++writes;
+        while (outstanding(ID_WRITE)) {
+        }
+        t1 = wall_clock();
+        if (mode == 2u) {
+            volatile uint32_t &seq = *(volatile uint32_t *)TT_HW_INBOX_SEQ_ADDR;
+            while (seq != go) {
+                FENCE();
+            }
+            t2 = wall_clock();
+            FENCE();
+            const volatile uint32_t *in = (const volatile uint32_t *)TT_HW_INBOX_ADDR;
+            for (uint32_t i = 0u; i < in_bytes / 4u; ++i) {
+                if (in[i] != ((i + go) ^ salt ^ 0xA5A5A5A5u)) {
+                    if (in_first_bad == 0xFFFFFFFFu) {
+                        in_first_bad = i;
+                    }
+                    ++in_errors;
+                }
+            }
+        }
+    } else {
+        in_errors = 0xFFFFFFFFu; // a bad config: nothing was written
+    }
+    wres.rec_cycles = uint32_t(t1 - t0);
+    wres.fence_cycles = uint32_t(t_fence - t0);
+    wres.rt_cycles = mode == 2u ? uint32_t(t2 - t0) : 0u;
+    wres.in_errors = in_errors;
+    wres.in_first_bad = in_first_bad;
+    wres.writes = writes;
+    res.cycles_lo = uint32_t(t1 - t0);
+    res.cycles_hi = 0u;
+    res.errors = valid ? 0u : 0xFFFFFFFFu;
+    res.first_bad = 0xFFFFFFFFu;
+    res.reads = 1u;
+    res.start_lo = uint32_t(t0);
+    res.start_hi = uint32_t(t0 >> 32);
+    FENCE();
+    res.done = go;
+    FENCE();
+}
+
 } // namespace
 
 extern "C" void brisc_main() {
@@ -124,6 +238,10 @@ extern "C" void brisc_main() {
         }
         last = go;
         FENCE();
+        if (cfg.mode == 1u || cfg.mode == 2u) {
+            run_write(cfg, res, go);
+            continue;
+        }
         const uint64_t base = (uint64_t(cfg.addr_hi) << 32) | cfg.addr_lo;
         const uint64_t lo = (uint64_t(cfg.lo_hi) << 32) | cfg.lo_lo, hi = (uint64_t(cfg.hi_hi) << 32) | cfg.hi_lo;
         const uint32_t bytes = cfg.bytes, read_bytes = cfg.read_bytes, slots = cfg.slots, verify = cfg.verify;

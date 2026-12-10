@@ -6,6 +6,11 @@
 // times it and, when asked, compares every word with the host's pattern. The host pins anonymous memory with the KMD's PIN_PAGES,
 // writes one TtHostReadCfg a core *without its `go` word* (a write of `go` starts a run), reads it back, then bumps `go` and reads back
 // its TtHostReadResult.
+// tt-strata Q-L B3 step 1 (the device-to-host write probe, `bench-hostread --write-bytes N [--exchange M]`): with `mode` 1 the core
+// instead WRITES a record of `bytes` (pattern as below) into a host buffer pinned device-writable, then, after its writes are acked and
+// a non-posted read of the record's first word has fenced them, a 64-byte trailer whose first word is `go`; the host polls the trailer
+// in its own memory. With `mode` 2 it then waits for the host's MMIO partial: `in_bytes` at TT_HW_INBOX_ADDR, then `go` written to
+// TT_HW_INBOX_SEQ_ADDR, and checks it (word i = (i + go) ^ salt ^ 0xA5A5A5A5). TtHostWriteResult holds the write mode's timings.
 #pragma once
 
 #include <stdint.h>
@@ -32,7 +37,8 @@ struct TtHostReadCfg {
     uint32_t lo_hi;
     uint32_t hi_lo;
     uint32_t hi_hi;
-    uint32_t pad[2];
+    uint32_t mode;     // 0 read (B0), 1 write a record, 2 write a record and wait for the host's partial (B3 step 1)
+    uint32_t in_bytes; // mode 2: the partial's bytes, a multiple of 64 up to TT_HW_INBOX_BYTES
 };
 
 struct TtHostReadResult {
@@ -46,7 +52,28 @@ struct TtHostReadResult {
     uint32_t start_hi;
 };
 
+#define TT_HW_RESULT_ADDR 0x10200u    // TtHostWriteResult (modes 1 and 2)
+#define TT_HW_INBOX_ADDR 0xA0000u     // mode 2: the host's partial (after the ring)
+#define TT_HW_INBOX_BYTES 0x10000u    // 64 KiB
+#define TT_HW_INBOX_SEQ_ADDR 0xB0000u // mode 2: the host writes `go` here after the partial
+#define TT_HW_TRAILER_BYTES 64u       // the record's trailer: go, ~go, bytes, salt, then zeros
+
+struct TtHostWriteResult {
+    uint32_t rec_cycles;   // first record write issued -> trailer write acked
+    uint32_t fence_cycles; // the payload's acks + the fence read (part of rec_cycles)
+    uint32_t rt_cycles;    // mode 2: first record write issued -> the host's partial seen (go in the inbox sequence word)
+    uint32_t in_errors;    // mode 2: partial words that differed
+    uint32_t in_first_bad; // mode 2: the first such word; 0xFFFFFFFF if none
+    uint32_t writes;       // NoC writes issued (payload chunks + the trailer)
+    uint32_t pad[2];
+};
+
 static_assert(sizeof(TtHostReadCfg) == 64u, "TtHostReadCfg is one 64-byte block");
+static_assert(sizeof(TtHostWriteResult) == 32u, "TtHostWriteResult is 32 bytes");
+static_assert(TT_HR_RESULT_ADDR + sizeof(TtHostReadResult) <= TT_HW_RESULT_ADDR, "the two results overlap");
+static_assert(TT_HW_RESULT_ADDR + sizeof(TtHostWriteResult) <= TT_HR_RING_ADDR, "the write result and the ring overlap");
+static_assert(TT_HR_RING_ADDR + TT_HR_RING_BYTES <= TT_HW_INBOX_ADDR, "the ring and the inbox overlap");
+static_assert(TT_HW_INBOX_ADDR + TT_HW_INBOX_BYTES <= TT_HW_INBOX_SEQ_ADDR, "the inbox and its sequence word overlap");
 static_assert(sizeof(TtHostReadResult) == 32u, "TtHostReadResult is 32 bytes");
 static_assert(TT_HR_CFG_ADDR + sizeof(TtHostReadCfg) <= TT_HR_RESULT_ADDR, "config and result overlap");
 static_assert(TT_HR_RESULT_ADDR + sizeof(TtHostReadResult) <= TT_HR_RING_ADDR, "result and ring overlap");

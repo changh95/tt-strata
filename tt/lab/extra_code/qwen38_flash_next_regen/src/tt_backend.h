@@ -53,3 +53,11 @@ bool run_qb2_hostread_bench(TtFirmwareBackend backend, const char *sim_path, siz
 // 5 a PIN_PAGES refusal (everything released, nothing read). Defined in the tt-lab binary only (hostread_bench.h).
 int run_qb2_hostpin_probe(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t pin_mib, size_t chunk_mib,
                           size_t repeat);
+
+// tt-strata Q-L B3 step 1, the device-to-host write probe (`bench-hostread --write-bytes N [--exchange M]`): a 1 MiB anonymous buffer
+// a chip pinned device-writable; one core a chip writes an N-byte record + 64-byte trailer into it `repeat` times (every byte checked
+// by the host, and 4 KiB past it), with --exchange the host then MMIO-writes an M-byte partial + sequence word into the core's L1,
+// which the core checks. Prints HOSTWRITE lines (host-seen latency, device write/fence and round-trip times); returns 0 pass,
+// 1 the first mismatch or timeout (it stops there). Defined in the tt-lab binary only (hostread_bench.h).
+int run_qb2_hostwrite_probe(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t rec_bytes, size_t in_bytes,
+                            size_t repeat);

@@ -924,3 +924,14 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
 - Details: `docs/tt/expert-tier-lab.md` §5.
 - **Next:** B3 proper (CPU expert lane F1-F5, H1-H3), after the owner approves the plan.
 
+## 2026-12-11: B3 step 1: device writes into pinned host memory work (queue273)
+
+- **Owner-approved probe:** `tt-lab bench-hostread --write-bytes N [--exchange M]`. Each chip pins a 1 MiB anonymous buffer
+  device-writable (`PIN_PAGES` with flags 0, the IOVA in the low window). A core writes records with acked NoC writes, a fence read
+  and a trailer carrying the sequence number. The host checks every byte and answers with an MMIO partial.
+- **Result** (`probes/p1/ql/b3p/`): 7/7 steps PASS, 0 AER, 0 IOMMU, peak 48.4 C.
+  - The host sees a 64 B record after 7.4 us and a 43 KiB record after 58-60 us, on 1 chip and on 4.
+  - Device round trip with a 12,800 B partial back: **40.4 us median** (p99 55 us) over 1,000 iterations on 4 chips.
+- **For B3:** the lane overhead is about 40 us, against a MoE window of about 71 us. So the activation block goes out at the
+  start of the MoE stage. Details: `docs/tt/expert-tier-lab.md` §6.
+

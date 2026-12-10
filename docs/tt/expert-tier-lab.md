@@ -479,3 +479,38 @@ more.
 - Not taken (each changes behaviour): dropping the non-gr32 / ttsim paths (~2.8 KB; they also serve configurations with fewer
   cores, possibly T1), `TT_BM_OP_BENCH_MVMUL` (~0.9 KB, vision), the trace recorder (~0.35 KB, useful for B3 profiling).
 
+## 6. B3 step 1: device writes into pinned host memory (measured, queue273, 2026-12-11)
+
+The CPU lane needs a record from the device every layer (design note §2.3). B0/B2 proved device reads of pinned host memory;
+this measures the other direction.
+- **Approval and safeguards:** owner-approved 2026-12-11.
+  - Each chip pins one 1 MiB anonymous buffer (2 MiB-aligned mmap, `MADV_DONTFORK`, pre-dirtied).
+  - The pin is `TENSTORRENT_IOCTL_PIN_PAGES` with flags 0: `FOLL_WRITE` and `DMA_BIDIRECTIONAL`. The device uses the IOVA in
+    the PCIe tile's low window, with no iATU region.
+  - On exit the tool halts the cores, waits 10 ms, unpins, then unmaps.
+- **Tool:** `tt-lab bench-hostread --write-bytes N [--exchange M]` (`brisc_hostread.cpp` modes 1 and 2). A core writes the record
+  with acked NoC writes to the PCIe tile, does a 64 B non-posted fence read, then writes a 64 B trailer carrying the sequence
+  number.
+  - The host polls the trailer in its own RAM. It then checks every byte, and checks that the 4 KiB past the record are untouched.
+  - With `--exchange`, the host also MMIO-writes an M-byte partial and a sequence word into the core's L1, and the core checks
+    every word.
+- **Results** (`probes/p1/ql/b3p/`; 7 steps; every byte verified; 0 AER, 0 IOMMU; peak 48.4 C; medians, with p99 / max):
+
+  | step | host sees the record | device: issue -> acked | round trip on the device |
+  | --- | ---: | ---: | ---: |
+  | 64 B, 1 chip | 7.4 us after go | 10.8 us | - |
+  | 4 KiB, 1 chip | 13.5 us | 13.0 us | - |
+  | 43 KiB (the R = 5 record), 1 chip | 58.0 us | 13.6 us | - |
+  | 43 KiB, 4 chips | 60.0 us | 10.1 us | - |
+  | + 12,800 B partial back, 1 chip | 58.2 us | 13.7 us | 39.1 us (p99 54.7) |
+  | the same, 4 chips, 1,000 iterations | 60.1 us | 12.0 us | **40.4 us** (p99 55.0, max 156.1) |
+
+  - "Round trip on the device" runs from the start of the record write until the device sees the host's partial and sequence word.
+  - The host's MMIO write of 12,800 B plus the sequence word takes 14-17 us (median).
+- **What it means for B3:**
+  - Device writes into pinned host memory work on this host.
+  - The lane's communication overhead is about 40 us at R = 5, against the design note's estimate of 20 us, a MoE window of
+    about 71 us (§4), and 36-66 us of CPU time per expert.
+  - The record's 40 KB activation block is the slow part. The plan is to send it when the MoE stage starts, before the router,
+    and to send only the header and the CPU routes after the union.
+
