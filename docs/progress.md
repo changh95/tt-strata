@@ -866,3 +866,25 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
     - `38%` LFU (`13,046 MiB/chip`, **-38.7 GiB** cluster GDDR6): `1,007 / 88.9`, `2,429 / 99.0`, `2,408 / 73.1` (**71.08%** pick hit rate) vs `38%` static 4K `2,278 / 79.0` (61.22% hit rate -> **+25.3%** output lift from LFU-decay!).
   - Serving smoke on `pg-config.txt` after `tt-smi -r`: PASS. Results recorded in `docs/tt/expert-tier-lab.md` §1.8 and §2.
 - **Next (Stage 2 continued):** B1b runtime `E`/`K` (`64..512` mult. of 64, `K = 1..10`) -> B3 Zen 5 AVX-512 CPU expert lane -> B4 Coder 256-expert pack / IQ3_S.
+
+## 2026-12-10: Q-L B1b passes (`queue261` + `queue265`) — runtime routed-expert count E and top-k K per layer
+
+- **Landed on `main` (`848d563c`, `583876d6`, `5505a7da`, `5229d085`):** every MoE layer descriptor's `moe_ek = E | K << 16`
+  (E a multiple of 64 in 64..512, K in 1..10; 0 = 512 / 10) drives the decode, batch_mtp and prefill + TRISC images; the loader
+  reads E per layer from `mlp.gate.weight` and K from the `.ttq` header (or `TT_Q38_TOP_K_OVERRIDE`); uploads, slot tables, host
+  arena, host tier, requant/finalize and the converter follow E; the dec/bm/pf MoE device checks gained E/K cases. Details:
+  `docs/tt/expert-tier-lab.md` §3. `batch_mtp` has 164 B of code left (B3 reclaims first).
+- **Gate (`probes/p1/ql/b1b/`, library `5505a7da`; peak 61.7 C, 0 trips, 0 AER, 0 IOMMU):**
+  - synthetic MoE checks: decode 11/11, batch 35/35 (E = 64..512, K = 1..10, unions of 1..182 experts), top-k exact;
+  - (512, 10) bit-equality: MTP-4 100% identity / permuted / 38% host tier 13/13 vs A4 records, Track 1 13/13 vs B2, route check 0
+    diffs;
+  - K = 8 override at E = 512: 13/13 records end, repeat bit-identical, 0 route diffs, `top_k=8` logged;
+  - speed vs B2: MTP-4 1K/4K/32K 8,029 / 232.3, 14,162 / 267.8, 12,368 / 228.0 tok/s (output 100.0%, tokens equal); Track 1 4K
+    100.1% of B2's library; serving smoke pass.
+- **Prefill bench check:** the frozen script's `VERDICT B1b: FAIL` came from (1) its thermal-summary call (one file per call) and
+  (2) the prefill bench check at T = 4096. Follow-ups `ql/b1b-pfdiag*`, `ql/b1b-pfbase` (queue262-264): the checked route output is
+  an exact multiple of the reference (factor 0.981 at T = 2048, 0.90-1.11 at 3072 / 4096), identically at (512, 10) on the library
+  before B1b, while the device's route rows are exact: the bench's own route/weight pairing, not B1b's. The check now verifies the
+  route row and the expert math after that factor (`5229d085`); queue265 (`ql/b1b-pf2/`): 10/10 PASS. Open: whether the serving
+  prefill path shares the pairing (not measured).
+- **Next:** B3 (Zen 5 AVX-512 CPU expert lane), then B4 (Coder 256-expert pack / IQ3_S).

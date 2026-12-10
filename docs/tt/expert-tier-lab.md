@@ -3,7 +3,8 @@
 This document collects what phase B of milestone Q-L measured and built:
 - B0: device pulls of pinned host memory (§1);
 - B1: expert slot tables;
-- B2: host fills with Strata's policies;
+- B1b: runtime routed-expert count and top-k (§3);
+- B2: host fills with Strata's policies (§2);
 - B3: the CPU expert lane;
 - B4: the Coder pack.
 
@@ -266,6 +267,68 @@ Once `.ttq` page cache cleared, all 4 chips pinned 100% 2 MiB THPs (`thp_min = 1
   `(1 - budget) * 48 * 512 * 691 KB / 7.16 GB/s` (matching the 6,143 / 3,210 / 2,429 tok/s curve). Decode at 50% and 38% will
   gain further headroom once B3's Zen 5 AVX-512 CPU expert lane handles low-route misses in parallel with PCIe pulls.
 - Final `tt-smi -r` + `engine_smoke start,bitexact,quit` on `pg-config.txt` passed (0 AER).
+
+## 3. Runtime expert count E and top-k K (B1b; measured, queue261 + queue265, 2026-12-10)
+
+### 3.1 What changed (`848d563c`, `583876d6`, `5505a7da`, `5229d085`)
+
+Every MoE layer descriptor carries `moe_ek = E | (K << 16)` (a zero field means 512 / 10). E is a multiple of 64 in 64..512 and K
+is in 1..10, per layer. Before B1b the three serving images, the loaders and the host tier had E = 512 and K = 10 built in; the
+Coder pack (256 experts) and DeepSeek V4.1-Flash (top-6) need other values.
+
+- **Decode** (`qwen38_dec_moe.h`): E/16 + 1 router strips, E/64 groups of 4 strips (64 experts a group), the softmax over the
+  first K of the 10-wide selection, (K + 1) x 10 SwiGLU pieces a chip, and the down split `k_split = (K + 2) / 2` routes in half 0
+  and the rest plus the shared expert in half 1 (6 | 4 + shared at K = 10, as before).
+- **Batch / MTP** (`qwen38_bm_moe_rtr.h`, `qwen38_bm_moe.h`, `qwen38_bm_mtp_ops.h`): router tasks from E; 4 router groups instead
+  of 8 when E/16 is not a multiple of 8 (E = 64, 192, 320, 448); the shared-gate logit at index E; unions and softmax over K
+  routes a row; (K + 1) x rows route totals.
+- **Prefill + TRISC** (`qwen38_pf_moe*.h`, `brisc_qwen38_prefill.cpp`, `trisc_gdn.h`): (E >> 6) + 1 router N-blocks, E/16 faces,
+  TRISC argument `rows | E/16 << 16 | K << 24`, lanes k >= K carry the no-expert id 512 (`head[512] = -1` in the extract) and
+  weight 0, histogram and combine over k < K.
+- **Host**: the loader reads each layer's E from `mlp.gate.weight` (the backbone must agree; the MTP layer may differ) and K from
+  the `.ttq` header's reserved low byte (0 = 10) or `TT_Q38_TOP_K_OVERRIDE` (1..10); uploads, slot tables, the host arena and the
+  host tier follow E; `finalize_qwen38_ttq(dir, top_k)` writes both into the header; the converter takes E from the pack and
+  `--top-k` (default: the pack's `expert_used_count`). The `[serve] Expert slots:` line ends with `experts=E(mtp=E) top_k=K`.
+
+Code size (text + data): `brisc_qwen38_batch_mtp.elf` 162,456 -> 162,652 B (164 B left of 162,816; B3 must reclaim first),
+`_test.elf` 162,332 -> 162,544 B, decode 116,104 -> 117,132 B, prefill (with bss) 161,838 -> 162,394 B, each TRISC image -36 B.
+
+### 3.2 Gate results (measured, `probes/p1/ql/b1b/`, `-pf2/`, `-pfdiag*/`, `-pfbase/`)
+
+Library from `HEAD 5505a7da` (queue261) and `5229d085` (queue265), Q2_0 pack, 131K context, MTP-4, BF16 router, BFP8 shared
+expert, dense HiFi2, 1,350 MHz. Peak chip temperature 61.7 C, 0 thermal trips, 0 AER, 0 IOMMU faults.
+
+- **Synthetic single-layer MoE checks against the host proxy** (`tt-lab qwen38-{dec,bm,pf}-check --only moe`; on silicon every
+  expert of the E/K cases has weights and the router rows are random, so routes spread over all E experts):
+  - decode: 11/11 (the 3 old cases and E/K = 512/8, 256/8 x 2 formats, 192/9, 128/3, 320/4, 64/1, 64/2), top-k ids exact, zero past
+    K, rel_rms <= 1.3e-3;
+  - batch: 35/35 (E/K = 512/10, 512/8, 256/8, 192/10, 320/9, 128/3, 256/2, 64/1 at R = 1, 4, 8, 20, 32; unions of 1 to 182 experts),
+    rel_rms <= 1.1e-3;
+  - prefill: 10/10 (E/K = 512/10, 512/8, 256/8, 320/9, 128/3, 64/1 at T = 2048; 256/8 BFP8 and BF16, 192/10 BF16, 64/2 at
+    T = 4096): routes = T x K, the device's route row of the checked token equal to the host top-k / softmax of the device's
+    router logits (ids, weights within 1 BF16 ulp, the no-expert id and weight 0 in lanes k >= K).
+- **Bit-equality at (512, 10)** on the 13 acceptance records: MTP-4 at 100% (identity table, `TT_Q38_CHECK_ROUTES=1`), 100% with a
+  permuted table, 38% host tier (`TT_Q38_VERIFY_SWAPS=1`: 1,445,856 read-backs, 0 errors, 15,061 swaps) all 13/13 equal to the A4
+  records; Track 1 (`--lab-mtp 0`) 13/13 equal to B2's Track 1 streams; route check 1,129 / 1,619 forward commands, 0 with a
+  differing chip. The prefill bench output at (512, 10) equals the library before B1b at T = 2048, 3072 and 4096 (same rel_rms and
+  output rms to 5 digits, queue264).
+- **Runtime K = 8 at E = 512** (`TT_Q38_TOP_K_OVERRIDE=8`): 13/13 records end, the repeat round is bit-identical, route check 0
+  diffs (2,278 MTP-4 / 1,627 Track 1 commands), the log reports `top_k=8`. The text stays on topic (2/13 records token-identical
+  to K = 10; not gated).
+- **Speed** (2 runs each, 256 greedy tokens, start below 50 C): MTP-4 1K / 4K / 32K **8,029 / 232.3**, **14,162 / 267.8**,
+  **12,368 / 228.0** prompt / output tok/s (B2: 8,029 / 232.2, 14,142 / 267.8, 12,387 / 228.1; output 100.0% at every length,
+  tokens equal to B2's); Track 1 4K 14,288 / 182.8 vs 14,202 / 182.6 with B2's library (100.1%, tokens equal).
+- Serving smoke on `pg-config.txt` after `tt-smi -r`: pass.
+
+The frozen gate script printed `VERDICT B1b: FAIL` for two reasons outside B1b; both were followed up:
+1. Its thermal summary passed all step logs to `thermal_log.py summary`, which takes one file (the per-step summaries above).
+2. The prefill bench check missed its bound (rel_rms 0.06-0.11 > 0.03) at T = 4096 for E = 256 / 192 / 64. The checked route
+   output is an exact multiple of the reference (rel after a least-squares scale 0 to 2e-7) with a factor of 0.981 at T = 2048 and
+   0.90-1.11 at T = 3072 / 4096, also at E = 512 and identically on the library before B1b; the device's route rows are exact. So
+   the bench's route-ordered output carries a weight that is not its route's own. This is the bench's (`run_bench_moe`, non-scatter
+   write), not B1b's; the check now verifies the route row and, for T > 2048, the expert math after the scale (`5229d085`, queue265:
+   10/10). Whether the serving prefill path (`scatter_by_tok_k`) has the same pairing is not measured; A3's Ref A' (11 hard
+   mismatches, the tt-metal stack's best) and G7 49/50 bound its effect.
 
 ## 4. The CPU expert lane's inputs (B3-0)
 
