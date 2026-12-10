@@ -414,6 +414,10 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
     g_bm_hifi2 = (cmd.flags & TT_BM_FLAG_HIFI2) != 0u;
 #endif
     g_trace_on = (cmd.flags & TT_BM_FLAG_TRACE) != 0u;
+#if TT_BM_ENABLE_CPU_LANE
+    g_bm_cpu_lane = (cmd.flags & TT_BM_FLAG_CPU_LANE) != 0u;
+    g_bm_cmd_seq = cmd.seq;
+#endif
 #if TT_BM_ENABLE_PULL_STRESS
     g_p2p_pull_stress = ((cmd.flags & TT_BM_FLAG_P2P_PULL_STRESS) != 0u) && !g_trace_on && !g_cfg.is_lead &&
                         (g_cfg.helper_idx == 55u) &&

@@ -11,6 +11,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -22,6 +23,7 @@
 #include <vector>
 
 #include "qwen38_cache_fw.h"
+#include "qwen38_cpu_lane.h"
 #include "qwen38_switch_fw.h"
 #include "qwen38_unified_cfg.h"
 
@@ -569,8 +571,10 @@ class Qwen38UnifiedRuntime {
         while_running(cmd.seq);
         const auto t0 = std::chrono::steady_clock::now();
         const bool poll_all = (cmd.op != TT_BM_OP_FORWARD_FULL) || !(cmd.flags & TT_BM_FLAG_COMPUTE_HEAD);
+        const bool lane = lane_on_ && (cmd.flags & TT_BM_FLAG_CPU_LANE) != 0u;
         for (;;) {
             if (!is_silicon_) session_.sim_clock(500000u);
+            if (lane) lane_serve(cmd.seq); // Q-L B3: answer every CPU-lane record of this command
             bool done = (session_.read_root_l1_u32(0u, TT_BM_L1_STATUS_ADDR) == cmd.seq);
             if (done && poll_all) {
                 for (size_t c = 1; c < num_chips_; ++c)
@@ -593,6 +597,10 @@ class Qwen38UnifiedRuntime {
                 throw std::runtime_error(msg);
             }
         }
+        if (lane && lane_fail_) {
+            lane_fail_ = false;
+            throw std::runtime_error("CPU lane: " + lane_fail_msg_ + " (the layer got a zero partial; request failed)");
+        }
         const size_t st_rd =
             ((cmd.flags & TT_BM_FLAG_NEED_TOP32) != 0u) ? offsetof(BmStatus, top1_tok) : sizeof(BmStatus);
         session_.read_root_l1(0u, TT_BM_L1_STATUS_ADDR, &st0, st_rd);
@@ -603,6 +611,102 @@ class Qwen38UnifiedRuntime {
         }
         if (route_check_ && (cmd.op == TT_BM_OP_FORWARD_FULL || cmd.op == TT_BM_OP_MTP_DRAFT)) {
             check_routes(TT_BM_L1_STATUS_ADDR + uint32_t(offsetof(BmStatus, moe_unique_experts)), 4u, cmd.seq);
+        }
+    }
+
+    // Q-L B3 CPU expert lane (qwen38_cpu_lane.h). rec_dram: chip 0's DRAM ch 0 record copy; host_rec: the pinned
+    // device-writable record buffer (nullptr: read the DRAM copy over BAR). Commands with TT_BM_FLAG_CPU_LANE then have
+    // every record served inside run_bm_cmd_fast.
+    void enable_cpu_lane(uint32_t rec_dram, const volatile uint8_t *host_rec, q38lane::CpuLaneCompute fn) {
+        if (!fn) throw std::runtime_error("CPU lane: no compute registered (q38lane::compute_slot())");
+        if (rec_dram == 0u) throw std::runtime_error("CPU lane: no record buffer");
+        lane_rec_dram_ = rec_dram;
+        lane_host_rec_ = host_rec;
+        lane_compute_ = std::move(fn);
+        lane_last_tag_ = 0xFFFFFFFFu;
+        lane_on_ = true;
+    }
+    const q38lane::CpuLaneStats &cpu_lane_stats() const { return lane_stats_; }
+    // The per-layer timing words chip 0's root writes after each p3 (n_cpu, n_miss, wait cycles, start -> p3 cycles).
+    void read_cpu_lane_timing(uint32_t out[TT_Q38_RLOG_LAYERS][4]) {
+        lane_read(TT_BM_LANE_REC_TIME_OFF, out, sizeof(uint32_t) * 4u * TT_Q38_RLOG_LAYERS);
+    }
+
+    void lane_read(uint32_t off, void *dst, size_t bytes) {
+        if (lane_host_rec_ != nullptr) {
+            std::memcpy(dst, const_cast<const uint8_t *>(lane_host_rec_ + off), bytes);
+        } else {
+            session_.read_dram(0u, 0u, lane_rec_dram_ + off, dst, bytes);
+        }
+    }
+
+    // One poll: a new record of this command (tag = (seq << 6) | layer) -> the job, the compute, each chip's p3 into its
+    // root L1, then its sequence word. A failing compute still answers (zeros) and marks the request failed.
+    void lane_serve(uint32_t seq) {
+        uint32_t tag = 0u;
+        if (lane_host_rec_ != nullptr) tag = *reinterpret_cast<const volatile uint32_t *>(lane_host_rec_);
+        else session_.read_dram(0u, 0u, lane_rec_dram_, &tag, 4u);
+        if (tag == lane_last_tag_ || (tag >> 6) != (seq & 0x03FFFFFFu)) return;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const auto t0 = std::chrono::steady_clock::now();
+        lane_last_tag_ = tag;
+        BmLaneHdr hdr{};
+        uint16_t ids[32]{};
+        uint32_t rows = TT_BM_LANE_MAX_ROWS; // a header that cannot be read is answered with zeros for the most rows
+        std::string err;
+        // Everything up to the answer stays inside the try: the device waits on the sequence word with no timeout.
+        try {
+            lane_read(0u, &hdr, sizeof(hdr));
+            lane_read(TT_BM_LANE_REC_IDS_OFF, ids, 64u);
+            rows = (hdr.rows >= 1u && hdr.rows <= TT_BM_LANE_MAX_ROWS) ? hdr.rows : TT_BM_LANE_MAX_ROWS;
+            if (hdr.tag != tag) throw std::runtime_error("record header changed while it was read");
+            lane_rr_.resize(rows);
+            lane_read(TT_BM_LANE_REC_ROUTES_OFF, lane_rr_.data(), size_t(rows) * sizeof(q38lane::LaneRowRoute));
+            lane_xrec_.resize(q38lane::rec_x_bytes(rows) / 2u);
+            lane_read(TT_BM_LANE_REC_X_OFF, lane_xrec_.data(), q38lane::rec_x_bytes(rows));
+            lane_x_.resize(size_t(rows) * TT_Q38_DIM);
+            q38lane::untile_x(lane_xrec_.data(), rows, lane_x_.data());
+            q38lane::build_routes(hdr, ids, lane_rr_.data(), lane_routes_);
+            lane_out_.assign(size_t(rows) * TT_Q38_DIM, 0.0f);
+            const q38lane::CpuLaneJob job{hdr.layer, rows, lane_x_.data(), lane_routes_.data(),
+                                          uint32_t(lane_routes_.size())};
+            const auto tc = std::chrono::steady_clock::now();
+            lane_compute_(job, lane_out_.data());
+            lane_stats_.compute_us +=
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tc).count();
+            lane_stats_.routes += lane_routes_.size();
+            lane_stats_.cpu_experts += hdr.n_cpu;
+        } catch (const std::exception &e) {
+            err = e.what();
+            lane_out_.assign(size_t(rows) * TT_Q38_DIM, 0.0f);
+        } catch (...) {
+            err = "unknown exception";
+            lane_out_.assign(size_t(rows) * TT_Q38_DIM, 0.0f);
+        }
+        lane_p3_.resize(size_t(rows) * 640u);
+        for (size_t c = 0; c < num_chips_; ++c) {
+            try {
+                q38lane::split_p3(lane_out_.data(), rows, uint32_t(c), lane_p3_.data());
+                session_.write_root_l1(c, TT_BM_L1_LANE_P3_ADDR, lane_p3_.data(), lane_p3_.size() * sizeof(float));
+            } catch (const std::exception &e) {
+                if (err.empty()) err = std::string("p3 write: ") + e.what();
+            } catch (...) {
+                if (err.empty()) err = "p3 write: unknown exception";
+            }
+            try { // always try the sequence word, so no chip is left waiting
+                session_.write_root_l1_u32(c, TT_BM_L1_LANE_SEQ_ADDR, tag);
+            } catch (...) {
+                if (err.empty()) err = "sequence word write failed on chip " + std::to_string(c);
+            }
+        }
+        ++lane_stats_.layers;
+        lane_stats_.host_us += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+        if (!err.empty()) {
+            ++lane_stats_.failures;
+            if (!lane_fail_) {
+                lane_fail_ = true;
+                lane_fail_msg_ = "layer " + std::to_string(hdr.layer) + ": " + err;
+            }
         }
     }
 
@@ -723,6 +827,17 @@ class Qwen38UnifiedRuntime {
     uint32_t dvfs_min_toks_ = 129u;
     uint32_t extra_bm_flags_ = 0u;
     uint32_t extra_dec_flags_ = 0u;
+    // Q-L B3 CPU lane state (enable_cpu_lane / lane_serve).
+    bool lane_on_ = false, lane_fail_ = false;
+    uint32_t lane_rec_dram_ = 0u, lane_last_tag_ = 0xFFFFFFFFu;
+    const volatile uint8_t *lane_host_rec_ = nullptr;
+    q38lane::CpuLaneCompute lane_compute_;
+    q38lane::CpuLaneStats lane_stats_{};
+    std::string lane_fail_msg_;
+    std::vector<q38lane::LaneRowRoute> lane_rr_;
+    std::vector<uint16_t> lane_xrec_, lane_x_;
+    std::vector<q38lane::CpuLaneRoute> lane_routes_;
+    std::vector<float> lane_out_, lane_p3_;
     ActiveImage active_ = ActiveImage::none;
     uint32_t cmd_seq_ = 0u;
     uint32_t host_cmd_epoch_ = 0u;

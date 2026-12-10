@@ -4,6 +4,7 @@
 #include "constants.h"
 #include "qwen38_expert_slots_test.h"
 #include "qwen38_b1b_bm_test.h"
+#include "qwen38_cpu_lane_test.h"
 #include "qwen38_b1b_pf_test.h"
 #include "qwen38_prefix_cache.h"
 #include "qwen38_grammar_test.h"
@@ -1201,6 +1202,9 @@ int main() {
         test_b1b_bm_partition();
         std::printf("b1b batch_mtp: router partition (E 64-512), top-k selection, union and route totals: pass\n");
         test_b1b_pf_math();
+        // tt-strata (Q-L B3): the CPU expert lane's selection rule (shared with the firmware), record parsing and p3 layout.
+        q38lane_test::run_all();
+        std::printf("cpu lane: selection rule, lane rows, record -> routes/x, weights bit-equal, p3 split, e2e: pass\n");
     } catch (const std::exception &error) {
         std::cerr << "test failure: " << error.what() << '\n';
         return 1;

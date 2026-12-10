@@ -61,6 +61,7 @@
 #define TT_BM_FLAG_GRAMMAR_MASK (1u << 16) // Per-row ShardedStripMask allow-mask applied BEFORE top-32 & LSE!
 #define TT_BM_FLAG_HIFI2 (1u << 17)        // tt-strata Q-L A3: opt-in BFP8 dense matvecs at HiFi2 (mvmul_strip_lofi -> hifi2)
 #define TT_BM_FLAG_P2P_PULL_STRESS (1u << 18) // tt-strata Q-L B0/B2: opt-in concurrent PCIe pull stress on helper 55 during P2P
+#define TT_BM_FLAG_CPU_LANE (1u << 19)        // tt-strata Q-L B3: CPU expert lane (layers with lane_pick_addr; serving image only)
 // tt-strata Q-L B3: the pull-stress helper behind TT_BM_FLAG_P2P_PULL_STRESS is built only on request
 // (`make.py --env TT_BM_PULL_STRESS=1` defines TT_BM_WITH_PULL_STRESS=1 for the firmware AND the host), so the serving
 // batch_mtp image keeps its bytes for B3; a host built without it refuses TT_Q38_P2P_PULL_STRESS.
@@ -139,6 +140,48 @@ static_assert(TT_BM_L1_GDN_CONV_B8_ADDR + 36u * 8u * 384u <= TT_BM_L1_GDN_CONV_A
 static_assert(TT_BM_L1_GDN_CW_ADDR + 0x4000u == TT_BM_L1_TRACE_ADDR);
 static_assert(TT_BM_L1_TRACE_ADDR + TT_BM_L1_TRACE_BYTES == 0x180000u);
 
+// tt-strata Q-L B3 CPU expert lane (TT_BM_FLAG_CPU_LANE, serving batch_mtp image; qwen38_cpu_lane_shared.h, qwen38_cpu_lane.h).
+// Per layer with lane_pick_addr != 0, every root drops the same CPU experts from its union. Chip 0's root writes the record
+// to the host: X_ACT when the MoE stage starts (every lane layer: it is known before the router), then, once the union shows
+// CPU experts, the rows' routes, the CPU ids and the header (last, after a fence read). The record goes into a pinned
+// device-writable host buffer (lane_rec_host_*: non-posted NoC writes to the PCIe tile, queue273's probe) or, without one,
+// into DRAM ch 0 (lane_rec_dram_addr) for the host to read over BAR. Every root then waits for the host's FP32 partial p3
+// (host MMIO into its L1 + sequence word) before the owners' sum; the owners add p3 into the shared-expert part before the
+// one BF16 rounding. L1 (inside SUB_BUF, above the SwiGLU all-gather, 4 x (11 R x 320 B) <= 0x37000 at R = 16):
+#define TT_BM_LANE_MAX_ROWS 16u                                   // the lane runs only for R <= 16 (verify R = 5)
+#define TT_BM_LANE_MAX_CPU 16u                                    // CPU experts a layer at most
+#define TT_BM_LANE_ROW_BYTES 128u                                 // pick[64] (misses to pull at n misses) + force mask[64]
+#define TT_BM_L1_LANE_P3_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x60000u)  // every core: p3 [40 blk][R][16] FP32 (<= 40 KB at R 16)
+#define TT_BM_L1_LANE_ROW_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x72400u) // root: this layer's lane row (128 B)
+#define TT_BM_L1_LANE_HDR_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x72480u) // root: record header (64 B) + CPU expert ids (64 B)
+#define TT_BM_L1_LANE_SEQ_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x72500u) // root: the host's p3 sequence word (= the record tag)
+#define TT_BM_L1_LANE_FLAG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x72540u) // every core: p3-delivered flag (+16: root's mcast source)
+#define TT_BM_L1_LANE_TIME_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x72580u) // root chip 0: this layer's timing words (16 B)
+#define TT_BM_L1_LANE_FENCE_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x725C0u) // root chip 0: the fence read's landing (64 B)
+static_assert(TT_BM_L1_LANE_P3_ADDR + 40u * TT_BM_LANE_MAX_ROWS * 64u <= TT_BM_L1_SUB_BUF_ADDR + 0x70000u);
+static_assert(4u * ((TT_Q38_TOP_K + 1u) * TT_BM_LANE_MAX_ROWS * 320u + 256u) <= TT_BM_L1_LANE_P3_ADDR - TT_BM_L1_SUB_BUF_ADDR);
+static_assert(TT_BM_L1_LANE_FENCE_ADDR + 64u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000u);
+// The record (host buffer or DRAM copy): header | CPU ids | the rows' BmRowRoute (top-k ids, raw logits) | X_ACT (R = 1:
+// 5,120 B row-major; else ng x 40 KB tiled) | per-layer timing words [48][16 B]. The host buffer is pinned 2 MiB.
+#define TT_BM_LANE_REC_IDS_OFF 0x40u
+#define TT_BM_LANE_REC_ROUTES_OFF 0x80u
+#define TT_BM_LANE_REC_X_OFF 0x1000u
+#define TT_BM_LANE_REC_TIME_OFF 0x18000u
+#define TT_BM_LANE_REC_BYTES 0x18400u
+static_assert(TT_BM_LANE_REC_ROUTES_OFF + TT_BM_LANE_MAX_ROWS * 80u <= TT_BM_LANE_REC_X_OFF);
+static_assert(TT_BM_LANE_REC_X_OFF + 2u * TT_BM_X_GROUP_STRIDE <= TT_BM_LANE_REC_TIME_OFF);
+struct BmLaneHdr {
+    uint32_t tag;      // (cmd seq << 6) | layer: written last; the host's p3 sequence word repeats it
+    uint32_t layer;
+    uint32_t rows;
+    uint32_t n_cpu;    // CPU experts (ids at +64, ascending selection order: forced first, then misses)
+    uint32_t n_miss;   // misses in the union (forced experts excluded)
+    uint32_t n_unique; // experts left on the device
+    uint32_t top_k;
+    uint32_t pad[9];
+};
+static_assert(sizeof(BmLaneHdr) == 64u);
+
 struct BmTraceEvent {
     uint32_t tag;
     uint32_t arg;
@@ -201,6 +244,7 @@ struct BmLayerDesc {
     uint32_t moe_ek;              // expert count | top-k << 16 (q38_moe_n_experts / q38_moe_top_k; 0 = 512, 10)
     uint32_t moe_n_slots;         // slots in this layer's expert region
     uint32_t host_layer_off64;    // Q-L B2: (byte offset from host_arena_base) >> 6; 0xFFFFFFFFu = no host backing
+    uint32_t lane_pick_addr;      // Q-L B3: DRAM ch 0: generation 0's 128 B lane row (pick[64] + force mask[64]); 0 = no lane
 };
 static_assert(sizeof(BmLayerDesc) <= 160u);
 
@@ -244,6 +288,9 @@ struct BmGlobalDesc {
     uint32_t host_arena_hi;
     uint32_t host_exp_stride;     // bytes per expert quarter in host arena (691,200 B on TP4)
     uint32_t route_log_dram_addr; // DRAM ch 0 (Chip 0): 48 x (128 or 640 B) packed routing log (0 = off)
+    uint32_t lane_rec_dram_addr;  // Q-L B3: DRAM ch 0 (Chip 0): CPU-lane record + per-layer timing (TT_BM_LANE_REC_BYTES; 0 = off)
+    uint32_t lane_rec_host_lo;    // Q-L B3: the record's host buffer (pinned device-writable, PCIe IOVA; 0:0 = use the DRAM copy)
+    uint32_t lane_rec_host_hi;
 };
 constexpr uint32_t kBmLayersBytes = TT_Q38_TOTAL_LAYERS * sizeof(BmLayerDesc);
 constexpr uint32_t kBmGlobalOff = (kBmLayersBytes + 63u) & ~63u;

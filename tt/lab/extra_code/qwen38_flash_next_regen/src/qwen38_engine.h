@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "qwen38_bm_dev_util.h"
+#include "qwen38_cpu_lane_pool.h"
 #include "qwen38_hf_tok.h"
 #include "qwen38_prefix_cache.h"
 #include "qwen38_serve.h"
@@ -127,12 +128,37 @@ class UnifiedEngine {
         cfg.reserve_vision_mb = want_vis ? 140u : 0u;
         cfg.expert_slots = q38slots::slot_layout_from_env(); // TT_Q38_EXPERT_LAYOUT, TT_Q38_EXPERT_SPARES
         cfg.host_tier = hto;
+        cfg.cpu_lane = q38lane::opts_from_env(); // Q-L B3: TT_Q38_CPU_LANE, _CPU, _FORCE, _DRAM
+        // Q-L B3 H2: the ExpertPool compute over the pack's GGUF experts (TT_Q38_CPU_LANE_PACK=<dir>:<tier>), registered before
+        // the engine pins its threads (the pool reads the caller's allowed CPUs when it is built).
+        if (cfg.cpu_lane.enabled && !q38lane::compute_slot()) {
+            std::printf("[serve] CPU lane pool: %s\n", q38lane::register_pool_compute(q38lane::pool_opts_from_env()).c_str());
+        }
+        if (cfg.cpu_lane.enabled && !q38lane::compute_slot()) {
+            throw std::runtime_error("TT_Q38_CPU_LANE=1 needs a registered CPU-lane compute (q38lane::compute_slot())");
+        }
         // Q-L B1b: TT_Q38_TOP_K_OVERRIDE = 1..10 routes every layer to that top-k (e.g. a K = 8 device smoke on the top-10 .ttq);
         // unset = the .ttq header's top-k.
         cfg.top_k_override = q38slots::parse_env_u32_range("TT_Q38_TOP_K_OVERRIDE", std::getenv("TT_Q38_TOP_K_OVERRIDE"), 0u,
                                                            1u, TT_Q38_MAX_TOP_K);
 
         q38uni::load_unified_model(rt_, ttq, cfg, md_);
+        if (md_.lane_opts.enabled && q38lane::registered_pool() != nullptr) {
+            for (uint32_t l = 0u; l < TT_Q38_LAYERS; ++l) {
+                if (q38lane::registered_pool()->n_experts(l) != md_.backbone_experts) {
+                    throw std::runtime_error("CPU lane: the GGUF pack (TT_Q38_CPU_LANE_PACK) has " +
+                                             std::to_string(q38lane::registered_pool()->n_experts(l)) + " experts in layer " +
+                                             std::to_string(l) + ", the .ttq " + std::to_string(md_.backbone_experts) +
+                                             ": not the pack this .ttq was converted from");
+                }
+            }
+        }
+        if (md_.lane_opts.enabled) {
+            rt_.enable_cpu_lane(md_.lane_rec_dram_addr, md_.lane_host.pinned ? md_.lane_host.va : nullptr,
+                                q38lane::compute_slot());
+            opts_.bm_flags |= TT_BM_FLAG_CPU_LANE;
+            rt_.set_extra_flags(opts_.bm_flags, opts_.dec_flags);
+        }
         host_tier_.init(md_.host_tier_opts, TT_Q38_LAYERS, md_.backbone_experts, md_.resident_slots, md_.backbone_spares,
                         md_.host_arena_bytes_total);
         if (md_.host_tier_opts.enabled()) {
@@ -374,6 +400,7 @@ class UnifiedEngine {
     q38uni::UnifiedModelDesc md_;
     q38slots::HostExpertTier host_tier_;
     std::vector<uint8_t> rlog_buf_;
+    q38lane::CpuLaneStats lane_prev_{}; // Q-L B3: the CPU lane's counters at the last request's summary line
     std::vector<uint16_t> pf_hist_buf_;
     q38uni::UnifiedVisionTower vis_;
     PagedPrefixCache pcache_;

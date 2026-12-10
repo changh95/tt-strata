@@ -522,6 +522,36 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
         bl.host_layer_off64 = pl.host_layer_off64 =
             (bp.host_tier && l < cfg.max_layers) ? uint32_t((uint64_t(l) * host_layer_bytes) >> 6) : 0xFFFFFFFFu;
     }
+    // Q-L B3: the CPU expert lane's rows, record and host buffer (backbone layers only; the MTP layer never uses the lane).
+    md.lane_opts = cfg.cpu_lane;
+    if (md.lane_opts.enabled) {
+        constexpr uint32_t kRow = TT_BM_LANE_ROW_BYTES;
+        md.lane_rows_addr = rt.alloc_dram_ch0(cfg.max_layers * 2u * kRow);
+        std::vector<uint8_t> rows(size_t(cfg.max_layers) * 2u * kRow, 0u);
+        uint8_t row[kRow];
+        q38lane::make_lane_row(md.lane_opts.cpu_per_layer, md.lane_opts.force, row);
+        for (uint32_t i = 0u; i < cfg.max_layers * 2u; ++i) std::memcpy(rows.data() + size_t(i) * kRow, row, kRow);
+        for (size_t c = 0u; c < nc; ++c) rt.session().write_dram(c, 0u, md.lane_rows_addr, rows.data(), rows.size());
+        md.lane_rec_dram_addr = rt.alloc_dram_ch0(TT_BM_LANE_REC_BYTES);
+        std::vector<uint8_t> zr(TT_BM_LANE_REC_BYTES, 0u);
+        rt.session().write_dram(0u, 0u, md.lane_rec_dram_addr, zr.data(), zr.size());
+        md.bm_gd.lane_rec_dram_addr = md.lane_rec_dram_addr;
+        if (!md.lane_opts.dram_record && rt.is_silicon()) {
+            md.lane_host = rt.session().alloc_host_arena(0u, 2u << 20);
+            rt.session().pin_host_arena_rw(md.lane_host);
+            if (md.lane_host.iova == 0u) // the firmware takes IOVA 0 as "no host buffer" and would write the record to DRAM
+                throw std::runtime_error("CPU lane: the device-writable pin returned IOVA 0");
+            md.bm_gd.lane_rec_host_lo = uint32_t(md.lane_host.iova);
+            md.bm_gd.lane_rec_host_hi = uint32_t(md.lane_host.iova >> 32);
+        }
+        for (uint32_t l = 0u; l < cfg.max_layers && l < TT_Q38_LAYERS; ++l)
+            md.bm_layers[l].lane_pick_addr = md.lane_rows_addr + l * 2u * kRow;
+        std::printf("[serve] CPU lane: %u CPU expert(s)/layer, %zu forced, record %s (%u B)\n",
+                    md.lane_opts.cpu_per_layer, md.lane_opts.force.size(),
+                    md.lane_host.pinned ? "in a pinned device-writable host buffer" : "in DRAM ch 0 (BAR reads)",
+                    TT_BM_LANE_REC_BYTES);
+        std::fflush(stdout);
+    }
     rt.set_expert_gen(md.slots.active_gen());
     std::printf("[serve] Expert slots: layout=%s seed=%llu spares=%u slots/layer=%u(mtp=%u) table=%s | read-back: %u of %u sampled slots "
                 "hold the expert their table names | experts=%u(mtp=%u) top_k=%u\n",

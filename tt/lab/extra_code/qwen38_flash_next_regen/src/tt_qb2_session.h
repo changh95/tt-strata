@@ -106,6 +106,10 @@ class TtQb2Session {
     // One-step convenience flow: pin_host_ro(bytes) allocates, pre-dirties, and pins all chips atomically.
     PinnedHostArena alloc_host_arena(size_t r, size_t bytes, size_t total_reserve_bytes = 0u);
     void pin_host_arena_ro(PinnedHostArena &arena, bool zero_fill = false);
+    // tt-strata Q-L B3: pin an alloc_host_arena() buffer DEVICE-WRITABLE (PIN_PAGES flags 0: FOLL_WRITE, DMA_BIDIRECTIONAL,
+    // the low PCIe window, no iATU; queue273's probe) for the CPU lane's record. Zero-filled first; close() drains and
+    // unpins it like the read-only arenas.
+    void pin_host_arena_rw(PinnedHostArena &arena);
     std::vector<PinnedHostArena> pin_host_ro(size_t bytes);
     void seal_host_ro(PinnedHostArena &arena);
     void unpin_host_ro(PinnedHostArena &arena);
@@ -121,6 +125,7 @@ class TtQb2Session {
     static std::string hwmon_summary();
 
   private:
+    void pin_host_arena_flags(PinnedHostArena &arena, bool zero_fill, uint32_t flags);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

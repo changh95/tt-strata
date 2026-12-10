@@ -79,8 +79,27 @@ def rules(ctx):
         matvec_objects.append(obj)
     o_files += matvec_objects
 
+    # tt-strata Q-L B3 (H2): Strata's CPU expert kernels (upstream src/kernels/cpu with the native ggml-cpu rows and the vendored
+    # third_party/strata-ggml, all unmodified) for the CPU expert lane, static and position-independent, built by Strata's own
+    # CMake (tools/build_cpu_kernels.sh: cmake + ninja into _out/cpuk). Strata's headers are -isystem, so tt-lab's -Werror
+    # warnings stay on for src/qwen38_cpu_lane_pool*.cpp only.
+    cpuk_libs = ['_out/cpuk/libstrata_kernels_cpu.a', '_out/cpuk/ggml/src/libggml-cpu.a', '_out/cpuk/ggml/src/libggml-base.a']
+    ctx.rule(['_out/cpuk.stamp', *cpuk_libs], 'tools/build_cpu_kernels.sh',
+             cmd=['bash', 'tools/build_cpu_kernels.sh', '_out/cpuk.stamp'])
+    lane_opts = ['-isystem', '../../../../include', '-isystem', '../../../../third_party/strata-ggml/ggml/include']
+    for file in ['qwen38_cpu_lane_pool.cpp', 'qwen38_cpu_lane_pool_test.cpp']:
+        o_file = f'_out/{file.replace(".cpp", ".o")}'
+        ctx.rule(o_file, f'src/{file}', cmd=['g++', *compile_opts, *lane_opts, '-MMD', '-c', f'src/{file}', '-o', o_file],
+                 depfile=o_file.replace('.o', '.d'))
+    lane_test_objects = ['_out/qwen38_cpu_lane_pool_test.o', '_out/qwen38_cpu_lane_pool.o']
+    ctx.rule('_out/test-cpu-lane-pool', [*lane_test_objects, *cpuk_libs],
+             cmd=['g++', *compile_opts, *lane_test_objects, *cpuk_libs, '-o', '_out/test-cpu-lane-pool', '-lpthread', '-lm'])
+
+    # tt-lab links the lane pool too: its `serve` builds the same engine (qwen38_engine.h registers the pool when the lane is on).
     target = '_out/tt-lab'
-    ctx.rule(target, o_files, cmd=['g++', *compile_opts, *o_files, '-o', target, '-ldl'])
+    tt_lab_inputs = [*o_files, '_out/qwen38_cpu_lane_pool.o']
+    ctx.rule(target, [*tt_lab_inputs, *cpuk_libs],
+             cmd=['g++', *compile_opts, *tt_lab_inputs, *cpuk_libs, '-o', target, '-ldl', '-lpthread', '-lm'])
 
     test_o_files = ['_out/tests.o', '_out/tensor.o', '_out/gguf.o', '_out/requant.o', '_out/qwen38_ref.o', '_out/json.o', '_out/sampling.o',
                     '_out/session.o', '_out/unicode.o']
@@ -115,9 +134,13 @@ def rules(ctx):
              cmd=['g++', *compile_opts, '-ffp-contract=off', '-fPIC', '-fvisibility=hidden', '-Isrc', f'-I{capi_dir}', '-MMD', '-c',
                   f'{capi_dir}/strata_lab.cpp', '-o', '_out/pic/strata_lab.o'], depfile='_out/pic/strata_lab.d')
     pic_objects.append('_out/pic/strata_lab.o')
-    ctx.rule('_out/libstrata_lab.so', pic_objects,
+    ctx.rule('_out/pic/qwen38_cpu_lane_pool.o', 'src/qwen38_cpu_lane_pool.cpp',
+             cmd=['g++', *compile_opts, *lane_opts, '-fPIC', '-fvisibility=hidden', '-MMD', '-c', 'src/qwen38_cpu_lane_pool.cpp',
+                  '-o', '_out/pic/qwen38_cpu_lane_pool.o'], depfile='_out/pic/qwen38_cpu_lane_pool.d')
+    pic_objects.append('_out/pic/qwen38_cpu_lane_pool.o')
+    ctx.rule('_out/libstrata_lab.so', [*pic_objects, *cpuk_libs],
              cmd=['g++', *compile_opts, '-shared', '-fPIC', '-Wl,--no-undefined', '-Wl,-soname,libstrata_lab.so',
-                  *pic_objects, '-o', '_out/libstrata_lab.so', '-ldl', '-lpthread'])
+                  '-Wl,--exclude-libs,ALL', *pic_objects, *cpuk_libs, '-o', '_out/libstrata_lab.so', '-ldl', '-lpthread', '-lm'])
 
     target = '_out/test-core'
     ctx.rule(target, test_o_files, cmd=['g++', *compile_opts, *test_o_files, '-o', target])
@@ -357,7 +380,7 @@ def rules(ctx):
         ctx.rule(inc, bin_f,
                  cmd=['/bin/sh', '-c', f"od -An -v -t x1 {bin_f} | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > {inc}"])
 
-    ctx.rule(':build', ['_out/tt-lab', '_out/test-core', '_out/test-serve', '_out/kernels_sfpu.effects'])
+    ctx.rule(':build', ['_out/tt-lab', '_out/test-core', '_out/test-serve', '_out/test-cpu-lane-pool', '_out/kernels_sfpu.effects'])
 
     ctx.rule('_out/core-test.stamp', '_out/test-core',
              cmd=['/bin/sh', '-c', '_out/test-core && touch _out/core-test.stamp'], allow_output=True)
@@ -375,5 +398,7 @@ def rules(ctx):
              allow_output=True)
     ctx.rule('_out/serve-test.stamp', '_out/test-serve',
              cmd=['/bin/sh', '-c', '_out/test-serve && touch _out/serve-test.stamp'], allow_output=True)
-    ctx.rule(':test', ['_out/core-test.stamp', '_out/sfpu-test.stamp', '_out/ab-test.stamp',
+    ctx.rule('_out/cpu-lane-pool-test.stamp', '_out/test-cpu-lane-pool',
+             cmd=['/bin/sh', '-c', '_out/test-cpu-lane-pool && touch _out/cpu-lane-pool-test.stamp'], allow_output=True)
+    ctx.rule(':test', ['_out/core-test.stamp', '_out/cpu-lane-pool-test.stamp', '_out/sfpu-test.stamp', '_out/ab-test.stamp',
                        '_out/collectives-test.stamp', '_out/host-dispatch-test.stamp', '_out/serve-test.stamp'])

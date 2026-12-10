@@ -4402,11 +4402,19 @@ PinnedHostArena TtQb2Session::alloc_host_arena(size_t r, size_t bytes, size_t to
 }
 
 void TtQb2Session::pin_host_arena_ro(PinnedHostArena &arena, bool zero_fill) {
+    pin_host_arena_flags(arena, zero_fill, TENSTORRENT_PIN_PAGES_READ_ONLY);
+}
+
+void TtQb2Session::pin_host_arena_rw(PinnedHostArena &arena) {
+    pin_host_arena_flags(arena, true, 0u);
+}
+
+void TtQb2Session::pin_host_arena_flags(PinnedHostArena &arena, bool zero_fill, uint32_t flags) {
     if (!impl_ || !impl_->opened) {
-        throw std::runtime_error("TtQb2Session::pin_host_arena_ro: session is not open");
+        throw std::runtime_error("TtQb2Session::pin_host_arena: session is not open");
     }
     if (!arena.va || arena.mapped_bytes == 0u) {
-        throw std::runtime_error("TtQb2Session::pin_host_arena_ro: unallocated arena");
+        throw std::runtime_error("TtQb2Session::pin_host_arena: unallocated arena");
     }
     if (arena.pinned) {
         return;
@@ -4418,11 +4426,11 @@ void TtQb2Session::pin_host_arena_ro(PinnedHostArena &arena, bool zero_fill) {
     }
     const uint32_t chip_id = impl_->grids.at(arena.chip_r).chip_id;
     if (chip_id >= impl_->runtime.chip_count) {
-        throw std::runtime_error("TtQb2Session::pin_host_arena_ro: chip id out of range");
+        throw std::runtime_error("TtQb2Session::pin_host_arena: chip id out of range");
     }
     SiliconDevice &dev = impl_->runtime.devices[chip_id];
     if (dev.fd < 0 || dev.legacy_kmd) {
-        throw std::runtime_error("TtQb2Session::pin_host_arena_ro: chip " + std::to_string(chip_id) +
+        throw std::runtime_error("TtQb2Session::pin_host_arena: chip " + std::to_string(chip_id) +
                                  " requires KMD >= 2.11.0");
     }
     // Guarantee every 4 KiB page is backed by a private physical page (never Linux's shared ZERO_PAGE)
@@ -4442,13 +4450,13 @@ void TtQb2Session::pin_host_arena_ro(PinnedHostArena &arena, bool zero_fill) {
         tenstorrent_pin_pages_out_extended out;
     } pin{};
     pin.in.output_size_bytes = sizeof(pin.out);
-    pin.in.flags = TENSTORRENT_PIN_PAGES_READ_ONLY; // low 58-bit direct PCIe window; 0 iATU consumed
+    pin.in.flags = flags; // READ_ONLY (device pulls) or 0 (device-writable, Q-L B3); low 58-bit direct PCIe window, no iATU
     pin.in.virtual_address = uint64_t(uintptr_t(arena.va));
     pin.in.size = arena.mapped_bytes;
     const auto t0 = std::chrono::steady_clock::now();
     if (ioctl(dev.fd, TENSTORRENT_IOCTL_PIN_PAGES, &pin) != 0) {
         const int err = errno;
-        throw std::runtime_error("TtQb2Session::pin_host_arena_ro: PIN_PAGES of " +
+        throw std::runtime_error("TtQb2Session::pin_host_arena: PIN_PAGES of " +
                                  std::to_string(arena.mapped_bytes >> 20) + " MiB on ring chip " +
                                  std::to_string(arena.chip_r) + " (dev " + std::to_string(chip_id) +
                                  ") failed: " + std::strerror(err));

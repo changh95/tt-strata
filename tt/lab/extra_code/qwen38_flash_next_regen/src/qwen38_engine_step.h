@@ -239,6 +239,32 @@ inline void UnifiedEngine::finalize_slot_output(ActiveSlot &s) {
                 (unsigned long long)s.req.req_id, s.uslot, s.req.is_chat ? "chat" : "cmpl", int(s.req.stream),
                 int(s.req.grammar_prog != nullptr), s.req.prompt_tokens.size(), s.cached_prefix_tokens,
                 s.gen_tokens.size(), s.decode_rounds, ms_rnd, ttft_ms, tps, s.finish_reason.c_str());
+    if (md_.lane_opts.enabled) {
+        // Q-L B3: the lane over this request (host side) and, from the device's timing words, the last step's layers that
+        // had CPU experts: the root's wait for p3 and MoE start -> p3 arrival (1,350 MHz cycles -> us).
+        const q38lane::CpuLaneStats &ls = rt_.cpu_lane_stats();
+        const uint64_t n_rec = ls.layers - lane_prev_.layers;
+        uint32_t tm[TT_Q38_RLOG_LAYERS][4]{};
+        rt_.read_cpu_lane_timing(tm);
+        uint32_t n_l = 0u;
+        double wait_us = 0.0, arr_us = 0.0;
+        for (uint32_t l = 0u; l < TT_Q38_RLOG_LAYERS; ++l) {
+            if (tm[l][0] == 0u) continue;
+            ++n_l;
+            wait_us += double(tm[l][2]) / 1350.0;
+            arr_us += double(tm[l][3]) / 1350.0;
+        }
+        std::printf("[serve] #%llu CPU lane: %llu records, %llu CPU experts, %llu routes, host %.1f us/record (compute %.1f), "
+                    "%llu failures | device (last step, %u layers): p3 wait %.1f us, MoE start -> p3 %.1f us per layer\n",
+                    (unsigned long long)s.req.req_id, (unsigned long long)n_rec,
+                    (unsigned long long)(ls.cpu_experts - lane_prev_.cpu_experts),
+                    (unsigned long long)(ls.routes - lane_prev_.routes),
+                    n_rec ? (ls.host_us - lane_prev_.host_us) / double(n_rec) : 0.0,
+                    n_rec ? (ls.compute_us - lane_prev_.compute_us) / double(n_rec) : 0.0,
+                    (unsigned long long)(ls.failures - lane_prev_.failures), n_l, n_l ? wait_us / n_l : 0.0,
+                    n_l ? arr_us / n_l : 0.0);
+        lane_prev_ = ls;
+    }
     std::fflush(stdout);
 }
 

@@ -746,6 +746,64 @@ moe_down_slice_o2(const BmLayerDesc &ld, const BmMoeUnion &uni, uint32_t rows, u
     }
 }
 
+#if TT_BM_ENABLE_CPU_LANE
+inline bool g_lane_p3 = false;
+// Q-L B3: add block `blk`'s rows of the host's p3 ([40 blk][R][16] FP32, TT_BM_L1_LANE_P3_ADDR) into the part at `dst`;
+// the first call of a layer waits for the root's p3-delivered flag (its value is the union's tag).
+[[gnu::noinline, gnu::optimize("Os")]] static void lane_add_p3(uint32_t dst, uint32_t blk, uint32_t rows) {
+    if (!g_lane_p3) {
+        wait_exact(TT_BM_L1_LANE_FLAG_ADDR, ((const BmMoeUnion *)(TT_BM_L1_SUB_BUF_ADDR + kMoeUnionOff))->pad[1]);
+        g_lane_p3 = true;
+    }
+    auto *pa = (float *)dst;
+    const auto *p3 = (const float *)(TT_BM_L1_LANE_P3_ADDR + blk * rows * 64u);
+    for (uint32_t i = 0u; i < rows * 16u; ++i) pa[i] += p3[i];
+    FENCE(); // the SFPU sum reads the part next
+}
+
+// Q-L B3: write `bytes` of L1 at `src` to the lane record at offset `off`: the host's pinned buffer (non-posted NoC writes
+// to the PCIe tile, the IOVA's high word in NOC_RET_ADDR_MID, restored to 0 for every other write) or the DRAM ch 0 copy.
+[[gnu::noinline, gnu::optimize("Os")]] static void lane_rec_write(uint32_t off, uint32_t src, uint32_t bytes) {
+    const auto &gd = *(const BmGlobalDesc *)(TT_BM_L1_LAYERS_ADDR + kBmGlobalOff);
+    const bool host = (gd.lane_rec_host_lo | gd.lane_rec_host_hi) != 0u;
+    uint64_t a = host ? (((uint64_t(gd.lane_rec_host_hi) << 32) | gd.lane_rec_host_lo) + off) : uint64_t(gd.lane_rec_dram_addr + off);
+    auto *b = (volatile uint32_t *)(NOC0_BASE + NOC_WRITE_BUF * NOC_CMD_BUF_OFFSET);
+    FENCE();
+    while (bytes != 0u) {
+        const uint32_t len = (bytes < 16384u) ? bytes : 16384u;
+        while (b[NOC_CMD_CTRL >> 2]) {
+        }
+        b[NOC_TARG_ADDR_LO >> 2] = src;
+        b[NOC_RET_ADDR_LO >> 2] = uint32_t(a);
+        b[NOC_RET_ADDR_MID >> 2] = uint32_t(a >> 32);
+        b[NOC_RET_ADDR_HI >> 2] = host ? TT_BM_PCIE_COORD : g_cfg.dram_coord[0];
+        b[NOC_PACKET_TAG >> 2] = ID_LANE << 10;
+        b[NOC_AT_LEN_BE >> 2] = len;
+        b[NOC_CMD_CTRL >> 2] = 1u;
+        src += len;
+        a += len;
+        bytes -= len;
+    }
+    while (b[NOC_CMD_CTRL >> 2]) {
+    }
+    b[NOC_RET_ADDR_MID >> 2] = 0u;
+}
+
+// Q-L B3: the record's header goes last: every earlier lane write acked, then (host buffer) a 64 B non-posted read of the
+// record fences the posted PCIe writes (a read does not pass them), then the header with its tag.
+[[gnu::noinline, gnu::optimize("Os")]] static void lane_rec_header(uint32_t tag) {
+    const auto &gd = *(const BmGlobalDesc *)(TT_BM_L1_LAYERS_ADDR + kBmGlobalOff);
+    noc_wait_id(NOC0_BASE, ID_LANE);
+    if ((gd.lane_rec_host_lo | gd.lane_rec_host_hi) != 0u) {
+        noc_read_pcie_async((uint64_t(gd.lane_rec_host_hi) << 32) | gd.lane_rec_host_lo, TT_BM_L1_LANE_FENCE_ADDR, 64u,
+                            ID_LANE);
+        noc_wait_id(NOC0_BASE, ID_LANE);
+    }
+    ((BmLaneHdr *)TT_BM_L1_LANE_HDR_ADDR)->tag = tag;
+    lane_rec_write(0u, TT_BM_L1_LANE_HDR_ADDR, 64u);
+}
+#endif
+
 [[gnu::noinline]] static void moe_helper_down_proj(const BmLayerDesc &ld, uint32_t rows, uint32_t r_dn,
                                                    uint32_t swi_stride, uint32_t blocks, uint32_t out_blk_b,
                                                    uint32_t out_chip_g_b, uint32_t out_stride, uint32_t n_pf_dn) {
@@ -768,6 +826,9 @@ moe_down_slice_o2(const BmLayerDesc &ld, const BmMoeUnion &uni, uint32_t rows, u
     const uint32_t local_x1 = local_x_base + 1280u;
     const uint32_t y_tmp = TT_BM_L1_SCRATCH_ADDR + 0x05000u;
     const uint32_t out_dst_root = (ng == 1u) ? TT_BM_L1_X_ACT_ADDR : TT_BM_L1_SUB_BUF_ADDR;
+#if TT_BM_ENABLE_CPU_LANE
+    g_lane_p3 = false; // Q-L B3: p3 delivered (waited once per layer, before the first owned block's sum)
+#endif
     const uint32_t dma_noc = g_cfg.is_silicon ? NOC1_BASE : NOC0_BASE;
     const uint32_t dma_me = g_cfg.is_silicon ? g_my_noc1 : g_my_noc0;
     const uint32_t acc_bytes = rows * 64u;
@@ -876,6 +937,9 @@ moe_down_slice_o2(const BmLayerDesc &ld, const BmMoeUnion &uni, uint32_t rows, u
             const uint32_t p1_a =
                 sh_on_idle ? (dn_parts + dn_part_str) : (dn_parts + ((blk - b0) * 2u + 1u) * acc_bytes);
             const uint32_t p2_a = dn_parts + 2u * dn_part_str;
+#if TT_BM_ENABLE_CPU_LANE
+            if (uni.pad[0] != 0u) lane_add_p3(sh_on_idle ? p2_a : p1_a, blk, rows); // Q-L B3: p3 joins before the rounding
+#endif
             if (sh_on_idle && !row1 && (rows == 32u || rows <= 8u)) {
                 bm_sfpu_sum_parts_bf16(p0_a, p1_a, p2_a, out_l1, (rows + 3u) >> 2, rows, ng);
             } else {
@@ -955,14 +1019,55 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
 #else
             uint16_t *rlog_buf = nullptr;
 #endif
+#if TT_BM_ENABLE_CPU_LANE
+            // Q-L B3: the CPU lane runs in this layer only on the 4-chip, >= 112-helper form (owners sum by channel with
+            // the shared expert as a third part) and for R <= 16.
+            auto *lane_hdr = (BmLaneHdr *)TT_BM_L1_LANE_HDR_ADDR;
+            const bool lane = g_bm_cpu_lane && ld.lane_pick_addr != 0u && gd.lane_rec_dram_addr != 0u &&
+                              rows <= TT_BM_LANE_MAX_ROWS && g_cfg.num_chips == 4u && g_cfg.num_helpers >= 112u;
+            if (lane) {
+                noc_read_async(g_cfg.dram_coord[0], ld.lane_pick_addr + (g_expert_gen & 1u) * TT_BM_LANE_ROW_BYTES,
+                               TT_BM_L1_LANE_ROW_ADDR, TT_BM_LANE_ROW_BYTES, ID_SLOT_ROW);
+                // X_ACT leaves now (it is known before the router), so the host has x when a record comes.
+                if (g_cfg.chip_idx == 0u)
+                    lane_rec_write(TT_BM_LANE_REC_X_OFF, TT_BM_L1_X_ACT_ADDR, row1 ? (TT_Q38_DIM * 2u) : (ng * TT_BM_X_GROUP_STRIDE));
+            }
+            lane_hdr->n_cpu = 0u;
+            const uint32_t lane_t0 = wall_clock_lo();
+#endif
             moe_root_collect_and_build_union(
                 routes, rows, top_k, r_rtr, uni, rk_dst,
-                slot_row ? (const uint16_t *)(TT_BM_L1_SUB_BUF_ADDR + kMoeSlotRowOff) : nullptr, rlog_buf);
+                slot_row ? (const uint16_t *)(TT_BM_L1_SUB_BUF_ADDR + kMoeSlotRowOff) : nullptr, rlog_buf
+#if TT_BM_ENABLE_CPU_LANE
+                , lane ? (const uint8_t *)TT_BM_L1_LANE_ROW_ADDR : nullptr, lane_hdr
+#endif
+            );
             nu_diag = uni.n_unique;
+#if TT_BM_ENABLE_CPU_LANE
+            const uint32_t n_cpu = lane_hdr->n_cpu;
+            const uint32_t lane_tag = (g_bm_cmd_seq << 6) | layer_idx;
+            uni.pad[0] = n_cpu; // the owners add p3 only when this is non-zero
+            uni.pad[1] = lane_tag;
+#endif
             // Release r_rtr IMMEDIATELY without route_wt (38% smaller mcast, 0 softmax on critical path!)
             constexpr uint32_t kRouteWtOff = uint32_t(offsetof(BmMoeUnion, route_wt));
             mcast_all_src_dst(TT_BM_L1_SUB_BUF_ADDR + kMoeUnionOff, TT_BM_L1_SUB_BUF_ADDR + kMoeUnionOff, kRouteWtOff);
             round_release(r_rtr);
+#if TT_BM_ENABLE_CPU_LANE
+            // The lane record (chip 0): the rows' routes (top-k ids + raw logits; the host computes the weights) and
+            // X_ACT, then the CPU ids; the header (tag) goes last, once these writes are acked (below).
+            const bool rec = (n_cpu != 0u) && (g_cfg.chip_idx == 0u);
+            if (rec) {
+                lane_hdr->layer = layer_idx;
+                lane_hdr->rows = rows;
+                lane_hdr->n_unique = uni.n_unique;
+                lane_hdr->top_k = top_k;
+                lane_rec_write(TT_BM_LANE_REC_ROUTES_OFF, TT_BM_L1_SUB_BUF_ADDR + kMoeRowRouteOff,
+                               rows * uint32_t(sizeof(BmRowRoute)));
+                lane_rec_write(TT_BM_LANE_REC_IDS_OFF, TT_BM_L1_LANE_HDR_ADDR + 64u, 64u);
+                lane_rec_header(lane_tag);
+            }
+#endif
 
             // Compute bit-exact top-k softmax & mcast route_wt 100% hidden inside r_swi (45-171 us)!
             moe_root_finish_route_wt(routes, rows, top_k, rk_dst, uni);
@@ -971,7 +1076,9 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
 #if TT_BM_ENABLE_HOST_PULL
             if (log_it) {
                 const uint32_t rstride = (rows <= 5u) ? TT_Q38_RLOG_STRIDE_SMALL : TT_Q38_RLOG_STRIDE_LARGE;
-                const uint32_t rbytes = (4u + nu_diag * 2u + 63u) & ~63u;
+                // The log's own entry count (rlog[0]): it also lists the CPU lane's experts, which left uni.n_unique (B3).
+                const uint32_t n_log = ((const volatile uint16_t *)(TT_BM_L1_SUB_BUF_ADDR + kMoeRouteLogOff))[0];
+                const uint32_t rbytes = (4u + n_log * 2u + 63u) & ~63u;
                 FENCE();
                 noc_write_async(g_cfg.dram_coord[0], gd.route_log_dram_addr + layer_idx * rstride,
                                 TT_BM_L1_SUB_BUF_ADDR + kMoeRouteLogOff, (rbytes < rstride) ? rbytes : rstride,
@@ -979,6 +1086,25 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
             }
 #endif
             round_gather_eth(g_cfg.num_helpers, TT_BM_L1_SUB_BUF_ADDR, swi_stride, r_swi);
+#if TT_BM_ENABLE_CPU_LANE
+            // Every chip: wait for the host's p3 (its sequence word repeats the tag), hand it to every core, then the flag
+            // the owners wait on before their sum (data first: the same ordering round_release uses).
+            if (n_cpu != 0u) {
+                const uint32_t tw = wall_clock_lo();
+                wait_exact(TT_BM_L1_LANE_SEQ_ADDR, lane_tag);
+                const uint32_t t_arrive = wall_clock_lo();
+                mcast_all_src_dst(TT_BM_L1_LANE_P3_ADDR, TT_BM_L1_LANE_P3_ADDR, rows * 2560u);
+                round_release_word(TT_BM_L1_LANE_FLAG_ADDR + 16u, TT_BM_L1_LANE_FLAG_ADDR, lane_tag);
+                if (g_cfg.chip_idx == 0u) { // timing words for the host's cost model (B3 F5)
+                    auto *tm = (uint32_t *)TT_BM_L1_LANE_TIME_ADDR;
+                    tm[0] = n_cpu;
+                    tm[1] = lane_hdr->n_miss;
+                    tm[2] = t_arrive - tw;      // cycles the root waited for p3
+                    tm[3] = t_arrive - lane_t0; // cycles from the MoE stage's start to p3's arrival
+                    lane_rec_write(TT_BM_LANE_REC_TIME_OFF + layer_idx * 16u, TT_BM_L1_LANE_TIME_ADDR, 16u);
+                }
+            }
+#endif
 
             bm_ring_ag_prime((ng == 1u) ? TT_BM_L1_X_ACT_ADDR : TT_BM_L1_SUB_BUF_ADDR, out_stride);
             round_collect(blocks, r_dn);
@@ -993,6 +1119,9 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
             if (log_it) {
                 noc_wait_id(NOC0_BASE, ID_SLOT_ROW);
             }
+#endif
+#if TT_BM_ENABLE_CPU_LANE
+            if (lane) noc_wait_id(NOC0_BASE, ID_LANE); // the X / timing writes (the next stage reuses X_ACT)
 #endif
         } else {
             wait_round(r_dn);

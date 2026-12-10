@@ -18,6 +18,7 @@
 #define TT_BM_ENABLE_HOST_PULL 1
 #endif
 #define TT_BM_ENABLE_PULL_STRESS (TT_BM_ENABLE_HOST_PULL && TT_BM_WITH_PULL_STRESS)
+#define TT_BM_ENABLE_CPU_LANE TT_BM_ENABLE_HOST_PULL // tt-strata Q-L B3: serving image only (the _test image has no host tier)
 
 namespace q38bm {
 
@@ -41,6 +42,7 @@ constexpr uint32_t ID_CAST = 4u;
 constexpr uint32_t ID_SYNC = 5u;
 constexpr uint32_t ID_SEQ = 12u;
 constexpr uint32_t ID_PCIE = 14u;
+constexpr uint32_t ID_LANE = 13u; // tt-strata Q-L B3: CPU-lane record writes (root, MoE stage only; 13 is MTP's otherwise)
 
 inline BmConfig g_cfg{};
 inline uint32_t g_my_noc0 = 0u;
@@ -56,6 +58,10 @@ inline uint32_t g_mcast_ctrl[2]{};
 inline uint32_t g_mcast_ctrl_noself[2]{};
 #if TT_BM_ENABLE_HOST_PULL
 inline uint32_t g_p2p_cycles = 0u;
+#endif
+#if TT_BM_ENABLE_CPU_LANE
+inline bool g_bm_cpu_lane = false; // TT_BM_FLAG_CPU_LANE of the current command
+inline uint32_t g_bm_cmd_seq = 0u; // the current command's seq (the lane record tag is (seq << 6) | layer)
 #endif
 #if TT_BM_ENABLE_PULL_STRESS
 inline bool g_p2p_pull_stress = false;

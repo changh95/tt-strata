@@ -5,6 +5,7 @@
 // and Dynamic Prefill-Slot Descriptor Binder for `Qwen38UnifiedRuntime`.
 #pragma once
 
+#include "qwen38_cpu_lane.h"
 #include "qwen38_host_tier.h"
 #include "qwen38_unified_wt.h"
 
@@ -23,6 +24,7 @@ struct UnifiedLoadConfig {
     uint32_t reserve_vision_mb = 0u; // ~450 MiB if VisionTower will be loaded next
     q38slots::SlotLayoutOpts expert_slots{}; // expert slot tables (default: an identity table; q38slots::slot_layout_from_env)
     q38slots::HostTierOpts host_tier{};      // Q-L B2: budgeted GDDR6 + pinned host-RAM expert tier & LFU-decay swaps
+    q38lane::CpuLaneOpts cpu_lane{};         // Q-L B3: CPU expert lane (TT_Q38_CPU_LANE*)
     uint32_t top_k_override = 0u;            // Q-L B1b: routed top-k for every layer (1..10); 0 = the .ttq header's (10 if unset)
 };
 
@@ -72,6 +74,13 @@ struct UnifiedModelDesc {
     uint32_t resident_slots = TT_Q38_NUM_EXPERTS;
     uint32_t backbone_spares = 0u;
     uint64_t host_arena_bytes_total = 0u;
+
+    // Q-L B3: CPU expert lane: per-layer lane rows (2 generations x 128 B, every chip), chip 0's record (DRAM ch 0 copy) and
+    // the pinned device-writable record buffer (chip 0; unpinned by TtQb2Session::close).
+    q38lane::CpuLaneOpts lane_opts{};
+    uint32_t lane_rows_addr = 0u;
+    uint32_t lane_rec_dram_addr = 0u;
+    PinnedHostArena lane_host{};
 
     // Q-L B1b: per-layer routed-expert counts (49 entries) and the routed top-k of every layer (moe_ek = E | K << 16).
     std::vector<uint32_t> layer_experts;

@@ -131,6 +131,23 @@ static inline void round_release(uint32_t seq) {
     bm_trace(8u, seq);
 }
 
+#if TT_BM_ENABLE_CPU_LANE
+// Q-L B3: put `val` at `src` and multicast it to `dst` on every core once the earlier multicasts have left (the ordering
+// round_release uses), so a core that sees `val` sees the data multicast before it.
+[[gnu::noinline, gnu::optimize("Os")]] static void round_release_word(uint32_t src, uint32_t dst, uint32_t val) {
+    while (PHYS_RD32(NOC0_BASE + NOC_CAST_BUF * NOC_CMD_BUF_OFFSET + NOC_CMD_CTRL)) {
+    }
+    noc_wait_wr_sent(NOC0_BASE, ID_CAST);
+    if (g_cfg.is_silicon) {
+        while (PHYS_RD32(NOC1_BASE + NOC_CAST_BUF * NOC_CMD_BUF_OFFSET + NOC_CMD_CTRL)) {
+        }
+        noc_wait_wr_sent(NOC1_BASE, ID_CAST);
+    }
+    PHYS_WR32(src, val);
+    mcast_all_src_dst(src, dst, 4u);
+}
+#endif
+
 // True when hybrid PCIe P2P fast path is active on 4-chip gr64 silicon for `stride_bytes <= TT_BM_P2P_MAX_STRIDE`.
 inline bool bm_p2p_use(uint32_t stride_bytes) {
     if (g_cfg.num_chips <= 1u || !g_cfg.is_silicon || g_cfg.num_leads < 8u || g_cfg.num_helpers < 112u)

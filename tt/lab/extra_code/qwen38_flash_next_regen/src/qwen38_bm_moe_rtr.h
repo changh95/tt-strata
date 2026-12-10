@@ -6,6 +6,7 @@
 #pragma once
 
 #include "qwen38_bm_qsa.h"
+#include "qwen38_cpu_lane_shared.h"
 
 namespace q38bm {
 
@@ -131,11 +132,49 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
 // 100% overlapped with `moe_helper_gate_up` (`r_swi`, 45-171 us) AFTER releasing `r_rtr`!
 // With an expert slot row (`slot_row` != nullptr, read under ID_SLOT_ROW), `exp_id[u]` holds the expert's weight slot; the
 // order, `row_off`, `route_row` and `exp_gmask` stay by expert id.
+#if TT_BM_ENABLE_CPU_LANE
+// Q-L B3: the layer's CPU experts (qwen38_cpu_lane_shared.h) from the union's expert mask and route counts; ids into
+// lane_hdr + 64, their bits into cpu_bm.
+[[gnu::noinline, gnu::optimize("Os")]] static void moe_lane_select(const uint32_t *emask, const uint16_t *e_info,
+                                                                   const uint16_t *slot_row, const uint8_t *lane_row,
+                                                                   BmLaneHdr *lane_hdr, uint32_t *cpu_bm) {
+    uint16_t me[64], fe[TT_BM_LANE_MAX_CPU];
+    uint8_t mc[64];
+    uint32_t nm = 0u, nf = 0u, nt = 0u;
+    for (uint32_t w = 0u; w < TT_Q38_NUM_EXPERTS / 32u; ++w) {
+        uint32_t m = emask[w];
+        while (m != 0u) {
+            const uint32_t e = (w << 5) | uint32_t(__builtin_ctz(m));
+            m &= m - 1u;
+            ++nt;
+            if (q38_lane_forced(lane_row, e)) {
+                if (nf < TT_BM_LANE_MAX_CPU) fe[nf++] = uint16_t(e);
+            } else if (nm < 64u && slot_row != nullptr && q38_slot_is_miss(q38_slot_of(slot_row, e))) {
+                me[nm] = uint16_t(e);
+                mc[nm] = uint8_t(e_info[e] & 0xFFu);
+                ++nm;
+            }
+        }
+    }
+    auto *ids = reinterpret_cast<uint16_t *>(reinterpret_cast<uint8_t *>(lane_hdr) + 64u);
+    const uint32_t n_cpu = q38_lane_pick_cpu(me, mc, nm, fe, nf, nt, lane_row, TT_BM_LANE_MAX_CPU, ids);
+    for (uint32_t i = 0u; i < n_cpu; ++i) cpu_bm[ids[i] >> 5] |= 1u << (ids[i] & 31u);
+    lane_hdr->n_cpu = n_cpu;
+    lane_hdr->n_miss = nm;
+}
+#endif
+
+// tt-strata Q-L B3: with `lane_row` (the layer's 128 B lane row in L1), the CPU experts (forced + the misses beyond
+// pick[n_miss], qwen38_cpu_lane_shared.h) are dropped from the union: their routes get rk_dst = 0xFFFF and leave n_routes,
+// so every later stage (the shared expert at route uni.n_routes + r included) sees only device experts. `lane_hdr` gets
+// n_cpu, n_miss and the CPU ids (at +64). The routing log still lists every unique expert (CPU ones as misses or resident).
 [[gnu::noinline]] static void moe_root_collect_and_build_union(const BmRowRoute *routes, uint32_t rows, uint32_t top_k,
                                                                uint32_t r_rtr, BmMoeUnion &uni,
                                                                uint16_t rk_dst[kMoeMaxRoutes],
                                                                const uint16_t *slot_row,
-                                                               uint16_t *rlog_out = nullptr) {
+                                                               uint16_t *rlog_out = nullptr,
+                                                               const uint8_t *lane_row = nullptr,
+                                                               BmLaneHdr *lane_hdr = nullptr) {
     uint32_t emask[TT_Q38_NUM_EXPERTS / 32u]{};
     uint16_t e_info[TT_Q38_NUM_EXPERTS]; // (gmask << 8) | cnt during collect, then exp_to_u[e] in-place!
     uint16_t rk_e[kMoeMaxRoutes];
@@ -158,15 +197,19 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
         }
     }
     bm_trace(5u, r_rtr);
-    if (slot_row != nullptr) {
+    if (slot_row != nullptr || lane_row != nullptr) {
         noc_wait_id(NOC0_BASE, ID_SLOT_ROW);
         FENCE();
     }
+#if TT_BM_ENABLE_CPU_LANE
+    uint32_t cpu_bm[TT_Q38_NUM_EXPERTS / 32u]{};
+    if (lane_row != nullptr) moe_lane_select(emask, e_info, slot_row, lane_row, lane_hdr, cpu_bm);
+#endif
     uint16_t cur[kMoeMaxRoutes];
     uint32_t nu = 0u;
     uint16_t off = 0u;
 #if TT_BM_ENABLE_HOST_PULL
-    uint32_t rlog_miss = 0u;
+    uint32_t rlog_miss = 0u, nl = 0u;
 #else
     (void)rlog_out;
 #endif
@@ -177,16 +220,22 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
             m &= m - 1u;
             const uint32_t e = (w << 5) | bit;
             const uint16_t info = e_info[e];
-            e_info[e] = uint16_t(nu);
             const uint32_t enc = slot_row ? q38_slot_of(slot_row, e) : e;
-            uni.exp_id[nu] = uint16_t(enc);
 #if TT_BM_ENABLE_HOST_PULL
             if (rlog_out != nullptr) {
                 const uint32_t is_m = q38_slot_is_miss(enc) ? 1u : 0u;
                 rlog_miss += is_m;
-                rlog_out[2u + nu] = q38_rlog_pack(e, is_m, info & 0xFFu);
+                rlog_out[2u + nl++] = q38_rlog_pack(e, is_m, info & 0xFFu);
             }
 #endif
+#if TT_BM_ENABLE_CPU_LANE
+            if ((cpu_bm[w] >> bit) & 1u) {
+                e_info[e] = 0xFFFFu; // a CPU expert: no union entry, its routes are dropped below
+                continue;
+            }
+#endif
+            e_info[e] = uint16_t(nu);
+            uni.exp_id[nu] = uint16_t(enc);
             uni.exp_gmask[nu] = uint8_t(info >> 8);
             uni.row_off[nu] = off;
             cur[nu] = off;
@@ -196,17 +245,25 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
     }
 #if TT_BM_ENABLE_HOST_PULL
     if (rlog_out != nullptr) {
-        rlog_out[0] = uint16_t(nu);
+        rlog_out[0] = uint16_t(nl);
         rlog_out[1] = uint16_t(rlog_miss);
     }
 #endif
     uni.row_off[nu] = off;
-    const uint32_t nr = rows * top_k;
+    uint32_t nr = rows * top_k;
     for (uint32_t r = 0u; r < rows; ++r) {
         const uint32_t base_k = r * top_k;
         for (uint32_t k = 0u; k < top_k; ++k) {
             const uint32_t idx = base_k + k;
-            const uint32_t dst = cur[e_info[rk_e[idx]]]++;
+            const uint32_t u = e_info[rk_e[idx]];
+#if TT_BM_ENABLE_CPU_LANE
+            if (u == 0xFFFFu) {
+                rk_dst[idx] = 0xFFFFu;
+                --nr;
+                continue;
+            }
+#endif
+            const uint32_t dst = cur[u]++;
             uni.route_row[dst] = uint8_t(r);
             rk_dst[idx] = uint16_t(dst);
         }
@@ -233,6 +290,9 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
         const float inv = q38_recipf(sum);
         const uint32_t base_k = r * top_k;
         for (uint32_t k = 0u; k < top_k; ++k) {
+#if TT_BM_ENABLE_CPU_LANE
+            if (rk_dst[base_k + k] == 0xFFFFu) continue; // a CPU route (its weight is the host's)
+#endif
             uni.route_wt[rk_dst[base_k + k]] = ws[k] * inv;
         }
     }
