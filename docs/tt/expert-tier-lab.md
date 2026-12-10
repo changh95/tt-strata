@@ -564,9 +564,15 @@ this measures the other direction.
   - Speed at those settings, against the lane off: 50%, 2 experts: +12 / +9 / +21%; 38%, 1 expert: +13 / +11 / +14%.
   - queue281 and queue282 printed `VERDICT ... PASS` lines that are wrong: their Ref A' check did not reach the verdict (a pipe
     status in one case, a heredoc indentation slip in the other). The table above is from the check files.
-- **Next steps:**
-  - a per-budget / per-layer choice of N that keeps the number of CPU-computed experts within what Ref A' allows, or better
-    CPU numerics (wider activations);
+- **B3 closes with N by budget** (owner, 2026-12-11).
+  - With `TT_Q38_CPU_LANE=1` and no `TT_Q38_CPU_LANE_CPU`, the engine picks N from the expert budget:
+    - 75% or more: 0 (the lane stays off);
+    - 50-74%: 2;
+    - under 50%: 1.
+  - It logs `[serve] CPU lane: N CPU expert(s) a layer at a B% expert budget`.
+  - Wider CPU activations, which would allow more CPU experts at a deep budget, are left for DeepSeek, where the lane carries
+    much more.
+- **Possible later steps:**
   - write the partials to the four chips in parallel;
   - a cost model that picks N per layer (it should pick 0 at 75% / 4K);
   - possibly gate and up fused in the CPU kernel (B3-0's repacked blob: 36-66 us an expert against the GGUF path's ~60-90 us).

@@ -970,3 +970,15 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
   the check files (`probes/p1/ql/b3q*/refa-*/check.json`).
 - Details: `docs/tt/expert-tier-lab.md` §7.
 
+## 2026-12-11: B3 closes (owner): the CPU lane picks its expert count from the budget
+
+- With `TT_Q38_CPU_LANE=1` and no `TT_Q38_CPU_LANE_CPU`, the engine sets the CPU experts a layer from the expert budget:
+  - 75% or more: 0 (the lane stays off);
+  - 50-74%: 2;
+  - under 50%: 1.
+- These are the settings that met the plan's quality bounds in queue281-282, with output tok/s at 1K / 4K / 32K:
+  - 50%: 142.7 / 150.4 / 117.3 against 126.9 / 137.8 / 96.9 with the lane off;
+  - 38%: 100.4 / 109.9 / 83.0 against 88.8 / 98.9 / 73.0.
+- Wider CPU activations are left for DeepSeek.
+- **Next: B4** (Coder 256-expert pack and IQ3_S; plan approved 2026-12-11).
+

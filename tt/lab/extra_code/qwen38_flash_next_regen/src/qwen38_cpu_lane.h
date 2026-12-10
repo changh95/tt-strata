@@ -129,6 +129,7 @@ inline void make_lane_row(uint32_t cpu_per_layer, const std::vector<uint16_t> &f
 }
 
 struct CpuLaneOpts {
+    bool cpu_from_env = false; // TT_Q38_CPU_LANE_CPU was given (else the engine picks N from the host-tier budget)
     bool enabled = false;           // TT_Q38_CPU_LANE=1
     uint32_t cpu_per_layer = 1u;    // TT_Q38_CPU_LANE_CPU: misses a layer hands to the CPU (B3-0: about one fits the window)
     std::vector<uint16_t> force;    // TT_Q38_CPU_LANE_FORCE="0-63,100": always the CPU's (the plumbing check)
@@ -167,6 +168,7 @@ inline CpuLaneOpts opts_from_env() {
         if (end == c || *end != '\0' || v > TT_BM_LANE_MAX_CPU)
             throw std::runtime_error("TT_Q38_CPU_LANE_CPU: want 0.." + std::to_string(TT_BM_LANE_MAX_CPU));
         o.cpu_per_layer = uint32_t(v);
+        o.cpu_from_env = true;
     }
     o.force = parse_expert_set(std::getenv("TT_Q38_CPU_LANE_FORCE"));
     const char *dr = std::getenv("TT_Q38_CPU_LANE_DRAM");

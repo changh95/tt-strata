@@ -129,6 +129,16 @@ class UnifiedEngine {
         cfg.expert_slots = q38slots::slot_layout_from_env(); // TT_Q38_EXPERT_LAYOUT, TT_Q38_EXPERT_SPARES
         cfg.host_tier = hto;
         cfg.cpu_lane = q38lane::opts_from_env(); // Q-L B3: TT_Q38_CPU_LANE, _CPU, _FORCE, _DRAM
+        if (cfg.cpu_lane.enabled && !cfg.cpu_lane.cpu_from_env) {
+            // Q-L B3 (owner 2026-12-11): CPU experts a layer by host-tier budget, from queue277 / 281 / 282: >= 75% -> 0 (the lane
+            // ties or loses), 50-74% -> 2 (+9-21%, Ref A' 9), < 50% -> 1 (+11-14%, Ref A' 11; 2 gave Ref A' 19 at 38%).
+            const uint32_t b = hto.budget_pct;
+            cfg.cpu_lane.cpu_per_layer = (b >= 75u) ? 0u : ((b >= 50u) ? 2u : 1u);
+            if (cfg.cpu_lane.cpu_per_layer == 0u && cfg.cpu_lane.force.empty()) cfg.cpu_lane.enabled = false;
+            std::printf("[serve] CPU lane: %u CPU expert(s) a layer at a %u%% expert budget%s\n", cfg.cpu_lane.cpu_per_layer, b,
+                        cfg.cpu_lane.enabled ? "" : " (lane off)");
+            std::fflush(stdout);
+        }
         // Q-L B3 H2: the ExpertPool compute over the pack's GGUF experts (TT_Q38_CPU_LANE_PACK=<dir>:<tier>), registered before
         // the engine pins its threads (the pool reads the caller's allowed CPUs when it is built).
         if (cfg.cpu_lane.enabled && !q38lane::compute_slot()) {
