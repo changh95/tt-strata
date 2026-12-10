@@ -614,11 +614,13 @@ bool check_moe_gate(q38pf_rt::Qwen38PfRuntime &rt, uint32_t n_exp = 512u, uint32
     rms = std::sqrt(rms / double(p0.size()));
     const double rel = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
 
-    // Q-L B1b: the route output's least-squares scale against the reference and the rest after that scale. On this bench the
-    // checked output is an exact multiple of the reference whose factor drifts from 1 (0.98 at T = 2048, up to +-8% at
-    // T = 3072 / 4096), identically on the library before B1b (probes/p1/ql/b1b-pfbase): a weight the bench's route-ordered
-    // write pairs with the route, not B1b. So T = 2048 keeps the old bound (rel < 0.03); longer prompts check the expert math
-    // after the scale (< 5e-3) and the device's route row below, and print the scale.
+    // Q-L B1b: the route output's least-squares scale against the reference and the rest after that scale. This bench cannot
+    // tell routes apart: every expert strip above holds the same bytes (strip offsets are multiples of 256), so any route's
+    // output is a multiple of one vector; and run_bench_moe groups routes without the sharded router's merge
+    // (pf_moe_route_finish), so chips 1-3 may route other tokens at T = 2048 / 4096. The factor (0.98 at T = 2048, up to
+    // +-8% at T = 3072 / 4096, identical before B1b: probes/p1/ql/b1b-pfbase) is that, not the serving layer, which
+    // `moe-full` (qwen38_pf_check_moe_full.h) checks on random experts. So T = 2048 keeps the old bound (rel < 0.03); longer
+    // prompts check the expert math after the scale (< 5e-3) and the device's route row below, and print the scale.
     double gr_dot = 0.0, rr_dot = 0.0, e2_scaled = 0.0;
     std::vector<float> refv(size_t(blocks) * 16u);
     for (uint32_t blk = 0u; blk < blocks; ++blk) {
@@ -718,6 +720,8 @@ bool check_moe_gate(q38pf_rt::Qwen38PfRuntime &rt, uint32_t n_exp = 512u, uint32
     return pass;
 }
 
+#include "qwen38_pf_check_moe_full.h"
+
 } // namespace
 
 bool run_qwen38_pf_check(TtFirmwareBackend backend, const char *sim_path, size_t chips, const char *only) {
@@ -773,6 +777,24 @@ bool run_qwen38_pf_check(TtFirmwareBackend backend, const char *sim_path, size_t
         };
         for (const auto &c : ek)
             all_ok = check_moe_gate(rt, c.e, c.k, c.label, c.t, c.fmt) && all_ok;
+    }
+    if (want("moe-full")) {
+        // The serving layer (pf_run_moe_full_layer). T = 4096 / 2048 with V = T take the sharded router; V < T does not.
+        // swi FP8 is the serving form of layers >= 1, BF16 of layer 0. K = 1 is the control (every weight is 1). x=BF16 is the
+        // layer's BF16 x_act form (serving uses BFP8). Zero experts: the plumbing alone (the output must be exactly zero).
+        const MoeFullCase mf[] = {
+            {"E=512 K=10 T=4096 zero experts", 512u, 10u, 4096u, 4096u, TT_MM_FMT_BF16, false, false, true},
+            {"E=512 K=1 T=4096 swi=BF16", 512u, 1u, 4096u, 4096u, TT_MM_FMT_BF16, false},
+            {"E=512 K=10 T=4096 swi=BF16", 512u, 10u, 4096u, 4096u, TT_MM_FMT_BF16, false},
+            {"E=512 K=10 T=4096 swi=BF16 x=BF16", 512u, 10u, 4096u, 4096u, TT_MM_FMT_BF16, false, true},
+            {"E=512 K=10 T=4096 swi=FP8", 512u, 10u, 4096u, 4096u, TT_MM_FMT_BF16, true},
+            {"E=512 K=10 T=4096 V=3000 swi=FP8", 512u, 10u, 4096u, 3000u, TT_MM_FMT_BF16, true},
+            {"E=512 K=10 T=2048 swi=FP8 rtr=BFP8", 512u, 10u, 2048u, 2048u, TT_MM_FMT_BFP8, true},
+            {"E=256 K=8 T=4096 swi=FP8", 256u, 8u, 4096u, 4096u, TT_MM_FMT_BF16, true},
+            {"E=192 K=6 T=4096 swi=FP8", 192u, 6u, 4096u, 4096u, TT_MM_FMT_BF16, true},
+        };
+        for (const auto &c : mf)
+            all_ok = check_moe_full(rt, c) && all_ok;
     }
 
     rt.shutdown();

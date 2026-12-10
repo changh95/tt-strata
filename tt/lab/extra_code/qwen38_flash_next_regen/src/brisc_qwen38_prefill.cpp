@@ -112,6 +112,13 @@ static inline void pf_load_descriptors() {
 
     pf_sync_chip();
     const uint32_t t_all = wall_clock_lo();
+    // arg0 bit 0: the serving MoE layer itself (router, shared expert, routed experts scattered by (tok, k), combine and the
+    // 4-chip reduce-scatter into sc.rs_dst_addr), for pf-check's moe-full case; bit 1 = BFP8 x_act, bit 2 = FP8 SwiGLU.
+    if ((cmd.arg0 & 1u) != 0u) {
+        pf_run_moe_full_layer(ld, sc, seq_len, valid_len, (cmd.arg0 & 2u) != 0u, (cmd.arg0 & 4u) != 0u);
+        if (g_cfg.is_root) st.total_cycles = wall_clock_lo() - t_all;
+        return;
+    }
 
     // 1. Batched Router + Shared Gate via 3-TRISC `trisc_mm` (`[T, 2560] x [2560, E + 64]` -> row_striped BF16)!
     const uint32_t tr0 = wall_clock_lo();
