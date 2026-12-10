@@ -227,6 +227,12 @@ def build(pack: Pack, name: str, lead: tuple[int, int] | None = None) -> np.ndar
     return np.ascontiguousarray(x, dtype=np.float32)
 
 
+def pack_experts(pack: Pack, layer: int = 0) -> int:
+    """Routed experts a layer of the pack: the rows of its router (`blk.L.ffn_gate_inp.weight`, GGUF ne [2560, E]); 512 for the full
+    model, 256 for the expert-pruned Coder."""
+    return int(pack.entries[f"blk.{layer}.ffn_gate_inp.weight"].tensor["ne"][1])
+
+
 def ple_rows(pack: Pack, part: int, rows) -> np.ndarray:
     """float32 [len(rows), 160]: rows of n-gram part `part` from the pack's IQ4_NL table (one 90-byte block row each)."""
     out = np.empty((len(rows), PLE_DIM), dtype=np.float32)
@@ -256,12 +262,35 @@ def _to_torch(x: np.ndarray, dtype):
     return torch.from_numpy(x).to(dtype)                    # a new tensor in our own memory (to(dtype) copies; float32 is copied below)
 
 
-def install(checkpoint_class, ple_module, pack: Pack, dtype=None):
+def install(checkpoint_class, ple_module, pack: Pack, dtype=None, pad_experts_to: int | None = None):
     """Serve the pack's tensors through `checkpoint_class` (`tensor`, `tensor_slice`, `tensor_rows`) and the n-gram rows through a row reader set on
     `ple_module.Qwen38CheckpointRowReader` (and the checkpoint module's). `dtype` defaults to bfloat16 (the checkpoint's); the CPU reference passes
-    float32. Every other tensor still comes from the checkpoint. Returns a function that undoes it."""
+    float32. Every other tensor still comes from the checkpoint. Returns a function that undoes it.
+
+    `pad_experts_to` (Ref A' of an expert-pruned pack, Q-L B4; None = off): the routed-expert tensors (gate_up, down) are served with experts
+    E..pad-1 as zeros, so readers that expect the checkpoint's expert count see it; expert ids 0..E-1 keep their meaning. The ROUTER is NOT padded:
+    the CPU oracle computes logits = W x without a bias, so a padded row of any constant c gives c * sum(x), which is positive for some x and would
+    route to a padded expert. With the pack's E rows the oracle's softmax over E, top-k and renormalisation equal the device's top-k softmax."""
     import torch
     out_dtype = torch.bfloat16 if dtype is None else dtype
+    n_pack = pack_experts(pack) if pad_experts_to is not None else None
+    if pad_experts_to is not None and not n_pack <= pad_experts_to:
+        raise ValueError(f"pad_experts_to={pad_experts_to} is below the pack's {n_pack} experts")
+
+    def padded_experts(name, lead=None):
+        """The expert tensor `name` (all experts, or experts lead[0]..lead[1]-1) with experts >= the pack's E as zeros."""
+        a, b = (0, pad_experts_to) if lead is None else lead
+        real_b = min(b, n_pack)
+        shape_tail = None
+        parts = []
+        if a < real_b:
+            parts.append(build(pack, name, (a, real_b)))
+            shape_tail = parts[0].shape[1:]
+        if shape_tail is None:                                                       # only padded experts: take the shape from one real expert
+            shape_tail = build(pack, name, (0, 1)).shape[1:]
+        if b > max(a, n_pack):
+            parts.append(np.zeros((b - max(a, n_pack), *shape_tail), dtype=np.float32))
+        return np.ascontiguousarray(np.concatenate(parts, axis=0) if len(parts) > 1 else parts[0])
     orig = {k: getattr(checkpoint_class, k) for k in ("tensor", "tensor_slice", "tensor_rows")}
     mod_ckpt = __import__(checkpoint_class.__module__, fromlist=["Qwen38CheckpointRowReader"])
     orig_reader = getattr(mod_ckpt, "Qwen38CheckpointRowReader")
@@ -273,6 +302,8 @@ def install(checkpoint_class, ple_module, pack: Pack, dtype=None):
 
     def tensor(self, name):
         if name in MAP:
+            if n_pack is not None and EXPERTS.match(name):
+                return as_torch(padded_experts(name))
             return as_torch(build(pack, name))
         return orig["tensor"](self, name)
 
@@ -281,8 +312,12 @@ def install(checkpoint_class, ple_module, pack: Pack, dtype=None):
             return orig["tensor_slice"](self, name, selection)
         if EXPERTS.match(name) and isinstance(selection, tuple) and len(selection) == 3 and isinstance(selection[0], slice) \
                 and selection[1] == slice(None) and selection[2] == slice(None) and selection[0].step in (None, 1):
-            a, b, _ = selection[0].indices(512)
+            a, b, _ = selection[0].indices(512 if n_pack is None else pad_experts_to)
+            if n_pack is not None:
+                return as_torch(padded_experts(name, (a, b)))
             return as_torch(build(pack, name, (a, b)))
+        if n_pack is not None and EXPERTS.match(name):
+            return as_torch(np.ascontiguousarray(padded_experts(name)[selection]))
         return as_torch(np.ascontiguousarray(build(pack, name)[selection]))
 
     def tensor_rows(self, name, indices):

@@ -123,17 +123,24 @@ def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out
     import torch
     import ref_oracle
     t_start = time.monotonic()
-    patch, pack_id = None, None
+    patch, pack_id, pack_e = None, None, None
     if pack is not None:                                                              # Ref A': every backbone weight and the n-gram rows from Strata's pack (P1, tt/quant/pack_source.py)
         sys.path.insert(0, str(HERE.parent / "quant"))
         import pack_source
         the_pack = pack_source.Pack.from_dir(*pack)
         pack_id = f"pack-{pack[1]}-{the_pack.identity()}"
+        pack_e = pack_source.pack_experts(the_pack)                                    # 512, or 256 for the expert-pruned Coder (Q-L B4)
 
         def patch(ck):
-            pack_source.install(ck.Qwen38Checkpoint, None, the_pack, torch.float32)      # the CPU oracle reads n-gram rows through tensor_rows (tt/ple.py:99)
+            # An expert-pruned pack (E < the checkpoint's 512): the expert tensors are served padded with zero experts up to 512, the router keeps
+            # the pack's E rows (pack_source.install), so the oracle routes over experts 0..E-1 exactly as the device does.
+            pack_source.install(ck.Qwen38Checkpoint, None, the_pack, torch.float32,
+                                pad_experts_to=512 if pack_e < 512 else None)            # the CPU oracle reads n-gram rows through tensor_rows (tt/ple.py:99)
     oracle, mods = ref_oracle.load(checkpoint, root or ref_oracle.DEFAULT_ROOT, patch=patch)
     cfg, model = oracle.config, mods["model"]
+    if pack_e is not None and pack_e < cfg.num_experts:
+        log(f"pack {pack[1]}: {pack_e} routed experts a layer (the checkpoint has {cfg.num_experts}): layers 0..{cfg.num_hidden_layers - 1} route "
+            f"over the pack's {pack_e} router rows; expert tensors padded with zero experts {pack_e}..{cfg.num_experts - 1}")
     if store_dir is not None:                                                         # Ref B4g: the routed experts come from the quantized store (layers it has; the others from the checkpoint)
         import bf4_store as quant_store
         quant_store.install(mods["checkpoint"].Qwen38Checkpoint, store_dir, torch.float32)
@@ -164,6 +171,8 @@ def run(checkpoint: str, items: list[Item], out_tsv: str, work: str, routing_out
                 h, state, aux = layer.forward(hs[k], input_ids=ids[k], position_embeddings=ropes[k], attention_mask=masks[k], state=None)
                 hs[k] = h
                 routing[k][i] = (aux.routing.indices.to(torch.int16).clone(), aux.routing.scores.clone())
+                if pack_e is not None and int(aux.routing.indices.max()) >= pack_e:
+                    raise RuntimeError(f"layer {i}: the oracle routed to expert {int(aux.routing.indices.max())}, past the pack's {pack_e}")
                 del state, aux
             oracle._layers.pop(i, None)
             del layer
