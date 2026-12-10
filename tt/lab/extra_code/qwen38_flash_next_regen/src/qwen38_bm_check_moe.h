@@ -9,17 +9,22 @@
 
 namespace q38bm_chk {
 
-inline bool check_moe_union(q38bm_rt::Qwen38BmRuntime &rt, bool is_silicon) {
+// Q-L B1b: n_exp = E (64..512) and top_k = K (1..10) of the synthetic layer; n_wt = the experts with weights: 64 (experts
+// n_wt..E-1 get strongly negative router logits so the top-k always lands in 0..63) or E (every expert has weights and the
+// routes spread over all E experts).
+inline bool check_moe_union(q38bm_rt::Qwen38BmRuntime &rt, bool is_silicon, uint32_t n_exp = 512u, uint32_t top_k = 10u,
+                            uint32_t n_wt = 64u, const char *label = "") {
     const size_t nc = rt.num_chips();
     BmLcg rng;
-    constexpr uint32_t kNumExp = 64u; // 64 experts (64 distinct routes test!) -> fast upload on ttsim & silicon!
+    const uint32_t kNumExp = n_wt; // 64 experts (64 distinct routes test!) -> fast upload on ttsim & silicon!
+    const uint32_t n_exp_s = n_exp / 16u;
     const uint32_t dn_k = uint32_t(nc) * TT_Q38_MOE_INTER_CHIP;
 
-    // Give experts 0..63 normal weights and 64..511 strongly negative router logits so top-10 always lands in 0..63!
-    std::vector<uint16_t> rtr(512u * TT_Q38_DIM, 0u), shg(TT_Q38_DIM, 0u);
-    for (uint32_t e = 0u; e < 512u; ++e) {
+    // Give experts 0..63 normal weights and 64..E-1 strongly negative router logits so top-10 always lands in 0..63!
+    std::vector<uint16_t> rtr(size_t(n_exp) * TT_Q38_DIM, 0u), shg(TT_Q38_DIM, 0u);
+    for (uint32_t e = 0u; e < n_exp; ++e) {
         for (uint32_t k = 0u; k < TT_Q38_DIM; ++k) {
-            rtr[e * TT_Q38_DIM + k] =
+            rtr[size_t(e) * TT_Q38_DIM + k] =
                 (e < kNumExp) ? q38_f32_to_bf16(rng.next_f32() * 0.2f) : q38_f32_to_bf16((k == 0u) ? -4.0f : 0.0f);
         }
     }
@@ -40,9 +45,22 @@ inline bool check_moe_union(q38bm_rt::Qwen38BmRuntime &rt, bool is_silicon) {
     };
     auto fill4 = [&](std::vector<uint8_t> &dst, uint32_t nst, uint32_t cols) {
         for (uint32_t s = 0u; s < nst; ++s) {
+            uint8_t *strip = dst.data() + size_t(s) * cols * 9u;
+            if (kNumExp > 64u) {
+                // Many experts: signed pseudo-random BFP4 bytes with exponent 122 (no float packing; both sides read the
+                // same bytes). A strip is 2048-column chunks of [16 x tiles exponents][16 x tiles x 8 nibble bytes].
+                for (uint32_t k = 0u; k < cols; k += 2048u) {
+                    const uint32_t ct = std::min(2048u, cols - k) / 16u;
+                    uint8_t *ck = strip + size_t(k) * 9u;
+                    std::memset(ck, 122, ct * 16u);
+                    for (uint32_t j = ct * 16u; j < ct * 144u; ++j)
+                        ck[j] = uint8_t(rng.next_u32() >> 24) | 0x11u;
+                }
+                continue;
+            }
             for (uint32_t i = 0u; i < 16u * cols; ++i)
                 fbuf[i] = rng.next_f32() * 0.1f;
-            pack_bfp4_strip(fbuf.data(), cols, dst.data() + size_t(s) * cols * 9u);
+            pack_bfp4_strip(fbuf.data(), cols, strip);
         }
     };
     fill8(sh_g, uint32_t(nc) * 10u, TT_Q38_DIM);
@@ -56,13 +74,13 @@ inline bool check_moe_union(q38bm_rt::Qwen38BmRuntime &rt, bool is_silicon) {
     BmGlobalDesc gd{};
     BmPleDesc ple{};
     q38bm_wt::upload_bm_moe_raw(rt, rtr.data(), shg.data(), sh_g.data(), sh_u.data(), sh_d.data(), egu.data(),
-                                edn.data(), TT_Q38_WFMT_BFP8, TT_Q38_WFMT_BFP4, layers[0], kNumExp);
+                                edn.data(), TT_Q38_WFMT_BFP8, TT_Q38_WFMT_BFP4, layers[0], kNumExp, n_exp, top_k);
     for (size_t c = 0; c < nc; ++c)
         rt.write_descriptors(c, layers.data(), gd, ple);
 
     // Prepare host BFP8 router & BFP4 shared copies matching device load-time requant!
     std::vector<uint8_t> rtr8, sg4, su4, sd4;
-    q38dec_wt::requant_bf16_rows(rtr.data(), 32u, TT_Q38_DIM, TT_Q38_WFMT_BFP8, rtr8);
+    q38dec_wt::requant_bf16_rows(rtr.data(), n_exp_s, TT_Q38_DIM, TT_Q38_WFMT_BFP8, rtr8);
     std::vector<uint16_t> shg16(16u * TT_Q38_DIM, 0u);
     std::memcpy(shg16.data(), shg.data(), TT_Q38_DIM * 2u);
     std::vector<uint8_t> shg8;
@@ -107,23 +125,23 @@ inline bool check_moe_union(q38bm_rt::Qwen38BmRuntime &rt, bool is_silicon) {
         for (uint32_t r = 0u; r < rows; ++r) {
             const uint16_t *xr = x_rm.data() + size_t(r) * TT_Q38_DIM;
             float logits[512]{}, sgl[16]{};
-            for (uint32_t s = 0u; s < 32u; ++s)
+            for (uint32_t s = 0u; s < n_exp_s; ++s)
                 q38proxy::proxy_mvmul_strip(rtr8.data() + size_t(s) * TT_Q38_DIM * 17u, TT_Q38_DIM, TT_Q38_WFMT_BFP8,
                                             xr, 1u, logits + s * 16u, true);
             q38proxy::proxy_mvmul_strip(shg8.data(), TT_Q38_DIM, TT_Q38_WFMT_BFP8, xr, 1u, sgl, true);
             const float sg = q38_sigmoid(sgl[0]);
-            std::vector<std::pair<float, uint32_t>> sc(512);
-            for (uint32_t e = 0u; e < 512u; ++e)
+            std::vector<std::pair<float, uint32_t>> sc(n_exp);
+            for (uint32_t e = 0u; e < n_exp; ++e)
                 sc[e] = {logits[e], e};
-            std::partial_sort(sc.begin(), sc.begin() + 10, sc.end(), [](auto &a, auto &b) {
+            std::partial_sort(sc.begin(), sc.begin() + top_k, sc.end(), [](auto &a, auto &b) {
                 return (a.first > b.first) || (a.first == b.first && a.second < b.second);
             });
-            float wsum = 0.0f, wts[10];
-            for (uint32_t k = 0u; k < 10u; ++k) {
+            float wsum = 0.0f, wts[10]{};
+            for (uint32_t k = 0u; k < top_k; ++k) {
                 wts[k] = q38_expf(sc[k].first - sc[0].first);
                 wsum += wts[k];
             }
-            for (uint32_t k = 0u; k < 10u; ++k)
+            for (uint32_t k = 0u; k < top_k; ++k)
                 wts[k] /= wsum;
 
             std::vector<float> acc(TT_Q38_DIM, 0.0f);
@@ -145,8 +163,8 @@ inline bool check_moe_union(q38bm_rt::Qwen38BmRuntime &rt, bool is_silicon) {
                 for (uint32_t l = 0u; l < 16u; ++l)
                     acc[b * 16u + l] += y[l];
             }
-            // Top-10 routed experts
-            for (uint32_t k = 0u; k < 10u; ++k) {
+            // Top-k routed experts
+            for (uint32_t k = 0u; k < top_k; ++k) {
                 const uint32_t e = sc[k].second;
                 const uint32_t src_e = uint32_t(nc) * 20u, src_h = uint32_t(nc) * 10u;
                 for (uint32_t s = 0u; s < src_h; ++s) {
@@ -181,8 +199,8 @@ inline bool check_moe_union(q38bm_rt::Qwen38BmRuntime &rt, bool is_silicon) {
         const bool ok = (rel_rms < 5e-3);
         if (!ok)
             all_ok = false;
-        std::printf("  [bm-moe R=%2u] %s  uniq_E=%2u  lat=%7.2f us  rel_rms=%.2e\n", rows, ok ? "PASS" : "FAIL",
-                    st[0].moe_unique_experts, us, rel_rms);
+        std::printf("  [bm-moe R=%2u%s%s] %s  uniq_E=%2u  lat=%7.2f us  rel_rms=%.2e\n", rows, label[0] ? " " : "",
+                    label, ok ? "PASS" : "FAIL", st[0].moe_unique_experts, us, rel_rms);
     }
     return all_ok;
 }

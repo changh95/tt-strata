@@ -296,6 +296,18 @@ bool run_qwen38_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t
     }
     if (want("moe")) {
         ok &= q38bm_chk::check_moe_union(rt, is_sil);
+        // Q-L B1b: runtime E / K (silicon gives every expert weights so the routes spread over all E experts).
+        struct EkCase {
+            const char *label;
+            uint32_t e, k;
+        };
+        const EkCase ek[] = {{"E=512 K=8", 512u, 8u}, {"E=256 K=8", 256u, 8u}, {"E=192 K=10", 192u, 10u},
+                             {"E=320 K=9", 320u, 9u}, {"E=128 K=3", 128u, 3u}, {"E=256 K=2", 256u, 2u},
+                             {"E=64 K=1", 64u, 1u}};
+        for (const auto &c : ek) {
+            const uint32_t n_wt = (is_sil && c.e < 512u) ? c.e : 64u;
+            ok &= q38bm_chk::check_moe_union(rt, is_sil, c.e, c.k, n_wt, c.label);
+        }
     }
     if (want("head")) {
         ok &= q38bm_chk::check_head_batched(rt, is_sil);

@@ -407,16 +407,22 @@ bool check_rs_gate(q38pf_rt::Qwen38PfRuntime &rt) {
     return ok;
 }
 
-bool check_moe_gate(q38pf_rt::Qwen38PfRuntime &rt) {
+// Q-L B1b: n_exp = E (64..512, a multiple of 64) and top_k = K (1..10) of the synthetic layer (moe_ek); the router has
+// (E >> 6) + 1 blocks of 64 rows (rows 0..E-1 experts, row E the shared gate, the rest zero). t_req: silicon prompt length
+// (0 = 2048; 4096 runs the router GEMM's M-split form for E <= 320); rtr_fmt: the router format (BFP8, or BF16 as serving).
+bool check_moe_gate(q38pf_rt::Qwen38PfRuntime &rt, uint32_t n_exp = 512u, uint32_t top_k = 10u, const char *label = "",
+                    uint32_t t_req = 0u, uint32_t rtr_fmt = TT_MM_FMT_BFP8) {
     const bool sil = rt.is_silicon();
+    const uint32_t rtr_step = (rtr_fmt == TT_MM_FMT_BF16) ? 8u : 16u;
+    const uint32_t rtr_nb = (n_exp >> 6) + 1u, rtr_rows = rtr_nb * 64u; // 9 blocks / 576 rows at E = 512
     const size_t nc = rt.num_chips();
-    const uint32_t T = sil ? 2048u : 64u;
+    const uint32_t T = sil ? (t_req ? t_req : 2048u) : 64u;
     const uint32_t blocks = 160u / uint32_t(nc);
     const uint32_t blk_per_ch = (blocks + 7u) / 8u;
     const uint32_t dn_k = uint32_t(nc) * TT_Q38_MOE_INTER_CHIP;
     const uint32_t dn_sb = q38pf_rt::align64(dn_k * 9u);
     constexpr uint32_t kGuSb = TT_Q38_DIM * 9u, kPairB = 2u * kGuSb;
-    const uint32_t pairs_per_ch = ((TT_Q38_NUM_EXPERTS + 7u) / 8u) * 10u;
+    const uint32_t pairs_per_ch = ((n_exp + 7u) / 8u) * 10u;
 
     std::vector<PfLayerDesc> layers(TT_Q38_TOTAL_LAYERS);
     std::memset(layers.data(), 0, layers.size() * sizeof(PfLayerDesc));
@@ -429,25 +435,26 @@ bool check_moe_gate(q38pf_rt::Qwen38PfRuntime &rt) {
     sc.aux_work_bytes = 24u * 1024u * 1024u;
 
     PfLayerDesc &ld = layers[0];
-    ld.router_wfmt = TT_MM_FMT_BFP8;
+    ld.router_wfmt = rtr_fmt;
+    ld.moe_ek = q38_pack_moe_ek(n_exp, top_k);
     ld.router_mm_addr = rt.alloc_dram_all_ch(2u * 1024u * 1024u);
     ld.moe_gu_dram_addr = rt.alloc_dram_all_ch(pairs_per_ch * kPairB);
-    ld.moe_dn_dram_addr = rt.alloc_dram_all_ch(TT_Q38_NUM_EXPERTS * blk_per_ch * dn_sb);
+    ld.moe_dn_dram_addr = rt.alloc_dram_all_ch(n_exp * blk_per_ch * dn_sb);
 
-    // Upload deterministic hashed X_act [T, 2560] and router [576, 2560] (spreads routes evenly across all 512 experts!)
+    // Upload deterministic hashed X_act [T, 2560] and router [E + 64, 2560] (spreads routes evenly across all E experts!)
     PfLcg rng;
-    std::vector<float> af(size_t(T) * TT_Q38_DIM), rwf(576u * TT_Q38_DIM, 0.0f), aq, rq;
+    std::vector<float> af(size_t(T) * TT_Q38_DIM), rwf(size_t(rtr_rows) * TT_Q38_DIM, 0.0f), aq, rq;
     for (float &v : af)
         v = rng.next_f32() * 0.5f;
-    for (uint32_t e = 0u; e < 513u; ++e)
+    for (uint32_t e = 0u; e <= n_exp; ++e)
         for (uint32_t k = 0u; k < TT_Q38_DIM; ++k)
             rwf[size_t(e) * TT_Q38_DIM + k] = rng.next_f32() * 0.2f;
     pack_and_upload_a(rt, sc.x_act_addr, af, T, TT_Q38_DIM, 16u, false, aq);
-    pack_and_upload_w(rt, ld.router_mm_addr, rwf, 576u, TT_Q38_DIM, 16u, TT_MM_FMT_BFP8, rq);
+    pack_and_upload_w(rt, ld.router_mm_addr, rwf, rtr_rows, TT_Q38_DIM, rtr_step, rtr_fmt, rq);
 
     // Upload single-copy BFP4 routed experts (real 512-expert DRAM footprint on silicon; verify exact math on sim!).
     std::vector<uint8_t> gu_ch(pairs_per_ch * kPairB, 0u);
-    std::vector<uint8_t> dn_ch(TT_Q38_NUM_EXPERTS * blk_per_ch * dn_sb, 0u);
+    std::vector<uint8_t> dn_ch(n_exp * blk_per_ch * dn_sb, 0u);
     if (!sil) {
         // Fill deterministic random BFP4 expert weights for a subset of 32 experts + restrict router to 0..31 on sim
         // so 4-chip ttsim completes in ~10s AND verifies exact numerical parity across all 4 chips!
@@ -455,7 +462,7 @@ bool check_moe_gate(q38pf_rt::Qwen38PfRuntime &rt) {
         for (uint32_t e = 0u; e < 32u; ++e)
             for (uint32_t k = 0u; k < TT_Q38_DIM; ++k)
                 rwf[size_t(e) * TT_Q38_DIM + k] = rng.next_f32() * 0.25f;
-        pack_and_upload_w(rt, ld.router_mm_addr, rwf, 576u, TT_Q38_DIM, 16u, TT_MM_FMT_BFP8, rq);
+        pack_and_upload_w(rt, ld.router_mm_addr, rwf, rtr_rows, TT_Q38_DIM, rtr_step, rtr_fmt, rq);
     }
     // Populate realistic zero-mean signed BFP4 strips (exp=122 ~0.06, signed nibbles) across all 512 experts!
     for (size_t i = 0; i < gu_ch.size(); i += kGuSb) {
@@ -510,11 +517,12 @@ bool check_moe_gate(q38pf_rt::Qwen38PfRuntime &rt) {
     rt.session().read_dram(0u, 0u, sc.aux_work_addr + 0xB00000u, p0.data(), p0.size() * 2u);
     // Compute exact host Top-10 from quantized router output (`rtr_dram` on chip 0) to identify route 0's exact (e, tok, wt)!
     auto read_rtr_tok = [&](uint32_t tok, std::vector<float> &logits_out) {
-        logits_out.assign(512u, 0.0f);
+        logits_out.assign(n_exp, 0.0f);
         const uint32_t gm = tok >> 6, lr = tok & 63u;
         std::vector<uint16_t> blk(64u * 64u);
-        for (uint32_t gn = 0u; gn < 8u; ++gn) {
-            rt.session().read_dram(0u, gm & 7u, sc.aux_work_addr + ((gm >> 3) * 9u + gn) * 8192u, blk.data(), 8192u);
+        for (uint32_t gn = 0u; gn < n_exp / 64u; ++gn) {
+            rt.session().read_dram(0u, gm & 7u, sc.aux_work_addr + ((gm >> 3) * rtr_nb + gn) * 8192u, blk.data(),
+                                   8192u);
             for (uint32_t fc = 0u; fc < 4u; ++fc)
                 for (uint32_t c = 0u; c < 16u; ++c)
                     logits_out[gn * 64u + fc * 16u + c] = q38_bf16_to_f32(blk[(fc * 64u + lr) * 16u + c]);
@@ -539,24 +547,24 @@ bool check_moe_gate(q38pf_rt::Qwen38PfRuntime &rt) {
         }
     };
     // Find first expert with >= 1 route and its first (tok, wt):
-    uint32_t first_e = 512u, first_tok = 0u;
+    uint32_t first_e = n_exp, first_tok = 0u;
     float first_wt = 0.0f;
     for (uint32_t tok = 0u; tok < T; ++tok) {
         std::vector<float> lg;
         read_rtr_tok(tok, lg);
-        std::vector<uint32_t> idx(512u);
-        for (uint32_t e = 0u; e < 512u; ++e)
+        std::vector<uint32_t> idx(n_exp);
+        for (uint32_t e = 0u; e < n_exp; ++e)
             idx[e] = e;
-        std::partial_sort(idx.begin(), idx.begin() + 10, idx.end(), [&](uint32_t a, uint32_t b) {
+        std::partial_sort(idx.begin(), idx.begin() + top_k, idx.end(), [&](uint32_t a, uint32_t b) {
             return (lg[a] > lg[b]) || (lg[a] == lg[b] && a < b);
         });
         float mx = lg[idx[0]], sm = 0.0f;
-        float ews[10];
-        for (uint32_t k = 0u; k < 10u; ++k) {
+        float ews[10]{};
+        for (uint32_t k = 0u; k < top_k; ++k) {
             ews[k] = q38_expf(lg[idx[k]] - mx);
             sm += ews[k];
         }
-        for (uint32_t k = 0u; k < 10u; ++k) {
+        for (uint32_t k = 0u; k < top_k; ++k) {
             if (idx[k] < first_e) {
                 first_e = idx[k];
                 first_tok = tok;
@@ -605,18 +613,19 @@ bool check_moe_gate(q38pf_rt::Qwen38PfRuntime &rt) {
     }
     rms = std::sqrt(rms / double(p0.size()));
     const double rel = std::sqrt(sq_err / std::max(sq_ref, 1e-12));
-    const bool pass = (sts[0].diag0 == T * TT_Q38_TOP_K) && all_fin && rel < 0.03;
+    const bool pass = (first_e < n_exp) && (sts[0].diag0 == T * top_k) && all_fin && rel < 0.03;
     std::printf(
-        "  [%s] pf-moe T=%u routes=%u/%u rel_rms=%.4e (out_rms=%.4e) | total=%.3f ms (rmm=%.3f xt=%.3f grp=%.3f "
+        "  [%s] pf-moe%s%s T=%u routes=%u/%u rel_rms=%.4e (out_rms=%.4e) | total=%.3f ms (rmm=%.3f xt=%.3f grp=%.3f "
         "gu+ag=%.3f [ext=%.3f gath=%.3f wtW=%.3f comp=%.3f trWr=%.3f] dn=%.3f [dg=%.3f dc=%.3f dw=%.3f]) | "
         "proj48L=%.1f ms\n",
-        pass ? "PASS" : "FAIL", T, sts[0].diag0, T * TT_Q38_TOP_K, rel, rms, ms, rmm_ms, xt_ms, grp_ms, gu_ms,
+        pass ? "PASS" : "FAIL", label[0] ? " " : "", label, T, sts[0].diag0, T * top_k, rel, rms, ms, rmm_ms, xt_ms,
+        grp_ms, gu_ms,
         double(sts[0].stage_cycles[3]) / 1350000.0, double(sts[0].stage_cycles[4]) / 1350000.0,
         double(sts[0].stage_cycles[5]) / 1350000.0, double(sts[0].stage_cycles[8]) / 1350000.0,
         double(sts[0].stage_cycles[9]) / 1350000.0, dn_ms, double(sts[0].stage_cycles[10]) / 1350000.0,
         double(sts[0].stage_cycles[11]) / 1350000.0, double(sts[0].diag1) / 1350000.0, ms * 48.0);
     std::fflush(stdout);
-    if (sil && pass) {
+    if (sil && pass && n_exp == 512u && top_k == 10u) {
         const uint32_t T4 = 4096u;
         std::vector<float> af4(size_t(T4) * TT_Q38_DIM), aq4;
         for (size_t i = 0; i < af4.size(); ++i)
@@ -682,8 +691,27 @@ bool run_qwen38_pf_check(TtFirmwareBackend backend, const char *sim_path, size_t
         all_ok = q38pf_chk::check_ple_gate<PfLcg>(rt, pack_and_upload_a, pack_and_upload_w) && all_ok;
     if (want("mtp"))
         all_ok = q38pf_chk::check_mtp_gate<PfLcg>(rt, pack_and_upload_a, pack_and_upload_w) && all_ok;
-    if (want("moe"))
+    if (want("moe")) {
         all_ok = check_moe_gate(rt) && all_ok;
+        // Q-L B1b: runtime E / K (T = 4096 and the BF16 router reach the router GEMM's M-split form at E <= 320).
+        struct EkCase {
+            const char *label;
+            uint32_t e, k, t, fmt;
+        };
+        const EkCase ek[] = {
+            {"E=512 K=8", 512u, 8u, 0u, TT_MM_FMT_BFP8},
+            {"E=256 K=8", 256u, 8u, 0u, TT_MM_FMT_BFP8},
+            {"E=256 K=8 T=4096", 256u, 8u, 4096u, TT_MM_FMT_BFP8},
+            {"E=256 K=8 T=4096 rtr=BF16", 256u, 8u, 4096u, TT_MM_FMT_BF16},
+            {"E=192 K=10 T=4096 rtr=BF16", 192u, 10u, 4096u, TT_MM_FMT_BF16},
+            {"E=320 K=9", 320u, 9u, 0u, TT_MM_FMT_BFP8},
+            {"E=128 K=3 rtr=BF16", 128u, 3u, 0u, TT_MM_FMT_BF16},
+            {"E=64 K=1", 64u, 1u, 0u, TT_MM_FMT_BFP8},
+            {"E=64 K=2 T=4096", 64u, 2u, 4096u, TT_MM_FMT_BFP8},
+        };
+        for (const auto &c : ek)
+            all_ok = check_moe_gate(rt, c.e, c.k, c.label, c.t, c.fmt) && all_ok;
+    }
 
     rt.shutdown();
     std::printf("qwen38-pf-check (%zu chip%s, %s): %s\n", chips, chips > 1 ? "s" : "",
