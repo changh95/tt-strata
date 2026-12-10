@@ -467,34 +467,43 @@ static inline float trisc_recipf(float x) {
     return y * y;
 }
 
+// One expf + one recipf for both signs (the same operations on the same values as the two-branch form: x >= 0 gives
+// recipf(1 + expf(-x)), else expf(x) * recipf(1 + expf(x)); 32 B less TRISC code for Q-L B1b).
 static inline float trisc_sigmoid(float x) {
-    if (x >= 0.0f) return trisc_recipf(1.0f + trisc_expf(-x));
-    const float e = trisc_expf(x);
-    return e * trisc_recipf(1.0f + e);
+    const bool pos = (x >= 0.0f);
+    const float e = trisc_expf(pos ? -x : x);
+    const float r = trisc_recipf(1.0f + e);
+    return pos ? r : (e * r);
 }
 
 // Shared across TRISC0/1/2: 4-CPU parallel BF16 Top-10 scan + exact softmax + shared-gate sigmoid!
 // Writes final normalized `PfTokRouteLite` (48 B/tok) so BRISC only accumulates `loc_hist`!
+// Arg 4 (Q-L B1b): n_rows | (E/16 << 16) | (K << 24), always packed by the BRISC (pf_moe_route_and_group). The 10-lane
+// selection scans E/16 expert faces (face E/16 = shared gate); the softmax and the written lanes are k < K (the BRISC
+// fills lanes k >= K with the no-expert id after the TRISC rows land).
 [[gnu::noinline, gnu::optimize("Os", "no-tree-loop-distribute-patterns")]] static void run_moe_top10_trisc(uint32_t blk_l1, uint32_t out_rts,
                                                                        uint32_t face_b, uint32_t loc_r0,
-                                                                       uint32_t n_rows) {
+                                                                       uint32_t rows_ek) {
     auto key_bf16 = [](uint16_t b) -> int32_t {
         const int32_t s = int32_t(int16_t(b));
         return s ^ ((s >> 31) & 0x7FFF);
     };
+    const uint32_t n_rows = rows_ek & 0xFFu;
+    const uint32_t n_exp_s = (rows_ek >> 16) & 0xFFu;
+    const uint32_t top_k = rows_ek >> 24;
     for (uint32_t i = 0u; i < n_rows; ++i) {
         const uint32_t loc_r = loc_r0 + i;
-        int32_t top_k[10];
+        int32_t tk[10];
         uint16_t top_b[10];
         uint32_t top_i[10];
         for (uint32_t k = 0u; k < 10u; ++k) {
-            top_k[k] = -32769;
+            tk[k] = -32769;
             top_b[k] = 0u;
             top_i[k] = 0xFFFFFFFFu;
         }
         int32_t k9 = -32769;
         uint32_t i9 = 0xFFFFFFFFu;
-        for (uint32_t f = 0u; f < 32u; ++f) {
+        for (uint32_t f = 0u; f < n_exp_s; ++f) {
             const auto *rp = (const uint32_t *)(blk_l1 + f * face_b + loc_r * 32u);
             const uint32_t e0 = f << 4;
             for (uint32_t u = 0u; u < 8u; ++u) {
@@ -506,12 +515,12 @@ static inline float trisc_sigmoid(float x) {
                         const uint32_t e = e0 + u * 2u + h;
                         if (kv > k9 || e < i9) {
                             uint32_t p = 9u;
-                            while (p > 0u && (kv > top_k[p - 1u] || (kv == top_k[p - 1u] && e < top_i[p - 1u]))) {
-                                top_k[p] = top_k[p - 1u]; top_b[p] = top_b[p - 1u]; top_i[p] = top_i[p - 1u];
+                            while (p > 0u && (kv > tk[p - 1u] || (kv == tk[p - 1u] && e < top_i[p - 1u]))) {
+                                tk[p] = tk[p - 1u]; top_b[p] = top_b[p - 1u]; top_i[p] = top_i[p - 1u];
                                 --p;
                             }
-                            top_k[p] = kv; top_b[p] = b; top_i[p] = e;
-                            k9 = top_k[9]; i9 = top_i[9];
+                            tk[p] = kv; top_b[p] = b; top_i[p] = e;
+                            k9 = tk[9]; i9 = top_i[9];
                         }
                     }
                 }
@@ -519,17 +528,17 @@ static inline float trisc_sigmoid(float x) {
         }
         const float max_l = trisc_bf16_to_f32(top_b[0]);
         float ews[10], sum = 0.0f;
-        for (uint32_t k = 0u; k < 10u; ++k) {
+        for (uint32_t k = 0u; k < top_k; ++k) {
             ews[k] = trisc_expf(trisc_bf16_to_f32(top_b[k]) - max_l);
             sum += ews[k];
         }
         const float inv = trisc_recipf(sum);
         auto *dst = (uint16_t *)(out_rts + i * 48u);
-        for (uint32_t k = 0u; k < 10u; ++k) {
+        for (uint32_t k = 0u; k < top_k; ++k) {
             dst[k] = uint16_t(top_i[k]);
             dst[10u + k] = trisc_f32_to_bf16(ews[k] * inv);
         }
-        dst[20u] = trisc_f32_to_bf16(trisc_sigmoid(trisc_bf16_to_f32(*(const uint16_t *)(blk_l1 + 32u * face_b + loc_r * 32u))));
+        dst[20u] = trisc_f32_to_bf16(trisc_sigmoid(trisc_bf16_to_f32(*(const uint16_t *)(blk_l1 + n_exp_s * face_b + loc_r * 32u))));
         dst[21u] = dst[22u] = dst[23u] = 0u;
     }
     FENCE();

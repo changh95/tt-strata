@@ -172,7 +172,7 @@ namespace q38bm {
         // Save Layer 48 QsaTail checkpoint `step_offset + step` DIRECTLY inside run_qsa_step (0 extra sync DRAM R+W)!
         (void)run_qsa_step(ld48, gd, qcmd, true, &ld48.mlp_gr, int32_t(step_offset + step));
 
-        const uint32_t rtr_st48 = (ld48.router_wfmt == TT_Q38_WFMT_BF16) ? 66u : 33u;
+        const uint32_t rtr_st48 = bm_rtr_tasks(ld48);
         run_gr_step(ld48.mlp_gr, B, true, inj0, inj1, GR_PF_MOE_RTR, ld48.router_dram_addr, rtr_st48,
                     ld48.router_half_bytes, 98u, true, gd.ttsim_hres_addr, gd.ttsim_norm_addr,
                     ld48.sh_gu_dram_addr, ld48.sh_gu_strip_bytes);
@@ -272,7 +272,7 @@ namespace q38bm {
         }
 
         const uint32_t tg2 = wall_clock_lo();
-        const uint32_t rtr_st = (ld.router_wfmt == TT_Q38_WFMT_BF16) ? 66u : 33u;
+        const uint32_t rtr_st = bm_rtr_tasks(ld);
         run_gr_step(ld.mlp_gr, rows, true, next_inj, prev_inj, GR_PF_MOE_RTR, ld.router_dram_addr, rtr_st,
                     ld.router_half_bytes, l * 2u + 1u, true, gd.ttsim_hres_addr, gd.ttsim_norm_addr, ld.sh_gu_dram_addr,
                     ld.sh_gu_strip_bytes);

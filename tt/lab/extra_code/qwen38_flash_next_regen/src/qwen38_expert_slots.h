@@ -20,6 +20,32 @@
 #define TT_Q38_SLOT_STAGED 0x4000u
 #define TT_Q38_SLOT_MISS 0x8000u
 
+// Runtime routed-expert count E and top-k K per layer (Q-L B1b): `moe_ek` in every layer descriptor packs E | (K << 16).
+// E is a multiple of 64 in [64, 512]; K is in [1, 10]. A zero field (an unfilled test descriptor) means the maxima (512, 10).
+// TT_Q38_NUM_EXPERTS / TT_Q38_TOP_K (qwen38_fw.h) stay the compile-time capacities of every array and table.
+#define TT_Q38_MIN_EXPERTS 64u
+#define TT_Q38_MAX_EXPERTS 512u
+#define TT_Q38_MAX_TOP_K 10u
+
+static inline uint32_t q38_pack_moe_ek(uint32_t n_experts, uint32_t top_k) {
+    return (n_experts & 0xFFFFu) | ((top_k & 0xFFFFu) << 16);
+}
+
+static inline uint32_t q38_moe_n_experts(uint32_t moe_ek) {
+    const uint32_t e = moe_ek & 0xFFFFu;
+    return (e != 0u) ? e : TT_Q38_MAX_EXPERTS;
+}
+
+static inline uint32_t q38_moe_top_k(uint32_t moe_ek) {
+    const uint32_t k = moe_ek >> 16;
+    return (k != 0u) ? k : TT_Q38_MAX_TOP_K;
+}
+
+static inline bool q38_moe_ek_valid(uint32_t n_experts, uint32_t top_k) {
+    return n_experts >= TT_Q38_MIN_EXPERTS && n_experts <= TT_Q38_MAX_EXPERTS && (n_experts & 63u) == 0u &&
+           top_k >= 1u && top_k <= TT_Q38_MAX_TOP_K;
+}
+
 // Per-layer compact routing log exported by Chip 0 Root to DRAM ch 0 for LFU-decay host tier updates (Q-L B2):
 //   Header (4 B): uint16_t n_unique, uint16_t n_misses
 //   Entries ([n_unique] uint16_t): (cnt << 10) | (was_miss << 9) | orig_eid

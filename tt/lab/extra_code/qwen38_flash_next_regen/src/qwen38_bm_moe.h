@@ -342,7 +342,7 @@ moe_shared_swiglu_os(const BmMoeUnion &uni, uint32_t h, uint32_t nh, uint32_t ro
         }
     }
 
-    // Shared expert SwiGLU (routes 10*R .. 11*R - 1), overlapped 100% with half-strip 0's DRAM read!
+    // Shared expert SwiGLU (routes K*R .. (K+1)*R - 1), overlapped 100% with half-strip 0's DRAM read!
     moe_shared_swiglu_os(uni, h, nh, rows, ng, row1, out_gstride, sh_base, sh_buf, sh_stride, root_swi_base, sw_noc,
                          r_rtr);
 
@@ -926,7 +926,9 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
     const bool row1 = (rows == 1u);
     const uint32_t ng = row1 ? 1u : ((rows + 7u) >> 3);
     const uint32_t blocks = 160u / g_cfg.num_chips;
-    const uint32_t n_routes_tot = 11u * rows;
+    // Q-L B1b: K routed routes per row + 1 shared route per row (11 * rows at K = 10).
+    const uint32_t top_k = q38_moe_top_k(ld.moe_ek);
+    const uint32_t n_routes_tot = (top_k + 1u) * rows;
     const uint32_t swi_stride = (n_routes_tot * 320u + 255u) & ~255u;
     const uint32_t out_blk_b = row1 ? 32u : 256u;
     const uint32_t out_chip_g_b = blocks * out_blk_b;
@@ -954,7 +956,7 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
             uint16_t *rlog_buf = nullptr;
 #endif
             moe_root_collect_and_build_union(
-                routes, rows, r_rtr, uni, rk_dst,
+                routes, rows, top_k, r_rtr, uni, rk_dst,
                 slot_row ? (const uint16_t *)(TT_BM_L1_SUB_BUF_ADDR + kMoeSlotRowOff) : nullptr, rlog_buf);
             nu_diag = uni.n_unique;
             // Release r_rtr IMMEDIATELY without route_wt (38% smaller mcast, 0 softmax on critical path!)
@@ -962,10 +964,10 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
             mcast_all_src_dst(TT_BM_L1_SUB_BUF_ADDR + kMoeUnionOff, TT_BM_L1_SUB_BUF_ADDR + kMoeUnionOff, kRouteWtOff);
             round_release(r_rtr);
 
-            // Compute bit-exact top-10 softmax & mcast route_wt 100% hidden inside r_swi (45-171 us)!
-            moe_root_finish_route_wt(routes, rows, rk_dst, uni);
+            // Compute bit-exact top-k softmax & mcast route_wt 100% hidden inside r_swi (45-171 us)!
+            moe_root_finish_route_wt(routes, rows, top_k, rk_dst, uni);
             mcast_all_src_dst(TT_BM_L1_SUB_BUF_ADDR + kMoeUnionOff + kRouteWtOff,
-                              TT_BM_L1_SUB_BUF_ADDR + kMoeUnionOff + kRouteWtOff, rows * TT_Q38_TOP_K * 4u);
+                              TT_BM_L1_SUB_BUF_ADDR + kMoeUnionOff + kRouteWtOff, rows * top_k * 4u);
 #if TT_BM_ENABLE_HOST_PULL
             if (log_it) {
                 const uint32_t rstride = (rows <= 5u) ? TT_Q38_RLOG_STRIDE_SMALL : TT_Q38_RLOG_STRIDE_LARGE;

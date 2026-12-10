@@ -157,7 +157,7 @@ struct DecLayerDesc {
     // Expert slot table (qwen38_expert_slots.h): the routed-expert addresses above take slot = row[expert id].
     uint32_t moe_slot_tab_addr;   // DRAM ch 0: generation 0's row of this layer (0 = no table: slot = expert id)
     uint32_t moe_slot_gen_stride; // bytes from generation 0's row to generation 1's
-    uint32_t moe_ek;              // expert count | top-k << 16 (read from B1b on; the constants rule today)
+    uint32_t moe_ek;              // expert count | top-k << 16 (q38_moe_n_experts / q38_moe_top_k; 0 = 512, 10)
     uint32_t moe_n_slots;         // slots in this layer's expert region
     uint32_t host_layer_off64;    // Q-L B2: (byte offset from host_arena_base) >> 6; 0xFFFFFFFFu = no host backing
 };

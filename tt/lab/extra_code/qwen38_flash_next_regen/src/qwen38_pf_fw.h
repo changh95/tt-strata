@@ -92,7 +92,7 @@ struct PfLayerDesc {
     uint32_t proj_mm_addr;    // GDN: [4160, 2560] (65 blk); QSA: [4224, 2560] (66 blk), BFP8 sf=16
     uint32_t proj_n_blocks;
     uint32_t out_mm_addr;     // GDN/QSA column-sharded [2560, 1536] (40 blk, K=1536, sf=16), BFP8
-    uint32_t router_mm_addr;  // MoE router+sh_gate [576, 2560] (9 blk, K=2560, sf=16), BFP8/BF16
+    uint32_t router_mm_addr;  // MoE router+sh_gate [E + 64, 2560] ((E >> 6) + 1 blk, K=2560, sf=16), BFP8/BF16
     uint32_t router_wfmt;     // TT_MM_FMT_BFP8 / TT_MM_FMT_BF16 / TT_MM_FMT_BFP4
     uint32_t sh_gu_mm_addr;   // Shared expert gate+up [320, 2560] (5 blk, K=2560), BFP4/BFP8
     uint32_t sh_dn_mm_addr;   // Shared expert column-sharded down [2560, 160] (40 blk, K=160, sf=10), BFP4/BFP8
@@ -113,7 +113,7 @@ struct PfLayerDesc {
     // Expert slot table (qwen38_expert_slots.h): the routed-expert addresses above take slot = row[expert id].
     uint32_t moe_slot_tab_addr;   // DRAM ch 0: generation 0's row of this layer (0 = no table: slot = expert id)
     uint32_t moe_slot_gen_stride; // bytes from generation 0's row to generation 1's
-    uint32_t moe_ek;              // expert count | top-k << 16 (read from B1b on; the constants rule today)
+    uint32_t moe_ek;              // expert count | top-k << 16 (q38_moe_n_experts / q38_moe_top_k; 0 = 512, 10)
     uint32_t moe_n_slots;         // slots in this layer's expert region
     uint32_t host_layer_off64;    // Q-L B2: (byte offset from host_arena_base) >> 6; 0xFFFFFFFFu = no host backing
 };

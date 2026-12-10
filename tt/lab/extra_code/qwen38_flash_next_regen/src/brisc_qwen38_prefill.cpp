@@ -113,14 +113,15 @@ static inline void pf_load_descriptors() {
     pf_sync_chip();
     const uint32_t t_all = wall_clock_lo();
 
-    // 1. Batched Router + Shared Gate via 3-TRISC `trisc_mm` (`[T, 2560] x [2560, 576]` -> row_striped BF16)!
+    // 1. Batched Router + Shared Gate via 3-TRISC `trisc_mm` (`[T, 2560] x [2560, E + 64]` -> row_striped BF16)!
     const uint32_t tr0 = wall_clock_lo();
     const uint32_t rtr_sf = (ld.router_wfmt == TT_MM_FMT_BF16) ? 8u : 16u;
     const uint32_t rtr_ph = (ld.router_wfmt == TT_MM_FMT_BF16) ? 2u : 1u;
     const bool shard_rtr = (g_cfg.num_chips == 4u) && (m_blocks >= 32u) && ((m_blocks & 31u) == 0u) && (valid_len == seq_len);
     const uint32_t rtr_mb = shard_rtr ? (m_blocks >> 2) : m_blocks;
     const uint32_t rtr_a = shard_rtr ? (sc.x_act_addr + g_cfg.chip_idx * ((rtr_mb >> 3) * 40u * 8192u)) : sc.x_act_addr;
-    pf_run_trisc_mm(rtr_mb, TT_Q38_DIM / 16u, 9u, rtr_sf, ld.router_wfmt, rtr_ph, rtr_a, ld.router_mm_addr,
+    const uint32_t rtr_n_blocks = (q38_moe_n_experts(ld.moe_ek) >> 6) + 1u; // E/64 expert blocks + the shared-gate block
+    pf_run_trisc_mm(rtr_mb, TT_Q38_DIM / 16u, rtr_n_blocks, rtr_sf, ld.router_wfmt, rtr_ph, rtr_a, ld.router_mm_addr,
                     sc.aux_work_addr + kMoeRtrOutOff, 1u, true, g_brisc_tensix_dirty);
     g_brisc_tensix_dirty = false;
     const uint32_t tr_mm = wall_clock_lo();
@@ -128,7 +129,7 @@ static inline void pf_load_descriptors() {
     pf_xact_to_xtok(seq_len, valid_len, sc.x_act_addr, sc.x_tok_addr);
     const uint32_t tr_xt = wall_clock_lo();
     pf_moe_route_and_group(seq_len, valid_len, sc.aux_work_addr,
-                           q38_slot_row_addr(ld.moe_slot_tab_addr, ld.moe_slot_gen_stride, g_expert_gen));
+                           q38_slot_row_addr(ld.moe_slot_tab_addr, ld.moe_slot_gen_stride, g_expert_gen), ld.moe_ek);
     const uint32_t tr1 = wall_clock_lo();
 
     g_moe_diag = {};

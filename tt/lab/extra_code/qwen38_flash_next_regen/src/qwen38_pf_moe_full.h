@@ -6,7 +6,7 @@
 // - Shared expert: `sh_gu` (`trisc_mm` [T,2560]x[2560,320]) -> SFPU `SiLU(g)*u*sh_gate` -> `DRAM8-AG` `[T,160]->[T,640]`
 //   -> `sh_dn` (`trisc_mm` [T,640]x[640,640/2560])
 // - Routed experts: 120-worker single-copy BFP4 2-wave `gate_up + AG + down_proj` scattered directly by `(tok, k)`
-// - Deterministic `k = 0..9` FP32 combine + shared expert add -> `[T, 640]` -> `DRAM8-AG` into `sc.rs_dst_addr`!
+// - Deterministic `k = 0..K-1` FP32 combine + shared expert add -> `[T, 640]` -> `DRAM8-AG` into `sc.rs_dst_addr`!
 #pragma once
 
 #include "qwen38_pf_gdn.h"
@@ -132,8 +132,9 @@ inline uint32_t g_moe_sub[11]{}; // [0]=rtr [1]=xt [2]=grp [3]=sh_gu [4]=sh_sf_a
 }
 
 // Direct `(gm, h5)` 64-row x 5-N-block BFP8 combine + shared add -> `4352 B` BFP8 `DRAM8-AG` (2x less Ethernet + 2x less GR read!)
+// `top_k` (Q-L B1b): only partials k < K are summed (the 10-slot stride stays; slots k >= K are never written).
 [[gnu::noinline]] static void pf_moe_combine_and_ag(const PfScratchDesc &sc, uint32_t seq_len, uint32_t valid_len,
-                                                    bool use_l1_parts = false, bool swi_fp8 = false,
+                                                    uint32_t top_k, bool use_l1_parts = false, bool swi_fp8 = false,
                                                     uint32_t *async_comb_seq = nullptr) {
     const uint32_t nc = g_cfg.num_chips, w = g_cfg.core_idx, nw = g_cfg.num_cores;
     const uint32_t n_blk64 = (TT_Q38_DIM / nc) >> 6, n_h5 = n_blk64 / 5u; // 2 on 4ch, 8 on 1ch
@@ -170,7 +171,7 @@ inline uint32_t g_moe_sub[11]{}; // [0]=rtr [1]=xt [2]=grp [3]=sh_gu [4]=sh_sf_a
             const uint32_t cur_rts = src_base + r * (TT_Q38_TOP_K * 640u);
             if (r == 0u) pf_vec_unpack_bf16(cur_rts, 20u, da);
             else pf_vec_unpack_bf16_fast(cur_rts, 20u, da, (r >= 2u) ? WAIT_PACK : 0u);
-            for (uint32_t k = 1u; k < TT_Q38_TOP_K; ++k) {
+            for (uint32_t k = 1u; k < top_k; ++k) {
                 pf_vec_unpack_bf16_fast(cur_rts + k * 640u, 20u, 64u);
                 TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 4u);
                 for (uint32_t b = 0u; b < 5u; ++b) {
@@ -259,7 +260,7 @@ inline uint32_t g_moe_sub[11]{}; // [0]=rtr [1]=xt [2]=grp [3]=sh_gu [4]=sh_sf_a
                     const uint32_t cur_rts = rts_l1 + sl * 8192u;
                     if (r == 0u) pf_vec_unpack_bf16(cur_rts, 20u, da);
                     else pf_vec_unpack_bf16_fast(cur_rts, 20u, da, (r >= 2u) ? WAIT_PACK : 0u);
-                    for (uint32_t k = 1u; k < TT_Q38_TOP_K; ++k) {
+                    for (uint32_t k = 1u; k < top_k; ++k) {
                         pf_vec_unpack_bf16_fast(cur_rts + k * 640u, 20u, 64u);
                         TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 4u);
                         for (uint32_t b = 0u; b < 5u; ++b) {
@@ -375,8 +376,9 @@ inline uint32_t g_moe_sub[11]{}; // [0]=rtr [1]=xt [2]=grp [3]=sh_gu [4]=sh_sf_a
     const uint32_t rtr_mb = shard_rtr ? (m_blocks >> 2) : m_blocks;
     const uint32_t x_blk_b = a_bfp8 ? 4352u : 8192u;
     const uint32_t rtr_a = shard_rtr ? (sc.x_act_addr + g_cfg.chip_idx * ((rtr_mb >> 3) * 40u * x_blk_b)) : sc.x_act_addr;
+    const uint32_t rtr_n_blocks = (q38_moe_n_experts(ld.moe_ek) >> 6) + 1u; // E/64 expert blocks + the shared-gate block
     const uint32_t tm0 = wall_clock_lo();
-    pf_run_trisc_mm(rtr_mb, TT_Q38_DIM / 16u, 9u, rtr_sf, ld.router_wfmt, rtr_ph, rtr_a, ld.router_mm_addr,
+    pf_run_trisc_mm(rtr_mb, TT_Q38_DIM / 16u, rtr_n_blocks, rtr_sf, ld.router_wfmt, rtr_ph, rtr_a, ld.router_mm_addr,
                     sc.aux_work_addr + kMoeRtrOutOff, 1u | (shard_rtr ? (a_bfp8 ? 8u : 0u) : a_mode), true,
                     g_brisc_tensix_dirty);
     g_brisc_tensix_dirty = false;
@@ -402,8 +404,8 @@ inline uint32_t g_moe_sub[11]{}; // [0]=rtr [1]=xt [2]=grp [3]=sh_gu [4]=sh_sf_a
         (g_cfg.chip_idx == 0u && gd.pf_hist_dram_addr != 0u && layer_idx < TT_Q38_RLOG_LAYERS)
             ? (gd.pf_hist_dram_addr + layer_idx * 1024u)
             : 0u;
-    const uint32_t rtr_ag_seq = pf_moe_route_and_group(seq_len, valid_len, sc.aux_work_addr, slot_row, swi_fp8, shard_rtr,
-                                                       prev_eth_seq, wait_prev_eth, hist_dram);
+    const uint32_t rtr_ag_seq = pf_moe_route_and_group(seq_len, valid_len, sc.aux_work_addr, slot_row, ld.moe_ek, swi_fp8,
+                                                       shard_rtr, prev_eth_seq, wait_prev_eth, hist_dram);
     const uint32_t tm3 = wall_clock_lo();
     pf_moe_run_shared_gu_mm(ld, sc, seq_len, a_bfp8);
     const uint32_t tm4 = wall_clock_lo();
@@ -426,7 +428,7 @@ inline uint32_t g_moe_sub[11]{}; // [0]=rtr [1]=xt [2]=grp [3]=sh_gu [4]=sh_sf_a
         g_moe_sub[7] += g_moe_diag.c_ag_wait;
         g_moe_sub[8] += c_dn;
     }
-    pf_moe_combine_and_ag(sc, seq_len, valid_len, use_l1_parts, swi_fp8, async_comb_seq);
+    pf_moe_combine_and_ag(sc, seq_len, valid_len, q38_moe_top_k(ld.moe_ek), use_l1_parts, swi_fp8, async_comb_seq);
 }
 
 } // namespace q38pf

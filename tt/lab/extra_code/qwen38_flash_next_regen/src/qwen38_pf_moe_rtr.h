@@ -194,8 +194,12 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
 }
 
 // 4-Chip Sharded Parallel Top-10 (`4x` less router compute!) -> async `DRAM8-AG` hidden behind `sh_gu` -> LPT!
+// `moe_ek` (Q-L B1b): the layer's expert count E (a multiple of 64, <= 512) and top-k K (<= 10). The router output has
+// E/16 expert faces + 1 shared-gate face in (E >> 6) + 1 N-blocks of 8192 B per 64-token block. Every route keeps 10 lanes:
+// lanes k >= K carry expert id TT_Q38_NUM_EXPERTS (no expert; `head[512] = -1` skips it in the extract) and weight 0.
 [[gnu::noinline, gnu::optimize("O2")]] static uint32_t pf_moe_route_and_group(uint32_t seq_len, uint32_t valid_len,
                                                                               uint32_t aux_base, uint32_t slot_row,
+                                                                              uint32_t moe_ek,
                                                                               bool swi_fp8 = false,
                                                                               bool defer_ag = false,
                                                                               uint32_t prev_eth_seq = 0u,
@@ -208,9 +212,12 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
     const uint32_t t_loc = shard_rtr ? (seq_len >> 2) : seq_len;
     const uint32_t t_base = shard_rtr ? (g_cfg.chip_idx * t_loc) : 0u;
     const uint32_t loc_valid = (t_base < valid_len) ? ((valid_len - t_base < t_loc) ? (valid_len - t_base) : t_loc) : 0u;
+    const uint32_t n_exp_s = q38_moe_n_experts(moe_ek) >> 4; // expert faces (32 at E = 512); face n_exp_s = shared gate
+    const uint32_t top_k = q38_moe_top_k(moe_ek);
+    const uint32_t rtr_n_blocks = n_exp_s / 4u + 1u;          // (E >> 6) + 1 router N-blocks (9 at E = 512)
 
     uint16_t loc_hist[TT_Q38_NUM_EXPERTS]{};
-    const uint32_t blk_l1 = TT_PF_L1_ARENA_ADDR + 0x01000u; // 33 faces x <=36 rows x 32 B <= 38 KB (64B aligned!)
+    const uint32_t blk_l1 = TT_PF_L1_ARENA_ADDR + 0x01000u; // <= 33 faces x <=36 rows x 32 B <= 38 KB (64B aligned!)
     const uint32_t my_rts_l1 = TT_PF_L1_ARENA_ADDR + 0x18000u;
     const uint32_t t0 = (loc_valid * w) / nw;
     const uint32_t t1 = (loc_valid * (w + 1u)) / nw;
@@ -219,15 +226,15 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
     auto top10_brisc_rows = [&](uint32_t out_base, uint32_t face_b, uint32_t lr0, uint32_t nr) {
         for (uint32_t i = 0u; i < nr; ++i) {
             const uint32_t loc_r = lr0 + i;
-            int32_t top_k[TT_Q38_TOP_K];
+            int32_t tk[TT_Q38_TOP_K];
             uint16_t top_b[TT_Q38_TOP_K];
             uint32_t top_i[TT_Q38_TOP_K];
             for (uint32_t k = 0u; k < TT_Q38_TOP_K; ++k) {
-                top_k[k] = -32769; top_b[k] = 0u; top_i[k] = 0xFFFFFFFFu;
+                tk[k] = -32769; top_b[k] = 0u; top_i[k] = 0xFFFFFFFFu;
             }
             int32_t k9 = -32769;
             uint32_t i9 = 0xFFFFFFFFu;
-            for (uint32_t f = 0u; f < 32u; ++f) {
+            for (uint32_t f = 0u; f < n_exp_s; ++f) {
                 const auto *rp = (const uint32_t *)(blk_l1 + f * face_b + loc_r * 32u);
                 const uint32_t e0 = f << 4;
                 for (uint32_t u = 0u; u < 8u; ++u) {
@@ -238,12 +245,12 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
                         const uint32_t e = e0 + u * 2u;
                         if (kv0 > k9 || e < i9) {
                             uint32_t p = TT_Q38_TOP_K - 1u;
-                            while (p > 0u && (kv0 > top_k[p - 1u] || (kv0 == top_k[p - 1u] && e < top_i[p - 1u]))) {
-                                top_k[p] = top_k[p - 1u]; top_b[p] = top_b[p - 1u]; top_i[p] = top_i[p - 1u];
+                            while (p > 0u && (kv0 > tk[p - 1u] || (kv0 == tk[p - 1u] && e < top_i[p - 1u]))) {
+                                tk[p] = tk[p - 1u]; top_b[p] = top_b[p - 1u]; top_i[p] = top_i[p - 1u];
                                 --p;
                             }
-                            top_k[p] = kv0; top_b[p] = b0; top_i[p] = e;
-                            k9 = top_k[TT_Q38_TOP_K - 1u]; i9 = top_i[TT_Q38_TOP_K - 1u];
+                            tk[p] = kv0; top_b[p] = b0; top_i[p] = e;
+                            k9 = tk[TT_Q38_TOP_K - 1u]; i9 = top_i[TT_Q38_TOP_K - 1u];
                         }
                     }
                     const uint16_t b1 = uint16_t(pair >> 16);
@@ -252,29 +259,31 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
                         const uint32_t e = e0 + u * 2u + 1u;
                         if (kv1 > k9 || e < i9) {
                             uint32_t p = TT_Q38_TOP_K - 1u;
-                            while (p > 0u && (kv1 > top_k[p - 1u] || (kv1 == top_k[p - 1u] && e < top_i[p - 1u]))) {
-                                top_k[p] = top_k[p - 1u]; top_b[p] = top_b[p - 1u]; top_i[p] = top_i[p - 1u];
+                            while (p > 0u && (kv1 > tk[p - 1u] || (kv1 == tk[p - 1u] && e < top_i[p - 1u]))) {
+                                tk[p] = tk[p - 1u]; top_b[p] = top_b[p - 1u]; top_i[p] = top_i[p - 1u];
                                 --p;
                             }
-                            top_k[p] = kv1; top_b[p] = b1; top_i[p] = e;
-                            k9 = top_k[TT_Q38_TOP_K - 1u]; i9 = top_i[TT_Q38_TOP_K - 1u];
+                            tk[p] = kv1; top_b[p] = b1; top_i[p] = e;
+                            k9 = tk[TT_Q38_TOP_K - 1u]; i9 = top_i[TT_Q38_TOP_K - 1u];
                         }
                     }
                 }
             }
+            // Softmax over the first K of the 10 selected (lanes k >= K are filled in after the TRISC rows land).
             const float max_l = q38_bf16_to_f32(top_b[0]);
             float ews[TT_Q38_TOP_K], sum = 0.0f;
-            for (uint32_t k = 0u; k < TT_Q38_TOP_K; ++k) {
+            for (uint32_t k = 0u; k < top_k; ++k) {
                 ews[k] = q38_expf(q38_bf16_to_f32(top_b[k]) - max_l);
                 sum += ews[k];
             }
             const float inv = q38_recipf(sum);
             auto *dst = (uint16_t *)(out_base + i * sizeof(PfTokRouteLite));
-            for (uint32_t k = 0u; k < TT_Q38_TOP_K; ++k) {
+            for (uint32_t k = 0u; k < top_k; ++k) {
                 dst[k] = uint16_t(top_i[k]);
                 dst[10u + k] = q38_f32_to_bf16(ews[k] * inv);
             }
-            dst[20u] = q38_f32_to_bf16(q38_sigmoid(q38_bf16_to_f32(*(const uint16_t *)(blk_l1 + 32u * face_b + loc_r * 32u))));
+            dst[20u] = q38_f32_to_bf16(
+                q38_sigmoid(q38_bf16_to_f32(*(const uint16_t *)(blk_l1 + n_exp_s * face_b + loc_r * 32u))));
             dst[21u] = dst[22u] = dst[23u] = 0u;
         }
     };
@@ -288,8 +297,8 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
         const uint32_t load_rc = ((t_end - ((gm << 6) + load_r0)) + 1u) & ~1u;
         const uint32_t face_b = load_rc * 32u;
         const uint32_t ch = gm & 7u;
-        const uint32_t gm_base = rtr_dram + (gm >> 3) * (9u * 8192u);
-        for (uint32_t f = 0u; f < 33u; ++f) {
+        const uint32_t gm_base = rtr_dram + (gm >> 3) * (rtr_n_blocks * 8192u);
+        for (uint32_t f = 0u; f <= n_exp_s; ++f) {
             const uint32_t gn = f >> 2, fc = f & 3u;
             noc_read_async(g_cfg.dram_noc0[ch], gm_base + gn * 8192u + (fc * 64u + load_r0) * 32u,
                            blk_l1 + f * face_b, face_b, ID_AUX0, (w + f) & 3u);
@@ -301,9 +310,14 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
         const uint32_t out_base = my_rts_l1 + (t - t0) * sizeof(PfTokRouteLite);
         if (cnt >= 4u) {
             const uint32_t q1 = cnt >> 2, q2 = cnt >> 1, q3 = (cnt * 3u) >> 2;
-            const uint32_t s0 = trisc_issue(0u, TT_MM_TRISC_MOE_TOP10, blk_l1, out_base + q1 * 48u, face_b, lr_base + q1, q2 - q1);
-            const uint32_t s1 = trisc_issue(1u, TT_MM_TRISC_MOE_TOP10, blk_l1, out_base + q2 * 48u, face_b, lr_base + q2, q3 - q2);
-            const uint32_t s2 = trisc_issue(2u, TT_MM_TRISC_MOE_TOP10, blk_l1, out_base + q3 * 48u, face_b, lr_base + q3, cnt - q3);
+            // TRISC arg 4: n_rows | (E/16 << 16) | (K << 24) (trisc_gdn.h run_moe_top10_trisc).
+            const uint32_t ek_hi = (n_exp_s << 16) | (top_k << 24);
+            const uint32_t s0 = trisc_issue(0u, TT_MM_TRISC_MOE_TOP10, blk_l1, out_base + q1 * 48u, face_b, lr_base + q1,
+                                            (q2 - q1) | ek_hi);
+            const uint32_t s1 = trisc_issue(1u, TT_MM_TRISC_MOE_TOP10, blk_l1, out_base + q2 * 48u, face_b, lr_base + q2,
+                                            (q3 - q2) | ek_hi);
+            const uint32_t s2 = trisc_issue(2u, TT_MM_TRISC_MOE_TOP10, blk_l1, out_base + q3 * 48u, face_b, lr_base + q3,
+                                            (cnt - q3) | ek_hi);
             top10_brisc_rows(out_base, face_b, lr_base, q1);
             trisc_wait(0u, s0); trisc_wait(1u, s1); trisc_wait(2u, s2);
             FENCE();
@@ -311,8 +325,12 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
             top10_brisc_rows(out_base, face_b, lr_base, cnt);
         }
         for (uint32_t i = 0u; i < cnt; ++i) {
-            const auto *tr = (const PfTokRouteLite *)(out_base + i * sizeof(PfTokRouteLite));
-            for (uint32_t k = 0u; k < TT_Q38_TOP_K; ++k) ++loc_hist[tr->exp_id[k]];
+            auto *tr = (PfTokRouteLite *)(out_base + i * sizeof(PfTokRouteLite));
+            for (uint32_t k = 0u; k < top_k; ++k) ++loc_hist[tr->exp_id[k]];
+            for (uint32_t k = top_k; k < TT_Q38_TOP_K; ++k) {
+                tr->exp_id[k] = uint16_t(TT_Q38_NUM_EXPERTS); // no expert: never counted, scanned or combined
+                tr->wt_bf16[k] = 0u;
+            }
         }
         t = t_end;
     }

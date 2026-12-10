@@ -23,7 +23,7 @@ static_assert(sizeof(BmRowRoute) == 80u);
 // Compact CSR Unique-Expert Union table (3,072 B total, fits at SUB_BUF + 0x72000 strictly above 451 KB SwiGLU!).
 struct BmMoeUnion {
     uint32_t n_unique;                    // <= 320
-    uint32_t n_routes;                    // = 10 * R <= 320
+    uint32_t n_routes;                    // = K * R <= 320 (K = top_k)
     uint32_t pad[2];                      // 16 B
     float sh_gate[TT_BM_MAX_ROWS];        // 128 B
     uint16_t exp_id[kMoeMaxRoutes];       // 640 B
@@ -47,11 +47,18 @@ static_assert(kMoeRowRouteOff + TT_BM_MAX_ROWS * 80u <= kMoeSlotRowOff && kMoeSl
 inline uint32_t g_expert_gen = 0u;
 constexpr uint32_t ID_SLOT_ROW = 15u;
 
+// Router tasks of a layer (Q-L B1b): E/16 expert strips + 1 shared-gate strip, doubled for BF16 half-K strips
+// (33 / 66 at E = 512). The GR step's router prefetch (`pf_strips`) and the router loops use this same count.
+static inline uint32_t bm_rtr_tasks(const BmLayerDesc &ld) {
+    const uint32_t s = (q38_moe_n_experts(ld.moe_ek) >> 4) + 1u;
+    return (ld.router_wfmt == TT_Q38_WFMT_BF16) ? (s * 2u) : s;
+}
+
 static inline void moe_prefetch_first(const BmLayerDesc &ld) {
     if (g_cfg.is_lead)
         return;
     const uint32_t h = g_cfg.helper_idx;
-    const uint32_t rtr_tasks = (ld.router_wfmt == TT_Q38_WFMT_BF16) ? 66u : 33u;
+    const uint32_t rtr_tasks = bm_rtr_tasks(ld);
     if (h < rtr_tasks) {
         noc_read_async(g_cfg.dram_coord[h & 7u], ld.router_dram_addr + (h >> 3) * ld.router_half_bytes,
                        TT_BM_L1_W_PREFETCH_ADDR, ld.router_half_bytes, ID_PREFETCH);
@@ -80,8 +87,10 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
     return int32_t(u ^ (uint32_t(int32_t(u) >> 31) >> 1));
 }
 
-// Select top-10 from 512 FP32 logits + shared_gate logit at logits[512] using NaN-safe integer sort keys!
-[[gnu::noinline, gnu::optimize("Os")]] static void moe_select_row_top10(const float *logits513, BmRowRoute &out) {
+// Select top-10 from `n_exp` FP32 logits + shared_gate logit at logits[n_exp] using NaN-safe integer sort keys!
+// The list stays 10 long (n_exp >= 64); the Root uses its first top_k entries, which are exactly the top-k.
+[[gnu::noinline, gnu::optimize("Os")]] static void moe_select_row_top10(const float *logits513, uint32_t n_exp,
+                                                                        BmRowRoute &out) {
     const auto *lu = (const uint32_t *)logits513;
     int32_t tk[TT_Q38_TOP_K];
     float tv[TT_Q38_TOP_K];
@@ -93,7 +102,7 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
         ti[k] = 0u;
     }
     int32_t k9 = k_neg;
-    for (uint32_t e = 0u; e < TT_Q38_NUM_EXPERTS; ++e) {
+    for (uint32_t e = 0u; e < n_exp; ++e) {
         const int32_t kv = moe_logit_sort_key(lu[e]);
         if (kv > k9) {
             const float v = logits513[e];
@@ -114,16 +123,17 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
         out.top_exp[k] = uint16_t(ti[k]);
         out.top_wt[k] = tv[k]; // Raw top-10 logits: Root defers 10x expf softmax into r_swi idle window!
     }
-    out.sh_gate = q38_sigmoid(logits513[TT_Q38_NUM_EXPERTS]);
+    out.sh_gate = q38_sigmoid(logits513[n_exp]);
 }
 
 // Incremental CSR `BmMoeUnion` builder on Root: collects each row r as it arrives, assigns `u = 0..nu-1`
-// in STRICTLY ASCENDING expert ID order, and outputs `rk_dst[r*10+k]` so `route_wt` softmax & mcast run
+// in STRICTLY ASCENDING expert ID order, and outputs `rk_dst[r*K+k]` (K = top_k) so `route_wt` softmax & mcast run
 // 100% overlapped with `moe_helper_gate_up` (`r_swi`, 45-171 us) AFTER releasing `r_rtr`!
 // With an expert slot row (`slot_row` != nullptr, read under ID_SLOT_ROW), `exp_id[u]` holds the expert's weight slot; the
 // order, `row_off`, `route_row` and `exp_gmask` stay by expert id.
-[[gnu::noinline]] static void moe_root_collect_and_build_union(const BmRowRoute *routes, uint32_t rows, uint32_t r_rtr,
-                                                               BmMoeUnion &uni, uint16_t rk_dst[kMoeMaxRoutes],
+[[gnu::noinline]] static void moe_root_collect_and_build_union(const BmRowRoute *routes, uint32_t rows, uint32_t top_k,
+                                                               uint32_t r_rtr, BmMoeUnion &uni,
+                                                               uint16_t rk_dst[kMoeMaxRoutes],
                                                                const uint16_t *slot_row,
                                                                uint16_t *rlog_out = nullptr) {
     uint32_t emask[TT_Q38_NUM_EXPERTS / 32u]{};
@@ -134,8 +144,8 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
         uni.sh_gate[r] = routes[r].sh_gate;
         const uint16_t gbit = uint16_t(1u << ((r >> 3) + 8u));
         const uint16_t *te = routes[r].top_exp;
-        const uint32_t base_k = r * TT_Q38_TOP_K;
-        for (uint32_t k = 0u; k < TT_Q38_TOP_K; ++k) {
+        const uint32_t base_k = r * top_k;
+        for (uint32_t k = 0u; k < top_k; ++k) {
             const uint32_t e = te[k];
             const uint32_t w = e >> 5, b = 1u << (e & 31u);
             if (!(emask[w] & b)) {
@@ -191,10 +201,10 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
     }
 #endif
     uni.row_off[nu] = off;
-    const uint32_t nr = rows * TT_Q38_TOP_K;
+    const uint32_t nr = rows * top_k;
     for (uint32_t r = 0u; r < rows; ++r) {
-        const uint32_t base_k = r * TT_Q38_TOP_K;
-        for (uint32_t k = 0u; k < TT_Q38_TOP_K; ++k) {
+        const uint32_t base_k = r * top_k;
+        for (uint32_t k = 0u; k < top_k; ++k) {
             const uint32_t idx = base_k + k;
             const uint32_t dst = cur[e_info[rk_e[idx]]]++;
             uni.route_row[dst] = uint8_t(r);
@@ -205,8 +215,10 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
     uni.n_routes = nr;
 }
 
-// Deferred bit-exact top-10 softmax + route_wt scatter on Root (100% hidden behind r_swi gate_up!).
+// Deferred bit-exact top-k softmax + route_wt scatter on Root (100% hidden behind r_swi gate_up!).
+// The softmax and its renormalisation run over the first top_k logits only (K = 10: the same sum order as before).
 [[gnu::noinline, gnu::optimize("Os")]] static void moe_root_finish_route_wt(const BmRowRoute *routes, uint32_t rows,
+                                                                            uint32_t top_k,
                                                                             const uint16_t rk_dst[kMoeMaxRoutes],
                                                                             BmMoeUnion &uni) {
     for (uint32_t r = 0u; r < rows; ++r) {
@@ -214,13 +226,13 @@ static inline int32_t moe_logit_sort_key(uint32_t u) {
         const float max_l = tv[0];
         float sum = 0.0f;
         float ws[TT_Q38_TOP_K];
-        for (uint32_t k = 0u; k < TT_Q38_TOP_K; ++k) {
+        for (uint32_t k = 0u; k < top_k; ++k) {
             ws[k] = q38_expf(tv[k] - max_l);
             sum += ws[k];
         }
         const float inv = q38_recipf(sum);
-        const uint32_t base_k = r * TT_Q38_TOP_K;
-        for (uint32_t k = 0u; k < TT_Q38_TOP_K; ++k) {
+        const uint32_t base_k = r * top_k;
+        for (uint32_t k = 0u; k < top_k; ++k) {
             uni.route_wt[rk_dst[base_k + k]] = ws[k] * inv;
         }
     }
@@ -309,13 +321,13 @@ static_assert(sizeof(BmGrpTop10) == 64u);
 
 [[gnu::noinline, gnu::optimize("Os")]] static void
 moe_scatter_strip_to_row_owners(uint32_t s, uint32_t strip_f32, uint32_t rows, bool row1, uint32_t g_per_r,
-                                uint32_t st_per_g, uint32_t grp_h0, uint32_t row_recv, uint32_t r_rtr) {
+                                uint32_t st_per_g, uint32_t grp_h0, uint32_t row_recv, uint32_t n_exp_s, uint32_t r_rtr) {
     const uint32_t h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
     post_seq_prime(r_rtr);
     uint32_t infl0 = 0u, infl1 = 0u;
     if (g_per_r > 1u) {
-        const uint32_t grp = (s < 32u) ? (s / st_per_g) : 0u;
-        const uint32_t ls = (s < 32u) ? (s - grp * st_per_g) : st_per_g;
+        const uint32_t grp = (s < n_exp_s) ? (s / st_per_g) : 0u;
+        const uint32_t ls = (s < n_exp_s) ? (s - grp * st_per_g) : st_per_g;
         const uint32_t dst_r = row_recv + ls * 64u;
         for (uint32_t r = 0u; r < rows; ++r) {
             const uint32_t oh = grp_h0 + r * g_per_r + grp;
@@ -340,6 +352,7 @@ moe_scatter_strip_to_row_owners(uint32_t s, uint32_t strip_f32, uint32_t rows, b
         }
         return;
     }
+    // g_per_r == 1: row slot stride stays 33 strips (the largest E); strip n_exp_s (shared gate) lands at rp[n_exp].
     for (uint32_t r = 0u; r < rows; ++r) {
         const uint32_t oh = r % nh, lslot = r / nh;
         const uint32_t src_r = strip_f32 + (row1 ? 0u : ((r >> 3) * 512u + (r & 7u) * 64u));
@@ -368,10 +381,11 @@ moe_scatter_strip_to_row_owners(uint32_t s, uint32_t strip_f32, uint32_t rows, b
 [[gnu::noinline, gnu::optimize("Os")]] static void
 moe_helper_router_bf16(const BmLayerDesc &ld, uint32_t rows, bool row1, uint32_t ng, uint32_t out_gstride,
                        bool prefetched_rtr, uint32_t rtr_parts, uint32_t row_recv, uint32_t g_per_r, uint32_t st_per_g,
-                       uint32_t grp_h0, uint32_t r_rtr) {
+                       uint32_t grp_h0, uint32_t n_exp_s, uint32_t r_rtr) {
     const uint32_t h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
     const uint32_t part_b = ng * out_gstride;
-    for (uint32_t t = h; t < 66u; t += nh) {
+    const uint32_t rtr_s = n_exp_s + 1u;
+    for (uint32_t t = h; t < rtr_s * 2u; t += nh) {
         const uint32_t s = t >> 1, half = t & 1u;
         uint32_t stage = TT_BM_L1_W_STAGE_ADDR;
         if (t == h && prefetched_rtr) {
@@ -397,7 +411,7 @@ moe_helper_router_bf16(const BmLayerDesc &ld, uint32_t rows, bool row1, uint32_t
                            r_rtr);
         }
     }
-    for (uint32_t s = 0u; s < 33u; ++s) {
+    for (uint32_t s = 0u; s < rtr_s; ++s) {
         if (((s * 2u) % nh) != h)
             continue;
         if (((s * 2u + 1u) % nh) != h)
@@ -412,7 +426,7 @@ moe_helper_router_bf16(const BmLayerDesc &ld, uint32_t rows, bool row1, uint32_t
         auto *dp = (float *)sum_s;
         for (uint32_t i = 0u; i < part_b / 4u; ++i)
             dp[i] = p0[i] + p1[i];
-        moe_scatter_strip_to_row_owners(s, sum_s, rows, row1, g_per_r, st_per_g, grp_h0, row_recv, r_rtr);
+        moe_scatter_strip_to_row_owners(s, sum_s, rows, row1, g_per_r, st_per_g, grp_h0, row_recv, n_exp_s, r_rtr);
     }
 }
 
@@ -428,15 +442,23 @@ moe_helper_router_bf16(const BmLayerDesc &ld, uint32_t rows, bool row1, uint32_t
     const uint32_t rtr_parts = TT_BM_L1_SCRATCH_ADDR + 0x04000u; // BF16 half-K combine
     const uint32_t row_recv = TT_BM_L1_SCRATCH_ADDR + 0x10000u;  // [r_lslot][33 strips][64 B] or [st_per_g+1][64 B]
     const uint32_t grp_recv = TT_BM_L1_SCRATCH_ADDR + 0x14000u;  // [8][64 B] parallel group top-10 merge
+    // Q-L B1b: E = n_exp_s * 16 routed experts (64..512, a multiple of 64) -> rtr_s = n_exp_s + 1 router strips.
+    const uint32_t n_exp_s = q38_moe_n_experts(ld.moe_ek) >> 4;
+    const uint32_t rtr_s = n_exp_s + 1u;
 
-    // On 112-helper silicon: place group owners at h=33..33+rows*g_per_r-1 -> ZERO overlap with router MVMUL h=0..32!
-    const uint32_t g_per_r = (nh >= 112u) ? ((rows <= 11u) ? 8u : ((rows <= 22u) ? 4u : 2u)) : 1u;
-    const uint32_t st_per_g = 32u / g_per_r;
-    const uint32_t grp_h0 =
-        (full_rtr && g_per_r > 1u && nh >= 112u) ? ((33u + rows * g_per_r <= nh) ? 33u : (nh - rows * g_per_r)) : 0u;
+    // On 112-helper silicon: place group owners at h=rtr_s..rtr_s+rows*g_per_r-1 -> ZERO overlap with router MVMUL
+    // h=0..rtr_s-1! 8 groups need n_exp_s % 8 == 0; otherwise (E = 64, 192, 320, 448) 4 groups (n_exp_s % 4 == 0 always),
+    // so g_per_r * st_per_g == n_exp_s exactly and every group slice holds >= 16 >= 10 experts.
+    uint32_t g_per_r = (nh >= 112u) ? ((rows <= 11u) ? 8u : ((rows <= 22u) ? 4u : 2u)) : 1u;
+    if (g_per_r == 8u && (n_exp_s & 7u) != 0u)
+        g_per_r = 4u;
+    const uint32_t st_per_g = n_exp_s / g_per_r;
+    const uint32_t grp_h0 = (full_rtr && g_per_r > 1u && nh >= 112u)
+                                ? ((rtr_s + rows * g_per_r <= nh) ? rtr_s : (nh - rows * g_per_r))
+                                : 0u;
 
     if (full_rtr) {
-        for (uint32_t s = h; s < 33u; s += nh) {
+        for (uint32_t s = h; s < rtr_s; s += nh) {
             uint32_t stage = TT_BM_L1_W_STAGE_ADDR;
             if (s == h && prefetched_rtr) {
                 noc_wait_id(NOC0_BASE, ID_PREFETCH);
@@ -453,11 +475,12 @@ moe_helper_router_bf16(const BmLayerDesc &ld, uint32_t rows, bool row1, uint32_t
                 noc_wait_wr_sent(NOC1_BASE, 0u);
             mvmul_strip_groups<false>(stage, TT_BM_L1_X_ACT_ADDR, TT_BM_X_GROUP_STRIDE, out_s, out_gstride,
                                       TT_Q38_DIM / 16u, ld.router_wfmt, rows);
-            moe_scatter_strip_to_row_owners(s, out_s, rows, row1, g_per_r, st_per_g, grp_h0, row_recv, r_rtr);
+            moe_scatter_strip_to_row_owners(s, out_s, rows, row1, g_per_r, st_per_g, grp_h0, row_recv, n_exp_s,
+                                            r_rtr);
         }
     } else {
         moe_helper_router_bf16(ld, rows, row1, ng, out_gstride, prefetched_rtr, rtr_parts, row_recv, g_per_r, st_per_g,
-                               grp_h0, r_rtr);
+                               grp_h0, n_exp_s, r_rtr);
     }
 
     // Parallel group Top-10 -> row merge -> Root `BmRowRoute[R]`!
@@ -483,7 +506,7 @@ moe_helper_router_bf16(const BmLayerDesc &ld, uint32_t rows, bool row1, uint32_t
                 post_sequenced_on(noc, g_cfg.helper_coords[row_owner], grp_recv + grp * sizeof(BmGrpTop10), tx,
                                   sizeof(BmGrpTop10), TT_BM_L1_HANDOFF_ADDR + (36u + grp) * 16u, r_rtr);
             } else {
-                const uint32_t sh_src_h = full_rtr ? 32u : 64u;
+                const uint32_t sh_src_h = full_rtr ? n_exp_s : (n_exp_s * 2u);
                 if (sh_src_h != h)
                     wait_exact(TT_BM_L1_HANDOFF_ADDR + st_per_g * 16u, r_rtr);
                 *(BmGrpTop10 *)grp_recv = local_t10;
@@ -503,14 +526,14 @@ moe_helper_router_bf16(const BmLayerDesc &ld, uint32_t rows, bool row1, uint32_t
 
     for (uint32_t r = h; r < rows; r += nh) {
         const uint32_t lslot = r / nh;
-        for (uint32_t s = 0u; s < 33u; ++s) {
+        for (uint32_t s = 0u; s < rtr_s; ++s) {
             const uint32_t src_h = full_rtr ? (s % nh) : ((s * 2u) % nh);
             if (src_h != h)
                 wait_exact(TT_BM_L1_HANDOFF_ADDR + (lslot * 33u + s) * 16u, r_rtr);
         }
         const auto *rp = (const float *)(row_recv + lslot * 33u * 64u);
         BmRowRoute rr{};
-        moe_select_row_top10(rp, rr);
+        moe_select_row_top10(rp, n_exp_s * 16u, rr);
         const uint32_t rr_l1 = TT_BM_L1_SCRATCH_ADDR + 0x02000u + lslot * sizeof(BmRowRoute);
         *(BmRowRoute *)rr_l1 = rr;
         round_contribute(rr_l1, TT_BM_L1_SUB_BUF_ADDR + kMoeRowRouteOff + r * sizeof(BmRowRoute), sizeof(BmRowRoute), r,

@@ -263,7 +263,7 @@ static inline void pf_moe_fetch_gu_pair(const PfLayerDesc &ld, uint32_t e, uint3
         uint16_t dst_off;
         int16_t next;
     };
-    const uint32_t head_l1 = TT_PF_L1_ARENA_ADDR;             // 1 KB read-only int16_t head[512]
+    const uint32_t head_l1 = TT_PF_L1_ARENA_ADDR;             // 1 KB read-only int16_t head[512] (+ head[512] sentinel)
     auto *head = (int16_t *)head_l1;
     auto *lti = (LocTaskInfo *)(TT_PF_L1_ARENA_ADDR + 0x800u);// 2 KB
     uint16_t seen[TT_Q38_NUM_EXPERTS];
@@ -271,6 +271,9 @@ static inline void pf_moe_fetch_gu_pair(const PfLayerDesc &ld, uint32_t e, uint3
         head[e] = -1;
         seen[e] = 0u;
     }
+    // Q-L B1b: route lanes k >= K hold expert id TT_Q38_NUM_EXPERTS; head[512] (ARENA + 0x400, free up to lti at 0x800)
+    // is never a task head, so the 10-lane scans below (BRISC and TRISC run_moe_ext_trisc) skip those lanes.
+    head[TT_Q38_NUM_EXPERTS] = -1;
     const uint32_t sub_sh = (g_cfg.num_chips == 4u && g_cfg.num_cores == TT_PF_MAX_CORES) ? 7u : 6u;
     const uint32_t tok_rts_addr = TT_PF_L1_ARENA_ADDR + kMoeL1TokRtsOff;
     const auto *tr = (const PfTokRouteLite *)tok_rts_addr;
