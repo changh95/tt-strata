@@ -594,7 +594,25 @@ class Qwen38UnifiedRuntime {
                               "st=[%u,%u,%u,%u] rf=[%u,%u] pos0=%u)",
                               cmd.op, cmd.rows, cmd.batch_size, cmd.rows_per_u, cmd.flags, cmd.seq, st0_s, st1_s, st2_s,
                               st3_s, rf0, rf1, cmd.user_pos[0]);
-                throw std::runtime_error(msg);
+                std::string full = msg;
+                if (lane) { // Q-L B3: the lane's state, to tell a missed record from a missed answer
+                    uint32_t rec_tag = 0u;
+                    try { lane_read(0u, &rec_tag, 4u); } catch (...) {}
+                    char lb[320];
+                    int n = std::snprintf(lb, sizeof(lb), " | lane: record tag 0x%x (seq %u layer %u), last served 0x%x, records %llu; "
+                                          "root seq/flag:", rec_tag, rec_tag >> 6, rec_tag & 63u, lane_last_tag_,
+                                          (unsigned long long)lane_stats_.layers);
+                    for (size_t c = 0; c < num_chips_ && n > 0 && n < int(sizeof(lb)) - 32; ++c) {
+                        uint32_t sq = 0u, fl = 0u;
+                        try {
+                            sq = session_.read_root_l1_u32(c, TT_BM_L1_LANE_SEQ_ADDR);
+                            fl = session_.read_root_l1_u32(c, TT_BM_L1_LANE_FLAG_ADDR);
+                        } catch (...) {}
+                        n += std::snprintf(lb + n, sizeof(lb) - size_t(n), " [0x%x 0x%x]", sq, fl);
+                    }
+                    full += lb;
+                }
+                throw std::runtime_error(full);
             }
         }
         if (lane && lane_fail_) {
