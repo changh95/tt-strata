@@ -17,6 +17,7 @@
 #else
 #define TT_BM_ENABLE_HOST_PULL 1
 #endif
+#define TT_BM_ENABLE_PULL_STRESS (TT_BM_ENABLE_HOST_PULL && TT_BM_WITH_PULL_STRESS)
 
 namespace q38bm {
 
@@ -55,6 +56,8 @@ inline uint32_t g_mcast_ctrl[2]{};
 inline uint32_t g_mcast_ctrl_noself[2]{};
 #if TT_BM_ENABLE_HOST_PULL
 inline uint32_t g_p2p_cycles = 0u;
+#endif
+#if TT_BM_ENABLE_PULL_STRESS
 inline bool g_p2p_pull_stress = false;
 inline uint32_t g_stress_off = 0u;
 #endif
@@ -379,7 +382,7 @@ static inline void wait_exact(uint32_t addr, uint32_t seq) {
     FENCE();
 }
 
-#if TT_BM_ENABLE_HOST_PULL
+#if TT_BM_ENABLE_PULL_STRESS
 // Opt-in B0 P2P+pull concurrency stress on helper 55 (non-GR32 owner, unused L1_TRACE when !g_trace_on):
 // saturates PCIe Gen4 x4 downstream link with 4 x 16 KiB pulls while Root executes PCIe P2P rounds.
 [[gnu::noinline, gnu::optimize("Os")]] static void bm_wait_round_pull_stress(uint32_t seq) {
@@ -432,7 +435,7 @@ static inline void wait_exact(uint32_t addr, uint32_t seq) {
 #endif
 
 [[gnu::noinline, gnu::optimize("Os")]] static void wait_round(uint32_t seq) {
-#if TT_BM_ENABLE_HOST_PULL
+#if TT_BM_ENABLE_PULL_STRESS
     if (__builtin_expect(g_p2p_pull_stress, 0)) {
         bm_wait_round_pull_stress(seq);
         return;

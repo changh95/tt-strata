@@ -27,6 +27,7 @@
 #include <utility>
 #include <vector>
 
+#include "qwen38_bm_fw.h"
 #include "qwen38_expert_slots_host.h"
 #include "tt_qb2_session.h"
 
@@ -102,6 +103,12 @@ inline HostTierOpts host_tier_opts_from_env() {
     }
     if (const char *ps = std::getenv("TT_Q38_P2P_PULL_STRESS"); ps && *ps != '\0') {
         o.p2p_pull_stress = (std::atoi(ps) != 0);
+#if !TT_BM_WITH_PULL_STRESS
+        if (o.p2p_pull_stress) {
+            throw std::runtime_error("TT_Q38_P2P_PULL_STRESS: this build's batch_mtp image has no pull-stress helper "
+                                     "(Q-L B3 code room); rebuild tt-lab with make.py --env TT_BM_PULL_STRESS=1");
+        }
+#endif
     }
     return o;
 }

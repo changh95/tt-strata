@@ -9,6 +9,11 @@ def rules(ctx):
     if ctx.host.arch == 'x86_64':
         compile_opts += ['-march=x86-64-v3']
 
+    # tt-strata Q-L B3: the batch_mtp P2P+pull stress helper (TT_BM_FLAG_P2P_PULL_STRESS) is opt-in so the serving image keeps
+    # its code room: `--env TT_BM_PULL_STRESS=1` builds it into the firmware and lets the host accept TT_Q38_P2P_PULL_STRESS.
+    pull_stress_opts = ['-DTT_BM_WITH_PULL_STRESS=1'] if ctx.env.get('TT_BM_PULL_STRESS', '0') == '1' else []
+    compile_opts += pull_stress_opts
+
     sfpi_path = ctx.env.get('SFPI_PATH', ctx.path.expanduser('~/sfpi-7.76.0'))
     sfpi_gxx = f'{sfpi_path}/compiler/bin/riscv-tt-elf-g++'
     sfpi_objcopy = f'{sfpi_path}/compiler/bin/riscv-tt-elf-objcopy'
@@ -201,7 +206,7 @@ def rules(ctx):
         '-fno-exceptions', '-fno-rtti', '-fno-threadsafe-statics',
         '-ffreestanding', '-fno-builtin', '-ffp-contract=off',
         '-mcpu=tt-bh', '-march=rv32imf_zba_zbb_zicsr_zifencei', '-mabi=ilp32f',
-    ]
+    ] + pull_stress_opts
     ctx.rule('_out/brisc_qwen38.elf',
              ['src/brisc_entry.S', 'src/brisc_qwen38.cpp', 'src/brisc.ld', 'src/fw.h', 'src/ckernel_ops.h',
               'src/qb2_eth.h', 'src/qwen38_fw.h', 'src/qwen38_math.h', 'src/qwen38_brisc_noc.h',
@@ -265,7 +270,7 @@ def rules(ctx):
                   'src/qwen38_bm_head_pen.h', 'src/qwen38_bm_head.h', 'src/qwen38_bm_mtp.h',
                   'src/qwen38_bm_mtp_ops.h', 'src/qwen38_cache_fw.h', 'src/qwen38_bm_cache.h', 'src/qwen38_switch_fw.h']
     ctx.rule('_out/brisc_qwen38_batch_mtp.elf', bm_fw_deps,
-             cmd=[sfpi_gxx, *q38_fw_opts, '-ffunction-sections', '-fdata-sections', '-fno-align-functions',
+             cmd=[sfpi_gxx, *q38_fw_opts, '-DQ38_MATH_OUTLINE=1', '-ffunction-sections', '-fdata-sections', '-fno-align-functions',
                   '-fno-align-loops', '-fno-align-jumps', '-msave-restore', '-I_out', '-MMD', '-MF',
                   '_out/brisc_qwen38_batch_mtp.d', '-nostdlib', '-Wl,--gc-sections', '-Wl,-T,src/brisc.ld',
                   '-Wl,--no-warn-rwx-segments', '-o', '_out/brisc_qwen38_batch_mtp.elf', 'src/brisc_entry.S',
@@ -281,7 +286,7 @@ def rules(ctx):
     # tt-strata Q-L A3: batch-MTP image with bench/component-test ops (TT_BM_WITH_TEST_OPS=1), used by qwen38-bm-check,
     # qwen38-sample-check, and qwen38-grammar-check via qwen38_bm_check.cpp; serving images and qwen38-bm-run use the lean build above.
     ctx.rule('_out/brisc_qwen38_batch_mtp_test.elf', bm_fw_deps,
-             cmd=[sfpi_gxx, *q38_fw_opts, '-DTT_BM_WITH_TEST_OPS=1', '-ffunction-sections', '-fdata-sections',
+             cmd=[sfpi_gxx, *q38_fw_opts, '-DTT_BM_WITH_TEST_OPS=1', '-DQ38_MATH_OUTLINE=1', '-ffunction-sections', '-fdata-sections',
                   '-fno-align-functions', '-fno-align-loops', '-fno-align-jumps', '-msave-restore', '-I_out', '-MMD', '-MF',
                   '_out/brisc_qwen38_batch_mtp_test.d', '-nostdlib', '-Wl,--gc-sections', '-Wl,-T,src/brisc.ld',
                   '-Wl,--no-warn-rwx-segments', '-o', '_out/brisc_qwen38_batch_mtp_test.elf', 'src/brisc_entry.S',

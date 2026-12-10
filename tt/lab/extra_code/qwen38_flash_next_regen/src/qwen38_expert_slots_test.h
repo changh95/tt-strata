@@ -383,6 +383,19 @@ inline void test_dev_tools_refuse() {
 }
 
 inline void test_b2_host_tier_and_miss_encoding() {
+    // 0. Q-L B3: the P2P+pull stress helper is opt-in (make.py --env TT_BM_PULL_STRESS=1); without it the env is refused.
+    {
+        ScopedEnv a("TT_Q38_P2P_PULL_STRESS", "1");
+#if TT_BM_WITH_PULL_STRESS
+        need(host_tier_opts_from_env().p2p_pull_stress, "pull stress accepted by a pull-stress build");
+#else
+        need(throws([] { (void)host_tier_opts_from_env(); }), "pull stress refused without the helper");
+#endif
+    }
+    {
+        ScopedEnv a("TT_Q38_P2P_PULL_STRESS", "0");
+        need(!host_tier_opts_from_env().p2p_pull_stress, "pull stress off");
+    }
     // 1. q38_slot_of miss preservation (TT_Q38_SLOT_MISS | e) & route log packing
     {
         std::vector<uint16_t> row(TT_Q38_SLOT_ROW_ENTRIES, uint16_t(TT_Q38_SLOT_MISS));

@@ -414,7 +414,7 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
     g_bm_hifi2 = (cmd.flags & TT_BM_FLAG_HIFI2) != 0u;
 #endif
     g_trace_on = (cmd.flags & TT_BM_FLAG_TRACE) != 0u;
-#if TT_BM_ENABLE_HOST_PULL
+#if TT_BM_ENABLE_PULL_STRESS
     g_p2p_pull_stress = ((cmd.flags & TT_BM_FLAG_P2P_PULL_STRESS) != 0u) && !g_trace_on && !g_cfg.is_lead &&
                         (g_cfg.helper_idx == 55u) &&
                         (cmd.op == TT_BM_OP_FORWARD_FULL || cmd.op == TT_BM_OP_MTP_DRAFT);
@@ -562,7 +562,7 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
     if (g_trace_on) {
         bm_trace_flush();
     }
-#if TT_BM_ENABLE_HOST_PULL
+#if TT_BM_ENABLE_PULL_STRESS
     g_p2p_pull_stress = false;
 #endif
 }
@@ -586,6 +586,8 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
     g_gr32_use_low = false;
 #if TT_BM_ENABLE_HOST_PULL
     g_p2p_cycles = 0u;
+#endif
+#if TT_BM_ENABLE_PULL_STRESS
     g_p2p_pull_stress = false;
     g_stress_off = 0u;
 #endif

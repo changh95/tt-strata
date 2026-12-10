@@ -43,7 +43,16 @@ static inline float q38_fabsf(float x) {
     return q38_u32_to_f32(q38_f32_to_u32(x) & 0x7FFFFFFFu);
 }
 
-static inline float q38_rsqrtf(float x) {
+// tt-strata Q-L B3: the batch_mtp images (rules.py: -DQ38_MATH_OUTLINE=1) keep one out-of-line copy of q38_rsqrtf, q38_expf
+// and q38_sigmoid for code room; there every call site is per row / head / route, not per element. The firmware is built with
+// -ffp-contract=off, so a call computes the same bits as an inlined copy. Decode, prefill and the host are unchanged.
+#if defined(__riscv) && defined(Q38_MATH_OUTLINE)
+#define Q38_MATH_OUTLINE_FN [[gnu::noinline]]
+#else
+#define Q38_MATH_OUTLINE_FN
+#endif
+
+Q38_MATH_OUTLINE_FN static inline float q38_rsqrtf(float x) {
     float y = q38_u32_to_f32(0x5F3759DFu - (q38_f32_to_u32(x) >> 1u));
     const float hx = -0.5f * x;
     for (int i = 0; i < 3; ++i) {
@@ -71,7 +80,7 @@ static inline float q38_recipf(float x) {
     return q38_u32_to_f32(q38_f32_to_u32(y) | sign);
 }
 
-static inline float q38_expf(float x) {
+Q38_MATH_OUTLINE_FN static inline float q38_expf(float x) {
     if (x < -87.0f) {
         return 0.0f;
     }
@@ -143,6 +152,16 @@ static inline float q38_softplus(float x) {
     return q38_logf(1.0f + q38_expf(x));
 }
 
+#if defined(__riscv) && defined(Q38_MATH_OUTLINE)
+// One q38_expf + one q38_recipf instead of one of each per branch: the same operations on each path (x >= 0: recipf(1 + expf(-x));
+// x < 0: e * recipf(1 + e) with e = expf(x)), so the same bits under -ffp-contract=off.
+Q38_MATH_OUTLINE_FN static inline float q38_sigmoid(float x) {
+    const bool pos = (x >= 0.0f);
+    const float e = q38_expf(pos ? -x : x);
+    const float r = q38_recipf(1.0f + e);
+    return pos ? r : e * r;
+}
+#else
 static inline float q38_sigmoid(float x) {
     if (x >= 0.0f) {
         const float e = q38_expf(-x);
@@ -151,6 +170,7 @@ static inline float q38_sigmoid(float x) {
     const float e = q38_expf(x);
     return e * q38_recipf(1.0f + e);
 }
+#endif
 
 static inline float q38_silu(float x) {
     return x * q38_sigmoid(x);

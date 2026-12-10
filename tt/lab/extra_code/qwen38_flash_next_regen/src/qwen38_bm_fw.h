@@ -61,6 +61,12 @@
 #define TT_BM_FLAG_GRAMMAR_MASK (1u << 16) // Per-row ShardedStripMask allow-mask applied BEFORE top-32 & LSE!
 #define TT_BM_FLAG_HIFI2 (1u << 17)        // tt-strata Q-L A3: opt-in BFP8 dense matvecs at HiFi2 (mvmul_strip_lofi -> hifi2)
 #define TT_BM_FLAG_P2P_PULL_STRESS (1u << 18) // tt-strata Q-L B0/B2: opt-in concurrent PCIe pull stress on helper 55 during P2P
+// tt-strata Q-L B3: the pull-stress helper behind TT_BM_FLAG_P2P_PULL_STRESS is built only on request
+// (`make.py --env TT_BM_PULL_STRESS=1` defines TT_BM_WITH_PULL_STRESS=1 for the firmware AND the host), so the serving
+// batch_mtp image keeps its bytes for B3; a host built without it refuses TT_Q38_P2P_PULL_STRESS.
+#ifndef TT_BM_WITH_PULL_STRESS
+#define TT_BM_WITH_PULL_STRESS 0
+#endif
 
 // L1 Memory Map (all aligned, strictly <= 0x180000 = 1536 KB).
 #define TT_BM_L1_CODE_END_ADDR 0x028000u   // 160 KB: BRISC code + rodata + bss
