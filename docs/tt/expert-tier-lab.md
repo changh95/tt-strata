@@ -514,3 +514,44 @@ this measures the other direction.
   - The record's 40 KB activation block is the slow part. The plan is to send it when the MoE stage starts, before the router,
     and to send only the header and the CPU routes after the union.
 
+## 7. B3: the CPU expert lane (measured, queue274-277, 2026-12-11)
+
+- **What runs** (`849edb03`):
+  - **Firmware.** The batch-MTP image gets an opt-in flag (`TT_BM_FLAG_CPU_LANE`).
+    - In each layer, some missed experts go to the host CPU: forced experts first, then the misses with the fewest routes
+      beyond the layer's pull count. At most 16 a layer, and at least one expert stays on the device.
+    - Chip 0's root sends the record: X_ACT when the MoE stage starts, then the routes, the CPU ids and the header after the
+      union. It goes into a pinned device-writable host buffer (§6), or into DRAM read over BAR.
+    - The host answers with each chip's FP32 partial and a sequence word. The block owners add that partial before the single
+      BF16 rounding.
+  - **Host.** Strata's own `ExpertPool` computes the pack's GGUF experts in place: unmodified upstream `src/kernels/cpu`, 7
+    workers on cores 1-7.
+  - **Switches.** `TT_Q38_CPU_LANE=1`, `TT_Q38_CPU_LANE_PACK=<dir>:<tier>`, `TT_Q38_CPU_LANE_CPU=N` (N CPU experts a layer;
+    fixed pick rows for now, no cost model), `TT_Q38_CPU_LANE_FORCE`, `TT_Q38_CPU_LANE_DRAM`. The engine log prints the lane's
+    figures per request.
+  - batch_mtp is 162,272 B with 544 B free.
+- **Lane off** (`probes/p1/ql/b3f/`, queue274): device checks pass, the 13 records match A4 13/13, speed is 99.9% of B3 step 0.
+  queue277's lane-off runs gave the same tokens as B2's at 75 / 50 / 38% (6/6 each).
+- **Plumbing** (`probes/p1/ql/b3l/`, queue276; experts 0..63 of every layer forced to the CPU at a 100% budget):
+  - 13/13 streams ended, and the second round was bit-identical.
+  - The DRAM-record route gave the same tokens.
+  - 9/13 records equal A4's. Exactness is not expected: the CPU runs Q2_0 with int8 activations.
+  - G7 49/50; Ref A' hard 14 (bound 15; A3 had 11).
+  - 0 AER.
+- **Speed** (`probes/p1/ql/b3s/`, queue277; MTP-4 with B2's host-tier settings; output tok/s, 2 runs each; peak below 62 C):
+
+  | budget | lane off | lane, 1 CPU expert | lane, 2 CPU experts | 2 vs off |
+  | --- | --- | --- | --- | --- |
+  | 75% 1K / 4K / 32K | 192.3 / 220.2 / 166.2 | 194.1 / 214.6 / 174.5 | 197.7 / 217.2 / 183.9 | +3 / -1 / +11% |
+  | 50% | 126.9 / 137.8 / 96.9 | 137.8 / 140.1 / 108.7 | 142.7 / 150.4 / 117.3 | +12 / +9 / +21% |
+  | 38% | 88.8 / 98.9 / 73.0 | 100.4 / 109.9 / 83.0 | 104.0 / 111.9 / 91.7 | +17 / +13 / +26% |
+
+  - The host spends 160-300 us per record, of which only 73-128 us is the experts' compute.
+  - Most of the rest is the four chips' 12.8 KB partial writes done one after another. Each takes about 15 us, per the §6 probe.
+  - On the device, the root waited 20-100 us for the partial per lane layer.
+- **Next steps:**
+  - write the partials to the four chips in parallel;
+  - a cost model that picks N per layer (it should pick 0 at 75% / 4K);
+  - lane-on Ref A' and G7 at 50% and 38%;
+  - possibly gate and up fused in the CPU kernel (B3-0's repacked blob: 36-66 us an expert against the GGUF path's ~60-90 us).
+

@@ -935,3 +935,22 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
 - **For B3:** the lane overhead is about 40 us, against a MoE window of about 71 us. So the activation block goes out at the
   start of the MoE stage. Details: `docs/tt/expert-tier-lab.md` §6.
 
+## 2026-12-11: B3 CPU expert lane works end to end; +9-26% at 50% / 38% budgets (queue274-277)
+
+- **Landed** (`849edb03`): an opt-in lane in the batch-MTP firmware.
+  - Firmware: lane split in the union, a per-layer record to a pinned host buffer, and a partial added before the BF16 rounding.
+  - Host: a loop that answers every record.
+  - Compute: Strata's ExpertPool on the pack's GGUF experts.
+  - It is off by default; with it off the outputs are bit-identical.
+- **Results:**
+  - Lane off: 13/13 equal to A4 and speed 99.9% (queue274); tokens equal to B2's at 75 / 50 / 38% (queue277).
+  - Forced plumbing (experts 0..63 on the CPU; queue276): every stream ends, repeats are bit-identical, G7 49/50, Ref A' hard 14
+    (bound 15).
+  - Speed with 2 CPU experts a layer against the lane off, at 1K / 4K / 32K:
+    - 75%: +3 / -1 / +11%;
+    - 50%: +12 / +9 / +21% (142.7 / 150.4 / 117.3 tok/s);
+    - 38%: +17 / +13 / +26% (104.0 / 111.9 / 91.7 tok/s).
+  - The host's time per record (160-300 us) is mostly the serial partial writes, not the compute.
+- Details: `docs/tt/expert-tier-lab.md` §7.
+- **Next:** parallel partial writes, a cost model for N, and the plan's Ref A' / G7 at 50% and 38% with the lane on.
+
