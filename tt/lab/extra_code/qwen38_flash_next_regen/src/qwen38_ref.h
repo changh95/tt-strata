@@ -122,6 +122,8 @@ void qsa_head_attention(const float *q_256, const float *k_sel, const float *v_s
 
 // MoE router: BF16 logits [512] -> FP32 softmax -> top-10 -> renormalized weights.
 void moe_router_top10(const float *logits_512, uint32_t top_experts[kTopK], float top_weights[kTopK]);
+// tt-strata (Q-L B1b): the same for a layer of n_experts (<= kNumExperts) experts and top_k (<= kTopK); top-10 of 512 is this one.
+void moe_router_topk(const float *logits, uint32_t n_experts, uint32_t top_k, uint32_t *top_experts, float *top_weights);
 
 // PLE SplitMix64 n-gram hash spec (exact match to HF / tt-metal reference.py).
 struct PleHashSpec {

@@ -167,8 +167,40 @@ bool is_qwen38_bfp8_dense_2d(std::string_view name, const std::vector<uint64_t> 
     return (shape[0] % 16 == 0) && (shape[1] % 16 == 0);
 }
 
+// tt-strata (Q-L B1b): the routed-expert count of a Qwen3.8 model .ttq from its records: every backbone layer's router rows and
+// expert tensors' outer dimension must agree on one E (a multiple of 64 in 64..512); the MTP layer's must be such an E too (it may
+// differ: a Coder pack's backbone with the checkpoint's 512-expert MTP layer). 512 when there are no expert records.
+uint32_t qwen38_expert_count(const std::vector<TtqRecord> &records) {
+    static const std::string kLm = "model.language_model.layers.";
+    static const char *const kSuffixes[] = {".mlp.experts.gate_up_proj", ".mlp.experts.down_proj", ".mlp.gate.weight"};
+    const auto valid = [](uint64_t e) { return e >= 64u && e <= 512u && (e % 64u) == 0u; };
+    uint64_t backbone = 0u;
+    for (const TtqRecord &r : records) {
+        const std::string name(r.name, strnlen(r.name, ttq_name_bytes));
+        bool moe = false;
+        for (const char *suf : kSuffixes) moe = moe || name.ends_with(suf);
+        if (!moe) continue;
+        const uint64_t e = (r.rank >= 1u) ? r.shape[0] : 0u;
+        if (!valid(e)) {
+            throw std::runtime_error("finalize: " + name + " has " + std::to_string(e) +
+                                     " routed experts (need a multiple of 64 in 64..512)");
+        }
+        if (name.starts_with(kLm)) {
+            if (backbone != 0u && e != backbone) {
+                throw std::runtime_error("finalize: " + name + " has " + std::to_string(e) + " routed experts, another layer " +
+                                         std::to_string(backbone) + " (one count for every backbone layer)");
+            }
+            backbone = e;
+        }
+    }
+    return backbone != 0u ? uint32_t(backbone) : 512u;
+}
+
 void finalize_one_ttq(const std::string &ttq_path, const std::string &dir_path, uint32_t model_id, uint32_t layers,
-                      uint32_t experts, uint32_t dim, uint32_t vocab) {
+                      uint32_t experts, uint32_t dim, uint32_t vocab, uint32_t top_k = 0u) {
+    if (top_k > 10u) {
+        throw std::runtime_error("finalize: top-k " + std::to_string(top_k) + " is not in 1..10 (0 = default 10)");
+    }
     int dfd = open(dir_path.c_str(), O_RDONLY);
     if (dfd < 0) {
         throw std::runtime_error("cannot open record directory " + dir_path + ": " + std::strerror(errno));
@@ -215,12 +247,16 @@ void finalize_one_ttq(const std::string &ttq_path, const std::string &dir_path, 
         throw std::runtime_error("TTQ directory exceeds reserved 1 MiB header space");
     }
 
+    if (model_id == ttq_model_qwen38_flash_next && experts == 0u) {
+        experts = qwen38_expert_count(records);
+    }
+
     TtqHeader hdr{};
     std::memcpy(hdr.magic, ttq_magic, sizeof(ttq_magic));
     hdr.version = 1u;
     hdr.model = model_id;
     hdr.tensor_count = uint32_t(records.size());
-    hdr.reserved = 0u;
+    hdr.reserved = top_k & 0xFFu;
     hdr.directory_offset = dir_offset;
     hdr.data_offset = ttq_streaming_data_offset;
     hdr.layer_count = layers;
@@ -882,13 +918,13 @@ void convert_qwen38_safetensors_shard(const char *shard_path, const char *out_di
     close(sfd);
 }
 
-void finalize_qwen38_ttq(const char *out_dir) {
+void finalize_qwen38_ttq(const char *out_dir, uint32_t top_k) {
     const std::string dir(out_dir);
     const std::string model_ttq = dir + "/model-bfp4e-bfp8d-mtp.ttq";
     const std::string model_dir = dir + "/model-bfp4e-bfp8d-mtp.ttq.dir";
     const std::string vis_ttq = dir + "/vision-bfp8.ttq";
     const std::string vis_dir = dir + "/vision-bfp8.ttq.dir";
 
-    finalize_one_ttq(model_ttq, model_dir, ttq_model_qwen38_flash_next, 48u, 512u, 2560u, 248320u);
+    finalize_one_ttq(model_ttq, model_dir, ttq_model_qwen38_flash_next, 48u, 0u, 2560u, 248320u, top_k); // 0: E from the records
     finalize_one_ttq(vis_ttq, vis_dir, ttq_model_qwen38_flash_next_vision, 27u, 0u, 1152u, 0u);
 }

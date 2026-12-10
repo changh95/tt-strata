@@ -39,8 +39,8 @@ int main(int argc, char **argv) {
         // 1. the .ttq through tt-lab's own reader
         TtqFile ttq((dir + "/model-bfp4e-bfp8d-mtp.ttq").c_str());
         const TtqHeader &h = ttq.header();
-        std::printf("ttq_model=%u ttq_tensors=%u ttq_layers=%u ttq_experts=%u ttq_dim=%u ttq_vocab=%u\n", h.model, h.tensor_count,
-                    h.layer_count, h.expert_count, h.dim, h.vocab);
+        std::printf("ttq_model=%u ttq_tensors=%u ttq_layers=%u ttq_experts=%u ttq_dim=%u ttq_vocab=%u ttq_top_k=%u\n", h.model,
+                    h.tensor_count, h.layer_count, h.expert_count, h.dim, h.vocab, ttq_header_top_k(h));
         std::ifstream names(argv[2]);
         size_t asked = 0, missing = 0;
         for (std::string name; std::getline(names, name);) {

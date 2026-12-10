@@ -200,7 +200,9 @@ inline void upload_dec_moe(q38dec_rt::Qwen38DecRuntime &rt, const TtqFile &ttq, 
     const auto *rsd = (const uint8_t *)ttq.data(ttq.require(prefix + "mlp.shared_expert.down_proj.weight"));
     const auto *egu = (const uint8_t *)ttq.data(ttq.require(prefix + "mlp.experts.gate_up_proj"));
     const auto *edn = (const uint8_t *)ttq.data(ttq.require(prefix + "mlp.experts.down_proj"));
-    upload_dec_moe_raw(rt, gw, sgw, rsg, rsu, rsd, egu, edn, router_wfmt, sh_wfmt, ld, TT_Q38_NUM_EXPERTS);
+    const uint32_t n_exp = uint32_t(ttq.require(prefix + "mlp.gate.weight").shape[0]);
+    upload_dec_moe_raw(rt, gw, sgw, rsg, rsu, rsd, egu, edn, router_wfmt, sh_wfmt, ld, n_exp, n_exp,
+                       ttq_header_top_k(ttq.header()));
 }
 
 inline DecPleDesc upload_dec_ple(q38dec_rt::Qwen38DecRuntime &rt, const TtqFile &ttq) {

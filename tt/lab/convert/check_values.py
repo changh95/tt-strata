@@ -42,6 +42,16 @@ CLASSES = (("gdn", r"linear_attn\."), ("qsa", r"self_attn\.(q|k|v|o)_proj"), ("i
            ("hyper_connection", r"hyper_connection"), ("ple", r"\.ple\."), ("lm_head", r"^lm_head"), ("other", r"."))
 
 
+def experts_for(layer_experts: int, asked: list[int] | None) -> list[int]:
+    """The experts sampled in a layer of `layer_experts` experts (Q-L B1b): the asked list, which must fit (ValueError otherwise), or
+    DEFAULT_EXPERTS below the layer's count (a 256-expert Coder layer samples 0, 1, 63, 127, 128, 191, 255)."""
+    if asked is None:
+        return [e for e in DEFAULT_EXPERTS if e < layer_experts]
+    if asked and max(asked) >= layer_experts:
+        raise ValueError(f"--experts {max(asked)} is out of range for a layer of {layer_experts} experts")
+    return list(asked)
+
+
 def records(converted: Path) -> list:
     model = converted / ttq_io.MODEL_FILE
     try:
@@ -170,7 +180,8 @@ def main(argv=None) -> int:
     ap.add_argument("--bf4-cache", default=None, help="our stack's BF4 cache key directory (its manifest.json)")
     ap.add_argument("--lab-convert", default=None)
     ap.add_argument("--layers", default="0,1,3,23,47")
-    ap.add_argument("--experts", default=",".join(map(str, DEFAULT_EXPERTS)))
+    ap.add_argument("--experts", default=None,
+                    help=f"comma list; default: {','.join(map(str, DEFAULT_EXPERTS))} below each layer's expert count")
     ap.add_argument("--out", required=True)
     ns = ap.parse_args(argv)
     pack = PS.Pack.from_dir(ns.pack_dir, ns.tier)
@@ -178,8 +189,10 @@ def main(argv=None) -> int:
     recs = {r.name: r for r in records(conv)}
     ours = OursCache(ns.bf4_cache) if ns.bf4_cache else None
     layers = [int(x) for x in ns.layers.split(",") if x.strip()]
-    experts = [int(x) for x in ns.experts.split(",") if x.strip()]
-    report: dict = {"pack": pack.identity(), "tier": ns.tier, "layers": layers, "experts": experts, "experts_rows": [], "dense_rows": []}
+    experts = None if ns.experts is None else [int(x) for x in ns.experts.split(",") if x.strip()]
+    report: dict = {"pack": pack.identity(), "tier": ns.tier, "layers": layers,
+                    "experts": experts if experts is not None else "default below each layer's count",
+                    "experts_rows": [], "dense_rows": []}
     t0 = time.monotonic()
     for L in layers:
         for which in ("gate_up", "down"):
@@ -190,7 +203,7 @@ def main(argv=None) -> int:
                 continue
             E, R, K = r.shape
             per = (R // 16) * K * 9
-            for e in experts:
+            for e in experts_for(E, experts):
                 x = PS.build(pack, name, (e, e + 1))[0]
                 xb = bf16_values(x)
                 lab = ttq_io.decode_bfp4_strips(payload(conv, r.offset + e * per, per), R, K)

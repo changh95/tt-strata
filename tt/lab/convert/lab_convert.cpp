@@ -22,8 +22,12 @@ int main(int argc, char **argv) {
             convert_qwen38_safetensors_shard(argv[2], argv[3]);
             return 0;
         }
-        if (cmd == "finalize-ttq" && argc == 3) {
-            finalize_qwen38_ttq(argv[2]);
+        if (cmd == "finalize-ttq" && (argc == 3 || argc == 4)) {   // [top_k] (Q-L B1b): 1..10 into the header; absent = unset = 10
+            const unsigned long top_k = argc == 4 ? std::stoul(argv[3]) : 0ul;
+            if (argc == 4 && (top_k < 1ul || top_k > 10ul)) {
+                throw std::runtime_error("finalize-ttq: top_k must be in 1..10");
+            }
+            finalize_qwen38_ttq(argv[2], uint32_t(top_k));
             return 0;
         }
         if (cmd == "pack-strips" && argc == 7) {  // fp32 [rows, cols] -> tt-lab's bfp4 strips (format 3) or bfp8 qstrips (format 8)

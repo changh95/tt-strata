@@ -20,7 +20,9 @@ PLE_PREFIX = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.sh
 MODEL_FILE = "model-bfp4e-bfp8d-mtp.ttq"
 MODEL_DIR_FILE = MODEL_FILE + ".dir"
 VISION_FILE, VISION_DIR_FILE = "vision-bfp8.ttq", "vision-bfp8.ttq.dir"
-QWEN38 = {"model": 43, "layers": 48, "experts": 512, "dim": 2560, "vocab": 248320}
+QWEN38 = {"model": 43, "layers": 48, "experts": 512, "dim": 2560, "vocab": 248320, "top_k": 10}
+VALID_EXPERTS = range(64, 513, 64)                   # Q-L B1b: a layer's routed-expert count E (the firmware's runtime E)
+VALID_TOP_K = range(1, 11)
 
 
 @dataclass(frozen=True)
@@ -49,7 +51,8 @@ def read(path) -> tuple[dict, list[Record]]:
         name, fmt, rank, s0, s1, s2, s3, off, size = RECORD.unpack_from(body, i * RECORD.size)
         recs.append(Record(name.rstrip(b"\0").decode(), fmt, rank, (s0, s1, s2, s3)[:rank], off, size))
     head = {"model": model, "tensor_count": count, "directory_offset": dir_off, "data_offset": data_off, "layers": layers,
-            "experts": experts, "dim": dim, "vocab": vocab}
+            "experts": experts, "dim": dim, "vocab": vocab, "reserved": _res,
+            "top_k": (_res & 0xFF) or QWEN38["top_k"]}  # Q-L B1b: reserved bits [7:0] = routed top-k (0 = 10)
     return head, recs
 
 
@@ -157,15 +160,37 @@ def plan_record(name: str, dtype: str, shape) -> tuple[int, int, tuple[int, ...]
     return LINEAR[dtype], min(len(shape), 4), shape[:4], n * ITEM[dtype]
 
 
-def check_records(head: dict, records: list[Record], plan: dict[str, tuple[int, int, tuple[int, ...], int]], file_size: int) -> list[str]:
+BACKBONE_EXPERTS = "model.language_model.layers."
+
+
+def plan_experts(plan: dict) -> int:
+    """The backbone's routed-expert count E a plan implies (Q-L B1b): the outer dimension of its first backbone expert tensor, else
+    QWEN38's 512 (the finalizer's own rule, requant.cpp qwen38_expert_count)."""
+    for name in sorted(plan):
+        if name.startswith(BACKBONE_EXPERTS) and is_expert(name):
+            return int(plan[name][2][0])
+    return QWEN38["experts"]
+
+
+def check_records(head: dict, records: list[Record], plan: dict[str, tuple[int, int, tuple[int, ...], int]], file_size: int,
+                  expected_top_k: int | None = None) -> list[str]:
     """Problems with a finalized model .ttq against `plan` {name: (format, rank, shape, size)}: missing or extra names, a different
     format, rank, shape or size, an offset that is not 64-aligned or runs past the file, overlapping payloads, a header that is not
-    Qwen3.8's. Empty when it matches."""
+    Qwen3.8's (its expert count is the plan's backbone E, `plan_experts`; its top-k is `expected_top_k` when given). Empty when it
+    matches."""
     out = []
-    for k, v in (("model", QWEN38["model"]), ("layers", QWEN38["layers"]), ("experts", QWEN38["experts"]), ("dim", QWEN38["dim"]),
+    expected_experts = plan_experts(plan)
+    if expected_experts not in VALID_EXPERTS:
+        out.append(f"plan expert count {expected_experts} is not a multiple of 64 in 64..512")
+    for k, v in (("model", QWEN38["model"]), ("layers", QWEN38["layers"]), ("experts", expected_experts), ("dim", QWEN38["dim"]),
                  ("vocab", QWEN38["vocab"])):
         if head.get(k) != v:
             out.append(f"header {k} = {head.get(k)}, expected {v}")
+    if expected_top_k is not None:
+        if expected_top_k not in VALID_TOP_K:
+            out.append(f"expected top-k {expected_top_k} is not in 1..10")
+        elif head.get("top_k") != expected_top_k:
+            out.append(f"header top_k = {head.get('top_k')}, expected {expected_top_k}")
     got = {r.name: r for r in records}
     if len(got) != len(records):
         out.append("duplicate names in the directory")

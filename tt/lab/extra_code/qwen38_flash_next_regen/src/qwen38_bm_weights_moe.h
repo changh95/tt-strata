@@ -76,15 +76,23 @@ inline void upload_bm_qsa_raw(q38bm_rt::Qwen38BmRuntime &rt, const std::vector<c
 inline void upload_bm_moe_raw(q38bm_rt::Qwen38BmRuntime &rt, const uint16_t *router_bf16, const uint16_t *sh_gate_bf16,
                               const uint8_t *sh_gate_bfp8, const uint8_t *sh_up_bfp8, const uint8_t *sh_dn_bfp8,
                               const uint8_t *egu_bfp4, const uint8_t *edn_bfp4, uint32_t router_wfmt, uint32_t sh_wfmt,
-                              BmLayerDesc &ld, uint32_t num_experts = 512u) {
+                              BmLayerDesc &ld, uint32_t num_experts = 512u, uint32_t n_exp = 512u,
+                              uint32_t top_k = 10u) {
+    // num_experts: how many experts' WEIGHT blocks are uploaded (the check tools upload a subset, <= n_exp).
+    // n_exp = E (router rows; rtr_s = E/16 + 1 strips, the shared-gate row at index E) and top_k = K: ld.moe_ek = E | K << 16.
     const size_t nc = rt.num_chips();
-    std::vector<uint16_t> r33(33u * 16u * TT_Q38_DIM, 0u);
-    std::memcpy(r33.data(), router_bf16, 512u * TT_Q38_DIM * sizeof(uint16_t));
-    std::memcpy(r33.data() + 512u * TT_Q38_DIM, sh_gate_bf16, TT_Q38_DIM * sizeof(uint16_t));
+    if (!q38_moe_ek_valid(n_exp, top_k) || num_experts > n_exp) {
+        throw std::runtime_error("upload_bm_moe_raw: bad expert count / top-k");
+    }
+    ld.moe_ek = q38_pack_moe_ek(n_exp, top_k);
+    const uint32_t rtr_s = (n_exp >> 4) + 1u;
+    std::vector<uint16_t> r33(size_t(rtr_s) * 16u * TT_Q38_DIM, 0u);
+    std::memcpy(r33.data(), router_bf16, size_t(n_exp) * TT_Q38_DIM * sizeof(uint16_t));
+    std::memcpy(r33.data() + size_t(n_exp) * TT_Q38_DIM, sh_gate_bf16, TT_Q38_DIM * sizeof(uint16_t));
 
     const bool full_rtr = (router_wfmt != TT_Q38_WFMT_BF16);
     const uint32_t rtr_k = full_rtr ? TT_Q38_DIM : 1280u;
-    const uint32_t rtr_tasks = full_rtr ? 33u : 66u;
+    const uint32_t rtr_tasks = full_rtr ? rtr_s : (rtr_s * 2u);
     const uint32_t raw_hb = (router_wfmt == TT_Q38_WFMT_BFP4)   ? (rtr_k * 9u)
                             : (router_wfmt == TT_Q38_WFMT_BFP8) ? (rtr_k * 17u)
                                                                 : (rtr_k * 32u);

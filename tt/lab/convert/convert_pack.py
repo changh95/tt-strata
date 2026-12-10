@@ -130,11 +130,44 @@ def source(name: str) -> str:
     return "pack" if name in PS.MAP else "checkpoint"
 
 
+def is_routed(name: str) -> bool:
+    """A tensor whose outer dimension is the layer's routed-expert count E (the experts and the router)."""
+    return bool(PS.EXPERTS.match(name)) or name.endswith(".mlp.gate.weight")
+
+
+def effective_shape(name: str, pack, ckpt: Checkpoint) -> tuple[int, ...]:
+    """The shape the converted tensor has (Q-L B1b). The checkpoint's, except that a pack-sourced expert or router tensor takes its
+    outer dimension E from the pack (an expert-pruned Coder pack has E = 256 of the checkpoint's 512); MTP stays the checkpoint's."""
+    shape = tuple(ckpt.info[name][2])
+    if pack is None or source(name) != "pack" or not is_routed(name):
+        return shape
+    first = PS.MAP[name].parts[0]
+    e = int(pack.entries[first].shape[0])
+    if e not in ttq_io.VALID_EXPERTS or e > shape[0]:
+        raise ValueError(f"{name}: the pack's {first} has {e} experts (need a multiple of 64 in 64..{shape[0]})")
+    return (e, *shape[1:])
+
+
+def pack_top_k(pack) -> int | None:
+    """The routed top-k a pack names (a GGUF `<arch>.expert_used_count` key), or None."""
+    if pack is None:
+        return None
+    seen = set()
+    for e in pack.entries.values():
+        for k, v in e.header.get("kv", {}).items():
+            if k.endswith(".expert_used_count"):
+                seen.add(int(v))
+    if len(seen) > 1:
+        raise ValueError(f"the pack's shards name different expert_used_count values {sorted(seen)}")
+    return seen.pop() if seen else None
+
+
 def write_group(path: Path, names: list[str], pack, ckpt: Checkpoint, expert_chunk: int = 32, log=print) -> dict:
     """One safetensors shard of `names`; returns per-source counts and bytes."""
     specs = []
     for n in names:
-        _p, dtype, shape, _o, _b = ckpt.info[n]
+        _p, dtype, _shape, _o, _b = ckpt.info[n]
+        shape = effective_shape(n, pack, ckpt)
         if source(n) == "pack" and dtype != "BF16":
             raise ValueError(f"{n}: the checkpoint holds {dtype}; the pack's values go in as BF16 only")
         specs.append((n, dtype, shape))
@@ -163,8 +196,8 @@ def write_group(path: Path, names: list[str], pack, ckpt: Checkpoint, expert_chu
     return stats
 
 
-def plan(names: list[str], ckpt: Checkpoint) -> dict:
-    return {n: ttq_io.plan_record(n, ckpt.info[n][1], ckpt.info[n][2]) for n in names}
+def plan(names: list[str], ckpt: Checkpoint, pack=None) -> dict:
+    return {n: ttq_io.plan_record(n, ckpt.info[n][1], effective_shape(n, pack, ckpt)) for n in names}
 
 
 def copy_range(fi, fo, start: int, nbytes: int, chunk: int = 64 << 20) -> None:
@@ -206,14 +239,15 @@ def copy_ple(pack, out: Path, log=print) -> dict:
     return {"bytes": nbytes, "source": Path(e.path).name, "offset": start, "rows": PS.PLE_PARTS * PS.PLE_PART_ROWS}
 
 
-def finalize(lab: str, out: Path) -> None:
-    """tt-lab's finalizer, with an empty vision placeholder it needs (removed again), then the model's record list (now in the header)."""
+def finalize(lab: str, out: Path, top_k: int | None = None) -> None:
+    """tt-lab's finalizer, with an empty vision placeholder it needs (removed again), then the model's record list (now in the header).
+    `top_k` (1..10) goes into the header (Q-L B1b); None leaves it unset, which readers take as 10."""
     vis, visdir = out / ttq_io.VISION_FILE, out / ttq_io.VISION_DIR_FILE
     made = not visdir.exists()
     if made:
         visdir.write_bytes(b"")
         vis.write_bytes(b"")
-    subprocess.run([lab, "finalize-ttq", str(out)], check=True)
+    subprocess.run([lab, "finalize-ttq", str(out), *([] if top_k is None else [str(top_k)])], check=True)
     if made:
         vis.unlink()
         visdir.unlink()
@@ -248,13 +282,20 @@ def main(argv=None) -> int:
     ap.add_argument("--groups", default=None, help="only these groups (a test run: no finalize, no PLE, no sums)")
     ap.add_argument("--skip-ple", action="store_true")
     ap.add_argument("--expert-chunk", type=int, default=32)
+    ap.add_argument("--top-k", type=int, default=None,
+                    help="routed top-k written into the .ttq header (1..10); default: the pack's expert_used_count, else unset (10)")
     ns = ap.parse_args(argv)
+    if ns.top_k is not None and ns.top_k not in ttq_io.VALID_TOP_K:
+        raise SystemExit(f"--top-k {ns.top_k} is not in 1..10")
 
     def log(msg):
         print(f"{time.strftime('%H:%M:%S')} {msg}", flush=True)
 
     pack = PS.Pack.from_dir(ns.pack_dir, ns.tier)
     ckpt = Checkpoint(ns.checkpoint)
+    top_k = ns.top_k if ns.top_k is not None else pack_top_k(pack)
+    if top_k is not None and top_k not in ttq_io.VALID_TOP_K:
+        raise SystemExit(f"the pack's expert_used_count {top_k} is not in 1..10")
     ident = pack.identity()
     out = Path(ns.out) if ns.out else paths.data() / "lab-weights" / f"{ns.tier.lower()}-{ident}"
     out.mkdir(parents=True, exist_ok=True)
@@ -289,11 +330,13 @@ def main(argv=None) -> int:
         return 0
     clear_scratch(scratch, groups_all, remove_dir=ns.scratch is None)
     if not state.get("finalized"):                       # (a rerun after the finalizer skips it: the record list is gone by then)
-        finalize(ns.lab_convert, out)
+        finalize(ns.lab_convert, out, top_k)
         state["finalized"] = True
         state_path.write_text(json.dumps(state, indent=1) + "\n")
     head, recs = ttq_io.read(out / ttq_io.MODEL_FILE)
-    problems = ttq_io.check_records(head, recs, plan(names, ckpt), (out / ttq_io.MODEL_FILE).stat().st_size)
+    the_plan = plan(names, ckpt, pack)
+    problems = ttq_io.check_records(head, recs, the_plan, (out / ttq_io.MODEL_FILE).stat().st_size,
+                                    expected_top_k=top_k if top_k is not None else ttq_io.QWEN38["top_k"])
     (out / "check-records.json").write_text(json.dumps({"pass": not problems, "records": len(recs), "problems": problems}, indent=1) + "\n")
     log(f"records: {len(recs)}, problems: {len(problems)}")
     ple = None if ns.skip_ple else copy_ple(pack, out, log)
@@ -302,6 +345,7 @@ def main(argv=None) -> int:
     meta = {"tool": "tt/lab/convert/convert_pack.py", "pack": ident, "tier": ns.tier, "pack_files": [Path(f).name for f in pack.files],
             "checkpoint": {"dir": str(ckpt.dir), "revision": ckpt.dir.name, "used_for": ["mtp.*", *PLE_CONSTANTS, *CHECKPOINT_FILES]},
             "tree": tree_identity(), "tensors": len(names), "groups": state["done"], "ple": ple, "vision": "left out (text only)",
+            "experts": ttq_io.plan_experts(the_plan), "top_k": head["top_k"],
             "lab_convert": {"path": ns.lab_convert, "sha256": sha256(Path(ns.lab_convert))}}
     (out / "convert.json").write_text(json.dumps(meta, indent=1) + "\n")
     files = [ttq_io.MODEL_FILE, "convert.json", "check-records.json", *CHECKPOINT_FILES] + \

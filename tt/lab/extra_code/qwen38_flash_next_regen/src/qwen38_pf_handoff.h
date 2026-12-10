@@ -259,6 +259,11 @@ inline void populate_t1_from_pf(q38pf_rt::Qwen38PfRuntime &pf_rt, const TtqFile 
             }
         }
         // Dense MoE router (BFP8) + shared expert (BFP4) strips for Track 1:
+        // These dev-tool uploaders keep the 512-expert, 33-strip router and zero-filled decode descriptors (= top-10); Q-L B1b's
+        // runtime E / K is the serving loader's.
+        if (ttq.require(pfx + "mlp.gate.weight").shape[0] != TT_Q38_NUM_EXPERTS || ttq_header_top_k(ttq.header()) != 10u) {
+            throw std::runtime_error(pfx + "mlp.gate.weight: the prefill handoff dev tool supports 512 routed experts, top-10 only");
+        }
         const auto *gw = (const uint16_t *)ttq.data(ttq.require(pfx + "mlp.gate.weight"));
         const auto *sgw = (const uint16_t *)ttq.data(ttq.require(pfx + "mlp.shared_expert_gate.weight"));
         const auto *rsg = (const uint8_t *)ttq.data(ttq.require(pfx + "mlp.shared_expert.gate_proj.weight"));

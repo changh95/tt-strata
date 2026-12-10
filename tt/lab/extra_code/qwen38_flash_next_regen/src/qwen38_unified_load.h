@@ -144,19 +144,52 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
     md.dec_layers.assign(TT_Q38_TOTAL_LAYERS, DecLayerDesc{});
     md.bm_layers.assign(TT_Q38_TOTAL_LAYERS, BmLayerDesc{});
 
+    // Q-L B1b: each layer's routed-expert count E from its router's rows (mlp.gate.weight [E, 2560]), and one top-k K for every
+    // layer from the .ttq header (reserved & 0xFF; 0 = 10) or cfg.top_k_override. Layers this load skips take layer 0's E (their
+    // rows stay in the slot tables but nothing reads them); the MTP layer has its own E (a Coder pack keeps the checkpoint's 512).
+    const auto router_rows = [&](const std::string &pfx) -> uint32_t {
+        const TtqRecord *r = ttq.find(pfx + "mlp.gate.weight");
+        return (r != nullptr && r->rank == 2u) ? uint32_t(r->shape[0]) : 0u;
+    };
+    md.layer_experts.assign(TT_Q38_TOTAL_LAYERS, 0u);
+    for (uint32_t l = 0u; l < cfg.max_layers && l < TT_Q38_LAYERS; ++l) {
+        md.layer_experts[l] = router_rows("model.language_model.layers." + std::to_string(l) + ".");
+    }
+    const uint32_t e0 = (cfg.max_layers > 0u) ? md.layer_experts[0] : router_rows("model.language_model.layers.0.");
+    for (uint32_t l = cfg.max_layers; l < TT_Q38_LAYERS; ++l) md.layer_experts[l] = e0;
+    const uint32_t e_mtp = router_rows("mtp.layers.0.");
+    md.layer_experts[TT_Q38_LAYERS] = load_mtp ? e_mtp : ((e_mtp != 0u) ? e_mtp : e0);
+    md.backbone_experts = e0;
+    md.top_k = (cfg.top_k_override != 0u) ? cfg.top_k_override : ttq_header_top_k(ttq.header());
+    for (uint32_t l = 0u; l < TT_Q38_TOTAL_LAYERS; ++l) {
+        if (!q38_moe_ek_valid(md.layer_experts[l], md.top_k)) {
+            throw std::runtime_error("load_unified_model: layer " + std::to_string(l) + ": " +
+                                     std::to_string(md.layer_experts[l]) + " routed experts and top-k " +
+                                     std::to_string(md.top_k) +
+                                     " (need a multiple of 64 in 64..512 experts and top-k in 1..10)");
+        }
+    }
+    for (uint32_t l = 1u; l < cfg.max_layers && l < TT_Q38_LAYERS; ++l) {
+        if (md.layer_experts[l] != e0) {
+            throw std::runtime_error("load_unified_model: backbone layer " + std::to_string(l) + " has " +
+                                     std::to_string(md.layer_experts[l]) + " routed experts, layer 0 has " +
+                                     std::to_string(e0) + " (one count for every backbone layer)");
+        }
+    }
+
     // Expert slot tables & Q-L B2 budgeted host-RAM expert tier (backbone 0..max_layers-1 budgeted; MTP L48 resident).
     md.slot_opts = cfg.expert_slots;
     md.host_tier_opts = cfg.host_tier;
     const uint32_t h_blks = 160u / uint32_t(nc), h_bpc = (h_blks + 7u) / 8u;
     const uint32_t dn_k = uint32_t(nc) * TT_Q38_MOE_INTER_CHIP, dn_sb = u_align64(dn_k * 9u);
     md.host_lay = q38slots::HostExpertLayout{h_bpc, dn_sb};
-    const uint64_t host_layer_bytes = md.host_lay.layer_bytes(TT_Q38_NUM_EXPERTS);
+    const uint64_t host_layer_bytes = md.host_lay.layer_bytes(md.backbone_experts);
 
     const q38slots::BudgetedPlan bp = q38slots::build_budgeted_plan(
-        md.host_tier_opts, md.slot_opts, TT_Q38_TOTAL_LAYERS, cfg.max_layers, TT_Q38_NUM_EXPERTS);
+        md.host_tier_opts, md.slot_opts, TT_Q38_TOTAL_LAYERS, cfg.max_layers, md.layer_experts);
     md.resident_slots = bp.resident_slots;
     md.backbone_spares = bp.spares;
-    md.slots.init_per_layer(TT_Q38_TOTAL_LAYERS, TT_Q38_NUM_EXPERTS, bp.n_slots);
+    md.slots.init_per_layer(md.layer_experts, bp.n_slots);
     for (uint32_t l = 0u; l < TT_Q38_TOTAL_LAYERS; ++l) {
         md.slots.set_layer(l, bp.layers[l].table);
     }
@@ -185,6 +218,7 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
     auto moe_slots = [&](uint32_t l) {
         UniMoeSlots u{};
         u.layer = l;
+        u.n_experts = md.layer_experts[l];
         u.n_slots = bp.n_slots[l];
         u.placement = bp.layers[l].placement.data();
         u.table = bp.layers[l].table.data();
@@ -483,17 +517,18 @@ inline void load_unified_model(Qwen38UnifiedRuntime &rt, const TtqFile &ttq, con
         PfLayerDesc &pl = md.pf_layers[l];
         bl.moe_slot_tab_addr = pl.moe_slot_tab_addr = md.slot_tab_addr ? (md.slot_tab_addr + l * TT_Q38_SLOT_ROW_BYTES) : 0u;
         bl.moe_slot_gen_stride = pl.moe_slot_gen_stride = md.slot_gen_stride;
-        bl.moe_ek = pl.moe_ek = TT_Q38_NUM_EXPERTS | (TT_Q38_TOP_K << 16);
+        bl.moe_ek = pl.moe_ek = q38_pack_moe_ek(md.layer_experts[l], md.top_k);
         bl.moe_n_slots = pl.moe_n_slots = bp.n_slots[l];
         bl.host_layer_off64 = pl.host_layer_off64 =
             (bp.host_tier && l < cfg.max_layers) ? uint32_t((uint64_t(l) * host_layer_bytes) >> 6) : 0xFFFFFFFFu;
     }
     rt.set_expert_gen(md.slots.active_gen());
     std::printf("[serve] Expert slots: layout=%s seed=%llu spares=%u slots/layer=%u(mtp=%u) table=%s | read-back: %u of %u sampled slots "
-                "hold the expert their table names\n",
+                "hold the expert their table names | experts=%u(mtp=%u) top_k=%u\n",
                 q38slots::slot_mode_name(md.slot_opts.mode), (unsigned long long)md.slot_opts.seed, bp.spares,
                 bp.n_slots[0], bp.n_slots[TT_Q38_TOTAL_LAYERS - 1u], md.slot_tab_addr ? "DRAM ch0" : "none",
-                md.slot_verify_checked - md.slot_verify_bad, md.slot_verify_checked);
+                md.slot_verify_checked - md.slot_verify_bad, md.slot_verify_checked, md.backbone_experts,
+                md.layer_experts[TT_Q38_TOTAL_LAYERS - 1u], md.top_k);
     std::fflush(stdout);
 
     md.budget.weights_and_slots_mb = rt.dram_used_mb();

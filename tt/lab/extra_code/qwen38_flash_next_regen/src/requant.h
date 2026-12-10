@@ -44,7 +44,7 @@ struct TtqHeader {
     uint32_t version;
     uint32_t model;
     uint32_t tensor_count;
-    uint32_t reserved;
+    uint32_t reserved; // tt-strata (Q-L B1b): bits [7:0] = the routed top-k of every MoE layer (0 = 10); the rest stays 0
     uint64_t directory_offset;
     uint64_t data_offset;
     uint32_t layer_count;
@@ -52,6 +52,12 @@ struct TtqHeader {
     uint32_t dim;
     uint32_t vocab;
 };
+
+// tt-strata (Q-L B1b): the routed top-k a model .ttq names (TtqHeader::reserved bits [7:0]; 0, as every older file has, means 10).
+inline uint32_t ttq_header_top_k(const TtqHeader &h) {
+    const uint32_t k = h.reserved & 0xFFu;
+    return (k != 0u) ? k : 10u;
+}
 
 struct TtqRecord {
     char name[ttq_name_bytes];
@@ -167,4 +173,7 @@ class PleTableMemory {
 
 // Streaming shard-by-shard HF safetensors -> TTQ + PLE table conversion for Qwen3.8-Flash-Next.
 void convert_qwen38_safetensors_shard(const char *shard_path, const char *out_dir);
-void finalize_qwen38_ttq(const char *out_dir);
+// tt-strata (Q-L B1b): the header's expert_count is the backbone layers' routed-expert count read from their records (one count for
+// all 48 layers, a multiple of 64 in 64..512; 512 when the file holds no expert records), and `top_k` (0 = unset = 10, else 1..10)
+// goes to the header's reserved low byte.
+void finalize_qwen38_ttq(const char *out_dir, uint32_t top_k = 0u);

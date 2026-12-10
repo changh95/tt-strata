@@ -4,7 +4,10 @@
 - ttq_io: the record `convert-shard` writes for a tensor (routing rules of requant.cpp), the .ttq reader and the record-set check;
 - convert_pack: the tensor list and groups from a checkpoint's names, a group's shard from a stand-in pack and checkpoint, the finalizer's
   vision placeholder, the PLE copy;
-- (slow) tt-lab's own converter built from the vendored requant.cpp on a tiny shard: its .ttq read back by ttq_io equals ttq_io's plan.
+- (slow) tt-lab's own converter built from the vendored requant.cpp on a tiny shard: its .ttq read back by ttq_io equals ttq_io's plan;
+- Q-L B1b: the header's expert count follows the backbone's routed-expert count E (64..512, a multiple of 64) and its reserved low byte
+  holds the routed top-k K; a pack-sourced expert or router tensor takes E from the pack (the 256-expert Coder); check_values samples
+  experts below each layer's E.
 """
 import json
 import os
@@ -123,6 +126,38 @@ def test_the_ttq_reader_and_the_record_check(tmp_path):
     assert ttq_io.check_records(head, recs, {}, p.stat().st_size) == ["header experts = 256, expected 512"]
 
 
+def test_the_record_check_follows_the_plans_expert_count_and_top_k(tmp_path):
+    """Q-L B1b: a 256-expert backbone (the Coder) with top-8 in the header's reserved low byte (0 = 10)."""
+    p = tmp_path / "m.ttq"
+    base = 1 << 20
+    ex, gate, mtp = LM + "layers.0.mlp.experts.down_proj", LM + "layers.0.mlp.gate.weight", "mtp.layers.0.mlp.experts.down_proj"
+    plan = {ex: ttq_io.plan_record(ex, "BF16", (256, 32, 64)), gate: ttq_io.plan_record(gate, "BF16", (256, 64)),
+            mtp: ttq_io.plan_record(mtp, "BF16", (512, 32, 64))}
+    assert ttq_io.plan_experts(plan) == 256 and ttq_io.plan_experts({mtp: plan[mtp]}) == 512 and ttq_io.plan_experts({}) == 512
+    recs, off = [], base
+    for n in sorted(plan):
+        fmt, _rank, shape, size = plan[n]
+        recs.append((n, fmt, shape, off, size))
+        off += (size + 63) // 64 * 64
+    _write_ttq(p, recs, head={"experts": 256}, size=off + 64)
+    raw = bytearray(p.read_bytes())
+    struct.pack_into("<I", raw, 20, 8)                                  # TtqHeader.reserved: top_k = 8
+    p.write_bytes(bytes(raw))
+    head, got = ttq_io.read(p)
+    assert head["experts"] == 256 and head["top_k"] == 8 and head["reserved"] == 8
+    assert ttq_io.check_records(head, got, plan, p.stat().st_size) == []
+    assert ttq_io.check_records(head, got, plan, p.stat().st_size, expected_top_k=8) == []
+    assert ttq_io.check_records(head, got, plan, p.stat().st_size, expected_top_k=10) == ["header top_k = 8, expected 10"]
+    assert ttq_io.check_records(head, got, plan, p.stat().st_size, expected_top_k=11) == ["expected top-k 11 is not in 1..10"]
+    struct.pack_into("<I", raw, 20, 0)                                  # an older file: reserved 0 reads as top-10
+    p.write_bytes(bytes(raw))
+    head, got = ttq_io.read(p)
+    assert head["top_k"] == 10 and ttq_io.check_records(head, got, plan, p.stat().st_size, expected_top_k=10) == []
+    bad = dict(plan)
+    bad[ex] = ttq_io.plan_record(ex, "BF16", (96, 32, 64))
+    assert "plan expert count 96 is not a multiple of 64 in 64..512" in ttq_io.check_records(head, got, bad, p.stat().st_size)
+
+
 def _fake_checkpoint(tmp_path, tensors):
     """A checkpoint directory: one safetensors shard per entry of `tensors` {shard: [(name, dtype, shape, raw bytes)]} and its index."""
     weight_map = {}
@@ -197,13 +232,54 @@ def test_finalize_makes_and_removes_the_vision_placeholder(cp, tmp_path):
     out.mkdir()
     (out / ttq_io.MODEL_DIR_FILE).write_bytes(b"")
     seen = tmp_path / "seen.txt"
+    args = tmp_path / "args.txt"
     fake = tmp_path / "lab"
-    fake.write_text(f"#!/bin/sh\nls {out} > {seen}\n")
+    fake.write_text(f"#!/bin/sh\nls {out} > {seen}\necho \"$@\" >> {args}\n")
     fake.chmod(0o755)
     cp.finalize(str(fake), out)
     assert ttq_io.VISION_DIR_FILE in seen.read_text() and ttq_io.VISION_FILE in seen.read_text().split()
     assert not (out / ttq_io.VISION_FILE).exists() and not (out / ttq_io.VISION_DIR_FILE).exists()
     assert not (out / ttq_io.MODEL_DIR_FILE).exists()
+    (out / ttq_io.MODEL_DIR_FILE).write_bytes(b"")
+    cp.finalize(str(fake), out, 8)                                      # Q-L B1b: the top-k goes to the finalizer
+    assert args.read_text().splitlines() == [f"finalize-ttq {out}", f"finalize-ttq {out} 8"]
+
+
+def test_a_coder_packs_expert_count_and_top_k(cp):
+    """Q-L B1b: a pack-sourced expert or router tensor takes E from the pack's GGUF entry (an expert-pruned Coder: 256 of the
+    checkpoint's 512), checkpoint-sourced ones (MTP) and non-routed tensors keep the checkpoint's shape; the top-k is the pack's
+    `<arch>.expert_used_count`."""
+    ex, gate, sh = LM + "layers.0.mlp.experts.gate_up_proj", LM + "layers.0.mlp.gate.weight", LM + "layers.0.mlp.shared_expert_gate.weight"
+    mtp = "mtp.layers.0.mlp.experts.gate_up_proj"
+    info = {ex: (None, "BF16", (512, 1280, 2560), 0, 0), gate: (None, "BF16", (512, 2560), 0, 0), sh: (None, "BF16", (1, 2560), 0, 0),
+            mtp: (None, "BF16", (512, 1280, 2560), 0, 0)}
+    ck = types.SimpleNamespace(info=info)
+    kv = {"general.architecture": "qwen38", "qwen38.expert_used_count": 8}
+    entries = {cp.PS.MAP[ex].parts[0]: types.SimpleNamespace(shape=(256, 640, 2560), header={"kv": kv}),
+               cp.PS.MAP[gate].parts[0]: types.SimpleNamespace(shape=(256, 2560), header={"kv": kv})}
+    pack = types.SimpleNamespace(entries=entries)
+    assert cp.effective_shape(ex, pack, ck) == (256, 1280, 2560) and cp.effective_shape(gate, pack, ck) == (256, 2560)
+    assert cp.effective_shape(sh, pack, ck) == (1, 2560) and cp.effective_shape(mtp, pack, ck) == (512, 1280, 2560)
+    assert cp.effective_shape(ex, None, ck) == (512, 1280, 2560)
+    p = cp.plan([ex, gate, mtp], ck, pack)
+    assert p[ex][2] == (256, 1280, 2560) and p[mtp][2] == (512, 1280, 2560) and ttq_io.plan_experts(p) == 256
+    assert cp.pack_top_k(pack) == 8 and cp.pack_top_k(None) is None
+    assert cp.pack_top_k(types.SimpleNamespace(entries={"x": types.SimpleNamespace(header={"kv": {}})})) is None
+    entries[cp.PS.MAP[gate].parts[0]] = types.SimpleNamespace(shape=(96, 2560), header={"kv": {"qwen38.expert_used_count": 6}})
+    with pytest.raises(ValueError):
+        cp.effective_shape(gate, pack, ck)                              # not a multiple of 64
+    with pytest.raises(ValueError):
+        cp.pack_top_k(pack)                                             # shards disagree
+
+
+def test_check_values_samples_experts_below_each_layers_count():
+    import check_values as CV
+    assert CV.experts_for(512, None) == list(CV.DEFAULT_EXPERTS)
+    assert CV.experts_for(256, None) == [0, 1, 63, 127, 128, 191, 255]
+    assert CV.experts_for(64, None) == [0, 1, 63]
+    assert CV.experts_for(256, [3, 200]) == [3, 200]
+    with pytest.raises(ValueError):
+        CV.experts_for(256, [0, 256])
 
 
 def test_the_scratch_dir_is_cleared_at_the_end(cp, tmp_path):
@@ -254,8 +330,8 @@ def test_tt_labs_own_converter_writes_what_the_plan_says(tmp_path):
     exe = tmp_path / "lab-convert"
     subprocess.run([str(TT / "lab" / "convert" / "build_lab_convert.sh"), str(exe)], check=True)
     rng = np.random.default_rng(3)
-    names = {LM + "layers.0.mlp.experts.down_proj": ("BF16", (2, 32, 128)), LM + "layers.0.linear_attn.out_proj.weight": ("BF16", (32, 64)),
-             LM + "layers.0.mlp.gate.weight": ("BF16", (16, 64)), CP.PLE_CONSTANTS[0]: ("I64", (3,))}
+    names = {LM + "layers.0.mlp.experts.down_proj": ("BF16", (64, 32, 128)), LM + "layers.0.linear_attn.out_proj.weight": ("BF16", (32, 64)),
+             LM + "layers.0.mlp.gate.weight": ("BF16", (64, 64)), CP.PLE_CONSTANTS[0]: ("I64", (3,))}
     shard = tmp_path / "s.safetensors"
     w = st_io.ShardWriter(shard, [(n, d, s) for n, (d, s) in sorted(names.items())])
     values = {}
@@ -269,11 +345,14 @@ def test_tt_labs_own_converter_writes_what_the_plan_says(tmp_path):
     out = tmp_path / "out"
     out.mkdir()
     subprocess.run([str(exe), "convert-shard", str(shard), str(out)], check=True)
-    CP.finalize(str(exe), out)
+    CP.finalize(str(exe), out, 8)
     head, recs = ttq_io.read(out / ttq_io.MODEL_FILE)
     plan = {n: ttq_io.plan_record(n, d, s) for n, (d, s) in names.items()}
-    assert ttq_io.check_records(head, recs, plan, (out / ttq_io.MODEL_FILE).stat().st_size) == []
+    assert head["experts"] == 64 and head["top_k"] == 8                 # Q-L B1b: E from the records, K from the finalizer's argument
+    assert ttq_io.check_records(head, recs, plan, (out / ttq_io.MODEL_FILE).stat().st_size, expected_top_k=8) == []
     assert sorted(os.listdir(out)) == [ttq_io.MODEL_FILE]
+    bad = subprocess.run([str(exe), "finalize-ttq", str(out), "11"], capture_output=True)
+    assert bad.returncode != 0
 
 
 KVALUES_IQ4NL = np.array([-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113], dtype=np.float32)

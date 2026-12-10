@@ -726,6 +726,181 @@ inline void test_b2_host_tier_and_miss_encoding() {
     }
 }
 
+// Q-L B1b: runtime expert count E and top-k K (moe_ek = E | K << 16), per-layer E in the slot tables, the planner and the host tier.
+inline void test_moe_ek_pack_and_bounds() {
+    uint32_t n_ok = 0u;
+    for (uint32_t e = 64u; e <= 512u; e += 64u) {
+        for (uint32_t k = 1u; k <= 10u; ++k) {
+            const uint32_t ek = q38_pack_moe_ek(e, k);
+            need(ek == (e | (k << 16)), "moe_ek packs E | K << 16");
+            need(q38_moe_n_experts(ek) == e && q38_moe_top_k(ek) == k, "moe_ek round trip");
+            need(q38_moe_ek_valid(e, k), "valid (E, K)");
+            ++n_ok;
+        }
+    }
+    need(n_ok == 80u, "80 valid (E, K) pairs");
+    need(q38_pack_moe_ek(512u, 10u) == (TT_Q38_NUM_EXPERTS | (TT_Q38_TOP_K << 16)), "(512, 10) is B1's descriptor value");
+    need(q38_moe_n_experts(0u) == 512u && q38_moe_top_k(0u) == 10u, "moe_ek 0 means (512, 10)");
+    need(q38_moe_n_experts(8u << 16) == 512u && q38_moe_top_k(8u << 16) == 8u, "zero E field alone means 512");
+    need(q38_moe_n_experts(256u) == 256u && q38_moe_top_k(256u) == 10u, "zero K field alone means 10");
+    for (uint32_t e : {0u, 32u, 63u, 96u, 100u, 520u, 576u, 1024u}) need(!q38_moe_ek_valid(e, 8u), "bad E refused");
+    for (uint32_t k : {0u, 11u, 16u}) need(!q38_moe_ek_valid(256u, k), "bad K refused");
+    need(TT_Q38_MAX_EXPERTS == TT_Q38_NUM_EXPERTS && TT_Q38_MAX_TOP_K == TT_Q38_TOP_K &&
+             TT_Q38_SLOT_ROW_ENTRIES == TT_Q38_MAX_EXPERTS,
+         "runtime maxima are the compile-time capacities");
+}
+
+inline void test_b1b_per_layer_experts() {
+    const uint16_t M = uint16_t(TT_Q38_SLOT_MISS);
+    // 1. Slot tables: a Coder pack's 48 x 256-expert backbone (+4 spares) and the checkpoint's 512-expert MTP layer (+1 spare).
+    {
+        std::vector<uint32_t> le(49u, 256u), ls(49u, 260u);
+        le[48] = 512u;
+        ls[48] = 513u;
+        ExpertSlotTable t;
+        t.init_per_layer(le, ls);
+        need(t.n_layers() == 49u && t.n_experts() == 512u && t.n_experts(0u) == 256u && t.n_experts(48u) == 512u &&
+                 t.n_slots(0u) == 260u && t.n_slots(48u) == 513u && t.n_slots() == 513u,
+             "per-layer expert and slot counts");
+        std::vector<uint16_t> id256(256u), id512(512u);
+        for (uint32_t e = 0u; e < 256u; ++e) id256[e] = uint16_t(e);
+        for (uint32_t e = 0u; e < 512u; ++e) id512[e] = uint16_t(e);
+        id512[511] = M; // expert 511 of the MTP layer starts host-only, to be admitted below
+        for (uint32_t l = 0u; l < 48u; ++l) t.set_layer(l, id256);
+        t.set_layer(48u, id512);
+        need(throws([&] { t.set_layer(0u, id512); }), "a 256-expert layer refuses a 512-entry table");
+        need(throws([&] { t.set_layer(48u, id256); }), "the 512-expert layer refuses a 256-entry table");
+        for (uint32_t g = 0u; g < 2u; ++g) {
+            t.validate(g);
+            const uint16_t *r0 = t.row(g, 0u);
+            for (uint32_t e = 256u; e < TT_Q38_SLOT_ROW_ENTRIES; ++e) need(r0[e] == M, "backbone entries 256..511 are misses");
+        }
+        need(t.free_slots(0u) == 4u && t.free_slots(48u) == 2u, "spares per layer");
+        t.stage();
+        need(throws([&] { t.admit(0u, 256u); }), "admit refuses expert 256 on a 256-expert layer");
+        need(throws([&] { t.admit(0u, 300u); }), "admit refuses expert 300 on a 256-expert layer");
+        need(throws([&] { t.replace(0u, 3u, 400u); }), "replace refuses expert 400 on a 256-expert layer");
+        need(t.admit(48u, 511u) >= 0, "admit takes expert 511 on the 512-expert layer");
+        t.publish(1u); // validate() inside: 511 resident on layer 48 is fine, nothing past 255 on the backbone
+        need(t.slot_of(48u, 511u) >= 0 && t.slot_of(0u, 255u) == 255 && t.slot_of(0u, 256u) == -1, "after publish");
+        need(throws([&] {
+                 ExpertSlotTable bad;
+                 bad.init_per_layer(std::vector<uint32_t>{256u, 0u}, std::vector<uint32_t>{256u, 256u});
+             }),
+             "an expert count of 0 is refused");
+        need(throws([&] {
+                 ExpertSlotTable bad;
+                 bad.init_per_layer(std::vector<uint32_t>{256u, 513u}, std::vector<uint32_t>{256u, 513u});
+             }),
+             "an expert count past the row is refused");
+    }
+
+    // 2. The read-back sample: B1's formula at 512, inside the layer's ids at 256 and 64.
+    for (uint32_t l = 0u; l < 49u; ++l) {
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            need(verify_expert_id(l, i, 512u) == (l * 131u + i * 197u + (i == 2u ? 511u : 0u)) % 512u, "verify id at 512");
+            need(verify_expert_id(l, i, 256u) < 256u && verify_expert_id(l, i, 64u) < 64u, "verify id inside the layer");
+        }
+    }
+    need(verify_expert_id(0u, 2u, 256u) == (394u + 255u) % 256u, "verify id 2 reaches the layer's last expert");
+
+    // 3. The planner with per-layer counts.
+    {
+        std::vector<uint32_t> le(49u, 256u);
+        le[48] = 512u;
+        SlotLayoutOpts so{};
+        so.spares = 2u;
+        const BudgetedPlan p100 = build_budgeted_plan(HostTierOpts{}, so, 49u, 48u, le);
+        need(!p100.host_tier && p100.n_experts == 256u && p100.layer_experts == le, "100%: counts kept");
+        need(p100.n_slots[0] == 258u && p100.n_slots[47] == 258u && p100.n_slots[48] == 514u, "100%: E + spares a layer");
+        need(p100.layers[0].table.size() == 256u && p100.layers[48].table.size() == 512u &&
+                 p100.layers[0].table[255] == 255u && p100.layers[48].table[511] == 511u,
+             "100%: identity tables of each layer's size");
+        // The 512 uniform overload is the vector form with 512 everywhere.
+        const BudgetedPlan pu = build_budgeted_plan(HostTierOpts{}, so, 49u, 48u, 512u);
+        const BudgetedPlan pv = build_budgeted_plan(HostTierOpts{}, so, 49u, 48u, std::vector<uint32_t>(49u, 512u));
+        need(pu.n_slots == pv.n_slots && pu.layers[7].table == pv.layers[7].table && pu.n_experts == 512u, "uniform overload");
+
+        HostTierOpts h50{};
+        h50.budget_pct = 50u;
+        h50.spares = 4u;
+        const BudgetedPlan p50 = build_budgeted_plan(h50, SlotLayoutOpts{}, 49u, 48u, le);
+        need(p50.host_tier && p50.resident_slots == 128u && p50.spares == 4u && p50.n_slots[0] == 132u, "50% of 256");
+        need(p50.n_slots[48] == 512u && p50.layers[48].table.size() == 512u && p50.layers[48].table[511] == 511u,
+             "the 512-expert MTP layer stays whole and resident");
+        uint32_t resident = 0u;
+        for (uint16_t v : p50.layers[0].table) resident += (v & TT_Q38_SLOT_MISS) ? 0u : 1u;
+        need(p50.layers[0].table.size() == 256u && resident == 128u, "backbone table: 128 of 256 resident");
+
+        std::vector<uint32_t> mixed = le;
+        mixed[5] = 128u;
+        need(throws([&] { build_budgeted_plan(h50, SlotLayoutOpts{}, 49u, 48u, mixed); }),
+             "the host tier refuses backbone layers of different counts");
+        need(!throws([&] { build_budgeted_plan(HostTierOpts{}, SlotLayoutOpts{}, 49u, 48u, mixed); }),
+             "all-resident loads take any per-layer counts");
+        need(throws([&] { build_budgeted_plan(h50, SlotLayoutOpts{}, 49u, 48u, std::vector<uint32_t>(48u, 256u)); }),
+             "a count list of the wrong length is refused");
+
+        // A 48 x 256 STRP profile (the Coder's data/expert-profile-coder.bin shape) is read against the backbone count.
+        const std::string p = "_out/test_b1b_profile.bin";
+        std::FILE *f = std::fopen(p.c_str(), "wb");
+        need(f != nullptr, "open temp STRP");
+        const uint32_t hdr[5] = {1u, 48u, 256u, 2u, 2u};
+        const uint16_t pairs[4] = {0u, 255u, 0u, 200u};
+        std::fwrite("STRP", 1, 4, f);
+        std::fwrite(hdr, 4, 5, f);
+        std::fwrite(pairs, 2, 4, f);
+        std::fclose(f);
+        HostTierOpts hp = h50;
+        hp.profile_path = p;
+        const BudgetedPlan pp = build_budgeted_plan(hp, SlotLayoutOpts{}, 49u, 48u, le);
+        need(pp.used_profile && pp.layers[0].table[255] == 0u && pp.layers[0].table[200] == 1u, "256-expert profile placed");
+        need(throws([&] { build_budgeted_plan(hp, SlotLayoutOpts{}, 49u, 48u, 512u); }),
+             "a 256-expert profile is refused for a 512-expert backbone");
+        std::remove(p.c_str());
+    }
+
+    // 4. The host tier on a 256-expert backbone: route log and prefill histogram entries past E are ignored, swaps stay inside E,
+    //    and the expert-major arena is E experts a layer.
+    {
+        const HostExpertLayout hlay{5u, 5760u};
+        need(hlay.exp_stride() == 691200u && hlay.layer_bytes(256u) == 256ull * 691200ull &&
+                 48ull * hlay.layer_bytes(256u) == 8493465600ull,
+             "a 256-expert backbone arena is 48 x 256 x 691,200 B a chip");
+        constexpr uint32_t L = 2u, E = 256u;
+        ExpertSlotTable slots;
+        slots.init(L, E, 132u);
+        std::vector<uint16_t> tab(E, M);
+        for (uint32_t e = 0u; e < 128u; ++e) tab[e] = uint16_t(e);
+        slots.set_layer(0u, tab);
+        slots.set_layer(1u, tab);
+        HostTierOpts ho{};
+        ho.budget_pct = 50u;
+        ho.adapt_swaps = 8u;
+        HostExpertTier tier;
+        tier.init(ho, L, E, 128u, 4u, 0u);
+        std::vector<uint8_t> rlog(L * TT_Q38_RLOG_STRIDE_SMALL, 0u);
+        auto *w = (uint16_t *)rlog.data();
+        w[0] = 3u;
+        w[1] = 2u;
+        w[2] = q38_rlog_pack(200u, 1u, 9u); // a hot miss inside E
+        w[3] = q38_rlog_pack(300u, 1u, 9u); // past E: ignored
+        w[4] = q38_rlog_pack(5u, 0u, 1u);
+        tier.record_route_log(rlog.data(), TT_Q38_RLOG_STRIDE_SMALL);
+        need(tier.usage()[200] == 9.0f && tier.usage()[5] == 1.0f && tier.stats().picks_miss == 9u &&
+                 tier.stats().picks_hit == 1u,
+             "route log entries past E are ignored");
+        std::vector<uint16_t> hist(size_t(TT_Q38_RLOG_LAYERS) * TT_Q38_SLOT_ROW_ENTRIES, 0u);
+        hist[size_t(1u) * TT_Q38_SLOT_ROW_ENTRIES + 250u] = 7u;
+        hist[size_t(1u) * TT_Q38_SLOT_ROW_ENTRIES + 400u] = 7u; // past E: ignored
+        tier.record_pf_hist(hist.data(), &slots, 64u);
+        need(tier.usage()[size_t(1u) * E + 250u] == 7.0f, "prefill histogram inside E counted");
+        const std::vector<ExpertSwap> sw = tier.select_swaps(slots);
+        need(!sw.empty(), "a hot miss proposes a swap");
+        for (const auto &x : sw) need(x.in_e < E && x.out_e < E, "swaps stay inside E");
+    }
+}
+
 inline void run_all() {
     test_layout_parse_and_maps();
     test_table_manager();
@@ -734,7 +909,10 @@ inline void run_all() {
     test_lookups();
     test_dev_tools_refuse();
     test_b2_host_tier_and_miss_encoding();
-    std::printf("expert slots: layout, table manager, offsets, permuted upload, lookups, dev-tool refusal, b2 host tier: pass\n");
+    test_moe_ek_pack_and_bounds();
+    test_b1b_per_layer_experts();
+    std::printf("expert slots: layout, table manager, offsets, permuted upload, lookups, dev-tool refusal, b2 host tier, "
+                "b1b runtime E/K: pass\n");
 }
 
 } // namespace q38slots_test

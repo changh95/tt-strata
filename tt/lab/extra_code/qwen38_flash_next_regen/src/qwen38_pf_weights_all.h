@@ -25,16 +25,22 @@ inline void upload_pf_moe(q38pf_rt::Qwen38PfRuntime &rt, const TtqFile &ttq, con
     const auto *rsg = (const uint8_t *)ttq.data(ttq.require(prefix + "mlp.shared_expert.gate_proj.weight"));
     const auto *rsu = (const uint8_t *)ttq.data(ttq.require(prefix + "mlp.shared_expert.up_proj.weight"));
     const auto *rsd = (const uint8_t *)ttq.data(ttq.require(prefix + "mlp.shared_expert.down_proj.weight"));
+    // Q-L B1b: E from the router's rows, K from the .ttq header (ld.moe_ek = E | K << 16).
+    const uint32_t n_exp = uint32_t(ttq.require(prefix + "mlp.gate.weight").shape[0]);
+    const uint32_t top_k = ttq_header_top_k(ttq.header());
+    if (!q38_moe_ek_valid(n_exp, top_k)) throw std::runtime_error("upload_pf_moe: " + prefix + ": bad expert count / top-k");
+    ld.moe_ek = q38_pack_moe_ek(n_exp, top_k);
 
-    // 1. Router + shared_gate (33 strips -> 9 N-blocks BFP8, K=2560, sf=16)!
-    std::vector<uint8_t> r33_pk(33u * TT_Q38_DIM * 17u);
-    std::vector<const uint8_t *> r33_p(36u, nullptr);
+    // 1. Router + shared_gate (rtr_s = E/16 + 1 strips -> E/64 + 1 N-blocks BFP8, K=2560, sf=16; 33 -> 9 at E = 512)!
+    const uint32_t n_exp_s = n_exp >> 4, rtr_s = n_exp_s + 1u, rtr_nb = (n_exp >> 6) + 1u;
+    std::vector<uint8_t> r33_pk(size_t(rtr_s) * TT_Q38_DIM * 17u);
+    std::vector<const uint8_t *> r33_p(rtr_nb * 4u, nullptr);
     std::vector<float> frow(16u * TT_Q38_DIM);
-    for (uint32_t s = 0u; s < 33u; ++s) {
+    for (uint32_t s = 0u; s < rtr_s; ++s) {
         std::fill(frow.begin(), frow.end(), 0.0f);
-        const uint32_t nr = (s < 32u) ? 16u : 1u;
+        const uint32_t nr = (s < n_exp_s) ? 16u : 1u;
         for (uint32_t r = 0u; r < nr; ++r) {
-            const uint16_t *src = (s < 32u) ? (gw + size_t(s * 16u + r) * TT_Q38_DIM) : sgw;
+            const uint16_t *src = (s < n_exp_s) ? (gw + size_t(s * 16u + r) * TT_Q38_DIM) : sgw;
             for (uint32_t k = 0u; k < TT_Q38_DIM; ++k)
                 frow[r * TT_Q38_DIM + k] = q38_bf16_to_f32(src[k]);
         }
@@ -86,12 +92,12 @@ inline void upload_pf_moe(q38pf_rt::Qwen38PfRuntime &rt, const TtqFile &ttq, con
         constexpr uint32_t kGuSb = TT_Q38_DIM * 9u, kGuHalfSb = kGuSb / 2u, kPairBytes = 2u * kGuSb;
         const uint32_t blk_per_ch = (blocks + 7u) / 8u;
         const uint32_t dn_raw = dn_k * 9u, dn_sb4 = q38pf_rt::align64(dn_raw);
-        ld.moe_dn_dram_addr = rt.alloc_dram_all_ch(TT_Q38_NUM_EXPERTS * blk_per_ch * dn_sb4);
+        ld.moe_dn_dram_addr = rt.alloc_dram_all_ch(n_exp * blk_per_ch * dn_sb4);
 
         const uint32_t src_e_strips = uint32_t(nc) * 20u, src_half = uint32_t(nc) * 10u;
-        std::vector<uint8_t> dn_ch(TT_Q38_NUM_EXPERTS * blk_per_ch * dn_sb4, 0u);
+        std::vector<uint8_t> dn_ch(n_exp * blk_per_ch * dn_sb4, 0u);
         if (!use_t2_moe_layout) {
-            const uint32_t pairs_per_ch = ((TT_Q38_NUM_EXPERTS + 7u) / 8u) * 10u;
+            const uint32_t pairs_per_ch = ((n_exp + 7u) / 8u) * 10u;
             ld.moe_gu_dram_addr = rt.alloc_dram_all_ch(pairs_per_ch * kPairBytes);
             ld.moe_gu_half_addr = 0u;
             std::vector<uint8_t> gu_ch(pairs_per_ch * kPairBytes, 0u);
@@ -99,7 +105,7 @@ inline void upload_pf_moe(q38pf_rt::Qwen38PfRuntime &rt, const TtqFile &ttq, con
                 const uint32_t blk0 = uint32_t(c) * blocks;
                 for (uint32_t ch = 0u; ch < 8u; ++ch) {
                     std::fill(gu_ch.begin(), gu_ch.end(), 0u);
-                    for (uint32_t e = 0u; e < TT_Q38_NUM_EXPERTS; ++e) {
+                    for (uint32_t e = 0u; e < n_exp; ++e) {
                         const uint32_t r = e & 7u, s0 = (ch - r * 3u) & 7u, base_slot = (e >> 3) * 10u;
                         auto store_pair = [&](uint32_t s, uint32_t slot) {
                             uint8_t *dst = gu_ch.data() + size_t(slot) * kPairBytes;
@@ -114,7 +120,7 @@ inline void upload_pf_moe(q38pf_rt::Qwen38PfRuntime &rt, const TtqFile &ttq, con
                     rt.session().write_dram(c, ch, ld.moe_gu_dram_addr, gu_ch.data(), gu_ch.size());
 
                     std::fill(dn_ch.begin(), dn_ch.end(), 0u);
-                    for (uint32_t e = 0u; e < TT_Q38_NUM_EXPERTS; ++e)
+                    for (uint32_t e = 0u; e < n_exp; ++e)
                         for (uint32_t b = ch; b < blocks; b += 8u)
                             std::memcpy(dn_ch.data() + (size_t(e) * blk_per_ch + (b >> 3)) * dn_sb4,
                                         edn + (size_t(e) * 160u + blk0 + b) * dn_raw, dn_raw);
@@ -122,8 +128,8 @@ inline void upload_pf_moe(q38pf_rt::Qwen38PfRuntime &rt, const TtqFile &ttq, con
                 }
             }
         } else {
-            const uint32_t gu_full_bytes = TT_Q38_NUM_EXPERTS * kPairBytes;
-            const uint32_t gu_ch_bytes = gu_full_bytes + TT_Q38_NUM_EXPERTS * kGuHalfSb;
+            const uint32_t gu_full_bytes = n_exp * kPairBytes;
+            const uint32_t gu_ch_bytes = gu_full_bytes + n_exp * kGuHalfSb;
             ld.moe_gu_dram_addr = rt.alloc_dram_all_ch(gu_ch_bytes);
             ld.moe_gu_half_addr = ld.moe_gu_dram_addr + gu_full_bytes;
             std::vector<uint8_t> gu_ch(gu_ch_bytes, 0u);
@@ -132,7 +138,7 @@ inline void upload_pf_moe(q38pf_rt::Qwen38PfRuntime &rt, const TtqFile &ttq, con
                 for (uint32_t ch = 0u; ch < 8u; ++ch) {
                     std::fill(gu_ch.begin(), gu_ch.end(), 0u);
                     const uint32_t s_h = 8u + (ch >> 2), up_off = (ch & 2u) ? src_half : 0u;
-                    for (uint32_t e = 0u; e < TT_Q38_NUM_EXPERTS; ++e) {
+                    for (uint32_t e = 0u; e < n_exp; ++e) {
                         uint8_t *dst = gu_ch.data() + size_t(e) * kPairBytes;
                         std::memcpy(dst, egu + (size_t(e) * src_e_strips + c * 10u + ch) * kGuSb, kGuSb);
                         std::memcpy(dst + kGuSb, egu + (size_t(e) * src_e_strips + src_half + c * 10u + ch) * kGuSb,
@@ -152,7 +158,7 @@ inline void upload_pf_moe(q38pf_rt::Qwen38PfRuntime &rt, const TtqFile &ttq, con
                     rt.session().write_dram(c, ch, ld.moe_gu_dram_addr, gu_ch.data(), gu_ch.size());
 
                     std::fill(dn_ch.begin(), dn_ch.end(), 0u);
-                    for (uint32_t e = 0u; e < TT_Q38_NUM_EXPERTS; ++e)
+                    for (uint32_t e = 0u; e < n_exp; ++e)
                         for (uint32_t b = ch; b < blocks; b += 8u)
                             std::memcpy(dn_ch.data() + (size_t(e) * blk_per_ch + (b >> 3)) * dn_sb4,
                                         edn + (size_t(e) * 160u + blk0 + b) * dn_raw, dn_raw);

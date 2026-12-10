@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -16,25 +17,33 @@
 namespace q38dec_wt {
 
 // Upload MoE layer into Track 1 decode DRAM layout:
-// - router_bf16: [512, 2560] BF16 + sh_gate_bf16: [2560] BF16 -> fused 33 strips x 2 K=1280 halves in router_wfmt!
+// - router_bf16: [n_exp, 2560] BF16 + sh_gate_bf16: [2560] BF16 -> fused n_exp/16 + 1 strips (33 at E = 512) x 2 K=1280 halves
+//   in router_wfmt (Q-L B1b: n_exp = E, a multiple of 64 in 64..512; top_k = K in 1..10; ld.moe_ek = E | K << 16)!
+// - num_experts: how many experts' WEIGHT blocks are uploaded (the check tools upload a subset, <= n_exp).
 // - sh_gate_bfp8: [40][2560*17], sh_up_bfp8: [40][2560*17], sh_dn_bfp8: [160][640*17] -> uploaded in sh_wfmt!
 // - egu_bfp4: [512][80][2560*9] BFP4 -> TP4 10 (gate,up) contiguous 46080 B pairs/expert/chip, ch = (e*10+s)&7!
 // - edn_bfp4: [512][160][640*9] BFP4 -> row-sharded 160/nc blocks/chip of K=nc*160 BFP4, ch = blk&7!
 inline void upload_dec_moe_raw(q38dec_rt::Qwen38DecRuntime &rt, const uint16_t *router_bf16,
                                const uint16_t *sh_gate_bf16, const uint8_t *sh_gate_bfp8, const uint8_t *sh_up_bfp8,
                                const uint8_t *sh_dn_bfp8, const uint8_t *egu_bfp4, const uint8_t *edn_bfp4,
-                               uint32_t router_wfmt, uint32_t sh_wfmt, DecLayerDesc &ld, uint32_t num_experts = 512u) {
+                               uint32_t router_wfmt, uint32_t sh_wfmt, DecLayerDesc &ld, uint32_t num_experts = 512u,
+                               uint32_t n_exp = 512u, uint32_t top_k = 10u) {
     const size_t nc = rt.num_chips();
+    if (!q38_moe_ek_valid(n_exp, top_k) || num_experts > n_exp) {
+        throw std::runtime_error("upload_dec_moe_raw: bad expert count / top-k");
+    }
+    ld.moe_ek = q38_pack_moe_ek(n_exp, top_k);
 
-    // 1. Fused 33-strip router + shared_gate (strip 32 row 0):
-    //    BF16: 66 K=1280 halves (40960 B each); BFP8/BFP4: 33 FULL K=2560 strips (43520 B / 23040 B -> 0 handoff!).
-    std::vector<uint16_t> r33_bf16(33u * 16u * TT_Q38_DIM, 0u);
-    std::memcpy(r33_bf16.data(), router_bf16, 512u * TT_Q38_DIM * sizeof(uint16_t));
-    std::memcpy(r33_bf16.data() + 512u * TT_Q38_DIM, sh_gate_bf16, TT_Q38_DIM * sizeof(uint16_t));
+    // 1. Fused rtr_s-strip router + shared_gate (strip n_exp/16 row 0; rtr_s = 33 at E = 512):
+    //    BF16: 2 x rtr_s K=1280 halves (40960 B each); BFP8/BFP4: rtr_s FULL K=2560 strips (43520 B / 23040 B -> 0 handoff!).
+    const uint32_t rtr_s = (n_exp >> 4) + 1u;
+    std::vector<uint16_t> r33_bf16(size_t(rtr_s) * 16u * TT_Q38_DIM, 0u);
+    std::memcpy(r33_bf16.data(), router_bf16, size_t(n_exp) * TT_Q38_DIM * sizeof(uint16_t));
+    std::memcpy(r33_bf16.data() + size_t(n_exp) * TT_Q38_DIM, sh_gate_bf16, TT_Q38_DIM * sizeof(uint16_t));
 
     const bool full_rtr = (router_wfmt != TT_Q38_WFMT_BF16);
     const uint32_t rtr_k = full_rtr ? TT_Q38_DIM : 1280u;
-    const uint32_t rtr_tasks = full_rtr ? 33u : 66u;
+    const uint32_t rtr_tasks = full_rtr ? rtr_s : (rtr_s * 2u);
     const uint32_t raw_hb = (router_wfmt == TT_Q38_WFMT_BFP4)   ? (rtr_k * 9u)
                             : (router_wfmt == TT_Q38_WFMT_BFP8) ? (rtr_k * 17u)
                                                                 : (rtr_k * 32u);

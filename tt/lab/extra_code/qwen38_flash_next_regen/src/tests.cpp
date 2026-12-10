@@ -3,6 +3,8 @@
 
 #include "constants.h"
 #include "qwen38_expert_slots_test.h"
+#include "qwen38_b1b_bm_test.h"
+#include "qwen38_b1b_pf_test.h"
 #include "qwen38_prefix_cache.h"
 #include "qwen38_grammar_test.h"
 #include "qwen38_ref.h"
@@ -22,10 +24,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -545,6 +550,41 @@ void test_qwen38_ref() {
             throw std::runtime_error("MoE router top-10 weights do not sum to 1");
         }
 
+        // tt-strata (Q-L B1b): a 256-expert layer with top-8, logits past 256 poisoned (a 512-wide buffer, as the device's).
+        float logits256[qwen38::kNumExperts];
+        for (uint32_t i = 0; i < qwen38::kNumExperts; ++i) {
+            logits256[i] = (i < 256u) ? (-2.0f + float((i * 7u) % 41u) * 0.05f + (i >= 240u && i < 248u ? 4.0f : 0.0f)) : 1e6f;
+        }
+        uint32_t top_e8[qwen38::kTopK]{};
+        float top_w8[qwen38::kTopK]{};
+        qwen38::moe_router_topk(logits256, 256u, 8u, top_e8, top_w8);
+        float wsum8 = 0.0f;
+        for (uint32_t k = 0; k < 8u; ++k) {
+            if (top_e8[k] != 240u + k && !(top_e8[k] >= 240u && top_e8[k] < 248u)) {
+                throw std::runtime_error("MoE router top-8 of 256 missed an expert");
+            }
+            wsum8 += top_w8[k];
+        }
+        if (std::fabs(wsum8 - 1.0f) > 1e-5f || top_e8[8] != 0u || top_w8[8] != 0.0f) {
+            throw std::runtime_error("MoE router top-8 of 256: weights do not sum to 1 or wrote past k = 8");
+        }
+        // The generic router at (512, 10) is the top-10 router, bit for bit.
+        uint32_t ge[qwen38::kTopK]{};
+        float gw[qwen38::kTopK]{};
+        qwen38::moe_router_topk(logits, qwen38::kNumExperts, qwen38::kTopK, ge, gw);
+        if (std::memcmp(ge, top_e, sizeof(ge)) != 0 || std::memcmp(gw, top_w, sizeof(gw)) != 0) {
+            throw std::runtime_error("moe_router_topk(512, 10) differs from moe_router_top10");
+        }
+        bool refused = false;
+        try {
+            qwen38::moe_router_topk(logits, 64u, 11u, ge, gw);
+        } catch (const std::exception &) {
+            refused = true;
+        }
+        if (!refused) {
+            throw std::runtime_error("moe_router_topk accepted top-k 11");
+        }
+
         std::vector<float> kv_in(16u * 256u), kv_out(16u * 256u);
         for (size_t i = 0; i < kv_in.size(); ++i) {
             kv_in[i] = std::sin(float(i) * 0.13f) * 1.5f;
@@ -642,6 +682,74 @@ void test_qwen38_ref() {
         }
     }
     std::printf("qwen38_ref: all 5 component suites PASS (incl. GDN expm1 2000-step & QSA pos=4096)\n");
+}
+
+// tt-strata (Q-L B1b): finalize_qwen38_ttq reads the backbone's routed-expert count from the records and writes the top-k into the
+// header's reserved low byte; TtqFile reads both back. Files go under _out/ (the build tree).
+void test_ttq_finalize_e256_k8() {
+    const std::string dir = "_out/test_b1b_ttq";
+    const std::string model = dir + "/model-bfp4e-bfp8d-mtp.ttq", vis = dir + "/vision-bfp8.ttq";
+    auto rec = [](const std::string &name, std::initializer_list<uint64_t> shape) {
+        TtqRecord r{};
+        std::memcpy(r.name, name.data(), std::min(name.size(), ttq_name_bytes - 1u));
+        r.rank = uint32_t(shape.size());
+        uint32_t i = 0u;
+        for (uint64_t d : shape) r.shape[i++] = d;
+        r.format = ttq_format_bf16_linear;
+        r.offset = ttq_streaming_data_offset;
+        return r;
+    };
+    auto write = [&](const std::vector<TtqRecord> &records) {
+        std::filesystem::create_directories(dir);
+        for (const std::string &p : {model, vis}) std::ofstream(p, std::ios::binary | std::ios::trunc).put('\0');
+        std::ofstream(model + ".dir", std::ios::binary | std::ios::trunc)
+            .write(reinterpret_cast<const char *>(records.data()), std::streamsize(records.size() * sizeof(TtqRecord)));
+        std::ofstream(vis + ".dir", std::ios::binary | std::ios::trunc);
+    };
+    const std::string lm = "model.language_model.layers.";
+    const std::vector<TtqRecord> coder = {
+        rec(lm + "0.mlp.experts.gate_up_proj", {256u, 1280u, 2560u}), rec(lm + "0.mlp.experts.down_proj", {256u, 2560u, 640u}),
+        rec(lm + "0.mlp.gate.weight", {256u, 2560u}), rec(lm + "1.mlp.gate.weight", {256u, 2560u}),
+        rec(lm + "0.mlp.shared_expert_gate.weight", {1u, 2560u}), rec("mtp.layers.0.mlp.gate.weight", {512u, 2560u}),
+        rec("mtp.layers.0.mlp.experts.down_proj", {512u, 2560u, 640u}), rec("lm_head.weight", {248320u, 2560u})};
+    auto finalize_and_read = [&](const std::vector<TtqRecord> &records, uint32_t top_k) {
+        write(records);
+        finalize_qwen38_ttq(dir.c_str(), top_k);
+        TtqFile f(model.c_str());
+        return std::make_pair(f.header().expert_count, ttq_header_top_k(f.header()) | (f.header().reserved & ~0xFFu));
+    };
+    auto expect_throw = [&](const std::vector<TtqRecord> &records, uint32_t top_k, const char *what) {
+        write(records);
+        bool threw = false;
+        try {
+            finalize_qwen38_ttq(dir.c_str(), top_k);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        if (!threw) throw std::runtime_error(std::string("finalize accepted ") + what);
+    };
+    auto r = finalize_and_read(coder, 8u);
+    if (r.first != 256u || r.second != 8u) throw std::runtime_error("finalize: E=256/K=8 not in the header");
+    r = finalize_and_read(coder, 0u);
+    if (r.first != 256u || r.second != 10u) throw std::runtime_error("finalize: top_k 0 does not read back as 10");
+    r = finalize_and_read({rec("lm_head.weight", {248320u, 2560u})}, 0u);
+    if (r.first != 512u || r.second != 10u) throw std::runtime_error("finalize: no expert records should give 512 / 10");
+    std::vector<TtqRecord> mixed = coder;
+    mixed[3] = rec(lm + "1.mlp.gate.weight", {128u, 2560u});
+    expect_throw(mixed, 8u, "backbone layers of different expert counts");
+    std::vector<TtqRecord> odd = coder;
+    odd[2] = rec(lm + "0.mlp.gate.weight", {96u, 2560u});
+    expect_throw(odd, 8u, "an expert count that is not a multiple of 64");
+    std::vector<TtqRecord> bad_mtp = coder;
+    bad_mtp[5] = rec("mtp.layers.0.mlp.gate.weight", {500u, 2560u});
+    expect_throw(bad_mtp, 8u, "an MTP expert count that is not a multiple of 64");
+    expect_throw(coder, 11u, "top-k 11");
+    TtqHeader h{};
+    h.reserved = 0u;
+    if (ttq_header_top_k(h) != 10u) throw std::runtime_error("ttq_header_top_k(0) != 10");
+    h.reserved = 0x0300u | 4u;
+    if (ttq_header_top_k(h) != 4u) throw std::runtime_error("ttq_header_top_k reads only the low byte");
+    std::filesystem::remove_all(dir);
 }
 
 void test_qwen38_sampler_and_mask() {
@@ -1088,6 +1196,11 @@ int main() {
         test_paged_prefix_cache();
         q38gram_test::run_all_grammar_tests();
         q38slots_test::run_all();
+        test_ttq_finalize_e256_k8();
+        // tt-strata (Q-L B1b): host models of the firmware's runtime E/K index math (batch_mtp, prefill + TRISC).
+        test_b1b_bm_partition();
+        std::printf("b1b batch_mtp: router partition (E 64-512), top-k selection, union and route totals: pass\n");
+        test_b1b_pf_math();
     } catch (const std::exception &error) {
         std::cerr << "test failure: " << error.what() << '\n';
         return 1;

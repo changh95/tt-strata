@@ -129,6 +129,12 @@ inline void fill_expert_channel(const SlotLayout &lay, uint32_t n_experts, const
     }
 }
 
+// The experts the serving upload reads back (Strata's verify_slot; q38uni::uni_moe_verify_expert): three a layer, spread over the
+// layer's n_experts ids (the formula of B1 at 512).
+inline uint32_t verify_expert_id(uint32_t layer, uint32_t i, uint32_t n_experts) {
+    return (layer * 131u + i * 197u + (i == 2u ? (n_experts - 1u) : 0u)) % n_experts;
+}
+
 // ---- load-time layout -------------------------------------------------------------------------------------------------------------
 
 enum class SlotMode {
@@ -268,6 +274,8 @@ inline void require_identity_experts(const char *who, uint32_t moe_slot_tab_addr
 //   4. on_done(done_seq): a slot that replace() released becomes free once the device has finished a command on the generation that
 //      no longer names it (done_seq at or after first_seq).
 // A layer may have fewer slots than experts (B2/B3: not every expert resident); the serving upload of B1 makes every expert resident.
+// Each layer has its own expert count (Q-L B1b: e.g. a Coder pack's 256-expert backbone with the checkpoint's 512-expert MTP layer);
+// row entries at or past a layer's expert count stay TT_Q38_SLOT_MISS.
 class ExpertSlotTable {
 public:
     void init(uint32_t n_layers, uint32_t n_experts, uint32_t n_slots) {
@@ -277,20 +285,31 @@ public:
 
     // Per-layer slot counts (Q-L B2: e.g. 48 backbone layers with resident+spares slots, MTP layer 48 with 512 slots).
     void init_per_layer(uint32_t n_layers, uint32_t n_experts, const std::vector<uint32_t> &n_slots_per_layer) {
-        if (n_layers == 0u || n_slots_per_layer.size() != n_layers || n_experts == 0u ||
-            n_experts > TT_Q38_SLOT_ROW_ENTRIES) {
+        if (n_slots_per_layer.size() != n_layers) {
             throw std::runtime_error("ExpertSlotTable: bad sizes");
         }
-        uint32_t max_s = 0u;
-        for (uint32_t s : n_slots_per_layer) {
-            if (s == 0u || s > TT_Q38_SLOT_MASK + 1u) {
+        init_per_layer(std::vector<uint32_t>(n_layers, n_experts), n_slots_per_layer);
+    }
+
+    // Per-layer expert and slot counts (Q-L B1b).
+    void init_per_layer(const std::vector<uint32_t> &n_experts_per_layer, const std::vector<uint32_t> &n_slots_per_layer) {
+        const size_t n_layers = n_experts_per_layer.size();
+        if (n_layers == 0u || n_slots_per_layer.size() != n_layers) {
+            throw std::runtime_error("ExpertSlotTable: bad sizes");
+        }
+        uint32_t max_e = 0u, max_s = 0u;
+        for (size_t l = 0u; l < n_layers; ++l) {
+            const uint32_t e = n_experts_per_layer[l], s = n_slots_per_layer[l];
+            if (e == 0u || e > TT_Q38_SLOT_ROW_ENTRIES || s == 0u || s > TT_Q38_SLOT_MASK + 1u) {
                 throw std::runtime_error("ExpertSlotTable: bad sizes");
             }
+            max_e = std::max(max_e, e);
             max_s = std::max(max_s, s);
         }
-        L_ = n_layers;
-        E_ = n_experts;
+        L_ = uint32_t(n_layers);
+        E_ = max_e;
         S_ = max_s;
+        layer_experts_ = n_experts_per_layer;
         layer_slots_ = n_slots_per_layer;
         active_ = 0u;
         staged_ = false;
@@ -301,7 +320,8 @@ public:
     }
 
     uint32_t n_layers() const { return L_; }
-    uint32_t n_experts() const { return E_; }
+    uint32_t n_experts() const { return E_; } // the largest layer's expert count
+    uint32_t n_experts(uint32_t layer) const { return layer_experts_.at(layer); }
     uint32_t n_slots() const { return S_; }
     uint32_t n_slots(uint32_t layer) const { return layer_slots_.at(layer); }
     uint32_t active_gen() const { return active_; }
@@ -330,10 +350,12 @@ public:
     // A load-time layout: both generations name slot table[e] for every expert of the layer (TT_Q38_SLOT_MISS: not resident).
     // Throws on a repeated or out-of-range slot.
     void set_layer(uint32_t layer, const std::vector<uint16_t> &table) {
-        if (layer >= L_ || table.size() != E_ || staged_) throw std::runtime_error("ExpertSlotTable::set_layer: bad call");
-        const uint32_t lim = layer_slots_[layer];
+        if (layer >= L_ || table.size() != layer_experts_[layer] || staged_) {
+            throw std::runtime_error("ExpertSlotTable::set_layer: bad call");
+        }
+        const uint32_t lim = layer_slots_[layer], n_e = layer_experts_[layer];
         for (uint32_t s = 0u; s < S_; ++s) state_[size_t(layer) * S_ + s] = kFree;
-        for (uint32_t e = 0u; e < E_; ++e) {
+        for (uint32_t e = 0u; e < n_e; ++e) {
             if (table[e] == TT_Q38_SLOT_MISS) continue;
             const uint32_t s = table[e];
             if (s >= lim || state_[size_t(layer) * S_ + s] != kFree) {
@@ -343,7 +365,7 @@ public:
             state_[size_t(layer) * S_ + s] = kUsed;
         }
         for (auto &g : rows_) {
-            for (uint32_t e = 0u; e < E_; ++e) g[idx(layer, e)] = table[e];
+            for (uint32_t e = 0u; e < n_e; ++e) g[idx(layer, e)] = table[e];
         }
     }
 
@@ -368,7 +390,7 @@ public:
     // Strata's admit: a free slot for a missing expert, or -1 (it never evicts).
     int32_t admit(uint32_t layer, uint32_t e) {
         need_staged("admit");
-        if (layer >= L_ || e >= E_) throw std::runtime_error("ExpertSlotTable::admit: out of range");
+        if (layer >= L_ || e >= layer_experts_[layer]) throw std::runtime_error("ExpertSlotTable::admit: out of range");
         uint16_t &v = rows_[active_ ^ 1u][idx(layer, e)];
         if (!(v & TT_Q38_SLOT_MISS)) throw std::runtime_error("ExpertSlotTable::admit: the expert is resident");
         const int32_t s = take_free(layer);
@@ -382,7 +404,8 @@ public:
         need_staged("replace");
         if (layer >= L_) throw std::runtime_error("ExpertSlotTable::replace: out of range");
         uint16_t *r = rows_[active_ ^ 1u].data() + idx(layer, 0u);
-        if (old_e >= E_ || new_e >= E_ || (r[old_e] & TT_Q38_SLOT_MISS) || !(r[new_e] & TT_Q38_SLOT_MISS)) {
+        const uint32_t n_e = layer_experts_[layer];
+        if (old_e >= n_e || new_e >= n_e || (r[old_e] & TT_Q38_SLOT_MISS) || !(r[new_e] & TT_Q38_SLOT_MISS)) {
             throw std::runtime_error("ExpertSlotTable::replace: old must be resident and new missing");
         }
         const int32_t s = take_free(layer);
@@ -434,17 +457,17 @@ public:
     }
     size_t pending_frees() const { return pending_.size(); }
 
-    // Every resident entry names a slot below layer_slots_[l], at most once a row; entries past the expert count are misses.
+    // Every resident entry names a slot below layer_slots_[l], at most once a row; entries past the layer's expert count are misses.
     void validate(uint32_t gen) const {
         std::vector<uint8_t> seen(S_);
         for (uint32_t l = 0u; l < L_; ++l) {
-            const uint32_t lim = layer_slots_[l];
+            const uint32_t lim = layer_slots_[l], n_e = layer_experts_[l];
             std::fill(seen.begin(), seen.begin() + ptrdiff_t(lim), 0u);
             const uint16_t *r = row(gen, l);
             for (uint32_t e = 0u; e < TT_Q38_SLOT_ROW_ENTRIES; ++e) {
                 if (r[e] & TT_Q38_SLOT_MISS) continue;
                 const uint32_t s = r[e] & TT_Q38_SLOT_MASK;
-                if (e >= E_ || (r[e] & TT_Q38_SLOT_STAGED) || s >= lim || seen[s]) {
+                if (e >= n_e || (r[e] & TT_Q38_SLOT_STAGED) || s >= lim || seen[s]) {
                     throw std::runtime_error("ExpertSlotTable: generation " + std::to_string(gen) + " layer " +
                                              std::to_string(l) + " expert " + std::to_string(e) + " has a bad entry");
                 }
@@ -478,7 +501,7 @@ private:
 
     uint32_t L_ = 0u, E_ = 0u, S_ = 0u, active_ = 0u;
     bool staged_ = false;
-    std::vector<uint32_t> layer_slots_;
+    std::vector<uint32_t> layer_experts_, layer_slots_;
     std::vector<uint16_t> rows_[2];
     std::vector<uint8_t> state_;
     std::vector<Release> pending_, releases_;

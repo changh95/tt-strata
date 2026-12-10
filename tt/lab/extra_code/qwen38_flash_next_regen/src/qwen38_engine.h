@@ -127,9 +127,13 @@ class UnifiedEngine {
         cfg.reserve_vision_mb = want_vis ? 140u : 0u;
         cfg.expert_slots = q38slots::slot_layout_from_env(); // TT_Q38_EXPERT_LAYOUT, TT_Q38_EXPERT_SPARES
         cfg.host_tier = hto;
+        // Q-L B1b: TT_Q38_TOP_K_OVERRIDE = 1..10 routes every layer to that top-k (e.g. a K = 8 device smoke on the top-10 .ttq);
+        // unset = the .ttq header's top-k.
+        cfg.top_k_override = q38slots::parse_env_u32_range("TT_Q38_TOP_K_OVERRIDE", std::getenv("TT_Q38_TOP_K_OVERRIDE"), 0u,
+                                                           1u, TT_Q38_MAX_TOP_K);
 
         q38uni::load_unified_model(rt_, ttq, cfg, md_);
-        host_tier_.init(md_.host_tier_opts, TT_Q38_LAYERS, TT_Q38_NUM_EXPERTS, md_.resident_slots, md_.backbone_spares,
+        host_tier_.init(md_.host_tier_opts, TT_Q38_LAYERS, md_.backbone_experts, md_.resident_slots, md_.backbone_spares,
                         md_.host_arena_bytes_total);
         if (md_.host_tier_opts.enabled()) {
             host_tier_.start_workers(rt_.num_chips());

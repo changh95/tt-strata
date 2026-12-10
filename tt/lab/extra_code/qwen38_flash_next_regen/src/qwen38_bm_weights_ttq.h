@@ -120,7 +120,9 @@ inline void upload_bm_moe(q38bm_rt::Qwen38BmRuntime &rt, const TtqFile &ttq, con
     const auto *rsd = (const uint8_t *)ttq.data(ttq.require(prefix + "mlp.shared_expert.down_proj.weight"));
     const auto *egu = (const uint8_t *)ttq.data(ttq.require(prefix + "mlp.experts.gate_up_proj"));
     const auto *edn = (const uint8_t *)ttq.data(ttq.require(prefix + "mlp.experts.down_proj"));
-    upload_bm_moe_raw(rt, gw, sgw, rsg, rsu, rsd, egu, edn, router_wfmt, sh_wfmt, ld, TT_Q38_NUM_EXPERTS);
+    const uint32_t n_exp = uint32_t(ttq.require(prefix + "mlp.gate.weight").shape[0]);
+    upload_bm_moe_raw(rt, gw, sgw, rsg, rsu, rsd, egu, edn, router_wfmt, sh_wfmt, ld, n_exp, n_exp,
+                      ttq_header_top_k(ttq.header()));
 }
 
 inline BmPleDesc upload_bm_ple(q38bm_rt::Qwen38BmRuntime &rt, const TtqFile &ttq, uint32_t max_batch, bool alloc_ckpt) {

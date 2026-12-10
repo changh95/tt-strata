@@ -11,6 +11,7 @@
 #include <cstring>
 #include <limits>
 #include <numeric>
+#include <stdexcept>
 
 namespace qwen38 {
 
@@ -299,32 +300,39 @@ void qsa_head_attention(const float *q_256, const float *k_sel, const float *v_s
     }
 }
 
-void moe_router_top10(const float *logits_512, uint32_t top_experts[kTopK], float top_weights[kTopK]) {
+void moe_router_topk(const float *logits, uint32_t n_experts, uint32_t top_k, uint32_t *top_experts, float *top_weights) {
+    if (n_experts == 0u || n_experts > kNumExperts || top_k == 0u || top_k > kTopK || top_k > n_experts) {
+        throw std::runtime_error("moe_router_topk: bad expert count or top-k");
+    }
     float max_l = -std::numeric_limits<float>::infinity();
-    for (uint32_t i = 0; i < kNumExperts; ++i) {
-        max_l = std::max(max_l, logits_512[i]);
+    for (uint32_t i = 0; i < n_experts; ++i) {
+        max_l = std::max(max_l, logits[i]);
     }
     double probs[kNumExperts];
     double sum_all = 0.0;
-    for (uint32_t i = 0; i < kNumExperts; ++i) {
-        probs[i] = std::exp(double(logits_512[i]) - double(max_l));
+    for (uint32_t i = 0; i < n_experts; ++i) {
+        probs[i] = std::exp(double(logits[i]) - double(max_l));
         sum_all += probs[i];
     }
-    for (uint32_t i = 0; i < kNumExperts; ++i) {
+    for (uint32_t i = 0; i < n_experts; ++i) {
         probs[i] /= sum_all;
     }
     uint32_t idx[kNumExperts];
-    std::iota(idx, idx + kNumExperts, 0u);
-    std::partial_sort(idx, idx + kTopK, idx + kNumExperts,
+    std::iota(idx, idx + n_experts, 0u);
+    std::partial_sort(idx, idx + top_k, idx + n_experts,
                       [&](uint32_t a, uint32_t b) { return probs[a] > probs[b] || (probs[a] == probs[b] && a < b); });
     double top_sum = 0.0;
-    for (uint32_t k = 0; k < kTopK; ++k) {
+    for (uint32_t k = 0; k < top_k; ++k) {
         top_experts[k] = idx[k];
         top_sum += probs[idx[k]];
     }
-    for (uint32_t k = 0; k < kTopK; ++k) {
+    for (uint32_t k = 0; k < top_k; ++k) {
         top_weights[k] = float(probs[idx[k]] / top_sum);
     }
+}
+
+void moe_router_top10(const float *logits_512, uint32_t top_experts[kTopK], float top_weights[kTopK]) {
+    moe_router_topk(logits_512, kNumExperts, kTopK, top_experts, top_weights);
 }
 
 namespace {

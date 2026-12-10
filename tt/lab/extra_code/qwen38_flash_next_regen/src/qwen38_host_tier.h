@@ -174,24 +174,33 @@ struct BudgetedPlan {
     uint32_t budget_pct = 100u;
     uint32_t backbone_layers = 48u;
     uint32_t total_layers = 49u;
-    uint32_t n_experts = TT_Q38_NUM_EXPERTS;
+    uint32_t n_experts = TT_Q38_NUM_EXPERTS;      // the backbone layers' expert count (one for all of them)
     uint32_t resident_slots = TT_Q38_NUM_EXPERTS; // per backbone layer
     uint32_t spares = 0u;                         // per backbone layer
     bool used_profile = false;
+    std::vector<uint32_t> layer_experts;          // size total_layers (Q-L B1b: per-layer expert count)
     std::vector<uint32_t> n_slots;                // size total_layers
     std::vector<LayerSlots> layers;               // size total_layers
 };
 
 // Build load-time resident placement + slot table for all layers (backbone 0..backbone_layers-1 budgeted;
-// MTP layer >= backbone_layers always 100% resident in GDDR6).
+// MTP layer >= backbone_layers always 100% resident in GDDR6). `layer_experts[l]` is layer l's expert count (Q-L B1b); a
+// budgeted host tier needs one count for every backbone layer (the host arena is expert-major with one layer stride).
 inline BudgetedPlan build_budgeted_plan(const HostTierOpts &opts, const SlotLayoutOpts &slot_opts,
-                                        uint32_t total_layers, uint32_t backbone_layers, uint32_t n_experts) {
+                                        uint32_t total_layers, uint32_t backbone_layers,
+                                        const std::vector<uint32_t> &layer_experts) {
     if (opts.budget_pct < 1u || opts.budget_pct > 100u) {
         throw std::runtime_error("build_budgeted_plan: budget_pct must be in 1..100");
     }
-    if (backbone_layers > total_layers || n_experts == 0u || n_experts > TT_Q38_SLOT_ROW_ENTRIES) {
+    if (backbone_layers > total_layers || total_layers == 0u || layer_experts.size() != total_layers) {
         throw std::runtime_error("build_budgeted_plan: bad layer/expert counts");
     }
+    for (uint32_t e : layer_experts) {
+        if (e == 0u || e > TT_Q38_SLOT_ROW_ENTRIES) {
+            throw std::runtime_error("build_budgeted_plan: bad layer/expert counts");
+        }
+    }
+    const uint32_t n_experts = layer_experts[0];
     if (opts.budget_pct < 100u && slot_opts.mode == SlotMode::off) {
         throw std::runtime_error("build_budgeted_plan: budgeted host tier requires slot tables (TT_Q38_EXPERT_LAYOUT != off)");
     }
@@ -205,6 +214,7 @@ inline BudgetedPlan build_budgeted_plan(const HostTierOpts &opts, const SlotLayo
     plan.backbone_layers = backbone_layers;
     plan.total_layers = total_layers;
     plan.n_experts = n_experts;
+    plan.layer_experts = layer_experts;
     plan.n_slots.resize(total_layers);
     plan.layers.resize(total_layers);
 
@@ -212,10 +222,20 @@ inline BudgetedPlan build_budgeted_plan(const HostTierOpts &opts, const SlotLayo
         plan.resident_slots = n_experts;
         plan.spares = slot_opts.spares;
         for (uint32_t l = 0u; l < total_layers; ++l) {
-            plan.n_slots[l] = n_experts + slot_opts.spares;
-            plan.layers[l] = layer_slots(slot_opts, l, n_experts);
+            plan.n_slots[l] = layer_experts[l] + slot_opts.spares;
+            plan.layers[l] = layer_slots(slot_opts, l, layer_experts[l]);
         }
         return plan;
+    }
+    for (uint32_t l = 0u; l < backbone_layers; ++l) {
+        if (layer_experts[l] != n_experts) {
+            throw std::runtime_error("build_budgeted_plan: the host tier needs one expert count for every backbone layer (layer " +
+                                     std::to_string(l) + " has " + std::to_string(layer_experts[l]) + ", layer 0 has " +
+                                     std::to_string(n_experts) + ")");
+        }
+    }
+    if (n_experts < 2u) {
+        throw std::runtime_error("build_budgeted_plan: a budgeted host tier needs at least 2 experts a layer");
     }
 
     const long rounded = std::lround(double(n_experts) * double(opts.budget_pct) / 100.0);
@@ -270,10 +290,17 @@ inline BudgetedPlan build_budgeted_plan(const HostTierOpts &opts, const SlotLayo
     SlotLayoutOpts mtp_opts = slot_opts;
     mtp_opts.spares = 0u;
     for (uint32_t l = backbone_layers; l < total_layers; ++l) {
-        plan.n_slots[l] = n_experts;
-        plan.layers[l] = layer_slots(mtp_opts, l, n_experts);
+        plan.n_slots[l] = layer_experts[l];
+        plan.layers[l] = layer_slots(mtp_opts, l, layer_experts[l]);
     }
     return plan;
+}
+
+// One expert count for every layer (the 512-expert Qwen pack, and the unit tests).
+inline BudgetedPlan build_budgeted_plan(const HostTierOpts &opts, const SlotLayoutOpts &slot_opts,
+                                        uint32_t total_layers, uint32_t backbone_layers, uint32_t n_experts) {
+    return build_budgeted_plan(opts, slot_opts, total_layers, backbone_layers,
+                               std::vector<uint32_t>(total_layers, n_experts));
 }
 
 struct HostTierStats {
