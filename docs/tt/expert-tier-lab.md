@@ -192,7 +192,8 @@ Closed §1.6's deferred B0 check inside the serving `batch_mtp` image (`6a2b297c
 `BmStatus.stage_cycles[5]` records cumulative cycles spent in `bm_p2p_ag_root` and `bm_p2p_gr_ctrl_ng1`, and opt-in
 `TT_BM_FLAG_P2P_PULL_STRESS` (bit 18, enabled by `TT_Q38_P2P_PULL_STRESS=1`) has helper 55 (non-GR32 owner, unused trace L1) hold
 4 x 16 KiB PCIe NoC reads continuously in flight during every `wait_round()`, saturating the downstream Gen4 x4 link on all 4 chips
-concurrently with every P2P round.
+concurrently with every P2P round. Since B3 step 0 (§5) the stress helper only builds with `make.py --env TT_BM_PULL_STRESS=1`, and
+a default build refuses `TT_Q38_P2P_PULL_STRESS` with an error. A rerun of this measurement needs that build.
 
 Measured on 4K code-review prompts (2 reps, 256 greedy tokens, MTP-4, A4 format/HiFi2 flags, 1,350 MHz):
 
@@ -448,3 +449,33 @@ Real decode on the converted pack (`qwen38-pf-run`, 256 tokens, the hand-off com
 - The lane's own overhead a layer (`oc`: the routing record to the host and the partial back). It needs firmware changes (the design
   note's F1-F5) and a device-to-host write probe.
 - The part of the MoE window after the union is known (the device's stage cycles give the whole MoE stage only).
+
+## 5. B3 step 0: code headroom in the serving batch-MTP image (measured, queue272, 2026-12-11)
+
+The serving `brisc_qwen38_batch_mtp.elf` had 164 B left of its 162,816 B text+data cap; the CPU lane's firmware (B3 F1-F5) needs
+more.
+- **Changes** (only the two batch_mtp images change; every other image builds byte-identical):
+  - the B0 pull-stress helper (`bm_wait_round_pull_stress`, its flag and setup) builds only with
+    `make.py --env TT_BM_PULL_STRESS=1` (`-DTT_BM_WITH_PULL_STRESS=1` for firmware and host); a default build throws if
+    `TT_Q38_P2P_PULL_STRESS` is set: -476 B;
+  - `q38_expf`, `q38_sigmoid` (one expf and one recipf, the same operations per branch) and `q38_rsqrtf` are out of line in the
+    batch_mtp images only (`-DQ38_MATH_OUTLINE=1`): -1,560 B. Their calls there are once per row, head or route, never per element.
+    The firmware builds with `-ffp-contract=off` and without `-ffast-math`, so a call runs the same IEEE operations in the same order.
+- **Sizes (text+data):**
+
+  | image | before | after |
+  | --- | ---: | ---: |
+  | batch_mtp (serving) | 162,652 B | 160,616 B (2,200 B free) |
+  | batch_mtp_test | 162,544 B | 160,984 B (1,832 B free) |
+  | batch_mtp with `TT_BM_PULL_STRESS=1` | - | 161,092 B (1,724 B free) |
+
+- **Gate (`probes/p1/ql/b3r/`, library `bbd1f57a`; peak 62.0 C, 0 trips, 0 AER, 0 IOMMU):**
+  - device checks: `qwen38-bm-check --only moe` PASS (35 E/K cases), `qwen38-sample-check` and `qwen38-grammar-check` ALL PASS,
+    `qwen38-pf-check --only moe-full` 9/9;
+  - 13 records, MTP-4: identity, `permuted:1` and the 38% host tier (`TT_Q38_VERIFY_SWAPS=1`) all 13/13 equal to the A4 records,
+    route check 1,129 commands with 0 differing chips;
+  - speed MTP-4 1K / 4K / 32K: **8,032 / 232.0**, **14,132 / 267.5**, **12,377 / 227.8** tok/s (B1b 8,029 / 232.3, 14,162 / 267.8,
+    12,368 / 228.0; output 99.9% at every length, tokens equal).
+- Not taken (each changes behaviour): dropping the non-gr32 / ttsim paths (~2.8 KB; they also serve configurations with fewer
+  cores, possibly T1), `TT_BM_OP_BENCH_MVMUL` (~0.9 KB, vision), the trace recorder (~0.35 KB, useful for B3 profiling).
+

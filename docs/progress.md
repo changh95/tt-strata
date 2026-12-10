@@ -912,3 +912,15 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
   - queue270's expert-byte variants found the nibble.
 - Details: `docs/tt/expert-tier-lab.md` §3.3.
 
+## 2026-12-11: B3 step 0 passes (queue272): 2,200 B of code headroom in the serving batch-MTP image
+
+- The B0 pull-stress helper is now an opt-in build (`make.py --env TT_BM_PULL_STRESS=1`; a default build refuses
+  `TT_Q38_P2P_PULL_STRESS`). `q38_expf` / `q38_sigmoid` / `q38_rsqrtf` are out of line in the two batch_mtp images only.
+- Serving batch_mtp text+data 162,652 -> 160,616 B (2,200 B free of 162,816 B); every other image is byte-identical.
+- Gate (`probes/p1/ql/b3r/`; peak 62.0 C, 0 AER):
+  - device checks: bm-check moe (35 cases) PASS; sample-check and grammar-check ALL PASS; pf-check moe-full 9/9;
+  - 13 records, MTP-4: identity, permuted and 38% host tier 13/13 == A4, with 0 route diffs;
+  - speed 1K / 4K / 32K: 8,032 / 232.0, 14,132 / 267.5, 12,377 / 227.8 tok/s (99.9% of B1b, tokens equal).
+- Details: `docs/tt/expert-tier-lab.md` §5.
+- **Next:** B3 proper (CPU expert lane F1-F5, H1-H3), after the owner approves the plan.
+
