@@ -888,3 +888,27 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
   route row and the expert math after that factor (`5229d085`); queue265 (`ql/b1b-pf2/`): 10/10 PASS. Open: whether the serving
   prefill path shares the pairing (not measured).
 - **Next:** B3 (Zen 5 AVX-512 CPU expert lane), then B4 (Coder 256-expert pack / IQ3_S).
+
+## 2026-12-11: the serving prefill MoE layer pairs every route with its own weight (queue266-271)
+
+- **Question (B1b's open item):** the prefill bench check's route output was a multiple of its reference. Does serving prefill
+  share a route/weight pairing error?
+- **Answer: no.**
+  - That bench cannot tell routes apart: all its expert strips hold the same bytes, and it groups routes without the sharded
+    router's merge.
+  - So the serving layer itself (`pf_run_moe_full_layer`, through bit 0 of the bench command's `arg0`) was checked on random
+    experts against a float host forward per token: `qwen38-pf-check --only moe-full`.
+  - queue271 (`probes/p1/ql/pfmoe-full/check-pf6/`): 9/9 PASS. Max rel error 1.1-1.4e-2 with BF16 SwiGLU and 3.1-3.3e-2 with
+    FP8 SwiGLU (bounds 0.02 / 0.06); a reference with the route weights rotated by one rank misses by 0.67-0.77.
+  - The cases cover E 512 / 256 / 192, K 1 / 6 / 8 / 10, T 2048 / 4096, a sharded and an unsharded router, and BFP8 and BF16 x.
+  - Also: route rows exact, repeat bit-identical, tokens 0..15's routed partials right per (token, k, chip, half), and zero experts
+    give exactly 0.
+  - The hooked library replays the 13 records equal to A4 (queue266).
+- **Found:** a BFP4 nibble 0x8 (sign bit, zero magnitude) decodes as inf on the device (queue270). Our packer never writes it
+  (`requant.cpp` `pack_bfp_value`); new packers must not either.
+- **Way there:**
+  - queue266-268 gave inf everywhere. Checks for magnitude, shared-expert intermediates, BF16 x and a zero-expert case narrowed it
+    to the routed partials.
+  - queue270's expert-byte variants found the nibble.
+- Details: `docs/tt/expert-tier-lab.md` §3.3.
+

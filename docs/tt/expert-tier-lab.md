@@ -324,11 +324,53 @@ The frozen gate script printed `VERDICT B1b: FAIL` for two reasons outside B1b; 
 1. Its thermal summary passed all step logs to `thermal_log.py summary`, which takes one file (the per-step summaries above).
 2. The prefill bench check missed its bound (rel_rms 0.06-0.11 > 0.03) at T = 4096 for E = 256 / 192 / 64. The checked route
    output is an exact multiple of the reference (rel after a least-squares scale 0 to 2e-7) with a factor of 0.981 at T = 2048 and
-   0.90-1.11 at T = 3072 / 4096, also at E = 512 and identically on the library before B1b; the device's route rows are exact. So
-   the bench's route-ordered output carries a weight that is not its route's own. This is the bench's (`run_bench_moe`, non-scatter
-   write), not B1b's; the check now verifies the route row and, for T > 2048, the expert math after the scale (`5229d085`, queue265:
-   10/10). Whether the serving prefill path (`scatter_by_tok_k`) has the same pairing is not measured; A3's Ref A' (11 hard
-   mismatches, the tt-metal stack's best) and G7 49/50 bound its effect.
+   0.90-1.11 at T = 3072 / 4096, also at E = 512 and identically on the library before B1b; the device's route rows are exact. The
+   check now verifies the route row and, for T > 2048, the expert math after the scale (`5229d085`, queue265: 10/10).
+   Later reading showed that this bench cannot tell routes apart, so its factor is no evidence of a pairing error:
+   - every expert strip it uploads holds the same bytes (strip offsets are multiples of 256), so any route's output is a multiple
+     of one vector;
+   - `run_bench_moe` groups the routes without the sharded router's merge (`pf_moe_route_finish`) at T = 2048 / 4096.
+
+   The serving layer itself was then checked on random experts (§3.3): it pairs every route with its own weight.
+
+### 3.3 The serving prefill MoE layer (measured, queue266-271, 2026-12-11)
+
+- **What runs:** `qwen38-pf-check --only moe-full` (`qwen38_pf_check_moe_full.h`). Bit 0 of the bench command's `arg0` calls the
+  serving `pf_run_moe_full_layer` itself: router, shared expert, routed experts scattered by (token, k), the K-way combine and the
+  4-chip reduce-scatter.
+- **Inputs:**
+  - random BFP4 experts, different on every chip and DRAM channel, in the uploader's layout;
+  - a zero shared expert;
+  - x ~ U[-1, 1) as BFP8 (the serving form) or BF16;
+  - router logits with a std of about 2.
+- **Reference:** a float host forward per token (48 sampled tokens) on the device's own router logits.
+  - A second reference rotates each token's route weights by one rank. It has to miss by more than 3x the bound, or the case
+    could not see a wrong weight.
+  - Tokens 0..15's routed partials are read from L1 before the combine and checked one (token, k, chip, half) at a time.
+- **Results (`probes/p1/ql/pfmoe-full/check-pf6/`, 9/9 PASS, 0 AER):**
+
+  | case | max rel of the output (bound) | rotated-weight median |
+  | --- | ---: | ---: |
+  | E 512, K 1 (control: every weight is 1), SwiGLU BF16 | 1.08e-2 (0.02) | - |
+  | E 512, K 10, T 4096, SwiGLU BF16 | 1.10e-2 (0.02) | 0.72 |
+  | the same with BF16 x | 1.37e-2 (0.02) | 0.73 |
+  | E 512, K 10, T 4096, SwiGLU FP8 (layers >= 1) | 3.12e-2 (0.06) | 0.72 |
+  | V = 3000 of T = 4096 (router not sharded) | 3.20e-2 (0.06) | 0.71 |
+  | T 2048, BFP8 router | 3.07e-2 (0.06) | 0.72 |
+  | E 256, K 8 | 3.19e-2 (0.06) | 0.77 |
+  | E 192, K 6 | 3.25e-2 (0.06) | 0.67 |
+
+  - Every case: route rows exact (where the router is sharded) and a second run bit-identical. With zero experts the output is
+    exactly 0.
+  - Partials:
+    - with BF16 SwiGLU, every (token, k, chip, half) is within the bound of `w_k * expert_k(x)`;
+    - with FP8 SwiGLU, the partials hold 64x that (the combine undoes the 2^-6) within 2.3-3.2e-2.
+- **The firmware hook does not change serving:** the 13 records replayed on the hooked library equal the A4 records 13/13 (queue266).
+- **Found on the way: a BFP4 nibble 0x8 (sign bit, zero magnitude) decodes as inf on the device.**
+  - Evidence (queue270): random nibbles gave inf in every partial; the same data with odd nibbles gave the right values.
+  - The converter's packer never writes it: `requant.cpp` `pack_bfp_value` returns 0 for a zero magnitude.
+  - Any new BFP packer (DeepSeek's converter) must do the same.
+- **Conclusion:** serving prefill pairs every route with its own weight. B1b's open item is closed.
 
 ## 4. The CPU expert lane's inputs (B3-0)
 
