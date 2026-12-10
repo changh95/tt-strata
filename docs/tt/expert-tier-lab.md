@@ -549,9 +549,25 @@ this measures the other direction.
   - The host spends 160-300 us per record, of which only 73-128 us is the experts' compute.
   - Most of the rest is the four chips' 12.8 KB partial writes done one after another. Each takes about 15 us, per the §6 probe.
   - On the device, the root waited 20-100 us for the partial per lane layer.
+- **Quality with the lane on real misses** (`probes/p1/ql/b3q/`, `b3q2/`, queue281-282; Ref A' over the 13 records, G7 = GSM8K
+  first 50; Ref A' read from each run's `check.json`):
+
+  | budget, CPU experts a layer | CPU experts a request | G7 | Ref A' hard (bound 15) |
+  | --- | ---: | ---: | ---: |
+  | 50%, 2 | ~4,700 | 49/50 | 9 |
+  | 38%, 2 (run 1 / run 2) | ~7,400 | 49/50, 49/50 | **19 / 19** |
+  | 38%, 1 | ~4,200 | 49/50 | 11 |
+
+  - The extra mismatches grow with the number of experts computed on the CPU (int8 activations).
+  - The near-miss margins are 0.27-0.52 nats.
+  - So the lane passes the plan's quality bounds at 50% with 2 CPU experts and at 38% with 1; 38% with 2 fails Ref A'.
+  - Speed at those settings, against the lane off: 50%, 2 experts: +12 / +9 / +21%; 38%, 1 expert: +13 / +11 / +14%.
+  - queue281 and queue282 printed `VERDICT ... PASS` lines that are wrong: their Ref A' check did not reach the verdict (a pipe
+    status in one case, a heredoc indentation slip in the other). The table above is from the check files.
 - **Next steps:**
+  - a per-budget / per-layer choice of N that keeps the number of CPU-computed experts within what Ref A' allows, or better
+    CPU numerics (wider activations);
   - write the partials to the four chips in parallel;
   - a cost model that picks N per layer (it should pick 0 at 75% / 4K);
-  - lane-on Ref A' and G7 at 50% and 38%;
   - possibly gate and up fused in the CPU kernel (B3-0's repacked blob: 36-66 us an expert against the GGUF path's ~60-90 us).
 

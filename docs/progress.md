@@ -954,3 +954,19 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
 - Details: `docs/tt/expert-tier-lab.md` §7.
 - **Next:** parallel partial writes, a cost model for N, and the plan's Ref A' / G7 at 50% and 38% with the lane on.
 
+## 2026-12-11: B3 lane quality on real misses (queue281-282): passes at 50% / 2 CPU experts and 38% / 1, not at 38% / 2
+
+- **G7 is 49/50 in every run.**
+- **Ref A' hard mismatches** (bound 15):
+  - 50% with 2 CPU experts: 9;
+  - 38% with 2: 19, twice;
+  - 38% with 1: 11, the same as A3 without the lane.
+- The mismatches grow with the number of experts the CPU computes (int8 activations): about 4,700 / 7,400 / 4,200 CPU experts a
+  request.
+- **Settings that pass, and their speed against the lane off at 1K / 4K / 32K:**
+  - 50% with N = 2: +12 / +9 / +21%;
+  - 38% with N = 1: +13 / +11 / +14%.
+- Both queues printed wrong `PASS` verdict lines: a pipe status in one, a heredoc slip in the other. The numbers above come from
+  the check files (`probes/p1/ql/b3q*/refa-*/check.json`).
+- Details: `docs/tt/expert-tier-lab.md` §7.
+
