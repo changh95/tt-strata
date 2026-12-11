@@ -91,7 +91,28 @@ as for Q2_0. MTP-4, 131K, lane off, 1,350 MHz. Evidence: `probes/p1/ql/b4i/` (IQ
   - **queue285 rules out the prefill MoE layer** (`probes/p1/ql/b4p/`). pf-check moe-full at E = 256, K = 10 passes on the sharded
     router (T 4096 and 2048) and on the unsharded one at V = 2228 of 4096 and V = 85 of 2048, the Coder records' lengths: max rel
     1.1e-2 (BF16 SwiGLU) / 3.3e-2 (FP8), route rows exact, partials right.
-  - The `lab_emu` attribution, which reruns the reference with the device's roundings (BFP4 experts first), is running.
+  - **Attribution: precision (routed experts requantized to BFP4), not a bug.** `tt/ref/lab_emu.py` reruns Ref A' with the
+    device's roundings; it gained pruned-pack support and a `pfswi` switch for the prefill FP8 SwiGLU. Hard mismatches over the
+    13 records:
+
+    | run | IQ3_S emu vs ref | IQ3_S device = emu | Coder emu vs ref | Coder device = emu |
+    | --- | ---: | ---: | ---: | ---: |
+    | BFP4 expert values only | 23 | 97.1% | 25 | 97.4% |
+    | all serving roundings | 19 | 98.1% | 29 | 98.3% |
+    | + BFP8 experts in layers 0-7, 24-31 | 21 | - | 17 | - |
+    | + BFP8 experts in all 48 layers | 5 | - | 6 | - |
+
+    - IQ3_S: the BFP4 expert values alone reproduce the gap. 14 of the device's 22 mismatches come back token for token.
+    - Coder: BFP4 experts reproduce the document record's first token exactly. The json one is a fragile prefill position: adding
+      the prefill FP8 SwiGLU moves the emulation toward the device.
+    - With BFP8 experts in every layer, both first tokens match the reference. Together with queue285, there is no sign of a
+      256-expert bug.
+  - **Options and their cost:** a BFP8 expert costs 614,400 B more per chip, and about 63 us per BFP8 layer per R = 5 round
+    (A3 study).
+    - Coder, all layers BFP8: +7.55 GB a chip. It fits (about the Q2_0 pack's footprint) and emulates to hard 6.
+    - IQ3_S, all layers BFP8: +15.1 GB a chip, about 38 GB. It does not fit without the host tier. 16 layers alone gave no gain.
+    - Either needs BFP8 routed-expert firmware in all three images. The A3 study estimated 300-400 lines; batch_mtp has 544 B
+      left, and the speed cost is about 3 ms a round.
 - Speed at 100% matches Q2_0, since the device experts are the same size. The Coder's prompt is 6-9% faster with half the
   experts.
 - The coder profile's 50% budget hits only 64% of picks on these code-review prompts; the Q2_0 pack at 50% hits 85%.

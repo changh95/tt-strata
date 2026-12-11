@@ -79,7 +79,7 @@ sys.path.insert(0, str(HERE.parent / "quant"))
 sys.path.insert(0, str(HERE.parent / "lab" / "convert"))
 import strata_tsv  # noqa: E402
 
-SWITCHES = ("kv", "res", "inj", "lofi", "experts", "dense", "act", "rtrlog")
+SWITCHES = ("kv", "res", "inj", "lofi", "experts", "dense", "act", "rtrlog", "pfswi")
 DECODE = ("kv", "res", "inj", "lofi", "experts", "dense", "act")
 KV_MODES = ("decode", "bm", "all")
 EOS = (248046, 248044)
@@ -427,12 +427,14 @@ def expert_bfp8(x, emu: Emu):
     return lofi5(x) if lofi else x
 
 
-def install_weights(checkpoint_class, ttq: Ttq | None, emu: Emu, expert8: dict | None = None):
+def install_weights(checkpoint_class, ttq: Ttq | None, emu: Emu, expert8: dict | None = None, n_real: int = N_EXPERTS):
     """Serve the emulated weights through `checkpoint_class` (`tensor`, `tensor_slice`, `tensor_rows`), on top of the pack's (pack_source.install
     first). Backbone names only; the MTP layer and the n-gram rows stay as they were. `expert8` {layer: experts}: those routed experts in BFP8
-    (`expert_bfp8`) instead of the .ttq's BFP4."""
+    (`expert_bfp8`) instead of the .ttq's BFP4. `n_real` < N_EXPERTS (an expert-pruned pack, Q-L B4): the .ttq holds experts 0..n_real-1; experts
+    n_real..N_EXPERTS-1 are served as zeros (the router keeps the pack's n_real rows, so they are never routed: see pack_source.install)."""
     import torch
     expert8 = expert8 or {}
+    zero_expert: dict[str, object] = {}
     orig = {k: getattr(checkpoint_class, k) for k in ("tensor", "tensor_slice", "tensor_rows")}
     cache: dict[str, object] = {}
     use_dense, use_experts = "dense" in emu.on, "experts" in emu.on
@@ -448,7 +450,10 @@ def install_weights(checkpoint_class, ttq: Ttq | None, emu: Emu, expert8: dict |
         if got is not None:
             return got
         if use_dense and fmt(name) in (FORMAT_BF16, FORMAT_BFP8, FORMAT_F32):
-            x = ttq.dense(name, tuple(self.metadata(name).shape))
+            shape = tuple(self.metadata(name).shape)
+            if name.endswith(".mlp.gate.weight") and tuple(ttq.records[name].shape) != shape:
+                shape = tuple(ttq.records[name].shape)                               # an expert-pruned pack's router: its own E rows
+            x = ttq.dense(name, shape)
         else:
             x = orig["tensor"](self, name)
         x = weight_transform(name, x, emu, fmt(name))
@@ -462,6 +467,13 @@ def install_weights(checkpoint_class, ttq: Ttq | None, emu: Emu, expert8: dict |
         return full(self, name).clone()
 
     def one_expert(self, name, layer, e):
+        if e >= n_real:                                                             # past an expert-pruned pack's E: never routed
+            z = zero_expert.get(name)
+            if z is None:
+                z = torch.zeros_like(ttq.expert(name, 0))
+                zero_expert.clear()
+                zero_expert[name] = z
+            return z
         if e in expert8.get(layer, ()):
             return expert_bfp8(orig["tensor_slice"](self, name, (slice(e, e + 1), slice(None), slice(None)))[0], emu)
         return ttq.expert(name, e)
@@ -553,6 +565,39 @@ _QSA_NEW = """        output = _lab_emu_attention(query, key, value, combined_ma
 """
 
 
+_MOE_SWI_OLD = """            current = F.silu(gate) * up
+            current = F.linear(current, expert.down)
+            current = current * routing.scores[token_index, top_k_position, None]
+"""
+_MOE_SWI_NEW = """            current = F.silu(gate) * up
+            current = _lab_emu_swi(current, routing.scores[token_index, top_k_position, None], token_index)
+            current = F.linear(current, expert.down)
+"""
+# `pfswi` (Q-L B4 attribution): the prefill image's routed SwiGLU in FP8-E4M3 (weight applied, x64 scale, layers >= 1;
+# qwen38_pf_moe.h fill_wt wt_scale 64, qwen38_pf_sfpu.h:319-332 out_fp8_e4m3, pf_run_moe_full_layer swi_fp8 = l >= 1). It applies to the
+# prompt positions only (the device prefilled them; generated positions come from the batch-MTP image). Set per (layer, item) in run().
+_PF_CTX = {"layer": 0, "plen": 0}
+
+
+def fp8_e4m3(v):
+    """Round to FP8-E4M3 (3 mantissa bits, exponents -6..8, subnormals at 2^-9), round half to even, saturating at 448."""
+    import torch
+    a = v.abs().clamp(max=448.0)
+    e = torch.floor(torch.log2(a.clamp(min=2.0 ** -9))).clamp(min=-6.0)
+    step = torch.pow(2.0, e - 3.0)
+    return torch.sign(v) * (torch.round(a / step) * step).clamp(max=448.0)
+
+
+def _pf_swi(x, w, token_index):
+    y = x * w
+    if _PF_CTX["layer"] >= 1:
+        m = token_index < _PF_CTX["plen"]
+        if bool(m.any()):
+            y = y.clone()
+            y[m] = fp8_e4m3(y[m] * 64.0) / 64.0
+    return y
+
+
 def text_patches(emu: Emu) -> list[tuple[str, str, str]]:
     """Source patches (ref_oracle.PATCHES form) that give the hooks a place: identity functions unless a switch is on."""
     p = [
@@ -567,6 +612,8 @@ def text_patches(emu: Emu) -> list[tuple[str, str, str]]:
     ]
     if "kv" in emu.on:
         p.append(("tt.qsa", _QSA_OLD, _QSA_NEW))
+    if "pfswi" in emu.on:
+        p.append(("tt.moe", _MOE_SWI_OLD, _MOE_SWI_NEW))
     return p
 
 
@@ -581,6 +628,8 @@ def install_hooks(emu: Emu, pkg: str) -> None:
     mods["tt.layer"]._lab_emu_res = bf16_rne if "res" in emu.on else ident
     mods["tt.layer"]._lab_emu_out = bf16_rne if "act" in emu.on else ident
     mods["tt.moe"]._lab_emu_rtrlog = bf16_rne if "rtrlog" in emu.on else ident
+    if "pfswi" in emu.on:
+        mods["tt.moe"]._lab_emu_swi = _pf_swi
     if "kv" in emu.on:
         mode = emu.kv_mode
         mods["tt.qsa"]._lab_emu_attention = lambda q, k, v, m, d, prev: attention(q, k, v, m, d, prev, mode)
@@ -637,7 +686,7 @@ def read_tsv(path: str) -> dict[str, dict[int, tuple[int, list[tuple[int, float]
 
 
 def run(checkpoint: str, items, out_tsv: str, work: str, emu: Emu, pack: tuple[str, str], ttq_path: str | None,
-        ref_tsv: str | None = None, save_every: int = 4, stop_after_layer: int | None = None, root=None,
+        ref_tsv: str | None = None, save_every: int = 4, stop_after_layer: int | None = None, root=None, prompt_lens: dict | None = None,
         log=lambda m: print(m, file=sys.stderr, flush=True)) -> dict:
     import torch
     import pack_source
@@ -650,10 +699,11 @@ def run(checkpoint: str, items, out_tsv: str, work: str, emu: Emu, pack: tuple[s
         raise ValueError(f"switches {sorted(emu.on)} need --ttq")
     ttq = Ttq(ttq_path) if ttq_path else None
     extra = text_patches(emu)
+    pack_e = pack_source.pack_experts(the_pack)                                       # 512, or 256 for the expert-pruned Coder (Q-L B4)
 
     def patch(ck):
-        pack_source.install(ck.Qwen38Checkpoint, None, the_pack, torch.float32)
-        install_weights(ck.Qwen38Checkpoint, ttq, emu, emu.expert8_sets())
+        pack_source.install(ck.Qwen38Checkpoint, None, the_pack, torch.float32, pad_experts_to=N_EXPERTS if pack_e < N_EXPERTS else None)
+        install_weights(ck.Qwen38Checkpoint, ttq, emu, emu.expert8_sets(), n_real=pack_e)
         install_hooks(emu, ref_oracle.PKG)
 
     saved = list(ref_oracle.PATCHES)
@@ -663,6 +713,8 @@ def run(checkpoint: str, items, out_tsv: str, work: str, emu: Emu, pack: tuple[s
     finally:
         ref_oracle.PATCHES[:] = saved
     cfg, model = oracle.config, mods["model"]
+    if pack_e < N_EXPERTS:
+        log(f"pack {pack[1]}: {pack_e} routed experts a layer: routing over the pack's {pack_e} router rows, experts {pack_e}..{N_EXPERTS - 1} served as zeros")
     torch.set_num_threads(len(os.sched_getaffinity(0)))
     layers = cfg.num_hidden_layers
     ids = [torch.tensor([i.ids], dtype=torch.long) for i in items]
@@ -685,6 +737,7 @@ def run(checkpoint: str, items, out_tsv: str, work: str, emu: Emu, pack: tuple[s
             t0 = time.monotonic()
             layer = oracle.layer(i)
             for k in range(len(items)):
+                _PF_CTX["layer"], _PF_CTX["plen"] = i, (prompt_lens or {}).get(items[k].name, 0)
                 h, state, aux = layer.forward(hs[k], input_ids=ids[k], position_embeddings=ropes[k], attention_mask=masks[k], state=None)
                 hs[k] = h
                 del state, aux
@@ -1042,6 +1095,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--experts-bfp8", default="", help="layers (e.g. 0-7,16-23) whose routed experts are BFP8 (expert_bfp8), not the .ttq's BFP4")
     r.add_argument("--experts-bfp8-hot", type=float, default=0.0, help="per layer, this fraction of the experts (most selected in --hot-counts) in BFP8")
     r.add_argument("--hot-counts", help="JSON from `lab_emu.py hot`")
+    r.add_argument("--prompt-streams", help="streams JSON whose prompt_token_ids give each item's prompt length (needed by pfswi)")
     r.add_argument("--expert-fidelity", default="auto", choices=("auto", "lofi", "hifi2"),
                    help="BFP8 experts at LoFi or HiFi2 regardless of the lofi switch (auto: follow it)")
     s = sub.add_parser("score")
@@ -1081,7 +1135,13 @@ def main(argv: list[str] | None = None) -> int:
         emu = Emu.parse(ns.emu, ns.kv_mode, ns.router_fmt, ns.shexp_fmt, ns.experts_bfp8, ns.experts_bfp8_hot, ns.hot_counts, ns.expert_fidelity)
         items = ref_a.load_items(ns.items, ns.limit, ns.max_tokens)
         print(f"{len(items)} items, {sum(len(i.ids) for i in items)} tokens; emulation {emu.label()}", file=sys.stderr)
-        meta = run(ns.checkpoint, items, ns.out, ns.work, emu, (ns.pack, ns.pack_tier), ns.ttq, ns.ref_tsv, ns.save_every, ns.stop_after_layer)
+        plens = None
+        if ns.prompt_streams:
+            plens = {s["prompt"]: len(s["prompt_token_ids"]) for s in json.loads(Path(ns.prompt_streams).read_text())["streams"]}
+        if "pfswi" in emu.on and not plens:
+            raise SystemExit("pfswi needs --prompt-streams")
+        meta = run(ns.checkpoint, items, ns.out, ns.work, emu, (ns.pack, ns.pack_tier), ns.ttq, ns.ref_tsv, ns.save_every, ns.stop_after_layer,
+                   prompt_lens=plens)
         print(json.dumps(meta, indent=1))
         return 0
     devices = []

@@ -1006,4 +1006,8 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
 - 2026-12-12, queue285: pf-check moe-full with the Coder's shape (E = 256, K = 10) passes on the sharded router and on the unsharded
   router at the Coder records' lengths (V = 2228, V = 85). The prefill MoE layer is not the cause of its first-token mismatches; the
   `lab_emu` attribution is next.
+- 2026-12-12, attribution (`tt/ref/lab_emu.py`, CPU): B4's Ref A' gap is precision, not a bug. BFP4 expert values alone reproduce
+  it: IQ3_S emulated hard 23 against 22 on the device, with device = emulation on 97-98% of rows for both packs. BFP8 experts in
+  all layers emulate to hard 5 (IQ3_S) / 6 (Coder). Cost: +15.1 / +7.55 GB a chip (IQ3_S does not fit without the host tier),
+  plus BFP8 expert firmware in three images. Details: `docs/tt/qwen-lab-results.md` §6.
 
