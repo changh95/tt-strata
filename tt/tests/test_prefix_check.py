@@ -1,4 +1,5 @@
 """tt/tools/prefix_check.py: the pure parts (prompt building, the gate's verdict) without a device."""
+import json
 import sys
 from pathlib import Path
 
@@ -74,3 +75,53 @@ def test_fillers_stay_in_the_vocabulary_for_every_case():
             assert all(0 <= t < 248320 for t in PC.filler(prompts, 16 * case + k, 300))
     with pytest.raises(ValueError):
         PC.filler(prompts, 100000, 10)
+
+
+def _sess_case(L, saved_tok, r3, reused):
+    return {"length": L, "saved": {"ok": True, "tokens": saved_tok, "bytes": 10, "ms": 1.0}, "r3": _req(r3, reused=reused)}
+
+
+def test_check_session():
+    saved = {"cases": [_sess_case(4096, 4100, [1, 2], 4100)]}
+    ok = {"cases": [{"length": 4096, "restored": {"ok": True, "tokens": 4100, "ms": 2.0}, "r3": _req([1, 2], reused=4100)}]}
+    assert PC.check_session(saved, ok)["pass"] is True
+    for bad in ({"tokens": 4100, "r3": ([1, 3], 4100)}, {"tokens": 4000, "r3": ([1, 2], 4100)}, {"tokens": 4100, "r3": ([1, 2], 0)},
+                {"tokens": 4100, "r3": ([1, 2], 4096)}):
+        doc = {"cases": [{"length": 4096, "restored": {"ok": True, "tokens": bad["tokens"], "ms": 2.0},
+                          "r3": _req(bad["r3"][0], reused=bad["r3"][1])}]}
+        assert PC.check_session(saved, doc)["pass"] is False
+    assert PC.check_session({"cases": []}, {"cases": []})["pass"] is False
+
+
+def test_session_phases_against_the_lab_fake(tmp_path):
+    """save then restore through the engine process with the fake library (prefix cache on): the tool's whole path."""
+    import subprocess
+    fake_lib = ROOT / "tt" / "tests" / "fake_strata_lab.c"
+    so = tmp_path / "libfake_strata_lab.so"
+    import shutil
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if cc is None:
+        pytest.skip("no C compiler")
+    subprocess.run([cc, "-shared", "-fPIC", "-O1", "-I", str(ROOT / "tt" / "lab" / "capi"), str(fake_lib), "-o", str(so), "-lpthread"],
+                   check=True)
+    engine = ROOT / "tt" / "engine" / "strata-tt-engine"
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"exe": str(engine), "cwd": str(ROOT), "env": {"FAKE_LAB_EOS_AFTER": "6"},
+                               "args": ["--backend", "lab", "--lab-lib", str(so), "--lab-model", str(tmp_path), "--context", "8192",
+                                        "--lab-prefix-slots", "-1"]}))
+    recs = tmp_path / "recs.jsonl"
+    with open(recs, "w") as f:
+        for k in range(3):
+            f.write(json.dumps({"prompt": f"p{k}", "prompt_token_ids": [100 + k + i for i in range(30)]}) + "\n")
+    (tmp_path / "sess").mkdir()
+    r = subprocess.run([sys.executable, str(ROOT / "tt" / "tools" / "prefix_check.py"), "save", "--config", str(cfg), "--prompts", str(recs),
+                        "--lens", "64,128", "--suffix", "20", "--gen", "8", "--session-dir", str(tmp_path / "sess"),
+                        "--out", str(tmp_path / "save.json")], capture_output=True, text=True, timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    saved = json.loads((tmp_path / "save.json").read_text())
+    assert all(c["saved"]["ok"] for c in saved["cases"]) and len(list((tmp_path / "sess").glob("*.q38pfx"))) == 2
+    r = subprocess.run([sys.executable, str(ROOT / "tt" / "tools" / "prefix_check.py"), "restore", "--config", str(cfg), "--prompts",
+                        str(recs), "--saved", str(tmp_path / "save.json"), "--out", str(tmp_path / "restore.json")],
+                       capture_output=True, text=True, timeout=120)
+    doc = json.loads((tmp_path / "restore.json").read_text())
+    assert all(c["restored"]["ok"] for c in doc["cases"]), r.stdout + r.stderr

@@ -141,6 +141,8 @@ def build_parser() -> argparse.ArgumentParser:
                           "--lab-prefix-slots -1 or 1..48)")
     lab.add_argument("--lab-prefix-spill-min", type=int, default=None, metavar="TOKENS",
                      help="Q-L C2-1: evicted entries shorter than this are not kept in RAM (default 2048)")
+    lab.add_argument("--session-min-free-mib", type=int, default=None, metavar="MIB",
+                     help="Q-L C2-3: a SAVE keeps this much of the disk free (default 4096; 0 = no check)")
     lab.add_argument("--lab-prefix-ssd-mib", type=int, default=None, metavar="MIB",
                      help="Q-L C2-2: entries the RAM tier lets go go to SSD files, up to MIB MiB (0 = off; needs --lab-prefix-ram-mib)")
     lab.add_argument("--lab-prefix-ssd-dir", default=None, metavar="DIR",

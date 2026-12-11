@@ -892,3 +892,46 @@ def test_lab_streams_concurrent_waves_give_the_solo_streams(fake_lib, tmp_path):
     assert [s["device_token_ids"] for s in b["streams"]] == [s["device_token_ids"] for s in a["streams"]]
     assert [s["finish"] for s in b["streams"]] == [s["finish"] for s in a["streams"]] == ["stop"] * 5
     assert LS.waves(5, 2) == [[0, 1], [2, 3], [4]] and LS.concurrent_args(["--batch", "4", "-x", "--lab-users=3"], 2) == ["-x", "--batch", "2"]
+
+
+# ---- Q-L C2-3: session files through the protocol (SAVE / RESTORE <path>) --------------------------------------------------------
+def test_save_and_restore_answer_as_the_server_expects(fake_lib, tmp_path):
+    p = engine(fake_lib, tmp_path, "--lab-prefix-slots", "-1", env={"FAKE_LAB_EOS_AFTER": "5"})
+    try:
+        assert read_until(p, ("READY",))[-1] == "READY 8192 stop"
+        p.stdin.write("SAVE " + str(tmp_path / "early.bin") + "\n"); p.stdin.flush()
+        assert read_until(p, ("SAVED", "SERR", "FATAL"))[-1].startswith("SERR invalid 0 ")          # nothing to save yet
+        p.stdin.write("GEN 20 1,2,3\n"); p.stdin.flush()
+        assert read_until(p, ("DONE", "ERR"))[-1].startswith("DONE ")
+        f = tmp_path / "s.bin"
+        p.stdin.write(f"SAVE {f}\n"); p.stdin.flush()
+        saved = read_until(p, ("SAVED", "SERR", "FATAL"))[-1].split()
+        assert saved[0] == "SAVED" and int(saved[1]) > 0 and int(saved[2]) == f.stat().st_size and float(saved[3]) >= 0
+        p.stdin.write(f"RESTORE {f}\n"); p.stdin.flush()
+        restored = read_until(p, ("RESTORED", "SERR", "FATAL"))[-1].split()
+        assert restored[0] == "RESTORED" and restored[1] == saved[1]
+        p.stdin.write(f"RESTORE {tmp_path / 'missing.bin'}\n"); p.stdin.flush()
+        assert read_until(p, ("RESTORED", "SERR", "FATAL"))[-1].startswith("SERR io 0 ")
+        (tmp_path / "junk.bin").write_bytes(b"not a session")
+        p.stdin.write(f"RESTORE {tmp_path / 'junk.bin'}\n"); p.stdin.flush()
+        assert read_until(p, ("RESTORED", "SERR", "FATAL"))[-1].startswith("SERR invalid 0 ")
+        p.stdin.write("GEN 20 1,2,3\n"); p.stdin.flush()                                            # still serving
+        assert read_until(p, ("DONE", "ERR"))[-1].startswith("DONE ")
+        p.stdin.write("QUIT\n"); p.stdin.flush()
+        assert p.wait(timeout=30) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+
+
+def test_save_without_the_prefix_cache_is_refused(fake_lib, tmp_path):
+    p = engine(fake_lib, tmp_path)
+    try:
+        read_until(p, ("READY",))
+        p.stdin.write(f"SAVE {tmp_path / 's.bin'}\n"); p.stdin.flush()
+        assert read_until(p, ("SAVED", "SERR", "FATAL"))[-1].startswith("SERR invalid 0 ")
+        p.stdin.write("QUIT\n"); p.stdin.flush()
+        assert p.wait(timeout=30) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()

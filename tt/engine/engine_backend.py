@@ -104,3 +104,12 @@ class MultiBackend(Backend, Protocol):
         """One scheduling round on the main thread: ends cancelled requests, admits queued ones into free slots, runs one round of
         every active slot and reports what happened through on_event, in order. Waits up to wait_ms when there is nothing to do.
         Returns (active, queued) after the round. Any exception: the device state is unknown."""
+
+
+class SessionError(Exception):
+    """A SAVE / RESTORE the library refused or failed while the engine stays usable: Strata's `SERR <kind> <published> <why>`."""
+
+    def __init__(self, kind: str, message: str, published: bool = False):
+        super().__init__(message)
+        self.kind = kind if kind in ("invalid", "storage", "memory", "io") else "io"
+        self.published = published

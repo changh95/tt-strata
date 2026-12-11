@@ -28,7 +28,7 @@ import time
 import traceback
 from typing import Callable, TextIO
 
-from engine_backend import Backend, GenRequest, GenResult, Sampling, StepEvent
+from engine_backend import Backend, GenRequest, GenResult, Sampling, SessionError, StepEvent
 
 ENGINE_VERSION = "0.1.59"          # the protocol generation we speak (ADR-002); the build id goes to stderr and `INFO build=`
 HEARTBEAT_S = float(os.environ.get("TT_ENGINE_HEARTBEAT_S", "20"))
@@ -395,12 +395,36 @@ class Engine:
 
     # ---- commands between requests that this engine does not support
     def _control(self, line: str) -> None:
-        head = line.split(None, 1)[0]
+        head, _, rest = line.partition(" ")
+        head = head.strip()
+        if head in ("SAVE", "RESTORE") and not self.multi and hasattr(self.backend, "save_session"):
+            self._session(head, rest.strip())
+            return
         if head == "VRAM":                                        # the server raises ValueError on ERR (serve/server.py:1628): a 400, the engine stays
             self.writer.send("ERR VRAM: this engine has no elastic expert cache")
         else:                                                     # SAVE / RESTORE: a bare ERR would make the server end the engine (serve/server.py:3093-3097)
-            self.writer.send(f"SERR invalid 0 {head}: session files are not supported by this engine yet (M3)")
+            self.writer.send(f"SERR invalid 0 {head}: session files are not supported by this engine "
+                             f"{'with several users' if self.multi else 'backend'}")
         self.log(f"refused {line[:80]!r}")
+
+    def _session(self, head: str, path: str) -> None:
+        """Q-L C2-3: `SAVE <path>` / `RESTORE <path>` (serve/server.py _session_file): SAVED|RESTORED <tokens> <bytes> <ms>, or
+        `SERR <kind> <published> <why>` when the engine stays in step, or FATAL and the engine ends when the device state is unknown."""
+        if not path or any(c in path for c in "\r\n\0"):
+            self.writer.send(f"SERR invalid 0 {head}: no path")
+            return
+        try:
+            r = (self.backend.save_session if head == "SAVE" else self.backend.restore_session)(path)
+        except SessionError as e:
+            self.log(f"{head} {path}: refused ({e.kind}): {e}")
+            self.writer.send(f"SERR {e.kind} {1 if e.published else 0} {str(e)[:300]}")
+            return
+        except BaseException as e:                                # noqa: BLE001 - the device state is unknown
+            traceback.print_exc(file=sys.stderr)
+            self.writer.send(f"FATAL {head}: {type(e).__name__}: {str(e)[:200]}")
+            raise _Fatal() from e
+        self.log(f"{head} {path}: {r['tokens']} tokens, {r['bytes']} bytes, {r['ms']:.0f} ms")
+        self.writer.send(f"{'SAVED' if head == 'SAVE' else 'RESTORED'} {int(r['tokens'])} {int(r['bytes'])} {float(r['ms']):.1f}")
 
     # ---- several requests at once (READY ... multi=N; the server's multi/rid dialect, docs/tt/protocol.md section 10)
     def _send_rid(self, r: "_Req", line: str) -> None:

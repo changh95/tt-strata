@@ -198,11 +198,13 @@ class UnifiedEngine {
         ppl_ = PrefixPoolLayout{md_.pool.pool_gdn_state, md_.pool.pool_gdn_conv, md_.pool.pool_qsa_tail, md_.pool.pool_ple_hist,
                                 md_.pool.pool_hres, md_.pool.pool_kv_pages, md_.pool.pool_ik_pages, md_.pool.gdn_layer_cnt,
                                 md_.pool.qsa_layer_cnt, md_.pool.kv_blk_bytes};
-        if (opts.prefix_ssd_bytes > 0u && ptier_.enabled()) { // tt-strata Q-L C2-2: the SSD tier under the RAM tier
+        {
             std::error_code ec;
             const auto ttq_bytes = std::filesystem::file_size(std::filesystem::path(opts.model_dir) / "model-bfp4e-bfp8d-mtp.ttq", ec);
             prefix_model_id_ = std::filesystem::path(opts.model_dir).filename().string() + "|" + std::to_string(ec ? 0u : ttq_bytes) +
                                "|mtp" + std::to_string(opts.mtp_k > 0u ? 1 : 0);
+        }
+        if (opts.prefix_ssd_bytes > 0u && ptier_.enabled()) { // tt-strata Q-L C2-2: the SSD tier under the RAM tier
             pssd_.init(opts.prefix_ssd_dir, opts.prefix_ssd_bytes, prefix_file_fingerprint(ppl_, rt_.num_chips(), prefix_model_id_));
             ptier_.overflow = [this](PrefixHostTier::HEntry &&h) {
                 const size_t n = h.tokens.size();
@@ -305,6 +307,57 @@ class UnifiedEngine {
     PrefixHostTier::Stats prefix_host_stats() const { return ptier_.stats(); } // tt-strata Q-L C2-1
     uint64_t prefix_host_capacity() const { return ptier_.capacity(); }
     PrefixSsdTier::Stats prefix_ssd_stats() const { return pssd_.stats(); } // tt-strata Q-L C2-2
+    uint64_t prefix_file_fp() const { return prefix_file_fingerprint(ppl_, rt_.num_chips(), prefix_model_id_); }
+    // tt-strata Q-L C2-3 (SAVE): the conversation the engine holds, the newest GDDR6 prefix entry, copied out (the cache is unchanged).
+    // False when the prefix cache is off or empty.
+    // With conv (the last request's prompt and the tokens its client got), the longest entry that is a prefix of it: the state the
+    // client's next turn can continue (an MTP round may have run past the reply's end); else, or when none is, the newest entry.
+    bool export_newest_prefix(PrefixHostTier::HEntry &h, const std::vector<int32_t> *conv = nullptr) {
+        if (!pcache_.enabled()) return false;
+        int i = -1;
+        if (conv != nullptr && !conv->empty()) {
+            size_t m = 0u;
+            i = pcache_.peek_longest_prefix(*conv, {}, "", m, true);
+        }
+        if (i < 0) i = pcache_.newest_entry();
+        if (i < 0) return false;
+        const auto &e = pcache_.entry(size_t(i));
+        h = PrefixHostTier::HEntry{};
+        h.tokens = e.tokens;
+        h.media_keys = e.media_keys;
+        h.cache_key = e.cache_key;
+        h.ple_prev[0] = e.ple_prev[0];
+        h.ple_prev[1] = e.ple_prev[1];
+        h.has_hres = e.has_hres;
+        h.n_pages = uint32_t(e.kv_pages.size());
+        const uint64_t per_chip = ppl_.snap_bytes() + uint64_t(h.n_pages) * ppl_.page_bytes();
+        h.chip_blob.assign(rt_.num_chips(), std::vector<uint8_t>(per_chip));
+        PrefixIo io{rt_};
+        for (size_t c = 0u; c < rt_.num_chips(); ++c) // serial: a save is rare and not on a request's path
+            prefix_pool_copy(io, c, ppl_, uint32_t(i), e.kv_pages.data(), e.kv_pages.size(), h.chip_blob[c].data(), true);
+        h.bytes = per_chip * rt_.num_chips();
+        return true;
+    }
+    // tt-strata Q-L C2-3 (RESTORE): puts h into the GDDR6 prefix cache (a slot and pages prepare_save plans; its own evictions spill
+    // first), so the next request that continues it restores it. False when the prefix cache is off or has no room.
+    bool import_prefix(const PrefixHostTier::HEntry &h) {
+        if (!pcache_.enabled() || h.chip_blob.size() != rt_.num_chips()) return false;
+        const auto sp = pcache_.prepare_save(h.tokens, h.tokens.size(), h.media_keys, h.cache_key, h.ple_prev, h.has_hres);
+        drain_prefix_spills();
+        if (sp.slot < 0) {
+            size_t m = 0u; // already there: the same prefix is cached
+            const int ex = pcache_.peek_longest_prefix(h.tokens, h.media_keys, h.cache_key, m, true);
+            return ex >= 0 && m == h.tokens.size();
+        }
+        PrefixIo io{rt_};
+        try {
+            ptier_.write_back(io, rt_.num_chips(), ppl_, uint32_t(sp.slot), sp.page_ids, sp.kv_start_page, h);
+        } catch (...) {
+            pcache_.abort_save(sp.slot);
+            throw;
+        }
+        return true;
+    }
     uint64_t prefix_ssd_capacity() const { return pssd_.capacity(); }
     // The prompt tokens a request would reuse: the GDDR6 match, or a RAM entry that the admission would write back (Strata's RESUME).
     size_t plan_prefix(const std::vector<int32_t> &tokens, const std::string &key) const {

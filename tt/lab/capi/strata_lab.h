@@ -46,6 +46,8 @@ enum strata_lab_rc {
     STRATA_LAB_EFATAL = 2,   // the device or the runtime failed: close and exit
     STRATA_LAB_EABORTED = 3, // strata_lab_abort() ended strata_lab_open() early: nothing to close
     STRATA_LAB_ESTATE = 4,   // a call out of order (decode without a prefill, a second open, ...): a bug in the caller
+    STRATA_LAB_ESTORAGE = 5, // API version 3, session files: the disk has no room (or less than the free space asked to keep)
+    STRATA_LAB_EIO = 6,      // API version 3, session files: another I/O failure (the engine is still usable)
 };
 
 enum strata_lab_finish {
@@ -265,6 +267,20 @@ typedef struct strata_lab_prefix_stats {
 } strata_lab_prefix_stats;
 
 STRATA_LAB_EXPORT int strata_lab_get_prefix_stats(const strata_lab *e, strata_lab_prefix_stats *out);
+
+// ---- API version 3 (Q-L C2-3): session files (Strata's SAVE / RESTORE), one-user engines between requests --------------------------
+
+// Writes the conversation the engine holds (the prefix cache's newest entry: the last request's prompt and reply, or its prompt) to
+// path: first to path.tmp-<pid>, then renamed over path (*published_out = 1 once path is the new file). Refuses (ESTORAGE) when the
+// directory's filesystem has less than the file plus min_free_bytes free. EINVAL: nothing to save (prefix cache off or empty) or a
+// bad path; EIO: a write, flush or rename failed; ESTATE: a request in progress or a several-user engine.
+STRATA_LAB_EXPORT int strata_lab_save_session(strata_lab *e, const char *path, uint64_t min_free_bytes, uint32_t *tokens_out,
+                                              uint64_t *bytes_out, double *ms_out, int *published_out, char *err, size_t err_len);
+// Reads a file save_session wrote (this model and layout only: EINVAL otherwise) into the prefix cache, so the next request that
+// continues the conversation restores it. EIO: the file cannot be read; EINVAL: not a session file of this model, or no room;
+// EFATAL: the device write failed.
+STRATA_LAB_EXPORT int strata_lab_restore_session(strata_lab *e, const char *path, uint32_t *tokens_out, uint64_t *bytes_out,
+                                                 double *ms_out, char *err, size_t err_len);
 
 // Frees the device (tt-lab's shutdown: holds the cores, clears the clock ceiling). Safe on a NULL engine.
 STRATA_LAB_EXPORT int strata_lab_close(strata_lab *e, char *err, size_t err_len);

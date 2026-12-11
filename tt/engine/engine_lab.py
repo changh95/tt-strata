@@ -26,7 +26,7 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from engine_backend import GenRequest, GenResult, Hooks, Sampling, StepEvent
+from engine_backend import GenRequest, GenResult, Hooks, Sampling, SessionError, StepEvent
 
 HERE = Path(__file__).resolve().parent
 LIB_ENV = "STRATA_LAB_LIB"
@@ -41,6 +41,8 @@ EOS_IDS = (248046, 248044)            # <|im_end|>, <|endoftext|> (tt-lab src/qw
 POLL_MS = 100                         # should_stop at least this often during decode
 
 OK, EINVAL, EFATAL, EABORTED, ESTATE = 0, 1, 2, 3, 4
+ESTORAGE, EIO = 5, 6                  # API version 3: session files (Q-L C2-3)
+SESSION_MIN_FREE_MIB = 4096           # a save keeps this much of the disk free (Strata's --session-min-free-mib default)
 FINISH = {0: "length", 1: "stop", 2: "cancel"}
 EV_ADMIT, EV_PROGRESS, EV_TOKEN, EV_DONE = 0, 1, 2, 3   # strata_lab.h enum strata_lab_event_kind
 EV_KIND = {EV_ADMIT: "admit", EV_PROGRESS: "progress", EV_TOKEN: "token", EV_DONE: "done"}
@@ -245,6 +247,14 @@ class CApi:
         if api >= 3:
             lib.strata_lab_get_prefix_stats.restype = ctypes.c_int
             lib.strata_lab_get_prefix_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(PrefixStats)]
+            lib.strata_lab_save_session.restype = ctypes.c_int
+            lib.strata_lab_save_session.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint32),
+                                                    ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_double),
+                                                    ctypes.POINTER(ctypes.c_int), ctypes.c_char_p, ctypes.c_size_t]
+            lib.strata_lab_restore_session.restype = ctypes.c_int
+            lib.strata_lab_restore_session.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.POINTER(ctypes.c_uint32),
+                                                       ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_double), ctypes.c_char_p,
+                                                       ctypes.c_size_t]
         self.lib = lib
         self.version = lib.strata_lab_version().decode("utf-8", "replace")
         # a submitted request's arrays, kept until its DONE event (the header does not say that submit copies them)
@@ -275,6 +285,39 @@ class CApi:
 
     def abort(self) -> None:
         self.lib.strata_lab_abort()
+
+    # ---- session files (API version 3, Q-L C2-3)
+    @staticmethod
+    def _session_rc(rc: int, err, what: str, published: bool) -> None:
+        if rc == OK:
+            return
+        msg = f"{what}: {err.value.decode('utf-8', 'replace')}"
+        if rc in (EINVAL, ESTATE):
+            raise SessionError("invalid", msg, published)
+        if rc == ESTORAGE:
+            raise SessionError("storage", msg, published)
+        if rc == EIO:
+            raise SessionError("io", msg, published)
+        raise LabError(f"{msg} (strata_lab rc {rc})")   # EFATAL: the device state is unknown
+
+    def save_session(self, h: int, path: str, min_free_bytes: int) -> dict:
+        if self.api < 3:
+            raise SessionError("invalid", f"the library speaks C API version {self.api}; session files need version 3")
+        tok, nbytes, ms, pub = ctypes.c_uint32(), ctypes.c_uint64(), ctypes.c_double(), ctypes.c_int()
+        err = ctypes.create_string_buffer(ERR_LEN)
+        rc = self.lib.strata_lab_save_session(h, path.encode(), min_free_bytes, ctypes.byref(tok), ctypes.byref(nbytes), ctypes.byref(ms),
+                                              ctypes.byref(pub), err, ERR_LEN)
+        self._session_rc(rc, err, "SAVE", bool(pub.value))
+        return {"tokens": int(tok.value), "bytes": int(nbytes.value), "ms": float(ms.value)}
+
+    def restore_session(self, h: int, path: str) -> dict:
+        if self.api < 3:
+            raise SessionError("invalid", f"the library speaks C API version {self.api}; session files need version 3")
+        tok, nbytes, ms = ctypes.c_uint32(), ctypes.c_uint64(), ctypes.c_double()
+        err = ctypes.create_string_buffer(ERR_LEN)
+        rc = self.lib.strata_lab_restore_session(h, path.encode(), ctypes.byref(tok), ctypes.byref(nbytes), ctypes.byref(ms), err, ERR_LEN)
+        self._session_rc(rc, err, "RESTORE", False)
+        return {"tokens": int(tok.value), "bytes": int(nbytes.value), "ms": float(ms.value)}
 
     def prefix_stats(self, h: int) -> dict | None:
         """The prefix cache's GDDR6 and host-RAM figures (API version 3), else None."""
@@ -476,6 +519,8 @@ class LabBackend:
         if self.prefix_ssd_mib and not self.prefix_ssd_dir:
             import paths
             self.prefix_ssd_dir = str(paths.DATA / "prefix-cache")
+        self.session_min_free_mib = int(getattr(ns, "session_min_free_mib", None) if getattr(ns, "session_min_free_mib", None) is not None
+                                        else SESSION_MIN_FREE_MIB)
         self.prefix_on = False
         self._replay_rid = REPLAY_RID0
         self.lib_path = Path(getattr(ns, "lab_lib", None) or os.environ.get(LIB_ENV) or LIB_DEFAULT)
@@ -622,6 +667,25 @@ class LabBackend:
         finish = FINISH.get(out.finish, "length")
         return GenResult(finish, stop_token=int(out.stop_token) if finish == "stop" else None, reused=reused,
                          drafts_accepted=int(out.drafts_accepted), drafts_offered=int(out.drafts_offered))
+
+    # ---- session files (Strata's SAVE / RESTORE <path>; Q-L C2-3): a one-user engine with the prefix cache, between requests
+    def _session_ready(self) -> None:
+        if self.h is None or self.api is None:
+            raise SessionError("invalid", "the lab engine is not open")
+        if self.users > 1:
+            raise SessionError("invalid", "session files are for a one-user engine (the server sends them only then)")
+        if not self.prefix_on:
+            raise SessionError("invalid", "session files need the prefix cache (--lab-prefix-slots -1 or 1..48)")
+
+    def save_session(self, path: str) -> dict:
+        self._session_ready()
+        return self.api.save_session(self.h, path, self.session_min_free_mib << 20)
+
+    def restore_session(self, path: str) -> dict:
+        self._session_ready()
+        if not os.path.isfile(path):
+            raise SessionError("io", f"RESTORE: no file {path}")
+        return self.api.restore_session(self.h, path)
 
     # ---- several users (engine_backend.MultiBackend; Q-L C1, C API version 2)
     def submit(self, rid: int, req: GenRequest) -> None:

@@ -242,6 +242,45 @@ int strata_lab_get_prefix_stats(const strata_lab *e, strata_lab_prefix_stats *ou
     return STRATA_LAB_OK;
 }
 
+/* API version 3 (Q-L C2-3): a session file holds the magic word and the one-user history (the fake's whole conversation state). */
+int strata_lab_save_session(strata_lab *e, const char *path, uint64_t min_free, uint32_t *tok, uint64_t *bytes, double *ms, int *pub,
+                            char *err, size_t n) {
+    (void)min_free;
+    if (pub) *pub = 0;
+    if (!e || !path || !*path) return fail(STRATA_LAB_EINVAL, err, n, "engine or path missing");
+    if (e->info.users > 1u || e->active) return fail(STRATA_LAB_ESTATE, err, n, "one-user engines between requests");
+    if (!e->prefix_on || e->n_hist == 0u) return fail(STRATA_LAB_EINVAL, err, n, "no conversation to save");
+    FILE *f = fopen(path, "wb");
+    if (!f) return fail(STRATA_LAB_EIO, err, n, "cannot write the file");
+    const uint32_t magic = 0x51333850u;
+    fwrite(&magic, 4, 1, f);
+    fwrite(&e->n_hist, 4, 1, f);
+    fwrite(e->hist, 4, e->n_hist, f);
+    fclose(f);
+    if (pub) *pub = 1;
+    if (tok) *tok = e->n_hist;
+    if (bytes) *bytes = 8u + 4u * (uint64_t)e->n_hist;
+    if (ms) *ms = 1.5;
+    return STRATA_LAB_OK;
+}
+
+int strata_lab_restore_session(strata_lab *e, const char *path, uint32_t *tok, uint64_t *bytes, double *ms, char *err, size_t n) {
+    if (!e || !path || !*path) return fail(STRATA_LAB_EINVAL, err, n, "engine or path missing");
+    if (e->info.users > 1u || e->active) return fail(STRATA_LAB_ESTATE, err, n, "one-user engines between requests");
+    FILE *f = fopen(path, "rb");
+    if (!f) return fail(STRATA_LAB_EIO, err, n, "cannot read the file");
+    uint32_t magic = 0u, cnt = 0u;
+    const int ok = fread(&magic, 4, 1, f) == 1 && magic == 0x51333850u && fread(&cnt, 4, 1, f) == 1 && cnt <= 300000u &&
+                   fread(e->hist, 4, cnt, f) == cnt;
+    fclose(f);
+    if (!ok) return fail(STRATA_LAB_EINVAL, err, n, "not a session file of this model");
+    e->n_hist = cnt;
+    if (tok) *tok = cnt;
+    if (bytes) *bytes = 8u + 4u * (uint64_t)cnt;
+    if (ms) *ms = 2.5;
+    return STRATA_LAB_OK;
+}
+
 int strata_lab_reset(strata_lab *e, char *err, size_t n) {
     if (!e) return fail(STRATA_LAB_EINVAL, err, n, "engine is NULL");
     e->active = e->prefilled = 0;

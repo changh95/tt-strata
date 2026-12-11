@@ -6,6 +6,10 @@
 
 #include "qwen38_engine.h"
 
+#include <fcntl.h>
+#include <sys/statvfs.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -114,6 +118,8 @@ struct strata_lab {
     strata_lab_stream::State stream{}; // the slot's tokens already looked at, and handed on
     strata_lab_result res{};  // the request's numbers so far
     uint64_t next_req_id = 1u;
+    std::vector<int32_t> last_conv; // Q-L C2-3: the last one-user request's prompt and the tokens its client got (SAVE's choice)
+    std::vector<int32_t> cur_prompt;
     // API version 2: the driving thread's slots; the queue, the live rids and the cancels are shared with submit/cancel (mu)
     std::vector<SlotReq> sreq;
     std::mutex mu;
@@ -420,6 +426,7 @@ int strata_lab_prefill(strata_lab *e, const int32_t *ids, uint32_t n_ids, uint32
         return fatal_error(e, err, err_len, "reset before prefill", nullptr);
     }
     q38srv::ParsedRequest req = make_request(e, std::vector<int32_t>(ids, ids + n_ids), max_new, sp, std::string());
+    e->cur_prompt.assign(ids, ids + n_ids);
 
     e->max_new = max_new;
     e->res = strata_lab_result{};
@@ -481,6 +488,7 @@ int strata_lab_decode(strata_lab *e, const int32_t *stop_ids, uint32_t n_stop, s
         for (;;) {
             const strata_lab_stream::End end = strata_lab_stream::pass_tokens(
                 s.gen_tokens, e->stream, stops, e->max_new, r.stop_token, [&](int32_t tok) {
+                    e->cur_prompt.push_back(tok);
                     if (on_token != nullptr) on_token(user, tok);
                 });
             r.generated = e->stream.generated;
@@ -503,6 +511,9 @@ int strata_lab_decode(strata_lab *e, const int32_t *stop_ids, uint32_t n_stop, s
         r.drafts_accepted = s.drafts_accepted;
         r.reused = uint32_t(s.cached_prefix_tokens);
         r.decode_ms = ms_since(t0);
+        if (r.finish == STRATA_LAB_FINISH_STOP && r.stop_token >= 0) e->cur_prompt.push_back(r.stop_token);
+        e->last_conv.swap(e->cur_prompt); // the conversation the client holds now (the server counts the stop token)
+        e->cur_prompt.clear();
         // save only with the cache on: tt-lab's release_slot would switch from the prefill image first even with it off
         drop_request(e, r.finish != STRATA_LAB_FINISH_CANCEL && e->eng.prefix_cache().enabled());
     } catch (const std::exception &x) {
@@ -863,6 +874,87 @@ int strata_lab_get_prefix_stats(const strata_lab *e, strata_lab_prefix_stats *ou
     r.ssd_store_ms = ds.store_ms;
     r.ssd_load_ms = ds.load_ms;
     *out = r;
+    return STRATA_LAB_OK;
+}
+
+int strata_lab_save_session(strata_lab *e, const char *path, uint64_t min_free_bytes, uint32_t *tokens_out, uint64_t *bytes_out,
+                            double *ms_out, int *published_out, char *err, size_t err_len) {
+    if (published_out) *published_out = 0;
+    if (e == nullptr || path == nullptr || *path == '\0') return fail(STRATA_LAB_EINVAL, err, err_len, "engine or path missing");
+    if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
+    if (e->users != 1u || e->mode.load() == kModeMulti || e->active)
+        return fail(STRATA_LAB_ESTATE, err, err_len, "session files are for a one-user engine between requests");
+    const auto t0 = Clock::now();
+    q38srv::PrefixHostTier::HEntry h{};
+    try {
+        if (!e->eng.export_newest_prefix(h, &e->last_conv))
+            return fail(STRATA_LAB_EINVAL, err, err_len, "no conversation to save (the prefix cache is off or empty)");
+    } catch (const std::exception &x) {
+        return fatal_error(e, err, err_len, "save: reading the prefix cache", &x);
+    }
+    const std::filesystem::path p(path);
+    const std::filesystem::path dir = p.has_parent_path() ? p.parent_path() : std::filesystem::path(".");
+    struct statvfs vs{};
+    if (::statvfs(dir.c_str(), &vs) != 0) return fail(STRATA_LAB_EIO, err, err_len, "save: cannot stat " + dir.string());
+    const uint64_t avail = uint64_t(vs.f_bavail) * uint64_t(vs.f_frsize);
+    const uint64_t need = h.bytes + (64ull << 20) + min_free_bytes;
+    if (avail < need)
+        return fail(STRATA_LAB_ESTORAGE, err, err_len,
+                    "save: " + std::to_string(avail >> 20) + " MiB free, the file needs " + std::to_string((h.bytes >> 20) + 64u) +
+                        " MiB plus " + std::to_string(min_free_bytes >> 20) + " MiB kept free");
+    const std::string tmp = std::string(path) + ".tmp-" + std::to_string(::getpid());
+    uint64_t bytes = 0u;
+    try {
+        bytes = q38srv::write_prefix_file(tmp, e->eng.prefix_file_fp(), h);
+    } catch (const std::exception &x) {
+        ::unlink(tmp.c_str());
+        const bool full = std::strstr(x.what(), "No space left") != nullptr;
+        return fail(full ? STRATA_LAB_ESTORAGE : STRATA_LAB_EIO, err, err_len, std::string("save: ") + x.what());
+    }
+    if (::rename(tmp.c_str(), path) != 0) {
+        const std::string why = std::strerror(errno);
+        ::unlink(tmp.c_str());
+        return fail(STRATA_LAB_EIO, err, err_len, "save: rename: " + why);
+    }
+    if (published_out) *published_out = 1;
+    const int dfd = ::open(dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    const bool synced = dfd >= 0 && ::fsync(dfd) == 0;
+    if (dfd >= 0) ::close(dfd);
+    if (!synced) return fail(STRATA_LAB_EIO, err, err_len, "save: the folder flush failed (the new file is in place)");
+    if (tokens_out) *tokens_out = uint32_t(h.tokens.size());
+    if (bytes_out) *bytes_out = bytes;
+    if (ms_out) *ms_out = ms_since(t0);
+    return STRATA_LAB_OK;
+}
+
+int strata_lab_restore_session(strata_lab *e, const char *path, uint32_t *tokens_out, uint64_t *bytes_out, double *ms_out, char *err,
+                               size_t err_len) {
+    if (e == nullptr || path == nullptr || *path == '\0') return fail(STRATA_LAB_EINVAL, err, err_len, "engine or path missing");
+    if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
+    if (e->users != 1u || e->mode.load() == kModeMulti || e->active)
+        return fail(STRATA_LAB_ESTATE, err, err_len, "session files are for a one-user engine between requests");
+    const auto t0 = Clock::now();
+    q38srv::PrefixHostTier::HEntry h{};
+    uint64_t bytes = 0u;
+    try {
+        h = q38srv::read_prefix_file(path, e->eng.prefix_file_fp(), false, &bytes);
+    } catch (const std::bad_alloc &) {
+        return fail(STRATA_LAB_EIO, err, err_len, "restore: not enough memory to read the file");
+    } catch (const std::exception &x) {
+        const std::string w = x.what();
+        const bool foreign = w.find("fingerprint") != std::string::npos || w.find("not a prefix file") != std::string::npos ||
+                             w.find("out of range") != std::string::npos;
+        return fail(foreign ? STRATA_LAB_EINVAL : STRATA_LAB_EIO, err, err_len, "restore: " + w);
+    }
+    try {
+        if (!e->eng.import_prefix(h))
+            return fail(STRATA_LAB_EINVAL, err, err_len, "restore: the prefix cache is off or has no room for the session");
+    } catch (const std::exception &x) {
+        return fatal_error(e, err, err_len, "restore: writing the prefix cache", &x);
+    }
+    if (tokens_out) *tokens_out = uint32_t(h.tokens.size());
+    if (bytes_out) *bytes_out = bytes;
+    if (ms_out) *ms_out = ms_since(t0);
     return STRATA_LAB_OK;
 }
 

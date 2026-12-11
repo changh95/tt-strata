@@ -17,12 +17,20 @@ Checks (cold writes them into its --out, and exits 1 if one fails):
 - conversation (R3): reported, not gated - the reply's KV came from decode rounds in the warm run and from the prefill in the cold one,
   so the two differ by rounding; the number of equal leading tokens and the reuse are recorded.
 TTFT (time to the first T line) of each request is recorded. Run it with nothing else on the chips, under tt/tools/thermal_log.py.
+
+Session files (Q-L C2-3; one user, prefix cache on):
+    prefix_check.py save    --config CFG --session-dir DIR --out save.json
+    prefix_check.py restore --config CFG --saved save.json --out restore.json
+- save: per length, R1 = P, then `SAVE DIR/sess-L.q38pfx`, then R3 = P + reply(R1) + S in the same process.
+- restore (a fresh engine): `RESTORE` each file, then R3 again. Gate: R3's tokens and reuse equal the saving process's, the restored
+  token count equals the saved one, and the reuse is > 0.
 """
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -73,6 +81,42 @@ def one(eng, ids: list[int], gen: int, timeout: float) -> dict:
     reused = int(done[8]) if len(done) > 8 and done[8].lstrip("-").isdigit() else None
     return {"n_prompt": len(ids), "tokens": r["tokens"], "finish": done[5] if len(done) > 5 else None, "resume": r["resume"],
             "reused": reused, "ttft_s": r["t_first_token"], "done": done}
+
+
+def session_cmd(eng, cmd: str, path: str, timeout: float = 600.0) -> dict:
+    """SAVE / RESTORE <path>: {"ok", "line", "tokens", "bytes", "ms"} from the SAVED / RESTORED line, or the SERR / FATAL line."""
+    eng.send(f"{cmd} {path}")
+    want = "SAVED" if cmd == "SAVE" else "RESTORED"
+    deadline = time.monotonic() + timeout
+    while True:
+        item = eng.get(max(0.1, deadline - time.monotonic()))
+        if item == "timeout" or time.monotonic() > deadline:
+            return {"ok": False, "line": "timeout"}
+        if item is None:
+            return {"ok": False, "line": "the engine closed stdout"}
+        f = item[1].split()
+        if not f:
+            continue
+        if f[0] == want and len(f) == 4:
+            return {"ok": True, "line": item[1], "tokens": int(f[1]), "bytes": int(f[2]), "ms": float(f[3])}
+        if f[0] in ("SERR", "FATAL", "ERR"):
+            return {"ok": False, "line": item[1]}
+
+
+def check_session(saved: dict, restored: dict) -> dict:
+    out = {"lengths": [], "pass": bool(saved.get("cases")) and len(saved.get("cases", [])) == len(restored.get("cases", []))}
+    for sc, rc in zip(saved.get("cases", []), restored.get("cases", [])):
+        a, b = sc["r3"], rc["r3"]
+        row = {"length": sc["length"], "saved_tokens": sc["saved"].get("tokens"), "restored_tokens": rc["restored"].get("tokens"),
+               "file_bytes": sc["saved"].get("bytes"), "save_ms": sc["saved"].get("ms"), "restore_ms": rc["restored"].get("ms"),
+               "equal": a["tokens"] == b["tokens"] and len(a["tokens"]) > 0, "leading_equal": leading_equal(a["tokens"], b["tokens"]),
+               "n": len(a["tokens"]), "reused_saving": a["reused"], "reused_restored": b["reused"],
+               "ttft_saving_s": a["ttft_s"], "ttft_restored_s": b["ttft_s"]}
+        row["pass"] = (bool(sc["saved"].get("ok")) and bool(rc["restored"].get("ok")) and row["equal"] and row["saved_tokens"] == row["restored_tokens"]
+                       and (row["reused_restored"] or 0) > 0 and row["reused_restored"] == row["reused_saving"])
+        out["lengths"].append(row)
+        out["pass"] = out["pass"] and row["pass"]
+    return out
 
 
 def check(warm: dict, cold: dict) -> dict:
@@ -129,10 +173,12 @@ def run(cfg: dict, out: Path, work) -> tuple[dict, list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("phase", choices=("warm", "cold"))
+    ap.add_argument("phase", choices=("warm", "cold", "save", "restore"))
     ap.add_argument("--config", required=True)
     ap.add_argument("--out", required=True)
     ap.add_argument("--warm", help="cold: the warm phase's --out")
+    ap.add_argument("--session-dir", help="save: where the session files go")
+    ap.add_argument("--saved", help="restore: the save phase's --out")
     ap.add_argument("--prompts", default=str(paths.ACCEPTANCE_RECORDS))
     ap.add_argument("--lens", default=",".join(map(str, DEFAULT_LENS)))
     ap.add_argument("--suffix", type=int, default=200)
@@ -165,6 +211,56 @@ def main(argv: list[str] | None = None) -> int:
         doc["errors"] = errors
         out.write_text(json.dumps(doc, indent=1) + "\n")
         return 0 if not errors and len(doc.get("cases", [])) == len(lens) else 1
+
+    if ns.phase == "save":
+        if not ns.session_dir:
+            raise SystemExit("save needs --session-dir")
+        lens = [int(x) for x in ns.lens.split(",") if x]
+
+        def work_save(eng) -> dict:
+            cases = []
+            for L in lens:
+                p, s = build_case(prompts, L, ns.suffix)
+                r1 = one(eng, p, ns.gen, ns.gen_timeout)
+                path = str(Path(ns.session_dir).resolve() / f"sess-{L}.q38pfx")
+                saved = session_cmd(eng, "SAVE", path)
+                r3 = one(eng, p + r1["tokens"] + s, ns.gen, ns.gen_timeout)
+                cases.append({"length": L, "suffix": ns.suffix, "r1": r1, "path": path, "saved": saved, "r3": r3})
+                print(f"save L={L}: {saved['line']} | R3 reused {r3['reused']} ttft {r3['ttft_s']:.3f}s", flush=True)
+            return {"phase": "save", "suffix": ns.suffix, "gen": ns.gen, "cases": cases}
+
+        doc, errors = run(cfg, out, work_save)
+        doc["errors"] = errors
+        out.write_text(json.dumps(doc, indent=1) + "\n")
+        return 0 if not errors and len(doc.get("cases", [])) == len(lens) and all(c["saved"]["ok"] for c in doc["cases"]) else 1
+
+    if ns.phase == "restore":
+        if not ns.saved:
+            raise SystemExit("restore needs --saved")
+        saved_doc = json.loads(Path(ns.saved).read_text())
+
+        def work_restore(eng) -> dict:
+            cases = []
+            for sc in saved_doc["cases"]:
+                p, s = build_case(prompts, sc["length"], sc["suffix"])
+                restored = session_cmd(eng, "RESTORE", sc["path"])
+                r3 = one(eng, p + sc["r1"]["tokens"] + s, saved_doc["gen"], ns.gen_timeout)
+                cases.append({"length": sc["length"], "restored": restored, "r3": r3})
+                print(f"restore L={sc['length']}: {restored['line']} | R3 reused {r3['reused']} ttft {r3['ttft_s']:.3f}s", flush=True)
+            return {"phase": "restore", "cases": cases}
+
+        doc, errors = run(cfg, out, work_restore)
+        doc["errors"] = errors
+        verdict = check_session(saved_doc, doc) if not errors else {"pass": False, "lengths": []}
+        doc["check"] = verdict
+        out.write_text(json.dumps(doc, indent=1) + "\n")
+        for row in verdict["lengths"]:
+            print(f"L={row['length']}: {'EQUAL' if row['equal'] else 'DIFF'} ({row['leading_equal']}/{row['n']}), saved {row['saved_tokens']} tokens "
+                  f"({row['file_bytes']} B, {row['save_ms']} ms), restored {row['restored_tokens']} ({row['restore_ms']} ms), reused "
+                  f"{row['reused_saving']} / {row['reused_restored']}, first token {row['ttft_saving_s']:.3f} / {row['ttft_restored_s']:.3f} s",
+                  flush=True)
+        print(f"prefix_check sessions: {'PASS' if verdict['pass'] and not errors else 'FAIL'}", flush=True)
+        return 0 if verdict["pass"] and not errors else 1
 
     if not ns.warm:
         raise SystemExit("cold needs --warm")

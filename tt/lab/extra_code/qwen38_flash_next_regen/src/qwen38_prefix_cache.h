@@ -99,6 +99,13 @@ class PagedPrefixCache {
     const Entry &entry(size_t idx) const {
         return entries_.at(idx);
     }
+    // tt-strata Q-L C2-3: the entry saved or refreshed last (the conversation the engine holds after a request), or -1.
+    int newest_entry() const {
+        int best = -1;
+        for (size_t i = 0u; i < entries_.size(); ++i)
+            if (entries_[i].valid && (best < 0 || entries_[i].last_used > entries_[size_t(best)].last_used)) best = int(i);
+        return best;
+    }
 
     static bool media_keys_match_prefix(const MediaKeys &a, const MediaKeys &b, size_t prefix_len) {
         size_t na = 0u, nb = 0u;
