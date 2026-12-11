@@ -122,3 +122,93 @@ as for Q2_0. MTP-4, 131K, lane off, 1,350 MHz. Evidence: `probes/p1/ql/b4i/` (IQ
 - The coder profile's 50% budget hits only 64% of picks on these code-review prompts; the Q2_0 pack at 50% hits 85%.
 - The Coder gate script's final verdict step read the IQ3_S paths and crashed. The numbers above come from the result files.
 
+
+## 7. Several users and prefix reuse (Phase C1, queue286-291, 2026-12-12)
+
+Plan: `strata-data/handoff/2026-12-11/c-plan.md` (owner-approved 2026-12-12; the multi/rid engine dialect). Code: C API v2 and engine
+shell multi mode `a2dd9c56`, tools `676b2b1d`, `e917e7a4`, `a6accd2c`. Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2,
+1,350 MHz, 131K context unless stated. Evidence: `probes/p1/ql/c1s0/` .. `ql/c1c/`.
+
+**How it runs.**
+- With `"parallel": N` in the run config, the server passes `--batch N`. The engine runs N tt-lab user slots and answers
+  `READY <ctx> stop multi=N`.
+- Requests carry `rid=K`. The C library queues requests beyond N. It admits arrivals that come within 15 ms together, so tt-lab can
+  pack their prefill, and each round runs every active slot (`strata_lab_step`).
+- tt-lab's GDDR6 prefix cache (`--lab-prefix-slots -1`, auto) restores the longest cached exact prefix of at least 16 tokens. A request
+  that ends normally saves its prompt and reply.
+- Without `parallel`, nothing changes except `RESUME` and DONE's `reused`, which become real when the prefix cache is on.
+
+**Gates (all pass):**
+
+| gate | result |
+| --- | --- |
+| C1-0 device checks at 10..32 rows (queue286) | bm-check 83 PASS; cache-unit PASS; warm == cold bit-exact at 2K / 8K / 32K |
+| C1-1 one user, prefix off (queue289) | 13/13 records == A4; 8,016 / 231.8, 14,122 / 267.3, 12,377 / 227.6 tok/s at 1K / 4K / 32K (99.9%) |
+| C1-2 concurrency (queue289) | 4 and 8 users: repeat identical; Ref A' hard 10 / 11 (one user: 11); 8 of 13 streams equal the one-user ones |
+| C1-3 G7, 8 requests in flight | 50/50 |
+| C1-4 prefix reuse | P + S after P == P + S read cold at 4,096 / 8,192 / 32,768 / 126,976; reused == P |
+| C1-5 unmodified server (queue290) | G9 phases (serve, kill, idle) pass with one user and with 8; 8 streams, cancel (one client hangs up), 12 requests queued over 8 slots, graceful stop: pass |
+| C1-7 262K (queue290) | users 1: 259,944-token prompt 9,656 tok/s, output 206.8 tok/s; users 4 x 262K: four requests at once, one of them 259,943 tokens: pass |
+| C1-8 | 0 AER; peak 63.7 C |
+
+**Prefix reuse, first token (one user):**
+
+| prompt prefix | cold | warm |
+| ---: | ---: | ---: |
+| 4,096 | 0.364 s | 0.102 s |
+| 8,192 | 0.657 s | 0.103 s |
+| 32,768 | 2.660 s | 0.125 s |
+| 126,976 | 11.677 s | 0.191 s |
+
+The warm requests restore a 4,096..126,976-token prefix and read 200 new tokens. Equal tokens were checked up to EOS, 22 tokens on
+both sides. A conversation continuation (the prefix plus the first reply plus new text) is reported, not gated: the reply's KV comes
+from decode rounds on one side and from the prefill on the other. It also matched, 22/22. It reused the prompt plus the reply when the
+reply's last MTP round stopped at the reply's end; otherwise it reused the prompt only, because tt-lab cannot roll a saved state back.
+
+**Throughput through the server (C1-6, reported):** 256 greedy tokens per request, prompts of about 1K / 4K tokens, all requests sent
+at once (`tt/tools/multi_e2e.py` sweep).
+
+| server | clients | 1K: total tok/s | 1K: per request | 1K: first token | 4K: total tok/s | 4K: per request | 4K: first token (max) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| one at a time | 1 | 231.2 | 259.4 | 0.12 s | 240.7 | 327.1 | 0.28 s |
+| 8 user slots | 1 | 230.3 | 259.1 | 0.13 s | 224.1 | 298.2 | 0.29 s |
+| 8 user slots | 2 | 316.7 | 192.1 | 0.26 s | 232.0 | 191.0 | 0.74 s |
+| 8 user slots | 4 | 407.4 | 133.1 | 0.50 s | 310.3 | 145.6 | 1.40 s |
+| 8 user slots | 8 | 515.7 | 94.7 | 0.99 s | 381.4 | 96.0 | 2.82 s |
+
+- Eight users give 2.2x the output of one at 1K prompts and 1.6x at 4K. A request alone on the 8-slot engine runs at the one-user speed.
+- Reference only (`docs/BATCHING.md`): Strata on four GPUs with IQ3_S, 8 concurrent requests, 360 tok/s in total.
+- Everyone's first token waits for the whole admission. Requests that arrive together are read before any of them decodes.
+
+**Batch rows are not position-free (tt-lab's own, queue287-288).**
+- With one prompt in every row (`qwen38-bm-run`), rows differ from B = 3 on. tt-lab upstream 719936ff does the same.
+- Rows are deterministic per schedule. Users u and u + B/2 match.
+- A request's tokens can therefore depend on the requests running beside it, as Strata's GPU batches do by default.
+- The Ref A' and G7 results above show no quality cost.
+
+**GDDR6 per chip (131K context, all experts resident):**
+
+| users | weights + user state | prefix pool |
+| ---: | ---: | ---: |
+| 1 | 22,550 MiB | 8,602 MiB (45 snapshots, 7,580 pages = 970K tokens) |
+| 4 | 25,940 MiB | 5,211 MiB (27 snapshots, 4,600 pages) |
+| 8 | 30,461 MiB | 691 MiB (4 snapshots, 597 pages) |
+| 4 at 262K | 30,148 MiB | 5 snapshots, 891 pages |
+
+**Limits.**
+- SAVE / RESTORE are still refused. The server sends them only to a one-user engine (C2 adds them).
+- In multi mode the server routes neither `RESUME` nor logprobs per request.
+- The prefix cache lives in GDDR6 only. Host-RAM and SSD tiers are C2.
+- A long prompt stops the decoding users while it is read; the stall is measured below and is C3's subject.
+
+**The stall while a long prompt is read (queue291, `tt/tools/stall_check.py`, reported).** Three users decode on a 4-slot engine
+(a token every 22 ms each, the largest gap before), then a long prompt arrives. Every decoding user stops for the whole read:
+
+| new prompt | its first token | decoding users' largest gap |
+| ---: | ---: | ---: |
+| 4,096 | 0.29 s | 0.28 s |
+| 32,768 | 2.56 s | 2.55 s |
+| 126,976 | 11.52 s | 11.52 s |
+
+Strata's GPU engine decodes its slots between a long prompt's chunks (`docs/BATCHING.md`). Doing the same here is C3 (a decode round
+between Track 3 chunks costs two image switches, up to about 41 ms each).

@@ -1060,3 +1060,15 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
 - GDDR6 plans at 131K: 4 users 25,940 MiB + pool 5,211 MiB (27 snapshots, 4,600 pages); 8 users 30,461 MiB + pool 691 MiB
   (4 snapshots, 597 pages). 0 AER.
 - Next: gate B (queue290): the unmodified server with 8 users (G9 phases, cancel, queue, throughput sweep) and 262K.
+
+## 2026-12-12: C1 gate B PASS (queue290) and the stall measurement (queue291); C1 done pending the serving default
+- **queue290 (`probes/p1/ql/c1b/`, whole tree e917e7a4), `VERDICT C1-B: PASS (7/7)`:** the unmodified server's G9 phases (serve, kill,
+  idle) pass on the one-user config and on `"parallel": 8`; multi_e2e with 8 users: 8 streams, one client hangs up and the others
+  finish, 12 requests over 8 slots all answered, graceful stop frees the chips. Throughput sweep (256 tokens): 1 / 2 / 4 / 8 clients
+  give 230 / 317 / 407 / 516 tok/s in total at 1K prompts (one at a time: 231) and 224 / 232 / 310 / 381 at 4K. 262K: a 259,944-token
+  prompt at 9,656 tok/s, output 206.8 tok/s (one user, 262,144 context); 4 users x 262K context serve four requests at once (one of
+  259,943 tokens). Peak 63.7 C over gates A and B, 0 AER.
+- **queue291 (`ql/c1c/`):** a long prompt stops decoding users for its whole read: 0.28 / 2.55 / 11.52 s at 4K / 32K / 127K (their
+  normal gap: 22 ms). C3's subject.
+- Results: `docs/tt/qwen-lab-results.md` section 7. C1's gates all pass. Open: the owner's serving default (users x context, prefix
+  cache) for `probes/p1/pg-config.txt`; then C2 (host-RAM / SSD prefix tiers, SAVE/RESTORE) and/or C3 (decode between prompt chunks).
