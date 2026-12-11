@@ -7,6 +7,8 @@ same request read cold.
 
 For every length L the prompt P is L tokens (record prompts tiled), S is --suffix other tokens, and each request is a greedy GEN.
 - warm (one engine, prefix cache on): R1 = P (gen G), then R2 = P + S (gen G), then R3 = P + reply(R1) + S (gen G).
+  `--evict N` (Q-L C2-1) sends N filler requests between R1 and R2 (each its own --filler-len-token prompt), so that a small GDDR6 cache
+  (e.g. --lab-prefix-slots 4) evicts P's entries before R2: with the host-RAM tier on, R2 and R3 then restore from RAM.
   R2 restores the snapshot tt-lab saved at the end of R1's prompt; R3 the one it saved at R1's end (prompt and reply).
 - cold (one engine, prefix cache off): R2 and R3 again, read from position 0.
 Checks (cold writes them into its --out, and exits 1 if one fails):
@@ -43,6 +45,12 @@ def build_case(prompts: list[dict], length: int, suffix: int) -> tuple[list[int]
     if len(prompts) < 2:
         raise ValueError("need two prompts")
     return tile(prompts[0]["prompt_token_ids"], length), tile(prompts[1]["prompt_token_ids"], suffix)
+
+
+def filler(prompts: list[dict], k: int, n: int) -> list[int]:
+    """Filler request k: n tokens of the third record's prompt (else the second's), shifted by k, after a token of its own."""
+    src = prompts[2 if len(prompts) > 2 else 1]["prompt_token_ids"]
+    return [1000 + k] + [src[(i + k) % len(src)] for i in range(n - 1)]
 
 
 def leading_equal(a: list[int], b: list[int]) -> int:
@@ -127,6 +135,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--suffix", type=int, default=200)
     ap.add_argument("--gen", type=int, default=64)
     ap.add_argument("--gen-timeout", type=float, default=900.0)
+    ap.add_argument("--evict", type=int, default=0, help="warm: filler requests between R1 and R2 (Q-L C2-1)")
+    ap.add_argument("--filler-len", type=int, default=300)
     ns = ap.parse_args(argv)
     cfg = json.loads(Path(ns.config).read_text())
     out = Path(ns.out)
@@ -139,12 +149,14 @@ def main(argv: list[str] | None = None) -> int:
             for L in lens:
                 p, s = build_case(prompts, L, ns.suffix)
                 r1 = one(eng, p, ns.gen, ns.gen_timeout)
+                for k in range(ns.evict):
+                    one(eng, filler(prompts, 97 * L + k, ns.filler_len), 8, ns.gen_timeout)
                 r2 = one(eng, p + s, ns.gen, ns.gen_timeout)
                 r3 = one(eng, p + r1["tokens"] + s, ns.gen, ns.gen_timeout)
                 cases.append({"length": L, "suffix": ns.suffix, "r1": r1, "r2": r2, "r3": r3})
                 print(f"warm L={L}: R1 {len(r1['tokens'])} tok ttft {r1['ttft_s']:.2f}s | R2 reused {r2['reused']} ttft "
                       f"{r2['ttft_s']:.3f}s | R3 reused {r3['reused']} ttft {r3['ttft_s']:.3f}s", flush=True)
-            return {"phase": "warm", "suffix": ns.suffix, "gen": ns.gen, "cases": cases}
+            return {"phase": "warm", "suffix": ns.suffix, "gen": ns.gen, "evict": ns.evict, "cases": cases}
 
         doc, errors = run(cfg, out, work)
         doc["errors"] = errors

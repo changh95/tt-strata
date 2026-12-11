@@ -55,7 +55,7 @@ q38uni::FirmwareBlobs serve_blobs() {
             kDecBrisc, sizeof(kDecBrisc), kBmBrisc, sizeof(kBmBrisc), kSwitchStub, sizeof(kSwitchStub)};
 }
 
-constexpr const char *kBuild = "tt-lab 719936ff + strata capi v2";
+constexpr const char *kBuild = "tt-lab 719936ff + strata capi v3";
 constexpr const char *kWeightsFile = "model-bfp4e-bfp8d-mtp.ttq";
 
 struct PrefillCancelled {};
@@ -256,6 +256,13 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
     if (users > TT_BM_MAX_BATCH) return fail(STRATA_LAB_EINVAL, err, err_len, "users must be in [0, 8]");
     if (prefix_slots < -1 || prefix_slots > 48)
         return fail(STRATA_LAB_EINVAL, err, err_len, "prefix_slots must be -1 (auto), 0 (off) or 1..48");
+    const uint32_t ram_mib =
+        (opts->struct_size >= offsetof(strata_lab_opts, prefix_ram_mib) + sizeof(uint32_t)) ? opts->prefix_ram_mib : 0u;
+    const uint32_t spill_min =
+        (opts->struct_size >= offsetof(strata_lab_opts, prefix_spill_min) + sizeof(uint32_t)) ? opts->prefix_spill_min : 0u;
+    if (ram_mib > 0u && prefix_slots == 0)
+        return fail(STRATA_LAB_EINVAL, err, err_len, "prefix_ram_mib needs the prefix cache (prefix_slots -1 or 1..48)");
+    if (ram_mib > (1u << 20)) return fail(STRATA_LAB_EINVAL, err, err_len, "prefix_ram_mib must be at most 1 TiB");
     const std::filesystem::path ttq = std::filesystem::path(model_dir) / kWeightsFile;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(ttq, ec))
@@ -289,6 +296,8 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
     so.adapt_swaps = adapt_swaps;
     if (exp_profile != nullptr && *exp_profile != '\0') so.expert_profile_path = exp_profile;
     so.prefix_cache_slots = prefix_slots;           // 0: off, every request starts at position 0 (Q-L C1 turns it on)
+    so.prefix_ram_bytes = uint64_t(ram_mib) << 20;  // Q-L C2-1: the host-RAM tier (0: off)
+    so.prefix_spill_min = (spill_min == 0u) ? 2048u : spill_min;
     so.vision_mode = q38srv::VisionMode::off;
     so.kv_bfp4 = false;                             // Track 3 prefill needs BFP8 KV (Track 3 rejects kv_bfp4)
 
@@ -812,6 +821,31 @@ int strata_lab_step(strata_lab *e, strata_lab_event_fn on_event, void *user, uin
 } // extern "C"
 
 extern "C" {
+
+int strata_lab_get_prefix_stats(const strata_lab *e, strata_lab_prefix_stats *out) {
+    if (e == nullptr || out == nullptr || out->struct_size < sizeof(strata_lab_prefix_stats)) return STRATA_LAB_EINVAL;
+    strata_lab_prefix_stats r{};
+    r.struct_size = sizeof(strata_lab_prefix_stats);
+    const auto &pc = e->eng.prefix_cache();
+    r.gddr_slots = uint32_t(pc.num_slots());
+    r.gddr_used = uint32_t(pc.used_entries());
+    r.gddr_free_pages = uint32_t(pc.free_kv_pages());
+    r.gddr_evictions = pc.evictions();
+    const auto hs = e->eng.prefix_host_stats();
+    r.ram_cap_bytes = e->eng.prefix_host_capacity();
+    r.ram_bytes = hs.bytes;
+    r.ram_entries = hs.entries;
+    r.spills = hs.spills;
+    r.spill_bytes = hs.spill_bytes;
+    r.restores = hs.restores;
+    r.restore_bytes = hs.restore_bytes;
+    r.dropped = hs.dropped;
+    r.too_short = hs.too_short;
+    r.spill_ms = hs.spill_ms;
+    r.restore_ms = hs.restore_ms;
+    *out = r;
+    return STRATA_LAB_OK;
+}
 
 int strata_lab_close(strata_lab *e, char *err, size_t err_len) {
     if (e == nullptr) return STRATA_LAB_OK;

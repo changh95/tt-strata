@@ -59,3 +59,9 @@ def test_check_needs_matching_cases():
     warm = {"cases": [_case(4096, _req([1], reused=4096), _req([1])), _case(8192, _req([1], reused=8192), _req([1]))]}
     cold = {"cases": [_case(4096, _req([1]), _req([1]))]}
     assert PC.check(warm, cold)["pass"] is False
+
+
+def test_fillers_are_distinct_and_sized():
+    prompts = [{"prompt_token_ids": [1, 2]}, {"prompt_token_ids": [3]}, {"prompt_token_ids": [4, 5, 6]}]
+    a, b = PC.filler(prompts, 0, 10), PC.filler(prompts, 1, 10)
+    assert len(a) == len(b) == 10 and a != b and a[0] != b[0]

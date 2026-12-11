@@ -46,6 +46,18 @@ class PagedPrefixCache {
         std::vector<uint16_t> page_ids; // full logical->physical page map [0..total_pages-1]
     };
 
+    // tt-strata Q-L C2-1: with recording on, every entry prepare_save evicts is kept (slot index and all) until take_evicted(): its
+    // slot and pages still hold its bytes until the next device save or write-back, so the host-RAM tier can copy them first.
+    void set_record_evictions(bool on) {
+        record_evictions_ = on;
+        if (!on) evicted_.clear();
+    }
+    std::vector<std::pair<size_t, Entry>> take_evicted() {
+        std::vector<std::pair<size_t, Entry>> out;
+        out.swap(evicted_);
+        return out;
+    }
+
     void init(size_t num_snap_slots, size_t num_kv_pages) {
         if (num_kv_pages > 65535u) num_kv_pages = 65535u;
         entries_.assign(num_snap_slots, Entry{});
@@ -58,6 +70,7 @@ class PagedPrefixCache {
         clock_ = 0u;
         id_seq_ = 0u;
         evictions_ = 0u;
+        evicted_.clear();
     }
 
     bool enabled() const {
@@ -269,7 +282,7 @@ class PagedPrefixCache {
     // Roll back a prepared save slot if the device copy fails.
     void abort_save(int slot) {
         if (slot >= 0 && size_t(slot) < entries_.size() && entries_[size_t(slot)].valid) {
-            evict_slot(size_t(slot));
+            evict_slot(size_t(slot), false); // its bytes were never written: nothing to keep
         }
     }
 
@@ -325,9 +338,10 @@ class PagedPrefixCache {
         return (best_other >= 0) ? best_other : best_any;
     }
 
-    void evict_slot(size_t idx) {
+    void evict_slot(size_t idx, bool record = true) {
         Entry &e = entries_[idx];
         if (!e.valid) return;
+        if (record && record_evictions_) evicted_.emplace_back(idx, e);
         for (uint16_t pid : e.kv_pages) {
             if (pid < refcounts_.size() && refcounts_[pid] > 0u) {
                 if (--refcounts_[pid] == 0u) free_pages_.push_back(pid);
@@ -343,6 +357,8 @@ class PagedPrefixCache {
     uint64_t clock_ = 0u;
     uint64_t id_seq_ = 0u;
     uint64_t evictions_ = 0u;
+    bool record_evictions_ = false;                    // tt-strata Q-L C2-1
+    std::vector<std::pair<size_t, Entry>> evicted_;    // tt-strata Q-L C2-1: (slot, entry) evicted since the last take_evicted()
 };
 
 } // namespace q38srv

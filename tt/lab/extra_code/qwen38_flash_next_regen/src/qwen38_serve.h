@@ -37,6 +37,10 @@ struct ServeOpts {
     uint32_t adapt_every = 0u;         // 0 = env (default 4); 0xFFFFFFFFu = off (static); 1..1024 = explicit interval
     uint32_t adapt_swaps = 0u;         // 0 = env (default 96); 1..512 = explicit max swaps/cycle
     std::string expert_profile_path;   // empty = env; "none" = disable STRP profile
+    // tt-strata Q-L C2-1: a host-RAM tier under the GDDR6 prefix cache (qwen38_prefix_host_tier.h); 0 bytes = off.
+    uint64_t prefix_ram_bytes = 0u;
+    uint32_t prefix_spill_min = 2048u;   // evicted entries shorter than this are not kept in RAM
+    uint32_t prefix_restore_min = 256u;  // a RAM entry is written back when it beats the GDDR6 match by at least this many tokens
 };
 
 bool run_qwen38_serve(const ServeOpts &opts);

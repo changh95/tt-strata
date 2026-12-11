@@ -21,6 +21,7 @@ from __future__ import annotations
 import ctypes
 import math
 import os
+import sys
 import threading
 from pathlib import Path
 from typing import Callable
@@ -31,8 +32,8 @@ HERE = Path(__file__).resolve().parent
 LIB_ENV = "STRATA_LAB_LIB"
 LIB_DEFAULT = HERE.parent / "lab" / "extra_code" / "qwen38_flash_next_regen" / "_out" / "libstrata_lab.so"
 MODEL_SUBDIR = Path("external") / "tt-lab" / "Qwen3.8-Flash-Next-QB2-ttq-f7b1d598"      # tt-lab's own .ttq weights, in the data dir
-API_VERSION = 2                       # the C API this backend speaks; version 1 libraries still serve one user without the prefix cache
-API_VERSIONS = (1, 2)
+API_VERSION = 3                       # the C API this backend speaks; version 1 libraries still serve one user without the prefix cache
+API_VERSIONS = (1, 2, 3)
 DEFAULT_CONTEXT = 131072
 DEFAULT_MTP = 4
 VOCAB = 248320
@@ -64,7 +65,17 @@ class Opts(ctypes.Structure):
                 ("expert_budget_pct", ctypes.c_uint32), ("expert_spares", ctypes.c_uint32),
                 ("adapt_every", ctypes.c_uint32), ("adapt_swaps", ctypes.c_uint32),
                 ("expert_profile_path", ctypes.c_char_p),
-                ("users", ctypes.c_uint32), ("prefix_slots", ctypes.c_int32)]                 # API version 2 (Q-L C1)
+                ("users", ctypes.c_uint32), ("prefix_slots", ctypes.c_int32),                 # API version 2 (Q-L C1)
+                ("prefix_ram_mib", ctypes.c_uint32), ("prefix_spill_min", ctypes.c_uint32)]   # API version 3 (Q-L C2-1)
+
+
+class PrefixStats(ctypes.Structure):                                                      # API version 3 (Q-L C2-1)
+    _fields_ = [("struct_size", ctypes.c_uint32), ("gddr_slots", ctypes.c_uint32), ("gddr_used", ctypes.c_uint32),
+                ("gddr_free_pages", ctypes.c_uint32), ("gddr_evictions", ctypes.c_uint64), ("ram_cap_bytes", ctypes.c_uint64),
+                ("ram_bytes", ctypes.c_uint64), ("ram_entries", ctypes.c_uint64), ("spills", ctypes.c_uint64),
+                ("spill_bytes", ctypes.c_uint64), ("restores", ctypes.c_uint64), ("restore_bytes", ctypes.c_uint64),
+                ("dropped", ctypes.c_uint64), ("too_short", ctypes.c_uint64), ("spill_ms", ctypes.c_double),
+                ("restore_ms", ctypes.c_double)]
 
 
 DEC_HIFI2 = 4                         # strata_lab.h STRATA_LAB_DEC_HIFI2
@@ -227,6 +238,9 @@ class CApi:
                                             ctypes.POINTER(ctypes.c_uint32)]
             for name in ("strata_lab_submit", "strata_lab_cancel", "strata_lab_step", "strata_lab_plan"):
                 getattr(lib, name).restype = ctypes.c_int
+        if api >= 3:
+            lib.strata_lab_get_prefix_stats.restype = ctypes.c_int
+            lib.strata_lab_get_prefix_stats.argtypes = [ctypes.c_void_p, ctypes.POINTER(PrefixStats)]
         self.lib = lib
         self.version = lib.strata_lab_version().decode("utf-8", "replace")
         # a submitted request's arrays, kept until its DONE event (the header does not say that submit copies them)
@@ -235,13 +249,18 @@ class CApi:
     def open(self, model_dir: str, context: int, mtp_k: int, router_fmt: int = 0, shexp_fmt: int = 0,
              decode_precision: int = 0, expert_budget_pct: int = 0, expert_spares: int = 0,
              adapt_every: int = 0, adapt_swaps: int = 0, expert_profile_path: str | None = None,
-             users: int = 1, prefix_slots: int = 0) -> int:
+             users: int = 1, prefix_slots: int = 0, prefix_ram_mib: int = 0, prefix_spill_min: int = 0) -> int:
         if self.api < 2 and (users > 1 or prefix_slots != 0):
             raise LabError(f"{self.path}: C API version {self.api} has one user slot and no prefix cache (users {users}, prefix slots "
                            f"{prefix_slots} need version 2)")
+        if self.api < 3 and prefix_ram_mib:
+            raise LabError(f"{self.path}: C API version {self.api} has no host-RAM prefix tier (prefix_ram_mib needs version 3)")
         prof = expert_profile_path.encode() if expert_profile_path else None
         opts = Opts(ctypes.sizeof(Opts), context, mtp_k, router_fmt, shexp_fmt, decode_precision,
-                    expert_budget_pct, expert_spares, adapt_every, adapt_swaps, prof, users, prefix_slots)
+                    expert_budget_pct, expert_spares, adapt_every, adapt_swaps, prof, users, prefix_slots,
+                    prefix_ram_mib, prefix_spill_min)
+        if self.api < 3:                                  # an older library reads the struct up to its own size
+            opts.struct_size = Opts.prefix_ram_mib.offset
         h = ctypes.c_void_p()
         err = ctypes.create_string_buffer(ERR_LEN)
         raise_for(self.lib.strata_lab_open(model_dir.encode(), ctypes.byref(opts), ctypes.byref(h), err, ERR_LEN), err, "open")
@@ -251,6 +270,16 @@ class CApi:
 
     def abort(self) -> None:
         self.lib.strata_lab_abort()
+
+    def prefix_stats(self, h: int) -> dict | None:
+        """The prefix cache's GDDR6 and host-RAM figures (API version 3), else None."""
+        if self.api < 3:
+            return None
+        out = PrefixStats()
+        out.struct_size = ctypes.sizeof(PrefixStats)
+        if self.lib.strata_lab_get_prefix_stats(h, ctypes.byref(out)) != OK:
+            return None
+        return {name: getattr(out, name) for name, _ in PrefixStats._fields_ if name != "struct_size"}
 
     def tier_stats(self, h: int) -> dict | None:
         if not self._has_tier_stats:
@@ -425,6 +454,13 @@ class LabBackend:
         self.prefix_slots = 0 if ps is None else int(ps)
         if not (self.prefix_slots == -1 or 0 <= self.prefix_slots <= 48):
             raise ValueError(f"--lab-prefix-slots is -1 (auto), 0 (off) or 1..48, got {ps}")
+        # Q-L C2-1: the host-RAM tier under the prefix cache (--lab-prefix-ram-mib; 0 = off) and its spill threshold
+        self.prefix_ram_mib = int(getattr(ns, "lab_prefix_ram_mib", None) or 0)
+        self.prefix_spill_min = int(getattr(ns, "lab_prefix_spill_min", None) or 0)
+        if self.prefix_ram_mib < 0 or self.prefix_spill_min < 0:
+            raise ValueError("--lab-prefix-ram-mib and --lab-prefix-spill-min are >= 0")
+        if self.prefix_ram_mib and self.prefix_slots == 0:
+            raise ValueError("--lab-prefix-ram-mib needs the prefix cache (--lab-prefix-slots -1 or 1..48)")
         self.prefix_on = False
         self._replay_rid = REPLAY_RID0
         self.lib_path = Path(getattr(ns, "lab_lib", None) or os.environ.get(LIB_ENV) or LIB_DEFAULT)
@@ -448,6 +484,8 @@ class LabBackend:
             f"{f' ({self.users_asked} asked, at most {MAX_USERS})' if self.users != self.users_asked else ''}, prefix cache "
             f"{'off' if self.prefix_slots == 0 else ('auto' if self.prefix_slots < 0 else f'{self.prefix_slots} slots')})")
         c1 = {"users": self.users, "prefix_slots": self.prefix_slots} if (self.users != 1 or self.prefix_slots != 0) else {}
+        if self.prefix_ram_mib:
+            c1.update(prefix_ram_mib=self.prefix_ram_mib, prefix_spill_min=self.prefix_spill_min)
         box: dict = {}
         aborted = threading.Event()
 
@@ -508,6 +546,7 @@ class LabBackend:
                  "users": str(info["users"]), "prefix_cache": "on" if self.prefix_on else "off",
                  "prefix_snap_slots": str(info.get("prefix_snap_slots", 0)), "prefix_kv_pages": str(info.get("prefix_kv_pages", 0)),
                  "prefix_mib": str(info.get("prefix_mib", 0)), "wt_slots_mib": str(info.get("wt_slots_mib", 0)),
+                 "prefix_ram_mib": str(self.prefix_ram_mib if self.prefix_on else 0),
                  "lab_router_fmt": "bf16" if self.router_fmt else "bfp8", "lab_shexp_fmt": "bfp8" if self.shexp_fmt else "bfp4",
                  "lab_decode_fidelity": "hifi2" if self.decode_precision & DEC_HIFI2 else "lofi"}
         ts_fn = getattr(self.api, "tier_stats", None)
@@ -616,5 +655,13 @@ class LabBackend:
         if self.api is None:
             return None
         h, self.h = self.h, None
+        ps_fn = getattr(self.api, "prefix_stats", None)
+        ps = ps_fn(h) if (ps_fn is not None and h is not None) else None
+        if ps is not None and ps.get("ram_cap_bytes"):
+            print(f"lab: prefix tiers: GDDR6 {ps['gddr_used']}/{ps['gddr_slots']} slots, {ps['gddr_evictions']} evictions; RAM "
+                  f"{ps['ram_entries']} entries {ps['ram_bytes'] / 2**20:.0f} MiB of {ps['ram_cap_bytes'] / 2**20:.0f}; {ps['spills']} kept "
+                  f"({ps['spill_bytes'] / 2**20:.0f} MiB, {ps['spill_ms']:.0f} ms), {ps['restores']} written back "
+                  f"({ps['restore_bytes'] / 2**20:.0f} MiB, {ps['restore_ms']:.0f} ms), {ps['dropped']} dropped, {ps['too_short']} too short",
+                  file=sys.stderr, flush=True)
         err = self.api.close(h)
         return [err] if err else None

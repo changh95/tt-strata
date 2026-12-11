@@ -110,8 +110,9 @@ def test_the_binding_reads_the_library_and_has_the_headers_struct_sizes(fake_lib
     sizeof = ctypes.CDLL(str(fake_lib)).fake_lab_sizeof
     sizeof.restype = ctypes.c_size_t
     sizeof.argtypes = [ctypes.c_int]
-    assert [sizeof(i) for i in range(7)] == [ctypes.sizeof(c) for c in (L.Opts, L.Info, L.Sampler, L.Result, L.TierStats, L.Request, L.Event)]
-    assert api.api == L.API_VERSION == 2
+    assert [sizeof(i) for i in range(8)] == [ctypes.sizeof(c) for c in (L.Opts, L.Info, L.Sampler, L.Result, L.TierStats, L.Request, L.Event,
+                                                                         L.PrefixStats)]
+    assert api.api == L.API_VERSION == 3
 
 
 def test_start_opens_and_reports_the_engine_in_info(fake_lib, tmp_path, clean_env):
@@ -559,7 +560,7 @@ def test_the_smoke_expects_the_lab_backends_context():
 
 # ---- Q-L C1: the C API version 2 (several users, the prefix cache) ------------------------------------------------------------------
 C_STRUCTS = {"strata_lab_opts": "Opts", "strata_lab_info": "Info", "strata_lab_sampler": "Sampler", "strata_lab_result": "Result",
-             "strata_lab_tier_stats": "TierStats", "strata_lab_request": "Request", "strata_lab_event": "Event"}
+             "strata_lab_tier_stats": "TierStats", "strata_lab_request": "Request", "strata_lab_event": "Event", "strata_lab_prefix_stats": "PrefixStats"}
 C_CONSTS = {"STRATA_LAB_API_VERSION": L.API_VERSION, "STRATA_LAB_OK": L.OK, "STRATA_LAB_EINVAL": L.EINVAL, "STRATA_LAB_EFATAL": L.EFATAL,
             "STRATA_LAB_EABORTED": L.EABORTED, "STRATA_LAB_ESTATE": L.ESTATE, "STRATA_LAB_FINISH_LENGTH": 0, "STRATA_LAB_FINISH_STOP": 1,
             "STRATA_LAB_FINISH_CANCEL": 2, "STRATA_LAB_EV_ADMIT": L.EV_ADMIT, "STRATA_LAB_EV_PROGRESS": L.EV_PROGRESS,

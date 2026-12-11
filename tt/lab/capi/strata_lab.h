@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define STRATA_LAB_API_VERSION 2
+#define STRATA_LAB_API_VERSION 3
 
 #if defined(__GNUC__)
 #define STRATA_LAB_EXPORT __attribute__((visibility("default")))
@@ -75,6 +75,9 @@ typedef struct strata_lab_opts {
     uint32_t users;             // 0 or 1 = one user slot; 2..8 = user slots (strata_lab_submit / strata_lab_step only)
     int32_t prefix_slots;       // tt-lab's prefix cache: 0 = off; -1 = auto (snapshot slots and KV pages from the GDDR6 left
                                 // after the users' state); 1..48 = that many snapshot slots
+    // Q-L C2-1 (API version 3; an older struct reads as the RAM tier off): entries the GDDR6 cache evicts are kept in host RAM
+    uint32_t prefix_ram_mib;    // 0 = off; the RAM tier's bound in MiB (needs the prefix cache on)
+    uint32_t prefix_spill_min;  // 0 = 2048; evicted entries shorter than this many tokens are not kept
 } strata_lab_opts;
 
 #define STRATA_LAB_DEC_HIFI2 4u
@@ -238,6 +241,23 @@ STRATA_LAB_EXPORT int strata_lab_step(strata_lab *e, strata_lab_event_fn on_even
 
 // The prompt tokens the prefix cache would restore for ids (0 when it is off or nothing matches; always < n_ids). Driving thread.
 STRATA_LAB_EXPORT int strata_lab_plan(strata_lab *e, const int32_t *ids, uint32_t n_ids, const char *cache_key, uint32_t *reuse_out);
+
+// ---- API version 3 (Q-L C2-1): the prefix cache's host-RAM tier ----------------------------------------------------------------
+
+typedef struct strata_lab_prefix_stats {
+    uint32_t struct_size;       // caller sets sizeof(strata_lab_prefix_stats)
+    uint32_t gddr_slots;        // GDDR6 snapshot slots (0 = the prefix cache is off)
+    uint32_t gddr_used;         // of them, holding an entry
+    uint32_t gddr_free_pages;   // free 128-token KV pages
+    uint64_t gddr_evictions;
+    uint64_t ram_cap_bytes;     // 0 = the RAM tier is off
+    uint64_t ram_bytes;
+    uint64_t ram_entries;
+    uint64_t spills, spill_bytes, restores, restore_bytes, dropped, too_short;
+    double spill_ms, restore_ms;
+} strata_lab_prefix_stats;
+
+STRATA_LAB_EXPORT int strata_lab_get_prefix_stats(const strata_lab *e, strata_lab_prefix_stats *out);
 
 // Frees the device (tt-lab's shutdown: holds the cores, clears the clock ceiling). Safe on a NULL engine.
 STRATA_LAB_EXPORT int strata_lab_close(strata_lab *e, char *err, size_t err_len);

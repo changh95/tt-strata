@@ -278,6 +278,7 @@ inline void UnifiedEngine::save_slot_snapshot(uint32_t u, bool copy_hres) {
 
     const auto sp = pcache_.prepare_save(snap_toks, snap_toks.size(), s.req.media_keys, s.req.cache_key, s.ple_prev,
                                          copy_hres);
+    drain_prefix_spills(); // tt-strata Q-L C2-1: the evicted entries' bytes, before this save overwrites them
     if (sp.slot < 0) return;
     Q38CacheCopyDesc cc = make_cc_base(u, uint32_t(sp.slot));
     cc.mode = TT_Q38_CC_MODE_SAVE;

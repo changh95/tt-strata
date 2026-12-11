@@ -23,6 +23,7 @@
 #include "qwen38_cpu_lane_pool.h"
 #include "qwen38_hf_tok.h"
 #include "qwen38_prefix_cache.h"
+#include "qwen38_prefix_host_tier.h"
 #include "qwen38_serve.h"
 #include "qwen38_serve_grammar.h"
 #include "qwen38_serve_req.h"
@@ -183,6 +184,13 @@ class UnifiedEngine {
             md_.budget.total_mb = rt_.dram_used_mb();
         }
         pcache_.init(md_.pool.num_snap_slots, md_.pool.num_kv_pages);
+        // tt-strata Q-L C2-1: the host-RAM tier, when asked for and the GDDR6 cache is on.
+        ptier_.init((opts.prefix_ram_bytes > 0u && pcache_.enabled()) ? opts.prefix_ram_bytes : 0u, opts.prefix_spill_min,
+                    opts.prefix_restore_min);
+        pcache_.set_record_evictions(ptier_.enabled());
+        ppl_ = PrefixPoolLayout{md_.pool.pool_gdn_state, md_.pool.pool_gdn_conv, md_.pool.pool_qsa_tail, md_.pool.pool_ple_hist,
+                                md_.pool.pool_hres, md_.pool.pool_kv_pages, md_.pool.pool_ik_pages, md_.pool.gdn_layer_cnt,
+                                md_.pool.qsa_layer_cnt, md_.pool.kv_blk_bytes};
         samp_.init(rt_, md_, opts.max_users);
         gram_.init(tokenizer, rt_, md_);
         slots_.resize(opts.max_users);
@@ -265,6 +273,8 @@ class UnifiedEngine {
     double ttq_ahead_s() const { return ttq_ahead_s_; } // the .ttq's read-ahead time; -1: the uploads finished first
     bool ple_table_iq4_nl() const { return fast_ple_.memory().format() == PleRowFormat::iq4_nl; }
     const q38slots::HostTierStats &host_tier_stats() const { return host_tier_.stats(); }
+    PrefixHostTier::Stats prefix_host_stats() const { return ptier_.stats(); } // tt-strata Q-L C2-1
+    uint64_t prefix_host_capacity() const { return ptier_.capacity(); }
     double p2p_avg_ms() const {
         return rt_.p2p_cmds() ? ((double(rt_.p2p_cycles_sum()) / double(rt_.p2p_cmds())) / 1350000.0) : 0.0;
     }
@@ -347,6 +357,60 @@ class UnifiedEngine {
     void release_slot(uint32_t u, bool save_turn_cache);
 
   private:
+    // tt-strata Q-L C2-1: the host's BAR4 path to a chip's GDDR6 for the prefix host tier (ring position r = chip).
+    struct PrefixIo {
+        q38uni::Qwen38UnifiedRuntime &rt;
+        void read_dram(size_t chip, uint32_t ch, uint64_t off, void *p, uint64_t n) { rt.session().read_dram(chip, ch, off, p, size_t(n)); }
+        void write_dram(size_t chip, uint32_t ch, uint64_t off, const void *p, uint64_t n) {
+            rt.session().write_dram(chip, ch, off, p, size_t(n));
+        }
+    };
+    // Copies every entry the GDDR6 cache evicted since the last call into host RAM, before the device writes its slot or pages.
+    void drain_prefix_spills() {
+        auto ev = pcache_.take_evicted();
+        if (!ptier_.enabled()) return;
+        PrefixIo io{rt_};
+        for (const auto &se : ev) {
+            const auto before = ptier_.stats();
+            if (ptier_.spill(io, rt_.num_chips(), ppl_, uint32_t(se.first), se.second)) {
+                const auto after = ptier_.stats();
+                std::printf("[serve] prefix host tier: kept %zu tokens (%.1f MiB) in RAM in %.1f ms; RAM tier %llu entries, %.1f MiB\n",
+                            se.second.tokens.size(), double(after.spill_bytes - before.spill_bytes) / 1048576.0,
+                            after.spill_ms - before.spill_ms, (unsigned long long)after.entries, double(after.bytes) / 1048576.0);
+                std::fflush(stdout);
+            }
+        }
+    }
+    // On admission: a host entry that beats the GDDR6 match by restore_min tokens goes back into a GDDR6 slot (prepare_save plans it,
+    // its own evictions are spilled first), so the normal lookup that follows finds it.
+    void restore_prefix_from_host(const ParsedRequest &req) {
+        if (!ptier_.enabled() || req.prompt_tokens.size() < 2u) return;
+        size_t g = 0u, h = 0u;
+        pcache_.peek_longest_prefix(req.prompt_tokens, req.media_keys, req.cache_key, g, false);
+        const int hi = ptier_.find(req.prompt_tokens, req.media_keys, req.cache_key, h);
+        if (hi < 0 || h < g + ptier_.restore_min()) return;
+        PrefixHostTier::HEntry he = ptier_.take(hi);
+        const auto sp = pcache_.prepare_save(he.tokens, he.tokens.size(), he.media_keys, he.cache_key, he.ple_prev, he.has_hres);
+        drain_prefix_spills();
+        if (sp.slot < 0) { // no room (or already there): keep it in RAM
+            ptier_.put(std::move(he));
+            return;
+        }
+        PrefixIo io{rt_};
+        const auto before = ptier_.stats();
+        try {
+            ptier_.write_back(io, rt_.num_chips(), ppl_, uint32_t(sp.slot), sp.page_ids, sp.kv_start_page, he);
+        } catch (...) {
+            pcache_.abort_save(sp.slot);
+            throw;
+        }
+        const auto after = ptier_.stats();
+        std::printf("[serve] prefix host tier: wrote %zu tokens back from RAM (%.1f MiB, %u of %u pages shared in GDDR6) in %.1f ms\n",
+                    he.tokens.size(), double(after.restore_bytes - before.restore_bytes) / 1048576.0, sp.kv_start_page,
+                    sp.total_pages, after.restore_ms - before.restore_ms);
+        std::fflush(stdout);
+    }
+
     Q38CacheCopyDesc make_cc_base(uint32_t uslot, uint32_t snap_slot) const {
         Q38CacheCopyDesc cc{};
         cc.uslot = uslot;
@@ -416,6 +480,8 @@ class UnifiedEngine {
     std::vector<uint16_t> pf_hist_buf_;
     q38uni::UnifiedVisionTower vis_;
     PagedPrefixCache pcache_;
+    PrefixHostTier ptier_;  // tt-strata Q-L C2-1
+    PrefixPoolLayout ppl_{};
     q38bm_dev::BmFastPleTable fast_ple_;
     ServeSamplerPool samp_;
     ServeGrammarPool gram_;

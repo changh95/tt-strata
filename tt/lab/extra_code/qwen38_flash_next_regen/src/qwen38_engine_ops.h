@@ -454,6 +454,7 @@ inline void UnifiedEngine::admit_request(uint32_t u, ParsedRequest &&req) {
     size_t matched = 0u;
     int hit = -1;
     if (pcache_.enabled() && plen > 1u) {
+        restore_prefix_from_host(s.req); // tt-strata Q-L C2-1
         // `allow_exact = false` requires matched < plen so >= 1 suffix token runs to produce logits for token 0!
         hit = pcache_.find_longest_prefix(s.req.prompt_tokens, s.req.media_keys, s.req.cache_key, matched, false);
     }
@@ -633,6 +634,10 @@ inline void UnifiedEngine::admit_batch(std::vector<std::pair<uint32_t, ParsedReq
     };
     std::vector<PrepItem> items;
     items.reserve(reqs.size());
+    // tt-strata Q-L C2-1: every host-RAM write-back first, so no lookup below can hold a slot a later write-back reuses.
+    if (pcache_.enabled()) {
+        for (auto &kv : reqs) restore_prefix_from_host(kv.second);
+    }
     for (auto &kv : reqs) {
         const uint32_t u = kv.first;
         ActiveSlot &s = slots_[u];

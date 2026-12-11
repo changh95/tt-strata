@@ -204,7 +204,8 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           prefill_gdn: str = "demo", prefill_moe_store: int = 0, prefill_costs: str = "demo", prefill_tail: str = "chunk",
           gdn_softplus: str = "demo", *, lab_lib: str | None = None, lab_model: str | None = None, lab_mtp: int = 4,
           lab_router_fmt: str = "bfp8", lab_shexp_fmt: str = "bfp4", lab_decode_hifi2: bool = False, parallel: int | None = None,
-          lab_users: int | None = None, lab_prefix_slots: int | None = None) -> dict:
+          lab_users: int | None = None, lab_prefix_slots: int | None = None, lab_prefix_ram_mib: int | None = None,
+          lab_prefix_spill_min: int | None = None) -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -218,7 +219,7 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
             raise SystemExit(f"--parallel is 1..{PARALLEL_MAX} requests at once, got {parallel}")
         if parallel > 1 and backend == "demo":
             raise SystemExit("--parallel needs the lab or fake backend: the demo backend runs one request at a time")
-    if backend != "lab" and (lab_users is not None or lab_prefix_slots is not None):
+    if backend != "lab" and (lab_users is not None or lab_prefix_slots is not None or lab_prefix_ram_mib is not None):
         raise SystemExit("--lab-users and --lab-prefix-slots need the lab backend")
     if backend == "demo":
         args += ["--hardware-profile", profile, "--checkpoint", checkpoint, "--cache-root", cache_root, "--allocated-context", str(allocated_context)]
@@ -314,6 +315,12 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
             if not (lab_prefix_slots == -1 or 1 <= lab_prefix_slots <= LAB_PREFIX_SLOTS_MAX):
                 raise SystemExit(f"--lab-prefix-slots is -1 (auto), 0 (off) or 1..{LAB_PREFIX_SLOTS_MAX}, got {lab_prefix_slots}")
             args += ["--lab-prefix-slots", str(lab_prefix_slots)]
+        if lab_prefix_ram_mib:                                # Q-L C2-1: the host-RAM tier under the prefix cache
+            if not lab_prefix_slots:
+                raise SystemExit("--lab-prefix-ram-mib needs --lab-prefix-slots -1 or 1..48")
+            args += ["--lab-prefix-ram-mib", str(lab_prefix_ram_mib)]
+            if lab_prefix_spill_min:
+                args += ["--lab-prefix-spill-min", str(lab_prefix_spill_min)]
         for flag, value in (("--replay-records", replay_records), ("--replay-gate", replay_gate)):
             if value is not None:
                 args += [flag, str(value)]
@@ -365,6 +372,10 @@ def main(argv: list[str] | None = None) -> int:
     lab.add_argument("--lab-mtp", type=int, choices=range(0, 5), default=4, metavar="K", help="MTP drafts per round (0..4; default 4)")
     lab.add_argument("--lab-users", type=int, default=None, metavar="N",
                      help="Q-L C1: the engine's user slots, 1..8 (default: the server's --batch from --parallel, else 1); wins over --parallel")
+    lab.add_argument("--lab-prefix-ram-mib", type=int, default=None, metavar="MIB",
+                     help="Q-L C2-1: keep prefix entries the GDDR6 cache evicts in host RAM, up to MIB MiB")
+    lab.add_argument("--lab-prefix-spill-min", type=int, default=None, metavar="TOKENS",
+                     help="Q-L C2-1: shorter evicted entries are not kept (default 2048)")
     lab.add_argument("--lab-prefix-slots", type=int, default=None, metavar="S",
                      help="Q-L C1: tt-lab's GDDR6 prefix cache: 0 off (the engine's default), -1 auto, 1..48 snapshot slots")
     lab.add_argument("--lab-router-fmt", choices=("bfp8", "bf16"), default=None,
@@ -503,7 +514,8 @@ def main(argv: list[str] | None = None) -> int:
                     lab_lib=absolute(ns.lab_lib) if ns.lab_lib else None,
                     lab_model=absolute(ns.lab_model) if ns.lab_model else None, lab_mtp=ns.lab_mtp,
                     lab_router_fmt=rtr, lab_shexp_fmt=shx, lab_decode_hifi2=hifi2, parallel=ns.parallel, lab_users=ns.lab_users,
-                    lab_prefix_slots=ns.lab_prefix_slots)
+                    lab_prefix_slots=ns.lab_prefix_slots, lab_prefix_ram_mib=ns.lab_prefix_ram_mib,
+                    lab_prefix_spill_min=ns.lab_prefix_spill_min)
         for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):
             d.mkdir(parents=True, exist_ok=True)
         Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

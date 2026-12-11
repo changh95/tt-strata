@@ -57,6 +57,7 @@ struct strata_lab {
     uint32_t samp_mix;
     int sampled;
     uint32_t reused;            /* the one-user request's restored prefix */
+    uint64_t ram_cap;           /* API version 3: opts.prefix_ram_mib in bytes (the fake keeps nothing there) */
     /* API version 2 */
     int prefix_on;
     pthread_mutex_t mu;
@@ -135,6 +136,7 @@ size_t fake_lab_sizeof(int which) {
     case 4: return sizeof(strata_lab_tier_stats);
     case 5: return sizeof(strata_lab_request);
     case 6: return sizeof(strata_lab_event);
+    case 7: return sizeof(strata_lab_prefix_stats);
     default: return 0;
     }
 }
@@ -188,6 +190,10 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     e->info.prefix_snap_slots = prefix_slots < 0 ? 24u : (uint32_t)prefix_slots;
     e->info.prefix_kv_pages = e->prefix_on ? 4800u : 0u;
     e->info.prefix_mib = e->prefix_on ? 5120u : 0u;
+    {
+        const uint32_t ram = (o->struct_size >= offsetof(strata_lab_opts, prefix_ram_mib) + sizeof(uint32_t)) ? o->prefix_ram_mib : 0u;
+        e->ram_cap = e->prefix_on ? ((uint64_t)ram << 20) : 0u;
+    }
     pthread_mutex_init(&e->mu, NULL);
     pthread_cond_init(&e->cv, NULL);
     e->info.prefill_aiclk_mhz = (uint32_t)env_int("TT_Q38_PREFILL_AICLK", 1150);
@@ -223,6 +229,16 @@ int strata_lab_get_info(const strata_lab *e, strata_lab_info *out) {
 int strata_lab_get_tier_stats(const strata_lab *e, strata_lab_tier_stats *out) {
     if (!e || !out || out->struct_size < sizeof(strata_lab_tier_stats)) return STRATA_LAB_EINVAL;
     *out = e->tier;
+    return STRATA_LAB_OK;
+}
+
+int strata_lab_get_prefix_stats(const strata_lab *e, strata_lab_prefix_stats *out) {
+    if (!e || !out || out->struct_size < sizeof(strata_lab_prefix_stats)) return STRATA_LAB_EINVAL;
+    memset(out, 0, sizeof(*out));
+    out->struct_size = sizeof(*out);
+    out->gddr_slots = e->info.prefix_snap_slots;
+    out->gddr_free_pages = e->info.prefix_kv_pages;
+    out->ram_cap_bytes = e->ram_cap;
     return STRATA_LAB_OK;
 }
 
