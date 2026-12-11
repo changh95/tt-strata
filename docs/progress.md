@@ -1011,3 +1011,10 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
   all layers emulate to hard 5 (IQ3_S) / 6 (Coder). Cost: +15.1 / +7.55 GB a chip (IQ3_S does not fit without the host tier),
   plus BFP8 expert firmware in three images. Details: `docs/tt/qwen-lab-results.md` §6.
 
+## 2026-12-11 (late): B4 closed as measured; Phase B done
+- **Owner decision:** close B4 with the measured numbers (`docs/tt/qwen-lab-results.md` §6). IQ3_S and the 256-expert Coder run,
+  stream bit-identically and score G7 50/50; Ref A' hard is 22 / 30 against the plan's 15 because the device requantizes routed
+  experts to BFP4 (the same format as Q2_0). BFP8 routed experts stay an option for a later milestone (Coder all-layer +7.55 GB a
+  chip fits; IQ3_S +15.1 GB needs the host tier; firmware in three images).
+- Phase B is done (B1b, B2, B3, B4). Next: Phase C (multi-user batching, prefix reuse, multi-tier KV), under its own plan.
+- **Correction:** the two entries above dated 2026-12-12 (queue285 and the attribution) happened on 2026-12-11.

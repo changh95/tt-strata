@@ -63,6 +63,7 @@ Every device step ran on cores 1–7, 9–15 under `tt/tools/thermal_log.py` (ab
 - **Current limits:** single user slot (`max_users = 1`), prefix cache off (`prefix_cache_slots = 0`, `RESUME` not emitted yet; Phase C), `SAVE`/`RESTORE` unsupported (returns `SERR`), penalties use tt-lab's full-history masks (without `penalty_last_n` windowing, matching `engine_demo.py`).
 - **Rollback backup:** the previous tt-metal serving config path is preserved at `probes/p1/pg-config.txt.pre-lab`.
 - **Next (Stage 2 / Phase B):** B1b runtime `E`/`K` generalization, B2 pinned host expert tier + device pulls + Strata policies (incl. B0 P2P+pull check), B3 Zen 5 AVX-512 CPU expert lane, and B4 Coder 256-expert pack; then Phase C (prefix reuse, multi-user batching, multi-tier KV), T1 single-chip p150a, and DeepSeek V4.1-Flash on T2.
+- **Update (2026-12-11):** Phase B is done: B1b, B2, B3 (`docs/tt/expert-tier-lab.md` §3-§7) and B4 (§6 below, closed as measured). Next: Phase C, then T1 and DeepSeek V4.1-Flash.
 
 ## 6. Other packs: IQ3_S and the 256-expert Coder (B4, queue283-284, 2026-12-11)
 
@@ -113,6 +114,9 @@ as for Q2_0. MTP-4, 131K, lane off, 1,350 MHz. Evidence: `probes/p1/ql/b4i/` (IQ
     - IQ3_S, all layers BFP8: +15.1 GB a chip, about 38 GB. It does not fit without the host tier. 16 layers alone gave no gain.
     - Either needs BFP8 routed-expert firmware in all three images. The A3 study estimated 300-400 lines; batch_mtp has 544 B
       left, and the speed cost is about 3 ms a round.
+- **Closed as measured (owner, 2026-12-11).** Both packs run and are reported with their Ref A' numbers above. The gap is the
+  BFP4 expert format that Q2_0 also uses, and G7 is 50/50 for both. BFP8 routed experts (Coder all-layer fits; IQ3_S needs the host
+  tier) stay an open option for a later milestone.
 - Speed at 100% matches Q2_0, since the device experts are the same size. The Coder's prompt is 6-9% faster with half the
   experts.
 - The coder profile's 50% budget hits only 64% of picks on these code-review prompts; the Q2_0 pack at 50% hits 85%.
