@@ -65,3 +65,12 @@ def test_fillers_are_distinct_and_sized():
     prompts = [{"prompt_token_ids": [1, 2]}, {"prompt_token_ids": [3]}, {"prompt_token_ids": [4, 5, 6]}]
     a, b = PC.filler(prompts, 0, 10), PC.filler(prompts, 1, 10)
     assert len(a) == len(b) == 10 and a != b and a[0] != b[0]
+
+
+def test_fillers_stay_in_the_vocabulary_for_every_case():
+    prompts = [{"prompt_token_ids": [1, 2]}, {"prompt_token_ids": [3]}, {"prompt_token_ids": [4, 5, 6]}]
+    for case in range(4):
+        for k in range(4):
+            assert all(0 <= t < 248320 for t in PC.filler(prompts, 16 * case + k, 300))
+    with pytest.raises(ValueError):
+        PC.filler(prompts, 100000, 10)

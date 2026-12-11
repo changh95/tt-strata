@@ -48,7 +48,10 @@ def build_case(prompts: list[dict], length: int, suffix: int) -> tuple[list[int]
 
 
 def filler(prompts: list[dict], k: int, n: int) -> list[int]:
-    """Filler request k: n tokens of the third record's prompt (else the second's), shifted by k, after a token of its own."""
+    """Filler request k (0 <= k < 100,000): n tokens of the third record's prompt (else the second's), shifted by k, after a token of
+    its own (1,000 + k, inside the vocabulary)."""
+    if not 0 <= k < 100000:
+        raise ValueError(f"filler number {k} out of range")
     src = prompts[2 if len(prompts) > 2 else 1]["prompt_token_ids"]
     return [1000 + k] + [src[(i + k) % len(src)] for i in range(n - 1)]
 
@@ -150,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
                 p, s = build_case(prompts, L, ns.suffix)
                 r1 = one(eng, p, ns.gen, ns.gen_timeout)
                 for k in range(ns.evict):
-                    one(eng, filler(prompts, 97 * L + k, ns.filler_len), 8, ns.gen_timeout)
+                    one(eng, filler(prompts, 16 * len(cases) + k, ns.filler_len), 8, ns.gen_timeout)
                 r2 = one(eng, p + s, ns.gen, ns.gen_timeout)
                 r3 = one(eng, p + r1["tokens"] + s, ns.gen, ns.gen_timeout)
                 cases.append({"length": L, "suffix": ns.suffix, "r1": r1, "r2": r2, "r3": r3})
