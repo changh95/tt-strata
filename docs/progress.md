@@ -1072,3 +1072,16 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   normal gap: 22 ms). C3's subject.
 - Results: `docs/tt/qwen-lab-results.md` section 7. C1's gates all pass. Open: the owner's serving default (users x context, prefix
   cache) for `probes/p1/pg-config.txt`; then C2 (host-RAM / SSD prefix tiers, SAVE/RESTORE) and/or C3 (decode between prompt chunks).
+
+## 2026-12-12: serving default switched to 4 users x 131K with the prefix cache (owner); C2 next (owner)
+- **Owner decisions (2026-12-12):** the serving default is 4 users x 131K, prefix cache auto; Phase C continues with C2 (host-RAM / SSD
+  prefix tiers, SAVE/RESTORE) before C3.
+- `probes/p1/pg-config.txt` now names `run-configs/t2-qwen-pack-lab-bm-mtp4-bf16rtr-bfp8sh-hifi2-p4-pfx.json`: library C1 (a copy of
+  queue290's build of e917e7a4), `"parallel": 4`, `--lab-prefix-slots -1`, the start-up replay of the 13 records with
+  `--replay-gate require`. The previous config is kept in `pg-config.txt.pre-c1`.
+- **Smoke (queue293, `ql/c1e/`): PASS.** Start-up replay 13/13, server_e2e serve phase, multi_e2e with 4 clients (394 tok/s in total
+  at 1K prompts, cancel isolation, 6 requests over 4 slots) and the graceful stop. GDDR6: 31,551 MiB a chip in all (30.81 GiB).
+- queue292 (`ql/c1d/`) could not open the chips: "4-chip QB2 2-link Ethernet ring not found", twice, right after `tt-smi -r`; its
+  verdict code also had an f-string error (results read by hand). queue293 waited 60 s after the reset and ran
+  `qwen38-bm-check --only eth` first (all PASS); the ring came up. Read as links still training after the reset; noted, not yet seen
+  again.
