@@ -1095,3 +1095,13 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   (new firmware mode 3 of the hostread probe, `bench-hostread --bulk-mib`) 7.36 GB/s a chip, 29.4 GB/s over four chips (pins 2 ->
   16 -> 64 MiB a chip, 1..16 cores); NVMe O_DIRECT 4.1 GB/s write, 5.4 GB/s read. By the plan's rule (BAR reads >= 1 GB/s a chip)
   the first version spills with host BAR4 reads and restores with BAR4 writes, no firmware change. Next: C2-1, the host-RAM tier.
+
+## 2026-12-12: C2-1 PASS (queue295-297): the host-RAM prefix tier
+- Code: `4f7c830d` (tier, engine hooks, C API v3, shell options), `e24b7b84` (review fixes: spills never throw, thread join on spawn
+  failure, write-back read-back on every channel, the RAM bound vs MemAvailable, plan() counts RAM entries), `2a9b9277` (prefix_check
+  filler fix).
+- queue295 (`ql/c21/`): C2-1c PASS (4 users, 40 entries spilled, streams == C1's 4-user streams, deterministic), C2-4 PASS (13/13; speed
+  99.7-99.9% with the tiers on); C2-1a could not run (fillers out of the vocabulary). queue296 (`ql/c21b/`): exact at all lengths but only
+  4K/8K restored from RAM (2 fillers too few). **queue297 (`ql/c21c/`): C2-1a PASS**, written back from RAM and exact at 4,096 / 8,192 /
+  32,768 / 126,976; first token at 126,976 from RAM 0.47 s (cold 11.67 s); write-back 3.94 GiB in 214 ms, spill in 1.47 s.
+- Details: `docs/tt/qwen-lab-results.md` section 8. Next: C2-2 (SSD tier), then C2-3 (SAVE/RESTORE).

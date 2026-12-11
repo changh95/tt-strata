@@ -234,3 +234,28 @@ tiers RAM 64 GiB, SSD 256 GiB).
 - The plan's rule picks host BAR4 reads for the first version, since they pass 1 GB/s a chip, and needs no firmware change. A 128K
   prefix is about 1 GiB a chip: about 0.6 s to spill, about 0.2 s to write back.
 - Device writes would spill 4x faster, if the spill time shows up on a request's path.
+
+**C2-1: the host-RAM tier (code 4f7c830d, review fixes e24b7b84; queue295-297, `probes/p1/ql/c21*`).**
+- **How it works.** Entries the GDDR6 cache evicts are copied, before the device overwrites them, into anonymous host RAM through
+  the host's BAR4 path. The bytes are the cache firmware's own layout: GDN state and conv, QSA tails, PLE history, H_res, KV and idx_k
+  pages. The tier is bounded at 64 GiB, LRU, and keeps entries of at least 2,048 tokens.
+- **Write-back.** On admission, a RAM entry that beats the GDDR6 match by 256 tokens or more is written back into a slot that
+  `prepare_save` plans, then restored as usual.
+- **Options.** `--lab-prefix-ram-mib`, `--lab-prefix-spill-min`; C API v3.
+
+| gate | result |
+| --- | --- |
+| C2-1a, restore from RAM is lossless (queue297) | GDDR6 cut to 4 snapshot slots, four fillers evict P before R2. R2 restored from RAM equals R2 read cold, token for token, with reused == P, at 4,096 / 8,192 / 32,768 / 126,976; written back from RAM at every length |
+| C2-1b, first token at 126,976 | **0.47 s** from RAM (GDDR6 hit 0.19 s, cold 11.67 s) |
+| C2-1c, 4 users while entries spill (queue295) | 40 entries kept in RAM during the run; the 13 records' streams equal C1 gate A's 4-user streams, repeat identical |
+| C2-4, regression (queue295) | 13/13 records == A4 (one user, prefix off); speed with the prefix cache and RAM tier on: 8,039 / 231.8, 14,157 / 267.1, 12,393 / 227.1 tok/s (99.7-99.9%) |
+
+**Transfer times (four chips, 126,976-token entry, 3.94 GiB):**
+- write back from RAM: 214 ms (18.4 GB/s);
+- spill to RAM: 1.47 s (2.7 GB/s). The pages are scattered, so the copy reads many blocks of about 125 KB a channel; the BAR4 bench
+  reached 6.65 GB/s with 64 MiB blocks.
+- The spill happens inside another request's save. The device-write path of C2-0 (7.36 GB/s a chip) would cut it to about 0.15 s,
+  if needed.
+
+queue295's prefix_check run failed: its fillers used token ids past the vocabulary (tool bug, fixed in 2a9b9277). In queue296, two
+fillers left P in GDDR6 at 32K and 127K (exact, but restored from GDDR6); queue297 used four. Peak 59.3 C, 0 AER.
