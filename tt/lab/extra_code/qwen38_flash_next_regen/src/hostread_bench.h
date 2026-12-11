@@ -1272,3 +1272,447 @@ int run_qb2_hostwrite_probe(TtFirmwareBackend backend, const char *sim_path, siz
     std::printf("HOSTWRITE %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+
+// ---- tt-strata Q-L C2-0: the bulk device-to-host write probe and the host BAR4 DRAM bench ------------------------------------------
+namespace {
+
+constexpr size_t hostbulk_max_bytes = 64ull << 20;  // <= 64 MiB a chip (the owner's bound for C2-0, 2026-12-12)
+constexpr size_t hostbulk_tail_bytes = 64ull << 10; // the end of each core's slice: its trailer, then a guard that must stay poisoned
+constexpr uint32_t hostbulk_chunk = 16384u;
+
+struct HostBulkBuf {
+    size_t chip = 0;
+    size_t bytes = 0;
+    uint8_t *va = nullptr;
+    uint64_t iova = 0;
+    bool pinned = false;
+};
+
+void hostbulk_alloc_pin(HostBulkBuf &b) {
+    if (b.bytes == 0u || b.bytes > hostbulk_max_bytes || b.bytes % hostread_align) {
+        throw std::runtime_error("bench-hostread --bulk-mib: 2..64 MiB a chip, even");
+    }
+    // 2 MiB aligned (the slack unmapped), MADV_DONTFORK, pre-dirtied: anonymous memory only (docs/incidents/2026-12-02.md).
+    const size_t raw_bytes = b.bytes + hostread_align;
+    void *raw = mmap(nullptr, raw_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) {
+        throw std::runtime_error(std::string("bench-hostread --bulk-mib: cannot map: ") + std::strerror(errno));
+    }
+    const uintptr_t lo = uintptr_t(raw), base = (lo + hostread_align - 1u) & ~uintptr_t(hostread_align - 1u);
+    if (base > lo) {
+        munmap(raw, base - lo);
+    }
+    if (base + b.bytes < lo + raw_bytes) {
+        munmap((void *)(base + b.bytes), lo + raw_bytes - base - b.bytes);
+    }
+    b.va = (uint8_t *)base;
+    madvise(b.va, b.bytes, MADV_DONTFORK);
+    std::memset(b.va, 0, b.bytes);
+    SiliconDevice *device = silicon_device(b.chip);
+    if (!device) {
+        throw std::runtime_error("bench-hostread --bulk-mib: chip " + std::to_string(b.chip) + " is not an opened silicon device");
+    }
+    if (device->legacy_kmd) {
+        throw std::runtime_error("bench-hostread --bulk-mib needs KMD >= 2.11.0");
+    }
+    struct {
+        tenstorrent_pin_pages_in in;
+        tenstorrent_pin_pages_out_extended out;
+    } pin{};
+    pin.in.output_size_bytes = sizeof(pin.out);
+    pin.in.flags = 0u; // device-writable: FOLL_WRITE + DMA_BIDIRECTIONAL; no NOC_DMA (the low window, no iATU region)
+    pin.in.virtual_address = uint64_t(uintptr_t(b.va));
+    pin.in.size = b.bytes;
+    if (ioctl(device->fd, TENSTORRENT_IOCTL_PIN_PAGES, &pin) != 0) {
+        throw std::runtime_error("bench-hostread --bulk-mib: PIN_PAGES (writable) on chip " + std::to_string(b.chip) +
+                                 " failed: " + std::strerror(errno));
+    }
+    b.pinned = true;
+    b.iova = pin.out.physical_address;
+    require_direct_dma_range(b.iova, b.bytes);
+}
+
+void hostbulk_release(HostBulkBuf &b) {
+    if (b.pinned) {
+        if (SiliconDevice *device = silicon_device(b.chip)) {
+            tenstorrent_unpin_pages unpin{};
+            unpin.in.virtual_address = uint64_t(uintptr_t(b.va));
+            unpin.in.size = b.bytes;
+            if (ioctl(device->fd, TENSTORRENT_IOCTL_UNPIN_PAGES, &unpin) != 0) {
+                std::fprintf(stderr, "bench-hostread --bulk-mib: UNPIN_PAGES on chip %zu failed: %s\n", b.chip, std::strerror(errno));
+            }
+        }
+        b.pinned = false;
+    }
+    if (b.va) {
+        munmap(b.va, b.bytes);
+        b.va = nullptr;
+    }
+}
+
+inline uint32_t hostbulk_poison(uint32_t seq, size_t word) {
+    return 0xDEADBEEFu ^ seq ^ uint32_t(word * 2654435761u);
+}
+
+} // namespace
+
+int run_qb2_hostwrite_bulk(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t mib, size_t n_cores, size_t slots,
+                           size_t repeat) {
+    if (backend != TtFirmwareBackend::silicon) {
+        throw std::runtime_error("bench-hostread --bulk-mib runs on silicon only: it pins host memory");
+    }
+    if (chips != 1u && chips != 4u) {
+        throw std::runtime_error("bench-hostread --bulk-mib: --chips 1 or 4");
+    }
+    const size_t buf_bytes = mib << 20;
+    if (buf_bytes == 0u || buf_bytes > hostbulk_max_bytes || buf_bytes % hostread_align) {
+        throw std::runtime_error("bench-hostread --bulk-mib: 2..64 MiB a chip, even");
+    }
+    if (n_cores == 0u || n_cores > 64u || slots == 0u || slots > TT_HR_MAX_SLOTS) {
+        throw std::runtime_error("bench-hostread --bulk-mib: --cores 1..64, --slots 1..15");
+    }
+    const size_t slice = (buf_bytes / n_cores) & ~size_t(hostbulk_chunk - 1u);
+    if (slice < hostbulk_tail_bytes + hostbulk_chunk) {
+        throw std::runtime_error("bench-hostread --bulk-mib: too many cores for the buffer");
+    }
+    const size_t region = ((slice - hostbulk_tail_bytes) / hostbulk_chunk) * hostbulk_chunk; // a core's bytes, a multiple of the chunk
+    const TtMeshConfig mesh{chips == 4u ? TtMeshConfig::max_chips * TtMeshConfig::tiles_per_chip : TtMeshConfig::tiles_per_chip};
+    TtFirmwareRuntime runtime;
+    open_tt_firmware_runtime(runtime, backend, sim_path, mesh);
+    std::vector<HostBulkBuf> bufs(chips);
+    std::vector<std::vector<uint32_t>> cores(chips);
+    bool started = false;
+    const auto halt_cores = [&]() {
+        if (!started) {
+            return;
+        }
+        for (size_t chip = 0; chip < chips; ++chip) {
+            for (uint32_t c : cores[chip]) {
+                mm_open_reg(runtime.api, chip, c);
+                write_u32(runtime.api, qb2_scratch_reg_addr(chip, soft_reset_addr), all_riscv_reset_bits);
+            }
+        }
+    };
+    const auto cleanup = [&]() {
+        try {
+            halt_cores();
+        } catch (...) {
+        }
+        usleep(10000); // a write still in flight lands before its pin goes
+        for (HostBulkBuf &b : bufs) {
+            try {
+                hostbulk_release(b);
+            } catch (...) {
+            }
+        }
+    };
+    bool ok = true;
+    std::string why;
+    try {
+        for (size_t chip = 0; chip < chips; ++chip) {
+            const auto cols = discover_active_tensix_cols(runtime.api, chip);
+            for (uint32_t y : {2u, 3u, 4u, 5u, 6u, 7u}) {
+                for (uint32_t x : cols) {
+                    if (cores[chip].size() < n_cores) {
+                        cores[chip].push_back(x | (y << 6));
+                    }
+                }
+            }
+            if (cores[chip].size() < n_cores) {
+                throw std::runtime_error("bench-hostread --bulk-mib: chip " + std::to_string(chip) + " has too few Tensix cores");
+            }
+        }
+        for (size_t chip = 0; chip < chips; ++chip) {
+            HostBulkBuf &b = bufs[chip];
+            b.chip = chip;
+            b.bytes = buf_bytes;
+            const auto t_pin = std::chrono::steady_clock::now();
+            hostbulk_alloc_pin(b);
+            const double pin_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pin).count();
+            std::printf("HOSTBULK pin chip %zu: %zu MiB anonymous, device-writable (PIN_PAGES flags 0), low window: IOVA 0x%llx, "
+                        "pinned in %.2f ms; %zu cores x %zu B, %zu writes of %u B in flight each\n",
+                        chip, mib, (unsigned long long)b.iova, pin_ms, n_cores, region, slots, hostbulk_chunk);
+        }
+        std::fflush(stdout);
+        started = true;
+        halt_cores();
+        const TtHostReadCfg zero_cfg{};
+        const TtHostReadResult zero_res{};
+        const TtHostWriteResult zero_wres{};
+        for (size_t chip = 0; chip < chips; ++chip) {
+            for (uint32_t c : cores[chip]) {
+                mm_open_l1(runtime.api, chip, c);
+                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, 0u), brisc_hostread_program, sizeof(brisc_hostread_program));
+                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR), &zero_cfg, sizeof(zero_cfg));
+                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_RESULT_ADDR), &zero_res, sizeof(zero_res));
+                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HW_RESULT_ADDR), &zero_wres, sizeof(zero_wres));
+                read_u32(runtime.api, qb2_scratch_l1_addr(chip, TT_HW_RESULT_ADDR));
+                mm_open_reg(runtime.api, chip, c);
+                write_u32(runtime.api, qb2_scratch_reg_addr(chip, soft_reset_addr), all_riscv_reset_bits & ~brisc_soft_reset_bit);
+            }
+        }
+        usleep(2000);
+        std::vector<uint32_t> mhz(chips, 0u);
+        for (size_t chip = 0; chip < chips; ++chip) {
+            mhz[chip] = hostread_aiclk_mhz(runtime, chip);
+        }
+        std::vector<double> wall_us, dev_us;
+        uint32_t seq = 0u;
+        for (size_t it = 0; it < repeat && ok; ++it) {
+            if (++seq == 0u) {
+                ++seq;
+            }
+            std::vector<uint32_t> salt(chips);
+            for (size_t chip = 0; chip < chips; ++chip) {
+                salt[chip] = 0x5A5A0000u ^ (seq * 0x9E3779B9u) ^ uint32_t(chip * 0x1111u);
+                auto *w = (volatile uint32_t *)bufs[chip].va;
+                for (size_t i = 0; i < buf_bytes / 4u; ++i) {
+                    w[i] = hostbulk_poison(seq, i);
+                }
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                for (size_t k = 0; k < n_cores; ++k) {
+                    TtHostReadCfg cfg{};
+                    cfg.pcie_coord = pcie_tile_coord;
+                    const uint64_t addr = bufs[chip].iova + k * slice;
+                    const uint64_t end = addr + slice; // the core's slice: its writes stay inside it
+                    cfg.addr_lo = uint32_t(addr);
+                    cfg.addr_hi = uint32_t(addr >> 32);
+                    cfg.bytes = uint32_t(region);
+                    cfg.read_bytes = hostbulk_chunk;
+                    cfg.slots = uint32_t(slots);
+                    cfg.word0 = (seq << 20) + uint32_t(k << 14);
+                    cfg.salt = salt[chip];
+                    cfg.lo_lo = uint32_t(addr);
+                    cfg.lo_hi = uint32_t(addr >> 32);
+                    cfg.hi_lo = uint32_t(end);
+                    cfg.hi_hi = uint32_t(end >> 32);
+                    cfg.mode = 3u;
+                    constexpr uint32_t body = uint32_t(offsetof(TtHostReadCfg, pcie_coord));
+                    mm_open_l1(runtime.api, chip, cores[chip][k]);
+                    runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR + body), (const uint8_t *)&cfg + body,
+                                                 sizeof(cfg) - body);
+                    read_u32(runtime.api, qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR + body));
+                }
+            }
+            std::vector<std::thread> threads;
+            std::vector<std::string> failures(chips);
+            std::vector<double> c_wall(chips, 0.0), c_dev(chips, 0.0);
+            std::atomic<size_t> ready{0u};
+            for (size_t chip = 0; chip < chips; ++chip) {
+                threads.emplace_back([&, chip]() {
+                    ready.fetch_add(1u);
+                    while (ready.load() < chips) {
+                    }
+                    try {
+                        const auto t_post = std::chrono::steady_clock::now();
+                        for (size_t k = 0; k < n_cores; ++k) {
+                            mm_open_l1(runtime.api, chip, cores[chip][k]);
+                            write_u32(runtime.api, qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR + offsetof(TtHostReadCfg, go)), seq);
+                        }
+                        const auto deadline = t_post + std::chrono::seconds(10);
+                        for (size_t k = 0; k < n_cores; ++k) {
+                            const auto *trailer = (const volatile uint32_t *)(bufs[chip].va + k * slice + region);
+                            while (trailer[0] != seq) {
+                                if (std::chrono::steady_clock::now() > deadline) {
+                                    throw std::runtime_error("core " + std::to_string(k) + "'s trailer did not reach host memory in 10 s");
+                                }
+                            }
+                        }
+                        const auto t_seen = std::chrono::steady_clock::now();
+                        std::atomic_thread_fence(std::memory_order_acquire);
+                        c_wall[chip] = std::chrono::duration<double, std::micro>(t_seen - t_post).count();
+                        // Every byte of every slice: the chunks, the trailer, and the poisoned guard after it.
+                        for (size_t k = 0; k < n_cores; ++k) {
+                            const auto *w = (const volatile uint32_t *)(bufs[chip].va + k * slice);
+                            const uint32_t word0 = (seq << 20) + uint32_t(k << 14);
+                            for (size_t c = 0; c < region / hostbulk_chunk; ++c) {
+                                const volatile uint32_t *cw = w + c * (hostbulk_chunk / 4u);
+                                if (cw[0] != word0 + uint32_t(c) || cw[1] != ~(word0 + uint32_t(c))) {
+                                    throw std::runtime_error("core " + std::to_string(k) + " chunk " + std::to_string(c) + ": header differs");
+                                }
+                                for (uint32_t i = 2u; i < hostbulk_chunk / 4u; ++i) {
+                                    if (cw[i] != (salt[chip] ^ (i * 0x9E3779B1u))) {
+                                        throw std::runtime_error("core " + std::to_string(k) + " chunk " + std::to_string(c) + " word " +
+                                                                 std::to_string(i) + " differs");
+                                    }
+                                }
+                            }
+                            const volatile uint32_t *tr = w + region / 4u;
+                            if (tr[1] != ~seq || tr[2] != uint32_t(region) || tr[3] != salt[chip]) {
+                                throw std::runtime_error("core " + std::to_string(k) + ": the trailer differs");
+                            }
+                            for (size_t i = 4u; i < TT_HW_TRAILER_BYTES / 4u; ++i) {
+                                if (tr[i] != 0u) {
+                                    throw std::runtime_error("core " + std::to_string(k) + ": trailer word " + std::to_string(i) + " differs");
+                                }
+                            }
+                            const size_t g0 = (k * slice + region + TT_HW_TRAILER_BYTES) / 4u, g1 = ((k + 1u) * slice) / 4u;
+                            const auto *all = (const volatile uint32_t *)bufs[chip].va;
+                            for (size_t i = g0; i < g1; ++i) {
+                                if (all[i] != hostbulk_poison(seq, i)) {
+                                    throw std::runtime_error("core " + std::to_string(k) + ": guard word " + std::to_string(i - g0) +
+                                                             " past its trailer was written");
+                                }
+                            }
+                        }
+                        for (size_t i = (n_cores * slice) / 4u; i < buf_bytes / 4u; ++i) { // the buffer's end past the last slice
+                            if (((const volatile uint32_t *)bufs[chip].va)[i] != hostbulk_poison(seq, i)) {
+                                throw std::runtime_error("the buffer's end past the last slice was written");
+                            }
+                        }
+                        double max_dev = 0.0;
+                        for (size_t k = 0; k < n_cores; ++k) {
+                            mm_open_l1(runtime.api, chip, cores[chip][k]);
+                            TtHostReadResult r{};
+                            for (;;) {
+                                runtime.api.pci_mem_rd_bytes(qb2_scratch_l1_addr(chip, TT_HR_RESULT_ADDR), &r, sizeof(r));
+                                if (r.done == seq) {
+                                    break;
+                                }
+                                if (std::chrono::steady_clock::now() > deadline) {
+                                    throw std::runtime_error("core " + std::to_string(k) + " did not finish in 10 s");
+                                }
+                            }
+                            if (r.errors) {
+                                throw std::runtime_error("core " + std::to_string(k) + " refused its config");
+                            }
+                            if (mhz[chip]) {
+                                max_dev = std::max(max_dev, double((uint64_t(r.cycles_hi) << 32) | r.cycles_lo) / double(mhz[chip]));
+                            }
+                        }
+                        c_dev[chip] = max_dev;
+                    } catch (const std::exception &e) {
+                        failures[chip] = e.what();
+                    }
+                });
+            }
+            for (auto &t : threads) {
+                t.join();
+            }
+            for (size_t chip = 0; chip < chips; ++chip) {
+                if (!failures[chip].empty()) {
+                    ok = false;
+                    why = "iteration " + std::to_string(it) + " chip " + std::to_string(chip) + ": " + failures[chip];
+                    break;
+                }
+                wall_us.push_back(c_wall[chip]);
+                dev_us.push_back(c_dev[chip]);
+            }
+        }
+        const double bytes_chip = double(region) * double(n_cores);
+        const double wall_med = hostwrite_pct(wall_us, 0.5), dev_med = hostwrite_pct(dev_us, 0.5);
+        std::printf("HOSTBULK %zu MiB pinned a chip, %.1f MiB written a chip by %zu cores (%zu writes of %u B in flight each), chips %zu x "
+                    "%zu: host sees every trailer %.0f us after go median (max %.0f) = %.2f GB/s a chip, %.2f GB/s in all; device "
+                    "slowest core %.0f us median = %.2f GB/s a chip; %s\n",
+                    mib, bytes_chip / 1048576.0, n_cores, slots, hostbulk_chunk, chips, repeat, wall_med, hostwrite_pct(wall_us, 1.0),
+                    wall_med > 0.0 ? bytes_chip / (wall_med * 1e3) : 0.0, wall_med > 0.0 ? bytes_chip * double(chips) / (wall_med * 1e3) : 0.0,
+                    dev_med, dev_med > 0.0 ? bytes_chip / (dev_med * 1e3) : 0.0, ok ? "every byte verified" : ("FAIL at " + why).c_str());
+        std::fflush(stdout);
+        cleanup();
+        close_tt_firmware_runtime(runtime);
+    } catch (...) {
+        cleanup();
+        abort_tt_firmware_runtime(runtime, mesh);
+        throw;
+    }
+    std::printf("HOSTBULK %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}
+
+// The host's own BAR4 path to GDDR6 (write-combined writes, streaming-load reads; the B2 swaps' path): `mib` MiB a chip, spread over
+// the 8 channels from offset 0 (no firmware runs: the DRAM is free), all chips at once, one thread a chip; every byte read back checked.
+int run_qb2_dram_bar_bench(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t mib, size_t repeat) {
+    if (backend != TtFirmwareBackend::silicon) {
+        throw std::runtime_error("bench-hostread --dram-bar-mib runs on silicon only");
+    }
+    if (chips != 1u && chips != 4u) {
+        throw std::runtime_error("bench-hostread --dram-bar-mib: --chips 1 or 4");
+    }
+    if (mib < 8u || mib > 1024u || mib % 8u) {
+        throw std::runtime_error("bench-hostread --dram-bar-mib: 8..1024 MiB a chip, a multiple of 8");
+    }
+    const size_t bytes = mib << 20, per_ch = bytes / bh_dram_channels;
+    const TtMeshConfig mesh{chips == 4u ? TtMeshConfig::max_chips * TtMeshConfig::tiles_per_chip : TtMeshConfig::tiles_per_chip};
+    TtFirmwareRuntime runtime;
+    open_tt_firmware_runtime(runtime, backend, sim_path, mesh);
+    bool ok = true;
+    std::string why;
+    try {
+        std::vector<std::vector<uint32_t>> src(chips, std::vector<uint32_t>(bytes / 4u)), dst(chips, std::vector<uint32_t>(bytes / 4u));
+        std::vector<double> wr_ms, rd_ms;
+        for (size_t it = 0; it < repeat && ok; ++it) {
+            for (size_t chip = 0; chip < chips; ++chip) {
+                for (size_t i = 0; i < src[chip].size(); ++i) {
+                    src[chip][i] = uint32_t(i * 2654435761u) ^ uint32_t(chip * 0x01010101u) ^ uint32_t(it * 0x9E3779B9u);
+                }
+                std::fill(dst[chip].begin(), dst[chip].end(), 0u);
+            }
+            std::vector<double> c_wr(chips, 0.0), c_rd(chips, 0.0);
+            std::vector<std::string> failures(chips);
+            const auto phase = [&](bool write) {
+                std::vector<std::thread> threads;
+                std::atomic<size_t> ready{0u};
+                for (size_t chip = 0; chip < chips; ++chip) {
+                    threads.emplace_back([&, chip]() {
+                        ready.fetch_add(1u);
+                        while (ready.load() < chips) {
+                        }
+                        try {
+                            const auto t0 = std::chrono::steady_clock::now();
+                            for (uint32_t ch = 0; ch < bh_dram_channels; ++ch) {
+                                const uint32_t channel = uint32_t(chip * bh_dram_channels + ch);
+                                const auto *s = (const std::byte *)src[chip].data() + ch * per_ch;
+                                auto *d = (std::byte *)dst[chip].data() + ch * per_ch;
+                                if (write) {
+                                    write_dram_bytes(runtime.api, channel, 0u, s, per_ch);
+                                } else {
+                                    for (size_t off = 0; off < per_ch; off += (64u << 20)) {
+                                        const uint32_t n = uint32_t(std::min<size_t>(per_ch - off, 64u << 20));
+                                        runtime.api.pci_mem_rd_bytes(dram_addr(channel, off), d + off, n);
+                                    }
+                                }
+                            }
+                            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+                            (write ? c_wr : c_rd)[chip] = ms;
+                        } catch (const std::exception &e) {
+                            failures[chip] = e.what();
+                        }
+                    });
+                }
+                for (auto &t : threads) {
+                    t.join();
+                }
+            };
+            phase(true);
+            phase(false);
+            for (size_t chip = 0; chip < chips && ok; ++chip) {
+                if (!failures[chip].empty()) {
+                    ok = false;
+                    why = "chip " + std::to_string(chip) + ": " + failures[chip];
+                } else if (src[chip] != dst[chip]) {
+                    size_t i = 0;
+                    while (i < src[chip].size() && src[chip][i] == dst[chip][i]) {
+                        ++i;
+                    }
+                    ok = false;
+                    why = "chip " + std::to_string(chip) + ": read-back word " + std::to_string(i) + " differs";
+                }
+                wr_ms.push_back(c_wr[chip]);
+                rd_ms.push_back(c_rd[chip]);
+            }
+        }
+        const double w = hostwrite_pct(wr_ms, 0.5), r = hostwrite_pct(rd_ms, 0.5);
+        std::printf("DRAMBAR %zu MiB a chip over %zu channels, chips %zu x %zu: host WC write %.1f ms median = %.2f GB/s a chip (%.2f in all); "
+                    "host streaming read %.1f ms median = %.2f GB/s a chip (%.2f in all); %s\n",
+                    mib, bh_dram_channels, chips, repeat, w, w > 0.0 ? double(bytes) / (w * 1e6) : 0.0,
+                    w > 0.0 ? double(bytes) * double(chips) / (w * 1e6) : 0.0, r, r > 0.0 ? double(bytes) / (r * 1e6) : 0.0,
+                    r > 0.0 ? double(bytes) * double(chips) / (r * 1e6) : 0.0, ok ? "every byte read back equal" : ("FAIL at " + why).c_str());
+        std::fflush(stdout);
+        close_tt_firmware_runtime(runtime);
+    } catch (...) {
+        abort_tt_firmware_runtime(runtime, mesh);
+        throw;
+    }
+    std::printf("DRAMBAR %s\n", ok ? "PASS" : "FAIL");
+    return ok ? 0 : 1;
+}

@@ -223,6 +223,82 @@ void run_write(volatile TtHostReadCfg &cfg, volatile TtHostReadResult &res, uint
     FENCE();
 }
 
+// Mode 3 (tt-strata Q-L C2-0): the region [base, base + bytes) from `slots` chunk buffers, then the trailer (hostread.h).
+void run_bulk(volatile TtHostReadCfg &cfg, volatile TtHostReadResult &res, uint32_t go) {
+    volatile TtHostWriteResult &wres = *(volatile TtHostWriteResult *)TT_HW_RESULT_ADDR;
+    const uint64_t base = (uint64_t(cfg.addr_hi) << 32) | cfg.addr_lo;
+    const uint64_t lo = (uint64_t(cfg.lo_hi) << 32) | cfg.lo_lo, hi = (uint64_t(cfg.hi_hi) << 32) | cfg.hi_lo;
+    const uint32_t bytes = cfg.bytes, chunk = cfg.read_bytes, slots = cfg.slots, word0 = cfg.word0, salt = cfg.salt;
+    const uint32_t pcie_coord = cfg.pcie_coord;
+    const uint32_t tr_addr = TT_HR_RING_ADDR + slots * chunk; // the trailer's L1, after the chunk buffers
+    const bool valid = chunk % 64u == 0u && chunk != 0u && chunk <= TT_HR_MAX_READ_BYTES && bytes != 0u && bytes % chunk == 0u &&
+                       slots >= 1u && slots <= TT_HR_MAX_SLOTS && slots * chunk + TT_HW_TRAILER_BYTES <= TT_HR_RING_BYTES - 64u &&
+                       lo < hi && base >= lo && base < hi && uint64_t(bytes) + TT_HW_TRAILER_BYTES <= hi - base;
+    uint32_t writes = 0u;
+    uint64_t t0 = 0u, t_fence = 0u, t1 = 0u;
+    if (valid) {
+        for (uint32_t s = 0u; s < slots; ++s) {
+            volatile uint32_t *w = (volatile uint32_t *)(TT_HR_RING_ADDR + s * chunk);
+            for (uint32_t i = 2u; i < chunk / 4u; ++i) {
+                w[i] = salt ^ (i * 0x9E3779B1u);
+            }
+        }
+        volatile uint32_t *tr = (volatile uint32_t *)tr_addr;
+        tr[0] = go;
+        tr[1] = ~go;
+        tr[2] = bytes;
+        tr[3] = salt;
+        for (uint32_t i = 4u; i < TT_HW_TRAILER_BYTES / 4u; ++i) {
+            tr[i] = 0u;
+        }
+        FENCE();
+        t0 = wall_clock();
+        const uint32_t n = bytes / chunk;
+        for (uint32_t k = 0u; k < n; ++k) {
+            const uint32_t s = k % slots;
+            if (k >= slots) {
+                while (outstanding(s + 1u)) { // the slot's previous chunk has left L1 (acked)
+                }
+            }
+            volatile uint32_t *w = (volatile uint32_t *)(TT_HR_RING_ADDR + s * chunk);
+            w[0] = word0 + k;
+            w[1] = ~(word0 + k);
+            FENCE();
+            write_async(s + 1u, pcie_coord, base + uint64_t(k) * chunk, TT_HR_RING_ADDR + s * chunk, chunk);
+            ++writes;
+        }
+        for (uint32_t s = 0u; s < slots; ++s) {
+            while (outstanding(s + 1u)) {
+            }
+        }
+        read_async(ID_FENCE, pcie_coord, base, FENCE_L1, 64u); // PCIe: a read does not pass the posted writes before it
+        while (outstanding(ID_FENCE)) {
+        }
+        t_fence = wall_clock();
+        write_async(ID_WRITE, pcie_coord, base + bytes, tr_addr, TT_HW_TRAILER_BYTES);
+        ++writes;
+        while (outstanding(ID_WRITE)) {
+        }
+        t1 = wall_clock();
+    }
+    wres.rec_cycles = uint32_t(t1 - t0);
+    wres.fence_cycles = uint32_t(t_fence - t0);
+    wres.rt_cycles = 0u;
+    wres.in_errors = valid ? 0u : 0xFFFFFFFFu;
+    wres.in_first_bad = 0xFFFFFFFFu;
+    wres.writes = writes;
+    res.cycles_lo = uint32_t(t1 - t0);
+    res.cycles_hi = uint32_t((t1 - t0) >> 32);
+    res.errors = valid ? 0u : 0xFFFFFFFFu;
+    res.first_bad = 0xFFFFFFFFu;
+    res.reads = writes;
+    res.start_lo = uint32_t(t0);
+    res.start_hi = uint32_t(t0 >> 32);
+    FENCE();
+    res.done = go;
+    FENCE();
+}
+
 } // namespace
 
 extern "C" void brisc_main() {
@@ -240,6 +316,10 @@ extern "C" void brisc_main() {
         FENCE();
         if (cfg.mode == 1u || cfg.mode == 2u) {
             run_write(cfg, res, go);
+            continue;
+        }
+        if (cfg.mode == 3u) {
+            run_bulk(cfg, res, go);
             continue;
         }
         const uint64_t base = (uint64_t(cfg.addr_hi) << 32) | cfg.addr_lo;

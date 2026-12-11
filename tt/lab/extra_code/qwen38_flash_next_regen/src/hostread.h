@@ -11,6 +11,10 @@
 // a non-posted read of the record's first word has fenced them, a 64-byte trailer whose first word is `go`; the host polls the trailer
 // in its own memory. With `mode` 2 it then waits for the host's MMIO partial: `in_bytes` at TT_HW_INBOX_ADDR, then `go` written to
 // TT_HW_INBOX_SEQ_ADDR, and checks it (word i = (i + go) ^ salt ^ 0xA5A5A5A5). TtHostWriteResult holds the write mode's timings.
+// tt-strata Q-L C2-0 (the bulk device-to-host write probe, `bench-hostread --bulk-mib N`): with `mode` 3 the core WRITES its region of
+// `bytes` (a multiple of `read_bytes`) into the device-writable host buffer from `slots` L1 chunk buffers, `slots` non-posted writes in
+// flight (slot s under transaction id s + 1). Chunk k carries word 0 = word0 + k, word 1 = ~(word0 + k), and word i >= 2 =
+// salt ^ (i * 0x9E3779B1); after every write is acked and a non-posted read has fenced them, the same 64-byte trailer as modes 1/2.
 #pragma once
 
 #include <stdint.h>
@@ -37,7 +41,7 @@ struct TtHostReadCfg {
     uint32_t lo_hi;
     uint32_t hi_lo;
     uint32_t hi_hi;
-    uint32_t mode;     // 0 read (B0), 1 write a record, 2 write a record and wait for the host's partial (B3 step 1)
+    uint32_t mode;     // 0 read (B0), 1 write a record, 2 write a record and wait for the host's partial (B3 step 1), 3 bulk write (C2-0)
     uint32_t in_bytes; // mode 2: the partial's bytes, a multiple of 64 up to TT_HW_INBOX_BYTES
 };
 

@@ -61,3 +61,12 @@ int run_qb2_hostpin_probe(TtFirmwareBackend backend, const char *sim_path, size_
 // 1 the first mismatch or timeout (it stops there). Defined in the tt-lab binary only (hostread_bench.h).
 int run_qb2_hostwrite_probe(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t rec_bytes, size_t in_bytes,
                             size_t repeat);
+// tt-strata Q-L C2-0, the bulk device-to-host write probe (`bench-hostread --bulk-mib N [--cores C] [--slots S]`): N (2..64, even) MiB
+// of anonymous memory a chip pinned device-writable; C cores a chip each write their slice (S non-posted 16 KiB writes in flight,
+// firmware mode 3), then a trailer; the host waits for every trailer and checks every byte of the buffer (chunk headers, pattern,
+// trailers, the poisoned guards). Prints a HOSTBULK line (host-seen and device rates); returns 0 pass, 1 the first mismatch or timeout.
+int run_qb2_hostwrite_bulk(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t mib, size_t cores, size_t slots,
+                           size_t repeat);
+// tt-strata Q-L C2-0, the host's BAR4 path to GDDR6 (`bench-hostread --dram-bar-mib N`): N MiB a chip over the 8 channels, written
+// (write-combined) and read back (streaming loads) by one host thread a chip, all chips at once; every byte compared. DRAMBAR line.
+int run_qb2_dram_bar_bench(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t mib, size_t repeat);

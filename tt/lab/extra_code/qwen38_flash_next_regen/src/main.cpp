@@ -39,6 +39,8 @@ void usage(const char *program) {
         << "       " << program << " bench-hostread --device [--chips 1|4] [--mib 64..1024] [--iatu] [--small-pages] [--repeat N]\n"
         << "       " << program << " bench-hostread --device [--chips 1|4] --pin-mib 1024..16384 [--chunk-mib 0|1024] [--repeat N]\n"
         << "       " << program << " bench-hostread --device [--chips 1|4] --write-bytes 64..61376 [--exchange 64..65536] [--repeat N]\n"
+        << "       " << program << " bench-hostread --device [--chips 1|4] --bulk-mib 2..64 [--cores 1..64] [--slots 1..15] [--repeat N]\n"
+        << "       " << program << " bench-hostread --device [--chips 1|4] --dram-bar-mib 8..1024 [--repeat N]\n"
         << "       " << program << " qwen38-check (--sim LIBTTSIM | --device) [--chips 1|4] [--only NAME]\n"
         << "       " << program
         << " qwen38-run (--sim LIBTTSIM | --device) --model-dir DIR [--tokens CSV] [--max-tokens N] [--max-layers N]\n"
@@ -204,6 +206,10 @@ int main(int argc, char **argv) {
     size_t hostpin_chunk_mib = 0;
     size_t hostwrite_bytes = 0;
     size_t hostwrite_exchange = 0;
+    size_t hostbulk_mib = 0;
+    size_t hostbulk_cores = 4;
+    size_t hostbulk_slots = 8;
+    size_t drambar_mib = 0;
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
         const bool has_value = i + 1 < argc;
@@ -386,6 +392,16 @@ int main(int argc, char **argv) {
         } else if (command == "bench-hostread" && arg == "--exchange" && has_value &&
                    parse_size(argv[i + 1], &hostwrite_exchange) && hostwrite_exchange) {
             ++i;
+        } else if (command == "bench-hostread" && arg == "--bulk-mib" && has_value && parse_size(argv[i + 1], &hostbulk_mib) &&
+                   hostbulk_mib) {
+            ++i;
+        } else if (command == "bench-hostread" && arg == "--cores" && has_value && parse_size(argv[i + 1], &hostbulk_cores)) {
+            ++i;
+        } else if (command == "bench-hostread" && arg == "--slots" && has_value && parse_size(argv[i + 1], &hostbulk_slots)) {
+            ++i;
+        } else if (command == "bench-hostread" && arg == "--dram-bar-mib" && has_value && parse_size(argv[i + 1], &drambar_mib) &&
+                   drambar_mib) {
+            ++i;
         } else {
             std::cerr << "invalid argument for " << command << ": " << arg << '\n';
             usage(argv[0]);
@@ -410,6 +426,15 @@ int main(int argc, char **argv) {
             }
             if (command == "bench-eth") {
                 return run_qb2_eth_bench(backend, sim_path, repeat) ? 0 : 1;
+            }
+            if (command == "bench-hostread" && (hostbulk_mib || drambar_mib)) {
+                if (hostwrite_bytes || hostwrite_exchange || hostpin_mib || hostpin_chunk_mib || hostread_mib != 256 || hostread_iatu ||
+                    hostread_small_pages || (hostbulk_mib && drambar_mib)) {
+                    std::cerr << "bench-hostread: --bulk-mib or --dram-bar-mib, alone (with --cores/--slots, --chips, --repeat)\n";
+                    return 2;
+                }
+                return hostbulk_mib ? run_qb2_hostwrite_bulk(backend, sim_path, chips, hostbulk_mib, hostbulk_cores, hostbulk_slots, repeat)
+                                    : run_qb2_dram_bar_bench(backend, sim_path, chips, drambar_mib, repeat);
             }
             if (command == "bench-hostread" && hostwrite_bytes) {
                 if (hostpin_mib || hostpin_chunk_mib || hostread_mib != 256 || hostread_iatu || hostread_small_pages) {
