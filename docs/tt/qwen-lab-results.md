@@ -259,3 +259,21 @@ tiers RAM 64 GiB, SSD 256 GiB).
 
 queue295's prefix_check run failed: its fillers used token ids past the vocabulary (tool bug, fixed in 2a9b9277). In queue296, two
 fillers left P in GDDR6 at 32K and 127K (exact, but restored from GDDR6); queue297 used four. Peak 59.3 C, 0 AER.
+
+**C2-2: the SSD tier (code b134d95b; queue298, `probes/p1/ql/c22/`).**
+- **How it works.** Entries the RAM tier lets go (LRU), or that never fit it, become files in one directory: 4 KiB-aligned parts,
+  O_DIRECT, a 64 MiB staging buffer. Each file carries a model and layout fingerprint and is refused under another model or layout.
+  The tier is LRU within 256 GiB.
+- **A hit.** The file is read back and deleted, then written back into GDDR6.
+- **Housekeeping.** The directory's `*.q38pfx` files are removed at start and at shutdown.
+- **Options.** `--lab-prefix-ssd-mib`, `--lab-prefix-ssd-dir` (default `$STRATA_DATA/prefix-cache`).
+
+| gate | result |
+| --- | --- |
+| C2-2, restore from SSD is lossless (RAM tier 1 MiB, so every entry goes straight to SSD) | R2 equals R2 read cold, token for token, with reused == P, at 4,096 / 8,192 / 32,768 / 126,976; read back from SSD and written back at every length |
+| first token at 126,976 from SSD | **2.43 s** (RAM 0.47 s, GDDR6 0.19 s, cold 11.68 s) |
+| files left after the engine quit | 0 |
+
+- Store to SSD: a 4K entry (237 MiB) in about 75 ms, an 8K entry in about 110 ms.
+- Read back: 3.94 GiB in 1.93 s (2.0 GB/s, single-threaded through one staging buffer; NVMe reads 5.4 GB/s by dd). Parallel reads
+  per chip blob would bring it near 0.8 s.

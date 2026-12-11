@@ -1105,3 +1105,9 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   4K/8K restored from RAM (2 fillers too few). **queue297 (`ql/c21c/`): C2-1a PASS**, written back from RAM and exact at 4,096 / 8,192 /
   32,768 / 126,976; first token at 126,976 from RAM 0.47 s (cold 11.67 s); write-back 3.94 GiB in 214 ms, spill in 1.47 s.
 - Details: `docs/tt/qwen-lab-results.md` section 8. Next: C2-2 (SSD tier), then C2-3 (SAVE/RESTORE).
+
+## 2026-12-12: C2-2 PASS (queue298): the SSD prefix tier
+- Code `b134d95b` (prefix files with a model/layout fingerprint, O_DIRECT; the SSD tier under the RAM tier; C API/shell options).
+- queue298 (`ql/c22/`): with the RAM tier at 1 MiB every entry went straight to SSD; restores from SSD exact at 4,096 / 8,192 / 32,768
+  / 126,976 (R2 == cold, reused == P), first token at 126,976 from SSD 2.43 s (cold 11.68 s); 0 files left after the engine quit.
+  Details: `docs/tt/qwen-lab-results.md` section 8. Next: C2-3 (SAVE/RESTORE session files).
