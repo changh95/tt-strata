@@ -63,3 +63,34 @@ Every device step ran on cores 1–7, 9–15 under `tt/tools/thermal_log.py` (ab
 - **Current limits:** single user slot (`max_users = 1`), prefix cache off (`prefix_cache_slots = 0`, `RESUME` not emitted yet; Phase C), `SAVE`/`RESTORE` unsupported (returns `SERR`), penalties use tt-lab's full-history masks (without `penalty_last_n` windowing, matching `engine_demo.py`).
 - **Rollback backup:** the previous tt-metal serving config path is preserved at `probes/p1/pg-config.txt.pre-lab`.
 - **Next (Stage 2 / Phase B):** B1b runtime `E`/`K` generalization, B2 pinned host expert tier + device pulls + Strata policies (incl. B0 P2P+pull check), B3 Zen 5 AVX-512 CPU expert lane, and B4 Coder 256-expert pack; then Phase C (prefix reuse, multi-user batching, multi-tier KV), T1 single-chip p150a, and DeepSeek V4.1-Flash on T2.
+
+## 6. Other packs: IQ3_S and the 256-expert Coder (B4, queue283-284, 2026-12-11)
+
+Both packs were converted with the B1b converter (`fa47f30e`; IQ2_S dequant added there). The device runs routed experts as BFP4,
+as for Q2_0. MTP-4, 131K, lane off, 1,350 MHz. Evidence: `probes/p1/ql/b4i/` (IQ3_S) and `probes/p1/ql/b4c/` (Coder).
+
+| pack | experts | G7 | Ref A' hard (bound 15) | 13 records x 2 | output tok/s 1K / 4K / 32K | prompt tok/s 1K / 4K / 32K |
+| --- | --- | ---: | ---: | --- | --- | --- |
+| Q2_0 (A3/A4, queue272 speed) | 512 | 49/50 | 11 | identical | 232.0 / 267.5 / 227.8 | 8,032 / 14,132 / 12,377 |
+| IQ3_S (`lab-weights/iq3_s-3973bdbd2b10`) | 512 | **50/50** | **22** | identical | 254.5 / 250.2 / 230.4 | 8,013 / 14,179 / 12,370 |
+| Coder IQ1_M (`lab-weights/iq1_m-d0b5b7b37003`) | 256 (MTP 512) | **50/50** | **30** (json record fails) | identical | 242.2 / 247.6 / 235.5 | 8,784 / 14,923 / 12,884 |
+| Coder at a 50% expert budget (coder profile, 64% hit rate) | 256 | - | - | - | 85.7 / 91.1 / 75.3 | 1,570 / 3,691 / 3,465 |
+
+- **Both packs run correctly in the engine sense.**
+  - Streams repeat bit-identically.
+  - The Coder loads with `experts=256(mtp=512) top_k=10`, and its slot read-back is 4704/4704. This is B1b's runtime E on a real
+    model.
+  - G7 is 50/50 for both.
+- **Both exceed the B4 plan's Ref A' bound.**
+  - Ref A' compares the device with a CPU forward of each pack's own dequantized values.
+  - The IQ packs' experts, at about 3.5 bits, lose more to BFP4 than Q2_0's 2-bit values do. That is the likely cause for IQ3_S:
+    margins with a median of 0.40 nats, two above 0.8, none at the first token.
+  - The Coder also has two first-token mismatches with large margins: json 3.35 nats, document 1.32. The first token comes from
+    the prefill's last logits, so a 256-expert prefill path is not ruled out. pf-check moe-full covered E = 256 only with
+    K = 8 and the sharded router.
+  - Not settled yet. A `lab_emu` run (the device's numerics on the CPU) would separate precision from a bug.
+- Speed at 100% matches Q2_0, since the device experts are the same size. The Coder's prompt is 6-9% faster with half the
+  experts.
+- The coder profile's 50% budget hits only 64% of picks on these code-review prompts; the Q2_0 pack at 50% hits 85%.
+- The Coder gate script's final verdict step read the IQ3_S paths and crashed. The numbers above come from the result files.
+

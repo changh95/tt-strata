@@ -982,3 +982,25 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
 - Wider CPU activations are left for DeepSeek.
 - **Next: B4** (Coder 256-expert pack and IQ3_S; plan approved 2026-12-11).
 
+## 2026-12-11: B4 runs: IQ3_S and the 256-expert Coder work, G7 50/50 each; Ref A' above the bound (22 / 30)
+
+- **IQ3_S** (512 experts; queue284):
+  - 13/13 streams, repeat bit-identical;
+  - G7 50/50;
+  - speed equals Q2_0's: 254.5 / 250.2 / 230.4 tok/s at 1K / 4K / 32K;
+  - Ref A' hard 22 (bound 15); the json record passes.
+- **Coder** (256 of 512 experts kept; queue283): the first real 256-expert run.
+  - `experts=256(mtp=512) top_k=10`, slot read-back 4704/4704;
+  - 13/13 streams, repeat bit-identical;
+  - G7 50/50;
+  - speed 242.2 / 247.6 / 235.5 tok/s at 1K / 4K / 32K, and prompt 6-9% faster than Q2_0;
+  - Ref A' hard 30, and the json record fails;
+  - at a 50% budget with the coder profile: 85.7 / 91.1 / 75.3 tok/s (64% hit rate).
+- **Reading:**
+  - BFP4 device experts follow the 3.5-bit IQ packs less closely than the 2-bit Q2_0. That explains IQ3_S.
+  - The Coder also has two large first-token mismatches (json 3.35 nats, document 1.32). Its 256-expert prefill path still needs
+    a check: `lab_emu`, and moe-full at E = 256, K = 10 with an unsharded router.
+- New tooling (`839081da`): Ref A' for expert-pruned packs. It routes over the pack's 256 router rows, with zero experts above
+  them.
+- Details: `docs/tt/qwen-lab-results.md` §6.
+
