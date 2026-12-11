@@ -121,3 +121,29 @@ def test_the_tool_measures_cancels_one_client_alone_and_queues_beyond_the_slots(
     q = rep["phases"]["queue"]
     assert q["sent"] == 5 and q["answered"] == 5
     assert engine.alive() and engine.rid_q == {}
+
+
+def test_parse_sweep():
+    assert E.parse_sweep("1:1024, 8:4096") == [(1, 1024), (8, 4096)]
+    assert E.parse_sweep("") == []
+    for bad in ("x:1", "1:", "0:100", "4"):
+        with pytest.raises(ValueError):
+            E.parse_sweep(bad)
+
+
+def test_the_sweep_phase_needs_pairs(tmp_path):
+    with pytest.raises(SystemExit):
+        E.main(["--port", "1", "--out", str(tmp_path / "r.json"), "--phases", "sweep"])
+
+
+@pytest.mark.slow
+def test_the_sweep_runs_every_pair_on_one_server(multi_server, tmp_path):
+    engine, port = multi_server
+    out = tmp_path / "report.json"
+    rc = E.main(["--port", str(port), "--out", str(out), "--phases", "sweep", "--sweep", "1:200,3:200", "--max-tokens", "12",
+                 "--timeout", "60"])
+    rep = json.loads(out.read_text())
+    assert rc == 0 and rep["ok"], json.dumps(rep, indent=1)[:2000]
+    runs = rep["phases"]["sweep"]["runs"]
+    assert [(r["clients"], len(r["requests"])) for r in runs] == [(1, 1), (3, 3)]
+    assert all(q["output_tokens"] == 12 for r in runs for q in r["requests"])

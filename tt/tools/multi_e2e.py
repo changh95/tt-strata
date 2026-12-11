@@ -6,6 +6,8 @@
 
 The server must already run (`python -m serve.server --engine strata --config cfg.json`) with a config whose `"parallel": N` made the
 engine answer READY ... multi=N; the report keeps the server's own figure (/v1/status concurrency.serving). Standard library only.
+`--serve-config CFG` starts that server itself (tt/tools/server_e2e.py's Server, on --port), waits for it to load, runs the phases,
+then stops it the graceful way (SIGTERM: the server sends QUIT) and checks that the engine exits and the chips are free (needs psutil).
   throughput  N streamed greedy requests sent together, each its own prompt of about --prompt-tokens tokens (sized with the server's
               /v1/messages/count_tokens; 0: a short question). Per request: TTFT (the send to the first content or reasoning chunk),
               output tokens (the last chunk's usage), output tok/s from the first to the last chunk ((tokens - 1) / time), the server's
@@ -262,7 +264,31 @@ def phase_queue(cl: Client, ns) -> dict:
             "requests": [request_figures(r) for r in results]}
 
 
-PHASES = {"throughput": phase_throughput, "cancel": phase_cancel, "queue": phase_queue}
+def parse_sweep(text: str) -> list[tuple[int, int]]:
+    """`--sweep 1:1024,8:4096` -> [(1, 1024), (8, 4096)]: (clients, prompt tokens) pairs."""
+    out = []
+    for part in (p for p in text.split(",") if p.strip()):
+        c, _, t = part.partition(":")
+        if not c.strip().isdigit() or not t.strip().isdigit() or int(c) < 1:
+            raise ValueError(f"--sweep wants CLIENTS:PROMPT_TOKENS pairs, got {part!r}")
+        out.append((int(c), int(t)))
+    return out
+
+
+def phase_sweep(cl: Client, ns) -> dict:
+    """The throughput phase once per --sweep pair, on the one server (a fresh seed each, so no run reuses another's prefix)."""
+    runs, ok = [], True
+    for k, (clients, tokens) in enumerate(parse_sweep(ns.sweep)):
+        sub = argparse.Namespace(**{**vars(ns), "clients": clients, "prompt_tokens": tokens, "seed": ns.seed + 100 + k})
+        res = phase_throughput(cl, sub)
+        runs.append({"clients": clients, "prompt_tokens": tokens, "ok": res["ok"], "summary": res["summary"], "requests": res["requests"]})
+        ok = ok and res["ok"]
+        print(f"[multi_e2e] sweep {clients} x {tokens}: {'ok' if res['ok'] else 'FAIL'} {json.dumps(res['summary'])}", flush=True)
+    return {"ok": ok and bool(runs), "runs": runs, "summary": [{"clients": r["clients"], "prompt_tokens": r["prompt_tokens"], **r["summary"]}
+                                                              for r in runs]}
+
+
+PHASES = {"throughput": phase_throughput, "cancel": phase_cancel, "queue": phase_queue, "sweep": phase_sweep}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -278,11 +304,75 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--cancel-after", type=int, default=8, help="the cancel phase: chunks the first client reads before it hangs up")
     ap.add_argument("--seed", type=int, default=0, help="the prompts' notes")
     ap.add_argument("--timeout", type=float, default=1800.0, help="seconds a request may take")
+    ap.add_argument("--serve-config", default=None, help="start the server with this run-config, and stop it at the end")
+    ap.add_argument("--sweep", default="", help="the sweep phase's CLIENTS:PROMPT_TOKENS pairs, e.g. 1:1024,2:1024,4:1024,8:1024")
+    ap.add_argument("--load-timeout", type=float, default=1800.0)
     ns = ap.parse_args(argv)
     phases = [p for p in ns.phases.split(",") if p]
     bad = [p for p in phases if p not in PHASES]
     if bad:
         ap.error(f"unknown phases {bad}; known: {', '.join(PHASES)}")
+    if "sweep" in phases:
+        try:
+            if not parse_sweep(ns.sweep):
+                ap.error("the sweep phase needs --sweep CLIENTS:PROMPT_TOKENS,...")
+        except ValueError as e:
+            ap.error(str(e))
+    if ns.serve_config:
+        return serve_and_run(ns, phases)
+    return run(ns, phases)
+
+
+def serve_and_run(ns, phases: list[str]) -> int:
+    """--serve-config: the server's whole life around run(); the report gains `serve` (load time, the graceful stop)."""
+    import signal
+    import subprocess
+
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    import server_e2e as SE  # noqa: E402 - psutil, only for this mode
+
+    out = Path(ns.out)
+    with socket.socket() as s:
+        if s.connect_ex((ns.host, ns.port)) == 0:
+            print(f"multi_e2e: port {ns.port} is in use", file=sys.stderr)
+            return 2
+    if not SE.chips_free():
+        print("multi_e2e: the chips are not free", file=sys.stderr)
+        return 2
+    server = SE.Server(ns.serve_config, ns.port, out.with_suffix(".server.log"))
+    serve: dict = {"config": ns.serve_config}
+    rc = 1
+    try:
+        loaded = server.wait_loaded(ns.load_timeout)
+        serve["loaded_after_s"] = round(loaded, 1) if loaded is not None else None
+        engines = server.engine_pids()
+        serve["engine_pids"] = engines
+        if loaded is None or len(engines) != 1:
+            print(f"multi_e2e: the server did not load one engine ({serve})", file=sys.stderr)
+        else:
+            rc = run(ns, phases)
+    finally:
+        engines = server.engine_pids()
+        if server.p.poll() is None:
+            server.p.send_signal(signal.SIGTERM)                  # the server's graceful stop: it sends QUIT to the engine
+            try:
+                serve["server_exit"] = server.p.wait(timeout=180)
+            except subprocess.TimeoutExpired:
+                serve["server_exit"] = None
+        took = [SE.gone(pid, 120) for pid in engines]
+        serve["engine_gone_after_s"] = [round(t, 1) if t is not None else None for t in took]
+        serve["chips_free_after_s"] = SE.free_within(60)
+    serve["ok"] = (rc == 0 and serve.get("server_exit") is not None and all(t is not None for t in took)
+                   and serve["chips_free_after_s"] is not None)
+    print(f"[multi_e2e] serve: {'ok' if serve['ok'] else 'FAIL'} {json.dumps(serve)}", flush=True)
+    doc = json.loads(out.read_text()) if out.exists() else {"phases": {}, "ok": False}
+    doc["serve"] = serve
+    doc["ok"] = bool(doc.get("ok")) and serve["ok"]
+    out.write_text(json.dumps(doc, indent=1, sort_keys=True) + "\n")
+    return 0 if doc["ok"] else 1
+
+
+def run(ns, phases: list[str]) -> int:
     cl = Client(ns.host, ns.port, ns.timeout)
     report: dict = {"clients": ns.clients, "prompt_tokens": ns.prompt_tokens, "max_tokens": ns.max_tokens, "phases": {}, "ok": True}
     try:
