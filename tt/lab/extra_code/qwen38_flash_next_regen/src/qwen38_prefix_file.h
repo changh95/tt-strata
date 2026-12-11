@@ -150,13 +150,18 @@ struct Reader {
 
 } // namespace detail
 
-// Writes h to path (replacing it) and returns the file's bytes. Throws on any failure (the partial file is removed).
-inline uint64_t write_prefix_file(const std::string &path, uint64_t fingerprint, const PrefixHostTier::HEntry &h) {
+// Writes the entries to path back to back (a session file holds a conversation's end state and its turn checkpoint; the SSD tier
+// writes one) and returns the file's bytes. Throws on any failure (the partial file is removed).
+inline uint64_t write_prefix_entries(const std::string &path, uint64_t fingerprint, const std::vector<const PrefixHostTier::HEntry *> &es) {
     detail::AlignedBuf st(kPrefixFileStage);
     detail::Fd f;
     f.fd = detail::open_direct(path, O_WRONLY | O_CREAT | O_TRUNC);
     if (f.fd < 0) throw std::runtime_error("prefix file " + path + ": " + std::strerror(errno));
     try {
+      detail::Writer w{f.fd, st};
+      if (es.empty()) throw std::logic_error("prefix file: no entry");
+      for (const PrefixHostTier::HEntry *hp : es) {
+        const PrefixHostTier::HEntry &h = *hp;
         std::string media;
         for (const auto &mk : h.media_keys) {
             const uint64_t pos = mk.first;
@@ -179,7 +184,6 @@ inline uint64_t write_prefix_file(const std::string &path, uint64_t fingerprint,
         hd.ple_prev[0] = h.ple_prev[0];
         hd.ple_prev[1] = h.ple_prev[1];
         hd.per_chip_bytes = h.chip_blob.empty() ? 0u : h.chip_blob[0].size();
-        detail::Writer w{f.fd, st};
         w.put(&hd, sizeof(hd));
         w.align();
         w.put(h.tokens.data(), h.tokens.size() * sizeof(int32_t));
@@ -192,6 +196,7 @@ inline uint64_t write_prefix_file(const std::string &path, uint64_t fingerprint,
             w.put(b.data(), b.size());
             w.align();
         }
+      }
         w.finish();
         if (::fdatasync(f.fd) != 0) throw std::runtime_error(std::string("prefix file fdatasync: ") + std::strerror(errno));
         return w.written;
@@ -201,17 +206,13 @@ inline uint64_t write_prefix_file(const std::string &path, uint64_t fingerprint,
     }
 }
 
-// Reads a file written by write_prefix_file; refuses another magic, version or fingerprint (std::runtime_error with the reason).
-inline PrefixHostTier::HEntry read_prefix_file(const std::string &path, uint64_t fingerprint, bool header_only = false,
-                                               uint64_t *file_bytes = nullptr) {
-    detail::AlignedBuf st(kPrefixFileStage);
-    detail::Fd f;
-    f.fd = detail::open_direct(path, O_RDONLY);
-    if (f.fd < 0) throw std::runtime_error("prefix file " + path + ": " + std::strerror(errno));
-    struct stat sb{};
-    if (::fstat(f.fd, &sb) != 0) throw std::runtime_error("prefix file " + path + ": cannot stat");
-    if (file_bytes) *file_bytes = uint64_t(sb.st_size);
-    detail::Reader r{f.fd, st};
+inline uint64_t write_prefix_file(const std::string &path, uint64_t fingerprint, const PrefixHostTier::HEntry &h) {
+    return write_prefix_entries(path, fingerprint, {&h});
+}
+
+namespace detail {
+// One entry at the reader's position (on a 4 KiB boundary).
+inline PrefixHostTier::HEntry read_entry(Reader &r, const std::string &path, uint64_t fingerprint, bool header_only) {
     PrefixFileHeader hd{};
     r.get(&hd, sizeof(hd));
     if (hd.magic != kPrefixFileMagic || hd.version != kPrefixFileVersion)
@@ -254,6 +255,46 @@ inline PrefixHostTier::HEntry read_prefix_file(const std::string &path, uint64_t
         r.align();
     }
     return h;
+}
+} // namespace detail
+
+// Reads every entry of a file write_prefix_entries wrote; refuses another magic, version or fingerprint (std::runtime_error with the
+// reason).
+inline std::vector<PrefixHostTier::HEntry> read_prefix_entries(const std::string &path, uint64_t fingerprint, uint64_t *file_bytes = nullptr) {
+    detail::AlignedBuf st(kPrefixFileStage);
+    detail::Fd f;
+    f.fd = detail::open_direct(path, O_RDONLY);
+    if (f.fd < 0) throw std::runtime_error("prefix file " + path + ": " + std::strerror(errno));
+    struct stat sb{};
+    if (::fstat(f.fd, &sb) != 0) throw std::runtime_error("prefix file " + path + ": cannot stat");
+    if (file_bytes) *file_bytes = uint64_t(sb.st_size);
+    detail::Reader r{f.fd, st};
+    std::vector<PrefixHostTier::HEntry> out;
+    uint64_t consumed = 0u;
+    while (true) {
+        out.push_back(detail::read_entry(r, path, fingerprint, false));
+        consumed += out.back().bytes;
+        if (out.size() >= 8u) break;
+        // another entry follows when the file goes on past the reader's position
+        const off_t at = ::lseek(f.fd, 0, SEEK_CUR);
+        const uint64_t pos = uint64_t(at) - (r.have - r.pos);
+        if (at < 0 || pos >= uint64_t(sb.st_size)) break;
+    }
+    (void)consumed;
+    return out;
+}
+
+inline PrefixHostTier::HEntry read_prefix_file(const std::string &path, uint64_t fingerprint, bool header_only = false,
+                                               uint64_t *file_bytes = nullptr) {
+    detail::AlignedBuf st(kPrefixFileStage);
+    detail::Fd f;
+    f.fd = detail::open_direct(path, O_RDONLY);
+    if (f.fd < 0) throw std::runtime_error("prefix file " + path + ": " + std::strerror(errno));
+    struct stat sb{};
+    if (::fstat(f.fd, &sb) != 0) throw std::runtime_error("prefix file " + path + ": cannot stat");
+    if (file_bytes) *file_bytes = uint64_t(sb.st_size);
+    detail::Reader r{f.fd, st};
+    return detail::read_entry(r, path, fingerprint, header_only);
 }
 
 // The SSD tier: entries the RAM tier lets go (or that never fit it) as files in one directory, LRU within a byte bound. The index

@@ -120,6 +120,7 @@ struct strata_lab {
     uint64_t next_req_id = 1u;
     std::vector<int32_t> last_conv; // Q-L C2-3: the last one-user request's prompt and the tokens its client got (SAVE's choice)
     std::vector<int32_t> cur_prompt;
+    size_t last_prompt_len = 0u, cur_prompt_len = 0u;
     // API version 2: the driving thread's slots; the queue, the live rids and the cancels are shared with submit/cancel (mu)
     std::vector<SlotReq> sreq;
     std::mutex mu;
@@ -427,6 +428,7 @@ int strata_lab_prefill(strata_lab *e, const int32_t *ids, uint32_t n_ids, uint32
     }
     q38srv::ParsedRequest req = make_request(e, std::vector<int32_t>(ids, ids + n_ids), max_new, sp, std::string());
     e->cur_prompt.assign(ids, ids + n_ids);
+    e->cur_prompt_len = n_ids;
 
     e->max_new = max_new;
     e->res = strata_lab_result{};
@@ -513,6 +515,7 @@ int strata_lab_decode(strata_lab *e, const int32_t *stop_ids, uint32_t n_stop, s
         r.decode_ms = ms_since(t0);
         if (r.finish == STRATA_LAB_FINISH_STOP && r.stop_token >= 0) e->cur_prompt.push_back(r.stop_token);
         e->last_conv.swap(e->cur_prompt); // the conversation the client holds now (the server counts the stop token)
+        e->last_prompt_len = e->cur_prompt_len;
         e->cur_prompt.clear();
         // save only with the cache on: tt-lab's release_slot would switch from the prefill image first even with it off
         drop_request(e, r.finish != STRATA_LAB_FINISH_CANCEL && e->eng.prefix_cache().enabled());
@@ -885,27 +888,34 @@ int strata_lab_save_session(strata_lab *e, const char *path, uint64_t min_free_b
     if (e->users != 1u || e->mode.load() == kModeMulti || e->active)
         return fail(STRATA_LAB_ESTATE, err, err_len, "session files are for a one-user engine between requests");
     const auto t0 = Clock::now();
-    q38srv::PrefixHostTier::HEntry h{};
+    std::vector<q38srv::PrefixHostTier::HEntry> hs;
     try {
-        if (!e->eng.export_newest_prefix(h, &e->last_conv))
-            return fail(STRATA_LAB_EINVAL, err, err_len, "no conversation to save (the prefix cache is off or empty)");
+        hs = e->eng.export_session(e->last_conv, e->last_prompt_len);
+        if (hs.empty()) return fail(STRATA_LAB_EINVAL, err, err_len, "no conversation to save (the prefix cache is off or empty)");
     } catch (const std::exception &x) {
         return fatal_error(e, err, err_len, "save: reading the prefix cache", &x);
     }
+    uint64_t all_bytes = 0u;
+    std::vector<const q38srv::PrefixHostTier::HEntry *> ptrs;
+    for (const auto &x : hs) {
+        all_bytes += x.bytes;
+        ptrs.push_back(&x);
+    }
+    const q38srv::PrefixHostTier::HEntry &h = hs.front(); // the conversation's end state
     const std::filesystem::path p(path);
     const std::filesystem::path dir = p.has_parent_path() ? p.parent_path() : std::filesystem::path(".");
     struct statvfs vs{};
     if (::statvfs(dir.c_str(), &vs) != 0) return fail(STRATA_LAB_EIO, err, err_len, "save: cannot stat " + dir.string());
     const uint64_t avail = uint64_t(vs.f_bavail) * uint64_t(vs.f_frsize);
-    const uint64_t need = h.bytes + (64ull << 20) + min_free_bytes;
+    const uint64_t need = all_bytes + (64ull << 20) + min_free_bytes;
     if (avail < need)
         return fail(STRATA_LAB_ESTORAGE, err, err_len,
-                    "save: " + std::to_string(avail >> 20) + " MiB free, the file needs " + std::to_string((h.bytes >> 20) + 64u) +
+                    "save: " + std::to_string(avail >> 20) + " MiB free, the file needs " + std::to_string((all_bytes >> 20) + 64u) +
                         " MiB plus " + std::to_string(min_free_bytes >> 20) + " MiB kept free");
     const std::string tmp = std::string(path) + ".tmp-" + std::to_string(::getpid());
     uint64_t bytes = 0u;
     try {
-        bytes = q38srv::write_prefix_file(tmp, e->eng.prefix_file_fp(), h);
+        bytes = q38srv::write_prefix_entries(tmp, e->eng.prefix_file_fp(), ptrs);
     } catch (const std::exception &x) {
         ::unlink(tmp.c_str());
         const bool full = std::strstr(x.what(), "No space left") != nullptr;
@@ -934,10 +944,10 @@ int strata_lab_restore_session(strata_lab *e, const char *path, uint32_t *tokens
     if (e->users != 1u || e->mode.load() == kModeMulti || e->active)
         return fail(STRATA_LAB_ESTATE, err, err_len, "session files are for a one-user engine between requests");
     const auto t0 = Clock::now();
-    q38srv::PrefixHostTier::HEntry h{};
+    std::vector<q38srv::PrefixHostTier::HEntry> hs;
     uint64_t bytes = 0u;
     try {
-        h = q38srv::read_prefix_file(path, e->eng.prefix_file_fp(), false, &bytes);
+        hs = q38srv::read_prefix_entries(path, e->eng.prefix_file_fp(), &bytes);
     } catch (const std::bad_alloc &) {
         return fail(STRATA_LAB_EIO, err, err_len, "restore: not enough memory to read the file");
     } catch (const std::exception &x) {
@@ -946,13 +956,17 @@ int strata_lab_restore_session(strata_lab *e, const char *path, uint32_t *tokens
                              w.find("out of range") != std::string::npos;
         return fail(foreign ? STRATA_LAB_EINVAL : STRATA_LAB_EIO, err, err_len, "restore: " + w);
     }
+    size_t longest = 0u;
     try {
-        if (!e->eng.import_prefix(h))
-            return fail(STRATA_LAB_EINVAL, err, err_len, "restore: the prefix cache is off or has no room for the session");
+        for (auto it = hs.rbegin(); it != hs.rend(); ++it) { // the turn checkpoint first, the end state (the file's first) last: newest
+            if (!e->eng.import_prefix(*it))
+                return fail(STRATA_LAB_EINVAL, err, err_len, "restore: the prefix cache is off or has no room for the session");
+            longest = std::max(longest, it->tokens.size());
+        }
     } catch (const std::exception &x) {
         return fatal_error(e, err, err_len, "restore: writing the prefix cache", &x);
     }
-    if (tokens_out) *tokens_out = uint32_t(h.tokens.size());
+    if (tokens_out) *tokens_out = uint32_t(longest);
     if (bytes_out) *bytes_out = bytes;
     if (ms_out) *ms_out = ms_since(t0);
     return STRATA_LAB_OK;

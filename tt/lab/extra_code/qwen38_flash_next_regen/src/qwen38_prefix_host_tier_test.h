@@ -211,6 +211,20 @@ inline void test_files_and_ssd_tier() {
     need(back.tokens == h.tokens && back.media_keys == h.media_keys && back.cache_key == "k1" && back.ple_prev[0] == 5u && back.has_hres &&
              back.n_pages == 2u && back.chip_blob == h.chip_blob && back.bytes == h.bytes,
          "file round trip");
+    { // a session file: two entries back to back (the end state and the turn checkpoint)
+        auto h2 = h;
+        h2.tokens.resize(150u);
+        h2.cache_key = "turn";
+        for (auto &b : h2.chip_blob)
+            for (size_t i = 0; i < b.size(); i += 97u) b[i] ^= 0x5Au;
+        const std::string f2 = (dir / "two.q38pfx").string();
+        (void)q38srv::write_prefix_entries(f2, fp, {&h, &h2});
+        const auto both = q38srv::read_prefix_entries(f2, fp);
+        need(both.size() == 2u && both[0].tokens == h.tokens && both[0].chip_blob == h.chip_blob && both[1].tokens == h2.tokens &&
+                 both[1].cache_key == "turn" && both[1].chip_blob == h2.chip_blob,
+             "two entries in one file");
+        need(q38srv::read_prefix_entries(f1, fp).size() == 1u, "one entry in one file");
+    }
     bool refused = false;
     try {
         (void)q38srv::read_prefix_file(f1, q38srv::prefix_file_fingerprint(L, 2u, "model-y"));
