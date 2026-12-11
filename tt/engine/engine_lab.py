@@ -1,7 +1,10 @@
 """The tt-lab backend (`--backend lab`; milestone Q-L item A2, docs/tt/ttlab-eval.md §9): tt-lab's serving engine (UnifiedEngine) behind
 Strata's protocol, through the C API of tt/lab/capi (libstrata_lab.so) over ctypes. Standard library only.
 
-- One user slot. Every request starts at position 0 (tt-lab's prefix cache is off: plan() is always 0, no RESUME).
+- One user slot by default (C API version 1 calls: prefill, then decode). `--lab-users N` (or the server's `--batch N`) opens N slots
+  (Q-L C1, C API version 2): the protocol then speaks the multi/rid dialect through submit / cancel / step (engine_backend.MultiBackend).
+- tt-lab's GDDR6 prefix cache is off by default (`--lab-prefix-slots 0`): every prompt is read in full, plan() is 0, no RESUME. On
+  (-1 auto, or N snapshot slots), plan() is the library's strata_lab_plan (the RESUME value) and DONE's reused the restored tokens.
 - Decode: tt-lab's batch_mtp image at B = 1 with MTP-4 (its `--handoff t2-mtp4` track); prefill: Track 3 for 64 prompt tokens or
   more, in-band steps below.
 - Greedy and sampled requests (temperature, top_k, top_p, min_p, repetition/presence/frequency penalties, seed). `penalty_last_n`
@@ -22,13 +25,14 @@ import threading
 from pathlib import Path
 from typing import Callable
 
-from engine_backend import GenRequest, GenResult, Hooks, Sampling
+from engine_backend import GenRequest, GenResult, Hooks, Sampling, StepEvent
 
 HERE = Path(__file__).resolve().parent
 LIB_ENV = "STRATA_LAB_LIB"
 LIB_DEFAULT = HERE.parent / "lab" / "extra_code" / "qwen38_flash_next_regen" / "_out" / "libstrata_lab.so"
 MODEL_SUBDIR = Path("external") / "tt-lab" / "Qwen3.8-Flash-Next-QB2-ttq-f7b1d598"      # tt-lab's own .ttq weights, in the data dir
-API_VERSION = 1
+API_VERSION = 2                       # the C API this backend speaks; version 1 libraries still serve one user without the prefix cache
+API_VERSIONS = (1, 2)
 DEFAULT_CONTEXT = 131072
 DEFAULT_MTP = 4
 VOCAB = 248320
@@ -37,6 +41,12 @@ POLL_MS = 100                         # should_stop at least this often during d
 
 OK, EINVAL, EFATAL, EABORTED, ESTATE = 0, 1, 2, 3, 4
 FINISH = {0: "length", 1: "stop", 2: "cancel"}
+EV_ADMIT, EV_PROGRESS, EV_TOKEN, EV_DONE = 0, 1, 2, 3   # strata_lab.h enum strata_lab_event_kind
+EV_KIND = {EV_ADMIT: "admit", EV_PROGRESS: "progress", EV_TOKEN: "token", EV_DONE: "done"}
+NO_SLOT = 0xFFFFFFFF                  # strata_lab_event.slot of a queued request that ended before admission
+MAX_USERS = 8
+STEP_WAIT_MS = 100
+REPLAY_RID0 = 1 << 62                 # rids of the start-up replay's requests on a multi-user engine (the server's start at 1)
 ERR_LEN = 1024
 
 
@@ -53,7 +63,8 @@ class Opts(ctypes.Structure):
                 ("router_fmt", ctypes.c_uint32), ("shexp_fmt", ctypes.c_uint32), ("decode_precision", ctypes.c_uint32),
                 ("expert_budget_pct", ctypes.c_uint32), ("expert_spares", ctypes.c_uint32),
                 ("adapt_every", ctypes.c_uint32), ("adapt_swaps", ctypes.c_uint32),
-                ("expert_profile_path", ctypes.c_char_p)]
+                ("expert_profile_path", ctypes.c_char_p),
+                ("users", ctypes.c_uint32), ("prefix_slots", ctypes.c_int32)]                 # API version 2 (Q-L C1)
 
 
 DEC_HIFI2 = 4                         # strata_lab.h STRATA_LAB_DEC_HIFI2
@@ -73,7 +84,9 @@ class Info(ctypes.Structure):
                 ("dram_mib_per_chip", ctypes.c_uint32), ("prefill_aiclk_mhz", ctypes.c_uint32), ("load_s", ctypes.c_double),
                 ("decode_image", ctypes.c_char * 32), ("weights", ctypes.c_char * 128), ("build", ctypes.c_char * 64),
                 ("ple_load_s", ctypes.c_double), ("ple_table_gib", ctypes.c_double), ("ple_resident", ctypes.c_char * 8),
-                ("ple_format", ctypes.c_char * 8), ("ttq_ahead_s", ctypes.c_double)]
+                ("ple_format", ctypes.c_char * 8), ("ttq_ahead_s", ctypes.c_double),
+                ("wt_slots_mib", ctypes.c_uint32), ("prefix_snap_slots", ctypes.c_uint32),        # API version 2 (Q-L C1)
+                ("prefix_kv_pages", ctypes.c_uint32), ("prefix_mib", ctypes.c_uint32)]
 
 
 class Sampler(ctypes.Structure):
@@ -85,12 +98,42 @@ class Sampler(ctypes.Structure):
 class Result(ctypes.Structure):
     _fields_ = [("finish", ctypes.c_uint32), ("stop_token", ctypes.c_int32), ("generated", ctypes.c_uint32),
                 ("drafts_accepted", ctypes.c_uint32), ("drafts_offered", ctypes.c_uint32), ("prompt_ms", ctypes.c_double),
-                ("decode_ms", ctypes.c_double)]
+                ("decode_ms", ctypes.c_double), ("reused", ctypes.c_uint32)]                    # reused: API version 2
+
+
+class Request(ctypes.Structure):                                                              # API version 2
+    _fields_ = [("struct_size", ctypes.c_uint32), ("max_new", ctypes.c_uint32), ("rid", ctypes.c_uint64),
+                ("ids", ctypes.POINTER(ctypes.c_int32)), ("n_ids", ctypes.c_uint32), ("n_stop", ctypes.c_uint32),
+                ("stop_ids", ctypes.POINTER(ctypes.c_int32)), ("sampler", Sampler), ("cache_key", ctypes.c_char_p)]
+
+
+class Event(ctypes.Structure):                                                                # API version 2
+    _fields_ = [("kind", ctypes.c_uint32), ("slot", ctypes.c_uint32), ("rid", ctypes.c_uint64), ("token", ctypes.c_int32),
+                ("done", ctypes.c_uint32), ("total", ctypes.c_uint32), ("result", Result)]
 
 
 PROGRESS_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32)
 TOKEN_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int32)
 STOP_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+EVENT_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(Event))
+
+
+def step_event(ev: Event) -> StepEvent:
+    """A library event as the protocol layer's (copied: the C event lives only during the callback)."""
+    kind = EV_KIND.get(int(ev.kind), f"kind{int(ev.kind)}")
+    slot = None if int(ev.slot) == NO_SLOT else int(ev.slot)
+    rid = int(ev.rid)
+    if kind == "token":
+        return StepEvent(kind, rid, slot, token=int(ev.token))
+    if kind == "progress":
+        return StepEvent(kind, rid, slot, done=int(ev.done), total=int(ev.total))
+    r = ev.result
+    if kind == "admit":
+        return StepEvent(kind, rid, slot, reused=int(r.reused))
+    finish = FINISH.get(int(r.finish), "length")
+    return StepEvent(kind, rid, slot, finish=finish, stop_token=int(r.stop_token) if finish == "stop" and r.stop_token >= 0 else None,
+                     generated=int(r.generated), drafts_accepted=int(r.drafts_accepted), drafts_offered=int(r.drafts_offered),
+                     prompt_ms=float(r.prompt_ms), decode_ms=float(r.decode_ms), reused=int(r.reused))
 
 
 def raise_for(rc: int, err, what: str) -> None:
@@ -172,17 +215,33 @@ class CApi:
                      "strata_lab_close"):
             getattr(lib, name).restype = ctypes.c_int
         api = int(lib.strata_lab_api_version())
-        if api != API_VERSION:
-            raise LabError(f"{self.path}: C API version {api}, this backend speaks {API_VERSION}")
+        if api not in API_VERSIONS:
+            raise LabError(f"{self.path}: C API version {api}, this backend speaks {', '.join(map(str, API_VERSIONS))}")
+        self.api = api
+        if api >= 2:                                      # Q-L C1: several users, the prefix cache
+            lib.strata_lab_submit.argtypes = [ctypes.c_void_p, ctypes.POINTER(Request), ctypes.c_char_p, ctypes.c_size_t]
+            lib.strata_lab_cancel.argtypes = [ctypes.c_void_p, ctypes.c_uint64]
+            lib.strata_lab_step.argtypes = [ctypes.c_void_p, EVENT_FN, ctypes.c_void_p, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32),
+                                            ctypes.POINTER(ctypes.c_uint32), ctypes.c_char_p, ctypes.c_size_t]
+            lib.strata_lab_plan.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_uint32, ctypes.c_char_p,
+                                            ctypes.POINTER(ctypes.c_uint32)]
+            for name in ("strata_lab_submit", "strata_lab_cancel", "strata_lab_step", "strata_lab_plan"):
+                getattr(lib, name).restype = ctypes.c_int
         self.lib = lib
         self.version = lib.strata_lab_version().decode("utf-8", "replace")
+        # a submitted request's arrays, kept until its DONE event (the header does not say that submit copies them)
+        self._held: dict[int, tuple] = {}
 
     def open(self, model_dir: str, context: int, mtp_k: int, router_fmt: int = 0, shexp_fmt: int = 0,
              decode_precision: int = 0, expert_budget_pct: int = 0, expert_spares: int = 0,
-             adapt_every: int = 0, adapt_swaps: int = 0, expert_profile_path: str | None = None) -> int:
+             adapt_every: int = 0, adapt_swaps: int = 0, expert_profile_path: str | None = None,
+             users: int = 1, prefix_slots: int = 0) -> int:
+        if self.api < 2 and (users > 1 or prefix_slots != 0):
+            raise LabError(f"{self.path}: C API version {self.api} has one user slot and no prefix cache (users {users}, prefix slots "
+                           f"{prefix_slots} need version 2)")
         prof = expert_profile_path.encode() if expert_profile_path else None
         opts = Opts(ctypes.sizeof(Opts), context, mtp_k, router_fmt, shexp_fmt, decode_precision,
-                    expert_budget_pct, expert_spares, adapt_every, adapt_swaps, prof)
+                    expert_budget_pct, expert_spares, adapt_every, adapt_swaps, prof, users, prefix_slots)
         h = ctypes.c_void_p()
         err = ctypes.create_string_buffer(ERR_LEN)
         raise_for(self.lib.strata_lab_open(model_dir.encode(), ctypes.byref(opts), ctypes.byref(h), err, ERR_LEN), err, "open")
@@ -216,7 +275,8 @@ class CApi:
                 "decode_image": out.decode_image.decode(), "weights": out.weights.decode(), "build": out.build.decode(),
                 "ple_load_s": round(out.ple_load_s, 1), "ple_table_gib": round(out.ple_table_gib, 2),
                 "ple_resident": out.ple_resident.decode(), "ple_format": out.ple_format.decode(),
-                "ttq_ahead_s": round(out.ttq_ahead_s, 1)}
+                "ttq_ahead_s": round(out.ttq_ahead_s, 1), "wt_slots_mib": out.wt_slots_mib,
+                "prefix_snap_slots": out.prefix_snap_slots, "prefix_kv_pages": out.prefix_kv_pages, "prefix_mib": out.prefix_mib}
 
     def reset(self, h: int) -> None:
         err = ctypes.create_string_buffer(ERR_LEN)
@@ -242,6 +302,60 @@ class CApi:
         raise_for(rc, err, "decode")
         calls.reraise()
         return out
+
+    # ---- API version 2 (Q-L C1)
+    def submit(self, h: int, rid: int, ids: list[int], max_new: int, sampler: Sampler | None, stop_ids: tuple[int, ...],
+               cache_key: str | None = None) -> None:
+        """Queue a request (any thread). ValueError for a bad one (EINVAL: nothing queued); LabError otherwise."""
+        arr = (ctypes.c_int32 * len(ids))(*ids)
+        stops = (ctypes.c_int32 * max(1, len(stop_ids)))(*stop_ids)
+        key = cache_key.encode() if cache_key else None
+        rq = Request(ctypes.sizeof(Request), max_new, rid, ctypes.cast(arr, ctypes.POINTER(ctypes.c_int32)), len(ids), len(stop_ids),
+                     ctypes.cast(stops, ctypes.POINTER(ctypes.c_int32)),
+                     sampler if sampler is not None else Sampler(0.0, 0, 1.0, 0.0, 1.0, 0.0, 0.0, 0), key)
+        err = ctypes.create_string_buffer(ERR_LEN)
+        self._held[rid] = (arr, stops, key)
+        rc = self.lib.strata_lab_submit(h, ctypes.byref(rq), err, ERR_LEN)
+        if rc != OK:
+            self._held.pop(rid, None)
+        raise_for(rc, err, "submit")
+
+    def cancel(self, h: int, rid: int) -> None:
+        rc = self.lib.strata_lab_cancel(h, rid)
+        if rc != OK:
+            raise_for(rc, None, f"cancel {rid}")
+
+    def step(self, h: int, on_event: Callable[[StepEvent], None], wait_ms: int = STEP_WAIT_MS) -> tuple[int, int]:
+        """One scheduling round (the driving thread). Python exceptions never cross into C: the first one is kept, the events after it
+        are dropped, and it is raised when the call returns (after a library error, which comes first)."""
+        box: list[BaseException] = []
+
+        def cb(_user, evp):
+            ev = evp.contents
+            if int(ev.kind) == EV_DONE:
+                self._held.pop(int(ev.rid), None)
+            if box:
+                return
+            try:
+                on_event(step_event(ev))
+            except BaseException as e:                    # noqa: BLE001
+                box.append(e)
+
+        fn = EVENT_FN(cb)
+        active, queued = ctypes.c_uint32(), ctypes.c_uint32()
+        err = ctypes.create_string_buffer(ERR_LEN)
+        rc = self.lib.strata_lab_step(h, fn, None, wait_ms, ctypes.byref(active), ctypes.byref(queued), err, ERR_LEN)
+        raise_for(rc, err, "step")
+        if box:
+            raise box[0]
+        return int(active.value), int(queued.value)
+
+    def plan(self, h: int, ids: list[int], cache_key: str | None = None) -> int:
+        arr = (ctypes.c_int32 * max(1, len(ids)))(*ids)
+        out = ctypes.c_uint32()
+        rc = self.lib.strata_lab_plan(h, arr, len(ids), cache_key.encode() if cache_key else None, ctypes.byref(out))
+        raise_for(rc, None, "plan")
+        return int(out.value)
 
     def close(self, h: int | None) -> str | None:
         err = ctypes.create_string_buffer(ERR_LEN)
@@ -301,6 +415,18 @@ class LabBackend:
             self.adapt_swaps = 0 if asw is None else int(asw)
         self.expert_profile_path = getattr(ns, "lab_expert_profile", None)
         self._has_tier_opts = any(x is not None for x in (b, sp, ae, asw, self.expert_profile_path))
+        # Q-L C1: user slots (--lab-users, else the server's --batch N, at most 8) and the prefix cache (--lab-prefix-slots)
+        lu, batch = getattr(ns, "lab_users", None), getattr(ns, "batch", None)
+        if lu is not None and not 1 <= int(lu) <= MAX_USERS:
+            raise ValueError(f"--lab-users must be in 1..{MAX_USERS}, got {lu}")
+        self.users_asked = int(lu) if lu is not None else (int(batch) if batch is not None and int(batch) > 1 else 1)
+        self.users = min(self.users_asked, MAX_USERS)
+        ps = getattr(ns, "lab_prefix_slots", None)
+        self.prefix_slots = 0 if ps is None else int(ps)
+        if not (self.prefix_slots == -1 or 0 <= self.prefix_slots <= 48):
+            raise ValueError(f"--lab-prefix-slots is -1 (auto), 0 (off) or 1..48, got {ps}")
+        self.prefix_on = False
+        self._replay_rid = REPLAY_RID0
         self.lib_path = Path(getattr(ns, "lab_lib", None) or os.environ.get(LIB_ENV) or LIB_DEFAULT)
         model = getattr(ns, "lab_model", None)
         if not model:
@@ -318,7 +444,10 @@ class LabBackend:
         self.api = self._make_api(self.lib_path)
         log(f"lab: {self.api.version} from {self.lib_path}; opening {self.model_dir} (context {self.context}, MTP-{self.mtp_k}, router "
             f"{'bf16' if self.router_fmt else 'bfp8'}, shared expert {'bfp8' if self.shexp_fmt else 'bfp4'}, decode "
-            f"{'hifi2' if self.decode_precision & DEC_HIFI2 else 'lofi'})")
+            f"{'hifi2' if self.decode_precision & DEC_HIFI2 else 'lofi'}, {self.users} user{'s' if self.users > 1 else ''}"
+            f"{f' ({self.users_asked} asked, at most {MAX_USERS})' if self.users != self.users_asked else ''}, prefix cache "
+            f"{'off' if self.prefix_slots == 0 else ('auto' if self.prefix_slots < 0 else f'{self.prefix_slots} slots')})")
+        c1 = {"users": self.users, "prefix_slots": self.prefix_slots} if (self.users != 1 or self.prefix_slots != 0) else {}
         box: dict = {}
         aborted = threading.Event()
 
@@ -329,10 +458,10 @@ class LabBackend:
                 if self._has_tier_opts:
                     box["h"] = self.api.open(str(self.model_dir), self.context, self.mtp_k, self.router_fmt, self.shexp_fmt,
                                              self.decode_precision, self.expert_budget_pct, self.expert_spares,
-                                             self.adapt_every, self.adapt_swaps, self.expert_profile_path)
+                                             self.adapt_every, self.adapt_swaps, self.expert_profile_path, **c1)
                 else:
                     box["h"] = self.api.open(str(self.model_dir), self.context, self.mtp_k, self.router_fmt, self.shexp_fmt,
-                                             self.decode_precision)
+                                             self.decode_precision, **c1)
             except BaseException as e:                    # noqa: BLE001
                 box["error"] = e
 
@@ -359,6 +488,13 @@ class LabBackend:
             f"{info['decode_image']}, prefill clock ceiling {info['prefill_aiclk_mhz'] or 'none'}")
         if info["vocab"] != VOCAB:
             raise LabError(f"the library's vocabulary is {info['vocab']}, not {VOCAB}")
+        if int(info["users"]) != self.users:
+            raise LabError(f"the library opened {info['users']} user slots, not {self.users}")
+        self.prefix_on = int(info.get("prefix_snap_slots", 0) or 0) > 0
+        if self.prefix_slots != 0 or self.users > 1:
+            log(f"lab: {self.users} user slots; GDDR6 a chip: {info.get('wt_slots_mib', 0)} MiB weights, expert slots and user state, prefix "
+                f"cache {info.get('prefix_mib', 0)} MiB ({info.get('prefix_snap_slots', 0)} snapshot slots, {info.get('prefix_kv_pages', 0)} "
+                f"KV pages of 128 tokens)")
         # every greedy run of this engine (requests, the start-up replay, lab_streams, engine_speed) takes this one decode path, so
         # records it writes replay bit for bit
         self.decode = decode_path(info["decode_image"], info["mtp_k"])
@@ -368,7 +504,10 @@ class LabBackend:
                  "lab_decode_image": info["decode_image"], "lab_dram_mib_per_chip": str(info["dram_mib_per_chip"]),
                  "lab_prefill_aiclk": str(info["prefill_aiclk_mhz"] or "uncapped"), "lab_load_s": str(info["load_s"]),
                  "ple_resident": info["ple_resident"], "ple_format": info["ple_format"], "ple_table_gib": str(info["ple_table_gib"]),
-                 "ple_load_s": str(info["ple_load_s"]), "lab_ttq_ahead_s": str(info["ttq_ahead_s"]), "prefix_cache": "off",
+                 "ple_load_s": str(info["ple_load_s"]), "lab_ttq_ahead_s": str(info["ttq_ahead_s"]),
+                 "users": str(info["users"]), "prefix_cache": "on" if self.prefix_on else "off",
+                 "prefix_snap_slots": str(info.get("prefix_snap_slots", 0)), "prefix_kv_pages": str(info.get("prefix_kv_pages", 0)),
+                 "prefix_mib": str(info.get("prefix_mib", 0)), "wt_slots_mib": str(info.get("wt_slots_mib", 0)),
                  "lab_router_fmt": "bf16" if self.router_fmt else "bfp8", "lab_shexp_fmt": "bfp8" if self.shexp_fmt else "bfp4",
                  "lab_decode_fidelity": "hifi2" if self.decode_precision & DEC_HIFI2 else "lofi"}
         ts_fn = getattr(self.api, "tier_stats", None)
@@ -396,7 +535,10 @@ class LabBackend:
         return RR.info_pairs(self.replay)
 
     def plan(self, ids: list[int]) -> int:
-        return 0                                          # tt-lab's prefix cache is off: every prompt is read in full
+        """The prompt tokens the prefix cache will restore (the RESUME value); 0 with the cache off: every prompt is read in full."""
+        if not self.prefix_on or not ids or self.h is None or self.api is None:
+            return 0
+        return self.api.plan(self.h, list(ids))
 
     def _check(self, ids: list[int], max_new: int) -> None:
         if self.h is None or self.api is None:
@@ -415,16 +557,53 @@ class LabBackend:
         self._check(req.ids, req.max_new)
         sampler = sampler_of(req.sampling)
         pre = self.api.prefill(self.h, list(req.ids), req.max_new, sampler, on_progress=hooks.on_progress, should_stop=hooks.should_stop)
+        reused = int(pre.reused)                          # the prefix cache's restored tokens (0 with it off, or a version 1 library)
         if FINISH.get(pre.finish) == "cancel":
-            return GenResult("cancel")
+            return GenResult("cancel", reused=reused)
         out = self.api.decode(self.h, EOS_IDS, on_token=hooks.on_token, should_stop=hooks.should_stop)
         finish = FINISH.get(out.finish, "length")
-        return GenResult(finish, stop_token=int(out.stop_token) if finish == "stop" else None, reused=0,
+        return GenResult(finish, stop_token=int(out.stop_token) if finish == "stop" else None, reused=reused,
                          drafts_accepted=int(out.drafts_accepted), drafts_offered=int(out.drafts_offered))
+
+    # ---- several users (engine_backend.MultiBackend; Q-L C1, C API version 2)
+    def submit(self, rid: int, req: GenRequest) -> None:
+        self._check(req.ids, req.max_new)
+        self.api.submit(self.h, rid, list(req.ids), req.max_new, sampler_of(req.sampling), EOS_IDS)
+
+    def cancel(self, rid: int) -> None:
+        if self.h is not None and self.api is not None:
+            self.api.cancel(self.h, rid)
+
+    def step(self, on_event, wait_ms: int = STEP_WAIT_MS) -> tuple[int, int]:
+        if self.h is None or self.api is None:
+            raise LabError("the lab engine is not open")
+        return self.api.step(self.h, on_event, wait_ms)
+
+    def _greedy_multi(self, ids: list[int], max_new: int, stop_ids: tuple[int, ...]) -> tuple[list[int], str, int | None]:
+        """greedy_ids on a multi-user engine (its one-user calls are not allowed there): one request through submit and step."""
+        rid = self._replay_rid
+        self._replay_rid += 1
+        self.api.submit(self.h, rid, list(ids), max_new, None, tuple(stop_ids))
+        toks: list[int] = []
+        end: list[StepEvent] = []
+
+        def on_event(ev: StepEvent) -> None:
+            if ev.rid != rid:
+                return
+            if ev.kind == "token":
+                toks.append(ev.token)
+            elif ev.kind == "done":
+                end.append(ev)
+
+        while not end:
+            self.api.step(self.h, on_event, STEP_WAIT_MS)
+        return toks, end[0].finish, end[0].stop_token
 
     def greedy_ids(self, ids: list[int], max_new: int, stop_ids: tuple[int, ...] = EOS_IDS) -> tuple[list[int], str, int | None]:
         """One greedy stream outside the protocol (the start-up replay, its stops off): tokens, finish and the stop token."""
         self._check(ids, max_new)
+        if self.users > 1:
+            return self._greedy_multi(ids, max_new, stop_ids)
         toks: list[int] = []
         pre = self.api.prefill(self.h, list(ids), max_new, None)
         if FINISH.get(pre.finish) == "cancel":

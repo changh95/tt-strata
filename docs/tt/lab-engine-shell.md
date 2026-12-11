@@ -42,8 +42,8 @@ Milestone Q-L, item A2 (lead, 2026-12-07; CLAUDE.md "Goal"; [ttlab-eval.md](ttla
   queue242's cold open through our backend (both files evicted first): 78.3 s to READY, tt-lab's load 69.7 s, of it the PLE copy 7.0 s.
   INFO `lab_ttq_ahead_s` is the read-ahead's time (-1 when the uploads finished first), `lab_load_s` the whole open's. The
   run-config's `engine_ready_s` allows a cold start.
-- **No prefix cache:** `prefix_cache_slots` is 0. Every request starts at position 0, `plan()` is 0 and no `RESUME` is sent.
-  Prefix reuse is phase C.
+- **Prefix cache off by default:** `prefix_cache_slots` is 0 unless `--lab-prefix-slots` turns it on (section 6). Every request then
+  starts at position 0, `plan()` is 0 and no `RESUME` is sent.
 - **Vision off; KV in BF16** (Track 3 needs it).
 
 ## 3. A request
@@ -86,3 +86,39 @@ Milestone Q-L, item A2 (lead, 2026-12-07; CLAUDE.md "Goal"; [ttlab-eval.md](ttla
   the stop is returned, nothing after it; `strata_lab_stream_check.cpp`) and the .ttq read-ahead (`strata_lab_readahead_check.cpp`).
 - Device (`probes/p1/qla2/qla2-smoke.sh`): the library build, `tt-smi -r`, engine_smoke start, greedy (reported), bitexact, stop,
   errors and quit on tt-lab's own weights, then `tt-smi -r` and the serving config's smoke.
+
+## 6. Several users and the prefix cache (Q-L C1)
+
+Plan: the Phase C plan §2 (the data dir's `handoff/2026-12-11/c-plan.md`; approved by the owner 2026-12-12 with the multi/rid dialect). Protocol notes:
+[protocol.md](protocol.md) section 10.
+
+- **Switches.** `--lab-users N` (1..8) opens N user slots. Without it the server's `--batch N` decides: a run-config's
+  `"parallel": N` becomes `--batch N` (`serve/server.py` `parallel_args`; `tt/serve/make_run_config.py --parallel N`). A value above
+  8 runs 8. `--lab-prefix-slots S` turns on tt-lab's GDDR6 prefix cache: 0 off (default), -1 auto (snapshot slots and KV pages from the
+  GDDR6 left after the users' state), 1..48 snapshot slots. Defaults: 1 user, cache off, the A2 path unchanged.
+- **C API version 2** (`tt/lab/capi/strata_lab.h`): `opts.users` and `opts.prefix_slots`; `strata_lab_info` adds `wt_slots_mib`,
+  `prefix_snap_slots`, `prefix_kv_pages`, `prefix_mib`; `strata_lab_result.reused`; `strata_lab_submit` and `strata_lab_cancel` (any
+  thread), `strata_lab_step` (the driving thread; events through a callback), `strata_lab_plan`. A version 1 library still serves one
+  user without the cache; the backend refuses `users` > 1 or a prefix cache on it.
+- **One user** (`users` 1): the protocol's one-at-a-time path, as in section 3. With the cache on, `plan()` is `strata_lab_plan` (the
+  `RESUME <n>` line) and DONE's `reused` is the prefill's `result.reused`.
+- **Several users** (`users` > 1): the engine answers `READY <ctx> stop multi=N` and speaks the multi/rid dialect. The stdin thread
+  checks each GEN and submits it (`strata_lab_submit`, rid = the server's); `STOP <rid>` is `strata_lab_cancel`. The main thread calls
+  `strata_lab_step` in a loop (100 ms wait when idle) and writes each event as a line: ADMIT (no line), PROGRESS (`PP <rid> ...`),
+  TOKEN (`T <rid> <id>`), DONE (the stop token as `T <rid> <id>`, then `DONE <rid> ...` with the library's prompt_ms, decode_ms, draft
+  counts and reused). Requests beyond N wait in the library's queue; while one waits, it hears `PP <rid> 0 <total> <ms> 0.0` every
+  `TT_ENGINE_HEARTBEAT_S`. The one-user calls are not used on such an engine: the start-up replay runs its records through submit and
+  step too.
+- **INFO:** `users`, `prefix_cache` (on when the library reports snapshot slots), `prefix_snap_slots`, `prefix_kv_pages`, `prefix_mib`,
+  `wt_slots_mib`.
+- **Errors:** EINVAL from submit is `ERR <rid> ...`, the others go on. EFATAL from step or submit: every request in flight gets
+  `ERR <rid> fatal GPU error ...`, then one bare `ERR fatal GPU error ...`, the device is closed and the engine exits 3. QUIT, EOF or
+  SIGTERM cancel every request (each its `DONE <rid> ... cancel`, the queued ones too) and close the device; the drain waits at most
+  `TT_ENGINE_QUIT_DRAIN_S` (15 s; the server waits 20 s).
+- **Tests (CPU):** `tt/tests/test_engine_multi.py` (the dialect with the fake backend's slots, and behind the real server),
+  `test_engine_lab.py` (the ctypes layouts against the header field by field, the fake library's version 2 in process and through the
+  protocol, the prefix cache with one user, `lab_streams.py --concurrent`), `test_multi_e2e.py` (`tt/tools/multi_e2e.py` against the
+  real server in process), `test_make_run_config.py` (`--parallel`, `--lab-users`, `--lab-prefix-slots`).
+- **Tools:** `tt/tools/lab_streams.py --concurrent B` runs the records' prompts in waves of B concurrent requests (gate C1-2; the same
+  streams format for Ref A'); `tt/tools/multi_e2e.py` runs N concurrent HTTP clients against a running server: TTFT, per-request and
+  total output tok/s, a client that hangs up, more requests than slots (gates C1-5, C1-6).

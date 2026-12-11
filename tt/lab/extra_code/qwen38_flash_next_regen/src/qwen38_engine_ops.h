@@ -166,6 +166,7 @@ inline void UnifiedEngine::run_prefill_track3(ActiveSlot &s, uint32_t start_pos,
         }
         on_prefill_chunk_done(is_last);
         p0 += vlen;
+        prefill_chunk_slot = s.uslot;
         if (on_prefill_chunk) on_prefill_chunk(p0);
     }
     s.pos = end_pos;

@@ -254,6 +254,8 @@ class UnifiedEngine {
     // Strata (tt/lab/capi): called after each Track 3 prefill chunk with the prompt rows read so far (it may throw to end the
     // request: the chunk's command has finished, so the device is idle), and a few read-only accessors.
     std::function<void(uint32_t)> on_prefill_chunk;
+    uint32_t prefill_chunk_slot = 0u; // Strata (Q-L C1): the user slot whose Track 3 chunk on_prefill_chunk reports
+    const q38uni::DramBudgetBreakdown &dram_budget() const { return md_.budget; } // Strata (Q-L C1): user state, prefix pool
     uint32_t dram_total_mb() const { return md_.budget.total_mb; }
     uint32_t prefill_aiclk_mhz() const { return rt_.prefill_aiclk_mhz(); }
     bool decode_on_batch_mtp() const { return !(opts_.max_users == 1u && opts_.mtp_k == 0u); }

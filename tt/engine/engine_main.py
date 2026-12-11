@@ -22,6 +22,8 @@ import host_profiles as H  # noqa: E402
 import paths  # noqa: E402
 
 
+MAX_USERS = 8                        # Q-L C1: the lab C API's user slots (tt/lab/capi/strata_lab.h opts.users)
+MAX_PREFIX_SLOTS = 48                # ... and its prefix cache's snapshot slots (opts.prefix_slots)
 SLAB_ROWS = (512, 1024, 1536, 2048)  # the slab row counts the demo's MoE serves (multiples of its 512-row reduce block)
 # --prefill-moe slab (P1 RP1): every prefill slab's routed experts by tt-strata's slab MoE (tt/slab/moe.py routed_partial) through the
 # demo's hook (tt/patches/p1-slab-moe: ttnn/moe.py slab_moe_hook reads QWEN38_SLAB_MOE=module:function at each slab's MoE call)
@@ -108,6 +110,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--backend", choices=("fake", "demo", "lab"), default="demo",
                    help="demo: the tt-metal demo with tt-strata's programs; lab: tt-lab's engine through tt/lab/capi (milestone Q-L); fake: tests")
     p.add_argument("--context", type=int, default=None, help="tokens per request (prompt + new); default: the backend's")
+    p.add_argument("--batch", type=int, default=None, metavar="N",
+                   help="the server's \"parallel\": N (serve/server.py parallel_args): the lab and fake backends run N users at once "
+                        f"(at most {MAX_USERS}) and answer READY ... multi=N (Q-L C1); the demo backend runs one request at a time")
     p.add_argument("--cpus", help="CPUs the engine pins itself to, e.g. 1-7,9-15 (default: all but core 0 and its SMT siblings)")
     p.add_argument("--python", default=os.environ.get("STRATA_TT_PYTHON", str(paths.DEMO_PYTHON)), help="interpreter for the demo backend (it must import ttnn)")
     lab = p.add_argument_group("lab backend (tt/engine/engine_lab.py; docs/tt/ttlab-eval.md §9)")
@@ -125,6 +130,12 @@ def build_parser() -> argparse.ArgumentParser:
     lab.add_argument("--lab-decode-hifi2", action="store_true",
                      help="BFP8 dense matvecs at HiFi2 (two fidelity phases) in batch_mtp and Track 1 decode instead of LoFi "
                           "(C API decode_precision STRATA_LAB_DEC_HIFI2 = 4; default off = tt-lab's LoFi)")
+    lab.add_argument("--lab-users", type=int, default=None, metavar="N",
+                     help=f"Q-L C1: user slots, 1..{MAX_USERS} (default: --batch, else 1). More than 1: several requests at once over the "
+                          "server's multi/rid dialect (READY ... multi=N); this flag wins over --batch")
+    lab.add_argument("--lab-prefix-slots", type=int, default=None, metavar="S",
+                     help="Q-L C1: tt-lab's GDDR6 prefix cache: 0 = off (default), -1 = auto (snapshot slots and KV pages from the "
+                          "GDDR6 left after the users' state), 1..48 = that many snapshot slots. On: RESUME and DONE's reused are real")
     lab.add_argument("--lab-expert-budget", type=int, default=None, metavar="PCT",
                      help="Q-L B2: percentage (1..100, default 100 = all resident) of backbone experts held in GDDR6; "
                           "< 100 pins the 48-layer backbone in anonymous host RAM and pulls misses directly to L1")
@@ -256,12 +267,25 @@ def make_backend(ns: argparse.Namespace):
         return FakeBackend(token_ms=ns.fake_token_ms, prefill_ms_per_token=ns.fake_prefill_ms, eos_after=ns.fake_eos_after,
                            fail_at=ns.fake_fail_at, hang_after_chunks=ns.fake_hang_after_chunks, hang_s=ns.fake_hang_s,
                            noise=ns.fake_noise, start_s=ns.fake_start_s, eos=ns.fake_eos_id, ascii_tokens=ns.fake_ascii, close_error=ns.fake_close_error,
-                           close_hang_s=ns.fake_close_hang_s, start_cleanup_s=ns.fake_start_cleanup_s, plan_fail=ns.fake_plan_fail, **kw)
+                           close_hang_s=ns.fake_close_hang_s, start_cleanup_s=ns.fake_start_cleanup_s, plan_fail=ns.fake_plan_fail,
+                           users=users_of(ns), **kw)
     if ns.backend == "lab":
         from engine_lab import LabBackend                   # ctypes only; the library loads in start()
         return LabBackend(ns)
     from engine_demo import DemoBackend                     # imports ttnn only when the device runtime opens
     return DemoBackend(ns)
+
+
+def users_of(ns: argparse.Namespace) -> int:
+    """The user slots this engine runs (Q-L C1): --lab-users (lab), else the server's --batch N (a config's "parallel": N; the server
+    passes a value above 8 on with a warning, serve/server.py:4046-4050: the engine runs 8), else 1. The demo backend runs one."""
+    if ns.backend == "demo":
+        return 1
+    explicit = getattr(ns, "lab_users", None) if ns.backend == "lab" else None
+    if explicit is not None:
+        return int(explicit)
+    batch = getattr(ns, "batch", None)
+    return 1 if batch is None or batch <= 1 else min(int(batch), MAX_USERS)
 
 
 def pin_cpus(ns: argparse.Namespace) -> list[int]:
@@ -606,6 +630,18 @@ def entry(argv: list[str]) -> int:
         ns.resident_kcb_kb = 48 if getattr(ns, "decode", "demo") == "resident-mtp" else 32
     if _unknown:
         print(f"strata-tt-engine: ignoring unknown arguments {_unknown}", file=sys.stderr)
+    if ns.batch is not None and ns.batch > 1 and users_of(ns) != ns.batch:
+        print(f"strata-tt-engine: --batch {ns.batch}: this engine runs {users_of(ns)} "
+              f"{'request at a time (the demo backend)' if ns.backend == 'demo' else 'users at once'}", file=sys.stderr)
+    if ns.backend != "lab" and (ns.lab_users is not None or ns.lab_prefix_slots is not None):
+        print("strata-tt-engine: --lab-users and --lab-prefix-slots need the lab backend", file=sys.stderr)
+        return 2
+    if ns.lab_users is not None and not 1 <= ns.lab_users <= MAX_USERS:
+        print(f"strata-tt-engine: --lab-users must be in 1..{MAX_USERS}, got {ns.lab_users}", file=sys.stderr)
+        return 2
+    if ns.lab_prefix_slots is not None and not (ns.lab_prefix_slots == -1 or 0 <= ns.lab_prefix_slots <= MAX_PREFIX_SLOTS):
+        print(f"strata-tt-engine: --lab-prefix-slots is -1 (auto), 0 (off) or 1..{MAX_PREFIX_SLOTS}, got {ns.lab_prefix_slots}", file=sys.stderr)
+        return 2
     if ns.backend == "demo":
         missing = [flag for flag, value in (("--hardware-profile", ns.hardware_profile), ("--checkpoint", ns.checkpoint)) if not value]
         if missing:

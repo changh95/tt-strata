@@ -143,8 +143,43 @@ DONE 19674. `tests/tuning/stub_engine.py` (52 lines): `READY 32768 stop`; each G
   How the lease and the server's spawn fit together (the server spawns the exe; the exe must start its device work through the launcher) is a design question for M1.
 - Print `PP` at least every 30 s during any long device step, or the stall watchdog can kill the engine after about 90 s (S:355, 2934-2969); the first prompt chunk of a long prompt is the risk. `psutil` decides whether it fires at all.
 - Report `INFO engine=0.1.59`, `READY <ctx> stop`, 9-field `DONE`s; use `offloaded`, `hits/lookups`, `ram_blobs` to report the host tier (they are Strata's own measurement fields).
-- Keep `drafting` explicit in the run-config (off in M1) and leave `vision` and `parallel` out.
+- Keep `drafting` explicit in the run-config (off in M1) and leave `vision` out; `parallel` only with a backend of several user slots (Q-L C1, section 10), never for the demo backend.
 - Per-instance `exe` paths are the safe default; for a shebang script, orphan matching by `exe` probably does not apply (inferred above).
+
+## 10. Several requests at once: the multi/rid dialect (Q-L C1)
+Read from `S` and from upstream's DeepSeek engine `src/dsv41/ds4_main.cpp` (`DS`), the reference for this dialect; our engine speaks it with a
+backend that has more than one user slot (`tt/engine/engine_protocol.py`, `--backend lab --lab-users N` or the server's `--batch N`; the fake
+backend's `--batch N` for tests).
+- **Switch:** `READY <ctx> stop multi=N` (DS:516-517; S:1246). The server then sets `batch = multi` (S:1336-1337): no FIFO, every request its own
+  figures (`last` is thread-local, S:1128-1144). A config's `"parallel": N` reaches a non-DeepSeek engine as `--batch N` (S:4006-4050; a value above 8
+  is passed on with a warning, so the engine runs at most 8). The server compares N with what it asked for and says so when it differs (S:1334-1341).
+  Never send `INFO batch_slots`: that is the batch dialect's switch (S:1335).
+- **Requests:** `GEN <max_new>[ keys] rid=<K> <ids>` (S:2759-2785), every request at once, no cap of the server's own (only `max_queue`, unset by
+  default, S:4998-5001). rids count up from 1 and are never reused, also across engine restarts (S:1382-1384, 2761-2764). The engine queues what does not
+  fit its slots (DS:1838-1841, 1879-1884 `waiting`).
+- **Lines out:** every line a request causes carries its rid after the keyword: `T <rid> <id>`, `PP <rid> <done> <total> <ms> <rate>`,
+  `DONE <rid> <the nine DONE fields of section 4>`, `ERR <rid> <text>`. The pump takes the rid out and hands the rest to that request
+  (S:1423-1430); a line for a rid that has ended goes nowhere. `STAT ...` lines are kept as `multi_stat` and not used (S:1431-1433). Any other line
+  goes to the control queue that VRAM reads (S:1447). **RESUME and LP are not routed:** the reused tokens are reported only in DONE field 8; logprobs
+  above 1 token are refused by the server with parallel requests (S:8710-8718).
+- **Cancel:** a request that leaves writes `STOP <rid>` (S:2765-2767, 2884-2888) and drains its own queue to `DONE`/`ERR` within its allowance. A bare
+  `STOP` ends every request (DS:134-136, 185-189); the server sends one only at shutdown (`STOP\nQUIT`, S:3099-3139).
+- **One terminator per rid:** a bad GEN is `ERR <rid> <text>` (DS:1094-1097) and the other requests go on (DS also writes a DONE after some of its
+  ERRs, which the server swallows within 0.3 s, S:2917-2934; ours never does). A GEN without rid gets a bare `ERR` (DS:1815-1817);
+  the server never sends one in this mode.
+- **Silence is per request:** each request's own allowance (S:2794-2809) is reset only by its own lines. A request that waits for a slot hears nothing
+  from DS. Our engine sends it `PP <rid> 0 <total> <ms> 0.0` every `TT_ENGINE_HEARTBEAT_S` while it waits and while its prompt is read (rate 0
+  leaves the allowance as it is, S:2853-2862), and stops when the main thread has shown no life for `TT_ENGINE_ALIVE_S` (section 5's rule).
+- **Fatal:** every request in flight gets `ERR <rid> fatal GPU error: ...` (EngineDied, 503, S:1938-1947), then one bare `ERR fatal GPU error: ...` as
+  the engine's last line, which the pump keeps as `last_err` for the death note (S:1449-1451); exit code 3.
+- **End:** QUIT, EOF or SIGTERM: every request (queued ones too) ends with its `DONE <rid> ... cancel`, then the backend closes; the server waits 20 s
+  for the exit (S:3099-3139). DS writes no DONE for requests still waiting (DS:1879-1884 `admit_waiting` stops on quit); the server then ends them
+  with EngineDied when stdout closes (S:1455-1456).
+- **SAVE / RESTORE** are refused by the server whenever `batch` > 0 (501, S:5101-5104). VRAM is answered at once with a bare `ERR VRAM: ...`.
+- **What the shell does** (`engine_protocol.Engine._serve_multi`): the stdin thread parses and checks each GEN and submits it to the backend's
+  queue (`MultiBackend.submit`), or cancels on `STOP <rid>`; the main thread calls the backend's `step()` in a loop and writes its events
+  (`admit`, `progress`, `token`, `done`) as lines, under one output lock. The DONE fields come from the backend's result: generated (the T lines
+  sent, the stop token included), prompt tokens, prompt_ms (admission to the first token), decode_ms, finish, drafts, reused.
 
 ## Unverified or inferred
 PDEATHSIG surviving a shebang exec; `\r` also splitting lines in text mode; multi-megabyte lines; on a Tenstorrent host (nothing run): `detect_backend()` returns None (`engine_component.py:588`), so DFlash2 is off (D:177)

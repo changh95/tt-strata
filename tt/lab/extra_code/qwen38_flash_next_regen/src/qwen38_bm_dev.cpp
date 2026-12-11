@@ -30,6 +30,20 @@ namespace {
 const uint8_t kBmServeProgram[] = {
 #include "brisc_qwen38_batch_mtp.inc"
 };
+
+// Strata (Q-L C1): with identical prompts, which users differ from user 0 and from which generated token on ("eq": none).
+void print_row_divergence(const std::vector<std::vector<int32_t>> &gens, size_t max_tokens) {
+    if (gens.size() < 2u) return;
+    std::printf("Track2 rows vs u0:");
+    for (size_t u = 1u; u < gens.size(); ++u) {
+        const size_t n = std::min({gens[0].size(), gens[u].size(), max_tokens});
+        size_t d = 0u;
+        while (d < n && gens[u][d] == gens[0][d]) ++d;
+        if (d == n) std::printf(" u%zu=eq", u);
+        else std::printf(" u%zu=%zu", u, d);
+    }
+    std::printf("\n");
+}
 } // namespace
 
 bool run_qwen38_bm_device(TtFirmwareBackend backend, const char *sim_path, const char *model_dir, const char *prompt,
@@ -468,6 +482,7 @@ bool run_qwen38_bm_device(TtFirmwareBackend backend, const char *sim_path, const
             (double(s_gdn) / n) / 1350000.0, (double(s_qsa) / n) / 1350000.0, (double(s_moe) / n) / 1350000.0,
             double(s_uniq) / (n * double(max_layers)), (double(s_ple) / n) / 1350000.0, (double(s_hd) / n) / 1350000.0,
             (unsigned long long)h0, (unsigned long long)hall, all_eq ? "YES" : "NO");
+        if (!distinct_prompts) print_row_divergence(slot_gens, max_tokens);
         return (distinct_prompts || !greedy_exact) ? true : all_eq;
     }
 
@@ -670,5 +685,6 @@ bool run_qwen38_bm_device(TtFirmwareBackend backend, const char *sim_path, const
                 (double(s_moe) / rn) / 1350000.0, double(s_uniq) / (rn * double(max_layers)),
                 (double(s_ple) / rn) / 1350000.0, (double(s_hd) / rn) / 1350000.0, sum_rb_ms / rn,
                 (unsigned long long)h0, (unsigned long long)hall, all_eq ? "YES" : "NO");
+    if (!distinct_prompts) print_row_divergence(slot_gens, max_tokens);
     return (distinct_prompts || !greedy_exact) ? true : all_eq;
 }

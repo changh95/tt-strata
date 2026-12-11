@@ -41,6 +41,26 @@ class GenResult:
     drafts_offered: int = 0           # draft tokens offered (passes x depth); the server reports both (serve/server.py:1573, 6920)
 
 
+@dataclasses.dataclass(frozen=True)
+class StepEvent:
+    """One event of a multi-user backend's step (Q-L C1; the C API's strata_lab_event): what happened to request `rid`."""
+    kind: str                         # "admit" (it has a slot; reused set), "progress" (prompt tokens read: done of total),
+                                      # "token" (one generated token), "done" (it ended: finish and the figures below)
+    rid: int
+    slot: int | None = None           # the user slot; None for a queued request that ended before admission
+    token: int = -1                   # token
+    done: int = 0                     # progress
+    total: int = 0                    # progress
+    finish: str = ""                  # done: "length", "stop" (stop_token produced, not sent as a token event) or "cancel"
+    stop_token: int | None = None
+    generated: int = 0                # done: tokens reported as token events
+    drafts_accepted: int = 0
+    drafts_offered: int = 0
+    prompt_ms: float = 0.0            # done: admission to the first token
+    decode_ms: float = 0.0            # done: the first token to the end
+    reused: int = 0                   # admit, done: prompt tokens restored from the prefix cache
+
+
 class Hooks(Protocol):
     """Called by the backend on the thread that runs the model. All three are cheap and never touch the device."""
 
@@ -66,3 +86,21 @@ class Backend(Protocol):
 
     def close(self) -> list[str] | None:
         """Free the device. Called once, on QUIT, EOF, SIGTERM and after a fatal error (best effort). Returns the errors met on the way (empty or None: clean); the engine then exits non-zero."""
+
+
+class MultiBackend(Backend, Protocol):
+    """A backend that runs several requests at once (Q-L C1; the protocol's multi/rid dialect, docs/tt/protocol.md section 10).
+    The protocol layer uses it when `users` > 1 after start(): submit and cancel on the stdin thread, step on the main thread."""
+    users: int                        # user slots (READY ... multi=<users>); requests beyond them wait in the backend's queue
+
+    def submit(self, rid: int, req: GenRequest) -> None:
+        """Queue a request (any thread). ValueError: a bad request, nothing queued (the engine stays usable); any other exception:
+        the device state is unknown."""
+
+    def cancel(self, rid: int) -> None:
+        """End request rid (any thread): queued or running, it ends with a `done` event, finish "cancel". An unknown rid is ignored."""
+
+    def step(self, on_event: Callable[[StepEvent], None], wait_ms: int) -> tuple[int, int]:
+        """One scheduling round on the main thread: ends cancelled requests, admits queued ones into free slots, runs one round of
+        every active slot and reports what happened through on_event, in order. Waits up to wait_ms when there is nothing to do.
+        Returns (active, queued) after the round. Any exception: the device state is unknown."""

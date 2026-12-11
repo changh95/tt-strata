@@ -4,7 +4,9 @@
     python3 tt/serve/make_run_config.py --tokenizer DIR --out cfg.json [--profile tt-quietbox-2] [--checkpoint DIR] [--cache-root DIR] [--cpus 1-7,9-15] [--backend fake] [--port 8080]
 
 `serve/server.py --engine strata --config cfg.json` then starts `[exe, "--serve", *args]` (docs/tt/protocol.md section 1). What the file fixes:
-speculative decoding off (`drafting: off`, `mtp: false`), no `vision`, no `parallel` (the protocol notes list all three as wedges), a long READY
+speculative decoding off (`drafting: off`, `mtp: false`), no `vision`, no `parallel` unless asked (the protocol notes list all three as wedges;
+Q-L C1: `--parallel N` with the lab or fake backend writes `"parallel": N`, the server passes `--batch N` and the engine runs N users over the
+multi/rid dialect, READY ... multi=N; `--lab-users N` and `--lab-prefix-slots S` pass the lab engine's own switches through), a long READY
 deadline (the first start builds caches and compiles kernels: the demo reports 486 s with warm BF4 caches and cold JIT), a log file, and
 `STRATA_ENGINE_NICE=0`: the server starts every engine at nice +5 on a host with built-in Radeon graphics (`serve/server.py:4186-4201`), which
 would slow our host thread for nothing. The profile defaults to the one sysfs identifies (`tt/engine/host_profiles.py`).
@@ -166,6 +168,8 @@ def pack_records_default(tier: str, data: Path | None = None, decode: str = "dem
 LAB_READY_S = 1800          # cold load of 28.8 GB PLE + 75 GB .ttq read-ahead (~78 s in queue242; 1,800 s margin)
 LAB_CONTEXT_MIN = 8192      # tt/lab/capi/strata_lab.cpp
 LAB_CONTEXT_MAX = 262144
+PARALLEL_MAX = 8            # the lab C API's user slots (tt/lab/capi/strata_lab.h opts.users); the server's PARALLEL_MAX too
+LAB_PREFIX_SLOTS_MAX = 48   # its prefix cache's snapshot slots (opts.prefix_slots)
 
 
 def lab_model_default(tier: str = "Q2_0", data: Path | None = None) -> Path | None:
@@ -199,7 +203,8 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           expert_layout: str = "packed", gr_partials: str = "gather", prefill_indexer: str = "demo", qsa_split: str = "off",
           prefill_gdn: str = "demo", prefill_moe_store: int = 0, prefill_costs: str = "demo", prefill_tail: str = "chunk",
           gdn_softplus: str = "demo", *, lab_lib: str | None = None, lab_model: str | None = None, lab_mtp: int = 4,
-          lab_router_fmt: str = "bfp8", lab_shexp_fmt: str = "bfp4", lab_decode_hifi2: bool = False) -> dict:
+          lab_router_fmt: str = "bfp8", lab_shexp_fmt: str = "bfp4", lab_decode_hifi2: bool = False, parallel: int | None = None,
+          lab_users: int | None = None, lab_prefix_slots: int | None = None) -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -208,6 +213,13 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
     if cpus:
         H.parse_cpus(cpus)
         args += ["--cpus", cpus]
+    if parallel is not None:                                  # Q-L C1: the server turns it into --batch N (serve/server.py parallel_args)
+        if not 1 <= parallel <= PARALLEL_MAX:
+            raise SystemExit(f"--parallel is 1..{PARALLEL_MAX} requests at once, got {parallel}")
+        if parallel > 1 and backend == "demo":
+            raise SystemExit("--parallel needs the lab or fake backend: the demo backend runs one request at a time")
+    if backend != "lab" and (lab_users is not None or lab_prefix_slots is not None):
+        raise SystemExit("--lab-users and --lab-prefix-slots need the lab backend")
     if backend == "demo":
         args += ["--hardware-profile", profile, "--checkpoint", checkpoint, "--cache-root", cache_root, "--allocated-context", str(allocated_context)]
         # the engine's own speculative decoding and prefill options (ADR-018): the server's `drafting`/`mtp` below stay off, they are Strata's
@@ -294,6 +306,14 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
             args += ["--lab-shexp-fmt", lab_shexp_fmt]
         if lab_decode_hifi2:
             args += ["--lab-decode-hifi2"]
+        if lab_users is not None:
+            if not 1 <= lab_users <= PARALLEL_MAX:
+                raise SystemExit(f"--lab-users is 1..{PARALLEL_MAX}, got {lab_users}")
+            args += ["--lab-users", str(lab_users)]
+        if lab_prefix_slots:
+            if not (lab_prefix_slots == -1 or 1 <= lab_prefix_slots <= LAB_PREFIX_SLOTS_MAX):
+                raise SystemExit(f"--lab-prefix-slots is -1 (auto), 0 (off) or 1..{LAB_PREFIX_SLOTS_MAX}, got {lab_prefix_slots}")
+            args += ["--lab-prefix-slots", str(lab_prefix_slots)]
         for flag, value in (("--replay-records", replay_records), ("--replay-gate", replay_gate)):
             if value is not None:
                 args += [flag, str(value)]
@@ -301,7 +321,7 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
         raise SystemExit("--expert-layout column needs the demo backend")
     env = ({"STRATA_ENGINE_NICE": "0", "TT_Q38_PREFILL_AICLK": "0"} if backend == "lab"
            else {"STRATA_ENGINE_NICE": "0", **({"STRATA_TT_METAL": tt_metal} if tt_metal else {}), **(demo_env or {})})
-    return {
+    cfg = {
         "engine": "strata",
         "exe": str(REPO / "tt" / "engine" / "strata-tt-engine"),
         "args": args,
@@ -318,6 +338,9 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
         "host": "127.0.0.1",
         "port": port,
     }
+    if parallel is not None and parallel > 1:
+        cfg["parallel"] = parallel
+    return cfg
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -333,10 +356,17 @@ def main(argv: list[str] | None = None) -> int:
                    help="KV tokens allocated / max context; default 131,072 (owner 2026-12-03: like the RTX 5090 bar run); 262144 also runs")
     p.add_argument("--ready-s", type=int, default=None, help="engine_ready_s override (default: 1800 for lab, 3600 for demo/fake)")
     p.add_argument("--log")
+    p.add_argument("--parallel", type=int, default=None, metavar="N",
+                   help="Q-L C1: \"parallel\": N in the config (lab and fake backends): the server passes --batch N and the engine runs N "
+                        "requests at once (READY ... multi=N); 1 or absent: one at a time")
     lab = p.add_argument_group("lab backend (--backend lab; Q-L A4)")
     lab.add_argument("--lab-lib", help="libstrata_lab.so path (omitted if unset: engine falls back to $STRATA_LAB_LIB / build default)")
     lab.add_argument("--lab-model", help="converted .ttq model directory (default: <data>/lab-weights/<tier>-*/ when present)")
     lab.add_argument("--lab-mtp", type=int, choices=range(0, 5), default=4, metavar="K", help="MTP drafts per round (0..4; default 4)")
+    lab.add_argument("--lab-users", type=int, default=None, metavar="N",
+                     help="Q-L C1: the engine's user slots, 1..8 (default: the server's --batch from --parallel, else 1); wins over --parallel")
+    lab.add_argument("--lab-prefix-slots", type=int, default=None, metavar="S",
+                     help="Q-L C1: tt-lab's GDDR6 prefix cache: 0 off (the engine's default), -1 auto, 1..48 snapshot slots")
     lab.add_argument("--lab-router-fmt", choices=("bfp8", "bf16"), default=None,
                      help="MoE router format (default: auto-selected from checked A3 records, else bfp8)")
     lab.add_argument("--lab-shexp-fmt", choices=("bfp4", "bfp8"), default=None,
@@ -472,13 +502,18 @@ def main(argv: list[str] | None = None) -> int:
                     replay_gate=ns.replay_gate, replay_records=absolute(ns.replay_records) if ns.replay_records else None,
                     lab_lib=absolute(ns.lab_lib) if ns.lab_lib else None,
                     lab_model=absolute(ns.lab_model) if ns.lab_model else None, lab_mtp=ns.lab_mtp,
-                    lab_router_fmt=rtr, lab_shexp_fmt=shx, lab_decode_hifi2=hifi2)
+                    lab_router_fmt=rtr, lab_shexp_fmt=shx, lab_decode_hifi2=hifi2, parallel=ns.parallel, lab_users=ns.lab_users,
+                    lab_prefix_slots=ns.lab_prefix_slots)
         for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):
             d.mkdir(parents=True, exist_ok=True)
         Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")
         print(f"wrote {ns.out}")
         return 0
     given_records, given_gate = ns.replay_records, ns.replay_gate
+    if ns.lab_users is not None or ns.lab_prefix_slots is not None:
+        p.error("--lab-users and --lab-prefix-slots need --backend lab")
+    if ns.parallel is not None and ns.parallel > 1 and ns.backend == "demo":
+        p.error("--parallel needs the lab or fake backend: the demo backend runs one request at a time")
     if ns.pack == "none":
         ns.pack = None
     if ns.tt_metal is None:
@@ -652,7 +687,7 @@ def main(argv: list[str] | None = None) -> int:
                 prefill_qsa=ns.prefill_qsa, fabric=ns.fabric, prefill_ple=ns.prefill_ple, prefill_gr=ns.prefill_gr,
                 expert_layout=ns.expert_layout, gr_partials=ns.gr_partials, prefill_indexer=ns.prefill_indexer, qsa_split=ns.qsa_split,
                 prefill_gdn=ns.prefill_gdn, prefill_moe_store=ns.prefill_moe_store, prefill_costs=ns.prefill_costs,
-                prefill_tail=ns.prefill_tail, gdn_softplus=ns.gdn_softplus)
+                prefill_tail=ns.prefill_tail, gdn_softplus=ns.gdn_softplus, parallel=ns.parallel)
     for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):  # the server starts the engine in cwd (serve/server.py:1212): it must exist
         d.mkdir(parents=True, exist_ok=True)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

@@ -110,7 +110,8 @@ def test_the_binding_reads_the_library_and_has_the_headers_struct_sizes(fake_lib
     sizeof = ctypes.CDLL(str(fake_lib)).fake_lab_sizeof
     sizeof.restype = ctypes.c_size_t
     sizeof.argtypes = [ctypes.c_int]
-    assert [sizeof(i) for i in range(5)] == [ctypes.sizeof(c) for c in (L.Opts, L.Info, L.Sampler, L.Result, L.TierStats)]
+    assert [sizeof(i) for i in range(7)] == [ctypes.sizeof(c) for c in (L.Opts, L.Info, L.Sampler, L.Result, L.TierStats, L.Request, L.Event)]
+    assert api.api == L.API_VERSION == 2
 
 
 def test_start_opens_and_reports_the_engine_in_info(fake_lib, tmp_path, clean_env):
@@ -119,6 +120,8 @@ def test_start_opens_and_reports_the_engine_in_info(fake_lib, tmp_path, clean_en
     assert info["backend"] == "lab" and info["decode"] == "bm-mtp4" and info["lab_mtp_k"] == "4" and info["lab_decode_image"] == "batch_mtp"
     assert info["lab_context"] == "8192" and info["lab_prefill_aiclk"] == "uncapped" and info["prefix_cache"] == "off"
     assert info["replay"] == "none" and b.context == 8192 and b.plan([1, 2, 3]) == 0
+    assert (info["users"], info["prefix_snap_slots"], info["prefix_kv_pages"], info["prefix_mib"]) == ("1", "0", "0", "0")   # C1 defaults
+    assert info["wt_slots_mib"] == "21142" and b.users == 1 and b.prefix_on is False
     assert (info["ple_resident"], info["ple_format"], info["ple_table_gib"], info["ple_load_s"]) == ("anon", "bfp4", "26.82", "0.2")
     assert info["lab_ttq_ahead_s"] == "12.5" and info["lab_load_s"] == "0.1"
     assert b.close() is None
@@ -551,3 +554,340 @@ def test_the_smoke_expects_the_lab_backends_context():
     assert S.expected_ready_context(["--backend", "lab"]) == 131072
     assert S.expected_ready_context(["--backend", "demo", "--allocated-context", "32768"]) == 32704
     assert S.expected_ready_context(["--backend", "fake"]) == 32704
+
+
+
+# ---- Q-L C1: the C API version 2 (several users, the prefix cache) ------------------------------------------------------------------
+C_STRUCTS = {"strata_lab_opts": "Opts", "strata_lab_info": "Info", "strata_lab_sampler": "Sampler", "strata_lab_result": "Result",
+             "strata_lab_tier_stats": "TierStats", "strata_lab_request": "Request", "strata_lab_event": "Event"}
+C_CONSTS = {"STRATA_LAB_API_VERSION": L.API_VERSION, "STRATA_LAB_OK": L.OK, "STRATA_LAB_EINVAL": L.EINVAL, "STRATA_LAB_EFATAL": L.EFATAL,
+            "STRATA_LAB_EABORTED": L.EABORTED, "STRATA_LAB_ESTATE": L.ESTATE, "STRATA_LAB_FINISH_LENGTH": 0, "STRATA_LAB_FINISH_STOP": 1,
+            "STRATA_LAB_FINISH_CANCEL": 2, "STRATA_LAB_EV_ADMIT": L.EV_ADMIT, "STRATA_LAB_EV_PROGRESS": L.EV_PROGRESS,
+            "STRATA_LAB_EV_TOKEN": L.EV_TOKEN, "STRATA_LAB_EV_DONE": L.EV_DONE, "STRATA_LAB_DEC_HIFI2": L.DEC_HIFI2,
+            "STRATA_LAB_ADAPT_OFF": L.ADAPT_OFF}
+
+
+def test_the_ctypes_layouts_match_the_header_field_by_field(tmp_path):
+    """A C program built against tt/lab/capi/strata_lab.h prints sizeof and every field's offset and size of each struct engine_lab.py
+    binds, and the constants it mirrors; the ctypes classes must agree byte for byte."""
+    import ctypes
+    cc = shutil.which("cc") or shutil.which("gcc")
+    if cc is None:
+        pytest.skip("no C compiler")
+    src = ['#include <stdio.h>', '#include <stddef.h>', '#include "strata_lab.h"', "int main(void) {"]
+    for cname, py in C_STRUCTS.items():
+        src.append(f'    printf("{cname} sizeof %zu\\n", sizeof({cname}));')
+        for fname, _ in getattr(L, py)._fields_:
+            src.append(f'    printf("{cname}.{fname} %zu %zu\\n", offsetof({cname}, {fname}), sizeof((({cname} *)0)->{fname}));')
+    for name in C_CONSTS:
+        src.append(f'    printf("{name} %llu\\n", (unsigned long long)({name}));')
+    src += ["    return 0;", "}"]
+    c = tmp_path / "layout.c"
+    c.write_text("\n".join(src) + "\n")
+    exe = tmp_path / "layout"
+    subprocess.run([cc, "-std=c11", "-Wall", "-Werror", f"-I{ROOT / 'tt' / 'lab' / 'capi'}", str(c), "-o", str(exe)], check=True)
+    got = dict(line.split(" ", 1) for line in subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout.splitlines())
+    for cname, py in C_STRUCTS.items():
+        cls = getattr(L, py)
+        assert int(got[f"{cname}"].split()[1]) == ctypes.sizeof(cls), cname
+        for fname, _ in cls._fields_:
+            off, size = map(int, got[f"{cname}.{fname}"].split())
+            field = getattr(cls, fname)
+            assert (off, size) == (field.offset, field.size), f"{cname}.{fname}: C {off}+{size}, ctypes {field.offset}+{field.size}"
+    for name, value in C_CONSTS.items():
+        assert int(got[name]) == value, name
+
+
+def test_users_and_the_prefix_cache_reach_the_open_and_info(fake_lib, tmp_path, clean_env):
+    b, info = started(fake_lib, tmp_path, lab_users=4, lab_prefix_slots=-1)
+    assert b.users == 4 and info["users"] == "4" and info["lab_users"] == "4" and info["prefix_cache"] == "on"
+    assert (info["prefix_snap_slots"], info["prefix_kv_pages"], info["prefix_mib"], info["wt_slots_mib"]) == ("24", "4800", "5120", "21568")
+    b.close()
+    b, info = started(fake_lib, tmp_path, batch=12)                  # the server's --batch 12 ("parallel": 12): the engine runs 8
+    assert b.users == 8 and b.users_asked == 12 and info["users"] == "8" and info["prefix_cache"] == "off"
+    b.close()
+    b, info = started(fake_lib, tmp_path, batch=4, lab_users=2)      # --lab-users wins over --batch
+    assert b.users == 2
+    b.close()
+    with pytest.raises(ValueError, match="lab-users"):
+        L.LabBackend(ns_for(fake_lib, tmp_path, lab_users=9))
+    with pytest.raises(ValueError, match="lab-prefix-slots"):
+        L.LabBackend(ns_for(fake_lib, tmp_path, lab_prefix_slots=-2))
+    api = L.CApi(fake_lib)
+    with pytest.raises(ValueError, match="users"):
+        api.open(str(tmp_path), 8192, 4, users=9)
+
+
+def test_a_version_1_library_serves_one_user_and_refuses_the_c1_options(fake_lib, tmp_path):
+    api = L.CApi(fake_lib)
+    api.api = 1                                                      # as a library from before Q-L C1 reports
+    h = api.open(str(tmp_path), 8192, 4)
+    assert api.close(h) is None
+    with pytest.raises(L.LabError, match="version 2"):
+        api.open(str(tmp_path), 8192, 4, users=2)
+    with pytest.raises(L.LabError, match="version 2"):
+        api.open(str(tmp_path), 8192, 4, prefix_slots=-1)
+
+
+def drive(b, until, wait_ms=10, limit=2000):
+    """Step a multi-user backend until `until(events)`; the events in order."""
+    evs = []
+    for _ in range(limit):
+        b.step(evs.append, wait_ms)
+        if until(evs):
+            return evs
+    raise AssertionError(f"not reached: {evs[-5:]}")
+
+
+def ended(evs):
+    return {e.rid: e for e in evs if e.kind == "done"}
+
+
+def solo_stream(lib, tmp_path, ids, max_new, **kw):
+    b, _ = started(lib, tmp_path, **kw)
+    h = Hooks()
+    r = b.generate(GenRequest(max_new=max_new, ids=ids, sampling=None, keys={}), h)
+    b.close()
+    return h.tokens, r
+
+
+def test_several_users_run_through_submit_and_step_with_the_tokens_they_get_alone(fake_lib, tmp_path, clean_env):
+    prompts = {1: [5, 6, 7], 2: [9, 9], 3: [1, 2, 3, 4], 4: [8]}
+    solo = {rid: solo_stream(fake_lib, tmp_path, ids, 11)[0] for rid, ids in prompts.items()}
+    b, _ = started(fake_lib, tmp_path, lab_users=2)
+    for rid, ids in prompts.items():
+        b.submit(rid, GenRequest(max_new=11, ids=ids, sampling=None, keys={}))
+    evs = drive(b, lambda evs: len(ended(evs)) == 4)
+    for rid in prompts:
+        assert [e.token for e in evs if e.rid == rid and e.kind == "token"] == solo[rid]
+        d = ended(evs)[rid]
+        assert d.finish == "length" and d.generated == 11 and d.reused == 0 and d.drafts_offered == 4 * d.drafts_accepted // 2
+    admits = [e for e in evs if e.kind == "admit"]
+    assert [e.rid for e in admits] == [1, 2, 3, 4] and {e.slot for e in admits} == {0, 1}      # two slots, oldest first
+    first_done = min(i for i, e in enumerate(evs) if e.kind == "done")
+    assert all(i > first_done for i, e in enumerate(evs) if e.kind == "admit" and e.rid in (3, 4))   # 3 and 4 waited for a free slot
+    progress = [e for e in evs if e.kind == "progress" and e.rid == 3]
+    assert (progress[-1].done, progress[-1].total) == (4, 4)
+    assert b.step(lambda e: None, 1) == (0, 0)
+    b.close()
+
+
+def test_a_stop_token_bad_requests_and_cancels_in_multi_mode(fake_lib, tmp_path, clean_env):
+    clean_env.setenv("FAKE_LAB_EOS_AFTER", "4")
+    b, _ = started(fake_lib, tmp_path, lab_users=2)
+    b.submit(1, GenRequest(max_new=30, ids=[1, 2], sampling=None, keys={}))
+    with pytest.raises(ValueError):
+        b.submit(1, GenRequest(max_new=3, ids=[1], sampling=None, keys={}))          # a rid that is still running
+    for ids, max_new in (([], 4), ([248320], 4), ([1] * 8190, 4), ([1], 0)):
+        with pytest.raises(ValueError):
+            b.submit(9, GenRequest(max_new=max_new, ids=ids, sampling=None, keys={}))
+    evs = drive(b, lambda evs: 1 in ended(evs))
+    d = ended(evs)[1]
+    assert d.finish == "stop" and d.stop_token == 248046 and d.generated == 4
+    assert 248046 not in [e.token for e in evs if e.kind == "token"]
+    clean_env.delenv("FAKE_LAB_EOS_AFTER")
+    b.close()
+    b, _ = started(fake_lib, tmp_path, lab_users=2)
+    for rid in (1, 2, 3):
+        b.submit(rid, GenRequest(max_new=500, ids=[rid, 4], sampling=None, keys={}))
+    evs = drive(b, lambda evs: sum(e.kind == "token" for e in evs) >= 10)
+    b.cancel(3)                                                      # queued: it ends without a slot
+    b.cancel(1)                                                      # running
+    b.cancel(77)                                                     # unknown: ignored
+    evs += drive(b, lambda more: {1, 3} <= set(ended(more)))
+    assert ended(evs)[3].slot is None and ended(evs)[3].finish == "cancel" and ended(evs)[3].generated == 0
+    assert ended(evs)[1].finish == "cancel" and 2 not in ended(evs)
+    b.cancel(2)
+    drive(b, lambda more: 2 in ended(more))
+    b.close()
+
+
+def test_sampled_requests_in_multi_mode_match_the_one_user_calls(fake_lib, tmp_path, clean_env):
+    samp = Sampling(temperature=0.8, top_k=20, seed=3)
+    b1, _ = started(fake_lib, tmp_path)
+    h = Hooks()
+    b1.generate(GenRequest(max_new=6, ids=[4, 5], sampling=samp, keys={}), h)
+    b1.close()
+    b, _ = started(fake_lib, tmp_path, lab_users=3)
+    b.submit(5, GenRequest(max_new=6, ids=[4, 5], sampling=samp, keys={}))
+    evs = drive(b, lambda evs: 5 in ended(evs))
+    assert [e.token for e in evs if e.kind == "token"] == h.tokens
+    b.close()
+
+
+def test_the_prefix_cache_makes_plan_and_reused_real(fake_lib, tmp_path, clean_env):
+    b, info = started(fake_lib, tmp_path, lab_prefix_slots=-1)
+    assert info["prefix_cache"] == "on" and b.prefix_on
+    turn1 = list(range(100, 120))                                    # 20 tokens: the fake keeps entries of 16 or more
+    h1 = Hooks()
+    r1 = b.generate(GenRequest(max_new=5, ids=turn1, sampling=None, keys={}), h1)
+    assert r1.reused == 0
+    turn2 = turn1 + h1.tokens + [7, 7]
+    assert b.plan(turn2) == 25 and b.plan(turn1) == 0
+    h2 = Hooks()
+    r2 = b.generate(GenRequest(max_new=4, ids=turn2, sampling=None, keys={}), h2)
+    assert r2.reused == 25 and h2.progress[-1] == (27, 27)
+    assert h2.tokens == solo_stream(fake_lib, tmp_path, turn2, 4)[0]            # a restored prefix continues as a fresh read does
+    b.close()
+    b, _ = started(fake_lib, tmp_path, lab_users=2, lab_prefix_slots=8)
+    b.submit(1, GenRequest(max_new=5, ids=turn1, sampling=None, keys={}))
+    evs = drive(b, lambda evs: 1 in ended(evs))
+    b.submit(2, GenRequest(max_new=4, ids=turn2, sampling=None, keys={}))
+    evs = drive(b, lambda evs: 2 in ended(evs))
+    assert [e.reused for e in evs if e.kind == "admit"] == [25] and ended(evs)[2].reused == 25
+    b.close()
+
+
+def test_the_replay_runs_on_a_multi_user_engine(fake_lib, tmp_path, clean_env):
+    path = records_file(fake_lib, tmp_path)
+    b, info = started(fake_lib, tmp_path, lab_users=3, replay_records=str(path))
+    assert info["replay"] == "pass" and info["replay_records"] == "3/3 records identical"
+    b.close()
+
+
+def multi_engine(fake_lib, tmp_path, *args, env=None):
+    return engine(fake_lib, tmp_path, *args, env=env)
+
+
+def rid_lines(p, rids, timeout=20.0):
+    rids, per, t0 = set(rids), {}, time.monotonic()
+    while rids and time.monotonic() - t0 < timeout:
+        line = p.stdout.readline()
+        if not line:
+            break
+        f = line.split()
+        if f and f[0] in ("T", "PP", "DONE", "ERR") and len(f) > 1 and f[1].isdigit():
+            per.setdefault(int(f[1]), []).append(line.rstrip("\n"))
+            if f[0] in ("DONE", "ERR"):
+                rids.discard(int(f[1]))
+    return per
+
+
+def test_the_engine_serves_several_users_with_the_lab_backend_over_multi_rid(fake_lib, tmp_path):
+    p = multi_engine(fake_lib, tmp_path, "--lab-users", "2", env={"FAKE_LAB_ROUND_MS": "5"})
+    try:
+        head = read_until(p, ("READY",))
+        assert head[-1] == "READY 8192 stop multi=2", head
+        info = dict(w.split("=", 1) for x in head if x.startswith("INFO ") for w in x[5:].split() if "=" in w)
+        assert info["users"] == "2" and info["prefix_cache"] == "off"
+        p.stdin.write("GEN 200 rid=1 1,2,3\nGEN 6 rid=2 4,5\nGEN 6 rid=3 6\nGEN 4 rid=4 248320\n")
+        p.stdin.flush()
+        per = rid_lines(p, {2, 3, 4})
+        assert per[4] == ["ERR 4 token id 248320 is outside the vocabulary (0..248319)"]
+        for rid in (2, 3):
+            d = per[rid][-1].split()
+            assert d[0] == "DONE" and d[2] == "6" and d[6] == "length" and len([x for x in per[rid] if x.startswith("T ")]) == 6
+        p.stdin.write("STOP 1\n")
+        p.stdin.flush()
+        d1 = rid_lines(p, {1})[1][-1].split()
+        assert d1[0] == "DONE" and d1[6] == "cancel"
+        p.stdin.write("QUIT\n")
+        p.stdin.flush()
+        assert p.wait(timeout=20) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_the_lab_stop_token_goes_out_on_its_rid_and_is_counted(fake_lib, tmp_path):
+    p = multi_engine(fake_lib, tmp_path, "--lab-users", "2", env={"FAKE_LAB_EOS_AFTER": "4"})
+    try:
+        read_until(p, ("READY",))
+        p.stdin.write("GEN 60 rid=5 1,2\nGEN 2 rid=6 3\n")
+        p.stdin.flush()
+        per = rid_lines(p, {5, 6})
+        toks = [int(x.split()[2]) for x in per[5] if x.startswith("T ")]
+        d5 = per[5][-1].split()
+        assert toks[-1] == 248046 and len(toks) == 5 and d5[6] == "stop" and d5[2] == "5"
+        assert per[6][-1].split()[6] == "length"
+        p.stdin.write("QUIT\n")
+        p.stdin.flush()
+        assert p.wait(timeout=20) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_the_servers_batch_flag_and_quit_with_requests_in_flight(fake_lib, tmp_path):
+    p = multi_engine(fake_lib, tmp_path, "--batch", "3", env={"FAKE_LAB_ROUND_MS": "10"})
+    try:
+        assert read_until(p, ("READY",))[-1] == "READY 8192 stop multi=3"
+        p.stdin.write("".join(f"GEN 2000 rid={r} {r},1\n" for r in range(1, 6)))
+        p.stdin.flush()
+        seen = set()
+        while len(seen) < 3:
+            f = p.stdout.readline().split()
+            if f and f[0] == "T":
+                seen.add(int(f[1]))
+        p.stdin.write("QUIT\n")
+        p.stdin.flush()
+        per = rid_lines(p, set(range(1, 6)))
+        assert {r: per[r][-1].split()[6] for r in range(1, 6)} == {r: "cancel" for r in range(1, 6)}
+        assert p.wait(timeout=20) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_a_fatal_step_ends_every_request_and_the_engine(fake_lib, tmp_path):
+    p = multi_engine(fake_lib, tmp_path, "--lab-users", "2", env={"FAKE_LAB_FAIL_AT": "6", "FAKE_LAB_ROUND_MS": "20"})
+    try:
+        read_until(p, ("READY",))
+        p.stdin.write("GEN 50 rid=1 1,2\nGEN 50 rid=2 3,4\n")
+        p.stdin.flush()
+        per = rid_lines(p, {1, 2})
+        for rid in (1, 2):
+            assert per[rid][-1].startswith(f"ERR {rid} fatal GPU error: LabError: step") and "fake device timeout" in per[rid][-1]
+        assert p.stdout.readline().startswith("ERR fatal GPU error: LabError")
+        assert p.wait(timeout=20) == 3
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_resume_is_real_with_the_prefix_cache_on_one_user(fake_lib, tmp_path):
+    p = multi_engine(fake_lib, tmp_path, "--lab-prefix-slots", "-1")
+    try:
+        assert read_until(p, ("READY",))[-1] == "READY 8192 stop"
+        turn1 = list(range(100, 120))
+        p.stdin.write(f"GEN 5 {','.join(map(str, turn1))}\n")
+        p.stdin.flush()
+        first = read_until(p, ("DONE", "ERR"))
+        toks = [int(x.split()[1]) for x in first if x.startswith("T ")]
+        assert first[-1].split()[8] == "0" and not any(x.startswith("RESUME") for x in first)
+        p.stdin.write(f"GEN 3 {','.join(map(str, turn1 + toks + [7]))}\n")
+        p.stdin.flush()
+        second = read_until(p, ("DONE", "ERR"))
+        assert second[0] == "RESUME 25" and second[-1].split()[8] == "25"
+        p.stdin.write("QUIT\n")
+        p.stdin.flush()
+        assert p.wait(timeout=20) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
+
+
+def test_lab_streams_concurrent_waves_give_the_solo_streams(fake_lib, tmp_path):
+    import lab_streams as LS
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"exe": str(ENGINE), "cwd": str(tmp_path), "env": {"FAKE_LAB_EOS_AFTER": "30", "FAKE_LAB_ROUND_MS": "2"},
+                               "args": ["--backend", "lab", "--lab-lib", str(fake_lib), "--lab-model", str(tmp_path), "--context", "8192",
+                                        "--lab-users", "1"]}))
+    prompts = tmp_path / "prompts.jsonl"
+    named = (("json", [7, 8]), ("chat", [1, 2, 3]), ("code", [4]), ("math", [9, 9, 9]), ("story", [5, 6]))
+    prompts.write_text("\n".join(json.dumps({"prompt": n, "prompt_token_ids": ids}) for n, ids in named) + "\n")
+    solo, conc = tmp_path / "solo.json", tmp_path / "conc.json"
+    assert LS.main(["--config", str(cfg), "--out", str(solo), "--prompts", str(prompts)]) == 0
+    assert LS.main(["--config", str(cfg), "--out", str(conc), "--prompts", str(prompts), "--concurrent", "2", "--repeat", "2"]) == 0
+    a, b = json.loads(solo.read_text()), json.loads(conc.read_text())
+    assert b["concurrent"] == 2 and b["deterministic"] is True and not b["close_errors"] and b["info"]["users"] == "2"
+    assert b["engine_args"][-2:] == ["--batch", "2"] and "--lab-users" not in b["engine_args"]
+    assert [s["wave"] for s in b["streams"]] == [0, 0, 1, 1, 2]
+    assert [s["device_token_ids"] for s in b["streams"]] == [s["device_token_ids"] for s in a["streams"]]
+    assert [s["finish"] for s in b["streams"]] == [s["finish"] for s in a["streams"]] == ["stop"] * 5
+    assert LS.waves(5, 2) == [[0, 1], [2, 3], [4]] and LS.concurrent_args(["--batch", "4", "-x", "--lab-users=3"], 2) == ["-x", "--batch", "2"]

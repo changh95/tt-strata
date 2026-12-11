@@ -2,13 +2,21 @@
 // strata_lab.h: the C API of tt-lab's serving engine (UnifiedEngine, src/qwen38_engine.h) for Strata's engine shell
 // (tt/engine/engine_lab.py, `--backend lab`; milestone Q-L item A2). Built as libstrata_lab.so by tt-lab's make (rules.py).
 //
-// One engine = the four chips and one user slot. Token ids in, token ids out: no HTTP, no tokenizer, no scheduler, no prefix
-// cache (every request starts from position 0). Decode is tt-lab's fastest single-user path: the batch_mtp image (Track 2/4,
-// brisc_qwen38_batch_mtp) at B = 1 with MTP-4, the path `qwen38-pf-run --handoff t2-mtp4` measured at 231-250 tok/s.
-// The prefill is Track 3 (the prefill image) for a prompt of 64 tokens or more, else in-band B x 1 steps of the batch_mtp image.
+// One engine = the four chips and 1..8 user slots. Token ids in, token ids out: no HTTP, no tokenizer. Decode is tt-lab's
+// batch_mtp image (Track 2/4, brisc_qwen38_batch_mtp) with MTP-K (K = min(mtp_k, 32 / B - 1) at B active users), the path
+// `qwen38-pf-run --handoff t2-mtp4` measured at 231-250 tok/s for one user. The prefill is Track 3 (the prefill image) for a prompt
+// suffix of 64 tokens or more, else in-band B x 1 steps of the batch_mtp image.
 //
-// Threads: one engine is driven by one thread at a time. The callbacks run on that thread. strata_lab_abort() may be called from
-// any thread (it only sets a flag).
+// Two ways to drive it:
+//   - one user (opts.users 0 or 1): strata_lab_prefill + strata_lab_decode, one request at a time (API version 1);
+//   - any users (Q-L C1, API version 2): strata_lab_submit queues requests (any thread), strata_lab_step admits them into free slots
+//     and runs one round of every active slot, reporting tokens through a callback; strata_lab_cancel ends one (any thread).
+//     The two ways are not mixed on one engine.
+// tt-lab's prefix cache (opts.prefix_slots; GDDR6, exact token prefixes of >= 16 tokens, 128-token copy-on-write pages) restores a
+// request's longest cached prefix; a request that ends normally saves its prompt and reply (a cancelled one saves nothing).
+//
+// Threads: one engine is driven by one thread at a time (open, prefill, decode, step, plan, close). The callbacks run on that
+// thread. strata_lab_abort(), strata_lab_submit() and strata_lab_cancel() may be called from any thread.
 // Errors: every call returns a strata_lab_rc and, on failure, writes a message into err (NUL-terminated, truncated to err_len).
 // STRATA_LAB_EINVAL leaves the engine usable; STRATA_LAB_EFATAL means the device state is unknown (a device timeout included):
 // call strata_lab_close() and end the process.
@@ -22,7 +30,7 @@
 extern "C" {
 #endif
 
-#define STRATA_LAB_API_VERSION 1
+#define STRATA_LAB_API_VERSION 2
 
 #if defined(__GNUC__)
 #define STRATA_LAB_EXPORT __attribute__((visibility("default")))
@@ -63,6 +71,10 @@ typedef struct strata_lab_opts {
     uint32_t adapt_every;       // 0 = env/default (4); 0xFFFFFFFFu = off (static); 1..1024 = rounds between LFU-decay swaps
     uint32_t adapt_swaps;       // 0 = env/default (96); 1..512 = max swaps per adapt cycle across all backbone layers
     const char *expert_profile_path; // NULL or "" = env/none; path to STRP v1 profile; "none" = disable profile
+    // Q-L C1 (API version 2; an older struct ending before these reads as users 1, prefix cache off):
+    uint32_t users;             // 0 or 1 = one user slot; 2..8 = user slots (strata_lab_submit / strata_lab_step only)
+    int32_t prefix_slots;       // tt-lab's prefix cache: 0 = off; -1 = auto (snapshot slots and KV pages from the GDDR6 left
+                                // after the users' state); 1..48 = that many snapshot slots
 } strata_lab_opts;
 
 #define STRATA_LAB_DEC_HIFI2 4u
@@ -88,7 +100,7 @@ typedef struct strata_lab_info {
     uint32_t context;
     uint32_t vocab;             // 248,320
     uint32_t mtp_k;
-    uint32_t users;             // 1
+    uint32_t users;             // user slots (opts.users, 1..8)
     uint32_t dram_mib_per_chip;
     uint32_t prefill_aiclk_mhz; // the prefill clock ceiling tt-lab read from TT_Q38_PREFILL_AICLK at open; 0 = uncapped.
                                 // Decode always runs uncapped (tt-lab clears the ceiling on every switch to a decode image).
@@ -101,6 +113,11 @@ typedef struct strata_lab_info {
     char ple_resident[8];       // "anon"
     char ple_format[8];         // its rows: "bfp4" (tt-lab's own table) or "iq4_nl" (a Strata pack's, ple-table.format)
     double ttq_ahead_s;         // the .ttq read into the page cache ahead of the uploads; -1: the uploads finished first
+    // API version 2 (Q-L C1): GDDR6 per chip, from tt-lab's allocator
+    uint32_t wt_slots_mib;      // weights, expert slots and every user's state
+    uint32_t prefix_snap_slots; // prefix cache snapshot slots (0 = off)
+    uint32_t prefix_kv_pages;   // prefix cache KV pages of 128 tokens
+    uint32_t prefix_mib;        // the prefix cache's GDDR6 (snapshots + pages)
 } strata_lab_info;
 
 typedef struct strata_lab_sampler {
@@ -124,8 +141,9 @@ typedef struct strata_lab_result {
     uint32_t generated;         // tokens passed to on_token
     uint32_t drafts_accepted;   // MTP draft tokens the verify accepted
     uint32_t drafts_offered;    // MTP draft tokens offered (rounds x K)
-    double prompt_ms;           // strata_lab_prefill's time: the prompt read and the first token computed
-    double decode_ms;           // strata_lab_decode's time
+    double prompt_ms;           // strata_lab_prefill's time: the prompt read and the first token computed (step: admission to first token)
+    double decode_ms;           // strata_lab_decode's time (step: first token to the end)
+    uint32_t reused;            // API version 2: prompt tokens restored from the prefix cache (0 = read in full)
 } strata_lab_result;
 
 STRATA_LAB_EXPORT const char *strata_lab_version(void);
@@ -142,7 +160,7 @@ STRATA_LAB_EXPORT void strata_lab_abort(void);
 STRATA_LAB_EXPORT int strata_lab_get_info(const strata_lab *e, strata_lab_info *out);
 STRATA_LAB_EXPORT int strata_lab_get_tier_stats(const strata_lab *e, strata_lab_tier_stats *out);
 
-// Drops the request in progress, if any (the slot is released; no prefix is saved). Cheap; prefill calls it first.
+// Drops the request in progress, if any (the slot is released; no prefix is saved). Cheap; prefill calls it first. One-user mode.
 STRATA_LAB_EXPORT int strata_lab_reset(strata_lab *e, char *err, size_t err_len);
 
 // Admits one request and reads its prompt up to the first generated token, which it keeps for strata_lab_decode.
@@ -156,10 +174,70 @@ STRATA_LAB_EXPORT int strata_lab_prefill(strata_lab *e, const int32_t *ids, uint
 // Streams the request's tokens: the first token from the prefill, then one MTP round (or step) at a time. on_token is called for
 // every token in order, at most max_new in all, except a token in stop_ids, which ends the request (finish STOP; tokens an MTP
 // round produced after it are dropped; strata_lab_stream.h). should_stop is polled between rounds, at most poll_ms apart (0: every
-// round). The request is released when decode returns (finish LENGTH, STOP or CANCEL).
+// round). The request is released when decode returns (finish LENGTH, STOP or CANCEL); with the prefix cache on, LENGTH and STOP
+// save its prompt and reply first.
 STRATA_LAB_EXPORT int strata_lab_decode(strata_lab *e, const int32_t *stop_ids, uint32_t n_stop, strata_lab_token_fn on_token,
                       strata_lab_stop_fn should_stop, uint32_t poll_ms, void *user, strata_lab_result *out, char *err,
                       size_t err_len);
+
+// ---- API version 2 (Q-L C1): several users ------------------------------------------------------------------------------------
+
+typedef struct strata_lab_request {
+    uint32_t struct_size;       // sizeof(strata_lab_request)
+    uint32_t max_new;           // >= 1; n_ids + max_new <= context
+    uint64_t rid;               // the caller's id, echoed in events; unique among the requests not yet ended
+    const int32_t *ids;
+    uint32_t n_ids;
+    uint32_t n_stop;
+    const int32_t *stop_ids;    // a produced stop id ends the request (finish STOP, stop_token; it is not reported as a token)
+    strata_lab_sampler sampler; // temperature <= 0: greedy
+    const char *cache_key;      // NULL or "": none (tt-lab's prompt_cache_key: prefers entries with the same key on lookup/evict)
+} strata_lab_request;
+
+enum strata_lab_event_kind {
+    STRATA_LAB_EV_ADMIT = 0,    // the request has a slot and its prompt is being or has been read; result.reused is set
+    STRATA_LAB_EV_PROGRESS = 1, // prompt tokens read so far: done of total
+    STRATA_LAB_EV_TOKEN = 2,    // one generated token, in order
+    STRATA_LAB_EV_DONE = 3,     // the request ended (finish LENGTH, STOP or CANCEL); its slot is free
+};
+
+typedef struct strata_lab_event {
+    uint32_t kind;              // enum strata_lab_event_kind
+    uint32_t slot;              // the user slot (UINT32_MAX for a queued request that ended before admission)
+    uint64_t rid;
+    int32_t token;              // TOKEN
+    uint32_t done, total;       // PROGRESS
+    strata_lab_result result;   // DONE (ADMIT: reused only)
+} strata_lab_event;
+
+typedef void (*strata_lab_event_fn)(void *user, const strata_lab_event *ev);
+
+// Queues a request (any thread). It copies ids, stop_ids and cache_key: the caller's buffers may go once it returns. Checks it
+// first: EINVAL (nothing queued) for a bad one or a rid already in use; ESTATE when the engine failed or is driven by the one-user
+// calls.
+STRATA_LAB_EXPORT int strata_lab_submit(strata_lab *e, const strata_lab_request *rq, char *err, size_t err_len);
+
+// Ends a request (any thread): a queued one at the next step without being admitted, an admitted one at its next Track 3 chunk
+// (when it is admitted alone) or round. It ends with finish CANCEL and saves no prefix. An unknown rid is ignored. It also wakes a
+// step that waits for work.
+STRATA_LAB_EXPORT int strata_lab_cancel(strata_lab *e, uint64_t rid);
+
+// One scheduling round on the driving thread:
+//   1. ends cancelled requests;
+//   2. admits queued requests into free slots, oldest first: with no slot active and fewer requests than free slots, it first waits
+//      up to 15 ms (4 ms quiet) for more to arrive, so that cold arrivals are read together (tt-lab's packed 2 x 2048 / 4 x 1024
+//      prefill waves). A long prompt admitted alone stops the other slots while it is read;
+//   3. runs one decode round of every active slot (tt-lab's step_active);
+//   4. reports through on_event as things happen, on the driving thread: DONE of cancelled requests, PROGRESS after every Track 3
+//      chunk of an admission (about every 4,096 prompt tokens, while the step runs), ADMIT (result.reused) once a request's
+//      admission returns, then each slot's PROGRESS (in-band prompt steps), TOKEN and DONE events in slot order.
+// When no slot is active and nothing is queued it waits up to wait_ms for a submit, then returns. *active_out / *queued_out (either
+// may be NULL) are the counts after the round. EFATAL: close and exit.
+STRATA_LAB_EXPORT int strata_lab_step(strata_lab *e, strata_lab_event_fn on_event, void *user, uint32_t wait_ms,
+                                      uint32_t *active_out, uint32_t *queued_out, char *err, size_t err_len);
+
+// The prompt tokens the prefix cache would restore for ids (0 when it is off or nothing matches; always < n_ids). Driving thread.
+STRATA_LAB_EXPORT int strata_lab_plan(strata_lab *e, const int32_t *ids, uint32_t n_ids, const char *cache_key, uint32_t *reuse_out);
 
 // Frees the device (tt-lab's shutdown: holds the cores, clears the clock ceiling). Safe on a NULL engine.
 STRATA_LAB_EXPORT int strata_lab_close(strata_lab *e, char *err, size_t err_len);

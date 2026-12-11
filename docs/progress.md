@@ -1018,3 +1018,27 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
   chip fits; IQ3_S +15.1 GB needs the host tier; firmware in three images).
 - Phase B is done (B1b, B2, B3, B4). Next: Phase C (multi-user batching, prefix reuse, multi-tier KV), under its own plan.
 - **Correction:** the two entries above dated 2026-12-12 (queue285 and the attribution) happened on 2026-12-11.
+
+## 2026-12-12: Phase C plan approved; C1 step 0 device checks (queue286-288)
+- **Owner decisions (2026-12-12):** Phase C plan approved (`strata-data/handoff/2026-12-11/c-plan.md`): the multi/rid engine dialect
+  (`READY ... multi=N`, `GEN ... rid=K`, `T|PP|DONE|ERR <rid>`, `STOP <rid>`), C1 = several users (B = 1..8) plus tt-lab's GDDR6
+  prefix cache plus the 262K row, with gates C1-0..C1-8; C2 (host-RAM/SSD prefix tiers, SAVE/RESTORE) and C3 (decode between a long
+  prompt's chunks) are an outline only.
+- **queue286 (HEAD 0afc53f1, no code change; `probes/p1/ql/c1s0/`):** `qwen38-bm-check` all suites PASS (83 PASS lines: gr 1..32
+  rows, qsa 8 users, moe incl. 35 E/K cases, head); `qwen38-t5-check` cache-unit PASS (save 0.09 ms, restore 0.11 ms) and warm-cold
+  BIT-EXACT at 2K / 8K / 32K with MTP-4 (32K first token: cold 3,090 ms, warm 104 ms). `qwen38-bm-run` with one prompt in every
+  row (serving batch_mtp image, BF16 router, BFP8 shared expert, 128 tokens): rows equal at B = 1 and 2, not at B = 4 / 6 / 8.
+  Total output 247 / 341 / 489 / 547 / 778 tok/s at B = 1 / 2 / 4 / 6 / 8 (bm-run's own loop, no host scheduling).
+- **queue287 (`ql/c1s1/`):** tt-lab upstream 719936ff (the evaluation build) on tt-lab's own weights and formats: also unequal rows
+  at B = 4, K = 4. The row differences are tt-lab's own, not from our Phase A/B changes.
+- **queue288 (`ql/c1s2/`, bm-run prints each user's first token that differs from user 0):** deterministic (the same B = 4 run twice:
+  identical). Users u and u + B/2 match, and the first user of each half matches the one-user run; the others leave user 0's stream
+  at tokens 2..97 depending on B and K (B = 8 plain: u4 equal, u1/u5 from token 2, u2/u3/u6/u7 from token 68; B = 3: from token 97).
+  Read as position-dependent rounding, not yet proven: C1-2 (Ref A' of concurrent streams) and C1-3 (G7 with 8 clients) decide
+  whether it costs quality. A request's tokens can therefore depend on the other requests in flight (as Strata's GPU batches do by
+  default, `docs/BATCHING.md` "Exactness").
+- C1 code in progress: C API v2 (`strata_lab_submit/step/cancel/plan`, users, prefix_slots), `tt/tools/prefix_check.py` (C1-4).
+- **C1-4 refined:** the gated check is a prompt prefix restored through the engine (R1 = P, then R2 = P + S with |P| a multiple of
+  4,096 and |S| > 96, so both sides read S with Track 3 from |P|): warm R2 must equal cold R2 token for token. A conversation
+  continuation (P + reply + S) is reported only: the reply's KV came from decode rounds in the warm run and from the prefill in the
+  cold one, so the two differ by rounding by construction.

@@ -9,6 +9,13 @@ What this module guarantees (each point is a rule of docs/tt/protocol.md, sectio
   silence limit do not kill a healthy prefill; if the backend stops polling for ALIVE_S the heartbeat stops too and the server may
   kill us: a hung device must not be hidden [5];
 - an exception that is not a ValueError leaves the device in an unknown state: `ERR fatal GPU error ...`, backend.close(), exit code 3 [4].
+
+With a backend set up for several users (`users` > 1, engine_backend.MultiBackend; Q-L C1) the engine speaks the server's
+multi/rid dialect instead [10]: `READY <ctx> stop multi=<users>`; every GEN carries `rid=<id>` and goes to the backend's queue at once
+(the backend queues what does not fit its slots); every line of a request carries its rid (`T <rid> <id>`, `PP <rid> ...`,
+`DONE <rid> ...`, `ERR <rid> ...`); `STOP <rid>` ends that request alone, a bare STOP every one; no RESUME (DONE field 8 carries the
+reused tokens). The stdin thread submits and cancels; the main thread drives the backend's step and writes its events. One terminator
+per rid; QUIT, EOF and SIGTERM cancel every request (each ends with its `DONE <rid> ... cancel`) and end the engine.
 """
 from __future__ import annotations
 
@@ -21,12 +28,14 @@ import time
 import traceback
 from typing import Callable, TextIO
 
-from engine_backend import Backend, GenRequest, GenResult, Sampling
+from engine_backend import Backend, GenRequest, GenResult, Sampling, StepEvent
 
 ENGINE_VERSION = "0.1.59"          # the protocol generation we speak (ADR-002); the build id goes to stderr and `INFO build=`
 HEARTBEAT_S = float(os.environ.get("TT_ENGINE_HEARTBEAT_S", "20"))
 ALIVE_S = float(os.environ.get("TT_ENGINE_ALIVE_S", "120"))
 _HB_POLL_S = 0.05 if HEARTBEAT_S < 2 else 1.0
+STEP_WAIT_MS = 100                 # multi mode: an idle step waits this long for a request, so QUIT is seen within it
+QUIT_DRAIN_S = float(os.environ.get("TT_ENGINE_QUIT_DRAIN_S", "15"))   # multi mode: the cancelled requests' DONEs within this after QUIT (the server waits 20 s)
 
 # keys the server may send that this engine does not use (docs/tt/protocol.md section 3): ignored without a note
 IGNORED_KEYS = {"pcie_frac", "spec_min_p", "pipe", "aux_cpus", "img_keys", "marks", "tail", "shared", "ckpt", "pin", "cvec", "prefill",
@@ -160,6 +169,8 @@ class Inbox:
         self.quit = False
         self.eof = False
         self._log = log
+        # multi mode (set before the thread starts): every line but QUIT goes to route(head, line) on this thread
+        self.route: Callable[[str, str], None] | None = None
 
     def request_quit(self) -> None:
         with self._lock:
@@ -177,6 +188,14 @@ class Inbox:
             for raw in f:
                 line = raw.rstrip("\r\n")
                 head = line.split(None, 1)[0] if line.strip() else ""
+                if self.route is not None and head and head != "QUIT":
+                    try:
+                        self.route(head, line)
+                    except BrokenPipeError:
+                        raise
+                    except Exception:                 # noqa: BLE001 - a bug in the routing must not end the reading of STOP and QUIT
+                        traceback.print_exc(file=sys.stderr)
+                    continue
                 if head in ("GEN", "GENI"):
                     with self._lock:
                         self.gens_read += 1
@@ -217,6 +236,22 @@ class _Active:
         self.stopped: str | None = None
 
 
+class _Req:
+    """A request of multi mode, from its GEN to its terminator: written by the stdin thread (submit) and the main thread (events),
+    read by the heartbeat thread."""
+
+    def __init__(self, rid: int, n_prompt: int):
+        self.rid, self.n_prompt = rid, n_prompt
+        self.t_submit = time.monotonic()
+        self.t_admit: float | None = None
+        self.last_write = self.t_submit
+        self.phase = "queued"                                     # queued -> prefill -> decode
+        self.reused = 0
+        self.done, self.total = 0, n_prompt
+        self.tokens = 0                                           # T lines sent
+        self.ended = False                                        # its terminator is written: no line after it
+
+
 class _Hooks:
     def __init__(self, eng: "Engine", act: _Active):
         self._eng, self._act = eng, act
@@ -253,6 +288,15 @@ class Engine:
         self._active: _Active | None = None
         self._active_lock = threading.Lock()
         self._closing = threading.Event()
+        # multi mode (Q-L C1): a backend with several user slots; decided before start, so the stdin thread routes from its first line
+        self.multi = int(getattr(backend, "users", 1) or 1) > 1 and hasattr(backend, "submit")
+        self._mlock = threading.Lock()                            # _reqs, _pending, _accepting, and every line of a request in flight
+        self._reqs: dict[int, _Req] = {}
+        self._pending: list[str] = []                             # GEN lines read before READY (the server sends none)
+        self._accepting = False
+        self._quitting = False                                    # QUIT, EOF or a signal: no request is taken any more
+        self._fatal: BaseException | None = None                  # a submit on the stdin thread found the device state unknown
+        self._alive = time.monotonic()                            # the main thread's last sign of life (an event or a step's return)
 
     # ---- PP lines
     def _send_pp(self, a: _Active) -> None:
@@ -358,8 +402,230 @@ class Engine:
             self.writer.send(f"SERR invalid 0 {head}: session files are not supported by this engine yet (M3)")
         self.log(f"refused {line[:80]!r}")
 
+    # ---- several requests at once (READY ... multi=N; the server's multi/rid dialect, docs/tt/protocol.md section 10)
+    def _send_rid(self, r: "_Req", line: str) -> None:
+        """A line of request r: never after its terminator (the heartbeat thread writes too)."""
+        with self._mlock:
+            if r.ended:
+                return
+            self.writer.send(line)
+            r.last_write = time.monotonic()
+
+    def _send_pp_multi(self, r: "_Req") -> None:
+        now = time.monotonic()
+        t0 = r.t_admit if r.t_admit is not None else r.t_submit
+        ms = (now - t0) * 1000.0
+        fresh = max(r.done - r.reused, 0)
+        rate = fresh / (ms / 1000.0) if ms > 0 and fresh > 0 else 0.0
+        self._send_rid(r, f"PP {r.rid} {r.done} {r.total} {ms:.0f} {rate:.1f}")
+
+    def _route_multi(self, head: str, line: str) -> None:
+        """The stdin thread's handling of one line in multi mode (QUIT and EOF stay the Inbox's)."""
+        if head in ("GEN", "GENI"):
+            with self._mlock:
+                if not self._accepting:
+                    self._pending.append(line)                    # before READY (the server sends no GEN then): submitted after it
+                    return
+            self._submit_line(line)
+        elif head == "STOP":
+            parts = line.split()
+            if len(parts) == 1:                                   # a bare STOP ends every request (as the reference engine does)
+                self._cancel_all()
+            elif parts[1].isdigit():
+                self._cancel_rid(int(parts[1]))
+            else:
+                self.log(f"ignored line from the server: {line[:80]!r}")
+        elif head in CONTROL:
+            self._control(line)                                   # answered at once: the server reads it from its own line queue
+        else:
+            self.log(f"ignored line from the server: {line[:80]!r}")
+
+    def _submit_line(self, line: str) -> None:
+        rid_text = next((t[4:] for t in line.split() if t.startswith("rid=")), None)
+        rid = int(rid_text) if rid_text is not None and rid_text.isdigit() else None
+        if rid is None:                                           # (the server always sends one with READY multi)
+            self.writer.send("ERR this engine runs several requests at once: GEN needs rid=<id>")
+            return
+        try:
+            req, notes = parse_gen(line, self.backend.vocab)
+            if len(req.ids) + req.max_new > self.backend.context:
+                raise ProtocolError(f"prompt ({len(req.ids)} tokens) + max_new ({req.max_new}) exceeds the context ({self.backend.context})")
+        except ProtocolError as e:
+            self.writer.send(f"ERR {rid} {e}")
+            return
+        for n in notes:
+            self.log(n)
+        r = _Req(rid, len(req.ids))
+        with self._mlock:
+            quitting, in_use = self._quitting, rid in self._reqs  # (the server never reuses a rid)
+            if not quitting and not in_use:
+                self._reqs[rid] = r                               # before the submit: the main thread may see its events at once
+        if quitting:                                              # the engine is ending: one terminator, as for a GEN that waited behind QUIT
+            self.writer.send(f"DONE {rid} 0 {len(req.ids)} 0.0 0.0 cancel 0 0 0")
+            return
+        if in_use:
+            self.log(f"GEN rid={rid}: that rid is still running; refused")
+            self.writer.send(f"ERR {rid} rid {rid} is still in use")
+            return
+        try:
+            self.backend.submit(rid, req)
+            with self._mlock:
+                late = self._quitting                             # the end began between the registration and the submit
+            if late:
+                self.backend.cancel(rid)
+        except ValueError as e:
+            with self._mlock:
+                self._reqs.pop(rid, None)
+                r.ended = True
+            self.writer.send(f"ERR {rid} {str(e) or 'invalid request'}")
+        except BaseException as e:                                # noqa: BLE001 - the device state is unknown: the main thread ends the engine
+            traceback.print_exc(file=sys.stderr)
+            with self._mlock:
+                if self._fatal is None:
+                    self._fatal = e
+
+    def _cancel_rid(self, rid: int) -> None:
+        with self._mlock:
+            known = rid in self._reqs
+        if not known:
+            return                                                # a STOP after the request's end (routine after its stop token)
+        try:
+            self.backend.cancel(rid)
+        except Exception as e:                                    # noqa: BLE001
+            self.log(f"STOP {rid}: {type(e).__name__}: {e}")
+
+    def _cancel_all(self, quitting: bool = False) -> None:
+        with self._mlock:
+            self._quitting = self._quitting or quitting
+            rids = list(self._reqs)
+        for rid in rids:
+            self._cancel_rid(rid)
+
+    def _on_event(self, ev: StepEvent) -> None:
+        """The backend's events, on the main thread (inside its step): one line each, routed by rid."""
+        now = time.monotonic()
+        self._alive = now
+        with self._mlock:
+            r = self._reqs.get(ev.rid)
+        if r is None:
+            self.log(f"an event for rid {ev.rid}, which is not running: {ev.kind}")
+            return
+        if ev.kind == "admit":
+            r.t_admit, r.reused, r.done, r.phase = now, int(ev.reused), int(ev.reused), "prefill"
+        elif ev.kind == "progress":
+            r.done, r.total, r.phase = int(ev.done), int(ev.total), "prefill"
+            if r.t_admit is None:
+                r.t_admit = r.t_submit
+            self._send_pp_multi(r)
+        elif ev.kind == "token":
+            r.phase = "decode"
+            r.tokens += 1
+            self._send_rid(r, f"T {r.rid} {int(ev.token)}")
+        elif ev.kind == "done":
+            lines = []
+            tokens = r.tokens
+            if ev.finish == "stop" and ev.stop_token is not None:
+                tokens += 1                                       # the server counts the stop token and ends on it (section 4)
+                lines.append(f"T {r.rid} {int(ev.stop_token)}")
+            finish = ev.finish if ev.finish in ("stop", "length", "cancel") else "length"
+            reused = int(ev.reused or r.reused)
+            # DONE <rid> <generated> <prompt_tokens> <prompt_ms> <decode_ms> <finish> <drafts_accepted> <drafts_offered> <reused>
+            lines.append(f"DONE {r.rid} {tokens} {r.n_prompt} {float(ev.prompt_ms):.1f} {float(ev.decode_ms):.1f} {finish} "
+                         f"{int(ev.drafts_accepted)} {int(ev.drafts_offered)} {reused}")
+            with self._mlock:
+                self._reqs.pop(r.rid, None)
+                if r.ended:
+                    return
+                r.ended = True
+                for line in lines:
+                    self.writer.send(line)
+            wait = (r.t_admit - r.t_submit) if r.t_admit is not None else now - r.t_submit
+            self.log(f"request {r.rid}: {finish}, {tokens} tokens, prompt {r.n_prompt} ({reused} reused), queued {wait:.2f} s, "
+                     f"prompt {float(ev.prompt_ms):.0f} ms, decode {float(ev.decode_ms):.0f} ms, slot {ev.slot}")
+        else:
+            self.log(f"rid {ev.rid}: unknown event {ev.kind!r}")
+
+    def _heartbeat_multi(self) -> None:
+        """A queued request, or one whose prompt is being read, hears a PP line at least every HEARTBEAT_S (`PP <rid> 0 <total> <ms> 0.0`
+        while it waits for a slot): the server's silence limit counts per request. Silent once the main thread has given no sign of
+        life for ALIVE_S: a hung device must not be hidden."""
+        while not self._closing.wait(_HB_POLL_S):
+            now = time.monotonic()
+            if now - self._alive > ALIVE_S:
+                continue
+            with self._mlock:
+                due = [r for r in self._reqs.values() if r.phase in ("queued", "prefill") and now - r.last_write >= HEARTBEAT_S]
+            for r in due:
+                self._send_pp_multi(r)
+
+    def _fatal_multi(self, e: BaseException) -> None:
+        """The device state is unknown: every request in flight gets `ERR <rid> fatal GPU error ...` (the server's EngineDied, 503), then one
+        line without a rid, the engine's last, which the server keeps as its reason (serve/server.py:1447-1449); then the backend closes."""
+        text = f"fatal GPU error: {type(e).__name__}: {str(e)[:200]}"
+        with self._mlock:
+            rids = [rid for rid, r in self._reqs.items() if not r.ended]
+            for r in self._reqs.values():
+                r.ended = True
+            self._reqs.clear()
+            for rid in rids:
+                self.writer.send(f"ERR {rid} {text}")
+            self.writer.send(f"ERR {text}")
+        raise _Fatal() from e
+
+    def _serve_multi(self) -> None:
+        with self._mlock:
+            self._accepting = True
+            pending, self._pending = self._pending, []
+        for line in pending:
+            self._submit_line(line)
+        threading.Thread(target=self._heartbeat_multi, name="heartbeat", daemon=True).start()
+        quit_at: float | None = None
+        while True:
+            if self._fatal is not None:
+                self._fatal_multi(self._fatal)
+            if self.inbox.quit and quit_at is None:               # QUIT, EOF or a signal: every request ends (its DONE ... cancel), then the engine
+                quit_at = time.monotonic()
+                self._cancel_all(quitting=True)
+            if quit_at is not None:
+                with self._mlock:
+                    left = len(self._reqs)
+                if left == 0:
+                    return
+                if time.monotonic() - quit_at > QUIT_DRAIN_S:
+                    self.log(f"QUIT: {left} requests did not end within {QUIT_DRAIN_S:.0f} s; closing anyway")
+                    return
+            try:
+                self.backend.step(self._on_event, STEP_WAIT_MS)
+            except BrokenPipeError:
+                raise                                             # the server is gone
+            except BaseException as e:                            # noqa: BLE001 - the device state is unknown
+                traceback.print_exc(file=sys.stderr)
+                self._fatal_multi(e)
+            self._alive = time.monotonic()
+
+    # ---- one request at a time (READY without multi)
+    def _serve_one(self) -> None:
+        threading.Thread(target=self._heartbeat, name="heartbeat", daemon=True).start()
+        while True:
+            item = self.inbox.q.get()
+            if item is None:
+                return
+            k, line = item
+            if k == 0:
+                self._control(line)
+                continue
+            if self.inbox.quit and self.inbox.should_stop(k) == "quit":
+                # QUIT arrived while this GEN waited: answer it so the server sees one terminator, then leave
+                self.writer.send("DONE 0 0 0.0 0.0 cancel 0 0 0")
+                return
+            self._handle(k, line)
+            if self.inbox.quit:
+                return
+
     # ---- the whole life of the engine
     def serve(self) -> int:
+        if self.multi:
+            self.inbox.route = self._route_multi
         threading.Thread(target=self.inbox.pump, args=(self.stdin,), name="stdin", daemon=True).start()
         def on_signal(signum=None, *_):
             if self.deadline is not None:
@@ -399,23 +665,15 @@ class Engine:
                 self.writer.send("INFO " + " ".join(f"{k}={str(v).replace(' ', '_')}" for k, v in info.items()))
             if self.inbox.quit:
                 return 0
-            self.writer.send(f"READY {self.backend.context} stop")
-            threading.Thread(target=self._heartbeat, name="heartbeat", daemon=True).start()
-            while True:
-                item = self.inbox.q.get()
-                if item is None:
-                    break
-                k, line = item
-                if k == 0:
-                    self._control(line)
-                    continue
-                if self.inbox.quit and self.inbox.should_stop(k) == "quit":
-                    # QUIT arrived while this GEN waited: answer it so the server sees one terminator, then leave
-                    self.writer.send("DONE 0 0 0.0 0.0 cancel 0 0 0")
-                    break
-                self._handle(k, line)
-                if self.inbox.quit:
-                    break
+            if self.multi:
+                users = int(getattr(self.backend, "users", 1) or 1)
+                if users < 2:
+                    raise RuntimeError(f"the backend was set up for several users and opened {users}")
+                self.writer.send(f"READY {self.backend.context} stop multi={users}")
+                self._serve_multi()
+            else:
+                self.writer.send(f"READY {self.backend.context} stop")
+                self._serve_one()
         except _Fatal:
             rc = 3
         except _Interrupted:                                      # SIGTERM or SIGINT during start-up: the backend has cleaned up, the server asked us to go

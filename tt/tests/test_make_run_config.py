@@ -375,3 +375,38 @@ def test_cli_lab_auto_picks_checked_records_resolves_paths_and_server_parses_it(
     server.split_joined_args(parsed)
     assert parsed["exe"] == doc["exe"] and parsed["args"] == a
     assert server.engine_nice(server.child_env(parsed)) == 0
+
+
+def test_parallel_and_the_lab_c1_switches(tmp_path):
+    """Q-L C1: "parallel": N (lab and fake backends) is what the server turns into --batch N; --lab-users and --lab-prefix-slots pass
+    through to the lab engine; the demo backend runs one request at a time and refuses it."""
+    lab = dict(backend="lab", allocated_context=131072)
+    c = M.build("tt-quietbox-2", "/tok", "", "", parallel=4, lab_prefix_slots=-1, **lab)
+    assert c["parallel"] == 4 and "--batch" not in c["args"] and c["args"][c["args"].index("--lab-prefix-slots") + 1] == "-1"
+    d = M.build("tt-quietbox-2", "/tok", "", "", lab_users=2, lab_prefix_slots=0, **lab)
+    assert d["args"][d["args"].index("--lab-users") + 1] == "2" and "parallel" not in d and "--lab-prefix-slots" not in d["args"]
+    assert "parallel" not in M.build("tt-quietbox-2", "/tok", "", "", parallel=1, **lab)
+    assert "parallel" not in M.build("tt-quietbox-2", "/tok", "", "", **lab) and "--lab-users" not in M.build("tt-quietbox-2", "/tok", "", "", **lab)["args"]
+    assert cfg(backend="fake", parallel=3)["parallel"] == 3
+    for kw in ({"parallel": 9}, {"parallel": 0}, {"lab_users": 9}, {"lab_users": 0}, {"lab_prefix_slots": 49}, {"lab_prefix_slots": -2}):
+        with pytest.raises(SystemExit):
+            M.build("tt-quietbox-2", "/tok", "", "", **lab, **kw)
+    for kw in ({"parallel": 2}, {"backend": "fake", "lab_users": 2}, {"backend": "fake", "lab_prefix_slots": -1}):
+        with pytest.raises(SystemExit):
+            cfg(**kw)
+
+    out = tmp_path / "lab-par.json"
+    M.main(["--backend", "lab", "--profile", "tt-quietbox-2", "--tokenizer", "tok", "--pack", "none", "--parallel", "4",
+            "--lab-prefix-slots", "-1", "--out", str(out)])
+    doc = json.loads(out.read_text())
+    assert doc["parallel"] == 4 and doc["args"][doc["args"].index("--lab-prefix-slots") + 1] == "-1"
+    for bad in (["--backend", "demo", "--parallel", "2"], ["--backend", "fake", "--lab-users", "2"]):
+        with pytest.raises(SystemExit):
+            M.main(["--profile", "tt-quietbox-2", "--tokenizer", "tok", "--out", str(tmp_path / "x.json"), *bad])
+
+    sys.path.insert(0, str(ROOT))
+    server = pytest.importorskip("serve.server")
+    parsed = server.parse_config_text(out.read_text(), str(out))
+    server.split_joined_args(parsed)
+    assert server.parallel_args(parsed, list(parsed["args"])) == ["--batch", "4"]      # the arch is qwen4exp: --batch, not --parallel
+    assert server.parallel_slots(parsed) == 4
