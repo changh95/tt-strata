@@ -78,6 +78,9 @@ typedef struct strata_lab_opts {
     // Q-L C2-1 (API version 3; an older struct reads as the RAM tier off): entries the GDDR6 cache evicts are kept in host RAM
     uint32_t prefix_ram_mib;    // 0 = off; the RAM tier's bound in MiB (needs the prefix cache on)
     uint32_t prefix_spill_min;  // 0 = 2048; evicted entries shorter than this many tokens are not kept
+    // Q-L C2-2 (API version 3): entries the RAM tier lets go (or that never fit it) as files on SSD
+    uint32_t prefix_ssd_mib;    // 0 = off; the SSD tier's bound in MiB (needs prefix_ram_mib)
+    const char *prefix_ssd_dir; // an existing directory; its *.q38pfx files are removed at open
 } strata_lab_opts;
 
 #define STRATA_LAB_DEC_HIFI2 4u
@@ -256,6 +259,9 @@ typedef struct strata_lab_prefix_stats {
     uint64_t ram_entries;
     uint64_t spills, spill_bytes, restores, restore_bytes, dropped, too_short;
     double spill_ms, restore_ms;
+    uint64_t ssd_cap_bytes;     // Q-L C2-2: 0 = the SSD tier is off
+    uint64_t ssd_bytes, ssd_entries, ssd_stored, ssd_loaded, ssd_dropped, ssd_failed;
+    double ssd_store_ms, ssd_load_ms;
 } strata_lab_prefix_stats;
 
 STRATA_LAB_EXPORT int strata_lab_get_prefix_stats(const strata_lab *e, strata_lab_prefix_stats *out);

@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstring>
 #include <exception>
+#include <functional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -102,6 +103,8 @@ class PrefixHostTier {
         stats_ = Stats{};
     }
     bool enabled() const { return cap_ > 0u; }
+    // tt-strata Q-L C2-2: where entries go that leave RAM (LRU) or never fit it; unset: they are dropped.
+    std::function<void(HEntry &&)> overflow;
     void set_parallel(bool on) { parallel_ = on; } // one thread a chip (silicon); off: the chips one after the other (the simulator)
     uint32_t spill_min() const { return spill_min_; }
     uint32_t restore_min() const { return restore_min_; }
@@ -143,7 +146,8 @@ class PrefixHostTier {
     // Keeps e (the newest), dropping the least recently used entries to stay within the capacity; an entry larger than it is dropped.
     void put(HEntry &&e) {
         if (e.bytes > cap_) {
-            ++stats_.dropped;
+            if (overflow) overflow(std::move(e));
+            else ++stats_.dropped;
             return;
         }
         for (size_t i = 0u; i < entries_.size(); ++i) { // the same prefix again: keep the newer copy only
@@ -158,8 +162,10 @@ class PrefixHostTier {
             for (size_t i = 1u; i < entries_.size(); ++i)
                 if (entries_[i].last_used < entries_[lru].last_used) lru = i;
             bytes_ -= entries_[lru].bytes;
+            HEntry out = std::move(entries_[lru]);
             entries_.erase(entries_.begin() + ptrdiff_t(lru));
-            ++stats_.dropped;
+            if (overflow) overflow(std::move(out));
+            else ++stats_.dropped;
         }
         e.last_used = ++clock_;
         bytes_ += e.bytes;
@@ -197,7 +203,7 @@ class PrefixHostTier {
         h.has_hres = ge.has_hres;
         h.n_pages = uint32_t(ge.kv_pages.size());
         const uint64_t per_chip = L.snap_bytes() + uint64_t(h.n_pages) * L.page_bytes();
-        if (per_chip * n_chips > cap_) {
+        if (per_chip * n_chips > cap_ && !overflow) {
             ++stats_.dropped;
             return false;
         }

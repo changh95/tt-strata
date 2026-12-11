@@ -141,6 +141,10 @@ def build_parser() -> argparse.ArgumentParser:
                           "--lab-prefix-slots -1 or 1..48)")
     lab.add_argument("--lab-prefix-spill-min", type=int, default=None, metavar="TOKENS",
                      help="Q-L C2-1: evicted entries shorter than this are not kept in RAM (default 2048)")
+    lab.add_argument("--lab-prefix-ssd-mib", type=int, default=None, metavar="MIB",
+                     help="Q-L C2-2: entries the RAM tier lets go go to SSD files, up to MIB MiB (0 = off; needs --lab-prefix-ram-mib)")
+    lab.add_argument("--lab-prefix-ssd-dir", default=None, metavar="DIR",
+                     help="Q-L C2-2: the SSD tier's directory (default $STRATA_DATA/prefix-cache; its *.q38pfx files are removed at start)")
     lab.add_argument("--lab-expert-budget", type=int, default=None, metavar="PCT",
                      help="Q-L B2: percentage (1..100, default 100 = all resident) of backbone experts held in GDDR6; "
                           "< 100 pins the 48-layer backbone in anonymous host RAM and pulls misses directly to L1")
@@ -638,6 +642,12 @@ def entry(argv: list[str]) -> int:
     if ns.batch is not None and ns.batch > 1 and users_of(ns) != ns.batch:
         print(f"strata-tt-engine: --batch {ns.batch}: this engine runs {users_of(ns)} "
               f"{'request at a time (the demo backend)' if ns.backend == 'demo' else 'users at once'}", file=sys.stderr)
+    if (ns.lab_prefix_ssd_mib or 0) > 0 and not (ns.lab_prefix_ram_mib or 0):
+        print("strata-tt-engine: --lab-prefix-ssd-mib needs --lab-prefix-ram-mib", file=sys.stderr)
+        return 2
+    if ns.backend != "lab" and (ns.lab_prefix_ssd_mib is not None or ns.lab_prefix_ssd_dir is not None):
+        print("strata-tt-engine: --lab-prefix-ssd-mib and --lab-prefix-ssd-dir need the lab backend", file=sys.stderr)
+        return 2
     if ns.backend != "lab" and (ns.lab_prefix_ram_mib is not None or ns.lab_prefix_spill_min is not None):
         print("strata-tt-engine: --lab-prefix-ram-mib and --lab-prefix-spill-min need the lab backend", file=sys.stderr)
         return 2

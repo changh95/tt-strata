@@ -23,6 +23,7 @@
 #include "qwen38_cpu_lane_pool.h"
 #include "qwen38_hf_tok.h"
 #include "qwen38_prefix_cache.h"
+#include "qwen38_prefix_file.h"
 #include "qwen38_prefix_host_tier.h"
 #include "qwen38_serve.h"
 #include "qwen38_serve_grammar.h"
@@ -194,10 +195,31 @@ class UnifiedEngine {
         ptier_.init((opts.prefix_ram_bytes > 0u && pcache_.enabled()) ? opts.prefix_ram_bytes : 0u, opts.prefix_spill_min,
                     opts.prefix_restore_min);
         ptier_.set_parallel(rt_.is_silicon());
-        pcache_.set_record_evictions(ptier_.enabled());
         ppl_ = PrefixPoolLayout{md_.pool.pool_gdn_state, md_.pool.pool_gdn_conv, md_.pool.pool_qsa_tail, md_.pool.pool_ple_hist,
                                 md_.pool.pool_hres, md_.pool.pool_kv_pages, md_.pool.pool_ik_pages, md_.pool.gdn_layer_cnt,
                                 md_.pool.qsa_layer_cnt, md_.pool.kv_blk_bytes};
+        if (opts.prefix_ssd_bytes > 0u && ptier_.enabled()) { // tt-strata Q-L C2-2: the SSD tier under the RAM tier
+            std::error_code ec;
+            const auto ttq_bytes = std::filesystem::file_size(std::filesystem::path(opts.model_dir) / "model-bfp4e-bfp8d-mtp.ttq", ec);
+            prefix_model_id_ = std::filesystem::path(opts.model_dir).filename().string() + "|" + std::to_string(ec ? 0u : ttq_bytes) +
+                               "|mtp" + std::to_string(opts.mtp_k > 0u ? 1 : 0);
+            pssd_.init(opts.prefix_ssd_dir, opts.prefix_ssd_bytes, prefix_file_fingerprint(ppl_, rt_.num_chips(), prefix_model_id_));
+            ptier_.overflow = [this](PrefixHostTier::HEntry &&h) {
+                const size_t n = h.tokens.size();
+                const auto before = pssd_.stats();
+                pssd_.store(std::move(h));
+                const auto after = pssd_.stats();
+                if (after.stored > before.stored)
+                    std::printf("[serve] prefix SSD tier: stored %zu tokens (%.1f MiB) in %.1f ms; SSD tier %llu entries, %.1f MiB\n", n,
+                                double(after.stored_bytes - before.stored_bytes) / 1048576.0, after.store_ms - before.store_ms,
+                                (unsigned long long)after.entries, double(after.bytes) / 1048576.0);
+                else
+                    std::printf("[serve] prefix SSD tier: %zu tokens not stored (dropped %llu, failed %llu)\n", n,
+                                (unsigned long long)after.dropped, (unsigned long long)after.failed);
+                std::fflush(stdout);
+            };
+        }
+        pcache_.set_record_evictions(ptier_.enabled());
         samp_.init(rt_, md_, opts.max_users);
         gram_.init(tokenizer, rt_, md_);
         slots_.resize(opts.max_users);
@@ -282,13 +304,17 @@ class UnifiedEngine {
     const q38slots::HostTierStats &host_tier_stats() const { return host_tier_.stats(); }
     PrefixHostTier::Stats prefix_host_stats() const { return ptier_.stats(); } // tt-strata Q-L C2-1
     uint64_t prefix_host_capacity() const { return ptier_.capacity(); }
+    PrefixSsdTier::Stats prefix_ssd_stats() const { return pssd_.stats(); } // tt-strata Q-L C2-2
+    uint64_t prefix_ssd_capacity() const { return pssd_.capacity(); }
     // The prompt tokens a request would reuse: the GDDR6 match, or a RAM entry that the admission would write back (Strata's RESUME).
     size_t plan_prefix(const std::vector<int32_t> &tokens, const std::string &key) const {
         if (!pcache_.enabled() || tokens.size() < 2u) return 0u;
-        size_t g = 0u, h = 0u;
+        size_t g = 0u, h = 0u, d = 0u;
         pcache_.peek_longest_prefix(tokens, {}, key, g, false);
-        if (ptier_.enabled() && ptier_.find(tokens, {}, key, h) >= 0 && h >= g + ptier_.restore_min()) return h;
-        return g;
+        if (ptier_.enabled()) ptier_.find(tokens, {}, key, h);
+        if (pssd_.enabled()) pssd_.find(tokens, {}, key, d);
+        const size_t best = std::max(h, d);
+        return (best > 0u && best >= g + ptier_.restore_min()) ? best : g;
     }
     double p2p_avg_ms() const {
         return rt_.p2p_cmds() ? ((double(rt_.p2p_cycles_sum()) / double(rt_.p2p_cmds())) / 1350000.0) : 0.0;
@@ -400,11 +426,29 @@ class UnifiedEngine {
     // its own evictions are spilled first), so the normal lookup that follows finds it.
     void restore_prefix_from_host(const ParsedRequest &req) {
         if (!ptier_.enabled() || req.prompt_tokens.size() < 2u) return;
-        size_t g = 0u, h = 0u;
+        size_t g = 0u, h = 0u, d = 0u;
         pcache_.peek_longest_prefix(req.prompt_tokens, req.media_keys, req.cache_key, g, false);
         const int hi = ptier_.find(req.prompt_tokens, req.media_keys, req.cache_key, h);
-        if (hi < 0 || h < g + ptier_.restore_min()) return;
-        PrefixHostTier::HEntry he = ptier_.take(hi);
+        const int di = pssd_.enabled() ? pssd_.find(req.prompt_tokens, req.media_keys, req.cache_key, d) : -1;
+        const bool from_ssd = di >= 0 && d > h; // RAM wins a tie
+        if (from_ssd ? (d < g + ptier_.restore_min()) : (hi < 0 || h < g + ptier_.restore_min())) return;
+        PrefixHostTier::HEntry he{};
+        if (from_ssd) {
+            const auto before = pssd_.stats();
+            try {
+                he = pssd_.take(di);
+            } catch (const std::exception &x) { // a file that cannot be read back: the request is read in full instead
+                std::printf("[serve] prefix SSD tier: %s; the entry is dropped\n", x.what());
+                std::fflush(stdout);
+                return;
+            }
+            const auto after = pssd_.stats();
+            std::printf("[serve] prefix SSD tier: read %zu tokens (%.1f MiB) back from SSD in %.1f ms\n", he.tokens.size(),
+                        double(after.loaded_bytes - before.loaded_bytes) / 1048576.0, after.load_ms - before.load_ms);
+            std::fflush(stdout);
+        } else {
+            he = ptier_.take(hi);
+        }
         const auto sp = pcache_.prepare_save(he.tokens, he.tokens.size(), he.media_keys, he.cache_key, he.ple_prev, he.has_hres);
         drain_prefix_spills();
         if (sp.slot < 0) { // no room (or already there): keep it in RAM
@@ -496,6 +540,8 @@ class UnifiedEngine {
     q38uni::UnifiedVisionTower vis_;
     PagedPrefixCache pcache_;
     PrefixHostTier ptier_;  // tt-strata Q-L C2-1
+    PrefixSsdTier pssd_;    // tt-strata Q-L C2-2
+    std::string prefix_model_id_;
     PrefixPoolLayout ppl_{};
     q38bm_dev::BmFastPleTable fast_ple_;
     ServeSamplerPool samp_;

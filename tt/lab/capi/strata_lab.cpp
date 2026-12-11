@@ -263,6 +263,15 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
     if (ram_mib > 0u && prefix_slots == 0)
         return fail(STRATA_LAB_EINVAL, err, err_len, "prefix_ram_mib needs the prefix cache (prefix_slots -1 or 1..48)");
     if (ram_mib > (1u << 20)) return fail(STRATA_LAB_EINVAL, err, err_len, "prefix_ram_mib must be at most 1 TiB");
+    const uint32_t ssd_mib =
+        (opts->struct_size >= offsetof(strata_lab_opts, prefix_ssd_mib) + sizeof(uint32_t)) ? opts->prefix_ssd_mib : 0u;
+    const char *ssd_dir =
+        (opts->struct_size >= offsetof(strata_lab_opts, prefix_ssd_dir) + sizeof(const char *)) ? opts->prefix_ssd_dir : nullptr;
+    if (ssd_mib > 0u && (ram_mib == 0u || ssd_dir == nullptr || *ssd_dir == '\0'))
+        return fail(STRATA_LAB_EINVAL, err, err_len, "prefix_ssd_mib needs prefix_ram_mib and prefix_ssd_dir");
+    std::error_code ec_dir;
+    if (ssd_mib > 0u && !std::filesystem::is_directory(ssd_dir, ec_dir))
+        return fail(STRATA_LAB_EINVAL, err, err_len, std::string("prefix_ssd_dir ") + ssd_dir + " is not a directory");
     const std::filesystem::path ttq = std::filesystem::path(model_dir) / kWeightsFile;
     std::error_code ec;
     if (!std::filesystem::is_regular_file(ttq, ec))
@@ -298,6 +307,8 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
     so.prefix_cache_slots = prefix_slots;           // 0: off, every request starts at position 0 (Q-L C1 turns it on)
     so.prefix_ram_bytes = uint64_t(ram_mib) << 20;  // Q-L C2-1: the host-RAM tier (0: off)
     so.prefix_spill_min = (spill_min == 0u) ? 2048u : spill_min;
+    so.prefix_ssd_bytes = uint64_t(ssd_mib) << 20;  // Q-L C2-2: the SSD tier (0: off)
+    if (ssd_mib > 0u) so.prefix_ssd_dir = ssd_dir;
     so.vision_mode = q38srv::VisionMode::off;
     so.kv_bfp4 = false;                             // Track 3 prefill needs BFP8 KV (Track 3 rejects kv_bfp4)
 
@@ -841,6 +852,16 @@ int strata_lab_get_prefix_stats(const strata_lab *e, strata_lab_prefix_stats *ou
     r.too_short = hs.too_short;
     r.spill_ms = hs.spill_ms;
     r.restore_ms = hs.restore_ms;
+    const auto ds = e->eng.prefix_ssd_stats();
+    r.ssd_cap_bytes = e->eng.prefix_ssd_capacity();
+    r.ssd_bytes = ds.bytes;
+    r.ssd_entries = ds.entries;
+    r.ssd_stored = ds.stored;
+    r.ssd_loaded = ds.loaded;
+    r.ssd_dropped = ds.dropped;
+    r.ssd_failed = ds.failed;
+    r.ssd_store_ms = ds.store_ms;
+    r.ssd_load_ms = ds.load_ms;
     *out = r;
     return STRATA_LAB_OK;
 }

@@ -16,7 +16,10 @@
 #include <string>
 #include <vector>
 
+#include "qwen38_prefix_file.h"
 #include "qwen38_prefix_host_tier.h"
+
+#include <filesystem>
 
 namespace q38ptier_test {
 
@@ -173,9 +176,75 @@ inline void test_eviction_record_and_lru() {
     need(t.spill(d, 1u, L, 1u, mk(3)) && t.stats().entries == 2u, "the same prefix again replaces the old copy");
 }
 
+// tt-strata Q-L C2-2: an entry through a file and back (every byte, keys, media), a foreign fingerprint refused, the SSD tier's index,
+// LRU bound and wipe, and the RAM tier's overflow into it. Files go to _out/test_prefix_files (the build's disk; O_DIRECT where it can).
+inline void test_files_and_ssd_tier() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::path("_out") / "test_prefix_files";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const auto L = small_layout();
+    FakeDram d(2u, pool_end(L));
+    auto mk = [&](int v, size_t n_tok) {
+        q38srv::PagedPrefixCache::Entry e{};
+        e.valid = true;
+        e.tokens.assign(n_tok, v);
+        e.kv_pages = {2u, 6u};
+        e.cache_key = "k" + std::to_string(v);
+        e.media_keys = {{3u, "img-a"}, {9u, "img-b"}};
+        e.ple_prev[0] = 5u;
+        e.has_hres = true;
+        return e;
+    };
+    q38srv::PrefixHostTier ram;
+    ram.init(1ull << 30, 16u, 8u);
+    ram.set_parallel(false);
+    need(ram.spill(d, 2u, L, 3u, mk(1, 300)), "spill for the file test");
+    size_t m = 0u;
+    std::vector<int32_t> p1(400u, 1);
+    auto h = ram.take(ram.find(p1, {{3u, "img-a"}, {9u, "img-b"}}, "", m));
+    const uint64_t fp = q38srv::prefix_file_fingerprint(L, 2u, "model-x");
+    const std::string f1 = (dir / "one.q38pfx").string();
+    const uint64_t fb = q38srv::write_prefix_file(f1, fp, h);
+    need(fb % 4096u == 0u && fb >= h.bytes, "file size");
+    auto back = q38srv::read_prefix_file(f1, fp);
+    need(back.tokens == h.tokens && back.media_keys == h.media_keys && back.cache_key == "k1" && back.ple_prev[0] == 5u && back.has_hres &&
+             back.n_pages == 2u && back.chip_blob == h.chip_blob && back.bytes == h.bytes,
+         "file round trip");
+    bool refused = false;
+    try {
+        (void)q38srv::read_prefix_file(f1, q38srv::prefix_file_fingerprint(L, 2u, "model-y"));
+    } catch (const std::runtime_error &) {
+        refused = true;
+    }
+    need(refused, "another model's file is refused");
+
+    q38srv::PrefixSsdTier ssd;
+    ssd.init(dir.string(), 3u * (h.bytes + (1ull << 20)) + 4096u, fp); // room for three entries
+    need(!fs::exists(f1), "init removes earlier *.q38pfx files");
+    q38srv::PrefixHostTier ram2;
+    ram2.init(h.bytes + h.bytes / 2u, 16u, 8u); // room for one entry: the rest overflow to the SSD tier
+    ram2.set_parallel(false);
+    ram2.overflow = [&](q38srv::PrefixHostTier::HEntry &&x) { ssd.store(std::move(x)); };
+    for (int v = 1; v <= 5; ++v) need(ram2.spill(d, 2u, L, 1u, mk(v, 300)), "spill " + std::to_string(v));
+    need(ram2.stats().entries == 1u && ssd.stats().entries == 3u && ssd.stats().dropped == 1u, "RAM keeps 1, SSD 3, one dropped");
+    std::vector<int32_t> p1b(400u, 1), p2(400u, 2), p4(400u, 4);
+    need(ssd.find(p1b, {{3u, "img-a"}, {9u, "img-b"}}, "", m) < 0, "the oldest (entry 1) left the SSD tier");
+    need(ssd.find(p2, {{3u, "img-a"}, {9u, "img-b"}}, "", m) >= 0, "entry 2 is on SSD");
+    const int i4 = ssd.find(p4, {{3u, "img-a"}, {9u, "img-b"}}, "", m);
+    need(i4 >= 0 && m == 300u, "entry 4 on SSD");
+    auto h4 = ssd.take(i4);
+    need(h4.cache_key == "k4" && h4.chip_blob.size() == 2u && ssd.stats().entries == 2u && ssd.stats().loaded == 1u, "read back from SSD");
+    size_t files = 0u;
+    for (const auto &e : fs::directory_iterator(dir)) files += e.path().extension() == ".q38pfx" ? 1u : 0u;
+    need(files == 2u, "a read-back entry's file is deleted");
+    fs::remove_all(dir);
+}
+
 inline void run_all() {
     test_spill_and_write_back();
     test_eviction_record_and_lru();
+    test_files_and_ssd_tier();
 }
 
 } // namespace q38ptier_test

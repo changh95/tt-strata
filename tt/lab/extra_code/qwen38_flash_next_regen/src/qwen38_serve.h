@@ -41,6 +41,10 @@ struct ServeOpts {
     uint64_t prefix_ram_bytes = 0u;
     uint32_t prefix_spill_min = 2048u;   // evicted entries shorter than this are not kept in RAM
     uint32_t prefix_restore_min = 256u;  // a RAM entry is written back when it beats the GDDR6 match by at least this many tokens
+    // tt-strata Q-L C2-2: an SSD tier under the RAM tier (qwen38_prefix_file.h); 0 bytes = off. The directory must exist; its *.q38pfx
+    // files are removed at load.
+    uint64_t prefix_ssd_bytes = 0u;
+    std::string prefix_ssd_dir;
 };
 
 bool run_qwen38_serve(const ServeOpts &opts);

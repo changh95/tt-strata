@@ -205,7 +205,8 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
           gdn_softplus: str = "demo", *, lab_lib: str | None = None, lab_model: str | None = None, lab_mtp: int = 4,
           lab_router_fmt: str = "bfp8", lab_shexp_fmt: str = "bfp4", lab_decode_hifi2: bool = False, parallel: int | None = None,
           lab_users: int | None = None, lab_prefix_slots: int | None = None, lab_prefix_ram_mib: int | None = None,
-          lab_prefix_spill_min: int | None = None) -> dict:
+          lab_prefix_spill_min: int | None = None, lab_prefix_ssd_mib: int | None = None,
+          lab_prefix_ssd_dir: str | None = None) -> dict:
     try:
         H.get(profile)                                        # the same table the engine resolves (tt/engine/host_profiles.py)
     except H.HostError as e:
@@ -321,6 +322,12 @@ def build(profile: str, tokenizer: str, checkpoint: str, cache_root: str, backen
             args += ["--lab-prefix-ram-mib", str(lab_prefix_ram_mib)]
             if lab_prefix_spill_min:
                 args += ["--lab-prefix-spill-min", str(lab_prefix_spill_min)]
+            if lab_prefix_ssd_mib:                            # Q-L C2-2: the SSD tier under the RAM tier
+                args += ["--lab-prefix-ssd-mib", str(lab_prefix_ssd_mib)]
+                if lab_prefix_ssd_dir:
+                    args += ["--lab-prefix-ssd-dir", lab_prefix_ssd_dir]
+        elif lab_prefix_ssd_mib:
+            raise SystemExit("--lab-prefix-ssd-mib needs --lab-prefix-ram-mib")
         for flag, value in (("--replay-records", replay_records), ("--replay-gate", replay_gate)):
             if value is not None:
                 args += [flag, str(value)]
@@ -376,6 +383,9 @@ def main(argv: list[str] | None = None) -> int:
                      help="Q-L C2-1: keep prefix entries the GDDR6 cache evicts in host RAM, up to MIB MiB")
     lab.add_argument("--lab-prefix-spill-min", type=int, default=None, metavar="TOKENS",
                      help="Q-L C2-1: shorter evicted entries are not kept (default 2048)")
+    lab.add_argument("--lab-prefix-ssd-mib", type=int, default=None, metavar="MIB",
+                     help="Q-L C2-2: entries the RAM tier lets go go to SSD files, up to MIB MiB")
+    lab.add_argument("--lab-prefix-ssd-dir", default=None, metavar="DIR", help="Q-L C2-2: the SSD tier's directory")
     lab.add_argument("--lab-prefix-slots", type=int, default=None, metavar="S",
                      help="Q-L C1: tt-lab's GDDR6 prefix cache: 0 off (the engine's default), -1 auto, 1..48 snapshot slots")
     lab.add_argument("--lab-router-fmt", choices=("bfp8", "bf16"), default=None,
@@ -515,7 +525,8 @@ def main(argv: list[str] | None = None) -> int:
                     lab_model=absolute(ns.lab_model) if ns.lab_model else None, lab_mtp=ns.lab_mtp,
                     lab_router_fmt=rtr, lab_shexp_fmt=shx, lab_decode_hifi2=hifi2, parallel=ns.parallel, lab_users=ns.lab_users,
                     lab_prefix_slots=ns.lab_prefix_slots, lab_prefix_ram_mib=ns.lab_prefix_ram_mib,
-                    lab_prefix_spill_min=ns.lab_prefix_spill_min)
+                    lab_prefix_spill_min=ns.lab_prefix_spill_min, lab_prefix_ssd_mib=ns.lab_prefix_ssd_mib,
+                    lab_prefix_ssd_dir=ns.lab_prefix_ssd_dir)
         for d in (Path(cfg["cwd"]), Path(cfg["log"]).parent):
             d.mkdir(parents=True, exist_ok=True)
         Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")

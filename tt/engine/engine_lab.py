@@ -66,7 +66,8 @@ class Opts(ctypes.Structure):
                 ("adapt_every", ctypes.c_uint32), ("adapt_swaps", ctypes.c_uint32),
                 ("expert_profile_path", ctypes.c_char_p),
                 ("users", ctypes.c_uint32), ("prefix_slots", ctypes.c_int32),                 # API version 2 (Q-L C1)
-                ("prefix_ram_mib", ctypes.c_uint32), ("prefix_spill_min", ctypes.c_uint32)]   # API version 3 (Q-L C2-1)
+                ("prefix_ram_mib", ctypes.c_uint32), ("prefix_spill_min", ctypes.c_uint32),   # API version 3 (Q-L C2-1)
+                ("prefix_ssd_mib", ctypes.c_uint32), ("prefix_ssd_dir", ctypes.c_char_p)]     # API version 3 (Q-L C2-2)
 
 
 class PrefixStats(ctypes.Structure):                                                      # API version 3 (Q-L C2-1)
@@ -75,7 +76,10 @@ class PrefixStats(ctypes.Structure):                                            
                 ("ram_bytes", ctypes.c_uint64), ("ram_entries", ctypes.c_uint64), ("spills", ctypes.c_uint64),
                 ("spill_bytes", ctypes.c_uint64), ("restores", ctypes.c_uint64), ("restore_bytes", ctypes.c_uint64),
                 ("dropped", ctypes.c_uint64), ("too_short", ctypes.c_uint64), ("spill_ms", ctypes.c_double),
-                ("restore_ms", ctypes.c_double)]
+                ("restore_ms", ctypes.c_double), ("ssd_cap_bytes", ctypes.c_uint64), ("ssd_bytes", ctypes.c_uint64),
+                ("ssd_entries", ctypes.c_uint64), ("ssd_stored", ctypes.c_uint64), ("ssd_loaded", ctypes.c_uint64),
+                ("ssd_dropped", ctypes.c_uint64), ("ssd_failed", ctypes.c_uint64), ("ssd_store_ms", ctypes.c_double),
+                ("ssd_load_ms", ctypes.c_double)]
 
 
 DEC_HIFI2 = 4                         # strata_lab.h STRATA_LAB_DEC_HIFI2
@@ -249,7 +253,8 @@ class CApi:
     def open(self, model_dir: str, context: int, mtp_k: int, router_fmt: int = 0, shexp_fmt: int = 0,
              decode_precision: int = 0, expert_budget_pct: int = 0, expert_spares: int = 0,
              adapt_every: int = 0, adapt_swaps: int = 0, expert_profile_path: str | None = None,
-             users: int = 1, prefix_slots: int = 0, prefix_ram_mib: int = 0, prefix_spill_min: int = 0) -> int:
+             users: int = 1, prefix_slots: int = 0, prefix_ram_mib: int = 0, prefix_spill_min: int = 0,
+             prefix_ssd_mib: int = 0, prefix_ssd_dir: str | None = None) -> int:
         if self.api < 2 and (users > 1 or prefix_slots != 0):
             raise LabError(f"{self.path}: C API version {self.api} has one user slot and no prefix cache (users {users}, prefix slots "
                            f"{prefix_slots} need version 2)")
@@ -258,7 +263,7 @@ class CApi:
         prof = expert_profile_path.encode() if expert_profile_path else None
         opts = Opts(ctypes.sizeof(Opts), context, mtp_k, router_fmt, shexp_fmt, decode_precision,
                     expert_budget_pct, expert_spares, adapt_every, adapt_swaps, prof, users, prefix_slots,
-                    prefix_ram_mib, prefix_spill_min)
+                    prefix_ram_mib, prefix_spill_min, prefix_ssd_mib, prefix_ssd_dir.encode() if prefix_ssd_dir else None)
         if self.api < 3:                                  # an older library reads the struct up to its own size
             opts.struct_size = Opts.prefix_ram_mib.offset
         h = ctypes.c_void_p()
@@ -461,6 +466,16 @@ class LabBackend:
             raise ValueError("--lab-prefix-ram-mib and --lab-prefix-spill-min are >= 0")
         if self.prefix_ram_mib and self.prefix_slots == 0:
             raise ValueError("--lab-prefix-ram-mib needs the prefix cache (--lab-prefix-slots -1 or 1..48)")
+        # Q-L C2-2: the SSD tier under the RAM tier (--lab-prefix-ssd-mib; files in --lab-prefix-ssd-dir, default $STRATA_DATA/prefix-cache)
+        self.prefix_ssd_mib = int(getattr(ns, "lab_prefix_ssd_mib", None) or 0)
+        self.prefix_ssd_dir = getattr(ns, "lab_prefix_ssd_dir", None)
+        if self.prefix_ssd_mib < 0:
+            raise ValueError("--lab-prefix-ssd-mib is >= 0")
+        if self.prefix_ssd_mib and not self.prefix_ram_mib:
+            raise ValueError("--lab-prefix-ssd-mib needs --lab-prefix-ram-mib")
+        if self.prefix_ssd_mib and not self.prefix_ssd_dir:
+            import paths
+            self.prefix_ssd_dir = str(paths.DATA / "prefix-cache")
         self.prefix_on = False
         self._replay_rid = REPLAY_RID0
         self.lib_path = Path(getattr(ns, "lab_lib", None) or os.environ.get(LIB_ENV) or LIB_DEFAULT)
@@ -486,6 +501,9 @@ class LabBackend:
         c1 = {"users": self.users, "prefix_slots": self.prefix_slots} if (self.users != 1 or self.prefix_slots != 0) else {}
         if self.prefix_ram_mib:
             c1.update(prefix_ram_mib=self.prefix_ram_mib, prefix_spill_min=self.prefix_spill_min)
+        if self.prefix_ssd_mib:
+            Path(self.prefix_ssd_dir).mkdir(parents=True, exist_ok=True)
+            c1.update(prefix_ssd_mib=self.prefix_ssd_mib, prefix_ssd_dir=self.prefix_ssd_dir)
         box: dict = {}
         aborted = threading.Event()
 
@@ -547,6 +565,7 @@ class LabBackend:
                  "prefix_snap_slots": str(info.get("prefix_snap_slots", 0)), "prefix_kv_pages": str(info.get("prefix_kv_pages", 0)),
                  "prefix_mib": str(info.get("prefix_mib", 0)), "wt_slots_mib": str(info.get("wt_slots_mib", 0)),
                  "prefix_ram_mib": str(self.prefix_ram_mib if self.prefix_on else 0),
+                 "prefix_ssd_mib": str(self.prefix_ssd_mib if self.prefix_on else 0),
                  "lab_router_fmt": "bf16" if self.router_fmt else "bfp8", "lab_shexp_fmt": "bfp8" if self.shexp_fmt else "bfp4",
                  "lab_decode_fidelity": "hifi2" if self.decode_precision & DEC_HIFI2 else "lofi"}
         ts_fn = getattr(self.api, "tier_stats", None)
@@ -661,7 +680,10 @@ class LabBackend:
             print(f"lab: prefix tiers: GDDR6 {ps['gddr_used']}/{ps['gddr_slots']} slots, {ps['gddr_evictions']} evictions; RAM "
                   f"{ps['ram_entries']} entries {ps['ram_bytes'] / 2**20:.0f} MiB of {ps['ram_cap_bytes'] / 2**20:.0f}; {ps['spills']} kept "
                   f"({ps['spill_bytes'] / 2**20:.0f} MiB, {ps['spill_ms']:.0f} ms), {ps['restores']} written back "
-                  f"({ps['restore_bytes'] / 2**20:.0f} MiB, {ps['restore_ms']:.0f} ms), {ps['dropped']} dropped, {ps['too_short']} too short",
+                  f"({ps['restore_bytes'] / 2**20:.0f} MiB, {ps['restore_ms']:.0f} ms), {ps['dropped']} dropped, {ps['too_short']} too short"
+                  + (f"; SSD {ps['ssd_entries']} entries {ps['ssd_bytes'] / 2**20:.0f} MiB of {ps['ssd_cap_bytes'] / 2**20:.0f}, {ps['ssd_stored']} "
+                     f"stored ({ps['ssd_store_ms']:.0f} ms), {ps['ssd_loaded']} read back ({ps['ssd_load_ms']:.0f} ms), {ps['ssd_dropped']} dropped, "
+                     f"{ps['ssd_failed']} failed" if ps.get("ssd_cap_bytes") else ""),
                   file=sys.stderr, flush=True)
         err = self.api.close(h)
         return [err] if err else None
