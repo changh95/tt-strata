@@ -1003,4 +1003,7 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
 - New tooling (`839081da`): Ref A' for expert-pruned packs. It routes over the pack's 256 router rows, with zero experts above
   them.
 - Details: `docs/tt/qwen-lab-results.md` §6.
+- 2026-12-12, queue285: pf-check moe-full with the Coder's shape (E = 256, K = 10) passes on the sharded router and on the unsharded
+  router at the Coder records' lengths (V = 2228, V = 85). The prefill MoE layer is not the cause of its first-token mismatches; the
+  `lab_emu` attribution is next.
 

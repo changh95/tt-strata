@@ -792,6 +792,12 @@ bool run_qwen38_pf_check(TtFirmwareBackend backend, const char *sim_path, size_t
             {"E=512 K=10 T=2048 swi=FP8 rtr=BFP8", 512u, 10u, 2048u, 2048u, TT_MM_FMT_BFP8, true},
             {"E=256 K=8 T=4096 swi=FP8", 256u, 8u, 4096u, 4096u, TT_MM_FMT_BF16, true},
             {"E=192 K=6 T=4096 swi=FP8", 192u, 6u, 4096u, 4096u, TT_MM_FMT_BF16, true},
+            // B4: the Coder's shape (E = 256, K = 10) on the sharded router and on prompt lengths that take the unsharded one
+            // (the Coder's Ref A' had large first-token mismatches on its 85- and 2,228-token records).
+            {"E=256 K=10 T=4096 swi=FP8", 256u, 10u, 4096u, 4096u, TT_MM_FMT_BF16, true},
+            {"E=256 K=10 T=2048 swi=BF16", 256u, 10u, 2048u, 2048u, TT_MM_FMT_BF16, false},
+            {"E=256 K=10 T=4096 V=2228 swi=BF16", 256u, 10u, 4096u, 2228u, TT_MM_FMT_BF16, false},
+            {"E=256 K=10 T=2048 V=85 swi=BF16", 256u, 10u, 2048u, 85u, TT_MM_FMT_BF16, false},
         };
         for (const auto &c : mf)
             all_ok = check_moe_full(rt, c) && all_ok;

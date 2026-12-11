@@ -88,7 +88,10 @@ as for Q2_0. MTP-4, 131K, lane off, 1,350 MHz. Evidence: `probes/p1/ql/b4i/` (IQ
   - The Coder also has two first-token mismatches with large margins: json 3.35 nats, document 1.32. The first token comes from
     the prefill's last logits, so a 256-expert prefill path is not ruled out. pf-check moe-full covered E = 256 only with
     K = 8 and the sharded router.
-  - Not settled yet. A `lab_emu` run (the device's numerics on the CPU) would separate precision from a bug.
+  - **queue285 rules out the prefill MoE layer** (`probes/p1/ql/b4p/`). pf-check moe-full at E = 256, K = 10 passes on the sharded
+    router (T 4096 and 2048) and on the unsharded one at V = 2228 of 4096 and V = 85 of 2048, the Coder records' lengths: max rel
+    1.1e-2 (BF16 SwiGLU) / 3.3e-2 (FP8), route rows exact, partials right.
+  - The `lab_emu` attribution, which reruns the reference with the device's roundings (BFP4 experts first), is running.
 - Speed at 100% matches Q2_0, since the device experts are the same size. The Coder's prompt is 6-9% faster with half the
   experts.
 - The coder profile's 50% budget hits only 64% of picks on these code-review prompts; the Q2_0 pack at 50% hits 85%.
