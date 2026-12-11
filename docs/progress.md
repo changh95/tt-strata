@@ -1042,3 +1042,21 @@ Evidence: `docs/tt/evidence/p1-prefill-indexer-kern-2026-12-06.json` (queue214: 
   4,096 and |S| > 96, so both sides read S with Track 3 from |P|): warm R2 must equal cold R2 token for token. A conversation
   continuation (P + reply + S) is reported only: the reply's KV came from decode rounds in the warm run and from the prefill in the
   cold one, so the two differ by rounding by construction.
+
+## 2026-12-12: C1 gate A PASS (queue289, `probes/p1/ql/c1a/`, whole tree 676b2b1d)
+Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our engine (no server). `VERDICT C1-A: PASS (9/9)`:
+- **C1-1 one user, prefix cache off:** the 13 records equal A4's (route check: 1,129 commands, 0 chips differ); speed 8,016 / 231.8,
+  14,122 / 267.3, 12,377 / 227.6 tok/s at 1K / 4K / 32K (99.9% of B3 step 0, same tokens).
+- **One user, prefix cache auto:** the 13 records equal A4's. GDDR6 plan: 22,550 MiB weights + user state, prefix pool 8,602 MiB
+  (45 snapshots, 7,580 pages of 128 tokens).
+- **C1-4 prefix reuse (`tt/tools/prefix_check.py`):** R2 = P + S after R1 = P equals R2 read cold, token for token, at |P| = 4,096 /
+  8,192 / 32,768 / 126,976 (22 tokens each: both sides end at EOS there); reused = |P| in DONE and RESUME. First token at 126,976:
+  0.191 s warm against 11.68 s cold (4,096: 0.102 / 0.364 s; 32,768: 0.125 / 2.660 s). The conversation case (P + reply + S) also
+  matched 22/22; it reused P + reply when R1's last MTP round stopped at the reply's end (32K), else P only.
+- **C1-2 concurrency (`lab_streams --concurrent`):** 4 and 8 users, the 13 records in waves, run twice: identical both times
+  (deterministic per schedule); 8 of 13 streams equal the one-user records. Ref A' hard **10** (4 users) and **11** (8 users), the json
+  record passes (one user, A3/A4: 11). The row-position differences of queue288 cost no measurable quality.
+- **C1-3 G7 with 8 requests in flight (`engine_gsm8k --concurrent 8`): 50/50.**
+- GDDR6 plans at 131K: 4 users 25,940 MiB + pool 5,211 MiB (27 snapshots, 4,600 pages); 8 users 30,461 MiB + pool 691 MiB
+  (4 snapshots, 597 pages). 0 AER.
+- Next: gate B (queue290): the unmodified server with 8 users (G9 phases, cancel, queue, throughput sweep) and 262K.
