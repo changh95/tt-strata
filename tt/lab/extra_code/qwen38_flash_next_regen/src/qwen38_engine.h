@@ -185,8 +185,15 @@ class UnifiedEngine {
         }
         pcache_.init(md_.pool.num_snap_slots, md_.pool.num_kv_pages);
         // tt-strata Q-L C2-1: the host-RAM tier, when asked for and the GDDR6 cache is on.
+        if (opts.prefix_ram_bytes > 0u) { // the RAM tier must fit in what the host has free now, with room for everything else
+            const uint64_t avail = TtQb2Session::mem_available_kib() * 1024ull;
+            if (opts.prefix_ram_bytes > avail / 2u)
+                throw std::runtime_error("prefix RAM tier of " + std::to_string(opts.prefix_ram_bytes >> 20) + " MiB is more than half of the " +
+                                         std::to_string(avail >> 20) + " MiB the host has available");
+        }
         ptier_.init((opts.prefix_ram_bytes > 0u && pcache_.enabled()) ? opts.prefix_ram_bytes : 0u, opts.prefix_spill_min,
                     opts.prefix_restore_min);
+        ptier_.set_parallel(rt_.is_silicon());
         pcache_.set_record_evictions(ptier_.enabled());
         ppl_ = PrefixPoolLayout{md_.pool.pool_gdn_state, md_.pool.pool_gdn_conv, md_.pool.pool_qsa_tail, md_.pool.pool_ple_hist,
                                 md_.pool.pool_hres, md_.pool.pool_kv_pages, md_.pool.pool_ik_pages, md_.pool.gdn_layer_cnt,
@@ -275,6 +282,14 @@ class UnifiedEngine {
     const q38slots::HostTierStats &host_tier_stats() const { return host_tier_.stats(); }
     PrefixHostTier::Stats prefix_host_stats() const { return ptier_.stats(); } // tt-strata Q-L C2-1
     uint64_t prefix_host_capacity() const { return ptier_.capacity(); }
+    // The prompt tokens a request would reuse: the GDDR6 match, or a RAM entry that the admission would write back (Strata's RESUME).
+    size_t plan_prefix(const std::vector<int32_t> &tokens, const std::string &key) const {
+        if (!pcache_.enabled() || tokens.size() < 2u) return 0u;
+        size_t g = 0u, h = 0u;
+        pcache_.peek_longest_prefix(tokens, {}, key, g, false);
+        if (ptier_.enabled() && ptier_.find(tokens, {}, key, h) >= 0 && h >= g + ptier_.restore_min()) return h;
+        return g;
+    }
     double p2p_avg_ms() const {
         return rt_.p2p_cmds() ? ((double(rt_.p2p_cycles_sum()) / double(rt_.p2p_cmds())) / 1350000.0) : 0.0;
     }

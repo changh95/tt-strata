@@ -645,10 +645,8 @@ int strata_lab_plan(strata_lab *e, const int32_t *ids, uint32_t n_ids, const cha
     if (ids == nullptr || n_ids < 2u || !e->eng.prefix_cache().enabled()) return STRATA_LAB_OK;
     try {
         const std::vector<int32_t> toks(ids, ids + n_ids);
-        size_t m = 0u;
-        e->eng.prefix_cache().peek_longest_prefix(toks, q38srv::PagedPrefixCache::MediaKeys{},
-                                                  cache_key != nullptr ? std::string(cache_key) : std::string(), m, false);
-        *reuse_out = uint32_t(m);
+        // the GDDR6 match, or a host-RAM entry the admission would write back (Q-L C2-1)
+        *reuse_out = uint32_t(e->eng.plan_prefix(toks, cache_key != nullptr ? std::string(cache_key) : std::string()));
     } catch (...) {
         return STRATA_LAB_EINVAL;
     }

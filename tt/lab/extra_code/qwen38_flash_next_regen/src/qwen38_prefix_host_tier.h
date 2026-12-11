@@ -87,7 +87,7 @@ class PrefixHostTier {
     };
 
     struct Stats {
-        uint64_t spills = 0u, spill_bytes = 0u, restores = 0u, restore_bytes = 0u, dropped = 0u, too_short = 0u;
+        uint64_t spills = 0u, spill_bytes = 0u, restores = 0u, restore_bytes = 0u, dropped = 0u, too_short = 0u, failed = 0u;
         double spill_ms = 0.0, restore_ms = 0.0;
         uint64_t entries = 0u, bytes = 0u;
     };
@@ -102,6 +102,7 @@ class PrefixHostTier {
         stats_ = Stats{};
     }
     bool enabled() const { return cap_ > 0u; }
+    void set_parallel(bool on) { parallel_ = on; } // one thread a chip (silicon); off: the chips one after the other (the simulator)
     uint32_t spill_min() const { return spill_min_; }
     uint32_t restore_min() const { return restore_min_; }
     uint64_t capacity() const { return cap_; }
@@ -167,8 +168,20 @@ class PrefixHostTier {
 
     // Copies an evicted GDDR6 entry (snapshot slot `snap`, its pages) into host memory, one thread a chip. False when it is shorter
     // than spill_min (nothing copied).
+    // Never throws: a copy that fails (memory, threads, the BAR path) drops the entry, so the GDDR6 cache never depends on this tier.
     template <class Io>
-    bool spill(Io &io, size_t n_chips, const PrefixPoolLayout &L, uint32_t snap, const PagedPrefixCache::Entry &ge) {
+    bool spill(Io &io, size_t n_chips, const PrefixPoolLayout &L, uint32_t snap, const PagedPrefixCache::Entry &ge) noexcept {
+        try {
+            return spill_impl(io, n_chips, L, snap, ge);
+        } catch (...) {
+            ++stats_.dropped;
+            ++stats_.failed;
+            return false;
+        }
+    }
+
+    template <class Io>
+    bool spill_impl(Io &io, size_t n_chips, const PrefixPoolLayout &L, uint32_t snap, const PagedPrefixCache::Entry &ge) {
         if (!enabled()) return false;
         if (ge.tokens.size() < spill_min_) {
             ++stats_.too_short;
@@ -213,6 +226,14 @@ class PrefixHostTier {
             prefix_pool_copy(io, c, L, snap, pids.data(), 0u, blob, false);
             const uint64_t skip = L.snap_bytes() + uint64_t(first_page) * L.page_bytes();
             prefix_pool_copy_pages(io, c, L, pids.data() + first_page, h.n_pages - first_page, blob + skip);
+            // The writes are posted: read one word back from the last block written on every channel, so they have all landed before
+            // the device's RESTORE reads them (run_cache_copy reads back its own descriptor writes the same way).
+            uint32_t word = 0u;
+            const uint64_t cv = uint64_t(L.gdn_l) * PrefixPoolLayout::kGdnConvLayer, ik = uint64_t(L.qsa_l) * PrefixPoolLayout::kIkRow;
+            for (uint32_t ch = 0u; ch < PrefixPoolLayout::kChannels; ++ch) {
+                if (h.n_pages > first_page) io.read_dram(c, ch, L.ik_pages + uint64_t(pids[h.n_pages - 1u]) * ik + ik - 4u, &word, 4u);
+                else io.read_dram(c, ch, L.gdn_conv + uint64_t(snap) * cv + cv - 4u, &word, 4u);
+            }
         });
         ++stats_.restores;
         stats_.restore_bytes += (L.snap_bytes() + uint64_t(h.n_pages - first_page) * L.page_bytes()) * n_chips;
@@ -234,17 +255,27 @@ class PrefixHostTier {
     }
 
     template <class F>
-    static void run_per_chip(size_t n_chips, F &&f) {
+    void run_per_chip(size_t n_chips, F &&f) const {
+        if (!parallel_ || n_chips < 2u) {
+            for (size_t c = 0u; c < n_chips; ++c) f(c);
+            return;
+        }
         std::vector<std::thread> th;
         std::vector<std::exception_ptr> err(n_chips);
-        for (size_t c = 0u; c < n_chips; ++c) {
-            th.emplace_back([&, c]() {
-                try {
-                    f(c);
-                } catch (...) {
-                    err[c] = std::current_exception();
-                }
-            });
+        th.reserve(n_chips);
+        try {
+            for (size_t c = 0u; c < n_chips; ++c) {
+                th.emplace_back([&, c]() {
+                    try {
+                        f(c);
+                    } catch (...) {
+                        err[c] = std::current_exception();
+                    }
+                });
+            }
+        } catch (...) { // a thread that could not start: join the ones that did, then report it
+            for (auto &t : th) t.join();
+            throw;
         }
         for (auto &t : th) t.join();
         for (auto &e : err)
@@ -254,6 +285,7 @@ class PrefixHostTier {
     std::vector<HEntry> entries_;
     uint64_t cap_ = 0u, bytes_ = 0u, clock_ = 0u;
     uint32_t spill_min_ = 2048u, restore_min_ = 256u;
+    bool parallel_ = true;
     Stats stats_{};
 };
 

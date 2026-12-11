@@ -239,7 +239,8 @@ STRATA_LAB_EXPORT int strata_lab_cancel(strata_lab *e, uint64_t rid);
 STRATA_LAB_EXPORT int strata_lab_step(strata_lab *e, strata_lab_event_fn on_event, void *user, uint32_t wait_ms,
                                       uint32_t *active_out, uint32_t *queued_out, char *err, size_t err_len);
 
-// The prompt tokens the prefix cache would restore for ids (0 when it is off or nothing matches; always < n_ids). Driving thread.
+// The prompt tokens the prefix cache would restore for ids, from GDDR6 or (API version 3) the host-RAM tier (0 when it is off or nothing
+// matches; always < n_ids). Driving thread.
 STRATA_LAB_EXPORT int strata_lab_plan(strata_lab *e, const int32_t *ids, uint32_t n_ids, const char *cache_key, uint32_t *reuse_out);
 
 // ---- API version 3 (Q-L C2-1): the prefix cache's host-RAM tier ----------------------------------------------------------------
