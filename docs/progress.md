@@ -1085,3 +1085,13 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   verdict code also had an f-string error (results read by hand). queue293 waited 60 s after the reset and ran
   `qwen38-bm-check --only eth` first (all PASS); the ring came up. Read as links still training after the reset; noted, not yet seen
   again.
+
+## 2026-12-12: C2 plan approved; C2-0 PASS (queue294)
+- **Owner decisions (2026-12-12):** the C2 plan (`strata-data/handoff/2026-12-12/c2-plan.md`) is approved: host-RAM and SSD prefix
+  tiers, then SAVE/RESTORE; device-writable pinned host buffers up to 64 MiB a chip for the C2-0 probe (stepwise); tier bounds 64 GiB
+  RAM, 256 GiB SSD.
+- **C2-0 (queue294, `probes/p1/ql/c20/`, b44477c4), `VERDICT C2-0: PASS (8/8)`, every byte checked, 0 AER/IOMMU:** host BAR4 writes
+  to GDDR6 5.3-5.7 GB/s a chip (21.1 in all), host BAR4 streaming reads 1.4-1.7 GB/s a chip (6.65 in all); bulk device -> host writes
+  (new firmware mode 3 of the hostread probe, `bench-hostread --bulk-mib`) 7.36 GB/s a chip, 29.4 GB/s over four chips (pins 2 ->
+  16 -> 64 MiB a chip, 1..16 cores); NVMe O_DIRECT 4.1 GB/s write, 5.4 GB/s read. By the plan's rule (BAR reads >= 1 GB/s a chip)
+  the first version spills with host BAR4 reads and restores with BAR4 writes, no firmware change. Next: C2-1, the host-RAM tier.

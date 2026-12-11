@@ -212,3 +212,25 @@ at once (`tt/tools/multi_e2e.py` sweep).
 
 Strata's GPU engine decodes its slots between a long prompt's chunks (`docs/BATCHING.md`). Doing the same here is C3 (a decode round
 between Track 3 chunks costs two image switches, up to about 41 ms each).
+
+## 8. Prefix tiers in host RAM and on SSD (Phase C2, from 2026-12-12)
+
+Plan: `strata-data/handoff/2026-12-12/c2-plan.md` (owner-approved 2026-12-12; device-writable pins up to 64 MiB a chip for the probe;
+tiers RAM 64 GiB, SSD 256 GiB).
+
+**C2-0: the paths, measured (queue294, `probes/p1/ql/c20/`, b44477c4; every byte checked; 0 AER / IOMMU):**
+
+| path | a chip | four chips |
+| --- | ---: | ---: |
+| host -> GDDR6, write-combined BAR4 writes (`bench-hostread --dram-bar-mib`) | 5.3-5.7 GB/s | 21.1 GB/s |
+| GDDR6 -> host, streaming reads through BAR4 | 1.4-1.7 GB/s | 6.65 GB/s |
+| device -> pinned writable host buffer, firmware mode 3 (`--bulk-mib 64`, 4 or 16 cores, 8 x 16 KiB in flight) | 7.36 GB/s | 29.4 GB/s |
+| the same from 1 core, 15 writes in flight | 7.26 GB/s | 29.0 GB/s |
+| host RAM -> device, device pulls (B0, for comparison) | 7.16 GB/s | 28.6 GB/s |
+| NVMe, O_DIRECT, a 4 GiB file (CPU) | write 4.1 GB/s, read 5.4 GB/s | |
+
+- Device writes into host memory reach the Gen4 x4 link's rate, the same as device pulls. The stepwise pins (2 -> 16 -> 64 MiB a
+  chip) all passed.
+- The plan's rule picks host BAR4 reads for the first version, since they pass 1 GB/s a chip, and needs no firmware change. A 128K
+  prefix is about 1 GiB a chip: about 0.6 s to spill, about 0.2 s to write back.
+- Device writes would spill 4x faster, if the spill time shows up on a request's path.
