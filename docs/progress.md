@@ -1129,3 +1129,15 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
 - **Smoke (queue301, `ql/c2s/`): PASS.** The Ethernet ring check, start-up replay 13/13, server_e2e serve, multi_e2e with 4 clients
   (399 tok/s in total at 1K prompts, cancel isolation, 6 requests over 4 slots), both tiers reported at close (64 GiB / 256 GiB), the
   graceful stop; no prefix file left behind.
+
+## 2026-12-13: C3 PASS (queue302-304): decode rounds between a long prompt's segments
+- Code `68badcca` (segments, `step_others`, the C API hook; off by default), `c8cb7e38` (stall_check: solo runs, `--then-suffix`),
+  `f6c68d0a` (the tail in 4,096-token pieces), `6858326b` (a request that ends during another prompt's read ends at once).
+- queue302 (`ql/c3/`, 68badcca): 8/9. C3-1 / C3-3 PASS at 32K and 127K, C3-2 PASS at 32K (0.70 s) but 1.29 s at 127K (a 12,288-token
+  tail read in one piece); C3-4 PASS (4 users: repeat identical, Ref A' hard 10; one user: 13/13 == A4, speed 99.7-99.9%).
+  queue303 (`ql/c3b/`, f6c68d0a): 5/6; the others' gap 0.868 s, but a user that hit its stop id during the read was held to the
+  admission's end (3.86 s).
+- **queue304 (`ql/c3c/`, 6858326b): PASS 6/6.** The decoding users' largest gap 0.705 s at 32,768 and 0.866 s at 126,976 (from 2.55 /
+  11.52 s); the long prompt's first token unchanged (equal to a solo read, prompt-end snapshot exact) and 1.04x slower (2.66 / 12.02 s).
+  0 AER over queue302-304, peak 59.1 C. Details: `docs/tt/qwen-lab-results.md` section 9.
+- **C3 is done.** Open (owner): whether the serving default turns it on (segment 8,192, 2 rounds).

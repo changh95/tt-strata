@@ -199,7 +199,7 @@ at once (`tt/tools/multi_e2e.py` sweep).
 - SAVE / RESTORE are still refused. The server sends them only to a one-user engine (C2 adds them).
 - In multi mode the server routes neither `RESUME` nor logprobs per request.
 - The prefix cache lives in GDDR6 only. Host-RAM and SSD tiers are C2.
-- A long prompt stops the decoding users while it is read; the stall is measured below and is C3's subject.
+- A long prompt stops the decoding users while it is read; the stall is measured below; C3 (section 9) cuts it to under 0.9 s.
 
 **The stall while a long prompt is read (queue291, `tt/tools/stall_check.py`, reported).** Three users decode on a 4-slot engine
 (a token every 22 ms each, the largest gap before), then a long prompt arrives. Every decoding user stops for the whole read:
@@ -316,3 +316,54 @@ queue299's SAVE refused at 4K and 127K: when the end state and the turn checkpoi
 | SSD | 2.43 s |
 | a session file (2.1 s restore, then the turn) | about 2.3 s |
 | cold | 11.7 s |
+
+## 9. Decode rounds between a long prompt's segments (Phase C3, 2026-12-13)
+
+Plan: `strata-data/handoff/2026-12-13/c3-plan.md` (owner-approved 2026-12-13). Section 7 measured the problem: while tt-lab reads a
+new prompt, every other user waits for the whole read (11.5 s at 126,976 tokens; normal gap 22 ms).
+
+**How it works (code 68badcca, f6c68d0a, 6858326b; off by default).**
+- When other users are decoding, an admission reads a long Track 3 suffix in segments: `prefill_segment` tokens (8,192 in the
+  gates), then 4,096-token pieces once a segment plus 4,096 or less is left, until 8,192 or fewer remain. The last part keeps the
+  old path: the head, the overhang rule, sampling.
+- Segment boundaries are 4,096 multiples from the suffix's start, so the chunks are the ones one read would make. Between two
+  segments the state stays in DRAM, as after a prefix restore.
+- After each segment, `on_interleave` runs `interleave_rounds` (2) decode rounds for the other users (`step_others`). The C API sends
+  their tokens at once. A request that ends in such a round (stop id, max_new) ends at once.
+- A single user, or `prefill_segment = 0`, keeps the one-read path.
+- Options: `--lab-prefill-segment N`, `--lab-interleave-rounds R` (shell and `make_run_config.py`); C API v3 `prefill_segment`,
+  `interleave_rounds`.
+
+**Gates.** 4-slot engine, Q2_0, 131K context, prefix cache on (the gates ran without the RAM / SSD tiers), segment 8,192, 2 rounds.
+`tt/tools/stall_check.py`: three users decode, then a long prompt arrives. Results from queue304 (`probes/p1/ql/c3c/`, 6858326b);
+"off" and "solo" are queue302's (`ql/c3/`).
+
+| gate | 32,768 | 126,976 |
+| --- | --- | --- |
+| C3-1, the long prompt's first token equals its first token read alone | 303 == 303 | 193197 == 193197 |
+| C3-1, its prompt-end snapshot: P + 200 restored from it equals P + 200 cold (22 tokens), reused == P | equal | equal |
+| C3-2, the decoding users' largest gap (bar 1.0 s) | **0.705 s** (off 2.549 s) | **0.866 s** (off 11.515 s) |
+| C3-3, the long prompt's first token (bar 1.25x) | 2.662 s, off 2.554 s (**1.04x**) | 12.019 s, off 11.510 s (**1.04x**) |
+| segments read between rounds | 3 | 15 |
+
+| gate (queue302, `ql/c3/`, 68badcca) | result |
+| --- | --- |
+| C3-4, the 13 records with 4 users, interleave on | repeat identical; Ref A' hard 10 (bar 15); JSON passes |
+| C3-4, one user, interleave on | 13/13 == A4; 1K 8,000 / 231.8, 4K 14,137 / 267.2, 32K 12,385 / 227.1 tok/s (99.7-99.9%) |
+| C3-5, safety (queue302-304) | 0 AER / IOMMU lines; peak 59.1 C, 0 thermal trips |
+
+- Neither the records nor the one-user runs enter the segment loop (no interleave line in their engine logs), so the C3-4 results
+  hold for the later fixes, which change only that loop and the hook.
+- **Time per segment (126,976):** an 8,192-token segment takes 556 ms at the start and 832 ms past 100K, since attention grows with
+  the position. Two rounds for three users take 28-33 ms. The largest gap is the longest segment plus its image switches.
+- **Cost:** +0.1 s at 32K and +0.5 s at 127K for the long prompt (1.04x). The plan's estimate was 1.2x; the rounds cost less than
+  estimated.
+
+**Fixes found by the gates.**
+- queue302 (68badcca): 127K gap 1.29 s (FAIL). The suffix's last 12,288 tokens were read in one piece. f6c68d0a reads the tail in
+  4,096-token pieces too.
+- queue303 (f6c68d0a): users 1 and 2 had a 0.868 s gap. User 3 reached its stop id during the read, and its end was held to the
+  admission's end: its client saw a 3.86 s gap (FAIL). 6858326b ends such a request at once.
+
+**Not yet in the serving default.** The serving config (4 users, prefix cache, RAM / SSD tiers) has `prefill_segment = 0`. Turning it
+on (segment 8,192, 2 rounds) is the owner's call.
