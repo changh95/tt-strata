@@ -294,6 +294,23 @@ class UnifiedEngine {
     // request: the chunk's command has finished, so the device is idle), and a few read-only accessors.
     std::function<void(uint32_t)> on_prefill_chunk;
     uint32_t prefill_chunk_slot = 0u; // Strata (Q-L C1): the user slot whose Track 3 chunk on_prefill_chunk reports
+    // tt-strata Q-L C3: with other users decoding, a Track 3 suffix is read in segments of this many tokens (a multiple of 4096; 0 =
+    // one read), and on_interleave(admitting slot) runs between them (the C API: decode rounds for the others, their tokens out).
+    std::function<void(uint32_t)> on_interleave;
+    void set_prefill_segment(uint32_t tokens) { prefill_segment_ = tokens - tokens % 4096u; }
+    uint32_t prefill_segment() const { return prefill_segment_; }
+    // tt-strata Q-L C3: one round for every active slot not in skip_mask (bit u = slot u), as step_active does for all.
+    void step_others(uint32_t skip_mask) {
+        uint32_t aslots[TT_BM_MAX_BATCH]{};
+        uint32_t B = 0u;
+        for (uint32_t v = 0u; v < opts_.max_users; ++v)
+            if (slots_[v].active && !slots_[v].finished && !slots_[v].client_disconnected && ((skip_mask >> v) & 1u) == 0u)
+                aslots[B++] = v;
+        if (B == 0u) return;
+        ++total_waves_;
+        if (B == 1u && opts_.mtp_k == 0u && aslots[0] == 0u) step_track1_decode(slots_[0]);
+        else step_bm_batch(aslots, B);
+    }
     const q38uni::DramBudgetBreakdown &dram_budget() const { return md_.budget; } // Strata (Q-L C1): user state, prefix pool
     uint32_t dram_total_mb() const { return md_.budget.total_mb; }
     uint32_t prefill_aiclk_mhz() const { return rt_.prefill_aiclk_mhz(); }
@@ -619,6 +636,7 @@ class UnifiedEngine {
     uint8_t b8_conv_live_ = 0u;
     uint32_t bm_prev_rows_ = 0u;
     uint64_t total_waves_ = 0u;
+    uint32_t prefill_segment_ = 0u; // tt-strata Q-L C3
     double ttq_ahead_s_ = -1.0;
 };
 

@@ -95,6 +95,7 @@ struct SlotReq {
     uint32_t n_prompt = 0u;
     uint32_t last_progress = 0u;
     bool first = false;                 // its first generated token exists
+    uint32_t pending_end = 0u;          // Q-L C3: an end found while another prompt was read (1 + strata_lab_finish), applied after
     std::vector<int32_t> stops;
     strata_lab_stream::State stream{};
     strata_lab_result res{};
@@ -111,6 +112,7 @@ struct strata_lab {
     std::atomic<bool> fatal{false}; // a device or runtime failure: only close is allowed
     std::atomic<int> mode{kModeNone}; // one-user calls (prefill/decode) or submit/step: fixed by the first call
     uint32_t users = 1u;
+    uint32_t interleave_rounds = 2u;    // Q-L C3
     // one-user mode (API version 1)
     bool active = false;      // a request was admitted and not released
     bool prefilled = false;   // its first generated token exists
@@ -315,6 +317,10 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
     so.prefix_ram_bytes = uint64_t(ram_mib) << 20;  // Q-L C2-1: the host-RAM tier (0: off)
     so.prefix_spill_min = (spill_min == 0u) ? 2048u : spill_min;
     so.prefix_ssd_bytes = uint64_t(ssd_mib) << 20;  // Q-L C2-2: the SSD tier (0: off)
+    const uint32_t seg =
+        (opts->struct_size >= offsetof(strata_lab_opts, prefill_segment) + sizeof(uint32_t)) ? opts->prefill_segment : 0u;
+    const uint32_t rounds =
+        (opts->struct_size >= offsetof(strata_lab_opts, interleave_rounds) + sizeof(uint32_t)) ? opts->interleave_rounds : 0u;
     if (ssd_mib > 0u) so.prefix_ssd_dir = ssd_dir;
     so.vision_mode = q38srv::VisionMode::off;
     so.kv_bfp4 = false;                             // Track 3 prefill needs BFP8 KV (Track 3 rejects kv_bfp4)
@@ -342,6 +348,8 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
     in.mtp_k = opts->mtp_k;
     in.users = users;
     e->users = users;
+    e->eng.set_prefill_segment(seg);    // Q-L C3 (0: off)
+    e->interleave_rounds = (rounds == 0u) ? 2u : std::min(rounds, 16u);
     e->sreq.resize(users);
     const q38uni::DramBudgetBreakdown &bud = e->eng.dram_budget();
     in.wt_slots_mib = bud.weights_and_slots_mb;
@@ -565,9 +573,13 @@ void finish_slot(strata_lab *e, uint32_t u, uint32_t finish, Emit &&emit) {
 
 // Reports slot u's new prompt progress and tokens, and ends it on a stop id, max_new or tt-lab's own end (length, context).
 template <class Emit>
-void harvest(strata_lab *e, uint32_t u, Emit &&emit) {
+void harvest(strata_lab *e, uint32_t u, Emit &&emit, bool defer_end = false) {
     SlotReq &r = e->sreq[u];
     if (!r.used) return;
+    if (r.pending_end != 0u) { // Q-L C3: its end was found while another prompt was read
+        if (!defer_end) finish_slot(e, u, r.pending_end - 1u, emit);
+        return;
+    }
     q38srv::ActiveSlot &s = e->eng.slot(u);
     if (s.gen_tokens.empty()) {
         const uint32_t done = std::min(s.pos, r.n_prompt);
@@ -596,8 +608,12 @@ void harvest(strata_lab *e, uint32_t u, Emit &&emit) {
             ev.token = tok;
             emit(ev);
         });
-    if (end == strata_lab_stream::End::stop) finish_slot(e, u, STRATA_LAB_FINISH_STOP, emit);
-    else if (end == strata_lab_stream::End::length || s.finished || !s.active) finish_slot(e, u, STRATA_LAB_FINISH_LENGTH, emit);
+    uint32_t fin = UINT32_MAX;
+    if (end == strata_lab_stream::End::stop) fin = STRATA_LAB_FINISH_STOP;
+    else if (end == strata_lab_stream::End::length || s.finished || !s.active) fin = STRATA_LAB_FINISH_LENGTH;
+    if (fin == UINT32_MAX) return;
+    if (defer_end) r.pending_end = fin + 1u; // released after the admission (its tokens are all out)
+    else finish_slot(e, u, fin, emit);
 }
 
 // With no slot active: wait up to 15 ms (4 ms without a new arrival) for the queue to fill the free slots, so that cold arrivals
@@ -744,10 +760,12 @@ int strata_lab_step(strata_lab *e, strata_lab_event_fn on_event, void *user, uin
         }
         if (n_free > 0u && have_pending) {
             if (e->users > 1u && e->eng.active_count() == 0u) coalesce(e, n_free);
+            // Q-L C3: with segments on and users decoding, admit one request at a time (its long read interleaves with them)
+            const size_t take_max = (e->eng.prefill_segment() > 0u && e->eng.active_count() > 0u) ? size_t(1u) : n_free;
             std::vector<Pending> take;
             {
                 std::lock_guard<std::mutex> lk(e->mu);
-                while (!e->pending.empty() && take.size() < n_free) {
+                while (!e->pending.empty() && take.size() < take_max) {
                     take.push_back(std::move(e->pending.front()));
                     e->pending.pop_front();
                 }
@@ -793,6 +811,16 @@ int strata_lab_step(strata_lab *e, strata_lab_event_fn on_event, void *user, uin
                     if (c) throw PrefillCancelled{};
                 }
             };
+            if (e->eng.prefill_segment() > 0u && alone) {
+                e->eng.on_interleave = [&](uint32_t adm) {
+                    uint32_t skip = 1u << adm;
+                    for (uint32_t v = 0u; v < e->users; ++v)
+                        if (e->sreq[v].used && e->sreq[v].pending_end != 0u) skip |= 1u << v;
+                    for (uint32_t k = 0u; k < e->interleave_rounds; ++k) e->eng.step_others(skip);
+                    for (uint32_t v = 0u; v < e->users; ++v)
+                        if (v != adm) harvest(e, v, emit, true);
+                };
+            }
             try {
                 e->eng.admit_batch(batch);
             } catch (const PrefillCancelled &) {
@@ -800,6 +828,7 @@ int strata_lab_step(strata_lab *e, strata_lab_event_fn on_event, void *user, uin
                 finish_slot(e, us[0], STRATA_LAB_FINISH_CANCEL, emit);
             }
             e->eng.on_prefill_chunk = nullptr;
+            e->eng.on_interleave = nullptr;
             for (uint32_t u : us) {
                 if (!e->sreq[u].used) continue;
                 strata_lab_event ev{};
@@ -833,9 +862,11 @@ int strata_lab_step(strata_lab *e, strata_lab_event_fn on_event, void *user, uin
         }
     } catch (const std::exception &x) {
         e->eng.on_prefill_chunk = nullptr;
+        e->eng.on_interleave = nullptr;
         return fatal_error(e, err, err_len, "step", &x);
     } catch (...) {
         e->eng.on_prefill_chunk = nullptr;
+        e->eng.on_interleave = nullptr;
         return fatal_error(e, err, err_len, "step", nullptr);
     }
     return STRATA_LAB_OK;

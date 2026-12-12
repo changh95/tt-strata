@@ -141,6 +141,11 @@ def build_parser() -> argparse.ArgumentParser:
                           "--lab-prefix-slots -1 or 1..48)")
     lab.add_argument("--lab-prefix-spill-min", type=int, default=None, metavar="TOKENS",
                      help="Q-L C2-1: evicted entries shorter than this are not kept in RAM (default 2048)")
+    lab.add_argument("--lab-prefill-segment", type=int, default=None, metavar="TOKENS",
+                     help="Q-L C3: with other users decoding, read a long prompt in segments of TOKENS (a multiple of 4096) with decode "
+                          "rounds for them in between (0 = off, the default)")
+    lab.add_argument("--lab-interleave-rounds", type=int, default=None, metavar="R",
+                     help="Q-L C3: decode rounds for the other users between two segments (default 2)")
     lab.add_argument("--session-min-free-mib", type=int, default=None, metavar="MIB",
                      help="Q-L C2-3: a SAVE keeps this much of the disk free (default 4096; 0 = no check)")
     lab.add_argument("--lab-prefix-ssd-mib", type=int, default=None, metavar="MIB",

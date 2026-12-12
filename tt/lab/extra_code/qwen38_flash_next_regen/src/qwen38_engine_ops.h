@@ -544,13 +544,40 @@ inline void UnifiedEngine::admit_request(uint32_t u, ParsedRequest &&req) {
 
     int32_t tok0 = 0;
     if (use_track3) {
+        // tt-strata Q-L C3: while other users decode, read the suffix in segments of prefill_segment_ tokens (a multiple of the
+        // 4096-token chunk, counted from the suffix's start, so the chunks are the ones one call would make; the state between calls is
+        // in DRAM, as after a prefix restore) and let on_interleave run decode rounds for the others between them. The part left (more
+        // than 4096 tokens) takes the path below unchanged, so the overhang rule and the head see the same remainder.
+        uint32_t t3_start = uint32_t(matched);
+        if (prefill_segment_ > 0u && on_interleave && !solo) {
+            bool others = false;
+            for (uint32_t v = 0u; v < opts_.max_users; ++v)
+                if (v != u && slots_[v].active && !slots_[v].finished && !slots_[v].client_disconnected) others = true;
+            while (others && plen - t3_start > prefill_segment_ + 4096u) {
+                const auto ts = std::chrono::steady_clock::now();
+                int32_t unused = 0;
+                run_prefill_track3(s, t3_start, t3_start + prefill_segment_, false, unused);
+                t3_start += prefill_segment_;
+                const auto ti = std::chrono::steady_clock::now();
+                on_interleave(u);
+                const auto te = std::chrono::steady_clock::now();
+                std::printf("[serve] interleave: u=%u read %u..%u in %.1f ms, the others' rounds %.1f ms\n", u,
+                            t3_start - prefill_segment_, t3_start, std::chrono::duration<double, std::milli>(ti - ts).count(),
+                            std::chrono::duration<double, std::milli>(te - ti).count());
+                std::fflush(stdout);
+                others = false;
+                for (uint32_t v = 0u; v < opts_.max_users; ++v)
+                    if (v != u && slots_[v].active && !slots_[v].finished && !slots_[v].client_disconnected) others = true;
+            }
+        }
+        const uint32_t t3_len = plen - t3_start;
         // Zero-waste overhang routing: for long prompts (>4096) with a tiny <=96-tok overhang past a 4096 boundary
         // (e.g. 8,213 = 4096+4096+21 or 32,790 = 8x4096+22), run exact 4096 chunks in Track 3 and route the small
         // overhang directly through R_u=5 batch_mtp (44 ms vs 121-152 ms Track 3 tail chunk, + 0 extra switch before tok 1!).
-        const uint32_t overhang = (suffix_len > 4096u) ? (suffix_len % 4096u) : 0u;
+        const uint32_t overhang = (t3_len > 4096u) ? (t3_len % 4096u) : 0u;
         if (overhang > 0u && overhang <= 96u) {
             const uint32_t t3_end = plen - overhang;
-            run_prefill_track3(s, uint32_t(matched), t3_end, false, tok0);
+            run_prefill_track3(s, t3_start, t3_end, false, tok0);
             if (use_dec_only && overhang <= 8u) {
                 return; // Let Track 1 decode finish tiny <=8 tok tail directly!
             }
@@ -563,7 +590,7 @@ inline void UnifiedEngine::admit_request(uint32_t u, ParsedRequest &&req) {
             return;
         }
         if (s.req.sampler.is_greedy_exact() && !s.grammar.active()) {
-            run_prefill_track3(s, uint32_t(matched), plen, true, tok0);
+            run_prefill_track3(s, t3_start, plen, true, tok0);
             samp_.slot_sampler(u).observe(tok0);
             s.cur_tok = tok0;
             s.pending_prompt_save = pcache_.enabled();
@@ -574,7 +601,7 @@ inline void UnifiedEngine::admit_request(uint32_t u, ParsedRequest &&req) {
             return;
         }
         // Sampled (T>0 or penalties): Track 3 prefill [matched .. plen-1), then 1 iteration step for exact Top-32/LSE!
-        run_prefill_track3(s, uint32_t(matched), plen - 1u, false, tok0);
+        run_prefill_track3(s, t3_start, plen - 1u, false, tok0);
         return;
     }
 

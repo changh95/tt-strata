@@ -69,7 +69,8 @@ class Opts(ctypes.Structure):
                 ("expert_profile_path", ctypes.c_char_p),
                 ("users", ctypes.c_uint32), ("prefix_slots", ctypes.c_int32),                 # API version 2 (Q-L C1)
                 ("prefix_ram_mib", ctypes.c_uint32), ("prefix_spill_min", ctypes.c_uint32),   # API version 3 (Q-L C2-1)
-                ("prefix_ssd_mib", ctypes.c_uint32), ("prefix_ssd_dir", ctypes.c_char_p)]     # API version 3 (Q-L C2-2)
+                ("prefix_ssd_mib", ctypes.c_uint32), ("prefix_ssd_dir", ctypes.c_char_p),     # API version 3 (Q-L C2-2)
+                ("prefill_segment", ctypes.c_uint32), ("interleave_rounds", ctypes.c_uint32)] # API version 3 (Q-L C3)
 
 
 class PrefixStats(ctypes.Structure):                                                      # API version 3 (Q-L C2-1)
@@ -264,7 +265,7 @@ class CApi:
              decode_precision: int = 0, expert_budget_pct: int = 0, expert_spares: int = 0,
              adapt_every: int = 0, adapt_swaps: int = 0, expert_profile_path: str | None = None,
              users: int = 1, prefix_slots: int = 0, prefix_ram_mib: int = 0, prefix_spill_min: int = 0,
-             prefix_ssd_mib: int = 0, prefix_ssd_dir: str | None = None) -> int:
+             prefix_ssd_mib: int = 0, prefix_ssd_dir: str | None = None, prefill_segment: int = 0, interleave_rounds: int = 0) -> int:
         if self.api < 2 and (users > 1 or prefix_slots != 0):
             raise LabError(f"{self.path}: C API version {self.api} has one user slot and no prefix cache (users {users}, prefix slots "
                            f"{prefix_slots} need version 2)")
@@ -273,7 +274,8 @@ class CApi:
         prof = expert_profile_path.encode() if expert_profile_path else None
         opts = Opts(ctypes.sizeof(Opts), context, mtp_k, router_fmt, shexp_fmt, decode_precision,
                     expert_budget_pct, expert_spares, adapt_every, adapt_swaps, prof, users, prefix_slots,
-                    prefix_ram_mib, prefix_spill_min, prefix_ssd_mib, prefix_ssd_dir.encode() if prefix_ssd_dir else None)
+                    prefix_ram_mib, prefix_spill_min, prefix_ssd_mib, prefix_ssd_dir.encode() if prefix_ssd_dir else None,
+                    prefill_segment, interleave_rounds)
         if self.api < 3:                                  # an older library reads the struct up to its own size
             opts.struct_size = Opts.prefix_ram_mib.offset
         h = ctypes.c_void_p()
@@ -519,6 +521,13 @@ class LabBackend:
         if self.prefix_ssd_mib and not self.prefix_ssd_dir:
             import paths
             self.prefix_ssd_dir = str(paths.DATA / "prefix-cache")
+        # Q-L C3: with other users decoding, read a long prompt in segments with decode rounds for them in between (0 = off)
+        self.prefill_segment = int(getattr(ns, "lab_prefill_segment", None) or 0)
+        self.interleave_rounds = int(getattr(ns, "lab_interleave_rounds", None) or 0)
+        if self.prefill_segment < 0 or self.interleave_rounds < 0:
+            raise ValueError("--lab-prefill-segment and --lab-interleave-rounds are >= 0")
+        if self.prefill_segment and self.prefill_segment < 4096:
+            raise ValueError("--lab-prefill-segment is 0 (off) or at least 4096 (a multiple of the 4096-token chunk)")
         self.session_min_free_mib = int(getattr(ns, "session_min_free_mib", None) if getattr(ns, "session_min_free_mib", None) is not None
                                         else SESSION_MIN_FREE_MIB)
         self.prefix_on = False
@@ -549,6 +558,8 @@ class LabBackend:
         if self.prefix_ssd_mib:
             Path(self.prefix_ssd_dir).mkdir(parents=True, exist_ok=True)
             c1.update(prefix_ssd_mib=self.prefix_ssd_mib, prefix_ssd_dir=self.prefix_ssd_dir)
+        if self.prefill_segment:
+            c1.update(prefill_segment=self.prefill_segment, interleave_rounds=self.interleave_rounds)
         box: dict = {}
         aborted = threading.Event()
 
@@ -611,6 +622,7 @@ class LabBackend:
                  "prefix_mib": str(info.get("prefix_mib", 0)), "wt_slots_mib": str(info.get("wt_slots_mib", 0)),
                  "prefix_ram_mib": str(self.prefix_ram_mib if self.prefix_on else 0),
                  "prefix_ssd_mib": str(self.prefix_ssd_mib if self.prefix_on else 0),
+                 "prefill_segment": str(self.prefill_segment), "interleave_rounds": str(self.interleave_rounds or (2 if self.prefill_segment else 0)),
                  "lab_router_fmt": "bf16" if self.router_fmt else "bfp8", "lab_shexp_fmt": "bfp8" if self.shexp_fmt else "bfp4",
                  "lab_decode_fidelity": "hifi2" if self.decode_precision & DEC_HIFI2 else "lofi"}
         ts_fn = getattr(self.api, "tier_stats", None)

@@ -83,6 +83,9 @@ typedef struct strata_lab_opts {
     // Q-L C2-2 (API version 3): entries the RAM tier lets go (or that never fit it) as files on SSD
     uint32_t prefix_ssd_mib;    // 0 = off; the SSD tier's bound in MiB (needs prefix_ram_mib)
     const char *prefix_ssd_dir; // an existing directory; its *.q38pfx files are removed at open
+    // Q-L C3 (API version 3): while other users decode, a long prompt is read in segments with decode rounds for them in between
+    uint32_t prefill_segment;   // 0 = off (one read, the others wait); else tokens a segment (rounded down to a 4096 multiple)
+    uint32_t interleave_rounds; // 0 = 2; decode rounds for the others between two segments
 } strata_lab_opts;
 
 #define STRATA_LAB_DEC_HIFI2 4u
