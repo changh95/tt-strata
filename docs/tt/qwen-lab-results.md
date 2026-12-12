@@ -277,3 +277,42 @@ fillers left P in GDDR6 at 32K and 127K (exact, but restored from GDDR6); queue2
 - Store to SSD: a 4K entry (237 MiB) in about 75 ms, an 8K entry in about 110 ms.
 - Read back: 3.94 GiB in 1.93 s (2.0 GB/s, single-threaded through one staging buffer; NVMe reads 5.4 GB/s by dd). Parallel reads
   per chip blob would bring it near 0.8 s.
+
+**C2-3: SAVE / RESTORE session files (code 5c51598c, 393dc945, bb07bb4d; queue299-300, `probes/p1/ql/c23*`).**
+- **What a session file holds.** Two entries:
+  - the longest prefix-cache entry that is a prefix of the last request's prompt plus the tokens its client got (the conversation's
+    end state);
+  - the entry at the end of that request's prompt (the turn checkpoint), when it differs.
+- **How SAVE writes it.** The prefix-file format, to `path.tmp-<pid>`, fdatasync, rename, folder fsync. It refuses (`SERR storage`)
+  below the file plus `--session-min-free-mib` (default 4096).
+- **How RESTORE loads it.** RESTORE puts the entries into the GDDR6 prefix cache, so the next turn that continues the conversation
+  restores it.
+- **Answers.** `SAVED|RESTORED <tokens> <bytes> <ms>`, or `SERR <invalid|storage|io> <published> <why>`, or FATAL when the device state
+  is unknown. One-user engines only, as the server sends them.
+
+| gate | result |
+| --- | --- |
+| SAVE in one process, RESTORE in a fresh one (queue300) | the continuation P + reply + S is equal token for token, with equal reuse, at 4,096 / 32,768 / 126,976 |
+| the server's slot API across engine restarts (queue299, session_e2e) | turn 1 (8,574-token prompt) then `/slots/0?action=save` (785 MB, 0.78 s); a new server restores (0.40 s) and turn 2 reuses all 8,606 tokens (0.22 s against 0.75 s on a fresh server without the restore, same answer) |
+
+**Session sizes and times, four chips:**
+
+| conversation | file | save | restore |
+| --- | ---: | ---: | ---: |
+| 4K | 249 MB | 0.27 s | 0.14 s |
+| 32K | 2.31 GB | 2.30 s | 1.17 s |
+| 127K | 4.13 GB | 4.08 s | 2.08 s |
+
+In multi-user mode the server answers 501 to the slot API, its own rule, so the serving default (4 users) does not use session files.
+queue299's SAVE refused at 4K and 127K: when the end state and the turn checkpoint were the same entry, the export skipped both
+(fixed in bb07bb4d).
+
+**C2 in short.** A long conversation is no longer read again once it leaves GDDR6. First token at 126,976 tokens:
+
+| restored from | first token |
+| --- | ---: |
+| GDDR6 | 0.19 s |
+| RAM | 0.47 s |
+| SSD | 2.43 s |
+| a session file (2.1 s restore, then the turn) | about 2.3 s |
+| cold | 11.7 s |

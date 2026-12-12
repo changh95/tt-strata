@@ -1111,3 +1111,11 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
 - queue298 (`ql/c22/`): with the RAM tier at 1 MiB every entry went straight to SSD; restores from SSD exact at 4,096 / 8,192 / 32,768
   / 126,976 (R2 == cold, reused == P), first token at 126,976 from SSD 2.43 s (cold 11.68 s); 0 files left after the engine quit.
   Details: `docs/tt/qwen-lab-results.md` section 8. Next: C2-3 (SAVE/RESTORE session files).
+
+## 2026-12-12: C2-3 PASS (queue299-300): SAVE / RESTORE session files; C2 done
+- Code `5c51598c`, `393dc945` (a session file holds the end state and the turn checkpoint), `bb07bb4d` (export fix).
+- queue299 (`ql/c23/`): the server's slot API across engine restarts PASS (save 785 MB / 0.78 s, restore 0.40 s, turn 2 reused all
+  8,606 tokens); SAVE refused at 4K / 127K (export bug). queue300 (`ql/c23b/`): SAVE in one process, RESTORE in a fresh one, the
+  continuation equal token for token with equal reuse at 4,096 / 32,768 / 126,976 (127K: 4.13 GB, save 4.08 s, restore 2.08 s).
+- **C2 is done** (C2-0..C2-3 and the regression gate of queue295; 0 AER over queue294-300). Details: `docs/tt/qwen-lab-results.md`
+  section 8. Open: whether the serving default turns the RAM / SSD tiers on (owner), and C3 (decode between a long prompt's chunks).
