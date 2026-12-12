@@ -29,3 +29,18 @@ def test_a_run_on_the_fake_engine(tmp_path):
     doc = json.loads(out.read_text())
     assert r.returncode == 0, (r.stdout, r.stderr, doc)
     assert doc["stall_s"] is not None and doc["long_first_token_s"] is not None and len(doc["decoders"]) == 2
+
+
+def test_a_solo_run_with_a_then_suffix(tmp_path):
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(json.dumps({"exe": str(ENGINE), "args": ["--backend", "fake", "--fake-token-ms", "2"], "cwd": str(ROOT)}))
+    recs = tmp_path / "recs.jsonl"
+    with open(recs, "w") as f:
+        for k in range(3):
+            f.write(json.dumps({"prompt": f"p{k}", "prompt_token_ids": [100 + k + i for i in range(20)]}) + "\n")
+    out = tmp_path / "stall.json"
+    r = subprocess.run([sys.executable, str(TOOL), "--config", str(cfg), "--out", str(out), "--users", "2", "--decoders", "0",
+                        "--long", "300", "--then-suffix", "40", "--prompts", str(recs)], capture_output=True, text=True, timeout=120)
+    doc = json.loads(out.read_text())
+    assert r.returncode == 0, (r.stdout, r.stderr, doc)
+    assert doc["stall_s"] == 0.0 and doc["long_tokens"] and doc["then"]["tokens"]
