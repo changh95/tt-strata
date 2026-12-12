@@ -817,8 +817,10 @@ int strata_lab_step(strata_lab *e, strata_lab_event_fn on_event, void *user, uin
                     for (uint32_t v = 0u; v < e->users; ++v)
                         if (e->sreq[v].used && e->sreq[v].pending_end != 0u) skip |= 1u << v;
                     for (uint32_t k = 0u; k < e->interleave_rounds; ++k) e->eng.step_others(skip);
+                    // a request that ends here ends now (its DONE and slot): the batch_mtp image is up, the read's state is in DRAM
+                    // (queue303: a stop deferred to the admission's end reached its client 3.9 s late)
                     for (uint32_t v = 0u; v < e->users; ++v)
-                        if (v != adm) harvest(e, v, emit, true);
+                        if (v != adm) harvest(e, v, emit, false);
                 };
             }
             try {
