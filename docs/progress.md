@@ -1119,3 +1119,13 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   continuation equal token for token with equal reuse at 4,096 / 32,768 / 126,976 (127K: 4.13 GB, save 4.08 s, restore 2.08 s).
 - **C2 is done** (C2-0..C2-3 and the regression gate of queue295; 0 AER over queue294-300). Details: `docs/tt/qwen-lab-results.md`
   section 8. Open: whether the serving default turns the RAM / SSD tiers on (owner), and C3 (decode between a long prompt's chunks).
+
+## 2026-12-13: serving default gains the RAM / SSD prefix tiers (owner); C3 next (owner)
+- **Owner decisions (2026-12-13):** turn the host-RAM tier (64 GiB) and the SSD tier (256 GiB, `$STRATA_DATA/prefix-cache`) on in the
+  4-user serving default after a smoke; next is C3 (decode rounds between a long prompt's chunks), under its own plan.
+- `probes/p1/pg-config.txt` now names `run-configs/t2-qwen-pack-lab-bm-mtp4-bf16rtr-bfp8sh-hifi2-p4-pfx-tiers.json` (library C2
+  bb07bb4d, a copy in `build/serve-c2-bb07bb4d`; `"parallel": 4`, prefix auto, `--lab-prefix-ram-mib 65536`, `--lab-prefix-ssd-mib
+  262144`); the previous config is in `pg-config.txt.pre-c2`.
+- **Smoke (queue301, `ql/c2s/`): PASS.** The Ethernet ring check, start-up replay 13/13, server_e2e serve, multi_e2e with 4 clients
+  (399 tok/s in total at 1K prompts, cancel isolation, 6 requests over 4 slots), both tiers reported at close (64 GiB / 256 GiB), the
+  graceful stop; no prefix file left behind.
