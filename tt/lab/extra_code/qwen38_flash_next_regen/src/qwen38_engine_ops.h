@@ -553,16 +553,19 @@ inline void UnifiedEngine::admit_request(uint32_t u, ParsedRequest &&req) {
             bool others = false;
             for (uint32_t v = 0u; v < opts_.max_users; ++v)
                 if (v != u && slots_[v].active && !slots_[v].finished && !slots_[v].client_disconnected) others = true;
-            while (others && plen - t3_start > prefill_segment_ + 4096u) {
+            // Full segments while more than a segment + 4096 is left, then 4096-token ones down to the last (4096, 8192] tokens,
+            // so no read between two of the others' rounds is longer than one segment (queue302: a 12,288-token tail at 127K).
+            while (others && plen - t3_start > 8192u) {
+                const uint32_t seg = (plen - t3_start > prefill_segment_ + 4096u) ? prefill_segment_ : 4096u;
                 const auto ts = std::chrono::steady_clock::now();
                 int32_t unused = 0;
-                run_prefill_track3(s, t3_start, t3_start + prefill_segment_, false, unused);
-                t3_start += prefill_segment_;
+                run_prefill_track3(s, t3_start, t3_start + seg, false, unused);
+                t3_start += seg;
                 const auto ti = std::chrono::steady_clock::now();
                 on_interleave(u);
                 const auto te = std::chrono::steady_clock::now();
                 std::printf("[serve] interleave: u=%u read %u..%u in %.1f ms, the others' rounds %.1f ms\n", u,
-                            t3_start - prefill_segment_, t3_start, std::chrono::duration<double, std::milli>(ti - ts).count(),
+                            t3_start - seg, t3_start, std::chrono::duration<double, std::milli>(ti - ts).count(),
                             std::chrono::duration<double, std::milli>(te - ti).count());
                 std::fflush(stdout);
                 others = false;
