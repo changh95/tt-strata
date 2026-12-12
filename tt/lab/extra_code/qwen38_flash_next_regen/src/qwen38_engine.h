@@ -329,8 +329,9 @@ class UnifiedEngine {
         }
         if (ia < 0) ia = pcache_.newest_entry();
         if (ia < 0) return out;
-        for (int i : {ia, ib}) {
-            if (i < 0 || (i == ib && ib == ia)) continue;
+        std::vector<int> picks{ia};          // the end state, then the turn checkpoint when it is another entry
+        if (ib >= 0 && ib != ia) picks.push_back(ib);
+        for (int i : picks) {
             const auto &e = pcache_.entry(size_t(i));
             PrefixHostTier::HEntry h{};
             h.tokens = e.tokens;
