@@ -81,6 +81,11 @@ extern "C" void erisc_main() {
     for (uint32_t c = 0u; c < 8u; ++c) {
         dram_coords[c] = cfg->dram_coords[c];
     }
+    // tt-strata Q-L U1-4 (tt-lab upstream ec2e623): NoC 1 is this core's alone (ERISC0 owns NoC 0). Command FIFOs off (NIU_CFG_0
+    // bit 16) and the request counters cleared, as the Tensix images do: then CMD_CTRL backpressures, and noc_idle() counts every
+    // command (with the FIFOs on, a queued command is not counted yet, and a trigger into a full FIFO is dropped).
+    PHYS_WR32(NOC1_BASE + 0x100u, PHYS_RD32(NOC1_BASE + 0x100u) & ~(1u << 16));
+    PHYS_WR32(NOC1_BASE + 0x060u, 0xFFFFu);
     // Self-zero RX0/RX1/FWD in local L1 SRAM (~0.09 ms on all 16 ERISC1s in parallel vs ~15 ms host UC BAR0!).
     auto *zp = (uint32_t *)TT_ETH_RX0_ADDR;
     for (uint32_t i = 0u; i < TT_ETH_RX_FWD_BYTES / 4u; i += 4u) {
