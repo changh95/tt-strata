@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 def rules(ctx):
+    # tt-strata Q-L U1-2 (tt-lab upstream 295d6b3): no floating-point contraction on the host. GNU modes let GCC fuse any multiply
+    # and add, and -march=x86-64-v3 has FMA, so host arithmetic depended on the compiler. Fused ops only where the source calls
+    # std::fma (requant's exponent choice, which keeps the .ttq bytes it always had).
     compile_opts = [
-        '-O3', '-std=gnu++20', '-I_out',
+        '-O3', '-std=gnu++20', '-ffp-contract=off', '-I_out',
         '-Wall', '-Wextra', '-Wpedantic', '-Wconversion', '-Wshadow', '-Werror', '-Wno-unused-parameter',
     ]
     if ctx.host.arch == 'x86_64':

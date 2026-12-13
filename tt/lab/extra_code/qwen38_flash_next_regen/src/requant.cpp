@@ -56,7 +56,9 @@ double bfp_section_error(const float *values, uint8_t exponent, uint32_t magnitu
         magnitude = std::min(magnitude, max_magnitude);
         const float unpacked = std::signbit(values[i]) ? -scale * float(magnitude) : scale * float(magnitude);
         const double delta = double(unpacked) - double(values[i]);
-        error += delta * delta;
+        // Fused on purpose: GCC contracted this to vfmadd231sd under -march=x86-64-v3 before the host was built with
+        // -ffp-contract=off (tt-strata Q-L U1-2), and the exponent choice must stay what made the existing .ttq files.
+        error = std::fma(delta, delta, error);
     }
     return error;
 }
