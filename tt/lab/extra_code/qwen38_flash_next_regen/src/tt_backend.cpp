@@ -2317,7 +2317,7 @@ struct Qb2EthRing {
     uint32_t channels[TT_QB2_CHIPS][2][TT_QB2_ETH_LINKS]{};
 };
 
-Qb2EthRing discover_qb2_eth_ring(TtSimApi &api, bool is_silicon) {
+Qb2EthRing discover_qb2_eth_ring_once(TtSimApi &api, bool is_silicon) {
     struct Link {
         uint32_t chip;
         uint32_t ch;
@@ -2353,7 +2353,7 @@ Qb2EthRing discover_qb2_eth_ring(TtSimApi &api, bool is_silicon) {
             }
         }
         if (!found) {
-            throw std::runtime_error("chip " + std::to_string(chip) + " has no up Ethernet port with active heartbeat");
+            throw Qb2EthNotReady("chip " + std::to_string(chip) + " has no up Ethernet port with active heartbeat");
         }
     }
 
@@ -2368,7 +2368,7 @@ Qb2EthRing discover_qb2_eth_ring(TtSimApi &api, bool is_silicon) {
             for (uint32_t peer = 0; peer < TT_QB2_CHIPS; ++peer) {
                 if (peer != chip && asics[peer] == remote_asic) {
                     if (!qb2_eth_heartbeat_beats(api, chip, ch, is_silicon)) {
-                        throw std::runtime_error("ETH heartbeat stalled on chip " + std::to_string(chip) + " ch " +
+                        throw Qb2EthNotReady("ETH heartbeat stalled on chip " + std::to_string(chip) + " ch " +
                                                  std::to_string(ch));
                     }
                     adj[chip][peer].push_back({chip, ch, peer, remote_ch});
@@ -2397,7 +2397,7 @@ Qb2EthRing discover_qb2_eth_ring(TtSimApi &api, bool is_silicon) {
     } while (std::next_permutation(perm.begin() + 1, perm.end()));
 
     if (!ok) {
-        throw std::runtime_error("4-chip QB2 2-link Ethernet ring not found");
+        throw Qb2EthNotReady("4-chip QB2 2-link Ethernet ring not found");
     }
 
     for (uint32_t r = 0; r < TT_QB2_CHIPS; ++r) {
@@ -2419,6 +2419,16 @@ Qb2EthRing discover_qb2_eth_ring(TtSimApi &api, bool is_silicon) {
         }
     }
     return ring;
+}
+
+Qb2EthRing discover_qb2_eth_ring(TtSimApi &api, bool is_silicon) {
+    constexpr uint32_t tries = 3u;
+    return retry_qb2_eth([&] { return discover_qb2_eth_ring_once(api, is_silicon); }, is_silicon ? tries : 1u,
+                         [&](uint32_t k, const Qb2EthNotReady &e) {
+                             std::fprintf(stderr, "[tt-lab] Ethernet ring discovery, try %u of %u: %s; again in 20 s\n", k, tries,
+                                          e.what());
+                             std::this_thread::sleep_for(std::chrono::seconds(20));
+                         });
 }
 
 void hold_qb2_erisc1s(TtSimApi &api, const Qb2EthRing &ring) {

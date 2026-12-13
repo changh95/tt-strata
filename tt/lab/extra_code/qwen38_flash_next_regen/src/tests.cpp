@@ -1181,6 +1181,47 @@ void test_paged_prefix_cache() {
 
 } // namespace
 
+// tt-strata Q-L U1-6: the Ethernet ring discovery retry (tt_backend.h retry_qb2_eth): transient failures are tried again up to
+// the bound, anything else is not.
+void test_qb2_eth_retry() {
+    const auto need = [](bool ok, const char *what) {
+        if (!ok) throw std::runtime_error(std::string("qb2 eth retry: ") + what);
+    };
+    uint32_t calls = 0u, waits = 0u;
+    const auto wait = [&](uint32_t k, const Qb2EthNotReady &) { need(k == waits + 1u, "wait order"); ++waits; };
+    const int v = retry_qb2_eth([&] {
+        if (++calls < 3u) throw Qb2EthNotReady("not yet");
+        return 7;
+    }, 3u, wait);
+    need(v == 7 && calls == 3u && waits == 2u, "third try succeeds after two waits");
+    calls = waits = 0u;
+    bool threw = false;
+    try {
+        (void)retry_qb2_eth([&]() -> int { ++calls; throw Qb2EthNotReady("never"); }, 3u, wait);
+    } catch (const Qb2EthNotReady &) {
+        threw = true;
+    }
+    need(threw && calls == 3u && waits == 2u, "gives up after the bound");
+    calls = waits = 0u;
+    threw = false;
+    try {
+        (void)retry_qb2_eth([&]() -> int { ++calls; throw std::runtime_error("fabric router"); }, 3u, wait);
+    } catch (const Qb2EthNotReady &) {
+    } catch (const std::runtime_error &) {
+        threw = true;
+    }
+    need(threw && calls == 1u && waits == 0u, "other errors are not retried");
+    calls = waits = 0u;
+    threw = false;
+    try {
+        (void)retry_qb2_eth([&]() -> int { ++calls; throw Qb2EthNotReady("sim"); }, 1u, wait);
+    } catch (const Qb2EthNotReady &) {
+        threw = true;
+    }
+    need(threw && calls == 1u && waits == 0u, "one try when the bound is 1 (simulator)");
+    std::printf("qb2 eth retry: pass\n");
+}
+
 int main() {
     try {
         test_float_formats();
@@ -1196,6 +1237,7 @@ int main() {
         test_qwen38_sampler_and_mask();
         test_qsa_topk_cert_logic();
         test_paged_prefix_cache();
+        test_qb2_eth_retry();
         q38ptier_test::run_all();
         q38gram_test::run_all_grammar_tests();
         q38slots_test::run_all();

@@ -5,6 +5,28 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
+
+// tt-strata Q-L U1-6: right after `tt-smi -r` the QB2's 2-link Ethernet ring may not be up yet (queue292 found no ring twice; a
+// later open found it). Discovery failures of that kind throw Qb2EthNotReady, and the silicon open tries again a bounded number of
+// times; anything else (e.g. a tt-metal fabric router still running) is not retried.
+struct Qb2EthNotReady : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+template <class Attempt, class Wait>
+auto retry_qb2_eth(Attempt &&attempt, uint32_t tries, Wait &&wait) -> decltype(attempt()) {
+    for (uint32_t k = 1u;; ++k) {
+        try {
+            return attempt();
+        } catch (const Qb2EthNotReady &e) {
+            if (k >= tries) {
+                throw;
+            }
+            wait(k, e);
+        }
+    }
+}
 
 enum class TtFirmwareBackend {
     sim,
