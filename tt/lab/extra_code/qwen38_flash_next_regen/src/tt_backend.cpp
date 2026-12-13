@@ -2439,12 +2439,13 @@ Qb2EthRing discover_qb2_eth_ring_once(TtSimApi &api, bool is_silicon) {
 }
 
 Qb2EthRing discover_qb2_eth_ring(TtSimApi &api, bool is_silicon) {
-    constexpr uint32_t tries = 3u;
+    // queue292: no ring about 15 s and 30 s after `tt-smi -r` ended; found after 60 s. Six tries 15 s apart cover 75 s.
+    constexpr uint32_t tries = 6u, wait_s = 15u;
     return retry_qb2_eth([&] { return discover_qb2_eth_ring_once(api, is_silicon); }, is_silicon ? tries : 1u,
                          [&](uint32_t k, const Qb2EthNotReady &e) {
-                             std::fprintf(stderr, "[tt-lab] Ethernet ring discovery, try %u of %u: %s; again in 20 s\n", k, tries,
-                                          e.what());
-                             std::this_thread::sleep_for(std::chrono::seconds(20));
+                             std::fprintf(stderr, "[tt-lab] Ethernet ring discovery, try %u of %u: %s; again in %u s\n", k, tries,
+                                          e.what(), wait_s);
+                             std::this_thread::sleep_for(std::chrono::seconds(wait_s));
                          });
 }
 
