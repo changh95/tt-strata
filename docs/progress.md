@@ -1141,3 +1141,18 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   11.52 s); the long prompt's first token unchanged (equal to a solo read, prompt-end snapshot exact) and 1.04x slower (2.66 / 12.02 s).
   0 AER over queue302-304, peak 59.1 C. Details: `docs/tt/qwen-lab-results.md` section 9.
 - **C3 is done.** Open (owner): whether the serving default turns it on (segment 8,192, 2 rounds).
+
+## 2026-12-13: serving default gains C3 (owner); smoke PASS (queue305); next: Q-L U (tt-lab upstream fixes), then DeepSeek
+- **Owner decisions (2026-12-13):**
+  - C3 goes on in the serving default after a smoke.
+  - Next: take tt-lab upstream's fixes (plan `strata-data/handoff/2026-12-13/u-plan.md`, approved in full: U1 correctness items and
+    U2 prefill speed items), then DeepSeek V4.1-Flash.
+- `probes/p1/pg-config.txt` names `run-configs/t2-qwen-pack-lab-bm-mtp4-bf16rtr-bfp8sh-hifi2-p4-pfx-tiers-c3.json`. That is the tiers
+  config plus `--lab-prefill-segment 8192 --lab-interleave-rounds 2`, library 6858326b in `build/serve-c3-6858326b`. The previous config
+  is in `pg-config.txt.pre-c3`.
+- **Smoke (queue305, `ql/c3s/`): PASS.**
+  - The Ethernet ring check passed, the start-up replay matched, and server_e2e serve passed.
+  - multi_e2e with 4 clients: 393 tok/s at 1K prompts; cancel and the 4-slot queue passed.
+  - Both tiers were reported.
+  - stall_check on the serving config at 126,976: largest gap 0.884 s, the first token equal to the solo read, P + 200 equal.
+  - 0 AER.

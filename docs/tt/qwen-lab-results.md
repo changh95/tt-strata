@@ -365,5 +365,13 @@ new prompt, every other user waits for the whole read (11.5 s at 126,976 tokens;
 - queue303 (f6c68d0a): users 1 and 2 had a 0.868 s gap. User 3 reached its stop id during the read, and its end was held to the
   admission's end: its client saw a 3.86 s gap (FAIL). 6858326b ends such a request at once.
 
-**Not yet in the serving default.** The serving config (4 users, prefix cache, RAM / SSD tiers) has `prefill_segment = 0`. Turning it
-on (segment 8,192, 2 rounds) is the owner's call.
+**In the serving default from 2026-12-13 (owner).** `probes/p1/pg-config.txt` names
+`run-configs/t2-qwen-pack-lab-bm-mtp4-bf16rtr-bfp8sh-hifi2-p4-pfx-tiers-c3.json`: the C2 tiers config plus `--lab-prefill-segment 8192
+--lab-interleave-rounds 2`, library 6858326b (a copy in `build/serve-c3-6858326b`). Smoke (queue305, `ql/c3s/`): PASS.
+- The Ethernet ring check passed, and the start-up replay matched before serving.
+- `server_e2e` serve passed.
+- `multi_e2e` with 4 clients: 393 tok/s in total at 1K prompts; cancel isolation and 6 requests over 4 slots passed.
+- Both tiers were reported (64 GiB / 256 GiB).
+- On the serving config, stall_check at 126,976: the largest gap was 0.884 s over 15 segments. The first token came after 12.16 s,
+  equal to the solo read, and P + 200 was equal, with reused == P.
+- 0 AER.
