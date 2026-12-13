@@ -403,7 +403,7 @@ static inline void gdn_prefetch_first(const DecLayerDesc &ld) {
             *(float *)dst_sq = sq;
         } else {
             pkt_f[16] = sq;
-            FENCE();
+            FENCE_L1();
             const uint32_t noc = (g_cfg.is_silicon && (cb & 1u)) ? NOC1_BASE : NOC0_BASE;
             noc_write_async_on(noc, g_cfg.helper_coords[owner_h], dst_o, pkt_out, 64u, 0u);
             post_sequenced_on(noc, g_cfg.helper_coords[owner_h], dst_sq, pkt_out + 64u, 4u,

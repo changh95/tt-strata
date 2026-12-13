@@ -365,7 +365,7 @@ static inline void pf_bfp4_setup_trisc_cfg(uint32_t x_l1, uint32_t n_grp8, uint3
             cfg(65u, (nb4 << 16) | 1u);
             set_base_cfg(L1Base::Unpack0, addr);
             (void)PHYS_RD32(TENSIX_CFG_BASE + uint32_t(L1Base::Unpack0) * 4u);
-            FENCE();
+            FENCE_L1();
             TTI_DMANOP;
             tensix_instruction(TT_OP_SETADCXX(1u, nd - 1u, 0u));
             TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 15u);
@@ -516,7 +516,7 @@ static inline void pf_bfp4_setup(uint32_t x_l1, uint32_t n_grp8, bool out_bf16, 
         TTI_SETC16(5u, 0u);
         set_base_cfg(L1Base::Unpack0, wt_l1);
         (void)PHYS_RD32(TENSIX_CFG_BASE + uint32_t(L1Base::Unpack0) * 4u);
-        FENCE();
+        FENCE_L1();
         TTI_DMANOP;
         tensix_instruction(TT_OP_SETADCXX(1u, n_dat - 1u, 0u));
         TTI_SETADCXY(1u, 0u, 0u, 0u, 0u, 15u);

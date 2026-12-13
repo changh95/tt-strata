@@ -263,7 +263,7 @@ ple_write_3slots(uint32_t s, const uint32_t my_sl[3], uint32_t hist_l1, uint32_t
             }
         }
     }
-    FENCE();
+    FENCE_L1();
 }
 
 // Run Layer 1 Batched PLE (`B` users x `R_u` consecutive tokens, `R <= 32`):
@@ -626,7 +626,7 @@ ple_write_3slots(uint32_t s, const uint32_t my_sl[3], uint32_t hist_l1, uint32_t
                                    5120u, ID_SYNC);
                     ple_gather_kv_1tok(s, lr, rc, k_slice, v_slice, val_strips, k1_bf16, v1_bf16);
                     noc_wait_id(NOC0_BASE, ID_SYNC);
-                    FENCE();
+                    FENCE_L1();
                     bm_ple_sfpu_update_1tok(pos0 + t, h1_f32, hist_l1, k1_bf16, v1_bf16, nk_l1, nq_l1, nc_l1, cw_l1,
                                             tmp_l1, hist_ck_infl);
                     if (hist_ck_infl) {

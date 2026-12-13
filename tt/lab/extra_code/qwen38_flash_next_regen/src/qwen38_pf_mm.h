@@ -24,7 +24,7 @@ static inline uint32_t trisc_issue(uint32_t idx, uint32_t cmd, uint32_t a0 = 0u,
     box.args[3] = a3;
     box.args[4] = a4;
     box.command = cmd;
-    FENCE();
+    FENCE_L1();
     const uint32_t seq = box.seq + 1u;
     box.seq = seq;
     FENCE();
@@ -255,7 +255,7 @@ static inline uint32_t pf_mm_a_dram_ch_off(const TtMmDesc &mm, uint32_t gm, uint
         volatile TtMmSyncWord &ready = s.is_a ? sync.a_ready : sync.w_ready;
         flag.value = ready_val;
         ready.value = ready_val;
-        FENCE();
+        FENCE_L1();
         const uint32_t ready_addr =
             TT_MM_SYNC_ADDR + (s.is_a ? offsetof(TtMmSync, a_ready) : offsetof(TtMmSync, w_ready));
         const uint32_t flag_addr = TT_MM_SYNC_ADDR +
@@ -471,7 +471,7 @@ static inline uint32_t pf_next_mm_seq() {
     for (uint32_t i = 0u; i < sizeof(TtMmDesc) / 4u; ++i) {
         dst_d[i] = src_d[i];
     }
-    FENCE();
+    FENCE_L1();
 
     if (need_trisc_setup) {
         uint32_t s[3];
@@ -539,7 +539,7 @@ static inline uint32_t pf_next_mm_seq() {
                     sync.a_free[mm.col].value = free_val;
                 } else {
                     sync.free_scratch[0].value = free_val;
-                    FENCE();
+                    FENCE_L1();
                     noc_write_async_on(NOC0_BASE, mm.a_sender,
                                        TT_MM_SYNC_ADDR + offsetof(TtMmSync, a_free) + mm.col * sizeof(TtMmSyncWord),
                                        TT_MM_SYNC_ADDR + offsetof(TtMmSync, free_scratch), 16u, ID_FREE, false, wr_vc);
@@ -548,7 +548,7 @@ static inline uint32_t pf_next_mm_seq() {
                     sync.w_free[mm.row].value = free_val;
                 } else {
                     sync.free_scratch[1].value = free_val;
-                    FENCE();
+                    FENCE_L1();
                     noc_write_async_on(NOC1_BASE, mm.w_sender,
                                        TT_MM_SYNC_ADDR + offsetof(TtMmSync, w_free) + mm.row * sizeof(TtMmSyncWord),
                                        TT_MM_SYNC_ADDR + offsetof(TtMmSync, free_scratch) + sizeof(TtMmSyncWord), 16u,

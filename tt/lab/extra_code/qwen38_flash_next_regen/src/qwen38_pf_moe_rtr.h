@@ -184,7 +184,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
         auto *hd = (uint32_t *)(TT_PF_L1_ARENA_ADDR + 0x045800u);
         const auto *hs = (const uint32_t *)tot_cnt;
         for (uint32_t i = 0u; i < 256u; ++i) hd[i] = hs[i];
-        FENCE();
+        FENCE_L1();
         noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[0], hist_dram_addr, TT_PF_L1_ARENA_ADDR + 0x045800u, 1024u,
                            ID_OUT_WR, true, 0u);
     }
@@ -334,7 +334,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
         }
         t = t_end;
     }
-    FENCE();
+    FENCE_L1();
 
     const uint32_t n_grp = (nw >= 8u) ? 8u : 1u;
     const uint32_t grp = (n_grp == 8u) ? (w & 7u) : 0u;
@@ -351,7 +351,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
         auto *hp_out = (uint32_t *)hist_l1;
         const auto *hp_in = (const uint32_t *)loc_hist;
         for (uint32_t i = 0u; i < 256u; ++i) hp_out[i] = hp_in[i];
-        FENCE();
+        FENCE_L1();
         if (t1 > t0) {
             const uint32_t r_bytes = (t1 - t0) * sizeof(PfTokRouteLite);
             if (g_cfg.is_root) {
@@ -384,7 +384,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
             }
             auto *dp = (uint32_t *)(g_cfg.is_root ? (grp_root_l1 + grp * 1024u) : hist_l1);
             for (uint32_t i = 0u; i < 256u; ++i) dp[i] = gsum32[i];
-            FENCE();
+            FENCE_L1();
             if (!g_cfg.is_root) {
                 noc_write_async_on(NOC0_BASE, g_cfg.root_noc0, grp_root_l1 + grp * 1024u, hist_l1, 1024u, ID_UNI, true, 0u);
                 noc_wait_id(NOC0_BASE, ID_UNI);
@@ -403,7 +403,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
             }
             auto *my_h = (uint32_t *)(root_gh_l1 + g_cfg.chip_idx * 1024u);
             for (uint32_t i = 0u; i < 256u; ++i) my_h[i] = csum32[i];
-            FENCE();
+            FENCE_L1();
             for (uint32_t ch = 0u; ch < 8u; ++ch) {
                 noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[ch], dram_base + g_cfg.chip_idx * ch_b,
                                    tok_rts_l1 + dst_off + ch * tok_ch_b, tok_ch_b, ID_OUT_WR, true, ch & 3u);
@@ -441,7 +441,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
         auto *hp_out = (uint32_t *)hist_l1;
         const auto *hp_in = (const uint32_t *)loc_hist;
         for (uint32_t i = 0u; i < 256u; ++i) hp_out[i] = hp_in[i];
-        FENCE();
+        FENCE_L1();
         if (t1 > t0) {
             const uint32_t r_bytes = (t1 - t0) * sizeof(PfTokRouteLite);
             if (g_cfg.is_root) {
@@ -473,7 +473,7 @@ static inline int32_t pf_bf16_sort_key(uint16_t b) {
         auto *dp = (uint32_t *)(g_cfg.is_root ? (root_gh_l1 + grp * 1024u) : hist_l1);
         for (uint32_t i = 0u; i < 256u; ++i)
             dp[i] = gsum32[i];
-        FENCE();
+        FENCE_L1();
         if (!g_cfg.is_root) {
             noc_write_async_on(NOC0_BASE, g_cfg.root_noc0, root_gh_l1 + grp * 1024u, hist_l1, 1024u, ID_UNI, true, 0u);
         }

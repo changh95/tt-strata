@@ -13,6 +13,25 @@
 
 #define FENCE() __asm__ volatile("fence rw, rw" ::: "memory")
 
+// tt-strata Q-L U1-1 (tt-lab upstream 837f531, FENCE_L1): FENCE retires once the L1 port has taken this core's earlier stores, not
+// once they are written; a load through the same port (any L1 word) whose result is used returns only after they are. FENCE_L1()
+// goes where the NoC, an Ethernet send, an unpacker, another core or the host reads next what this core just stored (the sites:
+// docs/tt/ttlab-upstream-2026-12.md, "Taken"). It calls one shared copy (jal t0; clobbers t0 and t1), so a site costs no more code
+// than FENCE() (the serving images have under 1.3 KB to spare).
+#if defined(__riscv)
+__asm__(".pushsection .text.q38_fence_l1,\"axG\",@progbits,q38_fence_l1,comdat\n"
+        ".globl q38_fence_l1\n"
+        ".type q38_fence_l1, @function\n"
+        "q38_fence_l1:\n"
+        "    fence rw, rw\n"
+        "    lw t1, 0(zero)\n"
+        "    addi zero, t1, 0\n"
+        "    jr t0\n"
+        ".size q38_fence_l1, . - q38_fence_l1\n"
+        ".popsection\n");
+#define FENCE_L1() __asm__ volatile("jal t0, q38_fence_l1" ::: "t0", "t1", "memory")
+#endif
+
 #define NOC0_BASE 0xFFB20000u
 #define NOC_OVERLAY_BASE 0xFFB40000u
 #define TENSIX_REGFILE_BASE 0xFFE00000u

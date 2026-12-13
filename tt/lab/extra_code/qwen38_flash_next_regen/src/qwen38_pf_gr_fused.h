@@ -38,7 +38,7 @@ inline uint32_t g_gr_act_seq = 1u;
     auto *dst_d = (volatile uint32_t *)TT_MM_DESC_ADDR;
     const auto *src_d = (const uint32_t *)&mm;
     for (uint32_t i = 0u; i < sizeof(TtMmDesc) / 4u; ++i) dst_d[i] = src_d[i];
-    FENCE();
+    FENCE_L1();
     if (!g_trisc_running) pf_trisc_hw_init_and_start();
     uint32_t s[3];
     if (need_setup) {
@@ -57,7 +57,7 @@ inline uint32_t g_gr_act_seq = 1u;
     sync.a_ready.value = mm_tag(seq, 1u);
     sync.w_ready.value = mm_tag(seq, 1u);
     sync.stages_free.value = mm_tag(seq, 1u);
-    FENCE();
+    FENCE_L1();
     const uint32_t si = trisc_issue(0u, 3u);
     trisc_wait(0u, si);
     for (uint32_t t = 0u; t < 3u; ++t) s[t] = trisc_issue(t, TT_MM_TRISC_RUN, seq, 0u, 1u, 0u);
@@ -68,7 +68,7 @@ inline uint32_t g_gr_act_seq = 1u;
 
 static inline void pf_gr_mcast_group(uint32_t src_l1, uint32_t dst_l1, uint32_t bytes, uint32_t flag_src,
                                      uint32_t flag_dst) {
-    FENCE();
+    FENCE_L1();
     noc_mcast_setup(NOC0_BASE, g_cfg.cast_reserve);
     for (uint32_t r = 0u; r < 2u; ++r) {
         if (!g_cfg.gr_rect[r]) continue;
@@ -138,7 +138,7 @@ static inline void pf_gr_mcast_group(uint32_t src_l1, uint32_t dst_l1, uint32_t 
                     for (uint32_t r4 = 0u; r4 < 4u; ++r4) hcf[(fc * 4u + r4) * 16u + l] = wv;
                 }
         }
-        FENCE();
+        FENCE_L1();
     };
     if (n_tasks > 0u) {
         if (grid_120) build_hc4_all(g_id);
@@ -165,7 +165,7 @@ static inline void pf_gr_mcast_group(uint32_t src_l1, uint32_t dst_l1, uint32_t 
                 cp[r] = sp[r * 16u]; cp[r + 1u] = sp[(r + 1u) * 16u];
                 cp[r + 2u] = sp[(r + 2u) * 16u]; cp[r + 3u] = sp[(r + 3u) * 16u];
             }
-            FENCE();
+            FENCE_L1();
             const uint32_t oid = lgm * 4u + s, own_w = oid % nw, slot = oid / nw;
             const uint32_t dl1 = ss_inbox + (slot * 40u + gn) * 256u;
             if (own_w == w) {
@@ -200,7 +200,7 @@ static inline void pf_gr_mcast_group(uint32_t src_l1, uint32_t dst_l1, uint32_t 
                 row[4] = pk; row[5] = pk; row[6] = pk; row[7] = pk;
             }
         }
-        FENCE();
+        FENCE_L1();
     };
     auto issue_hr4 = [&](uint32_t step_i, uint32_t id) {
         uint32_t li, gi, gn; task_coord(step_i, li, gi, gn);
@@ -285,7 +285,7 @@ static inline void pf_gr_mcast_group(uint32_t src_l1, uint32_t dst_l1, uint32_t 
         auto *ob = (uint16_t *)(ss_out + 4096u + 256u);
         for (uint32_t r = 0u; r < 64u; ++r)
             ob[r] = q38_f32_to_bf16(q38_rsqrtf(oir[r] * (1.0f / float(TT_Q38_DIM)) + 1e-6f));
-        FENCE();
+        FENCE_L1();
         if (g_cfg.is_root) {
             auto *dp = (uint32_t *)(inv_all + oid * 128u);
             const auto *sp = (const uint32_t *)ob;
@@ -316,7 +316,7 @@ static inline void pf_gr_mcast_group(uint32_t src_l1, uint32_t dst_l1, uint32_t 
                     row[4] = pk; row[5] = pk; row[6] = pk; row[7] = pk;
                 }
             }
-            FENCE();
+            FENCE_L1();
         };
         auto p2_li = [&](uint32_t step) -> uint32_t {
             return grid_120 ? ((step + g_id) % n_lgm) : step;
@@ -405,12 +405,12 @@ static inline void pf_gr_mcast_group(uint32_t src_l1, uint32_t dst_l1, uint32_t 
             pf_gr_mcast_group(act_l1, act_l1, mid * 5u * 8192u, 0u, 0u);
             noc_wait_id(NOC0_BASE, 1u);
             *(volatile uint32_t *)act_flag_src = aseq;
-            FENCE();
+            FENCE_L1();
             pf_gr_mcast_group(act_l1 + mid * 5u * 8192u, act_l1 + mid * 5u * 8192u,
                               (n_lgm - mid) * 5u * 8192u, act_flag_src, act_flag_dst);
         } else {
             *(volatile uint32_t *)act_flag_src = aseq;
-            FENCE();
+            FENCE_L1();
             pf_gr_mcast_group(act_l1, act_l1, n_lgm * 5u * 8192u, act_flag_src, act_flag_dst);
         }
     }
@@ -469,7 +469,7 @@ static inline void pf_gr_mcast_group(uint32_t src_l1, uint32_t dst_l1, uint32_t 
                         auto *dp = (uint32_t *)(cur_out + (out_bfp8 ? (256u + fc * 1024u + vr * 16u) : (fc * 2048u + vr * 32u)));
                         for (uint32_t u = 0u; u < (64u - vr) * (out_bfp8 ? 4u : 8u); ++u) dp[u] = 0u;
                     }
-                    FENCE();
+                    FENCE_L1();
                 }
                 noc_write_chunked_on(sl ? NOC1_BASE : NOC0_BASE,
                                      sl ? g_cfg.dram_noc1[lch] : g_cfg.dram_noc0[lch],

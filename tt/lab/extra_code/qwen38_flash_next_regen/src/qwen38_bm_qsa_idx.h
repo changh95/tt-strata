@@ -416,7 +416,7 @@ bm_qsa_radix_decide_from_hist_os(uint32_t pass, uint32_t step_b, uint32_t bins, 
         for (uint32_t t = 0u; t < R_u; ++t)
             if (msg[t].done != 0u)
                 md[t] = msg[t];
-        FENCE();
+        FENCE_L1();
     }
 
     for (uint32_t pass = 0u; pass < 9u; ++pass) {
@@ -469,7 +469,7 @@ bm_qsa_radix_decide_from_hist_os(uint32_t pass, uint32_t step_b, uint32_t bins, 
         auto *md = (BmIdxRadix *)msg_l1;
         for (uint32_t t = 0u; t < R_u; ++t)
             md[t] = msg[t];
-        FENCE();
+        FENCE_L1();
         mcast_all_src_dst(msg_l1, msg_l1, R_u * sizeof(BmIdxRadix));
         round_release(r_bcast);
         if (all_done)
@@ -741,7 +741,7 @@ bm_qsa_radix_decide_from_hist_os(uint32_t pass, uint32_t step_b, uint32_t bins, 
         dp[4u + w + 2u] = acc[w + 2u];
         dp[4u + w + 3u] = acc[w + 3u];
     }
-    FENCE();
+    FENCE_L1();
 }
 
 // Direct 1-token channel concatenation on sub==t (5-token parallel across 40 cores -> ~2 us!).
@@ -788,7 +788,7 @@ bm_qsa_radix_decide_from_hist_os(uint32_t pass, uint32_t step_b, uint32_t bins, 
         out_n += c_eq;
     }
     *(uint32_t *)tx_out = c_gt | (c_eq << 16);
-    FENCE();
+    FENCE_L1();
     return (16u + out_n * 2u + 15u) & ~15u;
 }
 
@@ -850,7 +850,7 @@ bm_qsa_radix_decide_from_hist_os(uint32_t pass, uint32_t step_b, uint32_t bins, 
             sp[4u + w + 3u] = hw_out[t][w + 3u];
         }
     }
-    FENCE();
+    FENCE_L1();
 }
 
 // Shared direct-emit 1-token packet builder (returns aligned byte length; writes hdr+gt+eq to `t_pkt`).
@@ -867,7 +867,7 @@ bm_qsa_radix_decide_from_hist_os(uint32_t pass, uint32_t step_b, uint32_t bins, 
     *(uint32_t *)t_pkt = n_gt | (n_eq << 16);
     if (n_eq > 0u)
         bm_copy_u16_4x(dp + n_gt, eq_buf, n_eq);
-    FENCE();
+    FENCE_L1();
     return (16u + (n_gt + n_eq) * 2u + 15u) & ~15u;
 }
 
@@ -938,7 +938,7 @@ bm_qsa_radix_decide_from_hist_os(uint32_t pass, uint32_t step_b, uint32_t bins, 
                             pass, tx_out, ch_rx, r_cnt, nc[sub], 64u, m_prefix, m_need, m_above, msg[sub]);
                         const uint32_t m_tx = TT_BM_L1_W_PREFETCH_ADDR + 0x2400u;
                         *(BmIdxRadix *)m_tx = m_next;
-                        FENCE();
+                        FENCE_L1();
                         round_contribute(m_tx, msg_l1 + sub * sizeof(BmIdxRadix), sizeof(BmIdxRadix), sub, r_cnt);
                     }
                 } else if (ch == 0u) {
@@ -1004,7 +1004,7 @@ bm_qsa_radix_decide_from_hist_os(uint32_t pass, uint32_t step_b, uint32_t bins, 
                 if (ch == 0u) {
                     const uint32_t final_l1 = TT_BM_L1_W_PREFETCH_ADDR + 0x3000u; // 1024 B (< 0x4800 gt_buf!)
                     bm_qsa_direct_tok_master_o2(tx_out, ch_recv, r_emit, nc[sub], msg[sub], (uint16_t *)final_l1);
-                    FENCE();
+                    FENCE_L1();
                     const uint32_t dst_base =
                         direct_tok ? (TT_BM_L1_SUB_BUF_ADDR + kQsaSubMetaOff + uint32_t(offsetof(BmQsaUserMeta, entries)))
                                    : (TT_BM_L1_LEAD_EXTRA_ADDR + 0x20400u);
@@ -1039,7 +1039,7 @@ bm_qsa_radix_decide_from_hist_os(uint32_t pass, uint32_t step_b, uint32_t bins, 
             off += (n_gt + n_eq) * 2u;
         }
         const uint32_t my_bytes = (off + 15u) & ~15u;
-        FENCE();
+        FENCE_L1();
         round_contribute(stg_pkt, root_stage + h * emit_slot_str, my_bytes, h, r_emit);
         wait_round(r_emit + 1u);
     }

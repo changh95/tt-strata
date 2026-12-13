@@ -500,6 +500,7 @@ bm_qsa_attn_and_merge(const BmLayerDesc &ld, const BmCmd &cmd, bool use_bfp4, ui
                         wait_ready(j0);
                         const uint32_t cur0 = raw_batch + j0 * blk_bytes;
                         bm_qsa_unpack_bfp4_pair(cur0, half_bytes, kv_f32);
+                        FENCE_L1(); // tt-strata Q-L U1-1: the unpacker reads what the core just dequantized.
                         bm_qsa_sfpu_blk_6h(kv_f32, kv_f32 + 4096u, red_l1, 4u, false, mh[u][t], lh[u][t]);
                     } else {
                         const uint32_t chunk = (nt_j - k < 8u) ? (nt_j - k) : 8u;
@@ -566,7 +567,7 @@ bm_qsa_attn_and_merge(const BmLayerDesc &ld, const BmCmd &cmd, bool use_bfp4, ui
             }
         }
     }
-    FENCE();
+    FENCE_L1();
 
     // Overlap o_proj first half-strip prefetch with merge (AFTER KV reads finish -> zero KV head-of-line stall!).
     if (h < out_tasks) {

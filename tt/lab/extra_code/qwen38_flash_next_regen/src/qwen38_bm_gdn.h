@@ -156,13 +156,13 @@ gdn_root_lead(const BmLayerDesc &ld, uint32_t rows, uint32_t B, bool row1, uint3
                 hn[32u + l] = s3;
             }
             if (!use_l1_conv) {
-                FENCE();
+                FENCE_L1();
                 noc_write_async_on(wr_noc, g_cfg.dram_coord[s & 7u],
                                    ld.aux_state_addr + uslot * ld.aux_slot_stride + (s >> 3) * 192u,
                                    seq_slot_base + 2048u + u * 192u, 192u, 6u + c_slot);
             }
         }
-        FENCE();
+        FENCE_L1();
         gdn_sfpu_conv4_silu_4rows(tap_base, tap_base + 256u, tap_base + 512u, tap_base + 768u, 40u + ug * 4u);
     }
     sfpu_pack_blocks(40u, n_ugrp, out_l1);
@@ -246,7 +246,7 @@ gdn_root_lead(const BmLayerDesc &ld, uint32_t rows, uint32_t B, bool row1, uint3
                 auto *op = (uint16_t *)out_l1;
                 for (uint32_t i = 0u; i < 16u; ++i)
                     op[i] = q38_f32_to_bf16(p0[i] + p1[i]);
-                FENCE();
+                FENCE_L1();
             }
             const uint32_t noc = (g_cfg.is_silicon && (blk & 1u)) ? NOC1_BASE : NOC0_BASE;
             for (uint32_t g = 0u; g + 1u < ng; ++g) {
@@ -372,7 +372,7 @@ gdn_helper_proj_conv(const BmLayerDesc &ld, const BmCmd &cmd, uint32_t rows, uin
                 wu[128u + l] = wu[144u + l] = wu[160u + l] = wu[176u + l] = w2;
                 wu[192u + l] = wu[208u + l] = wu[224u + l] = wu[240u + l] = w3;
             }
-            FENCE();
+            FENCE_L1();
             sfpu_unpack_f32(w_dup_l1, 4u, 24u);
             wait_tensix(WAIT_UNPACK0);
 
@@ -396,7 +396,7 @@ gdn_helper_proj_conv(const BmLayerDesc &ld, const BmCmd &cmd, uint32_t rows, uin
                         for (uint32_t l = 0u; l < 16u; ++l)
                             dst_row[l] = uint32_t(qkv[l]) << 16;
                     }
-                    FENCE();
+                    FENCE_L1();
                     gdn_sfpu_conv4_silu_4rows(seq_u, seq_u + 64u, seq_u + 128u, seq_u + 192u, 40u + u * u_blks * 4u);
                     if (R_u > 4u) {
                         gdn_sfpu_conv4_silu_4rows(seq_u + 256u, seq_u + 320u, seq_u + 384u, seq_u + 448u,
@@ -436,7 +436,7 @@ gdn_helper_proj_conv(const BmLayerDesc &ld, const BmCmd &cmd, uint32_t rows, uin
                     }
                 }
             }
-            FENCE();
+            FENCE_L1();
             round_contribute(out_l1, TT_BM_L1_SUB_BUF_ADDR + s * (rows * 32u), rows * 32u, s, r_proj);
             if (!use_l1_conv && i + 2u < conv_cnt) {
                 const uint32_t sn = my_strips[i + 2u];
@@ -578,7 +578,7 @@ gdn_helper_proj_conv(const BmLayerDesc &ld, const BmCmd &cmd, uint32_t rows, uin
             }
             gdn_gather_128_bf16(32u + qkh * 8u, r, rows, kq_buf);
             gdn_gather_128_bf16(qkh * 8u, r, rows, kq_buf + 256u);
-            FENCE();
+            FENCE_L1();
             if (slot >= nh) {
                 noc_wait_wr_sent(NOC0_BASE, 0u);
                 if (g_cfg.is_silicon)
@@ -602,7 +602,7 @@ gdn_helper_proj_conv(const BmLayerDesc &ld, const BmCmd &cmd, uint32_t rows, uin
             ab[j * 2u + 0u] = q38_expm1f(-q38_expf(a_log[vh]) * q38_softplus(q38_bf16_to_f32(a_st[vh]) + dt_bias[vh]));
             ab[j * 2u + 1u] = q38_sigmoid(q38_bf16_to_f32(b_st[vh]));
         }
-        FENCE();
+        FENCE_L1();
         post_sequenced_on(noc, g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + kGdnAbOff + job * 32u, ab_out, 32u,
                           TT_BM_L1_ROUND_SEQ_ADDR + slot * 16u, r_qk);
     }
@@ -655,7 +655,7 @@ gdn_write_replay_pkt_os(uint32_t wr_noc, uint32_t cb, uint32_t ck1_addr, uint32_
         rp->am1[t] = am1[t];
         rp->beta[t] = beta[t];
     }
-    FENCE();
+    FENCE_L1();
     noc_write_1_on(wr_noc, g_cfg.dram_coord[cb], ck1_addr, rp_l1, sizeof(GdnReplayPkt), 9u);
 }
 
@@ -680,7 +680,7 @@ gdn_run_owned_head_os(uint32_t u, uint32_t vh, uint32_t h, uint32_t nh, uint32_t
         }
         for (uint32_t t = 0u; t < R_u; ++t)
             gdn_gather_128_bf16(160u + vh * 8u, u * R_u + t, rows, z_tmp + t * 256u);
-        FENCE();
+        FENCE_L1();
         sfpu_unpack_bf16_to_dst(z_tmp, R_u * 128u, 40u);
         z_pre = true;
     }
@@ -911,7 +911,7 @@ gdn_run_owned_head_os(uint32_t u, uint32_t vh, uint32_t h, uint32_t nh, uint32_t
                     am_dst[t] = am1[t];
                     bt_dst[t] = beta[t];
                 }
-                FENCE();
+                FENCE_L1();
                 noc_write_1_on(wr_noc, g_cfg.dram_coord[cb], ck1_addr + 2048u, meta_l1, 160u, rid_k);
             }
             ++ck_step;
@@ -964,7 +964,7 @@ gdn_run_owned_head_os(uint32_t u, uint32_t vh, uint32_t h, uint32_t nh, uint32_t
             auto *sf = (float *)(pkt_l1 + R_u * 64u);
             for (uint32_t t = 0u; t < R_u; ++t)
                 sf[t] = sq_all[t];
-            FENCE();
+            FENCE_L1();
             for (uint32_t t = 0u; t < R_u; ++t) {
                 noc_write_1_on(noc, g_cfg.helper_coords[oh], head_o_base + lslot * ho_stride + t * 512u + cb * 64u,
                                pkt_l1 + t * 64u, 64u, 0u);

@@ -311,7 +311,7 @@ static inline void pf_qsa_fused_kv_tr_setup(bool record_replay = true) {
                 qwf[(f * 4u + 3u) * 16u + l] = v;
             }
         }
-        FENCE();
+        FENCE_L1();
     }
     pf_vec_setup(false);
     pf_vec_unpack_f32(qw_l1, 16u, 320u); // Dst[320..383] = 1+qn_w (persists across ALL Q-blocks!)
@@ -349,7 +349,7 @@ static inline void pf_qsa_fused_kv_tr_setup(bool record_replay = true) {
                 csu[(3u * 16u + r) * 16u + l] = rr[48u + l];
             }
         }
-        FENCE();
+        FENCE_L1();
         pf_vec_restore_f32_unpack();
         pf_vec_unpack_f32(cs_l1, 16u, 256u); // Dst[256..319] = c0, c1, s0, s1 (persists across all 3 heads!)
         wait_tensix(WAIT_UNPACK0);
@@ -414,7 +414,7 @@ static inline void pf_qsa_fused_kv_tr_setup(bool record_replay = true) {
                 row[0] = row[1] = row[2] = row[3] = row[4] = row[5] = row[6] = row[7] = ir;
                 row[8] = row[9] = row[10] = row[11] = row[12] = row[13] = row[14] = row[15] = ir;
             }
-            FENCE();
+            FENCE_L1();
             pf_vec_restore_f32_unpack();
             pf_vec_unpack_f32(ir_l1, 4u, 384u);
             wait_tensix(WAIT_UNPACK0);
@@ -585,7 +585,7 @@ static inline void pf_qsa_fused_kv_tr_setup(bool record_replay = true) {
         trisc_wait(0u, s0);
         trisc_wait(1u, s1);
         trisc_wait(2u, s2);
-        FENCE();
+        FENCE_L1();
         if (my_iq) {
             noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[qb8 & 7u],
                                sc.aux_work_addr + kQsaIqNormOff + (qb8 >> 3) * 8192u, out_b, 8192u, ID_OUT_WR, true,
@@ -614,7 +614,7 @@ static inline void pf_qsa_fused_kv_tr_setup(bool record_replay = true) {
                     auto *ik_o = (uint16_t *)(ik_bf + b2 * 256u);
                     for (uint32_t d = 0u; d < 128u; ++d) ik_o[d] = q38_f32_to_bf16(pooled[d]);
                     wait_tensix(WAIT_PACK);
-                    FENCE();
+                    FENCE_L1();
                     noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[blk & 7u],
                                        ld.state_addr + st_off + (blk >> 3) * TT_Q38_KV_BFP8_BLK_BYTES, cur_pkg,
                                        TT_Q38_KV_BFP8_BLK_BYTES, ID_OUT_WR, true, (w + b2) & 3u);
@@ -631,7 +631,7 @@ static inline void pf_qsa_fused_kv_tr_setup(bool record_replay = true) {
                         const auto *si = (const uint32_t *)(ik_base + (rb + s) * 512u);
                         for (uint32_t u = 0u; u < 256u; ++u) { dst_t[u] = sk[u]; dst_t[256u + u] = sv[u]; }
                         for (uint32_t u = 0u; u < 128u; ++u) dst_t[512u + u] = si[u];
-                        FENCE();
+                        FENCE_L1();
                         noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[t & 7u],
                                            sc.aux_work_addr + kQsaKvRawOff + (t >> 3) * 2560u,
                                            tail_tmp + s * 2560u, 2560u, ID_OUT_WR, true, (w + s) & 3u);
@@ -647,7 +647,7 @@ static inline void pf_qsa_fused_kv_tr_setup(bool record_replay = true) {
                 const auto *si = (const uint32_t *)(ik_base + r * 512u);
                 for (uint32_t u = 0u; u < 256u; ++u) { dst_t[u] = sk[u]; dst_t[256u + u] = sv[u]; }
                 for (uint32_t u = 0u; u < 128u; ++u) dst_t[512u + u] = si[u];
-                FENCE();
+                FENCE_L1();
                 noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[t & 7u],
                                    sc.aux_work_addr + kQsaKvRawOff + (t >> 3) * 2560u, tail_tmp, 2560u,
                                    ID_OUT_WR, true, (w + r) & 3u);
@@ -683,7 +683,7 @@ static inline void pf_qsa_fused_kv_tr_setup(bool record_replay = true) {
                 }
             }
             noc_wait_id(NOC0_BASE, ID_AUX0);
-            FENCE();
+            FENCE_L1();
             pf_pack_kv4_bfp8_half_fast(k4_l1, out_l1, 0u);
             pf_pack_kv4_bfp8_half_fast(v4_l1, out_l1 + TT_Q38_KV_BFP8_HALF_BYTES, 64u);
             wait_tensix(WAIT_PACK);
@@ -777,7 +777,7 @@ static inline void pf_qsa_fused_kv_tr_setup(bool record_replay = true) {
                 }
             }
         }
-        FENCE();
+        FENCE_L1();
         noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[ch], ik_dst_base + g * 4096u, out_l1, 4096u, ID_OUT_WR, true,
                            w & 3u);
         noc_wait_id(NOC1_BASE, ID_OUT_WR);
@@ -789,7 +789,7 @@ static inline void pf_qsa_fused_kv_tr_setup(bool record_replay = true) {
         if (g_pack.active) {
             for (uint32_t u = 0u; u < sizeof(PfQsaTail) / 4u; ++u)
                 ((uint32_t *)out_l1)[u] = 0u;
-            FENCE();
+            FENCE_L1();
             for (uint32_t su = 0u; su < g_pack.n_segs; ++su) {
                 const uint32_t us = g_pack.uslot[su];
                 noc_write_chunked_on(NOC1_BASE, g_cfg.dram_noc1[us & 7u],
@@ -827,7 +827,7 @@ static inline void pf_qsa_fused_kv_tr_setup(bool record_replay = true) {
                     ft->idx_k[s][d] = ikf[d];
             }
         }
-        FENCE();
+        FENCE_L1();
         noc_write_chunked_on(NOC1_BASE, g_cfg.dram_noc1[tail_ch & 7u], ld.aux_state_addr, out_l1, sizeof(PfQsaTail),
                              ID_OUT_WR, 0u);
         noc_wait_id(NOC1_BASE, ID_OUT_WR);

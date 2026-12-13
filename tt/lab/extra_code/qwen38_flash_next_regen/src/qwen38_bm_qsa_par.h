@@ -76,6 +76,7 @@ bm_qsa_par_run_tok_attn(uint32_t dram_u, uint32_t blk_bytes, uint32_t half_bytes
                 for (uint32_t bi = 0u; bi < cur_n; ++bi) {
                     const uint32_t cur = base_l1 + bi * blk_bytes;
                     bm_qsa_unpack_bfp4_pair(cur, half_bytes, kv_f32);
+                    FENCE_L1(); // tt-strata Q-L U1-1: the unpacker reads what the core just dequantized.
                     bm_qsa_sfpu_blk_6h(kv_f32, kv_f32 + 4096u, red_l1, 4u, false, mh, lh);
                 }
             } else {
@@ -242,7 +243,7 @@ bm_qsa_par_helper_run(const BmLayerDesc &ld, const BmCmd &cmd, bool use_bfp4, ui
         sent_part_l1[n_sent] = out_p;
         ++n_sent;
     }
-    FENCE();
+    FENCE_L1();
 
     // Overlap o_proj strip 0 prefetch with 1-wave merge!
     if (h < out_tasks) {

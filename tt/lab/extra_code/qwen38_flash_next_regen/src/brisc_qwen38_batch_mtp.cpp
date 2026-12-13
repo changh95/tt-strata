@@ -682,7 +682,7 @@ extern "C" [[gnu::optimize("Os")]] void brisc_main() {
 
         dispatch_cmd(cmd, st_l1);
         if (g_cfg.core_idx == 0u) {
-            FENCE();
+            FENCE_L1();
             st_l1.done_seq = seen_seq;
             FENCE();
         }

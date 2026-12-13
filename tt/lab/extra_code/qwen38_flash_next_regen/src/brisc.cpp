@@ -774,7 +774,7 @@ static void exchange_across_chips(uint32_t base, uint32_t offset, uint32_t bytes
         }
         state.out_offset = offset;
         state.out_bytes = bytes;
-        FENCE();
+        FENCE_L1();
         // Keep MID across the batch, while allowing a DMA mapping to cross 4 GiB.
         uint32_t mid = uint32_t(send >> 32);
         noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), mid);
@@ -800,7 +800,7 @@ static void exchange_across_chips(uint32_t base, uint32_t offset, uint32_t bytes
                        sizeof(uint32_t));
         noc_wr(noc_cmd_offset(NOC_READ_CMD_BUF, NOC_TARG_ADDR_MID), 0u);
         state.out_sequence = seq;
-        FENCE();
+        FENCE_L1();
         write(send + TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, in_sequence),
               TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, out_sequence), 4u);
         noc_wr(noc_cmd_offset(NOC_WRITE_CMD_BUF, NOC_RET_ADDR_MID), 0u);
@@ -822,7 +822,7 @@ static void exchange_across_chips(uint32_t base, uint32_t offset, uint32_t bytes
         noc_wait_outstanding_id0();
         const uint64_t source = (uint64_t(state.source_hi) << 32) | state.source_lo;
         state.out_ready = seq;
-        FENCE();
+        FENCE_L1();
         noc_write_from_l1_wide_async(state.coord, source + TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, ready),
                                      TT_PCIE_EXCHANGE_ADDR + offsetof(TtPcieExchange, out_ready), 4u);
     }
@@ -865,6 +865,7 @@ static void rms_norm_to_bf16_vector(volatile float *input, DramRef weight, uint3
     float sum = partials[0];
     if (!multichip) {
         scalars[local] = sum;
+        FENCE_L1(); // tt-strata Q-L U1-1: the all-gather sends this word from L1.
         allgather_range(TT_RMS_SCALAR_L1_ADDR, local * sizeof(float), sizeof(float));
         FENCE();
         sum = 0.0f;

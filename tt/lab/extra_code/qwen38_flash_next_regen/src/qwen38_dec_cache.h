@@ -56,7 +56,7 @@ namespace q38dec {
                         dst[1u * 16u + ch_i] = src[ch_i * 3u + 1u];
                         dst[2u * 16u + ch_i] = src[ch_i * 3u + 2u];
                     }
-                    FENCE();
+                    FENCE_L1();
                     noc_write_async_on(wr_noc, g_cfg.dram_coord[s & 7u], dr_c, tmp, 192u, 6u);
                     noc_wait_id(wr_noc, 6u);
                 } else {
@@ -180,7 +180,7 @@ namespace q38dec {
             if (is_zero) {
                 auto *zp = (uint32_t *)buf0;
                 for (uint32_t i = 0u; i < 46080u / 4u; ++i) zp[i] = 0u;
-                FENCE();
+                FENCE_L1();
             }
             if (ple.enabled && ple.conv_hist_addr != 0u) {
                 const uint32_t s_lo = (g_cfg.num_leads >= 4u) ? (g_cfg.core_idx < 4u ? g_cfg.core_idx : 4u) : 0u;
@@ -233,7 +233,7 @@ namespace q38dec {
             if (is_zero) {
                 auto *zp = (uint32_t *)buf0;
                 for (uint32_t i = 0u; i < 8192u / 4u; ++i) zp[i] = 0u;
-                FENCE();
+                FENCE_L1();
             }
             uint32_t job = 0u;
             auto copy_chunk = [&](uint32_t ch, uint32_t src, uint32_t dst, uint32_t bytes) {
@@ -308,7 +308,7 @@ namespace q38dec {
                                     for (uint32_t kt = 0u; kt < 8u; ++kt)
                                         for (uint32_t i = 0u; i < 16u; ++i)
                                             out[r * 128u + kt * 16u + i] = t16[kt * 256u + i * 16u + r0 + r];
-                                FENCE();
+                                FENCE_L1();
                                 noc_write_async_on(wr_noc, g_cfg.dram_coord[ch], p_ik, ik_raw, 1024u, 6u);
                                 noc_wait_id(wr_noc, 6u);
                             }
@@ -338,7 +338,7 @@ namespace q38dec {
                                                 t16[kt * 256u + i * 16u + row] = in[r * 128u + kt * 16u + i];
                                     }
                                 }
-                                FENCE();
+                                FENCE_L1();
                                 noc_write_async_on(wr_noc, g_cfg.dram_coord[ch], ld.idx_k_addr + g * 4096u, ik_stg,
                                                    4096u, 6u);
                                 noc_wait_id(wr_noc, 6u);

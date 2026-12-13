@@ -259,7 +259,7 @@ extern "C" void erisc_main() {
                 if (hop1_notify && !hop1_sent && rx0_in_coll == local_pkts && rx0_freed == rx0_issued &&
                     noc_idle(NOC_DONE_ID)) {
                     PHYS_WR32(TT_ETH_STAGING_ADDR + 56u, seq);
-                    FENCE();
+                    FENCE_L1();
                     noc_write(done_coord, done_addr + 8u, TT_ETH_STAGING_ADDR + 56u, 4u, NOC_DONE_ID,
                               NOC_CTRL_WRITE | NOC_CTRL_NONPOSTED);
                     hop1_sent = true;
@@ -267,7 +267,7 @@ extern "C" void erisc_main() {
                 if ((seq_lt(rx0_credit_sent, rx0_freed) || seq_lt(rx1_credit_sent, rx1_freed)) && !txq_busy()) {
                     PHYS_WR32(TT_ETH_STAGING_ADDR + 0u, rx0_freed);
                     PHYS_WR32(TT_ETH_STAGING_ADDR + 4u, rx1_freed);
-                    FENCE();
+                    FENCE_L1();
                     eth_send(TT_ETH_STAGING_ADDR, TT_ETH_CREDIT_ADDR, 16u);
                     rx0_credit_sent = rx0_freed;
                     rx1_credit_sent = rx1_freed;
@@ -278,7 +278,7 @@ extern "C" void erisc_main() {
                 const uint32_t peer_vc1_ack = PHYS_RD32(TT_ETH_CREDIT_ADDR + 4u);
                 if (seq_lt(fwd_freed, peer_vc1_ack) && noc_idle(NOC_FWD_CREDIT_ID)) {
                     PHYS_WR32(TT_ETH_STAGING_ADDR + 16u, peer_vc1_ack);
-                    FENCE();
+                    FENCE_L1();
                     noc_write(partner_coord, TT_ETH_FWD_CREDIT_ADDR, TT_ETH_STAGING_ADDR + 16u, 16u, NOC_FWD_CREDIT_ID,
                               NOC_CTRL_WRITE | NOC_CTRL_NONPOSTED);
                     fwd_freed = peer_vc1_ack;
@@ -298,7 +298,7 @@ extern "C" void erisc_main() {
                                 PHYS_RD32(fslot + bytes + 12u) == (ETH_MAGIC_FWD ^ want_f)) {
                                 PHYS_WR32(fslot + bytes, want_f);
                                 PHYS_WR32(fslot + bytes + 8u, ETH_MAGIC_RX ^ want_f);
-                                FENCE();
+                                FENCE_L1();
                                 eth_send(fslot, rx1_slot_addr_idx(tx1_rx1_slot), bytes + 64u);
                                 ++tx1_pos;
                                 tx1_rx1_slot = inc6(tx1_rx1_slot);
@@ -317,7 +317,7 @@ extern "C" void erisc_main() {
                             const uint32_t want0 = tx0_pos + 1u;
                             PHYS_WR32(slot + bytes, want0);
                             PHYS_WR32(slot + bytes + 8u, ETH_MAGIC_RX ^ want0);
-                            FENCE();
+                            FENCE_L1();
                             eth_send(slot, rx0_slot_addr_idx(tx0_slot), bytes + 64u);
                             ++tx0_pos;
                             tx0_slot = inc6(tx0_slot);
@@ -403,7 +403,7 @@ extern "C" void erisc_main() {
                                 const uint32_t want_f = partner_fwd_pos + 1u;
                                 PHYS_WR32(r0slot + bytes + 4u, want_f);
                                 PHYS_WR32(r0slot + bytes + 12u, ETH_MAGIC_FWD ^ want_f);
-                                FENCE();
+                                FENCE_L1();
                                 noc_write(partner_coord, pf_slot, r0slot, bytes + 64u, id,
                                           NOC_CTRL_WRITE | NOC_CTRL_NONPOSTED);
                                 ++partner_fwd_pos;
@@ -426,7 +426,7 @@ extern "C" void erisc_main() {
             PHYS_WR32(TT_ETH_STAGING_ADDR + 32u, seq);
             PHYS_WR32(TT_ETH_STAGING_ADDR + 36u, elapsed);
             PHYS_WR32(TT_ETH_STAGING_ADDR + 40u, seq);
-            FENCE();
+            FENCE_L1();
             noc_write(done_coord, done_addr, TT_ETH_STAGING_ADDR + 32u, 16u, NOC_DONE_ID,
                       NOC_CTRL_WRITE | NOC_CTRL_NONPOSTED);
 
@@ -438,7 +438,7 @@ extern "C" void erisc_main() {
                 if ((seq_lt(rx0_credit_sent, rx0_freed) || seq_lt(rx1_credit_sent, rx1_freed)) && !txq_busy()) {
                     PHYS_WR32(TT_ETH_STAGING_ADDR + 0u, rx0_freed);
                     PHYS_WR32(TT_ETH_STAGING_ADDR + 4u, rx1_freed);
-                    FENCE();
+                    FENCE_L1();
                     eth_send(TT_ETH_STAGING_ADDR, TT_ETH_CREDIT_ADDR, 16u);
                     rx0_credit_sent = rx0_freed;
                     rx1_credit_sent = rx1_freed;
@@ -446,7 +446,7 @@ extern "C" void erisc_main() {
                 const uint32_t peer_vc1_ack = PHYS_RD32(TT_ETH_CREDIT_ADDR + 4u);
                 if (seq_lt(fwd_freed, peer_vc1_ack) && noc_idle(NOC_FWD_CREDIT_ID)) {
                     PHYS_WR32(TT_ETH_STAGING_ADDR + 16u, peer_vc1_ack);
-                    FENCE();
+                    FENCE_L1();
                     noc_write(partner_coord, TT_ETH_FWD_CREDIT_ADDR, TT_ETH_STAGING_ADDR + 16u, 16u, NOC_FWD_CREDIT_ID,
                               NOC_CTRL_WRITE | NOC_CTRL_NONPOSTED);
                     fwd_freed = peer_vc1_ack;
@@ -460,7 +460,7 @@ extern "C" void erisc_main() {
             PHYS_WR32(TT_ETH_STAGING_ADDR + 32u, seq);
             PHYS_WR32(TT_ETH_STAGING_ADDR + 36u, elapsed);
             PHYS_WR32(TT_ETH_STAGING_ADDR + 40u, seq);
-            FENCE();
+            FENCE_L1();
             noc_write(done_coord, done_addr, TT_ETH_STAGING_ADDR + 32u, 16u, NOC_DONE_ID,
                       NOC_CTRL_WRITE | NOC_CTRL_NONPOSTED);
             while (!noc_idle(NOC_DONE_ID)) {

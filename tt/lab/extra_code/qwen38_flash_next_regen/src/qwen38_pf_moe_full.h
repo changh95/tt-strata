@@ -75,7 +75,7 @@ inline uint32_t g_moe_sub[11]{}; // [0]=rtr [1]=xt [2]=grp [3]=sh_gu [4]=sh_sf_a
             for (uint32_t l = 0u; l < 16u; ++l)
                 row[l] = sg;
         }
-        FENCE();
+        FENCE_L1();
         noc_wait_id(NOC0_BASE, sl ? ID_AUX1 : ID_AUX0);
 
         pf_vec_restore_f32_unpack();
@@ -219,7 +219,7 @@ inline uint32_t g_moe_sub[11]{}; // [0]=rtr [1]=xt [2]=grp [3]=sh_gu [4]=sh_sf_a
         if (t0 >= valid_len) {
             auto *zp = (uint32_t *)cur_out;
             for (uint32_t u = 0u; u < (5u * 4352u) / 4u; ++u) zp[u] = 0u;
-            FENCE();
+            FENCE_L1();
             const uint32_t s_chip = (nc > 1u) ? (gm / sm) : 0u;
             const uint32_t lgm = (nc > 1u) ? (gm - s_chip * sm) : gm;
             const uint32_t lch = lgm & 7u;
@@ -299,7 +299,7 @@ inline uint32_t g_moe_sub[11]{}; // [0]=rtr [1]=xt [2]=grp [3]=sh_gu [4]=sh_sf_a
                 auto *zp = (uint32_t *)(rts_tr + f * 2048u + q0 * 512u);
                 for (uint32_t u = 0u; u < (4u - q0) * 128u; ++u) zp[u] = 0u;
             }
-            FENCE();
+            FENCE_L1();
         }
         noc_wait_id(NOC0_BASE, ID_AUX0);
 

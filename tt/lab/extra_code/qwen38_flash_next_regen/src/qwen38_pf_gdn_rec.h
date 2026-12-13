@@ -131,7 +131,7 @@ static inline void pf_gdn_bf16_rec_setup() {
                         sr[k * 16u + v] = pf_round_tf32_9b(x);
                     }
             }
-            FENCE();
+            FENCE_L1();
             const uint32_t ps_ck0 = ps * seg_n_ck, ps_ck1 = ps_ck0 + seg_n_ck;
             for (uint32_t ck0 = ps_ck0; ck0 < ps_ck1; ck0 += 128u) {
                 const uint32_t sub_n = (ps_ck1 - ck0 < 128u) ? (ps_ck1 - ck0) : 128u;
@@ -147,7 +147,7 @@ static inline void pf_gdn_bf16_rec_setup() {
                     noc_mcast_send(NOC1_BASE, g_cfg.w_rect, wy + off, wy + off, rem < 16384u ? rem : 16384u);
                 }
                 flg[sl * 4u] = ready_val;
-                FENCE();
+                FENCE_L1();
                 noc_mcast_send(NOC1_BASE, g_cfg.w_rect, sync_l1 + 64u + sl * 16u, sync_l1 + sl * 16u, 16u);
             };
             if (!is_m_rcv) {
@@ -200,7 +200,7 @@ static inline void pf_gdn_bf16_rec_setup() {
                 if (is_m_rcv) {
                     if (lc > 0u) noc_wait_id(NOC0_BASE, ID_UNI);
                     ack[0] = ck + 1u;
-                    FENCE();
+                    FENCE_L1();
                     noc_write_async_on(NOC0_BASE, g_cfg.w_sender, sync_l1 + 144u + cb * 16u, sync_l1 + 128u, 16u, ID_UNI,
                                        true, 0u);
                 }
@@ -223,7 +223,7 @@ static inline void pf_gdn_bf16_rec_setup() {
             for (uint32_t v = 0u; v < 16u; ++v)
                 for (uint32_t k = 0u; k < 128u; ++k)
                     ds_out[v * 128u + k] = sf_out[k * 16u + v];
-            FENCE();
+            FENCE_L1();
             const uint32_t st_off = g_pack.active ? (g_pack.uslot[ps] * ld.state_slot_stride) : 0u;
             noc_write_chunked_on(NOC1_BASE, g_cfg.dram_noc1[cb], ld.state_addr + st_off + vh * 8192u, ds_l1, 8192u,
                                  ID_OUT_WR, w & 3u);

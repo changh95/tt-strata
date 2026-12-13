@@ -339,7 +339,7 @@ static inline void mvmul_strip_r1_acc_dst(uint32_t stage_addr, uint32_t x_addr, 
     if (any_pacr)
         wait_tensix(WAIT_PACK);
     TTI_SETADC(4u, 0u, 1u, 0u);
-    FENCE();
+    FENCE_L1();
 }
 
 // Compute ONE L1-staged weight strip across all `n_groups` (1..4) of 8 rows WITHOUT re-reading DRAM!

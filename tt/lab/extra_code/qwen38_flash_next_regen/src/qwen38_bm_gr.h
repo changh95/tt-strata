@@ -96,7 +96,7 @@ static inline void gr_wait_kpart_group(uint32_t rd_noc, uint32_t rd_id) {
             auto *nw_pad = (uint32_t *)(nw_l1 + 320u);
             for (uint32_t w = 0u; w < 16u; ++w)
                 nw_pad[w] = 0u;
-            FENCE();
+            FENCE_L1();
             nw_waited = true;
         }
         sfpu_setup_f32(true);
@@ -122,7 +122,7 @@ static inline void gr_wait_kpart_group(uint32_t rd_noc, uint32_t rd_id) {
         auto *tp = (float *)peer_tx;
         for (uint32_t r = 0u; r < rows; ++r)
             tp[r] = tot[r];
-        FENCE();
+        FENCE_L1();
         const uint32_t peer_q = 8u - q;
         const uint32_t p_noc = (g_cfg.is_silicon && (q != 0u)) ? NOC1_BASE : NOC0_BASE;
         post_sequenced_on(p_noc, gr32_owner_coord(s, peer_q), gr32_tmp_addr(peer_q) + 0x780u, peer_tx, vec_b,
@@ -135,7 +135,7 @@ static inline void gr_wait_kpart_group(uint32_t rd_noc, uint32_t rd_id) {
             ir_all[r] = ir;
             ip[r] = ir;
         }
-        FENCE();
+        FENCE_L1();
         post_seq_prime(r_norm);
         for (uint32_t k = 1u; k <= 7u; ++k) {
             const uint32_t dst_q = q + k;
@@ -147,7 +147,7 @@ static inline void gr_wait_kpart_group(uint32_t rd_noc, uint32_t rd_id) {
         auto *tp = (float *)peer_tx;
         for (uint32_t r = 0u; r < rows; ++r)
             tp[r] = sq_all[r];
-        FENCE();
+        FENCE_L1();
         const uint32_t par_q = (q < 8u) ? 0u : 8u;
         const uint32_t slot = q - par_q; // 1..7
         const uint32_t noc = (g_cfg.is_silicon && (slot & 1u)) ? NOC1_BASE : NOC0_BASE;
@@ -167,7 +167,7 @@ static inline void gr_wait_kpart_group(uint32_t rd_noc, uint32_t rd_id) {
         auto *nw_pad = (uint32_t *)(nw_l1 + 320u);
         for (uint32_t w = 0u; w < 16u; ++w)
             nw_pad[w] = 0u;
-        FENCE();
+        FENCE_L1();
     }
     if (row1) {
         gr64_norm_r1(h_base, nw_l1, n_base, ir_all[0]);
@@ -357,7 +357,7 @@ gr_root_ag_mcast(uint32_t total_s, uint32_t s_cnt, uint32_t rows, uint32_t ng, u
                 }
             }
             noc_wait_id(NOC1_BASE, 0u);
-            FENCE();
+            FENCE_L1();
             mcast_all_src_dst(ctrl_out_base, ctrl_out_base, inj_off + ((total_s > 20u) ? (rows * 16u) : 0u));
         } else {
             mcast_all_begin(false);
@@ -613,7 +613,7 @@ gr_root_ag_mcast(uint32_t total_s, uint32_t s_cnt, uint32_t rows, uint32_t ng, u
                         dp[r * 4u + st] = p0[idx] + p1[idx] + p2[idx] + p3[idx] + p4[idx];
                     }
                 }
-                FENCE();
+                FENCE_L1();
                 const uint32_t root_da =
                     TT_BM_L1_SUB_BUF_ADDR + g_cfg.chip_idx * ctrl_stride + g * ctrl_chip_g_b + ls * ctrl_st_b;
                 if (g + 1u == ng) {

@@ -51,7 +51,7 @@ namespace q38bm {
         for (uint32_t w = 0u; w < 16u; ++w)
             z[w] = 0u;
     }
-    FENCE();
+    FENCE_L1();
     invalidate_mvmul_cfg();
     g_mvmul_cfg.replay_dirty = true;
     wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_PACK | WAIT_FPU | WAIT_SFPU);
@@ -135,7 +135,7 @@ namespace q38bm {
             os_b[h * 16u + c] = o_sc[h];
     for (uint32_t w = 6u * 16u; w < 8u * 16u; ++w)
         os_b[w] = 0.0f;
-    FENCE();
+    FENCE_L1();
     sfpu_setup_f32(false);
     sfpu_unpack_f32(sc_l1, 2u, 128u);
     TTI_STALLWAIT(STALL_SFPU, WAIT_UNPACK0);
@@ -170,7 +170,7 @@ namespace q38bm {
                 dst[d * 16u + c] = a[c];
         }
     }
-    FENCE();
+    FENCE_L1();
 }
 
 // Shared hardware phase setup for mm32 (0=Dst16b transpose, 1=K-dot HiFi3, 2=V-acc HiFi3).
@@ -288,7 +288,7 @@ namespace q38bm {
         for (uint32_t c = 0u; c < 16u; ++c) rm_b[h * 16u + c] = nrm;
     }
     for (uint32_t w = 6u * 16u; w < 8u * 16u; ++w) rm_b[w] = 0.0f;
-    FENCE();
+    FENCE_L1();
     sfpu_setup_f32(false);
     sfpu_unpack_f32(sc_l1, n_sl * 2u, 0u);
     wait_tensix(WAIT_UNPACK0);
@@ -326,7 +326,7 @@ namespace q38bm {
         for (uint32_t h = 0u; h < 8u; ++h)
             for (uint32_t j = n_kv & 15u; j < 16u; ++j)
                 pb_last[h * 16u + j] = 0u;
-        FENCE();
+        FENCE_L1();
     }
 }
 

@@ -230,7 +230,7 @@ static inline void noc_write_sync(uint32_t dst_coord, uint32_t dst_addr, uint32_
     if (bytes == 0u) {
         return;
     }
-    FENCE();
+    FENCE_L1();
     noc_write_async(dst_coord, dst_addr, src_l1, bytes, ID_SYNC);
     noc_wait_id(NOC0_BASE, ID_SYNC);
 }
@@ -238,14 +238,14 @@ static inline void noc_write_sync(uint32_t dst_coord, uint32_t dst_addr, uint32_
 // Posted unicast [payload] + sequenced 4-byte [seq] on static VC 1 (in-order arrival guaranteed).
 static inline void post_sequenced_on(uint32_t noc, uint32_t dst_coord, uint32_t dst_addr, uint32_t src_l1,
                                      uint32_t bytes, uint32_t flag_addr, uint32_t seq) {
-    FENCE();
+    FENCE_L1();
     if (bytes > 0u) {
         noc_write_async_on(noc, dst_coord, dst_addr, src_l1, bytes, 0u);
     }
     noc_wait_wr_sent(noc, ID_SEQ);
     const uint32_t seq_src = TT_DEC_L1_SEQ_SRC_ADDR + ((noc == NOC1_BASE) ? 16u : 0u);
     PHYS_WR32(seq_src, seq);
-    FENCE();
+    FENCE_L1();
     noc_write_async_on(noc, dst_coord, flag_addr, seq_src, 4u, ID_SEQ);
 }
 
@@ -304,7 +304,7 @@ static inline void mcast_all_src_dst(uint32_t src_l1, uint32_t dst_l1, uint32_t 
     if (bytes == 0u) {
         return;
     }
-    FENCE();
+    FENCE_L1();
     if (g_cfg.num_cores <= 1u) {
         if (dst_l1 != src_l1) {
             auto *d = (uint32_t *)dst_l1;
@@ -395,7 +395,7 @@ static inline void round_exchange(uint32_t dst_data, const uint32_t bytes[TT_DEC
     ++g_pcie_round;
     const uint32_t rx = TT_DEC_L1_ROUND_RX_ADDR + (g_pcie_round & 1u) * TT_DEC_ROUND_RX_PARITY;
     PHYS_WR32(stage + own, seq);
-    FENCE();
+    FENCE_L1();
 
     const uint32_t wb = NOC0_BASE + NOC_WRITE_BUF * NOC_CMD_BUF_OFFSET;
     while (PHYS_RD32(wb + NOC_CMD_CTRL)) {

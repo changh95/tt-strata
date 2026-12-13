@@ -401,7 +401,7 @@ static inline void pf_bf16_mm_trisc_wait(const PfQsaTriscSeq &q) {
             }
         }
     }
-    FENCE();
+    FENCE_L1();
 
     // Reverse slab scan (most recent blocks FIRST -> immediate high RoPE min_u threshold, ~5-10x fewer quickselects!)
     const uint32_t n_slabs = (n_strips + slab_s - 1u) / slab_s;
@@ -488,7 +488,7 @@ static inline void pf_bf16_mm_trisc_wait(const PfQsaTriscSeq &q) {
             const auto *sp = (const uint32_t *)(hb + ti * kCap);
             auto *dp = (uint32_t *)(sel_out_l1 + r * 1024u);
             for (uint32_t u = 0u; u < 256u; ++u) dp[u] = sp[u];
-            FENCE();
+            FENCE_L1();
             const uint32_t t = t0 + r;
             noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[t & 7u], pf_qsa_sel_dram_addr(sc.aux_work_addr, seq_len, t),
                                sel_out_l1 + r * 1024u, 1024u, ID_OUT_WR, true, (w + r) & 3u);

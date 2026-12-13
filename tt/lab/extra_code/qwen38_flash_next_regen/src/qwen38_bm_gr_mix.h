@@ -129,7 +129,7 @@ namespace q38bm {
         }
     }
     TTI_SETADC(1u, 0u, 2u, 0u);
-    FENCE();
+    FENCE_L1();
 }
 
 // 64-core resident H_res mapping on 480c silicon (8 Leads + 56 Helpers 56..111 -> 10 strips = 160 dims/core!):
@@ -253,7 +253,7 @@ static inline uint32_t gr32_bak_addr(uint32_t q) {
                         }
                     }
                 }
-                FENCE();
+                FENCE_L1();
                 for (uint32_t s = 0u; s < 4u; ++s) {
                     noc_write_sync(g_cfg.dram_coord[s], ttsim_hres_dram + (g * 2u + half) * 40960u,
                                    TT_BM_L1_LEAD_HRES_ADDR, 40960u);

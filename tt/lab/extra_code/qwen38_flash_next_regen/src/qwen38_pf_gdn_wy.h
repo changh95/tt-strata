@@ -289,7 +289,7 @@ inline PfGdnPrepDiag g_gdn_diag{};
         row[0] = row[1] = row[2] = row[3] = row[4] = row[5] = row[6] = row[7] = inv;
         row[8] = row[9] = row[10] = row[11] = row[12] = row[13] = row[14] = row[15] = inv;
     }
-    FENCE();
+    FENCE_L1();
     pf_vec_restore_f32_unpack();
     pf_vec_unpack_f32(ir_l1, 8u, 256u); // All 8 Q/K strips ALREADY resident in Dst[0..255] -> ZERO 2nd unpack!
     wait_tensix(WAIT_UNPACK0);
@@ -388,7 +388,7 @@ static inline void pf_tf32_mm16_k1(uint32_t a_l1, uint32_t b_l1, uint32_t out_l1
         auto *z_ti = (uint32_t *)ti_l1, *z_p1 = (uint32_t *)p1_l1, *z_p2 = (uint32_t *)p2_l1;
         for (uint32_t u = 0u; u < 1024u; ++u) z_ti[u] = 0u;
         for (uint32_t u = 0u; u < 512u; ++u) { z_p1[u] = 0u; z_p2[u] = 0u; }
-        FENCE();
+        FENCE_L1();
     }
 
     if (!g_trisc_running) pf_trisc_hw_init_and_start();
@@ -499,7 +499,7 @@ static inline void pf_tf32_mm16_k1(uint32_t a_l1, uint32_t b_l1, uint32_t out_l1
                     gc_u[b0] = gc_u[b0 + 16u] = gc_u[b0 + 32u] = gc_u[b0 + 48u] = gu;
                     bc_u[b0] = bc_u[b0 + 16u] = bc_u[b0 + 32u] = bc_u[b0 + 48u] = bu;
                 }
-            FENCE();
+            FENCE_L1();
 
             // 3b. 32-lane SFPU: exp64 + `amat` (packed BF16 directly!), `M` (FP32 for exact inv)!
             pf_vec_resume_from_fpu();
@@ -617,7 +617,7 @@ static inline void pf_tf32_mm16_k1(uint32_t a_l1, uint32_t b_l1, uint32_t out_l1
                     const uint32_t b0 = nb * 64u + l;
                     ege_b[b0] = ege_b[b0 + 16u] = ege_b[b0 + 32u] = ege_b[b0 + 48u] = u;
                 }
-            FENCE();
+            FENCE_L1();
             const uint32_t tv1 = wall_clock_lo();
 
             // 3c. Direct BF16 `Q_dec` + exact 10b-TF32 `K_dec^T` & `bk` (4-slot Dst[0/32/64/96] -> ZERO per-iter pack stalls!)
@@ -701,7 +701,7 @@ static inline void pf_tf32_mm16_k1(uint32_t a_l1, uint32_t b_l1, uint32_t out_l1
                     p2u[(8u + r) * 16u + (8u + c)] = mpu[768u + (8u + r) * 16u + c];
                 }
             }
-            FENCE();
+            FENCE_L1();
             pf_tf32_resume_from_vec(32u);
             pf_tf32_mm16_k1(p1_l1, p2_l1, a2_l1, true);
             wait_tensix(WAIT_PACK);
@@ -711,7 +711,7 @@ static inline void pf_tf32_mm16_k1(uint32_t a_l1, uint32_t b_l1, uint32_t out_l1
                     p1u[(8u + r) * 16u + (8u + c)] = i22[r * 8u + c];
                 }
             }
-            FENCE();
+            FENCE_L1();
             pf_tf32_mm16_k1(a2_l1, p1_l1, p2_l1, false);
             wait_tensix(WAIT_PACK);
             FENCE();
@@ -734,7 +734,7 @@ static inline void pf_tf32_mm16_k1(uint32_t a_l1, uint32_t b_l1, uint32_t out_l1
                     p1u[(8u + r) * 16u + c] = neg_u32(d10);
                 }
             }
-            FENCE();
+            FENCE_L1();
             // `inv_BL = -inv_D @ M_10 @ inv_A` (`ti_l1[256..511]`)!
             pf_tf32_mm16_k1(p1_l1, m_l1 + 1024u, a2_l1, false);
             wait_tensix(WAIT_PACK);
@@ -744,7 +744,7 @@ static inline void pf_tf32_mm16_k1(uint32_t a_l1, uint32_t b_l1, uint32_t out_l1
             const auto *bl_u = (const uint32_t *)p2_l1;
             auto *ti_bl = (uint32_t *)(ti_l1 + 1024u);
             for (uint32_t u = 0u; u < 256u; ++u) ti_bl[u] = bl_u[u];
-            FENCE();
+            FENCE_L1();
             // Round `Ti` -> 10b TF32 & compute exact 10b-TF32 `tinv = round10b(Ti * beta_col)` via 1-cycle TTI_INCRWC!
             pf_vec_resume_from_fpu();
             pf_vec_unpack_f32(ti_l1, 16u, 0u);

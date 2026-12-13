@@ -75,7 +75,7 @@ namespace q38pf {
             trisc_wait(0u, s0);
             trisc_wait(1u, s1);
             trisc_wait(2u, s2);
-            FENCE();
+            FENCE_L1();
             uint32_t infl = 0u;
             for (uint32_t r = 0u; r < n_tok; ++r) {
                 const uint32_t t = t0 + r;
@@ -312,7 +312,7 @@ static inline void pf_moe_fetch_gu_pair(const PfLayerDesc &ld, uint32_t e, uint3
     }
     if (n_scan == 0u)
         return;
-    FENCE();
+    FENCE_L1();
 
     auto push_e = [&](uint32_t e, uint32_t tok_k, uint16_t wb) {
         int16_t idx = head[e];
@@ -564,7 +564,7 @@ inline PfMoeDiag g_moe_diag{};
         };
         fill_wt(wt_l1, 0u, nt0, g8_0 << 3);
         if (nt1 > 0u) fill_wt(wt_l1 + 4096u, 64u, nt1, g8_1 << 3);
-        FENCE();
+        FENCE_L1();
         if (ci >= 2u) noc_wait_id(NOC1_BASE, wr_id);
         g_moe_diag.c_gath += wall_clock_lo() - tg0;
 
@@ -573,7 +573,7 @@ inline PfMoeDiag g_moe_diag{};
         volatile TtMmSync &sync = *(volatile TtMmSync *)TT_MM_SYNC_ADDR;
         sync.w_ready.value = 0u;
         sync.w_free[0].value = 0u;
-        FENCE();
+        FENCE_L1();
         const uint32_t s_init = trisc_issue(0u, TT_MM_TRISC_MOE_INIT, 2u, t16_0 * 256u); // SEM_EMPTY=2 Dst ping-pong!
         trisc_wait(0u, s_init);
         const uint32_t gu_nt = nt | (swi_fp8 ? (1u << 16) : 0u);
@@ -756,7 +756,7 @@ inline PfMoeDiag g_moe_diag{};
         volatile TtMmSync &sync = *(volatile TtMmSync *)TT_MM_SYNC_ADDR;
         sync.w_ready.value = 0u;
         sync.w_free[0].value = 0u;
-        FENCE();
+        FENCE_L1();
         const uint32_t s_init = trisc_issue(0u, TT_MM_TRISC_MOE_INIT, 2u, g8_0 * 128u);
         trisc_wait(0u, s_init);
         const uint32_t pdims = (blocks << 16) | (dn_k_tiles << 8) | nt;

@@ -98,7 +98,7 @@ namespace q38pf {
                 for (uint32_t l = 0u; l < 16u; ++l) row[l] = mb;
             }
         }
-        FENCE();
+        FENCE_L1();
         // 4. TTI_REPLAY 32-lane SFPU `P = exp(S - m_new)` + `sum(P)` in Dst[432..479], 1 BF16 pack + 1 FP32 pack!
         pf_vec_unpack_f32(mx_l1, 12u, 384u);
         TTI_STALLWAIT(STALL_SFPU, WAIT_UNPACK0);
@@ -181,7 +181,7 @@ namespace q38pf {
                 for (uint32_t l = 0u; l < 16u; ++l)
                     row[l] = a;
             }
-        FENCE();
+        FENCE_L1();
         pf_vec_unpack_f32(al_l1, 12u, 128u); // Dst[128..175] = 48 rows of alpha for all 3 stacked Q-heads!
         wait_tensix(WAIT_UNPACK0);
         const uint32_t a_hf = acc_l1 + hf * 49152u, d_hf = do_l1 + hf * 49152u;
@@ -288,7 +288,7 @@ inline PfQsaFlashDiag g_qsa_diag{};
             }
         }
     }
-    FENCE();
+    FENCE_L1();
 }
 
 // Phase 2b: GQA 6:1 Shared B_kv=128 + m_rows=48 Hardware Flash-Prefill SDPA!
@@ -343,7 +343,7 @@ inline PfQsaFlashDiag g_qsa_diag{};
             const uint32_t gm_sub = sc.sub_in_addr + (gm >> 3) * (24u * TT_MM_BF16_BLOCK_BYTES);
             auto *zp = (uint32_t *)do_f32;
             for (uint32_t u = 0u; u < face_b / 4u; ++u) zp[u] = 0u;
-            FENCE();
+            FENCE_L1();
             uint32_t infl = 0u;
             for (uint32_t s = 0u; s < 96u; ++s) {
                 const uint32_t gn = s >> 2, fc = s & 3u;
@@ -411,7 +411,7 @@ inline PfQsaFlashDiag g_qsa_diag{};
             auto *acc_u = (uint32_t *)acc_l1;
             for (uint32_t i = 0u; i < n_hf * 12288u; ++i) acc_u[i] = 0u;
         }
-        FENCE();
+        FENCE_L1();
 
         constexpr uint32_t kSlotStride = 0x012000u;
         // Stripe <= 32 KV reads across 4 IDs/slot (0..3 for slot 0, 4..7 for slot 1 -> <= 8/ID, all 32 concurrent!).
@@ -566,7 +566,7 @@ inline PfQsaFlashDiag g_qsa_diag{};
                     l_cur[qh][r] = ls;
                 }
             }
-            FENCE();
+            FENCE_L1();
         }
 
         // Fused double-buffered 32-lane SFPU `(acc * inv_l) * sigmoid(Gate)` -> write all 6 Q-heads to `sub_in_addr`!
@@ -598,7 +598,7 @@ inline PfQsaFlashDiag g_qsa_diag{};
                 row[0] = row[1] = row[2] = row[3] = row[4] = row[5] = row[6] = row[7] = inv_l;
                 row[8] = row[9] = row[10] = row[11] = row[12] = row[13] = row[14] = row[15] = inv_l;
             }
-            FENCE();
+            FENCE_L1();
             noc_wait_id(NOC0_BASE, sl * 2u);
             noc_wait_id(NOC0_BASE, sl * 2u + 1u);
             if (qh >= 2u) noc_wait_id(NOC1_BASE, wr_id);

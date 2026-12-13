@@ -560,7 +560,7 @@ moe_helper_router_bf16(const BmLayerDesc &ld, uint32_t rows, bool row1, uint32_t
             if (grp > 0u) {
                 const uint32_t tx = TT_BM_L1_SCRATCH_ADDR + 0x02000u;
                 *(BmGrpTop10 *)tx = local_t10;
-                FENCE();
+                FENCE_L1();
                 const uint32_t row_owner = grp_h0 + r * g_per_r;
                 const uint32_t noc = (g_cfg.is_silicon && (grp & 1u)) ? NOC1_BASE : NOC0_BASE;
                 post_sequenced_on(noc, g_cfg.helper_coords[row_owner], grp_recv + grp * sizeof(BmGrpTop10), tx,

@@ -54,7 +54,7 @@ namespace q38bm {
 [[gnu::noinline, gnu::optimize("Os")]] static void cc_zero_l1(uint32_t l1, uint32_t bytes) {
     auto *p = (uint32_t *)l1;
     for (uint32_t i = 0u; i < (bytes >> 2); ++i) p[i] = 0u;
-    FENCE();
+    FENCE_L1();
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static void bm_sync_l1_slot(const BmLayerDesc *layers, uint32_t max_l,
@@ -222,7 +222,7 @@ namespace q38bm {
                                 const uint32_t p = p0 + it;
                                 cc_rd_sync(ch, u_ik + (p >> 2) * 4096u, ik_stg, 4096u);
                                 cc_ik_xpose((uint16_t *)ik_stg, (uint16_t *)ik_raw, (p & 3u) * 4u, 16u, true);
-                                FENCE();
+                                FENCE_L1();
                                 cc_wr_sync(ch, cc.pool_ik_pages + (uint32_t(pids[p]) * cc.qsa_layer_cnt + qi) * 1024u,
                                            ik_raw, 1024u);
                             } else {
@@ -235,7 +235,7 @@ namespace q38bm {
                                                ik_raw, 1024u);
                                     cc_ik_xpose((uint16_t *)ik_stg, (uint16_t *)ik_raw, q * 4u, vg, false);
                                 }
-                                FENCE();
+                                FENCE_L1();
                                 cc_wr_sync(ch, u_ik + it * 4096u, ik_stg, 4096u);
                             }
                         }

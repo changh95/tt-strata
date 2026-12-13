@@ -232,7 +232,7 @@ bm_head_scan_top1_gram(const float *yr, uint32_t am, uint32_t tok0, int32_t &bk,
         bm_heap_to_row32_soa(hv, ht, *(BmRowTop32 *)&op);
         op.lse_m = lm;
         op.lse_s = ls;
-        FENCE();
+        FENCE_L1();
         if (r != h) {
             const uint32_t noc = (g_cfg.is_silicon && (ch & 1u)) ? NOC1_BASE : NOC0_BASE;
             post_sequenced_on(noc, g_cfg.helper_coords[r], s2_rx + ch * sizeof(BmRowPkt), out_a, send_b,
@@ -271,7 +271,7 @@ bm_head_scan_top1_gram(const float *yr, uint32_t am, uint32_t tok0, int32_t &bk,
         }
         tx.lse_m = lm;
         tx.lse_s = ls;
-        FENCE();
+        FENCE_L1();
         const uint32_t root_base = TT_BM_L1_SUB_BUF_ADDR + g_cfg.chip_idx * pkt_bytes;
         const uint32_t noc = (g_cfg.is_silicon && (r & 1u)) ? NOC1_BASE : NOC0_BASE;
         if (need_lse) {
@@ -325,7 +325,7 @@ bm_load_embed_fallback(const BmGlobalDesc &gd, const int32_t *token_ids, uint32_
                             dp[w] = sp[st * 8u + w];
                     }
                 }
-                FENCE();
+                FENCE_L1();
             }
         }
         mcast_all_src_dst(TT_BM_L1_X_ACT_ADDR, TT_BM_L1_X_ACT_ADDR, xb);
@@ -472,7 +472,7 @@ bm_head_merge_chips_row_os(uint32_t r, uint32_t rows, uint32_t pkt_bytes, bool n
                     }
                 }
                 *(BmWorkerTop1 *)(TT_BM_L1_SUB_BUF_ADDR + g_cfg.chip_idx * sizeof(BmWorkerTop1)) = chip_top;
-                FENCE();
+                FENCE_L1();
                 if (g_cfg.num_chips > 1u)
                     bm_ring_ag_root(TT_BM_L1_SUB_BUF_ADDR, sizeof(BmWorkerTop1));
                 BmWorkerTop1 glob = *(const BmWorkerTop1 *)TT_BM_L1_SUB_BUF_ADDR;
@@ -526,7 +526,7 @@ bm_head_merge_chips_row_os(uint32_t r, uint32_t rows, uint32_t pkt_bytes, bool n
                             cd_lse[r] = {lm, ls, {0u, 0u}};
                     }
                 }
-                FENCE();
+                FENCE_L1();
                 if (g_cfg.num_chips > 1u)
                     bm_ring_ag_root(TT_BM_L1_SUB_BUF_ADDR, pkt_bytes);
                 auto *g32 = (BmRowTop32 *)TT_BM_L1_TOP32_ADDR;
@@ -568,7 +568,7 @@ bm_head_merge_chips_row_os(uint32_t r, uint32_t rows, uint32_t pkt_bytes, bool n
                     }
                 }
                 if (g_cfg.chip_idx == 0u && gd.top32_dram_addr != 0u) {
-                    FENCE();
+                    FENCE_L1();
                     noc_write_async(g_cfg.dram_coord[0], gd.top32_dram_addr, TT_BM_L1_TOP32_ADDR,
                                     rows * sizeof(BmRowTop32), ID_SYNC);
                     if (need_lse) {
@@ -582,7 +582,7 @@ bm_head_merge_chips_row_os(uint32_t r, uint32_t rows, uint32_t pkt_bytes, bool n
                 auto *tb = (int32_t *)TT_BM_L1_SUB_BUF_ADDR;
                 for (uint32_t r = 0u; r < rows; ++r)
                     tb[r] = st.top1_tok[r];
-                FENCE();
+                FENCE_L1();
                 mcast_all_src_dst(TT_BM_L1_SUB_BUF_ADDR, TT_BM_L1_SUB_BUF_ADDR, rows * 4u);
             }
             round_release(r_top);
@@ -600,7 +600,7 @@ bm_head_merge_chips_row_os(uint32_t r, uint32_t rows, uint32_t pkt_bytes, bool n
                     bm_head_merge_chips_row_os(r, rows, pkt_bytes, need_lse, cmd.inv_temperature, tx[r - r0],
                                                lm_tx[r - r0], ls_tx[r - r0]);
                 }
-                FENCE();
+                FENCE_L1();
                 const uint32_t nr = (r1 > r0) ? (r1 - r0) : 0u;
                 if (nr > 0u && need_lse) {
                     noc_write_async(g_cfg.root_noc0, TT_BM_L1_LSE_ADDR + r0 * 4u, TT_BM_L1_LEAD_EXTRA_ADDR + 0x02000u,
@@ -854,7 +854,7 @@ bm_head_merge_chips_row_os(uint32_t r, uint32_t rows, uint32_t pkt_bytes, bool n
 
     if (!need_top32) {
         const uint32_t wt_l1 = TT_BM_L1_SCRATCH_ADDR + 0x01000u;
-        FENCE();
+        FENCE_L1();
         if (by_ch) {
             const uint32_t ch = h & 7u, sub = h >> 3, sub_cnt = nh >> 3;
             const uint32_t ldr_base = TT_BM_L1_SCRATCH_ADDR + 0x04000u;
@@ -872,7 +872,7 @@ bm_head_merge_chips_row_os(uint32_t r, uint32_t rows, uint32_t pkt_bytes, bool n
                         }
                     }
                 }
-                FENCE();
+                FENCE_L1();
                 round_contribute(wt_l1, TT_BM_L1_LEAD_EXTRA_ADDR + ch * sizeof(BmWorkerTop1), sizeof(BmWorkerTop1), ch,
                                  r_top);
             }
@@ -895,7 +895,7 @@ bm_head_merge_chips_row_os(uint32_t r, uint32_t rows, uint32_t pkt_bytes, bool n
             bm_heap_to_row32_soa(hv, l1_ht[r], w32[r]);
         }
     }
-    FENCE();
+    FENCE_L1();
     if (by_ch) {
         bm_head_par_merge_top32(w32_l1, rows, pkt_bytes, need_lse, cmd.inv_temperature, r_s1, r_s2, r_top);
     } else {

@@ -200,7 +200,7 @@ static inline void qsa_gather_strips_bf16(uint32_t strip0, uint32_t nst, uint32_
             auto *ik_d = (uint32_t *)ikn_priv;
             for (uint32_t w = 0u; w < 64u; ++w)
                 ik_d[w] = ik_s[w];
-            FENCE();
+            FENCE_L1();
 
             // Zero unused rows 4..7 of last odd idx_q pass OVERLAPPED while helpers run r_prep (0 us!)
             const uint32_t iq_npass = (R_u + 1u) >> 1;
@@ -411,7 +411,7 @@ static inline void qsa_gather_strips_bf16(uint32_t strip0, uint32_t nst, uint32_
                 bm_qsa_update_user_tail(ld, gd, us, cmd.user_pos[u], R_u, use_bfp4, save_ckpt, kvn_loc, ikn_loc,
                                         tmp_loc, tkv_loc, ml, true, !kv_only && can_defer_tail, draft_ckpt_slot,
                                         early_idx_par);
-                FENCE();
+                FENCE_L1();
                 if (kv_only) {
                     post_sequenced(g_cfg.root_noc0, 0u, 0u, 0u, TT_BM_L1_HANDOFF_ADDR + (8u + u) * 16u, r_out);
                     wait_round(r_out);
@@ -529,14 +529,14 @@ static inline void qsa_gather_strips_bf16(uint32_t strip0, uint32_t nst, uint32_
             noc_wait_wr_sent(NOC1_BASE, 0u);
         if (jt < 6u) {
             qsa_gather_strips_bf16(jt * 16u, 16u, r, rows, in_tmp);
-            FENCE();
+            FENCE_L1();
             sfpu_qsa_norm_rope(in_tmp, qn_w, 256u, rope_r, out_tmp);
             round_contribute(out_tmp, TT_BM_L1_SUB_BUF_ADDR + kQsaSubQOff + r * 6144u + jt * 1024u, 1024u, job, r_prep);
         } else if (jt == 6u) {
             qsa_gather_strips_bf16(192u, 16u, r, rows, in_tmp);
             qsa_gather_strips_bf16(208u, 16u, r, rows, in_tmp + 512u);
             qsa_gather_strips_bf16(256u, 8u, r, rows, in_tmp + 1024u);
-            FENCE();
+            FENCE_L1();
             sfpu_qsa_norm_rope(in_tmp, kn_w, 256u, rope_r, out_tmp);
             sfpu_setup_f32(false);
             sfpu_unpack_bf16_to_dst(in_tmp + 512u, 256u, 0u);
@@ -549,7 +549,7 @@ static inline void qsa_gather_strips_bf16(uint32_t strip0, uint32_t nst, uint32_
         } else {
             const uint32_t ih = jt - 7u;
             qsa_gather_strips_bf16(224u + ih * 8u, 8u, r, rows, in_tmp);
-            FENCE();
+            FENCE_L1();
             sfpu_qsa_norm_rope(in_tmp, iqn_w, 128u, rope_r, out_tmp);
             const auto *fp = (const float *)out_tmp;
             const uint32_t bf_l1 = out_tmp + 512u;
@@ -561,7 +561,7 @@ static inline void qsa_gather_strips_bf16(uint32_t strip0, uint32_t nst, uint32_
                 bp[d + 2u] = q38_f32_to_bf16(f2);
                 bp[d + 3u] = q38_f32_to_bf16(f3);
             }
-            FENCE();
+            FENCE_L1();
             const uint32_t u = r / R_u, t = r - u * R_u;
             const uint32_t iq_u_bytes = ((R_u + 1u) >> 1) * 2048u;
             const uint32_t dst_b =

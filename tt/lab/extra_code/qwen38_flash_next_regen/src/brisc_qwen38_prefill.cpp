@@ -604,7 +604,7 @@ extern "C" void brisc_main() {
         dispatch_cmd(cmd, st_l1);
         pf_sync_chip();
         if (g_cfg.is_root) {
-            FENCE();
+            FENCE_L1();
             st_l1.done_seq = seen_seq;
             FENCE();
         }

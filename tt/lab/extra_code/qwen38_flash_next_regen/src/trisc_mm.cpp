@@ -573,22 +573,22 @@ extern "C" [[gnu::optimize("Os")]] void trisc_main() {
             FENCE();
         } else if (cmd == TT_MM_TRISC_MOE_EXT) {
             run_moe_ext_trisc(args[0], args[1], args[2], args[3], args[4]);
-            FENCE();
+            FENCE_L1();
         } else if (cmd == TT_MM_TRISC_MOE_TRX) {
             run_moe_trx_trisc(args[0], args[1], args[2], args[3], args[4]);
-            FENCE();
+            FENCE_L1();
         } else if (cmd == TT_MM_TRISC_QSA_PREP1B) {
             run_qsa_prep1b_trisc(args[0], args[1], args[2], args[3], args[4]);
-            FENCE();
+            FENCE_L1();
         } else if (cmd == TT_MM_TRISC_GDN_INV8) {
             run_gdn_inv8_trisc(args[0], args[1], args[2]);
-            FENCE();
+            FENCE_L1();
         } else if (cmd == TT_MM_TRISC_MOE_TOP10) {
             run_moe_top10_trisc(args[0], args[1], args[2], args[3], args[4]);
-            FENCE();
+            FENCE_L1();
         } else if (cmd == TT_MM_TRISC_QSA_FILT) {
             run_qsa_filt_trisc(args[0], args[1], args[2], args[3], args[4]);
-            FENCE();
+            FENCE_L1();
 #endif
         }
         box.done = seen = seq;

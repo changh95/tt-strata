@@ -100,7 +100,7 @@ static inline void qsa_reset_l1_tails() {
             for (uint32_t i = 0u; i < 16u; ++i)
                 tile[i * 16u + row] = ik_pkg[kt * 16u + i];
         }
-        FENCE();
+        FENCE_L1();
         noc_write_sync(g_cfg.dram_coord[bch], gbase, strip_l1, 4096u);
     }
 
@@ -235,7 +235,7 @@ static inline void qsa_pack_1tok_bfp8(const float *tok256, uint8_t *exp16, uint8
             for (uint32_t i = 0u; i < 16u; ++i)
                 tile[i * 16u + row] = ik_pkg[kt * 16u + i];
         }
-        FENCE();
+        FENCE_L1();
         noc_write_sync(g_cfg.dram_coord[bch], gbase, strip_l1, 4096u);
         round_contribute(0u, 0u, 0u, blocks + 0u, r_out);
     }
@@ -255,7 +255,7 @@ static inline void qsa_pack_1tok_bfp8(const float *tok256, uint8_t *exp16, uint8
         for (uint32_t i = 0u; i < cnt; ++i) {
             eb[(i >> 3) * 16u + (i & 7u) * 2u] = ms[b0 + i] - m_max;
         }
-        FENCE();
+        FENCE_L1();
         sfpu_unpack_f32(exp_l1, 1u, 0u);
         TTI_STALLWAIT(STALL_SFPU, WAIT_UNPACK0);
         TTI_SFPLOAD(0u, 3u, 0u, 0u);
@@ -445,7 +445,7 @@ static inline void qsa_pack_1tok_bfp8(const float *tok256, uint8_t *exp16, uint8
             }
         }
         TTI_SETADC(1u, 0u, 2u, 0u);
-        FENCE();
+        FENCE_L1();
 
         for (uint32_t qh = 0u; qh < 6u; ++qh) {
             const uint32_t dst_h = use_tree_merge ? (54u + qh * 8u + ch) : qh;
@@ -519,7 +519,7 @@ static inline void qsa_pack_1tok_bfp8(const float *tok256, uint8_t *exp16, uint8
                 mp->l = lh;
                 sfpu_pack_blocks(0u, 4u, mp_l1 + uint32_t(offsetof(DecQsaPart, o)));
                 TTI_SETADC(1u, 0u, 2u, 0u);
-                FENCE();
+                FENCE_L1();
                 const uint32_t noc = (g_cfg.is_silicon && (g & 1u)) ? NOC1_BASE : NOC0_BASE;
                 post_sequenced_on(noc, g_cfg.helper_coords[qh], TT_DEC_L1_SCRATCH_ADDR + g * sizeof(DecQsaPart), mp_l1,
                                   sizeof(DecQsaPart), TT_DEC_L1_HANDOFF_ADDR + (16u + g) * 16u, r_heads);
@@ -766,7 +766,7 @@ static inline void qsa_pack_1tok_bfp8(const float *tok256, uint8_t *exp16, uint8
                 bp[d + 2u] = q38_f32_to_bf16(f2);
                 bp[d + 3u] = q38_f32_to_bf16(f3);
             }
-            FENCE();
+            FENCE_L1();
             const uint32_t noc = (g_cfg.is_silicon && (job & 1u)) ? NOC1_BASE : NOC0_BASE;
             for (uint32_t kt = 0u; kt < 7u; ++kt) {
                 noc_write_async_on(noc, g_cfg.root_noc0, TT_DEC_L1_SUB_BUF_ADDR + 0x3800u + kt * 256u + ih * 32u,

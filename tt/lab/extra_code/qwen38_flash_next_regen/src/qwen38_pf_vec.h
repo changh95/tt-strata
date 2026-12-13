@@ -149,7 +149,7 @@ static inline void pf_vec_unpack_f32(uint32_t l1_addr, uint32_t blocks, uint32_t
     TTI_SETC16(5u, 4u);
     set_base_cfg(L1Base::Unpack0, l1_addr);
     (void)PHYS_RD32(TENSIX_CFG_BASE + uint32_t(L1Base::Unpack0) * 4u);
-    FENCE();
+    FENCE_L1();
     tensix_instruction(TT_OP_SETADC(1u, 1u, 0u, n_rows * 16u - 1u));
     tensix_instruction(TT_OP_SETADC(1u, 0u, 2u, 0u));
     TTI_SETADC(1u, 1u, 1u, 0u);

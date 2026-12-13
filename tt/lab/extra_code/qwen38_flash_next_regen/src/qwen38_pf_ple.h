@@ -125,7 +125,7 @@ static inline float pf_ple_sumsq_bf16_2560(uint32_t bf_l1, uint32_t tmp_sc) {
                 }
             }
         }
-        FENCE();
+        FENCE_L1();
 
         const uint32_t nkw_a = nk_l1 + s * 5120u, nqw_a = nq_l1 + s * 5120u, ncw_a = nc_l1 + s * 5120u;
         pf_vec_setup(false);
@@ -245,7 +245,7 @@ static inline float pf_ple_sumsq_bf16_2560(uint32_t bf_l1, uint32_t tmp_sc) {
                     for (uint32_t u = 0u; u < 1280u; ++u) zp[u] = 0u;
                 }
             }
-            FENCE();
+            FENCE_L1();
             noc_write_chunked_on(NOC1_BASE, g_cfg.dram_noc1[s], halo_base + g_cfg.chip_idx * kHaloChB, hbuf, kHaloChB,
                                  ID_OUT_WR, 0u);
             noc_wait_id(NOC1_BASE, ID_OUT_WR);
@@ -305,7 +305,7 @@ static inline float pf_ple_sumsq_bf16_2560(uint32_t bf_l1, uint32_t tmp_sc) {
             for (uint32_t i = 0u; i < 64u; ++i)
                 nb_p[k * 64u + i] = ihb[src_sl * TT_Q38_DIM + d0 + i];
         }
-        FENCE();
+        FENCE_L1();
         pf_vec_unpack_bf16(cw_b, 16u, 128u);
 
         const uint32_t h_fc_tmp = TT_PF_L1_ARENA_ADDR + 0x48000u; // 4 x 512 B = 2 KB face-tiled BF16 H_res staging!
@@ -334,7 +334,7 @@ static inline float pf_ple_sumsq_bf16_2560(uint32_t bf_l1, uint32_t tmp_sc) {
                     auto *dp = (uint32_t *)(h_buf + r * 128u + fc * 32u);
                     for (uint32_t u = 0u; u < 8u; ++u) dp[u] = sp[u];
                 }
-            FENCE();
+            FENCE_L1();
             // 32-lane SFPU 4-tap dilation-3 conv1d + SiLU + gated + BF16 H_res for ALL `nt <= 16` tokens!
             pf_vec_unpack_bf16(n_buf + 0u * 128u, 64u, 0u);  // t - 9
             pf_vec_unpack_bf16_fast(n_buf + 3u * 128u, 64u, 64u); // t - 6
@@ -397,7 +397,7 @@ static inline float pf_ple_sumsq_bf16_2560(uint32_t bf_l1, uint32_t tmp_sc) {
                     auto *dp = (uint32_t *)(h_fc_tmp + fc * 512u + r * 32u);
                     for (uint32_t u = 0u; u < 8u; ++u) dp[u] = sp[u];
                 }
-            FENCE();
+            FENCE_L1();
             for (uint32_t fc = 0u; fc < 4u; ++fc)
                 noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[lch], h_blk + fc * 2048u + r0 * 32u,
                                    h_fc_tmp + fc * 512u, nt_bytes, ID_OUT_WR, true, (w + fc) & 3u);
@@ -417,7 +417,7 @@ static inline float pf_ple_sumsq_bf16_2560(uint32_t bf_l1, uint32_t tmp_sc) {
                 auto *dp = (uint32_t *)(g_buf + sl * 128u);
                 for (uint32_t u = 0u; u < 32u; ++u) dp[u] = sp[u];
             }
-            FENCE();
+            FENCE_L1();
             for (uint32_t sl = 0u; sl < 9u; ++sl)
                 noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[s], seg_hist_addr + sl * 5120u + d0 * 2u,
                                    g_buf + sl * 128u, 128u, ID_OUT_WR, true, w & 3u);

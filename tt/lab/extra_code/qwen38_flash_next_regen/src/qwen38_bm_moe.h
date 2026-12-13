@@ -438,7 +438,7 @@ moe_shared_swiglu_os(const BmMoeUnion &uni, uint32_t h, uint32_t nh, uint32_t ro
                         const uint32_t ack_l1 = TT_BM_L1_SCRATCH_ADDR + 0x03800u;
                         noc_wait_wr_sent(NOC0_BASE, 0u);
                         *(volatile uint32_t *)ack_l1 = seq_i;
-                        FENCE();
+                        FENCE_L1();
                         const uint32_t grp_base = (sub << 3) | (ch & 4u);
                         for (uint32_t r_dst = 0u; r_dst < 3u; ++r_dst) {
                             noc_write_1_on(NOC0_BASE, g_cfg.helper_coords[grp_base + r_dst],
@@ -578,7 +578,7 @@ moe_sh_dn_bf16_rows(uint32_t stg, uint32_t dn_k_tiles, uint32_t wfmt, uint32_t s
                 dp[r * 16u + l] = yp[l];
         }
     }
-    FENCE();
+    FENCE_L1();
 }
 
 [[gnu::noinline]] static void moe_down_gather_route(uint32_t dma_noc, uint32_t dma_me, uint32_t swi_stride,
@@ -758,7 +758,7 @@ inline bool g_lane_p3 = false;
     auto *pa = (float *)dst;
     const auto *p3 = (const float *)(TT_BM_L1_LANE_P3_ADDR + blk * rows * 64u);
     for (uint32_t i = 0u; i < rows * 16u; ++i) pa[i] += p3[i];
-    FENCE(); // the SFPU sum reads the part next
+    FENCE_L1(); // the SFPU sum reads the part next
 }
 
 // Q-L B3: write `bytes` of L1 at `src` to the lane record at offset `off`: the host's pinned buffer (non-posted NoC writes
@@ -768,7 +768,7 @@ inline bool g_lane_p3 = false;
     const bool host = (gd.lane_rec_host_lo | gd.lane_rec_host_hi) != 0u;
     uint64_t a = host ? (((uint64_t(gd.lane_rec_host_hi) << 32) | gd.lane_rec_host_lo) + off) : uint64_t(gd.lane_rec_dram_addr + off);
     auto *b = (volatile uint32_t *)(NOC0_BASE + NOC_WRITE_BUF * NOC_CMD_BUF_OFFSET);
-    FENCE();
+    FENCE_L1();
     while (bytes != 0u) {
         const uint32_t len = (bytes < 16384u) ? bytes : 16384u;
         while (b[NOC_CMD_CTRL >> 2]) {
@@ -966,7 +966,7 @@ inline bool g_lane_p3 = false;
                     }
                 }
             }
-            FENCE();
+            FENCE_L1();
             const uint32_t noc = (g_cfg.is_silicon && (blk & 1u)) ? NOC1_BASE : NOC0_BASE;
             for (uint32_t g = 0u; g + 1u < ng; ++g) {
                 noc_write_1_on(noc, g_cfg.root_noc0,
@@ -1079,7 +1079,7 @@ run_moe_step(const BmLayerDesc &ld, uint32_t rows, bool prefetched_rtr, const Bm
                 // The log's own entry count (rlog[0]): it also lists the CPU lane's experts, which left uni.n_unique (B3).
                 const uint32_t n_log = ((const volatile uint16_t *)(TT_BM_L1_SUB_BUF_ADDR + kMoeRouteLogOff))[0];
                 const uint32_t rbytes = (4u + n_log * 2u + 63u) & ~63u;
-                FENCE();
+                FENCE_L1();
                 noc_write_async(g_cfg.dram_coord[0], gd.route_log_dram_addr + layer_idx * rstride,
                                 TT_BM_L1_SUB_BUF_ADDR + kMoeRouteLogOff, (rbytes < rstride) ? rbytes : rstride,
                                 ID_SLOT_ROW);

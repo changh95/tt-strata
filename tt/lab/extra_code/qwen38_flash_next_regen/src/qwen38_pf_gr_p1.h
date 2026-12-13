@@ -56,7 +56,7 @@ static inline uint32_t pf_hres_blk_off(uint32_t s, uint32_t lgm, uint32_t gn) {
             }
         }
         noc_wait_id(NOC0_BASE, ID_AUX0);
-        FENCE();
+        FENCE_L1();
         pf_hw_tr_setup(false);
         for (uint32_t kg = 0u; kg < 20u; ++kg)
             pf_hw_tr_block8(bf_rm + kg * 256u, 5120u, bf_tr + kg * 8u * 512u, 512u, 16u, 8u);
@@ -218,7 +218,7 @@ static inline void pf_gr_load_prev_out_to_dst(const PfScratchDesc &sc, uint32_t 
         const uint32_t ss_slot = ss_slots + s * 256u;
         auto *cp = (uint32_t *)ss_slot;
         for (uint32_t r = 0u; r < 64u; ++r) cp[r] = sp[r * 16u];
-        FENCE();
+        FENCE_L1();
         const uint32_t oid = lgm * 4u + s, own_w = oid % nw, slot = oid / nw;
         const uint32_t dst_l1 = ss_inbox + (slot * 40u + gn) * 256u;
         if (own_w == w) {
@@ -262,7 +262,7 @@ static inline void pf_gr_load_prev_out_to_dst(const PfScratchDesc &sc, uint32_t 
                         for (uint32_t l = 0u; l < 8u; ++l) row[l] = pk;
                     }
                 }
-                FENCE();
+                FENCE_L1();
                 cached_cf_lgm = lgm;
             }
             trisc_wait(0u, p0);
@@ -304,7 +304,7 @@ static inline void pf_gr_load_prev_out_to_dst(const PfScratchDesc &sc, uint32_t 
         }
         for (uint32_t r = 0u; r < 64u; ++r)
             out_ir[r] = q38_rsqrtf(out_ir[r] * (1.0f / float(TT_Q38_DIM)) + 1e-6f);
-        FENCE();
+        FENCE_L1();
         if (g_cfg.is_root) {
             auto *dp = (uint32_t *)(inv_all + oid * 256u);
             const auto *sp = (const uint32_t *)(ss_out + 4096u);
@@ -331,7 +331,7 @@ static inline void pf_gr_load_prev_out_to_dst(const PfScratchDesc &sc, uint32_t 
                 hcf[(fc * 4u + 2u) * 16u + l] = wv;
                 hcf[(fc * 4u + 3u) * 16u + l] = wv;
             }
-        FENCE();
+        FENCE_L1();
     };
     if (t_lo < t_hi) {
         pf_vec_set_pack_bfp8_16t();
@@ -365,7 +365,7 @@ static inline void pf_gr_load_prev_out_to_dst(const PfScratchDesc &sc, uint32_t 
                     uint32_t *row = irb + r * 8u;
                     for (uint32_t l = 0u; l < 8u; ++l) row[l] = pk;
                 }
-                FENCE();
+                FENCE_L1();
                 cur_ir_lgm = lgm;
                 reload_ir = 1u;
             }

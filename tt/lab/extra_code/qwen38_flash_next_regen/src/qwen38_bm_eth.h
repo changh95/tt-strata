@@ -25,7 +25,7 @@ static inline void noc_mcast_chunk(uint32_t noc, uint32_t rect, uint32_t src_l1,
     if (bytes == 0u) {
         return;
     }
-    FENCE();
+    FENCE_L1();
     const bool same = (src_l1 == dst_l1);
     if (g_cfg.num_cores <= 1u) {
         if (!same) {
@@ -86,7 +86,7 @@ static inline void noc_mcast_chunk(uint32_t noc, uint32_t rect, uint32_t src_l1,
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] inline void mcast_all_begin(bool same) {
-    FENCE();
+    FENCE_L1();
     if (g_cfg.is_silicon && g_cfg.mcast_count[0] > 1u && g_cfg.mcast_count[1] > 1u) {
         const uint32_t cb0 = NOC0_BASE + NOC_CAST_BUF * NOC_CMD_BUF_OFFSET;
         const uint32_t cb1 = NOC1_BASE + NOC_CAST_BUF * NOC_CMD_BUF_OFFSET;
@@ -178,7 +178,7 @@ inline bool bm_p2p_use(uint32_t stride_bytes) {
     const uint32_t seq_src = TT_BM_L1_ETH_TRIG_ADDR + 64u + parity * 16u;
     const uint32_t src_self = buf_base + self * stride_bytes;
     PHYS_WR32(seq_src, seq);
-    FENCE();
+    FENCE_L1();
 
     const uint32_t wb = NOC0_BASE + NOC_WRITE_BUF * NOC_CMD_BUF_OFFSET;
     while (PHYS_RD32(wb + NOC_CMD_CTRL)) {
@@ -261,7 +261,7 @@ inline bool bm_p2p_use(uint32_t stride_bytes) {
     const uint32_t seq_src = TT_BM_L1_ETH_TRIG_ADDR + 64u + parity * 16u;
     const uint32_t src_self = buf_base + self * ctrl_stride;
     PHYS_WR32(seq_src, seq);
-    FENCE();
+    FENCE_L1();
     const uint32_t wb = NOC0_BASE + NOC_WRITE_BUF * NOC_CMD_BUF_OFFSET;
     while (PHYS_RD32(wb + NOC_CMD_CTRL)) {
     }
@@ -342,7 +342,7 @@ inline bool bm_p2p_use(uint32_t stride_bytes) {
     trig->dst_base = buf_base;
     trig->dst_stride = stride_bytes;
     trig->flags = TT_ETH_FLAG_HOP1_NOTIFY;
-    FENCE();
+    FENCE_L1();
     for (uint32_t lane = 0u; lane < TT_QB2_ETH_LANES; ++lane) {
         noc_write_async(g_cfg.eth_coords[lane], TT_ETH_TRIGGER_ADDR + 4u, TT_BM_L1_ETH_TRIG_ADDR + 4u, 28u, ID_ETH);
     }
@@ -355,13 +355,13 @@ inline uint32_t bm_eth_fire_ag(uint32_t buf_base, uint32_t stride_bytes) {
     if (g_eth_seq == 0u || g_eth_seq == TT_ETH_STOP) {
         g_eth_seq = 1u;
     }
-    FENCE();
+    FENCE_L1();
     if (buf_base != g_last_eth_base || stride_bytes != g_last_eth_stride) {
         bm_ring_ag_prime(buf_base, stride_bytes);
     }
     noc_wait_id(NOC0_BASE, ID_ETH);
     PHYS_WR32(TT_BM_L1_ETH_TRIG_ADDR, g_eth_seq);
-    FENCE();
+    FENCE_L1();
     for (uint32_t lane = 0u; lane < TT_QB2_ETH_LANES; ++lane) {
         noc_write_async(g_cfg.eth_coords[lane], TT_ETH_TRIGGER_ADDR, TT_BM_L1_ETH_TRIG_ADDR, 4u, ID_ETH);
     }

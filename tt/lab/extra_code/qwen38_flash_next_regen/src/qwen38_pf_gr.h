@@ -111,7 +111,7 @@ namespace q38pf {
                     for (uint32_t r = 0u; r < 64u; ++r)
                         for (uint32_t s = 0u; s < 4u; ++s) ij[r * 4u + s] = q38_bf16_to_f32(f20[r * 16u + s]);
                 }
-                FENCE();
+                FENCE_L1();
                 if (save_inj_addr != 0u)
                     noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[lch], save_inj_addr + (lgm >> 3) * 1024u, inj_l1,
                                        1024u, ID_OUT_WR, true, w & 3u);
@@ -200,7 +200,7 @@ namespace q38pf {
                     for (uint32_t u = 0u; u < (64u - vr) * 4u; ++u) dp[u] = 0u;
                 }
             }
-            FENCE();
+            FENCE_L1();
         }
         const uint32_t dst_off = ((lgm >> 3) * 40u + gn) * x_blk_b;
         noc_write_chunked_on(NOC1_BASE, g_cfg.dram_noc1[lch], x_dst_base + dst_off, cur_out, x_blk_b,
@@ -249,7 +249,7 @@ namespace q38pf {
                     for (uint32_t l = 0u; l < 8u; ++l) row[l] = pk;
                 }
             }
-            FENCE();
+            FENCE_L1();
             cur_lgm = lgm;
         }
         pf_gr_load_prev_out_to_dst(sc, seq_len, lgm, gn, false, true, po_l1, 0u, prev_is_bfp8);

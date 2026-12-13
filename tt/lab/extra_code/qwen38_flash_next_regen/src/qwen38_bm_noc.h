@@ -304,14 +304,14 @@ static inline void noc_write_async(uint32_t dst_coord, uint32_t dst_addr, uint32
     if (bytes == 0u) {
         return;
     }
-    FENCE();
+    FENCE_L1();
     noc_write_async(dst_coord, dst_addr, src_l1, bytes, ID_SYNC);
     noc_wait_id(NOC0_BASE, ID_SYNC);
 }
 
 [[gnu::noinline]] static void post_sequenced_on(uint32_t noc, uint32_t dst_coord, uint32_t dst_addr, uint32_t src_l1,
                                                 uint32_t bytes, uint32_t flag_addr, uint32_t seq) {
-    FENCE();
+    FENCE_L1();
     auto *b = (volatile uint32_t *)(noc + NOC_WRITE_BUF * NOC_CMD_BUF_OFFSET);
     while (bytes != 0u) {
         const uint32_t len = (bytes < 16384u) ? bytes : 16384u;
@@ -332,7 +332,7 @@ static inline void noc_write_async(uint32_t dst_coord, uint32_t dst_addr, uint32
     noc_wait_wr_sent(noc, ID_SEQ);
     const uint32_t seq_src = TT_BM_L1_SEQ_SRC_ADDR + ((noc == NOC1_BASE) ? 16u : 0u);
     PHYS_WR32(seq_src, seq);
-    FENCE();
+    FENCE_L1();
     while (b[NOC_CMD_CTRL >> 2]) {
     }
     b[NOC_TARG_ADDR_LO >> 2] = seq_src;
@@ -353,7 +353,7 @@ static inline void post_seq_prime(uint32_t seq) {
     }
     PHYS_WR32(TT_BM_L1_SEQ_SRC_ADDR, seq);
     PHYS_WR32(TT_BM_L1_SEQ_SRC_ADDR + 16u, seq);
-    FENCE();
+    FENCE_L1();
 }
 
 static inline void post_sequenced_primed_on(uint32_t noc, uint32_t dst_coord, uint32_t dst_addr, uint32_t src_l1,

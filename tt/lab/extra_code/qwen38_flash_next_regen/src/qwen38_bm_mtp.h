@@ -109,7 +109,7 @@ bm_hres_select_rows(uint32_t prev_rows, uint32_t new_rows, const uint32_t *src_r
                             }
                         }
                     }
-                    FENCE();
+                    FENCE_L1();
                     noc_write_sync(g_cfg.dram_coord[s], ttsim_hres_dram + half * 40960u, tmp_h, 40960u);
                 }
             }
@@ -184,7 +184,7 @@ bm_mtp_load_fused_strips(uint32_t s, uint32_t st0, uint32_t nst, uint32_t blocks
                     du[(lst * 8u + r) * 16u + l] = 0u;
         }
     }
-    FENCE();
+    FENCE_L1();
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static void bm_mtp_norm_1emb_os(const BmGlobalDesc &gd, uint32_t tok,
@@ -339,7 +339,7 @@ bm_mtp_input_fusion(const BmGlobalDesc &gd, const int32_t *toks, uint32_t rows, 
                         const uint32_t src_r = (r == 0u) ? emb_out : (TT_BM_L1_LEAD_EXTRA_ADDR + 0x0E000u + r * 5120u);
                         bm_mtp_pack_emb_row_os(src_r, r);
                     }
-                    FENCE();
+                    FENCE_L1();
                 }
                 mcast_all_src_dst(TT_BM_L1_X_ACT_ADDR, TT_BM_L1_X_ACT_ADDR, row1 ? 5120u : TT_BM_X_GROUP_STRIDE);
             }
@@ -356,7 +356,7 @@ bm_mtp_input_fusion(const BmGlobalDesc &gd, const int32_t *toks, uint32_t rows, 
                 if (!row1)
                     bm_mtp_pack_emb_row_os(emb_out, r);
             }
-            FENCE();
+            FENCE_L1();
             mcast_all_src_dst(TT_BM_L1_X_ACT_ADDR, TT_BM_L1_X_ACT_ADDR, row1 ? 5120u : TT_BM_X_GROUP_STRIDE);
         }
     }
@@ -398,7 +398,7 @@ bm_mtp_input_fusion(const BmGlobalDesc &gd, const int32_t *toks, uint32_t rows, 
                 auto *tp = (float *)peer_tx;
                 for (uint32_t r = 0u; r < rows; ++r)
                     tp[r] = sum8[r];
-                FENCE();
+                FENCE_L1();
                 post_sequenced(g_cfg.root_noc0, sq_slot + g_cfg.core_idx * 32u, peer_tx, vec_b,
                                TT_BM_L1_HANDOFF_ADDR + (16u + g_cfg.core_idx) * 16u, r_emb);
                 wait_exact(TT_BM_L1_HANDOFF_ADDR + 24u * 16u, r_emb);
@@ -427,7 +427,7 @@ bm_mtp_input_fusion(const BmGlobalDesc &gd, const int32_t *toks, uint32_t rows, 
                     ir_all[r] = ir;
                     ir_out[r] = ir;
                 }
-                FENCE();
+                FENCE_L1();
                 for (uint32_t l = 1u; l < 8u; ++l) {
                     post_sequenced(g_cfg.lead_coords[l], sq_slot + 512u, sq_slot + 512u, vec_b,
                                    TT_BM_L1_HANDOFF_ADDR + 24u * 16u, r_emb);
@@ -444,7 +444,7 @@ bm_mtp_input_fusion(const BmGlobalDesc &gd, const int32_t *toks, uint32_t rows, 
             auto *tp = (float *)peer_tx;
             for (uint32_t r = 0u; r < rows; ++r)
                 tp[r] = sq[r];
-            FENCE();
+            FENCE_L1();
             const uint32_t par_q = (q < 8u) ? 0u : 8u;
             const uint32_t slot = q - par_q;
             const uint32_t noc = (g_cfg.is_silicon && (slot & 1u)) ? NOC1_BASE : NOC0_BASE;
@@ -459,7 +459,7 @@ bm_mtp_input_fusion(const BmGlobalDesc &gd, const int32_t *toks, uint32_t rows, 
         auto *nw_pad = (uint32_t *)(nw_l1 + 320u);
         for (uint32_t w = 0u; w < 16u; ++w)
             nw_pad[w] = 0u;
-        FENCE();
+        FENCE_L1();
         if (row1) {
             gr64_norm_r1(h_base, nw_l1, n_base, ir_all[0]);
         } else {
@@ -543,7 +543,7 @@ bm_mtp_input_fusion(const BmGlobalDesc &gd, const int32_t *toks, uint32_t rows, 
                 for (uint32_t i = ne; i < 128u; ++i)
                     op[i] = 0u;
             }
-            FENCE();
+            FENCE_L1();
             const uint32_t da = TT_BM_L1_SUB_BUF_ADDR + g_cfg.chip_idx * ag_stride + s * out_chip_b + b * row_b;
             if (s == 3u) {
                 post_sequenced_on(noc, g_cfg.root_noc0, da, out_l1 + s * row_b, row_b,

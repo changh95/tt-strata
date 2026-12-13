@@ -19,7 +19,7 @@ static inline void fill_row4_bcast(uint32_t l1_addr, const float v[4]) {
             p[r * 16u + c + 3u] = vr;
         }
     }
-    FENCE();
+    FENCE_L1();
 }
 
 // Unpack `n_strips` (<= 16, i.e. 10 on gr64) strips (`n_strips * 128` BF16 elements) into Dst[128..]!
@@ -541,7 +541,7 @@ static inline void sfpu_unpack_bf16_strips_to_dst128(uint32_t l1_addr, uint32_t 
         }
     }
     TTI_SETADC(1u, 0u, 2u, 0u);
-    FENCE();
+    FENCE_L1();
 }
 
 // Fast R=1 slice GR Write + sumsq + RMSNorm (`n_blocks` = 5 for 20-strip 32-core silicon, 20 for 80-strip!).
@@ -636,7 +636,7 @@ static inline void sfpu_unpack_bf16_strips_to_dst128(uint32_t l1_addr, uint32_t 
         for (uint32_t w = 80u; w < 96u; ++w)
             dp[w] = 0u;
     }
-    FENCE();
+    FENCE_L1();
     return sfpu_gr_write_sumsq_half_r1(hres_f32, tmp_l1, cf, do_write, tmp_l1 + 512u, 3u);
 }
 

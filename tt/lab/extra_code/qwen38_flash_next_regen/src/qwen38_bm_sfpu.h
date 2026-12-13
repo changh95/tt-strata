@@ -45,7 +45,7 @@ constexpr float kInvSqrt2560 = 0.01976423537605237f;
 static inline void sfpu_unpack_f32(uint32_t l1_addr, uint32_t blocks, uint32_t dst_row) {
     set_base_cfg(L1Base::Unpack0, l1_addr);
     (void)PHYS_RD32(TENSIX_CFG_BASE + uint32_t(L1Base::Unpack0) * 4u);
-    FENCE();
+    FENCE_L1();
     tensix_instruction(TT_OP_SETADC(1u, 1u, 0u, blocks * 64u - 1u));
     tensix_instruction(TT_OP_SETADC(1u, 0u, 2u, 0u));
     tensix_instruction(TT_OP_SETADC(1u, 1u, 1u, dst_row * 4u));
@@ -79,7 +79,7 @@ static inline void sfpu_unpack_f32(uint32_t l1_addr, uint32_t blocks, uint32_t d
     TTI_SETC16(5u, 4u);
     set_base_cfg(L1Base::Unpack0, l1_addr);
     (void)PHYS_RD32(TENSIX_CFG_BASE + uint32_t(L1Base::Unpack0) * 4u);
-    FENCE();
+    FENCE_L1();
     tensix_instruction(TT_OP_SETADC(1u, 1u, 0u, elements - 1u));
     tensix_instruction(TT_OP_SETADC(1u, 0u, 2u, 0u));
     TTI_SETADC(1u, 1u, 1u, 0u);
@@ -316,7 +316,7 @@ static inline void sfpu_hreduce8_lreg0() {
         }
     }
     TTI_SETADC(1u, 0u, 2u, 0u);
-    FENCE();
+    FENCE_L1();
 }
 
 // 32-lane SFPU 2-part or 3-part FP32 sum + BF16 pack across `nb` (<= 8) contiguous 64-float blocks!
@@ -350,7 +350,7 @@ static inline void sfpu_hreduce8_lreg0() {
         for (uint32_t w = 0u; w < (8u - rem) * 8u; ++w)
             z[w] = 0u;
     }
-    FENCE();
+    FENCE_L1();
 }
 
 } // namespace q38bm

@@ -210,7 +210,7 @@ static inline void noc_write_chunked_on(uint32_t noc, uint32_t dst_coord, uint32
 }
 
 static inline void noc_write_sync(uint32_t dst_coord, uint32_t dst_addr, uint32_t src_l1, uint32_t bytes) {
-    FENCE();
+    FENCE_L1();
     noc_write_chunked_on(NOC0_BASE, dst_coord, dst_addr, src_l1, bytes, ID_SYNC, 0u);
     noc_wait_id(NOC0_BASE, ID_SYNC);
 }
@@ -239,7 +239,7 @@ static inline void noc_mcast_send(uint32_t noc, uint32_t rect, uint32_t src_l1, 
 }
 
 static inline void mcast_all_async(uint32_t src_l1, uint32_t dst_l1, uint32_t bytes) {
-    FENCE();
+    FENCE_L1();
     noc_mcast_setup(NOC0_BASE, g_cfg.cast_reserve);
     for (uint32_t r = 0u; r < 2u; ++r) {
         if (!g_cfg.mcast_rect[r]) {
@@ -319,7 +319,7 @@ static inline uint32_t pf_eth_dram8_start(uint32_t src_addr, uint32_t dst_base, 
     t->dst_base = dst_base;
     t->dst_stride = ch_shard;
     t->flags = (is_rs ? TT_ETH_FLAG_RS_STRIPED8 : TT_ETH_FLAG_STRIPED8) | 1u;
-    FENCE();
+    FENCE_L1();
     for (uint32_t l = 0u; l < TT_QB2_ETH_LANES; ++l) {
         noc_write_async_on(NOC0_BASE, g_cfg.eth_coords[l], TT_ETH_TRIGGER_ADDR + 4u, TT_PF_L1_ETH_TRIG_ADDR + 4u,
                            sizeof(TtQb2EthTrigger) - 4u, ID_ETH, true, 0u);

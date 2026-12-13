@@ -155,7 +155,7 @@ bm_qsa_radix_emit_par(const uint32_t *my_keys_base, uint32_t key_str, const uint
             msg[lh] = m_next;
             *(BmIdxRadix *)msg_tx = m_next;
             bm_drain_both_nocs_os();
-            FENCE();
+            FENCE_L1();
             post_seq_prime(r_bcast);
             uint32_t infl0 = 0u, infl1 = 0u;
             for (uint32_t p = 0u; p < u_nh; ++p) {
@@ -207,7 +207,7 @@ bm_qsa_radix_emit_par(const uint32_t *my_keys_base, uint32_t key_str, const uint
         auto *dst_b = (uint16_t *)tok_final;
         bm_qsa_direct_tok_master_o2(stg_pkt + lh * kTokChStr, emit_rx, r_emit, nc[lh], msg[lh], dst_b, u_nh, 0u, lh);
         bm_drain_both_nocs_os();
-        FENCE();
+        FENCE_L1();
         const uint32_t p0_t = pref[lh], p1_t = pref[lh + 1u];
         uint32_t lh_lo = 0u, lh_hi = 0u;
         bm_qsa_par_tok_lh_range(p0_t, p1_t, tot_b, u_nh, lh_lo, lh_hi);

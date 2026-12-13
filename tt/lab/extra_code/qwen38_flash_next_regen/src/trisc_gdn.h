@@ -279,7 +279,7 @@ static void run_gdn_rec_trisc2(uint32_t o_ck, uint32_t work_base) {
     };
     do_one(r0c0 & 0xFFu, (r0c0 >> 8) & 0xFFu, (float *)out_addr);
     if ((r0c0 >> 16) != 0u) do_one(0u, 0u, (float *)(out_addr + 768u));
-    FENCE();
+    FENCE_L1();
 }
 
 // Shared across TRISC0/1/2: pure RISC-V L1 parallel route-extraction scan (`t_lo..t_hi` against read-only `head[512]`)!
@@ -319,7 +319,7 @@ static void run_gdn_rec_trisc2(uint32_t o_ck, uint32_t work_base) {
         if (h9 >= 0) emit(e9, 9u, wb[9]);
     }
     out[0] = cnt;
-    FENCE();
+    FENCE_L1();
 }
 
 // Shared across TRISC0/1/2: 4-CPU parallel BFP8 `x_act -> x_tok` sub-group repack (`sg = 0..3`, `144 B` HW-tr ready)!
@@ -342,7 +342,7 @@ static void run_gdn_rec_trisc2(uint32_t o_ck, uint32_t work_base) {
             }
         }
     }
-    FENCE();
+    FENCE_L1();
 }
 
 static inline float trisc_bf16_to_f32(uint16_t b) {
@@ -436,7 +436,7 @@ static inline void trisc_qsa_norm_rope_f32(float *vec, const uint16_t *nw, uint3
             }
         }
     }
-    FENCE();
+    FENCE_L1();
 }
 
 [[gnu::noinline, gnu::optimize("Os")]] static float trisc_expf(float x) {
@@ -541,7 +541,7 @@ static inline float trisc_sigmoid(float x) {
         dst[20u] = trisc_f32_to_bf16(trisc_sigmoid(trisc_bf16_to_f32(*(const uint16_t *)(blk_l1 + n_exp_s * face_b + loc_r * 32u))));
         dst[21u] = dst[22u] = dst[23u] = 0u;
     }
-    FENCE();
+    FENCE_L1();
 }
 
 // Shared across TRISC0/1/2: O(sz) exact in-place Top-512 partition + fast 1-branch QSA indexer slab filter!
@@ -607,7 +607,7 @@ static inline float trisc_sigmoid(float x) {
                 st[1] = 512u;
             }
         }
-        FENCE();
+        FENCE_L1();
         return;
     }
     for (uint32_t gi = 0u; gi < n_my; ++gi) {
@@ -658,6 +658,6 @@ static inline float trisc_sigmoid(float x) {
         }
         st[1] = sz; st[2] = min_u; st[3] = min_b;
     }
-    FENCE();
+    FENCE_L1();
 }
 #endif // TT_MM_Q27_LAYOUT

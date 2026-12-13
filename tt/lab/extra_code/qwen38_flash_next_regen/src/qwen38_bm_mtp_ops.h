@@ -60,7 +60,7 @@ namespace q38bm {
                             for (uint32_t l = 0u; l < 16u; ++l)
                                 dp[(half * 80u + st) * 16u + l] = sp[(st * 8u + lr) * 16u + l];
                     }
-                    FENCE();
+                    FENCE_L1();
                     noc_write_sync(g_cfg.dram_coord[s], gd.ttsim_norm_addr + 40960u + u * 10240u, row_buf, 10240u);
                 }
             }
@@ -121,7 +121,7 @@ namespace q38bm {
                             for (uint32_t l = 0u; l < 16u; ++l)
                                 hd[(st * 8u + u) * 16u + l] = sp[st * 16u + l];
                     }
-                    FENCE();
+                    FENCE_L1();
                     noc_write_sync(g_cfg.dram_coord[s], gd.ttsim_hres_addr + half * 40960u, TT_BM_L1_LEAD_HRES_ADDR,
                                    40960u);
                 }

@@ -44,7 +44,7 @@ static inline void sfpu_setup_f32(bool bf16_out) {
 static inline void sfpu_unpack_f32(uint32_t l1_addr, uint32_t blocks, uint32_t dst_row) {
     set_base_cfg(L1Base::Unpack0, l1_addr);
     (void)PHYS_RD32(TENSIX_CFG_BASE + uint32_t(L1Base::Unpack0) * 4u);
-    FENCE();
+    FENCE_L1();
     tensix_instruction(TT_OP_SETADC(1u, 1u, 0u, blocks * 64u - 1u));
     tensix_instruction(TT_OP_SETADC(1u, 0u, 2u, 0u));
     tensix_instruction(TT_OP_SETADC(1u, 1u, 1u, dst_row * 4u));
@@ -65,7 +65,7 @@ static inline void sfpu_unpack_bf16_to_dst(uint32_t l1_addr, uint32_t elements, 
     TTI_SETC16(5u, 4u);
     set_base_cfg(L1Base::Unpack0, l1_addr);
     (void)PHYS_RD32(TENSIX_CFG_BASE + uint32_t(L1Base::Unpack0) * 4u);
-    FENCE();
+    FENCE_L1();
     tensix_instruction(TT_OP_SETADC(1u, 1u, 0u, elements - 1u));
     tensix_instruction(TT_OP_SETADC(1u, 0u, 2u, 0u));
     TTI_SETADC(1u, 1u, 1u, 0u);

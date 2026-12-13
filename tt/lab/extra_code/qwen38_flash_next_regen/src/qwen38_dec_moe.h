@@ -95,7 +95,7 @@ static inline bool moe_root_map_slots(uint32_t slot_row, uint32_t routes_addr, u
         }
         rl[0] = uint16_t(top_k);
         rl[1] = uint16_t(n_miss);
-        FENCE();
+        FENCE_L1();
     }
     if (slot_row != 0u) {
         q38_map_slots(ri->top_experts, top_k, srow);
@@ -686,7 +686,7 @@ struct DecRouterCand {
                     gs[l] = p0[l] + p1[l];
                     us[l] = p2[l] + p3[l];
                 }
-                FENCE();
+                FENCE_L1();
                 const uint32_t sw_out = TT_DEC_L1_SCRATCH_ADDR + 0x03000u + i * 32u;
                 sfpu_silu_mul_16_bf16(TT_DEC_L1_SCRATCH_ADDR + 0x02000u, TT_DEC_L1_SCRATCH_ADDR + 0x02040u, 1.0f,
                                       sw_out);
@@ -755,7 +755,7 @@ struct DecRouterCand {
                     gs[l] = p0[l] + p1[l];
                     us[l] = p2[l] + p3[l];
                 }
-                FENCE();
+                FENCE_L1();
                 const uint32_t sw_out = TT_DEC_L1_SCRATCH_ADDR + 0x2000u + (k * 2u + s - 8u) * 32u;
                 sfpu_silu_mul_16_bf16(TT_DEC_L1_SCRATCH_ADDR + 256u, TT_DEC_L1_SCRATCH_ADDR + 320u, 1.0f, sw_out);
                 round_contribute(sw_out, TT_DEC_L1_ROUND_STAGE_ADDR + (k * 10u + s) * 32u, 32u, k * 10u + s, r_swi);

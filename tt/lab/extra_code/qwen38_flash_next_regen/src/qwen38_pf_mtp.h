@@ -54,7 +54,7 @@ namespace q38pf {
             const auto *bf = (const uint16_t *)bf_buf;
             auto *fp = (float *)buf;
             for (uint32_t d = 0u; d < TT_Q38_DIM; ++d) fp[d] = q38_bf16_to_f32(bf[d]);
-            FENCE();
+            FENCE_L1();
             noc_write_chunked_on(NOC1_BASE, g_cfg.dram_noc1[s], stage_dram + g_cfg.chip_idx * kStreamB, buf, kStreamB,
                                  ID_OUT_WR, 0u);
             noc_write_chunked_on(NOC1_BASE, g_cfg.dram_noc1[s], dst_h, buf, kStreamB, ID_OUT_WR, 0u);
@@ -141,7 +141,7 @@ namespace q38pf {
         for (uint32_t u = 8u; u < 32u; ++u)
             dp[u] = 0u;
     }
-    FENCE();
+    FENCE_L1();
 
     // Configure Tensix ONCE for 4-tile BFP8 Row1-Broadcast MVMUL -> FP32 pack!
     wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_PACK | WAIT_FPU | WAIT_SFPU);
@@ -268,7 +268,7 @@ namespace q38pf {
     my_a[1] = best_id;
     my_a[2] = 0u;
     my_a[3] = 0u;
-    FENCE();
+    FENCE_L1();
     if (g_cfg.is_root) {
         auto *dp = (uint32_t *)(arg_l1 + w * 16u);
         dp[0] = my_a[0];
@@ -296,7 +296,7 @@ namespace q38pf {
             cp[u] = 0u;
         cp[0] = q38_f32_to_u32(cb_v);
         cp[1] = cb_id;
-        FENCE();
+        FENCE_L1();
         if (nc > 1u) {
             noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[0], sc.aux_work_addr + g_cfg.chip_idx * 64u, out_l1, 64u,
                                ID_OUT_WR, true, 0u);
@@ -373,7 +373,7 @@ namespace q38pf {
         if (nv == 0u) {
             auto *zp = (uint32_t *)out_l1;
             for (uint32_t u = 0u; u < 64u; ++u) zp[u] = 0u;
-            FENCE();
+            FENCE_L1();
             uint32_t infl = 0u;
             for (uint32_t f = 0u; f < 160u; ++f) {
                 const uint32_t gn = f >> 2, fc = f & 3u;
@@ -399,7 +399,7 @@ namespace q38pf {
                         for (uint32_t u = 0u; u < 8u; ++u) dp[r4 * 8u + u] = sp[u];
                 }
             }
-            FENCE();
+            FENCE_L1();
             built_nhw4 = true;
         }
         // 1a. Async read `nv` embeddings + 32-lane SFPU RMSNorm(2560) + HW transpose -> `sc.x_act_addr`!
@@ -416,7 +416,7 @@ namespace q38pf {
             for (uint32_t u = 0u; u < 1280u; ++u) zp[u] = 0u;
         }
         noc_wait_id(NOC0_BASE, ID_AUX0);
-        FENCE();
+        FENCE_L1();
         pf_vec_setup(false);
         for (uint32_t r = 0u; r < nv; ++r) {
             const uint32_t er = e_l1 + r * 5120u;
@@ -500,7 +500,7 @@ namespace q38pf {
         }
         for (uint32_t r = 0u; r < 8u; ++r)
             for (uint32_t c = 0u; c < 16u; ++c) tf[r * 16u + c] = ir_v[r];
-        FENCE();
+        FENCE_L1();
         pf_vec_restore_f32_unpack();
         pf_vec_unpack_f32(tmp_sc, 2u, 128u);
         TTI_STALLWAIT(STALL_SFPU, WAIT_UNPACK0);
@@ -592,7 +592,7 @@ namespace q38pf {
                     auto *zp = (uint32_t *)(ho_l1 + fc * 2048u + vr * 32u);
                     for (uint32_t u = 0u; u < (64u - vr) * 8u; ++u) zp[u] = 0u;
                 }
-                FENCE();
+                FENCE_L1();
             }
             noc_write_chunked_on(NOC1_BASE, g_cfg.dram_noc1[lch], sc.hres_addr + pf_hres_blk_off(s, lgm, gn), ho_l1,
                                  8192u, ID_OUT_WR, (w + s) & 3u);

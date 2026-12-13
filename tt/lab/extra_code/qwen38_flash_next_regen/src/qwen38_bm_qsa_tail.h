@@ -128,7 +128,7 @@ struct BmQsaDefTail {
         for (uint32_t i = 0u; i < 16u; ++i)
             tile[i * 16u + row] = ik_pkg[kt * 16u + i];
     }
-    FENCE();
+    FENCE_L1();
     noc_write_async(g_cfg.dram_coord[bch], gbase, strip_l1, 4096u, 1u);
     noc_wait_id(NOC0_BASE, 1u);
 }
@@ -243,7 +243,7 @@ bm_qsa_update_user_tail(const BmLayerDesc &ld, const BmGlobalDesc &gd, uint32_t 
                 bm_pack_kv4_bfp8_half_fast(&tail->k[0][0], kv_pkg);
                 bm_pack_kv4_bfp8_half_fast(&tail->v[0][0], kv_pkg + half_bytes);
             }
-            FENCE();
+            FENCE_L1();
             noc_write_async(g_cfg.dram_coord[bch],
                             ld.state_addr + uslot * ld.state_slot_stride + (blk >> 3) * blk_bytes, kv_l1, blk_bytes,
                             1u);
@@ -298,7 +298,7 @@ bm_qsa_update_user_tail(const BmLayerDesc &ld, const BmGlobalDesc &gd, uint32_t 
     } else {
         meta_out.union_cnt = 0u;
     }
-    FENCE();
+    FENCE_L1();
 }
 
 // Hot -O2 inner reduction + fused 32-bin Pass-0 histogram for 16 scored idx_k blocks x <=2 tokens!
@@ -453,7 +453,7 @@ bm_qsa_update_user_tail(const BmLayerDesc &ld, const BmGlobalDesc &gd, uint32_t 
         const uint32_t cnt = (n_act - b0 < 32u) ? (n_act - b0) : 32u;
         for (uint32_t i = 0u; i < cnt; ++i)
             eb[(i >> 3) * 16u + (i & 7u) * 2u] = ms[b0 + i] - m_max;
-        FENCE();
+        FENCE_L1();
         sfpu_unpack_f32(exp_l1, 1u, 0u);
         TTI_STALLWAIT(STALL_SFPU, WAIT_UNPACK0);
         TTI_SFPLOAD(0u, 3u, 0u, 0u);

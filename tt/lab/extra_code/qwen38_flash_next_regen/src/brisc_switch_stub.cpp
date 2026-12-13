@@ -11,6 +11,12 @@
 #define S_RD32(a) (*(volatile uint32_t *)(a))
 #define S_WR32(a, v) do { *(volatile uint32_t *)(a) = (v); } while (0)
 #define S_FENCE() __asm__ volatile("fence rw, rw" ::: "memory")
+// tt-strata Q-L U1-1: fw.h's FENCE_L1, inline (the stub has its own 2 KB budget): the flag word is in L1 before the mcast reads it.
+#define S_FENCE_L1()                                                                                                   \
+    do {                                                                                                               \
+        uint32_t fence_l1_word;                                                                                        \
+        __asm__ volatile("fence rw, rw\n\tlw %0, 0(x0)\n\taddi x0, %0, 0" : "=&r"(fence_l1_word) : : "memory");        \
+    } while (0)
 
 namespace {
 
@@ -163,7 +169,7 @@ switch_stub_entry(uint32_t is_root, uint32_t root_noc0, uint32_t dram_ch0_noc0, 
         stub_mcast_send(mcast_r1, off, chunk);
     }
     *(volatile uint32_t *)kFlagAddr = d.done_seq;
-    S_FENCE();
+    S_FENCE_L1();
     stub_mcast_send(mcast_r0, kFlagAddr, 16u);
     stub_mcast_send(mcast_r1, kFlagAddr, 16u);
     while ((S_RD32(kNoc0 + kWrSent + 14u * 4u) & 0xFFu) != 0u) {

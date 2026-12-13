@@ -78,12 +78,12 @@ static inline uint32_t pf_xact_a_mode(uint32_t seq_len) {
                 const float wv = q38_bf16_to_f32(cwb[l * 4u + k]);
                 for (uint32_t r = 0u; r < 4u; ++r) cwd[k * 64u + r * 16u + l] = wv;
             }
-        FENCE();
+        FENCE_L1();
 
         if (!seg_has_valid) {
             auto *op = (uint32_t *)out_l1;
             for (uint32_t i = 0u; i < 512u; ++i) op[i] = 0u;
-            FENCE();
+            FENCE_L1();
             for (uint32_t gm = gm_lo; gm < gm_hi; ++gm) {
                 noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[ch], dst_base + gm * 2048u, out_l1, 2048u, ID_OUT_WR,
                                    true, w & 3u);
@@ -138,7 +138,7 @@ static inline uint32_t pf_xact_a_mode(uint32_t seq_len) {
                 for (uint32_t l = 0u; l < 16u; ++l)
                     hbf[t * 16u + l] = reset_state ? 0u : q38_f32_to_bf16(hf[t * 16u + l]);
         }
-        FENCE();
+        FENCE_L1();
 
         // Pass B: Zero-DRAM-wait, zero-pack-stall ping-pong (`Dst[0..63]` / `Dst[192..255]`) 4-tap conv1d + SiLU!
         pf_vec_restore_f32_unpack();
@@ -171,7 +171,7 @@ static inline uint32_t pf_xact_a_mode(uint32_t seq_len) {
                 auto *op = (uint16_t *)prev_out;
                 for (uint32_t i = prev_nr * 16u; i < 64u * 16u; ++i) op[i] = 0u;
             }
-            FENCE();
+            FENCE_L1();
             noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[ch], dst_base + prev_gm * 2048u, prev_out, 2048u, prev_wid,
                                true, w & 3u);
             prev_packed = false;
@@ -262,7 +262,7 @@ static inline uint32_t pf_xact_a_mode(uint32_t seq_len) {
                 if (bi >= 2u) noc_wait_id(NOC1_BASE, wr_id);
                 auto *op = (uint32_t *)cur_out;
                 for (uint32_t i = 0u; i < 512u; ++i) op[i] = 0u;
-                FENCE();
+                FENCE_L1();
                 noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[ch], dst_base + gm * 2048u, cur_out, 2048u, wr_id, true,
                                    w & 3u);
             }
@@ -275,7 +275,7 @@ static inline uint32_t pf_xact_a_mode(uint32_t seq_len) {
             const auto *final_h = (const uint16_t *)(seg_bf + final_h_off);
             auto *ho = (float *)hist_l1;
             for (uint32_t i = 0u; i < 48u; ++i) ho[i] = q38_bf16_to_f32(final_h[i]);
-            FENCE();
+            FENCE_L1();
             const uint32_t aux_off = g_pack.active ? (g_pack.uslot[seg] * ld.aux_slot_stride) : 0u;
             noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[ch], ld.aux_state_addr + aux_off + slot * 192u, hist_l1, 192u,
                                ID_OUT_WR, true, w & 3u);
@@ -301,7 +301,7 @@ static inline uint32_t pf_xact_a_mode(uint32_t seq_len) {
                 dp[64u + r * 16u + l] = nv;
             }
         }
-        FENCE();
+        FENCE_L1();
         pf_vec_set_pack_fmt(false);
         pf_vec_restore_f32_unpack();
         pf_vec_unpack_f32(db_dup, 2u, 128u); // Dst[128..131]=db, Dst[132..135]=neg_exp_al!
@@ -425,7 +425,7 @@ static inline uint32_t pf_xact_a_mode(uint32_t seq_len) {
                 go[r * 2u + 1u] = 0u;
             }
         }
-        FENCE();
+        FENCE_L1();
         for (uint32_t vh = 0u; vh < 12u; ++vh) {
             noc_write_async_on(NOC1_BASE, g_cfg.dram_noc1[vh & 7u],
                                sc.aux_work_addr + kGdnGbOff + ((vh >> 3) * n_ck + gm * 2u) * 256u, gb_out + vh * 512u,
@@ -466,7 +466,7 @@ static inline uint32_t pf_xact_a_mode(uint32_t seq_len) {
                 nwd[cb * 64u + r * 16u + l] = v;
         }
     }
-    FENCE();
+    FENCE_L1();
 
     pf_vec_setup(true);
     // Record 11-insn `SFPLUTFP32` sigmoid (slots 0..10) + 9-insn sumsq MAD (slots 11..19) ONCE!
@@ -536,7 +536,7 @@ static inline uint32_t pf_xact_a_mode(uint32_t seq_len) {
             row[0] = row[1] = row[2] = row[3] = row[4] = row[5] = row[6] = row[7] = ir;
             row[8] = row[9] = row[10] = row[11] = row[12] = row[13] = row[14] = row[15] = ir;
         }
-        FENCE();
+        FENCE_L1();
         if (wr_idx >= 2u) noc_wait_id(NOC1_BASE, wr_id);
 
         // Unpack `ir_l1` -> Dst[256..319], then process 4 faces at a time (2 blocks) via 1-cycle TTI_INCRWC!
