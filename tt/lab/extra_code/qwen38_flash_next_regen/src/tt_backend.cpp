@@ -384,7 +384,12 @@ void silicon_pci_mem_rd_bytes(uint64_t paddr, void *dst, uint32_t size) {
     if (target.wc && size >= 64u) {
         copy_from_mmio_wc(dst, target.ptr, size);
     } else {
+        // tt-strata Q-L U1-3 (tt-lab upstream 837f531 / ea39590, mmio_fence.h): as the WC path above, no earlier write (to a BAR
+        // or to host memory the chip reads) may pass this read; and nothing the caller reads after it (host memory the chip wrote
+        // ahead of the value) is read before it. On x86-64 the second is a compiler barrier.
+        _mm_mfence();
         copy_from_mmio_scalar(dst, target.ptr, size);
+        __asm__ __volatile__("" ::: "memory");
     }
 }
 
