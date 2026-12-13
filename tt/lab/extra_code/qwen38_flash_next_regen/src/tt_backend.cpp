@@ -466,6 +466,21 @@ uint32_t read_u32(TtSimApi &api, uint64_t addr) {
     return value;
 }
 
+// tt-strata Q-L U1-5 (tt-lab upstream 837f531): the ARC firmware keeps its kernel throttle state at L1 0x10-0x1F of every Tensix
+// (tt-metal's MEM_L1_ARC_FW_SCRATCH) and writes it at any time. A BRISC image keeps those bytes empty (brisc.ld starts code at
+// 0x20) and is written around them.
+void write_brisc_image(TtSimApi &api, uint64_t l1_zero, const uint8_t *image, uint32_t size) {
+    constexpr uint32_t arc_lo = 0x10u, arc_hi = 0x20u;
+    if (size <= arc_lo) {
+        api.pci_mem_wr_bytes(l1_zero, image, size);
+        return;
+    }
+    api.pci_mem_wr_bytes(l1_zero, image, arc_lo);
+    if (size > arc_hi) {
+        api.pci_mem_wr_bytes(l1_zero + arc_hi, image + arc_hi, size - arc_hi);
+    }
+}
+
 uint32_t dram_coord(size_t channel) {
     static constexpr uint32_t coords[bh_dram_channels] = {
         17 | (12 << 6), 17 | (15 << 6), 17 | (18 << 6), 17 | (21 << 6),
@@ -1741,10 +1756,12 @@ void start_brisc_firmware(TtSimApi &api, TtMeshConfig mesh) {
         write_u32(api, tile_l1_addr(shard, TT_L1_SENTINEL_ADDR), 0);
         write_u32(api, tile_l1_addr(shard, TT_L1_GO_ADDR), 0);
         write_u32(api, tile_reg_addr(shard, soft_reset_addr), all_riscv_reset_bits);
+        // tt-strata Q-L U1-5: land the reset before the image overwrites code a BRISC left running may be executing.
+        (void)read_u32(api, tile_reg_addr(shard, soft_reset_addr));
         const uint32_t counters[TT_MAX_SHARDS] = {};
         api.pci_mem_wr_bytes(tile_l1_addr(shard, TT_L1_ALLGATHER_ARRIVE_ADDR), counters, sizeof(counters));
         api.pci_mem_wr_bytes(tile_l1_addr(shard, TT_L1_ALLGATHER_TARGET_ADDR), counters, sizeof(counters));
-        api.pci_mem_wr_bytes(tile_l1_addr(shard, 0), brisc_program, sizeof(brisc_program));
+        write_brisc_image(api, tile_l1_addr(shard, 0), brisc_program, uint32_t(sizeof(brisc_program)));
     }
     for (size_t shard = 0; shard < mesh.shard_count; ++shard) {
         write_u32(api, tile_reg_addr(shard, soft_reset_addr), all_riscv_reset_bits & ~brisc_soft_reset_bit);
@@ -3163,6 +3180,9 @@ bool run_qb2_mm_bench(TtFirmwareBackend backend, const char *sim_path, size_t ch
                 mm_open_reg(runtime.api, chip, coord);
                 write_u32(runtime.api, qb2_scratch_reg_addr(chip, soft_reset_addr), all_riscv_reset_bits);
             }
+            if (!chip_grid_coords[chip].empty()) { // tt-strata Q-L U1-5: the resets land before any image write
+                (void)read_u32(runtime.api, qb2_scratch_reg_addr(chip, soft_reset_addr));
+            }
         }
     };
 
@@ -3201,7 +3221,7 @@ bool run_qb2_mm_bench(TtFirmwareBackend backend, const char *sim_path, size_t ch
         for (size_t chip = 0; chip < chips; ++chip) {
             for (uint32_t coord : chip_grid_coords[chip]) {
                 mm_open_l1(runtime.api, chip, coord);
-                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, 0u), brisc_mm_program, sizeof(brisc_mm_program));
+                write_brisc_image(runtime.api, qb2_scratch_l1_addr(chip, 0u), brisc_mm_program, uint32_t(sizeof(brisc_mm_program)));
                 runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_MM_TRISC0_ADDR), trisc0_mm_program,
                                              sizeof(trisc0_mm_program));
                 runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_MM_TRISC1_ADDR), trisc1_mm_program,
@@ -3961,6 +3981,9 @@ void TtQb2Session::hold_all_brisc() {
             mm_open_reg(impl_->runtime.api, chip, coord);
             write_u32(impl_->runtime.api, qb2_scratch_reg_addr(chip, soft_reset_addr), all_riscv_reset_bits);
         }
+        if (!impl_->grids[r].coords.empty()) { // tt-strata Q-L U1-5: the resets land before any image write (as fast_boot_image)
+            (void)read_u32(impl_->runtime.api, qb2_scratch_reg_addr(chip, soft_reset_addr));
+        }
     }
 }
 
@@ -3968,7 +3991,7 @@ void TtQb2Session::load_brisc_program(size_t r, const uint8_t *elf_bin, size_t e
     const uint32_t chip = impl_->grids.at(r).chip_id;
     for (uint32_t coord : impl_->grids[r].coords) {
         mm_open_l1(impl_->runtime.api, chip, coord);
-        impl_->runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, 0u), elf_bin, uint32_t(elf_size));
+        write_brisc_image(impl_->runtime.api, qb2_scratch_l1_addr(chip, 0u), elf_bin, uint32_t(elf_size));
     }
 }
 
@@ -4121,8 +4144,7 @@ void TtQb2Session::fast_boot_image(const uint8_t *brisc_bin, size_t brisc_size, 
                     impl_->runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, tr2_addr), tr2_pad.data(),
                                                         uint32_t(tr2_pad.size()));
                 }
-                impl_->runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, 0u), brisc_pad.data(),
-                                                    uint32_t(brisc_pad_sz));
+                write_brisc_image(impl_->runtime.api, qb2_scratch_l1_addr(chip, 0u), brisc_pad.data(), uint32_t(brisc_pad_sz));
             }
         }
         for (const auto &[y0, y1] : row_runs) {

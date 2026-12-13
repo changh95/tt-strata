@@ -219,7 +219,7 @@ bool run_qb2_hostread_bench(TtFirmwareBackend backend, const char *sim_path, siz
         for (size_t chip = 0; chip < chips; ++chip) {
             for (uint32_t coord : cores[chip]) {
                 mm_open_l1(runtime.api, chip, coord);
-                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, 0u), brisc_hostread_program, sizeof(brisc_hostread_program));
+                write_brisc_image(runtime.api, qb2_scratch_l1_addr(chip, 0u), brisc_hostread_program, uint32_t(sizeof(brisc_hostread_program)));
                 runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR), &zero_cfg, sizeof(zero_cfg));
                 runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_RESULT_ADDR), &zero_res, sizeof(zero_res));
                 read_u32(runtime.api, qb2_scratch_l1_addr(chip, TT_HR_RESULT_ADDR));
@@ -666,7 +666,7 @@ int run_qb2_hostpin_probe(TtFirmwareBackend backend, const char *sim_path, size_
         for (size_t chip = 0; chip < chips; ++chip) {
             for (uint32_t coord : cores[chip]) {
                 mm_open_l1(runtime.api, chip, coord);
-                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, 0u), brisc_hostread_program, sizeof(brisc_hostread_program));
+                write_brisc_image(runtime.api, qb2_scratch_l1_addr(chip, 0u), brisc_hostread_program, uint32_t(sizeof(brisc_hostread_program)));
                 runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR), &zero_cfg, sizeof(zero_cfg));
                 runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_RESULT_ADDR), &zero_res, sizeof(zero_res));
                 read_u32(runtime.api, qb2_scratch_l1_addr(chip, TT_HR_RESULT_ADDR));
@@ -1090,7 +1090,7 @@ int run_qb2_hostwrite_probe(TtFirmwareBackend backend, const char *sim_path, siz
         const TtHostWriteResult zero_wres{};
         for (size_t chip = 0; chip < chips; ++chip) {
             mm_open_l1(runtime.api, chip, core[chip]);
-            runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, 0u), brisc_hostread_program, sizeof(brisc_hostread_program));
+            write_brisc_image(runtime.api, qb2_scratch_l1_addr(chip, 0u), brisc_hostread_program, uint32_t(sizeof(brisc_hostread_program)));
             runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR), &zero_cfg, sizeof(zero_cfg));
             runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_RESULT_ADDR), &zero_res, sizeof(zero_res));
             runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HW_RESULT_ADDR), &zero_wres, sizeof(zero_wres));
@@ -1442,7 +1442,7 @@ int run_qb2_hostwrite_bulk(TtFirmwareBackend backend, const char *sim_path, size
         for (size_t chip = 0; chip < chips; ++chip) {
             for (uint32_t c : cores[chip]) {
                 mm_open_l1(runtime.api, chip, c);
-                runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, 0u), brisc_hostread_program, sizeof(brisc_hostread_program));
+                write_brisc_image(runtime.api, qb2_scratch_l1_addr(chip, 0u), brisc_hostread_program, uint32_t(sizeof(brisc_hostread_program)));
                 runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_CFG_ADDR), &zero_cfg, sizeof(zero_cfg));
                 runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HR_RESULT_ADDR), &zero_res, sizeof(zero_res));
                 runtime.api.pci_mem_wr_bytes(qb2_scratch_l1_addr(chip, TT_HW_RESULT_ADDR), &zero_wres, sizeof(zero_wres));
