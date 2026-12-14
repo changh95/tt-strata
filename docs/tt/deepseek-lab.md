@@ -513,6 +513,10 @@ the stream's token (exact), within 0.25 nat of it (near), or not (hard): gate G5
 | --- | --- | --- | --- | --- |
 | the same pack form, `--act-quant model` (self-check) | 1,048 | 1,018 | 13 | **17** |
 | BFP4 experts, `--act-quant model` | 1,048 | 994 | 13 | **41** |
+| forward: streams from BFP4 experts, judged by the pack form (`--act-quant model`; Qwen's Ref A' direction) | 1,052 | 999 | 12 | **41** |
+
+Both directions give 41. For scale, Qwen's gate A3 bound was Ref A' hard <= 15 over about 1,110 tokens, which the device met with
+BFP4 experts (11). That number had no FP8 simulation in its reference; this one carries the floor of 17 below.
 
 **The self-check is not all exact, and that is the oracle's noise floor, not a bug.** A per-layer comparison of a whole prefill with
 prefill-then-decode on the `sky` stream (`tt/ref/ds_pfdec.py`, ds_ref bc3e12ac):
