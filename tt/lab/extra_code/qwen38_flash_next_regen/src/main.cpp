@@ -25,6 +25,8 @@
 #include <iostream>
 #include <limits>
 #include <optional>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -334,6 +336,16 @@ int main(int argc, char **argv) {
             pf_opts.prompt = argv[++i];
         } else if (command == "qwen38-pf-run" && arg == "--prompt-file" && has_value) {
             pf_opts.prompt_file = argv[++i];
+        } else if (command == "qwen38-pf-run" && arg == "--tokens-file" && has_value) {
+            // tt-strata Q-L U2-0: comma-separated token ids from a file (a 128K prompt's ids exceed one argument's 128 KiB).
+            std::ifstream tf(argv[++i]);
+            if (!tf) {
+                std::cerr << "cannot read --tokens-file " << argv[i] << "\n";
+                return 2;
+            }
+            static std::string tokens_file_csv;
+            tokens_file_csv.assign(std::istreambuf_iterator<char>(tf), std::istreambuf_iterator<char>());
+            prompt = tokens_file_csv.c_str();
         } else if (command == "qwen38-pf-run" && arg == "--handoff" && has_value) {
             pf_opts.handoff = argv[++i];
         } else if (command == "qwen38-pf-run" && arg == "--dump-logits" && has_value) {
