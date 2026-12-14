@@ -360,6 +360,10 @@ static inline void pf_load_descriptors() {
     g_gr_diag = {};
     g_moe_diag = {};
     for (uint32_t i = 0u; i < 11u; ++i) { g_moe_sub[i] = 0u; g_gq_sub[i] = 0u; }
+#if defined(TT_PF_WITH_FLASH_PROBE)
+    g_flash_probe_layer = 0u; // tt-strata Q-L U2-0: this command's QSA layers start at record 0
+    for (uint32_t i = 0u; i < TT_PF_FLASH_PROBE_LAYERS * 4u; ++i) PHYS_WR32(TT_PF_FLASH_PROBE_ADDR + i * 4u, 0u);
+#endif
 
     const uint32_t te0 = wall_clock_lo();
     pf_gr_init_hres_from_embed(gd, sc, cmd.seq_len, cmd.valid_len);

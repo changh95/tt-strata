@@ -12,6 +12,18 @@
 
 namespace q38pf {
 
+#if defined(TT_PF_WITH_FLASH_PROBE)
+// tt-strata Q-L U2-0 (opt-in probe build, `make.py --env TT_PF_FLASH_PROBE=1`): per core and per QSA layer of a command, the flash
+// stage's busy cycles (entry to its final barrier), union KV blocks, KV DMA wait cycles and tiles, at TT_PF_FLASH_PROBE_ADDR (the
+// status slot past PfStatus; non-root cores never write it). qwen38-pf-dev reads every core after each chunk (TT_PF_FLASH_PROBE_OUT).
+struct PfFlashProbe {
+    uint32_t busy, union_blks, kv_wait, tiles;
+};
+#define TT_PF_FLASH_PROBE_ADDR (TT_PF_L1_STATUS_ADDR + 0x200u)
+#define TT_PF_FLASH_PROBE_LAYERS 12u
+inline uint32_t g_flash_probe_layer = 0u;
+#endif
+
 // 2-half batched 32-lane SFPU + TTI_REPLAY online Flash softmax for ALL 6 Q-heads (`m_rows = 48` per half!):
 // Unpacks ALL `n_kc * 48 <= 384` rows into `Dst[0..383]`, shared mask in `Dst[384..511]`, `red`/`mx` in `Dst[384..431]`,
 // `sum(P)` in `Dst[432..479]` -> 3x fewer drains, 3x fewer pack-format toggles, 11.5x fewer exp MMIO writes!
@@ -296,6 +308,10 @@ inline PfQsaFlashDiag g_qsa_diag{};
                                                 uint32_t seq_len, uint32_t valid_len, uint32_t tail_ch = 0u) {
     if (g_cfg.is_root) g_qsa_diag = {};
     const uint32_t w = g_cfg.core_idx, nw = g_cfg.num_cores;
+#if defined(TT_PF_WITH_FLASH_PROBE)
+    const uint32_t fp_t0 = wall_clock_lo();
+    uint32_t fp_union = 0u, fp_kvw = 0u, fp_tiles = 0u;
+#endif
     const uint32_t n_qb = seq_len >> 4, qb_per_ch = (n_qb + 7u) >> 3;
     const uint32_t end_pos = pos0 + valid_len, end_blk = end_pos >> 2;
 
@@ -390,6 +406,10 @@ inline PfQsaFlashDiag g_qsa_diag{};
             noc_wait_id(NOC0_BASE, ID_AUX1);
             n_u = pf_qsa_union_sel(pos0, t0_u, nt, end_blk_u, sel_l1, bmap, ublk, umsk);
         }
+#if defined(TT_PF_WITH_FLASH_PROBE)
+        fp_union += n_u;
+        ++fp_tiles;
+#endif
         noc_wait_id(NOC0_BASE, ID_AUX0);
         if (is_1hf) {
             const uint32_t q_u32 = tok_sz * 8u, q_b = q_u32 * 4u, dt_b = q_b * 6u;
@@ -438,6 +458,9 @@ inline PfQsaFlashDiag g_qsa_diag{};
             const uint32_t tk0 = wall_clock_lo();
             wait_kv32(sl, nb);
             const uint32_t tk1 = wall_clock_lo();
+#if defined(TT_PF_WITH_FLASH_PROBE)
+            fp_kvw += tk1 - tk0;
+#endif
             pf_qsa_fused_kv_tr_setup(i0 == 0u);
             for (uint32_t kc = 0u; kc < n_kc; ++kc) {
                 const uint32_t nb_k = (nb - kc * 4u < 4u) ? (nb - kc * 4u) : 4u;
@@ -698,6 +721,16 @@ inline PfQsaFlashDiag g_qsa_diag{};
         for (uint32_t qb4 = qb4_0 + w_sp; qb4 < qb4_end; qb4 += nw)
             run_tile(qb4, 2u);
     }
+#if defined(TT_PF_WITH_FLASH_PROBE)
+    if (g_flash_probe_layer < TT_PF_FLASH_PROBE_LAYERS) {
+        auto *fp = (volatile PfFlashProbe *)(TT_PF_FLASH_PROBE_ADDR + g_flash_probe_layer * sizeof(PfFlashProbe));
+        fp->busy = wall_clock_lo() - fp_t0;
+        fp->union_blks = fp_union;
+        fp->kv_wait = fp_kvw;
+        fp->tiles = fp_tiles;
+    }
+    ++g_flash_probe_layer;
+#endif
     pf_sync_chip();
 }
 

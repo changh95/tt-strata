@@ -395,6 +395,31 @@ bool run_qwen38_pf_device(const Qwen38PfRunOpts &opts) {
 
                 std::vector<PfStatus> st;
                 rt.wait_cmd(cmd_seq, cmd.op, st, 30.0);
+#if defined(TT_PF_WITH_FLASH_PROBE)
+                // tt-strata Q-L U2-0: every core's flash counters for this chunk's QSA layers -> CSV (TT_PF_FLASH_PROBE_OUT).
+                if (const char *fp_out = std::getenv("TT_PF_FLASH_PROBE_OUT"); fp_out && *fp_out) {
+                    static FILE *fp_csv = nullptr;
+                    if (!fp_csv) {
+                        fp_csv = std::fopen(fp_out, "w");
+                        if (!fp_csv) throw std::runtime_error(std::string("cannot write ") + fp_out);
+                        std::fprintf(fp_csv, "pos0,valid_len,chip,worker,layer,busy,union_blks,kv_wait,tiles\n");
+                    }
+                    for (size_t c = 0; c < rt.num_chips(); ++c) {
+                        const TtQb2ChipGrid &g = rt.session().grid(c);
+                        const uint32_t g_cols = uint32_t(g.cols.size());
+                        for (uint32_t ci = 0u; ci < rt.num_cores(); ++ci) {
+                            const uint32_t coord = g.cols[ci % g_cols] | (g.rows[ci / g_cols] << 6);
+                            uint32_t rec[12u * 4u]{};
+                            rt.session().read_l1(c, coord, TT_PF_L1_STATUS_ADDR + 0x200u, rec, sizeof(rec));
+                            for (uint32_t l = 0u; l < 12u; ++l)
+                                if (rec[l * 4u] != 0u)
+                                    std::fprintf(fp_csv, "%u,%u,%zu,%u,%u,%u,%u,%u,%u\n", pos0, valid_len, c, ci, l, rec[l * 4u],
+                                                 rec[l * 4u + 1u], rec[l * 4u + 2u], rec[l * 4u + 3u]);
+                        }
+                    }
+                    std::fflush(fp_csv);
+                }
+#endif
                 uint32_t max_c = 0u;
                 for (const auto &s : st)
                     if (s.total_cycles > max_c) max_c = s.total_cycles;

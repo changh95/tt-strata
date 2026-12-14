@@ -15,6 +15,9 @@ def rules(ctx):
     # tt-strata Q-L B3: the batch_mtp P2P+pull stress helper (TT_BM_FLAG_P2P_PULL_STRESS) is opt-in so the serving image keeps
     # its code room: `--env TT_BM_PULL_STRESS=1` builds it into the firmware and lets the host accept TT_Q38_P2P_PULL_STRESS.
     pull_stress_opts = ['-DTT_BM_WITH_PULL_STRESS=1'] if ctx.env.get('TT_BM_PULL_STRESS', '0') == '1' else []
+    # tt-strata Q-L U2-0: per-core prefill flash counters (opt-in probe build: `--env TT_PF_FLASH_PROBE=1`; firmware and host).
+    if ctx.env.get('TT_PF_FLASH_PROBE', '0') == '1':
+        pull_stress_opts = pull_stress_opts + ['-DTT_PF_WITH_FLASH_PROBE=1']
     compile_opts += pull_stress_opts
 
     sfpi_path = ctx.env.get('SFPI_PATH', ctx.path.expanduser('~/sfpi-7.76.0'))
