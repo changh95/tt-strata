@@ -1205,3 +1205,29 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   - U2-2 (prefill matmul weight prefetch), each tile's start-up hidden behind the last slab, and the 128K indexer (16% of prefill)
     stay as candidates in `docs/tt/ttlab-upstream-2026-12.md`.
   - Q-L U ends here: U1 in serving, U2-0 measured, U2-1/U2-2 not built.
+
+## 2026-12-14: milestone Q-D (DeepSeek V4.1-Flash on T2, tt-lab base) approved; D0 started
+- **Plan:** `strata-data/handoff/2026-12-14/ds-plan.md`. Research behind it was read-only:
+  - model and pack facts (docs/DEEPSEEK41.md, docs/tt/deepseek-t2-fit.md, Strata's src/dsv41);
+  - Tenstorrent's 32-chip Galaxy port (tt-metal branches `ssinghal/dsv4p1-*`; its exact model math, KV budget and a list of
+    numerical pitfalls);
+  - our engine's reuse map: host and infrastructure about 70-80% reusable; about two thirds of the model firmware is new.
+- **Phases:**
+  - D0: recon and data.
+  - D1: CPU reference Ref A'-DS from the pack.
+  - D2: feasibility probes: experts in their own 2-bit codes on the device (a Tensix codebook-decode kernel) vs. BFP4; DRAM fit;
+    Engram.
+  - D3: the single-user engine.
+  - D4: serving.
+  - D5: speed.
+  - D3-D5 get their own plans.
+- **Owner (2026-12-14):**
+  - plan approved;
+  - **the official 2.00 bpw set first** (not the Coder);
+  - D0 downloads approved.
+- **D0 downloads**, `strata-data/downloads/ds/dl-ds0.sh` (md5 30b176ad), about 257 GB at the revisions Strata pins:
+  - the 2.00 shards (138.24 GB);
+  - the Engram IQ4_NL table (110.6 GB);
+  - the DSpark drafter (7.98 GB);
+  - Unsloth's metadata shard;
+  - config.json and inference/model.py.
