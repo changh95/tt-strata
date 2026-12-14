@@ -266,8 +266,10 @@ geometry. The per-layer clamp arrays `swiglu_clamp_exp` and `swiglu_clamp_shexp`
   - a batch of sequences against each one alone;
   - the count of rounding sites per mode;
   - a tiny GGUF written by the test, loaded through `GgufPack` / `PackWeights` (metadata, 3-D wo_a, expert slabs, the integer tables,
-    the Engram file): the same logits.
-- 2026-12-14: 21 passed in 1.1 s.
+    the Engram file): the same logits;
+  - the expert LRU bound;
+  - the CLI on that GGUF: `logits` (rows, top-1 and target log-probs, the dump) and `generate` with a word-level tokenizer.
+- 2026-12-14: 23 passed in 1.2 s.
 - Mutation check (scratch, not committed): each of these breaks fails a test:
   - the attention's own pre-mix instead of the lagged one;
   - no candidate masking;
@@ -334,6 +336,11 @@ $PY tt/ref/ds_ref.py logits --ids IDS.json --out <data>/ref/ds/NAME.jsonl --dump
   - the routing of each layer (ids and weights);
   - the final normed hidden state.
 - `--layers N` stops after layer N-1 and applies the final collapse, norm and head to that state. It is for plumbing only.
+- What each run needs:
+  - `--layers 1` needs the shards with layer 0's tensors, the embedding and the head, but not the Engram file;
+  - `--layers 2` and more need the Engram file too (layer 1 is an Engram layer);
+  - the whole model needs all four shards and the Engram file.
+  - A tensor of a file that is not there fails before any work, with the list of missing shards.
 
 **Open questions (model.py could not settle them).**
 1. `kernel.py` and `engram.py` are not in the download.
