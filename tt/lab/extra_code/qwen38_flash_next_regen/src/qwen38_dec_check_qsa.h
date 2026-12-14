@@ -424,10 +424,14 @@ inline bool check_qsa4096(q38dec_rt::Qwen38DecRuntime &rt) {
         kv_max = std::max(kv_max, std::fabs(v_got_u[i] - v_ref_u[i]));
     }
     float ik_max = 0.0f;
+    // tt-strata Q-L (2026-12-14): the strip is transposed, as pack_bf16_tensix_rows writes it and every track reads it: block row r,
+    // element kt * 16 + c sits at tile kt, index c * 16 + r. This check used to read row r as 16 contiguous values (tile[c]), which
+    // for r = 0 compares element 0 and then 15 zeros: queue306-310's "ik_max 2.55" on every build, the original included.
+    constexpr uint32_t kRow = (1024u >> 3) & 15u; // block 1024: lb 128, group 8, row 0
     for (uint32_t kt = 0u; kt < 8u; ++kt) {
-        const auto *row0 = (const uint16_t *)(ik_strip_got + kt * 512u);
+        const auto *tile = (const uint16_t *)(ik_strip_got + kt * 512u);
         for (uint32_t c = 0u; c < 16u; ++c) {
-            const float g = q38_bf16_to_f32(row0[c]);
+            const float g = q38_bf16_to_f32(tile[c * 16u + kRow]);
             const float r = q38_bf16_to_f32(q38_f32_to_bf16(ik_ref[kt * 16u + c]));
             ik_max = std::max(ik_max, std::fabs(g - r));
         }
