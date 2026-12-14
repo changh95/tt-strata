@@ -726,6 +726,10 @@ def write_gguf(path: Path, kv: dict, tensors: list):
         return struct.pack("<Q", len(b)) + b
 
     def val(kind, v):
+        if kind == "u16":
+            return struct.pack("<IH", 2, v)
+        if kind == "i32":
+            return struct.pack("<Ii", 5, v)
         if kind == "u32":
             return struct.pack("<II", 4, v)
         if kind == "f32":
@@ -756,7 +760,8 @@ def write_gguf(path: Path, kv: dict, tensors: list):
     path.write_bytes(bytes(out + data))
 
 
-def gguf_of(cfg, w, d: Path):
+def gguf_of(cfg, w, d: Path, split: bool = False):
+    """The tiny model as a pack: one file, or (split) two shards the way gguf-split writes them, shard 2 with only the split keys."""
     A = "deepseek41."
     kv = {"general.architecture": ("str", "deepseek41"), A + "block_count": ("u32", cfg.n_layers),
           A + "embedding_length": ("u32", cfg.dim), A + "attention.head_count": ("u32", cfg.n_heads),
@@ -791,17 +796,26 @@ def gguf_of(cfg, w, d: Path):
                 ts.append((f"blk.{li}.{ds_ref.LAYER_TENSORS[k]}", f32(t), 0))
         for r, base in ds_ref.EXPERT_TENSORS.items():
             ts.append((f"blk.{li}.{base}", f32(w["experts"][li][r]), 0))       # [E, out, in] -> ne [in, out, E]
-    write_gguf(d / "tiny-00001-of-00001.gguf", kv, ts)
+    if split:
+        cut = next(i for i, t in enumerate(ts) if t[0].startswith("blk.1."))
+        kv["split.count"] = ("u32", 2)
+        write_gguf(d / "tiny-00001-of-00002.gguf", kv | {"split.no": ("u16", 0), "split.tensors.count": ("i32", len(ts))}, ts[:cut])
+        write_gguf(d / "tiny-00002-of-00002.gguf", {"split.no": ("u16", 1), "split.count": ("u16", 2),
+                                                    "split.tensors.count": ("i32", len(ts))}, ts[cut:])
+    else:
+        write_gguf(d / "tiny-00001-of-00001.gguf", kv, ts)
     eg = [(f"blk.{li}.engram_embd.weight", f32(w["tables"][k]), 0) for k, li in enumerate(cfg.engram_layers)]
     write_gguf(d / "tiny-engram.gguf", {"general.architecture": ("str", "deepseek41-engram")}, eg)
 
 
-def test_gguf_pack_loads_the_same_model(tmp_path):
+@pytest.mark.parametrize("split", [False, True])
+def test_gguf_pack_loads_the_same_model(tmp_path, split):
     cfg = tiny_cfg()
     w = make_weights(cfg)
-    gguf_of(cfg, w, tmp_path)
+    gguf_of(cfg, w, tmp_path, split)
     pack = ds_ref.GgufPack(tmp_path)
-    assert pack.engram_file == "tiny-engram.gguf" and pack.shards == {1: "tiny-00001-of-00001.gguf"}
+    want_shards = {1: "tiny-00001-of-00002.gguf", 2: "tiny-00002-of-00002.gguf"} if split else {1: "tiny-00001-of-00001.gguf"}
+    assert pack.engram_file == "tiny-engram.gguf" and pack.shards == want_shards and pack.missing().startswith("all model shards")
     got_cfg = ds_ref.DsConfig.from_gguf(pack.kv, pack.vocab)
     for k in ("compress_ratios", "kv_sources", "index_sources", "engram_layers", "engram_rows", "n_layers", "window", "o_groups"):
         assert getattr(got_cfg, k) == getattr(cfg, k), k

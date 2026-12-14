@@ -475,12 +475,16 @@ class GgufPack:
         files = sorted(self.dir.glob("*.gguf"))
         if engram is not None and Path(engram) not in files:
             files.append(Path(engram))
+        counts = set()
         for p in files:
             h = gh.read_header(str(p))
             arch = str(h["kv"].get("general.architecture", ""))
-            if arch == ARCH:
-                no = int(h["kv"].get("split.no", 0))
-                self.split_count = int(h["kv"].get("split.count", 1))
+            no = int(h["kv"].get("split.no", 0))
+            # gguf-split writes the model's metadata into shard 1 only: shards 2.. carry just split.no / split.count / split.tensors.count
+            if arch == ARCH or (not arch and no > 0 and "split.count" in h["kv"]):
+                counts.add(int(h["kv"].get("split.count", 1)))
+                if no + 1 in self.shards:
+                    raise ValueError(f"{self.dir}: two files claim shard {no + 1}: {self.shards[no + 1]} and {p.name}")
                 self.shards[no + 1] = p.name
                 if no == 0:
                     self.kv = gguf_kv(str(p))
@@ -495,7 +499,9 @@ class GgufPack:
             if not part:
                 raise FileNotFoundError(f"{self.dir}: no shard 1 of a {ARCH} GGUF (complete or .part)")
             self.kv = gguf_kv(str(part[0]))
-            self.split_count = int(self.kv.get("split.count", 1))
+        self.split_count = int(self.kv.get("split.count", 1))
+        if counts - {self.split_count}:
+            raise ValueError(f"{self.dir}: shards of different splits (split.count {sorted(counts | {self.split_count})})")
         tok = self.kv.get("tokenizer.ggml.tokens")
         self.vocab = int(tok["length"] if isinstance(tok, dict) else len(tok))
         self._fds: dict[str, int] = {}
