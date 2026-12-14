@@ -1183,3 +1183,10 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   - swap the serving library after a smoke;
   - investigate the async-slot3 failure now, then U2.
 - Details: `docs/tt/ttlab-upstream-2026-12.md` section "Taken".
+- **2026-12-14, later:**
+  - **The serving default takes the U1 library (owner).** `pg-config.txt` names `...-p4-pfx-tiers-c3-u1.json` (b18231e3). Smoke
+    (queue309, `ql/u1v/`): PASS; 4 clients 398.6 tok/s; stall at 127K 0.885 s and exact.
+  - **The async-slot3 failure was a check bug** (733e3f9a). The check read the transposed idx_k strip as contiguous; the original
+    719936f fails the same way (queue310, `ql/u1o/`). Fixed check (queue311, `ql/u1f/`): ik_max 0 and every dec-check suite
+    passes, twice. With this, U1-C passes in full.
+  - Next: U2 (prefill speed; U2-0 probe first), then DeepSeek V4.1-Flash.

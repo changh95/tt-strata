@@ -170,8 +170,18 @@ API object) was already built without contraction.
 - **Owner (2026-12-14): accept U1, cost included; correct output comes before speed.** Inlining the hottest batch_mtp sites (the
   image has 516 B to spare) is left for the U2 speed work.
 
-**Known issue (open, investigation started 2026-12-14 at the owner's request): decode image, async slot-3 idx_k.**
-- `qwen38-dec-check`'s `dec-qsa pos=4099 async-slot3` writes a pooled idx_k row that differs from the host reference by up to 2.55;
-  the K/V block it writes is exact.
-- The failure is deterministic and predates U1.
-- It affects the decode image only, which runs with MTP 0 and one user. Serving (MTP 4, batch_mtp) does not use it.
+**Closed 2026-12-14: the async slot-3 idx_k "failure" was a check bug (733e3f9a), present since tt-lab 719936f.**
+- `qwen38-dec-check`'s `dec-qsa pos=4099 async-slot3` reported an idx_k error of 2.55 while the K/V block was exact. It did so on the
+  original build 719936f (queue310, `ql/u1o/`) and on ours before and after U1 (queue306-307), 4 of 4 runs each.
+- The firmware writes the pooled idx_k row as every track does, transposed (`pack_bf16_tensix_rows`: block row r, element
+  kt * 16 + c at tile kt, index c * 16 + r). The check's own setup writes the strip that way too.
+- The check's read-back took 16 contiguous values instead. For block 1024 (row 0), that compares element 0 and then 15 zeros.
+- With the read-back fixed (queue311, `ql/u1f/`, the U1 firmware), `async-slot3` gives ik_max 0 (bit-exact) and every
+  `qwen38-dec-check` suite passes, twice.
+- **Serving library swapped (owner, 2026-12-14).** `probes/p1/pg-config.txt` names `...-p4-pfx-tiers-c3-u1.json` (library
+  b18231e3 in `build/serve-u1-b18231e3`; previous in `pg-config.txt.pre-u1`). Smoke (queue309, `ql/u1v/`): PASS.
+  - Start-up replay and server_e2e serve passed.
+  - multi_e2e with 4 clients: 398.6 tok/s.
+  - Both tiers were reported.
+  - stall at 126,976: 0.885 s, exact.
+  - 0 AER.
