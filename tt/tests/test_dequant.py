@@ -84,4 +84,4 @@ def test_errors():
     with pytest.raises(ValueError, match="multiple"):
         dequant.dequantize("Q2_0", b"\0" * 18, 60)
     with pytest.raises(ValueError, match="no dequantizer"):
-        dequant.dequantize("IQ1_S", b"\0" * 50, 256)
+        dequant.dequantize("Q4_1", b"\0" * 20, 32)
