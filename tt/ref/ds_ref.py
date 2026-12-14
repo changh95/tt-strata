@@ -7,6 +7,7 @@ IQ4_NL Engram table), the oracle the Tenstorrent engine is checked against (mile
     ds_ref.py [...] logits --ids FILE --out FILE.jsonl [--topk 20] [--dump FILE.pt --dump-positions 4]
     ds_ref.py [...] check [--out FILE.json]        (dequantize one expert and one dense tensor of each type; no forward)
     ds_ref.py [...] gsm8k --test test.jsonl --out FILE.jsonl [--n 10] [--max-new 512] [--think]
+    ds_ref.py [...] streams --prompts PROMPTS.jsonl --out FILE.jsonl [--max-new 96]   (greedy streams; ds_compare.py scores them)
 
 The math is DeepSeek's inference/model.py (text only), re-implemented here, never imported; model.py:LINE below cites the downloaded file
 (sha256 e5decd76...). Its kernels (kernel.py: act_quant, fp4_act_quant, hc_split_sinkhorn, sparse_attn) and the Engram hash
@@ -57,6 +58,7 @@ ORIG_DIR = paths.DATA / "packs" / "deepseek-dsv41-flash-1017-orig"      # config
 ENGRAM_FILE = "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
 FP8_MAX, FP4_MAX = 448.0, 6.0
 ACT_QUANT_MODES = ("model", "explicit", "off")
+EXPERT_FORMS = ("pack", "bfp4")      # bfp4: each routed expert as tt-lab's BFP4 packer would store it (path A of Q-D D2), see --experts
 
 
 # ------------------------------------------------------------------------------------------------ geometry
@@ -639,8 +641,15 @@ class PackWeights:
     """The weights the model asks for, from a GgufPack: dense layers dequantized once and kept, routed experts through an LRU cache,
     Engram rows and embedding rows on demand. Dequantization runs in a thread pool (the ggml C code releases the GIL)."""
 
-    def __init__(self, pack: GgufPack, cfg: DsConfig, expert_cache_bytes: int, threads: int, log=None):
-        self.pack, self.cfg = pack, cfg
+    def __init__(self, pack: GgufPack, cfg: DsConfig, expert_cache_bytes: int, threads: int, log=None, experts: str = "pack"):
+        if experts not in EXPERT_FORMS:
+            raise ValueError(f"experts: {experts!r} is not one of {EXPERT_FORMS}")
+        self.pack, self.cfg, self.expert_form = pack, cfg, experts
+        self._round = None
+        if experts == "bfp4":
+            sys.path.insert(0, str(HERE))
+            import lab_emu  # noqa: E402  (tt/ref/lab_emu.py: tt-lab's packer, requant.cpp:36-83)
+            self._round = lambda t: lab_emu.lab_bfp_round(t, 3)
         self.pool = ThreadPoolExecutor(max(1, threads))
         self.cap = int(expert_cache_bytes)
         self._layers: dict[int, dict] = {}
@@ -702,7 +711,8 @@ class PackWeights:
             pass
         for e in need:
             for role in out[e]:
-                out[e][role] = torch.from_numpy(out[e][role])
+                t = torch.from_numpy(out[e][role])
+                out[e][role] = t if self._round is None else self._round(t)
                 self._check(role, out[e][role], li)
         return {e: (out[e]["w1"], out[e]["w2"], out[e]["w3"]) for e in need}
 
@@ -1103,7 +1113,8 @@ def open_model(ns, log) -> tuple[DsModel, GgufPack]:
     cfg = load_config(pack, Path(ns.orig) if ns.orig else None, log)
     threads = ns.threads or len(os.sched_getaffinity(0))
     torch.set_num_threads(threads)
-    w = PackWeights(pack, cfg, int(ns.expert_cache_gb * 1e9), threads, log)
+    w = PackWeights(pack, cfg, int(ns.expert_cache_gb * 1e9), threads, log, ns.experts)
+    log(f"routed experts: {ns.experts}")
     return DsModel(cfg, w, ns.act_quant, ns.layers, log), pack
 
 
@@ -1158,7 +1169,7 @@ def cmd_generate(ns, log) -> int:
     log(f"prompt: {len(ids)} tokens {ids[:32]}{' ...' if len(ids) > 32 else ''}; act_quant {model.act_quant}; layers {model.n_layers}")
     r = greedy(model, tok, ids, ns.max_new, log)
     print(tok.decode(r["ids"], skip_special_tokens=False))
-    print(json.dumps({"prompt_ids": ids, "ids": r["ids"], "act_quant": model.act_quant, "layers": model.n_layers,
+    print(json.dumps({"prompt_ids": ids, "ids": r["ids"], "act_quant": model.act_quant, "experts": ns.experts, "layers": model.n_layers,
                       "prefill_s": r["prefill_s"], "decode_s_per_token": r["decode_s_per_token"], "weights": model.w.stats},
                      separators=(",", ":")))
     return 0
@@ -1189,12 +1200,37 @@ def cmd_gsm8k(ns, log) -> int:
         n_ok += ok
         n_all += 1
         row = {"name": name, "gold": ref, "answer": gsm8k.extract(text), "correct": ok, "eos": g["eos"], "new_tokens": len(g["ids"]),
-               "prefill_s": g["prefill_s"], "decode_s_per_token": g["decode_s_per_token"], "act_quant": model.act_quant,
+               "prefill_s": g["prefill_s"], "decode_s_per_token": g["decode_s_per_token"], "act_quant": model.act_quant, "experts": ns.experts,
                "layers": model.n_layers, "text": text, "prompt_ids": ids, "ids": g["ids"]}
         with open(ns.out, "a") as f:
             f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
         log(f"{name}: gold {ref} answer {row['answer']} {'OK' if ok else 'WRONG'} ({n_ok}/{n_all} this run)")
     print(json.dumps({"run": n_all, "correct": n_ok, "out": ns.out, "weights": model.w.stats}))
+    return 0
+
+
+def cmd_streams(ns, log) -> int:
+    """Greedy streams for a prompt set (JSONL rows: name, text), one chat turn each (no thinking unless --think), --max-new tokens or
+    EOS; rows (name, prompt_ids, ids, eos, text, timings) are appended to --out as each finishes; a rerun skips the names already there.
+    `tt/ref/ds_compare.py` turns them into logits items and counts mismatches (Q-D D2-b)."""
+    tok = tokenizer(ns)
+    model, _pack = open_model(ns, log)
+    rows = [json.loads(x) for x in Path(ns.prompts).read_text().splitlines() if x.strip()]
+    done = set()
+    if Path(ns.out).exists():
+        done = {json.loads(x)["name"] for x in Path(ns.out).read_text().splitlines() if x.strip()}
+    for r in rows:
+        if r["name"] in done:
+            continue
+        ids = prompt_ids(tok, model.cfg, r["text"], True, ns.think)
+        log(f"{r['name']}: {len(ids)} prompt tokens")
+        g = greedy(model, tok, ids, ns.max_new, log)
+        row = {"name": r["name"], "prompt_ids": ids, "ids": g["ids"], "eos": g["eos"], "act_quant": model.act_quant,
+               "experts": ns.experts, "layers": model.n_layers, "prefill_s": g["prefill_s"], "decode_s_per_token": g["decode_s_per_token"],
+               "text": tok.decode(g["ids"], skip_special_tokens=False)}
+        with open(ns.out, "a") as f:
+            f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+        log(f"{r['name']}: {len(g['ids'])} tokens, eos {g['eos']}")
     return 0
 
 
@@ -1231,6 +1267,7 @@ def cmd_logits(ns, log) -> int:
     model, pack = open_model(ns, log)
     log(f"{len(items)} items, {sum(len(i.ids) for i in items)} tokens; act_quant {model.act_quant}; layers {model.n_layers}")
     dump = None
+    routes: dict[int, np.ndarray] = {}
     if ns.dump:
         npos = ns.dump_positions
         dump = {"items": [i.name for i in items], "ids": [i.ids[:npos] for i in items], "positions": npos,
@@ -1243,6 +1280,14 @@ def cmd_logits(ns, log) -> int:
                 dump["routing"][li] = [(idx[a:min(b, a + npos)].clone(), wts[a:min(b, a + npos)].clone()) for a, b in segs]
     else:
         after = None
+    if ns.routes:
+        inner = after
+
+        def after(li, h, segs):                                                # noqa: F811  (every position's routed experts, D2-e)
+            if inner is not None:
+                inner(li, h, segs)
+            if li >= 0 and model.last_route is not None:
+                routes[li] = model.last_route[0].to(torch.int16).numpy().copy()
     states = [model.new_state() for _ in items]
     t0 = time.monotonic()
     x, segs = model.forward([(it.ids, 0, st) for it, st in zip(items, states)], after_layer=after)
@@ -1266,8 +1311,11 @@ def cmd_logits(ns, log) -> int:
                 dump.setdefault("final", []).append(x[a:min(b, a + ns.dump_positions)].clone())
     if dump is not None:
         torch.save(dump, ns.dump)
+    if ns.routes:
+        np.savez_compressed(ns.routes, items=np.array([i.name for i in items]), segs=np.array(segs, dtype=np.int64),
+                            **{f"layer_{li:02d}": r for li, r in sorted(routes.items())})
     meta = {"tool": "tt/ref/ds_ref.py", "pack": pack.dir.name, "shards": pack.shards, "engram": pack.engram_file,
-            "act_quant": model.act_quant, "layers": model.n_layers, "items": len(items), "positions": n_rows,
+            "act_quant": model.act_quant, "experts": ns.experts, "layers": model.n_layers, "items": len(items), "positions": n_rows,
             "forward_s": round(t_fwd, 1), "torch": torch.__version__, "threads": torch.get_num_threads(), "weights": model.w.stats}
     Path(ns.out + ".meta.json").write_text(json.dumps(meta, indent=1))
     print(json.dumps(meta, indent=1))
@@ -1352,6 +1400,9 @@ def main(argv=None) -> int:
     p.add_argument("--act-quant", default="model", choices=ACT_QUANT_MODES,
                    help="model: every FP8/FP4 activation rounding of model.py; explicit: only its explicit act_quant calls; off: none")
     p.add_argument("--layers", type=int, help="run only the first N layers (plumbing smoke tests), then the final norm and head")
+    p.add_argument("--experts", default="pack", choices=EXPERT_FORMS,
+                   help="pack: the pack's values; bfp4: rounded by tt-lab's BFP4 packer (lab_emu.lab_bfp_round, 3 magnitude bits, one "
+                        "exponent per 16 input values of an output row: the device layout of routed experts)")
     p.add_argument("--expert-cache-gb", type=float, default=40.0, help="LRU cache of dequantized routed experts (float32), GB")
     p.add_argument("--threads", type=int, help="torch and dequant threads (default: the CPUs this process may use)")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -1367,8 +1418,15 @@ def main(argv=None) -> int:
     lg.add_argument("--topk", type=int, default=20)
     lg.add_argument("--dump", help=".pt: per-layer residual streams (and routing) of the first --dump-positions positions")
     lg.add_argument("--dump-positions", type=int, default=4)
+    lg.add_argument("--routes", help=".npz: the routed expert ids of every position, one [positions, topk] int16 array a layer "
+                                     "(layer_00 ..), with items and segs (Q-D D2-e)")
     c = sub.add_parser("check", help="real-data smoke: dequantize one expert and one dense tensor of each type")
     c.add_argument("--out", help="also write the JSON summary here")
+    sm = sub.add_parser("streams", help="greedy streams for a prompt set (JSONL: name, text), chat form")
+    sm.add_argument("--prompts", required=True)
+    sm.add_argument("--max-new", type=int, default=96)
+    sm.add_argument("--think", action="store_true")
+    sm.add_argument("--out", required=True, help="JSONL, appended; names already in it are skipped")
     q = sub.add_parser("gsm8k", help="greedy answers to the first N GSM8K test problems, scored with tt/ref/gsm8k.py")
     q.add_argument("--test", required=True, help="the GSM8K test split (test.jsonl: question, answer)")
     q.add_argument("--n", type=int, default=10)
@@ -1378,7 +1436,7 @@ def main(argv=None) -> int:
     ns = p.parse_args(argv)
     if ns.engram is None and (Path(ns.pack) / ENGRAM_FILE).exists():
         ns.engram = str(Path(ns.pack) / ENGRAM_FILE)
-    return {"generate": cmd_generate, "logits": cmd_logits, "check": cmd_check, "gsm8k": cmd_gsm8k}[ns.cmd](ns, log_stderr)
+    return {"generate": cmd_generate, "logits": cmd_logits, "check": cmd_check, "gsm8k": cmd_gsm8k, "streams": cmd_streams}[ns.cmd](ns, log_stderr)
 
 
 if __name__ == "__main__":

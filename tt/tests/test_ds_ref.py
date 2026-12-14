@@ -880,3 +880,60 @@ def test_cli_logits_and_generate(tmp_path):
     assert [r["name"] for r in rows] == ["gsm8k-000", "gsm8k-001"] and [r["gold"] for r in rows] == ["5", "1200"]
     assert all(1 <= r["new_tokens"] <= 3 and len(r["ids"]) == r["new_tokens"] and isinstance(r["correct"], bool) for r in rows)
     assert ds_ref.main(gs) == 0 and len(ans.read_text().splitlines()) == 2           # a rerun skips the problems already written
+
+
+def test_bfp4_experts_are_the_lab_packer_on_the_pack_values(tmp_path):
+    sys.path.insert(0, str(Path(ds_ref.__file__).parent))
+    import lab_emu
+    cfg = tiny_cfg()
+    w = make_weights(cfg)
+    gguf_of(cfg, w, tmp_path)
+    pack = ds_ref.GgufPack(tmp_path)
+    pw = ds_ref.PackWeights(pack, cfg, expert_cache_bytes=10_000_000, threads=2, experts="bfp4")
+    w1, w2, w3 = pw.experts(4, [2])[2]
+    assert torch.equal(w2, lab_emu.lab_bfp_round(w["experts"][4]["w2"][2], 3))
+    assert not torch.equal(w2, w["experts"][4]["w2"][2])
+    m4 = ds_ref.DsModel(cfg, pw, act_quant="model")
+    x, _ = m4.forward([(TOKENS, 0, m4.new_state())])
+    want = run_prefill(cfg, w, TOKENS, "model")
+    got = m4.logits(x)
+    assert bool(torch.isfinite(got).all()) and rel_err(got, want) > 1e-6         # the experts changed (3-bit magnitudes: coarse here)
+    with pytest.raises(ValueError):
+        ds_ref.PackWeights(pack, cfg, expert_cache_bytes=1, threads=1, experts="bfp8")
+
+
+def test_streams_items_logits_check_round_trip(tmp_path):
+    """ds_ref's own greedy streams, teacher-forced through the same form, are all exact (prefill agrees with decode); a stream token
+    that is not the judge's argmax counts as near or hard by its margin."""
+    tokenizers = pytest.importorskip("tokenizers")
+    sys.path.insert(0, str(Path(ds_ref.__file__).parent))
+    import ds_compare
+    cfg = tiny_cfg()
+    w = make_weights(cfg)
+    gguf_of(cfg, w, tmp_path)
+    vocab = {f"t{i}": i for i in range(cfg.vocab)}
+    tok = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="t3"))
+    tok.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    tok.save(str(tmp_path / "tok.json"))
+    (tmp_path / "p.jsonl").write_text('{"name": "a", "text": "t17 t5 t9 t30"}\n{"name": "b", "text": "t1 t2"}\n')
+    common = ["--pack", str(tmp_path), "--orig", "", "--threads", "2", "--tokenizer", str(tmp_path / "tok.json")]
+    st, items, lg = tmp_path / "s.jsonl", tmp_path / "i.jsonl", tmp_path / "l.jsonl"
+    assert ds_ref.main(common + ["streams", "--prompts", str(tmp_path / "p.jsonl"), "--max-new", "6", "--out", str(st)]) == 0
+    assert ds_compare.main(["items", "--streams", str(st), "--out", str(items)]) == 0
+    assert ds_ref.main(common + ["logits", "--ids", str(items), "--out", str(lg), "--topk", "5", "--routes", str(tmp_path / "r.npz")]) == 0
+    streams, logits = ds_compare.read_jsonl(str(st)), ds_compare.read_jsonl(str(lg))
+    rt = np.load(tmp_path / "r.npz")
+    n_pos = sum(len(s["prompt_ids"]) + len(s["ids"]) for s in streams)
+    assert list(rt["items"]) == ["a", "b"] and rt["segs"].tolist()[-1][1] == n_pos
+    assert sorted(k for k in rt.files if k.startswith("layer_")) == [f"layer_{i:02d}" for i in range(cfg.n_layers)]
+    assert rt["layer_03"].shape == (n_pos, cfg.topk) and 0 <= rt["layer_03"].min() and rt["layer_03"].max() < cfg.n_experts
+    res = ds_compare.check(streams, logits, 0.25)
+    assert res["compared"] == sum(len(s["ids"]) for s in streams) and res["exact"] == res["compared"]
+    s0 = dict(streams[0])                                                  # swap in the judge's second choice at stream index 2
+    row = next(r for r in logits if r["item"] == s0["name"] and r["pos"] == len(s0["prompt_ids"]) + 1)
+    alt, alt_lp = row["top"][1]
+    s0["ids"] = s0["ids"][:2] + [alt]
+    fake = [dict(r, target=alt, target_logp=alt_lp) if r is row else r for r in logits]
+    one = ds_compare.check([s0], fake, 1e9)
+    assert (one["exact"], one["near"], one["hard"]) == (2, 1, 0)
+    assert ds_compare.check([s0], fake, 0.0)["items"][0]["first_hard"] == 2
