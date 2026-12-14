@@ -407,7 +407,7 @@ The first real runs found two problems, fixed before the results below:
 | `check` (all shards) | ok, no problems: experts IQ1_M (layer 0), IQ2_XXS (layer 10), IQ2_XS (layer 17), experts 0 and 383, shape [5120, 2304] / [2304, 5120], finite, std 0.020-0.022; dense Q8_0, Q5_K (the 3-D wo_a), BF16, F32 finite with the expected shapes; Engram rows of layers 1 and 14 finite (std 0.73 / 0.83); primes and offsets agree with the geometry, token map max 99,091, pad 2, multipliers odd |
 | `--layers 3 generate --chat` | runs end to end (prefill 2.7 s, 0.34 s a token); text meaningless, as expected from 3 of 40 layers |
 | `generate --chat "What is the capital of France?" --max-new 16` | `The capital of France is **Paris**.` then EOS (9 tokens: 671 6102 294 8760 344 2619 51119 42499 1); prefill 11 tokens 51 s (cold); 6.51 s a token |
-| GSM8K first 10 (`gsm8k`, no thinking, greedy, 512 new tokens max) | running |
+| GSM8K first 10 (`gsm8k`, no thinking, greedy, 512 new tokens max) | **10 / 10 correct**; every answer ends with EOS (45-250 new tokens, 1,421 in all); prompts 56-137 tokens, prefill 98-142 s each; decode 5.05-5.94 s a token. Rows: `<data>/ref/ds/gsm8k10.jsonl` |
 
 The prompt ids of the chat form are `[0, 128803, ..., 128804, 128822]`: BOS, `<｜User｜>`, the text, `<｜Assistant｜>`, `</think>`.
 
