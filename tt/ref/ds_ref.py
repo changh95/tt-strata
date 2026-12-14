@@ -648,8 +648,9 @@ class PackWeights:
         self._round = None
         if experts == "bfp4":
             sys.path.insert(0, str(HERE))
-            import lab_emu  # noqa: E402  (tt/ref/lab_emu.py: tt-lab's packer, requant.cpp:36-83)
-            self._round = lambda t: lab_emu.lab_bfp_round(t, 3)
+            import bfp_round  # noqa: E402  (tt/ref/bfp_round.py: tt-lab's packer, requant.cpp:36-83, in C)
+            bfp_round.lib()                                                     # build before the pool threads need it
+            self._round = lambda a: bfp_round.round_bfp_(a, 3)
         self.pool = ThreadPoolExecutor(max(1, threads))
         self.cap = int(expert_cache_bytes)
         self._layers: dict[int, dict] = {}
@@ -706,13 +707,13 @@ class PackWeights:
 
         def run(j):
             path, h, t, start, nrows, dst, r0 = j
-            dst[r0:r0 + nrows] = dequant.read_range(path, h, t, start, nrows * dst.shape[1]).reshape(nrows, dst.shape[1])
+            a = dequant.read_range(path, h, t, start, nrows * dst.shape[1]).reshape(nrows, dst.shape[1])
+            dst[r0:r0 + nrows] = a if self._round is None else self._round(np.ascontiguousarray(a, dtype=np.float32))
         for _ in self.pool.map(run, jobs):
             pass
         for e in need:
             for role in out[e]:
-                t = torch.from_numpy(out[e][role])
-                out[e][role] = t if self._round is None else self._round(t)
+                out[e][role] = torch.from_numpy(out[e][role])
                 self._check(role, out[e][role], li)
         return {e: (out[e]["w1"], out[e]["w2"], out[e]["w3"]) for e in need}
 
@@ -1401,7 +1402,7 @@ def main(argv=None) -> int:
                    help="model: every FP8/FP4 activation rounding of model.py; explicit: only its explicit act_quant calls; off: none")
     p.add_argument("--layers", type=int, help="run only the first N layers (plumbing smoke tests), then the final norm and head")
     p.add_argument("--experts", default="pack", choices=EXPERT_FORMS,
-                   help="pack: the pack's values; bfp4: rounded by tt-lab's BFP4 packer (lab_emu.lab_bfp_round, 3 magnitude bits, one "
+                   help="pack: the pack's values; bfp4: rounded by tt-lab's BFP4 packer (bfp_round.py: requant.cpp's, 3 magnitude bits, one "
                         "exponent per 16 input values of an output row: the device layout of routed experts)")
     p.add_argument("--expert-cache-gb", type=float, default=40.0, help="LRU cache of dequantized routed experts (float32), GB")
     p.add_argument("--threads", type=int, help="torch and dequant threads (default: the CPUs this process may use)")

@@ -937,3 +937,21 @@ def test_streams_items_logits_check_round_trip(tmp_path):
     one = ds_compare.check([s0], fake, 1e9)
     assert (one["exact"], one["near"], one["hard"]) == (2, 1, 0)
     assert ds_compare.check([s0], fake, 0.0)["items"][0]["first_hard"] == 2
+
+
+@pytest.mark.parametrize("mbits", [3, 7])
+def test_bfp_round_is_the_lab_packer(tmp_path, monkeypatch, mbits):
+    monkeypatch.setenv("TT_STRATA_BUILD_DIR", str(tmp_path))
+    sys.path.insert(0, str(Path(ds_ref.__file__).parent))
+    import bfp_round
+    import lab_emu
+    bfp_round._lib = None
+    g = torch.Generator().manual_seed(5)
+    x = torch.randn(64, 2304, generator=g) * 0.02
+    x[0, :16] = 0.0                                                             # an all-zero section
+    x[1, :16] = torch.tensor([1e-39, -1e-39] * 8)                                # denormals: max exponent 0
+    x[2, :16] = torch.tensor([0.75, -0.5, 0.25, 1.0] * 4)                        # ties and the top magnitude
+    x[3, 5] = -x[3, 5].abs() * 1e-6                                              # a tiny negative that rounds to zero
+    want = lab_emu.lab_bfp_round(x, mbits)
+    got = torch.from_numpy(bfp_round.round_bfp_(x.numpy().copy(), mbits))
+    assert torch.equal(got, want)
