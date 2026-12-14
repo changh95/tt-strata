@@ -500,3 +500,29 @@ gives cycles, which the clock does not change, and times at the serving clock of
   measured): NCRISC and the three TRISCs (idle in batch_mtp) as 4 more decoders a Tensix; a pre-signed grid table (IQ2_XXS 256 x 128
   entries of 8 bytes = 256 KB of L1: one table word per 4 values); batching, which shares one decode among all rows that use the
   expert. Even 10x leaves path B's decode at about 8 ms a token, 3x path A's resident read.
+
+### D2-b: BFP4 experts against the pack's own codes (first results, 2026-12-15)
+
+Streams: DeepSeek's greedy answers (96 new tokens or EOS) to the 13 Qwen replay prompts (chat, code, document 2,119 tokens, ..., summary;
+user text recovered from the Qwen token ids by `tt/ref/ds_compare.py prompts`, no system line), from ds_ref with the pack's experts
+(`handoff/2026-12-14/d2b.sh`, outputs `<data>/ref/ds/d2b/`). The answers read correctly (Canberra, the planet JSON, the Fibonacci
+function, ...). `ds_compare.py check` counts, for each generated token, whether a judge's teacher-forced argmax on the same prefix is
+the stream's token (exact), within 0.25 nat of it (near), or not (hard): gate G5's rule from the Qwen work.
+
+| judge (teacher-forced over all 13 items at once) | compared | exact | near | hard |
+| --- | --- | --- | --- | --- |
+| the same pack form, `--act-quant model` (self-check) | 1,048 | 1,018 | 13 | **17** |
+| BFP4 experts, `--act-quant model` | 1,048 | 994 | 13 | **41** |
+
+**The self-check is not all exact, and that is the oracle's noise floor, not a bug.** A per-layer comparison of a whole prefill with
+prefill-then-decode on the `sky` stream (scratchpad tool, ds_ref bc3e12ac):
+- `--act-quant off`: the two agree to 0.4-1.7e-6 relative at every layer, the log-probs to 1e-4: the forward is consistent.
+- `--act-quant model`: the same 4e-7 float32 difference at layer 0 (a 21-row GEMM against an 18-row or 1-row one sums in another
+  order) becomes 1e-2 by layers 1-3 and 13-18% at layer 39, up to 3.9 in a log-prob. model.py's FP8 activation rounding (per-128
+  power-of-two scales from the block maximum) turns float noise into whole-block steps, layer after layer.
+- So two runs of this model that differ only in summation order disagree on about 1.6% of greedy tokens by more than 0.25 nat. Any
+  comparison with the FP8 simulation on (a device engine against ds_ref included) has that floor; the device will add its own
+  (BF16 / BFP8 activations).
+- BFP4 experts add about 24 hard mismatches per 1,048 tokens to the floor of 17. `handoff/2026-12-14/d2b-off.sh` repeats the
+  comparison with `--act-quant off` (deterministic: a self-check of 0 expected) for BFP4's own effect, then measures how far the FP8
+  simulation alone moves the model.
