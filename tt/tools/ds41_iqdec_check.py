@@ -4,6 +4,8 @@
     ds41_iqdec_check.py exact [--pack DIR] [--experts 3] [--random-blocks 20000]   bit-exact against ggml's dequantize_row_* (dequant.py)
     ds41_iqdec_check.py riscv [--out DIR]                                         firmware flags: code size and instruction mix per function
     ds41_iqdec_check.py tables --out FILE.bin                                      the L1 table blob the device op will upload
+    ds41_iqdec_check.py blocks --out DIR [--pack DIR]                              tables.bin + blocks-<FORMAT>.bin for the device
+                                                                                   op (`qwen38-bm-check --only iqdec`, TT_DS41_IQDEC_DIR)
 
 `exact` builds ds41_iqdec.h for x86 (-O2 -ffp-contract=off, with ggml-common.h's tables) and decodes:
 - real blocks: whole expert tensors of the 2.00 set, one per format (IQ1_M from layer 0, IQ2_XXS from layer 10, IQ2_XS from layer 17),
@@ -230,6 +232,37 @@ def cmd_tables(ns) -> int:
     return 0
 
 
+def tensor_blocks(pack: Path, name: str, n_blocks: int) -> tuple[str, bytes]:
+    """The first n_blocks blocks of a pack tensor (across experts: real data, as the device would stream it)."""
+    for p in sorted(pack.glob("*.gguf")):
+        h = gh.read_header(str(p))
+        for t in h["tensors"]:
+            if t["name"] == name:
+                _n, blck, tsize = gh.TYPES[t["type"]]
+                with open(p, "rb") as f:
+                    f.seek(h["data_offset"] + t["offset"])
+                    return t["type_name"], f.read(n_blocks * tsize)
+    raise KeyError(name)
+
+
+def cmd_blocks(ns) -> int:
+    out = Path(ns.out)
+    out.mkdir(parents=True, exist_ok=True)
+    cmd_tables(argparse.Namespace(out=str(out / "tables.bin")))
+    n = 112 * 32 * 64                                                           # helpers x chunks x blocks a chunk
+    res = {}
+    for fmt, li in SAMPLES.items():
+        tn, raw = tensor_blocks(Path(ns.pack), f"blk.{li}.ffn_gate_exps.weight", n)
+        if tn != fmt:
+            raise ValueError(f"blk.{li}.ffn_gate_exps is {tn}, expected {fmt}")
+        (out / f"blocks-{fmt}.bin").write_bytes(raw)
+        res[fmt] = {"tensor": f"blk.{li}.ffn_gate_exps.weight", "blocks": n, "bytes": len(raw),
+                    "sha256": hashlib.sha256(raw).hexdigest()}
+    (out / "blocks.json").write_text(json.dumps(res, indent=1))
+    print(json.dumps(res))
+    return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter, epilog=__doc__)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -241,8 +274,11 @@ def main(argv=None) -> int:
     r.add_argument("--out", default=str(build_dir() / "ds41_iqdec_riscv"))
     t = sub.add_parser("tables")
     t.add_argument("--out", required=True)
+    b = sub.add_parser("blocks")
+    b.add_argument("--out", required=True)
+    b.add_argument("--pack", default=str(PACK))
     ns = p.parse_args(argv)
-    return {"exact": cmd_exact, "riscv": cmd_riscv, "tables": cmd_tables}[ns.cmd](ns)
+    return {"exact": cmd_exact, "riscv": cmd_riscv, "tables": cmd_tables, "blocks": cmd_blocks}[ns.cmd](ns)
 
 
 if __name__ == "__main__":

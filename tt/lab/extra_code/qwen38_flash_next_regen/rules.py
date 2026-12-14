@@ -18,6 +18,10 @@ def rules(ctx):
     # tt-strata Q-L U2-0: per-core prefill flash counters (opt-in probe build: `--env TT_PF_FLASH_PROBE=1`; firmware and host).
     if ctx.env.get('TT_PF_FLASH_PROBE', '0') == '1':
         pull_stress_opts = pull_stress_opts + ['-DTT_PF_WITH_FLASH_PROBE=1']
+    # tt-strata Q-D D2-a: the IQ decode bench (`--env TT_BM_IQDEC=1`): TT_BM_OP_IQDEC_TEST in the batch_mtp test image (which then
+    # drops the other component-test ops) and `qwen38-bm-check --only iqdec` on the host. Serving images are unchanged.
+    if ctx.env.get('TT_BM_IQDEC', '0') == '1':
+        pull_stress_opts = pull_stress_opts + ['-DTT_BM_WITH_IQDEC_TEST=1']
     compile_opts += pull_stress_opts
 
     sfpi_path = ctx.env.get('SFPI_PATH', ctx.path.expanduser('~/sfpi-7.76.0'))
@@ -297,7 +301,8 @@ def rules(ctx):
                   'src/qwen38_bm_qsa_par_idx.h', 'src/qwen38_bm_qsa_par.h', 'src/qwen38_bm_qsa.h',
                   'src/qwen38_bm_moe_rtr.h', 'src/qwen38_bm_moe.h', 'src/qwen38_bm_ple.h',
                   'src/qwen38_bm_head_pen.h', 'src/qwen38_bm_head.h', 'src/qwen38_bm_mtp.h',
-                  'src/qwen38_bm_mtp_ops.h', 'src/qwen38_cache_fw.h', 'src/qwen38_bm_cache.h', 'src/qwen38_switch_fw.h']
+                  'src/qwen38_bm_mtp_ops.h', 'src/qwen38_cache_fw.h', 'src/qwen38_bm_cache.h', 'src/qwen38_switch_fw.h',
+                  'src/ds41_iqdec.h', 'src/ds41_bm_iqdec.h']
     ctx.rule('_out/brisc_qwen38_batch_mtp.elf', bm_fw_deps,
              cmd=[sfpi_gxx, *q38_fw_opts, '-DQ38_MATH_OUTLINE=1', '-ffunction-sections', '-fdata-sections', '-fno-align-functions',
                   '-fno-align-loops', '-fno-align-jumps', '-msave-restore', '-I_out', '-MMD', '-MF',

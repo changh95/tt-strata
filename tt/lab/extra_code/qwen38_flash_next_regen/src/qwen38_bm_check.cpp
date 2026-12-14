@@ -19,6 +19,11 @@
 #include "qwen38_math.h"
 #include "qwen38_proxy.h"
 #include "requant.h"
+#if defined(TT_BM_WITH_IQDEC_TEST)
+#include <cstdlib>
+
+#include "ds41_iqdec.h"
+#endif
 
 namespace q38bm_host {
 const uint8_t brisc_qwen38_batch_mtp_program[] = {
@@ -263,6 +268,144 @@ bool check_mvmul_multirow(q38bm_rt::Qwen38BmRuntime &rt, bool is_silicon) {
     return all_ok;
 }
 
+
+#if defined(TT_BM_WITH_IQDEC_TEST)
+// tt-strata Q-D D2-a step 1: TT_BM_OP_IQDEC_TEST (ds41_bm_iqdec.h). Inputs from $TT_DS41_IQDEC_DIR (ds41_iqdec_check.py `blocks`):
+// tables.bin (23,680 B) and blocks-<FORMAT>.bin (real pack blocks, at least 112 x 32 x 64 per format). Expected output = the same
+// decoders built for the host (checked bit-exact against ggml by ds41_iqdec_check.py `exact`).
+std::vector<uint8_t> iqdec_read_file(const std::string &path) {
+    std::vector<uint8_t> v;
+    if (FILE *f = std::fopen(path.c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        v.resize(size_t(n > 0 ? n : 0));
+        if (!v.empty() && std::fread(v.data(), 1, v.size(), f) != v.size()) {
+            v.clear();
+        }
+        std::fclose(f);
+    }
+    return v;
+}
+
+bool check_iqdec(q38bm_rt::Qwen38BmRuntime &rt) {
+    const char *dir = std::getenv("TT_DS41_IQDEC_DIR");
+    if (!dir) {
+        std::printf("  [ds41-iqdec] FAIL: TT_DS41_IQDEC_DIR is not set\n");
+        return false;
+    }
+    const std::vector<uint8_t> tables = iqdec_read_file(std::string(dir) + "/tables.bin");
+    if (tables.size() != 23680u) {
+        std::printf("  [ds41-iqdec] FAIL: tables.bin has %zu bytes, want 23680\n", tables.size());
+        return false;
+    }
+    const uint8_t *tb = tables.data();
+    const Ds41IqTables t{(const uint32_t *)tb, (const uint32_t *)(tb + 2048), (const uint32_t *)(tb + 6144), tb + 23552,
+                         (const uint32_t *)(tb + 22528)};
+    for (size_t c = 0; c < rt.num_chips(); ++c) {
+        rt.session().write_root_l1(c, TT_BM_L1_W_PREFETCH_ADDR, tables.data(), tables.size());
+    }
+    const uint32_t nh = rt.num_helpers();
+    struct Fmt {
+        const char *name, *file;
+        uint32_t mode, bs;
+    };
+    const Fmt fmts[] = {{"IQ2_XXS", "IQ2_XXS", 0u, 66u}, {"IQ2_XS", "IQ2_XS", 1u, 74u}, {"IQ1_M", "IQ1_M", 2u, 56u},
+                        {"IQ2_XXS-bytes", "IQ2_XXS", 3u, 66u}};
+    struct Case {
+        const char *name;
+        uint32_t flags, nchunks, nblk;
+        bool read_only;
+    };
+    const Case cases[] = {{"1core-L1", 3u, 16u, 64u, false}, {"all-L1", 1u, 16u, 64u, false},
+                          {"all-DRAM", 0u, 32u, 64u, false}, {"all-readonly", 0u, 32u, 64u, true}};
+    bool all_ok = true;
+    for (const Fmt &f : fmts) {
+        const std::vector<uint8_t> blocks = iqdec_read_file(std::string(dir) + "/blocks-" + f.file + ".bin");
+        const size_t need = size_t(nh) * 32u * 64u * f.bs;
+        if (blocks.size() < need) {
+            std::printf("  [ds41-iqdec %-13s] FAIL: blocks-%s.bin has %zu bytes, want >= %zu\n", f.name, f.file, blocks.size(), need);
+            all_ok = false;
+            continue;
+        }
+        for (const Case &k : cases) {
+            if (k.read_only && f.mode == 3u) {
+                continue;
+            }
+            const uint32_t cbytes = k.nblk * f.bs, cstride = (cbytes + 63u) & ~63u;
+            const uint32_t per_ch = (nh / 8u) * k.nchunks * cstride;
+            const uint32_t dram = rt.alloc_dram_all_ch(per_ch);
+            std::vector<uint8_t> chb(per_ch, 0u);
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                std::fill(chb.begin(), chb.end(), 0u);
+                for (uint32_t j = 0u; j < nh / 8u; ++j) {
+                    const uint32_t h = j * 8u + ch;
+                    for (uint32_t i = 0u; i < k.nchunks; ++i) {
+                        std::memcpy(chb.data() + (size_t(j) * k.nchunks + i) * cstride,
+                                    blocks.data() + (size_t(h) * k.nchunks + i) * cbytes, cbytes);
+                    }
+                }
+                for (size_t c = 0; c < rt.num_chips(); ++c) {
+                    rt.session().write_dram(c, ch, dram, chb.data(), chb.size());
+                }
+            }
+            BmCmd cmd{};
+            cmd.op = TT_BM_OP_IQDEC_TEST;
+            cmd.arg0 = dram;
+            cmd.arg1 = k.read_only ? 4u : f.mode;
+            cmd.arg2 = k.nchunks;
+            cmd.arg3 = k.nblk;
+            cmd.arg4 = k.flags;
+            std::vector<BmStatus> st;
+            rt.run_cmd(cmd, st, 60.0);
+            uint32_t cyc = 0u;
+            for (size_t c = 0; c < rt.num_chips(); ++c) {
+                cyc = std::max(cyc, st[c].total_cycles);
+            }
+            uint32_t diffs = 0u;
+            if (!k.read_only) {
+                const uint32_t last = (k.flags & 1u) ? 0u : k.nchunks - 1u; // helper 0's last decoded chunk
+                const uint8_t *src = blocks.data() + size_t(last) * cbytes;
+                const uint32_t ob = (f.mode == 3u) ? k.nblk * 288u : k.nblk * 1024u;
+                std::vector<uint8_t> want(ob, 0u), got(ob, 0u);
+                for (uint32_t b = 0u; b < k.nblk; ++b) {
+                    if (f.mode == 0u) {
+                        ds41_iq2_xxs_to_f32(src + b * 66u, (float *)want.data() + b * 256u, t);
+                    } else if (f.mode == 1u) {
+                        ds41_iq2_xs_to_f32(src + b * 74u, (float *)want.data() + b * 256u, t);
+                    } else if (f.mode == 2u) {
+                        ds41_iq1_m_to_f32(src + b * 56u, (float *)want.data() + b * 256u, t);
+                    } else {
+                        ds41_iq2_xxs_to_i8(src + b * 66u, (uint32_t *)want.data() + b * 64u,
+                                           (float *)(want.data() + k.nblk * 256u) + b * 8u, t);
+                    }
+                }
+                for (size_t c = 0; c < rt.num_chips(); ++c) {
+                    rt.session().read_root_l1(c, TT_BM_L1_SUB_BUF_ADDR, got.data(), got.size());
+                    for (uint32_t w = 0u; w < ob / 4u; ++w) {
+                        uint32_t a, b;
+                        std::memcpy(&a, got.data() + 4u * w, 4u);
+                        std::memcpy(&b, want.data() + 4u * w, 4u);
+                        diffs += (a != b);
+                    }
+                }
+            }
+            const uint32_t active = (k.flags & 2u) ? 1u : nh;
+            const double values = double(k.nchunks) * k.nblk * 256.0; // per active core
+            const double us = double(cyc) / 1350.0;
+            const double gvps = double(active) * values / (us * 1e3);
+            const double gbps = double(active) * k.nchunks * cbytes / (us * 1e3);
+            const bool ok = (diffs == 0u) && cyc != 0u;
+            all_ok &= ok;
+            std::printf("  [ds41-iqdec %-13s %-12s] %s  cores=%3u  cyc=%9u  us=%9.1f  cyc/value/core=%6.2f  Gvalues/s/chip=%7.2f  "
+                        "IQ GB/s/chip=%6.2f  bit_diffs=%u\n",
+                        f.name, k.name, ok ? "PASS" : "FAIL", active, cyc, us, double(cyc) / values, gvps, gbps, diffs);
+        }
+    }
+    return all_ok;
+}
+#endif
+
 } // namespace
 
 bool run_qwen38_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t num_chips, const char *only) {
@@ -274,6 +417,16 @@ bool run_qwen38_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t
     const bool is_sil = (backend == TtFirmwareBackend::silicon);
 
     bool ok = true;
+#if defined(TT_BM_WITH_IQDEC_TEST)
+    // The IQ decode build's test image has only TT_BM_OP_IQDEC_TEST and the lean ops: run nothing else.
+    if (filt != "iqdec") {
+        std::printf("qwen38-bm-check: this build (TT_BM_IQDEC=1) runs only --only iqdec\n");
+        return false;
+    }
+    ok = check_iqdec(rt);
+    std::printf("qwen38-bm-check iqdec (%zu chip, %s): %s\n", num_chips, is_sil ? "silicon" : "sim", ok ? "PASS" : "FAIL");
+    return ok;
+#endif
     if (want("ping")) {
         ok &= check_ping(rt);
     }

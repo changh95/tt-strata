@@ -7,6 +7,10 @@
 // batched GDN/QSA, autonomous on-device MTP-3/4, and per-core TT_LAB_TRACE=1.
 #include "qwen38_bm_cache.h"
 #include "qwen38_switch_fw.h"
+#if defined(TT_BM_WITH_IQDEC_TEST) && defined(TT_BM_WITH_TEST_OPS)
+#define DS41_IQDEC_OP 1     // tt-strata Q-D D2-a: the IQ decode bench, in the test image of a TT_BM_IQDEC=1 build only
+#include "ds41_iqdec.h"     // global: run_iqdec_test below uses it inside the namespace
+#endif
 
 extern "C" [[gnu::optimize("Os")]] void *memset(void *dst, int v, size_t n) {
     auto *p = (uint8_t *)dst;
@@ -400,12 +404,15 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
     bm_cache_barrier();
 }
 
-#ifdef TT_BM_WITH_TEST_OPS
+#include "ds41_bm_iqdec.h" // tt-strata Q-D D2-a: TT_BM_OP_IQDEC_TEST (only with DS41_IQDEC_OP)
+
+#if defined(TT_BM_WITH_TEST_OPS) && !defined(DS41_IQDEC_OP)
 // tt-strata Q-L A3: bench/component-test ops are built into brisc_qwen38_batch_mtp_test.inc (used by qwen38-bm-check,
 // qwen38-sample-check, qwen38-grammar-check) and dead-stripped from the serving image so it has room for HiFi2 and B1.
 // TT_BM_OP_BENCH_MVMUL stays in both images because Unified Vision Tower (qwen38_unified_vis.h) uses it.
 #define BM_TEST_OP(x) (x)
 #else
+// tt-strata Q-D D2-a: the IQ decode test image (DS41_IQDEC_OP) drops the component-test ops too, for code room.
 #define BM_TEST_OP(x) (false && (x))
 #endif
 
@@ -438,6 +445,11 @@ static_assert(kPleOff + sizeof(BmPleDesc) <= 0x6000u);
             st.stage_cycles[i] = 0u;
         }
     }
+#if defined(DS41_IQDEC_OP)
+    if (cmd.op == TT_BM_OP_IQDEC_TEST) {
+        run_iqdec_test(cmd, st);
+    } else
+#endif
     if (BM_TEST_OP(cmd.op == TT_BM_OP_PING)) {
         ++g_round;
         if (!g_cfg.is_lead) {

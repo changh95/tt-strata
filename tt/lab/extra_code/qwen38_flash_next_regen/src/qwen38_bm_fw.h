@@ -39,6 +39,7 @@
 #define TT_BM_OP_ROLLBACK_CKPT 12u
 #define TT_BM_OP_FORWARD_FULL 13u
 #define TT_BM_OP_CACHE_COPY 14u
+#define TT_BM_OP_IQDEC_TEST 15u // tt-strata Q-D D2-a: IQ decode bench (TT_BM_WITH_IQDEC_TEST builds only)
 #define TT_BM_OP_STOP 0xFFFFFFFFu
 
 // Flags for BmCmd::flags.
