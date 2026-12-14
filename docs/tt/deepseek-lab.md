@@ -120,3 +120,249 @@ output_norm.weight                               x  1 ne=[5120] {'F32': 1} 0.000
 - The DSpark drafter's experts are MXFP4 (7.2 GB).
 - `tt/tools/dequant.py` now covers IQ1_S, IQ1_M, IQ2_XXS and MXFP4 through Strata's own ggml, and `gguf_header.py` knows type 39
   (MXFP4).
+
+## D1: CPU reference from the pack (2026-12-14)
+
+**What it is.** `tt/ref/ds_ref.py` ("Ref A'-DS") is a float32 CPU forward of DeepSeek-V4.1-Flash-1017 from the 2.00 set and its
+IQ4_NL Engram table. It is the oracle the device engine is checked against later. It is the DeepSeek counterpart of `tt/ref/ref_a.py`.
+It does text only, no vision and no DSpark drafter.
+
+**Where the math comes from.**
+- DeepSeek's `inference/model.py` (sha256 e5decd76..., no pin). It was read as text and re-implemented; it was never imported or run.
+- model.py imports `kernel.py` (act_quant, fp4_act_quant, hc_split_sinkhorn, sparse_attn) and `engram.py` (NgramHashState). Neither file
+  is in the download. These five follow Strata's own oracle, `tools/dsv41/ref.py` and `tools/dsv41/engram_hash.py` (Project Maya
+  ports of the same files). The CUDA engine's `hc_split_body` (`src/dsv41/ds4_kernels.cu`) has the same Sinkhorn order and comb
+  orientation.
+- The GGUF layout comes from `tools/dsv41/pack_gguf.py` and the shard headers.
+
+**model.py parameter -> GGUF tensor.** All tensors are taken as they are. GGUF `ne` lists the fastest dimension first, so a matrix with
+`ne=[in, out]` is model.py's `[out, in]` Linear weight, and `y = x @ W.T`. There are no transposes. Types are those of the 2.00 set.
+
+| model.py (per layer: `layers.N.`) | GGUF (`blk.N.`) | ds_ref shape (torch order) | Type | Layers |
+| --- | --- | --- | --- | --- |
+| `embed.weight` | `token_embd.weight` | [129280, 5120]; rows read on demand | Q5_K | - |
+| `attn_norm.weight` | `attn_norm.weight` | [5120] | F32 | all |
+| `attn.wq_a.weight` | `attn_q_a.weight` | [1280, 5120] | Q8_0 | all |
+| `attn.q_norm.weight` | `attn_q_a_norm.weight` | [1280] | F32 | all |
+| `attn.wq_b.weight` | `attn_q_b.weight` | [32768, 1280] (64 heads x 512) | Q5_K | all |
+| `attn.wkv.weight` | `attn_kv.weight` | [512, 5120] | Q8_0 | all |
+| `attn.kv_norm.weight` | `attn_kv_a_norm.weight` | [512] | F32 | all |
+| `attn.attn_sink` | `attn_sinks.weight` | [64] | F32 | all |
+| `attn.wo_a.weight` (viewed `[8, 1024, 4096]`) | `attn_output_a.weight`, 3-D `ne=[4096, 1024, 8]` | [8, 1024, 4096]: group g is rows g | Q5_K | all |
+| `attn.wo_b.weight` | `attn_output_b.weight` | [5120, 8192] | Q5_K | all |
+| `attn.compressor.wkv.weight` | `attn_compressor_kv.weight` | [512, 5120] | BF16 | 2, 8, 14, 20 |
+| `attn.compressor.wgate.weight` | `attn_compressor_gate.weight` | [512, 5120] | BF16 | 2, 8, 14 (ratio 2) |
+| `attn.compressor.norm.weight` | `attn_compressor_norm.weight` | [512] | F32 | 2, 8, 14, 20 |
+| `attn.indexer.wq_b.weight` | `indexer.attn_q_b.weight` | [4096, 1280] (32 heads x 128) | BF16 | 2, 8, 14, 20, 24, 28, 32, 36 |
+| `attn.indexer.weights_proj.weight` | `indexer.proj.weight` | [32, 5120] | BF16 | the same 8 |
+| `attn.indexer.wk.weight` | `indexer.attn_k.weight` | [128, 512] | BF16 | 2, 8, 14, 20 |
+| `attn.indexer.k_norm.weight` | `indexer.k_norm.weight` | [128] | F32 | 2, 8, 14, 20 |
+| `hc_attn_fn`, `hc_ffn_fn` | `hc_attn_fn.weight`, `hc_ffn_fn.weight` | [24, 20480] | F32 | all |
+| `hc_attn_base`, `hc_ffn_base` | `hc_attn_base.weight`, `hc_ffn_base.weight` | [24] | F32 | all |
+| `hc_attn_scale`, `hc_ffn_scale` | `hc_attn_scale.weight`, `hc_ffn_scale.weight` | [3] | F32 | all |
+| `ffn_norm.weight` | `ffn_norm.weight` | [5120] | F32 | all |
+| `ffn.gate.weight` | `ffn_gate_inp.weight` | [384, 5120] | BF16 | all |
+| `ffn.gate.bias` | `exp_probs_b.bias` | [384] | F32 | all |
+| `ffn.experts.E.w1` / `w3` / `w2` | `ffn_gate_exps` / `ffn_up_exps` / `ffn_down_exps` `.weight`, `ne=[in, out, 384]` | expert E is one contiguous range: [2304, 5120] / [2304, 5120] / [5120, 2304] | IQ1_M / IQ2_XXS / IQ2_XS | all |
+| `ffn.shared_experts.w1` / `w3` / `w2` | `ffn_gate_shexp` / `ffn_up_shexp` / `ffn_down_shexp` `.weight` | [2304, 5120] / [2304, 5120] / [5120, 2304] | Q5_K | all |
+| `engram.embed` (FP8 rows + scales) | `blk.N.engram_embd.weight` in the Engram file, `ne=[256, rows]` | rows read on demand: [n, 256] | IQ4_NL | 1, 14 |
+| `engram.wkv.weight` | `engram_wkv.weight` | [25600, 6144] | Q5_K | 1, 14 |
+| `engram.q_weight`, `engram.k_weight` | `engram_q.weight`, `engram_k.weight` | [4, 5120] each; only their product is used (model.py:356) | BF16 | 1, 14 |
+| `norm.weight` | `output_norm.weight` | [5120] | F32 | - |
+| `head.weight` | `output.weight` | [129280, 5120] | Q5_K | - |
+| NgramHashState (engram.py) | `engram_token_map`, `engram_multipliers`, `engram_primes`, `engram_offsets` `.weight` (shard 1) | [129280] I32; [2, 4], [2, 24], [2, 24] I64 (one row a layer) | I32 / I64 | - |
+
+The geometry is read from the GGUF metadata (`deepseek41.*`) and checked against `config.json` at start: every key agrees. These
+include the 43-entry `compress_ratios` (40 layers plus 3 DSpark entries), the sources, the YaRN numbers, the eps values and the Engram
+geometry. The per-layer clamp arrays `swiglu_clamp_exp` and `swiglu_clamp_shexp` are 10.0 in all 40 layers, the same as config.json's
+`swiglu_limit`. ds_ref uses the arrays.
+
+**What the forward does (model.py line numbers).**
+- Embedding, then 4 copies (`hc_mult`). The first block's attention uses the one-hot pre-mix (copy 0).
+- Each block (:970-996): `hc_mixes` on the block input gives the attention's post / comb and the pre-mix of the FFN. `hc_mixes` on the
+  post-attention state gives the FFN's post / comb and the pre-mix of the next block's attention. The final collapse uses the last
+  block's FFN pre-mix (:1271).
+- Sinkhorn (kernel.py, as tools/dsv41/ref.py): `pre = sigmoid(m s0 + b) + hc_eps`, `post = 2 sigmoid(m s1 + b)`, comb = row softmax
+  + hc_eps, a column normalisation, then 19 rounds of row and column normalisation, each sum + hc_eps. `hc_mixes` normalises with
+  rsqrt(mean(x^2) + 1e-20) over the flat 4 x 5120 stream.
+- Engram on layers 1 and 14, before the block (:1265-1266). Each position hashes its 2-, 3- and 4-gram x 8 heads into 24 rows of the
+  layer's table. Tokens go through the token map; slots before the sequence start take `token_map[2]`. The hash is the rolling XOR of
+  token x multiplier, modulo the column's prime, plus the column's offset. Then wkv; then a gate per copy:
+  `sigmoid(signed sqrt(max(|dot|, 1e-6)))`.
+- Attention (:766-791):
+  - q = wq_b(q_norm(wq_a x)): 64 heads x 512. kv = kv_norm(wkv x): one 512-wide latent, K = V.
+  - RoPE on the last 64 values as adjacent pairs (x[2i], x[2i+1]).
+  - Window-only layers (0, 1) use theta 10,000 without YaRN. Every layer with `compress_ratio > 0` uses theta 160,000 with YaRN
+    (factor 16, original 65,536, beta 32 / 1; low 15, high 25 for 64 dims). model.py applies no YaRN attention scale; the softmax scale
+    is 512^-0.5 everywhere.
+  - Window of 128: prefill attends over the chunk; decode attends over the ring (slot = position mod 128).
+  - Compressed layers also attend over the compressed KV of their kv source (2, 8, 14 at ratio 2; 20 at ratio 1). The rows each query
+    sees come from its index source's indexer (top 512). Index sources that are not kv sources read layer 20's index keys. Layers 24,
+    28, 32 and 36 keep only the candidate blocks layer 20 chose (2,048 blocks of 8).
+  - A compressed latent carries the RoPE of its group's first token.
+  - The sinks enter the softmax denominator. The output gets the inverse RoPE. Then grouped wo_a (8 groups of 8 heads) and wo_b.
+- MoE (:811-906):
+  - Router: scores = sqrt(softplus(x @ W.T)) in float32. Experts = top 6 of scores + bias (float32). Weights = the unbiased scores,
+    / (sum + 1e-20), x 1.5.
+  - Each expert: `silu(min(gate, 10)) * clamp(up, -10, 10)`, times its routing weight before w2. Float32 accumulation in expert order.
+  - The shared expert uses its own clamp.
+- Final RMSNorm with eps 1e-20 (`Transformer.norm` takes `norm_eps`, :1208), then the float32 head over the full vocabulary.
+- State, as model.py: prefill (start_pos 0, any length), then one token a step. Kept per sequence: the window ring, a ratio-2
+  compressor's partial group (kv_state / score_state), the compressed KV and the index keys. Chunked prefill at start_pos > 0 is not
+  defined by model.py, and ds_ref refuses it.
+
+**Activation roundings (`--act-quant`).**
+- `model` (default) simulates every FP8 / FP4 activation rounding model.py makes:
+  - The FP8 input of each GEMM whose model.py weight is FP8 or FP4: `linear()`, :186-205. That is wq_a, wkv, wq_b, wo_b, the indexer's
+    wq_b, the Engram wkv, the shared expert and the routed experts. For w2, the input is after the routing weight is applied.
+  - The explicit in-place calls:
+    - window KV: FP8, scale per 32 (:708);
+    - attention output before wo_a: FP8 (:787);
+    - compressed KV: FP4 E2M1 with an E4M3 scale per 16 (:761);
+    - index keys and queries: FP4 with a power-of-two scale per 32 (:546, :553).
+  - FP8 is E4M3 with the scale `2^ceil(log2(amax / 448))`, amax >= 1e-4.
+  - The rule follows model.py's dtype, not the pack's. The indexer's wq_b is BF16 in the pack but FP8 in model.py, so its input is
+    rounded.
+- `explicit` keeps only the explicit in-place calls. This is what `tools/dsv41/ref.py` simulates, and Strata's CUDA engine stores its
+  caches the same way. The CUDA engine's own GEMMs round activations to int8 per 32 instead (`src/dsv41/ds4_iq.cuh`), which is neither
+  mode.
+- `off` simulates none.
+
+**Exact, and approximated.**
+- The same as model.py, in float32:
+  - every op above, in model.py's order;
+  - RoPE angles as float32 `position x freq` and complex64 rotation, as `precompute_freqs_cis`;
+  - the router in float32;
+  - top-k semantics, including -1 for unreachable picks and the candidate pin of the newest block.
+- Not the same:
+  1. Weights are the pack's dequantized values (that is what Ref A'-DS is for), not DeepSeek's FP8 / FP4 checkpoint.
+  2. Activations stay float32 between ops. model.py runs in BF16 there: the residual stream, the embedding rows, the Engram rows
+     (`.to(bfloat16)`, :320) and every op output. These BF16 roundings are not simulated.
+  3. The four kernels and the hash come from Strata's ports, not from DeepSeek's kernel.py / engram.py (see the open questions).
+  4. Near-ties in the router and in the indexer's top-512 may resolve differently from a BF16 run.
+
+**Unit tests** (`tt/tests/test_ds_ref.py`). They need torch, so they run with the tt-metal Python; the `.venv-tt` run skips the file.
+- Each test compares ds_ref with a second implementation written in the test from the formulas, in float64: loops over tokens, heads
+  and pairs, calling nothing of ds_ref.
+- The model under test is a tiny random one with the real structure:
+  - window-only, ratio-2 and ratio-1 layers;
+  - kv / index sources and their consumers;
+  - the candidate source (2 blocks of 2, so it filters);
+  - Engram layers;
+  - per-layer clamps that bind.
+- Covered:
+  - the E4M3 / E2M1 roundings (exact against value grids);
+  - the RMSNorm eps;
+  - the RoPE / YaRN tables (including the released geometry's low 15 / high 25) and the adjacent pairs;
+  - mHC + Sinkhorn, pre and post;
+  - the router (a 1e-4 bias difference that BF16 would erase decides the pick; renormalised x 1.5);
+  - SwiGLU clamps;
+  - the Engram hash (Python integers) and gate;
+  - the compressor at ratio 2 and 1 for prefill splits 9 / 5 / 4 / 1 then decode;
+  - the indexer top-k with candidate masking;
+  - one attention layer (window + compressed rows + sinks + inverse RoPE) in prefill and decode;
+  - a whole independent prefill (relative error < 1e-4, same argmax at every position);
+  - prefill-then-decode against one token at a time, relative error < 1e-5, with `--act-quant off` and `model`;
+  - a batch of sequences against each one alone;
+  - the count of rounding sites per mode;
+  - a tiny GGUF written by the test, loaded through `GgufPack` / `PackWeights` (metadata, 3-D wo_a, expert slabs, the integer tables,
+    the Engram file): the same logits.
+- 2026-12-14: 21 passed in 1.1 s.
+- Mutation check (scratch, not committed): each of these breaks fails a test:
+  - the attention's own pre-mix instead of the lagged one;
+  - no candidate masking;
+  - half-split RoPE;
+  - the latent at its group's last token;
+  - a decode that forgets the prefill's partial group.
+
+**Real data (2026-12-14, shard 1 complete; shards 2-4 and the Engram file still downloading).**
+`ds_ref.py check` (evidence: `strata-data/ref/ds/check-shard1.json`):
+- One expert of each expert type in shard 1, experts 0 and 383:
+  - IQ1_M `blk.0.ffn_down_exps`: [5120, 2304], finite, std 0.0222 / 0.0220, max |x| 0.29 / 0.15, 0.03 s each.
+  - IQ2_XXS `blk.10.ffn_down_exps`: [5120, 2304], finite, std 0.0217 / 0.0200, 0.04 s each.
+  - The std is close to 1/sqrt(2304) = 0.021.
+- IQ2_XS experts and the dense types (Q5_K, Q8_0, BF16, F32) are in shards 2-4: not checked yet.
+- The Engram hash tables of the pack against an independent derivation (`tools/dsv41/engram_hash.py` from config.json and
+  tokenizer.json):
+  - the primes equal the prime search, and the offsets equal their running sum;
+  - the multipliers equal the seeded generator;
+  - the token map equals the normalised-tokenizer map (0 of 129,280 entries differ; 99,092 ids; pad = map[2] = 2);
+  - the hash rows equal engram_hash.Hasher on a sample.
+
+**Memory and time.**
+- Float32 sizes, computed from the shapes:
+  - Dense weights: 0.66 GB a plain layer, 0.68-0.70 GB with a compressor or an indexer, 1.29 / 1.33 GB on the Engram layers 1 and 14
+    (wkv alone is 0.63 GB). All 40 layers come to 27.9 GB, plus the head at 2.65 GB. Each layer is loaded when it is first used, then
+    kept.
+  - One routed expert is 141.6 MB; a whole layer's 384 experts are 54.4 GB. The default cache of 40 GB holds 282 experts.
+  - Peak: about 31 GB dense + 40 GB experts + activations (80 KB a token of residual, plus attention temporaries in chunks). That is
+    about 75 GB for prompts of a few thousand tokens, under the 120 GB limit. `--expert-cache-gb` lowers it.
+- Compute, measured: random weights of the real shapes, 14 threads (taskset 1-7,9-15), `--act-quant model`, no dequant:
+  - prefill: 5.5-5.9 ms a token a layer at 512 tokens (layers 0, 1, 2, 3, 20, 21, 24), about 0.23 s a token for 40 layers;
+  - decode: 52-55 ms a layer, about 2.1 s a token for 40 layers. Decode is bound by memory bandwidth: it reads 0.7 GB of float32
+    weights a layer.
+- Dequant, measured, one thread (random blocks of one expert matrix, 11.8 M values):
+  - IQ1_M 10 ms, IQ2_XXS 12 ms, IQ2_XS 30 ms, Q5_K 4 ms, Q8_0 3 ms, IQ4_NL 6 ms;
+  - a real IQ1_M or IQ2_XXS matrix read and dequantized: 0.03-0.04 s.
+  - Experts load in a pool of 14 threads.
+- Estimates for the full model (not measured yet):
+  - A decode step with a cold cache loads 240 experts (6 x 40), about 2 s with the pool, plus 1.8 GB of reads. So 2-4 s a token.
+  - The first prompt also reads about 6 GB of dense weights. Every new expert costs one read of about 7.5 MB from the pack (138 GB on
+    disk; the page cache keeps what fits).
+
+**How to run.**
+- Use the tt-metal Python that has torch and tokenizers (`<parent>/strata-deps/tt-metal-p1/python_env/bin/python`), with no chips and
+  the job cores.
+- `strata-data/handoff/2026-12-10/cpu.sh` sets all three and yields to device timing runs.
+- From a worktree under `.claude/worktrees/`, set `STRATA_DATA` (paths.py looks for the data next to the checkout).
+- The commands for the first full run, once the four shards and the Engram file are complete (no `.part` left):
+
+```
+PY="nice -n 19 taskset -c 1-7,9-15 env TT_VISIBLE_DEVICES= <parent>/strata-deps/tt-metal-p1/python_env/bin/python"
+$PY tt/ref/ds_ref.py check --out <data>/ref/ds/check-full.json                       # every type, IQ2_XS and the dense ones too
+$PY tt/ref/ds_ref.py --layers 3 generate --chat --prompt "What is the capital of France?" --max-new 4   # plumbing only
+$PY tt/ref/ds_ref.py generate --chat --prompt "What is the capital of France?" --max-new 16
+$PY tt/ref/ds_ref.py generate --prompt "The capital of France is" --max-new 16 --act-quant off
+$PY tt/ref/ds_ref.py logits --ids IDS.json --out <data>/ref/ds/NAME.jsonl --dump <data>/ref/ds/NAME.pt --dump-positions 4
+```
+
+- `generate` prints the text and a JSON line with the prompt ids, the new ids, the prefill time and the per-token decode time. Without
+  `--chat` / `--think` it puts BOS (id 0) first; `--no-bos` turns that off.
+- `logits` writes one JSON line per position: item, pos, target, target_logp, top-k `[id, logp]`. It also writes `NAME.jsonl.meta.json`.
+  `--dump` saves, for the first positions of each item:
+  - the residual stream entering each layer (key -1 = the embedding, 4 copies);
+  - the routing of each layer (ids and weights);
+  - the final normed hidden state.
+- `--layers N` stops after layer N-1 and applies the final collapse, norm and head to that state. It is for plumbing only.
+
+**Open questions (model.py could not settle them).**
+1. `kernel.py` and `engram.py` are not in the download.
+   - The rounding details follow Strata's tools/dsv41/ref.py:
+     - the FP8 scale is computed by division and an exact ceil(log2), where DeepSeek's V3.2 kernel multiplies by 1/448 and reads the
+       exponent bits; the two differ only when amax / 448 is within one float32 step of a power of two;
+     - the amax floors 1e-4 (FP8), 6 x 2^-9 (FP4, E4M3 scale) and 6 x 2^-126 (FP4, power-of-two scale);
+     - E2M1 rounds to nearest, ties to the even code.
+   - So do sparse_attn and Sinkhorn: the sink only in the denominator; 1 + 19 normalisation rounds.
+   - Check them against DeepSeek's kernel.py / engram.py when those files are fetched (from the same repository revision as
+     model.py).
+   - The hash tables of the pack already match Strata's derivation exactly (above). That supports the Engram half.
+2. Final norm eps. model.py uses `norm_eps` = 1e-20 for `Transformer.norm`. `ParallelHead` receives `norm_eps` and `hc_eps` but uses
+   neither. The other team's port reportedly uses 1e-6 for the final norm. ds_ref follows model.py. For a 5120-wide state of order 1
+   the difference is below float32 resolution.
+3. The other team's port (tt-metal branch `ssinghal/dsv4p1-final-stack8`, `reference/ref_kernels.py` and `tt/*.py`) was not compared
+   in D1: it is only in a git clone and was not extracted. Its listed pitfalls are covered by model.py's text and the tests:
+   - router bias ranked in float32;
+   - float32 MoE accumulation;
+   - the clamp at every MoE site, the shared expert included;
+   - Sinkhorn in float32.
+4. BF16 between ops (above) is not simulated. A device engine that keeps BF16 activations will differ from ds_ref by that much, as
+   from model.py's own BF16 run.
+5. Chunked prefill (several tokens at start_pos > 0) is not defined by model.py: its window, compressor and indexer code assume one
+   token when start_pos > 0. The device engine's chunked prefill needs its own equivalence check (for example, chunked against ds_ref's
+   whole prefill).
+6. In layers 24-36, a visible position that the candidate mask removed has score -inf. It could still be picked (and kept, since it
+   is visible) if fewer than 512 candidates were left. With 2,048 blocks of 8 that cannot happen. ds_ref keeps model.py's behaviour.
+7. BOS for raw prompts. `tokenizer_config.json` says `add_bos_token: false`, but the chat template starts with BOS. ds_ref puts BOS
+   first for raw prompts too; this is a choice, not something model.py states.
+8. SwiGLU clamps. model.py has one `swiglu_limit` (10.0) for routed and shared experts. The pack stores per-layer arrays for both
+   (all 10.0). ds_ref reads the arrays, so a pack with other values would take them.
