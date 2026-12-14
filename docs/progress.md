@@ -1231,3 +1231,23 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   - the DSpark drafter (7.98 GB);
   - Unsloth's metadata shard;
   - config.json and inference/model.py.
+
+## 2026-12-14 (late): Q-D D1 done on the real pack; D2 approved and started
+
+- **D0:** every download arrived with its SHA-256 checked (`downloads/ds/dl-ds0b.sh`, `done FAIL=0`): 2.00 shards 1-4, the Engram
+  table, DSpark, the metadata shard, config.json, tokenizer files, inference/model.py.
+- **D1 (`tt/ref/ds_ref.py`) on real data** (`handoff/2026-12-14/d1-realc.sh`, outputs `<data>/ref/ds/`; docs/tt/deepseek-lab.md
+  "D1 on the real pack"):
+  - two fixes found by the real runs: gguf-split shards 2-4 were skipped (b2de71e6); missed experts now load in row chunks on all
+    threads (5f65b598: 12.25 -> 6.51 s a token, same tokens);
+  - `check`: every expert and dense type dequantizes finite with the right shape; Engram tables agree with the geometry;
+  - full model, greedy, chat: `The capital of France is **Paris**.` + EOS;
+  - **GSM8K first 10: 10 / 10**, every answer ends with EOS (56843d72).
+- **Owner (2026-12-14): D2 approved** (`handoff/2026-12-14/ds-d2-plan.md`).
+  - D2-c (835a529c): per-chip DRAM budget: experts get 29.2 GB a chip: path A (BFP4) 5,869 experts resident (38.2%), path B (IQ
+    codes) 13,585 (88.4%).
+  - D2-a step 0 (4f4dacc4): `ds41_iqdec.h` IQ2_XXS / IQ2_XS / IQ1_M decoders for Tensix RISC-V, bit-exact with ggml on 204 M values.
+    Step 1 (8c1ee809): `TT_BM_OP_IQDEC_TEST` (opt-in build `TT_BM_IQDEC=1`; the serving image is bit-identical), queue314.
+  - D2-b / D2-e tools (7f02d5a0, 8c91c6b2, bc3e12ac): `ds_ref --experts bfp4` (requant.cpp's packer in C, pinned to lab_emu),
+    `streams`, `logits --routes`, `tt/ref/ds_compare.py`; runner `handoff/2026-12-14/d2b.sh` (CPU, about 8 h).
+  - D2-d tool (ea5c8766): `tt/tools/ds41_engram_bench.py`.
