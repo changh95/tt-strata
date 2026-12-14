@@ -678,13 +678,33 @@ class PackWeights:
             self.log(f"layer {li}: {len(W)} dense tensors, {sum(t.numel() for t in W.values()) * 4 / 1e9:.2f} GB float32 in {dt:.1f} s")
         return self._layers[li]
 
-    def _load_expert(self, li: int, e: int):
-        out = {}
-        for role, base in EXPERT_TENSORS.items():
-            t = self.pack.read_slab(f"blk.{li}.{base}", e)
-            self._check(role, t, li)
-            out[role] = t
-        return out["w1"], out["w2"], out["w3"]
+    EXPERT_CHUNKS = 4                                                        # row chunks per expert tensor (one decode step loads ~6)
+
+    def _load_experts(self, li: int, need: list) -> dict:
+        """{e: (w1, w2, w3)} for experts `need` of layer li. Each tensor is dequantized in EXPERT_CHUNKS row ranges on the pool, so the
+        handful of experts a decode step misses keeps every thread busy (one task per expert left most of them idle: 12 s a token)."""
+        out, jobs = {}, []
+        for e in need:
+            out[e] = {}
+            for role, base in EXPERT_TENSORS.items():
+                path, h, t = self.pack.info(f"blk.{li}.{base}")
+                cols, rows = int(t["ne"][0]), int(t["ne"][1])                   # ne = [in, out, n_experts]: expert e is [out, in]
+                dst = np.empty((rows, cols), np.float32)                        # numpy: pool threads are outside torch's inference mode
+                out[e][role] = dst
+                step = -(-rows // self.EXPERT_CHUNKS)
+                for r0 in range(0, rows, step):
+                    jobs.append((path, h, t, (e * rows + r0) * cols, min(step, rows - r0), dst, r0))
+
+        def run(j):
+            path, h, t, start, nrows, dst, r0 = j
+            dst[r0:r0 + nrows] = dequant.read_range(path, h, t, start, nrows * dst.shape[1]).reshape(nrows, dst.shape[1])
+        for _ in self.pool.map(run, jobs):
+            pass
+        for e in need:
+            for role in out[e]:
+                out[e][role] = torch.from_numpy(out[e][role])
+                self._check(role, out[e][role], li)
+        return {e: (out[e]["w1"], out[e]["w2"], out[e]["w3"]) for e in need}
 
     def experts(self, li: int, ids) -> dict:
         """{e: (w1, w2, w3)} float32 for the experts `ids` of layer li (loaded in parallel, then cached)."""
@@ -699,7 +719,7 @@ class PackWeights:
                 need.append(int(e))
         if need:
             t0 = time.monotonic()
-            for e, w in zip(need, self.pool.map(lambda e: self._load_expert(li, e), need)):
+            for e, w in self._load_experts(li, need).items():
                 res[e] = w
                 nb = sum(t.numel() * 4 for t in w)
                 self._experts[(li, e)] = w
