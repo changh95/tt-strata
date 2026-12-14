@@ -1190,3 +1190,14 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
     719936f fails the same way (queue310, `ql/u1o/`). Fixed check (queue311, `ql/u1f/`): ik_max 0 and every dec-check suite
     passes, twice. With this, U1-C passes in full.
   - Next: U2 (prefill speed; U2-0 probe first), then DeepSeek V4.1-Flash.
+
+## 2026-12-14: U2-0 (prefill flash probe, queue313): the KV-span split is not built
+- Opt-in per-core flash probe (fb731ece, df032f59) and `qwen38-pf-run --tokens-file` (e4eef5db). queue312 did not start: the probe
+  image was 148 B over the prefill code budget; df032f59 fits.
+- queue313 (`ql/u20b/`, code-review prompts, 2 identical runs each):
+  - **32K: flash tail 13.9% = 2.5% of prefill. 128K: 15.2% = 3.0% of prefill.** That is the most a perfect balancer could save; U2-0's
+    bar for U2-1 was 3% at 32K, so U2-1 is not built.
+  - KV DMA wait about 1%.
+  - Above 32K, the w < 64 group runs about 10% longer than the w >= 64 group.
+  - The indexer takes 16.4% of prefill at 128K.
+- Details: `docs/tt/ttlab-upstream-2026-12.md` section "U2-0".

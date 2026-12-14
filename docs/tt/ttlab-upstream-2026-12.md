@@ -185,3 +185,40 @@ API object) was already built without contraction.
   - Both tiers were reported.
   - stall at 126,976: 0.885 s, exact.
   - 0 AER.
+
+## U2-0: the prefill flash probe (queue313, 2026-12-14)
+
+**Probe.** An opt-in build (`make.py --env TT_PF_FLASH_PROBE=1`, fb731ece and df032f59) records, per core and per QSA layer:
+- the flash stage's busy cycles, from entry to its final barrier;
+- the union of KV blocks;
+- the KV DMA wait;
+- the tiles.
+
+`qwen38-pf-run --tokens-file` (e4eef5db) dumps all 4 x 120 cores after each chunk. Without the flag, the images are byte-identical
+to the serving build.
+
+**Runs (`probes/p1/ql/u20b/`).** Our Q2_0 weights at serving clocks, on the code-review speed prompts (32,055 and 128,055 tokens),
+2 runs each. The runs were identical, and the probe's slowest-core sum equals the tool's own flash timer (446.6 vs 445.6 ms;
+2,276 vs 2,273 ms).
+
+| prompt | prefill (device) | flash, slowest core | flash, mean core | tail | tail / prefill | KV DMA wait |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32,055 | 2,520 ms | 446.6 ms | 384.3 ms | 13.9% | **2.5%** | 1.2% |
+| 128,055 | 11,673 ms | 2,276 ms | 1,931 ms | 15.2% | **3.0%** | 0.9% |
+
+| chunk positions (128K run) | slowest core per layer, summed | mean core | w < 64 mean | w >= 64 mean | union blocks / tile |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 8K-32K | 396.5 ms | 348.7 ms | 356.9 ms | 339.3 ms | 1,009 |
+| 32K-64K | 589.0 ms | 498.8 ms | 520.0 ms | 474.6 ms | 1,081 |
+| 64K-96K | 624.3 ms | 528.7 ms | 552.0 ms | 502.0 ms | 1,144 |
+| 96K-128K | 606.5 ms | 501.8 ms | 527.1 ms | 473.0 ms | 1,176 |
+
+- **Upper bound.** A perfect balancer would save the whole tail: 2.5% of 32K prefill and 3.0% of 128K. A KV-span split can recover
+  only part of it, since each extra part pays a Q read, a union build or list copy, a first slab and a merge. U2-0's bar (3% of 32K
+  prefill) is above the upper bound, so **U2-1 (the KV split) is not built.**
+- **Where the tail comes from.** Above 32K the w < 64 group (2 qb8 + 5 qb4 tiles) runs about 10% longer than the w >= 64 group
+  (8 qb4). Neighbouring tokens share fewer blocks there, so a qb8 tile costs about two qb4 tiles. 1,024 qb4 tiles over 120 cores
+  is 8.53 a core, so the granularity alone leaves about 5.5%.
+- **KV DMA wait is about 1% of busy time.** The flash stage is not limited by DRAM.
+- **Larger items at 128K, outside U2:** the indexer takes 1,919 ms (16.4% of prefill). Each tile's start-up (the Q read, the
+  selection reads, the scalar union build) runs before its first KV wait; the analysis estimates 4-9% of flash.
