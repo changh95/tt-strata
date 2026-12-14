@@ -441,3 +441,33 @@ Four chips of 34.18 GB (measured in A4). Shapes from the D1 table; BFP8 = 1.0625
 - Path A's cold set: 9,491 experts x 19.91 MB = 189 GB to serve from the host per miss, more than the 249 GB of host RAM leaves next
   to the Engram table (110.6 GB). Path B's cold set: 1,775 x 8.60 MB = 15.3 GB.
 - How many of the picks the resident set covers is D2-e (routing statistics from ds_ref).
+
+### D2-a step 0: IQ decoders for the device, checked on the host (2026-12-14)
+
+`tt/lab/extra_code/qwen38_flash_next_regen/src/ds41_iqdec.h` holds freestanding decoders (no libc, no FP division) for the three
+expert formats of the 2.00 set, written to run on a Tensix RISC-V core with the codebooks in L1 tables (23,680 B: iq2xxs_grid,
+iq2xs_grid, iq1s_grid, ksigns and a byte-spread sign table):
+- fp32 forms of IQ2_XXS, IQ2_XS and IQ1_M that repeat ggml's arithmetic operation for operation;
+- an IQ2_XXS byte form: each value as a sign-magnitude byte (magnitude 8, 25 or 43, exact in a BFP8 mantissa) plus one float scale
+  per 32 values. value = scale x (+-magnitude) is the same float as the fp32 form. It costs two table words ORed per 8 values.
+
+`tt/tools/ds41_iqdec_check.py exact` (x86 build, -ffp-contract=off) against ggml's `dequantize_row_*` (dequant.py):
+
+| input | values | bit differences |
+| --- | --- | --- |
+| real experts 0-1, ffn_down / gate / up: IQ1_M layer 0, IQ2_XXS layer 10, IQ2_XS layer 17 (16 tensors) | 188.7 M | 0 (fp32 forms and the byte form) |
+| 20,000 random blocks of each format (fp16 scale without the inf / NaN exponent) | 15.4 M | 0 |
+
+`ds41_iqdec_check.py riscv` compiles the header with the batch_mtp firmware flags (SFPI 7.76.0, rv32imf_zba_zbb, -O2). Static
+instruction counts of the IQ2_XXS loops as compiled (not tuned):
+- byte form: 18 instructions per 8 values in the inner loop, about 2.9 a value with the per-32 scale and block overhead;
+- fp32 form: about 13.5 a value (byte extract, int to float, multiply, a branch for the sign, store). A branchless form with a
+  per-group table of the six signed products should come to about 6-7.
+
+What that means at batch 1 (estimate, to be measured in D2-a step 1): a token touches 240 experts x 35.4 M = 8.5 G expert values.
+Decoded by BRISC alone on 112 helpers x 4 chips at 1,350 MHz and about 4 cycles a value, that is about 56 ms a token. For scale,
+path A's misses (about 32% of picks if the resident 38% covers 67.5% of them, as Strata's shipped profile does in-sample) are
+about 1.55 GB a token over the host links (B0: 28.65 GB/s for 4 links), also about 54 ms. Both are far from the device's DRAM
+bound (path A resident: 240 x 19.9 MB = 4.8 GB a token). Per-step decode cost is shared by every row that uses the same expert, so
+batching (4 users, MTP drafts) divides it; so does decoding on more of each Tensix's RISC-V cores (NCRISC and the three TRISCs are
+idle in batch_mtp, which BRISC drives alone).
