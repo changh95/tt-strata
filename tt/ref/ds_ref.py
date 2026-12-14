@@ -6,6 +6,7 @@ IQ4_NL Engram table), the oracle the Tenstorrent engine is checked against (mile
         generate --prompt TEXT [--chat | --think] [--max-new N]
     ds_ref.py [...] logits --ids FILE --out FILE.jsonl [--topk 20] [--dump FILE.pt --dump-positions 4]
     ds_ref.py [...] check [--out FILE.json]        (dequantize one expert and one dense tensor of each type; no forward)
+    ds_ref.py [...] gsm8k --test test.jsonl --out FILE.jsonl [--n 10] [--max-new 512] [--think]
 
 The math is DeepSeek's inference/model.py (text only), re-implemented here, never imported; model.py:LINE below cites the downloaded file
 (sha256 e5decd76...). Its kernels (kernel.py: act_quant, fp4_act_quant, hc_split_sinkhorn, sparse_attn) and the Engram hash
@@ -1095,36 +1096,79 @@ def chat_prompt(text: str, think: bool) -> str:
     return bos + "<｜User｜>" + text + "<｜Assistant｜></think>"
 
 
-def cmd_generate(ns, log) -> int:
-    tok = tokenizer(ns)
-    model, _pack = open_model(ns, log)
+def greedy(model, tok, ids: list, max_new: int, log) -> dict:
+    """Greedy decoding from a fresh state: prefill `ids`, then one token a step until EOS or max_new tokens."""
     cfg = model.cfg
-    if ns.chat or ns.think:
-        ids = tok.encode(chat_prompt(ns.prompt, ns.think), add_special_tokens=False).ids
-    else:
-        ids = ([] if ns.no_bos else [cfg.bos]) + tok.encode(ns.prompt, add_special_tokens=False).ids
-    log(f"prompt: {len(ids)} tokens {ids[:32]}{' ...' if len(ids) > 32 else ''}; act_quant {model.act_quant}; layers {model.n_layers}")
     st = model.new_state()
     t0 = time.monotonic()
     x, _ = model.forward([(ids, 0, st)])
     t_prefill = time.monotonic() - t0
     logits = model.logits(x[-1:])[0]
     out, steps = [], []
-    for _ in range(ns.max_new):
+    for _ in range(max_new):
         nxt = int(logits.argmax())
         out.append(nxt)
         log(f"token {len(out)}: {nxt} {tok.decode([nxt], skip_special_tokens=False)!r}")
-        if nxt == cfg.eos or len(out) == ns.max_new:
+        if nxt == cfg.eos or len(out) == max_new:
             break
         t1 = time.monotonic()
         x, _ = model.forward([([nxt], st.pos, st)])
         steps.append(time.monotonic() - t1)
         logits = model.logits(x)[0]
-    text = tok.decode(out, skip_special_tokens=False)
-    print(text)
-    print(json.dumps({"prompt_ids": ids, "ids": out, "act_quant": model.act_quant, "layers": model.n_layers,
-                      "prefill_s": round(t_prefill, 1), "decode_s_per_token": round(sum(steps) / len(steps), 2) if steps else None,
-                      "weights": model.w.stats}, separators=(",", ":")))
+    return {"ids": out, "eos": bool(out) and out[-1] == cfg.eos, "prefill_s": round(t_prefill, 1),
+            "decode_s_per_token": round(sum(steps) / len(steps), 2) if steps else None}
+
+
+def prompt_ids(tok, cfg, text: str, chat: bool, think: bool, no_bos: bool = False) -> list:
+    if chat or think:
+        return tok.encode(chat_prompt(text, think), add_special_tokens=False).ids
+    return ([] if no_bos else [cfg.bos]) + tok.encode(text, add_special_tokens=False).ids
+
+
+def cmd_generate(ns, log) -> int:
+    tok = tokenizer(ns)
+    model, _pack = open_model(ns, log)
+    ids = prompt_ids(tok, model.cfg, ns.prompt, ns.chat, ns.think, ns.no_bos)
+    log(f"prompt: {len(ids)} tokens {ids[:32]}{' ...' if len(ids) > 32 else ''}; act_quant {model.act_quant}; layers {model.n_layers}")
+    r = greedy(model, tok, ids, ns.max_new, log)
+    print(tok.decode(r["ids"], skip_special_tokens=False))
+    print(json.dumps({"prompt_ids": ids, "ids": r["ids"], "act_quant": model.act_quant, "layers": model.n_layers,
+                      "prefill_s": r["prefill_s"], "decode_s_per_token": r["decode_s_per_token"], "weights": model.w.stats},
+                     separators=(",", ":")))
+    return 0
+
+
+def cmd_gsm8k(ns, log) -> int:
+    """The first --n problems of the GSM8K test split, each as one chat turn (the question plus gsm8k.py's INSTRUCTION, the prompt the
+    Qwen gates use), greedy; rows are appended to --out as they finish (name, gold, answer, correct, text, ids, timings)."""
+    sys.path.insert(0, str(HERE))
+    import gsm8k  # noqa: E402  (tt/ref/gsm8k.py: INSTRUCTION, gold, extract, correct; standard library only)
+    tok = tokenizer(ns)
+    model, _pack = open_model(ns, log)
+    rows = [json.loads(x) for x in Path(ns.test).read_text().splitlines() if x.strip()][: ns.n]
+    done = set()
+    if Path(ns.out).exists():
+        done = {json.loads(x)["name"] for x in Path(ns.out).read_text().splitlines() if x.strip()}
+    n_ok = n_all = 0
+    for i, r in enumerate(rows):
+        name = f"gsm8k-{i:03d}"
+        if name in done:
+            continue
+        ids = prompt_ids(tok, model.cfg, f"{r['question']}\n\n{gsm8k.INSTRUCTION}", True, ns.think)
+        log(f"{name}: {len(ids)} prompt tokens")
+        g = greedy(model, tok, ids, ns.max_new, log)
+        text = tok.decode(g["ids"], skip_special_tokens=True)
+        ref = gsm8k.gold(r["answer"])
+        ok = gsm8k.correct(text, ref)
+        n_ok += ok
+        n_all += 1
+        row = {"name": name, "gold": ref, "answer": gsm8k.extract(text), "correct": ok, "eos": g["eos"], "new_tokens": len(g["ids"]),
+               "prefill_s": g["prefill_s"], "decode_s_per_token": g["decode_s_per_token"], "act_quant": model.act_quant,
+               "layers": model.n_layers, "text": text, "prompt_ids": ids, "ids": g["ids"]}
+        with open(ns.out, "a") as f:
+            f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+        log(f"{name}: gold {ref} answer {row['answer']} {'OK' if ok else 'WRONG'} ({n_ok}/{n_all} this run)")
+    print(json.dumps({"run": n_all, "correct": n_ok, "out": ns.out, "weights": model.w.stats}))
     return 0
 
 
@@ -1299,10 +1343,16 @@ def main(argv=None) -> int:
     lg.add_argument("--dump-positions", type=int, default=4)
     c = sub.add_parser("check", help="real-data smoke: dequantize one expert and one dense tensor of each type")
     c.add_argument("--out", help="also write the JSON summary here")
+    q = sub.add_parser("gsm8k", help="greedy answers to the first N GSM8K test problems, scored with tt/ref/gsm8k.py")
+    q.add_argument("--test", required=True, help="the GSM8K test split (test.jsonl: question, answer)")
+    q.add_argument("--n", type=int, default=10)
+    q.add_argument("--max-new", type=int, default=512)
+    q.add_argument("--think", action="store_true", help="the chat template with thinking on (default: no thinking)")
+    q.add_argument("--out", required=True, help="JSONL, appended; problems already in it are skipped (a stopped run resumes)")
     ns = p.parse_args(argv)
     if ns.engram is None and (Path(ns.pack) / ENGRAM_FILE).exists():
         ns.engram = str(Path(ns.pack) / ENGRAM_FILE)
-    return {"generate": cmd_generate, "logits": cmd_logits, "check": cmd_check}[ns.cmd](ns, log_stderr)
+    return {"generate": cmd_generate, "logits": cmd_logits, "check": cmd_check, "gsm8k": cmd_gsm8k}[ns.cmd](ns, log_stderr)
 
 
 if __name__ == "__main__":

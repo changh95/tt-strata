@@ -856,3 +856,13 @@ def test_cli_logits_and_generate(tmp_path):
     tok.decoder = None
     tok.save(str(tmp_path / "tok.json"))
     assert ds_ref.main(common + ["--tokenizer", str(tmp_path / "tok.json"), "generate", "--prompt", "t17 t5 t9", "--max-new", "4"]) == 0
+    test = tmp_path / "test.jsonl"
+    test.write_text('{"question": "t17 t5", "answer": "t9\\n#### 5"}\n{"question": "t1 t2", "answer": "#### 1,200"}\n'
+                    '{"question": "t4", "answer": "#### 7"}\n')
+    ans = tmp_path / "ans.jsonl"
+    gs = common + ["--tokenizer", str(tmp_path / "tok.json"), "gsm8k", "--test", str(test), "--n", "2", "--max-new", "3", "--out", str(ans)]
+    assert ds_ref.main(gs) == 0
+    rows = [__import__("json").loads(x) for x in ans.read_text().splitlines()]
+    assert [r["name"] for r in rows] == ["gsm8k-000", "gsm8k-001"] and [r["gold"] for r in rows] == ["5", "1200"]
+    assert all(1 <= r["new_tokens"] <= 3 and len(r["ids"]) == r["new_tokens"] and isinstance(r["correct"], bool) for r in rows)
+    assert ds_ref.main(gs) == 0 and len(ans.read_text().splitlines()) == 2           # a rerun skips the problems already written
