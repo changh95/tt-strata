@@ -813,3 +813,46 @@ def test_gguf_pack_loads_the_same_model(tmp_path):
     x, _ = m_pack.forward([(TOKENS, 0, m_pack.new_state())])
     want = run_prefill(cfg, w, TOKENS, "model")
     assert rel_err(m_pack.logits(x), want) < 1e-6
+
+
+def test_expert_cache_stays_bounded(tmp_path):
+    cfg = tiny_cfg()
+    w = make_weights(cfg)
+    gguf_of(cfg, w, tmp_path)
+    pack = ds_ref.GgufPack(tmp_path)
+    one = sum(int(np.prod(ds_ref.expected_shapes(cfg)[r])) * 4 for r in ("w1", "w2", "w3"))
+    pw = ds_ref.PackWeights(pack, cfg, expert_cache_bytes=2 * one, threads=2)
+    for e in (0, 1, 2, 3, 1, 0):
+        got = pw.experts(2, [e])[e]
+        assert torch.equal(got[1], w["experts"][2]["w2"][e])
+        assert pw._expert_bytes <= 2 * one
+    assert pw.experts(2, [4, 5, 6])[6][0].shape == (cfg.moe_inter, cfg.dim)  # one call may hold more than the cap until the next
+
+
+def test_cli_logits_and_generate(tmp_path):
+    tokenizers = pytest.importorskip("tokenizers")
+    cfg = tiny_cfg()
+    w = make_weights(cfg)
+    gguf_of(cfg, w, tmp_path)
+    ids = tmp_path / "ids.jsonl"
+    ids.write_text('{"name": "a", "ids": %s}\n{"name": "b", "ids": [1, 2, 3]}\n' % TOKENS)
+    out, dump = tmp_path / "a.jsonl", tmp_path / "a.pt"
+    common = ["--pack", str(tmp_path), "--orig", "", "--threads", "2"]
+    assert ds_ref.main(common + ["logits", "--ids", str(ids), "--out", str(out), "--topk", "5", "--dump", str(dump),
+                                 "--dump-positions", "3"]) == 0
+    rows = [__import__("json").loads(x) for x in out.read_text().splitlines()]
+    assert len(rows) == len(TOKENS) + 3
+    want = torch.log_softmax(run_prefill(cfg, w, TOKENS, "model").double(), -1)
+    for r in rows[:len(TOKENS)]:
+        assert r["top"][0][0] == int(want[r["pos"]].argmax())
+        if r["target"] is not None:
+            assert abs(r["target_logp"] - float(want[r["pos"], r["target"]])) < 1e-4
+    d = torch.load(dump, weights_only=False)
+    assert sorted(d["hidden"]) == list(range(-1, cfg.n_layers)) and d["hidden"][3][1].shape == (3, cfg.hc, cfg.dim)
+    assert d["routing"][0][0][0].shape == (3, cfg.topk) and d["final"][0].shape == (3, cfg.dim)
+    vocab = {f"t{i}": i for i in range(cfg.vocab)}
+    tok = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab, unk_token="t3"))
+    tok.pre_tokenizer = tokenizers.pre_tokenizers.WhitespaceSplit()
+    tok.decoder = None
+    tok.save(str(tmp_path / "tok.json"))
+    assert ds_ref.main(common + ["--tokenizer", str(tmp_path / "tok.json"), "generate", "--prompt", "t17 t5 t9", "--max-new", "4"]) == 0

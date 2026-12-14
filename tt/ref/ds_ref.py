@@ -304,8 +304,8 @@ def hc_pre(h: torch.Tensor, mix: torch.Tensor) -> torch.Tensor:
 
 
 def hc_post(y: torch.Tensor, res: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
-    """out[t, k] = post[t, k] y[t] + sum_j comb[t, j, k] res[t, j] (model.py:964-968)."""
-    return post.unsqueeze(-1) * y.unsqueeze(1) + (comb.unsqueeze(-1) * res.unsqueeze(2)).sum(1)
+    """out[t, k] = post[t, k] y[t] + sum_j comb[t, j, k] res[t, j] (model.py:964-968; an einsum, so no [T, hc, hc, d] temporary)."""
+    return post.unsqueeze(-1) * y.unsqueeze(1) + torch.einsum("tjk,tjd->tkd", comb, res)
 
 
 def window_indices(win: int, seqlen: int, start_pos: int) -> torch.Tensor:
