@@ -1201,3 +1201,7 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   - Above 32K, the w < 64 group runs about 10% longer than the w >= 64 group.
   - The indexer takes 16.4% of prefill at 128K.
 - Details: `docs/tt/ttlab-upstream-2026-12.md` section "U2-0".
+- **Owner (2026-12-14): U2 closed; next DeepSeek V4.1-Flash** (its own plan, plan mode).
+  - U2-2 (prefill matmul weight prefetch), each tile's start-up hidden behind the last slab, and the 128K indexer (16% of prefill)
+    stay as candidates in `docs/tt/ttlab-upstream-2026-12.md`.
+  - Q-L U ends here: U1 in serving, U2-0 measured, U2-1/U2-2 not built.
