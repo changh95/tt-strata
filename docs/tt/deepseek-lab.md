@@ -526,3 +526,28 @@ prefill-then-decode on the `sky` stream (`tt/ref/ds_pfdec.py`, ds_ref bc3e12ac):
 - BFP4 experts add about 24 hard mismatches per 1,048 tokens to the floor of 17. `handoff/2026-12-14/d2b-off.sh` repeats the
   comparison with `--act-quant off` (deterministic: a self-check of 0 expected) for BFP4's own effect, then measures how far the FP8
   simulation alone moves the model.
+
+### D2-e: how many picks a static resident set serves (2026-12-15)
+
+Routes of every position from ds_ref (`logits --routes`, pack experts, `--act-quant model`): the 13 replay items (prompt + stream,
+4,100 positions, 984,000 picks) and the GSM8K-10 items (prompt + answer, 2,318 positions). `tt/tools/ds41_routes.py` ranks the
+(layer, expert) pairs of one sample by pick count and gives the share of the other sample's picks that the top N pairs hold
+(cross-sample; in-sample is the same sample on itself, an upper bound). Output `<data>/ref/ds/d2b/routes-hit.json`.
+
+| resident pairs N (of 15,360) | 13 items, in-sample | 13 items, set from GSM8K | GSM8K, in-sample | GSM8K, set from the 13 items |
+| --- | --- | --- | --- | --- |
+| 2,000 | 51.3% | 30.3% | 72.1% | 42.4% |
+| 4,000 | 70.6% | 47.7% | 87.6% | 60.6% |
+| **5,869 (path A)** | 82.2% | **60.6%** | 94.4% | **73.7%** |
+| 8,000 | 90.8% | 72.1% | 98.2% | 84.2% |
+| 10,000 | 95.9% | 80.7% | 99.6% | 90.5% |
+| **13,585 (path B)** | 99.8% | **94.0%** | 100% | **97.8%** |
+
+- The 13 items use 14,765 of the 15,360 pairs; a layer's top 10% of experts take 29-56% of its picks (mean 45%); GSM8K's routing is
+  more concentrated (38-79%, mean 66%).
+- A static set fitted elsewhere serves 61-74% of picks at path A's size, 94-98% at path B's. At batch 1 that leaves 63-95 of a token's
+  240 picks off the device on path A, 5-15 on path B. These are static sets from small samples; B2's adaptive swaps between steps
+  (LFU-decay) serve a conversation's own locality and do better (not measured for DeepSeek).
+- Off-device picks on path A, at batch 1: as BFP4 pulls (19.9 MB each, B0's 28.65 GB/s over 4 links) 44-66 ms a token; on B3's CPU
+  lane from the IQ codes in host RAM (8.6 MB each, about 32 GB/s of expert bytes for Qwen's experts) about 17-25 ms, if the lane
+  keeps that rate on DeepSeek's shapes (not measured: the lane is built for Qwen's 2,560 / 640).
