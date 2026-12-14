@@ -471,3 +471,32 @@ about 1.55 GB a token over the host links (B0: 28.65 GB/s for 4 links), also abo
 bound (path A resident: 240 x 19.9 MB = 4.8 GB a token). Per-step decode cost is shared by every row that uses the same expert, so
 batching (4 users, MTP drafts) divides it; so does decoding on more of each Tensix's RISC-V cores (NCRISC and the three TRISCs are
 idle in batch_mtp, which BRISC drives alone).
+
+### D2-a step 1: IQ decode on the device (queue314, 2026-12-14)
+
+`TT_BM_OP_IQDEC_TEST` (`src/ds41_bm_iqdec.h`, 8c1ee809; built only with `make.py --env TT_BM_IQDEC=1`, whose batch_mtp test image
+drops the component-test ops; the serving image stays bit-identical, md5 936e4e38). Each of the 112 helpers of a chip streams real
+2.00-set blocks (`ds41_iqdec_check.py blocks`: blk.0 / 10 / 17 ffn_gate_exps, 229,376 blocks a format) from its DRAM channel into two
+W_STAGE slots and decodes 64-block chunks into L1 with `ds41_iqdec.h` on BRISC. The host checks helper 0's last chunk on all 4 chips
+against the same decoders built for x86 (bit-exact with ggml, step 0). `probes/p1/ql/d2a/` (gate script md5 2e957a05): `VERDICT
+PASS`, AER and IOMMU clean, 44-50 C. The sysfs clock read 800 MHz most of the run (1 s samples; the cases last 1-9 ms), so the table
+gives cycles, which the clock does not change, and times at the serving clock of 1,350 MHz.
+
+| format | form | bit diffs | cycles / value / core (1 core, L1) | 112 helpers, streaming from DRAM | values / s / chip at 1,350 MHz |
+| --- | --- | --- | --- | --- | --- |
+| IQ2_XXS | fp32 | 0 | 22.09 | 22.08 | 6.85 G |
+| IQ2_XS | fp32 | 0 | 22.94 | 22.94 | 6.59 G |
+| IQ1_M | fp32 | 0 | 19.30 | 19.29 | 7.84 G |
+| IQ2_XXS | bytes + scale per 32 | 0 | 5.57 | 5.56 | 27.18 G |
+| (any) | DRAM read only | - | - | 45,000 cycles for 112 x 32 chunks: about 450 GB/s / chip at 1,350 MHz | - |
+
+- The cores run at about 1.6-1.9 cycles an instruction of the static count (step 0): 22 for about 13.5, 5.6 for about 2.9.
+- 112 helpers scale exactly (all-L1 = 1 core); the DRAM stream is hidden behind the decode.
+- **What a token costs at batch 1:** 8.49 G expert values, 2.12 G a chip. Decoded by the 112 BRISCs: about 310 ms (IQ2_XXS fp32),
+  270-320 ms (all fp32 forms), 78 ms (byte form) a token. The byte form also needs a matmul path that applies a float scale per 32
+  values, which the engine does not have. For comparison, path A's resident experts are a DRAM read of 1.2 GB a chip a token: about
+  2.7 ms at the measured 450 GB/s.
+- So decoding every used expert on BRISC is 30-115x slower than path A's resident read. What could close part of the gap (not
+  measured): NCRISC and the three TRISCs (idle in batch_mtp) as 4 more decoders a Tensix; a pre-signed grid table (IQ2_XXS 256 x 128
+  entries of 8 bytes = 256 KB of L1: one table word per 4 values); batching, which shares one decode among all rows that use the
+  expert. Even 10x leaves path B's decode at about 8 ms a token, 3x path A's resident read.
