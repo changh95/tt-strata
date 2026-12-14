@@ -411,3 +411,33 @@ The first real runs found two problems, fixed before the results below:
 
 The prompt ids of the chat form are `[0, 128803, ..., 128804, 128822]`: BOS, `<｜User｜>`, the text, `<｜Assistant｜>`, `</think>`.
 
+
+## D2: feasibility probes (approved 2026-12-14)
+
+Plan: `strata-data/handoff/2026-12-14/ds-d2-plan.md`. D2 ends with a written choice of the expert format: path A (experts requantized
+to BFP4, the existing matvec), path B (experts kept in their IQ codes, decoded on Tensix), or a mix.
+
+### D2-c: per-chip DRAM budget (desk)
+
+Four chips of 34.18 GB (measured in A4). Shapes from the D1 table; BFP8 = 1.0625 B a value, BFP4 = 0.5625 B, BF16 = 2 B.
+
+| item | formula | total | a chip |
+| --- | --- | --- | --- |
+| dense weights, BFP8 (router BF16) | 165.0 M values a layer x 40, + compressors 18 M, indexers 43 M, Engram wkv 315 M, head 662 M = 7.64 G values | 8.19 GB | 2.05 GB |
+| KV, 4 users x 131,072 tokens, BF16 | per user: window 40 x 128 x 512 (5.2 MB) + compressed rows (owners 2/8/14 at ratio 2, owner 20 at ratio 1: 2.5 x ctx rows) x 512 (336 MB) + index keys 2.5 x ctx x 128 (84 MB) = 0.425 GB | 1.70 GB | 0.43 GB |
+| prefix pool | 2 GB a chip (a 128K Qwen prefix is about 1 GiB a chip) | 8 GB | 2 GB |
+| activations, firmware tables, staging | allowance | 2 GB | 0.5 GB |
+| DSpark drafter (optional) | MXFP4 experts 7.22 GB as stored, about 7.6 GB in BFP4 with its dense part | 7.6 GB | 1.9 GB |
+| **left for routed experts** | no DSpark / with DSpark | 116.8 / 109.2 GB | 29.21 / 27.31 GB |
+
+| expert form | size of one expert (w1 + w2 + w3) | all 15,360 | resident, no DSpark | resident, with DSpark |
+| --- | --- | --- | --- | --- |
+| A: BFP4 | 19.91 MB | 305.8 GB | 5,869 (38.2%) | 5,487 (35.7%) |
+| B: IQ codes (IQ1_M / IQ2_XXS / IQ2_XS mix of the 2.00 set) | 8.60 MB | 132.1 GB | 13,585 (88.4%) | 12,701 (82.7%) |
+
+- KV is small next to the weights: 0.11 GB a user at 32K, 0.43 GB at 131K, 3.36 GB at the full 1,048,576 (YaRN 16 x 65,536). The
+  compressed rows and index keys exist only on the 4 owner layers (ds_ref's `SeqState`); every layer keeps a 128-token window.
+- Shared experts in BFP4 instead of BFP8 would save 0.71 GB in all (about 36 BFP4 experts or 83 IQ experts).
+- Path A's cold set: 9,491 experts x 19.91 MB = 189 GB to serve from the host per miss, more than the 249 GB of host RAM leaves next
+  to the Engram table (110.6 GB). Path B's cold set: 1,775 x 8.60 MB = 15.3 GB.
+- How many of the picks the resident set covers is D2-e (routing statistics from ds_ref).
