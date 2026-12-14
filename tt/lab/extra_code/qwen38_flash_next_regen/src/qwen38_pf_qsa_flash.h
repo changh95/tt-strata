@@ -533,6 +533,7 @@ inline PfQsaFlashDiag g_qsa_diag{};
             pf_bf16_mm_trisc_wait(q_pv);
             const uint32_t tk6 = wall_clock_lo();
             const uint32_t tk7 = tk6;
+#if !defined(TT_PF_WITH_FLASH_PROBE) // the probe build keeps its room for the per-core counters; QSA_TEST's diag is not used there
             if (g_cfg.is_root) {
                 g_qsa_diag.c_kv_w += tk1 - tk0;
                 g_qsa_diag.c_unp += tk2 - tk1;
@@ -542,6 +543,9 @@ inline PfQsaFlashDiag g_qsa_diag{};
                 g_qsa_diag.c_pv += tk6 - tk5;
                 g_qsa_diag.c_acc += tk7 - tk6;
             }
+#else
+            (void)tk2; (void)tk3; (void)tk4; (void)tk5; (void)tk6; (void)tk7;
+#endif
         }
 
         // Trailing `< 4` tokens in `QsaTail` (ONLY final tile when `end_pos & 3` != 0!)
