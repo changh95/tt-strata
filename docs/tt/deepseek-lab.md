@@ -538,19 +538,24 @@ Routes of every position from ds_ref (`logits --routes`, pack experts, `--act-qu
 (layer, expert) pairs of one sample by pick count and gives the share of the other sample's picks that the top N pairs hold
 (cross-sample; in-sample is the same sample on itself, an upper bound). Output `<data>/ref/ds/d2b/routes-hit.json`.
 
-| resident pairs N (of 15,360) | 13 items, in-sample | 13 items, set from GSM8K | GSM8K, in-sample | GSM8K, set from the 13 items |
-| --- | --- | --- | --- | --- |
-| 2,000 | 51.3% | 30.3% | 72.1% | 42.4% |
-| 4,000 | 70.6% | 47.7% | 87.6% | 60.6% |
-| **5,869 (path A)** | 82.2% | **60.6%** | 94.4% | **73.7%** |
-| 8,000 | 90.8% | 72.1% | 98.2% | 84.2% |
-| 10,000 | 95.9% | 80.7% | 99.6% | 90.5% |
-| **13,585 (path B)** | 99.8% | **94.0%** | 100% | **97.8%** |
+| resident pairs N (of 15,360) | 13 items, in-sample | 13 items, set from GSM8K | 13 items, Strata's profile | GSM8K, in-sample | GSM8K, set from the 13 items | GSM8K, Strata's profile |
+| --- | --- | --- | --- | --- | --- | --- |
+| 2,000 | 51.3% | 30.3% | 34.0% | 72.1% | 42.4% | 39.7% |
+| 4,000 | 70.6% | 47.7% | 52.0% | 87.6% | 60.6% | 56.7% |
+| **5,869 (path A)** | 82.2% | **60.6%** | **65.5%** | 94.4% | **73.7%** | **68.8%** |
+| 8,000 | 90.8% | 72.1% | 77.7% | 98.2% | 84.2% | 81.0% |
+| 10,000 | 95.9% | 80.7% | 87.1% | 99.6% | 90.5% | 89.2% |
+| **13,585 (path B)** | 99.8% | **94.0%** | **97.5%** | 100% | **97.8%** | **98.1%** |
+
+"Strata's profile" ranks the pairs by the tallies Strata ships for this set (`data/dsv41/profile-2.00.bin`: uint32 pick counts,
+43 x 384, the 40 model layers then 3 empty DSpark rows; 1,776,873 positions of Strata's own prompts, every pair used), with
+`ds41_routes.py --profile` (output `routes-hit-profile.json`). It does a little better than our 2,318- or 4,100-position samples on
+the 13 items and a little worse on GSM8K: 65-69% at path A's size, 97.5-98% at path B's.
 
 - The 13 items use 14,765 of the 15,360 pairs; a layer's top 10% of experts take 29-56% of its picks (mean 45%); GSM8K's routing is
   more concentrated (38-79%, mean 66%).
-- A static set fitted elsewhere serves 61-74% of picks at path A's size, 94-98% at path B's. At batch 1 that leaves 63-95 of a token's
-  240 picks off the device on path A, 5-15 on path B. These are static sets from small samples; B2's adaptive swaps between steps
+- A static set fitted elsewhere serves 61-74% of picks at path A's size (65-69% with Strata's profile), 94-98% at path B's. At batch 1
+  that leaves 63-95 of a token's 240 picks off the device on path A (75-83 with the profile), 5-15 on path B (5-6). These are static sets from small samples; B2's adaptive swaps between steps
   (LFU-decay) serve a conversation's own locality and do better (not measured for DeepSeek).
 - Off-device picks on path A, at batch 1: as BFP4 pulls (19.9 MB each, B0's 28.65 GB/s over 4 links) 44-66 ms a token; on B3's CPU
   lane from the IQ codes in host RAM (8.6 MB each, about 32 GB/s of expert bytes for Qwen's experts) about 17-25 ms, if the lane
