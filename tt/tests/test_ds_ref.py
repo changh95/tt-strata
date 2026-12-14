@@ -959,3 +959,18 @@ def test_bfp_round_is_the_lab_packer(tmp_path, monkeypatch, mbits):
     want = lab_emu.lab_bfp_round(x, mbits)
     got = torch.from_numpy(bfp_round.round_bfp_(x.numpy().copy(), mbits))
     assert torch.equal(got, want)
+
+
+def test_pfdec_agrees_without_act_quant(tmp_path, capsys):
+    sys.path.insert(0, str(Path(ds_ref.__file__).parent))
+    import ds_pfdec
+    cfg = tiny_cfg()
+    w = make_weights(cfg)
+    gguf_of(cfg, w, tmp_path)
+    (tmp_path / "s.jsonl").write_text('{"name": "a", "prompt_ids": [0, 17, 5, 9, 30, 2], "ids": [7, 11, 13, 1]}\n')
+    assert ds_pfdec.main([str(tmp_path / "s.jsonl"), "a", "--steps", "3", "--pack", str(tmp_path), "--orig", "", "--threads", "2",
+                          "--act-quant", "off"]) == 0
+    out = capsys.readouterr().out
+    diffs = [float(x.split("max |logp diff| ")[1]) for x in out.splitlines() if "max |logp diff|" in x]
+    assert len(diffs) == 3 and max(diffs) < 1e-4
+    assert sum(1 for x in out.splitlines() if "relative difference" in x) == cfg.n_layers + 1
