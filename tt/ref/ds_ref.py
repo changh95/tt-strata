@@ -8,9 +8,9 @@ IQ4_NL Engram table), the oracle the Tenstorrent engine is checked against (mile
     ds_ref.py [...] check [--out FILE.json]        (dequantize one expert and one dense tensor of each type; no forward)
 
 The math is DeepSeek's inference/model.py (text only), re-implemented here, never imported; model.py:LINE below cites the downloaded file
-(sha256 e5decd76...). model.py imports four kernels from a kernel.py that is not in the download (act_quant, fp4_act_quant,
-hc_split_sinkhorn, sparse_attn) and the Engram hash from an engram.py that is not either: those follow Strata's own oracle,
-tools/dsv41/ref.py and tools/dsv41/engram_hash.py, which the CUDA engine's kernels agree with (src/dsv41/ds4_kernels.cu hc_split_body).
+(sha256 e5decd76...). Its kernels (kernel.py: act_quant, fp4_act_quant, hc_split_sinkhorn, sparse_attn) and the Engram hash
+(engram.py) follow Strata's ports tools/dsv41/ref.py and tools/dsv41/engram_hash.py; DeepSeek's own kernel.py and engram.py, fetched
+later from the same revision, were reviewed against this file and match on the text path (docs/tt/deepseek-lab.md, "D1").
 
 - Weights: the pack's GGUF shards (ne[0] fastest, so a matrix with ne=[in, out] is the torch [out, in] of model.py; no transposes).
   Dense tensors are dequantized to float32 once per layer and kept; routed experts are read one expert at a time (one contiguous range of

@@ -129,10 +129,16 @@ It does text only, no vision and no DSpark drafter.
 
 **Where the math comes from.**
 - DeepSeek's `inference/model.py` (sha256 e5decd76..., no pin). It was read as text and re-implemented; it was never imported or run.
-- model.py imports `kernel.py` (act_quant, fp4_act_quant, hc_split_sinkhorn, sparse_attn) and `engram.py` (NgramHashState). Neither file
-  is in the download. These five follow Strata's own oracle, `tools/dsv41/ref.py` and `tools/dsv41/engram_hash.py` (Project Maya
-  ports of the same files). The CUDA engine's `hc_split_body` (`src/dsv41/ds4_kernels.cu`) has the same Sinkhorn order and comb
-  orientation.
+- model.py imports `kernel.py` (act_quant, fp4_act_quant, hc_split_sinkhorn, sparse_attn, fp8_gemm, fp4_gemm) and `engram.py`
+  (NgramHashState).
+  - ds_ref was written from Strata's ports of them, `tools/dsv41/ref.py` and `tools/dsv41/engram_hash.py`.
+  - DeepSeek's own files were fetched afterwards from the same revision: kernel.py sha256 1236c350..., engram.py 11f35ecb...; both
+    are in `strata-data/downloads/ds/unpinned.sha256`.
+  - An independent read-only review (2026-12-14) found ds_ref identical to model.py + kernel.py + engram.py on the text path:
+    - every formula, op order and eps site;
+    - the FP8 / FP4 scale forms: bit-identical over 2 x 10^7 values next to and away from powers of two;
+    - the Sinkhorn order, with the sink only in the denominator;
+    - the n-gram hash.
 - The GGUF layout comes from `tools/dsv41/pack_gguf.py` and the shard headers.
 
 **model.py parameter -> GGUF tensor.** All tensors are taken as they are. GGUF `ne` lists the fastest dimension first, so a matrix with
@@ -238,8 +244,14 @@ geometry. The per-layer clamp arrays `swiglu_clamp_exp` and `swiglu_clamp_shexp`
   1. Weights are the pack's dequantized values (that is what Ref A'-DS is for), not DeepSeek's FP8 / FP4 checkpoint.
   2. Activations stay float32 between ops. model.py runs in BF16 there: the residual stream, the embedding rows, the Engram rows
      (`.to(bfloat16)`, :320) and every op output. These BF16 roundings are not simulated.
-  3. The four kernels and the hash come from Strata's ports, not from DeepSeek's kernel.py / engram.py (see the open questions).
-  4. Near-ties in the router and in the indexer's top-512 may resolve differently from a BF16 run.
+  3. Inside model.py's kernels, BF16 too:
+     - every FP8 / FP4 GEMM writes BF16, and it accumulates fp32 partial sums per 32-wide K block;
+     - `sparse_attn` casts the probabilities to BF16 before P·V, while its denominator sums the fp32 values;
+     - the indexer's scores are computed in BF16 (model.py:556-558).
+     ds_ref does all of this in float32.
+  4. Near-ties in the router and in the indexer's top-512 may resolve differently from a BF16 run. Past 512 compressed rows (about
+     1,024 tokens for layers 2-19, 512 for layers 20-39), a BF16 engine can attend a different set of rows than ds_ref. That is
+     expected drift, not an error in either.
 
 **Unit tests** (`tt/tests/test_ds_ref.py`). They need torch, so they run with the tt-metal Python; the `.venv-tt` run skips the file.
 - Each test compares ds_ref with a second implementation written in the test from the formulas, in float64: loops over tokens, heads
@@ -343,16 +355,16 @@ $PY tt/ref/ds_ref.py logits --ids IDS.json --out <data>/ref/ds/NAME.jsonl --dump
   - A tensor of a file that is not there fails before any work, with the list of missing shards.
 
 **Open questions (model.py could not settle them).**
-1. `kernel.py` and `engram.py` are not in the download.
-   - The rounding details follow Strata's tools/dsv41/ref.py:
-     - the FP8 scale is computed by division and an exact ceil(log2), where DeepSeek's V3.2 kernel multiplies by 1/448 and reads the
-       exponent bits; the two differ only when amax / 448 is within one float32 step of a power of two;
-     - the amax floors 1e-4 (FP8), 6 x 2^-9 (FP4, E4M3 scale) and 6 x 2^-126 (FP4, power-of-two scale);
-     - E2M1 rounds to nearest, ties to the even code.
-   - So do sparse_attn and Sinkhorn: the sink only in the denominator; 1 + 19 normalisation rounds.
-   - Check them against DeepSeek's kernel.py / engram.py when those files are fetched (from the same repository revision as
-     model.py).
-   - The hash tables of the pack already match Strata's derivation exactly (above). That supports the Engram half.
+1. Settled (2026-12-14): DeepSeek's kernel.py and engram.py, fetched later, match what ds_ref does.
+   - The FP8 scale by division with ceil(log2) is bit-identical to the kernel's multiplication by 1/448 with the exponent bits
+     read.
+   - The floors match: 1e-4 for FP8; 6 x 2^-9 for FP4 with an E4M3 scale; 6 x 2^-126 for FP4 with a power-of-two scale.
+   - E2M1 rounds ties to even.
+   - The sink appears only in the denominator.
+   - Sinkhorn takes 1 + 19 rounds.
+   - The hash matches.
+   - Not settled from the text: whether tilelang divides `x / scale` in BF16 on the FP4 path with an E4M3 scale (compressed KV
+     only). ds_ref divides in float32.
 2. Final norm eps. model.py uses `norm_eps` = 1e-20 for `Transformer.norm`. `ParallelHead` receives `norm_eps` and `hc_eps` but uses
    neither. The other team's port reportedly uses 1e-6 for the final norm. ds_ref follows model.py. For a 5120-wide state of order 1
    the difference is below float32 resolution.
