@@ -952,6 +952,10 @@ def test_bfp_round_is_the_lab_packer(tmp_path, monkeypatch, mbits):
     x[1, :16] = torch.tensor([1e-39, -1e-39] * 8)                                # denormals: max exponent 0
     x[2, :16] = torch.tensor([0.75, -0.5, 0.25, 1.0] * 4)                        # ties and the top magnitude
     x[3, 5] = -x[3, 5].abs() * 1e-6                                              # a tiny negative that rounds to zero
+    x[4, :16] = torch.randn(16, generator=g) * 1e30                              # large exponents
+    x[5, :16] = torch.randn(16, generator=g) * 2e-38                             # max exponents 1-3: the slow path's edge
+    x[6, :16] = torch.tensor([3e38, -1e-30] * 8)                                 # exponent 254 next to tiny values
+    x[7:] *= torch.exp(torch.randn(57, 2304, generator=g) * 4)                   # wide dynamic range inside sections
     want = lab_emu.lab_bfp_round(x, mbits)
     got = torch.from_numpy(bfp_round.round_bfp_(x.numpy().copy(), mbits))
     assert torch.equal(got, want)
