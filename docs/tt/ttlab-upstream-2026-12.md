@@ -1,6 +1,6 @@
 # tt-lab upstream (GitHub tenstorrent/tt-lab), December 2026: what our engine can take
 
-Read on 2026-12-13 (owner's request). No code was taken yet.
+Read on 2026-12-13 (owner's request). Taken so far: section "Taken" at the end.
 - **A** = the public repo `tenstorrent/tt-lab`: GPT-OSS 20b/120b on Blackhole, bare metal, firmware in Rust since e03a94e.
 - **B** = our vendored Qwen3.8-Flash-Next engine, `tt/lab/extra_code/qwen38_flash_next_regen`. It comes from apbernalTT's tt-lab
   derivative (RC 8669a268, which is not in A's history). Our own Q-L changes sit on top.
@@ -99,3 +99,79 @@ fences, transaction-id misuse and L1 overlap. Effort M per firmware. A's Rust ch
 - Its MXFP4 requant packer.
 - Harmony tool calls.
 - The Rust firmware itself.
+
+## Taken (Q-L U1, 2026-12-13)
+
+Plan: `strata-data/handoff/2026-12-13/u-plan.md` (owner-approved 2026-12-13: U1 correctness items, then U2 prefill speed items). U1 accepted by the owner on
+2026-12-14 with its speed cost (below).
+
+| id | upstream | ours | commit |
+| --- | --- | --- | --- |
+| U1-1 | 837f531 `FENCE_L1` | `FENCE_L1()` in `src/fw.h`: upstream's fence, L1 load and use, as one shared out-of-line copy called with `jal t0`, so a site costs no more code than `FENCE()` | b18231e3 |
+| U1-2 | 295d6b3 | every host object and the converter built with `-ffp-contract=off`; requant's exponent choice calls `std::fma` | 6780be5d |
+| U1-3 | 837f531 / ea39590 `mmio_fence.h` | MFENCE before, and a compiler barrier after, a scalar BAR read | 48f64741 |
+| U1-4 | ec2e623 | ERISC1 turns the NIU command FIFOs off on its NoC 1 and clears its request counters; the legacy `brisc.cpp` waits for the FIFOs | 8523d26d |
+| U1-5 | 837f531 | BRISC images written around L1 0x10-0x1F, the ARC's scratch; resets read back before images land (`hold_all_brisc`, the legacy and bench paths; `fast_boot_image` already did) | 15db8945 |
+| U1-6 | (ours) | the Ethernet ring discovery tries six times, 15 s apart | 091effdc, cf62b370 |
+
+**U1-1: the audit.**
+- A read-only pass over all 692 `FENCE()` sites in the firmware found 284 where the fence separates this core's stores from
+  another agent reading them next: a NoC or multicast source, a PCIe peer write, an Ethernet TXQ send or ERISC trigger, an unpacker,
+  a TRISC behind a mailbox, or the host after `done_seq`.
+- The other 408 order MMIO writes, follow packer or NoC-landed data, or sit in spin-polls.
+- 256 of the 284 are in the serving images and now use `FENCE_L1()`:
+
+  | group | sites |
+  | --- | ---: |
+  | batch_mtp headers | 102 |
+  | prefill headers | 103 |
+  | decode headers | 22 |
+  | prefill TRISCs | 13 |
+  | the three top-level `done_seq` handoffs | 3 |
+  | ERISC1 | 10 |
+  | legacy `brisc.cpp` | 3 |
+
+- `grep FENCE_L1` lists them.
+- Three stores had no fence at all before their reader, and now have one:
+  - the BFP4 K/V dequant before the unpacker in `qwen38_bm_qsa_par.h` (BFP4 KV only);
+  - the same in `qwen38_bm_qsa_attn.h`;
+  - the RMS scalar before the legacy all-gather.
+- The switch stub, which has its own 2 KB budget, has an inline copy for its done flag.
+- Left as they were: the Track 1, mm bench and host-read probe images (28 sites).
+- Image sizes: batch_mtp +28 B (516 B to spare), decode +32 B, prefill -276 B.
+
+**U1-2: bytes.** GCC had contracted requant's `error += delta * delta` to `vfmadd231sd`; `std::fma` keeps that. Layer 00 of the Q2_0
+pack (1.50 GB) and of the Coder (0.79 GB), converted by the converter before and after: byte-identical. The serving engine (the C
+API object) was already built without contraction.
+
+**Gate (queue306, `probes/p1/ql/u1/`, b18231e3; 4-slot engine, C3 on, = serving without the RAM/SSD tiers):**
+
+| gate | result |
+| --- | --- |
+| U1-E, three `tt-smi -r`, then the ring at once | 3/3. The ring came up within the first try each time, so the retry was not exercised on the device; a unit test covers it |
+| U1-C, `qwen38-bm-check`, every suite | PASS |
+| U1-C, `qwen38-dec-check`, every suite | 33 PASS, 1 FAIL: `dec-qsa pos=4099 async-slot3`, idx_k off by 2.55 (KV exact). The library before U1 fails it the same way, 4 of 4 runs (queue307, `ql/u1d/`), so U1 did not cause it. That path (the decode image) runs only with MTP 0 and one user, not in serving. See the known issue below |
+| U1-C, 4 users, the 13 records | streams equal queue302's 13/13 (Ref A' hard 10 there), repeat identical |
+| U1-C, one user | 13/13 == A4 |
+| U1-C, C3 at 126,976 | largest gap 0.869 s, first token and P + 200 equal the solo read |
+| U1-D, speed | one user, output 99.0 / 99.0 / 98.9% of B3-0 at 1K / 4K / 32K (bar 99%); prompt 99.6-99.7% |
+| U1-F, safety | 0 AER / IOMMU lines, peak 60.7 C |
+
+**Speed A/B (queue308, `ql/u1s/`).** Same config, two interleaved rounds:
+
+| library | output vs. the library before U1, 1K / 4K / 32K |
+| --- | --- |
+| U1 (b18231e3) | 99.13 / 99.12 / 99.14% |
+| U1 without U1-1 (cf62b370) | 99.98 / 100.00 / 99.99% |
+
+- The tokens were equal in every run.
+- U1-1's drain costs 0.87% of output speed; the other five items cost nothing. The decode check's QSA op shows the same cost: 101.7 to
+  103.1 us (queue307).
+- **Owner (2026-12-14): accept U1, cost included; correct output comes before speed.** Inlining the hottest batch_mtp sites (the
+  image has 516 B to spare) is left for the U2 speed work.
+
+**Known issue (open, investigation started 2026-12-14 at the owner's request): decode image, async slot-3 idx_k.**
+- `qwen38-dec-check`'s `dec-qsa pos=4099 async-slot3` writes a pooled idx_k row that differs from the host reference by up to 2.55;
+  the K/V block it writes is exact.
+- The failure is deterministic and predates U1.
+- It affects the decode image only, which runs with MTP 0 and one user. Serving (MTP 4, batch_mtp) does not use it.

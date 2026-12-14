@@ -1156,3 +1156,30 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   - Both tiers were reported.
   - stall_check on the serving config at 126,976: largest gap 0.884 s, the first token equal to the solo read, P + 200 equal.
   - 0 AER.
+
+## 2026-12-14: Q-L U1 (tt-lab upstream's correctness fixes) accepted by the owner, cost included
+- **Plan:** `strata-data/handoff/2026-12-13/u-plan.md`, approved in full 2026-12-13 (U1, then U2).
+- **Commits:**
+  - `6780be5d` U1-2: no FP contraction on the host; requant uses `std::fma`; converted bytes identical.
+  - `48f64741` U1-3: scalar BAR read fences.
+  - `8523d26d` U1-4: NIU command FIFOs.
+  - `15db8945` U1-5: ARC L1 scratch, reset read-back.
+  - `091effdc` and `cf62b370` U1-6: Ethernet ring retry, six tries 15 s apart.
+  - `b18231e3` U1-1: `FENCE_L1()` at 256 audited store-then-read sites plus 3 that had no fence; one shared out-of-line copy.
+- **Gate (queue306, `ql/u1/`): 5/7.**
+  - Passed:
+    - the ring at once after 3 resets;
+    - bm-check;
+    - the 4-user streams equal queue302's 13/13;
+    - 13/13 == A4;
+    - C3 at 127K 0.869 s and exact;
+    - 0 AER, peak 60.7 C.
+  - dec-check failed `async-slot3`. The library before U1 fails it the same way (queue307, `ql/u1d/`), so it is a known issue of the
+    MTP-0 decode image, not of serving.
+  - Speed failed the 99% bar at 32K (98.9% of B3-0). The A/B (queue308, `ql/u1s/`) puts all of the cost on U1-1: output 99.13% of
+    the library before U1; without U1-1, 99.99%; tokens equal.
+- **Owner (2026-12-14):**
+  - accept U1 with its cost;
+  - swap the serving library after a smoke;
+  - investigate the async-slot3 failure now, then U2.
+- Details: `docs/tt/ttlab-upstream-2026-12.md` section "Taken".
