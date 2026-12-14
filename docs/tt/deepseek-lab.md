@@ -515,7 +515,7 @@ the stream's token (exact), within 0.25 nat of it (near), or not (hard): gate G5
 | BFP4 experts, `--act-quant model` | 1,048 | 994 | 13 | **41** |
 
 **The self-check is not all exact, and that is the oracle's noise floor, not a bug.** A per-layer comparison of a whole prefill with
-prefill-then-decode on the `sky` stream (scratchpad tool, ds_ref bc3e12ac):
+prefill-then-decode on the `sky` stream (`tt/ref/ds_pfdec.py`, ds_ref bc3e12ac):
 - `--act-quant off`: the two agree to 0.4-1.7e-6 relative at every layer, the log-probs to 1e-4: the forward is consistent.
 - `--act-quant model`: the same 4e-7 float32 difference at layer 0 (a 21-row GEMM against an 18-row or 1-row one sums in another
   order) becomes 1e-2 by layers 1-3 and 13-18% at layer 39, up to 3.9 in a log-prob. model.py's FP8 activation rounding (per-128
