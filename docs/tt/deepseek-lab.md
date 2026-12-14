@@ -319,10 +319,9 @@ geometry. The per-layer clamp arrays `swiglu_clamp_exp` and `swiglu_clamp_shexp`
   - IQ1_M 10 ms, IQ2_XXS 12 ms, IQ2_XS 30 ms, Q5_K 4 ms, Q8_0 3 ms, IQ4_NL 6 ms;
   - a real IQ1_M or IQ2_XXS matrix read and dequantized: 0.03-0.04 s.
   - Experts load in a pool of 14 threads.
-- Estimates for the full model (not measured yet):
-  - A decode step with a cold cache loads 240 experts (6 x 40), about 2 s with the pool, plus 1.8 GB of reads. So 2-4 s a token.
-  - The first prompt also reads about 6 GB of dense weights. Every new expert costs one read of about 7.5 MB from the pack (138 GB on
-    disk; the page cache keeps what fits).
+- Estimates made before the full model ran: a cold decode step loads 240 experts (6 x 40), about 2 s with the pool, so 2-4 s a token.
+  Measured on the real pack (below): 12.25 s a token with one pool task per expert, 6.51 s with each expert tensor split into 4 row
+  chunks (5f65b598). About 0.15 s a layer, mostly the 6 expert loads of that layer.
 
 **How to run.**
 - Use the tt-metal Python that has torch and tokenizers (`<parent>/strata-deps/tt-metal-p1/python_env/bin/python`), with no chips and
@@ -338,6 +337,7 @@ $PY tt/ref/ds_ref.py --layers 3 generate --chat --prompt "What is the capital of
 $PY tt/ref/ds_ref.py generate --chat --prompt "What is the capital of France?" --max-new 16
 $PY tt/ref/ds_ref.py generate --prompt "The capital of France is" --max-new 16 --act-quant off
 $PY tt/ref/ds_ref.py logits --ids IDS.json --out <data>/ref/ds/NAME.jsonl --dump <data>/ref/ds/NAME.pt --dump-positions 4
+$PY tt/ref/ds_ref.py gsm8k --test <data>/ref/gsm8k/test.jsonl --n 10 --max-new 512 --out <data>/ref/ds/gsm8k10.jsonl
 ```
 
 - `generate` prints the text and a JSON line with the prompt ids, the new ids, the prefill time and the per-token decode time. Without
@@ -347,6 +347,9 @@ $PY tt/ref/ds_ref.py logits --ids IDS.json --out <data>/ref/ds/NAME.jsonl --dump
   - the residual stream entering each layer (key -1 = the embedding, 4 copies);
   - the routing of each layer (ids and weights);
   - the final normed hidden state.
+- `gsm8k` loads the model once and answers the first `--n` test problems greedily, one chat turn each: the question plus the
+  instruction of `tt/ref/gsm8k.py` (the prompt the Qwen gates use). Rows (gold, extracted answer, correct, text, ids, timings) are
+  appended to `--out` as each problem finishes; a rerun skips the problems already there.
 - `--layers N` stops after layer N-1 and applies the final collapse, norm and head to that state. It is for plumbing only.
 - What each run needs:
   - `--layers 1` needs the shards with layer 0's tensors, the embedding and the head, but not the Engram file;
@@ -385,3 +388,26 @@ $PY tt/ref/ds_ref.py logits --ids IDS.json --out <data>/ref/ds/NAME.jsonl --dump
    first for raw prompts too; this is a choice, not something model.py states.
 8. SwiGLU clamps. model.py has one `swiglu_limit` (10.0) for routed and shared experts. The pack stores per-layer arrays for both
    (all 10.0). ds_ref reads the arrays, so a pack with other values would take them.
+
+### D1 on the real pack (2026-12-14)
+
+All four shards, the Engram file and DSpark arrived with SHA-256 checked (`downloads/ds/dl-ds0b.sh`, `done FAIL=0`). The runs are CPU
+only, behind `cpu.sh`, from a git-archive export (`handoff/2026-12-14/d1-realc.sh`; outputs in `<data>/ref/ds/`).
+
+The first real runs found two problems, fixed before the results below:
+- b2de71e6: gguf-split writes the model metadata into shard 1 only. Shards 2-4 carry just `split.no`, `split.count` and
+  `split.tensors.count`, with no `general.architecture`, so ds_ref skipped them. It now takes such files as shards (test with a
+  two-shard pack).
+- 5f65b598: a decode step misses about 6 experts a layer. With one pool task per expert most of the 14 threads sat idle (12.25 s a
+  token). Each expert tensor is now dequantized in 4 row chunks (6.51 s a token, same tokens).
+- An export for ds_ref needs `tt/ref`, `tt/tools` and `third_party/strata-ggml/ggml` (the dequantizer is built from ggml-quants.c).
+
+| run | result |
+| --- | --- |
+| `check` (all shards) | ok, no problems: experts IQ1_M (layer 0), IQ2_XXS (layer 10), IQ2_XS (layer 17), experts 0 and 383, shape [5120, 2304] / [2304, 5120], finite, std 0.020-0.022; dense Q8_0, Q5_K (the 3-D wo_a), BF16, F32 finite with the expected shapes; Engram rows of layers 1 and 14 finite (std 0.73 / 0.83); primes and offsets agree with the geometry, token map max 99,091, pad 2, multipliers odd |
+| `--layers 3 generate --chat` | runs end to end (prefill 2.7 s, 0.34 s a token); text meaningless, as expected from 3 of 40 layers |
+| `generate --chat "What is the capital of France?" --max-new 16` | `The capital of France is **Paris**.` then EOS (9 tokens: 671 6102 294 8760 344 2619 51119 42499 1); prefill 11 tokens 51 s (cold); 6.51 s a token |
+| GSM8K first 10 (`gsm8k`, no thinking, greedy, 512 new tokens max) | running |
+
+The prompt ids of the chat form are `[0, 128803, ..., 128804, 128822]`: BOS, `<｜User｜>`, the text, `<｜Assistant｜>`, `</think>`.
+
