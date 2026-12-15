@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <utility>
 #include <string>
 #include <vector>
 
@@ -386,16 +387,24 @@ bool check_mhc(q38bm_rt::Qwen38BmRuntime &rt) {
     return all_ok;
 }
 
-// A global [rows][k] float matrix's 16-row strips [first, first + n) packed as BFP8 qstrips.
-std::vector<uint8_t> pack_rows_bfp8(const std::vector<float> &m, uint32_t k, uint32_t first_row, uint32_t n_strips) {
-    std::vector<uint8_t> out(size_t(n_strips) * k * 17u);
+// A global [rows][k] float matrix's 16-row strips [first, first + n) packed as BFP8 qstrips (fmt 8) or BF16 tensix rows.
+std::vector<uint8_t> pack_rows(const std::vector<float> &m, uint32_t k, uint32_t first_row, uint32_t n_strips, uint32_t wfmt) {
+    const uint32_t per = raw_strip_bytes(wfmt, k);
+    std::vector<uint8_t> out(size_t(n_strips) * per);
+    std::vector<uint16_t> b(16u * size_t(k));
     for (uint32_t s = 0; s < n_strips; ++s) {
-        pack_bfp8_qstrip(m.data() + (size_t(first_row) + size_t(s) * 16u) * k, k, out.data() + size_t(s) * k * 17u);
+        const float *src = m.data() + (size_t(first_row) + size_t(s) * 16u) * k;
+        if (wfmt == TT_Q38_WFMT_BFP8) {
+            pack_bfp8_qstrip(src, k, out.data() + size_t(s) * per);
+        } else {
+            for (size_t i = 0; i < b.size(); ++i) b[i] = q38_f32_to_bf16(src[i]);
+            pack_bf16_tensix_rows(b.data(), k, out.data() + size_t(s) * per);
+        }
     }
     return out;
 }
 
-// Upload strips (raw_sb bytes each) to every chip's channels: strip s on channel s & 7 at dram + (s >> 3) * sb.
+// Upload strips (raw_sb bytes each) to a chip's channels: strip s on channel s & 7 at dram + (s >> 3) * sb.
 void upload_strips(q38bm_rt::Qwen38BmRuntime &rt, size_t chip, uint32_t dram, const std::vector<uint8_t> &strips, uint32_t n,
                    uint32_t raw_sb, uint32_t sb) {
     const uint32_t per_ch = (n + 7u) / 8u;
@@ -412,10 +421,25 @@ void upload_strips(q38bm_rt::Qwen38BmRuntime &rt, size_t chip, uint32_t dram, co
     }
 }
 
-// The proxy's R = 1 matvec of n strips (HiFi2 BFP8) with x -> n * 16 FP32.
-void proxy_mv(const std::vector<uint8_t> &strips, uint32_t k, uint32_t n, const uint16_t *x, float *out) {
+// Rows of a DRAM row store (row r on channel r & 7 at base + (r >> 3) * rb) written from rows [0, n) of a host array.
+void upload_rows(q38bm_rt::Qwen38BmRuntime &rt, uint32_t base, const uint8_t *rows, uint32_t n, uint32_t rb) {
+    const uint32_t per_ch = (n + 7u) / 8u;
+    std::vector<uint8_t> buf(size_t(per_ch) * rb);
+    for (uint32_t ch = 0; ch < 8u; ++ch) {
+        std::fill(buf.begin(), buf.end(), 0u);
+        for (uint32_t q = 0; q < per_ch; ++q) {
+            const uint32_t r = q * 8u + ch;
+            if (r < n) std::memcpy(buf.data() + size_t(q) * rb, rows + size_t(r) * rb, rb);
+        }
+        for (size_t c = 0; c < rt.num_chips(); ++c) rt.session().write_dram(c, ch, base, buf.data(), buf.size());
+    }
+}
+
+// The proxy's R = 1 matvec of n strips (HiFi2) with x -> n * 16 FP32.
+void proxy_mv(const std::vector<uint8_t> &strips, size_t first, uint32_t k, uint32_t n, uint32_t wfmt, const uint16_t *x, float *out) {
+    const uint32_t per = raw_strip_bytes(wfmt, k);
     for (uint32_t s = 0; s < n; ++s) {
-        q38proxy::proxy_mvmul_strip(strips.data() + size_t(s) * k * 17u, k, TT_Q38_WFMT_BFP8, x, 1u, out + size_t(s) * 16u, false);
+        q38proxy::proxy_mvmul_strip(strips.data() + (first + s) * per, k, wfmt, x, 1u, out + size_t(s) * 16u, false);
     }
 }
 
@@ -428,234 +452,501 @@ double rel_l2(const std::vector<double> &want, const std::vector<float> &got) {
     return std::sqrt(num / (den + 1e-300));
 }
 
-bool check_attn_win(q38bm_rt::Qwen38BmRuntime &rt) {
-    constexpr uint32_t D = TT_DS41_DIM, NC = TT_DS41_CHIPS, HD = TT_DS41_HEAD_DIM, QL = TT_DS41_Q_LORA, OL = TT_DS41_O_LORA;
-    constexpr uint32_t NOA = TT_DS41_O_GROUPS * OL;                                 // 8,192
-    constexpr uint32_t QB = TT_DS41_HEADS * HD;                                     // 32,768
-    if (rt.num_chips() != NC) {
+constexpr uint32_t kD = TT_DS41_DIM, kNC = TT_DS41_CHIPS, kHD = TT_DS41_HEAD_DIM, kQL = TT_DS41_Q_LORA, kOL = TT_DS41_O_LORA;
+constexpr uint32_t kNOA = TT_DS41_O_GROUPS * kOL, kQB = TT_DS41_HEADS * kHD, kIXQ = TT_DS41_INDEX_HEADS * TT_DS41_INDEX_DIM;
+constexpr float kAttScale = 0.044194173824159216f;
+
+// One attention layer's synthetic weights (float originals for the meaning check), packed strips per chip and DRAM addresses.
+struct AttnW {
+    std::vector<float> wqa, wkv, wqb, woa, wob, cwkv, cwg, ixp, ixq, ixk;   // [out][in]
+    std::vector<float> qn, kvn, cmpn, ixkn, sinks;
+    std::vector<uint8_t> sA[kNC], sB[kNC], sC[kNC], sD[kNC], sCmp[kNC], sIxq[kNC], sIxp;
+    std::vector<uint16_t> ixk_bf;
+    uint32_t dA = 0, dB = 0, dC = 0, dD = 0, dCmp = 0, dIxp = 0, dIxq = 0, dIxk = 0;
+    uint32_t sbA = 0, sbB = 0, sbC = 0, sbD = 0, sbCmp = 0, sbIx = 0, sbIxq = 0;
+};
+
+void make_attn_w(q38bm_rt::Qwen38BmRuntime &rt, Lcg &rng, AttnW &w) {
+    auto mat = [&](std::vector<float> &v, size_t n, float sc) { v.resize(n); for (float &e : v) e = rng.next_f32() * sc; };
+    auto bf = [](std::vector<float> &v) { for (float &e : v) e = q38_bf16_to_f32(q38_f32_to_bf16(e)); };   // BF16 tensors are exact
+    mat(w.wqa, size_t(kQL) * kD, 2.0f / std::sqrt(float(kD)));
+    mat(w.wkv, size_t(kHD) * kD, 2.0f / std::sqrt(float(kD)));
+    mat(w.wqb, size_t(kQB) * kQL, 2.0f / std::sqrt(float(kQL)));
+    mat(w.woa, size_t(kNOA) * 4096u, 2.0f / 64.0f);
+    mat(w.wob, size_t(kD) * kNOA, 2.0f / std::sqrt(float(kNOA)));
+    mat(w.cwkv, size_t(kHD) * kD, 2.0f / std::sqrt(float(kD)));
+    mat(w.cwg, size_t(kHD) * kD, 4.0f / std::sqrt(float(kD)));
+    mat(w.ixp, size_t(TT_DS41_INDEX_HEADS) * kD, 2.0f / std::sqrt(float(kD)));
+    mat(w.ixq, size_t(kIXQ) * kQL, 2.0f / std::sqrt(float(kQL)));
+    mat(w.ixk, size_t(TT_DS41_INDEX_DIM) * kHD, 2.0f / std::sqrt(float(kHD)));
+    bf(w.cwkv); bf(w.cwg); bf(w.ixp); bf(w.ixq); bf(w.ixk);
+    w.qn.resize(kQL); w.kvn.resize(kHD); w.cmpn.resize(kHD); w.ixkn.resize(TT_DS41_INDEX_DIM); w.sinks.resize(TT_DS41_HEADS);
+    for (float &v : w.qn) v = 1.0f + rng.next_f32();
+    for (float &v : w.kvn) v = 1.0f + rng.next_f32();
+    for (float &v : w.cmpn) v = 1.0f + rng.next_f32();
+    for (float &v : w.ixkn) v = 1.0f + rng.next_f32();
+    for (float &v : w.sinks) v = rng.next_f32() * 4.0f;
+    w.sbA = q38bm_rt::align64(kD * 17u); w.sbB = q38bm_rt::align64(kQL * 17u); w.sbC = q38bm_rt::align64(4096u * 17u);
+    w.sbD = q38bm_rt::align64(kNOA * 17u); w.sbCmp = q38bm_rt::align64(kD * 32u); w.sbIx = w.sbCmp; w.sbIxq = q38bm_rt::align64(kQL * 32u);
+    w.dA = rt.alloc_dram_all_ch(4u * w.sbA); w.dB = rt.alloc_dram_all_ch(64u * w.sbB); w.dC = rt.alloc_dram_all_ch(16u * w.sbC);
+    w.dD = rt.alloc_dram_all_ch(10u * w.sbD); w.dCmp = rt.alloc_dram_all_ch(2u * w.sbCmp); w.dIxp = rt.alloc_dram_all_ch(w.sbIx);
+    w.dIxq = rt.alloc_dram_all_ch(8u * w.sbIxq); w.dIxk = rt.alloc_dram_all_ch(kHD * TT_DS41_INDEX_DIM * 2u);
+    for (uint32_t c = 0; c < kNC; ++c) {
+        w.sA[c] = pack_rows(w.wqa, kD, c * TT_DS41_Q_LORA_CHIP, 20u, TT_Q38_WFMT_BFP8);
+        const auto kvs = pack_rows(w.wkv, kD, c * TT_DS41_KV_CHIP, 8u, TT_Q38_WFMT_BFP8);
+        w.sA[c].insert(w.sA[c].end(), kvs.begin(), kvs.end());
+        w.sB[c] = pack_rows(w.wqb, kQL, c * TT_DS41_HEADS_CHIP * kHD, 512u, TT_Q38_WFMT_BFP8);
+        w.sC[c] = pack_rows(w.woa, 4096u, c * TT_DS41_O_GROUPS_CHIP * kOL, 128u, TT_Q38_WFMT_BFP8);
+        w.sD[c] = pack_rows(w.wob, kNOA, c * TT_DS41_DIM_CHIP, 80u, TT_Q38_WFMT_BFP8);
+        w.sCmp[c] = pack_rows(w.cwkv, kD, c * 128u, 8u, TT_Q38_WFMT_BF16);
+        const auto gs = pack_rows(w.cwg, kD, c * 128u, 8u, TT_Q38_WFMT_BF16);
+        w.sCmp[c].insert(w.sCmp[c].end(), gs.begin(), gs.end());
+        w.sIxq[c] = pack_rows(w.ixq, kQL, c * 1024u, 64u, TT_Q38_WFMT_BF16);
+        upload_strips(rt, c, w.dA, w.sA[c], 28u, kD * 17u, w.sbA);
+        upload_strips(rt, c, w.dB, w.sB[c], 512u, kQL * 17u, w.sbB);
+        upload_strips(rt, c, w.dC, w.sC[c], 128u, 4096u * 17u, w.sbC);
+        upload_strips(rt, c, w.dD, w.sD[c], 80u, kNOA * 17u, w.sbD);
+        upload_strips(rt, c, w.dCmp, w.sCmp[c], 16u, kD * 32u, w.sbCmp);
+        upload_strips(rt, c, w.dIxq, w.sIxq[c], 64u, kQL * 32u, w.sbIxq);
+    }
+    w.sIxp = pack_rows(w.ixp, kD, 0u, 2u, TT_Q38_WFMT_BF16);
+    upload_strips(rt, 0u, w.dIxp, w.sIxp, 2u, kD * 32u, w.sbIx);
+    w.ixk_bf.resize(w.ixk.size());
+    for (size_t i = 0; i < w.ixk.size(); ++i) w.ixk_bf[i] = q38_f32_to_bf16(w.ixk[i]);
+    for (size_t c = 0; c < kNC; ++c) rt.session().write_dram(c, 0u, w.dIxk, w.ixk_bf.data(), w.ixk_bf.size() * 2u);
+}
+
+// One layer's per-sequence state as the device holds it (host copies), and its DRAM homes.
+struct AttnState {
+    std::vector<uint16_t> ring = std::vector<uint16_t>(size_t(TT_DS41_WINDOW) * kHD, 0u);
+    std::vector<uint16_t> ckv;                 // [rows][512] BF16
+    std::vector<float> ik;                     // [rows][128]
+    std::vector<float> cst = std::vector<float>(4u * kHD, 0.0f);   // ks [2][512], ss [2][512]
+    uint32_t dRing = 0, dCkv = 0, dIk = 0, dState = 0;
+};
+
+struct AttnStep {
+    uint32_t pos, flags, ratio;
+    AttnState *own;                            // ring (and caches / state when a kv source)
+    AttnState *src;                            // the caches attended and scored (own for kv sources)
+    std::vector<float> csp, csg;               // RoPE at pos (the layer's table) and YaRN at the group position
+};
+
+std::vector<float> cs_table(double pos, double theta, bool yarn) {
+    std::vector<float> cs(TT_DS41_ROPE_DIM);
+    for (uint32_t i = 0; i < TT_DS41_ROPE_DIM / 2u; ++i) {
+        double f = std::pow(theta, -2.0 * double(i) / double(TT_DS41_ROPE_DIM));
+        if (yarn) f = f / (1.0 + double(i) / 8.0);                   // any smooth per-pair change: the device takes the table as given
+        cs[2u * i] = float(std::cos(pos * f));
+        cs[2u * i + 1u] = float(std::sin(pos * f));
+    }
+    return cs;
+}
+
+struct AttnOut {
+    std::vector<uint16_t> lat_win, lat_cmp, heads[kNC];
+    std::vector<float> key, y;
+    std::vector<uint32_t> topk;
+    bool new_row = false;
+    std::vector<double> y_d, heads_d;
+    double sel_overlap = 1.0;
+};
+
+// The proxy: one step exactly as the device computes it, updating the host copies of the state; and the double-precision meaning.
+AttnOut attn_proxy(const AttnW &w, AttnStep &st, const std::vector<uint16_t> &x, const float eps, std::vector<uint32_t> &topk_persist) {
+    AttnOut out;
+    const bool compressed = st.flags & TT_DS41_ATT_COMPRESSED, kv_src = st.flags & TT_DS41_ATT_KV_SOURCE,
+               ix_src = st.flags & TT_DS41_ATT_INDEX_SOURCE;
+    const uint32_t n_cmp = compressed ? (st.pos + 1u) / st.ratio : 0u;
+    // step 1
+    std::vector<float> qa(kQL), kv(kHD), ckv(kHD), csc(kHD), wix(TT_DS41_INDEX_HEADS);
+    for (uint32_t c = 0; c < kNC; ++c) {
+        std::vector<float> o(28u * 16u);
+        proxy_mv(w.sA[c], 0u, kD, 28u, TT_Q38_WFMT_BFP8, x.data(), o.data());
+        for (uint32_t s = 0; s < 28u; ++s)
+            for (uint32_t l = 0; l < 16u; ++l) {
+                if (s < 20u) qa[c * 320u + s * 16u + l] = o[s * 16u + l]; else kv[c * 128u + (s - 20u) * 16u + l] = o[s * 16u + l];
+            }
+        if (kv_src) {
+            const uint32_t ns = st.ratio == 2u ? 16u : 8u;
+            std::vector<float> oc(ns * 16u);
+            proxy_mv(w.sCmp[c], 0u, kD, ns, TT_Q38_WFMT_BF16, x.data(), oc.data());
+            for (uint32_t s = 0; s < ns; ++s)
+                for (uint32_t l = 0; l < 16u; ++l) (s < 8u ? ckv[c * 128u + s * 16u + l] : csc[c * 128u + (s - 8u) * 16u + l]) = oc[s * 16u + l];
+        }
+    }
+    if (ix_src) {
+        std::vector<float> o(32u);
+        proxy_mv(w.sIxp, 0u, kD, 2u, TT_Q38_WFMT_BF16, x.data(), o.data());
+        for (uint32_t i = 0; i < 32u; ++i) wix[i] = o[i] * 0.015625f;
+    }
+    // step 2
+    const float rq = ds41_rms_scale(qa.data(), kQL, 1.0f / float(kQL), eps);
+    std::vector<uint16_t> xq(kQL);
+    for (uint32_t i = 0; i < kQL; ++i) xq[i] = q38_f32_to_bf16(qa[i] * rq * w.qn[i]);
+    const float rk = ds41_rms_scale(kv.data(), kHD, 1.0f / float(kHD), eps);
+    for (uint32_t i = 0; i < kHD; ++i) kv[i] = kv[i] * rk * w.kvn[i];
+    ds41_rope_tail(kv.data(), st.csp.data(), false);
+    out.lat_win.resize(kHD);
+    for (uint32_t i = 0; i < kHD; ++i) out.lat_win[i] = q38_f32_to_bf16(kv[i]);
+    std::memcpy(st.own->ring.data() + size_t(st.pos % TT_DS41_WINDOW) * kHD, out.lat_win.data(), kHD * 2u);
+    if (kv_src) {
+        std::vector<float> lat(kHD);
+        bool done = true;
+        if (st.ratio == 2u) {
+            const uint32_t slot = st.pos & 1u;
+            std::memcpy(st.own->cst.data() + slot * kHD, ckv.data(), kHD * 4u);
+            std::memcpy(st.own->cst.data() + 2u * kHD + slot * kHD, csc.data(), kHD * 4u);
+            done = slot == 1u;
+            if (done) ds41_cmp_pool2(st.own->cst.data(), st.own->cst.data() + 2u * kHD, lat.data());
+        } else {
+            lat = ckv;
+        }
+        if (done) {
+            const float r = ds41_rms_scale(lat.data(), kHD, 1.0f / float(kHD), eps);
+            for (uint32_t d = 0; d < kHD; ++d) lat[d] = lat[d] * r * w.cmpn[d];
+            const uint32_t row = st.pos / st.ratio;
+            if (ix_src) {
+                std::vector<float> key(TT_DS41_INDEX_DIM);
+                for (uint32_t i = 0; i < TT_DS41_INDEX_DIM; ++i) {
+                    float acc = 0.0f;
+                    for (uint32_t d = 0; d < kHD; ++d) acc = acc + lat[d] * q38_bf16_to_f32(w.ixk_bf[size_t(i) * kHD + d]);
+                    key[i] = acc;
+                }
+                const float rk2 = ds41_rms_scale(key.data(), TT_DS41_INDEX_DIM, 1.0f / float(TT_DS41_INDEX_DIM), eps);
+                for (uint32_t i = 0; i < TT_DS41_INDEX_DIM; ++i) key[i] = key[i] * rk2 * w.ixkn[i];
+                ds41_rope_tail128(key.data(), st.csg.data());
+                if (st.own->ik.size() < size_t(row + 1u) * 128u) st.own->ik.resize(size_t(row + 1u) * 128u);
+                std::memcpy(st.own->ik.data() + size_t(row) * 128u, key.data(), 512u);
+                out.key = key;
+            }
+            ds41_rope_tail(lat.data(), st.csg.data(), false);
+            out.lat_cmp.resize(kHD);
+            for (uint32_t d = 0; d < kHD; ++d) out.lat_cmp[d] = q38_f32_to_bf16(lat[d]);
+            if (st.own->ckv.size() < size_t(row + 1u) * kHD) st.own->ckv.resize(size_t(row + 1u) * kHD);
+            std::memcpy(st.own->ckv.data() + size_t(row) * kHD, out.lat_cmp.data(), kHD * 2u);
+            out.new_row = true;
+        }
+    }
+    // the selection
+    std::vector<float> qix(kIXQ);
+    if (ix_src) {
+        if (n_cmp <= TT_DS41_INDEX_TOPK) {
+            topk_persist.resize(n_cmp);
+            for (uint32_t r = 0; r < n_cmp; ++r) topk_persist[r] = r;
+        } else {
+            for (uint32_t c = 0; c < kNC; ++c) proxy_mv(w.sIxq[c], 0u, kQL, 64u, TT_Q38_WFMT_BF16, xq.data(), qix.data() + size_t(c) * 1024u);
+            for (uint32_t h = 0; h < TT_DS41_INDEX_HEADS; ++h) ds41_rope_tail128(qix.data() + size_t(h) * 128u, st.csp.data());
+            std::vector<Ds41ScoreRow> all(n_cmp);
+            for (uint32_t r = 0; r < n_cmp; ++r) all[r] = {ds41_index_score(qix.data(), wix.data(), st.src->ik.data() + size_t(r) * 128u), r};
+            std::sort(all.begin(), all.end(), [](const Ds41ScoreRow &a, const Ds41ScoreRow &b) { return ds41_sr_before(a, b); });
+            topk_persist.clear();
+            for (uint32_t i = 0; i < TT_DS41_INDEX_TOPK; ++i) topk_persist.push_back(all[i].row);
+            std::sort(topk_persist.begin(), topk_persist.end());
+        }
+    }
+    out.topk = topk_persist;
+    // step 3 + 4 + 5
+    uint32_t slots[TT_DS41_WINDOW];
+    const uint32_t nw = ds41_window_slots(st.pos, slots);
+    const uint32_t nk = compressed ? uint32_t(topk_persist.size()) : 0u;
+    auto row_of = [&](uint32_t idx) -> const uint16_t * {
+        return idx < nw ? st.own->ring.data() + size_t(slots[idx]) * kHD : st.src->ckv.data() + size_t(topk_persist[idx - nw]) * kHD;
+    };
+    std::vector<float> qall(size_t(kNC) * TT_DS41_HEADS_CHIP * kHD);
+    for (uint32_t c = 0; c < kNC; ++c) {
+        float *qc = qall.data() + size_t(c) * TT_DS41_HEADS_CHIP * kHD;
+        proxy_mv(w.sB[c], 0u, kQL, 512u, TT_Q38_WFMT_BFP8, xq.data(), qc);
+        out.heads[c].resize(size_t(TT_DS41_HEADS_CHIP) * kHD);
+        for (uint32_t h = 0; h < TT_DS41_HEADS_CHIP; ++h) {
+            std::vector<float> parts(size_t(TT_DS41_ATTN_PARTS) * TT_DS41_ATTN_PART_STRIDE, 0.0f);
+            std::vector<float> q(qc + size_t(h) * kHD, qc + size_t(h + 1u) * kHD);
+            ds41_rope_tail(q.data(), st.csp.data(), false);
+            for (uint32_t p = 0; p < TT_DS41_ATTN_PARTS; ++p) {
+                uint32_t first = 0, count = 0;
+                ds41_attn_part_rows(nw + nk, p, first, count);
+                float *pp = parts.data() + size_t(p) * TT_DS41_ATTN_PART_STRIDE;
+                ds41_attn_part_init(pp);
+                for (uint32_t j0 = 0; j0 < count; j0 += TT_DS41_ATTN_CHUNK) {
+                    const uint32_t cn = std::min(TT_DS41_ATTN_CHUNK, count - j0);
+                    std::vector<uint16_t> rows(size_t(cn) * kHD);
+                    for (uint32_t j = 0; j < cn; ++j) std::memcpy(rows.data() + size_t(j) * kHD, row_of(first + j0 + j), kHD * 2u);
+                    ds41_attn_part_add(q.data(), rows.data(), cn, kAttScale, pp);
+                }
+            }
+            std::vector<float> o(kHD);
+            ds41_attn_merge(parts.data(), TT_DS41_ATTN_PARTS, w.sinks[c * TT_DS41_HEADS_CHIP + h], st.csp.data(), o.data());
+            for (uint32_t d = 0; d < kHD; ++d) out.heads[c][size_t(h) * kHD + d] = q38_f32_to_bf16(o[d]);
+        }
+    }
+    // step 6 - 8
+    std::vector<float> oa(kNOA);
+    for (uint32_t c = 0; c < kNC; ++c) {
+        proxy_mv(w.sC[c], 0u, 4096u, 64u, TT_Q38_WFMT_BFP8, out.heads[c].data(), oa.data() + size_t(c) * 2048u);
+        proxy_mv(w.sC[c], 64u, 4096u, 64u, TT_Q38_WFMT_BFP8, out.heads[c].data() + 8u * kHD, oa.data() + size_t(c) * 2048u + 1024u);
+    }
+    std::vector<uint16_t> oab(kNOA);
+    for (uint32_t i = 0; i < kNOA; ++i) oab[i] = q38_f32_to_bf16(oa[i]);
+    out.y.resize(kD);
+    for (uint32_t c = 0; c < kNC; ++c) proxy_mv(w.sD[c], 0u, kNOA, 80u, TT_Q38_WFMT_BFP8, oab.data(), out.y.data() + size_t(c) * TT_DS41_DIM_CHIP);
+
+    // the meaning: ds_ref's formulas in double on the float weights, attending the rows the proxy selected (the window rows as the
+    // device holds them; this position's latents in double)
+    auto mv_d = [](const std::vector<float> &m, uint32_t k, uint32_t row0, uint32_t n, const std::vector<double> &v) {
+        std::vector<double> o(n);
+        for (uint32_t r = 0; r < n; ++r) {
+            double a = 0.0;
+            const float *wr = m.data() + (size_t(row0) + r) * k;
+            for (uint32_t i = 0; i < k; ++i) a += double(wr[i]) * v[i];
+            o[r] = a;
+        }
+        return o;
+    };
+    auto rope_d = [](double *t, const std::vector<float> &cs, uint32_t width, bool inv) {
+        double *u = t + (width - TT_DS41_ROPE_DIM);
+        for (uint32_t i = 0; i < TT_DS41_ROPE_DIM / 2u; ++i) {
+            const double cc = cs[2u * i], ss = inv ? -double(cs[2u * i + 1u]) : double(cs[2u * i + 1u]);
+            const double a0 = u[2u * i], b0 = u[2u * i + 1u];
+            u[2u * i] = a0 * cc - b0 * ss;
+            u[2u * i + 1u] = a0 * ss + b0 * cc;
+        }
+    };
+    auto rms_d = [&](std::vector<double> &v, const std::vector<float> &g) {
+        double ss = 0.0;
+        for (double e : v) ss += e * e;
+        const double r = 1.0 / std::sqrt(ss / double(v.size()) + double(eps));
+        for (size_t i = 0; i < v.size(); ++i) v[i] = v[i] * r * g[i];
+    };
+    std::vector<double> xd(kD);
+    for (uint32_t i = 0; i < kD; ++i) xd[i] = q38_bf16_to_f32(x[i]);
+    auto qad = mv_d(w.wqa, kD, 0u, kQL, xd);
+    auto kvd = mv_d(w.wkv, kD, 0u, kHD, xd);
+    rms_d(qad, w.qn);
+    rms_d(kvd, w.kvn);
+    rope_d(kvd.data(), st.csp, kHD, false);
+    std::vector<double> latd;
+    if (out.new_row) {                                       // this token's compressed latent in double (state slots as the device held them)
+        auto ckd = mv_d(w.cwkv, kD, 0u, kHD, xd);
+        if (st.ratio == 2u) {
+            auto csd = mv_d(w.cwg, kD, 0u, kHD, xd);
+            latd.resize(kHD);
+            for (uint32_t d = 0; d < kHD; ++d) {
+                const double s0 = st.own->cst[2u * kHD + d], s1 = csd[d];
+                const double m = std::max(s0, s1), e0 = std::exp(s0 - m), e1 = std::exp(s1 - m);
+                latd[d] = (double(st.own->cst[d]) * e0 + ckd[d] * e1) / (e0 + e1);
+            }
+        } else {
+            latd = ckd;
+        }
+        rms_d(latd, w.cmpn);
+        rope_d(latd.data(), st.csg, kHD, false);
+    }
+    if (ix_src && n_cmp > TT_DS41_INDEX_TOPK) {              // the selection's agreement with double scores (near-ties may differ)
+        auto qixd = mv_d(w.ixq, kQL, 0u, kIXQ, qad);
+        for (uint32_t h = 0; h < TT_DS41_INDEX_HEADS; ++h) rope_d(qixd.data() + size_t(h) * 128u, st.csp, 128u, false);
+        auto wd = mv_d(w.ixp, kD, 0u, TT_DS41_INDEX_HEADS, xd);
+        std::vector<std::pair<double, uint32_t>> sc(n_cmp);
+        for (uint32_t r = 0; r < n_cmp; ++r) {
+            double s = 0.0;
+            for (uint32_t h = 0; h < TT_DS41_INDEX_HEADS; ++h) {
+                double dot = 0.0;
+                for (uint32_t d = 0; d < 128u; ++d) dot += qixd[size_t(h) * 128u + d] * st.src->ik[size_t(r) * 128u + d];
+                s += std::max(dot, 0.0) * wd[h] / 64.0;
+            }
+            sc[r] = {-s, r};
+        }
+        std::sort(sc.begin(), sc.end());
+        std::vector<char> in(n_cmp, 0);
+        for (uint32_t i = 0; i < TT_DS41_INDEX_TOPK; ++i) in[sc[i].second] = 1;
+        uint32_t same = 0;
+        for (uint32_t r : topk_persist) same += in[r];
+        out.sel_overlap = double(same) / double(TT_DS41_INDEX_TOPK);
+    }
+    auto qd = mv_d(w.wqb, kQL, 0u, kQB, qad);
+    out.heads_d.assign(kQB, 0.0);
+    for (uint32_t hg = 0; hg < TT_DS41_HEADS; ++hg) {
+        double *qh = qd.data() + size_t(hg) * kHD;
+        rope_d(qh, st.csp, kHD, false);
+        std::vector<double> sc(nw + nk);
+        double m = w.sinks[hg];
+        auto row_d = [&](uint32_t j, uint32_t d) -> double {
+            if (j < nw && slots[j] == st.pos % TT_DS41_WINDOW) return kvd[d];
+            if (j >= nw && out.new_row && topk_persist[j - nw] == st.pos / st.ratio && st.src == st.own) return latd[d];
+            return q38_bf16_to_f32(row_of(j)[d]);
+        };
+        for (uint32_t j = 0; j < nw + nk; ++j) {
+            double a = 0.0;
+            for (uint32_t d = 0; d < kHD; ++d) a += qh[d] * row_d(j, d);
+            sc[j] = a * double(kAttScale);
+            m = std::max(m, sc[j]);
+        }
+        double den = std::exp(double(w.sinks[hg]) - m);
+        double *oh = out.heads_d.data() + size_t(hg) * kHD;
+        for (uint32_t j = 0; j < nw + nk; ++j) {
+            const double e = std::exp(sc[j] - m);
+            den += e;
+            for (uint32_t d = 0; d < kHD; ++d) oh[d] += e * row_d(j, d);
+        }
+        for (uint32_t d = 0; d < kHD; ++d) oh[d] /= den;
+        rope_d(oh, st.csp, kHD, true);
+    }
+    std::vector<double> oad(kNOA);
+    for (uint32_t g = 0; g < TT_DS41_O_GROUPS; ++g) {
+        std::vector<double> in(out.heads_d.begin() + long(g) * 4096, out.heads_d.begin() + long(g + 1u) * 4096);
+        auto r = mv_d(w.woa, 4096u, g * kOL, kOL, in);
+        std::copy(r.begin(), r.end(), oad.begin() + long(g) * kOL);
+    }
+    out.y_d = mv_d(w.wob, kNOA, 0u, kD, oad);
+    return out;
+}
+
+// Run one step on the device and compare with the proxy. Returns pass.
+bool attn_step(q38bm_rt::Qwen38BmRuntime &rt, const AttnW &w, AttnStep &st, const char *label, Lcg &rng, uint32_t dMisc,
+               std::vector<uint32_t> &topk_persist) {
+    const float eps = 1e-20f;
+    std::vector<uint16_t> x(kD);
+    for (uint16_t &v : x) v = q38_f32_to_bf16(rng.next_f32() * 3.0f);
+    std::vector<uint32_t> misc(4096u, 0u);
+    const uint32_t ns = st.ratio == 2u ? 16u : 8u;
+    const uint32_t desc[24] = {w.dA, w.sbA, w.dB, w.sbB, w.dC, w.sbC, w.dD, w.sbD, st.own->dRing, st.pos, st.flags, st.ratio,
+                               w.dCmp, w.sbCmp, ns, w.dIxp, w.sbIx, 0u, w.dIxq, w.sbIxq, w.dIxk, st.own->dState,
+                               st.src ? st.src->dCkv : 0u, st.src ? st.src->dIk : 0u};
+    std::memcpy(misc.data(), desc, sizeof(desc));
+    auto put = [&](uint32_t off, const float *v, uint32_t n) { std::memcpy(misc.data() + off, v, n * 4u); };
+    put(TT_DS41_ATT_MISC_QN, w.qn.data(), kQL);
+    put(TT_DS41_ATT_MISC_KVN, w.kvn.data(), kHD);
+    put(TT_DS41_ATT_MISC_CMPN, w.cmpn.data(), kHD);
+    put(TT_DS41_ATT_MISC_IXKN, w.ixkn.data(), TT_DS41_INDEX_DIM);
+    put(TT_DS41_ATT_MISC_SINK, w.sinks.data(), TT_DS41_HEADS);
+    put(TT_DS41_ATT_MISC_CSP, st.csp.data(), TT_DS41_ROPE_DIM);
+    put(TT_DS41_ATT_MISC_CSG, st.csg.data(), TT_DS41_ROPE_DIM);
+    put(TT_DS41_ATT_MISC_EPS, &eps, 1u);
+    for (size_t c = 0; c < kNC; ++c) {
+        std::vector<uint32_t> mc = misc;
+        mc[17] = c == 0u ? 2u : 0u;                                       // ixp_n: ix_proj's 2 strips on chip 0 only
+        rt.session().write_dram(c, 0u, dMisc, mc.data(), 16384u);
+        rt.session().write_root_l1(c, TT_BM_L1_X_ACT_ADDR, x.data(), kD * 2u);
+    }
+    BmCmd cmd{};
+    cmd.op = TT_DS41_OP_ATTN_WIN_TEST;
+    cmd.rows = 1u;
+    cmd.arg0 = dMisc;
+    std::vector<BmStatus> sts;
+    rt.run_cmd(cmd, sts, 60.0);
+    AttnOut want = attn_proxy(w, st, x, eps, topk_persist);
+    uint32_t d_lat = 0, d_cmp = 0, d_key = 0, d_tk = 0, d_heads = 0, d_y = 0, max_cyc = 0;
+    double err_heads = 0.0, err_y = 0.0;
+    for (size_t c = 0; c < kNC; ++c) {
+        std::vector<uint16_t> lat(kHD), heads(size_t(TT_DS41_HEADS_CHIP) * kHD);
+        std::vector<float> y(kD);
+        const uint32_t slot = st.pos % TT_DS41_WINDOW;
+        rt.session().read_dram(c, slot & 7u, st.own->dRing + (slot >> 3) * 1024u, lat.data(), 1024u);
+        for (uint32_t i = 0; i < kHD; ++i) d_lat += lat[i] != want.lat_win[i];
+        if (want.new_row) {
+            const uint32_t row = st.pos / st.ratio;
+            std::vector<uint16_t> cl(kHD);
+            rt.session().read_dram(c, row & 7u, st.own->dCkv + (row >> 3) * 1024u, cl.data(), 1024u);
+            for (uint32_t i = 0; i < kHD; ++i) d_cmp += cl[i] != want.lat_cmp[i];
+            if (!want.key.empty()) {
+                std::vector<float> k(128);
+                rt.session().read_dram(c, row & 7u, st.own->dIk + (row >> 3) * 512u, k.data(), 512u);
+                for (uint32_t i = 0; i < 128u; ++i) d_key += std::bit_cast<uint32_t>(k[i]) != std::bit_cast<uint32_t>(want.key[i]);
+            }
+        }
+        if (st.flags & TT_DS41_ATT_COMPRESSED) {
+            std::vector<uint32_t> tk(1u + TT_DS41_INDEX_TOPK);
+            rt.session().read_root_l1(c, TT_DS41_L1_ATT_TOPK_ADDR, tk.data(), tk.size() * 4u);
+            d_tk += tk[0] != want.topk.size();
+            for (size_t i = 0; i < want.topk.size() && i < TT_DS41_INDEX_TOPK; ++i) d_tk += tk[1u + i] != want.topk[i];
+        }
+        rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, heads.data(), heads.size() * 2u);
+        rt.session().read_root_l1(c, TT_BM_L1_SUB_BUF_ADDR, y.data(), kD * 4u);
+        for (size_t i = 0; i < heads.size(); ++i) d_heads += heads[i] != want.heads[c][i];
+        for (uint32_t i = 0; i < kD; ++i) d_y += std::bit_cast<uint32_t>(y[i]) != std::bit_cast<uint32_t>(want.y[i]);
+        std::vector<double> hd(want.heads_d.begin() + long(c) * TT_DS41_HEADS_CHIP * kHD,
+                               want.heads_d.begin() + long(c + 1u) * TT_DS41_HEADS_CHIP * kHD);
+        std::vector<float> hf(heads.size());
+        for (size_t i = 0; i < hf.size(); ++i) hf[i] = q38_bf16_to_f32(heads[i]);
+        err_heads = std::max(err_heads, rel_l2(hd, hf));
+        err_y = std::max(err_y, rel_l2(want.y_d, y));
+        max_cyc = std::max(max_cyc, sts[c].total_cycles);
+    }
+    const uint32_t diffs = d_lat + d_cmp + d_key + d_tk + d_heads + d_y;
+    const bool ok = diffs == 0u && err_heads < 3e-2 && err_y < 3e-2 && want.sel_overlap >= 0.98;
+    std::printf("  [ds41-attn %-24s pos %4u rows %3zu+%3zu] %s  bit_diffs win %u cmp %u key %u topk %u heads %u y %u  vs ds_ref (rel L2) "
+                "heads %.2e y %.2e sel %.3f  lat=%.1f us\n", label, st.pos, size_t(std::min(st.pos + 1u, TT_DS41_WINDOW)),
+                want.topk.size() * size_t((st.flags & TT_DS41_ATT_COMPRESSED) ? 1u : 0u), ok ? "PASS" : "FAIL", d_lat, d_cmp, d_key,
+                d_tk, d_heads, d_y, err_heads, err_y, want.sel_overlap, double(max_cyc) / 1350.0);
+    return ok;
+}
+
+// A state's ring prefilled for the positions before pos; its caches prefilled with `rows` random rows; a ratio-2 state's slot 0
+// holding position pos - 1's compressor inputs (pos odd). Uploaded to the device.
+void prefill_state(q38bm_rt::Qwen38BmRuntime &rt, AttnState &s, uint32_t pos, uint32_t rows, Lcg &rng) {
+    std::fill(s.ring.begin(), s.ring.end(), uint16_t(0));
+    for (uint32_t p = (pos >= TT_DS41_WINDOW ? pos - TT_DS41_WINDOW + 1u : 0u); p < pos; ++p)
+        for (uint32_t d = 0; d < kHD; ++d) s.ring[size_t(p % TT_DS41_WINDOW) * kHD + d] = q38_f32_to_bf16(rng.next_f32() * 2.0f);
+    s.ckv.assign(size_t(rows) * kHD, 0u);
+    for (uint16_t &v : s.ckv) v = q38_f32_to_bf16(rng.next_f32() * 2.0f);
+    s.ik.assign(size_t(rows) * 128u, 0.0f);
+    for (float &v : s.ik) v = rng.next_f32() * 2.0f;
+    for (float &v : s.cst) v = rng.next_f32() * 2.0f;
+    upload_rows(rt, s.dRing, reinterpret_cast<const uint8_t *>(s.ring.data()), TT_DS41_WINDOW, 1024u);
+    if (rows) {
+        upload_rows(rt, s.dCkv, reinterpret_cast<const uint8_t *>(s.ckv.data()), rows, 1024u);
+        upload_rows(rt, s.dIk, reinterpret_cast<const uint8_t *>(s.ik.data()), rows, 512u);
+    }
+    for (size_t c = 0; c < rt.num_chips(); ++c) rt.session().write_dram(c, 0u, s.dState, s.cst.data(), 4096u);
+}
+
+bool check_attn(q38bm_rt::Qwen38BmRuntime &rt) {
+    if (rt.num_chips() != kNC) {
         std::printf("  [ds41-attn] needs 4 chips\n");
         return false;
     }
     Lcg rng;
-    auto fill = [&](std::vector<float> &v, float sc) { for (float &e : v) e = rng.next_f32() * sc; };
-    std::vector<float> wqa(size_t(QL) * D), wkv(size_t(HD) * D), wqb(size_t(QB) * QL), woa(size_t(NOA) * 4096u), wob(size_t(D) * NOA);
-    fill(wqa, 2.0f / std::sqrt(float(D)));
-    fill(wkv, 2.0f / std::sqrt(float(D)));
-    fill(wqb, 2.0f / std::sqrt(float(QL)));
-    fill(woa, 2.0f / std::sqrt(4096.0f));
-    fill(wob, 2.0f / std::sqrt(float(NOA)));
-    const uint32_t sbA = q38bm_rt::align64(D * 17u), sbB = q38bm_rt::align64(QL * 17u), sbC = q38bm_rt::align64(4096u * 17u),
-                   sbD = q38bm_rt::align64(NOA * 17u);
-    const uint32_t dA = rt.alloc_dram_all_ch(4u * sbA), dB = rt.alloc_dram_all_ch(64u * sbB), dC = rt.alloc_dram_all_ch(16u * sbC),
-                   dD = rt.alloc_dram_all_ch(10u * sbD), dRing = rt.alloc_dram_all_ch(16u * 1024u), dMisc = rt.alloc_dram_all_ch(8192u);
-    std::vector<std::vector<uint8_t>> sA(NC), sB(NC), sC(NC), sDm(NC);
-    for (uint32_t c = 0; c < NC; ++c) {
-        sA[c] = pack_rows_bfp8(wqa, D, c * TT_DS41_Q_LORA_CHIP, 20u);
-        const auto kvs = pack_rows_bfp8(wkv, D, c * TT_DS41_KV_CHIP, 8u);
-        sA[c].insert(sA[c].end(), kvs.begin(), kvs.end());
-        sB[c] = pack_rows_bfp8(wqb, QL, c * TT_DS41_HEADS_CHIP * HD, 512u);
-        sC[c] = pack_rows_bfp8(woa, 4096u, c * TT_DS41_O_GROUPS_CHIP * OL, 128u);
-        sDm[c] = pack_rows_bfp8(wob, NOA, c * TT_DS41_DIM_CHIP, 80u);
-        upload_strips(rt, c, dA, sA[c], 28u, D * 17u, sbA);
-        upload_strips(rt, c, dB, sB[c], 512u, QL * 17u, sbB);
-        upload_strips(rt, c, dC, sC[c], 128u, 4096u * 17u, sbC);
-        upload_strips(rt, c, dD, sDm[c], 80u, NOA * 17u, sbD);
+    AttnW w;
+    make_attn_w(rt, rng, w);
+    const uint32_t dMisc = rt.alloc_dram_all_ch(16384u);
+    AttnState sa, sc2;
+    for (AttnState *s : {&sa, &sc2}) {
+        s->dRing = rt.alloc_dram_all_ch(16u * 1024u);
+        s->dCkv = rt.alloc_dram_all_ch(1024u * 1024u);                    // up to 8,192 rows
+        s->dIk = rt.alloc_dram_all_ch(1024u * 512u);
+        s->dState = rt.alloc_dram_all_ch(4096u);
     }
-    std::vector<float> qn(QL), kvn(HD), sinks(TT_DS41_HEADS);
-    for (float &v : qn) v = 1.0f + rng.next_f32();
-    for (float &v : kvn) v = 1.0f + rng.next_f32();
-    for (float &v : sinks) v = rng.next_f32() * 4.0f;
-    const float eps = 1e-20f;
-    constexpr float kScale = 0.044194173824159216f;
-    const uint32_t positions[] = {0u, 9u, 300u};
-    bool all_ok = true;
-    for (uint32_t pos : positions) {
-        std::vector<uint16_t> x(D);
-        for (uint16_t &v : x) v = q38_f32_to_bf16(rng.next_f32() * 3.0f);
-        std::vector<float> cs(TT_DS41_ROPE_DIM);
-        for (uint32_t i = 0; i < TT_DS41_ROPE_DIM / 2u; ++i) {
-            const double ang = double(pos) * std::pow(10000.0, -2.0 * double(i) / double(TT_DS41_ROPE_DIM));
-            cs[2u * i] = float(std::cos(ang));
-            cs[2u * i + 1u] = float(std::sin(ang));
-        }
-        std::vector<uint16_t> ring(size_t(TT_DS41_WINDOW) * HD, 0u);                  // earlier positions' latents
-        for (uint32_t p = (pos >= TT_DS41_WINDOW ? pos - TT_DS41_WINDOW + 1u : 0u); p < pos; ++p) {
-            for (uint32_t d = 0; d < HD; ++d) ring[size_t(p % TT_DS41_WINDOW) * HD + d] = q38_f32_to_bf16(rng.next_f32() * 2.0f);
-        }
-        // misc: desc + floats
-        std::vector<uint32_t> misc(2048u, 0u);
-        const uint32_t desc[10] = {dA, sbA, dB, sbB, dC, sbC, dD, sbD, dRing, pos};
-        std::memcpy(misc.data(), desc, sizeof(desc));
-        auto put = [&](uint32_t off, const float *v, uint32_t n) { std::memcpy(misc.data() + off, v, n * 4u); };
-        put(TT_DS41_ATT_MISC_QN, qn.data(), QL);
-        put(TT_DS41_ATT_MISC_KVN, kvn.data(), HD);
-        put(TT_DS41_ATT_MISC_SINK, sinks.data(), TT_DS41_HEADS);
-        put(TT_DS41_ATT_MISC_CS, cs.data(), TT_DS41_ROPE_DIM);
-        put(TT_DS41_ATT_MISC_EPS, &eps, 1u);
-        for (size_t c = 0; c < NC; ++c) {
-            rt.session().write_dram(c, 0u, dMisc, misc.data(), 8192u);
-            for (uint32_t ch = 0; ch < 8u; ++ch) {
-                std::vector<uint16_t> rb(16u * HD);
-                for (uint32_t q = 0; q < 16u; ++q) std::memcpy(rb.data() + size_t(q) * HD, ring.data() + size_t(q * 8u + ch) * HD, HD * 2u);
-                rt.session().write_dram(c, ch, dRing, rb.data(), rb.size() * 2u);
-            }
-            rt.session().write_root_l1(c, TT_BM_L1_X_ACT_ADDR, x.data(), D * 2u);
-        }
-        BmCmd cmd{};
-        cmd.op = TT_DS41_OP_ATTN_WIN_TEST;
-        cmd.rows = 1u;
-        cmd.arg0 = dMisc;
-        std::vector<BmStatus> st;
-        rt.run_cmd(cmd, st, 60.0);
-
-        // the proxy
-        std::vector<float> ag(size_t(NC) * 28u * 16u);
-        for (uint32_t c = 0; c < NC; ++c) proxy_mv(sA[c], D, 28u, x.data(), ag.data() + size_t(c) * 28u * 16u);
-        std::vector<float> qa(QL), kv(HD);
-        for (uint32_t c = 0; c < NC; ++c)
-            for (uint32_t s2 = 0; s2 < 28u; ++s2)
-                for (uint32_t l = 0; l < 16u; ++l) {
-                    const float v = ag[(size_t(c) * 28u + s2) * 16u + l];
-                    if (s2 < 20u) qa[c * 320u + s2 * 16u + l] = v; else kv[c * 128u + (s2 - 20u) * 16u + l] = v;
-                }
-        const float rq = ds41_rms_scale(qa.data(), QL, 1.0f / float(QL), eps);
-        std::vector<uint16_t> xq(QL);
-        for (uint32_t i = 0; i < QL; ++i) xq[i] = q38_f32_to_bf16(qa[i] * rq * qn[i]);
-        const float rk = ds41_rms_scale(kv.data(), HD, 1.0f / float(HD), eps);
-        for (uint32_t i = 0; i < HD; ++i) kv[i] = kv[i] * rk * kvn[i];
-        ds41_rope_tail(kv.data(), cs.data(), false);
-        std::vector<uint16_t> want_ring(HD);
-        for (uint32_t i = 0; i < HD; ++i) want_ring[i] = q38_f32_to_bf16(kv[i]);
-        std::vector<uint16_t> ring2 = ring;
-        std::memcpy(ring2.data() + size_t(pos % TT_DS41_WINDOW) * HD, want_ring.data(), HD * 2u);
-        uint32_t slots[TT_DS41_WINDOW];
-        const uint32_t nrows = ds41_window_slots(pos, slots);
-        std::vector<std::vector<uint16_t>> heads(NC, std::vector<uint16_t>(size_t(TT_DS41_HEADS_CHIP) * HD));
-        std::vector<float> qall(size_t(NC) * TT_DS41_HEADS_CHIP * HD);
-        for (uint32_t c = 0; c < NC; ++c) {
-            float *qc = qall.data() + size_t(c) * TT_DS41_HEADS_CHIP * HD;
-            proxy_mv(sB[c], QL, 512u, xq.data(), qc);
-            for (uint32_t h = 0; h < TT_DS41_HEADS_CHIP; ++h) {
-                std::vector<float> parts(size_t(TT_DS41_ATTN_PARTS) * TT_DS41_ATTN_PART_STRIDE, 0.0f);
-                for (uint32_t p = 0; p < TT_DS41_ATTN_PARTS; ++p) {
-                    std::vector<float> q(qc + size_t(h) * HD, qc + size_t(h + 1u) * HD);
-                    ds41_rope_tail(q.data(), cs.data(), false);
-                    uint32_t first = 0, count = 0;
-                    ds41_attn_part_rows(nrows, p, first, count);
-                    std::vector<uint16_t> rows(size_t(count) * HD);
-                    for (uint32_t j = 0; j < count; ++j)
-                        std::memcpy(rows.data() + size_t(j) * HD, ring2.data() + size_t(slots[first + j]) * HD, HD * 2u);
-                    ds41_attn_partial(q.data(), rows.data(), count, kScale, parts.data() + size_t(p) * TT_DS41_ATTN_PART_STRIDE);
-                }
-                std::vector<float> o(HD);
-                ds41_attn_merge(parts.data(), TT_DS41_ATTN_PARTS, sinks[c * TT_DS41_HEADS_CHIP + h], cs.data(), o.data());
-                for (uint32_t d = 0; d < HD; ++d) heads[c][size_t(h) * HD + d] = q38_f32_to_bf16(o[d]);
-            }
-        }
-        std::vector<float> oa(NOA);
-        for (uint32_t c = 0; c < NC; ++c) {
-            std::vector<uint8_t> g0(sC[c].begin(), sC[c].begin() + 64 * 4096 * 17), g1(sC[c].begin() + 64 * 4096 * 17, sC[c].end());
-            proxy_mv(g0, 4096u, 64u, heads[c].data(), oa.data() + size_t(c) * 2048u);
-            proxy_mv(g1, 4096u, 64u, heads[c].data() + 8u * HD, oa.data() + size_t(c) * 2048u + 1024u);
-        }
-        std::vector<uint16_t> oab(NOA);
-        for (uint32_t i = 0; i < NOA; ++i) oab[i] = q38_f32_to_bf16(oa[i]);
-        std::vector<float> want_y(D);
-        for (uint32_t c = 0; c < NC; ++c) proxy_mv(sDm[c], NOA, 80u, oab.data(), want_y.data() + size_t(c) * TT_DS41_DIM_CHIP);
-
-        // the meaning: ds_ref's formulas in double on the unquantized weights
-        auto mv_d = [](const std::vector<float> &w, uint32_t k, uint32_t row0, uint32_t n, const std::vector<double> &v) {
-            std::vector<double> o(n);
-            for (uint32_t r = 0; r < n; ++r) {
-                double a = 0.0;
-                const float *wr = w.data() + (size_t(row0) + r) * k;
-                for (uint32_t i = 0; i < k; ++i) a += double(wr[i]) * v[i];
-                o[r] = a;
-            }
-            return o;
-        };
-        auto rope_d = [&](double *t, bool inv) {
-            double *u = t + (HD - TT_DS41_ROPE_DIM);
-            for (uint32_t i = 0; i < TT_DS41_ROPE_DIM / 2u; ++i) {
-                const double cc = cs[2u * i], ss = inv ? -double(cs[2u * i + 1u]) : double(cs[2u * i + 1u]);
-                const double a0 = u[2u * i], b0 = u[2u * i + 1u];
-                u[2u * i] = a0 * cc - b0 * ss;
-                u[2u * i + 1u] = a0 * ss + b0 * cc;
-            }
-        };
-        auto rms_d = [&](std::vector<double> &v, const std::vector<float> &w) {
-            double ss = 0.0;
-            for (double e : v) ss += e * e;
-            const double r = 1.0 / std::sqrt(ss / double(v.size()) + double(eps));
-            for (size_t i = 0; i < v.size(); ++i) v[i] = v[i] * r * w[i];
-        };
-        std::vector<double> xd(D);
-        for (uint32_t i = 0; i < D; ++i) xd[i] = q38_bf16_to_f32(x[i]);
-        auto qad = mv_d(wqa, D, 0u, QL, xd);
-        auto kvd = mv_d(wkv, D, 0u, HD, xd);
-        rms_d(qad, qn);
-        rms_d(kvd, kvn);
-        rope_d(kvd.data(), false);
-        auto qd = mv_d(wqb, QL, 0u, QB, qad);
-        std::vector<double> od(QB);
-        for (uint32_t hg = 0; hg < TT_DS41_HEADS; ++hg) {
-            double *qh = qd.data() + size_t(hg) * HD;
-            rope_d(qh, false);
-            std::vector<double> sc(nrows);
-            double m = sinks[hg];
-            for (uint32_t j = 0; j < nrows; ++j) {
-                double a = 0.0;
-                for (uint32_t d = 0; d < HD; ++d)
-                    a += qh[d] * (slots[j] == pos % TT_DS41_WINDOW ? kvd[d] : double(q38_bf16_to_f32(ring[size_t(slots[j]) * HD + d])));
-                sc[j] = a * double(kScale);
-                m = std::max(m, sc[j]);
-            }
-            double den = std::exp(double(sinks[hg]) - m);
-            double *oh = od.data() + size_t(hg) * HD;
-            for (uint32_t j = 0; j < nrows; ++j) {
-                const double e = std::exp(sc[j] - m);
-                den += e;
-                for (uint32_t d = 0; d < HD; ++d)
-                    oh[d] += e * (slots[j] == pos % TT_DS41_WINDOW ? kvd[d] : double(q38_bf16_to_f32(ring[size_t(slots[j]) * HD + d])));
-            }
-            for (uint32_t d = 0; d < HD; ++d) oh[d] /= den;
-            rope_d(oh, true);
-        }
-        std::vector<double> oad(NOA);
-        for (uint32_t g = 0; g < TT_DS41_O_GROUPS; ++g) {
-            std::vector<double> in(od.begin() + long(g) * 4096, od.begin() + long(g + 1u) * 4096);
-            auto r = mv_d(woa, 4096u, g * OL, OL, in);
-            std::copy(r.begin(), r.end(), oad.begin() + long(g) * OL);
-        }
-        auto yd = mv_d(wob, NOA, 0u, D, oad);
-
-        uint32_t diffs = 0u, max_cyc = 0u, d_lat = 0u, d_heads = 0u, d_y = 0u;
-        double err_heads = 0.0, err_y = 0.0;
-        for (size_t c = 0; c < NC; ++c) {
-            std::vector<float> got_y(D);
-            std::vector<uint16_t> got_heads(size_t(TT_DS41_HEADS_CHIP) * HD), got_ring(HD);
-            rt.session().read_root_l1(c, TT_BM_L1_SUB_BUF_ADDR, got_y.data(), D * 4u);
-            rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, got_heads.data(), got_heads.size() * 2u);
-            const uint32_t slot = pos % TT_DS41_WINDOW;
-            rt.session().read_dram(c, slot & 7u, dRing + (slot >> 3) * 1024u, got_ring.data(), 1024u);
-            for (uint32_t i = 0; i < HD; ++i) d_lat += got_ring[i] != want_ring[i];
-            for (size_t i = 0; i < got_heads.size(); ++i) d_heads += got_heads[i] != heads[c][i];
-            for (uint32_t i = 0; i < D; ++i) d_y += std::bit_cast<uint32_t>(got_y[i]) != std::bit_cast<uint32_t>(want_y[i]);
-            std::vector<double> hd(od.begin() + long(c) * TT_DS41_HEADS_CHIP * HD, od.begin() + long(c + 1u) * TT_DS41_HEADS_CHIP * HD);
-            std::vector<float> hf(got_heads.size());
-            for (size_t i = 0; i < hf.size(); ++i) hf[i] = q38_bf16_to_f32(got_heads[i]);
-            err_heads = std::max(err_heads, rel_l2(hd, hf));
-            err_y = std::max(err_y, rel_l2(yd, got_y));
-            max_cyc = std::max(max_cyc, st[c].total_cycles);
-        }
-        diffs = d_lat + d_heads + d_y;
-        const bool ok = diffs == 0u && err_heads < 3e-2 && err_y < 3e-2;
-        all_ok = all_ok && ok;
-        std::printf("  [ds41-attn pos %3u, %3u rows] %s  bit_diffs latent %u heads %u y %u (4 chips)  vs ds_ref formulas (rel L2): "
-                    "heads %.2e y %.2e  lat=%.2f us\n", pos, nrows, ok ? "PASS" : "FAIL", d_lat, d_heads, d_y, err_heads, err_y,
-                    double(max_cyc) / 1350.0);
+    std::vector<uint32_t> topk;
+    bool ok = true;
+    // window-only layers (ratio 0, plain table)
+    for (uint32_t pos : {0u, 9u, 300u}) {
+        prefill_state(rt, sa, pos, 0u, rng);
+        AttnStep st{pos, 0u, 0u, &sa, nullptr, cs_table(pos, 10000.0, false), {}};
+        st.csg = st.csp;
+        ok &= attn_step(rt, w, st, "window-only", rng, dMisc, topk);
     }
-    return all_ok;
+    const uint32_t kv_ix = TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_KV_SOURCE | TT_DS41_ATT_INDEX_SOURCE;
+    // ratio-2 kv + index source (as layer 2): the first group (pos 1), a position with no new row (pos 2), the indexer (pos 1101)
+    // then a consumer layer (as layer 3) at the same position, attending the same selection and cache
+    for (uint32_t pos : {1u, 2u, 1101u}) {
+        prefill_state(rt, sa, pos, pos / 2u, rng);
+        AttnStep st{pos, kv_ix, 2u, &sa, &sa, cs_table(pos, 160000.0, true), cs_table(double(pos) - 1.0, 160000.0, true)};
+        ok &= attn_step(rt, w, st, "ratio-2 kv+index source", rng, dMisc, topk);
+        if (pos == 1101u) {
+            prefill_state(rt, sc2, pos, 0u, rng);                         // the consumer's own ring
+            AttnStep sb{pos, TT_DS41_ATT_COMPRESSED, 2u, &sc2, &sa, cs_table(pos, 160000.0, true), {}};
+            sb.csg = sb.csp;
+            ok &= attn_step(rt, w, sb, "ratio-2 consumer", rng, dMisc, topk);
+        }
+    }
+    // ratio-1 kv + index source (as layer 20) at pos 700 (the indexer), then an index-only layer (as layer 24) reading its keys
+    prefill_state(rt, sa, 700u, 700u, rng);
+    AttnStep s20{700u, kv_ix, 1u, &sa, &sa, cs_table(700.0, 160000.0, true), cs_table(700.0, 160000.0, true)};
+    ok &= attn_step(rt, w, s20, "ratio-1 kv+index source", rng, dMisc, topk);
+    prefill_state(rt, sc2, 700u, 0u, rng);
+    AttnStep s24{700u, TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_INDEX_SOURCE, 1u, &sc2, &sa, cs_table(700.0, 160000.0, true), {}};
+    s24.csg = s24.csp;
+    ok &= attn_step(rt, w, s24, "ratio-1 index-only", rng, dMisc, topk);
+    return ok;
 }
 
 } // namespace
@@ -677,7 +968,7 @@ bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t n
         ok &= check_mhc(rt);
     }
     if (want("attn")) {
-        ok &= check_attn_win(rt);
+        ok &= check_attn(rt);
     }
     std::printf("ds41-bm-check (%zu chip, %s): %s\n", num_chips, is_sil ? "silicon" : "sim", ok ? "PASS" : "FAIL");
     return ok;

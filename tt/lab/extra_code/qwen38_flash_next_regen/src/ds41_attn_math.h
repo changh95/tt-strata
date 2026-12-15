@@ -13,17 +13,24 @@
 #define TT_DS41_ATTN_PART_FLOATS (2u + TT_DS41_HEAD_DIM)         // m, l, o[512]
 #define TT_DS41_ATTN_PART_STRIDE 528u                            // floats a partial occupies: 2,112 B, a 64-byte multiple (NOC)
 #define TT_DS41_ATTN_NEG_INF (-3.0e38f)
+#define TT_DS41_ATT_COMPRESSED 1u      // ratio > 0: compressed rows are attended (YaRN RoPE tables)
+#define TT_DS41_ATT_KV_SOURCE 2u       // the layer compresses (appends to ckv / ik)
+#define TT_DS41_ATT_INDEX_SOURCE 4u    // the layer selects the compressed rows (else it reuses the last selection)
 
 static_assert(TT_DS41_HEADS_CHIP * TT_DS41_ATTN_PARTS == 112u);
 
-// The misc block every core holds at TT_DS41_L1_ATT_MISC_ADDR (floats after the 64-byte desc).
-#define TT_DS41_ATT_MISC_QN 16u                                          // q_norm weight [1280]
+// The misc block every core holds at TT_DS41_L1_ATT_MISC_ADDR (16 KB; float offsets after the 128-byte Ds41AttnDesc).
+#define TT_DS41_ATT_MISC_QN 32u                                          // q_norm weight [1280]
 #define TT_DS41_ATT_MISC_KVN (TT_DS41_ATT_MISC_QN + TT_DS41_Q_LORA)      // kv_norm weight [512]
-#define TT_DS41_ATT_MISC_SINK (TT_DS41_ATT_MISC_KVN + TT_DS41_HEAD_DIM)  // sinks of all 64 heads
-#define TT_DS41_ATT_MISC_CS (TT_DS41_ATT_MISC_SINK + TT_DS41_HEADS)      // cos / sin pairs of the position [64]
-#define TT_DS41_ATT_MISC_EPS (TT_DS41_ATT_MISC_CS + TT_DS41_ROPE_DIM)    // eps
-#define TT_DS41_ATT_MISC_FLOATS (TT_DS41_ATT_MISC_EPS + 4u)
-static_assert(TT_DS41_ATT_MISC_FLOATS * 4u <= 8192u);
+#define TT_DS41_ATT_MISC_CMPN (TT_DS41_ATT_MISC_KVN + TT_DS41_HEAD_DIM)  // the compressor's norm weight [512] (kv sources)
+#define TT_DS41_ATT_MISC_IXKN (TT_DS41_ATT_MISC_CMPN + TT_DS41_HEAD_DIM) // the indexer's k_norm weight [128] (kv + index sources)
+#define TT_DS41_ATT_MISC_SINK (TT_DS41_ATT_MISC_IXKN + TT_DS41_INDEX_DIM) // sinks of all 64 heads
+#define TT_DS41_ATT_MISC_CSP (TT_DS41_ATT_MISC_SINK + TT_DS41_HEADS)      // cos / sin pairs at the position (the layer's table) [64]
+#define TT_DS41_ATT_MISC_CSG (TT_DS41_ATT_MISC_CSP + TT_DS41_ROPE_DIM)    // YaRN cos / sin at the group's position (kv sources) [64]
+#define TT_DS41_ATT_MISC_EPS (TT_DS41_ATT_MISC_CSG + TT_DS41_ROPE_DIM)    // eps
+#define TT_DS41_ATT_MISC_W (TT_DS41_ATT_MISC_EPS + 4u)                   // the indexer's head weights [32] (the root fills them)
+#define TT_DS41_ATT_MISC_FLOATS (TT_DS41_ATT_MISC_W + TT_DS41_INDEX_HEADS)
+static_assert(TT_DS41_ATT_MISC_FLOATS * 4u <= 16384u && TT_DS41_ATT_MISC_W % 4u == 0u);
 
 // rms_norm (ds_ref.rms_norm): squares summed in index order, r = rsqrt(ss * (1 / n) + eps), out = x * r * w.
 static inline float ds41_rms_scale(const float *x, uint32_t n, float inv_n, float eps) {
@@ -46,15 +53,24 @@ static inline void ds41_rope_tail(float *x, const float *cs, bool inverse) {
     }
 }
 
-// One helper's flash-style partial over its rows (BF16 latents, K = V): s_j = (q . kv_j) * scale (d ascending), m = max s_j,
-// l = sum exp(s_j - m), o = sum exp(s_j - m) kv_j (j ascending). No rows: m = NEG_INF, l = 0, o = 0. part = [m, l, o[512]].
-static inline void ds41_attn_partial(const float *q, const uint16_t *kv, uint32_t n_rows, float scale, float *part) {
-    float *o = part + 2;
+// One helper's flash-style partial over its rows, taken in chunks (online softmax): part = [m, l, o[512], pad] starts at
+// ds41_attn_part_init; each chunk of BF16 latent rows (K = V) adds s_j = (q . kv_j) * scale (d ascending): m' = max(m, s_j),
+// l and o rescaled by exp(m - m'), then l += exp(s_j - m'), o += exp(s_j - m') kv_j (j ascending). With one chunk this is the
+// plain partial (the rescale multiplies zeros).
+static inline void ds41_attn_part_init(float *part) {
+    part[0] = TT_DS41_ATTN_NEG_INF;
+    part[1] = 0.0f;
     for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
-        o[d] = 0.0f;
+        part[2u + d] = 0.0f;
     }
-    float m = TT_DS41_ATTN_NEG_INF;
-    float s_row[32];
+}
+
+#define TT_DS41_ATTN_CHUNK 32u                                   // latent rows a chunk (32 KB of BF16)
+
+static inline void ds41_attn_part_add(const float *q, const uint16_t *kv, uint32_t n_rows, float scale, float *part) {
+    float *o = part + 2;
+    float s_row[TT_DS41_ATTN_CHUNK];
+    float m = part[0];
     for (uint32_t j = 0u; j < n_rows; ++j) {
         const uint16_t *r = kv + j * TT_DS41_HEAD_DIM;
         float acc = 0.0f;
@@ -64,7 +80,11 @@ static inline void ds41_attn_partial(const float *q, const uint16_t *kv, uint32_
         s_row[j] = acc * scale;
         m = s_row[j] > m ? s_row[j] : m;
     }
-    float l = 0.0f;
+    const float f = q38_expf(part[0] - m);
+    float l = part[1] * f;
+    for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
+        o[d] = o[d] * f;
+    }
     for (uint32_t j = 0u; j < n_rows; ++j) {
         const float e = q38_expf(s_row[j] - m);
         l = l + e;
@@ -123,4 +143,96 @@ static inline void ds41_attn_part_rows(uint32_t n, uint32_t p, uint32_t &first, 
     const uint32_t base = n / TT_DS41_ATTN_PARTS, extra = n % TT_DS41_ATTN_PARTS;
     first = p * base + (p < extra ? p : extra);
     count = base + (p < extra ? 1u : 0u);
+}
+
+// The compressor of a ratio-2 kv source (ds_ref.compress, decode): the two slots' kv and score, softmax over the slots per dim,
+// pooled[d] = ks0[d] sm0 + ks1[d] sm1.
+static inline void ds41_cmp_pool2(const float *ks, const float *ss, float *pooled) {
+    for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
+        const float s0 = ss[d], s1 = ss[TT_DS41_HEAD_DIM + d];
+        const float mx = s0 > s1 ? s0 : s1;
+        const float e0 = q38_expf(s0 - mx), e1 = q38_expf(s1 - mx);
+        const float r = q38_recipf(e0 + e1);
+        pooled[d] = ks[d] * (e0 * r) + ks[TT_DS41_HEAD_DIM + d] * (e1 * r);
+    }
+}
+
+// The indexer's score of one compressed row (ds_ref.indexer): sum_h relu(q_h . k) w_h, h ascending, d ascending. q [32][128] with
+// RoPE applied, w [32] with the 128^-0.5 * 32^-0.5 scale applied, k [128] (the row's index key, RoPE applied).
+static inline float ds41_index_score(const float *q, const float *w, const float *k) {
+    float s = 0.0f;
+    for (uint32_t h = 0u; h < TT_DS41_INDEX_HEADS; ++h) {
+        const float *qh = q + h * TT_DS41_INDEX_DIM;
+        float dot = 0.0f;
+        for (uint32_t d = 0u; d < TT_DS41_INDEX_DIM; ++d) {
+            dot = dot + qh[d] * k[d];
+        }
+        s = s + (dot > 0.0f ? dot : 0.0f) * w[h];
+    }
+    return s;
+}
+
+// RoPE on the last 64 values of a 128-wide index vector (the same adjacent pairs).
+static inline void ds41_rope_tail128(float *x, const float *cs) {
+    float *t = x + (TT_DS41_INDEX_DIM - TT_DS41_ROPE_DIM);
+    for (uint32_t i = 0u; i < TT_DS41_ROPE_DIM / 2u; ++i) {
+        const float a = t[2u * i], b = t[2u * i + 1u];
+        const float c = cs[2u * i], s = cs[2u * i + 1u];
+        t[2u * i] = a * c - b * s;
+        t[2u * i + 1u] = a * s + b * c;
+    }
+}
+
+// A (score, row) pair; the top-k order is score descending, then row ascending (a total order, so every chip and the proxy agree).
+struct Ds41ScoreRow {
+    float score;
+    uint32_t row;
+};
+
+static inline bool ds41_sr_before(const Ds41ScoreRow &a, const Ds41ScoreRow &b) {
+    return a.score > b.score || (a.score == b.score && a.row < b.row);
+}
+
+// The k best of n pairs into best[0..k) (any order): a running selection that keeps the current worst at the end (O(n k) worst
+// case, fine for the root's n <= a few thousand). Returns the count (min(k, n)).
+static inline uint32_t ds41_topk_pairs(const Ds41ScoreRow *in, uint32_t n, uint32_t k, Ds41ScoreRow *best) {
+    uint32_t m = 0u, worst = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (m < k) {
+            best[m] = in[i];
+            if (m == 0u || ds41_sr_before(best[worst], in[i])) {
+                worst = m;
+            }
+            ++m;
+            continue;
+        }
+        if (ds41_sr_before(in[i], best[worst])) {
+            best[worst] = in[i];
+            worst = 0u;
+            for (uint32_t j = 1u; j < m; ++j) {
+                if (ds41_sr_before(best[worst], best[j])) {
+                    worst = j;
+                }
+            }
+        }
+    }
+    return m;
+}
+
+// The selected rows ascending (ds_ref sorts the top-k indices): a bitmap over [0, n_rows) (bits: n_rows / 32 + 1 words).
+static inline uint32_t ds41_rows_ascending(const Ds41ScoreRow *sel, uint32_t k, uint32_t n_rows, uint32_t *bits, uint32_t *rows) {
+    const uint32_t words = n_rows / 32u + 1u;
+    for (uint32_t i = 0u; i < words; ++i) {
+        bits[i] = 0u;
+    }
+    for (uint32_t i = 0u; i < k; ++i) {
+        bits[sel[i].row >> 5] |= 1u << (sel[i].row & 31u);
+    }
+    uint32_t n = 0u;
+    for (uint32_t r = 0u; r < n_rows; ++r) {
+        if (bits[r >> 5] & (1u << (r & 31u))) {
+            rows[n++] = r;
+        }
+    }
+    return n;
 }

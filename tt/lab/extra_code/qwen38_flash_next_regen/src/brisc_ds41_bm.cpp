@@ -219,24 +219,24 @@ using namespace q38bm;
 
 #include "ds41_attn.h"
 
-// D3-3 (c): one window-attention sub-block on synthetic weights. arg0: the misc block on DRAM channel 0 (8 KB: Ds41AttnDesc,
-// then q_norm / kv_norm weights, the 64 sinks, the position's cos / sin, eps; TT_DS41_ATT_MISC_*). The host wrote the normed
-// input (BF16 [5120]) into the root's X_ACT and the earlier latents into the ring. Results: y in the root's SUB_BUF
-// ([chip][80][16] FP32), the heads' outputs at TT_DS41_L1_ATT_HEADS_DBG_ADDR, this position's latent in the ring.
+// D3-3 (c, d): one layer's attention on synthetic weights. arg0: the misc block on DRAM channel 0 (16 KB: Ds41AttnDesc, then the
+// norm weights, the 64 sinks, the cos / sin tables, eps; TT_DS41_ATT_MISC_*). The host wrote the normed input (BF16 [5120]) into
+// the root's X_ACT and the earlier rows into the ring and caches. Results: y in the root's SUB_BUF ([chip][80][16] FP32), the heads'
+// outputs at TT_DS41_L1_ATT_HEADS_DBG_ADDR, the selection at TT_DS41_L1_ATT_TOPK_ADDR, the new rows in the ring and caches.
 [[gnu::noinline, gnu::optimize("Os")]] static void run_ds41_attn_win_test(const BmCmd &cmd, volatile BmStatus &st) {
     ++g_round;
     if (g_cfg.core_idx == 0u) {
-        noc_read_async(g_cfg.dram_coord[0], cmd.arg0, TT_DS41_L1_ATT_MISC_ADDR, 8192u, ID_SYNC);
+        noc_read_async(g_cfg.dram_coord[0], cmd.arg0, TT_DS41_L1_ATT_MISC_ADDR, 16384u, ID_SYNC);
         noc_wait_id(NOC0_BASE, ID_SYNC);
         mcast_all_src_dst(TT_BM_L1_X_ACT_ADDR, TT_BM_L1_X_ACT_ADDR, TT_DS41_DIM * 2u);
-        mcast_all_src_dst(TT_DS41_L1_ATT_MISC_ADDR, TT_DS41_L1_ATT_MISC_ADDR, 8192u);
+        mcast_all_src_dst(TT_DS41_L1_ATT_MISC_ADDR, TT_DS41_L1_ATT_MISC_ADDR, 16384u);
         round_release(g_round);
     } else {
         wait_round(g_round);
     }
     const Ds41AttnDesc desc = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
     const uint32_t t0 = wall_clock_lo();
-    ds41_attn_window(desc);
+    ds41_attn_layer(desc);
     if (g_cfg.core_idx == 0u) {
         st.total_cycles = wall_clock_lo() - t0;
     }
