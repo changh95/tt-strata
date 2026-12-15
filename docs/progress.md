@@ -1278,3 +1278,29 @@ Evidence: `<data>/probes/p1/ql/d2a/`, `<data>/ref/ds/d2b/`.
   - A mix gains nothing until the Tensix decode is 6-22x faster.
 - **Owner (2026-12-15): path A + CPU lane; BFP4 quality reported as measured.** D2 is done. Next: the D3 plan (single-user engine,
   plan mode).
+
+## 2026-12-16: Q-D D3-0 to D3-4 done; gate D3a PASS (the decode engine)
+
+Plan: `<data>/handoff/2026-12-15/ds-d3-plan.md` (owner-approved 2026-12-15: decode and prefill images; gates hard ≤ 15 against ds_ref
+with the device's weights, GSM8K-10 ≥ 9, repeat runs bit-identical). Details: docs/tt/deepseek-lab.md, sections D3-0 to D3a.
+Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<data>/ref/ds/d3judge/`.
+
+- **D3-0 (5d812e5e):** the design note (TP4 split per op, numerics, L1 / DRAM maps, the CPU lane, the Engram, the image budget).
+- **D3-1 (fa4167a7):** `tt/tools/ds41_plan.py` (the resident plan: Strata's profile's top 5,869 pairs, 129-176 a layer) and
+  ds_ref `--weights device --resident PLAN` (the judge: dense BFP8 by tt-lab's packer, the plan's experts BFP4, the rest the pack's
+  values).
+- **D3-2 (eebc5f13):** `tt/lab/convert/convert_ds41.py`: the 2.00 GGUF to `ds41-bfp4e-bfp8d.ttq` (125 GB, 1,045 records); the
+  check against ds_ref's device weights PASS (246 tensors equal).
+- **D3-3 (queue315-325):** every decode op on 4 chips, bit-exact against its host proxy and within about 1% of ds_ref's formulas in
+  double: matvec (446d2269), mHC (b54e9bd1), window attention (0f31be4b), compressed attention with the compressor and indexer
+  (9ff1cf8a), MoE (5faefd69), Engram and head (576f90fb).
+- **D3-4 (4b948340, f27646b8):** the decode engine end to end (`TT_DS41_OP_FORWARD`, the host engine, the CPU lane on the pack's
+  IQ codes, `tt-lab ds41-run`). queue326 stopped at open (the GGUF reader could not size I32 tensors; fixed in f27646b8).
+  queue327 smoke PASS: 'fact' 16 / 16 tokens equal ds_ref's greedy picks.
+- **Gate D3a: PASS** (queue328 + `handoff/2026-12-16/d3-judge.sh`):
+  - 13 streams (1,052 tokens) against the judge: **6 hard**, 10 near, 1,036 exact;
+  - GSM8K first 10: **10 / 10**;
+  - two runs bit-identical.
+  - Reported: decode **9.2-9.7 tok/s** at batch 1 (103-108 ms a token, 35-41 ms of it the CPU lane; the 2,119-token prompt 167-170
+    ms), with the prompt fed through decode; chips ≤ 71 C, AICLK 1,350 MHz.
+- Next: D3-5a (the cold experts in prefill: options and a choice for the owner), then the prefill image and gate D3b.

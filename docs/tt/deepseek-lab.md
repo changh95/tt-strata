@@ -1104,3 +1104,19 @@ trips; the CPU otherwise idle, Tctl up to 86.8 C):
 
 The gate's other part, hard ≤ 15 against ds_ref with the device's weights, is CPU work on run a's streams
 (`<data>/handoff/2026-12-16/d3-judge.sh`).
+
+### D3a: gate, the judge (2026-12-16) — **D3a PASS**
+
+`<data>/handoff/2026-12-16/d3-judge.sh`: ds_ref `--act-quant off --weights device --resident plan-5869` logits on run a's 13 streams
+(prompt + device tokens, 4,104 positions; 14.5 min on the CPU), `ds_compare.py check` (0.25 nat). Output `<data>/ref/ds/d3judge/`.
+
+| compared | exact | near (≤ 0.25 nat) | **hard** |
+| --- | --- | --- | --- |
+| 1,052 | 1,036 | 10 | **6** (gate ≤ 15) |
+
+- The hard tokens: 'prose' new token 1 (0.35 nat), 'multilingual' 22 (0.30), 'fact' 31 (1.21), 'document' 64 (0.36), 'story' 65
+  (0.46); after its first, 'document' has one more at 67 (0.51). All but 'fact' are within 0.26 nat of the line.
+- D2-b put BFP4 experts alone at 34 hard per 1,055 tokens against the pack's values; this judge uses the same weights as the device,
+  so what is left is the activation precision (BF16 activations, HiFi2 / LoFi matvecs) and the order of sums.
+
+**Gate D3a (owner-approved: hard ≤ 15, GSM8K-10 ≥ 9, repeat runs bit-identical): PASS** — 6 hard, 10 / 10, bit-identical.
