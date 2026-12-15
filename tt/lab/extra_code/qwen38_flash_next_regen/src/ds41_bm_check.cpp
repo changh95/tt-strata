@@ -348,13 +348,16 @@ bool check_mhc(q38bm_rt::Qwen38BmRuntime &rt) {
         for (uint32_t d = 0; d < D; ++d) {
             const double xv = dx[d] * rx * w[d];
             err_x = std::max(err_x, std::fabs(double(q38_bf16_to_f32(want_xn[d])) - xv) / (std::fabs(xv) + 1e-30));
-            for (uint32_t k = 0; k < 4u; ++k) {
-                double a = dpost[k] * y[d];
-                for (uint32_t j = 0; j < 4u; ++j) a += dc[j * 4 + k] * h[size_t(j) * D + d];
-                err_h = std::max(err_h, std::fabs(want_h[size_t(k) * D + d] - a) / (std::fabs(a) + 1e-3 * tc.h_scale));
+            for (uint32_t k = 0; k < 4u; ++k) {                                // error relative to the terms' magnitude (they cancel)
+                double a = dpost[k] * y[d], mag = std::fabs(dpost[k] * y[d]);
+                for (uint32_t j = 0; j < 4u; ++j) {
+                    a += dc[j * 4 + k] * h[size_t(j) * D + d];
+                    mag += std::fabs(dc[j * 4 + k] * h[size_t(j) * D + d]);
+                }
+                err_h = std::max(err_h, std::fabs(want_h[size_t(k) * D + d] - a) / (mag + 1e-30));
             }
         }
-        const bool meaning_ok = err_p < 2e-4 && err_x < 1.0 / 128.0 && err_h < 2e-4;
+        const bool meaning_ok = err_p < 1e-4 && err_x < 1.0 / 128.0 && err_h < 1e-5;   // fp32 rounding; BF16 x_n: half an ulp
 
         uint32_t diffs = 0u, max_cyc = 0u;
         for (size_t c = 0; c < rt.num_chips(); ++c) {
