@@ -800,3 +800,41 @@ R (rows) stays a parameter as in batch_mtp. D3 runs R = 1. D4 (users) and D5 (DS
 - Primitives must be bit-exact; composites rel_rms < 5e-3, as in Qwen.
 - The ds_ref dumps (`<data>/ref/ds/d3ref/dump2-dev.pt`: residual streams and routing of the first 16 positions of 2 prompts, device
   weights) are the end-to-end targets for D3-4's per-layer check.
+
+### D3-3a: the DeepSeek decode image on the chips; matvec (queue315, 2026-12-15)
+
+**What was run.**
+- Code: 1f97e75a.
+- The image: `brisc_ds41_bm` (`src/brisc_ds41_bm.cpp`).
+  - It uses batch_mtp's `brisc_main` and generic firmware headers: rounds, ERISC ring, MVMUL, SFPU.
+  - Its own helper L1 (`ds41_bm_fw.h`) has 2 x 160 KB staging slots.
+  - Size: 5.2 KB; the test image (`TT_DS41_TEST=1`) is 9.1 KB, of a 160 KB cap.
+- Every Qwen image builds byte-identical (batch_mtp 936e4e38; prefill, decode, TRISC pf, switch stub and ERISC the same as before).
+- `tt-lab ds41-bm-check --only ping|mvmul` ran from build `qld3a-1f97e75a` under `probes/p1/ql/d3a/` (gate md5 e0052a74).
+
+**Result.**
+- `VERDICT D3-3a: PASS`.
+- AER and IOMMU were clean; the chips stayed at 47 C.
+
+| shape (DeepSeek use) | format | strip bytes | bit diffs (4 chips) | latency (16-32 strips, R 1) |
+| --- | --- | ---: | ---: | ---: |
+| K 512 (indexer wk) | BF16 | 16,384 | 0 | 5.1 us |
+| K 1280 (wq_b / indexer wq_b) | BFP8 HiFi2 / BF16 | 21,760 / 40,960 | 0 / 0 | 6.3 / 6.3 us |
+| K 2304 (expert down / shared down) | BFP4 / BFP8 | 20,736 / 39,168 | 0 / 0 | 5.9 / 6.7 us |
+| K 4096 (wo_a) | BFP8 | 69,632 | 0 | 8.6 us |
+| K 5120 (w1 / w3; wq_a; router) | BFP4 / BFP8 HiFi2 and LoFi / BF16 | 46,080 / 87,040 / 163,840 | 0 / 0 / 0 | 8.0 / 9.7, 7.9 / 12.5 us |
+| K 6144 (Engram wkv) | BFP8 | 104,448 | 0 | 10.8 us |
+| K 8192 (wo_b) | BFP8 | 139,264 | 0 | 12.9 us |
+| R 4: wo_b, w1, router | BFP8 / BFP4 / BF16 | | 0 / 0 / 0 | 11.4 / 6.8 / 8.6 us |
+
+**Per-chip strip counts (timing only, R 1, at the 1,350 MHz clock).**
+
+| matrix | strips | time | rate |
+| --- | ---: | ---: | ---: |
+| wo_b | 80 | 30 us | 367 GB/s |
+| wq_b | 512 | 27 us | 412 GB/s |
+| w1 | 36 | 8.8 us | |
+| router | 24 | 15.3 us | |
+| head | 2,020 | 373 us | 471 GB/s |
+
+The head stream is DRAM-bound at D2-a's measured rate.
