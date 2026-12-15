@@ -868,3 +868,43 @@ The head stream is DRAM-bound at D2-a's measured rate.
 - A sub-block takes 156 us: scalar FP32 on the owners plus three rounds.
 - With 80 sub-blocks a token, that is 12.5 ms a token, half of the decode estimate.
 - The SFPU (32 lanes) and fewer rounds should cut it several-fold; not done in D3.
+
+### D3-3c: window attention on the device (queue318-320, 2026-12-15)
+
+**Design** (`src/ds41_attn.h`, `src/ds41_attn_math.h`). One sub-block goes from the normed input to its output y in 8 steps:
+1. wq_a (20 strips a chip) and wkv (8) in one pass, gathered across chips (P2P, 1,792 B a chip).
+2. The root computes:
+   - q_norm, as BF16 for wq_b;
+   - kv_norm and RoPE on the last 64 values, giving this position's latent (BF16), which it writes into the layer's ring
+     (slot = position mod 128; slot s on DRAM channel s & 7).
+3. wq_b for the chip's 16 heads (512 strips), multicast.
+4. Each head gets 7 helpers. Each helper:
+   - applies RoPE to its q;
+   - reads its share of the window's latent rows (`window_indices` order);
+   - computes a flash partial (m, l, o), padded to 2,112 B.
+5. One merger a head combines the 7 partials with the head's sink, applies the inverse RoPE, and writes BF16.
+6. wo_a, two local groups (128 strips), gathered across chips (ERISC ring, 8 KB a chip).
+7. Every helper converts the gathered 8,192 values to BF16 itself.
+8. wo_b (80 strips), gathered: y.
+
+**Check** (`ds41-bm-check --only attn`).
+- Synthetic weights in the converter's formats (BFP8 HiFi2), 64 sinks, a 300-position RoPE table and earlier latents in the ring.
+- Positions 0 (1 row), 9 (10 rows) and 300 (128 rows, the ring wrapped).
+
+**Runs.**
+- queue318: tt-lab's open found no Ethernet ring 60 s after `tt-smi -r`, before any device op. This is the second time this has
+  happened (queue292). Take 2 waits 180 s (one more reset and 300 s if needed).
+- queue319: the ring came up, but heads and y were wrong at every position. The 2,056-byte partials put odd helpers' NOC writes
+  and the mergers' reads off 16-byte alignment. dba2c449 pads them to 2,112 B.
+- queue320 (`probes/p1/ql/d3c3/`; its header comment still names 65ca4411, the binary is dba2c449's): `VERDICT D3-3c: PASS`.
+  - **0 bit differences on all 4 chips** in this position's latent, the 16 heads' outputs and y, against the host proxy
+    (`qwen38_proxy.h` matvecs + `ds41_attn_math.h`).
+  - **Against ds_ref's formulas in double on the unquantized weights:** heads 0.4-0.6% and y 1.1-1.2% (rel L2). The BFP8 weights
+    and BF16 activations make that difference.
+  - mHC again: PASS, unchanged.
+
+**Speed (a D5 item).**
+- A sub-block takes 404 us at 1 row and 652 us at 128 rows: 4 cross-chip gathers, 4 local rounds, scalar attention and
+  root-side norms.
+- At 40 layers that is 16-26 ms a token before the compressed rows. With mHC's 12.5 ms, these scalar paths are now the largest
+  decode cost; the FPU / SFPU versions come after correctness.
