@@ -16,6 +16,7 @@
 #define TT_DS41_OP_MHC_TEST 0x42u                     // one mHC sub-block: mixes, Sinkhorn, normed pre-mix, post (D3-3 b)
 #define TT_DS41_OP_ATTN_WIN_TEST 0x43u                // one attention sub-block from the normed input to its output (D3-3 c, d)
 #define TT_DS41_OP_MOE_TEST 0x44u                     // one MoE sub-block from the normed input to its output (D3-3 e)
+#define TT_DS41_OP_TAIL_TEST 0x45u                    // the Engram add (arg1 0) or the final collapse + head + argmax (arg1 1) (D3-3 f, g)
 
 // Helpers' private map (never multicast; leads keep batch_mtp's lead map).
 #define TT_DS41_L1_W_STAGE_ADDR 0x0CD000u             // 320 KB: 2 x 160 KB double-buffered weight staging
@@ -34,6 +35,7 @@
 #define TT_DS41_L1_MHC_XN_ADDR 0x133780u                        // 128 B: normed x [64] BF16
 #define TT_DS41_L1_MHC_PRE_ADDR 0x133800u                       // 16 B: the pre-mix the owner applies next (persistent)
 #define TT_DS41_L1_MHC_MISC_ADDR 0x133840u                      // 192 B: root's copy of base[24], scale[3], eps, hc_eps
+#define TT_DS41_L1_ENG_QK_ADDR 0x133A00u                        // 1 KB: the owner's Engram q * k weights [4][64] F32
 #define TT_DS41_L1_MHC_END 0x134000u
 // Window attention (ds41_attn.h), helpers' private buffers inside the general scratch (after the 8 x 64 B matvec outputs).
 #define TT_DS41_L1_ATT_KV_ADDR 0x11E000u                        // 32 KB: up to 32 latent rows [32][512] BF16
@@ -49,6 +51,8 @@
 #define TT_DS41_L1_MOE_PICKS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x5A000u)       // every core: this token's routed experts (Ds41MoePicks)
 #define TT_DS41_L1_MOE_H_AG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x20000u)        // every core: the 7 experts' SwiGLU outputs, gathered [4][8 KB]
 #define TT_DS41_L1_ATT_MISC_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x5C000u)        // every core: the layer's desc + norms + sinks + RoPE (16 KB)
+#define TT_DS41_L1_HEAD_LOGITS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x10000u)     // root: this chip's 32,320 logits (129,280 B)
+#define TT_DS41_L1_HEAD_AG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x8000u)          // every root: each chip's (logit, token) in 64 B
 #define TT_DS41_L1_ATT_IXQ_AG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x8000u)       // every core: the indexer's q, gathered [4][64][16] FP32
 #define TT_DS41_L1_ATT_PAIRS_AG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0xC000u)     // every core: each chip's top-512 (score, row), gathered
 // The root's private scratch (lead 0's L1 above batch_mtp's P2P receive banks; no multicast lands here).
@@ -68,7 +72,8 @@
 static_assert(TT_DS41_L1_W_STAGE_ADDR == TT_BM_L1_W_STAGE_ADDR);
 static_assert(TT_DS41_L1_GEN_SCRATCH_ADDR + 0x10000u == TT_DS41_L1_MHC_FN_ADDR);
 static_assert(TT_DS41_L1_MHC_FN_ADDR + 24u * 1024u == TT_DS41_L1_MHC_H_ADDR);
-static_assert(TT_DS41_L1_MHC_MISC_ADDR + 192u <= TT_DS41_L1_MHC_END && TT_DS41_L1_MHC_END <= TT_DS41_L1_SCRATCH_END);
+static_assert(TT_DS41_L1_MHC_MISC_ADDR + 192u <= TT_DS41_L1_ENG_QK_ADDR && TT_DS41_L1_ENG_QK_ADDR + 1024u <= TT_DS41_L1_MHC_END);
+static_assert(TT_DS41_L1_MHC_END <= TT_DS41_L1_SCRATCH_END);
 static_assert(TT_DS41_L1_MHC_PARTS_ADDR + 80u * 128u <= TT_DS41_L1_MHC_PARAMS_ADDR);
 static_assert(TT_DS41_L1_GEN_SCRATCH_ADDR + 8u * 64u <= TT_DS41_L1_ATT_KV_ADDR && TT_DS41_L1_ATT_END <= TT_DS41_L1_MHC_FN_ADDR);
 static_assert(TT_DS41_L1_ATT_ROOT_PARTS_ADDR + 112u * 2112u <= TT_DS41_L1_ATT_HEADS_DBG_ADDR);
@@ -79,6 +84,7 @@ static_assert(TT_DS41_L1_ATT_HEADS_DBG_ADDR + 16384u <= TT_DS41_L1_ATT_MISC_ADDR
 static_assert(TT_DS41_L1_ATT_MISC_ADDR + 16384u <= TT_DS41_L1_MHC_PARTS_ADDR);
 static_assert(TT_DS41_L1_ATT_HEADS_DBG_ADDR + 16384u <= TT_DS41_L1_ATT_TOPK_ADDR && TT_DS41_L1_ATT_TOPK_ADDR + 2112u <= TT_DS41_L1_ATT_MISC_ADDR);
 static_assert(TT_DS41_L1_ATT_IXQ_AG_ADDR + 4u * 4096u <= TT_DS41_L1_ATT_PAIRS_AG_ADDR);
+static_assert(TT_DS41_L1_HEAD_LOGITS_ADDR + 2020u * 64u <= TT_DS41_L1_MOE_H_AG_ADDR + 0x20000u && TT_DS41_L1_HEAD_LOGITS_ADDR + 2020u * 64u <= TT_DS41_L1_ATT_HEADS_DBG_ADDR);
 static_assert(TT_DS41_L1_ATT_TOPK_ADDR + 2112u <= TT_DS41_L1_MOE_PICKS_ADDR && TT_DS41_L1_MOE_PICKS_ADDR + 256u <= TT_DS41_L1_ATT_MISC_ADDR);
 static_assert(TT_DS41_L1_MOE_H_AG_ADDR + 4u * 8192u <= TT_DS41_L1_ATT_HEADS_DBG_ADDR);
 static_assert(TT_DS41_L1_ATT_PAIRS_AG_ADDR + 4u * 4096u <= TT_DS41_L1_ATT_ROOT_PARTS_ADDR);

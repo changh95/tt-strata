@@ -266,6 +266,66 @@ using namespace q38bm;
         st.total_cycles = wall_clock_lo() - t0;
     }
 }
+
+#include "ds41_tail.h"
+
+// D3-3 (f, g): arg0 the misc block (Ds41TailDesc) on channel 0; arg1 0 = the Engram add (X_ACT = the gathered rows, BF16 [6144]),
+// 1 = the collapse + head; arg2 a channel-0 block [h 4 x 5120 F32][pre 4 F32] the owners start from. Results: Engram: the owners'
+// new h at the root's SUB_BUF + 0x20000 ([4][5120] F32) and the gates at TT_DS41_L1_MHC_PSRC_ADDR; head: this chip's logits at
+// TT_DS41_L1_HEAD_LOGITS_ADDR and the token / logit in the status.
+[[gnu::noinline, gnu::optimize("Os")]] static void run_ds41_tail_test(const BmCmd &cmd, volatile BmStatus &st) {
+    const bool owner = ds41_mhc_is_owner();
+    const uint32_t o = g_cfg.helper_idx;
+    ++g_round;
+    if (g_cfg.core_idx == 0u) {
+        noc_read_async(g_cfg.dram_coord[0], cmd.arg0, TT_DS41_L1_ATT_MISC_ADDR, 64u, ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        mcast_all_src_dst(TT_BM_L1_X_ACT_ADDR, TT_BM_L1_X_ACT_ADDR, TT_DS41_ENGRAM_IN * 2u);
+        mcast_all_src_dst(TT_DS41_L1_ATT_MISC_ADDR, TT_DS41_L1_ATT_MISC_ADDR, 64u);
+        round_release(g_round);
+    } else {
+        if (owner) {
+            for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
+                noc_read_async(g_cfg.dram_coord[0], cmd.arg2 + (j * TT_DS41_DIM + o * TT_DS41_MHC_DIMS) * 4u,
+                               TT_DS41_L1_MHC_H_ADDR + j * 256u, 256u, ID_SYNC);
+            }
+            noc_read_async(g_cfg.dram_coord[0], cmd.arg2 + TT_DS41_HC * TT_DS41_DIM * 4u, TT_DS41_L1_MHC_PRE_ADDR, 16u, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+        }
+        wait_round(g_round);
+    }
+    const Ds41TailDesc desc = *(const Ds41TailDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+    const uint32_t t0 = wall_clock_lo();
+    if (cmd.arg1 == 0u) {
+        ds41_engram(desc);
+        ++g_round;
+        const uint32_t seq = g_round;
+        if (owner) {
+            for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
+                noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + 0x20000u + (j * TT_DS41_DIM + o * TT_DS41_MHC_DIMS) * 4u,
+                                TT_DS41_L1_MHC_H_ADDR + j * 256u, 256u, ID_SYNC);
+            }
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            round_contribute(0u, 0u, 0u, o, seq);
+            wait_round(seq);
+        } else if (g_cfg.core_idx == 0u) {
+            round_collect(TT_DS41_MHC_OWNERS, seq);
+            round_release(seq);
+        } else {
+            wait_round(seq);
+        }
+    } else {
+        float best = 0.0f;
+        const uint32_t tok = ds41_head(desc, best);
+        if (g_cfg.core_idx == 0u) {
+            st.top1_tok[0] = int32_t(tok);
+            st.top1_logit[0] = best;
+        }
+    }
+    if (g_cfg.core_idx == 0u) {
+        st.total_cycles = wall_clock_lo() - t0;
+    }
+}
 #endif
 
 [[gnu::optimize("Os")]] static void ds41_dispatch_cmd(const BmCmd &cmd, volatile BmStatus &st) {
@@ -305,6 +365,9 @@ using namespace q38bm;
     }
     else if (cmd.op == TT_DS41_OP_MOE_TEST) {
         run_ds41_moe_test(cmd, st);
+    }
+    else if (cmd.op == TT_DS41_OP_TAIL_TEST) {
+        run_ds41_tail_test(cmd, st);
     }
 #endif
     if (g_trace_on) {

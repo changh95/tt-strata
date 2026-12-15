@@ -170,3 +170,94 @@ static inline void ds41_mhc_owner_post(float *h, const float *y, const Ds41MhcPa
         }
     }
 }
+
+// Engram (model.py Engram.forward after wkv; ds_ref.engram_gate) on the owners: for copy j, sum h_j^2, sum key_j^2 and
+// sum (h_j * qk_j) * key_j over the owner's 64 dims (d ascending) -> part[3 j .. 3 j + 2]; part[12..] = 0.
+static inline void ds41_engram_owner_partials(const float *h, const float *key, const float *qk, float *part) {
+    for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
+        const float *hj = h + j * TT_DS41_MHC_DIMS, *kj = key + j * TT_DS41_MHC_DIMS, *qj = qk + j * TT_DS41_MHC_DIMS;
+        float sh = 0.0f, sk = 0.0f, dt = 0.0f;
+        for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
+            sh = sh + hj[d] * hj[d];
+            sk = sk + kj[d] * kj[d];
+            dt = dt + (hj[d] * qj[d]) * kj[d];
+        }
+        part[3u * j] = sh;
+        part[3u * j + 1u] = sk;
+        part[3u * j + 2u] = dt;
+    }
+    for (uint32_t i = 3u * TT_DS41_HC; i < TT_DS41_MHC_PART_FLOATS; ++i) {
+        part[i] = 0.0f;
+    }
+}
+
+// Root: the 4 gates from the owners' partials (owner order): rstd = rsqrt(mean h^2 + eps) rsqrt(mean key^2 + eps),
+// dot = sum * rstd * 5120^-0.5, gate = sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot)).
+static inline void ds41_engram_gates(const float *parts, uint32_t n_owners, float eps, float *gate) {
+    float sum[3u * TT_DS41_HC];
+    for (uint32_t i = 0u; i < 3u * TT_DS41_HC; ++i) {
+        sum[i] = parts[i];
+    }
+    for (uint32_t o = 1u; o < n_owners; ++o) {
+        for (uint32_t i = 0u; i < 3u * TT_DS41_HC; ++i) {
+            sum[i] = sum[i] + parts[o * TT_DS41_MHC_PART_FLOATS + i];
+        }
+    }
+    constexpr float inv_dim = 1.0f / float(TT_DS41_DIM);
+    constexpr float inv_sqrt_dim = 0.013975424859373685f;              // 5120 ^ -0.5
+    for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
+        const float rstd = q38_rsqrtf(sum[3u * j] * inv_dim + eps) * q38_rsqrtf(sum[3u * j + 1u] * inv_dim + eps);
+        const float dot = sum[3u * j + 2u] * rstd * inv_sqrt_dim;
+        const float a = q38_fabsf(dot);
+        const float r = q38_sqrtf(a > 1e-6f ? a : 1e-6f);
+        gate[j] = q38_sigmoid(dot < 0.0f ? -r : r);
+    }
+}
+
+// Owner: h_j += gate_j * value (its 64 dims).
+static inline void ds41_engram_owner_add(float *h, const float *value, const float *gate) {
+    for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
+        for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
+            h[j * TT_DS41_MHC_DIMS + d] = h[j * TT_DS41_MHC_DIMS + d] + gate[j] * value[d];
+        }
+    }
+}
+
+// Owner, the final collapse (model.py:1271, ds_ref: hc_pre with the last FFN's pre-mix): x = sum_j pre_j h_j and its sum of squares
+// in part[0] (part[1..] = 0).
+static inline void ds41_collapse_owner(const float *h, const float *pre, float *x, float *part) {
+    float sx = 0.0f;
+    for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
+        float a = pre[0] * h[d];
+        for (uint32_t j = 1u; j < TT_DS41_HC; ++j) {
+            a = a + pre[j] * h[j * TT_DS41_MHC_DIMS + d];
+        }
+        x[d] = a;
+        sx = sx + a * a;
+    }
+    part[0] = sx;
+    for (uint32_t i = 1u; i < TT_DS41_MHC_PART_FLOATS; ++i) {
+        part[i] = 0.0f;
+    }
+}
+
+static inline float ds41_collapse_scale(const float *parts, uint32_t n_owners, float eps) {
+    float s = parts[0];
+    for (uint32_t o = 1u; o < n_owners; ++o) {
+        s = s + parts[o * TT_DS41_MHC_PART_FLOATS];
+    }
+    return q38_rsqrtf(s * (1.0f / float(TT_DS41_DIM)) + eps);
+}
+
+// The greedy token: the first index of the largest logit (torch.argmax), v[0 .. n).
+static inline uint32_t ds41_argmax(const float *v, uint32_t n, float &best) {
+    uint32_t bi = 0u;
+    best = v[0];
+    for (uint32_t i = 1u; i < n; ++i) {
+        if (v[i] > best) {
+            best = v[i];
+            bi = i;
+        }
+    }
+    return bi;
+}

@@ -1,4 +1,4 @@
-// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|mhc|attn|moe]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
+// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|mhc|attn|moe|tail]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
 // on the chips, each op against its host proxy (docs/tt/deepseek-lab.md "D3-0", D3-3). The image is booted with batch_mtp's runtime
 // (Qwen38BmRuntime: same config, command block and status); qwen38_proxy.h is the bit-exact model of the Tensix MVMUL.
 //   mvmul (D3-3 a): DeepSeek's matvec shapes through the 160 KB staging slots: K 512 (indexer wk), 1280 (wq_b, indexer wq_b),
@@ -12,6 +12,8 @@
 //   the sink and the inverse RoPE, wo_a, wo_b) at positions 0, 9 and 300 (the ring wrapped): this position's latent, the 16 heads'
 //   outputs a chip and y bit-equal to the host proxy (qwen38_proxy.h matvecs + ds41_attn_math.h), and close to ds_ref's formulas in
 //   double on the unquantized weights (the BFP8 weights and BF16 activations are the difference).
+//   engram / head (D3-3f, g): the Engram add (wkv gathered, owner partials, root gates) and the final collapse + head + greedy
+//   token, bit-equal to the proxy and close to ds_ref's formulas in double on the decoded weights.
 //   moe (D3-3e): one MoE sub-block (the router, 8 resident BFP4 experts in slots, the shared expert, the SwiGLU clamps): the picks
 //   and y bit-equal to the proxy; against ds_ref's MoE in double on the decoded device weights; a case with a non-resident pick.
 #include "ds41_bm_check.h"
@@ -1210,6 +1212,210 @@ bool check_moe(q38bm_rt::Qwen38BmRuntime &rt) {
     return all_ok;
 }
 
+// The owners' state block for the tail tests: [h 4 x 5120 F32][pre 4 F32] on channel 0.
+uint32_t upload_state_block(q38bm_rt::Qwen38BmRuntime &rt, const std::vector<float> &h, const float *pre) {
+    const uint32_t d = rt.alloc_dram_all_ch(TT_DS41_HC * kD * 4u + 64u);
+    std::vector<float> blk(size_t(TT_DS41_HC) * kD + 16u, 0.0f);
+    std::memcpy(blk.data(), h.data(), h.size() * 4u);
+    std::memcpy(blk.data() + size_t(TT_DS41_HC) * kD, pre, 16u);
+    for (size_t c = 0; c < rt.num_chips(); ++c) rt.session().write_dram(c, 0u, d, blk.data(), blk.size() * 4u);
+    return d;
+}
+
+bool check_engram(q38bm_rt::Qwen38BmRuntime &rt) {
+    constexpr uint32_t KIN = TT_DS41_ENGRAM_IN, KOUT = TT_DS41_ENGRAM_OUT, NS = KOUT / kNC / 16u;   // 6144, 25600, 400
+    Lcg rng;
+    std::vector<float> wkv(size_t(KOUT) * KIN), qk(size_t(TT_DS41_HC) * kD), h(size_t(TT_DS41_HC) * kD);
+    for (float &v : wkv) v = rng.next_f32() * 2.0f / std::sqrt(float(KIN));
+    for (float &v : qk) v = rng.next_f32() * 4.0f;
+    for (float &v : h) v = rng.next_f32() * 2.0f;
+    const float pre[4] = {1.0f, 0.0f, 0.0f, 0.0f}, eps = 1e-20f;
+    const uint32_t sb = q38bm_rt::align64(KIN * 17u);
+    const uint32_t dW = rt.alloc_dram_all_ch(((NS + 7u) / 8u) * sb), dQk = rt.alloc_dram_all_ch(TT_DS41_HC * kD * 4u),
+                   dMisc = rt.alloc_dram_all_ch(64u);
+    std::vector<uint8_t> sW[kNC];
+    for (uint32_t c = 0; c < kNC; ++c) {
+        sW[c] = pack_rows(wkv, KIN, c * NS * 16u, NS, TT_Q38_WFMT_BFP8);
+        upload_strips(rt, c, dW, sW[c], NS, KIN * 17u, sb);
+    }
+    for (size_t c = 0; c < kNC; ++c) rt.session().write_dram(c, 0u, dQk, qk.data(), qk.size() * 4u);
+    const uint32_t dState = upload_state_block(rt, h, pre);
+    const uint32_t desc[7] = {dW, sb, dQk, 0u, 0u, 0u, 0u};
+    std::vector<uint32_t> misc(16u, 0u);
+    std::memcpy(misc.data(), desc, sizeof(desc));
+    std::memcpy(misc.data() + 6, &eps, 4u);
+    std::vector<uint16_t> e(KIN);
+    for (uint16_t &v : e) v = q38_f32_to_bf16(rng.next_f32() * 2.0f);
+    for (size_t c = 0; c < kNC; ++c) {
+        rt.session().write_dram(c, 0u, dMisc, misc.data(), 64u);
+        rt.session().write_root_l1(c, TT_BM_L1_X_ACT_ADDR, e.data(), KIN * 2u);
+    }
+    BmCmd cmd{};
+    cmd.op = TT_DS41_OP_TAIL_TEST;
+    cmd.rows = 1u;
+    cmd.arg0 = dMisc;
+    cmd.arg1 = 0u;
+    cmd.arg2 = dState;
+    std::vector<BmStatus> sts;
+    rt.run_cmd(cmd, sts, 60.0);
+    // the proxy
+    std::vector<float> kv(KOUT);
+    for (uint32_t c = 0; c < kNC; ++c) proxy_mv(sW[c], 0u, KIN, NS, TT_Q38_WFMT_BFP8, e.data(), kv.data() + size_t(c) * NS * 16u);
+    constexpr uint32_t NO = TT_DS41_MHC_OWNERS, ND = TT_DS41_MHC_DIMS;
+    std::vector<float> parts(size_t(NO) * TT_DS41_MHC_PART_FLOATS), hown(size_t(NO) * TT_DS41_HC * ND), want_h(h.size());
+    for (uint32_t o = 0; o < NO; ++o) {
+        std::vector<float> key(TT_DS41_HC * ND), q(TT_DS41_HC * ND);
+        for (uint32_t j = 0; j < TT_DS41_HC; ++j)
+            for (uint32_t d = 0; d < ND; ++d) {
+                hown[(size_t(o) * TT_DS41_HC + j) * ND + d] = h[size_t(j) * kD + o * ND + d];
+                key[j * ND + d] = kv[size_t(j) * kD + o * ND + d];
+                q[j * ND + d] = qk[size_t(j) * kD + o * ND + d];
+            }
+        ds41_engram_owner_partials(hown.data() + size_t(o) * TT_DS41_HC * ND, key.data(), q.data(), parts.data() + size_t(o) * TT_DS41_MHC_PART_FLOATS);
+    }
+    float gate[4];
+    ds41_engram_gates(parts.data(), NO, eps, gate);
+    for (uint32_t o = 0; o < NO; ++o) {
+        ds41_engram_owner_add(hown.data() + size_t(o) * TT_DS41_HC * ND, kv.data() + size_t(TT_DS41_HC) * kD + o * ND, gate);
+        for (uint32_t j = 0; j < TT_DS41_HC; ++j)
+            for (uint32_t d = 0; d < ND; ++d) want_h[size_t(j) * kD + o * ND + d] = hown[(size_t(o) * TT_DS41_HC + j) * ND + d];
+    }
+    // the meaning: ds_ref.engram_gate in double on the decoded wkv
+    std::vector<double> kvd(KOUT);
+    for (uint32_t c = 0; c < kNC; ++c) {
+        std::vector<float> m(size_t(16u) * KIN);
+        for (uint32_t s2 = 0; s2 < NS; ++s2) {
+            decode_strip(sW[c].data() + size_t(s2) * KIN * 17u, KIN, TT_Q38_WFMT_BFP8, m.data());
+            for (uint32_t r = 0; r < 16u; ++r) {
+                double a = 0.0;
+                for (uint32_t i = 0; i < KIN; ++i) a += double(m[size_t(r) * KIN + i]) * q38_bf16_to_f32(e[i]);
+                kvd[size_t(c) * NS * 16u + s2 * 16u + r] = a;
+            }
+        }
+    }
+    double gd[4], err_g = 0.0;
+    for (uint32_t j = 0; j < 4u; ++j) {
+        double sh = 0, sk = 0, dt = 0;
+        for (uint32_t d = 0; d < kD; ++d) {
+            const double hv = h[size_t(j) * kD + d], kvv = kvd[size_t(j) * kD + d];
+            sh += hv * hv; sk += kvv * kvv; dt += hv * qk[size_t(j) * kD + d] * kvv;
+        }
+        const double dot = dt / std::sqrt(sh / kD + eps) / std::sqrt(sk / kD + eps) / std::sqrt(double(kD));
+        gd[j] = 1.0 / (1.0 + std::exp(-std::copysign(std::sqrt(std::max(std::fabs(dot), 1e-6)), dot)));
+        err_g = std::max(err_g, std::fabs(gate[j] - gd[j]) / gd[j]);
+    }
+    double num = 0.0, den = 0.0;
+    for (uint32_t j = 0; j < 4u; ++j)
+        for (uint32_t d = 0; d < kD; ++d) {
+            const double add = gd[j] * kvd[size_t(TT_DS41_HC) * kD + d];
+            const double w = h[size_t(j) * kD + d] + add;
+            num += (want_h[size_t(j) * kD + d] - w) * (want_h[size_t(j) * kD + d] - w);
+            den += add * add;
+        }
+    const double err_add = std::sqrt(num / den);
+    uint32_t d_h = 0, d_g = 0, max_cyc = 0;
+    for (size_t c = 0; c < kNC; ++c) {
+        std::vector<float> got(h.size());
+        float gg[4];
+        rt.session().read_root_l1(c, TT_BM_L1_SUB_BUF_ADDR + 0x20000u, got.data(), got.size() * 4u);
+        rt.session().read_root_l1(c, TT_DS41_L1_MHC_PSRC_ADDR, gg, 16u);
+        for (size_t i = 0; i < got.size(); ++i) d_h += std::bit_cast<uint32_t>(got[i]) != std::bit_cast<uint32_t>(want_h[i]);
+        for (uint32_t j = 0; j < 4u; ++j) d_g += std::bit_cast<uint32_t>(gg[j]) != std::bit_cast<uint32_t>(gate[j]);
+        max_cyc = std::max(max_cyc, sts[c].total_cycles);
+    }
+    const bool ok = d_h == 0u && d_g == 0u && err_g < 1e-4 && err_add < 1e-4;
+    std::printf("  [ds41-engram] %s  bit_diffs state %u gates %u (4 chips)  vs ds_ref (double, decoded wkv): gates %.2e added %.2e  "
+                "lat=%.1f us\n", ok ? "PASS" : "FAIL", d_h, d_g, err_g, err_add, double(max_cyc) / 1350.0);
+    return ok;
+}
+
+bool check_head(q38bm_rt::Qwen38BmRuntime &rt) {
+    constexpr uint32_t V = TT_DS41_VOCAB, VC = TT_DS41_VOCAB_CHIP, NS = VC / 16u;
+    Lcg rng;
+    std::vector<float> head(size_t(V) * kD), onorm(kD), h(size_t(TT_DS41_HC) * kD);
+    for (float &v : head) v = rng.next_f32() * 2.0f / std::sqrt(float(kD));
+    for (float &v : onorm) v = 1.0f + rng.next_f32();
+    for (float &v : h) v = rng.next_f32() * 3.0f;
+    const float pre[4] = {0.4f, 0.3f, 0.2f, 0.6f}, eps = 1e-20f;
+    const uint32_t sb = q38bm_rt::align64(kD * 17u);
+    const uint32_t dH = rt.alloc_dram_all_ch(((NS + 7u) / 8u) * sb), dN = rt.alloc_dram_all_ch(kD * 4u), dMisc = rt.alloc_dram_all_ch(64u);
+    std::vector<uint8_t> sH[kNC];
+    for (uint32_t c = 0; c < kNC; ++c) {
+        sH[c] = pack_rows(head, kD, c * VC, NS, TT_Q38_WFMT_BFP8);
+        upload_strips(rt, c, dH, sH[c], NS, kD * 17u, sb);
+    }
+    for (size_t c = 0; c < kNC; ++c) rt.session().write_dram(c, 0u, dN, onorm.data(), kD * 4u);
+    const uint32_t dState = upload_state_block(rt, h, pre);
+    const uint32_t desc[6] = {0u, 0u, 0u, dH, sb, dN};
+    std::vector<uint32_t> misc(16u, 0u);
+    std::memcpy(misc.data(), desc, sizeof(desc));
+    std::memcpy(misc.data() + 6, &eps, 4u);
+    for (size_t c = 0; c < kNC; ++c) rt.session().write_dram(c, 0u, dMisc, misc.data(), 64u);
+    BmCmd cmd{};
+    cmd.op = TT_DS41_OP_TAIL_TEST;
+    cmd.rows = 1u;
+    cmd.arg0 = dMisc;
+    cmd.arg1 = 1u;
+    cmd.arg2 = dState;
+    std::vector<BmStatus> sts;
+    rt.run_cmd(cmd, sts, 60.0);
+    // the proxy
+    constexpr uint32_t NO = TT_DS41_MHC_OWNERS, ND = TT_DS41_MHC_DIMS;
+    std::vector<float> parts(size_t(NO) * TT_DS41_MHC_PART_FLOATS), xs(size_t(NO) * ND);
+    for (uint32_t o = 0; o < NO; ++o) {
+        std::vector<float> hown(TT_DS41_HC * ND);
+        for (uint32_t j = 0; j < TT_DS41_HC; ++j)
+            for (uint32_t d = 0; d < ND; ++d) hown[j * ND + d] = h[size_t(j) * kD + o * ND + d];
+        ds41_collapse_owner(hown.data(), pre, xs.data() + size_t(o) * ND, parts.data() + size_t(o) * TT_DS41_MHC_PART_FLOATS);
+    }
+    const float r = ds41_collapse_scale(parts.data(), NO, eps);
+    std::vector<uint16_t> xn(kD);
+    for (uint32_t o = 0; o < NO; ++o) ds41_mhc_owner_norm(xs.data() + size_t(o) * ND, r, onorm.data() + o * ND, xn.data() + o * ND);
+    std::vector<float> logits(V);
+    for (uint32_t c = 0; c < kNC; ++c) proxy_mv(sH[c], 0u, kD, NS, TT_Q38_WFMT_BFP8, xn.data(), logits.data() + size_t(c) * VC);
+    float want_best = 0.0f;
+    const uint32_t want_tok = ds41_argmax(logits.data(), V, want_best);
+    // the meaning: final norm and head in double on the decoded head
+    std::vector<double> xd(kD);
+    double ss = 0.0;
+    for (uint32_t d = 0; d < kD; ++d) {
+        double a = 0.0;
+        for (uint32_t j = 0; j < 4u; ++j) a += double(pre[j]) * h[size_t(j) * kD + d];
+        xd[d] = a;
+        ss += a * a;
+    }
+    const double rd = 1.0 / std::sqrt(ss / kD + eps);
+    for (uint32_t d = 0; d < kD; ++d) xd[d] = xd[d] * rd * onorm[d];
+    std::vector<double> ld(V);
+    std::vector<float> m(size_t(16u) * kD);
+    for (uint32_t c = 0; c < kNC; ++c)
+        for (uint32_t s2 = 0; s2 < NS; ++s2) {
+            decode_strip(sH[c].data() + size_t(s2) * kD * 17u, kD, TT_Q38_WFMT_BFP8, m.data());
+            for (uint32_t rr = 0; rr < 16u; ++rr) {
+                double a = 0.0;
+                for (uint32_t i = 0; i < kD; ++i) a += double(m[size_t(rr) * kD + i]) * xd[i];
+                ld[size_t(c) * VC + s2 * 16u + rr] = a;
+            }
+        }
+    const uint32_t tok_d = uint32_t(std::max_element(ld.begin(), ld.end()) - ld.begin());
+    uint32_t d_l = 0, d_tok = 0, max_cyc = 0;
+    double err_l = 0.0;
+    for (size_t c = 0; c < kNC; ++c) {
+        std::vector<float> got(VC);
+        rt.session().read_root_l1(c, TT_DS41_L1_HEAD_LOGITS_ADDR, got.data(), VC * 4u);
+        for (uint32_t i = 0; i < VC; ++i) d_l += std::bit_cast<uint32_t>(got[i]) != std::bit_cast<uint32_t>(logits[size_t(c) * VC + i]);
+        std::vector<double> wd(ld.begin() + long(c) * VC, ld.begin() + long(c + 1u) * VC);
+        err_l = std::max(err_l, rel_l2(wd, got));
+        d_tok += uint32_t(sts[c].top1_tok[0]) != want_tok;
+        d_tok += std::bit_cast<uint32_t>(sts[c].top1_logit[0]) != std::bit_cast<uint32_t>(want_best);
+        max_cyc = std::max(max_cyc, sts[c].total_cycles);
+    }
+    const bool ok = d_l == 0u && d_tok == 0u && err_l < 1e-2 && tok_d == want_tok;
+    std::printf("  [ds41-head] %s  token %u (double: %u)  bit_diffs logits %u token %u (4 chips)  vs ds_ref (double, decoded head): "
+                "logits %.2e  lat=%.1f us\n", ok ? "PASS" : "FAIL", want_tok, tok_d, d_l, d_tok, err_l, double(max_cyc) / 1350.0);
+    return ok;
+}
+
 } // namespace
 
 bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t num_chips, const char *only) {
@@ -1233,6 +1439,10 @@ bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t n
     }
     if (want("moe")) {
         ok &= check_moe(rt);
+    }
+    if (want("tail")) {
+        ok &= check_engram(rt);
+        ok &= check_head(rt);
     }
     std::printf("ds41-bm-check (%zu chip, %s): %s\n", num_chips, is_sil ? "silicon" : "sim", ok ? "PASS" : "FAIL");
     return ok;
