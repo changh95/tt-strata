@@ -589,3 +589,60 @@ both tables' 768 M rows of the 110.6 GB file, a token's rows split over the thre
   MTP drafts, before they are verified): layer 1's rows are needed after layer 0, layer 14's after 14 layers.
 - **Proposed placement: the Engram stays in its file on the SSD, read through the page cache, prefetched per token.** No RAM is reserved for
   it, which leaves the host RAM to the experts' IQ codes on path A (its cold set: 9,491 x 8.6 MB = 81.6 GB).
+
+### D2: DeepSeek experts on the host CPU (path A's misses, 2026-12-15)
+
+`tt/tools/ds41_cpu_iq_bench.py` (`handoff/2026-12-14/d2-cpu.sh`, export 37f5a72a; nothing else running, no device pulls): 64 random
+experts of a layer in their pack codes, in anonymous host memory (550-600 MB, far past L3), computed with ggml-cpu's `vec_dot` of each
+type (gate and up rows, SiLU, down rows) on threads that take whole experts in turn; best of 3. Output `<data>/ref/ds/d2b/cpu-iq-bench.json`.
+
+| layer (gate and up / down) | one expert | 1 thread | 4 threads | **7 threads (cores 1-7)** | 14 threads (with SMT) | 4 tokens, 7 threads |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 0 (IQ1_M / IQ1_M) | 7.74 MB | 1.26 ms (6.2 GB/s) | 0.33 ms (23.5) | **0.225 ms (34.4)** | 0.228 ms (34.0) | 0.86 ms (9.0) |
+| 10 (IQ2_XXS / IQ2_XXS) | 9.12 MB | 1.30 ms (7.0) | 0.35 ms (26.2) | **0.227 ms (40.1)** | 0.232 ms (39.4) | 0.91 ms (10.0) |
+| 17 (IQ2_XS / IQ1_M) | 9.40 MB | 1.35 ms (7.0) | 0.36 ms (26.3) | **0.234 ms (40.2)** | 0.247 ms (38.1) | 0.92 ms (10.2) |
+
+- Seven cores compute a DeepSeek expert in 0.23 ms at one token: 34-40 GB/s of expert bytes, the same as B3's lane on Qwen's Q2_0
+  experts (32.3 GB/s). The SMT siblings add nothing.
+- At 4 tokens the bench calls `vec_dot` once per token, which decodes the weights again each time: 3.8x the time. MTP, DSpark and
+  batching need a lane kernel that decodes a block once for all its tokens, as Strata's format kernels do for Qwen's shape (not
+  built or measured for DeepSeek's 5,120 / 2,304).
+- B3 measured the lane 33% slower while four chips pull at full rate; this run had no pulls beside it.
+
+## D2: the choice (2026-12-15, for the owner)
+
+One user, batch 1, no MTP or DSpark. Device time counts DRAM reads only, at the 450 GB/s a chip measured in D2-a. The dense
+weights in BFP8 are 2.05 GB a chip, 4.6 ms a token, the same on both paths. Attention compute, syncs and the lane's own
+hand-off are not counted.
+
+| | A: BFP4 experts on the device + CPU lane | B: IQ codes on the device, decoded on Tensix |
+| --- | --- | --- |
+| experts on the device (D2-c) | 5,869 (38%) | 13,585 (88%) |
+| picks served on the device (D2-e: Strata's profile / cross-sample) | 65-69% / 61-74% | 97.5-98% / 94-98% |
+| picks off the device, a token | 75-83 | 5-6 |
+| device: expert reads | 0.79 GB a chip: 1.8 ms | 0.50 GB a chip: 1.1 ms |
+| device: IQ decode (D2-a, 112 BRISCs a chip) | none | 78 ms (byte form, IQ2_XXS only) to 270-320 ms (fp32 forms) |
+| off-device picks on the CPU lane (0.23 ms each) | 17-19 ms | 1.2-1.4 ms |
+| **token time, estimated** | **about 20-25 ms (40-50 tok/s)**: each layer's attention (about 0.12 ms) then its CPU picks (about 0.45 ms), the device's resident experts beside them | **85-330 ms (3-12 tok/s)**. About 15 ms (byte form) to 40 ms (fp32 forms) only if the decode gets 10x faster, which is not shown. |
+| quality against the pack (D2-b, `--act-quant off`) | 34 hard per 1,055 tokens (BFP4) | 0 (decode bit-exact with ggml) |
+| new device code for experts | none: the BFP4 matvec, B1 slot tables and B2 swaps exist. CPU lane kernels for DeepSeek's shape are needed. | a decode-to-tile path into the matmul for 3 formats, either a matmul with a float scale per 32 or BF16 tiles, plus decoders on NCRISC and the TRISCs to get near 10x |
+| host RAM | IQ codes of all experts for the lane: 132.1 GB. The Engram stays on the SSD (D2-d). | cold set 15.3 GB |
+
+**A mix** (hot experts in BFP4, warm ones in IQ codes on the device): a warm pick needs its expert decoded on its chip, which takes
+1.3 ms (byte form) to 5 ms (fp32) with all 112 helpers. The CPU lane takes 0.23 ms. At today's decode speed the CPU lane is the cheaper
+home for every pick the BFP4 set misses, so a mix gains nothing until the Tensix decode is 6-22x faster.
+
+**Recommendation: path A with the CPU lane.**
+- It needs no new expert kernel on the device.
+- At batch 1 its token time is bound by the CPU lane. The levers for the next milestone, all estimated:
+  - **Adaptive residency** (B2's swaps between steps): in-sample hit rates of 82-94% at 5,869 would leave 14-43 CPU picks, about
+    3-10 ms.
+  - **A multi-token lane kernel**, for MTP, DSpark and batching.
+  - **The dense weights in BFP4**: 4.6 ms becomes 2.3 ms, a quality question of its own.
+- For scale, Strata's published DeepSeek V4.1-Flash 2.00 output speeds (Strata 0.2.5, README):
+  - one Radeon AI PRO R9700 with 251 GB of RAM: 21-25 tok/s;
+  - four R9700: 74-77 tok/s.
+- Path B stays documented: bit-exact decoders, a test op in the tree, and the numbers above. It returns if a faster Tensix decode is
+  shown.
+- The price of path A is quality: BFP4 experts cost 34 hard mismatches per 1,055 tokens. Picks served by the CPU lane use the exact
+  pack codes.
