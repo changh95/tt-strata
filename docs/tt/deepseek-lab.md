@@ -650,3 +650,153 @@ home for every pick the BFP4 set misses, so a mix gains nothing until the Tensix
 **Owner decision (2026-12-15):** path A with the CPU lane. BFP4 experts on the device, misses computed on the host CPU from the IQ
 codes in host RAM, the Engram read from the SSD. BFP4's quality cost (34 hard per 1,055 tokens against ds_ref `off`) is reported as
 measured. Next: the D3 plan (single-user engine).
+
+## D3: the single-user engine (plan approved 2026-12-15)
+
+**Plan:** `strata-data/handoff/2026-12-15/ds-d3-plan.md`.
+- Owner decisions:
+  - D3 includes a real prefill image.
+  - Gates D3a (decode, with the prompt fed through decode) and D3b (the prefill image) each require:
+    - 13 streams with hard ≤ 15, judged by ds_ref `--weights device --act-quant off`;
+    - GSM8K-10 ≥ 9;
+    - two runs bit-identical.
+
+**D3-1 (fa4167a7).**
+- `tt/tools/ds41_plan.py` writes the resident plan: Strata's profile, top 5,869 pairs, 129-176 a layer, 67.9% of the profile's picks.
+  The plan file is `<data>/ref/ds/plan-5869.json`, sha256 55face45....
+- ds_ref has a new mode, `--weights device --resident PLAN`:
+  - quantized matrices go through tt-lab's BFP8 qstrip packer;
+  - F32 / BF16 tensors and 1-D tensors stay as they are (`device_form()`);
+  - the plan's experts are BFP4, and the other experts keep the pack's values.
+
+**D3-2 (eebc5f13).**
+- `tt/lab/convert/convert_ds41.py` writes `ds41-bfp4e-bfp8d.ttq` straight from the pack, by the same rule:
+  - plan experts as BFP4 strips, with `blk.N.ffn_exps.ids`;
+  - `engram_qk` = q * k;
+  - the embedding and the Engram tables stay in the pack, for host reads.
+- Its packer is requant.cpp itself (`ds41_pack.cpp`): byte-equal to `lab_convert pack-strips`.
+- `check` decodes the file back and compares it with ds_ref's device values.
+
+### D3-0: design (desk, 2026-12-15)
+
+Everything here is decided for D3. Items marked *verify* are confirmed in the D3-3 checks.
+
+**Images.** DeepSeek gets its own images. Each is built from `ds41_*` sources in the same tree, with the same toolchain, size and fdiv
+checks. The Qwen serving images stay byte-identical, and every build checks their md5.
+
+| image | from | holds |
+| --- | --- | --- |
+| `brisc_ds41_bm` (decode) | batch_mtp's skeleton: dispatcher, rounds, ERISC all-gather, MVMUL kernels, slot tables, the lane mailbox | mHC, attention (window, compressed rows, indexer), compressor, MoE, Engram, head. GDN, QSA, GR, PLE and MTP are gone (about 68 KB of Qwen's code). |
+| `brisc_ds41_bm_test` | the same with `TT_DS41_TEST=1` | one test op per op family (D3-3), for `tt-lab ds41-bm-check` |
+| `brisc_ds41_pf` + `trisc{0,1,2}_ds41_pf` | Qwen's prefill structure: TRISC 64x64 matmuls on BFP8 shadow weights, a 2D multicast mailbox | D3-5 |
+
+R (rows) stays a parameter as in batch_mtp. D3 runs R = 1. D4 (users) and D5 (DSpark drafts) raise it.
+
+**Chip split (tensor parallel over 4 chips; replicated activations; per-chip output rows, then an ERISC all-gather).** Per layer and chip:
+
+| op | weights a chip (format) | out a chip | collective |
+| --- | --- | --- | --- |
+| mHC mixes (attn and ffn): RMS of the flat 4 x 5120 state, `hc_fn` [24, 20480], Sinkhorn x20 | replicated: `hc_fn` F32 2 x 1.97 MB | all 24 mixes, the same on every chip | none |
+| wq_a [1280, 5120] + wkv [512, 5120], fused | BFP8 rows 320 + 128 | 448 | one all-gather (1,792) |
+| wq_b [32768, 1280] | BFP8, heads 16c..16c+15 (8,192 rows) | 16 heads x 512, kept local | none |
+| attention: window ring + selected compressed rows, sinks, inverse RoPE | KV replicated | 16 heads x 512 | none |
+| wo_a, 2 groups a chip ([1024, 4096] each) | BFP8 2,048 rows | 2,048 | all-gather (8,192) |
+| wo_b [5120, 8192] | BFP8 1,280 rows | 1,280 | all-gather (5,120) |
+| compressor (layers 2, 8, 14, 20): wkv, wgate [512, 5120] | BF16, replicated | 512 | none |
+| indexer (8 layers): wq_b [4096, 1280], proj [32, 5120], wk [128, 512] | BF16, replicated | all 32 heads on every chip | the chip scores a quarter of the compressed rows; the 4 top-512 lists are all-gathered and merged the same way on every chip |
+| router [384, 5120] | BF16, replicated (as Qwen) | fp32 logits, the same picks on every chip | none |
+| routed expert (resident): w1, w3 [2304, 5120], w2 [5120, 2304] | BFP4, a quarter of every expert: w1 / w3 rows 576c..576c+575, w2 rows 1280c.. | SwiGLU (clamped) 576, then down 1,280 | all-gather of the 576-blocks (2,304) between up and down (Qwen's pattern) |
+| shared expert | BFP8, the same split | the same | the same round |
+| CPU lane (misses) | host: the pack's IQ codes | 1,280 FP32 a chip, added at the FP32 sum | host writes |
+| MoE output | | 1,280 | all-gather (5,120) |
+| Engram (layers 1, 14): `eg_wkv` [25600, 6144] | BFP8 6,400 rows | 6,400 | all-gather (25,600), then gates on every chip |
+| head [129280, 5120] | BFP8 32,320 rows (2,020 strips) | top-32 + LSE a chip | root gathers |
+
+- Per chip and token, the dense reads are about 2.15 GB:
+  - BFP8 attention 33 MB a layer;
+  - shared expert 9.4 MB;
+  - router 3.9 MB;
+  - `hc_fn` 3.9 MB;
+  - the head 176 MB;
+  - Engram 84 MB.
+- At D2-a's 450 GB/s that is about 4.8 ms a token, the decode floor before experts.
+- Replicating the router and the mHC mixes costs DRAM reads, but every chip then computes the same picks and mixes, with no round.
+
+**Numerics.**
+- The state H (4 x 5120) stays FP32 on every chip, held by owner cores as Qwen's H_res is.
+- Matvec inputs are BF16 (X_ACT); matvecs accumulate FP32 in Dst.
+- The following run in FP32:
+  - router scores, sqrt(softplus), the bias ranking and the weights;
+  - the mHC mixes on the SFPU, with `hc_fn` kept in F32 (Sinkhorn amplifies last bits; see the dsv4p1 notes in `ds-plan.md` §3);
+  - Sinkhorn: scalar on one core a chip, with `qwen38_math.h`, so every chip gets the same result;
+  - softmax with the sink in the denominator;
+  - the MoE sum in expert order, then shared, then lane.
+- KV rows (the 512 latent) are stored as BF16. ds_ref keeps float32, and that difference is part of what the gate measures.
+- New SFPU pieces:
+  - sqrt (router; the Engram's signed sqrt);
+  - softplus;
+  - clamp (SwiGLU: gate min 10, up in [-10, 10]);
+  - sigmoid, which exists.
+
+**L1 (decode image).**
+- Without GDN and QSA, about 280 KB of helper L1 frees up.
+- W_STAGE becomes 2 x 140 KB, so a whole BFP8 strip at K = 8,192 (139,264 B: wo_b) fits one slot. The MVMUL kernel unpacks a strip
+  from one contiguous stage; it walks K in 128-tile steps within it.
+- BFP4 expert strips are 46,080 B (K 5120) and 20,736 B (K 2304).
+- X_ACT holds 8,192 BF16 at R = 1.
+- The mHC owners hold H at 80 KB a chip, spread over 64 owners.
+- *Verify:* the exact map is set when `ds41_fw.h` is written, with static asserts up to 0x180000 as in Qwen.
+
+**DRAM a chip (one user, 131K context).**
+- dense 2.15 GB;
+- resident experts 5,869 quarter-experts of 4.98 MB = 29.21 GB;
+- KV 0.43 GB: window rings 40 x 128 KB, compressed latents (layers 2 / 8 / 14 at ratio 2, layer 20 at ratio 1), index keys;
+- tables and scratch about 0.3 GB.
+- Total about 32.1 GB, against the allocator's 31 GiB (33.3 GB) a chip.
+- The slot table (B1 format, one row of 384 entries a layer) marks the 9,491 non-resident pairs MISS. There is no host arena, so a
+  MISS is never pulled: it goes to the lane.
+
+**CPU lane (decode image).**
+- After the router, chip 0 writes a record for the layer to a pinned device-writable host buffer: B3's pattern, a 2 MiB pin within
+  the approved 64 MiB a chip. The record holds:
+  - the layer and the token tag;
+  - the 6 routes (ids, fp32 weights);
+  - the MISS ids;
+  - the FFN input x (5,120 FP32).
+- The host computes each missed expert from the pack's codes, which are copied once into anonymous RAM:
+  - ggml-cpu `vec_dot`, with the activations quantized as ggml does (Q8_K);
+  - the clamp;
+  - the weight.
+  - It then writes each chip its 1,280-slice (FP32) and a sequence word.
+- The device adds the slice at the FP32 sum.
+- Up to 6 CPU experts a layer at R = 1. Qwen's lane caps at 16 and always keeps one expert on the device; DeepSeek's lane has no
+  "one stays" rule.
+- Strata's CPU kernels refuse DeepSeek's shape (`include/strata/core/geometry_checks.hpp:29,31`, upstream, not changed). So the lane
+  is our own code, `ds41_cpu_lane.{h,cpp}`, on ggml's `vec_dot`, as measured in D2: 0.23 ms an expert on cores 1-7, rows split over
+  the cores.
+- The judge computes cold experts in float32 from the pack's values; the lane's Q8_K activations differ by design, and the gate
+  measures it.
+
+**Engram.**
+- When a token is chosen, host threads read the 24 rows of each of layers 1 and 14 (n-grams of the last 4 tokens). They use the page
+  cache, which gives 0.71 ms from the SSD (D2-d), and dequantize IQ4_NL to BF16.
+- Before layer 1 runs, the host uploads the 2 x 6,144 values with the embedding row (5,120 FP32). Qwen's PLE upload is the pattern.
+
+**Prompt through decode (D3-4).**
+- The host feeds the prompt one token at a time through the decode image. That gives the same result as ds_ref's whole prefill (1e-6
+  with act-quant off, D2-b).
+- It is the correctness anchor before the prefill image exists (about 25 ms a prompt token).
+
+**Prefill (D3-5).**
+- Qwen's TRISC matmul structure carries over. Every DeepSeek-specific op needs a chunked form:
+  - mHC, sharded by sequence;
+  - the window over the chunk;
+  - compressor groups and indexer keys carried across chunks;
+  - attention over compressed rows.
+- Step 5a measures how to serve the cold experts before 5b builds the MoE part.
+
+**Checks (D3-3).**
+- Each op family gets a test op with a host proxy, using `qwen38_proxy.h` (MVMUL bit-exact) and `qwen38_math.h`.
+- Primitives must be bit-exact; composites rel_rms < 5e-3, as in Qwen.
+- The ds_ref dumps (`<data>/ref/ds/d3ref/dump2-dev.pt`: residual streams and routing of the first 16 positions of 2 prompts, device
+  weights) are the end-to-end targets for D3-4's per-layer check.
