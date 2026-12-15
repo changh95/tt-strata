@@ -79,6 +79,12 @@ namespace ds41bm {
 
 using namespace q38bm;
 
+#include "ds41_mhc.h"
+#include "ds41_attn.h"
+#include "ds41_moe.h"
+#include "ds41_tail.h"
+#include "ds41_forward.h"
+
 #if defined(TT_DS41_TEST)
 // D3-3 (a): helper h reads strips h, h + nh, ... (strip s on DRAM channel s & 7 at (s >> 3) * sb) through the two 160 KB staging slots
 // and multiplies each by X_ACT (R rows); strip s's output goes to the root's SUB_BUF at s * (groups * out stride), for s < 224.
@@ -171,7 +177,6 @@ using namespace q38bm;
     }
 }
 
-#include "ds41_mhc.h"
 
 // D3-3 (b): one mHC sub-block on synthetic data. arg0: hc_fn owner-major (ds41_mhc_owner_load); arg1: a channel-0 block
 // [h 4 x 5120 F32][w 5120 F32][y 5120 F32][misc: base 24, scale 3, eps, hc_eps, pad 3, pre_in 4] (byte offsets 0, 81920,
@@ -218,7 +223,6 @@ using namespace q38bm;
     }
 }
 
-#include "ds41_attn.h"
 
 // D3-3 (c, d): one layer's attention on synthetic weights. arg0: the misc block on DRAM channel 0 (16 KB: Ds41AttnDesc, then the
 // norm weights, the 64 sinks, the cos / sin tables, eps; TT_DS41_ATT_MISC_*). The host wrote the normed input (BF16 [5120]) into
@@ -243,7 +247,6 @@ using namespace q38bm;
     }
 }
 
-#include "ds41_moe.h"
 
 // D3-3 (e): one MoE sub-block on synthetic weights. arg0: the misc block on DRAM channel 0 (Ds41MoeDesc, then the router bias
 // [384]); the host wrote the normed input (BF16 [5120]) into the root's X_ACT. Results: y in the root's SUB_BUF ([chip][80][16]
@@ -267,7 +270,6 @@ using namespace q38bm;
     }
 }
 
-#include "ds41_tail.h"
 
 // D3-3 (f, g): arg0 the misc block (Ds41TailDesc) on channel 0; arg1 0 = the Engram add (X_ACT = the gathered rows, BF16 [6144]),
 // 1 = the collapse + head; arg2 a channel-0 block [h 4 x 5120 F32][pre 4 F32] the owners start from. Results: Engram: the owners'
@@ -341,7 +343,9 @@ using namespace q38bm;
             st.stage_cycles[i] = 0u;
         }
     }
-    if (cmd.op == TT_DS41_OP_PING) {
+    if (cmd.op == TT_DS41_OP_FORWARD) {
+        ds41_forward(cmd, st);
+    } else if (cmd.op == TT_DS41_OP_PING) {
         ++g_round;
         if (!g_cfg.is_lead) {
             round_contribute(0u, 0u, 0u, g_cfg.helper_idx, g_round);

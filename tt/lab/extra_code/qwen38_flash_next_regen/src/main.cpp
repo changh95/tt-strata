@@ -4,6 +4,7 @@
 #include "gguf.h"
 #include "qwen38_bm_check.h"
 #include "ds41_bm_check.h"
+#include "ds41_run.h"
 #include "qwen38_bm_dev.h"
 #include "qwen38_dec_check.h"
 #include "qwen38_dec_dev.h"
@@ -130,6 +131,14 @@ int main(int argc, char **argv) {
     if (command == "-h" || command == "--help") {
         usage(argv[0]);
         return 0;
+    }
+    if (command == "ds41-run") {   // tt-strata Q-D D3-4: silicon only; its own argument parser
+        try {
+            return run_ds41_run(TtFirmwareBackend::silicon, argc, argv);
+        } catch (const std::exception &e) {
+            std::cerr << "ds41-run: " << e.what() << "\n";
+            return 1;
+        }
     }
     if (command != "check" && command != "bench-eth" && command != "bench-mm" && command != "bench-hostread" &&
         command != "qwen38-check" &&

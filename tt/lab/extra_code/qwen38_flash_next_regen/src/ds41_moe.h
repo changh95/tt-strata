@@ -12,28 +12,10 @@
 // its w2 strip s (0..79) on channel s & 7 at dn_dram + (q * 10 + (s >> 3)) * dn_sb. Included inside namespace ds41bm.
 #pragma once
 
+#include "ds41_desc.h"
+
 #include "ds41_moe_math.h"
 
-struct Ds41MoeDesc {
-    uint32_t rtr_dram, rtr_sb;          // router [384][5120] BF16: 24 strips, the same on every chip
-    uint32_t shgu_dram, shgu_sb;        // shared w1 (36 strips) then w3 (36) of this chip, BFP8 K 5120
-    uint32_t shdn_dram, shdn_sb;        // shared w2, this chip's 80 strips, BFP8 K 2304
-    uint32_t gu_dram, gu_sb;            // routed w1 / w3 slots (BFP4 K 5120)
-    uint32_t dn_dram, dn_sb;            // routed w2 slots (BFP4 K 2304)
-    uint32_t slot_dram;                 // the layer's slot table: [384] u16 on channel 0 (slot, or TT_DS41_SLOT_MISS)
-    float lim, lim_sh;                  // SwiGLU clamps (routed, shared)
-    uint32_t pad[3];
-};
-static_assert(sizeof(Ds41MoeDesc) == 64u);
-
-struct Ds41MoePicks {
-    uint32_t ids[TT_DS41_TOP_K];        // ascending expert id
-    uint32_t slots[TT_DS41_TOP_K];      // slot or TT_DS41_SLOT_MISS
-    float wts[TT_DS41_TOP_K];
-    uint32_t n_miss;
-    uint32_t pad[13];
-};
-static_assert(sizeof(Ds41MoePicks) == 128u);
 
 // One strip matvec (R = 1) from DRAM into out_l1 (16 FP32), the setup switched as needed. Helpers.
 static inline void ds41_mv_one(uint32_t ch, uint32_t addr, uint32_t sb, uint32_t wfmt, uint32_t k, uint32_t x, uint32_t out_l1,
@@ -53,7 +35,13 @@ static inline void ds41_mv_one(uint32_t ch, uint32_t addr, uint32_t sb, uint32_t
     }
 }
 
-static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias) {
+// The CPU lane (D3-4): with lane_rec != 0, a token whose picks include experts the device does not hold has chip 0's root write a
+// record to lane_rec (DRAM channel 0): [tag, layer, n_miss, ids[6], weights[6] (floats)] in 64 B after x (the MoE input, BF16
+// [5120]) at lane_rec + 64; the host computes the missed experts from the pack's codes and writes each chip's 1,280-value slice of
+// their sum into its root's TT_DS41_L1_LANE_P3_ADDR, then `tag` into TT_DS41_L1_LANE_SEQ_ADDR. Every root adds that slice to its
+// down sums after the shared expert (the device sums resident picks, shared, then the lane).
+static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lane_rec = 0u, uint32_t lane_tag = 0u,
+                           uint32_t layer = 0u) {
     const bool helper = !g_cfg.is_lead;
     const bool root = g_cfg.core_idx == 0u;
     const uint32_t c = g_cfg.chip_idx;
@@ -89,6 +77,23 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias) {
             dst[i] = src[i];
         }
         mcast_all_src_dst(TT_DS41_L1_MOE_PICKS_ADDR, TT_DS41_L1_MOE_PICKS_ADDR, 128u);
+        if (lane_rec != 0u && pk.n_miss != 0u && c == 0u) {
+            noc_write_async(g_cfg.dram_coord[0], lane_rec + 64u, TT_BM_L1_X_ACT_ADDR, TT_DS41_DIM * 2u, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            uint32_t *hdr = (uint32_t *)(TT_DS41_L1_ROOT_VEC_ADDR + 1024u);
+            hdr[0] = lane_tag;
+            hdr[1] = layer;
+            hdr[2] = pk.n_miss;
+            for (uint32_t j = 0u; j < TT_DS41_TOP_K; ++j) {
+                hdr[3u + j] = pk.ids[j];
+                hdr[9u + j] = q38_f32_to_u32(pk.wts[j]);
+            }
+            for (uint32_t j = 15u; j < 16u; ++j) {
+                hdr[j] = 0u;
+            }
+            noc_write_async(g_cfg.dram_coord[0], lane_rec, TT_DS41_L1_ROOT_VEC_ADDR + 1024u, 64u, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+        }
         round_release(seq);
     } else {
         wait_round(seq);
@@ -205,7 +210,21 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias) {
         round_contribute(0u, 0u, 0u, g_cfg.helper_idx, seq);
         wait_round(seq);
     } else if (root) {
-        round_gather_eth(g_cfg.num_helpers, TT_BM_L1_SUB_BUF_ADDR, kDn * 64u, seq);
+        bm_ring_ag_prime(TT_BM_L1_SUB_BUF_ADDR, kDn * 64u);
+        round_collect(g_cfg.num_helpers, seq);
+        if (lane_rec != 0u && pk.n_miss != 0u) {
+            while (*(volatile uint32_t *)TT_DS41_L1_LANE_SEQ_ADDR != lane_tag) {
+                FENCE();
+            }
+            FENCE();
+            float *y = (float *)(TT_BM_L1_SUB_BUF_ADDR + c * kDn * 64u);
+            const float *p3 = (const float *)TT_DS41_L1_LANE_P3_ADDR;
+            for (uint32_t i = 0u; i < TT_DS41_DIM_CHIP; ++i) {
+                y[i] = y[i] + p3[i];
+            }
+        }
+        bm_ag_and_mcast_root(TT_BM_L1_SUB_BUF_ADDR, kDn * 64u);
+        round_release(seq);
     } else {
         wait_round(seq);
     }

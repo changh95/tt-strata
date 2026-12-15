@@ -15,6 +15,8 @@
 // Included by brisc_ds41_bm.cpp inside namespace ds41bm.
 #pragma once
 
+#include "ds41_desc.h"
+
 #include "ds41_attn_math.h"
 
 // R = 1 matvec of up to three strip segments on the helpers. Segment g: n strips (K = k, format wfmt, sb bytes in DRAM; strip s on
@@ -116,27 +118,6 @@ static void ds41_mv_helpers(uint32_t dram, uint32_t k, uint32_t n_strips, uint32
     noc_wait_id(NOC0_BASE, ID_SYNC);
 }
 
-// One layer's attention inputs (all DRAM addresses; strips on all 8 channels, the rest on channel 0). 128 B: the start of the misc
-// block every core holds at TT_DS41_L1_ATT_MISC_ADDR.
-struct Ds41AttnDesc {
-    uint32_t wa_dram, wa_sb;            // wq_a (20 strips) + wkv (8) of this chip, K 5120, BFP8
-    uint32_t wqb_dram, wqb_sb;          // wq_b: this chip's 16 heads, 512 strips, K 1280, BFP8
-    uint32_t woa_dram, woa_sb;          // wo_a: this chip's 2 groups, 128 strips, K 4096, BFP8
-    uint32_t wob_dram, wob_sb;          // wo_b: this chip's 1,280 rows, 80 strips, K 8192, BFP8
-    uint32_t ring_dram;                 // the window ring: slot s on channel s & 7 at ring + (s >> 3) * 1024, BF16 [512]
-    uint32_t pos;                       // this token's position
-    uint32_t flags;                     // TT_DS41_ATT_*
-    uint32_t ratio;                     // 0, 1 or 2
-    uint32_t cmp_dram, cmp_sb, cmp_n;   // kv sources: cmp_wkv (8 strips) [+ cmp_wgate (8) at ratio 2] of this chip, BF16 K 5120
-    uint32_t ixp_dram, ixp_sb, ixp_n;   // index sources: ix_proj [32][5120] BF16, its 2 strips on chip 0 (ixp_n = 2 there, else 0)
-    uint32_t ixq_dram, ixq_sb;          // index sources: ix_wq_b, this chip's 1,024 rows (64 strips), BF16 K 1280
-    uint32_t ixk_dram;                  // kv sources: ix_wk [128][512] BF16, channel 0
-    uint32_t state_dram;                // ratio-2 kv sources: ks [2][512], ss [2][512] FP32, channel 0
-    uint32_t ckv_dram;                  // the compressed latents attended / appended: row r on ch r & 7 at + (r >> 3) * 1024, BF16 [512]
-    uint32_t ik_dram;                   // the index keys read / appended: row r on ch r & 7 at + (r >> 3) * 512, FP32 [128]
-    uint32_t pad[8];
-};
-static_assert(sizeof(Ds41AttnDesc) == 128u);
 
 static inline const float *ds41_att_misc() {
     return (const float *)TT_DS41_L1_ATT_MISC_ADDR;

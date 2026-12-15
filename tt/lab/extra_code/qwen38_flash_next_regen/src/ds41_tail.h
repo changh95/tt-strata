@@ -3,15 +3,8 @@
 // Included by brisc_ds41_bm.cpp inside namespace ds41bm, after ds41_mhc.h and ds41_attn.h.
 #pragma once
 
-struct Ds41TailDesc {
-    uint32_t wkv_dram, wkv_sb;          // Engram wkv [25600][6144], this chip's 6,400 rows (400 strips), BFP8
-    uint32_t qk_dram;                   // Engram q * k [4][5120] F32, channel 0
-    uint32_t head_dram, head_sb;        // the head [129280][5120], this chip's 32,320 rows (2,020 strips), BFP8
-    uint32_t onorm_dram;                // output_norm [5120] F32, channel 0
-    float eps;
-    uint32_t pad[9];
-};
-static_assert(sizeof(Ds41TailDesc) == 64u);
+#include "ds41_desc.h"
+
 
 #define TT_DS41_ENG_STRIPS (TT_DS41_ENGRAM_OUT_CHIP / 16u)          // 400
 #define TT_DS41_HEAD_STRIPS (TT_DS41_VOCAB_CHIP / 16u)              // 2,020

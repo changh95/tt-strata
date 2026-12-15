@@ -1,0 +1,622 @@
+// tt-strata Q-D D3-4: the host side of the DeepSeek-V4.1-Flash engine (docs/tt/deepseek-lab.md "D3-0", "D3-4").
+//   open:  the 4 chips with the DeepSeek decode image; the converted weights (ds41-bfp4e-bfp8d.ttq, tt/lab/convert/convert_ds41.py)
+//          sliced per chip into the layouts the ops read (strips on channel s & 7); the per-layer misc blocks and descriptors; the
+//          RoPE tables; the KV rings and compressed caches; the pack (embedding rows, the CPU lane's expert codes) and the Engram
+//          table mapped.
+//   step:  one token at a position: its embedding row and Engram rows into DRAM, TT_DS41_OP_FORWARD, the CPU lane served while the
+//          device runs (records from chip 0's DRAM, partials into each root), the greedy token back.
+#pragma once
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <dirent.h>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include "ds41_attn_math.h"
+#include "ds41_bm_fw.h"
+#include "ds41_desc.h"
+#include "ds41_lane.h"
+#include "ds41_mhc_math.h"
+#include "ds41_moe_math.h"
+#include "gguf.h"
+#include "qwen38_bm_rt.h"
+#include "requant.h"
+
+namespace ds41host {
+
+struct Options {
+    std::string weights_dir;            // holds ds41-bfp4e-bfp8d.ttq
+    std::string pack_dir;               // the 2.00 pack's shards and the Engram GGUF
+    uint32_t max_ctx = 8192u;           // KV caches are sized for it
+    uint32_t n_layers = TT_DS41_LAYERS;
+    bool lane = true;
+    uint32_t lane_threads = 7u;
+    bool dump = false;
+};
+
+class Engine {
+  public:
+    void open(TtFirmwareBackend backend, const uint8_t *fw, size_t fw_size, const Options &o) {
+        opt_ = o;
+        rt_.open(backend, nullptr, 4u, fw, fw_size);
+        if (rt_.num_chips() != TT_DS41_CHIPS) {
+            throw std::runtime_error("ds41: needs 4 chips");
+        }
+        ttq_ = std::make_unique<TtqFile>((o.weights_dir + "/ds41-bfp4e-bfp8d.ttq").c_str());
+        open_pack();
+        read_meta();
+        const auto t0 = std::chrono::steady_clock::now();
+        load();
+        load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    double load_seconds() const { return load_s_; }
+    uint32_t eos() const { return eos_; }
+    uint32_t dram_used_mb() const { return rt_.dram_used_mb(); }
+    double last_lane_ms() const { return lane_ms_; }
+    uint32_t last_lane_records() const { return lane_records_; }
+
+    // One token: returns the greedy next token (and its logit) when head, else 0. history = the sequence so far incl. this token.
+    uint32_t step(const std::vector<int32_t> &history, uint32_t pos, bool head, float *logit = nullptr, double *ms = nullptr) {
+        if (pos >= opt_.max_ctx) {
+            throw std::runtime_error("ds41: position past max_ctx");
+        }
+        write_inputs(history, pos);
+        uint32_t flags = (head ? TT_DS41_FWD_HEAD : 0u) | (opt_.lane ? TT_DS41_FWD_LANE : 0u) | (opt_.dump ? TT_DS41_FWD_DUMP : 0u);
+        BmStatus st{};
+        const auto t0 = std::chrono::steady_clock::now();
+        run_forward(pos, flags, st);
+        if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        if (logit) *logit = st.top1_logit[0];
+        return head ? uint32_t(st.top1_tok[0]) : 0u;
+    }
+
+    // The state after layer l of the last step (needs Options::dump): [4][5120] F32 from chip 0.
+    std::vector<float> dumped_state(uint32_t l) {
+        std::vector<float> h(size_t(TT_DS41_HC) * TT_DS41_DIM);
+        rt_.session().read_dram(0u, 0u, dump_dram_ + l * TT_DS41_HC * TT_DS41_DIM * 4u, h.data(), h.size() * 4u);
+        return h;
+    }
+
+  private:
+    // ------------------------------------------------------------------------------------------------ the pack
+    void open_pack() {
+        DIR *d = opendir(opt_.pack_dir.c_str());
+        if (!d) throw std::runtime_error("ds41: cannot open " + opt_.pack_dir);
+        std::vector<std::string> names;
+        while (dirent *e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n.size() > 5 && n.substr(n.size() - 5) == ".gguf") names.push_back(n);
+        }
+        closedir(d);
+        std::sort(names.begin(), names.end());
+        for (const auto &n : names) {
+            auto f = std::make_unique<GgufFile>((opt_.pack_dir + "/" + n).c_str());
+            if (n.find("Engram") != std::string::npos) {
+                engram_ = std::move(f);
+            } else {
+                if (f->find("general.architecture")) meta_ = f.get();
+                shards_.push_back(std::move(f));
+            }
+        }
+        if (!meta_ || !engram_) throw std::runtime_error("ds41: the pack's shard 1 or Engram file is missing");
+    }
+
+    const GgufTensor &pack_tensor(const std::string &name) const {
+        for (const auto &f : shards_) {
+            if (const GgufTensor *t = f->tensor(name)) return *t;
+        }
+        throw std::runtime_error("ds41: " + name + " not in the pack");
+    }
+
+    template<typename T>
+    std::vector<T> meta_array(const std::string &key) const {
+        const GgufValue *v = meta_->find(key);
+        if (!v || v->type != GgufType::array) throw std::runtime_error("ds41: metadata " + key + " missing");
+        std::vector<T> out(v->count);
+        for (uint64_t i = 0; i < v->count; ++i) {
+            if (v->element_type == GgufType::i32) {
+                int32_t x;
+                std::memcpy(&x, v->data + i * 4, 4);
+                out[i] = T(x);
+            } else if (v->element_type == GgufType::f32) {
+                float x;
+                std::memcpy(&x, v->data + i * 4, 4);
+                out[i] = T(x);
+            } else if (v->element_type == GgufType::u32) {
+                uint32_t x;
+                std::memcpy(&x, v->data + i * 4, 4);
+                out[i] = T(x);
+            } else {
+                throw std::runtime_error("ds41: metadata " + key + " element type");
+            }
+        }
+        return out;
+    }
+
+    void read_meta() {
+        const std::string A = "deepseek41.";
+        ratios_ = meta_array<int32_t>(A + "attention.compress_ratios");
+        kv_src_ = meta_array<int32_t>(A + "kv_source_layer_ids");
+        ix_src_ = meta_array<int32_t>(A + "index_source_layer_ids");
+        clamp_ = meta_array<float>(A + "swiglu_clamp_exp");
+        clamp_sh_ = meta_array<float>(A + "swiglu_clamp_shexp");
+        const auto el = meta_array<int32_t>(A + "engram.layer_ids");
+        engram_layers_[0] = uint32_t(el.at(0));
+        engram_layers_[1] = uint32_t(el.at(1));
+        eps_ = float(meta_->number(A + "attention.layer_norm_rms_epsilon"));
+        hc_eps_ = float(meta_->number(A + "hyper_connection.epsilon"));
+        hc_iters_ = uint32_t(meta_->integer(A + "hyper_connection.sinkhorn_iterations"));
+        theta_ = meta_->number(A + "rope.freq_base");
+        cmp_theta_ = meta_->number(A + "attention.compress_rope_freq_base");
+        factor_ = meta_->number(A + "rope.scaling.factor");
+        beta_fast_ = meta_->number(A + "rope.scaling.yarn_beta_fast");
+        beta_slow_ = meta_->number(A + "rope.scaling.yarn_beta_slow");
+        orig_ctx_ = double(meta_->integer(A + "rope.scaling.original_context_length"));
+        ngram_ = uint32_t(meta_->integer(A + "engram_max_ngram_size"));
+        eheads_ = uint32_t(meta_->integer(A + "engram_n_heads"));
+        pad_id_ = uint32_t(meta_->integer(A + "engram_pad_token_id"));
+        eos_ = meta_->find("tokenizer.ggml.eos_token_id") ? uint32_t(meta_->integer("tokenizer.ggml.eos_token_id")) : 1u;
+        if (meta_->integer(A + "embedding_length") != TT_DS41_DIM || meta_->integer(A + "expert_count") != TT_DS41_EXPERTS ||
+            meta_->integer(A + "expert_used_count") != TT_DS41_TOP_K || eheads_ * (ngram_ - 1u) != TT_DS41_ENGRAM_ROWS) {
+            throw std::runtime_error("ds41: the pack's geometry is not the firmware's");
+        }
+    }
+
+    bool in(const std::vector<int32_t> &v, uint32_t l) const {
+        return std::find(v.begin(), v.end(), int32_t(l)) != v.end();
+    }
+
+    // ------------------------------------------------------------------------------------------------ uploads
+    const TtqRecord &rec(const std::string &name) const { return ttq_->require(name); }
+    const uint8_t *bytes(const TtqRecord &r) const { return reinterpret_cast<const uint8_t *>(ttq_->data(r)); }
+
+    // n strips of raw_sb bytes (contiguous at src) to chip c: strip s on channel s & 7 at base + (s >> 3) * sb.
+    void put_strips(size_t c, uint32_t base, const uint8_t *src, uint32_t n, uint32_t raw_sb, uint32_t sb) {
+        const uint32_t per_ch = (n + 7u) / 8u;
+        std::vector<uint8_t> buf(size_t(per_ch) * sb);
+        for (uint32_t ch = 0; ch < 8u; ++ch) {
+            std::fill(buf.begin(), buf.end(), 0u);
+            uint32_t q = 0;
+            for (; q < per_ch && q * 8u + ch < n; ++q) {
+                std::memcpy(buf.data() + size_t(q) * sb, src + size_t(q * 8u + ch) * raw_sb, raw_sb);
+            }
+            if (q) rt_.session().write_dram(c, ch, base, buf.data(), size_t(q) * sb);
+        }
+    }
+
+    uint32_t alloc_strips(uint32_t n, uint32_t sb) { return rt_.alloc_dram_all_ch(((n + 7u) / 8u) * sb); }
+
+    // A BFP strip matrix (format 3 / 8): chip c's strips [first_c, first_c + n) of record r with K columns.
+    uint32_t load_bfp(const TtqRecord &r, uint32_t k, uint32_t per_chip, bool split, uint32_t bytes_per_col) {
+        const uint32_t raw = k * bytes_per_col, sb = q38bm_rt::align64(raw);
+        const uint32_t base = alloc_strips(per_chip, sb);
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            put_strips(c, base, bytes(r) + size_t(split ? c * per_chip : 0u) * raw, per_chip, raw, sb);
+        }
+        return base;
+    }
+
+    // BF16 rows (format 1, [rows][k]) as tensix strips: chip c's rows [first_c, first_c + 16 n).
+    std::vector<uint8_t> bf16_strips(const TtqRecord &r, uint32_t k, uint32_t first_row, uint32_t n) {
+        std::vector<uint8_t> out(size_t(n) * k * 32u);
+        const auto *rows = reinterpret_cast<const uint16_t *>(bytes(r));
+        for (uint32_t s = 0; s < n; ++s) {
+            pack_bf16_tensix_rows(rows + (size_t(first_row) + size_t(s) * 16u) * k, k, out.data() + size_t(s) * k * 32u);
+        }
+        return out;
+    }
+
+    uint32_t put_ch0(const void *src, uint32_t n_bytes) {
+        const uint32_t a = rt_.alloc_dram_ch0(std::max<uint32_t>(n_bytes, 64u));
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) rt_.session().write_dram(c, 0u, a, src, n_bytes);
+        return a;
+    }
+
+    std::vector<float> f32(const std::string &name) const {
+        const TtqRecord &r = rec(name);
+        std::vector<float> v(r.size / 4u);
+        std::memcpy(v.data(), bytes(r), r.size);
+        return v;
+    }
+
+    // RoPE rows of every position (ds_ref.rope_table): float32 freqs, angle = float(pos) * freq, cos / sin; rows on all channels.
+    uint32_t rope_table(bool yarn) {
+        constexpr uint32_t R = TT_DS41_ROPE_DIM;
+        const double base = yarn ? cmp_theta_ : theta_;
+        std::vector<float> fr(R / 2u);
+        for (uint32_t i = 0; i < R / 2u; ++i) fr[i] = float(1.0 / std::pow(base, double(2u * i) / double(R)));
+        if (yarn) {
+            auto corr = [&](double rot) { return double(R) * std::log(orig_ctx_ / (rot * 2.0 * M_PI)) / (2.0 * std::log(base)); };
+            const double low = std::max(std::floor(corr(beta_fast_)), 0.0), high = std::min(std::ceil(corr(beta_slow_)), double(R - 1u));
+            for (uint32_t i = 0; i < R / 2u; ++i) {
+                const float ramp = float(std::clamp((double(i) - low) / std::max(high - low, 1e-3), 0.0, 1.0));
+                const float smooth = 1.0f - ramp;
+                fr[i] = fr[i] / float(factor_) * (1.0f - smooth) + fr[i] * smooth;
+            }
+        }
+        const uint32_t n = opt_.max_ctx;
+        std::vector<float> rows(size_t(n) * R);
+        for (uint32_t p = 0; p < n; ++p) {
+            for (uint32_t i = 0; i < R / 2u; ++i) {
+                const float ang = float(p) * fr[i];
+                rows[size_t(p) * R + 2u * i] = float(std::cos(double(ang)));
+                rows[size_t(p) * R + 2u * i + 1u] = float(std::sin(double(ang)));
+            }
+        }
+        const uint32_t a = rt_.alloc_dram_all_ch(((n + 7u) / 8u) * 256u);
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) put_strips(c, a, reinterpret_cast<const uint8_t *>(rows.data()), n, 256u, 256u);
+        return a;
+    }
+
+    void load() {
+        constexpr uint32_t D = TT_DS41_DIM, NC = TT_DS41_CHIPS;
+        const uint32_t L = opt_.n_layers;
+        std::vector<Ds41LayerDesc> ld(L);
+        std::vector<uint32_t> ckv(L, 0u), ik(L, 0u);
+        uint32_t cmp_src = 0xFFFFFFFFu;
+        slots_.assign(L, std::vector<uint16_t>(TT_DS41_EXPERTS, uint16_t(TT_DS41_SLOT_MISS)));
+        for (uint32_t l = 0; l < L; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            const uint32_t ratio = uint32_t(ratios_.at(l));
+            const bool kv_s = ratio && in(kv_src_, l), ix_s = ratio && in(ix_src_, l);
+            // attention strips
+            std::vector<uint8_t> wa;
+            const TtqRecord &qa = rec(b + "attn_q_a.weight"), &kvw = rec(b + "attn_kv.weight");
+            const uint32_t sbA = q38bm_rt::align64(D * 17u), dA = alloc_strips(28u, sbA);
+            for (size_t c = 0; c < NC; ++c) {
+                wa.assign(bytes(qa) + size_t(c) * 20u * D * 17u, bytes(qa) + size_t(c + 1u) * 20u * D * 17u);
+                wa.insert(wa.end(), bytes(kvw) + size_t(c) * 8u * D * 17u, bytes(kvw) + size_t(c + 1u) * 8u * D * 17u);
+                put_strips(c, dA, wa.data(), 28u, D * 17u, sbA);
+            }
+            const uint32_t dB = load_bfp(rec(b + "attn_q_b.weight"), TT_DS41_Q_LORA, 512u, true, 17u);
+            const uint32_t dC = load_bfp(rec(b + "attn_output_a.weight"), 4096u, 128u, true, 17u);
+            const uint32_t dD = load_bfp(rec(b + "attn_output_b.weight"), 8192u, 80u, true, 17u);
+            uint32_t dCmp = 0, dIxp = 0, dIxq = 0, dIxk = 0, dState = 0;
+            const uint32_t sb16 = q38bm_rt::align64(D * 32u), sbIxq = q38bm_rt::align64(TT_DS41_Q_LORA * 32u);
+            if (kv_s) {
+                dCmp = alloc_strips(16u, sb16);
+                for (size_t c = 0; c < NC; ++c) {
+                    auto s = bf16_strips(rec(b + "attn_compressor_kv.weight"), D, uint32_t(c) * 128u, 8u);
+                    if (ratio == 2u) {
+                        const auto g = bf16_strips(rec(b + "attn_compressor_gate.weight"), D, uint32_t(c) * 128u, 8u);
+                        s.insert(s.end(), g.begin(), g.end());
+                    }
+                    put_strips(c, dCmp, s.data(), ratio == 2u ? 16u : 8u, D * 32u, sb16);
+                }
+                const uint32_t rows = opt_.max_ctx / ratio + 8u;
+                ckv[l] = rt_.alloc_dram_all_ch(((rows + 7u) / 8u) * 1024u);
+                ik[l] = rt_.alloc_dram_all_ch(((rows + 7u) / 8u) * 512u);
+                dState = rt_.alloc_dram_ch0(TT_DS41_CMP_STATE_BYTES);
+                if (ix_s) {
+                    const TtqRecord &r = rec(b + "indexer.attn_k.weight");
+                    dIxk = put_ch0(bytes(r), uint32_t(r.size));
+                }
+                cmp_src = l;
+            }
+            if (ix_s) {
+                dIxp = alloc_strips(2u, sb16);
+                const auto p = bf16_strips(rec(b + "indexer.proj.weight"), D, 0u, 2u);
+                put_strips(0u, dIxp, p.data(), 2u, D * 32u, sb16);
+                dIxq = alloc_strips(64u, sbIxq);
+                for (size_t c = 0; c < NC; ++c) {
+                    const auto q = bf16_strips(rec(b + "indexer.attn_q_b.weight"), TT_DS41_Q_LORA, uint32_t(c) * 1024u, 64u);
+                    put_strips(c, dIxq, q.data(), 64u, TT_DS41_Q_LORA * 32u, sbIxq);
+                }
+            }
+            const uint32_t dRing = rt_.alloc_dram_all_ch(16u * 1024u);
+            // the misc block (each chip its own: ix_proj's strips are chip 0's)
+            const uint32_t src_l = ratio ? cmp_src : l;
+            const uint32_t key_l = kv_s ? l : (ix_s ? last_kv_with_keys_ : 0u);
+            if (kv_s && ix_s) last_kv_with_keys_ = l;
+            const uint32_t misc_d = rt_.alloc_dram_ch0(16384u);
+            for (size_t c = 0; c < NC; ++c) {
+                std::vector<uint32_t> misc(4096u, 0u);
+                Ds41AttnDesc ad{};
+                ad.wa_dram = dA; ad.wa_sb = sbA; ad.wqb_dram = dB; ad.wqb_sb = q38bm_rt::align64(TT_DS41_Q_LORA * 17u);
+                ad.woa_dram = dC; ad.woa_sb = q38bm_rt::align64(4096u * 17u); ad.wob_dram = dD; ad.wob_sb = q38bm_rt::align64(8192u * 17u);
+                ad.ring_dram = dRing; ad.pos = 0u;
+                ad.flags = (ratio ? TT_DS41_ATT_COMPRESSED : 0u) | (kv_s ? TT_DS41_ATT_KV_SOURCE : 0u) | (ix_s ? TT_DS41_ATT_INDEX_SOURCE : 0u);
+                ad.ratio = ratio;
+                ad.cmp_dram = dCmp; ad.cmp_sb = sb16; ad.cmp_n = ratio == 2u ? 16u : 8u;
+                ad.ixp_dram = dIxp; ad.ixp_sb = sb16; ad.ixp_n = (c == 0u) ? 2u : 0u;
+                ad.ixq_dram = dIxq; ad.ixq_sb = sbIxq; ad.ixk_dram = dIxk; ad.state_dram = dState;
+                ad.ckv_dram = ratio ? ckv[src_l] : 0u;
+                ad.ik_dram = ratio ? ik[key_l] : 0u;
+                std::memcpy(misc.data(), &ad, sizeof(ad));
+                auto put = [&](uint32_t off, const std::vector<float> &v) { std::memcpy(misc.data() + off, v.data(), v.size() * 4u); };
+                put(TT_DS41_ATT_MISC_QN, f32(b + "attn_q_a_norm.weight"));
+                put(TT_DS41_ATT_MISC_KVN, f32(b + "attn_kv_a_norm.weight"));
+                if (kv_s) put(TT_DS41_ATT_MISC_CMPN, f32(b + "attn_compressor_norm.weight"));
+                if (kv_s && ix_s) put(TT_DS41_ATT_MISC_IXKN, f32(b + "indexer.k_norm.weight"));
+                put(TT_DS41_ATT_MISC_SINK, f32(b + "attn_sinks.weight"));
+                rt_.session().write_dram(c, 0u, misc_d, misc.data(), 16384u);
+            }
+            ld[l].attn_misc_dram = misc_d;
+            // mHC
+            for (uint32_t sub = 0; sub < 2u; ++sub) {
+                const std::string hb = b + (sub ? "hc_ffn_" : "hc_attn_");
+                const auto fn = f32(hb + "fn.weight");                       // [24][4 * 5120]
+                std::vector<float> own(size_t(TT_DS41_MHC_OWNERS) * TT_DS41_MHC_FN_FLOATS);
+                for (uint32_t o = 0; o < TT_DS41_MHC_OWNERS; ++o)
+                    for (uint32_t i = 0; i < TT_DS41_HC_MIX; ++i)
+                        for (uint32_t j = 0; j < TT_DS41_HC; ++j)
+                            std::memcpy(own.data() + size_t(o) * TT_DS41_MHC_FN_FLOATS + (i * TT_DS41_HC + j) * TT_DS41_MHC_DIMS,
+                                        fn.data() + size_t(i) * TT_DS41_HC * D + j * D + o * TT_DS41_MHC_DIMS, TT_DS41_MHC_DIMS * 4u);
+                const uint32_t blk = TT_DS41_MHC_FN_FLOATS * 4u;
+                const uint32_t dFn = rt_.alloc_dram_all_ch(((TT_DS41_MHC_OWNERS + 7u) / 8u) * blk);
+                for (size_t c = 0; c < NC; ++c) put_strips(c, dFn, reinterpret_cast<const uint8_t *>(own.data()), TT_DS41_MHC_OWNERS, blk, blk);
+                std::vector<float> bs(32u, 0.0f);
+                const auto base = f32(hb + "base.weight"), scale = f32(hb + "scale.weight");
+                std::copy(base.begin(), base.end(), bs.begin());
+                std::copy(scale.begin(), scale.end(), bs.begin() + TT_DS41_HC_MIX);
+                const uint32_t dMhc = put_ch0(bs.data(), 128u);
+                const auto norm = f32(b + (sub ? "ffn_norm.weight" : "attn_norm.weight"));
+                const uint32_t dNorm = put_ch0(norm.data(), D * 4u);
+                if (sub) { ld[l].fn_ffn_dram = dFn; ld[l].mhc_ffn_dram = dMhc; ld[l].ffn_norm_dram = dNorm; }
+                else { ld[l].fn_attn_dram = dFn; ld[l].mhc_attn_dram = dMhc; ld[l].attn_norm_dram = dNorm; }
+            }
+            // MoE
+            const uint32_t dR = alloc_strips(24u, sb16);
+            const auto rs = bf16_strips(rec(b + "ffn_gate_inp.weight"), D, 0u, 24u);
+            for (size_t c = 0; c < NC; ++c) put_strips(c, dR, rs.data(), 24u, D * 32u, sb16);
+            const uint32_t sbSh = q38bm_rt::align64(D * 17u), dShGu = alloc_strips(72u, sbSh);
+            const TtqRecord &sg = rec(b + "ffn_gate_shexp.weight"), &su = rec(b + "ffn_up_shexp.weight");
+            for (size_t c = 0; c < NC; ++c) {
+                std::vector<uint8_t> s(bytes(sg) + size_t(c) * 36u * D * 17u, bytes(sg) + size_t(c + 1u) * 36u * D * 17u);
+                s.insert(s.end(), bytes(su) + size_t(c) * 36u * D * 17u, bytes(su) + size_t(c + 1u) * 36u * D * 17u);
+                put_strips(c, dShGu, s.data(), 72u, D * 17u, sbSh);
+            }
+            const uint32_t dShDn = load_bfp(rec(b + "ffn_down_shexp.weight"), TT_DS41_MOE_INTER, 80u, true, 17u);
+            const TtqRecord &ids = rec(b + "ffn_exps.ids");
+            const uint32_t n_res = uint32_t(ids.size / 8u);
+            const auto *idp = reinterpret_cast<const int64_t *>(bytes(ids));
+            for (uint32_t q = 0; q < n_res; ++q) slots_[l][size_t(idp[q])] = uint16_t(q);
+            const uint32_t sbGu = q38bm_rt::align64(D * 9u), sbDn = q38bm_rt::align64(TT_DS41_MOE_INTER * 9u);
+            const uint32_t dGu = rt_.alloc_dram_all_ch(n_res * 9u * sbGu), dDn = rt_.alloc_dram_all_ch(n_res * 10u * sbDn);
+            const TtqRecord &eg = rec(b + "ffn_gate_exps.weight"), &eu = rec(b + "ffn_up_exps.weight"), &ed = rec(b + "ffn_down_exps.weight");
+            for (size_t c = 0; c < NC; ++c) {
+                for (uint32_t ch = 0; ch < 8u; ++ch) {                        // one write a channel: slot q's strips at (q * 9 + t / 8)
+                    std::vector<uint8_t> bg(size_t(n_res) * 9u * sbGu, 0u), bd(size_t(n_res) * 10u * sbDn, 0u);
+                    for (uint32_t q = 0; q < n_res; ++q) {
+                        for (uint32_t t = ch; t < 72u; t += 8u) {
+                            const TtqRecord &r = t < 36u ? eg : eu;
+                            const size_t strip = size_t(q) * 144u + c * 36u + (t % 36u);
+                            std::memcpy(bg.data() + (size_t(q) * 9u + t / 8u) * sbGu, bytes(r) + strip * D * 9u, D * 9u);
+                        }
+                        for (uint32_t s = ch; s < 80u; s += 8u) {
+                            const size_t strip = size_t(q) * 320u + c * 80u + s;
+                            std::memcpy(bd.data() + (size_t(q) * 10u + s / 8u) * sbDn, bytes(ed) + strip * TT_DS41_MOE_INTER * 9u,
+                                        TT_DS41_MOE_INTER * 9u);
+                        }
+                    }
+                    rt_.session().write_dram(c, ch, dGu, bg.data(), bg.size());
+                    rt_.session().write_dram(c, ch, dDn, bd.data(), bd.size());
+                }
+            }
+            const uint32_t dSlot = put_ch0(slots_[l].data(), TT_DS41_EXPERTS * 2u);
+            std::vector<uint32_t> mm(1024u, 0u);
+            Ds41MoeDesc md{};
+            md.rtr_dram = dR; md.rtr_sb = sb16; md.shgu_dram = dShGu; md.shgu_sb = sbSh;
+            md.shdn_dram = dShDn; md.shdn_sb = q38bm_rt::align64(TT_DS41_MOE_INTER * 17u);
+            md.gu_dram = dGu; md.gu_sb = sbGu; md.dn_dram = dDn; md.dn_sb = sbDn; md.slot_dram = dSlot;
+            md.lim = clamp_.at(l); md.lim_sh = clamp_sh_.at(l);
+            std::memcpy(mm.data(), &md, sizeof(md));
+            const auto bias = f32(b + "exp_probs_b.bias");
+            std::memcpy(mm.data() + TT_DS41_MOE_MISC_BIAS, bias.data(), bias.size() * 4u);
+            ld[l].moe_misc_dram = put_ch0(mm.data(), 4096u);
+            // the lane's expert rows in the pack
+            lane_[l] = {&pack_tensor(b + "ffn_gate_exps.weight"), &pack_tensor(b + "ffn_up_exps.weight"),
+                        &pack_tensor(b + "ffn_down_exps.weight")};
+            std::fprintf(stderr, "[ds41] layer %u loaded (%u resident experts, DRAM %u MB a channel used)\n", l, n_res, rt_.dram_used_mb() / 8u);
+        }
+        // Engram, head, RoPE, inputs, lane record, dump
+        Ds41GlobalDesc gd{};
+        gd.n_layers = L;
+        gd.hc_iters = hc_iters_;
+        gd.eps = eps_;
+        gd.hc_eps = hc_eps_;
+        for (uint32_t k = 0; k < 2u; ++k) {
+            const uint32_t l = engram_layers_[k];
+            gd.engram_layer[k] = l < L ? l : 0xFFFFFFFFu;
+            if (l >= L) continue;
+            const std::string b = "blk." + std::to_string(l) + ".";
+            Ds41TailDesc ed{};
+            ed.wkv_dram = load_bfp(rec(b + "engram_wkv.weight"), TT_DS41_ENGRAM_IN, 400u, true, 17u);
+            ed.wkv_sb = q38bm_rt::align64(TT_DS41_ENGRAM_IN * 17u);
+            const auto qk = f32(b + "engram_qk.weight");
+            ed.qk_dram = put_ch0(qk.data(), uint32_t(qk.size() * 4u));
+            ed.eps = eps_;
+            gd.engram_misc_dram[k] = put_ch0(&ed, sizeof(ed));
+        }
+        Ds41TailDesc td{};
+        td.head_dram = load_bfp(rec("output.weight"), D, TT_DS41_VOCAB_CHIP / 16u, true, 17u);
+        td.head_sb = q38bm_rt::align64(D * 17u);
+        const auto on = f32("output_norm.weight");
+        td.onorm_dram = put_ch0(on.data(), D * 4u);
+        td.eps = eps_;
+        gd.tail_misc_dram = put_ch0(&td, sizeof(td));
+        gd.rope_plain_dram = rope_table(false);
+        gd.rope_yarn_dram = rope_table(true);
+        gd.embed_in_dram = embed_in_ = rt_.alloc_dram_ch0(D * 4u);
+        gd.engram_in_dram = engram_in_ = rt_.alloc_dram_ch0(2u * TT_DS41_ENGRAM_IN * 2u);
+        gd.lane_rec_dram = lane_rec_ = rt_.alloc_dram_ch0(64u + D * 2u);
+        gd.dump_dram = dump_dram_ = opt_.dump ? rt_.alloc_dram_ch0(L * TT_DS41_HC * D * 4u) : 0u;
+        std::vector<uint8_t> desc(TT_DS41_FWD_DESC_BYTES, 0u);
+        std::memcpy(desc.data(), &gd, sizeof(gd));
+        std::memcpy(desc.data() + 256u, ld.data(), ld.size() * sizeof(Ds41LayerDesc));
+        gdesc_ = put_ch0(desc.data(), uint32_t(desc.size()));
+        const uint32_t zero[16] = {};
+        rt_.session().write_dram(0u, 0u, lane_rec_, zero, 64u);
+        // the Engram hash tables (I64 records)
+        tmap_ = i64("engram_token_map.weight");
+        mult_ = i64("engram_multipliers.weight");
+        primes_ = i64("engram_primes.weight");
+        offs_ = i64("engram_offsets.weight");
+        embd_ = &pack_tensor("token_embd.weight");
+        for (uint32_t k = 0; k < 2u; ++k) {
+            const GgufTensor *t = engram_->tensor("blk." + std::to_string(engram_layers_[k]) + ".engram_embd.weight");
+            if (!t) throw std::runtime_error("ds41: Engram table missing");
+            etab_[k] = t;
+        }
+    }
+
+    std::vector<int64_t> i64(const std::string &name) const {
+        const TtqRecord &r = rec(name);
+        std::vector<int64_t> v(r.size / 8u);
+        std::memcpy(v.data(), bytes(r), r.size);
+        return v;
+    }
+
+    // ------------------------------------------------------------------------------------------------ per token
+    // ds_ref.EngramHasher.ids for one position: the table rows [2][24] of the n-grams ending at pos.
+    void engram_rows(const std::vector<int32_t> &hist, uint32_t pos, int64_t rows[2][TT_DS41_ENGRAM_ROWS]) const {
+        const int64_t pad = tmap_.at(pad_id_);
+        std::vector<int64_t> toks(ngram_);
+        for (uint32_t s = 0; s < ngram_; ++s) toks[s] = (pos >= s) ? tmap_.at(size_t(hist.at(pos - s))) : pad;
+        for (uint32_t L = 0; L < 2u; ++L) {
+            uint64_t rolling = uint64_t(toks[0]) * uint64_t(mult_[L * ngram_]);
+            for (uint32_t k = 1; k < ngram_; ++k) {
+                rolling ^= uint64_t(toks[k]) * uint64_t(mult_[L * ngram_ + k]);
+                for (uint32_t h = 0; h < eheads_; ++h) {
+                    const uint32_t col = (k - 1u) * eheads_ + h;
+                    const int64_t p = primes_[L * (ngram_ - 1u) * eheads_ + col];
+                    int64_t r = int64_t(rolling) % p;
+                    if (r < 0) r += p;
+                    rows[L][col] = r + offs_[L * (ngram_ - 1u) * eheads_ + col];
+                }
+            }
+        }
+    }
+
+    void write_inputs(const std::vector<int32_t> &hist, uint32_t pos) {
+        constexpr uint32_t D = TT_DS41_DIM;
+        const uint32_t tok = uint32_t(hist.at(pos));
+        const size_t rb = embd_rb_ ? embd_rb_ : (embd_rb_ = size_t(D / 256u) * 176u);   // Q5_K: 176 B a 256-value block
+        std::vector<float> e(D);
+        ds41_dequant(embd_->type, embd_->data + tok * rb, e.data(), D);
+        std::vector<uint16_t> eg(2u * TT_DS41_ENGRAM_IN);
+        int64_t rows[2][TT_DS41_ENGRAM_ROWS];
+        engram_rows(hist, pos, rows);
+        std::vector<float> row(TT_DS41_ENGRAM_DIM);
+        for (uint32_t L = 0; L < 2u; ++L) {
+            for (uint32_t j = 0; j < TT_DS41_ENGRAM_ROWS; ++j) {
+                ds41_dequant(etab_[L]->type, etab_[L]->data + size_t(rows[L][j]) * 144u, row.data(), TT_DS41_ENGRAM_DIM);
+                for (uint32_t d = 0; d < TT_DS41_ENGRAM_DIM; ++d) eg[L * TT_DS41_ENGRAM_IN + j * TT_DS41_ENGRAM_DIM + d] = q38_f32_to_bf16(row[d]);
+            }
+        }
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            rt_.session().write_dram(c, 0u, embed_in_, e.data(), D * 4u);
+            rt_.session().write_dram(c, 0u, engram_in_, eg.data(), eg.size() * 2u);
+        }
+    }
+
+    // TT_DS41_OP_FORWARD with the CPU lane served while it runs.
+    void run_forward(uint32_t pos, uint32_t flags, BmStatus &st0) {
+        ++seq_;
+        while (seq_ == 0u || seq_ == 0xB007B472u || seq_ == TT_BM_OP_STOP) ++seq_;
+        BmCmd cmd{};
+        cmd.seq = seq_;
+        cmd.op = TT_DS41_OP_FORWARD;
+        cmd.rows = 1u;
+        cmd.arg0 = gdesc_;
+        cmd.arg1 = pos;
+        cmd.arg2 = flags;
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            rt_.session().write_root_l1(c, TT_BM_L1_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, sizeof(cmd) - 4u);
+        }
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) rt_.session().write_root_l1_u32(c, TT_BM_L1_CMD_ADDR, cmd.seq);
+        lane_ms_ = 0.0;
+        lane_records_ = 0u;
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+            if (flags & TT_DS41_FWD_LANE) serve_lane(cmd.seq);
+            bool done = true;
+            for (size_t c = 0; c < TT_DS41_CHIPS; ++c) done = done && rt_.session().read_root_l1_u32(c, TT_BM_L1_STATUS_ADDR) == cmd.seq;
+            if (done) break;
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 120.0) {
+                throw std::runtime_error("ds41: forward timed out at position " + std::to_string(pos));
+            }
+        }
+        rt_.session().read_root_l1(0u, TT_BM_L1_STATUS_ADDR, &st0, sizeof(st0));
+    }
+
+    void serve_lane(uint32_t seq) {
+        uint32_t hdr[16];
+        rt_.session().read_dram(0u, 0u, lane_rec_, hdr, 64u);
+        const uint32_t tag = hdr[0];
+        if (tag == last_tag_ || (tag >> 6) != (seq & 0x03FFFFFFu)) return;
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint32_t layer = hdr[1];
+        std::vector<uint16_t> xb(TT_DS41_DIM);
+        rt_.session().read_dram(0u, 0u, lane_rec_ + 64u, xb.data(), TT_DS41_DIM * 2u);
+        std::vector<float> x(TT_DS41_DIM), y(TT_DS41_DIM, 0.0f);
+        for (uint32_t i = 0; i < TT_DS41_DIM; ++i) x[i] = q38_bf16_to_f32(xb[i]);
+        if (layer >= TT_DS41_LAYERS) throw std::runtime_error("ds41: lane record for layer " + std::to_string(layer));
+        const auto &le = lane_[layer];
+        const size_t row13 = size_t(le.g->shape[0]) / 256u * block_bytes(le.g->type);
+        const size_t row2 = size_t(le.d->shape[0]) / 256u * block_bytes(le.d->type);
+        for (uint32_t j = 0; j < TT_DS41_TOP_K; ++j) {                   // the record's picks are in ascending id
+            const uint32_t e = hdr[3 + j];
+            if (!(slots_[layer][e] & TT_DS41_SLOT_MISS)) continue;
+            float wt;
+            std::memcpy(&wt, &hdr[9 + j], 4);
+            Ds41LaneExpert ex{reinterpret_cast<const uint8_t *>(le.g->data) + size_t(e) * TT_DS41_MOE_INTER * row13,
+                              reinterpret_cast<const uint8_t *>(le.u->data) + size_t(e) * TT_DS41_MOE_INTER * row13,
+                              reinterpret_cast<const uint8_t *>(le.d->data) + size_t(e) * TT_DS41_DIM * row2, le.g->type, le.d->type};
+            ds41_lane_expert(ex, x.data(), wt, clamp_.at(layer), y.data(), opt_.lane_threads);
+        }
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            rt_.session().write_root_l1(c, TT_DS41_L1_LANE_P3_ADDR, y.data() + c * TT_DS41_DIM_CHIP, TT_DS41_DIM_CHIP * 4u);
+            rt_.session().write_root_l1_u32(c, TT_DS41_L1_LANE_SEQ_ADDR, tag);
+        }
+        last_tag_ = tag;
+        ++lane_records_;
+        lane_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    static size_t block_bytes(uint32_t type) {
+        switch (type) {
+        case 16: return 66;     // IQ2_XXS
+        case 17: return 74;     // IQ2_XS
+        case 29: return 56;     // IQ1_M
+        default: throw std::runtime_error("ds41: the lane has no row size for ggml type " + std::to_string(type));
+        }
+    }
+
+    struct LaneTensors {
+        const GgufTensor *g = nullptr, *u = nullptr, *d = nullptr;
+    };
+
+    Options opt_;
+    q38bm_rt::Qwen38BmRuntime rt_;
+    std::unique_ptr<TtqFile> ttq_;
+    std::vector<std::unique_ptr<GgufFile>> shards_;
+    std::unique_ptr<GgufFile> engram_;
+    GgufFile *meta_ = nullptr;
+    std::vector<int32_t> ratios_, kv_src_, ix_src_;
+    std::vector<float> clamp_, clamp_sh_;
+    uint32_t engram_layers_[2] = {1u, 14u};
+    float eps_ = 1e-20f, hc_eps_ = 1e-6f;
+    uint32_t hc_iters_ = 20u, ngram_ = 4u, eheads_ = 8u, pad_id_ = 2u, eos_ = 1u;
+    double theta_ = 10000.0, cmp_theta_ = 160000.0, factor_ = 16.0, beta_fast_ = 32.0, beta_slow_ = 1.0, orig_ctx_ = 65536.0;
+    std::vector<std::vector<uint16_t>> slots_;
+    LaneTensors lane_[TT_DS41_LAYERS];
+    uint32_t last_kv_with_keys_ = 0u;
+    std::vector<int64_t> tmap_, mult_, primes_, offs_;
+    const GgufTensor *embd_ = nullptr;
+    size_t embd_rb_ = 0;
+    const GgufTensor *etab_[2] = {nullptr, nullptr};
+    uint32_t gdesc_ = 0, embed_in_ = 0, engram_in_ = 0, lane_rec_ = 0, dump_dram_ = 0;
+    uint32_t seq_ = 0x00100000u, last_tag_ = 0u, lane_records_ = 0u;
+    double lane_ms_ = 0.0, load_s_ = 0.0;
+};
+
+} // namespace ds41host

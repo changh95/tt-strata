@@ -33,7 +33,7 @@ def rules(ctx):
                  'qwen38_dec_check.cpp', 'qwen38_dec_dev.cpp', 'qwen38_bm_check.cpp', 'qwen38_bm_dev.cpp',
                  'qwen38_pf_check.cpp', 'qwen38_pf_dev.cpp', 'qwen38_sample_check.cpp', 'qwen38_grammar_check.cpp',
                  'qwen38_t5_check.cpp', 'qwen38_vision.cpp', 'qwen38_serve.cpp', 'tt_backend.cpp', 'unicode.cpp',
-                 'ds41_bm_check.cpp']
+                 'ds41_bm_check.cpp', 'ds41_run.cpp']
     # Host libraries that tests link and model repositories build on, outside the tt-lab binary.
     library_files = ['chat.cpp', 'json.cpp', 'sampling.cpp', 'serve.cpp', 'session.cpp']
     for file in library_files:
@@ -61,6 +61,9 @@ def rules(ctx):
         if file == 'qwen38_bm_check.cpp':
             # tt-strata Q-L A3: bench/component-test ops live in brisc_qwen38_batch_mtp_test.inc so the serving image has room.
             inputs += ['_out/brisc_qwen38_batch_mtp_test.inc']
+            extra_opts = ['-ffp-contract=off']
+        if file == 'ds41_run.cpp':
+            inputs += ['_out/brisc_ds41_bm.inc']
             extra_opts = ['-ffp-contract=off']
         if file == 'ds41_bm_check.cpp':
             # tt-strata Q-D D3: the DeepSeek decode test image for `tt-lab ds41-bm-check`.
@@ -102,7 +105,7 @@ def rules(ctx):
     ctx.rule(['_out/cpuk.stamp', *cpuk_libs], 'tools/build_cpu_kernels.sh',
              cmd=['bash', 'tools/build_cpu_kernels.sh', '_out/cpuk.stamp'])
     lane_opts = ['-isystem', '../../../../include', '-isystem', '../../../../third_party/strata-ggml/ggml/include']
-    for file in ['qwen38_cpu_lane_pool.cpp', 'qwen38_cpu_lane_pool_test.cpp']:
+    for file in ['qwen38_cpu_lane_pool.cpp', 'qwen38_cpu_lane_pool_test.cpp', 'ds41_lane.cpp']:
         o_file = f'_out/{file.replace(".cpp", ".o")}'
         ctx.rule(o_file, f'src/{file}', cmd=['g++', *compile_opts, *lane_opts, '-MMD', '-c', f'src/{file}', '-o', o_file],
                  depfile=o_file.replace('.o', '.d'))
@@ -112,7 +115,7 @@ def rules(ctx):
 
     # tt-lab links the lane pool too: its `serve` builds the same engine (qwen38_engine.h registers the pool when the lane is on).
     target = '_out/tt-lab'
-    tt_lab_inputs = [*o_files, '_out/qwen38_cpu_lane_pool.o']
+    tt_lab_inputs = [*o_files, '_out/qwen38_cpu_lane_pool.o', '_out/ds41_lane.o']
     ctx.rule(target, [*tt_lab_inputs, *cpuk_libs],
              cmd=['g++', *compile_opts, *tt_lab_inputs, *cpuk_libs, '-o', target, '-ldl', '-lpthread', '-lm'])
 
@@ -345,7 +348,7 @@ def rules(ctx):
                     'src/qwen38_bm_fw.h', 'src/qwen38_bm_noc.h', 'src/qwen38_bm_eth.h', 'src/qwen38_bm_mvmul.h',
                     'src/qwen38_bm_mvmul_run.h', 'src/qwen38_bm_sfpu.h', 'src/qwen38_switch_fw.h', 'src/ds41_fw.h', 'src/ds41_bm_fw.h',
                     'src/ds41_mhc_math.h', 'src/ds41_mhc.h', 'src/ds41_attn_math.h', 'src/ds41_attn.h',
-                    'src/ds41_moe_math.h', 'src/ds41_moe.h', 'src/ds41_tail.h']
+                    'src/ds41_moe_math.h', 'src/ds41_moe.h', 'src/ds41_tail.h', 'src/ds41_desc.h', 'src/ds41_forward.h']
     for name, defs in (('brisc_ds41_bm', []), ('brisc_ds41_bm_test', ['-DTT_DS41_TEST=1'])):
         ctx.rule(f'_out/{name}.elf', ds41_fw_deps,
                  cmd=[sfpi_gxx, *q38_fw_opts, *defs, '-DQ38_MATH_OUTLINE=1', '-ffunction-sections', '-fdata-sections',
