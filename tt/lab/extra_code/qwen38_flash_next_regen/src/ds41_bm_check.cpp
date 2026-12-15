@@ -896,7 +896,7 @@ void prefill_state(q38bm_rt::Qwen38BmRuntime &rt, AttnState &s, uint32_t pos, ui
         upload_rows(rt, s.dCkv, reinterpret_cast<const uint8_t *>(s.ckv.data()), rows, 1024u);
         upload_rows(rt, s.dIk, reinterpret_cast<const uint8_t *>(s.ik.data()), rows, 512u);
     }
-    for (size_t c = 0; c < rt.num_chips(); ++c) rt.session().write_dram(c, 0u, s.dState, s.cst.data(), 4096u);
+    for (size_t c = 0; c < rt.num_chips(); ++c) rt.session().write_dram(c, 0u, s.dState, s.cst.data(), s.cst.size() * 4u);
 }
 
 bool check_attn(q38bm_rt::Qwen38BmRuntime &rt) {
@@ -913,7 +913,7 @@ bool check_attn(q38bm_rt::Qwen38BmRuntime &rt) {
         s->dRing = rt.alloc_dram_all_ch(16u * 1024u);
         s->dCkv = rt.alloc_dram_all_ch(1024u * 1024u);                    // up to 8,192 rows
         s->dIk = rt.alloc_dram_all_ch(1024u * 512u);
-        s->dState = rt.alloc_dram_all_ch(4096u);
+        s->dState = rt.alloc_dram_all_ch(TT_DS41_CMP_STATE_BYTES);
     }
     std::vector<uint32_t> topk;
     bool ok = true;

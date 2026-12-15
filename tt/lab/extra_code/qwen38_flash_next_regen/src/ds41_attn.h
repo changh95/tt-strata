@@ -149,14 +149,14 @@ static void ds41_attn_compress_root(const Ds41AttnDesc &a, const float *cmp_kv, 
     bool done = false;
     if (a.ratio == 2u) {
         float *st = (float *)TT_DS41_L1_ROOT_STATE_ADDR;                  // ks [2][512], ss [2][512]
-        noc_read_async(g_cfg.dram_coord[0], a.state_dram, TT_DS41_L1_ROOT_STATE_ADDR, 4096u, ID_SYNC);
+        noc_read_async(g_cfg.dram_coord[0], a.state_dram, TT_DS41_L1_ROOT_STATE_ADDR, TT_DS41_CMP_STATE_BYTES, ID_SYNC);
         noc_wait_id(NOC0_BASE, ID_SYNC);
         const uint32_t slot = a.pos & 1u;
         for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
             st[slot * TT_DS41_HEAD_DIM + d] = cmp_kv[d];
             st[2u * TT_DS41_HEAD_DIM + slot * TT_DS41_HEAD_DIM + d] = cmp_sc[d];
         }
-        noc_write_async(g_cfg.dram_coord[0], a.state_dram, TT_DS41_L1_ROOT_STATE_ADDR, 4096u, ID_SYNC);
+        noc_write_async(g_cfg.dram_coord[0], a.state_dram, TT_DS41_L1_ROOT_STATE_ADDR, TT_DS41_CMP_STATE_BYTES, ID_SYNC);
         noc_wait_id(NOC0_BASE, ID_SYNC);
         if (slot == 1u) {
             ds41_cmp_pool2(st, st + 2u * TT_DS41_HEAD_DIM, lat);

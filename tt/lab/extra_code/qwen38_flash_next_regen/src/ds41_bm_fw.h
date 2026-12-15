@@ -50,12 +50,13 @@
 #define TT_DS41_L1_ATT_PAIRS_AG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0xC000u)     // every core: each chip's top-512 (score, row), gathered
 // The root's private scratch (lead 0's L1 above batch_mtp's P2P receive banks; no multicast lands here).
 #define TT_DS41_L1_ROOT_VEC_ADDR 0x119000u           // 16 KB: qa [1280], kv [512], cmp kv [512], cmp score [512], latent [512], key [128]
-#define TT_DS41_L1_ROOT_STATE_ADDR 0x11D000u         // 4 KB: a ratio-2 compressor's ks [2][512], ss [2][512]
-#define TT_DS41_L1_ROOT_IXK_ADDR 0x11E000u           // 16 KB: 16 rows of ix_wk (BF16 [16][512]) at a time
-#define TT_DS41_L1_ROOT_SCORES_ADDR 0x122000u        // 64 KB: the chip's quarter of index scores (<= 16,384 rows)
-#define TT_DS41_L1_ROOT_SEL_ADDR 0x132000u           // 16 KB: top-k pairs (local, then merged)
-#define TT_DS41_L1_ROOT_BITS_ADDR 0x136000u          // 16 KB: the ascending-rows bitmap (<= 131,072 rows)
-#define TT_DS41_L1_ROOT_END 0x13A000u
+#define TT_DS41_L1_ROOT_STATE_ADDR 0x11D000u         // 8 KB: a ratio-2 compressor's ks [2][512], ss [2][512] FP32
+#define TT_DS41_CMP_STATE_BYTES 8192u
+#define TT_DS41_L1_ROOT_IXK_ADDR 0x11F000u           // 16 KB: 16 rows of ix_wk (BF16 [16][512]) at a time
+#define TT_DS41_L1_ROOT_SCORES_ADDR 0x123000u        // 64 KB: the chip's quarter of index scores (<= 16,384 rows)
+#define TT_DS41_L1_ROOT_SEL_ADDR 0x133000u           // 16 KB: top-k pairs (local, then merged)
+#define TT_DS41_L1_ROOT_BITS_ADDR 0x137000u          // 16 KB: the ascending-rows bitmap (<= 131,072 rows)
+#define TT_DS41_L1_ROOT_END 0x13B000u
 #define TT_DS41_MAX_SCORE_ROWS 16384u                // rows a chip scores (n / 4): contexts up to 32K at ratio 2, 64K at ratio 1
 #define TT_DS41_L1_MHC_PARTS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x60000u)   // root: 80 x 128 B owner partials
 #define TT_DS41_L1_MHC_PARAMS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x63000u)  // every core: Ds41MhcParams (128 B)
@@ -78,6 +79,9 @@ static_assert(TT_DS41_L1_ATT_IXQ_AG_ADDR + 4u * 4096u <= TT_DS41_L1_ATT_PAIRS_AG
 static_assert(TT_DS41_L1_ATT_PAIRS_AG_ADDR + 4u * 4096u <= TT_DS41_L1_ATT_ROOT_PARTS_ADDR);
 static_assert(TT_BM_L1_P2P_RX_ADDR + 2u * TT_BM_P2P_BANK_BYTES <= TT_DS41_L1_ROOT_VEC_ADDR);
 static_assert(TT_DS41_L1_ROOT_SCORES_ADDR + TT_DS41_MAX_SCORE_ROWS * 4u <= TT_DS41_L1_ROOT_SEL_ADDR);
+static_assert(TT_DS41_L1_ROOT_STATE_ADDR + TT_DS41_CMP_STATE_BYTES <= TT_DS41_L1_ROOT_IXK_ADDR);
+static_assert(TT_DS41_L1_ROOT_IXK_ADDR + 16u * 1024u <= TT_DS41_L1_ROOT_SCORES_ADDR);
+static_assert(4u * 512u * 4u == TT_DS41_CMP_STATE_BYTES);
 static_assert(TT_DS41_L1_ROOT_END <= TT_BM_L1_LEAD_GR_TMP_ADDR);
 static_assert(TT_DS41_L1_MHC_PSRC_ADDR + 128u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000u);
 static_assert(TT_DS41_L1_W_STAGE_ADDR + 2u * TT_DS41_W_SLOT_STRIDE == TT_DS41_L1_SCRATCH_ADDR);
