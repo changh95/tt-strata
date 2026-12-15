@@ -838,3 +838,33 @@ R (rows) stays a parameter as in batch_mtp. D3 runs R = 1. D4 (users) and D5 (DS
 | head | 2,020 | 373 us | 471 GB/s |
 
 The head stream is DRAM-bound at D2-a's measured rate.
+
+### D3-3b: mHC on the device (queue316 / queue317, 2026-12-15)
+
+**Design.**
+- The 4 x 5120 FP32 state is split over 80 owner helpers: owner o holds dims 64o..64o+63 of all 4 streams.
+- The owners compute:
+  - the 26 partials (sum h^2, the 24 hc_fn dots, sum x^2);
+  - x = sum_j pre_in[j] h[j] with the previous sub-block's pre-mix.
+- The root sums the partials in owner order, runs `hc_split_sinkhorn` (20 iterations) and multicasts a 128-byte parameter block:
+  pre, post, comb, and the input norm's scale.
+- The owners write `rms_norm(x) * w` as BF16 into X_ACT, which the root then multicasts.
+- After the sub-block, `hc_post` is local to each owner.
+- The arithmetic is `src/ds41_mhc_math.h`, written once and compiled for the firmware and for the host proxy with
+  `-ffp-contract=off`.
+
+**Check.**
+- `ds41-bm-check --only mhc` runs 3 synthetic cases:
+  - a one-hot pre-mix with a unit-scale state;
+  - a mixed pre-mix with a large state;
+  - a mixed pre-mix with a small state.
+- **Bit-exact on all 4 chips:** 0 bit differences in the normed input (BF16), the parameter block and the state after `hc_post`.
+- **Against ds_ref's formulas in double:** params within 1-8e-6, the normed input within BF16 rounding (3.9e-3), the state within
+  0.4-1.4e-6 of the terms' magnitude.
+- queue316 had the same 0 bit differences, but its meaning check measured the state error against the result, and cancelling sums
+  failed it at 2.6e-4. queue317 measures against the terms' magnitude: `VERDICT D3-3b: PASS`, the matvec cases unchanged.
+
+**Speed (a D5 item).**
+- A sub-block takes 156 us: scalar FP32 on the owners plus three rounds.
+- With 80 sub-blocks a token, that is 12.5 ms a token, half of the decode estimate.
+- The SFPU (32 lanes) and fewer rounds should cut it several-fold; not done in D3.
