@@ -1074,3 +1074,33 @@ add up to the file sizes; the Qwen images stay byte-identical.
 - 224.1 ms a token, of which 172.6 ms in the CPU lane. A ds_ref job shared the CPU during this run (cpu.sh's poll missed the
   2-second thermal wait), and the lane read the pack's codes from SSD the first time each expert was used. Speed is reported from
   queue328, with the CPU otherwise idle.
+
+### D3a: gate, device part (queue328, 2026-12-16)
+
+Build f27646b8, the prompt fed through decode, the CPU lane on, every run a fresh `tt-lab ds41-run` process (loaded in 94.8-99.4 s).
+`VERDICT D3a device part: PASS`.
+
+| check | result |
+| --- | --- |
+| 13 streams (prompts 18-2,119 tokens, 96 new max), run twice | **bit-identical** (ids and EOS of all 13 rows) |
+| GSM8K first 10 (512 new max, greedy) | **10 / 10 correct**, every answer ends with EOS (45-248 new tokens). ds_ref: 10 / 10 (D1) |
+| 'code' stream against ds_ref's own greedy stream (device weights) | 96 / 96 tokens equal |
+| 'chat' stream against ds_ref's own greedy stream | equal for 11 tokens, then different (judged below) |
+
+Decode speed (reported; batch 1, the prompt fed through decode, chips 59-65 C mean and 71 C max, AICLK median 1,350 MHz, no
+trips; the CPU otherwise idle, Tctl up to 86.8 C):
+
+| run | decode steps | ms a token | tok/s | of which the CPU lane |
+| --- | --- | --- | --- | --- |
+| 13 streams (a) | 1,039 | 106.7 | 9.37 | 38.8 ms |
+| GSM8K-10 | 1,376 | 103.0 | 9.71 | 34.9 ms |
+| 13 streams (b) | 1,039 | 108.3 | 9.23 | 40.5 ms |
+
+- Rows run at 87-116 ms a token, except 'document' (2,119-token prompt) at 167-170 ms: attention over compressed rows grows with
+  the context.
+- The lane takes 23-59 ms a token. In queue327 it took 172.6 ms: there a ds_ref job shared the CPU, and every expert was read from
+  SSD the first time.
+- Speed is D5's work (DSpark, swaps, a multi-token lane); D3 only reports it.
+
+The gate's other part, hard ≤ 15 against ds_ref with the device's weights, is CPU work on run a's streams
+(`<data>/handoff/2026-12-16/d3-judge.sh`).
