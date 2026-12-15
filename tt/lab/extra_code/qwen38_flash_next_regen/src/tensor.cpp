@@ -110,8 +110,46 @@ size_t tensor_row_bytes(const GgufTensor &tensor) {
             }
             return n / 32 * 17; // E8M0 scale + 32 packed E2M1 values
         default:
-            throw std::runtime_error("unsupported tensor type " + std::to_string(tensor.type));
+            break;
     }
+    // Other ggml types only need their sizes here (the DeepSeek pack's shards are opened to read rows, not to compute):
+    // type -> elements and bytes per block, from ggml-common.h (as tt/tools/gguf_header.py).
+    struct Block {
+        uint32_t type, elements, bytes;
+    };
+    static constexpr Block blocks[] = {
+        {1, 1, 2},      // F16
+        {10, 256, 84},  // Q2_K
+        {11, 256, 110}, // Q3_K
+        {12, 256, 144}, // Q4_K
+        {13, 256, 176}, // Q5_K
+        {14, 256, 210}, // Q6_K
+        {16, 256, 66},  // IQ2_XXS
+        {17, 256, 74},  // IQ2_XS
+        {18, 256, 98},  // IQ3_XXS
+        {19, 256, 50},  // IQ1_S
+        {20, 32, 18},   // IQ4_NL
+        {21, 256, 110}, // IQ3_S
+        {22, 256, 82},  // IQ2_S
+        {23, 256, 136}, // IQ4_XS
+        {24, 1, 1},     // I8
+        {25, 1, 2},     // I16
+        {26, 1, 4},     // I32
+        {27, 1, 8},     // I64
+        {28, 1, 8},     // F64
+        {29, 256, 56},  // IQ1_M
+        {30, 1, 2},     // BF16
+    };
+    for (const Block &block : blocks) {
+        if (block.type == tensor.type) {
+            if (n % block.elements) {
+                throw std::runtime_error("tensor type " + std::to_string(tensor.type) + ": row of " + std::to_string(n) +
+                                         " is not a multiple of " + std::to_string(block.elements));
+            }
+            return n / block.elements * block.bytes;
+        }
+    }
+    throw std::runtime_error("unsupported tensor type " + std::to_string(tensor.type));
 }
 
 size_t tensor_bytes(const GgufTensor &tensor) {
