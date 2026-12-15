@@ -501,7 +501,7 @@ gives cycles, which the clock does not change, and times at the serving clock of
   entries of 8 bytes = 256 KB of L1: one table word per 4 values); batching, which shares one decode among all rows that use the
   expert. Even 10x leaves path B's decode at about 8 ms a token, 3x path A's resident read.
 
-### D2-b: BFP4 experts against the pack's own codes (first results, 2026-12-15)
+### D2-b: BFP4 experts against the pack's own codes (2026-12-15)
 
 Streams: DeepSeek's greedy answers (96 new tokens or EOS) to the 13 Qwen replay prompts (chat, code, document 2,119 tokens, ..., summary;
 user text recovered from the Qwen token ids by `tt/ref/ds_compare.py prompts`, no system line), from ds_ref with the pack's experts
@@ -514,6 +514,9 @@ the stream's token (exact), within 0.25 nat of it (near), or not (hard): gate G5
 | the same pack form, `--act-quant model` (self-check) | 1,048 | 1,018 | 13 | **17** |
 | BFP4 experts, `--act-quant model` | 1,048 | 994 | 13 | **41** |
 | forward: streams from BFP4 experts, judged by the pack form (`--act-quant model`; Qwen's Ref A' direction) | 1,052 | 999 | 12 | **41** |
+| the same pack form, `--act-quant off` (self-check; streams made with `off`) | 1,055 | 1,055 | 0 | **0** |
+| BFP4 experts, `--act-quant off` (BFP4's own effect) | 1,055 | 1,012 | 9 | **34** |
+| the pack form with `--act-quant model` on the `off` streams (what the FP8 simulation alone moves) | 1,055 | 1,023 | 15 | **17** |
 
 Both directions give 41. For scale, Qwen's gate A3 bound was Ref A' hard <= 15 over about 1,110 tokens, which the device met with
 BFP4 experts (11). That number had no FP8 simulation in its reference; this one carries the floor of 17 below.
@@ -527,9 +530,14 @@ prefill-then-decode on the `sky` stream (`tt/ref/ds_pfdec.py`, ds_ref bc3e12ac):
 - So two runs of this model that differ only in summation order disagree on about 1.6% of greedy tokens by more than 0.25 nat. Any
   comparison with the FP8 simulation on (a device engine against ds_ref included) has that floor; the device will add its own
   (BF16 / BFP8 activations).
-- BFP4 experts add about 24 hard mismatches per 1,048 tokens to the floor of 17. `handoff/2026-12-14/d2b-off.sh` repeats the
-  comparison with `--act-quant off` (deterministic: a self-check of 0 expected) for BFP4's own effect, then measures how far the FP8
-  simulation alone moves the model.
+- With `--act-quant off` (`handoff/2026-12-14/d2b-off.sh`, export 5765fbd3) the self-check is all exact (1,055 of 1,055): the
+  forward is deterministic and the 17 above come from the FP8 simulation. On that clean base **BFP4 experts alone give 34 hard
+  mismatches per 1,055 tokens** (3.2%); the FP8 activation simulation alone gives 17. The first estimate (41 - 17 = 24) undercounted:
+  the two effects overlap rather than add.
+- For scale (not the same model or prompts' answers): Qwen's Ref A' with BFP4 experts on the device was 11 (Q2_0), 22 (IQ3_S) and
+  30 (Coder) per about 1,110 tokens; gate A3's bound was 15. DeepSeek's 2.00 set is lower-bit (IQ1_M in layers 0-9), so BFP4's
+  3-bit mantissas lose more of it. A device engine on path A should expect about 34 hard against ds_ref `off`, plus its own
+  activation rounding.
 
 ### D2-e: how many picks a static resident set serves (2026-12-15)
 
@@ -560,3 +568,24 @@ the 13 items and a little worse on GSM8K: 65-69% at path A's size, 97.5-98% at p
 - Off-device picks on path A, at batch 1: as BFP4 pulls (19.9 MB each, B0's 28.65 GB/s over 4 links) 44-66 ms a token; on B3's CPU
   lane from the IQ codes in host RAM (8.6 MB each, about 32 GB/s of expert bytes for Qwen's experts) about 17-25 ms, if the lane
   keeps that rate on DeepSeek's shapes (not measured: the lane is built for Qwen's 2,560 / 640).
+
+### D2-d: the Engram gather (2026-12-15)
+
+`tt/tools/ds41_engram_bench.py` (d2b-off.sh's last step, nothing else running): 2,000 tokens of 48 rows (144 B) each, uniform over
+both tables' 768 M rows of the 110.6 GB file, a token's rows split over the threads (Python threads, pread). Output
+`<data>/ref/ds/d2b/engram-bench.json`.
+
+| threads | O_DIRECT (SSD) | buffered, first pass | buffered, second pass (same rows, in the page cache) |
+| ---: | ---: | ---: | ---: |
+| 1 | 6.05 ms a token (7.9 K rows/s) | 5.93 ms | 0.051 ms |
+| 4 | 1.64 ms (29 K rows/s) | 1.62 ms | 0.12 ms |
+| 8 | 0.95 ms (51 K rows/s) | 0.94 ms | 0.18 ms |
+| 16 | **0.71 ms** (68 K rows/s; p99 0.91) | 0.70 ms | 0.30 ms |
+| 48 | 0.81 ms (59 K rows/s) | 0.80 ms | 0.66 ms (Python's lock) |
+
+- The SSD serves a token's 48 random rows in 0.7 ms with 16 reads in flight. Rows from the page cache take 0.05 ms on one thread.
+- Uniform rows are the worst case: real text repeats n-grams, so the page cache holds the common rows without reserving 110.6 GB.
+- The rows depend only on the token ids (the last 4 tokens), so the host can start the gather as soon as a token is chosen (and for
+  MTP drafts, before they are verified): layer 1's rows are needed after layer 0, layer 14's after 14 layers.
+- **Proposed placement: the Engram stays in its file on the SSD, read through the page cache, prefetched per token.** No RAM is reserved for
+  it, which leaves the host RAM to the experts' IQ codes on path A (its cold set: 9,491 x 8.6 MB = 81.6 GB).
