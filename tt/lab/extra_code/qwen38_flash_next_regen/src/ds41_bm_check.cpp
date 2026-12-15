@@ -536,7 +536,7 @@ bool check_attn_win(q38bm_rt::Qwen38BmRuntime &rt) {
             float *qc = qall.data() + size_t(c) * TT_DS41_HEADS_CHIP * HD;
             proxy_mv(sB[c], QL, 512u, xq.data(), qc);
             for (uint32_t h = 0; h < TT_DS41_HEADS_CHIP; ++h) {
-                std::vector<float> parts(size_t(TT_DS41_ATTN_PARTS) * TT_DS41_ATTN_PART_FLOATS);
+                std::vector<float> parts(size_t(TT_DS41_ATTN_PARTS) * TT_DS41_ATTN_PART_STRIDE, 0.0f);
                 for (uint32_t p = 0; p < TT_DS41_ATTN_PARTS; ++p) {
                     std::vector<float> q(qc + size_t(h) * HD, qc + size_t(h + 1u) * HD);
                     ds41_rope_tail(q.data(), cs.data(), false);
@@ -545,7 +545,7 @@ bool check_attn_win(q38bm_rt::Qwen38BmRuntime &rt) {
                     std::vector<uint16_t> rows(size_t(count) * HD);
                     for (uint32_t j = 0; j < count; ++j)
                         std::memcpy(rows.data() + size_t(j) * HD, ring2.data() + size_t(slots[first + j]) * HD, HD * 2u);
-                    ds41_attn_partial(q.data(), rows.data(), count, kScale, parts.data() + size_t(p) * TT_DS41_ATTN_PART_FLOATS);
+                    ds41_attn_partial(q.data(), rows.data(), count, kScale, parts.data() + size_t(p) * TT_DS41_ATTN_PART_STRIDE);
                 }
                 std::vector<float> o(HD);
                 ds41_attn_merge(parts.data(), TT_DS41_ATTN_PARTS, sinks[c * TT_DS41_HEADS_CHIP + h], cs.data(), o.data());
@@ -629,7 +629,7 @@ bool check_attn_win(q38bm_rt::Qwen38BmRuntime &rt) {
         }
         auto yd = mv_d(wob, NOA, 0u, D, oad);
 
-        uint32_t diffs = 0u, max_cyc = 0u;
+        uint32_t diffs = 0u, max_cyc = 0u, d_lat = 0u, d_heads = 0u, d_y = 0u;
         double err_heads = 0.0, err_y = 0.0;
         for (size_t c = 0; c < NC; ++c) {
             std::vector<float> got_y(D);
@@ -638,9 +638,9 @@ bool check_attn_win(q38bm_rt::Qwen38BmRuntime &rt) {
             rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, got_heads.data(), got_heads.size() * 2u);
             const uint32_t slot = pos % TT_DS41_WINDOW;
             rt.session().read_dram(c, slot & 7u, dRing + (slot >> 3) * 1024u, got_ring.data(), 1024u);
-            for (uint32_t i = 0; i < HD; ++i) diffs += got_ring[i] != want_ring[i];
-            for (size_t i = 0; i < got_heads.size(); ++i) diffs += got_heads[i] != heads[c][i];
-            for (uint32_t i = 0; i < D; ++i) diffs += std::bit_cast<uint32_t>(got_y[i]) != std::bit_cast<uint32_t>(want_y[i]);
+            for (uint32_t i = 0; i < HD; ++i) d_lat += got_ring[i] != want_ring[i];
+            for (size_t i = 0; i < got_heads.size(); ++i) d_heads += got_heads[i] != heads[c][i];
+            for (uint32_t i = 0; i < D; ++i) d_y += std::bit_cast<uint32_t>(got_y[i]) != std::bit_cast<uint32_t>(want_y[i]);
             std::vector<double> hd(od.begin() + long(c) * TT_DS41_HEADS_CHIP * HD, od.begin() + long(c + 1u) * TT_DS41_HEADS_CHIP * HD);
             std::vector<float> hf(got_heads.size());
             for (size_t i = 0; i < hf.size(); ++i) hf[i] = q38_bf16_to_f32(got_heads[i]);
@@ -648,10 +648,12 @@ bool check_attn_win(q38bm_rt::Qwen38BmRuntime &rt) {
             err_y = std::max(err_y, rel_l2(yd, got_y));
             max_cyc = std::max(max_cyc, st[c].total_cycles);
         }
+        diffs = d_lat + d_heads + d_y;
         const bool ok = diffs == 0u && err_heads < 3e-2 && err_y < 3e-2;
         all_ok = all_ok && ok;
-        std::printf("  [ds41-attn pos %3u, %3u rows] %s  bit_diffs=%u (latent, heads, y; 4 chips)  vs ds_ref formulas (rel L2): "
-                    "heads %.2e y %.2e  lat=%.2f us\n", pos, nrows, ok ? "PASS" : "FAIL", diffs, err_heads, err_y, double(max_cyc) / 1350.0);
+        std::printf("  [ds41-attn pos %3u, %3u rows] %s  bit_diffs latent %u heads %u y %u (4 chips)  vs ds_ref formulas (rel L2): "
+                    "heads %.2e y %.2e  lat=%.2f us\n", pos, nrows, ok ? "PASS" : "FAIL", d_lat, d_heads, d_y, err_heads, err_y,
+                    double(max_cyc) / 1350.0);
     }
     return all_ok;
 }

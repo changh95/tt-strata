@@ -11,6 +11,7 @@
 
 #define TT_DS41_ATTN_PARTS 7u                                    // helpers a head: 16 heads x 7 = 112 helpers a chip
 #define TT_DS41_ATTN_PART_FLOATS (2u + TT_DS41_HEAD_DIM)         // m, l, o[512]
+#define TT_DS41_ATTN_PART_STRIDE 528u                            // floats a partial occupies: 2,112 B, a 64-byte multiple (NOC)
 #define TT_DS41_ATTN_NEG_INF (-3.0e38f)
 
 static_assert(TT_DS41_HEADS_CHIP * TT_DS41_ATTN_PARTS == 112u);
@@ -76,18 +77,18 @@ static inline void ds41_attn_partial(const float *q, const uint16_t *kv, uint32_
     part[1] = l;
 }
 
-// A head's output from its parts and its sink (sparse_attn's denominator with exp(sink - M)), M = max(m_p, sink), parts in order;
+// A head's output from its parts (TT_DS41_ATTN_PART_STRIDE floats apart) and its sink (sparse_attn's denominator with exp(sink - M)), M = max(m_p, sink), parts in order;
 // then the inverse RoPE (model.py:782). out[512] FP32.
 static inline void ds41_attn_merge(const float *parts, uint32_t n_parts, float sink, const float *cs, float *out) {
     float mx = sink;
     for (uint32_t p = 0u; p < n_parts; ++p) {
-        const float m = parts[p * TT_DS41_ATTN_PART_FLOATS];
+        const float m = parts[p * TT_DS41_ATTN_PART_STRIDE];
         mx = m > mx ? m : mx;
     }
     float den = 0.0f;
     float w[TT_DS41_ATTN_PARTS];
     for (uint32_t p = 0u; p < n_parts; ++p) {
-        const float *pp = parts + p * TT_DS41_ATTN_PART_FLOATS;
+        const float *pp = parts + p * TT_DS41_ATTN_PART_STRIDE;
         w[p] = pp[1] > 0.0f ? q38_expf(pp[0] - mx) : 0.0f;
         den = den + pp[1] * w[p];
     }
@@ -96,7 +97,7 @@ static inline void ds41_attn_merge(const float *parts, uint32_t n_parts, float s
     for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
         float acc = 0.0f;
         for (uint32_t p = 0u; p < n_parts; ++p) {
-            acc = acc + parts[p * TT_DS41_ATTN_PART_FLOATS + 2u + d] * w[p];
+            acc = acc + parts[p * TT_DS41_ATTN_PART_STRIDE + 2u + d] * w[p];
         }
         out[d] = acc * rden;
     }

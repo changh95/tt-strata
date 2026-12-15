@@ -187,8 +187,8 @@ static void ds41_attn_window(const Ds41AttnDesc &a) {
         }
         noc_wait_id(NOC0_BASE, ID_SYNC);
         ds41_attn_partial(q, (const uint16_t *)TT_DS41_L1_ATT_KV_ADDR, count, kScale, (float *)TT_DS41_L1_ATT_PART_ADDR);
-        round_contribute(TT_DS41_L1_ATT_PART_ADDR, TT_DS41_L1_ATT_ROOT_PARTS_ADDR + hh * (TT_DS41_ATTN_PART_FLOATS * 4u),
-                         TT_DS41_ATTN_PART_FLOATS * 4u, hh, seq);
+        round_contribute(TT_DS41_L1_ATT_PART_ADDR, TT_DS41_L1_ATT_ROOT_PARTS_ADDR + hh * (TT_DS41_ATTN_PART_STRIDE * 4u),
+                         TT_DS41_ATTN_PART_STRIDE * 4u, hh, seq);
         wait_round(seq);
     } else if (root) {
         round_collect(g_cfg.num_helpers, seq);
@@ -203,7 +203,7 @@ static void ds41_attn_window(const Ds41AttnDesc &a) {
     const bool merger = helper && (g_cfg.helper_idx % TT_DS41_ATTN_PARTS) == 0u;
     if (merger) {
         const uint32_t head = g_cfg.helper_idx / TT_DS41_ATTN_PARTS;
-        constexpr uint32_t kPartBytes = TT_DS41_ATTN_PART_FLOATS * 4u;
+        constexpr uint32_t kPartBytes = TT_DS41_ATTN_PART_STRIDE * 4u;
         noc_read_async(g_cfg.root_noc0, TT_DS41_L1_ATT_ROOT_PARTS_ADDR + head * TT_DS41_ATTN_PARTS * kPartBytes,
                        TT_DS41_L1_ATT_PARTS_ADDR, TT_DS41_ATTN_PARTS * kPartBytes, ID_SYNC);
         noc_wait_id(NOC0_BASE, ID_SYNC);
