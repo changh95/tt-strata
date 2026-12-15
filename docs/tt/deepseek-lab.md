@@ -1031,3 +1031,46 @@ formulas:
 
 Next is D3-4: the loader from the converted weights, the forward over 40 layers, the host runtime (embedding and Engram rows), the
 CPU lane for the experts the device does not hold, then gate D3a.
+
+### D3-4: the decode engine end to end (queue326 / queue327, 2026-12-16)
+
+**What runs** (4b948340, f27646b8).
+- `TT_DS41_OP_FORWARD` (`src/ds41_forward.h`) is one command a token: the embedding into the mHC owners, then 40 layers of
+  [Engram on layers 1 and 14, mHC pre, attention, mHC post, mHC pre, MoE with the CPU lane, mHC post], then the head (argmax).
+  Descriptors live in DRAM (`src/ds41_desc.h`: one global descriptor and 40 layer descriptors).
+- The host engine (`src/ds41_engine.h`) loads the converted weights (`ds41-bfp4e-bfp8d.ttq`) into each chip's layout, makes the RoPE
+  tables, hashes the Engram n-grams and reads their rows from the pack's Engram file each token, and writes the token's embedding
+  row (Q5_K from the pack).
+- The CPU lane (`src/ds41_lane.cpp`): when a token picks experts the device does not hold, chip 0 writes a record (tag, layer,
+  picks, weights, the MoE input in BF16) to DRAM. The host computes the missed experts from the pack's IQ codes (ggml-cpu
+  `vec_dot`, 7 threads) and writes each chip's slice of the sum to its root's L1 with the tag; the device waits for the tag, then
+  adds the slice after the shared expert.
+- `tt-lab ds41-run` feeds each prompt through decode one token at a time (the prefill image is D3-5), then generates greedily.
+  `--dump-pos P` writes the residual state after every layer at position P.
+
+**queue326** (build 4b948340): ping and the MoE regression passed, then `ds41-run` stopped at open: `unsupported tensor type 26`.
+The GGUF reader sized only F32, Q8_0 and MXFP4 tensors; the pack's first shard holds the Engram hash tables as I32 / I64.
+f27646b8 sizes every ggml type the pack uses (ggml-common.h's block table). On the host, all 5 pack files open and their tensor bytes
+add up to the file sizes; the Qwen images stay byte-identical.
+
+**queue327** (build f27646b8; the DeepSeek image is the same as queue326's): `VERDICT D3-4 smoke: PASS`.
+- Loaded in 159.3 s; 30,177 MB of DRAM a chip used.
+- The 'fact' prompt (27 tokens through decode) and 16 new tokens: **all 16 equal ds_ref's greedy picks** with the device's
+  weights (`--weights device --resident plan-5869 --act-quant off`). Their reference log-probabilities are -0.04 to 0.
+- The state after each layer at position 15, against ds_ref's dump (`tt/tools/ds41_dump_compare.py`):
+
+| layers | rel L2 | cosine (min) |
+| --- | --- | --- |
+| 0-6 | 0.52-1.02% | 0.99995 |
+| 7-21 | 3.0-5.2% (a step at layer 7, then falling) | 0.9986 |
+| 22-25 | 7.9-9.0% (a step at 22) | 0.9960 |
+| 26-30 | 10.1-10.4% (a step at 26) | 0.9946 |
+| 31-38 | 8.8-11.8% (a step at 31) | 0.9931 |
+| 39 | 8.7% | 0.9974 |
+
+  The error does not grow layer by layer: it steps at four layers and falls between them. That is the shape of a pick flip, where
+  one of the 6 experts differs because two scores were nearly tied. The dump holds ds_ref's picks but not its scores, so this is not
+  checked. Gate D3a judges the tokens, which is what counts.
+- 224.1 ms a token, of which 172.6 ms in the CPU lane. A ds_ref job shared the CPU during this run (cpu.sh's poll missed the
+  2-second thermal wait), and the lane read the pack's codes from SSD the first time each expert was used. Speed is reported from
+  queue328, with the CPU otherwise idle.
