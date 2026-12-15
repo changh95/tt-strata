@@ -1251,3 +1251,28 @@ Q2_0, MTP-4, BF16 router, BFP8 shared expert, HiFi2, 131K context, through our e
   - D2-b / D2-e tools (7f02d5a0, 8c91c6b2, bc3e12ac): `ds_ref --experts bfp4` (requant.cpp's packer in C, pinned to lab_emu),
     `streams`, `logits --routes`, `tt/ref/ds_compare.py`; runner `handoff/2026-12-14/d2b.sh` (CPU, about 8 h).
   - D2-d tool (ea5c8766): `tt/tools/ds41_engram_bench.py`.
+
+## 2026-12-15: Q-D D2 measured; path A / B choice written for the owner
+
+Details and tables: docs/tt/deepseek-lab.md, sections D2-a to D2-e, "DeepSeek experts on the host CPU" and "D2: the choice".
+Evidence: `<data>/probes/p1/ql/d2a/`, `<data>/ref/ds/d2b/`.
+
+- **D2-a step 1 (queue314, PASS, 5765fbd3).** The Tensix IQ decode is bit-exact on all 4 chips.
+  - BRISC cycles a value: 22.1 (IQ2_XXS fp32), 22.9 (IQ2_XS), 19.3 (IQ1_M), 5.57 (IQ2_XXS byte form).
+  - A batch-1 token's 8.49 G expert values take 78-320 ms to decode, against 2.7 ms for path A's resident read.
+- **D2-b (BFP4 quality).**
+  - With `--act-quant model` (the FP8 simulation on), BFP4 experts give 41 hard mismatches per about 1,050 tokens, in both
+    directions. The self-check floor is 17: model.py's FP8 activation rounding amplifies float32 order noise (`tt/ref/ds_pfdec.py`,
+    c434ec04).
+  - With `--act-quant off`, the self-check is 1,055 of 1,055 exact. BFP4 alone gives **34 hard**; the FP8 simulation alone gives 17
+    (a8c5960f, d1c2d4de).
+- **D2-e (routing, 141978ed, 3d1f77f9).** A static resident set serves 61-74% of picks cross-sample at path A's 5,869, and 65-69%
+  with Strata's shipped profile (1.78 M positions). At path B's 13,585 it serves 94-98%.
+- **D2-d (Engram, d1c2d4de).** A token's 48 random rows take 0.71 ms from the SSD (O_DIRECT, 16 threads) and 0.05 ms from the page
+  cache. Proposal: keep the file on the SSD, prefetched per token.
+- **CPU lane (0c0d0d71).** Seven cores compute a DeepSeek expert from its pack codes in 0.23 ms (34-40 GB/s, ggml `vec_dot`).
+- **Choice (0c0d0d71), awaiting the owner:**
+  - Recommended: path A (BFP4 experts on the device, misses on the CPU lane from IQ codes in host RAM). About 20-25 ms a token at
+    batch 1, bound by the CPU lane; 34 hard from BFP4.
+  - Path B: 85-330 ms a token at today's decode speed.
+  - A mix gains nothing until the Tensix decode is 6-22x faster.
