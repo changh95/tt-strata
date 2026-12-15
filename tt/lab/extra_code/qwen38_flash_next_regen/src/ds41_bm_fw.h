@@ -14,6 +14,7 @@
 #define TT_DS41_OP_PING TT_BM_OP_PING                 // shared: every image answers ping
 #define TT_DS41_OP_BENCH_MVMUL 0x41u                  // strips from DRAM through the 160 KB staging slots (D3-3 a)
 #define TT_DS41_OP_MHC_TEST 0x42u                     // one mHC sub-block: mixes, Sinkhorn, normed pre-mix, post (D3-3 b)
+#define TT_DS41_OP_ATTN_WIN_TEST 0x43u                // one window-attention sub-block from the normed input to its output (D3-3 c)
 
 // Helpers' private map (never multicast; leads keep batch_mtp's lead map).
 #define TT_DS41_L1_W_STAGE_ADDR 0x0CD000u             // 320 KB: 2 x 160 KB double-buffered weight staging
@@ -33,7 +34,17 @@
 #define TT_DS41_L1_MHC_PRE_ADDR 0x133800u                       // 16 B: the pre-mix the owner applies next (persistent)
 #define TT_DS41_L1_MHC_MISC_ADDR 0x133840u                      // 192 B: root's copy of base[24], scale[3], eps, hc_eps
 #define TT_DS41_L1_MHC_END 0x134000u
+// Window attention (ds41_attn.h), helpers' private buffers inside the general scratch (after the 8 x 64 B matvec outputs).
+#define TT_DS41_L1_ATT_KV_ADDR 0x11E000u                        // 32 KB: up to 32 latent rows [32][512] BF16
+#define TT_DS41_L1_ATT_Q_ADDR 0x126000u                         // 2 KB: q of the helper's head [512] F32
+#define TT_DS41_L1_ATT_PART_ADDR 0x126800u                      // 2,056 B: the helper's partial [m, l, o[512]]
+#define TT_DS41_L1_ATT_PARTS_ADDR 0x127100u                     // 14,392 B: a merger's 7 partials
+#define TT_DS41_L1_ATT_OUT_ADDR 0x12A900u                       // 2 KB: a merger's head output [512] F32, then BF16
+#define TT_DS41_L1_ATT_END 0x12B100u
 // Multicast destinations and root buffers inside SUB_BUF (the same address on every core).
+#define TT_DS41_L1_ATT_ROOT_PARTS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x10000u)  // root: 112 helpers' partials (230,272 B)
+#define TT_DS41_L1_ATT_HEADS_DBG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x4C000u)   // root (test op): the 16 heads' outputs, BF16 [8192]
+#define TT_DS41_L1_ATT_MISC_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x5C000u)        // every core (test op): desc + norms + sinks + RoPE (8 KB)
 #define TT_DS41_L1_MHC_PARTS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x60000u)   // root: 80 x 128 B owner partials
 #define TT_DS41_L1_MHC_PARAMS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x63000u)  // every core: Ds41MhcParams (128 B)
 #define TT_DS41_L1_MHC_PSRC_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x63080u)    // root: the multicast source copy
@@ -43,6 +54,10 @@ static_assert(TT_DS41_L1_GEN_SCRATCH_ADDR + 0x10000u == TT_DS41_L1_MHC_FN_ADDR);
 static_assert(TT_DS41_L1_MHC_FN_ADDR + 24u * 1024u == TT_DS41_L1_MHC_H_ADDR);
 static_assert(TT_DS41_L1_MHC_MISC_ADDR + 192u <= TT_DS41_L1_MHC_END && TT_DS41_L1_MHC_END <= TT_DS41_L1_SCRATCH_END);
 static_assert(TT_DS41_L1_MHC_PARTS_ADDR + 80u * 128u <= TT_DS41_L1_MHC_PARAMS_ADDR);
+static_assert(TT_DS41_L1_GEN_SCRATCH_ADDR + 8u * 64u <= TT_DS41_L1_ATT_KV_ADDR && TT_DS41_L1_ATT_END <= TT_DS41_L1_MHC_FN_ADDR);
+static_assert(TT_DS41_L1_ATT_ROOT_PARTS_ADDR + 112u * 2056u <= TT_DS41_L1_ATT_HEADS_DBG_ADDR);
+static_assert(TT_DS41_L1_ATT_HEADS_DBG_ADDR + 16384u <= TT_DS41_L1_ATT_MISC_ADDR);
+static_assert(TT_DS41_L1_ATT_MISC_ADDR + 8192u <= TT_DS41_L1_MHC_PARTS_ADDR);
 static_assert(TT_DS41_L1_MHC_PSRC_ADDR + 128u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000u);
 static_assert(TT_DS41_L1_W_STAGE_ADDR + 2u * TT_DS41_W_SLOT_STRIDE == TT_DS41_L1_SCRATCH_ADDR);
 static_assert(TT_DS41_L1_SCRATCH_ADDR + 0x50000u <= TT_DS41_L1_SCRATCH_END);

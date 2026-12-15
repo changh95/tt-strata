@@ -344,7 +344,7 @@ def rules(ctx):
                     'src/ckernel_ops.h', 'src/qb2_eth.h', 'src/qwen38_fw.h', 'src/qwen38_expert_slots.h', 'src/qwen38_math.h',
                     'src/qwen38_bm_fw.h', 'src/qwen38_bm_noc.h', 'src/qwen38_bm_eth.h', 'src/qwen38_bm_mvmul.h',
                     'src/qwen38_bm_mvmul_run.h', 'src/qwen38_bm_sfpu.h', 'src/qwen38_switch_fw.h', 'src/ds41_fw.h', 'src/ds41_bm_fw.h',
-                    'src/ds41_mhc_math.h', 'src/ds41_mhc.h']
+                    'src/ds41_mhc_math.h', 'src/ds41_mhc.h', 'src/ds41_attn_math.h', 'src/ds41_attn.h']
     for name, defs in (('brisc_ds41_bm', []), ('brisc_ds41_bm_test', ['-DTT_DS41_TEST=1'])):
         ctx.rule(f'_out/{name}.elf', ds41_fw_deps,
                  cmd=[sfpi_gxx, *q38_fw_opts, *defs, '-DQ38_MATH_OUTLINE=1', '-ffunction-sections', '-fdata-sections',

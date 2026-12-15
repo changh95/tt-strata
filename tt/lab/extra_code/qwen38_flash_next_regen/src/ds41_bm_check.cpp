@@ -1,4 +1,4 @@
-// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|mhc]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
+// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|mhc|attn]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
 // on the chips, each op against its host proxy (docs/tt/deepseek-lab.md "D3-0", D3-3). The image is booted with batch_mtp's runtime
 // (Qwen38BmRuntime: same config, command block and status); qwen38_proxy.h is the bit-exact model of the Tensix MVMUL.
 //   mvmul (D3-3 a): DeepSeek's matvec shapes through the 160 KB staging slots: K 512 (indexer wk), 1280 (wq_b, indexer wq_b),
@@ -8,6 +8,10 @@
 //   mhc (D3-3 b): one mHC sub-block (80 owners, root Sinkhorn): the normed pre-mix (BF16), the parameter block and the state after
 //   hc_post, bit-equal to ds41_mhc_math.h run on the host in the device's order; and within float tolerance of a double-precision
 //   implementation of ds_ref's formulas (hc_mixes, hc_split_sinkhorn, hc_pre, rms_norm, hc_post), the meaning check.
+//   attn (D3-3 c): one window-attention sub-block (wq_a + wkv, q / kv norms, RoPE, the ring, wq_b, 7 helpers a head, the merger with
+//   the sink and the inverse RoPE, wo_a, wo_b) at positions 0, 9 and 300 (the ring wrapped): this position's latent, the 16 heads'
+//   outputs a chip and y bit-equal to the host proxy (qwen38_proxy.h matvecs + ds41_attn_math.h), and close to ds_ref's formulas in
+//   double on the unquantized weights (the BFP8 weights and BF16 activations are the difference).
 #include "ds41_bm_check.h"
 
 #include <algorithm>
@@ -21,6 +25,7 @@
 
 #include "ds41_bm_fw.h"
 #include "ds41_mhc_math.h"
+#include "ds41_attn_math.h"
 #include "qwen38_bm_rt.h"
 #include "qwen38_math.h"
 #include "qwen38_proxy.h"
@@ -381,6 +386,276 @@ bool check_mhc(q38bm_rt::Qwen38BmRuntime &rt) {
     return all_ok;
 }
 
+// A global [rows][k] float matrix's 16-row strips [first, first + n) packed as BFP8 qstrips.
+std::vector<uint8_t> pack_rows_bfp8(const std::vector<float> &m, uint32_t k, uint32_t first_row, uint32_t n_strips) {
+    std::vector<uint8_t> out(size_t(n_strips) * k * 17u);
+    for (uint32_t s = 0; s < n_strips; ++s) {
+        pack_bfp8_qstrip(m.data() + (size_t(first_row) + size_t(s) * 16u) * k, k, out.data() + size_t(s) * k * 17u);
+    }
+    return out;
+}
+
+// Upload strips (raw_sb bytes each) to every chip's channels: strip s on channel s & 7 at dram + (s >> 3) * sb.
+void upload_strips(q38bm_rt::Qwen38BmRuntime &rt, size_t chip, uint32_t dram, const std::vector<uint8_t> &strips, uint32_t n,
+                   uint32_t raw_sb, uint32_t sb) {
+    const uint32_t per_ch = (n + 7u) / 8u;
+    std::vector<uint8_t> buf(size_t(per_ch) * sb);
+    for (uint32_t ch = 0; ch < 8u; ++ch) {
+        std::fill(buf.begin(), buf.end(), 0u);
+        for (uint32_t q = 0; q < per_ch; ++q) {
+            const uint32_t s = q * 8u + ch;
+            if (s < n) {
+                std::memcpy(buf.data() + size_t(q) * sb, strips.data() + size_t(s) * raw_sb, raw_sb);
+            }
+        }
+        rt.session().write_dram(chip, ch, dram, buf.data(), buf.size());
+    }
+}
+
+// The proxy's R = 1 matvec of n strips (HiFi2 BFP8) with x -> n * 16 FP32.
+void proxy_mv(const std::vector<uint8_t> &strips, uint32_t k, uint32_t n, const uint16_t *x, float *out) {
+    for (uint32_t s = 0; s < n; ++s) {
+        q38proxy::proxy_mvmul_strip(strips.data() + size_t(s) * k * 17u, k, TT_Q38_WFMT_BFP8, x, 1u, out + size_t(s) * 16u, false);
+    }
+}
+
+double rel_l2(const std::vector<double> &want, const std::vector<float> &got) {
+    double num = 0.0, den = 0.0;
+    for (size_t i = 0; i < want.size(); ++i) {
+        num += (double(got[i]) - want[i]) * (double(got[i]) - want[i]);
+        den += want[i] * want[i];
+    }
+    return std::sqrt(num / (den + 1e-300));
+}
+
+bool check_attn_win(q38bm_rt::Qwen38BmRuntime &rt) {
+    constexpr uint32_t D = TT_DS41_DIM, NC = TT_DS41_CHIPS, HD = TT_DS41_HEAD_DIM, QL = TT_DS41_Q_LORA, OL = TT_DS41_O_LORA;
+    constexpr uint32_t NOA = TT_DS41_O_GROUPS * OL;                                 // 8,192
+    constexpr uint32_t QB = TT_DS41_HEADS * HD;                                     // 32,768
+    if (rt.num_chips() != NC) {
+        std::printf("  [ds41-attn] needs 4 chips\n");
+        return false;
+    }
+    Lcg rng;
+    auto fill = [&](std::vector<float> &v, float sc) { for (float &e : v) e = rng.next_f32() * sc; };
+    std::vector<float> wqa(size_t(QL) * D), wkv(size_t(HD) * D), wqb(size_t(QB) * QL), woa(size_t(NOA) * 4096u), wob(size_t(D) * NOA);
+    fill(wqa, 2.0f / std::sqrt(float(D)));
+    fill(wkv, 2.0f / std::sqrt(float(D)));
+    fill(wqb, 2.0f / std::sqrt(float(QL)));
+    fill(woa, 2.0f / std::sqrt(4096.0f));
+    fill(wob, 2.0f / std::sqrt(float(NOA)));
+    const uint32_t sbA = q38bm_rt::align64(D * 17u), sbB = q38bm_rt::align64(QL * 17u), sbC = q38bm_rt::align64(4096u * 17u),
+                   sbD = q38bm_rt::align64(NOA * 17u);
+    const uint32_t dA = rt.alloc_dram_all_ch(4u * sbA), dB = rt.alloc_dram_all_ch(64u * sbB), dC = rt.alloc_dram_all_ch(16u * sbC),
+                   dD = rt.alloc_dram_all_ch(10u * sbD), dRing = rt.alloc_dram_all_ch(16u * 1024u), dMisc = rt.alloc_dram_all_ch(8192u);
+    std::vector<std::vector<uint8_t>> sA(NC), sB(NC), sC(NC), sDm(NC);
+    for (uint32_t c = 0; c < NC; ++c) {
+        sA[c] = pack_rows_bfp8(wqa, D, c * TT_DS41_Q_LORA_CHIP, 20u);
+        const auto kvs = pack_rows_bfp8(wkv, D, c * TT_DS41_KV_CHIP, 8u);
+        sA[c].insert(sA[c].end(), kvs.begin(), kvs.end());
+        sB[c] = pack_rows_bfp8(wqb, QL, c * TT_DS41_HEADS_CHIP * HD, 512u);
+        sC[c] = pack_rows_bfp8(woa, 4096u, c * TT_DS41_O_GROUPS_CHIP * OL, 128u);
+        sDm[c] = pack_rows_bfp8(wob, NOA, c * TT_DS41_DIM_CHIP, 80u);
+        upload_strips(rt, c, dA, sA[c], 28u, D * 17u, sbA);
+        upload_strips(rt, c, dB, sB[c], 512u, QL * 17u, sbB);
+        upload_strips(rt, c, dC, sC[c], 128u, 4096u * 17u, sbC);
+        upload_strips(rt, c, dD, sDm[c], 80u, NOA * 17u, sbD);
+    }
+    std::vector<float> qn(QL), kvn(HD), sinks(TT_DS41_HEADS);
+    for (float &v : qn) v = 1.0f + rng.next_f32();
+    for (float &v : kvn) v = 1.0f + rng.next_f32();
+    for (float &v : sinks) v = rng.next_f32() * 4.0f;
+    const float eps = 1e-20f;
+    constexpr float kScale = 0.044194173824159216f;
+    const uint32_t positions[] = {0u, 9u, 300u};
+    bool all_ok = true;
+    for (uint32_t pos : positions) {
+        std::vector<uint16_t> x(D);
+        for (uint16_t &v : x) v = q38_f32_to_bf16(rng.next_f32() * 3.0f);
+        std::vector<float> cs(TT_DS41_ROPE_DIM);
+        for (uint32_t i = 0; i < TT_DS41_ROPE_DIM / 2u; ++i) {
+            const double ang = double(pos) * std::pow(10000.0, -2.0 * double(i) / double(TT_DS41_ROPE_DIM));
+            cs[2u * i] = float(std::cos(ang));
+            cs[2u * i + 1u] = float(std::sin(ang));
+        }
+        std::vector<uint16_t> ring(size_t(TT_DS41_WINDOW) * HD, 0u);                  // earlier positions' latents
+        for (uint32_t p = (pos >= TT_DS41_WINDOW ? pos - TT_DS41_WINDOW + 1u : 0u); p < pos; ++p) {
+            for (uint32_t d = 0; d < HD; ++d) ring[size_t(p % TT_DS41_WINDOW) * HD + d] = q38_f32_to_bf16(rng.next_f32() * 2.0f);
+        }
+        // misc: desc + floats
+        std::vector<uint32_t> misc(2048u, 0u);
+        const uint32_t desc[10] = {dA, sbA, dB, sbB, dC, sbC, dD, sbD, dRing, pos};
+        std::memcpy(misc.data(), desc, sizeof(desc));
+        auto put = [&](uint32_t off, const float *v, uint32_t n) { std::memcpy(misc.data() + off, v, n * 4u); };
+        put(TT_DS41_ATT_MISC_QN, qn.data(), QL);
+        put(TT_DS41_ATT_MISC_KVN, kvn.data(), HD);
+        put(TT_DS41_ATT_MISC_SINK, sinks.data(), TT_DS41_HEADS);
+        put(TT_DS41_ATT_MISC_CS, cs.data(), TT_DS41_ROPE_DIM);
+        put(TT_DS41_ATT_MISC_EPS, &eps, 1u);
+        for (size_t c = 0; c < NC; ++c) {
+            rt.session().write_dram(c, 0u, dMisc, misc.data(), 8192u);
+            for (uint32_t ch = 0; ch < 8u; ++ch) {
+                std::vector<uint16_t> rb(16u * HD);
+                for (uint32_t q = 0; q < 16u; ++q) std::memcpy(rb.data() + size_t(q) * HD, ring.data() + size_t(q * 8u + ch) * HD, HD * 2u);
+                rt.session().write_dram(c, ch, dRing, rb.data(), rb.size() * 2u);
+            }
+            rt.session().write_root_l1(c, TT_BM_L1_X_ACT_ADDR, x.data(), D * 2u);
+        }
+        BmCmd cmd{};
+        cmd.op = TT_DS41_OP_ATTN_WIN_TEST;
+        cmd.rows = 1u;
+        cmd.arg0 = dMisc;
+        std::vector<BmStatus> st;
+        rt.run_cmd(cmd, st, 60.0);
+
+        // the proxy
+        std::vector<float> ag(size_t(NC) * 28u * 16u);
+        for (uint32_t c = 0; c < NC; ++c) proxy_mv(sA[c], D, 28u, x.data(), ag.data() + size_t(c) * 28u * 16u);
+        std::vector<float> qa(QL), kv(HD);
+        for (uint32_t c = 0; c < NC; ++c)
+            for (uint32_t s2 = 0; s2 < 28u; ++s2)
+                for (uint32_t l = 0; l < 16u; ++l) {
+                    const float v = ag[(size_t(c) * 28u + s2) * 16u + l];
+                    if (s2 < 20u) qa[c * 320u + s2 * 16u + l] = v; else kv[c * 128u + (s2 - 20u) * 16u + l] = v;
+                }
+        const float rq = ds41_rms_scale(qa.data(), QL, 1.0f / float(QL), eps);
+        std::vector<uint16_t> xq(QL);
+        for (uint32_t i = 0; i < QL; ++i) xq[i] = q38_f32_to_bf16(qa[i] * rq * qn[i]);
+        const float rk = ds41_rms_scale(kv.data(), HD, 1.0f / float(HD), eps);
+        for (uint32_t i = 0; i < HD; ++i) kv[i] = kv[i] * rk * kvn[i];
+        ds41_rope_tail(kv.data(), cs.data(), false);
+        std::vector<uint16_t> want_ring(HD);
+        for (uint32_t i = 0; i < HD; ++i) want_ring[i] = q38_f32_to_bf16(kv[i]);
+        std::vector<uint16_t> ring2 = ring;
+        std::memcpy(ring2.data() + size_t(pos % TT_DS41_WINDOW) * HD, want_ring.data(), HD * 2u);
+        uint32_t slots[TT_DS41_WINDOW];
+        const uint32_t nrows = ds41_window_slots(pos, slots);
+        std::vector<std::vector<uint16_t>> heads(NC, std::vector<uint16_t>(size_t(TT_DS41_HEADS_CHIP) * HD));
+        std::vector<float> qall(size_t(NC) * TT_DS41_HEADS_CHIP * HD);
+        for (uint32_t c = 0; c < NC; ++c) {
+            float *qc = qall.data() + size_t(c) * TT_DS41_HEADS_CHIP * HD;
+            proxy_mv(sB[c], QL, 512u, xq.data(), qc);
+            for (uint32_t h = 0; h < TT_DS41_HEADS_CHIP; ++h) {
+                std::vector<float> parts(size_t(TT_DS41_ATTN_PARTS) * TT_DS41_ATTN_PART_FLOATS);
+                for (uint32_t p = 0; p < TT_DS41_ATTN_PARTS; ++p) {
+                    std::vector<float> q(qc + size_t(h) * HD, qc + size_t(h + 1u) * HD);
+                    ds41_rope_tail(q.data(), cs.data(), false);
+                    uint32_t first = 0, count = 0;
+                    ds41_attn_part_rows(nrows, p, first, count);
+                    std::vector<uint16_t> rows(size_t(count) * HD);
+                    for (uint32_t j = 0; j < count; ++j)
+                        std::memcpy(rows.data() + size_t(j) * HD, ring2.data() + size_t(slots[first + j]) * HD, HD * 2u);
+                    ds41_attn_partial(q.data(), rows.data(), count, kScale, parts.data() + size_t(p) * TT_DS41_ATTN_PART_FLOATS);
+                }
+                std::vector<float> o(HD);
+                ds41_attn_merge(parts.data(), TT_DS41_ATTN_PARTS, sinks[c * TT_DS41_HEADS_CHIP + h], cs.data(), o.data());
+                for (uint32_t d = 0; d < HD; ++d) heads[c][size_t(h) * HD + d] = q38_f32_to_bf16(o[d]);
+            }
+        }
+        std::vector<float> oa(NOA);
+        for (uint32_t c = 0; c < NC; ++c) {
+            std::vector<uint8_t> g0(sC[c].begin(), sC[c].begin() + 64 * 4096 * 17), g1(sC[c].begin() + 64 * 4096 * 17, sC[c].end());
+            proxy_mv(g0, 4096u, 64u, heads[c].data(), oa.data() + size_t(c) * 2048u);
+            proxy_mv(g1, 4096u, 64u, heads[c].data() + 8u * HD, oa.data() + size_t(c) * 2048u + 1024u);
+        }
+        std::vector<uint16_t> oab(NOA);
+        for (uint32_t i = 0; i < NOA; ++i) oab[i] = q38_f32_to_bf16(oa[i]);
+        std::vector<float> want_y(D);
+        for (uint32_t c = 0; c < NC; ++c) proxy_mv(sDm[c], NOA, 80u, oab.data(), want_y.data() + size_t(c) * TT_DS41_DIM_CHIP);
+
+        // the meaning: ds_ref's formulas in double on the unquantized weights
+        auto mv_d = [](const std::vector<float> &w, uint32_t k, uint32_t row0, uint32_t n, const std::vector<double> &v) {
+            std::vector<double> o(n);
+            for (uint32_t r = 0; r < n; ++r) {
+                double a = 0.0;
+                const float *wr = w.data() + (size_t(row0) + r) * k;
+                for (uint32_t i = 0; i < k; ++i) a += double(wr[i]) * v[i];
+                o[r] = a;
+            }
+            return o;
+        };
+        auto rope_d = [&](double *t, bool inv) {
+            double *u = t + (HD - TT_DS41_ROPE_DIM);
+            for (uint32_t i = 0; i < TT_DS41_ROPE_DIM / 2u; ++i) {
+                const double cc = cs[2u * i], ss = inv ? -double(cs[2u * i + 1u]) : double(cs[2u * i + 1u]);
+                const double a0 = u[2u * i], b0 = u[2u * i + 1u];
+                u[2u * i] = a0 * cc - b0 * ss;
+                u[2u * i + 1u] = a0 * ss + b0 * cc;
+            }
+        };
+        auto rms_d = [&](std::vector<double> &v, const std::vector<float> &w) {
+            double ss = 0.0;
+            for (double e : v) ss += e * e;
+            const double r = 1.0 / std::sqrt(ss / double(v.size()) + double(eps));
+            for (size_t i = 0; i < v.size(); ++i) v[i] = v[i] * r * w[i];
+        };
+        std::vector<double> xd(D);
+        for (uint32_t i = 0; i < D; ++i) xd[i] = q38_bf16_to_f32(x[i]);
+        auto qad = mv_d(wqa, D, 0u, QL, xd);
+        auto kvd = mv_d(wkv, D, 0u, HD, xd);
+        rms_d(qad, qn);
+        rms_d(kvd, kvn);
+        rope_d(kvd.data(), false);
+        auto qd = mv_d(wqb, QL, 0u, QB, qad);
+        std::vector<double> od(QB);
+        for (uint32_t hg = 0; hg < TT_DS41_HEADS; ++hg) {
+            double *qh = qd.data() + size_t(hg) * HD;
+            rope_d(qh, false);
+            std::vector<double> sc(nrows);
+            double m = sinks[hg];
+            for (uint32_t j = 0; j < nrows; ++j) {
+                double a = 0.0;
+                for (uint32_t d = 0; d < HD; ++d)
+                    a += qh[d] * (slots[j] == pos % TT_DS41_WINDOW ? kvd[d] : double(q38_bf16_to_f32(ring[size_t(slots[j]) * HD + d])));
+                sc[j] = a * double(kScale);
+                m = std::max(m, sc[j]);
+            }
+            double den = std::exp(double(sinks[hg]) - m);
+            double *oh = od.data() + size_t(hg) * HD;
+            for (uint32_t j = 0; j < nrows; ++j) {
+                const double e = std::exp(sc[j] - m);
+                den += e;
+                for (uint32_t d = 0; d < HD; ++d)
+                    oh[d] += e * (slots[j] == pos % TT_DS41_WINDOW ? kvd[d] : double(q38_bf16_to_f32(ring[size_t(slots[j]) * HD + d])));
+            }
+            for (uint32_t d = 0; d < HD; ++d) oh[d] /= den;
+            rope_d(oh, true);
+        }
+        std::vector<double> oad(NOA);
+        for (uint32_t g = 0; g < TT_DS41_O_GROUPS; ++g) {
+            std::vector<double> in(od.begin() + long(g) * 4096, od.begin() + long(g + 1u) * 4096);
+            auto r = mv_d(woa, 4096u, g * OL, OL, in);
+            std::copy(r.begin(), r.end(), oad.begin() + long(g) * OL);
+        }
+        auto yd = mv_d(wob, NOA, 0u, D, oad);
+
+        uint32_t diffs = 0u, max_cyc = 0u;
+        double err_heads = 0.0, err_y = 0.0;
+        for (size_t c = 0; c < NC; ++c) {
+            std::vector<float> got_y(D);
+            std::vector<uint16_t> got_heads(size_t(TT_DS41_HEADS_CHIP) * HD), got_ring(HD);
+            rt.session().read_root_l1(c, TT_BM_L1_SUB_BUF_ADDR, got_y.data(), D * 4u);
+            rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, got_heads.data(), got_heads.size() * 2u);
+            const uint32_t slot = pos % TT_DS41_WINDOW;
+            rt.session().read_dram(c, slot & 7u, dRing + (slot >> 3) * 1024u, got_ring.data(), 1024u);
+            for (uint32_t i = 0; i < HD; ++i) diffs += got_ring[i] != want_ring[i];
+            for (size_t i = 0; i < got_heads.size(); ++i) diffs += got_heads[i] != heads[c][i];
+            for (uint32_t i = 0; i < D; ++i) diffs += std::bit_cast<uint32_t>(got_y[i]) != std::bit_cast<uint32_t>(want_y[i]);
+            std::vector<double> hd(od.begin() + long(c) * TT_DS41_HEADS_CHIP * HD, od.begin() + long(c + 1u) * TT_DS41_HEADS_CHIP * HD);
+            std::vector<float> hf(got_heads.size());
+            for (size_t i = 0; i < hf.size(); ++i) hf[i] = q38_bf16_to_f32(got_heads[i]);
+            err_heads = std::max(err_heads, rel_l2(hd, hf));
+            err_y = std::max(err_y, rel_l2(yd, got_y));
+            max_cyc = std::max(max_cyc, st[c].total_cycles);
+        }
+        const bool ok = diffs == 0u && err_heads < 3e-2 && err_y < 3e-2;
+        all_ok = all_ok && ok;
+        std::printf("  [ds41-attn pos %3u, %3u rows] %s  bit_diffs=%u (latent, heads, y; 4 chips)  vs ds_ref formulas (rel L2): "
+                    "heads %.2e y %.2e  lat=%.2f us\n", pos, nrows, ok ? "PASS" : "FAIL", diffs, err_heads, err_y, double(max_cyc) / 1350.0);
+    }
+    return all_ok;
+}
+
 } // namespace
 
 bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t num_chips, const char *only) {
@@ -398,6 +673,9 @@ bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t n
     }
     if (want("mhc")) {
         ok &= check_mhc(rt);
+    }
+    if (want("attn")) {
+        ok &= check_attn_win(rt);
     }
     std::printf("ds41-bm-check (%zu chip, %s): %s\n", num_chips, is_sil ? "silicon" : "sim", ok ? "PASS" : "FAIL");
     return ok;

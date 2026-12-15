@@ -14,6 +14,7 @@
 #pragma GCC diagnostic pop
 #include "ds41_bm_fw.h"
 #include "ds41_mhc_math.h"
+#include "ds41_attn_math.h"
 
 extern "C" [[gnu::optimize("Os")]] void *memset(void *dst, int v, size_t n) {
     auto *p = (uint8_t *)dst;
@@ -215,6 +216,31 @@ using namespace q38bm;
         wait_round(seq);
     }
 }
+
+#include "ds41_attn.h"
+
+// D3-3 (c): one window-attention sub-block on synthetic weights. arg0: the misc block on DRAM channel 0 (8 KB: Ds41AttnDesc,
+// then q_norm / kv_norm weights, the 64 sinks, the position's cos / sin, eps; TT_DS41_ATT_MISC_*). The host wrote the normed
+// input (BF16 [5120]) into the root's X_ACT and the earlier latents into the ring. Results: y in the root's SUB_BUF
+// ([chip][80][16] FP32), the heads' outputs at TT_DS41_L1_ATT_HEADS_DBG_ADDR, this position's latent in the ring.
+[[gnu::noinline, gnu::optimize("Os")]] static void run_ds41_attn_win_test(const BmCmd &cmd, volatile BmStatus &st) {
+    ++g_round;
+    if (g_cfg.core_idx == 0u) {
+        noc_read_async(g_cfg.dram_coord[0], cmd.arg0, TT_DS41_L1_ATT_MISC_ADDR, 8192u, ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        mcast_all_src_dst(TT_BM_L1_X_ACT_ADDR, TT_BM_L1_X_ACT_ADDR, TT_DS41_DIM * 2u);
+        mcast_all_src_dst(TT_DS41_L1_ATT_MISC_ADDR, TT_DS41_L1_ATT_MISC_ADDR, 8192u);
+        round_release(g_round);
+    } else {
+        wait_round(g_round);
+    }
+    const Ds41AttnDesc desc = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+    const uint32_t t0 = wall_clock_lo();
+    ds41_attn_window(desc);
+    if (g_cfg.core_idx == 0u) {
+        st.total_cycles = wall_clock_lo() - t0;
+    }
+}
 #endif
 
 [[gnu::optimize("Os")]] static void ds41_dispatch_cmd(const BmCmd &cmd, volatile BmStatus &st) {
@@ -248,6 +274,9 @@ using namespace q38bm;
     }
     else if (cmd.op == TT_DS41_OP_MHC_TEST) {
         run_ds41_mhc_test(cmd, st);
+    }
+    else if (cmd.op == TT_DS41_OP_ATTN_WIN_TEST) {
+        run_ds41_attn_win_test(cmd, st);
     }
 #endif
     if (g_trace_on) {
