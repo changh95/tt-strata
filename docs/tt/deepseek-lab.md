@@ -646,3 +646,7 @@ home for every pick the BFP4 set misses, so a mix gains nothing until the Tensix
   shown.
 - The price of path A is quality: BFP4 experts cost 34 hard mismatches per 1,055 tokens. Picks served by the CPU lane use the exact
   pack codes.
+
+**Owner decision (2026-12-15):** path A with the CPU lane. BFP4 experts on the device, misses computed on the host CPU from the IQ
+codes in host RAM, the Engram read from the SSD. BFP4's quality cost (34 hard per 1,055 tokens against ds_ref `off`) is reported as
+measured. Next: the D3 plan (single-user engine).

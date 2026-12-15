@@ -1276,3 +1276,5 @@ Evidence: `<data>/probes/p1/ql/d2a/`, `<data>/ref/ds/d2b/`.
     batch 1, bound by the CPU lane; 34 hard from BFP4.
   - Path B: 85-330 ms a token at today's decode speed.
   - A mix gains nothing until the Tensix decode is 6-22x faster.
+- **Owner (2026-12-15): path A + CPU lane; BFP4 quality reported as measured.** D2 is done. Next: the D3 plan (single-user engine,
+  plan mode).
