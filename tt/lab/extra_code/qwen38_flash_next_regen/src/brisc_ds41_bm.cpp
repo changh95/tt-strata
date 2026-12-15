@@ -1,0 +1,322 @@
+// SPDX-FileCopyrightText: 2026 Tenstorrent USA, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+// tt-strata Q-D D3: the DeepSeek-V4.1-Flash decode image (`_out/brisc_ds41_bm.inc`; docs/tt/deepseek-lab.md "D3-0"). It is built on
+// batch_mtp's generic firmware: 8 leads + 112 helpers a chip, rounds, ERISC1 ring collectives, the Tensix MVMUL kernels and their
+// SFPU helpers (qwen38_bm_noc/eth/mvmul/mvmul_run/sfpu.h, unchanged), with its own helper L1 (ds41_bm_fw.h) and its own ops.
+// brisc_main is batch_mtp's (boot barrier, command loop, image switch); the dispatcher below is DeepSeek's. With TT_DS41_TEST=1 it
+// builds the test image (`_out/brisc_ds41_bm_test.inc`) whose component-test ops `tt-lab ds41-bm-check` drives.
+// batch_mtp's generic firmware is a header library of static functions; the ones this image does not call yet are not errors here.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#include "qwen38_bm_sfpu.h"
+#include "qwen38_switch_fw.h"
+#pragma GCC diagnostic pop
+#include "ds41_bm_fw.h"
+
+extern "C" [[gnu::optimize("Os")]] void *memset(void *dst, int v, size_t n) {
+    auto *p = (uint8_t *)dst;
+    const uint8_t b = uint8_t(v);
+    if ((((uintptr_t)p) & 3u) == 0u && n >= 16u) {
+        const uint32_t w = uint32_t(b) * 0x01010101u;
+        auto *wp = (uint32_t *)p;
+        while (n >= 16u) {
+            wp[0] = w;
+            wp[1] = w;
+            wp[2] = w;
+            wp[3] = w;
+            wp += 4;
+            n -= 16u;
+        }
+        while (n >= 4u) {
+            *wp++ = w;
+            n -= 4u;
+        }
+        p = (uint8_t *)wp;
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        p[i] = b;
+    }
+    return dst;
+}
+
+extern "C" [[gnu::optimize("Os")]] void *memcpy(void *dst, const void *src, size_t n) {
+    auto *d = (uint8_t *)dst;
+    const auto *s = (const uint8_t *)src;
+    if (((((uintptr_t)d) | ((uintptr_t)s)) & 3u) == 0u && n >= 16u) {
+        auto *wd = (uint32_t *)d;
+        const auto *ws = (const uint32_t *)s;
+        while (n >= 16u) {
+            const uint32_t v0 = ws[0];
+            const uint32_t v1 = ws[1];
+            const uint32_t v2 = ws[2];
+            const uint32_t v3 = ws[3];
+            wd[0] = v0;
+            wd[1] = v1;
+            wd[2] = v2;
+            wd[3] = v3;
+            wd += 4;
+            ws += 4;
+            n -= 16u;
+        }
+        while (n >= 4u) {
+            *wd++ = *ws++;
+            n -= 4u;
+        }
+        d = (uint8_t *)wd;
+        s = (const uint8_t *)ws;
+    }
+    for (size_t i = 0u; i < n; ++i) {
+        d[i] = s[i];
+    }
+    return dst;
+}
+
+namespace ds41bm {
+
+using namespace q38bm;
+
+#if defined(TT_DS41_TEST)
+// D3-3 (a): helper h reads strips h, h + nh, ... (strip s on DRAM channel s & 7 at (s >> 3) * sb) through the two 160 KB staging slots
+// and multiplies each by X_ACT (R rows); strip s's output goes to the root's SUB_BUF at s * (groups * out stride), for s < 224.
+// batch_mtp's TT_BM_OP_BENCH_MVMUL with DeepSeek's slots: args as there (arg0 DRAM base, arg1 K, arg2 strips, arg3 format,
+// arg4 strip bytes in DRAM); TT_BM_FLAG_BENCH_HIFI2 picks HiFi2 for BFP8 (BF16 is always HiFi2).
+[[gnu::noinline, gnu::optimize("Os")]] static void run_ds41_bench_mvmul(const BmCmd &cmd, volatile BmStatus &st) {
+    const uint32_t dram_base = cmd.arg0;
+    const uint32_t cols = cmd.arg1;
+    const uint32_t total_strips = cmd.arg2;
+    const uint32_t wfmt = cmd.arg3;
+    const uint32_t sb = cmd.arg4;
+    const uint32_t rows = cmd.rows;
+    const uint32_t k_tiles = cols / 16u;
+    const bool row1 = (rows == 1u);
+    const uint32_t ng = row1 ? 1u : ((rows + 7u) >> 3);
+    const uint32_t x_gstride = row1 ? (cols * 2u) : (k_tiles * 256u);
+    const uint32_t out_gstride = row1 ? 64u : 512u;
+    if (sb > TT_DS41_W_SLOT_STRIDE) {
+        if (g_cfg.core_idx == 0u) {
+            st.bench_errors = 1u;
+        }
+        return;
+    }
+
+    ++g_round;
+    if (g_cfg.core_idx == 0u) {
+        mcast_all_src_dst(TT_BM_L1_X_ACT_ADDR, TT_BM_L1_X_ACT_ADDR, ng * x_gstride);
+        round_barrier_all(g_cfg.num_helpers, g_round);
+    } else if (!g_cfg.is_lead) {
+        round_contribute(0u, 0u, 0u, g_cfg.helper_idx, g_round);
+        wait_round(g_round);
+    } else {
+        wait_round(g_round);
+    }
+
+    const uint32_t t0 = wall_clock_lo();
+    ++g_round;
+    const uint32_t seq = g_round;
+    if (!g_cfg.is_lead) {
+        const uint32_t h = g_cfg.helper_idx;
+        const uint32_t nh = g_cfg.num_helpers;
+        const uint32_t count = (total_strips > h) ? ((total_strips - 1u - h) / nh + 1u) : 0u;
+        if (count > 0u) {
+            mvmul_setup(wfmt, k_tiles, TT_BM_L1_X_ACT_ADDR, true, row1);
+            for (uint32_t i = 0u; i < 2u && i < count; ++i) {
+                const uint32_t s = h + i * nh;
+                noc_read_async(g_cfg.dram_coord[s & 7u], dram_base + (s >> 3) * sb,
+                               TT_DS41_L1_W_STAGE_ADDR + (i & 1u) * TT_DS41_W_SLOT_STRIDE, sb, i & 1u);
+            }
+            uint32_t wr_infl = 0u;
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t slot = i & 1u;
+                noc_wait_id(NOC0_BASE, slot);
+                const uint32_t stage = TT_DS41_L1_W_STAGE_ADDR + slot * TT_DS41_W_SLOT_STRIDE;
+                const uint32_t out_l1 = TT_DS41_L1_SCRATCH_ADDR + (i & 7u) * (ng * out_gstride);
+                if (wr_infl == 8u) {
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                    wr_infl = 0u;
+                }
+                uint32_t nc = 0u, na = 0u, nb = 0u;
+                if (i + 2u < count) {
+                    const uint32_t ns = h + (i + 2u) * nh;
+                    nc = g_cfg.dram_coord[ns & 7u];
+                    na = dram_base + (ns >> 3) * sb;
+                    nb = sb;
+                }
+                if (wfmt == TT_Q38_WFMT_BF16 || (cmd.flags & TT_BM_FLAG_BENCH_HIFI2) != 0u) {
+                    mvmul_strip_groups<true>(stage, TT_BM_L1_X_ACT_ADDR, x_gstride, out_l1, out_gstride, k_tiles, wfmt,
+                                             rows, nc, na, nb, slot);
+                } else {
+                    mvmul_strip_groups<false>(stage, TT_BM_L1_X_ACT_ADDR, x_gstride, out_l1, out_gstride, k_tiles, wfmt,
+                                              rows, nc, na, nb, slot);
+                }
+                const uint32_t s = h + i * nh;
+                if (s < 224u) {
+                    noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + s * (ng * out_gstride), out_l1,
+                                    ng * out_gstride, ID_SYNC);
+                    ++wr_infl;
+                }
+            }
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+        }
+        round_contribute(0u, 0u, 0u, h, seq);
+        wait_round(seq);
+    } else if (g_cfg.core_idx == 0u) {
+        round_barrier_all(g_cfg.num_helpers, seq);
+        st.total_cycles = wall_clock_lo() - t0;
+    } else {
+        wait_round(seq);
+    }
+}
+#endif
+
+[[gnu::optimize("Os")]] static void ds41_dispatch_cmd(const BmCmd &cmd, volatile BmStatus &st) {
+    g_bm_hifi2 = false;
+    g_trace_on = (cmd.flags & TT_BM_FLAG_TRACE) != 0u;
+    if (g_trace_on) {
+        bm_trace_reset();
+    }
+    if (g_cfg.core_idx == 0u) {
+        st.total_cycles = 0u;
+        st.bench_errors = 0u;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            st.stage_cycles[i] = 0u;
+        }
+    }
+    if (cmd.op == TT_DS41_OP_PING) {
+        ++g_round;
+        if (!g_cfg.is_lead) {
+            round_contribute(0u, 0u, 0u, g_cfg.helper_idx, g_round);
+            wait_round(g_round);
+        } else if (g_cfg.core_idx == 0u) {
+            round_barrier_all(g_cfg.num_helpers, g_round);
+            st.top1_tok[0] = int32_t(g_cfg.num_helpers);
+        } else {
+            wait_round(g_round);
+        }
+    }
+#if defined(TT_DS41_TEST)
+    else if (cmd.op == TT_DS41_OP_BENCH_MVMUL) {
+        run_ds41_bench_mvmul(cmd, st);
+    }
+#endif
+    if (g_trace_on) {
+        bm_trace_flush();
+    }
+}
+
+} // namespace ds41bm
+
+extern "C" [[gnu::optimize("Os")]] void brisc_main() {
+    using namespace q38bm;
+    using namespace ds41bm;
+    const auto *src = (const volatile uint32_t *)TT_BM_L1_CONFIG_ADDR;
+    auto *dst = (uint32_t *)&g_cfg;
+    for (uint32_t i = 0u; i < sizeof(BmConfig) / 4u; ++i) {
+        dst[i] = src[i];
+    }
+    g_round = 0u;
+    g_eth_seq = 0u;
+    g_pcie_round = 0u;
+    g_last_eth_base = 0u;
+    g_last_eth_stride = 0u;
+    g_trace_on = false;
+    g_trace_idx = 0u;
+#if TT_BM_ENABLE_HOST_PULL
+    g_p2p_cycles = 0u;
+#endif
+#if TT_BM_ENABLE_PULL_STRESS
+    g_p2p_pull_stress = false;
+    g_stress_off = 0u;
+#endif
+
+    bm_hw_init();
+
+    ++g_round;
+    if (!g_cfg.is_lead) {
+        round_contribute(0u, 0u, 0u, g_cfg.helper_idx, g_round);
+        wait_round(g_round);
+    } else if (g_cfg.core_idx == 0u) {
+        round_barrier_all(g_cfg.num_helpers, g_round);
+    } else {
+        wait_round(g_round);
+    }
+
+    volatile BmCmd &cmd_l1 = *(volatile BmCmd *)TT_BM_L1_CMD_ADDR;
+    volatile BmStatus &st_l1 = *(volatile BmStatus *)TT_BM_L1_STATUS_ADDR;
+    if (g_cfg.core_idx == 0u) {
+        FENCE();
+        st_l1.done_seq = 0xB007B472u;
+        FENCE();
+    }
+
+    uint32_t seen_seq = 0u;
+    for (;;) {
+        ++g_round;
+        if (g_cfg.core_idx == 0u) {
+            for (;;) {
+                FENCE();
+                const uint32_t seq = cmd_l1.seq;
+                if (seq != seen_seq) {
+                    break;
+                }
+            }
+            mcast_all_src_dst(TT_BM_L1_CMD_ADDR, TT_BM_L1_CMD_ADDR, sizeof(BmCmd));
+            round_release(g_round);
+        } else {
+            wait_round(g_round);
+        }
+
+        BmCmd cmd{};
+        const auto *cs = (const volatile uint32_t *)TT_BM_L1_CMD_ADDR;
+        auto *cd = (uint32_t *)&cmd;
+        for (uint32_t i = 0u; i < sizeof(BmCmd) / 4u; ++i) {
+            cd[i] = cs[i];
+        }
+        seen_seq = cmd.seq;
+
+        if (cmd.op == TT_BM_OP_STOP) {
+            if (g_cfg.core_idx == 0u) {
+                FENCE();
+                st_l1.done_seq = TT_BM_OP_STOP;
+                FENCE();
+            }
+            for (;;) {
+            }
+        }
+        if (cmd.op == TT_UNI_OP_SWITCH_IMAGE) {
+            ++g_round;
+            if (g_cfg.core_idx == 0u) {
+                *(volatile uint32_t *)TT_UNI_SWITCH_BARR_ADDR = 0u;
+                mcast_all_src_dst(TT_UNI_SWITCH_DESC_ADDR, TT_UNI_SWITCH_DESC_ADDR, sizeof(UniSwitchDesc));
+                round_release(g_round);
+                while (PHYS_RD32(NOC0_BASE + NOC_CAST_BUF * NOC_CMD_BUF_OFFSET + NOC_CMD_CTRL)) {
+                }
+                noc_wait_wr_sent(NOC0_BASE, ID_CAST);
+                if (g_cfg.is_silicon) {
+                    while (PHYS_RD32(NOC1_BASE + NOC_CAST_BUF * NOC_CMD_BUF_OFFSET + NOC_CMD_CTRL)) {
+                    }
+                    noc_wait_wr_sent(NOC1_BASE, ID_CAST);
+                }
+            } else {
+                wait_round(g_round);
+            }
+            noc_wait_wr_sent(NOC0_BASE, ID_SEQ);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            if (g_cfg.is_silicon) {
+                noc_wait_wr_sent(NOC1_BASE, ID_SEQ);
+                noc_wait_id(NOC1_BASE, ID_SYNC);
+            }
+            wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_PACK | WAIT_FPU | WAIT_SFPU);
+            using StubFn = void (*)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+            ((StubFn)TT_UNI_SWITCH_STUB_ADDR)(g_cfg.core_idx == 0u ? 1u : 0u, g_cfg.root_noc0, g_cfg.dram_coord[0],
+                                              g_cfg.mcast_rect[0], g_cfg.mcast_rect[1], g_cfg.num_cores);
+        }
+
+        ds41_dispatch_cmd(cmd, st_l1);
+        if (g_cfg.core_idx == 0u) {
+            FENCE_L1();
+            st_l1.done_seq = seen_seq;
+            FENCE();
+        }
+    }
+}

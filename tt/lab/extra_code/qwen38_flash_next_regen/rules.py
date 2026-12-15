@@ -32,7 +32,8 @@ def rules(ctx):
                  'qwen38_check.cpp', 'qwen38_check_p2.cpp', 'qwen38_check_p3.cpp', 'qwen38_dev.cpp',
                  'qwen38_dec_check.cpp', 'qwen38_dec_dev.cpp', 'qwen38_bm_check.cpp', 'qwen38_bm_dev.cpp',
                  'qwen38_pf_check.cpp', 'qwen38_pf_dev.cpp', 'qwen38_sample_check.cpp', 'qwen38_grammar_check.cpp',
-                 'qwen38_t5_check.cpp', 'qwen38_vision.cpp', 'qwen38_serve.cpp', 'tt_backend.cpp', 'unicode.cpp']
+                 'qwen38_t5_check.cpp', 'qwen38_vision.cpp', 'qwen38_serve.cpp', 'tt_backend.cpp', 'unicode.cpp',
+                 'ds41_bm_check.cpp']
     # Host libraries that tests link and model repositories build on, outside the tt-lab binary.
     library_files = ['chat.cpp', 'json.cpp', 'sampling.cpp', 'serve.cpp', 'session.cpp']
     for file in library_files:
@@ -60,6 +61,10 @@ def rules(ctx):
         if file == 'qwen38_bm_check.cpp':
             # tt-strata Q-L A3: bench/component-test ops live in brisc_qwen38_batch_mtp_test.inc so the serving image has room.
             inputs += ['_out/brisc_qwen38_batch_mtp_test.inc']
+            extra_opts = ['-ffp-contract=off']
+        if file == 'ds41_bm_check.cpp':
+            # tt-strata Q-D D3: the DeepSeek decode test image for `tt-lab ds41-bm-check`.
+            inputs += ['_out/brisc_ds41_bm_test.inc', '_out/brisc_ds41_bm.inc']
             extra_opts = ['-ffp-contract=off']
         if file == 'qwen38_bm_dev.cpp':
             inputs += ['_out/brisc_qwen38_batch_mtp.inc']
@@ -332,6 +337,25 @@ def rules(ctx):
     ctx.rule('_out/brisc_qwen38_batch_mtp_test.inc', '_out/brisc_qwen38_batch_mtp_test.bin',
              cmd=['/bin/sh', '-c',
                   "od -An -v -t x1 _out/brisc_qwen38_batch_mtp_test.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/brisc_qwen38_batch_mtp_test.inc"])
+
+    # tt-strata Q-D D3: the DeepSeek-V4.1-Flash decode image (brisc_ds41_bm.cpp on batch_mtp's generic firmware headers) and its
+    # test image (TT_DS41_TEST=1: the component-test ops `tt-lab ds41-bm-check` drives). Same toolchain, caps and checks as batch_mtp.
+    ds41_fw_deps = ['src/brisc_entry.S', 'src/brisc_save_restore.S', 'src/brisc_ds41_bm.cpp', 'src/brisc.ld', 'src/fw.h',
+                    'src/ckernel_ops.h', 'src/qb2_eth.h', 'src/qwen38_fw.h', 'src/qwen38_expert_slots.h', 'src/qwen38_math.h',
+                    'src/qwen38_bm_fw.h', 'src/qwen38_bm_noc.h', 'src/qwen38_bm_eth.h', 'src/qwen38_bm_mvmul.h',
+                    'src/qwen38_bm_mvmul_run.h', 'src/qwen38_bm_sfpu.h', 'src/qwen38_switch_fw.h', 'src/ds41_fw.h', 'src/ds41_bm_fw.h']
+    for name, defs in (('brisc_ds41_bm', []), ('brisc_ds41_bm_test', ['-DTT_DS41_TEST=1'])):
+        ctx.rule(f'_out/{name}.elf', ds41_fw_deps,
+                 cmd=[sfpi_gxx, *q38_fw_opts, *defs, '-DQ38_MATH_OUTLINE=1', '-ffunction-sections', '-fdata-sections',
+                      '-fno-align-functions', '-fno-align-loops', '-fno-align-jumps', '-msave-restore', '-I_out', '-MMD', '-MF',
+                      f'_out/{name}.d', '-nostdlib', '-Wl,--gc-sections', '-Wl,-T,src/brisc.ld', '-Wl,--no-warn-rwx-segments',
+                      '-o', f'_out/{name}.elf', 'src/brisc_entry.S', 'src/brisc_save_restore.S', 'src/brisc_ds41_bm.cpp'],
+                 depfile=f'_out/{name}.d')
+        ctx.rule(f'_out/{name}.bin', f'_out/{name}.elf',
+                 cmd=['/bin/sh', '-c',
+                      f"! {sfpi_path}/compiler/bin/riscv-tt-elf-objdump -d _out/{name}.elf | grep -qE 'fdiv|fsqrt|fcvt\\.w\\.s.*rtz' && {sfpi_path}/compiler/bin/riscv-tt-elf-size _out/{name}.elf | awk 'NR==2{{exit ($1+$2+1024 > 163840 || $1+$2+$3 > 163840 || $3 > 2048)}}' && {sfpi_objcopy} -O binary _out/{name}.elf _out/{name}.bin"])
+        ctx.rule(f'_out/{name}.inc', f'_out/{name}.bin',
+                 cmd=['/bin/sh', '-c', f"od -An -v -t x1 _out/{name}.bin | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > _out/{name}.inc"])
 
     for ti, base in ((0, '0x8000'), (1, '0xC000'), (2, '0x10000')):
         elf = f'_out/trisc{ti}_mm.elf'

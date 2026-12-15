@@ -3,6 +3,7 @@
 
 #include "gguf.h"
 #include "qwen38_bm_check.h"
+#include "ds41_bm_check.h"
 #include "qwen38_bm_dev.h"
 #include "qwen38_dec_check.h"
 #include "qwen38_dec_dev.h"
@@ -132,7 +133,7 @@ int main(int argc, char **argv) {
     }
     if (command != "check" && command != "bench-eth" && command != "bench-mm" && command != "bench-hostread" &&
         command != "qwen38-check" &&
-        command != "qwen38-dec-check" && command != "qwen38-dec-run" && command != "qwen38-bm-check" &&
+        command != "qwen38-dec-check" && command != "qwen38-dec-run" && command != "qwen38-bm-check" && command != "ds41-bm-check" &&
         command != "qwen38-bm-run" && command != "qwen38-pf-check" && command != "qwen38-pf-run" &&
         command != "qwen38-sample-check" && command != "qwen38-grammar-check" && command != "qwen38-t5-check" &&
         command != "qwen38-run" && command != "qwen38-vision-check" &&
@@ -218,7 +219,7 @@ int main(int argc, char **argv) {
         const bool is_dev_cmd = command == "check" || command == "bench-eth" || command == "bench-mm" ||
                                 command == "bench-hostread" ||
                                 command == "qwen38-check" || command == "qwen38-dec-check" ||
-                                command == "qwen38-dec-run" || command == "qwen38-bm-check" ||
+                                command == "qwen38-dec-run" || command == "qwen38-bm-check" || command == "ds41-bm-check" ||
                                 command == "qwen38-bm-run" || command == "qwen38-pf-check" ||
                                 command == "qwen38-pf-run" || command == "qwen38-sample-check" ||
                                 command == "qwen38-grammar-check" || command == "qwen38-t5-check" ||
@@ -374,13 +375,14 @@ int main(int argc, char **argv) {
         } else if (is_dev_cmd && arg == "--device") {
             device = true;
         } else if ((command == "check" || command == "qwen38-check" || command == "qwen38-dec-check" ||
-                    command == "qwen38-bm-check" || command == "qwen38-pf-check" || command == "qwen38-t5-check") &&
+                    command == "qwen38-bm-check" || command == "qwen38-pf-check" || command == "qwen38-t5-check" ||
+                    command == "ds41-bm-check") &&
                    arg == "--only" && has_value) {
             only = argv[++i];
         } else if (command == "check" && arg == "--tiles" && has_value && parse_size(argv[i + 1], &shard_count)) {
             ++i;
         } else if ((command == "bench-mm" || command == "bench-hostread" || command == "qwen38-check" ||
-                    command == "qwen38-dec-check" || command == "qwen38-bm-check" || command == "qwen38-pf-check" || command == "qwen38-sample-check" ||
+                    command == "qwen38-dec-check" || command == "qwen38-bm-check" || command == "ds41-bm-check" || command == "qwen38-pf-check" || command == "qwen38-sample-check" ||
                     command == "qwen38-grammar-check" || command == "qwen38-t5-check") &&
                    arg == "--chips" && has_value && parse_size(argv[i + 1], &chips) && (chips == 1 || chips == 4)) {
             ++i;
@@ -424,6 +426,7 @@ int main(int argc, char **argv) {
     try {
         if (command == "check" || command == "bench-eth" || command == "bench-mm" || command == "bench-hostread" ||
             command == "qwen38-check" || command == "qwen38-dec-check" || command == "qwen38-dec-run" || command == "qwen38-bm-check" ||
+            command == "ds41-bm-check" ||
             command == "qwen38-bm-run" || command == "qwen38-pf-check" || command == "qwen38-pf-run" ||
             command == "qwen38-sample-check" || command == "qwen38-grammar-check" || command == "qwen38-t5-check" || command == "qwen38-run" ||
             command == "qwen38-vision-check" || command == "serve") {
@@ -481,6 +484,9 @@ int main(int argc, char **argv) {
             }
             if (command == "qwen38-bm-check") {
                 return run_qwen38_bm_check(backend, sim_path, chips, only) ? 0 : 1;
+            }
+            if (command == "ds41-bm-check") {   // tt-strata Q-D D3
+                return run_ds41_bm_check(backend, sim_path, chips, only) ? 0 : 1;
             }
             if (command == "qwen38-pf-check") {
                 return run_qwen38_pf_check(backend, sim_path, chips, only) ? 0 : 1;
