@@ -13,6 +13,7 @@
 #include "qwen38_switch_fw.h"
 #pragma GCC diagnostic pop
 #include "ds41_bm_fw.h"
+#include "ds41_mhc_math.h"
 
 extern "C" [[gnu::optimize("Os")]] void *memset(void *dst, int v, size_t n) {
     auto *p = (uint8_t *)dst;
@@ -167,6 +168,53 @@ using namespace q38bm;
         wait_round(seq);
     }
 }
+
+#include "ds41_mhc.h"
+
+// D3-3 (b): one mHC sub-block on synthetic data. arg0: hc_fn owner-major (ds41_mhc_owner_load); arg1: a channel-0 block
+// [h 4 x 5120 F32][w 5120 F32][y 5120 F32][misc: base 24, scale 3, eps, hc_eps, pad 3, pre_in 4] (byte offsets 0, 81920,
+// 102400, 122880); arg2: Sinkhorn iterations. Results on the root: X_ACT = normed pre-mix (BF16 [5120]), the parameter block at
+// TT_DS41_L1_MHC_PSRC_ADDR, and the state after hc_post with y at SUB_BUF [4][5120] F32; status total_cycles = the mHC rounds.
+[[gnu::noinline, gnu::optimize("Os")]] static void run_ds41_mhc_test(const BmCmd &cmd, volatile BmStatus &st) {
+    constexpr uint32_t kW = 81920u, kY = 102400u, kMisc = 122880u;
+    const uint32_t blk = cmd.arg1;
+    const bool owner = ds41_mhc_is_owner();
+    const uint32_t o = g_cfg.helper_idx;
+    const uint32_t ch0 = g_cfg.dram_coord[0];
+    if (owner) {
+        for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
+            noc_read_async(ch0, blk + (j * TT_DS41_DIM + o * TT_DS41_MHC_DIMS) * 4u, TT_DS41_L1_MHC_H_ADDR + j * 256u, 256u,
+                           ID_SYNC);
+        }
+        noc_read_async(ch0, blk + kY + o * 256u, TT_DS41_L1_MHC_Y_ADDR, 256u, ID_SYNC);
+        noc_read_async(ch0, blk + kMisc + 32u * 4u, TT_DS41_L1_MHC_PRE_ADDR, 16u, ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        ds41_mhc_owner_load(cmd.arg0, blk + kW);
+    } else if (g_cfg.core_idx == 0u) {
+        noc_read_async(ch0, blk + kMisc, TT_DS41_L1_MHC_MISC_ADDR, 128u, ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+    }
+    const uint32_t t0 = wall_clock_lo();
+    ds41_mhc_pre(cmd.arg2);
+    ++g_round;
+    const uint32_t seq = g_round;
+    if (owner) {
+        ds41_mhc_post_owner(TT_DS41_L1_MHC_Y_ADDR);
+        for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
+            noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + (j * TT_DS41_DIM + o * TT_DS41_MHC_DIMS) * 4u,
+                            TT_DS41_L1_MHC_H_ADDR + j * 256u, 256u, ID_SYNC);
+        }
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        round_contribute(0u, 0u, 0u, o, seq);
+        wait_round(seq);
+    } else if (g_cfg.core_idx == 0u) {
+        round_collect(TT_DS41_MHC_OWNERS, seq);
+        st.total_cycles = wall_clock_lo() - t0;
+        round_release(seq);
+    } else {
+        wait_round(seq);
+    }
+}
 #endif
 
 [[gnu::optimize("Os")]] static void ds41_dispatch_cmd(const BmCmd &cmd, volatile BmStatus &st) {
@@ -197,6 +245,9 @@ using namespace q38bm;
 #if defined(TT_DS41_TEST)
     else if (cmd.op == TT_DS41_OP_BENCH_MVMUL) {
         run_ds41_bench_mvmul(cmd, st);
+    }
+    else if (cmd.op == TT_DS41_OP_MHC_TEST) {
+        run_ds41_mhc_test(cmd, st);
     }
 #endif
     if (g_trace_on) {

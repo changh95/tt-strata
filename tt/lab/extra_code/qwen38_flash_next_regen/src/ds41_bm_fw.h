@@ -13,6 +13,7 @@
 // Opcodes for BmCmd::op (the same command block and status as batch_mtp; values distinct from TT_BM_OP_*).
 #define TT_DS41_OP_PING TT_BM_OP_PING                 // shared: every image answers ping
 #define TT_DS41_OP_BENCH_MVMUL 0x41u                  // strips from DRAM through the 160 KB staging slots (D3-3 a)
+#define TT_DS41_OP_MHC_TEST 0x42u                     // one mHC sub-block: mixes, Sinkhorn, normed pre-mix, post (D3-3 b)
 
 // Helpers' private map (never multicast; leads keep batch_mtp's lead map).
 #define TT_DS41_L1_W_STAGE_ADDR 0x0CD000u             // 320 KB: 2 x 160 KB double-buffered weight staging
@@ -20,7 +21,29 @@
 #define TT_DS41_L1_SCRATCH_ADDR 0x11D000u             // 332 KB: private compute scratch (matvec outputs, SFPU work)
 #define TT_DS41_L1_SCRATCH_END TT_BM_L1_TRACE_ADDR
 
+// Inside the helpers' scratch: general matvec outputs, then the mHC owners' buffers (ds41_mhc.h).
+#define TT_DS41_L1_GEN_SCRATCH_ADDR TT_DS41_L1_SCRATCH_ADDR     // 64 KB
+#define TT_DS41_L1_MHC_FN_ADDR 0x12D000u                        // 24 KB: the owner's hc_fn block [24][4][64] F32
+#define TT_DS41_L1_MHC_H_ADDR 0x133000u                         // 1 KB: the owner's state h [4][64] F32 (persistent)
+#define TT_DS41_L1_MHC_X_ADDR 0x133400u                         // 256 B: x [64] F32 (this sub-block's pre-mix)
+#define TT_DS41_L1_MHC_W_ADDR 0x133500u                         // 256 B: norm weight [64] F32
+#define TT_DS41_L1_MHC_Y_ADDR 0x133600u                         // 256 B: the sub-block output y [64] F32 (test op)
+#define TT_DS41_L1_MHC_PART_ADDR 0x133700u                      // 128 B: the owner's partials
+#define TT_DS41_L1_MHC_XN_ADDR 0x133780u                        // 128 B: normed x [64] BF16
+#define TT_DS41_L1_MHC_PRE_ADDR 0x133800u                       // 16 B: the pre-mix the owner applies next (persistent)
+#define TT_DS41_L1_MHC_MISC_ADDR 0x133840u                      // 192 B: root's copy of base[24], scale[3], eps, hc_eps
+#define TT_DS41_L1_MHC_END 0x134000u
+// Multicast destinations and root buffers inside SUB_BUF (the same address on every core).
+#define TT_DS41_L1_MHC_PARTS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x60000u)   // root: 80 x 128 B owner partials
+#define TT_DS41_L1_MHC_PARAMS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x63000u)  // every core: Ds41MhcParams (128 B)
+#define TT_DS41_L1_MHC_PSRC_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x63080u)    // root: the multicast source copy
+
 static_assert(TT_DS41_L1_W_STAGE_ADDR == TT_BM_L1_W_STAGE_ADDR);
+static_assert(TT_DS41_L1_GEN_SCRATCH_ADDR + 0x10000u == TT_DS41_L1_MHC_FN_ADDR);
+static_assert(TT_DS41_L1_MHC_FN_ADDR + 24u * 1024u == TT_DS41_L1_MHC_H_ADDR);
+static_assert(TT_DS41_L1_MHC_MISC_ADDR + 192u <= TT_DS41_L1_MHC_END && TT_DS41_L1_MHC_END <= TT_DS41_L1_SCRATCH_END);
+static_assert(TT_DS41_L1_MHC_PARTS_ADDR + 80u * 128u <= TT_DS41_L1_MHC_PARAMS_ADDR);
+static_assert(TT_DS41_L1_MHC_PSRC_ADDR + 128u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000u);
 static_assert(TT_DS41_L1_W_STAGE_ADDR + 2u * TT_DS41_W_SLOT_STRIDE == TT_DS41_L1_SCRATCH_ADDR);
 static_assert(TT_DS41_L1_SCRATCH_ADDR + 0x50000u <= TT_DS41_L1_SCRATCH_END);
 static_assert(8192u * 17u <= TT_DS41_W_SLOT_STRIDE && 5120u * 32u <= TT_DS41_W_SLOT_STRIDE);   // wo_b BFP8, router BF16
