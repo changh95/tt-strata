@@ -53,7 +53,11 @@ static void ds41_mv_segs(const Ds41MvSeg *seg, uint32_t n_seg, uint32_t out) {
             noc_wait_id(NOC0_BASE, ID_SYNC);
             wr_infl = 0u;
         }
-        mvmul_strip_groups<true>(TT_DS41_L1_W_STAGE_ADDR, sg.x, sg.k * 2u, out_l1, 64u, sg.k / 16u, sg.wfmt, 1u);
+        if (sg.wfmt == TT_Q38_WFMT_BFP4) {                                   // BFP4 LoFi; BFP8 and BF16 HiFi2 (as the proxy models them)
+            mvmul_strip_groups<false>(TT_DS41_L1_W_STAGE_ADDR, sg.x, sg.k * 2u, out_l1, 64u, sg.k / 16u, sg.wfmt, 1u);
+        } else {
+            mvmul_strip_groups<true>(TT_DS41_L1_W_STAGE_ADDR, sg.x, sg.k * 2u, out_l1, 64u, sg.k / 16u, sg.wfmt, 1u);
+        }
         noc_write_async(g_cfg.root_noc0, out + (sg.base + s) * 64u, out_l1, 64u, ID_SYNC);
         ++wr_infl;
     }
@@ -101,7 +105,11 @@ static void ds41_mv_helpers(uint32_t dram, uint32_t k, uint32_t n_strips, uint32
             na = dram + (ns >> 3) * sb;
             nb = sb;
         }
-        mvmul_strip_groups<true>(stage, x_cur, k * 2u, out_l1, 64u, k_tiles, wfmt, 1u, nc, na, nb, slot);
+        if (wfmt == TT_Q38_WFMT_BFP4) {
+            mvmul_strip_groups<false>(stage, x_cur, k * 2u, out_l1, 64u, k_tiles, wfmt, 1u, nc, na, nb, slot);
+        } else {
+            mvmul_strip_groups<true>(stage, x_cur, k * 2u, out_l1, 64u, k_tiles, wfmt, 1u, nc, na, nb, slot);
+        }
         noc_write_async(g_cfg.root_noc0, out + s * 64u, out_l1, 64u, ID_SYNC);
         ++wr_infl;
     }

@@ -1,0 +1,68 @@
+// tt-strata Q-D D3-3e: the scalar arithmetic of DeepSeek-V4.1-Flash's MoE (model.py Gate / Expert / MoE; tt/ref/ds_ref.py route,
+// swiglu, moe), written once for the firmware (ds41_moe.h) and the host proxy (ds41_bm_check.cpp), compiled with -ffp-contract=off on
+// both sides. The matvecs run on the Tensix FPU (qwen38_proxy.h models them).
+#pragma once
+
+#include <stdint.h>
+
+#include "ds41_fw.h"
+#include "qwen38_math.h"
+
+#define TT_DS41_ROUTE_SCALE 1.5f
+#define TT_DS41_SLOT_MISS 0x8000u          // slot table entry of an expert that is not on the device (the CPU lane computes it)
+#define TT_DS41_MOE_GU_STRIPS (2u * TT_DS41_INTER_CHIP / 16u)    // 72: an expert's w1 then w3 rows of this chip (BFP4, K 5120)
+#define TT_DS41_MOE_DN_STRIPS (TT_DS41_DIM_CHIP / 16u)           // 80: its w2 rows of this chip (BFP4, K 2304)
+#define TT_DS41_MOE_GROUPS (TT_DS41_TOP_K + 1u)                  // 6 routed + the shared expert
+#define TT_DS41_MOE_MISC_BIAS 16u                                // floats after Ds41MoeDesc (64 B) in the misc block: the router bias [384]
+
+// The routing of one token (ds_ref.route): s_e = sqrt(softplus(logit_e)) in FP32; the k experts with the largest s_e + bias_e (ties to
+// the lower id); weights = s of those / (sum + 1e-20) * 1.5. ids[] and wts[] come out in ascending expert id (the order the MoE sums
+// them in: ds_ref adds the experts of torch.unique(idx)).
+static inline void ds41_route(const float *logits, const float *bias, uint32_t *ids, float *wts) {
+    float s[TT_DS41_EXPERTS];
+    for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+        s[e] = q38_sqrtf(q38_softplus(logits[e]));
+    }
+    uint32_t pick[TT_DS41_TOP_K];
+    for (uint32_t j = 0u; j < TT_DS41_TOP_K; ++j) {
+        uint32_t best = 0xFFFFFFFFu;
+        float bv = 0.0f;
+        for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+            bool taken = false;
+            for (uint32_t i = 0u; i < j; ++i) {
+                taken = taken || pick[i] == e;
+            }
+            const float v = s[e] + bias[e];
+            if (!taken && (best == 0xFFFFFFFFu || v > bv)) {
+                best = e;
+                bv = v;
+            }
+        }
+        pick[j] = best;
+    }
+    float sum = 0.0f;
+    for (uint32_t j = 0u; j < TT_DS41_TOP_K; ++j) {
+        sum = sum + s[pick[j]];
+    }
+    const float r = q38_recipf(sum + 1e-20f);
+    for (uint32_t j = 0u; j < TT_DS41_TOP_K; ++j) {                      // ascending id (insertion sort of 6)
+        uint32_t m = j;
+        for (uint32_t i = j + 1u; i < TT_DS41_TOP_K; ++i) {
+            m = pick[i] < pick[m] ? i : m;
+        }
+        const uint32_t t = pick[j];
+        pick[j] = pick[m];
+        pick[m] = t;
+        ids[j] = pick[j];
+        wts[j] = s[pick[j]] * r * TT_DS41_ROUTE_SCALE;
+    }
+}
+
+// Expert.forward's middle (ds_ref.swiglu): up clamped to [-lim, lim], gate from above, silu(gate) * up (lim <= 0: no clamp).
+static inline float ds41_swiglu(float gate, float up, float lim) {
+    if (lim > 0.0f) {
+        up = up > lim ? lim : (up < -lim ? -lim : up);
+        gate = gate > lim ? lim : gate;
+    }
+    return q38_silu(gate) * up;
+}

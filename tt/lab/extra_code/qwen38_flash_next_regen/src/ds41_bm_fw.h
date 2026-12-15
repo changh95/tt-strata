@@ -15,6 +15,7 @@
 #define TT_DS41_OP_BENCH_MVMUL 0x41u                  // strips from DRAM through the 160 KB staging slots (D3-3 a)
 #define TT_DS41_OP_MHC_TEST 0x42u                     // one mHC sub-block: mixes, Sinkhorn, normed pre-mix, post (D3-3 b)
 #define TT_DS41_OP_ATTN_WIN_TEST 0x43u                // one attention sub-block from the normed input to its output (D3-3 c, d)
+#define TT_DS41_OP_MOE_TEST 0x44u                     // one MoE sub-block from the normed input to its output (D3-3 e)
 
 // Helpers' private map (never multicast; leads keep batch_mtp's lead map).
 #define TT_DS41_L1_W_STAGE_ADDR 0x0CD000u             // 320 KB: 2 x 160 KB double-buffered weight staging
@@ -45,6 +46,8 @@
 #define TT_DS41_L1_ATT_ROOT_PARTS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x10000u)  // root: 112 helpers' partials (236,544 B)
 #define TT_DS41_L1_ATT_HEADS_DBG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x4C000u)   // root (test op): the 16 heads' outputs, BF16 [8192]
 #define TT_DS41_L1_ATT_TOPK_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x58000u)        // every core: the compressed rows attended [count][512] u32
+#define TT_DS41_L1_MOE_PICKS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x5A000u)       // every core: this token's routed experts (Ds41MoePicks)
+#define TT_DS41_L1_MOE_H_AG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x20000u)        // every core: the 7 experts' SwiGLU outputs, gathered [4][8 KB]
 #define TT_DS41_L1_ATT_MISC_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x5C000u)        // every core: the layer's desc + norms + sinks + RoPE (16 KB)
 #define TT_DS41_L1_ATT_IXQ_AG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x8000u)       // every core: the indexer's q, gathered [4][64][16] FP32
 #define TT_DS41_L1_ATT_PAIRS_AG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0xC000u)     // every core: each chip's top-512 (score, row), gathered
@@ -76,6 +79,8 @@ static_assert(TT_DS41_L1_ATT_HEADS_DBG_ADDR + 16384u <= TT_DS41_L1_ATT_MISC_ADDR
 static_assert(TT_DS41_L1_ATT_MISC_ADDR + 16384u <= TT_DS41_L1_MHC_PARTS_ADDR);
 static_assert(TT_DS41_L1_ATT_HEADS_DBG_ADDR + 16384u <= TT_DS41_L1_ATT_TOPK_ADDR && TT_DS41_L1_ATT_TOPK_ADDR + 2112u <= TT_DS41_L1_ATT_MISC_ADDR);
 static_assert(TT_DS41_L1_ATT_IXQ_AG_ADDR + 4u * 4096u <= TT_DS41_L1_ATT_PAIRS_AG_ADDR);
+static_assert(TT_DS41_L1_ATT_TOPK_ADDR + 2112u <= TT_DS41_L1_MOE_PICKS_ADDR && TT_DS41_L1_MOE_PICKS_ADDR + 256u <= TT_DS41_L1_ATT_MISC_ADDR);
+static_assert(TT_DS41_L1_MOE_H_AG_ADDR + 4u * 8192u <= TT_DS41_L1_ATT_HEADS_DBG_ADDR);
 static_assert(TT_DS41_L1_ATT_PAIRS_AG_ADDR + 4u * 4096u <= TT_DS41_L1_ATT_ROOT_PARTS_ADDR);
 static_assert(TT_BM_L1_P2P_RX_ADDR + 2u * TT_BM_P2P_BANK_BYTES <= TT_DS41_L1_ROOT_VEC_ADDR);
 static_assert(TT_DS41_L1_ROOT_SCORES_ADDR + TT_DS41_MAX_SCORE_ROWS * 4u <= TT_DS41_L1_ROOT_SEL_ADDR);
