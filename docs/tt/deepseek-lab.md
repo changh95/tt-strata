@@ -992,3 +992,42 @@ The scoring and the root's O(n k) top-k are scalar.
   - against ds_ref's route and MoE in double on the decoded device weights: the same picks, y within 1.0%;
   - attention again: PASS.
 - Speed: 1.0-1.1 ms a layer. The root's SwiGLU and a single-buffered strip loop are scalar or serial; a D5 item.
+
+### D3-3f/g: the Engram add and the head on the device (queue324 / queue325, 2026-12-16)
+
+**Engram** (`src/ds41_tail.h`, layers 1 and 14, before the block).
+- wkv (BFP8, the chip's 6,400 rows, K 6,144) is gathered across chips into key [4][5120] and value [5120].
+- The owners sum, for each copy, h^2, key^2 and (h * qk) * key over their 64 dims.
+- The root makes the 4 gates: `sigmoid(copysign(sqrt(max(|dot|, 1e-6)), dot))`, with dot normalised by both RMS values and
+  5120^-0.5.
+- The owners add gate x value.
+
+**Head.**
+- The owners collapse the state with the last pre-mix.
+- The root makes the output_norm scale.
+- The head runs as BFP8, 2,020 strips a chip, K 5,120.
+- Each root takes the first argmax of its 32,320 logits; the 4 (logit, token) pairs are gathered (P2P) and the first largest
+  wins.
+
+**Runs.**
+- queue324: everything matched the proxy (0 bit differences). The Engram's meaning bound (1e-4) was too tight for the FPU's HiFi2
+  matvec, which is about 1e-3 from double, as the head's 4.4e-3 logits show.
+- queue325 (ebec0b73), with bounds 1e-2 / 2e-2: `VERDICT D3-3f/g: PASS`.
+
+| op | 4 chips vs the proxy | vs ds_ref's formulas in double | time |
+| --- | --- | --- | --- |
+| Engram | state and gates: 0 bit differences | gates 1.4e-3, the added part 3.9e-3 | 0.20 ms |
+| head | logits and token: 0 bit differences | the same token; logits 4.4e-3 (rel L2) | 0.70 ms |
+
+**D3-3 is complete.** Every decode op the engine needs runs on the 4 chips bit-exact with its host proxy and close to ds_ref's
+formulas:
+- matvec (a);
+- mHC (b);
+- window attention (c);
+- compressed attention with the compressor, the indexer and every layer kind (d);
+- MoE (e);
+- Engram (f);
+- head (g).
+
+Next is D3-4: the loader from the converted weights, the forward over 40 layers, the host runtime (embedding and Engram rows), the
+CPU lane for the experts the device does not hold, then gate D3a.
