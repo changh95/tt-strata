@@ -961,3 +961,34 @@ The head stream is DRAM-bound at D2-a's measured rate.
 | index layer that scores | 6.3-7.1 ms |
 
 The scoring and the root's O(n k) top-k are scalar.
+
+### D3-3e: MoE on the device (queue323, 2026-12-15)
+
+**Design** (`src/ds41_moe.h`, `src/ds41_moe_math.h`; one call per layer and token).
+- **M1:** the router (BF16, all 384 rows on every chip, so the chips route alike) and the shared expert's w1 / w3 (BFP8, the chip's
+  576 rows each).
+- **M2, root:**
+  - s = sqrt(softplus(logit)) in FP32;
+  - the top 6 of s + bias, ties to the lower id;
+  - weights = s / (sum + 1e-20) x 1.5;
+  - each pick's slot from the layer's slot table (384 u16; MISS = not on the device).
+- **M3:** the resident picks' w1 / w3: the chip's quarter of each expert, 72 BFP4 strips.
+- **M4, root:** the clamped SwiGLU of each pick (times its weight) and of the shared expert, as BF16, gathered across chips. A MISS
+  contributes zeros here: the CPU lane computes it (D3-4).
+- **M5:** helper s < 80 runs down strip s of each resident pick in ascending expert id, then the shared expert's, summing in FP32
+  in that order (ds_ref adds `torch.unique(idx)` then the shared expert); gathered: y.
+- **Slots** (a chip and a layer):
+  - w1 / w3 strip t of slot q on channel t & 7 at (q x 9 + t / 8) strips;
+  - w2 strip s on channel s & 7 at (q x 10 + s / 8) strips;
+  - the 72 and 80 strips divide by 8, so 4.98 MB a quarter-expert with no padding.
+- **BFP4 matvecs now run LoFi.** The proxy models BFP4 that way, and the bench always ran it so; the DeepSeek helpers had used
+  HiFi2. BFP8 and BF16 stay HiFi2.
+
+**Check** (`ds41-bm-check --only moe`).
+- Setup: 8 resident BFP4 experts in slots; a bias that keeps the picks among them; a second case with a non-resident expert always
+  picked; SwiGLU clamps of 2 and 3, so the clamps bind.
+- queue323 (aec3b997): `VERDICT D3-3e: PASS`, first run.
+  - picks, weights and y: 0 bit differences on all 4 chips;
+  - against ds_ref's route and MoE in double on the decoded device weights: the same picks, y within 1.0%;
+  - attention again: PASS.
+- Speed: 1.0-1.1 ms a layer. The root's SwiGLU and a single-buffered strip loop are scalar or serial; a D5 item.
