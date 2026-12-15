@@ -749,8 +749,8 @@ def write_gguf(path: Path, kv: dict, tensors: list):
     for k, (kind, v) in kv.items():
         out += s(k) + val(kind, v)
     data, off = bytearray(), 0
-    for name, arr, gt in tensors:
-        ne = list(reversed(arr.shape))
+    for name, arr, gt, *logical in tensors:                                       # logical: the element shape of a block-quantized array
+        ne = list(reversed(logical[0] if logical else arr.shape))
         out += s(name) + struct.pack("<I", len(ne)) + struct.pack(f"<{len(ne)}Q", *ne) + struct.pack("<IQ", gt, off)
         b = arr.tobytes()
         b += b"\0" * (-len(b) % 32)
@@ -760,8 +760,23 @@ def write_gguf(path: Path, kv: dict, tensors: list):
     path.write_bytes(bytes(out + data))
 
 
-def gguf_of(cfg, w, d: Path, split: bool = False):
-    """The tiny model as a pack: one file, or (split) two shards the way gguf-split writes them, shard 2 with only the split keys."""
+def q8_0_bytes(x: np.ndarray) -> np.ndarray:
+    """ggml's Q8_0 blocks of a float32 [..., K] (K a multiple of 32): per 32 values an f16 scale amax / 127, then 32 int8."""
+    b = x.reshape(-1, x.shape[-1] // 32, 32).astype(np.float32)
+    d = (np.abs(b).max(-1) / 127).astype(np.float16)
+    df = d.astype(np.float32)
+    q = np.round(b / np.where(df > 0, df, 1)[..., None]).clip(-127, 127).astype(np.int8)
+    return np.concatenate([d[..., None].view(np.uint8), q.view(np.uint8)], -1).reshape(-1)
+
+
+def bf16_bits(x: np.ndarray) -> np.ndarray:
+    u = x.astype("<f4").view("<u4").astype(np.uint64)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype("<u2")              # round to nearest even
+
+
+def gguf_of(cfg, w, d: Path, split: bool = False, types: dict | None = None):
+    """The tiny model as a pack: one file, or (split) two shards the way gguf-split writes them, shard 2 with only the split keys.
+    types: {tensor name: 8 (Q8_0) or 30 (BF16)} for tensors stored in that type instead of F32."""
     A = "deepseek41."
     kv = {"general.architecture": ("str", "deepseek41"), A + "block_count": ("u32", cfg.n_layers),
           A + "embedding_length": ("u32", cfg.dim), A + "attention.head_count": ("u32", cfg.n_heads),
@@ -796,6 +811,10 @@ def gguf_of(cfg, w, d: Path, split: bool = False):
                 ts.append((f"blk.{li}.{ds_ref.LAYER_TENSORS[k]}", f32(t), 0))
         for r, base in ds_ref.EXPERT_TENSORS.items():
             ts.append((f"blk.{li}.{base}", f32(w["experts"][li][r]), 0))       # [E, out, in] -> ne [in, out, E]
+    for i, (name, arr, gt) in enumerate(ts):
+        if name in (types or {}):
+            gt = types[name]
+            ts[i] = (name, q8_0_bytes(arr), 8, arr.shape) if gt == 8 else (name, bf16_bits(arr), 30)
     if split:
         cut = next(i for i, t in enumerate(ts) if t[0].startswith("blk.1."))
         kv["split.count"] = ("u32", 2)
@@ -900,6 +919,58 @@ def test_bfp4_experts_are_the_lab_packer_on_the_pack_values(tmp_path):
     assert bool(torch.isfinite(got).all()) and rel_err(got, want) > 1e-6         # the experts changed (3-bit magnitudes: coarse here)
     with pytest.raises(ValueError):
         ds_ref.PackWeights(pack, cfg, expert_cache_bytes=1, threads=1, experts="bfp8")
+
+
+def test_device_weights_round_quantized_matrices_and_only_the_resident_experts(tmp_path):
+    sys.path.insert(0, str(Path(ds_ref.__file__).parent))
+    sys.path.insert(0, str(Path(ds_ref.__file__).parents[1] / "tools"))
+    import ds41_plan
+    import lab_emu
+    cfg = tiny_cfg()
+    w = make_weights(cfg)
+    types = {"blk.0.attn_q_a.weight": 8, "blk.3.attn_output_a.weight": 8, "output.weight": 8, "blk.0.ffn_gate_inp.weight": 30,
+             "blk.0.attn_q_a_norm.weight": 8}
+    gguf_of(cfg, w, tmp_path, types=types)
+    pack = ds_ref.GgufPack(tmp_path)
+    pw = ds_ref.PackWeights(pack, cfg, expert_cache_bytes=10_000_000, threads=2, weights="device", resident=[(4, 2), (0, 5)])
+    raw = lambda n: pack.read(n)  # noqa: E731
+    for key, li, name in (("wq_a", 0, "blk.0.attn_q_a.weight"), ("wo_a", 3, "blk.3.attn_output_a.weight")):
+        got, pv = pw.layer(li)[key], raw(name)
+        assert torch.equal(got, lab_emu.lab_bfp_round(pv, 7)) and not torch.equal(got, pv), key   # Q8_0 matrices: BFP8 (3-D: per row)
+    assert torch.equal(pw.layer(0)["gate_w"], raw("blk.0.ffn_gate_inp.weight"))              # BF16: kept
+    assert torch.equal(pw.layer(0)["q_norm"], raw("blk.0.attn_q_a_norm.weight"))             # 1-D, even quantized: kept
+    assert torch.equal(pw.layer(0)["wkv"], w["layers"][0]["wkv"])                            # F32 matrix: kept
+    assert torch.equal(pw.head(), lab_emu.lab_bfp_round(raw("output.weight"), 7))
+    e = pw.experts(4, [2, 3])
+    assert torch.equal(e[2][1], lab_emu.lab_bfp_round(w["experts"][4]["w2"][2], 3))          # resident: BFP4
+    assert torch.equal(e[3][1], w["experts"][4]["w2"][3]) and torch.equal(e[3][0], w["experts"][4]["w1"][3])   # cold: the pack's
+    assert pw.stats["experts_bfp4"] == 1 and pw.stats["dense_bfp8"] >= 3
+    with pytest.raises(ValueError):
+        ds_ref.PackWeights(pack, cfg, expert_cache_bytes=1, threads=1, weights="device")    # no resident set
+    with pytest.raises(ValueError):
+        ds_ref.PackWeights(pack, cfg, expert_cache_bytes=1, threads=1, experts="bfp4", weights="device", resident=[])
+    # the CLI with a plan from ds41_plan.py: every expert of layers 0-7 ranked by a tally, the top 20 resident
+    prof = np.arange(cfg.n_layers * cfg.n_experts, dtype="<u4")[::-1].copy()
+    prof.tofile(tmp_path / "prof.bin")
+    plan = tmp_path / "plan.json"
+    assert ds41_plan.main(["--profile", str(tmp_path / "prof.bin"), "--n", "20", "--layers", str(cfg.n_layers), "--experts",
+                           str(cfg.n_experts), "--out", str(plan)]) == 0
+    ids = tmp_path / "ids.jsonl"
+    ids.write_text('{"name": "a", "ids": %s}\n' % TOKENS)
+    common = ["--pack", str(tmp_path), "--orig", "", "--threads", "2", "--act-quant", "off"]
+    out_p, out_d = tmp_path / "p.jsonl", tmp_path / "d.jsonl"
+    assert ds_ref.main(common + ["logits", "--ids", str(ids), "--out", str(out_p), "--topk", "3"]) == 0
+    assert ds_ref.main(common + ["--weights", "device", "--resident", str(plan), "logits", "--ids", str(ids), "--out", str(out_d),
+                                 "--topk", "3"]) == 0
+    meta = __import__("json").loads((tmp_path / "d.jsonl.meta.json").read_text())
+    assert meta["weight_form"] == "device" and meta["resident"] == str(plan)
+    rows_p = [__import__("json").loads(x) for x in out_p.read_text().splitlines()]
+    rows_d = [__import__("json").loads(x) for x in out_d.read_text().splitlines()]
+    assert len(rows_p) == len(rows_d) and any(a["top"] != b["top"] for a, b in zip(rows_p, rows_d))
+    with pytest.raises(SystemExit):
+        ds_ref.main(common + ["--weights", "device", "logits", "--ids", str(ids), "--out", str(out_d)])
+    with pytest.raises(SystemExit):
+        ds_ref.main(common + ["--resident", str(plan), "logits", "--ids", str(ids), "--out", str(out_d)])
 
 
 def test_streams_items_logits_check_round_trip(tmp_path):

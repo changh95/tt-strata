@@ -2,7 +2,8 @@
 """Ref A'-DS: a float32 CPU forward of DeepSeek-V4.1-Flash-1017 from Strata's GGUF pack (the official 2.00 bpw "IQ2_XXS" set and its
 IQ4_NL Engram table), the oracle the Tenstorrent engine is checked against (milestone Q-D, phase D1; docs/tt/deepseek-lab.md "D1").
 
-    ds_ref.py [--pack DIR] [--engram FILE] [--act-quant model|explicit|off] [--layers N] [--expert-cache-gb 40] \\
+    ds_ref.py [--pack DIR] [--engram FILE] [--act-quant model|explicit|off] [--weights pack|device --resident PLAN] [--layers N] \\
+        [--expert-cache-gb 40] \\
         generate --prompt TEXT [--chat | --think] [--max-new N]
     ds_ref.py [...] logits --ids FILE --out FILE.jsonl [--topk 20] [--dump FILE.pt --dump-positions 4]
     ds_ref.py [...] check [--out FILE.json]        (dequantize one expert and one dense tensor of each type; no forward)
@@ -21,6 +22,10 @@ later from the same revision, were reviewed against this file and match on the t
   activation rounding model.py makes: the FP8 input of each GEMM whose weight model.py stores in FP8 or FP4 (linear(), model.py:186-205)
   and the explicit in-place act_quant / fp4_act_quant calls (window KV, compressed KV, index keys and queries, the attention output before
   wo_a). `explicit` keeps only the explicit calls (what Strata's tools/dsv41/ref.py does); `off` none.
+- `--weights device --resident PLAN` (Q-D D3): the weights the device engine holds, the judge of its gates. Quantized matrices (dense,
+  shared experts, Engram wkv, head) are rounded by tt-lab's BFP8 qstrip packer; F32 / BF16 tensors stay as they are (device_form());
+  the plan's resident routed experts (tt/tools/ds41_plan.py) are BFP4-rounded and every other expert keeps the pack's values, as the
+  host CPU lane computes those. The embedding rows stay float32 (the host sends them).
 - State: prefill (start_pos 0, any length) then one token a step (start_pos > 0), as model.py; window ring, compressor partial groups,
   compressed KV and index keys are kept per sequence, so prefill-then-decode and one token at a time give the same logits.
 
@@ -59,6 +64,15 @@ ENGRAM_FILE = "DeepSeek-V4.1-Flash-Engram-IQ4_NL.gguf"
 FP8_MAX, FP4_MAX = 448.0, 6.0
 ACT_QUANT_MODES = ("model", "explicit", "off")
 EXPERT_FORMS = ("pack", "bfp4")      # bfp4: each routed expert as tt-lab's BFP4 packer would store it (path A of Q-D D2), see --experts
+WEIGHT_FORMS = ("pack", "device")    # device: the weights the Q-D engine holds (D3), see --weights and device_form()
+DEVICE_KEEP_TYPES = ("F32", "BF16")  # pack types the device stores as they are
+
+
+def device_form(type_name: str, shape) -> str:
+    """How the Q-D engine (path A, D3) stores a non-expert tensor of the pack: 'keep' (F32 / BF16 tensors and every 1-D tensor, as the
+    pack holds them) or 'bfp8' (any quantized matrix: tt-lab's BFP8 qstrip packer, 7 magnitude bits, one exponent per 16 input values
+    of an output row, fed the pack's float32 values). The converter (tt/lab/convert/convert_ds41.py) uses this same rule."""
+    return "keep" if type_name in DEVICE_KEEP_TYPES or len(shape) < 2 else "bfp8"
 
 
 # ------------------------------------------------------------------------------------------------ geometry
@@ -641,16 +655,27 @@ class PackWeights:
     """The weights the model asks for, from a GgufPack: dense layers dequantized once and kept, routed experts through an LRU cache,
     Engram rows and embedding rows on demand. Dequantization runs in a thread pool (the ggml C code releases the GIL)."""
 
-    def __init__(self, pack: GgufPack, cfg: DsConfig, expert_cache_bytes: int, threads: int, log=None, experts: str = "pack"):
+    def __init__(self, pack: GgufPack, cfg: DsConfig, expert_cache_bytes: int, threads: int, log=None, experts: str = "pack",
+                 weights: str = "pack", resident=None):
+        """experts: 'pack' or 'bfp4' (every routed expert BFP4-rounded). weights: 'pack', or 'device': non-expert tensors as
+        device_form() says, and the routed experts of `resident` ({(layer, expert)}, from tt/tools/ds41_plan.py) BFP4-rounded while every
+        other expert keeps the pack's values (the host CPU lane computes those from the pack's codes)."""
         if experts not in EXPERT_FORMS:
             raise ValueError(f"experts: {experts!r} is not one of {EXPERT_FORMS}")
-        self.pack, self.cfg, self.expert_form = pack, cfg, experts
-        self._round = None
-        if experts == "bfp4":
+        if weights not in WEIGHT_FORMS:
+            raise ValueError(f"weights: {weights!r} is not one of {WEIGHT_FORMS}")
+        if weights == "device" and (resident is None or experts != "pack"):
+            raise ValueError("weights 'device' needs a resident set and experts 'pack' (the plan decides which experts are BFP4)")
+        self.pack, self.cfg, self.expert_form, self.weight_form = pack, cfg, experts, weights
+        self.resident = None if resident is None else {(int(li), int(e)) for li, e in resident}
+        self._round = self._round8 = None
+        if experts == "bfp4" or weights == "device":
             sys.path.insert(0, str(HERE))
             import bfp_round  # noqa: E402  (tt/ref/bfp_round.py: tt-lab's packer, requant.cpp:36-83, in C)
             bfp_round.lib()                                                     # build before the pool threads need it
             self._round = lambda a: bfp_round.round_bfp_(a, 3)
+            if weights == "device":
+                self._round8 = lambda a: bfp_round.round_bfp_(a, 7)
         self.pool = ThreadPoolExecutor(max(1, threads))
         self.cap = int(expert_cache_bytes)
         self._layers: dict[int, dict] = {}
@@ -660,8 +685,22 @@ class PackWeights:
         self._out_norm = None
         self._hasher = None
         self.shapes = expected_shapes(cfg)
-        self.stats = {"expert_loads": 0, "expert_hits": 0, "expert_load_s": 0.0, "dense_load_s": 0.0}
+        self.stats = {"expert_loads": 0, "expert_hits": 0, "expert_load_s": 0.0, "dense_load_s": 0.0, "dense_bfp8": 0, "experts_bfp4": 0}
         self.log = log or (lambda m: None)
+
+    def _device(self, name: str, t: torch.Tensor) -> torch.Tensor:
+        """A non-expert tensor as the device holds it (weights 'device'), else unchanged."""
+        if self._round8 is None:
+            return t
+        if device_form(self.pack.info(name)[2]["type_name"], t.shape) == "keep":
+            return t
+        self.stats["dense_bfp8"] += 1
+        return torch.from_numpy(self._round8(np.ascontiguousarray(t.numpy(), dtype=np.float32)))
+
+    def _expert_rounded(self, li: int, e: int) -> bool:
+        if self.weight_form == "device":
+            return (li, e) in self.resident
+        return self._round is not None
 
     def _check(self, key: str, t: torch.Tensor, li: int):
         want = self.shapes[key]
@@ -675,7 +714,7 @@ class PackWeights:
             names = [f"blk.{li}.{LAYER_TENSORS[k]}" for k in keys]
             for n in names:
                 self.pack.info(n)                                              # a missing shard fails here, before any work
-            got = list(self.pool.map(self.pack.read, names))
+            got = list(self.pool.map(lambda n: self._device(n, self.pack.read(n)), names))
             W = {}
             for k, t in zip(keys, got):
                 self._check(k, t, li)
@@ -696,6 +735,8 @@ class PackWeights:
         out, jobs = {}, []
         for e in need:
             out[e] = {}
+            rnd = self._expert_rounded(li, e)
+            self.stats["experts_bfp4"] += int(rnd)
             for role, base in EXPERT_TENSORS.items():
                 path, h, t = self.pack.info(f"blk.{li}.{base}")
                 cols, rows = int(t["ne"][0]), int(t["ne"][1])                   # ne = [in, out, n_experts]: expert e is [out, in]
@@ -703,12 +744,12 @@ class PackWeights:
                 out[e][role] = dst
                 step = -(-rows // self.EXPERT_CHUNKS)
                 for r0 in range(0, rows, step):
-                    jobs.append((path, h, t, (e * rows + r0) * cols, min(step, rows - r0), dst, r0))
+                    jobs.append((path, h, t, (e * rows + r0) * cols, min(step, rows - r0), dst, r0, rnd))
 
         def run(j):
-            path, h, t, start, nrows, dst, r0 = j
+            path, h, t, start, nrows, dst, r0, rnd = j
             a = dequant.read_range(path, h, t, start, nrows * dst.shape[1]).reshape(nrows, dst.shape[1])
-            dst[r0:r0 + nrows] = a if self._round is None else self._round(np.ascontiguousarray(a, dtype=np.float32))
+            dst[r0:r0 + nrows] = self._round(np.ascontiguousarray(a, dtype=np.float32)) if rnd else a
         for _ in self.pool.map(run, jobs):
             pass
         for e in need:
@@ -752,7 +793,7 @@ class PackWeights:
     def head(self) -> torch.Tensor:
         if self._head is None:
             t0 = time.monotonic()
-            self._head = self.pack.read(GLOBAL_TENSORS["head"]).contiguous()
+            self._head = self._device(GLOBAL_TENSORS["head"], self.pack.read(GLOBAL_TENSORS["head"])).contiguous()
             if list(self._head.shape) != [self.cfg.vocab, self.cfg.dim]:
                 raise ValueError(f"output.weight: shape {list(self._head.shape)}")
             self.log(f"head: {self._head.numel() * 4 / 1e9:.2f} GB float32 in {time.monotonic() - t0:.1f} s")
@@ -1114,8 +1155,20 @@ def open_model(ns, log) -> tuple[DsModel, GgufPack]:
     cfg = load_config(pack, Path(ns.orig) if ns.orig else None, log)
     threads = ns.threads or len(os.sched_getaffinity(0))
     torch.set_num_threads(threads)
-    w = PackWeights(pack, cfg, int(ns.expert_cache_gb * 1e9), threads, log, ns.experts)
-    log(f"routed experts: {ns.experts}")
+    resident, weights, plan_path = None, getattr(ns, "weights", "pack"), getattr(ns, "resident", None)   # (tools that build their own ns)
+    if weights == "device":
+        if not plan_path:
+            raise SystemExit("--weights device needs --resident PLAN.json (tt/tools/ds41_plan.py)")
+        sys.path.insert(0, str(HERE.parent / "tools"))
+        import ds41_plan  # noqa: E402
+        plan = ds41_plan.read_plan(plan_path)
+        if plan["n_layers"] != cfg.n_layers or plan["n_experts"] != cfg.n_experts:
+            raise SystemExit(f"{plan_path}: a plan for {plan['n_layers']} x {plan['n_experts']}, the model is {cfg.n_layers} x {cfg.n_experts}")
+        resident = [(li, e) for li, ex in enumerate(plan["layers"]) for e in ex]
+    elif plan_path:
+        raise SystemExit("--resident goes with --weights device")
+    w = PackWeights(pack, cfg, int(ns.expert_cache_gb * 1e9), threads, log, ns.experts, weights, resident)
+    log(f"routed experts: {ns.experts}; weights: {weights}" + (f" ({len(resident)} resident experts BFP4)" if resident else ""))
     return DsModel(cfg, w, ns.act_quant, ns.layers, log), pack
 
 
@@ -1170,7 +1223,7 @@ def cmd_generate(ns, log) -> int:
     log(f"prompt: {len(ids)} tokens {ids[:32]}{' ...' if len(ids) > 32 else ''}; act_quant {model.act_quant}; layers {model.n_layers}")
     r = greedy(model, tok, ids, ns.max_new, log)
     print(tok.decode(r["ids"], skip_special_tokens=False))
-    print(json.dumps({"prompt_ids": ids, "ids": r["ids"], "act_quant": model.act_quant, "experts": ns.experts, "layers": model.n_layers,
+    print(json.dumps({"prompt_ids": ids, "ids": r["ids"], "act_quant": model.act_quant, "experts": ns.experts, "weight_form": getattr(ns, "weights", "pack"), "resident": getattr(ns, "resident", None), "layers": model.n_layers,
                       "prefill_s": r["prefill_s"], "decode_s_per_token": r["decode_s_per_token"], "weights": model.w.stats},
                      separators=(",", ":")))
     return 0
@@ -1201,7 +1254,7 @@ def cmd_gsm8k(ns, log) -> int:
         n_ok += ok
         n_all += 1
         row = {"name": name, "gold": ref, "answer": gsm8k.extract(text), "correct": ok, "eos": g["eos"], "new_tokens": len(g["ids"]),
-               "prefill_s": g["prefill_s"], "decode_s_per_token": g["decode_s_per_token"], "act_quant": model.act_quant, "experts": ns.experts,
+               "prefill_s": g["prefill_s"], "decode_s_per_token": g["decode_s_per_token"], "act_quant": model.act_quant, "experts": ns.experts, "weight_form": getattr(ns, "weights", "pack"), "resident": getattr(ns, "resident", None),
                "layers": model.n_layers, "text": text, "prompt_ids": ids, "ids": g["ids"]}
         with open(ns.out, "a") as f:
             f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -1227,7 +1280,7 @@ def cmd_streams(ns, log) -> int:
         log(f"{r['name']}: {len(ids)} prompt tokens")
         g = greedy(model, tok, ids, ns.max_new, log)
         row = {"name": r["name"], "prompt_ids": ids, "ids": g["ids"], "eos": g["eos"], "act_quant": model.act_quant,
-               "experts": ns.experts, "layers": model.n_layers, "prefill_s": g["prefill_s"], "decode_s_per_token": g["decode_s_per_token"],
+               "experts": ns.experts, "weight_form": getattr(ns, "weights", "pack"), "resident": getattr(ns, "resident", None), "layers": model.n_layers, "prefill_s": g["prefill_s"], "decode_s_per_token": g["decode_s_per_token"],
                "text": tok.decode(g["ids"], skip_special_tokens=False)}
         with open(ns.out, "a") as f:
             f.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
@@ -1316,7 +1369,7 @@ def cmd_logits(ns, log) -> int:
         np.savez_compressed(ns.routes, items=np.array([i.name for i in items]), segs=np.array(segs, dtype=np.int64),
                             **{f"layer_{li:02d}": r for li, r in sorted(routes.items())})
     meta = {"tool": "tt/ref/ds_ref.py", "pack": pack.dir.name, "shards": pack.shards, "engram": pack.engram_file,
-            "act_quant": model.act_quant, "experts": ns.experts, "layers": model.n_layers, "items": len(items), "positions": n_rows,
+            "act_quant": model.act_quant, "experts": ns.experts, "weight_form": getattr(ns, "weights", "pack"), "resident": getattr(ns, "resident", None), "layers": model.n_layers, "items": len(items), "positions": n_rows,
             "forward_s": round(t_fwd, 1), "torch": torch.__version__, "threads": torch.get_num_threads(), "weights": model.w.stats}
     Path(ns.out + ".meta.json").write_text(json.dumps(meta, indent=1))
     print(json.dumps(meta, indent=1))
@@ -1404,6 +1457,10 @@ def main(argv=None) -> int:
     p.add_argument("--experts", default="pack", choices=EXPERT_FORMS,
                    help="pack: the pack's values; bfp4: rounded by tt-lab's BFP4 packer (bfp_round.py: requant.cpp's, 3 magnitude bits, one "
                         "exponent per 16 input values of an output row: the device layout of routed experts)")
+    p.add_argument("--weights", default="pack", choices=WEIGHT_FORMS,
+                   help="pack: the pack's values; device: the Q-D engine's weights (D3): quantized matrices as tt-lab's BFP8 qstrips, "
+                        "F32 / BF16 tensors as they are, the --resident experts BFP4 and every other expert the pack's values")
+    p.add_argument("--resident", help="with --weights device: the resident plan JSON (tt/tools/ds41_plan.py)")
     p.add_argument("--expert-cache-gb", type=float, default=40.0, help="LRU cache of dequantized routed experts (float32), GB")
     p.add_argument("--threads", type=int, help="torch and dequant threads (default: the CPUs this process may use)")
     sub = p.add_subparsers(dest="cmd", required=True)
