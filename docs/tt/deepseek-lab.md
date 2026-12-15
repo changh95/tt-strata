@@ -908,3 +908,56 @@ The head stream is DRAM-bound at D2-a's measured rate.
   root-side norms.
 - At 40 layers that is 16-26 ms a token before the compressed rows. With mHC's 12.5 ms, these scalar paths are now the largest
   decode cost; the FPU / SFPU versions come after correctness.
+
+### D3-3d: compressed attention on the device (queue321 / queue322, 2026-12-15)
+
+**Design** (`ds41_attn_layer`, one call per layer and token, every layer kind).
+- Step 1 adds two things to the gathered matvec:
+  - the compressor's wkv / wgate (BF16, 8 + 8 strips a chip, kv sources);
+  - the indexer's weights_proj (BF16, 2 strips on chip 0, index sources).
+  Every segment's outputs land at a fixed strip, so the gather is 46 strips (2,944 B) a chip.
+- The root then runs the compressor.
+  - At ratio 2, two slots are kept in an 8 KB DRAM state and pooled by a per-dim softmax when a group completes.
+  - At ratio 1, every token produces a row.
+  - It applies `rms_norm`, then the index key (ix_wk, k_norm, YaRN RoPE at the group position) and the compressed latent (RoPE),
+    appended to the layer's caches.
+- When an index source has n <= 512 compressed rows, every row is selected.
+- Above 512, the indexer runs:
+  - its q (ix_wq_b, gathered, RoPE) and the head weights (weights_proj / 64);
+  - each chip scores a quarter of the rows on its helpers in 16-row blocks;
+  - each root keeps its top-512 (score descending, row ascending);
+  - the 4 lists are gathered (P2P) and merged into the same ascending selection on every chip.
+- Consumer layers reuse the last selection.
+- The attention partials take window rows, then selected compressed rows, in chunks of 32 with an online softmax.
+- Not done yet: the candidate-block filter of layers 24-36 (layer 20's 2,048 blocks of 8). It changes nothing until a layer has
+  more than 16,384 compressed rows; it comes with the long-context work.
+
+**Check** (`ds41-bm-check --only attn`, 8 steps on synthetic weights and prefilled caches).
+- window-only layers at positions 0, 9 and 300;
+- a ratio-2 kv + index source (as layer 2):
+  - position 1, the first group;
+  - position 2, no new row;
+  - position 1101, 551 rows, so the indexer runs;
+  - then a consumer layer (as layer 3) at 1101;
+- a ratio-1 kv + index source (as layer 20) at position 700 (indexer), then an index-only layer (as layer 24) reading its keys.
+
+**Runs.**
+- queue321: everything matched except the ratio-2 source when a group completed. The compressor state is 8 KB (ks and ss); the
+  code read 4 KB, so the scores came from the next buffer.
+- queue322 (a7be292d): `VERDICT D3-3d: PASS`.
+  - Every step has **0 bit differences on all 4 chips** in the window latent, the compressed latent, the index key, the
+    selection, the 16 heads and y.
+  - Against ds_ref's formulas in double: heads 0.4-0.7%, y 1.1-1.2%. The device's top-512 shares 99.8% of its rows with the
+    double scores' top-512 (one near-tie).
+  - mHC again: PASS.
+
+**Speed (a D5 item).** One layer's attention takes:
+
+| layer | time |
+| --- | --- |
+| window-only | 0.4-0.66 ms |
+| ratio-2 source completing a group | 1.36 ms |
+| consumer with 640 rows | 1.66 ms |
+| index layer that scores | 6.3-7.1 ms |
+
+The scoring and the root's O(n k) top-k are scalar.
