@@ -1120,3 +1120,47 @@ The gate's other part, hard ≤ 15 against ds_ref with the device's weights, is 
   so what is left is the activation precision (BF16 activations, HiFi2 / LoFi matvecs) and the order of sums.
 
 **Gate D3a (owner-approved: hard ≤ 15, GSM8K-10 ≥ 9, repeat runs bit-identical): PASS** — 6 hard, 10 / 10, bit-identical.
+
+### D3-5a: the cold experts in prefill (desk, from measured rates, 2026-12-16)
+
+A prompt's tokens pick experts the device does not hold: 75-83 of a token's 240 picks with path A's set (D2-e, Strata's profile).
+The decode engine sends them to the CPU lane one token at a time. Prefill has many tokens a layer, so the question is where those picks
+are computed. The cold set is 9,491 (layer, expert) pairs: 81.6 GB of IQ codes, 336 G weight values (84 G a chip).
+
+Measured inputs:
+
+| what | rate | where |
+| --- | --- | --- |
+| CPU lane in the engine, batch 1 | 34.9-40.5 ms a token (incl. the device's wait and the PCIe round trips, 40 layers) | queue328 |
+| one (token, expert) on 7 cores, ggml `vec_dot` | 0.23 ms; 4 tokens take 3.8x (the weights are decoded again for each token) | D2 |
+| IQ decode on the device, 112 BRISCs, fp32 forms | 6.6-7.8 G values / s / chip at 1,350 MHz (DRAM stream hidden) | D2-a, queue314 |
+| IQ decode, byte form (IQ2_XXS only) | 27.2 G values / s / chip | D2-a |
+| pulls of pinned host memory, 4 links | 28.65 GB/s | B0 |
+| host memcpy, anonymous memory into a 1 GiB buffer | 20.8 / 23.1 / 22.3 / 21.8 GB/s at 1 / 2 / 4 / 7 threads | `<data>/probes/p1/ql/d35a/copy.c` (the CPU otherwise idle) |
+
+Options for a prompt of T tokens (estimates from the rates above; none of the new paths is built):
+
+| option | cost | T = 256 | 1K | 4K | 32K |
+| --- | --- | --- | --- | --- | --- |
+| P1: the CPU lane per token, as decode does (works now) | T x 37 ms | 9.5 s | 38 s | 152 s | 20 min |
+| P2: a new batched CPU kernel (decodes a block once for all its tokens; int8 dot products) | the codes once (81.6 GB at ~35 GB/s: 2.3 s) + T x 79 x 35.4 M multiply-adds at an assumed 1-2 T/s | about 3 s | 4-5 s | 8-14 s | 50-95 s |
+| P3: the device, layer by layer: the cold codes pulled over PCIe and decoded by the Tensix cores into tiles for the prefill matmul | about flat: pull 81.6 GB (2.85 s pinned) overlapped with the decode (84 G values a chip: 11-13 s with BRISC's fp32 decoders, about 3 s with a byte form; NCRISC and the TRISCs could add decoders) | 3-13 s | 3-13 s | 3-13 s | 3-13 s + matmul |
+
+- At 256 tokens a layer already touches about 88% of its cold experts (507 picks over 237 cold experts, if picks spread evenly), so P3 pulls nearly all
+  81.6 GB from a few hundred tokens up; P1 is cheaper only for short prompts (below about 100-350 tokens).
+- P2 grows with T and needs a new CPU kernel for 5,120 / 2,304 (Strata's CPU kernels refuse those shapes and stay unchanged).
+- P3's host side: device pulls read pinned memory. Pinning the cold codes (81.6 GB, about 20.4 GB a chip) is above the 68 GB the
+  owner approved for B2. Without it, host threads copy the codes into a small pinned ring (2 x 1 GiB a chip) while the chips pull it:
+  the copy runs at 21-23 GB/s, and it shares the memory bus with the pulls, so about 4-5 s a prompt instead of 2.85 s.
+- P3's device side: the IQ decoders exist (`ds41_iqdec.h`, bit-exact with ggml, D2-a). New: the decode into the matmul's tile
+  format, and the down matrix split by output rows (its K of 2,304 is 9 blocks of 256, which do not split in 4).
+- P3's output format: the decoded values go into BFP8 tiles (close to the pack's values, which the judge uses for cold experts);
+  BFP4 would add the resident experts' rounding to every cold pick.
+- Reuse for the prefill image (a survey of the Qwen prefill image): the TRISC matmul driver (`pf_run_trisc_mm`, shape-generic;
+  K = 5,120 works unchanged), the NoC / ERISC collectives, the SFPU primitives and the MoE task planner's logic (E and K are already
+  runtime). The Qwen prefill BRISC image has 372 B left by the host's check and its routed-MoE kernels hard-code Qwen's strip counts
+  and slot sizes, so DeepSeek gets its own prefill BRISC and TRISC images built on those generic headers.
+
+**Recommendation:** P3, with the CPU lane kept for prompts below a measured threshold, and the cold codes pinned (one copy that the
+lane reads too). The owner decides the path and the pin size; the prefill image's other parts (matmuls at 5,120, chunked attention
+with the compressor and indexer carried across chunks, mHC by sequence, the Engram) do not depend on it and start meanwhile.
