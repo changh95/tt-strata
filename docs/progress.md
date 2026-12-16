@@ -1314,3 +1314,5 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
 - **D3-5b-1 PASS (queue330, a79971b8):** the prefill strip matmul in the DeepSeek image (passes of 32 tokens on batch_mtp's multi-row
   mvmul, decode-layout strips): bit-exact against the proxy at every DeepSeek shape on 4 chips; 10.4 (BFP8) / 17.1 (BFP4) T
   multiply-adds a second a chip.
+- **D3-5b-2 PASS (queue331, 901a86c4):** mHC over a chunk's tokens, bit-exact with decode's per-token arithmetic at n up to 2,048;
+  93.5 us a token a sub-block (scalar partials; to be sped up).

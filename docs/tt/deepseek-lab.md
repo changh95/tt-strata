@@ -1305,3 +1305,33 @@ on the strip's channel). Two barriers a pass: the tokens are in, every helper is
 - The chunk runs layer-major: all C tokens through layer l before layer l + 1, so each expert's strips are read once a chunk for
   its tokens (about 32 at C = 2,048), not once per 32 tokens. Attention is causal by position over the caches, which layer l has
   written for all C tokens before its queries run.
+
+### D3-5b-2: mHC over a chunk (queue331, 2026-12-16) — PASS
+
+`ds41_pf_mhc_pre` / `ds41_pf_mhc_post` (`src/ds41_pf.h`, 901a86c4): decode's arithmetic per token (`ds41_mhc_math.h`), in blocks
+of 112 tokens. The 80 owners compute each token's partials from their 64 dims of the state and send them to the token's reducer
+(helper i of the block); each reducer sums its token's partials in owner order and runs Sinkhorn (`ds41_mhc_root`); the owners
+normalize and write their 4 K-tiles of each group of 8 tokens straight into `ds41_pf_mm`'s input layout. The post applies hc_post
+per token. State in DRAM, owner-major (1 KB a token an owner), with the pre-mixes ([n][4]) and the parameter blocks ([n] x 128 B).
+`ds41-bm-check --only pfmhc`, `<data>/probes/p1/ql/d5b/`.
+
+| n | pre | pre + post | a token | differences (params, pre-mixes, normed input, state) |
+| --- | ---: | ---: | ---: | --- |
+| 37 | 3.08 ms | 3.55 ms | 95.9 us | 0, 0, 0, 0 |
+| 112 | 9.19 ms | 10.61 ms | 94.8 us | 0, 0, 0, 0 |
+| 200 | 16.4 ms | 18.9 ms | 94.3 us | 0, 0, 0, 0 |
+| 2,048 | 168.0 ms | 191.6 ms | 93.5 us | 0, 0, 0, 0 |
+
+- Bit-exact with decode's mHC for every token, including partial blocks and groups; `--only pfmm` (regression) passes.
+- Too slow as it stands: 93.5 us a token a sub-block is about 15 s of mHC for a 2,048-token chunk. The owners' scalar partials
+  take 82 us (about 16 cycles a multiply-add on BRISC, one dependent chain per token). Interleaving 4 tokens' independent sums
+  keeps each token's order (so still bit-exact) and should cut that several times; done after the functional steps.
+
+**5b-3 plan: attention on the FPU.** Decode's attention is scalar per token and head (0.4-7 ms a layer, most of decode's 100 ms a
+token), so batching tokens does not make it faster; prefill attention moves to the FPU through the same multi-row matvec. MQA helps:
+one latent (K = V) serves all 64 heads. For a block of 32 queries: the keys are the window positions (the chunk's latents plus the
+previous 127 positions) and the compressed rows, laid out as 16-key BF16 strips; scores = queries (32 rows a head) x key strips;
+softmax per query with the window / causal / selection masks and the sink; out = P x V^T strips. The numerics differ from decode's
+scalar attention (BF16 queries on the FPU), which gate D3b allows: it reports the caches' relative error and judges the tokens.
+The chunk's window latents need their own buffer ([C + 127][512] BF16): the decode ring keeps only 128 slots, so it gets the last
+128 positions at the end of the chunk.
