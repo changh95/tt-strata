@@ -1410,10 +1410,10 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
 // The codebooks live in each helper's private L1 (above the mHC area; the host uploads them once a command).
 #define TT_DS41_L1_PF_IQTAB_ADDR 0x134000u    // helpers: iq2xxs_grid 2,048 B, iq2xs_grid 4,096, iq1s_grid 16,384, sign8 1,024, ksigns 128
 #define TT_DS41_PF_IQTAB_BYTES 23680u
-#define TT_DS41_L1_PF_IQCODE_ADDR 0x13A000u   // helpers: one strip's codes (16 rows, at most 16 x 20 x 74 B = 23,680 B)
+#define TT_DS41_L1_PF_IQCODE_ADDR 0x13A000u   // helpers: one strip's codes (16 rows, at most 16 x 20 x 74 B = 23,680 B, + 64 B alignment)
 #define TT_DS41_L1_PF_IQROW_ADDR 0x140000u    // helpers: one block's 256 decoded values (F32)
 static_assert(TT_DS41_L1_PF_IQTAB_ADDR >= TT_DS41_L1_MHC_END && TT_DS41_L1_PF_IQTAB_ADDR + TT_DS41_PF_IQTAB_BYTES <= TT_DS41_L1_PF_IQCODE_ADDR);
-static_assert(TT_DS41_L1_PF_IQCODE_ADDR + 23680u <= TT_DS41_L1_PF_IQROW_ADDR && TT_DS41_L1_PF_IQROW_ADDR + 1024u <= TT_BM_L1_TRACE_ADDR);
+static_assert(TT_DS41_L1_PF_IQCODE_ADDR + 23680u + 64u <= TT_DS41_L1_PF_IQROW_ADDR && TT_DS41_L1_PF_IQROW_ADDR + 1024u <= TT_BM_L1_TRACE_ADDR);
 
 static inline uint32_t ds41_iq_block_bytes(uint32_t type) {          // ggml types: IQ2_XXS 16, IQ2_XS 17, IQ1_M 29
     return type == 16u ? 66u : (type == 17u ? 74u : 56u);
@@ -1422,8 +1422,13 @@ static inline uint32_t ds41_iq_block_bytes(uint32_t type) {          // ggml typ
 // One strip (16 rows of k values; row r's codes at src + r * row bytes in the arena) -> BF16 strip at stage (tensix rows, K = k).
 [[maybe_unused, gnu::noinline]] static void ds41_pf_iq_strip(uint64_t src, uint32_t type, uint32_t k, uint32_t stage) {
     const uint32_t bb = ds41_iq_block_bytes(type), nb = k / 256u, rb = nb * bb;
-    noc_read_pcie_async(src, TT_DS41_L1_PF_IQCODE_ADDR, 16u * rb, ID_SYNC);
+    // PCIe reads from a source that is not 64-byte aligned gave wrong data (queue344: strips of 9,504 / 10,656 B, every other one at
+    // 32 mod 64): read from the 64-byte boundary below and decode from the offset
+    const uint64_t a0 = src & ~63ull;
+    const uint32_t off = uint32_t(src - a0);
+    noc_read_pcie_async(a0, TT_DS41_L1_PF_IQCODE_ADDR, (off + 16u * rb + 63u) & ~63u, ID_SYNC);
     noc_wait_id(NOC0_BASE, ID_SYNC);
+    const uint32_t codes = TT_DS41_L1_PF_IQCODE_ADDR + off;
     const Ds41IqTables t{(const uint32_t *)TT_DS41_L1_PF_IQTAB_ADDR, (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 2048u),
                          (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 6144u), (const uint8_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 23552u),
                          (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 22528u)};
@@ -1431,7 +1436,7 @@ static inline uint32_t ds41_iq_block_bytes(uint32_t type) {          // ggml typ
     uint16_t *st = (uint16_t *)stage;
     for (uint32_t r = 0u; r < 16u; ++r) {
         for (uint32_t b = 0u; b < nb; ++b) {
-            const uint8_t *blk = (const uint8_t *)(TT_DS41_L1_PF_IQCODE_ADDR + r * rb + b * bb);
+            const uint8_t *blk = (const uint8_t *)(codes + r * rb + b * bb);
             if (type == 16u) {
                 ds41_iq2_xxs_to_f32(blk, f, t);
             } else if (type == 17u) {
