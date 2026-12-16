@@ -1326,3 +1326,30 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
   match; a layer-7 step (5.9%, likely the pick flip seen in D3-4 at the same place) failed the smoke's 5% bar. Next: cold experts.
 - **D3-5b-5a PASS (queue345):** cold-expert IQ strips pulled from a pinned host arena and decoded on the helpers into BF16 strips,
   bit-exact (3 formats x 2 widths); PCIe reads need 64-byte-aligned sources. About 2.9 ms a strip a helper.
+- **D3-5b (2026-12-16): the prefill, as ops of the decode image** (`docs/tt/deepseek-lab.md` D3-5b-*):
+  - 5b-5b (f69c419f, 21011cfe, 20bc5777): the cold experts in the prefill forward. The engine pins one arena a chip (the cold
+    experts' IQ codes, 20.4 GB a chip) at load. The MoE decodes each cold expert's strips once per batch of picks on the helpers.
+    - queue346 was killed by systemd-oomd while the arenas filled (`docs/incidents/2026-12-16.md`). The TTQ's page cache is now
+      dropped after the load, and the lane reads the arenas.
+    - queue347 hung: the cold stages cleared 8 times too much L1.
+    - queue348 ran: the 16 tokens match decode, and both paths are equally far from ds_ref.
+  - 5b-3c (c4cbefe0, queue349 PASS): the prefill indexer. Queries with more than 512 compressed rows get decode's top-512 selection
+    (scalar scoring, the same set); the selecting check kinds are as close to decode as the rest (5.6e-3 mean rel L2).
+  - **Gate D3b: PASS** (queue350 + `handoff/2026-12-16/d3b-judge.sh`). Every prompt's positions 0..N-2 went through the prefill:
+    - 13 streams against the judge: **7 hard**, 12 near, 1,034 exact of 1,053 (D3a with the prompt through decode: 6);
+    - GSM8K first 10: **10 / 10**;
+    - two runs bit-identical.
+    - Reported: decode 9.64 tok/s (103.7 ms a token, lane 35.6 ms), 66-71 C, AICLK 1,350 MHz. The streams judged by the pack's own
+      values: 18 hard (D3a: 21).
+    - Prefill (queue350, build efeaa3c7): 13.5-14.1 s at 18-37 tokens, 38.2 s at 386, 180-198 s at 2,119.
+    - 'document' at position 2,100, prefill vs decode-fed: 0.3-1.4% up to layer 8, then a step (a pick flip). The first 4 tokens
+      are the same.
+  - d37fb650: the cold work dealt as (expert, batch of 32 picks) tasks. The 2,119-token prefill took 90.2 s instead of 198 s, with
+    the state at 2,100 byte-identical (queue351).
+  - TTFT (queue351, build d37fb650, reported): 1K **43.1 s**, 4K **146.3 s**, 32K **2,305 s** (prompt 24 / 28 / 14 tok/s; decode
+    after them 148 / 170 / 259 ms a token; chips ≤ 79.6 C). Strata's published 2.00-set prompt speed is about 110 tok/s at 4K on
+    one RTX 5070 and 400-450 at 8K on 4x R9700, so the prefill is the D5 work.
+- **D3 done (2026-12-16):** gates D3a and D3b PASS. Evidence: `<data>/probes/p1/ql/d3i`, `ql/d5v`, `ql/d5w`,
+  `<data>/ref/ds/d3judge`, `<data>/ref/ds/d3bjudge`; `docs/tt/deepseek-lab.md` D3-*.
+- Next: the D4 plan (serving: the C API, the shell, the server, users), in plan mode. Speed items for D5: the IQ decode into the
+  tile layout, the indexer on the FPU, the mHC partials.
