@@ -1501,3 +1501,44 @@ host + `proxy_mvmul_strip`.
 - Speed: about 2.9 ms a 5,120-wide strip on one helper (48 cycles a value: D2-a's 22 for the decode, the rest the BF16 conversion
   and the scatter into the strip layout). At that rate a cold expert costs about 0.3 s of one helper and a 2,048-token chunk's cold
   experts about 26 s on 112 helpers, twice D3-5a's estimate; decoding straight into the tile layout is the obvious next speed step.
+
+### D3-5b-5b: the cold experts in the prefill forward (queue346-348, 2026-12-16)
+
+The engine builds the arenas at load (f69c419f, 21011cfe); `ds41_pf_moe` runs B2 / D2 (f69c419f, 20bc5777); `ds41-run --prefill`
+turns both on. The smoke ('fact', 27 tokens): decode with the CPU lane against `--prefill` (positions 0..25 by FORWARD_PF with the
+cold experts on the device, 26 by decode), the state after every layer at position 15 dumped from both.
+- queue346: systemd-oomd killed the run while the arenas filled (`docs/incidents/2026-12-16.md`). The engine kept the TTQ (about
+  125 GB) mapped after the load, and every pack page the fill read stayed cached and mapped, on top of the 81.6 GB of arenas.
+  - Fix (21011cfe): the TTQ's page cache is dropped after the load. The fill takes whole experts on 7 threads and drops the pack pages
+    it read. The CPU lane reads cold experts from the arenas (one copy in RAM; 24 host cases bit-identical to the pack-backed lane).
+  - Queues now run in their own systemd scope, with a memory guard (PSI full > 20% or MemAvailable < 16 GiB stops our tt-lab).
+- queue347: the arenas filled in 13.7 s with no memory pressure (MemAvailable 149 GiB after the pin). Then FORWARD_PF hung: every
+  core stopped in the MoE after stage A. B2 and D2 cleared the token-row buffer `[group of 8][K/16][8][16]` for np groups instead of
+  ceil(np / 8), 8 times too much. An expert with 8 or more picks overwrote its own entry lists, the offset table and more, and its
+  strip reads then went to garbage addresses. Fix: 20bc5777.
+- queue348: the run completed. Prefill of 26 positions: 13.49 s (1.24 s in queue343 without the cold experts). The 16 generated
+  tokens are the same on both paths.
+
+| state after layer, position 15 | decode vs ds_ref | prefill vs ds_ref | prefill vs decode |
+| --- | --- | --- | --- |
+| layer 0 | 0.52% | 0.68% | 0.32% |
+| layers 1-6 | 0.54-1.02% | 0.68-1.62% | 0.41-1.52% |
+| layer 7 | 5.21% (step) | 1.29% | 5.31% |
+| layers 8-9 | 4.61-4.87% | 1.27-1.29% | 4.67-4.98% |
+| layer 10 | 4.43% | 5.61% (step) | 7.06% |
+| layers 11-39 (worst) | 11.81% (layer 31) | 11.21% (layer 31) | 10.61% (layer 31) |
+| layer 39 | 8.72% | 7.06% | 7.65% |
+
+- ds_ref here is the judge's reference (`dump2-dev-early.pt`: `--weights device --act-quant off`).
+- The smoke's frozen bar (prefill vs decode, every layer under 5%) failed at 10.6%. Against the reference, both paths are the same
+  distance away.
+  - Each path has one routing step: decode at layer 7 (as in D3-4), the prefill at layer 10.
+  - Below its step, each path stays within 1-1.6% of the reference.
+  - So the gap between the two paths is two different near-tie picks, not an error in the prefill.
+- Layers 1-6 are about 0.5 points further apart than in queue343 (without the cold experts). The cold experts' arithmetic differs:
+  the CPU lane quantizes x and h to Q8_K for ggml's vec_dot; the device uses BF16 rows on the FPU with F32 sums.
+- Speed: 12.3 s of the 13.5 s is the cold experts. That is 40 layers of B2 + D2 at about 2.9 ms a 5,120-wide strip, one expert per
+  helper. A 26-token prompt touches about 60-70 cold experts a layer.
+  - Decode with the lane takes 83-126 ms a token in these runs, so a prompt this short is cheaper through decode.
+  - The short-prompt threshold (`ds41-run --prefill-min`) comes from prefill times at several lengths. The faster decode into tile
+    layout (D3-5b-5a) moves it down.
