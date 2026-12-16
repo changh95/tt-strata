@@ -1787,3 +1787,38 @@ Code d2eed7d1 (the design: D4a-0).
 - Regression on the real model ('document', 2,119 tokens, max_ctx 4,096): the state after every layer at position 2,100 is
   **byte-identical** to queue350's through decode and through the prefill, and so are the tokens. Below 16,384 rows the selection is
   the same set.
+
+### D4a-2/3: the serving stack (queue353, 2026-12-17) — smoke PASS
+
+Code: 7a2fd603, 5c5e3f40, 7554868c. Build qld6b-5c5e3f40 (`_out/libstrata_lab.so` is its own make target, not part of `:build`).
+Run-config: `<data>/run-configs/t2-ds41-lab-2.00-131k.json` (`tt/serve/make_ds41_run_config.py`: context 131,072, the default
+threshold 192). Tokenizer: `<data>/tokenizer-ds41` (`make_ds41_tokenizer_dir.py`, upstream's writer: pre deepseek3, eos 1).
+- **Load:** 122-124 s. DRAM 30,752 MB a chip after the load, 31,407 MB with the prefill buffers at context 131,072 (cap 31,744 MiB).
+- **Protocol smoke** (`tt/tools/ds41_serve_smoke.py`): every check passed.
+  - Greedy 'fact' (through decode) gives D3a's 16 tokens, and 'refactor' (386 tokens, through the prefill, first token after 28.4 s)
+    gives D3b's.
+  - A repeat gives the same tokens.
+  - Sampling at temperature 1.0, top_p 1.0 gives the same 24 tokens twice with seed 7; seed 8 parts at token 5.
+  - STOP after 3 tokens ends with finish cancel, and the next request is right.
+  - QUIT ends the engine with exit code 0.
+- **13 streams through the protocol** (`lab_streams.py --repeat 2`): deterministic across the two rounds.
+  - The 11 prompts under the threshold equal D3a's streams (through decode) token for token.
+  - 'refactor' and 'document' equal D3b's (through the prefill).
+  - The judge's run on them makes the records (`handoff/2026-12-17/d4a-judge.sh`).
+- **The short-prompt threshold** (`tt/tools/ds41_threshold.py`): 'document' cut to each length, prompt time through each path.
+
+| tokens | through decode | through the prefill |
+| --- | --- | --- |
+| 64 | 10.0 s | 14.0 s |
+| 128 | 13.9 s | 14.7 s |
+| 256 | 27.0 s | 21.7 s |
+| 512 | 55.0 s | 31.3 s |
+
+  - The paths cross near 143 tokens (linear between 128 and 256). The default stays 192: it costs at most about 2 s on prompts of
+    143-191 tokens. Changing it would move 'summary' (191 tokens) to the other path and change the records.
+- **The unmodified Strata server** (our pin 0.2.13; `server_e2e.py --phases serve`): every check passed.
+  - It loads the engine in 124 s. /health reports deepseek-v4.1-flash, context 131,072.
+  - A greedy chat answers "Paris" and stops at EOS (2 tokens, 1.5 s). The repeat is identical.
+  - Streamed: one chunk, first content after 1.24 s.
+  - The server's default sampling (temperature 1.0) answers "Paris" too.
+  - /v1/models works. SIGTERM ends the server with exit 0, and the engine and the chips are free at once.
