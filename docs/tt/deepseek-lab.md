@@ -1366,3 +1366,33 @@ of 48 + 37 on a fresh state, and compares the caches on all 4 chips. `<data>/pro
   - Lesson: keep every chip on the same sequence of rounds before a cross-chip collective. Gather reads are also capped at 64
     outstanding per transaction ID (a precaution from queue332).
 - The index keys are scalar (65,536 multiply-adds a row on one core); they dominate the kv + index layers' time.
+
+### D3-5b-3b/d: wq_b and attention on the FPU (queue335-337, 2026-12-16) — PASS
+
+`ds41_pf_attn_core` (`src/ds41_pf.h`, 6c246abc + 8e636695): wq_b over the chunk (`ds41_pf_mm`, the chip's 16 heads), then one task a
+(local head, block of 32 queries) on the helpers:
+- the queries (RoPE per position, BF16) as 2 strips of 16;
+- keys in chunks of 160: the block's 128-position window from the latent buffer, then the compressed rows; scores^T = keys (32 at a
+  time) x the query strips, so neither keys nor values are transposed;
+- decode's online softmax per query (the window and causal masks), P in BF16, out += P x V^T strips (V^T strips are 32-byte pieces
+  of the latent rows);
+- the sink and the inverse RoPE as `ds41_attn_merge`, BF16 into wo_a's input layout. Key rows invalid for every query of the
+  block are zeroed, so masked keys add nothing (not even NaN through 0 x garbage).
+
+`ds41-bm-check --only pfattn`: decode's attention op over 85 tokens (the 16 heads' outputs of every token on every chip), then the
+prefill over the same tokens in chunks of 48 + 37.
+
+| layer kind | heads vs decode, rel L2 (mean / max over 85 tokens x 4 chips x 16 heads) | prefill (85 tokens) |
+| --- | --- | ---: |
+| window-only | 5.31e-3 / 8.34e-3 | 8.35 ms |
+| ratio-2 kv + index source | 5.45e-3 / 8.88e-3 | 25.2 ms |
+| ratio-1 kv + index source | 5.52e-3 / 8.32e-3 | 36.5 ms |
+
+- The difference is the FPU path's BF16 queries and probabilities (decode keeps both in F32), about 0.5%: the size of the
+  difference between decode and ds_ref's formulas in double (D3-3c, 0.4-1.2%).
+- queue335: the ratio-2 layers failed from token 0. Their first block has 16 compressed rows, a 1-tile PV matvec, and the HiFi2
+  matvec's 1-tile path alone (no 4- or 2-tile part before it) gives garbage. PV chunks are now padded to at least 4 tiles.
+- queue336: one more failure, a ratio-2 kv source that is not an index source. That case is not a reference: decode's compressed
+  layers attend the selection an index source left in L1, and none ran before it. The model's kv sources are all index sources,
+  so the case left the attention check (queue337: PASS).
+- Not yet: the indexer's selection when a query has more than 512 compressed rows (part c).
