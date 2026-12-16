@@ -1,4 +1,4 @@
-// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|pfmm|mhc|attn|moe|tail]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
+// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|pfmm|pfmhc|mhc|attn|moe|tail]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
 // on the chips, each op against its host proxy (docs/tt/deepseek-lab.md "D3-0", D3-3). The image is booted with batch_mtp's runtime
 // (Qwen38BmRuntime: same config, command block and status); qwen38_proxy.h is the bit-exact model of the Tensix MVMUL.
 //   mvmul (D3-3 a): DeepSeek's matvec shapes through the 160 KB staging slots: K 512 (indexer wk), 1280 (wq_b, indexer wq_b),
@@ -353,6 +353,136 @@ bool check_pfmm(q38bm_rt::Qwen38BmRuntime &rt) {
         all_ok = all_ok && ok;
         std::printf("  [ds41-pfmm %-26s] %s  m=%3u  %3u passes  lat=%9.2f us  %6.2f TMAC/s/chip  weights %6.1f GB/s/chip  bit_diffs=%llu%s\n",
                     tc.name, ok ? "PASS" : "FAIL", tc.m, n_pass, us, tmac, bw, (unsigned long long)bit_diffs, tc.verify ? "" : " (timing only)");
+    }
+    return all_ok;
+}
+
+// D3-5b-2: mHC pre + post over n tokens (ds41_pf_mhc_pre / _post) against decode's arithmetic per token (the D3-3b proxy).
+bool check_pfmhc(q38bm_rt::Qwen38BmRuntime &rt) {
+    constexpr uint32_t D = TT_DS41_DIM, HC = TT_DS41_HC, NO = TT_DS41_MHC_OWNERS, ND = TT_DS41_MHC_DIMS;
+    const float eps = 1e-20f, hc_eps = 1e-6f;
+    const uint32_t iters = TT_DS41_HC_ITERS;
+    const uint32_t ns[] = {37u, 112u, 200u, 2048u};
+    Lcg rng;
+    bool all_ok = true;
+    for (uint32_t n : ns) {
+        const uint32_t n_pass = (n + 31u) / 32u;
+        std::vector<float> h(size_t(n) * HC * D), fn(size_t(TT_DS41_HC_MIX) * HC * D), w(D), y(size_t(n) * D), misc(32, 0.0f), pre(size_t(n) * HC);
+        for (size_t i = 0; i < h.size(); ++i) h[i] = rng.next_f32() * 2.0f * (1.0f + float((i / (HC * D)) % 7u));
+        for (float &v : fn) v = rng.next_f32() * 0.04f;
+        for (float &v : w) v = 1.0f + rng.next_f32();
+        for (float &v : y) v = rng.next_f32() * 4.0f;
+        for (float &v : pre) v = 0.1f + rng.next_f32() * 0.4f + 0.5f;
+        float *base = misc.data(), *scale = misc.data() + 24;
+        for (uint32_t i = 0; i < 24u; ++i) base[i] = rng.next_f32() * 2.0f;
+        scale[0] = 0.5f + rng.next_f32();
+        scale[1] = 0.5f + rng.next_f32();
+        scale[2] = 1.0f + rng.next_f32() * 2.0f;
+        std::vector<float> fn_own(size_t(NO) * TT_DS41_MHC_FN_FLOATS);
+        for (uint32_t o = 0; o < NO; ++o)
+            for (uint32_t i = 0; i < TT_DS41_HC_MIX; ++i)
+                for (uint32_t j = 0; j < HC; ++j)
+                    for (uint32_t d = 0; d < ND; ++d)
+                        fn_own[size_t(o) * TT_DS41_MHC_FN_FLOATS + (i * HC + j) * ND + d] = fn[size_t(i) * HC * D + j * D + o * ND + d];
+        // owner-major state: owner o's [n][4][64] on channel o & 7 at (o >> 3) * n KB
+        std::vector<float> h_own(size_t(NO) * n * HC * ND);
+        for (uint32_t o = 0; o < NO; ++o)
+            for (uint32_t t = 0; t < n; ++t)
+                for (uint32_t j = 0; j < HC; ++j)
+                    std::memcpy(h_own.data() + ((size_t(o) * n + t) * HC + j) * ND, h.data() + (size_t(t) * HC + j) * D + o * ND, ND * 4u);
+        const uint32_t fn_dram = rt.alloc_dram_all_ch(10u * TT_DS41_MHC_FN_FLOATS * 4u);
+        const uint32_t h_dram = rt.alloc_dram_all_ch(10u * n * 1024u);
+        const uint32_t w_dram = rt.alloc_dram_ch0(D * 4u), misc_dram = rt.alloc_dram_ch0(128u);
+        const uint32_t pre_dram = rt.alloc_dram_ch0(n * 16u), par_dram = rt.alloc_dram_ch0(n * 128u);
+        const uint32_t xn_dram = rt.alloc_dram_ch0(n_pass * D * 64u), y_dram = rt.alloc_dram_ch0(n * D * 4u);
+        const uint32_t desc_dram = rt.alloc_dram_ch0(64u);
+        for (uint32_t ch = 0; ch < 8u; ++ch) {
+            std::vector<float> fb(size_t(10) * TT_DS41_MHC_FN_FLOATS, 0.0f), hb(size_t(10) * n * HC * ND, 0.0f);
+            for (uint32_t q = 0; q < 10u; ++q) {
+                const uint32_t o = q * 8u + ch;
+                std::memcpy(fb.data() + size_t(q) * TT_DS41_MHC_FN_FLOATS, fn_own.data() + size_t(o) * TT_DS41_MHC_FN_FLOATS, TT_DS41_MHC_FN_FLOATS * 4u);
+                std::memcpy(hb.data() + size_t(q) * n * HC * ND, h_own.data() + size_t(o) * n * HC * ND, size_t(n) * HC * ND * 4u);
+            }
+            for (size_t c = 0; c < rt.num_chips(); ++c) {
+                rt.session().write_dram(c, ch, fn_dram, fb.data(), fb.size() * 4u);
+                rt.session().write_dram(c, ch, h_dram, hb.data(), hb.size() * 4u);
+            }
+        }
+        struct {
+            uint32_t fn_dram, w_dram, misc_dram, n, h_dram, pre_dram, par_dram, xn_dram, y_dram;
+            float eps, hc_eps;
+            uint32_t iters;
+            uint32_t pad[4];
+        } desc{fn_dram, w_dram, misc_dram, n, h_dram, pre_dram, par_dram, xn_dram, y_dram, eps, hc_eps, iters, {}};
+        static_assert(sizeof(desc) == 64u);
+        std::vector<uint8_t> zero_xn(size_t(n_pass) * D * 64u, 0xFFu);   // padding must not matter: fill with NaN-ish bytes
+        for (size_t c = 0; c < rt.num_chips(); ++c) {
+            rt.session().write_dram(c, 0u, w_dram, w.data(), D * 4u);
+            rt.session().write_dram(c, 0u, misc_dram, misc.data(), 128u);
+            rt.session().write_dram(c, 0u, pre_dram, pre.data(), n * 16u);
+            rt.session().write_dram(c, 0u, y_dram, y.data(), size_t(n) * D * 4u);
+            rt.session().write_dram(c, 0u, xn_dram, zero_xn.data(), zero_xn.size());
+            rt.session().write_dram(c, 0u, desc_dram, &desc, 64u);
+        }
+        BmCmd cmd{};
+        cmd.op = TT_DS41_OP_PF_MHC_TEST;
+        cmd.rows = 1u;
+        cmd.arg0 = desc_dram;
+        std::vector<BmStatus> st;
+        rt.run_cmd(cmd, st, 120.0);
+        uint32_t max_cyc = 0u, pre_cyc = 0u;
+        for (size_t c = 0; c < rt.num_chips(); ++c) {
+            max_cyc = std::max(max_cyc, st[c].total_cycles);
+            pre_cyc = std::max(pre_cyc, st[c].stage_cycles[0]);
+        }
+        // the proxy, token by token
+        std::vector<uint8_t> want_par(size_t(n) * 128u, 0u);
+        std::vector<float> want_pre(size_t(n) * HC), want_h_own = h_own;
+        std::vector<uint16_t> want_xn_rows(size_t(n) * D);
+        std::vector<float> parts(size_t(NO) * TT_DS41_MHC_PART_FLOATS), xs(size_t(NO) * ND);
+        for (uint32_t t = 0; t < n; ++t) {
+            for (uint32_t o = 0; o < NO; ++o)
+                ds41_mhc_owner_partials(fn_own.data() + size_t(o) * TT_DS41_MHC_FN_FLOATS, h_own.data() + (size_t(o) * n + t) * HC * ND,
+                                        pre.data() + size_t(t) * HC, parts.data() + size_t(o) * TT_DS41_MHC_PART_FLOATS, xs.data() + size_t(o) * ND);
+            Ds41MhcParams p{};
+            ds41_mhc_root(parts.data(), NO, scale, base, eps, hc_eps, iters, p);
+            std::memcpy(want_par.data() + size_t(t) * 128u, &p, 128u);
+            std::memcpy(want_pre.data() + size_t(t) * HC, p.pre, HC * 4u);
+            for (uint32_t o = 0; o < NO; ++o) {
+                ds41_mhc_owner_norm(xs.data() + size_t(o) * ND, p.r_x, w.data() + o * ND, want_xn_rows.data() + size_t(t) * D + o * ND);
+                ds41_mhc_owner_post(want_h_own.data() + (size_t(o) * n + t) * HC * ND, y.data() + size_t(t) * D + o * ND, p);
+            }
+        }
+        // read back and compare
+        std::vector<uint8_t> got_par(size_t(n) * 128u);
+        std::vector<float> got_pre(size_t(n) * HC);
+        std::vector<uint16_t> got_xn(size_t(n_pass) * D * 32u);
+        rt.session().read_dram(0u, 0u, par_dram, got_par.data(), got_par.size());
+        rt.session().read_dram(0u, 0u, pre_dram, got_pre.data(), got_pre.size() * 4u);
+        rt.session().read_dram(0u, 0u, xn_dram, got_xn.data(), got_xn.size() * 2u);
+        uint64_t d_par = 0, d_pre = 0, d_xn = 0, d_h = 0;
+        for (size_t i = 0; i < got_par.size(); ++i) d_par += got_par[i] != want_par[i];
+        for (size_t i = 0; i < got_pre.size(); ++i) d_pre += std::bit_cast<uint32_t>(got_pre[i]) != std::bit_cast<uint32_t>(want_pre[i]);
+        for (uint32_t t = 0; t < n; ++t) {
+            const uint32_t p = t / 32u, g = (t % 32u) >> 3, lr = t & 7u;
+            for (uint32_t kt = 0; kt < D / 16u; ++kt)
+                for (uint32_t c = 0; c < 16u; ++c)
+                    d_xn += got_xn[size_t(p) * D * 32u + ((size_t(g) * (D / 16u) + kt) * 8u + lr) * 16u + c] != want_xn_rows[size_t(t) * D + kt * 16u + c];
+        }
+        for (uint32_t ch = 0; ch < 8u; ++ch) {
+            std::vector<float> hb(size_t(10) * n * HC * ND);
+            rt.session().read_dram(0u, ch, h_dram, hb.data(), hb.size() * 4u);
+            for (uint32_t q = 0; q < 10u; ++q) {
+                const uint32_t o = q * 8u + ch;
+                for (size_t i = 0; i < size_t(n) * HC * ND; ++i)
+                    d_h += std::bit_cast<uint32_t>(hb[size_t(q) * n * HC * ND + i]) != std::bit_cast<uint32_t>(want_h_own[size_t(o) * n * HC * ND + i]);
+            }
+        }
+        const bool ok = d_par == 0 && d_pre == 0 && d_xn == 0 && d_h == 0;
+        all_ok = all_ok && ok;
+        std::printf("  [ds41-pfmhc n=%4u] %s  pre %9.1f us  pre+post %9.1f us (%6.2f us a token)  diffs: params %llu pre %llu xn %llu state %llu\n", n,
+                    ok ? "PASS" : "FAIL", pre_cyc / 1350.0, max_cyc / 1350.0, max_cyc / 1350.0 / n, (unsigned long long)d_par,
+                    (unsigned long long)d_pre, (unsigned long long)d_xn, (unsigned long long)d_h);
     }
     return all_ok;
 }
@@ -1569,6 +1699,9 @@ bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t n
     }
     if (want("pfmm")) {
         ok &= check_pfmm(rt);
+    }
+    if (want("pfmhc")) {
+        ok &= check_pfmhc(rt);
     }
     if (want("attn")) {
         ok &= check_attn(rt);

@@ -102,6 +102,23 @@ using namespace q38bm;
 #endif
 
 #if defined(TT_DS41_TEST)
+// D3-5b-2: ds41_pf_mhc_pre then ds41_pf_mhc_post over n tokens; arg0 = the Ds41PfMhc (channel 0). total_cycles = both,
+// stage_cycles[0] = the pre.
+[[gnu::noinline, gnu::optimize("Os")]] static void run_ds41_pf_mhc_test(const BmCmd &cmd, volatile BmStatus &st) {
+    ds41_root_load_mcast(cmd.arg0, TT_DS41_L1_ATT_MISC_ADDR, 64u);
+    const Ds41PfMhc a = *(const Ds41PfMhc *)TT_DS41_L1_ATT_MISC_ADDR;
+    const uint32_t t0 = wall_clock_lo();
+    ds41_pf_mhc_pre(a);
+    const uint32_t t1 = wall_clock_lo();
+    ds41_pf_mhc_post(a);
+    if (g_cfg.core_idx == 0u) {
+        st.total_cycles = wall_clock_lo() - t0;
+        st.stage_cycles[0] = t1 - t0;
+    }
+}
+#endif
+
+#if defined(TT_DS41_TEST)
 // D3-3 (a): helper h reads strips h, h + nh, ... (strip s on DRAM channel s & 7 at (s >> 3) * sb) through the two 160 KB staging slots
 // and multiplies each by X_ACT (R rows); strip s's output goes to the root's SUB_BUF at s * (groups * out stride), for s < 224.
 // batch_mtp's TT_BM_OP_BENCH_MVMUL with DeepSeek's slots: args as there (arg0 DRAM base, arg1 K, arg2 strips, arg3 format,
@@ -391,6 +408,9 @@ using namespace q38bm;
     }
     else if (cmd.op == TT_DS41_OP_PF_MM_TEST) {
         run_ds41_pf_mm_test(cmd, st);
+    }
+    else if (cmd.op == TT_DS41_OP_PF_MHC_TEST) {
+        run_ds41_pf_mhc_test(cmd, st);
     }
 #endif
     if (g_trace_on) {
