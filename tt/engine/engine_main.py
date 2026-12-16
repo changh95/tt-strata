@@ -105,7 +105,8 @@ def prefill_slab_arg(text: str) -> int | tuple[int, ...]:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="strata-tt-engine", description="Strata engine for Qwen3.8-Flash-Next on Tenstorrent Blackhole")
+    p = argparse.ArgumentParser(prog="strata-tt-engine", description="Strata engine for Qwen3.8-Flash-Next and DeepSeek-V4.1-Flash on "
+                                                                      "Tenstorrent Blackhole")
     p.add_argument("--serve", action="store_true", help="the flag Strata's server always passes")
     p.add_argument("--backend", choices=("fake", "demo", "lab"), default="demo",
                    help="demo: the tt-metal demo with tt-strata's programs; lab: tt-lab's engine through tt/lab/capi (milestone Q-L); fake: tests")
@@ -113,12 +114,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--batch", type=int, default=None, metavar="N",
                    help="the server's \"parallel\": N (serve/server.py parallel_args): the lab and fake backends run N users at once "
                         f"(at most {MAX_USERS}) and answer READY ... multi=N (Q-L C1); the demo backend runs one request at a time")
+    p.add_argument("--parallel", type=int, default=None, metavar="N",
+                   help="the server's \"parallel\": N for a deepseek41 config (serve/server.py parallel_args): as --batch")
     p.add_argument("--cpus", help="CPUs the engine pins itself to, e.g. 1-7,9-15 (default: all but core 0 and its SMT siblings)")
     p.add_argument("--python", default=os.environ.get("STRATA_TT_PYTHON", str(paths.DEMO_PYTHON)), help="interpreter for the demo backend (it must import ttnn)")
     lab = p.add_argument_group("lab backend (tt/engine/engine_lab.py; docs/tt/ttlab-eval.md §9)")
     lab.add_argument("--lab-lib", help="libstrata_lab.so (default: $STRATA_LAB_LIB, else tt/lab's build output)")
     lab.add_argument("--lab-model", help="tt-lab's weights directory (model-bfp4e-bfp8d-mtp.ttq, ple-table.bin, tokenizer.json); "
                                          "default: the data dir's external/tt-lab/Qwen3.8-Flash-Next-QB2-ttq-f7b1d598")
+    lab.add_argument("--lab-pack", default=None, metavar="DIR",
+                     help="Q-D D4a: DeepSeek-V4.1-Flash (a --lab-model holding ds41-bfp4e-bfp8d.ttq): the 2.00 pack's directory (its "
+                          "shards and the Engram GGUF), which the CPU lane and the cold-expert arena read")
+    lab.add_argument("--lab-prefill-min", type=int, default=None, metavar="N",
+                     help="Q-D D4a, DeepSeek: prompts with at least N positions before the last take the prefill (default 192); "
+                          "-1 = always decode, and no cold-expert arena is pinned")
     lab.add_argument("--lab-mtp", type=int, choices=range(0, 5), default=None, metavar="K",
                      help="MTP drafts a round: 4 (default, tt-lab's B=1 MTP-4 on its batch_mtp image) .. 1; 0 = its Track 1 decode")
     lab.add_argument("--lab-router-fmt", choices=("bfp8", "bf16"), default="bfp8",
@@ -301,6 +310,8 @@ def users_of(ns: argparse.Namespace) -> int:
     if explicit is not None:
         return int(explicit)
     batch = getattr(ns, "batch", None)
+    if batch is None:
+        batch = getattr(ns, "parallel", None)                    # a deepseek41 config's "parallel": N
     return 1 if batch is None or batch <= 1 else min(int(batch), MAX_USERS)
 
 

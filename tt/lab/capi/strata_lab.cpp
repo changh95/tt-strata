@@ -5,6 +5,7 @@
 #include "strata_lab_stream.h"
 
 #include "qwen38_engine.h"
+#include "strata_lab_ds41.h"
 
 #include <fcntl.h>
 #include <sys/statvfs.h>
@@ -59,7 +60,7 @@ q38uni::FirmwareBlobs serve_blobs() {
             kDecBrisc, sizeof(kDecBrisc), kBmBrisc, sizeof(kBmBrisc), kSwitchStub, sizeof(kSwitchStub)};
 }
 
-constexpr const char *kBuild = "tt-lab 719936ff + strata capi v3";
+constexpr const char *kBuild = "tt-lab 719936ff + strata capi v4";
 constexpr const char *kWeightsFile = "model-bfp4e-bfp8d-mtp.ttq";
 
 struct PrefillCancelled {};
@@ -108,6 +109,7 @@ enum Mode : int { kModeNone = 0, kModeOne = 1, kModeMulti = 2 };
 
 struct strata_lab {
     q38srv::UnifiedEngine eng;
+    std::unique_ptr<strata_lab_ds41::Api> ds; // tt-strata Q-D D4a: DeepSeek-V4.1-Flash (one user); eng stays unused then
     strata_lab_info info{};
     std::atomic<bool> fatal{false}; // a device or runtime failure: only close is allowed
     std::atomic<int> mode{kModeNone}; // one-user calls (prefill/decode) or submit/step: fixed by the first call
@@ -228,6 +230,33 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
     // decode_precision was added after the 20-byte layout: an older struct ending before it is accepted and reads as 0.
     if (model_dir == nullptr || opts == nullptr || opts->struct_size < offsetof(strata_lab_opts, decode_precision))
         return fail(STRATA_LAB_EINVAL, err, err_len, "model_dir or opts missing, or opts.struct_size too small");
+    if (strata_lab_ds41::present(model_dir)) {                       // tt-strata Q-D D4a: DeepSeek-V4.1-Flash
+        bool expected = false;
+        if (!g_open_busy.compare_exchange_strong(expected, true))
+            return fail(STRATA_LAB_ESTATE, err, err_len, "an engine is already open in this process");
+        std::unique_ptr<strata_lab> e;
+        try {
+            e = std::make_unique<strata_lab>();
+            e->ds = std::make_unique<strata_lab_ds41::Api>();
+            const std::string why = e->ds->open(model_dir, opts, e->info);
+            if (!why.empty()) {
+                e.reset();
+                g_open_busy.store(false);
+                return fail(STRATA_LAB_EINVAL, err, err_len, why);
+            }
+        } catch (const std::exception &x) {
+            e.reset();
+            g_open_busy.store(false);
+            return fail(STRATA_LAB_EFATAL, err, err_len, std::string("DeepSeek open: ") + x.what());
+        } catch (...) {
+            e.reset();
+            g_open_busy.store(false);
+            return fail(STRATA_LAB_EFATAL, err, err_len, "DeepSeek open: unknown exception");
+        }
+        std::snprintf(e->info.build, sizeof(e->info.build), "%s", kBuild);
+        *out = e.release();
+        return STRATA_LAB_OK;
+    }
     const uint32_t dec_prec =
         (opts->struct_size >= offsetof(strata_lab_opts, decode_precision) + sizeof(uint32_t)) ? opts->decode_precision : 0u;
     if ((dec_prec & ~STRATA_LAB_DEC_HIFI2) != 0u)
@@ -368,6 +397,12 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
     std::snprintf(in.ple_resident, sizeof(in.ple_resident), "%s", "anon");
     std::snprintf(in.ple_format, sizeof(in.ple_format), "%s", e->eng.ple_table_iq4_nl() ? "iq4_nl" : "bfp4");
     in.ttq_ahead_s = e->eng.ttq_ahead_s();
+    std::snprintf(in.model, sizeof(in.model), "%s", "qwen3.8-flash-next");
+    in.n_eos = 2u;
+    in.eos_ids[0] = 248046;
+    in.eos_ids[1] = 248044;
+    in.max_users = in.users;
+    in.prefill_min = 0u;
     *out = e.release();
     return STRATA_LAB_OK;
 }
@@ -380,6 +415,11 @@ int strata_lab_get_info(const strata_lab *e, strata_lab_info *out) {
 
 int strata_lab_get_tier_stats(const strata_lab *e, strata_lab_tier_stats *out) {
     if (e == nullptr || out == nullptr || out->struct_size < sizeof(strata_lab_tier_stats)) return STRATA_LAB_EINVAL;
+    if (e->ds) {                                                      // DeepSeek: no Qwen host tier
+        *out = strata_lab_tier_stats{};
+        out->struct_size = sizeof(strata_lab_tier_stats);
+        return STRATA_LAB_OK;
+    }
     const auto &st = e->eng.host_tier_stats();
     strata_lab_tier_stats res{};
     res.struct_size = sizeof(strata_lab_tier_stats);
@@ -403,6 +443,10 @@ int strata_lab_reset(strata_lab *e, char *err, size_t err_len) {
     if (e == nullptr) return fail(STRATA_LAB_EINVAL, err, err_len, "engine is NULL");
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
     if (e->mode.load() == kModeMulti) return fail(STRATA_LAB_ESTATE, err, err_len, "reset is a one-user call (cancel the rids)");
+    if (e->ds) {
+        e->ds->reset();
+        return STRATA_LAB_OK;
+    }
     try {
         drop_request(e);
     } catch (const std::exception &x) {
@@ -420,6 +464,19 @@ int strata_lab_prefill(strata_lab *e, const int32_t *ids, uint32_t n_ids, uint32
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
     *out = strata_lab_result{};
     out->stop_token = -1;
+    if (e->ds) {                                                      // DeepSeek (one user)
+        SamplingParams sp{};
+        if (const std::string why = e->ds->check(ids, n_ids, max_new, sampler, sp); !why.empty())
+            return fail(STRATA_LAB_EINVAL, err, err_len, why);
+        try {
+            e->ds->prefill(ids, n_ids, max_new, sp, on_progress, should_stop, user, *out);
+        } catch (const std::exception &x) {
+            return fatal_error(e, err, err_len, "prefill", &x);
+        } catch (...) {
+            return fatal_error(e, err, err_len, "prefill", nullptr);
+        }
+        return STRATA_LAB_OK;
+    }
     if (e->users != 1u || !claim_mode(e, kModeOne))
         return fail(STRATA_LAB_ESTATE, err, err_len, "prefill is a one-user call (users 1, no submit/step on this engine)");
     if (const std::string why = check_request(e, ids, n_ids, max_new); !why.empty())
@@ -486,6 +543,18 @@ int strata_lab_decode(strata_lab *e, const int32_t *stop_ids, uint32_t n_stop, s
                       size_t err_len) {
     if (e == nullptr || out == nullptr) return fail(STRATA_LAB_EINVAL, err, err_len, "engine or result is NULL");
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
+    if (e->ds) {                                                      // DeepSeek (one user)
+        if (!e->ds->ready_to_decode()) return fail(STRATA_LAB_ESTATE, err, err_len, "decode without a finished prefill");
+        if (n_stop > 0u && stop_ids == nullptr) return fail(STRATA_LAB_EINVAL, err, err_len, "stop_ids is NULL");
+        try {
+            e->ds->decode(stop_ids, n_stop, on_token, should_stop, poll_ms, user, *out);
+        } catch (const std::exception &x) {
+            return fatal_error(e, err, err_len, "decode", &x);
+        } catch (...) {
+            return fatal_error(e, err, err_len, "decode", nullptr);
+        }
+        return STRATA_LAB_OK;
+    }
     if (!e->active || !e->prefilled) return fail(STRATA_LAB_ESTATE, err, err_len, "decode without a finished prefill");
     if (n_stop > 0u && stop_ids == nullptr) return fail(STRATA_LAB_EINVAL, err, err_len, "stop_ids is NULL");
     const std::vector<int32_t> stops(stop_ids, stop_ids + n_stop);
@@ -641,6 +710,7 @@ extern "C" {
 int strata_lab_submit(strata_lab *e, const strata_lab_request *rq, char *err, size_t err_len) {
     if (e == nullptr || rq == nullptr) return fail(STRATA_LAB_EINVAL, err, err_len, "engine or request is NULL");
     if (rq->struct_size < sizeof(strata_lab_request)) return fail(STRATA_LAB_EINVAL, err, err_len, "request.struct_size too small");
+    if (e->ds) return fail(STRATA_LAB_ESTATE, err, err_len, "DeepSeek serves one user: prefill/decode, not submit/step");
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
     if (!claim_mode(e, kModeMulti))
         return fail(STRATA_LAB_ESTATE, err, err_len, "this engine is driven by prefill/decode (one-user calls)");
@@ -669,6 +739,7 @@ int strata_lab_submit(strata_lab *e, const strata_lab_request *rq, char *err, si
 
 int strata_lab_cancel(strata_lab *e, uint64_t rid) {
     if (e == nullptr) return STRATA_LAB_EINVAL;
+    if (e->ds) return STRATA_LAB_ESTATE;
     try {
         std::lock_guard<std::mutex> lk(e->mu);
         if (e->live.count(rid) != 0u) e->cancels.insert(rid);
@@ -683,6 +754,7 @@ int strata_lab_plan(strata_lab *e, const int32_t *ids, uint32_t n_ids, const cha
     if (e == nullptr || reuse_out == nullptr) return STRATA_LAB_EINVAL;
     *reuse_out = 0u;
     if (e->fatal) return STRATA_LAB_ESTATE;
+    if (e->ds) return STRATA_LAB_OK;                                    // DeepSeek: no prefix cache, nothing reused
     if (ids == nullptr || n_ids < 2u || !e->eng.prefix_cache().enabled()) return STRATA_LAB_OK;
     try {
         const std::vector<int32_t> toks(ids, ids + n_ids);
@@ -698,6 +770,7 @@ int strata_lab_step(strata_lab *e, strata_lab_event_fn on_event, void *user, uin
                     uint32_t *queued_out, char *err, size_t err_len) {
     if (e == nullptr) return fail(STRATA_LAB_EINVAL, err, err_len, "engine is NULL");
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
+    if (e->ds) return fail(STRATA_LAB_ESTATE, err, err_len, "DeepSeek serves one user: prefill/decode, not submit/step");
     if (!claim_mode(e, kModeMulti))
         return fail(STRATA_LAB_ESTATE, err, err_len, "this engine is driven by prefill/decode (one-user calls)");
     auto emit = [&](const strata_lab_event &ev) {
@@ -882,6 +955,10 @@ int strata_lab_get_prefix_stats(const strata_lab *e, strata_lab_prefix_stats *ou
     if (e == nullptr || out == nullptr || out->struct_size < sizeof(strata_lab_prefix_stats)) return STRATA_LAB_EINVAL;
     strata_lab_prefix_stats r{};
     r.struct_size = sizeof(strata_lab_prefix_stats);
+    if (e->ds) {                                                      // DeepSeek: no prefix cache (D4c)
+        *out = r;
+        return STRATA_LAB_OK;
+    }
     const auto &pc = e->eng.prefix_cache();
     r.gddr_slots = uint32_t(pc.num_slots());
     r.gddr_used = uint32_t(pc.used_entries());
@@ -918,6 +995,7 @@ int strata_lab_save_session(strata_lab *e, const char *path, uint64_t min_free_b
     if (published_out) *published_out = 0;
     if (e == nullptr || path == nullptr || *path == '\0') return fail(STRATA_LAB_EINVAL, err, err_len, "engine or path missing");
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
+    if (e->ds) return fail(STRATA_LAB_ESTATE, err, err_len, "DeepSeek has no session files (D4c)");
     if (e->users != 1u || e->mode.load() == kModeMulti || e->active)
         return fail(STRATA_LAB_ESTATE, err, err_len, "session files are for a one-user engine between requests");
     const auto t0 = Clock::now();
@@ -974,6 +1052,7 @@ int strata_lab_restore_session(strata_lab *e, const char *path, uint32_t *tokens
                                size_t err_len) {
     if (e == nullptr || path == nullptr || *path == '\0') return fail(STRATA_LAB_EINVAL, err, err_len, "engine or path missing");
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
+    if (e->ds) return fail(STRATA_LAB_ESTATE, err, err_len, "DeepSeek has no session files (D4c)");
     if (e->users != 1u || e->mode.load() == kModeMulti || e->active)
         return fail(STRATA_LAB_ESTATE, err, err_len, "session files are for a one-user engine between requests");
     const auto t0 = Clock::now();
@@ -1009,8 +1088,12 @@ int strata_lab_close(strata_lab *e, char *err, size_t err_len) {
     if (e == nullptr) return STRATA_LAB_OK;
     std::string msg;
     try {
-        e->eng.on_prefill_chunk = nullptr;
-        e->eng.shutdown();
+        if (e->ds) {
+            e->ds.reset();                                            // the DeepSeek engine's destructor unpins and closes
+        } else {
+            e->eng.on_prefill_chunk = nullptr;
+            e->eng.shutdown();
+        }
     } catch (const std::exception &x) {
         msg = std::string("close: ") + x.what();
     } catch (...) {

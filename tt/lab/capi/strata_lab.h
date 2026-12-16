@@ -30,7 +30,7 @@
 extern "C" {
 #endif
 
-#define STRATA_LAB_API_VERSION 3
+#define STRATA_LAB_API_VERSION 4
 
 #if defined(__GNUC__)
 #define STRATA_LAB_EXPORT __attribute__((visibility("default")))
@@ -86,7 +86,13 @@ typedef struct strata_lab_opts {
     // Q-L C3 (API version 3): while other users decode, a long prompt is read in segments with decode rounds for them in between
     uint32_t prefill_segment;   // 0 = off (one read, the others wait); else tokens a segment (rounded down to a 4096 multiple)
     uint32_t interleave_rounds; // 0 = 2; decode rounds for the others between two segments
+    // tt-strata Q-D D4a (API version 4): DeepSeek-V4.1-Flash, chosen when model_dir holds ds41-bfp4e-bfp8d.ttq. Then context is
+    // 4,096 .. 131,072, users 1, and mtp_k, the formats, the expert tier and the prefix fields must be 0.
+    const char *pack_dir;       // the 2.00 pack's directory (its shards and the Engram GGUF): the CPU lane's and the cold codes
+    uint32_t prefill_min;       // prompts with at least this many positions before the last take the prefill (0 = 192;
+                                // STRATA_LAB_PREFILL_NEVER = always decode, and no cold-expert arena is pinned)
 } strata_lab_opts;
+#define STRATA_LAB_PREFILL_NEVER 0xFFFFFFFFu
 
 #define STRATA_LAB_DEC_HIFI2 4u
 #define STRATA_LAB_ADAPT_OFF 0xFFFFFFFFu
@@ -129,6 +135,12 @@ typedef struct strata_lab_info {
     uint32_t prefix_snap_slots; // prefix cache snapshot slots (0 = off)
     uint32_t prefix_kv_pages;   // prefix cache KV pages of 128 tokens
     uint32_t prefix_mib;        // the prefix cache's GDDR6 (snapshots + pages)
+    // API version 4
+    char model[32];             // "qwen3.8-flash-next" or "deepseek-v4.1-flash"
+    uint32_t n_eos;             // the model's end tokens (the caller's stop ids)
+    int32_t eos_ids[4];
+    uint32_t max_users;         // users the engine serves at once (DeepSeek: 1)
+    uint32_t prefill_min;       // DeepSeek: the short-prompt threshold in use (STRATA_LAB_PREFILL_NEVER: decode only)
 } strata_lab_info;
 
 typedef struct strata_lab_sampler {

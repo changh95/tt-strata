@@ -32,12 +32,14 @@ HERE = Path(__file__).resolve().parent
 LIB_ENV = "STRATA_LAB_LIB"
 LIB_DEFAULT = HERE.parent / "lab" / "extra_code" / "qwen38_flash_next_regen" / "_out" / "libstrata_lab.so"
 MODEL_SUBDIR = Path("external") / "tt-lab" / "Qwen3.8-Flash-Next-QB2-ttq-f7b1d598"      # tt-lab's own .ttq weights, in the data dir
-API_VERSION = 3                       # the C API this backend speaks; version 1 libraries still serve one user without the prefix cache
-API_VERSIONS = (1, 2, 3)
+API_VERSION = 4                       # the C API this backend speaks; version 1 libraries still serve one user without the prefix cache
+API_VERSIONS = (1, 2, 3, 4)
 DEFAULT_CONTEXT = 131072
 DEFAULT_MTP = 4
 VOCAB = 248320
 EOS_IDS = (248046, 248044)            # <|im_end|>, <|endoftext|> (tt-lab src/qwen38_hf_tok.h:23-25; engine_demo.EOS_IDS)
+DS41_WEIGHTS = "ds41-bfp4e-bfp8d.ttq"  # Q-D D4a: a --lab-model holding it is DeepSeek-V4.1-Flash (API version 4)
+PREFILL_NEVER = 0xFFFFFFFF            # strata_lab.h STRATA_LAB_PREFILL_NEVER
 POLL_MS = 100                         # should_stop at least this often during decode
 
 OK, EINVAL, EFATAL, EABORTED, ESTATE = 0, 1, 2, 3, 4
@@ -70,7 +72,8 @@ class Opts(ctypes.Structure):
                 ("users", ctypes.c_uint32), ("prefix_slots", ctypes.c_int32),                 # API version 2 (Q-L C1)
                 ("prefix_ram_mib", ctypes.c_uint32), ("prefix_spill_min", ctypes.c_uint32),   # API version 3 (Q-L C2-1)
                 ("prefix_ssd_mib", ctypes.c_uint32), ("prefix_ssd_dir", ctypes.c_char_p),     # API version 3 (Q-L C2-2)
-                ("prefill_segment", ctypes.c_uint32), ("interleave_rounds", ctypes.c_uint32)] # API version 3 (Q-L C3)
+                ("prefill_segment", ctypes.c_uint32), ("interleave_rounds", ctypes.c_uint32), # API version 3 (Q-L C3)
+                ("pack_dir", ctypes.c_char_p), ("prefill_min", ctypes.c_uint32)]             # API version 4 (Q-D D4a, DeepSeek)
 
 
 class PrefixStats(ctypes.Structure):                                                      # API version 3 (Q-L C2-1)
@@ -104,7 +107,9 @@ class Info(ctypes.Structure):
                 ("ple_load_s", ctypes.c_double), ("ple_table_gib", ctypes.c_double), ("ple_resident", ctypes.c_char * 8),
                 ("ple_format", ctypes.c_char * 8), ("ttq_ahead_s", ctypes.c_double),
                 ("wt_slots_mib", ctypes.c_uint32), ("prefix_snap_slots", ctypes.c_uint32),        # API version 2 (Q-L C1)
-                ("prefix_kv_pages", ctypes.c_uint32), ("prefix_mib", ctypes.c_uint32)]
+                ("prefix_kv_pages", ctypes.c_uint32), ("prefix_mib", ctypes.c_uint32),
+                ("model", ctypes.c_char * 32), ("n_eos", ctypes.c_uint32), ("eos_ids", ctypes.c_int32 * 4),   # API version 4
+                ("max_users", ctypes.c_uint32), ("prefill_min", ctypes.c_uint32)]
 
 
 class Sampler(ctypes.Structure):
@@ -265,19 +270,24 @@ class CApi:
              decode_precision: int = 0, expert_budget_pct: int = 0, expert_spares: int = 0,
              adapt_every: int = 0, adapt_swaps: int = 0, expert_profile_path: str | None = None,
              users: int = 1, prefix_slots: int = 0, prefix_ram_mib: int = 0, prefix_spill_min: int = 0,
-             prefix_ssd_mib: int = 0, prefix_ssd_dir: str | None = None, prefill_segment: int = 0, interleave_rounds: int = 0) -> int:
+             prefix_ssd_mib: int = 0, prefix_ssd_dir: str | None = None, prefill_segment: int = 0, interleave_rounds: int = 0,
+             pack_dir: str | None = None, prefill_min: int = 0) -> int:
         if self.api < 2 and (users > 1 or prefix_slots != 0):
             raise LabError(f"{self.path}: C API version {self.api} has one user slot and no prefix cache (users {users}, prefix slots "
                            f"{prefix_slots} need version 2)")
+        if self.api < 4 and pack_dir:
+            raise LabError(f"{self.path}: C API version {self.api} has no DeepSeek engine (pack_dir needs version 4)")
         if self.api < 3 and prefix_ram_mib:
             raise LabError(f"{self.path}: C API version {self.api} has no host-RAM prefix tier (prefix_ram_mib needs version 3)")
         prof = expert_profile_path.encode() if expert_profile_path else None
         opts = Opts(ctypes.sizeof(Opts), context, mtp_k, router_fmt, shexp_fmt, decode_precision,
                     expert_budget_pct, expert_spares, adapt_every, adapt_swaps, prof, users, prefix_slots,
                     prefix_ram_mib, prefix_spill_min, prefix_ssd_mib, prefix_ssd_dir.encode() if prefix_ssd_dir else None,
-                    prefill_segment, interleave_rounds)
+                    prefill_segment, interleave_rounds, pack_dir.encode() if pack_dir else None, prefill_min)
         if self.api < 3:                                  # an older library reads the struct up to its own size
             opts.struct_size = Opts.prefix_ram_mib.offset
+        elif self.api < 4:
+            opts.struct_size = Opts.pack_dir.offset
         h = ctypes.c_void_p()
         err = ctypes.create_string_buffer(ERR_LEN)
         raise_for(self.lib.strata_lab_open(model_dir.encode(), ctypes.byref(opts), ctypes.byref(h), err, ERR_LEN), err, "open")
@@ -355,7 +365,12 @@ class CApi:
                 "ple_load_s": round(out.ple_load_s, 1), "ple_table_gib": round(out.ple_table_gib, 2),
                 "ple_resident": out.ple_resident.decode(), "ple_format": out.ple_format.decode(),
                 "ttq_ahead_s": round(out.ttq_ahead_s, 1), "wt_slots_mib": out.wt_slots_mib,
-                "prefix_snap_slots": out.prefix_snap_slots, "prefix_kv_pages": out.prefix_kv_pages, "prefix_mib": out.prefix_mib}
+                "prefix_snap_slots": out.prefix_snap_slots, "prefix_kv_pages": out.prefix_kv_pages, "prefix_mib": out.prefix_mib,
+                # API version 4 (an older library leaves them zero: Qwen's)
+                "model": out.model.decode() if self.api >= 4 else "qwen3.8-flash-next",
+                "eos_ids": [int(out.eos_ids[i]) for i in range(min(int(out.n_eos), 4))] if self.api >= 4 else list(EOS_IDS),
+                "max_users": int(out.max_users) if self.api >= 4 else int(out.users),
+                "prefill_min": int(out.prefill_min) if self.api >= 4 else 0}
 
     def reset(self, h: int) -> None:
         err = ctypes.create_string_buffer(ERR_LEN)
@@ -538,6 +553,28 @@ class LabBackend:
             import paths
             model = paths.DATA / MODEL_SUBDIR
         self.model_dir = Path(model)
+        # Q-D D4a: DeepSeek-V4.1-Flash when the weights directory holds its .ttq (API version 4): one user, no MTP / formats / prefix
+        self.eos_ids: tuple[int, ...] = EOS_IDS
+        self.ds41 = (self.model_dir / DS41_WEIGHTS).is_file()
+        self.pack_dir = getattr(ns, "lab_pack", None)
+        pm = getattr(ns, "lab_prefill_min", None)
+        self.prefill_min = 0 if pm is None else (PREFILL_NEVER if int(pm) < 0 else int(pm))
+        if self.ds41:
+            asked_mtp = getattr(ns, "lab_mtp", None)
+            bad = [why for why, cond in (("--lab-pack (the 2.00 pack's directory) is required", not self.pack_dir),
+                                         ("MTP (--lab-mtp > 0)", asked_mtp is not None and int(asked_mtp) > 0),
+                                         ("--lab-router-fmt / --lab-shexp-fmt / --lab-decode-hifi2",
+                                          self.router_fmt != 0 or self.shexp_fmt != 0 or self.decode_precision != 0),
+                                         ("the expert-tier flags", self._has_tier_opts),
+                                         (f"{self.users} users (D4a serves one)", self.users != 1),
+                                         ("the prefix cache and its tiers, prompt segments",
+                                          self.prefix_slots != 0 or self.prefix_ram_mib != 0 or self.prefix_ssd_mib != 0 or
+                                          self.prefill_segment != 0)) if cond]
+            if bad:
+                raise ValueError(f"DeepSeek-V4.1-Flash ({self.model_dir / DS41_WEIGHTS}): {'; '.join(bad)}")
+            self.mtp_k = 0
+        elif self.pack_dir or pm is not None:
+            raise ValueError("--lab-pack and --lab-prefill-min are DeepSeek's (a --lab-model holding " + DS41_WEIGHTS + ")")
         self._make_api = api
         self.api: CApi | None = None
         self.h: int | None = None
@@ -547,6 +584,8 @@ class LabBackend:
     # ---- start: open in a worker thread, so a signal during the load still interrupts the main thread (engine_protocol during_start)
     def start(self, log: Callable[[str], None]) -> dict[str, str]:
         self.api = self._make_api(self.lib_path)
+        if self.ds41:
+            return self._start_ds41(log)
         log(f"lab: {self.api.version} from {self.lib_path}; opening {self.model_dir} (context {self.context}, MTP-{self.mtp_k}, router "
             f"{'bf16' if self.router_fmt else 'bfp8'}, shared expert {'bfp8' if self.shexp_fmt else 'bfp4'}, decode "
             f"{'hifi2' if self.decode_precision & DEC_HIFI2 else 'lofi'}, {self.users} user{'s' if self.users > 1 else ''}"
@@ -598,8 +637,8 @@ class LabBackend:
             f"{info['ple_resident']} memory in {info['ple_load_s']} s; the .ttq read ahead in {info['ttq_ahead_s']} s), "
             f"{info['dram_mib_per_chip']} MiB a chip, decode on "
             f"{info['decode_image']}, prefill clock ceiling {info['prefill_aiclk_mhz'] or 'none'}")
-        if info["vocab"] != VOCAB:
-            raise LabError(f"the library's vocabulary is {info['vocab']}, not {VOCAB}")
+        if info["vocab"] != VOCAB or info.get("model", "qwen3.8-flash-next") != "qwen3.8-flash-next":
+            raise LabError(f"the library opened {info.get('model')} (vocabulary {info['vocab']}), not Qwen3.8-Flash-Next ({VOCAB})")
         if int(info["users"]) != self.users:
             raise LabError(f"the library opened {info['users']} user slots, not {self.users}")
         self.prefix_on = int(info.get("prefix_snap_slots", 0) or 0) > 0
@@ -634,13 +673,49 @@ class LabBackend:
         pairs.update(self._replay(log))
         return pairs
 
+    def _start_ds41(self, log: Callable[[str], None]) -> dict[str, str]:
+        """Q-D D4a: open DeepSeek-V4.1-Flash (one user), then the start-up replay as for Qwen."""
+        log(f"lab: {self.api.version} from {self.lib_path}; opening DeepSeek-V4.1-Flash {self.model_dir} with the pack {self.pack_dir} "
+            f"(context {self.context}, prefill from "
+            f"{'never (decode only)' if self.prefill_min == PREFILL_NEVER else (self.prefill_min or 'the default')} positions)")
+        box: dict = {}
+
+        def run():
+            try:
+                box["h"] = self.api.open(str(self.model_dir), self.context, 0, pack_dir=str(self.pack_dir),
+                                         prefill_min=self.prefill_min)
+            except BaseException as e:                    # noqa: BLE001
+                box["error"] = e
+
+        t = threading.Thread(target=run, name="lab-open", daemon=True)
+        t.start()
+        while t.is_alive():
+            t.join(0.2)
+        if "error" in box:
+            raise box["error"]
+        self.h = box["h"]
+        info = self.api.info(self.h)
+        if info.get("model") != "deepseek-v4.1-flash" or int(info["users"]) != 1:
+            raise LabError(f"the library opened {info.get('model')} with {info['users']} users, not DeepSeek-V4.1-Flash with one")
+        self.vocab = int(info["vocab"])
+        self.eos_ids = tuple(info["eos_ids"]) or EOS_IDS
+        log(f"lab: DeepSeek loaded in {info['load_s']} s, {info['dram_mib_per_chip']} MB a chip, vocabulary {self.vocab}, end tokens "
+            f"{list(self.eos_ids)}, prefill from {info['prefill_min']} positions")
+        self.decode = "ds41"
+        pairs = {"backend": "lab", "decode": self.decode, "lab_model": info["model"], "lab_build": info["build"].replace(" ", "_"),
+                 "lab_weights": info["weights"].split()[0], "lab_context": str(info["context"]), "users": "1",
+                 "lab_decode_image": info["decode_image"], "lab_dram_mib_per_chip": str(info["dram_mib_per_chip"]),
+                 "lab_load_s": str(info["load_s"]), "lab_prefill_min": str(info["prefill_min"]), "prefix_cache": "off"}
+        pairs.update(self._replay(log))
+        return pairs
+
     def _replay(self, log) -> dict[str, str]:
         records = getattr(self.ns, "replay_records", None)
         if not records:
             return {"replay": "none"}
         import records_replay as RR
         gate = getattr(self.ns, "replay_gate", None) or "require"
-        recs = RR.load_records(Path(records))
+        recs = RR.load_records(Path(records), vocab=self.vocab)          # Qwen's or DeepSeek's (Q-D D4a), from the library
         self.replay = RR.replay(lambda ids, n: self.greedy_ids(ids, n, stop_ids=()), recs, log=log)
         summary = self.replay["summary"]
         if not self.replay["gate_pass"]:
@@ -675,7 +750,7 @@ class LabBackend:
         reused = int(pre.reused)                          # the prefix cache's restored tokens (0 with it off, or a version 1 library)
         if FINISH.get(pre.finish) == "cancel":
             return GenResult("cancel", reused=reused)
-        out = self.api.decode(self.h, EOS_IDS, on_token=hooks.on_token, should_stop=hooks.should_stop)
+        out = self.api.decode(self.h, self.eos_ids, on_token=hooks.on_token, should_stop=hooks.should_stop)
         finish = FINISH.get(out.finish, "length")
         return GenResult(finish, stop_token=int(out.stop_token) if finish == "stop" else None, reused=reused,
                          drafts_accepted=int(out.drafts_accepted), drafts_offered=int(out.drafts_offered))
@@ -702,7 +777,7 @@ class LabBackend:
     # ---- several users (engine_backend.MultiBackend; Q-L C1, C API version 2)
     def submit(self, rid: int, req: GenRequest) -> None:
         self._check(req.ids, req.max_new)
-        self.api.submit(self.h, rid, list(req.ids), req.max_new, sampler_of(req.sampling), EOS_IDS)
+        self.api.submit(self.h, rid, list(req.ids), req.max_new, sampler_of(req.sampling), self.eos_ids)
 
     def cancel(self, rid: int) -> None:
         if self.h is not None and self.api is not None:
@@ -733,7 +808,8 @@ class LabBackend:
             self.api.step(self.h, on_event, STEP_WAIT_MS)
         return toks, end[0].finish, end[0].stop_token
 
-    def greedy_ids(self, ids: list[int], max_new: int, stop_ids: tuple[int, ...] = EOS_IDS) -> tuple[list[int], str, int | None]:
+    def greedy_ids(self, ids: list[int], max_new: int, stop_ids: tuple[int, ...] | None = None) -> tuple[list[int], str, int | None]:
+        stop_ids = self.eos_ids if stop_ids is None else stop_ids
         """One greedy stream outside the protocol (the start-up replay, its stops off): tokens, finish and the stop token."""
         self._check(ids, max_new)
         if self.users > 1:

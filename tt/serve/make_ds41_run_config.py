@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""Q-D D4a-3: a Strata run-config (JSON) that serves DeepSeek-V4.1-Flash with our engine (one user). Device-free, standard library only.
+
+    python3 tt/serve/make_ds41_run_config.py --tokenizer DIR --weights DIR --pack DIR --out cfg.json [--context 131072]
+        [--prefill-min N] [--replay-records FILE] [--replay-gate require|report] [--lab-lib PATH] [--cpus 1-7,9-15] [--port 8080]
+
+`serve/server.py --engine strata --config cfg.json` (our pin, 0.2.13: the last Strata that serves `arch: deepseek41`) starts
+`[exe, "--serve", *args]`: tt/engine/strata-tt-engine with the lab backend on the DeepSeek weights (`--lab-model`, the converted
+ds41-bfp4e-bfp8d.ttq) and the 2.00 pack (`--lab-pack`). `arch: deepseek41` makes the server tokenize with the tokenizer directory's
+`deepseek3` rule (tt/serve/make_ds41_tokenizer_dir.py), stop at its EOS and parse DSML tool calls. No "parallel" (D4a serves one user),
+no drafting. A long READY deadline: the load fills and pins a 20.4 GB-a-chip cold-expert arena. `STRATA_ENGINE_NICE=0` as for Qwen
+(make_run_config.py).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
+sys.path.insert(0, str(REPO / "tt" / "tools"))
+import paths  # noqa: E402
+
+DATA = paths.DATA
+READY_S = 3600
+
+
+def build(tokenizer: str, weights: str, pack: str, context: int = 131072, prefill_min: int | None = None, replay_records: str | None = None,
+          replay_gate: str | None = None, lab_lib: str | None = None, cpus: str | None = None, port: int = 8080, log: str | None = None,
+          ready_s: int = READY_S) -> dict:
+    if not 4096 <= context <= 131072:
+        raise SystemExit(f"--context {context}: DeepSeek serves 4,096 .. 131,072")
+    if not (Path(weights) / "ds41-bfp4e-bfp8d.ttq").is_file():
+        raise SystemExit(f"{weights}: no ds41-bfp4e-bfp8d.ttq")
+    args = ["--backend", "lab", "--lab-model", str(weights), "--lab-pack", str(pack), "--context", str(context)]
+    if prefill_min is not None:
+        args += ["--lab-prefill-min", str(prefill_min)]
+    if lab_lib:
+        args += ["--lab-lib", str(lab_lib)]
+    if cpus:
+        args += ["--cpus", cpus]
+    for flag, value in (("--replay-records", replay_records), ("--replay-gate", replay_gate)):
+        if value is not None:
+            args += [flag, str(value)]
+    return {
+        "engine": "strata",
+        "exe": str(REPO / "tt" / "engine" / "strata-tt-engine"),
+        "args": args,
+        "cwd": str(DATA / "run-cwd"),
+        "log": log or str(DATA / "logs" / "engine-ds41.log"),
+        "tokenizer": tokenizer,
+        "env": {"STRATA_ENGINE_NICE": "0"},
+        "model_name": "deepseek-v4.1-flash",
+        "arch": "deepseek41",
+        "drafting": "off",
+        "mtp": False,
+        "engine_ready_s": ready_s,
+        "engine_silence_s": 300,
+        "host": "127.0.0.1",
+        "port": port,
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--tokenizer", required=True, help="the tokenizer directory (make_ds41_tokenizer_dir.py)")
+    p.add_argument("--weights", required=True, help="the directory holding ds41-bfp4e-bfp8d.ttq")
+    p.add_argument("--pack", required=True, help="the 2.00 pack's directory (its shards and the Engram GGUF)")
+    p.add_argument("--out", required=True)
+    p.add_argument("--context", type=int, default=131072)
+    p.add_argument("--prefill-min", type=int, default=None, help="the engine's --lab-prefill-min (default: the library's)")
+    p.add_argument("--replay-records", default=None)
+    p.add_argument("--replay-gate", choices=("require", "report"), default=None)
+    p.add_argument("--lab-lib", default=None)
+    p.add_argument("--cpus", default=None)
+    p.add_argument("--port", type=int, default=8080)
+    p.add_argument("--log", default=None)
+    p.add_argument("--ready-s", type=int, default=READY_S)
+    ns = p.parse_args(argv)
+    cfg = build(ns.tokenizer, ns.weights, ns.pack, ns.context, ns.prefill_min, ns.replay_records, ns.replay_gate, ns.lab_lib, ns.cpus,
+                ns.port, ns.log, ns.ready_s)
+    Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")
+    print(f"wrote {ns.out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

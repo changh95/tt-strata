@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
+#include <functional>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -89,6 +90,16 @@ class Engine {
     }
 
     // The state after layer l of the last step (needs Options::dump): [4][5120] F32 from chip 0.
+    // D4a-2: the last head step's logits, the whole vocabulary as BF16 (each chip's root holds its 32,320 F32 in vocab order).
+    void read_logits(std::vector<uint16_t> &out) {
+        out.resize(TT_DS41_VOCAB);
+        std::vector<float> f(TT_DS41_VOCAB_CHIP);
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            rt_.session().read_root_l1(c, TT_DS41_L1_HEAD_LOGITS_ADDR, f.data(), f.size() * 4u);
+            for (uint32_t i = 0; i < TT_DS41_VOCAB_CHIP; ++i) out[c * TT_DS41_VOCAB_CHIP + i] = q38_f32_to_bf16(f[i]);
+        }
+    }
+
     std::vector<float> dumped_state(uint32_t l) {
         std::vector<float> h(size_t(TT_DS41_HC) * TT_DS41_DIM);
         rt_.session().read_dram(0u, 0u, dump_dram_ + l * TT_DS41_HC * TT_DS41_DIM * 4u, h.data(), h.size() * 4u);
@@ -101,7 +112,10 @@ class Engine {
     // The prompt's positions [p0, p0 + n) through TT_DS41_OP_FORWARD_PF (n <= kPfChunk; p0 even: every chunk but the prompt's last
     // has n even). The caches come out as decode leaves them; MISS picks contribute nothing yet (the cold experts are D3-5b-5).
     // dump_t >= 0: the state of chunk token dump_t after every layer into *dump ([layer][4][5120] F32). Returns the seconds.
-    double prefill_chunk(const std::vector<int32_t> &hist, uint32_t p0, uint32_t n, int32_t dump_t = -1, std::vector<float> *dump = nullptr) {
+    // tick (D4a-2): called about once a second while the chips work on the chunk (a long chunk takes minutes; serving keeps its
+    // heartbeat alive through it)
+    double prefill_chunk(const std::vector<int32_t> &hist, uint32_t p0, uint32_t n, int32_t dump_t = -1, std::vector<float> *dump = nullptr,
+                         const std::function<void()> &tick = {}) {
         constexpr uint32_t D = TT_DS41_DIM, NC = TT_DS41_CHIPS;
         if (n == 0u || n > kPfChunk) throw std::runtime_error("ds41: prefill chunk of " + std::to_string(n) + " tokens");
         if (p0 + n > opt_.max_ctx) throw std::runtime_error("ds41: prefill past max_ctx");
@@ -174,12 +188,18 @@ class Engine {
             rt_.session().write_root_l1(c, TT_BM_L1_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, sizeof(cmd) - 4u);
         for (size_t c = 0; c < NC; ++c) rt_.session().write_root_l1_u32(c, TT_BM_L1_CMD_ADDR, cmd.seq);
         const auto tc = std::chrono::steady_clock::now();
+        auto last_tick = tc;
         for (;;) {
             bool done = true;
             for (size_t c = 0; c < NC; ++c) done = done && rt_.session().read_root_l1_u32(c, TT_BM_L1_STATUS_ADDR) == cmd.seq;
             if (done) break;
-            // 900 s: a 2,048-token chunk near 32K positions spends minutes in the scalar indexer and the dense masked attention
-            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count() > 900.0) {
+            if (tick && std::chrono::duration<double>(std::chrono::steady_clock::now() - last_tick).count() >= 1.0) {
+                last_tick = std::chrono::steady_clock::now();
+                tick();
+            }
+            // 900 s + 10 ms a position (D4a-1): a chunk near 128K positions spends many minutes in the scalar indexer and the dense
+            // masked attention
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count() > 900.0 + 0.01 * double(p0)) {
                 for (size_t c = 0; c < NC; ++c) {                        // the phase markers (ds41_pf_mark) of every chip
                     std::vector<uint32_t> mk(4u * 113u);
                     rt_.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, mk.data(), mk.size() * 4u);

@@ -18,6 +18,7 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -46,6 +47,7 @@ struct strata_lab {
     strata_lab_info info;
     strata_lab_tier_stats tier;
     int eos_after, fail_at, round_ms, ascii;
+    int32_t eos;                /* API version 4: the model's end token (Qwen <|im_end|>, DeepSeek 1) */
     const char *close_err;
     int active, prefilled;
     uint32_t max_new;
@@ -89,7 +91,7 @@ static int32_t token_of(const struct strata_lab *e, const int32_t *hist, uint32_
     if (sampled) h = h * 31u + mix;
     int32_t t = e->ascii ? (int32_t)(97u + (h % 26u)) : (int32_t)(1000u + (h % 5000u));
     if (!e->ascii && sampled) t += (int32_t)(seed % 7u) + 1;
-    if (e->eos_after >= 0 && n_gen == (uint32_t)e->eos_after) t = EOS;
+    if (e->eos_after >= 0 && n_gen == (uint32_t)e->eos_after) t = e->eos;
     return t;
 }
 
@@ -166,7 +168,15 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     if (adapt_every != STRATA_LAB_ADAPT_OFF && adapt_every > 1024u)
         return fail(STRATA_LAB_EINVAL, err, n, "adapt_every must be in [0, 1024] or STRATA_LAB_ADAPT_OFF");
     if (adapt_swaps > 512u) return fail(STRATA_LAB_EINVAL, err, n, "adapt_swaps must be in [0, 512]");
-    if (o->context < 8192u || o->context > 262144u) return fail(STRATA_LAB_EINVAL, err, n, "context must be in [8192, 262144]");
+    char ds_path[4096];
+    snprintf(ds_path, sizeof ds_path, "%s/ds41-bfp4e-bfp8d.ttq", model_dir);
+    const int ds41 = access(ds_path, F_OK) == 0;
+    if (ds41) {                 /* tt-strata Q-D D4a: DeepSeek-V4.1-Flash, one user */
+        if (o->struct_size < offsetof(strata_lab_opts, prefill_min) + sizeof(uint32_t) || !o->pack_dir || !*o->pack_dir)
+            return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek needs opts.pack_dir (API version 4)");
+        if (o->context < 4096u || o->context > 131072u) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek context must be in [4096, 131072]");
+        if (o->mtp_k || o->users > 1u || o->prefix_slots) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek: one user, no MTP, no prefix");
+    } else if (o->context < 8192u || o->context > 262144u) return fail(STRATA_LAB_EINVAL, err, n, "context must be in [8192, 262144]");
     if (o->mtp_k > 4u) return fail(STRATA_LAB_EINVAL, err, n, "mtp_k must be in [0, 4]");
     uint32_t users = (o->struct_size >= offsetof(strata_lab_opts, users) + sizeof(uint32_t)) ? o->users : 0u;
     int32_t prefix_slots = (o->struct_size >= offsetof(strata_lab_opts, prefix_slots) + sizeof(int32_t)) ? o->prefix_slots : 0;
@@ -181,7 +191,7 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     struct strata_lab *e = calloc(1, sizeof *e);
     if (!e) return fail(STRATA_LAB_EFATAL, err, n, "calloc");
     e->info.context = o->context;
-    e->info.vocab = 248320u;
+    e->info.vocab = ds41 ? 129280u : 248320u;
     e->info.mtp_k = o->mtp_k;
     e->info.users = users ? users : 1u;
     e->info.dram_mib_per_chip = 22016u;
@@ -216,6 +226,14 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     e->round_ms = env_int("FAKE_LAB_ROUND_MS", 0);
     e->ascii = env_int("FAKE_LAB_ASCII", 0);
     e->close_err = getenv("FAKE_LAB_CLOSE_ERR");
+    e->eos = ds41 ? 1 : EOS;
+    snprintf(e->info.model, sizeof e->info.model, "%s", ds41 ? "deepseek-v4.1-flash" : "qwen3.8-flash-next");
+    e->info.n_eos = ds41 ? 1u : 2u;
+    e->info.eos_ids[0] = ds41 ? 1 : EOS;
+    e->info.eos_ids[1] = ds41 ? 0 : 248044;
+    e->info.max_users = e->info.users;
+    e->info.prefill_min = ds41 ? (o->prefill_min ? o->prefill_min : 192u) : 0u;
+    if (ds41) snprintf(e->info.decode_image, sizeof e->info.decode_image, "ds41_bm");
     *out = e;
     return STRATA_LAB_OK;
 }
@@ -299,7 +317,7 @@ int strata_lab_prefill(strata_lab *e, const int32_t *ids, uint32_t n_ids, uint32
     if (!max_new) return fail(STRATA_LAB_EINVAL, err, n, "max_new must be at least 1");
     if ((uint64_t)n_ids + max_new > e->info.context) return fail(STRATA_LAB_EINVAL, err, n, "prompt + max_new exceeds the context");
     for (uint32_t i = 0; i < n_ids; ++i)
-        if (ids[i] < 0 || ids[i] >= 248320) return fail(STRATA_LAB_EINVAL, err, n, "token id outside the vocabulary");
+        if (ids[i] < 0 || (uint32_t)ids[i] >= e->info.vocab) return fail(STRATA_LAB_EINVAL, err, n, "token id outside the vocabulary");
     if (s) {
         if (!isfinite(s->temperature)) return fail(STRATA_LAB_EINVAL, err, n, "sampler temperature is not finite");
         if (s->temperature > 0.0f &&
@@ -408,7 +426,7 @@ int strata_lab_submit(strata_lab *e, const strata_lab_request *rq, char *err, si
     if ((uint64_t)rq->n_ids + rq->max_new > e->info.context) return fail(STRATA_LAB_EINVAL, err, n, "prompt + max_new exceeds the context");
     if (rq->n_stop > FAKE_STOP_MAX || (rq->n_stop && !rq->stop_ids)) return fail(STRATA_LAB_EINVAL, err, n, "bad stop ids");
     for (uint32_t i = 0; i < rq->n_ids; ++i)
-        if (rq->ids[i] < 0 || rq->ids[i] >= 248320) return fail(STRATA_LAB_EINVAL, err, n, "token id outside the vocabulary");
+        if (rq->ids[i] < 0 || (uint32_t)rq->ids[i] >= e->info.vocab) return fail(STRATA_LAB_EINVAL, err, n, "token id outside the vocabulary");
     if (sampler_bad(&rq->sampler)) return fail(STRATA_LAB_EINVAL, err, n, "sampler values out of range");
     if (e->active) return fail(STRATA_LAB_ESTATE, err, n, "a one-user request is in progress");
     fake_req *r = calloc(1, sizeof *r);

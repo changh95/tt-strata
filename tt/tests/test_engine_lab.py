@@ -112,7 +112,7 @@ def test_the_binding_reads_the_library_and_has_the_headers_struct_sizes(fake_lib
     sizeof.argtypes = [ctypes.c_int]
     assert [sizeof(i) for i in range(8)] == [ctypes.sizeof(c) for c in (L.Opts, L.Info, L.Sampler, L.Result, L.TierStats, L.Request, L.Event,
                                                                          L.PrefixStats)]
-    assert api.api == L.API_VERSION == 3
+    assert api.api == L.API_VERSION == 4
 
 
 def test_start_opens_and_reports_the_engine_in_info(fake_lib, tmp_path, clean_env):
@@ -565,7 +565,7 @@ C_CONSTS = {"STRATA_LAB_API_VERSION": L.API_VERSION, "STRATA_LAB_OK": L.OK, "STR
             "STRATA_LAB_EABORTED": L.EABORTED, "STRATA_LAB_ESTATE": L.ESTATE, "STRATA_LAB_FINISH_LENGTH": 0, "STRATA_LAB_FINISH_STOP": 1,
             "STRATA_LAB_FINISH_CANCEL": 2, "STRATA_LAB_EV_ADMIT": L.EV_ADMIT, "STRATA_LAB_EV_PROGRESS": L.EV_PROGRESS,
             "STRATA_LAB_EV_TOKEN": L.EV_TOKEN, "STRATA_LAB_EV_DONE": L.EV_DONE, "STRATA_LAB_DEC_HIFI2": L.DEC_HIFI2,
-            "STRATA_LAB_ADAPT_OFF": L.ADAPT_OFF}
+            "STRATA_LAB_ADAPT_OFF": L.ADAPT_OFF, "STRATA_LAB_PREFILL_NEVER": L.PREFILL_NEVER}
 
 
 def test_the_ctypes_layouts_match_the_header_field_by_field(tmp_path):
@@ -935,3 +935,44 @@ def test_save_without_the_prefix_cache_is_refused(fake_lib, tmp_path):
     finally:
         if p.poll() is None:
             p.kill()
+
+
+# ---- Q-D D4a: DeepSeek-V4.1-Flash through the same binding (API version 4) --------------------------------------------------------------
+def ds41_dir(tmp_path):
+    d = tmp_path / "ds41"
+    d.mkdir()
+    (d / L.DS41_WEIGHTS).write_bytes(b"\0")
+    pack = tmp_path / "pack"
+    pack.mkdir()
+    return d, pack
+
+
+def test_a_deepseek_weights_directory_opens_deepseek_with_its_vocabulary_and_end_token(fake_lib, tmp_path, clean_env):
+    d, pack = ds41_dir(tmp_path)
+    b = L.LabBackend(ns_for(fake_lib, d, lab_mtp=None, context=32768, lab_pack=str(pack)))
+    info = b.start(lambda m: None)
+    assert b.ds41 and b.mtp_k == 0 and b.vocab == 129280 and b.eos_ids == (1,)
+    assert info["lab_model"] == "deepseek-v4.1-flash" and info["decode"] == "ds41" and info["lab_prefill_min"] == "192"
+    assert info["users"] == "1" and info["prefix_cache"] == "off" and info["lab_decode_image"] == "ds41_bm"
+    clean_env.setenv("FAKE_LAB_EOS_AFTER", "3")
+    b.close()
+    b = L.LabBackend(ns_for(fake_lib, d, lab_mtp=None, context=32768, lab_pack=str(pack), lab_prefill_min=-1))
+    info = b.start(lambda m: None)
+    assert info["lab_prefill_min"] == str(L.PREFILL_NEVER)
+    h = Hooks()
+    r = b.generate(GenRequest(max_new=20, ids=[5, 6], sampling=None, keys={}), h)
+    assert r.finish == "stop" and r.stop_token == 1 and len(h.tokens) == 3 and 1 not in h.tokens
+    with pytest.raises(ValueError):                                       # past DeepSeek's vocabulary
+        b.generate(GenRequest(max_new=2, ids=[129280], sampling=None, keys={}), Hooks())
+    b.close()
+
+
+def test_deepseek_refuses_the_qwen_only_options(fake_lib, tmp_path):
+    d, pack = ds41_dir(tmp_path)
+    for kw in (dict(lab_pack=None), dict(lab_mtp=4), dict(lab_users=2), dict(lab_prefix_slots=4), dict(lab_router_fmt="bf16")):
+        args = dict(lab_mtp=None, context=32768, lab_pack=str(pack))
+        args.update(kw)
+        with pytest.raises(ValueError):
+            L.LabBackend(ns_for(fake_lib, d, **args))
+    with pytest.raises(ValueError, match="DeepSeek's"):                  # a Qwen directory takes no DeepSeek flags
+        L.LabBackend(ns_for(fake_lib, tmp_path, lab_pack=str(pack)))

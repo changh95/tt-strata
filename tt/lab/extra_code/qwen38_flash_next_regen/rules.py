@@ -150,7 +150,11 @@ def rules(ctx):
                       'src/tt_matvec.cpp',
                       '-o', o_file], depfile=o_file.replace('.o', '.d'))
         pic_objects.append(o_file)
-    ctx.rule('_out/pic/strata_lab.o', [f'{capi_dir}/strata_lab.cpp', f'{capi_dir}/strata_lab.h', *serve_incs],
+    # tt-strata Q-D D4a: the DeepSeek side (strata_lab_ds41.h: ds41_serve.h over ds41_engine.h, the brisc_ds41_bm image) is in
+    # the same translation unit; its lane, codebooks and tt-lab's Sampler are linked in
+    ds41_capi_deps = [f'{capi_dir}/strata_lab_ds41.h', '_out/brisc_ds41_bm.inc', 'src/ds41_serve.h', 'src/ds41_engine.h', 'src/ds41_lane.h',
+                      'src/sampling.h']
+    ctx.rule('_out/pic/strata_lab.o', [f'{capi_dir}/strata_lab.cpp', f'{capi_dir}/strata_lab.h', *serve_incs, *ds41_capi_deps],
              cmd=['g++', *compile_opts, '-ffp-contract=off', '-fPIC', '-fvisibility=hidden', '-Isrc', f'-I{capi_dir}', '-MMD', '-c',
                   f'{capi_dir}/strata_lab.cpp', '-o', '_out/pic/strata_lab.o'], depfile='_out/pic/strata_lab.d')
     pic_objects.append('_out/pic/strata_lab.o')
@@ -158,6 +162,16 @@ def rules(ctx):
              cmd=['g++', *compile_opts, *lane_opts, '-fPIC', '-fvisibility=hidden', '-MMD', '-c', 'src/qwen38_cpu_lane_pool.cpp',
                   '-o', '_out/pic/qwen38_cpu_lane_pool.o'], depfile='_out/pic/qwen38_cpu_lane_pool.d')
     pic_objects.append('_out/pic/qwen38_cpu_lane_pool.o')
+    ctx.rule('_out/pic/ds41_lane.o', 'src/ds41_lane.cpp',
+             cmd=['g++', *compile_opts, *lane_opts, '-fPIC', '-fvisibility=hidden', '-MMD', '-c', 'src/ds41_lane.cpp',
+                  '-o', '_out/pic/ds41_lane.o'], depfile='_out/pic/ds41_lane.d')
+    ctx.rule('_out/pic/ds41_iqtab.o', 'src/ds41_iqtab.cpp',
+             cmd=['g++', *compile_opts, *lane_opts, '-isystem', '../../../../third_party/strata-ggml/ggml/src', '-fPIC',
+                  '-fvisibility=hidden', '-MMD', '-c', 'src/ds41_iqtab.cpp', '-o', '_out/pic/ds41_iqtab.o'], depfile='_out/pic/ds41_iqtab.d')
+    ctx.rule('_out/pic/sampling.o', 'src/sampling.cpp',
+             cmd=['g++', *compile_opts, '-fPIC', '-fvisibility=hidden', '-MMD', '-c', 'src/sampling.cpp', '-o', '_out/pic/sampling.o'],
+             depfile='_out/pic/sampling.d')
+    pic_objects += ['_out/pic/ds41_lane.o', '_out/pic/ds41_iqtab.o', '_out/pic/sampling.o']
     ctx.rule('_out/libstrata_lab.so', [*pic_objects, *cpuk_libs],
              cmd=['g++', *compile_opts, '-shared', '-fPIC', '-Wl,--no-undefined', '-Wl,-soname,libstrata_lab.so',
                   '-Wl,--exclude-libs,ALL', *pic_objects, *cpuk_libs, '-o', '_out/libstrata_lab.so', '-ldl', '-lpthread', '-lm'])
