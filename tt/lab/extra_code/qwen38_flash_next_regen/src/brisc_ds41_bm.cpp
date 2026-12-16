@@ -432,6 +432,8 @@ using namespace q38bm;
     }
     if (cmd.op == TT_DS41_OP_FORWARD) {
         ds41_forward(cmd, st);
+    } else if (cmd.op == TT_DS41_OP_FORWARD_PF) {
+        ds41_forward_pf(cmd, st);
     } else if (cmd.op == TT_DS41_OP_PING) {
         ++g_round;
         if (!g_cfg.is_lead) {

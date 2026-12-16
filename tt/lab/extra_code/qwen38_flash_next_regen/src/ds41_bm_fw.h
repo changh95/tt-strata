@@ -23,6 +23,7 @@
 #define TT_DS41_OP_PF_ATTN_TEST 0x49u                 // KV step + attention core over a chunk (D3-5b-3d): args as PF_KV_TEST
 #define TT_DS41_OP_PF_MOE_TEST 0x4Au                  // MoE over a chunk (D3-5b-4): arg0 Ds41PfMoe, arg1 the MoE misc block
 #define TT_DS41_OP_FORWARD 0x50u                      // one token through the model (D3-4): arg0 the global desc, arg1 the position
+#define TT_DS41_OP_FORWARD_PF 0x51u                   // a chunk of the prompt through the layers (D3-5b-6): arg0 the global desc, arg1 Ds41PfFwd
 
 // Helpers' private map (never multicast; leads keep batch_mtp's lead map).
 #define TT_DS41_L1_W_STAGE_ADDR 0x0CD000u             // 320 KB: 2 x 160 KB double-buffered weight staging

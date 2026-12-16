@@ -225,6 +225,20 @@ bool check_mvmul(q38bm_rt::Qwen38BmRuntime &rt) {
     return all_ok;
 }
 
+// Prefill buffers in ds41_pf_mm's layout are pass-interleaved: pass p on channel p & 7 at base + (p >> 3) * pass_bytes.
+uint32_t alloc_x(q38bm_rt::Qwen38BmRuntime &rt, uint32_t n_pass, uint32_t pass_bytes) {
+    return rt.alloc_dram_all_ch(((n_pass + 7u) / 8u) * pass_bytes);
+}
+void write_x(q38bm_rt::Qwen38BmRuntime &rt, uint32_t base, const void *data, uint32_t n_pass, uint32_t pass_bytes) {
+    for (size_t c = 0; c < rt.num_chips(); ++c)
+        for (uint32_t p = 0; p < n_pass; ++p)
+            rt.session().write_dram(c, p & 7u, base + (p >> 3) * pass_bytes, static_cast<const uint8_t *>(data) + size_t(p) * pass_bytes, pass_bytes);
+}
+void read_x(q38bm_rt::Qwen38BmRuntime &rt, size_t c, uint32_t base, void *data, uint32_t n_pass, uint32_t pass_bytes) {
+    for (uint32_t p = 0; p < n_pass; ++p)
+        rt.session().read_dram(c, p & 7u, base + (p >> 3) * pass_bytes, static_cast<uint8_t *>(data) + size_t(p) * pass_bytes, pass_bytes);
+}
+
 // D3-5b-1: the prefill strip matmul (ds41_pf_mm) over m tokens, 32 a pass, against proxy_mvmul_strip per strip and 8-row group.
 struct PfCase {
     const char *name;
@@ -256,7 +270,7 @@ bool check_pfmm(q38bm_rt::Qwen38BmRuntime &rt) {
         const uint32_t k_tiles = tc.k / 16u;
         const uint32_t m_pad = (tc.m + 31u) & ~31u, n_pass = m_pad / 32u;
         const uint32_t w_dram = rt.alloc_dram_all_ch(per_ch * sb);
-        const uint32_t x_dram = rt.alloc_dram_ch0(n_pass * tc.k * 64u);
+        const uint32_t x_dram = alloc_x(rt, n_pass, tc.k * 64u);
         const uint32_t y_dram = rt.alloc_dram_all_ch(per_ch * m_pad * 64u);
         std::vector<uint16_t> x_rowmajor(size_t(tc.m) * tc.k);
         for (uint16_t &v : x_rowmajor) {
@@ -305,9 +319,7 @@ bool check_pfmm(q38bm_rt::Qwen38BmRuntime &rt) {
                 rt.session().write_dram(c, ch, w_dram, ch_buf.data(), ch_buf.size());
             }
         }
-        for (size_t c = 0; c < rt.num_chips(); ++c) {
-            rt.session().write_dram(c, 0u, x_dram, x_dev.data(), x_dev.size() * sizeof(uint16_t));
-        }
+        write_x(rt, x_dram, x_dev.data(), n_pass, tc.k * 64u);
         BmCmd cmd{};
         cmd.op = TT_DS41_OP_PF_MM_TEST;
         cmd.rows = tc.m;
@@ -395,7 +407,7 @@ bool check_pfmhc(q38bm_rt::Qwen38BmRuntime &rt) {
         const uint32_t h_dram = rt.alloc_dram_all_ch(10u * n * 1024u);
         const uint32_t w_dram = rt.alloc_dram_ch0(D * 4u), misc_dram = rt.alloc_dram_ch0(128u);
         const uint32_t pre_dram = rt.alloc_dram_ch0(n * 16u), par_dram = rt.alloc_dram_ch0(n * 128u);
-        const uint32_t xn_dram = rt.alloc_dram_ch0(n_pass * D * 64u), y_dram = rt.alloc_dram_ch0(n * D * 4u);
+        const uint32_t xn_dram = alloc_x(rt, n_pass, D * 64u), y_dram = rt.alloc_dram_ch0(n * D * 4u);
         const uint32_t desc_dram = rt.alloc_dram_ch0(64u);
         for (uint32_t ch = 0; ch < 8u; ++ch) {
             std::vector<float> fb(size_t(10) * TT_DS41_MHC_FN_FLOATS, 0.0f), hb(size_t(10) * n * HC * ND, 0.0f);
@@ -417,12 +429,12 @@ bool check_pfmhc(q38bm_rt::Qwen38BmRuntime &rt) {
         } desc{fn_dram, w_dram, misc_dram, n, h_dram, pre_dram, par_dram, xn_dram, y_dram, eps, hc_eps, iters, {}};
         static_assert(sizeof(desc) == 64u);
         std::vector<uint8_t> zero_xn(size_t(n_pass) * D * 64u, 0xFFu);   // padding must not matter: fill with NaN-ish bytes
+        write_x(rt, xn_dram, zero_xn.data(), n_pass, D * 64u);
         for (size_t c = 0; c < rt.num_chips(); ++c) {
             rt.session().write_dram(c, 0u, w_dram, w.data(), D * 4u);
             rt.session().write_dram(c, 0u, misc_dram, misc.data(), 128u);
             rt.session().write_dram(c, 0u, pre_dram, pre.data(), n * 16u);
             rt.session().write_dram(c, 0u, y_dram, y.data(), size_t(n) * D * 4u);
-            rt.session().write_dram(c, 0u, xn_dram, zero_xn.data(), zero_xn.size());
             rt.session().write_dram(c, 0u, desc_dram, &desc, 64u);
         }
         BmCmd cmd{};
@@ -460,7 +472,7 @@ bool check_pfmhc(q38bm_rt::Qwen38BmRuntime &rt) {
         std::vector<uint16_t> got_xn(size_t(n_pass) * D * 32u);
         rt.session().read_dram(0u, 0u, par_dram, got_par.data(), got_par.size());
         rt.session().read_dram(0u, 0u, pre_dram, got_pre.data(), got_pre.size() * 4u);
-        rt.session().read_dram(0u, 0u, xn_dram, got_xn.data(), got_xn.size() * 2u);
+        read_x(rt, 0u, xn_dram, got_xn.data(), n_pass, D * 64u);
         uint64_t d_par = 0, d_pre = 0, d_xn = 0, d_h = 0;
         for (size_t i = 0; i < got_par.size(); ++i) d_par += got_par[i] != want_par[i];
         for (size_t i = 0; i < got_pre.size(); ++i) d_pre += std::bit_cast<uint32_t>(got_pre[i]) != std::bit_cast<uint32_t>(want_pre[i]);
@@ -1304,8 +1316,8 @@ bool check_pfkv(q38bm_rt::Qwen38BmRuntime &rt) {
         double pf_us = 0.0;
         for (const auto &ch : chunks) {
             const uint32_t p0 = ch[0], n = ch[1], n_pass = (n + 31u) / 32u, m_pad = n_pass * 32u;
-            const uint32_t dXn = rt.alloc_dram_ch0(n_pass * kD * 64u), dAg = rt.alloc_dram_all_ch(4u * 6u * m_pad * 64u);
-            const uint32_t dXq = rt.alloc_dram_ch0(n_pass * kQL * 64u), dLat = rt.alloc_dram_all_ch((127u + n + 7u) / 8u * 1024u);
+            const uint32_t dXn = alloc_x(rt, n_pass, kD * 64u), dAg = rt.alloc_dram_all_ch(4u * 6u * m_pad * 64u);
+            const uint32_t dXq = alloc_x(rt, n_pass, kQL * 64u), dLat = rt.alloc_dram_all_ch((127u + n + 7u) / 8u * 1024u);
             const uint32_t dIxw = rt.alloc_dram_ch0(n * 128u);
             std::vector<uint16_t> xn(size_t(n_pass) * kD * 32u, 0u);
             for (uint32_t t = 0; t < n; ++t) {
@@ -1315,9 +1327,9 @@ bool check_pfkv(q38bm_rt::Qwen38BmRuntime &rt) {
             }
             const uint32_t pd[16] = {p0, n, dXn, dAg, dXq, dLat, dIxw, dPlain, dYarn, 0, 0, 0, 0, 0, 0, 0};
             misc_for(sb, p0, kd.flags, kd.ratio, misc);
+            write_x(rt, dXn, xn.data(), n_pass, kD * 64u);
             write_misc(misc);
             for (size_t c = 0; c < kNC; ++c) {
-                rt.session().write_dram(c, 0u, dXn, xn.data(), xn.size() * 2u);
                 rt.session().write_dram(c, 0u, dDesc, pd, 64u);
             }
             BmCmd cmd{};
@@ -1467,8 +1479,8 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
         double pf_us = 0.0;
         for (const auto &ch : chunks) {
             const uint32_t p0 = ch[0], n = ch[1], n_pass = (n + 31u) / 32u, m_pad = n_pass * 32u;
-            const uint32_t dXn = rt.alloc_dram_ch0(n_pass * kD * 64u), dAg = rt.alloc_dram_all_ch(4u * 6u * m_pad * 64u);
-            const uint32_t dXq = rt.alloc_dram_ch0(n_pass * kQL * 64u), dLat = rt.alloc_dram_all_ch((127u + n + 7u) / 8u * 1024u);
+            const uint32_t dXn = alloc_x(rt, n_pass, kD * 64u), dAg = rt.alloc_dram_all_ch(4u * 6u * m_pad * 64u);
+            const uint32_t dXq = alloc_x(rt, n_pass, kQL * 64u), dLat = rt.alloc_dram_all_ch((127u + n + 7u) / 8u * 1024u);
             const uint32_t dIxw = rt.alloc_dram_ch0(n * 128u);
             std::vector<uint16_t> xn(size_t(n_pass) * kD * 32u, 0u);
             for (uint32_t t = 0; t < n; ++t) {
@@ -1476,14 +1488,14 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
                 for (uint32_t kt = 0; kt < kD / 16u; ++kt)
                     std::memcpy(xn.data() + size_t(pp) * kD * 32u + ((size_t(g) * (kD / 16u) + kt) * 8u + lr) * 16u, xs[p0 + t].data() + kt * 16u, 32u);
             }
-            const uint32_t dQy = rt.alloc_dram_all_ch(64u * m_pad * 64u), dWoa = rt.alloc_dram_ch0(2u * n_pass * 262144u);
-            const uint32_t dOa = rt.alloc_dram_all_ch(4u * 16u * m_pad * 64u), dWobx = rt.alloc_dram_ch0(n_pass * 8192u * 64u);
+            const uint32_t dQy = rt.alloc_dram_all_ch(64u * m_pad * 64u), dWoa = alloc_x(rt, 2u * ((n_pass + 7u) / 8u) * 8u, 262144u);
+            const uint32_t dOa = rt.alloc_dram_all_ch(4u * 16u * m_pad * 64u), dWobx = alloc_x(rt, n_pass, 8192u * 64u);
             const uint32_t dYag = rt.alloc_dram_all_ch(4u * 10u * m_pad * 64u);
             const uint32_t pd[16] = {p0, n, dXn, dAg, dXq, dLat, dIxw, dPlain, dYarn, dQy, dWoa, dOa, dWobx, dYag, 0, 0};
             misc_for(sb, p0, kd.flags, kd.ratio, misc);
+            write_x(rt, dXn, xn.data(), n_pass, kD * 64u);
             write_misc(misc);
             for (size_t c = 0; c < kNC; ++c) {
-                rt.session().write_dram(c, 0u, dXn, xn.data(), xn.size() * 2u);
                 rt.session().write_dram(c, 0u, dDesc, pd, 64u);
             }
             BmCmd cmd{};
@@ -1518,7 +1530,8 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
                 }
             for (size_t c = 0; c < kNC; ++c) {                                // wo_a's inputs -> [token][chip][16 heads][512]
                 std::vector<uint16_t> wx(size_t(2) * n_pass * 131072u);
-                rt.session().read_dram(c, 0u, dWoa, wx.data(), wx.size() * 2u);
+                for (uint32_t g = 0; g < 2u; ++g)
+                    read_x(rt, c, dWoa + g * ((n_pass + 7u) / 8u) * 262144u, wx.data() + size_t(g) * n_pass * 131072u, n_pass, 262144u);
                 for (uint32_t t = 0; t < n; ++t)
                     for (uint32_t hl = 0; hl < TT_DS41_HEADS_CHIP; ++hl)
                         for (uint32_t d = 0; d < kHD; ++d) {
@@ -1693,7 +1706,7 @@ bool check_pfmoe(q38bm_rt::Qwen38BmRuntime &rt) {
         rt.run_cmd(cmd, sts, 30.0);
         rt.session().read_root_l1(0u, TT_BM_L1_SUB_BUF_ADDR, y_ref.data() + size_t(t) * kD, kD * 4u);
     }
-    const uint32_t dXn = rt.alloc_dram_ch0(n_pass * kD * 64u), dRo = rt.alloc_dram_all_ch(12u * m_pad * 64u);
+    const uint32_t dXn = alloc_x(rt, n_pass, kD * 64u), dRo = rt.alloc_dram_all_ch(12u * m_pad * 64u);
     const uint32_t sh_h = (N + 7u) / 8u * 8192u, sh_y = 10u * m_pad * 64u;
     const uint32_t dHag = rt.alloc_dram_all_ch(4u * sh_h), dYag = rt.alloc_dram_all_ch(4u * sh_y), dPk = rt.alloc_dram_ch0(N * 128u);
     const uint32_t dDesc = rt.alloc_dram_ch0(64u);
@@ -1704,8 +1717,8 @@ bool check_pfmoe(q38bm_rt::Qwen38BmRuntime &rt) {
             std::memcpy(xn.data() + size_t(pp) * kD * 32u + ((size_t(g) * (kD / 16u) + kt) * 8u + lr) * 16u, xs[t].data() + kt * 16u, 32u);
     }
     const uint32_t pd[16] = {N, dXn, dRo, dHag, dYag, dPk, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    write_x(rt, dXn, xn.data(), n_pass, kD * 64u);
     for (size_t c = 0; c < kNC; ++c) {
-        rt.session().write_dram(c, 0u, dXn, xn.data(), xn.size() * 2u);
         rt.session().write_dram(c, 0u, dDesc, pd, 64u);
     }
     BmCmd cmd{};

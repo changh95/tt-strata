@@ -33,7 +33,8 @@ static inline void ds41_pf_mark(uint32_t) {}
 static_assert(TT_BM_L1_SUB_BUF_ADDR + 0x73000u == TT_DS41_L1_W_STAGE_ADDR, "the pass buffer is X_ACT + SUB_BUF");
 
 // Y = X W^T over m tokens. W: n_strips strips of 16 rows and k columns (wfmt; sb bytes a strip in DRAM). X: pass p (tokens
-// [32 p, 32 p + 32)) at x_dram + p * k * 64 on DRAM channel 0, [4][k/16][8][16] BF16, rows past m zero. Y: strip s's
+// [32 p, 32 p + 32)) on DRAM channel p & 7 at x_dram + (p >> 3) * k * 64, [4][k/16][8][16] BF16, rows past m zero (every
+// prefill buffer in this layout is pass-interleaved so: a channel holds ceil(passes / 8) passes). Y: strip s's
 // [m_pad][16] F32 (m_pad = m rounded up to 32) on channel s & 7 at y_dram + (s >> 3) * m_pad * 64. BFP4 at LoFi, BFP8 and BF16 at
 // HiFi2 (as decode). Every core of the chip calls it; returns false (nothing done) if k does not fit a pass or a strip a slot.
 struct Ds41PfMm {
@@ -58,7 +59,7 @@ struct Ds41PfMm {
         // 1. the root brings the pass's tokens from DRAM and multicasts them
         ++g_round;
         if (g_cfg.core_idx == 0u) {
-            noc_read_async(g_cfg.dram_coord[0], a.x_dram + p * a.k * 64u, TT_DS41_L1_PF_X_ADDR, ng * gstride, ID_SYNC);
+            noc_read_async(g_cfg.dram_coord[p & 7u], a.x_dram + (p >> 3) * a.k * 64u, TT_DS41_L1_PF_X_ADDR, ng * gstride, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
             mcast_all_src_dst(TT_DS41_L1_PF_X_ADDR, TT_DS41_L1_PF_X_ADDR, ng * gstride);
             round_barrier_all(nh, g_round);
@@ -249,7 +250,7 @@ static inline void ds41_pf_round(bool contributes, uint32_t n_contrib) {
             }
             for (uint32_t gi = 0u; gi < ng; ++gi) {
                 const uint32_t t = b0 + gi * 8u, p = t / TT_DS41_PF_PASS, g = (t % TT_DS41_PF_PASS) >> 3;
-                noc_write_async(g_cfg.dram_coord[0], a.xn_dram + p * TT_DS41_DIM * 64u + (g * (TT_DS41_DIM / 16u) + 4u * o) * 256u,
+                noc_write_async(g_cfg.dram_coord[p & 7u], a.xn_dram + (p >> 3) * TT_DS41_DIM * 64u + (g * (TT_DS41_DIM / 16u) + 4u * o) * 256u,
                                 TT_DS41_L1_PF_XN_ADDR + gi * 1024u, 1024u, ID_SYNC);
             }
             noc_wait_id(NOC0_BASE, ID_SYNC);
@@ -579,7 +580,7 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
             }
             for (uint32_t g8 = 0u; g8 * 8u < gn; ++g8) {                 // XQ: the group's 8-row pieces, [80][8][16] BF16 each
                 const uint32_t t8 = t0 + g8 * 8u, pp = t8 / TT_DS41_PF_PASS, gg = (t8 % TT_DS41_PF_PASS) >> 3;
-                noc_write_async(g_cfg.dram_coord[0], p.xq_dram + pp * TT_DS41_Q_LORA * 64u + gg * (80u * 256u),
+                noc_write_async(g_cfg.dram_coord[pp & 7u], p.xq_dram + (pp >> 3) * TT_DS41_Q_LORA * 64u + gg * (80u * 256u),
                                 TT_DS41_L1_PF_XQ_ADDR + g8 * (80u * 256u), 80u * 256u, ID_SYNC);
             }
             noc_wait_id(NOC0_BASE, ID_SYNC);
@@ -836,7 +837,7 @@ static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
                         }
                     }
                 }
-                noc_write_async(g_cfg.dram_coord[0], q.woa_x_dram + g * n_blk * 262144u + b * 262144u + (g8 * 256u + 32u * j) * 256u,
+                noc_write_async(g_cfg.dram_coord[b & 7u], q.woa_x_dram + g * ((n_blk + 7u) / 8u) * 262144u + (b >> 3) * 262144u + (g8 * 256u + 32u * j) * 256u,
                                 TT_DS41_L1_PF_OSTG_ADDR, 8192u, ID_SYNC);
                 noc_wait_id(NOC0_BASE, ID_SYNC);
             }
@@ -871,7 +872,7 @@ static_assert(TT_DS41_L1_PF_OBX_ADDR + 0x20000u <= TT_DS41_L1_PF_X_ADDR + TT_DS4
     // wo_a
     for (uint32_t g = 0u; g < TT_DS41_O_GROUPS_CHIP; ++g) {
         ds41_pf_mm(Ds41PfMm{a.woa_dram + (g * (kOa / 2u) / 8u) * a.woa_sb, kGk, kOa / 2u, TT_Q38_WFMT_BFP8, a.woa_sb,
-                            o.woa_x_dram + g * n_pass * (kGk * 64u), p.n, o.oa_ag_dram + c * sh_oa, g * (kOa / 2u)});
+                            o.woa_x_dram + g * ((n_pass + 7u) / 8u) * (kGk * 64u), p.n, o.oa_ag_dram + c * sh_oa, g * (kOa / 2u)});
     }
     ++g_round;
     if (g_cfg.core_idx == 0u) {
@@ -907,7 +908,7 @@ static_assert(TT_DS41_L1_PF_OBX_ADDR + 0x20000u <= TT_DS41_L1_PF_X_ADDR + TT_DS4
                 }
             }
             const uint32_t pp = t0 / TT_DS41_PF_PASS, gg = (t0 % TT_DS41_PF_PASS) >> 3;
-            noc_write_async(g_cfg.dram_coord[0], o.wob_x_dram + pp * kObK * 64u + gg * (kObK / 16u) * 256u, TT_DS41_L1_PF_OBX_ADDR,
+            noc_write_async(g_cfg.dram_coord[pp & 7u], o.wob_x_dram + (pp >> 3) * kObK * 64u + gg * (kObK / 16u) * 256u, TT_DS41_L1_PF_OBX_ADDR,
                             (kObK / 16u) * 256u, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
         }
@@ -1011,7 +1012,7 @@ static void ds41_pf_mv_row(uint32_t n, Addr addr, uint32_t sb, uint32_t wfmt, ui
         for (uint32_t g8 = h; g8 * 8u < p.n; g8 += nh) {
             const uint32_t t0 = g8 * 8u, gn = (p.n - t0 < 8u) ? (p.n - t0) : 8u;
             const uint32_t pp = t0 / TT_DS41_PF_PASS, gg = (t0 % TT_DS41_PF_PASS) >> 3;
-            noc_read_async(g_cfg.dram_coord[0], p.xn_dram + pp * TT_DS41_DIM * 64u + gg * (TT_DS41_DIM / 16u) * 256u,
+            noc_read_async(g_cfg.dram_coord[pp & 7u], p.xn_dram + (pp >> 3) * TT_DS41_DIM * 64u + gg * (TT_DS41_DIM / 16u) * 256u,
                            TT_DS41_L1_PF_MXB_ADDR, (TT_DS41_DIM / 16u) * 256u, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
             for (uint32_t s = 0u; s < kRtr + kShGu; ++s) {
@@ -1154,5 +1155,239 @@ static void ds41_pf_mv_row(uint32_t n, Addr addr, uint32_t sb, uint32_t wfmt, ui
         round_release(g_round);
     } else {
         wait_round(g_round);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// The Engram over a chunk (D3-5b-6), decode's arithmetic per token (ds41_engram): wkv (the chip's 400 strips, K 6,144) as
+// ds41_pf_mm on the chunk's Engram rows, gathered (key [4][5120] then value [5120], global row r = chip r / 6,400's row r % 6,400);
+// then in blocks of 112 tokens the owners' partials (ds41_engram_owner_partials) to each token's reducer, its gates
+// (ds41_engram_gates), the owners' add into the state H (owner-major, as ds41_pf_mhc_pre's).
+struct Ds41PfEngram {
+    uint32_t n;
+    uint32_t x_dram;                   // the layer's Engram rows, ds41_pf_mm layout, K 6,144 (channel 0)
+    uint32_t ag_dram;                  // wkv's outputs gathered: every channel [chip][50 slots][m_pad][16] F32
+    uint32_t gate_dram;                // [n][4] F32 (channel 0)
+    uint32_t h_dram;                   // the mHC state (ds41_pf_mhc_pre's H)
+};
+#define TT_DS41_L1_PF_KVS_ADDR (TT_DS41_L1_PF_X_ADDR + 0x39000u)      // owner: [20 strips][112 tokens][16] F32 (140 KB)
+#define TT_DS41_L1_PF_GATE_ADDR (TT_DS41_L1_PF_X_ADDR + 0x5C000u)     // owner: the block's gates, 16 B a token
+static_assert(TT_DS41_L1_PF_KVS_ADDR >= TT_DS41_L1_PF_PSRC_ADDR + 256u);
+static_assert(TT_DS41_L1_PF_GATE_ADDR + TT_DS41_PF_MHC_BLOCK * 16u <= TT_DS41_L1_PF_X_ADDR + TT_DS41_PF_X_BYTES);
+
+[[maybe_unused]] static void ds41_pf_engram(const Ds41TailDesc &t, const Ds41PfEngram &e) {
+    const bool owner = ds41_mhc_is_owner();
+    const uint32_t c = g_cfg.chip_idx, o = g_cfg.helper_idx;
+    const uint32_t m_pad = (e.n + TT_DS41_PF_PASS - 1u) & ~(TT_DS41_PF_PASS - 1u), sh = 50u * m_pad * 64u;
+    constexpr uint32_t kEs = TT_DS41_ENG_STRIPS;                         // 400
+    if (owner) {
+        for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
+            noc_read_async(g_cfg.dram_coord[0], t.qk_dram + (j * TT_DS41_DIM + o * TT_DS41_MHC_DIMS) * 4u, TT_DS41_L1_ENG_QK_ADDR + j * 256u,
+                           256u, ID_PREFETCH);
+        }
+    }
+    ds41_pf_mm(Ds41PfMm{t.wkv_dram, TT_DS41_ENGRAM_IN, kEs, TT_Q38_WFMT_BFP8, t.wkv_sb, e.x_dram, e.n, e.ag_dram + c * sh, 0u});
+    ++g_round;
+    if (g_cfg.core_idx == 0u) {
+        ds41_pf_ag8(e.ag_dram, sh);
+        round_release(g_round);
+    } else {
+        wait_round(g_round);
+    }
+    if (owner) {
+        noc_wait_id(NOC0_BASE, ID_PREFETCH);
+    }
+    const uint32_t h_base = e.h_dram + (o >> 3) * e.n * 1024u;
+    const float *kvs = (const float *)TT_DS41_L1_PF_KVS_ADDR;
+    for (uint32_t b0 = 0u; b0 < e.n; b0 += TT_DS41_PF_MHC_BLOCK) {
+        const uint32_t nb = (e.n - b0 < TT_DS41_PF_MHC_BLOCK) ? (e.n - b0) : TT_DS41_PF_MHC_BLOCK;
+        // A: the owners' partials to the reducers
+        if (owner) {
+            noc_read_async(g_cfg.dram_coord[o & 7u], h_base + b0 * 1024u, TT_DS41_L1_PF_H_ADDR, nb * 1024u, ID_SYNC);
+            for (uint32_t v = 0u; v < 5u; ++v) {                         // key copies 0..3, then value
+                for (uint32_t q = 0u; q < 4u; ++q) {
+                    const uint32_t g = (v < 4u ? v * (TT_DS41_DIM / 16u) : 4u * (TT_DS41_DIM / 16u)) + 4u * o + q;
+                    const uint32_t cc = g / kEs, s = g % kEs;
+                    noc_read_async(g_cfg.dram_coord[s & 7u], e.ag_dram + cc * sh + (s >> 3) * m_pad * 64u + b0 * 64u,
+                                   TT_DS41_L1_PF_KVS_ADDR + (v * 4u + q) * (TT_DS41_PF_MHC_BLOCK * 64u), nb * 64u, ID_SYNC);
+                }
+            }
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            for (uint32_t i = 0u; i < nb; ++i) {
+                float key[TT_DS41_HC * TT_DS41_MHC_DIMS];
+                for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
+                    for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
+                        key[j * TT_DS41_MHC_DIMS + d] = kvs[((j * 4u + (d >> 4)) * TT_DS41_PF_MHC_BLOCK + i) * 16u + (d & 15u)];
+                    }
+                }
+                const uint32_t part = TT_DS41_L1_PF_MYPART_ADDR + i * 128u;
+                ds41_engram_owner_partials((const float *)(TT_DS41_L1_PF_H_ADDR + i * 1024u), key, (const float *)TT_DS41_L1_ENG_QK_ADDR,
+                                           (float *)part);
+                noc_write_async(g_cfg.helper_coords[i], TT_DS41_L1_PF_PARTS_ADDR + o * 128u, part, 128u, ID_SYNC);
+            }
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+        }
+        ds41_pf_round(owner, TT_DS41_MHC_OWNERS);
+        // B: reducer i: token b0 + i's gates
+        const bool reducer = !g_cfg.is_lead && o < nb;
+        if (reducer) {
+            float *gt = (float *)TT_DS41_L1_PF_PSRC_ADDR;
+            ds41_engram_gates((const float *)TT_DS41_L1_PF_PARTS_ADDR, TT_DS41_MHC_OWNERS, t.eps, gt);
+            noc_write_async(g_cfg.dram_coord[0], e.gate_dram + (b0 + o) * 16u, TT_DS41_L1_PF_PSRC_ADDR, 16u, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+        }
+        ds41_pf_round(!g_cfg.is_lead, g_cfg.num_helpers);
+        // C: the owners add gate x value into the state
+        if (owner) {
+            noc_read_async(g_cfg.dram_coord[0], e.gate_dram + b0 * 16u, TT_DS41_L1_PF_GATE_ADDR, nb * 16u, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            for (uint32_t i = 0u; i < nb; ++i) {
+                float val[TT_DS41_MHC_DIMS];
+                for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
+                    val[d] = kvs[((16u + (d >> 4)) * TT_DS41_PF_MHC_BLOCK + i) * 16u + (d & 15u)];
+                }
+                ds41_engram_owner_add((float *)(TT_DS41_L1_PF_H_ADDR + i * 1024u), val, (const float *)(TT_DS41_L1_PF_GATE_ADDR + i * 16u));
+            }
+            noc_write_async(g_cfg.dram_coord[o & 7u], h_base + b0 * 1024u, TT_DS41_L1_PF_H_ADDR, nb * 1024u, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+        }
+        ds41_pf_round(owner, TT_DS41_MHC_OWNERS);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// TT_DS41_OP_FORWARD_PF (D3-5b-6): a chunk of the prompt through the 40 layers, layer by layer: the states from the embeddings
+// (copy 0 as the first pre-mix, as decode), then per layer the Engram (layers 1 and 14), mHC pre, attention (KV step, core, out),
+// mHC post, mHC pre, MoE, mHC post; the caches the decode image reads are written on the way. arg0 = decode's global descriptor
+// (Ds41GlobalDesc + Ds41LayerDesc[]), arg1 = the Ds41PfFwd (channel 0). No head: the decode image runs the prompt's last position.
+struct Ds41PfFwd {
+    uint32_t p0, n;
+    uint32_t embed_dram;                       // [n][5120] F32 (channel 0)
+    uint32_t engram_x_dram[2];                 // each Engram layer's rows, ds41_pf_mm layout, K 6,144 (channel 0)
+    uint32_t eng_ag_dram, gate_dram;
+    uint32_t h_dram, pre_dram, par_dram, xn_dram;
+    uint32_t att_ag_dram, xq_dram, lat_dram, ixw_dram, qy_dram, woa_x_dram, oa_ag_dram, wob_x_dram, att_y_dram;
+    uint32_t r_dram, h_ag_dram, moe_y_dram, pick_dram;
+    uint32_t dump_dram;                        // != 0: token dump_t's state after each layer, [layer][4][5120] F32 (channel 0)
+    uint32_t dump_t;
+    uint32_t pad[38];
+};
+static_assert(sizeof(Ds41PfFwd) == 256u);
+
+// Owners: the states of the n tokens from the embeddings (all 4 streams), the pre-mixes copy 0. Every core calls it.
+static void ds41_pf_init_state(const Ds41PfFwd &f) {
+    const bool owner = ds41_mhc_is_owner();
+    const uint32_t o = g_cfg.helper_idx;
+    if (owner) {
+        const uint32_t h_base = f.h_dram + (o >> 3) * f.n * 1024u;
+        float *hb = (float *)TT_DS41_L1_PF_H_ADDR;
+        float *eb = (float *)TT_DS41_L1_PF_Y_ADDR;
+        for (uint32_t b0 = 0u; b0 < f.n; b0 += TT_DS41_PF_MHC_BLOCK) {
+            const uint32_t nb = (f.n - b0 < TT_DS41_PF_MHC_BLOCK) ? (f.n - b0) : TT_DS41_PF_MHC_BLOCK;
+            for (uint32_t i = 0u; i < nb; ++i) {
+                noc_read_async(g_cfg.dram_coord[(b0 + i) & 7u], f.embed_dram + ((b0 + i) >> 3) * (TT_DS41_DIM * 4u) + o * (TT_DS41_MHC_DIMS * 4u),
+                               TT_DS41_L1_PF_Y_ADDR + i * 256u, 256u, ID_SYNC);
+            }
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            for (uint32_t i = 0u; i < nb; ++i) {
+                for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
+                    for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
+                        hb[(i * TT_DS41_HC + j) * TT_DS41_MHC_DIMS + d] = eb[i * TT_DS41_MHC_DIMS + d];
+                    }
+                }
+            }
+            noc_write_async(g_cfg.dram_coord[o & 7u], h_base + b0 * 1024u, TT_DS41_L1_PF_H_ADDR, nb * 1024u, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            if (o == 0u) {
+                float *pr = (float *)TT_DS41_L1_PF_PRE_ADDR;
+                for (uint32_t i = 0u; i < nb; ++i) {
+                    pr[i * 4u] = 1.0f;
+                    pr[i * 4u + 1u] = pr[i * 4u + 2u] = pr[i * 4u + 3u] = 0.0f;
+                }
+                noc_write_async(g_cfg.dram_coord[0], f.pre_dram + b0 * 16u, TT_DS41_L1_PF_PRE_ADDR, nb * 16u, ID_SYNC);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+            }
+        }
+    }
+    ds41_pf_round(owner, TT_DS41_MHC_OWNERS);
+}
+
+// Owners: token t's state (all 4 streams) to dst ([4][5120] F32, channel 0). Every core calls it.
+static void ds41_pf_dump_state(const Ds41PfFwd &f, uint32_t t, uint32_t dst) {
+    const bool owner = ds41_mhc_is_owner();
+    const uint32_t o = g_cfg.helper_idx;
+    if (owner) {
+        noc_read_async(g_cfg.dram_coord[o & 7u], f.h_dram + (o >> 3) * f.n * 1024u + t * 1024u, TT_DS41_L1_PF_H_ADDR, 1024u, ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
+            noc_write_async(g_cfg.dram_coord[0], dst + (j * TT_DS41_DIM + o * TT_DS41_MHC_DIMS) * 4u, TT_DS41_L1_PF_H_ADDR + j * 256u,
+                            256u, ID_SYNC);
+        }
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+    }
+    ds41_pf_round(owner, TT_DS41_MHC_OWNERS);
+}
+
+[[gnu::noinline]] static void ds41_forward_pf(const BmCmd &cmd, volatile BmStatus &st) {
+    const bool root = g_cfg.core_idx == 0u;
+    ds41_root_load_mcast(cmd.arg0, TT_BM_L1_LAYERS_ADDR, TT_DS41_FWD_DESC_BYTES);
+    ds41_root_load_mcast(cmd.arg1, TT_DS41_L1_ATT_MISC_ADDR, 256u);
+    const Ds41PfFwd f = *(const Ds41PfFwd *)TT_DS41_L1_ATT_MISC_ADDR;
+    const Ds41GlobalDesc &g = ds41_gdesc();
+    const uint32_t t0 = wall_clock_lo();
+    const uint32_t m_pad = (f.n + TT_DS41_PF_PASS - 1u) & ~(TT_DS41_PF_PASS - 1u);
+    ds41_pf_init_state(f);
+    const Ds41PfAttn pa{f.p0, f.n, f.xn_dram, f.att_ag_dram, f.xq_dram, f.lat_dram, f.ixw_dram, g.rope_plain_dram, g.rope_yarn_dram,
+                        f.qy_dram, f.woa_x_dram, f.oa_ag_dram, f.wob_x_dram, f.att_y_dram, {0u, 0u}};
+    for (uint32_t l = 0u; l < g.n_layers; ++l) {
+        const Ds41LayerDesc ld = ds41_ldesc(l);
+        for (uint32_t k = 0u; k < 2u; ++k) {
+            if (l == g.engram_layer[k]) {
+                ds41_root_load_mcast(g.engram_misc_dram[k], TT_DS41_L1_ATT_MISC_ADDR, 64u);
+                const Ds41TailDesc ed = *(const Ds41TailDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+                ds41_pf_engram(ed, Ds41PfEngram{f.n, f.engram_x_dram[k], f.eng_ag_dram, f.gate_dram, f.h_dram});
+            }
+        }
+        // attention
+        Ds41PfMhc mh{ld.fn_attn_dram, ld.attn_norm_dram, ld.mhc_attn_dram, f.n, f.h_dram, f.pre_dram, f.par_dram, f.xn_dram,
+                     f.att_y_dram, g.eps, g.hc_eps, g.hc_iters, 10u * m_pad * 64u, m_pad};
+        ds41_pf_mhc_pre(mh);
+        ++g_round;
+        if (root) {                                                      // the layer's attention misc, eps patched
+            noc_read_async(g_cfg.dram_coord[0], ld.attn_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 16384u, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            auto *mw = (uint32_t *)TT_DS41_L1_ATT_MISC_ADDR;
+            mw[TT_DS41_ATT_MISC_EPS] = q38_f32_to_u32(g.eps);
+            mcast_all_src_dst(TT_DS41_L1_ATT_MISC_ADDR, TT_DS41_L1_ATT_MISC_ADDR, 16384u);
+            round_release(g_round);
+        } else {
+            wait_round(g_round);
+        }
+        {
+            const Ds41AttnDesc ad = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+            ds41_pf_attn_kv(ad, pa);
+            ds41_pf_attn_core(ad, pa, Ds41PfAttnCore{f.qy_dram, f.woa_x_dram});
+            ds41_pf_attn_out(ad, pa, Ds41PfAttnOut{f.woa_x_dram, f.oa_ag_dram, f.wob_x_dram, f.att_y_dram});
+        }
+        ds41_pf_mhc_post(mh);
+        // MoE
+        mh.fn_dram = ld.fn_ffn_dram;
+        mh.w_dram = ld.ffn_norm_dram;
+        mh.misc_dram = ld.mhc_ffn_dram;
+        mh.y_dram = f.moe_y_dram;
+        ds41_pf_mhc_pre(mh);
+        ds41_root_load_mcast(ld.moe_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 4096u);
+        {
+            const Ds41MoeDesc md = *(const Ds41MoeDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+            ds41_pf_moe(md, (const float *)TT_DS41_L1_ATT_MISC_ADDR + TT_DS41_MOE_MISC_BIAS,
+                        Ds41PfMoe{f.n, f.xn_dram, f.r_dram, f.h_ag_dram, f.moe_y_dram, f.pick_dram, {}});
+        }
+        ds41_pf_mhc_post(mh);
+        if (f.dump_dram != 0u) {
+            ds41_pf_dump_state(f, f.dump_t, f.dump_dram + l * TT_DS41_HC * TT_DS41_DIM * 4u);
+        }
+    }
+    if (root) {
+        st.total_cycles = wall_clock_lo() - t0;
     }
 }
