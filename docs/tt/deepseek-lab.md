@@ -1822,3 +1822,21 @@ threshold 192). Tokenizer: `<data>/tokenizer-ds41` (`make_ds41_tokenizer_dir.py`
   - Streamed: one chunk, first content after 1.24 s.
   - The server's default sampling (temperature 1.0) answers "Paris" too.
   - /v1/models works. SIGTERM ends the server with exit 0, and the engine and the chips are free at once.
+
+### D4a gate: the serving records (judge, 2026-12-17) — PASS
+
+`handoff/2026-12-17/d4a-judge.sh` (CPU only): queue353's 13 streams of the serving engine against ds_ref `--weights device`
+(`--act-quant off --resident plan-5869`), `ds_compare check` at 0.25 nat.
+- **4 hard / 1,060 compared** (1,044 exact, 12 near; bar <= 15). First hard positions: fact 31, multilingual 22, prose 1, story 65.
+  D3a had 6 and D3b 7 on the same prompts; the streams are the same tokens, the count moves with where each stream ends.
+- Written: `<data>/ref/ds41-lab-2.00-greedy-records.jsonl` (13 records, `records_replay.py`'s form; md5 75bb9654). The run-config
+  `<data>/run-configs/t2-ds41-lab-2.00-131k-records.json` adds `--replay-records` with `--replay-gate require`.
+- Reported, against the pack form (ds_ref without `--weights device`): 20 hard / 1,060 (D3b 18).
+
+### D4a gate: the server part, run 1 (queue354, 2026-12-17) — stopped by our memory guard
+
+Our memory guard (SIGTERM the engine at PSI full avg10 > 20% or MemAvailable < 16 GiB, kept after the oomd incident of 2026-12-16)
+stopped the engine 54 s into its load: PSI full avg10 21.8% with 170 GiB available. Cause: the judge's last, reported step (ds_ref on
+the pack form, which streams the 138 GB pack through the page cache) still ran beside the engine's load. `cpu.sh` stops CPU jobs only
+when it sees one of its timed tools, and a server queue runs none of them. queue353's four engine loads without that job peaked at
+PSI full 7.2%. Run 2 (queue355, the same frozen script) waits until no ds_ref runs; run 1's logs are in `ql/d6c/run1-memguard/`.
