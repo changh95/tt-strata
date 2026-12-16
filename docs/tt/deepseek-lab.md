@@ -1196,3 +1196,67 @@ MADV_HUGEPAGE memory, pinned read-only as one pin a chip.
   after the 4-chip step; the pins pushed 21 GB out of the page cache). After a reset the 4 chips passed `ds41-bm-check --only ping`.
 - Expert-sized fetches at the start, middle, end and across the 4 GiB IOVA multiple: 27.0-27.8 GB/s over 4 chips.
 - So the cold set fits as 4 pins, and one pass over it takes the 2.85 s that D3-5a assumed for P3.
+
+### D3-5b: design of the prefill image (desk, 2026-12-16)
+
+**What it does.** The prompt's positions 0 .. N-2 run through the prefill image in chunks of C tokens (C = 2,048 first; the host
+cuts longer prompts). The prefill writes the decode image's own caches in DRAM: the window ring, the compressed rows, the index
+keys, the compressor's partial state and the mHC state of position N-2. Then the chips switch to the decode image (Qwen's switch
+stub, `switch_image`: DRAM stays), which runs position N-1 with the head and goes on decoding. Gate D3b compares those caches after
+prefill with the caches after the same N-1 positions fed through decode. Prompts shorter than a measured threshold keep the decode
+path (D3-5a: below about 100-350 tokens the CPU lane is cheaper than a pass over the cold codes).
+
+**Images.** `brisc_ds41_pf` (BRISC) and `trisc_ds41` built three times (TRISC 0 / 1 / 2), new sources on the shape-generic prefill
+headers: `qwen38_pf_noc.h` (barrier, multicast, ERISC all-gather / reduce-scatter by bytes), the SFPU vector primitives and the
+hardware transpose (`qwen38_pf_vec.h`, `qwen38_pf_sfpu.h`), and the MoE task planner's logic (`qwen38_pf_moe_rtr.h`, E and K at
+runtime). Qwen's L1 map: BRISC code up to 160 KB, a 1,216 KB arena shared by TRISC data and BRISC scratch, TRISC code from 0x170000.
+The Qwen images stay byte-identical.
+
+**Weights: no copies.** DRAM holds 31 GiB a chip; decode uses 30,152 MiB at max_ctx 4,096, which leaves about 1.6 GB a chip, not
+the 2 GB a tile-layout copy of the dense weights would take. The prefill reads the decode layouts. A BFP8 qstrip is 16 matrix rows
+times K, stored as K/16 faces of 16 x 16 with one exponent per face row (`pack_bfp8_qstrip`): the FPU's face format, which is how
+decode's matvec and Qwen's prefill MoE kernel (`trisc_moe.h`) read strips. BFP4 expert strips and BF16 rows (the router) likewise.
+
+**The primitive: a strip matmul** (TRISC 0 unpacks, 1 multiplies, 2 packs; BRISC streams strips). Y[M, 16 S] = X[M, K] W^T: X is
+the chunk's activations as faces (hardware transpose), W is streamed one strip at a time from its DRAM channel and reused for every
+token of an M-block (up to 128 tokens in L1 next to the double-buffered strips). Strips are split over the 120 cores; M-blocks are
+passes. Formats as decode: BFP8 at HiFi2, BFP4 at LoFi, BF16 at HiFi2; F32 accumulation. A matrix's strips are read once per
+M-block: for wq_a's 7 MB a chip and C = 2,048 in blocks of 128, 112 MB of DRAM reads, about 0.25 ms at 450 GB/s.
+
+**Per op, a chunk of C tokens (TP4 as decode, plus a sequence split where the work is per token):**
+- Embedding and Engram rows: the host dequantizes the C embedding rows (Q5_K) and gathers and dequantizes the Engram rows (D2-d),
+  and writes them to DRAM.
+- mHC by sequence: chip c owns tokens [c C/4, (c + 1) C/4) and their 4 x 5,120 F32 states (20 KB a token). hc_fn (24 x 20,480) is
+  a 2-strip matmul over the owned tokens; RMS, Sinkhorn x 20, pre / post / comb are per token, spread over the cores. The collapsed,
+  normalized h of every token is all-gathered (BF16, 10 KB a token) because each chip computes its quarter of every projection.
+- Attention: wq_a, wkv, wq_b, wo_a (2 of 8 groups a chip) and wo_b as strip matmuls; norms, RoPE / YaRN and the compressor per
+  token. The chunk's latents and the earlier positions' window give each query its 128-position window; compressed layers add their
+  rows. The indexer scores every compressed row per query (32 heads x 128, a matmul) and keeps the top 512 (radix select per query);
+  attention over window plus rows uses a mask of the selected rows, with the sink in the softmax. Dense over the rows with a mask
+  costs O(C x rows): fine for gate D3b's prompts (up to 2,119 tokens); a row gather per block of queries comes later for long
+  prompts. Outputs of the K-split projections (wo_b, down) are reduce-scattered to the token's owner chip.
+- MoE: the router (BF16, replicated) on the owned tokens; routing per token (sqrt(softplus) + bias, top-6, x1.5); the picks are
+  all-gathered and grouped per expert (the planner). Resident experts: strip matmuls per expert on its token group (gate / up: the
+  chip's 36 strips; down: K-split, as decode), SwiGLU with the clamp, weighted. The shared expert as dense.
+- Cold experts (P3, owner 2026-12-16): the layer's cold codes come from the pinned arena (one pin a chip, 20,405,168,640 B) and
+  are decoded by the Tensix cores (`ds41_iqdec.h`, bit-exact with ggml) into BFP8 qstrips in L1, which the same strip matmul uses.
+  A chip holds gate and up rows [576 c, 576 (c + 1)) and down rows [1,280 c, 1,280 (c + 1)) of every cold expert: exact quarters,
+  because the down matrix's K of 2,304 is 9 IQ blocks of 256 and does not split in 4. So the cold picks' SwiGLU outputs (2,304
+  values, BF16) are all-gathered before down: 4.6 KB a pick, about 1.5 GB in all for a 4K prompt.
+- Engram (layers 1 and 14): wkv as a strip matmul, the gates per token.
+- No head in prefill: the decode image runs position N-1.
+
+**DRAM per chip** (in the 1.6 GB): states 20 KB, h 10 KB, attention scratch about 20 KB, MoE about 10 KB, Engram rows 24 KB a token:
+about 85 KB a token, 175 MB at C = 2,048. Larger max_ctx costs the caches (replicated): the window ring is fixed; compressed rows
+and index keys grow with the context.
+
+**Steps** (each a test op in a test image with a host proxy, bit-exact where the order of sums is fixed, then a queue):
+- 5b-1: the image skeleton (`brisc_ds41_pf`, `trisc_ds41`, switch to and from the decode image) and the strip matmul at
+  DeepSeek's shapes (K 5,120 / 2,304 / 20,480; BFP8, BFP4, BF16).
+- 5b-2: mHC by sequence and the all-gather of h.
+- 5b-3: attention prefill: window, compressor, index keys, indexer and compressed rows, written in the decode layouts.
+- 5b-4: MoE prefill with the resident and shared experts.
+- 5b-5: the cold experts: pulls from the pinned arena, Tensix decode into qstrips, the SwiGLU all-gather, down.
+- 5b-6: the Engram; the chunk loop; the handoff to decode.
+- 5b-7: the engine (prefill, then decode) and gate D3b: the caches against the decode path's (rel err reported), 13 streams
+  hard ≤ 15, GSM8K-10 ≥ 9, two runs bit-identical; TTFT at 1K / 4K / 32K reported.
