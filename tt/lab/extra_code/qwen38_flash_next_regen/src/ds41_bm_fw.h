@@ -17,6 +17,7 @@
 #define TT_DS41_OP_ATTN_WIN_TEST 0x43u                // one attention sub-block from the normed input to its output (D3-3 c, d)
 #define TT_DS41_OP_MOE_TEST 0x44u                     // one MoE sub-block from the normed input to its output (D3-3 e)
 #define TT_DS41_OP_TAIL_TEST 0x45u                    // the Engram add (arg1 0) or the final collapse + head + argmax (arg1 1) (D3-3 f, g)
+#define TT_DS41_OP_PF_MM_TEST 0x46u                   // the prefill strip matmul over m tokens, 32 a pass (D3-5b-1)
 #define TT_DS41_OP_FORWARD 0x50u                      // one token through the model (D3-4): arg0 the global desc, arg1 the position
 
 // Helpers' private map (never multicast; leads keep batch_mtp's lead map).

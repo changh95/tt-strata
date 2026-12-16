@@ -1,4 +1,4 @@
-// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|mhc|attn|moe|tail]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
+// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|pfmm|mhc|attn|moe|tail]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
 // on the chips, each op against its host proxy (docs/tt/deepseek-lab.md "D3-0", D3-3). The image is booted with batch_mtp's runtime
 // (Qwen38BmRuntime: same config, command block and status); qwen38_proxy.h is the bit-exact model of the Tensix MVMUL.
 //   mvmul (D3-3 a): DeepSeek's matvec shapes through the 160 KB staging slots: K 512 (indexer wk), 1280 (wq_b, indexer wq_b),
@@ -220,6 +220,139 @@ bool check_mvmul(q38bm_rt::Qwen38BmRuntime &rt) {
         all_ok = all_ok && ok;
         std::printf("  [ds41-mvmul %-27s] %s  R=%u  strip=%6u B  lat=%8.2f us  eff_bw=%6.1f GB/s/chip  bit_diffs=%u%s\n", tc.name,
                     ok ? "PASS" : "FAIL", tc.rows, raw_sb, us, bw, bit_diffs, do_verify ? "" : " (timing only)");
+    }
+    return all_ok;
+}
+
+// D3-5b-1: the prefill strip matmul (ds41_pf_mm) over m tokens, 32 a pass, against proxy_mvmul_strip per strip and 8-row group.
+struct PfCase {
+    const char *name;
+    uint32_t k;
+    uint32_t strips;
+    uint32_t wfmt;
+    uint32_t m;
+    bool verify;
+};
+
+bool check_pfmm(q38bm_rt::Qwen38BmRuntime &rt) {
+    const std::vector<PfCase> cases = {
+        {"pf-BFP8-5120 wq_a m96", 5120u, 24u, TT_Q38_WFMT_BFP8, 96u, true},
+        {"pf-BFP8-5120 m33", 5120u, 16u, TT_Q38_WFMT_BFP8, 33u, true},
+        {"pf-BFP4-5120 w1 m200", 5120u, 36u, TT_Q38_WFMT_BFP4, 200u, true},
+        {"pf-BFP4-576 down m64", 576u, 320u, TT_Q38_WFMT_BFP4, 64u, true},
+        {"pf-BF16-5120 router m64", 5120u, 24u, TT_Q38_WFMT_BF16, 64u, true},
+        {"pf-BFP8-8192 wo_b m40", 8192u, 16u, TT_Q38_WFMT_BFP8, 40u, true},
+        {"pf-BFP8-2304 sh_down m7", 2304u, 16u, TT_Q38_WFMT_BFP8, 7u, true},
+        {"pf-bw-BFP8-5120x448 m256", 5120u, 448u, TT_Q38_WFMT_BFP8, 256u, false},
+        {"pf-bw-BFP4-5120x448 m256", 5120u, 448u, TT_Q38_WFMT_BFP4, 256u, false},
+    };
+    Lcg rng;
+    bool all_ok = true;
+    for (const auto &tc : cases) {
+        const uint32_t raw_sb = raw_strip_bytes(tc.wfmt, tc.k);
+        const uint32_t sb = q38bm_rt::align64(raw_sb);
+        const uint32_t per_ch = (tc.strips + 7u) / 8u;
+        const uint32_t k_tiles = tc.k / 16u;
+        const uint32_t m_pad = (tc.m + 31u) & ~31u, n_pass = m_pad / 32u;
+        const uint32_t w_dram = rt.alloc_dram_all_ch(per_ch * sb);
+        const uint32_t x_dram = rt.alloc_dram_ch0(n_pass * tc.k * 64u);
+        const uint32_t y_dram = rt.alloc_dram_all_ch(per_ch * m_pad * 64u);
+        std::vector<uint16_t> x_rowmajor(size_t(tc.m) * tc.k);
+        for (uint16_t &v : x_rowmajor) {
+            v = q38_f32_to_bf16(rng.next_f32());
+        }
+        std::vector<uint16_t> x_dev(size_t(n_pass) * tc.k * 32u, 0u);   // pass p: [4][k_tiles][8][16]
+        for (uint32_t t = 0u; t < tc.m; ++t) {
+            const uint32_t p = t / 32u, r = t % 32u, g = r >> 3, lr = r & 7u;
+            for (uint32_t kt = 0u; kt < k_tiles; ++kt) {
+                std::memcpy(x_dev.data() + size_t(p) * tc.k * 32u + ((size_t(g) * k_tiles + kt) * 8u + lr) * 16u,
+                            x_rowmajor.data() + size_t(t) * tc.k + kt * 16u, 32u);
+            }
+        }
+        std::vector<uint8_t> packed_all(size_t(tc.strips) * raw_sb, 0u);
+        if (tc.verify) {
+            std::vector<float> rows_f32(16u * tc.k);
+            std::vector<uint16_t> rows_bf16(16u * tc.k);
+            for (uint32_t s = 0u; s < tc.strips; ++s) {
+                for (size_t i = 0; i < rows_f32.size(); ++i) {
+                    rows_f32[i] = rng.next_f32();
+                    rows_bf16[i] = q38_f32_to_bf16(rows_f32[i]);
+                }
+                if (tc.wfmt == TT_Q38_WFMT_BFP4) {
+                    pack_bfp4_strip(rows_f32.data(), tc.k, packed_all.data() + size_t(s) * raw_sb);
+                } else if (tc.wfmt == TT_Q38_WFMT_BFP8) {
+                    pack_bfp8_qstrip(rows_f32.data(), tc.k, packed_all.data() + size_t(s) * raw_sb);
+                } else {
+                    pack_bf16_tensix_rows(rows_bf16.data(), tc.k, packed_all.data() + size_t(s) * raw_sb);
+                }
+            }
+        } else {
+            for (size_t i = 0; i < packed_all.size(); i += 4u) {
+                packed_all[i] = 0x7Fu;
+            }
+        }
+        std::vector<uint8_t> ch_buf(size_t(per_ch) * sb, 0u);
+        for (uint32_t ch = 0u; ch < 8u; ++ch) {
+            std::fill(ch_buf.begin(), ch_buf.end(), 0u);
+            for (uint32_t q = 0u; q < per_ch; ++q) {
+                const uint32_t s = q * 8u + ch;
+                if (s < tc.strips) {
+                    std::memcpy(ch_buf.data() + size_t(q) * sb, packed_all.data() + size_t(s) * raw_sb, raw_sb);
+                }
+            }
+            for (size_t c = 0; c < rt.num_chips(); ++c) {
+                rt.session().write_dram(c, ch, w_dram, ch_buf.data(), ch_buf.size());
+            }
+        }
+        for (size_t c = 0; c < rt.num_chips(); ++c) {
+            rt.session().write_dram(c, 0u, x_dram, x_dev.data(), x_dev.size() * sizeof(uint16_t));
+        }
+        BmCmd cmd{};
+        cmd.op = TT_DS41_OP_PF_MM_TEST;
+        cmd.rows = tc.m;
+        cmd.arg0 = w_dram;
+        cmd.arg1 = tc.k;
+        cmd.arg2 = tc.strips;
+        cmd.arg3 = tc.wfmt;
+        cmd.arg4 = sb;
+        cmd.layer_start = x_dram;
+        cmd.layer_end = y_dram;
+        std::vector<BmStatus> st;
+        rt.run_cmd(cmd, st, 60.0);
+        uint32_t max_cyc = 0u, errs = 0u;
+        for (size_t c = 0; c < rt.num_chips(); ++c) {
+            max_cyc = std::max(max_cyc, st[c].total_cycles);
+            errs += st[c].bench_errors;
+        }
+        const double us = double(max_cyc) / 1350.0;
+        const double tmac = double(tc.strips) * 16.0 * tc.k * tc.m / (us * 1e6);
+        const double bw = double(n_pass) * tc.strips * sb / (us * 1e3);
+        uint64_t bit_diffs = 0u;
+        if (tc.verify) {
+            std::vector<float> ref(size_t(tc.strips) * tc.m * 16u);
+            float ref_g[8u * 16u]{};
+            for (uint32_t s = 0u; s < tc.strips; ++s) {
+                for (uint32_t g0 = 0u; g0 < tc.m; g0 += 8u) {
+                    const uint32_t ar = std::min(8u, tc.m - g0);
+                    q38proxy::proxy_mvmul_strip(packed_all.data() + size_t(s) * raw_sb, tc.k, tc.wfmt, x_rowmajor.data() + size_t(g0) * tc.k,
+                                                ar, ref_g, tc.wfmt == TT_Q38_WFMT_BFP4);
+                    std::memcpy(ref.data() + (size_t(s) * tc.m + g0) * 16u, ref_g, size_t(ar) * 64u);
+                }
+            }
+            std::vector<float> got(size_t(tc.m) * 16u);
+            for (size_t c = 0; c < rt.num_chips(); ++c) {
+                for (uint32_t s = 0u; s < tc.strips; ++s) {
+                    rt.session().read_dram(c, s & 7u, y_dram + (s >> 3) * m_pad * 64u, got.data(), got.size() * sizeof(float));
+                    for (size_t i = 0; i < got.size(); ++i) {
+                        bit_diffs += std::bit_cast<uint32_t>(got[i]) != std::bit_cast<uint32_t>(ref[size_t(s) * tc.m * 16u + i]);
+                    }
+                }
+            }
+        }
+        const bool ok = bit_diffs == 0u && errs == 0u;
+        all_ok = all_ok && ok;
+        std::printf("  [ds41-pfmm %-26s] %s  m=%3u  %3u passes  lat=%9.2f us  %6.2f TMAC/s/chip  weights %6.1f GB/s/chip  bit_diffs=%llu%s\n",
+                    tc.name, ok ? "PASS" : "FAIL", tc.m, n_pass, us, tmac, bw, (unsigned long long)bit_diffs, tc.verify ? "" : " (timing only)");
     }
     return all_ok;
 }
@@ -1433,6 +1566,9 @@ bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t n
     }
     if (want("mhc")) {
         ok &= check_mhc(rt);
+    }
+    if (want("pfmm")) {
+        ok &= check_pfmm(rt);
     }
     if (want("attn")) {
         ok &= check_attn(rt);

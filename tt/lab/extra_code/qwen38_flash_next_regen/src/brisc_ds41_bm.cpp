@@ -84,6 +84,22 @@ using namespace q38bm;
 #include "ds41_moe.h"
 #include "ds41_tail.h"
 #include "ds41_forward.h"
+#include "ds41_pf.h"
+
+#if defined(TT_DS41_TEST)
+// D3-5b-1: ds41_pf_mm on a test matrix: arg0 W's DRAM base, arg1 K, arg2 strips, arg3 format, arg4 strip bytes in DRAM, layer_start
+// X's DRAM base (channel 0, passes of [4][K/16][8][16] BF16), layer_end Y's DRAM base (strip-major), rows = the tokens m.
+// total_cycles = the whole call on the root; bench_errors = 1 if ds41_pf_mm refused the shapes.
+[[gnu::noinline, gnu::optimize("Os")]] static void run_ds41_pf_mm_test(const BmCmd &cmd, volatile BmStatus &st) {
+    const Ds41PfMm a{cmd.arg0, cmd.arg1, cmd.arg2, cmd.arg3, cmd.arg4, cmd.layer_start, cmd.rows, cmd.layer_end};
+    const uint32_t t0 = wall_clock_lo();
+    const bool ok = ds41_pf_mm(a);
+    if (g_cfg.core_idx == 0u) {
+        st.total_cycles = wall_clock_lo() - t0;
+        st.bench_errors = ok ? 0u : 1u;
+    }
+}
+#endif
 
 #if defined(TT_DS41_TEST)
 // D3-3 (a): helper h reads strips h, h + nh, ... (strip s on DRAM channel s & 7 at (s >> 3) * sb) through the two 160 KB staging slots
@@ -372,6 +388,9 @@ using namespace q38bm;
     }
     else if (cmd.op == TT_DS41_OP_TAIL_TEST) {
         run_ds41_tail_test(cmd, st);
+    }
+    else if (cmd.op == TT_DS41_OP_PF_MM_TEST) {
+        run_ds41_pf_mm_test(cmd, st);
     }
 #endif
     if (g_trace_on) {
