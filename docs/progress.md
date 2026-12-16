@@ -1319,3 +1319,5 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
 - **D3-5b-3a PASS (queue334, d30bd642):** attention's KV step over a chunk: the caches (ring, compressed rows, index keys,
   compressor state) equal decode's byte for byte for all four layer kinds. queue332/333 hung until every chip ran the same rounds
   before the gather.
+- **D3-5b-3e PASS (queue338) and D3-5b-4 PASS (queue339):** attention over a chunk end to end (y within 9.0e-3 rel L2 of decode's)
+  and MoE over a chunk (y bit-exact with decode for resident and shared experts).

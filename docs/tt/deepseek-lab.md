@@ -1410,3 +1410,26 @@ prefill over the same tokens in chunks of 48 + 37.
 
 `--only pfmhc` (regression, with the post's new mode) still bit-exact. Attention over a chunk is complete except the indexer's
 selection for queries with more than 512 compressed rows (part c).
+
+### D3-5b-4: MoE over a chunk (queue339, 2026-12-16) — PASS
+
+`ds41_pf_moe` (`src/ds41_pf.h`, 190e1ef9), decode's arithmetic per token:
+- the router (BF16, the same on every chip) and the shared expert's w1 / w3 as `ds41_pf_mm`;
+- per token on the helpers (groups of 8 tokens, their rows read from the normed input's layout): `ds41_route`, each resident
+  pick's 72 w1 / w3 strips (BFP4, R = 1, double-buffered), SwiGLU x weight, the shared expert's SwiGLU -> [7][576] BF16;
+- those gathered across the chips; per token each of the chip's 80 down strips summed over the resident picks (ascending id), then
+  the shared expert, in F32, as decode; y gathered (strip-major, as attention's).
+
+`ds41-bm-check --only pfmoe`: decode's MoE op over 85 tokens (8 resident experts, one non-resident near the top so that 29 tokens
+miss), then the prefill over the same tokens: **y bit for bit equal on all 4 chips** (0 differences). 22.7 ms for 85 tokens, but
+85 tokens make only 11 groups of 8, so 11 of 112 helpers worked; at 2,048 tokens it is about 50 ms a layer. MISS picks contribute
+nothing here; the cold experts are part 5.
+
+**Where a 2,048-token chunk stands (estimates from the measured parts):**
+
+| part | per chunk |
+| --- | --- |
+| mHC (scalar partials, 93.5 us a token a sub-block) | about 15 s: the next speed item |
+| cold experts (part 5: pull + Tensix decode of 2.1 G values a chip a layer) | about 13 s |
+| MoE (resident + shared) | about 2 s |
+| attention | about 1-2 s |
