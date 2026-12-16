@@ -1123,6 +1123,13 @@ The gate's other part, hard ≤ 15 against ds_ref with the device's weights, is 
   1,021 exact. That is what the device's weight formats (BFP8 dense, BFP4 resident experts) cost on top of the activation
   precision.
 
+- Reported, ds_ref's own runs with the device's weights (`<data>/handoff/2026-12-15/d3-ref.sh`, `<data>/ref/ds/d3ref/`): its greedy
+  streams judged by itself, 1,056 / 1,056 exact (the judge is deterministic); judged by the pack's own values, 19 hard (the
+  device's streams: 21).
+- Token by token, 5 of the 13 device streams equal ds_ref's (code, json, list, refactor, sky). The other 8 leave ds_ref's stream
+  exactly where the judge found a near tie or a hard token (chat 11, math 16, prose 1, multilingual 22, fact 31, summary 43,
+  document 64, story 65).
+
 **Gate D3a (owner-approved: hard ≤ 15, GSM8K-10 ≥ 9, repeat runs bit-identical): PASS** — 6 hard, 10 / 10, bit-identical.
 
 ### D3-5a: the cold experts in prefill (desk, from measured rates, 2026-12-16)
