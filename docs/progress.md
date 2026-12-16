@@ -1357,3 +1357,17 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
   shell, run-config `arch: deepseek41`, tokenizer dir, host sampling on the read-back logits, records replay), context up to
   131,072 for one user (the 16,384-row score cap and layer 20's candidate-block filter). Multi-user comes later as batched R = 4
   decode (D4b); prefix cache and tiers are D4c; speed is D5. Plan: `<data>/handoff/2026-12-17/ds-d4a-plan.md`.
+- **Upstream check (2026-12-17):**
+  - Strata main is at 0.2.33 (4f07a6b1, 2026-12-16), 5,607 commits past our pin.
+  - **Upstream removed DeepSeek V4.1-Flash on 2026-11-11** ("DeepSeek out (1/7)-(7/7)"): its server stops on a deepseek41 config
+    before the engine starts (`terminal/strata_control/retired.py`). 0.2.13, our pin, is the last Strata that sets up and serves
+    DeepSeek; its 0.1.59 DeepSeek engines stay frozen on the 0.2.13 release. No reason is given in the commits, docs or release
+    notes.
+  - deepseek-ai published **DeepSeek-V4.1-Flash-1214** (created 2026-12-12, sha 1589ebaa). Its `config.json`,
+    `inference/model.py`, `engram.py`, `kernel.py` and tokenizer files are byte-identical to 1017's; only the weights changed (the
+    model card: Terminal-Bench 4.1 39.2 -> 61.1, parallel tool calls). The chat template differs in tool results and content
+    blocks; the server renders it.
+  - ISTA-DASLab has no 1214 GSQ-RCO pack yet. unsloth's 1214 GGUF sets are 250 GB (UD-IQ1_M) to 395 GB (UD-IQ3_XXS), too big for
+    the 81.6 GB cold-pin design built on the 138 GB 2.00 set. Files read: `<data>/downloads/ds1214-peek/`.
+- **Owner (2026-12-17):** keep the Strata pin at 0.2.13 (the new versions are a reference only); D4a runs on 1017's 2.00 set, and
+  DeepSeek moves to 1214 once ISTA-DASLab publishes a 1214 GSQ-RCO pack (same architecture: convert, then re-run the D3 gates).
