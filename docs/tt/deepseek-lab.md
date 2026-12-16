@@ -1612,3 +1612,17 @@ N-1 and the new tokens go through decode with the CPU lane on, at max_ctx 4,096.
   - the first 4 tokens are the same.
   - Like 'fact' (D3-5b-5b), this looks like a routing pick flip, not a drift. No reference dump exists at this position to say
     which path is nearer ds_ref.
+
+### D3b: gate, the judge (2026-12-16) — **D3b PASS**
+
+`handoff/2026-12-16/d3b-judge.sh` (CPU, behind cpu.sh, from the fa4167a7 export): ds_ref `--act-quant off --weights device
+--resident plan-5869` logits on run a's streams, then `ds_compare check` (0.25 nat).
+
+| judged | compared | exact | near | hard | first hard |
+| --- | --- | --- | --- | --- | --- |
+| D3b: prefill + decode (queue350 run a) | 1,053 | 1,034 | 12 | **7** | list 22, multilingual 22, prose 1, summary 57 |
+| D3a: prompt through decode (queue328 run a) | 1,052 | 1,036 | 10 | 6 | document 64, fact 31, multilingual 22, prose 1, story 65 |
+
+- **Gate D3b PASS:** hard 7 ≤ 15, GSM8K-10 10 / 10, two runs bit-identical (queue350).
+- The prefill path lands as close to the judge as the decode path. Where the two paths' streams part (fact, story, document, math),
+  the judge calls the prefill's tokens exact or near.
