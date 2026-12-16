@@ -51,5 +51,8 @@
     experts decoded on the helpers from the pinned arenas, the indexer's selection past 512 rows): 7 hard / 1,053, GSM8K-10 10/10,
     bit-identical. Prefill is slow (13.5 s at ~20 tokens, 180-198 s at 2,119; cold-expert decode and scalar indexer dominate).
     Lessons: systemd-oomd kills the session scope on host-RAM pressure (queues run in their own `systemd-run --user --scope`);
-    drop page cache after big loads. Next: TTFT 1K/4K/32K (reported), then D4 (serving) plan.
+    drop page cache after big loads. TTFT 1K 43 s / 4K 146 s / 32K 2,305 s (reported).
+  - **Owner (2026-12-17):** D4a next (one-user serving through the 0.2.13 server, context to 131K); D4b batched R = 4; D4c
+    prefix/tiers; D5 speed. Upstream Strata removed DeepSeek after 0.2.13 (our pin, kept on purpose; 0.2.33 = reference only).
+    DeepSeek-V4.1-Flash-1214 has 1017's architecture; switch once ISTA-DASLab publishes a 1214 GSQ-RCO pack.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".
