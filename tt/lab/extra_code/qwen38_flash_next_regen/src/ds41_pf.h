@@ -707,7 +707,9 @@ static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
                     }
                 }
                 noc_wait_id(NOC0_BASE, ID_SYNC);
-                const uint32_t kt = (nk + 15u) / 16u;                      // key tiles of the chunk
+                // key tiles of the chunk, at least 4: the HiFi2 matvec's 1-tile path alone (K = 16 keys) gave garbage (queue335,
+                // ratio-2 blocks of 16 rows); the padding keys are zeroed latents with P = 0
+                const uint32_t kt = ((nk + 15u) / 16u < 4u) ? 4u : (nk + 15u) / 16u;
                 // scores^T, 32 keys at a time
                 wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
                 mvmul_setup(TT_Q38_WFMT_BF16, TT_DS41_HEAD_DIM / 16u, TT_DS41_L1_PF_KX_ADDR, true, false);
