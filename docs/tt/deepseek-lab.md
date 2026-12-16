@@ -1626,3 +1626,5 @@ N-1 and the new tokens go through decode with the CPU lane on, at max_ctx 4,096.
 - **Gate D3b PASS:** hard 7 ≤ 15, GSM8K-10 10 / 10, two runs bit-identical (queue350).
 - The prefill path lands as close to the judge as the decode path. Where the two paths' streams part (fact, story, document, math),
   the judge calls the prefill's tokens exact or near.
+- Reported: the same streams judged by the pack's own values (ds_ref `--act-quant off`): 18 hard of 1,053 (D3a's: 21), first hard
+  document 78, fact 31, list 6, prose 1, refactor 27, sky 12, story 14.
