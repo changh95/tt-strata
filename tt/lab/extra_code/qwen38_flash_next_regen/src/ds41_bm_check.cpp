@@ -1445,6 +1445,7 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
             prefill_state(rt, *s, 0u, 0u, rng);
         }
         std::vector<uint16_t> heads_ref(size_t(N) * kNC * TT_DS41_HEADS_CHIP * kHD), heads_pf(heads_ref.size());
+        std::vector<float> y_ref(size_t(N) * kD), y_pf(size_t(N) * kD);
         // decode, token by token
         std::vector<uint32_t> misc;
         for (uint32_t pos = 0; pos < N; ++pos) {
@@ -1460,6 +1461,7 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
             for (size_t c = 0; c < kNC; ++c)
                 rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, heads_ref.data() + (size_t(pos) * kNC + c) * TT_DS41_HEADS_CHIP * kHD,
                                           size_t(TT_DS41_HEADS_CHIP) * kHD * 2u);
+            rt.session().read_root_l1(0u, TT_BM_L1_SUB_BUF_ADDR, y_ref.data() + size_t(pos) * kD, kD * 4u);
         }
         // prefill, two chunks
         double pf_us = 0.0;
@@ -1475,7 +1477,9 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
                     std::memcpy(xn.data() + size_t(pp) * kD * 32u + ((size_t(g) * (kD / 16u) + kt) * 8u + lr) * 16u, xs[p0 + t].data() + kt * 16u, 32u);
             }
             const uint32_t dQy = rt.alloc_dram_all_ch(64u * m_pad * 64u), dWoa = rt.alloc_dram_ch0(2u * n_pass * 262144u);
-            const uint32_t pd[16] = {p0, n, dXn, dAg, dXq, dLat, dIxw, dPlain, dYarn, dQy, dWoa, 0, 0, 0, 0, 0};
+            const uint32_t dOa = rt.alloc_dram_all_ch(4u * 16u * m_pad * 64u), dWobx = rt.alloc_dram_ch0(n_pass * 8192u * 64u);
+            const uint32_t dYag = rt.alloc_dram_all_ch(4u * 10u * m_pad * 64u);
+            const uint32_t pd[16] = {p0, n, dXn, dAg, dXq, dLat, dIxw, dPlain, dYarn, dQy, dWoa, dOa, dWobx, dYag, 0, 0};
             misc_for(sb, p0, kd.flags, kd.ratio, misc);
             write_misc(misc);
             for (size_t c = 0; c < kNC; ++c) {
@@ -1506,6 +1510,12 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
             uint32_t mc = 0u;
             for (size_t c = 0; c < kNC; ++c) mc = std::max(mc, sts[c].total_cycles);
             pf_us += mc / 1350.0;
+            for (uint32_t t = 0; t < n; ++t)                                    // y (chip 0): global strip g = dims 16 g ..
+                for (uint32_t g = 0; g < kD / 16u; ++g) {
+                    const uint32_t cc = g / 80u, sl = g % 80u;
+                    rt.session().read_dram(0u, sl & 7u, dYag + cc * (10u * m_pad * 64u) + (sl >> 3) * m_pad * 64u + t * 64u,
+                                           y_pf.data() + size_t(p0 + t) * kD + g * 16u, 64u);
+                }
             for (size_t c = 0; c < kNC; ++c) {                                // wo_a's inputs -> [token][chip][16 heads][512]
                 std::vector<uint16_t> wx(size_t(2) * n_pass * 131072u);
                 rt.session().read_dram(c, 0u, dWoa, wx.data(), wx.size() * 2u);
@@ -1536,10 +1546,22 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
                     ++cnt;
                     if (e > worst) { worst = e; worst_t = t; }
                 }
-        const bool ok = worst < 2e-2 && std::isfinite(worst);
+        double yw = 0.0, ys = 0.0;
+        for (uint32_t t = 0; t < N; ++t) {
+            double num = 0.0, den = 0.0;
+            for (uint32_t d = 0; d < kD; ++d) {
+                const double a1 = y_pf[size_t(t) * kD + d], b1 = y_ref[size_t(t) * kD + d];
+                num += (a1 - b1) * (a1 - b1);
+                den += b1 * b1;
+            }
+            const double e = std::sqrt(num / std::max(den, 1e-30));
+            ys += e;
+            yw = std::max(yw, e);
+        }
+        const bool ok = worst < 2e-2 && std::isfinite(worst) && yw < 2e-2 && std::isfinite(yw);
         all_ok = all_ok && ok;
-        std::printf("  [ds41-pfattn %-24s %u tokens in chunks 48 + 37] %s  heads vs decode: rel L2 mean %.2e max %.2e (token %u)  prefill %.1f us\n",
-                    kd.name, N, ok ? "PASS" : "FAIL", sum / cnt, worst, worst_t, pf_us);
+        std::printf("  [ds41-pfattn %-24s %u tokens in chunks 48 + 37] %s  heads vs decode: rel L2 mean %.2e max %.2e (token %u); y: mean %.2e max %.2e  prefill %.1f us\n",
+                    kd.name, N, ok ? "PASS" : "FAIL", sum / cnt, worst, worst_t, ys / N, yw, pf_us);
     }
     return all_ok;
 }

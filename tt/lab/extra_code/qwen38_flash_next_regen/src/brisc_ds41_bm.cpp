@@ -145,9 +145,14 @@ using namespace q38bm;
     ds41_pf_attn_kv(a, p);
     const uint32_t t1 = wall_clock_lo();
     ds41_pf_attn_core(a, p, Ds41PfAttnCore{p.qy_dram, p.woa_x_dram});
+    const uint32_t t2 = wall_clock_lo();
+    if (p.y_ag_dram != 0u) {
+        ds41_pf_attn_out(a, p, Ds41PfAttnOut{p.woa_x_dram, p.oa_ag_dram, p.wob_x_dram, p.y_ag_dram});
+    }
     if (g_cfg.core_idx == 0u) {
         st.total_cycles = wall_clock_lo() - t0;
         st.stage_cycles[0] = t1 - t0;
+        st.stage_cycles[1] = t2 - t1;
     }
 }
 #endif

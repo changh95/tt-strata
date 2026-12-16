@@ -131,6 +131,7 @@ struct Ds41PfMm {
 //   XN:  the normed input in ds41_pf_mm's X layout (K = 5,120) at xn_dram (channel 0)
 //   Y:   the sub-block's output [n][5120] F32 at y_dram (channel 0), for the post
 #define TT_DS41_PF_MHC_BLOCK 112u
+#define TT_DS41_DIM_STRIPS_CHIP (TT_DS41_DIM_CHIP / 16u)   // 80: y's strips a chip
 #define TT_DS41_L1_PF_MISC_ADDR (TT_DS41_L1_PF_X_ADDR + 0x0000u)    // every core: base[24], scale[3], eps, hc_eps (192 B)
 #define TT_DS41_L1_PF_PARTS_ADDR (TT_DS41_L1_PF_X_ADDR + 0x0400u)   // reducer: 80 owners' partials, 128 B each
 #define TT_DS41_L1_PF_H_ADDR (TT_DS41_L1_PF_X_ADDR + 0x3000u)       // owner: the block's states, 1 KB a token
@@ -157,6 +158,8 @@ struct Ds41PfMhc {
     uint32_t n, h_dram, pre_dram, par_dram, xn_dram, y_dram;
     float eps, hc_eps;
     uint32_t iters;
+    uint32_t y_shard, y_m_pad;              // y_shard != 0: y is strip-major and gathered (ds41_pf_attn_out): global strip g = chip
+                                            // g / 80's strip g % 80, on channel (g % 80) & 7 at y_dram + chip * y_shard + slot * m_pad * 64
 };
 
 // One round: the owners (or the reducers) finish, the root collects and releases; every core calls it.
@@ -265,14 +268,30 @@ static inline void ds41_pf_round(bool contributes, uint32_t n_contrib) {
             const uint32_t nb = (a.n - b0 < TT_DS41_PF_MHC_BLOCK) ? (a.n - b0) : TT_DS41_PF_MHC_BLOCK;
             noc_read_async(g_cfg.dram_coord[o & 7u], h_base + b0 * 1024u, TT_DS41_L1_PF_H_ADDR, nb * 1024u, ID_SYNC);
             noc_read_async(g_cfg.dram_coord[0], a.par_dram + b0 * 128u, TT_DS41_L1_PF_PAR_ADDR, nb * 128u, ID_SYNC);
-            for (uint32_t i = 0u; i < nb; ++i) {
-                noc_read_async(g_cfg.dram_coord[0], a.y_dram + (b0 + i) * (TT_DS41_DIM * 4u) + o * (TT_DS41_MHC_DIMS * 4u),
-                               TT_DS41_L1_PF_Y_ADDR + i * 256u, 256u, ID_SYNC);
+            if (a.y_shard == 0u) {
+                for (uint32_t i = 0u; i < nb; ++i) {
+                    noc_read_async(g_cfg.dram_coord[0], a.y_dram + (b0 + i) * (TT_DS41_DIM * 4u) + o * (TT_DS41_MHC_DIMS * 4u),
+                                   TT_DS41_L1_PF_Y_ADDR + i * 256u, 256u, ID_SYNC);
+                }
+            } else {
+                for (uint32_t q = 0u; q < 4u; ++q) {                     // the owner's 4 global strips, [4][nb][16]
+                    const uint32_t g = 4u * o + q, cc = g / TT_DS41_DIM_STRIPS_CHIP, s = g % TT_DS41_DIM_STRIPS_CHIP;
+                    noc_read_async(g_cfg.dram_coord[s & 7u], a.y_dram + cc * a.y_shard + (s >> 3) * a.y_m_pad * 64u + b0 * 64u,
+                                   TT_DS41_L1_PF_Y_ADDR + q * (TT_DS41_PF_MHC_BLOCK * 64u), nb * 64u, ID_SYNC);
+                }
             }
             noc_wait_id(NOC0_BASE, ID_SYNC);
             for (uint32_t i = 0u; i < nb; ++i) {
-                ds41_mhc_owner_post((float *)(TT_DS41_L1_PF_H_ADDR + i * 1024u), (const float *)(TT_DS41_L1_PF_Y_ADDR + i * 256u),
-                                    *(const Ds41MhcParams *)(TT_DS41_L1_PF_PAR_ADDR + i * 128u));
+                float ys[TT_DS41_MHC_DIMS];
+                const float *yp = (const float *)(TT_DS41_L1_PF_Y_ADDR + i * 256u);
+                if (a.y_shard != 0u) {
+                    const float *ysm = (const float *)TT_DS41_L1_PF_Y_ADDR;
+                    for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
+                        ys[d] = ysm[((d >> 4) * TT_DS41_PF_MHC_BLOCK + i) * 16u + (d & 15u)];
+                    }
+                    yp = ys;
+                }
+                ds41_mhc_owner_post((float *)(TT_DS41_L1_PF_H_ADDR + i * 1024u), yp, *(const Ds41MhcParams *)(TT_DS41_L1_PF_PAR_ADDR + i * 128u));
             }
             noc_write_async(g_cfg.dram_coord[o & 7u], h_base + b0 * 1024u, TT_DS41_L1_PF_H_ADDR, nb * 1024u, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
@@ -339,7 +358,8 @@ struct Ds41PfAttn {
     uint32_t rope_plain_dram, rope_yarn_dram;   // decode's tables: position p on channel p & 7 at + (p >> 3) * 256, [64] F32
     uint32_t qy_dram;                  // wq_b's output (ds41_pf_attn_core)
     uint32_t woa_x_dram;               // wo_a's inputs (ds41_pf_attn_core)
-    uint32_t pad[5];
+    uint32_t oa_ag_dram, wob_x_dram, y_ag_dram;   // ds41_pf_attn_out's buffers (0: not run by the test op)
+    uint32_t pad[2];
 };
 static_assert(sizeof(Ds41PfAttn) == 64u);
 
@@ -824,4 +844,83 @@ static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
     }
     ds41_pf_mark(0xC0000u);
     ds41_pf_round(helper, nh);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Attention over a chunk, part e (D3-5b-3e): wo_a (the chip's 2 groups: strips 0..63 on group 0's input, 64..127 on group 1's),
+// gathered; every token's 8,192 values (chip-major, decode's order) to BF16 in ds41_pf_mm's layout (K 8,192); wo_b (the chip's 80
+// strips), gathered: y is then on every chip, strip-major ([chip][80 strips], strip g = dims 16 g ..; ds41_pf_mhc_post's
+// strip-major mode reads it).
+struct Ds41PfAttnOut {
+    uint32_t woa_x_dram;               // ds41_pf_attn_core's output
+    uint32_t oa_ag_dram;               // wo_a's outputs gathered: every channel [chip][16 slots][m_pad][16] F32
+    uint32_t wob_x_dram;               // wo_b's input, ds41_pf_mm layout, K 8,192 (channel 0)
+    uint32_t y_ag_dram;                // wo_b's outputs gathered: every channel [chip][10 slots][m_pad][16] F32
+};
+#define TT_DS41_L1_PF_OAST_ADDR (TT_DS41_L1_PF_X_ADDR + 0x00000u)     // one 8-token group's [4][128][8][16] F32 (256 KB)
+#define TT_DS41_L1_PF_OBX_ADDR (TT_DS41_L1_PF_X_ADDR + 0x40000u)      // its [512][8][16] BF16 (128 KB)
+static_assert(TT_DS41_L1_PF_OBX_ADDR + 0x20000u <= TT_DS41_L1_PF_X_ADDR + TT_DS41_PF_X_BYTES);
+
+[[maybe_unused]] static void ds41_pf_attn_out(const Ds41AttnDesc &a, const Ds41PfAttn &p, const Ds41PfAttnOut &o) {
+    const bool helper = !g_cfg.is_lead;
+    const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
+    const uint32_t m_pad = (p.n + TT_DS41_PF_PASS - 1u) & ~(TT_DS41_PF_PASS - 1u), n_pass = m_pad / TT_DS41_PF_PASS;
+    const uint32_t sh_oa = 16u * m_pad * 64u, sh_ob = 10u * m_pad * 64u;
+    constexpr uint32_t kOa = TT_DS41_O_GROUPS_CHIP * TT_DS41_O_LORA / 16u;   // 128
+    constexpr uint32_t kGk = TT_DS41_HEADS_CHIP / TT_DS41_O_GROUPS_CHIP * TT_DS41_HEAD_DIM;   // 4,096
+    // wo_a
+    for (uint32_t g = 0u; g < TT_DS41_O_GROUPS_CHIP; ++g) {
+        ds41_pf_mm(Ds41PfMm{a.woa_dram + (g * (kOa / 2u) / 8u) * a.woa_sb, kGk, kOa / 2u, TT_Q38_WFMT_BFP8, a.woa_sb,
+                            o.woa_x_dram + g * n_pass * (kGk * 64u), p.n, o.oa_ag_dram + c * sh_oa, g * (kOa / 2u)});
+    }
+    ++g_round;
+    if (g_cfg.core_idx == 0u) {
+        ds41_pf_ag8(o.oa_ag_dram, sh_oa);
+        round_release(g_round);
+    } else {
+        wait_round(g_round);
+    }
+    // wo_b's input: groups of 8 tokens on the helpers
+    constexpr uint32_t kObK = TT_DS41_O_GROUPS * TT_DS41_O_LORA;           // 8,192
+    if (helper) {
+        float *st = (float *)TT_DS41_L1_PF_OAST_ADDR;                      // [chip][128 strips][8 tokens][16]
+        uint16_t *xb = (uint16_t *)TT_DS41_L1_PF_OBX_ADDR;                 // [512 kt][8][16]
+        for (uint32_t g8 = h; g8 * 8u < p.n; g8 += nh) {
+            const uint32_t t0 = g8 * 8u, gn = (p.n - t0 < 8u) ? (p.n - t0) : 8u;
+            uint32_t rd = 0u;
+            for (uint32_t cc = 0u; cc < TT_DS41_CHIPS; ++cc) {
+                for (uint32_t s = 0u; s < kOa; ++s) {
+                    if (++rd == 64u) {
+                        noc_wait_id(NOC0_BASE, ID_SYNC);
+                        rd = 1u;
+                    }
+                    noc_read_async(g_cfg.dram_coord[s & 7u], o.oa_ag_dram + cc * sh_oa + (s >> 3) * m_pad * 64u + t0 * 64u,
+                                   TT_DS41_L1_PF_OAST_ADDR + (cc * kOa + s) * 512u, gn * 64u, ID_SYNC);
+                }
+            }
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            for (uint32_t kt = 0u; kt < kObK / 16u; ++kt) {                // kt = chip * 128 + strip
+                for (uint32_t r = 0u; r < 8u; ++r) {
+                    for (uint32_t e = 0u; e < 16u; ++e) {
+                        xb[(kt * 8u + r) * 16u + e] = (r < gn) ? q38_f32_to_bf16(st[(kt * 8u + r) * 16u + e]) : uint16_t(0);
+                    }
+                }
+            }
+            const uint32_t pp = t0 / TT_DS41_PF_PASS, gg = (t0 % TT_DS41_PF_PASS) >> 3;
+            noc_write_async(g_cfg.dram_coord[0], o.wob_x_dram + pp * kObK * 64u + gg * (kObK / 16u) * 256u, TT_DS41_L1_PF_OBX_ADDR,
+                            (kObK / 16u) * 256u, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+        }
+    }
+    ds41_pf_round(helper, nh);
+    // wo_b, gathered
+    ds41_pf_mm(Ds41PfMm{a.wob_dram, kObK, TT_DS41_DIM_CHIP / 16u, TT_Q38_WFMT_BFP8, a.wob_sb, o.wob_x_dram, p.n,
+                        o.y_ag_dram + c * sh_ob, 0u});
+    ++g_round;
+    if (g_cfg.core_idx == 0u) {
+        ds41_pf_ag8(o.y_ag_dram, sh_ob);
+        round_release(g_round);
+    } else {
+        wait_round(g_round);
+    }
 }
