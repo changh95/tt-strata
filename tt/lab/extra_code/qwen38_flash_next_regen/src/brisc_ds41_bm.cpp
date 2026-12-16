@@ -145,6 +145,9 @@ using namespace q38bm;
     const uint32_t t0 = wall_clock_lo();
     ds41_pf_attn_kv(a, p);
     const uint32_t t1 = wall_clock_lo();
+    if (p.sel_dram != 0u) {
+        ds41_pf_attn_sel(a, p);
+    }
     ds41_pf_attn_core(a, p, Ds41PfAttnCore{p.qy_dram, p.woa_x_dram});
     const uint32_t t2 = wall_clock_lo();
     if (p.y_ag_dram != 0u) {

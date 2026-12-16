@@ -364,7 +364,8 @@ struct Ds41PfAttn {
     uint32_t qy_dram;                  // wq_b's output (ds41_pf_attn_core)
     uint32_t woa_x_dram;               // wo_a's inputs (ds41_pf_attn_core)
     uint32_t oa_ag_dram, wob_x_dram, y_ag_dram;   // ds41_pf_attn_out's buffers (0: not run by the test op)
-    uint32_t pad[2];
+    uint32_t sel_dram;                 // SEL: the index sources' selections (ds41_pf_attn_sel), gathered
+    uint32_t pad[1];
 };
 static_assert(sizeof(Ds41PfAttn) == 64u);
 
@@ -596,13 +597,169 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// The indexer over a chunk (D3-5b-3c). For an index source whose last query has more than 512 compressed rows, every query with
+// n = (pos + 1) / ratio > 512 gets decode's selection (ds41_attn_layer step 3b, the same arithmetic): ix_wq_b over the chunk
+// (ds41_pf_mm, the chip's 64 strips) into the QY buffer (wq_b runs after), gathered; then one task a group of 8 queries (group g on
+// chip g % 4, helper (g / 4) % nh): the queries' index q (RoPE on each head's last 64 values, YaRN at the query's position), decode's
+// scalar ds41_index_score over rows 0 .. n - 1 (keys in 16-row blocks), a running top-512 per query (score descending, row
+// ascending: the same set as decode's per-chip top-512 lists merged), the rows ascending (512 x u32) into this chip's shard of SEL;
+// SEL gathered. Query t (group g = t / 8) is on channel t & 7 at sel + (g % 4) * sh + (g / 4) * 2 KB, sh = ds41_pf_sel_shard(n).
+// The compressed layers after it read these lists, as decode's later layers read its TOPK.
+#define TT_DS41_L1_PF_SQF_ADDR (TT_DS41_L1_PF_X_ADDR + 0x00000u)      // the group's q as gathered, [256 strips][8][16] F32 (128 KB)
+#define TT_DS41_L1_PF_SQ_ADDR (TT_DS41_L1_PF_X_ADDR + 0x20000u)       // [8][4096] F32 (128 KB)
+#define TT_DS41_L1_PF_SCS_ADDR (TT_DS41_L1_PF_X_ADDR + 0x40000u)      // [8][64] F32 cos / sin (2 KB)
+#define TT_DS41_L1_PF_SW_ADDR (TT_DS41_L1_PF_X_ADDR + 0x40800u)       // [8][32] F32 head weights (1 KB)
+#define TT_DS41_L1_PF_SKEY_ADDR (TT_DS41_L1_PF_X_ADDR + 0x41000u)     // [16][128] F32 index keys (8 KB)
+#define TT_DS41_L1_PF_SBEST_ADDR (TT_DS41_L1_PF_X_ADDR + 0x43000u)    // [8][512] pairs (32 KB)
+#define TT_DS41_L1_PF_SBAT_ADDR (TT_DS41_L1_PF_X_ADDR + 0x4B000u)     // [8][256] pairs (16 KB)
+#define TT_DS41_L1_PF_SMRG_ADDR (TT_DS41_L1_PF_X_ADDR + 0x4F000u)     // [768] pairs (6 KB)
+#define TT_DS41_L1_PF_SROWS_ADDR (TT_DS41_L1_PF_X_ADDR + 0x50800u)    // [512] u32 (2 KB)
+#define TT_DS41_L1_PF_SBITS_ADDR (TT_DS41_L1_PF_X_ADDR + 0x51000u)    // the rows bitmap, up to 262,144 rows (32 KB)
+static_assert(TT_DS41_L1_PF_SQ_ADDR + 8u * 4096u * 4u <= TT_DS41_L1_PF_SCS_ADDR && TT_DS41_L1_PF_SMRG_ADDR + 768u * 8u <= TT_DS41_L1_PF_SROWS_ADDR);
+static_assert(TT_DS41_L1_PF_SBITS_ADDR + 0x8000u <= TT_DS41_L1_PF_X_ADDR + TT_DS41_PF_X_BYTES && sizeof(Ds41ScoreRow) == 8u);
+static_assert(TT_DS41_INDEX_HEADS * TT_DS41_INDEX_DIM == 4096u);
+
+static inline uint32_t ds41_pf_sel_shard(uint32_t n) {             // SEL's bytes a chip a channel
+    return (((n + 7u) / 8u + 3u) / 4u) * 2048u;
+}
+
+// Whether a compressed query at position pos attends to a selection (more than 512 rows), as decode's `scored`.
+static inline bool ds41_pf_sel_query(uint32_t pos, uint32_t ratio) {
+    return (pos + 1u) / ratio > TT_DS41_INDEX_TOPK;
+}
+
+static void ds41_pf_sel_merge(Ds41ScoreRow *best, uint32_t &m, const Ds41ScoreRow *bat, uint32_t cnt) {
+    auto *mrg = (Ds41ScoreRow *)TT_DS41_L1_PF_SMRG_ADDR;
+    for (uint32_t i = 0u; i < m; ++i) {
+        mrg[i] = best[i];
+    }
+    for (uint32_t i = 0u; i < cnt; ++i) {
+        mrg[m + i] = bat[i];
+    }
+    m = ds41_topk_pairs(mrg, m + cnt, TT_DS41_INDEX_TOPK, best);
+}
+
+[[maybe_unused, gnu::noinline]] static void ds41_pf_attn_sel(const Ds41AttnDesc &a, const Ds41PfAttn &p) {
+    const bool compressed = (a.flags & TT_DS41_ATT_COMPRESSED) != 0u, ix_src = (a.flags & TT_DS41_ATT_INDEX_SOURCE) != 0u;
+    if (!compressed || !ix_src || !ds41_pf_sel_query(p.p0 + p.n - 1u, a.ratio)) {
+        return;                                                          // the same decision on every chip
+    }
+    const bool helper = !g_cfg.is_lead;
+    const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
+    const uint32_t m_pad = (p.n + TT_DS41_PF_PASS - 1u) & ~(TT_DS41_PF_PASS - 1u);
+    const uint32_t sh_q = 8u * m_pad * 64u, sh_s = ds41_pf_sel_shard(p.n);
+    // ix_wq_b: the chip's 64 strips (heads 8 c .. 8 c + 7), gathered: global strip gs = chip gs / 64's strip gs % 64
+    ds41_pf_mm(Ds41PfMm{a.ixq_dram, TT_DS41_Q_LORA, 64u, TT_Q38_WFMT_BF16, a.ixq_sb, p.xq_dram, p.n, p.qy_dram + c * sh_q, 0u});
+    ds41_pf_mark(0x9A000u);
+    ++g_round;
+    if (g_cfg.core_idx == 0u) {
+        ds41_pf_ag8(p.qy_dram, sh_q);
+        round_release(g_round);
+    } else {
+        wait_round(g_round);
+    }
+    ds41_pf_mark(0x9B000u);
+    if (helper) {
+        const uint32_t n_grp = (p.n + 7u) / 8u;
+        const uint32_t first_pos = (TT_DS41_INDEX_TOPK + 1u) * a.ratio - 1u;   // the first position with n > 512
+        const uint32_t t_min = p.p0 >= first_pos ? 0u : first_pos - p.p0;
+        float *qf = (float *)TT_DS41_L1_PF_SQF_ADDR, *q = (float *)TT_DS41_L1_PF_SQ_ADDR;
+        const float *cs = (const float *)TT_DS41_L1_PF_SCS_ADDR, *w = (const float *)TT_DS41_L1_PF_SW_ADDR;
+        const float *keys = (const float *)TT_DS41_L1_PF_SKEY_ADDR;
+        auto *best = (Ds41ScoreRow *)TT_DS41_L1_PF_SBEST_ADDR, *bat = (Ds41ScoreRow *)TT_DS41_L1_PF_SBAT_ADDR;
+        for (uint32_t g = t_min / 8u; g < n_grp; ++g) {
+            if (g % TT_DS41_CHIPS != c || (g / TT_DS41_CHIPS) % nh != h) {
+                continue;
+            }
+            ds41_pf_mark(0x9C000u | g);
+            const uint32_t t0 = g * 8u, ng = (p.n - t0 < 8u) ? (p.n - t0) : 8u;
+            for (uint32_t gs = 0u; gs < 256u; ++gs) {
+                if ((gs & 31u) == 31u) {
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                }
+                const uint32_t cc = gs >> 6, ls = gs & 63u;
+                noc_read_async(g_cfg.dram_coord[ls & 7u], p.qy_dram + cc * sh_q + (ls >> 3) * m_pad * 64u + t0 * 64u,
+                               TT_DS41_L1_PF_SQF_ADDR + gs * 512u, ng * 64u, ID_SYNC);
+            }
+            noc_read_async(g_cfg.dram_coord[0], p.ixw_dram + t0 * 128u, TT_DS41_L1_PF_SW_ADDR, ng * 128u, ID_SYNC);
+            for (uint32_t i = 0u; i < ng; ++i) {
+                const uint32_t pos = p.p0 + t0 + i;
+                noc_read_async(g_cfg.dram_coord[pos & 7u], p.rope_yarn_dram + (pos >> 3) * 256u, TT_DS41_L1_PF_SCS_ADDR + i * 256u, 256u,
+                               ID_SYNC);
+            }
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            uint32_t nrow[8], m[8], cnt[8], R = 0u;
+            for (uint32_t i = 0u; i < ng; ++i) {
+                float *qi = q + i * 4096u;
+                for (uint32_t gs = 0u; gs < 256u; ++gs) {
+                    for (uint32_t l = 0u; l < 16u; ++l) {
+                        qi[gs * 16u + l] = qf[(gs * 8u + i) * 16u + l];
+                    }
+                }
+                for (uint32_t hh = 0u; hh < TT_DS41_INDEX_HEADS; ++hh) {
+                    ds41_rope_tail128(qi + hh * TT_DS41_INDEX_DIM, cs + i * 64u);
+                }
+                nrow[i] = (p.p0 + t0 + i + 1u) / a.ratio;
+                m[i] = 0u;
+                cnt[i] = 0u;
+                R = nrow[i] > R ? nrow[i] : R;
+            }
+            for (uint32_t rb = 0u; rb < R; rb += 16u) {
+                const uint32_t nr = (R - rb < 16u) ? (R - rb) : 16u;
+                for (uint32_t k = 0u; k < nr; ++k) {
+                    const uint32_t r = rb + k;
+                    noc_read_async(g_cfg.dram_coord[r & 7u], a.ik_dram + (r >> 3) * 512u, TT_DS41_L1_PF_SKEY_ADDR + k * 512u, 512u, ID_SYNC);
+                }
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+                for (uint32_t i = 0u; i < ng; ++i) {
+                    if (nrow[i] <= TT_DS41_INDEX_TOPK) {
+                        continue;
+                    }
+                    Ds41ScoreRow *bi = bat + i * 256u;
+                    for (uint32_t k = 0u; k < nr && rb + k < nrow[i]; ++k) {
+                        bi[cnt[i]++] = Ds41ScoreRow{ds41_index_score(q + i * 4096u, w + i * 32u, keys + k * 128u), rb + k};
+                        if (cnt[i] == 256u) {
+                            ds41_pf_sel_merge(best + i * TT_DS41_INDEX_TOPK, m[i], bi, 256u);
+                            cnt[i] = 0u;
+                        }
+                    }
+                }
+            }
+            for (uint32_t i = 0u; i < ng; ++i) {
+                if (nrow[i] <= TT_DS41_INDEX_TOPK) {
+                    continue;
+                }
+                if (cnt[i] != 0u) {
+                    ds41_pf_sel_merge(best + i * TT_DS41_INDEX_TOPK, m[i], bat + i * 256u, cnt[i]);
+                }
+                (void)ds41_rows_ascending(best + i * TT_DS41_INDEX_TOPK, m[i], nrow[i], (uint32_t *)TT_DS41_L1_PF_SBITS_ADDR,
+                                          (uint32_t *)TT_DS41_L1_PF_SROWS_ADDR);
+                noc_write_async(g_cfg.dram_coord[(t0 + i) & 7u], p.sel_dram + c * sh_s + (g / TT_DS41_CHIPS) * 2048u, TT_DS41_L1_PF_SROWS_ADDR,
+                                2048u, ID_SYNC);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+            }
+        }
+    }
+    ds41_pf_round(helper, nh);
+    ds41_pf_mark(0x9D000u);
+    ++g_round;
+    if (g_cfg.core_idx == 0u) {
+        ds41_pf_ag8(p.sel_dram, sh_s);
+        round_release(g_round);
+    } else {
+        wait_round(g_round);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // Attention over a chunk, parts b + d (D3-5b-3b/d): wq_b over the chunk (ds41_pf_mm, the chip's 16 heads, local), then one task a
 // (local head, block of 32 queries) on the helpers, on the FPU: the block's queries (RoPE'd, BF16) as 2 strips of 16; keys in chunks
 // of 160 (the block's 128-position window from LAT, then the compressed rows 0 .. R - 1 from the layer's cache, R the last query's
 // row count); scores^T = keys (32 at a time) x the query strips; decode's online softmax per query (ds41_attn_part_add's update,
 // the window / causal masks), P in BF16; out += P x V^T strips (32-byte pieces of the latents); the sink and the inverse RoPE as
 // ds41_attn_merge; BF16 into wo_a's input (group hl / 8, ds41_pf_mm layout, K 4,096). Key rows invalid for every query of the block
-// are zeroed, so masked keys add nothing. No selection: needs every query's compressed rows <= 512 (the indexer is part c).
+// are zeroed, so masked keys add nothing. A query with more than 512 compressed rows sees only its selection (SEL, written by the
+// last index source's ds41_pf_attn_sel): per chunk a bit mask from its ascending list.
 #define TT_DS41_PF_KC 160u                                            // keys a chunk (10 tiles)
 #define TT_DS41_L1_PF_QF_ADDR (TT_DS41_L1_PF_X_ADDR + 0x00000u)       // [32 strips][32 tokens][16] F32 (64 KB)
 #define TT_DS41_L1_PF_QS_ADDR (TT_DS41_L1_PF_X_ADDR + 0x10000u)       // 2 query strips, BF16 tensix rows, 16 KB each
@@ -619,6 +776,10 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
 #define TT_DS41_L1_PF_LATS_ADDR (TT_DS41_L1_W_STAGE_ADDR + TT_DS41_W_SLOT_STRIDE)   // the chunk's latents, 160 x 1 KB
 static_assert(TT_DS41_L1_PF_OSTG_ADDR + 0x2000u <= TT_DS41_L1_PF_X_ADDR + TT_DS41_PF_X_BYTES);
 static_assert(TT_DS41_PF_KC * 1024u <= TT_DS41_W_SLOT_STRIDE && 32u * 10u * 512u <= TT_DS41_W_SLOT_STRIDE);
+#define TT_DS41_L1_PF_SELB_ADDR TT_DS41_L1_PF_QF_ADDR                 // the block's selections, [32][512] u32 (after the queries)
+#define TT_DS41_L1_PF_SMSK_ADDR (TT_DS41_L1_PF_X_ADDR + 0x47000u)     // a chunk's selected keys, [32][5] u32 bits
+#define TT_DS41_L1_PF_SSP_ADDR (TT_DS41_L1_PF_X_ADDR + 0x47400u)      // each query's cursor in its selection, [32] u32
+static_assert(TT_DS41_PF_KC <= 5u * 32u && 32u * 512u * 4u <= 0x10000u);
 
 struct Ds41PfAttnCore {
     uint32_t qy_dram;                  // wq_b's output (strip-major, [512 strips][m_pad][16] F32)
@@ -687,6 +848,22 @@ static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
                     st[ds41_bf16_strip_idx(i & 15u, d)] = q38_f32_to_bf16(qv[d]);
                 }
             }
+            // the selections of the queries with more than 512 rows (into QF, free now), and their cursors
+            const bool sel = compressed && ds41_pf_sel_query(q_last, a.ratio);
+            uint32_t *selb = (uint32_t *)TT_DS41_L1_PF_SELB_ADDR, *msk = (uint32_t *)TT_DS41_L1_PF_SMSK_ADDR;
+            uint32_t *sp = (uint32_t *)TT_DS41_L1_PF_SSP_ADDR;
+            if (sel) {
+                const uint32_t sh_s = ds41_pf_sel_shard(p.n);
+                for (uint32_t i = 0u; i < nq; ++i) {
+                    sp[i] = 0u;
+                    if (ds41_pf_sel_query(q0 + i, a.ratio)) {
+                        const uint32_t t = t0 + i, g = t / 8u;
+                        noc_read_async(g_cfg.dram_coord[t & 7u], p.sel_dram + (g % TT_DS41_CHIPS) * sh_s + (g / TT_DS41_CHIPS) * 2048u,
+                                       TT_DS41_L1_PF_SELB_ADDR + i * 2048u, 2048u, ID_SYNC);
+                    }
+                }
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+            }
             for (uint32_t i = 0u; i < 32u; ++i) {
                 mrow[i] = TT_DS41_ATTN_NEG_INF;
                 lrow[i] = 0.0f;
@@ -732,6 +909,23 @@ static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
                     }
                 }
                 noc_wait_id(NOC0_BASE, ID_SYNC);
+                if (sel && !win) {                                         // the selected keys of the chunk, per query
+                    for (uint32_t i = 0u; i < nq; ++i) {
+                        uint32_t *mi = msk + i * 5u;
+                        for (uint32_t j = 0u; j < 5u; ++j) {
+                            mi[j] = 0u;
+                        }
+                        if (!ds41_pf_sel_query(q0 + i, a.ratio)) {
+                            continue;
+                        }
+                        const uint32_t *li = selb + i * TT_DS41_INDEX_TOPK;
+                        while (sp[i] < TT_DS41_INDEX_TOPK && li[sp[i]] < base + nk) {
+                            const uint32_t k = li[sp[i]] - base;
+                            mi[k >> 5] |= 1u << (k & 31u);
+                            ++sp[i];
+                        }
+                    }
+                }
                 // key tiles of the chunk, at least 4: the HiFi2 matvec's 1-tile path alone (K = 16 keys) gave garbage (queue335,
                 // ratio-2 blocks of 16 rows); the padding keys are zeroed latents with P = 0
                 const uint32_t kt = ((nk + 15u) / 16u < 4u) ? 4u : (nk + 15u) / 16u;
@@ -762,11 +956,13 @@ static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
                 for (uint32_t i = 0u; i < nq; ++i) {
                     const uint32_t qp = q0 + i;
                     const uint32_t n_ok = compressed ? (qp + 1u) / a.ratio : 0u;
+                    const bool sel_i = sel && n_ok > TT_DS41_INDEX_TOPK;
+                    const uint32_t *mi = msk + i * 5u;
                     float m = mrow[i];
                     for (uint32_t k = 0u; k < nk; ++k) {
                         const int32_t x = int32_t(q0) - int32_t(TT_DS41_WINDOW - 1u) + int32_t(k);   // window key's position
                         const bool ok = win ? (x >= 0 && x <= int32_t(qp) && int32_t(qp) - x <= int32_t(TT_DS41_WINDOW - 1u))
-                                            : (base + k < n_ok);
+                                            : (base + k < n_ok && (!sel_i || ((mi[k >> 5] >> (k & 31u)) & 1u) != 0u));
                         if (!ok) continue;
                         const float sv = sout[((k >> 5) * 2u + (i >> 4)) * 512u + (k & 31u) * 16u + (i & 15u)] * kScale;
                         m = sv > m ? sv : m;
@@ -780,7 +976,7 @@ static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
                     for (uint32_t k = 0u; k < nk; ++k) {
                         const int32_t x = int32_t(q0) - int32_t(TT_DS41_WINDOW - 1u) + int32_t(k);   // window key's position
                         const bool ok = win ? (x >= 0 && x <= int32_t(qp) && int32_t(qp) - x <= int32_t(TT_DS41_WINDOW - 1u))
-                                            : (base + k < n_ok);
+                                            : (base + k < n_ok && (!sel_i || ((mi[k >> 5] >> (k & 31u)) & 1u) != 0u));
                         if (!ok) continue;
                         const float sv = sout[((k >> 5) * 2u + (i >> 4)) * 512u + (k & 31u) * 16u + (i & 15u)] * kScale;
                         const uint16_t pb = q38_f32_to_bf16(q38_expf(sv - m));
@@ -1566,7 +1762,8 @@ struct Ds41PfFwd {
     uint32_t dump_dram;                        // != 0: token dump_t's state after each layer, [layer][4][5120] F32 (channel 0)
     uint32_t dump_t;
     uint32_t arena_lo, arena_hi, cold_tab_dram, iq_tab_dram, xr_dram, yc_dram;   // the cold experts (D3-5b-5; arena 0: none)
-    uint32_t pad[32];
+    uint32_t sel_dram;                         // the index sources' selections (ds41_pf_attn_sel), 4 x ds41_pf_sel_shard(n) a channel
+    uint32_t pad[31];
 };
 static_assert(sizeof(Ds41PfFwd) == 256u);
 
@@ -1635,7 +1832,7 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
     ds41_pf_mark(0xF0000u);
     ds41_pf_init_state(f);
     const Ds41PfAttn pa{f.p0, f.n, f.xn_dram, f.att_ag_dram, f.xq_dram, f.lat_dram, f.ixw_dram, g.rope_plain_dram, g.rope_yarn_dram,
-                        f.qy_dram, f.woa_x_dram, f.oa_ag_dram, f.wob_x_dram, f.att_y_dram, {0u, 0u}};
+                        f.qy_dram, f.woa_x_dram, f.oa_ag_dram, f.wob_x_dram, f.att_y_dram, f.sel_dram, {0u}};
     for (uint32_t l = 0u; l < g.n_layers; ++l) {
         const Ds41LayerDesc ld = ds41_ldesc(l);
         ds41_pf_mark(0xF1000u | (l << 4));
@@ -1667,6 +1864,7 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
         {
             const Ds41AttnDesc ad = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
             ds41_pf_attn_kv(ad, pa);
+            ds41_pf_attn_sel(ad, pa);
             ds41_pf_attn_core(ad, pa, Ds41PfAttnCore{f.qy_dram, f.woa_x_dram});
             ds41_pf_attn_out(ad, pa, Ds41PfAttnOut{f.woa_x_dram, f.oa_ag_dram, f.wob_x_dram, f.att_y_dram});
         }

@@ -153,10 +153,10 @@ class Engine {
         for (size_t c = 0; c < NC; ++c) {                                // per chip: its own arena's IOVA
             uint32_t fd[64] = {};
             const uint64_t iova = arenas_.empty() ? 0u : arenas_[c].iova;
-            const uint32_t vals[32] = {p0, n, pf_.embed, pf_.engram_x[0], pf_.engram_x[1], pf_.pool, pf_.gate, pf_.h, pf_.pre, pf_.par, pf_.xn,
+            const uint32_t vals[33] = {p0, n, pf_.embed, pf_.engram_x[0], pf_.engram_x[1], pf_.pool, pf_.gate, pf_.h, pf_.pre, pf_.par, pf_.xn,
                                        att_ag, pf_.xq, pf_.lat, pf_.ixw, qy, pf_.woa_x, oa_ag, pf_.wob_x, att_y, r_out, h_ag, moe_y, pf_.picks,
                                        dump_t >= 0 ? pf_.dump : 0u, dump_t >= 0 ? uint32_t(dump_t) : 0u,
-                                       uint32_t(iova), uint32_t(iova >> 32), cold_tab_dram_, iq_tab_dram_, pf_.xr, pf_.yc};
+                                       uint32_t(iova), uint32_t(iova >> 32), cold_tab_dram_, iq_tab_dram_, pf_.xr, pf_.yc, pf_.sel};
             std::memcpy(fd, vals, sizeof(vals));
             rt_.session().write_dram(c, 0u, pf_.desc, fd, sizeof(fd));
         }
@@ -657,7 +657,7 @@ class Engine {
     // pass-interleaved ds41_pf_mm inputs, the embedding rows (token-interleaved), the window latents; small arrays on channel 0.
     struct PfBufs {
         uint32_t h = 0, pool = 0, xn = 0, xq = 0, woa_x = 0, wob_x = 0, engram_x[2] = {0, 0}, embed = 0, lat = 0;
-        uint32_t pre = 0, par = 0, gate = 0, ixw = 0, picks = 0, dump = 0, desc = 0, xr = 0, yc = 0;
+        uint32_t pre = 0, par = 0, gate = 0, ixw = 0, picks = 0, dump = 0, desc = 0, xr = 0, yc = 0, sel = 0;
         bool ok = false;
     } pf_;
 
@@ -677,6 +677,7 @@ class Engine {
         pf_.lat = rt_.alloc_dram_all_ch(((127u + C + 7u) / 8u) * 1024u);
         pf_.xr = rt_.alloc_dram_all_ch((C / 8u) * D * 2u);                // the cold stages' token rows, token-interleaved
         pf_.yc = rt_.alloc_dram_all_ch((C / 8u) * 6u * 5120u);           // each cold pick's down output
+        pf_.sel = rt_.alloc_dram_all_ch(4u * (((C + 7u) / 8u + 3u) / 4u) * 2048u);   // the selections (ds41_pf_sel_shard), gathered
         pf_.pre = rt_.alloc_dram_ch0(C * 16u);
         pf_.par = rt_.alloc_dram_ch0(C * 128u);
         pf_.gate = rt_.alloc_dram_ch0(C * 16u);
