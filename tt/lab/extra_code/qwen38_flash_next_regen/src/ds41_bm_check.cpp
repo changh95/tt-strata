@@ -1407,8 +1407,9 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
     for (auto &x : xs) for (uint16_t &v : x) v = q38_f32_to_bf16(rng.next_f32() * 3.0f);
     const uint32_t kv_ix = TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_KV_SOURCE | TT_DS41_ATT_INDEX_SOURCE;
     struct Kind { const char *name; uint32_t flags, ratio; };
-    const Kind kinds[] = {{"window-only", 0u, 0u}, {"ratio-2 kv source", TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_KV_SOURCE, 2u},
-                          {"ratio-2 kv+index source", kv_ix, 2u}, {"ratio-1 kv+index source", kv_ix, 1u}};
+    // no ratio-2 kv-only case here: in decode a compressed layer that is not an index source attends to the selection an index
+    // source left in L1 (stale in a lone test; the model's kv sources are all index sources), so it is no reference (queue336)
+    const Kind kinds[] = {{"window-only", 0u, 0u}, {"ratio-2 kv+index source", kv_ix, 2u}, {"ratio-1 kv+index source", kv_ix, 1u}};
     auto misc_for = [&](const AttnState &own, uint32_t pos, uint32_t flags, uint32_t ratio, std::vector<uint32_t> &misc) {
         misc.assign(4096u, 0u);
         const uint32_t ns = ratio == 2u ? 16u : 8u;
