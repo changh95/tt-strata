@@ -1433,3 +1433,33 @@ nothing here; the cold experts are part 5.
 | cold experts (part 5: pull + Tensix decode of 2.1 G values a chip a layer) | about 13 s |
 | MoE (resident + shared) | about 2 s |
 | attention | about 1-2 s |
+
+### D3-5b-6: the prefill forward end to end (queue340-343, 2026-12-16)
+
+`TT_DS41_OP_FORWARD_PF` (in the main image) runs a chunk through the 40 layers; `ds41_pf_engram` adds the Engram; the engine's
+`prefill_chunk` writes the chunk's embedding and Engram rows and the descriptor; `tt-lab ds41-run --prefill` feeds positions 0..N-2
+through it and position N-1 through decode.
+- DRAM: decode leaves about 105 MB a channel at max_ctx 4,096. The prefill's matmul inputs and embedding rows are now
+  pass/token-interleaved over the 8 channels (they were on channel 0), and the gathered buffers of the Engram, attention and MoE
+  share one pool (never live together): about 71 MB a channel for chunks of 2,048 tokens. queue340 re-ran every prefill check in
+  that layout: PASS (bit-exact where it was).
+- queue341 / 342: FORWARD_PF hung. The phase markers (now in the main image, printed by the engine on a timeout) stopped every core
+  right after the KV step, before the attention core's first instruction: a stack overflow. The BRISC stack is the core's 8 KB local
+  memory; FORWARD_PF's frame was 3.8 KB with the ops inlined and the attention core added 4 KB of local arrays. Large locals moved
+  to L1 and the ops are noinline (b4ca51f4): the deepest call chain is now about 3 KB.
+- queue343 (the 'fact' prompt, both paths with the CPU lane off, so MISS picks count as zero on both): the prefill of 26 positions
+  took 1.24 s, then decode generated 16 tokens.
+
+| state after layer, position 15, prefill vs decode | rel L2 |
+| --- | --- |
+| layers 0-6 | 0.32-0.67% |
+| layer 7 | 5.9% (a step) |
+| layers 8-37 | 2.5-7.4% |
+| layers 38-39 | 6.4-6.6% |
+
+- The first token is the same (671) and the first 6 tokens agree; the streams part at token 7.
+- The smoke's frozen bar (every layer under 5%) failed at 7.4%. The step at layer 7 is the shape of a routing pick flip, and it is
+  the same layer and position where D3-4's decode-vs-ds_ref dump stepped (5.2%), so this token has a near tie there; with the lane
+  off, a flip between a resident and a missing expert is amplified (the missing one counts as zero). Layers 0-6 agree at the size the
+  unit checks predict for the FPU attention (about 0.5% an op). The judge (gate D3b, hard ≤ 15 against ds_ref) decides, and it needs
+  the cold experts (part 5): without them a prefill drops about 30% of the picks.

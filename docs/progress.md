@@ -1321,3 +1321,6 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
   before the gather.
 - **D3-5b-3e PASS (queue338) and D3-5b-4 PASS (queue339):** attention over a chunk end to end (y within 9.0e-3 rel L2 of decode's)
   and MoE over a chunk (y bit-exact with decode for resident and shared experts).
+- **D3-5b-6 (queue340-343):** the prefill forward runs end to end (FORWARD_PF in the main image, `ds41-run --prefill`) after a stack
+  overflow was found with phase markers; on 'fact' with the lane off, layers 0-6 agree with decode to 0.3-0.7% and the first 6 tokens
+  match; a layer-7 step (5.9%, likely the pick flip seen in D3-4 at the same place) failed the smoke's 5% bar. Next: cold experts.
