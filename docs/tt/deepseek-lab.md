@@ -1543,3 +1543,35 @@ cold experts on the device, 26 by decode), the state after every layer at positi
   - Decode with the lane takes 83-126 ms a token in these runs, so a prompt this short is cheaper through decode.
   - The short-prompt threshold (`ds41-run --prefill-min`) comes from prefill times at several lengths. The faster decode into tile
     layout (D3-5b-5a) moves it down.
+
+### D3-5b-3c: the indexer over a chunk (queue349, 2026-12-16) — PASS
+
+DeepSeek's compressed layers here have ratio 1 (layer 20 and its consumers) or ratio 2 (layers 2, 8, 14 and theirs). So a query has
+more than 512 compressed rows from position 512 (ratio 1) or 1,025 (ratio 2), and most of a long prompt needs the indexer's top 512.
+- `ds41_pf_attn_sel` (c4cbefe0) runs after the KV step of an index source whose last query has more than 512 rows:
+  - ix_wq_b over the chunk (`ds41_pf_mm`, the chip's 64 strips) into the QY buffer, gathered;
+  - one task a group of 8 queries (chip g % 4, helper (g / 4) % nh): each query's index q with RoPE (YaRN at its position), then
+    decode's scalar `ds41_index_score` over all of its rows;
+  - a running top-512 per query: score descending, row ascending, the total order whose top 512 is the set decode's per-chip
+    lists merge to;
+  - the rows ascending (2 KB a query) into SEL, gathered.
+- `ds41_pf_attn_core`: a query with more than 512 rows masks its compressed keys with a per-chunk bit mask from its ascending list.
+  Consumer layers read the last index source's lists, as decode's later layers read its TOPK.
+- `ds41-bm-check --only pfattn` adds two kinds: ratio 1 from position 560 and ratio 2 from 1,100. Every query has more than 512
+  rows, both states are prefilled with the same rows, and decode's step 3b selects in the reference.
+
+| kind (85 tokens, chunks 48 + 37) | heads vs decode, rel L2 mean / max | y, mean / max | prefill |
+| --- | --- | --- | --- |
+| window-only (regression) | 5.31e-3 / 8.34e-3 | 8.14e-3 / 8.87e-3 | 11.4 ms |
+| ratio-2 kv + index, from 0 | 5.45e-3 / 8.88e-3 | 8.28e-3 / 8.95e-3 | 28.3 ms |
+| ratio-1 kv + index, from 0 | 5.52e-3 / 8.32e-3 | 8.34e-3 / 8.96e-3 | 39.6 ms |
+| ratio-1 kv + index, selecting, from 560 | 5.62e-3 / 8.42e-3 | 8.51e-3 / 8.98e-3 | 556 ms |
+| ratio-2 kv + index, selecting, from 1,100 | 5.67e-3 / 7.70e-3 | 8.49e-3 / 8.97e-3 | 510 ms |
+
+- The selecting kinds are as close to decode as the others. A wrong row in a selection would show up as a step in the heads' error.
+- Speed: the scalar scoring is slow. It takes about 17 cycles a multiply-add on a helper (79 M a second), and a group of 8 queries
+  is one helper's work.
+  - At 2,048-token chunks that is about 0.5 s an index source a chunk.
+  - At 32K it grows to minutes: rows grow with the position, and only 64 of 112 helpers a chip have a group.
+  - The FPU form (BF16 q and keys as strips, ReLU-weighted head sum on the SFPU) is the speed step. It gives up decode's
+    bit-exact selection.
