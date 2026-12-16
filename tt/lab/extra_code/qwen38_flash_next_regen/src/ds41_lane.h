@@ -18,3 +18,6 @@ struct Ds41LaneExpert {
 // y[5120] += w2 . (wt * swiglu(w1 . x, w3 . x)) with ggml-cpu's vec_dot (x and the hidden quantized to each type's vec_dot type,
 // Q8_K for the IQ types), rows split over `threads` threads. swiglu is ds41_swiglu with clamp lim.
 void ds41_lane_expert(const Ds41LaneExpert &e, const float *x, float wt, float lim, float *y, uint32_t threads);
+
+// D3-5b-5: the device's IQ codebooks (23,680 B, ds41_iqdec.h's layout), from ggml's tables (ds41_iqtab.cpp).
+void ds41_iq_tables_blob(uint8_t *out);

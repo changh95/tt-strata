@@ -931,6 +931,60 @@ static_assert(TT_DS41_L1_PF_OBX_ADDR + 0x20000u <= TT_DS41_L1_PF_X_ADDR + TT_DS4
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
+// Cold experts (D3-5b-5): IQ codes pulled from the pinned host arena and decoded on the helpers into BF16 strips the matvec reads.
+// The codebooks live in each helper's private L1 (above the mHC area; the host uploads them once a command).
+#define TT_DS41_L1_PF_IQTAB_ADDR 0x134000u    // helpers: iq2xxs_grid 2,048 B, iq2xs_grid 4,096, iq1s_grid 16,384, sign8 1,024, ksigns 128
+#define TT_DS41_PF_IQTAB_BYTES 23680u
+#define TT_DS41_L1_PF_IQCODE_ADDR 0x13A000u   // helpers: one strip's codes (16 rows, at most 16 x 20 x 74 B = 23,680 B, + 64 B alignment)
+#define TT_DS41_L1_PF_IQROW_ADDR 0x140000u    // helpers: one block's 256 decoded values (F32)
+static_assert(TT_DS41_L1_PF_IQTAB_ADDR >= TT_DS41_L1_MHC_END && TT_DS41_L1_PF_IQTAB_ADDR + TT_DS41_PF_IQTAB_BYTES <= TT_DS41_L1_PF_IQCODE_ADDR);
+static_assert(TT_DS41_L1_PF_IQCODE_ADDR + 23680u + 64u <= TT_DS41_L1_PF_IQROW_ADDR && TT_DS41_L1_PF_IQROW_ADDR + 1024u <= TT_BM_L1_TRACE_ADDR);
+
+static inline uint32_t ds41_iq_block_bytes(uint32_t type) {          // ggml types: IQ2_XXS 16, IQ2_XS 17, IQ1_M 29
+    return type == 16u ? 66u : (type == 17u ? 74u : 56u);
+}
+
+// One strip (16 rows of k values; row r's codes at src + r * row bytes in the arena) -> BF16 strip at stage (tensix rows, K = k).
+[[maybe_unused, gnu::noinline]] static void ds41_pf_iq_strip(uint64_t src, uint32_t type, uint32_t k, uint32_t stage) {
+    const uint32_t bb = ds41_iq_block_bytes(type), nb = k / 256u, rb = nb * bb;
+    // PCIe reads from a source that is not 64-byte aligned gave wrong data (queue344: strips of 9,504 / 10,656 B, every other one at
+    // 32 mod 64): read from the 64-byte boundary below and decode from the offset
+    const uint64_t a0 = src & ~63ull;
+    const uint32_t off = uint32_t(src - a0);
+    noc_read_pcie_async(a0, TT_DS41_L1_PF_IQCODE_ADDR, (off + 16u * rb + 63u) & ~63u, ID_SYNC);
+    noc_wait_id(NOC0_BASE, ID_SYNC);
+    const uint32_t codes = TT_DS41_L1_PF_IQCODE_ADDR + off;
+    const Ds41IqTables t{(const uint32_t *)TT_DS41_L1_PF_IQTAB_ADDR, (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 2048u),
+                         (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 6144u), (const uint8_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 23552u),
+                         (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 22528u)};
+    float *f = (float *)TT_DS41_L1_PF_IQROW_ADDR;
+    uint16_t *st = (uint16_t *)stage;
+    for (uint32_t r = 0u; r < 16u; ++r) {
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const uint8_t *blk = (const uint8_t *)(codes + r * rb + b * bb);
+            if (type == 16u) {
+                ds41_iq2_xxs_to_f32(blk, f, t);
+            } else if (type == 17u) {
+                ds41_iq2_xs_to_f32(blk, f, t);
+            } else {
+                ds41_iq1_m_to_f32(blk, f, t);
+            }
+            for (uint32_t cl = 0u; cl < 256u; ++cl) {
+                st[ds41_bf16_strip_idx(r, b * 256u + cl)] = q38_f32_to_bf16(f[cl]);
+            }
+        }
+    }
+}
+
+// Helpers: the codebooks from DRAM (channel 0) into L1.
+[[maybe_unused]] static inline void ds41_pf_iq_load_tables(uint32_t tab_dram) {
+    if (!g_cfg.is_lead) {
+        noc_read_async(g_cfg.dram_coord[0], tab_dram, TT_DS41_L1_PF_IQTAB_ADDR, TT_DS41_PF_IQTAB_BYTES, ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
 // MoE over a chunk (D3-5b-4), decode's arithmetic per token (ds41_moe_layer M1-M5): the router (BF16, every chip) and the shared
 // expert's w1 / w3 (the chip's 72 strips) as ds41_pf_mm; then per token on the helpers (groups of 8): ds41_route, each resident
 // pick's 72 w1 / w3 strips (BFP4, R = 1), SwiGLU x weight (a MISS gives zeros), the shared expert's SwiGLU -> [7][576] BF16, gathered
@@ -943,7 +997,13 @@ struct Ds41PfMoe {
     uint32_t h_ag_dram;                // token t's [7][576] BF16 (8 KB) on channel t & 7 at + chip * sh_h + (t >> 3) * 8 KB, gathered
     uint32_t y_ag_dram;                // y, strip-major, gathered: [chip][10 slots][m_pad][16] F32
     uint32_t pick_dram;                // [n] Ds41MoePicks (channel 0)
-    uint32_t pad[10];
+    uint32_t layer;                    // the cold experts' offset table row
+    uint32_t arena_lo, arena_hi;       // this chip's pinned cold arena (IOVA; 0: no cold experts, MISS picks give zeros)
+    uint32_t cold_tab_dram;            // [40][384] offset / 64 (0xFFFFFFFF: resident), channel 0
+    uint32_t iq_tab_dram;              // the IQ codebooks (23,680 B), channel 0
+    uint32_t xr_dram;                  // the normed input row-major: token t on channel t & 7 at + (t >> 3) * 10 KB, BF16 [5120]
+    uint32_t yc_dram;                  // each cold pick's down output: (t, q) on channel t & 7 at + ((t >> 3) * 6 + q) * 5 KB, [80][16] F32
+    uint32_t pad[3];
 };
 static_assert(sizeof(Ds41PfMoe) == 64u);
 
@@ -992,12 +1052,206 @@ static void ds41_pf_mv_row(uint32_t n, Addr addr, uint32_t sb, uint32_t wfmt, ui
     }
 }
 
+// The cold stages' L1 (helpers, in the pass span; stage B's buffers are dead by then).
+#define TT_DS41_L1_PF_CXL_ADDR (TT_DS41_L1_PF_X_ADDR + 0x00000u)      // B2: 32 rows, [4][320][8][16] BF16 (320 KB); D2: [4][144][8][16] (144 KB)
+#define TT_DS41_L1_PF_CGACC_ADDR (TT_DS41_L1_PF_X_ADDR + 0x50000u)    // B2: [32][72][16] F32 (144 KB)
+#define TT_DS41_L1_PF_CYACC_ADDR (TT_DS41_L1_PF_X_ADDR + 0x24000u)    // D2: [32][80][16] F32 (160 KB)
+#define TT_DS41_L1_PF_CTMP_ADDR (TT_DS41_L1_PF_X_ADDR + 0x75000u)     // a token row (10 KB) / a pick's h pieces
+#define TT_DS41_L1_PF_CHB_ADDR (TT_DS41_L1_PF_X_ADDR + 0x77800u)      // a pick's h, BF16 [576]
+#define TT_DS41_L1_PF_CENT_ADDR (TT_DS41_L1_PF_X_ADDR + 0x78000u)     // the cold (token << 3 | pick) entries, grouped by expert (48 KB)
+#define TT_DS41_L1_PF_CCNT_ADDR (TT_DS41_L1_PF_X_ADDR + 0x84000u)     // [384] u32: count, then [384] u32: first entry
+#define TT_DS41_L1_PF_CTAB_ADDR (TT_DS41_L1_PF_X_ADDR + 0x85000u)     // the layer's offset table row, [384] u32
+#define TT_DS41_L1_PF_CPKB_ADDR (TT_DS41_L1_PF_X_ADDR + 0x86000u)     // 32 tokens' picks (4 KB) / a pick's 128 B
+#define TT_DS41_L1_PF_YCB_ADDR (TT_DS41_L1_PF_X_ADDR + 0x48000u)      // stage D: a token's cold down outputs, [6][80][16] F32 (30 KB)
+static_assert(TT_DS41_L1_PF_CGACC_ADDR + 32u * 72u * 64u <= TT_DS41_L1_PF_CTMP_ADDR);
+static_assert(TT_DS41_L1_PF_CYACC_ADDR + 32u * 80u * 64u <= TT_DS41_L1_PF_CTMP_ADDR && TT_DS41_L1_PF_CXL_ADDR + 144u * 1024u <= TT_DS41_L1_PF_CYACC_ADDR);
+static_assert(TT_DS41_L1_PF_CPKB_ADDR + 4096u <= TT_DS41_L1_PF_X_ADDR + TT_DS41_PF_X_BYTES);
+static_assert(TT_DS41_L1_PF_YCB_ADDR >= TT_DS41_L1_PF_MOUT_ADDR + 128u && TT_DS41_L1_PF_YCB_ADDR + 6u * 5120u <= TT_DS41_L1_PF_CXL_ADDR + 0x50000u);
+
+// Helpers: the chunk's cold (token, pick)s grouped by expert into CENT / CCNT, and the layer's offset table row. Returns the
+// number of entries.
+static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
+    uint32_t *cnt = (uint32_t *)TT_DS41_L1_PF_CCNT_ADDR, *first = cnt + TT_DS41_EXPERTS;
+    uint32_t *ent = (uint32_t *)TT_DS41_L1_PF_CENT_ADDR;
+    for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+        cnt[e] = 0u;
+    }
+    const auto *pkb = (const Ds41MoePicks *)TT_DS41_L1_PF_CPKB_ADDR;
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {                        // 0: counts, 1: placement (first[] as cursors)
+        if (pass == 1u) {
+            uint32_t acc = 0u;
+            for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+                first[e] = acc;
+                acc += cnt[e];
+            }
+        }
+        for (uint32_t t0 = 0u; t0 < p.n; t0 += 32u) {
+            const uint32_t gn = (p.n - t0 < 32u) ? (p.n - t0) : 32u;
+            noc_read_async(g_cfg.dram_coord[0], p.pick_dram + t0 * 128u, TT_DS41_L1_PF_CPKB_ADDR, gn * 128u, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            for (uint32_t i = 0u; i < gn; ++i) {
+                for (uint32_t q = 0u; q < TT_DS41_TOP_K; ++q) {
+                    if (pkb[i].slots[q] & TT_DS41_SLOT_MISS) {
+                        const uint32_t e = pkb[i].ids[q];
+                        if (pass == 0u) {
+                            ++cnt[e];
+                        } else {
+                            ent[first[e]++] = ((t0 + i) << 3) | q;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    uint32_t total = 0u;
+    for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {                   // first[] back to the group starts
+        first[e] -= cnt[e];
+        total += cnt[e];
+    }
+    noc_read_async(g_cfg.dram_coord[0], p.cold_tab_dram + p.layer * TT_DS41_EXPERTS * 4u, TT_DS41_L1_PF_CTAB_ADDR, TT_DS41_EXPERTS * 4u, ID_SYNC);
+    noc_wait_id(NOC0_BASE, ID_SYNC);
+    return total;
+}
+
+// B2: every cold expert with picks: its 72 w1 / w3 strips decoded from the arena and applied to its (token, pick)s, 32 at a time;
+// SwiGLU x the pick's weight into the pick's slot of this chip's h shard. Expert e goes to the helper whose turn it is among the
+// experts with picks (ascending id). Every core calls it (one round at the end).
+[[gnu::noinline]] static void ds41_pf_cold_gu(const Ds41MoeDesc &m, const Ds41PfMoe &p, uint32_t sh_h) {
+    const bool helper = !g_cfg.is_lead;
+    const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
+    if (helper) {
+        ds41_pf_iq_load_tables(p.iq_tab_dram);
+        ds41_pf_cold_list(p);
+        const uint32_t *cnt = (const uint32_t *)TT_DS41_L1_PF_CCNT_ADDR, *first = cnt + TT_DS41_EXPERTS;
+        const uint32_t *ent = (const uint32_t *)TT_DS41_L1_PF_CENT_ADDR, *tab = (const uint32_t *)TT_DS41_L1_PF_CTAB_ADDR;
+        const uint64_t arena = (uint64_t(p.arena_hi) << 32) | p.arena_lo;
+        const uint32_t gu_t = m.pad[0] & 0xFFu, r13 = (TT_DS41_DIM / 256u) * ds41_iq_block_bytes(gu_t);
+        constexpr uint32_t K = TT_DS41_DIM, KT = K / 16u;
+        uint16_t *xl = (uint16_t *)TT_DS41_L1_PF_CXL_ADDR;
+        const uint16_t *tmp = (const uint16_t *)TT_DS41_L1_PF_CTMP_ADDR;
+        float *gacc = (float *)TT_DS41_L1_PF_CGACC_ADDR;
+        uint16_t *hb = (uint16_t *)TT_DS41_L1_PF_CHB_ADDR;
+        const auto *pk1 = (const Ds41MoePicks *)TT_DS41_L1_PF_CPKB_ADDR;
+        uint32_t turn = 0u;
+        for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+            if (cnt[e] == 0u) continue;
+            if ((turn++ % nh) != h) continue;
+            const uint64_t base = arena + uint64_t(tab[e]) * 64u;
+            for (uint32_t j0 = 0u; j0 < cnt[e]; j0 += 32u) {
+                const uint32_t np = (cnt[e] - j0 < 32u) ? (cnt[e] - j0) : 32u;
+                for (uint32_t i = 0u; i < np * KT * 128u / 2u; ++i) {
+                    ((uint32_t *)xl)[i] = 0u;
+                }
+                for (uint32_t j = 0u; j < np; ++j) {                     // the token rows into [4][320][8][16]
+                    const uint32_t t = ent[first[e] + j0 + j] >> 3;
+                    noc_read_async(g_cfg.dram_coord[t & 7u], p.xr_dram + (t >> 3) * (K * 2u), TT_DS41_L1_PF_CTMP_ADDR, K * 2u, ID_SYNC);
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                    for (uint32_t kt = 0u; kt < KT; ++kt) {
+                        const uint32_t *src = (const uint32_t *)(tmp + kt * 16u);
+                        uint32_t *dst = (uint32_t *)(xl + (((j >> 3) * KT + kt) * 8u + (j & 7u)) * 16u);
+                        for (uint32_t w = 0u; w < 8u; ++w) dst[w] = src[w];
+                    }
+                }
+                for (uint32_t s = 0u; s < TT_DS41_MOE_GU_STRIPS; ++s) {  // gate strips 0..35, then up 36..71
+                    const uint64_t src = base + (s < 36u ? uint64_t(s) * 16u * r13 : uint64_t(TT_DS41_INTER_CHIP) * r13 + uint64_t(s - 36u) * 16u * r13);
+                    ds41_pf_iq_strip(src, gu_t, K, TT_DS41_L1_W_STAGE_ADDR);
+                    wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+                    mvmul_setup(TT_Q38_WFMT_BF16, KT, TT_DS41_L1_PF_CXL_ADDR, true, false);
+                    mvmul_strip_groups<true>(TT_DS41_L1_W_STAGE_ADDR, TT_DS41_L1_PF_CXL_ADDR, KT * 256u, TT_DS41_L1_GEN_SCRATCH_ADDR, 512u, KT,
+                                             TT_Q38_WFMT_BF16, np, 0u, 0u, 0u, 0u);
+                    const float *o = (const float *)TT_DS41_L1_GEN_SCRATCH_ADDR;
+                    for (uint32_t j = 0u; j < np; ++j) {
+                        for (uint32_t l = 0u; l < 16u; ++l) gacc[(j * 72u + s) * 16u + l] = o[j * 16u + l];
+                    }
+                }
+                for (uint32_t j = 0u; j < np; ++j) {                     // SwiGLU x weight -> the pick's h slot
+                    const uint32_t en = ent[first[e] + j0 + j], t = en >> 3, q = en & 7u;
+                    noc_read_async(g_cfg.dram_coord[0], p.pick_dram + t * 128u, TT_DS41_L1_PF_CPKB_ADDR, 128u, ID_SYNC);
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                    const float wt = pk1->wts[q];
+                    for (uint32_t i = 0u; i < TT_DS41_INTER_CHIP; ++i) {
+                        const float g = gacc[(j * 72u + (i >> 4)) * 16u + (i & 15u)], u = gacc[(j * 72u + 36u + (i >> 4)) * 16u + (i & 15u)];
+                        hb[i] = q38_f32_to_bf16(ds41_swiglu(g, u, m.lim) * wt);
+                    }
+                    noc_write_async(g_cfg.dram_coord[t & 7u], p.h_ag_dram + c * sh_h + (t >> 3) * 8192u + q * (TT_DS41_INTER_CHIP * 2u),
+                                    TT_DS41_L1_PF_CHB_ADDR, TT_DS41_INTER_CHIP * 2u, ID_SYNC);
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                }
+            }
+        }
+    }
+    ds41_pf_round(helper, nh);
+}
+
+// D2: every cold expert with picks: its 80 w2 strips decoded and applied to its (token, pick)s' gathered h (2,304 values) -> yc.
+// Uses B2's lists (CENT / CCNT / CTAB stay in L1 across the gather). Every core calls it (one round at the end).
+[[gnu::noinline]] static void ds41_pf_cold_dn(const Ds41MoeDesc &m, const Ds41PfMoe &p, uint32_t sh_h) {
+    const bool helper = !g_cfg.is_lead;
+    const uint32_t h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
+    if (helper) {
+        const uint32_t *cnt = (const uint32_t *)TT_DS41_L1_PF_CCNT_ADDR, *first = cnt + TT_DS41_EXPERTS;
+        const uint32_t *ent = (const uint32_t *)TT_DS41_L1_PF_CENT_ADDR, *tab = (const uint32_t *)TT_DS41_L1_PF_CTAB_ADDR;
+        const uint64_t arena = (uint64_t(p.arena_hi) << 32) | p.arena_lo;
+        const uint32_t gu_t = m.pad[0] & 0xFFu, dn_t = (m.pad[0] >> 8) & 0xFFu;
+        const uint32_t r13 = (TT_DS41_DIM / 256u) * ds41_iq_block_bytes(gu_t), r2 = (TT_DS41_MOE_INTER / 256u) * ds41_iq_block_bytes(dn_t);
+        constexpr uint32_t K = TT_DS41_MOE_INTER, KT = K / 16u, IC = TT_DS41_INTER_CHIP;
+        uint16_t *xl = (uint16_t *)TT_DS41_L1_PF_CXL_ADDR;
+        const uint16_t *tmp = (const uint16_t *)TT_DS41_L1_PF_CTMP_ADDR;
+        float *yacc = (float *)TT_DS41_L1_PF_CYACC_ADDR;
+        uint32_t turn = 0u;
+        for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+            if (cnt[e] == 0u) continue;
+            if ((turn++ % nh) != h) continue;
+            const uint64_t base = arena + uint64_t(tab[e]) * 64u + 2u * uint64_t(IC) * r13;
+            for (uint32_t j0 = 0u; j0 < cnt[e]; j0 += 32u) {
+                const uint32_t np = (cnt[e] - j0 < 32u) ? (cnt[e] - j0) : 32u;
+                for (uint32_t i = 0u; i < np * KT * 128u / 2u; ++i) {
+                    ((uint32_t *)xl)[i] = 0u;
+                }
+                for (uint32_t j = 0u; j < np; ++j) {                     // the pick's h from the 4 chips' shards into [4][144][8][16]
+                    const uint32_t en = ent[first[e] + j0 + j], t = en >> 3, q = en & 7u;
+                    for (uint32_t cc = 0u; cc < TT_DS41_CHIPS; ++cc) {
+                        noc_read_async(g_cfg.dram_coord[t & 7u], p.h_ag_dram + cc * sh_h + (t >> 3) * 8192u + q * (IC * 2u),
+                                       TT_DS41_L1_PF_CTMP_ADDR + cc * (IC * 2u), IC * 2u, ID_SYNC);
+                    }
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                    for (uint32_t kt = 0u; kt < KT; ++kt) {
+                        const uint32_t *src = (const uint32_t *)(tmp + kt * 16u);
+                        uint32_t *dst = (uint32_t *)(xl + (((j >> 3) * KT + kt) * 8u + (j & 7u)) * 16u);
+                        for (uint32_t w = 0u; w < 8u; ++w) dst[w] = src[w];
+                    }
+                }
+                for (uint32_t s = 0u; s < TT_DS41_MOE_DN_STRIPS; ++s) {
+                    ds41_pf_iq_strip(base + uint64_t(s) * 16u * r2, dn_t, K, TT_DS41_L1_W_STAGE_ADDR);
+                    wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+                    mvmul_setup(TT_Q38_WFMT_BF16, KT, TT_DS41_L1_PF_CXL_ADDR, true, false);
+                    mvmul_strip_groups<true>(TT_DS41_L1_W_STAGE_ADDR, TT_DS41_L1_PF_CXL_ADDR, KT * 256u, TT_DS41_L1_GEN_SCRATCH_ADDR, 512u, KT,
+                                             TT_Q38_WFMT_BF16, np, 0u, 0u, 0u, 0u);
+                    const float *o = (const float *)TT_DS41_L1_GEN_SCRATCH_ADDR;
+                    for (uint32_t j = 0u; j < np; ++j) {
+                        for (uint32_t l = 0u; l < 16u; ++l) yacc[(j * 80u + s) * 16u + l] = o[j * 16u + l];
+                    }
+                }
+                for (uint32_t j = 0u; j < np; ++j) {
+                    const uint32_t en = ent[first[e] + j0 + j], t = en >> 3, q = en & 7u;
+                    noc_write_async(g_cfg.dram_coord[t & 7u], p.yc_dram + ((t >> 3) * 6u + q) * 5120u, TT_DS41_L1_PF_CYACC_ADDR + j * 5120u, 5120u,
+                                    ID_SYNC);
+                    if ((j & 15u) == 15u) noc_wait_id(NOC0_BASE, ID_SYNC);
+                }
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+            }
+        }
+    }
+    ds41_pf_round(helper, nh);
+}
+
 [[maybe_unused, gnu::noinline]] static void ds41_pf_moe(const Ds41MoeDesc &m, const float *bias, const Ds41PfMoe &p) {
     const bool helper = !g_cfg.is_lead;
     const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
     const uint32_t m_pad = (p.n + TT_DS41_PF_PASS - 1u) & ~(TT_DS41_PF_PASS - 1u);
     const uint32_t sh_h = ((p.n + 7u) / 8u) * 8192u, sh_y = 10u * m_pad * 64u;
     constexpr uint32_t kRtr = TT_DS41_EXPERTS / 16u, kShGu = TT_DS41_MOE_GU_STRIPS, kDn = TT_DS41_MOE_DN_STRIPS;   // 24, 72, 80
+    const bool cold = (p.arena_lo | p.arena_hi) != 0u;
     // A: the router and the shared expert's w1 / w3 over the chunk
     ds41_pf_mm(Ds41PfMm{m.rtr_dram, TT_DS41_DIM, kRtr, TT_Q38_WFMT_BF16, m.rtr_sb, p.xn_dram, p.n, p.r_dram, 0u});
     ds41_pf_mm(Ds41PfMm{m.shgu_dram, TT_DS41_DIM, kShGu, TT_Q38_WFMT_BFP8, m.shgu_sb, p.xn_dram, p.n, p.r_dram, kRtr});
@@ -1033,6 +1287,9 @@ static void ds41_pf_mv_row(uint32_t n, Addr addr, uint32_t sb, uint32_t wfmt, ui
                     for (uint32_t e = 0u; e < 16u; ++e) {
                         row[kt * 16u + e] = xb[(kt * 8u + i) * 16u + e];
                     }
+                }
+                if (cold) {
+                    noc_write_async(g_cfg.dram_coord[t & 7u], p.xr_dram + (t >> 3) * (TT_DS41_DIM * 2u), TT_DS41_L1_PF_MROW_ADDR, TT_DS41_DIM * 2u, ID_SYNC);
                 }
                 float *logits = (float *)TT_DS41_L1_PF_MLOG_ADDR;
                 for (uint32_t s = 0u; s < kRtr; ++s) {
@@ -1083,6 +1340,10 @@ static void ds41_pf_mv_row(uint32_t n, Addr addr, uint32_t sb, uint32_t wfmt, ui
         }
     }
     ds41_pf_round(helper, nh);
+    // B2 (cold experts): w1 / w3 of each cold expert the chunk picks, decoded from the arena once and applied to its (token, pick)s
+    if (cold) {
+        ds41_pf_cold_gu(m, p, sh_h);
+    }
     // C: the h shards gathered
     ++g_round;
     if (g_cfg.core_idx == 0u) {
@@ -1092,7 +1353,11 @@ static void ds41_pf_mv_row(uint32_t n, Addr addr, uint32_t sb, uint32_t wfmt, ui
         wait_round(g_round);
     }
     ds41_pf_mark(0xE0000u);
-    // D: per token, down: strip s = sum over the resident picks (ascending id), then the shared expert
+    // D2 (cold experts): w2 of each cold expert on its (token, pick)s' gathered h -> yc
+    if (cold) {
+        ds41_pf_cold_dn(m, p, sh_h);
+    }
+    // D: per token, down: strip s = sum over the resident picks (ascending id), then the shared expert, then the cold picks
     if (helper) {
         uint16_t *x = (uint16_t *)TT_DS41_L1_PF_MROW_ADDR;                 // [7][2304] BF16
         float *yb = (float *)TT_DS41_L1_PF_MY_ADDR;                        // [80][8][16]
@@ -1114,6 +1379,16 @@ static void ds41_pf_mv_row(uint32_t n, Addr addr, uint32_t sb, uint32_t wfmt, ui
                 }
                 uint32_t cur_fmt = 0xFFFFFFFFu, cur_x = 0xFFFFFFFFu;
                 const float *o = (const float *)TT_DS41_L1_PF_MOUT_ADDR;
+                const float *ycb = (const float *)TT_DS41_L1_PF_YCB_ADDR;      // [6][80][16]: the cold picks' down outputs
+                if (cold && pk.n_miss != 0u) {
+                    for (uint32_t q = 0u; q < TT_DS41_TOP_K; ++q) {
+                        if (pk.slots[q] & TT_DS41_SLOT_MISS) {
+                            noc_read_async(g_cfg.dram_coord[t & 7u], p.yc_dram + ((t >> 3) * 6u + q) * 5120u, TT_DS41_L1_PF_YCB_ADDR + q * 5120u, 5120u,
+                                           ID_SYNC);
+                        }
+                    }
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                }
                 for (uint32_t s = 0u; s < kDn; ++s) {
                     float acc[16];
                     for (uint32_t l = 0u; l < 16u; ++l) {
@@ -1134,6 +1409,15 @@ static void ds41_pf_mv_row(uint32_t n, Addr addr, uint32_t sb, uint32_t wfmt, ui
                         }
                         for (uint32_t l = 0u; l < 16u; ++l) {
                             acc[l] = acc[l] + o[l];
+                        }
+                    }
+                    if (cold && pk.n_miss != 0u) {
+                        for (uint32_t q = 0u; q < TT_DS41_TOP_K; ++q) {
+                            if (pk.slots[q] & TT_DS41_SLOT_MISS) {
+                                for (uint32_t l = 0u; l < 16u; ++l) {
+                                    acc[l] = acc[l] + ycb[(q * kDn + s) * 16u + l];
+                                }
+                            }
                         }
                     }
                     for (uint32_t l = 0u; l < 16u; ++l) {
@@ -1274,7 +1558,8 @@ struct Ds41PfFwd {
     uint32_t r_dram, h_ag_dram, moe_y_dram, pick_dram;
     uint32_t dump_dram;                        // != 0: token dump_t's state after each layer, [layer][4][5120] F32 (channel 0)
     uint32_t dump_t;
-    uint32_t pad[38];
+    uint32_t arena_lo, arena_hi, cold_tab_dram, iq_tab_dram, xr_dram, yc_dram;   // the cold experts (D3-5b-5; arena 0: none)
+    uint32_t pad[32];
 };
 static_assert(sizeof(Ds41PfFwd) == 256u);
 
@@ -1392,7 +1677,8 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
         {
             const Ds41MoeDesc md = *(const Ds41MoeDesc *)TT_DS41_L1_ATT_MISC_ADDR;
             ds41_pf_moe(md, (const float *)TT_DS41_L1_ATT_MISC_ADDR + TT_DS41_MOE_MISC_BIAS,
-                        Ds41PfMoe{f.n, f.xn_dram, f.r_dram, f.h_ag_dram, f.moe_y_dram, f.pick_dram, {}});
+                        Ds41PfMoe{f.n, f.xn_dram, f.r_dram, f.h_ag_dram, f.moe_y_dram, f.pick_dram, l, f.arena_lo, f.arena_hi, f.cold_tab_dram,
+                                  f.iq_tab_dram, f.xr_dram, f.yc_dram, {}});
         }
         ds41_pf_mark(0xF1007u | (l << 4));
         ds41_pf_mhc_post(mh);
@@ -1402,60 +1688,6 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
     }
     if (root) {
         st.total_cycles = wall_clock_lo() - t0;
-    }
-}
-
-// ---------------------------------------------------------------------------------------------------------------------------------
-// Cold experts (D3-5b-5): IQ codes pulled from the pinned host arena and decoded on the helpers into BF16 strips the matvec reads.
-// The codebooks live in each helper's private L1 (above the mHC area; the host uploads them once a command).
-#define TT_DS41_L1_PF_IQTAB_ADDR 0x134000u    // helpers: iq2xxs_grid 2,048 B, iq2xs_grid 4,096, iq1s_grid 16,384, sign8 1,024, ksigns 128
-#define TT_DS41_PF_IQTAB_BYTES 23680u
-#define TT_DS41_L1_PF_IQCODE_ADDR 0x13A000u   // helpers: one strip's codes (16 rows, at most 16 x 20 x 74 B = 23,680 B, + 64 B alignment)
-#define TT_DS41_L1_PF_IQROW_ADDR 0x140000u    // helpers: one block's 256 decoded values (F32)
-static_assert(TT_DS41_L1_PF_IQTAB_ADDR >= TT_DS41_L1_MHC_END && TT_DS41_L1_PF_IQTAB_ADDR + TT_DS41_PF_IQTAB_BYTES <= TT_DS41_L1_PF_IQCODE_ADDR);
-static_assert(TT_DS41_L1_PF_IQCODE_ADDR + 23680u + 64u <= TT_DS41_L1_PF_IQROW_ADDR && TT_DS41_L1_PF_IQROW_ADDR + 1024u <= TT_BM_L1_TRACE_ADDR);
-
-static inline uint32_t ds41_iq_block_bytes(uint32_t type) {          // ggml types: IQ2_XXS 16, IQ2_XS 17, IQ1_M 29
-    return type == 16u ? 66u : (type == 17u ? 74u : 56u);
-}
-
-// One strip (16 rows of k values; row r's codes at src + r * row bytes in the arena) -> BF16 strip at stage (tensix rows, K = k).
-[[maybe_unused, gnu::noinline]] static void ds41_pf_iq_strip(uint64_t src, uint32_t type, uint32_t k, uint32_t stage) {
-    const uint32_t bb = ds41_iq_block_bytes(type), nb = k / 256u, rb = nb * bb;
-    // PCIe reads from a source that is not 64-byte aligned gave wrong data (queue344: strips of 9,504 / 10,656 B, every other one at
-    // 32 mod 64): read from the 64-byte boundary below and decode from the offset
-    const uint64_t a0 = src & ~63ull;
-    const uint32_t off = uint32_t(src - a0);
-    noc_read_pcie_async(a0, TT_DS41_L1_PF_IQCODE_ADDR, (off + 16u * rb + 63u) & ~63u, ID_SYNC);
-    noc_wait_id(NOC0_BASE, ID_SYNC);
-    const uint32_t codes = TT_DS41_L1_PF_IQCODE_ADDR + off;
-    const Ds41IqTables t{(const uint32_t *)TT_DS41_L1_PF_IQTAB_ADDR, (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 2048u),
-                         (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 6144u), (const uint8_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 23552u),
-                         (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 22528u)};
-    float *f = (float *)TT_DS41_L1_PF_IQROW_ADDR;
-    uint16_t *st = (uint16_t *)stage;
-    for (uint32_t r = 0u; r < 16u; ++r) {
-        for (uint32_t b = 0u; b < nb; ++b) {
-            const uint8_t *blk = (const uint8_t *)(codes + r * rb + b * bb);
-            if (type == 16u) {
-                ds41_iq2_xxs_to_f32(blk, f, t);
-            } else if (type == 17u) {
-                ds41_iq2_xs_to_f32(blk, f, t);
-            } else {
-                ds41_iq1_m_to_f32(blk, f, t);
-            }
-            for (uint32_t cl = 0u; cl < 256u; ++cl) {
-                st[ds41_bf16_strip_idx(r, b * 256u + cl)] = q38_f32_to_bf16(f[cl]);
-            }
-        }
-    }
-}
-
-// Helpers: the codebooks from DRAM (channel 0) into L1.
-[[maybe_unused]] static inline void ds41_pf_iq_load_tables(uint32_t tab_dram) {
-    if (!g_cfg.is_lead) {
-        noc_read_async(g_cfg.dram_coord[0], tab_dram, TT_DS41_L1_PF_IQTAB_ADDR, TT_DS41_PF_IQTAB_BYTES, ID_SYNC);
-        noc_wait_id(NOC0_BASE, ID_SYNC);
     }
 }
 

@@ -53,6 +53,7 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         return 2;
     }
     o.dump = dump_pos != 0xFFFFFFFFu;
+    o.cold_arena = prefill;                                              // the prefill computes the cold experts on the device (D3-5b-5)
     std::vector<std::pair<std::string, std::vector<int32_t>>> items;
     {
         std::ifstream f(prompts);

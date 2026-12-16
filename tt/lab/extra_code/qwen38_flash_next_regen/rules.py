@@ -105,6 +105,8 @@ def rules(ctx):
     ctx.rule(['_out/cpuk.stamp', *cpuk_libs], 'tools/build_cpu_kernels.sh',
              cmd=['bash', 'tools/build_cpu_kernels.sh', '_out/cpuk.stamp'])
     lane_opts = ['-isystem', '../../../../include', '-isystem', '../../../../third_party/strata-ggml/ggml/include']
+    ctx.rule('_out/ds41_iqtab.o', 'src/ds41_iqtab.cpp', cmd=['g++', *compile_opts, *lane_opts, '-isystem', '../../../../third_party/strata-ggml/ggml/src',
+             '-MMD', '-c', 'src/ds41_iqtab.cpp', '-o', '_out/ds41_iqtab.o'], depfile='_out/ds41_iqtab.d')
     for file in ['qwen38_cpu_lane_pool.cpp', 'qwen38_cpu_lane_pool_test.cpp', 'ds41_lane.cpp']:
         o_file = f'_out/{file.replace(".cpp", ".o")}'
         ctx.rule(o_file, f'src/{file}', cmd=['g++', *compile_opts, *lane_opts, '-MMD', '-c', f'src/{file}', '-o', o_file],
@@ -115,7 +117,7 @@ def rules(ctx):
 
     # tt-lab links the lane pool too: its `serve` builds the same engine (qwen38_engine.h registers the pool when the lane is on).
     target = '_out/tt-lab'
-    tt_lab_inputs = [*o_files, '_out/qwen38_cpu_lane_pool.o', '_out/ds41_lane.o']
+    tt_lab_inputs = [*o_files, '_out/qwen38_cpu_lane_pool.o', '_out/ds41_lane.o', '_out/ds41_iqtab.o']
     ctx.rule(target, [*tt_lab_inputs, *cpuk_libs],
              cmd=['g++', *compile_opts, *tt_lab_inputs, *cpuk_libs, '-o', target, '-ldl', '-lpthread', '-lm'])
 

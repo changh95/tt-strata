@@ -18,6 +18,7 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ds41_attn_math.h"
@@ -40,10 +41,17 @@ struct Options {
     bool lane = true;
     uint32_t lane_threads = 7u;
     bool dump = false;
+    bool cold_arena = false;    // D3-5b-5: pin the cold experts' IQ codes for the prefill (ds41-run --prefill)
 };
 
 class Engine {
   public:
+    ~Engine() {
+        for (auto &a : arenas_) {
+            if (a.pinned) rt_.session().unpin_host_ro(a);
+        }
+    }
+
     void open(TtFirmwareBackend backend, const uint8_t *fw, size_t fw_size, const Options &o) {
         opt_ = o;
         rt_.open(backend, nullptr, 4u, fw, fw_size);
@@ -141,12 +149,16 @@ class Engine {
         // the descriptor (Ds41PfFwd, ds41_pf.h): the pool's phases share its space
         const uint32_t att_ag = pf_.pool, qy = att_ag + 4u * 6u * m_pad * 64u, oa_ag = qy + 64u * m_pad * 64u, att_y = oa_ag + 4u * 16u * m_pad * 64u;
         const uint32_t r_out = pf_.pool, h_ag = r_out + 12u * m_pad * 64u, moe_y = h_ag + 4u * ((n + 7u) / 8u) * 8192u;
-        uint32_t fd[64] = {};
-        const uint32_t vals[26] = {p0, n, pf_.embed, pf_.engram_x[0], pf_.engram_x[1], pf_.pool, pf_.gate, pf_.h, pf_.pre, pf_.par, pf_.xn,
-                                   att_ag, pf_.xq, pf_.lat, pf_.ixw, qy, pf_.woa_x, oa_ag, pf_.wob_x, att_y, r_out, h_ag, moe_y, pf_.picks,
-                                   dump_t >= 0 ? pf_.dump : 0u, dump_t >= 0 ? uint32_t(dump_t) : 0u};
-        std::memcpy(fd, vals, sizeof(vals));
-        for (size_t c = 0; c < NC; ++c) rt_.session().write_dram(c, 0u, pf_.desc, fd, sizeof(fd));
+        for (size_t c = 0; c < NC; ++c) {                                // per chip: its own arena's IOVA
+            uint32_t fd[64] = {};
+            const uint64_t iova = arenas_.empty() ? 0u : arenas_[c].iova;
+            const uint32_t vals[32] = {p0, n, pf_.embed, pf_.engram_x[0], pf_.engram_x[1], pf_.pool, pf_.gate, pf_.h, pf_.pre, pf_.par, pf_.xn,
+                                       att_ag, pf_.xq, pf_.lat, pf_.ixw, qy, pf_.woa_x, oa_ag, pf_.wob_x, att_y, r_out, h_ag, moe_y, pf_.picks,
+                                       dump_t >= 0 ? pf_.dump : 0u, dump_t >= 0 ? uint32_t(dump_t) : 0u,
+                                       uint32_t(iova), uint32_t(iova >> 32), cold_tab_dram_, iq_tab_dram_, pf_.xr, pf_.yc};
+            std::memcpy(fd, vals, sizeof(vals));
+            rt_.session().write_dram(c, 0u, pf_.desc, fd, sizeof(fd));
+        }
         (void)n_pass;
         // TT_DS41_OP_FORWARD_PF
         ++seq_;
@@ -510,6 +522,7 @@ class Engine {
             md.shdn_dram = dShDn; md.shdn_sb = q38bm_rt::align64(TT_DS41_MOE_INTER * 17u);
             md.gu_dram = dGu; md.gu_sb = sbGu; md.dn_dram = dDn; md.dn_sb = sbDn; md.slot_dram = dSlot;
             md.lim = clamp_.at(l); md.lim_sh = clamp_sh_.at(l);
+            md.pad[0] = pack_tensor(b + "ffn_gate_exps.weight").type | (pack_tensor(b + "ffn_down_exps.weight").type << 8);   // cold experts' IQ types
             std::memcpy(mm.data(), &md, sizeof(md));
             const auto bias = f32(b + "exp_probs_b.bias");
             std::memcpy(mm.data() + TT_DS41_MOE_MISC_BIAS, bias.data(), bias.size() * 4u);
@@ -568,6 +581,57 @@ class Engine {
             if (!t) throw std::runtime_error("ds41: Engram table missing");
             etab_[k] = t;
         }
+        if (opt_.cold_arena) build_cold_arena();
+    }
+
+    // D3-5b-5: the cold experts' IQ codes, one pinned arena a chip (the owner's 2026-12-16 decision: about 20.4 GB a chip, probed in
+    // queue329). For each layer and expert the device does not hold, in layer then expert order: the chip's gate rows [576 c, ..),
+    // up rows (the same), down rows [1,280 c, ..), copied from the pack. Every part is a multiple of 64 B (576 and 1,280 rows), so the
+    // entries need no padding; the offset table holds offset / 64 ([layer][384], 0xFFFFFFFF for a resident expert).
+    void build_cold_arena() {
+        constexpr uint32_t NC = TT_DS41_CHIPS, E = TT_DS41_EXPERTS;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint32_t> tab(size_t(TT_DS41_LAYERS) * E, 0xFFFFFFFFu);
+        struct Ent { uint32_t l, e; uint64_t off, r13, r2; };
+        std::vector<Ent> ents;
+        uint64_t off = 0;
+        for (uint32_t l = 0; l < opt_.n_layers; ++l) {
+            const auto &le = lane_[l];
+            const uint64_t r13 = uint64_t(le.g->shape[0]) / 256u * block_bytes(le.g->type), r2 = uint64_t(le.d->shape[0]) / 256u * block_bytes(le.d->type);
+            for (uint32_t e = 0; e < E; ++e) {
+                if (!(slots_[l][e] & TT_DS41_SLOT_MISS)) continue;
+                tab[size_t(l) * E + e] = uint32_t(off / 64u);
+                ents.push_back({l, e, off, r13, r2});
+                off += 2u * TT_DS41_INTER_CHIP * r13 + uint64_t(TT_DS41_DIM_CHIP) * r2;
+            }
+        }
+        arenas_.resize(NC);
+        for (size_t c = 0; c < NC; ++c) arenas_[c] = rt_.session().alloc_host_arena(c, size_t(off), size_t(NC - c) * size_t(off));
+        std::vector<std::thread> th;
+        for (size_t c = 0; c < NC; ++c) {
+            th.emplace_back([&, c]() {
+                uint8_t *va = arenas_[c].va;
+                for (const Ent &en : ents) {
+                    const auto &le = lane_[en.l];
+                    const uint64_t gu = uint64_t(TT_DS41_INTER_CHIP) * en.r13;
+                    std::memcpy(va + en.off, le.g->data + (uint64_t(en.e) * TT_DS41_MOE_INTER + c * TT_DS41_INTER_CHIP) * en.r13, gu);
+                    std::memcpy(va + en.off + gu, le.u->data + (uint64_t(en.e) * TT_DS41_MOE_INTER + c * TT_DS41_INTER_CHIP) * en.r13, gu);
+                    std::memcpy(va + en.off + 2u * gu, le.d->data + (uint64_t(en.e) * TT_DS41_DIM + c * TT_DS41_DIM_CHIP) * en.r2,
+                                uint64_t(TT_DS41_DIM_CHIP) * en.r2);
+                }
+            });
+        }
+        for (auto &t : th) t.join();
+        for (size_t c = 0; c < NC; ++c) {
+            rt_.session().pin_host_arena_ro(arenas_[c], false);
+            rt_.session().seal_host_ro(arenas_[c]);
+        }
+        cold_tab_dram_ = put_ch0(tab.data(), uint32_t(tab.size() * 4u));
+        std::vector<uint8_t> blob(23680u);
+        ds41_iq_tables_blob(blob.data());
+        iq_tab_dram_ = put_ch0(blob.data(), uint32_t(blob.size()));
+        std::fprintf(stderr, "[ds41] cold arena: %zu experts, %.3f GB a chip pinned (IOVA chip 0 0x%llx), %.1f s\n", ents.size(), double(off) / 1e9,
+                     (unsigned long long)arenas_[0].iova, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
 
     // The prefill buffers (D3-5b-6), sized for kPfChunk tokens, after the decode weights (decode leaves about 105 MB a channel):
@@ -575,7 +639,7 @@ class Engine {
     // pass-interleaved ds41_pf_mm inputs, the embedding rows (token-interleaved), the window latents; small arrays on channel 0.
     struct PfBufs {
         uint32_t h = 0, pool = 0, xn = 0, xq = 0, woa_x = 0, wob_x = 0, engram_x[2] = {0, 0}, embed = 0, lat = 0;
-        uint32_t pre = 0, par = 0, gate = 0, ixw = 0, picks = 0, dump = 0, desc = 0;
+        uint32_t pre = 0, par = 0, gate = 0, ixw = 0, picks = 0, dump = 0, desc = 0, xr = 0, yc = 0;
         bool ok = false;
     } pf_;
 
@@ -593,6 +657,8 @@ class Engine {
         for (uint32_t k = 0; k < 2u; ++k) pf_.engram_x[k] = rt_.alloc_dram_all_ch(ppc * TT_DS41_ENGRAM_IN * 64u);
         pf_.embed = rt_.alloc_dram_all_ch((C / 8u) * D * 4u);
         pf_.lat = rt_.alloc_dram_all_ch(((127u + C + 7u) / 8u) * 1024u);
+        pf_.xr = rt_.alloc_dram_all_ch((C / 8u) * D * 2u);                // the cold stages' token rows, token-interleaved
+        pf_.yc = rt_.alloc_dram_all_ch((C / 8u) * 6u * 5120u);           // each cold pick's down output
         pf_.pre = rt_.alloc_dram_ch0(C * 16u);
         pf_.par = rt_.alloc_dram_ch0(C * 128u);
         pf_.gate = rt_.alloc_dram_ch0(C * 16u);
@@ -752,6 +818,8 @@ class Engine {
     const GgufTensor *etab_[2] = {nullptr, nullptr};
     uint32_t gdesc_ = 0, embed_in_ = 0, engram_in_ = 0, lane_rec_ = 0, dump_dram_ = 0;
     uint32_t seq_ = 0x00100000u, last_tag_ = 0u, lane_records_ = 0u;
+    std::vector<PinnedHostArena> arenas_;
+    uint32_t cold_tab_dram_ = 0, iq_tab_dram_ = 0;
     double lane_ms_ = 0.0, load_s_ = 0.0;
 };
 
