@@ -68,7 +68,7 @@ bool run_qb2_mm_bench(TtFirmwareBackend backend, const char *sim_path, size_t ch
 bool run_qb2_hostread_bench(TtFirmwareBackend backend, const char *sim_path, size_t chips, size_t arena_mib, size_t repeat,
                             bool iatu, bool small_pages);
 
-// tt-strata Q-L B2, the large-pin probe (`bench-hostread --pin-mib N`): pins `pin_mib` MiB (1024..16384, even) of anonymous
+// tt-strata Q-L B2, the large-pin probe (`bench-hostread --pin-mib N`): pins `pin_mib` MiB (1024..19460, even) of anonymous
 // MADV_HUGEPAGE memory a chip as one pin, or with `chunk_mib` 1024 as 1 GiB pins; prints each pin's IOVA range; verifies every word
 // from the device; times a stream over the whole pin and expert / TP4-quarter fetches at its start, middle, end and across a 4 GiB
 // IOVA multiple; unpins. Refuses to start unless MemAvailable exceeds the pins + 64 GiB. Returns 0 pass, 1 a verified word differed,

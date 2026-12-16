@@ -41,7 +41,7 @@ void usage(const char *program) {
         << "       " << program << " bench-eth (--sim LIBTTSIM | --device) [--repeat N]\n"
         << "       " << program << " bench-mm (--sim LIBTTSIM | --device) [--chips 1|4] [--repeat N]\n"
         << "       " << program << " bench-hostread --device [--chips 1|4] [--mib 64..1024] [--iatu] [--small-pages] [--repeat N]\n"
-        << "       " << program << " bench-hostread --device [--chips 1|4] --pin-mib 1024..16384 [--chunk-mib 0|1024] [--repeat N]\n"
+        << "       " << program << " bench-hostread --device [--chips 1|4] --pin-mib 1024..19460 [--chunk-mib 0|1024] [--repeat N]\n"
         << "       " << program << " bench-hostread --device [--chips 1|4] --write-bytes 64..61376 [--exchange 64..65536] [--repeat N]\n"
         << "       " << program << " bench-hostread --device [--chips 1|4] --bulk-mib 2..64 [--cores 1..64] [--slots 1..15] [--repeat N]\n"
         << "       " << program << " bench-hostread --device [--chips 1|4] --dram-bar-mib 8..1024 [--repeat N]\n"

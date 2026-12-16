@@ -436,14 +436,17 @@ bool run_qb2_hostread_bench(TtFirmwareBackend backend, const char *sim_path, siz
 }
 
 // ============================================================================
-// tt-strata Q-L B2 large-pin probe (`bench-hostread --pin-mib N [--chunk-mib 1024]`): pins up to 16 GiB of anonymous memory a
+// tt-strata Q-L B2 large-pin probe (`bench-hostread --pin-mib N [--chunk-mib 1024]`): pins up to 19,460 MiB of anonymous memory a
 // chip (the owner's steps, CLAUDE.md: 1 -> 4 -> 17 GB a chip; 17 GB = --pin-mib 16214), as one pin or as 1 GiB pins, records each pin's IOVA range, verifies every word from the device, times a stream over the
 // whole pin and expert-sized fetches at its start, middle, end and across any 4 GiB IOVA boundary, then unpins.
 // ============================================================================
 
 namespace {
 
-constexpr size_t hostpin_max_bytes = 16ull << 30;     // 16 GiB a chip: Qwen's experts in bfp4 are 16.99 GB a chip (TP4 quarters)
+// 19,460 MiB a chip (owner, 2026-12-16: DeepSeek's cold IQ codes for prefill, 20,405,168,640 B a chip, rounded up to 2 MiB pages);
+// B2's Qwen host copy needs 16 GiB a chip (16.99 GB of bfp4 TP4 quarters).
+constexpr size_t hostpin_max_mib = 19460u;
+constexpr size_t hostpin_max_bytes = size_t(hostpin_max_mib) << 20;
 constexpr size_t hostpin_headroom_bytes = 64ull << 30; // MemAvailable must exceed all pins by this before anything is mapped
 constexpr size_t hostpin_piece_bytes = 1ull << 30;     // the device reads a pin in pieces of at most 1 GiB
 constexpr int hostpin_exit_refused = 5;                // a PIN_PAGES refusal: everything was released, nothing was read
@@ -561,7 +564,7 @@ int run_qb2_hostpin_probe(TtFirmwareBackend backend, const char *sim_path, size_
     }
     const size_t pin_bytes = pin_mib << 20, chunk_bytes = chunk_mib << 20;
     if (pin_mib < 1024u || pin_bytes > hostpin_max_bytes || pin_mib % 2u != 0u) {
-        throw std::runtime_error("bench-hostread: --pin-mib 1024 .. 16384 a chip, even (2 MiB pages)");
+        throw std::runtime_error("bench-hostread: --pin-mib 1024 .. 19460 a chip, even (2 MiB pages)");
     }
     if (chunk_mib != 0u && chunk_mib != 1024u) {
         throw std::runtime_error("bench-hostread: --chunk-mib 0 (one pin a chip) or 1024 (1 GiB pins)");
