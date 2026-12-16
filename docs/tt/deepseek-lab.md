@@ -1840,3 +1840,16 @@ stopped the engine 54 s into its load: PSI full avg10 21.8% with 170 GiB availab
 the pack form, which streams the 138 GB pack through the page cache) still ran beside the engine's load. `cpu.sh` stops CPU jobs only
 when it sees one of its timed tools, and a server queue runs none of them. queue353's four engine loads without that job peaked at
 PSI full 7.2%. Run 2 (queue355, the same frozen script) waits until no ds_ref runs; run 1's logs are in `ql/d6c/run1-memguard/`.
+
+### D4a gate: the server part, run 2 (queue355, 2026-12-17) — PASS
+
+The same frozen `ql/d6c/qld6c.sh` (md5 46f85884), with nothing else on the CPU. Memory pressure stayed low (PSI full avg10 <= 4.7%).
+- **Start-up replay** (`--replay-gate require`): all 13 records equal from the first generated token to the last (chat 96/96, code
+  96/96, document 96/96, fact 62/62, json 89/89, list 96/96, math 96/96, multilingual 37/37, prose 96/96, refactor 96/96, sky 26/26,
+  story 96/96, summary 70/70). Load plus replay: 392 s (load 120 s; replay about 270 s at today's speed).
+- **The unmodified server** (`server_e2e.py --phases serve`): every check passed: /health (deepseek-v4.1-flash, context 131,072,
+  one engine), greedy chat "Paris" (2 tokens, stop), the repeat identical, streamed (first content after 1.24 s), the server's default
+  sampling (temperature 1.0) "Paris", /v1/models, SIGTERM: server exit 0, engine and chips free at once.
+- **GSM8K's first 10 through the server** (`ds41_server_gsm8k.py`, greedy, thinking off, 512 new tokens): **10 / 10** (gate >= 9).
+- Not yet checked through the server: a client that hangs up mid-stream (the server's STOP). The protocol smoke checked STOP
+  (queue353); queue357 (`multi_e2e.py`, one client: throughput at 1K, cancel, queue) runs it after the needles.
