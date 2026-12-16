@@ -93,11 +93,13 @@ def cmd_run(ns) -> int:
         text = tok.decode(r["tokens"], skip_special_tokens=True) if r["tokens"] else ""
         ok = r["err"] is None and str(p["passkey"]) in text.replace(",", "").replace(" ", "")
         row = {"name": p["name"], "tokens": len(p["prompt_ids"]), "passkey": p["passkey"], "answer": text, "ok": ok, "err": r["err"],
-               "prompt_ms": float(r["done"][3]) if r["done"] else None, "t_first_token_s": r["t_first_token"]}
+               "prompt_ms": float(r["done"][3]) if r["done"] else None, "t_first_token_s": r["t_first_token"], "done": r["done"]}
+        if r["done"] and float(r["done"][4]) > 0 and int(r["done"][1]) > 1:   # decode steps after the prompt's own token
+            row["decode_tok_s"] = round((int(r["done"][1]) - 1) / (float(r["done"][4]) / 1000.0), 3)
         rep["rows"].append(row)
         out.write_text(json.dumps(rep, indent=1))
         print(f"{p['name']}: {len(p['prompt_ids'])} tokens, passkey {p['passkey']}, answer {text!r} {'ok' if ok else 'WRONG'}, "
-              f"prompt {row['prompt_ms']} ms", flush=True)
+              f"prompt {row['prompt_ms']} ms, decode {row.get('decode_tok_s')} tok/s", flush=True)
     eng.send("QUIT")
     try:
         rep["rc"] = eng.p.wait(timeout=300)
