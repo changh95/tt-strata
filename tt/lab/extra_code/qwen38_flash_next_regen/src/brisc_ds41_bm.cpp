@@ -91,7 +91,7 @@ using namespace q38bm;
 // X's DRAM base (channel 0, passes of [4][K/16][8][16] BF16), layer_end Y's DRAM base (strip-major), rows = the tokens m.
 // total_cycles = the whole call on the root; bench_errors = 1 if ds41_pf_mm refused the shapes.
 [[gnu::noinline, gnu::optimize("Os")]] static void run_ds41_pf_mm_test(const BmCmd &cmd, volatile BmStatus &st) {
-    const Ds41PfMm a{cmd.arg0, cmd.arg1, cmd.arg2, cmd.arg3, cmd.arg4, cmd.layer_start, cmd.rows, cmd.layer_end};
+    const Ds41PfMm a{cmd.arg0, cmd.arg1, cmd.arg2, cmd.arg3, cmd.arg4, cmd.layer_start, cmd.rows, cmd.layer_end, 0u};
     const uint32_t t0 = wall_clock_lo();
     const bool ok = ds41_pf_mm(a);
     if (g_cfg.core_idx == 0u) {
@@ -114,6 +114,21 @@ using namespace q38bm;
     if (g_cfg.core_idx == 0u) {
         st.total_cycles = wall_clock_lo() - t0;
         st.stage_cycles[0] = t1 - t0;
+    }
+}
+#endif
+
+#if defined(TT_DS41_TEST)
+// D3-5b-3a: ds41_pf_attn_kv for one layer; arg0 = the Ds41PfAttn (channel 0), arg1 = the layer's misc block (16 KB, channel 0).
+[[gnu::noinline, gnu::optimize("Os")]] static void run_ds41_pf_kv_test(const BmCmd &cmd, volatile BmStatus &st) {
+    ds41_root_load_mcast(cmd.arg1, TT_DS41_L1_ATT_MISC_ADDR, 16384u);
+    ds41_root_load_mcast(cmd.arg0, TT_DS41_L1_MHC_PARAMS_ADDR, 64u);
+    const Ds41PfAttn p = *(const Ds41PfAttn *)TT_DS41_L1_MHC_PARAMS_ADDR;
+    const Ds41AttnDesc a = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+    const uint32_t t0 = wall_clock_lo();
+    ds41_pf_attn_kv(a, p);
+    if (g_cfg.core_idx == 0u) {
+        st.total_cycles = wall_clock_lo() - t0;
     }
 }
 #endif
@@ -411,6 +426,9 @@ using namespace q38bm;
     }
     else if (cmd.op == TT_DS41_OP_PF_MHC_TEST) {
         run_ds41_pf_mhc_test(cmd, st);
+    }
+    else if (cmd.op == TT_DS41_OP_PF_KV_TEST) {
+        run_ds41_pf_kv_test(cmd, st);
     }
 #endif
     if (g_trace_on) {
