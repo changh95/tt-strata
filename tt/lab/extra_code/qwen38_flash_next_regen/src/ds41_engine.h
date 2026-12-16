@@ -85,6 +85,97 @@ class Engine {
         return h;
     }
 
+    // ------------------------------------------------------------------------------------------------ prefill (D3-5b-6)
+    static constexpr uint32_t kPfChunk = 2048u;
+
+    // The prompt's positions [p0, p0 + n) through TT_DS41_OP_FORWARD_PF (n <= kPfChunk; p0 even: every chunk but the prompt's last
+    // has n even). The caches come out as decode leaves them; MISS picks contribute nothing yet (the cold experts are D3-5b-5).
+    // dump_t >= 0: the state of chunk token dump_t after every layer into *dump ([layer][4][5120] F32). Returns the seconds.
+    double prefill_chunk(const std::vector<int32_t> &hist, uint32_t p0, uint32_t n, int32_t dump_t = -1, std::vector<float> *dump = nullptr) {
+        constexpr uint32_t D = TT_DS41_DIM, NC = TT_DS41_CHIPS;
+        if (n == 0u || n > kPfChunk) throw std::runtime_error("ds41: prefill chunk of " + std::to_string(n) + " tokens");
+        if (p0 + n > opt_.max_ctx) throw std::runtime_error("ds41: prefill past max_ctx");
+        if (!pf_.ok) alloc_prefill();
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint32_t m_pad = (n + 31u) & ~31u, n_pass = m_pad / 32u;
+        // the embedding rows: token t on channel t & 7
+        {
+            const size_t rb = embd_rb_ ? embd_rb_ : (embd_rb_ = size_t(D / 256u) * 176u);
+            std::vector<float> e(D);
+            for (uint32_t t = 0; t < n; ++t) {
+                ds41_dequant(embd_->type, embd_->data + size_t(uint32_t(hist.at(p0 + t))) * rb, e.data(), D);
+                for (size_t c = 0; c < NC; ++c) rt_.session().write_dram(c, t & 7u, pf_.embed + (t >> 3) * (D * 4u), e.data(), D * 4u);
+            }
+        }
+        // the Engram rows of both Engram layers, ds41_pf_mm's layout (K 6,144), pass p on channel p & 7
+        {
+            constexpr uint32_t K = TT_DS41_ENGRAM_IN, KT = K / 16u;
+            std::vector<uint16_t> pass[2];
+            pass[0].assign(size_t(32u) * K, 0u);
+            pass[1].assign(size_t(32u) * K, 0u);
+            std::vector<float> row(TT_DS41_ENGRAM_DIM);
+            for (uint32_t t = 0; t < n; ++t) {
+                const uint32_t r8 = t % 32u, g = r8 >> 3, lr = r8 & 7u;
+                int64_t rows[2][TT_DS41_ENGRAM_ROWS];
+                engram_rows(hist, p0 + t, rows);
+                for (uint32_t L = 0; L < 2u; ++L) {
+                    for (uint32_t j = 0; j < TT_DS41_ENGRAM_ROWS; ++j) {
+                        ds41_dequant(etab_[L]->type, etab_[L]->data + size_t(rows[L][j]) * 144u, row.data(), TT_DS41_ENGRAM_DIM);
+                        for (uint32_t d = 0; d < TT_DS41_ENGRAM_DIM; ++d) {
+                            const uint32_t k = j * TT_DS41_ENGRAM_DIM + d;
+                            pass[L][((size_t(g) * KT + k / 16u) * 8u + lr) * 16u + (k & 15u)] = q38_f32_to_bf16(row[d]);
+                        }
+                    }
+                }
+                if (r8 == 31u || t + 1u == n) {
+                    const uint32_t pp = t / 32u;
+                    for (uint32_t L = 0; L < 2u; ++L) {
+                        for (size_t c = 0; c < NC; ++c)
+                            rt_.session().write_dram(c, pp & 7u, pf_.engram_x[L] + (pp >> 3) * (K * 64u), pass[L].data(), size_t(K) * 64u);
+                        std::fill(pass[L].begin(), pass[L].end(), uint16_t(0));
+                    }
+                }
+            }
+        }
+        // the descriptor (Ds41PfFwd, ds41_pf.h): the pool's phases share its space
+        const uint32_t att_ag = pf_.pool, qy = att_ag + 4u * 6u * m_pad * 64u, oa_ag = qy + 64u * m_pad * 64u, att_y = oa_ag + 4u * 16u * m_pad * 64u;
+        const uint32_t r_out = pf_.pool, h_ag = r_out + 12u * m_pad * 64u, moe_y = h_ag + 4u * ((n + 7u) / 8u) * 8192u;
+        uint32_t fd[64] = {};
+        const uint32_t vals[26] = {p0, n, pf_.embed, pf_.engram_x[0], pf_.engram_x[1], pf_.pool, pf_.gate, pf_.h, pf_.pre, pf_.par, pf_.xn,
+                                   att_ag, pf_.xq, pf_.lat, pf_.ixw, qy, pf_.woa_x, oa_ag, pf_.wob_x, att_y, r_out, h_ag, moe_y, pf_.picks,
+                                   dump_t >= 0 ? pf_.dump : 0u, dump_t >= 0 ? uint32_t(dump_t) : 0u};
+        std::memcpy(fd, vals, sizeof(vals));
+        for (size_t c = 0; c < NC; ++c) rt_.session().write_dram(c, 0u, pf_.desc, fd, sizeof(fd));
+        (void)n_pass;
+        // TT_DS41_OP_FORWARD_PF
+        ++seq_;
+        while (seq_ == 0u || seq_ == 0xB007B472u || seq_ == TT_BM_OP_STOP) ++seq_;
+        BmCmd cmd{};
+        cmd.seq = seq_;
+        cmd.op = TT_DS41_OP_FORWARD_PF;
+        cmd.rows = 1u;
+        cmd.arg0 = gdesc_;
+        cmd.arg1 = pf_.desc;
+        for (size_t c = 0; c < NC; ++c)
+            rt_.session().write_root_l1(c, TT_BM_L1_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, sizeof(cmd) - 4u);
+        for (size_t c = 0; c < NC; ++c) rt_.session().write_root_l1_u32(c, TT_BM_L1_CMD_ADDR, cmd.seq);
+        const auto tc = std::chrono::steady_clock::now();
+        for (;;) {
+            bool done = true;
+            for (size_t c = 0; c < NC; ++c) done = done && rt_.session().read_root_l1_u32(c, TT_BM_L1_STATUS_ADDR) == cmd.seq;
+            if (done) break;
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count() > 900.0)
+                throw std::runtime_error("ds41: FORWARD_PF timed out");
+        }
+        if (dump_t >= 0 && dump) {
+            dump->assign(size_t(n_layers()) * TT_DS41_HC * D, 0.0f);
+            rt_.session().read_dram(0u, 0u, pf_.dump, dump->data(), dump->size() * 4u);
+        }
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    }
+
+    uint32_t n_layers() const { return opt_.n_layers ? opt_.n_layers : TT_DS41_LAYERS; }
+
   private:
     // ------------------------------------------------------------------------------------------------ the pack
     void open_pack() {
@@ -466,6 +557,40 @@ class Engine {
             if (!t) throw std::runtime_error("ds41: Engram table missing");
             etab_[k] = t;
         }
+    }
+
+    // The prefill buffers (D3-5b-6), sized for kPfChunk tokens, after the decode weights (decode leaves about 105 MB a channel):
+    // the states, one pool shared by the Engram's / attention's / MoE's gathered buffers (never live together), the
+    // pass-interleaved ds41_pf_mm inputs, the embedding rows (token-interleaved), the window latents; small arrays on channel 0.
+    struct PfBufs {
+        uint32_t h = 0, pool = 0, xn = 0, xq = 0, woa_x = 0, wob_x = 0, engram_x[2] = {0, 0}, embed = 0, lat = 0;
+        uint32_t pre = 0, par = 0, gate = 0, ixw = 0, picks = 0, dump = 0, desc = 0;
+        bool ok = false;
+    } pf_;
+
+    void alloc_prefill() {
+        constexpr uint32_t C = kPfChunk, D = TT_DS41_DIM, ppc = (C / 32u + 7u) / 8u;   // passes a channel
+        pf_.h = rt_.alloc_dram_all_ch(10u * C * 1024u);
+        const uint32_t eng = 4u * 50u * C * 64u;
+        const uint32_t att = (4u * 6u + 64u + 4u * 16u + 4u * 10u) * C * 64u;
+        const uint32_t moe = 12u * C * 64u + 4u * (C / 8u) * 8192u + 4u * 10u * C * 64u;
+        pf_.pool = rt_.alloc_dram_all_ch(std::max(eng, std::max(att, moe)));
+        pf_.xn = rt_.alloc_dram_all_ch(ppc * D * 64u);
+        pf_.xq = rt_.alloc_dram_all_ch(ppc * TT_DS41_Q_LORA * 64u);
+        pf_.woa_x = rt_.alloc_dram_all_ch(2u * ppc * 4096u * 64u);
+        pf_.wob_x = rt_.alloc_dram_all_ch(ppc * 8192u * 64u);
+        for (uint32_t k = 0; k < 2u; ++k) pf_.engram_x[k] = rt_.alloc_dram_all_ch(ppc * TT_DS41_ENGRAM_IN * 64u);
+        pf_.embed = rt_.alloc_dram_all_ch((C / 8u) * D * 4u);
+        pf_.lat = rt_.alloc_dram_all_ch(((127u + C + 7u) / 8u) * 1024u);
+        pf_.pre = rt_.alloc_dram_ch0(C * 16u);
+        pf_.par = rt_.alloc_dram_ch0(C * 128u);
+        pf_.gate = rt_.alloc_dram_ch0(C * 16u);
+        pf_.ixw = rt_.alloc_dram_ch0(C * 128u);
+        pf_.picks = rt_.alloc_dram_ch0(C * 128u);
+        pf_.dump = rt_.alloc_dram_ch0(TT_DS41_LAYERS * TT_DS41_HC * D * 4u);
+        pf_.desc = rt_.alloc_dram_ch0(256u);
+        pf_.ok = true;
+        std::fprintf(stderr, "[ds41] prefill buffers for %u tokens: DRAM %u MB a chip used\n", C, rt_.dram_used_mb());
     }
 
     std::vector<int64_t> i64(const std::string &name) const {
