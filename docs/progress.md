@@ -1324,3 +1324,5 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
 - **D3-5b-6 (queue340-343):** the prefill forward runs end to end (FORWARD_PF in the main image, `ds41-run --prefill`) after a stack
   overflow was found with phase markers; on 'fact' with the lane off, layers 0-6 agree with decode to 0.3-0.7% and the first 6 tokens
   match; a layer-7 step (5.9%, likely the pick flip seen in D3-4 at the same place) failed the smoke's 5% bar. Next: cold experts.
+- **D3-5b-5a PASS (queue345):** cold-expert IQ strips pulled from a pinned host arena and decoded on the helpers into BF16 strips,
+  bit-exact (3 formats x 2 widths); PCIe reads need 64-byte-aligned sources. About 2.9 ms a strip a helper.

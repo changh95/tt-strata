@@ -1480,3 +1480,24 @@ pulled and decoded once and applied to all its tokens.
     that stage D adds after the shared expert (where decode adds the CPU lane's slice).
 - Steps: 5b-5a (a strip pulled from a small pinned arena, decoded and multiplied, against a host proxy built from the same
   decoders), 5b-5b (the arena, stages B2 / D2, checked against the full MoE in double).
+
+### D3-5b-5a: cold IQ strips pulled and decoded on the device (queue344 / 345, 2026-12-16) — PASS
+
+`ds41_pf_iq_strip` (98249b72, d68cf1e4): a strip's 16 rows of IQ codes pulled from a pinned host arena (`noc_read_pcie_async`),
+each 256-value block decoded by `ds41_iqdec.h` (D2-a's decoders, bit-exact with ggml) and written as BF16 into the strip layout the
+matvec reads; the codebooks (23,680 B) sit in each helper's private L1 above the mHC area. Test op `TT_DS41_OP_PF_COLD_TEST`,
+`ds41-bm-check --only pfcold`: real 2.00-pack blocks (D2-a's files) in a small pinned arena a chip, against the same decoders on the
+host + `proxy_mvmul_strip`.
+
+| format | K 5,120 (8 strips, 40 tokens) | K 2,304 |
+| --- | --- | --- |
+| IQ2_XXS | 0 bit diffs | 0 bit diffs |
+| IQ2_XS | 0 | 0 |
+| IQ1_M | 0 | 0 |
+
+- queue344: the two K = 2,304 IQ2 cases differed on exactly the strips whose host address is 32 mod 64 (16 rows of 594 / 666 B).
+  PCIe reads from pinned memory need a 64-byte-aligned source: the strip is now read from the boundary below and decoded from the
+  offset. (The arena itself needs no padding: a chip's share of an expert is 576 + 576 + 1,280 rows, all multiples of 64 B.)
+- Speed: about 2.9 ms a 5,120-wide strip on one helper (48 cycles a value: D2-a's 22 for the decode, the rest the BF16 conversion
+  and the scatter into the strip layout). At that rate a cold expert costs about 0.3 s of one helper and a 2,048-token chunk's cold
+  experts about 26 s on 112 helpers, twice D3-5a's estimate; decoding straight into the tile layout is the obvious next speed step.
