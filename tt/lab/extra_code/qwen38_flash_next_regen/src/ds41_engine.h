@@ -178,7 +178,8 @@ class Engine {
             bool done = true;
             for (size_t c = 0; c < NC; ++c) done = done && rt_.session().read_root_l1_u32(c, TT_BM_L1_STATUS_ADDR) == cmd.seq;
             if (done) break;
-            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count() > 300.0) {
+            // 900 s: a 2,048-token chunk near 32K positions spends minutes in the scalar indexer and the dense masked attention
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count() > 900.0) {
                 for (size_t c = 0; c < NC; ++c) {                        // the phase markers (ds41_pf_mark) of every chip
                     std::vector<uint32_t> mk(4u * 113u);
                     rt_.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, mk.data(), mk.size() * 4u);
