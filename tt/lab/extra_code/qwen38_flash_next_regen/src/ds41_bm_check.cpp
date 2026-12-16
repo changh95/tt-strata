@@ -27,6 +27,7 @@
 #include <tuple>
 #include <utility>
 #include <string>
+#include <map>
 #include <vector>
 
 #include "ds41_bm_fw.h"
@@ -1250,7 +1251,8 @@ bool check_pfkv(q38bm_rt::Qwen38BmRuntime &rt) {
     for (auto &x : xs) for (uint16_t &v : x) v = q38_f32_to_bf16(rng.next_f32() * 3.0f);
     const uint32_t kv_ix = TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_KV_SOURCE | TT_DS41_ATT_INDEX_SOURCE;
     struct Kind { const char *name; uint32_t flags, ratio; };
-    const Kind kinds[] = {{"window-only", 0u, 0u}, {"ratio-2 kv+index source", kv_ix, 2u}, {"ratio-1 kv+index source", kv_ix, 1u}};
+    const Kind kinds[] = {{"window-only", 0u, 0u}, {"ratio-2 kv source", TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_KV_SOURCE, 2u},
+                          {"ratio-2 kv+index source", kv_ix, 2u}, {"ratio-1 kv+index source", kv_ix, 1u}};
     auto misc_for = [&](const AttnState &own, uint32_t pos, uint32_t flags, uint32_t ratio, std::vector<uint32_t> &misc) {
         misc.assign(4096u, 0u);
         const uint32_t ns = ratio == 2u ? 16u : 8u;
@@ -1324,7 +1326,21 @@ bool check_pfkv(q38bm_rt::Qwen38BmRuntime &rt) {
             cmd.arg0 = dDesc;
             cmd.arg1 = dMisc;
             std::vector<BmStatus> sts;
-            rt.run_cmd(cmd, sts, 120.0);
+            try {
+                rt.run_cmd(cmd, sts, 120.0);
+            } catch (const std::exception &e) {                              // the phase markers (ds41_pf_mark) of every chip
+                std::printf("  [ds41-pfkv %-24s chunk p0 %u] TIMEOUT: %s\n", kd.name, p0, e.what());
+                for (size_t c = 0; c < kNC; ++c) {
+                    std::vector<uint32_t> mk(4u * 113u);
+                    rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, mk.data(), mk.size() * 4u);
+                    std::map<uint32_t, uint32_t> hist;
+                    for (uint32_t hh = 0; hh < 112u; ++hh) ++hist[mk[4u * (hh + 1u)]];
+                    std::printf("    chip %zu: root 0x%05x; helpers:", c, mk[0]);
+                    for (const auto &kv2 : hist) std::printf(" 0x%05x x%u", kv2.first, kv2.second);
+                    std::printf("\n");
+                }
+                return false;
+            }
             uint32_t mc = 0u;
             for (size_t c = 0; c < kNC; ++c) mc = std::max(mc, sts[c].total_cycles);
             pf_us += mc / 1350.0;

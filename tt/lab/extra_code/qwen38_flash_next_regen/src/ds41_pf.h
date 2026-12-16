@@ -11,6 +11,25 @@
 #define TT_DS41_PF_X_BYTES (TT_DS41_L1_W_STAGE_ADDR - TT_BM_L1_X_ACT_ADDR)   // 620 KB: K up to 9,920 in one pass
 #define TT_DS41_PF_PASS 32u
 
+// Test image: phase markers in the root's L1 (TT_DS41_L1_ATT_HEADS_DBG_ADDR: root at +0, helper h at +16 (h + 1)), read by the host
+// after a timeout. Nothing in the main image.
+#if defined(TT_DS41_TEST)
+static inline void ds41_pf_mark(uint32_t v) {
+    if (g_cfg.core_idx == 0u) {
+        PHYS_WR32(TT_DS41_L1_ATT_HEADS_DBG_ADDR, v);
+    } else if (!g_cfg.is_lead) {
+        volatile uint32_t *w = (volatile uint32_t *)(TT_DS41_L1_GEN_SCRATCH_ADDR + 0xFFF0u);
+        w[0] = v;
+        FENCE_L1();
+        noc_write_async(g_cfg.root_noc0, TT_DS41_L1_ATT_HEADS_DBG_ADDR + 16u * (g_cfg.helper_idx + 1u),
+                        TT_DS41_L1_GEN_SCRATCH_ADDR + 0xFFF0u, 16u, ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+    }
+}
+#else
+static inline void ds41_pf_mark(uint32_t) {}
+#endif
+
 static_assert(TT_BM_L1_SUB_BUF_ADDR + 0x73000u == TT_DS41_L1_W_STAGE_ADDR, "the pass buffer is X_ACT + SUB_BUF");
 
 // Y = X W^T over m tokens. W: n_strips strips of 16 rows and k columns (wfmt; sb bytes a strip in DRAM). X: pass p (tokens
@@ -35,6 +54,7 @@ struct Ds41PfMm {
         const uint32_t left = a.m - p * TT_DS41_PF_PASS;
         const uint32_t rows = left < TT_DS41_PF_PASS ? left : TT_DS41_PF_PASS;
         const uint32_t ng = (rows + 7u) >> 3;
+        ds41_pf_mark(0x10000u | (a.n_strips << 8) | (p << 1));
         // 1. the root brings the pass's tokens from DRAM and multicasts them
         ++g_round;
         if (g_cfg.core_idx == 0u) {
@@ -48,6 +68,7 @@ struct Ds41PfMm {
         } else {
             wait_round(g_round);
         }
+        ds41_pf_mark(0x20000u | (a.n_strips << 8) | (p << 1));
         // 2. each helper streams its strips through the two staging slots and multiplies each by the pass's rows
         ++g_round;
         if (!g_cfg.is_lead) {
@@ -354,6 +375,7 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
     if (ix_src && a.ixp_n != 0u) {
         ds41_pf_mm(Ds41PfMm{a.ixp_dram, TT_DS41_DIM, a.ixp_n, TT_Q38_WFMT_BF16, a.ixp_sb, p.xn_dram, p.n, y, 44u});
     }
+    ds41_pf_mark(0x30000u);
     ++g_round;
     if (g_cfg.core_idx == 0u) {
         ds41_pf_ag8(p.ag_dram, ch_shard);
@@ -361,6 +383,7 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
     } else {
         wait_round(g_round);
     }
+    ds41_pf_mark(0x40000u);
     // 2: the 127 window positions before p0, from the ring into LAT rows 0..126 (before any ring write)
     if (helper) {
         for (uint32_t k = h; k < TT_DS41_WINDOW - 1u; k += nh) {
@@ -375,6 +398,7 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
         }
     }
     ds41_pf_round(helper, nh);
+    ds41_pf_mark(0x50000u);
     // 3: decode's step 2 per token, groups of 16 tokens
     if (helper) {
         const uint32_t n_grp = (p.n + 15u) / 16u;
@@ -393,10 +417,16 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
         const uint32_t ns = kv_src ? a.cmp_n : 0u;
         for (uint32_t gi = h; gi < n_grp; gi += nh) {
             const uint32_t t0 = gi * 16u, gn = (p.n - t0 < 16u) ? (p.n - t0) : 16u;
+            ds41_pf_mark(0x60000u | gi);
+            uint32_t rd_infl = 0u;                                       // at most 64 reads outstanding on ID_SYNC
             for (uint32_t cc = 0u; cc < TT_DS41_CHIPS; ++cc) {
                 for (uint32_t s = 0u; s < TT_DS41_PF_ATT_STRIPS; ++s) {
                     if (s >= kWa + ns && !(cc == 0u && ix_src && s >= 44u)) {
                         continue;
+                    }
+                    if (++rd_infl == 64u) {
+                        noc_wait_id(NOC0_BASE, ID_SYNC);
+                        rd_infl = 1u;
                     }
                     noc_read_async(g_cfg.dram_coord[s & 7u], p.ag_dram + cc * ch_shard + (s >> 3) * m_pad * 64u + t0 * 64u,
                                    TT_DS41_L1_PF_STG_ADDR + (cc * TT_DS41_PF_ATT_STRIPS + s) * 1024u, gn * 64u, ID_SYNC);
@@ -522,6 +552,7 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
                     }
                 }
                 noc_wait_id(NOC0_BASE, ID_SYNC);                         // this token's writes read the work buffers
+                ds41_pf_mark(0x70000u | (gi << 8) | i);
             }
             for (uint32_t g8 = 0u; g8 * 8u < gn; ++g8) {                 // XQ: the group's 8-row pieces, [80][8][16] BF16 each
                 const uint32_t t8 = t0 + g8 * 8u, pp = t8 / TT_DS41_PF_PASS, gg = (t8 % TT_DS41_PF_PASS) >> 3;
@@ -531,5 +562,7 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
             noc_wait_id(NOC0_BASE, ID_SYNC);
         }
     }
+    ds41_pf_mark(0x80000u);
     ds41_pf_round(helper, nh);
+    ds41_pf_mark(0x90000u);
 }
