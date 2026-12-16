@@ -1537,8 +1537,9 @@ cold experts on the device, 26 by decode), the state after every layer at positi
   - So the gap between the two paths is two different near-tie picks, not an error in the prefill.
 - Layers 1-6 are about 0.5 points further apart than in queue343 (without the cold experts). The cold experts' arithmetic differs:
   the CPU lane quantizes x and h to Q8_K for ggml's vec_dot; the device uses BF16 rows on the FPU with F32 sums.
-- Speed: 12.3 s of the 13.5 s is the cold experts. That is 40 layers of B2 + D2 at about 2.9 ms a 5,120-wide strip, one expert per
-  helper. A 26-token prompt touches about 60-70 cold experts a layer.
+- Speed: 12.3 s of the 13.5 s is the cold experts (13.49 s here minus queue343's 1.24 s without them).
+  - That is 0.31 s a layer, the time one helper takes for one cold expert's 72 + 80 strips (about 2.9 / 1.3 ms a strip).
+  - So each layer's cold experts ran in a single round over the 112 helpers.
   - Decode with the lane takes 83-126 ms a token in these runs, so a prompt this short is cheaper through decode.
   - The short-prompt threshold (`ds41-run --prefill-min`) comes from prefill times at several lengths. The faster decode into tile
     layout (D3-5b-5a) moves it down.
