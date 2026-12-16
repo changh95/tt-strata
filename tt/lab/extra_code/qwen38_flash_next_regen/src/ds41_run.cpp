@@ -1,10 +1,11 @@
-// tt-strata Q-D D3-4: `tt-lab ds41-run --device --weights DIR --pack DIR --prompts FILE.jsonl --out FILE.jsonl [--max-new 96] [--prefill]
+// tt-strata Q-D D3-4: `tt-lab ds41-run --device --weights DIR --pack DIR --prompts FILE.jsonl --out FILE.jsonl [--max-new 96] [--prefill [--prefill-min N]]
 // [--max-ctx 8192] [--layers N] [--no-lane] [--dump-pos P --dump-out FILE]`: greedy streams of DeepSeek-V4.1-Flash on the 4 chips
 // (ds41_engine.h). Each prompt (JSONL rows with "name" and "prompt_ids", e.g. a ds_ref streams file) is fed one token at a time
 // through the decode forward (the prompt through decode, D3-4; the prefill image is D3-5), then up to --max-new tokens are
 // generated, stopping after EOS. Output rows: {"name", "prompt_ids", "ids", "eos", "ms_per_token", "lane_ms_per_token"} (what
 // tt/ref/ds_compare.py items / check read). --dump-pos P writes, for the first prompt, the state after every layer at position P
-// ([layer][4][5120] F32) to --dump-out, for comparison with ds_ref's per-layer dumps.
+// ([layer][4][5120] F32) to --dump-out, for comparison with ds_ref's per-layer dumps. --prefill: positions 0 .. N-2 through the
+// prefill (D3-5b) when there are at least --prefill-min of them (default 1), else through decode (the short-prompt path).
 #include "ds41_run.h"
 
 #include <cstdio>
@@ -28,6 +29,7 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
     std::string prompts, out, dump_out;
     uint32_t max_new = 96u, dump_pos = 0xFFFFFFFFu;
     bool prefill = false;
+    uint32_t prefill_min = 1u;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         const bool hv = i + 1 < argc;
@@ -40,6 +42,7 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         else if (a == "--layers" && hv) o.n_layers = uint32_t(std::stoul(argv[++i]));
         else if (a == "--no-lane") o.lane = false;
         else if (a == "--prefill") prefill = true;
+        else if (a == "--prefill-min" && hv) prefill_min = uint32_t(std::stoul(argv[++i]));
         else if (a == "--dump-pos" && hv) dump_pos = uint32_t(std::stoul(argv[++i]));
         else if (a == "--dump-out" && hv) dump_out = argv[++i];
         else if (a == "--device") {}
@@ -79,7 +82,7 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         uint32_t next = 0;
         double prefill_s = 0.0;
         uint32_t first = 0u;                                             // the first position fed through decode
-        if (prefill && prompt.size() > 1u) {                            // positions 0 .. N-2 by the prefill image (D3-5b-6)
+        if (prefill && prompt.size() > 1u && prompt.size() - 1u >= prefill_min) {   // positions 0 .. N-2 by the prefill (D3-5b-6)
             const uint32_t n_pf = uint32_t(prompt.size()) - 1u;
             for (uint32_t p0 = 0; p0 < n_pf; p0 += ds41host::Engine::kPfChunk) {
                 const uint32_t n = std::min<uint32_t>(ds41host::Engine::kPfChunk, n_pf - p0);
