@@ -1575,3 +1575,40 @@ more than 512 compressed rows from position 512 (ratio 1) or 1,025 (ratio 2), an
   - At 32K it grows to minutes: rows grow with the position, and only 64 of 112 helpers a chip have a group.
   - The FPU form (BF16 q and keys as strips, ReLU-weighted head sum on the SFPU) is the speed step. It gives up decode's
     bit-exact selection.
+
+### D3b: gate, device part (queue350, 2026-12-16) — PASS
+
+`ql/d5v/qld5v.sh`, build efeaa3c7. Every prompt's positions 0..N-2 go through the prefill (`ds41-run --prefill --prefill-min 1`):
+chunks of 2,048, the cold experts decoded on the device from the pinned arenas, and the indexer's selection past 512 rows. Position
+N-1 and the new tokens go through decode with the CPU lane on, at max_ctx 4,096.
+- 13 streams (run a), GSM8K first 10, and the 13 again (run b), each a fresh process.
+- **Runs a and b are bit-identical** (13 / 13 rows: ids, EOS).
+- **GSM8K-10: 10 / 10** (`tt/tools/ds41_gsm8k_score.py`).
+- Decode (reported): 103.7 ms a token (9.64 tok/s, lane 35.6 ms) on the 13 prompts and 98.1 ms (10.19 tok/s) on GSM8K. Chips at
+  66-71 C, AICLK median 1,350 MHz.
+- No AER, IOMMU or memory-guard line. Each run's 20.4 GB-a-chip arena filled at load.
+
+| prefill (run a, s) | prompt tokens |
+| --- | --- |
+| 13.5-14.1 | 18-37 (8 prompts) |
+| 15.6 / 20.9 | 68 / 79 |
+| 44.6 | 191 |
+| 38.2 | 386 |
+| 197.9 (run b: 179.9) | 2,119 |
+| 14.0-28.1 | GSM8K, 56-137 |
+
+- The prefill pays about 13 s even for a few tokens: the cold experts' strips are decoded once a layer (D3-5b-5b).
+- Through decode the same prompts cost 0.10-0.17 s a token, so the prefill pays off from about 400 tokens. At 2,119 tokens it is
+  180-198 s against about 350 s.
+- The 191-token prompt took longer than the 386-token one. Whole cold experts were dealt to helpers, so a hot expert's batches ran
+  one after another on one helper. d37fb650 deals (expert, batch) tasks instead (queue351 measures it).
+- The prefill's streams against D3a's decode-fed ones (the same prompts):
+  - 6 of 13 are identical for all their tokens.
+  - The others part at token 10-64: prose 10, story 14, math 16, list 22, fact 31, summary 57, document 64.
+  - The judge decides which of these are near-ties.
+- 'document' alone, the state after every layer at position 2,100, prefill (two chunks, selection) vs decode-fed:
+  - 0.34-1.43% up to layer 8;
+  - a step at layers 9-10 (7.6%, 13.2%), and later up to 18.6% (layer 25);
+  - the first 4 tokens are the same.
+  - Like 'fact' (D3-5b-5b), this looks like a routing pick flip, not a drift. No reference dump exists at this position to say
+    which path is nearer ds_ref.
