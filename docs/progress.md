@@ -1311,3 +1311,6 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
 - **D3-5 pin probe PASS (queue329, c4fc834c):** 1 GiB -> 4 GiB -> 19,460 MiB on one chip, then 19,460 MiB on each of the 4 chips
   (81.62 GB pinned): every word matched, 28.64 GB/s over the 4 chips (the whole cold set in 2.85 s), memory back, no AER / IOMMU line
   (`<data>/probes/p1/ql/d5p/`).
+- **D3-5b-1 PASS (queue330, a79971b8):** the prefill strip matmul in the DeepSeek image (passes of 32 tokens on batch_mtp's multi-row
+  mvmul, decode-layout strips): bit-exact against the proxy at every DeepSeek shape on 4 chips; 10.4 (BFP8) / 17.1 (BFP4) T
+  multiply-adds a second a chip.

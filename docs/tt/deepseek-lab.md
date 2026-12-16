@@ -1273,3 +1273,35 @@ and index keys grow with the context.
 So the strip matmul is the decode image's matvec applied to the chunk's tokens 32 at a time (the x layout: groups of 8 rows,
 [K/16][8][16] BF16), with the strip held in L1 across the passes where the L1 allows it. The rest of the design above stands. A
 TRISC kernel stays an option for D5 if prefill compute ever matters next to the cold experts.
+
+### D3-5b-1: the prefill strip matmul (queue330, 2026-12-16) — PASS
+
+`ds41_pf_mm` (`src/ds41_pf.h`, a79971b8): m tokens in passes of 32. For each pass the root reads the tokens from DRAM (groups of 8
+rows, [4][K/16][8][16] BF16) and multicasts them into the shared 620 KB span (X_ACT + SUB_BUF); each helper streams its strips
+through the two staging slots and runs batch_mtp's multi-row mvmul; the output goes to DRAM strip-major ([m_pad][16] F32 a strip,
+on the strip's channel). Two barriers a pass: the tokens are in, every helper is done. Test op `TT_DS41_OP_PF_MM_TEST`,
+`ds41-bm-check --only pfmm`; the main image stays byte-identical (86951bb7). `<data>/probes/p1/ql/d5a/` (script md5 78ed07fa).
+
+| case | m (passes) | time | bit diffs (4 chips) |
+| --- | --- | ---: | --- |
+| BFP8 K 5,120, 24 strips (wq_a) | 96 (3) | 83 us | 0 |
+| BFP8 K 5,120, 16 strips | 33 (2, the last of 1 row) | 40 us | 0 |
+| BFP4 K 5,120, 36 strips (w1) | 200 (7) | 162 us | 0 |
+| BFP4 K 576, 320 strips (down) | 64 (2) | 28 us | 0 |
+| BF16 K 5,120, 24 strips (router) | 64 (2) | 62 us | 0 |
+| BFP8 K 8,192, 16 strips (wo_b) | 40 (2) | 56 us | 0 |
+| BFP8 K 2,304, 16 strips (shared down) | 7 (1) | 10 us | 0 |
+| timing: BFP8 K 5,120, 448 strips | 256 (8) | 901 us: **10.4 T multiply-adds / s a chip**, 346 GB/s of strips | - |
+| timing: BFP4 K 5,120, 448 strips | 256 (8) | 549 us: **17.1 T multiply-adds / s a chip**, 301 GB/s | - |
+
+- Every output bit equals `proxy_mvmul_strip` on all 4 chips, including the partial passes and groups. `--only mvmul` (regression)
+  passes.
+- At 10-17 T multiply-adds a second a chip, a 2,048-token chunk's matmuls (about 6 T a chip) take about 0.4-0.6 s. Small matrices
+  are bound by the two barriers a pass (10-20 us).
+
+**Two corrections to the design** (from planning 5b-2):
+- mHC stays replicated, as in decode: each chip keeps all C tokens' states (C x 80 KB, 160 MB at C = 2,048) and the block outputs
+  are all-reduced across the chips, as decode does per token. Sharding by sequence saves little compute and needs the same traffic.
+- The chunk runs layer-major: all C tokens through layer l before layer l + 1, so each expert's strips are read once a chunk for
+  its tokens (about 32 at C = 2,048), not once per 32 tokens. Attention is causal by position over the caches, which layer l has
+  written for all C tokens before its queries run.
