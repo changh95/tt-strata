@@ -1136,10 +1136,13 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
         for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
             if (cnt[e] == 0u) continue;
             if ((turn++ % nh) != h) continue;
+            ds41_pf_mark(0xD8000u | e);
             const uint64_t base = arena + uint64_t(tab[e]) * 64u;
             for (uint32_t j0 = 0u; j0 < cnt[e]; j0 += 32u) {
                 const uint32_t np = (cnt[e] - j0 < 32u) ? (cnt[e] - j0) : 32u;
-                for (uint32_t i = 0u; i < np * KT * 128u / 2u; ++i) {
+                // zero the row groups in use ([group of 8][KT][8][16] BF16: KT * 64 words a group; queue347: zeroing np groups instead
+                // ran past CXL into the entry lists / offset table and beyond, and the run hung at the first expert with 8+ picks)
+                for (uint32_t i = 0u; i < ((np + 7u) / 8u) * KT * 64u; ++i) {
                     ((uint32_t *)xl)[i] = 0u;
                 }
                 for (uint32_t j = 0u; j < np; ++j) {                     // the token rows into [4][320][8][16]
@@ -1202,10 +1205,13 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
         for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
             if (cnt[e] == 0u) continue;
             if ((turn++ % nh) != h) continue;
+            ds41_pf_mark(0xE8000u | e);
             const uint64_t base = arena + uint64_t(tab[e]) * 64u + 2u * uint64_t(IC) * r13;
             for (uint32_t j0 = 0u; j0 < cnt[e]; j0 += 32u) {
                 const uint32_t np = (cnt[e] - j0 < 32u) ? (cnt[e] - j0) : 32u;
-                for (uint32_t i = 0u; i < np * KT * 128u / 2u; ++i) {
+                // zero the row groups in use ([group of 8][KT][8][16] BF16: KT * 64 words a group; queue347: zeroing np groups instead
+                // ran past CXL into the entry lists / offset table and beyond, and the run hung at the first expert with 8+ picks)
+                for (uint32_t i = 0u; i < ((np + 7u) / 8u) * KT * 64u; ++i) {
                     ((uint32_t *)xl)[i] = 0u;
                 }
                 for (uint32_t j = 0u; j < np; ++j) {                     // the pick's h from the 4 chips' shards into [4][144][8][16]
@@ -1343,6 +1349,7 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
     // B2 (cold experts): w1 / w3 of each cold expert the chunk picks, decoded from the arena once and applied to its (token, pick)s
     if (cold) {
         ds41_pf_cold_gu(m, p, sh_h);
+        ds41_pf_mark(0xD4000u | (p.layer << 4));
     }
     // C: the h shards gathered
     ++g_round;
