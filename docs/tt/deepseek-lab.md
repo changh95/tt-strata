@@ -1463,3 +1463,20 @@ through it and position N-1 through decode.
   off, a flip between a resident and a missing expert is amplified (the missing one counts as zero). Layers 0-6 agree at the size the
   unit checks predict for the FPU attention (about 0.5% an op). The judge (gate D3b, hard ≤ 15 against ds_ref) decides, and it needs
   the cold experts (part 5): without them a prefill drops about 30% of the picks.
+
+### D3-5b-5 plan: the cold experts in prefill (P3, owner 2026-12-16)
+
+Decoding a cold expert per token would cost about 1.3 ms a pick, so the cold path is expert-major: each cold expert a chunk uses is
+pulled and decoded once and applied to all its tokens.
+- Engine: one arena a chip (`alloc_host_arena`, filled from the pack's mmapped expert tensors, `pin_host_arena_ro`, sealed
+  read-only): for each layer and cold expert, the chip's gate rows [576 c, 576 (c + 1)), up rows (the same) and down rows
+  [1,280 c, 1,280 (c + 1)), as IQ codes. 20,405,168,640 B a chip, one pin of 19,460 MiB (probed in queue329). An offset table
+  [layer][expert] in DRAM; the arena's IOVA in the prefill descriptor; the IQ codebooks (ggml's grids, 22.1 KB) uploaded to L1.
+- Device, two stages added to `ds41_pf_moe`:
+  - B2 (after the resident picks' w1 / w3): one task a cold expert with tokens in the chunk. Its 72 gate / up strips are pulled
+    (`noc_read_pcie_async`), decoded by `ds41_iqdec.h` (bit-exact with ggml) into BF16 strips, multiplied by the expert's tokens'
+    rows; SwiGLU x weight goes into the MISS slots of the h shard, which the gather then carries.
+  - D2 (after the gather): the expert's 80 down strips, the same way, on its (token, pick)s' full h; into a per-(token, pick) buffer
+    that stage D adds after the shared expert (where decode adds the CPU lane's slice).
+- Steps: 5b-5a (a strip pulled from a small pinned arena, decoded and multiplied, against a host proxy built from the same
+  decoders), 5b-5b (the arena, stages B2 / D2, checked against the full MoE in double).
