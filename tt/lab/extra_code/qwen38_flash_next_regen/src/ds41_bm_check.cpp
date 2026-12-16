@@ -1,4 +1,4 @@
-// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|pfmm|pfmhc|pfkv|mhc|attn|moe|tail]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
+// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|pfmm|pfmhc|pfkv|pfattn|mhc|attn|moe|tail]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
 // on the chips, each op against its host proxy (docs/tt/deepseek-lab.md "D3-0", D3-3). The image is booted with batch_mtp's runtime
 // (Qwen38BmRuntime: same config, command block and status); qwen38_proxy.h is the bit-exact model of the Tensix MVMUL.
 //   mvmul (D3-3 a): DeepSeek's matvec shapes through the 160 KB staging slots: K 512 (indexer wk), 1280 (wq_b, indexer wq_b),
@@ -1378,6 +1378,171 @@ bool check_pfkv(q38bm_rt::Qwen38BmRuntime &rt) {
     return all_ok;
 }
 
+bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
+    if (rt.num_chips() != kNC) {
+        std::printf("  [ds41-pfattn] needs 4 chips\n");
+        return false;
+    }
+    Lcg rng;
+    AttnW w;
+    make_attn_w(rt, rng, w);
+    const float eps = 1e-20f;
+    const uint32_t N = 85u, chunks[2][2] = {{0u, 48u}, {48u, 37u}};
+    const uint32_t dMisc = rt.alloc_dram_all_ch(16384u), dDesc = rt.alloc_dram_ch0(64u);
+    const uint32_t per_ch_rope = (N + 7u) / 8u * 256u;
+    const uint32_t dPlain = rt.alloc_dram_all_ch(per_ch_rope), dYarn = rt.alloc_dram_all_ch(per_ch_rope);
+    std::vector<std::vector<float>> plain(N), yarn(N);
+    {
+        std::vector<float> tp(size_t(N) * 64u), ty(size_t(N) * 64u);
+        for (uint32_t pos = 0; pos < N; ++pos) {
+            plain[pos] = cs_table(pos, 10000.0, false);
+            yarn[pos] = cs_table(pos, 160000.0, true);
+            std::memcpy(tp.data() + size_t(pos) * 64u, plain[pos].data(), 256u);
+            std::memcpy(ty.data() + size_t(pos) * 64u, yarn[pos].data(), 256u);
+        }
+        upload_rows(rt, dPlain, reinterpret_cast<const uint8_t *>(tp.data()), N, 256u);
+        upload_rows(rt, dYarn, reinterpret_cast<const uint8_t *>(ty.data()), N, 256u);
+    }
+    std::vector<std::vector<uint16_t>> xs(N, std::vector<uint16_t>(kD));
+    for (auto &x : xs) for (uint16_t &v : x) v = q38_f32_to_bf16(rng.next_f32() * 3.0f);
+    const uint32_t kv_ix = TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_KV_SOURCE | TT_DS41_ATT_INDEX_SOURCE;
+    struct Kind { const char *name; uint32_t flags, ratio; };
+    const Kind kinds[] = {{"window-only", 0u, 0u}, {"ratio-2 kv source", TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_KV_SOURCE, 2u},
+                          {"ratio-2 kv+index source", kv_ix, 2u}, {"ratio-1 kv+index source", kv_ix, 1u}};
+    auto misc_for = [&](const AttnState &own, uint32_t pos, uint32_t flags, uint32_t ratio, std::vector<uint32_t> &misc) {
+        misc.assign(4096u, 0u);
+        const uint32_t ns = ratio == 2u ? 16u : 8u;
+        const uint32_t desc[24] = {w.dA, w.sbA, w.dB, w.sbB, w.dC, w.sbC, w.dD, w.sbD, own.dRing, pos, flags, ratio,
+                                   w.dCmp, w.sbCmp, ns, w.dIxp, w.sbIx, 0u, w.dIxq, w.sbIxq, w.dIxk, own.dState, own.dCkv, own.dIk};
+        std::memcpy(misc.data(), desc, sizeof(desc));
+        auto put = [&](uint32_t off, const float *v, uint32_t n) { std::memcpy(misc.data() + off, v, n * 4u); };
+        put(TT_DS41_ATT_MISC_QN, w.qn.data(), kQL);
+        put(TT_DS41_ATT_MISC_KVN, w.kvn.data(), kHD);
+        put(TT_DS41_ATT_MISC_CMPN, w.cmpn.data(), kHD);
+        put(TT_DS41_ATT_MISC_IXKN, w.ixkn.data(), TT_DS41_INDEX_DIM);
+        put(TT_DS41_ATT_MISC_SINK, w.sinks.data(), TT_DS41_HEADS);
+        const bool cmp = (flags & TT_DS41_ATT_COMPRESSED) != 0u;
+        put(TT_DS41_ATT_MISC_CSP, (cmp ? yarn[pos] : plain[pos]).data(), TT_DS41_ROPE_DIM);
+        put(TT_DS41_ATT_MISC_CSG, yarn[(ratio == 2u && pos > 0u) ? pos - 1u : pos].data(), TT_DS41_ROPE_DIM);
+        put(TT_DS41_ATT_MISC_EPS, &eps, 1u);
+    };
+    auto write_misc = [&](const std::vector<uint32_t> &misc) {
+        for (size_t c = 0; c < kNC; ++c) {
+            std::vector<uint32_t> mc = misc;
+            mc[17] = c == 0u ? 2u : 0u;                                       // ixp_n: chip 0 only
+            rt.session().write_dram(c, 0u, dMisc, mc.data(), 16384u);
+        }
+    };
+    bool all_ok = true;
+    for (const Kind &kd : kinds) {
+        AttnState sa, sb;
+        for (AttnState *s : {&sa, &sb}) {
+            s->dRing = rt.alloc_dram_all_ch(16u * 1024u);
+            s->dCkv = rt.alloc_dram_all_ch(16u * 1024u);
+            s->dIk = rt.alloc_dram_all_ch(16u * 512u);
+            s->dState = rt.alloc_dram_all_ch(TT_DS41_CMP_STATE_BYTES);
+            prefill_state(rt, *s, 0u, 0u, rng);
+        }
+        std::vector<uint16_t> heads_ref(size_t(N) * kNC * TT_DS41_HEADS_CHIP * kHD), heads_pf(heads_ref.size());
+        // decode, token by token
+        std::vector<uint32_t> misc;
+        for (uint32_t pos = 0; pos < N; ++pos) {
+            misc_for(sa, pos, kd.flags, kd.ratio, misc);
+            write_misc(misc);
+            for (size_t c = 0; c < kNC; ++c) rt.session().write_root_l1(c, TT_BM_L1_X_ACT_ADDR, xs[pos].data(), kD * 2u);
+            BmCmd cmd{};
+            cmd.op = TT_DS41_OP_ATTN_WIN_TEST;
+            cmd.rows = 1u;
+            cmd.arg0 = dMisc;
+            std::vector<BmStatus> sts;
+            rt.run_cmd(cmd, sts, 60.0);
+            for (size_t c = 0; c < kNC; ++c)
+                rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, heads_ref.data() + (size_t(pos) * kNC + c) * TT_DS41_HEADS_CHIP * kHD,
+                                          size_t(TT_DS41_HEADS_CHIP) * kHD * 2u);
+        }
+        // prefill, two chunks
+        double pf_us = 0.0;
+        for (const auto &ch : chunks) {
+            const uint32_t p0 = ch[0], n = ch[1], n_pass = (n + 31u) / 32u, m_pad = n_pass * 32u;
+            const uint32_t dXn = rt.alloc_dram_ch0(n_pass * kD * 64u), dAg = rt.alloc_dram_all_ch(4u * 6u * m_pad * 64u);
+            const uint32_t dXq = rt.alloc_dram_ch0(n_pass * kQL * 64u), dLat = rt.alloc_dram_all_ch((127u + n + 7u) / 8u * 1024u);
+            const uint32_t dIxw = rt.alloc_dram_ch0(n * 128u);
+            std::vector<uint16_t> xn(size_t(n_pass) * kD * 32u, 0u);
+            for (uint32_t t = 0; t < n; ++t) {
+                const uint32_t pp = t / 32u, g = (t % 32u) >> 3, lr = t & 7u;
+                for (uint32_t kt = 0; kt < kD / 16u; ++kt)
+                    std::memcpy(xn.data() + size_t(pp) * kD * 32u + ((size_t(g) * (kD / 16u) + kt) * 8u + lr) * 16u, xs[p0 + t].data() + kt * 16u, 32u);
+            }
+            const uint32_t dQy = rt.alloc_dram_all_ch(64u * m_pad * 64u), dWoa = rt.alloc_dram_ch0(2u * n_pass * 262144u);
+            const uint32_t pd[16] = {p0, n, dXn, dAg, dXq, dLat, dIxw, dPlain, dYarn, dQy, dWoa, 0, 0, 0, 0, 0};
+            misc_for(sb, p0, kd.flags, kd.ratio, misc);
+            write_misc(misc);
+            for (size_t c = 0; c < kNC; ++c) {
+                rt.session().write_dram(c, 0u, dXn, xn.data(), xn.size() * 2u);
+                rt.session().write_dram(c, 0u, dDesc, pd, 64u);
+            }
+            BmCmd cmd{};
+            cmd.op = TT_DS41_OP_PF_ATTN_TEST;
+            cmd.rows = 1u;
+            cmd.arg0 = dDesc;
+            cmd.arg1 = dMisc;
+            std::vector<BmStatus> sts;
+            try {
+                rt.run_cmd(cmd, sts, 120.0);
+            } catch (const std::exception &e) {                              // the phase markers (ds41_pf_mark) of every chip
+                std::printf("  [ds41-pfattn %-24s chunk p0 %u] TIMEOUT: %s\n", kd.name, p0, e.what());
+                for (size_t c = 0; c < kNC; ++c) {
+                    std::vector<uint32_t> mk(4u * 113u);
+                    rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, mk.data(), mk.size() * 4u);
+                    std::map<uint32_t, uint32_t> hist;
+                    for (uint32_t hh = 0; hh < 112u; ++hh) ++hist[mk[4u * (hh + 1u)]];
+                    std::printf("    chip %zu: root 0x%05x; helpers:", c, mk[0]);
+                    for (const auto &kv2 : hist) std::printf(" 0x%05x x%u", kv2.first, kv2.second);
+                    std::printf("\n");
+                }
+                return false;
+            }
+            uint32_t mc = 0u;
+            for (size_t c = 0; c < kNC; ++c) mc = std::max(mc, sts[c].total_cycles);
+            pf_us += mc / 1350.0;
+            for (size_t c = 0; c < kNC; ++c) {                                // wo_a's inputs -> [token][chip][16 heads][512]
+                std::vector<uint16_t> wx(size_t(2) * n_pass * 131072u);
+                rt.session().read_dram(c, 0u, dWoa, wx.data(), wx.size() * 2u);
+                for (uint32_t t = 0; t < n; ++t)
+                    for (uint32_t hl = 0; hl < TT_DS41_HEADS_CHIP; ++hl)
+                        for (uint32_t d = 0; d < kHD; ++d) {
+                            const uint32_t g = hl / 8u, j = hl % 8u, b = t / 32u, g8 = (t % 32u) >> 3, r = t & 7u, kt = 32u * j + d / 16u;
+                            heads_pf[((size_t(p0 + t) * kNC + c) * TT_DS41_HEADS_CHIP + hl) * kHD + d] =
+                                wx[(size_t(g) * n_pass + b) * 131072u + ((size_t(g8) * 256u + kt) * 8u + r) * 16u + (d & 15u)];
+                        }
+            }
+        }
+        // the heads' outputs: rel L2 per (token, chip, head), prefill (FPU) vs decode (scalar)
+        double worst = 0.0, sum = 0.0;
+        uint32_t cnt = 0, worst_t = 0;
+        for (uint32_t t = 0; t < N; ++t)
+            for (size_t c = 0; c < kNC; ++c)
+                for (uint32_t hl = 0; hl < TT_DS41_HEADS_CHIP; ++hl) {
+                    double num = 0.0, den = 0.0;
+                    const size_t o = ((size_t(t) * kNC + c) * TT_DS41_HEADS_CHIP + hl) * kHD;
+                    for (uint32_t d = 0; d < kHD; ++d) {
+                        const double a1 = q38_bf16_to_f32(heads_pf[o + d]), b1 = q38_bf16_to_f32(heads_ref[o + d]);
+                        num += (a1 - b1) * (a1 - b1);
+                        den += b1 * b1;
+                    }
+                    const double e = std::sqrt(num / std::max(den, 1e-30));
+                    sum += e;
+                    ++cnt;
+                    if (e > worst) { worst = e; worst_t = t; }
+                }
+        const bool ok = worst < 2e-2 && std::isfinite(worst);
+        all_ok = all_ok && ok;
+        std::printf("  [ds41-pfattn %-24s %u tokens in chunks 48 + 37] %s  heads vs decode: rel L2 mean %.2e max %.2e (token %u)  prefill %.1f us\n",
+                    kd.name, N, ok ? "PASS" : "FAIL", sum / cnt, worst, worst_t, pf_us);
+    }
+    return all_ok;
+}
+
 // The values a packed strip holds: BFP4 strips (requant.cpp pack_bfp4_strip) and BFP8 qstrips (pack_bfp8_qstrip) -> [16][k] float.
 void decode_strip(const uint8_t *strip, uint32_t k, uint32_t wfmt, float *rows) {
     for (uint32_t first = 0; first < k; first += 2048u) {
@@ -1865,6 +2030,9 @@ bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t n
     }
     if (want("pfkv")) {
         ok &= check_pfkv(rt);
+    }
+    if (want("pfattn")) {
+        ok &= check_pfattn(rt);
     }
     if (want("attn")) {
         ok &= check_attn(rt);

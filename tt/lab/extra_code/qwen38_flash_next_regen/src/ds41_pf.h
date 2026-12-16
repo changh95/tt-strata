@@ -337,7 +337,9 @@ struct Ds41PfAttn {
     uint32_t lat_dram;                 // LAT: row r on channel r & 7 at + (r >> 3) * 1 KB, BF16 [512]
     uint32_t ixw_dram;                 // IXW (channel 0)
     uint32_t rope_plain_dram, rope_yarn_dram;   // decode's tables: position p on channel p & 7 at + (p >> 3) * 256, [64] F32
-    uint32_t pad[7];
+    uint32_t qy_dram;                  // wq_b's output (ds41_pf_attn_core)
+    uint32_t woa_x_dram;               // wo_a's inputs (ds41_pf_attn_core)
+    uint32_t pad[5];
 };
 static_assert(sizeof(Ds41PfAttn) == 64u);
 
@@ -566,4 +568,258 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
     ds41_pf_mark(0x80000u);
     ds41_pf_round(helper, nh);
     ds41_pf_mark(0x90000u);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Attention over a chunk, parts b + d (D3-5b-3b/d): wq_b over the chunk (ds41_pf_mm, the chip's 16 heads, local), then one task a
+// (local head, block of 32 queries) on the helpers, on the FPU: the block's queries (RoPE'd, BF16) as 2 strips of 16; keys in chunks
+// of 160 (the block's 128-position window from LAT, then the compressed rows 0 .. R - 1 from the layer's cache, R the last query's
+// row count); scores^T = keys (32 at a time) x the query strips; decode's online softmax per query (ds41_attn_part_add's update,
+// the window / causal masks), P in BF16; out += P x V^T strips (32-byte pieces of the latents); the sink and the inverse RoPE as
+// ds41_attn_merge; BF16 into wo_a's input (group hl / 8, ds41_pf_mm layout, K 4,096). Key rows invalid for every query of the block
+// are zeroed, so masked keys add nothing. No selection: needs every query's compressed rows <= 512 (the indexer is part c).
+#define TT_DS41_PF_KC 160u                                            // keys a chunk (10 tiles)
+#define TT_DS41_L1_PF_QF_ADDR (TT_DS41_L1_PF_X_ADDR + 0x00000u)       // [32 strips][32 tokens][16] F32 (64 KB)
+#define TT_DS41_L1_PF_QS_ADDR (TT_DS41_L1_PF_X_ADDR + 0x10000u)       // 2 query strips, BF16 tensix rows, 16 KB each
+#define TT_DS41_L1_PF_KX_ADDR (TT_DS41_L1_PF_X_ADDR + 0x18000u)       // 32 keys, [4][32][8][16] BF16 (32 KB)
+#define TT_DS41_L1_PF_SOUT_ADDR (TT_DS41_L1_PF_X_ADDR + 0x20000u)     // scores^T: [5 sub-chunks][2 strips][32 keys][16] F32 (20 KB)
+#define TT_DS41_L1_PF_PX_ADDR (TT_DS41_L1_PF_X_ADDR + 0x25000u)       // P, [4][10][8][16] BF16 (10 KB)
+#define TT_DS41_L1_PF_OACC_ADDR (TT_DS41_L1_PF_X_ADDR + 0x28000u)     // out [32][512] F32 (64 KB)
+#define TT_DS41_L1_PF_PVO_ADDR (TT_DS41_L1_PF_X_ADDR + 0x38000u)      // one PV strip's [32][16] F32 (2 KB)
+#define TT_DS41_L1_PF_ML_ADDR (TT_DS41_L1_PF_X_ADDR + 0x38800u)       // m [32], l [32]
+#define TT_DS41_L1_PF_CS_ADDR (TT_DS41_L1_PF_X_ADDR + 0x39000u)       // the queries' cos / sin rows, [32][64] F32 (8 KB)
+#define TT_DS41_L1_PF_OUTB_ADDR (TT_DS41_L1_PF_X_ADDR + 0x3B000u)     // the block's outputs [32][512] BF16, then [32][8][16] pieces (32 KB)
+#define TT_DS41_L1_PF_OSTG_ADDR (TT_DS41_L1_PF_X_ADDR + 0x43000u)     // one 8-row group's wo_a piece, [32][8][16] BF16 (8 KB)
+#define TT_DS41_L1_PF_VT_ADDR TT_DS41_L1_W_STAGE_ADDR                  // V^T: 32 strips x 10 tiles x 512 B (160 KB)
+#define TT_DS41_L1_PF_LATS_ADDR (TT_DS41_L1_W_STAGE_ADDR + TT_DS41_W_SLOT_STRIDE)   // the chunk's latents, 160 x 1 KB
+static_assert(TT_DS41_L1_PF_OSTG_ADDR + 0x2000u <= TT_DS41_L1_PF_X_ADDR + TT_DS41_PF_X_BYTES);
+static_assert(TT_DS41_PF_KC * 1024u <= TT_DS41_W_SLOT_STRIDE && 32u * 10u * 512u <= TT_DS41_W_SLOT_STRIDE);
+
+struct Ds41PfAttnCore {
+    uint32_t qy_dram;                  // wq_b's output (strip-major, [512 strips][m_pad][16] F32)
+    uint32_t woa_x_dram;               // wo_a's inputs: group g's at + g * n_pass * 256 KB (ds41_pf_mm layout, K 4,096)
+};
+
+// BF16 tensix rows (requant.cpp pack_bf16_tensix_rows): in a strip of 16 rows, element (row, col) of tile col / 16.
+static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
+    const uint32_t i = col & 15u;
+    return (col >> 4) * 256u + (i >> 1) * 32u + (i & 1u) * 16u + row;
+}
+
+[[maybe_unused]] static void ds41_pf_attn_core(const Ds41AttnDesc &a, const Ds41PfAttn &p, const Ds41PfAttnCore &q) {
+    const bool helper = !g_cfg.is_lead;
+    const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
+    const float *misc = ds41_att_misc();
+    const bool compressed = (a.flags & TT_DS41_ATT_COMPRESSED) != 0u;
+    const uint32_t m_pad = (p.n + TT_DS41_PF_PASS - 1u) & ~(TT_DS41_PF_PASS - 1u), n_blk = m_pad / TT_DS41_PF_PASS;
+    constexpr float kScale = 0.044194173824159216f;                    // 512 ^ -0.5
+    // b: wq_b, the chip's 16 heads (512 strips, K 1280) -> QY
+    ds41_pf_mm(Ds41PfMm{a.wqb_dram, TT_DS41_Q_LORA, TT_DS41_HEADS_CHIP * TT_DS41_HEAD_DIM / 16u, TT_Q38_WFMT_BFP8, a.wqb_sb,
+                        p.xq_dram, p.n, q.qy_dram, 0u});
+    ds41_pf_mark(0xA0000u);
+    if (helper) {
+        float *qf = (float *)TT_DS41_L1_PF_QF_ADDR;
+        uint16_t *qs = (uint16_t *)TT_DS41_L1_PF_QS_ADDR;
+        uint16_t *kx = (uint16_t *)TT_DS41_L1_PF_KX_ADDR;
+        float *sout = (float *)TT_DS41_L1_PF_SOUT_ADDR;
+        uint16_t *px = (uint16_t *)TT_DS41_L1_PF_PX_ADDR;
+        float *oacc = (float *)TT_DS41_L1_PF_OACC_ADDR;
+        const float *pvo = (const float *)TT_DS41_L1_PF_PVO_ADDR;
+        float *mrow = (float *)TT_DS41_L1_PF_ML_ADDR, *lrow = mrow + 32u;
+        float *csr = (float *)TT_DS41_L1_PF_CS_ADDR;
+        uint16_t *outb = (uint16_t *)TT_DS41_L1_PF_OUTB_ADDR;
+        uint16_t *vt = (uint16_t *)TT_DS41_L1_PF_VT_ADDR;
+        const uint16_t *lats = (const uint16_t *)TT_DS41_L1_PF_LATS_ADDR;
+        for (uint32_t task = h; task < TT_DS41_HEADS_CHIP * n_blk; task += nh) {
+            const uint32_t hl = task / n_blk, b = task % n_blk, t0 = b * TT_DS41_PF_PASS;
+            const uint32_t nq = (p.n - t0 < TT_DS41_PF_PASS) ? (p.n - t0) : TT_DS41_PF_PASS;
+            const uint32_t q0 = p.p0 + t0, q_last = q0 + nq - 1u;
+            ds41_pf_mark(0xB0000u | task);
+            // the queries: 32 strips of the head, RoPE per position, BF16 into the 2 query strips (rows >= nq zero)
+            for (uint32_t s = 0u; s < 32u; ++s) {
+                const uint32_t gs = hl * 32u + s;
+                noc_read_async(g_cfg.dram_coord[gs & 7u], q.qy_dram + (gs >> 3) * m_pad * 64u + t0 * 64u,
+                               TT_DS41_L1_PF_QF_ADDR + s * 2048u, nq * 64u, ID_SYNC);
+            }
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            for (uint32_t i = 0u; i < nq; ++i) {
+                const uint32_t pos = q0 + i;
+                const uint32_t tbl = compressed ? p.rope_yarn_dram : p.rope_plain_dram;
+                noc_read_async(g_cfg.dram_coord[pos & 7u], tbl + (pos >> 3) * 256u, TT_DS41_L1_PF_CS_ADDR + i * 256u, 256u, ID_SYNC);
+            }
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            for (uint32_t i = 0u; i < 2u * 16u * TT_DS41_HEAD_DIM; ++i) {
+                qs[i] = 0u;
+            }
+            for (uint32_t i = 0u; i < nq; ++i) {
+                float qv[TT_DS41_HEAD_DIM];
+                for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
+                    qv[d] = qf[((d >> 4) * 32u + i) * 16u + (d & 15u)];
+                }
+                ds41_rope_tail(qv, csr + i * 64u, false);
+                uint16_t *st = qs + (i >> 4) * (16u * TT_DS41_HEAD_DIM);
+                for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
+                    st[ds41_bf16_strip_idx(i & 15u, d)] = q38_f32_to_bf16(qv[d]);
+                }
+            }
+            for (uint32_t i = 0u; i < 32u; ++i) {
+                mrow[i] = TT_DS41_ATTN_NEG_INF;
+                lrow[i] = 0.0f;
+            }
+            for (uint32_t i = 0u; i < 32u * TT_DS41_HEAD_DIM; ++i) {
+                oacc[i] = 0.0f;
+            }
+            // the chunks: 0 = the window (LAT rows t0 .. t0 + 159 = positions q0 - 127 .. q0 + 32), then the compressed rows
+            const uint32_t R = compressed ? (q_last + 1u) / a.ratio : 0u;
+            const uint32_t n_chunks = 1u + (R + TT_DS41_PF_KC - 1u) / TT_DS41_PF_KC;
+            for (uint32_t ck = 0u; ck < n_chunks; ++ck) {
+                const bool win = ck == 0u;
+                const uint32_t base = win ? 0u : (ck - 1u) * TT_DS41_PF_KC;    // compressed row of the chunk's key 0
+                const uint32_t nk = win ? TT_DS41_PF_KC : ((R - base < TT_DS41_PF_KC) ? (R - base) : TT_DS41_PF_KC);
+                // the latents (rows invalid for every query zeroed)
+                uint32_t rd = 0u;
+                for (uint32_t k = 0u; k < TT_DS41_PF_KC; ++k) {
+                    bool valid;
+                    uint32_t ch = 0u, addr = 0u;
+                    if (win) {
+                        const int32_t x = int32_t(q0) - int32_t(TT_DS41_WINDOW - 1u) + int32_t(k);   // the key's position
+                        valid = x >= 0 && uint32_t(x) <= q_last;
+                        const uint32_t r = t0 + k;                         // LAT row of position q0 - 127 + k
+                        ch = r & 7u;
+                        addr = p.lat_dram + (r >> 3) * 1024u;
+                    } else {
+                        valid = k < nk;
+                        const uint32_t r = base + k;
+                        ch = r & 7u;
+                        addr = a.ckv_dram + (r >> 3) * 1024u;
+                    }
+                    if (valid) {
+                        if (++rd == 64u) {
+                            noc_wait_id(NOC0_BASE, ID_SYNC);
+                            rd = 1u;
+                        }
+                        noc_read_async(g_cfg.dram_coord[ch], addr, TT_DS41_L1_PF_LATS_ADDR + k * 1024u, 1024u, ID_SYNC);
+                    } else {
+                        uint32_t *z = (uint32_t *)(TT_DS41_L1_PF_LATS_ADDR + k * 1024u);
+                        for (uint32_t w = 0u; w < 256u; ++w) {
+                            z[w] = 0u;
+                        }
+                    }
+                }
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+                const uint32_t kt = (nk + 15u) / 16u;                      // key tiles of the chunk
+                // scores^T, 32 keys at a time
+                wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+                mvmul_setup(TT_Q38_WFMT_BF16, TT_DS41_HEAD_DIM / 16u, TT_DS41_L1_PF_KX_ADDR, true, false);
+                for (uint32_t sc = 0u; sc * 32u < nk; ++sc) {
+                    const uint32_t rows = (nk - sc * 32u < 32u) ? (nk - sc * 32u) : 32u;
+                    for (uint32_t r = 0u; r < 32u; ++r) {                  // [4 groups][32 kt][8][16]
+                        const uint32_t *src = (const uint32_t *)(lats + (sc * 32u + r) * TT_DS41_HEAD_DIM);
+                        for (uint32_t t = 0u; t < 32u; ++t) {
+                            uint32_t *dst = (uint32_t *)(kx + (((r >> 3) * 32u + t) * 8u + (r & 7u)) * 16u);
+                            for (uint32_t w = 0u; w < 8u; ++w) {
+                                dst[w] = src[t * 8u + w];
+                            }
+                        }
+                    }
+                    for (uint32_t j = 0u; j < 2u; ++j) {
+                        mvmul_strip_groups<true>(TT_DS41_L1_PF_QS_ADDR + j * 16384u, TT_DS41_L1_PF_KX_ADDR, 32u * 256u,
+                                                 TT_DS41_L1_PF_SOUT_ADDR + (sc * 2u + j) * 2048u, 512u, TT_DS41_HEAD_DIM / 16u,
+                                                 TT_Q38_WFMT_BF16, rows, 0u, 0u, 0u, 0u);
+                    }
+                }
+                // the online softmax per query -> P (BF16, [4][kt][8][16])
+                for (uint32_t i = 0u; i < kt * 4u * 128u / 2u; ++i) {
+                    ((uint32_t *)px)[i] = 0u;
+                }
+                for (uint32_t i = 0u; i < nq; ++i) {
+                    const uint32_t qp = q0 + i;
+                    const uint32_t n_ok = compressed ? (qp + 1u) / a.ratio : 0u;
+                    float m = mrow[i];
+                    for (uint32_t k = 0u; k < nk; ++k) {
+                        const int32_t x = int32_t(q0) - int32_t(TT_DS41_WINDOW - 1u) + int32_t(k);   // window key's position
+                        const bool ok = win ? (x >= 0 && x <= int32_t(qp) && int32_t(qp) - x <= int32_t(TT_DS41_WINDOW - 1u))
+                                            : (base + k < n_ok);
+                        if (!ok) continue;
+                        const float sv = sout[((k >> 5) * 2u + (i >> 4)) * 512u + (k & 31u) * 16u + (i & 15u)] * kScale;
+                        m = sv > m ? sv : m;
+                    }
+                    const float f = q38_expf(mrow[i] - m);
+                    float l = lrow[i] * f;
+                    float *o = oacc + i * TT_DS41_HEAD_DIM;
+                    for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
+                        o[d] = o[d] * f;
+                    }
+                    for (uint32_t k = 0u; k < nk; ++k) {
+                        const int32_t x = int32_t(q0) - int32_t(TT_DS41_WINDOW - 1u) + int32_t(k);   // window key's position
+                        const bool ok = win ? (x >= 0 && x <= int32_t(qp) && int32_t(qp) - x <= int32_t(TT_DS41_WINDOW - 1u))
+                                            : (base + k < n_ok);
+                        if (!ok) continue;
+                        const float sv = sout[((k >> 5) * 2u + (i >> 4)) * 512u + (k & 31u) * 16u + (i & 15u)] * kScale;
+                        const uint16_t pb = q38_f32_to_bf16(q38_expf(sv - m));
+                        l = l + q38_bf16_to_f32(pb);
+                        px[(((i >> 3) * kt + (k >> 4)) * 8u + (i & 7u)) * 16u + (k & 15u)] = pb;
+                    }
+                    mrow[i] = m;
+                    lrow[i] = l;
+                }
+                // V^T strips (32 dims strips x kt tiles; column = key: its 16 dims) and out += P x V^T
+                for (uint32_t d = 0u; d < 32u; ++d) {
+                    uint16_t *vs = vt + d * (kt * 256u);
+                    for (uint32_t k = 0u; k < kt * 16u; ++k) {
+                        const uint32_t *src = (const uint32_t *)(lats + k * TT_DS41_HEAD_DIM + d * 16u);
+                        uint32_t *dst = (uint32_t *)(vs + (k >> 4) * 256u + ((k & 15u) >> 1) * 32u + (k & 1u) * 16u);
+                        for (uint32_t w = 0u; w < 8u; ++w) {
+                            dst[w] = src[w];
+                        }
+                    }
+                }
+                wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+                mvmul_setup(TT_Q38_WFMT_BF16, kt, TT_DS41_L1_PF_PX_ADDR, true, false);
+                for (uint32_t d = 0u; d < 32u; ++d) {
+                    mvmul_strip_groups<true>(TT_DS41_L1_PF_VT_ADDR + d * (kt * 512u), TT_DS41_L1_PF_PX_ADDR, kt * 256u,
+                                             TT_DS41_L1_PF_PVO_ADDR, 512u, kt, TT_Q38_WFMT_BF16, nq, 0u, 0u, 0u, 0u);
+                    wait_tensix(WAIT_PACK);
+                    for (uint32_t i = 0u; i < nq; ++i) {
+                        float *o = oacc + i * TT_DS41_HEAD_DIM + d * 16u;
+                        for (uint32_t e = 0u; e < 16u; ++e) {
+                            o[e] = o[e] + pvo[i * 16u + e];
+                        }
+                    }
+                }
+            }
+            // the sink, the inverse RoPE, BF16; wo_a's input: group hl / 8, head hl % 8 = tiles 32 (hl % 8) ..
+            const float sink = misc[TT_DS41_ATT_MISC_SINK + c * TT_DS41_HEADS_CHIP + hl];
+            for (uint32_t i = 0u; i < nq; ++i) {
+                const float mx = sink > mrow[i] ? sink : mrow[i];
+                const float w = lrow[i] > 0.0f ? q38_expf(mrow[i] - mx) : 0.0f;
+                const float rden = q38_recipf(lrow[i] * w + q38_expf(sink - mx));
+                float ov[TT_DS41_HEAD_DIM];
+                for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
+                    ov[d] = oacc[i * TT_DS41_HEAD_DIM + d] * w * rden;
+                }
+                ds41_rope_tail(ov, csr + i * 64u, true);
+                for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
+                    outb[i * TT_DS41_HEAD_DIM + d] = q38_f32_to_bf16(ov[d]);
+                }
+            }
+            const uint32_t g = hl / 8u, j = hl % 8u;
+            uint16_t *ostg = (uint16_t *)TT_DS41_L1_PF_OSTG_ADDR;
+            for (uint32_t g8 = 0u; g8 * 8u < nq; ++g8) {
+                for (uint32_t t = 0u; t < 32u; ++t) {
+                    for (uint32_t r = 0u; r < 8u; ++r) {
+                        const uint32_t i = g8 * 8u + r;
+                        for (uint32_t e = 0u; e < 16u; ++e) {
+                            ostg[(t * 8u + r) * 16u + e] = (i < nq) ? outb[i * TT_DS41_HEAD_DIM + t * 16u + e] : uint16_t(0);
+                        }
+                    }
+                }
+                noc_write_async(g_cfg.dram_coord[0], q.woa_x_dram + g * n_blk * 262144u + b * 262144u + (g8 * 256u + 32u * j) * 256u,
+                                TT_DS41_L1_PF_OSTG_ADDR, 8192u, ID_SYNC);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+            }
+        }
+    }
+    ds41_pf_mark(0xC0000u);
+    ds41_pf_round(helper, nh);
 }
