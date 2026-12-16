@@ -1353,3 +1353,7 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
   `<data>/ref/ds/d3judge`, `<data>/ref/ds/d3bjudge`; `docs/tt/deepseek-lab.md` D3-*.
 - Next: the D4 plan (serving: the C API, the shell, the server, users), in plan mode. Speed items for D5: the IQ decode into the
   tile layout, the indexer on the FPU, the mHC partials.
+- **Owner (2026-12-17), after D3:** D4a first: one user served by the unmodified Strata server (C API v4 with model dispatch,
+  shell, run-config `arch: deepseek41`, tokenizer dir, host sampling on the read-back logits, records replay), context up to
+  131,072 for one user (the 16,384-row score cap and layer 20's candidate-block filter). Multi-user comes later as batched R = 4
+  decode (D4b); prefix cache and tiers are D4c; speed is D5. Plan: `<data>/handoff/2026-12-17/ds-d4a-plan.md`.
