@@ -1760,3 +1760,30 @@ Plan: `strata-data/handoff/2026-12-17/ds-d4a-plan.md`.
 - `tt/tools/ds41_records.py` takes the 13 prompts' greedy streams from the serving engine (96 tokens, through the protocol). It
   judges them with ds_ref `--weights device` (hard ≤ 15) and writes `records_replay.py`'s format.
 - `records_replay.py` takes VOCAB from the backend and checks DeepSeek's first record at start.
+
+### D4a-1: the selection without a row cap and layer 20's candidate blocks (queue352, 2026-12-17) — PASS
+
+Code d2eed7d1 (the design: D4a-0).
+- Decode's index scores (a chip's quarter, now on 128-row multiples) go to DRAM. The root takes the top 512 with a radix selection on
+  the order key (score descending, row ascending).
+- Layer 20, past 16,384 rows: each chip's 8-row block scores are gathered (`ds41_pf_ag8`). The best 2,048 blocks, with the newest
+  pinned, become a bit mask, and layers 24-36 score only rows inside it.
+- The prefill does the same per query: block scores in a DRAM scratch, a radix top-2,048 per query, masks gathered as SEL.
+- `ds41-bm-check --only attn` compares bit for bit with the host proxy. The proxy gains `ds41_cand_blocks_ref`, ds_ref's
+  `select_candidate_blocks`.
+
+| decode kind | bit diffs (latent, rows, key, top-k, heads, y) | vs ds_ref (heads / y), selection overlap with double | latency |
+| --- | --- | --- | --- |
+| ratio-2 kv + index, position 1,101 (regression) | 0 | 4.24e-3 / 1.11e-2, 0.998 | 6.83 ms |
+| ratio-1 kv + index, position 700 (regression) | 0 | 4.23e-3 / 1.10e-2, 0.998 | 7.51 ms |
+| candidate source (as layer 20), 20K rows | 0 | 4.32e-3 / 1.11e-2, 0.994 | 10.7 ms |
+| candidate filter (as layer 24), 20K rows | 0 | 4.32e-3 / 1.10e-2, 0.990 | 9.39 ms |
+| candidate source, 70K rows (past the old 64K cap) | 0 | 4.32e-3 / 1.09e-2, 0.990 | 18.8 ms |
+| candidate filter, 70K rows | 0 | 4.30e-3 / 1.12e-2, 0.994 | 12.6 ms |
+
+- Prefill (`--only pfattn`): the earlier five kinds are unchanged. The new candidate pair runs a source then a filter from position
+  20,000, decode vs prefill. Its heads differ from decode by 5.56e-3 mean / 8.19e-3 max (y 8.47e-3 / 9.02e-3), the same as every
+  other kind: the prefill's candidate blocks and selections match decode's. The 85 tokens took 800 ms, mostly the scalar indexer.
+- Regression on the real model ('document', 2,119 tokens, max_ctx 4,096): the state after every layer at position 2,100 is
+  **byte-identical** to queue350's through decode and through the prefill, and so are the tokens. Below 16,384 rows the selection is
+  the same set.
