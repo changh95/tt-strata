@@ -1,4 +1,4 @@
-# Project state (as of 2026-12-16)
+# Project state (as of 2026-12-16, evening)
 
 - **M0** done (tag `m0`). **M1** done on the Galaxy (tag `m1`, 2026-11-12) and verified on T2 QuietBox 2 (2026-12-02, stages A-E): unmodified Strata server -> `strata-tt-engine` -> 4 Blackhole chips (2x p300c in a ring, using the demo's public QuietBox 2 profile per ADR-017), Qwen3.8-Flash-Next (all 512 experts, BF4), G5 replay 96/96, G7 49/50, G8/G9 pass, G6 reported (top-1 87.37%, KL 0.142). Stage E (`docs/tt/host-t2.md`): 7.2 GB/s per-chip host read on Gen4 x4, read-only anon pins work, KMD pins not limited by `ulimit -l`. No new tags (owner, 2026-12-02: push small commits to `main` of the private repo).
 - **Targets (owner, 2026-11-19 and 2026-12-01):** T2 = QuietBox 2 (4 Blackhole chips in one ring; Qwen3.8-Flash-Next first, then DeepSeek V4.1-Flash with a host tier); T1 = one p150a (Qwen, single chip, tiered experts, PCIe Gen5 x16). The Galaxy was only a dev machine and is no longer used.
@@ -46,5 +46,10 @@
   - **Gate D3a PASS (2026-12-16, queue328):** decode engine (`brisc_ds41_bm`, `tt-lab ds41-run`): 6 hard / 1,052, GSM8K-10 10/10,
     bit-identical; 9.2-9.7 tok/s at batch 1 with the prompt fed through decode.
   - **D3-5a (owner, 2026-12-16):** cold experts in prefill decoded on Tensix from IQ codes pulled per prompt (CPU lane for short prompts);
-    the cold codes pinned, 81.6 GB (~20.4 GB a chip), after a stepwise probe. Next: the prefill image and gate D3b.
+    the cold codes pinned, 81.6 GB (~20.4 GB a chip), after a stepwise probe.
+  - **Gate D3b PASS (2026-12-16, queue350 + d3b-judge):** prefill as ops of the decode image (FORWARD_PF, chunks of 2,048, cold
+    experts decoded on the helpers from the pinned arenas, the indexer's selection past 512 rows): 7 hard / 1,053, GSM8K-10 10/10,
+    bit-identical. Prefill is slow (13.5 s at ~20 tokens, 180-198 s at 2,119; cold-expert decode and scalar indexer dominate).
+    Lessons: systemd-oomd kills the session scope on host-RAM pressure (queues run in their own `systemd-run --user --scope`);
+    drop page cache after big loads. Next: TTFT 1K/4K/32K (reported), then D4 (serving) plan.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".
