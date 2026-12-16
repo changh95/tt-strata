@@ -1316,3 +1316,6 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
   multiply-adds a second a chip.
 - **D3-5b-2 PASS (queue331, 901a86c4):** mHC over a chunk's tokens, bit-exact with decode's per-token arithmetic at n up to 2,048;
   93.5 us a token a sub-block (scalar partials; to be sped up).
+- **D3-5b-3a PASS (queue334, d30bd642):** attention's KV step over a chunk: the caches (ring, compressed rows, index keys,
+  compressor state) equal decode's byte for byte for all four layer kinds. queue332/333 hung until every chip ran the same rounds
+  before the gather.

@@ -1335,3 +1335,34 @@ softmax per query with the window / causal / selection masks and the sink; out =
 scalar attention (BF16 queries on the FPU), which gate D3b allows: it reports the caches' relative error and judges the tokens.
 The chunk's window latents need their own buffer ([C + 127][512] BF16): the decode ring keeps only 128 slots, so it gets the last
 128 positions at the end of the chunk.
+
+### D3-5b-3a: attention's KV step over a chunk (queue332-334, 2026-12-16) — PASS
+
+`ds41_pf_attn_kv` (`src/ds41_pf.h`, 8cc0891a + 5a2f2956 + d30bd642):
+- step 1's matvecs (wq_a + wkv, the compressor's wkv / wgate, ix_proj) as `ds41_pf_mm` into decode's gather slots;
+- the chips' shards gathered in DRAM through ERISC1's 8-channel striped mode (`ds41_pf_ag8`, in place, as Qwen's prefill does);
+- the 127 window positions before the chunk copied from the ring into the chunk's latent buffer (before any ring write);
+- decode's root step 2 per token, in groups of 16 tokens (compressor pairs never straddle a group or a chunk): q_norm -> wq_b's
+  input, kv_norm + RoPE -> the latent buffer and the ring (the chunk's last 128 positions), the compressor -> index key and
+  compressed latent into the layer's caches, the compressor state as decode leaves it, the indexer's head weights.
+
+The check (`ds41-bm-check --only pfkv`) runs decode's own attention op over 85 tokens, then the prefill over the same tokens in chunks
+of 48 + 37 on a fresh state, and compares the caches on all 4 chips. `<data>/probes/p1/ql/d5c/`, `d5d/`, `d5e/`.
+
+| layer kind | ring | compressed rows | index keys | compressor state | prefill (85 tokens) |
+| --- | --- | --- | --- | --- | ---: |
+| window-only | 0 byte diffs | - | - | - | 2.75 ms |
+| ratio-2 kv source | 0 | 0 | - | 0 | 5.30 ms |
+| ratio-2 kv + index source | 0 | 0 | 0 | 0 | 17.9 ms |
+| ratio-1 kv + index source | 0 | 0 | 0 | - | 28.9 ms |
+
+- The prefill's caches equal decode's byte for byte, across a chunk boundary and an odd last chunk.
+- Two failed takes on the way:
+  - queue332: the ratio-2 kv + index layer hung (all chips at the same round).
+  - queue333 added phase markers in the test image (each core writes its phase to the root's L1; the check prints them after a
+    timeout) and a ratio-2 kv-only case. That case passed. The kv + index layer hung with chip 0's cores in the first round of the
+    2-strip ix_proj matvec, which only chip 0 ran (it alone holds ix_proj), and chips 1-3 in the gather.
+  - queue334, with that matvec on every chip (the other chips' outputs are never read): PASS.
+  - Lesson: keep every chip on the same sequence of rounds before a cross-chip collective. Gather reads are also capped at 64
+    outstanding per transaction ID (a precaution from queue332).
+- The index keys are scalar (65,536 multiply-adds a row on one core); they dominate the kv + index layers' time.
