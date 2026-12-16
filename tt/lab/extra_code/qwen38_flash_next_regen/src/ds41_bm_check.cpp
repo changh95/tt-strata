@@ -1,4 +1,4 @@
-// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|pfmm|pfmhc|pfkv|pfattn|mhc|attn|moe|tail]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
+// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|pfmm|pfmhc|pfkv|pfattn|pfmoe|mhc|attn|moe|tail]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
 // on the chips, each op against its host proxy (docs/tt/deepseek-lab.md "D3-0", D3-3). The image is booted with batch_mtp's runtime
 // (Qwen38BmRuntime: same config, command block and status); qwen38_proxy.h is the bit-exact model of the Tensix MVMUL.
 //   mvmul (D3-3 a): DeepSeek's matvec shapes through the 160 KB staging slots: K 512 (indexer wk), 1280 (wq_b, indexer wq_b),
@@ -1615,6 +1615,148 @@ void upload_slot(q38bm_rt::Qwen38BmRuntime &rt, size_t chip, uint32_t base, uint
     }
 }
 
+bool check_pfmoe(q38bm_rt::Qwen38BmRuntime &rt) {
+    if (rt.num_chips() != kNC) {
+        std::printf("  [ds41-pfmoe] needs 4 chips\n");
+        return false;
+    }
+    constexpr uint32_t I = TT_DS41_MOE_INTER, IC = TT_DS41_INTER_CHIP, E = TT_DS41_EXPERTS, NR = 8u;
+    const uint32_t resident[NR] = {3u, 17u, 50u, 101u, 150u, 222u, 300u, 383u};
+    Lcg rng;
+    auto mat = [&](std::vector<float> &v, size_t n, float sc) { v.resize(n); for (float &e : v) e = rng.next_f32() * sc; };
+    std::vector<float> wr, shw1, shw3, shw2;
+    mat(wr, size_t(E) * kD, 2.0f / std::sqrt(float(kD)));
+    for (float &v : wr) v = q38_bf16_to_f32(q38_f32_to_bf16(v));
+    mat(shw1, size_t(I) * kD, 4.0f / std::sqrt(float(kD)));
+    mat(shw3, size_t(I) * kD, 4.0f / std::sqrt(float(kD)));
+    mat(shw2, size_t(kD) * I, 2.0f / std::sqrt(float(I)));
+    std::vector<std::vector<float>> w1(NR), w3(NR), w2(NR);
+    for (uint32_t q = 0; q < NR; ++q) {
+        mat(w1[q], size_t(I) * kD, 4.0f / std::sqrt(float(kD)));
+        mat(w3[q], size_t(I) * kD, 4.0f / std::sqrt(float(kD)));
+        mat(w2[q], size_t(kD) * I, 2.0f / std::sqrt(float(I)));
+    }
+    const uint32_t sbR = q38bm_rt::align64(kD * 32u), sbShGu = q38bm_rt::align64(kD * 17u), sbShDn = q38bm_rt::align64(I * 17u),
+                   sbGu = q38bm_rt::align64(kD * 9u), sbDn = q38bm_rt::align64(I * 9u);
+    const uint32_t dR = rt.alloc_dram_all_ch(3u * sbR), dShGu = rt.alloc_dram_all_ch(9u * sbShGu), dShDn = rt.alloc_dram_all_ch(10u * sbShDn),
+                   dGu = rt.alloc_dram_all_ch(NR * 9u * sbGu), dDn = rt.alloc_dram_all_ch(NR * 10u * sbDn), dSlot = rt.alloc_dram_all_ch(1024u),
+                   dMisc = rt.alloc_dram_all_ch(4096u);
+    const auto sR = pack_rows(wr, kD, 0u, 24u, TT_Q38_WFMT_BF16);
+    std::vector<uint8_t> sShGu[kNC], sShDn[kNC];
+    std::vector<std::vector<uint8_t>> sGu(size_t(kNC) * NR), sDn(size_t(kNC) * NR);
+    for (uint32_t c = 0; c < kNC; ++c) {
+        upload_strips(rt, c, dR, sR, 24u, kD * 32u, sbR);
+        sShGu[c] = pack_rows(shw1, kD, c * IC, 36u, TT_Q38_WFMT_BFP8);
+        const auto t3 = pack_rows(shw3, kD, c * IC, 36u, TT_Q38_WFMT_BFP8);
+        sShGu[c].insert(sShGu[c].end(), t3.begin(), t3.end());
+        sShDn[c] = pack_rows(shw2, I, c * TT_DS41_DIM_CHIP, 80u, TT_Q38_WFMT_BFP8);
+        upload_strips(rt, c, dShGu, sShGu[c], 72u, kD * 17u, sbShGu);
+        upload_strips(rt, c, dShDn, sShDn[c], 80u, I * 17u, sbShDn);
+        for (uint32_t q = 0; q < NR; ++q) {
+            auto &g = sGu[size_t(c) * NR + q];
+            g = pack_rows_bfp4(w1[q], kD, c * IC, 36u);
+            const auto u3 = pack_rows_bfp4(w3[q], kD, c * IC, 36u);
+            g.insert(g.end(), u3.begin(), u3.end());
+            sDn[size_t(c) * NR + q] = pack_rows_bfp4(w2[q], I, c * TT_DS41_DIM_CHIP, 80u);
+            upload_slot(rt, c, dGu, q, 9u, g, 72u, kD * 9u, sbGu);
+            upload_slot(rt, c, dDn, q, 10u, sDn[size_t(c) * NR + q], 80u, I * 9u, sbDn);
+        }
+    }
+    std::vector<uint16_t> slot_tab(E, uint16_t(TT_DS41_SLOT_MISS));
+    for (uint32_t q = 0; q < NR; ++q) slot_tab[resident[q]] = uint16_t(q);
+    for (size_t c = 0; c < kNC; ++c) rt.session().write_dram(c, 0u, dSlot, slot_tab.data(), E * 2u);
+    // N tokens: decode's MoE op token by token (y on every root), then the prefill over the same tokens; y compared bit for bit
+    const uint32_t N = 85u, n_pass = (N + 31u) / 32u, m_pad = n_pass * 32u;
+    std::vector<std::vector<uint16_t>> xs(N, std::vector<uint16_t>(kD));
+    for (auto &x : xs) for (uint16_t &v : x) v = q38_f32_to_bf16(rng.next_f32() * 3.0f);
+    std::vector<float> bias(E);
+    for (float &v : bias) v = rng.next_f32() * 0.2f;
+    for (uint32_t q = 0; q < NR; ++q) bias[resident[q]] += 50.0f + 0.01f * float(q);
+    bias[7] += 49.9f;                                                    // a non-resident expert near the top: some tokens miss
+    const float lim = 2.0f, lim_sh = 3.0f;
+    std::vector<uint32_t> misc(1024u, 0u);
+    const uint32_t desc[11] = {dR, sbR, dShGu, sbShGu, dShDn, sbShDn, dGu, sbGu, dDn, sbDn, dSlot};
+    std::memcpy(misc.data(), desc, sizeof(desc));
+    std::memcpy(misc.data() + 11, &lim, 4u);
+    std::memcpy(misc.data() + 12, &lim_sh, 4u);
+    std::memcpy(misc.data() + TT_DS41_MOE_MISC_BIAS, bias.data(), E * 4u);
+    for (size_t c = 0; c < kNC; ++c) rt.session().write_dram(c, 0u, dMisc, misc.data(), 4096u);
+    std::vector<float> y_ref(size_t(N) * kD), y_pf(size_t(N) * kD);
+    uint32_t misses = 0;
+    for (uint32_t t = 0; t < N; ++t) {
+        for (size_t c = 0; c < kNC; ++c) rt.session().write_root_l1(c, TT_BM_L1_X_ACT_ADDR, xs[t].data(), kD * 2u);
+        BmCmd cmd{};
+        cmd.op = TT_DS41_OP_MOE_TEST;
+        cmd.rows = 1u;
+        cmd.arg0 = dMisc;
+        std::vector<BmStatus> sts;
+        rt.run_cmd(cmd, sts, 30.0);
+        rt.session().read_root_l1(0u, TT_BM_L1_SUB_BUF_ADDR, y_ref.data() + size_t(t) * kD, kD * 4u);
+    }
+    const uint32_t dXn = rt.alloc_dram_ch0(n_pass * kD * 64u), dRo = rt.alloc_dram_all_ch(12u * m_pad * 64u);
+    const uint32_t sh_h = (N + 7u) / 8u * 8192u, sh_y = 10u * m_pad * 64u;
+    const uint32_t dHag = rt.alloc_dram_all_ch(4u * sh_h), dYag = rt.alloc_dram_all_ch(4u * sh_y), dPk = rt.alloc_dram_ch0(N * 128u);
+    const uint32_t dDesc = rt.alloc_dram_ch0(64u);
+    std::vector<uint16_t> xn(size_t(n_pass) * kD * 32u, 0u);
+    for (uint32_t t = 0; t < N; ++t) {
+        const uint32_t pp = t / 32u, g = (t % 32u) >> 3, lr = t & 7u;
+        for (uint32_t kt = 0; kt < kD / 16u; ++kt)
+            std::memcpy(xn.data() + size_t(pp) * kD * 32u + ((size_t(g) * (kD / 16u) + kt) * 8u + lr) * 16u, xs[t].data() + kt * 16u, 32u);
+    }
+    const uint32_t pd[16] = {N, dXn, dRo, dHag, dYag, dPk, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    for (size_t c = 0; c < kNC; ++c) {
+        rt.session().write_dram(c, 0u, dXn, xn.data(), xn.size() * 2u);
+        rt.session().write_dram(c, 0u, dDesc, pd, 64u);
+    }
+    BmCmd cmd{};
+    cmd.op = TT_DS41_OP_PF_MOE_TEST;
+    cmd.rows = 1u;
+    cmd.arg0 = dDesc;
+    cmd.arg1 = dMisc;
+    std::vector<BmStatus> sts;
+    try {
+        rt.run_cmd(cmd, sts, 120.0);
+    } catch (const std::exception &e) {
+        std::printf("  [ds41-pfmoe] TIMEOUT: %s\n", e.what());
+        for (size_t c = 0; c < kNC; ++c) {
+            std::vector<uint32_t> mk(4u * 113u);
+            rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, mk.data(), mk.size() * 4u);
+            std::map<uint32_t, uint32_t> hist;
+            for (uint32_t hh = 0; hh < 112u; ++hh) ++hist[mk[4u * (hh + 1u)]];
+            std::printf("    chip %zu: root 0x%05x; helpers:", c, mk[0]);
+            for (const auto &kv2 : hist) std::printf(" 0x%05x x%u", kv2.first, kv2.second);
+            std::printf("\n");
+        }
+        return false;
+    }
+    uint32_t mc = 0u;
+    for (size_t c = 0; c < kNC; ++c) mc = std::max(mc, sts[c].total_cycles);
+    std::vector<uint8_t> pk(size_t(N) * 128u);
+    rt.session().read_dram(0u, 0u, dPk, pk.data(), pk.size());
+    for (uint32_t t = 0; t < N; ++t) {                                   // Ds41MoePicks::n_miss at byte 72 (after ids, slots, wts)
+        uint32_t nm = 0;
+        std::memcpy(&nm, pk.data() + size_t(t) * 128u + 72u, 4u);
+        misses += nm > 0u ? 1u : 0u;
+    }
+    uint64_t diffs = 0;
+    for (size_t c = 0; c < kNC; ++c) {
+        for (uint32_t g = 0; g < kD / 16u; ++g) {                          // global strip g = chip g / 80's strip g % 80
+            const uint32_t cc = g / 80u, sl = g % 80u;
+            std::vector<float> col(m_pad * 16u);
+            rt.session().read_dram(c, sl & 7u, dYag + cc * sh_y + (sl >> 3) * m_pad * 64u, col.data(), col.size() * 4u);
+            for (uint32_t t = 0; t < N; ++t)
+                for (uint32_t l = 0; l < 16u; ++l) {
+                    if (c == 0u) y_pf[size_t(t) * kD + g * 16u + l] = col[t * 16u + l];
+                    diffs += std::bit_cast<uint32_t>(col[t * 16u + l]) != std::bit_cast<uint32_t>(y_ref[size_t(t) * kD + g * 16u + l]);
+                }
+        }
+    }
+    const bool ok = diffs == 0u;
+    std::printf("  [ds41-pfmoe %u tokens, %u with a MISS] %s  y bit diffs vs decode (4 chips): %llu  prefill %.1f us (%.1f us a token)\n", N, misses,
+                ok ? "PASS" : "FAIL", (unsigned long long)diffs, mc / 1350.0, mc / 1350.0 / N);
+    return ok;
+}
+
 bool check_moe(q38bm_rt::Qwen38BmRuntime &rt) {
     if (rt.num_chips() != kNC) {
         std::printf("  [ds41-moe] needs 4 chips\n");
@@ -2056,6 +2198,9 @@ bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t n
     }
     if (want("pfattn")) {
         ok &= check_pfattn(rt);
+    }
+    if (want("pfmoe")) {
+        ok &= check_pfmoe(rt);
     }
     if (want("attn")) {
         ok &= check_attn(rt);

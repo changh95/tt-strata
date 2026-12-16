@@ -1396,3 +1396,17 @@ prefill over the same tokens in chunks of 48 + 37.
   layers attend the selection an index source left in L1, and none ran before it. The model's kv sources are all index sources,
   so the case left the attention check (queue337: PASS).
 - Not yet: the indexer's selection when a query has more than 512 compressed rows (part c).
+
+### D3-5b-3e: attention over a chunk end to end (queue338, 2026-12-16) — PASS
+
+`ds41_pf_attn_out` (0f46c568): wo_a (the chip's 2 groups), gathered; every token's 8,192 values (chip-major, as decode) to BF16 in
+`ds41_pf_mm`'s layout; wo_b, gathered: y strip-major on every chip, which `ds41_pf_mhc_post` reads in its new strip-major mode.
+
+| layer kind | heads vs decode (mean / max rel L2) | y vs decode (mean / max rel L2) | prefill (85 tokens) |
+| --- | --- | --- | ---: |
+| window-only | 5.31e-3 / 8.34e-3 | 8.14e-3 / 8.87e-3 | 11.1 ms |
+| ratio-2 kv + index source | 5.45e-3 / 8.88e-3 | 8.28e-3 / 8.95e-3 | 28.0 ms |
+| ratio-1 kv + index source | 5.52e-3 / 8.32e-3 | 8.34e-3 / 8.96e-3 | 39.3 ms |
+
+`--only pfmhc` (regression, with the post's new mode) still bit-exact. Attention over a chunk is complete except the indexer's
+selection for queries with more than 512 compressed rows (part c).

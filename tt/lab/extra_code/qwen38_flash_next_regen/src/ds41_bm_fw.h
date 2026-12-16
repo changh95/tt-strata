@@ -21,6 +21,7 @@
 #define TT_DS41_OP_PF_MHC_TEST 0x47u                  // mHC pre + post over n tokens (D3-5b-2): arg0 the Ds41PfMhc in DRAM
 #define TT_DS41_OP_PF_KV_TEST 0x48u                   // attention's KV step over a chunk (D3-5b-3a): arg0 Ds41PfAttn, arg1 the misc block
 #define TT_DS41_OP_PF_ATTN_TEST 0x49u                 // KV step + attention core over a chunk (D3-5b-3d): args as PF_KV_TEST
+#define TT_DS41_OP_PF_MOE_TEST 0x4Au                  // MoE over a chunk (D3-5b-4): arg0 Ds41PfMoe, arg1 the MoE misc block
 #define TT_DS41_OP_FORWARD 0x50u                      // one token through the model (D3-4): arg0 the global desc, arg1 the position
 
 // Helpers' private map (never multicast; leads keep batch_mtp's lead map).
