@@ -1658,3 +1658,105 @@ N-1 and the new tokens go through decode with the CPU lane on, at max_ctx 4,096.
   - a row gather instead of dense masking for long prompts;
   - the mHC partials on the FPU;
   - per-phase timing in FORWARD_PF first, to rank them.
+
+## D4: serving
+
+Plan: `strata-data/handoff/2026-12-17/ds-d4a-plan.md`.
+- **Owner (2026-12-17):**
+  - D4a first: one user, served by the unmodified Strata server at our pin, context up to 131,072.
+  - D4b: batched R = 4 decode. D4c: prefix cache and tiers. D5: speed.
+- The pin stays at 0.2.13. Upstream removed DeepSeek on 2026-11-11, and its newer servers refuse a deepseek41 config.
+- DeepSeek-V4.1-Flash-1214 replaces 1017 once ISTA-DASLab publishes a 1214 GSQ-RCO pack. Its config, model.py and tokenizer are
+  1017's; only the weights changed.
+
+### D4a-0: design (desk, 2026-12-17)
+
+**What the server does and expects** (0.2.13, `serve/server.py`):
+- It tokenizes and renders the chat template; the engine sees token ids.
+- It needs `arch: "deepseek41"` in the run-config, a tokenizer dir with `tokenizer.json` = `{"pre":"deepseek3","special_ids":
+  {bos,eos,pad}}`, and EOS = 1 as the only stop id.
+- The model card's sampling is temperature 1.0, top_p 1.0, so requests arrive sampled unless the client asks for greedy.
+- With `parallel` > 1 it passes `--parallel N`, and it checks the engine's `--help` for `--pack`, `--serve` and `--parallel`
+  (`strata_control/dsv41_flags.py:27-49`).
+- DeepSeek-only GEN keys (`marks`, `tail`, `shared`, `pin`) are already ignored by `engine_protocol.py`.
+
+**C API version 4** (`tt/lab/capi/strata_lab.{h,cpp}`):
+- `strata_lab_open(model_dir, ...)` picks the engine from the directory: `ds41-bfp4e-bfp8d.ttq` means DeepSeek, otherwise Qwen's
+  `UnifiedEngine` as now.
+- `strata_lab_info` grows at its end:
+  - `model[32]`: "qwen3.8-flash-next" or "deepseek-v4.1-flash";
+  - `eos_ids[4]` and `n_eos`;
+  - `max_users`.
+  - The shell reads vocab, EOS and model from it, not from constants.
+- DeepSeek supports `prefill` / `decode` / `reset` / `abort` / `close`. It refuses with `STRATA_LAB_ESTATE`: `submit` / `step` /
+  `plan` (one user; D4b), the prefix and session calls (D4c), and MTP.
+- `opts.context` is accepted from 4,096 to 131,072. The pack directory and the threshold are new `opts` fields at the end.
+- The library links the ds41 objects (`ds41_lane`, `ds41_iqtab`, the cpuk libraries) and `brisc_ds41_bm.inc`. The Qwen images are
+  unchanged.
+
+**The serving wrapper** (`src/ds41_serve.h`, one sequence over `ds41host::Engine`):
+- `prefill(ids)`: prompts with at least `prefill_min` positions go through FORWARD_PF chunks, the others through decode. The last
+  position runs through decode and gives the first token.
+- `decode(stop_ids, on_token, should_stop)` stops at a stop id, the length limit or a cancel. `reset()` clears the history (the
+  caches are overwritten by position).
+- The Engram history and the position live in the wrapper.
+
+**Sampling:**
+- Greedy (temperature ≤ 0) is the device's argmax, as in D3, so streams stay bit-identical to the gates.
+- Sampled requests read each root's head logits back (`TT_DS41_L1_HEAD_LOGITS_ADDR`, 32,320 F32 a chip, 517 KB a token) and
+  sample on the host with `q38::TokenSampler` (`qwen38_sampler.h`): temperature, top_k / top_p / min_p, penalties, seed.
+- The read-back cost per token is measured in D4a-2 and reported. If BAR reads are slow, the roots copy the logits to DRAM first.
+
+**Context to 131,072 (one user).**
+- The cap today is `TT_DS41_MAX_SCORE_ROWS` = 16,384. The decode's index scores (a chip's quarter of the rows) go to a 64 KB
+  buffer in the root's L1, which the root streams through its top-512.
+- New: the helpers write their 16-row score blocks to a per-chip DRAM buffer (n / 4 x 4 B: 128 KB at 131K, ratio 1).
+- The root reads them back in pieces and keeps the top 512 with a radix select on the order key (score descending, row ascending).
+  That is the same total order, so the selection is the same set as today's wherever today's path works: bit-identical streams up
+  to 64K.
+- Two more limits move with it:
+  - The quarters become multiples of 8 rows, so the candidate blocks below never straddle chips. A different split of the same
+    total order gives the same set.
+  - `TT_DS41_L1_ROOT_BITS_ADDR` grows from 16 KB to 16,416 B: at 131,072 rows the ascending-rows bitmap needs 4,097 words.
+- **Layer 20's candidate blocks** (model.py:584-611; ds_ref `select_candidate_blocks`, `tt/ref/ds_ref.py:358`, applied at `:1105`):
+  - For layer 20 (ratio 1, an index source), the block score is the best score in each block of 8 rows. The block holding the
+    newest row is pinned; the top 2,048 blocks are kept.
+  - Index sources 24, 28, 32 and 36 set the scores of rows outside those blocks to -inf before their top-512.
+  - The filter changes nothing until a query has more than 16,384 rows, i.e. ratio-1 positions past 16K.
+  - Decode: each chip takes the block maxima of its quarter and keeps its own top 2,048 blocks. The 4 lists are gathered, the root
+    merges them into the global top 2,048 (pin included), and a 2 KB bit mask goes to DRAM for the later layers' scoring.
+  - Prefill: per query in `ds41_pf_attn_sel`. Layer 20's task keeps its queries' block maxima and writes a per-query mask (2 KB
+    each at 131K) to DRAM; layers 24-36 read it while scoring.
+- **DRAM at 131,072:**
+  - One user's caches grow from 131 MB a chip (32K) to 509 MB. The ring is fixed; the compressed rows and the FP32 index keys of
+    layers 2, 8, 14 and 20 grow with the context.
+  - The RoPE tables are 64 MB. The candidate masks are 4 MB for a 2,048-token chunk.
+  - queue351 used 30,931 MB a chip at max_ctx 33,792 with the prefill buffers. At 131,072 that becomes about 31,360 MB, under the
+    allocator's 31 GiB (31,744 MiB) cap.
+  - The engine prints the budget at load. If it does not fit, the index keys go to BF16 (changed arithmetic, reported).
+- **Speed at 131K** (estimates from the measured rates, reported, not gated):
+  - Decode scores 131K rows on 448 helpers at about 17 cycles a multiply-add: about 15 ms a layer for 8 layers, so about 0.12 s a
+    token on top of today's 0.1-0.26 s.
+  - The prefill's late chunks spend minutes in the scalar indexer. The whole 128K prompt is several hours.
+  - The prefill chunk timeout grows with the position: 900 s + 10 ms a position.
+
+**The short-prompt threshold.**
+- Through decode a prompt costs about 0.10 s a token at short contexts.
+- The prefill costs about 13 s for a few tokens, 43 s at 1K and 90 s at 2K (queue350 / 351, build d37fb650).
+- D4a-2 measures the prefill at 64, 128, 256 and 512 positions and sets `prefill_min` to the break-even, which these numbers put
+  near 150-250.
+
+**Run-config and tokenizer dir:**
+- `tt/serve/make_ds41_tokenizer_dir.py` reads the 2.00 pack's GGUF metadata and calls upstream's
+  `tools/dsv41/pack_gguf.py:write_tokenizer` (imported, not changed). It writes vocab, merges, token types, `tokenizer.json` and the
+  GGUF's chat template.
+- `make_run_config.py --model ds41`:
+  - `exe` = `tt/engine/strata-tt-engine`, `--backend lab` with the DeepSeek weights and pack directories;
+  - `arch: "deepseek41"`, `model_name: "deepseek-v4.1-flash"`;
+  - `--context 131072`, parallel 1, `engine_ready_s` 3,600 (the load fills a 20.4 GB-a-chip arena).
+- The server sets `STRATA_DS4_SLOT_*` for its own engine; ours ignores them.
+
+**Records:**
+- `tt/tools/ds41_records.py` takes the 13 prompts' greedy streams from the serving engine (96 tokens, through the protocol). It
+  judges them with ds_ref `--weights device` (hard ≤ 15) and writes `records_replay.py`'s format.
+- `records_replay.py` takes VOCAB from the backend and checks DeepSeek's first record at start.
