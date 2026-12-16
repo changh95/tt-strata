@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <map>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -164,8 +165,18 @@ class Engine {
             bool done = true;
             for (size_t c = 0; c < NC; ++c) done = done && rt_.session().read_root_l1_u32(c, TT_BM_L1_STATUS_ADDR) == cmd.seq;
             if (done) break;
-            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count() > 900.0)
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - tc).count() > 300.0) {
+                for (size_t c = 0; c < NC; ++c) {                        // the phase markers (ds41_pf_mark) of every chip
+                    std::vector<uint32_t> mk(4u * 113u);
+                    rt_.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, mk.data(), mk.size() * 4u);
+                    std::map<uint32_t, uint32_t> marks;
+                    for (uint32_t hh = 0; hh < 112u; ++hh) ++marks[mk[4u * (hh + 1u)]];
+                    std::fprintf(stderr, "[ds41] FORWARD_PF timeout, chip %zu: root 0x%05x; helpers:", c, mk[0]);
+                    for (const auto &kv : marks) std::fprintf(stderr, " 0x%05x x%u", kv.first, kv.second);
+                    std::fprintf(stderr, "\n");
+                }
                 throw std::runtime_error("ds41: FORWARD_PF timed out");
+            }
         }
         if (dump_t >= 0 && dump) {
             dump->assign(size_t(n_layers()) * TT_DS41_HC * D, 0.0f);

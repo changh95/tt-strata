@@ -11,9 +11,8 @@
 #define TT_DS41_PF_X_BYTES (TT_DS41_L1_W_STAGE_ADDR - TT_BM_L1_X_ACT_ADDR)   // 620 KB: K up to 9,920 in one pass
 #define TT_DS41_PF_PASS 32u
 
-// Test image: phase markers in the root's L1 (TT_DS41_L1_ATT_HEADS_DBG_ADDR: root at +0, helper h at +16 (h + 1)), read by the host
-// after a timeout. Nothing in the main image.
-#if defined(TT_DS41_TEST)
+// Phase markers in the root's L1 (TT_DS41_L1_ATT_HEADS_DBG_ADDR: root at +0, helper h at +16 (h + 1)), read by the host after a
+// timeout (the check tools; the engine's FORWARD_PF timeout). The root's copy of that span is free while the prefill runs.
 static inline void ds41_pf_mark(uint32_t v) {
     if (g_cfg.core_idx == 0u) {
         PHYS_WR32(TT_DS41_L1_ATT_HEADS_DBG_ADDR, v);
@@ -26,9 +25,6 @@ static inline void ds41_pf_mark(uint32_t v) {
         noc_wait_id(NOC0_BASE, ID_SYNC);
     }
 }
-#else
-static inline void ds41_pf_mark(uint32_t) {}
-#endif
 
 static_assert(TT_BM_L1_SUB_BUF_ADDR + 0x73000u == TT_DS41_L1_W_STAGE_ADDR, "the pass buffer is X_ACT + SUB_BUF");
 
@@ -1336,22 +1332,27 @@ static void ds41_pf_dump_state(const Ds41PfFwd &f, uint32_t t, uint32_t dst) {
     const Ds41GlobalDesc &g = ds41_gdesc();
     const uint32_t t0 = wall_clock_lo();
     const uint32_t m_pad = (f.n + TT_DS41_PF_PASS - 1u) & ~(TT_DS41_PF_PASS - 1u);
+    ds41_pf_mark(0xF0000u);
     ds41_pf_init_state(f);
     const Ds41PfAttn pa{f.p0, f.n, f.xn_dram, f.att_ag_dram, f.xq_dram, f.lat_dram, f.ixw_dram, g.rope_plain_dram, g.rope_yarn_dram,
                         f.qy_dram, f.woa_x_dram, f.oa_ag_dram, f.wob_x_dram, f.att_y_dram, {0u, 0u}};
     for (uint32_t l = 0u; l < g.n_layers; ++l) {
         const Ds41LayerDesc ld = ds41_ldesc(l);
+        ds41_pf_mark(0xF1000u | (l << 4));
         for (uint32_t k = 0u; k < 2u; ++k) {
             if (l == g.engram_layer[k]) {
                 ds41_root_load_mcast(g.engram_misc_dram[k], TT_DS41_L1_ATT_MISC_ADDR, 64u);
                 const Ds41TailDesc ed = *(const Ds41TailDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+                ds41_pf_mark(0xF1001u | (l << 4));
                 ds41_pf_engram(ed, Ds41PfEngram{f.n, f.engram_x_dram[k], f.eng_ag_dram, f.gate_dram, f.h_dram});
             }
         }
         // attention
         Ds41PfMhc mh{ld.fn_attn_dram, ld.attn_norm_dram, ld.mhc_attn_dram, f.n, f.h_dram, f.pre_dram, f.par_dram, f.xn_dram,
                      f.att_y_dram, g.eps, g.hc_eps, g.hc_iters, 10u * m_pad * 64u, m_pad};
+        ds41_pf_mark(0xF1002u | (l << 4));
         ds41_pf_mhc_pre(mh);
+        ds41_pf_mark(0xF1003u | (l << 4));
         ++g_round;
         if (root) {                                                      // the layer's attention misc, eps patched
             noc_read_async(g_cfg.dram_coord[0], ld.attn_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 16384u, ID_SYNC);
@@ -1369,19 +1370,23 @@ static void ds41_pf_dump_state(const Ds41PfFwd &f, uint32_t t, uint32_t dst) {
             ds41_pf_attn_core(ad, pa, Ds41PfAttnCore{f.qy_dram, f.woa_x_dram});
             ds41_pf_attn_out(ad, pa, Ds41PfAttnOut{f.woa_x_dram, f.oa_ag_dram, f.wob_x_dram, f.att_y_dram});
         }
+        ds41_pf_mark(0xF1004u | (l << 4));
         ds41_pf_mhc_post(mh);
         // MoE
         mh.fn_dram = ld.fn_ffn_dram;
         mh.w_dram = ld.ffn_norm_dram;
         mh.misc_dram = ld.mhc_ffn_dram;
         mh.y_dram = f.moe_y_dram;
+        ds41_pf_mark(0xF1005u | (l << 4));
         ds41_pf_mhc_pre(mh);
+        ds41_pf_mark(0xF1006u | (l << 4));
         ds41_root_load_mcast(ld.moe_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 4096u);
         {
             const Ds41MoeDesc md = *(const Ds41MoeDesc *)TT_DS41_L1_ATT_MISC_ADDR;
             ds41_pf_moe(md, (const float *)TT_DS41_L1_ATT_MISC_ADDR + TT_DS41_MOE_MISC_BIAS,
                         Ds41PfMoe{f.n, f.xn_dram, f.r_dram, f.h_ag_dram, f.moe_y_dram, f.pick_dram, {}});
         }
+        ds41_pf_mark(0xF1007u | (l << 4));
         ds41_pf_mhc_post(mh);
         if (f.dump_dram != 0u) {
             ds41_pf_dump_state(f, f.dump_t, f.dump_dram + l * TT_DS41_HC * TT_DS41_DIM * 4u);
