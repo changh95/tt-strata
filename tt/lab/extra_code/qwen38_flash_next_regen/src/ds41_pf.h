@@ -1310,8 +1310,8 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
 }
 
 // B2: every cold expert with picks: its 72 w1 / w3 strips decoded from the arena and applied to its (token, pick)s, 32 at a time;
-// SwiGLU x the pick's weight into the pick's slot of this chip's h shard. Expert e goes to the helper whose turn it is among the
-// experts with picks (ascending id). Every core calls it (one round at the end).
+// SwiGLU x the pick's weight into the pick's slot of this chip's h shard. Each (expert, batch of 32 picks) goes to the helper whose
+// turn it is (experts ascending, then batches). Every core calls it (one round at the end).
 [[gnu::noinline]] static void ds41_pf_cold_gu(const Ds41MoeDesc &m, const Ds41PfMoe &p, uint32_t sh_h) {
     const bool helper = !g_cfg.is_lead;
     const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
@@ -1331,10 +1331,12 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
         uint32_t turn = 0u;
         for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
             if (cnt[e] == 0u) continue;
-            if ((turn++ % nh) != h) continue;
-            ds41_pf_mark(0xD8000u | e);
             const uint64_t base = arena + uint64_t(tab[e]) * 64u;
+            // one task a (cold expert, batch of up to 32 picks), dealt over the helpers in order: a popular expert's batches run in
+            // parallel (queue350: whole experts a helper left one helper decoding a hot expert's strips batch after batch)
             for (uint32_t j0 = 0u; j0 < cnt[e]; j0 += 32u) {
+                if ((turn++ % nh) != h) continue;
+                ds41_pf_mark(0xD8000u | e);
                 const uint32_t np = (cnt[e] - j0 < 32u) ? (cnt[e] - j0) : 32u;
                 // zero the row groups in use ([group of 8][KT][8][16] BF16: KT * 64 words a group; queue347: zeroing np groups instead
                 // ran past CXL into the entry lists / offset table and beyond, and the run hung at the first expert with 8+ picks)
@@ -1400,10 +1402,10 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
         uint32_t turn = 0u;
         for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
             if (cnt[e] == 0u) continue;
-            if ((turn++ % nh) != h) continue;
-            ds41_pf_mark(0xE8000u | e);
             const uint64_t base = arena + uint64_t(tab[e]) * 64u + 2u * uint64_t(IC) * r13;
-            for (uint32_t j0 = 0u; j0 < cnt[e]; j0 += 32u) {
+            for (uint32_t j0 = 0u; j0 < cnt[e]; j0 += 32u) {              // one task a (expert, batch), as B2
+                if ((turn++ % nh) != h) continue;
+                ds41_pf_mark(0xE8000u | e);
                 const uint32_t np = (cnt[e] - j0 < 32u) ? (cnt[e] - j0) : 32u;
                 // zero the row groups in use ([group of 8][KT][8][16] BF16: KT * 64 words a group; queue347: zeroing np groups instead
                 // ran past CXL into the entry lists / offset table and beyond, and the run hung at the first expert with 8+ picks)
