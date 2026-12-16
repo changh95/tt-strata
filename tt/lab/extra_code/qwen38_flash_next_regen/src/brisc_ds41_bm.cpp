@@ -84,6 +84,7 @@ using namespace q38bm;
 #include "ds41_moe.h"
 #include "ds41_tail.h"
 #include "ds41_forward.h"
+#include "ds41_iqdec.h"
 #include "ds41_pf.h"
 
 #if defined(TT_DS41_TEST)
@@ -166,6 +167,19 @@ using namespace q38bm;
     const Ds41MoeDesc m = *(const Ds41MoeDesc *)TT_DS41_L1_ATT_MISC_ADDR;
     const uint32_t t0 = wall_clock_lo();
     ds41_pf_moe(m, (const float *)TT_DS41_L1_ATT_MISC_ADDR + TT_DS41_MOE_MISC_BIAS, p);
+    if (g_cfg.core_idx == 0u) {
+        st.total_cycles = wall_clock_lo() - t0;
+    }
+}
+#endif
+
+#if defined(TT_DS41_TEST)
+// D3-5b-5a: ds41_pf_cold_test; arg0 = the Ds41PfColdTest (64 B, channel 0).
+[[gnu::noinline, gnu::optimize("Os")]] static void run_ds41_pf_cold_test(const BmCmd &cmd, volatile BmStatus &st) {
+    ds41_root_load_mcast(cmd.arg0, TT_DS41_L1_MHC_PARAMS_ADDR, 64u);
+    const Ds41PfColdTest a = *(const Ds41PfColdTest *)TT_DS41_L1_MHC_PARAMS_ADDR;
+    const uint32_t t0 = wall_clock_lo();
+    ds41_pf_cold_test(a);
     if (g_cfg.core_idx == 0u) {
         st.total_cycles = wall_clock_lo() - t0;
     }
@@ -476,6 +490,9 @@ using namespace q38bm;
     }
     else if (cmd.op == TT_DS41_OP_PF_MOE_TEST) {
         run_ds41_pf_moe_test(cmd, st);
+    }
+    else if (cmd.op == TT_DS41_OP_PF_COLD_TEST) {
+        run_ds41_pf_cold_test(cmd, st);
     }
 #endif
     if (g_trace_on) {

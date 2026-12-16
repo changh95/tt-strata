@@ -1404,3 +1404,96 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
         st.total_cycles = wall_clock_lo() - t0;
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// Cold experts (D3-5b-5): IQ codes pulled from the pinned host arena and decoded on the helpers into BF16 strips the matvec reads.
+// The codebooks live in each helper's private L1 (above the mHC area; the host uploads them once a command).
+#define TT_DS41_L1_PF_IQTAB_ADDR 0x134000u    // helpers: iq2xxs_grid 2,048 B, iq2xs_grid 4,096, iq1s_grid 16,384, sign8 1,024, ksigns 128
+#define TT_DS41_PF_IQTAB_BYTES 23680u
+#define TT_DS41_L1_PF_IQCODE_ADDR 0x13A000u   // helpers: one strip's codes (16 rows, at most 16 x 20 x 74 B = 23,680 B)
+#define TT_DS41_L1_PF_IQROW_ADDR 0x140000u    // helpers: one block's 256 decoded values (F32)
+static_assert(TT_DS41_L1_PF_IQTAB_ADDR >= TT_DS41_L1_MHC_END && TT_DS41_L1_PF_IQTAB_ADDR + TT_DS41_PF_IQTAB_BYTES <= TT_DS41_L1_PF_IQCODE_ADDR);
+static_assert(TT_DS41_L1_PF_IQCODE_ADDR + 23680u <= TT_DS41_L1_PF_IQROW_ADDR && TT_DS41_L1_PF_IQROW_ADDR + 1024u <= TT_BM_L1_TRACE_ADDR);
+
+static inline uint32_t ds41_iq_block_bytes(uint32_t type) {          // ggml types: IQ2_XXS 16, IQ2_XS 17, IQ1_M 29
+    return type == 16u ? 66u : (type == 17u ? 74u : 56u);
+}
+
+// One strip (16 rows of k values; row r's codes at src + r * row bytes in the arena) -> BF16 strip at stage (tensix rows, K = k).
+[[maybe_unused, gnu::noinline]] static void ds41_pf_iq_strip(uint64_t src, uint32_t type, uint32_t k, uint32_t stage) {
+    const uint32_t bb = ds41_iq_block_bytes(type), nb = k / 256u, rb = nb * bb;
+    noc_read_pcie_async(src, TT_DS41_L1_PF_IQCODE_ADDR, 16u * rb, ID_SYNC);
+    noc_wait_id(NOC0_BASE, ID_SYNC);
+    const Ds41IqTables t{(const uint32_t *)TT_DS41_L1_PF_IQTAB_ADDR, (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 2048u),
+                         (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 6144u), (const uint8_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 23552u),
+                         (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 22528u)};
+    float *f = (float *)TT_DS41_L1_PF_IQROW_ADDR;
+    uint16_t *st = (uint16_t *)stage;
+    for (uint32_t r = 0u; r < 16u; ++r) {
+        for (uint32_t b = 0u; b < nb; ++b) {
+            const uint8_t *blk = (const uint8_t *)(TT_DS41_L1_PF_IQCODE_ADDR + r * rb + b * bb);
+            if (type == 16u) {
+                ds41_iq2_xxs_to_f32(blk, f, t);
+            } else if (type == 17u) {
+                ds41_iq2_xs_to_f32(blk, f, t);
+            } else {
+                ds41_iq1_m_to_f32(blk, f, t);
+            }
+            for (uint32_t cl = 0u; cl < 256u; ++cl) {
+                st[ds41_bf16_strip_idx(r, b * 256u + cl)] = q38_f32_to_bf16(f[cl]);
+            }
+        }
+    }
+}
+
+// Helpers: the codebooks from DRAM (channel 0) into L1.
+[[maybe_unused]] static inline void ds41_pf_iq_load_tables(uint32_t tab_dram) {
+    if (!g_cfg.is_lead) {
+        noc_read_async(g_cfg.dram_coord[0], tab_dram, TT_DS41_L1_PF_IQTAB_ADDR, TT_DS41_PF_IQTAB_BYTES, ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+    }
+}
+
+#if defined(TT_DS41_TEST)
+// D3-5b-5a test: Y = X W^T with W's n_strips strips decoded from the arena (strip s at iova + s * 16 * row bytes), as ds41_pf_mm.
+struct Ds41PfColdTest {
+    uint32_t iova_lo, iova_hi, type, k, n_strips, x_dram, m, y_dram, tab_dram;
+    uint32_t pad[7];
+};
+
+[[gnu::noinline]] static void ds41_pf_cold_test(const Ds41PfColdTest &a) {
+    const uint64_t iova = (uint64_t(a.iova_hi) << 32) | a.iova_lo;
+    const uint32_t k_tiles = a.k / 16u, gstride = k_tiles * 256u, rb = (a.k / 256u) * ds41_iq_block_bytes(a.type);
+    const uint32_t m_pad = (a.m + 31u) & ~31u;
+    const uint32_t h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
+    ds41_pf_iq_load_tables(a.tab_dram);
+    for (uint32_t p = 0u; p * 32u < a.m; ++p) {
+        const uint32_t rows = (a.m - p * 32u < 32u) ? (a.m - p * 32u) : 32u, ng = (rows + 7u) >> 3;
+        ++g_round;
+        if (g_cfg.core_idx == 0u) {
+            noc_read_async(g_cfg.dram_coord[p & 7u], a.x_dram + (p >> 3) * a.k * 64u, TT_DS41_L1_PF_X_ADDR, ng * gstride, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            mcast_all_src_dst(TT_DS41_L1_PF_X_ADDR, TT_DS41_L1_PF_X_ADDR, ng * gstride);
+            round_barrier_all(nh, g_round);
+        } else if (!g_cfg.is_lead) {
+            round_contribute(0u, 0u, 0u, h, g_round);
+            wait_round(g_round);
+        } else {
+            wait_round(g_round);
+        }
+        if (!g_cfg.is_lead) {
+            for (uint32_t s = h; s < a.n_strips; s += nh) {
+                ds41_pf_iq_strip(iova + uint64_t(s) * 16u * rb, a.type, a.k, TT_DS41_L1_W_STAGE_ADDR);
+                wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+                mvmul_setup(TT_Q38_WFMT_BF16, k_tiles, TT_DS41_L1_PF_X_ADDR, true, false);
+                mvmul_strip_groups<true>(TT_DS41_L1_W_STAGE_ADDR, TT_DS41_L1_PF_X_ADDR, gstride, TT_DS41_L1_GEN_SCRATCH_ADDR, 512u, k_tiles,
+                                         TT_Q38_WFMT_BF16, rows, 0u, 0u, 0u, 0u);
+                noc_write_async(g_cfg.dram_coord[s & 7u], a.y_dram + (s >> 3) * m_pad * 64u + p * 2048u, TT_DS41_L1_GEN_SCRATCH_ADDR, ng * 512u,
+                                ID_SYNC);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+            }
+        }
+        ds41_pf_round(!g_cfg.is_lead, nh);
+    }
+}
+#endif

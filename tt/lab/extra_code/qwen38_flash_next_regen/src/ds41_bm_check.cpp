@@ -1,4 +1,4 @@
-// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|pfmm|pfmhc|pfkv|pfattn|pfmoe|mhc|attn|moe|tail]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
+// tt-strata Q-D D3: `tt-lab ds41-bm-check [--only ping|mvmul|pfmm|pfmhc|pfkv|pfattn|pfmoe|pfcold|mhc|attn|moe|tail]`: the DeepSeek decode test image (brisc_ds41_bm_test, TT_DS41_TEST=1)
 // on the chips, each op against its host proxy (docs/tt/deepseek-lab.md "D3-0", D3-3). The image is booted with batch_mtp's runtime
 // (Qwen38BmRuntime: same config, command block and status); qwen38_proxy.h is the bit-exact model of the Tensix MVMUL.
 //   mvmul (D3-3 a): DeepSeek's matvec shapes through the 160 KB staging slots: K 512 (indexer wk), 1280 (wq_b, indexer wq_b),
@@ -38,6 +38,8 @@
 #include "qwen38_math.h"
 #include "qwen38_proxy.h"
 #include "requant.h"
+
+#include "ds41_iqdec.h"
 
 namespace ds41bm_host {
 const uint8_t brisc_ds41_bm_test_program[] = {
@@ -496,6 +498,116 @@ bool check_pfmhc(q38bm_rt::Qwen38BmRuntime &rt) {
         std::printf("  [ds41-pfmhc n=%4u] %s  pre %9.1f us  pre+post %9.1f us (%6.2f us a token)  diffs: params %llu pre %llu xn %llu state %llu\n", n,
                     ok ? "PASS" : "FAIL", pre_cyc / 1350.0, max_cyc / 1350.0, max_cyc / 1350.0 / n, (unsigned long long)d_par,
                     (unsigned long long)d_pre, (unsigned long long)d_xn, (unsigned long long)d_h);
+    }
+    return all_ok;
+}
+
+// D3-5b-5a: IQ strips pulled from a small pinned arena, decoded on the helpers into BF16 strips and multiplied (ds41_pf_cold_test),
+// against the same decoders on the host (ds41_iqdec.h) + proxy_mvmul_strip. Real pack blocks from $TT_DS41_IQDEC_DIR (D2-a's files).
+std::vector<uint8_t> read_all(const std::string &path) {
+    std::vector<uint8_t> v;
+    if (FILE *f = std::fopen(path.c_str(), "rb")) {
+        std::fseek(f, 0, SEEK_END);
+        const long n = std::ftell(f);
+        std::fseek(f, 0, SEEK_SET);
+        v.resize(size_t(n > 0 ? n : 0));
+        if (!v.empty() && std::fread(v.data(), 1, v.size(), f) != v.size()) v.clear();
+        std::fclose(f);
+    }
+    return v;
+}
+
+bool check_pfcold(q38bm_rt::Qwen38BmRuntime &rt) {
+    const char *dir = std::getenv("TT_DS41_IQDEC_DIR");
+    if (!dir) {
+        std::printf("  [ds41-pfcold] FAIL: TT_DS41_IQDEC_DIR is not set\n");
+        return false;
+    }
+    const std::vector<uint8_t> tab = read_all(std::string(dir) + "/tables.bin");
+    if (tab.size() != 23680u) {
+        std::printf("  [ds41-pfcold] FAIL: tables.bin has %zu bytes\n", tab.size());
+        return false;
+    }
+    const Ds41IqTables t{(const uint32_t *)tab.data(), (const uint32_t *)(tab.data() + 2048), (const uint32_t *)(tab.data() + 6144),
+                         tab.data() + 23552, (const uint32_t *)(tab.data() + 22528)};
+    const uint32_t dTab = rt.alloc_dram_ch0(23680u), dDesc = rt.alloc_dram_ch0(64u);
+    for (size_t c = 0; c < rt.num_chips(); ++c) rt.session().write_dram(c, 0u, dTab, tab.data(), tab.size());
+    struct Fmt { uint32_t type; const char *name; uint32_t bb; };
+    const Fmt fmts[] = {{16u, "IQ2_XXS", 66u}, {17u, "IQ2_XS", 74u}, {29u, "IQ1_M", 56u}};
+    Lcg rng;
+    bool all_ok = true;
+    for (const Fmt &fm : fmts) {
+        const std::vector<uint8_t> blocks = read_all(std::string(dir) + "/blocks-" + fm.name + ".bin");
+        for (uint32_t k : {5120u, 2304u}) {
+            const uint32_t n_strips = 8u, m = 40u, n_pass = (m + 31u) / 32u, m_pad = n_pass * 32u;
+            const uint32_t nb = k / 256u, rb = nb * fm.bb, bytes = n_strips * 16u * rb;
+            if (blocks.size() < bytes) {
+                std::printf("  [ds41-pfcold %s] FAIL: blocks file too short\n", fm.name);
+                return false;
+            }
+            std::vector<PinnedHostArena> arenas;
+            for (size_t c = 0; c < rt.num_chips(); ++c) {
+                arenas.push_back(rt.session().alloc_host_arena(c, bytes));
+                std::memcpy(arenas.back().va, blocks.data(), bytes);
+                rt.session().pin_host_arena_ro(arenas.back(), false);
+            }
+            std::vector<uint16_t> x_rowmajor(size_t(m) * k);
+            for (uint16_t &v : x_rowmajor) v = q38_f32_to_bf16(rng.next_f32());
+            std::vector<uint16_t> x_dev(size_t(n_pass) * k * 32u, 0u);
+            for (uint32_t tt = 0; tt < m; ++tt) {
+                const uint32_t pp = tt / 32u, r = tt % 32u, g = r >> 3, lr = r & 7u;
+                for (uint32_t kt = 0; kt < k / 16u; ++kt)
+                    std::memcpy(x_dev.data() + size_t(pp) * k * 32u + ((size_t(g) * (k / 16u) + kt) * 8u + lr) * 16u, x_rowmajor.data() + size_t(tt) * k + kt * 16u, 32u);
+            }
+            const uint32_t dX = alloc_x(rt, n_pass, k * 64u), dY = rt.alloc_dram_all_ch(((n_strips + 7u) / 8u) * m_pad * 64u);
+            write_x(rt, dX, x_dev.data(), n_pass, k * 64u);
+            uint64_t diffs = 0;
+            uint32_t max_cyc = 0;
+            for (size_t c = 0; c < rt.num_chips(); ++c) {                    // each chip its own arena (its own IOVA)
+                const uint32_t desc[16] = {uint32_t(arenas[c].iova), uint32_t(arenas[c].iova >> 32), fm.type, k, n_strips, dX, m, dY, dTab, 0, 0, 0, 0, 0, 0, 0};
+                rt.session().write_dram(c, 0u, dDesc, desc, 64u);
+            }
+            BmCmd cmd{};
+            cmd.op = TT_DS41_OP_PF_COLD_TEST;
+            cmd.rows = 1u;
+            cmd.arg0 = dDesc;
+            std::vector<BmStatus> st;
+            rt.run_cmd(cmd, st, 60.0);
+            for (size_t c = 0; c < rt.num_chips(); ++c) max_cyc = std::max(max_cyc, st[c].total_cycles);
+            // the proxy
+            std::vector<float> rowsf(size_t(16) * k);
+            std::vector<uint16_t> rowsb(size_t(16) * k);
+            std::vector<uint8_t> strip(size_t(k) * 32u);
+            float ref_g[8u * 16u];
+            for (uint32_t s2 = 0; s2 < n_strips; ++s2) {
+                for (uint32_t r = 0; r < 16u; ++r)
+                    for (uint32_t b = 0; b < nb; ++b) {
+                        const uint8_t *blk = blocks.data() + (size_t(s2) * 16u + r) * rb + size_t(b) * fm.bb;
+                        float *dst = rowsf.data() + size_t(r) * k + b * 256u;
+                        if (fm.type == 16u) ds41_iq2_xxs_to_f32(blk, dst, t);
+                        else if (fm.type == 17u) ds41_iq2_xs_to_f32(blk, dst, t);
+                        else ds41_iq1_m_to_f32(blk, dst, t);
+                    }
+                for (size_t i = 0; i < rowsf.size(); ++i) rowsb[i] = q38_f32_to_bf16(rowsf[i]);
+                pack_bf16_tensix_rows(rowsb.data(), k, strip.data());
+                std::vector<float> got(size_t(m_pad) * 16u);
+                for (size_t c = 0; c < rt.num_chips(); ++c) {
+                    rt.session().read_dram(c, s2 & 7u, dY + (s2 >> 3) * m_pad * 64u, got.data(), got.size() * 4u);
+                    for (uint32_t g0 = 0; g0 < m; g0 += 8u) {
+                        const uint32_t ar = std::min(8u, m - g0);
+                        q38proxy::proxy_mvmul_strip(strip.data(), k, TT_Q38_WFMT_BF16, x_rowmajor.data() + size_t(g0) * k, ar, ref_g, false);
+                        for (uint32_t r = 0; r < ar; ++r)
+                            for (uint32_t l = 0; l < 16u; ++l)
+                                diffs += std::bit_cast<uint32_t>(got[(g0 + r) * 16u + l]) != std::bit_cast<uint32_t>(ref_g[r * 16u + l]);
+                    }
+                }
+            }
+            for (auto &a : arenas) rt.session().unpin_host_ro(a);
+            const bool ok = diffs == 0u;
+            all_ok = all_ok && ok;
+            std::printf("  [ds41-pfcold %-7s K=%4u %u strips m=%u] %s  bit diffs (4 chips) %llu  %.1f us (decode + matvec, %u strips on %u helpers)\n",
+                        fm.name, k, n_strips, m, ok ? "PASS" : "FAIL", (unsigned long long)diffs, max_cyc / 1350.0, n_strips, n_strips);
+        }
     }
     return all_ok;
 }
@@ -2214,6 +2326,9 @@ bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t n
     }
     if (want("pfmoe")) {
         ok &= check_pfmoe(rt);
+    }
+    if (want("pfcold")) {
+        ok &= check_pfcold(rt);
     }
     if (want("attn")) {
         ok &= check_attn(rt);
