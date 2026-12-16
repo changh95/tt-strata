@@ -937,6 +937,8 @@ std::vector<float> cs_table(double pos, double theta, bool yarn) {
     return cs;
 }
 
+std::vector<uint8_t> g_cand_keep;                    // D4a-1: the reference's candidate blocks of the last candidate source
+
 struct AttnOut {
     std::vector<uint16_t> lat_win, lat_cmp, heads[kNC];
     std::vector<float> key, y;
@@ -1032,7 +1034,16 @@ AttnOut attn_proxy(const AttnW &w, AttnStep &st, const std::vector<uint16_t> &x,
             for (uint32_t c = 0; c < kNC; ++c) proxy_mv(w.sIxq[c], 0u, kQL, 64u, TT_Q38_WFMT_BF16, xq.data(), qix.data() + size_t(c) * 1024u);
             for (uint32_t h = 0; h < TT_DS41_INDEX_HEADS; ++h) ds41_rope_tail128(qix.data() + size_t(h) * 128u, st.csp.data());
             std::vector<Ds41ScoreRow> all(n_cmp);
-            for (uint32_t r = 0; r < n_cmp; ++r) all[r] = {ds41_index_score(qix.data(), wix.data(), st.src->ik.data() + size_t(r) * 128u), r};
+            std::vector<float> scv(n_cmp);
+            for (uint32_t r = 0; r < n_cmp; ++r) scv[r] = ds41_index_score(qix.data(), wix.data(), st.src->ik.data() + size_t(r) * 128u);
+            if ((st.flags & TT_DS41_ATT_CAND_SOURCE) && n_cmp > TT_DS41_CAND_ROWS) {          // D4a-1: layer 20's candidate blocks
+                g_cand_keep.assign((n_cmp + TT_DS41_CAND_BLOCK - 1u) / TT_DS41_CAND_BLOCK, 0u);
+                ds41_cand_blocks_ref(scv.data(), n_cmp, g_cand_keep.data());
+            }
+            if ((st.flags & TT_DS41_ATT_CAND_FILTER) && n_cmp > TT_DS41_CAND_ROWS) {
+                for (uint32_t r = 0; r < n_cmp; ++r) if (!g_cand_keep.at(r / TT_DS41_CAND_BLOCK)) scv[r] = TT_DS41_ATTN_NEG_INF;
+            }
+            for (uint32_t r = 0; r < n_cmp; ++r) all[r] = {scv[r], r};
             std::sort(all.begin(), all.end(), [](const Ds41ScoreRow &a, const Ds41ScoreRow &b) { return ds41_sr_before(a, b); });
             topk_persist.clear();
             for (uint32_t i = 0; i < TT_DS41_INDEX_TOPK; ++i) topk_persist.push_back(all[i].row);
@@ -1147,7 +1158,8 @@ AttnOut attn_proxy(const AttnW &w, AttnStep &st, const std::vector<uint16_t> &x,
                 for (uint32_t d = 0; d < 128u; ++d) dot += qixd[size_t(h) * 128u + d] * st.src->ik[size_t(r) * 128u + d];
                 s += std::max(dot, 0.0) * wd[h] / 64.0;
             }
-            sc[r] = {-s, r};
+            const bool cut = (st.flags & TT_DS41_ATT_CAND_FILTER) && n_cmp > TT_DS41_CAND_ROWS && !g_cand_keep.at(r / TT_DS41_CAND_BLOCK);
+            sc[r] = {cut ? 1e300 : -s, r};
         }
         std::sort(sc.begin(), sc.end());
         std::vector<char> in(n_cmp, 0);
@@ -1195,6 +1207,26 @@ AttnOut attn_proxy(const AttnW &w, AttnStep &st, const std::vector<uint16_t> &x,
 }
 
 // Run one step on the device and compare with the proxy. Returns pass.
+// D4a-1: the index selection's DRAM buffers (ds41_attn.h: the chip's scores, the candidate source's block scores gathered, its
+// bits), shared by every attention check, sized for 81,920 ratio-1 rows; misc words 24..27 of an attention desc.
+constexpr uint32_t kSelRows = 81920u;
+void set_sel_bufs(q38bm_rt::Qwen38BmRuntime &rt, std::vector<uint32_t> &misc) {
+    static uint32_t bufs[7] = {0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    static const void *owner = nullptr;
+    if (owner != &rt) {
+        const uint32_t q_rows = kSelRows / kNC + 256u, q_blocks = q_rows / TT_DS41_CAND_BLOCK + 16u;
+        auto ch_bytes = [](uint32_t values) { return ((values + 1023u) / 1024u) * 512u; };
+        bufs[0] = rt.alloc_dram_all_ch(ch_bytes(q_rows));
+        bufs[2] = ch_bytes(q_blocks);
+        bufs[1] = rt.alloc_dram_all_ch(kNC * bufs[2]);
+        bufs[3] = rt.alloc_dram_ch0(((kSelRows / TT_DS41_CAND_BLOCK + 512u) / 512u) * 64u);
+        bufs[5] = ch_bytes(kSelRows / TT_DS41_CAND_BLOCK + 16u);          // the prefill's: each helper's 8 queries' block scores
+        bufs[4] = rt.alloc_dram_all_ch(128u * 8u * bufs[5]);
+        bufs[6] = rt.alloc_dram_all_ch(kNC * 64u * 2048u);                 // every query's candidate bits (chunks up to 2,048)
+        owner = &rt;
+    }
+    for (uint32_t i = 0; i < 7u; ++i) misc[24u + i] = bufs[i];
+}
 bool attn_step(q38bm_rt::Qwen38BmRuntime &rt, const AttnW &w, AttnStep &st, const char *label, Lcg &rng, uint32_t dMisc,
                std::vector<uint32_t> &topk_persist) {
     const float eps = 1e-20f;
@@ -1206,6 +1238,7 @@ bool attn_step(q38bm_rt::Qwen38BmRuntime &rt, const AttnW &w, AttnStep &st, cons
                                w.dCmp, w.sbCmp, ns, w.dIxp, w.sbIx, 0u, w.dIxq, w.sbIxq, w.dIxk, st.own->dState,
                                st.src ? st.src->dCkv : 0u, st.src ? st.src->dIk : 0u};
     std::memcpy(misc.data(), desc, sizeof(desc));
+    set_sel_bufs(rt, misc);
     auto put = [&](uint32_t off, const float *v, uint32_t n) { std::memcpy(misc.data() + off, v, n * 4u); };
     put(TT_DS41_ATT_MISC_QN, w.qn.data(), kQL);
     put(TT_DS41_ATT_MISC_KVN, w.kvn.data(), kHD);
@@ -1340,6 +1373,26 @@ bool check_attn(q38bm_rt::Qwen38BmRuntime &rt) {
     AttnStep s24{700u, TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_INDEX_SOURCE, 1u, &sc2, &sa, cs_table(700.0, 160000.0, true), {}};
     s24.csg = s24.csp;
     ok &= attn_step(rt, w, s24, "ratio-1 index-only", rng, dMisc, topk);
+    // D4a-1: past 16,384 rows layer 20 picks candidate blocks and the index sources after it keep to them; past 65,536 rows a chip's
+    // quarter outgrows the old L1 score buffer. A ratio-1 kv + index source as layer 20, then an index-only layer as layer 24.
+    AttnState sl, sl2;
+    for (AttnState *s : {&sl, &sl2}) {
+        s->dRing = rt.alloc_dram_all_ch(16u * 1024u);
+        s->dCkv = rt.alloc_dram_all_ch((kSelRows / 8u + 1u) * 1024u);
+        s->dIk = rt.alloc_dram_all_ch((kSelRows / 8u + 1u) * 512u);
+        s->dState = rt.alloc_dram_all_ch(TT_DS41_CMP_STATE_BYTES);
+    }
+    for (uint32_t pos : {20000u, 70000u}) {
+        prefill_state(rt, sl, pos, pos, rng);
+        AttnStep s20b{pos, kv_ix | TT_DS41_ATT_CAND_SOURCE, 1u, &sl, &sl, cs_table(double(pos), 160000.0, true),
+                      cs_table(double(pos), 160000.0, true)};
+        ok &= attn_step(rt, w, s20b, pos == 20000u ? "ratio-1 cand source 20K" : "ratio-1 cand source 70K", rng, dMisc, topk);
+        prefill_state(rt, sl2, pos, 0u, rng);
+        AttnStep s24b{pos, TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_INDEX_SOURCE | TT_DS41_ATT_CAND_FILTER, 1u, &sl2, &sl,
+                      cs_table(double(pos), 160000.0, true), {}};
+        s24b.csg = s24b.csp;
+        ok &= attn_step(rt, w, s24b, pos == 20000u ? "ratio-1 cand filter 20K" : "ratio-1 cand filter 70K", rng, dMisc, topk);
+    }
     return ok;
 }
 
@@ -1383,6 +1436,7 @@ bool check_pfkv(q38bm_rt::Qwen38BmRuntime &rt) {
         const uint32_t desc[24] = {w.dA, w.sbA, w.dB, w.sbB, w.dC, w.sbC, w.dD, w.sbD, own.dRing, pos, flags, ratio,
                                    w.dCmp, w.sbCmp, ns, w.dIxp, w.sbIx, 0u, w.dIxq, w.sbIxq, w.dIxk, own.dState, own.dCkv, own.dIk};
         std::memcpy(misc.data(), desc, sizeof(desc));
+        set_sel_bufs(rt, misc);
         auto put = [&](uint32_t off, const float *v, uint32_t n) { std::memcpy(misc.data() + off, v, n * 4u); };
         put(TT_DS41_ATT_MISC_QN, w.qn.data(), kQL);
         put(TT_DS41_ATT_MISC_KVN, w.kvn.data(), kHD);
@@ -1511,7 +1565,7 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
     AttnW w;
     make_attn_w(rt, rng, w);
     const float eps = 1e-20f;
-    const uint32_t N = 85u, chunks[2][2] = {{0u, 48u}, {48u, 37u}}, P = 1200u;   // P: table positions (selection kinds start at 560 / 1100)
+    const uint32_t N = 85u, chunks[2][2] = {{0u, 48u}, {48u, 37u}}, P = 20160u;   // P: table positions (selection kinds start at 560 / 1100)
     const uint32_t dMisc = rt.alloc_dram_all_ch(16384u), dDesc = rt.alloc_dram_ch0(64u);
     const uint32_t per_ch_rope = (P + 7u) / 8u * 256u;
     const uint32_t dPlain = rt.alloc_dram_all_ch(per_ch_rope), dYarn = rt.alloc_dram_all_ch(per_ch_rope);
@@ -1530,19 +1584,26 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
     std::vector<std::vector<uint16_t>> xs(N, std::vector<uint16_t>(kD));
     for (auto &x : xs) for (uint16_t &v : x) v = q38_f32_to_bf16(rng.next_f32() * 3.0f);
     const uint32_t kv_ix = TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_KV_SOURCE | TT_DS41_ATT_INDEX_SOURCE;
-    struct Kind { const char *name; uint32_t flags, ratio, base; };   // base: the first position (caches prefilled before it)
+    struct Kind { const char *name; uint32_t flags, ratio, base, filter; };   // base: the first position (caches prefilled before it)
     // no ratio-2 kv-only case here: in decode a compressed layer that is not an index source attends to the selection an index
     // source left in L1 (stale in a lone test; the model's kv sources are all index sources), so it is no reference (queue336)
     // the selection kinds (D3-5b-3c): every query has more than 512 compressed rows, so prefill's ds41_pf_attn_sel and decode's
     // step 3b both select (both states prefilled with the same rows)
-    const Kind kinds[] = {{"window-only", 0u, 0u, 0u}, {"ratio-2 kv+index source", kv_ix, 2u, 0u}, {"ratio-1 kv+index source", kv_ix, 1u, 0u},
-                          {"ratio-1 kv+index, select", kv_ix, 1u, 560u}, {"ratio-2 kv+index, select", kv_ix, 2u, 1100u}};
-    auto misc_for = [&](const AttnState &own, uint32_t pos, uint32_t flags, uint32_t ratio, std::vector<uint32_t> &misc) {
+    // D4a-1, the candidate pair: a ratio-1 kv + index source as layer 20 (candidate source) then an index-only layer as layer 24
+    // (candidate filter, reading the source's caches), each token / chunk through both; the filter layer's outputs are compared
+    const uint32_t cand_flt = TT_DS41_ATT_COMPRESSED | TT_DS41_ATT_INDEX_SOURCE | TT_DS41_ATT_CAND_FILTER;
+    const Kind kinds[] = {{"window-only", 0u, 0u, 0u, 0u}, {"ratio-2 kv+index source", kv_ix, 2u, 0u, 0u},
+                          {"ratio-1 kv+index source", kv_ix, 1u, 0u, 0u}, {"ratio-1 kv+index, select", kv_ix, 1u, 560u, 0u},
+                          {"ratio-2 kv+index, select", kv_ix, 2u, 1100u, 0u},
+                          {"ratio-1 cand pair (filter)", kv_ix | TT_DS41_ATT_CAND_SOURCE, 1u, 20000u, cand_flt}};
+    auto misc_for = [&](const AttnState &own, const AttnState &src, uint32_t pos, uint32_t flags, uint32_t ratio,
+                        std::vector<uint32_t> &misc) {
         misc.assign(4096u, 0u);
         const uint32_t ns = ratio == 2u ? 16u : 8u;
         const uint32_t desc[24] = {w.dA, w.sbA, w.dB, w.sbB, w.dC, w.sbC, w.dD, w.sbD, own.dRing, pos, flags, ratio,
-                                   w.dCmp, w.sbCmp, ns, w.dIxp, w.sbIx, 0u, w.dIxq, w.sbIxq, w.dIxk, own.dState, own.dCkv, own.dIk};
+                                   w.dCmp, w.sbCmp, ns, w.dIxp, w.sbIx, 0u, w.dIxq, w.sbIxq, w.dIxk, own.dState, src.dCkv, src.dIk};
         std::memcpy(misc.data(), desc, sizeof(desc));
+        set_sel_bufs(rt, misc);
         auto put = [&](uint32_t off, const float *v, uint32_t n) { std::memcpy(misc.data() + off, v, n * 4u); };
         put(TT_DS41_ATT_MISC_QN, w.qn.data(), kQL);
         put(TT_DS41_ATT_MISC_KVN, w.kvn.data(), kHD);
@@ -1567,8 +1628,8 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
         const uint32_t B = kd.base, rows0 = kd.ratio ? B / kd.ratio : 0u;
         for (AttnState *s : {&sa, &sb}) {
             s->dRing = rt.alloc_dram_all_ch(16u * 1024u);
-            s->dCkv = rt.alloc_dram_all_ch(B ? 128u * 1024u : 16u * 1024u);   // up to 1,024 rows
-            s->dIk = rt.alloc_dram_all_ch(B ? 128u * 512u : 16u * 512u);
+            s->dCkv = rt.alloc_dram_all_ch(B ? ((B + 1024u) / 8u) * 1024u : 16u * 1024u);
+            s->dIk = rt.alloc_dram_all_ch(B ? ((B + 1024u) / 8u) * 512u : 16u * 512u);
             s->dState = rt.alloc_dram_all_ch(TT_DS41_CMP_STATE_BYTES);
             if (B == 0u) prefill_state(rt, *s, 0u, 0u, rng);
         }
@@ -1583,21 +1644,36 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
             upload_rows(rt, sb.dIk, reinterpret_cast<const uint8_t *>(sb.ik.data()), rows0, 512u);
             for (size_t c = 0; c < kNC; ++c) rt.session().write_dram(c, 0u, sb.dState, sb.cst.data(), sb.cst.size() * 4u);
         }
+        AttnState fa, fb;                                               // the filter layer's own rings (the same in both)
+        if (kd.filter != 0u) {
+            for (AttnState *s : {&fa, &fb}) {
+                s->dRing = rt.alloc_dram_all_ch(16u * 1024u);
+                s->dState = rt.alloc_dram_all_ch(TT_DS41_CMP_STATE_BYTES);
+            }
+            prefill_state(rt, fa, B, 0u, rng);
+            fb.ring = fa.ring;
+            fb.cst = fa.cst;
+            upload_rows(rt, fb.dRing, reinterpret_cast<const uint8_t *>(fb.ring.data()), TT_DS41_WINDOW, 1024u);
+            for (size_t c = 0; c < kNC; ++c) rt.session().write_dram(c, 0u, fb.dState, fb.cst.data(), fb.cst.size() * 4u);
+        }
         std::vector<uint16_t> heads_ref(size_t(N) * kNC * TT_DS41_HEADS_CHIP * kHD), heads_pf(heads_ref.size());
         std::vector<float> y_ref(size_t(N) * kD), y_pf(size_t(N) * kD);
         // decode, token by token
         std::vector<uint32_t> misc;
         for (uint32_t t = 0; t < N; ++t) {
             const uint32_t pos = B + t;
-            misc_for(sa, pos, kd.flags, kd.ratio, misc);
-            write_misc(misc);
-            for (size_t c = 0; c < kNC; ++c) rt.session().write_root_l1(c, TT_BM_L1_X_ACT_ADDR, xs[t].data(), kD * 2u);
-            BmCmd cmd{};
-            cmd.op = TT_DS41_OP_ATTN_WIN_TEST;
-            cmd.rows = 1u;
-            cmd.arg0 = dMisc;
-            std::vector<BmStatus> sts;
-            rt.run_cmd(cmd, sts, 60.0);
+            for (uint32_t pass = 0; pass < (kd.filter ? 2u : 1u); ++pass) {
+                if (pass == 0u) misc_for(sa, sa, pos, kd.flags, kd.ratio, misc);
+                else misc_for(fa, sa, pos, kd.filter, kd.ratio, misc);
+                write_misc(misc);
+                for (size_t c = 0; c < kNC; ++c) rt.session().write_root_l1(c, TT_BM_L1_X_ACT_ADDR, xs[t].data(), kD * 2u);
+                BmCmd cmd{};
+                cmd.op = TT_DS41_OP_ATTN_WIN_TEST;
+                cmd.rows = 1u;
+                cmd.arg0 = dMisc;
+                std::vector<BmStatus> sts;
+                rt.run_cmd(cmd, sts, 60.0);
+            }
             for (size_t c = 0; c < kNC; ++c)
                 rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, heads_ref.data() + (size_t(t) * kNC + c) * TT_DS41_HEADS_CHIP * kHD,
                                           size_t(TT_DS41_HEADS_CHIP) * kHD * 2u);
@@ -1621,32 +1697,35 @@ bool check_pfattn(q38bm_rt::Qwen38BmRuntime &rt) {
             const uint32_t dYag = rt.alloc_dram_all_ch(4u * 10u * m_pad * 64u);
             const uint32_t dSel = rt.alloc_dram_all_ch(4u * (((n + 7u) / 8u + 3u) / 4u) * 2048u);
             const uint32_t pd[16] = {p0, n, dXn, dAg, dXq, dLat, dIxw, dPlain, dYarn, dQy, dWoa, dOa, dWobx, dYag, dSel, 0};
-            misc_for(sb, p0, kd.flags, kd.ratio, misc);
-            write_x(rt, dXn, xn.data(), n_pass, kD * 64u);
-            write_misc(misc);
-            for (size_t c = 0; c < kNC; ++c) {
-                rt.session().write_dram(c, 0u, dDesc, pd, 64u);
-            }
-            BmCmd cmd{};
-            cmd.op = TT_DS41_OP_PF_ATTN_TEST;
-            cmd.rows = 1u;
-            cmd.arg0 = dDesc;
-            cmd.arg1 = dMisc;
             std::vector<BmStatus> sts;
-            try {
-                rt.run_cmd(cmd, sts, 120.0);
-            } catch (const std::exception &e) {                              // the phase markers (ds41_pf_mark) of every chip
-                std::printf("  [ds41-pfattn %-24s chunk p0 %u] TIMEOUT: %s\n", kd.name, p0, e.what());
+            for (uint32_t pass = 0; pass < (kd.filter ? 2u : 1u); ++pass) {
+                write_x(rt, dXn, xn.data(), n_pass, kD * 64u);
+                if (pass == 0u) misc_for(sb, sb, p0, kd.flags, kd.ratio, misc);
+                else misc_for(fb, sb, p0, kd.filter, kd.ratio, misc);
+                write_misc(misc);
                 for (size_t c = 0; c < kNC; ++c) {
-                    std::vector<uint32_t> mk(4u * 113u);
-                    rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, mk.data(), mk.size() * 4u);
-                    std::map<uint32_t, uint32_t> hist;
-                    for (uint32_t hh = 0; hh < 112u; ++hh) ++hist[mk[4u * (hh + 1u)]];
-                    std::printf("    chip %zu: root 0x%05x; helpers:", c, mk[0]);
-                    for (const auto &kv2 : hist) std::printf(" 0x%05x x%u", kv2.first, kv2.second);
-                    std::printf("\n");
+                    rt.session().write_dram(c, 0u, dDesc, pd, 64u);
                 }
-                return false;
+                BmCmd cmd{};
+                cmd.op = TT_DS41_OP_PF_ATTN_TEST;
+                cmd.rows = 1u;
+                cmd.arg0 = dDesc;
+                cmd.arg1 = dMisc;
+                try {
+                    rt.run_cmd(cmd, sts, 120.0);
+                } catch (const std::exception &e) {                              // the phase markers (ds41_pf_mark) of every chip
+                    std::printf("  [ds41-pfattn %-24s chunk p0 %u] TIMEOUT: %s\n", kd.name, p0, e.what());
+                    for (size_t c = 0; c < kNC; ++c) {
+                        std::vector<uint32_t> mk(4u * 113u);
+                        rt.session().read_root_l1(c, TT_DS41_L1_ATT_HEADS_DBG_ADDR, mk.data(), mk.size() * 4u);
+                        std::map<uint32_t, uint32_t> hist;
+                        for (uint32_t hh = 0; hh < 112u; ++hh) ++hist[mk[4u * (hh + 1u)]];
+                        std::printf("    chip %zu: root 0x%05x; helpers:", c, mk[0]);
+                        for (const auto &kv2 : hist) std::printf(" 0x%05x x%u", kv2.first, kv2.second);
+                        std::printf("\n");
+                    }
+                    return false;
+                }
             }
             uint32_t mc = 0u;
             for (size_t c = 0; c < kNC; ++c) mc = std::max(mc, sts[c].total_cycles);

@@ -223,6 +223,139 @@ static void ds41_attn_select_root(uint32_t n, bool merged) {
     mcast_all_src_dst(TT_DS41_L1_ATT_TOPK_ADDR, TT_DS41_L1_ATT_TOPK_ADDR, 2112u);
 }
 
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// D4a-1: the index scores of a chip's quarter live in DRAM (no row cap): value i in 16-value groups G = i / 16 on channel
+// (G >> 3) & 7 at base + (G >> 6) * 512 + (G & 7) * 64, so 8 groups (512 B) share a channel. The root selects from them with a
+// radix selection on ds41_fkey (score descending, then index ascending: the same total order as ds41_topk_pairs).
+static void ds41_pf_ag8(uint32_t dst_base, uint32_t ch_bytes);       // ds41_pf.h
+
+static inline void ds41_grp_addr(uint32_t base, uint32_t g, uint32_t &ch, uint32_t &addr) {
+    ch = (g >> 3) & 7u;
+    addr = base + (g >> 6) * 512u + (g & 7u) * 64u;
+}
+
+// Root: values [i0, i0 + cnt) of a quarter array into buf (i0 a multiple of 128, cnt <= 1,024): runs of 8 groups, one read each.
+static void ds41_root_load_vals(uint32_t base, uint32_t i0, uint32_t cnt, float *buf) {
+    const uint32_t g0 = i0 / 16u, g1 = (i0 + cnt + 15u) / 16u;
+    for (uint32_t g = g0; g < g1; g += 8u) {
+        uint32_t ch, addr;
+        ds41_grp_addr(base, g, ch, addr);
+        const uint32_t ng = (g1 - g < 8u) ? (g1 - g) : 8u;
+        noc_read_async(g_cfg.dram_coord[ch], addr, uint32_t(uintptr_t(buf + (g - g0) * 16u)), ng * 64u, ID_SYNC);
+    }
+    noc_wait_id(NOC0_BASE, ID_SYNC);
+}
+
+// Root: the k best of n values read through load(i0, cnt, buf) in pieces of 1,024 (score descending, then index ascending; index
+// `pin` counts as the largest). Writes (value, index) to out in ascending index; returns min(k, n). Five passes over the values.
+template<typename Load>
+static uint32_t ds41_root_radix_topk(uint32_t n, uint32_t k, uint32_t pin, Load load, Ds41ScoreRow *out) {
+    float *buf = (float *)TT_DS41_L1_ROOT_SCORES_ADDR;
+    uint32_t *hist = (uint32_t *)(TT_DS41_L1_ROOT_SCORES_ADDR + 4096u);
+    uint32_t prefix = 0u, pmask = 0u, need = k;
+    if (n > k) {
+        for (int32_t shift = 24; shift >= 0; shift -= 8) {
+            for (uint32_t b = 0u; b < 256u; ++b) {
+                hist[b] = 0u;
+            }
+            for (uint32_t i0 = 0u; i0 < n; i0 += 1024u) {
+                const uint32_t cnt = (n - i0 < 1024u) ? (n - i0) : 1024u;
+                load(i0, cnt, buf);
+                for (uint32_t j = 0u; j < cnt; ++j) {
+                    const uint32_t key = (i0 + j == pin) ? 0xFFFFFFFFu : ds41_fkey(buf[j]);
+                    if ((key & pmask) == prefix) {
+                        ++hist[(key >> uint32_t(shift)) & 255u];
+                    }
+                }
+            }
+            uint32_t acc = 0u, bin = 255u;
+            while (acc + hist[bin] < need) {                                // the prefix holds at least `need` values
+                acc += hist[bin];
+                --bin;
+            }
+            need -= acc;
+            prefix |= bin << uint32_t(shift);
+            pmask |= 0xFFu << uint32_t(shift);
+        }
+    }
+    uint32_t m = 0u;
+    for (uint32_t i0 = 0u; i0 < n; i0 += 1024u) {
+        const uint32_t cnt = (n - i0 < 1024u) ? (n - i0) : 1024u;
+        load(i0, cnt, buf);
+        for (uint32_t j = 0u; j < cnt; ++j) {
+            const uint32_t key = (i0 + j == pin) ? 0xFFFFFFFFu : ds41_fkey(buf[j]);
+            bool take = n <= k || key > prefix;
+            if (!take && key == prefix && need > 0u) {
+                take = true;
+                --need;
+            }
+            if (take) {
+                out[m++] = Ds41ScoreRow{buf[j], i0 + j};
+            }
+        }
+    }
+    return m;
+}
+
+// Root, the candidate source with more than TT_DS41_CAND_ROWS rows: this chip's block scores (best row of each 8-row block of its
+// quarter) into its shard of cand_dram, gathered; the best TT_DS41_CAND_BLOCKS blocks of all n rows (the newest pinned) as bits at
+// cmask_dram. Every chip computes the same bits from the same gathered values.
+[[gnu::noinline]] static void ds41_root_cand_blocks(const Ds41AttnDesc &a, uint32_t n) {
+    const uint32_t c = g_cfg.chip_idx;
+    const uint32_t r0 = ds41_quarter_lo(n, c), r1 = ds41_quarter_lo(n, c + 1u);
+    float *mx = (float *)(TT_DS41_L1_ROOT_SCORES_ADDR + 8192u);       // 128 block scores
+    for (uint32_t i0 = 0u; i0 < r1 - r0; i0 += 1024u) {               // 1,024 rows = 128 blocks = 8 groups = one 512 B run
+        const uint32_t cnt = (r1 - r0 - i0 < 1024u) ? (r1 - r0 - i0) : 1024u;
+        float *buf = (float *)TT_DS41_L1_ROOT_SCORES_ADDR;
+        ds41_root_load_vals(a.score_dram, i0, cnt, buf);
+        const uint32_t nbk = (cnt + TT_DS41_CAND_BLOCK - 1u) / TT_DS41_CAND_BLOCK;
+        for (uint32_t b = 0u; b < nbk; ++b) {
+            float m = buf[b * TT_DS41_CAND_BLOCK];
+            for (uint32_t r = b * TT_DS41_CAND_BLOCK + 1u; r < cnt && r < (b + 1u) * TT_DS41_CAND_BLOCK; ++r) {
+                m = buf[r] > m ? buf[r] : m;
+            }
+            mx[b] = m;
+        }
+        uint32_t ch, addr;
+        ds41_grp_addr(a.cand_dram + c * a.cand_sh, i0 / TT_DS41_CAND_BLOCK / 16u, ch, addr);
+        noc_write_async(g_cfg.dram_coord[ch], addr, uint32_t(uintptr_t(mx)), ((nbk + 15u) / 16u) * 64u, ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+    }
+    ds41_pf_ag8(a.cand_dram, a.cand_sh);
+    const uint32_t nb = (n + TT_DS41_CAND_BLOCK - 1u) / TT_DS41_CAND_BLOCK;
+    auto load = [&](uint32_t i0, uint32_t cnt, float *buf) {           // global blocks: each 16-block group lies in one chip's shard
+        uint32_t rd = 0u;
+        for (uint32_t g = i0 / 16u; g < (i0 + cnt + 15u) / 16u; ++g) {
+            const uint32_t gb = g * 16u;
+            uint32_t cc = 0u;
+            while (cc + 1u < TT_DS41_CHIPS && gb >= ds41_quarter_lo(n, cc + 1u) / TT_DS41_CAND_BLOCK) {
+                ++cc;
+            }
+            uint32_t ch, addr;
+            ds41_grp_addr(a.cand_dram + cc * a.cand_sh, (gb - ds41_quarter_lo(n, cc) / TT_DS41_CAND_BLOCK) / 16u, ch, addr);
+            if (++rd == 32u) {
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+                rd = 1u;
+            }
+            noc_read_async(g_cfg.dram_coord[ch], addr, uint32_t(uintptr_t(buf + (g - i0 / 16u) * 16u)), 64u, ID_SYNC);
+        }
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+    };
+    auto *sel = (Ds41ScoreRow *)TT_DS41_L1_ROOT_SEL_ADDR;                // 2,048 pairs = 16 KB
+    const uint32_t m = ds41_root_radix_topk(nb, TT_DS41_CAND_BLOCKS, nb - 1u, load, sel);
+    uint32_t *bits = (uint32_t *)(TT_DS41_L1_ROOT_SCORES_ADDR + 16384u);
+    const uint32_t words = ((nb + 511u) / 512u) * 16u;                 // whole 64-byte lines
+    for (uint32_t i = 0u; i < words; ++i) {
+        bits[i] = 0u;
+    }
+    for (uint32_t i = 0u; i < m; ++i) {
+        bits[sel[i].row >> 5] |= 1u << (sel[i].row & 31u);
+    }
+    noc_write_async(g_cfg.dram_coord[0], a.cmask_dram, uint32_t(uintptr_t(bits)), words * 4u, ID_SYNC);
+    noc_wait_id(NOC0_BASE, ID_SYNC);
+}
+
 // One layer's attention for one token, all cores: X_ACT = the normed input (BF16 [5120]) and the misc block on every core.
 // On return y (FP32 [5120], [chip][80][16] = global order) is in SUB_BUF on every core.
 static void ds41_attn_layer(const Ds41AttnDesc &a) {
@@ -357,8 +490,11 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
         } else {
             wait_round(seq);
         }
-        const uint32_t r0 = c * n_cmp / TT_DS41_CHIPS, r1 = (c + 1u) * n_cmp / TT_DS41_CHIPS;
+        // D4a-1: quarters on 128-row multiples; the scores to DRAM; the root's radix top-512 (no row cap); layer 20's candidate blocks
+        const uint32_t r0 = ds41_quarter_lo(n_cmp, c), r1 = ds41_quarter_lo(n_cmp, c + 1u);
         const uint32_t nblk = (r1 - r0 + 15u) / 16u;
+        const bool cand_src = (a.flags & TT_DS41_ATT_CAND_SOURCE) != 0u && n_cmp > TT_DS41_CAND_ROWS;
+        const bool cand_flt = (a.flags & TT_DS41_ATT_CAND_FILTER) != 0u && n_cmp > TT_DS41_CAND_ROWS;
         ++g_round;
         seq = g_round;
         if (helper) {
@@ -372,6 +508,12 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
             }
             const float *w = misc + TT_DS41_ATT_MISC_W;
             float *keys = q + TT_DS41_INDEX_HEADS * TT_DS41_INDEX_DIM;         // [16][128] F32 = 8 KB
+            const uint32_t *cmask = (const uint32_t *)TT_DS41_L1_ATT_CMASK_ADDR;
+            if (cand_flt) {                                                    // layer 20's candidate blocks (this token)
+                const uint32_t nb = (n_cmp + TT_DS41_CAND_BLOCK - 1u) / TT_DS41_CAND_BLOCK;
+                noc_read_async(g_cfg.dram_coord[0], a.cmask_dram, TT_DS41_L1_ATT_CMASK_ADDR, ((nb + 511u) / 512u) * 64u, ID_SYNC);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+            }
             float *sc = (float *)TT_DS41_L1_ATT_PART_ADDR;                     // 16 scores
             for (uint32_t b = g_cfg.helper_idx; b < nblk; b += g_cfg.num_helpers) {
                 const uint32_t rb = r0 + b * 16u;
@@ -382,31 +524,27 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
                 }
                 noc_wait_id(NOC0_BASE, ID_SYNC);
                 for (uint32_t i = 0u; i < 16u; ++i) {
-                    sc[i] = (rb + i < r1) ? ds41_index_score(q, w, keys + i * 128u) : TT_DS41_ATTN_NEG_INF;
+                    const uint32_t r = rb + i, blk = r / TT_DS41_CAND_BLOCK;
+                    const bool out_of_cand = cand_flt && r < r1 && ((cmask[blk >> 5] >> (blk & 31u)) & 1u) == 0u;
+                    sc[i] = (r < r1 && !out_of_cand) ? ds41_index_score(q, w, keys + i * 128u) : TT_DS41_ATTN_NEG_INF;
                 }
-                noc_write_async(g_cfg.root_noc0, TT_DS41_L1_ROOT_SCORES_ADDR + b * 64u, TT_DS41_L1_ATT_PART_ADDR, 64u, ID_SYNC);
+                uint32_t ch, addr;
+                ds41_grp_addr(a.score_dram, b, ch, addr);
+                noc_write_async(g_cfg.dram_coord[ch], addr, TT_DS41_L1_ATT_PART_ADDR, 64u, ID_SYNC);
                 noc_wait_id(NOC0_BASE, ID_SYNC);
             }
             round_contribute(0u, 0u, 0u, g_cfg.helper_idx, seq);
             wait_round(seq);
         } else if (root) {
             round_collect(g_cfg.num_helpers, seq);
-            const float *scores = (const float *)TT_DS41_L1_ROOT_SCORES_ADDR;
-            auto *pairs = (Ds41ScoreRow *)TT_DS41_L1_ATT_PAIRS_AG_ADDR + c * TT_DS41_INDEX_TOPK;   // this chip's slot of the gather
-            auto *tmp = (Ds41ScoreRow *)TT_DS41_L1_ROOT_SEL_ADDR;
-            uint32_t m = 0u;
-            for (uint32_t r = r0; r < r1; r += 256u) {                       // stream the quarter through a running top-512
-                const uint32_t cnt = (r1 - r < 256u) ? (r1 - r) : 256u;
-                for (uint32_t i = 0u; i < m; ++i) {
-                    tmp[TT_DS41_INDEX_TOPK + i] = tmp[i];
-                }
-                for (uint32_t i = 0u; i < cnt; ++i) {
-                    tmp[TT_DS41_INDEX_TOPK + m + i] = Ds41ScoreRow{scores[r - r0 + i], r + i};
-                }
-                m = ds41_topk_pairs(tmp + TT_DS41_INDEX_TOPK, m + cnt, TT_DS41_INDEX_TOPK, tmp);
+            if (cand_src) {
+                ds41_root_cand_blocks(a, n_cmp);
             }
+            auto *pairs = (Ds41ScoreRow *)TT_DS41_L1_ATT_PAIRS_AG_ADDR + c * TT_DS41_INDEX_TOPK;   // this chip's slot of the gather
+            auto load = [&](uint32_t i0, uint32_t cnt, float *buf) { ds41_root_load_vals(a.score_dram, i0, cnt, buf); };
+            const uint32_t m = ds41_root_radix_topk(r1 - r0, TT_DS41_INDEX_TOPK, 0xFFFFFFFFu, load, pairs);
             for (uint32_t i = 0u; i < TT_DS41_INDEX_TOPK; ++i) {
-                pairs[i] = (i < m) ? tmp[i] : Ds41ScoreRow{TT_DS41_ATTN_NEG_INF, 0xFFFFFFFFu};
+                pairs[i] = (i < m) ? Ds41ScoreRow{pairs[i].score, r0 + pairs[i].row} : Ds41ScoreRow{TT_DS41_ATTN_NEG_INF, 0xFFFFFFFFu};
             }
             round_release(seq);
         } else {

@@ -24,7 +24,14 @@ struct Ds41AttnDesc {
     uint32_t state_dram;                // ratio-2 kv sources: ks [2][512], ss [2][512] FP32, channel 0
     uint32_t ckv_dram;                  // the compressed latents attended / appended: row r on ch r & 7 at + (r >> 3) * 1024, BF16 [512]
     uint32_t ik_dram;                   // the index keys read / appended: row r on ch r & 7 at + (r >> 3) * 512, FP32 [128]
-    uint32_t pad[8];
+    // D4a-1 (index sources; shared by all layers): this chip's index scores, value i of its quarter in 16-value groups G = i / 16
+    // on channel (G >> 3) & 7 at + (G >> 6) * 512 + (G & 7) * 64; the candidate source's block scores gathered over the chips
+    // (4 shards of cand_sh bytes a channel, the same layout inside a shard); the candidate blocks as bits (channel 0)
+    uint32_t score_dram, cand_dram, cand_sh, cmask_dram;
+    // the prefill's candidate blocks (ds41_pf_attn_sel): each helper's 8 queries' block scores (scratch, [helper][8] regions of
+    // pf_cand_q bytes a channel, the score layout inside) and every query's bits, gathered as SEL (2 KB a query)
+    uint32_t pf_cand_scr, pf_cand_q, pf_cmask_dram;
+    uint32_t pad[1];
 };
 static_assert(sizeof(Ds41AttnDesc) == 128u);
 

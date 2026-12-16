@@ -9,6 +9,12 @@
 #include "ds41_fw.h"
 #include "qwen38_math.h"
 
+#if !defined(__riscv)
+#include <algorithm>
+#include <utility>
+#include <vector>
+#endif
+
 #define TT_DS41_ATTN_PARTS 7u                                    // helpers a head: 16 heads x 7 = 112 helpers a chip
 #define TT_DS41_ATTN_PART_FLOATS (2u + TT_DS41_HEAD_DIM)         // m, l, o[512]
 #define TT_DS41_ATTN_PART_STRIDE 528u                            // floats a partial occupies: 2,112 B, a 64-byte multiple (NOC)
@@ -16,6 +22,14 @@
 #define TT_DS41_ATT_COMPRESSED 1u      // ratio > 0: compressed rows are attended (YaRN RoPE tables)
 #define TT_DS41_ATT_KV_SOURCE 2u       // the layer compresses (appends to ckv / ik)
 #define TT_DS41_ATT_INDEX_SOURCE 4u    // the layer selects the compressed rows (else it reuses the last selection)
+// D4a-1, layer 20's candidate blocks (model.py:584-611): the candidate source keeps the best TT_DS41_CAND_BLOCKS blocks of
+// TT_DS41_CAND_BLOCK rows (a block's score = its best row; the block holding the newest row pinned); the index sources after it
+// score only rows inside those blocks. Nothing changes until a query has more than TT_DS41_CAND_ROWS rows.
+#define TT_DS41_ATT_CAND_SOURCE 8u     // the layer picks the candidate blocks (layer 20)
+#define TT_DS41_ATT_CAND_FILTER 16u    // an index source after it (layers 24, 28, 32, 36): its scores keep to the candidates
+#define TT_DS41_CAND_BLOCK 8u
+#define TT_DS41_CAND_BLOCKS 2048u
+#define TT_DS41_CAND_ROWS (TT_DS41_CAND_BLOCK * TT_DS41_CAND_BLOCKS)
 
 static_assert(TT_DS41_HEADS_CHIP * TT_DS41_ATTN_PARTS == 112u);
 
@@ -192,6 +206,38 @@ struct Ds41ScoreRow {
 static inline bool ds41_sr_before(const Ds41ScoreRow &a, const Ds41ScoreRow &b) {
     return a.score > b.score || (a.score == b.score && a.row < b.row);
 }
+
+// An order-preserving key of a float score: a larger score has a larger key (the radix selection compares keys).
+static inline uint32_t ds41_fkey(float f) {
+    const uint32_t u = q38_f32_to_u32(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+// The first row of chip c's quarter of n compressed rows (c = 4: n). Quarters start on 128-row multiples, so candidate blocks never
+// straddle chips and a chip's 16-value groups of block scores line up; any split of the same total order selects the same rows.
+static inline uint32_t ds41_quarter_lo(uint32_t n, uint32_t c) {
+    return c >= TT_DS41_CHIPS ? n : ((c * n / TT_DS41_CHIPS) & ~127u);
+}
+
+// Host reference of the candidate blocks: scores of rows 0..n-1 -> keep[ceil(n / 8)] (1 = kept): block score = its best row, the
+// newest block pinned, the best TT_DS41_CAND_BLOCKS blocks (score descending, then block ascending). Every block kept when there
+// are no more than that many.
+#if !defined(__riscv)
+static inline void ds41_cand_blocks_ref(const float *score, uint32_t n, uint8_t *keep) {
+    const uint32_t nb = (n + TT_DS41_CAND_BLOCK - 1u) / TT_DS41_CAND_BLOCK;
+    std::vector<std::pair<uint32_t, uint32_t>> bk(nb);                     // (key, block)
+    for (uint32_t b = 0u; b < nb; ++b) {
+        float m = score[b * TT_DS41_CAND_BLOCK];
+        for (uint32_t r = b * TT_DS41_CAND_BLOCK + 1u; r < n && r < (b + 1u) * TT_DS41_CAND_BLOCK; ++r) m = score[r] > m ? score[r] : m;
+        bk[b] = {b + 1u == nb ? 0xFFFFFFFFu : ds41_fkey(m), b};
+        keep[b] = 0u;
+    }
+    std::sort(bk.begin(), bk.end(), [](const std::pair<uint32_t, uint32_t> &x, const std::pair<uint32_t, uint32_t> &y) {
+        return x.first > y.first || (x.first == y.first && x.second < y.second);
+    });
+    for (uint32_t i = 0u; i < nb && i < TT_DS41_CAND_BLOCKS; ++i) keep[bk[i].second] = 1u;
+}
+#endif
 
 // The k best of n pairs into best[0..k) (any order): a running selection that keeps the current worst at the end (O(n k) worst
 // case, fine for the root's n <= a few thousand). Returns the count (min(k, n)).

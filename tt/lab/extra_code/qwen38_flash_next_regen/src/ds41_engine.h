@@ -263,6 +263,11 @@ class Engine {
         kv_src_ = meta_array<int32_t>(A + "kv_source_layer_ids");
         ix_src_ = meta_array<int32_t>(A + "index_source_layer_ids");
         clamp_ = meta_array<float>(A + "swiglu_clamp_exp");
+        cand_src_ = int32_t(meta_->integer(A + "attention.candidate_source_layer_id"));
+        if (meta_->integer(A + "attention.candidate_topk_blocks") != TT_DS41_CAND_BLOCKS ||
+            meta_->integer(A + "attention.candidate_block_size") != TT_DS41_CAND_BLOCK) {
+            throw std::runtime_error("ds41: the pack's candidate blocks differ from the firmware's (2,048 blocks of 8)");
+        }
         clamp_sh_ = meta_array<float>(A + "swiglu_clamp_shexp");
         const auto el = meta_array<int32_t>(A + "engram.layer_ids");
         engram_layers_[0] = uint32_t(el.at(0));
@@ -378,6 +383,23 @@ class Engine {
         std::vector<Ds41LayerDesc> ld(L);
         std::vector<uint32_t> ckv(L, 0u), ik(L, 0u);
         uint32_t cmp_src = 0xFFFFFFFFu;
+        // D4a-1: the index scores of a chip's quarter, the candidate source's block scores (4 shards, gathered) and its bits; sized for
+        // ratio-1 rows at max_ctx (ds41_attn.h: 16-value groups, 8 groups of 512 B a channel run)
+        {
+            const uint32_t q_rows = opt_.max_ctx / TT_DS41_CHIPS + 256u, q_blocks = q_rows / TT_DS41_CAND_BLOCK + 16u;
+            auto ch_bytes = [](uint32_t values) { return ((values + 16u * 64u - 1u) / (16u * 64u)) * 512u; };
+            score_dram_ = rt_.alloc_dram_all_ch(ch_bytes(q_rows));
+            cand_sh_ = ch_bytes(q_blocks);
+            cand_dram_ = rt_.alloc_dram_all_ch(TT_DS41_CHIPS * cand_sh_);
+            cmask_dram_ = rt_.alloc_dram_ch0(((opt_.max_ctx / TT_DS41_CAND_BLOCK + 512u) / 512u) * 64u);
+            if (opt_.max_ctx > TT_DS41_MAX_CMP_ROWS) throw std::runtime_error("ds41: max_ctx above the selection's row bound");
+            if (opt_.cold_arena) {                                       // the prefill's candidate blocks (ds41_pf_attn_sel)
+                if (opt_.max_ctx > 131072u) throw std::runtime_error("ds41: the prefill's candidate bits hold 131,072 rows");
+                pf_cand_q_ = ch_bytes(opt_.max_ctx / TT_DS41_CAND_BLOCK + 16u);
+                pf_cand_scr_ = rt_.alloc_dram_all_ch(128u * 8u * pf_cand_q_);
+                pf_cmask_dram_ = rt_.alloc_dram_all_ch(TT_DS41_CHIPS * (((kPfChunk + 7u) / 8u + 3u) / 4u) * 2048u);
+            }
+        }
         slots_.assign(L, std::vector<uint16_t>(TT_DS41_EXPERTS, uint16_t(TT_DS41_SLOT_MISS)));
         for (uint32_t l = 0; l < L; ++l) {
             const std::string b = "blk." + std::to_string(l) + ".";
@@ -439,7 +461,11 @@ class Engine {
                 ad.wa_dram = dA; ad.wa_sb = sbA; ad.wqb_dram = dB; ad.wqb_sb = q38bm_rt::align64(TT_DS41_Q_LORA * 17u);
                 ad.woa_dram = dC; ad.woa_sb = q38bm_rt::align64(4096u * 17u); ad.wob_dram = dD; ad.wob_sb = q38bm_rt::align64(8192u * 17u);
                 ad.ring_dram = dRing; ad.pos = 0u;
-                ad.flags = (ratio ? TT_DS41_ATT_COMPRESSED : 0u) | (kv_s ? TT_DS41_ATT_KV_SOURCE : 0u) | (ix_s ? TT_DS41_ATT_INDEX_SOURCE : 0u);
+                ad.flags = (ratio ? TT_DS41_ATT_COMPRESSED : 0u) | (kv_s ? TT_DS41_ATT_KV_SOURCE : 0u) | (ix_s ? TT_DS41_ATT_INDEX_SOURCE : 0u) |
+                           ((ix_s && int32_t(l) == cand_src_) ? TT_DS41_ATT_CAND_SOURCE : 0u) |
+                           ((ix_s && cand_src_ >= 0 && int32_t(l) > cand_src_) ? TT_DS41_ATT_CAND_FILTER : 0u);
+                ad.score_dram = score_dram_; ad.cand_dram = cand_dram_; ad.cand_sh = cand_sh_; ad.cmask_dram = cmask_dram_;
+                ad.pf_cand_scr = pf_cand_scr_; ad.pf_cand_q = pf_cand_q_; ad.pf_cmask_dram = pf_cmask_dram_;
                 ad.ratio = ratio;
                 ad.cmp_dram = dCmp; ad.cmp_sb = sb16; ad.cmp_n = ratio == 2u ? 16u : 8u;
                 ad.ixp_dram = dIxp; ad.ixp_sb = sb16; ad.ixp_n = (c == 0u) ? 2u : 0u;
@@ -845,6 +871,8 @@ class Engine {
     uint32_t gdesc_ = 0, embed_in_ = 0, engram_in_ = 0, lane_rec_ = 0, dump_dram_ = 0;
     uint32_t seq_ = 0x00100000u, last_tag_ = 0u, lane_records_ = 0u;
     std::vector<PinnedHostArena> arenas_;
+    int32_t cand_src_ = -1;
+    uint32_t score_dram_ = 0u, cand_dram_ = 0u, cand_sh_ = 0u, cmask_dram_ = 0u, pf_cand_scr_ = 0u, pf_cand_q_ = 0u, pf_cmask_dram_ = 0u;
     std::vector<uint32_t> cold_tab_;                                     // offset / 64 in the arenas, [layer][384]
     uint32_t cold_tab_dram_ = 0, iq_tab_dram_ = 0;
     double lane_ms_ = 0.0, load_s_ = 0.0;
