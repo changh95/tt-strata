@@ -1260,3 +1260,16 @@ and index keys grow with the context.
 - 5b-6: the Engram; the chunk loop; the handoff to decode.
 - 5b-7: the engine (prefill, then decode) and gate D3b: the caches against the decode path's (rel err reported), 13 streams
   hard ≤ 15, GSM8K-10 ≥ 9, two runs bit-identical; TTFT at 1K / 4K / 32K reported.
+
+**Revision (same day, before any code): prefill as ops of the decode image, BRISC-driven.** Two facts change the image plan:
+- `brisc_ds41_bm` uses 33.5 KB of its 160 KB code space, so the prefill ops fit in the decode image itself: no second image, no
+  TRISC images, no image switch, and the prefill writes the caches with the decode image's own code and layouts.
+- batch_mtp's multi-row matvec (`mvmul_strip_groups`, R = 1..32 rows a staged strip, bit-exact with `proxy_mvmul_strip`) is not
+  compute-bound at 32 rows: 3,880 BFP8 strips at K = 2,560 take 357 us at R = 32 and 349-351 us at R = 4 / 8 (472-484 GB/s a chip;
+  `<data>/probes/p1/ql/u1/bm-check/run.out`). That is over 14 T multiply-adds a second a chip, so a 2,048-token chunk's 12.3 TFLOP a
+  chip takes about 0.4 s of compute, and re-reading a matrix's strips once per 32 tokens costs about 0.3 s of DRAM time a chunk.
+  Both are below the cold experts' 3-13 s.
+
+So the strip matmul is the decode image's matvec applied to the chunk's tokens 32 at a time (the x layout: groups of 8 rows,
+[K/16][8][16] BF16), with the strip held in L1 across the passes where the L1 allows it. The rest of the design above stands. A
+TRISC kernel stays an option for D5 if prefill compute ever matters next to the cold experts.
