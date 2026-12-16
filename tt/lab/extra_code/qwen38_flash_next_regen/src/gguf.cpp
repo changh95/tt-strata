@@ -253,6 +253,20 @@ bool GgufFile::aliases_path(const char *path) const {
     return input.st_dev == output.st_dev && input.st_ino == output.st_ino;
 }
 
+void GgufFile::drop_range(const void *p, size_t n) const {
+    const auto *b = static_cast<const std::byte *>(p);
+    if (!bytes_ || b < bytes_ || b + n > bytes_ + size_) {
+        return;
+    }
+    constexpr uint64_t kPage = 4096u;
+    const uint64_t lo = (uint64_t(b - bytes_) + kPage - 1u) & ~(kPage - 1u), hi = (uint64_t(b - bytes_) + n) & ~(kPage - 1u);
+    if (hi <= lo) {
+        return;
+    }
+    (void)madvise(const_cast<std::byte *>(bytes_ + lo), size_t(hi - lo), MADV_DONTNEED);
+    (void)posix_fadvise(fd_, off_t(lo), off_t(hi - lo), POSIX_FADV_DONTNEED);
+}
+
 GgufFile::~GgufFile() {
     if (bytes_) {
         munmap((void *)bytes_, size_);

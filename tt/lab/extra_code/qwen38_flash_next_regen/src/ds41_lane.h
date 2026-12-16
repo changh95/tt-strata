@@ -10,9 +10,12 @@
 void ds41_dequant(uint32_t type, const void *src, float *dst, int64_t n);
 
 // One routed expert's rows in the pack: w1 / w3 [2304 rows of 5120], w2 [5120 rows of 2304], their ggml types.
+// D3-5b-5: with `part` set, the rows are read from the cold arenas instead: part[c] = chip c's entry (its 576 w1 rows from 576 c,
+// then its 576 w3 rows, then its 1,280 w2 rows from 1,280 c), the same bytes as the pack's (w1 / w3 / w2 are ignored).
 struct Ds41LaneExpert {
     const uint8_t *w1, *w3, *w2;
     uint32_t t13, t2;
+    const uint8_t *const *part = nullptr;
 };
 
 // y[5120] += w2 . (wt * swiglu(w1 . x, w3 . x)) with ggml-cpu's vec_dot (x and the hidden quantized to each type's vec_dot type,

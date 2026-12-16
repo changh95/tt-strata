@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <map>
 #include <chrono>
 #include <cmath>
@@ -581,6 +582,9 @@ class Engine {
             if (!t) throw std::runtime_error("ds41: Engram table missing");
             etab_[k] = t;
         }
+        // the TTQ is not read after the load: release its ~125 GB of mapped page cache (queue346: kept mapped, it plus the arena
+        // and the pack's pages passed the host's RAM and systemd-oomd killed the run)
+        ttq_->drop_cache();
         if (opt_.cold_arena) build_cold_arena();
     }
 
@@ -607,17 +611,30 @@ class Engine {
         }
         arenas_.resize(NC);
         for (size_t c = 0; c < NC; ++c) arenas_[c] = rt_.session().alloc_host_arena(c, size_t(off), size_t(NC - c) * size_t(off));
+        // 7 threads take whole entries: each copies its expert's four chip parts, then drops the pack pages it read, so the page
+        // cache stays small (the lane reads these arenas afterwards, never the pack's cold codes)
         std::vector<std::thread> th;
-        for (size_t c = 0; c < NC; ++c) {
-            th.emplace_back([&, c]() {
-                uint8_t *va = arenas_[c].va;
-                for (const Ent &en : ents) {
+        std::atomic<size_t> next{0};
+        for (uint32_t t = 0; t < 7u; ++t) {
+            th.emplace_back([&]() {
+                for (size_t i; (i = next.fetch_add(1u)) < ents.size();) {
+                    const Ent &en = ents[i];
                     const auto &le = lane_[en.l];
-                    const uint64_t gu = uint64_t(TT_DS41_INTER_CHIP) * en.r13;
-                    std::memcpy(va + en.off, le.g->data + (uint64_t(en.e) * TT_DS41_MOE_INTER + c * TT_DS41_INTER_CHIP) * en.r13, gu);
-                    std::memcpy(va + en.off + gu, le.u->data + (uint64_t(en.e) * TT_DS41_MOE_INTER + c * TT_DS41_INTER_CHIP) * en.r13, gu);
-                    std::memcpy(va + en.off + 2u * gu, le.d->data + (uint64_t(en.e) * TT_DS41_DIM + c * TT_DS41_DIM_CHIP) * en.r2,
-                                uint64_t(TT_DS41_DIM_CHIP) * en.r2);
+                    const uint64_t gu = uint64_t(TT_DS41_INTER_CHIP) * en.r13, dn = uint64_t(TT_DS41_DIM_CHIP) * en.r2;
+                    const auto *g = reinterpret_cast<const uint8_t *>(le.g->data) + uint64_t(en.e) * TT_DS41_MOE_INTER * en.r13;
+                    const auto *u = reinterpret_cast<const uint8_t *>(le.u->data) + uint64_t(en.e) * TT_DS41_MOE_INTER * en.r13;
+                    const auto *d = reinterpret_cast<const uint8_t *>(le.d->data) + uint64_t(en.e) * TT_DS41_DIM * en.r2;
+                    for (size_t c = 0; c < NC; ++c) {
+                        uint8_t *va = arenas_[c].va + en.off;
+                        std::memcpy(va, g + c * gu, gu);
+                        std::memcpy(va + gu, u + c * gu, gu);
+                        std::memcpy(va + 2u * gu, d + c * dn, dn);
+                    }
+                    for (const auto &f : shards_) {
+                        f->drop_range(g, NC * gu);
+                        f->drop_range(u, NC * gu);
+                        f->drop_range(d, NC * dn);
+                    }
                 }
             });
         }
@@ -627,6 +644,7 @@ class Engine {
             rt_.session().seal_host_ro(arenas_[c]);
         }
         cold_tab_dram_ = put_ch0(tab.data(), uint32_t(tab.size() * 4u));
+        cold_tab_ = std::move(tab);
         std::vector<uint8_t> blob(23680u);
         ds41_iq_tables_blob(blob.data());
         iq_tab_dram_ = put_ch0(blob.data(), uint32_t(blob.size()));
@@ -772,7 +790,13 @@ class Engine {
             std::memcpy(&wt, &hdr[9 + j], 4);
             Ds41LaneExpert ex{reinterpret_cast<const uint8_t *>(le.g->data) + size_t(e) * TT_DS41_MOE_INTER * row13,
                               reinterpret_cast<const uint8_t *>(le.u->data) + size_t(e) * TT_DS41_MOE_INTER * row13,
-                              reinterpret_cast<const uint8_t *>(le.d->data) + size_t(e) * TT_DS41_DIM * row2, le.g->type, le.d->type};
+                              reinterpret_cast<const uint8_t *>(le.d->data) + size_t(e) * TT_DS41_DIM * row2, le.g->type, le.d->type, nullptr};
+            const uint8_t *part[TT_DS41_CHIPS];
+            if (!arenas_.empty()) {                                       // the cold arenas hold these rows: no second copy in RAM
+                const uint64_t o = uint64_t(cold_tab_.at(size_t(layer) * TT_DS41_EXPERTS + e)) * 64u;
+                for (size_t c = 0; c < TT_DS41_CHIPS; ++c) part[c] = arenas_[c].va + o;
+                ex.part = part;
+            }
             ds41_lane_expert(ex, x.data(), wt, clamp_.at(layer), y.data(), opt_.lane_threads);
         }
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
@@ -819,6 +843,7 @@ class Engine {
     uint32_t gdesc_ = 0, embed_in_ = 0, engram_in_ = 0, lane_rec_ = 0, dump_dram_ = 0;
     uint32_t seq_ = 0x00100000u, last_tag_ = 0u, lane_records_ = 0u;
     std::vector<PinnedHostArena> arenas_;
+    std::vector<uint32_t> cold_tab_;                                     // offset / 64 in the arenas, [layer][384]
     uint32_t cold_tab_dram_ = 0, iq_tab_dram_ = 0;
     double lane_ms_ = 0.0, load_s_ = 0.0;
 };

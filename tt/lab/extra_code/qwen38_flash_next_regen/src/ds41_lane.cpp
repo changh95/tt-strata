@@ -52,8 +52,13 @@ void ds41_lane_expert(const Ds41LaneExpert &e, const float *x, float wt, float l
     parallel_rows(uint32_t(I), threads, [&](uint32_t r0, uint32_t r1) {
         for (uint32_t r = r0; r < r1; ++r) {
             float g = 0.0f, u = 0.0f;
-            t13->vec_dot(int(D), &g, 0, e.w1 + r * row13, 0, xq.data(), 0, 1);
-            t13->vec_dot(int(D), &u, 0, e.w3 + r * row13, 0, xq.data(), 0, 1);
+            const uint8_t *p1 = e.w1 + r * row13, *p3 = e.w3 + r * row13;
+            if (e.part) {
+                p1 = e.part[r / TT_DS41_INTER_CHIP] + (r % TT_DS41_INTER_CHIP) * row13;
+                p3 = p1 + TT_DS41_INTER_CHIP * row13;
+            }
+            t13->vec_dot(int(D), &g, 0, p1, 0, xq.data(), 0, 1);
+            t13->vec_dot(int(D), &u, 0, p3, 0, xq.data(), 0, 1);
             h[r] = ds41_swiglu(g, u, lim) * wt;
         }
     });
@@ -62,7 +67,9 @@ void ds41_lane_expert(const Ds41LaneExpert &e, const float *x, float wt, float l
     parallel_rows(uint32_t(D), threads, [&](uint32_t r0, uint32_t r1) {
         for (uint32_t r = r0; r < r1; ++r) {
             float o = 0.0f;
-            t2->vec_dot(int(I), &o, 0, e.w2 + r * row2, 0, hq.data(), 0, 1);
+            const uint8_t *p2 = e.part ? e.part[r / TT_DS41_DIM_CHIP] + 2u * TT_DS41_INTER_CHIP * row13 + (r % TT_DS41_DIM_CHIP) * row2
+                                       : e.w2 + r * row2;
+            t2->vec_dot(int(I), &o, 0, p2, 0, hq.data(), 0, 1);
             y[r] = y[r] + o;
         }
     });

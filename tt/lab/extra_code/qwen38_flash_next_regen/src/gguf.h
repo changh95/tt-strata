@@ -72,6 +72,8 @@ class GgufFile {
     double number(std::string_view key) const;
     bool boolean(std::string_view key) const;
     bool aliases_path(const char *path) const;
+    // Unmaps and drops from the page cache the whole pages inside [p, p + n) if they lie in this file's mapping (no-op otherwise).
+    void drop_range(const void *p, size_t n) const;
 
   private:
     int fd_ = -1;
