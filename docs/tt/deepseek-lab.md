@@ -1628,3 +1628,33 @@ N-1 and the new tokens go through decode with the CPU lane on, at max_ctx 4,096.
   the judge calls the prefill's tokens exact or near.
 - Reported: the same streams judged by the pack's own values (ds_ref `--act-quant off`): 18 hard of 1,053 (D3a's: 21), first hard
   document 78, fact 31, list 6, prose 1, refactor 27, sky 12, story 14.
+
+### D3b: TTFT at 1K / 4K / 32K (queue351, 2026-12-16), reported
+
+`ql/d5w/qld5w.sh`, build d37fb650: queue350's image with the cold work dealt as (expert, batch of 32 picks) tasks over the helpers.
+- First, the bit check: 'document' through the prefill. The state at position 2,100 is **byte-identical** to queue350's, and the
+  prefill took **90.2 s instead of 198 s**.
+- Then one process at max_ctx 33,792 with the CPU lane on: the prompts of `ref/ds/d3ref/prompts-ttft.jsonl`
+  (`tt/tools/ds41_ttft_prompts.py`). They are Strata's standard-v1 form (records + the summary question), in ds_ref's chat form.
+- Positions 0..N-2 go through the prefill, then N-1 and one more token through decode.
+- Chips at most 79.6 C, AICLK median 1,350 MHz; no AER, IOMMU or memory-guard line.
+
+| prompt | tokens | prefill | prompt tok/s | TTFT | decode after it |
+| --- | --- | --- | --- | --- | --- |
+| ttft-1k | 1,011 | 42.9 s | 24 | 43.1 s | 148.5 ms a token |
+| ttft-4k | 4,091 | 146.1 s | 28 | 146.3 s | 169.6 ms |
+| ttft-32k | 32,763 | 2,305 s | 14 | 2,305 s (38.4 min) | 259.4 ms |
+
+- Strata's published 2.00-set numbers (README, Strata 0.2.5): prompt about 110 tok/s at 4K on one RTX 5070 and 400-450 tok/s at 8K
+  on 4x Radeon AI PRO R9700. Output: 4-6 and 74-77 tok/s. This engine's prompt speed is far below even the 5070's.
+- Where the time goes. These are estimates from the earlier measurements, not a profile:
+  - The cold experts' strip decode costs about 2.9 ms a 5,120-wide strip per helper, for every (expert, 32-pick batch) task.
+  - The indexer's scalar scoring grows with the rows, so it is the bulk of the late 32K chunks.
+  - The masked attention is dense over all compressed rows.
+  - mHC costs about 93.5 us a token a sub-block.
+- D5 levers:
+  - IQ decode straight into the tile layout, with the hot-loop index math and conversion out of the way;
+  - the indexer on the FPU;
+  - a row gather instead of dense masking for long prompts;
+  - the mHC partials on the FPU;
+  - per-phase timing in FORWARD_PF first, to rank them.
