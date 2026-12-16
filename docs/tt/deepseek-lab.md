@@ -1178,3 +1178,21 @@ with the compressor and indexer carried across chunks, mHC by sequence, the Engr
 
 **Owner (2026-12-16): P3 with the CPU lane for short prompts; pin the cold codes (81.6 GB, about 20.4 GB a chip)** after the
 stepwise probe (1 -> 4 -> 20.4 GB a chip, every word verified and AER / IOMMU checked at each step, stopping at the first error).
+
+### D3-5: the large-pin probe for the cold codes (queue329, 2026-12-16) — PASS
+
+The owner's steps for the cold IQ codes (20,405,168,640 B a chip, one pin a chip of 19,460 MiB), with B2's probe (`tt-lab
+bench-hostread --pin-mib N`, the cap raised to 19,460 MiB in c4fc834c; `<data>/probes/p1/ql/d5p/`, script md5 5163fd55). Anonymous
+MADV_HUGEPAGE memory, pinned read-only as one pin a chip.
+
+| step | IOVA | pin time | every word | stream over the pin |
+| --- | --- | ---: | --- | ---: |
+| 1 GiB, 1 chip | above 4 GiB | 0.57 ms | matched | 7.16 GB/s |
+| 4 GiB, 1 chip | above 4 GiB | 1.85 ms | matched | 7.16 GB/s |
+| 19,460 MiB, 1 chip | above 4 GiB, across a 4 GiB multiple | 13.3 ms | matched | 7.16 GB/s (2.85 s) |
+| **19,460 MiB x 4 chips (81.62 GB)** | the same | 56-58 ms each | matched | **28.64 GB/s (81.62 GB in 2.85 s)** |
+
+- No AER, IOMMU, soft-lockup, hung-task or KMD error line in any step; MemAvailable came back after each (233.0 GiB before and
+  after the 4-chip step; the pins pushed 21 GB out of the page cache). After a reset the 4 chips passed `ds41-bm-check --only ping`.
+- Expert-sized fetches at the start, middle, end and across the 4 GiB IOVA multiple: 27.0-27.8 GB/s over 4 chips.
+- So the cold set fits as 4 pins, and one pass over it takes the 2.85 s that D3-5a assumed for P3.

@@ -1308,3 +1308,6 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
 - **Owner (2026-12-16), D3-5a:** cold experts in prefill by P3 (the cold IQ codes pulled per prompt and decoded on the Tensix cores
   into BFP8 tiles), with the CPU lane for short prompts; the cold codes pinned (81.6 GB, about 20.4 GB a chip) after a stepwise
   probe (1 -> 4 -> 20.4 GB a chip).
+- **D3-5 pin probe PASS (queue329, c4fc834c):** 1 GiB -> 4 GiB -> 19,460 MiB on one chip, then 19,460 MiB on each of the 4 chips
+  (81.62 GB pinned): every word matched, 28.64 GB/s over the 4 chips (the whole cold set in 2.85 s), memory back, no AER / IOMMU line
+  (`<data>/probes/p1/ql/d5p/`).
