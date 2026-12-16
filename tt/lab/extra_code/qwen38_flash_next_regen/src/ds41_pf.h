@@ -11,6 +11,14 @@
 #define TT_DS41_PF_X_BYTES (TT_DS41_L1_W_STAGE_ADDR - TT_BM_L1_X_ACT_ADDR)   // 620 KB: K up to 9,920 in one pass
 #define TT_DS41_PF_PASS 32u
 
+// The BRISC stack is the core's 8 KB local memory (brisc_entry.S): large locals of the prefill ops live in L1 instead (queue341 /
+// 342: FORWARD_PF calling the attention core with 2 x 2 KB on its stack ran past it; the test ops' shallower calls fit).
+#define TT_DS41_L1_PF_QV_ADDR (TT_DS41_L1_PF_X_ADDR + 0x45000u)       // attention core: a query / output row, F32 [512]
+#define TT_DS41_L1_PF_OV_ADDR (TT_DS41_L1_PF_X_ADDR + 0x45800u)
+#define TT_DS41_L1_PF_MLOG_ADDR (TT_DS41_L1_PF_X_ADDR + 0x46000u)     // MoE: a token's 384 router logits
+#define TT_DS41_L1_PF_EKEY_ADDR (TT_DS41_L1_PF_X_ADDR + 0x5D000u)     // Engram: a token's key slices [4][64] and value [64]
+#define TT_DS41_L1_PF_EVAL_ADDR (TT_DS41_L1_PF_X_ADDR + 0x5D400u)
+
 // Phase markers in the root's L1 (TT_DS41_L1_ATT_HEADS_DBG_ADDR: root at +0, helper h at +16 (h + 1)), read by the host after a
 // timeout (the check tools; the engine's FORWARD_PF timeout). The root's copy of that span is free while the prefill runs.
 static inline void ds41_pf_mark(uint32_t v) {
@@ -38,7 +46,7 @@ struct Ds41PfMm {
     uint32_t y_s0;                         // strip s's output goes to output strip y_s0 + s (decode's gather slots)
 };
 
-[[maybe_unused]] static bool ds41_pf_mm(const Ds41PfMm &a) {
+[[maybe_unused, gnu::noinline]] static bool ds41_pf_mm(const Ds41PfMm &a) {
     if (a.k * 64u > TT_DS41_PF_X_BYTES || a.sb > TT_DS41_W_SLOT_STRIDE || a.k % 16u != 0u || a.m == 0u) {
         return false;
     }
@@ -173,7 +181,7 @@ static inline void ds41_pf_round(bool contributes, uint32_t n_contrib) {
 }
 
 // The sub-block's input over the n tokens: PAR, PRE (the new pre-mixes) and XN written. Every core calls it.
-[[maybe_unused]] static void ds41_pf_mhc_pre(const Ds41PfMhc &a) {
+[[maybe_unused, gnu::noinline]] static void ds41_pf_mhc_pre(const Ds41PfMhc &a) {
     const bool owner = ds41_mhc_is_owner();
     const uint32_t o = g_cfg.helper_idx;
     if (owner) {
@@ -256,7 +264,7 @@ static inline void ds41_pf_round(bool contributes, uint32_t n_contrib) {
 }
 
 // The sub-block's output y into the n tokens' states (hc_post with PAR). Every core calls it.
-[[maybe_unused]] static void ds41_pf_mhc_post(const Ds41PfMhc &a) {
+[[maybe_unused, gnu::noinline]] static void ds41_pf_mhc_post(const Ds41PfMhc &a) {
     const bool owner = ds41_mhc_is_owner();
     const uint32_t o = g_cfg.helper_idx;
     if (owner) {
@@ -374,7 +382,7 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
     noc_wait_id(NOC0_BASE, ID_SYNC);
 }
 
-[[maybe_unused]] static void ds41_pf_attn_kv(const Ds41AttnDesc &a, const Ds41PfAttn &p) {
+[[maybe_unused, gnu::noinline]] static void ds41_pf_attn_kv(const Ds41AttnDesc &a, const Ds41PfAttn &p) {
     const bool helper = !g_cfg.is_lead;
     const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
     const float *misc = ds41_att_misc();
@@ -623,7 +631,7 @@ static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
     return (col >> 4) * 256u + (i >> 1) * 32u + (i & 1u) * 16u + row;
 }
 
-[[maybe_unused]] static void ds41_pf_attn_core(const Ds41AttnDesc &a, const Ds41PfAttn &p, const Ds41PfAttnCore &q) {
+[[maybe_unused, gnu::noinline]] static void ds41_pf_attn_core(const Ds41AttnDesc &a, const Ds41PfAttn &p, const Ds41PfAttnCore &q) {
     const bool helper = !g_cfg.is_lead;
     const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
     const float *misc = ds41_att_misc();
@@ -669,7 +677,7 @@ static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
                 qs[i] = 0u;
             }
             for (uint32_t i = 0u; i < nq; ++i) {
-                float qv[TT_DS41_HEAD_DIM];
+                float *qv = (float *)TT_DS41_L1_PF_QV_ADDR;
                 for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
                     qv[d] = qf[((d >> 4) * 32u + i) * 16u + (d & 15u)];
                 }
@@ -813,7 +821,7 @@ static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
                 const float mx = sink > mrow[i] ? sink : mrow[i];
                 const float w = lrow[i] > 0.0f ? q38_expf(mrow[i] - mx) : 0.0f;
                 const float rden = q38_recipf(lrow[i] * w + q38_expf(sink - mx));
-                float ov[TT_DS41_HEAD_DIM];
+                float *ov = (float *)TT_DS41_L1_PF_OV_ADDR;
                 for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
                     ov[d] = oacc[i * TT_DS41_HEAD_DIM + d] * w * rden;
                 }
@@ -858,7 +866,7 @@ struct Ds41PfAttnOut {
 #define TT_DS41_L1_PF_OBX_ADDR (TT_DS41_L1_PF_X_ADDR + 0x40000u)      // its [512][8][16] BF16 (128 KB)
 static_assert(TT_DS41_L1_PF_OBX_ADDR + 0x20000u <= TT_DS41_L1_PF_X_ADDR + TT_DS41_PF_X_BYTES);
 
-[[maybe_unused]] static void ds41_pf_attn_out(const Ds41AttnDesc &a, const Ds41PfAttn &p, const Ds41PfAttnOut &o) {
+[[maybe_unused, gnu::noinline]] static void ds41_pf_attn_out(const Ds41AttnDesc &a, const Ds41PfAttn &p, const Ds41PfAttnOut &o) {
     const bool helper = !g_cfg.is_lead;
     const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
     const uint32_t m_pad = (p.n + TT_DS41_PF_PASS - 1u) & ~(TT_DS41_PF_PASS - 1u), n_pass = m_pad / TT_DS41_PF_PASS;
@@ -984,7 +992,7 @@ static void ds41_pf_mv_row(uint32_t n, Addr addr, uint32_t sb, uint32_t wfmt, ui
     }
 }
 
-[[maybe_unused]] static void ds41_pf_moe(const Ds41MoeDesc &m, const float *bias, const Ds41PfMoe &p) {
+[[maybe_unused, gnu::noinline]] static void ds41_pf_moe(const Ds41MoeDesc &m, const float *bias, const Ds41PfMoe &p) {
     const bool helper = !g_cfg.is_lead;
     const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
     const uint32_t m_pad = (p.n + TT_DS41_PF_PASS - 1u) & ~(TT_DS41_PF_PASS - 1u);
@@ -1026,7 +1034,7 @@ static void ds41_pf_mv_row(uint32_t n, Addr addr, uint32_t sb, uint32_t wfmt, ui
                         row[kt * 16u + e] = xb[(kt * 8u + i) * 16u + e];
                     }
                 }
-                float logits[TT_DS41_EXPERTS];
+                float *logits = (float *)TT_DS41_L1_PF_MLOG_ADDR;
                 for (uint32_t s = 0u; s < kRtr; ++s) {
                     for (uint32_t l = 0u; l < 16u; ++l) {
                         logits[s * 16u + l] = rs[(s * 8u + i) * 16u + l];
@@ -1171,7 +1179,7 @@ struct Ds41PfEngram {
 static_assert(TT_DS41_L1_PF_KVS_ADDR >= TT_DS41_L1_PF_PSRC_ADDR + 256u);
 static_assert(TT_DS41_L1_PF_GATE_ADDR + TT_DS41_PF_MHC_BLOCK * 16u <= TT_DS41_L1_PF_X_ADDR + TT_DS41_PF_X_BYTES);
 
-[[maybe_unused]] static void ds41_pf_engram(const Ds41TailDesc &t, const Ds41PfEngram &e) {
+[[maybe_unused, gnu::noinline]] static void ds41_pf_engram(const Ds41TailDesc &t, const Ds41PfEngram &e) {
     const bool owner = ds41_mhc_is_owner();
     const uint32_t c = g_cfg.chip_idx, o = g_cfg.helper_idx;
     const uint32_t m_pad = (e.n + TT_DS41_PF_PASS - 1u) & ~(TT_DS41_PF_PASS - 1u), sh = 50u * m_pad * 64u;
@@ -1210,7 +1218,7 @@ static_assert(TT_DS41_L1_PF_GATE_ADDR + TT_DS41_PF_MHC_BLOCK * 16u <= TT_DS41_L1
             }
             noc_wait_id(NOC0_BASE, ID_SYNC);
             for (uint32_t i = 0u; i < nb; ++i) {
-                float key[TT_DS41_HC * TT_DS41_MHC_DIMS];
+                float *key = (float *)TT_DS41_L1_PF_EKEY_ADDR;
                 for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
                     for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
                         key[j * TT_DS41_MHC_DIMS + d] = kvs[((j * 4u + (d >> 4)) * TT_DS41_PF_MHC_BLOCK + i) * 16u + (d & 15u)];
@@ -1238,7 +1246,7 @@ static_assert(TT_DS41_L1_PF_GATE_ADDR + TT_DS41_PF_MHC_BLOCK * 16u <= TT_DS41_L1
             noc_read_async(g_cfg.dram_coord[0], e.gate_dram + b0 * 16u, TT_DS41_L1_PF_GATE_ADDR, nb * 16u, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
             for (uint32_t i = 0u; i < nb; ++i) {
-                float val[TT_DS41_MHC_DIMS];
+                float *val = (float *)TT_DS41_L1_PF_EVAL_ADDR;
                 for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
                     val[d] = kvs[((16u + (d >> 4)) * TT_DS41_PF_MHC_BLOCK + i) * 16u + (d & 15u)];
                 }
@@ -1271,7 +1279,7 @@ struct Ds41PfFwd {
 static_assert(sizeof(Ds41PfFwd) == 256u);
 
 // Owners: the states of the n tokens from the embeddings (all 4 streams), the pre-mixes copy 0. Every core calls it.
-static void ds41_pf_init_state(const Ds41PfFwd &f) {
+[[gnu::noinline]] static void ds41_pf_init_state(const Ds41PfFwd &f) {
     const bool owner = ds41_mhc_is_owner();
     const uint32_t o = g_cfg.helper_idx;
     if (owner) {
@@ -1309,7 +1317,7 @@ static void ds41_pf_init_state(const Ds41PfFwd &f) {
 }
 
 // Owners: token t's state (all 4 streams) to dst ([4][5120] F32, channel 0). Every core calls it.
-static void ds41_pf_dump_state(const Ds41PfFwd &f, uint32_t t, uint32_t dst) {
+[[gnu::noinline]] static void ds41_pf_dump_state(const Ds41PfFwd &f, uint32_t t, uint32_t dst) {
     const bool owner = ds41_mhc_is_owner();
     const uint32_t o = g_cfg.helper_idx;
     if (owner) {
