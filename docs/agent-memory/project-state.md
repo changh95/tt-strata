@@ -1,4 +1,4 @@
-# Project state (as of 2026-12-11)
+# Project state (as of 2026-12-16)
 
 - **M0** done (tag `m0`). **M1** done on the Galaxy (tag `m1`, 2026-11-12) and verified on T2 QuietBox 2 (2026-12-02, stages A-E): unmodified Strata server -> `strata-tt-engine` -> 4 Blackhole chips (2x p300c in a ring, using the demo's public QuietBox 2 profile per ADR-017), Qwen3.8-Flash-Next (all 512 experts, BF4), G5 replay 96/96, G7 49/50, G8/G9 pass, G6 reported (top-1 87.37%, KL 0.142). Stage E (`docs/tt/host-t2.md`): 7.2 GB/s per-chip host read on Gen4 x4, read-only anon pins work, KMD pins not limited by `ulimit -l`. No new tags (owner, 2026-12-02: push small commits to `main` of the private repo).
 - **Targets (owner, 2026-11-19 and 2026-12-01):** T2 = QuietBox 2 (4 Blackhole chips in one ring; Qwen3.8-Flash-Next first, then DeepSeek V4.1-Flash with a host tier); T1 = one p150a (Qwen, single chip, tiered experts, PCIe Gen5 x16). The Galaxy was only a dev machine and is no longer used.
@@ -38,4 +38,13 @@
   - **U1 accepted (owner, 2026-12-14):** FENCE_L1 drain at 259 firmware sites (-0.87% output speed, the only cost), no host FP contraction (bytes identical), BAR read fences, ERISC1 NIU FIFOs off, ARC L1 scratch kept, Ethernet ring retry. In serving since 2026-12-14 (smoke queue309). The async-slot3 dec-check failure was a check bug present since tt-lab 719936f (fixed in 733e3f9a; every dec-check suite passes).
   - **U2 closed (owner, 2026-12-14):** U2-0 probe (queue313): the flash tail is 2.5% of 32K / 3.0% of 128K prefill at best, so no KV split; U2-2 and other prefill items left as candidates.
   - **Next (owner, 2026-12-14):** DeepSeek V4.1-Flash on T2 (its own plan, plan mode); T1 not yet scheduled.
+- **Q-D: DeepSeek V4.1-Flash on T2 from Strata's 2.00 set (`docs/tt/deepseek-lab.md`):**
+  - D0/D1: CPU reference `tt/ref/ds_ref.py` (GSM8K-10 10/10). D2 (owner, 2026-12-15): path A = 5,869 BFP4 experts resident (Strata's
+    profile), misses on the host CPU lane from the pack's IQ codes, Engram rows read from the SSD.
+  - D3 plan (owner, 2026-12-15, `<data>/handoff/2026-12-15/ds-d3-plan.md`): decode and prefill images; gates hard <= 15 against ds_ref
+    `--weights device --resident plan --act-quant off`, GSM8K-10 >= 9, repeat runs bit-identical.
+  - **Gate D3a PASS (2026-12-16, queue328):** decode engine (`brisc_ds41_bm`, `tt-lab ds41-run`): 6 hard / 1,052, GSM8K-10 10/10,
+    bit-identical; 9.2-9.7 tok/s at batch 1 with the prompt fed through decode.
+  - **D3-5a (owner, 2026-12-16):** cold experts in prefill decoded on Tensix from IQ codes pulled per prompt (CPU lane for short prompts);
+    the cold codes pinned, 81.6 GB (~20.4 GB a chip), after a stepwise probe. Next: the prefill image and gate D3b.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".

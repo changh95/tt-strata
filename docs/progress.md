@@ -1304,3 +1304,7 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
   - Reported: decode **9.2-9.7 tok/s** at batch 1 (103-108 ms a token, 35-41 ms of it the CPU lane; the 2,119-token prompt 167-170
     ms), with the prompt fed through decode; chips ≤ 71 C, AICLK 1,350 MHz.
 - Next: D3-5a (the cold experts in prefill: options and a choice for the owner), then the prefill image and gate D3b.
+- Reported with D3a: the device's streams judged by the pack's own values: 21 hard of 1,052.
+- **Owner (2026-12-16), D3-5a:** cold experts in prefill by P3 (the cold IQ codes pulled per prompt and decoded on the Tensix cores
+  into BFP8 tiles), with the CPU lane for short prompts; the cold codes pinned (81.6 GB, about 20.4 GB a chip) after a stepwise
+  probe (1 -> 4 -> 20.4 GB a chip).

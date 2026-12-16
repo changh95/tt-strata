@@ -82,7 +82,8 @@ detects it from sysfs. Facts of this host: `PINS.md` ("Host stack, T2").
   calls (`docs/tt/ttlab-eval.md` §5), MAP_PEER_BAR PCIe peer-to-peer, ARC messages 0x23 (clock ceiling) and 0x34 (clock read), and
   its DRAM endpoint setting. Run `tt-smi -r` whenever the chips pass between tt-lab and tt-metal, in either direction (queue scripts do
   it, as `probes/p1/ttlab/ttlab-p3c-runs.sh`). Pins for device pulls use anonymous memory only. Pins over 1 GiB a chip (owner,
-  2026-12-07, for B2's host copy: up to about 17 GB a chip, 68 GB in all) only after a stepwise probe (1 -> 4 -> 17 GB a chip),
+  2026-12-07, for B2's host copy: up to about 17 GB a chip, 68 GB in all; owner, 2026-12-16, for DeepSeek's cold IQ codes in
+  prefill, D3-5: up to about 20.4 GB a chip, 81.6 GB in all) only after a stepwise probe (1 -> 4 -> 17 or 20.4 GB a chip),
   every word verified and AER/IOMMU checked at each step, stopping at the first error. The "Never run" list below still holds.
 - **T2 has a broken fan (owner, 2026-12-02):** heat can lower speed. Every device run that measures speed runs under
   `tt/tools/thermal_log.py` (sysfs only): start below 50 C, log temperature, power and AICLK each second, SIGTERM our engine at 85 C or

@@ -1119,6 +1119,10 @@ The gate's other part, hard ≤ 15 against ds_ref with the device's weights, is 
 - D2-b put BFP4 experts alone at 34 hard per 1,055 tokens against the pack's values; this judge uses the same weights as the device,
   so what is left is the activation precision (BF16 activations, HiFi2 / LoFi matvecs) and the order of sums.
 
+- Reported: the same streams judged by the pack's own values (`--act-quant off`, all experts the pack's): 21 hard, 10 near,
+  1,021 exact. That is what the device's weight formats (BFP8 dense, BFP4 resident experts) cost on top of the activation
+  precision.
+
 **Gate D3a (owner-approved: hard ≤ 15, GSM8K-10 ≥ 9, repeat runs bit-identical): PASS** — 6 hard, 10 / 10, bit-identical.
 
 ### D3-5a: the cold experts in prefill (desk, from measured rates, 2026-12-16)
@@ -1164,3 +1168,6 @@ Options for a prompt of T tokens (estimates from the rates above; none of the ne
 **Recommendation:** P3, with the CPU lane kept for prompts below a measured threshold, and the cold codes pinned (one copy that the
 lane reads too). The owner decides the path and the pin size; the prefill image's other parts (matmuls at 5,120, chunked attention
 with the compressor and indexer carried across chunks, mHC by sequence, the Engram) do not depend on it and start meanwhile.
+
+**Owner (2026-12-16): P3 with the CPU lane for short prompts; pin the cold codes (81.6 GB, about 20.4 GB a chip)** after the
+stepwise probe (1 -> 4 -> 20.4 GB a chip, every word verified and AER / IOMMU checked at each step, stopping at the first error).
