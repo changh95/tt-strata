@@ -372,8 +372,9 @@ static inline void ds41_pf_read_cs(uint32_t table, uint32_t pos, float *cs) {
     if (kv_src) {
         ds41_pf_mm(Ds41PfMm{a.cmp_dram, TT_DS41_DIM, a.cmp_n, TT_Q38_WFMT_BF16, a.cmp_sb, p.xn_dram, p.n, y, kWa});
     }
-    if (ix_src && a.ixp_n != 0u) {
-        ds41_pf_mm(Ds41PfMm{a.ixp_dram, TT_DS41_DIM, a.ixp_n, TT_Q38_WFMT_BF16, a.ixp_sb, p.xn_dram, p.n, y, 44u});
+    if (ix_src) {                                                        // every chip, so the chips stay in step (queue333: chip 0
+        // alone running it hung before the gather); only chip 0 holds ix_proj, the others' strips 44 / 45 are never read
+        ds41_pf_mm(Ds41PfMm{a.ixp_dram, TT_DS41_DIM, TT_DS41_INDEX_HEADS / 16u, TT_Q38_WFMT_BF16, a.ixp_sb, p.xn_dram, p.n, y, 44u});
     }
     ds41_pf_mark(0x30000u);
     ++g_round;
