@@ -1869,8 +1869,8 @@ the chat form. The answer is right when it holds the passkey.
 
 - **4 / 4 right** (gate: all four). No AER, IOMMU or memory-guard line; memory pressure stayed at 0.
 - **Heat:** chips 0 and 2 stayed at 1,350 MHz (at most 77.3 C). Chips 1 and 3 sat at 79-80.5 C. Chip 1 throttled: 800 MHz for 41% of
-  the 128K prompt. The four chips run in step, so the slowest chip sets the pace. The 32K prompt times grew with chip 1's clock drop
-  (x1.10 and x1.16 against x1.10 and x1.16 in time). thermal_log's 85 C limit was never reached. At 1,350 MHz the 128K prompt would
+  the 128K prompt. The four chips run in step, so the slowest chip sets the pace. The 32K prompt times grew with chip 1's clock drop:
+  its clock fell by x1.10 and x1.16, and the prompt time rose by x1.10 and x1.16. thermal_log's 85 C limit was never reached. At 1,350 MHz the 128K prompt would
   take about 5.6 h (scaled by the clock; an estimate).
 - **Compared with D3b** (queue351, same prompts' form, no throttling): the 32K prompt took 2,163 s instead of 2,305 s, and decode
   after it 182 ms a token instead of 259 ms. The difference is D4a-1: layers 24-36 score only layer 20's candidate rows, and the
