@@ -1877,3 +1877,17 @@ the chat form. The answer is right when it holds the passkey.
   selection is a radix top-k from DRAM.
 - The decode numbers come from the two steps after each prompt (the answers end at EOS after 3 tokens), as in D3b. A longer
   decode-at-depth timing belongs to D5.
+
+### D4a gate: cancel, queue and 1K throughput through the server (queue357, 2026-12-17) — PASS
+
+`ql/d6e/qld6e.sh`: `tt/tools/multi_e2e.py --serve-config t2-ds41-lab-2.00-131k-records.json --clients 1` (the unmodified server,
+start-up replay required; load plus replay 395 s). Every phase and the graceful stop passed.
+- **Cancel:** a streamed request whose client hangs up after 8 chunks. The server's log ends it with `(cancel, cancel=True)` after 8
+  tokens, and the next request is answered 1.13 s after it is sent, so the engine stopped at once (STOP through the server).
+- **Queue:** two requests of about 256 prompt tokens sent together. The second waits for the one slot. Both are answered (TTFT 15.6 s
+  and 37.8 s; 64 tokens each at 9.6-9.7 tok/s).
+- **1K throughput:** one request of about 1,024 prompt tokens, 256 new: TTFT **41.6 s**, output **5.95 tok/s** (168 ms a token over
+  positions 1,0xx-1,3xx; the server's own figure 6.0 tok/s).
+- Decode speed falls with the position: about 9.7 tok/s near 300 positions, 6.0 near 1.1K, 5.5 at 32K and 3.4 at 128K (the last two
+  from two steps, with chip 1 throttled at 128K). Short streams (D3a) run at 9.2-9.7 tok/s. The step from 300 to 1.1K positions is
+  where the indexer's top-512 selection starts (more than 512 compressed rows); it goes on D5's list.
