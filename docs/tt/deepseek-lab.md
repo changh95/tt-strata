@@ -1853,3 +1853,27 @@ The same frozen `ql/d6c/qld6c.sh` (md5 46f85884), with nothing else on the CPU. 
 - **GSM8K's first 10 through the server** (`ds41_server_gsm8k.py`, greedy, thinking off, 512 new tokens): **10 / 10** (gate >= 9).
 - Not yet checked through the server: a client that hangs up mid-stream (the server's STOP). The protocol smoke checked STOP
   (queue353); queue357 (`multi_e2e.py`, one client: throughput at 1K, cancel, queue) runs it after the needles.
+
+### D4a gate: the long-context part (queue356, 2026-12-17) — PASS
+
+`ql/d6d/qld6d.sh`, build qld6b-5c5e3f40, run-config `t2-ds41-lab-2.00-131k.json` (context 131,072). `tt/tools/ds41_needles.py run`:
+one serving engine through the protocol, greedy, 24 new tokens. Each needle is a passkey line in Strata's standard-v1 haystack, in
+the chat form. The answer is right when it holds the passkey.
+
+| needle | prompt tokens | passkey | answer | prompt time | decode (2 steps) | chip 1 mean AICLK |
+| --- | --- | --- | --- | --- | --- | --- |
+| 32K, depth 10% | 32,768 | 46351 | "46351" | 2,163 s (36.1 min) | 182 ms a token | 1,349 MHz |
+| 32K, depth 50% | 32,768 | 95186 | "95186" | 2,373 s | 208 ms | 1,221 MHz |
+| 32K, depth 90% | 32,768 | 25581 | "25581" | 2,501 s | 194 ms | 1,158 MHz |
+| 128K, depth 50% | 131,034 | 21528 | "21528" | **26,606 s (7.39 h)** | 291 ms | 1,024 MHz |
+
+- **4 / 4 right** (gate: all four). No AER, IOMMU or memory-guard line; memory pressure stayed at 0.
+- **Heat:** chips 0 and 2 stayed at 1,350 MHz (at most 77.3 C). Chips 1 and 3 sat at 79-80.5 C. Chip 1 throttled: 800 MHz for 41% of
+  the 128K prompt. The four chips run in step, so the slowest chip sets the pace. The 32K prompt times grew with chip 1's clock drop
+  (x1.10 and x1.16 against x1.10 and x1.16 in time). thermal_log's 85 C limit was never reached. At 1,350 MHz the 128K prompt would
+  take about 5.6 h (scaled by the clock; an estimate).
+- **Compared with D3b** (queue351, same prompts' form, no throttling): the 32K prompt took 2,163 s instead of 2,305 s, and decode
+  after it 182 ms a token instead of 259 ms. The difference is D4a-1: layers 24-36 score only layer 20's candidate rows, and the
+  selection is a radix top-k from DRAM.
+- The decode numbers come from the two steps after each prompt (the answers end at EOS after 3 tokens), as in D3b. A longer
+  decode-at-depth timing belongs to D5.
