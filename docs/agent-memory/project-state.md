@@ -55,4 +55,10 @@
   - **Owner (2026-12-17):** D4a next (one-user serving through the 0.2.13 server, context to 131K); D4b batched R = 4; D4c
     prefix/tiers; D5 speed. Upstream Strata removed DeepSeek after 0.2.13 (our pin, kept on purpose; 0.2.33 = reference only).
     DeepSeek-V4.1-Flash-1214 has 1017's architecture; switch once ISTA-DASLab publishes a 1214 GSQ-RCO pack.
+  - **D4a done (2026-12-17):** the unmodified 0.2.13 server serves DeepSeek to one user at context 131,072 (C API v4 picks the
+    model from the weights dir). Gate PASS: records 4 hard / 1,060 (replayed 13/13 at start), GSM8K-10 through the server 10/10,
+    needles 32K x3 + 128K right, client hang-up cancels. TTFT 1K 42 s, 32K 36 min, 128K 7.4 h (chip 1 throttled); decode 9.7 tok/s
+    near 300 positions, 6.0 at 1.1K. Next: the owner picks the order of D4b / D4c / D5.
+  - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
+    throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".

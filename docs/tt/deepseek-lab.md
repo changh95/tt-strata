@@ -1890,4 +1890,4 @@ start-up replay required; load plus replay 395 s). Every phase and the graceful 
   positions 1,0xx-1,3xx; the server's own figure 6.0 tok/s).
 - Decode speed falls with the position: about 9.7 tok/s near 300 positions, 6.0 near 1.1K, 5.5 at 32K and 3.4 at 128K (the last two
   from two steps, with chip 1 throttled at 128K). Short streams (D3a) run at 9.2-9.7 tok/s. The step from 300 to 1.1K positions is
-  where the indexer's top-512 selection starts (more than 512 compressed rows); it goes on D5's list.
+  not profiled; one candidate is the indexer's top-512 selection, which starts past 512 compressed rows. It goes on D5's list.

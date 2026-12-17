@@ -1371,3 +1371,26 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
     the 81.6 GB cold-pin design built on the 138 GB 2.00 set. Files read: `<data>/downloads/ds1214-peek/`.
 - **Owner (2026-12-17):** keep the Strata pin at 0.2.13 (the new versions are a reference only); D4a runs on 1017's 2.00 set, and
   DeepSeek moves to 1214 once ISTA-DASLab publishes a 1214 GSQ-RCO pack (same architecture: convert, then re-run the D3 gates).
+- **D4a (2026-12-17): DeepSeek V4.1-Flash served by the unmodified Strata server (our pin 0.2.13), one user, context 131,072.**
+  Plan: `<data>/handoff/2026-12-17/ds-d4a-plan.md`. Code: d4239a70 (design), d2eed7d1 (D4a-1), 7a2fd603, 5c5e3f40, 7554868c,
+  2f039c10, dcc29356. Build qld6b-5c5e3f40. Run-configs `<data>/run-configs/t2-ds41-lab-2.00-131k.json` and `-records.json`.
+  - D4a-1 (queue352): decode selection without the 16,384-row cap (scores in DRAM, radix top-512 at the root) and layer 20's
+    candidate blocks for layers 24-36 in decode and prefill. Device checks bit-exact; D3's streams unchanged.
+  - D4a-2/3 (queue353): C API v4 (the model picked from the weights directory), the shell, host sampling on read-back logits, the
+    tokenizer dir and run-config, the short-prompt threshold (192). Protocol smoke and the server smoke passed.
+  - **Gate D4a PASS:**
+    - Records: the serving engine's 13 greedy streams, **4 hard / 1,060** against ds_ref `--weights device` (bar <= 15); written to
+      `<data>/ref/ds41-lab-2.00-greedy-records.jsonl` and replayed at start-up 13/13 (`--replay-gate require`).
+    - Server (queue355): every server_e2e check (greedy, repeat, stream, default sampling at temperature 1.0, /v1/models, graceful
+      stop); **GSM8K-10 through the server 10 / 10** (bar >= 9). Run 1 (queue354) was stopped by our own memory guard while a CPU
+      judge job ran beside the load; not the engine.
+    - Long context (queue356): needles at 32K (depth 10 / 50 / 90%) and 128K (50%) **4 / 4 right**.
+    - Cancel / queue / 1K (queue357): a client hang-up cancels the request in the engine at once (the server logs
+      `cancel=True`, the next request answers in 1.1 s); two requests at once queue for the one slot; both answered.
+  - Reported: TTFT 32K 2,163 s (no throttling) and **128K 26,606 s (7.39 h**, chip 1 throttled to a mean 1,024 MHz). Decode a token:
+    about 300 positions 103 ms (9.7 tok/s); 1.1K 168 ms (6.0 tok/s, through the server; TTFT 41.6 s); 32K 182 ms; 128K 291 ms
+    (the last two from the two steps after the prompt). Chips at most 80.5 C.
+  - Evidence: `<data>/probes/p1/ql/d6b`, `ql/d6c`, `ql/d6d`, `ql/d6e`, `<data>/ref/ds/d4ajudge`; `docs/tt/deepseek-lab.md` D4a-*.
+- Next: the owner picks the order of D4b (batched R = 4 decode for several users), D4c (prefix cache and tiers) and D5 (speed: the
+  prefill is 24-28 tok/s, 128K takes hours; decode falls from 9.7 tok/s at 300 positions to 6.0 at 1.1K). DeepSeek moves to 1214
+  when ISTA-DASLab publishes its GSQ-RCO pack.
