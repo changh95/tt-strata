@@ -199,6 +199,10 @@ static void ds41_attn_compress_root(const Ds41AttnDesc &a, const float *cmp_kv, 
 }
 
 // Root: the selection from the gathered per-chip top-512 lists (or every row when n <= 512) into TOPK, multicast.
+template<typename Load>
+static uint32_t ds41_root_radix_topk(uint32_t n, uint32_t k, uint32_t pin, Load load, Ds41ScoreRow *out);
+static_assert(0x2000u + TT_DS41_CHIPS * TT_DS41_INDEX_TOPK * 8u <= 0x10000u, "D5-1: the merge's candidates inside the root's selection scratch");
+
 static void ds41_attn_select_root(uint32_t n, bool merged) {
     volatile uint32_t *tk = ds41_att_topk();
     uint32_t k = 0u;
@@ -210,12 +214,26 @@ static void ds41_attn_select_root(uint32_t n, bool merged) {
     } else {
         const auto *all = (const Ds41ScoreRow *)TT_DS41_L1_ATT_PAIRS_AG_ADDR;
         auto *sel = (Ds41ScoreRow *)TT_DS41_L1_ROOT_SEL_ADDR;
-        const uint32_t m = ds41_topk_pairs(all, TT_DS41_CHIPS * TT_DS41_INDEX_TOPK, TT_DS41_INDEX_TOPK, sel);
-        uint32_t valid = 0u;
-        for (uint32_t i = 0u; i < m; ++i) {
-            if (sel[i].row < n) {
-                sel[valid++] = sel[i];
+        // D5-1: the 4 lists without their padding (row >= n). Each list ascends by row and the quarters ascend, so the array order is
+        // then the row order, and the radix top-512 on (score descending, index ascending) selects the same set as the replace-worst
+        // scan's (score descending, row ascending) did (ds41_topk_pairs, O(n k): about 3 ms a scoring layer). -0.0 is read as +0.0,
+        // as the float compare sees them (index scores sum from +0.0, so -0.0 does not occur; this keeps the claim unconditional).
+        auto *cand = (Ds41ScoreRow *)(TT_DS41_L1_ROOT_SCORES_ADDR + 0x2000u);   // after the radix's piece buffer and histogram
+        uint32_t m = 0u;
+        for (uint32_t i = 0u; i < TT_DS41_CHIPS * TT_DS41_INDEX_TOPK; ++i) {
+            if (all[i].row < n) {
+                cand[m++] = all[i];
             }
+        }
+        auto load = [&](uint32_t i0, uint32_t cnt, float *buf) {
+            for (uint32_t j = 0u; j < cnt; ++j) {
+                const float sc = cand[i0 + j].score;
+                buf[j] = (sc == 0.0f) ? 0.0f : sc;
+            }
+        };
+        const uint32_t valid = ds41_root_radix_topk(m, TT_DS41_INDEX_TOPK, 0xFFFFFFFFu, load, sel);
+        for (uint32_t i = 0u; i < valid; ++i) {
+            sel[i].row = cand[sel[i].row].row;
         }
         k = ds41_rows_ascending(sel, valid, n, (uint32_t *)TT_DS41_L1_ROOT_BITS_ADDR, (uint32_t *)(TT_DS41_L1_ATT_TOPK_ADDR + 4u));
     }
