@@ -1891,3 +1891,80 @@ start-up replay required; load plus replay 395 s). Every phase and the graceful 
 - Decode speed falls with the position: about 9.7 tok/s near 300 positions, 6.0 near 1.1K, 5.5 at 32K and 3.4 at 128K (the last two
   from two steps, with chip 1 throttled at 128K). Short streams (D3a) run at 9.2-9.7 tok/s. The step from 300 to 1.1K positions is
   not profiled; one candidate is the indexer's top-512 selection, which starts past 512 compressed rows. It goes on D5's list.
+
+## D5: speed
+
+Plan: `<data>/handoff/2026-12-19/ds-d5-plan.md` (owner, 2026-12-19). Profile first, then levers that keep the arithmetic
+(bit-identical), then a report from which the owner sets the D5 bar; levers that change the arithmetic come after, each judged.
+
+### D5-0 / D5-1 / D5-2 lane (queue358 / 359, 2026-12-19) — PASS
+
+Code: D5-0 profile c914c5eb, D5-1 radix merge 0550f9b5, D5-2 lane pool b633b61f. Build A = c914c5eb (profile only), build B =
+b633b61f (profile, radix merge, lane pool). The D5-2 device MoE (ea98ccf0) is in neither build and is not yet device-tested.
+Queue358 stopped at the `pfcold` check (its script missed `TT_DS41_IQDEC_DIR`); queue359 reran everything with that fixed.
+Evidence: `<data>/probes/p1/ql/d7b` (gate.log, prof/tables.md, b_prof/tables.md).
+
+Checks (all PASS):
+- `ds41-bm-check` on build A: ilp, attn, moe, pfattn, pfmoe, pfcold; on build B: attn, moe.
+- The 'document' state at position 2,100, decode-fed and prefill-fed (A) and decode-fed (B): byte-identical to queue350.
+- The 13 streams: 13 / 13 equal D3a's on A and on B (no AER / IOMMU lines, counters unchanged).
+- Profile runs: the tokens equal D3b's / queue351's on A, and B's tokens equal A's for all 3 prompts. Every bin row is 100%
+  marked. With the profile on, decode from position 0 is 113.6 ms a token against 114.8 ms with it off (no measurable overhead).
+- Host lane test (`test-ds41-lane`, 40 records): the pooled layer call is bit for bit the old per-expert calls. Times on a record
+  of 3 experts: 1.04 -> 0.76 ms (types 17/16), 0.99 -> 0.81 ms (29/29).
+- Every chip held 1,350 MHz (mean AICLK) in both profile runs; at most 74.7 C.
+
+ILP microbench (cycles a multiply-add, every chip equal): 1 chain 14.0, 2 chains 9.0, 4 chains 19.8, 8 chains 17.9. Two
+interleaved chains give about 1.56x; more chains are slower (register spills). D5-3's planned "about 3x" does not hold; plan on
+at most about 1.5x.
+
+Decode, ms a token (D5-1's effect; 1,350 MHz):
+
+| positions | A (profile only) | B (+ radix merge, lane pool) | merge stage A -> B |
+| --- | --- | --- | --- |
+| 0-511 (refactor) | 113.6 | 113.1 | — |
+| 512-1K (refactor) | 140.9 | 123.2 | 17.6 -> 0.7 |
+| 1K-4K (1K prompt) | 163.9 | 132.1 | 32.4 -> 1.5 |
+| 4K-32K (4K prompt) | 159.3 | 135.1 | 27.0 -> 3.2 |
+| 32K+ (32K prompt) | 185.9 | not run | 27.6 on A |
+
+The 13 streams on B: 86-135 ms a token (chat 136 -> 99, document 168 -> 135). The lane pool barely moved the engine's lane
+time (28.1 -> 27.8 ms a token at 0-511): the lane is compute-bound (about 0.38 ms an expert, 57-77 experts a token) and mostly
+hidden; the device waits on it 5-9 ms a token (`m5_lane_wait`).
+
+Decode stages on B at 4K-32K positions (135.1 ms a token), ranked:
+
+| stage | ms a token | share | lever |
+| --- | --- | --- | --- |
+| a4_partials (attention partials, scalar) | 49.3 | 36% | D5-3 ILP (~1.5x); D5-6 FPU partials |
+| m4_swiglu (root's scalar SwiGLU) | 22.3 | 17% | D5-2 device MoE (ea98ccf0, untested) |
+| m5_down | 7.3 | 5% | D5-2 double buffer |
+| a3b_score (indexer) | 6.7 (27.2 at 32K) | 5% | D5-3; D5-6 FPU indexer |
+| m2_route | 6.5 | 5% | D5-2 (softplus to M1, top-6 one pass) |
+| a78_wob | 5.9 | 4% | |
+| mhc_a + mhc_f | 11.6 | 9% | D5-3; D5-6 FPU mHC |
+| a2_root | 5.2 | 4% | |
+| m5_lane_wait | 5.2 | 4% | |
+| a5_merge | 3.7 | 3% | |
+| a3b_merge (after D5-1) | 3.2 | 2% | done |
+
+Prefill on A (build B's prefill is the same code; its times equal A's), s a 2,048-token chunk:
+
+| stage | refactor (386) | 1K | 4K (2 chunks) | 32K (16 chunks) |
+| --- | --- | --- | --- | --- |
+| cold B2 + D2 (IQ decode) | 17.7 (79%) | 22.1 (59%) | 29.6 (44%) | 30.0 (22%) |
+| mHC pre (attention + FFN) | 2.5 (11%) | 6.6 (18%) | 13.4 (20%) | 13.4 (10%) |
+| att_core | 0.5 | 2.2 (6%) | 8.4 (13%) | 46.0 (34%) |
+| att_sel (indexer) | 0.0 | 2.1 (6%) | 8.1 (12%) | 38.0 (28%) |
+| resident MoE (b + d) | 1.0 | 2.7 | 4.4 | 4.2 |
+| total a chunk | 22.5 | 37.2 | 67.0 | 134.6 |
+
+- Cold tasks: on chip 0's helpers, IQ decode is 99% of a helper's busy time (B2: decode 8.05 s of 8.10 s busy, pull 0.014 s,
+  FPU 0.010 s). The stage takes 12.0 s while the mean helper is busy 8.1 s and the busiest 11.8 s: load imbalance adds about 45%.
+  D5-4 (decode straight to strips, strip-granular tasks over all 112 helpers) targets both.
+- At 32K, att_core and att_sel are 62% of the chunk; D5-5's bit-identical changes help, but the main levers there are D5-6's
+  (row-gather attention, FPU indexer).
+
+Next (stopped here by the owner on 2026-12-19, nothing launched): queue360 to device-test the D5-2 device MoE (ea98ccf0), then
+D5-3 / D5-4 / D5-5 in the order this profile gives: decode a4_partials and m4_swiglu first; prefill cold decode for short
+prompts, attention and indexer for long ones.

@@ -1401,3 +1401,9 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
   device MoE, ILP in the scalar math, the prefill cold experts, the rest of the prefill), each bit-identical. Then a report, and
   the owner sets the D5 bar from it. Levers that change the arithmetic (FPU indexer, row-gather attention, FPU mHC) are allowed
   when they pass the judge gate (hard <= 15, GSM8K-10 >= 9 through the server, needles, new records).
+- **D5-0 / D5-1 / D5-2 lane (queue359, 2026-12-19): PASS.** All bit-exact checks, the 2,100 states and the 13 streams equal;
+  the profile is 100% marked. D5-1's radix merge took decode at 1K-4K positions from 163.9 to 132.1 ms a token (7.6 tok/s) and
+  at 4K-32K from 159.3 to 135.1 ms. Ranked decode stages: attention partials 49 ms (36%), the root's SwiGLU 22 ms (17%, fixed by
+  the untested device MoE ea98ccf0), then MoE down, indexer, routing, mHC. Prefill: cold IQ decode is 59% of a 1K prompt,
+  attention core + indexer 62% of a 32K chunk. ILP: 2 chains give 1.56x, so D5-3's 3x estimate is cut to about 1.5x. Details:
+  `docs/tt/deepseek-lab.md` D5. The owner asked to stop after this queue; nothing further launched.
