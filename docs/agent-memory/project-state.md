@@ -59,6 +59,11 @@
     model from the weights dir). Gate PASS: records 4 hard / 1,060 (replayed 13/13 at start), GSM8K-10 through the server 10/10,
     needles 32K x3 + 128K right, client hang-up cancels. TTFT 1K 42 s, 32K 36 min, 128K 7.4 h (chip 1 throttled); decode 9.7 tok/s
     near 300 positions, 6.0 at 1.1K. Next: the owner picks the order of D4b / D4c / D5.
+  - **D5 (speed), owner 2026-12-19:** before D4b / D4c; bar set after the profile; arithmetic-changing levers allowed if judged.
+    queue359 PASS: profile (D5-0), radix merge (D5-1: decode at 1K-4K positions 164 -> 132 ms a token), lane pool (D5-2, no
+    engine gain: the lane is compute-bound and hidden). Biggest stages: decode attention partials 49 ms and the root's SwiGLU
+    22 ms (device MoE ea98ccf0 fixes it, not yet device-tested); prefill cold IQ decode (59% of 1K) and attention + indexer
+    (62% of a 32K chunk). Stopped by the owner after queue359; next on 'continue': queue360 (device MoE), then D5-3/4/5.
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".
