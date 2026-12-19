@@ -35,6 +35,42 @@ static inline void ds41_mv_one(uint32_t ch, uint32_t addr, uint32_t sb, uint32_t
     }
 }
 
+// D5-2: one strip of a helper's list: DRAM channel and address, bytes, format, the activation it multiplies, its 16 FP32 out.
+struct Ds41MvTask {
+    uint32_t ch, addr, sb, wfmt, x, out_l1;
+};
+
+// D5-2: a helper's strips in order through both staging slots (strip i + 2 read while strip i multiplies, as ds41_mv_helpers), the
+// setup switched when the format or the activation changes (K fixed). Each strip is the same op as ds41_mv_one; its output is
+// complete when the call returns.
+[[gnu::noinline]] static void ds41_mv_list(const Ds41MvTask *t, uint32_t n, uint32_t k, uint32_t &cur_fmt, uint32_t &cur_x) {
+    for (uint32_t i = 0u; i < 2u && i < n; ++i) {
+        noc_read_async(g_cfg.dram_coord[t[i].ch], t[i].addr, TT_DS41_L1_W_STAGE_ADDR + i * TT_DS41_W_SLOT_STRIDE, t[i].sb, i);
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        const uint32_t slot = i & 1u;
+        if (t[i].wfmt != cur_fmt || t[i].x != cur_x) {
+            wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+            mvmul_setup(t[i].wfmt, k / 16u, t[i].x, true, true);
+            cur_fmt = t[i].wfmt;
+            cur_x = t[i].x;
+        }
+        noc_wait_id(NOC0_BASE, slot);
+        const uint32_t stage = TT_DS41_L1_W_STAGE_ADDR + slot * TT_DS41_W_SLOT_STRIDE;
+        uint32_t nc = 0u, na = 0u, nb = 0u;
+        if (i + 2u < n) {
+            nc = g_cfg.dram_coord[t[i + 2u].ch];
+            na = t[i + 2u].addr;
+            nb = t[i + 2u].sb;
+        }
+        if (t[i].wfmt == TT_Q38_WFMT_BFP4) {                                  // BFP4 LoFi; BFP8 and BF16 HiFi2 (as ds41_mv_one)
+            mvmul_strip_groups<false>(stage, t[i].x, k * 2u, t[i].out_l1, 64u, k / 16u, t[i].wfmt, 1u, nc, na, nb, slot);
+        } else {
+            mvmul_strip_groups<true>(stage, t[i].x, k * 2u, t[i].out_l1, 64u, k / 16u, t[i].wfmt, 1u, nc, na, nb, slot);
+        }
+    }
+}
+
 // The CPU lane (D3-4): with lane_rec != 0, a token whose picks include experts the device does not hold has chip 0's root write a
 // record to lane_rec (DRAM channel 0): [tag, layer, n_miss, ids[6], weights[6] (floats)] in 64 B after x (the MoE input, BF16
 // [5120]) at lane_rec + 64; the host computes the missed experts from the pack's codes and writes each chip's 1,280-value slice of
@@ -47,7 +83,6 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
     const uint32_t c = g_cfg.chip_idx;
     constexpr uint32_t kRtr = TT_DS41_EXPERTS / 16u;                  // 24
     constexpr uint32_t kShGu = TT_DS41_MOE_GU_STRIPS;                 // 72
-    constexpr uint32_t kGuOut = 0x2000u;                              // routed gate / up outputs in the root's SUB_BUF
 
     // M1: router + shared w1 / w3 -> root SUB_BUF strips [0, 24) and [24, 96).
     ++g_round;
@@ -68,9 +103,15 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
         noc_wait_id(NOC0_BASE, ID_SYNC);
         const uint16_t *tab = (const uint16_t *)TT_DS41_L1_ROOT_VEC_ADDR;
         pk.n_miss = 0u;
+        uint32_t *hz = (uint32_t *)(TT_DS41_L1_MOE_H_AG_ADDR + c * 8192u);
         for (uint32_t j = 0u; j < TT_DS41_TOP_K; ++j) {
             pk.slots[j] = tab[pk.ids[j]];
             pk.n_miss += (pk.slots[j] & TT_DS41_SLOT_MISS) ? 1u : 0u;
+            if (pk.slots[j] & TT_DS41_SLOT_MISS) {                        // D5-2: a MISS's h is zeros (M3 writes the others)
+                for (uint32_t i = 0u; i < TT_DS41_INTER_CHIP / 2u; ++i) {
+                    hz[j * (TT_DS41_INTER_CHIP / 2u) + i] = 0u;
+                }
+            }
         }
         uint32_t *dst = (uint32_t *)TT_DS41_L1_MOE_PICKS_ADDR;
         const uint32_t *src = (const uint32_t *)&pk;
@@ -102,25 +143,80 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
     }
     const auto &pk = *(const Ds41MoePicks *)TT_DS41_L1_MOE_PICKS_ADDR;
 
-    // M3: the resident picks' w1 / w3 -> root SUB_BUF + kGuOut, [pick][72][16].
+    // M3 (D5-2): task (group p, t < 36) = gate strip t and up strip t + 36 of a resident pick (both through ds41_mv_list), or of the
+    //     shared expert (p = 6: M1's outputs in the root's SUB_BUF); the helper applies the clamped SwiGLU (x the pick's weight) and
+    //     writes the 16 BF16 into this chip's h row at the root (a MISS's row was zeroed in M2). The tasks of the groups that run,
+    //     dealt over the helpers in order. The same values as the root's SwiGLU over the gathered strips (D3-3e) gave.
     ++g_round;
     seq = g_round;
     if (helper) {
-        uint32_t cur_fmt = 0xFFFFFFFFu, cur_x = 0xFFFFFFFFu, wr = 0u, i = 0u;
-        for (uint32_t j = g_cfg.helper_idx; j < TT_DS41_TOP_K * kShGu; j += g_cfg.num_helpers, ++i) {
-            const uint32_t p = j / kShGu, t = j % kShGu;
-            if (pk.slots[p] & TT_DS41_SLOT_MISS) {
+        constexpr uint32_t kHalf = kShGu / 2u;                            // 36
+        constexpr uint32_t kBatch = 4u;                                   // tasks a pass (2 staging slots, 8 strip outputs)
+        uint32_t tp[kBatch], tt[kBatch], nt = 0u, k = 0u;
+        uint32_t cur_fmt = 0xFFFFFFFFu, cur_x = 0xFFFFFFFFu;
+        auto flush = [&]() {
+            Ds41MvTask st[2u * kBatch];
+            uint32_t nr = 0u;
+            for (uint32_t i = 0u; i < nt; ++i) {
+                if (tp[i] == TT_DS41_TOP_K) {
+                    continue;
+                }
+                for (uint32_t u = 0u; u < 2u; ++u) {
+                    const uint32_t sx = tt[i] + u * kHalf;
+                    st[nr] = Ds41MvTask{sx & 7u, m.gu_dram + (pk.slots[tp[i]] * 9u + (sx >> 3)) * m.gu_sb, m.gu_sb, TT_Q38_WFMT_BFP4,
+                                        TT_BM_L1_X_ACT_ADDR, TT_DS41_L1_GEN_SCRATCH_ADDR + nr * 64u};
+                    ++nr;
+                }
+            }
+            ds41_mv_list(st, nr, TT_DS41_DIM, cur_fmt, cur_x);
+            uint32_t r = 0u;
+            for (uint32_t i = 0u; i < nt; ++i) {
+                const uint32_t p = tp[i], t = tt[i];
+                const bool shared = p == TT_DS41_TOP_K;
+                const float *g, *u;
+                if (shared) {                                             // M1's shared w1 / w3 outputs from the root
+                    const uint32_t pc = TT_DS41_L1_GEN_SCRATCH_ADDR + 0x1000u + i * 128u;
+                    noc_read_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + (kRtr + t) * 64u, pc, 64u, ID_SYNC);
+                    noc_read_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + (kRtr + kHalf + t) * 64u, pc + 64u, 64u, ID_SYNC);
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                    g = (const float *)pc;
+                    u = (const float *)(pc + 64u);
+                } else {
+                    g = (const float *)(TT_DS41_L1_GEN_SCRATCH_ADDR + r * 64u);
+                    u = (const float *)(TT_DS41_L1_GEN_SCRATCH_ADDR + (r + 1u) * 64u);
+                    r += 2u;
+                }
+                uint16_t *hb = (uint16_t *)(TT_DS41_L1_GEN_SCRATCH_ADDR + 0x2000u + i * 64u);
+                for (uint32_t l = 0u; l < 16u; ++l) {
+                    float v = ds41_swiglu(g[l], u[l], shared ? m.lim_sh : m.lim);
+                    if (!shared) {
+                        v = v * pk.wts[p];
+                    }
+                    hb[l] = q38_f32_to_bf16(v);
+                }
+                noc_write_async(g_cfg.root_noc0, TT_DS41_L1_MOE_H_AG_ADDR + c * 8192u + (p * TT_DS41_INTER_CHIP + t * 16u) * 2u,
+                                TT_DS41_L1_GEN_SCRATCH_ADDR + 0x2000u + i * 64u, 32u, ID_SYNC);
+            }
+            noc_wait_id(NOC0_BASE, ID_SYNC);                              // the h pieces sent before their buffers are reused
+            nt = 0u;
+        };
+        for (uint32_t p = 0u; p < TT_DS41_MOE_GROUPS; ++p) {
+            if (p != TT_DS41_TOP_K && (pk.slots[p] & TT_DS41_SLOT_MISS)) {
                 continue;
             }
-            const uint32_t out_l1 = TT_DS41_L1_GEN_SCRATCH_ADDR + (i & 7u) * 64u;
-            if (wr == 8u) {
-                noc_wait_id(NOC0_BASE, ID_SYNC);
-                wr = 0u;
+            for (uint32_t t = 0u; t < kHalf; ++t, ++k) {
+                if (k % g_cfg.num_helpers != g_cfg.helper_idx) {
+                    continue;
+                }
+                tp[nt] = p;
+                tt[nt] = t;
+                if (++nt == kBatch) {
+                    flush();
+                }
             }
-            ds41_mv_one(t & 7u, m.gu_dram + (pk.slots[p] * 9u + (t >> 3)) * m.gu_sb, m.gu_sb, TT_Q38_WFMT_BFP4, TT_DS41_DIM,
-                        TT_BM_L1_X_ACT_ADDR, out_l1, cur_fmt, cur_x);
-            noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + kGuOut + j * 64u, out_l1, 64u, ID_SYNC);
-            ++wr;
+        }
+        if (nt != 0u) {
+            flush();
         }
         noc_wait_id(NOC0_BASE, ID_SYNC);
         round_contribute(0u, 0u, 0u, g_cfg.helper_idx, seq);
@@ -133,28 +229,10 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
     }
     ds41_prof(DS41_PD_M3);
 
-    // M4: root: SwiGLU of the 6 picks (x weight; a MISS gives zeros) and the shared expert -> BF16 [7][576] (8 KB a chip), gathered.
+    // M4: this chip's h rows (written in M3) gathered: BF16 [7][576] (8 KB a chip).
     ++g_round;
     seq = g_round;
     if (root) {
-        const float *gu = (const float *)(TT_BM_L1_SUB_BUF_ADDR + kGuOut);
-        const float *sh = (const float *)TT_BM_L1_SUB_BUF_ADDR + kRtr * 16u;
-        uint16_t *h = (uint16_t *)(TT_DS41_L1_MOE_H_AG_ADDR + c * 8192u);
-        for (uint32_t p = 0u; p < TT_DS41_MOE_GROUPS; ++p) {
-            const bool shared = p == TT_DS41_TOP_K;
-            const bool miss = !shared && (pk.slots[p] & TT_DS41_SLOT_MISS);
-            const float *g = shared ? sh : gu + p * kShGu * 16u;
-            for (uint32_t i = 0u; i < TT_DS41_INTER_CHIP; ++i) {
-                float v = 0.0f;
-                if (!miss) {
-                    v = ds41_swiglu(g[i], g[TT_DS41_INTER_CHIP + i], shared ? m.lim_sh : m.lim);
-                    if (!shared) {
-                        v = v * pk.wts[p];
-                    }
-                }
-                h[p * TT_DS41_INTER_CHIP + i] = q38_f32_to_bf16(v);
-            }
-        }
         ds41_prof(DS41_PD_M4_SWIGLU);
         bm_ring_ag_prime(TT_DS41_L1_MOE_H_AG_ADDR, 8192u);
         bm_ag_and_mcast_root(TT_DS41_L1_MOE_H_AG_ADDR, 8192u);
@@ -181,34 +259,38 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
         }
         const uint32_t s = g_cfg.helper_idx;
         if (s < kDn) {
+            // D5-2: the groups' down strips s through ds41_mv_list (double-buffered), then summed in FP32 in the same order as before
             uint32_t cur_fmt = 0xFFFFFFFFu, cur_x = 0xFFFFFFFFu;
-            float acc[16];
-            for (uint32_t l = 0u; l < 16u; ++l) {
-                acc[l] = 0.0f;
-            }
-            const float *o = (const float *)TT_DS41_L1_GEN_SCRATCH_ADDR;
+            Ds41MvTask dt[TT_DS41_MOE_GROUPS];
+            uint32_t nd = 0u;
             for (uint32_t p = 0u; p < TT_DS41_MOE_GROUPS; ++p) {
                 const bool shared = p == TT_DS41_TOP_K;
                 if (!shared && (pk.slots[p] & TT_DS41_SLOT_MISS)) {
                     continue;
                 }
                 const uint32_t xa = TT_BM_L1_X_ACT_ADDR + p * TT_DS41_MOE_INTER * 2u;
-                if (shared) {
-                    ds41_mv_one(s & 7u, m.shdn_dram + (s >> 3) * m.shdn_sb, m.shdn_sb, TT_Q38_WFMT_BFP8, TT_DS41_MOE_INTER, xa,
-                                TT_DS41_L1_GEN_SCRATCH_ADDR, cur_fmt, cur_x);
-                } else {
-                    ds41_mv_one(s & 7u, m.dn_dram + (pk.slots[p] * 10u + (s >> 3)) * m.dn_sb, m.dn_sb, TT_Q38_WFMT_BFP4,
-                                TT_DS41_MOE_INTER, xa, TT_DS41_L1_GEN_SCRATCH_ADDR, cur_fmt, cur_x);
-                }
+                dt[nd] = shared ? Ds41MvTask{s & 7u, m.shdn_dram + (s >> 3) * m.shdn_sb, m.shdn_sb, TT_Q38_WFMT_BFP8, xa,
+                                             TT_DS41_L1_GEN_SCRATCH_ADDR + nd * 64u}
+                                : Ds41MvTask{s & 7u, m.dn_dram + (pk.slots[p] * 10u + (s >> 3)) * m.dn_sb, m.dn_sb, TT_Q38_WFMT_BFP4, xa,
+                                             TT_DS41_L1_GEN_SCRATCH_ADDR + nd * 64u};
+                ++nd;
+            }
+            ds41_mv_list(dt, nd, TT_DS41_MOE_INTER, cur_fmt, cur_x);
+            float acc[16];
+            for (uint32_t l = 0u; l < 16u; ++l) {
+                acc[l] = 0.0f;
+            }
+            for (uint32_t i = 0u; i < nd; ++i) {
+                const float *o = (const float *)(TT_DS41_L1_GEN_SCRATCH_ADDR + i * 64u);
                 for (uint32_t l = 0u; l < 16u; ++l) {
                     acc[l] = acc[l] + o[l];
                 }
             }
-            float *out = (float *)(TT_DS41_L1_GEN_SCRATCH_ADDR + 64u);
+            float *out = (float *)(TT_DS41_L1_GEN_SCRATCH_ADDR + 0x3000u);
             for (uint32_t l = 0u; l < 16u; ++l) {
                 out[l] = acc[l];
             }
-            noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + c * kDn * 64u + s * 64u, TT_DS41_L1_GEN_SCRATCH_ADDR + 64u, 64u,
+            noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + c * kDn * 64u + s * 64u, TT_DS41_L1_GEN_SCRATCH_ADDR + 0x3000u, 64u,
                             ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
         }
