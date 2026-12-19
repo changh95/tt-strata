@@ -1396,3 +1396,8 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
   when ISTA-DASLab publishes its GSQ-RCO pack.
 - **Owner (2026-12-19), after D4a:** D5 (speed) next, before D4b and D4c. It starts with a per-phase profile of decode and the
   prefill, then the biggest levers first. The plan comes in plan mode.
+- **D5 plan approved (owner, 2026-12-19):** `<data>/handoff/2026-12-19/ds-d5-plan.md`. D5-0 profile (decode bins, prefill trace,
+  64-bit clock, an ILP microbench), then levers that keep the arithmetic (radix merge of the indexer lists, the lane pool with the
+  device MoE, ILP in the scalar math, the prefill cold experts, the rest of the prefill), each bit-identical. Then a report, and
+  the owner sets the D5 bar from it. Levers that change the arithmetic (FPU indexer, row-gather attention, FPU mHC) are allowed
+  when they pass the judge gate (hard <= 15, GSM8K-10 >= 9 through the server, needles, new records).
