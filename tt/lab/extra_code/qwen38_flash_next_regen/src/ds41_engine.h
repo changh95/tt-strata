@@ -46,6 +46,31 @@ struct Options {
     bool cold_arena = false;    // D3-5b-5: pin the cold experts' IQ codes for the prefill (ds41-run --prefill)
 };
 
+// D5-0: what the engine collects with set_profile(true) (ds41_bm_fw.h "D5-0"; docs/tt/deepseek-lab.md "D5-0"): chip 0's root bins
+// (cycles a (layer, stage), summed over commands), the commands' host and device times, the CPU lane's host-side split, and in the
+// prefill chip 0's helper bins (the cold tasks).
+struct ProfAcc {
+    uint64_t n = 0u;                     // decode: tokens; prefill: chunks
+    double host_ms = 0.0;                // command written -> every chip done, on the host
+    uint64_t dev_cycles = 0u;            // chip 0's root: the command's cycles (its stamps at start and end)
+    std::vector<uint64_t> bins = std::vector<uint64_t>(size_t(TT_DS41_PROF_ROWS) * TT_DS41_PROF_STAGES, 0u);
+    uint64_t lane_records = 0u, lane_experts = 0u;
+    double lane_ms = 0.0, lane_read_ms = 0.0, lane_compute_ms = 0.0, lane_write_ms = 0.0;
+    std::vector<uint64_t> hbins;         // prefill: chip 0's helpers [helper][TT_DS41_PROF_HBINS]
+};
+
+struct Profile {
+    static constexpr uint32_t kBuckets = 5u;                                 // decode by position: [0, 512) [512, 1K) [1K, 4K) [4K, 32K) [32K, ..)
+    static constexpr uint32_t kBucketLo[kBuckets] = {0u, 512u, 1024u, 4096u, 32768u};
+    ProfAcc dec[kBuckets];
+    ProfAcc pf;
+    static uint32_t bucket(uint32_t pos) {
+        uint32_t b = 0u;
+        while (b + 1u < kBuckets && pos >= kBucketLo[b + 1u]) ++b;
+        return b;
+    }
+};
+
 class Engine {
   public:
     ~Engine() {
@@ -73,6 +98,11 @@ class Engine {
     uint32_t dram_used_mb() const { return rt_.dram_used_mb(); }
     double last_lane_ms() const { return lane_ms_; }
     uint32_t last_lane_records() const { return lane_records_; }
+
+    // D5-0: the profile (on: every forward and prefill chunk asks the device for its bins; reads them after the command)
+    void set_profile(bool on) { prof_on_ = on; }
+    const Profile &profile() const { return prof_; }
+    void reset_profile() { prof_ = Profile{}; }
 
     // One token: returns the greedy next token (and its logit) when head, else 0. history = the sequence so far incl. this token.
     uint32_t step(const std::vector<int32_t> &history, uint32_t pos, bool head, float *logit = nullptr, double *ms = nullptr) {
@@ -182,6 +212,7 @@ class Engine {
         cmd.seq = seq_;
         cmd.op = TT_DS41_OP_FORWARD_PF;
         cmd.rows = 1u;
+        cmd.flags = prof_on_ ? TT_DS41_CMD_PROF : 0u;
         cmd.arg0 = gdesc_;
         cmd.arg1 = pf_.desc;
         for (size_t c = 0; c < NC; ++c)
@@ -212,6 +243,7 @@ class Engine {
                 throw std::runtime_error("ds41: FORWARD_PF timed out");
             }
         }
+        if (prof_on_) prof_collect(prof_.pf, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count(), true);
         if (dump_t >= 0 && dump) {
             dump->assign(size_t(n_layers()) * TT_DS41_HC * D, 0.0f);
             rt_.session().read_dram(0u, 0u, pf_.dump, dump->data(), dump->size() * 4u);
@@ -797,12 +829,15 @@ class Engine {
         cmd.arg0 = gdesc_;
         cmd.arg1 = pos;
         cmd.arg2 = flags;
+        cmd.flags = prof_on_ ? TT_DS41_CMD_PROF : 0u;
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
             rt_.session().write_root_l1(c, TT_BM_L1_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, sizeof(cmd) - 4u);
         }
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) rt_.session().write_root_l1_u32(c, TT_BM_L1_CMD_ADDR, cmd.seq);
         lane_ms_ = 0.0;
         lane_records_ = 0u;
+        lane_experts_ = 0u;
+        lane_read_ms_ = lane_compute_ms_ = lane_write_ms_ = 0.0;
         const auto t0 = std::chrono::steady_clock::now();
         for (;;) {
             if (flags & TT_DS41_FWD_LANE) serve_lane(cmd.seq);
@@ -813,7 +848,37 @@ class Engine {
                 throw std::runtime_error("ds41: forward timed out at position " + std::to_string(pos));
             }
         }
+        const double fwd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         rt_.session().read_root_l1(0u, TT_BM_L1_STATUS_ADDR, &st0, sizeof(st0));
+        if (prof_on_) {
+            ProfAcc &a = prof_.dec[Profile::bucket(pos)];
+            prof_collect(a, fwd_ms, false);
+            a.lane_records += lane_records_;
+            a.lane_experts += lane_experts_;
+            a.lane_ms += lane_ms_;
+            a.lane_read_ms += lane_read_ms_;
+            a.lane_compute_ms += lane_compute_ms_;
+            a.lane_write_ms += lane_write_ms_;
+        }
+    }
+
+    // D5-0: chip 0's root bins (and in the prefill its helpers' bins) into a, with the command's host time
+    void prof_collect(ProfAcc &a, double host_ms, bool helpers) {
+        std::vector<uint64_t> raw(TT_DS41_PROF_BYTES / 8u);
+        rt_.session().read_root_l1(0u, TT_DS41_L1_PROF_ADDR, raw.data(), TT_DS41_PROF_BYTES);
+        ++a.n;
+        a.host_ms += host_ms;
+        a.dev_cycles += raw[1] - raw[0];
+        for (size_t i = 0; i < a.bins.size(); ++i) a.bins[i] += raw[TT_DS41_PROF_BINS_OFF / 8u + i];
+        if (helpers) {
+            const uint32_t nh = rt_.num_helpers();
+            a.hbins.resize(size_t(nh) * TT_DS41_PROF_HBINS, 0u);
+            uint64_t hb[TT_DS41_PROF_HBINS];
+            for (uint32_t h = 0; h < nh; ++h) {
+                rt_.session().read_l1(0u, rt_.helper_coord(0u, h), TT_DS41_L1_PROF_ADDR, hb, sizeof(hb));
+                for (uint32_t i = 0; i < TT_DS41_PROF_HBINS; ++i) a.hbins[size_t(h) * TT_DS41_PROF_HBINS + i] += hb[i];
+            }
+        }
     }
 
     void serve_lane(uint32_t seq) {
@@ -827,6 +892,7 @@ class Engine {
         rt_.session().read_dram(0u, 0u, lane_rec_ + 64u, xb.data(), TT_DS41_DIM * 2u);
         std::vector<float> x(TT_DS41_DIM), y(TT_DS41_DIM, 0.0f);
         for (uint32_t i = 0; i < TT_DS41_DIM; ++i) x[i] = q38_bf16_to_f32(xb[i]);
+        const auto t1 = std::chrono::steady_clock::now();
         if (layer >= TT_DS41_LAYERS) throw std::runtime_error("ds41: lane record for layer " + std::to_string(layer));
         const auto &le = lane_[layer];
         const size_t row13 = size_t(le.g->shape[0]) / 256u * block_bytes(le.g->type);
@@ -846,14 +912,20 @@ class Engine {
                 ex.part = part;
             }
             ds41_lane_expert(ex, x.data(), wt, clamp_.at(layer), y.data(), opt_.lane_threads);
+            ++lane_experts_;
         }
+        const auto t2 = std::chrono::steady_clock::now();
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
             rt_.session().write_root_l1(c, TT_DS41_L1_LANE_P3_ADDR, y.data() + c * TT_DS41_DIM_CHIP, TT_DS41_DIM_CHIP * 4u);
             rt_.session().write_root_l1_u32(c, TT_DS41_L1_LANE_SEQ_ADDR, tag);
         }
         last_tag_ = tag;
         ++lane_records_;
-        lane_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const auto t3 = std::chrono::steady_clock::now();
+        lane_ms_ += std::chrono::duration<double, std::milli>(t3 - t0).count();
+        lane_read_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+        lane_compute_ms_ += std::chrono::duration<double, std::milli>(t2 - t1).count();
+        lane_write_ms_ += std::chrono::duration<double, std::milli>(t3 - t2).count();
     }
 
     static size_t block_bytes(uint32_t type) {
@@ -889,7 +961,10 @@ class Engine {
     size_t embd_rb_ = 0;
     const GgufTensor *etab_[2] = {nullptr, nullptr};
     uint32_t gdesc_ = 0, embed_in_ = 0, engram_in_ = 0, lane_rec_ = 0, dump_dram_ = 0;
-    uint32_t seq_ = 0x00100000u, last_tag_ = 0u, lane_records_ = 0u;
+    uint32_t seq_ = 0x00100000u, last_tag_ = 0u, lane_records_ = 0u, lane_experts_ = 0u;
+    double lane_read_ms_ = 0.0, lane_compute_ms_ = 0.0, lane_write_ms_ = 0.0;
+    bool prof_on_ = false;
+    Profile prof_;
     std::vector<PinnedHostArena> arenas_;
     int32_t cand_src_ = -1;
     uint32_t score_dram_ = 0u, cand_dram_ = 0u, cand_sh_ = 0u, cmask_dram_ = 0u, pf_cand_scr_ = 0u, pf_cand_q_ = 0u, pf_cmask_dram_ = 0u;

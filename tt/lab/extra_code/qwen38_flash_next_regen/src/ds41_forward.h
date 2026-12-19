@@ -102,14 +102,17 @@ static void ds41_dump_state(uint32_t dst) {
         pre[0] = 1.0f;
         pre[1] = pre[2] = pre[3] = 0.0f;
     }
+    ds41_prof(DS41_PD_START);
     for (uint32_t l = 0u; l < g.n_layers; ++l) {
         const Ds41LayerDesc &ld = ds41_ldesc(l);
+        ds41_prof_row(l);
         for (uint32_t k = 0u; k < 2u; ++k) {
             if (l == g.engram_layer[k]) {
                 ds41_root_load_mcast(g.engram_misc_dram[k], TT_DS41_L1_ATT_MISC_ADDR, 64u);
                 ds41_root_load_mcast(g.engram_in_dram + k * TT_DS41_ENGRAM_IN * 2u, TT_BM_L1_X_ACT_ADDR, TT_DS41_ENGRAM_IN * 2u);
                 const Ds41TailDesc ed = *(const Ds41TailDesc *)TT_DS41_L1_ATT_MISC_ADDR;
                 ds41_engram(ed);
+                ds41_prof(DS41_PD_ENGRAM);
             }
         }
         // attention
@@ -118,6 +121,7 @@ static void ds41_dump_state(uint32_t dst) {
         }
         ds41_root_mhc_misc(ld.mhc_attn_dram, g.eps, g.hc_eps);
         ds41_mhc_pre(g.hc_iters);
+        ds41_prof(DS41_PD_MHC_A);
         ++g_round;
         if (root) {                                                      // the layer's attention misc, its pos and cos / sin patched
             noc_read_async(g_cfg.dram_coord[0], ld.attn_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 16384u, ID_SYNC);
@@ -138,6 +142,7 @@ static void ds41_dump_state(uint32_t dst) {
         } else {
             wait_round(g_round);
         }
+        ds41_prof(DS41_PD_ATT_MISC);
         {
             const Ds41AttnDesc ad = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
             ds41_attn_layer(ad);
@@ -151,7 +156,9 @@ static void ds41_dump_state(uint32_t dst) {
         }
         ds41_root_mhc_misc(ld.mhc_ffn_dram, g.eps, g.hc_eps);
         ds41_mhc_pre(g.hc_iters);
+        ds41_prof(DS41_PD_MHC_F);
         ds41_root_load_mcast(ld.moe_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 4096u);
+        ds41_prof(DS41_PD_MOE_MISC);
         {
             const Ds41MoeDesc md = *(const Ds41MoeDesc *)TT_DS41_L1_ATT_MISC_ADDR;
             const bool lane = (g.flags & TT_DS41_FWD_LANE) != 0u;
@@ -163,8 +170,10 @@ static void ds41_dump_state(uint32_t dst) {
         }
         if (g.flags & TT_DS41_FWD_DUMP) {
             ds41_dump_state(g.dump_dram + l * TT_DS41_HC * TT_DS41_DIM * 4u);
+            ds41_prof(DS41_PD_DUMP);
         }
     }
+    ds41_prof_row(TT_DS41_PROF_OUTSIDE);
     if (g.flags & TT_DS41_FWD_HEAD) {
         ds41_root_load_mcast(g.tail_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 64u);
         const Ds41TailDesc td = *(const Ds41TailDesc *)TT_DS41_L1_ATT_MISC_ADDR;
@@ -175,6 +184,7 @@ static void ds41_dump_state(uint32_t dst) {
             st.top1_logit[0] = best;
         }
     }
+    ds41_prof(DS41_PD_HEAD);
     if (root) {
         st.total_cycles = wall_clock_lo() - t0;
     }

@@ -6,8 +6,11 @@
 // tt/ref/ds_compare.py items / check read). --dump-pos P writes, for the first prompt, the state after every layer at position P
 // ([layer][4][5120] F32) to --dump-out, for comparison with ds_ref's per-layer dumps. --prefill: positions 0 .. N-2 through the
 // prefill (D3-5b) when there are at least --prefill-min of them (default 1), else through decode (the short-prompt path).
+// --profile [--profile-out FILE] (D5-0): the device's stage bins for every forward and prefill chunk; per prompt a summary on stderr
+// and a JSON row in FILE (tt/tools/ds41_profile.py turns them into tables).
 #include "ds41_run.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <sstream>
@@ -22,14 +25,67 @@ const uint8_t brisc_ds41_bm_program[] = {
 #include "brisc_ds41_bm.inc"
 };
 const size_t brisc_ds41_bm_program_size = sizeof(brisc_ds41_bm_program);
+
+// D5-0: stage names (ds41_bm_fw.h's enums, in order)
+const char *const kDecStage[DS41_PD_N] = {"start", "engram", "mhc_a", "att_misc", "a1_wqa_wkv", "a2_root", "a3_wqb", "a3b_q",
+                                          "a3b_score", "a3b_cand", "a3b_radix", "a3b_ag", "a3b_merge", "a4_partials", "a5_merge",
+                                          "a6_woa", "a78_wob", "mhc_f", "moe_misc", "m1_router_shared", "m2_route", "m3_res_gu",
+                                          "m4_swiglu", "m4_ag", "m5_down", "m5_lane_wait", "m5_ag", "dump", "head"};
+const char *const kPfStage[DS41_PP_N] = {"start", "engram", "mhc_pre_a", "att_misc", "att_kv", "att_sel", "att_core", "att_out",
+                                         "mhc_post_a", "mhc_pre_f", "moe_misc", "moe_a", "moe_b", "moe_b2_cold", "moe_c_ag", "moe_d2_cold",
+                                         "moe_d", "moe_e_ag", "mhc_post_f", "dump"};
+const char *const kHelperBin[DS41_PH_N] = {"b2_tasks", "b2_xload", "b2_pull", "b2_decode", "b2_fpu", "b2_tail", "d2_tasks", "d2_xload",
+                                           "d2_pull", "d2_decode", "d2_fpu", "d2_tail", "list"};
+
+// One accumulator as JSON: counts, times, the bins [41][32] and (prefill) the helper bins.
+std::string prof_json(const ds41host::ProfAcc &a) {
+    std::ostringstream j;
+    j << "{\"n\": " << a.n << ", \"host_ms\": " << a.host_ms << ", \"dev_cycles\": " << a.dev_cycles << ", \"lane_records\": " << a.lane_records
+      << ", \"lane_experts\": " << a.lane_experts << ", \"lane_ms\": " << a.lane_ms << ", \"lane_read_ms\": " << a.lane_read_ms
+      << ", \"lane_compute_ms\": " << a.lane_compute_ms << ", \"lane_write_ms\": " << a.lane_write_ms << ", \"bins\": [";
+    for (size_t i = 0; i < a.bins.size(); ++i) j << (i ? "," : "") << a.bins[i];
+    j << "], \"hbins\": [";
+    for (size_t i = 0; i < a.hbins.size(); ++i) j << (i ? "," : "") << a.hbins[i];
+    j << "]}";
+    return j.str();
+}
+
+// The stages summed over the rows, in ms scaled to the host time (the device clock may run below 1,350 MHz when a chip throttles),
+// largest first; the rest of the command's cycles (between marks) as "unmarked".
+void prof_print(const char *what, const ds41host::ProfAcc &a, const char *const *names, uint32_t n_stages, double per) {
+    if (a.n == 0u || a.dev_cycles == 0u) return;
+    std::vector<std::pair<uint64_t, uint32_t>> tot;
+    uint64_t marked = 0u;
+    for (uint32_t s = 0; s < n_stages; ++s) {
+        uint64_t c = 0u;
+        for (uint32_t r = 0; r < TT_DS41_PROF_ROWS; ++r) c += a.bins[size_t(r) * TT_DS41_PROF_STAGES + s];
+        marked += c;
+        if (c) tot.emplace_back(c, s);
+    }
+    std::sort(tot.begin(), tot.end(), [](const auto &x, const auto &y) { return x.first > y.first; });
+    const double ms_per_cyc = a.host_ms / double(a.dev_cycles);
+    std::fprintf(stderr, "[ds41-prof] %s: n %llu, host %.1f ms, device %.1f M cycles (%.0f MHz implied), marked %.1f%%; per %s:\n", what,
+                 (unsigned long long)a.n, a.host_ms, double(a.dev_cycles) / 1e6, double(a.dev_cycles) / (a.host_ms * 1e3),
+                 100.0 * double(marked) / double(a.dev_cycles), per > 1.5 ? "chunk" : "token");
+    for (const auto &[c, s] : tot) {
+        std::fprintf(stderr, "[ds41-prof]   %-18s %10.3f ms  %5.1f%%\n", names[s], double(c) * ms_per_cyc / double(a.n),
+                     100.0 * double(c) / double(a.dev_cycles));
+    }
+    if (a.lane_records) {
+        std::fprintf(stderr, "[ds41-prof]   lane (host): %.2f records, %.2f experts, %.3f ms (read %.3f, compute %.3f, write %.3f) a token\n",
+                     double(a.lane_records) / double(a.n), double(a.lane_experts) / double(a.n), a.lane_ms / double(a.n),
+                     a.lane_read_ms / double(a.n), a.lane_compute_ms / double(a.n), a.lane_write_ms / double(a.n));
+    }
+}
 } // namespace ds41run_host
 
 int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
     ds41host::Options o;
     std::string prompts, out, dump_out;
     uint32_t max_new = 96u, dump_pos = 0xFFFFFFFFu;
-    bool prefill = false;
+    bool prefill = false, profile = false;
     uint32_t prefill_min = 1u;
+    std::string profile_out;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         const bool hv = i + 1 < argc;
@@ -45,6 +101,8 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         else if (a == "--prefill-min" && hv) prefill_min = uint32_t(std::stoul(argv[++i]));
         else if (a == "--dump-pos" && hv) dump_pos = uint32_t(std::stoul(argv[++i]));
         else if (a == "--dump-out" && hv) dump_out = argv[++i];
+        else if (a == "--profile") profile = true;
+        else if (a == "--profile-out" && hv) profile_out = argv[++i];
         else if (a == "--device") {}
         else {
             std::fprintf(stderr, "ds41-run: unknown argument %s\n", a.c_str());
@@ -72,8 +130,10 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
     eng.open(backend, ds41run_host::brisc_ds41_bm_program, ds41run_host::brisc_ds41_bm_program_size, o);
     std::fprintf(stderr, "[ds41-run] loaded in %.1f s, DRAM %u MB a chip used\n", eng.load_seconds(), eng.dram_used_mb());
     std::ofstream fo(out, std::ios::app);
+    eng.set_profile(profile);
     for (size_t it = 0; it < items.size(); ++it) {
         const auto &[name, prompt] = items[it];
+        eng.reset_profile();
         std::vector<int32_t> hist = prompt;
         std::vector<int32_t> gen;
         double ms_sum = 0.0, lane_sum = 0.0;
@@ -136,6 +196,31 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         fo.flush();
         std::fprintf(stderr, "[ds41-run] %s: %zu prompt + %zu new tokens, eos %d, %.1f ms a token (lane %.1f)\n", name.c_str(),
                      prompt.size(), gen.size(), int(eos), n_ms ? ms_sum / n_ms : 0.0, n_ms ? lane_sum / n_ms : 0.0);
+        if (profile) {
+            using namespace ds41run_host;
+            const auto &pr = eng.profile();
+            prof_print((name + " prefill").c_str(), pr.pf, kPfStage, DS41_PP_N, 2.0);
+            for (uint32_t b = 0; b < ds41host::Profile::kBuckets; ++b) {
+                const std::string w = name + " decode, positions from " + std::to_string(ds41host::Profile::kBucketLo[b]);
+                prof_print(w.c_str(), pr.dec[b], kDecStage, DS41_PD_N, 1.0);
+            }
+            if (!profile_out.empty()) {
+                std::ofstream fp(profile_out, std::ios::app);
+                fp << "{\"name\": \"" << name << "\", \"n_prompt\": " << prompt.size() << ", \"n_gen\": " << gen.size()
+                   << ", \"prefill_s\": " << prefill_s << ", \"dec_stages\": [";
+                for (uint32_t s2 = 0; s2 < DS41_PD_N; ++s2) fp << (s2 ? "," : "") << "\"" << kDecStage[s2] << "\"";
+                fp << "], \"pf_stages\": [";
+                for (uint32_t s2 = 0; s2 < DS41_PP_N; ++s2) fp << (s2 ? "," : "") << "\"" << kPfStage[s2] << "\"";
+                fp << "], \"helper_bins\": [";
+                for (uint32_t s2 = 0; s2 < DS41_PH_N; ++s2) fp << (s2 ? "," : "") << "\"" << kHelperBin[s2] << "\"";
+                fp << "], \"rows\": " << TT_DS41_PROF_ROWS << ", \"stages\": " << TT_DS41_PROF_STAGES << ", \"hbins_per_helper\": "
+                   << TT_DS41_PROF_HBINS << ", \"prefill\": " << prof_json(pr.pf) << ", \"decode\": [";
+                for (uint32_t b = 0; b < ds41host::Profile::kBuckets; ++b) {
+                    fp << (b ? "," : "") << "{\"from\": " << ds41host::Profile::kBucketLo[b] << ", \"acc\": " << prof_json(pr.dec[b]) << "}";
+                }
+                fp << "]}\n";
+            }
+        }
     }
     return 0;
 }

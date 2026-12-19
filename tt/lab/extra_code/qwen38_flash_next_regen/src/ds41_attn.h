@@ -389,6 +389,7 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
     } else {
         wait_round(seq);
     }
+    ds41_prof(DS41_PD_A1);
 
     // 2: root: q_norm, the window latent, the compressor, the indexer's head weights, the selection when n <= 512.
     ++g_round;
@@ -457,6 +458,7 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
     } else {
         wait_round(seq);
     }
+    ds41_prof(DS41_PD_A2);
 
     // 3: wq_b (local heads): q [16][512] FP32 in SUB_BUF everywhere.
     ++g_round;
@@ -474,6 +476,7 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
     } else {
         wait_round(seq);
     }
+    ds41_prof(DS41_PD_A3);
 
     // 3b: the indexer when n > 512: its q gathered; each chip's quarter of rows scored in 16-row blocks; each root's top-512;
     //     the lists gathered and merged.
@@ -490,6 +493,7 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
         } else {
             wait_round(seq);
         }
+        ds41_prof(DS41_PD_A3B_Q);
         // D4a-1: quarters on 128-row multiples; the scores to DRAM; the root's radix top-512 (no row cap); layer 20's candidate blocks
         const uint32_t r0 = ds41_quarter_lo(n_cmp, c), r1 = ds41_quarter_lo(n_cmp, c + 1u);
         const uint32_t nblk = (r1 - r0 + 15u) / 16u;
@@ -537,15 +541,18 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
             wait_round(seq);
         } else if (root) {
             round_collect(g_cfg.num_helpers, seq);
+            ds41_prof(DS41_PD_A3B_SCORE);
             if (cand_src) {
                 ds41_root_cand_blocks(a, n_cmp);
             }
+            ds41_prof(DS41_PD_A3B_CAND);
             auto *pairs = (Ds41ScoreRow *)TT_DS41_L1_ATT_PAIRS_AG_ADDR + c * TT_DS41_INDEX_TOPK;   // this chip's slot of the gather
             auto load = [&](uint32_t i0, uint32_t cnt, float *buf) { ds41_root_load_vals(a.score_dram, i0, cnt, buf); };
             const uint32_t m = ds41_root_radix_topk(r1 - r0, TT_DS41_INDEX_TOPK, 0xFFFFFFFFu, load, pairs);
             for (uint32_t i = 0u; i < TT_DS41_INDEX_TOPK; ++i) {
                 pairs[i] = (i < m) ? Ds41ScoreRow{pairs[i].score, r0 + pairs[i].row} : Ds41ScoreRow{TT_DS41_ATTN_NEG_INF, 0xFFFFFFFFu};
             }
+            ds41_prof(DS41_PD_A3B_RADIX);
             round_release(seq);
         } else {
             wait_round(seq);
@@ -555,7 +562,9 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
         if (root) {
             bm_ring_ag_prime(TT_DS41_L1_ATT_PAIRS_AG_ADDR, 4096u);
             bm_ag_and_mcast_root(TT_DS41_L1_ATT_PAIRS_AG_ADDR, 4096u);
+            ds41_prof(DS41_PD_A3B_AG);
             ds41_attn_select_root(n_cmp, true);
+            ds41_prof(DS41_PD_A3B_MERGE);
             round_release(seq);
         } else {
             wait_round(seq);
@@ -609,6 +618,7 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
     } else {
         wait_round(seq);
     }
+    ds41_prof(DS41_PD_A4);
 
     // 5: merger of each head (part 0): its 7 partials + the sink -> BF16 [512] into the root's X_ACT at head * 1 KB.
     ++g_round;
@@ -641,6 +651,7 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
     } else {
         wait_round(seq);
     }
+    ds41_prof(DS41_PD_A5);
 
     // 6: wo_a (2 local groups of 8 heads), gathered -> [chip][128][16] FP32.
     ++g_round;
@@ -657,6 +668,7 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
     } else {
         wait_round(seq);
     }
+    ds41_prof(DS41_PD_A6);
 
     // 7 + 8: every helper turns the gathered 8,192 FP32 into BF16 X_ACT itself, then wo_b, gathered -> y [chip][80][16].
     ++g_round;
@@ -678,4 +690,5 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
     } else {
         wait_round(seq);
     }
+    ds41_prof(DS41_PD_A78);
 }

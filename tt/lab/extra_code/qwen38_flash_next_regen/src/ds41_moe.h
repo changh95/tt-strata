@@ -60,6 +60,7 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
         wait_round(seq);
     } else if (root) {
         round_collect(g_cfg.num_helpers, seq);
+        ds41_prof(DS41_PD_M1);
         // M2: the routing and the picks' slots
         auto &pk = *(Ds41MoePicks *)(TT_DS41_L1_MOE_PICKS_ADDR + 128u);   // the root's source copy
         ds41_route((const float *)TT_BM_L1_SUB_BUF_ADDR, bias, pk.ids, pk.wts);
@@ -94,6 +95,7 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
             noc_write_async(g_cfg.dram_coord[0], lane_rec, TT_DS41_L1_ROOT_VEC_ADDR + 1024u, 64u, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
         }
+        ds41_prof(DS41_PD_M2);
         round_release(seq);
     } else {
         wait_round(seq);
@@ -129,6 +131,7 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
     } else {
         wait_round(seq);
     }
+    ds41_prof(DS41_PD_M3);
 
     // M4: root: SwiGLU of the 6 picks (x weight; a MISS gives zeros) and the shared expert -> BF16 [7][576] (8 KB a chip), gathered.
     ++g_round;
@@ -152,8 +155,10 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
                 h[p * TT_DS41_INTER_CHIP + i] = q38_f32_to_bf16(v);
             }
         }
+        ds41_prof(DS41_PD_M4_SWIGLU);
         bm_ring_ag_prime(TT_DS41_L1_MOE_H_AG_ADDR, 8192u);
         bm_ag_and_mcast_root(TT_DS41_L1_MOE_H_AG_ADDR, 8192u);
+        ds41_prof(DS41_PD_M4_AG);
         round_release(seq);
     } else {
         wait_round(seq);
@@ -212,11 +217,13 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
     } else if (root) {
         bm_ring_ag_prime(TT_BM_L1_SUB_BUF_ADDR, kDn * 64u);
         round_collect(g_cfg.num_helpers, seq);
+        ds41_prof(DS41_PD_M5);
         if (lane_rec != 0u && pk.n_miss != 0u) {
             while (*(volatile uint32_t *)TT_DS41_L1_LANE_SEQ_ADDR != lane_tag) {
                 FENCE();
             }
             FENCE();
+            ds41_prof(DS41_PD_M5_LANE);
             float *y = (float *)(TT_BM_L1_SUB_BUF_ADDR + c * kDn * 64u);
             const float *p3 = (const float *)TT_DS41_L1_LANE_P3_ADDR;
             for (uint32_t i = 0u; i < TT_DS41_DIM_CHIP; ++i) {
@@ -224,6 +231,7 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
             }
         }
         bm_ag_and_mcast_root(TT_BM_L1_SUB_BUF_ADDR, kDn * 64u);
+        ds41_prof(DS41_PD_M5_AG);
         round_release(seq);
     } else {
         wait_round(seq);

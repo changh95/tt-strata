@@ -79,6 +79,7 @@ namespace ds41bm {
 
 using namespace q38bm;
 
+#include "ds41_prof.h"
 #include "ds41_mhc.h"
 #include "ds41_attn.h"
 #include "ds41_moe.h"
@@ -173,6 +174,56 @@ using namespace q38bm;
     if (g_cfg.core_idx == 0u) {
         st.total_cycles = wall_clock_lo() - t0;
     }
+}
+#endif
+
+#if defined(TT_DS41_TEST)
+// D5-0: a scalar dot product with C independent chains (C outputs sharing one operand vector, as C keys against one query), built
+// like the ops (-O2, -ffp-contract=off): its cycles per multiply-add say what interleaving outputs could gain (D5-3).
+template <uint32_t C> [[gnu::noinline]] static void ds41_ilp_dot(const float *a, const float *b, uint32_t n, volatile float *out) {
+    float acc[C];
+    for (uint32_t c = 0u; c < C; ++c) {
+        acc[c] = 0.0f;
+    }
+    for (uint32_t i = 0u; i < n; ++i) {
+        const float x = a[i];
+        for (uint32_t c = 0u; c < C; ++c) {
+            acc[c] = acc[c] + x * b[c * n + i];
+        }
+    }
+    for (uint32_t c = 0u; c < C; ++c) {
+        out[c] = acc[c];
+    }
+}
+
+// Root only: arg0 the repeats (default 16) of an n = 1,024 dot with 1, 2, 4, 8 chains -> stage_cycles[0..3]; total_cycles the
+// multiply-adds a chain did (repeats x n). The operands sit in the root's selection scratch (36 KB of its 64 KB).
+[[gnu::noinline, gnu::optimize("Os")]] static void run_ds41_ilp_test(const BmCmd &cmd, volatile BmStatus &st) {
+    if (g_cfg.core_idx != 0u) {
+        return;
+    }
+    constexpr uint32_t n = 1024u;
+    float *a = (float *)TT_DS41_L1_ROOT_SCORES_ADDR;
+    const float *b = a + n;
+    for (uint32_t i = 0u; i < 9u * n; ++i) {
+        a[i] = float((i * 37u) % 101u) * 0.01f - 0.5f;
+    }
+    volatile float *out = (volatile float *)(TT_DS41_L1_ROOT_SCORES_ADDR + 0xA000u);
+    const uint32_t reps = cmd.arg0 ? cmd.arg0 : 16u;
+    uint32_t t = wall_clock_lo();
+    for (uint32_t r = 0u; r < reps; ++r) ds41_ilp_dot<1u>(a, b, n, out);
+    st.stage_cycles[0] = wall_clock_lo() - t;
+    t = wall_clock_lo();
+    for (uint32_t r = 0u; r < reps; ++r) ds41_ilp_dot<2u>(a, b, n, out);
+    st.stage_cycles[1] = wall_clock_lo() - t;
+    t = wall_clock_lo();
+    for (uint32_t r = 0u; r < reps; ++r) ds41_ilp_dot<4u>(a, b, n, out);
+    st.stage_cycles[2] = wall_clock_lo() - t;
+    t = wall_clock_lo();
+    for (uint32_t r = 0u; r < reps; ++r) ds41_ilp_dot<8u>(a, b, n, out);
+    st.stage_cycles[3] = wall_clock_lo() - t;
+    st.total_cycles = reps * n;
+    st.top1_logit[0] = out[0];
 }
 #endif
 
@@ -447,6 +498,9 @@ using namespace q38bm;
             st.stage_cycles[i] = 0u;
         }
     }
+    // D5-0: the profile (never with the trace: both use the trace ring's L1)
+    ds41_prof_begin((cmd.flags & TT_DS41_CMD_PROF) != 0u && !g_trace_on &&
+                    (cmd.op == TT_DS41_OP_FORWARD || cmd.op == TT_DS41_OP_FORWARD_PF));
     if (cmd.op == TT_DS41_OP_FORWARD) {
         ds41_forward(cmd, st);
     } else if (cmd.op == TT_DS41_OP_FORWARD_PF) {
@@ -497,7 +551,11 @@ using namespace q38bm;
     else if (cmd.op == TT_DS41_OP_PF_COLD_TEST) {
         run_ds41_pf_cold_test(cmd, st);
     }
+    else if (cmd.op == TT_DS41_OP_ILP_TEST) {
+        run_ds41_ilp_test(cmd, st);
+    }
 #endif
+    ds41_prof_end();
     if (g_trace_on) {
         bm_trace_flush();
     }

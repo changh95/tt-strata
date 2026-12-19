@@ -1203,15 +1203,20 @@ static inline uint32_t ds41_iq_block_bytes(uint32_t type) {          // ggml typ
     return type == 16u ? 66u : (type == 17u ? 74u : 56u);
 }
 
+// D5-0: the helper bin the strips' PCIe pulls go to (B2 or D2; the decode goes to the next bin)
+inline uint32_t g_ds41_cold_pbin = DS41_PH_B2_PULL;
+
 // One strip (16 rows of k values; row r's codes at src + r * row bytes in the arena) -> BF16 strip at stage (tensix rows, K = k).
 [[maybe_unused, gnu::noinline]] static void ds41_pf_iq_strip(uint64_t src, uint32_t type, uint32_t k, uint32_t stage) {
     const uint32_t bb = ds41_iq_block_bytes(type), nb = k / 256u, rb = nb * bb;
+    uint64_t tp = ds41_hprof_t();
     // PCIe reads from a source that is not 64-byte aligned gave wrong data (queue344: strips of 9,504 / 10,656 B, every other one at
     // 32 mod 64): read from the 64-byte boundary below and decode from the offset
     const uint64_t a0 = src & ~63ull;
     const uint32_t off = uint32_t(src - a0);
     noc_read_pcie_async(a0, TT_DS41_L1_PF_IQCODE_ADDR, (off + 16u * rb + 63u) & ~63u, ID_SYNC);
     noc_wait_id(NOC0_BASE, ID_SYNC);
+    tp = ds41_hprof_add(g_ds41_cold_pbin, tp);
     const uint32_t codes = TT_DS41_L1_PF_IQCODE_ADDR + off;
     const Ds41IqTables t{(const uint32_t *)TT_DS41_L1_PF_IQTAB_ADDR, (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 2048u),
                          (const uint32_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 6144u), (const uint8_t *)(TT_DS41_L1_PF_IQTAB_ADDR + 23552u),
@@ -1233,6 +1238,7 @@ static inline uint32_t ds41_iq_block_bytes(uint32_t type) {          // ggml typ
             }
         }
     }
+    ds41_hprof_add(g_ds41_cold_pbin + 1u, tp);
 }
 
 // Helpers: the codebooks from DRAM (channel 0) into L1.
@@ -1380,7 +1386,10 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
     const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
     if (helper) {
         ds41_pf_iq_load_tables(p.iq_tab_dram);
+        const uint64_t tl = ds41_hprof_t();
         ds41_pf_cold_list(p);
+        ds41_hprof_add(DS41_PH_LIST, tl);
+        g_ds41_cold_pbin = DS41_PH_B2_PULL;
         const uint32_t *cnt = (const uint32_t *)TT_DS41_L1_PF_CCNT_ADDR, *first = cnt + TT_DS41_EXPERTS;
         const uint32_t *ent = (const uint32_t *)TT_DS41_L1_PF_CENT_ADDR, *tab = (const uint32_t *)TT_DS41_L1_PF_CTAB_ADDR;
         const uint64_t arena = (uint64_t(p.arena_hi) << 32) | p.arena_lo;
@@ -1400,6 +1409,8 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
             for (uint32_t j0 = 0u; j0 < cnt[e]; j0 += 32u) {
                 if ((turn++ % nh) != h) continue;
                 ds41_pf_mark(0xD8000u | e);
+                ds41_hprof_count(DS41_PH_B2_TASKS);
+                uint64_t tp = ds41_hprof_t();
                 const uint32_t np = (cnt[e] - j0 < 32u) ? (cnt[e] - j0) : 32u;
                 // zero the row groups in use ([group of 8][KT][8][16] BF16: KT * 64 words a group; queue347: zeroing np groups instead
                 // ran past CXL into the entry lists / offset table and beyond, and the run hung at the first expert with 8+ picks)
@@ -1416,9 +1427,11 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
                         for (uint32_t w = 0u; w < 8u; ++w) dst[w] = src[w];
                     }
                 }
+                ds41_hprof_add(DS41_PH_B2_XLOAD, tp);
                 for (uint32_t s = 0u; s < TT_DS41_MOE_GU_STRIPS; ++s) {  // gate strips 0..35, then up 36..71
                     const uint64_t src = base + (s < 36u ? uint64_t(s) * 16u * r13 : uint64_t(TT_DS41_INTER_CHIP) * r13 + uint64_t(s - 36u) * 16u * r13);
                     ds41_pf_iq_strip(src, gu_t, K, TT_DS41_L1_W_STAGE_ADDR);
+                    const uint64_t tf = ds41_hprof_t();
                     wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
                     mvmul_setup(TT_Q38_WFMT_BF16, KT, TT_DS41_L1_PF_CXL_ADDR, true, false);
                     mvmul_strip_groups<true>(TT_DS41_L1_W_STAGE_ADDR, TT_DS41_L1_PF_CXL_ADDR, KT * 256u, TT_DS41_L1_GEN_SCRATCH_ADDR, 512u, KT,
@@ -1427,7 +1440,9 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
                     for (uint32_t j = 0u; j < np; ++j) {
                         for (uint32_t l = 0u; l < 16u; ++l) gacc[(j * 72u + s) * 16u + l] = o[j * 16u + l];
                     }
+                    ds41_hprof_add(DS41_PH_B2_FPU, tf);
                 }
+                tp = ds41_hprof_t();
                 for (uint32_t j = 0u; j < np; ++j) {                     // SwiGLU x weight -> the pick's h slot
                     const uint32_t en = ent[first[e] + j0 + j], t = en >> 3, q = en & 7u;
                     noc_read_async(g_cfg.dram_coord[0], p.pick_dram + t * 128u, TT_DS41_L1_PF_CPKB_ADDR, 128u, ID_SYNC);
@@ -1441,6 +1456,7 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
                                     TT_DS41_L1_PF_CHB_ADDR, TT_DS41_INTER_CHIP * 2u, ID_SYNC);
                     noc_wait_id(NOC0_BASE, ID_SYNC);
                 }
+                ds41_hprof_add(DS41_PH_B2_TAIL, tp);
             }
         }
     }
@@ -1463,12 +1479,15 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
         const uint16_t *tmp = (const uint16_t *)TT_DS41_L1_PF_CTMP_ADDR;
         float *yacc = (float *)TT_DS41_L1_PF_CYACC_ADDR;
         uint32_t turn = 0u;
+        g_ds41_cold_pbin = DS41_PH_D2_PULL;
         for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
             if (cnt[e] == 0u) continue;
             const uint64_t base = arena + uint64_t(tab[e]) * 64u + 2u * uint64_t(IC) * r13;
             for (uint32_t j0 = 0u; j0 < cnt[e]; j0 += 32u) {              // one task a (expert, batch), as B2
                 if ((turn++ % nh) != h) continue;
                 ds41_pf_mark(0xE8000u | e);
+                ds41_hprof_count(DS41_PH_D2_TASKS);
+                uint64_t tp = ds41_hprof_t();
                 const uint32_t np = (cnt[e] - j0 < 32u) ? (cnt[e] - j0) : 32u;
                 // zero the row groups in use ([group of 8][KT][8][16] BF16: KT * 64 words a group; queue347: zeroing np groups instead
                 // ran past CXL into the entry lists / offset table and beyond, and the run hung at the first expert with 8+ picks)
@@ -1488,8 +1507,10 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
                         for (uint32_t w = 0u; w < 8u; ++w) dst[w] = src[w];
                     }
                 }
+                ds41_hprof_add(DS41_PH_D2_XLOAD, tp);
                 for (uint32_t s = 0u; s < TT_DS41_MOE_DN_STRIPS; ++s) {
                     ds41_pf_iq_strip(base + uint64_t(s) * 16u * r2, dn_t, K, TT_DS41_L1_W_STAGE_ADDR);
+                    const uint64_t tf = ds41_hprof_t();
                     wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
                     mvmul_setup(TT_Q38_WFMT_BF16, KT, TT_DS41_L1_PF_CXL_ADDR, true, false);
                     mvmul_strip_groups<true>(TT_DS41_L1_W_STAGE_ADDR, TT_DS41_L1_PF_CXL_ADDR, KT * 256u, TT_DS41_L1_GEN_SCRATCH_ADDR, 512u, KT,
@@ -1498,7 +1519,9 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
                     for (uint32_t j = 0u; j < np; ++j) {
                         for (uint32_t l = 0u; l < 16u; ++l) yacc[(j * 80u + s) * 16u + l] = o[j * 16u + l];
                     }
+                    ds41_hprof_add(DS41_PH_D2_FPU, tf);
                 }
+                tp = ds41_hprof_t();
                 for (uint32_t j = 0u; j < np; ++j) {
                     const uint32_t en = ent[first[e] + j0 + j], t = en >> 3, q = en & 7u;
                     noc_write_async(g_cfg.dram_coord[t & 7u], p.yc_dram + ((t >> 3) * 6u + q) * 5120u, TT_DS41_L1_PF_CYACC_ADDR + j * 5120u, 5120u,
@@ -1506,6 +1529,7 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
                     if ((j & 15u) == 15u) noc_wait_id(NOC0_BASE, ID_SYNC);
                 }
                 noc_wait_id(NOC0_BASE, ID_SYNC);
+                ds41_hprof_add(DS41_PH_D2_TAIL, tp);
             }
         }
     }
@@ -1522,6 +1546,7 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
     // A: the router and the shared expert's w1 / w3 over the chunk
     ds41_pf_mm(Ds41PfMm{m.rtr_dram, TT_DS41_DIM, kRtr, TT_Q38_WFMT_BF16, m.rtr_sb, p.xn_dram, p.n, p.r_dram, 0u});
     ds41_pf_mm(Ds41PfMm{m.shgu_dram, TT_DS41_DIM, kShGu, TT_Q38_WFMT_BFP8, m.shgu_sb, p.xn_dram, p.n, p.r_dram, kRtr});
+    ds41_prof(DS41_PP_MOE_A);
     ds41_pf_mark(0xD0000u);
     // B: per token: routing, the resident picks' w1 / w3, SwiGLU -> this chip's h shard
     if (helper) {
@@ -1607,11 +1632,13 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
         }
     }
     ds41_pf_round(helper, nh);
+    ds41_prof(DS41_PP_MOE_B);
     // B2 (cold experts): w1 / w3 of each cold expert the chunk picks, decoded from the arena once and applied to its (token, pick)s
     if (cold) {
         ds41_pf_cold_gu(m, p, sh_h);
         ds41_pf_mark(0xD4000u | (p.layer << 4));
     }
+    ds41_prof(DS41_PP_MOE_B2);
     // C: the h shards gathered
     ++g_round;
     if (g_cfg.core_idx == 0u) {
@@ -1620,11 +1647,13 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
     } else {
         wait_round(g_round);
     }
+    ds41_prof(DS41_PP_MOE_C);
     ds41_pf_mark(0xE0000u);
     // D2 (cold experts): w2 of each cold expert on its (token, pick)s' gathered h -> yc
     if (cold) {
         ds41_pf_cold_dn(m, p, sh_h);
     }
+    ds41_prof(DS41_PP_MOE_D2);
     // D: per token, down: strip s = sum over the resident picks (ascending id), then the shared expert, then the cold picks
     if (helper) {
         uint16_t *x = (uint16_t *)TT_DS41_L1_PF_MROW_ADDR;                 // [7][2304] BF16
@@ -1704,6 +1733,7 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
         }
     }
     ds41_pf_round(helper, nh);
+    ds41_prof(DS41_PP_MOE_D);
     // E: y gathered
     ++g_round;
     if (g_cfg.core_idx == 0u) {
@@ -1712,6 +1742,7 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
     } else {
         wait_round(g_round);
     }
+    ds41_prof(DS41_PP_MOE_E);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1896,10 +1927,12 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
     const uint32_t m_pad = (f.n + TT_DS41_PF_PASS - 1u) & ~(TT_DS41_PF_PASS - 1u);
     ds41_pf_mark(0xF0000u);
     ds41_pf_init_state(f);
+    ds41_prof(DS41_PP_START);
     const Ds41PfAttn pa{f.p0, f.n, f.xn_dram, f.att_ag_dram, f.xq_dram, f.lat_dram, f.ixw_dram, g.rope_plain_dram, g.rope_yarn_dram,
                         f.qy_dram, f.woa_x_dram, f.oa_ag_dram, f.wob_x_dram, f.att_y_dram, f.sel_dram, {0u}};
     for (uint32_t l = 0u; l < g.n_layers; ++l) {
         const Ds41LayerDesc ld = ds41_ldesc(l);
+        ds41_prof_row(l);
         ds41_pf_mark(0xF1000u | (l << 4));
         for (uint32_t k = 0u; k < 2u; ++k) {
             if (l == g.engram_layer[k]) {
@@ -1907,6 +1940,7 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
                 const Ds41TailDesc ed = *(const Ds41TailDesc *)TT_DS41_L1_ATT_MISC_ADDR;
                 ds41_pf_mark(0xF1001u | (l << 4));
                 ds41_pf_engram(ed, Ds41PfEngram{f.n, f.engram_x_dram[k], f.eng_ag_dram, f.gate_dram, f.h_dram});
+                ds41_prof(DS41_PP_ENGRAM);
             }
         }
         // attention
@@ -1914,6 +1948,7 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
                      f.att_y_dram, g.eps, g.hc_eps, g.hc_iters, 10u * m_pad * 64u, m_pad};
         ds41_pf_mark(0xF1002u | (l << 4));
         ds41_pf_mhc_pre(mh);
+        ds41_prof(DS41_PP_MHC_PRE_A);
         ds41_pf_mark(0xF1003u | (l << 4));
         ++g_round;
         if (root) {                                                      // the layer's attention misc, eps patched
@@ -1928,13 +1963,19 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
         }
         {
             const Ds41AttnDesc ad = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+            ds41_prof(DS41_PP_ATT_MISC);
             ds41_pf_attn_kv(ad, pa);
+            ds41_prof(DS41_PP_ATT_KV);
             ds41_pf_attn_sel(ad, pa);
+            ds41_prof(DS41_PP_ATT_SEL);
             ds41_pf_attn_core(ad, pa, Ds41PfAttnCore{f.qy_dram, f.woa_x_dram});
+            ds41_prof(DS41_PP_ATT_CORE);
             ds41_pf_attn_out(ad, pa, Ds41PfAttnOut{f.woa_x_dram, f.oa_ag_dram, f.wob_x_dram, f.att_y_dram});
+            ds41_prof(DS41_PP_ATT_OUT);
         }
         ds41_pf_mark(0xF1004u | (l << 4));
         ds41_pf_mhc_post(mh);
+        ds41_prof(DS41_PP_MHC_POST_A);
         // MoE
         mh.fn_dram = ld.fn_ffn_dram;
         mh.w_dram = ld.ffn_norm_dram;
@@ -1942,8 +1983,10 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
         mh.y_dram = f.moe_y_dram;
         ds41_pf_mark(0xF1005u | (l << 4));
         ds41_pf_mhc_pre(mh);
+        ds41_prof(DS41_PP_MHC_PRE_F);
         ds41_pf_mark(0xF1006u | (l << 4));
         ds41_root_load_mcast(ld.moe_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 4096u);
+        ds41_prof(DS41_PP_MOE_MISC);
         {
             const Ds41MoeDesc md = *(const Ds41MoeDesc *)TT_DS41_L1_ATT_MISC_ADDR;
             ds41_pf_moe(md, (const float *)TT_DS41_L1_ATT_MISC_ADDR + TT_DS41_MOE_MISC_BIAS,
@@ -1952,10 +1995,13 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
         }
         ds41_pf_mark(0xF1007u | (l << 4));
         ds41_pf_mhc_post(mh);
+        ds41_prof(DS41_PP_MHC_POST_F);
         if (f.dump_dram != 0u) {
             ds41_pf_dump_state(f, f.dump_t, f.dump_dram + l * TT_DS41_HC * TT_DS41_DIM * 4u);
+            ds41_prof(DS41_PP_DUMP);
         }
     }
+    ds41_prof_row(TT_DS41_PROF_OUTSIDE);
     if (root) {
         st.total_cycles = wall_clock_lo() - t0;
     }

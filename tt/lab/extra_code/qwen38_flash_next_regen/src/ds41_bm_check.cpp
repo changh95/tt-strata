@@ -75,6 +75,30 @@ bool check_ping(q38bm_rt::Qwen38BmRuntime &rt) {
     return ok;
 }
 
+// D5-0: cycles per multiply-add of a scalar dot product with 1, 2, 4, 8 independent chains (the root of every chip; a measurement,
+// it fails only when a chip reports nothing).
+bool check_ilp(q38bm_rt::Qwen38BmRuntime &rt) {
+    BmCmd cmd{};
+    cmd.op = TT_DS41_OP_ILP_TEST;
+    cmd.arg0 = 64u;
+    std::vector<BmStatus> st;
+    rt.run_cmd(cmd, st, 30.0);
+    bool ok = true;
+    for (size_t c = 0; c < rt.num_chips(); ++c) {
+        const double fma = double(st[c].total_cycles);
+        ok = ok && fma > 0.0 && st[c].stage_cycles[0] != 0u;
+        static const uint32_t kChains[4] = {1u, 2u, 4u, 8u};
+        std::printf("  [ds41-ilp] chip %zu: cycles a multiply-add with", c);
+        for (uint32_t k = 0; k < 4u; ++k) {
+            std::printf(" %u chain%s %.2f%s", kChains[k], kChains[k] == 1u ? "" : "s",
+                        fma > 0.0 ? double(st[c].stage_cycles[k]) / (fma * kChains[k]) : 0.0, k + 1u < 4u ? "," : "");
+        }
+        std::printf("\n");
+    }
+    std::printf("  [ds41-ilp] %s (%u multiply-adds a chain, n 1,024)\n", ok ? "PASS" : "FAIL", st.empty() ? 0u : st[0].total_cycles);
+    return ok;
+}
+
 struct MatCase {
     const char *name;
     uint32_t rows;
@@ -2435,6 +2459,9 @@ bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t n
     if (want("tail")) {
         ok &= check_engram(rt);
         ok &= check_head(rt);
+    }
+    if (filt == "ilp") {                                                  // D5-0: a measurement, only when asked
+        ok &= check_ilp(rt);
     }
     std::printf("ds41-bm-check (%zu chip, %s): %s\n", num_chips, is_sil ? "silicon" : "sim", ok ? "PASS" : "FAIL");
     return ok;

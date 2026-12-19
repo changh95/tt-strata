@@ -116,3 +116,101 @@ static_assert(TT_DS41_L1_MHC_PSRC_ADDR + 128u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000
 static_assert(TT_DS41_L1_W_STAGE_ADDR + 2u * TT_DS41_W_SLOT_STRIDE == TT_DS41_L1_SCRATCH_ADDR);
 static_assert(TT_DS41_L1_SCRATCH_ADDR + 0x50000u <= TT_DS41_L1_SCRATCH_END);
 static_assert(8192u * 17u <= TT_DS41_W_SLOT_STRIDE && 5120u * 32u <= TT_DS41_W_SLOT_STRIDE);   // wo_b BFP8, router BF16
+
+// D5-0: the profile (docs/tt/deepseek-lab.md "D5-0"). cmd.flags TT_DS41_CMD_PROF on TT_DS41_OP_FORWARD / FORWARD_PF: every core zeroes
+// its profile area at the command's start and the root adds the wall-clock cycles between its stage marks into (layer, stage) bins.
+// The area is the trace ring's L1 (TT_BM_L1_TRACE_ADDR, free in this image unless TT_BM_FLAG_TRACE is set, which the host never sets
+// with it). Root: a 64-byte header (u64 cycles at the command's start and end), then u64 bins [41][32] (rows 0..39 the layers, row 40
+// before / after them). Helpers: u64 bins [16] (the prefill's cold tasks). Off, the marks cost one branch.
+#define TT_DS41_CMD_PROF (1u << 16)
+#define TT_DS41_L1_PROF_ADDR TT_BM_L1_TRACE_ADDR
+#define TT_DS41_PROF_ROWS 41u
+#define TT_DS41_PROF_OUTSIDE 40u
+#define TT_DS41_PROF_STAGES 32u
+#define TT_DS41_PROF_BINS_OFF 64u
+#define TT_DS41_PROF_BYTES (TT_DS41_PROF_BINS_OFF + TT_DS41_PROF_ROWS * TT_DS41_PROF_STAGES * 8u)
+#define TT_DS41_PROF_HBINS 16u
+static_assert(TT_DS41_PROF_BYTES <= TT_BM_L1_TRACE_BYTES && TT_DS41_L1_SCRATCH_END <= TT_DS41_L1_PROF_ADDR);
+static_assert(TT_DS41_PROF_ROWS == TT_DS41_LAYERS + 1u);
+
+// Decode stages (TT_DS41_OP_FORWARD). A mark closes the interval since the root's previous mark.
+enum Ds41ProfDecode : uint32_t {
+    DS41_PD_START = 0,      // descriptors, RoPE rows, the embedding into the streams (row 40)
+    DS41_PD_ENGRAM,         // layers 1 and 14
+    DS41_PD_MHC_A,          // the previous sub-block's mHC post (owners), this one's owner load, misc and mHC pre
+    DS41_PD_ATT_MISC,       // the attention misc block (read, patched, multicast)
+    DS41_PD_A1,             // wq_a + wkv [+ compressor] [+ ix_proj], ETH gather
+    DS41_PD_A2,             // root: norms, RoPE, the window row, the compressor, the selection when n <= 512
+    DS41_PD_A3,             // wq_b
+    DS41_PD_A3B_Q,          // the indexer's q (ix_wq_b), ETH gather (scoring layers)
+    DS41_PD_A3B_SCORE,      // helpers score their quarter's rows into DRAM
+    DS41_PD_A3B_CAND,       // root: layer 20's candidate blocks (past 16,384 rows)
+    DS41_PD_A3B_RADIX,      // root: its quarter's radix top-512
+    DS41_PD_A3B_AG,         // the 4 lists all-gathered
+    DS41_PD_A3B_MERGE,      // root: the merge of the 4 x 512 pairs and the ascending rows, multicast
+    DS41_PD_A4,             // helpers: the online partials over window + selected rows
+    DS41_PD_A5,             // mergers: the 16 heads
+    DS41_PD_A6,             // wo_a, ETH gather
+    DS41_PD_A78,            // BF16 repack + wo_b, ETH gather
+    DS41_PD_MHC_F,          // the attention's mHC post, the MoE's owner load, misc and mHC pre
+    DS41_PD_MOE_MISC,       // the MoE misc block
+    DS41_PD_M1,             // router + shared w1 / w3 (helpers)
+    DS41_PD_M2,             // root: routing, slots, the lane record
+    DS41_PD_M3,             // the resident picks' w1 / w3
+    DS41_PD_M4_SWIGLU,      // root: SwiGLU of the picks and the shared expert
+    DS41_PD_M4_AG,          // h all-gathered
+    DS41_PD_M5,             // the down strips (helpers)
+    DS41_PD_M5_LANE,        // root: waiting for the CPU lane's partial
+    DS41_PD_M5_AG,          // the lane's slice added, y all-gathered
+    DS41_PD_DUMP,           // the state dump (TT_DS41_FWD_DUMP)
+    DS41_PD_HEAD,           // the final collapse, the head and the token (row 40)
+    DS41_PD_N
+};
+static_assert(DS41_PD_N <= TT_DS41_PROF_STAGES);
+
+// Prefill stages (TT_DS41_OP_FORWARD_PF), per chunk.
+enum Ds41ProfPrefill : uint32_t {
+    DS41_PP_START = 0,      // descriptors, the chunk's state init (row 40)
+    DS41_PP_ENGRAM,
+    DS41_PP_MHC_PRE_A,
+    DS41_PP_ATT_MISC,
+    DS41_PP_ATT_KV,         // wa (+ compressor, ix_proj) and the per-token KV step
+    DS41_PP_ATT_SEL,        // the indexer: scoring, top-512 per query, candidate blocks
+    DS41_PP_ATT_CORE,       // wq_b and the masked attention tasks
+    DS41_PP_ATT_OUT,        // wo_a, BF16 repack, wo_b
+    DS41_PP_MHC_POST_A,
+    DS41_PP_MHC_PRE_F,
+    DS41_PP_MOE_MISC,
+    DS41_PP_MOE_A,          // router + shared w1 / w3 over the chunk
+    DS41_PP_MOE_B,          // per token: routing, the resident picks' w1 / w3, SwiGLU
+    DS41_PP_MOE_B2,         // the cold experts' w1 / w3 (IQ strips from the pinned arena)
+    DS41_PP_MOE_C,          // h gathered
+    DS41_PP_MOE_D2,         // the cold experts' w2
+    DS41_PP_MOE_D,          // per token: the resident and shared down strips
+    DS41_PP_MOE_E,          // y gathered
+    DS41_PP_MHC_POST_F,
+    DS41_PP_DUMP,
+    DS41_PP_N
+};
+static_assert(DS41_PP_N <= TT_DS41_PROF_STAGES);
+
+// Helper bins (prefill, chip 0's helpers read by the host): the cold tasks. Cycles unless "count".
+enum Ds41ProfHelper : uint32_t {
+    DS41_PH_B2_TASKS = 0,   // count
+    DS41_PH_B2_XLOAD,       // the picks' token rows into the tile layout
+    DS41_PH_B2_PULL,        // the strips' IQ codes over PCIe (read + wait)
+    DS41_PH_B2_DECODE,      // IQ -> F32 -> BF16 strip
+    DS41_PH_B2_FPU,         // wait, setup, the strip matvec over the batch, its copy out
+    DS41_PH_B2_TAIL,        // pick records, SwiGLU, the h rows written
+    DS41_PH_D2_TASKS,
+    DS41_PH_D2_XLOAD,
+    DS41_PH_D2_PULL,
+    DS41_PH_D2_DECODE,
+    DS41_PH_D2_FPU,
+    DS41_PH_D2_TAIL,
+    DS41_PH_LIST,           // the per-expert (token, pick) lists
+    DS41_PH_N
+};
+static_assert(DS41_PH_N <= TT_DS41_PROF_HBINS);
+
+#define TT_DS41_OP_ILP_TEST 0x4Cu                     // D5-0 (test image): cycles per multiply-add with 1, 2, 4, 8 independent chains
