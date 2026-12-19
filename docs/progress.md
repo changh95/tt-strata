@@ -1394,3 +1394,5 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
 - Next: the owner picks the order of D4b (batched R = 4 decode for several users), D4c (prefix cache and tiers) and D5 (speed: the
   prefill is 24-28 tok/s, 128K takes hours; decode falls from 9.7 tok/s at 300 positions to 6.0 at 1.1K). DeepSeek moves to 1214
   when ISTA-DASLab publishes its GSQ-RCO pack.
+- **Owner (2026-12-19), after D4a:** D5 (speed) next, before D4b and D4c. It starts with a per-phase profile of decode and the
+  prefill, then the biggest levers first. The plan comes in plan mode.
