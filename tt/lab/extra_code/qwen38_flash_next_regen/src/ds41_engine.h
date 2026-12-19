@@ -77,6 +77,7 @@ class Engine {
         for (auto &a : arenas_) {
             if (a.pinned) rt_.session().unpin_host_ro(a);
         }
+        ds41_lane_pool_destroy(lane_pool_);
     }
 
     void open(TtFirmwareBackend backend, const uint8_t *fw, size_t fw_size, const Options &o) {
@@ -88,6 +89,7 @@ class Engine {
         ttq_ = std::make_unique<TtqFile>((o.weights_dir + "/ds41-bfp4e-bfp8d.ttq").c_str());
         open_pack();
         read_meta();
+        if (o.lane && !lane_pool_) lane_pool_ = ds41_lane_pool_create(o.lane_threads);   // D5-2: the lane's persistent threads
         const auto t0 = std::chrono::steady_clock::now();
         load();
         load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -897,23 +899,28 @@ class Engine {
         const auto &le = lane_[layer];
         const size_t row13 = size_t(le.g->shape[0]) / 256u * block_bytes(le.g->type);
         const size_t row2 = size_t(le.d->shape[0]) / 256u * block_bytes(le.d->type);
-        for (uint32_t j = 0; j < TT_DS41_TOP_K; ++j) {                   // the record's picks are in ascending id
+        // D5-2: the record's missed experts (its picks are in ascending id) in one call on the persistent pool, the same sums in the
+        // same order as one ds41_lane_expert call each
+        Ds41LaneExpert exs[TT_DS41_TOP_K];
+        float wts[TT_DS41_TOP_K];
+        const uint8_t *parts[TT_DS41_TOP_K][TT_DS41_CHIPS];
+        uint32_t nx = 0u;
+        for (uint32_t j = 0; j < TT_DS41_TOP_K; ++j) {
             const uint32_t e = hdr[3 + j];
             if (!(slots_[layer][e] & TT_DS41_SLOT_MISS)) continue;
-            float wt;
-            std::memcpy(&wt, &hdr[9 + j], 4);
+            std::memcpy(&wts[nx], &hdr[9 + j], 4);
             Ds41LaneExpert ex{reinterpret_cast<const uint8_t *>(le.g->data) + size_t(e) * TT_DS41_MOE_INTER * row13,
                               reinterpret_cast<const uint8_t *>(le.u->data) + size_t(e) * TT_DS41_MOE_INTER * row13,
                               reinterpret_cast<const uint8_t *>(le.d->data) + size_t(e) * TT_DS41_DIM * row2, le.g->type, le.d->type, nullptr};
-            const uint8_t *part[TT_DS41_CHIPS];
             if (!arenas_.empty()) {                                       // the cold arenas hold these rows: no second copy in RAM
                 const uint64_t o = uint64_t(cold_tab_.at(size_t(layer) * TT_DS41_EXPERTS + e)) * 64u;
-                for (size_t c = 0; c < TT_DS41_CHIPS; ++c) part[c] = arenas_[c].va + o;
-                ex.part = part;
+                for (size_t c = 0; c < TT_DS41_CHIPS; ++c) parts[nx][c] = arenas_[c].va + o;
+                ex.part = parts[nx];
             }
-            ds41_lane_expert(ex, x.data(), wt, clamp_.at(layer), y.data(), opt_.lane_threads);
-            ++lane_experts_;
+            exs[nx++] = ex;
         }
+        ds41_lane_layer(lane_pool_, exs, wts, nx, x.data(), clamp_.at(layer), y.data());
+        lane_experts_ += nx;
         const auto t2 = std::chrono::steady_clock::now();
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
             rt_.session().write_root_l1(c, TT_DS41_L1_LANE_P3_ADDR, y.data() + c * TT_DS41_DIM_CHIP, TT_DS41_DIM_CHIP * 4u);
@@ -965,6 +972,7 @@ class Engine {
     double lane_read_ms_ = 0.0, lane_compute_ms_ = 0.0, lane_write_ms_ = 0.0;
     bool prof_on_ = false;
     Profile prof_;
+    Ds41LanePool *lane_pool_ = nullptr;
     std::vector<PinnedHostArena> arenas_;
     int32_t cand_src_ = -1;
     uint32_t score_dram_ = 0u, cand_dram_ = 0u, cand_sh_ = 0u, cmask_dram_ = 0u, pf_cand_scr_ = 0u, pf_cand_q_ = 0u, pf_cmask_dram_ = 0u;

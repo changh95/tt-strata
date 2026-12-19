@@ -22,5 +22,17 @@ struct Ds41LaneExpert {
 // Q8_K for the IQ types), rows split over `threads` threads. swiglu is ds41_swiglu with clamp lim.
 void ds41_lane_expert(const Ds41LaneExpert &e, const float *x, float wt, float lim, float *y, uint32_t threads);
 
+// D5-2: a persistent pool for the lane: `threads` compute threads in all (the caller and threads - 1 workers, created once; a worker
+// spins briefly after a job, then sleeps).
+struct Ds41LanePool;
+Ds41LanePool *ds41_lane_pool_create(uint32_t threads);
+void ds41_lane_pool_destroy(Ds41LanePool *pool);
+
+// D5-2: one lane record at once: y[5120] += sum over the n experts, in the given order, of w2_e . (wt_e * swiglu(w1_e . x, w3_e . x)).
+// Bit for bit what n calls of ds41_lane_expert in that order give: the same vec_dot for every row, x and each hidden quantized the
+// same way, and y[r] takes the experts' terms in the same order. x is quantized once; the w1 / w3 rows of all n experts are one
+// parallel phase, the w2 rows (each summing its n terms in order) a second.
+void ds41_lane_layer(Ds41LanePool *pool, const Ds41LaneExpert *e, const float *wt, uint32_t n, const float *x, float lim, float *y);
+
 // D3-5b-5: the device's IQ codebooks (23,680 B, ds41_iqdec.h's layout), from ggml's tables (ds41_iqtab.cpp).
 void ds41_iq_tables_blob(uint8_t *out);

@@ -111,6 +111,12 @@ def rules(ctx):
         o_file = f'_out/{file.replace(".cpp", ".o")}'
         ctx.rule(o_file, f'src/{file}', cmd=['g++', *compile_opts, *lane_opts, '-MMD', '-c', f'src/{file}', '-o', o_file],
                  depfile=o_file.replace('.o', '.d'))
+    # tt-strata Q-D D5-2: the pooled DeepSeek lane against D3-4's one-call-an-expert path, bit for bit, and their times (host only)
+    ctx.rule('_out/ds41_lane_test.o', 'src/ds41_lane_test.cpp',
+             cmd=['g++', *compile_opts, *lane_opts, '-MMD', '-c', 'src/ds41_lane_test.cpp', '-o', '_out/ds41_lane_test.o'],
+             depfile='_out/ds41_lane_test.d')
+    ctx.rule('_out/test-ds41-lane', ['_out/ds41_lane_test.o', '_out/ds41_lane.o', *cpuk_libs],
+             cmd=['g++', *compile_opts, '_out/ds41_lane_test.o', '_out/ds41_lane.o', *cpuk_libs, '-o', '_out/test-ds41-lane', '-lpthread', '-lm'])
     lane_test_objects = ['_out/qwen38_cpu_lane_pool_test.o', '_out/qwen38_cpu_lane_pool.o']
     ctx.rule('_out/test-cpu-lane-pool', [*lane_test_objects, *cpuk_libs],
              cmd=['g++', *compile_opts, *lane_test_objects, *cpuk_libs, '-o', '_out/test-cpu-lane-pool', '-lpthread', '-lm'])
@@ -436,7 +442,7 @@ def rules(ctx):
         ctx.rule(inc, bin_f,
                  cmd=['/bin/sh', '-c', f"od -An -v -t x1 {bin_f} | sed 's/[0-9a-f][0-9a-f]/0x&,/g' > {inc}"])
 
-    ctx.rule(':build', ['_out/tt-lab', '_out/test-core', '_out/test-serve', '_out/test-cpu-lane-pool', '_out/kernels_sfpu.effects'])
+    ctx.rule(':build', ['_out/tt-lab', '_out/test-core', '_out/test-serve', '_out/test-cpu-lane-pool', '_out/test-ds41-lane', '_out/kernels_sfpu.effects'])
 
     ctx.rule('_out/core-test.stamp', '_out/test-core',
              cmd=['/bin/sh', '-c', '_out/test-core && touch _out/core-test.stamp'], allow_output=True)
