@@ -79,7 +79,10 @@
     1,500 us / 70K 1,505 us), dynamic resident trimming to **1,048,576 (1M)** context, **4.73 GB** ping-pong cold staging
     (replacing 81.6 GB permanent pin, 0.00 ms stall). All units PASS (0 diffs), `s13` 13/13, 32K `prof` 4/4 bit-identical vs 2A,
     **1M smoke PASS** (5,306 res experts in 31,287 MiB/chip, loaded 92.4 s, 0 AER). Decode 0-511 **49.4 ms (20.3 tok/s)**, 4K-32K
-    **54.4 ms (18.4 tok/s)**, **32K+ 59.0 ms (17.0 tok/s)**. Next: `queue365` 32K/128K/256K needles + Phase 3.
+    **54.4 ms (18.4 tok/s)**, **32K+ 59.0 ms (17.0 tok/s)**.
+  - **D5-v2 Phase 2 Needles PASS (2026-12-22, queue365, `qld9b-6b3bb4532/libstrata_lab.so`):** **3 / 3 PASS** (`needle-32k-50`
+    587.7 s / 14.35 tok/s; `needle-128k-50` **2,592.9 s = 43.2 min (10.26x vs D4a's 7.39 h)** / 13.24 tok/s; **`needle-256k-50`
+    (262,088 tok) 5,685.5 s = 94.8 min / 11.40 tok/s**), 0 AER, peak 79.3 C, 1,350 MHz median. **Phase 2 complete.** Next: Phase 3.
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".

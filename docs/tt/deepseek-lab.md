@@ -2070,3 +2070,18 @@ Gates (all PASS, 0 AER / 0 IOMMU, peak 73.4 C on chip 1, all chips 1,350 MHz med
 - **32K+ decode speedup (1,350 MHz)**: `a3b_radix` 4.96 → **3.56 ms** (filter layers 0.75 → 0.40 ms, O(1) to 1M), `a3b_score`
   2.95 → **2.03 ms** (1.45x); total **32K+ decode 61.84 → 58.96 ms/tok (17.0 tok/s)**, 0-511 **49.38 ms (20.3 tok/s)**,
   4K-32K **54.36 ms (18.4 tok/s)**; 32K prefill `att_sel` 1.26 → **1.08 s/chunk**, chunk **33.84 s** (`541.5 s` device).
+
+### D5-v2 Phase 2 Long-Context Needle Gate: 32K + 128K + 256K via serving `libstrata_lab.so` (queue365, 2026-12-22) — PASS
+
+Build: `qld9b-6b3bb4532/libstrata_lab.so` (`57f2a0b8fb45bdef42b6be7273ba9bdc`), driven through `strata-tt-engine` protocol
+(`tt/tools/ds41_needles.py`, `--context 131072` then `--context 262144` cold `< 50 C`).
+Evidence: `<data>/probes/p1/ql/d9c` (`gate.log`, `n32_128/report.json`, `n256/report.json`, `aer.txt`).
+
+| needle | tokens | passkey | answer | TTFT (prompt) | D4a TTFT | decode tok/s (2-step) | D4a decode |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: |
+| `needle-32k-50` | 32,768 | `95186` | `'95186'` (**ok**) | **587.7 s** (9.8 min) | 2,163 s (36.1 min) | **14.35 tok/s** | 5.49 tok/s |
+| `needle-128k-50` | 131,034 | `21528` | `'21528'` (**ok**) | **2,592.9 s** (43.2 min, **10.26x**) | 26,606 s (7.39 h) | **13.24 tok/s** (**3.85x**) | 3.44 tok/s |
+| `needle-256k-50` | 262,088 | `62608` | `'62608'` (**ok**) | **5,685.5 s** (94.8 min) | N/A (131K cap) | **11.40 tok/s** | N/A |
+
+- **3 / 3 PASS**, ready time `104.4 s` (128K) / `103.2 s` (256K), **0 AER / 0 IOMMU** across all 4 chips, peak **79.3 C** on chip 1,
+  all 4 chips held **1,350 MHz median** across the full 256K run (zero throttling). **Phase 2 complete.** Next: Phase 3.

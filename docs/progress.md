@@ -1449,3 +1449,10 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
     (20.3 tok/s)**, 4K-32K **54.36 ms (18.4 tok/s)**; 32K prefill `att_sel` 1.26 → 1.08 s/chunk (**33.84 s/chunk**).
   - Evidence: `<data>/probes/p1/ql/d9b`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 2 Wave 2B". Next: `queue365` 32K/128K/256K needle
     gate + Phase 3 (CPU lane / dynamic swaps / DSpark).
+- **Phase 2 Long-Context Needles PASS (queue365, `qld9b-6b3bb4532/libstrata_lab.so` via `strata-tt-engine`):**
+  - **3 / 3 PASS** (exact 5-digit passkey): `needle-32k-50` **587.7 s (9.8 min) / 14.35 tok/s** (vs D4a 2,163 s / 5.49 tok/s),
+    `needle-128k-50` **2,592.9 s (43.2 min, 10.26x vs D4a's 7.39 h!) / 13.24 tok/s (3.85x)**, **`needle-256k-50` (262,088 tok)
+    5,685.5 s (94.8 min) / 11.40 tok/s**.
+  - Ready `103-104 s`, **0 AER / 0 IOMMU**, peak 79.3 C, all 4 chips held **1,350 MHz median** across the full 256K run.
+  - Evidence: `<data>/probes/p1/ql/d9c`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 2 Long-Context Needle Gate". **Phase 2 complete.**
+    Next: Phase 3 (CPU lane / dynamic swaps / device decode speedups).
