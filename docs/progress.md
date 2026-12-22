@@ -1405,5 +1405,20 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
   the profile is 100% marked. D5-1's radix merge took decode at 1K-4K positions from 163.9 to 132.1 ms a token (7.6 tok/s) and
   at 4K-32K from 159.3 to 135.1 ms. Ranked decode stages: attention partials 49 ms (36%), the root's SwiGLU 22 ms (17%, fixed by
   the untested device MoE ea98ccf0), then MoE down, indexer, routing, mHC. Prefill: cold IQ decode is 59% of a 1K prompt,
-  attention core + indexer 62% of a 32K chunk. ILP: 2 chains give 1.56x, so D5-3's 3x estimate is cut to about 1.5x. Details:
+  attention core + indexer 62% of a 32K chunk.   ILP: 2 chains give 1.56x, so D5-3's 3x estimate is cut to about 1.5x. Details:
   `docs/tt/deepseek-lab.md` D5. The owner asked to stop after this queue; nothing further launched.
+
+## 2026-12-22: D5-v2 pivot approved (DeepSeek batch=1, full context, fast decode, 1->2->3->4); Phase 1 PASS
+- **Owner (2026-12-22):** Qwen dropped from priority; DeepSeek V4.1-Flash (1017 / 1214) is top priority; #1 = batch=1, full
+  context length, fast decode. Approved 4-phase pivot (1 FPU decode -> 2 full context 1M + sparse prefill + streaming cold -> 3
+  fast decode CPU lane / dynamic swaps / DSpark -> 4 1214 / general GGUF packs), skipping scalar ILP (D5-3).
+- **Phase 1 PASS (queue362 + d8c-judge, build `qld8c-323976ce`, commits `516abe5f`..`323976ce`):**
+  - All unit checks PASS (4 chips, 0 bit_diffs vs FPU proxy): `mhc`, `pfmhc` (24.6 us/tok, 3.8x), `attn` (13/13 incl. 20K/70K),
+    `pfattn` (6/6), `moe` (297 us, 3.9x), `pfmoe`.
+  - Determinism **13/13**; **GSM8K-10 10/10**; CPU judge (`ds_compare` vs `ds_ref --weights device --act-quant off`): **5 hard /
+    1,049** (1,034 exact, 10 near; bar <= 15); 0 AER, peak 66.6 C, 1,350 MHz.
+  - Decode speed (1,350 MHz): 0-511 **53.4 ms (18.7 tok/s)**, 1K-4K **55.6 ms (18.0 tok/s, 2.95x vs D5-0 / 2.38x vs Build B)**,
+    4K-32K **58.7 ms (17.0 tok/s, 2.71x / 2.30x)**; short prompts ~49-51 ms (~20 tok/s). CPU lane (`m5_lane_wait` 13.1 ms) is now
+    the #1 decode bottleneck.
+  - Bonus 4K prefill: `att_sel` **8.126 -> 0.261 s/chunk (31.1x)**, `mhc_pre` **13.42 -> 2.17 s/chunk (6.2x)**, chunk 67.0 -> 47.9 s.
+  - Evidence: `<data>/probes/p1/ql/d8c`, `<data>/ref/ds/d8cjudge`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 1". Next: Phase 2.

@@ -60,10 +60,15 @@
     needles 32K x3 + 128K right, client hang-up cancels. TTFT 1K 42 s, 32K 36 min, 128K 7.4 h (chip 1 throttled); decode 9.7 tok/s
     near 300 positions, 6.0 at 1.1K. Next: the owner picks the order of D4b / D4c / D5.
   - **D5 (speed), owner 2026-12-19:** before D4b / D4c; bar set after the profile; arithmetic-changing levers allowed if judged.
-    queue359 PASS: profile (D5-0), radix merge (D5-1: decode at 1K-4K positions 164 -> 132 ms a token), lane pool (D5-2, no
-    engine gain: the lane is compute-bound and hidden). Biggest stages: decode attention partials 49 ms and the root's SwiGLU
-    22 ms (device MoE ea98ccf0 fixes it, not yet device-tested); prefill cold IQ decode (59% of 1K) and attention + indexer
-    (62% of a 32K chunk). Stopped by the owner after queue359; next on 'continue': queue360 (device MoE), then D5-3/4/5.
+    queue359 PASS: profile (D5-0), radix merge (D5-1: decode at 1K-4K positions 164 -> 132 ms a token), lane pool (D5-2).
+  - **D5-v2 pivot (owner, 2026-12-22):** Qwen dropped from priority; DeepSeek V4.1-Flash (1017 / 1214) is top priority; #1 =
+    batch=1, full context length, fast decode. Order: 1 (FPU decode) -> 2 (full context 1M + sparse prefill + streaming cold) ->
+    3 (CPU lane / dynamic swaps / DSpark) -> 4 (1214 / general GGUF packs).
+  - **D5-v2 Phase 1 PASS (2026-12-22, queue362 + d8c-judge, build `qld8c-323976ce`):** D5-2 device MoE + FPU MQA attention +
+    FPU decode & prefill indexer + FPU mHC + parallel wo_b repack. All unit checks PASS (0 bit diffs), determinism 13/13,
+    GSM8K-10 **10/10**, judge **5 hard / 1,049** (<= 15), 0 AER, 66.6 C, 1,350 MHz. Decode: 0-511 **53.4 ms (18.7 tok/s)**,
+    1K-4K **55.6 ms (18.0 tok/s, 2.95x vs D5-0)**, 4K-32K **58.7 ms (17.0 tok/s, 2.71x)**; short prompts ~49-51 ms (~20 tok/s).
+    Bonus 4K prefill: `att_sel` 8.13 -> 0.26 s/chunk (31.1x), `mhc_pre` 13.42 -> 2.17 s/chunk (6.2x). Next: Phase 2.
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".

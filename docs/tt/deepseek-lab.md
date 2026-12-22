@@ -1968,3 +1968,45 @@ Prefill on A (build B's prefill is the same code; its times equal A's), s a 2,04
 Next (stopped here by the owner on 2026-12-19, nothing launched): queue360 to device-test the D5-2 device MoE (ea98ccf0), then
 D5-3 / D5-4 / D5-5 in the order this profile gives: decode a4_partials and m4_swiglu first; prefill cold decode for short
 prompts, attention and indexer for long ones.
+
+### D5-v2 Phase 1: FPU decode MQA attention, indexer, mHC, parallel wo_b repack + D5-2 device MoE (queue362, 2026-12-22) — PASS
+
+Owner direction (2026-12-22): DeepSeek V4.1-Flash (1017 / 1214) is top priority; Qwen dropped from priority; #1 target is batch=1,
+full context length, fast decode. Architecture pivot 1 -> 2 -> 3 -> 4 approved: skip scalar ILP (D5-3) and move straight to Tensix
+FPU/SFPU kernels (Phase 1), then full context up to 1M + sparse union-gather prefill + streaming cold experts (Phase 2), then CPU
+lane / dynamic swaps / DSpark (Phase 3), then 1214 / general GGUF packs (Phase 4).
+
+Code: `516abe5f` (D5-2 m2_route: M1 helper softplus, single-pass top-6, L1 fences), `04d0ec75` (Phase 1: 1-A MQA-shared FPU
+attention, 1-B 2-strip BF16 FPU decode indexer, 1-C 2-strip BF16 FPU mHC in decode & prefill, 1-D 64-helper parallel wo_b repack),
+`86c6a5fa` (mhc check double tolerance for BF16 small-state), `323976ce` (prefill 2-strip BF16 FPU indexer + radix merge for
+decode/prefill parity). Build: `qld8c-323976ce` (`tt-lab` md5 `aa6cab8082029b6661f2be8fd5f20132`).
+Evidence: `<data>/probes/p1/ql/d8c` (`gate.log`, `prof/tables.md`, `gsm10/score.json`), `<data>/ref/ds/d8cjudge` (`check-dev.json`).
+
+Gates (all PASS, 0 AER / 0 IOMMU, peak 66.6 C, all chips 1,350 MHz median):
+- Unit checks (`ds41-bm-check`, 4 chips): `ping`, `mhc` (3/3, bit_diffs 0, 82.8 us), `pfmhc` (4/4, diffs 0, 24.6 us/tok, 3.8x faster),
+  `attn` (13/13 incl. 20K/70K cand, bit_diffs 0, ratio-2 consumer 1,663 -> 464 us, 70K cand source 14,480 -> 5,924 us),
+  `pfattn` (6/6, select cases 556/510 -> 70.7/58.5 ms), `moe` (2/2, bit_diffs 0, 1,148 -> 297 us, 3.9x), `pfmoe` (0 bit diffs).
+- Determinism (`s13a == s13b`): **13 / 13 bit-identical**.
+- Judge (`ds_compare` vs `ds_ref --weights device --act-quant off`, 0.25 nat): **5 hard / 1,049** (1,034 exact, 10 near; bar <= 15;
+  D3a scalar had 6 hard, D3b 7). First hard: document 85, fact 31, multilingual 22; code/json/list/refactor/sky 100% exact.
+- **GSM8K-10**: **10 / 10** (bar >= 9, all end with EOS).
+
+Decode speed (1,350 MHz, ms a token; profile 100.00% marked):
+
+| positions | D5-0 (Build A) | D5-1+lane (Build B) | **Phase 1 (`323976ce`)** | speedup vs A / B |
+| --- | ---: | ---: | ---: | ---: |
+| 0-511 (`refactor`) | 113.6 | 113.1 | **53.4** (18.7 tok/s) | 2.13x / 2.12x |
+| 512-1K (`refactor`) | 140.9 | 123.2 | **56.5** (17.7 tok/s) | 2.49x / 2.18x |
+| 1K-4K (`ttft-1k`) | 163.9 | 132.1 | **55.6** (18.0 tok/s) | 2.95x / 2.38x |
+| 4K-32K (`ttft-4k`) | 159.3 | 135.1 | **58.7** (17.0 tok/s) | 2.71x / 2.30x |
+
+Decode stages at 4K-32K (`58.7 ms/tok` vs Build B `135.1 ms/tok`):
+- `a4_partials`: 49.28 -> **7.12 ms** (6.9x); `m4_swiglu`: 22.26 -> **0.002 ms**; `m2_route`: 6.49 -> **0.41 ms** (15.8x);
+  `mhc_a + mhc_f`: 11.57 -> **5.77 ms** (2.0x); `a78_wob`: 5.91 -> **1.44 ms** (4.1x); `a3b_score`: 6.75 -> **1.78 ms** (3.8x).
+- New top bottlenecks: **`m5_lane_wait` 13.09 ms (22.3%, CPU lane 20.8 ms/tok -> Phase 3)**, `m5_down` 7.30 ms (M5 scalar uint16 copy),
+  `a4_partials` 7.12 ms, `a2_root` 5.24 ms, `a5_merge` 4.15 ms (only 8 helpers).
+
+Bonus 4K prefill speedup (`67.0 -> 47.9 s/chunk`, 134.0 -> 95.7 s total):
+- `att_sel` (prefill indexer): 8.126 -> **0.261 s/chunk** (**31.1x**);
+- `mhc_pre_a + mhc_pre_f`: 13.42 -> **2.17 s/chunk** (**6.2x**);
+- Remaining 4K prefill: `moe_b2_cold + moe_d2_cold` 29.6 s (61.8%), `att_core` 8.4 s (17.6%) -> Phase 2.
