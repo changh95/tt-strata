@@ -2115,3 +2115,38 @@ Decode speed (1,350 MHz, device ms/tok; wall-clock tok/s):
   **13.18 ms**, x read 0.176 → **0.035 ms** via pinned mailbox), `a2_root` 5.25 → **2.31 ms** (2.27x), `a3b_merge` 3.33 →
   **2.46 ms**, `a4_partials` 7.12 → **6.38 ms**. Short `s13` prompts: `fact` **40.5 ms (24.7 tok/s)**, `list` **40.7 ms**,
   `chat` 99.3 → **59.7 ms**. Next: Wave 3B (dynamic LFU-decay resident expert swaps) -> Phase 4 (1214 / general GGUF packs).
+
+### D5-v2 Phase 3 Wave 3B & Phase 4: Dynamic LFU-decay expert swaps, AVX-512 BFP4 packer & general GGUF/1214 support (queue367 & queue368, 2026-12-23) — PASS
+
+Code: `df6b930d0` (Phase 3B dynamic LFU-decay resident expert swapping `--adapt-every`/`--adapt-swaps` + C API `strata_lab_ds41.h`
+forwarding + prefill cold offset table refresh; Phase 4 `ds41_ggml_row_bytes()` removing all hardcoded 1017 ggml types/row sizes
+`16/17/29`, `176 B` embed, `144 B` Engram; Engram tensors allowed in main GGUF shards; universal `TT_DS41_COLD_BFP4 = 0xFE` prefill
+staging automatic for any non-{16,17,29} ggml type and opt-in via `--cold-bfp4`), followed by `e618037cb` (bit-exact AVX-512
+`pack_bfp4_strip_avx512()` in `requant.cpp` — 0 / 737,280 bit diffs vs scalar, 14.9x faster on 144 strips 109.2 -> 7.3 ms, also
+accelerating `convert_ds41.py`; 4-chip parallel BAR4 WC `write_dram` in `swap_expert()`; global gain-ranked anti-thrash LFU-decay
+`decay = 0.95`, hysteresis `best_cf > 1.5 * worst_rf + 2.0`, round cap `min(20, max_per_l * 8)`).
+Builds: `qld10b-df6b930d0` (`tt-lab` `39c539580adc22964979a2a5ad66950b`, `libstrata_lab.so` `de20c674d406bf67d04426843e0c3f3b`),
+`qld10c-e618037cb` (`tt-lab` `7c5bfa0b8c782ee8223e10d6818ac2f2`, `libstrata_lab.so` `c3aadc6536bdc4439d362794ea3387fb`).
+Evidence: `<data>/probes/p1/ql/d10b`, `<data>/probes/p1/ql/d10c` (`gate.log`, `adapt_prof/tables.md`, `adapt_gsm10/score.json`,
+`bfp4_cold*/tables.md`, `aer.txt`).
+
+Gates (all PASS, 0 AER / 0 IOMMU across all steps & resets, all 4 chips 1,350 MHz median, 100.00% profile marked):
+- **Static no-regression (`queue367 static_s13`, `adapt_every=0`)**: **13 / 13 bit-identical** vs Wave 3A (`ql/d10a/s13`);
+  `fact` **40.2 ms (24.9 tok/s)**, `list` **40.2 ms (24.9 tok/s)**, peak 63.4 C.
+- **Phase 3B dynamic LFU-decay swaps (`queue367` -> `queue368`, `--adapt-every 32 --adapt-swaps 1`)**:
+  - Swap cost dropped **62.10 -> 11.95 ms/swap (5.20x)** via AVX-512 `pack_bfp4_strip` + 4-chip parallel BAR4 WC upload; anti-thrash
+    hysteresis cut `adapt_prof` swaps **1,543 -> 160** (1.91 s total across 643 tokens) and `adapt_gsm10` swaps **5,739 -> 560**
+    (6.97 s total across 1,384 tokens).
+  - **`adapt_gsm10`**: **10 / 10 PASS** (gate >= 9/10) on BOTH `queue367` and `queue368`; **wall-clock** speed (including all live
+    swaps) improved **205.6 -> 42.1 ms/tok (23.7 tok/s average across all 10 problems)**, converging from `gsm8k-000` 52.5 ms (lane
+    25.9 ms) to **`gsm8k-005..008` 39.1 ms (25.6 tok/s)** and **`gsm8k-009` 37.2 ms (26.9 tok/s wall-clock, lane 9.6 ms)**, peak 64.2 C.
+  - **`adapt_prof`**: device decode step time beat Wave 3A static at both 1K+ (`42.58` vs `43.64 ms/tok`, **23.5 tok/s**) and 4K+
+    (`43.48` vs `44.60 ms/tok`, **23.0 tok/s**; cold misses 61.9 -> **46.7 experts/tok**, `m5_lane_wait` 10.8 -> **8.10 ms**);
+    `refresh_cold_tables()` verified clean across multi-prompt prefills, peak 62.8 C.
+- **Phase 4 universal `TT_DS41_COLD_BFP4` (`0xFE`) cold prefill (`--cold-bfp4`)**:
+  - `queue367 bfp4_cold`: `refactor` **64 / 64** & `ttft-1k` **64 / 64** exact token match vs IQ, device helper busy time **1.4-1.5x
+    faster** than IQ (`b2 + d2` 3.0 s vs 4.5 s on `refactor`, 5.8 s vs 8.1 s on 4K), 0 AER, peak 76.6 C.
+  - `queue368 bfp4_cold_ref`: AVX-512 `pack_bfp4_strip` cut host BFP4 cold staging **481.5 -> 83.0 s (5.80x faster)** on `refactor`
+    (1.1-2.4 s/layer vs 11.5 s/layer), **64 / 64 bit-identical** to `queue367` AND **64 / 64 exact match** vs IQ, peak 63.2 C.
+  - Both `convert_ds41.py` and the C++/firmware runtime now handle arbitrary ggml types & single-file/integrated Engram GGUF layouts
+    for DeepSeek-V4.1-Flash-1214 (and any other DS41 pack) with zero hardcoded 1017 assumptions. **Phases 1-4 complete.**

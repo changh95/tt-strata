@@ -1468,3 +1468,23 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
     **2.31 ms**.
   - Evidence: `<data>/probes/p1/ql/d10a`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 3 Wave 3A". Next: Wave 3B (dynamic LFU-decay
     expert swaps) -> Phase 4 (1214 / general GGUF packs).
+- **Phase 3 Wave 3B & Phase 4 PASS (queue367 `qld10b-df6b930d0` & queue368 `qld10c-e618037cb`, commits `df6b930d0`, `e618037cb`):**
+  - Dynamic LFU-decay resident expert swaps (`--adapt-every`/`--adapt-swaps`, C API forwarded, prefill cold table refresh),
+    bit-exact AVX-512 `pack_bfp4_strip_avx512()` (0 / 737,280 bit diffs vs scalar, **14.9x** faster on 144 strips 109.2 -> 7.3 ms,
+    accelerating both live swaps and `convert_ds41.py`), 4-chip parallel BAR4 WC `write_dram` (**62.10 -> 11.95 ms/swap**, **5.20x**),
+    global gain-ranked anti-thrash LFU (`decay = 0.95`, hysteresis `1.5x + 2.0`).
+  - General GGUF/1214 support: removed hardcoded 1017 ggml types/row sizes (`16/17/29`, 176 B embed, 144 B Engram) via
+    `ds41_ggml_row_bytes()`, allowed Engram tensors inside main shards, added universal `TT_DS41_COLD_BFP4 = 0xFE` prefill staging
+    (auto for any non-{16,17,29} ggml type, opt-in `--cold-bfp4`).
+  - Gates (all PASS, 0 AER / 0 IOMMU, 1,350 MHz median, peak 64.2 C in queue368, 100.00% marked):
+    - `static_s13` **13 / 13 bit-identical** vs Wave 3A (`fact`/`list` **40.2 ms = 24.9 tok/s**).
+    - `adapt_gsm10` (`--adapt-every 32 --adapt-swaps 1`): **10 / 10 PASS** (gate >= 9/10), wall-clock average **42.1 ms/tok
+      (23.7 tok/s)** including all 560 swaps, converging to **`gsm8k-005..008` 39.1 ms (25.6 tok/s)** and **`gsm8k-009` 37.2 ms
+      (26.9 tok/s wall-clock, lane 9.6 ms)**!
+    - `adapt_prof`: device decode beat static Wave 3A at 1K+ (**42.58 ms = 23.5 tok/s**) and 4K+ (**43.48 ms = 23.0 tok/s**,
+      misses 61.9 -> **46.7 experts/tok**, `m5_lane_wait` 10.8 -> **8.10 ms**).
+    - `bfp4_cold` (`--cold-bfp4`): `refactor` **64 / 64** & `ttft-1k` **64 / 64** exact match vs IQ, device helper busy time
+      1.4-1.5x faster than IQ; AVX-512 `pack_bfp4_strip` cut `refactor` prefill **481.5 -> 83.0 s (5.80x faster)**, **64 / 64
+      bit-identical** to scalar BFP4 and IQ.
+  - Evidence: `<data>/probes/p1/ql/d10b`, `<data>/probes/p1/ql/d10c`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 3 Wave 3B & Phase 4".
+    **D5-v2 Phases 1-4 complete.**

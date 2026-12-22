@@ -88,7 +88,16 @@
     parallel `a2_root` (16x `ix_wk` + Helper 0 `kv_norm`), 80-helper PV, fast `a3b_merge`, opt-in BF16 logits. All units PASS
     (0 diffs), `s13` 13/13, 32K `prof` 4/4 bit-identical, 0 AER, peak 72.8 C, 1,350 MHz. **Decode**: 0-511 **40.8 ms (24.5 tok/s)**,
     1K-4K **43.6 ms (22.9 tok/s, 3.76x vs D5-0)**, 4K-32K **44.6 ms (22.4 tok/s, 3.57x)**, **32K+ 49.2 ms (20.3 tok/s, 3.70x)**;
-    short `fact` **40.5 ms (24.7 tok/s)**. Next: Wave 3B (dynamic LFU-decay expert swaps) -> Phase 4 (1214 / general GGUF packs).
+    short `fact` **40.5 ms (24.7 tok/s)**.
+  - **D5-v2 Phase 3 Wave 3B & Phase 4 PASS (2026-12-23, queue367 `qld10b-df6b930d0` & queue368 `qld10c-e618037cb`):** dynamic
+    LFU-decay resident expert swaps (`--adapt-every`/`--adapt-swaps`, C API forwarded, prefill cold table refresh), bit-exact
+    AVX-512 `pack_bfp4_strip_avx512` (14.9x faster, 0 bit diffs), 4-chip parallel BAR4 WC swap DRAM upload (**62.10 -> 11.95 ms/swap**,
+    5.20x), global gain-ranked anti-thrash LFU (`decay = 0.95`, hysteresis `1.5x + 2.0`), plus general GGUF/1214 support
+    (`ds41_ggml_row_bytes()`, integrated Engram shards, universal `TT_DS41_COLD_BFP4 = 0xFE` prefill). All PASS, 0 AER, 1,350 MHz,
+    peak 64.2 C: `static_s13` **13/13** (`fact`/`list` **40.2 ms = 24.9 tok/s**), `adapt_gsm10` **10/10** wall avg **42.1 ms/tok
+    (23.7 tok/s)** converging to **`gsm8k-009` 37.2 ms (26.9 tok/s wall-clock, lane 9.6 ms)**, `adapt_prof` 1K+ **42.58 ms (23.5 tok/s)**
+    & 4K+ **43.48 ms (23.0 tok/s)**, `bfp4_cold_ref` **64/64 exact** (481.5 -> **83.0 s**, 5.80x). **Phases 1-4 complete.** Next:
+    optional DSpark speculative drafter / multi-token AVX-512 CPU lane (`nt = 2..4`), serving config promotion, or D4b batching.
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".
