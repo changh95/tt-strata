@@ -42,9 +42,9 @@ class Api {
         if (o->context < kMinContext || o->context > kMaxContext) return "DeepSeek context must be in [4096, 1048576]";
         if (o->mtp_k != 0u || o->router_fmt != 0u || o->shexp_fmt != 0u || o->decode_precision != 0u)
             return "DeepSeek has no MTP or format options: mtp_k, router_fmt, shexp_fmt and decode_precision must be 0";
-        if (o->expert_budget_pct != 0u || o->expert_spares != 0u || o->adapt_every != 0u || o->adapt_swaps != 0u ||
+        if (o->expert_budget_pct != 0u || o->expert_spares != 0u ||
             (o->expert_profile_path != nullptr && *o->expert_profile_path != '\0'))
-            return "DeepSeek's expert tier is fixed: the expert-tier options must be 0";
+            return "DeepSeek's expert budget is fixed: expert_budget_pct, expert_spares and expert_profile_path must be 0";
         if (o->users > 1u) return "DeepSeek serves one user (users 0 or 1)";
         if (o->prefix_slots != 0 || o->prefix_ram_mib != 0u || o->prefix_ssd_mib != 0u || o->prefill_segment != 0u)
             return "DeepSeek has no prefix cache or prompt segments: those options must be 0";
@@ -56,6 +56,8 @@ class Api {
         so.pack_dir = o->pack_dir;
         so.max_ctx = o->context;
         so.cold_arena = prefill_min_ != STRATA_LAB_PREFILL_NEVER;
+        so.adapt_every = o->adapt_every;
+        so.adapt_swaps = o->adapt_swaps ? o->adapt_swaps : 2u;
         const auto t0 = Clock::now();
         srv_.open(TtFirmwareBackend::silicon, kDs41Brisc, sizeof(kDs41Brisc), so, prefill_min_);
         context_ = o->context;

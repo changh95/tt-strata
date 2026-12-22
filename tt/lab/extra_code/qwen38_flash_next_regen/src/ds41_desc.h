@@ -70,6 +70,7 @@ static_assert(sizeof(Ds41TailDesc) == 64u);
 #define TT_DS41_FWD_LANE 2u            // the CPU lane is on (else a missed expert contributes nothing)
 #define TT_DS41_FWD_DUMP 4u            // owners write the state after every layer to dump_dram ([layer][4][5120] F32, channel 0)
 #define TT_DS41_FWD_LOGITS_BF16 8u     // Phase 3: helpers convert chip's 32,320 logits to BF16 in-place (2x faster non-greedy readback)
+#define TT_DS41_COLD_BFP4 0xFEu        // Phase 4: pre-packed BFP4 strip in cold staging (supports ANY ggml type + skips BRISC IQ decode)
 
 struct Ds41GlobalDesc {                // 256 B, then n_layers Ds41LayerDesc
     uint32_t n_layers;

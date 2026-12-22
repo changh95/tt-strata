@@ -34,6 +34,14 @@ void ds41_dequant(uint32_t type, const void *src, float *dst, int64_t n) {
     tr->to_float(src, dst, n);
 }
 
+size_t ds41_ggml_row_bytes(uint32_t type, int64_t n) {
+    const auto *tr = ggml_get_type_traits(ggml_type(type));
+    if (tr == nullptr || tr->blck_size <= 0 || tr->type_size == 0u) {
+        throw std::runtime_error("ds41_ggml_row_bytes: unsupported ggml type " + std::to_string(type));
+    }
+    return ggml_row_size(ggml_type(type), n);
+}
+
 namespace {
 
 // rows [r0, r1) of a [rows][k] quantized matrix dotted with the quantized vector q

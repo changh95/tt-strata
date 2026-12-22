@@ -103,6 +103,9 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         else if (a == "--dump-out" && hv) dump_out = argv[++i];
         else if (a == "--profile") profile = true;
         else if (a == "--profile-out" && hv) profile_out = argv[++i];
+        else if (a == "--adapt-every" && hv) o.adapt_every = uint32_t(std::stoul(argv[++i]));
+        else if (a == "--adapt-swaps" && hv) o.adapt_swaps = uint32_t(std::stoul(argv[++i]));
+        else if (a == "--cold-bfp4") o.cold_bfp4 = true;
         else if (a == "--device") {}
         else {
             std::fprintf(stderr, "ds41-run: unknown argument %s\n", a.c_str());
@@ -221,6 +224,11 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
                 fp << "]}\n";
             }
         }
+    }
+    if (o.adapt_every > 0u) {
+        std::fprintf(stderr, "[ds41-run] LFU adapt: %llu swaps in %.1f ms total (%.2f ms/swap)\n",
+                     (unsigned long long)eng.adapt_swaps_done(), eng.adapt_total_ms(),
+                     eng.adapt_swaps_done() ? eng.adapt_total_ms() / double(eng.adapt_swaps_done()) : 0.0);
     }
     return 0;
 }

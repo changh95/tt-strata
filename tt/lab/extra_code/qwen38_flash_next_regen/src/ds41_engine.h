@@ -44,6 +44,9 @@ struct Options {
     uint32_t lane_threads = 14u;        // Phase 3: all 14 SMT threads on taskset -c 1-7,9-15 with AVX-512 iq512x_rows
     bool dump = false;
     bool cold_arena = false;    // D3-5b-5: pin the cold experts' IQ codes for the prefill (ds41-run --prefill)
+    uint32_t adapt_every = 0u;  // Phase 3B: dynamic LFU-decay resident expert swaps every N decode steps (0 = static bit-exact)
+    uint32_t adapt_swaps = 2u;  // Phase 3B: max swaps per layer per adapt round (total capped at 40/round)
+    bool cold_bfp4 = false;     // Phase 4: force pre-packed BFP4 cold prefill (automatic for any non-{16,17,29} ggml type)
 };
 
 // D5-0: what the engine collects with set_profile(true) (ds41_bm_fw.h "D5-0"; docs/tt/deepseek-lab.md "D5-0"): chip 0's root bins
@@ -101,6 +104,8 @@ class Engine {
     uint32_t dram_used_mb() const { return rt_.dram_used_mb(); }
     double last_lane_ms() const { return lane_ms_; }
     uint32_t last_lane_records() const { return lane_records_; }
+    uint64_t adapt_swaps_done() const { return adapt_swaps_done_; }
+    double adapt_total_ms() const { return adapt_total_ms_; }
 
     // D5-0: the profile (on: every forward and prefill chunk asks the device for its bins; reads them after the command)
     void set_profile(bool on) { prof_on_ = on; }
@@ -119,6 +124,9 @@ class Engine {
         BmStatus st{};
         const auto t0 = std::chrono::steady_clock::now();
         run_forward(pos, flags, st);
+        if (opt_.adapt_every > 0u && opt_.lane && (++decode_steps_ % opt_.adapt_every) == 0u) {
+            adapt_experts();
+        }
         if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         if (logit) *logit = st.top1_logit[0];
         return head ? uint32_t(st.top1_tok[0]) : 0u;
@@ -163,11 +171,12 @@ class Engine {
         if (n == 0u || n > kPfChunk) throw std::runtime_error("ds41: prefill chunk of " + std::to_string(n) + " tokens");
         if (p0 + n > opt_.max_ctx) throw std::runtime_error("ds41: prefill past max_ctx");
         if (!pf_.ok) alloc_prefill();
+        if (cold_dirty_ && !arenas_.empty()) refresh_cold_tables();
         const auto t0 = std::chrono::steady_clock::now();
         const uint32_t m_pad = (n + 31u) & ~31u, n_pass = m_pad / 32u;
         // the embedding rows: token t on channel t & 7
         {
-            const size_t rb = embd_rb_ ? embd_rb_ : (embd_rb_ = size_t(D / 256u) * 176u);
+            const size_t rb = embd_rb_ ? embd_rb_ : (embd_rb_ = ds41_ggml_row_bytes(embd_->type, D));
             std::vector<float> e(D);
             for (uint32_t t = 0; t < n; ++t) {
                 ds41_dequant(embd_->type, embd_->data + size_t(uint32_t(hist.at(p0 + t))) * rb, e.data(), D);
@@ -186,8 +195,9 @@ class Engine {
                 int64_t rows[2][TT_DS41_ENGRAM_ROWS];
                 engram_rows(hist, p0 + t, rows);
                 for (uint32_t L = 0; L < 2u; ++L) {
+                    const size_t erb = etab_rb_[L];
                     for (uint32_t j = 0; j < TT_DS41_ENGRAM_ROWS; ++j) {
-                        ds41_dequant(etab_[L]->type, etab_[L]->data + size_t(rows[L][j]) * 144u, row.data(), TT_DS41_ENGRAM_DIM);
+                        ds41_dequant(etab_[L]->type, etab_[L]->data + size_t(rows[L][j]) * erb, row.data(), TT_DS41_ENGRAM_DIM);
                         for (uint32_t d = 0; d < TT_DS41_ENGRAM_DIM; ++d) {
                             const uint32_t k = j * TT_DS41_ENGRAM_DIM + d;
                             pass[L][((size_t(g) * KT + k / 16u) * 8u + lr) * 16u + (k & 15u)] = q38_f32_to_bf16(row[d]);
@@ -337,7 +347,17 @@ class Engine {
                 shards_.push_back(std::move(f));
             }
         }
-        if (!meta_ || !engram_) throw std::runtime_error("ds41: the pack's shard 1 or Engram file is missing");
+        if (!meta_) throw std::runtime_error("ds41: the pack's shard 1 (general.architecture) is missing");
+    }
+
+    const GgufTensor *find_engram_tensor(const std::string &name) const {
+        if (engram_) {
+            if (const GgufTensor *t = engram_->tensor(name)) return t;
+        }
+        for (const auto &f : shards_) {
+            if (const GgufTensor *t = f->tensor(name)) return t;
+        }
+        return nullptr;
     }
 
     const GgufTensor &pack_tensor(const std::string &name) const {
@@ -706,13 +726,27 @@ class Engine {
                 }
             }
             const uint32_t dSlot = put_ch0(slots_[l].data(), TT_DS41_EXPERTS * 2u);
+            gu_dram_[l] = dGu;
+            dn_dram_[l] = dDn;
+            slot_dram_[l] = dSlot;
+            n_res_[l] = n_res;
+            sb_gu_ = sbGu;
+            sb_dn_ = sbDn;
+            for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+                lfu_[l][e] = (slots_[l][e] & TT_DS41_SLOT_MISS) ? 0.0f : 4.0f;
+            }
+            const uint32_t gt = pack_tensor(b + "ffn_gate_exps.weight").type;
+            const uint32_t dt = pack_tensor(b + "ffn_down_exps.weight").type;
+            auto native_iq = [](uint32_t ty) { return ty == 16u || ty == 17u || ty == 29u; };
+            cold_gu_bfp4_[l] = opt_.cold_bfp4 || !native_iq(gt);
+            cold_dn_bfp4_[l] = opt_.cold_bfp4 || !native_iq(dt);
             std::vector<uint32_t> mm(1024u, 0u);
             Ds41MoeDesc md{};
             md.rtr_dram = dR; md.rtr_sb = sb16; md.shgu_dram = dShGu; md.shgu_sb = sbSh;
             md.shdn_dram = dShDn; md.shdn_sb = q38bm_rt::align64(TT_DS41_MOE_INTER * 17u);
             md.gu_dram = dGu; md.gu_sb = sbGu; md.dn_dram = dDn; md.dn_sb = sbDn; md.slot_dram = dSlot;
             md.lim = clamp_.at(l); md.lim_sh = clamp_sh_.at(l);
-            md.pad[0] = pack_tensor(b + "ffn_gate_exps.weight").type | (pack_tensor(b + "ffn_down_exps.weight").type << 8);   // cold experts' IQ types
+            md.pad[0] = (cold_gu_bfp4_[l] ? TT_DS41_COLD_BFP4 : gt) | ((cold_dn_bfp4_[l] ? TT_DS41_COLD_BFP4 : dt) << 8);
             std::memcpy(mm.data(), &md, sizeof(md));
             const auto bias = f32(b + "exp_probs_b.bias");
             std::memcpy(mm.data() + TT_DS41_MOE_MISC_BIAS, bias.data(), bias.size() * 4u);
@@ -779,10 +813,12 @@ class Engine {
         primes_ = i64("engram_primes.weight");
         offs_ = i64("engram_offsets.weight");
         embd_ = &pack_tensor("token_embd.weight");
+        embd_rb_ = ds41_ggml_row_bytes(embd_->type, D);
         for (uint32_t k = 0; k < 2u; ++k) {
-            const GgufTensor *t = engram_->tensor("blk." + std::to_string(engram_layers_[k]) + ".engram_embd.weight");
+            const GgufTensor *t = find_engram_tensor("blk." + std::to_string(engram_layers_[k]) + ".engram_embd.weight");
             if (!t) throw std::runtime_error("ds41: Engram table missing");
             etab_[k] = t;
+            etab_rb_[k] = ds41_ggml_row_bytes(t->type, TT_DS41_ENGRAM_DIM);
         }
         // the TTQ is not read after the load: release its ~125 GB of mapped page cache
         ttq_->drop_cache();
@@ -791,29 +827,38 @@ class Engine {
 
     struct ColdEnt { uint32_t e; uint64_t off, r13, r2; };
 
-    // Phase 2B: ping-pong 2-slot layer-streaming cold staging (~1.15 GiB/chip = 4.6 GiB total vs 81.6 GB permanent pin).
-    // Within each layer l, offsets start at 0 in slot (l & 1); host copies layer l+1 into slot ((l+1) & 1) while device runs layer l.
-    void build_cold_staging() {
-        constexpr uint32_t NC = TT_DS41_CHIPS, E = TT_DS41_EXPERTS;
-        const auto t0 = std::chrono::steady_clock::now();
-        std::vector<uint32_t> tab(size_t(TT_DS41_LAYERS) * E, 0xFFFFFFFFu);
+    uint64_t build_cold_layer_table(std::vector<uint32_t> &tab, size_t &total_ents) {
+        constexpr uint32_t E = TT_DS41_EXPERTS;
+        tab.assign(size_t(TT_DS41_LAYERS) * E, 0xFFFFFFFFu);
         layer_ents_.assign(opt_.n_layers, {});
         uint64_t max_layer_bytes = 0ull;
-        size_t total_ents = 0u;
+        total_ents = 0u;
         for (uint32_t l = 0; l < opt_.n_layers; ++l) {
             const auto &le = lane_[l];
-            const uint64_t r13 = uint64_t(le.g->shape[0]) / 256u * block_bytes(le.g->type);
-            const uint64_t r2 = uint64_t(le.d->shape[0]) / 256u * block_bytes(le.d->type);
+            const uint64_t r13 = ds41_ggml_row_bytes(le.g->type, int64_t(le.g->shape[0]));
+            const uint64_t r2 = ds41_ggml_row_bytes(le.d->type, int64_t(le.d->shape[0]));
+            const uint64_t gu_sz = cold_gu_bfp4_[l] ? (72ull * sb_gu_) : (2ull * TT_DS41_INTER_CHIP * r13);
+            const uint64_t dn_sz = cold_dn_bfp4_[l] ? (80ull * sb_dn_) : (uint64_t(TT_DS41_DIM_CHIP) * r2);
             uint64_t loff = 0ull;
             for (uint32_t e = 0; e < E; ++e) {
                 if (!(slots_[l][e] & TT_DS41_SLOT_MISS)) continue;
                 tab[size_t(l) * E + e] = uint32_t(loff / 64u);
                 layer_ents_[l].push_back({e, loff, r13, r2});
-                loff += 2u * TT_DS41_INTER_CHIP * r13 + uint64_t(TT_DS41_DIM_CHIP) * r2;
+                loff += gu_sz + dn_sz;
                 ++total_ents;
             }
             if (loff > max_layer_bytes) max_layer_bytes = loff;
         }
+        return max_layer_bytes;
+    }
+
+    // Phase 2B / 4: ping-pong 2-slot layer-streaming cold staging (native IQ for 16/17/29, or universal pre-packed BFP4 for ANY ggml type).
+    void build_cold_staging() {
+        constexpr uint32_t NC = TT_DS41_CHIPS;
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<uint32_t> tab;
+        size_t total_ents = 0u;
+        const uint64_t max_layer_bytes = build_cold_layer_table(tab, total_ents);
         constexpr uint64_t kAlign2M = 2ull << 20;
         cold_slot_stride_ = std::max<uint64_t>(kAlign2M, (max_layer_bytes + kAlign2M - 1ull) & ~(kAlign2M - 1ull));
         const size_t arena_bytes = size_t(2ull * cold_slot_stride_);
@@ -827,12 +872,25 @@ class Engine {
         std::vector<uint8_t> blob(23680u);
         ds41_iq_tables_blob(blob.data());
         iq_tab_dram_ = put_ch0(blob.data(), uint32_t(blob.size()));
-        std::fprintf(stderr, "[ds41] cold staging: %zu experts across %u layers, 2 x %.3f GB = %.3f GB a chip pinned (IOVA chip 0 0x%llx), %.2f s\n",
-                     total_ents, opt_.n_layers, double(cold_slot_stride_) / 1e9, double(arena_bytes) / 1e9,
+        cold_dirty_ = false;
+        std::fprintf(stderr, "[ds41] cold staging (%s): %zu experts across %u layers, 2 x %.3f GB = %.3f GB a chip pinned (IOVA chip 0 0x%llx), %.2f s\n",
+                     opt_.cold_bfp4 ? "BFP4" : "auto", total_ents, opt_.n_layers, double(cold_slot_stride_) / 1e9, double(arena_bytes) / 1e9,
                      (unsigned long long)arenas_[0].iova, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
 
-    // Copy layer l's cold experts from the mmap'd pack into pinned staging slot (0 or 1) across 7 host threads.
+    // Refresh cold offset table after dynamic LFU swaps (total cold count per layer is invariant, so cold_slot_stride_ never grows).
+    void refresh_cold_tables() {
+        std::vector<uint32_t> tab;
+        size_t total_ents = 0u;
+        (void)build_cold_layer_table(tab, total_ents);
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            rt_.session().write_dram(c, 0u, cold_tab_dram_, tab.data(), tab.size() * 4u);
+        }
+        cold_tab_ = std::move(tab);
+        cold_dirty_ = false;
+    }
+
+    // Copy (or pack to BFP4 for non-{16,17,29} / --cold-bfp4) layer l's cold experts into pinned staging slot (0 or 1) on warm pool.
     void fill_cold_slot(uint32_t l, uint32_t slot) {
         constexpr uint32_t NC = TT_DS41_CHIPS;
         const auto &ents = layer_ents_.at(l);
@@ -840,36 +898,158 @@ class Engine {
         const auto &le = lane_[l];
         const uint64_t slot_off = uint64_t(slot) * cold_slot_stride_;
         const bool drop_pages = TtQb2Session::mem_available_kib() < (36ull << 20);
+        const bool gu_bfp4 = cold_gu_bfp4_[l], dn_bfp4 = cold_dn_bfp4_[l];
         std::atomic<size_t> next{0};
-        std::vector<std::thread> th;
-        const uint32_t nt = std::min<uint32_t>(7u, uint32_t(ents.size()));
-        th.reserve(nt);
-        for (uint32_t t = 0u; t < nt; ++t) {
-            th.emplace_back([&]() {
-                for (size_t i; (i = next.fetch_add(1u, std::memory_order_relaxed)) < ents.size();) {
-                    const ColdEnt &en = ents[i];
-                    const uint64_t gu = uint64_t(TT_DS41_INTER_CHIP) * en.r13, dn = uint64_t(TT_DS41_DIM_CHIP) * en.r2;
-                    const auto *g = reinterpret_cast<const uint8_t *>(le.g->data) + uint64_t(en.e) * TT_DS41_MOE_INTER * en.r13;
-                    const auto *u = reinterpret_cast<const uint8_t *>(le.u->data) + uint64_t(en.e) * TT_DS41_MOE_INTER * en.r13;
-                    const auto *d = reinterpret_cast<const uint8_t *>(le.d->data) + uint64_t(en.e) * TT_DS41_DIM * en.r2;
-                    for (size_t c = 0; c < NC; ++c) {
-                        uint8_t *va = arenas_[c].va + slot_off + en.off;
+        struct FillCtx {
+            const Engine *self;
+            const std::vector<ColdEnt> *ents;
+            const LaneTensors *le;
+            uint64_t slot_off;
+            bool drop_pages, gu_bfp4, dn_bfp4;
+            std::atomic<size_t> *next;
+        } ctx{this, &ents, &le, slot_off, drop_pages, gu_bfp4, dn_bfp4, &next};
+        auto work = [](uint32_t /*t*/, uint32_t /*nt*/, void *p) {
+            const auto &f = *static_cast<const FillCtx *>(p);
+            const auto &ents_ = *f.ents;
+            const auto &le_ = *f.le;
+            std::vector<float> rows16;
+            if (f.gu_bfp4 || f.dn_bfp4) rows16.resize(16u * TT_DS41_DIM);
+            for (size_t i; (i = f.next->fetch_add(1u, std::memory_order_relaxed)) < ents_.size();) {
+                const ColdEnt &en = ents_[i];
+                const uint64_t gu = uint64_t(TT_DS41_INTER_CHIP) * en.r13, dn = uint64_t(TT_DS41_DIM_CHIP) * en.r2;
+                const auto *g = reinterpret_cast<const uint8_t *>(le_.g->data) + uint64_t(en.e) * TT_DS41_MOE_INTER * en.r13;
+                const auto *u = reinterpret_cast<const uint8_t *>(le_.u->data) + uint64_t(en.e) * TT_DS41_MOE_INTER * en.r13;
+                const auto *d = reinterpret_cast<const uint8_t *>(le_.d->data) + uint64_t(en.e) * TT_DS41_DIM * en.r2;
+                const uint64_t gu_dst_bytes = f.gu_bfp4 ? (72ull * f.self->sb_gu_) : (2ull * gu);
+                for (size_t c = 0; c < NC; ++c) {
+                    uint8_t *va = f.self->arenas_[c].va + f.slot_off + en.off;
+                    if (f.gu_bfp4) {
+                        for (uint32_t s = 0u; s < 36u; ++s) {
+                            const size_t r0 = c * TT_DS41_INTER_CHIP + s * 16u;
+                            for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(le_.g->type, g + (r0 + r) * en.r13, rows16.data() + r * TT_DS41_DIM, TT_DS41_DIM);
+                            pack_bfp4_strip(rows16.data(), TT_DS41_DIM, va + size_t(s) * f.self->sb_gu_);
+                            for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(le_.u->type, u + (r0 + r) * en.r13, rows16.data() + r * TT_DS41_DIM, TT_DS41_DIM);
+                            pack_bfp4_strip(rows16.data(), TT_DS41_DIM, va + size_t(36u + s) * f.self->sb_gu_);
+                        }
+                    } else {
                         std::memcpy(va, g + c * gu, gu);
                         std::memcpy(va + gu, u + c * gu, gu);
-                        std::memcpy(va + 2u * gu, d + c * dn, dn);
                     }
-                    if (drop_pages) {
-                        for (const auto &f : shards_) {
-                            f->drop_range(g, NC * gu);
-                            f->drop_range(u, NC * gu);
-                            f->drop_range(d, NC * dn);
+                    if (f.dn_bfp4) {
+                        for (uint32_t s = 0u; s < 80u; ++s) {
+                            const size_t r0 = c * TT_DS41_DIM_CHIP + s * 16u;
+                            for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(le_.d->type, d + (r0 + r) * en.r2, rows16.data() + r * TT_DS41_MOE_INTER, TT_DS41_MOE_INTER);
+                            pack_bfp4_strip(rows16.data(), TT_DS41_MOE_INTER, va + gu_dst_bytes + size_t(s) * f.self->sb_dn_);
                         }
+                    } else {
+                        std::memcpy(va + gu_dst_bytes, d + c * dn, dn);
                     }
                 }
-            });
-        }
-        for (auto &t : th) t.join();
+                if (f.drop_pages) {
+                    for (const auto &sh : f.self->shards_) {
+                        sh->drop_range(g, NC * gu);
+                        sh->drop_range(u, NC * gu);
+                        sh->drop_range(d, NC * dn);
+                    }
+                }
+            }
+        };
+        ds41_lane_pool_run(lane_pool_, work, &ctx);
         std::atomic_thread_fence(std::memory_order_release);
+    }
+
+    // Phase 3B: promote cold expert `e_in` into resident slot `slots_[l][e_out]` on all 4 chips (BFP4 strips bit-exact to convert_ds41.py).
+    void swap_expert(uint32_t l, uint32_t e_in, uint32_t e_out) {
+        constexpr uint32_t D = TT_DS41_DIM, I = TT_DS41_MOE_INTER, NC = TT_DS41_CHIPS;
+        const uint16_t q = slots_[l][e_out];
+        const auto &le = lane_[l];
+        const size_t r13 = ds41_ggml_row_bytes(le.g->type, D);
+        const size_t r2 = ds41_ggml_row_bytes(le.d->type, I);
+        const auto *g_base = reinterpret_cast<const uint8_t *>(le.g->data) + size_t(e_in) * I * r13;
+        const auto *u_base = reinterpret_cast<const uint8_t *>(le.u->data) + size_t(e_in) * I * r13;
+        const auto *d_base = reinterpret_cast<const uint8_t *>(le.d->data) + size_t(e_in) * D * r2;
+        if (swap_bg_.size() != size_t(NC) * 8u * 9u * sb_gu_) swap_bg_.assign(size_t(NC) * 8u * 9u * sb_gu_, 0u);
+        if (swap_bd_.size() != size_t(NC) * 8u * 10u * sb_dn_) swap_bd_.assign(size_t(NC) * 8u * 10u * sb_dn_, 0u);
+        struct SwapCtx {
+            const LaneTensors *le;
+            const uint8_t *g, *u, *d;
+            size_t r13, r2;
+            uint32_t sb_gu, sb_dn;
+            uint8_t *bg, *bd;
+        } ctx{&le, g_base, u_base, d_base, r13, r2, sb_gu_, sb_dn_, swap_bg_.data(), swap_bd_.data()};
+        // 608 total strips (144 gate + 144 up + 320 down) packed in parallel on warm 14-thread pool (~1.2 ms)
+        ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t nt, void *p) {
+            const auto &s = *static_cast<const SwapCtx *>(p);
+            std::vector<float> rows16(16u * TT_DS41_DIM);
+            constexpr uint32_t kTotal = 144u + 144u + 320u;
+            const uint32_t s0 = kTotal * tid / nt, s1 = kTotal * (tid + 1u) / nt;
+            for (uint32_t st = s0; st < s1; ++st) {
+                if (st < 288u) {
+                    const bool is_up = st >= 144u;
+                    const uint32_t ls = is_up ? (st - 144u) : st;
+                    const uint32_t c = ls / 36u, t = (is_up ? 36u : 0u) + (ls % 36u), ch = t & 7u, sl = t / 8u;
+                    const uint8_t *src = is_up ? s.u : s.g;
+                    const uint32_t ty = is_up ? s.le->u->type : s.le->g->type;
+                    for (uint32_t r = 0u; r < 16u; ++r) {
+                        ds41_dequant(ty, src + (size_t(ls) * 16u + r) * s.r13, rows16.data() + r * TT_DS41_DIM, TT_DS41_DIM);
+                    }
+                    uint8_t *dst = s.bg + ((size_t(c) * 8u + ch) * 9u + sl) * s.sb_gu;
+                    pack_bfp4_strip(rows16.data(), TT_DS41_DIM, dst);
+                } else {
+                    const uint32_t ls = st - 288u;
+                    const uint32_t c = ls / 80u, ds = ls % 80u, ch = ds & 7u, sl = ds / 8u;
+                    for (uint32_t r = 0u; r < 16u; ++r) {
+                        ds41_dequant(s.le->d->type, s.d + (size_t(ls) * 16u + r) * s.r2, rows16.data() + r * TT_DS41_MOE_INTER, TT_DS41_MOE_INTER);
+                    }
+                    uint8_t *dst = s.bd + ((size_t(c) * 8u + ch) * 10u + sl) * s.sb_dn;
+                    pack_bfp4_strip(rows16.data(), TT_DS41_MOE_INTER, dst);
+                }
+            }
+        }, &ctx);
+        for (size_t c = 0; c < NC; ++c) {
+            for (uint32_t ch = 0; ch < 8u; ++ch) {
+                rt_.session().write_dram(c, ch, gu_dram_[l] + uint64_t(q) * 9u * sb_gu_,
+                                         swap_bg_.data() + (c * 8u + ch) * 9u * sb_gu_, size_t(9u) * sb_gu_);
+                rt_.session().write_dram(c, ch, dn_dram_[l] + uint64_t(q) * 10u * sb_dn_,
+                                         swap_bd_.data() + (c * 8u + ch) * 10u * sb_dn_, size_t(10u) * sb_dn_);
+            }
+        }
+        slots_[l][e_out] = uint16_t(TT_DS41_SLOT_MISS);
+        slots_[l][e_in] = q;
+        for (size_t c = 0; c < NC; ++c) {
+            rt_.session().write_dram(c, 0u, slot_dram_[l], slots_[l].data(), TT_DS41_EXPERTS * 2u);
+        }
+        cold_dirty_ = true;
+        ++adapt_swaps_done_;
+    }
+
+    // Phase 3B: LFU-decay adaptive expert swapping across all layers (between decode steps when all chips are idle).
+    void adapt_experts() {
+        const auto t0 = std::chrono::steady_clock::now();
+        const uint32_t L = n_layers(), max_per_l = std::max<uint32_t>(1u, opt_.adapt_swaps);
+        uint32_t total_swaps = 0u;
+        constexpr uint32_t kMaxTotalSwaps = 40u;
+        for (uint32_t l = 0; l < L; ++l) {
+            for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) lfu_[l][e] *= 0.85f;
+            if (n_res_[l] == 0u || total_swaps >= kMaxTotalSwaps) continue;
+            for (uint32_t k = 0u; k < max_per_l && total_swaps < kMaxTotalSwaps; ++k) {
+                uint32_t best_cold = TT_DS41_EXPERTS, worst_res = TT_DS41_EXPERTS;
+                float best_cf = -1.0f, worst_rf = 1e30f;
+                for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+                    const float f = lfu_[l][e];
+                    if (slots_[l][e] & TT_DS41_SLOT_MISS) {
+                        if (f > best_cf) { best_cf = f; best_cold = e; }
+                    } else {
+                        if (f < worst_rf) { worst_rf = f; worst_res = e; }
+                    }
+                }
+                if (best_cold >= TT_DS41_EXPERTS || worst_res >= TT_DS41_EXPERTS) break;
+                if (best_cf <= worst_rf * 1.25f + 1.0f) break;
+                swap_expert(l, best_cold, worst_res);
+                ++total_swaps;
+            }
+        }
+        adapt_total_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
     // The prefill buffers (D3-5b-6), sized for kPfChunk tokens, after the decode weights:
@@ -943,7 +1123,7 @@ class Engine {
     void write_inputs(const std::vector<int32_t> &hist, uint32_t pos) {
         constexpr uint32_t D = TT_DS41_DIM;
         const uint32_t tok = uint32_t(hist.at(pos));
-        const size_t rb = embd_rb_ ? embd_rb_ : (embd_rb_ = size_t(D / 256u) * 176u);   // Q5_K: 176 B a 256-value block
+        const size_t rb = embd_rb_ ? embd_rb_ : (embd_rb_ = ds41_ggml_row_bytes(embd_->type, D));
         if (emb_buf_.size() != D) emb_buf_.resize(D);
         if (eng_buf_.size() != 2u * TT_DS41_ENGRAM_IN) eng_buf_.resize(2u * TT_DS41_ENGRAM_IN);
         int64_t rows[2][TT_DS41_ENGRAM_ROWS];
@@ -967,7 +1147,7 @@ class Engine {
             const uint32_t i0 = kTot * t / nt, i1 = kTot * (t + 1u) / nt;
             for (uint32_t idx = i0; idx < i1; ++idx) {
                 const uint32_t L = idx / TT_DS41_ENGRAM_ROWS, j = idx % TT_DS41_ENGRAM_ROWS;
-                ds41_dequant(c.self->etab_[L]->type, c.self->etab_[L]->data + size_t(c.rows[L][j]) * 144u, row, TT_DS41_ENGRAM_DIM);
+                ds41_dequant(c.self->etab_[L]->type, c.self->etab_[L]->data + size_t(c.rows[L][j]) * c.self->etab_rb_[L], row, TT_DS41_ENGRAM_DIM);
                 uint16_t *dst = c.eng + L * TT_DS41_ENGRAM_IN + j * TT_DS41_ENGRAM_DIM;
                 for (uint32_t d = 0u; d < TT_DS41_ENGRAM_DIM; ++d) dst[d] = q38_f32_to_bf16(row[d]);
             }
@@ -1084,14 +1264,15 @@ class Engine {
         const auto t1 = std::chrono::steady_clock::now();
         if (layer >= TT_DS41_LAYERS) throw std::runtime_error("ds41: lane record for layer " + std::to_string(layer));
         const auto &le = lane_[layer];
-        const size_t row13 = size_t(le.g->shape[0]) / 256u * block_bytes(le.g->type);
-        const size_t row2 = size_t(le.d->shape[0]) / 256u * block_bytes(le.d->type);
+        const size_t row13 = ds41_ggml_row_bytes(le.g->type, int64_t(le.g->shape[0]));
+        const size_t row2 = ds41_ggml_row_bytes(le.d->type, int64_t(le.d->shape[0]));
         // D5-2 / Phase 3: the record's missed experts (ascending id) on the warm AVX-512 lock-free pool
         Ds41LaneExpert exs[TT_DS41_TOP_K];
         float wts[TT_DS41_TOP_K];
         uint32_t nx = 0u;
         for (uint32_t j = 0; j < TT_DS41_TOP_K; ++j) {
             const uint32_t e = hdr[3 + j];
+            if (opt_.adapt_every > 0u && e < TT_DS41_EXPERTS) lfu_[layer][e] += 1.0f;   // Phase 3B: track all 6 routed experts (hits + misses)
             if (!(slots_[layer][e] & TT_DS41_SLOT_MISS)) continue;
             std::memcpy(&wts[nx], &hdr[9 + j], 4);
             // Phase 2B: arenas_ is the 2-slot prefill staging buffer, so decode CPU lane reads directly from mmap'd pack pages
@@ -1116,15 +1297,6 @@ class Engine {
         lane_write_ms_ += std::chrono::duration<double, std::milli>(t3 - t2).count();
     }
 
-    static size_t block_bytes(uint32_t type) {
-        switch (type) {
-        case 16: return 66;     // IQ2_XXS
-        case 17: return 74;     // IQ2_XS
-        case 29: return 56;     // IQ1_M
-        default: throw std::runtime_error("ds41: the lane has no row size for ggml type " + std::to_string(type));
-        }
-    }
-
     struct LaneTensors {
         const GgufTensor *g = nullptr, *u = nullptr, *d = nullptr;
     };
@@ -1143,10 +1315,18 @@ class Engine {
     double theta_ = 10000.0, cmp_theta_ = 160000.0, factor_ = 16.0, beta_fast_ = 32.0, beta_slow_ = 1.0, orig_ctx_ = 65536.0;
     std::vector<std::vector<uint16_t>> slots_;
     LaneTensors lane_[TT_DS41_LAYERS];
+    uint32_t gu_dram_[TT_DS41_LAYERS] = {}, dn_dram_[TT_DS41_LAYERS] = {}, slot_dram_[TT_DS41_LAYERS] = {}, n_res_[TT_DS41_LAYERS] = {};
+    uint32_t sb_gu_ = 0u, sb_dn_ = 0u;
+    bool cold_gu_bfp4_[TT_DS41_LAYERS] = {}, cold_dn_bfp4_[TT_DS41_LAYERS] = {};
+    float lfu_[TT_DS41_LAYERS][TT_DS41_EXPERTS] = {};
+    uint64_t decode_steps_ = 0ull, adapt_swaps_done_ = 0ull;
+    double adapt_total_ms_ = 0.0;
+    bool cold_dirty_ = false;
+    std::vector<uint8_t> swap_bg_, swap_bd_;
     uint32_t last_kv_with_keys_ = 0u;
     std::vector<int64_t> tmap_, mult_, primes_, offs_;
     const GgufTensor *embd_ = nullptr;
-    size_t embd_rb_ = 0;
+    size_t embd_rb_ = 0, etab_rb_[2] = {0, 0};
     const GgufTensor *etab_[2] = {nullptr, nullptr};
     uint32_t gdesc_ = 0, embed_in_ = 0, engram_in_ = 0, rope_in_ = 0, lane_rec_ = 0, dump_dram_ = 0;
     float rope_fr_plain_[TT_DS41_ROPE_DIM / 2u] = {}, rope_fr_yarn_[TT_DS41_ROPE_DIM / 2u] = {};

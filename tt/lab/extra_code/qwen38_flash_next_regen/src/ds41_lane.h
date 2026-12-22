@@ -9,6 +9,9 @@
 // n values of a GGUF tensor of ggml type `type` starting at `src` (whole blocks) to F32.
 void ds41_dequant(uint32_t type, const void *src, float *dst, int64_t n);
 
+// Phase 4: byte size of a row of `n` elements of any ggml type `type` (delegates to ggml_row_size).
+size_t ds41_ggml_row_bytes(uint32_t type, int64_t n);
+
 // One routed expert's rows in the pack: w1 / w3 [2304 rows of 5120], w2 [5120 rows of 2304], their ggml types.
 // D3-5b-5: with `part` set, the rows are read from the cold arenas instead: part[c] = chip c's entry (its 576 w1 rows from 576 c,
 // then its 576 w3 rows, then its 1,280 w2 rows from 1,280 c), the same bytes as the pack's (w1 / w3 / w2 are ignored).
