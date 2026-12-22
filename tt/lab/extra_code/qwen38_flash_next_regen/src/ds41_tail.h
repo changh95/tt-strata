@@ -64,7 +64,7 @@ static void ds41_engram(const Ds41TailDesc &t) {
 }
 
 // The final collapse with the owners' last pre-mix, output_norm, the head and the greedy token. Root returns (token, logit).
-static uint32_t ds41_head(const Ds41TailDesc &t, float &best) {
+static uint32_t ds41_head(const Ds41TailDesc &t, float &best, bool bf16_logits = false) {
     const bool helper = !g_cfg.is_lead;
     const bool owner = ds41_mhc_is_owner();
     const uint32_t o = g_cfg.helper_idx, c = g_cfg.chip_idx;
@@ -130,6 +130,14 @@ static uint32_t ds41_head(const Ds41TailDesc &t, float &best) {
                 best = pv;
                 token = pr[1];
             }
+        }
+        if (bf16_logits) {                                                // Phase 3: in-place F32 -> BF16 (2x faster non-greedy readback)
+            const float *lf = (const float *)TT_DS41_L1_HEAD_LOGITS_ADDR;
+            uint16_t *lb = (uint16_t *)TT_DS41_L1_HEAD_LOGITS_ADDR;
+            for (uint32_t j = 0u; j < TT_DS41_VOCAB_CHIP; ++j) {
+                lb[j] = q38_f32_to_bf16(lf[j]);
+            }
+            FENCE_L1();
         }
         round_release(seq);
     } else {

@@ -98,11 +98,12 @@ class Serve {
 
   private:
     int32_t pick(uint32_t pos) {
-        const int32_t greedy = int32_t(eng_.step(hist_, pos, true));
-        if (!sampler_->needs_logits()) {
+        const bool need = sampler_->needs_logits();
+        const int32_t greedy = int32_t(eng_.step(hist_, pos, true, nullptr, nullptr, need));
+        if (!need) {
             return sampler_->pick(nullptr, greedy);
         }
-        eng_.read_logits(logits_);
+        eng_.read_logits_bf16(logits_);
         return sampler_->pick(logits_.data(), greedy);
     }
 

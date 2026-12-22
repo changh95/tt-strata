@@ -27,6 +27,8 @@ void ds41_lane_expert(const Ds41LaneExpert &e, const float *x, float wt, float l
 struct Ds41LanePool;
 Ds41LanePool *ds41_lane_pool_create(uint32_t threads);
 void ds41_lane_pool_destroy(Ds41LanePool *pool);
+// Phase 3: run a parallel callback on the warm lock-free pool (used for Engram dequant & cold-slot streaming).
+void ds41_lane_pool_run(Ds41LanePool *pool, void (*fn)(uint32_t t, uint32_t nt, void *ctx), void *ctx);
 
 // D5-2: one lane record at once: y[5120] += sum over the n experts, in the given order, of w2_e . (wt_e * swiglu(w1_e . x, w3_e . x)).
 // Bit for bit what n calls of ds41_lane_expert in that order give: the same vec_dot for every row, x and each hidden quantized the

@@ -167,8 +167,9 @@ static void ds41_dump_state(uint32_t dst) {
         {
             const Ds41MoeDesc md = *(const Ds41MoeDesc *)TT_DS41_L1_ATT_MISC_ADDR;
             const bool lane = (g.flags & TT_DS41_FWD_LANE) != 0u;
+            const uint64_t lane_host = lane ? ((uint64_t(g.lane_rec_host_hi) << 32) | g.lane_rec_host_lo) : 0ull;
             ds41_moe_layer(md, (const float *)TT_DS41_L1_ATT_MISC_ADDR + TT_DS41_MOE_MISC_BIAS, lane ? g.lane_rec_dram : 0u,
-                           (cmd.seq << 6) | l, l);
+                           (cmd.seq << 6) | l, l, lane_host);
         }
         if (owner) {
             ds41_mhc_post_owner(TT_BM_L1_SUB_BUF_ADDR + o * TT_DS41_MHC_DIMS * 4u);
@@ -183,7 +184,7 @@ static void ds41_dump_state(uint32_t dst) {
         ds41_root_load_mcast(g.tail_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 64u);
         const Ds41TailDesc td = *(const Ds41TailDesc *)TT_DS41_L1_ATT_MISC_ADDR;
         float best = 0.0f;
-        const uint32_t tok = ds41_head(td, best);
+        const uint32_t tok = ds41_head(td, best, (g.flags & TT_DS41_FWD_LOGITS_BF16) != 0u);
         if (root) {
             st.top1_tok[0] = int32_t(tok);
             st.top1_logit[0] = best;

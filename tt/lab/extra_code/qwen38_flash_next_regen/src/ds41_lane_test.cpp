@@ -65,8 +65,9 @@ double ms_since(std::chrono::steady_clock::time_point t) {
 
 int main(int argc, char **argv) {
     const uint32_t records = argc > 1 ? uint32_t(std::atoi(argv[1])) : 20u;
+    const uint32_t threads = argc > 2 ? uint32_t(std::atoi(argv[2])) : 7u;
     std::mt19937 rng(12345u);
-    Ds41LanePool *pool = ds41_lane_pool_create(7u);
+    Ds41LanePool *pool = ds41_lane_pool_create(threads);
     bool ok = true;
     const uint32_t types[3][2] = {{16u, 17u}, {17u, 16u}, {29u, 29u}};
     for (const auto &ty : types) {

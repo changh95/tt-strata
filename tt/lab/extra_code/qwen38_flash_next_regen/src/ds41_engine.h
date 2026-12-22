@@ -41,7 +41,7 @@ struct Options {
     uint32_t max_ctx = 8192u;           // KV caches are sized for it
     uint32_t n_layers = TT_DS41_LAYERS;
     bool lane = true;
-    uint32_t lane_threads = 7u;
+    uint32_t lane_threads = 14u;        // Phase 3: all 14 SMT threads on taskset -c 1-7,9-15 with AVX-512 iq512x_rows
     bool dump = false;
     bool cold_arena = false;    // D3-5b-5: pin the cold experts' IQ codes for the prefill (ds41-run --prefill)
 };
@@ -77,6 +77,7 @@ class Engine {
         for (auto &a : arenas_) {
             if (a.pinned) rt_.session().unpin_host_ro(a);
         }
+        if (lane_mbox_.pinned) rt_.session().unpin_host_ro(lane_mbox_);
         ds41_lane_pool_destroy(lane_pool_);
     }
 
@@ -89,7 +90,7 @@ class Engine {
         ttq_ = std::make_unique<TtqFile>((o.weights_dir + "/ds41-bfp4e-bfp8d.ttq").c_str());
         open_pack();
         read_meta();
-        if (o.lane && !lane_pool_) lane_pool_ = ds41_lane_pool_create(o.lane_threads);   // D5-2: the lane's persistent threads
+        if (o.lane && !lane_pool_) lane_pool_ = ds41_lane_pool_create(o.lane_threads);   // D5-2 / Phase 3: lock-free spin pool
         const auto t0 = std::chrono::steady_clock::now();
         load();
         load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -107,12 +108,14 @@ class Engine {
     void reset_profile() { prof_ = Profile{}; }
 
     // One token: returns the greedy next token (and its logit) when head, else 0. history = the sequence so far incl. this token.
-    uint32_t step(const std::vector<int32_t> &history, uint32_t pos, bool head, float *logit = nullptr, double *ms = nullptr) {
+    uint32_t step(const std::vector<int32_t> &history, uint32_t pos, bool head, float *logit = nullptr, double *ms = nullptr,
+                  bool bf16_logits = false) {
         if (pos >= opt_.max_ctx) {
             throw std::runtime_error("ds41: position past max_ctx");
         }
         write_inputs(history, pos);
-        uint32_t flags = (head ? TT_DS41_FWD_HEAD : 0u) | (opt_.lane ? TT_DS41_FWD_LANE : 0u) | (opt_.dump ? TT_DS41_FWD_DUMP : 0u);
+        uint32_t flags = (head ? TT_DS41_FWD_HEAD : 0u) | (opt_.lane ? TT_DS41_FWD_LANE : 0u) | (opt_.dump ? TT_DS41_FWD_DUMP : 0u) |
+                         ((head && bf16_logits) ? TT_DS41_FWD_LOGITS_BF16 : 0u);
         BmStatus st{};
         const auto t0 = std::chrono::steady_clock::now();
         run_forward(pos, flags, st);
@@ -129,6 +132,14 @@ class Engine {
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
             rt_.session().read_root_l1(c, TT_DS41_L1_HEAD_LOGITS_ADDR, f.data(), f.size() * 4u);
             for (uint32_t i = 0; i < TT_DS41_VOCAB_CHIP; ++i) out[c * TT_DS41_VOCAB_CHIP + i] = q38_f32_to_bf16(f[i]);
+        }
+    }
+
+    // Phase 3: read BF16 logits directly (step called with bf16_logits = true -> 2x smaller PCIe readback: 64.6 KB/chip vs 129.3 KB).
+    void read_logits_bf16(std::vector<uint16_t> &out) {
+        out.resize(TT_DS41_VOCAB);
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            rt_.session().read_root_l1(c, TT_DS41_L1_HEAD_LOGITS_ADDR, out.data() + c * TT_DS41_VOCAB_CHIP, TT_DS41_VOCAB_CHIP * 2u);
         }
     }
 
@@ -744,6 +755,17 @@ class Engine {
         gd.embed_in_dram = embed_in_ = rt_.alloc_dram_ch0(D * 4u);
         gd.engram_in_dram = engram_in_ = rt_.alloc_dram_ch0(2u * TT_DS41_ENGRAM_IN * 2u);
         gd.lane_rec_dram = lane_rec_ = rt_.alloc_dram_ch0(64u + D * 2u);
+        // Phase 3: pinned device-writable 2 MiB host mailbox on chip 0 (eliminates BAR MMIO polling & 10 KB read_dram per layer)
+        if (opt_.lane && !lane_mbox_.pinned) {
+            lane_mbox_ = rt_.session().alloc_host_arena(0u, 2u << 20);
+            rt_.session().pin_host_arena_rw(lane_mbox_);
+            if (lane_mbox_.pinned && lane_mbox_.iova != 0u) {
+                gd.lane_rec_host_lo = uint32_t(lane_mbox_.iova);
+                gd.lane_rec_host_hi = uint32_t(lane_mbox_.iova >> 32);
+                std::fprintf(stderr, "[ds41] CPU lane mailbox: pinned 2 MiB host RAM (IOVA 0x%llx, %u threads, AVX-512)\n",
+                             (unsigned long long)lane_mbox_.iova, opt_.lane_threads);
+            }
+        }
         gd.dump_dram = dump_dram_ = opt_.dump ? rt_.alloc_dram_ch0(L * TT_DS41_HC * D * 4u) : 0u;
         std::vector<uint8_t> desc(TT_DS41_FWD_DESC_BYTES, 0u);
         std::memcpy(desc.data(), &gd, sizeof(gd));
@@ -922,25 +944,41 @@ class Engine {
         constexpr uint32_t D = TT_DS41_DIM;
         const uint32_t tok = uint32_t(hist.at(pos));
         const size_t rb = embd_rb_ ? embd_rb_ : (embd_rb_ = size_t(D / 256u) * 176u);   // Q5_K: 176 B a 256-value block
-        std::vector<float> e(D);
-        ds41_dequant(embd_->type, embd_->data + tok * rb, e.data(), D);
-        std::vector<uint16_t> eg(2u * TT_DS41_ENGRAM_IN);
+        if (emb_buf_.size() != D) emb_buf_.resize(D);
+        if (eng_buf_.size() != 2u * TT_DS41_ENGRAM_IN) eng_buf_.resize(2u * TT_DS41_ENGRAM_IN);
         int64_t rows[2][TT_DS41_ENGRAM_ROWS];
         engram_rows(hist, pos, rows);
-        std::vector<float> row(TT_DS41_ENGRAM_DIM);
-        for (uint32_t L = 0; L < 2u; ++L) {
-            for (uint32_t j = 0; j < TT_DS41_ENGRAM_ROWS; ++j) {
-                ds41_dequant(etab_[L]->type, etab_[L]->data + size_t(rows[L][j]) * 144u, row.data(), TT_DS41_ENGRAM_DIM);
-                for (uint32_t d = 0; d < TT_DS41_ENGRAM_DIM; ++d) eg[L * TT_DS41_ENGRAM_IN + j * TT_DS41_ENGRAM_DIM + d] = q38_f32_to_bf16(row[d]);
+        // Phase 3: parallelize embedding + 48 Engram dequants across the warm lock-free pool (zero mallocs, < 0.1 ms)
+        struct InCtx {
+            const Engine *self;
+            uint32_t tok;
+            size_t rb;
+            const int64_t (*rows)[TT_DS41_ENGRAM_ROWS];
+            float *emb;
+            uint16_t *eng;
+        } ctx{this, tok, rb, rows, emb_buf_.data(), eng_buf_.data()};
+        ds41_lane_pool_run(lane_pool_, [](uint32_t t, uint32_t nt, void *p) {
+            const auto &c = *static_cast<const InCtx *>(p);
+            if (t == 0u) {
+                ds41_dequant(c.self->embd_->type, c.self->embd_->data + size_t(c.tok) * c.rb, c.emb, TT_DS41_DIM);
             }
-        }
+            constexpr uint32_t kTot = 2u * TT_DS41_ENGRAM_ROWS;            // 48 Engram rows
+            float row[TT_DS41_ENGRAM_DIM];
+            const uint32_t i0 = kTot * t / nt, i1 = kTot * (t + 1u) / nt;
+            for (uint32_t idx = i0; idx < i1; ++idx) {
+                const uint32_t L = idx / TT_DS41_ENGRAM_ROWS, j = idx % TT_DS41_ENGRAM_ROWS;
+                ds41_dequant(c.self->etab_[L]->type, c.self->etab_[L]->data + size_t(c.rows[L][j]) * 144u, row, TT_DS41_ENGRAM_DIM);
+                uint16_t *dst = c.eng + L * TT_DS41_ENGRAM_IN + j * TT_DS41_ENGRAM_DIM;
+                for (uint32_t d = 0u; d < TT_DS41_ENGRAM_DIM; ++d) dst[d] = q38_f32_to_bf16(row[d]);
+            }
+        }, &ctx);
         float rope3[3u * TT_DS41_ROPE_DIM];
         fill_rope_row(pos, false, rope3);
         fill_rope_row(pos, true, rope3 + TT_DS41_ROPE_DIM);
         fill_rope_row(pos > 0u ? pos - 1u : 0u, true, rope3 + 2u * TT_DS41_ROPE_DIM);
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
-            rt_.session().write_dram(c, 0u, embed_in_, e.data(), D * 4u);
-            rt_.session().write_dram(c, 0u, engram_in_, eg.data(), eg.size() * 2u);
+            rt_.session().write_dram(c, 0u, embed_in_, emb_buf_.data(), D * 4u);
+            rt_.session().write_dram(c, 0u, engram_in_, eng_buf_.data(), eng_buf_.size() * 2u);
             rt_.session().write_dram(c, 0u, rope_in_, rope3, sizeof(rope3));
         }
     }
@@ -966,13 +1004,20 @@ class Engine {
         lane_experts_ = 0u;
         lane_read_ms_ = lane_compute_ms_ = lane_write_ms_ = 0.0;
         const auto t0 = std::chrono::steady_clock::now();
+        uint32_t poll_i = 0u;
+        const bool fast_mbox = (flags & TT_DS41_FWD_LANE) != 0u && lane_mbox_.pinned && lane_mbox_.iova != 0u;
         for (;;) {
             if (flags & TT_DS41_FWD_LANE) serve_lane(cmd.seq);
-            bool done = true;
-            for (size_t c = 0; c < TT_DS41_CHIPS; ++c) done = done && rt_.session().read_root_l1_u32(c, TT_BM_L1_STATUS_ADDR) == cmd.seq;
-            if (done) break;
-            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 120.0) {
-                throw std::runtime_error("ds41: forward timed out at position " + std::to_string(pos));
+            // Phase 3: when polling pinned host mailbox in CPU cache, throttle BAR STATUS checks (~1 us) to keep PCIe bus quiet
+            if (!fast_mbox || (++poll_i & 127u) == 0u) {
+                if (rt_.session().read_root_l1_u32(0u, TT_BM_L1_STATUS_ADDR) == cmd.seq) {
+                    bool done = true;
+                    for (size_t c = 1; c < TT_DS41_CHIPS; ++c) done = done && rt_.session().read_root_l1_u32(c, TT_BM_L1_STATUS_ADDR) == cmd.seq;
+                    if (done) break;
+                }
+                if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 120.0) {
+                    throw std::runtime_error("ds41: forward timed out at position " + std::to_string(pos));
+                }
             }
         }
         const double fwd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1010,22 +1055,38 @@ class Engine {
 
     void serve_lane(uint32_t seq) {
         uint32_t hdr[16];
-        rt_.session().read_dram(0u, 0u, lane_rec_, hdr, 64u);
+        const bool use_mbox = lane_mbox_.pinned && lane_mbox_.iova != 0u;
+        if (use_mbox) {
+            const uint32_t tag = *reinterpret_cast<const volatile uint32_t *>(lane_mbox_.va);
+            if (tag == last_tag_ || (tag >> 6) != (seq & 0x03FFFFFFu)) return;
+            std::atomic_thread_fence(std::memory_order_acquire);
+            std::memcpy(hdr, lane_mbox_.va, 64u);
+        } else {
+            rt_.session().read_dram(0u, 0u, lane_rec_, hdr, 64u);
+            const uint32_t tag = hdr[0];
+            if (tag == last_tag_ || (tag >> 6) != (seq & 0x03FFFFFFu)) return;
+        }
         const uint32_t tag = hdr[0];
-        if (tag == last_tag_ || (tag >> 6) != (seq & 0x03FFFFFFu)) return;
         const auto t0 = std::chrono::steady_clock::now();
         const uint32_t layer = hdr[1];
-        std::vector<uint16_t> xb(TT_DS41_DIM);
-        rt_.session().read_dram(0u, 0u, lane_rec_ + 64u, xb.data(), TT_DS41_DIM * 2u);
-        std::vector<float> x(TT_DS41_DIM), y(TT_DS41_DIM, 0.0f);
-        for (uint32_t i = 0; i < TT_DS41_DIM; ++i) x[i] = q38_bf16_to_f32(xb[i]);
+        if (lane_xb_.size() != TT_DS41_DIM) lane_xb_.resize(TT_DS41_DIM);
+        if (lane_x_.size() != TT_DS41_DIM) lane_x_.resize(TT_DS41_DIM);
+        if (lane_y_.size() != TT_DS41_DIM) lane_y_.resize(TT_DS41_DIM);
+        if (use_mbox) {
+            std::memcpy(lane_xb_.data(), lane_mbox_.va + 64u, TT_DS41_DIM * 2u);
+        } else {
+            rt_.session().read_dram(0u, 0u, lane_rec_ + 64u, lane_xb_.data(), TT_DS41_DIM * 2u);
+        }
+        for (uint32_t i = 0; i < TT_DS41_DIM; ++i) {
+            lane_x_[i] = q38_bf16_to_f32(lane_xb_[i]);
+            lane_y_[i] = 0.0f;
+        }
         const auto t1 = std::chrono::steady_clock::now();
         if (layer >= TT_DS41_LAYERS) throw std::runtime_error("ds41: lane record for layer " + std::to_string(layer));
         const auto &le = lane_[layer];
         const size_t row13 = size_t(le.g->shape[0]) / 256u * block_bytes(le.g->type);
         const size_t row2 = size_t(le.d->shape[0]) / 256u * block_bytes(le.d->type);
-        // D5-2: the record's missed experts (its picks are in ascending id) in one call on the persistent pool, the same sums in the
-        // same order as one ds41_lane_expert call each
+        // D5-2 / Phase 3: the record's missed experts (ascending id) on the warm AVX-512 lock-free pool
         Ds41LaneExpert exs[TT_DS41_TOP_K];
         float wts[TT_DS41_TOP_K];
         uint32_t nx = 0u;
@@ -1039,11 +1100,11 @@ class Engine {
                               reinterpret_cast<const uint8_t *>(le.d->data) + size_t(e) * TT_DS41_DIM * row2, le.g->type, le.d->type, nullptr};
             exs[nx++] = ex;
         }
-        ds41_lane_layer(lane_pool_, exs, wts, nx, x.data(), clamp_.at(layer), y.data());
+        ds41_lane_layer(lane_pool_, exs, wts, nx, lane_x_.data(), clamp_.at(layer), lane_y_.data());
         lane_experts_ += nx;
         const auto t2 = std::chrono::steady_clock::now();
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
-            rt_.session().write_root_l1(c, TT_DS41_L1_LANE_P3_ADDR, y.data() + c * TT_DS41_DIM_CHIP, TT_DS41_DIM_CHIP * 4u);
+            rt_.session().write_root_l1(c, TT_DS41_L1_LANE_P3_ADDR, lane_y_.data() + c * TT_DS41_DIM_CHIP, TT_DS41_DIM_CHIP * 4u);
             rt_.session().write_root_l1_u32(c, TT_DS41_L1_LANE_SEQ_ADDR, tag);
         }
         last_tag_ = tag;
@@ -1094,6 +1155,9 @@ class Engine {
     bool prof_on_ = false;
     Profile prof_;
     Ds41LanePool *lane_pool_ = nullptr;
+    PinnedHostArena lane_mbox_{};
+    std::vector<float> emb_buf_, lane_x_, lane_y_;
+    std::vector<uint16_t> eng_buf_, lane_xb_;
     std::vector<PinnedHostArena> arenas_;
     uint64_t cold_slot_stride_ = 0ull;
     std::vector<std::vector<ColdEnt>> layer_ents_;

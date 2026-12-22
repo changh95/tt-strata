@@ -76,8 +76,33 @@ struct Ds41MvTask {
 // [5120]) at lane_rec + 64; the host computes the missed experts from the pack's codes and writes each chip's 1,280-value slice of
 // their sum into its root's TT_DS41_L1_LANE_P3_ADDR, then `tag` into TT_DS41_L1_LANE_SEQ_ADDR. Every root adds that slice to its
 // down sums after the shared expert (the device sums resident picks, shared, then the lane).
+// Phase 3: write `bytes` from L1 `src` to pinned device-writable host mailbox at PCIe IOVA `dst` (non-posted NoC writes to
+// TT_BM_PCIE_COORD, restoring NOC_RET_ADDR_MID = 0; exact silicon-proven sequence of qwen38_bm_moe.h:766).
+[[gnu::noinline, gnu::optimize("Os")]] static void ds41_lane_pcie_write(uint64_t dst, uint32_t src, uint32_t bytes) {
+    auto *b = (volatile uint32_t *)(NOC0_BASE + NOC_WRITE_BUF * NOC_CMD_BUF_OFFSET);
+    FENCE_L1();
+    while (bytes != 0u) {
+        const uint32_t len = (bytes < 16384u) ? bytes : 16384u;
+        while (b[NOC_CMD_CTRL >> 2]) {
+        }
+        b[NOC_TARG_ADDR_LO >> 2] = src;
+        b[NOC_RET_ADDR_LO >> 2] = uint32_t(dst);
+        b[NOC_RET_ADDR_MID >> 2] = uint32_t(dst >> 32);
+        b[NOC_RET_ADDR_HI >> 2] = TT_BM_PCIE_COORD;
+        b[NOC_PACKET_TAG >> 2] = ID_SYNC << 10;
+        b[NOC_AT_LEN_BE >> 2] = len;
+        b[NOC_CMD_CTRL >> 2] = 1u;
+        src += len;
+        dst += len;
+        bytes -= len;
+    }
+    while (b[NOC_CMD_CTRL >> 2]) {
+    }
+    b[NOC_RET_ADDR_MID >> 2] = 0u;
+}
+
 static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lane_rec = 0u, uint32_t lane_tag = 0u,
-                           uint32_t layer = 0u) {
+                           uint32_t layer = 0u, uint64_t lane_host = 0ull) {
     const bool helper = !g_cfg.is_lead;
     const bool root = g_cfg.core_idx == 0u;
     const uint32_t c = g_cfg.chip_idx;
@@ -142,9 +167,7 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
             dst[i] = src[i];
         }
         mcast_all_src_dst(TT_DS41_L1_MOE_PICKS_ADDR, TT_DS41_L1_MOE_PICKS_ADDR, 128u);
-        if (lane_rec != 0u && pk.n_miss != 0u && c == 0u) {
-            noc_write_async(g_cfg.dram_coord[0], lane_rec + 64u, TT_BM_L1_X_ACT_ADDR, TT_DS41_DIM * 2u, ID_SYNC);
-            noc_wait_id(NOC0_BASE, ID_SYNC);
+        if ((lane_rec != 0u || lane_host != 0ull) && pk.n_miss != 0u && c == 0u) {
             uint32_t *hdr = (uint32_t *)(TT_DS41_L1_ROOT_VEC_ADDR + 1024u);
             hdr[0] = lane_tag;
             hdr[1] = layer;
@@ -157,8 +180,20 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
                 hdr[j] = 0u;
             }
             FENCE_L1();
-            noc_write_async(g_cfg.dram_coord[0], lane_rec, TT_DS41_L1_ROOT_VEC_ADDR + 1024u, 64u, ID_SYNC);
-            noc_wait_id(NOC0_BASE, ID_SYNC);
+            if (lane_host != 0ull) {
+                // Phase 3: write X_ACT straight into pinned host RAM, 64 B PCIe read-fence (ordering), then 64 B header with tag
+                ds41_lane_pcie_write(lane_host + 64ull, TT_BM_L1_X_ACT_ADDR, TT_DS41_DIM * 2u);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+                noc_read_pcie_async(lane_host, TT_DS41_L1_ROOT_VEC_ADDR + 1088u, 64u, ID_SYNC);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+                ds41_lane_pcie_write(lane_host, TT_DS41_L1_ROOT_VEC_ADDR + 1024u, 64u);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+            } else {
+                noc_write_async(g_cfg.dram_coord[0], lane_rec + 64u, TT_BM_L1_X_ACT_ADDR, TT_DS41_DIM * 2u, ID_SYNC);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+                noc_write_async(g_cfg.dram_coord[0], lane_rec, TT_DS41_L1_ROOT_VEC_ADDR + 1024u, 64u, ID_SYNC);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+            }
         }
         ds41_prof(DS41_PD_M2);
         round_release(seq);
@@ -335,7 +370,7 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
         bm_ring_ag_prime(TT_BM_L1_SUB_BUF_ADDR, kDn * 64u);
         round_collect(g_cfg.num_helpers, seq);
         ds41_prof(DS41_PD_M5);
-        if (lane_rec != 0u && pk.n_miss != 0u) {
+        if ((lane_rec != 0u || lane_host != 0ull) && pk.n_miss != 0u) {
             while (*(volatile uint32_t *)TT_DS41_L1_LANE_SEQ_ADDR != lane_tag) {
                 FENCE();
             }
