@@ -84,21 +84,44 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
     constexpr uint32_t kRtr = TT_DS41_EXPERTS / 16u;                  // 24
     constexpr uint32_t kShGu = TT_DS41_MOE_GU_STRIPS;                 // 72
 
-    // M1: router + shared w1 / w3 -> root SUB_BUF strips [0, 24) and [24, 96).
+    // M1: router (D5-2: helpers apply sqrt(softplus(logit)) in parallel) + shared w1 / w3 -> root SUB_BUF strips [0, 24) and [24, 96).
     ++g_round;
     uint32_t seq = g_round;
     if (helper) {
-        const Ds41MvSeg seg[2] = {{m.rtr_dram, m.rtr_sb, TT_Q38_WFMT_BF16, TT_DS41_DIM, TT_BM_L1_X_ACT_ADDR, kRtr, 0u},
-                                  {m.shgu_dram, m.shgu_sb, TT_Q38_WFMT_BFP8, TT_DS41_DIM, TT_BM_L1_X_ACT_ADDR, kShGu, kRtr}};
-        ds41_mv_segs(seg, 2u, TT_BM_L1_SUB_BUF_ADDR);
-        round_contribute(0u, 0u, 0u, g_cfg.helper_idx, seq);
+        const uint32_t h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
+        uint32_t cur_fmt = 0xFFFFFFFFu, cur_x = 0xFFFFFFFFu;
+        uint32_t wr_infl = 0u, i = 0u;
+        for (uint32_t j = h; j < kRtr + kShGu; j += nh, ++i) {
+            const uint32_t out_l1 = TT_DS41_L1_GEN_SCRATCH_ADDR + (i & 7u) * 64u;
+            if (wr_infl == 8u) {
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+                wr_infl = 0u;
+            }
+            if (j < kRtr) {
+                ds41_mv_one(j & 7u, m.rtr_dram + (j >> 3) * m.rtr_sb, m.rtr_sb, TT_Q38_WFMT_BF16, TT_DS41_DIM,
+                            TT_BM_L1_X_ACT_ADDR, out_l1, cur_fmt, cur_x);
+                float *r = (float *)out_l1;
+                for (uint32_t l = 0u; l < 16u; ++l) {
+                    r[l] = q38_sqrtf(q38_softplus(r[l]));
+                }
+                FENCE_L1();
+            } else {
+                const uint32_t s = j - kRtr;
+                ds41_mv_one(s & 7u, m.shgu_dram + (s >> 3) * m.shgu_sb, m.shgu_sb, TT_Q38_WFMT_BFP8, TT_DS41_DIM,
+                            TT_BM_L1_X_ACT_ADDR, out_l1, cur_fmt, cur_x);
+            }
+            noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + j * 64u, out_l1, 64u, ID_SYNC);
+            ++wr_infl;
+        }
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        round_contribute(0u, 0u, 0u, h, seq);
         wait_round(seq);
     } else if (root) {
         round_collect(g_cfg.num_helpers, seq);
         ds41_prof(DS41_PD_M1);
-        // M2: the routing and the picks' slots
+        // M2: the routing (single-pass top-6 on M1's precomputed scores) and the picks' slots
         auto &pk = *(Ds41MoePicks *)(TT_DS41_L1_MOE_PICKS_ADDR + 128u);   // the root's source copy
-        ds41_route((const float *)TT_BM_L1_SUB_BUF_ADDR, bias, pk.ids, pk.wts);
+        ds41_route_from_scores((const float *)TT_BM_L1_SUB_BUF_ADDR, bias, pk.ids, pk.wts);
         noc_read_async(g_cfg.dram_coord[0], m.slot_dram, TT_DS41_L1_ROOT_VEC_ADDR, TT_DS41_EXPERTS * 2u, ID_SYNC);
         noc_wait_id(NOC0_BASE, ID_SYNC);
         const uint16_t *tab = (const uint16_t *)TT_DS41_L1_ROOT_VEC_ADDR;
@@ -133,6 +156,7 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
             for (uint32_t j = 15u; j < 16u; ++j) {
                 hdr[j] = 0u;
             }
+            FENCE_L1();
             noc_write_async(g_cfg.dram_coord[0], lane_rec, TT_DS41_L1_ROOT_VEC_ADDR + 1024u, 64u, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
         }
@@ -194,6 +218,7 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
                     }
                     hb[l] = q38_f32_to_bf16(v);
                 }
+                FENCE_L1();
                 noc_write_async(g_cfg.root_noc0, TT_DS41_L1_MOE_H_AG_ADDR + c * 8192u + (p * TT_DS41_INTER_CHIP + t * 16u) * 2u,
                                 TT_DS41_L1_GEN_SCRATCH_ADDR + 0x2000u + i * 64u, 32u, ID_SYNC);
             }
@@ -290,6 +315,7 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
             for (uint32_t l = 0u; l < 16u; ++l) {
                 out[l] = acc[l];
             }
+            FENCE_L1();
             noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + c * kDn * 64u + s * 64u, TT_DS41_L1_GEN_SCRATCH_ADDR + 0x3000u, 64u,
                             ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);

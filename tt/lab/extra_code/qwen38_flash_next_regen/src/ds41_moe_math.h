@@ -18,27 +18,28 @@
 // The routing of one token (ds_ref.route): s_e = sqrt(softplus(logit_e)) in FP32; the k experts with the largest s_e + bias_e (ties to
 // the lower id); weights = s of those / (sum + 1e-20) * 1.5. ids[] and wts[] come out in ascending expert id (the order the MoE sums
 // them in: ds_ref adds the experts of torch.unique(idx)).
-static inline void ds41_route(const float *logits, const float *bias, uint32_t *ids, float *wts) {
-    float s[TT_DS41_EXPERTS];
-    for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
-        s[e] = q38_sqrtf(q38_softplus(logits[e]));
-    }
+// D5-2: single-pass top-k keeping pick[0..k-1] in exact (score+bias descending, id ascending) order, so the weight sum and ties match
+// the 6-pass scan bit for bit; ds41_route_from_scores takes precomputed s[] from M1's helpers.
+static inline void ds41_route_from_scores(const float *s, const float *bias, uint32_t *ids, float *wts) {
     uint32_t pick[TT_DS41_TOP_K];
+    float pv[TT_DS41_TOP_K];
     for (uint32_t j = 0u; j < TT_DS41_TOP_K; ++j) {
-        uint32_t best = 0xFFFFFFFFu;
-        float bv = 0.0f;
-        for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
-            bool taken = false;
-            for (uint32_t i = 0u; i < j; ++i) {
-                taken = taken || pick[i] == e;
-            }
-            const float v = s[e] + bias[e];
-            if (!taken && (best == 0xFFFFFFFFu || v > bv)) {
-                best = e;
-                bv = v;
-            }
+        pick[j] = 0xFFFFFFFFu;
+        pv[j] = 0.0f;
+    }
+    for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+        const float v = s[e] + bias[e];
+        if (pick[TT_DS41_TOP_K - 1u] != 0xFFFFFFFFu && !(v > pv[TT_DS41_TOP_K - 1u])) {
+            continue;
         }
-        pick[j] = best;
+        uint32_t pos = TT_DS41_TOP_K - 1u;
+        while (pos > 0u && (pick[pos - 1u] == 0xFFFFFFFFu || v > pv[pos - 1u])) {
+            pick[pos] = pick[pos - 1u];
+            pv[pos] = pv[pos - 1u];
+            --pos;
+        }
+        pick[pos] = e;
+        pv[pos] = v;
     }
     float sum = 0.0f;
     for (uint32_t j = 0u; j < TT_DS41_TOP_K; ++j) {
@@ -56,6 +57,14 @@ static inline void ds41_route(const float *logits, const float *bias, uint32_t *
         ids[j] = pick[j];
         wts[j] = s[pick[j]] * r * TT_DS41_ROUTE_SCALE;
     }
+}
+
+static inline void ds41_route(const float *logits, const float *bias, uint32_t *ids, float *wts) {
+    float s[TT_DS41_EXPERTS];
+    for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+        s[e] = q38_sqrtf(q38_softplus(logits[e]));
+    }
+    ds41_route_from_scores(s, bias, ids, wts);
 }
 
 // Expert.forward's middle (ds_ref.swiglu): up clamped to [-lim, lim], gate from above, silu(gate) * up (lim <= 0: no clamp).
