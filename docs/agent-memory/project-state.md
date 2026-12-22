@@ -68,7 +68,12 @@
     FPU decode & prefill indexer + FPU mHC + parallel wo_b repack. All unit checks PASS (0 bit diffs), determinism 13/13,
     GSM8K-10 **10/10**, judge **5 hard / 1,049** (<= 15), 0 AER, 66.6 C, 1,350 MHz. Decode: 0-511 **53.4 ms (18.7 tok/s)**,
     1K-4K **55.6 ms (18.0 tok/s, 2.95x vs D5-0)**, 4K-32K **58.7 ms (17.0 tok/s, 2.71x)**; short prompts ~49-51 ms (~20 tok/s).
-    Bonus 4K prefill: `att_sel` 8.13 -> 0.26 s/chunk (31.1x), `mhc_pre` 13.42 -> 2.17 s/chunk (6.2x). Next: Phase 2.
+    Bonus 4K prefill: `att_sel` 8.13 -> 0.26 s/chunk (31.1x), `mhc_pre` 13.42 -> 2.17 s/chunk (6.2x).
+  - **D5-v2 Phase 2 Wave 2A PASS (2026-12-22, queue363, build `qld9a-ca1930b5d`):** direct-to-BF16 IQ decoders, union-gather
+    prefill attention, 3-way B2 / 4-way D2 strip-split cold MoE, Shell sort row sorting, M5/a5 decode cleanups. 6/6 unit suites
+    PASS (0 bit diffs), `s13` 13/13 bit-identical to Phase 1, 0 AER, peak 73.4 C, 1,350 MHz. Prefill: 4K **62.1 s** (cold MoE
+    3.35x -> 8.84 s/chunk), **32K 567.7 s (9.46 min, 3.81x vs D4a)**. Decode: 0-511 **49.8 ms (20.1 tok/s)**, 4K-32K **54.9 ms
+    (18.2 tok/s)**, 32K+ **61.8 ms (16.2 tok/s)**. Next: Wave 2B (256K -> 1M context + 5 GB ping-pong cold streaming).
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".

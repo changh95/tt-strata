@@ -2010,3 +2010,37 @@ Bonus 4K prefill speedup (`67.0 -> 47.9 s/chunk`, 134.0 -> 95.7 s total):
 - `att_sel` (prefill indexer): 8.126 -> **0.261 s/chunk** (**31.1x**);
 - `mhc_pre_a + mhc_pre_f`: 13.42 -> **2.17 s/chunk** (**6.2x**);
 - Remaining 4K prefill: `moe_b2_cold + moe_d2_cold` 29.6 s (61.8%), `att_core` 8.4 s (17.6%) -> Phase 2.
+
+### D5-v2 Phase 2 Wave 2A: union-gather prefill, direct-to-BF16 cold IQ decode, strip-split cold MoE, M5/a5 decode cleanup (queue363, 2026-12-22) — PASS
+
+Code: `ca1930b5d` (`ds41_iqdec.h` 3-entry-LUT direct-to-BF16-strip decoders for IQ2_XXS/IQ2_XS/IQ1_M; `ds41_pf.h` streaming 32-way
+sorted union-gather in `ds41_pf_attn_core` + 3-way B2 / 4-way D2 strip-granular cold MoE with single `mvmul_setup`; `ds41_attn_math.h`
+Shell sort replacing the 163,839-row bitmap; `ds41_moe.h` M5 32-bit word copy skipping MISS groups; `ds41_attn.h` 32-helper `a5_merge`
+with parallel inv-RoPE on h=28..31). Build: `qld9a-ca1930b5d` (`tt-lab` md5 `e18268d2e892490efb06eaa7d01284e0`).
+Evidence: `<data>/probes/p1/ql/d9a` (`gate.log`, `prof/tables.md`, `aer.txt`).
+
+Gates (all PASS, 0 AER / 0 IOMMU, peak 73.4 C on chip 1, all chips 1,350 MHz median, 100.00% profile marked):
+- Unit checks (`ds41-bm-check`, 4 chips): `ping`, `attn` (13/13, bit_diffs 0, ratio-2 consumer 464 -> **413.3 us**), `pfattn` (6/6,
+  20K cand filter **0.68 s**, rel L2 2.35e-03), `moe` (2/2, bit_diffs 0, 297 -> **218.2 / 195.7 us**), `pfmoe` (0 bit diffs),
+  `pfcold` (6/6 real pack blocks, **0 bit diffs on 4 chips**, K=5120 `1,881.8 / 2,067.3 / 1,975.4 us` = ~5.5-6x faster).
+- Decode bit-exactness (`s13` vs Phase 1 `ql/d8c/s13a`): **13 / 13 bit-identical** (short prompts: `list` **47.4 ms / 21.1 tok/s**,
+  `fact` **49.9 ms**, `math` **49.9 ms**).
+
+Prefill speed (`prompts-prof.jsonl`, 1,350 MHz):
+
+| prompt | Build B | Phase 1 (`323976ce`) | **Wave 2A (`ca1930b5d`)** | device s/chunk |
+| --- | ---: | ---: | ---: | ---: |
+| `refactor` (386 tok) | 22.7 s | 25.8 s | **9.5 s** (2.72x vs P1) | 7.33 s (1 chunk) |
+| `ttft-1k` (1,010 tok) | 39.2 s | 33.5 s | **17.8 s** (2.20x vs B) | 13.15 s (1 chunk) |
+| `ttft-4k` (4,090 tok) | 138.6 s | 103.2 s | **62.1 s** (2.23x vs B) | 26.31 s (2 chunks) |
+| `ttft-32k` (32,762 tok) | ~2,163 s (D4a) | — | **567.7 s** (**9.46 min**, 3.81x vs D4a) | 34.06 s (16 chunks) |
+
+- 4K cold MoE (`moe_b2_cold + moe_d2_cold`): 29.6 -> **8.84 s/chunk** (**3.35x**; helper skew 45% -> 9% B2 / 6.6% D2).
+- 32K `att_core` (union-gather): 46.0 (D5-0) -> **14.34 s/chunk** (**3.2x** at 32K, O(1) vs context length); `att_sel` **1.26 s/chunk** (30x vs D5-0).
+
+Decode speed (1,350 MHz, ms a token):
+- `0-511` (`refactor`): 53.4 -> **49.8 ms/tok** (**20.1 tok/s**); `1K-4K` (`ttft-1k`): 55.6 -> **53.4 ms/tok** (**18.7 tok/s**);
+  `4K-32K` (`ttft-4k`): 58.7 -> **54.9 ms/tok** (**18.2 tok/s**); **`32K+` (`ttft-32k`, pos 32,768+)**: **61.8 ms/tok** (**16.2 tok/s**).
+- Stage drops at 4K-32K: `m5_down` 7.30 -> **3.57 ms** (2.04x), `a5_merge` 4.15 -> **2.15 ms** (1.93x).
+- At 32K+, `a3b_radix` rises to **4.96 ms** (0.75 ms x 5 layers, incl. filter layers 24/28/32/36 scanning all 8K rows/chip) and
+  `a3b_score` to **2.95 ms** -> Wave 2B's sorted `uint32_t[2048]` candidate block list + BF16 `ik` fixes both for 256K-1M.

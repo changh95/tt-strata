@@ -1422,3 +1422,16 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
     the #1 decode bottleneck.
   - Bonus 4K prefill: `att_sel` **8.126 -> 0.261 s/chunk (31.1x)**, `mhc_pre` **13.42 -> 2.17 s/chunk (6.2x)**, chunk 67.0 -> 47.9 s.
   - Evidence: `<data>/probes/p1/ql/d8c`, `<data>/ref/ds/d8cjudge`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 1". Next: Phase 2.
+- **Phase 2 Wave 2A PASS (queue363, build `qld9a-ca1930b5d`, commit `ca1930b5d`):**
+  - Direct-to-BF16 3-entry-LUT IQ2_XXS/IQ2_XS/IQ1_M decoders (`ds41_iqdec.h`), streaming 32-way union-gather sparse prefill
+    (`ds41_pf_attn_core`), 3-way B2 / 4-way D2 strip-split cold MoE, Shell sort replacing the 163K row bitmap, 32-bit M5 `m5_down`
+    + 32-helper `a5_merge` decode cleanups.
+  - All 6 unit suites PASS (4 chips, **0 bit diffs**, 0 AER, peak 73.4 C, 1,350 MHz, 100.00% profile marked): `attn`, `pfattn`
+    (20K cand 0.68 s), `moe` (218 us), `pfmoe`, `pfcold` (6/6 real pack blocks, ~5.5-6x faster). Decode `s13` **13/13 bit-identical**
+    to Phase 1.
+  - Prefill speed: `refactor` **9.5 s** (2.72x vs P1), `ttft-1k` **17.8 s** (2.20x vs B), `ttft-4k` **62.1 s** (2.23x vs B; cold
+    MoE 29.6 -> **8.84 s/chunk** = 3.35x), **`ttft-32k` 567.7 s (9.46 min, 3.81x vs D4a; `att_core` 14.34 s/chunk, `att_sel` 1.26 s)**.
+  - Decode speed (1,350 MHz): 0-511 **49.8 ms (20.1 tok/s)**, 1K-4K **53.4 ms (18.7 tok/s)**, 4K-32K **54.9 ms (18.2 tok/s)**,
+    **32K+ (`ttft-32k`) 61.8 ms (16.2 tok/s)**; short `list` 47.4 ms (**21.1 tok/s**).
+  - Evidence: `<data>/probes/p1/ql/d9a`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 2 Wave 2A". Next: Wave 2B (256K -> 1M context +
+    5 GB ping-pong cold streaming replacing 81.6 GB permanent pin).
