@@ -73,7 +73,13 @@
     prefill attention, 3-way B2 / 4-way D2 strip-split cold MoE, Shell sort row sorting, M5/a5 decode cleanups. 6/6 unit suites
     PASS (0 bit diffs), `s13` 13/13 bit-identical to Phase 1, 0 AER, peak 73.4 C, 1,350 MHz. Prefill: 4K **62.1 s** (cold MoE
     3.35x -> 8.84 s/chunk), **32K 567.7 s (9.46 min, 3.81x vs D4a)**. Decode: 0-511 **49.8 ms (20.1 tok/s)**, 4K-32K **54.9 ms
-    (18.2 tok/s)**, 32K+ **61.8 ms (16.2 tok/s)**. Next: Wave 2B (256K -> 1M context + 5 GB ping-pong cold streaming).
+    (18.2 tok/s)**, 32K+ **61.8 ms (16.2 tok/s)**.
+  - **D5-v2 Phase 2 Wave 2B PASS (2026-12-22, queue364, build `qld9b-6b3bb4532`):** host-computed chunk/step RoPE (1 MB fixed),
+    BF16 `ik` (256 B/row), sorted `u32[2048]` candidate blocks + L1 running top-2048 (0 B `pf_cand_scr_`) + O(1) filters (20K
+    1,500 us / 70K 1,505 us), dynamic resident trimming to **1,048,576 (1M)** context, **4.73 GB** ping-pong cold staging
+    (replacing 81.6 GB permanent pin, 0.00 ms stall). All units PASS (0 diffs), `s13` 13/13, 32K `prof` 4/4 bit-identical vs 2A,
+    **1M smoke PASS** (5,306 res experts in 31,287 MiB/chip, loaded 92.4 s, 0 AER). Decode 0-511 **49.4 ms (20.3 tok/s)**, 4K-32K
+    **54.4 ms (18.4 tok/s)**, **32K+ 59.0 ms (17.0 tok/s)**. Next: `queue365` 32K/128K/256K needles + Phase 3.
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".

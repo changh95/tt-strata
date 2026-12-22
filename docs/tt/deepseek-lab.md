@@ -2044,3 +2044,29 @@ Decode speed (1,350 MHz, ms a token):
 - Stage drops at 4K-32K: `m5_down` 7.30 -> **3.57 ms** (2.04x), `a5_merge` 4.15 -> **2.15 ms** (1.93x).
 - At 32K+, `a3b_radix` rises to **4.96 ms** (0.75 ms x 5 layers, incl. filter layers 24/28/32/36 scanning all 8K rows/chip) and
   `a3b_score` to **2.95 ms** -> Wave 2B's sorted `uint32_t[2048]` candidate block list + BF16 `ik` fixes both for 256K-1M.
+
+### D5-v2 Phase 2 Wave 2B: full 1M context, 4.7 GB ping-pong cold staging, BF16 ik, O(1) candidate filters (queue364, 2026-12-22) — PASS
+
+Code: `6b3bb4532` (host-computed 768 B per-step & 1.0 MB chunk-relative RoPE in `ds41_forward.h`/`ds41_pf.h`/`ds41_engine.h`;
+BF16 `ik_dram` 256 B/row in `ds41_attn.h`/`ds41_pf.h`; sorted `uint32_t[2048]` candidate blocks 8 KB fixed + L1 running top-2048
+eliminating 512 MB `pf_cand_scr_` + O(1) decode/prefill filters; dynamic resident expert trimming up to `max_ctx = 1,048,576` within
+31.0 GiB/chip; 2-slot ping-pong layer-streaming pinned cold staging replacing 81.6 GB permanent pin via `PF_COLD_RDY/DONE` L1
+handshake; C API & run-config cap raised to `1,048,576`). Build: `qld9b-6b3bb4532` (`tt-lab` md5 `b7438bf457a26449a5dd97c4545c298c`,
+`libstrata_lab.so` md5 `57f2a0b8fb45bdef42b6be7273ba9bdc`).
+Evidence: `<data>/probes/p1/ql/d9b` (`gate.log`, `prof/tables.md`, `smoke1m/stream.jsonl`, `aer.txt`).
+
+Gates (all PASS, 0 AER / 0 IOMMU, peak 73.4 C on chip 1, all chips 1,350 MHz median, 100.00% profile marked):
+- Unit checks (`ds41-bm-check`, 4 chips): `ping`, `attn` (13/13, bit_diffs 0; **cand filter O(1)**: 20K **1,499.9 us** vs 70K
+  **1,504.8 us** — zero growth from 20K to 70K, 1.84x faster than Wave 2A's 2,764 us at 70K), `pfkv` (4/4, 0 byte diffs),
+  `pfattn` (6/6, 20K cand filter **0.608 s**).
+- Bit-exactness: `s13` **13 / 13 bit-identical** vs Phase 1 (`ql/d8c/s13a`); 32K `prof` (`refactor`, `ttft-1k`, `ttft-4k`,
+  `ttft-32k`) **4 / 4 bit-identical** vs Wave 2A (`ql/d9a/prof`).
+- **Ping-pong cold staging**: pinned host RAM dropped **81.6 GB → 4.73 GB** (`1.183 GB/chip`, **17.2x reduction**, 0.26 s pin time;
+  model load `115.7 → 105.1 s` at 32K, **92.4 s at 1M**). 32K `moe_b2_cold + moe_d2_cold` = **9.104 s/chunk** vs Wave 2A's
+  `9.128 s/chunk` (**0.00 ms streaming stall**, 100% overlapped behind device compute).
+- **Full 1,048,576 (1M) native context smoke (`smoke1m`)**: `max_ctx 1048576` allocated KV (`~3,201 MiB/chip`) + prefill buffers
+  + **5,306 / 5,869 resident experts (90.4%)** in **31,287 MiB/chip** (< 31.0 GiB ceiling), `1.258 GB/chip` staging, loaded in
+  **92.4 s**, prefilled + decoded 32 coherent tokens at **59.4 ms/tok** with 0 AER.
+- **32K+ decode speedup (1,350 MHz)**: `a3b_radix` 4.96 → **3.56 ms** (filter layers 0.75 → 0.40 ms, O(1) to 1M), `a3b_score`
+  2.95 → **2.03 ms** (1.45x); total **32K+ decode 61.84 → 58.96 ms/tok (17.0 tok/s)**, 0-511 **49.38 ms (20.3 tok/s)**,
+  4K-32K **54.36 ms (18.4 tok/s)**; 32K prefill `att_sel` 1.26 → **1.08 s/chunk**, chunk **33.84 s** (`541.5 s` device).

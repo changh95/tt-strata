@@ -1435,3 +1435,17 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
     **32K+ (`ttft-32k`) 61.8 ms (16.2 tok/s)**; short `list` 47.4 ms (**21.1 tok/s**).
   - Evidence: `<data>/probes/p1/ql/d9a`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 2 Wave 2A". Next: Wave 2B (256K -> 1M context +
     5 GB ping-pong cold streaming replacing 81.6 GB permanent pin).
+- **Phase 2 Wave 2B PASS (queue364, build `qld9b-6b3bb4532`, commit `6b3bb4532`):**
+  - Host-computed per-step (768 B) & chunk-relative (1.0 MB) RoPE, BF16 `ik_dram` (256 B/row), sorted `u32[2048]` candidate
+    blocks (8 KB fixed to 1M+) + L1 running top-2048 (0 B `pf_cand_scr_`) + O(1) decode/prefill filters, dynamic resident expert
+    trimming up to `1,048,576` context within 31.0 GiB/chip, 2-slot ping-pong layer-streaming cold staging (**81.6 GB → 4.73 GB**,
+    17.2x reduction, 0.00 ms stall), C API & run-config cap raised to `1,048,576`.
+  - All gates PASS (0 AER, peak 73.4 C, 1,350 MHz, 100.00% marked): `attn` (cand filter O(1): 20K 1,500 us / 70K 1,505 us,
+    0 bit diffs), `pfkv` (4/4, 0 diffs), `pfattn` (6/6), `s13` **13/13 bit-identical** vs Phase 1, 32K `prof` **4/4 bit-identical**
+    vs Wave 2A.
+  - **Full 1,048,576 (1M) context smoke (`smoke1m`) PASS**: 3,201 MiB KV + prefill + 5,306 / 5,869 resident experts (90.4%) in
+    **31,287 MiB/chip**, `1.258 GB/chip` staging, loaded in **92.4 s**, prefilled + decoded 32 coherent tokens at 59.4 ms/tok.
+  - **32K+ decode**: `61.84 → 58.96 ms/tok (17.0 tok/s)` (`a3b_radix` 4.96 → 3.56 ms, `a3b_score` 2.95 → 2.03 ms); 0-511 **49.38 ms
+    (20.3 tok/s)**, 4K-32K **54.36 ms (18.4 tok/s)**; 32K prefill `att_sel` 1.26 → 1.08 s/chunk (**33.84 s/chunk**).
+  - Evidence: `<data>/probes/p1/ql/d9b`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 2 Wave 2B". Next: `queue365` 32K/128K/256K needle
+    gate + Phase 3 (CPU lane / dynamic swaps / DSpark).
