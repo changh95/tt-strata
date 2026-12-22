@@ -273,17 +273,26 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
     seq = g_round;
     constexpr uint32_t kDn = TT_DS41_MOE_DN_STRIPS;
     if (helper) {
-        uint16_t *x = (uint16_t *)TT_BM_L1_X_ACT_ADDR;
-        for (uint32_t cc = 0u; cc < TT_DS41_CHIPS; ++cc) {
-            const uint16_t *src = (const uint16_t *)(TT_DS41_L1_MOE_H_AG_ADDR + cc * 8192u);
-            for (uint32_t p = 0u; p < TT_DS41_MOE_GROUPS; ++p) {
-                for (uint32_t i = 0u; i < TT_DS41_INTER_CHIP; ++i) {
-                    x[p * TT_DS41_MOE_INTER + cc * TT_DS41_INTER_CHIP + i] = src[p * TT_DS41_INTER_CHIP + i];
-                }
-            }
-        }
         const uint32_t s = g_cfg.helper_idx;
         if (s < kDn) {
+            // D5-v2: copy only active (non-MISS) groups in 32-bit words (288 words vs 576 halfwords), and only on s < 80
+            uint32_t *x = (uint32_t *)TT_BM_L1_X_ACT_ADDR;
+            constexpr uint32_t kIcW = TT_DS41_INTER_CHIP / 2u;            // 288
+            constexpr uint32_t kInterW = TT_DS41_MOE_INTER / 2u;          // 1,152
+            for (uint32_t p = 0u; p < TT_DS41_MOE_GROUPS; ++p) {
+                if (p != TT_DS41_TOP_K && (pk.slots[p] & TT_DS41_SLOT_MISS)) {
+                    continue;
+                }
+                uint32_t *xp = x + p * kInterW;
+                for (uint32_t cc = 0u; cc < TT_DS41_CHIPS; ++cc) {
+                    const uint32_t *src = (const uint32_t *)(TT_DS41_L1_MOE_H_AG_ADDR + cc * 8192u) + p * kIcW;
+                    uint32_t *dst = xp + cc * kIcW;
+                    for (uint32_t i = 0u; i < kIcW; ++i) {
+                        dst[i] = src[i];
+                    }
+                }
+            }
+            FENCE_L1();
             // D5-2: the groups' down strips s through ds41_mv_list (double-buffered), then summed in FP32 in the same order as before
             uint32_t cur_fmt = 0xFFFFFFFFu, cur_x = 0xFFFFFFFFu;
             Ds41MvTask dt[TT_DS41_MOE_GROUPS];

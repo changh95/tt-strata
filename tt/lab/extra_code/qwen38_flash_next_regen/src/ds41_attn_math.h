@@ -271,20 +271,22 @@ static inline uint32_t ds41_topk_pairs(const Ds41ScoreRow *in, uint32_t n, uint3
     return m;
 }
 
-// The selected rows ascending (ds_ref sorts the top-k indices): a bitmap over [0, n_rows) (bits: n_rows / 32 + 1 words).
-static inline uint32_t ds41_rows_ascending(const Ds41ScoreRow *sel, uint32_t k, uint32_t n_rows, uint32_t *bits, uint32_t *rows) {
-    const uint32_t words = n_rows / 32u + 1u;
-    for (uint32_t i = 0u; i < words; ++i) {
-        bits[i] = 0u;
-    }
+// The selected rows ascending (ds_ref sorts the top-k indices): in-place Shell sort on <= 512 distinct uint32_t rows (D5-v2 Phase 2:
+// removes the 20 KB bitmap and its 163,839-row cap, supporting full 1M+ context; `n_rows` and `bits` kept for caller compatibility).
+static inline uint32_t ds41_rows_ascending(const Ds41ScoreRow *sel, uint32_t k, uint32_t /*n_rows*/, uint32_t * /*bits*/, uint32_t *rows) {
     for (uint32_t i = 0u; i < k; ++i) {
-        bits[sel[i].row >> 5] |= 1u << (sel[i].row & 31u);
+        rows[i] = sel[i].row;
     }
-    uint32_t n = 0u;
-    for (uint32_t r = 0u; r < n_rows; ++r) {
-        if (bits[r >> 5] & (1u << (r & 31u))) {
-            rows[n++] = r;
+    for (uint32_t gap = k >> 1; gap > 0u; gap >>= 1) {
+        for (uint32_t i = gap; i < k; ++i) {
+            const uint32_t v = rows[i];
+            uint32_t j = i;
+            while (j >= gap && rows[j - gap] > v) {
+                rows[j] = rows[j - gap];
+                j -= gap;
+            }
+            rows[j] = v;
         }
     }
-    return n;
+    return k;
 }

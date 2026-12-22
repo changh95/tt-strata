@@ -857,51 +857,53 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
     }
     ds41_prof(DS41_PD_A4);
 
-    // 4d (Step 5): 8 helpers (64 dims each; slice 7 = the 64 RoPE dims) reduce PV partials, scale by rden, inv-RoPE, BF16 -> X_ACT
+    // 4d (Step 5): 32 helpers (16 dims = 1 strip each; h = 28..31 hold the 64 RoPE dims, 8 pairs each) reduce PV partials,
+    //    scale by rden, inv-RoPE, BF16 -> root X_ACT (4x more parallelism than 8 helpers; bit-identical).
     ++g_round;
     seq = g_round;
-    if (helper && g_cfg.helper_idx < 8u) {
-        const uint32_t sl = g_cfg.helper_idx;
-        noc_read_async(g_cfg.root_noc0, TT_DS41_L1_ATT_PVPART_ADDR + (sl * 5u) * 4096u, TT_DS41_L1_W_STAGE_ADDR,
-                       n_pv_blk * 4096u, ID_SYNC);
+    if (helper && g_cfg.helper_idx < 32u) {
+        const uint32_t h32 = g_cfg.helper_idx, sl = h32 >> 2, d = h32 & 3u;
+        for (uint32_t blk = 0u; blk < n_pv_blk; ++blk) {
+            noc_read_async(g_cfg.root_noc0, TT_DS41_L1_ATT_PVPART_ADDR + (sl * 5u + blk) * 4096u + d * 1024u,
+                           TT_DS41_L1_W_STAGE_ADDR + blk * 1024u, 1024u, ID_SYNC);
+        }
         noc_wait_id(NOC0_BASE, ID_SYNC);
-        const float *pv = (const float *)TT_DS41_L1_W_STAGE_ADDR;
-        uint16_t *ob_all = (uint16_t *)TT_DS41_L1_GEN_SCRATCH_ADDR;          // 2 KB: [16 heads][64 dims] BF16
+        const float *pv = (const float *)TT_DS41_L1_W_STAGE_ADDR;            // [n_pv_blk][16 heads][16 dims] F32
+        uint16_t *ob_all = (uint16_t *)TT_DS41_L1_GEN_SCRATCH_ADDR;          // 512 B: [16 heads][16 dims] BF16
         for (uint32_t hd = 0u; hd < TT_DS41_HEADS_CHIP; ++hd) {
             const float rden = *(const float *)(TT_DS41_L1_ATT_P_ADDR + hd * 1344u + 1280u);
-            float ov[64];
-            for (uint32_t d = 0u; d < 4u; ++d) {
-                for (uint32_t e = 0u; e < 16u; ++e) {
-                    float acc = pv[d * 256u + hd * 16u + e];
-                    for (uint32_t blk = 1u; blk < n_pv_blk; ++blk) {
-                        acc = acc + pv[(blk * 4u + d) * 256u + hd * 16u + e];
-                    }
-                    ov[d * 16u + e] = acc * rden;
+            float ov[16];
+            for (uint32_t e = 0u; e < 16u; ++e) {
+                float acc = pv[hd * 16u + e];
+                for (uint32_t blk = 1u; blk < n_pv_blk; ++blk) {
+                    acc = acc + pv[blk * 256u + hd * 16u + e];
                 }
+                ov[e] = acc * rden;
             }
-            if (sl == 7u) {                                                  // dims [448..511] = exact 64-dim RoPE tail
-                for (uint32_t i = 0u; i < TT_DS41_ROPE_DIM / 2u; ++i) {
+            if (h32 >= 28u) {                                                // dims [448..511]: 8 RoPE pairs inside this 16-dim strip
+                const float *cst = cs + (h32 - 28u) * 16u;
+                for (uint32_t i = 0u; i < 8u; ++i) {
                     const float a0 = ov[2u * i], b0 = ov[2u * i + 1u];
-                    const float cc = cs[2u * i], ss = -cs[2u * i + 1u];
+                    const float cc = cst[2u * i], ss = -cst[2u * i + 1u];
                     ov[2u * i] = a0 * cc - b0 * ss;
                     ov[2u * i + 1u] = a0 * ss + b0 * cc;
                 }
             }
-            uint16_t *ob = ob_all + hd * 64u;
-            for (uint32_t j = 0u; j < 64u; ++j) {
-                ob[j] = q38_f32_to_bf16(ov[j]);
+            uint16_t *ob = ob_all + hd * 16u;
+            for (uint32_t e = 0u; e < 16u; ++e) {
+                ob[e] = q38_f32_to_bf16(ov[e]);
             }
         }
         FENCE_L1();
         for (uint32_t hd = 0u; hd < TT_DS41_HEADS_CHIP; ++hd) {
-            noc_write_async(g_cfg.root_noc0, TT_BM_L1_X_ACT_ADDR + hd * 1024u + sl * 128u,
-                            TT_DS41_L1_GEN_SCRATCH_ADDR + hd * 128u, 128u, ID_SYNC);
+            noc_write_async(g_cfg.root_noc0, TT_BM_L1_X_ACT_ADDR + hd * 1024u + h32 * 32u,
+                            TT_DS41_L1_GEN_SCRATCH_ADDR + hd * 32u, 32u, ID_SYNC);
         }
         noc_wait_id(NOC0_BASE, ID_SYNC);
-        round_contribute(0u, 0u, 0u, sl, seq);
+        round_contribute(0u, 0u, 0u, h32, seq);
         wait_round(seq);
     } else if (root) {
-        round_collect(8u, seq);
+        round_collect(32u, seq);
         const uint32_t *src = (const uint32_t *)TT_BM_L1_X_ACT_ADDR;
         uint32_t *dbg = (uint32_t *)TT_DS41_L1_ATT_HEADS_DBG_ADDR;
         for (uint32_t i = 0u; i < TT_DS41_HEADS_CHIP * 256u; ++i) {
