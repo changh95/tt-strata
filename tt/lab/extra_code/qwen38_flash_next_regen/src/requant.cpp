@@ -15,6 +15,9 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#if defined(__x86_64__)
+#include <immintrin.h>
+#endif
 #include <stdexcept>
 #include <string>
 #include <sys/mman.h>
@@ -453,7 +456,93 @@ void pack_bfp8_strip_rows(const float *rows, uint8_t *strip) {
     }
 }
 
+#if defined(__x86_64__)
+[[gnu::target("arch=x86-64-v4")]]
+static void pack_bfp4_section_avx512(const float *values, uint8_t *exponent, uint8_t *bfp4_data) {
+    const __m512 v = _mm512_loadu_ps(values);
+    const __m512 sign_mask = _mm512_castsi512_ps(_mm512_set1_epi32(int(0x80000000u)));
+    const __m512 abs_v = _mm512_andnot_ps(sign_mask, v);
+    const float max_abs = _mm512_reduce_max_ps(abs_v);
+    if (max_abs == 0.0f) {
+        *exponent = 0;
+        std::memset(bfp4_data, 0, 8);
+        return;
+    }
+    const uint32_t max_exp = (std::bit_cast<uint32_t>(max_abs) >> 23) & 255u;
+    if (max_exp < 4u || max_exp > 252u) {
+        pack_bfp4_section(values, exponent, bfp4_data);
+        return;
+    }
+    const __m512 half = _mm512_set1_ps(0.5f);
+    const __m512 seven = _mm512_set1_ps(7.0f);
+
+    const __m512 inv0 = _mm512_set1_ps(std::bit_cast<float>((256u - max_exp) << 23));
+    const __m512 sc0 = _mm512_set1_ps(std::bit_cast<float>((max_exp - 2u) << 23));
+    const __m512 m0 = _mm512_min_ps(_mm512_roundscale_ps(_mm512_add_ps(_mm512_mul_ps(abs_v, inv0), half),
+                                                         _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC),
+                                    seven);
+    const __m512 u0 = _mm512_mul_ps(m0, sc0);
+
+    const __m512 inv1 = _mm512_set1_ps(std::bit_cast<float>((257u - max_exp) << 23));
+    const __m512 sc1 = _mm512_set1_ps(std::bit_cast<float>((max_exp - 3u) << 23));
+    const __m512 m1 = _mm512_min_ps(_mm512_roundscale_ps(_mm512_add_ps(_mm512_mul_ps(abs_v, inv1), half),
+                                                         _MM_FROUND_TO_NEG_INF | _MM_FROUND_NO_EXC),
+                                    seven);
+    const __m512 u1 = _mm512_mul_ps(m1, sc1);
+
+    const __m512d a_lo = _mm512_cvtps_pd(_mm512_castps512_ps256(abs_v));
+    const __m512d a_hi = _mm512_cvtps_pd(_mm512_extractf32x8_ps(abs_v, 1));
+
+    const __m512d d0_lo = _mm512_sub_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(u0)), a_lo);
+    const __m512d d0_hi = _mm512_sub_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps(u0, 1)), a_hi);
+    const double err0 = _mm512_reduce_add_pd(_mm512_fmadd_pd(d0_lo, d0_lo, _mm512_mul_pd(d0_hi, d0_hi)));
+
+    const __m512d d1_lo = _mm512_sub_pd(_mm512_cvtps_pd(_mm512_castps512_ps256(u1)), a_lo);
+    const __m512d d1_hi = _mm512_sub_pd(_mm512_cvtps_pd(_mm512_extractf32x8_ps(u1, 1)), a_hi);
+    const double err1 = _mm512_reduce_add_pd(_mm512_fmadd_pd(d1_lo, d1_lo, _mm512_mul_pd(d1_hi, d1_hi)));
+
+    if (std::fabs(err1 - err0) <= 1e-11 * (err0 + err1)) {
+        pack_bfp4_section(values, exponent, bfp4_data);
+        return;
+    }
+
+    const bool use1 = err1 < err0;
+    *exponent = uint8_t(use1 ? (max_exp - 1u) : max_exp);
+    const __m512i mag_i = _mm512_cvttps_epi32(use1 ? m1 : m0);
+    const __mmask16 nz = _mm512_cmpneq_epi32_mask(mag_i, _mm512_setzero_si512());
+    const __m512i sign_i =
+        _mm512_srli_epi32(_mm512_and_si512(_mm512_castps_si512(v), _mm512_set1_epi32(int(0x80000000u))), 28);
+    const __m512i nib_i = _mm512_maskz_or_epi32(nz, mag_i, sign_i);
+    const __m128i bytes16 = _mm512_cvtepi32_epi8(nib_i);
+    const __m128i lo = _mm_and_si128(bytes16, _mm_set1_epi16(0x000F));
+    const __m128i hi = _mm_srli_epi16(_mm_and_si128(bytes16, _mm_set1_epi16(0x0F00)), 4);
+    const __m128i packed8 = _mm_packus_epi16(_mm_or_si128(lo, hi), _mm_setzero_si128());
+    _mm_storel_epi64(reinterpret_cast<__m128i *>(bfp4_data), packed8);
+}
+
+[[gnu::target("arch=x86-64-v4")]]
+static void pack_bfp4_strip_avx512(const float *rows, size_t columns, uint8_t *strip) {
+    for (size_t first = 0; first < columns; first += 2048) {
+        const size_t count = std::min(size_t(2048), columns - first);
+        uint8_t *chunk = strip + first * 9;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t column = (i / 16) * 16;
+            const size_t row = i % 16;
+            pack_bfp4_section_avx512(rows + row * columns + first + column, chunk + i,
+                                     chunk + count + column * 8 + row * 8);
+        }
+    }
+}
+#endif
+
 void pack_bfp4_strip(const float *rows, size_t columns, uint8_t *strip) {
+#if defined(__x86_64__)
+    static const bool has_avx512 = __builtin_cpu_supports("x86-64-v4");
+    if (has_avx512) {
+        pack_bfp4_strip_avx512(rows, columns, strip);
+        return;
+    }
+#endif
     for (size_t first = 0; first < columns; first += 2048) {
         const size_t count = std::min(size_t(2048), columns - first);
         uint8_t *chunk = strip + first * 9;

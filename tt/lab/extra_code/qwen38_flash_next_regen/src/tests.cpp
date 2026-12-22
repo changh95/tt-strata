@@ -129,6 +129,36 @@ void test_bfp4_packing() {
     if (requant_bfp4_strip_bytes != 25920) {
         throw std::runtime_error("unexpected BFP4 strip size");
     }
+    // Verify pack_bfp4_strip (AVX-512 fast path when available) matches scalar pack_bfp4_section byte-for-byte.
+    constexpr size_t cols = 2560;
+    std::vector<float> rows(16 * cols);
+    uint32_t st = 0x12345678u;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        st ^= st << 13;
+        st ^= st >> 17;
+        st ^= st << 5;
+        rows[i] = (float(int32_t(st)) / 2147483648.0f) * 0.25f;
+    }
+    for (size_t i = 0; i < 16; ++i) rows[i] = 0.0f;
+    rows[16] = -0.0f;
+    rows[17] = 1e-40f;
+    rows[32] = 0.5f;
+    rows[33] = -0.5f;
+    rows[34] = 0.25f;
+    std::vector<uint8_t> got(cols * 9), ref(cols * 9);
+    pack_bfp4_strip(rows.data(), cols, got.data());
+    for (size_t first = 0; first < cols; first += 2048) {
+        const size_t count = std::min(size_t(2048), cols - first);
+        uint8_t *chunk = ref.data() + first * 9;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t col = (i / 16) * 16;
+            const size_t row = i % 16;
+            pack_bfp4_section(rows.data() + row * cols + first + col, chunk + i, chunk + count + col * 8 + row * 8);
+        }
+    }
+    if (got != ref) {
+        throw std::runtime_error("pack_bfp4_strip mismatch vs scalar pack_bfp4_section");
+    }
 }
 
 void test_bfp8_packing() {

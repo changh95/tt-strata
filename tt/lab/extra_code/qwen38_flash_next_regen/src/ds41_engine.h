@@ -1006,48 +1006,76 @@ class Engine {
                 }
             }
         }, &ctx);
-        for (size_t c = 0; c < NC; ++c) {
-            for (uint32_t ch = 0; ch < 8u; ++ch) {
-                rt_.session().write_dram(c, ch, gu_dram_[l] + uint64_t(q) * 9u * sb_gu_,
-                                         swap_bg_.data() + (c * 8u + ch) * 9u * sb_gu_, size_t(9u) * sb_gu_);
-                rt_.session().write_dram(c, ch, dn_dram_[l] + uint64_t(q) * 10u * sb_dn_,
-                                         swap_bd_.data() + (c * 8u + ch) * 10u * sb_dn_, size_t(10u) * sb_dn_);
-            }
-        }
         slots_[l][e_out] = uint16_t(TT_DS41_SLOT_MISS);
         slots_[l][e_in] = q;
-        for (size_t c = 0; c < NC; ++c) {
-            rt_.session().write_dram(c, 0u, slot_dram_[l], slots_[l].data(), TT_DS41_EXPERTS * 2u);
-        }
+        // Write all 4 chips' independent BAR4 WC DRAM windows + slot_dram in parallel (4x faster PCIe upload)
+        struct WrCtx {
+            Engine *self;
+            uint32_t l;
+            uint16_t q;
+        } wctx{this, l, q};
+        ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t /*nt*/, void *p) {
+            if (tid >= NC) return;
+            auto &w = *static_cast<WrCtx *>(p);
+            const size_t c = tid;
+            for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                w.self->rt_.session().write_dram(c, ch, w.self->gu_dram_[w.l] + uint64_t(w.q) * 9u * w.self->sb_gu_,
+                                                 w.self->swap_bg_.data() + (c * 8u + ch) * 9u * w.self->sb_gu_,
+                                                 size_t(9u) * w.self->sb_gu_);
+                w.self->rt_.session().write_dram(c, ch, w.self->dn_dram_[w.l] + uint64_t(w.q) * 10u * w.self->sb_dn_,
+                                                 w.self->swap_bd_.data() + (c * 8u + ch) * 10u * w.self->sb_dn_,
+                                                 size_t(10u) * w.self->sb_dn_);
+            }
+            w.self->rt_.session().write_dram(c, 0u, w.self->slot_dram_[w.l], w.self->slots_[w.l].data(), TT_DS41_EXPERTS * 2u);
+        }, &wctx);
         cold_dirty_ = true;
         ++adapt_swaps_done_;
     }
 
     // Phase 3B: LFU-decay adaptive expert swapping across all layers (between decode steps when all chips are idle).
+    // Picks highest-gain (cold - resident) swaps globally across all 40 layers with anti-thrash hysteresis.
     void adapt_experts() {
         const auto t0 = std::chrono::steady_clock::now();
         const uint32_t L = n_layers(), max_per_l = std::max<uint32_t>(1u, opt_.adapt_swaps);
-        uint32_t total_swaps = 0u;
-        constexpr uint32_t kMaxTotalSwaps = 40u;
+        const uint32_t max_total = std::min<uint32_t>(20u, max_per_l * 8u);
+        struct Cand {
+            float gain;
+            uint32_t l, e_in, e_out;
+        };
+        std::vector<Cand> cands;
+        cands.reserve(size_t(L) * max_per_l);
         for (uint32_t l = 0; l < L; ++l) {
-            for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) lfu_[l][e] *= 0.85f;
-            if (n_res_[l] == 0u || total_swaps >= kMaxTotalSwaps) continue;
-            for (uint32_t k = 0u; k < max_per_l && total_swaps < kMaxTotalSwaps; ++k) {
+            for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) lfu_[l][e] *= 0.95f;
+            if (n_res_[l] == 0u) continue;
+            // Up to max_per_l disjoint (best cold, worst resident) pairs in layer l
+            uint32_t used_in[4] = {}, used_out[4] = {};
+            const uint32_t lim_k = std::min<uint32_t>(max_per_l, 4u);
+            for (uint32_t k = 0u; k < lim_k; ++k) {
                 uint32_t best_cold = TT_DS41_EXPERTS, worst_res = TT_DS41_EXPERTS;
                 float best_cf = -1.0f, worst_rf = 1e30f;
                 for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
                     const float f = lfu_[l][e];
                     if (slots_[l][e] & TT_DS41_SLOT_MISS) {
-                        if (f > best_cf) { best_cf = f; best_cold = e; }
+                        bool skip = false;
+                        for (uint32_t j = 0u; j < k; ++j) if (used_in[j] == e) { skip = true; break; }
+                        if (!skip && f > best_cf) { best_cf = f; best_cold = e; }
                     } else {
-                        if (f < worst_rf) { worst_rf = f; worst_res = e; }
+                        bool skip = false;
+                        for (uint32_t j = 0u; j < k; ++j) if (used_out[j] == e) { skip = true; break; }
+                        if (!skip && f < worst_rf) { worst_rf = f; worst_res = e; }
                     }
                 }
                 if (best_cold >= TT_DS41_EXPERTS || worst_res >= TT_DS41_EXPERTS) break;
-                if (best_cf <= worst_rf * 1.25f + 1.0f) break;
-                swap_expert(l, best_cold, worst_res);
-                ++total_swaps;
+                if (best_cf <= worst_rf * 1.5f + 2.0f) break;
+                used_in[k] = best_cold;
+                used_out[k] = worst_res;
+                cands.push_back({best_cf - worst_rf, l, best_cold, worst_res});
             }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.gain > b.gain; });
+        const size_t n_do = std::min<size_t>(cands.size(), max_total);
+        for (size_t i = 0u; i < n_do; ++i) {
+            swap_expert(cands[i].l, cands[i].e_in, cands[i].e_out);
         }
         adapt_total_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
