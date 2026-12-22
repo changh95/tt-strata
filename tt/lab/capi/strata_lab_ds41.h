@@ -22,7 +22,7 @@ const uint8_t kDs41Brisc[] = {
 
 constexpr const char *kWeightsFile = "ds41-bfp4e-bfp8d.ttq";
 constexpr uint32_t kDefaultPrefillMin = 192u;                       // docs/tt/deepseek-lab.md D4a-0; measured in D4a-2
-constexpr uint32_t kMinContext = 4096u, kMaxContext = 131072u;
+constexpr uint32_t kMinContext = 4096u, kMaxContext = 1048576u;     // Phase 2B: full native 1M context
 
 inline bool present(const char *model_dir) {
     std::error_code ec;
@@ -39,7 +39,7 @@ class Api {
         auto has = [&](size_t off, size_t sz) { return o->struct_size >= off + sz; };
         if (!has(offsetof(strata_lab_opts, prefill_min), sizeof(uint32_t)) || o->pack_dir == nullptr || *o->pack_dir == '\0')
             return "DeepSeek needs opts.pack_dir (API version 4)";
-        if (o->context < kMinContext || o->context > kMaxContext) return "DeepSeek context must be in [4096, 131072]";
+        if (o->context < kMinContext || o->context > kMaxContext) return "DeepSeek context must be in [4096, 1048576]";
         if (o->mtp_k != 0u || o->router_fmt != 0u || o->shexp_fmt != 0u || o->decode_precision != 0u)
             return "DeepSeek has no MTP or format options: mtp_k, router_fmt, shexp_fmt and decode_precision must be 0";
         if (o->expert_budget_pct != 0u || o->expert_spares != 0u || o->adapt_every != 0u || o->adapt_swaps != 0u ||

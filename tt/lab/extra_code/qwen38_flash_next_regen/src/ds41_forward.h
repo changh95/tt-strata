@@ -75,10 +75,15 @@ static void ds41_dump_state(uint32_t dst) {
         gw[1] = cmd.arg1;
         gw[2] = cmd.arg2;
         const Ds41GlobalDesc &g0 = ds41_gdesc();
-        const uint32_t p = cmd.arg1, pm = (p == 0u) ? 0u : p - 1u;
-        noc_read_async(g_cfg.dram_coord[p & 7u], g0.rope_plain_dram + (p >> 3) * 256u, TT_DS41_L1_ROPE_ADDR, 256u, ID_SYNC);
-        noc_read_async(g_cfg.dram_coord[p & 7u], g0.rope_yarn_dram + (p >> 3) * 256u, TT_DS41_L1_ROPE_ADDR + 256u, 256u, ID_SYNC);
-        noc_read_async(g_cfg.dram_coord[pm & 7u], g0.rope_yarn_dram + (pm >> 3) * 256u, TT_DS41_L1_ROPE_ADDR + 512u, 256u, ID_SYNC);
+        if (g0.rope_yarn_dram == 0u) {
+            // Phase 2B: host-computed per-step RoPE [plain(pos), yarn(pos), yarn(max(pos-1,0))] = 768 B on ch0 (zero DRAM scaling to 1M)
+            noc_read_async(g_cfg.dram_coord[0], g0.rope_plain_dram, TT_DS41_L1_ROPE_ADDR, 768u, ID_SYNC);
+        } else {
+            const uint32_t p = cmd.arg1, pm = (p == 0u) ? 0u : p - 1u;
+            noc_read_async(g_cfg.dram_coord[p & 7u], g0.rope_plain_dram + (p >> 3) * 256u, TT_DS41_L1_ROPE_ADDR, 256u, ID_SYNC);
+            noc_read_async(g_cfg.dram_coord[p & 7u], g0.rope_yarn_dram + (p >> 3) * 256u, TT_DS41_L1_ROPE_ADDR + 256u, 256u, ID_SYNC);
+            noc_read_async(g_cfg.dram_coord[pm & 7u], g0.rope_yarn_dram + (pm >> 3) * 256u, TT_DS41_L1_ROPE_ADDR + 512u, 256u, ID_SYNC);
+        }
         noc_wait_id(NOC0_BASE, ID_SYNC);
         mcast_all_src_dst(TT_BM_L1_LAYERS_ADDR, TT_BM_L1_LAYERS_ADDR, TT_DS41_FWD_DESC_BYTES);
         round_release(g_round);

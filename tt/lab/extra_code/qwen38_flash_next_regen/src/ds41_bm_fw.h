@@ -79,9 +79,12 @@
 #define TT_DS41_L1_ROOT_BITS_ADDR 0x13C800u          // 20 KB (after ROOT_END): the ascending-rows bitmap (< 163,840 rows)
 #define TT_DS41_L1_LANE_P3_ADDR 0x13B000u            // root: the CPU lane's partial for this chip [1280] FP32 (the host writes it)
 #define TT_DS41_L1_LANE_SEQ_ADDR 0x13C400u           // root: the lane's sequence word (the host writes it after the partial)
+// Phase 2B: ping-pong cold-arena streaming handshake during OP_FORWARD_PF (aliases LANE_SEQ, idle during prefill).
+#define TT_DS41_L1_PF_COLD_RDY_ADDR (TT_DS41_L1_LANE_SEQ_ADDR + 0x00u)    // host writes (cmd_tag | layer) after filling slot (layer & 1)
+#define TT_DS41_L1_PF_COLD_DONE_ADDR (TT_DS41_L1_LANE_SEQ_ADDR + 0x10u)   // root writes (cmd_tag | layer) after cold_dn finishes layer
 #define TT_DS41_L1_ROPE_ADDR 0x13C500u               // root: this token's cos / sin: plain at pos, YaRN at pos, YaRN at pos - 1 (3 x 256 B)
 #define TT_DS41_L1_ROOT_END 0x13C800u
-#define TT_DS41_MAX_CMP_ROWS 163839u                  // compressed rows a selection handles (the ascending-rows bitmap)
+#define TT_DS41_MAX_CMP_ROWS 1048576u                 // Phase 2B: full native 1M context (Shell sort + sorted cblks[2048] have no bitmap cap)
 #define TT_DS41_L1_MHC_PARTS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x60000u)   // root: 80 x 128 B owner partials
 #define TT_DS41_L1_MHC_PARAMS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x63000u)  // every core: Ds41MhcParams (128 B)
 #define TT_DS41_L1_MHC_PSRC_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x63080u)    // root: the multicast source copy
@@ -117,8 +120,7 @@ static_assert(TT_DS41_L1_ROOT_IXK_ADDR + 16u * 1024u <= TT_DS41_L1_ROOT_SCORES_A
 static_assert(4u * 512u * 4u == TT_DS41_CMP_STATE_BYTES);
 static_assert(TT_DS41_L1_LANE_P3_ADDR + 5120u <= TT_DS41_L1_LANE_SEQ_ADDR);
 static_assert(TT_DS41_L1_ROOT_BITS_ADDR >= TT_DS41_L1_ROOT_END && TT_DS41_L1_ROOT_BITS_ADDR + 0x5000u <= TT_BM_L1_LEAD_GR_TMP_ADDR);
-static_assert((TT_DS41_MAX_CMP_ROWS / 32u + 1u) * 4u <= 0x5000u);
-static_assert(TT_DS41_L1_LANE_SEQ_ADDR + 64u <= TT_DS41_L1_ROPE_ADDR && TT_DS41_L1_ROPE_ADDR + 768u <= TT_DS41_L1_ROOT_END);
+static_assert(TT_DS41_L1_PF_COLD_DONE_ADDR + 16u <= TT_DS41_L1_ROPE_ADDR && TT_DS41_L1_ROPE_ADDR + 768u <= TT_DS41_L1_ROOT_END);
 static_assert(TT_DS41_L1_ROOT_END <= TT_BM_L1_LEAD_GR_TMP_ADDR);
 static_assert(TT_DS41_L1_MHC_PSRC_ADDR + 128u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000u);
 static_assert(TT_DS41_L1_W_STAGE_ADDR + 2u * TT_DS41_W_SLOT_STRIDE == TT_DS41_L1_SCRATCH_ADDR);

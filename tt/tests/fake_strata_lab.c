@@ -174,7 +174,7 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     if (ds41) {                 /* tt-strata Q-D D4a: DeepSeek-V4.1-Flash, one user */
         if (o->struct_size < offsetof(strata_lab_opts, prefill_min) + sizeof(uint32_t) || !o->pack_dir || !*o->pack_dir)
             return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek needs opts.pack_dir (API version 4)");
-        if (o->context < 4096u || o->context > 131072u) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek context must be in [4096, 131072]");
+        if (o->context < 4096u || o->context > 1048576u) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek context must be in [4096, 1048576]");
         if (o->mtp_k || o->users > 1u || o->prefix_slots) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek: one user, no MTP, no prefix");
     } else if (o->context < 8192u || o->context > 262144u) return fail(STRATA_LAB_EINVAL, err, n, "context must be in [8192, 262144]");
     if (o->mtp_k > 4u) return fail(STRATA_LAB_EINVAL, err, n, "mtp_k must be in [0, 4]");

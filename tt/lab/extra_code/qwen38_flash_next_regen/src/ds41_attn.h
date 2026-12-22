@@ -186,7 +186,13 @@ static void ds41_attn_compress_root(const Ds41AttnDesc &a, const float *cmp_kv, 
             key[i] = key[i] * rk * kn[i];
         }
         ds41_rope_tail128(key, cs_g);
-        noc_write_async(g_cfg.dram_coord[row & 7u], a.ik_dram + (row >> 3) * 512u, uint32_t(uintptr_t(key)), 512u, ID_SYNC);
+        // Phase 2B: store index keys directly as BF16 (256 B/row vs 512 B F32; bit-identical to FPU indexer, 2x smaller & faster)
+        uint16_t *kb = (uint16_t *)TT_DS41_L1_ATT_OUT_ADDR;
+        for (uint32_t i = 0u; i < TT_DS41_INDEX_DIM; ++i) {
+            kb[i] = q38_f32_to_bf16(key[i]);
+        }
+        FENCE_L1();
+        noc_write_async(g_cfg.dram_coord[row & 7u], a.ik_dram + (row >> 3) * 256u, TT_DS41_L1_ATT_OUT_ADDR, 256u, ID_SYNC);
         noc_wait_id(NOC0_BASE, ID_SYNC);
     }
     ds41_rope_tail(lat, cs_g, false);
@@ -194,6 +200,7 @@ static void ds41_attn_compress_root(const Ds41AttnDesc &a, const float *cmp_kv, 
     for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
         lb[d] = q38_f32_to_bf16(lat[d]);
     }
+    FENCE_L1();
     noc_write_async(g_cfg.dram_coord[row & 7u], a.ckv_dram + (row >> 3) * 1024u, TT_DS41_L1_ATT_OUT_ADDR, 1024u, ID_SYNC);
     noc_wait_id(NOC0_BASE, ID_SYNC);
 }
@@ -362,15 +369,13 @@ static uint32_t ds41_root_radix_topk(uint32_t n, uint32_t k, uint32_t pin, Load 
     };
     auto *sel = (Ds41ScoreRow *)TT_DS41_L1_ROOT_SEL_ADDR;                // 2,048 pairs = 16 KB
     const uint32_t m = ds41_root_radix_topk(nb, TT_DS41_CAND_BLOCKS, nb - 1u, load, sel);
-    uint32_t *bits = (uint32_t *)(TT_DS41_L1_ROOT_SCORES_ADDR + 16384u);
-    const uint32_t words = ((nb + 511u) / 512u) * 16u;                 // whole 64-byte lines
-    for (uint32_t i = 0u; i < words; ++i) {
-        bits[i] = 0u;
+    // Phase 2B: store the sorted ascending list of 2,048 candidate block IDs (8 KB fixed, works for 1M+ context and gives O(1) filters)
+    uint32_t *cblks = (uint32_t *)(TT_DS41_L1_ROOT_SCORES_ADDR + 16384u);
+    for (uint32_t i = 0u; i < TT_DS41_CAND_BLOCKS; ++i) {
+        cblks[i] = (i < m) ? sel[i].row : 0xFFFFFFFFu;
     }
-    for (uint32_t i = 0u; i < m; ++i) {
-        bits[sel[i].row >> 5] |= 1u << (sel[i].row & 31u);
-    }
-    noc_write_async(g_cfg.dram_coord[0], a.cmask_dram, uint32_t(uintptr_t(bits)), words * 4u, ID_SYNC);
+    FENCE_L1();
+    noc_write_async(g_cfg.dram_coord[0], a.cmask_dram, uint32_t(uintptr_t(cblks)), TT_DS41_CAND_BLOCKS * 4u, ID_SYNC);
     noc_wait_id(NOC0_BASE, ID_SYNC);
 }
 
@@ -520,12 +525,12 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
         ++g_round;
         seq = g_round;
         if (helper) {
-            // Phase 1-B: FPU BF16 HiFi2 indexer scoring: Q_ix [32][128] packed as 2 BF16 strips (8 KB, k_tiles = 8),
-            // compressed keys scored in 32-row batches (2 blocks of 16); fully masked candidate batches skip DRAM & FPU.
+            // Phase 1-B / 2B: FPU BF16 HiFi2 indexer scoring on BF16 ik_dram (256 B/row); when cand_flt, each chip scores only its
+            // 512 sorted candidate blocks (4,096 rows = 128 batches = O(1) even at 1M context, bit-identical to bitmask scan).
             constexpr uint32_t kQs = TT_DS41_L1_W_STAGE_ADDR;                   // 8 KB: 2 BF16 strips [16][128]
             constexpr uint32_t kQr = TT_DS41_L1_W_STAGE_ADDR + 0x2000u;         // 512 B: temp RoPE row
             constexpr uint32_t kKx = TT_DS41_L1_W_STAGE_ADDR + 0x4000u;         // 8 KB: [4][8][8][16] BF16 keys
-            constexpr uint32_t kRaw = TT_DS41_L1_W_STAGE_ADDR + 0x8000u;        // 16 KB: [32][128] F32 raw keys
+            constexpr uint32_t kRaw = TT_DS41_L1_W_STAGE_ADDR + 0x8000u;        // 8 KB: [32][128] BF16 raw keys
             constexpr uint32_t kS0 = TT_DS41_L1_GEN_SCRATCH_ADDR;               // 2 KB: [32][16] F32 heads 0..15
             constexpr uint32_t kS1 = TT_DS41_L1_GEN_SCRATCH_ADDR + 2048u;       // 2 KB: [32][16] F32 heads 16..31
             const float *qs = (const float *)TT_DS41_L1_ATT_IXQ_AG_ADDR;
@@ -544,29 +549,40 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
             }
             FENCE_L1();
             const float *w = misc + TT_DS41_ATT_MISC_W;
-            const uint32_t *cmask = (const uint32_t *)TT_DS41_L1_ATT_CMASK_ADDR;
-            if (cand_flt) {                                                    // layer 20's candidate blocks (this token)
-                const uint32_t nb = (n_cmp + TT_DS41_CAND_BLOCK - 1u) / TT_DS41_CAND_BLOCK;
-                noc_read_async(g_cfg.dram_coord[0], a.cmask_dram, TT_DS41_L1_ATT_CMASK_ADDR, ((nb + 511u) / 512u) * 64u, ID_SYNC);
+            const uint32_t *cblks = (const uint32_t *)TT_DS41_L1_ATT_CMASK_ADDR;
+            if (cand_flt) {                                                    // layer 20's 2,048 sorted candidate block IDs (8 KB)
+                noc_read_async(g_cfg.dram_coord[0], a.cmask_dram, TT_DS41_L1_ATT_CMASK_ADDR, TT_DS41_CAND_BLOCKS * 4u, ID_SYNC);
                 noc_wait_id(NOC0_BASE, ID_SYNC);
             }
             wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
             mvmul_setup(TT_Q38_WFMT_BF16, TT_DS41_INDEX_DIM / 16u, kKx, true, false);
             float *sc = (float *)TT_DS41_L1_ATT_PART_ADDR;                     // 32 scores (2 blocks of 16)
-            const float *raw = (const float *)kRaw;
+            const uint32_t *raw32 = (const uint32_t *)kRaw;
             uint16_t *kx = (uint16_t *)kKx;
             const float *s0 = (const float *)kS0, *s1 = (const float *)kS1;
-            for (uint32_t b = 2u * g_cfg.helper_idx; b < nblk; b += 2u * g_cfg.num_helpers) {
-                const uint32_t rb = r0 + b * 16u;
-                const uint32_t nr = (r1 - rb < 32u) ? (r1 - rb) : 32u;
-                const uint32_t nb_here = (b + 1u < nblk) ? 2u : 1u;
-                uint32_t keep = 0u;
-                for (uint32_t i = 0u; i < nr; ++i) {
-                    const uint32_t r = rb + i, blk = r / TT_DS41_CAND_BLOCK;
-                    const bool out_of_cand = cand_flt && ((cmask[blk >> 5] >> (blk & 31u)) & 1u) == 0u;
-                    if (!out_of_cand) {
+            const uint32_t nblk_use = cand_flt ? 256u : nblk;                  // cand_flt: 512 blocks/chip = 4,096 rows = 256 groups of 16
+            for (uint32_t b = 2u * g_cfg.helper_idx; b < nblk_use; b += 2u * g_cfg.num_helpers) {
+                uint32_t nr, nb_here, keep = 0u;
+                if (cand_flt) {
+                    nr = 32u;
+                    nb_here = 2u;
+                    const uint32_t j0 = c * 512u + b * 2u;
+                    for (uint32_t i = 0u; i < 32u; ++i) {
+                        const uint32_t blk = cblks[j0 + (i >> 3)];
+                        const uint32_t r = blk * TT_DS41_CAND_BLOCK + (i & 7u);
+                        if (blk != 0xFFFFFFFFu && r < n_cmp) {
+                            keep |= 1u << i;
+                            noc_read_async(g_cfg.dram_coord[r & 7u], a.ik_dram + (r >> 3) * 256u, kRaw + i * 256u, 256u, ID_SYNC);
+                        }
+                    }
+                } else {
+                    const uint32_t rb = r0 + b * 16u;
+                    nr = (r1 - rb < 32u) ? (r1 - rb) : 32u;
+                    nb_here = (b + 1u < nblk) ? 2u : 1u;
+                    for (uint32_t i = 0u; i < nr; ++i) {
+                        const uint32_t r = rb + i;
                         keep |= 1u << i;
-                        noc_read_async(g_cfg.dram_coord[r & 7u], a.ik_dram + (r >> 3) * 512u, kRaw + i * 512u, 512u, ID_SYNC);
+                        noc_read_async(g_cfg.dram_coord[r & 7u], a.ik_dram + (r >> 3) * 256u, kRaw + i * 256u, 256u, ID_SYNC);
                     }
                 }
                 if (keep == 0u) {
@@ -578,11 +594,12 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
                     const uint32_t ng = (nr + 7u) >> 3;
                     for (uint32_t i = 0u; i < ng * 8u; ++i) {
                         const bool on = (keep >> i) & 1u;
-                        const float *rk = raw + i * TT_DS41_INDEX_DIM;
+                        const uint32_t *rk = raw32 + i * 64u;
                         for (uint32_t kt = 0u; kt < 8u; ++kt) {
-                            uint16_t *dst = kx + (((i >> 3) * 8u + kt) * 8u + (i & 7u)) * 16u;
-                            for (uint32_t e = 0u; e < 16u; ++e) {
-                                dst[e] = on ? q38_f32_to_bf16(rk[kt * 16u + e]) : uint16_t(0);
+                            uint32_t *dst = (uint32_t *)(kx + (((i >> 3) * 8u + kt) * 8u + (i & 7u)) * 16u);
+                            const uint32_t *src = rk + kt * 8u;
+                            for (uint32_t ww = 0u; ww < 8u; ++ww) {
+                                dst[ww] = on ? src[ww] : 0u;
                             }
                         }
                     }
@@ -624,9 +641,27 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
             ds41_prof(DS41_PD_A3B_CAND);
             auto *pairs = (Ds41ScoreRow *)TT_DS41_L1_ATT_PAIRS_AG_ADDR + c * TT_DS41_INDEX_TOPK;   // this chip's slot of the gather
             auto load = [&](uint32_t i0, uint32_t cnt, float *buf) { ds41_root_load_vals(a.score_dram, i0, cnt, buf); };
-            const uint32_t m = ds41_root_radix_topk(r1 - r0, TT_DS41_INDEX_TOPK, 0xFFFFFFFFu, load, pairs);
-            for (uint32_t i = 0u; i < TT_DS41_INDEX_TOPK; ++i) {
-                pairs[i] = (i < m) ? Ds41ScoreRow{pairs[i].score, r0 + pairs[i].row} : Ds41ScoreRow{TT_DS41_ATTN_NEG_INF, 0xFFFFFFFFu};
+            if (cand_flt) {
+                uint32_t *cblks = (uint32_t *)(TT_DS41_L1_ROOT_SCORES_ADDR + 0x8000u);
+                noc_read_async(g_cfg.dram_coord[0], a.cmask_dram, uint32_t(uintptr_t(cblks)), TT_DS41_CAND_BLOCKS * 4u, ID_SYNC);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+                const uint32_t m = ds41_root_radix_topk(4096u, TT_DS41_INDEX_TOPK, 0xFFFFFFFFu, load, pairs);
+                for (uint32_t i = 0u; i < TT_DS41_INDEX_TOPK; ++i) {
+                    if (i < m) {
+                        const uint32_t k = pairs[i].row;
+                        const uint32_t blk = cblks[c * 512u + (k >> 3)];
+                        const uint32_t grow = blk * TT_DS41_CAND_BLOCK + (k & 7u);
+                        pairs[i] = (blk != 0xFFFFFFFFu && grow < n_cmp) ? Ds41ScoreRow{pairs[i].score, grow}
+                                                                        : Ds41ScoreRow{TT_DS41_ATTN_NEG_INF, 0xFFFFFFFFu};
+                    } else {
+                        pairs[i] = Ds41ScoreRow{TT_DS41_ATTN_NEG_INF, 0xFFFFFFFFu};
+                    }
+                }
+            } else {
+                const uint32_t m = ds41_root_radix_topk(r1 - r0, TT_DS41_INDEX_TOPK, 0xFFFFFFFFu, load, pairs);
+                for (uint32_t i = 0u; i < TT_DS41_INDEX_TOPK; ++i) {
+                    pairs[i] = (i < m) ? Ds41ScoreRow{pairs[i].score, r0 + pairs[i].row} : Ds41ScoreRow{TT_DS41_ATTN_NEG_INF, 0xFFFFFFFFu};
+                }
             }
             ds41_prof(DS41_PD_A3B_RADIX);
             round_release(seq);

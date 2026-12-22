@@ -32,9 +32,11 @@ def test_the_run_config_starts_our_engine_on_deepseek_with_arch_deepseek41(tmp_p
 
 def test_the_run_config_refuses_a_bad_context_or_missing_weights(tmp_path):
     w = weights_dir(tmp_path)
-    for ctx in (2048, 262144):
+    for ctx in (2048, 2097152):
         with pytest.raises(SystemExit):
             RC.build("TOK", str(w), "PACK", context=ctx)
+    assert RC.build("TOK", str(w), "PACK", context=262144)["args"][-1] == "262144"
+    assert RC.build("TOK", str(w), "PACK", context=1048576)["args"][-1] == "1048576"
     with pytest.raises(SystemExit):
         RC.build("TOK", str(tmp_path), "PACK")
 

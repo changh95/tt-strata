@@ -30,8 +30,8 @@ READY_S = 3600
 def build(tokenizer: str, weights: str, pack: str, context: int = 131072, prefill_min: int | None = None, replay_records: str | None = None,
           replay_gate: str | None = None, lab_lib: str | None = None, cpus: str | None = None, port: int = 8080, log: str | None = None,
           ready_s: int = READY_S) -> dict:
-    if not 4096 <= context <= 131072:
-        raise SystemExit(f"--context {context}: DeepSeek serves 4,096 .. 131,072")
+    if not 4096 <= context <= 1048576:
+        raise SystemExit(f"--context {context}: DeepSeek serves 4,096 .. 1,048,576")
     if not (Path(weights) / "ds41-bfp4e-bfp8d.ttq").is_file():
         raise SystemExit(f"{weights}: no ds41-bfp4e-bfp8d.ttq")
     args = ["--backend", "lab", "--lab-model", str(weights), "--lab-pack", str(pack), "--context", str(context)]
