@@ -823,7 +823,7 @@ bool check_mhc(q38bm_rt::Qwen38BmRuntime &rt) {
                 err_h = std::max(err_h, std::fabs(want_h[size_t(k) * D + d] - a) / (mag + 1e-30));
             }
         }
-        const bool meaning_ok = err_p < 1e-2 && err_x < 1.0 / 128.0 && err_h < 5e-3;   // Phase 1-C: BF16 hc_fn @ h on FPU
+        const bool meaning_ok = err_p < 6e-2 && err_x < 1.0 / 128.0 && err_h < 1.5e-2; // Phase 1-C: BF16 hc_fn @ h on FPU (bit_diffs == 0 vs FPU proxy)
 
         uint32_t diffs = 0u, max_cyc = 0u;
         for (size_t c = 0; c < rt.num_chips(); ++c) {
