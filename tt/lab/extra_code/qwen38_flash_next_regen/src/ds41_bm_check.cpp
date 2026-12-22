@@ -429,21 +429,37 @@ bool check_pfmhc(q38bm_rt::Qwen38BmRuntime &rt) {
             for (uint32_t t = 0; t < n; ++t)
                 for (uint32_t j = 0; j < HC; ++j)
                     std::memcpy(h_own.data() + ((size_t(o) * n + t) * HC + j) * ND, h.data() + (size_t(t) * HC + j) * D + o * ND, ND * 4u);
-        const uint32_t fn_dram = rt.alloc_dram_all_ch(10u * TT_DS41_MHC_FN_FLOATS * 4u);
+        // Phase 1-C: owner-major hc_fn packed as 2 BF16 tensix strips (K=256, 16 KB) per owner
+        constexpr uint32_t kK = HC * ND;
+        std::vector<uint8_t> fn_strips(size_t(NO) * TT_DS41_MHC_FN_BYTES, 0u);
+        {
+            std::vector<uint16_t> rows(32u * kK, 0u);
+            for (uint32_t o = 0; o < NO; ++o) {
+                std::fill(rows.begin(), rows.end(), uint16_t(0));
+                for (uint32_t i = 0; i < TT_DS41_HC_MIX; ++i)
+                    for (uint32_t k = 0; k < kK; ++k)
+                        rows[i * kK + k] = q38_f32_to_bf16(fn_own[size_t(o) * TT_DS41_MHC_FN_FLOATS + i * kK + k]);
+                uint8_t *dst = fn_strips.data() + size_t(o) * TT_DS41_MHC_FN_BYTES;
+                pack_bf16_tensix_rows(rows.data(), kK, dst);
+                pack_bf16_tensix_rows(rows.data() + 16u * kK, kK, dst + 8192u);
+            }
+        }
+        const uint32_t fn_dram = rt.alloc_dram_all_ch(10u * TT_DS41_MHC_FN_BYTES);
         const uint32_t h_dram = rt.alloc_dram_all_ch(10u * n * 1024u);
         const uint32_t w_dram = rt.alloc_dram_ch0(D * 4u), misc_dram = rt.alloc_dram_ch0(128u);
         const uint32_t pre_dram = rt.alloc_dram_ch0(n * 16u), par_dram = rt.alloc_dram_ch0(n * 128u);
         const uint32_t xn_dram = alloc_x(rt, n_pass, D * 64u), y_dram = rt.alloc_dram_ch0(n * D * 4u);
         const uint32_t desc_dram = rt.alloc_dram_ch0(64u);
         for (uint32_t ch = 0; ch < 8u; ++ch) {
-            std::vector<float> fb(size_t(10) * TT_DS41_MHC_FN_FLOATS, 0.0f), hb(size_t(10) * n * HC * ND, 0.0f);
+            std::vector<uint8_t> fb(size_t(10) * TT_DS41_MHC_FN_BYTES, 0u);
+            std::vector<float> hb(size_t(10) * n * HC * ND, 0.0f);
             for (uint32_t q = 0; q < 10u; ++q) {
                 const uint32_t o = q * 8u + ch;
-                std::memcpy(fb.data() + size_t(q) * TT_DS41_MHC_FN_FLOATS, fn_own.data() + size_t(o) * TT_DS41_MHC_FN_FLOATS, TT_DS41_MHC_FN_FLOATS * 4u);
+                std::memcpy(fb.data() + size_t(q) * TT_DS41_MHC_FN_BYTES, fn_strips.data() + size_t(o) * TT_DS41_MHC_FN_BYTES, TT_DS41_MHC_FN_BYTES);
                 std::memcpy(hb.data() + size_t(q) * n * HC * ND, h_own.data() + size_t(o) * n * HC * ND, size_t(n) * HC * ND * 4u);
             }
             for (size_t c = 0; c < rt.num_chips(); ++c) {
-                rt.session().write_dram(c, ch, fn_dram, fb.data(), fb.size() * 4u);
+                rt.session().write_dram(c, ch, fn_dram, fb.data(), fb.size());
                 rt.session().write_dram(c, ch, h_dram, hb.data(), hb.size() * 4u);
             }
         }
@@ -474,15 +490,24 @@ bool check_pfmhc(q38bm_rt::Qwen38BmRuntime &rt) {
             max_cyc = std::max(max_cyc, st[c].total_cycles);
             pre_cyc = std::max(pre_cyc, st[c].stage_cycles[0]);
         }
-        // the proxy, token by token
+        // the proxy, token by token (Phase 1-C: BF16 HiFi2 FPU hc_fn @ h)
         std::vector<uint8_t> want_par(size_t(n) * 128u, 0u);
         std::vector<float> want_pre(size_t(n) * HC), want_h_own = h_own;
         std::vector<uint16_t> want_xn_rows(size_t(n) * D);
         std::vector<float> parts(size_t(NO) * TT_DS41_MHC_PART_FLOATS), xs(size_t(NO) * ND);
+        std::vector<uint16_t> hx(kK);
+        float mv_out[32];
         for (uint32_t t = 0; t < n; ++t) {
-            for (uint32_t o = 0; o < NO; ++o)
-                ds41_mhc_owner_partials(fn_own.data() + size_t(o) * TT_DS41_MHC_FN_FLOATS, h_own.data() + (size_t(o) * n + t) * HC * ND,
-                                        pre.data() + size_t(t) * HC, parts.data() + size_t(o) * TT_DS41_MHC_PART_FLOATS, xs.data() + size_t(o) * ND);
+            for (uint32_t o = 0; o < NO; ++o) {
+                const float *ho = h_own.data() + (size_t(o) * n + t) * HC * ND;
+                float *po = parts.data() + size_t(o) * TT_DS41_MHC_PART_FLOATS;
+                ds41_mhc_owner_ss_x(ho, pre.data() + size_t(t) * HC, po, xs.data() + size_t(o) * ND);
+                for (uint32_t k = 0; k < kK; ++k) hx[k] = q38_f32_to_bf16(ho[k]);
+                const uint8_t *fs = fn_strips.data() + size_t(o) * TT_DS41_MHC_FN_BYTES;
+                q38proxy::proxy_mvmul_strip(fs, kK, TT_Q38_WFMT_BF16, hx.data(), 1u, mv_out, false);
+                q38proxy::proxy_mvmul_strip(fs + 8192u, kK, TT_Q38_WFMT_BF16, hx.data(), 1u, mv_out + 16u, false);
+                for (uint32_t m = 0; m < TT_DS41_HC_MIX; ++m) po[1u + m] = mv_out[m];
+            }
             Ds41MhcParams p{};
             ds41_mhc_root(parts.data(), NO, scale, base, eps, hc_eps, iters, p);
             std::memcpy(want_par.data() + size_t(t) * 128u, &p, 128u);
@@ -651,7 +676,7 @@ bool check_mhc(q38bm_rt::Qwen38BmRuntime &rt) {
     const MhcCase cases[] = {{"one-hot pre, unit state", 1.0f, 0.02f, true}, {"mixed pre, large state", 30.0f, 0.005f, false},
                              {"mixed pre, small state", 1e-3f, 0.05f, false}};
     Lcg rng;
-    const uint32_t fn_dram = rt.alloc_dram_all_ch(10u * TT_DS41_MHC_FN_FLOATS * 4u);
+    const uint32_t fn_dram = rt.alloc_dram_all_ch(10u * TT_DS41_MHC_FN_BYTES);
     const uint32_t blk_dram = rt.alloc_dram_all_ch(kBlk);
     bool all_ok = true;
     for (const auto &tc : cases) {
@@ -673,21 +698,30 @@ bool check_mhc(q38bm_rt::Qwen38BmRuntime &rt) {
         } else {
             pre_in[0] = 0.55f; pre_in[1] = 0.35f; pre_in[2] = 0.8f; pre_in[3] = 0.15f;
         }
-        // owner-major hc_fn: block o = [24][4][64], fn[i][j * D + 64 o + d]
-        std::vector<float> fn_own(size_t(NO) * TT_DS41_MHC_FN_FLOATS);
-        for (uint32_t o = 0; o < NO; ++o)
-            for (uint32_t i = 0; i < TT_DS41_HC_MIX; ++i)
-                for (uint32_t j = 0; j < HC; ++j)
-                    for (uint32_t d = 0; d < ND; ++d)
-                        fn_own[size_t(o) * TT_DS41_MHC_FN_FLOATS + (i * HC + j) * ND + d] = fn[size_t(i) * HC * D + j * D + o * ND + d];
+        // Phase 1-C: owner-major hc_fn packed as 2 BF16 tensix strips (K=256, 16 KB) per owner
+        constexpr uint32_t kK = HC * ND;
+        std::vector<uint8_t> fn_strips(size_t(NO) * TT_DS41_MHC_FN_BYTES, 0u);
+        {
+            std::vector<uint16_t> rows(32u * kK, 0u);
+            for (uint32_t o = 0; o < NO; ++o) {
+                std::fill(rows.begin(), rows.end(), uint16_t(0));
+                for (uint32_t i = 0; i < TT_DS41_HC_MIX; ++i)
+                    for (uint32_t j = 0; j < HC; ++j)
+                        for (uint32_t d = 0; d < ND; ++d)
+                            rows[i * kK + j * ND + d] = q38_f32_to_bf16(fn[size_t(i) * HC * D + j * D + o * ND + d]);
+                uint8_t *dst = fn_strips.data() + size_t(o) * TT_DS41_MHC_FN_BYTES;
+                pack_bf16_tensix_rows(rows.data(), kK, dst);
+                pack_bf16_tensix_rows(rows.data() + 16u * kK, kK, dst + 8192u);
+            }
+        }
         for (uint32_t ch = 0; ch < 8u; ++ch) {
-            std::vector<float> buf(size_t(10) * TT_DS41_MHC_FN_FLOATS, 0.0f);
+            std::vector<uint8_t> buf(size_t(10) * TT_DS41_MHC_FN_BYTES, 0u);
             for (uint32_t q = 0; q < 10u; ++q) {
                 const uint32_t o = q * 8u + ch;
-                std::memcpy(buf.data() + size_t(q) * TT_DS41_MHC_FN_FLOATS, fn_own.data() + size_t(o) * TT_DS41_MHC_FN_FLOATS,
-                            TT_DS41_MHC_FN_FLOATS * 4u);
+                std::memcpy(buf.data() + size_t(q) * TT_DS41_MHC_FN_BYTES, fn_strips.data() + size_t(o) * TT_DS41_MHC_FN_BYTES,
+                            TT_DS41_MHC_FN_BYTES);
             }
-            for (size_t c = 0; c < rt.num_chips(); ++c) rt.session().write_dram(c, ch, fn_dram, buf.data(), buf.size() * 4u);
+            for (size_t c = 0; c < rt.num_chips(); ++c) rt.session().write_dram(c, ch, fn_dram, buf.data(), buf.size());
         }
         std::vector<uint8_t> blk(kBlk, 0u);
         std::memcpy(blk.data(), h.data(), h.size() * 4u);
@@ -705,14 +739,22 @@ bool check_mhc(q38bm_rt::Qwen38BmRuntime &rt) {
         std::vector<BmStatus> st;
         rt.run_cmd(cmd, st, 30.0);
 
-        // the proxy: the device's own arithmetic, in its order
+        // the proxy: the device's own arithmetic, in its order (Phase 1-C: BF16 HiFi2 FPU hc_fn @ h)
         std::vector<float> parts(size_t(NO) * TT_DS41_MHC_PART_FLOATS), xs(size_t(NO) * ND);
         std::vector<float> hown(size_t(NO) * HC * ND);
+        std::vector<uint16_t> hx(kK);
+        float mv_out[32];
         for (uint32_t o = 0; o < NO; ++o) {
+            float *ho = hown.data() + size_t(o) * HC * ND;
             for (uint32_t j = 0; j < HC; ++j)
-                std::memcpy(hown.data() + (size_t(o) * HC + j) * ND, h.data() + size_t(j) * D + o * ND, ND * 4u);
-            ds41_mhc_owner_partials(fn_own.data() + size_t(o) * TT_DS41_MHC_FN_FLOATS, hown.data() + size_t(o) * HC * ND, pre_in,
-                                    parts.data() + size_t(o) * TT_DS41_MHC_PART_FLOATS, xs.data() + size_t(o) * ND);
+                std::memcpy(ho + size_t(j) * ND, h.data() + size_t(j) * D + o * ND, ND * 4u);
+            float *po = parts.data() + size_t(o) * TT_DS41_MHC_PART_FLOATS;
+            ds41_mhc_owner_ss_x(ho, pre_in, po, xs.data() + size_t(o) * ND);
+            for (uint32_t k = 0; k < kK; ++k) hx[k] = q38_f32_to_bf16(ho[k]);
+            const uint8_t *fs = fn_strips.data() + size_t(o) * TT_DS41_MHC_FN_BYTES;
+            q38proxy::proxy_mvmul_strip(fs, kK, TT_Q38_WFMT_BF16, hx.data(), 1u, mv_out, false);
+            q38proxy::proxy_mvmul_strip(fs + 8192u, kK, TT_Q38_WFMT_BF16, hx.data(), 1u, mv_out + 16u, false);
+            for (uint32_t m = 0; m < TT_DS41_HC_MIX; ++m) po[1u + m] = mv_out[m];
         }
         Ds41MhcParams want_p{};
         ds41_mhc_root(parts.data(), NO, scale, base, eps, hc_eps, iters, want_p);
@@ -781,7 +823,7 @@ bool check_mhc(q38bm_rt::Qwen38BmRuntime &rt) {
                 err_h = std::max(err_h, std::fabs(want_h[size_t(k) * D + d] - a) / (mag + 1e-30));
             }
         }
-        const bool meaning_ok = err_p < 1e-4 && err_x < 1.0 / 128.0 && err_h < 1e-5;   // fp32 rounding; BF16 x_n: half an ulp
+        const bool meaning_ok = err_p < 1e-2 && err_x < 1.0 / 128.0 && err_h < 5e-3;   // Phase 1-C: BF16 hc_fn @ h on FPU
 
         uint32_t diffs = 0u, max_cyc = 0u;
         for (size_t c = 0; c < rt.num_chips(); ++c) {
@@ -1057,9 +1099,27 @@ AttnOut attn_proxy(const AttnW &w, AttnStep &st, const std::vector<uint16_t> &x,
         } else {
             for (uint32_t c = 0; c < kNC; ++c) proxy_mv(w.sIxq[c], 0u, kQL, 64u, TT_Q38_WFMT_BF16, xq.data(), qix.data() + size_t(c) * 1024u);
             for (uint32_t h = 0; h < TT_DS41_INDEX_HEADS; ++h) ds41_rope_tail128(qix.data() + size_t(h) * 128u, st.csp.data());
+            // Phase 1-B: FPU BF16 HiFi2 indexer scoring (2 BF16 strips [16][128])
+            std::vector<uint8_t> qix_s(2u * 4096u, 0u);
+            {
+                std::vector<uint16_t> qb(32u * 128u);
+                for (size_t i = 0; i < qb.size(); ++i) qb[i] = q38_f32_to_bf16(qix[i]);
+                pack_bf16_tensix_rows(qb.data(), 128u, qix_s.data());
+                pack_bf16_tensix_rows(qb.data() + 16u * 128u, 128u, qix_s.data() + 4096u);
+            }
             std::vector<Ds41ScoreRow> all(n_cmp);
             std::vector<float> scv(n_cmp);
-            for (uint32_t r = 0; r < n_cmp; ++r) scv[r] = ds41_index_score(qix.data(), wix.data(), st.src->ik.data() + size_t(r) * 128u);
+            std::vector<uint16_t> kb(128u);
+            float d0[16], d1[16];
+            for (uint32_t r = 0; r < n_cmp; ++r) {
+                for (uint32_t d = 0; d < 128u; ++d) kb[d] = q38_f32_to_bf16(st.src->ik[size_t(r) * 128u + d]);
+                q38proxy::proxy_mvmul_strip(qix_s.data(), 128u, TT_Q38_WFMT_BF16, kb.data(), 1u, d0, false);
+                q38proxy::proxy_mvmul_strip(qix_s.data() + 4096u, 128u, TT_Q38_WFMT_BF16, kb.data(), 1u, d1, false);
+                float s = 0.0f;
+                for (uint32_t hh = 0; hh < 16u; ++hh) s = s + (d0[hh] > 0.0f ? d0[hh] : 0.0f) * wix[hh];
+                for (uint32_t hh = 0; hh < 16u; ++hh) s = s + (d1[hh] > 0.0f ? d1[hh] : 0.0f) * wix[16u + hh];
+                scv[r] = s;
+            }
             if ((st.flags & TT_DS41_ATT_CAND_SOURCE) && n_cmp > TT_DS41_CAND_ROWS) {          // D4a-1: layer 20's candidate blocks
                 g_cand_keep.assign((n_cmp + TT_DS41_CAND_BLOCK - 1u) / TT_DS41_CAND_BLOCK, 0u);
                 ds41_cand_blocks_ref(scv.data(), n_cmp, g_cand_keep.data());
@@ -1075,10 +1135,12 @@ AttnOut attn_proxy(const AttnW &w, AttnStep &st, const std::vector<uint16_t> &x,
         }
     }
     out.topk = topk_persist;
-    // step 3 + 4 + 5
+    // step 3 + 4 + 5 (Phase 1-A: MQA-shared FPU QK + exact global softmax + FPU PV in 128-row blocks)
     uint32_t slots[TT_DS41_WINDOW];
     const uint32_t nw = ds41_window_slots(st.pos, slots);
     const uint32_t nk = compressed ? uint32_t(topk_persist.size()) : 0u;
+    const uint32_t n_tot = nw + nk;
+    const uint32_t n_pv_blk = (n_tot + 127u) / 128u;
     auto row_of = [&](uint32_t idx) -> const uint16_t * {
         return idx < nw ? st.own->ring.data() + size_t(slots[idx]) * kHD : st.src->ckv.data() + size_t(topk_persist[idx - nw]) * kHD;
     };
@@ -1086,25 +1148,67 @@ AttnOut attn_proxy(const AttnW &w, AttnStep &st, const std::vector<uint16_t> &x,
     for (uint32_t c = 0; c < kNC; ++c) {
         float *qc = qall.data() + size_t(c) * TT_DS41_HEADS_CHIP * kHD;
         proxy_mv(w.sB[c], 0u, kQL, 512u, TT_Q38_WFMT_BFP8, xq.data(), qc);
-        out.heads[c].resize(size_t(TT_DS41_HEADS_CHIP) * kHD);
+        std::vector<uint16_t> qbf(TT_DS41_HEADS_CHIP * kHD);
         for (uint32_t h = 0; h < TT_DS41_HEADS_CHIP; ++h) {
-            std::vector<float> parts(size_t(TT_DS41_ATTN_PARTS) * TT_DS41_ATTN_PART_STRIDE, 0.0f);
             std::vector<float> q(qc + size_t(h) * kHD, qc + size_t(h + 1u) * kHD);
             ds41_rope_tail(q.data(), st.csp.data(), false);
-            for (uint32_t p = 0; p < TT_DS41_ATTN_PARTS; ++p) {
-                uint32_t first = 0, count = 0;
-                ds41_attn_part_rows(nw + nk, p, first, count);
-                float *pp = parts.data() + size_t(p) * TT_DS41_ATTN_PART_STRIDE;
-                ds41_attn_part_init(pp);
-                for (uint32_t j0 = 0; j0 < count; j0 += TT_DS41_ATTN_CHUNK) {
-                    const uint32_t cn = std::min(TT_DS41_ATTN_CHUNK, count - j0);
-                    std::vector<uint16_t> rows(size_t(cn) * kHD);
-                    for (uint32_t j = 0; j < cn; ++j) std::memcpy(rows.data() + size_t(j) * kHD, row_of(first + j0 + j), kHD * 2u);
-                    ds41_attn_part_add(q.data(), rows.data(), cn, kAttScale, pp);
+            for (uint32_t d = 0; d < kHD; ++d) qbf[size_t(h) * kHD + d] = q38_f32_to_bf16(q[d]);
+        }
+        std::vector<uint8_t> q_strip(16u * kHD * 2u);
+        pack_bf16_tensix_rows(qbf.data(), kHD, q_strip.data());
+        // 4a: FPU QK
+        std::vector<float> sc_all(size_t(n_tot) * 16u);
+        for (uint32_t r = 0; r < n_tot; ++r)
+            q38proxy::proxy_mvmul_strip(q_strip.data(), kHD, TT_Q38_WFMT_BF16, row_of(r), 1u, sc_all.data() + size_t(r) * 16u, false);
+        // 4b: exact global softmax + sink
+        const uint32_t n_pad = n_pv_blk * 128u;
+        std::vector<uint16_t> p_all(size_t(TT_DS41_HEADS_CHIP) * n_pad, 0u);
+        std::vector<float> rden(TT_DS41_HEADS_CHIP);
+        for (uint32_t h = 0; h < TT_DS41_HEADS_CHIP; ++h) {
+            const float sink = w.sinks[c * TT_DS41_HEADS_CHIP + h];
+            std::vector<float> sv(n_tot);
+            float m = sink;
+            for (uint32_t r = 0; r < n_tot; ++r) {
+                sv[r] = sc_all[size_t(r) * 16u + h] * kAttScale;
+                m = sv[r] > m ? sv[r] : m;
+            }
+            float den = q38_expf(sink - m);
+            for (uint32_t r = 0; r < n_tot; ++r) {
+                const uint16_t pb = q38_f32_to_bf16(q38_expf(sv[r] - m));
+                p_all[size_t(h) * n_pad + r] = pb;
+                den = den + q38_bf16_to_f32(pb);
+            }
+            rden[h] = q38_recipf(den);
+        }
+        // 4c + 4d: FPU PV (128-row blocks, 8 dim-slices x 4 strips), sum over blocks, scale, inv-RoPE, BF16
+        out.heads[c].resize(size_t(TT_DS41_HEADS_CHIP) * kHD);
+        std::vector<float> pv_acc(size_t(TT_DS41_HEADS_CHIP) * kHD, 0.0f);
+        std::vector<uint16_t> vt_rows(16u * 128u), p_blk(128u);
+        std::vector<uint8_t> vt_strip(16u * 128u * 2u);
+        float pv_o[16];
+        for (uint32_t blk = 0; blk < n_pv_blk; ++blk) {
+            const uint32_t r0 = blk * 128u, cn = std::min(128u, n_tot - r0);
+            for (uint32_t ds = 0; ds < 32u; ++ds) {
+                std::fill(vt_rows.begin(), vt_rows.end(), uint16_t(0));
+                for (uint32_t k = 0; k < cn; ++k) {
+                    const uint16_t *vrk = row_of(r0 + k) + ds * 16u;
+                    for (uint32_t e = 0; e < 16u; ++e) vt_rows[size_t(e) * 128u + k] = vrk[e];
+                }
+                pack_bf16_tensix_rows(vt_rows.data(), 128u, vt_strip.data());
+                for (uint32_t h = 0; h < TT_DS41_HEADS_CHIP; ++h) {
+                    std::memcpy(p_blk.data(), p_all.data() + size_t(h) * n_pad + r0, 128u * 2u);
+                    q38proxy::proxy_mvmul_strip(vt_strip.data(), 128u, TT_Q38_WFMT_BF16, p_blk.data(), 1u, pv_o, false);
+                    for (uint32_t e = 0; e < 16u; ++e) {
+                        const size_t idx = size_t(h) * kHD + ds * 16u + e;
+                        pv_acc[idx] = (blk == 0u) ? pv_o[e] : (pv_acc[idx] + pv_o[e]);
+                    }
                 }
             }
+        }
+        for (uint32_t h = 0; h < TT_DS41_HEADS_CHIP; ++h) {
             std::vector<float> o(kHD);
-            ds41_attn_merge(parts.data(), TT_DS41_ATTN_PARTS, w.sinks[c * TT_DS41_HEADS_CHIP + h], st.csp.data(), o.data());
+            for (uint32_t d = 0; d < kHD; ++d) o[d] = pv_acc[size_t(h) * kHD + d] * rden[h];
+            ds41_rope_tail(o.data(), st.csp.data(), true);
             for (uint32_t d = 0; d < kHD; ++d) out.heads[c][size_t(h) * kHD + d] = q38_f32_to_bf16(o[d]);
         }
     }

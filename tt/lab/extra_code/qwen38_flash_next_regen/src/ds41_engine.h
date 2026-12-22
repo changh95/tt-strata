@@ -536,19 +536,27 @@ class Engine {
                 rt_.session().write_dram(c, 0u, misc_d, misc.data(), 16384u);
             }
             ld[l].attn_misc_dram = misc_d;
-            // mHC
+            // mHC (Phase 1-C: each owner's [24][256] hc_fn padded to [32][256] and packed as 2 BF16 tensix strips = 16 KB)
             for (uint32_t sub = 0; sub < 2u; ++sub) {
                 const std::string hb = b + (sub ? "hc_ffn_" : "hc_attn_");
                 const auto fn = f32(hb + "fn.weight");                       // [24][4 * 5120]
-                std::vector<float> own(size_t(TT_DS41_MHC_OWNERS) * TT_DS41_MHC_FN_FLOATS);
-                for (uint32_t o = 0; o < TT_DS41_MHC_OWNERS; ++o)
+                constexpr uint32_t kK = TT_DS41_HC * TT_DS41_MHC_DIMS;       // 256
+                std::vector<uint8_t> own(size_t(TT_DS41_MHC_OWNERS) * TT_DS41_MHC_FN_BYTES, 0u);
+                std::vector<uint16_t> rows(32u * kK, 0u);
+                for (uint32_t o = 0; o < TT_DS41_MHC_OWNERS; ++o) {
+                    std::fill(rows.begin(), rows.end(), uint16_t(0));
                     for (uint32_t i = 0; i < TT_DS41_HC_MIX; ++i)
                         for (uint32_t j = 0; j < TT_DS41_HC; ++j)
-                            std::memcpy(own.data() + size_t(o) * TT_DS41_MHC_FN_FLOATS + (i * TT_DS41_HC + j) * TT_DS41_MHC_DIMS,
-                                        fn.data() + size_t(i) * TT_DS41_HC * D + j * D + o * TT_DS41_MHC_DIMS, TT_DS41_MHC_DIMS * 4u);
-                const uint32_t blk = TT_DS41_MHC_FN_FLOATS * 4u;
+                            for (uint32_t d = 0; d < TT_DS41_MHC_DIMS; ++d)
+                                rows[i * kK + j * TT_DS41_MHC_DIMS + d] =
+                                    q38_f32_to_bf16(fn[size_t(i) * TT_DS41_HC * D + j * D + o * TT_DS41_MHC_DIMS + d]);
+                    uint8_t *dst = own.data() + size_t(o) * TT_DS41_MHC_FN_BYTES;
+                    pack_bf16_tensix_rows(rows.data(), kK, dst);
+                    pack_bf16_tensix_rows(rows.data() + 16u * kK, kK, dst + 8192u);
+                }
+                const uint32_t blk = TT_DS41_MHC_FN_BYTES;
                 const uint32_t dFn = rt_.alloc_dram_all_ch(((TT_DS41_MHC_OWNERS + 7u) / 8u) * blk);
-                for (size_t c = 0; c < NC; ++c) put_strips(c, dFn, reinterpret_cast<const uint8_t *>(own.data()), TT_DS41_MHC_OWNERS, blk, blk);
+                for (size_t c = 0; c < NC; ++c) put_strips(c, dFn, own.data(), TT_DS41_MHC_OWNERS, blk, blk);
                 std::vector<float> bs(32u, 0.0f);
                 const auto base = f32(hb + "base.weight"), scale = f32(hb + "scale.weight");
                 std::copy(base.begin(), base.end(), bs.begin());

@@ -520,39 +520,97 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
         ++g_round;
         seq = g_round;
         if (helper) {
-            float *q = (float *)TT_DS41_L1_ATT_KV_ADDR;                       // [32][128] F32 = 16 KB
+            // Phase 1-B: FPU BF16 HiFi2 indexer scoring: Q_ix [32][128] packed as 2 BF16 strips (8 KB, k_tiles = 8),
+            // compressed keys scored in 32-row batches (2 blocks of 16); fully masked candidate batches skip DRAM & FPU.
+            constexpr uint32_t kQs = TT_DS41_L1_W_STAGE_ADDR;                   // 8 KB: 2 BF16 strips [16][128]
+            constexpr uint32_t kQr = TT_DS41_L1_W_STAGE_ADDR + 0x2000u;         // 512 B: temp RoPE row
+            constexpr uint32_t kKx = TT_DS41_L1_W_STAGE_ADDR + 0x4000u;         // 8 KB: [4][8][8][16] BF16 keys
+            constexpr uint32_t kRaw = TT_DS41_L1_W_STAGE_ADDR + 0x8000u;        // 16 KB: [32][128] F32 raw keys
+            constexpr uint32_t kS0 = TT_DS41_L1_GEN_SCRATCH_ADDR;               // 2 KB: [32][16] F32 heads 0..15
+            constexpr uint32_t kS1 = TT_DS41_L1_GEN_SCRATCH_ADDR + 2048u;       // 2 KB: [32][16] F32 heads 16..31
             const float *qs = (const float *)TT_DS41_L1_ATT_IXQ_AG_ADDR;
-            for (uint32_t i = 0u; i < TT_DS41_INDEX_HEADS * TT_DS41_INDEX_DIM; ++i) {
-                q[i] = qs[i];
-            }
+            float *qr = (float *)kQr;
+            uint16_t *qst = (uint16_t *)kQs;
             for (uint32_t hh = 0u; hh < TT_DS41_INDEX_HEADS; ++hh) {
-                ds41_rope_tail128(q + hh * TT_DS41_INDEX_DIM, cs);
+                for (uint32_t d = 0u; d < TT_DS41_INDEX_DIM; ++d) {
+                    qr[d] = qs[hh * TT_DS41_INDEX_DIM + d];
+                }
+                ds41_rope_tail128(qr, cs);
+                uint16_t *st = qst + (hh >> 4) * (16u * TT_DS41_INDEX_DIM);
+                const uint32_t row = hh & 15u;
+                for (uint32_t d = 0u; d < TT_DS41_INDEX_DIM; ++d) {
+                    st[ds41_bf16_strip_idx(row, d)] = q38_f32_to_bf16(qr[d]);
+                }
             }
+            FENCE_L1();
             const float *w = misc + TT_DS41_ATT_MISC_W;
-            float *keys = q + TT_DS41_INDEX_HEADS * TT_DS41_INDEX_DIM;         // [16][128] F32 = 8 KB
             const uint32_t *cmask = (const uint32_t *)TT_DS41_L1_ATT_CMASK_ADDR;
             if (cand_flt) {                                                    // layer 20's candidate blocks (this token)
                 const uint32_t nb = (n_cmp + TT_DS41_CAND_BLOCK - 1u) / TT_DS41_CAND_BLOCK;
                 noc_read_async(g_cfg.dram_coord[0], a.cmask_dram, TT_DS41_L1_ATT_CMASK_ADDR, ((nb + 511u) / 512u) * 64u, ID_SYNC);
                 noc_wait_id(NOC0_BASE, ID_SYNC);
             }
-            float *sc = (float *)TT_DS41_L1_ATT_PART_ADDR;                     // 16 scores
-            for (uint32_t b = g_cfg.helper_idx; b < nblk; b += g_cfg.num_helpers) {
+            wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+            mvmul_setup(TT_Q38_WFMT_BF16, TT_DS41_INDEX_DIM / 16u, kKx, true, false);
+            float *sc = (float *)TT_DS41_L1_ATT_PART_ADDR;                     // 32 scores (2 blocks of 16)
+            const float *raw = (const float *)kRaw;
+            uint16_t *kx = (uint16_t *)kKx;
+            const float *s0 = (const float *)kS0, *s1 = (const float *)kS1;
+            for (uint32_t b = 2u * g_cfg.helper_idx; b < nblk; b += 2u * g_cfg.num_helpers) {
                 const uint32_t rb = r0 + b * 16u;
-                for (uint32_t i = 0u; i < 16u && rb + i < r1; ++i) {
-                    const uint32_t r = rb + i;
-                    noc_read_async(g_cfg.dram_coord[r & 7u], a.ik_dram + (r >> 3) * 512u, uint32_t(uintptr_t(keys + i * 128u)), 512u,
-                                   ID_SYNC);
-                }
-                noc_wait_id(NOC0_BASE, ID_SYNC);
-                for (uint32_t i = 0u; i < 16u; ++i) {
+                const uint32_t nr = (r1 - rb < 32u) ? (r1 - rb) : 32u;
+                const uint32_t nb_here = (b + 1u < nblk) ? 2u : 1u;
+                uint32_t keep = 0u;
+                for (uint32_t i = 0u; i < nr; ++i) {
                     const uint32_t r = rb + i, blk = r / TT_DS41_CAND_BLOCK;
-                    const bool out_of_cand = cand_flt && r < r1 && ((cmask[blk >> 5] >> (blk & 31u)) & 1u) == 0u;
-                    sc[i] = (r < r1 && !out_of_cand) ? ds41_index_score(q, w, keys + i * 128u) : TT_DS41_ATTN_NEG_INF;
+                    const bool out_of_cand = cand_flt && ((cmask[blk >> 5] >> (blk & 31u)) & 1u) == 0u;
+                    if (!out_of_cand) {
+                        keep |= 1u << i;
+                        noc_read_async(g_cfg.dram_coord[r & 7u], a.ik_dram + (r >> 3) * 512u, kRaw + i * 512u, 512u, ID_SYNC);
+                    }
                 }
-                uint32_t ch, addr;
-                ds41_grp_addr(a.score_dram, b, ch, addr);
-                noc_write_async(g_cfg.dram_coord[ch], addr, TT_DS41_L1_ATT_PART_ADDR, 64u, ID_SYNC);
+                if (keep == 0u) {
+                    for (uint32_t i = 0u; i < nb_here * 16u; ++i) {
+                        sc[i] = TT_DS41_ATTN_NEG_INF;
+                    }
+                } else {
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                    const uint32_t ng = (nr + 7u) >> 3;
+                    for (uint32_t i = 0u; i < ng * 8u; ++i) {
+                        const bool on = (keep >> i) & 1u;
+                        const float *rk = raw + i * TT_DS41_INDEX_DIM;
+                        for (uint32_t kt = 0u; kt < 8u; ++kt) {
+                            uint16_t *dst = kx + (((i >> 3) * 8u + kt) * 8u + (i & 7u)) * 16u;
+                            for (uint32_t e = 0u; e < 16u; ++e) {
+                                dst[e] = on ? q38_f32_to_bf16(rk[kt * 16u + e]) : uint16_t(0);
+                            }
+                        }
+                    }
+                    FENCE_L1();
+                    mvmul_strip_groups<true>(kQs, kKx, 8u * 256u, kS0, 512u, 8u, TT_Q38_WFMT_BF16, nr);
+                    mvmul_strip_groups<true>(kQs + 4096u, kKx, 8u * 256u, kS1, 512u, 8u, TT_Q38_WFMT_BF16, nr);
+                    for (uint32_t i = 0u; i < nb_here * 16u; ++i) {
+                        if (!((keep >> i) & 1u)) {
+                            sc[i] = TT_DS41_ATTN_NEG_INF;
+                            continue;
+                        }
+                        float s = 0.0f;
+                        const float *d0 = s0 + i * 16u, *d1 = s1 + i * 16u;
+                        for (uint32_t hh = 0u; hh < 16u; ++hh) {
+                            s = s + (d0[hh] > 0.0f ? d0[hh] : 0.0f) * w[hh];
+                        }
+                        for (uint32_t hh = 0u; hh < 16u; ++hh) {
+                            s = s + (d1[hh] > 0.0f ? d1[hh] : 0.0f) * w[16u + hh];
+                        }
+                        sc[i] = s;
+                    }
+                }
+                FENCE_L1();
+                for (uint32_t u = 0u; u < nb_here; ++u) {
+                    uint32_t ch, addr;
+                    ds41_grp_addr(a.score_dram, b + u, ch, addr);
+                    noc_write_async(g_cfg.dram_coord[ch], addr, TT_DS41_L1_ATT_PART_ADDR + u * 64u, 64u, ID_SYNC);
+                }
                 noc_wait_id(NOC0_BASE, ID_SYNC);
             }
             round_contribute(0u, 0u, 0u, g_cfg.helper_idx, seq);
@@ -589,76 +647,261 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
         }
     }
 
-    // 4: helper (head h / 7, part h % 7): the online partial over its rows of [window rows..., selected compressed rows...].
+    // 4 + 5 (Phase 1-A): MQA-shared FPU attention over all 16 local Q heads at once (1 KV head shared -> 16x fewer KV reads,
+    //       FPU QK & PV via mvmul_strip_groups<true>, single-pass exact softmax + sink):
+    //       4p: 32 helpers pack Q_strip[16][512] BF16 (RoPE on t >= 28), 16 KB mcast;
+    //       4a: up to 80 helpers (8 KV rows each) compute FPU QK -> S[<=640][16] FP32, mcast;
+    //       4b: 16 helpers (1 per head) compute exact global softmax + sink -> P[16][640] BF16 + rden[16], mcast;
+    //       4c: 8 dim-slices x n_pv_blk (<= 5) chunks of 128 KV rows (k_tiles = 8) compute FPU PV -> 4 KB partials;
+    //       4d: 8 helpers (64 dims each; slice 7 = the 64 RoPE dims) sum partials, scale by rden, inv-RoPE, BF16 -> root X_ACT.
+    constexpr float kScale = 0.044194173824159216f;                          // 512 ^ -0.5
+    const uint32_t nw_cnt = (a.pos + 1u < TT_DS41_WINDOW) ? (a.pos + 1u) : TT_DS41_WINDOW;
+    const volatile uint32_t *tk = ds41_att_topk();
+    const uint32_t nk_cnt = compressed ? tk[0] : 0u;
+    const uint32_t n_tot = nw_cnt + nk_cnt;
+    const uint32_t n_kc = (n_tot + 7u) / 8u;
+    const uint32_t n_pv_blk = (n_tot + 127u) / 128u;
+    uint32_t *slots = (uint32_t *)TT_DS41_L1_ATT_OUT_ADDR;                   // private helper L1 (512 B, zero stack)
+    if (helper) {
+        (void)ds41_window_slots(a.pos, slots);
+    }
+
+    // 4p: Q_strip [16 heads][512] BF16 (32 K-tiles, 16 KB)
     ++g_round;
     seq = g_round;
-    constexpr float kScale = 0.044194173824159216f;                          // 512 ^ -0.5
-    if (helper) {
-        const uint32_t hh = g_cfg.helper_idx, head = hh / TT_DS41_ATTN_PARTS, part = hh % TT_DS41_ATTN_PARTS;
-        float *q = (float *)TT_DS41_L1_ATT_Q_ADDR;
-        const float *qs = (const float *)TT_BM_L1_SUB_BUF_ADDR + head * TT_DS41_HEAD_DIM;
-        for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
-            q[d] = qs[d];
-        }
-        ds41_rope_tail(q, cs, false);
-        uint32_t slots[TT_DS41_WINDOW];
-        const uint32_t nw = ds41_window_slots(a.pos, slots);
-        const volatile uint32_t *tk = ds41_att_topk();
-        const uint32_t nk = compressed ? tk[0] : 0u;
-        uint32_t first = 0u, count = 0u;
-        ds41_attn_part_rows(nw + nk, part, first, count);
-        float *pp = (float *)TT_DS41_L1_ATT_PART_ADDR;
-        ds41_attn_part_init(pp);
-        for (uint32_t j0 = 0u; j0 < count; j0 += TT_DS41_ATTN_CHUNK) {
-            const uint32_t cn = (count - j0 < TT_DS41_ATTN_CHUNK) ? (count - j0) : TT_DS41_ATTN_CHUNK;
-            for (uint32_t j = 0u; j < cn; ++j) {
-                const uint32_t idx = first + j0 + j;
-                uint32_t ch, addr;
-                if (idx < nw) {
-                    ch = slots[idx] & 7u;
-                    addr = a.ring_dram + (slots[idx] >> 3) * 1024u;
-                } else {
-                    const uint32_t r = tk[1u + idx - nw];
-                    ch = r & 7u;
-                    addr = a.ckv_dram + (r >> 3) * 1024u;
-                }
-                noc_read_async(g_cfg.dram_coord[ch], addr, TT_DS41_L1_ATT_KV_ADDR + j * 1024u, 1024u, ID_SYNC);
+    if (helper && g_cfg.helper_idx < 32u) {
+        const uint32_t t = g_cfg.helper_idx;
+        const float *qs = (const float *)TT_BM_L1_SUB_BUF_ADDR;
+        uint16_t *tile = (uint16_t *)TT_DS41_L1_GEN_SCRATCH_ADDR;
+        for (uint32_t row = 0u; row < TT_DS41_HEADS_CHIP; ++row) {
+            float v[16];
+            const float *src = qs + row * TT_DS41_HEAD_DIM + t * 16u;
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                v[i] = src[i];
             }
-            noc_wait_id(NOC0_BASE, ID_SYNC);
-            ds41_attn_part_add(q, (const uint16_t *)TT_DS41_L1_ATT_KV_ADDR, cn, kScale, pp);
+            if (t >= 28u) {                                                  // last 64 dims: RoPE pairs stay within each K-tile
+                const float *cst = cs + (t - 28u) * 16u;
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const float a0 = v[2u * j], b0 = v[2u * j + 1u];
+                    const float cc = cst[2u * j], ss = cst[2u * j + 1u];
+                    v[2u * j] = a0 * cc - b0 * ss;
+                    v[2u * j + 1u] = a0 * ss + b0 * cc;
+                }
+            }
+            for (uint32_t i = 0u; i < 16u; ++i) {
+                tile[(i >> 1) * 32u + (i & 1u) * 16u + row] = q38_f32_to_bf16(v[i]);
+            }
         }
-        round_contribute(TT_DS41_L1_ATT_PART_ADDR, TT_DS41_L1_ATT_ROOT_PARTS_ADDR + hh * (TT_DS41_ATTN_PART_STRIDE * 4u),
-                         TT_DS41_ATTN_PART_STRIDE * 4u, hh, seq);
+        round_contribute(TT_DS41_L1_GEN_SCRATCH_ADDR, TT_DS41_L1_ATT_QSTRIP_ADDR + t * 512u, 512u, t, seq);
         wait_round(seq);
     } else if (root) {
-        round_collect(g_cfg.num_helpers, seq);
+        round_collect(32u, seq);
+        mcast_all_src_dst(TT_DS41_L1_ATT_QSTRIP_ADDR, TT_DS41_L1_ATT_QSTRIP_ADDR, 16384u);
+        round_release(seq);
+    } else {
+        wait_round(seq);
+    }
+
+    // 4a: FPU QK (n_kc <= 80 helpers, 8 KV rows each)
+    ++g_round;
+    seq = g_round;
+    if (helper && g_cfg.helper_idx < n_kc) {
+        const uint32_t hh = g_cfg.helper_idx, r0 = hh * 8u;
+        const uint32_t cn = (n_tot - r0 < 8u) ? (n_tot - r0) : 8u;
+        for (uint32_t j = 0u; j < cn; ++j) {
+            const uint32_t idx = r0 + j;
+            uint32_t ch, addr;
+            if (idx < nw_cnt) {
+                ch = slots[idx] & 7u;
+                addr = a.ring_dram + (slots[idx] >> 3) * 1024u;
+            } else {
+                const uint32_t r = tk[1u + idx - nw_cnt];
+                ch = r & 7u;
+                addr = a.ckv_dram + (r >> 3) * 1024u;
+            }
+            noc_read_async(g_cfg.dram_coord[ch], addr, TT_DS41_L1_W_STAGE_ADDR + j * 1024u, 1024u, ID_SYNC);
+        }
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        constexpr uint32_t kKx = TT_DS41_L1_W_STAGE_ADDR + 0x4000u;          // 8 KB: [32 kt][8 rows][16] BF16
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            const uint32_t *src = (const uint32_t *)(TT_DS41_L1_W_STAGE_ADDR + j * 1024u);
+            for (uint32_t kt = 0u; kt < 32u; ++kt) {
+                uint32_t *dst = (uint32_t *)(kKx + (kt * 8u + j) * 32u);
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    dst[w] = (j < cn) ? src[kt * 8u + w] : 0u;
+                }
+            }
+        }
+        FENCE_L1();
+        wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+        mvmul_setup(TT_Q38_WFMT_BF16, 32u, kKx, true, false);
+        mvmul_strip_groups<true>(TT_DS41_L1_ATT_QSTRIP_ADDR, kKx, 32u * 256u, TT_DS41_L1_GEN_SCRATCH_ADDR, 512u, 32u,
+                                 TT_Q38_WFMT_BF16, cn);
+        round_contribute(TT_DS41_L1_GEN_SCRATCH_ADDR, TT_DS41_L1_ATT_SCORES_ADDR + hh * 512u, 512u, hh, seq);
+        wait_round(seq);
+    } else if (root) {
+        round_collect(n_kc, seq);
+        mcast_all_src_dst(TT_DS41_L1_ATT_SCORES_ADDR, TT_DS41_L1_ATT_SCORES_ADDR, n_kc * 512u);
+        round_release(seq);
+    } else {
+        wait_round(seq);
+    }
+
+    // 4b: Exact global softmax + sink (16 helpers, 1 per head) -> P[16][640] BF16 + rden[16]
+    ++g_round;
+    seq = g_round;
+    if (helper && g_cfg.helper_idx < TT_DS41_HEADS_CHIP) {
+        const uint32_t hh = g_cfg.helper_idx;
+        const float *sc_all = (const float *)TT_DS41_L1_ATT_SCORES_ADDR;
+        const float sink = misc[TT_DS41_ATT_MISC_SINK + c * TT_DS41_HEADS_CHIP + hh];
+        float *sv = (float *)TT_DS41_L1_W_STAGE_ADDR;                        // <= 640 floats (L1, zero stack)
+        float m = sink;
+        for (uint32_t r = 0u; r < n_tot; ++r) {
+            const float v = sc_all[r * 16u + hh] * kScale;
+            sv[r] = v;
+            m = v > m ? v : m;
+        }
+        float den = q38_expf(sink - m);
+        constexpr uint32_t kPout = TT_DS41_L1_W_STAGE_ADDR + 0x2000u;        // 1,344 B slot
+        uint16_t *pr = (uint16_t *)kPout;
+        for (uint32_t r = 0u; r < n_tot; ++r) {
+            const uint16_t pb = q38_f32_to_bf16(q38_expf(sv[r] - m));
+            pr[r] = pb;
+            den = den + q38_bf16_to_f32(pb);
+        }
+        const uint32_t n_pad = n_pv_blk * 128u;
+        for (uint32_t r = n_tot; r < n_pad; ++r) {
+            pr[r] = 0u;
+        }
+        *(float *)(kPout + 1280u) = q38_recipf(den);
+        round_contribute(kPout, TT_DS41_L1_ATT_P_ADDR + hh * 1344u, 1344u, hh, seq);
+        wait_round(seq);
+    } else if (root) {
+        round_collect(TT_DS41_HEADS_CHIP, seq);
+        mcast_all_src_dst(TT_DS41_L1_ATT_P_ADDR, TT_DS41_L1_ATT_P_ADDR, TT_DS41_HEADS_CHIP * 1344u);
+        round_release(seq);
+    } else {
+        wait_round(seq);
+    }
+
+    // 4c: FPU PV (8 dim-slices x n_pv_blk <= 40 helpers, 128 KV rows x 64 dims each, k_tiles = 8)
+    ++g_round;
+    seq = g_round;
+    if (helper && g_cfg.helper_idx < 8u * n_pv_blk) {
+        const uint32_t hh = g_cfg.helper_idx, sl = hh / n_pv_blk, blk = hh % n_pv_blk;
+        const uint32_t r0 = blk * 128u, cn = (n_tot - r0 < 128u) ? (n_tot - r0) : 128u;
+        uint32_t rd = 0u;
+        for (uint32_t k = 0u; k < cn; ++k) {
+            const uint32_t idx = r0 + k;
+            uint32_t ch, addr;
+            if (idx < nw_cnt) {
+                ch = slots[idx] & 7u;
+                addr = a.ring_dram + (slots[idx] >> 3) * 1024u + sl * 128u;
+            } else {
+                const uint32_t r = tk[1u + idx - nw_cnt];
+                ch = r & 7u;
+                addr = a.ckv_dram + (r >> 3) * 1024u + sl * 128u;
+            }
+            if (++rd == 64u) {
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+                rd = 1u;
+            }
+            noc_read_async(g_cfg.dram_coord[ch], addr, TT_DS41_L1_W_STAGE_ADDR + k * 128u, 128u, ID_SYNC);
+        }
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        for (uint32_t k = cn; k < 128u; ++k) {
+            uint32_t *z = (uint32_t *)(TT_DS41_L1_W_STAGE_ADDR + k * 128u);
+            for (uint32_t w = 0u; w < 32u; ++w) {
+                z[w] = 0u;
+            }
+        }
+        constexpr uint32_t kPx = TT_DS41_L1_W_STAGE_ADDR + 0x10000u;         // 4 KB: [2][8][8][16] BF16
+        constexpr uint32_t kVt = TT_DS41_L1_W_STAGE_ADDR + 0x12000u;         // 16 KB: 4 strips x 8 kt x 512 B
+        uint16_t *px = (uint16_t *)kPx;
+        for (uint32_t hd = 0u; hd < TT_DS41_HEADS_CHIP; ++hd) {
+            const uint16_t *pr = (const uint16_t *)(TT_DS41_L1_ATT_P_ADDR + hd * 1344u) + r0;
+            for (uint32_t kt = 0u; kt < 8u; ++kt) {
+                uint32_t *dst = (uint32_t *)(px + (((hd >> 3) * 8u + kt) * 8u + (hd & 7u)) * 16u);
+                const uint32_t *src = (const uint32_t *)(pr + kt * 16u);
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    dst[w] = src[w];
+                }
+            }
+        }
+        const uint16_t *vraw = (const uint16_t *)TT_DS41_L1_W_STAGE_ADDR;    // [128 rows][64 dims]
+        uint16_t *vt = (uint16_t *)kVt;
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            uint16_t *vs = vt + d * (8u * 256u);
+            for (uint32_t k = 0u; k < 128u; ++k) {
+                const uint32_t *src = (const uint32_t *)(vraw + k * 64u + d * 16u);
+                uint32_t *dst = (uint32_t *)(vs + (k >> 4) * 256u + ((k & 15u) >> 1) * 32u + (k & 1u) * 16u);
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    dst[w] = src[w];
+                }
+            }
+        }
+        FENCE_L1();
+        wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+        mvmul_setup(TT_Q38_WFMT_BF16, 8u, kPx, true, false);
+        for (uint32_t d = 0u; d < 4u; ++d) {
+            mvmul_strip_groups<true>(kVt + d * 4096u, kPx, 8u * 256u, TT_DS41_L1_GEN_SCRATCH_ADDR + d * 1024u, 512u, 8u,
+                                     TT_Q38_WFMT_BF16, TT_DS41_HEADS_CHIP);
+        }
+        round_contribute(TT_DS41_L1_GEN_SCRATCH_ADDR, TT_DS41_L1_ATT_PVPART_ADDR + (sl * 5u + blk) * 4096u, 4096u, hh, seq);
+        wait_round(seq);
+    } else if (root) {
+        round_collect(8u * n_pv_blk, seq);
         round_release(seq);
     } else {
         wait_round(seq);
     }
     ds41_prof(DS41_PD_A4);
 
-    // 5: merger of each head (part 0): its 7 partials + the sink -> BF16 [512] into the root's X_ACT at head * 1 KB.
+    // 4d (Step 5): 8 helpers (64 dims each; slice 7 = the 64 RoPE dims) reduce PV partials, scale by rden, inv-RoPE, BF16 -> X_ACT
     ++g_round;
     seq = g_round;
-    const bool merger = helper && (g_cfg.helper_idx % TT_DS41_ATTN_PARTS) == 0u;
-    if (merger) {
-        const uint32_t head = g_cfg.helper_idx / TT_DS41_ATTN_PARTS;
-        constexpr uint32_t kPartBytes = TT_DS41_ATTN_PART_STRIDE * 4u;
-        noc_read_async(g_cfg.root_noc0, TT_DS41_L1_ATT_ROOT_PARTS_ADDR + head * TT_DS41_ATTN_PARTS * kPartBytes,
-                       TT_DS41_L1_ATT_PARTS_ADDR, TT_DS41_ATTN_PARTS * kPartBytes, ID_SYNC);
+    if (helper && g_cfg.helper_idx < 8u) {
+        const uint32_t sl = g_cfg.helper_idx;
+        noc_read_async(g_cfg.root_noc0, TT_DS41_L1_ATT_PVPART_ADDR + (sl * 5u) * 4096u, TT_DS41_L1_W_STAGE_ADDR,
+                       n_pv_blk * 4096u, ID_SYNC);
         noc_wait_id(NOC0_BASE, ID_SYNC);
-        float *o = (float *)TT_DS41_L1_ATT_OUT_ADDR;
-        ds41_attn_merge((const float *)TT_DS41_L1_ATT_PARTS_ADDR, TT_DS41_ATTN_PARTS,
-                        misc[TT_DS41_ATT_MISC_SINK + c * TT_DS41_HEADS_CHIP + head], cs, o);
-        uint16_t *ob = (uint16_t *)TT_DS41_L1_ATT_OUT_ADDR;                   // in place: o[d] is read before ob[d] overwrites o[d / 2]
-        for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
-            ob[d] = q38_f32_to_bf16(o[d]);
+        const float *pv = (const float *)TT_DS41_L1_W_STAGE_ADDR;
+        uint16_t *ob_all = (uint16_t *)TT_DS41_L1_GEN_SCRATCH_ADDR;          // 2 KB: [16 heads][64 dims] BF16
+        for (uint32_t hd = 0u; hd < TT_DS41_HEADS_CHIP; ++hd) {
+            const float rden = *(const float *)(TT_DS41_L1_ATT_P_ADDR + hd * 1344u + 1280u);
+            float ov[64];
+            for (uint32_t d = 0u; d < 4u; ++d) {
+                for (uint32_t e = 0u; e < 16u; ++e) {
+                    float acc = pv[d * 256u + hd * 16u + e];
+                    for (uint32_t blk = 1u; blk < n_pv_blk; ++blk) {
+                        acc = acc + pv[(blk * 4u + d) * 256u + hd * 16u + e];
+                    }
+                    ov[d * 16u + e] = acc * rden;
+                }
+            }
+            if (sl == 7u) {                                                  // dims [448..511] = exact 64-dim RoPE tail
+                for (uint32_t i = 0u; i < TT_DS41_ROPE_DIM / 2u; ++i) {
+                    const float a0 = ov[2u * i], b0 = ov[2u * i + 1u];
+                    const float cc = cs[2u * i], ss = -cs[2u * i + 1u];
+                    ov[2u * i] = a0 * cc - b0 * ss;
+                    ov[2u * i + 1u] = a0 * ss + b0 * cc;
+                }
+            }
+            uint16_t *ob = ob_all + hd * 64u;
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                ob[j] = q38_f32_to_bf16(ov[j]);
+            }
         }
-        round_contribute(TT_DS41_L1_ATT_OUT_ADDR, TT_BM_L1_X_ACT_ADDR + head * 1024u, 1024u, head, seq);
+        FENCE_L1();
+        for (uint32_t hd = 0u; hd < TT_DS41_HEADS_CHIP; ++hd) {
+            noc_write_async(g_cfg.root_noc0, TT_BM_L1_X_ACT_ADDR + hd * 1024u + sl * 128u,
+                            TT_DS41_L1_GEN_SCRATCH_ADDR + hd * 128u, 128u, ID_SYNC);
+        }
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        round_contribute(0u, 0u, 0u, sl, seq);
         wait_round(seq);
     } else if (root) {
-        round_collect(TT_DS41_HEADS_CHIP, seq);
+        round_collect(8u, seq);
         const uint32_t *src = (const uint32_t *)TT_BM_L1_X_ACT_ADDR;
         uint32_t *dbg = (uint32_t *)TT_DS41_L1_ATT_HEADS_DBG_ADDR;
         for (uint32_t i = 0u; i < TT_DS41_HEADS_CHIP * 256u; ++i) {
@@ -688,17 +931,32 @@ static void ds41_attn_layer(const Ds41AttnDesc &a) {
     }
     ds41_prof(DS41_PD_A6);
 
-    // 7 + 8: every helper turns the gathered 8,192 FP32 into BF16 X_ACT itself, then wo_b, gathered -> y [chip][80][16].
+    // 7 (Phase 1-D): 64 helpers convert 128 FP32 each -> BF16 X_ACT (16 KB mcast; avoids 112x duplicate 8,192-val conversion).
+    ++g_round;
+    seq = g_round;
+    if (helper && g_cfg.helper_idx < 64u) {
+        const uint32_t hh = g_cfg.helper_idx;
+        const float *src = (const float *)TT_BM_L1_SUB_BUF_ADDR + hh * 128u;
+        uint16_t *dst = (uint16_t *)TT_DS41_L1_GEN_SCRATCH_ADDR;
+        for (uint32_t i = 0u; i < 128u; ++i) {
+            dst[i] = q38_f32_to_bf16(src[i]);
+        }
+        round_contribute(TT_DS41_L1_GEN_SCRATCH_ADDR, TT_BM_L1_X_ACT_ADDR + hh * 256u, 256u, hh, seq);
+        wait_round(seq);
+    } else if (root) {
+        round_collect(64u, seq);
+        mcast_all_src_dst(TT_BM_L1_X_ACT_ADDR, TT_BM_L1_X_ACT_ADDR, TT_DS41_O_GROUPS * TT_DS41_O_LORA * 2u);
+        round_release(seq);
+    } else {
+        wait_round(seq);
+    }
+
+    // 8: wo_b, gathered -> y [chip][80][16].
     ++g_round;
     seq = g_round;
     constexpr uint32_t kOb = TT_DS41_DIM_CHIP / 16u;
     constexpr uint32_t kObStride = kOb * 64u;
     if (helper) {
-        const float *src = (const float *)TT_BM_L1_SUB_BUF_ADDR;
-        uint16_t *dst = (uint16_t *)TT_BM_L1_X_ACT_ADDR;
-        for (uint32_t i = 0u; i < TT_DS41_O_GROUPS * TT_DS41_O_LORA; ++i) {
-            dst[i] = q38_f32_to_bf16(src[i]);
-        }
         ds41_mv_helpers(a.wob_dram, TT_DS41_O_GROUPS * TT_DS41_O_LORA, kOb, TT_Q38_WFMT_BFP8, a.wob_sb, TT_BM_L1_X_ACT_ADDR,
                         TT_BM_L1_X_ACT_ADDR, kOb, TT_BM_L1_SUB_BUF_ADDR + c * kObStride);
         round_contribute(0u, 0u, 0u, g_cfg.helper_idx, seq);

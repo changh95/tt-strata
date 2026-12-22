@@ -205,17 +205,47 @@ static inline void ds41_pf_round(bool contributes, uint32_t n_contrib) {
     const uint32_t h_base = a.h_dram + (o >> 3) * a.n * 1024u;
     for (uint32_t b0 = 0u; b0 < a.n; b0 += TT_DS41_PF_MHC_BLOCK) {
         const uint32_t nb = (a.n - b0 < TT_DS41_PF_MHC_BLOCK) ? (a.n - b0) : TT_DS41_PF_MHC_BLOCK;
-        // A: owners' partials to the reducers
+        // A: owners' partials to the reducers (Phase 1-C: 32-token FPU passes on the 2 BF16 hc_fn strips)
         if (owner) {
             noc_read_async(g_cfg.dram_coord[o & 7u], h_base + b0 * 1024u, TT_DS41_L1_PF_H_ADDR, nb * 1024u, ID_SYNC);
             noc_read_async(g_cfg.dram_coord[0], a.pre_dram + b0 * 16u, TT_DS41_L1_PF_PRE_ADDR, nb * 16u, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
-            for (uint32_t i = 0u; i < nb; ++i) {
-                const uint32_t part = TT_DS41_L1_PF_MYPART_ADDR + i * 128u;
-                ds41_mhc_owner_partials((const float *)TT_DS41_L1_MHC_FN_ADDR, (const float *)(TT_DS41_L1_PF_H_ADDR + i * 1024u),
-                                        (const float *)(TT_DS41_L1_PF_PRE_ADDR + i * 16u), (float *)part,
+            constexpr uint32_t kK = TT_DS41_HC * TT_DS41_MHC_DIMS;            // 256
+            constexpr uint32_t kKT = kK / 16u;                                // 16
+            constexpr uint32_t kHx = TT_DS41_L1_W_STAGE_ADDR;                 // 16 KB: [4 groups][16 kt][8][16] BF16
+            constexpr uint32_t kOut0 = TT_DS41_L1_GEN_SCRATCH_ADDR;           // 2 KB: [32][16] F32
+            constexpr uint32_t kOut1 = TT_DS41_L1_GEN_SCRATCH_ADDR + 2048u;   // 2 KB: [32][16] F32
+            wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+            mvmul_setup(TT_Q38_WFMT_BF16, kKT, kHx, true, false);
+            for (uint32_t p0 = 0u; p0 < nb; p0 += 32u) {
+                const uint32_t rows = (nb - p0 < 32u) ? (nb - p0) : 32u;
+                const uint32_t ng = (rows + 7u) >> 3;
+                uint16_t *hx = (uint16_t *)kHx;
+                for (uint32_t r = 0u; r < ng * 8u; ++r) {
+                    const float *hr = (r < rows) ? (const float *)(TT_DS41_L1_PF_H_ADDR + (p0 + r) * 1024u) : nullptr;
+                    for (uint32_t kt = 0u; kt < kKT; ++kt) {
+                        uint16_t *dst = hx + (((r >> 3) * kKT + kt) * 8u + (r & 7u)) * 16u;
+                        for (uint32_t e = 0u; e < 16u; ++e) {
+                            dst[e] = hr ? q38_f32_to_bf16(hr[kt * 16u + e]) : uint16_t(0);
+                        }
+                    }
+                }
+                FENCE_L1();
+                mvmul_strip_groups<true>(TT_DS41_L1_MHC_FN_ADDR, kHx, kKT * 256u, kOut0, 512u, kKT, TT_Q38_WFMT_BF16, rows);
+                mvmul_strip_groups<true>(TT_DS41_L1_MHC_FN_ADDR + 8192u, kHx, kKT * 256u, kOut1, 512u, kKT, TT_Q38_WFMT_BF16, rows);
+                const float *o0 = (const float *)kOut0, *o1 = (const float *)kOut1;
+                for (uint32_t r = 0u; r < rows; ++r) {
+                    const uint32_t i = p0 + r;
+                    const uint32_t part = TT_DS41_L1_PF_MYPART_ADDR + i * 128u;
+                    float *pf = (float *)part;
+                    ds41_mhc_owner_ss_x((const float *)(TT_DS41_L1_PF_H_ADDR + i * 1024u),
+                                        (const float *)(TT_DS41_L1_PF_PRE_ADDR + i * 16u), pf,
                                         (float *)(TT_DS41_L1_PF_XB_ADDR + i * 256u));
-                noc_write_async(g_cfg.helper_coords[i], TT_DS41_L1_PF_PARTS_ADDR + o * 128u, part, 128u, ID_SYNC);
+                    for (uint32_t m = 0u; m < 16u; ++m) pf[1u + m] = o0[r * 16u + m];
+                    for (uint32_t m = 0u; m < 8u; ++m) pf[17u + m] = o1[r * 16u + m];
+                    FENCE_L1();
+                    noc_write_async(g_cfg.helper_coords[i], TT_DS41_L1_PF_PARTS_ADDR + o * 128u, part, 128u, ID_SYNC);
+                }
             }
             noc_wait_id(NOC0_BASE, ID_SYNC);
         }
@@ -848,12 +878,6 @@ struct Ds41PfAttnCore {
     uint32_t qy_dram;                  // wq_b's output (strip-major, [512 strips][m_pad][16] F32)
     uint32_t woa_x_dram;               // wo_a's inputs: group g's at + g * n_pass * 256 KB (ds41_pf_mm layout, K 4,096)
 };
-
-// BF16 tensix rows (requant.cpp pack_bf16_tensix_rows): in a strip of 16 rows, element (row, col) of tile col / 16.
-static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
-    const uint32_t i = col & 15u;
-    return (col >> 4) * 256u + (i >> 1) * 32u + (i & 1u) * 16u + row;
-}
 
 [[maybe_unused, gnu::noinline]] static void ds41_pf_attn_core(const Ds41AttnDesc &a, const Ds41PfAttn &p, const Ds41PfAttnCore &q) {
     const bool helper = !g_cfg.is_lead;

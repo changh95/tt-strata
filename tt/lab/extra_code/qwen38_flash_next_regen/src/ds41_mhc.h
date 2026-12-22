@@ -4,22 +4,23 @@
 #pragma once
 
 #include "ds41_mhc_math.h"
+static_assert(TT_DS41_MHC_FN_BYTES <= 24u * 1024u);
 
 static inline bool ds41_mhc_is_owner() {
     return !g_cfg.is_lead && g_cfg.helper_idx < TT_DS41_MHC_OWNERS;
 }
 
-// Owner: start the reads of its hc_fn block (owner-major [owner][24][4][64] F32: block o on DRAM channel o & 7 at
-// fn_dram + (o >> 3) * 24 KB) and its 64 values of the norm weight (F32 [5120] on channel 0) on ID_PREFETCH.
+// Owner: start the reads of its hc_fn block (Phase 1-C: 2 BF16 tensix strips of K=256 = 16 KB on DRAM channel o & 7 at
+// fn_dram + (o >> 3) * TT_DS41_MHC_FN_BYTES) and its 64 values of the norm weight (F32 [5120] on channel 0) on ID_PREFETCH.
 static inline void ds41_mhc_owner_load(uint32_t fn_dram, uint32_t w_dram) {
     const uint32_t o = g_cfg.helper_idx;
-    noc_read_async(g_cfg.dram_coord[o & 7u], fn_dram + (o >> 3) * (TT_DS41_MHC_FN_FLOATS * 4u), TT_DS41_L1_MHC_FN_ADDR,
-                   TT_DS41_MHC_FN_FLOATS * 4u, ID_PREFETCH);
+    noc_read_async(g_cfg.dram_coord[o & 7u], fn_dram + (o >> 3) * TT_DS41_MHC_FN_BYTES, TT_DS41_L1_MHC_FN_ADDR,
+                   TT_DS41_MHC_FN_BYTES, ID_PREFETCH);
     noc_read_async(g_cfg.dram_coord[0], w_dram + o * (TT_DS41_MHC_DIMS * 4u), TT_DS41_L1_MHC_W_ADDR, TT_DS41_MHC_DIMS * 4u,
                    ID_PREFETCH);
 }
 
-// One sub-block's mHC input (all cores call it). Owners: partials of the state with the hc_fn block already in L1 (its loads
+// One sub-block's mHC input (all cores call it). Owners: partials of the state with the hc_fn BF16 strips already in L1 (its loads
 // on ID_PREFETCH are waited here), the pre-mixed x with the previous pre-mix (TT_DS41_L1_MHC_PRE_ADDR). Root: the parameter
 // block from base / scale (root L1: TT_DS41_L1_MHC_MISC_ADDR [base 24][scale 3][eps][hc_eps]) multicast to every core.
 // Owners: rms_norm(x) * w as BF16 into the root's X_ACT (64 values at 128 * owner). Then the root multicasts X_ACT (5,120 BF16)
@@ -30,10 +31,28 @@ static void ds41_mhc_pre(uint32_t iters) {
     ++g_round;
     const uint32_t seq1 = g_round;
     if (owner) {
+        const float *h = (const float *)TT_DS41_L1_MHC_H_ADDR;
+        float *part = (float *)TT_DS41_L1_MHC_PART_ADDR;
+        ds41_mhc_owner_ss_x(h, (const float *)TT_DS41_L1_MHC_PRE_ADDR, part, (float *)TT_DS41_L1_MHC_X_ADDR);
+        // Phase 1-C: 24 mixes = 2 BF16 HiFi2 FPU strips (K = 256, k_tiles = 16) on h[256] BF16
+        constexpr uint32_t kK = TT_DS41_HC * TT_DS41_MHC_DIMS;            // 256
+        constexpr uint32_t kHx = TT_DS41_L1_GEN_SCRATCH_ADDR + 0x200u;    // 512 B
+        uint16_t *hx = (uint16_t *)kHx;
+        for (uint32_t k = 0u; k < kK; ++k) {
+            hx[k] = q38_f32_to_bf16(h[k]);
+        }
+        FENCE_L1();
         noc_wait_id(NOC0_BASE, ID_PREFETCH);
-        ds41_mhc_owner_partials((const float *)TT_DS41_L1_MHC_FN_ADDR, (const float *)TT_DS41_L1_MHC_H_ADDR,
-                                (const float *)TT_DS41_L1_MHC_PRE_ADDR, (float *)TT_DS41_L1_MHC_PART_ADDR,
-                                (float *)TT_DS41_L1_MHC_X_ADDR);
+        wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+        mvmul_setup(TT_Q38_WFMT_BF16, kK / 16u, kHx, true, true);
+        mvmul_strip_groups<true>(TT_DS41_L1_MHC_FN_ADDR, kHx, kK * 2u, TT_DS41_L1_GEN_SCRATCH_ADDR, 64u, kK / 16u,
+                                 TT_Q38_WFMT_BF16, 1u);
+        mvmul_strip_groups<true>(TT_DS41_L1_MHC_FN_ADDR + 8192u, kHx, kK * 2u, TT_DS41_L1_GEN_SCRATCH_ADDR + 64u, 64u,
+                                 kK / 16u, TT_Q38_WFMT_BF16, 1u);
+        const float *mv = (const float *)TT_DS41_L1_GEN_SCRATCH_ADDR;
+        for (uint32_t i = 0u; i < TT_DS41_HC_MIX; ++i) {
+            part[1u + i] = mv[i];
+        }
         round_contribute(TT_DS41_L1_MHC_PART_ADDR, TT_DS41_L1_MHC_PARTS_ADDR + o * 128u, 128u, o, seq1);
         wait_round(seq1);
     } else if (g_cfg.core_idx == 0u) {

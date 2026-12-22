@@ -46,6 +46,12 @@ static_assert(TT_DS41_HEADS_CHIP * TT_DS41_ATTN_PARTS == 112u);
 #define TT_DS41_ATT_MISC_FLOATS (TT_DS41_ATT_MISC_W + TT_DS41_INDEX_HEADS)
 static_assert(TT_DS41_ATT_MISC_FLOATS * 4u <= 16384u && TT_DS41_ATT_MISC_W % 4u == 0u);
 
+// BF16 tensix rows (requant.cpp pack_bf16_tensix_rows): in a strip of 16 rows, element (row, col) of tile col / 16.
+static inline uint32_t ds41_bf16_strip_idx(uint32_t row, uint32_t col) {
+    const uint32_t i = col & 15u;
+    return (col >> 4) * 256u + (i >> 1) * 32u + (i & 1u) * 16u + row;
+}
+
 // rms_norm (ds_ref.rms_norm): squares summed in index order, r = rsqrt(ss * (1 / n) + eps), out = x * r * w.
 static inline float ds41_rms_scale(const float *x, uint32_t n, float inv_n, float eps) {
     float ss = 0.0f;

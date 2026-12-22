@@ -54,8 +54,12 @@
 #define TT_DS41_L1_ATT_END 0x12B400u
 #define TT_DS41_L1_ATT_CMASK_ADDR 0x124000u                      // 8 KB (after the indexer's q and keys): layer 20's candidate bits
 // Multicast destinations and root buffers inside SUB_BUF (the same address on every core).
-#define TT_DS41_L1_ATT_ROOT_PARTS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x10000u)  // root: 112 helpers' partials (236,544 B)
-#define TT_DS41_L1_ATT_HEADS_DBG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x4C000u)   // root (test op): the 16 heads' outputs, BF16 [8192]
+#define TT_DS41_L1_ATT_QSTRIP_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x08000u)     // Phase 1-A: Q [16 heads][512] BF16 strip (16 KB; after step 3b)
+#define TT_DS41_L1_ATT_ROOT_PARTS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x10000u) // root: attention Step 4 workspace (240 KB up to HEADS_DBG)
+#define TT_DS41_L1_ATT_SCORES_ADDR TT_DS41_L1_ATT_ROOT_PARTS_ADDR         // Phase 1-A: QK scores [<=80 chunks x 8][16] F32 (40 KB)
+#define TT_DS41_L1_ATT_P_ADDR (TT_DS41_L1_ATT_ROOT_PARTS_ADDR + 0x0A000u) // Phase 1-A: P [16][640] BF16 + rden (16 x 1,344 B = 21.5 KB)
+#define TT_DS41_L1_ATT_PVPART_ADDR (TT_DS41_L1_ATT_ROOT_PARTS_ADDR + 0x10000u) // Phase 1-A: PV partials [8 slices][5 blks][4 KB] (160 KB)
+#define TT_DS41_L1_ATT_HEADS_DBG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x4C000u)  // root (test op): the 16 heads' outputs, BF16 [8192]
 #define TT_DS41_L1_ATT_TOPK_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x58000u)        // every core: the compressed rows attended [count][512] u32
 #define TT_DS41_L1_MOE_PICKS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x5A000u)       // every core: this token's routed experts (Ds41MoePicks)
 #define TT_DS41_L1_MOE_H_AG_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x20000u)        // every core: the 7 experts' SwiGLU outputs, gathered [4][8 KB]
@@ -89,6 +93,10 @@ static_assert(TT_DS41_L1_MHC_MISC_ADDR + 192u <= TT_DS41_L1_ENG_QK_ADDR && TT_DS
 static_assert(TT_DS41_L1_MHC_END <= TT_DS41_L1_SCRATCH_END);
 static_assert(TT_DS41_L1_MHC_PARTS_ADDR + 80u * 128u <= TT_DS41_L1_MHC_PARAMS_ADDR);
 static_assert(TT_DS41_L1_GEN_SCRATCH_ADDR + 8u * 64u <= TT_DS41_L1_ATT_KV_ADDR && TT_DS41_L1_ATT_END <= TT_DS41_L1_MHC_FN_ADDR);
+static_assert(TT_DS41_L1_ATT_QSTRIP_ADDR + 16384u <= TT_DS41_L1_ATT_ROOT_PARTS_ADDR);
+static_assert(TT_DS41_L1_ATT_SCORES_ADDR + 80u * 512u <= TT_DS41_L1_ATT_P_ADDR);
+static_assert(TT_DS41_L1_ATT_P_ADDR + TT_DS41_HEADS_CHIP * 1344u <= TT_DS41_L1_ATT_PVPART_ADDR);
+static_assert(TT_DS41_L1_ATT_PVPART_ADDR + 8u * 5u * 4096u <= TT_DS41_L1_ATT_HEADS_DBG_ADDR);
 static_assert(TT_DS41_L1_ATT_ROOT_PARTS_ADDR + 112u * 2112u <= TT_DS41_L1_ATT_HEADS_DBG_ADDR);
 static_assert(TT_DS41_L1_ATT_PART_ADDR + 2112u <= TT_DS41_L1_ATT_PARTS_ADDR);
 static_assert(TT_DS41_L1_ATT_PARTS_ADDR + 7u * 2112u <= TT_DS41_L1_ATT_OUT_ADDR);

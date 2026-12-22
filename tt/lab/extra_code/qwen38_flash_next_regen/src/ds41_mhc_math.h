@@ -15,7 +15,8 @@
 
 #define TT_DS41_MHC_OWNERS 80u
 #define TT_DS41_MHC_DIMS (TT_DS41_DIM / TT_DS41_MHC_OWNERS)                      // 64 dims an owner
-#define TT_DS41_MHC_FN_FLOATS (TT_DS41_HC_MIX * TT_DS41_HC * TT_DS41_MHC_DIMS)  // 6,144 floats = 24 KB an owner
+#define TT_DS41_MHC_FN_FLOATS (TT_DS41_HC_MIX * TT_DS41_HC * TT_DS41_MHC_DIMS)  // 6,144 floats = 24 KB (scalar layout)
+#define TT_DS41_MHC_FN_BYTES (2u * (TT_DS41_HC * TT_DS41_MHC_DIMS / 16u) * 512u) // Phase 1-C: 2 BF16 tensix strips (K=256) = 16 KB
 #define TT_DS41_MHC_PART_FLOATS 32u                                            // ss_h, mixes[24], ss_x, pad
 
 static_assert(TT_DS41_MHC_OWNERS * TT_DS41_MHC_DIMS == TT_DS41_DIM);
@@ -30,9 +31,9 @@ struct Ds41MhcParams {
 };
 static_assert(sizeof(Ds41MhcParams) == 128u);
 
-// Owner: the 26 partials of its dims. part[0] = sum h^2, part[1 + i] = sum fn[i] . h (j outer, d inner), part[25] = sum x^2;
-// x[d] = sum_j pre_in[j] h[j][d] (hc_pre with the previous sub-block's pre-mix).
-static inline void ds41_mhc_owner_partials(const float *fn, const float *h, const float *pre_in, float *part, float *x) {
+// Owner: the non-matvec partials (Phase 1-C: part[1..24] come from FPU hc_fn @ h): part[0] = sum h^2, x[d] = sum_j pre_in[j] h[j][d],
+// part[25] = sum x^2, part[26..31] = 0.
+static inline void ds41_mhc_owner_ss_x(const float *h, const float *pre_in, float *part, float *x) {
     float ss = 0.0f;
     for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
         for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
@@ -41,14 +42,6 @@ static inline void ds41_mhc_owner_partials(const float *fn, const float *h, cons
         }
     }
     part[0] = ss;
-    for (uint32_t i = 0u; i < TT_DS41_HC_MIX; ++i) {
-        const float *f = fn + i * TT_DS41_HC * TT_DS41_MHC_DIMS;
-        float acc = 0.0f;
-        for (uint32_t k = 0u; k < TT_DS41_HC * TT_DS41_MHC_DIMS; ++k) {
-            acc = acc + f[k] * h[k];
-        }
-        part[1u + i] = acc;
-    }
     float sx = 0.0f;
     for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
         float a = pre_in[0] * h[d];
@@ -61,6 +54,20 @@ static inline void ds41_mhc_owner_partials(const float *fn, const float *h, cons
     part[1u + TT_DS41_HC_MIX] = sx;
     for (uint32_t i = 2u + TT_DS41_HC_MIX; i < TT_DS41_MHC_PART_FLOATS; ++i) {
         part[i] = 0.0f;
+    }
+}
+
+// Owner: the 26 partials of its dims. part[0] = sum h^2, part[1 + i] = sum fn[i] . h (j outer, d inner), part[25] = sum x^2;
+// x[d] = sum_j pre_in[j] h[j][d] (hc_pre with the previous sub-block's pre-mix).
+static inline void ds41_mhc_owner_partials(const float *fn, const float *h, const float *pre_in, float *part, float *x) {
+    ds41_mhc_owner_ss_x(h, pre_in, part, x);
+    for (uint32_t i = 0u; i < TT_DS41_HC_MIX; ++i) {
+        const float *f = fn + i * TT_DS41_HC * TT_DS41_MHC_DIMS;
+        float acc = 0.0f;
+        for (uint32_t k = 0u; k < TT_DS41_HC * TT_DS41_MHC_DIMS; ++k) {
+            acc = acc + f[k] * h[k];
+        }
+        part[1u + i] = acc;
     }
 }
 
