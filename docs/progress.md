@@ -1456,3 +1456,15 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
   - Ready `103-104 s`, **0 AER / 0 IOMMU**, peak 79.3 C, all 4 chips held **1,350 MHz median** across the full 256K run.
   - Evidence: `<data>/probes/p1/ql/d9c`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 2 Long-Context Needle Gate". **Phase 2 complete.**
     Next: Phase 3 (CPU lane / dynamic swaps / device decode speedups).
+- **Phase 3 Wave 3A PASS (queue366, build `qld10a-1689202c5`, commit `1689202c5`):**
+  - Strata AVX-512 `iq512x_rows` + `q8k_quant_avx2` CPU lane (14-thread lock-free `seq_cst` spin pool, `j`-outer `phase_b`), 2 MiB
+    pinned device-writable host mailbox on chip 0 (`pin_host_arena_rw` + PCIe read-fence), parallel Engram dequant, parallel
+    `a2_root` (Helper 0 `kv_norm`, Helpers 1..16 16x `ix_wk`), 80-helper 16-slice FPU PV, fast `a3b_merge`, opt-in BF16 logits.
+  - All gates PASS (0 AER, peak 72.8 C, 1,350 MHz, 100.00% marked): `attn` 13/13 (`ratio-2 kv+index pos 1` 1,272 → **434 us**,
+    0 bit diffs), `moe`, `tail`; `s13` **13/13 bit-identical** vs Phase 1; 32K `prof` **4/4 bit-identical** vs Wave 2B.
+  - **Decode speed (1,350 MHz)**: 0-511 **40.8 ms (24.5 tok/s)**, 1K-4K **43.6 ms (22.9 tok/s, 3.76x vs D5-0)**, 4K-32K
+    **44.6 ms (22.4 tok/s, 3.57x)**, **32K+ 49.2 ms (20.3 tok/s, 3.70x vs D4a)**; short `fact` **40.5 ms (24.7 tok/s)**,
+    `chat` 99.3 → **59.7 ms**. `m5_lane_wait` 14.59 → **9.34 ms** (mailbox x read 0.176 → **0.035 ms**), `a2_root` 5.25 →
+    **2.31 ms**.
+  - Evidence: `<data>/probes/p1/ql/d10a`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 3 Wave 3A". Next: Wave 3B (dynamic LFU-decay
+    expert swaps) -> Phase 4 (1214 / general GGUF packs).

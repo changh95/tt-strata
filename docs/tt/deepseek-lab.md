@@ -2085,3 +2085,33 @@ Evidence: `<data>/probes/p1/ql/d9c` (`gate.log`, `n32_128/report.json`, `n256/re
 
 - **3 / 3 PASS**, ready time `104.4 s` (128K) / `103.2 s` (256K), **0 AER / 0 IOMMU** across all 4 chips, peak **79.3 C** on chip 1,
   all 4 chips held **1,350 MHz median** across the full 256K run (zero throttling). **Phase 2 complete.** Next: Phase 3.
+
+### D5-v2 Phase 3 Wave 3A: AVX-512 CPU lane (14t lock-free), pinned-RAM mailbox, parallel a2_root/ix_wk & 80-helper PV (queue366, 2026-12-22) — PASS
+
+Code: `1689202c5` (`ds41_lane.{h,cpp}` Strata AVX-512 `iq512x_rows` + `q8k_quant_avx2`, lock-free `seq_cst` spin pool, `j`-outer
+cache-blocked `phase_b`, 14 threads default; `ds41_moe.h`/`ds41_engine.h` 2 MiB pinned device-writable host mailbox via
+`pin_host_arena_rw` + PCIe read-fence, parallel Engram dequant, zero per-token mallocs; `ds41_attn.h` Helper 0 parallel `kv_norm`,
+Helpers 1..16 16x parallel `ix_wk`, 80-helper 16-slice FPU PV, precomputed `ds41_fkey` in `ds41_attn_select_root`; `ds41_tail.h`/
+`ds41_serve.h` opt-in in-place BF16 logits). Build: `qld10a-1689202c5` (`tt-lab` md5 `299bb6ace29628c8f1e27a5014cc4dd3`,
+`libstrata_lab.so` md5 `541870df4388a4da211b8eaab614f531`).
+Evidence: `<data>/probes/p1/ql/d10a` (`gate.log`, `prof/tables.md`, `aer.txt`).
+
+Gates (all PASS, 0 AER / 0 IOMMU, peak 72.8 C on chip 1, all chips 1,350 MHz median, 100.00% profile marked):
+- Unit checks (`ds41-bm-check`, 4 chips): `ping`, `attn` (13/13, **0 bit diffs**; `ratio-2 kv+index pos 1` 1,272 → **434.1 us**,
+  **2.93x**; 70K cand filter **1,360.4 us**), `moe` (2/2, 0 bit diffs), `tail` (0 bit diffs).
+- Bit-exactness: `s13` **13 / 13 bit-identical** vs Phase 1 (`ql/d8c/s13a`); 32K `prof` **4 / 4 bit-identical** vs Wave 2B
+  (`ql/d9b/prof`).
+
+Decode speed (1,350 MHz, device ms/tok; wall-clock tok/s):
+
+| positions | D5-0 (Build A) | Phase 1 | Phase 2B | **Phase 3A (`1689202c5`)** | speedup vs D5-0 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `0-511` (`refactor`) | 113.6 ms | 53.4 ms | 49.4 ms | **40.83 ms** (**24.5 tok/s**) | **2.78x** |
+| `1K-4K` (`ttft-1k`) | 163.9 ms | 55.6 ms | 52.8 ms | **43.64 ms** (**22.9 tok/s**) | **3.76x** |
+| `4K-32K` (`ttft-4k`) | 159.3 ms | 58.7 ms | 54.4 ms | **44.60 ms** (**22.4 tok/s**) | **3.57x** |
+| `32K+` (`ttft-32k`) | ~182 ms (D4a) | — | 59.0 ms | **49.21 ms** (**20.3 tok/s**) | **3.70x** |
+
+- Stage drops at 4K-32K (`54.36 -> 44.60 ms`, -9.76 ms/tok): `m5_lane_wait` 14.59 → **9.34 ms** (host lane compute 18.30 →
+  **13.18 ms**, x read 0.176 → **0.035 ms** via pinned mailbox), `a2_root` 5.25 → **2.31 ms** (2.27x), `a3b_merge` 3.33 →
+  **2.46 ms**, `a4_partials` 7.12 → **6.38 ms**. Short `s13` prompts: `fact` **40.5 ms (24.7 tok/s)**, `list` **40.7 ms**,
+  `chat` 99.3 → **59.7 ms**. Next: Wave 3B (dynamic LFU-decay resident expert swaps) -> Phase 4 (1214 / general GGUF packs).

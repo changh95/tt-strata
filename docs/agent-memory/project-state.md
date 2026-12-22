@@ -82,7 +82,13 @@
     **54.4 ms (18.4 tok/s)**, **32K+ 59.0 ms (17.0 tok/s)**.
   - **D5-v2 Phase 2 Needles PASS (2026-12-22, queue365, `qld9b-6b3bb4532/libstrata_lab.so`):** **3 / 3 PASS** (`needle-32k-50`
     587.7 s / 14.35 tok/s; `needle-128k-50` **2,592.9 s = 43.2 min (10.26x vs D4a's 7.39 h)** / 13.24 tok/s; **`needle-256k-50`
-    (262,088 tok) 5,685.5 s = 94.8 min / 11.40 tok/s**), 0 AER, peak 79.3 C, 1,350 MHz median. **Phase 2 complete.** Next: Phase 3.
+    (262,088 tok) 5,685.5 s = 94.8 min / 11.40 tok/s**), 0 AER, peak 79.3 C, 1,350 MHz median. **Phase 2 complete.**
+  - **D5-v2 Phase 3 Wave 3A PASS (2026-12-22, queue366, build `qld10a-1689202c5`):** AVX-512 `iq512x_rows` + `q8k_quant_avx2`
+    CPU lane (14t lock-free spin pool), 2 MiB pinned host RAM mailbox on chip 0 (`pin_host_arena_rw`), parallel Engram dequant,
+    parallel `a2_root` (16x `ix_wk` + Helper 0 `kv_norm`), 80-helper PV, fast `a3b_merge`, opt-in BF16 logits. All units PASS
+    (0 diffs), `s13` 13/13, 32K `prof` 4/4 bit-identical, 0 AER, peak 72.8 C, 1,350 MHz. **Decode**: 0-511 **40.8 ms (24.5 tok/s)**,
+    1K-4K **43.6 ms (22.9 tok/s, 3.76x vs D5-0)**, 4K-32K **44.6 ms (22.4 tok/s, 3.57x)**, **32K+ 49.2 ms (20.3 tok/s, 3.70x)**;
+    short `fact` **40.5 ms (24.7 tok/s)**. Next: Wave 3B (dynamic LFU-decay expert swaps) -> Phase 4 (1214 / general GGUF packs).
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".
