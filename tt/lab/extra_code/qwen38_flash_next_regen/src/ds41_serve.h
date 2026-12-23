@@ -74,15 +74,24 @@ class Serve {
             }
             p = before;
         }
-        for (; p < before; ++p) {
-            if ((p & 15u) == 0u && stop()) {
+        while (p < before) {
+            if (stop()) {
                 return false;
             }
-            const bool want_tap = eng_.has_dspark() && (p + TT_DS41_WINDOW >= n);
-            (void)eng_.step(hist_, p, false, nullptr, nullptr, false, want_tap);
-            if (want_tap) eng_.dspark_seed_from_step(p);
-            if ((p & 63u) == 63u) {
-                progress(p + 1u);
+            const uint32_t m = std::min<uint32_t>(TT_DS41_MAX_VER, before - p);
+            const bool want_tap = eng_.has_dspark() && (p + m + TT_DS41_WINDOW > n);
+            if (m > 1u) {
+                eng_.verify_window(hist_, p, m, nullptr, nullptr, /*backup=*/false, /*capture_taps=*/want_tap,
+                                   /*save_logits=*/false, /*bf16_logits=*/false, /*ms=*/nullptr, /*head=*/false);
+                if (want_tap) eng_.dspark_seed_from_verify(p, m);
+            } else {
+                (void)eng_.step(hist_, p, false, nullptr, nullptr, false, want_tap);
+                if (want_tap) eng_.dspark_seed_from_step(p);
+            }
+            const uint32_t prev = p;
+            p += m;
+            if ((p >> 6) > (prev >> 6)) {
+                progress(p);
             }
         }
         first_ = pick(before);

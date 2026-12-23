@@ -164,16 +164,16 @@ class Engine {
     }
 
     // Wave 2-1: multi-token verify window (T = 1 .. TT_DS41_MAX_VER) starting at p0.
-    // `history` holds tokens 0 .. p0 + T - 1; writes greedy next tokens to `out_tok[0..T-1]` (and optional `out_logit`).
+    // `history` holds tokens 0 .. p0 + T - 1; writes greedy next tokens to `out_tok[0..T-1]` (and optional `out_logit`) when `head`.
     void verify_window(const std::vector<int32_t> &history, uint32_t p0, uint32_t T, uint32_t *out_tok, float *out_logit = nullptr,
                        bool backup = true, bool capture_taps = false, bool save_logits = false, bool bf16_logits = false,
-                       double *ms = nullptr) {
+                       double *ms = nullptr, bool head = true) {
         if (T == 0u || T > TT_DS41_MAX_VER) throw std::runtime_error("ds41: verify window T out of range [1, 6]");
         if (p0 + T > opt_.max_ctx) throw std::runtime_error("ds41: verify window past max_ctx");
         if (!ver_.ok) alloc_verify();
-        write_verify_inputs(history, p0, T, backup, capture_taps, save_logits);
-        const uint32_t flags = TT_DS41_FWD_HEAD | (opt_.lane ? TT_DS41_FWD_LANE : 0u) |
-                               ((save_logits && bf16_logits) ? TT_DS41_FWD_LOGITS_BF16 : 0u);
+        write_verify_inputs(history, p0, T, backup, capture_taps, head && save_logits);
+        const uint32_t flags = (head ? TT_DS41_FWD_HEAD : 0u) | (opt_.lane ? TT_DS41_FWD_LANE : 0u) |
+                               ((head && save_logits && bf16_logits) ? TT_DS41_FWD_LOGITS_BF16 : 0u);
         BmStatus st{};
         const auto t0 = std::chrono::steady_clock::now();
         run_verify(p0, T, flags, st);
@@ -183,9 +183,11 @@ class Engine {
             if (decode_steps_ / opt_.adapt_every > prev_bucket) adapt_experts();
         }
         if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        for (uint32_t t = 0u; t < T; ++t) {
-            if (out_tok) out_tok[t] = uint32_t(st.top1_tok[t]);
-            if (out_logit) out_logit[t] = st.top1_logit[t];
+        if (head) {
+            for (uint32_t t = 0u; t < T; ++t) {
+                if (out_tok) out_tok[t] = uint32_t(st.top1_tok[t]);
+                if (out_logit) out_logit[t] = st.top1_logit[t];
+            }
         }
     }
 
