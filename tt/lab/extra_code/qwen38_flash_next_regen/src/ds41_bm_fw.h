@@ -27,6 +27,8 @@
 #define TT_DS41_OP_FORWARD_PF 0x51u                   // a chunk of the prompt through the layers (D3-5b-6): arg0 the global desc, arg1 Ds41PfFwd
 #define TT_DS41_OP_FORWARD_VERIFY 0x52u               // Wave 2-1: T <= 6 tokens verify window: arg0 gdesc, arg1 Ds41VerifyDesc, arg2 flags
 #define TT_DS41_OP_ROLLBACK 0x53u                     // Wave 2-1: restore ring[keep..T-1] & ratio-2 state[keep-1]: arg0 gdesc, arg1 vdesc, arg2 keep
+#define TT_DS41_OP_DSPARK_SEED 0x54u                  // Wave 2-2: seed DSpark 3 rings from trunk taps: arg0 gdesc, arg1 dspark_desc, arg2 n, layer_start p0, layer_end tap_dram
+#define TT_DS41_OP_DSPARK_DRAFT 0x55u                 // Wave 2-2: DSpark draft (T<=5): arg0 gdesc, arg1 dspark_desc, arg2 y_tok, rows T, layer_start p0, layer_end flags
 
 // Helpers' private map (never multicast; leads keep batch_mtp's lead map).
 #define TT_DS41_L1_W_STAGE_ADDR 0x0CD000u             // 320 KB: 2 x 160 KB double-buffered weight staging
@@ -151,6 +153,14 @@ static_assert(8192u * 17u <= TT_DS41_W_SLOT_STRIDE && 5120u * 32u <= TT_DS41_W_S
 static_assert(TT_DS41_L1_VER_ROPE_ADDR + 6u * 768u <= TT_BM_L1_LAYERS_ADDR + 0x6000u);
 static_assert(TT_DS41_L1_VER_H_ADDR >= TT_DS41_L1_MHC_END && TT_DS41_L1_VER_END <= TT_DS41_L1_SCRATCH_END);
 static_assert(TT_DS41_L1_VER_TOPK_ADDR + 6u * 2112u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000u);
+
+// Wave 2-2 (ds41_dspark_fw.h): DSpark drafter L1 map (strictly disjoint from trunk decode & verify maps).
+#define TT_DS41_L1_DSPARK_DESC_ADDR (TT_BM_L1_LAYERS_ADDR + 0x2400u)        // 512 B: Ds41DsparkDesc
+#define TT_DS41_L1_DSPARK_ROPE_ADDR (TT_BM_L1_LAYERS_ADDR + 0x2600u)        // 1,536 B: [6][64] F32 plain RoPE
+#define TT_DS41_L1_DSPARK_CURKV_ADDR TT_DS41_L1_VER_TOPK_ADDR               // 5,120 B: [5][512] BF16 current block KV (unused during DSpark)
+#define TT_DS41_L1_DSPARK_MK_E_ADDR (TT_DS41_L1_VER_TOPK_ADDR + 0x1800u)    // 2,560 B: [5][256] BF16 Markov w1 rows (mcast)
+static_assert(TT_DS41_L1_DSPARK_ROPE_ADDR + 6u * 256u <= TT_BM_L1_LAYERS_ADDR + 0x6000u);
+static_assert(TT_DS41_L1_DSPARK_MK_E_ADDR + 5u * 512u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000u);
 
 // D5-0: the profile (docs/tt/deepseek-lab.md "D5-0"). cmd.flags TT_DS41_CMD_PROF on TT_DS41_OP_FORWARD / FORWARD_PF: every core zeroes
 // its profile area at the command's start and the root adds the wall-clock cycles between its stage marks into (layer, stage) bins.

@@ -86,7 +86,7 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
     uint32_t max_new = 96u, dump_pos = 0xFFFFFFFFu;
     bool prefill = false, profile = false;
     uint32_t prefill_min = 1u, verify_T = 0u, verify_bad = 0u;
-    std::string profile_out, verify_oracle;
+    std::string profile_out, verify_oracle, dspark_dump;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         const bool hv = i + 1 < argc;
@@ -110,6 +110,11 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         else if (a == "--verify-T" && hv) verify_T = uint32_t(std::stoul(argv[++i]));
         else if (a == "--verify-oracle" && hv) verify_oracle = argv[++i];
         else if (a == "--verify-bad" && hv) verify_bad = uint32_t(std::stoul(argv[++i]));
+        else if (a == "--dspark" && hv) o.dspark_path = argv[++i];
+        else if (a == "--dspark-conf" && hv) o.dspark_conf = std::stof(argv[++i]);
+        else if (a == "--dspark-cum" && hv) o.dspark_cum = std::stof(argv[++i]);
+        else if (a == "--dspark-block" && hv) o.dspark_block = uint32_t(std::stoul(argv[++i]));
+        else if (a == "--dspark-dump" && hv) dspark_dump = argv[++i];
         else if (a == "--device") {}
         else {
             std::fprintf(stderr, "ds41-run: unknown argument %s\n", a.c_str());
@@ -148,6 +153,24 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
     eng.open(backend, ds41run_host::brisc_ds41_bm_program, ds41run_host::brisc_ds41_bm_program_size, o);
     std::fprintf(stderr, "[ds41-run] loaded in %.1f s, DRAM %u MB a chip used\n", eng.load_seconds(), eng.dram_used_mb());
     std::ofstream fo(out, std::ios::app);
+    std::ofstream ddump;
+    if (!dspark_dump.empty()) ddump.open(dspark_dump, std::ios::binary);
+    auto dump_seed = [&](uint32_t p0, uint32_t n, const std::vector<float> &taps) {
+        if (!ddump.is_open() || n == 0u) return;
+        const int64_t hdr[4] = {'S', int64_t(p0), int64_t(n), int64_t(3u * TT_DS41_DIM)};
+        ddump.write(reinterpret_cast<const char *>(hdr), sizeof(hdr));
+        ddump.write(reinterpret_cast<const char *>(taps.data()), std::streamsize(taps.size() * 4u));
+        ddump.flush();
+    };
+    auto dump_draft = [&](uint32_t p0, uint32_t y_tok, uint32_t T, const uint32_t *toks, const float *confs, const std::vector<float> &xh) {
+        if (!ddump.is_open()) return;
+        const int64_t hdr[4] = {'D', int64_t(p0), int64_t(y_tok), int64_t(T)};
+        ddump.write(reinterpret_cast<const char *>(hdr), sizeof(hdr));
+        ddump.write(reinterpret_cast<const char *>(toks), std::streamsize(T * 4u));
+        ddump.write(reinterpret_cast<const char *>(confs), std::streamsize(T * 4u));
+        ddump.write(reinterpret_cast<const char *>(xh.data()), std::streamsize(xh.size() * 4u));
+        ddump.flush();
+    };
     eng.set_profile(profile);
     for (size_t it = 0; it < items.size(); ++it) {
         const auto &[name, prompt] = items[it];
@@ -160,6 +183,7 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         uint32_t next = 0;
         double prefill_s = 0.0;
         uint32_t first = 0u;                                             // the first position fed through decode
+        const bool do_ddump = it == 0u && ddump.is_open();
         if (prefill && prompt.size() > 1u && prompt.size() - 1u >= prefill_min) {   // positions 0 .. N-2 by the prefill (D3-5b-6)
             const uint32_t n_pf = uint32_t(prompt.size()) - 1u;
             for (uint32_t p0 = 0; p0 < n_pf; p0 += ds41host::Engine::kPfChunk) {
@@ -167,6 +191,11 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
                 const bool dump_here = it == 0u && o.dump && dump_pos >= p0 && dump_pos < p0 + n;
                 std::vector<float> dump;
                 prefill_s += eng.prefill_chunk(hist, p0, n, dump_here ? int32_t(dump_pos - p0) : -1, dump_here ? &dump : nullptr);
+                if (do_ddump && eng.has_dspark() && eng.last_pf_tap_n() > 0u) {
+                    std::vector<float> taps;
+                    eng.read_pf_taps(eng.last_pf_tap_n(), taps);
+                    dump_seed(eng.last_pf_tap_p0(), eng.last_pf_tap_n(), taps);
+                }
                 if (dump_here) {
                     std::ofstream fd(dump_out, std::ios::binary);
                     fd.write(reinterpret_cast<const char *>(dump.data()), std::streamsize(dump.size() * 4u));
@@ -179,7 +208,16 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         for (uint32_t p = first; p < prompt.size(); ++p) {
             double ms = 0.0;
             const bool last = p + 1u == prompt.size();
-            next = eng.step(hist, p, last, nullptr, &ms);
+            const bool want_tap = eng.has_dspark() && (p + TT_DS41_WINDOW >= prompt.size());
+            next = eng.step(hist, p, last, nullptr, &ms, false, want_tap);
+            if (want_tap) {
+                eng.dspark_seed_from_step(p);
+                if (do_ddump) {
+                    std::vector<float> tap;
+                    eng.read_step_tap(tap);
+                    dump_seed(p, 1u, tap);
+                }
+            }
             if (it == 0u && o.dump && p == dump_pos) {
                 std::ofstream fd(dump_out, std::ios::binary);
                 for (uint32_t l = 0; l < o.n_layers; ++l) {
@@ -190,7 +228,112 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
             }
         }
         uint32_t n_ver_wins = 0u, n_ver_acc = 0u, n_ver_off = 0u;
-        if (verify_T > 0u) {
+        uint32_t n_ds_rounds = 0u, n_ds_step1 = 0u, n_ds_ver = 0u, n_ds_off = 0u, n_ds_acc = 0u;
+        uint32_t ds_reached[TT_DS41_DSPARK_MAX_T] = {}, ds_kept[TT_DS41_DSPARK_MAX_T] = {};
+        double ds_draft_ms = 0.0, ds_ver_ms = 0.0, ds_step1_ms = 0.0, ds_seed_ms = 0.0;
+        if (eng.has_dspark()) {
+            gen.push_back(int32_t(next));
+            if (next == eng.eos()) eos = true;
+            while (!eos && gen.size() < max_new) {
+                const uint32_t p0 = uint32_t(hist.size());
+                const uint32_t rem = max_new - uint32_t(gen.size());
+                const uint32_t room_ctx = (o.max_ctx > p0) ? (o.max_ctx - p0) : 0u;
+                if (room_ctx == 0u) break;
+                if (rem == 1u || room_ctx == 1u) {
+                    hist.push_back(int32_t(next));
+                    double sms = 0.0;
+                    next = eng.step(hist, p0, true, nullptr, &sms, false, false);
+                    gen.push_back(int32_t(next));
+                    if (next == eng.eos()) eos = true;
+                    ms_sum += sms;
+                    ds_step1_ms += sms;
+                    lane_sum += eng.last_lane_ms();
+                    ++n_ms;
+                    ++n_ds_step1;
+                    break;
+                }
+                const uint32_t T_d = eng.dspark_block();
+                uint32_t dtok[TT_DS41_DSPARK_MAX_T] = {};
+                float dconf[TT_DS41_DSPARK_MAX_T] = {};
+                double dms = 0.0;
+                eng.dspark_draft(p0, next, T_d, dtok, dconf, &dms);
+                ms_sum += dms;
+                ds_draft_ms += dms;
+                ++n_ds_rounds;
+                if (do_ddump && n_ds_rounds <= 8u) {
+                    std::vector<float> xh;
+                    eng.read_dspark_x(T_d, xh);
+                    dump_draft(p0, next, T_d, dtok, dconf, xh);
+                }
+                uint32_t keep_d = 0u;
+                float cum = 1.0f;
+                const uint32_t max_d = std::min<uint32_t>(T_d, std::min<uint32_t>(rem - 1u, room_ctx - 1u));
+                while (keep_d < max_d && dconf[keep_d] >= o.dspark_conf && (cum *= dconf[keep_d]) >= o.dspark_cum) {
+                    ++keep_d;
+                }
+                if (keep_d == 0u) {
+                    hist.push_back(int32_t(next));
+                    double sms = 0.0, seed_ms = 0.0;
+                    next = eng.step(hist, p0, true, nullptr, &sms, false, true);
+                    eng.dspark_seed_from_step(p0, &seed_ms);
+                    if (do_ddump && n_ds_rounds <= 8u) {
+                        std::vector<float> tap;
+                        eng.read_step_tap(tap);
+                        dump_seed(p0, 1u, tap);
+                    }
+                    gen.push_back(int32_t(next));
+                    if (next == eng.eos()) eos = true;
+                    ms_sum += sms + seed_ms;
+                    ds_step1_ms += sms;
+                    ds_seed_ms += seed_ms;
+                    lane_sum += eng.last_lane_ms();
+                    ++n_ms;
+                    ++n_ds_step1;
+                } else {
+                    const uint32_t T_v = keep_d + 1u;
+                    hist.push_back(int32_t(next));
+                    for (uint32_t d = 0u; d < keep_d; ++d) hist.push_back(int32_t(dtok[d]));
+                    uint32_t vtok[TT_DS41_MAX_VER] = {};
+                    double vms = 0.0, seed_ms = 0.0;
+                    eng.verify_window(hist, p0, T_v, vtok, nullptr, true, true, false, false, &vms);
+                    uint32_t m = 0u;
+                    while (m < keep_d && vtok[m] == dtok[m]) ++m;
+                    const uint32_t keep_v = m + 1u;
+                    if (keep_v < T_v) eng.rollback_window(keep_v);
+                    eng.dspark_seed_from_verify(p0, keep_v, &seed_ms);
+                    if (do_ddump && n_ds_rounds <= 8u) {
+                        std::vector<float> taps;
+                        eng.read_verify_taps(keep_v, taps);
+                        dump_seed(p0, keep_v, taps);
+                    }
+                    hist.resize(p0 + keep_v);
+                    ++n_ds_ver;
+                    n_ds_off += keep_d;
+                    n_ds_acc += m;
+                    for (uint32_t di = 0u; di < keep_d && di <= m && di < TT_DS41_DSPARK_MAX_T; ++di) {
+                        ++ds_reached[di];
+                        if (di < m) ++ds_kept[di];
+                    }
+                    uint32_t emitted = 0u;
+                    for (uint32_t j = 0u; j <= m; ++j) {
+                        const uint32_t tok_e = vtok[j];
+                        gen.push_back(int32_t(tok_e));
+                        ++emitted;
+                        if (tok_e == eng.eos()) {
+                            eos = true;
+                            break;
+                        }
+                        if (gen.size() >= max_new) break;
+                    }
+                    next = vtok[m];
+                    ms_sum += vms + seed_ms;
+                    ds_ver_ms += vms;
+                    ds_seed_ms += seed_ms;
+                    lane_sum += eng.last_lane_ms();
+                    n_ms += emitted;
+                }
+            }
+        } else if (verify_T > 0u) {
             const auto oit = oracle_ids.find(name);
             const std::vector<int32_t> *orac = (oit != oracle_ids.end()) ? &oit->second : nullptr;
             gen.push_back(int32_t(next));
@@ -262,7 +405,17 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
             << ", \"lane_ms_per_token\": " << (n_ms ? lane_sum / n_ms : 0.0) << ", \"prefill_s\": " << prefill_s << "}";
         fo << row.str() << "\n";
         fo.flush();
-        if (verify_T > 0u) {
+        if (eng.has_dspark()) {
+            const uint32_t tot_r = n_ds_ver + n_ds_step1;
+            std::fprintf(stderr,
+                         "[ds41-run] %s: %zu prompt + %zu new (dspark conf=%.2f: %u ver + %u step1, acc %u/%u = %.1f%%, %.2f tok/rnd, "
+                         "draft %.1f ms/rnd, ver %.1f ms/win, seed %.2f ms/rnd, %.1f ms/tok [%.1f tok/s], lane %.1f)\n",
+                         name.c_str(), prompt.size(), gen.size(), o.dspark_conf, n_ds_ver, n_ds_step1, n_ds_acc, n_ds_off,
+                         n_ds_off ? 100.0 * double(n_ds_acc) / double(n_ds_off) : 0.0, tot_r ? double(n_ms) / double(tot_r) : 0.0,
+                         n_ds_rounds ? ds_draft_ms / double(n_ds_rounds) : 0.0, n_ds_ver ? ds_ver_ms / double(n_ds_ver) : 0.0,
+                         tot_r ? ds_seed_ms / double(tot_r) : 0.0, n_ms ? ms_sum / n_ms : 0.0,
+                         (n_ms && ms_sum > 0.0) ? 1000.0 * double(n_ms) / ms_sum : 0.0, n_ms ? lane_sum / n_ms : 0.0);
+        } else if (verify_T > 0u) {
             std::fprintf(stderr, "[ds41-run] %s: %zu prompt + %zu new (verify T=%u, %u wins, acc %u/%u, %.1f ms/win, %.1f ms/tok, lane %.1f)\n",
                          name.c_str(), prompt.size(), gen.size(), verify_T, n_ver_wins, n_ver_acc, n_ver_off,
                          n_ver_wins ? ms_sum / n_ver_wins : 0.0, n_ms ? ms_sum / n_ms : 0.0, n_ms ? lane_sum / n_ms : 0.0);

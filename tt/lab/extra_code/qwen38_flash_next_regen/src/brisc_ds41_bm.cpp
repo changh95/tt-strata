@@ -86,6 +86,7 @@ using namespace q38bm;
 #include "ds41_tail.h"
 #include "ds41_forward.h"
 #include "ds41_verify.h"
+#include "ds41_dspark_fw.h"
 #include "ds41_iqdec.h"
 #include "ds41_pf.h"
 
@@ -510,6 +511,10 @@ template <uint32_t C> [[gnu::noinline]] static void ds41_ilp_dot(const float *a,
         ds41_forward_verify(cmd, st);
     } else if (cmd.op == TT_DS41_OP_ROLLBACK) {
         ds41_rollback(cmd, st);
+    } else if (cmd.op == TT_DS41_OP_DSPARK_SEED) {
+        ds41_dspark_seed(cmd, st);
+    } else if (cmd.op == TT_DS41_OP_DSPARK_DRAFT) {
+        ds41_dspark_draft(cmd, st);
     } else if (cmd.op == TT_DS41_OP_PING) {
         ++g_round;
         if (!g_cfg.is_lead) {

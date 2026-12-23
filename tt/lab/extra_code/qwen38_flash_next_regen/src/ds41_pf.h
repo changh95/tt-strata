@@ -2136,7 +2136,8 @@ struct Ds41PfFwd {
     uint32_t rope_plain_dram, rope_yarn_dram;  // Phase 2B: chunk-relative RoPE (plain[pos - p0], yarn[pos + 1 - p0]; 0: use global table)
     uint32_t arena_slot_lo, arena_slot_hi;     // Phase 2B: != 0: 2-slot ping-pong stride per chip (layer l reads slot l & 1)
     uint32_t cold_tag_base;                    // Phase 2B: (cmd.seq & 0xFFFFFF) << 8 for PF_COLD_RDY / PF_COLD_DONE
-    uint32_t pad[26];
+    uint32_t tap_dram, tap_t0, tap_n;          // Wave 2-2: != 0: hc_mean entering layers 37..39 for tokens [tap_t0, tap_t0+tap_n)
+    uint32_t pad[23];
 };
 static_assert(sizeof(Ds41PfFwd) == 256u);
 
@@ -2194,6 +2195,37 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
     ds41_pf_round(owner, TT_DS41_MHC_OWNERS);
 }
 
+// Wave 2-2: owners write hc_mean(h) entering layers 37..39 for tokens [f.tap_t0, f.tap_t0 + f.tap_n) to f.tap_dram ([tap_n][3][5120] F32, ch 0).
+[[gnu::noinline]] static void ds41_pf_capture_taps(const Ds41PfFwd &f, uint32_t tap_idx) {
+    const bool owner = ds41_mhc_is_owner();
+    const uint32_t o = g_cfg.helper_idx;
+    if (owner) {
+        const uint32_t h_base = f.h_dram + (o >> 3) * f.n * 1024u;
+        const float *hb = (const float *)TT_DS41_L1_PF_H_ADDR;
+        float *yb = (float *)TT_DS41_L1_PF_Y_ADDR;
+        for (uint32_t b0 = 0u; b0 < f.tap_n; b0 += TT_DS41_PF_MHC_BLOCK) {
+            const uint32_t nb = (f.tap_n - b0 < TT_DS41_PF_MHC_BLOCK) ? (f.tap_n - b0) : TT_DS41_PF_MHC_BLOCK;
+            noc_read_async(g_cfg.dram_coord[o & 7u], h_base + (f.tap_t0 + b0) * 1024u, TT_DS41_L1_PF_H_ADDR, nb * 1024u, ID_SYNC);
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+            for (uint32_t i = 0u; i < nb; ++i) {
+                const float *ht = hb + i * (TT_DS41_HC * TT_DS41_MHC_DIMS);
+                float *dst = yb + i * TT_DS41_MHC_DIMS;
+                for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
+                    dst[d] = 0.25f * (ht[d] + ht[TT_DS41_MHC_DIMS + d] + ht[2u * TT_DS41_MHC_DIMS + d] + ht[3u * TT_DS41_MHC_DIMS + d]);
+                }
+            }
+            FENCE_L1();
+            for (uint32_t i = 0u; i < nb; ++i) {
+                noc_write_async(g_cfg.dram_coord[0],
+                                f.tap_dram + (((b0 + i) * 3u + tap_idx) * TT_DS41_DIM + o * TT_DS41_MHC_DIMS) * 4u,
+                                TT_DS41_L1_PF_Y_ADDR + i * 256u, 256u, ID_SYNC);
+            }
+            noc_wait_id(NOC0_BASE, ID_SYNC);
+        }
+    }
+    ds41_pf_round(owner, TT_DS41_MHC_OWNERS);
+}
+
 [[gnu::noinline]] static void ds41_forward_pf(const BmCmd &cmd, volatile BmStatus &st) {
     const bool root = g_cfg.core_idx == 0u;
     ds41_root_load_mcast(cmd.arg0, TT_BM_L1_LAYERS_ADDR, TT_DS41_FWD_DESC_BYTES);
@@ -2224,6 +2256,9 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
                 ds41_pf_engram(ed, Ds41PfEngram{f.n, f.engram_x_dram[k], f.eng_ag_dram, f.gate_dram, f.h_dram});
                 ds41_prof(DS41_PP_ENGRAM);
             }
+        }
+        if (f.tap_dram != 0u && f.tap_n != 0u && l >= 37u && l <= 39u) {
+            ds41_pf_capture_taps(f, l - 37u);
         }
         // attention
         Ds41PfMhc mh{ld.fn_attn_dram, ld.attn_norm_dram, ld.mhc_attn_dram, f.n, f.h_dram, f.pre_dram, f.par_dram, f.xn_dram,

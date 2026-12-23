@@ -62,6 +62,31 @@ static void ds41_dump_state(uint32_t dst) {
     }
 }
 
+// Owners: write hc_mean(h) entering target layer slot `tap_idx` (0..2 for layers 37..39) to dst ([3][5120] F32, ch 0); one round.
+static void ds41_fwd_capture_tap(uint32_t dst, uint32_t tap_idx) {
+    ++g_round;
+    const uint32_t seq = g_round;
+    if (ds41_mhc_is_owner()) {
+        const uint32_t o = g_cfg.helper_idx;
+        const float *h = (const float *)TT_DS41_L1_MHC_H_ADDR;
+        float *buf = (float *)TT_DS41_L1_GEN_SCRATCH_ADDR;
+        for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
+            buf[d] = 0.25f * (h[d] + h[TT_DS41_MHC_DIMS + d] + h[2u * TT_DS41_MHC_DIMS + d] + h[3u * TT_DS41_MHC_DIMS + d]);
+        }
+        FENCE_L1();
+        noc_write_async(g_cfg.dram_coord[0], dst + (tap_idx * TT_DS41_DIM + o * TT_DS41_MHC_DIMS) * 4u, TT_DS41_L1_GEN_SCRATCH_ADDR,
+                        256u, ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        round_contribute(0u, 0u, 0u, o, seq);
+        wait_round(seq);
+    } else if (g_cfg.core_idx == 0u) {
+        round_collect(TT_DS41_MHC_OWNERS, seq);
+        round_release(seq);
+    } else {
+        wait_round(seq);
+    }
+}
+
 [[gnu::noinline]] static void ds41_forward(const BmCmd &cmd, volatile BmStatus &st) {
     const bool root = g_cfg.core_idx == 0u;
     const bool owner = ds41_mhc_is_owner();
@@ -119,6 +144,9 @@ static void ds41_dump_state(uint32_t dst) {
                 ds41_engram(ed);
                 ds41_prof(DS41_PD_ENGRAM);
             }
+        }
+        if ((g.flags & TT_DS41_FWD_TAPS) != 0u && g.tap_dram != 0u && l >= 37u && l <= 39u) {
+            ds41_fwd_capture_tap(g.tap_dram, l - 37u);
         }
         // attention
         if (owner) {

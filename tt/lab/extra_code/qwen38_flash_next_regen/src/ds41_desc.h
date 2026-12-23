@@ -70,6 +70,7 @@ static_assert(sizeof(Ds41TailDesc) == 64u);
 #define TT_DS41_FWD_LANE 2u            // the CPU lane is on (else a missed expert contributes nothing)
 #define TT_DS41_FWD_DUMP 4u            // owners write the state after every layer to dump_dram ([layer][4][5120] F32, channel 0)
 #define TT_DS41_FWD_LOGITS_BF16 8u     // Phase 3: helpers convert chip's 32,320 logits to BF16 in-place (2x faster non-greedy readback)
+#define TT_DS41_FWD_TAPS 16u           // Wave 2-2: capture hc_mean(h) entering layers 37, 38, 39 -> g.tap_dram ([1][3][5120] F32)
 #define TT_DS41_COLD_BFP4 0xFEu        // Phase 4: pre-packed BFP4 strip in cold staging (supports ANY ggml type + skips BRISC IQ decode)
 
 struct Ds41GlobalDesc {                // 256 B, then n_layers Ds41LayerDesc
@@ -89,7 +90,8 @@ struct Ds41GlobalDesc {                // 256 B, then n_layers Ds41LayerDesc
     float eps, hc_eps;
     uint32_t lane_rec_host_lo;         // Phase 3: pinned device-writable host mailbox IOVA (0:0 = fall back to lane_rec_dram)
     uint32_t lane_rec_host_hi;
-    uint32_t pad[45];
+    uint32_t tap_dram;                 // Wave 2-2: TT_DS41_FWD_TAPS target ([1][3][5120] F32, ch 0)
+    uint32_t pad[44];
 };
 static_assert(sizeof(Ds41GlobalDesc) == 256u);
 
@@ -131,3 +133,49 @@ struct Ds41VerifyDesc {                // 256 B
     uint32_t pad[48];
 };
 static_assert(sizeof(Ds41VerifyDesc) == 256u);
+
+// Wave 2-2: DeepSeek-V4.1 DSpark speculative drafter descriptors (3 blocks, block_size = 5, 128 experts top-3, Markov rank 256).
+#define TT_DS41_DSPARK_BLOCKS 3u
+#define TT_DS41_DSPARK_EXPERTS 128u
+#define TT_DS41_DSPARK_TOPK 3u
+#define TT_DS41_DSPARK_MAX_T 5u
+#define TT_DS41_DSPARK_RANK 256u
+#define TT_DS41_DSPARK_NOISE_TOK 128799u
+#define TT_DS41_DSPARK_DUMP_X 1u       // flag on OP_DSPARK_DRAFT: keep pre-norm xh[T][5120] F32 in x_scr_dram (always written)
+
+struct Ds41DsparkBlockDesc {           // 128 B
+    uint32_t attn_misc_dram;           // 16 KB ch 0: Ds41AttnDesc (window-only, ratio = 0) + qn/kvn/sink
+    uint32_t fn_attn_dram, fn_ffn_dram;
+    uint32_t attn_norm_dram, ffn_norm_dram;
+    uint32_t mhc_attn_dram, mhc_ffn_dram;
+    uint32_t rtr_dram, rtr_sb;         // router [128][5120] BF16: 8 strips replicated
+    uint32_t rtr_bias_dram;            // [128] F32 ch 0 (512 B)
+    uint32_t shgu_dram, shgu_sb;       // shared w1 (36) + w3 (36) strips BFP8 K 5120
+    uint32_t shdn_dram, shdn_sb;       // shared w2 80 strips BFP8 K 2304
+    uint32_t exp_host_lo, exp_host_hi; // this chip's pinned BFP4 host arena for this block: [128][72*gu_sb + 80*dn_sb]
+    uint32_t gu_sb, dn_sb;             // 46080, 20736 (64-B aligned)
+    float lim, lim_sh;                 // SwiGLU clamps (10.0f)
+    uint32_t pad[12];
+};
+static_assert(sizeof(Ds41DsparkBlockDesc) == 128u);
+
+struct Ds41DsparkDesc {                // 512 B on DRAM ch 0
+    uint32_t fc_dram[3];               // 3 x 80 strips BFP8 K 5120 (chip's 1,280 rows of fc.weight split across 3 target layers)
+    uint32_t fc_sb;                    // align64(5120 * 17) = 87040
+    uint32_t enc_norm_dram;            // enc.output_norm [5120] F32, ch 0
+    uint32_t out_norm_dram;            // output_norm [5120] F32, ch 0
+    uint32_t mk_w1_host_lo, mk_w1_host_hi; // pinned host RAM: markov_w1 [129280][256] BF16 (512 B/row)
+    uint32_t mk_w2_dram, mk_w2_sb;     // chip's 2,020 strips BF16 K 256 (8,192 B/strip, 8-ch striped)
+    uint32_t conf_proj_dram;           // conf_proj [5376] F32, ch 0 (21,504 B)
+    uint32_t embed_dram;               // [5][5120] F32, ch 0 (host writes [y, noise x (T-1)])
+    uint32_t rope_dram;                // [128][64] F32, ch 0 (plain RoPE for seed <=128 or draft <=5)
+    uint32_t logits_dram;              // 8-ch striped [5][253 strips/ch][64 B] F32 (chip's 32,320 logits x 5)
+    uint32_t x_scr_dram;               // [5][5120] F32, ch 0 (pre-norm collapsed xh for conf head & oracle dump)
+    uint32_t q_scr_dram;               // [5][16][512] F32, ch 0
+    uint32_t o_scr_dram;               // [5][2][4096] BF16, ch 0
+    uint32_t hc_iters;
+    float eps, hc_eps;
+    uint32_t pad[12];
+    Ds41DsparkBlockDesc blk[TT_DS41_DSPARK_BLOCKS];
+};
+static_assert(sizeof(Ds41DsparkDesc) == 512u);
