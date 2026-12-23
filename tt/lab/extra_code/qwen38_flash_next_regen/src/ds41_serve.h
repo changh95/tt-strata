@@ -24,6 +24,8 @@ class Serve {
         eng_.open(backend, program, program_size, o);
         prefill_min_ = prefill_min;
         max_ctx_ = o.max_ctx;
+        dspark_conf_ = o.dspark_conf;
+        dspark_cum_ = o.dspark_cum;
         sampler_ = std::make_unique<Sampler>(TT_DS41_VOCAB);
         logits_.assign(TT_DS41_VOCAB, 0u);
     }
@@ -37,6 +39,12 @@ class Serve {
     uint32_t prefill_min() const {
         return prefill_min_;
     }
+    uint32_t drafts_offered() const {
+        return drafts_offered_;
+    }
+    uint32_t drafts_accepted() const {
+        return drafts_accepted_;
+    }
 
     // Reads the prompt ids[0..n) and computes the first generated token (first()). progress(done) after every prefill chunk and
     // every 64 decode positions; stop() is polled at the same points and between them; returns false when it asked to end.
@@ -45,6 +53,10 @@ class Serve {
         if (n == 0u || n > max_ctx_) {
             throw std::runtime_error("ds41 serve: a prompt of " + std::to_string(n) + " tokens (context " + std::to_string(max_ctx_) + ")");
         }
+        spec_q_.clear();
+        spec_i_ = 0u;
+        drafts_offered_ = 0u;
+        drafts_accepted_ = 0u;
         hist_.assign(ids, ids + n);
         sampler_->begin(sp, std::span<const int32_t>(ids, n), entropy);
         const uint32_t before = n - 1u;                                 // positions before the last
@@ -66,7 +78,9 @@ class Serve {
             if ((p & 15u) == 0u && stop()) {
                 return false;
             }
-            (void)eng_.step(hist_, p, false);
+            const bool want_tap = eng_.has_dspark() && (p + TT_DS41_WINDOW >= n);
+            (void)eng_.step(hist_, p, false, nullptr, nullptr, false, want_tap);
+            if (want_tap) eng_.dspark_seed_from_step(p);
             if ((p & 63u) == 63u) {
                 progress(p + 1u);
             }
@@ -84,11 +98,52 @@ class Serve {
         return prefill_s_;
     }
 
-    // Feeds tok (the last token handed on) at the next position and returns the token after it. The caller keeps the context
-    // bound (next_pos() < max_ctx()).
-    int32_t next(int32_t tok) {
+    // Feeds tok (the last token handed on) at the next position and returns the token after it. When DSpark is loaded and the
+    // request is greedy, runs confidence-gated speculative verification up to `room` remaining tokens and serves accepted tokens
+    // from spec_q_. The caller keeps the context bound (next_pos() < max_ctx()).
+    int32_t next(int32_t tok, uint32_t room = 1u) {
+        if (spec_i_ < spec_q_.size()) {
+            const int32_t t = spec_q_[spec_i_++];
+            ++next_pos_;
+            return t;
+        }
+        const uint32_t p0 = next_pos_;
+        const uint32_t ctx_room = (max_ctx_ > p0) ? (max_ctx_ - p0) : 0u;
+        const uint32_t eff_room = std::min(room, ctx_room);
+        if (eng_.has_dspark() && !sampler_->needs_logits() && eff_room > 1u) {
+            const uint32_t T_d = eng_.dspark_block();
+            uint32_t dtok[TT_DS41_DSPARK_MAX_T] = {};
+            float dconf[TT_DS41_DSPARK_MAX_T] = {};
+            eng_.dspark_draft(p0, uint32_t(tok), T_d, dtok, dconf);
+            uint32_t keep_d = 0u;
+            float cum = 1.0f;
+            const uint32_t max_d = std::min<uint32_t>(T_d, eff_room - 1u);
+            while (keep_d < max_d && dconf[keep_d] >= dspark_conf_ && (cum *= dconf[keep_d]) >= dspark_cum_) {
+                ++keep_d;
+            }
+            if (keep_d > 0u) {
+                const uint32_t T_v = keep_d + 1u;
+                hist_.push_back(tok);
+                for (uint32_t d = 0u; d < keep_d; ++d) hist_.push_back(int32_t(dtok[d]));
+                uint32_t vtok[TT_DS41_MAX_VER] = {};
+                eng_.verify_window(hist_, p0, T_v, vtok, nullptr, true, true);
+                uint32_t m = 0u;
+                while (m < keep_d && vtok[m] == dtok[m]) ++m;
+                const uint32_t keep_v = m + 1u;
+                if (keep_v < T_v) eng_.rollback_window(keep_v);
+                eng_.dspark_seed_from_verify(p0, keep_v);
+                hist_.resize(p0 + keep_v);
+                drafts_offered_ += keep_d;
+                drafts_accepted_ += m;
+                spec_q_.resize(keep_v);
+                for (uint32_t j = 0u; j < keep_v; ++j) spec_q_[j] = int32_t(vtok[j]);
+                spec_i_ = 1u;
+                ++next_pos_;
+                return spec_q_[0];
+            }
+        }
         hist_.push_back(tok);
-        const int32_t t = pick(next_pos_);
+        const int32_t t = pick(p0);
         ++next_pos_;
         return t;
     }
@@ -99,7 +154,9 @@ class Serve {
   private:
     int32_t pick(uint32_t pos) {
         const bool need = sampler_->needs_logits();
-        const int32_t greedy = int32_t(eng_.step(hist_, pos, true, nullptr, nullptr, need));
+        const bool tap = eng_.has_dspark();
+        const int32_t greedy = int32_t(eng_.step(hist_, pos, true, nullptr, nullptr, need, tap));
+        if (tap) eng_.dspark_seed_from_step(pos);
         if (!need) {
             return sampler_->pick(nullptr, greedy);
         }
@@ -111,7 +168,11 @@ class Serve {
     std::unique_ptr<Sampler> sampler_;
     std::vector<uint16_t> logits_;                                       // BF16, the whole vocabulary
     std::vector<int32_t> hist_;
+    std::vector<int32_t> spec_q_;
+    size_t spec_i_ = 0u;
     uint32_t prefill_min_ = 0u, max_ctx_ = 0u, next_pos_ = 0u;
+    uint32_t drafts_offered_ = 0u, drafts_accepted_ = 0u;
+    float dspark_conf_ = 0.5f, dspark_cum_ = 0.0f;
     int32_t first_ = -1;
     double prefill_s_ = 0.0;
 };

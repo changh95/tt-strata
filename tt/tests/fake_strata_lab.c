@@ -176,6 +176,9 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
             return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek needs opts.pack_dir (API version 4)");
         if (o->context < 4096u || o->context > 1048576u) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek context must be in [4096, 1048576]");
         if (o->mtp_k || o->users > 1u || o->prefix_slots) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek: one user, no MTP, no prefix");
+        if (o->struct_size >= offsetof(strata_lab_opts, dspark_block) + sizeof(uint32_t) && o->dspark_path && *o->dspark_path) {
+            if (o->dspark_block > 5u) return fail(STRATA_LAB_EINVAL, err, n, "dspark_block must be in [0, 5]");
+        }
     } else if (o->context < 8192u || o->context > 262144u) return fail(STRATA_LAB_EINVAL, err, n, "context must be in [8192, 262144]");
     if (o->mtp_k > 4u) return fail(STRATA_LAB_EINVAL, err, n, "mtp_k must be in [0, 4]");
     uint32_t users = (o->struct_size >= offsetof(strata_lab_opts, users) + sizeof(uint32_t)) ? o->users : 0u;
@@ -233,7 +236,11 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     e->info.eos_ids[1] = ds41 ? 0 : 248044;
     e->info.max_users = e->info.users;
     e->info.prefill_min = ds41 ? (o->prefill_min ? o->prefill_min : 192u) : 0u;
-    if (ds41) snprintf(e->info.decode_image, sizeof e->info.decode_image, "ds41_bm");
+    if (ds41) {
+        snprintf(e->info.decode_image, sizeof e->info.decode_image, "ds41_bm");
+        if (o->struct_size >= offsetof(strata_lab_opts, dspark_block) + sizeof(uint32_t) && o->dspark_path && *o->dspark_path)
+            e->info.mtp_k = o->dspark_block ? o->dspark_block : 5u;
+    }
     *out = e;
     return STRATA_LAB_OK;
 }

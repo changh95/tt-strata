@@ -48,6 +48,9 @@ class Api {
         if (o->users > 1u) return "DeepSeek serves one user (users 0 or 1)";
         if (o->prefix_slots != 0 || o->prefix_ram_mib != 0u || o->prefix_ssd_mib != 0u || o->prefill_segment != 0u)
             return "DeepSeek has no prefix cache or prompt segments: those options must be 0";
+        if (o->adapt_every != 0u && o->adapt_every != STRATA_LAB_ADAPT_OFF && o->adapt_every > 1024u)
+            return "adapt_every must be in [0, 1024] or STRATA_LAB_ADAPT_OFF";
+        if (o->adapt_swaps > 512u) return "adapt_swaps must be in [0, 512]";
         std::error_code ec;
         if (!std::filesystem::is_directory(o->pack_dir, ec)) return std::string("pack_dir ") + o->pack_dir + " is not a directory";
         prefill_min_ = o->prefill_min == 0u ? kDefaultPrefillMin : o->prefill_min;
@@ -56,14 +59,26 @@ class Api {
         so.pack_dir = o->pack_dir;
         so.max_ctx = o->context;
         so.cold_arena = prefill_min_ != STRATA_LAB_PREFILL_NEVER;
-        so.adapt_every = o->adapt_every;
-        so.adapt_swaps = o->adapt_swaps ? o->adapt_swaps : 2u;
+        so.adapt_every = (o->adapt_every == STRATA_LAB_ADAPT_OFF) ? 0u : o->adapt_every;
+        so.adapt_swaps = o->adapt_swaps ? o->adapt_swaps : 1u;
+        if (has(offsetof(strata_lab_opts, dspark_block), sizeof(uint32_t)) && o->dspark_path != nullptr && *o->dspark_path != '\0') {
+            if (!std::filesystem::is_regular_file(o->dspark_path, ec))
+                return std::string("dspark_path ") + o->dspark_path + " is not a regular file";
+            if (!std::isfinite(o->dspark_conf) || o->dspark_conf > 1.0f) return "dspark_conf must be finite and <= 1.0";
+            if (!std::isfinite(o->dspark_cum) || o->dspark_cum > 1.0f) return "dspark_cum must be finite and <= 1.0";
+            if (o->dspark_block > TT_DS41_DSPARK_MAX_T) return "dspark_block must be in [0, 5]";
+            so.dspark_path = o->dspark_path;
+            so.dspark_conf = o->dspark_conf > 0.0f ? o->dspark_conf : 0.5f;
+            so.dspark_cum = o->dspark_cum > 0.0f ? o->dspark_cum : 0.0f;
+            so.dspark_block = o->dspark_block ? o->dspark_block : TT_DS41_DSPARK_MAX_T;
+        }
         const auto t0 = Clock::now();
         srv_.open(TtFirmwareBackend::silicon, kDs41Brisc, sizeof(kDs41Brisc), so, prefill_min_);
         context_ = o->context;
         info = strata_lab_info{};
         info.context = o->context;
         info.vocab = TT_DS41_VOCAB;
+        info.mtp_k = srv_.engine().has_dspark() ? srv_.engine().dspark_block() : 0u;
         info.users = 1u;
         info.dram_mib_per_chip = srv_.engine().dram_used_mb();
         info.load_s = std::chrono::duration<double>(Clock::now() - t0).count();
@@ -169,8 +184,11 @@ class Api {
                     break;
                 }
             }
-            tok = srv_.next(tok);
+            const uint32_t room = std::min(max_new_ - res_.generated, context_ - srv_.next_pos());
+            tok = srv_.next(tok, room);
         }
+        res_.drafts_offered = srv_.drafts_offered();
+        res_.drafts_accepted = srv_.drafts_accepted();
         res_.decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
         out = res_;
         reset();

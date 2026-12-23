@@ -29,7 +29,8 @@ READY_S = 3600
 
 def build(tokenizer: str, weights: str, pack: str, context: int = 131072, prefill_min: int | None = None, replay_records: str | None = None,
           replay_gate: str | None = None, lab_lib: str | None = None, cpus: str | None = None, port: int = 8080, log: str | None = None,
-          ready_s: int = READY_S) -> dict:
+          ready_s: int = READY_S, dspark: str | None = None, dspark_conf: float | None = None, dspark_cum: float | None = None,
+          dspark_block: int | None = None, adapt_every: int | None = None, adapt_swaps: int | None = None) -> dict:
     if not 4096 <= context <= 1048576:
         raise SystemExit(f"--context {context}: DeepSeek serves 4,096 .. 1,048,576")
     if not (Path(weights) / "ds41-bfp4e-bfp8d.ttq").is_file():
@@ -37,6 +38,18 @@ def build(tokenizer: str, weights: str, pack: str, context: int = 131072, prefil
     args = ["--backend", "lab", "--lab-model", str(weights), "--lab-pack", str(pack), "--context", str(context)]
     if prefill_min is not None:
         args += ["--lab-prefill-min", str(prefill_min)]
+    if dspark:
+        args += ["--lab-dspark", str(dspark)]
+    if dspark_conf is not None:
+        args += ["--lab-dspark-conf", str(dspark_conf)]
+    if dspark_cum is not None:
+        args += ["--lab-dspark-cum", str(dspark_cum)]
+    if dspark_block is not None:
+        args += ["--lab-dspark-block", str(dspark_block)]
+    if adapt_every is not None:
+        args += ["--lab-adapt-every", str(adapt_every)]
+    if adapt_swaps is not None:
+        args += ["--lab-adapt-swaps", str(adapt_swaps)]
     if lab_lib:
         args += ["--lab-lib", str(lab_lib)]
     if cpus:
@@ -71,6 +84,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--out", required=True)
     p.add_argument("--context", type=int, default=131072)
     p.add_argument("--prefill-min", type=int, default=None, help="the engine's --lab-prefill-min (default: the library's)")
+    p.add_argument("--dspark", default=None, help="optional DSpark speculative drafter GGUF (--lab-dspark)")
+    p.add_argument("--dspark-conf", type=float, default=None, help="DSpark per-draft confidence floor (--lab-dspark-conf)")
+    p.add_argument("--dspark-cum", type=float, default=None, help="DSpark cumulative confidence floor (--lab-dspark-cum)")
+    p.add_argument("--dspark-block", type=int, default=None, help="DSpark max draft block size 1..5 (--lab-dspark-block)")
+    p.add_argument("--adapt-every", type=int, default=None, help="LFU-decay expert swap period (--lab-adapt-every; 0 = static)")
+    p.add_argument("--adapt-swaps", type=int, default=None, help="LFU-decay max swaps per layer (--lab-adapt-swaps)")
     p.add_argument("--replay-records", default=None)
     p.add_argument("--replay-gate", choices=("require", "report"), default=None)
     p.add_argument("--lab-lib", default=None)
@@ -80,7 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ready-s", type=int, default=READY_S)
     ns = p.parse_args(argv)
     cfg = build(ns.tokenizer, ns.weights, ns.pack, ns.context, ns.prefill_min, ns.replay_records, ns.replay_gate, ns.lab_lib, ns.cpus,
-                ns.port, ns.log, ns.ready_s)
+                ns.port, ns.log, ns.ready_s, ns.dspark, ns.dspark_conf, ns.dspark_cum, ns.dspark_block, ns.adapt_every, ns.adapt_swaps)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")
     print(f"wrote {ns.out}")
     return 0

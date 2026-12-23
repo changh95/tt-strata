@@ -73,7 +73,9 @@ class Opts(ctypes.Structure):
                 ("prefix_ram_mib", ctypes.c_uint32), ("prefix_spill_min", ctypes.c_uint32),   # API version 3 (Q-L C2-1)
                 ("prefix_ssd_mib", ctypes.c_uint32), ("prefix_ssd_dir", ctypes.c_char_p),     # API version 3 (Q-L C2-2)
                 ("prefill_segment", ctypes.c_uint32), ("interleave_rounds", ctypes.c_uint32), # API version 3 (Q-L C3)
-                ("pack_dir", ctypes.c_char_p), ("prefill_min", ctypes.c_uint32)]             # API version 4 (Q-D D4a, DeepSeek)
+                ("pack_dir", ctypes.c_char_p), ("prefill_min", ctypes.c_uint32),              # API version 4 (Q-D D4a, DeepSeek)
+                ("dspark_path", ctypes.c_char_p), ("dspark_conf", ctypes.c_float),            # Q-D D5-v2 Wave 2-2 (DSpark)
+                ("dspark_cum", ctypes.c_float), ("dspark_block", ctypes.c_uint32)]
 
 
 class PrefixStats(ctypes.Structure):                                                      # API version 3 (Q-L C2-1)
@@ -271,7 +273,8 @@ class CApi:
              adapt_every: int = 0, adapt_swaps: int = 0, expert_profile_path: str | None = None,
              users: int = 1, prefix_slots: int = 0, prefix_ram_mib: int = 0, prefix_spill_min: int = 0,
              prefix_ssd_mib: int = 0, prefix_ssd_dir: str | None = None, prefill_segment: int = 0, interleave_rounds: int = 0,
-             pack_dir: str | None = None, prefill_min: int = 0) -> int:
+             pack_dir: str | None = None, prefill_min: int = 0,
+             dspark_path: str | None = None, dspark_conf: float = 0.0, dspark_cum: float = 0.0, dspark_block: int = 0) -> int:
         if self.api < 2 and (users > 1 or prefix_slots != 0):
             raise LabError(f"{self.path}: C API version {self.api} has one user slot and no prefix cache (users {users}, prefix slots "
                            f"{prefix_slots} need version 2)")
@@ -283,7 +286,8 @@ class CApi:
         opts = Opts(ctypes.sizeof(Opts), context, mtp_k, router_fmt, shexp_fmt, decode_precision,
                     expert_budget_pct, expert_spares, adapt_every, adapt_swaps, prof, users, prefix_slots,
                     prefix_ram_mib, prefix_spill_min, prefix_ssd_mib, prefix_ssd_dir.encode() if prefix_ssd_dir else None,
-                    prefill_segment, interleave_rounds, pack_dir.encode() if pack_dir else None, prefill_min)
+                    prefill_segment, interleave_rounds, pack_dir.encode() if pack_dir else None, prefill_min,
+                    dspark_path.encode() if dspark_path else None, float(dspark_conf), float(dspark_cum), int(dspark_block))
         if self.api < 3:                                  # an older library reads the struct up to its own size
             opts.struct_size = Opts.prefix_ram_mib.offset
         elif self.api < 4:
@@ -508,7 +512,8 @@ class LabBackend:
         else:
             self.adapt_swaps = 0 if asw is None else int(asw)
         self.expert_profile_path = getattr(ns, "lab_expert_profile", None)
-        self._has_tier_opts = any(x is not None for x in (b, sp, ae, asw, self.expert_profile_path))
+        self._has_qwen_tier_opts = any(x is not None for x in (b, sp, self.expert_profile_path))
+        self._has_tier_opts = self._has_qwen_tier_opts or any(x is not None for x in (ae, asw))
         # Q-L C1: user slots (--lab-users, else the server's --batch N, at most 8) and the prefix cache (--lab-prefix-slots)
         lu, batch = getattr(ns, "lab_users", None), getattr(ns, "batch", None)
         if lu is not None and not 1 <= int(lu) <= MAX_USERS:
@@ -559,13 +564,26 @@ class LabBackend:
         self.pack_dir = getattr(ns, "lab_pack", None)
         pm = getattr(ns, "lab_prefill_min", None)
         self.prefill_min = 0 if pm is None else (PREFILL_NEVER if int(pm) < 0 else int(pm))
+        self.dspark_path = getattr(ns, "lab_dspark", None)
+        dc = getattr(ns, "lab_dspark_conf", None)
+        dcu = getattr(ns, "lab_dspark_cum", None)
+        db = getattr(ns, "lab_dspark_block", None)
+        self.dspark_conf = 0.0 if dc is None else float(dc)
+        self.dspark_cum = 0.0 if dcu is None else float(dcu)
+        self.dspark_block = 0 if db is None else int(db)
+        if dc is not None and (not math.isfinite(self.dspark_conf) or not 0.0 <= self.dspark_conf <= 1.0):
+            raise ValueError(f"--lab-dspark-conf must be in [0, 1], got {dc}")
+        if dcu is not None and (not math.isfinite(self.dspark_cum) or not 0.0 <= self.dspark_cum <= 1.0):
+            raise ValueError(f"--lab-dspark-cum must be in [0, 1], got {dcu}")
+        if db is not None and not 1 <= self.dspark_block <= 5:
+            raise ValueError(f"--lab-dspark-block must be in 1..5, got {db}")
         if self.ds41:
             asked_mtp = getattr(ns, "lab_mtp", None)
             bad = [why for why, cond in (("--lab-pack (the 2.00 pack's directory) is required", not self.pack_dir),
                                          ("MTP (--lab-mtp > 0)", asked_mtp is not None and int(asked_mtp) > 0),
                                          ("--lab-router-fmt / --lab-shexp-fmt / --lab-decode-hifi2",
                                           self.router_fmt != 0 or self.shexp_fmt != 0 or self.decode_precision != 0),
-                                         ("the expert-tier flags", self._has_tier_opts),
+                                         ("the Qwen expert-tier flags", self._has_qwen_tier_opts),
                                          (f"{self.users} users (D4a serves one)", self.users != 1),
                                          ("the prefix cache and its tiers, prompt segments",
                                           self.prefix_slots != 0 or self.prefix_ram_mib != 0 or self.prefix_ssd_mib != 0 or
@@ -573,8 +591,8 @@ class LabBackend:
             if bad:
                 raise ValueError(f"DeepSeek-V4.1-Flash ({self.model_dir / DS41_WEIGHTS}): {'; '.join(bad)}")
             self.mtp_k = 0
-        elif self.pack_dir or pm is not None:
-            raise ValueError("--lab-pack and --lab-prefill-min are DeepSeek's (a --lab-model holding " + DS41_WEIGHTS + ")")
+        elif self.pack_dir or pm is not None or any(x is not None for x in (self.dspark_path, dc, dcu, db)):
+            raise ValueError("--lab-pack, --lab-prefill-min and --lab-dspark* are DeepSeek's (a --lab-model holding " + DS41_WEIGHTS + ")")
         self._make_api = api
         self.api: CApi | None = None
         self.h: int | None = None
@@ -677,13 +695,17 @@ class LabBackend:
         """Q-D D4a: open DeepSeek-V4.1-Flash (one user), then the start-up replay as for Qwen."""
         log(f"lab: {self.api.version} from {self.lib_path}; opening DeepSeek-V4.1-Flash {self.model_dir} with the pack {self.pack_dir} "
             f"(context {self.context}, prefill from "
-            f"{'never (decode only)' if self.prefill_min == PREFILL_NEVER else (self.prefill_min or 'the default')} positions)")
+            f"{'never (decode only)' if self.prefill_min == PREFILL_NEVER else (self.prefill_min or 'the default')} positions"
+            f"{f', dspark {self.dspark_path}' if self.dspark_path else ''}"
+            f"{f', adapt_every {self.adapt_every}' if self.adapt_every not in (0, ADAPT_OFF) else ''})")
         box: dict = {}
 
         def run():
             try:
-                box["h"] = self.api.open(str(self.model_dir), self.context, 0, pack_dir=str(self.pack_dir),
-                                         prefill_min=self.prefill_min)
+                box["h"] = self.api.open(str(self.model_dir), self.context, 0, adapt_every=self.adapt_every, adapt_swaps=self.adapt_swaps,
+                                         pack_dir=str(self.pack_dir), prefill_min=self.prefill_min,
+                                         dspark_path=str(self.dspark_path) if self.dspark_path else None,
+                                         dspark_conf=self.dspark_conf, dspark_cum=self.dspark_cum, dspark_block=self.dspark_block)
             except BaseException as e:                    # noqa: BLE001
                 box["error"] = e
 
@@ -699,13 +721,21 @@ class LabBackend:
             raise LabError(f"the library opened {info.get('model')} with {info['users']} users, not DeepSeek-V4.1-Flash with one")
         self.vocab = int(info["vocab"])
         self.eos_ids = tuple(info["eos_ids"]) or EOS_IDS
+        dspark_blk = int(info.get("mtp_k") or 0)
         log(f"lab: DeepSeek loaded in {info['load_s']} s, {info['dram_mib_per_chip']} MB a chip, vocabulary {self.vocab}, end tokens "
-            f"{list(self.eos_ids)}, prefill from {info['prefill_min']} positions")
-        self.decode = "ds41"
+            f"{list(self.eos_ids)}, prefill from {info['prefill_min']} positions"
+            f"{f', DSpark block {dspark_blk}' if dspark_blk else ''}")
+        self.decode = "ds41-dspark" if self.dspark_path else "ds41"
         pairs = {"backend": "lab", "decode": self.decode, "lab_model": info["model"], "lab_build": info["build"].replace(" ", "_"),
                  "lab_weights": info["weights"].split()[0], "lab_context": str(info["context"]), "users": "1",
                  "lab_decode_image": info["decode_image"], "lab_dram_mib_per_chip": str(info["dram_mib_per_chip"]),
                  "lab_load_s": str(info["load_s"]), "lab_prefill_min": str(info["prefill_min"]), "prefix_cache": "off"}
+        if info.get("mtp_k"):
+            pairs["lab_dspark_block"] = str(info["mtp_k"])
+        if self.adapt_every not in (0, ADAPT_OFF):
+            pairs["lab_adapt_every"] = str(self.adapt_every)
+            if self.adapt_swaps:
+                pairs["lab_adapt_swaps"] = str(self.adapt_swaps)
         pairs.update(self._replay(log))
         return pairs
 

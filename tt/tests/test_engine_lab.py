@@ -969,10 +969,29 @@ def test_a_deepseek_weights_directory_opens_deepseek_with_its_vocabulary_and_end
 
 def test_deepseek_refuses_the_qwen_only_options(fake_lib, tmp_path):
     d, pack = ds41_dir(tmp_path)
-    for kw in (dict(lab_pack=None), dict(lab_mtp=4), dict(lab_users=2), dict(lab_prefix_slots=4), dict(lab_router_fmt="bf16")):
+    for kw in (dict(lab_pack=None), dict(lab_mtp=4), dict(lab_users=2), dict(lab_prefix_slots=4), dict(lab_router_fmt="bf16"),
+               dict(lab_expert_budget=50)):
         args = dict(lab_mtp=None, context=32768, lab_pack=str(pack))
         args.update(kw)
         with pytest.raises(ValueError):
             L.LabBackend(ns_for(fake_lib, d, **args))
     with pytest.raises(ValueError, match="DeepSeek's"):                  # a Qwen directory takes no DeepSeek flags
         L.LabBackend(ns_for(fake_lib, tmp_path, lab_pack=str(pack)))
+    with pytest.raises(ValueError, match="DeepSeek's"):
+        L.LabBackend(ns_for(fake_lib, tmp_path, lab_dspark="/tmp/dspark.gguf"))
+
+
+def test_deepseek_accepts_dspark_and_adapt_options(fake_lib, tmp_path, clean_env):
+    d, pack = ds41_dir(tmp_path)
+    dsf = tmp_path / "dspark.gguf"
+    dsf.write_bytes(b"\0")
+    b = L.LabBackend(ns_for(fake_lib, d, lab_mtp=None, context=32768, lab_pack=str(pack),
+                            lab_dspark=str(dsf), lab_dspark_conf=0.5, lab_dspark_cum=0.0, lab_dspark_block=5,
+                            lab_adapt_every=32, lab_adapt_swaps=1))
+    info = b.start(lambda m: None)
+    assert info["decode"] == "ds41-dspark" and info["lab_dspark_block"] == "5"
+    assert info["lab_adapt_every"] == "32" and info["lab_adapt_swaps"] == "1"
+    b.close()
+    for bad in (dict(lab_dspark_block=6), dict(lab_dspark_conf=1.5), dict(lab_dspark_cum=-0.1)):
+        with pytest.raises(ValueError):
+            L.LabBackend(ns_for(fake_lib, d, lab_mtp=None, context=32768, lab_pack=str(pack), lab_dspark=str(dsf), **bad))

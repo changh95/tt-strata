@@ -44,8 +44,15 @@ def test_the_run_config_refuses_a_bad_context_or_missing_weights(tmp_path):
 def test_the_main_writes_json(tmp_path):
     w = weights_dir(tmp_path)
     out = tmp_path / "cfg.json"
-    assert RC.main(["--tokenizer", "T", "--weights", str(w), "--pack", "P", "--out", str(out)]) == 0
-    assert json.loads(out.read_text())["arch"] == "deepseek41"
+    assert RC.main(["--tokenizer", "T", "--weights", str(w), "--pack", "P", "--out", str(out),
+                    "--dspark", "D.gguf", "--dspark-conf", "0.5", "--dspark-block", "5",
+                    "--adapt-every", "32", "--adapt-swaps", "1"]) == 0
+    cfg = json.loads(out.read_text())
+    a = cfg["args"]
+    assert cfg["arch"] == "deepseek41" and cfg["drafting"] == "off"
+    assert a[a.index("--lab-dspark") + 1] == "D.gguf" and a[a.index("--lab-dspark-conf") + 1] == "0.5"
+    assert a[a.index("--lab-dspark-block") + 1] == "5"
+    assert a[a.index("--lab-adapt-every") + 1] == "32" and a[a.index("--lab-adapt-swaps") + 1] == "1"
 
 
 def test_the_tokenizer_writer_is_upstreams_unchanged():

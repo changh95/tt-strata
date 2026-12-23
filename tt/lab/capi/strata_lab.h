@@ -91,6 +91,11 @@ typedef struct strata_lab_opts {
     const char *pack_dir;       // the 2.00 pack's directory (its shards and the Engram GGUF): the CPU lane's and the cold codes
     uint32_t prefill_min;       // prompts with at least this many positions before the last take the prefill (0 = 192;
                                 // STRATA_LAB_PREFILL_NEVER = always decode, and no cold-expert arena is pinned)
+    // tt-strata Q-D D5-v2 Wave 2-2: optional DSpark speculative drafter for DeepSeek-V4.1-Flash (struct_size-gated).
+    const char *dspark_path;    // NULL or "" = off; path to dspark-*.gguf
+    float dspark_conf;          // <= 0 = default (0.50f); per-draft sigmoid confidence floor
+    float dspark_cum;           // <= 0 = off (0.0f); cumulative confidence product floor
+    uint32_t dspark_block;      // 0 = default (5); max draft block size (1..5)
 } strata_lab_opts;
 #define STRATA_LAB_PREFILL_NEVER 0xFFFFFFFFu
 

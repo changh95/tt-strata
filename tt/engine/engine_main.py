@@ -128,6 +128,14 @@ def build_parser() -> argparse.ArgumentParser:
     lab.add_argument("--lab-prefill-min", type=int, default=None, metavar="N",
                      help="Q-D D4a, DeepSeek: prompts with at least N positions before the last take the prefill (default 192); "
                           "-1 = always decode, and no cold-expert arena is pinned")
+    lab.add_argument("--lab-dspark", default=None, metavar="GGUF",
+                     help="Q-D D5-v2 Wave 2-2, DeepSeek: optional DSpark speculative drafter GGUF (dspark-*.gguf)")
+    lab.add_argument("--lab-dspark-conf", type=float, default=None, metavar="F",
+                     help="DSpark per-draft sigmoid confidence floor (default 0.50)")
+    lab.add_argument("--lab-dspark-cum", type=float, default=None, metavar="F",
+                     help="DSpark cumulative confidence product floor (default 0.0 = off)")
+    lab.add_argument("--lab-dspark-block", type=int, default=None, metavar="T",
+                     help="DSpark max draft block size 1..5 (default 5)")
     lab.add_argument("--lab-mtp", type=int, choices=range(0, 5), default=None, metavar="K",
                      help="MTP drafts a round: 4 (default, tt-lab's B=1 MTP-4 on its batch_mtp image) .. 1; 0 = its Track 1 decode")
     lab.add_argument("--lab-router-fmt", choices=("bfp8", "bf16"), default="bfp8",
