@@ -1665,7 +1665,7 @@ class Engine {
         ver_.tap = rt_.alloc_dram_ch0(V * 3u * TT_DS41_DIM * 4u);
         ver_.logits = rt_.alloc_dram_ch0(V * TT_DS41_VOCAB_CHIP * 4u);
         ver_.q_scr = rt_.alloc_dram_ch0(V * TT_DS41_HEADS_CHIP * TT_DS41_HEAD_DIM * 4u);
-        ver_.o_scr = rt_.alloc_dram_ch0(V * TT_DS41_HEADS_CHIP * TT_DS41_HEAD_DIM * 2u);
+        ver_.o_scr = rt_.alloc_dram_all_ch(2u * 7u * V * 2048u);           // 8-ch PV partials: [2 slices/ch][<=7 blks][V][2 KB] (1.31 MiB)
         ver_.cmask = rt_.alloc_dram_ch0(V * TT_DS41_CAND_BLOCKS * 4u);
         ver_.lane_out = rt_.alloc_dram_ch0(V * TT_DS41_DIM_CHIP * 4u);
         ver_.ixq_scr = rt_.alloc_dram_ch0(V * 16384u);
