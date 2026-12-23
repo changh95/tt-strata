@@ -165,6 +165,11 @@ class Engine {
         BmStatus st{};
         const auto t0 = std::chrono::steady_clock::now();
         run_verify(p0, T, flags, st);
+        if (opt_.adapt_every > 0u && opt_.lane) {
+            const uint64_t prev_bucket = decode_steps_ / opt_.adapt_every;
+            decode_steps_ += T;
+            if (decode_steps_ / opt_.adapt_every > prev_bucket) adapt_experts();
+        }
         if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         for (uint32_t t = 0u; t < T; ++t) {
             if (out_tok) out_tok[t] = uint32_t(st.top1_tok[t]);

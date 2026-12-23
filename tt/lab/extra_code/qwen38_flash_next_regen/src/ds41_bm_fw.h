@@ -147,9 +147,10 @@ static_assert(8192u * 17u <= TT_DS41_W_SLOT_STRIDE && 5120u * 32u <= TT_DS41_W_S
 #define TT_DS41_L1_VER_PICKS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x64000u)        // 768 B: [6] Ds41MoePicks
 #define TT_DS41_L1_VER_PICKS_SRC_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x64400u)    // 768 B: root mcast source
 #define TT_DS41_L1_VER_UNIQ_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x64800u)         // 1,536 B: unique res slots table
+#define TT_DS41_L1_VER_TOPK_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x65000u)         // 12,672 B: [6][2112 B] per-token shared topk
 static_assert(TT_DS41_L1_VER_ROPE_ADDR + 6u * 768u <= TT_BM_L1_LAYERS_ADDR + 0x6000u);
 static_assert(TT_DS41_L1_VER_H_ADDR >= TT_DS41_L1_MHC_END && TT_DS41_L1_VER_END <= TT_DS41_L1_SCRATCH_END);
-static_assert(TT_DS41_L1_VER_UNIQ_ADDR + 1536u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000u);
+static_assert(TT_DS41_L1_VER_TOPK_ADDR + 6u * 2112u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000u);
 
 // D5-0: the profile (docs/tt/deepseek-lab.md "D5-0"). cmd.flags TT_DS41_CMD_PROF on TT_DS41_OP_FORWARD / FORWARD_PF: every core zeroes
 // its profile area at the command's start and the root adds the wall-clock cycles between its stage marks into (layer, stage) bins.

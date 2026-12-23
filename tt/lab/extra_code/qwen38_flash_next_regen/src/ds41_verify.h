@@ -127,9 +127,10 @@ static void ds41_ver_mv_segs(const Ds41MvSeg *seg, uint32_t n_seg, uint32_t out,
     noc_wait_id(NOC0_BASE, ID_SYNC);
 }
 
-// Multi-row mHC pre (T <= 6): 1 single hc_fn FPU pass (rows = T) -> T Sinkhorn blocks -> X_ACT packed [320 kt][8][16] BF16 (80 KB).
-[[gnu::noinline]] static void ds41_ver_mhc_pre(uint32_t T, uint32_t iters) {
+// Multi-row mHC pre (T <= 6): 1 single hc_fn FPU pass (rows = T) -> T parallel Sinkhorn helpers (h = 0..T-1) -> X_ACT (80 KB).
+[[gnu::noinline]] static void ds41_ver_mhc_pre(uint32_t T, uint32_t iters, uint32_t mhc_dram, float eps, float hc_eps) {
     const bool owner = ds41_mhc_is_owner();
+    const bool helper = !g_cfg.is_lead;
     const uint32_t o = g_cfg.helper_idx;
     ++g_round;
     const uint32_t seq1 = g_round;
@@ -184,16 +185,31 @@ static void ds41_ver_mv_segs(const Ds41MvSeg *seg, uint32_t n_seg, uint32_t out,
         wait_round(seq1);
     } else if (g_cfg.core_idx == 0u) {
         round_collect(TT_DS41_MHC_OWNERS, seq1);
-        const float *misc = (const float *)TT_DS41_L1_MHC_MISC_ADDR;
-        for (uint32_t t = 0u; t < T; ++t) {
-            ds41_mhc_root((const float *)(TT_BM_L1_SUB_BUF_ADDR + t * (TT_DS41_MHC_OWNERS * 128u)), TT_DS41_MHC_OWNERS,
-                          misc + TT_DS41_HC_MIX, misc, misc[TT_DS41_HC_MIX + 3u], misc[TT_DS41_HC_MIX + 4u], iters,
-                          ((Ds41MhcParams *)TT_DS41_L1_VER_MHC_PSRC_ADDR)[t]);
-        }
-        mcast_all_src_dst(TT_DS41_L1_VER_MHC_PSRC_ADDR, TT_DS41_L1_VER_MHC_PARAMS_ADDR, T * 128u);
         round_release(seq1);
     } else {
         wait_round(seq1);
+    }
+    // Parallel Sinkhorn across T helpers (h = 0 .. T-1) instead of sequential T x Sinkhorn on Root!
+    ++g_round;
+    const uint32_t seq1b = g_round;
+    if (helper && o < T) {
+        noc_read_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + o * (TT_DS41_MHC_OWNERS * 128u), TT_DS41_L1_W_STAGE_ADDR,
+                       TT_DS41_MHC_OWNERS * 128u, ID_SYNC);
+        noc_read_async(g_cfg.dram_coord[0], mhc_dram, TT_DS41_L1_W_STAGE_ADDR + 0x4000u, 128u, ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        const float *misc = (const float *)(TT_DS41_L1_W_STAGE_ADDR + 0x4000u);
+        auto &out_p = *(Ds41MhcParams *)(TT_DS41_L1_W_STAGE_ADDR + 0x4100u);
+        ds41_mhc_root((const float *)TT_DS41_L1_W_STAGE_ADDR, TT_DS41_MHC_OWNERS, misc + TT_DS41_HC_MIX, misc, eps, hc_eps, iters,
+                      out_p);
+        FENCE_L1();
+        round_contribute(TT_DS41_L1_W_STAGE_ADDR + 0x4100u, TT_DS41_L1_VER_MHC_PSRC_ADDR + o * 128u, 128u, o, seq1b);
+        wait_round(seq1b);
+    } else if (g_cfg.core_idx == 0u) {
+        round_collect(T, seq1b);
+        mcast_all_src_dst(TT_DS41_L1_VER_MHC_PSRC_ADDR, TT_DS41_L1_VER_MHC_PARAMS_ADDR, T * 128u);
+        round_release(seq1b);
+    } else {
+        wait_round(seq1b);
     }
     ++g_round;
     const uint32_t seq2 = g_round;
@@ -658,6 +674,21 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
             }
             if (scored_t) {
                 ds41_attn_step3b_score_merge(a_t, n_cmp, cs_t);
+            }
+            // Save token t's top-k selection for downstream non-ix_src compressed layers sharing this index source
+            {
+                const uint32_t *src = (const uint32_t *)TT_DS41_L1_ATT_TOPK_ADDR;
+                uint32_t *dst = (uint32_t *)(TT_DS41_L1_VER_TOPK_ADDR + t * 2112u);
+                for (uint32_t i = 0u; i < 528u; ++i) {
+                    dst[i] = src[i];
+                }
+            }
+        } else if (compressed) {
+            // Restore token t's top-k selection from this group's ix_src layer
+            const uint32_t *src = (const uint32_t *)(TT_DS41_L1_VER_TOPK_ADDR + t * 2112u);
+            uint32_t *dst = (uint32_t *)TT_DS41_L1_ATT_TOPK_ADDR;
+            for (uint32_t i = 0u; i < 528u; ++i) {
+                dst[i] = src[i];
             }
         }
         // Load q[t] (32 KB) into SUB_BUF and mcast for 4p
@@ -1417,8 +1448,7 @@ static_assert(sizeof(Ds41VerUniqRes) == 20u);
         if (owner) {
             ds41_mhc_owner_load(ld.fn_attn_dram, ld.attn_norm_dram);
         }
-        ds41_root_mhc_misc(ld.mhc_attn_dram, g.eps, g.hc_eps);
-        ds41_ver_mhc_pre(T, g.hc_iters);
+        ds41_ver_mhc_pre(T, g.hc_iters, ld.mhc_attn_dram, g.eps, g.hc_eps);
         ds41_prof(DS41_PD_MHC_A);
         ++g_round;
         if (root) {
@@ -1443,8 +1473,7 @@ static_assert(sizeof(Ds41VerUniqRes) == 20u);
         if (owner) {
             ds41_mhc_owner_load(ld.fn_ffn_dram, ld.ffn_norm_dram);
         }
-        ds41_root_mhc_misc(ld.mhc_ffn_dram, g.eps, g.hc_eps);
-        ds41_ver_mhc_pre(T, g.hc_iters);
+        ds41_ver_mhc_pre(T, g.hc_iters, ld.mhc_ffn_dram, g.eps, g.hc_eps);
         ds41_prof(DS41_PD_MHC_F);
         ds41_root_load_mcast(ld.moe_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 4096u);
         ds41_prof(DS41_PD_MOE_MISC);
