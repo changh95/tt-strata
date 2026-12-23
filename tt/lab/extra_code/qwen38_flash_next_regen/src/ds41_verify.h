@@ -603,8 +603,8 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
     }
     ds41_prof(DS41_PD_A3);
 
-    // 3b-q: Batched ix_wq_b once if any token in 0..T-1 needs scoring
-    const bool any_scored = ix_src && (((v.p0 + T - 1u) / a.ratio) > TT_DS41_INDEX_TOPK);
+    // 3b-q: Batched ix_wq_b once if any token in 0..T-1 needs scoring (n_cmp = (pos + 1) / ratio, exact match to ds41_attn_layer)
+    const bool any_scored = ix_src && (((v.p0 + T) / a.ratio) > TT_DS41_INDEX_TOPK);
     if (any_scored) {
         const uint32_t kIxqStride = 64u * T * 64u;                        // 4 KB * T per chip (<= 24 KB)
         ++g_round;
@@ -645,7 +645,7 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
     for (uint32_t t = 0u; t < T; ++t) {
         const uint32_t pos_t = v.p0 + t;
         const float *cs_t = ds41_ver_rope(t, compressed ? 1u : 0u);
-        const uint32_t n_cmp = compressed ? (pos_t / a.ratio) : 0u;
+        const uint32_t n_cmp = compressed ? ((pos_t + 1u) / a.ratio) : 0u;
         const bool scored_t = ix_src && n_cmp > TT_DS41_INDEX_TOPK;
         Ds41AttnDesc a_t = a;
         a_t.pos = pos_t;
