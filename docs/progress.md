@@ -1488,3 +1488,45 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
       bit-identical** to scalar BFP4 and IQ.
   - Evidence: `<data>/probes/p1/ql/d10b`, `<data>/probes/p1/ql/d10c`; `docs/tt/deepseek-lab.md` "D5-v2 Phase 3 Wave 3B & Phase 4".
     **D5-v2 Phases 1-4 complete.**
+
+## 2026-12-23: D5-v2 Speculative Decoding (Wave 2-1 & Wave 2-2 DSpark) and Serving Promotion PASS
+- **Hardware & weights:** QuietBox 2 (2x p300c, 4 Blackhole chips, 1,350 MHz median), DeepSeek-V4.1-Flash-1017 ISTA-DASLab GSQ-RCO
+  2.00 bpw pack (`ds41-bfp4e-bfp8d.ttq`, 5,869/15,360 resident BFP4 experts + 9,491 cold pack experts) + Unsloth DSpark drafter
+  (`dspark-DeepSeek-V4.1-Flash-1017-Q8_0.gguf`, 3 blocks, `T=5`, `sliding_window=128`, 128 MXFP4 experts top-3, Markov rank 256).
+- **Wave 2-1 Multi-Token Verify + Rollback PASS (queue371, build `qld11c-2faf68089`, commit `2faf68089`):**
+  - `OP_FORWARD_VERIFY` (`T=1..6`) + `OP_ROLLBACK`, `n_cmp` off-by-one fixed (`(pos_t + 1u) / ratio`).
+  - Gates PASS (0 AER/IOMMU, 0 hangs, 1,350 MHz, peak 68.4 C, 100.00% profile marked): `ver_t4` (`T=4` oracle) **13 / 13
+    bit-identical** vs `T=1` Wave 3A (13-prompt avg **26.2 tok/s**, `list` 34.5, `math` 33.4, `refactor` 30.9, `document` 27.7);
+    `ver_t6_rb` (`T=6` forced mismatch + rollback every window) **13 / 13 bit-identical**; `ver_prof_t6` (`refactor` + LFU)
+    **29.7 tok/s** (212/212 accept, LFU swap avg 12.00 ms).
+  - Evidence: `<data>/probes/p1/ql/d11c`.
+- **Wave 2-2 DSpark Speculative Drafter PASS (queue375, build `qld12d-f41284001`, commits `c4fd46b24`..`f41284001`):**
+  - On-chip `OP_DSPARK_SEED (0x54)` + `OP_DSPARK_DRAFT (0x55)` with auto-taps in `OP_FORWARD`, `OP_FORWARD_VERIFY`, `OP_FORWARD_PF`;
+    hybrid GDDR6 + pinned host DSpark experts (95/128 in GDDR6 at 4K decode, 36/128 at 32K prefill, 0 trunk expert trimming ->
+    draft **9.4-10.3 ms/rnd**, 2.2x); `T`-parallel `a2_root` (**4.4 ms/win**, 3.3x); 64-byte-aligned `16*n_pv_blk` KV-shared
+    multi-query verify attention (`a4_partials` **14.8-18.7 ms**, `a5_merge` **2.6 ms**, 7.0x).
+  - Gates (0 AER/IOMMU, 0 hangs, 1,350 MHz, peak 67.0 C, 100.00% marked):
+    - CPU Float32 DSpark oracle (`ds41_dspark_oracle.py`, 8 rounds, `--head`): **PASS** (`mean_cos=0.99733`, `min_cos=0.98509`,
+      `mean_conf_diff=0.0080`, `drafts_agree=39/40 = 97.5%`).
+    - `dspark_gsm10` (GSM8K-10, 512 new, `--dspark-conf 0.5 --adapt-every 32 --adapt-swaps 1`): **10 / 10 correct**, wall-clock
+      average **28.4 tok/s (`35.2 ms/tok`)**, peaking at **`gsm8k-006` 35.6 tok/s** (4.90 tok/rnd, 85.4% accept), `gsm8k-009`
+      **34.0 tok/s**, `gsm8k-008` **32.5 tok/s** (+20% avg / +32% peak over `T=1` + LFU).
+    - `dspark_prof_lfu` (32K prefill + DSpark + LFU): `refactor` **27.1 tok/s** (88.3% acc, 4.40 tok/rnd), `ttft-1k` **21.2 tok/s**,
+      `ttft-4k` **20.4 tok/s**.
+    - `dspark_s13` vs `T=1` Wave 3A: 5/13 full streams bit-identical, 718/1,049 (68.4%) prefix match before benign 1-ULP `P*V`
+      lane-shift tie-flips (0 corruption).
+  - Evidence: `<data>/probes/p1/ql/d12d`.
+- **DSpark Determinism & Serving Promotion PASS (queue376, build `qld13a-946135f49`, commit `946135f49`):**
+  - Wired DSpark (`dspark_path`, `dspark_conf`, `dspark_cum`, `dspark_block`) and LFU (`adapt_every`, `adapt_swaps`) into
+    `libstrata_lab.so` (`strata_lab.h`, `strata_lab_ds41.h`, `ds41_serve.h`), `engine_lab.py`, `engine_main.py`, and
+    `make_ds41_run_config.py`; added SSE streaming + sampled check + `/metrics` reporting to `ds41_server_gsm8k.py`.
+  - Gates (all PASS, 0 AER/IOMMU, 0 hangs, 1,350 MHz median, peak 67.8 C det2 / 65.0 C server):
+    - **Repeated-run determinism (`dspark_det1` vs `dspark_det2`)**: **13 / 13 bit-identical** (and **13 / 13 bit-identical**
+      cross-run vs `d12d/dspark_s13`).
+    - **Unmodified Strata 0.2.13 HTTP Server E2E (`serve/server.py`, context 32K, `--prefill-min 192`, DSpark + LFU)**:
+      ready in `109.1 s` (`30,953 MB/chip` GDDR6), SSE streaming **PASS**, sampled logits (`T=0.7`) **PASS**, **GSM8K-10 10 / 10
+      correct**, `/metrics` decode throughput **25.9 tok/s average** (`1,426 tok / 55.08 s` decode, peaking at `gsm8k-006` **34.1
+      tok/s**, `gsm8k-009` **30.7 tok/s**, `gsm8k-008` **28.3 tok/s**; wall-clock avg including short token-by-token prefill
+      14.4 tok/s), `drafts_accepted = 1,060 / 1,441 (73.6%)`, graceful `SIGTERM` (`server_rc=0`, `chips_free_s=0.0 s`).
+  - Evidence: `<data>/probes/p1/ql/d13a`. Next: **#4 (`D4b` multi-user batching, `R = 4`)** (or DeepSeek-V4.1-Flash-1214 once its
+    GGUF pack is downloaded).
