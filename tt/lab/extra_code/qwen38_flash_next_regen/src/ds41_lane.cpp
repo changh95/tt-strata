@@ -295,3 +295,152 @@ void ds41_lane_layer(Ds41LanePool *pool, const Ds41LaneExpert *e, const float *w
     };
     pool->run(phase_b);
 }
+
+void ds41_lane_layer_batch(Ds41LanePool *pool, const Ds41LaneBatchExpert *uniq, uint32_t n_uniq,
+                           const float *const *xs, uint32_t T, float lim, float *const *ys) {
+    namespace scpu = strata::kernels::cpu;
+    constexpr int64_t D = TT_DS41_DIM, I = TT_DS41_MOE_INTER;
+    if (n_uniq == 0u || T == 0u) return;
+    if (T > 8u) throw std::runtime_error("ds41_lane_layer_batch: T > 8 unsupported");
+    static std::once_flag init;
+    std::call_once(init, [] { ggml_cpu_init(); });
+    const int ty13 = int(uniq[0].exp.t13), ty2 = int(uniq[0].exp.t2);
+    const auto *t13 = ggml_get_type_traits_cpu(ggml_type(ty13));
+    const auto *t2 = ggml_get_type_traits_cpu(ggml_type(ty2));
+    uint32_t tot_h = 0u;
+    uint32_t h_off[TT_DS41_TOP_K * 8u];
+    if (n_uniq > TT_DS41_TOP_K * 8u) throw std::runtime_error("ds41_lane_layer_batch: n_uniq overflow");
+    for (uint32_t u = 0u; u < n_uniq; ++u) {
+        if (uniq[u].exp.t13 != uniq[0].exp.t13 || uniq[u].exp.t2 != uniq[0].exp.t2) {
+            throw std::runtime_error("ds41_lane_layer_batch: experts of one layer differ in type");
+        }
+        if (uniq[u].tok_count == 0u || uniq[u].tok_count > T) {
+            throw std::runtime_error("ds41_lane_layer_batch: bad tok_count");
+        }
+        h_off[u] = tot_h;
+        tot_h += uniq[u].tok_count;
+    }
+    if (t13 == nullptr || t13->vec_dot == nullptr || t2 == nullptr || t2->vec_dot == nullptr) {
+        throw std::runtime_error("ds41_lane_layer_batch: no vec_dot for an expert type");
+    }
+    const bool avx512 = scpu::cpu_avx512_ok();
+    const bool avx2 = scpu::cpu_avx2_ok();
+    const int isa13 = (avx512 && scpu::iq512x_supported(ty13)) ? 512 : ((avx2 && scpu::iq256x_supported(ty13)) ? 256 : 0);
+    const int isa2 = (avx512 && scpu::iq512x_supported(ty2)) ? 512 : ((avx2 && scpu::iq256x_supported(ty2)) ? 256 : 0);
+    const size_t row13 = ggml_row_size(ggml_type(ty13), D), row2 = ggml_row_size(ggml_type(ty2), I);
+    const size_t xq_b = ggml_row_size(t13->vec_dot_type, D), hq_b = ggml_row_size(t2->vec_dot_type, I);
+    thread_local std::vector<uint8_t> xq, hq;
+    thread_local std::vector<float> h;
+    if (xq.size() < size_t(T) * xq_b) xq.resize(size_t(T) * xq_b);
+    if (hq.size() < size_t(tot_h) * hq_b) hq.resize(size_t(tot_h) * hq_b);
+    if (h.size() < size_t(tot_h) * I) h.resize(size_t(tot_h) * I);
+    const auto *qx = ggml_get_type_traits_cpu(t13->vec_dot_type);
+    for (uint32_t t = 0u; t < T; ++t) {
+        if (avx2 && t13->vec_dot_type == GGML_TYPE_Q8_K) {
+            scpu::q8k_quant_avx2(xs[t], xq.data() + size_t(t) * xq_b, D);
+        } else {
+            qx->from_float(xs[t], xq.data() + size_t(t) * xq_b, D);
+        }
+    }
+    const uint8_t *xqp = xq.data();
+    float *hp = h.data();
+    auto dot_span_nt = [&](int isa, int ty, const auto *tr, const uint8_t *w, size_t rb, int k,
+                           const void *const *acts, int nt, float *const *outs, int cnt) {
+        if (isa == 512) {
+            scpu::iq512x_rows(ty, w, rb, k, acts, nt, outs, 0, cnt);
+        } else if (isa == 256) {
+            scpu::iq256x_rows(ty, w, rb, k, acts, nt, outs, 0, cnt);
+        } else {
+            for (int m = 0; m < nt; ++m) {
+                for (int i = 0; i < cnt; ++i) {
+                    tr->vec_dot(k, &outs[m][i], 0, w + size_t(i) * rb, 0, acts[m], 0, 1);
+                }
+            }
+        }
+    };
+    const uint32_t rows_a = n_uniq * uint32_t(I);
+    auto phase_a = [&](uint32_t tid, uint32_t nt_pool) {
+        const uint32_t q0 = rows_a * tid / nt_pool, q1 = rows_a * (tid + 1u) / nt_pool;
+        float gbuf[8][128], ubuf[8][128];
+        const void *acts[8];
+        float *gouts[8], *uouts[8];
+        for (uint32_t m = 0u; m < 8u; ++m) {
+            gouts[m] = gbuf[m];
+            uouts[m] = ubuf[m];
+        }
+        uint32_t q = q0;
+        while (q < q1) {
+            const uint32_t u = q / uint32_t(I), r = q % uint32_t(I);
+            const Ds41LaneBatchExpert &be = uniq[u];
+            const Ds41LaneExpert &ex = be.exp;
+            uint32_t lim_r = std::min<uint32_t>(uint32_t(I), r + (q1 - q));
+            if (ex.part) {
+                const uint32_t c_end = (r / TT_DS41_INTER_CHIP + 1u) * TT_DS41_INTER_CHIP;
+                lim_r = std::min(lim_r, c_end);
+            }
+            const uint32_t cnt = std::min<uint32_t>(128u, lim_r - r);
+            const uint8_t *p1 = ex.part ? (ex.part[r / TT_DS41_INTER_CHIP] + (r % TT_DS41_INTER_CHIP) * row13) : (ex.w1 + r * row13);
+            const uint8_t *p3 = ex.part ? (p1 + TT_DS41_INTER_CHIP * row13) : (ex.w3 + r * row13);
+            for (uint32_t m = 0u; m < be.tok_count; ++m) acts[m] = xqp + size_t(be.tok_idx[m]) * xq_b;
+            dot_span_nt(isa13, ty13, t13, p1, row13, int(D), acts, int(be.tok_count), gouts, int(cnt));
+            dot_span_nt(isa13, ty13, t13, p3, row13, int(D), acts, int(be.tok_count), uouts, int(cnt));
+            for (uint32_t m = 0u; m < be.tok_count; ++m) {
+                float *dst = hp + size_t(h_off[u] + m) * I + r;
+                const float wm = be.tok_wt[m];
+                for (uint32_t k = 0u; k < cnt; ++k) {
+                    dst[k] = ds41_swiglu(gbuf[m][k], ubuf[m][k], lim) * wm;
+                }
+            }
+            q += cnt;
+        }
+    };
+    pool->run(phase_a);
+    const auto *qh = ggml_get_type_traits_cpu(t2->vec_dot_type);
+    uint8_t *hqp_mut = hq.data();
+    auto quant_h = [&](uint32_t tid, uint32_t nt_pool) {
+        const uint32_t j0 = tot_h * tid / nt_pool, j1 = tot_h * (tid + 1u) / nt_pool;
+        for (uint32_t j = j0; j < j1; ++j) {
+            if (avx2 && t2->vec_dot_type == GGML_TYPE_Q8_K) {
+                scpu::q8k_quant_avx2(hp + size_t(j) * I, hqp_mut + size_t(j) * hq_b, I);
+            } else {
+                qh->from_float(hp + size_t(j) * I, hqp_mut + size_t(j) * hq_b, I);
+            }
+        }
+    };
+    pool->run(quant_h);
+    const uint8_t *hqp = hqp_mut;
+    // u-outer, r-inner: every ys[t][r] receives its missed experts in ascending expert-id order (bit-exact to ds41_lane_layer).
+    auto phase_b = [&](uint32_t tid, uint32_t nt_pool) {
+        const uint32_t r0 = uint32_t(D) * tid / nt_pool, r1 = uint32_t(D) * (tid + 1u) / nt_pool;
+        float obuf[8][128];
+        const void *acts[8];
+        float *outs[8];
+        for (uint32_t m = 0u; m < 8u; ++m) outs[m] = obuf[m];
+        for (uint32_t u = 0u; u < n_uniq; ++u) {
+            const Ds41LaneBatchExpert &be = uniq[u];
+            const Ds41LaneExpert &ex = be.exp;
+            for (uint32_t m = 0u; m < be.tok_count; ++m) acts[m] = hqp + size_t(h_off[u] + m) * hq_b;
+            uint32_t r = r0;
+            while (r < r1) {
+                uint32_t lim_r = r1;
+                if (ex.part) {
+                    const uint32_t c_end = (r / TT_DS41_DIM_CHIP + 1u) * TT_DS41_DIM_CHIP;
+                    lim_r = std::min(lim_r, c_end);
+                }
+                const uint32_t cnt = std::min<uint32_t>(128u, lim_r - r);
+                const uint8_t *p2 = ex.part
+                                        ? (ex.part[r / TT_DS41_DIM_CHIP] + 2u * TT_DS41_INTER_CHIP * row13 + (r % TT_DS41_DIM_CHIP) * row2)
+                                        : (ex.w2 + r * row2);
+                dot_span_nt(isa2, ty2, t2, p2, row2, int(I), acts, int(be.tok_count), outs, int(cnt));
+                for (uint32_t m = 0u; m < be.tok_count; ++m) {
+                    float *yt = ys[be.tok_idx[m]] + r;
+                    for (uint32_t k = 0u; k < cnt; ++k) {
+                        yt[k] = yt[k] + obuf[m][k];
+                    }
+                }
+                r += cnt;
+            }
+        }
+    };
+    pool->run(phase_b);
+}

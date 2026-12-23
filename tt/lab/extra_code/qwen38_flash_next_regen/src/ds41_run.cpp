@@ -15,6 +15,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "ds41_engine.h"
@@ -84,8 +85,8 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
     std::string prompts, out, dump_out;
     uint32_t max_new = 96u, dump_pos = 0xFFFFFFFFu;
     bool prefill = false, profile = false;
-    uint32_t prefill_min = 1u;
-    std::string profile_out;
+    uint32_t prefill_min = 1u, verify_T = 0u, verify_bad = 0u;
+    std::string profile_out, verify_oracle;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
         const bool hv = i + 1 < argc;
@@ -106,6 +107,9 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         else if (a == "--adapt-every" && hv) o.adapt_every = uint32_t(std::stoul(argv[++i]));
         else if (a == "--adapt-swaps" && hv) o.adapt_swaps = uint32_t(std::stoul(argv[++i]));
         else if (a == "--cold-bfp4") o.cold_bfp4 = true;
+        else if (a == "--verify-T" && hv) verify_T = uint32_t(std::stoul(argv[++i]));
+        else if (a == "--verify-oracle" && hv) verify_oracle = argv[++i];
+        else if (a == "--verify-bad" && hv) verify_bad = uint32_t(std::stoul(argv[++i]));
         else if (a == "--device") {}
         else {
             std::fprintf(stderr, "ds41-run: unknown argument %s\n", a.c_str());
@@ -127,6 +131,17 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
             std::vector<int32_t> ids;
             for (const Json &v : j.find("prompt_ids")->items) ids.push_back(int32_t(v.number));
             items.emplace_back(j.find("name")->text, ids);
+        }
+    }
+    std::unordered_map<std::string, std::vector<int32_t>> oracle_ids;
+    if (!verify_oracle.empty()) {
+        std::ifstream f(verify_oracle);
+        for (std::string line; std::getline(f, line);) {
+            if (line.find_first_not_of(" \t\r") == std::string::npos) continue;
+            const Json j = parse_json(line);
+            std::vector<int32_t> ids;
+            for (const Json &v : j.find("ids")->items) ids.push_back(int32_t(v.number));
+            oracle_ids[j.find("name")->text] = std::move(ids);
         }
     }
     ds41host::Engine eng;
@@ -174,19 +189,69 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
                 std::fprintf(stderr, "[ds41-run] dumped position %u (%u layers) to %s\n", p, o.n_layers, dump_out.c_str());
             }
         }
-        for (uint32_t t = 0; t < max_new; ++t) {
+        uint32_t n_ver_wins = 0u, n_ver_acc = 0u, n_ver_off = 0u;
+        if (verify_T > 0u) {
+            const auto oit = oracle_ids.find(name);
+            const std::vector<int32_t> *orac = (oit != oracle_ids.end()) ? &oit->second : nullptr;
             gen.push_back(int32_t(next));
-            hist.push_back(int32_t(next));
-            if (next == eng.eos()) {
-                eos = true;
-                break;
+            if (next == eng.eos()) eos = true;
+            while (!eos && gen.size() < max_new) {
+                const uint32_t p0 = uint32_t(hist.size());
+                const uint32_t rem = max_new - uint32_t(gen.size());
+                const uint32_t T = std::min<uint32_t>(verify_T, std::min<uint32_t>(rem, o.max_ctx - p0));
+                if (T == 0u) break;
+                hist.push_back(int32_t(next));
+                const uint32_t n_draft = T - 1u;
+                const uint32_t n_good = (verify_bad < n_draft) ? (n_draft - verify_bad) : 0u;
+                for (uint32_t d = 0u; d < n_draft; ++d) {
+                    int32_t dt = (int32_t(next) + int32_t(d) + 17) % 100000;
+                    if (orac != nullptr && d < n_good && gen.size() + d < orac->size()) {
+                        dt = (*orac)[gen.size() + d];
+                    }
+                    hist.push_back(dt);
+                }
+                uint32_t out_tok[TT_DS41_MAX_VER] = {};
+                double ms = 0.0;
+                eng.verify_window(hist, p0, T, out_tok, nullptr, true, false, false, false, &ms);
+                uint32_t m = 0u;
+                while (m < n_draft && int32_t(out_tok[m]) == hist[p0 + 1u + m]) ++m;
+                const uint32_t keep = m + 1u;
+                if (keep < T) eng.rollback_window(keep);
+                hist.resize(p0 + keep);
+                ++n_ver_wins;
+                n_ver_off += n_draft;
+                n_ver_acc += m;
+                uint32_t emitted = 0u;
+                for (uint32_t j = 0u; j <= m; ++j) {
+                    const uint32_t tok_e = out_tok[j];
+                    gen.push_back(int32_t(tok_e));
+                    ++emitted;
+                    if (tok_e == eng.eos()) {
+                        eos = true;
+                        break;
+                    }
+                    if (gen.size() >= max_new) break;
+                }
+                next = out_tok[m];
+                ms_sum += ms;
+                lane_sum += eng.last_lane_ms();
+                n_ms += emitted;
             }
-            if (t + 1u == max_new) break;
-            double ms = 0.0;
-            next = eng.step(hist, uint32_t(hist.size() - 1u), true, nullptr, &ms);
-            ms_sum += ms;
-            lane_sum += eng.last_lane_ms();
-            ++n_ms;
+        } else {
+            for (uint32_t t = 0; t < max_new; ++t) {
+                gen.push_back(int32_t(next));
+                hist.push_back(int32_t(next));
+                if (next == eng.eos()) {
+                    eos = true;
+                    break;
+                }
+                if (t + 1u == max_new) break;
+                double ms = 0.0;
+                next = eng.step(hist, uint32_t(hist.size() - 1u), true, nullptr, &ms);
+                ms_sum += ms;
+                lane_sum += eng.last_lane_ms();
+                ++n_ms;
+            }
         }
         std::ostringstream row;
         row << "{\"name\": \"" << name << "\", \"prompt_ids\": [";
@@ -197,8 +262,14 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
             << ", \"lane_ms_per_token\": " << (n_ms ? lane_sum / n_ms : 0.0) << ", \"prefill_s\": " << prefill_s << "}";
         fo << row.str() << "\n";
         fo.flush();
-        std::fprintf(stderr, "[ds41-run] %s: %zu prompt + %zu new tokens, eos %d, %.1f ms a token (lane %.1f)\n", name.c_str(),
-                     prompt.size(), gen.size(), int(eos), n_ms ? ms_sum / n_ms : 0.0, n_ms ? lane_sum / n_ms : 0.0);
+        if (verify_T > 0u) {
+            std::fprintf(stderr, "[ds41-run] %s: %zu prompt + %zu new (verify T=%u, %u wins, acc %u/%u, %.1f ms/win, %.1f ms/tok, lane %.1f)\n",
+                         name.c_str(), prompt.size(), gen.size(), verify_T, n_ver_wins, n_ver_acc, n_ver_off,
+                         n_ver_wins ? ms_sum / n_ver_wins : 0.0, n_ms ? ms_sum / n_ms : 0.0, n_ms ? lane_sum / n_ms : 0.0);
+        } else {
+            std::fprintf(stderr, "[ds41-run] %s: %zu prompt + %zu new tokens, eos %d, %.1f ms a token (lane %.1f)\n", name.c_str(),
+                         prompt.size(), gen.size(), int(eos), n_ms ? ms_sum / n_ms : 0.0, n_ms ? lane_sum / n_ms : 0.0);
+        }
         if (profile) {
             using namespace ds41run_host;
             const auto &pr = eng.profile();

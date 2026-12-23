@@ -25,6 +25,8 @@
 #define TT_DS41_OP_PF_COLD_TEST 0x4Bu                 // IQ strips pulled from a pinned arena, decoded, multiplied (D3-5b-5a)
 #define TT_DS41_OP_FORWARD 0x50u                      // one token through the model (D3-4): arg0 the global desc, arg1 the position
 #define TT_DS41_OP_FORWARD_PF 0x51u                   // a chunk of the prompt through the layers (D3-5b-6): arg0 the global desc, arg1 Ds41PfFwd
+#define TT_DS41_OP_FORWARD_VERIFY 0x52u               // Wave 2-1: T <= 6 tokens verify window: arg0 gdesc, arg1 Ds41VerifyDesc, arg2 flags
+#define TT_DS41_OP_ROLLBACK 0x53u                     // Wave 2-1: restore ring[keep..T-1] & ratio-2 state[keep-1]: arg0 gdesc, arg1 vdesc, arg2 keep
 
 // Helpers' private map (never multicast; leads keep batch_mtp's lead map).
 #define TT_DS41_L1_W_STAGE_ADDR 0x0CD000u             // 320 KB: 2 x 160 KB double-buffered weight staging
@@ -126,6 +128,28 @@ static_assert(TT_DS41_L1_MHC_PSRC_ADDR + 128u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000
 static_assert(TT_DS41_L1_W_STAGE_ADDR + 2u * TT_DS41_W_SLOT_STRIDE == TT_DS41_L1_SCRATCH_ADDR);
 static_assert(TT_DS41_L1_SCRATCH_ADDR + 0x50000u <= TT_DS41_L1_SCRATCH_END);
 static_assert(8192u * 17u <= TT_DS41_W_SLOT_STRIDE && 5120u * 32u <= TT_DS41_W_SLOT_STRIDE);   // wo_b BFP8, router BF16
+
+// Wave 2-1 (ds41_verify.h): multi-row verify window (T <= 6) L1 map — strictly disjoint from decode & root maps.
+// Persistent per-command descriptors inside TT_BM_L1_LAYERS_ADDR (24 KB, all cores; TT_DS41_FWD_DESC_BYTES = 2,816 B):
+#define TT_DS41_L1_VER_VDESC_ADDR (TT_BM_L1_LAYERS_ADDR + 0x1000u)          // 256 B: Ds41VerifyDesc
+#define TT_DS41_L1_VER_ROPE_ADDR (TT_BM_L1_LAYERS_ADDR + 0x1100u)           // 4,608 B: [6][3][64] F32 RoPE
+// Helper private L1 above TT_DS41_L1_MHC_END (0x134000 .. 0x170000 = 240 KB free):
+#define TT_DS41_L1_VER_H_ADDR 0x134000u                                     // 6,144 B: owner h[6][4][64] F32
+#define TT_DS41_L1_VER_PRE_ADDR 0x135800u                                   // 256 B: owner pre[6][4] F32
+#define TT_DS41_L1_VER_X_ADDR 0x135900u                                     // 1,536 B: owner x[6][64] F32
+#define TT_DS41_L1_VER_XN_ADDR 0x135F00u                                    // 1,024 B: owner xn[4 kt][8][16] BF16
+#define TT_DS41_L1_VER_PART_ADDR 0x136300u                                  // 768 B: owner part[6][32] F32
+#define TT_DS41_L1_VER_XH_ADDR 0x137000u                                    // 36,864 B: M5 down [144 kt][8][16] BF16
+#define TT_DS41_L1_VER_END 0x140000u
+// Multicast regions at top of SUB_BUF (0x63000 .. 0x73000 = 64 KB, strictly outside 0x00000 .. 0x60000 work buffers):
+#define TT_DS41_L1_VER_MHC_PARAMS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x63000u)   // 768 B: [6] Ds41MhcParams
+#define TT_DS41_L1_VER_MHC_PSRC_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x63400u)     // 768 B: root mcast source
+#define TT_DS41_L1_VER_PICKS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x64000u)        // 768 B: [6] Ds41MoePicks
+#define TT_DS41_L1_VER_PICKS_SRC_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x64400u)    // 768 B: root mcast source
+#define TT_DS41_L1_VER_UNIQ_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x64800u)         // 1,536 B: unique res slots table
+static_assert(TT_DS41_L1_VER_ROPE_ADDR + 6u * 768u <= TT_BM_L1_LAYERS_ADDR + 0x6000u);
+static_assert(TT_DS41_L1_VER_H_ADDR >= TT_DS41_L1_MHC_END && TT_DS41_L1_VER_END <= TT_DS41_L1_SCRATCH_END);
+static_assert(TT_DS41_L1_VER_UNIQ_ADDR + 1536u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000u);
 
 // D5-0: the profile (docs/tt/deepseek-lab.md "D5-0"). cmd.flags TT_DS41_CMD_PROF on TT_DS41_OP_FORWARD / FORWARD_PF: every core zeroes
 // its profile area at the command's start and the root adds the wall-clock cycles between its stage marks into (layer, stage) bins.

@@ -116,6 +116,58 @@ int main(int argc, char **argv) {
         const double new_ms = ms_since(t0) / records;
         std::printf("  [ds41-lane] types %u/%u, a record of 3 experts: %.3f ms an expert call each (D3-4), %.3f ms pooled (%.2fx)\n", t13,
                     t2, old_ms, new_ms, old_ms / new_ms);
+
+        // Wave 2-1: multi-token batch lane (T = 6 tokens, overlapping experts) bit-identical to T sequential ds41_lane_layer calls
+        constexpr uint32_t kT = 6u;
+        std::vector<std::vector<float>> xs_v(kT, std::vector<float>(D));
+        std::vector<std::vector<float>> y_ref(kT, std::vector<float>(D)), y_got(kT, std::vector<float>(D));
+        const float *xs_p[kT];
+        float *yg_p[kT];
+        for (uint32_t t = 0u; t < kT; ++t) {
+            for (auto &v : xs_v[t]) v = u(rng);
+            for (uint32_t i = 0u; i < D; ++i) y_ref[t][i] = y_got[t][i] = 0.001f * float(int((i + t * 5u) % 19u) - 9);
+            xs_p[t] = xs_v[t].data();
+            yg_p[t] = y_got[t].data();
+        }
+        // Assign overlapping subsets of the kN=4 experts to the 6 tokens (ascending expert order)
+        const uint32_t tok_mask[kN] = {0b111111u, 0b101011u, 0b011100u, 0b110010u};
+        float tok_wt[kT][kN] = {};
+        for (uint32_t t = 0u; t < kT; ++t) {
+            std::vector<Ds41LaneExpert> le_t;
+            std::vector<float> wt_t;
+            for (uint32_t j = 0u; j < kN; ++j) {
+                if ((tok_mask[j] >> t) & 1u) {
+                    tok_wt[t][j] = 0.1f + 0.2f * (u(rng) + 1.0f);
+                    le_t.push_back(Ds41LaneExpert{ex[j].w1.data(), ex[j].w3.data(), ex[j].w2.data(), t13, t2, nullptr});
+                    wt_t.push_back(tok_wt[t][j]);
+                }
+            }
+            ds41_lane_layer(pool, le_t.data(), wt_t.data(), uint32_t(le_t.size()), xs_v[t].data(), lim, y_ref[t].data());
+        }
+        std::vector<Ds41LaneBatchExpert> batch(kN);
+        for (uint32_t j = 0u; j < kN; ++j) {
+            batch[j].exp = Ds41LaneExpert{ex[j].w1.data(), ex[j].w3.data(), ex[j].w2.data(), t13, t2, nullptr};
+            batch[j].tok_count = 0u;
+            for (uint32_t t = 0u; t < kT; ++t) {
+                if ((tok_mask[j] >> t) & 1u) {
+                    const uint32_t k = batch[j].tok_count++;
+                    batch[j].tok_idx[k] = t;
+                    batch[j].tok_wt[k] = tok_wt[t][j];
+                }
+            }
+        }
+        ds41_lane_layer_batch(pool, batch.data(), kN, xs_p, kT, lim, yg_p);
+        uint32_t bdiff = 0u;
+        for (uint32_t t = 0u; t < kT; ++t) {
+            for (uint32_t i = 0u; i < D; ++i) bdiff += std::memcmp(&y_ref[t][i], &y_got[t][i], 4) != 0;
+        }
+        const bool bgood = bdiff == 0u;
+        ok = ok && bgood;
+        t0 = std::chrono::steady_clock::now();
+        for (uint32_t r = 0u; r < records; ++r) ds41_lane_layer_batch(pool, batch.data(), kN, xs_p, kT, lim, yg_p);
+        const double batch_ms = ms_since(t0) / records;
+        std::printf("  [ds41-lane-batch] types %u/%u, T=%u (4 uniq / 16 picks): %s (%u diffs), %.3f ms/window (%.3f ms/tok)\n",
+                    t13, t2, kT, bgood ? "PASS" : "FAIL", bdiff, batch_ms, batch_ms / kT);
     }
     ds41_lane_pool_destroy(pool);
     std::printf("test-ds41-lane: %s\n", ok ? "PASS" : "FAIL");

@@ -151,6 +151,78 @@ class Engine {
         }
     }
 
+    // Wave 2-1: multi-token verify window (T = 1 .. TT_DS41_MAX_VER) starting at p0.
+    // `history` holds tokens 0 .. p0 + T - 1; writes greedy next tokens to `out_tok[0..T-1]` (and optional `out_logit`).
+    void verify_window(const std::vector<int32_t> &history, uint32_t p0, uint32_t T, uint32_t *out_tok, float *out_logit = nullptr,
+                       bool backup = true, bool capture_taps = false, bool save_logits = false, bool bf16_logits = false,
+                       double *ms = nullptr) {
+        if (T == 0u || T > TT_DS41_MAX_VER) throw std::runtime_error("ds41: verify window T out of range [1, 6]");
+        if (p0 + T > opt_.max_ctx) throw std::runtime_error("ds41: verify window past max_ctx");
+        if (!ver_.ok) alloc_verify();
+        write_verify_inputs(history, p0, T, backup, capture_taps, save_logits);
+        const uint32_t flags = TT_DS41_FWD_HEAD | (opt_.lane ? TT_DS41_FWD_LANE : 0u) |
+                               ((save_logits && bf16_logits) ? TT_DS41_FWD_LOGITS_BF16 : 0u);
+        BmStatus st{};
+        const auto t0 = std::chrono::steady_clock::now();
+        run_verify(p0, T, flags, st);
+        if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        for (uint32_t t = 0u; t < T; ++t) {
+            if (out_tok) out_tok[t] = uint32_t(st.top1_tok[t]);
+            if (out_logit) out_logit[t] = st.top1_logit[t];
+        }
+    }
+
+    // Wave 2-1: restore ring slots [keep .. last_T - 1] and ratio-2 compressor state[keep - 1] across all layers (< 30 us).
+    void rollback_window(uint32_t keep) {
+        if (!ver_.ok) throw std::runtime_error("ds41: rollback_window called before verify_window");
+        if (keep >= ver_.last_T) return;
+        ++seq_;
+        while (seq_ == 0u || seq_ == 0xB007B472u || seq_ == TT_BM_OP_STOP) ++seq_;
+        BmCmd cmd{};
+        cmd.seq = seq_;
+        cmd.op = TT_DS41_OP_ROLLBACK;
+        cmd.rows = 1u;
+        cmd.arg0 = gdesc_;
+        cmd.arg1 = ver_.desc;
+        cmd.arg2 = keep;
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            rt_.session().write_root_l1(c, TT_BM_L1_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, sizeof(cmd) - 4u);
+        }
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) rt_.session().write_root_l1_u32(c, TT_BM_L1_CMD_ADDR, cmd.seq);
+        const auto t0 = std::chrono::steady_clock::now();
+        for (;;) {
+            bool done = true;
+            for (size_t c = 0; c < TT_DS41_CHIPS; ++c) done = done && rt_.session().read_root_l1_u32(c, TT_BM_L1_STATUS_ADDR) == cmd.seq;
+            if (done) break;
+            if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 30.0) {
+                throw std::runtime_error("ds41: rollback_window timed out");
+            }
+        }
+    }
+
+    // Read captured DSpark taps ([T][3][5120] F32) from chip 0 DRAM.
+    void read_verify_taps(uint32_t T, std::vector<float> &out) {
+        out.resize(size_t(T) * 3u * TT_DS41_DIM);
+        rt_.session().read_dram(0u, 0u, ver_.tap, out.data(), out.size() * 4u);
+    }
+
+    // Read saved verify logits for token row `t` (`0 <= t < T`, full vocab BF16) across all 4 chips.
+    void read_verify_logits(uint32_t t, bool bf16_logits, std::vector<uint16_t> &out) {
+        out.resize(TT_DS41_VOCAB);
+        if (bf16_logits) {
+            for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+                rt_.session().read_dram(c, 0u, ver_.logits + t * (TT_DS41_VOCAB_CHIP * 2u),
+                                        out.data() + c * TT_DS41_VOCAB_CHIP, TT_DS41_VOCAB_CHIP * 2u);
+            }
+        } else {
+            std::vector<float> f(TT_DS41_VOCAB_CHIP);
+            for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+                rt_.session().read_dram(c, 0u, ver_.logits + t * (TT_DS41_VOCAB_CHIP * 4u), f.data(), f.size() * 4u);
+                for (uint32_t i = 0; i < TT_DS41_VOCAB_CHIP; ++i) out[c * TT_DS41_VOCAB_CHIP + i] = q38_f32_to_bf16(f[i]);
+            }
+        }
+    }
+
     std::vector<float> dumped_state(uint32_t l) {
         std::vector<float> h(size_t(TT_DS41_HC) * TT_DS41_DIM);
         rt_.session().read_dram(0u, 0u, dump_dram_ + l * TT_DS41_HC * TT_DS41_DIM * 4u, h.data(), h.size() * 4u);
@@ -788,7 +860,7 @@ class Engine {
         gd.rope_yarn_dram = 0u;
         gd.embed_in_dram = embed_in_ = rt_.alloc_dram_ch0(D * 4u);
         gd.engram_in_dram = engram_in_ = rt_.alloc_dram_ch0(2u * TT_DS41_ENGRAM_IN * 2u);
-        gd.lane_rec_dram = lane_rec_ = rt_.alloc_dram_ch0(64u + D * 2u);
+        gd.lane_rec_dram = lane_rec_ = rt_.alloc_dram_ch0(512u + (D / 16u) * 256u);
         // Phase 3: pinned device-writable 2 MiB host mailbox on chip 0 (eliminates BAR MMIO polling & 10 KB read_dram per layer)
         if (opt_.lane && !lane_mbox_.pinned) {
             lane_mbox_ = rt_.session().alloc_host_arena(0u, 2u << 20);
@@ -1265,21 +1337,135 @@ class Engine {
         uint32_t hdr[16];
         const bool use_mbox = lane_mbox_.pinned && lane_mbox_.iova != 0u;
         if (use_mbox) {
-            const uint32_t tag = *reinterpret_cast<const volatile uint32_t *>(lane_mbox_.va);
-            if (tag == last_tag_ || (tag >> 6) != (seq & 0x03FFFFFFu)) return;
+            const uint32_t raw = *reinterpret_cast<const volatile uint32_t *>(lane_mbox_.va);
+            const bool is_b = (raw & 0x80000000u) != 0u;
+            const uint32_t t = raw & 0x7FFFFFFFu;
+            if (raw == last_tag_ || (t >> 6) != (seq & (is_b ? 0x01FFFFFFu : 0x03FFFFFFu))) return;
             std::atomic_thread_fence(std::memory_order_acquire);
             std::memcpy(hdr, lane_mbox_.va, 64u);
         } else {
             rt_.session().read_dram(0u, 0u, lane_rec_, hdr, 64u);
-            const uint32_t tag = hdr[0];
-            if (tag == last_tag_ || (tag >> 6) != (seq & 0x03FFFFFFu)) return;
+            const uint32_t raw = hdr[0];
+            const bool is_b = (raw & 0x80000000u) != 0u;
+            const uint32_t t = raw & 0x7FFFFFFFu;
+            if (raw == last_tag_ || (t >> 6) != (seq & (is_b ? 0x01FFFFFFu : 0x03FFFFFFu))) return;
         }
-        const uint32_t tag = hdr[0];
+        const uint32_t raw_tag = hdr[0];
+        const bool is_batch = (raw_tag & 0x80000000u) != 0u;
+        const uint32_t tag = raw_tag & 0x7FFFFFFFu;
         const auto t0 = std::chrono::steady_clock::now();
         const uint32_t layer = hdr[1];
-        if (lane_xb_.size() != TT_DS41_DIM) lane_xb_.resize(TT_DS41_DIM);
-        if (lane_x_.size() != TT_DS41_DIM) lane_x_.resize(TT_DS41_DIM);
-        if (lane_y_.size() != TT_DS41_DIM) lane_y_.resize(TT_DS41_DIM);
+        if (layer >= TT_DS41_LAYERS) throw std::runtime_error("ds41: lane record for layer " + std::to_string(layer));
+        const auto &le = lane_[layer];
+        const size_t row13 = ds41_ggml_row_bytes(le.g->type, int64_t(le.g->shape[0]));
+        const size_t row2 = ds41_ggml_row_bytes(le.d->type, int64_t(le.d->shape[0]));
+
+        if (is_batch) {
+            const uint32_t T = hdr[2];
+            if (T == 0u || T > TT_DS41_MAX_VER) throw std::runtime_error("ds41: batch lane T out of range");
+            uint32_t pks[TT_DS41_MAX_VER * 16u];
+            constexpr size_t kXActB = size_t(TT_DS41_DIM / 16u) * 256u;  // 81,920 B: [320 kt][8][16] BF16
+            if (lane_xb_.size() < kXActB / 2u) lane_xb_.resize(kXActB / 2u);
+            if (lane_x_.size() < size_t(T) * TT_DS41_DIM) lane_x_.resize(size_t(T) * TT_DS41_DIM);
+            if (lane_y_.size() < size_t(T) * TT_DS41_DIM) lane_y_.resize(size_t(T) * TT_DS41_DIM);
+            if (use_mbox) {
+                std::memcpy(pks, lane_mbox_.va + 64u, size_t(T) * 64u);
+                std::memcpy(lane_xb_.data(), lane_mbox_.va + 512u, kXActB);
+            } else {
+                rt_.session().read_dram(0u, 0u, lane_rec_ + 64u, pks, size_t(T) * 64u);
+                rt_.session().read_dram(0u, 0u, lane_rec_ + 512u, lane_xb_.data(), kXActB);
+            }
+            const float *xs[TT_DS41_MAX_VER];
+            float *ys[TT_DS41_MAX_VER];
+            for (uint32_t t = 0u; t < T; ++t) {
+                float *xt = lane_x_.data() + size_t(t) * TT_DS41_DIM;
+                float *yt = lane_y_.data() + size_t(t) * TT_DS41_DIM;
+                xs[t] = xt;
+                ys[t] = yt;
+                for (uint32_t kt = 0u; kt < TT_DS41_DIM / 16u; ++kt) {
+                    const uint16_t *src = lane_xb_.data() + (kt * 8u + t) * 16u;
+                    for (uint32_t d = 0u; d < 16u; ++d) {
+                        xt[kt * 16u + d] = q38_bf16_to_f32(src[d]);
+                        yt[kt * 16u + d] = 0.0f;
+                    }
+                }
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            // Build ascending unique missed experts across all T tokens
+            Ds41LaneBatchExpert uniq[TT_DS41_TOP_K * TT_DS41_MAX_VER];
+            uint32_t uniq_id[TT_DS41_TOP_K * TT_DS41_MAX_VER];
+            uint32_t nu = 0u, n_picks = 0u;
+            for (uint32_t t = 0u; t < T; ++t) {
+                const uint32_t *r = pks + t * 16u;
+                for (uint32_t q = 0u; q < TT_DS41_TOP_K; ++q) {
+                    const uint32_t e = r[1u + q];
+                    if (opt_.adapt_every > 0u && e < TT_DS41_EXPERTS) lfu_[layer][e] += 1.0f;
+                    if (!(slots_[layer][e] & TT_DS41_SLOT_MISS)) continue;
+                    float w = 0.0f;
+                    std::memcpy(&w, &r[7u + q], 4u);
+                    ++n_picks;
+                    uint32_t pos = 0u;
+                    while (pos < nu && uniq_id[pos] < e) ++pos;
+                    if (pos < nu && uniq_id[pos] == e) {
+                        const uint32_t k = uniq[pos].tok_count++;
+                        uniq[pos].tok_idx[k] = t;
+                        uniq[pos].tok_wt[k] = w;
+                    } else {
+                        for (uint32_t j = nu; j > pos; --j) {
+                            uniq[j] = uniq[j - 1u];
+                            uniq_id[j] = uniq_id[j - 1u];
+                        }
+                        uniq_id[pos] = e;
+                        uniq[pos].exp = Ds41LaneExpert{
+                            reinterpret_cast<const uint8_t *>(le.g->data) + size_t(e) * TT_DS41_MOE_INTER * row13,
+                            reinterpret_cast<const uint8_t *>(le.u->data) + size_t(e) * TT_DS41_MOE_INTER * row13,
+                            reinterpret_cast<const uint8_t *>(le.d->data) + size_t(e) * TT_DS41_DIM * row2, le.g->type, le.d->type, nullptr};
+                        uniq[pos].tok_count = 1u;
+                        uniq[pos].tok_idx[0] = t;
+                        uniq[pos].tok_wt[0] = w;
+                        ++nu;
+                    }
+                }
+            }
+            ds41_lane_layer_batch(lane_pool_, uniq, nu, xs, T, clamp_.at(layer), ys);
+            lane_experts_ += n_picks;
+            const auto t2 = std::chrono::steady_clock::now();
+            // Pack chip-major [4 chips][T][1280] F32 and write to each chip's ver_.lane_out + LANE_SEQ in parallel across 4 chips
+            if (ver_lane_tx_.size() < size_t(TT_DS41_CHIPS) * T * TT_DS41_DIM_CHIP) {
+                ver_lane_tx_.resize(size_t(TT_DS41_CHIPS) * T * TT_DS41_DIM_CHIP);
+            }
+            for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+                for (uint32_t t = 0u; t < T; ++t) {
+                    std::memcpy(ver_lane_tx_.data() + (c * T + t) * TT_DS41_DIM_CHIP,
+                                ys[t] + c * TT_DS41_DIM_CHIP, TT_DS41_DIM_CHIP * 4u);
+                }
+            }
+            struct TxCtx {
+                Engine *self;
+                uint32_t T, tag;
+            } txc{this, T, tag};
+            ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t /*nt*/, void *p) {
+                if (tid >= TT_DS41_CHIPS) return;
+                auto &x = *static_cast<TxCtx *>(p);
+                const size_t c = tid;
+                x.self->rt_.session().write_dram(c, 0u, x.self->ver_.lane_out,
+                                                 x.self->ver_lane_tx_.data() + c * x.T * TT_DS41_DIM_CHIP,
+                                                 size_t(x.T) * TT_DS41_DIM_CHIP * 4u);
+                x.self->rt_.session().write_root_l1_u32(c, TT_DS41_L1_LANE_SEQ_ADDR, x.tag);
+            }, &txc);
+            last_tag_ = raw_tag;
+            ++lane_records_;
+            const auto t3 = std::chrono::steady_clock::now();
+            lane_ms_ += std::chrono::duration<double, std::milli>(t3 - t0).count();
+            lane_read_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            lane_compute_ms_ += std::chrono::duration<double, std::milli>(t2 - t1).count();
+            lane_write_ms_ += std::chrono::duration<double, std::milli>(t3 - t2).count();
+            return;
+        }
+
+        if (lane_xb_.size() < TT_DS41_DIM) lane_xb_.resize(TT_DS41_DIM);
+        if (lane_x_.size() < TT_DS41_DIM) lane_x_.resize(TT_DS41_DIM);
+        if (lane_y_.size() < TT_DS41_DIM) lane_y_.resize(TT_DS41_DIM);
         if (use_mbox) {
             std::memcpy(lane_xb_.data(), lane_mbox_.va + 64u, TT_DS41_DIM * 2u);
         } else {
@@ -1290,10 +1476,6 @@ class Engine {
             lane_y_[i] = 0.0f;
         }
         const auto t1 = std::chrono::steady_clock::now();
-        if (layer >= TT_DS41_LAYERS) throw std::runtime_error("ds41: lane record for layer " + std::to_string(layer));
-        const auto &le = lane_[layer];
-        const size_t row13 = ds41_ggml_row_bytes(le.g->type, int64_t(le.g->shape[0]));
-        const size_t row2 = ds41_ggml_row_bytes(le.d->type, int64_t(le.d->shape[0]));
         // D5-2 / Phase 3: the record's missed experts (ascending id) on the warm AVX-512 lock-free pool
         Ds41LaneExpert exs[TT_DS41_TOP_K];
         float wts[TT_DS41_TOP_K];
@@ -1316,13 +1498,161 @@ class Engine {
             rt_.session().write_root_l1(c, TT_DS41_L1_LANE_P3_ADDR, lane_y_.data() + c * TT_DS41_DIM_CHIP, TT_DS41_DIM_CHIP * 4u);
             rt_.session().write_root_l1_u32(c, TT_DS41_L1_LANE_SEQ_ADDR, tag);
         }
-        last_tag_ = tag;
+        last_tag_ = raw_tag;
         ++lane_records_;
         const auto t3 = std::chrono::steady_clock::now();
         lane_ms_ += std::chrono::duration<double, std::milli>(t3 - t0).count();
         lane_read_ms_ += std::chrono::duration<double, std::milli>(t1 - t0).count();
         lane_compute_ms_ += std::chrono::duration<double, std::milli>(t2 - t1).count();
         lane_write_ms_ += std::chrono::duration<double, std::milli>(t3 - t2).count();
+    }
+
+    // Wave 2-1: multi-token verify DRAM scratch (~3.9 MB/chip on ch 0, allocated lazily on first verify_window call).
+    struct VerBufs {
+        uint32_t desc = 0, embed = 0, engram = 0, rope = 0, ring_bak = 0, cmp_snap = 0;
+        uint32_t tap = 0, logits = 0, q_scr = 0, o_scr = 0, cmask = 0, lane_out = 0, ixq_scr = 0;
+        uint32_t last_T = 0;
+        bool ok = false;
+    } ver_;
+
+    void alloc_verify() {
+        constexpr uint32_t V = TT_DS41_MAX_VER;
+        ver_.desc = rt_.alloc_dram_ch0(sizeof(Ds41VerifyDesc));
+        ver_.embed = rt_.alloc_dram_ch0(V * TT_DS41_DIM * 4u);
+        ver_.engram = rt_.alloc_dram_ch0(2u * V * TT_DS41_ENGRAM_IN * 2u);
+        ver_.rope = rt_.alloc_dram_ch0(V * 3u * TT_DS41_ROPE_DIM * 4u);
+        ver_.ring_bak = rt_.alloc_dram_ch0(TT_DS41_LAYERS * V * 1024u);
+        ver_.cmp_snap = rt_.alloc_dram_ch0(TT_DS41_LAYERS * V * TT_DS41_CMP_STATE_BYTES);
+        ver_.tap = rt_.alloc_dram_ch0(V * 3u * TT_DS41_DIM * 4u);
+        ver_.logits = rt_.alloc_dram_ch0(V * TT_DS41_VOCAB_CHIP * 4u);
+        ver_.q_scr = rt_.alloc_dram_ch0(V * TT_DS41_HEADS_CHIP * TT_DS41_HEAD_DIM * 4u);
+        ver_.o_scr = rt_.alloc_dram_ch0(V * TT_DS41_HEADS_CHIP * TT_DS41_HEAD_DIM * 2u);
+        ver_.cmask = rt_.alloc_dram_ch0(V * TT_DS41_CAND_BLOCKS * 4u);
+        ver_.lane_out = rt_.alloc_dram_ch0(V * TT_DS41_DIM_CHIP * 4u);
+        ver_.ixq_scr = rt_.alloc_dram_ch0(V * 16384u);
+        ver_.ok = true;
+    }
+
+    void write_verify_inputs(const std::vector<int32_t> &hist, uint32_t p0, uint32_t T, bool backup, bool capture_taps, bool save_logits) {
+        constexpr uint32_t D = TT_DS41_DIM;
+        const size_t rb = embd_rb_ ? embd_rb_ : (embd_rb_ = ds41_ggml_row_bytes(embd_->type, D));
+        if (ver_emb_buf_.size() < size_t(T) * D) ver_emb_buf_.resize(size_t(T) * D);
+        if (ver_eng_buf_.size() < 2u * size_t(T) * TT_DS41_ENGRAM_IN) ver_eng_buf_.resize(2u * size_t(T) * TT_DS41_ENGRAM_IN);
+        int64_t rows[TT_DS41_MAX_VER][2][TT_DS41_ENGRAM_ROWS];
+        for (uint32_t t = 0u; t < T; ++t) engram_rows(hist, p0 + t, rows[t]);
+        struct VInCtx {
+            const Engine *self;
+            const std::vector<int32_t> *hist;
+            uint32_t p0, T;
+            size_t rb;
+            const int64_t (*rows)[2][TT_DS41_ENGRAM_ROWS];
+            float *emb;
+            uint16_t *eng;
+        } ctx{this, &hist, p0, T, rb, rows, ver_emb_buf_.data(), ver_eng_buf_.data()};
+        ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t nt, void *p) {
+            const auto &c = *static_cast<const VInCtx *>(p);
+            const uint32_t total_jobs = c.T + c.T * 2u * TT_DS41_ENGRAM_ROWS;
+            const uint32_t j0 = total_jobs * tid / nt, j1 = total_jobs * (tid + 1u) / nt;
+            float row[TT_DS41_ENGRAM_DIM];
+            for (uint32_t j = j0; j < j1; ++j) {
+                if (j < c.T) {
+                    const uint32_t tok = uint32_t(c.hist->at(c.p0 + j));
+                    ds41_dequant(c.self->embd_->type, c.self->embd_->data + size_t(tok) * c.rb, c.emb + size_t(j) * TT_DS41_DIM,
+                                 TT_DS41_DIM);
+                } else {
+                    const uint32_t idx = j - c.T;
+                    const uint32_t t = idx / (2u * TT_DS41_ENGRAM_ROWS);
+                    const uint32_t rem = idx % (2u * TT_DS41_ENGRAM_ROWS);
+                    const uint32_t L = rem / TT_DS41_ENGRAM_ROWS, r = rem % TT_DS41_ENGRAM_ROWS;
+                    ds41_dequant(c.self->etab_[L]->type, c.self->etab_[L]->data + size_t(c.rows[t][L][r]) * c.self->etab_rb_[L], row,
+                                 TT_DS41_ENGRAM_DIM);
+                    uint16_t *dst = c.eng + (size_t(L) * c.T + t) * TT_DS41_ENGRAM_IN + r * TT_DS41_ENGRAM_DIM;
+                    for (uint32_t d = 0u; d < TT_DS41_ENGRAM_DIM; ++d) dst[d] = q38_f32_to_bf16(row[d]);
+                }
+            }
+        }, &ctx);
+        float rope_all[TT_DS41_MAX_VER * 3u * TT_DS41_ROPE_DIM];
+        for (uint32_t t = 0u; t < T; ++t) {
+            const uint32_t pos = p0 + t;
+            float *rp = rope_all + t * 3u * TT_DS41_ROPE_DIM;
+            fill_rope_row(pos, false, rp);
+            fill_rope_row(pos, true, rp + TT_DS41_ROPE_DIM);
+            fill_rope_row(pos > 0u ? pos - 1u : 0u, true, rp + 2u * TT_DS41_ROPE_DIM);
+        }
+        Ds41VerifyDesc vd{};
+        vd.p0 = p0;
+        vd.T = T;
+        vd.ver_flags = (backup ? TT_DS41_VER_BACKUP : 0u) | (capture_taps ? TT_DS41_VER_TAPS : 0u) |
+                       (save_logits ? TT_DS41_VER_SAVE_LOGITS : 0u);
+        vd.n_layers = n_layers();
+        vd.embed_dram = ver_.embed;
+        vd.engram_dram = ver_.engram;
+        vd.rope_dram = ver_.rope;
+        vd.ring_bak_dram = ver_.ring_bak;
+        vd.cmp_snap_dram = ver_.cmp_snap;
+        vd.tap_dram = ver_.tap;
+        vd.logits_dram = ver_.logits;
+        vd.q_scr_dram = ver_.q_scr;
+        vd.o_scr_dram = ver_.o_scr;
+        vd.cmask_ver_dram = ver_.cmask;
+        vd.lane_out_dram = ver_.lane_out;
+        vd.ixq_scr_dram = ver_.ixq_scr;
+        ver_.last_T = T;
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            rt_.session().write_dram(c, 0u, ver_.embed, ver_emb_buf_.data(), size_t(T) * D * 4u);
+            rt_.session().write_dram(c, 0u, ver_.engram, ver_eng_buf_.data(), 2u * size_t(T) * TT_DS41_ENGRAM_IN * 2u);
+            rt_.session().write_dram(c, 0u, ver_.rope, rope_all, size_t(T) * 3u * TT_DS41_ROPE_DIM * 4u);
+            rt_.session().write_dram(c, 0u, ver_.desc, &vd, sizeof(vd));
+        }
+    }
+
+    void run_verify(uint32_t p0, uint32_t T, uint32_t flags, BmStatus &st0) {
+        ++seq_;
+        while (seq_ == 0u || seq_ == 0xB007B472u || seq_ == TT_BM_OP_STOP) ++seq_;
+        BmCmd cmd{};
+        cmd.seq = seq_;
+        cmd.op = TT_DS41_OP_FORWARD_VERIFY;
+        cmd.rows = T;
+        cmd.arg0 = gdesc_;
+        cmd.arg1 = ver_.desc;
+        cmd.arg2 = flags;
+        cmd.flags = prof_on_ ? TT_DS41_CMD_PROF : 0u;
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            rt_.session().write_root_l1(c, TT_BM_L1_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, sizeof(cmd) - 4u);
+        }
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) rt_.session().write_root_l1_u32(c, TT_BM_L1_CMD_ADDR, cmd.seq);
+        lane_ms_ = 0.0;
+        lane_records_ = 0u;
+        lane_experts_ = 0u;
+        lane_read_ms_ = lane_compute_ms_ = lane_write_ms_ = 0.0;
+        const auto t0 = std::chrono::steady_clock::now();
+        uint32_t poll_i = 0u;
+        const bool fast_mbox = (flags & TT_DS41_FWD_LANE) != 0u && lane_mbox_.pinned && lane_mbox_.iova != 0u;
+        for (;;) {
+            if (flags & TT_DS41_FWD_LANE) serve_lane(cmd.seq);
+            if (!fast_mbox || (++poll_i & 127u) == 0u) {
+                if (rt_.session().read_root_l1_u32(0u, TT_BM_L1_STATUS_ADDR) == cmd.seq) {
+                    bool done = true;
+                    for (size_t c = 1; c < TT_DS41_CHIPS; ++c) done = done && rt_.session().read_root_l1_u32(c, TT_BM_L1_STATUS_ADDR) == cmd.seq;
+                    if (done) break;
+                }
+                if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 120.0) {
+                    throw std::runtime_error("ds41: verify timed out at position " + std::to_string(p0));
+                }
+            }
+        }
+        const double fwd_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        rt_.session().read_root_l1(0u, TT_BM_L1_STATUS_ADDR, &st0, sizeof(st0));
+        if (prof_on_) {
+            ProfAcc &a = prof_.dec[Profile::bucket(p0)];
+            prof_collect(a, fwd_ms, false);
+            a.lane_records += lane_records_;
+            a.lane_experts += lane_experts_;
+            a.lane_ms += lane_ms_;
+            a.lane_read_ms += lane_read_ms_;
+            a.lane_compute_ms += lane_compute_ms_;
+            a.lane_write_ms += lane_write_ms_;
+        }
     }
 
     struct LaneTensors {
@@ -1364,8 +1694,8 @@ class Engine {
     Profile prof_;
     Ds41LanePool *lane_pool_ = nullptr;
     PinnedHostArena lane_mbox_{};
-    std::vector<float> emb_buf_, lane_x_, lane_y_;
-    std::vector<uint16_t> eng_buf_, lane_xb_;
+    std::vector<float> emb_buf_, lane_x_, lane_y_, ver_emb_buf_, ver_lane_tx_;
+    std::vector<uint16_t> eng_buf_, lane_xb_, ver_eng_buf_;
     std::vector<PinnedHostArena> arenas_;
     uint64_t cold_slot_stride_ = 0ull;
     std::vector<std::vector<ColdEnt>> layer_ents_;

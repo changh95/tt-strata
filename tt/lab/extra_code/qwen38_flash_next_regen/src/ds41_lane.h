@@ -39,5 +39,18 @@ void ds41_lane_pool_run(Ds41LanePool *pool, void (*fn)(uint32_t t, uint32_t nt, 
 // parallel phase, the w2 rows (each summing its n terms in order) a second.
 void ds41_lane_layer(Ds41LanePool *pool, const Ds41LaneExpert *e, const float *wt, uint32_t n, const float *x, float lim, float *y);
 
+// Wave 2-1 (DSpark verify & D4b batching): multi-token batched CPU lane for T <= 8 tokens.
+// `uniq[0..n_uniq-1]` are the unique missed experts across tokens 0..T-1 in ascending expert-id order; each entry lists the
+// `tok_count` tokens (1..8) that picked it. Calls AVX-512 iq512x_rows(..., nt = tok_count) once per unique expert so shared
+// experts decode weights once while staying bit-for-bit identical to calling ds41_lane_layer() per token.
+struct Ds41LaneBatchExpert {
+    Ds41LaneExpert exp;
+    uint32_t tok_count;
+    uint32_t tok_idx[8];
+    float tok_wt[8];
+};
+void ds41_lane_layer_batch(Ds41LanePool *pool, const Ds41LaneBatchExpert *uniq, uint32_t n_uniq,
+                           const float *const *xs, uint32_t T, float lim, float *const *ys);
+
 // D3-5b-5: the device's IQ codebooks (23,680 B, ds41_iqdec.h's layout), from ggml's tables (ds41_iqtab.cpp).
 void ds41_iq_tables_blob(uint8_t *out);

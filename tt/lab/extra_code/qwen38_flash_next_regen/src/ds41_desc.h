@@ -104,3 +104,30 @@ struct Ds41LayerDesc {                 // 64 B
 static_assert(sizeof(Ds41LayerDesc) == 64u);
 #define TT_DS41_FWD_DESC_BYTES (256u + TT_DS41_LAYERS * 64u)
 static_assert(TT_DS41_FWD_DESC_BYTES <= 0x6000u);                     // the L1 layer-descriptor region (24 KB)
+
+// Wave 2-1 (DSpark verify & D4b multi-user): multi-token verify window descriptor (256 B on DRAM ch 0).
+#define TT_DS41_MAX_VER 6u
+#define TT_DS41_VER_TAPS 1u            // capture hc_mean(h) entering layers 37, 38, 39 -> tap_dram ([T][3][5120] F32)
+#define TT_DS41_VER_SAVE_LOGITS 2u     // write chip's logits [T][32320] F32 (or BF16 if LOGITS_BF16) -> logits_dram
+#define TT_DS41_VER_BACKUP 4u          // save overwritten ring slots -> ring_bak_dram & ratio-2 state -> cmp_snap_dram
+
+struct Ds41VerifyDesc {                // 256 B
+    uint32_t p0;                       // first token's position
+    uint32_t T;                        // verify window length (1 .. TT_DS41_MAX_VER)
+    uint32_t ver_flags;                // TT_DS41_VER_*
+    uint32_t n_layers;                 // <= TT_DS41_LAYERS (0: use g.n_layers)
+    uint32_t embed_dram;               // [T][5120] F32, ch 0
+    uint32_t engram_dram;              // [2][T][6144] BF16, ch 0
+    uint32_t rope_dram;                // [T][3][64] F32: plain(p0+t), yarn(p0+t), yarn(max(p0+t-1,0)), ch 0
+    uint32_t ring_bak_dram;            // [40][TT_DS41_MAX_VER] x 1024 B BF16, ch 0 (old ring rows before step 2)
+    uint32_t cmp_snap_dram;            // [40][TT_DS41_MAX_VER] x 8192 B F32, ch 0 (ratio-2 state after token t)
+    uint32_t tap_dram;                 // [TT_DS41_MAX_VER][3][5120] F32, ch 0 (hc_mean entering layers 37, 38, 39)
+    uint32_t logits_dram;              // [TT_DS41_MAX_VER][32320] F32 (or BF16), ch 0
+    uint32_t q_scr_dram;               // [TT_DS41_MAX_VER][16][512] F32, ch 0
+    uint32_t o_scr_dram;               // [TT_DS41_MAX_VER][2][4096] BF16, ch 0
+    uint32_t cmask_ver_dram;           // [TT_DS41_MAX_VER][2048] u32, ch 0 (per-token candidate blocks from layer 20)
+    uint32_t lane_out_dram;            // [TT_DS41_MAX_VER][1280] F32, ch 0 (host writes batched CPU lane output here)
+    uint32_t ixq_scr_dram;             // [TT_DS41_MAX_VER][4][1024] F32 (16 KB/tok), ch 0 (gathered indexer Q)
+    uint32_t pad[48];
+};
+static_assert(sizeof(Ds41VerifyDesc) == 256u);
