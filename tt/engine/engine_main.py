@@ -126,7 +126,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help="Q-D D4a: DeepSeek-V4.1-Flash (a --lab-model holding ds41-bfp4e-bfp8d.ttq): the 2.00 pack's directory (its "
                           "shards and the Engram GGUF), which the CPU lane and the cold-expert arena read")
     lab.add_argument("--lab-prefill-min", type=int, default=None, metavar="N",
-                     help="Q-D D4a, DeepSeek: prompts with at least N positions before the last take the prefill (default 192); "
+                     help="Q-D D4a, DeepSeek: prompts with at least N positions before the last take the prefill (default 224); "
                           "-1 = always decode, and no cold-expert arena is pinned")
     lab.add_argument("--lab-dspark", default=None, metavar="GGUF",
                      help="Q-D D5-v2 Wave 2-2, DeepSeek: optional DSpark speculative drafter GGUF (dspark-*.gguf)")

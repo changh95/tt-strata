@@ -21,7 +21,7 @@ const uint8_t kDs41Brisc[] = {
 };
 
 constexpr const char *kWeightsFile = "ds41-bfp4e-bfp8d.ttq";
-constexpr uint32_t kDefaultPrefillMin = 192u;                       // docs/tt/deepseek-lab.md D4a-0; measured in D4a-2
+constexpr uint32_t kDefaultPrefillMin = 224u;                       // measured break-even T=6 verify vs prefill_chunk (queue377)
 constexpr uint32_t kMinContext = 4096u, kMaxContext = 1048576u;     // Phase 2B: full native 1M context
 
 inline bool present(const char *model_dir) {

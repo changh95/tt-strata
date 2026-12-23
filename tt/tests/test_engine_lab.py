@@ -952,7 +952,7 @@ def test_a_deepseek_weights_directory_opens_deepseek_with_its_vocabulary_and_end
     b = L.LabBackend(ns_for(fake_lib, d, lab_mtp=None, context=32768, lab_pack=str(pack)))
     info = b.start(lambda m: None)
     assert b.ds41 and b.mtp_k == 0 and b.vocab == 129280 and b.eos_ids == (1,)
-    assert info["lab_model"] == "deepseek-v4.1-flash" and info["decode"] == "ds41" and info["lab_prefill_min"] == "192"
+    assert info["lab_model"] == "deepseek-v4.1-flash" and info["decode"] == "ds41" and info["lab_prefill_min"] == "224"
     assert info["users"] == "1" and info["prefix_cache"] == "off" and info["lab_decode_image"] == "ds41_bm"
     clean_env.setenv("FAKE_LAB_EOS_AFTER", "3")
     b.close()

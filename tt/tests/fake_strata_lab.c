@@ -235,7 +235,7 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     e->info.eos_ids[0] = ds41 ? 1 : EOS;
     e->info.eos_ids[1] = ds41 ? 0 : 248044;
     e->info.max_users = e->info.users;
-    e->info.prefill_min = ds41 ? (o->prefill_min ? o->prefill_min : 192u) : 0u;
+    e->info.prefill_min = ds41 ? (o->prefill_min ? o->prefill_min : 224u) : 0u;
     if (ds41) {
         snprintf(e->info.decode_image, sizeof e->info.decode_image, "ds41_bm");
         if (o->struct_size >= offsetof(strata_lab_opts, dspark_block) + sizeof(uint32_t) && o->dspark_path && *o->dspark_path)

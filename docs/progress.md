@@ -1530,3 +1530,15 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
       14.4 tok/s), `drafts_accepted = 1,060 / 1,441 (73.6%)`, graceful `SIGTERM` (`server_rc=0`, `chips_free_s=0.0 s`).
   - Evidence: `<data>/probes/p1/ql/d13a`. Next: **#4 (`D4b` multi-user batching, `R = 4`)** (or DeepSeek-V4.1-Flash-1214 once its
     GGUF pack is downloaded).
+- **Short-Prompt TTFT Optimization & Measured `prefill_min` PASS (queue377, build `qld13b-b67d4f702`, commit `b67d4f702`):**
+  - Replaced `T=1` short-prompt loop in `ds41_serve.h::prefill()` with `T=6` batched `verify_window(..., backup=false, head=false)`
+    (no firmware change; `brisc_ds41_bm.bin` byte-identical).
+  - Measured threshold sweep (`ds41_threshold.py`, static, 1,350 MHz, peak 66.2 C, 0 AER/IOMMU): `doc64` **4.74 s** (`T=6`) vs
+    12.13 s (first-call `prefill_chunk`), `doc128` **5.04 s (25.4 tok/s)** vs 6.68 s (`T=6` 1.33x), `doc256` 8.91 s vs **7.38 s
+    (34.7 tok/s)** (`prefill_chunk` wins), `doc384` **8.68 s (44.3 tok/s)**, `doc512` **10.35 s (49.5 tok/s)**, `doc768` **13.58 s
+    (56.5 tok/s)**, `doc1024` **16.51 s (62.0 tok/s)** -> exact break-even **256 tokens (`kDefaultPrefillMin = 224`)**.
+  - Unmodified Strata 0.2.13 HTTP Server E2E (`serve_gsm10`, 1,350 MHz, peak 64.3 C, 0 AER/IOMMU): **GSM8K-10 10 / 10**,
+    SSE streaming **PASS**, sampled logits **PASS**, `prompt_ms` sum **46.69 s -> 30.28 s (1.54x faster TTFT)**, end-to-end
+    HTTP wall-clock **14.4 -> 16.8 tok/s** (peak `gsm8k-008` **21.2 tok/s**, `gsm8k-009` **20.5 tok/s**), decode **24.7 tok/s**,
+    `drafts_accepted = 1,073 / 1,496 (71.7%)`, `server_rc=0`, `chips_free_s=0.0 s`.
+  - Evidence: `<data>/probes/p1/ql/d13b`. Next: **#4 (`D4b` multi-user batching, `R = 4`)** (plan mode).

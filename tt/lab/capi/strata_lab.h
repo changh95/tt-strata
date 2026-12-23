@@ -89,7 +89,7 @@ typedef struct strata_lab_opts {
     // tt-strata Q-D D4a (API version 4): DeepSeek-V4.1-Flash, chosen when model_dir holds ds41-bfp4e-bfp8d.ttq. Then context is
     // 4,096 .. 131,072, users 1, and mtp_k, the formats, the expert tier and the prefix fields must be 0.
     const char *pack_dir;       // the 2.00 pack's directory (its shards and the Engram GGUF): the CPU lane's and the cold codes
-    uint32_t prefill_min;       // prompts with at least this many positions before the last take the prefill (0 = 192;
+    uint32_t prefill_min;       // prompts with at least this many positions before the last take the prefill (0 = 224;
                                 // STRATA_LAB_PREFILL_NEVER = always decode, and no cold-expert arena is pinned)
     // tt-strata Q-D D5-v2 Wave 2-2: optional DSpark speculative drafter for DeepSeek-V4.1-Flash (struct_size-gated).
     const char *dspark_path;    // NULL or "" = off; path to dspark-*.gguf
