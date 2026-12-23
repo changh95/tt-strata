@@ -2054,73 +2054,7 @@ class Engine {
             bd.lim_sh = 10.0f;
         }
 
-        // 4: Pinned host RAM arena per chip: 3 x 128 BFP4 experts (AVX-512 packed) + markov_w1 (66.2 MB)
-        const uint64_t exp_stride = 72ull * sbGu + 80ull * sbDn;
-        const uint64_t blk_bytes = uint64_t(TT_DS41_DSPARK_EXPERTS) * exp_stride;
-        const uint64_t mk_w1_off = uint64_t(TT_DS41_DSPARK_BLOCKS) * blk_bytes;
-        const uint64_t mk_w1_bytes = uint64_t(TT_DS41_VOCAB) * TT_DS41_DSPARK_RANK * 2ull;
-        constexpr uint64_t kAlign2M = 2ull << 20;
-        const size_t arena_bytes = size_t((mk_w1_off + mk_w1_bytes + kAlign2M - 1ull) & ~(kAlign2M - 1ull));
-        dspark_arenas_.resize(NC);
-        for (size_t c = 0; c < NC; ++c) {
-            dspark_arenas_[c] = rt_.session().alloc_host_arena(c, arena_bytes, size_t(NC - c) * arena_bytes);
-        }
-        // Pack all 384 MXFP4 experts across 14 threads using AVX-512 pack_bfp4_strip
-        const GgufTensor *eg[3], *eu[3], *ed[3];
-        size_t er13[3], er2[3];
-        for (uint32_t b = 0u; b < TT_DS41_DSPARK_BLOCKS; ++b) {
-            const std::string p = "blk." + std::to_string(b) + ".";
-            eg[b] = &req(p + "ffn_gate_exps.weight");
-            eu[b] = &req(p + "ffn_up_exps.weight");
-            ed[b] = &req(p + "ffn_down_exps.weight");
-            er13[b] = ds41_ggml_row_bytes(eg[b]->type, D);
-            er2[b] = ds41_ggml_row_bytes(ed[b]->type, I);
-        }
-        std::atomic<uint32_t> next_job{0u};
-        struct ExpCtx {
-            const GgufTensor *const *eg, *const *eu, *const *ed;
-            const size_t *er13, *er2;
-            uint32_t sb_gu, sb_dn;
-            uint64_t exp_stride, blk_bytes;
-            PinnedHostArena *arenas;
-            std::atomic<uint32_t> *next;
-        } ectx{eg, eu, ed, er13, er2, sbGu, sbDn, exp_stride, blk_bytes, dspark_arenas_.data(), &next_job};
-        ds41_lane_pool_run(lane_pool_, [](uint32_t /*tid*/, uint32_t /*nt*/, void *p) {
-            const auto &x = *static_cast<const ExpCtx *>(p);
-            std::vector<float> rows16(16u * TT_DS41_DIM);
-            constexpr uint32_t kTotal = TT_DS41_DSPARK_BLOCKS * TT_DS41_DSPARK_EXPERTS;
-            for (uint32_t job; (job = x.next->fetch_add(1u, std::memory_order_relaxed)) < kTotal;) {
-                const uint32_t b = job / TT_DS41_DSPARK_EXPERTS, e = job % TT_DS41_DSPARK_EXPERTS;
-                const uint8_t *gb = reinterpret_cast<const uint8_t *>(x.eg[b]->data) + size_t(e) * TT_DS41_MOE_INTER * x.er13[b];
-                const uint8_t *ub = reinterpret_cast<const uint8_t *>(x.eu[b]->data) + size_t(e) * TT_DS41_MOE_INTER * x.er13[b];
-                const uint8_t *db = reinterpret_cast<const uint8_t *>(x.ed[b]->data) + size_t(e) * TT_DS41_DIM * x.er2[b];
-                for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
-                    uint8_t *va = x.arenas[c].va + uint64_t(b) * x.blk_bytes + uint64_t(e) * x.exp_stride;
-                    for (uint32_t s = 0u; s < 36u; ++s) {
-                        const size_t r0 = c * TT_DS41_INTER_CHIP + s * 16u;
-                        for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(x.eg[b]->type, gb + (r0 + r) * x.er13[b], rows16.data() + r * TT_DS41_DIM, TT_DS41_DIM);
-                        pack_bfp4_strip(rows16.data(), TT_DS41_DIM, va + size_t(s) * x.sb_gu);
-                        for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(x.eu[b]->type, ub + (r0 + r) * x.er13[b], rows16.data() + r * TT_DS41_DIM, TT_DS41_DIM);
-                        pack_bfp4_strip(rows16.data(), TT_DS41_DIM, va + size_t(36u + s) * x.sb_gu);
-                    }
-                    uint8_t *v2 = va + 72ull * x.sb_gu;
-                    for (uint32_t s = 0u; s < 80u; ++s) {
-                        const size_t r0 = c * TT_DS41_DIM_CHIP + s * 16u;
-                        for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(x.ed[b]->type, db + (r0 + r) * x.er2[b], rows16.data() + r * TT_DS41_MOE_INTER, TT_DS41_MOE_INTER);
-                        pack_bfp4_strip(rows16.data(), TT_DS41_MOE_INTER, v2 + size_t(s) * x.sb_dn);
-                    }
-                }
-            }
-        }, &ectx);
-        // Copy markov_w1 (BF16 [129280][256]) into each chip's pinned arena and pin read-only
-        const GgufTensor &mw1 = req("markov_w1.weight");
-        if (mw1.type != 30u) throw std::runtime_error("ds41-dspark: markov_w1 must be BF16");
-        for (size_t c = 0; c < NC; ++c) {
-            std::memcpy(dspark_arenas_[c].va + mk_w1_off, mw1.data, size_t(mk_w1_bytes));
-            rt_.session().pin_host_arena_ro(dspark_arenas_[c], false);
-        }
-
-        // 5: Scratch DRAM buffers and per-chip Ds41DsparkDesc
+        // 4: Scratch DRAM buffers first so free GDDR6 budget is exact
         constexpr uint32_t kMaxT = TT_DS41_DSPARK_MAX_T;
         constexpr uint32_t kStripsPerCh = ((TT_DS41_VOCAB_CHIP / 16u) + 7u) / 8u;
         dspark_.desc = rt_.alloc_dram_ch0(sizeof(Ds41DsparkDesc));
@@ -2140,6 +2074,142 @@ class Engine {
         dd.hc_iters = d_hc_iters;
         dd.eps = d_eps;
         dd.hc_eps = d_hc_eps;
+
+        // 5: Hybrid GDDR6 + pinned host RAM for the 3 x 128 MXFP4 DSpark experts (AVX-512 BFP4 packed) + markov_w1
+        const uint32_t used_mb = rt_.dram_used_mb();
+        const uint32_t future_mb = ((opt_.cold_arena && !pf_.ok) ? 680u : 0u) + (!ver_.ok ? 16u : 0u);
+        constexpr uint32_t kCeilMb = 32448u;
+        const uint32_t avail_mb = (kCeilMb > used_mb + future_mb) ? (kCeilMb - used_mb - future_mb) : 0u;
+        const uint32_t n_dram_exp = std::min<uint32_t>(TT_DS41_DSPARK_EXPERTS, uint32_t(double(avail_mb) / (3.0 * 4.7461)));
+        const uint32_t n_host_exp = TT_DS41_DSPARK_EXPERTS - n_dram_exp;
+        const uint64_t exp_stride = 72ull * sbGu + 80ull * sbDn;
+        const uint64_t host_blk_bytes = uint64_t(n_host_exp) * exp_stride;
+        const uint64_t mk_w1_off = uint64_t(TT_DS41_DSPARK_BLOCKS) * host_blk_bytes;
+        const uint64_t mk_w1_bytes = uint64_t(TT_DS41_VOCAB) * TT_DS41_DSPARK_RANK * 2ull;
+        constexpr uint64_t kAlign2M = 2ull << 20;
+        const size_t arena_bytes = size_t((mk_w1_off + mk_w1_bytes + kAlign2M - 1ull) & ~(kAlign2M - 1ull));
+        dspark_arenas_.resize(NC);
+        for (size_t c = 0; c < NC; ++c) {
+            dspark_arenas_[c] = rt_.session().alloc_host_arena(c, arena_bytes, size_t(NC - c) * arena_bytes);
+        }
+        const GgufTensor *eg[3], *eu[3], *ed[3];
+        size_t er13[3], er2[3];
+        for (uint32_t b = 0u; b < TT_DS41_DSPARK_BLOCKS; ++b) {
+            const std::string p = "blk." + std::to_string(b) + ".";
+            eg[b] = &req(p + "ffn_gate_exps.weight");
+            eu[b] = &req(p + "ffn_up_exps.weight");
+            ed[b] = &req(p + "ffn_down_exps.weight");
+            er13[b] = ds41_ggml_row_bytes(eg[b]->type, D);
+            er2[b] = ds41_ggml_row_bytes(ed[b]->type, I);
+            dd.blk[b].n_dram_exp = n_dram_exp;
+            if (n_dram_exp > 0u) {
+                dd.blk[b].exp_dram_gu = rt_.alloc_dram_all_ch(n_dram_exp * 9u * sbGu);
+                dd.blk[b].exp_dram_dn = rt_.alloc_dram_all_ch(n_dram_exp * 10u * sbDn);
+            }
+        }
+        // Pack and upload GDDR6-resident DSpark experts one block at a time (14-thread AVX-512 pack + 4-chip parallel BAR4 WC write)
+        if (n_dram_exp > 0u) {
+            std::vector<uint8_t> bg(size_t(NC) * 8u * size_t(n_dram_exp) * 9u * sbGu, 0u);
+            std::vector<uint8_t> bd(size_t(NC) * 8u * size_t(n_dram_exp) * 10u * sbDn, 0u);
+            for (uint32_t b = 0u; b < TT_DS41_DSPARK_BLOCKS; ++b) {
+                std::atomic<uint32_t> next_e{0u};
+                struct DramExpCtx {
+                    const GgufTensor *eg, *eu, *ed;
+                    size_t r13, r2;
+                    uint32_t n_exp, sb_gu, sb_dn;
+                    uint8_t *bg, *bd;
+                    std::atomic<uint32_t> *next;
+                } dctx{eg[b], eu[b], ed[b], er13[b], er2[b], n_dram_exp, sbGu, sbDn, bg.data(), bd.data(), &next_e};
+                ds41_lane_pool_run(lane_pool_, [](uint32_t /*tid*/, uint32_t /*nt*/, void *p) {
+                    const auto &x = *static_cast<const DramExpCtx *>(p);
+                    std::vector<float> rows16(16u * TT_DS41_DIM);
+                    for (uint32_t e; (e = x.next->fetch_add(1u, std::memory_order_relaxed)) < x.n_exp;) {
+                        const uint8_t *gb = reinterpret_cast<const uint8_t *>(x.eg->data) + size_t(e) * TT_DS41_MOE_INTER * x.r13;
+                        const uint8_t *ub = reinterpret_cast<const uint8_t *>(x.eu->data) + size_t(e) * TT_DS41_MOE_INTER * x.r13;
+                        const uint8_t *db = reinterpret_cast<const uint8_t *>(x.ed->data) + size_t(e) * TT_DS41_DIM * x.r2;
+                        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+                            for (uint32_t s = 0u; s < 36u; ++s) {
+                                const size_t r0 = c * TT_DS41_INTER_CHIP + s * 16u;
+                                for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(x.eg->type, gb + (r0 + r) * x.r13, rows16.data() + r * TT_DS41_DIM, TT_DS41_DIM);
+                                pack_bfp4_strip(rows16.data(), TT_DS41_DIM,
+                                                x.bg + (((c * 8u + (s & 7u)) * x.n_exp + e) * 9u + (s >> 3)) * x.sb_gu);
+                                const uint32_t su = 36u + s;
+                                for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(x.eu->type, ub + (r0 + r) * x.r13, rows16.data() + r * TT_DS41_DIM, TT_DS41_DIM);
+                                pack_bfp4_strip(rows16.data(), TT_DS41_DIM,
+                                                x.bg + (((c * 8u + (su & 7u)) * x.n_exp + e) * 9u + (su >> 3)) * x.sb_gu);
+                            }
+                            for (uint32_t s = 0u; s < 80u; ++s) {
+                                const size_t r0 = c * TT_DS41_DIM_CHIP + s * 16u;
+                                for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(x.ed->type, db + (r0 + r) * x.r2, rows16.data() + r * TT_DS41_MOE_INTER, TT_DS41_MOE_INTER);
+                                pack_bfp4_strip(rows16.data(), TT_DS41_MOE_INTER,
+                                                x.bd + (((c * 8u + (s & 7u)) * x.n_exp + e) * 10u + (s >> 3)) * x.sb_dn);
+                            }
+                        }
+                    }
+                }, &dctx);
+                struct WrCtx {
+                    Engine *self;
+                    uint32_t dGu, dDn, n_exp, sb_gu, sb_dn;
+                    const uint8_t *bg, *bd;
+                } wctx{this, dd.blk[b].exp_dram_gu, dd.blk[b].exp_dram_dn, n_dram_exp, sbGu, sbDn, bg.data(), bd.data()};
+                ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t /*nt*/, void *p) {
+                    if (tid >= TT_DS41_CHIPS) return;
+                    auto &w = *static_cast<WrCtx *>(p);
+                    const size_t c = tid;
+                    const size_t ch_gu = size_t(w.n_exp) * 9u * w.sb_gu, ch_dn = size_t(w.n_exp) * 10u * w.sb_dn;
+                    for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                        w.self->rt_.session().write_dram(c, ch, w.dGu, w.bg + (c * 8u + ch) * ch_gu, ch_gu);
+                        w.self->rt_.session().write_dram(c, ch, w.dDn, w.bd + (c * 8u + ch) * ch_dn, ch_dn);
+                    }
+                }, &wctx);
+            }
+        }
+        // Pack overflow experts [n_dram_exp..127] into pinned host RAM arenas
+        if (n_host_exp > 0u) {
+            std::atomic<uint32_t> next_job{0u};
+            struct ExpCtx {
+                const GgufTensor *const *eg, *const *eu, *const *ed;
+                const size_t *er13, *er2;
+                uint32_t n_dram, n_host, sb_gu, sb_dn;
+                uint64_t exp_stride, blk_bytes;
+                PinnedHostArena *arenas;
+                std::atomic<uint32_t> *next;
+            } ectx{eg, eu, ed, er13, er2, n_dram_exp, n_host_exp, sbGu, sbDn, exp_stride, host_blk_bytes, dspark_arenas_.data(), &next_job};
+            ds41_lane_pool_run(lane_pool_, [](uint32_t /*tid*/, uint32_t /*nt*/, void *p) {
+                const auto &x = *static_cast<const ExpCtx *>(p);
+                std::vector<float> rows16(16u * TT_DS41_DIM);
+                const uint32_t kTotal = TT_DS41_DSPARK_BLOCKS * x.n_host;
+                for (uint32_t job; (job = x.next->fetch_add(1u, std::memory_order_relaxed)) < kTotal;) {
+                    const uint32_t b = job / x.n_host, he = job % x.n_host, e = x.n_dram + he;
+                    const uint8_t *gb = reinterpret_cast<const uint8_t *>(x.eg[b]->data) + size_t(e) * TT_DS41_MOE_INTER * x.er13[b];
+                    const uint8_t *ub = reinterpret_cast<const uint8_t *>(x.eu[b]->data) + size_t(e) * TT_DS41_MOE_INTER * x.er13[b];
+                    const uint8_t *db = reinterpret_cast<const uint8_t *>(x.ed[b]->data) + size_t(e) * TT_DS41_DIM * x.er2[b];
+                    for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+                        uint8_t *va = x.arenas[c].va + uint64_t(b) * x.blk_bytes + uint64_t(he) * x.exp_stride;
+                        for (uint32_t s = 0u; s < 36u; ++s) {
+                            const size_t r0 = c * TT_DS41_INTER_CHIP + s * 16u;
+                            for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(x.eg[b]->type, gb + (r0 + r) * x.er13[b], rows16.data() + r * TT_DS41_DIM, TT_DS41_DIM);
+                            pack_bfp4_strip(rows16.data(), TT_DS41_DIM, va + size_t(s) * x.sb_gu);
+                            for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(x.eu[b]->type, ub + (r0 + r) * x.er13[b], rows16.data() + r * TT_DS41_DIM, TT_DS41_DIM);
+                            pack_bfp4_strip(rows16.data(), TT_DS41_DIM, va + size_t(36u + s) * x.sb_gu);
+                        }
+                        uint8_t *v2 = va + 72ull * x.sb_gu;
+                        for (uint32_t s = 0u; s < 80u; ++s) {
+                            const size_t r0 = c * TT_DS41_DIM_CHIP + s * 16u;
+                            for (uint32_t r = 0u; r < 16u; ++r) ds41_dequant(x.ed[b]->type, db + (r0 + r) * x.er2[b], rows16.data() + r * TT_DS41_MOE_INTER, TT_DS41_MOE_INTER);
+                            pack_bfp4_strip(rows16.data(), TT_DS41_MOE_INTER, v2 + size_t(s) * x.sb_dn);
+                        }
+                    }
+                }
+            }, &ectx);
+        }
+        // Copy markov_w1 (BF16 [129280][256]) into each chip's pinned arena and pin read-only
+        const GgufTensor &mw1 = req("markov_w1.weight");
+        if (mw1.type != 30u) throw std::runtime_error("ds41-dspark: markov_w1 must be BF16");
+        for (size_t c = 0; c < NC; ++c) {
+            std::memcpy(dspark_arenas_[c].va + mk_w1_off, mw1.data, size_t(mk_w1_bytes));
+            rt_.session().pin_host_arena_ro(dspark_arenas_[c], false);
+        }
         for (size_t c = 0; c < NC; ++c) {
             Ds41DsparkDesc dc = dd;
             const uint64_t base_iova = dspark_arenas_[c].iova;
@@ -2147,15 +2217,15 @@ class Engine {
             dc.mk_w1_host_lo = uint32_t(mk_iova);
             dc.mk_w1_host_hi = uint32_t(mk_iova >> 32);
             for (uint32_t b = 0u; b < TT_DS41_DSPARK_BLOCKS; ++b) {
-                const uint64_t biova = base_iova + uint64_t(b) * blk_bytes;
+                const uint64_t biova = n_host_exp ? (base_iova + uint64_t(b) * host_blk_bytes) : 0ull;
                 dc.blk[b].exp_host_lo = uint32_t(biova);
                 dc.blk[b].exp_host_hi = uint32_t(biova >> 32);
             }
             rt_.session().write_dram(c, 0u, dspark_.desc, &dc, sizeof(dc));
         }
         dspark_.ok = true;
-        std::fprintf(stderr, "[ds41] DSpark loaded in %.2f s: 3 blocks (T=%u, noise=%u), DRAM %u MB/chip, pinned %.2f GB/chip (IOVA chip 0 0x%llx)\n",
-                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), dspark_.block_size, dspark_.noise_tok,
+        std::fprintf(stderr, "[ds41] DSpark loaded in %.2f s: 3 blocks (T=%u, %u/128 exp/blk in GDDR6), DRAM %u MB/chip, pinned %.2f GB/chip (IOVA chip 0 0x%llx)\n",
+                     std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), dspark_.block_size, n_dram_exp,
                      rt_.dram_used_mb(), double(arena_bytes) / 1e9, (unsigned long long)dspark_arenas_[0].iova);
     }
 

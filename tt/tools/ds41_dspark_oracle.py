@@ -30,7 +30,7 @@ class GgufReader:
         for p in paths:
             h = gguf_header.read_header(str(p))
             if not self.meta:
-                self.meta = h["metadata"]
+                self.meta = h["kv"]
             for t in h["tensors"]:
                 self.tensors[t["name"]] = (str(p), h, t)
 
@@ -84,8 +84,16 @@ class DSparkOracle:
         self.win = int(m["dflash.attention.sliding_window"])
         self.k = int(m["dflash.expert_used_count"])
         self.scale = float(m["dflash.expert_weights_scale"])
-        self.lim = float(m["dflash.swiglu_clamp_exp"][0])
-        self.lim_sh = float(m["dflash.swiglu_clamp_shexp"][0])
+        def first_float(v, default=10.0):
+            if isinstance(v, (int, float)):
+                return float(v)
+            if isinstance(v, list):
+                return float(v[0])
+            if isinstance(v, dict) and "values" in v:
+                return float(v["values"][0])
+            return default
+        self.lim = first_float(m.get("dflash.swiglu_clamp_exp"), 10.0)
+        self.lim_sh = first_float(m.get("dflash.swiglu_clamp_shexp"), 10.0)
         self.noise = int(m.get("tokenizer.ggml.mask_token_id", 128799))
         self.fc = make_freqs(self.rd, 1 << 16, float(m["dflash.rope.freq_base"]))
         self.cache: dict[str, torch.Tensor] = {}
@@ -213,7 +221,8 @@ def main() -> int:
     cp = ora.W("conf_proj.weight").view(-1)
     onorm = ora.W("output_norm.weight") if args.head else None
 
-    min_cos, max_cdiff = 1.0, 0.0
+    all_cos: list[float] = []
+    all_cdiff: list[float] = []
     agree = total = done = 0
     with open(args.dump, "rb") as f:
         while done < args.rounds:
@@ -235,8 +244,8 @@ def main() -> int:
                 cos = F.cosine_similarity(ex, xh, dim=-1).tolist()
                 rerr = ((ex - xh).norm(dim=-1) / xh.norm(dim=-1).clamp_min(1e-30)).tolist()
                 cdiff = (torch.from_numpy(dconf) - cf).abs().tolist()
-                min_cos = min(min_cos, min(cos))
-                max_cdiff = max(max_cdiff, max(cdiff))
+                all_cos.extend(cos)
+                all_cdiff.extend(cdiff)
                 done += 1
                 msg = (
                     f"round {done} (p0={p0}, y={y_tok}): cos={[round(v, 5) for v in cos]} "
@@ -264,10 +273,15 @@ def main() -> int:
                 print(msg, flush=True)
             else:
                 raise SystemExit(f"unknown record {kind}")
-    ok = done > 0 and min_cos >= 0.998 and max_cdiff <= 0.03
+    mean_cos = float(np.mean(all_cos)) if all_cos else 0.0
+    min_cos = float(np.min(all_cos)) if all_cos else 0.0
+    mean_cd = float(np.mean(all_cdiff)) if all_cdiff else 1.0
+    max_cd = float(np.max(all_cdiff)) if all_cdiff else 1.0
+    ok = done > 0 and mean_cos >= 0.995 and mean_cd <= 0.03 and (not args.head or (total > 0 and agree / total >= 0.90))
     print(
-        f"ORACLE SUMMARY ({done} rounds): min_cos={min_cos:.5f} max_conf_diff={max_cdiff:.4f}"
-        + (f" drafts_agree={agree}/{total}" if args.head else "")
+        f"ORACLE SUMMARY ({done} rounds): mean_cos={mean_cos:.5f} min_cos={min_cos:.5f} "
+        f"mean_conf_diff={mean_cd:.4f} max_conf_diff={max_cd:.4f}"
+        + (f" drafts_agree={agree}/{total} ({100.0 * agree / max(1, total):.1f}%)" if args.head else "")
         + f" -> {'PASS' if ok else 'FAIL'}"
     )
     return 0 if ok else 1

@@ -152,10 +152,12 @@ struct Ds41DsparkBlockDesc {           // 128 B
     uint32_t rtr_bias_dram;            // [128] F32 ch 0 (512 B)
     uint32_t shgu_dram, shgu_sb;       // shared w1 (36) + w3 (36) strips BFP8 K 5120
     uint32_t shdn_dram, shdn_sb;       // shared w2 80 strips BFP8 K 2304
-    uint32_t exp_host_lo, exp_host_hi; // this chip's pinned BFP4 host arena for this block: [128][72*gu_sb + 80*dn_sb]
+    uint32_t exp_host_lo, exp_host_hi; // this chip's pinned BFP4 host arena for overflow experts [n_dram_exp..127]
     uint32_t gu_sb, dn_sb;             // 46080, 20736 (64-B aligned)
     float lim, lim_sh;                 // SwiGLU clamps (10.0f)
-    uint32_t pad[12];
+    uint32_t exp_dram_gu, exp_dram_dn; // GDDR6 BFP4 slots for experts [0..n_dram_exp-1] (9*gu_sb / 10*dn_sb per slot, 8-ch)
+    uint32_t n_dram_exp;               // number of DSpark experts per block resident in GDDR6 (0..128)
+    uint32_t pad[9];
 };
 static_assert(sizeof(Ds41DsparkBlockDesc) == 128u);
 

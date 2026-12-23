@@ -56,7 +56,7 @@ static inline void ds41_dspark_route(const float *s, const float *bias, uint32_t
 
 // TT_DS41_OP_DSPARK_SEED: seed DSpark's 3 sliding-window rings from trunk taps [n][3][5120] F32 in DRAM ch 0.
 // arg0 = gdesc, arg1 = dspark_desc, arg2 = n (1..128), layer_start = p0, layer_end = tap_dram.
-[[gnu::noinline]] static void ds41_dspark_seed(const BmCmd &cmd, volatile BmStatus &st) {
+[[gnu::noinline, gnu::optimize("Os")]] static void ds41_dspark_seed(const BmCmd &cmd, volatile BmStatus &st) {
     const bool helper = !g_cfg.is_lead;
     const bool root = g_cfg.core_idx == 0u;
     const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx;
@@ -283,7 +283,7 @@ static inline void ds41_dspark_route(const float *s, const float *bias, uint32_t
 
 // DSpark bidirectional window attention: ring[max(0, p0 - 128) .. p0 - 1] + current block KV[0 .. T - 1], no causal mask,
 // never mutates ring_dram.
-[[gnu::noinline]] static void ds41_dspark_attn(const Ds41AttnDesc &a, const Ds41DsparkDesc &d, uint32_t p0, uint32_t T) {
+[[gnu::noinline, gnu::optimize("Os")]] static void ds41_dspark_attn(const Ds41AttnDesc &a, const Ds41DsparkDesc &d, uint32_t p0, uint32_t T) {
     const bool helper = !g_cfg.is_lead;
     const bool root = g_cfg.core_idx == 0u;
     const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx;
@@ -749,7 +749,7 @@ static inline void ds41_dspark_route(const float *s, const float *bias, uint32_t
 }
 
 // DSpark MoE sub-block: 128 routed experts (top-3, BFP4 pulled over PCIe from pinned host RAM) + 1 shared expert (BFP8 GDDR6).
-[[gnu::noinline]] static void ds41_dspark_moe(const Ds41DsparkBlockDesc &blk, uint32_t T) {
+[[gnu::noinline, gnu::optimize("Os")]] static void ds41_dspark_moe(const Ds41DsparkBlockDesc &blk, uint32_t T) {
     const bool helper = !g_cfg.is_lead;
     const bool root = g_cfg.core_idx == 0u;
     const uint32_t c = g_cfg.chip_idx, h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
@@ -865,10 +865,18 @@ static inline void ds41_dspark_route(const float *s, const float *bias, uint32_t
                     bfp4_setup = true;
                 }
                 const Ds41VerUniqRes &ur = uarr[u];
-                const uint64_t eb = exp_host + uint64_t(ur.id) * exp_stride;
-                noc_read_pcie_async(eb + uint64_t(st) * blk.gu_sb, TT_DS41_L1_W_STAGE_ADDR, blk.gu_sb, 0u);
-                noc_read_pcie_async(eb + uint64_t(st + kHalf) * blk.gu_sb, TT_DS41_L1_W_STAGE_ADDR + TT_DS41_W_SLOT_STRIDE,
-                                    blk.gu_sb, 1u);
+                if (uint32_t(ur.id) < blk.n_dram_exp) {
+                    const uint32_t sx0 = st, sx1 = st + kHalf;
+                    noc_read_async(g_cfg.dram_coord[sx0 & 7u], blk.exp_dram_gu + (uint32_t(ur.id) * 9u + (sx0 >> 3)) * blk.gu_sb,
+                                   TT_DS41_L1_W_STAGE_ADDR, blk.gu_sb, 0u);
+                    noc_read_async(g_cfg.dram_coord[sx1 & 7u], blk.exp_dram_gu + (uint32_t(ur.id) * 9u + (sx1 >> 3)) * blk.gu_sb,
+                                   TT_DS41_L1_W_STAGE_ADDR + TT_DS41_W_SLOT_STRIDE, blk.gu_sb, 1u);
+                } else {
+                    const uint64_t eb = exp_host + uint64_t(uint32_t(ur.id) - blk.n_dram_exp) * exp_stride;
+                    noc_read_pcie_async(eb + uint64_t(st) * blk.gu_sb, TT_DS41_L1_W_STAGE_ADDR, blk.gu_sb, 0u);
+                    noc_read_pcie_async(eb + uint64_t(st + kHalf) * blk.gu_sb, TT_DS41_L1_W_STAGE_ADDR + TT_DS41_W_SLOT_STRIDE,
+                                        blk.gu_sb, 1u);
+                }
                 noc_wait_id(NOC0_BASE, 0u);
                 mvmul_strip_groups<false>(TT_DS41_L1_W_STAGE_ADDR, TT_BM_L1_X_ACT_ADDR, x_gstride, TT_DS41_L1_GEN_SCRATCH_ADDR,
                                           512u, k_tiles, TT_Q38_WFMT_BFP4, T);
@@ -956,9 +964,14 @@ static inline void ds41_dspark_route(const float *s, const float *bias, uint32_t
             mvmul_setup(TT_Q38_WFMT_BFP4, kKT, TT_DS41_L1_VER_XH_ADDR, true, false);
             for (uint32_t u = 0u; u < nu; ++u) {
                 const Ds41VerUniqRes &ur = uarr[u];
-                const uint64_t eb = exp_host + uint64_t(ur.id) * exp_stride;
-                noc_read_pcie_async(eb + 72ull * uint64_t(blk.gu_sb) + uint64_t(s) * blk.dn_sb, TT_DS41_L1_W_STAGE_ADDR,
-                                    blk.dn_sb, 0u);
+                if (uint32_t(ur.id) < blk.n_dram_exp) {
+                    noc_read_async(g_cfg.dram_coord[s & 7u], blk.exp_dram_dn + (uint32_t(ur.id) * 10u + (s >> 3)) * blk.dn_sb,
+                                   TT_DS41_L1_W_STAGE_ADDR, blk.dn_sb, 0u);
+                } else {
+                    const uint64_t eb = exp_host + uint64_t(uint32_t(ur.id) - blk.n_dram_exp) * exp_stride;
+                    noc_read_pcie_async(eb + 72ull * uint64_t(blk.gu_sb) + uint64_t(s) * blk.dn_sb, TT_DS41_L1_W_STAGE_ADDR,
+                                        blk.dn_sb, 0u);
+                }
                 for (uint32_t k = 0u; k < ur.cnt; ++k) {
                     const uint32_t tok = ur.tok[k], pk_i = ur.pick[k];
                     for (uint32_t cc = 0u; cc < TT_DS41_CHIPS; ++cc) {
@@ -1031,7 +1044,7 @@ static inline void ds41_dspark_route(const float *s, const float *bias, uint32_t
 
 // DSpark final collapse (saving pre-norm xh to d.x_scr_dram) + output_norm + shared trunk LM head (1 pass) +
 // T sequential 4-chip sharded Markov bias steps + confidence head -> st.top1_tok[0..T-1], st.top1_logit[0..T-1].
-[[gnu::noinline]] static void ds41_dspark_head(const Ds41TailDesc &td, const Ds41DsparkDesc &d, uint32_t T, uint32_t y_tok,
+[[gnu::noinline, gnu::optimize("Os")]] static void ds41_dspark_head(const Ds41TailDesc &td, const Ds41DsparkDesc &d, uint32_t T, uint32_t y_tok,
                                                volatile BmStatus &st) {
     const bool helper = !g_cfg.is_lead;
     const bool owner = ds41_mhc_is_owner();
@@ -1298,7 +1311,7 @@ static inline void ds41_dspark_route(const float *s, const float *bias, uint32_t
 
 // TT_DS41_OP_DSPARK_DRAFT: run 3 DSpark blocks + shared trunk LM head + Markov head + confidence head.
 // arg0 = gdesc, arg1 = dspark_desc, arg2 = y_tok, rows = T (1..5), layer_start = p0, layer_end = flags.
-[[gnu::noinline]] static void ds41_dspark_draft(const BmCmd &cmd, volatile BmStatus &st) {
+[[gnu::noinline, gnu::optimize("Os")]] static void ds41_dspark_draft(const BmCmd &cmd, volatile BmStatus &st) {
     const bool root = g_cfg.core_idx == 0u;
     const bool owner = ds41_mhc_is_owner();
     const uint32_t o = g_cfg.helper_idx;
