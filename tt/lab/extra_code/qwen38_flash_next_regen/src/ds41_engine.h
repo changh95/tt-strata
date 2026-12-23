@@ -2064,7 +2064,7 @@ class Engine {
         dspark_.x_scr = rt_.alloc_dram_ch0(kMaxT * D * 4u);
         dspark_.q_scr = rt_.alloc_dram_ch0(kMaxT * TT_DS41_HEADS_CHIP * TT_DS41_HEAD_DIM * 4u);
         dspark_.o_scr = rt_.alloc_dram_ch0(kMaxT * TT_DS41_HEADS_CHIP * TT_DS41_HEAD_DIM * 2u);
-        dspark_.pf_tap = rt_.alloc_dram_ch0(TT_DS41_WINDOW * 3u * D * 4u);
+        dspark_.pf_tap = opt_.cold_arena ? rt_.alloc_dram_ch0(TT_DS41_WINDOW * 3u * D * 4u) : 0u;
         dd.embed_dram = dspark_.embed;
         dd.rope_dram = dspark_.rope;
         dd.logits_dram = dspark_.logits;
@@ -2075,10 +2075,10 @@ class Engine {
         dd.eps = d_eps;
         dd.hc_eps = d_hc_eps;
 
-        // 5: Hybrid GDDR6 + pinned host RAM for the 3 x 128 MXFP4 DSpark experts (AVX-512 BFP4 packed) + markov_w1
+        // 5: Hybrid GDDR6 + pinned host RAM for the 3 x 128 MXFP4 DSpark experts (strictly below Qwen38BmRuntime's 31.0 GiB = 31,744 MiB ceiling)
         const uint32_t used_mb = rt_.dram_used_mb();
-        const uint32_t future_mb = ((opt_.cold_arena && !pf_.ok) ? 680u : 0u) + (!ver_.ok ? 16u : 0u);
-        constexpr uint32_t kCeilMb = 32448u;
+        const uint32_t future_mb = ((opt_.cold_arena && !pf_.ok) ? 672u : 0u) + (!ver_.ok ? 48u : 0u);
+        constexpr uint32_t kCeilMb = 31680u;
         const uint32_t avail_mb = (kCeilMb > used_mb + future_mb) ? (kCeilMb - used_mb - future_mb) : 0u;
         const uint32_t n_dram_exp = std::min<uint32_t>(TT_DS41_DSPARK_EXPERTS, uint32_t(double(avail_mb) / (3.0 * 4.7461)));
         const uint32_t n_host_exp = TT_DS41_DSPARK_EXPERTS - n_dram_exp;
