@@ -1542,3 +1542,22 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
     HTTP wall-clock **14.4 -> 16.8 tok/s** (peak `gsm8k-008` **21.2 tok/s**, `gsm8k-009` **20.5 tok/s**), decode **24.7 tok/s**,
     `drafts_accepted = 1,073 / 1,496 (71.7%)`, `server_rc=0`, `chips_free_s=0.0 s`.
   - Evidence: `<data>/probes/p1/ql/d13b`. Next: **#4 (`D4b` multi-user batching, `R = 4`)** (plan mode).
+- **Q-D D4b Multi-User Batching (`users = 1..4`) PASS (queue378, build `qld14a-d2e6e8e6b`, commit `d2e6e8e6b`):**
+  - Generalized `OP_FORWARD_VERIFY` (`TT_DS41_VER_MULTI`, per-token `tok_pos[6]`/`tok_slot[6]`, Attention Step 4 `T_sub = 1` per
+    distinct slot) and added `BmCmd::flags` slot offset (`ds41_patch_slot_kv`) to `OP_FORWARD` / `OP_FORWARD_PF` (`brisc_ds41_bm.bin`
+    `153,260 B`, +1,544 B, 10.5 KB below 160 KB cap, 0 `fdiv`/`fsqrt`).
+  - Wired contiguous `users x` KV allocation, `Engine::step_batch()`, DeepSeek 1..4 user `strata_lab_submit`/`cancel`/`step`
+    scheduler, `engine_lab.py` `--parallel` plumbing, `make_ds41_run_config.py --parallel 1..4`, and `ds41_server_multi.py`.
+  - Gates (all PASS, 0 AER/IOMMU, 0 hangs, 1,350 MHz median on all 4 chips, peak 67.5 C, 100.0% profile marked):
+    - **`batch4_s13` (`B = 4`, continuous batching on `prompts13`) vs `B = 1` Wave 3A**: **13 / 13 bit-identical**!
+    - **`batch4_s13_rep` repeated-run determinism**: **13 / 13 bit-identical**!
+    - **`batch2_s13` (`B = 2`) vs `B = 1` Wave 3A**: **13 / 13 bit-identical**!
+    - **Measured aggregate throughput (`prompts13`, static)**: `B = 1` **19.6 tok/s** (50.9 ms/rnd), `B = 2` **23.2-23.9 tok/s**
+      (83.7-86.1 ms/rnd, 11.6-12.0 tok/s/user), `B = 3` **25.3-25.8 tok/s** (116.3-118.4 ms/rnd), `B = 4` **28.4-28.6 tok/s**
+      (139.7-140.9 ms/rnd, 7.1-7.2 tok/s/user; up to **31.2 tok/s** effective on `fact`; `m5_lane_wait` = 46.4% of round).
+    - **Unmodified Strata 0.2.13 HTTP Server E2E (`serve_multi4`, `"parallel": 4`, context 32K, LFU adapt)**: loaded in `103.6 s`
+      (`105.1 s` HTTP ready, `30,518 MB/chip` GDDR6), **Phase A** (4 concurrent GSM8K) **4 / 4 correct** (`overlap=True`, 413 tok /
+      31.28 s = 13.2 agg tok/s incl. all 4 prompts), **Phase B** (4 concurrent mixed: 2 greedy GSM8K + 1 SSE stream + 1 sampled
+      `T=0.7`) **4 / 4 PASS** in 17.07 s (slot reuse + mixed sampling verified), **Phase C** (mid-stream cancel + recovery GSM8K
+      `gsm8k-006`) **PASS** (`23.6 tok/s` solo decode), graceful `SIGTERM` (`server_rc=0`, `chips_free_s=0.0 s`, peak 63.3 C).
+  - Evidence: `<data>/probes/p1/ql/d14a`. **Q-D D4b complete.**

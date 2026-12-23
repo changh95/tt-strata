@@ -1,4 +1,4 @@
-# Project state (as of 2026-12-16, evening)
+# Project state (as of 2026-12-23, evening)
 
 - **M0** done (tag `m0`). **M1** done on the Galaxy (tag `m1`, 2026-11-12) and verified on T2 QuietBox 2 (2026-12-02, stages A-E): unmodified Strata server -> `strata-tt-engine` -> 4 Blackhole chips (2x p300c in a ring, using the demo's public QuietBox 2 profile per ADR-017), Qwen3.8-Flash-Next (all 512 experts, BF4), G5 replay 96/96, G7 49/50, G8/G9 pass, G6 reported (top-1 87.37%, KL 0.142). Stage E (`docs/tt/host-t2.md`): 7.2 GB/s per-chip host read on Gen4 x4, read-only anon pins work, KMD pins not limited by `ulimit -l`. No new tags (owner, 2026-12-02: push small commits to `main` of the private repo).
 - **Targets (owner, 2026-11-19 and 2026-12-01):** T2 = QuietBox 2 (4 Blackhole chips in one ring; Qwen3.8-Flash-Next first, then DeepSeek V4.1-Flash with a host tier); T1 = one p150a (Qwen, single chip, tiered experts, PCIe Gen5 x16). The Galaxy was only a dev machine and is no longer used.
@@ -96,8 +96,25 @@
     (`ds41_ggml_row_bytes()`, integrated Engram shards, universal `TT_DS41_COLD_BFP4 = 0xFE` prefill). All PASS, 0 AER, 1,350 MHz,
     peak 64.2 C: `static_s13` **13/13** (`fact`/`list` **40.2 ms = 24.9 tok/s**), `adapt_gsm10` **10/10** wall avg **42.1 ms/tok
     (23.7 tok/s)** converging to **`gsm8k-009` 37.2 ms (26.9 tok/s wall-clock, lane 9.6 ms)**, `adapt_prof` 1K+ **42.58 ms (23.5 tok/s)**
-    & 4K+ **43.48 ms (23.0 tok/s)**, `bfp4_cold_ref` **64/64 exact** (481.5 -> **83.0 s**, 5.80x). **Phases 1-4 complete.** Next:
-    optional DSpark speculative drafter / multi-token AVX-512 CPU lane (`nt = 2..4`), serving config promotion, or D4b batching.
+    & 4K+ **43.48 ms (23.0 tok/s)**, `bfp4_cold_ref` **64/64 exact** (481.5 -> **83.0 s**, 5.80x). **Phases 1-4 complete.**
+  - **D5-v2 Speculative Decoding (Wave 2-1 & Wave 2-2 DSpark) PASS (2026-12-23, queue371 `qld11c`, queue375 `qld12d`, queue376 `qld13a`):**
+    `OP_FORWARD_VERIFY` (`T=1..6`) + `OP_ROLLBACK` (13/13 bit-identical vs Wave 3A, 29.7 tok/s oracle+LFU); on-chip DSpark drafter
+    (`OP_DSPARK_SEED`/`OP_DSPARK_DRAFT`, 3 blocks, `T=5`, hybrid GDDR6/pinned experts -> 9.4-10.3 ms/rnd, `T`-parallel `a2_root`,
+    64B-aligned KV-shared multi-query verify attention): CPU float32 oracle PASS (`mean_cos=0.99733`, 39/40 drafts), repeated-run
+    determinism **13/13 bit-identical**, **GSM8K-10 10/10** at **28.4 tok/s wall avg / 35.6 tok/s peak** (`gsm8k-006`, 85.4% accept),
+    0 AER, 1,350 MHz, peak 67.8 C.
+  - **Serving Promotion & Short-Prompt TTFT PASS (2026-12-23, queue376 `qld13a`, queue377 `qld13b`):** DSpark + LFU wired into
+    `libstrata_lab.so` / `engine_lab.py` / `make_ds41_run_config.py`; short-prompt prefill batched via `T=6` `verify_window(head=false)`
+    with measured break-even **256 tok (`kDefaultPrefillMin = 224`)**. Unmodified Strata 0.2.13 HTTP Server E2E: **GSM8K-10 10/10**,
+    SSE streaming + sampled logits PASS, `prompt_ms` sum **46.69 -> 30.28 s (1.54x faster)**, decode **24.7-25.9 tok/s avg / 34.1 peak**,
+    HTTP wall avg **16.8 tok/s** (peak 21.2 tok/s), `drafts_accepted = 71.7-73.6%`, `server_rc=0`, `chips_free_s=0.0 s`, 0 AER.
+  - **Q-D D4b Multi-User Batching (`users = 1..4`) PASS (2026-12-23, queue378 `qld14a-d2e6e8e6b`):** `TT_DS41_VER_MULTI` + slot KV offsets
+    (`brisc_ds41_bm.bin` `153,260 B`), `Engine::step_batch()`, DeepSeek 1..4 user `submit`/`cancel`/`step`, `--parallel 1..4`.
+    **`B = 4` & `B = 2` 13/13 bit-identical** vs `B = 1` Wave 3A, **13/13 repeated-run determinism**, static agg throughput
+    **19.6 / 23.9 / 25.8 / 28.6 tok/s** (`B = 1 / 2 / 3 / 4`, up to 31.2 tok/s eff); unmodified Strata 0.2.13 HTTP Server `"parallel": 4`
+    E2E PASS (4 concurrent GSM8K 4/4 `overlap=True`, 4 mixed greedy/SSE/sampled 4/4, mid-stream cancel + recovery PASS, `server_rc=0`,
+    `chips_free_s=0.0 s`, 0 AER, 1,350 MHz, peak 67.5 C). Next: D4c (DeepSeek prefix cache/tiers), DeepSeek-V4.1-Flash-1214 (once pack
+    is downloaded), or B=4 CPU lane optimization (`m5_lane_wait` = 46.4%).
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".
