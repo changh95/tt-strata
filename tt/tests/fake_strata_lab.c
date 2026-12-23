@@ -171,12 +171,13 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     char ds_path[4096];
     snprintf(ds_path, sizeof ds_path, "%s/ds41-bfp4e-bfp8d.ttq", model_dir);
     const int ds41 = access(ds_path, F_OK) == 0;
-    if (ds41) {                 /* tt-strata Q-D D4a: DeepSeek-V4.1-Flash, one user */
+    if (ds41) {                 /* tt-strata Q-D D4a/D4b: DeepSeek-V4.1-Flash, 1..4 users */
         if (o->struct_size < offsetof(strata_lab_opts, prefill_min) + sizeof(uint32_t) || !o->pack_dir || !*o->pack_dir)
             return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek needs opts.pack_dir (API version 4)");
         if (o->context < 4096u || o->context > 1048576u) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek context must be in [4096, 1048576]");
-        if (o->mtp_k || o->users > 1u || o->prefix_slots) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek: one user, no MTP, no prefix");
+        if (o->mtp_k || o->users > 4u || o->prefix_slots) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek: 1..4 users, no MTP, no prefix");
         if (o->struct_size >= offsetof(strata_lab_opts, dspark_block) + sizeof(uint32_t) && o->dspark_path && *o->dspark_path) {
+            if (o->users > 1u) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek multi-user does not combine with DSpark");
             if (o->dspark_block > 5u) return fail(STRATA_LAB_EINVAL, err, n, "dspark_block must be in [0, 5]");
         }
     } else if (o->context < 8192u || o->context > 262144u) return fail(STRATA_LAB_EINVAL, err, n, "context must be in [8192, 262144]");

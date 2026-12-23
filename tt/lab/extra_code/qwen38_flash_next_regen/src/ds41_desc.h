@@ -72,6 +72,9 @@ static_assert(sizeof(Ds41TailDesc) == 64u);
 #define TT_DS41_FWD_LOGITS_BF16 8u     // Phase 3: helpers convert chip's 32,320 logits to BF16 in-place (2x faster non-greedy readback)
 #define TT_DS41_FWD_TAPS 16u           // Wave 2-2: capture hc_mean(h) entering layers 37, 38, 39 -> g.tap_dram ([1][3][5120] F32)
 #define TT_DS41_COLD_BFP4 0xFEu        // Phase 4: pre-packed BFP4 strip in cold staging (supports ANY ggml type + skips BRISC IQ decode)
+#define TT_DS41_MAX_USERS 4u           // D4b: max concurrent user slots (1..4)
+#define TT_DS41_CMD_SLOT_SHIFT 20u     // D4b: BmCmd::flags bits [23:20] select user slot for OP_FORWARD / OP_FORWARD_PF
+#define TT_DS41_CMD_SLOT_MASK 0xFu
 
 struct Ds41GlobalDesc {                // 256 B, then n_layers Ds41LayerDesc
     uint32_t n_layers;
@@ -91,7 +94,11 @@ struct Ds41GlobalDesc {                // 256 B, then n_layers Ds41LayerDesc
     uint32_t lane_rec_host_lo;         // Phase 3: pinned device-writable host mailbox IOVA (0:0 = fall back to lane_rec_dram)
     uint32_t lane_rec_host_hi;
     uint32_t tap_dram;                 // Wave 2-2: TT_DS41_FWD_TAPS target ([1][3][5120] F32, ch 0)
-    uint32_t pad[44];
+    uint32_t slot_ring_stride;         // D4b: per-user-slot DRAM offset for ring_dram (16 KB/ch)
+    uint32_t slot_state_stride;        // D4b: per-user-slot DRAM offset for state_dram (8 KB, ch 0)
+    uint32_t slot_ckv_r1, slot_ckv_r2; // D4b: per-user-slot DRAM offset for ckv_dram (ratio 1 / ratio 2)
+    uint32_t slot_ik_r1, slot_ik_r2;   // D4b: per-user-slot DRAM offset for ik_dram (ratio 1 / ratio 2)
+    uint32_t pad[38];
 };
 static_assert(sizeof(Ds41GlobalDesc) == 256u);
 
@@ -112,15 +119,16 @@ static_assert(TT_DS41_FWD_DESC_BYTES <= 0x6000u);                     // the L1 
 #define TT_DS41_VER_TAPS 1u            // capture hc_mean(h) entering layers 37, 38, 39 -> tap_dram ([T][3][5120] F32)
 #define TT_DS41_VER_SAVE_LOGITS 2u     // write chip's logits [T][32320] F32 (or BF16 if LOGITS_BF16) -> logits_dram
 #define TT_DS41_VER_BACKUP 4u          // save overwritten ring slots -> ring_bak_dram & ratio-2 state -> cmp_snap_dram
+#define TT_DS41_VER_MULTI 8u           // D4b: distinct user slots tok_slot[t] at independent positions tok_pos[t]
 
 struct Ds41VerifyDesc {                // 256 B
-    uint32_t p0;                       // first token's position
-    uint32_t T;                        // verify window length (1 .. TT_DS41_MAX_VER)
+    uint32_t p0;                       // first token's position (when !MULTI)
+    uint32_t T;                        // verify window / batch length (1 .. TT_DS41_MAX_VER)
     uint32_t ver_flags;                // TT_DS41_VER_*
     uint32_t n_layers;                 // <= TT_DS41_LAYERS (0: use g.n_layers)
     uint32_t embed_dram;               // [T][5120] F32, ch 0
     uint32_t engram_dram;              // [2][T][6144] BF16, ch 0
-    uint32_t rope_dram;                // [T][3][64] F32: plain(p0+t), yarn(p0+t), yarn(max(p0+t-1,0)), ch 0
+    uint32_t rope_dram;                // [T][3][64] F32: plain(pos_t), yarn(pos_t), yarn(max(pos_t-1,0)), ch 0
     uint32_t ring_bak_dram;            // [40][TT_DS41_MAX_VER] x 1024 B BF16, ch 0 (old ring rows before step 2)
     uint32_t cmp_snap_dram;            // [40][TT_DS41_MAX_VER] x 8192 B F32, ch 0 (ratio-2 state after token t)
     uint32_t tap_dram;                 // [TT_DS41_MAX_VER][3][5120] F32, ch 0 (hc_mean entering layers 37, 38, 39)
@@ -130,7 +138,10 @@ struct Ds41VerifyDesc {                // 256 B
     uint32_t cmask_ver_dram;           // [TT_DS41_MAX_VER][2048] u32, ch 0 (per-token candidate blocks from layer 20)
     uint32_t lane_out_dram;            // [TT_DS41_MAX_VER][1280] F32, ch 0 (host writes batched CPU lane output here)
     uint32_t ixq_scr_dram;             // [TT_DS41_MAX_VER][4][1024] F32 (16 KB/tok), ch 0 (gathered indexer Q)
-    uint32_t pad[48];
+    uint32_t base_slot;                // D4b: user slot (0..3) when !MULTI
+    uint32_t tok_pos[TT_DS41_MAX_VER]; // D4b: per-token position when TT_DS41_VER_MULTI is set
+    uint32_t tok_slot[TT_DS41_MAX_VER];// D4b: per-token user slot (0..3) when TT_DS41_VER_MULTI is set
+    uint32_t pad[35];
 };
 static_assert(sizeof(Ds41VerifyDesc) == 256u);
 

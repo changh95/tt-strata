@@ -17,6 +17,15 @@ static inline const Ds41LayerDesc &ds41_ldesc(uint32_t l) {
     return ((const Ds41LayerDesc *)(TT_BM_L1_LAYERS_ADDR + 256u))[l];
 }
 
+// D4b: offset a layer's persistent KV / ring / compressor-state DRAM addresses to user slot `slot` (0..3).
+static inline void ds41_patch_slot_kv(Ds41AttnDesc &a, const Ds41GlobalDesc &g, uint32_t slot) {
+    if (slot == 0u) return;
+    a.ring_dram += slot * g.slot_ring_stride;
+    if (a.ckv_dram != 0u) a.ckv_dram += slot * (a.ratio == 2u ? g.slot_ckv_r2 : g.slot_ckv_r1);
+    if (a.ik_dram != 0u) a.ik_dram += slot * (a.ratio == 2u ? g.slot_ik_r2 : g.slot_ik_r1);
+    if (a.state_dram != 0u) a.state_dram += slot * g.slot_state_stride;
+}
+
 // Root: read `bytes` from DRAM channel 0 into L1 and multicast them to the same address on every core; one round.
 static void ds41_root_load_mcast(uint32_t dram, uint32_t l1, uint32_t bytes) {
     ++g_round;
@@ -160,7 +169,8 @@ static void ds41_fwd_capture_tap(uint32_t dst, uint32_t tap_idx) {
             noc_read_async(g_cfg.dram_coord[0], ld.attn_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 16384u, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
             auto *mw = (uint32_t *)TT_DS41_L1_ATT_MISC_ADDR;
-            const Ds41AttnDesc &ad = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+            Ds41AttnDesc &ad = *(Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+            ds41_patch_slot_kv(ad, g, (cmd.flags >> TT_DS41_CMD_SLOT_SHIFT) & TT_DS41_CMD_SLOT_MASK);
             mw[9] = pos;                                                  // Ds41AttnDesc::pos
             const bool cmp = (ad.flags & TT_DS41_ATT_COMPRESSED) != 0u;
             const uint32_t *csp = (const uint32_t *)(TT_DS41_L1_ROPE_ADDR + (cmp ? 256u : 0u));

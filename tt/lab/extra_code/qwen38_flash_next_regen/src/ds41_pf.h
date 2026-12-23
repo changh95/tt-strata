@@ -2268,10 +2268,12 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
         ds41_prof(DS41_PP_MHC_PRE_A);
         ds41_pf_mark(0xF1003u | (l << 4));
         ++g_round;
-        if (root) {                                                      // the layer's attention misc, eps patched
+        if (root) {                                                      // the layer's attention misc, eps and slot KV patched
             noc_read_async(g_cfg.dram_coord[0], ld.attn_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 16384u, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
             auto *mw = (uint32_t *)TT_DS41_L1_ATT_MISC_ADDR;
+            ds41_patch_slot_kv(*(Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR, g,
+                               (cmd.flags >> TT_DS41_CMD_SLOT_SHIFT) & TT_DS41_CMD_SLOT_MASK);
             mw[TT_DS41_ATT_MISC_EPS] = q38_f32_to_u32(g.eps);
             mcast_all_src_dst(TT_DS41_L1_ATT_MISC_ADDR, TT_DS41_L1_ATT_MISC_ADDR, 16384u);
             round_release(g_round);

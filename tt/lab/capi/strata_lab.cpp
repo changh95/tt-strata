@@ -244,6 +244,7 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *opts, strata_l
                 g_open_busy.store(false);
                 return fail(STRATA_LAB_EINVAL, err, err_len, why);
             }
+            e->users = e->info.users;
         } catch (const std::exception &x) {
             e.reset();
             g_open_busy.store(false);
@@ -464,7 +465,9 @@ int strata_lab_prefill(strata_lab *e, const int32_t *ids, uint32_t n_ids, uint32
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
     *out = strata_lab_result{};
     out->stop_token = -1;
-    if (e->ds) {                                                      // DeepSeek (one user)
+    if (e->ds) {                                                      // DeepSeek (one-user call)
+        if (e->users != 1u || !claim_mode(e, kModeOne))
+            return fail(STRATA_LAB_ESTATE, err, err_len, "prefill is a one-user call (users 1, no submit/step on this engine)");
         SamplingParams sp{};
         if (const std::string why = e->ds->check(ids, n_ids, max_new, sampler, sp); !why.empty())
             return fail(STRATA_LAB_EINVAL, err, err_len, why);
@@ -710,10 +713,18 @@ extern "C" {
 int strata_lab_submit(strata_lab *e, const strata_lab_request *rq, char *err, size_t err_len) {
     if (e == nullptr || rq == nullptr) return fail(STRATA_LAB_EINVAL, err, err_len, "engine or request is NULL");
     if (rq->struct_size < sizeof(strata_lab_request)) return fail(STRATA_LAB_EINVAL, err, err_len, "request.struct_size too small");
-    if (e->ds) return fail(STRATA_LAB_ESTATE, err, err_len, "DeepSeek serves one user: prefill/decode, not submit/step");
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
     if (!claim_mode(e, kModeMulti))
         return fail(STRATA_LAB_ESTATE, err, err_len, "this engine is driven by prefill/decode (one-user calls)");
+    if (e->ds) {                                                      // D4b: DeepSeek multi-user (1..4)
+        try {
+            const std::string why = e->ds->submit(rq);
+            if (!why.empty()) return fail(STRATA_LAB_EINVAL, err, err_len, why);
+        } catch (const std::exception &x) {
+            return fail(STRATA_LAB_EINVAL, err, err_len, std::string("submit: ") + x.what());
+        }
+        return STRATA_LAB_OK;
+    }
     if (const std::string why = check_request(e, rq->ids, rq->n_ids, rq->max_new); !why.empty())
         return fail(STRATA_LAB_EINVAL, err, err_len, why);
     if (rq->n_stop > 0u && rq->stop_ids == nullptr) return fail(STRATA_LAB_EINVAL, err, err_len, "stop_ids is NULL");
@@ -739,7 +750,14 @@ int strata_lab_submit(strata_lab *e, const strata_lab_request *rq, char *err, si
 
 int strata_lab_cancel(strata_lab *e, uint64_t rid) {
     if (e == nullptr) return STRATA_LAB_EINVAL;
-    if (e->ds) return STRATA_LAB_ESTATE;
+    if (e->ds) {
+        try {
+            e->ds->cancel(rid);
+        } catch (...) {
+            return STRATA_LAB_EINVAL;
+        }
+        return STRATA_LAB_OK;
+    }
     try {
         std::lock_guard<std::mutex> lk(e->mu);
         if (e->live.count(rid) != 0u) e->cancels.insert(rid);
@@ -770,9 +788,18 @@ int strata_lab_step(strata_lab *e, strata_lab_event_fn on_event, void *user, uin
                     uint32_t *queued_out, char *err, size_t err_len) {
     if (e == nullptr) return fail(STRATA_LAB_EINVAL, err, err_len, "engine is NULL");
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
-    if (e->ds) return fail(STRATA_LAB_ESTATE, err, err_len, "DeepSeek serves one user: prefill/decode, not submit/step");
     if (!claim_mode(e, kModeMulti))
         return fail(STRATA_LAB_ESTATE, err, err_len, "this engine is driven by prefill/decode (one-user calls)");
+    if (e->ds) {                                                      // D4b: DeepSeek multi-user (1..4)
+        try {
+            e->ds->step(on_event, user, wait_ms, active_out, queued_out);
+        } catch (const std::exception &x) {
+            return fatal_error(e, err, err_len, "step", &x);
+        } catch (...) {
+            return fatal_error(e, err, err_len, "step", nullptr);
+        }
+        return STRATA_LAB_OK;
+    }
     auto emit = [&](const strata_lab_event &ev) {
         if (on_event != nullptr) on_event(user, &ev);
     };

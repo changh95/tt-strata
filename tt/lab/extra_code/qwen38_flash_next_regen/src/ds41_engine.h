@@ -51,6 +51,7 @@ struct Options {
     uint32_t dspark_block = 5u; // Wave 2-2: max draft block size (1..5)
     float dspark_conf = 0.5f;   // Wave 2-2: per-draft sigmoid confidence floor
     float dspark_cum = 0.0f;    // Wave 2-2: cumulative confidence product floor (0 = off)
+    uint32_t users = 1u;        // D4b: concurrent user slots (1 .. TT_DS41_MAX_USERS = 4)
 };
 
 // D5-0: what the engine collects with set_profile(true) (ds41_bm_fw.h "D5-0"; docs/tt/deepseek-lab.md "D5-0"): chip 0's root bins
@@ -93,6 +94,8 @@ class Engine {
 
     void open(TtFirmwareBackend backend, const uint8_t *fw, size_t fw_size, const Options &o) {
         opt_ = o;
+        if (opt_.users == 0u) opt_.users = 1u;
+        if (opt_.users > TT_DS41_MAX_USERS) throw std::runtime_error("ds41: users must be in [1, 4]");
         rt_.open(backend, nullptr, 4u, fw, fw_size);
         if (rt_.num_chips() != TT_DS41_CHIPS) {
             throw std::runtime_error("ds41: needs 4 chips");
@@ -109,6 +112,7 @@ class Engine {
 
     double load_seconds() const { return load_s_; }
     uint32_t eos() const { return eos_; }
+    uint32_t users() const { return opt_.users; }
     uint32_t dram_used_mb() const { return rt_.dram_used_mb(); }
     double last_lane_ms() const { return lane_ms_; }
     uint32_t last_lane_records() const { return lane_records_; }
@@ -125,9 +129,12 @@ class Engine {
 
     // One token: returns the greedy next token (and its logit) when head, else 0. history = the sequence so far incl. this token.
     uint32_t step(const std::vector<int32_t> &history, uint32_t pos, bool head, float *logit = nullptr, double *ms = nullptr,
-                  bool bf16_logits = false, bool capture_taps = false) {
+                  bool bf16_logits = false, bool capture_taps = false, uint32_t slot = 0u) {
         if (pos >= opt_.max_ctx) {
             throw std::runtime_error("ds41: position past max_ctx");
+        }
+        if (slot >= opt_.users) {
+            throw std::runtime_error("ds41: user slot out of range");
         }
         write_inputs(history, pos);
         uint32_t flags = (head ? TT_DS41_FWD_HEAD : 0u) | (opt_.lane ? TT_DS41_FWD_LANE : 0u) | (opt_.dump ? TT_DS41_FWD_DUMP : 0u) |
@@ -135,7 +142,7 @@ class Engine {
                          ((capture_taps && step_tap_dram_ != 0u) ? TT_DS41_FWD_TAPS : 0u);
         BmStatus st{};
         const auto t0 = std::chrono::steady_clock::now();
-        run_forward(pos, flags, st);
+        run_forward(pos, flags, st, slot);
         if (opt_.adapt_every > 0u && opt_.lane && (++decode_steps_ % opt_.adapt_every) == 0u) {
             adapt_experts();
         }
@@ -163,15 +170,16 @@ class Engine {
         }
     }
 
-    // Wave 2-1: multi-token verify window (T = 1 .. TT_DS41_MAX_VER) starting at p0.
+    // Wave 2-1: multi-token verify window (T = 1 .. TT_DS41_MAX_VER) starting at p0 on user slot `slot`.
     // `history` holds tokens 0 .. p0 + T - 1; writes greedy next tokens to `out_tok[0..T-1]` (and optional `out_logit`) when `head`.
     void verify_window(const std::vector<int32_t> &history, uint32_t p0, uint32_t T, uint32_t *out_tok, float *out_logit = nullptr,
                        bool backup = true, bool capture_taps = false, bool save_logits = false, bool bf16_logits = false,
-                       double *ms = nullptr, bool head = true) {
+                       double *ms = nullptr, bool head = true, uint32_t slot = 0u) {
         if (T == 0u || T > TT_DS41_MAX_VER) throw std::runtime_error("ds41: verify window T out of range [1, 6]");
         if (p0 + T > opt_.max_ctx) throw std::runtime_error("ds41: verify window past max_ctx");
+        if (slot >= opt_.users) throw std::runtime_error("ds41: verify user slot out of range");
         if (!ver_.ok) alloc_verify();
-        write_verify_inputs(history, p0, T, backup, capture_taps, head && save_logits);
+        write_verify_inputs(history, p0, T, backup, capture_taps, head && save_logits, slot);
         const uint32_t flags = (head ? TT_DS41_FWD_HEAD : 0u) | (opt_.lane ? TT_DS41_FWD_LANE : 0u) |
                                ((head && save_logits && bf16_logits) ? TT_DS41_FWD_LOGITS_BF16 : 0u);
         BmStatus st{};
@@ -188,6 +196,37 @@ class Engine {
                 if (out_tok) out_tok[t] = uint32_t(st.top1_tok[t]);
                 if (out_logit) out_logit[t] = st.top1_logit[t];
             }
+        }
+    }
+
+    // D4b: batched decode of B = 1 .. TT_DS41_MAX_USERS distinct user slots in one OP_FORWARD_VERIFY (TT_DS41_VER_MULTI) pass.
+    // Every `slots[i]` must be pairwise distinct and < opt_.users; `histories[i]` holds tokens 0 .. positions[i].
+    void step_batch(const std::vector<int32_t> *const *histories, const uint32_t *slots, const uint32_t *positions, uint32_t B,
+                    uint32_t *out_tok, float *out_logit = nullptr, bool save_logits = false, double *ms = nullptr) {
+        if (B == 0u || B > TT_DS41_MAX_USERS) throw std::runtime_error("ds41: step_batch B out of range [1, 4]");
+        uint32_t seen_mask = 0u;
+        for (uint32_t i = 0u; i < B; ++i) {
+            if (slots[i] >= opt_.users) throw std::runtime_error("ds41: step_batch slot out of range");
+            if (positions[i] >= opt_.max_ctx) throw std::runtime_error("ds41: step_batch position past max_ctx");
+            const uint32_t bit = 1u << slots[i];
+            if (seen_mask & bit) throw std::runtime_error("ds41: step_batch duplicate user slot");
+            seen_mask |= bit;
+        }
+        if (!ver_.ok) alloc_verify();
+        write_batch_inputs(histories, slots, positions, B, save_logits);
+        const uint32_t flags = TT_DS41_FWD_HEAD | (opt_.lane ? TT_DS41_FWD_LANE : 0u);
+        BmStatus st{};
+        const auto t0 = std::chrono::steady_clock::now();
+        run_verify(0u, B, flags, st);
+        if (opt_.adapt_every > 0u && opt_.lane) {
+            const uint64_t prev_bucket = decode_steps_ / opt_.adapt_every;
+            decode_steps_ += B;
+            if (decode_steps_ / opt_.adapt_every > prev_bucket) adapt_experts();
+        }
+        if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        for (uint32_t i = 0u; i < B; ++i) {
+            if (out_tok) out_tok[i] = uint32_t(st.top1_tok[i]);
+            if (out_logit) out_logit[i] = st.top1_logit[i];
         }
     }
 
@@ -367,10 +406,11 @@ class Engine {
     // tick (D4a-2): called about once a second while the chips work on the chunk (a long chunk takes minutes; serving keeps its
     // heartbeat alive through it)
     double prefill_chunk(const std::vector<int32_t> &hist, uint32_t p0, uint32_t n, int32_t dump_t = -1, std::vector<float> *dump = nullptr,
-                         const std::function<void()> &tick = {}) {
+                         const std::function<void()> &tick = {}, uint32_t slot = 0u) {
         constexpr uint32_t D = TT_DS41_DIM, NC = TT_DS41_CHIPS;
         if (n == 0u || n > kPfChunk) throw std::runtime_error("ds41: prefill chunk of " + std::to_string(n) + " tokens");
         if (p0 + n > opt_.max_ctx) throw std::runtime_error("ds41: prefill past max_ctx");
+        if (slot >= opt_.users) throw std::runtime_error("ds41: prefill user slot out of range");
         if (!pf_.ok) alloc_prefill();
         if (cold_dirty_ && !arenas_.empty()) refresh_cold_tables();
         const auto t0 = std::chrono::steady_clock::now();
@@ -468,7 +508,7 @@ class Engine {
         cmd.seq = seq_;
         cmd.op = TT_DS41_OP_FORWARD_PF;
         cmd.rows = 1u;
-        cmd.flags = prof_on_ ? TT_DS41_CMD_PROF : 0u;
+        cmd.flags = (prof_on_ ? TT_DS41_CMD_PROF : 0u) | ((slot & TT_DS41_CMD_SLOT_MASK) << TT_DS41_CMD_SLOT_SHIFT);
         cmd.arg0 = gdesc_;
         cmd.arg1 = pf_.desc;
         for (size_t c = 0; c < NC; ++c)
@@ -749,10 +789,15 @@ class Engine {
                 pf_cmask_dram_ = rt_.alloc_dram_all_ch(TT_DS41_CHIPS * (((kPfChunk + 7u) / 8u + 3u) / 4u) * 8192u);
             }
         }
-        // Phase 2B: dynamic resident expert trimming so ANY max_ctx up to 1,048,576 fits cleanly within 31.0 GiB/chip (with prefill).
+        // Phase 2B + D4b: dynamic resident expert trimming so ANY max_ctx up to 1M and users 1..4 fit within 31.0 GiB/chip.
+        const uint32_t U = opt_.users;
+        const uint32_t rows_r1 = opt_.max_ctx + 8u, rows_r2 = opt_.max_ctx / 2u + 8u;
+        const uint32_t slot_ckv_r1 = ((rows_r1 + 7u) / 8u) * 1024u, slot_ckv_r2 = ((rows_r2 + 7u) / 8u) * 1024u;
+        const uint32_t slot_ik_r1 = ((rows_r1 + 7u) / 8u) * 256u, slot_ik_r2 = ((rows_r2 + 7u) / 8u) * 256u;
+        constexpr uint32_t slot_ring_stride = 16u * 1024u, slot_state_stride = TT_DS41_CMP_STATE_BYTES;
         std::vector<uint32_t> plan_res(L, 0u), use_res(L, 0u);
         uint32_t total_plan_res = 0u;
-        uint64_t kv_bytes_chip = 0ull;
+        uint64_t kv_bytes_chip = uint64_t(U - 1u) * uint64_t(L) * (uint64_t(slot_ring_stride) * 8ull);
         for (uint32_t l = 0u; l < L; ++l) {
             const std::string b = "blk." + std::to_string(l) + ".";
             plan_res[l] = uint32_t(rec(b + "ffn_exps.ids").size / 8u);
@@ -761,7 +806,7 @@ class Engine {
             const uint32_t ratio = uint32_t(ratios_.at(l));
             if (ratio && in(kv_src_, l)) {
                 const uint32_t rows = opt_.max_ctx / ratio + 8u;
-                kv_bytes_chip += uint64_t((rows + 7u) / 8u) * (1024ull + 256ull) * 8ull;
+                kv_bytes_chip += uint64_t(U) * uint64_t((rows + 7u) / 8u) * (1024ull + 256ull) * 8ull;
             }
         }
         {
@@ -782,8 +827,8 @@ class Engine {
                     if (plan_res[l] > 0u && use_res[l] == 0u) use_res[l] = 1u;
                     kept += use_res[l];
                 }
-                std::fprintf(stderr, "[ds41] max_ctx %u: KV ~%u MB -> keeping %u / %u resident experts (trimmed experts run on cold path)\n",
-                             opt_.max_ctx, kv_mb, kept, total_plan_res);
+                std::fprintf(stderr, "[ds41] max_ctx %u x %u users: KV ~%u MB -> keeping %u / %u resident experts (trimmed experts run on cold path)\n",
+                             opt_.max_ctx, U, kv_mb, kept, total_plan_res);
             }
         }
         slots_.assign(L, std::vector<uint16_t>(TT_DS41_EXPERTS, uint16_t(TT_DS41_SLOT_MISS)));
@@ -815,10 +860,9 @@ class Engine {
                     }
                     put_strips(c, dCmp, s.data(), ratio == 2u ? 16u : 8u, D * 32u, sb16);
                 }
-                const uint32_t rows = opt_.max_ctx / ratio + 8u;
-                ckv[l] = rt_.alloc_dram_all_ch(((rows + 7u) / 8u) * 1024u);
-                ik[l] = rt_.alloc_dram_all_ch(((rows + 7u) / 8u) * 256u);  // Phase 2B: BF16 index keys (256 B/row)
-                dState = rt_.alloc_dram_ch0(TT_DS41_CMP_STATE_BYTES);
+                ckv[l] = rt_.alloc_dram_all_ch(U * (ratio == 2u ? slot_ckv_r2 : slot_ckv_r1));
+                ik[l] = rt_.alloc_dram_all_ch(U * (ratio == 2u ? slot_ik_r2 : slot_ik_r1)); // Phase 2B: BF16 index keys (256 B/row)
+                dState = rt_.alloc_dram_ch0(U * slot_state_stride);
                 if (ix_s) {
                     const TtqRecord &r = rec(b + "indexer.attn_k.weight");
                     dIxk = put_ch0(bytes(r), uint32_t(r.size));
@@ -835,10 +879,13 @@ class Engine {
                     put_strips(c, dIxq, q.data(), 64u, TT_DS41_Q_LORA * 32u, sbIxq);
                 }
             }
-            const uint32_t dRing = rt_.alloc_dram_all_ch(16u * 1024u);
+            const uint32_t dRing = rt_.alloc_dram_all_ch(U * slot_ring_stride);
             // the misc block (each chip its own: ix_proj's strips are chip 0's)
             const uint32_t src_l = ratio ? cmp_src : l;
             const uint32_t key_l = kv_s ? l : (ix_s ? last_kv_with_keys_ : 0u);
+            if (ratio && (uint32_t(ratios_.at(src_l)) != ratio || (key_l && uint32_t(ratios_.at(key_l)) != ratio))) {
+                throw std::runtime_error("ds41: shared KV/index source layer ratio mismatch");
+            }
             if (kv_s && ix_s) last_kv_with_keys_ = l;
             const uint32_t misc_d = rt_.alloc_dram_ch0(16384u);
             for (size_t c = 0; c < NC; ++c) {
@@ -1014,6 +1061,12 @@ class Engine {
         }
         gd.dump_dram = dump_dram_ = opt_.dump ? rt_.alloc_dram_ch0(L * TT_DS41_HC * D * 4u) : 0u;
         gd.tap_dram = step_tap_dram_ = !opt_.dspark_path.empty() ? rt_.alloc_dram_ch0(3u * D * 4u) : 0u;
+        gd.slot_ring_stride = slot_ring_stride;
+        gd.slot_state_stride = slot_state_stride;
+        gd.slot_ckv_r1 = slot_ckv_r1;
+        gd.slot_ckv_r2 = slot_ckv_r2;
+        gd.slot_ik_r1 = slot_ik_r1;
+        gd.slot_ik_r2 = slot_ik_r2;
         std::vector<uint8_t> desc(TT_DS41_FWD_DESC_BYTES, 0u);
         std::memcpy(desc.data(), &gd, sizeof(gd));
         std::memcpy(desc.data() + 256u, ld.data(), ld.size() * sizeof(Ds41LayerDesc));
@@ -1405,7 +1458,7 @@ class Engine {
     }
 
     // TT_DS41_OP_FORWARD with the CPU lane served while it runs.
-    void run_forward(uint32_t pos, uint32_t flags, BmStatus &st0) {
+    void run_forward(uint32_t pos, uint32_t flags, BmStatus &st0, uint32_t slot = 0u) {
         ++seq_;
         while (seq_ == 0u || seq_ == 0xB007B472u || seq_ == TT_BM_OP_STOP) ++seq_;
         BmCmd cmd{};
@@ -1415,7 +1468,7 @@ class Engine {
         cmd.arg0 = gdesc_;
         cmd.arg1 = pos;
         cmd.arg2 = flags;
-        cmd.flags = prof_on_ ? TT_DS41_CMD_PROF : 0u;
+        cmd.flags = (prof_on_ ? TT_DS41_CMD_PROF : 0u) | ((slot & TT_DS41_CMD_SLOT_MASK) << TT_DS41_CMD_SLOT_SHIFT);
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
             rt_.session().write_root_l1(c, TT_BM_L1_CMD_ADDR + 4u, reinterpret_cast<const uint8_t *>(&cmd) + 4u, sizeof(cmd) - 4u);
         }
@@ -1674,7 +1727,8 @@ class Engine {
         ver_.ok = true;
     }
 
-    void write_verify_inputs(const std::vector<int32_t> &hist, uint32_t p0, uint32_t T, bool backup, bool capture_taps, bool save_logits) {
+    void write_verify_inputs(const std::vector<int32_t> &hist, uint32_t p0, uint32_t T, bool backup, bool capture_taps, bool save_logits,
+                             uint32_t slot = 0u) {
         constexpr uint32_t D = TT_DS41_DIM;
         const size_t rb = embd_rb_ ? embd_rb_ : (embd_rb_ = ds41_ggml_row_bytes(embd_->type, D));
         if (ver_emb_buf_.size() < size_t(T) * D) ver_emb_buf_.resize(size_t(T) * D);
@@ -1738,11 +1792,91 @@ class Engine {
         vd.cmask_ver_dram = ver_.cmask;
         vd.lane_out_dram = ver_.lane_out;
         vd.ixq_scr_dram = ver_.ixq_scr;
+        vd.base_slot = slot;
         ver_.last_T = T;
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
             rt_.session().write_dram(c, 0u, ver_.embed, ver_emb_buf_.data(), size_t(T) * D * 4u);
             rt_.session().write_dram(c, 0u, ver_.engram, ver_eng_buf_.data(), 2u * size_t(T) * TT_DS41_ENGRAM_IN * 2u);
             rt_.session().write_dram(c, 0u, ver_.rope, rope_all, size_t(T) * 3u * TT_DS41_ROPE_DIM * 4u);
+            rt_.session().write_dram(c, 0u, ver_.desc, &vd, sizeof(vd));
+        }
+    }
+
+    // D4b: prepare per-user embeddings, Engram rows, RoPE, and multi-slot Ds41VerifyDesc for B = 1..4 distinct user slots.
+    void write_batch_inputs(const std::vector<int32_t> *const *hists, const uint32_t *slots, const uint32_t *positions, uint32_t B,
+                            bool save_logits) {
+        constexpr uint32_t D = TT_DS41_DIM;
+        const size_t rb = embd_rb_ ? embd_rb_ : (embd_rb_ = ds41_ggml_row_bytes(embd_->type, D));
+        if (ver_emb_buf_.size() < size_t(B) * D) ver_emb_buf_.resize(size_t(B) * D);
+        if (ver_eng_buf_.size() < 2u * size_t(B) * TT_DS41_ENGRAM_IN) ver_eng_buf_.resize(2u * size_t(B) * TT_DS41_ENGRAM_IN);
+        int64_t rows[TT_DS41_MAX_VER][2][TT_DS41_ENGRAM_ROWS];
+        for (uint32_t t = 0u; t < B; ++t) engram_rows(*hists[t], positions[t], rows[t]);
+        struct BInCtx {
+            const Engine *self;
+            const std::vector<int32_t> *const *hists;
+            const uint32_t *positions;
+            uint32_t B;
+            size_t rb;
+            const int64_t (*rows)[2][TT_DS41_ENGRAM_ROWS];
+            float *emb;
+            uint16_t *eng;
+        } ctx{this, hists, positions, B, rb, rows, ver_emb_buf_.data(), ver_eng_buf_.data()};
+        ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t nt, void *p) {
+            const auto &c = *static_cast<const BInCtx *>(p);
+            const uint32_t total_jobs = c.B + c.B * 2u * TT_DS41_ENGRAM_ROWS;
+            const uint32_t j0 = total_jobs * tid / nt, j1 = total_jobs * (tid + 1u) / nt;
+            float row[TT_DS41_ENGRAM_DIM];
+            for (uint32_t j = j0; j < j1; ++j) {
+                if (j < c.B) {
+                    const uint32_t tok = uint32_t(c.hists[j]->at(c.positions[j]));
+                    ds41_dequant(c.self->embd_->type, c.self->embd_->data + size_t(tok) * c.rb, c.emb + size_t(j) * TT_DS41_DIM,
+                                 TT_DS41_DIM);
+                } else {
+                    const uint32_t idx = j - c.B;
+                    const uint32_t t = idx / (2u * TT_DS41_ENGRAM_ROWS);
+                    const uint32_t rem = idx % (2u * TT_DS41_ENGRAM_ROWS);
+                    const uint32_t L = rem / TT_DS41_ENGRAM_ROWS, r = rem % TT_DS41_ENGRAM_ROWS;
+                    ds41_dequant(c.self->etab_[L]->type, c.self->etab_[L]->data + size_t(c.rows[t][L][r]) * c.self->etab_rb_[L], row,
+                                 TT_DS41_ENGRAM_DIM);
+                    uint16_t *dst = c.eng + (size_t(L) * c.B + t) * TT_DS41_ENGRAM_IN + r * TT_DS41_ENGRAM_DIM;
+                    for (uint32_t d = 0u; d < TT_DS41_ENGRAM_DIM; ++d) dst[d] = q38_f32_to_bf16(row[d]);
+                }
+            }
+        }, &ctx);
+        float rope_all[TT_DS41_MAX_VER * 3u * TT_DS41_ROPE_DIM];
+        for (uint32_t t = 0u; t < B; ++t) {
+            const uint32_t pos = positions[t];
+            float *rp = rope_all + t * 3u * TT_DS41_ROPE_DIM;
+            fill_rope_row(pos, false, rp);
+            fill_rope_row(pos, true, rp + TT_DS41_ROPE_DIM);
+            fill_rope_row(pos > 0u ? pos - 1u : 0u, true, rp + 2u * TT_DS41_ROPE_DIM);
+        }
+        Ds41VerifyDesc vd{};
+        vd.p0 = 0u;
+        vd.T = B;
+        vd.ver_flags = TT_DS41_VER_MULTI | (save_logits ? TT_DS41_VER_SAVE_LOGITS : 0u);
+        vd.n_layers = n_layers();
+        vd.embed_dram = ver_.embed;
+        vd.engram_dram = ver_.engram;
+        vd.rope_dram = ver_.rope;
+        vd.ring_bak_dram = ver_.ring_bak;
+        vd.cmp_snap_dram = ver_.cmp_snap;
+        vd.tap_dram = ver_.tap;
+        vd.logits_dram = ver_.logits;
+        vd.q_scr_dram = ver_.q_scr;
+        vd.o_scr_dram = ver_.o_scr;
+        vd.cmask_ver_dram = ver_.cmask;
+        vd.lane_out_dram = ver_.lane_out;
+        vd.ixq_scr_dram = ver_.ixq_scr;
+        for (uint32_t t = 0u; t < B; ++t) {
+            vd.tok_pos[t] = positions[t];
+            vd.tok_slot[t] = slots[t];
+        }
+        ver_.last_T = B;
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            rt_.session().write_dram(c, 0u, ver_.embed, ver_emb_buf_.data(), size_t(B) * D * 4u);
+            rt_.session().write_dram(c, 0u, ver_.engram, ver_eng_buf_.data(), 2u * size_t(B) * TT_DS41_ENGRAM_IN * 2u);
+            rt_.session().write_dram(c, 0u, ver_.rope, rope_all, size_t(B) * 3u * TT_DS41_ROPE_DIM * 4u);
             rt_.session().write_dram(c, 0u, ver_.desc, &vd, sizeof(vd));
         }
     }

@@ -969,8 +969,8 @@ def test_a_deepseek_weights_directory_opens_deepseek_with_its_vocabulary_and_end
 
 def test_deepseek_refuses_the_qwen_only_options(fake_lib, tmp_path):
     d, pack = ds41_dir(tmp_path)
-    for kw in (dict(lab_pack=None), dict(lab_mtp=4), dict(lab_users=2), dict(lab_prefix_slots=4), dict(lab_router_fmt="bf16"),
-               dict(lab_expert_budget=50)):
+    for kw in (dict(lab_pack=None), dict(lab_mtp=4), dict(lab_users=5), dict(lab_prefix_slots=4), dict(lab_router_fmt="bf16"),
+               dict(lab_expert_budget=50), dict(lab_users=2, lab_dspark="/tmp/dspark.gguf")):
         args = dict(lab_mtp=None, context=32768, lab_pack=str(pack))
         args.update(kw)
         with pytest.raises(ValueError):
@@ -979,6 +979,27 @@ def test_deepseek_refuses_the_qwen_only_options(fake_lib, tmp_path):
         L.LabBackend(ns_for(fake_lib, tmp_path, lab_pack=str(pack)))
     with pytest.raises(ValueError, match="DeepSeek's"):
         L.LabBackend(ns_for(fake_lib, tmp_path, lab_dspark="/tmp/dspark.gguf"))
+
+
+def test_deepseek_multi_user_serves_concurrent_requests_via_parallel(fake_lib, tmp_path, clean_env):
+    d, pack = ds41_dir(tmp_path)
+    b = L.LabBackend(ns_for(fake_lib, d, lab_mtp=None, context=32768, lab_pack=str(pack), parallel=4))
+    info = b.start(lambda m: None)
+    assert b.ds41 and b.users == 4 and info["users"] == "4" and info["lab_users"] == "4"
+    for rid, ids in ((1, [5, 6, 7]), (2, [8, 9]), (3, [10, 11, 12, 13]), (4, [14, 15])):
+        b.submit(rid, GenRequest(max_new=5, ids=ids, sampling=None, keys={}))
+    done, toks = {}, {1: [], 2: [], 3: [], 4: []}
+    def on_ev(ev):
+        if ev.kind == "token":
+            toks[ev.rid].append(ev.token)
+        elif ev.kind == "done":
+            done[ev.rid] = ev
+    for _ in range(50):
+        act, q = b.step(on_ev, wait_ms=5)
+        if act == 0 and q == 0 and len(done) == 4:
+            break
+    assert len(done) == 4 and all(done[r].finish == "length" and len(toks[r]) == 5 for r in (1, 2, 3, 4))
+    b.close()
 
 
 def test_deepseek_accepts_dspark_and_adapt_options(fake_lib, tmp_path, clean_env):

@@ -53,6 +53,14 @@ def test_the_main_writes_json(tmp_path):
     assert a[a.index("--lab-dspark") + 1] == "D.gguf" and a[a.index("--lab-dspark-conf") + 1] == "0.5"
     assert a[a.index("--lab-dspark-block") + 1] == "5"
     assert a[a.index("--lab-adapt-every") + 1] == "32" and a[a.index("--lab-adapt-swaps") + 1] == "1"
+    out_p = tmp_path / "cfg_p4.json"
+    assert RC.main(["--tokenizer", "T", "--weights", str(w), "--pack", "P", "--out", str(out_p), "--parallel", "4"]) == 0
+    cfg_p = json.loads(out_p.read_text())
+    assert cfg_p["parallel"] == 4 and cfg_p["arch"] == "deepseek41"
+    with pytest.raises(SystemExit):
+        RC.build("T", str(w), "P", parallel=5)
+    with pytest.raises(SystemExit):
+        RC.build("T", str(w), "P", parallel=4, dspark="D.gguf")
 
 
 def test_the_tokenizer_writer_is_upstreams_unchanged():

@@ -20,6 +20,22 @@ static inline const float *ds41_ver_rope(uint32_t t, uint32_t which) {
     return (const float *)(TT_DS41_L1_VER_ROPE_ADDR + t * 768u + which * 256u);
 }
 
+static inline bool ds41_ver_multi(const Ds41VerifyDesc &v) {
+    return (v.ver_flags & TT_DS41_VER_MULTI) != 0u;
+}
+
+static inline uint32_t ds41_ver_pos(const Ds41VerifyDesc &v, uint32_t t) {
+    return ds41_ver_multi(v) ? v.tok_pos[t] : (v.p0 + t);
+}
+
+static inline Ds41AttnDesc ds41_ver_attn_for(const Ds41AttnDesc &base, const Ds41GlobalDesc &g, const Ds41VerifyDesc &v, uint32_t t) {
+    Ds41AttnDesc r = base;
+    if (ds41_ver_multi(v)) {
+        ds41_patch_slot_kv(r, g, v.tok_slot[t]);
+    }
+    return r;
+}
+
 // Multi-row (T <= 6, row1 = false) strip matmul across 112 helpers, double-buffered through both 160 KB staging slots.
 // x layout: [k/16][8 rows][16 cols] BF16 (x1 used for s >= n0).
 // Output:
@@ -329,7 +345,9 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
     const bool compressed = (a.flags & TT_DS41_ATT_COMPRESSED) != 0u;
     const bool kv_src = (a.flags & TT_DS41_ATT_KV_SOURCE) != 0u;
     const bool ix_src = (a.flags & TT_DS41_ATT_INDEX_SOURCE) != 0u;
-    const bool do_bak = (v.ver_flags & TT_DS41_VER_BACKUP) != 0u;
+    const Ds41GlobalDesc &gd = ds41_gdesc();
+    const bool multi = ds41_ver_multi(v);
+    const bool do_bak = !multi && (v.ver_flags & TT_DS41_VER_BACKUP) != 0u;
     const uint32_t ring_bak_layer = v.ring_bak_dram + layer * (TT_DS41_MAX_VER * 1024u);
     const uint32_t cmp_snap_layer = v.cmp_snap_dram + layer * (TT_DS41_MAX_VER * TT_DS41_CMP_STATE_BYTES);
 
@@ -369,10 +387,11 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
         const float *ag = (const float *)TT_BM_L1_SUB_BUF_ADDR;
         if (g_cfg.helper_idx < T) {
             const uint32_t t = g_cfg.helper_idx;
-            const uint32_t pos_t = v.p0 + t, slot = pos_t % TT_DS41_WINDOW;
+            const uint32_t pos_t = ds41_ver_pos(v, t), slot = pos_t % TT_DS41_WINDOW;
+            const uint32_t ring_t = a.ring_dram + (multi ? v.tok_slot[t] * gd.slot_ring_stride : 0u);
             const float *cs_t = ds41_ver_rope(t, compressed ? 1u : 0u);
-            if (T > 1u || do_bak) {
-                noc_read_async(g_cfg.dram_coord[slot & 7u], a.ring_dram + (slot >> 3) * 1024u, TT_DS41_L1_W_STAGE_ADDR + 0x2000u,
+            if (!multi && (T > 1u || do_bak)) {
+                noc_read_async(g_cfg.dram_coord[slot & 7u], ring_t + (slot >> 3) * 1024u, TT_DS41_L1_W_STAGE_ADDR + 0x2000u,
                                1024u, ID_SYNC);
                 noc_wait_id(NOC0_BASE, ID_SYNC);
                 noc_write_async(g_cfg.dram_coord[0], ring_bak_layer + t * 1024u, TT_DS41_L1_W_STAGE_ADDR + 0x2000u, 1024u, ID_SYNC);
@@ -399,7 +418,7 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
                 kvb[i] = q38_f32_to_bf16(kv[i]);
             }
             FENCE_L1();
-            noc_write_async(g_cfg.dram_coord[slot & 7u], a.ring_dram + (slot >> 3) * 1024u, TT_DS41_L1_W_STAGE_ADDR + 0x1000u,
+            noc_write_async(g_cfg.dram_coord[slot & 7u], ring_t + (slot >> 3) * 1024u, TT_DS41_L1_W_STAGE_ADDR + 0x1000u,
                             1024u, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
             round_contribute(0u, 0u, 0u, g_cfg.helper_idx, seq);
@@ -462,7 +481,8 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
     // 2b: Compressor + 16-helper parallel ix_wk + cmp_snap (only on the 8 kv_src layers)
     if (kv_src) {
         for (uint32_t t = 0u; t < T; ++t) {
-            const uint32_t pos_t = v.p0 + t;
+            const uint32_t pos_t = ds41_ver_pos(v, t);
+            const Ds41AttnDesc a_slot = ds41_ver_attn_for(a, gd, v, t);
             const float *csg_t = ds41_ver_rope(t, a.ratio == 2u ? 2u : 1u);
             const bool cmp_done = (a.ratio == 1u || (pos_t & 1u) == 1u);
             const bool do_ixk = cmp_done && ix_src;
@@ -478,7 +498,7 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
                 uint16_t *wk = (uint16_t *)(TT_DS41_L1_W_STAGE_ADDR + 0x4000u);
                 float *kout = (float *)(TT_DS41_L1_W_STAGE_ADDR + 0x6000u);
                 if (a.ratio == 2u) {
-                    noc_read_async(g_cfg.dram_coord[0], a.state_dram, TT_DS41_L1_W_STAGE_ADDR + 0x1000u, TT_DS41_CMP_STATE_BYTES,
+                    noc_read_async(g_cfg.dram_coord[0], a_slot.state_dram, TT_DS41_L1_W_STAGE_ADDR + 0x1000u, TT_DS41_CMP_STATE_BYTES,
                                    ID_SYNC);
                 }
                 noc_read_async(g_cfg.dram_coord[0], a.ixk_dram + (k * 8u) * TT_DS41_HEAD_DIM * 2u, TT_DS41_L1_W_STAGE_ADDR + 0x4000u,
@@ -542,7 +562,7 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
                 for (uint32_t i = 0u; i < TT_DS41_ROPE_DIM; ++i) {
                     mw[TT_DS41_ATT_MISC_CSG + i] = csgw[i];
                 }
-                Ds41AttnDesc a_t = a;
+                Ds41AttnDesc a_t = a_slot;
                 a_t.pos = pos_t;
                 if (!do_ixk) {
                     ds41_attn_compress_root(a_t, ckv, csc);
@@ -550,7 +570,7 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
                     float *lat = (float *)TT_DS41_L1_ROOT_VEC_ADDR + 2816u;
                     if (a.ratio == 2u) {
                         float *st = (float *)TT_DS41_L1_ROOT_STATE_ADDR;
-                        noc_read_async(g_cfg.dram_coord[0], a.state_dram, TT_DS41_L1_ROOT_STATE_ADDR, TT_DS41_CMP_STATE_BYTES,
+                        noc_read_async(g_cfg.dram_coord[0], a_slot.state_dram, TT_DS41_L1_ROOT_STATE_ADDR, TT_DS41_CMP_STATE_BYTES,
                                        ID_SYNC);
                         noc_wait_id(NOC0_BASE, ID_SYNC);
                         for (uint32_t d = 0u; d < TT_DS41_HEAD_DIM; ++d) {
@@ -575,13 +595,13 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
                     }
                     FENCE_L1();
                     const uint32_t row = pos_t / a.ratio;
-                    noc_write_async(g_cfg.dram_coord[row & 7u], a.ckv_dram + (row >> 3) * 1024u, TT_DS41_L1_ATT_OUT_ADDR, 1024u,
+                    noc_write_async(g_cfg.dram_coord[row & 7u], a_slot.ckv_dram + (row >> 3) * 1024u, TT_DS41_L1_ATT_OUT_ADDR, 1024u,
                                     ID_SYNC);
                     noc_wait_id(NOC0_BASE, ID_SYNC);
                     round_collect(16u, seq);
                     if (a.ratio == 2u) {
                         FENCE_L1();
-                        noc_write_async(g_cfg.dram_coord[0], a.state_dram, TT_DS41_L1_ROOT_STATE_ADDR, TT_DS41_CMP_STATE_BYTES,
+                        noc_write_async(g_cfg.dram_coord[0], a_slot.state_dram, TT_DS41_L1_ROOT_STATE_ADDR, TT_DS41_CMP_STATE_BYTES,
                                         ID_SYNC);
                         noc_wait_id(NOC0_BASE, ID_SYNC);
                     }
@@ -597,7 +617,7 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
                         kb[i] = q38_f32_to_bf16(key[i]);
                     }
                     FENCE_L1();
-                    noc_write_async(g_cfg.dram_coord[row & 7u], a.ik_dram + (row >> 3) * 256u, TT_DS41_L1_ATT_OUT_ADDR, 256u,
+                    noc_write_async(g_cfg.dram_coord[row & 7u], a_slot.ik_dram + (row >> 3) * 256u, TT_DS41_L1_ATT_OUT_ADDR, 256u,
                                     ID_SYNC);
                     noc_wait_id(NOC0_BASE, ID_SYNC);
                 }
@@ -633,7 +653,12 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
     ds41_prof(DS41_PD_A3);
 
     // 3b-q: Batched ix_wq_b once if any token in 0..T-1 needs scoring (n_cmp = (pos + 1) / ratio, exact match to ds41_attn_layer)
-    const bool any_scored = ix_src && (((v.p0 + T) / a.ratio) > TT_DS41_INDEX_TOPK);
+    uint32_t max_pos = 0u;
+    for (uint32_t t = 0u; t < T; ++t) {
+        const uint32_t pt = ds41_ver_pos(v, t);
+        if (pt > max_pos) max_pos = pt;
+    }
+    const bool any_scored = ix_src && (((max_pos + 1u) / a.ratio) > TT_DS41_INDEX_TOPK);
     if (any_scored) {
         const uint32_t kIxqStride = 64u * T * 64u;                        // 4 KB * T per chip (<= 24 KB)
         ++g_round;
@@ -673,11 +698,11 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
     // 3b: Per-token exact sparse top-k selection on ix_src layers -> saved in VER_TOPK[0..T-1]
     if (ix_src) {
         for (uint32_t t = 0u; t < T; ++t) {
-            const uint32_t pos_t = v.p0 + t;
+            const uint32_t pos_t = ds41_ver_pos(v, t);
             const float *cs_t = ds41_ver_rope(t, 1u);
             const uint32_t n_cmp = (pos_t + 1u) / a.ratio;
             const bool scored_t = n_cmp > TT_DS41_INDEX_TOPK;
-            Ds41AttnDesc a_t = a;
+            Ds41AttnDesc a_t = ds41_ver_attn_for(a, gd, v, t);
             a_t.pos = pos_t;
             a_t.cmask_dram = v.cmask_ver_dram + t * (TT_DS41_CAND_BLOCKS * 4u);
             ++g_round;
@@ -731,15 +756,17 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
     constexpr float kScale = 0.044194173824159216f;
     for (uint32_t t0 = 0u; t0 < T;) {
         // Root builds union KV table for [t0 .. t0 + T_sub - 1], shrinking T_sub if union exceeds L1 budget (T_sub=1 always fits).
+        const Ds41AttnDesc a_sub = ds41_ver_attn_for(a, gd, v, t0);
         ++g_round;
         seq = g_round;
         if (root) {
-            uint32_t T_sub = T - t0, nu_ckv = 0u, nw_all = 0u, w_start_0 = 0u;
+            uint32_t T_sub = multi ? 1u : (T - t0), nu_ckv = 0u, nw_all = 0u, w_start_0 = 0u;
+            const uint32_t pos_0 = ds41_ver_pos(v, t0);
             uint32_t *u_ckv = (uint32_t *)kUnionRows;
             uint8_t *u_mask = (uint8_t *)kUnionMask;
             for (;;) {
-                w_start_0 = (v.p0 + t0 + 1u > TT_DS41_WINDOW) ? (v.p0 + t0 + 1u - TT_DS41_WINDOW) : 0u;
-                nw_all = (v.p0 + t0 + T_sub) - w_start_0;
+                w_start_0 = (pos_0 + 1u > TT_DS41_WINDOW) ? (pos_0 + 1u - TT_DS41_WINDOW) : 0u;
+                nw_all = (pos_0 + T_sub) - w_start_0;
                 nu_ckv = 0u;
                 if (compressed) {
                     uint32_t ptr[TT_DS41_MAX_VER] = {}, len[TT_DS41_MAX_VER] = {};
@@ -812,7 +839,7 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
 
         auto win_addr_mq = [&](uint32_t idx, uint32_t off, uint32_t &ch, uint32_t &addr) {
             const uint32_t w_abs = w_start_0 + idx;
-            if (T > 1u && w_abs < v.p0 && w_abs + TT_DS41_WINDOW >= v.p0 && w_abs + TT_DS41_WINDOW < v.p0 + T) {
+            if (!multi && T > 1u && w_abs < v.p0 && w_abs + TT_DS41_WINDOW >= v.p0 && w_abs + TT_DS41_WINDOW < v.p0 + T) {
                 const uint32_t u = w_abs + TT_DS41_WINDOW - v.p0;
                 ch = 0u;
                 addr = ring_bak_layer + u * 1024u + off;
@@ -820,7 +847,7 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
             }
             const uint32_t slot = w_abs % TT_DS41_WINDOW;
             ch = slot & 7u;
-            addr = a.ring_dram + (slot >> 3) * 1024u + off;
+            addr = a_sub.ring_dram + (slot >> 3) * 1024u + off;
         };
 
         // 4p: 32 helpers read q_scr_dram directly for all T_sub tokens, apply RoPE, pack Q_strip[0..T_sub-1] -> SUB_BUF
@@ -886,7 +913,7 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
                 } else {
                     const uint32_t r = u_ckv[idx - nw_all];
                     ch = r & 7u;
-                    addr = a.ckv_dram + (r >> 3) * 1024u;
+                    addr = a_sub.ckv_dram + (r >> 3) * 1024u;
                 }
                 noc_read_async(g_cfg.dram_coord[ch], addr, TT_DS41_L1_W_STAGE_ADDR + j * 1024u, 1024u, ID_SYNC);
             }
@@ -927,7 +954,7 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
         seq = g_round;
         if (helper && g_cfg.helper_idx < TT_DS41_HEADS_CHIP * T_sub) {
             const uint32_t h_idx = g_cfg.helper_idx, lt = h_idx >> 4, hh = h_idx & 15u;
-            const uint32_t pos_t = v.p0 + t0 + lt;
+            const uint32_t pos_t = ds41_ver_pos(v, t0 + lt);
             const uint32_t w_start_t = (pos_t + 1u > TT_DS41_WINDOW) ? (pos_t + 1u - TT_DS41_WINDOW) : 0u;
             const uint32_t lo_w = w_start_t - w_start_0;
             const uint32_t hi_w = (pos_t + 1u) - w_start_0;
@@ -986,7 +1013,7 @@ static void ds41_ver_engram(const Ds41TailDesc &ed, const Ds41VerifyDesc &v, uin
                 } else {
                     const uint32_t r = u_ckv[idx - nw_all];
                     ch = r & 7u;
-                    addr = a.ckv_dram + (r >> 3) * 1024u + sl16 * 64u;
+                    addr = a_sub.ckv_dram + (r >> 3) * 1024u + sl16 * 64u;
                 }
                 if (++rd == 64u) {
                     noc_wait_id(NOC0_BASE, ID_SYNC);
@@ -1837,6 +1864,9 @@ static_assert(sizeof(Ds41VerUniqRes) == 20u);
             noc_read_async(g_cfg.dram_coord[0], ld.attn_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 16384u, ID_SYNC);
             noc_wait_id(NOC0_BASE, ID_SYNC);
             auto *mw = (uint32_t *)TT_DS41_L1_ATT_MISC_ADDR;
+            if (!ds41_ver_multi(v)) {
+                ds41_patch_slot_kv(*(Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR, g, v.base_slot);
+            }
             mw[TT_DS41_ATT_MISC_EPS] = q38_f32_to_u32(g.eps);
             mcast_all_src_dst(TT_DS41_L1_ATT_MISC_ADDR, TT_DS41_L1_ATT_MISC_ADDR, 16384u);
             round_release(g_round);
@@ -1911,7 +1941,8 @@ static_assert(sizeof(Ds41VerUniqRes) == 20u);
         const Ds41LayerDesc &ld = ds41_ldesc(l);
         noc_read_async(g_cfg.dram_coord[0], ld.attn_misc_dram, TT_DS41_L1_GEN_SCRATCH_ADDR, sizeof(Ds41AttnDesc), ID_SYNC);
         noc_wait_id(NOC0_BASE, ID_SYNC);
-        const Ds41AttnDesc ad = *(const Ds41AttnDesc *)TT_DS41_L1_GEN_SCRATCH_ADDR;
+        Ds41AttnDesc ad = *(const Ds41AttnDesc *)TT_DS41_L1_GEN_SCRATCH_ADDR;
+        ds41_patch_slot_kv(ad, g, v.base_slot);
         // Restore ring slots in reverse order (T-1 down to keep) in case any wrap occurred (never for T<=6 < 128, still safe)
         const uint32_t ring_bak_layer = v.ring_bak_dram + l * (TT_DS41_MAX_VER * 1024u);
         for (uint32_t t = v.T; t-- > keep;) {

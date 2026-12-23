@@ -30,9 +30,14 @@ READY_S = 3600
 def build(tokenizer: str, weights: str, pack: str, context: int = 131072, prefill_min: int | None = None, replay_records: str | None = None,
           replay_gate: str | None = None, lab_lib: str | None = None, cpus: str | None = None, port: int = 8080, log: str | None = None,
           ready_s: int = READY_S, dspark: str | None = None, dspark_conf: float | None = None, dspark_cum: float | None = None,
-          dspark_block: int | None = None, adapt_every: int | None = None, adapt_swaps: int | None = None) -> dict:
+          dspark_block: int | None = None, adapt_every: int | None = None, adapt_swaps: int | None = None,
+          parallel: int | None = None) -> dict:
     if not 4096 <= context <= 1048576:
         raise SystemExit(f"--context {context}: DeepSeek serves 4,096 .. 1,048,576")
+    if parallel is not None and not 1 <= parallel <= 4:
+        raise SystemExit(f"--parallel {parallel}: DeepSeek D4b serves 1..4 users")
+    if parallel is not None and parallel > 1 and dspark:
+        raise SystemExit("--parallel > 1 does not combine with --dspark")
     if not (Path(weights) / "ds41-bfp4e-bfp8d.ttq").is_file():
         raise SystemExit(f"{weights}: no ds41-bfp4e-bfp8d.ttq")
     args = ["--backend", "lab", "--lab-model", str(weights), "--lab-pack", str(pack), "--context", str(context)]
@@ -57,7 +62,7 @@ def build(tokenizer: str, weights: str, pack: str, context: int = 131072, prefil
     for flag, value in (("--replay-records", replay_records), ("--replay-gate", replay_gate)):
         if value is not None:
             args += [flag, str(value)]
-    return {
+    cfg = {
         "engine": "strata",
         "exe": str(REPO / "tt" / "engine" / "strata-tt-engine"),
         "args": args,
@@ -74,6 +79,9 @@ def build(tokenizer: str, weights: str, pack: str, context: int = 131072, prefil
         "host": "127.0.0.1",
         "port": port,
     }
+    if parallel is not None and parallel > 1:
+        cfg["parallel"] = int(parallel)
+    return cfg
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -90,6 +98,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dspark-block", type=int, default=None, help="DSpark max draft block size 1..5 (--lab-dspark-block)")
     p.add_argument("--adapt-every", type=int, default=None, help="LFU-decay expert swap period (--lab-adapt-every; 0 = static)")
     p.add_argument("--adapt-swaps", type=int, default=None, help="LFU-decay max swaps per layer (--lab-adapt-swaps)")
+    p.add_argument("--parallel", type=int, default=None, help="Q-D D4b: concurrent user slots 1..4 (writes \"parallel\": N)")
     p.add_argument("--replay-records", default=None)
     p.add_argument("--replay-gate", choices=("require", "report"), default=None)
     p.add_argument("--lab-lib", default=None)
@@ -99,7 +108,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--ready-s", type=int, default=READY_S)
     ns = p.parse_args(argv)
     cfg = build(ns.tokenizer, ns.weights, ns.pack, ns.context, ns.prefill_min, ns.replay_records, ns.replay_gate, ns.lab_lib, ns.cpus,
-                ns.port, ns.log, ns.ready_s, ns.dspark, ns.dspark_conf, ns.dspark_cum, ns.dspark_block, ns.adapt_every, ns.adapt_swaps)
+                ns.port, ns.log, ns.ready_s, ns.dspark, ns.dspark_conf, ns.dspark_cum, ns.dspark_block, ns.adapt_every, ns.adapt_swaps,
+                ns.parallel)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")
     print(f"wrote {ns.out}")
     return 0

@@ -50,6 +50,7 @@ EV_ADMIT, EV_PROGRESS, EV_TOKEN, EV_DONE = 0, 1, 2, 3   # strata_lab.h enum stra
 EV_KIND = {EV_ADMIT: "admit", EV_PROGRESS: "progress", EV_TOKEN: "token", EV_DONE: "done"}
 NO_SLOT = 0xFFFFFFFF                  # strata_lab_event.slot of a queued request that ended before admission
 MAX_USERS = 8
+DS41_MAX_USERS = 4                    # Q-D D4b: DeepSeek concurrent user slots (1..4)
 STEP_WAIT_MS = 100
 REPLAY_RID0 = 1 << 62                 # rids of the start-up replay's requests on a multi-user engine (the server's start at 1)
 ERR_LEN = 1024
@@ -514,8 +515,11 @@ class LabBackend:
         self.expert_profile_path = getattr(ns, "lab_expert_profile", None)
         self._has_qwen_tier_opts = any(x is not None for x in (b, sp, self.expert_profile_path))
         self._has_tier_opts = self._has_qwen_tier_opts or any(x is not None for x in (ae, asw))
-        # Q-L C1: user slots (--lab-users, else the server's --batch N, at most 8) and the prefix cache (--lab-prefix-slots)
-        lu, batch = getattr(ns, "lab_users", None), getattr(ns, "batch", None)
+        # Q-L C1 / Q-D D4b: user slots (--lab-users, else the server's --batch / --parallel N) and the prefix cache (--lab-prefix-slots)
+        lu = getattr(ns, "lab_users", None)
+        batch = getattr(ns, "batch", None)
+        if batch is None:
+            batch = getattr(ns, "parallel", None)
         if lu is not None and not 1 <= int(lu) <= MAX_USERS:
             raise ValueError(f"--lab-users must be in 1..{MAX_USERS}, got {lu}")
         self.users_asked = int(lu) if lu is not None else (int(batch) if batch is not None and int(batch) > 1 else 1)
@@ -584,7 +588,8 @@ class LabBackend:
                                          ("--lab-router-fmt / --lab-shexp-fmt / --lab-decode-hifi2",
                                           self.router_fmt != 0 or self.shexp_fmt != 0 or self.decode_precision != 0),
                                          ("the Qwen expert-tier flags", self._has_qwen_tier_opts),
-                                         (f"{self.users} users (D4a serves one)", self.users != 1),
+                                         (f"{self.users} users (D4b serves 1..{DS41_MAX_USERS})", not 1 <= self.users <= DS41_MAX_USERS),
+                                         ("DSpark with multi-user (users > 1)", self.users > 1 and bool(self.dspark_path)),
                                          ("the prefix cache and its tiers, prompt segments",
                                           self.prefix_slots != 0 or self.prefix_ram_mib != 0 or self.prefix_ssd_mib != 0 or
                                           self.prefill_segment != 0)) if cond]
@@ -692,9 +697,9 @@ class LabBackend:
         return pairs
 
     def _start_ds41(self, log: Callable[[str], None]) -> dict[str, str]:
-        """Q-D D4a: open DeepSeek-V4.1-Flash (one user), then the start-up replay as for Qwen."""
+        """Q-D D4a/D4b: open DeepSeek-V4.1-Flash (1..4 users), then the start-up replay as for Qwen."""
         log(f"lab: {self.api.version} from {self.lib_path}; opening DeepSeek-V4.1-Flash {self.model_dir} with the pack {self.pack_dir} "
-            f"(context {self.context}, prefill from "
+            f"(context {self.context}, {self.users} user{'s' if self.users > 1 else ''}, prefill from "
             f"{'never (decode only)' if self.prefill_min == PREFILL_NEVER else (self.prefill_min or 'the default')} positions"
             f"{f', dspark {self.dspark_path}' if self.dspark_path else ''}"
             f"{f', adapt_every {self.adapt_every}' if self.adapt_every not in (0, ADAPT_OFF) else ''})")
@@ -703,7 +708,7 @@ class LabBackend:
         def run():
             try:
                 box["h"] = self.api.open(str(self.model_dir), self.context, 0, adapt_every=self.adapt_every, adapt_swaps=self.adapt_swaps,
-                                         pack_dir=str(self.pack_dir), prefill_min=self.prefill_min,
+                                         users=self.users, pack_dir=str(self.pack_dir), prefill_min=self.prefill_min,
                                          dspark_path=str(self.dspark_path) if self.dspark_path else None,
                                          dspark_conf=self.dspark_conf, dspark_cum=self.dspark_cum, dspark_block=self.dspark_block)
             except BaseException as e:                    # noqa: BLE001
@@ -717,18 +722,19 @@ class LabBackend:
             raise box["error"]
         self.h = box["h"]
         info = self.api.info(self.h)
-        if info.get("model") != "deepseek-v4.1-flash" or int(info["users"]) != 1:
-            raise LabError(f"the library opened {info.get('model')} with {info['users']} users, not DeepSeek-V4.1-Flash with one")
+        if info.get("model") != "deepseek-v4.1-flash" or int(info["users"]) != self.users:
+            raise LabError(f"the library opened {info.get('model')} with {info['users']} users, not DeepSeek-V4.1-Flash with {self.users}")
         self.vocab = int(info["vocab"])
         self.eos_ids = tuple(info["eos_ids"]) or EOS_IDS
         dspark_blk = int(info.get("mtp_k") or 0)
-        log(f"lab: DeepSeek loaded in {info['load_s']} s, {info['dram_mib_per_chip']} MB a chip, vocabulary {self.vocab}, end tokens "
-            f"{list(self.eos_ids)}, prefill from {info['prefill_min']} positions"
+        log(f"lab: DeepSeek loaded in {info['load_s']} s, {info['dram_mib_per_chip']} MB a chip, {info['users']} user slots, "
+            f"vocabulary {self.vocab}, end tokens {list(self.eos_ids)}, prefill from {info['prefill_min']} positions"
             f"{f', DSpark block {dspark_blk}' if dspark_blk else ''}")
         self.decode = "ds41-dspark" if self.dspark_path else "ds41"
         pairs = {"backend": "lab", "decode": self.decode, "lab_model": info["model"], "lab_build": info["build"].replace(" ", "_"),
-                 "lab_weights": info["weights"].split()[0], "lab_context": str(info["context"]), "users": "1",
-                 "lab_decode_image": info["decode_image"], "lab_dram_mib_per_chip": str(info["dram_mib_per_chip"]),
+                 "lab_weights": info["weights"].split()[0], "lab_context": str(info["context"]), "users": str(info["users"]),
+                 "lab_users": str(info["users"]), "lab_decode_image": info["decode_image"],
+                 "lab_dram_mib_per_chip": str(info["dram_mib_per_chip"]),
                  "lab_load_s": str(info["load_s"]), "lab_prefill_min": str(info["prefill_min"]), "prefix_cache": "off"}
         if info.get("mtp_k"):
             pairs["lab_dspark_block"] = str(info["mtp_k"])

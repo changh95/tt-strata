@@ -85,7 +85,7 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
     std::string prompts, out, dump_out;
     uint32_t max_new = 96u, dump_pos = 0xFFFFFFFFu;
     bool prefill = false, profile = false;
-    uint32_t prefill_min = 1u, verify_T = 0u, verify_bad = 0u;
+    uint32_t prefill_min = 1u, verify_T = 0u, verify_bad = 0u, batch_n = 1u;
     std::string profile_out, verify_oracle, dspark_dump;
     for (int i = 2; i < argc; ++i) {
         const std::string a = argv[i];
@@ -115,6 +115,7 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         else if (a == "--dspark-cum" && hv) o.dspark_cum = std::stof(argv[++i]);
         else if (a == "--dspark-block" && hv) o.dspark_block = uint32_t(std::stoul(argv[++i]));
         else if (a == "--dspark-dump" && hv) dspark_dump = argv[++i];
+        else if (a == "--batch" && hv) batch_n = uint32_t(std::stoul(argv[++i]));
         else if (a == "--device") {}
         else {
             std::fprintf(stderr, "ds41-run: unknown argument %s\n", a.c_str());
@@ -125,6 +126,11 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         std::fprintf(stderr, "ds41-run: --weights, --pack, --prompts and --out are required\n");
         return 2;
     }
+    if (batch_n < 1u || batch_n > TT_DS41_MAX_USERS) {
+        std::fprintf(stderr, "ds41-run: --batch must be in [1, %u]\n", TT_DS41_MAX_USERS);
+        return 2;
+    }
+    o.users = batch_n;
     o.dump = dump_pos != 0xFFFFFFFFu;
     o.cold_arena = prefill;                                              // the prefill computes the cold experts on the device (D3-5b-5)
     std::vector<std::pair<std::string, std::vector<int32_t>>> items;
@@ -172,6 +178,119 @@ int run_ds41_run(TtFirmwareBackend backend, int argc, char **argv) {
         ddump.flush();
     };
     eng.set_profile(profile);
+    if (batch_n > 1u) {
+        struct BSlot {
+            bool used = false, eos = false;
+            size_t item_idx = 0u;
+            std::string name;
+            std::vector<int32_t> prompt, hist, gen;
+            uint32_t pos = 0u;
+            double ms_share = 0.0, lane_share = 0.0;
+        };
+        std::vector<BSlot> slots(batch_n);
+        size_t next_item = 0u, finished = 0u;
+        uint64_t rounds_b[TT_DS41_MAX_USERS + 1u] = {};
+        double ms_b[TT_DS41_MAX_USERS + 1u] = {}, lane_b[TT_DS41_MAX_USERS + 1u] = {};
+        std::vector<std::string> out_rows(items.size());
+        while (finished < items.size()) {
+            for (uint32_t u = 0u; u < batch_n && next_item < items.size(); ++u) {
+                if (slots[u].used) continue;
+                BSlot &s = slots[u];
+                s.used = true;
+                s.eos = false;
+                s.item_idx = next_item++;
+                s.name = items[s.item_idx].first;
+                s.prompt = items[s.item_idx].second;
+                s.hist = s.prompt;
+                s.gen.clear();
+                s.ms_share = 0.0;
+                s.lane_share = 0.0;
+                const uint32_t before = uint32_t(s.prompt.size()) - 1u;
+                uint32_t p = 0u;
+                if (prefill && before > 0u && before >= prefill_min) {
+                    double pfs = 0.0;
+                    for (uint32_t p0 = 0u; p0 < before; p0 += ds41host::Engine::kPfChunk) {
+                        const uint32_t n = std::min<uint32_t>(ds41host::Engine::kPfChunk, before - p0);
+                        pfs += eng.prefill_chunk(s.hist, p0, n, -1, nullptr, {}, u);
+                    }
+                    std::fprintf(stderr, "[ds41-run] slot %u %s: prefill of %u positions in %.3f s\n", u, s.name.c_str(), before, pfs);
+                    p = before;
+                }
+                for (; p < before; ++p) {
+                    (void)eng.step(s.hist, p, false, nullptr, nullptr, false, false, u);
+                }
+                s.pos = before;
+            }
+            uint32_t act_u[TT_DS41_MAX_USERS] = {}, act_pos[TT_DS41_MAX_USERS] = {};
+            const std::vector<int32_t> *act_hist[TT_DS41_MAX_USERS] = {};
+            uint32_t B = 0u;
+            for (uint32_t u = 0u; u < batch_n; ++u) {
+                if (!slots[u].used) continue;
+                act_u[B] = u;
+                act_pos[B] = slots[u].pos;
+                act_hist[B] = &slots[u].hist;
+                ++B;
+            }
+            if (B == 0u) break;
+            uint32_t out_tok[TT_DS41_MAX_USERS] = {};
+            double bms = 0.0;
+            eng.step_batch(act_hist, act_u, act_pos, B, out_tok, nullptr, false, &bms);
+            const double blane = eng.last_lane_ms();
+            ++rounds_b[B];
+            ms_b[B] += bms;
+            lane_b[B] += blane;
+            for (uint32_t i = 0u; i < B; ++i) {
+                const uint32_t u = act_u[i];
+                BSlot &s = slots[u];
+                const int32_t tok = int32_t(out_tok[i]);
+                s.gen.push_back(tok);
+                s.ms_share += bms / double(B);
+                s.lane_share += blane / double(B);
+                if (uint32_t(tok) == eng.eos()) s.eos = true;
+                ++s.pos;
+                s.hist.push_back(tok);
+                if (s.eos || s.gen.size() >= max_new || s.pos >= o.max_ctx) {
+                    const double mpt = s.gen.empty() ? 0.0 : s.ms_share / double(s.gen.size());
+                    const double lpt = s.gen.empty() ? 0.0 : s.lane_share / double(s.gen.size());
+                    std::ostringstream row;
+                    row << "{\"name\": \"" << s.name << "\", \"prompt_ids\": [";
+                    for (size_t k = 0; k < s.prompt.size(); ++k) row << (k ? "," : "") << s.prompt[k];
+                    row << "], \"ids\": [";
+                    for (size_t k = 0; k < s.gen.size(); ++k) row << (k ? "," : "") << s.gen[k];
+                    row << "], \"eos\": " << (s.eos ? "true" : "false") << ", \"ms_per_token\": " << mpt
+                        << ", \"lane_ms_per_token\": " << lpt << "}\n";
+                    out_rows[s.item_idx] = row.str();
+                    std::fprintf(stderr, "[ds41-run] [batch=%u slot=%u] %s: %zu prompt + %zu new (%.1f ms/tok eff [%.1f tok/s], lane %.1f)\n",
+                                 batch_n, u, s.name.c_str(), s.prompt.size(), s.gen.size(), mpt, mpt > 0.0 ? 1000.0 / mpt : 0.0, lpt);
+                    s.used = false;
+                    ++finished;
+                }
+            }
+        }
+        for (const std::string &r : out_rows) fo << r;
+        fo.flush();
+        for (uint32_t B = 1u; B <= batch_n; ++B) {
+            if (rounds_b[B] == 0u) continue;
+            const double rnd_ms = ms_b[B] / double(rounds_b[B]);
+            const double agg_tps = 1000.0 * double(B) / rnd_ms;
+            const double usr_tps = 1000.0 / rnd_ms;
+            std::fprintf(stderr, "[ds41-run] batch B=%u summary: %llu rounds, %.1f ms/round -> %.1f tok/s agg (%.1f tok/s/user, lane %.1f ms/round)\n",
+                         B, (unsigned long long)rounds_b[B], rnd_ms, agg_tps, usr_tps, lane_b[B] / double(rounds_b[B]));
+        }
+        if (profile) {
+            for (uint32_t b = 0u; b < ds41host::Profile::kBuckets; ++b) {
+                if (eng.profile().dec[b].n == 0u) continue;
+                std::string label = "batch decode, positions from " + std::to_string(ds41host::Profile::kBucketLo[b]);
+                ds41run_host::prof_print(label.c_str(), eng.profile().dec[b], ds41run_host::kDecStage, DS41_PD_N, 1.0);
+            }
+        }
+        if (o.adapt_every > 0u) {
+            std::fprintf(stderr, "[ds41-run] LFU adapt: %llu swaps in %.1f ms total (%.2f ms/swap)\n",
+                         (unsigned long long)eng.adapt_swaps_done(), eng.adapt_total_ms(),
+                         eng.adapt_swaps_done() ? eng.adapt_total_ms() / double(eng.adapt_swaps_done()) : 0.0);
+        }
+        return 0;
+    }
     for (size_t it = 0; it < items.size(); ++it) {
         const auto &[name, prompt] = items[it];
         eng.reset_profile();
