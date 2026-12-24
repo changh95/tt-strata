@@ -1,4 +1,4 @@
-# Project state (as of 2026-12-23, evening)
+# Project state (as of 2026-12-24, night)
 
 - **M0** done (tag `m0`). **M1** done on the Galaxy (tag `m1`, 2026-11-12) and verified on T2 QuietBox 2 (2026-12-02, stages A-E): unmodified Strata server -> `strata-tt-engine` -> 4 Blackhole chips (2x p300c in a ring, using the demo's public QuietBox 2 profile per ADR-017), Qwen3.8-Flash-Next (all 512 experts, BF4), G5 replay 96/96, G7 49/50, G8/G9 pass, G6 reported (top-1 87.37%, KL 0.142). Stage E (`docs/tt/host-t2.md`): 7.2 GB/s per-chip host read on Gen4 x4, read-only anon pins work, KMD pins not limited by `ulimit -l`. No new tags (owner, 2026-12-02: push small commits to `main` of the private repo).
 - **Targets (owner, 2026-11-19 and 2026-12-01):** T2 = QuietBox 2 (4 Blackhole chips in one ring; Qwen3.8-Flash-Next first, then DeepSeek V4.1-Flash with a host tier); T1 = one p150a (Qwen, single chip, tiered experts, PCIe Gen5 x16). The Galaxy was only a dev machine and is no longer used.
@@ -113,8 +113,22 @@
     **`B = 4` & `B = 2` 13/13 bit-identical** vs `B = 1` Wave 3A, **13/13 repeated-run determinism**, static agg throughput
     **19.6 / 23.9 / 25.8 / 28.6 tok/s** (`B = 1 / 2 / 3 / 4`, up to 31.2 tok/s eff); unmodified Strata 0.2.13 HTTP Server `"parallel": 4`
     E2E PASS (4 concurrent GSM8K 4/4 `overlap=True`, 4 mixed greedy/SSE/sampled 4/4, mid-stream cancel + recovery PASS, `server_rc=0`,
-    `chips_free_s=0.0 s`, 0 AER, 1,350 MHz, peak 67.5 C). Next: D4c (DeepSeek prefix cache/tiers), DeepSeek-V4.1-Flash-1214 (once pack
-    is downloaded), or B=4 CPU lane optimization (`m5_lane_wait` = 46.4%).
+    `chips_free_s=0.0 s`, 0 AER, 1,350 MHz, peak 67.5 C).
+  - **Track A-1 (`Q-D D4c` Prefix Tiers + `SAVE`/`RESTORE` + `C3` Interleave) & Track A-2 (AVX-512 `IQ1_M` + Parallel LFU + Hybrid `D4b`+DSpark) PASS (2026-12-24, queue379 `qld15a-0568f733a` & queue380 `qld15b-cc8dd36f3`):**
+    - Spill-free AVX-512 `ds41_iq1m_rows_nt` + fused `phase_a`/`quant_h` (`_out/test-ds41-lane` 0 diffs, `IQ1_M` `T=6` **2.16x faster**);
+      silicon `batch4_s13` **13/13 bit-identical** vs Wave 3A, `B=4` **29.5 tok/s agg** (`135.6 ms/rnd`, `m5_lane_wait` -13.8 to -15.3%).
+    - `ds41_prefix_tier.h` (0 GDDR6 cost: 1K=8.15 MiB, 32K=105 MiB, 128K=405 MiB; RAM LRU, `*.ds41pfx` SSD tier, `DS41PFX1` `SAVE`/`RESTORE`,
+      exact even-boundary snapshots), `C3` `--lab-prefill-segment >= 2048`, Hybrid `users=1..4` + DSpark (`+68 B` firmware), 14-thread
+      `lane_pool`-parallelized LFU swap (`swap_expert_parallel()`).
+    - Unmodified Strata 0.2.13 HTTP Server (`serve_hybrid`, `"parallel": 4` + DSpark + parallel LFU + RAM prefix 1 GiB + `C3` `prefill_segment=2048`):
+      Phase 0 solo B=1 DSpark 4/4 (30.6-31.3 tok/s decode, 23.4 peak E2E), Phase A B=4 4/4 (`22.3 agg tok/s` E2E, `overlap=True`),
+      Phase B `C3` 18 SSE chunks streamed during 6.2K prefill (`max_gap=30.7 s` vs 90.8 s), Phase C multi-turn `6,210/6,230` reused
+      (**warm TTFT 0.69 s vs cold 90.81 s = 131.6x**; 24 MiB 4-chip restore 6 ms), `server_rc=0`, `chips_free_s=0.0 s`, 0 AER, peak 63.8 C.
+    - `ds41_prefix_gate.py` (DSpark ON): RAM hit (`L=2048,4096`) **64/64 & 37/37 bit-exact**, SSD spill/reload (`11 stored`, `2 loaded`,
+      `keep.q38pfx` untouched) **64/64 bit-exact**, `SAVE` + fresh process `RESTORE` (`DS41PFX1`, 43.6 / 45.4 ms) **37/37 bit-exact**
+      vs cold & warm, 0 AER, 1,350 MHz, peak 64.3 C.
+    - Track A-3 (`DeepSeek-V4.1-Flash-1214` `--ple` schema) landed & unit-verified (39/39 pytest, `tokenizer-ds41-1214` built);
+      `dl-ds1214` pack download resumed for conversion & silicon gate.
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".

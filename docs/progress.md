@@ -1561,3 +1561,45 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
       `T=0.7`) **4 / 4 PASS** in 17.07 s (slot reuse + mixed sampling verified), **Phase C** (mid-stream cancel + recovery GSM8K
       `gsm8k-006`) **PASS** (`23.6 tok/s` solo decode), graceful `SIGTERM` (`server_rc=0`, `chips_free_s=0.0 s`, peak 63.3 C).
   - Evidence: `<data>/probes/p1/ql/d14a`. **Q-D D4b complete.**
+- **2026-12-24 — Track A-1 (`Q-D D4c` Prefix Tiers + `SAVE`/`RESTORE` + `C3` Interleaved Prefill) & Track A-2 (Speed Wave 2 + Hybrid `D4b`+DSpark) PASS (queue379 `qld15a-0568f733a` & queue380 `qld15b-cc8dd36f3`, commits `dc7f99500`..`cc8dd36f3`):**
+  - **Track A-3 prep (`dc7f99500`)**: Added backward-compatible mainline `llama.cpp --ple` GGUF schema support for
+    `DeepSeek-V4.1-Flash-1214` in `tt/ref/ds_ref.py`, `tt/lab/convert/convert_ds41.py`, `ds41_engine.h`, and
+    `tt/tests/test_ds1214_schema.py` (39/39 pytest PASS including real 1214 shard-1 header verification + synthetic byte-for-byte
+    TTQ round-trip; `tokenizer-ds41-1214` generated cleanly). Background download `dl-ds1214` in progress.
+  - **Track A-2 CPU Lane AVX-512 `IQ1_M` Overhaul (`b6960c3bb`, queue379 `qld15a-0568f733a`)**:
+    - Replaced upstream `rows_m_nt`'s register-spilling `IQ1_M` path (167 vector stack ops) with `NT<=3` register-tiled / L1d-wide
+      AVX-512 `ds41_iq1m_rows_nt` (0 ZMM spills for `NT<=4`), layer-shared `iq1m_pre`, `tok_count`-ordered 256-row `phase_a` with
+      fused `q8k_quant_avx2`, and 64B-aligned `phase_b` (`_out/test-ds41-lane` 0 bit diffs across `nt=1..8`, `types 29/29` `T=6`
+      window **2.803 -> 1.296 ms**, **2.16x faster**).
+    - Silicon `batch4_s13` (`ds41-run --batch 4 --profile`, 1,350 MHz, peak 63.8 C, 0 AER/IOMMU): **13 / 13 bit-identical** vs
+      Wave 3A; **`B = 4` agg 28.4 -> 29.5 tok/s** (`140.9 -> 135.6 ms/round`, `-5.3 ms/round`), `m5_lane_wait` **29.0 -> 25.0 ms
+      (-13.8%, pos>=0)** / **25.3 -> 21.5 ms (-15.3%, pos>=512)**.
+  - **Track A-1 + A-2 Serving Integration (`c7aab0ad5`, `0568f733a`, `cc8dd36f3`, queue380 `qld15b-cc8dd36f3`)**:
+    - Implemented `ds41_prefix_tier.h` (4-chip striped save / parallel broadcast restore + read-back fence for replicated MQA KV/rings,
+      0 GDDR6 cost: 1K=8.15 MiB, 4K=17.5 MiB, 32K=105 MiB, 128K=405 MiB; RAM LRU, `*.ds41pfx` SSD tier with `O_DIRECT` + `tmpfs`
+      fallback, `DS41PFX1` `SAVE`/`RESTORE` session files with FNV-1a checksum), exact even-boundary snapshotting (`on_before_last`
+      + `commit_tail`), `C3` interleaved prefill (`--lab-prefill-segment >= 2048 --lab-interleave-rounds 1..16`, zero firmware image
+      switch), Hybrid `D4b` + DSpark (`users = 1..4` with per-slot 16 KB DSpark rings, `+68 B` firmware, lazy host tap ring during
+      `B>=2` + auto-flush when `B==1`), zero-eviction `drop_record_cache()`, and 14-thread `lane_pool`-parallelized LFU swap
+      `swap_expert_parallel()` (replacing a 15th spin-yielding `swap_thr_` that preempted `lane_pool` workers in queue379).
+    - **Unmodified Strata 0.2.13 HTTP Server E2E (`serve_hybrid`, `"parallel": 4` + DSpark + parallel LFU + RAM prefix 1 GiB + `C3`
+      `prefill_segment=2048 --interleave-rounds 2`, 1,350 MHz, peak 63.8 C, 0 AER/IOMMU)**:
+      - Loaded in `105.0 s` (`106.1 s` HTTP ready, `30,957 MB/chip` GDDR6).
+      - **Phase 0 (solo `B=1` DSpark on `parallel=4`)**: **4 / 4 GSM8K**, E2E avg **18.9 tok/s** / peak **23.4 tok/s** (decode
+        **30.6 tok/s** on req 3, **31.3 tok/s** on recovery req 13).
+      - **Phase A (`B=1 -> B=4 -> B=1` hybrid concurrent GSM8K)**: **4 / 4 GSM8K**, `overlap=True`, **543 tok / 24.33 s = 22.3 agg
+        tok/s** E2E incl. prompts (3.0x faster than queue379's 77.96 s).
+      - **Phase B (`C3` interleaved prefill)**: 6,199-token cold prefill (`pf_ttft=90.81 s`), active SSE decoder streamed **18 chunks
+        during prefill** (`max_gap=30.7 s` vs 90.8 s stall, 3.0x lower stall).
+      - **Phase C (multi-turn `D4c` RAM prefix reuse + cancel + recovery)**: `6,210 / 6,230` tokens reused -> **warm TTFT 0.69 s vs
+        cold 90.81 s (131.61x speedup)**; 24 MiB 4-chip restore in **6 ms (4.0 GB/s)**, 220 MiB save in **44 ms (5.0 GB/s)**;
+        cancel + recovery GSM8K PASS (`23.0 tok/s` E2E / `31.3 tok/s` decode), `server_rc=0`, `chips_free_s=0.0 s`.
+    - **`D4c` Exact Prefix + SSD Spill + `SAVE`/`RESTORE` Gate (`ds41_prefix_gate.py`, DSpark ON, 1,350 MHz, peak 64.3 C, 0 AER/IOMMU)**:
+      - **RAM hit (`L=2048+256` & `L=4096+256`)**: `RESUME == reused == L`, **64/64 & 37/37 tokens bit-exact** vs cold (`ttft 6.32 s`
+        vs `29.39 s` / `6.34 s` vs `54.49 s`, 4.65x / 8.59x; decode 25.1 / 23.8 tok/s).
+      - **SSD tier spill & reload (`RAM 40 MiB`, `SSD 256 MiB`, `*.ds41pfx`)**: `11 stored (212 ms)`, `2 read back (32 ms)`, `0 dropped`,
+        `0 failed`, `L=2048+256` restored from SSD **64/64 bit-exact** vs cold (`ttft 6.38 s`), `keep.q38pfx` sentinel **untouched**.
+      - **`SAVE` + fresh process `RESTORE` (`DS41PFX1`)**: `SAVED 4118 37654528 43.6 ms` (864 MB/s), fresh process `RESTORED 4118
+        37654528 45.4 ms` (829 MB/s), `R2(4096+256)` **37/37 bit-exact vs cold** (`reused=4096`, `ttft 6.43 s`), `R3(4097+reply+256)`
+        **37/37 bit-exact vs warm** (`reused=4118`, `ttft 6.34 s`, decode 27.4 tok/s, DSpark 87.9% accept).
+  - Evidence: `<data>/probes/p1/ql/d15a`, `<data>/probes/p1/ql/d15b`. **Track A-1 & A-2 complete.** Next: Track A-3 (`DeepSeek-V4.1-Flash-1214` conversion & silicon gate once `dl-ds1214` completes).
