@@ -120,41 +120,66 @@ def plan_records(gp, cfg, plan: dict) -> list[Item]:
     ds_ref = _ds_ref()
     items: list[Item] = []
 
-    def dense(name: str):
+    def dense(name: str, rec_name: str | None = None, shape_override=None):
         path, h, t = gp.info(name)
-        shape = list(reversed(t["ne"]))
+        shape = list(shape_override) if shape_override is not None else list(reversed(t["ne"]))
         tn = t["type_name"]
         n = int(np.prod(shape))
+        out_name = rec_name or name
         if tn in ("I32", "I64"):
-            return Item(name, ttq_io.FORMAT_I64, shape, n * 8, lambda: gp.read_ints(name).astype("<i8").tobytes())
+            return Item(out_name, ttq_io.FORMAT_I64, shape, n * 8, lambda name=name: gp.read_ints(name).astype("<i8").tobytes())
         if ds_ref.device_form(tn, shape) == "keep":
             if tn == "F32":
-                return Item(name, ttq_io.FORMAT_F32, shape, n * 4, lambda: dequant.read_range(path, h, t, 0, n).astype("<f4").tobytes())
+                return Item(out_name, ttq_io.FORMAT_F32, shape, n * 4,
+                            lambda path=path, h=h, t=t, n=n: dequant.read_range(path, h, t, 0, n).astype("<f4").tobytes())
             if tn == "BF16":
-                def raw_bf16():
+                def raw_bf16(path=path, h=h, t=t, n=n):
                     with open(path, "rb") as f:
                         f.seek(h["data_offset"] + t["offset"])
                         return f.read(n * 2)
-                return Item(name, ttq_io.FORMAT_BF16, shape, n * 2, raw_bf16)
+                return Item(out_name, ttq_io.FORMAT_BF16, shape, n * 2, raw_bf16)
             raise ValueError(f"{name}: a 1-D {tn} tensor has no device form here")
         rows, cols = int(np.prod(shape[:-1])), shape[-1]
-        return Item(name, ttq_io.FORMAT_BFP8_QSTRIP, shape, rows // 16 * cols * 17,
-                    lambda: pack(dequant.read_range(path, h, t, 0, n).reshape(rows, cols), ttq_io.FORMAT_BFP8_QSTRIP))
+        return Item(out_name, ttq_io.FORMAT_BFP8_QSTRIP, shape, rows // 16 * cols * 17,
+                    lambda path=path, h=h, t=t, n=n, rows=rows, cols=cols: pack(
+                        dequant.read_range(path, h, t, 0, n).reshape(rows, cols), ttq_io.FORMAT_BFP8_QSTRIP))
 
     items.append(dense("output_norm.weight"))
     items.append(dense("output.weight"))
+    hash_tables = gp.engram_tables(cfg)
+    if cfg.engram_layers:
+        hs = ds_ref.EngramHasher(hash_tables["engram_token_map.weight"], hash_tables["engram_multipliers.weight"],
+                                 hash_tables["engram_primes.weight"], hash_tables["engram_offsets.weight"],
+                                 cfg.engram_ngram, cfg.engram_heads, cfg.engram_pad_id)
+        ds_ref.check_engram_params(hs, cfg)
     for name in HASH_TABLES:
-        items.append(dense(name))
+        arr = np.ascontiguousarray(hash_tables[name], dtype="<i8")
+        items.append(Item(name, ttq_io.FORMAT_I64, arr.shape, arr.nbytes, lambda arr=arr: arr.tobytes()))
     for li in range(cfg.n_layers):
         keys = ds_ref.layer_keys(cfg, li)
         for k in keys:
             if k in ("eg_q", "eg_k"):
                 continue
-            items.append(dense(f"blk.{li}.{ds_ref.LAYER_TENSORS[k]}"))
+            src = ds_ref.layer_tensor_name(gp, li, k)
+            dst = f"blk.{li}.{ds_ref.LAYER_TENSORS[k]}"
+            shape_ov = None
+            if k == "wo_a":
+                sh = gp.shape(src)
+                if len(sh) == 2 and sh == [cfg.o_groups * cfg.o_lora, cfg.n_heads * cfg.head_dim // cfg.o_groups]:
+                    shape_ov = [cfg.o_groups, cfg.o_lora, sh[1]]
+            items.append(dense(src, rec_name=dst, shape_override=shape_ov))
         if li in cfg.engram_layers:
-            nq, nk = f"blk.{li}.engram_q.weight", f"blk.{li}.engram_k.weight"
-            items.append(Item(f"blk.{li}.engram_qk.weight", ttq_io.FORMAT_F32, gp.shape(nq), int(np.prod(gp.shape(nq))) * 4,
-                              lambda nq=nq, nk=nk: (gp.read(nq).numpy() * gp.read(nk).numpy()).astype("<f4").tobytes()))
+            ng = f"blk.{li}.engram_gate.weight"
+            if gp.has(ng):
+                sh = gp.shape(ng)
+                if sh != [cfg.hc, cfg.dim]:
+                    raise ValueError(f"{ng}: shape {sh}, expected {[cfg.hc, cfg.dim]}")
+                items.append(Item(f"blk.{li}.engram_qk.weight", ttq_io.FORMAT_F32, sh, int(np.prod(sh)) * 4,
+                                  lambda ng=ng: gp.read(ng).numpy().astype("<f4").tobytes()))
+            else:
+                nq, nk = f"blk.{li}.engram_q.weight", f"blk.{li}.engram_k.weight"
+                items.append(Item(f"blk.{li}.engram_qk.weight", ttq_io.FORMAT_F32, gp.shape(nq), int(np.prod(gp.shape(nq))) * 4,
+                                  lambda nq=nq, nk=nk: (gp.read(nq).numpy() * gp.read(nk).numpy()).astype("<f4").tobytes()))
         ids = list(plan["layers"][li])
         items.append(Item(f"blk.{li}.ffn_exps.ids", ttq_io.FORMAT_I64, [len(ids)], len(ids) * 8,
                           lambda ids=ids: np.asarray(ids, dtype="<i8").tobytes()))
@@ -338,8 +363,9 @@ def cmd_check(ns) -> int:
             same(name, decode(read(by[name]), by[name]), W["eg_qk"].numpy())
     same("output.weight", decode(read(by["output.weight"]), by["output.weight"]), pw.head().numpy())
     same("output_norm.weight", decode(read(by["output_norm.weight"]), by["output_norm.weight"]), gp.read("output_norm.weight").numpy())
+    hash_tables = gp.engram_tables(cfg)
     for name in HASH_TABLES:
-        same(name, decode(read(by[name]), by[name]), gp.read_ints(name))
+        same(name, decode(read(by[name]), by[name]), hash_tables[name])
     # experts: the ids of every layer, and --experts resident experts of each type mix (IQ1_M layers 0-9, IQ2_XXS, IQ2_XS) checked whole
     rng = np.random.default_rng(1)
     for li in range(cfg.n_layers):

@@ -130,14 +130,41 @@ class DsConfig:
 
     @classmethod
     def from_gguf(cls, kv: dict, vocab: int) -> "DsConfig":
-        def g(k):
-            key = f"{ARCH}.{k}"
-            if key not in kv:
-                raise KeyError(f"GGUF metadata has no {key}")
-            return kv[key]
+        def g(*keys):
+            for k in keys:
+                key = f"{ARCH}.{k}"
+                if key in kv:
+                    return kv[key]
+            raise KeyError("GGUF metadata has no " + " / ".join(f"{ARCH}.{k}" for k in keys))
         n_layers = int(g("block_count"))
-        if g("expert_scoring_func") != "sqrtsoftplus":
-            raise ValueError(f"expert_scoring_func {g('expert_scoring_func')!r}: only sqrtsoftplus is implemented")
+        sf_key, gf_key = f"{ARCH}.expert_scoring_func", f"{ARCH}.expert_gating_func"
+        if sf_key in kv:
+            if kv[sf_key] != "sqrtsoftplus":
+                raise ValueError(f"expert_scoring_func {kv[sf_key]!r}: only sqrtsoftplus is implemented")
+        elif gf_key in kv:
+            gf = kv[gf_key]
+            if isinstance(gf, bool) or gf not in (4, "sqrtsoftplus"):
+                raise ValueError(f"expert_gating_func {gf!r}: only 4 / sqrtsoftplus is implemented")
+        else:
+            raise KeyError(f"GGUF metadata has no {sf_key} / {gf_key}")
+        engram_layers = tuple(int(x) for x in g("engram.layer_ids", "ple.layers", "engram.layers", "engram_layer_ids"))
+        engram_ngram = int(g("engram_max_ngram_size", "ple.ngram_size", "engram.max_ngram_size"))
+        engram_heads = int(g("engram_n_heads", "ple.heads_per_ngram", "engram.head_count", "engram.n_heads"))
+        engram_dim = int(g("engram_head_dim", "embedding_length_per_layer_input", "engram.head_dim", "engram.key_length"))
+        engram_pad_id = int(g("engram_pad_token_id", "engram.pad_token_id", "engram.pad_id"))
+        if f"{ARCH}.engram.num_embeddings" in kv:
+            engram_rows = tuple(int(x) for x in kv[f"{ARCH}.engram.num_embeddings"])
+        else:
+            offs = [int(x) for x in g("ple.head_offsets")]
+            sizes = [int(x) for x in g("ple.head_vocab_sizes")]
+            cols = (engram_ngram - 1) * engram_heads
+            if len(offs) != len(engram_layers) * cols or len(sizes) != len(offs):
+                raise ValueError(f"ple: {len(offs)} head_offsets, {len(sizes)} head_vocab_sizes for "
+                                 f"{len(engram_layers)} layers x {cols} columns")
+            engram_rows = tuple(
+                offs[(i + 1) * cols - 1] + sizes[(i + 1) * cols - 1] - offs[i * cols] if cols else 0
+                for i in range(len(engram_layers))
+            )
         cfg = cls(
             vocab=vocab, dim=int(g("embedding_length")), n_layers=n_layers, n_heads=int(g("attention.head_count")),
             head_dim=int(g("attention.key_length")), rope_dim=int(g("rope.dimension_count")), q_lora=int(g("attention.q_lora_rank")),
@@ -146,19 +173,22 @@ class DsConfig:
             route_scale=float(g("expert_weights_scale")), norm_topk=bool(g("expert_weights_norm")),
             window=int(g("attention.sliding_window")),
             compress_ratios=tuple(int(x) for x in g("attention.compress_ratios")),
-            kv_sources=tuple(int(x) for x in g("kv_source_layer_ids")), index_sources=tuple(int(x) for x in g("index_source_layer_ids")),
+            kv_sources=tuple(int(x) for x in g("kv_source_layer_ids", "attention.kv_source_layers")),
+            index_sources=tuple(int(x) for x in g("index_source_layer_ids", "attention.indexer.source_layers")),
             index_heads=int(g("attention.indexer.head_count")), index_dim=int(g("attention.indexer.key_length")),
-            index_topk=int(g("attention.indexer.top_k")), cand_source=int(g("attention.candidate_source_layer_id")),
-            cand_blocks=int(g("attention.candidate_topk_blocks")), cand_block=int(g("attention.candidate_block_size")),
+            index_topk=int(g("attention.indexer.top_k")),
+            cand_source=int(g("attention.candidate_source_layer_id", "attention.indexer.candidate_source_layer")),
+            cand_blocks=int(g("attention.candidate_topk_blocks", "attention.indexer.candidate_top_k_blocks")),
+            cand_block=int(g("attention.candidate_block_size", "attention.indexer.candidate_block_size")),
             rope_theta=float(g("rope.freq_base")), compress_rope_theta=float(g("attention.compress_rope_freq_base")),
             orig_ctx=int(g("rope.scaling.original_context_length")), rope_factor=float(g("rope.scaling.factor")),
             beta_fast=float(g("rope.scaling.yarn_beta_fast")), beta_slow=float(g("rope.scaling.yarn_beta_slow")),
             eps=float(g("attention.layer_norm_rms_epsilon")), hc=int(g("hyper_connection.count")),
             hc_iters=int(g("hyper_connection.sinkhorn_iterations")), hc_eps=float(g("hyper_connection.epsilon")),
             swiglu_exp=tuple(float(x) for x in g("swiglu_clamp_exp")), swiglu_shexp=tuple(float(x) for x in g("swiglu_clamp_shexp")),
-            engram_layers=tuple(int(x) for x in g("engram.layer_ids")), engram_rows=tuple(int(x) for x in g("engram.num_embeddings")),
-            engram_ngram=int(g("engram_max_ngram_size")), engram_heads=int(g("engram_n_heads")), engram_dim=int(g("engram_head_dim")),
-            engram_pad_id=int(g("engram_pad_token_id")), bos=int(kv.get("tokenizer.ggml.bos_token_id", 0)),
+            engram_layers=engram_layers, engram_rows=engram_rows,
+            engram_ngram=engram_ngram, engram_heads=engram_heads, engram_dim=engram_dim,
+            engram_pad_id=engram_pad_id, bos=int(kv.get("tokenizer.ggml.bos_token_id", 0)),
             eos=int(kv.get("tokenizer.ggml.eos_token_id", 1)))
         if len(cfg.swiglu_exp) < n_layers or len(cfg.swiglu_shexp) < n_layers or len(cfg.compress_ratios) < n_layers:
             raise ValueError("per-layer metadata arrays are shorter than block_count")
@@ -489,23 +519,42 @@ class GgufPack:
         self.kv: dict | None = None
         self.split_count, self.shards, self.engram_file = None, {}, None
         files = sorted(self.dir.glob("*.gguf"))
-        if engram is not None and Path(engram) not in files:
+        engram_resolved = Path(engram).resolve() if engram is not None else None
+        if engram_resolved is not None and not any(f.resolve() == engram_resolved for f in files):
             files.append(Path(engram))
         counts = set()
         for p in files:
+            low = p.name.lower()
+            is_explicit_engram = engram_resolved is not None and p.resolve() == engram_resolved
+            if not is_explicit_engram and ("dspark" in low or "mmproj" in low):
+                continue
             h = gh.read_header(str(p))
             arch = str(h["kv"].get("general.architecture", ""))
             no = int(h["kv"].get("split.no", 0))
-            # gguf-split writes the model's metadata into shard 1 only: shards 2.. carry just split.no / split.count / split.tensors.count
-            if arch == ARCH or (not arch and no > 0 and "split.count" in h["kv"]):
+            tnames = [t["name"] for t in h["tensors"]]
+            has_engram_table = any(n == "per_layer_token_embd.weight" or n.endswith(".engram_embd.weight") for n in tnames)
+            only_engram_tables = bool(tnames) and all(
+                n == "per_layer_token_embd.weight" or n.endswith(".engram_embd.weight") for n in tnames
+            )
+            is_engram = (
+                is_explicit_engram
+                or arch.endswith("-engram")
+                or arch == "engram"
+                or ("engram" in low and (not arch or arch == ARCH))
+                or (not arch and only_engram_tables)
+            )
+            if is_engram:
+                self.engram_file = p.name
+            elif arch == ARCH or (not arch and no > 0 and "split.count" in h["kv"]):
+                # gguf-split writes the model's metadata into shard 1 only: shards 2.. carry just split.no / split.count / split.tensors.count
                 counts.add(int(h["kv"].get("split.count", 1)))
                 if no + 1 in self.shards:
                     raise ValueError(f"{self.dir}: two files claim shard {no + 1}: {self.shards[no + 1]} and {p.name}")
                 self.shards[no + 1] = p.name
                 if no == 0:
                     self.kv = gguf_kv(str(p))
-            elif arch.endswith("-engram") or arch == "engram":
-                self.engram_file = p.name
+                if has_engram_table and self.engram_file is None:
+                    self.engram_file = p.name
             else:
                 continue
             for t in h["tensors"]:
@@ -587,6 +636,92 @@ class GgufPack:
             buf[k * rb:(k + 1) * rb] = os.pread(fd, rb, base + int(rows[k]) * rb)
         return torch.from_numpy(dequant.dequantize(t["type_name"], bytes(buf), rows.size * ne0)).reshape(rows.size, ne0)
 
+    def has_engram_tables(self) -> bool:
+        """True if the Engram hash tables are present either as 1017 tensors or as 1214 `--ple` KV metadata."""
+        if all(self.has(n) for n in ("engram_token_map.weight", "engram_multipliers.weight", "engram_primes.weight", "engram_offsets.weight")):
+            return True
+        kv = self.kv or {}
+        has_tm = self.has("engram_token_map.weight") or f"{ARCH}.engram.token_map" in kv
+        has_m = self.has("engram_multipliers.weight") or f"{ARCH}.ple.layer_multipliers" in kv or f"{ARCH}.engram.multipliers" in kv
+        has_p = self.has("engram_primes.weight") or f"{ARCH}.ple.head_vocab_sizes" in kv or f"{ARCH}.engram.primes" in kv
+        has_o = self.has("engram_offsets.weight") or f"{ARCH}.ple.head_offsets" in kv or f"{ARCH}.engram.offsets" in kv
+        return has_tm and has_m and has_p and has_o
+
+    def engram_tables(self, cfg: DsConfig) -> dict[str, np.ndarray]:
+        """The 4 Engram hash tables as int64 arrays (TTQ/1017 per-layer 0-based layout), from GGUF tensors or KV metadata."""
+        L, ngram, cols = len(cfg.engram_layers), cfg.engram_ngram, cfg.engram_cols
+        kv = self.kv or {}
+
+        def _kv(*keys):
+            for k in keys:
+                key = f"{ARCH}.{k}"
+                if key in kv:
+                    return key, kv[key]
+            raise MissingTensor(f"neither tensor nor KV metadata ({' / '.join(f'{ARCH}.{k}' for k in keys)}) present ({self.missing()})")
+
+        if self.has("engram_token_map.weight"):
+            tm = self.read_ints("engram_token_map.weight")
+        else:
+            _, v = _kv("engram.token_map")
+            tm = np.asarray(v, dtype=np.int64).reshape(-1)
+
+        if self.has("engram_multipliers.weight"):
+            mult = self.read_ints("engram_multipliers.weight")
+        else:
+            k, v = _kv("ple.layer_multipliers", "engram.multipliers")
+            a = np.asarray(v, dtype=np.int64)
+            if a.size != L * ngram:
+                raise ValueError(f"{k}: length {a.size}, expected {L} x {ngram}")
+            mult = a.reshape(L, ngram)
+
+        if self.has("engram_primes.weight"):
+            primes = self.read_ints("engram_primes.weight")
+        else:
+            k, v = _kv("ple.head_vocab_sizes", "engram.primes")
+            a = np.asarray(v, dtype=np.int64)
+            if a.size != L * cols:
+                raise ValueError(f"{k}: length {a.size}, expected {L} x {cols}")
+            primes = a.reshape(L, cols)
+
+        if self.has("engram_offsets.weight"):
+            offs = self.read_ints("engram_offsets.weight")
+        else:
+            k, v = _kv("ple.head_offsets", "engram.offsets")
+            a = np.asarray(v, dtype=np.int64)
+            if a.size != L * cols:
+                raise ValueError(f"{k}: length {a.size}, expected {L} x {cols}")
+            offs = a.reshape(L, cols)
+            if k == f"{ARCH}.ple.head_offsets" and L > 0 and cols > 0:
+                offs = offs - offs[:, :1]
+
+        return {
+            "engram_token_map.weight": tm,
+            "engram_multipliers.weight": mult,
+            "engram_primes.weight": primes,
+            "engram_offsets.weight": offs,
+        }
+
+    def engram_layer_offset(self, cfg: DsConfig, k: int) -> int:
+        """Row offset of Engram layer index `k` inside combined `per_layer_token_embd.weight`."""
+        key = f"{ARCH}.ple.head_offsets"
+        if self.kv and key in self.kv and cfg.engram_cols > 0:
+            offs = self.kv[key]
+            if len(offs) == len(cfg.engram_layers) * cfg.engram_cols:
+                return int(offs[k * cfg.engram_cols])
+        return int(sum(cfg.engram_rows[:k]))
+
+    def read_engram_rows(self, cfg: DsConfig, li: int, rows) -> torch.Tensor:
+        """Rows of Engram layer `li` from `blk.{li}.engram_embd.weight` or combined `per_layer_token_embd.weight`."""
+        name = f"blk.{li}.engram_embd.weight"
+        if self.has(name):
+            return self.read_rows(name, rows)
+        k = cfg.engram_layers.index(li)
+        n_rows = cfg.engram_rows[k]
+        arr = np.asarray(rows, dtype=np.int64)
+        if arr.size and (arr.min() < 0 or arr.max() >= n_rows):
+            raise IndexError(f"per_layer_token_embd.weight (layer {li}): row out of range [0, {n_rows})")
+        return self.read_rows("per_layer_token_embd.weight", arr + self.engram_layer_offset(cfg, k))
+
 
 # per layer: key -> GGUF name under blk.N. (model.py parameter in the comment); shapes are checked against expected_shapes
 LAYER_TENSORS = {
@@ -622,8 +757,21 @@ LAYER_TENSORS = {
     "eg_q": "engram_q.weight",                        # engram.q_weight [hc, dim]
     "eg_k": "engram_k.weight",                        # engram.k_weight [hc, dim]
 }
+LAYER_TENSOR_ALIASES = {
+    "eg_wkv": ("engram_wkv.weight", "engram_kv.weight"),
+}
 EXPERT_TENSORS = {"w1": "ffn_gate_exps.weight", "w3": "ffn_up_exps.weight", "w2": "ffn_down_exps.weight"}   # [in, out, n_experts]
 GLOBAL_TENSORS = {"embed": "token_embd.weight", "head": "output.weight", "out_norm": "output_norm.weight"}
+
+
+def layer_tensor_name(pack: GgufPack, li: int, key: str) -> str:
+    """GGUF tensor name for layer `li` and logical `key` (supports both 1017 and 1214 `--ple` names)."""
+    cands = LAYER_TENSOR_ALIASES.get(key, (LAYER_TENSORS[key],))
+    for part in cands:
+        name = f"blk.{li}.{part}"
+        if pack.has(name):
+            return name
+    return f"blk.{li}.{cands[0]}"
 
 
 def layer_keys(cfg: DsConfig, li: int) -> list[str]:
@@ -648,7 +796,7 @@ def expected_shapes(cfg: DsConfig) -> dict:
             "hc_attn_fn": [mix, hc * d], "hc_attn_base": [mix], "hc_attn_scale": [3], "hc_ffn_fn": [mix, hc * d], "hc_ffn_base": [mix],
             "hc_ffn_scale": [3], "ffn_norm": [d], "gate_w": [cfg.n_experts, d], "gate_b": [cfg.n_experts], "sh_w1": [cfg.moe_inter, d],
             "sh_w3": [cfg.moe_inter, d], "sh_w2": [d, cfg.moe_inter], "eg_wkv": [(hc + 1) * d, cfg.engram_cols * cfg.engram_dim],
-            "eg_q": [hc, d], "eg_k": [hc, d], "w1": [cfg.moe_inter, d], "w3": [cfg.moe_inter, d], "w2": [d, cfg.moe_inter]}
+            "eg_q": [hc, d], "eg_k": [hc, d], "eg_qk": [hc, d], "w1": [cfg.moe_inter, d], "w3": [cfg.moe_inter, d], "w2": [d, cfg.moe_inter]}
 
 
 class PackWeights:
@@ -711,12 +859,24 @@ class PackWeights:
         if li not in self._layers:
             t0 = time.monotonic()
             keys = layer_keys(self.cfg, li)
-            names = [f"blk.{li}.{LAYER_TENSORS[k]}" for k in keys]
+            if li in self.cfg.engram_layers and self.pack.has(f"blk.{li}.engram_gate.weight"):
+                keys = [k for k in keys if k not in ("eg_q", "eg_k")] + ["eg_qk"]
+            names = [f"blk.{li}.engram_gate.weight" if k == "eg_qk" else layer_tensor_name(self.pack, li, k) for k in keys]
             for n in names:
                 self.pack.info(n)                                              # a missing shard fails here, before any work
-            got = list(self.pool.map(lambda n: self._device(n, self.pack.read(n)), names))
+
+            def _load(k_n):
+                k, n = k_n
+                t = self.pack.read(n)
+                return t if k == "eg_qk" else self._device(n, t)
+
+            got = list(self.pool.map(_load, zip(keys, names)))
             W = {}
             for k, t in zip(keys, got):
+                if k == "wo_a" and t.ndim == 2 and list(t.shape) == [
+                    self.cfg.o_groups * self.cfg.o_lora, self.cfg.n_heads * self.cfg.head_dim // self.cfg.o_groups
+                ]:
+                    t = t.reshape(self.cfg.o_groups, self.cfg.o_lora, -1)
                 self._check(k, t, li)
                 W[k] = t.contiguous()
             if "eg_q" in W:
@@ -805,14 +965,14 @@ class PackWeights:
         return self._out_norm
 
     def engram_rows(self, li: int, rows: np.ndarray) -> torch.Tensor:
-        return self.pack.read_rows(f"blk.{li}.engram_embd.weight", rows)
+        return self.pack.read_engram_rows(self.cfg, li, rows)
 
     def engram_hasher(self) -> EngramHasher:
         if self._hasher is None:
             c = self.cfg
-            p = self.pack
-            self._hasher = EngramHasher(p.read_ints("engram_token_map.weight"), p.read_ints("engram_multipliers.weight"),
-                                        p.read_ints("engram_primes.weight"), p.read_ints("engram_offsets.weight"),
+            tabs = self.pack.engram_tables(c)
+            self._hasher = EngramHasher(tabs["engram_token_map.weight"], tabs["engram_multipliers.weight"],
+                                        tabs["engram_primes.weight"], tabs["engram_offsets.weight"],
                                         c.engram_ngram, c.engram_heads, c.engram_pad_id)
             check_engram_params(self._hasher, c)
         return self._hasher
@@ -1392,6 +1552,10 @@ def cmd_check(ns, log) -> int:
     seen_e, seen_d = set(), set()
     role_of = {v: k for k, v in EXPERT_TENSORS.items()}
     key_of = {v: k for k, v in LAYER_TENSORS.items()}
+    for k, alts in LAYER_TENSOR_ALIASES.items():
+        for v in alts:
+            key_of[v] = k
+    key_of["engram_gate.weight"] = "eg_qk"
     for name, (_p, _h, t) in sorted(pack.where.items()):
         tn = t["type_name"]
         part = name.split(".", 2)[2] if name.startswith("blk.") else name
@@ -1408,21 +1572,25 @@ def cmd_check(ns, log) -> int:
                 if not ok:
                     res["problems"].append(f"{name}[{e}]: {s}")
                 log(f"{name} expert {e} ({tn}): {s}")
-        elif tn not in seen_d and tn not in ("I32", "I64") and "engram_embd" not in name:
+        elif tn not in seen_d and tn not in ("I32", "I64") and "engram_embd" not in name and name != "per_layer_token_embd.weight":
             seen_d.add(tn)
             w = pack.read(name)
             s = summary(w)
             k = key_of.get(part)
             want = shapes.get(k) if k else {"token_embd.weight": [cfg.vocab, cfg.dim], "output.weight": [cfg.vocab, cfg.dim],
                                              "output_norm.weight": [cfg.dim]}.get(name)
-            ok = s["finite"] and (want is None or list(w.shape) == want) and s["max_abs"] > 0
+            shape_ok = want is None or list(w.shape) == want or (
+                k == "wo_a" and list(w.shape) == [cfg.o_groups * cfg.o_lora, cfg.n_heads * cfg.head_dim // cfg.o_groups]
+            )
+            ok = s["finite"] and shape_ok and s["max_abs"] > 0
             res["dense"][f"{name} {tn}"] = s | {"expected_shape": want}
             if not ok:
                 res["problems"].append(f"{name}: {s} (expected {want})")
             log(f"{name} ({tn}): {s}")
-    if pack.has("engram_token_map.weight"):
-        hs = EngramHasher(pack.read_ints("engram_token_map.weight"), pack.read_ints("engram_multipliers.weight"),
-                          pack.read_ints("engram_primes.weight"), pack.read_ints("engram_offsets.weight"),
+    if pack.has_engram_tables():
+        tabs = pack.engram_tables(cfg)
+        hs = EngramHasher(tabs["engram_token_map.weight"], tabs["engram_multipliers.weight"],
+                          tabs["engram_primes.weight"], tabs["engram_offsets.weight"],
                           cfg.engram_ngram, cfg.engram_heads, cfg.engram_pad_id)
         try:
             check_engram_params(hs, cfg)
@@ -1433,9 +1601,10 @@ def cmd_check(ns, log) -> int:
         res["engram_multipliers_odd"] = bool((hs.mult % 2 == 1).all())
         for li in cfg.engram_layers:
             name = f"blk.{li}.engram_embd.weight"
-            if pack.has(name):
-                rows = hs.ids([cfg.bos, 100, 200, 300], 0, 4)[:, cfg.engram_layers.index(li)].reshape(-1)
-                e = pack.read_rows(name, rows)
+            if pack.has(name) or pack.has("per_layer_token_embd.weight"):
+                sample = [cfg.bos % cfg.vocab, 100 % cfg.vocab, 200 % cfg.vocab, 300 % cfg.vocab]
+                rows = hs.ids(sample, 0, 4)[:, cfg.engram_layers.index(li)].reshape(-1)
+                e = pack.read_engram_rows(cfg, li, rows)
                 res["dense"][f"{name} rows"] = summary(e)
     res["ok"] = not res["problems"]
     text = json.dumps(res, indent=1)
