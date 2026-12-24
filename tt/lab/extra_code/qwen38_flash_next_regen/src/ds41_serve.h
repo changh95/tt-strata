@@ -49,7 +49,8 @@ class Serve {
     // Reads the prompt ids[start_pos..n) (after an optional restored even prefix [0..start_pos)) and computes first().
     // progress(done) after every prefill chunk and every 64 decode positions; stop() is polled at the same points.
     bool prefill(const int32_t *ids, uint32_t n, const SamplingParams &sp, uint64_t entropy, const std::function<void(uint32_t)> &progress,
-                 const std::function<bool()> &stop, uint32_t start_pos = 0u) {
+                 const std::function<bool()> &stop, uint32_t start_pos = 0u,
+                 const std::function<void(uint32_t)> &on_before_last = {}) {
         if (n == 0u || n > max_ctx_ || start_pos >= n || (start_pos & 1u) != 0u) {
             throw std::runtime_error("ds41 serve: invalid prompt/start_pos (" + std::to_string(start_pos) + " / " + std::to_string(n) +
                                      ", context " + std::to_string(max_ctx_) + ")");
@@ -97,11 +98,24 @@ class Serve {
                 progress(p);
             }
         }
+        if (on_before_last) on_before_last(before);
         first_ = pick(before);
         next_pos_ = n;
         committed_len_ = n;
         progress(n);
         return true;
+    }
+
+    // Advances committed KV by one headless token so an odd-length turn ends cleanly on an even boundary for prefix snapshotting.
+    void commit_tail(int32_t tok) {
+        if (committed_len_ >= max_ctx_ || committed_len_ != hist_.size()) return;
+        const uint32_t p = committed_len_;
+        hist_.push_back(tok);
+        const bool tap = eng_.has_dspark();
+        (void)eng_.step(hist_, p, /*head=*/false, nullptr, nullptr, /*save_logits=*/false, tap);
+        if (tap) eng_.dspark_seed_from_step(p);
+        committed_len_ = p + 1u;
+        next_pos_ = committed_len_;
     }
 
     int32_t first() const {

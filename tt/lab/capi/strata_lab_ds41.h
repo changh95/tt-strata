@@ -323,16 +323,21 @@ class Api {
         const bool done = srv_.prefill(
             ids, n_ids, sp, uint64_t(t0.time_since_epoch().count()),
             [&](uint32_t d) { if (on_progress != nullptr) on_progress(user, d < n_ids ? d : n_ids, n_ids); },
-            [&]() { return should_stop != nullptr && should_stop(user) != 0; }, reused);
+            [&]() { return should_stop != nullptr && should_stop(user) != 0; }, reused,
+            [&](uint32_t before) {
+                // Odd n_ids -> before = n_ids - 1 is EVEN; snapshot before step(before) mutates ring_dram/state_dram!
+                if ((n_ids & 1u) != 0u && ram_.enabled() && before >= ram_.spill_min() && before > reused) {
+                    save_prefix_snapshot(0u, srv_.hist(), before, std::string());
+                }
+            });
         res_.prompt_ms = ms_since(t0);
         if (!done) {
             res_.finish = STRATA_LAB_FINISH_CANCEL;
             reset();
         } else {
-            // Save prompt-end prefix checkpoint (even L_p <= n_ids)
-            const uint32_t lp = n_ids & ~1u;
-            if (ram_.enabled() && lp >= ram_.spill_min() && lp > reused) {
-                save_prefix_snapshot(0u, srv_.hist(), lp, std::string());
+            // Even n_ids -> kv_len == n_ids is EVEN; snapshot cleanly after step(n_ids - 1).
+            if ((n_ids & 1u) == 0u && ram_.enabled() && n_ids >= ram_.spill_min() && n_ids > reused) {
+                save_prefix_snapshot(0u, srv_.hist(), n_ids, std::string());
             }
             prefilled_ = true;
             pending_ = srv_.first();
@@ -376,10 +381,13 @@ class Api {
         res_.drafts_accepted = srv_.drafts_accepted();
         res_.decode_ms = ms_since(t0);
         if (res_.finish != STRATA_LAB_FINISH_CANCEL) {
+            // Advance odd committed_len by 1 headless token (stop_token or last emitted token) so ring/state land cleanly on EVEN boundary
+            if (ram_.enabled() && (srv_.committed_len() & 1u) != 0u && srv_.committed_len() < context_ && tok >= 0) {
+                srv_.commit_tail(tok);
+            }
             const uint32_t c_len = srv_.committed_len();
-            const uint32_t l_end = c_len & ~1u;
-            if (ram_.enabled() && l_end >= ram_.spill_min() && l_end > res_.reused && l_end <= srv_.hist().size()) {
-                save_prefix_snapshot(0u, srv_.hist(), l_end, std::string());
+            if (ram_.enabled() && (c_len & 1u) == 0u && c_len >= ram_.spill_min() && c_len > res_.reused && c_len <= srv_.hist().size()) {
+                save_prefix_snapshot(0u, srv_.hist(), c_len, std::string());
             }
             last_conv_.assign(srv_.hist().begin(), srv_.hist().begin() + std::min<size_t>(c_len, srv_.hist().size()));
             last_prompt_len_ = cur_prompt_len_;
@@ -447,13 +455,21 @@ class Api {
             srv_.engine().dspark_seed_from_host_taps(p_start, n, tap_upload_.data(), nullptr, u);
             s.dspark_dirty = 0u;
         };
-        auto finish_slot = [&](uint32_t u, uint32_t finish, int32_t stop_tok) {
+        auto finish_slot = [&](uint32_t u, uint32_t finish, int32_t stop_tok, int32_t tail_tok = -1) {
             MSlot &s = mslots_[u];
             if (finish != STRATA_LAB_FINISH_CANCEL && ram_.enabled()) {
-                const uint32_t l_end = s.kv_len & ~1u;
-                if (l_end >= ram_.spill_min() && l_end > s.res.reused && l_end <= s.hist.size()) {
+                if ((s.kv_len & 1u) != 0u && s.kv_len < context_ && tail_tok >= 0) {
                     flush_dspark_taps(u);
-                    save_prefix_snapshot(u, s.hist, l_end, s.cache_key);
+                    s.hist.resize(s.kv_len);
+                    s.hist.push_back(tail_tok);
+                    const bool use_dspark = srv_.engine().has_dspark();
+                    (void)srv_.engine().step(s.hist, s.kv_len, false, nullptr, nullptr, false, use_dspark, u);
+                    if (use_dspark) srv_.engine().dspark_seed_from_step(s.kv_len, nullptr, u);
+                    ++s.kv_len;
+                }
+                if ((s.kv_len & 1u) == 0u && s.kv_len >= ram_.spill_min() && s.kv_len > s.res.reused && s.kv_len <= s.hist.size()) {
+                    flush_dspark_taps(u);
+                    save_prefix_snapshot(u, s.hist, s.kv_len, s.cache_key);
                 }
             }
             s.res.finish = finish;
@@ -575,7 +591,7 @@ class Api {
                         for (uint32_t j = 0u; j < keep_v; ++j) {
                             const int32_t tok = int32_t(vtok[j]);
                             if (is_stop(tok)) {
-                                finish_slot(u, STRATA_LAB_FINISH_STOP, tok);
+                                finish_slot(u, STRATA_LAB_FINISH_STOP, tok, tok);
                                 ended = true;
                                 break;
                             }
@@ -587,7 +603,7 @@ class Api {
                             emit(tev);
                             ++s.res.generated;
                             if (s.res.generated >= s.max_new || (p0 + j + 1u) >= context_) {
-                                finish_slot(u, STRATA_LAB_FINISH_LENGTH, -1);
+                                finish_slot(u, STRATA_LAB_FINISH_LENGTH, -1, tok);
                                 ended = true;
                                 break;
                             }
@@ -624,15 +640,14 @@ class Api {
                         pev.total = s.n_prompt;
                         emit(pev);
                     }
-                    const uint32_t lp = s.n_prompt & ~1u;
-                    if (ram_.enabled() && lp >= ram_.spill_min() && lp > s.res.reused) {
-                        save_prefix_snapshot(u, s.hist, lp, s.cache_key);
+                    if ((s.n_prompt & 1u) == 0u && ram_.enabled() && s.n_prompt >= ram_.spill_min() && s.n_prompt > s.res.reused) {
+                        save_prefix_snapshot(u, s.hist, s.n_prompt, s.cache_key);
                     }
                 }
                 bool stop = false;
                 for (int32_t st : s.stops) stop = stop || (st == tok);
                 if (stop) {
-                    finish_slot(u, STRATA_LAB_FINISH_STOP, tok);
+                    finish_slot(u, STRATA_LAB_FINISH_STOP, tok, tok);
                 } else {
                     strata_lab_event tev{};
                     tev.kind = STRATA_LAB_EV_TOKEN;
@@ -644,7 +659,7 @@ class Api {
                     ++s.pos;
                     s.hist.push_back(tok);
                     if (s.res.generated >= s.max_new || s.pos >= context_) {
-                        finish_slot(u, STRATA_LAB_FINISH_LENGTH, -1);
+                        finish_slot(u, STRATA_LAB_FINISH_LENGTH, -1, tok);
                     }
                 }
                 return true;
@@ -694,17 +709,16 @@ class Api {
                         pev.total = s.n_prompt;
                         emit(pev);
                     }
-                    const uint32_t lp = s.n_prompt & ~1u;
-                    if (ram_.enabled() && lp >= ram_.spill_min() && lp > s.res.reused) {
+                    if ((s.n_prompt & 1u) == 0u && ram_.enabled() && s.n_prompt >= ram_.spill_min() && s.n_prompt > s.res.reused) {
                         flush_dspark_taps(u);
-                        save_prefix_snapshot(u, s.hist, lp, s.cache_key);
+                        save_prefix_snapshot(u, s.hist, s.n_prompt, s.cache_key);
                     }
                 }
                 const int32_t tok = picked[i];
                 bool stop = false;
                 for (int32_t st : s.stops) stop = stop || (st == tok);
                 if (stop) {
-                    finish_slot(u, STRATA_LAB_FINISH_STOP, tok);
+                    finish_slot(u, STRATA_LAB_FINISH_STOP, tok, tok);
                     continue;
                 }
                 strata_lab_event tev{};
@@ -717,7 +731,7 @@ class Api {
                 ++s.pos;
                 s.hist.push_back(tok);
                 if (s.res.generated >= s.max_new || s.pos >= context_) {
-                    finish_slot(u, STRATA_LAB_FINISH_LENGTH, -1);
+                    finish_slot(u, STRATA_LAB_FINISH_LENGTH, -1, tok);
                 }
             }
             return true;
@@ -862,7 +876,15 @@ class Api {
                     pos += m;
                     if ((pos >> 6) > (prev >> 6)) emit_prog(pos);
                 }
-                if (cancelled) finish_slot(u, STRATA_LAB_FINISH_CANCEL, -1);
+                if (cancelled) {
+                    finish_slot(u, STRATA_LAB_FINISH_CANCEL, -1);
+                } else {
+                    s.kv_len = before;
+                    // Odd n_prompt -> before = n_prompt - 1 is EVEN; snapshot before step(before) mutates ring_dram/state_dram!
+                    if ((s.n_prompt & 1u) != 0u && ram_.enabled() && before >= ram_.spill_min() && before > s.res.reused) {
+                        save_prefix_snapshot(u, s.hist, before, s.cache_key);
+                    }
+                }
             }
         }
         // 3. cancels arrived during admission
