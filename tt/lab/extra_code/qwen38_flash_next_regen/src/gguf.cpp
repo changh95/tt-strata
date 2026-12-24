@@ -222,8 +222,8 @@ GgufFile::GgufFile(const char *path) {
         }
         alignment = load<uint32_t>(*value);
     }
-    data_offset_ = round_up(cursor.offset(), alignment);
-    if (data_offset_ > size_) {
+    data_offset_ = tensors_.empty() ? size_ : round_up(cursor.offset(), alignment);
+    if (!tensors_.empty() && data_offset_ > size_) {
         fail("GGUF tensor data starts past end of file");
     }
     for (GgufTensor &tensor : tensors_) {

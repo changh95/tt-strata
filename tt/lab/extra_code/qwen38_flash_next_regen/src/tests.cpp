@@ -1253,6 +1253,43 @@ void test_qb2_eth_retry() {
     std::printf("qb2 eth retry: pass\n");
 }
 
+void test_gguf_zero_tensors() {
+    auto need = [](bool ok, const char *msg) {
+        if (!ok) throw std::runtime_error(msg);
+    };
+    // Metadata-only split shard (n_tensors == 0, unaligned file size) as in DeepSeek-V4.1-Flash-1214 shard 1.
+    const std::string path = "_out/test_zero_tensors.gguf";
+    {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        need(bool(out), "open temp gguf");
+        auto put = [&](const void *p, size_t n) { out.write(reinterpret_cast<const char *>(p), std::streamsize(n)); };
+        const char magic[4] = {'G', 'G', 'U', 'F'};
+        const uint32_t version = 3u, val_type = 8u; // string
+        const uint64_t n_tensors = 0u, n_kv = 1u;
+        const std::string key = "general.architecture", val = "deepseek41";
+        const uint64_t klen = key.size(), vlen = val.size();
+        put(magic, 4);
+        put(&version, 4);
+        put(&n_tensors, 8);
+        put(&n_kv, 8);
+        put(&klen, 8);
+        put(key.data(), key.size());
+        put(&val_type, 4);
+        put(&vlen, 8);
+        put(val.data(), val.size());
+        out.flush();
+    }
+    const uint64_t fsize = std::filesystem::file_size(path);
+    need((fsize % 32u) != 0u, "unaligned metadata-only gguf size");
+    {
+        GgufFile gf(path.c_str());
+        need(gf.tensors().empty(), "zero tensors");
+        need(gf.string("general.architecture") == "deepseek41", "metadata readable");
+    }
+    std::filesystem::remove(path);
+    std::printf("gguf zero-tensor shard: pass\n");
+}
+
 int main() {
     try {
         test_float_formats();
@@ -1269,6 +1306,7 @@ int main() {
         test_qsa_topk_cert_logic();
         test_paged_prefix_cache();
         test_qb2_eth_retry();
+        test_gguf_zero_tensors();
         q38ptier_test::run_all();
         ds41ptier_test::run_all();
         std::printf("ds41 prefix tiers (RAM + SSD + SAVE/RESTORE): pass\n");
