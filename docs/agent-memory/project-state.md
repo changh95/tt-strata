@@ -127,8 +127,16 @@
     - `ds41_prefix_gate.py` (DSpark ON): RAM hit (`L=2048,4096`) **64/64 & 37/37 bit-exact**, SSD spill/reload (`11 stored`, `2 loaded`,
       `keep.q38pfx` untouched) **64/64 bit-exact**, `SAVE` + fresh process `RESTORE` (`DS41PFX1`, 43.6 / 45.4 ms) **37/37 bit-exact**
       vs cold & warm, 0 AER, 1,350 MHz, peak 64.3 C.
-    - Track A-3 (`DeepSeek-V4.1-Flash-1214` `--ple` schema) landed & unit-verified (39/39 pytest, `tokenizer-ds41-1214` built);
-      `dl-ds1214` pack download resumed for conversion & silicon gate.
+    - **Track A-3 (`DeepSeek-V4.1-Flash-1214`, mainline `--ple` GGUF + `dspark-MXFP4`) PASS (2026-12-25, queue382 `qld16b-17844791d`):**
+      converted `1214` GSQ-RCO `IQ2_XXS` + `Engram-IQ4_NL` (`ds41-bfp4e-bfp8d.ttq`, `246/246` tensors bit-equal PASS) and fixed
+      unaligned 0-tensor metadata-only shard handling in `src/gguf.cpp` (`17844791d`). Silicon gate (4 chips, 1,350 MHz median,
+      peak 66.6 C, 0 AER/IOMMU): `dspark-MXFP4` determinism **13/13 bit-identical** (17.7-36.4 tok/s warm, `code` 36.4, `json`
+      31.5 @ 97.3% accept), `batch4_s13` **28.5 tok/s agg** (`140.3 ms/rnd`), unmodified Strata 0.2.13 HTTP server `serve_gsm10`
+      **10/10 GSM8K** (SSE + sampled PASS, **26.8 tok/s decode** avg / 30.2 peak, 69.0% accept, `server_rc=0`, `chips_free_s=0.0 s`),
+      and full Track A `serve_hybrid` (`"parallel": 4` + `dspark-MXFP4` + parallel LFU + RAM prefix 1 GiB + `C3` `prefill_segment=2048`):
+      Phase 0 4/4 (25.4-28.9 decode), Phase A B=4 4/4 (`22.0 agg tok/s` E2E, `overlap=True`), Phase B `C3` 18 SSE chunks during 6.2K
+      prefill (`max_gap=31.75 s` vs 93.87 s), Phase C `6,210/6,230` reused (**warm TTFT 0.73 s vs 93.87 s = 128.6x**, 6 ms restore,
+      cancel + recovery PASS at **31.0 tok/s decode**). **Track A (A-1, A-2, A-3) 100% complete.**
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".

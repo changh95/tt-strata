@@ -1603,3 +1603,37 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
         37654528 45.4 ms` (829 MB/s), `R2(4096+256)` **37/37 bit-exact vs cold** (`reused=4096`, `ttft 6.43 s`), `R3(4097+reply+256)`
         **37/37 bit-exact vs warm** (`reused=4118`, `ttft 6.34 s`, decode 27.4 tok/s, DSpark 87.9% accept).
   - Evidence: `<data>/probes/p1/ql/d15a`, `<data>/probes/p1/ql/d15b`. **Track A-1 & A-2 complete.** Next: Track A-3 (`DeepSeek-V4.1-Flash-1214` conversion & silicon gate once `dl-ds1214` completes).
+- **2026-12-25 — Track A-3 (`DeepSeek-V4.1-Flash-1214`, mainline `--ple` GGUF + `dspark-MXFP4`) PASS (queue382 `qld16b-17844791d`, commit `17844791d`):**
+  - **Artifacts & host verification**:
+    - Downloaded `ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF` (5 `IQ2_XXS` shards + `Engram-IQ4_NL.gguf`, 233 GB;
+      `ds_ref.py check` -> `ok: true, problems: []`) and `dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf` (8.0 GB, 78/78 matching
+      tensors, `dflash.target_layers = [37, 38, 39]`).
+    - Converted to `<data>/lab-weights/ds41-1214-2.00-plan5869-55face45/ds41-bfp4e-bfp8d.ttq` (`125,196,972,928 B`, `1,045`
+      records); `convert_ds41.py check` **246 / 246 tensors bit-equal PASS**.
+    - Fixed 0-tensor metadata-only GGUF split shard handling in `src/gguf.cpp` (`17844791d` + `test_gguf_zero_tensors` in
+      `src/tests.cpp`, fixing `queue381` `qld16a` load failure on unaligned shard 1 `00001-of-00005.gguf`).
+  - **4-chip QuietBox 2 Silicon Gate (`queue382`, `qld16b-17844791d`, 1,350 MHz median across all 4 chips, peak 66.6 C, 0/0/0 AER/IOMMU across all 8 transitions, 0 hangs)**:
+    - **`ping`**: `PASS (4 chips, 8 leads + 112 helpers/chip)`.
+    - **`dspark_det1` & `dspark_det2` (`ds41-run --dspark dspark-1214-MXFP4 --dspark-conf 0.5 --dspark-block 5`, `prompts13`)**:
+      **13 / 13 bit-identical** repeated-run determinism (`1,140` tokens); DSpark loaded in `4.56-4.71 s` (`95/128 exp/blk` in
+      GDDR6, `31,629 MB/chip`, `0.56 GB/chip` pinned); warm-cache `dspark_det2` **17.7-36.4 tok/s** (`code` **36.4 tok/s**,
+      `json` **31.5 tok/s** at `97.3%` accept / `5.50 tok/rnd`, `refactor` **30.4 tok/s**, `math` **28.9 tok/s**, `fact`
+      **25.6 tok/s**, `draft` `9.2-12.3 ms/rnd`).
+    - **`batch4_s13` (`ds41-run --batch 4`, `prompts13`, `30,152 MB/chip`)**: `B = 1` **19.5 tok/s** (`51.3 ms/rnd`), `B = 3`
+      **26.9 tok/s agg** (`111.7 ms/rnd`), `B = 4` **28.5 tok/s agg** (`140.3 ms/rnd`, `245` rounds, up to `30.8 tok/s` eff on `fact`).
+    - **`serve_gsm10` (Unmodified Strata 0.2.13 HTTP server + `tokenizer-ds41-1214` + `1214 .ttq` + `dspark-MXFP4` + parallel LFU +
+      RAM prefix 1 GiB, `30,953 MB/chip`)**: **GSM8K-10 10 / 10**, SSE streaming **PASS** (`"56"`, `0.504 s`), sampled `T=0.7`
+      **PASS** (`"Hello!"`), decode **26.8 tok/s** avg (`1,469` tok / `54.82 s`, peak `gsm8k-006` **30.2 tok/s**, `gsm8k-005`
+      **29.7 tok/s**, `gsm8k-009` **29.6 tok/s**), DSpark accept **`1,090 / 1,580 = 69.0%`**, prefix RAM `22` entries (`129 MiB`,
+      `32 ms`), `server_rc=0`, `chips_free_s=0.0 s`.
+    - **`serve_hybrid` (Unmodified Strata 0.2.13 HTTP server: `"parallel": 4` + `dspark-MXFP4` + parallel LFU + RAM prefix 1 GiB +
+      `C3` `prefill_segment=2048 --interleave-rounds 2`, `30,957 -> 31,644 MB/chip`)**:
+      - **Phase 0 (solo `B=1` DSpark on `parallel=4`)**: **4 / 4 GSM8K**, E2E `19.7` avg / `21.7` peak tok/s (**25.4-28.9 tok/s decode**).
+      - **Phase A (`B=1 -> B=4 -> B=1` 4 concurrent GSM8K)**: **4 / 4 GSM8K**, `overlap=True`, **556 tok / 25.25 s = 22.0 agg tok/s E2E**.
+      - **Phase B (`C3` interleaved prefill)**: 6,199-token cold prefill (`pf_ttft=93.87 s`), active SSE decoder streamed **18 chunks
+        during prefill** (`max_gap=31.75 s` vs `93.87 s`, 3.0x lower stall).
+      - **Phase C (`D4c` RAM prefix + cancel + recovery)**: `6,210 / 6,230` tokens reused -> **warm TTFT 0.73 s vs cold 93.87 s
+        (128.59x speedup)**; 24 MiB 4-chip restore **`6 ms` (`4.0 GB/s`)**, 221 MiB save **`41 ms` (`5.4 GB/s`)**; cancel + recovery
+        PASS (`gsm8k-008` `"45"` correct, `23.5 tok/s` E2E / **`31.0 tok/s` decode**, DSpark `223/283 = 78.8%` accept),
+        `server_rc=0`, `chips_free_s=0.0 s`.
+  - Evidence: `<data>/probes/p1/ql/d16b` (`qld16a` failure fixed in `17844791d`). **All Track A pillars (A-1, A-2, A-3) complete.**
