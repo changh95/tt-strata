@@ -159,7 +159,7 @@ def rules(ctx):
     # tt-strata Q-D D4a: the DeepSeek side (strata_lab_ds41.h: ds41_serve.h over ds41_engine.h, the brisc_ds41_bm image) is in
     # the same translation unit; its lane, codebooks and tt-lab's Sampler are linked in
     ds41_capi_deps = [f'{capi_dir}/strata_lab_ds41.h', '_out/brisc_ds41_bm.inc', 'src/ds41_serve.h', 'src/ds41_engine.h', 'src/ds41_lane.h',
-                      'src/sampling.h']
+                      'src/ds41_prefix_tier.h', 'src/sampling.h']
     ctx.rule('_out/pic/strata_lab.o', [f'{capi_dir}/strata_lab.cpp', f'{capi_dir}/strata_lab.h', *serve_incs, *ds41_capi_deps],
              cmd=['g++', *compile_opts, '-ffp-contract=off', '-fPIC', '-fvisibility=hidden', '-Isrc', f'-I{capi_dir}', '-MMD', '-c',
                   f'{capi_dir}/strata_lab.cpp', '-o', '_out/pic/strata_lab.o'], depfile='_out/pic/strata_lab.d')

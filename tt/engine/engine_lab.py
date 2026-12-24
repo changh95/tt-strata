@@ -524,18 +524,27 @@ class LabBackend:
             raise ValueError(f"--lab-users must be in 1..{MAX_USERS}, got {lu}")
         self.users_asked = int(lu) if lu is not None else (int(batch) if batch is not None and int(batch) > 1 else 1)
         self.users = min(self.users_asked, MAX_USERS)
+        self.lib_path = Path(getattr(ns, "lab_lib", None) or os.environ.get(LIB_ENV) or LIB_DEFAULT)
+        model = getattr(ns, "lab_model", None)
+        if not model:
+            import paths
+            model = paths.DATA / MODEL_SUBDIR
+        self.model_dir = Path(model)
+        # Q-D D4a/D4b/D4c/C3: DeepSeek-V4.1-Flash when the weights directory holds its .ttq (API version 4)
+        self.eos_ids: tuple[int, ...] = EOS_IDS
+        self.ds41 = (self.model_dir / DS41_WEIGHTS).is_file()
         ps = getattr(ns, "lab_prefix_slots", None)
         self.prefix_slots = 0 if ps is None else int(ps)
         if not (self.prefix_slots == -1 or 0 <= self.prefix_slots <= 48):
             raise ValueError(f"--lab-prefix-slots is -1 (auto), 0 (off) or 1..48, got {ps}")
-        # Q-L C2-1: the host-RAM tier under the prefix cache (--lab-prefix-ram-mib; 0 = off) and its spill threshold
+        # Q-L C2-1 / Q-D D4c: the host-RAM prefix tier (--lab-prefix-ram-mib; 0 = off) and its spill threshold
         self.prefix_ram_mib = int(getattr(ns, "lab_prefix_ram_mib", None) or 0)
         self.prefix_spill_min = int(getattr(ns, "lab_prefix_spill_min", None) or 0)
         if self.prefix_ram_mib < 0 or self.prefix_spill_min < 0:
             raise ValueError("--lab-prefix-ram-mib and --lab-prefix-spill-min are >= 0")
-        if self.prefix_ram_mib and self.prefix_slots == 0:
+        if self.prefix_ram_mib and self.prefix_slots == 0 and not self.ds41:
             raise ValueError("--lab-prefix-ram-mib needs the prefix cache (--lab-prefix-slots -1 or 1..48)")
-        # Q-L C2-2: the SSD tier under the RAM tier (--lab-prefix-ssd-mib; files in --lab-prefix-ssd-dir, default $STRATA_DATA/prefix-cache)
+        # Q-L C2-2 / Q-D D4c: the SSD tier under the RAM tier (--lab-prefix-ssd-mib; files in --lab-prefix-ssd-dir, default $STRATA_DATA/prefix-cache)
         self.prefix_ssd_mib = int(getattr(ns, "lab_prefix_ssd_mib", None) or 0)
         self.prefix_ssd_dir = getattr(ns, "lab_prefix_ssd_dir", None)
         if self.prefix_ssd_mib < 0:
@@ -545,26 +554,18 @@ class LabBackend:
         if self.prefix_ssd_mib and not self.prefix_ssd_dir:
             import paths
             self.prefix_ssd_dir = str(paths.DATA / "prefix-cache")
-        # Q-L C3: with other users decoding, read a long prompt in segments with decode rounds for them in between (0 = off)
+        # Q-L C3 / Q-D C3: with other users decoding, read a long prompt in segments with decode rounds for them in between (0 = off)
         self.prefill_segment = int(getattr(ns, "lab_prefill_segment", None) or 0)
         self.interleave_rounds = int(getattr(ns, "lab_interleave_rounds", None) or 0)
         if self.prefill_segment < 0 or self.interleave_rounds < 0:
             raise ValueError("--lab-prefill-segment and --lab-interleave-rounds are >= 0")
-        if self.prefill_segment and self.prefill_segment < 4096:
-            raise ValueError("--lab-prefill-segment is 0 (off) or at least 4096 (a multiple of the 4096-token chunk)")
+        min_seg = 2048 if self.ds41 else 4096
+        if self.prefill_segment and self.prefill_segment < min_seg:
+            raise ValueError(f"--lab-prefill-segment is 0 (off) or at least {min_seg} (a multiple of the {min_seg}-token chunk)")
         self.session_min_free_mib = int(getattr(ns, "session_min_free_mib", None) if getattr(ns, "session_min_free_mib", None) is not None
                                         else SESSION_MIN_FREE_MIB)
         self.prefix_on = False
         self._replay_rid = REPLAY_RID0
-        self.lib_path = Path(getattr(ns, "lab_lib", None) or os.environ.get(LIB_ENV) or LIB_DEFAULT)
-        model = getattr(ns, "lab_model", None)
-        if not model:
-            import paths
-            model = paths.DATA / MODEL_SUBDIR
-        self.model_dir = Path(model)
-        # Q-D D4a: DeepSeek-V4.1-Flash when the weights directory holds its .ttq (API version 4): one user, no MTP / formats / prefix
-        self.eos_ids: tuple[int, ...] = EOS_IDS
-        self.ds41 = (self.model_dir / DS41_WEIGHTS).is_file()
         self.pack_dir = getattr(ns, "lab_pack", None)
         pm = getattr(ns, "lab_prefill_min", None)
         self.prefill_min = 0 if pm is None else (PREFILL_NEVER if int(pm) < 0 else int(pm))
@@ -589,10 +590,8 @@ class LabBackend:
                                           self.router_fmt != 0 or self.shexp_fmt != 0 or self.decode_precision != 0),
                                          ("the Qwen expert-tier flags", self._has_qwen_tier_opts),
                                          (f"{self.users} users (D4b serves 1..{DS41_MAX_USERS})", not 1 <= self.users <= DS41_MAX_USERS),
-                                         ("DSpark with multi-user (users > 1)", self.users > 1 and bool(self.dspark_path)),
-                                         ("the prefix cache and its tiers, prompt segments",
-                                          self.prefix_slots != 0 or self.prefix_ram_mib != 0 or self.prefix_ssd_mib != 0 or
-                                          self.prefill_segment != 0)) if cond]
+                                         ("GDDR6 prefix slots (--lab-prefix-slots must be 0; use --lab-prefix-ram-mib)",
+                                          self.prefix_slots != 0)) if cond]
             if bad:
                 raise ValueError(f"DeepSeek-V4.1-Flash ({self.model_dir / DS41_WEIGHTS}): {'; '.join(bad)}")
             self.mtp_k = 0
@@ -697,18 +696,27 @@ class LabBackend:
         return pairs
 
     def _start_ds41(self, log: Callable[[str], None]) -> dict[str, str]:
-        """Q-D D4a/D4b: open DeepSeek-V4.1-Flash (1..4 users), then the start-up replay as for Qwen."""
+        """Q-D D4a/D4b/D4c/C3: open DeepSeek-V4.1-Flash (1..4 users, hybrid DSpark, RAM/SSD prefix cache, C3 segments), then replay."""
+        if self.prefix_ssd_mib:
+            Path(self.prefix_ssd_dir).mkdir(parents=True, exist_ok=True)
         log(f"lab: {self.api.version} from {self.lib_path}; opening DeepSeek-V4.1-Flash {self.model_dir} with the pack {self.pack_dir} "
             f"(context {self.context}, {self.users} user{'s' if self.users > 1 else ''}, prefill from "
             f"{'never (decode only)' if self.prefill_min == PREFILL_NEVER else (self.prefill_min or 'the default')} positions"
             f"{f', dspark {self.dspark_path}' if self.dspark_path else ''}"
+            f"{f', prefix RAM {self.prefix_ram_mib} MiB' if self.prefix_ram_mib else ''}"
+            f"{f', SSD {self.prefix_ssd_mib} MiB' if self.prefix_ssd_mib else ''}"
+            f"{f', prefill_segment {self.prefill_segment}' if self.prefill_segment else ''}"
             f"{f', adapt_every {self.adapt_every}' if self.adapt_every not in (0, ADAPT_OFF) else ''})")
         box: dict = {}
 
         def run():
             try:
                 box["h"] = self.api.open(str(self.model_dir), self.context, 0, adapt_every=self.adapt_every, adapt_swaps=self.adapt_swaps,
-                                         users=self.users, pack_dir=str(self.pack_dir), prefill_min=self.prefill_min,
+                                         users=self.users, prefix_ram_mib=self.prefix_ram_mib, prefix_spill_min=self.prefix_spill_min,
+                                         prefix_ssd_mib=self.prefix_ssd_mib,
+                                         prefix_ssd_dir=self.prefix_ssd_dir if self.prefix_ssd_mib else None,
+                                         prefill_segment=self.prefill_segment, interleave_rounds=self.interleave_rounds,
+                                         pack_dir=str(self.pack_dir), prefill_min=self.prefill_min,
                                          dspark_path=str(self.dspark_path) if self.dspark_path else None,
                                          dspark_conf=self.dspark_conf, dspark_cum=self.dspark_cum, dspark_block=self.dspark_block)
             except BaseException as e:                    # noqa: BLE001
@@ -726,16 +734,25 @@ class LabBackend:
             raise LabError(f"the library opened {info.get('model')} with {info['users']} users, not DeepSeek-V4.1-Flash with {self.users}")
         self.vocab = int(info["vocab"])
         self.eos_ids = tuple(info["eos_ids"]) or EOS_IDS
+        ps_fn = getattr(self.api, "prefix_stats", None)
+        ps = ps_fn(self.h) if ps_fn is not None else None
+        self.prefix_on = bool(ps and ps.get("ram_cap_bytes", 0) > 0) if ps is not None else bool(self.prefix_ram_mib)
         dspark_blk = int(info.get("mtp_k") or 0)
         log(f"lab: DeepSeek loaded in {info['load_s']} s, {info['dram_mib_per_chip']} MB a chip, {info['users']} user slots, "
             f"vocabulary {self.vocab}, end tokens {list(self.eos_ids)}, prefill from {info['prefill_min']} positions"
-            f"{f', DSpark block {dspark_blk}' if dspark_blk else ''}")
+            f"{f', DSpark block {dspark_blk}' if dspark_blk else ''}"
+            f"{f', prefix RAM {self.prefix_ram_mib} MiB' if self.prefix_on else ''}")
         self.decode = "ds41-dspark" if self.dspark_path else "ds41"
         pairs = {"backend": "lab", "decode": self.decode, "lab_model": info["model"], "lab_build": info["build"].replace(" ", "_"),
                  "lab_weights": info["weights"].split()[0], "lab_context": str(info["context"]), "users": str(info["users"]),
                  "lab_users": str(info["users"]), "lab_decode_image": info["decode_image"],
                  "lab_dram_mib_per_chip": str(info["dram_mib_per_chip"]),
-                 "lab_load_s": str(info["load_s"]), "lab_prefill_min": str(info["prefill_min"]), "prefix_cache": "off"}
+                 "lab_load_s": str(info["load_s"]), "lab_prefill_min": str(info["prefill_min"]),
+                 "prefix_cache": "on" if self.prefix_on else "off",
+                 "prefix_ram_mib": str(self.prefix_ram_mib if self.prefix_on else 0),
+                 "prefix_ssd_mib": str(self.prefix_ssd_mib if self.prefix_on else 0),
+                 "prefill_segment": str(self.prefill_segment),
+                 "interleave_rounds": str(self.interleave_rounds or (2 if self.prefill_segment else 0))}
         if info.get("mtp_k"):
             pairs["lab_dspark_block"] = str(info["mtp_k"])
         if self.adapt_every not in (0, ADAPT_OFF):
@@ -791,14 +808,15 @@ class LabBackend:
         return GenResult(finish, stop_token=int(out.stop_token) if finish == "stop" else None, reused=reused,
                          drafts_accepted=int(out.drafts_accepted), drafts_offered=int(out.drafts_offered))
 
-    # ---- session files (Strata's SAVE / RESTORE <path>; Q-L C2-3): a one-user engine with the prefix cache, between requests
+    # ---- session files (Strata's SAVE / RESTORE <path>; Q-L C2-3, Q-D D4c): a one-user engine with the prefix cache, between requests
     def _session_ready(self) -> None:
         if self.h is None or self.api is None:
             raise SessionError("invalid", "the lab engine is not open")
         if self.users > 1:
             raise SessionError("invalid", "session files are for a one-user engine (the server sends them only then)")
         if not self.prefix_on:
-            raise SessionError("invalid", "session files need the prefix cache (--lab-prefix-slots -1 or 1..48)")
+            hint = "--lab-prefix-ram-mib > 0" if self.ds41 else "--lab-prefix-slots -1 or 1..48"
+            raise SessionError("invalid", f"session files need the prefix cache ({hint})")
 
     def save_session(self, path: str) -> dict:
         self._session_ready()

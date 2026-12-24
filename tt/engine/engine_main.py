@@ -680,7 +680,8 @@ def entry(argv: list[str]) -> int:
     if (ns.lab_prefix_ram_mib or 0) < 0 or (ns.lab_prefix_spill_min or 0) < 0:
         print("strata-tt-engine: --lab-prefix-ram-mib and --lab-prefix-spill-min are >= 0", file=sys.stderr)
         return 2
-    if (ns.lab_prefix_ram_mib or 0) > 0 and not ns.lab_prefix_slots:
+    is_ds41 = bool(ns.lab_pack) or bool(ns.lab_model and (Path(ns.lab_model) / "ds41-bfp4e-bfp8d.ttq").is_file())
+    if (ns.lab_prefix_ram_mib or 0) > 0 and not ns.lab_prefix_slots and not is_ds41:
         print("strata-tt-engine: --lab-prefix-ram-mib needs the prefix cache (--lab-prefix-slots -1 or 1..48)", file=sys.stderr)
         return 2
     if ns.backend != "lab" and (ns.lab_users is not None or ns.lab_prefix_slots is not None):

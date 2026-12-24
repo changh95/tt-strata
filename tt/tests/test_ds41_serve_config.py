@@ -54,13 +54,23 @@ def test_the_main_writes_json(tmp_path):
     assert a[a.index("--lab-dspark-block") + 1] == "5"
     assert a[a.index("--lab-adapt-every") + 1] == "32" and a[a.index("--lab-adapt-swaps") + 1] == "1"
     out_p = tmp_path / "cfg_p4.json"
-    assert RC.main(["--tokenizer", "T", "--weights", str(w), "--pack", "P", "--out", str(out_p), "--parallel", "4"]) == 0
+    assert RC.main(["--tokenizer", "T", "--weights", str(w), "--pack", "P", "--out", str(out_p), "--parallel", "4",
+                    "--dspark", "D.gguf", "--prefix-ram-mib", "1024", "--prefix-spill-min", "256",
+                    "--prefix-ssd-mib", "4096", "--prefix-ssd-dir", "/tmp/pfx",
+                    "--prefill-segment", "2048", "--interleave-rounds", "2"]) == 0
     cfg_p = json.loads(out_p.read_text())
+    ap = cfg_p["args"]
     assert cfg_p["parallel"] == 4 and cfg_p["arch"] == "deepseek41"
+    assert ap[ap.index("--lab-dspark") + 1] == "D.gguf"
+    assert ap[ap.index("--lab-prefix-ram-mib") + 1] == "1024" and ap[ap.index("--lab-prefix-spill-min") + 1] == "256"
+    assert ap[ap.index("--lab-prefix-ssd-mib") + 1] == "4096" and ap[ap.index("--lab-prefix-ssd-dir") + 1] == "/tmp/pfx"
+    assert ap[ap.index("--lab-prefill-segment") + 1] == "2048" and ap[ap.index("--lab-interleave-rounds") + 1] == "2"
     with pytest.raises(SystemExit):
         RC.build("T", str(w), "P", parallel=5)
     with pytest.raises(SystemExit):
-        RC.build("T", str(w), "P", parallel=4, dspark="D.gguf")
+        RC.build("T", str(w), "P", prefix_ssd_mib=1024)
+    with pytest.raises(SystemExit):
+        RC.build("T", str(w), "P", prefill_segment=1024)
 
 
 def test_the_tokenizer_writer_is_upstreams_unchanged():

@@ -60,6 +60,7 @@ struct strata_lab {
     int sampled;
     uint32_t reused;            /* the one-user request's restored prefix */
     uint64_t ram_cap;           /* API version 3: opts.prefix_ram_mib in bytes (the fake keeps nothing there) */
+    uint64_t ssd_cap;           /* API version 3: opts.prefix_ssd_mib in bytes */
     /* API version 2 */
     int prefix_on;
     pthread_mutex_t mu;
@@ -171,13 +172,14 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     char ds_path[4096];
     snprintf(ds_path, sizeof ds_path, "%s/ds41-bfp4e-bfp8d.ttq", model_dir);
     const int ds41 = access(ds_path, F_OK) == 0;
-    if (ds41) {                 /* tt-strata Q-D D4a/D4b: DeepSeek-V4.1-Flash, 1..4 users */
+    if (ds41) {                 /* tt-strata Q-D D4a/D4b/D4c/C3: DeepSeek-V4.1-Flash, 1..4 users, hybrid DSpark, RAM/SSD prefix */
         if (o->struct_size < offsetof(strata_lab_opts, prefill_min) + sizeof(uint32_t) || !o->pack_dir || !*o->pack_dir)
             return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek needs opts.pack_dir (API version 4)");
         if (o->context < 4096u || o->context > 1048576u) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek context must be in [4096, 1048576]");
-        if (o->mtp_k || o->users > 4u || o->prefix_slots) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek: 1..4 users, no MTP, no prefix");
+        if (o->mtp_k || o->users > 4u || o->prefix_slots) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek: 1..4 users, no MTP, no GDDR6 prefix slots");
+        const uint32_t seg = (o->struct_size >= offsetof(strata_lab_opts, prefill_segment) + sizeof(uint32_t)) ? o->prefill_segment : 0u;
+        if (seg > 0u && seg < 2048u) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek prefill_segment must be 0 or >= 2048");
         if (o->struct_size >= offsetof(strata_lab_opts, dspark_block) + sizeof(uint32_t) && o->dspark_path && *o->dspark_path) {
-            if (o->users > 1u) return fail(STRATA_LAB_EINVAL, err, n, "DeepSeek multi-user does not combine with DSpark");
             if (o->dspark_block > 5u) return fail(STRATA_LAB_EINVAL, err, n, "dspark_block must be in [0, 5]");
         }
     } else if (o->context < 8192u || o->context > 262144u) return fail(STRATA_LAB_EINVAL, err, n, "context must be in [8192, 262144]");
@@ -200,13 +202,15 @@ int strata_lab_open(const char *model_dir, const strata_lab_opts *o, strata_lab 
     e->info.users = users ? users : 1u;
     e->info.dram_mib_per_chip = 22016u;
     e->info.wt_slots_mib = 21000u + 142u * e->info.users;
-    e->prefix_on = prefix_slots != 0;
-    e->info.prefix_snap_slots = prefix_slots < 0 ? 24u : (uint32_t)prefix_slots;
-    e->info.prefix_kv_pages = e->prefix_on ? 4800u : 0u;
-    e->info.prefix_mib = e->prefix_on ? 5120u : 0u;
     {
         const uint32_t ram = (o->struct_size >= offsetof(strata_lab_opts, prefix_ram_mib) + sizeof(uint32_t)) ? o->prefix_ram_mib : 0u;
+        const uint32_t ssd = (o->struct_size >= offsetof(strata_lab_opts, prefix_ssd_mib) + sizeof(uint32_t)) ? o->prefix_ssd_mib : 0u;
+        e->prefix_on = ds41 ? (ram > 0u) : (prefix_slots != 0);
+        e->info.prefix_snap_slots = ds41 ? 0u : (prefix_slots < 0 ? 24u : (uint32_t)prefix_slots);
+        e->info.prefix_kv_pages = (!ds41 && e->prefix_on) ? 4800u : 0u;
+        e->info.prefix_mib = (!ds41 && e->prefix_on) ? 5120u : 0u;
         e->ram_cap = e->prefix_on ? ((uint64_t)ram << 20) : 0u;
+        e->ssd_cap = (e->prefix_on && ram > 0u) ? ((uint64_t)ssd << 20) : 0u;
     }
     pthread_mutex_init(&e->mu, NULL);
     pthread_cond_init(&e->cv, NULL);
@@ -265,6 +269,7 @@ int strata_lab_get_prefix_stats(const strata_lab *e, strata_lab_prefix_stats *ou
     out->gddr_slots = e->info.prefix_snap_slots;
     out->gddr_free_pages = e->info.prefix_kv_pages;
     out->ram_cap_bytes = e->ram_cap;
+    out->ssd_cap_bytes = e->ssd_cap;
     return STRATA_LAB_OK;
 }
 

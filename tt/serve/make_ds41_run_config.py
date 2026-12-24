@@ -31,13 +31,17 @@ def build(tokenizer: str, weights: str, pack: str, context: int = 131072, prefil
           replay_gate: str | None = None, lab_lib: str | None = None, cpus: str | None = None, port: int = 8080, log: str | None = None,
           ready_s: int = READY_S, dspark: str | None = None, dspark_conf: float | None = None, dspark_cum: float | None = None,
           dspark_block: int | None = None, adapt_every: int | None = None, adapt_swaps: int | None = None,
-          parallel: int | None = None) -> dict:
+          parallel: int | None = None, prefix_ram_mib: int | None = None, prefix_spill_min: int | None = None,
+          prefix_ssd_mib: int | None = None, prefix_ssd_dir: str | None = None,
+          prefill_segment: int | None = None, interleave_rounds: int | None = None) -> dict:
     if not 4096 <= context <= 1048576:
         raise SystemExit(f"--context {context}: DeepSeek serves 4,096 .. 1,048,576")
     if parallel is not None and not 1 <= parallel <= 4:
         raise SystemExit(f"--parallel {parallel}: DeepSeek D4b serves 1..4 users")
-    if parallel is not None and parallel > 1 and dspark:
-        raise SystemExit("--parallel > 1 does not combine with --dspark")
+    if prefix_ssd_mib and not prefix_ram_mib:
+        raise SystemExit("--prefix-ssd-mib needs --prefix-ram-mib")
+    if prefill_segment and prefill_segment < 2048:
+        raise SystemExit("--prefill-segment must be 0 or >= 2048")
     if not (Path(weights) / "ds41-bfp4e-bfp8d.ttq").is_file():
         raise SystemExit(f"{weights}: no ds41-bfp4e-bfp8d.ttq")
     args = ["--backend", "lab", "--lab-model", str(weights), "--lab-pack", str(pack), "--context", str(context)]
@@ -55,6 +59,18 @@ def build(tokenizer: str, weights: str, pack: str, context: int = 131072, prefil
         args += ["--lab-adapt-every", str(adapt_every)]
     if adapt_swaps is not None:
         args += ["--lab-adapt-swaps", str(adapt_swaps)]
+    if prefix_ram_mib is not None:
+        args += ["--lab-prefix-ram-mib", str(prefix_ram_mib)]
+    if prefix_spill_min is not None:
+        args += ["--lab-prefix-spill-min", str(prefix_spill_min)]
+    if prefix_ssd_mib is not None:
+        args += ["--lab-prefix-ssd-mib", str(prefix_ssd_mib)]
+    if prefix_ssd_dir is not None:
+        args += ["--lab-prefix-ssd-dir", str(prefix_ssd_dir)]
+    if prefill_segment is not None:
+        args += ["--lab-prefill-segment", str(prefill_segment)]
+    if interleave_rounds is not None:
+        args += ["--lab-interleave-rounds", str(interleave_rounds)]
     if lab_lib:
         args += ["--lab-lib", str(lab_lib)]
     if cpus:
@@ -99,6 +115,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--adapt-every", type=int, default=None, help="LFU-decay expert swap period (--lab-adapt-every; 0 = static)")
     p.add_argument("--adapt-swaps", type=int, default=None, help="LFU-decay max swaps per layer (--lab-adapt-swaps)")
     p.add_argument("--parallel", type=int, default=None, help="Q-D D4b: concurrent user slots 1..4 (writes \"parallel\": N)")
+    p.add_argument("--prefix-ram-mib", type=int, default=None, help="Q-D D4c: host-RAM prefix cache budget in MiB (--lab-prefix-ram-mib)")
+    p.add_argument("--prefix-spill-min", type=int, default=None, help="Q-D D4c: minimum cached prefix tokens (--lab-prefix-spill-min)")
+    p.add_argument("--prefix-ssd-mib", type=int, default=None, help="Q-D D4c: SSD prefix cache budget in MiB (--lab-prefix-ssd-mib)")
+    p.add_argument("--prefix-ssd-dir", default=None, help="Q-D D4c: SSD prefix cache directory (--lab-prefix-ssd-dir)")
+    p.add_argument("--prefill-segment", type=int, default=None, help="Q-D C3: interleaved prefill segment in tokens (--lab-prefill-segment)")
+    p.add_argument("--interleave-rounds", type=int, default=None, help="Q-D C3: decode rounds between segments (--lab-interleave-rounds)")
     p.add_argument("--replay-records", default=None)
     p.add_argument("--replay-gate", choices=("require", "report"), default=None)
     p.add_argument("--lab-lib", default=None)
@@ -109,7 +131,8 @@ def main(argv: list[str] | None = None) -> int:
     ns = p.parse_args(argv)
     cfg = build(ns.tokenizer, ns.weights, ns.pack, ns.context, ns.prefill_min, ns.replay_records, ns.replay_gate, ns.lab_lib, ns.cpus,
                 ns.port, ns.log, ns.ready_s, ns.dspark, ns.dspark_conf, ns.dspark_cum, ns.dspark_block, ns.adapt_every, ns.adapt_swaps,
-                ns.parallel)
+                ns.parallel, ns.prefix_ram_mib, ns.prefix_spill_min, ns.prefix_ssd_mib, ns.prefix_ssd_dir,
+                ns.prefill_segment, ns.interleave_rounds)
     Path(ns.out).write_text(json.dumps(cfg, indent=2) + "\n")
     print(f"wrote {ns.out}")
     return 0

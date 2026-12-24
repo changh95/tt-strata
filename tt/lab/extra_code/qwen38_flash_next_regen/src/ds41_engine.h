@@ -9,15 +9,20 @@
 
 #include <algorithm>
 #include <atomic>
-#include <map>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <dirent.h>
+#include <filesystem>
 #include <functional>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -29,6 +34,7 @@
 #include "ds41_lane.h"
 #include "ds41_mhc_math.h"
 #include "ds41_moe_math.h"
+#include "ds41_prefix_tier.h"
 #include "gguf.h"
 #include "qwen38_bm_rt.h"
 #include "requant.h"
@@ -82,6 +88,7 @@ struct Profile {
 class Engine {
   public:
     ~Engine() {
+        stop_swap_worker();
         for (auto &a : dspark_arenas_) {
             if (a.pinned) rt_.session().unpin_host_ro(a);
         }
@@ -107,6 +114,8 @@ class Engine {
         const auto t0 = std::chrono::steady_clock::now();
         load();
         if (!opt_.dspark_path.empty()) load_dspark();
+        build_prefix_layout();
+        if (opt_.adapt_every > 0u && opt_.lane) start_swap_worker();
         load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
 
@@ -202,7 +211,8 @@ class Engine {
     // D4b: batched decode of B = 1 .. TT_DS41_MAX_USERS distinct user slots in one OP_FORWARD_VERIFY (TT_DS41_VER_MULTI) pass.
     // Every `slots[i]` must be pairwise distinct and < opt_.users; `histories[i]` holds tokens 0 .. positions[i].
     void step_batch(const std::vector<int32_t> *const *histories, const uint32_t *slots, const uint32_t *positions, uint32_t B,
-                    uint32_t *out_tok, float *out_logit = nullptr, bool save_logits = false, double *ms = nullptr) {
+                    uint32_t *out_tok, float *out_logit = nullptr, bool save_logits = false, double *ms = nullptr,
+                    bool capture_taps = false) {
         if (B == 0u || B > TT_DS41_MAX_USERS) throw std::runtime_error("ds41: step_batch B out of range [1, 4]");
         uint32_t seen_mask = 0u;
         for (uint32_t i = 0u; i < B; ++i) {
@@ -213,7 +223,7 @@ class Engine {
             seen_mask |= bit;
         }
         if (!ver_.ok) alloc_verify();
-        write_batch_inputs(histories, slots, positions, B, save_logits);
+        write_batch_inputs(histories, slots, positions, B, save_logits, capture_taps);
         const uint32_t flags = TT_DS41_FWD_HEAD | (opt_.lane ? TT_DS41_FWD_LANE : 0u);
         BmStatus st{};
         const auto t0 = std::chrono::steady_clock::now();
@@ -281,10 +291,11 @@ class Engine {
         }
     }
 
-    // Wave 2-2: seed DSpark's 3 sliding-window rings from `n` (1..128) trunk taps in DRAM ch 0 at `tap_dram` for positions [p0, p0+n).
-    void dspark_seed(uint32_t p0, uint32_t n, uint32_t tap_dram, double *ms = nullptr) {
+    // Wave 2-2 + D4b: seed DSpark's 3 sliding-window rings on user slot `slot` from `n` (1..128) trunk taps in DRAM ch 0.
+    void dspark_seed(uint32_t p0, uint32_t n, uint32_t tap_dram, double *ms = nullptr, uint32_t slot = 0u) {
         if (!dspark_.ok || n == 0u) return;
         if (n > TT_DS41_WINDOW) throw std::runtime_error("ds41: dspark_seed n > 128");
+        if (slot >= opt_.users) throw std::runtime_error("ds41: dspark_seed slot out of range");
         const auto t0 = std::chrono::steady_clock::now();
         std::vector<float> rp(size_t(n) * TT_DS41_ROPE_DIM);
         for (uint32_t i = 0u; i < n; ++i) fill_rope_row(p0 + i, false, rp.data() + size_t(i) * TT_DS41_ROPE_DIM);
@@ -297,6 +308,7 @@ class Engine {
         cmd.seq = seq_;
         cmd.op = TT_DS41_OP_DSPARK_SEED;
         cmd.rows = 1u;
+        cmd.flags = (slot & TT_DS41_CMD_SLOT_MASK) << TT_DS41_CMD_SLOT_SHIFT;
         cmd.arg0 = gdesc_;
         cmd.arg1 = dspark_.desc;
         cmd.arg2 = n;
@@ -317,12 +329,25 @@ class Engine {
         if (ms) *ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
 
-    void dspark_seed_from_step(uint32_t pos, double *ms = nullptr) {
-        if (dspark_.ok && step_tap_dram_ != 0u) dspark_seed(pos, 1u, step_tap_dram_, ms);
+    void dspark_seed_from_step(uint32_t pos, double *ms = nullptr, uint32_t slot = 0u) {
+        if (dspark_.ok && step_tap_dram_ != 0u) dspark_seed(pos, 1u, step_tap_dram_, ms, slot);
     }
 
-    void dspark_seed_from_verify(uint32_t p0, uint32_t keep, double *ms = nullptr) {
-        if (dspark_.ok && ver_.ok && keep > 0u) dspark_seed(p0, keep, ver_.tap, ms);
+    void dspark_seed_from_verify(uint32_t p0, uint32_t keep, double *ms = nullptr, uint32_t slot = 0u) {
+        if (dspark_.ok && ver_.ok && keep > 0u) dspark_seed(p0, keep, ver_.tap, ms, slot);
+    }
+
+    // Hybrid D4b + DSpark: upload `n` (1..128) contiguous host taps ([n][3][5120] F32) and seed slot's DSpark rings.
+    void dspark_seed_from_host_taps(uint32_t p0, uint32_t n, const float *taps, double *ms = nullptr, uint32_t slot = 0u) {
+        if (!dspark_.ok || n == 0u) return;
+        if (n > TT_DS41_WINDOW) throw std::runtime_error("ds41: dspark_seed_from_host_taps n > 128");
+        const uint32_t tap_dram = dspark_.host_tap ? dspark_.host_tap : dspark_.pf_tap;
+        if (tap_dram == 0u) throw std::runtime_error("ds41: host_tap buffer not allocated");
+        const size_t bytes = size_t(n) * 3u * TT_DS41_DIM * 4u;
+        for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
+            rt_.session().write_dram(c, 0u, tap_dram, taps, bytes);
+        }
+        dspark_seed(p0, n, tap_dram, ms, slot);
     }
 
     void read_step_tap(std::vector<float> &out) {
@@ -335,10 +360,12 @@ class Engine {
         rt_.session().read_dram(0u, 0u, dspark_.pf_tap, out.data(), out.size() * 4u);
     }
 
-    // Wave 2-2: run DSpark drafter at position `p0` with anchor token `y_tok`, producing `T` (<= 5) draft tokens and confidences.
-    void dspark_draft(uint32_t p0, uint32_t y_tok, uint32_t T, uint32_t *out_tok, float *out_conf, double *ms = nullptr) {
+    // Wave 2-2 + D4b: run DSpark drafter at position `p0` on user slot `slot` with anchor token `y_tok`.
+    void dspark_draft(uint32_t p0, uint32_t y_tok, uint32_t T, uint32_t *out_tok, float *out_conf, double *ms = nullptr,
+                      uint32_t slot = 0u) {
         if (!dspark_.ok) throw std::runtime_error("ds41: dspark_draft called without DSpark loaded");
         if (T == 0u || T > TT_DS41_DSPARK_MAX_T) throw std::runtime_error("ds41: dspark_draft T out of range [1, 5]");
+        if (slot >= opt_.users) throw std::runtime_error("ds41: dspark_draft slot out of range");
         const auto t0 = std::chrono::steady_clock::now();
         constexpr uint32_t D = TT_DS41_DIM;
         if (dspark_emb_buf_.size() < size_t(T) * D) dspark_emb_buf_.resize(size_t(T) * D);
@@ -359,6 +386,7 @@ class Engine {
         cmd.seq = seq_;
         cmd.op = TT_DS41_OP_DSPARK_DRAFT;
         cmd.rows = T;
+        cmd.flags = (slot & TT_DS41_CMD_SLOT_MASK) << TT_DS41_CMD_SLOT_SHIFT;
         cmd.arg0 = gdesc_;
         cmd.arg1 = dspark_.desc;
         cmd.arg2 = y_tok;
@@ -383,6 +411,32 @@ class Engine {
             if (out_tok) out_tok[t] = uint32_t(st0.top1_tok[t]);
             if (out_conf) out_conf[t] = st0.top1_logit[t];
         }
+    }
+
+    // Q-D D4c: prefix cache layout, model fingerprint, and 4-chip parallel save/restore of a slot's replicated KV state.
+    const ds41ptier::Ds41PrefixLayout &prefix_layout() const { return prefix_lay_; }
+    uint64_t prefix_fingerprint() const { return prefix_fp_; }
+
+    void save_prefix_slot(uint32_t slot, uint32_t n_tokens, bool include_dspark, uint8_t *dst) {
+        if (slot >= opt_.users) throw std::runtime_error("ds41: save_prefix_slot slot out of range");
+        ds41ptier::save_blob(
+            prefix_lay_, slot, n_tokens, include_dspark && dspark_.ok, dst,
+            [&](uint32_t c, uint32_t ch, uint64_t addr, void *buf, size_t nbytes) {
+                rt_.session().read_dram(c, ch, addr, buf, nbytes);
+            });
+    }
+
+    void restore_prefix_slot(uint32_t slot, uint32_t n_tokens, bool include_dspark, const uint8_t *src) {
+        if (slot >= opt_.users) throw std::runtime_error("ds41: restore_prefix_slot slot out of range");
+        ds41ptier::restore_blob(
+            prefix_lay_, slot, n_tokens, include_dspark && dspark_.ok, src,
+            [&](uint32_t c, uint32_t ch, uint64_t addr, const void *buf, size_t nbytes) {
+                rt_.session().write_dram(c, ch, addr, buf, nbytes);
+            },
+            [&](uint32_t c, uint32_t ch, uint64_t addr) {
+                uint32_t w = 0u;
+                rt_.session().read_dram(c, ch, addr, &w, sizeof(w));
+            });
     }
 
     // Read pre-norm collapsed DSpark hidden rows [T][5120] F32 from chip 0 DRAM (for CPU oracle verification).
@@ -438,7 +492,7 @@ class Engine {
                 for (uint32_t L = 0; L < 2u; ++L) {
                     const size_t erb = etab_rb_[L];
                     for (uint32_t j = 0; j < TT_DS41_ENGRAM_ROWS; ++j) {
-                        ds41_dequant(etab_[L]->type, etab_[L]->data + size_t(rows[L][j]) * erb, row.data(), TT_DS41_ENGRAM_DIM);
+                        ds41_dequant(etab_type_[L], etab_data_[L] + size_t(rows[L][j]) * erb, row.data(), TT_DS41_ENGRAM_DIM);
                         for (uint32_t d = 0; d < TT_DS41_ENGRAM_DIM; ++d) {
                             const uint32_t k = j * TT_DS41_ENGRAM_DIM + d;
                             pass[L][((size_t(g) * KT + k / 16u) * 8u + lr) * 16u + (k & 15u)] = q38_f32_to_bf16(row[d]);
@@ -565,7 +619,7 @@ class Engine {
             rt_.session().read_dram(0u, 0u, pf_.dump, dump->data(), dump->size() * 4u);
         }
         if (tap_n > 0u) {
-            dspark_seed(p0 + tap_t0, tap_n, dspark_.pf_tap);
+            dspark_seed(p0 + tap_t0, tap_n, dspark_.pf_tap, nullptr, slot);
             last_pf_tap_p0_ = p0 + tap_t0;
             last_pf_tap_n_ = tap_n;
         }
@@ -589,16 +643,25 @@ class Engine {
         }
         closedir(d);
         std::sort(names.begin(), names.end());
+        pack_files_.clear();
         for (const auto &n : names) {
-            auto f = std::make_unique<GgufFile>((opt_.pack_dir + "/" + n).c_str());
-            if (n.find("Engram") != std::string::npos) {
+            std::string nl = n;
+            for (char &ch : nl) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+            if (nl.find("dspark") != std::string::npos || nl.find("mmproj") != std::string::npos) continue;
+            const std::string full = opt_.pack_dir + "/" + n;
+            std::error_code ec;
+            pack_files_.emplace_back(n, uint64_t(std::filesystem::file_size(full, ec)));
+            auto f = std::make_unique<GgufFile>(full.c_str());
+            const bool has_arch = f->find("general.architecture") != nullptr;
+            const bool is_ds41 = has_arch && f->string("general.architecture") == "deepseek41";
+            if (nl.find("engram") != std::string::npos || (!has_arch && f->tensor("per_layer_token_embd.weight") != nullptr)) {
                 engram_ = std::move(f);
             } else {
-                if (f->find("general.architecture")) meta_ = f.get();
+                if (is_ds41) meta_ = f.get();
                 shards_.push_back(std::move(f));
             }
         }
-        if (!meta_) throw std::runtime_error("ds41: the pack's shard 1 (general.architecture) is missing");
+        if (!meta_) throw std::runtime_error("ds41: the pack's shard 1 (general.architecture == deepseek41) is missing");
     }
 
     const GgufTensor *find_engram_tensor(const std::string &name) const {
@@ -636,6 +699,14 @@ class Engine {
                 uint32_t x;
                 std::memcpy(&x, v->data + i * 4, 4);
                 out[i] = T(x);
+            } else if (v->element_type == GgufType::i64) {
+                int64_t x;
+                std::memcpy(&x, v->data + i * 8, 8);
+                out[i] = T(x);
+            } else if (v->element_type == GgufType::u64) {
+                uint64_t x;
+                std::memcpy(&x, v->data + i * 8, 8);
+                out[i] = T(x);
             } else {
                 throw std::runtime_error("ds41: metadata " + key + " element type");
             }
@@ -643,19 +714,28 @@ class Engine {
         return out;
     }
 
+    template<typename T>
+    std::vector<T> meta_array_any(const std::string &k1, const std::string &k2) const {
+        return meta_->find(k1) ? meta_array<T>(k1) : meta_array<T>(k2);
+    }
+
+    uint64_t meta_int_any(const std::string &k1, const std::string &k2) const {
+        return meta_->find(k1) ? meta_->integer(k1) : meta_->integer(k2);
+    }
+
     void read_meta() {
         const std::string A = "deepseek41.";
         ratios_ = meta_array<int32_t>(A + "attention.compress_ratios");
-        kv_src_ = meta_array<int32_t>(A + "kv_source_layer_ids");
-        ix_src_ = meta_array<int32_t>(A + "index_source_layer_ids");
+        kv_src_ = meta_array_any<int32_t>(A + "kv_source_layer_ids", A + "attention.kv_source_layers");
+        ix_src_ = meta_array_any<int32_t>(A + "index_source_layer_ids", A + "attention.indexer.source_layers");
         clamp_ = meta_array<float>(A + "swiglu_clamp_exp");
-        cand_src_ = int32_t(meta_->integer(A + "attention.candidate_source_layer_id"));
-        if (meta_->integer(A + "attention.candidate_topk_blocks") != TT_DS41_CAND_BLOCKS ||
-            meta_->integer(A + "attention.candidate_block_size") != TT_DS41_CAND_BLOCK) {
+        cand_src_ = int32_t(meta_int_any(A + "attention.candidate_source_layer_id", A + "attention.indexer.candidate_source_layer"));
+        if (meta_int_any(A + "attention.candidate_topk_blocks", A + "attention.indexer.candidate_top_k_blocks") != TT_DS41_CAND_BLOCKS ||
+            meta_int_any(A + "attention.candidate_block_size", A + "attention.indexer.candidate_block_size") != TT_DS41_CAND_BLOCK) {
             throw std::runtime_error("ds41: the pack's candidate blocks differ from the firmware's (2,048 blocks of 8)");
         }
         clamp_sh_ = meta_array<float>(A + "swiglu_clamp_shexp");
-        const auto el = meta_array<int32_t>(A + "engram.layer_ids");
+        const auto el = meta_array_any<int32_t>(A + "engram.layer_ids", A + "ple.layers");
         engram_layers_[0] = uint32_t(el.at(0));
         engram_layers_[1] = uint32_t(el.at(1));
         eps_ = float(meta_->number(A + "attention.layer_norm_rms_epsilon"));
@@ -667,9 +747,9 @@ class Engine {
         beta_fast_ = meta_->number(A + "rope.scaling.yarn_beta_fast");
         beta_slow_ = meta_->number(A + "rope.scaling.yarn_beta_slow");
         orig_ctx_ = double(meta_->integer(A + "rope.scaling.original_context_length"));
-        ngram_ = uint32_t(meta_->integer(A + "engram_max_ngram_size"));
-        eheads_ = uint32_t(meta_->integer(A + "engram_n_heads"));
-        pad_id_ = uint32_t(meta_->integer(A + "engram_pad_token_id"));
+        ngram_ = uint32_t(meta_int_any(A + "engram_max_ngram_size", A + "ple.ngram_size"));
+        eheads_ = uint32_t(meta_int_any(A + "engram_n_heads", A + "ple.heads_per_ngram"));
+        pad_id_ = uint32_t(meta_int_any(A + "engram_pad_token_id", A + "engram.pad_token_id"));
         eos_ = meta_->find("tokenizer.ggml.eos_token_id") ? uint32_t(meta_->integer("tokenizer.ggml.eos_token_id")) : 1u;
         if (meta_->integer(A + "embedding_length") != TT_DS41_DIM || meta_->integer(A + "expert_count") != TT_DS41_EXPERTS ||
             meta_->integer(A + "expert_used_count") != TT_DS41_TOP_K || eheads_ * (ngram_ - 1u) != TT_DS41_ENGRAM_ROWS) {
@@ -708,6 +788,7 @@ class Engine {
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
             put_strips(c, base, bytes(r) + size_t(split ? c * per_chip : 0u) * raw, per_chip, raw, sb);
         }
+        ttq_->drop_record_cache(r);
         return base;
     }
 
@@ -880,6 +961,10 @@ class Engine {
                 }
             }
             const uint32_t dRing = rt_.alloc_dram_all_ch(U * slot_ring_stride);
+            ring_dram_[l] = dRing;
+            ckv_dram_[l] = kv_s ? ckv[l] : 0u;
+            ik_dram_[l] = (kv_s && ix_s) ? ik[l] : 0u;
+            state_dram_[l] = (kv_s && ratio == 2u) ? dState : 0u;
             // the misc block (each chip its own: ix_proj's strips are chip 0's)
             const uint32_t src_l = ratio ? cmp_src : l;
             const uint32_t key_l = kv_s ? l : (ix_s ? last_kv_with_keys_ : 0u);
@@ -984,6 +1069,10 @@ class Engine {
                     rt_.session().write_dram(c, ch, dDn, bd.data(), bd.size());
                 }
             }
+            // Drop this layer's ~2.9 GiB .ttq expert pages right away so the 81.6 GB cold GGUF shards stay hot in Linux page cache
+            ttq_->drop_record_cache(eg);
+            ttq_->drop_record_cache(eu);
+            ttq_->drop_record_cache(ed);
             const uint32_t dSlot = put_ch0(slots_[l].data(), TT_DS41_EXPERTS * 2u);
             gu_dram_[l] = dGu;
             dn_dram_[l] = dDn;
@@ -1061,12 +1150,12 @@ class Engine {
         }
         gd.dump_dram = dump_dram_ = opt_.dump ? rt_.alloc_dram_ch0(L * TT_DS41_HC * D * 4u) : 0u;
         gd.tap_dram = step_tap_dram_ = !opt_.dspark_path.empty() ? rt_.alloc_dram_ch0(3u * D * 4u) : 0u;
-        gd.slot_ring_stride = slot_ring_stride;
-        gd.slot_state_stride = slot_state_stride;
-        gd.slot_ckv_r1 = slot_ckv_r1;
-        gd.slot_ckv_r2 = slot_ckv_r2;
-        gd.slot_ik_r1 = slot_ik_r1;
-        gd.slot_ik_r2 = slot_ik_r2;
+        gd.slot_ring_stride = slot_ring_stride_ = slot_ring_stride;
+        gd.slot_state_stride = slot_state_stride_ = slot_state_stride;
+        gd.slot_ckv_r1 = slot_ckv_r1_ = slot_ckv_r1;
+        gd.slot_ckv_r2 = slot_ckv_r2_ = slot_ckv_r2;
+        gd.slot_ik_r1 = slot_ik_r1_ = slot_ik_r1;
+        gd.slot_ik_r2 = slot_ik_r2_ = slot_ik_r2;
         std::vector<uint8_t> desc(TT_DS41_FWD_DESC_BYTES, 0u);
         std::memcpy(desc.data(), &gd, sizeof(gd));
         std::memcpy(desc.data() + 256u, ld.data(), ld.size() * sizeof(Ds41LayerDesc));
@@ -1080,15 +1169,85 @@ class Engine {
         offs_ = i64("engram_offsets.weight");
         embd_ = &pack_tensor("token_embd.weight");
         embd_rb_ = ds41_ggml_row_bytes(embd_->type, D);
+        const GgufTensor *comb_ple = find_engram_tensor("per_layer_token_embd.weight");
+        uint64_t ple_layer_off[2] = {0ull, 0ull};
+        if (comb_ple != nullptr) {
+            if (meta_->find("deepseek41.ple.head_offsets")) {
+                const auto ho = meta_array<uint64_t>("deepseek41.ple.head_offsets");
+                if (ho.size() >= 2u * TT_DS41_ENGRAM_ROWS) {
+                    ple_layer_off[0] = ho[0];
+                    ple_layer_off[1] = ho[TT_DS41_ENGRAM_ROWS];
+                }
+            } else if (meta_->find("deepseek41.engram.num_embeddings")) {
+                const auto ne = meta_array<uint64_t>("deepseek41.engram.num_embeddings");
+                if (!ne.empty()) ple_layer_off[1] = ne[0];
+            }
+        }
         for (uint32_t k = 0; k < 2u; ++k) {
             const GgufTensor *t = find_engram_tensor("blk." + std::to_string(engram_layers_[k]) + ".engram_embd.weight");
-            if (!t) throw std::runtime_error("ds41: Engram table missing");
-            etab_[k] = t;
-            etab_rb_[k] = ds41_ggml_row_bytes(t->type, TT_DS41_ENGRAM_DIM);
+            if (t != nullptr) {
+                etab_[k] = t;
+                etab_type_[k] = t->type;
+                etab_rb_[k] = ds41_ggml_row_bytes(t->type, TT_DS41_ENGRAM_DIM);
+                etab_data_[k] = reinterpret_cast<const uint8_t *>(t->data);
+            } else if (comb_ple != nullptr) {
+                etab_[k] = comb_ple;
+                etab_type_[k] = comb_ple->type;
+                etab_rb_[k] = ds41_ggml_row_bytes(comb_ple->type, TT_DS41_ENGRAM_DIM);
+                etab_data_[k] = reinterpret_cast<const uint8_t *>(comb_ple->data) + size_t(ple_layer_off[k]) * etab_rb_[k];
+            } else {
+                throw std::runtime_error("ds41: Engram table missing");
+            }
         }
-        // the TTQ is not read after the load: release its ~125 GB of mapped page cache
+        // the TTQ is not read after the load: release its remaining page cache
         ttq_->drop_cache();
         if (opt_.cold_arena) build_cold_staging();
+    }
+
+    void build_prefix_layout() {
+        prefix_lay_ = ds41ptier::Ds41PrefixLayout{};
+        const uint32_t L = n_layers();
+        prefix_lay_.n_layers = L;
+        prefix_lay_.n_dspark_blocks = dspark_.ok ? TT_DS41_DSPARK_BLOCKS : 0u;
+        prefix_lay_.slot_ring_stride = slot_ring_stride_;
+        prefix_lay_.slot_state_stride = slot_state_stride_;
+        prefix_lay_.slot_ckv_r1 = slot_ckv_r1_;
+        prefix_lay_.slot_ckv_r2 = slot_ckv_r2_;
+        prefix_lay_.slot_ik_r1 = slot_ik_r1_;
+        prefix_lay_.slot_ik_r2 = slot_ik_r2_;
+        prefix_lay_.ring_dram.assign(ring_dram_, ring_dram_ + L);
+        prefix_lay_.kv_srcs.clear();
+        for (uint32_t l = 0u; l < L; ++l) {
+            if (ckv_dram_[l] != 0u) {
+                ds41ptier::Ds41PrefixLayout::KvSrc ks{};
+                ks.layer = l;
+                ks.ratio = uint32_t(ratios_.at(l));
+                ks.ckv_dram = ckv_dram_[l];
+                ks.ik_dram = ik_dram_[l];
+                ks.state_dram = state_dram_[l];
+                ks.has_ik = ik_dram_[l] != 0u;
+                prefix_lay_.kv_srcs.push_back(ks);
+            }
+        }
+        for (uint32_t b = 0u; b < TT_DS41_DSPARK_BLOCKS; ++b) prefix_lay_.dspark_ring_dram[b] = dspark_.ring_dram[b];
+        // Model & weights identity string (excludes max_ctx, users, prefill_min, adapt_every, parent paths)
+        std::error_code ec;
+        std::string mid = "ds41-ttq:";
+        const std::string ttq_path = opt_.weights_dir + "/ds41-bfp4e-bfp8d.ttq";
+        mid += std::to_string(uint64_t(std::filesystem::file_size(ttq_path, ec)));
+        for (const auto &[fn, sz] : pack_files_) {
+            mid += "|";
+            mid += fn;
+            mid += ":";
+            mid += std::to_string(sz);
+        }
+        if (dspark_.ok && !opt_.dspark_path.empty()) {
+            mid += "|dspark:";
+            mid += std::filesystem::path(opt_.dspark_path).filename().string();
+            mid += ":";
+            mid += std::to_string(uint64_t(std::filesystem::file_size(opt_.dspark_path, ec)));
+        }
+        prefix_fp_ = ds41ptier::ds41_prefix_fingerprint(prefix_lay_, mid);
     }
 
     struct ColdEnt { uint32_t e; uint64_t off, r13, r2; };
@@ -1224,72 +1383,113 @@ class Engine {
         std::atomic_thread_fence(std::memory_order_release);
     }
 
-    // Phase 3B: promote cold expert `e_in` into resident slot `slots_[l][e_out]` on all 4 chips (BFP4 strips bit-exact to convert_ds41.py).
-    void swap_expert(uint32_t l, uint32_t e_in, uint32_t e_out) {
+    struct SwapJob {
+        uint32_t l = 0u, e_in = 0u, e_out = 0u;
+    };
+    struct PreparedSwap {
+        uint32_t l = 0u, e_in = 0u, e_out = 0u;
+        std::vector<uint8_t> bg, bd;
+    };
+
+    void pack_expert_strips_bg(uint32_t l, uint32_t e_in, std::vector<uint8_t> &bg, std::vector<uint8_t> &bd) const {
         constexpr uint32_t D = TT_DS41_DIM, I = TT_DS41_MOE_INTER, NC = TT_DS41_CHIPS;
-        const uint16_t q = slots_[l][e_out];
         const auto &le = lane_[l];
         const size_t r13 = ds41_ggml_row_bytes(le.g->type, D);
         const size_t r2 = ds41_ggml_row_bytes(le.d->type, I);
         const auto *g_base = reinterpret_cast<const uint8_t *>(le.g->data) + size_t(e_in) * I * r13;
         const auto *u_base = reinterpret_cast<const uint8_t *>(le.u->data) + size_t(e_in) * I * r13;
         const auto *d_base = reinterpret_cast<const uint8_t *>(le.d->data) + size_t(e_in) * D * r2;
-        if (swap_bg_.size() != size_t(NC) * 8u * 9u * sb_gu_) swap_bg_.assign(size_t(NC) * 8u * 9u * sb_gu_, 0u);
-        if (swap_bd_.size() != size_t(NC) * 8u * 10u * sb_dn_) swap_bd_.assign(size_t(NC) * 8u * 10u * sb_dn_, 0u);
-        struct SwapCtx {
-            const LaneTensors *le;
-            const uint8_t *g, *u, *d;
-            size_t r13, r2;
-            uint32_t sb_gu, sb_dn;
-            uint8_t *bg, *bd;
-        } ctx{&le, g_base, u_base, d_base, r13, r2, sb_gu_, sb_dn_, swap_bg_.data(), swap_bd_.data()};
-        // 608 total strips (144 gate + 144 up + 320 down) packed in parallel on warm 14-thread pool (~1.2 ms)
-        ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t nt, void *p) {
-            const auto &s = *static_cast<const SwapCtx *>(p);
-            std::vector<float> rows16(16u * TT_DS41_DIM);
-            constexpr uint32_t kTotal = 144u + 144u + 320u;
-            const uint32_t s0 = kTotal * tid / nt, s1 = kTotal * (tid + 1u) / nt;
-            for (uint32_t st = s0; st < s1; ++st) {
-                if (st < 288u) {
-                    const bool is_up = st >= 144u;
-                    const uint32_t ls = is_up ? (st - 144u) : st;
-                    const uint32_t c = ls / 36u, t = (is_up ? 36u : 0u) + (ls % 36u), ch = t & 7u, sl = t / 8u;
-                    const uint8_t *src = is_up ? s.u : s.g;
-                    const uint32_t ty = is_up ? s.le->u->type : s.le->g->type;
-                    for (uint32_t r = 0u; r < 16u; ++r) {
-                        ds41_dequant(ty, src + (size_t(ls) * 16u + r) * s.r13, rows16.data() + r * TT_DS41_DIM, TT_DS41_DIM);
-                    }
-                    uint8_t *dst = s.bg + ((size_t(c) * 8u + ch) * 9u + sl) * s.sb_gu;
-                    pack_bfp4_strip(rows16.data(), TT_DS41_DIM, dst);
-                } else {
-                    const uint32_t ls = st - 288u;
-                    const uint32_t c = ls / 80u, ds = ls % 80u, ch = ds & 7u, sl = ds / 8u;
-                    for (uint32_t r = 0u; r < 16u; ++r) {
-                        ds41_dequant(s.le->d->type, s.d + (size_t(ls) * 16u + r) * s.r2, rows16.data() + r * TT_DS41_MOE_INTER, TT_DS41_MOE_INTER);
-                    }
-                    uint8_t *dst = s.bd + ((size_t(c) * 8u + ch) * 10u + sl) * s.sb_dn;
-                    pack_bfp4_strip(rows16.data(), TT_DS41_MOE_INTER, dst);
+        bg.assign(size_t(NC) * 8u * 9u * sb_gu_, 0u);
+        bd.assign(size_t(NC) * 8u * 10u * sb_dn_, 0u);
+        std::vector<float> rows16(16u * D);
+        constexpr uint32_t kTotal = 144u + 144u + 320u;
+        for (uint32_t st = 0u; st < kTotal; ++st) {
+            if (swap_stop_.load(std::memory_order_relaxed)) return;
+            while (lane_busy_.load(std::memory_order_relaxed) && !swap_stop_.load(std::memory_order_relaxed)) {
+                std::this_thread::yield();
+            }
+            if (st < 288u) {
+                const bool is_up = st >= 144u;
+                const uint32_t ls = is_up ? (st - 144u) : st;
+                const uint32_t c = ls / 36u, t = (is_up ? 36u : 0u) + (ls % 36u), ch = t & 7u, sl = t / 8u;
+                const uint8_t *src = is_up ? u_base : g_base;
+                const uint32_t ty = is_up ? le.u->type : le.g->type;
+                for (uint32_t r = 0u; r < 16u; ++r) {
+                    ds41_dequant(ty, src + (size_t(ls) * 16u + r) * r13, rows16.data() + r * D, D);
+                }
+                uint8_t *dst = bg.data() + ((size_t(c) * 8u + ch) * 9u + sl) * sb_gu_;
+                pack_bfp4_strip(rows16.data(), D, dst);
+            } else {
+                const uint32_t ls = st - 288u;
+                const uint32_t c = ls / 80u, ds = ls % 80u, ch = ds & 7u, sl = ds / 8u;
+                for (uint32_t r = 0u; r < 16u; ++r) {
+                    ds41_dequant(le.d->type, d_base + (size_t(ls) * 16u + r) * r2, rows16.data() + r * I, I);
+                }
+                uint8_t *dst = bd.data() + ((size_t(c) * 8u + ch) * 10u + sl) * sb_dn_;
+                pack_bfp4_strip(rows16.data(), I, dst);
+            }
+        }
+    }
+
+    void start_swap_worker() {
+        if (swap_thr_.joinable()) return;
+        swap_stop_.store(false, std::memory_order_release);
+        swap_thr_ = std::thread([this]() {
+            for (;;) {
+                SwapJob job{};
+                {
+                    std::unique_lock<std::mutex> lk(swap_mu_);
+                    swap_cv_.wait(lk, [&]() { return swap_stop_.load(std::memory_order_relaxed) || !swap_jobs_.empty(); });
+                    if (swap_stop_.load(std::memory_order_relaxed)) break;
+                    job = swap_jobs_.front();
+                    swap_jobs_.pop_front();
+                }
+                PreparedSwap ps{};
+                ps.l = job.l;
+                ps.e_in = job.e_in;
+                ps.e_out = job.e_out;
+                pack_expert_strips_bg(job.l, job.e_in, ps.bg, ps.bd);
+                if (swap_stop_.load(std::memory_order_relaxed)) break;
+                {
+                    std::lock_guard<std::mutex> lk(swap_mu_);
+                    if (swap_ready_.size() < 24u) swap_ready_.push_back(std::move(ps));
                 }
             }
-        }, &ctx);
+        });
+    }
+
+    void stop_swap_worker() {
+        if (!swap_thr_.joinable()) return;
+        swap_stop_.store(true, std::memory_order_release);
+        swap_cv_.notify_all();
+        swap_thr_.join();
+        swap_jobs_.clear();
+        swap_ready_.clear();
+    }
+
+    // Upload pre-packed BFP4 buffers for one swap to all 4 chips in parallel (~1.0-1.5 ms/swap).
+    void upload_prepared_swap(uint32_t l, uint32_t e_in, uint32_t e_out, const uint8_t *bg, const uint8_t *bd) {
+        constexpr uint32_t NC = TT_DS41_CHIPS;
+        if (!(slots_[l][e_in] & TT_DS41_SLOT_MISS) || (slots_[l][e_out] & TT_DS41_SLOT_MISS)) return;
+        const uint16_t q = slots_[l][e_out];
         slots_[l][e_out] = uint16_t(TT_DS41_SLOT_MISS);
         slots_[l][e_in] = q;
-        // Write all 4 chips' independent BAR4 WC DRAM windows + slot_dram in parallel (4x faster PCIe upload)
         struct WrCtx {
             Engine *self;
             uint32_t l;
             uint16_t q;
-        } wctx{this, l, q};
+            const uint8_t *bg, *bd;
+        } wctx{this, l, q, bg, bd};
         ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t /*nt*/, void *p) {
             if (tid >= NC) return;
             auto &w = *static_cast<WrCtx *>(p);
             const size_t c = tid;
             for (uint32_t ch = 0u; ch < 8u; ++ch) {
                 w.self->rt_.session().write_dram(c, ch, w.self->gu_dram_[w.l] + uint64_t(w.q) * 9u * w.self->sb_gu_,
-                                                 w.self->swap_bg_.data() + (c * 8u + ch) * 9u * w.self->sb_gu_,
+                                                 w.bg + (c * 8u + ch) * 9u * w.self->sb_gu_,
                                                  size_t(9u) * w.self->sb_gu_);
                 w.self->rt_.session().write_dram(c, ch, w.self->dn_dram_[w.l] + uint64_t(w.q) * 10u * w.self->sb_dn_,
-                                                 w.self->swap_bd_.data() + (c * 8u + ch) * 10u * w.self->sb_dn_,
+                                                 w.bd + (c * 8u + ch) * 10u * w.self->sb_dn_,
                                                  size_t(10u) * w.self->sb_dn_);
             }
             w.self->rt_.session().write_dram(c, 0u, w.self->slot_dram_[w.l], w.self->slots_[w.l].data(), TT_DS41_EXPERTS * 2u);
@@ -1298,10 +1498,18 @@ class Engine {
         ++adapt_swaps_done_;
     }
 
-    // Phase 3B: LFU-decay adaptive expert swapping across all layers (between decode steps when all chips are idle).
-    // Picks highest-gain (cold - resident) swaps globally across all 40 layers with anti-thrash hysteresis.
+    // Phase 3B + Speed Wave 2: async-packed LFU-decay adaptive expert swapping.
+    // Uploads pre-packed swaps (~1.2 ms/swap BAR4 WC only) and queues the next cycle's top candidates to the background packer.
     void adapt_experts() {
         const auto t0 = std::chrono::steady_clock::now();
+        std::deque<PreparedSwap> ready;
+        {
+            std::lock_guard<std::mutex> lk(swap_mu_);
+            ready.swap(swap_ready_);
+        }
+        for (const auto &ps : ready) {
+            upload_prepared_swap(ps.l, ps.e_in, ps.e_out, ps.bg.data(), ps.bd.data());
+        }
         const uint32_t L = n_layers(), max_per_l = std::max<uint32_t>(1u, opt_.adapt_swaps);
         const uint32_t max_total = std::min<uint32_t>(20u, max_per_l * 8u);
         struct Cand {
@@ -1313,7 +1521,6 @@ class Engine {
         for (uint32_t l = 0; l < L; ++l) {
             for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) lfu_[l][e] *= 0.95f;
             if (n_res_[l] == 0u) continue;
-            // Up to max_per_l disjoint (best cold, worst resident) pairs in layer l
             uint32_t used_in[4] = {}, used_out[4] = {};
             const uint32_t lim_k = std::min<uint32_t>(max_per_l, 4u);
             for (uint32_t k = 0u; k < lim_k; ++k) {
@@ -1340,8 +1547,16 @@ class Engine {
         }
         std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.gain > b.gain; });
         const size_t n_do = std::min<size_t>(cands.size(), max_total);
-        for (size_t i = 0u; i < n_do; ++i) {
-            swap_expert(cands[i].l, cands[i].e_in, cands[i].e_out);
+        if (n_do > 0u) {
+            if (!swap_thr_.joinable()) start_swap_worker();
+            {
+                std::lock_guard<std::mutex> lk(swap_mu_);
+                swap_jobs_.clear(); // replace stale pending jobs with freshest LFU rankings
+                for (size_t i = 0u; i < n_do; ++i) {
+                    swap_jobs_.push_back({cands[i].l, cands[i].e_in, cands[i].e_out});
+                }
+            }
+            swap_cv_.notify_one();
         }
         adapt_total_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -1441,7 +1656,7 @@ class Engine {
             const uint32_t i0 = kTot * t / nt, i1 = kTot * (t + 1u) / nt;
             for (uint32_t idx = i0; idx < i1; ++idx) {
                 const uint32_t L = idx / TT_DS41_ENGRAM_ROWS, j = idx % TT_DS41_ENGRAM_ROWS;
-                ds41_dequant(c.self->etab_[L]->type, c.self->etab_[L]->data + size_t(c.rows[L][j]) * c.self->etab_rb_[L], row, TT_DS41_ENGRAM_DIM);
+                ds41_dequant(c.self->etab_type_[L], c.self->etab_data_[L] + size_t(c.rows[L][j]) * c.self->etab_rb_[L], row, TT_DS41_ENGRAM_DIM);
                 uint16_t *dst = c.eng + L * TT_DS41_ENGRAM_IN + j * TT_DS41_ENGRAM_DIM;
                 for (uint32_t d = 0u; d < TT_DS41_ENGRAM_DIM; ++d) dst[d] = q38_f32_to_bf16(row[d]);
             }
@@ -1547,6 +1762,11 @@ class Engine {
         const uint32_t raw_tag = hdr[0];
         const bool is_batch = (raw_tag & 0x80000000u) != 0u;
         const uint32_t tag = raw_tag & 0x7FFFFFFFu;
+        struct BusyGuard {
+            std::atomic<bool> &f;
+            BusyGuard(std::atomic<bool> &x) : f(x) { f.store(true, std::memory_order_relaxed); }
+            ~BusyGuard() { f.store(false, std::memory_order_relaxed); }
+        } busy_guard(lane_busy_);
         const auto t0 = std::chrono::steady_clock::now();
         const uint32_t layer = hdr[1];
         if (layer >= TT_DS41_LAYERS) throw std::runtime_error("ds41: lane record for layer " + std::to_string(layer));
@@ -1759,7 +1979,7 @@ class Engine {
                     const uint32_t t = idx / (2u * TT_DS41_ENGRAM_ROWS);
                     const uint32_t rem = idx % (2u * TT_DS41_ENGRAM_ROWS);
                     const uint32_t L = rem / TT_DS41_ENGRAM_ROWS, r = rem % TT_DS41_ENGRAM_ROWS;
-                    ds41_dequant(c.self->etab_[L]->type, c.self->etab_[L]->data + size_t(c.rows[t][L][r]) * c.self->etab_rb_[L], row,
+                    ds41_dequant(c.self->etab_type_[L], c.self->etab_data_[L] + size_t(c.rows[t][L][r]) * c.self->etab_rb_[L], row,
                                  TT_DS41_ENGRAM_DIM);
                     uint16_t *dst = c.eng + (size_t(L) * c.T + t) * TT_DS41_ENGRAM_IN + r * TT_DS41_ENGRAM_DIM;
                     for (uint32_t d = 0u; d < TT_DS41_ENGRAM_DIM; ++d) dst[d] = q38_f32_to_bf16(row[d]);
@@ -1804,7 +2024,7 @@ class Engine {
 
     // D4b: prepare per-user embeddings, Engram rows, RoPE, and multi-slot Ds41VerifyDesc for B = 1..4 distinct user slots.
     void write_batch_inputs(const std::vector<int32_t> *const *hists, const uint32_t *slots, const uint32_t *positions, uint32_t B,
-                            bool save_logits) {
+                            bool save_logits, bool capture_taps = false) {
         constexpr uint32_t D = TT_DS41_DIM;
         const size_t rb = embd_rb_ ? embd_rb_ : (embd_rb_ = ds41_ggml_row_bytes(embd_->type, D));
         if (ver_emb_buf_.size() < size_t(B) * D) ver_emb_buf_.resize(size_t(B) * D);
@@ -1836,7 +2056,7 @@ class Engine {
                     const uint32_t t = idx / (2u * TT_DS41_ENGRAM_ROWS);
                     const uint32_t rem = idx % (2u * TT_DS41_ENGRAM_ROWS);
                     const uint32_t L = rem / TT_DS41_ENGRAM_ROWS, r = rem % TT_DS41_ENGRAM_ROWS;
-                    ds41_dequant(c.self->etab_[L]->type, c.self->etab_[L]->data + size_t(c.rows[t][L][r]) * c.self->etab_rb_[L], row,
+                    ds41_dequant(c.self->etab_type_[L], c.self->etab_data_[L] + size_t(c.rows[t][L][r]) * c.self->etab_rb_[L], row,
                                  TT_DS41_ENGRAM_DIM);
                     uint16_t *dst = c.eng + (size_t(L) * c.B + t) * TT_DS41_ENGRAM_IN + r * TT_DS41_ENGRAM_DIM;
                     for (uint32_t d = 0u; d < TT_DS41_ENGRAM_DIM; ++d) dst[d] = q38_f32_to_bf16(row[d]);
@@ -1854,7 +2074,8 @@ class Engine {
         Ds41VerifyDesc vd{};
         vd.p0 = 0u;
         vd.T = B;
-        vd.ver_flags = TT_DS41_VER_MULTI | (save_logits ? TT_DS41_VER_SAVE_LOGITS : 0u);
+        vd.ver_flags = TT_DS41_VER_MULTI | (save_logits ? TT_DS41_VER_SAVE_LOGITS : 0u) |
+                       (capture_taps ? TT_DS41_VER_TAPS : 0u);
         vd.n_layers = n_layers();
         vd.embed_dram = ver_.embed;
         vd.engram_dram = ver_.engram;
@@ -1932,7 +2153,8 @@ class Engine {
 
     // Wave 2-2: DSpark drafter DRAM scratch & GGUF loader (dense + markov_w2 in GDDR6 ~195 MB/chip; 384 experts + markov_w1 in pinned RAM).
     struct DsparkBufs {
-        uint32_t desc = 0, embed = 0, rope = 0, logits = 0, x_scr = 0, q_scr = 0, o_scr = 0, pf_tap = 0;
+        uint32_t desc = 0, embed = 0, rope = 0, logits = 0, x_scr = 0, q_scr = 0, o_scr = 0, pf_tap = 0, host_tap = 0;
+        uint32_t ring_dram[TT_DS41_DSPARK_BLOCKS] = {};
         uint32_t block_size = TT_DS41_DSPARK_MAX_T, noise_tok = TT_DS41_DSPARK_NOISE_TOK;
         bool ok = false;
     } dspark_;
@@ -2106,7 +2328,7 @@ class Engine {
         // 3: Dense weights of the 3 DSpark blocks
         const uint32_t sbGu = q38bm_rt::align64(D * 9u), sbDn = q38bm_rt::align64(I * 9u);
         const uint32_t sb16 = q38bm_rt::align64(D * 32u);
-        const std::vector<uint8_t> ring_zero(16u * 1024u, 0u);
+        const std::vector<uint8_t> ring_zero(size_t(opt_.users) * 16u * 1024u, 0u);
         for (uint32_t b = 0u; b < TT_DS41_DSPARK_BLOCKS; ++b) {
             const std::string p = "blk." + std::to_string(b) + ".";
             Ds41DsparkBlockDesc &bd = dd.blk[b];
@@ -2114,7 +2336,8 @@ class Engine {
             const uint32_t dB = load_gguf_bfp8(req(p + "attn_q_b.weight"), TT_DS41_Q_LORA, 512u);
             const uint32_t dC = load_gguf_bfp8(req(p + "attn_output_a.weight"), 4096u, 128u);
             const uint32_t dD = load_gguf_bfp8(req(p + "attn_output_b.weight"), 8192u, 80u);
-            const uint32_t dRing = rt_.alloc_dram_all_ch(16u * 1024u);
+            const uint32_t dRing = rt_.alloc_dram_all_ch(opt_.users * 16u * 1024u);
+            dspark_.ring_dram[b] = dRing;
             for (size_t c = 0; c < NC; ++c) {
                 for (uint32_t ch = 0u; ch < 8u; ++ch) rt_.session().write_dram(c, ch, dRing, ring_zero.data(), ring_zero.size());
             }
@@ -2200,7 +2423,8 @@ class Engine {
         dspark_.x_scr = rt_.alloc_dram_ch0(kMaxT * D * 4u);
         dspark_.q_scr = rt_.alloc_dram_ch0(kMaxT * TT_DS41_HEADS_CHIP * TT_DS41_HEAD_DIM * 4u);
         dspark_.o_scr = rt_.alloc_dram_ch0(kMaxT * TT_DS41_HEADS_CHIP * TT_DS41_HEAD_DIM * 2u);
-        dspark_.pf_tap = opt_.cold_arena ? rt_.alloc_dram_ch0(TT_DS41_WINDOW * 3u * D * 4u) : 0u;
+        dspark_.pf_tap = (opt_.cold_arena || opt_.users > 1u) ? rt_.alloc_dram_ch0(TT_DS41_WINDOW * 3u * D * 4u) : 0u;
+        dspark_.host_tap = dspark_.pf_tap;
         dd.embed_dram = dspark_.embed;
         dd.rope_dram = dspark_.rope;
         dd.logits_dram = dspark_.logits;
@@ -2391,11 +2615,24 @@ class Engine {
     double adapt_total_ms_ = 0.0;
     bool cold_dirty_ = false;
     std::vector<uint8_t> swap_bg_, swap_bd_;
+    std::atomic<bool> lane_busy_{false}, swap_stop_{false};
+    std::mutex swap_mu_;
+    std::condition_variable swap_cv_;
+    std::deque<SwapJob> swap_jobs_;
+    std::deque<PreparedSwap> swap_ready_;
+    std::thread swap_thr_;
+    uint32_t ring_dram_[TT_DS41_LAYERS] = {}, ckv_dram_[TT_DS41_LAYERS] = {}, ik_dram_[TT_DS41_LAYERS] = {}, state_dram_[TT_DS41_LAYERS] = {};
+    uint32_t slot_ring_stride_ = 0u, slot_state_stride_ = 0u, slot_ckv_r1_ = 0u, slot_ckv_r2_ = 0u, slot_ik_r1_ = 0u, slot_ik_r2_ = 0u;
+    std::vector<std::pair<std::string, uint64_t>> pack_files_;
+    ds41ptier::Ds41PrefixLayout prefix_lay_{};
+    uint64_t prefix_fp_ = 0ull;
     uint32_t last_kv_with_keys_ = 0u;
     std::vector<int64_t> tmap_, mult_, primes_, offs_;
     const GgufTensor *embd_ = nullptr;
     size_t embd_rb_ = 0, etab_rb_[2] = {0, 0};
     const GgufTensor *etab_[2] = {nullptr, nullptr};
+    const uint8_t *etab_data_[2] = {nullptr, nullptr};
+    uint32_t etab_type_[2] = {0u, 0u};
     uint32_t gdesc_ = 0, embed_in_ = 0, engram_in_ = 0, rope_in_ = 0, lane_rec_ = 0, dump_dram_ = 0, step_tap_dram_ = 0;
     uint32_t last_pf_tap_p0_ = 0, last_pf_tap_n_ = 0;
     float rope_fr_plain_[TT_DS41_ROPE_DIM / 2u] = {}, rope_fr_yarn_[TT_DS41_ROPE_DIM / 2u] = {};

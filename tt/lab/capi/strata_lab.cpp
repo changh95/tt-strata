@@ -772,7 +772,15 @@ int strata_lab_plan(strata_lab *e, const int32_t *ids, uint32_t n_ids, const cha
     if (e == nullptr || reuse_out == nullptr) return STRATA_LAB_EINVAL;
     *reuse_out = 0u;
     if (e->fatal) return STRATA_LAB_ESTATE;
-    if (e->ds) return STRATA_LAB_OK;                                    // DeepSeek: no prefix cache, nothing reused
+    if (e->ds) {                                                      // Q-D D4c: DeepSeek host-RAM + SSD prefix cache
+        if (ids == nullptr || n_ids < 2u) return STRATA_LAB_OK;
+        try {
+            *reuse_out = e->ds->plan(ids, n_ids, cache_key);
+        } catch (...) {
+            return STRATA_LAB_EINVAL;
+        }
+        return STRATA_LAB_OK;
+    }
     if (ids == nullptr || n_ids < 2u || !e->eng.prefix_cache().enabled()) return STRATA_LAB_OK;
     try {
         const std::vector<int32_t> toks(ids, ids + n_ids);
@@ -982,8 +990,8 @@ int strata_lab_get_prefix_stats(const strata_lab *e, strata_lab_prefix_stats *ou
     if (e == nullptr || out == nullptr || out->struct_size < sizeof(strata_lab_prefix_stats)) return STRATA_LAB_EINVAL;
     strata_lab_prefix_stats r{};
     r.struct_size = sizeof(strata_lab_prefix_stats);
-    if (e->ds) {                                                      // DeepSeek: no prefix cache (D4c)
-        *out = r;
+    if (e->ds) {                                                      // Q-D D4c: DeepSeek host-RAM + SSD prefix cache
+        e->ds->get_prefix_stats(*out);
         return STRATA_LAB_OK;
     }
     const auto &pc = e->eng.prefix_cache();
@@ -1022,7 +1030,20 @@ int strata_lab_save_session(strata_lab *e, const char *path, uint64_t min_free_b
     if (published_out) *published_out = 0;
     if (e == nullptr || path == nullptr || *path == '\0') return fail(STRATA_LAB_EINVAL, err, err_len, "engine or path missing");
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
-    if (e->ds) return fail(STRATA_LAB_ESTATE, err, err_len, "DeepSeek has no session files (D4c)");
+    if (e->ds) {                                                      // Q-D D4c: DeepSeek session file
+        if (e->users != 1u || e->mode.load() == kModeMulti || e->ds->one_user_busy())
+            return fail(STRATA_LAB_ESTATE, err, err_len, "session files are for a one-user engine between requests");
+        std::string msg;
+        int rc = STRATA_LAB_EIO;
+        try {
+            rc = e->ds->save_session(path, min_free_bytes, tokens_out, bytes_out, ms_out, published_out, msg);
+        } catch (const std::exception &x) {
+            return fatal_error(e, err, err_len, "save", &x);
+        } catch (...) {
+            return fatal_error(e, err, err_len, "save", nullptr);
+        }
+        return rc == STRATA_LAB_OK ? STRATA_LAB_OK : fail(rc, err, err_len, msg);
+    }
     if (e->users != 1u || e->mode.load() == kModeMulti || e->active)
         return fail(STRATA_LAB_ESTATE, err, err_len, "session files are for a one-user engine between requests");
     const auto t0 = Clock::now();
@@ -1079,7 +1100,20 @@ int strata_lab_restore_session(strata_lab *e, const char *path, uint32_t *tokens
                                size_t err_len) {
     if (e == nullptr || path == nullptr || *path == '\0') return fail(STRATA_LAB_EINVAL, err, err_len, "engine or path missing");
     if (e->fatal) return fail(STRATA_LAB_ESTATE, err, err_len, "the engine failed earlier: close it");
-    if (e->ds) return fail(STRATA_LAB_ESTATE, err, err_len, "DeepSeek has no session files (D4c)");
+    if (e->ds) {                                                      // Q-D D4c: DeepSeek session file
+        if (e->users != 1u || e->mode.load() == kModeMulti || e->ds->one_user_busy())
+            return fail(STRATA_LAB_ESTATE, err, err_len, "session files are for a one-user engine between requests");
+        std::string msg;
+        int rc = STRATA_LAB_EIO;
+        try {
+            rc = e->ds->restore_session(path, tokens_out, bytes_out, ms_out, msg);
+        } catch (const std::exception &x) {
+            return fatal_error(e, err, err_len, "restore", &x);
+        } catch (...) {
+            return fatal_error(e, err, err_len, "restore", nullptr);
+        }
+        return rc == STRATA_LAB_OK ? STRATA_LAB_OK : fail(rc, err, err_len, msg);
+    }
     if (e->users != 1u || e->mode.load() == kModeMulti || e->active)
         return fail(STRATA_LAB_ESTATE, err, err_len, "session files are for a one-user engine between requests");
     const auto t0 = Clock::now();

@@ -970,7 +970,7 @@ def test_a_deepseek_weights_directory_opens_deepseek_with_its_vocabulary_and_end
 def test_deepseek_refuses_the_qwen_only_options(fake_lib, tmp_path):
     d, pack = ds41_dir(tmp_path)
     for kw in (dict(lab_pack=None), dict(lab_mtp=4), dict(lab_users=5), dict(lab_prefix_slots=4), dict(lab_router_fmt="bf16"),
-               dict(lab_expert_budget=50), dict(lab_users=2, lab_dspark="/tmp/dspark.gguf")):
+               dict(lab_expert_budget=50), dict(lab_prefill_segment=1024), dict(lab_prefix_ssd_mib=64)):
         args = dict(lab_mtp=None, context=32768, lab_pack=str(pack))
         args.update(kw)
         with pytest.raises(ValueError):
@@ -983,9 +983,17 @@ def test_deepseek_refuses_the_qwen_only_options(fake_lib, tmp_path):
 
 def test_deepseek_multi_user_serves_concurrent_requests_via_parallel(fake_lib, tmp_path, clean_env):
     d, pack = ds41_dir(tmp_path)
-    b = L.LabBackend(ns_for(fake_lib, d, lab_mtp=None, context=32768, lab_pack=str(pack), parallel=4))
+    dsf = tmp_path / "dspark.gguf"
+    dsf.write_bytes(b"\0")
+    ssd_dir = tmp_path / "ds41_ssd"
+    b = L.LabBackend(ns_for(fake_lib, d, lab_mtp=None, context=32768, lab_pack=str(pack), parallel=4,
+                            lab_dspark=str(dsf), lab_prefix_ram_mib=512, lab_prefix_ssd_mib=1024,
+                            lab_prefix_ssd_dir=str(ssd_dir), lab_prefill_segment=2048, lab_interleave_rounds=2))
     info = b.start(lambda m: None)
     assert b.ds41 and b.users == 4 and info["users"] == "4" and info["lab_users"] == "4"
+    assert info["decode"] == "ds41-dspark" and info["prefix_cache"] == "on" and b.prefix_on
+    assert info["prefix_ram_mib"] == "512" and info["prefix_ssd_mib"] == "1024"
+    assert info["prefill_segment"] == "2048" and info["interleave_rounds"] == "2" and ssd_dir.is_dir()
     for rid, ids in ((1, [5, 6, 7]), (2, [8, 9]), (3, [10, 11, 12, 13]), (4, [14, 15])):
         b.submit(rid, GenRequest(max_new=5, ids=ids, sampling=None, keys={}))
     done, toks = {}, {1: [], 2: [], 3: [], 4: []}
@@ -1000,6 +1008,40 @@ def test_deepseek_multi_user_serves_concurrent_requests_via_parallel(fake_lib, t
             break
     assert len(done) == 4 and all(done[r].finish == "length" and len(toks[r]) == 5 for r in (1, 2, 3, 4))
     b.close()
+
+
+def test_deepseek_prefix_cache_resume_and_save_restore_over_protocol(fake_lib, tmp_path):
+    d, pack = ds41_dir(tmp_path)
+    p = subprocess.Popen([str(ENGINE), "--serve", "--backend", "lab", "--lab-lib", str(fake_lib), "--lab-model", str(d),
+                          "--lab-pack", str(pack), "--context", "32768", "--lab-prefix-ram-mib", "512"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, bufsize=1,
+                         env={k: v for k, v in os.environ.items() if k not in FAKE_ENV})
+    try:
+        head = read_until(p, ("READY",))
+        assert head[-1] == "READY 32768 stop", head
+        info = dict(w.split("=", 1) for x in head if x.startswith("INFO ") for w in x[5:].split() if "=" in w)
+        assert info["lab_model"] == "deepseek-v4.1-flash" and info["prefix_cache"] == "on" and info["prefix_ram_mib"] == "512"
+        turn1 = list(range(100, 120))
+        p.stdin.write(f"GEN 5 {','.join(map(str, turn1))}\n"); p.stdin.flush()
+        first = read_until(p, ("DONE", "ERR"))
+        toks = [int(x.split()[1]) for x in first if x.startswith("T ")]
+        assert first[-1].split()[8] == "0" and not any(x.startswith("RESUME") for x in first)
+        p.stdin.write(f"GEN 3 {','.join(map(str, turn1 + toks + [7]))}\n"); p.stdin.flush()
+        second = read_until(p, ("DONE", "ERR"))
+        assert second[0] == "RESUME 25" and second[-1].split()[8] == "25"
+        f = tmp_path / "ds41.sess"
+        p.stdin.write(f"SAVE {f}\n"); p.stdin.flush()
+        saved = read_until(p, ("SAVED", "SERR", "FATAL"))[-1].split()
+        assert saved[0] == "SAVED" and int(saved[1]) > 0 and int(saved[2]) == f.stat().st_size
+        p.stdin.write(f"RESTORE {f}\n"); p.stdin.flush()
+        restored = read_until(p, ("RESTORED", "SERR", "FATAL"))[-1].split()
+        assert restored[0] == "RESTORED" and restored[1] == saved[1]
+        p.stdin.write("QUIT\n"); p.stdin.flush()
+        assert p.wait(timeout=20) == 0
+    finally:
+        if p.poll() is None:
+            p.kill()
+            p.wait()
 
 
 def test_deepseek_accepts_dspark_and_adapt_options(fake_lib, tmp_path, clean_env):

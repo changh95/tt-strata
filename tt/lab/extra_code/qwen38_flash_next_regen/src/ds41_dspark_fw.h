@@ -213,7 +213,8 @@ static inline void ds41_dspark_route(const float *s, const float *bias, uint32_t
         const uint32_t kKvStride = kKvStrips * na * 64u;
         for (uint32_t b = 0u; b < TT_DS41_DSPARK_BLOCKS; ++b) {
             ds41_root_load_mcast(d.blk[b].attn_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 16384u);
-            const Ds41AttnDesc ad = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+            Ds41AttnDesc ad = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+            ad.ring_dram += ((cmd.flags >> TT_DS41_CMD_SLOT_SHIFT) & TT_DS41_CMD_SLOT_MASK) * ds41_gdesc().slot_ring_stride;
             ++g_round;
             seq = g_round;
             if (helper && h < kKvStrips) {
@@ -1362,7 +1363,8 @@ static inline void ds41_dspark_route(const float *s, const float *bias, uint32_t
         ds41_ver_mhc_pre(T, d.hc_iters, blk.mhc_attn_dram, d.eps, d.hc_eps);
         ds41_root_load_mcast(blk.attn_misc_dram, TT_DS41_L1_ATT_MISC_ADDR, 16384u);
         {
-            const Ds41AttnDesc ad = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+            Ds41AttnDesc ad = *(const Ds41AttnDesc *)TT_DS41_L1_ATT_MISC_ADDR;
+            ad.ring_dram += ((cmd.flags >> TT_DS41_CMD_SLOT_SHIFT) & TT_DS41_CMD_SLOT_MASK) * g.slot_ring_stride;
             ds41_dspark_attn(ad, d, p0, T);
         }
         if (owner) {

@@ -8,6 +8,7 @@
 #include "qwen38_b1b_pf_test.h"
 #include "qwen38_prefix_cache.h"
 #include "qwen38_prefix_host_tier_test.h"
+#include "ds41_prefix_tier_test.h"
 #include "qwen38_grammar_test.h"
 #include "qwen38_ref.h"
 #include "qwen38_sampler.h"
@@ -1269,6 +1270,8 @@ int main() {
         test_paged_prefix_cache();
         test_qb2_eth_retry();
         q38ptier_test::run_all();
+        ds41ptier_test::run_all();
+        std::printf("ds41 prefix tiers (RAM + SSD + SAVE/RESTORE): pass\n");
         q38gram_test::run_all_grammar_tests();
         q38slots_test::run_all();
         test_ttq_finalize_e256_k8();
