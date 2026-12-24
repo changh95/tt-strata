@@ -88,7 +88,6 @@ struct Profile {
 class Engine {
   public:
     ~Engine() {
-        stop_swap_worker();
         for (auto &a : dspark_arenas_) {
             if (a.pinned) rt_.session().unpin_host_ro(a);
         }
@@ -115,7 +114,6 @@ class Engine {
         load();
         if (!opt_.dspark_path.empty()) load_dspark();
         build_prefix_layout();
-        if (opt_.adapt_every > 0u && opt_.lane) start_swap_worker();
         load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
 
@@ -1383,94 +1381,56 @@ class Engine {
         std::atomic_thread_fence(std::memory_order_release);
     }
 
-    struct SwapJob {
-        uint32_t l = 0u, e_in = 0u, e_out = 0u;
-    };
-    struct PreparedSwap {
-        uint32_t l = 0u, e_in = 0u, e_out = 0u;
-        std::vector<uint8_t> bg, bd;
-    };
-
-    void pack_expert_strips_bg(uint32_t l, uint32_t e_in, std::vector<uint8_t> &bg, std::vector<uint8_t> &bd) const {
+    // Speed Wave 2: 14-thread lane_pool-parallelized BFP4 strip packing (~1.2 ms) + 4-chip parallel BAR4 WC upload (~1.2 ms).
+    // Zero extra background threads -> zero scheduler contention with lane_pool on CPUs 1-7,9-15, and 100% deterministic.
+    void swap_expert_parallel(uint32_t l, uint32_t e_in, uint32_t e_out) {
         constexpr uint32_t D = TT_DS41_DIM, I = TT_DS41_MOE_INTER, NC = TT_DS41_CHIPS;
+        if (!(slots_[l][e_in] & TT_DS41_SLOT_MISS) || (slots_[l][e_out] & TT_DS41_SLOT_MISS)) return;
         const auto &le = lane_[l];
         const size_t r13 = ds41_ggml_row_bytes(le.g->type, D);
         const size_t r2 = ds41_ggml_row_bytes(le.d->type, I);
         const auto *g_base = reinterpret_cast<const uint8_t *>(le.g->data) + size_t(e_in) * I * r13;
         const auto *u_base = reinterpret_cast<const uint8_t *>(le.u->data) + size_t(e_in) * I * r13;
         const auto *d_base = reinterpret_cast<const uint8_t *>(le.d->data) + size_t(e_in) * D * r2;
-        bg.assign(size_t(NC) * 8u * 9u * sb_gu_, 0u);
-        bd.assign(size_t(NC) * 8u * 10u * sb_dn_, 0u);
-        std::vector<float> rows16(16u * D);
-        constexpr uint32_t kTotal = 144u + 144u + 320u;
-        for (uint32_t st = 0u; st < kTotal; ++st) {
-            if (swap_stop_.load(std::memory_order_relaxed)) return;
-            while (lane_busy_.load(std::memory_order_relaxed) && !swap_stop_.load(std::memory_order_relaxed)) {
-                std::this_thread::yield();
-            }
-            if (st < 288u) {
-                const bool is_up = st >= 144u;
-                const uint32_t ls = is_up ? (st - 144u) : st;
-                const uint32_t c = ls / 36u, t = (is_up ? 36u : 0u) + (ls % 36u), ch = t & 7u, sl = t / 8u;
-                const uint8_t *src = is_up ? u_base : g_base;
-                const uint32_t ty = is_up ? le.u->type : le.g->type;
-                for (uint32_t r = 0u; r < 16u; ++r) {
-                    ds41_dequant(ty, src + (size_t(ls) * 16u + r) * r13, rows16.data() + r * D, D);
-                }
-                uint8_t *dst = bg.data() + ((size_t(c) * 8u + ch) * 9u + sl) * sb_gu_;
-                pack_bfp4_strip(rows16.data(), D, dst);
-            } else {
-                const uint32_t ls = st - 288u;
-                const uint32_t c = ls / 80u, ds = ls % 80u, ch = ds & 7u, sl = ds / 8u;
-                for (uint32_t r = 0u; r < 16u; ++r) {
-                    ds41_dequant(le.d->type, d_base + (size_t(ls) * 16u + r) * r2, rows16.data() + r * I, I);
-                }
-                uint8_t *dst = bd.data() + ((size_t(c) * 8u + ch) * 10u + sl) * sb_dn_;
-                pack_bfp4_strip(rows16.data(), I, dst);
-            }
-        }
-    }
-
-    void start_swap_worker() {
-        if (swap_thr_.joinable()) return;
-        swap_stop_.store(false, std::memory_order_release);
-        swap_thr_ = std::thread([this]() {
-            for (;;) {
-                SwapJob job{};
-                {
-                    std::unique_lock<std::mutex> lk(swap_mu_);
-                    swap_cv_.wait(lk, [&]() { return swap_stop_.load(std::memory_order_relaxed) || !swap_jobs_.empty(); });
-                    if (swap_stop_.load(std::memory_order_relaxed)) break;
-                    job = swap_jobs_.front();
-                    swap_jobs_.pop_front();
-                }
-                PreparedSwap ps{};
-                ps.l = job.l;
-                ps.e_in = job.e_in;
-                ps.e_out = job.e_out;
-                pack_expert_strips_bg(job.l, job.e_in, ps.bg, ps.bd);
-                if (swap_stop_.load(std::memory_order_relaxed)) break;
-                {
-                    std::lock_guard<std::mutex> lk(swap_mu_);
-                    if (swap_ready_.size() < 24u) swap_ready_.push_back(std::move(ps));
+        const size_t bg_bytes = size_t(NC) * 8u * 9u * sb_gu_;
+        const size_t bd_bytes = size_t(NC) * 8u * 10u * sb_dn_;
+        if (swap_bg_.size() < bg_bytes) swap_bg_.resize(bg_bytes);
+        if (swap_bd_.size() < bd_bytes) swap_bd_.resize(bd_bytes);
+        struct PackCtx {
+            const uint8_t *g_base, *u_base, *d_base;
+            uint32_t ty_g, ty_u, ty_d, sb_gu, sb_dn;
+            size_t r13, r2;
+            uint8_t *bg, *bd;
+        } pctx{g_base, u_base, d_base, le.g->type, le.u->type, le.d->type, sb_gu_, sb_dn_, r13, r2, swap_bg_.data(), swap_bd_.data()};
+        ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t nt, void *p) {
+            const auto &c = *static_cast<const PackCtx *>(p);
+            constexpr uint32_t kTotal = 144u + 144u + 320u;
+            const uint32_t s0 = (kTotal * tid) / nt;
+            const uint32_t s1 = (kTotal * (tid + 1u)) / nt;
+            std::vector<float> rows16(16u * D);
+            for (uint32_t st = s0; st < s1; ++st) {
+                if (st < 288u) {
+                    const bool is_up = st >= 144u;
+                    const uint32_t ls = is_up ? (st - 144u) : st;
+                    const uint32_t chip = ls / 36u, t = (is_up ? 36u : 0u) + (ls % 36u), ch = t & 7u, sl = t / 8u;
+                    const uint8_t *src = is_up ? c.u_base : c.g_base;
+                    const uint32_t ty = is_up ? c.ty_u : c.ty_g;
+                    for (uint32_t r = 0u; r < 16u; ++r) {
+                        ds41_dequant(ty, src + (size_t(ls) * 16u + r) * c.r13, rows16.data() + r * D, D);
+                    }
+                    uint8_t *dst = c.bg + ((size_t(chip) * 8u + ch) * 9u + sl) * c.sb_gu;
+                    pack_bfp4_strip(rows16.data(), D, dst);
+                } else {
+                    const uint32_t ls = st - 288u;
+                    const uint32_t chip = ls / 80u, ds = ls % 80u, ch = ds & 7u, sl = ds / 8u;
+                    for (uint32_t r = 0u; r < 16u; ++r) {
+                        ds41_dequant(c.ty_d, c.d_base + (size_t(ls) * 16u + r) * c.r2, rows16.data() + r * I, I);
+                    }
+                    uint8_t *dst = c.bd + ((size_t(chip) * 8u + ch) * 10u + sl) * c.sb_dn;
+                    pack_bfp4_strip(rows16.data(), I, dst);
                 }
             }
-        });
-    }
-
-    void stop_swap_worker() {
-        if (!swap_thr_.joinable()) return;
-        swap_stop_.store(true, std::memory_order_release);
-        swap_cv_.notify_all();
-        swap_thr_.join();
-        swap_jobs_.clear();
-        swap_ready_.clear();
-    }
-
-    // Upload pre-packed BFP4 buffers for one swap to all 4 chips in parallel (~1.0-1.5 ms/swap).
-    void upload_prepared_swap(uint32_t l, uint32_t e_in, uint32_t e_out, const uint8_t *bg, const uint8_t *bd) {
-        constexpr uint32_t NC = TT_DS41_CHIPS;
-        if (!(slots_[l][e_in] & TT_DS41_SLOT_MISS) || (slots_[l][e_out] & TT_DS41_SLOT_MISS)) return;
+        }, &pctx);
         const uint16_t q = slots_[l][e_out];
         slots_[l][e_out] = uint16_t(TT_DS41_SLOT_MISS);
         slots_[l][e_in] = q;
@@ -1479,7 +1439,7 @@ class Engine {
             uint32_t l;
             uint16_t q;
             const uint8_t *bg, *bd;
-        } wctx{this, l, q, bg, bd};
+        } wctx{this, l, q, swap_bg_.data(), swap_bd_.data()};
         ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t /*nt*/, void *p) {
             if (tid >= NC) return;
             auto &w = *static_cast<WrCtx *>(p);
@@ -1498,18 +1458,9 @@ class Engine {
         ++adapt_swaps_done_;
     }
 
-    // Phase 3B + Speed Wave 2: async-packed LFU-decay adaptive expert swapping.
-    // Uploads pre-packed swaps (~1.2 ms/swap BAR4 WC only) and queues the next cycle's top candidates to the background packer.
+    // Phase 3B + Speed Wave 2: LFU-decay adaptive expert swapping (14-thread parallel pack + 4-chip parallel BAR4 WC upload).
     void adapt_experts() {
         const auto t0 = std::chrono::steady_clock::now();
-        std::deque<PreparedSwap> ready;
-        {
-            std::lock_guard<std::mutex> lk(swap_mu_);
-            ready.swap(swap_ready_);
-        }
-        for (const auto &ps : ready) {
-            upload_prepared_swap(ps.l, ps.e_in, ps.e_out, ps.bg.data(), ps.bd.data());
-        }
         const uint32_t L = n_layers(), max_per_l = std::max<uint32_t>(1u, opt_.adapt_swaps);
         const uint32_t max_total = std::min<uint32_t>(20u, max_per_l * 8u);
         struct Cand {
@@ -1547,16 +1498,8 @@ class Engine {
         }
         std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.gain > b.gain; });
         const size_t n_do = std::min<size_t>(cands.size(), max_total);
-        if (n_do > 0u) {
-            if (!swap_thr_.joinable()) start_swap_worker();
-            {
-                std::lock_guard<std::mutex> lk(swap_mu_);
-                swap_jobs_.clear(); // replace stale pending jobs with freshest LFU rankings
-                for (size_t i = 0u; i < n_do; ++i) {
-                    swap_jobs_.push_back({cands[i].l, cands[i].e_in, cands[i].e_out});
-                }
-            }
-            swap_cv_.notify_one();
+        for (size_t i = 0u; i < n_do; ++i) {
+            swap_expert_parallel(cands[i].l, cands[i].e_in, cands[i].e_out);
         }
         adapt_total_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -1762,11 +1705,6 @@ class Engine {
         const uint32_t raw_tag = hdr[0];
         const bool is_batch = (raw_tag & 0x80000000u) != 0u;
         const uint32_t tag = raw_tag & 0x7FFFFFFFu;
-        struct BusyGuard {
-            std::atomic<bool> &f;
-            BusyGuard(std::atomic<bool> &x) : f(x) { f.store(true, std::memory_order_relaxed); }
-            ~BusyGuard() { f.store(false, std::memory_order_relaxed); }
-        } busy_guard(lane_busy_);
         const auto t0 = std::chrono::steady_clock::now();
         const uint32_t layer = hdr[1];
         if (layer >= TT_DS41_LAYERS) throw std::runtime_error("ds41: lane record for layer " + std::to_string(layer));
@@ -2615,12 +2553,6 @@ class Engine {
     double adapt_total_ms_ = 0.0;
     bool cold_dirty_ = false;
     std::vector<uint8_t> swap_bg_, swap_bd_;
-    std::atomic<bool> lane_busy_{false}, swap_stop_{false};
-    std::mutex swap_mu_;
-    std::condition_variable swap_cv_;
-    std::deque<SwapJob> swap_jobs_;
-    std::deque<PreparedSwap> swap_ready_;
-    std::thread swap_thr_;
     uint32_t ring_dram_[TT_DS41_LAYERS] = {}, ckv_dram_[TT_DS41_LAYERS] = {}, ik_dram_[TT_DS41_LAYERS] = {}, state_dram_[TT_DS41_LAYERS] = {};
     uint32_t slot_ring_stride_ = 0u, slot_state_stride_ = 0u, slot_ckv_r1_ = 0u, slot_ckv_r2_ = 0u, slot_ik_r1_ = 0u, slot_ik_r2_ = 0u;
     std::vector<std::pair<std::string, uint64_t>> pack_files_;
