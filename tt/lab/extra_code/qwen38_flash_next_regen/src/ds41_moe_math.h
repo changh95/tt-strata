@@ -10,10 +10,13 @@
 
 #define TT_DS41_ROUTE_SCALE 1.5f
 #define TT_DS41_SLOT_MISS 0x8000u          // slot table entry of an expert that is not on the device (the CPU lane computes it)
+#define TT_DS41_SLOT_WARM 0x4000u          // Phase S2: Warm SFPU-IQ slot on device (bits 0..13 = warm slot index)
+#define TT_DS41_SLOT_MASK 0x3FFFu          // slot index within Hot BFP4 or Warm SFPU-IQ table
 #define TT_DS41_MOE_GU_STRIPS (2u * TT_DS41_INTER_CHIP / 16u)    // 72: an expert's w1 then w3 rows of this chip (BFP4, K 5120)
 #define TT_DS41_MOE_DN_STRIPS (TT_DS41_DIM_CHIP / 16u)           // 80: its w2 rows of this chip (BFP4, K 2304)
 #define TT_DS41_MOE_GROUPS (TT_DS41_TOP_K + 1u)                  // 6 routed + the shared expert
 #define TT_DS41_MOE_MISC_BIAS 16u                                // floats after Ds41MoeDesc (64 B) in the misc block: the router bias [384]
+#define TT_DS41_MOE_MISC_WARM 400u                               // u32 words after Ds41MoeDesc + bias[384] in the 4 KB misc block: Ds41WarmDesc
 
 // The routing of one token (ds_ref.route): s_e = sqrt(softplus(logit_e)) in FP32; the k experts with the largest s_e + bias_e (ties to
 // the lower id); weights = s of those / (sum + 1e-20) * 1.5. ids[] and wts[] come out in ascending expert id (the order the MoE sums

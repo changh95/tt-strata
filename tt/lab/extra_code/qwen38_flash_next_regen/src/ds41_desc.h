@@ -39,13 +39,33 @@ struct Ds41MoeDesc {
     uint32_t rtr_dram, rtr_sb;          // router [384][5120] BF16: 24 strips, the same on every chip
     uint32_t shgu_dram, shgu_sb;        // shared w1 (36 strips) then w3 (36) of this chip, BFP8 K 5120
     uint32_t shdn_dram, shdn_sb;        // shared w2, this chip's 80 strips, BFP8 K 2304
-    uint32_t gu_dram, gu_sb;            // routed w1 / w3 slots (BFP4 K 5120)
-    uint32_t dn_dram, dn_sb;            // routed w2 slots (BFP4 K 2304)
-    uint32_t slot_dram;                 // the layer's slot table: [384] u16 on channel 0 (slot, or TT_DS41_SLOT_MISS)
+    uint32_t gu_dram, gu_sb;            // routed w1 / w3 slots (Hot BFP4 K 5120)
+    uint32_t dn_dram, dn_sb;            // routed w2 slots (Hot BFP4 K 2304)
+    uint32_t slot_dram;                 // the layer's slot table: [384] u16 on channel 0 (Hot slot, WARM|slot, or MISS)
     float lim, lim_sh;                  // SwiGLU clamps (routed, shared)
     uint32_t pad[3];
 };
 static_assert(sizeof(Ds41MoeDesc) == 64u);
+
+// Phase S2: Warm SFPU-IQ tier descriptor stored at word TT_DS41_MOE_MISC_WARM (400) inside the 4 KB moe_misc_dram block.
+struct Ds41WarmDesc {
+    uint32_t wgu_dram, wgu_sb;          // Warm SFPU-IQ gate/up slots (9 strips/ch/slot, 8-ch striped)
+    uint32_t wdn_dram, wdn_sb;          // Warm SFPU-IQ down slots    (10 strips/ch/slot, 8-ch striped)
+    uint32_t gu_fmt;                    // TT_DS41_SIQ_IQ1_M (29) / IQ2_XXS (16) / IQ2_XS (17), 0 = disabled
+    uint32_t dn_fmt;                    // TT_DS41_SIQ_IQ1_M (29) / IQ2_XXS (16) / IQ2_XS (17), 0 = disabled
+    uint32_t pad[2];
+};
+static_assert(sizeof(Ds41WarmDesc) == 32u);
+
+// Phase S3: Device-DMA expert swap op (64 B each, up to 16 ops in DRAM ch0 batch for TT_DS41_OP_WARM_SWAP).
+struct Ds41WarmSwapOp {
+    uint32_t gu_dram, gu_sb;            // destination gate/up DRAM base + strip bytes (9 strips/ch)
+    uint32_t dn_dram, dn_sb;            // destination down DRAM base + strip bytes (10 strips/ch)
+    uint32_t q;                         // destination slot index (0 .. n_slots-1)
+    uint32_t host_lo, host_hi;          // this chip's pinned host staging IOVA: [72 gu strips][80 dn strips]
+    uint32_t pad[9];
+};
+static_assert(sizeof(Ds41WarmSwapOp) == 64u);
 
 struct Ds41MoePicks {
     uint32_t ids[TT_DS41_TOP_K];        // ascending expert id
@@ -114,8 +134,8 @@ static_assert(sizeof(Ds41LayerDesc) == 64u);
 #define TT_DS41_FWD_DESC_BYTES (256u + TT_DS41_LAYERS * 64u)
 static_assert(TT_DS41_FWD_DESC_BYTES <= 0x6000u);                     // the L1 layer-descriptor region (24 KB)
 
-// Wave 2-1 (DSpark verify & D4b multi-user): multi-token verify window descriptor (256 B on DRAM ch 0).
-#define TT_DS41_MAX_VER 6u
+// Wave 2-1 / Phase S3 (DSpark + Hybrid verify & D4b multi-user): multi-token verify window descriptor (256 B on DRAM ch 0).
+#define TT_DS41_MAX_VER 8u
 #define TT_DS41_VER_TAPS 1u            // capture hc_mean(h) entering layers 37, 38, 39 -> tap_dram ([T][3][5120] F32)
 #define TT_DS41_VER_SAVE_LOGITS 2u     // write chip's logits [T][32320] F32 (or BF16 if LOGITS_BF16) -> logits_dram
 #define TT_DS41_VER_BACKUP 4u          // save overwritten ring slots -> ring_bak_dram & ratio-2 state -> cmp_snap_dram
@@ -143,7 +163,7 @@ struct Ds41VerifyDesc {                // 256 B
     uint32_t tok_slot[TT_DS41_MAX_VER];// D4b: per-token user slot (0..3) when TT_DS41_VER_MULTI is set
     uint32_t score_ver_dram;           // S1: 8-ch T-batched indexer scores [TT_DS41_MAX_VER][score_ver_stride]
     uint32_t score_ver_stride;         // S1: per-token byte stride per channel inside score_ver_dram
-    uint32_t pad[33];
+    uint32_t pad[29];
 };
 static_assert(sizeof(Ds41VerifyDesc) == 256u);
 

@@ -35,11 +35,45 @@
 #include "ds41_mhc_math.h"
 #include "ds41_moe_math.h"
 #include "ds41_prefix_tier.h"
+#include "ds41_sfpu_iq.h"
 #include "gguf.h"
 #include "qwen38_bm_rt.h"
 #include "requant.h"
 
 namespace ds41host {
+
+// Phase S3: Lossless prompt/history suffix drafter (< 20 us CPU). Finds the most recent match of length >= min_len
+// ending at virtual tail [hist, cur_tok, prefix_ext[0..n_ext-1]] inside hist and copies up to max_out continuation tokens.
+inline uint32_t ds41_suffix_draft(const std::vector<int32_t> &hist, int32_t cur_tok, const uint32_t *prefix_ext,
+                                  uint32_t n_ext, uint32_t *out, uint32_t max_out, uint32_t min_len = 4u) {
+    if (max_out == 0u || hist.size() < min_len + 1u) return 0u;
+    const size_t H = hist.size(), S_len = H + 1u + size_t(n_ext);
+    auto at_S = [&](size_t idx) -> int32_t {
+        if (idx < H) return hist[idx];
+        if (idx == H) return cur_tok;
+        return int32_t(prefix_ext[idx - H - 1u]);
+    };
+    const uint32_t max_pat = uint32_t(std::min<size_t>(8u, S_len));
+    if (max_pat < min_len) return 0u;
+    const int32_t last_t = at_S(S_len - 1u);
+    const size_t lo = (H > 8192u) ? (H - 8192u) : 0u;
+    uint32_t best_len = 0u;
+    size_t best_end = 0u;
+    for (size_t pos = H - 1u; pos > lo + min_len - 1u; --pos) {
+        if (hist[pos - 1u] != last_t) continue;
+        uint32_t m = 1u;
+        while (m < max_pat && pos > m && hist[pos - 1u - m] == at_S(S_len - 1u - m)) ++m;
+        if (m >= min_len && m > best_len) {
+            best_len = m;
+            best_end = pos;
+            if (best_len == max_pat) break;
+        }
+    }
+    if (best_len == 0u) return 0u;
+    const uint32_t avail = uint32_t(std::min<size_t>(max_out, H - best_end));
+    for (uint32_t i = 0u; i < avail; ++i) out[i] = uint32_t(hist[best_end + i]);
+    return avail;
+}
 
 struct Options {
     std::string weights_dir;            // holds ds41-bfp4e-bfp8d.ttq
@@ -88,6 +122,10 @@ struct Profile {
 class Engine {
   public:
     ~Engine() {
+        stop_swap_worker();
+        for (auto &a : swap_arenas_) {
+            if (a.pinned) rt_.session().unpin_host_ro(a);
+        }
         for (auto &a : dspark_arenas_) {
             if (a.pinned) rt_.session().unpin_host_ro(a);
         }
@@ -109,7 +147,8 @@ class Engine {
         ttq_ = std::make_unique<TtqFile>((o.weights_dir + "/ds41-bfp4e-bfp8d.ttq").c_str());
         open_pack();
         read_meta();
-        if ((o.lane || !o.dspark_path.empty()) && !lane_pool_) lane_pool_ = ds41_lane_pool_create(o.lane_threads);
+        const uint32_t lane_t = (o.adapt_every > 0u && o.lane_threads > 2u) ? (o.lane_threads - 1u) : std::max<uint32_t>(1u, o.lane_threads);
+        if (!lane_pool_) lane_pool_ = ds41_lane_pool_create(lane_t);
         const auto t0 = std::chrono::steady_clock::now();
         load();
         if (!opt_.dspark_path.empty()) load_dspark();
@@ -125,6 +164,9 @@ class Engine {
     uint32_t last_lane_records() const { return lane_records_; }
     uint64_t adapt_swaps_done() const { return adapt_swaps_done_; }
     double adapt_total_ms() const { return adapt_total_ms_; }
+    double swap_pack_ms() const { return swap_pack_ms_; }
+    double swap_dma_ms() const { return swap_dma_ms_; }
+    double swap_slot_ms() const { return swap_slot_ms_; }
     bool has_dspark() const { return dspark_.ok; }
     uint32_t dspark_block() const { return dspark_.block_size; }
     uint32_t dspark_noise_tok() const { return dspark_.noise_tok; }
@@ -182,7 +224,7 @@ class Engine {
     void verify_window(const std::vector<int32_t> &history, uint32_t p0, uint32_t T, uint32_t *out_tok, float *out_logit = nullptr,
                        bool backup = true, bool capture_taps = false, bool save_logits = false, bool bf16_logits = false,
                        double *ms = nullptr, bool head = true, uint32_t slot = 0u) {
-        if (T == 0u || T > TT_DS41_MAX_VER) throw std::runtime_error("ds41: verify window T out of range [1, 6]");
+        if (T == 0u || T > TT_DS41_MAX_VER) throw std::runtime_error("ds41: verify window T out of range [1, 8]");
         if (p0 + T > opt_.max_ctx) throw std::runtime_error("ds41: verify window past max_ctx");
         if (slot >= opt_.users) throw std::runtime_error("ds41: verify user slot out of range");
         if (!ver_.ok) alloc_verify();
@@ -193,6 +235,7 @@ class Engine {
         const auto t0 = std::chrono::steady_clock::now();
         run_verify(p0, T, flags, st);
         if (opt_.adapt_every > 0u && opt_.lane) {
+            commit_bg_swaps_if_ready();
             const uint64_t prev_bucket = decode_steps_ / opt_.adapt_every;
             decode_steps_ += T;
             if (decode_steps_ / opt_.adapt_every > prev_bucket) adapt_experts();
@@ -534,12 +577,12 @@ class Engine {
         for (size_t c = 0; c < NC; ++c) {                                // per chip: its own arena's IOVA
             uint32_t fd[64] = {};
             const uint64_t iova = arenas_.empty() ? 0u : arenas_[c].iova;
-            const uint32_t vals[41] = {p0, n, pf_.embed, pf_.engram_x[0], pf_.engram_x[1], pf_.pool, pf_.gate, pf_.h, pf_.pre, pf_.par, pf_.xn,
+            const uint32_t vals[42] = {p0, n, pf_.embed, pf_.engram_x[0], pf_.engram_x[1], pf_.pool, pf_.gate, pf_.h, pf_.pre, pf_.par, pf_.xn,
                                        att_ag, pf_.xq, pf_.lat, pf_.ixw, qy, pf_.woa_x, oa_ag, pf_.wob_x, att_y, r_out, h_ag, moe_y, pf_.picks,
                                        dump_t >= 0 ? pf_.dump : 0u, dump_t >= 0 ? uint32_t(dump_t) : 0u,
                                        uint32_t(iova), uint32_t(iova >> 32), cold_tab_dram_, iq_tab_dram_, pf_.xr, pf_.yc, pf_.sel,
                                        pf_.rope_plain, pf_.rope_yarn, uint32_t(cold_slot_stride_), uint32_t(cold_slot_stride_ >> 32),
-                                       cold_tag_base, tap_n ? dspark_.pf_tap : 0u, tap_t0, tap_n};
+                                       cold_tag_base, tap_n ? dspark_.pf_tap : 0u, tap_t0, tap_n, pf_.hist};
             std::memcpy(fd, vals, sizeof(vals));
             rt_.session().write_dram(c, 0u, pf_.desc, fd, sizeof(fd));
         }
@@ -620,6 +663,16 @@ class Engine {
             dspark_seed(p0 + tap_t0, tap_n, dspark_.pf_tap, nullptr, slot);
             last_pf_tap_p0_ = p0 + tap_t0;
             last_pf_tap_n_ = tap_n;
+        }
+        // Phase S3-C: Prefill-warmed expert cache (only when adaptive cache enabled so adapt_every=0 stays 100% static bit-exact!)
+        if (opt_.adapt_every > 0u && opt_.lane && pf_.hist != 0u && n >= 64u) {
+            uint32_t max_pw = 160u;
+            if (const char *epw = std::getenv("TT_DS41_PREFILL_WARM")) max_pw = uint32_t(std::max(0, std::atoi(epw)));
+            if (max_pw > 0u) {
+                std::vector<uint32_t> hcnt(size_t(n_layers()) * TT_DS41_EXPERTS, 0u);
+                rt_.session().read_dram(0u, 0u, pf_.hist, hcnt.data(), hcnt.size() * 4u);
+                warm_from_prefill(hcnt, max_pw);
+            }
         }
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
@@ -889,28 +942,140 @@ class Engine {
                 kv_bytes_chip += uint64_t(U) * uint64_t((rows + 7u) / 8u) * (1024ull + 256ull) * 8ull;
             }
         }
+        // Phase S2: 2-tier resident budget (Hot BFP4 + Warm SFPU-IQ) within 31.0 GiB/chip.
+        // Controlled via env: TT_DS41_WARM_TIER=0 disables Warm tier (baseline BFP4), TT_DS41_HOT_EXPERTS=N sets Hot BFP4 count (default 1800).
+        bool warm_tier = true;
+        if (const char *ew = std::getenv("TT_DS41_WARM_TIER")) warm_tier = (std::atoi(ew) != 0);
+        uint32_t hot_target = 1000u;
+        if (const char *eh = std::getenv("TT_DS41_HOT_EXPERTS")) hot_target = uint32_t(std::max(0, std::atoi(eh)));
+
+        auto native_iq = [](uint32_t ty) { return ty == 16u || ty == 17u || ty == 29u; };
+        std::vector<uint32_t> lay_gt(L, 0u), lay_ut(L, 0u), lay_dt(L, 0u);
+        std::vector<bool> lay_warm_ok(L, false);
+        std::vector<double> lay_warm_mb(L, 4.7461);
+        for (uint32_t l = 0u; l < L; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            lay_gt[l] = pack_tensor(b + "ffn_gate_exps.weight").type;
+            lay_ut[l] = pack_tensor(b + "ffn_up_exps.weight").type;
+            lay_dt[l] = pack_tensor(b + "ffn_down_exps.weight").type;
+            lay_warm_ok[l] = warm_tier && (lay_gt[l] == lay_ut[l]) && native_iq(lay_gt[l]) && native_iq(lay_dt[l]);
+            if (lay_warm_ok[l]) {
+                const uint32_t wgu = ds41_siq_strip_bytes(lay_gt[l], D);
+                const uint32_t wdn = ds41_siq_strip_bytes(lay_dt[l], TT_DS41_MOE_INTER);
+                lay_warm_mb[l] = double(9ull * wgu + 10ull * wdn) * 8.0 / (1024.0 * 1024.0);
+            }
+        }
+        bool any_warm_ok = false;
+        for (uint32_t l = 0u; l < L; ++l) any_warm_ok |= lay_warm_ok[l];
+
+        // Load profile-2.00.bin (43 x 384 u32 counts) for optimal per-MB Warm expert ranking if available
+        std::vector<std::vector<double>> prof_score(L, std::vector<double>(TT_DS41_EXPERTS, 0.0));
+        bool have_prof = false;
+        {
+            std::vector<std::string> prof_cands;
+            if (const char *ep = std::getenv("TT_DS41_PROFILE")) prof_cands.push_back(ep);
+            prof_cands.push_back("data/dsv41/profile-2.00.bin");
+            prof_cands.push_back("/home/ttuser/experiments/strata/tt-strata/data/dsv41/profile-2.00.bin");
+            for (const auto &pp : prof_cands) {
+                if (FILE *fp = std::fopen(pp.c_str(), "rb")) {
+                    std::vector<uint32_t> buf(size_t(L) * TT_DS41_EXPERTS, 0u);
+                    if (std::fread(buf.data(), 4u, buf.size(), fp) == buf.size()) {
+                        for (uint32_t l = 0u; l < L; ++l)
+                            for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e)
+                                prof_score[l][e] = double(buf[size_t(l) * TT_DS41_EXPERTS + e]) + 1.0;
+                        have_prof = true;
+                    }
+                    std::fclose(fp);
+                    if (have_prof) break;
+                }
+            }
+            if (!have_prof) {
+                for (uint32_t l = 0u; l < L; ++l) {
+                    const std::string b = "blk." + std::to_string(l) + ".";
+                    const auto bias = f32(b + "exp_probs_b.bias");
+                    for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) prof_score[l][e] = double(bias[e]) + 100.0;
+                    const TtqRecord &ids = rec(b + "ffn_exps.ids");
+                    const auto *idp = reinterpret_cast<const int64_t *>(bytes(ids));
+                    for (uint32_t q = 0u; q < plan_res[l]; ++q) prof_score[l][size_t(idp[q])] += 10000.0 - double(q);
+                }
+            }
+        }
+
+        std::vector<std::vector<uint32_t>> warm_ids(L);
         {
             const uint32_t kv_mb = uint32_t((kv_bytes_chip + (1ull << 20) - 1ull) >> 20);
             const uint32_t fixed_mb = 2320u;                               // attn + mHC + shared + router + Engram + head + misc
             const uint32_t pf_mb = opt_.cold_arena ? 680u : 20u;           // prefill scratch + 16 MB pf_cmask + 1 MB chunk RoPE
             const uint32_t dump_mb = opt_.dump ? 16u : 0u;
             const uint32_t dspark_mb = opt_.dspark_path.empty() ? 0u : 2060u; // S1-4: DSpark dense + markov_w2 BFP8 + 128/128 GDDR6 experts (0 PCIe pulls!)
-            const uint32_t reserve_mb = 240u;                              // headroom below 31,744 MiB (31.0 GiB) ceiling
+            const uint32_t reserve_mb = 100u;                              // headroom below 31,744 MiB (31.0 GiB) ceiling
             const uint32_t non_exp_mb = fixed_mb + kv_mb + pf_mb + dump_mb + dspark_mb + reserve_mb;
             const uint32_t exp_budget_mb = (31744u > non_exp_mb) ? (31744u - non_exp_mb) : 0u;
-            // 1 resident expert = (9 * align64(5120*9) + 10 * align64(2304*9)) * 8 = 4,976,640 B = 4.74609375 MiB/chip
-            const uint32_t max_res = uint32_t(double(exp_budget_mb) / 4.7461);
-            if (total_plan_res > max_res) {
-                uint32_t kept = 0u;
-                for (uint32_t l = 0u; l < L; ++l) {
-                    use_res[l] = uint32_t((uint64_t(plan_res[l]) * uint64_t(max_res)) / uint64_t(total_plan_res));
-                    if (plan_res[l] > 0u && use_res[l] == 0u) use_res[l] = 1u;
-                    kept += use_res[l];
+            // 1 Hot BFP4 expert = (9 * align64(5120*9) + 10 * align64(2304*9)) * 8 = 4,976,640 B = 4.74609375 MiB/chip
+            const uint32_t max_bfp4 = uint32_t(double(exp_budget_mb) / 4.7461);
+            if (!any_warm_ok) {
+                if (total_plan_res > max_bfp4) {
+                    uint32_t kept = 0u;
+                    for (uint32_t l = 0u; l < L; ++l) {
+                        use_res[l] = uint32_t((uint64_t(plan_res[l]) * uint64_t(max_bfp4)) / uint64_t(total_plan_res));
+                        if (plan_res[l] > 0u && use_res[l] == 0u) use_res[l] = 1u;
+                        kept += use_res[l];
+                    }
+                    std::fprintf(stderr, "[ds41] max_ctx %u x %u users: KV ~%u MB -> keeping %u / %u resident experts (trimmed experts run on cold path)\n",
+                                 opt_.max_ctx, U, kv_mb, kept, total_plan_res);
                 }
-                std::fprintf(stderr, "[ds41] max_ctx %u x %u users: KV ~%u MB -> keeping %u / %u resident experts (trimmed experts run on cold path)\n",
-                             opt_.max_ctx, U, kv_mb, kept, total_plan_res);
+            } else {
+                // Phase S2 2-tier split: allocate H Hot BFP4 experts (from .ttq plan_res), then greedily pack W Warm SFPU-IQ experts by score/MB!
+                const uint32_t hot_cap = std::min(hot_target, std::min(total_plan_res, max_bfp4));
+                uint32_t tot_hot = 0u;
+                std::vector<std::vector<uint8_t>> is_hot(L, std::vector<uint8_t>(TT_DS41_EXPERTS, 0u));
+                for (uint32_t l = 0u; l < L; ++l) {
+                    use_res[l] = (hot_cap == 0u || total_plan_res == 0u)
+                                     ? 0u
+                                     : std::min(plan_res[l], uint32_t((uint64_t(plan_res[l]) * uint64_t(hot_cap)) / uint64_t(total_plan_res)));
+                    tot_hot += use_res[l];
+                    const TtqRecord &ids = rec("blk." + std::to_string(l) + ".ffn_exps.ids");
+                    const auto *idp = reinterpret_cast<const int64_t *>(bytes(ids));
+                    for (uint32_t q = 0u; q < use_res[l]; ++q) is_hot[l][size_t(idp[q])] = 1u;
+                }
+                double rem_mb = double(exp_budget_mb) - double(tot_hot) * 4.74609375;
+                struct WarmCand { double ratio; uint32_t l, e; double mb; };
+                std::vector<WarmCand> wc;
+                wc.reserve(size_t(L) * TT_DS41_EXPERTS);
+                for (uint32_t l = 0u; l < L; ++l) {
+                    if (!lay_warm_ok[l]) continue;
+                    for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+                        if (!is_hot[l][e]) wc.push_back({prof_score[l][e] / lay_warm_mb[l], l, e, lay_warm_mb[l]});
+                    }
+                }
+                std::sort(wc.begin(), wc.end(), [](const WarmCand &a, const WarmCand &b) {
+                    if (a.ratio != b.ratio) return a.ratio > b.ratio;
+                    return (a.l != b.l) ? (a.l < b.l) : (a.e < b.e);
+                });
+                uint32_t tot_warm = 0u;
+                for (const auto &c : wc) {
+                    if (c.mb <= rem_mb) {
+                        warm_ids[c.l].push_back(c.e);
+                        rem_mb -= c.mb;
+                        ++tot_warm;
+                    }
+                }
+                std::fprintf(stderr,
+                             "[ds41] Phase S2 2-tier (max_ctx %u x %u, KV ~%u MB, budget %u MB, prof=%s): %u Hot BFP4 + %u Warm SFPU-IQ = %u / %u resident (%.1f MB free)\n",
+                             opt_.max_ctx, U, kv_mb, exp_budget_mb, have_prof ? "profile-2.00" : "bias",
+                             tot_hot, tot_warm, tot_hot + tot_warm, L * TT_DS41_EXPERTS, rem_mb);
             }
         }
+        // Build ggml IQ tables once for Warm SFPU-IQ packing (load + dynamic swaps)
+        iq_raw_tab_.assign(23680u, 0u);
+        ds41_iq_tables_blob(iq_raw_tab_.data());
+        iq_tables_ = Ds41IqTables{
+            reinterpret_cast<const uint32_t *>(iq_raw_tab_.data()),
+            reinterpret_cast<const uint32_t *>(iq_raw_tab_.data() + 2048u),
+            reinterpret_cast<const uint32_t *>(iq_raw_tab_.data() + 6144u),
+            iq_raw_tab_.data() + 23552u,
+            reinterpret_cast<const uint32_t *>(iq_raw_tab_.data() + 22528u),
+        };
         slots_.assign(L, std::vector<uint16_t>(TT_DS41_EXPERTS, uint16_t(TT_DS41_SLOT_MISS)));
         for (uint32_t l = 0; l < L; ++l) {
             const std::string b = "blk." + std::to_string(l) + ".";
@@ -1047,31 +1212,120 @@ class Engine {
             const auto *idp = reinterpret_cast<const int64_t *>(bytes(ids));
             for (uint32_t q = 0; q < n_res; ++q) slots_[l][size_t(idp[q])] = uint16_t(q);
             const uint32_t sbGu = q38bm_rt::align64(D * 9u), sbDn = q38bm_rt::align64(TT_DS41_MOE_INTER * 9u);
-            const uint32_t dGu = rt_.alloc_dram_all_ch(n_res * 9u * sbGu), dDn = rt_.alloc_dram_all_ch(n_res * 10u * sbDn);
+            const uint32_t dGu = n_res ? rt_.alloc_dram_all_ch(n_res * 9u * sbGu) : 0u;
+            const uint32_t dDn = n_res ? rt_.alloc_dram_all_ch(n_res * 10u * sbDn) : 0u;
             const TtqRecord &eg = rec(b + "ffn_gate_exps.weight"), &eu = rec(b + "ffn_up_exps.weight"), &ed = rec(b + "ffn_down_exps.weight");
-            for (size_t c = 0; c < NC; ++c) {
-                for (uint32_t ch = 0; ch < 8u; ++ch) {                        // one write a channel: slot q's strips at (q * 9 + t / 8)
-                    std::vector<uint8_t> bg(size_t(n_res) * 9u * sbGu, 0u), bd(size_t(n_res) * 10u * sbDn, 0u);
-                    for (uint32_t q = 0; q < n_res; ++q) {
-                        for (uint32_t t = ch; t < 72u; t += 8u) {
-                            const TtqRecord &r = t < 36u ? eg : eu;
-                            const size_t strip = size_t(q) * 144u + c * 36u + (t % 36u);
-                            std::memcpy(bg.data() + (size_t(q) * 9u + t / 8u) * sbGu, bytes(r) + strip * D * 9u, D * 9u);
+            if (n_res > 0u) {
+                for (size_t c = 0; c < NC; ++c) {
+                    for (uint32_t ch = 0; ch < 8u; ++ch) {                        // one write a channel: slot q's strips at (q * 9 + t / 8)
+                        std::vector<uint8_t> bg(size_t(n_res) * 9u * sbGu, 0u), bd(size_t(n_res) * 10u * sbDn, 0u);
+                        for (uint32_t q = 0; q < n_res; ++q) {
+                            for (uint32_t t = ch; t < 72u; t += 8u) {
+                                const TtqRecord &r = t < 36u ? eg : eu;
+                                const size_t strip = size_t(q) * 144u + c * 36u + (t % 36u);
+                                std::memcpy(bg.data() + (size_t(q) * 9u + t / 8u) * sbGu, bytes(r) + strip * D * 9u, D * 9u);
+                            }
+                            for (uint32_t s = ch; s < 80u; s += 8u) {
+                                const size_t strip = size_t(q) * 320u + c * 80u + s;
+                                std::memcpy(bd.data() + (size_t(q) * 10u + s / 8u) * sbDn, bytes(ed) + strip * TT_DS41_MOE_INTER * 9u,
+                                            TT_DS41_MOE_INTER * 9u);
+                            }
                         }
-                        for (uint32_t s = ch; s < 80u; s += 8u) {
-                            const size_t strip = size_t(q) * 320u + c * 80u + s;
-                            std::memcpy(bd.data() + (size_t(q) * 10u + s / 8u) * sbDn, bytes(ed) + strip * TT_DS41_MOE_INTER * 9u,
-                                        TT_DS41_MOE_INTER * 9u);
-                        }
+                        rt_.session().write_dram(c, ch, dGu, bg.data(), bg.size());
+                        rt_.session().write_dram(c, ch, dDn, bd.data(), bd.size());
                     }
-                    rt_.session().write_dram(c, ch, dGu, bg.data(), bg.size());
-                    rt_.session().write_dram(c, ch, dDn, bd.data(), bd.size());
                 }
             }
             // Drop this layer's ~2.9 GiB .ttq expert pages right away so the 81.6 GB cold GGUF shards stay hot in Linux page cache
             ttq_->drop_record_cache(eg);
             ttq_->drop_record_cache(eu);
             ttq_->drop_record_cache(ed);
+
+            // the lane's expert rows in the pack (needed now for Warm SFPU-IQ packing!)
+            lane_[l] = {&pack_tensor(b + "ffn_gate_exps.weight"), &pack_tensor(b + "ffn_up_exps.weight"),
+                        &pack_tensor(b + "ffn_down_exps.weight")};
+
+            // Phase S2: Pack & upload Warm SFPU-IQ slots in parallel on lane_pool_ directly from mmap'd GGUF shards!
+            const uint32_t gt = lay_gt[l], dt = lay_dt[l];
+            const uint32_t n_warm = uint32_t(warm_ids[l].size());
+            Ds41WarmDesc wd{};
+            if (n_warm > 0u) {
+                const uint32_t wgu_sb = ds41_siq_strip_bytes(gt, D);
+                const uint32_t wdn_sb = ds41_siq_strip_bytes(dt, TT_DS41_MOE_INTER);
+                const uint32_t dWgu = rt_.alloc_dram_all_ch(n_warm * 9u * wgu_sb);
+                const uint32_t dWdn = rt_.alloc_dram_all_ch(n_warm * 10u * wdn_sb);
+                for (uint32_t w = 0u; w < n_warm; ++w) slots_[l][warm_ids[l][w]] = uint16_t(TT_DS41_SLOT_WARM | w);
+
+                const size_t r13 = ds41_ggml_row_bytes(gt, D);
+                const size_t r2 = ds41_ggml_row_bytes(dt, TT_DS41_MOE_INTER);
+                std::vector<uint8_t> wbg(size_t(NC) * 8u * size_t(n_warm) * 9u * wgu_sb, 0u);
+                std::vector<uint8_t> wbd(size_t(NC) * 8u * size_t(n_warm) * 10u * wdn_sb, 0u);
+                struct WarmPackCtx {
+                    const uint32_t *eids;
+                    uint32_t n_warm, gt, dt, wgu_sb, wdn_sb;
+                    const uint8_t *g_all, *u_all, *d_all;
+                    size_t r13, r2;
+                    const Ds41IqTables *tabs;
+                    uint8_t *wbg, *wbd;
+                } wp{warm_ids[l].data(), n_warm, gt, dt, wgu_sb, wdn_sb,
+                     reinterpret_cast<const uint8_t *>(lane_[l].g->data),
+                     reinterpret_cast<const uint8_t *>(lane_[l].u->data),
+                     reinterpret_cast<const uint8_t *>(lane_[l].d->data),
+                     r13, r2, &iq_tables_, wbg.data(), wbd.data()};
+                ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t nt, void *p) {
+                    const auto &c = *static_cast<const WarmPackCtx *>(p);
+                    constexpr uint32_t kI = TT_DS41_MOE_INTER, kD = TT_DS41_DIM;
+                    const uint32_t w0 = (c.n_warm * tid) / nt, w1 = (c.n_warm * (tid + 1u)) / nt;
+                    std::vector<uint8_t> scratch(16u * kD);
+                    const uint8_t *rptr[16];
+                    for (uint32_t w = w0; w < w1; ++w) {
+                        const uint32_t e = c.eids[w];
+                        const uint8_t *gb = c.g_all + size_t(e) * kI * c.r13;
+                        const uint8_t *ub = c.u_all + size_t(e) * kI * c.r13;
+                        const uint8_t *db = c.d_all + size_t(e) * kD * c.r2;
+                        for (uint32_t chip = 0u; chip < NC; ++chip) {
+                            for (uint32_t t = 0u; t < 72u; ++t) {
+                                const bool is_up = t >= 36u;
+                                const uint32_t ls = chip * 36u + (t % 36u);
+                                const uint8_t *src = is_up ? ub : gb;
+                                for (uint32_t r = 0u; r < 16u; ++r) rptr[r] = src + (size_t(ls) * 16u + r) * c.r13;
+                                uint8_t *dst = c.wbg + (((size_t(chip) * 8u + (t & 7u)) * c.n_warm + w) * 9u + (t >> 3)) * c.wgu_sb;
+                                ds41siq::pack_strip(c.gt, rptr, kD, dst, *c.tabs, scratch.data());
+                            }
+                            for (uint32_t s = 0u; s < 80u; ++s) {
+                                const uint32_t ls = chip * 80u + s;
+                                for (uint32_t r = 0u; r < 16u; ++r) rptr[r] = db + (size_t(ls) * 16u + r) * c.r2;
+                                uint8_t *dst = c.wbd + (((size_t(chip) * 8u + (s & 7u)) * c.n_warm + w) * 10u + (s >> 3)) * c.wdn_sb;
+                                ds41siq::pack_strip(c.dt, rptr, kI, dst, *c.tabs, scratch.data());
+                            }
+                        }
+                    }
+                }, &wp);
+                struct WarmWrCtx {
+                    Engine *self;
+                    uint32_t dWgu, dWdn, n_warm, wgu_sb, wdn_sb;
+                    const uint8_t *wbg, *wbd;
+                } ww{this, dWgu, dWdn, n_warm, wgu_sb, wdn_sb, wbg.data(), wbd.data()};
+                ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t /*nt*/, void *p) {
+                    if (tid >= NC) return;
+                    auto &w = *static_cast<WarmWrCtx *>(p);
+                    const size_t c = tid;
+                    const size_t g_ch_sz = size_t(w.n_warm) * 9u * w.wgu_sb;
+                    const size_t d_ch_sz = size_t(w.n_warm) * 10u * w.wdn_sb;
+                    for (uint32_t ch = 0u; ch < 8u; ++ch) {
+                        w.self->rt_.session().write_dram(c, ch, w.dWgu, w.wbg + (c * 8u + ch) * g_ch_sz, g_ch_sz);
+                        w.self->rt_.session().write_dram(c, ch, w.dWdn, w.wbd + (c * 8u + ch) * d_ch_sz, d_ch_sz);
+                    }
+                }, &ww);
+                wd.wgu_dram = dWgu; wd.wgu_sb = wgu_sb;
+                wd.wdn_dram = dWdn; wd.wdn_sb = wdn_sb;
+                wd.gu_fmt = gt; wd.dn_fmt = dt;
+                wgu_dram_[l] = dWgu; wdn_dram_[l] = dWdn;
+                wgu_sb_[l] = wgu_sb; wdn_sb_[l] = wdn_sb;
+                wgu_fmt_[l] = gt; wdn_fmt_[l] = dt;
+            }
+            n_warm_[l] = n_warm;
+
             const uint32_t dSlot = put_ch0(slots_[l].data(), TT_DS41_EXPERTS * 2u);
             gu_dram_[l] = dGu;
             dn_dram_[l] = dDn;
@@ -1080,11 +1334,8 @@ class Engine {
             sb_gu_ = sbGu;
             sb_dn_ = sbDn;
             for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
-                lfu_[l][e] = (slots_[l][e] & TT_DS41_SLOT_MISS) ? 0.0f : 4.0f;
+                lfu_[l][e] = (slots_[l][e] & TT_DS41_SLOT_MISS) ? 0.0f : ((slots_[l][e] & TT_DS41_SLOT_WARM) ? 1.0f : 4.0f);
             }
-            const uint32_t gt = pack_tensor(b + "ffn_gate_exps.weight").type;
-            const uint32_t dt = pack_tensor(b + "ffn_down_exps.weight").type;
-            auto native_iq = [](uint32_t ty) { return ty == 16u || ty == 17u || ty == 29u; };
             cold_gu_bfp4_[l] = opt_.cold_bfp4 || !native_iq(gt);
             cold_dn_bfp4_[l] = opt_.cold_bfp4 || !native_iq(dt);
             std::vector<uint32_t> mm(1024u, 0u);
@@ -1097,11 +1348,10 @@ class Engine {
             std::memcpy(mm.data(), &md, sizeof(md));
             const auto bias = f32(b + "exp_probs_b.bias");
             std::memcpy(mm.data() + TT_DS41_MOE_MISC_BIAS, bias.data(), bias.size() * 4u);
+            std::memcpy(mm.data() + TT_DS41_MOE_MISC_WARM, &wd, sizeof(wd));
             ld[l].moe_misc_dram = put_ch0(mm.data(), 4096u);
-            // the lane's expert rows in the pack
-            lane_[l] = {&pack_tensor(b + "ffn_gate_exps.weight"), &pack_tensor(b + "ffn_up_exps.weight"),
-                        &pack_tensor(b + "ffn_down_exps.weight")};
-            std::fprintf(stderr, "[ds41] layer %u loaded (%u resident experts, DRAM %u MB a channel used)\n", l, n_res, rt_.dram_used_mb() / 8u);
+            std::fprintf(stderr, "[ds41] layer %u loaded (%u Hot + %u Warm experts, DRAM %u MB a channel used)\n",
+                         l, n_res, n_warm, rt_.dram_used_mb() / 8u);
         }
         // Engram, head, RoPE, inputs, lane record, dump
         Ds41GlobalDesc gd{};
@@ -1135,7 +1385,8 @@ class Engine {
         gd.rope_yarn_dram = 0u;
         gd.embed_in_dram = embed_in_ = rt_.alloc_dram_ch0(D * 4u);
         gd.engram_in_dram = engram_in_ = rt_.alloc_dram_ch0(2u * TT_DS41_ENGRAM_IN * 2u);
-        gd.lane_rec_dram = lane_rec_ = rt_.alloc_dram_ch0(512u + (D / 16u) * 256u);
+        gd.lane_rec_dram = lane_rec_ = rt_.alloc_dram_ch0(1024u + (D / 16u) * 256u);
+        swap_desc_dram_ = rt_.alloc_dram_ch0(1024u);
         // Phase 3: pinned device-writable 2 MiB host mailbox on chip 0 (eliminates BAR MMIO polling & 10 KB read_dram per layer)
         if (opt_.lane && !lane_mbox_.pinned) {
             lane_mbox_ = rt_.session().alloc_host_arena(0u, 2u << 20);
@@ -1265,7 +1516,7 @@ class Engine {
             const uint64_t dn_sz = cold_dn_bfp4_[l] ? (80ull * sb_dn_) : (uint64_t(TT_DS41_DIM_CHIP) * r2);
             uint64_t loff = 0ull;
             for (uint32_t e = 0; e < E; ++e) {
-                if (!(slots_[l][e] & TT_DS41_SLOT_MISS)) continue;
+                if (!(slots_[l][e] & (TT_DS41_SLOT_MISS | TT_DS41_SLOT_WARM))) continue;
                 tab[size_t(l) * E + e] = uint32_t(loff / 64u);
                 layer_ents_[l].push_back({e, loff, r13, r2});
                 loff += gu_sz + dn_sz;
@@ -1382,8 +1633,7 @@ class Engine {
         std::atomic_thread_fence(std::memory_order_release);
     }
 
-    // Speed Wave 2: 14-thread lane_pool-parallelized BFP4 strip packing (~1.2 ms) + 4-chip parallel BAR4 WC upload (~1.2 ms).
-    // Zero extra background threads -> zero scheduler contention with lane_pool on CPUs 1-7,9-15, and 100% deterministic.
+    // Speed Wave 2 + Phase S2: 14-thread parallel BFP4 or Warm SFPU-IQ swap + 4-chip parallel BAR4 WC upload.
     void swap_expert_parallel(uint32_t l, uint32_t e_in, uint32_t e_out) {
         constexpr uint32_t D = TT_DS41_DIM, I = TT_DS41_MOE_INTER, NC = TT_DS41_CHIPS;
         if (!(slots_[l][e_in] & TT_DS41_SLOT_MISS) || (slots_[l][e_out] & TT_DS41_SLOT_MISS)) return;
@@ -1393,65 +1643,93 @@ class Engine {
         const auto *g_base = reinterpret_cast<const uint8_t *>(le.g->data) + size_t(e_in) * I * r13;
         const auto *u_base = reinterpret_cast<const uint8_t *>(le.u->data) + size_t(e_in) * I * r13;
         const auto *d_base = reinterpret_cast<const uint8_t *>(le.d->data) + size_t(e_in) * D * r2;
-        const size_t bg_bytes = size_t(NC) * 8u * 9u * sb_gu_;
-        const size_t bd_bytes = size_t(NC) * 8u * 10u * sb_dn_;
+        const bool is_warm = (slots_[l][e_out] & TT_DS41_SLOT_WARM) != 0u;
+        const uint32_t sb_g = is_warm ? wgu_sb_[l] : sb_gu_;
+        const uint32_t sb_d = is_warm ? wdn_sb_[l] : sb_dn_;
+        const size_t bg_bytes = size_t(NC) * 8u * 9u * sb_g;
+        const size_t bd_bytes = size_t(NC) * 8u * 10u * sb_d;
         if (swap_bg_.size() < bg_bytes) swap_bg_.resize(bg_bytes);
         if (swap_bd_.size() < bd_bytes) swap_bd_.resize(bd_bytes);
         struct PackCtx {
             const uint8_t *g_base, *u_base, *d_base;
             uint32_t ty_g, ty_u, ty_d, sb_gu, sb_dn;
             size_t r13, r2;
+            bool is_warm;
+            const Ds41IqTables *tabs;
             uint8_t *bg, *bd;
-        } pctx{g_base, u_base, d_base, le.g->type, le.u->type, le.d->type, sb_gu_, sb_dn_, r13, r2, swap_bg_.data(), swap_bd_.data()};
+        } pctx{g_base, u_base, d_base, le.g->type, le.u->type, le.d->type, sb_g, sb_d, r13, r2, is_warm, &iq_tables_,
+               swap_bg_.data(), swap_bd_.data()};
         ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t nt, void *p) {
             const auto &c = *static_cast<const PackCtx *>(p);
             constexpr uint32_t kTotal = 144u + 144u + 320u;
             const uint32_t s0 = (kTotal * tid) / nt;
             const uint32_t s1 = (kTotal * (tid + 1u)) / nt;
-            std::vector<float> rows16(16u * D);
-            for (uint32_t st = s0; st < s1; ++st) {
-                if (st < 288u) {
-                    const bool is_up = st >= 144u;
-                    const uint32_t ls = is_up ? (st - 144u) : st;
-                    const uint32_t chip = ls / 36u, t = (is_up ? 36u : 0u) + (ls % 36u), ch = t & 7u, sl = t / 8u;
-                    const uint8_t *src = is_up ? c.u_base : c.g_base;
-                    const uint32_t ty = is_up ? c.ty_u : c.ty_g;
-                    for (uint32_t r = 0u; r < 16u; ++r) {
-                        ds41_dequant(ty, src + (size_t(ls) * 16u + r) * c.r13, rows16.data() + r * D, D);
+            if (c.is_warm) {
+                std::vector<uint8_t> scratch(16u * D);
+                const uint8_t *rptr[16];
+                for (uint32_t st = s0; st < s1; ++st) {
+                    if (st < 288u) {
+                        const bool is_up = st >= 144u;
+                        const uint32_t ls = is_up ? (st - 144u) : st;
+                        const uint32_t chip = ls / 36u, t = (is_up ? 36u : 0u) + (ls % 36u), ch = t & 7u, sl = t / 8u;
+                        const uint8_t *src = is_up ? c.u_base : c.g_base;
+                        for (uint32_t r = 0u; r < 16u; ++r) rptr[r] = src + (size_t(ls) * 16u + r) * c.r13;
+                        uint8_t *dst = c.bg + ((size_t(chip) * 8u + ch) * 9u + sl) * c.sb_gu;
+                        ds41siq::pack_strip(c.ty_g, rptr, D, dst, *c.tabs, scratch.data());
+                    } else {
+                        const uint32_t ls = st - 288u;
+                        const uint32_t chip = ls / 80u, ds = ls % 80u, ch = ds & 7u, sl = ds / 8u;
+                        for (uint32_t r = 0u; r < 16u; ++r) rptr[r] = c.d_base + (size_t(ls) * 16u + r) * c.r2;
+                        uint8_t *dst = c.bd + ((size_t(chip) * 8u + ch) * 10u + sl) * c.sb_dn;
+                        ds41siq::pack_strip(c.ty_d, rptr, I, dst, *c.tabs, scratch.data());
                     }
-                    uint8_t *dst = c.bg + ((size_t(chip) * 8u + ch) * 9u + sl) * c.sb_gu;
-                    pack_bfp4_strip(rows16.data(), D, dst);
-                } else {
-                    const uint32_t ls = st - 288u;
-                    const uint32_t chip = ls / 80u, ds = ls % 80u, ch = ds & 7u, sl = ds / 8u;
-                    for (uint32_t r = 0u; r < 16u; ++r) {
-                        ds41_dequant(c.ty_d, c.d_base + (size_t(ls) * 16u + r) * c.r2, rows16.data() + r * I, I);
+                }
+            } else {
+                std::vector<float> rows16(16u * D);
+                for (uint32_t st = s0; st < s1; ++st) {
+                    if (st < 288u) {
+                        const bool is_up = st >= 144u;
+                        const uint32_t ls = is_up ? (st - 144u) : st;
+                        const uint32_t chip = ls / 36u, t = (is_up ? 36u : 0u) + (ls % 36u), ch = t & 7u, sl = t / 8u;
+                        const uint8_t *src = is_up ? c.u_base : c.g_base;
+                        const uint32_t ty = is_up ? c.ty_u : c.ty_g;
+                        for (uint32_t r = 0u; r < 16u; ++r) {
+                            ds41_dequant(ty, src + (size_t(ls) * 16u + r) * c.r13, rows16.data() + r * D, D);
+                        }
+                        uint8_t *dst = c.bg + ((size_t(chip) * 8u + ch) * 9u + sl) * c.sb_gu;
+                        pack_bfp4_strip(rows16.data(), D, dst);
+                    } else {
+                        const uint32_t ls = st - 288u;
+                        const uint32_t chip = ls / 80u, ds = ls % 80u, ch = ds & 7u, sl = ds / 8u;
+                        for (uint32_t r = 0u; r < 16u; ++r) {
+                            ds41_dequant(c.ty_d, c.d_base + (size_t(ls) * 16u + r) * c.r2, rows16.data() + r * I, I);
+                        }
+                        uint8_t *dst = c.bd + ((size_t(chip) * 8u + ch) * 10u + sl) * c.sb_dn;
+                        pack_bfp4_strip(rows16.data(), I, dst);
                     }
-                    uint8_t *dst = c.bd + ((size_t(chip) * 8u + ch) * 10u + sl) * c.sb_dn;
-                    pack_bfp4_strip(rows16.data(), I, dst);
                 }
             }
         }, &pctx);
-        const uint16_t q = slots_[l][e_out];
+        const uint16_t entry = slots_[l][e_out];
+        const uint16_t q = uint16_t(entry & TT_DS41_SLOT_MASK);
         slots_[l][e_out] = uint16_t(TT_DS41_SLOT_MISS);
-        slots_[l][e_in] = q;
+        slots_[l][e_in] = entry;
         struct WrCtx {
             Engine *self;
-            uint32_t l;
+            uint32_t l, gu_base, dn_base, sb_g, sb_d;
             uint16_t q;
             const uint8_t *bg, *bd;
-        } wctx{this, l, q, swap_bg_.data(), swap_bd_.data()};
+        } wctx{this, l, is_warm ? wgu_dram_[l] : gu_dram_[l], is_warm ? wdn_dram_[l] : dn_dram_[l], sb_g, sb_d, q,
+               swap_bg_.data(), swap_bd_.data()};
         ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t /*nt*/, void *p) {
             if (tid >= NC) return;
             auto &w = *static_cast<WrCtx *>(p);
             const size_t c = tid;
             for (uint32_t ch = 0u; ch < 8u; ++ch) {
-                w.self->rt_.session().write_dram(c, ch, w.self->gu_dram_[w.l] + uint64_t(w.q) * 9u * w.self->sb_gu_,
-                                                 w.bg + (c * 8u + ch) * 9u * w.self->sb_gu_,
-                                                 size_t(9u) * w.self->sb_gu_);
-                w.self->rt_.session().write_dram(c, ch, w.self->dn_dram_[w.l] + uint64_t(w.q) * 10u * w.self->sb_dn_,
-                                                 w.bd + (c * 8u + ch) * 10u * w.self->sb_dn_,
-                                                 size_t(10u) * w.self->sb_dn_);
+                w.self->rt_.session().write_dram(c, ch, w.gu_base + uint64_t(w.q) * 9u * w.sb_g,
+                                                 w.bg + (c * 8u + ch) * 9u * w.sb_g, size_t(9u) * w.sb_g);
+                w.self->rt_.session().write_dram(c, ch, w.dn_base + uint64_t(w.q) * 10u * w.sb_d,
+                                                 w.bd + (c * 8u + ch) * 10u * w.sb_d, size_t(10u) * w.sb_d);
             }
             w.self->rt_.session().write_dram(c, 0u, w.self->slot_dram_[w.l], w.self->slots_[w.l].data(), TT_DS41_EXPERTS * 2u);
         }, &wctx);
@@ -1459,11 +1737,158 @@ class Engine {
         ++adapt_swaps_done_;
     }
 
-    // Phase 3B + Speed Wave 2: LFU-decay adaptive expert swapping (14-thread parallel pack + 4-chip parallel BAR4 WC upload).
+    // Phase S3-B: Zero-stall asynchronous background expert packer + 0.53 ms/swap 112-helper PCIe DMA commit!
+    static constexpr size_t kSwapSlotBytes = 5ull << 20;
+    static constexpr size_t kSwapBatchMax = 6u;
+    enum BgSwapState : int { BG_IDLE = 0, BG_PACKING = 1, BG_READY = 2 };
+    struct BgSwapItem {
+        uint32_t l, e_in, e_out, q, ty_g, ty_u, ty_d, sb_g, sb_d, gu_dram, dn_dram;
+        uint16_t orig_entry;
+        bool is_warm;
+        const uint8_t *g_base, *u_base, *d_base;
+        size_t r13, r2;
+    };
+
+    void stop_swap_worker() {
+        if (swap_worker_.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(bg_mu_);
+                bg_stop_ = true;
+            }
+            bg_cv_.notify_all();
+            swap_worker_.join();
+        }
+    }
+
+    void init_swap_dma() {
+        if (!swap_arenas_.empty()) return;
+        constexpr size_t NC = TT_DS41_CHIPS;
+        const size_t bytes = 32ull << 20;
+        swap_arenas_.resize(NC);
+        for (size_t c = 0u; c < NC; ++c) {
+            swap_arenas_[c] = rt_.session().alloc_host_arena(c, bytes, size_t(NC - c) * bytes);
+            rt_.session().pin_host_arena_ro(swap_arenas_[c], true);
+        }
+        if (!swap_worker_.joinable()) {
+            bg_stop_ = false;
+            swap_worker_ = std::thread([this]() {
+                constexpr uint32_t D = TT_DS41_DIM, I = TT_DS41_MOE_INTER;
+                std::vector<uint8_t> scratch(16u * D);
+                std::vector<float> rows16;
+                const uint8_t *rptr[16];
+                for (;;) {
+                    std::vector<BgSwapItem> work;
+                    {
+                        std::unique_lock<std::mutex> lk(bg_mu_);
+                        bg_cv_.wait(lk, [&]() { return bg_stop_ || bg_state_.load(std::memory_order_acquire) == BG_PACKING; });
+                        if (bg_stop_) break;
+                        work = bg_items_;
+                    }
+                    for (size_t bi = 0u; bi < work.size(); ++bi) {
+                        const BgSwapItem &it = work[bi];
+                        for (uint32_t st = 0u; st < 288u; ++st) {
+                            const bool is_up = st >= 144u;
+                            const uint32_t ls = is_up ? (st - 144u) : st;
+                            const uint32_t chip = ls / 36u, t = (is_up ? 36u : 0u) + (ls % 36u), ch = t & 7u, sl = t / 8u;
+                            const uint8_t *src = is_up ? it.u_base : it.g_base;
+                            uint8_t *dst = swap_arenas_[chip].va + size_t(bi) * kSwapSlotBytes + size_t(ch * 9u + sl) * it.sb_g;
+                            if (it.is_warm) {
+                                for (uint32_t r = 0u; r < 16u; ++r) rptr[r] = src + (size_t(ls) * 16u + r) * it.r13;
+                                ds41siq::pack_strip(it.ty_g, rptr, D, dst, iq_tables_, scratch.data());
+                            } else {
+                                if (rows16.size() < 16u * D) rows16.resize(16u * D);
+                                const uint32_t ty = is_up ? it.ty_u : it.ty_g;
+                                for (uint32_t r = 0u; r < 16u; ++r)
+                                    ds41_dequant(ty, src + (size_t(ls) * 16u + r) * it.r13, rows16.data() + r * D, D);
+                                pack_bfp4_strip(rows16.data(), D, dst);
+                            }
+                        }
+                        for (uint32_t ls = 0u; ls < 320u; ++ls) {
+                            const uint32_t chip = ls / 80u, ds = ls % 80u, ch = ds & 7u, sl = ds / 8u;
+                            uint8_t *dst = swap_arenas_[chip].va + size_t(bi) * kSwapSlotBytes + size_t(72u) * it.sb_g +
+                                           size_t(ch * 10u + sl) * it.sb_d;
+                            if (it.is_warm) {
+                                for (uint32_t r = 0u; r < 16u; ++r) rptr[r] = it.d_base + (size_t(ls) * 16u + r) * it.r2;
+                                ds41siq::pack_strip(it.ty_d, rptr, I, dst, iq_tables_, scratch.data());
+                            } else {
+                                if (rows16.size() < 16u * I) rows16.resize(16u * I);
+                                for (uint32_t r = 0u; r < 16u; ++r)
+                                    ds41_dequant(it.ty_d, it.d_base + (size_t(ls) * 16u + r) * it.r2, rows16.data() + r * I, I);
+                                pack_bfp4_strip(rows16.data(), I, dst);
+                            }
+                        }
+                    }
+                    std::atomic_thread_fence(std::memory_order_release);
+                    bg_state_.store(BG_READY, std::memory_order_release);
+                }
+            });
+        }
+    }
+
+    // Commits background-packed experts via 112-helper PCIe DMA (~0.53 ms/swap, 0.00 ms pack stall!).
+    void commit_bg_swaps_if_ready() {
+        if (bg_state_.load(std::memory_order_acquire) != BG_READY) return;
+        constexpr size_t NC = TT_DS41_CHIPS;
+        const auto ts0 = std::chrono::steady_clock::now();
+        std::vector<Ds41WarmSwapOp> valid_ops[NC];
+        std::vector<BgSwapItem> committed;
+        for (size_t bi = 0u; bi < bg_items_.size(); ++bi) {
+            const auto &it = bg_items_[bi];
+            if (!(slots_[it.l][it.e_in] & TT_DS41_SLOT_MISS) || slots_[it.l][it.e_out] != it.orig_entry) continue;
+            for (size_t c = 0u; c < NC; ++c) {
+                const uint64_t hiova = swap_arenas_[c].iova + uint64_t(bi) * kSwapSlotBytes;
+                valid_ops[c].push_back(Ds41WarmSwapOp{it.gu_dram, it.sb_g, it.dn_dram, it.sb_d,
+                                                      it.q, uint32_t(hiova), uint32_t(hiova >> 32), {}});
+            }
+            committed.push_back(it);
+        }
+        if (!committed.empty()) {
+            for (size_t c = 0u; c < NC; ++c) {
+                rt_.session().write_dram(c, 0u, swap_desc_dram_, valid_ops[c].data(),
+                                         valid_ops[c].size() * sizeof(Ds41WarmSwapOp));
+            }
+            BmCmd cmd{};
+            cmd.seq = ++seq_;
+            cmd.op = TT_DS41_OP_WARM_SWAP;
+            cmd.arg0 = swap_desc_dram_;
+            cmd.arg1 = uint32_t(committed.size());
+            std::vector<BmStatus> sts;
+            rt_.run_cmd(cmd, sts);
+            const auto ts1 = std::chrono::steady_clock::now();
+            std::vector<uint8_t> touched(n_layers(), 0u);
+            for (const auto &it : committed) {
+                slots_[it.l][it.e_out] = uint16_t(TT_DS41_SLOT_MISS);
+                slots_[it.l][it.e_in] = it.orig_entry;
+                touched[it.l] = 1u;
+                ++adapt_swaps_done_;
+            }
+            for (uint32_t l = 0u; l < n_layers(); ++l) {
+                if (!touched[l]) continue;
+                for (size_t c = 0u; c < NC; ++c) {
+                    rt_.session().write_dram(c, 0u, slot_dram_[l], slots_[l].data(), TT_DS41_EXPERTS * 2u);
+                }
+            }
+            const auto ts2 = std::chrono::steady_clock::now();
+            swap_dma_ms_ += std::chrono::duration<double, std::milli>(ts1 - ts0).count();
+            swap_slot_ms_ += std::chrono::duration<double, std::milli>(ts2 - ts1).count();
+            adapt_total_ms_ += std::chrono::duration<double, std::milli>(ts2 - ts0).count();
+            cold_dirty_ = true;
+        }
+        bg_items_.clear();
+        bg_state_.store(BG_IDLE, std::memory_order_release);
+    }
+
+    // Phase 3B + Phase S3-B: Non-blocking LFU-decay adaptive swapping (background pack -> 0.53 ms PCIe DMA commit).
     void adapt_experts() {
-        const auto t0 = std::chrono::steady_clock::now();
+        commit_bg_swaps_if_ready();
+        if (bg_state_.load(std::memory_order_acquire) != BG_IDLE) return;
+        init_swap_dma();
+        constexpr uint32_t D = TT_DS41_DIM, I = TT_DS41_MOE_INTER;
+        bool dma_ok = swap_arenas_.size() == TT_DS41_CHIPS;
+        for (size_t c = 0u; dma_ok && c < TT_DS41_CHIPS; ++c) dma_ok = swap_arenas_[c].pinned && swap_arenas_[c].iova != 0u;
+        if (!dma_ok) return;
         const uint32_t L = n_layers(), max_per_l = std::max<uint32_t>(1u, opt_.adapt_swaps);
-        const uint32_t max_total = std::min<uint32_t>(20u, max_per_l * 8u);
+        const size_t max_total = std::min<size_t>(2u, size_t(max_per_l) * 2u);
         struct Cand {
             float gain;
             uint32_t l, e_in, e_out;
@@ -1471,8 +1896,9 @@ class Engine {
         std::vector<Cand> cands;
         cands.reserve(size_t(L) * max_per_l);
         for (uint32_t l = 0; l < L; ++l) {
-            for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) lfu_[l][e] *= 0.95f;
-            if (n_res_[l] == 0u) continue;
+            for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) lfu_[l][e] *= 0.90f;
+            if (n_res_[l] + n_warm_[l] == 0u) continue;
+            const bool prefer_warm = n_warm_[l] > 0u;
             uint32_t used_in[4] = {}, used_out[4] = {};
             const uint32_t lim_k = std::min<uint32_t>(max_per_l, 4u);
             for (uint32_t k = 0u; k < lim_k; ++k) {
@@ -1484,14 +1910,14 @@ class Engine {
                         bool skip = false;
                         for (uint32_t j = 0u; j < k; ++j) if (used_in[j] == e) { skip = true; break; }
                         if (!skip && f > best_cf) { best_cf = f; best_cold = e; }
-                    } else {
+                    } else if (!prefer_warm || (slots_[l][e] & TT_DS41_SLOT_WARM)) {
                         bool skip = false;
                         for (uint32_t j = 0u; j < k; ++j) if (used_out[j] == e) { skip = true; break; }
                         if (!skip && f < worst_rf) { worst_rf = f; worst_res = e; }
                     }
                 }
                 if (best_cold >= TT_DS41_EXPERTS || worst_res >= TT_DS41_EXPERTS) break;
-                if (best_cf <= worst_rf * 1.5f + 2.0f) break;
+                if (best_cf <= worst_rf * 1.5f + 1.0f) break;
                 used_in[k] = best_cold;
                 used_out[k] = worst_res;
                 cands.push_back({best_cf - worst_rf, l, best_cold, worst_res});
@@ -1499,10 +1925,190 @@ class Engine {
         }
         std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.gain > b.gain; });
         const size_t n_do = std::min<size_t>(cands.size(), max_total);
-        for (size_t i = 0u; i < n_do; ++i) {
-            swap_expert_parallel(cands[i].l, cands[i].e_in, cands[i].e_out);
+        if (n_do == 0u) return;
+        {
+            std::lock_guard<std::mutex> lk(bg_mu_);
+            bg_items_.clear();
+            bg_items_.reserve(n_do);
+            for (size_t i = 0u; i < n_do; ++i) {
+                const auto &c = cands[i];
+                const auto &le = lane_[c.l];
+                const size_t r13 = ds41_ggml_row_bytes(le.g->type, D);
+                const size_t r2 = ds41_ggml_row_bytes(le.d->type, I);
+                const uint16_t entry = slots_[c.l][c.e_out];
+                const bool is_warm = (entry & TT_DS41_SLOT_WARM) != 0u;
+                bg_items_.push_back(BgSwapItem{
+                    c.l, c.e_in, c.e_out, uint32_t(entry & TT_DS41_SLOT_MASK),
+                    le.g->type, le.u->type, le.d->type,
+                    is_warm ? wgu_sb_[c.l] : sb_gu_, is_warm ? wdn_sb_[c.l] : sb_dn_,
+                    is_warm ? wgu_dram_[c.l] : gu_dram_[c.l], is_warm ? wdn_dram_[c.l] : dn_dram_[c.l],
+                    entry, is_warm,
+                    reinterpret_cast<const uint8_t *>(le.g->data) + size_t(c.e_in) * I * r13,
+                    reinterpret_cast<const uint8_t *>(le.u->data) + size_t(c.e_in) * I * r13,
+                    reinterpret_cast<const uint8_t *>(le.d->data) + size_t(c.e_in) * D * r2,
+                    r13, r2,
+                });
+            }
+            bg_state_.store(BG_PACKING, std::memory_order_release);
         }
-        adapt_total_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        bg_cv_.notify_one();
+    }
+
+    // Phase S3-C: Promote the prompt's hottest Cold experts (from prefill's [40][384] histogram) into unused Warm/Hot GDDR6 slots!
+    void warm_from_prefill(const std::vector<uint32_t> &hcnt, uint32_t max_swaps) {
+        while (bg_state_.load(std::memory_order_acquire) == BG_PACKING) std::this_thread::yield();
+        commit_bg_swaps_if_ready();
+        init_swap_dma();
+        constexpr uint32_t D = TT_DS41_DIM, I = TT_DS41_MOE_INTER, NC = TT_DS41_CHIPS;
+        if (swap_arenas_.size() != NC || !swap_arenas_[0].pinned || swap_arenas_[0].iova == 0u) return;
+        const auto tw0 = std::chrono::steady_clock::now();
+        const uint32_t L = n_layers();
+        struct Cand { uint32_t cnt, l, e_in, e_out; };
+        std::vector<Cand> cands;
+        cands.reserve(size_t(L) * 8u);
+        for (uint32_t l = 0u; l < L; ++l) {
+            const uint32_t *hc = hcnt.data() + size_t(l) * TT_DS41_EXPERTS;
+            for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) lfu_[l][e] = lfu_[l][e] * 0.25f + float(hc[e]);
+            if (n_res_[l] + n_warm_[l] == 0u) continue;
+            // Collect cold experts with >= 3 prompt hits (sorted desc) and unused Warm/Hot slots (sorted asc by count)
+            std::vector<std::pair<uint32_t, uint32_t>> colds, warms, hots;
+            for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+                const uint16_t sl = slots_[l][e];
+                if (sl & TT_DS41_SLOT_MISS) {
+                    if (hc[e] >= 3u) colds.emplace_back(hc[e], e);
+                } else if (sl & TT_DS41_SLOT_WARM) {
+                    warms.emplace_back(hc[e], e);
+                } else {
+                    hots.emplace_back(hc[e], e);
+                }
+            }
+            std::sort(colds.begin(), colds.end(), [](const auto &a, const auto &b) { return a.first > b.first; });
+            std::sort(warms.begin(), warms.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+            std::sort(hots.begin(), hots.end(), [](const auto &a, const auto &b) { return a.first < b.first; });
+            size_t wi = 0u, hi = 0u;
+            for (size_t ci = 0u; ci < colds.size() && ci < 8u; ++ci) {
+                const uint32_t cnt = colds[ci].first, e_in = colds[ci].second;
+                if (cnt >= 12u && hi < hots.size() && hots[hi].first == 0u) {
+                    cands.push_back({cnt, l, e_in, hots[hi++].second});
+                } else if (wi < warms.size() && cnt > warms[wi].first * 3u + 2u) {
+                    cands.push_back({cnt, l, e_in, warms[wi++].second});
+                }
+            }
+        }
+        std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.cnt > b.cnt; });
+        const size_t n_do = std::min<size_t>(cands.size(), size_t(max_swaps));
+        if (n_do == 0u) return;
+        double pack_ms = 0.0, dma_ms = 0.0;
+        for (size_t base = 0u; base < n_do; base += kSwapBatchMax) {
+            const size_t nb = std::min<size_t>(kSwapBatchMax, n_do - base);
+            std::vector<BgSwapItem> items;
+            items.reserve(nb);
+            for (size_t i = 0u; i < nb; ++i) {
+                const auto &c = cands[base + i];
+                if (!(slots_[c.l][c.e_in] & TT_DS41_SLOT_MISS) || (slots_[c.l][c.e_out] & TT_DS41_SLOT_MISS)) continue;
+                const auto &le = lane_[c.l];
+                const size_t r13 = ds41_ggml_row_bytes(le.g->type, D);
+                const size_t r2 = ds41_ggml_row_bytes(le.d->type, I);
+                const uint16_t entry = slots_[c.l][c.e_out];
+                const bool is_warm = (entry & TT_DS41_SLOT_WARM) != 0u;
+                items.push_back(BgSwapItem{
+                    c.l, c.e_in, c.e_out, uint32_t(entry & TT_DS41_SLOT_MASK),
+                    le.g->type, le.u->type, le.d->type,
+                    is_warm ? wgu_sb_[c.l] : sb_gu_, is_warm ? wdn_sb_[c.l] : sb_dn_,
+                    is_warm ? wgu_dram_[c.l] : gu_dram_[c.l], is_warm ? wdn_dram_[c.l] : dn_dram_[c.l],
+                    entry, is_warm,
+                    reinterpret_cast<const uint8_t *>(le.g->data) + size_t(c.e_in) * I * r13,
+                    reinterpret_cast<const uint8_t *>(le.u->data) + size_t(c.e_in) * I * r13,
+                    reinterpret_cast<const uint8_t *>(le.d->data) + size_t(c.e_in) * D * r2,
+                    r13, r2,
+                });
+            }
+            if (items.empty()) continue;
+            const auto t0 = std::chrono::steady_clock::now();
+            struct PwCtx {
+                const std::vector<BgSwapItem> *items;
+                const Ds41IqTables *tabs;
+                PinnedHostArena *arenas;
+            } ctx{&items, &iq_tables_, swap_arenas_.data()};
+            ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t nt, void *p) {
+                const auto &c = *static_cast<const PwCtx *>(p);
+                constexpr uint32_t kPerExp = 144u + 144u + 320u;
+                const uint32_t total = uint32_t(c.items->size()) * kPerExp;
+                const uint32_t s0 = (total * tid) / nt, s1 = (total * (tid + 1u)) / nt;
+                std::vector<uint8_t> scratch(16u * D);
+                std::vector<float> rows16;
+                const uint8_t *rptr[16];
+                for (uint32_t idx = s0; idx < s1; ++idx) {
+                    const uint32_t bi = idx / kPerExp, st = idx % kPerExp;
+                    const BgSwapItem &it = (*c.items)[bi];
+                    if (st < 288u) {
+                        const bool is_up = st >= 144u;
+                        const uint32_t ls = is_up ? (st - 144u) : st;
+                        const uint32_t chip = ls / 36u, t = (is_up ? 36u : 0u) + (ls % 36u), ch = t & 7u, sl = t / 8u;
+                        const uint8_t *src = is_up ? it.u_base : it.g_base;
+                        uint8_t *dst = c.arenas[chip].va + size_t(bi) * kSwapSlotBytes + size_t(ch * 9u + sl) * it.sb_g;
+                        if (it.is_warm) {
+                            for (uint32_t r = 0u; r < 16u; ++r) rptr[r] = src + (size_t(ls) * 16u + r) * it.r13;
+                            ds41siq::pack_strip(it.ty_g, rptr, D, dst, *c.tabs, scratch.data());
+                        } else {
+                            if (rows16.size() < 16u * D) rows16.resize(16u * D);
+                            const uint32_t ty = is_up ? it.ty_u : it.ty_g;
+                            for (uint32_t r = 0u; r < 16u; ++r)
+                                ds41_dequant(ty, src + (size_t(ls) * 16u + r) * it.r13, rows16.data() + r * D, D);
+                            pack_bfp4_strip(rows16.data(), D, dst);
+                        }
+                    } else {
+                        const uint32_t ls = st - 288u;
+                        const uint32_t chip = ls / 80u, ds = ls % 80u, ch = ds & 7u, sl = ds / 8u;
+                        uint8_t *dst = c.arenas[chip].va + size_t(bi) * kSwapSlotBytes + size_t(72u) * it.sb_g +
+                                       size_t(ch * 10u + sl) * it.sb_d;
+                        if (it.is_warm) {
+                            for (uint32_t r = 0u; r < 16u; ++r) rptr[r] = it.d_base + (size_t(ls) * 16u + r) * it.r2;
+                            ds41siq::pack_strip(it.ty_d, rptr, I, dst, *c.tabs, scratch.data());
+                        } else {
+                            if (rows16.size() < 16u * I) rows16.resize(16u * I);
+                            for (uint32_t r = 0u; r < 16u; ++r)
+                                ds41_dequant(it.ty_d, it.d_base + (size_t(ls) * 16u + r) * it.r2, rows16.data() + r * I, I);
+                            pack_bfp4_strip(rows16.data(), I, dst);
+                        }
+                    }
+                }
+            }, &ctx);
+            std::atomic_thread_fence(std::memory_order_release);
+            const auto t1 = std::chrono::steady_clock::now();
+            for (size_t c = 0u; c < NC; ++c) {
+                std::vector<Ds41WarmSwapOp> ops(items.size());
+                for (size_t bi = 0u; bi < items.size(); ++bi) {
+                    const uint64_t hiova = swap_arenas_[c].iova + uint64_t(bi) * kSwapSlotBytes;
+                    ops[bi] = Ds41WarmSwapOp{items[bi].gu_dram, items[bi].sb_g, items[bi].dn_dram, items[bi].sb_d,
+                                             items[bi].q, uint32_t(hiova), uint32_t(hiova >> 32), {}};
+                }
+                rt_.session().write_dram(c, 0u, swap_desc_dram_, ops.data(), ops.size() * sizeof(Ds41WarmSwapOp));
+            }
+            BmCmd cmd{};
+            cmd.seq = ++seq_;
+            cmd.op = TT_DS41_OP_WARM_SWAP;
+            cmd.arg0 = swap_desc_dram_;
+            cmd.arg1 = uint32_t(items.size());
+            std::vector<BmStatus> sts;
+            rt_.run_cmd(cmd, sts);
+            std::vector<uint8_t> touched(L, 0u);
+            for (const auto &it : items) {
+                slots_[it.l][it.e_out] = uint16_t(TT_DS41_SLOT_MISS);
+                slots_[it.l][it.e_in] = it.orig_entry;
+                touched[it.l] = 1u;
+            }
+            for (uint32_t l = 0u; l < L; ++l) {
+                if (!touched[l]) continue;
+                for (size_t c = 0u; c < NC; ++c) rt_.session().write_dram(c, 0u, slot_dram_[l], slots_[l].data(), TT_DS41_EXPERTS * 2u);
+            }
+            const auto t2 = std::chrono::steady_clock::now();
+            pack_ms += std::chrono::duration<double, std::milli>(t1 - t0).count();
+            dma_ms += std::chrono::duration<double, std::milli>(t2 - t1).count();
+            cold_dirty_ = true;
+        }
+        const double tot = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw0).count();
+        std::fprintf(stderr, "[ds41-pf-warm] %zu swaps in %.1f ms (pack %.1f, dma %.1f)\n", n_do, tot, pack_ms, dma_ms);
     }
 
     // The prefill buffers (D3-5b-6), sized for kPfChunk tokens, after the decode weights:
@@ -1511,7 +2117,7 @@ class Engine {
     struct PfBufs {
         uint32_t h = 0, pool = 0, xn = 0, xq = 0, woa_x = 0, wob_x = 0, engram_x[2] = {0, 0}, embed = 0, lat = 0;
         uint32_t pre = 0, par = 0, gate = 0, ixw = 0, picks = 0, dump = 0, desc = 0, xr = 0, yc = 0, sel = 0;
-        uint32_t rope_plain = 0, rope_yarn = 0;
+        uint32_t rope_plain = 0, rope_yarn = 0, hist = 0;
         bool ok = false;
     } pf_;
 
@@ -1540,6 +2146,7 @@ class Engine {
         pf_.ixw = rt_.alloc_dram_ch0(C * 128u);
         pf_.picks = rt_.alloc_dram_ch0(C * 128u);
         pf_.dump = rt_.alloc_dram_ch0(TT_DS41_LAYERS * TT_DS41_HC * D * 4u);
+        pf_.hist = rt_.alloc_dram_ch0(TT_DS41_LAYERS * TT_DS41_EXPERTS * 4u);
         pf_.desc = rt_.alloc_dram_ch0(256u);
         pf_.ok = true;
         std::fprintf(stderr, "[ds41] prefill buffers for %u tokens: DRAM %u MB a chip used\n", C, rt_.dram_used_mb());
@@ -1723,10 +2330,10 @@ class Engine {
             if (lane_y_.size() < size_t(T) * TT_DS41_DIM) lane_y_.resize(size_t(T) * TT_DS41_DIM);
             if (use_mbox) {
                 std::memcpy(pks, lane_mbox_.va + 64u, size_t(T) * 64u);
-                std::memcpy(lane_xb_.data(), lane_mbox_.va + 512u, kXActB);
+                std::memcpy(lane_xb_.data(), lane_mbox_.va + 1024u, kXActB);
             } else {
                 rt_.session().read_dram(0u, 0u, lane_rec_ + 64u, pks, size_t(T) * 64u);
-                rt_.session().read_dram(0u, 0u, lane_rec_ + 512u, lane_xb_.data(), kXActB);
+                rt_.session().read_dram(0u, 0u, lane_rec_ + 1024u, lane_xb_.data(), kXActB);
             }
             const float *xs[TT_DS41_MAX_VER];
             float *ys[TT_DS41_MAX_VER];
@@ -2524,11 +3131,15 @@ class Engine {
     std::vector<std::vector<uint16_t>> slots_;
     LaneTensors lane_[TT_DS41_LAYERS];
     uint32_t gu_dram_[TT_DS41_LAYERS] = {}, dn_dram_[TT_DS41_LAYERS] = {}, slot_dram_[TT_DS41_LAYERS] = {}, n_res_[TT_DS41_LAYERS] = {};
+    uint32_t wgu_dram_[TT_DS41_LAYERS] = {}, wdn_dram_[TT_DS41_LAYERS] = {}, wgu_sb_[TT_DS41_LAYERS] = {}, wdn_sb_[TT_DS41_LAYERS] = {};
+    uint32_t wgu_fmt_[TT_DS41_LAYERS] = {}, wdn_fmt_[TT_DS41_LAYERS] = {}, n_warm_[TT_DS41_LAYERS] = {};
+    std::vector<uint8_t> iq_raw_tab_;
+    Ds41IqTables iq_tables_{};
     uint32_t sb_gu_ = 0u, sb_dn_ = 0u;
     bool cold_gu_bfp4_[TT_DS41_LAYERS] = {}, cold_dn_bfp4_[TT_DS41_LAYERS] = {};
     float lfu_[TT_DS41_LAYERS][TT_DS41_EXPERTS] = {};
     uint64_t decode_steps_ = 0ull, adapt_swaps_done_ = 0ull;
-    double adapt_total_ms_ = 0.0;
+    double adapt_total_ms_ = 0.0, swap_pack_ms_ = 0.0, swap_dma_ms_ = 0.0, swap_slot_ms_ = 0.0;
     bool cold_dirty_ = false;
     std::vector<uint8_t> swap_bg_, swap_bd_;
     uint32_t ring_dram_[TT_DS41_LAYERS] = {}, ckv_dram_[TT_DS41_LAYERS] = {}, ik_dram_[TT_DS41_LAYERS] = {}, state_dram_[TT_DS41_LAYERS] = {};
@@ -2543,7 +3154,7 @@ class Engine {
     const GgufTensor *etab_[2] = {nullptr, nullptr};
     const uint8_t *etab_data_[2] = {nullptr, nullptr};
     uint32_t etab_type_[2] = {0u, 0u};
-    uint32_t gdesc_ = 0, embed_in_ = 0, engram_in_ = 0, rope_in_ = 0, lane_rec_ = 0, dump_dram_ = 0, step_tap_dram_ = 0;
+    uint32_t gdesc_ = 0, embed_in_ = 0, engram_in_ = 0, rope_in_ = 0, lane_rec_ = 0, swap_desc_dram_ = 0, dump_dram_ = 0, step_tap_dram_ = 0;
     uint32_t last_pf_tap_p0_ = 0, last_pf_tap_n_ = 0;
     float rope_fr_plain_[TT_DS41_ROPE_DIM / 2u] = {}, rope_fr_yarn_[TT_DS41_ROPE_DIM / 2u] = {};
     uint32_t seq_ = 0x00100000u, last_tag_ = 0u, lane_records_ = 0u, lane_experts_ = 0u;
@@ -2554,7 +3165,13 @@ class Engine {
     PinnedHostArena lane_mbox_{};
     std::vector<float> emb_buf_, lane_x_, lane_y_, ver_emb_buf_, ver_lane_tx_, dspark_emb_buf_, dspark_noise_emb_;
     std::vector<uint16_t> eng_buf_, lane_xb_, ver_eng_buf_;
-    std::vector<PinnedHostArena> arenas_, dspark_arenas_;
+    std::vector<PinnedHostArena> arenas_, dspark_arenas_, swap_arenas_;
+    std::mutex bg_mu_;
+    std::condition_variable bg_cv_;
+    std::thread swap_worker_;
+    std::atomic<int> bg_state_{BG_IDLE};
+    bool bg_stop_ = false;
+    std::vector<BgSwapItem> bg_items_;
     uint64_t cold_slot_stride_ = 0ull;
     std::vector<std::vector<ColdEnt>> layer_ents_;
     int32_t cand_src_ = -1;

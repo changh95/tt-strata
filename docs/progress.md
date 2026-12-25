@@ -1665,3 +1665,33 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
       device-only verify `99.0 -> 62.9 ms/win` (`51.0 ms` @ 4K), `m5_lane_wait` = `56.8-72.2 ms` (**53-55% of total** -> Phase S2 target).
     - Unmodified Strata 0.2.13 HTTP server `serve_gsm10`: **10 / 10 GSM8K PASS**, SSE + sampled PASS, `server_rc=0`, `chips_free_s=0.0 s`.
   - Evidence: `<data>/probes/p1/ql/s1a`, `<data>/probes/p1/ql/s1b`. Next: **Phase S2** (on-chip `1.95 bpw` IQ residency -> `86%` resident -> `0 ms` CPU wait) + **Phase S1.5** (SFPU `4b`/`M3`, zero-root-zeroing `a4`, active-only `a3b` -> `~20 ms` device-only).
+- **2026-12-25 — DeepSeek-V4.1-Flash-1214 Speed Overhaul Phase S2-Fast + S1.5 + S3 PASS (`qls2_s15`, `qls3_c2`, `qls3g`):**
+  - **Firmware & engine changes (`brisc_ds41_bm.bin` `160,480 B <= 162,816 B`, `brisc_ds41_bm_test.bin` `113,124 B`, 0 `fdiv/fsqrt`):**
+    - **Phase S2-Fast (`src/ds41_sfpu_iq.h`, `ds41_desc.h`, `ds41_engine.h`, `ds41_verify.h`, `ds41_moe.h`, `ds41_pf.h`)**:
+      zero-division, zero-straddle 32-lane Tensix SFPU `Fast-SIQ` compressed weight format (`IQ1_M` 2-bit `2.50 bpw` `cos_w=0.999999`,
+      `rel_y=0.0041`; `IQ2_XXS` 3-bit `3.25 bpw` `cos_w=0.999737`, `rel_y=0.0239`; `IQ2_XS` 3-bit `3.50 bpw` `cos_w=0.999736`,
+      `rel_y=0.0243` — 4x-20x more accurate than Hot BFP4), full-replay `IQ1_M` unpack (slots `0..5, 6..11, 12..15, 27..31`, HiFi2
+      `16..26` untouched), 2-tier on-device residency (`TT_DS41_SLOT_WARM = 0x4000`, `Ds41WarmDesc`) packing **`982` Hot BFP4 + `7,230`
+      Warm SFPU-IQ = `8,212 / 15,360` experts resident** (`53.5%` vs `38%`) within `30,884 MiB/chip`, 112-helper load-balanced `M5a`
+      Warm down + rotated `M3` Warm helper remainder.
+    - **Phase S1.5 + S3-B Tensix SFPU Vectorization & Zero-Split Attention (`ds41_verify.h`, `ds41_bm_fw.h`)**:
+      upgraded `TT_DS41_MAX_VER = 8u` (full `Row8` FPU, `+1024 B` batched CPU lane mailbox), 32-lane SFPU `mhc_post` + `mhc_pre`
+      (round 1 `pre@h`/`ss`/`sx` + round 2 `xn = x*rx*w -> BF16`), 32-lane SFPU `a2_root` (`q_norm` 20 blks + `kv_norm` 8 blks),
+      32-lane SFPU `4b` softmax + `4d` (`a5_merge` block sum + `* rden -> BF16`), zero-split `4p/4a/4b` (`Q` in dead `X_ACT` on single
+      pass, `kSubCap = 0x5C000`, 2-pass `VER_V_CACHE`/`VER_PV_OUT` up to `n_tot <= 1024`), 10x parallel `a3b` `kQs` pack, `T`-parallel
+      `M2` routing (`3.68 -> 0.90 ms`) + early `round_release` overlapping Root's PCIe mailbox handshake with `M3`.
+    - **Phase S3-C Fast Device-DMA Expert Swap + Prefill-Warmed Cache + Lossless Verbatim Suffix (`brisc_ds41_bm.cpp`, `ds41_pf.h`,
+      `ds41_engine.h`, `ds41_run.cpp`, `ds41_serve.h`)**: `TT_DS41_OP_WARM_SWAP` (`0x56`) 112-helper PCIe DMA swap from `32 MiB/chip`
+      pinned staging (**`0.51-0.58 ms/swap`**, 20x faster than BAR4 WC `write_dram`), zero-contention `13+1` async background packer
+      (`pack = 0.00 ms` critical-path stall), `[40][384]` prefill expert histogram (`pf_.hist`) warming prompt Cold experts into
+      Warm/Hot GDDR6 right after prefill (only when `adapt_every > 0`, keeping `adapt_every = 0` static bit-exact), and lossless
+      verbatim suffix lookup (`min_len = 6`, up to `T = 8`).
+  - **4-chip QuietBox 2 Silicon Gates (`qls3_c2` + `qls3g`, 1,350 MHz median all 4 chips, peak 62.1 C, 0/0/0 AER/IOMMU, 0 trips):**
+    - `ds41-bm-check --device --chips 4 --only sfpu_real`: **6 / 6 PASS** (`IQ1_M` 40L 20e `15.0 ms gu + 8.0 ms dn`, `IQ2_XXS` `13.0 + 7.0 ms`, `IQ2_XS` `13.3 + 7.1 ms`).
+    - `prompts-prof3` (`qls3_c2`, `--max-ctx 33792`, `dspark-MXFP4`, `conf=0.55`, `cum=0.25`, `adapt_every=12`, `adapt_swaps=2`):
+      - `refactor` (`386+256`): **`63.7 tok/s`** (`15.7 ms/tok`, `ver 73.4 ms/win`, `acc 87.1%`, `4.90 tok/rnd`, `draft 3.7 ms`, **1.95x** vs `qls1b` `32.6 tok/s`, **3.1x** vs `d16b`!).
+      - `ttft-1k` (`1011+256`): **`40.8 tok/s`** (`ver 59.4 ms/win`, device-only **`39.0-48.9 ms/win`**; **1.62x** vs `qls1b` `25.2 tok/s`).
+      - `ttft-4k` (`4091+256`): **`42.5 tok/s`** (`ver 69.3 ms/win`, device-only **`43.9-52.6 ms/win`**, `acc 76.6%`, `3.00 tok/rnd`; **1.61x** vs `qls1b` `26.4 tok/s`).
+      - Stage reductions vs `qls1b`: `m5_lane_wait` `72.2 -> 11.3-17.4 ms` (**4.1x-6.4x**), `mhc_a+f` `8.86 -> 5.11-6.34 ms`, `a2_root` `6.35 -> 2.32-3.20 ms`, `a5_merge` `3.32 -> 1.15-1.55 ms`, `m2_route` `3.68 -> 0.69-1.03 ms`, async LFU swaps **`0.58 ms/swap`** (`pack 0.00, dma 0.58, slot 0.00`).
+    - Unmodified Strata 0.2.13 HTTP server `serve_gsm10` (`qls3g`): **10 / 10 GSM8K PASS**, SSE streaming (`"56"`) + sampled (`"Hello!"`) PASS, **`35.4 tok/s` end-to-end avg** (`1,425 tok / 40.25 s`, peak `gsm8k-007` **`40.6 tok/s`**, **1.52x** vs `qls1b`'s `23.3 tok/s` E2E), `server_rc=0`, `chips_free_s=0.0 s`.
+  - Evidence: `<data>/probes/p1/ql/s2_s15`, `<data>/probes/p1/ql/s3_c2`, `<data>/probes/p1/ql/s3g`.

@@ -145,14 +145,25 @@ class Serve {
         const uint32_t eff_room = std::min(room, ctx_room);
         if (eng_.has_dspark() && !sampler_->needs_logits() && eff_room > 1u) {
             const uint32_t T_d = eng_.dspark_block();
-            uint32_t dtok[TT_DS41_DSPARK_MAX_T] = {};
-            float dconf[TT_DS41_DSPARK_MAX_T] = {};
-            eng_.dspark_draft(p0, uint32_t(tok), T_d, dtok, dconf);
+            const uint32_t max_ver_d = std::min<uint32_t>(TT_DS41_MAX_VER - 1u, eff_room - 1u);
+            uint32_t dtok[TT_DS41_MAX_VER] = {};
+            float dconf[TT_DS41_MAX_VER] = {};
             uint32_t keep_d = 0u;
-            float cum = 1.0f;
-            const uint32_t max_d = std::min<uint32_t>(T_d, eff_room - 1u);
-            while (keep_d < max_d && dconf[keep_d] >= dspark_conf_ && (cum *= dconf[keep_d]) >= dspark_cum_) {
-                ++keep_d;
+            const bool use_suffix = (std::getenv("TT_DS41_SUFFIX") == nullptr) || (std::atoi(std::getenv("TT_DS41_SUFFIX")) != 0);
+            if (use_suffix && max_ver_d >= 4u) {
+                const uint32_t ns = ds41_suffix_draft(hist_, tok, nullptr, 0u, dtok, max_ver_d, 6u);
+                if (ns >= 4u) keep_d = ns;
+            }
+            if (keep_d == 0u) {
+                eng_.dspark_draft(p0, uint32_t(tok), T_d, dtok, dconf);
+                float cum = 1.0f;
+                const uint32_t max_d = std::min<uint32_t>(T_d, max_ver_d);
+                while (keep_d < max_d && dconf[keep_d] >= dspark_conf_ && (cum *= dconf[keep_d]) >= dspark_cum_) {
+                    ++keep_d;
+                }
+                if (use_suffix && keep_d >= 4u && keep_d < max_ver_d) {
+                    keep_d += ds41_suffix_draft(hist_, tok, dtok, keep_d, dtok + keep_d, max_ver_d - keep_d, 6u);
+                }
             }
             if (keep_d > 0u) {
                 const uint32_t T_v = keep_d + 1u;

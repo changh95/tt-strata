@@ -40,6 +40,8 @@
 #include "requant.h"
 
 #include "ds41_iqdec.h"
+#include "ds41_sfpu_iq.h"
+#include "ds41_lane.h"
 
 namespace ds41bm_host {
 const uint8_t brisc_ds41_bm_test_program[] = {
@@ -2519,6 +2521,302 @@ bool check_head(q38bm_rt::Qwen38BmRuntime &rt) {
     return ok;
 }
 
+// Phase S2-0b: 32-lane Blackhole SFPU unpack microbenchmark (2-bit, 3-bit, base-6 3-in-8b IQ2_*, base-3 5-in-8b IQ1_M) -> BF16 strip + FPU!
+bool check_sfpuiq(q38bm_rt::Qwen38BmRuntime &rt) {
+    const size_t nc = rt.num_chips();
+    constexpr uint32_t kRows = 5u, kMaxK = 5120u;
+    Lcg rng;
+    std::vector<uint16_t> x_rm(kRows * kMaxK);
+    for (size_t i = 0; i < x_rm.size(); ++i) x_rm[i] = q38_f32_to_bf16(rng.next_f32());
+    std::vector<uint16_t> x_tiled((kMaxK / 16u) * 8u * 16u, 0u);
+    for (uint32_t kt = 0u; kt < kMaxK / 16u; ++kt)
+        for (uint32_t r = 0u; r < kRows; ++r)
+            for (uint32_t d = 0u; d < 16u; ++d)
+                x_tiled[(kt * 8u + r) * 16u + d] = x_rm[r * kMaxK + kt * 16u + d];
+    const uint32_t x_dram = rt.alloc_dram_ch0(uint32_t(x_tiled.size() * 2u));
+    for (size_t c = 0; c < nc; ++c) rt.session().write_dram(c, 0u, x_dram, x_tiled.data(), x_tiled.size() * 2u);
+
+    struct Case { const char *name; uint32_t mode, cols, n_strips; };
+    const Case cases[] = {
+        {"SFPU 2-bit  K=5120 (gu 20e)", 0u, 5120u, 1440u},
+        {"SFPU base-3 K=5120 (gu 20e)", 3u, 5120u, 1440u},
+        {"SFPU base-6 K=5120 (gu 20e)", 2u, 5120u, 1440u},
+        {"SFPU 3-bit  K=5120 (gu 20e)", 1u, 5120u, 1440u},
+        {"SFPU 2-bit  K=2304 (dn 20e)", 0u, 2304u, 1600u},
+        {"SFPU base-3 K=2304 (dn 20e)", 3u, 2304u, 1600u},
+        {"SFPU base-6 K=2304 (dn 20e)", 2u, 2304u, 1600u},
+    };
+    bool ok = true;
+    for (const auto &tc : cases) {
+        const uint32_t n_tiles = tc.cols / 16u;
+        const uint32_t k_vecs = (tc.mode == 0u) ? 16u : (tc.mode == 1u ? 8u : (tc.mode == 2u ? 12u : 20u));
+        const uint32_t n_half_vecs = n_tiles * 4u;
+        const uint32_t n_chunks = (n_half_vecs + k_vecs - 1u) / k_vecs;
+        const uint32_t strip_in_bytes = n_chunks * 768u;
+        const uint32_t out_bf16_bytes = n_tiles * 512u;
+        const uint32_t per_ch = (tc.n_strips + 7u) / 8u;
+
+        // Build strip0 compressed input (3 blocks = 768 B per chunk: codes[64], scale[64], offset[64]) + exact BF16 output
+        std::vector<uint8_t> strip0(strip_in_bytes, 0u);
+        std::vector<uint16_t> want_bf16(out_bf16_bytes / 2u, 0u);
+        uint32_t hv_done = 0u;
+        for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+            const uint32_t rem = n_half_vecs - hv_done;
+            const uint32_t nv = (rem < k_vecs) ? rem : k_vecs;
+            auto *codes = reinterpret_cast<uint32_t *>(strip0.data() + size_t(ch) * 768u);
+            auto *scale = reinterpret_cast<float *>(strip0.data() + size_t(ch) * 768u + 256u);
+            auto *off   = reinterpret_cast<float *>(strip0.data() + size_t(ch) * 768u + 512u);
+            for (uint32_t idx = 0u; idx < 64u; ++idx) {
+                scale[idx] = 0.05f + 0.01f * float(idx & 7u);
+                off[idx] = -0.15f + 0.005f * float(idx & 3u);
+                uint32_t cw = 0u;
+                uint32_t digits[20] = {};
+                if (tc.mode == 0u) {
+                    for (uint32_t v = 0u; v < 16u; ++v) { digits[v] = rng.next_u32() % 3u; cw |= (digits[v] << (v * 2u)); }
+                } else if (tc.mode == 1u) {
+                    for (uint32_t v = 0u; v < 8u; ++v) { digits[v] = rng.next_u32() % 6u; cw |= (digits[v] << (v * 3u)); }
+                } else if (tc.mode == 2u) {
+                    for (uint32_t by = 0u; by < 4u; ++by) {
+                        uint32_t d0 = rng.next_u32() % 6u, d1 = rng.next_u32() % 6u, d2 = rng.next_u32() % 6u;
+                        digits[by * 3u + 0u] = d0; digits[by * 3u + 1u] = d1; digits[by * 3u + 2u] = d2;
+                        cw |= ((d0 + 6u * (d1 + 6u * d2)) << (by * 8u));
+                    }
+                } else {
+                    for (uint32_t by = 0u; by < 4u; ++by) {
+                        uint32_t bv = 0u, mul = 1u;
+                        for (uint32_t dg = 0u; dg < 5u; ++dg) {
+                            uint32_t dd = rng.next_u32() % 3u;
+                            digits[by * 5u + dg] = dd;
+                            bv += dd * mul; mul *= 3u;
+                        }
+                        cw |= (bv << (by * 8u));
+                    }
+                }
+                codes[idx] = cw;
+                for (uint32_t v = 0u; v < nv; ++v) {
+                    const float val = float(digits[v]) * scale[idx] + off[idx];
+                    want_bf16[size_t(hv_done + v) * 64u + idx] = q38_f32_to_bf16(val);
+                }
+            }
+            hv_done += nv;
+        }
+        std::vector<uint8_t> ch_buf(size_t(per_ch) * strip_in_bytes);
+        for (uint32_t i = 0u; i < per_ch; ++i) std::memcpy(ch_buf.data() + size_t(i) * strip_in_bytes, strip0.data(), strip_in_bytes);
+        const uint32_t dram = rt.alloc_dram_all_ch(per_ch * strip_in_bytes);
+        for (size_t c = 0; c < nc; ++c)
+            for (uint32_t ch = 0u; ch < 8u; ++ch)
+                rt.session().write_dram(c, ch, dram, ch_buf.data(), ch_buf.size());
+
+        double us[2] = {};
+        uint32_t max_ulp = 0u, mismatch = 0u;
+        for (uint32_t fm = 0u; fm < 2u; ++fm) {
+            BmCmd cmd{};
+            cmd.op = TT_DS41_OP_SFPU_IQ_TEST;
+            cmd.rows = kRows;
+            cmd.arg0 = dram;
+            cmd.arg1 = tc.mode;
+            cmd.arg2 = tc.cols;
+            cmd.arg3 = tc.n_strips;
+            cmd.arg4 = fm;
+            cmd.layer_end = x_dram;
+            std::vector<BmStatus> sts;
+            rt.run_cmd(cmd, sts);
+            uint32_t mc = 0u;
+            for (const auto &s : sts) mc = std::max(mc, s.total_cycles);
+            us[fm] = double(mc) / 1350.0;
+            if (fm == 0u) {
+                std::vector<uint16_t> got_bf16(out_bf16_bytes / 2u);
+                rt.session().read_root_l1(0u, TT_BM_L1_SUB_BUF_ADDR, got_bf16.data(), out_bf16_bytes);
+                uint32_t printed = 0u;
+                for (size_t i = 0; i < got_bf16.size(); ++i) {
+                    const float a = q38_bf16_to_f32(got_bf16[i]), b = q38_bf16_to_f32(want_bf16[i]);
+                    if (std::fabs(a - b) > 1e-2f) {
+                        if (printed < 12u) {
+                            std::printf("    mis[%zu blk=%zu idx=%zu] got=%04x(%.4f) want=%04x(%.4f)\n",
+                                        i, i / 64u, i % 64u, got_bf16[i], a, want_bf16[i], b);
+                            ++printed;
+                        }
+                        ++mismatch;
+                    }
+                    if (std::fabs(a) > 1e-5f || std::fabs(b) > 1e-5f) {
+                        const uint32_t d = (got_bf16[i] > want_bf16[i]) ? (got_bf16[i] - want_bf16[i]) : (want_bf16[i] - got_bf16[i]);
+                        if (d > max_ulp) max_ulp = d;
+                    }
+                }
+                if (mismatch > 0u) {
+                    std::printf("    first 8 got vs want: ");
+                    for (uint32_t j = 0u; j < 8u; ++j)
+                        std::printf("(%04x/%04x %.3f/%.3f) ", got_bf16[j], want_bf16[j], q38_bf16_to_f32(got_bf16[j]), q38_bf16_to_f32(want_bf16[j]));
+                    std::printf("\n");
+                }
+            }
+        }
+        const bool pass = (mismatch == 0u && max_ulp <= 1u);
+        ok &= pass;
+        std::printf("  [ds41-sfpuiq %-27s] %s  mismatch=%u max_ulp=%u  unpack=%.1fus (40L=%.1fms)  unpack+BF16FPU(T5)=%.1fus (40L=%.1fms)\n",
+                    tc.name, pass ? "PASS" : "FAIL", mismatch, max_ulp, us[0], us[0] * 40.0 / 1000.0, us[1], us[1] * 40.0 / 1000.0);
+    }
+    return ok;
+}
+
+// Phase S2-1: Real DeepSeek-V4.1-Flash-1214 GGUF IQ1_M / IQ2_XXS / IQ2_XS -> SFPU-IQ (2.10 / 2.93 / 3.17 bpw)
+// end-to-end silicon accuracy (cos vs exact GGUF FP32 weights + T=5 FPU matmul rel_L2) & 40-layer throughput gate!
+bool check_sfpu_real(q38bm_rt::Qwen38BmRuntime &rt) {
+    const size_t nc = rt.num_chips();
+    std::vector<uint8_t> raw_tab(23680u, 0u);
+    ds41_iq_tables_blob(raw_tab.data());
+    const Ds41IqTables raw_t{
+        reinterpret_cast<const uint32_t *>(raw_tab.data()),
+        reinterpret_cast<const uint32_t *>(raw_tab.data() + 2048u),
+        reinterpret_cast<const uint32_t *>(raw_tab.data() + 6144u),
+        raw_tab.data() + 23552u,
+        reinterpret_cast<const uint32_t *>(raw_tab.data() + 22528u),
+    };
+    constexpr uint32_t kRows = 5u, kMaxK = 5120u;
+    Lcg rng;
+    std::vector<uint16_t> x_rm(kRows * kMaxK);
+    for (size_t i = 0; i < x_rm.size(); ++i) x_rm[i] = q38_f32_to_bf16(rng.next_f32());
+    std::vector<uint16_t> x_tiled((kMaxK / 16u) * 8u * 16u, 0u);
+    for (uint32_t kt = 0u; kt < kMaxK / 16u; ++kt)
+        for (uint32_t r = 0u; r < kRows; ++r)
+            for (uint32_t d = 0u; d < 16u; ++d)
+                x_tiled[(kt * 8u + r) * 16u + d] = x_rm[r * kMaxK + kt * 16u + d];
+    const uint32_t x_dram = rt.alloc_dram_ch0(uint32_t(x_tiled.size() * 2u));
+    for (size_t c = 0; c < nc; ++c) rt.session().write_dram(c, 0u, x_dram, x_tiled.data(), x_tiled.size() * 2u);
+
+    struct Case { const char *name; const char *path; uint32_t fmt, blk_b, cols, n_strips; };
+    const char *kDir = "/home/ttuser/experiments/strata/strata-data/ref/ds/iqdec-inputs";
+    const Case cases[] = {
+        {"IQ1_M   K=5120 (gu 20e)", "blocks-IQ1_M.bin",   TT_DS41_SIQ_IQ1_M,   56u, 5120u, 1440u},
+        {"IQ2_XXS K=5120 (gu 20e)", "blocks-IQ2_XXS.bin", TT_DS41_SIQ_IQ2_XXS, 66u, 5120u, 1440u},
+        {"IQ2_XS  K=5120 (gu 20e)", "blocks-IQ2_XS.bin",  TT_DS41_SIQ_IQ2_XS,  74u, 5120u, 1440u},
+        {"IQ1_M   K=2304 (dn 20e)", "blocks-IQ1_M.bin",   TT_DS41_SIQ_IQ1_M,   56u, 2304u, 1600u},
+        {"IQ2_XXS K=2304 (dn 20e)", "blocks-IQ2_XXS.bin", TT_DS41_SIQ_IQ2_XXS, 66u, 2304u, 1600u},
+        {"IQ2_XS  K=2304 (dn 20e)", "blocks-IQ2_XS.bin",  TT_DS41_SIQ_IQ2_XS,  74u, 2304u, 1600u},
+    };
+    bool ok = true;
+    for (const auto &tc : cases) {
+        const uint32_t n_sb = tc.cols / 256u;
+        const uint32_t row_bytes = n_sb * tc.blk_b;
+        std::vector<uint8_t> raw_rows(size_t(16u) * row_bytes);
+        const std::string fp = std::string(kDir) + "/" + tc.path;
+        FILE *f = std::fopen(fp.c_str(), "rb");
+        if (!f || std::fread(raw_rows.data(), 1u, raw_rows.size(), f) != raw_rows.size()) {
+            if (f) std::fclose(f);
+            std::printf("  [ds41-sfpu-real %s] FAIL: could not read %s\n", tc.name, fp.c_str());
+            return false;
+        }
+        std::fclose(f);
+        const uint8_t *rptr[16];
+        for (uint32_t n = 0u; n < 16u; ++n) rptr[n] = raw_rows.data() + size_t(n) * row_bytes;
+
+        const uint32_t siq_sb = ds41_siq_strip_bytes(tc.fmt, tc.cols);
+        std::vector<uint8_t> strip0(siq_sb, 0u);
+        ds41siq::pack_strip(tc.fmt, rptr, tc.cols, strip0.data(), raw_t);
+
+        // Exact FP32 reference weights from GGUF blocks + exact double matmul reference (T=5)
+        std::vector<float> exact_w(16u * tc.cols);
+        for (uint32_t n = 0u; n < 16u; ++n) {
+            for (uint32_t sb = 0u; sb < n_sb; ++sb) {
+                const uint8_t *bp = rptr[n] + size_t(sb) * tc.blk_b;
+                float *yp = exact_w.data() + size_t(n) * tc.cols + size_t(sb) * 256u;
+                if (tc.fmt == TT_DS41_SIQ_IQ1_M) ds41_iq1_m_to_f32(bp, yp, raw_t);
+                else if (tc.fmt == TT_DS41_SIQ_IQ2_XXS) ds41_iq2_xxs_to_f32(bp, yp, raw_t);
+                else ds41_iq2_xs_to_f32(bp, yp, raw_t);
+            }
+        }
+        std::vector<double> ref_y(kRows * 16u, 0.0);
+        for (uint32_t r = 0u; r < kRows; ++r)
+            for (uint32_t n = 0u; n < 16u; ++n) {
+                double acc = 0.0;
+                for (uint32_t k = 0u; k < tc.cols; ++k)
+                    acc += double(q38_bf16_to_f32(x_rm[r * kMaxK + k])) * double(exact_w[size_t(n) * tc.cols + k]);
+                ref_y[r * 16u + n] = acc;
+            }
+
+        const uint32_t per_ch = (tc.n_strips + 7u) / 8u;
+        std::vector<uint8_t> ch_buf(size_t(per_ch) * siq_sb);
+        for (uint32_t i = 0u; i < per_ch; ++i) std::memcpy(ch_buf.data() + size_t(i) * siq_sb, strip0.data(), siq_sb);
+        const uint32_t dram = rt.alloc_dram_all_ch(per_ch * siq_sb);
+        for (size_t c = 0; c < nc; ++c)
+            for (uint32_t ch = 0u; ch < 8u; ++ch)
+                rt.session().write_dram(c, ch, dram, ch_buf.data(), ch_buf.size());
+
+        const uint32_t out_bf16_bytes = (tc.cols / 16u) * 512u;
+        double us[2] = {};
+        double cos_w = 0.0, rel_w = 0.0, rel_y = 0.0;
+        for (uint32_t fm = 0u; fm < 2u; ++fm) {
+            BmCmd cmd{};
+            cmd.op = TT_DS41_OP_SFPU_IQ_TEST;
+            cmd.rows = kRows;
+            cmd.arg0 = dram;
+            cmd.arg1 = tc.fmt;
+            cmd.arg2 = tc.cols;
+            cmd.arg3 = tc.n_strips;
+            cmd.arg4 = 2u | fm; // bit 1 = real SFPU-IQ, bit 0 = do_fpu
+            cmd.layer_end = x_dram;
+            std::vector<BmStatus> sts;
+            rt.run_cmd(cmd, sts);
+            uint32_t mc = 0u;
+            for (const auto &s : sts) mc = std::max(mc, s.total_cycles);
+            us[fm] = double(mc) / 1350.0;
+            if (fm == 0u) {
+                std::vector<uint16_t> got_bf16(out_bf16_bytes / 2u);
+                rt.session().read_root_l1(0u, TT_BM_L1_SUB_BUF_ADDR, got_bf16.data(), out_bf16_bytes);
+                double dot = 0.0, n0 = 0.0, n1 = 0.0, d2 = 0.0;
+                for (uint32_t kt = 0u; kt < tc.cols / 16u; ++kt) {
+                    const uint16_t *tile = got_bf16.data() + size_t(kt) * 256u;
+                    for (uint32_t i = 0u; i < 16u; ++i) {
+                        for (uint32_t n = 0u; n < 16u; ++n) {
+                            const double a = double(exact_w[size_t(n) * tc.cols + kt * 16u + i]);
+                            const double b = double(q38_bf16_to_f32(tile[i * 16u + n]));
+                            dot += a * b; n0 += a * a; n1 += b * b; d2 += (a - b) * (a - b);
+                        }
+                    }
+                }
+                cos_w = dot / std::sqrt(std::max(n0 * n1, 1e-30));
+                rel_w = std::sqrt(d2 / std::max(n0, 1e-30));
+                if (cos_w < 0.999) {
+                    uint32_t bad = 0u, first_k = 0xFFFFFFFFu;
+                    uint32_t bad_by_mod16[16] = {};
+                    for (uint32_t kt = 0u; kt < tc.cols / 16u; ++kt) {
+                        const uint16_t *tile = got_bf16.data() + size_t(kt) * 256u;
+                        for (uint32_t i = 0u; i < 16u; ++i) {
+                            for (uint32_t n = 0u; n < 16u; ++n) {
+                                const double a = double(exact_w[size_t(n) * tc.cols + kt * 16u + i]);
+                                const double b = double(q38_bf16_to_f32(tile[i * 16u + n]));
+                                if (std::fabs(a - b) > 0.005) {
+                                    ++bad;
+                                    ++bad_by_mod16[(kt * 16u + i) & 15u];
+                                    if (first_k == 0xFFFFFFFFu) {
+                                        first_k = kt * 16u + i;
+                                        std::printf("    FIRST BAD: k=%u (blk=%u sb=%u) n=%u got=%.5f want=%.5f\n",
+                                                    first_k, first_k / 4u, first_k / 256u, n, b, a);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    std::printf("    bad=%u/%u  by k%%16:", bad, 16u * tc.cols);
+                    for (uint32_t j = 0u; j < 16u; ++j) std::printf(" %u", bad_by_mod16[j]);
+                    std::printf("\n");
+                }
+            } else {
+                std::vector<float> got_y(kRows * 16u);
+                rt.session().read_root_l1(0u, TT_BM_L1_SUB_BUF_ADDR + 0x30000u, got_y.data(), kRows * 64u);
+                rel_y = rel_l2(ref_y, got_y);
+            }
+        }
+        const double bpw = double(siq_sb) * 8.0 / double(16u * tc.cols);
+        const bool pass = (cos_w >= 0.9997) && (rel_y < 0.035);
+        ok &= pass;
+        std::printf("  [ds41-sfpu-real %-23s] %s  bpw=%.2f (%5uB)  cos_w=%.6f rel_w=%.4f rel_y=%.4f  unpack=%.1fus (40L=%.1fms)  +FPU(T5)=%.1fus (40L=%.1fms)\n",
+                    tc.name, pass ? "PASS" : "FAIL", bpw, siq_sb, cos_w, rel_w, rel_y,
+                    us[0], us[0] * 40.0 / 1000.0, us[1], us[1] * 40.0 / 1000.0);
+    }
+    return ok;
+}
+
 } // namespace
 
 bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t num_chips, const char *only) {
@@ -2567,6 +2865,12 @@ bool run_ds41_bm_check(TtFirmwareBackend backend, const char *sim_path, size_t n
     }
     if (filt == "ilp") {                                                  // D5-0: a measurement, only when asked
         ok &= check_ilp(rt);
+    }
+    if (filt == "sfpuiq") {                                               // Phase S2-0b: 32-lane SFPU unpack + BF16 FPU bench
+        ok &= check_sfpuiq(rt);
+    }
+    if (filt == "sfpu_real") {                                            // Phase S2-1: real 1214 GGUF IQ1_M/IQ2_XXS/IQ2_XS SFPU-IQ gate
+        ok &= check_sfpu_real(rt);
     }
     std::printf("ds41-bm-check (%zu chip, %s): %s\n", num_chips, is_sil ? "silicon" : "sim", ok ? "PASS" : "FAIL");
     return ok;

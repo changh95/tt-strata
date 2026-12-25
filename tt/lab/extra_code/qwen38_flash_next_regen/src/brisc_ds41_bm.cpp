@@ -13,6 +13,7 @@
 #include "qwen38_switch_fw.h"
 #pragma GCC diagnostic pop
 #include "ds41_bm_fw.h"
+#include "ds41_sfpu_iq.h"
 #include "ds41_mhc_math.h"
 #include "ds41_attn_math.h"
 #include "ds41_moe_math.h"
@@ -91,6 +92,361 @@ using namespace q38bm;
 #endif
 #include "ds41_iqdec.h"
 #include "ds41_pf.h"
+
+#if defined(TT_DS41_TEST)
+// Phase S2-0b: 32-lane Blackhole SFPU unpack microbenchmark (2-bit, base-3 5-in-8b IQ1_M, base-6 3-in-8b IQ2_*, 3-bit) -> BF16 strip!
+// Hardware layout verified on BH silicon:
+//   - UNPACK0 (FP32) + SFPLOAD(mod0=3, FP32) preserves all 32 raw bits in LReg!
+//   - 1 block = 64 words (256 B) = 4 Dst rows = 2 SFPU 32-lane vectors (half 0 at dst_row+0: 4x8 cols 0..7; half 1 at dst_row+2: cols 8..15).
+//   - Input per super-chunk = 3 blocks (768 B): [codes 256B (2 SFPU vecs)][scale 256B][offset 256B] -> unpacks 2 * k_vecs SFPU vectors!
+//     mode 0: 2-bit  (16 vecs/half -> 32 vecs = 4 tiles = 2,048 B BF16 per 768 B; 80 chunks/K=5120)
+//     mode 1: 3-bit  ( 8 vecs/half -> 16 vecs = 2 tiles = 1,024 B BF16 per 768 B; 160 chunks/K=5120)
+//     mode 2: base-6 (12 vecs/half -> 24 vecs = 3 tiles = 1,536 B BF16 per 768 B; 107 chunks/K=5120)
+//     mode 3: base-3 (20 vecs/half -> 40 vecs = 5 tiles = 2,560 B BF16 per 768 B; 64 chunks/K=5120)
+//   - v2: 2-bank Dst double-buffering (Bank 0 out=Dst[0..79] in=Dst[160..171], Bank 1 out=Dst[80..159] in=Dst[176..187]),
+//     L11/L12/L14 constants, 7-8 insn REPLAY with SFPSTORE+INCRWC inside replay (0 BRISC inner-loop overhead!), -O2!
+[[gnu::noinline, gnu::optimize("O2")]] static void run_ds41_sfpu_iq_test(const BmCmd &cmd, volatile BmStatus &st) {
+    const uint32_t dram = cmd.arg0, mode = cmd.arg1, cols = cmd.arg2, n_strips = cmd.arg3, flags = cmd.arg4;
+    const bool do_fpu = (flags & 1u) != 0u;
+    const bool real_siq = (flags & 2u) != 0u;
+    const uint32_t rows = cmd.rows ? cmd.rows : 5u;
+    const uint32_t n_tiles = cols / 16u;
+    const uint32_t out_bf16_bytes = n_tiles * 512u;
+
+    if (real_siq) {
+        const uint32_t strip_in_bytes = ds41_siq_strip_bytes(mode, cols);
+        if (do_fpu) {
+            ds41_root_load_mcast(cmd.layer_end, TT_BM_L1_X_ACT_ADDR, n_tiles * 256u);
+        }
+        ++g_round;
+        if (!g_cfg.is_lead) {
+            round_contribute(0u, 0u, 0u, g_cfg.helper_idx, g_round);
+            wait_round(g_round);
+        } else if (g_cfg.core_idx == 0u) {
+            round_barrier_all(g_cfg.num_helpers, g_round);
+        } else {
+            wait_round(g_round);
+        }
+        const uint32_t t0 = wall_clock_lo();
+        ++g_round;
+        const uint32_t seq = g_round;
+        if (!g_cfg.is_lead) {
+            const uint32_t h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
+            const uint32_t count = (n_strips > h) ? ((n_strips - 1u - h) / nh + 1u) : 0u;
+            const uint32_t in_slot[2] = {TT_DS41_L1_W_STAGE_ADDR + TT_DS41_W_SLOT_STRIDE,
+                                         TT_DS41_L1_W_STAGE_ADDR + TT_DS41_W_SLOT_STRIDE + 0x14000u};
+            const uint32_t bf16_out = TT_DS41_L1_W_STAGE_ADDR;
+            if (count > 0u) {
+                for (uint32_t i = 0u; i < 2u && i < count; ++i) {
+                    const uint32_t s = h + i * nh;
+                    noc_read_async(g_cfg.dram_coord[s & 7u], dram + (s >> 3) * strip_in_bytes, in_slot[i & 1u], strip_in_bytes,
+                                   i & 1u);
+                }
+                ds41_siq_prepare(mode, do_fpu);
+                if (!do_fpu) {
+                    sfpu_setup_f32(true);
+                }
+                for (uint32_t i = 0u; i < count; ++i) {
+                    const uint32_t slot = i & 1u;
+                    noc_wait_id(NOC0_BASE, slot);
+                    if (do_fpu) {
+                        sfpu_setup_f32(true);
+                    }
+                    ds41_siq_unpack_strip(mode, in_slot[slot], bf16_out, cols);
+                    if (i + 2u < count) {
+                        const uint32_t ns = h + (i + 2u) * nh;
+                        noc_read_async(g_cfg.dram_coord[ns & 7u], dram + (ns >> 3) * strip_in_bytes, in_slot[slot],
+                                       strip_in_bytes, slot);
+                    }
+                    if (do_fpu) {
+                        mvmul_setup(TT_Q38_WFMT_BF16, n_tiles, TT_BM_L1_X_ACT_ADDR, true, false);
+                        mvmul_strip_hifi2(bf16_out, TT_DS41_L1_GEN_SCRATCH_ADDR, n_tiles, TT_Q38_WFMT_BF16, false);
+                    }
+                    if (h == 0u && i == 0u) {
+                        if (do_fpu) {
+                            noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + 0x30000u, TT_DS41_L1_GEN_SCRATCH_ADDR,
+                                            rows * 64u, ID_SYNC);
+                        }
+                        noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR, bf16_out, out_bf16_bytes, ID_SYNC);
+                        noc_wait_id(NOC0_BASE, ID_SYNC);
+                    }
+                }
+                ds41_siq_finish();
+            }
+            round_contribute(0u, 0u, 0u, h, seq);
+            wait_round(seq);
+        } else if (g_cfg.core_idx == 0u) {
+            round_barrier_all(g_cfg.num_helpers, seq);
+            st.total_cycles = wall_clock_lo() - t0;
+        } else {
+            wait_round(seq);
+        }
+        return;
+    }
+
+    const uint32_t k_vecs = (mode == 0u) ? 16u : (mode == 1u ? 8u : (mode == 2u ? 12u : 20u));
+    const uint32_t n_half_vecs = n_tiles * 4u;                            // pairs of (half 0, half 1) SFPU vectors
+    const uint32_t n_chunks = (n_half_vecs + k_vecs - 1u) / k_vecs;
+    const uint32_t strip_in_bytes = n_chunks * 768u;
+
+    if (do_fpu) {
+        ds41_root_load_mcast(cmd.layer_end, TT_BM_L1_X_ACT_ADDR, n_tiles * 256u);
+    }
+    ++g_round;
+    if (!g_cfg.is_lead) {
+        round_contribute(0u, 0u, 0u, g_cfg.helper_idx, g_round);
+        wait_round(g_round);
+    } else if (g_cfg.core_idx == 0u) {
+        round_barrier_all(g_cfg.num_helpers, g_round);
+    } else {
+        wait_round(g_round);
+    }
+
+    const uint32_t t0 = wall_clock_lo();
+    ++g_round;
+    const uint32_t seq = g_round;
+    if (!g_cfg.is_lead) {
+        const uint32_t h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
+        const uint32_t count = (n_strips > h) ? ((n_strips - 1u - h) / nh + 1u) : 0u;
+        const bool can_db = (strip_in_bytes <= 0x14000u);
+        const uint32_t in_slot[2] = {TT_DS41_L1_W_STAGE_ADDR + TT_DS41_W_SLOT_STRIDE,
+                                     TT_DS41_L1_W_STAGE_ADDR + TT_DS41_W_SLOT_STRIDE + (can_db ? 0x14000u : 0u)};
+        const uint32_t bf16_out = TT_DS41_L1_W_STAGE_ADDR;
+        if (count > 0u) {
+            const uint32_t n_pre = can_db ? ((count < 2u) ? count : 2u) : 1u;
+            for (uint32_t i = 0u; i < n_pre; ++i) {
+                const uint32_t s = h + i * nh;
+                noc_read_async(g_cfg.dram_coord[s & 7u], dram + (s >> 3) * strip_in_bytes, in_slot[i & 1u], strip_in_bytes, i & 1u);
+            }
+            // Record 2 bank-specific SFPU replay macros ONCE per command in slots 0..7 (Bank 0, out=Dst[0..79]) and
+            // slots 8..15 (Bank 1, out=Dst[80..159]), keeping slots 16..26 (BF16 HiFi2 mvmul) untouched!
+            if (do_fpu && g_mvmul_cfg.replay_dirty) {
+                record_mvmul_replays();
+            }
+            if (mode == 0u || mode == 1u) {
+                const uint32_t mask = (mode == 0u) ? 3u : 7u;
+                const int32_t sh = (mode == 0u) ? -2 : -3;
+                tensix_instruction(TT_OP_SFPLOADI(6u, 2u, mask));
+                for (uint32_t b = 0u; b < 2u; ++b) {
+                    const uint32_t ob = b * 80u;
+                    tensix_instruction(TT_OP_REPLAY(b * 8u, 8u, 0u, 1u));
+                    TTI_SFPMOV(0u, 0u, 1u, 0u);
+                    TTI_SFPAND(0u, 6u, 1u, 1u);
+                    tensix_instruction(TT_OP_SFPSHFT(sh & 0xFFFu, 0u, 0u, 1u));
+                    TTI_SFPCAST(1u, 1u, 0u);
+                    TTI_SFPNOP;
+                    TTI_SFPMAD(1u, 4u, 5u, 1u, 0u);
+                    tensix_instruction(TT_OP_SFPSTORE(1u, 3u, 0u, ob));
+                    TTI_INCRWC(0u, 4u, 0u, 0u);
+                }
+            } else {
+                const bool b6 = (mode == 2u);
+                // L6 = 0xFF, L7 = 1/6 or 1/3, L11 = -2.5/6 or -1/3, L12 = kMagic (12582912.0f), L14 = -6.0f or -3.0f
+                TTI_SFPLOADI(6u, 2u, 255u);
+                tensix_instruction(TT_OP_SFPLOADI(7u, 8u, b6 ? 0x3E2Au : 0x3EAAu));
+                TTI_SFPLOADI(7u, 10u, 0xAAABu);
+                tensix_instruction(TT_OP_SFPLOADI(0u, 0u, b6 ? 0xBED5u : 0xBEABu));
+                TTI_SFPCONFIG(0u, 11u, 0u);
+                TTI_SFPLOADI(0u, 0u, 0x4B40u);
+                TTI_SFPCONFIG(0u, 12u, 0u);
+                tensix_instruction(TT_OP_SFPLOADI(0u, 0u, b6 ? 0xC0C0u : 0xC040u));
+                TTI_SFPCONFIG(0u, 14u, 0u);
+                for (uint32_t b = 0u; b < 2u; ++b) {
+                    const uint32_t ob = b * 80u;
+                    tensix_instruction(TT_OP_REPLAY(b * 8u, 8u, 0u, 1u));
+                    TTI_SFPMAD(2u, 7u, 11u, 1u, 0u);                      // L1 = xf/B - bias
+                    TTI_SFPADD(10u, 1u, 12u, 1u, 0u);                     // L1 = round_rne(q) + kMagic
+                    TTI_SFPADD(10u, 1u, 12u, 1u, 2u);                     // L1 = q
+                    TTI_SFPMAD(1u, 14u, 2u, 3u, 0u);                      // L3 = xf - B*q = r
+                    TTI_SFPMOV(0u, 1u, 2u, 0u);                           // L2 = q
+                    TTI_SFPMAD(3u, 4u, 5u, 3u, 0u);                       // L3 = r * scale + offset
+                    tensix_instruction(TT_OP_SFPSTORE(3u, 3u, 0u, ob));   // Dst[RWC + ob] = L3
+                    TTI_INCRWC(0u, 4u, 0u, 0u);                           // RWC += 4
+                }
+            }
+            if (!do_fpu) {
+                sfpu_setup_f32(true);
+            }
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t slot = can_db ? (i & 1u) : 0u;
+                noc_wait_id(NOC0_BASE, slot);
+                if (do_fpu) {
+                    sfpu_setup_f32(true);
+                }
+                // Streaming PACR: set L1Base::Pack ONCE per strip! Intermediate chunks use AddrMod1 (last=0) so CH1_Y
+                // auto-advances across the whole strip with ZERO STALL_CFG/THCON or set_base_pipelined per chunk!
+                set_base_pipelined(L1Base::Pack, bf16_out);
+                TTI_NOP; TTI_NOP; TTI_NOP;
+                TTI_SETADC(4u, 1u, 1u, 0u);
+                auto pack_bank = [&](uint32_t out_base, uint32_t blks, bool is_first, bool is_last) {
+                    if (!is_first) {
+                        TTI_STALLWAIT(STALL_THCON, WAIT_PACK);
+                    }
+                    tensix_instruction(TT_OP_SETADC(4u, 0u, 1u, out_base));
+                    TTI_STALLWAIT(STALL_PACK, WAIT_SFPU);
+                    const uint32_t n_cont = is_last ? (blks - 1u) : blks;
+                    for (uint32_t b = 0u; b < n_cont; ++b) {
+                        TTI_PACR(0u, 0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
+                    }
+                    if (is_last) {
+                        TTI_PACR(0u, 0u, 0u, 2u, 0u, 0u, 0xFu, 0u, 0u, 0u, 0u, 1u);
+                    }
+                };
+                uint32_t hv_done = 0u;
+                uint32_t cur_in = in_slot[slot];
+                // Prefetch chunk 0 into Bank 0 input Dst[160..171]
+                sfpu_unpack_f32_pipelined(cur_in, 3u, 160u, false);
+                for (uint32_t ch = 0u; ch < n_chunks; ++ch) {
+                    const uint32_t p = ch & 1u;
+                    const uint32_t ib = p ? 176u : 160u;
+                    const uint32_t ob = p ? 80u : 0u;
+                    const uint32_t rp = p * 8u;
+                    const uint32_t rem = n_half_vecs - hv_done;
+                    const uint32_t nv = (rem < k_vecs) ? rem : k_vecs;
+                    TTI_STALLWAIT(STALL_SFPU, WAIT_UNPACK0);
+                    if (ch >= 1u) {
+                        TTI_STALLWAIT(STALL_UNPACK, WAIT_SFPU);
+                    }
+                    if (ch + 1u < n_chunks) {
+                        sfpu_unpack_f32_pipelined(cur_in + 768u, 3u, (1u - p) ? 176u : 160u, true);
+                    }
+                    if (ch >= 2u) {
+                        TTI_STALLWAIT(STALL_SFPU, WAIT_PACK);
+                    }
+                    if (mode == 0u || mode == 1u) {
+                        for (uint32_t half = 0u; half < 2u; ++half) {
+                            TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 4u);
+                            if (half) TTI_INCRWC(0u, 2u, 0u, 0u);
+                            tensix_instruction(TT_OP_SFPLOAD(0u, 3u, 0u, ib));
+                            tensix_instruction(TT_OP_SFPLOAD(4u, 3u, 0u, ib + 4u));
+                            tensix_instruction(TT_OP_SFPLOAD(5u, 3u, 0u, ib + 8u));
+                            for (uint32_t lv = 0u; lv < nv; ++lv) {
+                                tensix_instruction(TT_OP_REPLAY(rp, 8u, 0u, 0u));
+                            }
+                        }
+                    } else if (mode == 2u) {
+                        for (uint32_t half = 0u; half < 2u; ++half) {
+                            TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 4u);
+                            if (half) TTI_INCRWC(0u, 2u, 0u, 0u);
+                            tensix_instruction(TT_OP_SFPLOAD(0u, 3u, 0u, ib));
+                            tensix_instruction(TT_OP_SFPLOAD(4u, 3u, 0u, ib + 4u));
+                            tensix_instruction(TT_OP_SFPLOAD(5u, 3u, 0u, ib + 8u));
+                            if (nv == 12u) {
+                                for (uint32_t by = 0u; by < 4u; ++by) {
+                                    TTI_SFPMOV(0u, 0u, 2u, 0u);
+                                    TTI_SFPAND(0u, 6u, 2u, 1u);
+                                    TTI_SFPSHFT((-8) & 0xFFFu, 0u, 0u, 1u);
+                                    TTI_SFPCAST(2u, 2u, 0u);
+                                    TTI_SFPNOP;
+                                    tensix_instruction(TT_OP_REPLAY(rp, 8u, 0u, 0u));
+                                    tensix_instruction(TT_OP_REPLAY(rp, 8u, 0u, 0u));
+                                    TTI_SFPMAD(2u, 4u, 5u, 3u, 0u);
+                                    tensix_instruction(TT_OP_SFPSTORE(3u, 3u, 0u, ob));
+                                    TTI_INCRWC(0u, 4u, 0u, 0u);
+                                }
+                            } else {
+                                uint32_t v = 0u;
+                                for (uint32_t by = 0u; by < 4u && v < nv; ++by) {
+                                    TTI_SFPMOV(0u, 0u, 2u, 0u);
+                                    TTI_SFPAND(0u, 6u, 2u, 1u);
+                                    TTI_SFPSHFT((-8) & 0xFFFu, 0u, 0u, 1u);
+                                    TTI_SFPCAST(2u, 2u, 0u);
+                                    TTI_SFPNOP;
+                                    for (uint32_t dg = 0u; dg < 3u && v < nv; ++dg, ++v) {
+                                        if (dg < 2u) {
+                                            tensix_instruction(TT_OP_REPLAY(rp, 8u, 0u, 0u));
+                                        } else {
+                                            TTI_SFPMAD(2u, 4u, 5u, 3u, 0u);
+                                            tensix_instruction(TT_OP_SFPSTORE(3u, 3u, 0u, ob));
+                                            TTI_INCRWC(0u, 4u, 0u, 0u);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        for (uint32_t half = 0u; half < 2u; ++half) {
+                            TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 4u);
+                            if (half) TTI_INCRWC(0u, 2u, 0u, 0u);
+                            tensix_instruction(TT_OP_SFPLOAD(0u, 3u, 0u, ib));
+                            tensix_instruction(TT_OP_SFPLOAD(4u, 3u, 0u, ib + 4u));
+                            tensix_instruction(TT_OP_SFPLOAD(5u, 3u, 0u, ib + 8u));
+                            if (nv == 20u) {
+                                for (uint32_t by = 0u; by < 4u; ++by) {
+                                    TTI_SFPMOV(0u, 0u, 2u, 0u);
+                                    TTI_SFPAND(0u, 6u, 2u, 1u);
+                                    TTI_SFPSHFT((-8) & 0xFFFu, 0u, 0u, 1u);
+                                    TTI_SFPCAST(2u, 2u, 0u);
+                                    TTI_SFPNOP;
+                                    tensix_instruction(TT_OP_REPLAY(rp, 8u, 0u, 0u));
+                                    tensix_instruction(TT_OP_REPLAY(rp, 8u, 0u, 0u));
+                                    tensix_instruction(TT_OP_REPLAY(rp, 8u, 0u, 0u));
+                                    tensix_instruction(TT_OP_REPLAY(rp, 8u, 0u, 0u));
+                                    TTI_SFPMAD(2u, 4u, 5u, 3u, 0u);
+                                    tensix_instruction(TT_OP_SFPSTORE(3u, 3u, 0u, ob));
+                                    TTI_INCRWC(0u, 4u, 0u, 0u);
+                                }
+                            } else {
+                                uint32_t v = 0u;
+                                for (uint32_t by = 0u; by < 4u && v < nv; ++by) {
+                                    TTI_SFPMOV(0u, 0u, 2u, 0u);
+                                    TTI_SFPAND(0u, 6u, 2u, 1u);
+                                    TTI_SFPSHFT((-8) & 0xFFFu, 0u, 0u, 1u);
+                                    TTI_SFPCAST(2u, 2u, 0u);
+                                    TTI_SFPNOP;
+                                    for (uint32_t dg = 0u; dg < 5u && v < nv; ++dg, ++v) {
+                                        if (dg < 4u) {
+                                            tensix_instruction(TT_OP_REPLAY(rp, 8u, 0u, 0u));
+                                        } else {
+                                            TTI_SFPMAD(2u, 4u, 5u, 3u, 0u);
+                                            tensix_instruction(TT_OP_SFPSTORE(3u, 3u, 0u, ob));
+                                            TTI_INCRWC(0u, 4u, 0u, 0u);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    TTI_SETRWC(0u, 0u, 0u, 0u, 0u, 4u);
+                    pack_bank(ob, nv, ch == 0u, ch + 1u == n_chunks);
+                    cur_in += 768u;
+                    hv_done += nv;
+                }
+                wait_tensix(WAIT_UNPACK0 | WAIT_PACK);
+                const uint32_t next_i = i + (can_db ? 2u : 1u);
+                if (next_i < count) {
+                    const uint32_t ns = h + next_i * nh;
+                    noc_read_async(g_cfg.dram_coord[ns & 7u], dram + (ns >> 3) * strip_in_bytes, in_slot[slot], strip_in_bytes, slot);
+                }
+                if (do_fpu) {
+                    mvmul_setup(TT_Q38_WFMT_BF16, n_tiles, TT_BM_L1_X_ACT_ADDR, true, false);
+                    mvmul_strip_hifi2(bf16_out, TT_DS41_L1_GEN_SCRATCH_ADDR, n_tiles, TT_Q38_WFMT_BF16, false);
+                }
+                if (h == 0u && i == 0u) {
+                    if (do_fpu) {
+                        noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR + 0x30000u, TT_DS41_L1_GEN_SCRATCH_ADDR, rows * 64u,
+                                        ID_SYNC);
+                    }
+                    noc_write_async(g_cfg.root_noc0, TT_BM_L1_SUB_BUF_ADDR, bf16_out, out_bf16_bytes, ID_SYNC);
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                }
+            }
+            // Restore L14 = ln(2) and mark mvmul replay dirty (we used slots 0..15)
+            TTI_SFPLOADI(0u, 8u, 0x3F31u);
+            TTI_SFPLOADI(0u, 10u, 0x7218u);
+            TTI_SFPCONFIG(0u, 14u, 0u);
+            g_mvmul_cfg.replay_dirty = true;
+        }
+        round_contribute(0u, 0u, 0u, h, seq);
+        wait_round(seq);
+    } else if (g_cfg.core_idx == 0u) {
+        round_barrier_all(g_cfg.num_helpers, seq);
+        st.total_cycles = wall_clock_lo() - t0;
+    } else {
+        wait_round(seq);
+    }
+}
+#endif
 
 #if defined(TT_DS41_TEST)
 // D3-5b-1: ds41_pf_mm on a test matrix: arg0 W's DRAM base, arg1 K, arg2 strips, arg3 format, arg4 strip bytes in DRAM, layer_start
@@ -489,6 +845,78 @@ template <uint32_t C> [[gnu::noinline]] static void ds41_ilp_dot(const float *a,
 }
 #endif
 
+#if !defined(TT_DS41_TEST)
+// Phase S3: 112-helper PCIe DMA expert swap (0.16 ms/expert vs 11 ms BAR4 WC write_dram!).
+[[gnu::noinline, gnu::optimize("Os")]] static void ds41_warm_swap(const BmCmd &cmd, volatile BmStatus &st) {
+    const bool helper = !g_cfg.is_lead;
+    const bool root = g_cfg.core_idx == 0u;
+    const uint32_t n_ops = cmd.arg1;
+    if (n_ops == 0u || n_ops > 16u) return;
+    const uint32_t t0 = wall_clock_lo();
+    ++g_round;
+    if (root) {
+        noc_read_async(g_cfg.dram_coord[0], cmd.arg0, TT_BM_L1_SUB_BUF_ADDR, n_ops * sizeof(Ds41WarmSwapOp), ID_SYNC);
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        mcast_all_src_dst(TT_BM_L1_SUB_BUF_ADDR, TT_BM_L1_SUB_BUF_ADDR, n_ops * sizeof(Ds41WarmSwapOp));
+        round_release(g_round);
+    } else {
+        wait_round(g_round);
+    }
+    ++g_round;
+    const uint32_t seq = g_round;
+    if (helper) {
+        const auto *ops = (const Ds41WarmSwapOp *)TT_BM_L1_SUB_BUF_ADDR;
+        const uint32_t h = g_cfg.helper_idx, nh = g_cfg.num_helpers;
+        const uint32_t total = n_ops * 152u;
+        const uint32_t cnt = (total > h) ? ((total - 1u - h) / nh + 1u) : 0u;
+        auto task_params = [&](uint32_t task, uint64_t &src_iova, uint32_t &dst_ch, uint32_t &dst_addr, uint32_t &bytes) {
+            const uint32_t k = task / 152u, s = task % 152u;
+            const Ds41WarmSwapOp &op = ops[k];
+            const uint64_t hbase = (uint64_t(op.host_hi) << 32) | op.host_lo;
+            if (s < 72u) {
+                const uint32_t ch = s & 7u, sl = s >> 3;
+                src_iova = hbase + uint64_t(ch * 9u + sl) * op.gu_sb;
+                dst_ch = ch;
+                dst_addr = op.gu_dram + (op.q * 9u + sl) * op.gu_sb;
+                bytes = op.gu_sb;
+            } else {
+                const uint32_t ds = s - 72u, ch = ds & 7u, sl = ds >> 3;
+                src_iova = hbase + 72ull * op.gu_sb + uint64_t(ch * 10u + sl) * op.dn_sb;
+                dst_ch = ch;
+                dst_addr = op.dn_dram + (op.q * 10u + sl) * op.dn_sb;
+                bytes = op.dn_sb;
+            }
+        };
+        for (uint32_t i = 0u; i < 2u && i < cnt; ++i) {
+            uint64_t si; uint32_t ch, da, nb;
+            task_params(h + i * nh, si, ch, da, nb);
+            noc_read_pcie_async(si, TT_DS41_L1_W_STAGE_ADDR + (i & 1u) * TT_DS41_W_SLOT_STRIDE, nb, i & 1u);
+        }
+        for (uint32_t i = 0u; i < cnt; ++i) {
+            const uint32_t slot = i & 1u;
+            noc_wait_id(NOC0_BASE, slot);
+            uint64_t si; uint32_t ch, da, nb;
+            task_params(h + i * nh, si, ch, da, nb);
+            noc_write_async(g_cfg.dram_coord[ch], da, TT_DS41_L1_W_STAGE_ADDR + slot * TT_DS41_W_SLOT_STRIDE, nb, ID_SYNC);
+            if (i + 2u < cnt) {
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+                uint64_t nsi; uint32_t nch, nda, nnb;
+                task_params(h + (i + 2u) * nh, nsi, nch, nda, nnb);
+                noc_read_pcie_async(nsi, TT_DS41_L1_W_STAGE_ADDR + slot * TT_DS41_W_SLOT_STRIDE, nnb, slot);
+            }
+        }
+        noc_wait_id(NOC0_BASE, ID_SYNC);
+        round_contribute(0u, 0u, 0u, h, seq);
+        wait_round(seq);
+    } else if (root) {
+        round_barrier_all(g_cfg.num_helpers, seq);
+        st.total_cycles = wall_clock_lo() - t0;
+    } else {
+        wait_round(seq);
+    }
+}
+#endif
+
 [[gnu::optimize("Os")]] static void ds41_dispatch_cmd(const BmCmd &cmd, volatile BmStatus &st) {
     g_bm_hifi2 = false;
     g_trace_on = (cmd.flags & TT_BM_FLAG_TRACE) != 0u;
@@ -530,6 +958,8 @@ template <uint32_t C> [[gnu::noinline]] static void ds41_ilp_dot(const float *a,
         ds41_dspark_seed(cmd, st);
     } else if (cmd.op == TT_DS41_OP_DSPARK_DRAFT) {
         ds41_dspark_draft(cmd, st);
+    } else if (cmd.op == TT_DS41_OP_WARM_SWAP) {
+        ds41_warm_swap(cmd, st);
     }
 #endif
 #if defined(TT_DS41_TEST)
@@ -568,6 +998,9 @@ template <uint32_t C> [[gnu::noinline]] static void ds41_ilp_dot(const float *a,
     }
     else if (cmd.op == TT_DS41_OP_ILP_TEST) {
         run_ds41_ilp_test(cmd, st);
+    }
+    else if (cmd.op == TT_DS41_OP_SFPU_IQ_TEST) {
+        run_ds41_sfpu_iq_test(cmd, st);
     }
 #endif
     ds41_prof_end();

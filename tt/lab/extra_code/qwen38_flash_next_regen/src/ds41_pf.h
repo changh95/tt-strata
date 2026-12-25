@@ -1474,7 +1474,7 @@ struct Ds41PfMoe {
     uint32_t yc_dram;                  // each cold pick's down output: (t, q) on channel t & 7 at + ((t >> 3) * 6 + q) * 5 KB, [80][16] F32
     uint32_t cold_stream;              // Phase 2B: != 0: ping-pong 2-slot layer-streaming handshake via PF_COLD_RDY / PF_COLD_DONE
     uint32_t cold_tag_base;            // (cmd.seq & 0xFFFFFF) << 8 for PF_COLD_RDY / PF_COLD_DONE
-    uint32_t pad[1];
+    uint32_t hist_dram;                // Phase S3-C: != 0: [40][384] u32 all-expert prompt routing histogram (ch 0)
 };
 static_assert(sizeof(Ds41PfMoe) == 64u);
 
@@ -1544,12 +1544,21 @@ static_assert(TT_DS41_L1_PF_YCB_ADDR >= TT_DS41_L1_PF_MOUT_ADDR + 128u && TT_DS4
 static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
     uint32_t *cnt = (uint32_t *)TT_DS41_L1_PF_CCNT_ADDR, *first = cnt + TT_DS41_EXPERTS;
     uint32_t *ent = (uint32_t *)TT_DS41_L1_PF_CENT_ADDR;
+    const bool do_hist = (g_cfg.chip_idx == 0u && g_cfg.helper_idx == 0u && p.hist_dram != 0u);
+    uint32_t *all_cnt = (uint32_t *)TT_DS41_L1_PF_CTAB_ADDR;
     for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
         cnt[e] = 0u;
+        if (do_hist) all_cnt[e] = 0u;
     }
     const auto *pkb = (const Ds41MoePicks *)TT_DS41_L1_PF_CPKB_ADDR;
     for (uint32_t pass = 0u; pass < 2u; ++pass) {                        // 0: counts, 1: placement (first[] as cursors)
         if (pass == 1u) {
+            if (do_hist) {
+                FENCE_L1();
+                noc_write_async(g_cfg.dram_coord[0], p.hist_dram + p.layer * TT_DS41_EXPERTS * 4u, TT_DS41_L1_PF_CTAB_ADDR,
+                                TT_DS41_EXPERTS * 4u, ID_SYNC);
+                noc_wait_id(NOC0_BASE, ID_SYNC);
+            }
             uint32_t acc = 0u;
             for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
                 first[e] = acc;
@@ -1562,8 +1571,9 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
             noc_wait_id(NOC0_BASE, ID_SYNC);
             for (uint32_t i = 0u; i < gn; ++i) {
                 for (uint32_t q = 0u; q < TT_DS41_TOP_K; ++q) {
-                    if (pkb[i].slots[q] & TT_DS41_SLOT_MISS) {
-                        const uint32_t e = pkb[i].ids[q];
+                    const uint32_t e = pkb[i].ids[q];
+                    if (pass == 0u && do_hist) ++all_cnt[e];
+                    if (pkb[i].slots[q] & (TT_DS41_SLOT_MISS | TT_DS41_SLOT_WARM)) {
                         if (pass == 0u) {
                             ++cnt[e];
                         } else {
@@ -1848,7 +1858,7 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
                 pk.n_miss = 0u;
                 for (uint32_t j = 0u; j < TT_DS41_TOP_K; ++j) {
                     pk.slots[j] = tab[pk.ids[j]];
-                    pk.n_miss += (pk.slots[j] & TT_DS41_SLOT_MISS) ? 1u : 0u;
+                    pk.n_miss += (pk.slots[j] & (TT_DS41_SLOT_MISS | TT_DS41_SLOT_WARM)) ? 1u : 0u;
                 }
                 for (uint32_t j = 0u; j < 13u; ++j) {
                     pk.pad[j] = 0u;
@@ -1856,7 +1866,7 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
                 noc_write_async(g_cfg.dram_coord[0], p.pick_dram + t * 128u, TT_DS41_L1_PF_MPK_ADDR, 128u, ID_SYNC);
                 for (uint32_t q = 0u; q < TT_DS41_MOE_GROUPS; ++q) {
                     const bool shared = q == TT_DS41_TOP_K;
-                    const bool miss = !shared && (pk.slots[q] & TT_DS41_SLOT_MISS);
+                    const bool miss = !shared && (pk.slots[q] & (TT_DS41_SLOT_MISS | TT_DS41_SLOT_WARM));
                     if (!shared && !miss) {
                         const uint32_t slot = pk.slots[q];
                         ds41_pf_mv_row(kShGu, [&](uint32_t ti, uint32_t &ch, uint32_t &a) {
@@ -1953,7 +1963,7 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
                 const float *ycb = (const float *)TT_DS41_L1_PF_YCB_ADDR;      // [6][80][16]: the cold picks' down outputs
                 if (cold && pk.n_miss != 0u) {
                     for (uint32_t q = 0u; q < TT_DS41_TOP_K; ++q) {
-                        if (pk.slots[q] & TT_DS41_SLOT_MISS) {
+                        if (pk.slots[q] & (TT_DS41_SLOT_MISS | TT_DS41_SLOT_WARM)) {
                             noc_read_async(g_cfg.dram_coord[t & 7u], p.yc_dram + ((t >> 3) * 6u + q) * 5120u, TT_DS41_L1_PF_YCB_ADDR + q * 5120u, 5120u,
                                            ID_SYNC);
                         }
@@ -1967,7 +1977,7 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
                     }
                     for (uint32_t q = 0u; q < TT_DS41_MOE_GROUPS; ++q) {
                         const bool shared = q == TT_DS41_TOP_K;
-                        if (!shared && (pk.slots[q] & TT_DS41_SLOT_MISS)) {
+                        if (!shared && (pk.slots[q] & (TT_DS41_SLOT_MISS | TT_DS41_SLOT_WARM))) {
                             continue;
                         }
                         const uint32_t xa = TT_DS41_L1_PF_MROW_ADDR + q * TT_DS41_MOE_INTER * 2u;
@@ -1984,7 +1994,7 @@ static uint32_t ds41_pf_cold_list(const Ds41PfMoe &p) {
                     }
                     if (cold && pk.n_miss != 0u) {
                         for (uint32_t q = 0u; q < TT_DS41_TOP_K; ++q) {
-                            if (pk.slots[q] & TT_DS41_SLOT_MISS) {
+                            if (pk.slots[q] & (TT_DS41_SLOT_MISS | TT_DS41_SLOT_WARM)) {
                                 for (uint32_t l = 0u; l < 16u; ++l) {
                                     acc[l] = acc[l] + ycb[(q * kDn + s) * 16u + l];
                                 }
@@ -2137,7 +2147,8 @@ struct Ds41PfFwd {
     uint32_t arena_slot_lo, arena_slot_hi;     // Phase 2B: != 0: 2-slot ping-pong stride per chip (layer l reads slot l & 1)
     uint32_t cold_tag_base;                    // Phase 2B: (cmd.seq & 0xFFFFFF) << 8 for PF_COLD_RDY / PF_COLD_DONE
     uint32_t tap_dram, tap_t0, tap_n;          // Wave 2-2: != 0: hc_mean entering layers 37..39 for tokens [tap_t0, tap_t0+tap_n)
-    uint32_t pad[23];
+    uint32_t hist_dram;                        // Phase S3-C: != 0: [40][384] u32 all-expert prompt histogram (ch 0)
+    uint32_t pad[22];
 };
 static_assert(sizeof(Ds41PfFwd) == 256u);
 
@@ -2312,7 +2323,7 @@ static_assert(sizeof(Ds41PfFwd) == 256u);
             ds41_pf_moe(md, (const float *)TT_DS41_L1_ATT_MISC_ADDR + TT_DS41_MOE_MISC_BIAS,
                         Ds41PfMoe{f.n, f.xn_dram, f.r_dram, f.h_ag_dram, f.moe_y_dram, f.pick_dram, l, uint32_t(layer_arena),
                                   uint32_t(layer_arena >> 32), f.cold_tab_dram, f.iq_tab_dram, f.xr_dram, f.yc_dram,
-                                  slot_stride != 0ull ? 1u : 0u, f.cold_tag_base, {0u}});
+                                  slot_stride != 0ull ? 1u : 0u, f.cold_tag_base, f.hist_dram});
         }
         ds41_pf_mark(0xF1007u | (l << 4));
         ds41_pf_mhc_post(mh);

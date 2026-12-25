@@ -101,7 +101,7 @@ struct Ds41MvTask {
     b[NOC_RET_ADDR_MID >> 2] = 0u;
 }
 
-static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lane_rec = 0u, uint32_t lane_tag = 0u,
+[[gnu::noinline, gnu::optimize("Os")]] static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lane_rec = 0u, uint32_t lane_tag = 0u,
                            uint32_t layer = 0u, uint64_t lane_host = 0ull) {
     const bool helper = !g_cfg.is_lead;
     const bool root = g_cfg.core_idx == 0u;
@@ -202,10 +202,9 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
     }
     const auto &pk = *(const Ds41MoePicks *)TT_DS41_L1_MOE_PICKS_ADDR;
 
-    // M3 (D5-2): task (group p, t < 36) = gate strip t and up strip t + 36 of a resident pick (both through ds41_mv_list), or of the
-    //     shared expert (p = 6: M1's outputs in the root's SUB_BUF); the helper applies the clamped SwiGLU (x the pick's weight) and
-    //     writes the 16 BF16 into this chip's h row at the root (a MISS's row was zeroed in M2). The tasks of the groups that run,
-    //     dealt over the helpers in order. The same values as the root's SwiGLU over the gathered strips (D3-3e) gave.
+    const Ds41WarmDesc wd = *(const Ds41WarmDesc *)((const uint32_t *)TT_DS41_L1_ATT_MISC_ADDR + TT_DS41_MOE_MISC_WARM);
+
+    // M3 (D5-2 + Phase S2): task (group p, t < 36) = gate/up strips of Hot BFP4, Warm SFPU-IQ, or Shared expert -> h_ag
     ++g_round;
     seq = g_round;
     if (helper) {
@@ -220,9 +219,10 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
                 if (tp[i] == TT_DS41_TOP_K) {
                     continue;
                 }
+                const uint32_t sl = pk.slots[tp[i]] & TT_DS41_SLOT_MASK;
                 for (uint32_t u = 0u; u < 2u; ++u) {
                     const uint32_t sx = tt[i] + u * kHalf;
-                    st[nr] = Ds41MvTask{sx & 7u, m.gu_dram + (pk.slots[tp[i]] * 9u + (sx >> 3)) * m.gu_sb, m.gu_sb, TT_Q38_WFMT_BFP4,
+                    st[nr] = Ds41MvTask{sx & 7u, m.gu_dram + (sl * 9u + (sx >> 3)) * m.gu_sb, m.gu_sb, TT_Q38_WFMT_BFP4,
                                         TT_BM_L1_X_ACT_ADDR, TT_DS41_L1_GEN_SCRATCH_ADDR + nr * 64u};
                     ++nr;
                 }
@@ -260,8 +260,13 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
             noc_wait_id(NOC0_BASE, ID_SYNC);                              // the h pieces sent before their buffers are reused
             nt = 0u;
         };
+        bool has_warm = false;
         for (uint32_t p = 0u; p < TT_DS41_MOE_GROUPS; ++p) {
             if (p != TT_DS41_TOP_K && (pk.slots[p] & TT_DS41_SLOT_MISS)) {
+                continue;
+            }
+            if (p != TT_DS41_TOP_K && (pk.slots[p] & TT_DS41_SLOT_WARM)) {
+                has_warm = true;
                 continue;
             }
             for (uint32_t t = 0u; t < kHalf; ++t, ++k) {
@@ -277,6 +282,54 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
         }
         if (nt != 0u) {
             flush();
+        }
+        if (has_warm) {
+            const uint32_t k_tiles = TT_DS41_DIM / 16u;
+            const uint32_t in_b = TT_DS41_L1_W_STAGE_ADDR + TT_DS41_W_SLOT_STRIDE;
+            const uint32_t bf16_out = TT_DS41_L1_W_STAGE_ADDR;
+            bool prepped = false;
+            for (uint32_t p = 0u; p < TT_DS41_TOP_K; ++p) {
+                if (!(pk.slots[p] & TT_DS41_SLOT_WARM)) {
+                    continue;
+                }
+                const uint32_t wsl = pk.slots[p] & TT_DS41_SLOT_MASK;
+                for (uint32_t t = 0u; t < kHalf; ++t, ++k) {
+                    if (k % g_cfg.num_helpers != g_cfg.helper_idx) {
+                        continue;
+                    }
+                    if (!prepped) {
+                        wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+                        ds41_siq_prepare(wd.gu_fmt, false);
+                        prepped = true;
+                    }
+                    const uint32_t sx0 = t, sx1 = t + kHalf;
+                    noc_read_async(g_cfg.dram_coord[sx0 & 7u], wd.wgu_dram + (wsl * 9u + (sx0 >> 3)) * wd.wgu_sb, in_b, wd.wgu_sb, 0u);
+                    noc_read_async(g_cfg.dram_coord[sx1 & 7u], wd.wgu_dram + (wsl * 9u + (sx1 >> 3)) * wd.wgu_sb, in_b + wd.wgu_sb,
+                                   wd.wgu_sb, 0u);
+                    noc_wait_id(NOC0_BASE, 0u);
+                    sfpu_setup_f32(true);
+                    ds41_siq_unpack_strip(wd.gu_fmt, in_b, bf16_out, TT_DS41_DIM);
+                    mvmul_setup(TT_Q38_WFMT_BF16, k_tiles, TT_BM_L1_X_ACT_ADDR, true, true);
+                    mvmul_strip_hifi2(bf16_out, TT_DS41_L1_GEN_SCRATCH_ADDR, k_tiles, TT_Q38_WFMT_BF16, true);
+                    sfpu_setup_f32(true);
+                    ds41_siq_unpack_strip(wd.gu_fmt, in_b + wd.wgu_sb, bf16_out, TT_DS41_DIM);
+                    mvmul_setup(TT_Q38_WFMT_BF16, k_tiles, TT_BM_L1_X_ACT_ADDR, true, true);
+                    mvmul_strip_hifi2(bf16_out, TT_DS41_L1_GEN_SCRATCH_ADDR + 64u, k_tiles, TT_Q38_WFMT_BF16, true);
+                    const float *g = (const float *)TT_DS41_L1_GEN_SCRATCH_ADDR;
+                    const float *u = (const float *)(TT_DS41_L1_GEN_SCRATCH_ADDR + 64u);
+                    uint16_t *hb = (uint16_t *)(TT_DS41_L1_GEN_SCRATCH_ADDR + 128u);
+                    for (uint32_t l = 0u; l < 16u; ++l) {
+                        hb[l] = q38_f32_to_bf16(ds41_swiglu(g[l], u[l], m.lim) * pk.wts[p]);
+                    }
+                    FENCE_L1();
+                    noc_write_async(g_cfg.root_noc0, TT_DS41_L1_MOE_H_AG_ADDR + c * 8192u + (p * TT_DS41_INTER_CHIP + t * 16u) * 2u,
+                                    TT_DS41_L1_GEN_SCRATCH_ADDR + 128u, 32u, ID_SYNC);
+                    noc_wait_id(NOC0_BASE, ID_SYNC);
+                }
+            }
+            if (prepped) {
+                ds41_siq_finish();
+            }
         }
         noc_wait_id(NOC0_BASE, ID_SYNC);
         round_contribute(0u, 0u, 0u, g_cfg.helper_idx, seq);
@@ -328,19 +381,25 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
                 }
             }
             FENCE_L1();
-            // D5-2: the groups' down strips s through ds41_mv_list (double-buffered), then summed in FP32 in the same order as before
+            // D5-2 + Phase S2: Hot BFP4 + Shared BFP8 through ds41_mv_list, then Warm SFPU-IQ picks
             uint32_t cur_fmt = 0xFFFFFFFFu, cur_x = 0xFFFFFFFFu;
             Ds41MvTask dt[TT_DS41_MOE_GROUPS];
             uint32_t nd = 0u;
+            bool has_warm_dn = false;
             for (uint32_t p = 0u; p < TT_DS41_MOE_GROUPS; ++p) {
                 const bool shared = p == TT_DS41_TOP_K;
                 if (!shared && (pk.slots[p] & TT_DS41_SLOT_MISS)) {
                     continue;
                 }
+                if (!shared && (pk.slots[p] & TT_DS41_SLOT_WARM)) {
+                    has_warm_dn = true;
+                    continue;
+                }
                 const uint32_t xa = TT_BM_L1_X_ACT_ADDR + p * TT_DS41_MOE_INTER * 2u;
+                const uint32_t sl = shared ? 0u : (pk.slots[p] & TT_DS41_SLOT_MASK);
                 dt[nd] = shared ? Ds41MvTask{s & 7u, m.shdn_dram + (s >> 3) * m.shdn_sb, m.shdn_sb, TT_Q38_WFMT_BFP8, xa,
                                              TT_DS41_L1_GEN_SCRATCH_ADDR + nd * 64u}
-                                : Ds41MvTask{s & 7u, m.dn_dram + (pk.slots[p] * 10u + (s >> 3)) * m.dn_sb, m.dn_sb, TT_Q38_WFMT_BFP4, xa,
+                                : Ds41MvTask{s & 7u, m.dn_dram + (sl * 10u + (s >> 3)) * m.dn_sb, m.dn_sb, TT_Q38_WFMT_BFP4, xa,
                                              TT_DS41_L1_GEN_SCRATCH_ADDR + nd * 64u};
                 ++nd;
             }
@@ -354,6 +413,31 @@ static void ds41_moe_layer(const Ds41MoeDesc &m, const float *bias, uint32_t lan
                 for (uint32_t l = 0u; l < 16u; ++l) {
                     acc[l] = acc[l] + o[l];
                 }
+            }
+            if (has_warm_dn) {
+                constexpr uint32_t kKT = TT_DS41_MOE_INTER / 16u;
+                const uint32_t in_b = TT_DS41_L1_W_STAGE_ADDR + TT_DS41_W_SLOT_STRIDE;
+                const uint32_t bf16_out = TT_DS41_L1_W_STAGE_ADDR;
+                wait_tensix(WAIT_UNPACK0 | WAIT_UNPACK1 | WAIT_FPU | WAIT_SFPU | WAIT_PACK);
+                ds41_siq_prepare(wd.dn_fmt, false);
+                for (uint32_t p = 0u; p < TT_DS41_TOP_K; ++p) {
+                    if (!(pk.slots[p] & TT_DS41_SLOT_WARM)) {
+                        continue;
+                    }
+                    const uint32_t wsl = pk.slots[p] & TT_DS41_SLOT_MASK;
+                    const uint32_t xa = TT_BM_L1_X_ACT_ADDR + p * TT_DS41_MOE_INTER * 2u;
+                    noc_read_async(g_cfg.dram_coord[s & 7u], wd.wdn_dram + (wsl * 10u + (s >> 3)) * wd.wdn_sb, in_b, wd.wdn_sb, 0u);
+                    noc_wait_id(NOC0_BASE, 0u);
+                    sfpu_setup_f32(true);
+                    ds41_siq_unpack_strip(wd.dn_fmt, in_b, bf16_out, TT_DS41_MOE_INTER);
+                    mvmul_setup(TT_Q38_WFMT_BF16, kKT, xa, true, true);
+                    mvmul_strip_hifi2(bf16_out, TT_DS41_L1_GEN_SCRATCH_ADDR, kKT, TT_Q38_WFMT_BF16, true);
+                    const float *o = (const float *)TT_DS41_L1_GEN_SCRATCH_ADDR;
+                    for (uint32_t l = 0u; l < 16u; ++l) {
+                        acc[l] = acc[l] + o[l];
+                    }
+                }
+                ds41_siq_finish();
             }
             float *out = (float *)(TT_DS41_L1_GEN_SCRATCH_ADDR + 0x3000u);
             for (uint32_t l = 0u; l < 16u; ++l) {

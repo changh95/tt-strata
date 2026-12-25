@@ -145,7 +145,16 @@
       `bit_diffs=0`, `batch4_s13` **13/13 bit-exact** (**33.0 tok/s agg**), `dspark_det` **13/13 determinism**, **DSpark draft
       `3.8-4.0 ms/rnd`** (**4.3x faster**), `code` **45.4 tok/s** (device-only `8.7 ms/tok`), `m5_down` `16.8->4.9 ms` (**3.4x**),
       `a3b_merge` `4.6->0.46 ms` (**10x**), `engram` `1.87->0.52 ms` (**3.6x**), unmodified server `serve_gsm10` **10/10 GSM8K PASS**.
-      Next: Phase S2 (on-chip `1.95 bpw` IQ residency -> 86% resident -> 0 ms CPU wait) + Phase S1.5 (remaining device hotspots).
+    - **DeepSeek-V4.1-Flash-1214 Speed Overhaul Phase S2-Fast + S1.5 + S3 PASS (2026-12-25, `qls2_s15` + `qls3_c2` + `qls3g`):**
+      32-lane Tensix SFPU `Fast-SIQ` compressed Warm expert tier (`src/ds41_sfpu_iq.h`: `IQ1_M` 2.50 bpw `cos=0.999999`/`rel_y=0.0041`,
+      `IQ2_XXS` 3.25 bpw `cos=0.999737`, `IQ2_XS` 3.50 bpw `cos=0.999736`; full-replay `IQ1_M`; `982 Hot + 7,230 Warm = 8,212/15,360`
+      resident in `30,884 MiB/chip`), `TT_DS41_MAX_VER = 8u`, 32-lane SFPU `mhc_post`/`mhc_pre`/`a2_root`/`4b`/`4d`, zero-split
+      `4a/4b` up to `n_tot <= 1024`, `T`-parallel `M2` + early `round_release`, `TT_DS41_OP_WARM_SWAP` 112-helper PCIe DMA
+      (**`0.51-0.58 ms/swap`**, `13+1` zero-contention async background packer, `pack=0.00 ms`), `[40][384]` prefill-warmed cache,
+      and lossless verbatim suffix (`min_len=6`) (`brisc_ds41_bm.bin` `160,480 B`). Silicon (1,350 MHz, peak 62.1 C, 0 AER):
+      `sfpu_real` **6/6 PASS**, `refactor` **`63.7 tok/s`** (`ver 73.4 ms/win`, 1.95x vs S1 / 3.1x vs `d16b`), `ttft-1k` **`40.8 tok/s`**
+      (`ver 59.4 ms`, device-only `39.0-48.9 ms`), `ttft-4k` **`42.5 tok/s`** (`ver 69.3 ms`, device-only `43.9-52.6 ms`), unmodified
+      Strata 0.2.13 HTTP server `serve_gsm10` **10/10 GSM8K PASS** at **`35.4 tok/s` E2E avg / `40.6 tok/s` peak** (1.52x vs S1 `23.3`).
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".
