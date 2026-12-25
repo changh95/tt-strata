@@ -858,7 +858,8 @@ class Engine {
             const uint32_t q_rows = std::max<uint32_t>(opt_.max_ctx / TT_DS41_CHIPS + 256u, 4096u);
             const uint32_t q_blocks = q_rows / TT_DS41_CAND_BLOCK + 16u;
             auto ch_bytes = [](uint32_t values) { return ((values + 16u * 64u - 1u) / (16u * 64u)) * 512u; };
-            score_dram_ = rt_.alloc_dram_all_ch(ch_bytes(q_rows));
+            score_ch_bytes_ = ch_bytes(q_rows);
+            score_dram_ = rt_.alloc_dram_all_ch(score_ch_bytes_);
             cand_sh_ = ch_bytes(q_blocks);
             cand_dram_ = rt_.alloc_dram_all_ch(TT_DS41_CHIPS * cand_sh_);
             cmask_dram_ = rt_.alloc_dram_ch0(TT_DS41_CAND_BLOCKS * 4u);    // 8 KB fixed: sorted u32[2048] block IDs
@@ -893,7 +894,7 @@ class Engine {
             const uint32_t fixed_mb = 2320u;                               // attn + mHC + shared + router + Engram + head + misc
             const uint32_t pf_mb = opt_.cold_arena ? 680u : 20u;           // prefill scratch + 16 MB pf_cmask + 1 MB chunk RoPE
             const uint32_t dump_mb = opt_.dump ? 16u : 0u;
-            const uint32_t dspark_mb = opt_.dspark_path.empty() ? 0u : 220u; // DSpark dense + markov_w2 + scratch (experts in pinned RAM)
+            const uint32_t dspark_mb = opt_.dspark_path.empty() ? 0u : 2060u; // S1-4: DSpark dense + markov_w2 BFP8 + 128/128 GDDR6 experts (0 PCIe pulls!)
             const uint32_t reserve_mb = 240u;                              // headroom below 31,744 MiB (31.0 GiB) ceiling
             const uint32_t non_exp_mb = fixed_mb + kv_mb + pf_mb + dump_mb + dspark_mb + reserve_mb;
             const uint32_t exp_budget_mb = (31744u > non_exp_mb) ? (31744u - non_exp_mb) : 0u;
@@ -1862,7 +1863,7 @@ class Engine {
     // Wave 2-1: multi-token verify DRAM scratch (~3.9 MB/chip on ch 0, allocated lazily on first verify_window call).
     struct VerBufs {
         uint32_t desc = 0, embed = 0, engram = 0, rope = 0, ring_bak = 0, cmp_snap = 0;
-        uint32_t tap = 0, logits = 0, q_scr = 0, o_scr = 0, cmask = 0, lane_out = 0, ixq_scr = 0;
+        uint32_t tap = 0, logits = 0, q_scr = 0, o_scr = 0, cmask = 0, lane_out = 0, ixq_scr = 0, score_scr = 0;
         uint32_t last_T = 0;
         bool ok = false;
     } ver_;
@@ -1882,6 +1883,7 @@ class Engine {
         ver_.cmask = rt_.alloc_dram_ch0(V * TT_DS41_CAND_BLOCKS * 4u);
         ver_.lane_out = rt_.alloc_dram_ch0(V * TT_DS41_DIM_CHIP * 4u);
         ver_.ixq_scr = rt_.alloc_dram_ch0(V * 16384u);
+        ver_.score_scr = rt_.alloc_dram_all_ch(V * score_ch_bytes_);
         ver_.ok = true;
     }
 
@@ -1951,6 +1953,8 @@ class Engine {
         vd.lane_out_dram = ver_.lane_out;
         vd.ixq_scr_dram = ver_.ixq_scr;
         vd.base_slot = slot;
+        vd.score_ver_dram = ver_.score_scr;
+        vd.score_ver_stride = score_ch_bytes_;
         ver_.last_T = T;
         for (size_t c = 0; c < TT_DS41_CHIPS; ++c) {
             rt_.session().write_dram(c, 0u, ver_.embed, ver_emb_buf_.data(), size_t(T) * D * 4u);
@@ -2229,38 +2233,12 @@ class Engine {
             dd.conf_proj_dram = put_ch0(cp.data(), uint32_t(cp.size() * 4u));
         }
 
-        // 2: markov_w2 [256, 129280] BF16 -> 2,020 strips/chip BF16 K=256 (8,192 B/strip) in GDDR6
+        // 2: markov_w2 [256, 129280] -> 2,020 strips/chip BFP8 K=256 (4,352 B/strip, 2x smaller & 2x faster LoFi FPU!)
         {
             const GgufTensor &mw2 = req("markov_w2.weight");
-            constexpr uint32_t kPer = (TT_DS41_VOCAB_CHIP / 16u), kRaw = TT_DS41_DSPARK_RANK * 32u;   // 2,020 strips, 8,192 B
-            std::vector<uint8_t> packed(size_t(NC) * kPer * kRaw);
-            struct MkCtx { const GgufTensor *t; uint8_t *dst; } ctx{&mw2, packed.data()};
-            ds41_lane_pool_run(lane_pool_, [](uint32_t tid, uint32_t nt, void *p) {
-                const auto &c = *static_cast<const MkCtx *>(p);
-                constexpr uint32_t kTot = TT_DS41_CHIPS * (TT_DS41_VOCAB_CHIP / 16u), kRaw2 = TT_DS41_DSPARK_RANK * 32u;
-                const auto *rows = reinterpret_cast<const uint16_t *>(c.t->data);
-                std::vector<float> ftmp;
-                std::vector<uint16_t> btmp;
-                const size_t rb = (c.t->type == 30u) ? 0u : ds41_ggml_row_bytes(c.t->type, TT_DS41_DSPARK_RANK);
-                if (c.t->type != 30u) { ftmp.resize(TT_DS41_DSPARK_RANK); btmp.resize(16u * TT_DS41_DSPARK_RANK); }
-                const uint32_t s0 = kTot * tid / nt, s1 = kTot * (tid + 1u) / nt;
-                for (uint32_t s = s0; s < s1; ++s) {
-                    const uint16_t *src = nullptr;
-                    if (c.t->type == 30u) {
-                        src = rows + size_t(s) * 16u * TT_DS41_DSPARK_RANK;
-                    } else {
-                        for (uint32_t r = 0u; r < 16u; ++r) {
-                            ds41_dequant(c.t->type, c.t->data + (size_t(s) * 16u + r) * rb, ftmp.data(), TT_DS41_DSPARK_RANK);
-                            for (uint32_t d = 0u; d < TT_DS41_DSPARK_RANK; ++d) btmp[r * TT_DS41_DSPARK_RANK + d] = q38_f32_to_bf16(ftmp[d]);
-                        }
-                        src = btmp.data();
-                    }
-                    pack_bf16_tensix_rows(src, TT_DS41_DSPARK_RANK, c.dst + size_t(s) * kRaw2);
-                }
-            }, &ctx);
-            dd.mk_w2_sb = kRaw;
-            dd.mk_w2_dram = alloc_strips(kPer, kRaw);
-            for (size_t c = 0; c < NC; ++c) put_strips(c, dd.mk_w2_dram, packed.data() + c * kPer * kRaw, kPer, kRaw, kRaw);
+            constexpr uint32_t kPer = TT_DS41_VOCAB_CHIP / 16u;
+            dd.mk_w2_sb = q38bm_rt::align64(TT_DS41_DSPARK_RANK * 17u);
+            dd.mk_w2_dram = load_gguf_bfp8(mw2, TT_DS41_DSPARK_RANK, kPer);
         }
 
         // 3: Dense weights of the 3 DSpark blocks
@@ -2580,7 +2558,7 @@ class Engine {
     uint64_t cold_slot_stride_ = 0ull;
     std::vector<std::vector<ColdEnt>> layer_ents_;
     int32_t cand_src_ = -1;
-    uint32_t score_dram_ = 0u, cand_dram_ = 0u, cand_sh_ = 0u, cmask_dram_ = 0u, pf_cand_scr_ = 0u, pf_cand_q_ = 0u, pf_cmask_dram_ = 0u;
+    uint32_t score_dram_ = 0u, score_ch_bytes_ = 0u, cand_dram_ = 0u, cand_sh_ = 0u, cmask_dram_ = 0u, pf_cand_scr_ = 0u, pf_cand_q_ = 0u, pf_cmask_dram_ = 0u;
     std::vector<uint32_t> cold_tab_;                                     // offset / 64 in the arenas, [layer][384]
     uint32_t cold_tab_dram_ = 0, iq_tab_dram_ = 0;
     double lane_ms_ = 0.0, load_s_ = 0.0;

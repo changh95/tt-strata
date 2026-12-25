@@ -141,7 +141,9 @@ struct Ds41VerifyDesc {                // 256 B
     uint32_t base_slot;                // D4b: user slot (0..3) when !MULTI
     uint32_t tok_pos[TT_DS41_MAX_VER]; // D4b: per-token position when TT_DS41_VER_MULTI is set
     uint32_t tok_slot[TT_DS41_MAX_VER];// D4b: per-token user slot (0..3) when TT_DS41_VER_MULTI is set
-    uint32_t pad[35];
+    uint32_t score_ver_dram;           // S1: 8-ch T-batched indexer scores [TT_DS41_MAX_VER][score_ver_stride]
+    uint32_t score_ver_stride;         // S1: per-token byte stride per channel inside score_ver_dram
+    uint32_t pad[33];
 };
 static_assert(sizeof(Ds41VerifyDesc) == 256u);
 

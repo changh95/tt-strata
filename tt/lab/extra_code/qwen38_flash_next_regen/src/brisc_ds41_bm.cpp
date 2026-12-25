@@ -85,8 +85,10 @@ using namespace q38bm;
 #include "ds41_moe.h"
 #include "ds41_tail.h"
 #include "ds41_forward.h"
+#if !defined(TT_DS41_TEST)
 #include "ds41_verify.h"
 #include "ds41_dspark_fw.h"
+#endif
 #include "ds41_iqdec.h"
 #include "ds41_pf.h"
 
@@ -503,19 +505,7 @@ template <uint32_t C> [[gnu::noinline]] static void ds41_ilp_dot(const float *a,
     // D5-0: the profile (never with the trace: both use the trace ring's L1)
     ds41_prof_begin((cmd.flags & TT_DS41_CMD_PROF) != 0u && !g_trace_on &&
                     (cmd.op == TT_DS41_OP_FORWARD || cmd.op == TT_DS41_OP_FORWARD_PF || cmd.op == TT_DS41_OP_FORWARD_VERIFY));
-    if (cmd.op == TT_DS41_OP_FORWARD) {
-        ds41_forward(cmd, st);
-    } else if (cmd.op == TT_DS41_OP_FORWARD_PF) {
-        ds41_forward_pf(cmd, st);
-    } else if (cmd.op == TT_DS41_OP_FORWARD_VERIFY) {
-        ds41_forward_verify(cmd, st);
-    } else if (cmd.op == TT_DS41_OP_ROLLBACK) {
-        ds41_rollback(cmd, st);
-    } else if (cmd.op == TT_DS41_OP_DSPARK_SEED) {
-        ds41_dspark_seed(cmd, st);
-    } else if (cmd.op == TT_DS41_OP_DSPARK_DRAFT) {
-        ds41_dspark_draft(cmd, st);
-    } else if (cmd.op == TT_DS41_OP_PING) {
+    if (cmd.op == TT_DS41_OP_PING) {
         ++g_round;
         if (!g_cfg.is_lead) {
             round_contribute(0u, 0u, 0u, g_cfg.helper_idx, g_round);
@@ -526,7 +516,22 @@ template <uint32_t C> [[gnu::noinline]] static void ds41_ilp_dot(const float *a,
         } else {
             wait_round(g_round);
         }
+    } else if (cmd.op == TT_DS41_OP_FORWARD) {
+        ds41_forward(cmd, st);
+    } else if (cmd.op == TT_DS41_OP_FORWARD_PF) {
+        ds41_forward_pf(cmd, st);
     }
+#if !defined(TT_DS41_TEST)
+    else if (cmd.op == TT_DS41_OP_FORWARD_VERIFY) {
+        ds41_forward_verify(cmd, st);
+    } else if (cmd.op == TT_DS41_OP_ROLLBACK) {
+        ds41_rollback(cmd, st);
+    } else if (cmd.op == TT_DS41_OP_DSPARK_SEED) {
+        ds41_dspark_seed(cmd, st);
+    } else if (cmd.op == TT_DS41_OP_DSPARK_DRAFT) {
+        ds41_dspark_draft(cmd, st);
+    }
+#endif
 #if defined(TT_DS41_TEST)
     else if (cmd.op == TT_DS41_OP_BENCH_MVMUL) {
         run_ds41_bench_mvmul(cmd, st);

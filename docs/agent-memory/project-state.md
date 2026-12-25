@@ -137,6 +137,15 @@
       Phase 0 4/4 (25.4-28.9 decode), Phase A B=4 4/4 (`22.0 agg tok/s` E2E, `overlap=True`), Phase B `C3` 18 SSE chunks during 6.2K
       prefill (`max_gap=31.75 s` vs 93.87 s), Phase C `6,210/6,230` reused (**warm TTFT 0.73 s vs 93.87 s = 128.6x**, 6 ms restore,
       cancel + recovery PASS at **31.0 tok/s decode**). **Track A (A-1, A-2, A-3) 100% complete.**
+    - **DeepSeek-V4.1-Flash-1214 Speed Overhaul Phase S1 PASS (2026-12-25, queue383 `qls1a` + queue384 `qls1b`):**
+      Zero-DRAM L1-to-L1 verify attention (`wq_b->0x140000`, `4a->0x142000`, `4c->0x144000`, 64-helper `4d`), 2-slot double-buffered
+      `M3`/`M5` (`VER_XH1` `0x148000`, `wait_pack=false`), registerized Sinkhorn/post + direct owner->helper `mHC`, 64-helper `ix_wk`,
+      T-batched `a3b`, 1-pass `engram`, and 5-round Zero-DRAM DSpark + BFP8 LoFi `markov_w2` + 128/128 GDDR6 DSpark experts
+      (`brisc_ds41_bm.elf` `154,696 B`, `brisc_ds41_bm_test.elf` `106,488 B`). Silicon (1,350 MHz, peak 65.5 C, 0 AER): `mhc` 3/3
+      `bit_diffs=0`, `batch4_s13` **13/13 bit-exact** (**33.0 tok/s agg**), `dspark_det` **13/13 determinism**, **DSpark draft
+      `3.8-4.0 ms/rnd`** (**4.3x faster**), `code` **45.4 tok/s** (device-only `8.7 ms/tok`), `m5_down` `16.8->4.9 ms` (**3.4x**),
+      `a3b_merge` `4.6->0.46 ms` (**10x**), `engram` `1.87->0.52 ms` (**3.6x**), unmodified server `serve_gsm10` **10/10 GSM8K PASS**.
+      Next: Phase S2 (on-chip `1.95 bpw` IQ residency -> 86% resident -> 0 ms CPU wait) + Phase S1.5 (remaining device hotspots).
   - Lesson: no big CPU job (ds_ref) beside a DeepSeek engine load: our PSI guard stops the load (queue354). Long runs: chip 1
     throttles near 80 C to 800-1,150 MHz; report the slowest chip's mean clock.
 - **Known & parallel work:** the demo's own `test_gdn_rows_device` fails at the pinned tt-metal tag (frozen softplus copy vs stock softplus; not edited). Parallel T1 work (one p150a) may run on its own branch (`t1-p150`); note changes to shared modules (`tt/quant/pack_source.py`, `tt/tools/dequant.py`, engine options) in commit messages, and record T1 host facts in `PINS.md` "Host stack, T1".

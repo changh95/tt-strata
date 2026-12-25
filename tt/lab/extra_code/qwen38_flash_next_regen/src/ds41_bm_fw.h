@@ -141,8 +141,16 @@ static_assert(8192u * 17u <= TT_DS41_W_SLOT_STRIDE && 5120u * 32u <= TT_DS41_W_S
 #define TT_DS41_L1_VER_X_ADDR 0x135900u                                     // 1,536 B: owner x[6][64] F32
 #define TT_DS41_L1_VER_XN_ADDR 0x135F00u                                    // 1,024 B: owner xn[4 kt][8][16] BF16
 #define TT_DS41_L1_VER_PART_ADDR 0x136300u                                  // 768 B: owner part[6][32] F32
-#define TT_DS41_L1_VER_XH_ADDR 0x137000u                                    // 36,864 B: M5 down [144 kt][8][16] BF16
+#define TT_DS41_L1_VER_XH_ADDR 0x137000u                                    // 36,864 B: M5 down slot 0 [144 kt][8][16] BF16
 #define TT_DS41_L1_VER_END 0x140000u
+// Phase S1 helper private L1 (0x140000 .. 0x170000 = 192 KB free during decode/verify/dspark):
+#define TT_DS41_L1_VER_Q_BUF_ADDR 0x140000u                                 // 3,072 B: helpers 0..31 [6][16][16] BF16 from wq_b
+#define TT_DS41_L1_VER_ENG_KV_ADDR 0x140000u                                // 7,680 B: owners [6][5][64] F32 during Engram (disjoint from attn)
+#define TT_DS41_L1_VER_V_CACHE_ADDR 0x142000u                               // 8,192 B: 4a helpers [32 kt][8][16] BF16 (read by 4c over NoC)
+#define TT_DS41_L1_VER_PV_OUT_ADDR 0x144000u                                // 12,288 B: 4c helpers [6][2 di][16][16] F32 (read by 4d over NoC)
+#define TT_DS41_L1_VER_XH1_ADDR 0x148000u                                   // 36,864 B: M5 down slot 1 [144 kt][8][16] BF16
+#define TT_DS41_L1_VER_MHC_RX_ADDR 0x154000u                                // 10,240 B: helpers 0..T-1 receive [80][128 B] mHC partials directly
+#define TT_DS41_L1_VER_S1_END 0x157000u
 // Multicast regions at top of SUB_BUF (0x63000 .. 0x73000 = 64 KB, strictly outside 0x00000 .. 0x60000 work buffers):
 #define TT_DS41_L1_VER_MHC_PARAMS_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x63000u)   // 768 B: [6] Ds41MhcParams
 #define TT_DS41_L1_VER_MHC_PSRC_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x63400u)     // 768 B: root mcast source
@@ -152,6 +160,12 @@ static_assert(8192u * 17u <= TT_DS41_W_SLOT_STRIDE && 5120u * 32u <= TT_DS41_W_S
 #define TT_DS41_L1_VER_TOPK_ADDR (TT_BM_L1_SUB_BUF_ADDR + 0x65000u)         // 12,672 B: [6][2112 B] per-token shared topk
 static_assert(TT_DS41_L1_VER_ROPE_ADDR + 6u * 768u <= TT_BM_L1_LAYERS_ADDR + 0x6000u);
 static_assert(TT_DS41_L1_VER_H_ADDR >= TT_DS41_L1_MHC_END && TT_DS41_L1_VER_END <= TT_DS41_L1_SCRATCH_END);
+static_assert(TT_DS41_L1_VER_Q_BUF_ADDR + 6u * 512u <= TT_DS41_L1_VER_V_CACHE_ADDR);
+static_assert(TT_DS41_L1_VER_ENG_KV_ADDR + 6u * 5u * 256u <= TT_DS41_L1_VER_V_CACHE_ADDR);
+static_assert(TT_DS41_L1_VER_V_CACHE_ADDR + 8192u == TT_DS41_L1_VER_PV_OUT_ADDR);
+static_assert(TT_DS41_L1_VER_PV_OUT_ADDR + 6u * 2048u <= TT_DS41_L1_VER_XH1_ADDR);
+static_assert(TT_DS41_L1_VER_XH1_ADDR + 36864u <= TT_DS41_L1_VER_MHC_RX_ADDR);
+static_assert(TT_DS41_L1_VER_MHC_RX_ADDR + 80u * 128u <= TT_DS41_L1_VER_S1_END && TT_DS41_L1_VER_S1_END <= TT_DS41_L1_SCRATCH_END);
 static_assert(TT_DS41_L1_VER_TOPK_ADDR + 6u * 2112u <= TT_BM_L1_SUB_BUF_ADDR + 0x73000u);
 
 // Wave 2-2 (ds41_dspark_fw.h): DSpark drafter L1 map (strictly disjoint from trunk decode & verify maps).

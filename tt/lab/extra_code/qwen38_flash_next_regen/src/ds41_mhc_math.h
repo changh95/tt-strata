@@ -75,69 +75,74 @@ static inline void ds41_mhc_owner_partials(const float *fn, const float *h, cons
 static inline void ds41_hc_split_sinkhorn(const float *mix, const float *scale, const float *base, float hc_eps, uint32_t iters,
                                           Ds41MhcParams &p) {
     constexpr uint32_t hc = TT_DS41_HC;
+    const float s0 = scale[0], s1 = scale[1], s2 = scale[2];
     for (uint32_t j = 0u; j < hc; ++j) {
-        p.pre[j] = q38_sigmoid(mix[j] * scale[0] + base[j]) + hc_eps;
-        p.post[j] = 2.0f * q38_sigmoid(mix[hc + j] * scale[1] + base[hc + j]);
+        p.pre[j] = q38_sigmoid(mix[j] * s0 + base[j]) + hc_eps;
+        p.post[j] = 2.0f * q38_sigmoid(mix[hc + j] * s1 + base[hc + j]);
     }
-    float c[hc * hc];
-    for (uint32_t j = 0u; j < hc; ++j) {                                       // row softmax over the destination k, + eps
-        float row[hc];
-        float m = -3.0e38f;
-        for (uint32_t k = 0u; k < hc; ++k) {
-            row[k] = mix[2u * hc + j * hc + k] * scale[2] + base[2u * hc + j * hc + k];
-            m = row[k] > m ? row[k] : m;
-        }
-        float s = 0.0f;
-        for (uint32_t k = 0u; k < hc; ++k) {
-            row[k] = q38_expf(row[k] - m);
-            s = s + row[k];
-        }
-        const float rs = q38_recipf(s);
-        for (uint32_t k = 0u; k < hc; ++k) {
-            c[j * hc + k] = row[k] * rs + hc_eps;
-        }
-    }
-    auto col_norm = [&]() {
-        for (uint32_t k = 0u; k < hc; ++k) {
-            float s = 0.0f;
-            for (uint32_t j = 0u; j < hc; ++j) {
-                s = s + c[j * hc + k];
-            }
-            const float r = q38_recipf(s + hc_eps);
-            for (uint32_t j = 0u; j < hc; ++j) {
-                c[j * hc + k] = c[j * hc + k] * r;
-            }
-        }
+    float c00, c01, c02, c03, c10, c11, c12, c13, c20, c21, c22, c23, c30, c31, c32, c33;
+    auto init_row = [&](uint32_t j, float &a0, float &a1, float &a2, float &a3) {
+        const uint32_t off = 2u * hc + j * hc;
+        float r0 = mix[off + 0u] * s2 + base[off + 0u];
+        float r1 = mix[off + 1u] * s2 + base[off + 1u];
+        float r2 = mix[off + 2u] * s2 + base[off + 2u];
+        float r3 = mix[off + 3u] * s2 + base[off + 3u];
+        float m = r0 > r1 ? r0 : r1;
+        m = r2 > m ? r2 : m;
+        m = r3 > m ? r3 : m;
+        r0 = q38_expf(r0 - m);
+        r1 = q38_expf(r1 - m);
+        r2 = q38_expf(r2 - m);
+        r3 = q38_expf(r3 - m);
+        const float rs = q38_recipf(((r0 + r1) + r2) + r3);
+        a0 = r0 * rs + hc_eps;
+        a1 = r1 * rs + hc_eps;
+        a2 = r2 * rs + hc_eps;
+        a3 = r3 * rs + hc_eps;
     };
-    col_norm();
+    init_row(0u, c00, c01, c02, c03);
+    init_row(1u, c10, c11, c12, c13);
+    init_row(2u, c20, c21, c22, c23);
+    init_row(3u, c30, c31, c32, c33);
+    auto norm4 = [&](float &a0, float &a1, float &a2, float &a3) {
+        const float r = q38_recipf((((a0 + a1) + a2) + a3) + hc_eps);
+        a0 = a0 * r;
+        a1 = a1 * r;
+        a2 = a2 * r;
+        a3 = a3 * r;
+    };
+    norm4(c00, c10, c20, c30);
+    norm4(c01, c11, c21, c31);
+    norm4(c02, c12, c22, c32);
+    norm4(c03, c13, c23, c33);
     for (uint32_t it = 1u; it < iters; ++it) {
-        for (uint32_t j = 0u; j < hc; ++j) {
-            float s = 0.0f;
-            for (uint32_t k = 0u; k < hc; ++k) {
-                s = s + c[j * hc + k];
-            }
-            const float r = q38_recipf(s + hc_eps);
-            for (uint32_t k = 0u; k < hc; ++k) {
-                c[j * hc + k] = c[j * hc + k] * r;
-            }
-        }
-        col_norm();
+        norm4(c00, c01, c02, c03);
+        norm4(c10, c11, c12, c13);
+        norm4(c20, c21, c22, c23);
+        norm4(c30, c31, c32, c33);
+        norm4(c00, c10, c20, c30);
+        norm4(c01, c11, c21, c31);
+        norm4(c02, c12, c22, c32);
+        norm4(c03, c13, c23, c33);
     }
-    for (uint32_t i = 0u; i < hc * hc; ++i) {
-        p.comb[i] = c[i];
-    }
+    p.comb[0] = c00; p.comb[1] = c01; p.comb[2] = c02; p.comb[3] = c03;
+    p.comb[4] = c10; p.comb[5] = c11; p.comb[6] = c12; p.comb[7] = c13;
+    p.comb[8] = c20; p.comb[9] = c21; p.comb[10] = c22; p.comb[11] = c23;
+    p.comb[12] = c30; p.comb[13] = c31; p.comb[14] = c32; p.comb[15] = c33;
 }
 
 // Root: the owners' partials summed in owner order, then the mixes, Sinkhorn and the input norm's scale.
 static inline void ds41_mhc_root(const float *parts, uint32_t n_owners, const float *scale, const float *base, float eps, float hc_eps,
                                  uint32_t iters, Ds41MhcParams &p) {
-    float sum[TT_DS41_MHC_PART_FLOATS];
-    for (uint32_t i = 0u; i < TT_DS41_MHC_PART_FLOATS; ++i) {
+    constexpr uint32_t kUsed = 2u + TT_DS41_HC_MIX;                         // 26 active floats (26..31 are pad 0)
+    float sum[kUsed];
+    for (uint32_t i = 0u; i < kUsed; ++i) {
         sum[i] = parts[i];
     }
     for (uint32_t o = 1u; o < n_owners; ++o) {
-        for (uint32_t i = 0u; i < TT_DS41_MHC_PART_FLOATS; ++i) {
-            sum[i] = sum[i] + parts[o * TT_DS41_MHC_PART_FLOATS + i];
+        const float *po = parts + o * TT_DS41_MHC_PART_FLOATS;
+        for (uint32_t i = 0u; i < kUsed; ++i) {
+            sum[i] = sum[i] + po[i];
         }
     }
     constexpr float inv_flat = 1.0f / float(TT_DS41_HC * TT_DS41_DIM);
@@ -163,18 +168,18 @@ static inline void ds41_mhc_owner_norm(const float *x, float r_x, const float *w
 
 // Owner: hc_post in place: h[k][d] = post[k] y[d] + sum_j comb[j][k] h_old[j][d] (j ascending).
 static inline void ds41_mhc_owner_post(float *h, const float *y, const Ds41MhcParams &p) {
+    const float p0 = p.post[0], p1 = p.post[1], p2 = p.post[2], p3 = p.post[3];
+    const float c00 = p.comb[0], c01 = p.comb[1], c02 = p.comb[2], c03 = p.comb[3];
+    const float c10 = p.comb[4], c11 = p.comb[5], c12 = p.comb[6], c13 = p.comb[7];
+    const float c20 = p.comb[8], c21 = p.comb[9], c22 = p.comb[10], c23 = p.comb[11];
+    const float c30 = p.comb[12], c31 = p.comb[13], c32 = p.comb[14], c33 = p.comb[15];
+    float *h0 = h, *h1 = h + TT_DS41_MHC_DIMS, *h2 = h + 2u * TT_DS41_MHC_DIMS, *h3 = h + 3u * TT_DS41_MHC_DIMS;
     for (uint32_t d = 0u; d < TT_DS41_MHC_DIMS; ++d) {
-        float old[TT_DS41_HC];
-        for (uint32_t j = 0u; j < TT_DS41_HC; ++j) {
-            old[j] = h[j * TT_DS41_MHC_DIMS + d];
-        }
-        for (uint32_t k = 0u; k < TT_DS41_HC; ++k) {
-            float acc = p.comb[k] * old[0];
-            for (uint32_t j = 1u; j < TT_DS41_HC; ++j) {
-                acc = acc + p.comb[j * TT_DS41_HC + k] * old[j];
-            }
-            h[k * TT_DS41_MHC_DIMS + d] = p.post[k] * y[d] + acc;
-        }
+        const float o0 = h0[d], o1 = h1[d], o2 = h2[d], o3 = h3[d], yd = y[d];
+        h0[d] = p0 * yd + (((c00 * o0 + c10 * o1) + c20 * o2) + c30 * o3);
+        h1[d] = p1 * yd + (((c01 * o0 + c11 * o1) + c21 * o2) + c31 * o3);
+        h2[d] = p2 * yd + (((c02 * o0 + c12 * o1) + c22 * o2) + c32 * o3);
+        h3[d] = p3 * yd + (((c03 * o0 + c13 * o1) + c23 * o2) + c33 * o3);
     }
 }
 

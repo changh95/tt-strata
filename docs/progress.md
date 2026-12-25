@@ -1637,3 +1637,31 @@ Evidence: `<data>/probes/p1/ql/d3a/` to `ql/d3i/`, `<data>/ref/ds/d3ref/`, `<dat
         PASS (`gsm8k-008` `"45"` correct, `23.5 tok/s` E2E / **`31.0 tok/s` decode**, DSpark `223/283 = 78.8%` accept),
         `server_rc=0`, `chips_free_s=0.0 s`.
   - Evidence: `<data>/probes/p1/ql/d16b` (`qld16a` failure fixed in `17844791d`). **All Track A pillars (A-1, A-2, A-3) complete.**
+- **2026-12-25 — DeepSeek-V4.1-Flash-1214 Speed Overhaul Phase S1 PASS (queue383 `qls1a` + queue384 `qls1b`):**
+  - **Firmware & engine changes (`brisc_ds41_bm.elf` `154,696 B <= 162,816 B`, `brisc_ds41_bm_test.elf` `106,488 B`, 0 `fdiv/fsqrt`):**
+    - **S1-1 Zero-DRAM L1-to-L1 Verify Attention (`ds41_verify.h`, `ds41_bm_fw.h`)**: `wq_b` fuses RoPE+BF16 directly into helpers `0..31`
+      private L1 (`0x140000`, removing `v.q_scr_dram`), `4a` caches transposed K/V in `0x142000` (`VER_V_CACHE`), `4c` eliminates
+      573,440 64-byte DRAM V reads via L1-to-L1 NoC reads + packs PV directly into `0x144000` (`VER_PV_OUT`, removing `v.o_scr_dram`),
+      and `4d` doubles to 64 helpers reading `VER_PV_OUT` over L1 NoC into Root `wo_a` `X_ACT`.
+    - **S1-2 Double-Buffered MoE (`ds41_verify.h`, `ds41_moe_math.h`)**: overlapped `slot_dram` read + Chip 0 `X_ACT` PCIe write during
+      `M1`, registerized `ds41_route_from_scores`, removed dead 40 KB `h_ag` zeroing, 2-slot double-buffered `M3`, and 2-slot `W_STAGE`
+      + 2-slot `VER_XH` (`0x137000`/`0x148000`) `wait_pack=false` overlapped `M5` (incl. `shdn` prefetch).
+    - **S1-3 `mHC`, `a2_root`, `a3b`, `engram` (`ds41_verify.h`, `ds41_mhc_math.h`, `ds41_desc.h`)**: overlapped `ds41_mhc_owner_load`
+      with registerized `ds41_mhc_owner_post`, registerized 4x4 `ds41_hc_split_sinkhorn`, direct owner->helper `0..T-1` mHC partials
+      (`0x154000`), batched `2b` compressor + 64-helper 1-round `ix_wk`, T-batched `a3b` (`score_ver_dram` + T-parallel radix/merge,
+      zero Shell sort), and 1-pass 2-half batched `ds41_ver_engram`.
+    - **S1-4 Fast DSpark (`ds41_dspark_fw.h`, `ds41_engine.h`)**: 5-round KV-shared Zero-DRAM L1-to-L1 `ds41_dspark_attn`,
+      double-buffered `ds41_dspark_moe` `M3`/`M5`, **BFP8 LoFi `markov_w2`** (`4,352 B/strip`), and **128/128 DSpark experts in GDDR6**
+      (`dspark_mb = 2060 MiB`).
+  - **4-chip QuietBox 2 Silicon Gates (`queue383` `qls1a` + `queue384` `qls1b`, 1,350 MHz median all 4 chips, peak 65.5 C, 0/0/0 AER/IOMMU):**
+    - `ds41-bm-check --only mhc`: **3 / 3 PASS (`bit_diffs = 0`, 4 chips, `62.2 us`)**.
+    - `batch4_s13` (`B=4`, `prompts13`): **13 / 13 bit-exact** vs `d16b/batch4_s13`, **33.0 tok/s agg** (`121.1 ms/rnd`, device-only `38.8 ms`).
+    - `dspark_det1` & `dspark_det2` (`1214` MXFP4, `prompts13`): **13 / 13 bit-identical** determinism; **DSpark draft `3.8-4.0 ms/rnd`**
+      (vs `10.4-17.7 ms`, **3.5x-4.5x faster**); `code` **44.5-45.4 tok/s** (**2.11x** vs `d16b`'s `21.1`, device-only `8.7 ms/tok = 115 tok/s`),
+      `json` **35.8 tok/s** (device-only `7.6 ms/tok = 132 tok/s`), `math` **36.0 tok/s**, 13-prompt mean `20.5 -> 27.9 tok/s` (**1.37x**).
+    - `dspark_prof` (`1214` MXFP4, `prompts-prof3` 386/1K/4K, `--max-ctx 33792`, `--profile`): `m5_down` `16.78 -> 4.88 ms` (**3.43x**;
+      `3.44 ms` @ 4K), `a3b_merge` `4.59 -> 0.46 ms` (**9.95x**), `a3b_radix` `0.23 -> 0.026 ms` (**8.85x**), `engram` `1.87 -> 0.52 ms`
+      (**3.58x**), `mhc_a+f` `15.12 -> 8.86 ms` (**1.71x**; `6.32 ms` @ 4K), `a4_partials` `24.05 -> 15.66 ms` (`13.30 ms` @ 4K),
+      device-only verify `99.0 -> 62.9 ms/win` (`51.0 ms` @ 4K), `m5_lane_wait` = `56.8-72.2 ms` (**53-55% of total** -> Phase S2 target).
+    - Unmodified Strata 0.2.13 HTTP server `serve_gsm10`: **10 / 10 GSM8K PASS**, SSE + sampled PASS, `server_rc=0`, `chips_free_s=0.0 s`.
+  - Evidence: `<data>/probes/p1/ql/s1a`, `<data>/probes/p1/ql/s1b`. Next: **Phase S2** (on-chip `1.95 bpw` IQ residency -> `86%` resident -> `0 ms` CPU wait) + **Phase S1.5** (SFPU `4b`/`M3`, zero-root-zeroing `a4`, active-only `a3b` -> `~20 ms` device-only).

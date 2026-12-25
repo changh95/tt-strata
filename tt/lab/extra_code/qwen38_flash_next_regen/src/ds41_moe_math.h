@@ -25,13 +25,10 @@ static inline void ds41_route_from_scores(const float *s, const float *bias, uin
     float pv[TT_DS41_TOP_K];
     for (uint32_t j = 0u; j < TT_DS41_TOP_K; ++j) {
         pick[j] = 0xFFFFFFFFu;
-        pv[j] = 0.0f;
+        pv[j] = -3.0e38f;
     }
-    for (uint32_t e = 0u; e < TT_DS41_EXPERTS; ++e) {
+    for (uint32_t e = 0u; e < TT_DS41_TOP_K; ++e) {
         const float v = s[e] + bias[e];
-        if (pick[TT_DS41_TOP_K - 1u] != 0xFFFFFFFFu && !(v > pv[TT_DS41_TOP_K - 1u])) {
-            continue;
-        }
         uint32_t pos = TT_DS41_TOP_K - 1u;
         while (pos > 0u && (pick[pos - 1u] == 0xFFFFFFFFu || v > pv[pos - 1u])) {
             pick[pos] = pick[pos - 1u];
@@ -40,6 +37,22 @@ static inline void ds41_route_from_scores(const float *s, const float *bias, uin
         }
         pick[pos] = e;
         pv[pos] = v;
+    }
+    float cut = pv[TT_DS41_TOP_K - 1u];
+    for (uint32_t e = TT_DS41_TOP_K; e < TT_DS41_EXPERTS; ++e) {
+        const float v = s[e] + bias[e];
+        if (__builtin_expect(!(v > cut), 1)) {
+            continue;
+        }
+        uint32_t pos = TT_DS41_TOP_K - 1u;
+        while (pos > 0u && v > pv[pos - 1u]) {
+            pick[pos] = pick[pos - 1u];
+            pv[pos] = pv[pos - 1u];
+            --pos;
+        }
+        pick[pos] = e;
+        pv[pos] = v;
+        cut = pv[TT_DS41_TOP_K - 1u];
     }
     float sum = 0.0f;
     for (uint32_t j = 0u; j < TT_DS41_TOP_K; ++j) {
